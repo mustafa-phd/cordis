@@ -537,3 +537,133 @@ async fn shutdown_independent_second_context_from_hook_runs_all_three_phases() {
         ]
     );
 }
+
+#[tokio::test]
+async fn current_thread_concurrent_shutdown_waiter_waits_for_leader_completion() {
+    let ctx = Context::new();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hook_finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let entered_cb = Arc::clone(&entered);
+    let release_cb = Arc::clone(&release);
+    let finished_cb = Arc::clone(&hook_finished);
+    ctx.before_shutdown(move |_| {
+        let entered = Arc::clone(&entered_cb);
+        let release = Arc::clone(&release_cb);
+        let finished = Arc::clone(&finished_cb);
+        async move {
+            entered.notify_one();
+            release.notified().await;
+            finished.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    })
+    .unwrap();
+
+    let leader = tokio::spawn({
+        let ctx = ctx.clone();
+        async move { ctx.shutdown(Some("SIGTERM")).await }
+    });
+
+    entered.notified().await;
+
+    let waiter_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let waiter_done_cb = Arc::clone(&waiter_done);
+    let waiter = tokio::spawn({
+        let ctx = ctx.clone();
+        async move {
+            let res = ctx.shutdown(Some("SIGINT")).await;
+            waiter_done_cb.store(true, Ordering::SeqCst);
+            res
+        }
+    });
+
+    // Yield several times on current_thread; waiter must remain pending while leader is suspended.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !waiter_done.load(Ordering::SeqCst),
+        "concurrent non-reentrant shutdown caller must wait for leader completion on current_thread"
+    );
+    assert!(!hook_finished.load(Ordering::SeqCst));
+
+    release.notify_one();
+    let (r1, r2) = join(leader, waiter).await;
+    r1.unwrap().unwrap();
+    r2.unwrap().unwrap();
+    assert!(hook_finished.load(Ordering::SeqCst));
+    assert!(waiter_done.load(Ordering::SeqCst));
+}
+
+#[test]
+fn shutdown_reentrant_and_multithreaded_task_migration_preserve_tls() {
+    use std::future::Future;
+    use std::task::{Context as TaskContext, Poll, Waker};
+
+    let ctx = Context::new();
+    let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let reentrant_ok = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+    let release_cb = Arc::clone(&release);
+    let reentrant_cb = Arc::clone(&reentrant_ok);
+    let ctx_nested = ctx.clone();
+    ctx.before_shutdown(move |_| {
+        let release = Arc::clone(&release_cb);
+        let reentrant_ok = Arc::clone(&reentrant_cb);
+        let ctx_nested = ctx_nested.clone();
+        async move {
+            futures_util::future::poll_fn(|_| {
+                if release.load(Ordering::SeqCst) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            // Re-entrant call after task migration onto Thread B must return Ok(()) immediately.
+            ctx_nested.shutdown(None).await?;
+            reentrant_ok.store(true, Ordering::SeqCst);
+            Ok(())
+        }
+    })
+    .unwrap();
+
+    let ctx_leader = ctx.clone();
+    let mut leader = Box::pin(async move { ctx_leader.shutdown(Some("SIGTERM")).await });
+    let waker = Waker::noop();
+    let mut cx = TaskContext::from_waker(waker);
+
+    // Poll leader on current thread until it suspends inside before_shutdown.
+    assert!(matches!(leader.as_mut().poll(&mut cx), Poll::Pending));
+
+    // A concurrent non-reentrant caller on the same thread must NOT see a stale TLS marker.
+    let mut concurrent = Box::pin(ctx.shutdown(None));
+    assert!(
+        matches!(concurrent.as_mut().poll(&mut cx), Poll::Pending),
+        "concurrent caller must wait when leader is suspended"
+    );
+
+    // Migrate the leader future to a different OS thread, release it, and drive to completion.
+    release.store(true, Ordering::SeqCst);
+    let handle = std::thread::spawn(move || {
+        let waker = Waker::noop();
+        let mut cx = TaskContext::from_waker(waker);
+        for _ in 0..32 {
+            if let Poll::Ready(res) = leader.as_mut().poll(&mut cx) {
+                return res;
+            }
+        }
+        panic!("migrated shutdown future did not complete");
+    });
+
+    handle.join().unwrap().unwrap();
+    assert!(reentrant_ok.load(Ordering::SeqCst));
+
+    // Concurrent waiter now completes cleanly on the original thread.
+    assert!(matches!(
+        concurrent.as_mut().poll(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+}

@@ -213,7 +213,7 @@ pub struct ServiceChangePayload {
 pub struct ServiceImpl {
     pub(crate) id: u64,
     pub(crate) name: String,
-    pub(crate) type_id: TypeId,
+    pub(crate) typed_key: Option<TypeId>,
     pub(crate) ctx: Context,
     pub(crate) isolate: RealmId,
     pub(crate) check: Option<CheckFn>,
@@ -225,7 +225,7 @@ pub struct ServiceImpl {
 impl ServiceImpl {
     fn new(
         name: String,
-        type_id: TypeId,
+        typed_key: Option<TypeId>,
         storage: ServiceStorage,
         ctx: Context,
         isolate: RealmId,
@@ -234,7 +234,7 @@ impl ServiceImpl {
         Arc::new(Self {
             id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
             name,
-            type_id,
+            typed_key,
             ctx,
             isolate,
             check,
@@ -428,6 +428,7 @@ impl ServiceSnapshot {
     fn get_typed<S: Service>(&self, realm: RealmId, check_ctx: &Context) -> Option<&ServiceEntry> {
         self.by_typed
             .get(&(TypeId::of::<S>(), realm))
+            .filter(|e| e.imp.name == S::NAME)
             .or_else(|| self.by_realm.get(&(S::NAME.to_owned(), realm)))
             .filter(|e| e.imp.check.as_ref().is_none_or(|c| c(check_ctx)))
     }
@@ -436,6 +437,11 @@ impl ServiceSnapshot {
     fn get_typed_root<S: Service>(&self, check_ctx: &Context) -> Option<&ServiceEntry> {
         self.by_typed_root
             .get(&TypeId::of::<S>())
+            .filter(|e| e.imp.name == S::NAME)
+            .or_else(|| {
+                let root_realm = check_ctx.realm_of(S::NAME)?;
+                self.by_realm.get(&(S::NAME.to_owned(), root_realm))
+            })
             .filter(|e| e.imp.check.as_ref().is_none_or(|c| c(check_ctx)))
     }
 
@@ -527,7 +533,9 @@ impl ServiceRegistryInner {
                 .then(|| {
                     let mut n = (**cur).clone();
                     n.by_realm.remove(&key);
-                    n.remove_typed(imp.type_id, imp.isolate, imp.id);
+                    if let Some(tid) = imp.typed_key {
+                        n.remove_typed(tid, imp.isolate, imp.id);
+                    }
                     self.snapshot.store(Arc::new(n));
                 })
                 .is_some()
@@ -579,16 +587,17 @@ impl ServiceRegistryInner {
                     cached.admitting_epoch == f.admission_epoch()
                         && (cached.optional || f.is_running_or_unloading())
                 })
-                && let Some(entry) =
-                    self.snapshot
-                        .load()
-                        .by_typed
-                        .get(&(TypeId::of::<S>(), cached.realm))
-                        .filter(|e| {
-                            e.imp.check.as_ref().is_none_or(|c| {
+                && let Some(entry) = self
+                    .snapshot
+                    .load()
+                    .by_typed
+                    .get(&(TypeId::of::<S>(), cached.realm))
+                    .filter(|e| {
+                        e.imp.name == S::NAME
+                            && e.imp.check.as_ref().is_none_or(|c| {
                                 c(cached.admitting_def_site.as_ref().unwrap_or(ctx))
                             })
-                        })
+                    })
             {
                 return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None);
             }
@@ -734,7 +743,7 @@ impl ServiceRegistry {
     }
 
     pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
-        self.set_named(S::NAME, value)
+        self.set_inner(S::NAME, Some(TypeId::of::<S>()), value)
     }
 
     pub fn set_named<T: Any + Send + Sync + 'static>(
@@ -742,12 +751,20 @@ impl ServiceRegistry {
         name: &str,
         value: Arc<T>,
     ) -> Result<(), AccessError> {
+        self.set_inner(name, None, value)
+    }
+
+    fn set_inner<T: Any + Send + Sync + 'static>(
+        &self,
+        name: &str,
+        typed_key: Option<TypeId>,
+        value: Arc<T>,
+    ) -> Result<(), AccessError> {
         let owner = self.ctx.use_site();
         let realm = owner
             .realm_of(name)
             .ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
         let val: AnyArc = value;
-        let new_type_id = TypeId::of::<T>();
         {
             let _g = lock(&self.inner.write_lock);
             let cur = self.inner.snapshot.load();
@@ -768,15 +785,16 @@ impl ServiceRegistry {
             };
             let mut next = (**cur).clone();
             next.by_realm.insert(key, updated.clone());
-            if ex.imp.type_id != new_type_id {
-                next.remove_typed(ex.imp.type_id, realm, ex.imp.id);
+            if let Some(old_tid) = ex.imp.typed_key
+                && typed_key != Some(old_tid)
+            {
+                next.remove_typed(old_tid, realm, ex.imp.id);
             }
-            next.insert_typed(
-                new_type_id,
-                realm,
-                owner.is_root_realm(name, realm),
-                updated,
-            );
+            if let Some(tid) = typed_key
+                && ex.imp.typed_key == Some(tid)
+            {
+                next.insert_typed(tid, realm, owner.is_root_realm(name, realm), updated);
+            }
             self.inner.snapshot.store(Arc::new(next));
         }
         self.inner.notify_service_change(&owner, name, realm);
@@ -788,7 +806,7 @@ impl ServiceRegistry {
         let val: AnyArc = service;
         self.provide_inner(
             S::NAME.to_owned(),
-            TypeId::of::<S>(),
+            Some(TypeId::of::<S>()),
             ServiceStorage::Singleton(RwLock::new(Arc::clone(&val))),
             ServiceEntryKind::Eager(val),
             Some(Arc::new(move |c| s.check(c))),
@@ -803,7 +821,7 @@ impl ServiceRegistry {
         let val: AnyArc = value;
         self.provide_inner(
             name.into(),
-            TypeId::of::<T>(),
+            None,
             ServiceStorage::Singleton(RwLock::new(Arc::clone(&val))),
             ServiceEntryKind::Eager(val),
             None,
@@ -814,7 +832,17 @@ impl ServiceRegistry {
         &self,
         factory: F,
     ) -> Result<Disposable, CoreError> {
-        self.provide_factory_named(S::NAME, factory)
+        self.provide_inner(
+            S::NAME.to_owned(),
+            Some(TypeId::of::<S>()),
+            ServiceStorage::Factory {
+                init: OnceLock::new(),
+                factory: Mutex::new(Some(Box::new(move |c| factory(c) as AnyArc))),
+                override_val: RwLock::new(None),
+            },
+            ServiceEntryKind::Lazy,
+            None,
+        )
     }
 
     pub fn provide_factory_named<
@@ -827,7 +855,7 @@ impl ServiceRegistry {
     ) -> Result<Disposable, CoreError> {
         self.provide_inner(
             name.into(),
-            TypeId::of::<T>(),
+            None,
             ServiceStorage::Factory {
                 init: OnceLock::new(),
                 factory: Mutex::new(Some(Box::new(move |c| factory(c) as AnyArc))),
@@ -842,7 +870,13 @@ impl ServiceRegistry {
         &self,
         factory: F,
     ) -> Result<Disposable, CoreError> {
-        self.provide_transient_named(S::NAME, factory)
+        self.provide_inner(
+            S::NAME.to_owned(),
+            Some(TypeId::of::<S>()),
+            ServiceStorage::Transient(Arc::new(move |c| factory(c) as AnyArc)),
+            ServiceEntryKind::Transient,
+            None,
+        )
     }
 
     pub fn provide_transient_named<
@@ -855,7 +889,7 @@ impl ServiceRegistry {
     ) -> Result<Disposable, CoreError> {
         self.provide_inner(
             name.into(),
-            TypeId::of::<T>(),
+            None,
             ServiceStorage::Transient(Arc::new(move |c| factory(c) as AnyArc)),
             ServiceEntryKind::Transient,
             None,
@@ -911,18 +945,28 @@ impl ServiceRegistry {
     fn provide_inner(
         &self,
         name: String,
-        type_id: TypeId,
+        typed_key: Option<TypeId>,
         storage: ServiceStorage,
         kind: ServiceEntryKind,
         check: Option<CheckFn>,
     ) -> Result<Disposable, CoreError> {
         let owner = self.ctx.use_site();
-        let realm = owner.realm_of_or_init_typed(&name, type_id);
+        let realm = match typed_key {
+            Some(tid) => owner.realm_of_or_init_typed(&name, tid),
+            None => owner.realm_of_or_init(&name),
+        };
         let is_root_realm = owner.is_root_realm(&name, realm);
         if !owner.fiber().is_root() {
             owner.root().components().validate_provide(&owner, &name)?;
         }
-        let imp = ServiceImpl::new(name.clone(), type_id, storage, owner.clone(), realm, check);
+        let imp = ServiceImpl::new(
+            name.clone(),
+            typed_key,
+            storage,
+            owner.clone(),
+            realm,
+            check,
+        );
         let entry = ServiceEntry {
             imp: Arc::clone(&imp),
             kind,
@@ -954,7 +998,9 @@ impl ServiceRegistry {
                     }
                     let mut next = (**cur).clone();
                     next.by_realm.insert((name.clone(), realm), entry.clone());
-                    next.insert_typed(type_id, realm, is_root_realm, entry);
+                    if let Some(tid) = typed_key {
+                        next.insert_typed(tid, realm, is_root_realm, entry);
+                    }
                     inner.snapshot.store(Arc::new(next));
                 }
                 owner_e.fiber().add_provision(Arc::clone(&imp));
