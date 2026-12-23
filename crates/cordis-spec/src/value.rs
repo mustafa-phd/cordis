@@ -1,7 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::ops::Deref;
-
-use serde::{Deserialize, Serialize};
 
 const OBJECT_INDEX_THRESHOLD: usize = 8;
 
@@ -12,123 +11,71 @@ pub struct ConfigObject {
 }
 
 impl ConfigObject {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
-    let mut map = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| HashMap::with_capacity(entries.len()));
-    let mut len = 0;
-    for i in 0..entries.len() {
-      let existing = match &map {
-        Some(m) => m.get(&entries[i].0).copied(),
-        None => entries[..len].iter().position(|(k, _)| k == &entries[i].0),
-      };
-      if let Some(pos) = existing {
-        entries.swap(pos, i);
-      } else {
-        if let Some(m) = &mut map {
-          m.insert(entries[i].0.clone(), len);
-        }
-        if len != i {
-          entries.swap(len, i);
-        }
-        len += 1;
-      }
-    }
-    entries.truncate(len);
-    Self { entries, index: map.filter(|_| len > OBJECT_INDEX_THRESHOLD) }
-  }
-  pub fn as_slice(&self) -> &[(String, ConfigValue)] {
-    &self.entries
-  }
-  pub fn into_entries(self) -> Vec<(String, ConfigValue)> {
-    self.entries
-  }
-  fn rebuild_index(&mut self) {
-    self.index = Some(self.entries.iter().enumerate().map(|(pos, (k, _))| (k.clone(), pos)).collect());
-  }
-  #[inline]
-  fn pos(&self, key: &str) -> Option<usize> {
-    match &self.index {
-      Some(map) => map.get(key).copied(),
-      None => self.entries.iter().position(|(k, _)| k == key),
-    }
-  }
-  pub fn get(&self, key: &str) -> Option<&ConfigValue> {
-    self.pos(key).map(|p| &self.entries[p].1)
-  }
-  pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
-    self.pos(key).map(|p| &mut self.entries[p].1)
-  }
-  pub fn contains_key(&self, key: &str) -> bool {
-    self.pos(key).is_some()
-  }
-  pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
-    let key = key.into();
-    if let Some(pos) = self.pos(&key) {
-      self.entries[pos].1 = value;
-      return;
-    }
-    let pos = self.entries.len();
-    if let Some(ref mut map) = self.index {
-      map.insert(key.clone(), pos);
-    }
-    self.entries.push((key, value));
-    if self.index.is_none() && self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      self.rebuild_index();
-    }
-  }
-  pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-    let idx = self.pos(key)?;
-    let removed = self.entries.swap_remove(idx).1;
-    if let Some(ref mut map) = self.index {
-      if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
-        self.index = None;
-      } else {
-        map.remove(key);
-        if let Some((moved_key, _)) = self.entries.get(idx)
-          && let Some(slot) = map.get_mut(moved_key)
-        {
-          *slot = idx;
+  spec_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn as_slice(&self) -> &[(String, ConfigValue)] { &self.entries }
+    pub fn into_entries(self) -> Vec<(String, ConfigValue)> { self.entries }
+    fn rebuild_index(&mut self) { self.index = Some(self.entries.iter().enumerate().map(|(pos, (k, _))| (k.clone(), pos)).collect()); }
+    #[inline] fn pos(&self, key: &str) -> Option<usize> { match &self.index { Some(map) => map.get(key).copied(), None => self.entries.iter().position(|(k, _)| k == key) } }
+    pub fn get(&self, key: &str) -> Option<&ConfigValue> { self.pos(key).map(|p| &self.entries[p].1) }
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.pos(key).map(|p| &mut self.entries[p].1) }
+    pub fn contains_key(&self, key: &str) -> bool { self.pos(key).is_some() }
+    pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
+      let mut map = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| HashMap::with_capacity(entries.len()));
+      let mut len = 0;
+      for i in 0..entries.len() {
+        let existing = match &map { Some(m) => m.get(&entries[i].0).copied(), None => entries[..len].iter().position(|(k, _)| k == &entries[i].0) };
+        if let Some(pos) = existing { entries.swap(pos, i); } else {
+          if let Some(m) = &mut map { m.insert(entries[i].0.clone(), len); }
+          if len != i { entries.swap(len, i); }
+          len += 1;
         }
       }
+      entries.truncate(len);
+      Self { entries, index: map.filter(|_| len > OBJECT_INDEX_THRESHOLD) }
     }
-    Some(removed)
+    pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
+      let key = key.into();
+      if let Some(pos) = self.pos(&key) { self.entries[pos].1 = value; return; }
+      let pos = self.entries.len();
+      if let Some(ref mut map) = self.index { map.insert(key.clone(), pos); }
+      self.entries.push((key, value));
+      if self.index.is_none() && self.entries.len() > OBJECT_INDEX_THRESHOLD { self.rebuild_index(); }
+    }
+    pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
+      let idx = self.pos(key)?;
+      let removed = self.entries.swap_remove(idx).1;
+      if let Some(ref mut map) = self.index {
+        if self.entries.len() <= OBJECT_INDEX_THRESHOLD { self.index = None; } else {
+          map.remove(key);
+          if let Some((moved_key, _)) = self.entries.get(idx) && let Some(slot) = map.get_mut(moved_key) { *slot = idx; }
+        }
+      }
+      Some(removed)
+    }
   }
 }
 
 impl PartialEq for ConfigObject {
-  fn eq(&self, other: &Self) -> bool {
-    self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| deep_equal(v, ov)))
-  }
+  spec_methods! { fn eq(&self, other: &Self) -> bool { self.len() == other.len() && self.entries.iter().all(|(k, v)| other.get(k).is_some_and(|ov| deep_equal(v, ov))) } }
 }
 impl Deref for ConfigObject {
   type Target = [(String, ConfigValue)];
-  fn deref(&self) -> &Self::Target {
-    &self.entries
-  }
+  spec_methods! { fn deref(&self) -> &Self::Target { &self.entries } }
 }
 impl From<Vec<(String, ConfigValue)>> for ConfigObject {
-  fn from(entries: Vec<(String, ConfigValue)>) -> Self {
-    Self::from_entries(entries)
-  }
+  spec_methods! { fn from(entries: Vec<(String, ConfigValue)>) -> Self { Self::from_entries(entries) } }
 }
 impl<'a> IntoIterator for &'a ConfigObject {
   type Item = &'a (String, ConfigValue);
   type IntoIter = std::slice::Iter<'a, (String, ConfigValue)>;
-  fn into_iter(self) -> Self::IntoIter {
-    self.entries.iter()
-  }
+  spec_methods! { fn into_iter(self) -> Self::IntoIter { self.entries.iter() } }
 }
 impl Serialize for ConfigObject {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    self.entries.serialize(s)
-  }
+  spec_methods! { fn serialize[S: serde::Serializer](&self, s: S) -> Result<S::Ok, S::Error> { self.entries.serialize(s) } }
 }
 impl<'de> Deserialize<'de> for ConfigObject {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    Vec::<(String, ConfigValue)>::deserialize(d).map(Self::from_entries)
-  }
+  spec_methods! { fn deserialize[D: serde::Deserializer<'de>](d: D) -> Result<Self, D::Error> { Vec::<(String, ConfigValue)>::deserialize(d).map(Self::from_entries) } }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -147,49 +94,35 @@ pub enum ConfigValue {
   Array(Vec<ConfigValue>),
   Object(ConfigObject),
 }
-
 impl PartialEq for ConfigValue {
-  fn eq(&self, other: &Self) -> bool {
-    deep_equal(self, other)
-  }
+  spec_methods! { fn eq(&self, other: &Self) -> bool { deep_equal(self, other) } }
 }
 
 macro_rules! variant_access {
-    (ref: $($fn:ident => $var:ident : $ret:ty),*; mut: $($mfn:ident => $mvar:ident : $mret:ty),*; fwd: $($f:ident($($p:tt)*) -> $r:ty { $b:expr })*) => {
-        $(pub fn $fn(&self) -> Option<$ret> { match self { Self::$var(v) => Some(v), _ => None } })*
-        $(pub fn $mfn(&mut self) -> Option<$mret> { match self { Self::$mvar(v) => Some(v), _ => None } })*
-        $(pub fn $f($($p)*) -> $r { $b })*
-    };
+  (ref: $($fn:ident => $var:ident : $ret:ty),*; mut: $($mfn:ident => $mvar:ident : $mret:ty),*; fwd: $($f:ident($($p:tt)*) -> $r:ty { $b:expr })*) => {
+    $(pub fn $fn(&self) -> Option<$ret> { match self { Self::$var(v) => Some(v), _ => None } })*
+    $(pub fn $mfn(&mut self) -> Option<$mret> { match self { Self::$mvar(v) => Some(v), _ => None } })*
+    $(pub fn $f($($p)*) -> $r { $b })*
+  };
 }
 
 impl ConfigValue {
-  pub fn kind(&self) -> &'static str {
-    match self {
-      Self::Null => "null",
-      Self::Bool(_) => "boolean",
-      Self::Int(_) | Self::Float(_) => "number",
-      Self::String(_) => "string",
-      Self::Array(_) => "array",
-      Self::Object(_) => "object",
-    }
+  spec_methods! {
+    pub fn kind(&self) -> &'static str { match self { Self::Null => "null", Self::Bool(_) => "boolean", Self::Int(_) | Self::Float(_) => "number", Self::String(_) => "string", Self::Array(_) => "array", Self::Object(_) => "object" } }
+    pub fn object(entries: impl Into<ConfigObject>) -> Self { Self::Object(entries.into()) }
   }
-
-  pub fn object(entries: impl Into<ConfigObject>) -> Self {
-    Self::Object(entries.into())
-  }
-
   variant_access!(
-      ref: as_object_ref => Object: &ConfigObject, as_array => Array: &[ConfigValue], as_str => String: &str;
-      mut: as_object_mut => Object: &mut ConfigObject, as_array_mut => Array: &mut Vec<ConfigValue>;
-      fwd:
-          as_object(&self) -> Option<&[(String, ConfigValue)]> { self.as_object_ref().map(|o| &**o) }
-          get(&self, key: &str) -> Option<&ConfigValue> { self.as_object_ref()?.get(key) }
-          get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.as_object_mut()?.get_mut(key) }
-          remove_field(&mut self, key: &str) -> Option<ConfigValue> { self.as_object_mut()?.remove(key) }
-          has_field(&self, key: &str) -> bool { self.as_object_ref().is_some_and(|e| e.contains_key(key)) }
-          spec_id(&self) -> Option<&str> { self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty()) }
-          spec_name(&self) -> Option<&str> { self.get("name").and_then(Self::as_str) }
-          set_field(&mut self, key: impl Into<String>, value: ConfigValue) -> () { if let Some(e) = self.as_object_mut() { e.insert(key, value); } }
+    ref: as_object_ref => Object: &ConfigObject, as_array => Array: &[ConfigValue], as_str => String: &str;
+    mut: as_object_mut => Object: &mut ConfigObject, as_array_mut => Array: &mut Vec<ConfigValue>;
+    fwd:
+      as_object(&self) -> Option<&[(String, ConfigValue)]> { self.as_object_ref().map(|o| &**o) }
+      get(&self, key: &str) -> Option<&ConfigValue> { self.as_object_ref()?.get(key) }
+      get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.as_object_mut()?.get_mut(key) }
+      remove_field(&mut self, key: &str) -> Option<ConfigValue> { self.as_object_mut()?.remove(key) }
+      has_field(&self, key: &str) -> bool { self.as_object_ref().is_some_and(|e| e.contains_key(key)) }
+      spec_id(&self) -> Option<&str> { self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty()) }
+      spec_name(&self) -> Option<&str> { self.get("name").and_then(Self::as_str) }
+      set_field(&mut self, key: impl Into<String>, value: ConfigValue) -> () { if let Some(e) = self.as_object_mut() { e.insert(key, value); } }
   );
 }
 

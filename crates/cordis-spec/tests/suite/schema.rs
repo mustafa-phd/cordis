@@ -576,3 +576,142 @@ fn resolve_respects_max_schema_depth_with_nested_defaults() {
   let errs = too_deep_schema.resolve(&too_deep_val).unwrap_err();
   assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
 }
+
+#[test]
+fn compiled_schema_matches_schema_type_on_nested_defaults_and_resolve_typed() {
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct Endpoint {
+    url: String,
+    #[serde(rename = "timeoutMs")]
+    timeout_ms: u32,
+  }
+  #[derive(Debug, PartialEq, serde::Deserialize)]
+  struct RootCfg {
+    host: String,
+    endpoints: Vec<Endpoint>,
+    services: BTreeMap<String, Endpoint>,
+    note: Option<String>,
+  }
+
+  let endpoint = SchemaType::object().field("url", String::schema(), true).field_with_default("timeoutMs", u32::schema(), ConfigValue::Int(5000)).build();
+  let schema = SchemaType::object()
+    .field_with_default("host", String::schema(), ConfigValue::String("127.0.0.1".into()))
+    .field("endpoints", SchemaType::Array { items: Box::new(endpoint.clone()), max_items: Some(4) }, true)
+    .field("services", SchemaType::Map { values: Box::new(endpoint) }, true)
+    .field("note", SchemaType::Optional { inner: Box::new(String::schema()) }, false)
+    .build();
+  let compiled: cordis_spec::CompiledSchema = schema.compile();
+
+  let input = ConfigValue::object(vec![
+    ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::String("https://a.test".into()))])])),
+    ("services".into(), ConfigValue::object(vec![("svc".into(), ConfigValue::object(vec![("url".into(), ConfigValue::String("https://s.test".into()))]))])),
+  ]);
+  assert_eq!(compiled.resolve(&input), schema.resolve(&input));
+  let from_schema: RootCfg = schema.resolve_typed(&input).expect("schema resolve_typed");
+  let from_compiled: RootCfg = compiled.resolve_typed(&input).expect("compiled resolve_typed");
+  assert_eq!(from_compiled, from_schema);
+  assert_eq!(from_compiled.host, "127.0.0.1");
+  assert_eq!(from_compiled.endpoints[0].timeout_ms, 5000);
+  assert_eq!(from_compiled.services["svc"].timeout_ms, 5000);
+
+  // Already-populated input preserves exact values and field ordering without cloning regressions.
+  let populated = compiled.resolve(&input).unwrap();
+  assert_eq!(compiled.resolve(&populated), schema.resolve(&populated));
+  assert_eq!(compiled.validate(&populated), schema.validate(&populated));
+  assert_eq!(compiled.validate_all(&populated), schema.validate_all(&populated));
+
+  // Invalid input produces identical multi-error diagnostics and paths.
+  let bad = ConfigValue::object(vec![
+    ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::Int(1))])])),
+    ("services".into(), ConfigValue::object(vec![("svc".into(), ConfigValue::object(vec![]))])),
+    ("extra".into(), ConfigValue::Bool(true)),
+  ]);
+  assert_eq!(compiled.validate(&bad), schema.validate(&bad));
+  assert_eq!(compiled.validate_all(&bad), schema.validate_all(&bad));
+  assert_eq!(compiled.validate_all_at(&bad, "$.root"), schema.validate_all_at(&bad, "$.root"));
+  assert_eq!(compiled.resolve(&bad), schema.resolve(&bad));
+}
+
+#[test]
+fn union_structural_prefilter_mixed_variants_and_failure_diagnostics_parity() {
+  let v_defaulted_req = SchemaType::object().field_with_default("a_default", u16::schema(), ConfigValue::Int(80)).field("z_required", String::schema(), true).build();
+  let v_other_obj = SchemaType::object().field("token", String::schema(), true).field_with_default("ttl", u32::schema(), ConfigValue::Int(60)).build();
+  let v_opt_num = SchemaType::Optional { inner: Box::new(SchemaType::Number { min: Some(1.0), max: Some(10.0), integer: true }) };
+  let v_arr = SchemaType::Array { items: Box::new(String::schema()), max_items: Some(2) };
+  let union = SchemaType::Union { variants: vec![v_defaulted_req, v_other_obj, v_opt_num, v_arr] };
+  let compiled = union.compile();
+
+  // Matches second variant even though first variant has an alphabetically earlier default field.
+  let tok = ConfigValue::object(vec![("token".into(), ConfigValue::String("xyz".into()))]);
+  let resolved = union.resolve(&tok).expect("union resolve token");
+  assert_eq!(compiled.resolve(&tok).expect("compiled union resolve token"), resolved);
+  assert_eq!(resolved.get("ttl"), Some(&ConfigValue::Int(60)));
+  assert_eq!(resolved.get("a_default"), None);
+
+  // Null matches Optional variant via kind bucket without cloning.
+  assert_eq!(union.resolve(&ConfigValue::Null), Ok(ConfigValue::Null));
+  assert_eq!(compiled.resolve(&ConfigValue::Null), Ok(ConfigValue::Null));
+
+  // Valid array within max_items matches fourth variant; oversized array fails all variants identically.
+  let ok_arr = ConfigValue::Array(vec![ConfigValue::String("a".into())]);
+  assert_eq!(compiled.resolve(&ok_arr), union.resolve(&ok_arr));
+  let too_long = ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into()), ConfigValue::String("c".into())]);
+  assert_eq!(compiled.validate_all(&too_long), union.validate_all(&too_long));
+  assert_eq!(compiled.resolve(&too_long), union.resolve(&too_long));
+
+  // Total mismatch on object with nested type error and unknown field produces identical diagnostics.
+  let bad_obj = ConfigValue::object(vec![("z_required".into(), ConfigValue::Int(99))]);
+  assert_eq!(compiled.validate(&bad_obj), union.validate(&bad_obj));
+  assert_eq!(compiled.validate_all(&bad_obj), union.validate_all(&bad_obj));
+  assert_eq!(compiled.resolve(&bad_obj), union.resolve(&bad_obj));
+  let err_msg = &union.resolve(&bad_obj).unwrap_err()[0].message;
+  assert!(err_msg.contains("$.z_required: expected string, got number"), "unexpected: {err_msg}");
+  assert!(err_msg.contains("missing required field \"token\""), "unexpected: {err_msg}");
+
+  // Union variant whose only failure is an invalid default still fails instead of silently accepting.
+  let bad_def_union = SchemaType::Union { variants: vec![SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(-5)).build(), SchemaType::Boolean] };
+  let bad_def_compiled = bad_def_union.compile();
+  let empty = ConfigValue::object(vec![]);
+  let u_errs = bad_def_union.resolve(&empty).unwrap_err();
+  let c_errs = bad_def_compiled.resolve(&empty).unwrap_err();
+  assert_eq!(c_errs, u_errs);
+  assert!(u_errs[0].message.contains("below the minimum"), "unexpected: {u_errs:?}");
+
+  // Empty union fails identically.
+  let empty_union = SchemaType::Union { variants: vec![] };
+  assert_eq!(empty_union.compile().resolve(&ConfigValue::Null), empty_union.resolve(&ConfigValue::Null));
+}
+
+#[test]
+fn compiled_schema_enforces_max_schema_depth_and_large_one_of_parity() {
+  // MAX_SCHEMA_DEPTH parity (both below and above limit).
+  let mut ok_schema = SchemaType::object().field_with_default("v", u32::schema(), ConfigValue::Int(42)).build();
+  let mut ok_val = ConfigValue::object(vec![]);
+  for _ in 0..(MAX_SCHEMA_DEPTH - 2) {
+    ok_schema = SchemaType::Array { items: Box::new(ok_schema), max_items: None };
+    ok_val = ConfigValue::Array(vec![ok_val]);
+  }
+  assert_eq!(ok_schema.compile().resolve(&ok_val), ok_schema.resolve(&ok_val));
+
+  let too_deep_schema = SchemaType::Array { items: Box::new(SchemaType::Array { items: Box::new(ok_schema), max_items: None }), max_items: None };
+  let too_deep_val = ConfigValue::Array(vec![ConfigValue::Array(vec![ok_val])]);
+  let too_deep_compiled = too_deep_schema.compile();
+  assert_eq!(too_deep_compiled.validate(&too_deep_val), too_deep_schema.validate(&too_deep_val));
+  assert_eq!(too_deep_compiled.validate_all(&too_deep_val), too_deep_schema.validate_all(&too_deep_val));
+  assert_eq!(too_deep_compiled.resolve(&too_deep_val), too_deep_schema.resolve(&too_deep_val));
+
+  // Large one_of (1024 entries): exact parity on hit (first, middle, last) and miss.
+  let values: Vec<String> = (0..1024).map(|i| format!("variant_{i:04}")).collect();
+  let one_of_schema = SchemaType::String { min_len: Some(1), max_len: Some(32), one_of: Some(values) };
+  let compiled = one_of_schema.compile();
+  for probe in ["variant_0000", "variant_0512", "variant_1023"] {
+    let val = ConfigValue::String(probe.into());
+    assert!(one_of_schema.validate(&val).is_ok());
+    assert!(compiled.validate(&val).is_ok());
+    assert_eq!(compiled.resolve(&val), Ok(val));
+  }
+  let miss = ConfigValue::String("variant_9999".into());
+  assert_eq!(compiled.validate(&miss), one_of_schema.validate(&miss));
+  assert_eq!(compiled.validate_all(&miss), one_of_schema.validate_all(&miss));
+  assert_eq!(compiled.resolve(&miss), one_of_schema.resolve(&miss));
+}

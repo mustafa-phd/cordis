@@ -2,12 +2,13 @@
 
 mod escape;
 
+#[cfg(not(target_arch = "wasm32"))]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use cordis_core::{
-  codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard},
-  lock::lock,
-};
+use cordis_core::lock::lock;
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard};
+use cordis_package_wasm::wire::services::http::is_valid_http_token;
 pub use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
 pub use escape::*;
 use futures_util::{
@@ -27,6 +28,7 @@ use std::{
 };
 
 pub const DEFAULT_MAX_ISLAND_PROPS_BYTES: usize = 1024 * 1024;
+pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -199,14 +201,43 @@ fn dedupe_push<T>(out: &mut Vec<T>, idx: &mut HeadIdx, k: Option<HeadKey>, x: T)
     out.push(x);
   }
 }
+fn drop_nested(v: Vec<Html>) {
+  let mut stack = v;
+  while let Some(node) = stack.pop() {
+    match node {
+      Html::Fragment(children) | Html::Head(children) | Html::Element(_, _, children) => stack.extend(children),
+      Html::Island(_, _, _, child) => stack.push(*child),
+      Html::Suspense(fb, err_fb, _) => {
+        stack.push(*fb);
+        if let Some(efb) = err_fb {
+          stack.push(*efb);
+        }
+      }
+      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+    }
+  }
+}
 #[derive(Default)]
 struct HeadCollector(Vec<Html>, HeadIdx);
 impl HeadCollector {
   fn extend(&mut self, items: impl IntoIterator<Item = Html>) {
-    for n in items {
-      match n {
+    let mut stack = Vec::new();
+    for root in items {
+      match root {
         Html::Empty => {}
-        Html::Fragment(v) | Html::Head(v) => self.extend(v),
+        Html::Fragment(v) | Html::Head(v) => {
+          stack.extend(v.into_iter().rev().map(|n| (1usize, n)));
+          while let Some((depth, n)) = stack.pop() {
+            match n {
+              Html::Empty => {}
+              Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => {
+                stack.extend(v.into_iter().rev().map(|c| (depth + 1, c)));
+              }
+              Html::Fragment(v) | Html::Head(v) => drop_nested(v),
+              o => dedupe_push(&mut self.0, &mut self.1, head_key(&o), o),
+            }
+          }
+        }
         o => dedupe_push(&mut self.0, &mut self.1, head_key(&o), o),
       }
     }
@@ -471,6 +502,10 @@ impl PartialEq for ResponseMeta {
 }
 impl Eq for ResponseMeta {}
 
+fn is_valid_header_value(value: &str) -> bool {
+  value.bytes().all(|b| !b.is_ascii_control())
+}
+
 impl ResponseMeta {
   pub fn new() -> Self {
     Self::default()
@@ -487,7 +522,7 @@ impl ResponseMeta {
     true
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
-    if name.is_empty() {
+    if !is_valid_http_token(&name) || !is_valid_header_value(&value) {
       return false;
     }
     let mut g = lock(&self.0);
@@ -507,7 +542,8 @@ impl ResponseMeta {
     self.push_header(name.into(), value.into(), false)
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
-    if !(300..=399).contains(&status) {
+    let location = location.into();
+    if !(300..=399).contains(&status) || !is_valid_header_value(&location) {
       return false;
     }
     let mut g = lock(&self.0);
@@ -516,7 +552,7 @@ impl ResponseMeta {
     }
     g.status = Some(status);
     g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case("location"));
-    g.headers.push((true, "location".into(), location.into()));
+    g.headers.push((true, "location".into(), location));
     true
   }
   pub fn seal(&self) {
@@ -539,9 +575,28 @@ impl ResponseMeta {
   }
 }
 
+/// Controls how [`RenderOptions::for_request`] populates per-request CSP nonces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoncePolicy {
+  /// Generate a fresh 128-bit cryptographic nonce on every [`RenderOptions::for_request`] call.
+  #[default]
+  PerRequest,
+  /// Do not generate a nonce automatically in [`RenderOptions::for_request`].
+  Disabled,
+}
+
+/// Generates a fresh 128-bit cryptographic CSP nonce encoded as URL-safe base64 without padding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn generate_csp_nonce() -> String {
+  let mut bytes = [0u8; 16];
+  getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+  URL_SAFE_NO_PAD.encode(bytes)
+}
+
 #[derive(Clone)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
+  pub nonce_policy: NoncePolicy,
   pub error_mode: ErrorMode,
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
@@ -553,6 +608,7 @@ impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("RenderOptions")
       .field("nonce", &self.nonce)
+      .field("nonce_policy", &self.nonce_policy)
       .field("error_mode", &self.error_mode)
       .field("streaming_mode", &self.streaming_mode)
       .field("boundary_timeout", &self.boundary_timeout)
@@ -566,6 +622,7 @@ impl Default for RenderOptions {
   fn default() -> Self {
     Self {
       nonce: None,
+      nonce_policy: NoncePolicy::PerRequest,
       error_mode: ErrorMode::Fallback,
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
@@ -583,6 +640,10 @@ impl RenderOptions {
     self.nonce = Some(n.into());
     self
   }
+  pub fn with_nonce_policy(mut self, policy: NoncePolicy) -> Self {
+    self.nonce_policy = policy;
+    self
+  }
   pub fn with_error_mode(mut self, m: ErrorMode) -> Self {
     self.error_mode = m;
     self
@@ -598,6 +659,21 @@ impl RenderOptions {
   pub fn for_request(&self) -> Self {
     let mut copy = self.clone();
     copy.response = ResponseMeta::new();
+    match self.nonce_policy {
+      NoncePolicy::PerRequest => {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          copy.nonce = Some(generate_csp_nonce());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          copy.nonce = None;
+        }
+      }
+      NoncePolicy::Disabled => {
+        copy.nonce = None;
+      }
+    }
     copy
   }
 }

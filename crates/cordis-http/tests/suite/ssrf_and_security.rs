@@ -717,8 +717,7 @@ mod tls_downgrade {
 
   use cordis_core::Context;
   use cordis_fs::Fs;
-  use cordis_http::{CookieStore, Http, HttpConfig, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode};
-  use url::Url;
+  use cordis_http::{Http, HttpConfig, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode};
 
   use crate::common::spawn_http_server;
   use crate::common::tls_pki::{TEST_CA_CERT_PEM, build_default_tls_server_config, spawn_tls_raw_server};
@@ -818,42 +817,6 @@ mod tls_downgrade {
       assert!(!plain_reqs[0].1.contains_key("authorization"), "Authorization header MUST be stripped on HTTPS->HTTP same-host downgrade");
       assert!(!plain_reqs[0].1.contains_key("cookie"), "Cookie header MUST be stripped on HTTPS->HTTP same-host downgrade");
       assert_eq!(plain_reqs[0].1.get("x-trace-id").map(String::as_str), Some("trace-123"), "non-sensitive headers should remain intact");
-    }
-
-    struct SecureCookieStore(Mutex<Vec<(String, bool)>>);
-    impl CookieStore for SecureCookieStore {
-      fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
-        let guard = self.0.lock().unwrap();
-        let is_https = url.scheme() == "https";
-        let pairs: Vec<&str> = guard.iter().filter(|(_, secure)| !*secure || is_https).map(|(p, _)| p.as_str()).collect();
-        if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
-      }
-      fn store_response_cookies(&self, _url: &Url, set_cookie_headers: &[String]) {
-        let mut guard = self.0.lock().unwrap();
-        for hdr in set_cookie_headers {
-          let pair = hdr.split(';').next().unwrap_or(hdr).trim().to_string();
-          let secure = hdr.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("secure"));
-          guard.push((pair, secure));
-        }
-      }
-    }
-    let jar = Arc::new(SecureCookieStore(Mutex::new(Vec::new())));
-    let resp2 = http
-      .get(format!("https://127.0.0.1:{tls_port}/set-secure-cookie-and-downgrade"))
-      .redirect(RedirectMode::Follow)
-      .cookie_store(Arc::clone(&jar) as Arc<dyn CookieStore>)
-      .send()
-      .await
-      .expect("HTTPS->HTTP redirect with cookie jar must complete");
-    assert_eq!(resp2.status, 200);
-    assert_eq!(resp2.text().await.unwrap(), "downgraded-ok");
-
-    let https_url = Url::parse(&format!("https://127.0.0.1:{tls_port}/target")).unwrap();
-    assert_eq!(jar.cookie_header_for_url(&https_url).as_deref(), Some("secure_sess=top-secret-jar"), "jar must retain Secure cookie for HTTPS origin");
-    {
-      let plain_reqs = plain_captured.lock().unwrap();
-      assert_eq!(plain_reqs.len(), 2);
-      assert!(!plain_reqs[1].1.contains_key("cookie"), "Secure cookie from jar MUST NOT be sent to downgraded HTTP hop");
     }
 
     ctx.fiber().dispose().await.unwrap();

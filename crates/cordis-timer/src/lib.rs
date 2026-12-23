@@ -13,6 +13,14 @@ pub use cron::{CronError, CronSchedule, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS
 #[cfg(not(target_arch = "wasm32"))]
 pub use service::{TimerHandle, TimerService};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OverlapPolicy {
+  #[default]
+  SkipIfRunning,
+  Concurrent,
+  CancelPrevious,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NamedTimerInfo {
   pub name: String,

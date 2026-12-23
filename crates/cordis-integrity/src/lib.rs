@@ -13,11 +13,16 @@ use sha2::{Digest, Sha256};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+pub mod codec;
 #[cfg(feature = "ledger")]
 pub mod ledger;
 #[cfg(feature = "pqc")]
 pub mod pqc;
 
+pub use codec::{
+  DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, HexDecodeError, PostcardCodec, PostcardDecodeError, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_bounded,
+  decode_postcard_with_limits, encode_hex_lower, encode_postcard, hex_nibble,
+};
 #[cfg(feature = "ledger")]
 pub use ledger::*;
 #[cfg(feature = "pqc")]
@@ -43,6 +48,10 @@ pub enum IntegrityError {
   EntryHashMismatch { index: usize, expected: Blake3Hash, actual: Blake3Hash },
   DigestMismatch { label: String, expected: Blake3Hash, actual: Blake3Hash },
   LimitExceeded { kind: &'static str, limit: usize, actual: usize },
+  MerkleEntryEvicted { seq: u64, evicted_count: u64 },
+  MerkleSequenceOutOfRange { seq: u64, tree_size: u64 },
+  MerkleProofUnavailable(String),
+  InvalidMerkleProof(String),
 }
 
 impl fmt::Display for IntegrityError {
@@ -63,6 +72,10 @@ impl fmt::Display for IntegrityError {
       Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
       Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
       Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
+      Self::MerkleEntryEvicted { seq, evicted_count } => write!(f, "ledger entry {seq} was evicted (evicted_count={evicted_count})"),
+      Self::MerkleSequenceOutOfRange { seq, tree_size } => write!(f, "ledger sequence {seq} out of range for tree size {tree_size}"),
+      Self::MerkleProofUnavailable(m) => write!(f, "merkle proof unavailable: {m}"),
+      Self::InvalidMerkleProof(m) => write!(f, "invalid merkle proof: {m}"),
     }
   }
 }
@@ -110,7 +123,7 @@ pub fn blake3_hash_postcard<T: Serialize>(v: &T) -> Result<Blake3Hash, Integrity
 
 #[inline]
 pub fn sha256_hex(d: &[u8]) -> String {
-  cordis_core::codec::encode_hex_lower(&sha256_bytes(d))
+  crate::codec::encode_hex_lower(&sha256_bytes(d))
 }
 
 #[inline]
@@ -141,11 +154,11 @@ impl Blake3Hash {
   }
 
   pub fn to_hex(&self) -> String {
-    cordis_core::codec::encode_hex_lower(&self.0)
+    crate::codec::encode_hex_lower(&self.0)
   }
 
   pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
-    cordis_core::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
+    crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
   }
 }
 

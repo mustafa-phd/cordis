@@ -84,7 +84,7 @@ async fn cors_preflight_and_origin_policies() {
   assert_eq!(bad_tab.status, 400);
   assert!(bad_tab.headers().get("access-control-allow-headers").is_none());
 
-  for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\r\nX-Injected: evil"] {
+  for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
     let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
     let raw_req = format!(
       "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",

@@ -1,22 +1,2188 @@
-pub mod body;
-pub mod config;
-pub mod service;
-pub mod ssrf;
-pub mod transport;
+#![forbid(unsafe_code)]
+//! Pure-Rust HTTP and SSE client service (`std:http`) built on `ntex`.
 
-pub mod sse {
-  pub use crate::body::{SseEvent, SseStream};
-}
+pub mod client;
+pub mod security;
 
-pub mod types {
-  pub use crate::service::{AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url};
-}
-
-pub use body::*;
+pub use self as config;
 pub use bytes::Bytes;
-pub use config::*;
+pub use client::*;
 #[cfg(not(target_arch = "wasm32"))]
 pub use cordis_core::LruCache;
-pub use service::*;
-pub use ssrf::*;
-pub use transport::*;
+pub use security as ssrf;
+pub use security::*;
+
+pub mod sse {
+  pub use crate::{SseEvent, SseStream};
+}
+pub mod types {
+  pub use crate::{AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url};
+}
+
+use std::any::Any;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::future::Future;
+use std::net::SocketAddr;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::task::{Context as TaskContext, Poll};
+use std::time::{Duration, SystemTime};
+
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
+pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
+use cordis_core::{AsyncCascadeMode, Context, CoreError, Disposable, EffectOutput, EventKey};
+use cordis_fs::Fs;
+use futures_util::stream::{self, Stream, StreamExt};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use url::Url;
+
+pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
+const DEFAULT_MAX_REDIRECTS: usize = 20;
+#[cfg(feature = "compression")]
+const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+#[cfg(not(feature = "compression"))]
+const AUTO_ACCEPT_ENCODING: &str = "identity";
+#[cfg(not(target_arch = "wasm32"))]
+const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
+
+pub(crate) use cordis_package_wasm::wire::services::http::is_valid_http_token;
+pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
+  s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
+  cordis_fs::decode_percent_strict_result(input)
+}
+pub fn sanitize_url(raw: &str) -> String {
+  Url::parse(raw).map_or_else(
+    |_| {
+      if let Some(s) = raw.find("://") {
+        let rest = &raw[s + 3..];
+        let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        if let Some(at) = rest[..end].rfind('@') {
+          return format!("{}{}", &raw[..s + 3], &rest[at + 1..]);
+        }
+      }
+      raw.to_owned()
+    },
+    |u| sanitize_parsed_url(&u),
+  )
+}
+pub fn sanitize_parsed_url(url: &Url) -> String {
+  if url.username().is_empty() && url.password().is_none() {
+    return url.as_str().to_owned();
+  }
+  let mut c = url.clone();
+  let _ = (c.set_username(""), c.set_password(None));
+  c.into()
+}
+pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
+  cordis_integrity::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")))
+}
+pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
+  cordis_integrity::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}")))
+}
+pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
+  let mut url = Url::parse(raw).or_else(|e1| match base_url {
+    Some(base) => Url::parse(base).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}"))),
+    None => Err(HttpError::invalid_url(format!("invalid URL '{raw}': {e1}"))),
+  })?;
+  if !params.is_empty() {
+    url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+  }
+  Ok(url)
+}
+
+fn lower_key<'a>(k: &'a str, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
+  if !k.bytes().any(|b| b.is_ascii_uppercase()) {
+    Cow::Borrowed(k)
+  } else if k.len() <= buf.len() {
+    for (d, s) in buf.iter_mut().zip(k.bytes()) {
+      *d = s.to_ascii_lowercase();
+    }
+    Cow::Borrowed(std::str::from_utf8(&buf[..k.len()]).unwrap_or(k))
+  } else {
+    Cow::Owned(k.to_ascii_lowercase())
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HttpHeaders {
+  entries: Arc<HashMap<String, Vec<String>>>,
+}
+impl Serialize for HttpHeaders {
+  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    #[derive(Serialize)]
+    struct W<'a> {
+      entries: &'a HashMap<String, Vec<String>>,
+    }
+    W { entries: &self.entries }.serialize(s)
+  }
+}
+impl<'de> Deserialize<'de> for HttpHeaders {
+  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+    #[derive(Deserialize)]
+    struct W {
+      #[serde(default)]
+      entries: HashMap<String, Vec<String>>,
+    }
+    Ok(Self { entries: Arc::new(W::deserialize(d)?.entries) })
+  }
+}
+impl HttpHeaders {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+  pub fn len(&self) -> usize {
+    self.entries.len()
+  }
+  pub fn set(&mut self, k: impl Into<String>, v: impl Into<String>) {
+    Arc::make_mut(&mut self.entries).insert(k.into().to_ascii_lowercase(), vec![v.into()]);
+  }
+  pub fn with(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.set(k, v);
+    self
+  }
+  pub fn append(&mut self, k: impl Into<String>, v: impl Into<String>) {
+    Arc::make_mut(&mut self.entries).entry(k.into().to_ascii_lowercase()).or_default().push(v.into());
+  }
+  pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
+    let mut b = [0u8; 64];
+    Arc::make_mut(&mut self.entries).remove(lower_key(k, &mut b).as_ref())
+  }
+  pub fn contains(&self, k: &str) -> bool {
+    let mut b = [0u8; 64];
+    self.entries.contains_key(lower_key(k, &mut b).as_ref())
+  }
+  pub fn get(&self, k: &str) -> Option<&str> {
+    let mut b = [0u8; 64];
+    self.entries.get(lower_key(k, &mut b).as_ref()).and_then(|v| v.first()).map(String::as_str)
+  }
+  pub fn get_all(&self, k: &str) -> &[String] {
+    let mut b = [0u8; 64];
+    self.entries.get(lower_key(k, &mut b).as_ref()).map_or(&[], Vec::as_slice)
+  }
+  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    self.entries.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HeaderPatchOp {
+  Set(String),
+  Append(String),
+  Omit,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeaderPatch {
+  ops: Vec<(String, HeaderPatchOp)>,
+}
+impl HeaderPatch {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.ops.is_empty()
+  }
+  pub fn entries(&self) -> &[(String, HeaderPatchOp)] {
+    &self.ops
+  }
+  pub fn extend_from(&mut self, other: &Self) {
+    self.ops.extend(other.ops.iter().cloned());
+  }
+  pub fn insert(&mut self, k: impl Into<String>, v: Option<String>) {
+    if let Some(v) = v {
+      self.push_set(k, v);
+    } else {
+      self.push_omit(k);
+    }
+  }
+  pub fn set(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.push_set(k, v);
+    self
+  }
+  pub fn push_set(&mut self, k: impl Into<String>, v: impl Into<String>) {
+    self.ops.push((k.into().to_ascii_lowercase(), HeaderPatchOp::Set(v.into())));
+  }
+  pub fn append(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.push_append(k, v);
+    self
+  }
+  pub fn push_append(&mut self, k: impl Into<String>, v: impl Into<String>) {
+    self.ops.push((k.into().to_ascii_lowercase(), HeaderPatchOp::Append(v.into())));
+  }
+  pub fn omit(mut self, k: impl Into<String>) -> Self {
+    self.push_omit(k);
+    self
+  }
+  pub fn push_omit(&mut self, k: impl Into<String>) {
+    self.ops.push((k.into().to_ascii_lowercase(), HeaderPatchOp::Omit));
+  }
+  pub fn apply_to(&self, target: &mut HttpHeaders) {
+    for (k, op) in &self.ops {
+      match op {
+        HeaderPatchOp::Set(v) => target.set(k.clone(), v.clone()),
+        HeaderPatchOp::Append(v) => target.append(k.clone(), v.clone()),
+        HeaderPatchOp::Omit => {
+          target.remove(k);
+        }
+      }
+    }
+  }
+}
+pub fn merge_headers<'a, I: IntoIterator<Item = &'a HeaderPatch>>(patches: I) -> HttpHeaders {
+  patches.into_iter().fold(HttpHeaders::new(), |mut out, p| {
+    p.apply_to(&mut out);
+    out
+  })
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum RedirectMode {
+  #[default]
+  Follow,
+  Manual,
+  Error,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ResponseType {
+  Json,
+  Text,
+  ArrayBuffer,
+  Blob,
+  Stream,
+  Headers,
+  Custom(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RetryConfig {
+  pub max_retries: Option<u32>,
+  pub delay: Option<u64>,
+  pub max_delay: Option<u64>,
+  pub backoff_factor: Option<f64>,
+  pub jitter: Option<bool>,
+  pub methods: Option<Vec<String>>,
+  pub status_codes: Option<Vec<u16>>,
+}
+impl RetryConfig {
+  pub fn merge(&self, ov: &Self) -> Self {
+    Self {
+      max_retries: ov.max_retries.or(self.max_retries),
+      delay: ov.delay.or(self.delay),
+      max_delay: ov.max_delay.or(self.max_delay),
+      backoff_factor: ov.backoff_factor.or(self.backoff_factor),
+      jitter: ov.jitter.or(self.jitter),
+      methods: ov.methods.clone().or_else(|| self.methods.clone()),
+      status_codes: ov.status_codes.clone().or_else(|| self.status_codes.clone()),
+    }
+  }
+}
+#[derive(Debug, Clone)]
+pub struct ResolvedRetryPolicy {
+  pub max_retries: u32,
+  pub delay: Duration,
+  pub max_delay: Duration,
+  pub backoff_factor: f64,
+  pub jitter: bool,
+  pub methods: HashSet<String>,
+  pub status_codes: HashSet<u16>,
+}
+impl ResolvedRetryPolicy {
+  pub fn allows_method(&self, m: &str) -> bool {
+    self.methods.contains(&m.to_ascii_uppercase())
+  }
+  pub fn allows_status(&self, s: u16) -> bool {
+    self.status_codes.contains(&s)
+  }
+}
+pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
+  ResolvedRetryPolicy {
+    max_retries: cfg.max_retries.unwrap_or(0),
+    delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
+    max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
+    backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
+    jitter: cfg.jitter.unwrap_or(true),
+    methods: cfg.methods.as_ref().map_or_else(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect(), |m| m.iter().map(|s| s.to_ascii_uppercase()).collect()),
+    status_codes: cfg.status_codes.as_ref().map_or_else(|| [408, 429, 500, 502, 503, 504].into_iter().collect(), |s| s.iter().copied().collect()),
+  }
+}
+pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
+  let t = value.trim();
+  t.parse::<u64>().ok().map(Duration::from_secs).or_else(|| Some(httpdate::parse_http_date(t).ok()?.duration_since(now).unwrap_or(Duration::ZERO)))
+}
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+  parse_retry_after_at(value, SystemTime::now())
+}
+pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {
+  let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
+  Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
+}
+pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
+  static SEQ: AtomicU64 = AtomicU64::new(1);
+  let mut h = blake3::Hasher::new();
+  h.update(b"cordis-http:entropy:v1").update(&SEQ.fetch_add(1, Ordering::Relaxed).to_le_bytes());
+  #[cfg(any(not(target_arch = "wasm32"), target_os = "wasi"))]
+  if let Ok(d) = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+    h.update(&d.as_nanos().to_le_bytes());
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  h.update(&std::process::id().to_le_bytes());
+  let bits = u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap_or([0; 8]));
+  compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
+}
+pub fn default_validate_status(status: u16) -> bool {
+  (200..300).contains(&status)
+}
+pub type StatusValidator = Arc<dyn Fn(u16) -> bool + Send + Sync>;
+
+#[derive(Debug, Clone)]
+pub struct RedirectHop {
+  pub status: u16,
+  pub hop: usize,
+  pub from: Url,
+  pub to: Url,
+}
+#[derive(Debug, Clone, Default)]
+pub struct RedirectAction {
+  pub pinned_addrs: Option<Vec<SocketAddr>>,
+}
+pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedProxy {
+  pub host: String,
+  pub port: u16,
+  pub authorization: Option<String>,
+  pub sanitized_url: String,
+}
+impl fmt::Debug for ResolvedProxy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ResolvedProxy")
+      .field("host", &self.host)
+      .field("port", &self.port)
+      .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
+      .field("sanitized_url", &self.sanitized_url)
+      .finish()
+  }
+}
+impl ResolvedProxy {
+  pub fn from_url(raw: &str) -> Result<Self, HttpError> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
+    if !parsed.scheme().eq_ignore_ascii_case("http") {
+      return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http is supported)", parsed.scheme())));
+    }
+    let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
+    let host = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw_host).to_owned();
+    let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
+      let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
+      let pass = parsed.password().map(decode_percent_strict).transpose().map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}")))?.unwrap_or_default();
+      Some(format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}").as_bytes())))
+    } else {
+      None
+    };
+    Ok(Self { host, port: parsed.port_or_known_default().unwrap_or(80), authorization, sanitized_url: sanitize_parsed_url(&parsed) })
+  }
+  pub fn auth_digest(&self) -> Option<[u8; 32]> {
+    self.authorization.as_deref().map(|a| *blake3::hash(a.as_bytes()).as_bytes())
+  }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+  pub http_proxy: Option<String>,
+  pub https_proxy: Option<String>,
+  pub all_proxy: Option<String>,
+}
+impl fmt::Debug for ProxyConfig {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProxyConfig")
+      .field("http_proxy", &self.http_proxy.as_deref().map(sanitize_url))
+      .field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url))
+      .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
+      .finish()
+  }
+}
+impl ProxyConfig {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn http(url: impl Into<String>) -> Self {
+    Self { http_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn https(url: impl Into<String>) -> Self {
+    Self { https_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn all(url: impl Into<String>) -> Self {
+    Self { all_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn with_https_proxy(mut self, url: impl Into<String>) -> Self {
+    self.https_proxy = Some(url.into());
+    self
+  }
+  pub fn from_env() -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    return Self::from_env_with(|k| std::env::var(k).ok());
+    #[cfg(target_arch = "wasm32")]
+    Self::default()
+  }
+  pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+    let pick = |u: &str, l: &str| lookup(u).or_else(|| lookup(l)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
+    Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy") }
+  }
+  pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    let sel = match url.scheme() {
+      "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
+      "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
+      _ => None,
+    };
+    sel.map(ResolvedProxy::from_url).transpose()
+  }
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct HttpConfig {
+  pub base_url: Option<String>,
+  #[serde(default)]
+  pub headers: HeaderPatch,
+  pub timeout: Option<u64>,
+  pub connect_timeout: Option<u64>,
+  pub headers_timeout: Option<u64>,
+  pub body_timeout: Option<u64>,
+  pub redirect: Option<RedirectMode>,
+  pub max_redirects: Option<usize>,
+  pub max_body_bytes: Option<usize>,
+  pub auto_decompress: Option<bool>,
+  pub max_decompression_ratio: Option<usize>,
+  pub keep_alive: Option<bool>,
+  pub retry: Option<RetryConfig>,
+  pub tls: Option<HttpTlsConfig>,
+  pub proxy: Option<ProxyConfig>,
+  pub block_private_ips: Option<bool>,
+  pub allow_loopback: Option<bool>,
+}
+pub type HttpIntercept = HttpConfig;
+impl fmt::Debug for HttpConfig {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
+  }
+}
+macro_rules! http_cfg_methods {
+  (copy: [$($cf:ident),*]; clone: [$($lf:ident),*]) => {
+    pub fn is_empty(&self) -> bool { self.headers.is_empty() $(&& self.$cf.is_none())* $(&& self.$lf.is_none())* }
+    pub fn merge(&self, ov: &Self) -> Self {
+      let mut headers = self.headers.clone(); headers.extend_from(&ov.headers);
+      Self { headers, $($cf: ov.$cf.or(self.$cf),)* $($lf: ov.$lf.clone().or_else(|| self.$lf.clone()),)* }
+    }
+    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
+    pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self { self.tls = Some(tls); self }
+    pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self { self.proxy = Some(proxy); self }
+    pub fn effective_keep_alive(&self) -> bool { self.keep_alive.unwrap_or(true) }
+    pub fn effective_auto_decompress(&self) -> bool { self.auto_decompress.unwrap_or(true) }
+    pub fn effective_max_body_bytes(&self) -> Option<usize> { match self.max_body_bytes { Some(0) => None, Some(n) => Some(n), None => Some(DEFAULT_MAX_BODY_BYTES) } }
+    pub fn effective_max_decompression_ratio(&self) -> Option<usize> { match self.max_decompression_ratio { Some(0) => None, Some(n) => Some(n), None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO) } }
+  };
+}
+impl HttpConfig {
+  http_cfg_methods!(
+    copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
+    clone: [base_url, retry, tls, proxy]
+  );
+}
+
+#[derive(Default)]
+pub struct RequestConfig {
+  pub method: Option<String>,
+  pub body: RequestBody,
+  pub redirect: RedirectMode,
+  pub block_private_ips: bool,
+  pub allow_loopback: bool,
+  pub config: HttpConfig,
+  pub params: Vec<(String, String)>,
+  pub signal: Option<AbortSignal>,
+  pub pinned_addrs: Option<Vec<SocketAddr>>,
+  pub response_type: Option<ResponseType>,
+  pub validate_status: Option<StatusValidator>,
+  pub on_redirect: Option<RedirectHook>,
+}
+macro_rules! req_cfg_methods {
+  (cfg: [$($f:ident : $t:ty),*]; top: [$($tf:ident : $tt:ty),*]; both: [$($bf:ident : $bt:ty),*]) => {
+    pub fn new() -> Self { Self::default() }
+    pub fn try_clone(&self) -> Option<Self> {
+      Some(Self {
+        method: self.method.clone(), body: self.body.try_clone_replayable()?, redirect: self.redirect, block_private_ips: self.block_private_ips, allow_loopback: self.allow_loopback,
+        config: self.config.clone(), params: self.params.clone(), signal: self.signal.clone(), pinned_addrs: self.pinned_addrs.clone(), response_type: self.response_type.clone(),
+        validate_status: self.validate_status.clone(), on_redirect: self.on_redirect.clone(),
+      })
+    }
+    $(pub fn $f(mut self, v: $t) -> Self { self.config.$f = Some(v); self })*
+    $(pub fn $tf(mut self, v: $tt) -> Self { self.$tf = Some(v); self })*
+    $(pub fn $bf(mut self, v: $bt) -> Self { self.$bf = v; self.config.$bf = Some(v); self })*
+    pub fn base_url(mut self, v: impl Into<String>) -> Self { self.config.base_url = Some(v.into()); self }
+    pub fn method(mut self, m: impl Into<String>) -> Self { self.method = Some(m.into()); self }
+    pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.config.headers.push_set(k, v); self }
+    pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.config.headers.push_append(k, v); self }
+    pub fn omit_header(mut self, k: impl Into<String>) -> Self { self.config.headers.push_omit(k); self }
+    pub fn headers(mut self, p: HeaderPatch) -> Self { self.config.headers.extend_from(&p); self }
+    pub fn param(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.params.push((k.into(), v.into())); self }
+    pub fn body(mut self, b: impl Into<RequestBody>) -> Self { self.body = b.into(); self }
+    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self { self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))); self }
+    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+      let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
+      self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned())));
+      Ok(self)
+    }
+    pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::json(v)?; Ok(self) }
+    pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::form(v)?; Ok(self) }
+    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
+    pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self { self.validate_status = Some(Arc::new(f)); self }
+  };
+}
+impl RequestConfig {
+  req_cfg_methods!(
+    cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig];
+    top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType, on_redirect: RedirectHook];
+    both: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool]
+  );
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfigValidationError {
+  pub path: String,
+  pub message: String,
+}
+impl fmt::Display for ConfigValidationError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    write!(f, "{}: {}", self.path, self.message)
+  }
+}
+impl std::error::Error for ConfigValidationError {}
+
+fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
+  if let Some(id) = tls.client_identity() {
+    let empty = match id {
+      ClientIdentity::Pem { cert_chain_pem: c, private_key_pem: k } => c.is_empty() || k.is_empty(),
+      ClientIdentity::PemBundle(b) => b.is_empty(),
+      ClientIdentity::Der { cert_chain_der: c, private_key_der: k } => c.is_empty() || c.iter().any(Vec::is_empty) || k.is_empty(),
+    };
+    if empty {
+      return Err(ConfigValidationError { path: "tls.clientIdentity".into(), message: "client identity buffers must not be empty".into() });
+    }
+  }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  {
+    cached_http_rustls_client_config(tls).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
+    Ok(())
+  }
+  #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+  {
+    Err(ConfigValidationError { path: "tls".into(), message: "TLS configuration requires the `tls` feature".into() })
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    Ok(())
+  }
+}
+fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidationError> {
+  let ve = |path: String, message: &str| Err(ConfigValidationError { path, message: message.into() });
+  if let Some(base) = &config.base_url
+    && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+  {
+    return ve("base_url".into(), "must be a valid http/https URL");
+  }
+  for (name, op) in config.headers.entries() {
+    if !is_valid_http_token(name) {
+      return ve(format!("headers.{name}"), "invalid HTTP header name");
+    }
+    if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+      && !is_valid_http_field_value(v)
+    {
+      return ve(format!("headers.{name}"), "invalid HTTP header value");
+    }
+  }
+  if let Some(r) = &config.retry {
+    if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
+      return ve("retry.backoff_factor".into(), "must be finite and >= 1.0");
+    }
+    if let (Some(d), Some(m)) = (r.delay, r.max_delay)
+      && m < d
+    {
+      return ve("retry.max_delay".into(), "must be >= retry.delay");
+    }
+  }
+  if let Some(p) = &config.proxy {
+    for (path, raw) in [("proxy.http_proxy", &p.http_proxy), ("proxy.https_proxy", &p.https_proxy), ("proxy.all_proxy", &p.all_proxy)] {
+      if let Some(s) = raw {
+        ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })?;
+      }
+    }
+  }
+  Ok(())
+}
+pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
+  validate_http_config_non_tls(config)?;
+  if let Some(tls) = &config.tls {
+    validate_tls(tls)?;
+  }
+  Ok(())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum HttpErrorCode {
+  Timeout,
+  StatusError,
+  NetworkError,
+  ConfigError,
+  DecodeError,
+  RedirectError,
+  Aborted,
+}
+impl HttpErrorCode {
+  pub fn as_str(self) -> &'static str {
+    match self {
+      Self::Timeout => "TIMEOUT",
+      Self::StatusError => "STATUS_ERROR",
+      Self::NetworkError => "NETWORK_ERROR",
+      Self::ConfigError => "CONFIG_ERROR",
+      Self::DecodeError => "DECODE_ERROR",
+      Self::RedirectError => "REDIRECT_ERROR",
+      Self::Aborted => "ABORTED",
+    }
+  }
+  pub fn is_retryable(self) -> bool {
+    matches!(self, Self::Timeout | Self::NetworkError)
+  }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpErrorMeta {
+  pub code: Option<HttpErrorCode>,
+  pub method: Option<String>,
+  pub url: Option<String>,
+  pub status: Option<u16>,
+  pub timeout_ms: Option<u64>,
+}
+#[derive(Clone)]
+pub struct HttpError {
+  message: String,
+  meta: Box<HttpErrorMeta>,
+  response: Option<Box<HttpResponse>>,
+  cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>,
+}
+impl fmt::Debug for HttpError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("HttpError").field("message", &self.message).field("code", &self.meta.code).field("status", &self.meta.status).finish()
+  }
+}
+impl fmt::Display for HttpError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+impl std::error::Error for HttpError {
+  fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+    self.cause.as_deref().map(|e| e as &(dyn std::error::Error + 'static))
+  }
+}
+macro_rules! err_fns {
+  (simple: [$($sf:ident => $sc:ident),*]; pred: [$($pf:ident => $pc:ident),*]; get: [$($gf:ident (&$gs:ident) -> $gt:ty : $gb:expr),*]) => {
+    $(pub fn $sf(msg: impl Into<String>) -> Self { Self::simple(HttpErrorCode::$sc, msg) })*
+    $(pub fn $pf(&self) -> bool { self.meta.code == Some(HttpErrorCode::$pc) })*
+    $(pub fn $gf(&$gs) -> $gt { $gb })*
+  };
+}
+impl HttpError {
+  err_fns!(
+    simple: [config_error => ConfigError, decode_error => DecodeError, invalid_url => ConfigError, aborted => Aborted];
+    pred: [is_timeout => Timeout, is_status => StatusError, is_redirect => RedirectError, is_decode => DecodeError, is_network => NetworkError, is_config => ConfigError, is_aborted => Aborted];
+    get: [
+      code(&self) -> Option<HttpErrorCode> : self.meta.code, status(&self) -> Option<u16> : self.meta.status, timeout_ms(&self) -> Option<u64> : self.meta.timeout_ms,
+      method(&self) -> Option<&str> : self.meta.method.as_deref(), url(&self) -> Option<&str> : self.meta.url.as_deref(), meta(&self) -> &HttpErrorMeta : &self.meta,
+      message(&self) -> &str : &self.message, response(&self) -> Option<&HttpResponse> : self.response.as_deref(),
+      cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref(),
+      is_retryable(&self) -> bool : self.meta.code.is_some_and(HttpErrorCode::is_retryable)
+    ]
+  );
+  pub fn new(
+    message: impl Into<String>, code: Option<HttpErrorCode>, response: Option<HttpResponse>, method: Option<String>, url: Option<String>, status: Option<u16>, timeout_ms: Option<u64>,
+  ) -> Self {
+    let resolved_url = url.map(|u| sanitize_url(&u)).or_else(|| response.as_ref().filter(|r| !r.url.is_empty()).map(|r| sanitize_url(&r.url)));
+    let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
+    Self { message: message.into(), meta: Box::new(HttpErrorMeta { code, method, url: resolved_url, status: resolved_status, timeout_ms }), response: response.map(Box::new), cause: None }
+  }
+  fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
+    Self::new(msg, Some(code), None, None, None, None, None)
+  }
+  pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
+    let (m, clean) = (method.into(), sanitize_url(url));
+    let msg = if txt.is_empty() { format!("HTTP {status} for {m} {clean}") } else { format!("HTTP {status} {txt} for {m} {clean}") };
+    Self::new(msg, Some(HttpErrorCode::StatusError), resp, Some(m), Some(clean), Some(status), None)
+  }
+  pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self {
+    let (m, clean) = (method.into(), sanitize_url(url));
+    Self::new(format!("HTTP request timed out after {ms}ms: {m} {clean}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(clean), None, Some(ms))
+  }
+  pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
+    let (m, clean, r) = (method.into(), sanitize_url(url), reason.into());
+    let mut e = Self::new(format!("HTTP network error for {m} {clean}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(clean), None, None);
+    e.cause = cause;
+    e
+  }
+  pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self {
+    let (m, clean, r) = (method.into(), sanitize_url(url), reason.into());
+    Self::new(format!("HTTP redirect error for {m} {clean}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(clean), None, None)
+  }
+  pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
+    self.cause = Some(Arc::new(err));
+    self
+  }
+}
+
+pub(crate) fn abort_reason_to_error(reason: String, method: &str, url: &str) -> HttpError {
+  #[cfg(not(target_arch = "wasm32"))]
+  if let Some(ms_str) = reason.strip_prefix(DEADLINE_TIMEOUT_PREFIX)
+    && let Ok(ms) = ms_str.parse::<u64>()
+  {
+    return HttpError::timeout(method, url, ms);
+  }
+  let _ = (method, url);
+  HttpError::aborted(reason)
+}
+
+pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
+fn json_to_vec<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
+  serde_json::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}")))
+}
+fn decode_json_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
+  serde_json::from_slice(b).map_err(|e| HttpError::decode_error(format!("JSON decode: {e}")))
+}
+
+#[derive(Clone, Default)]
+pub enum RequestBody {
+  #[default]
+  Empty,
+  Bytes {
+    data: Bytes,
+    content_type: Option<String>,
+  },
+  Stream {
+    stream: Arc<Mutex<Option<BoxByteStream>>>,
+    content_type: Option<String>,
+  },
+}
+impl fmt::Debug for RequestBody {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Empty => f.write_str("RequestBody::Empty"),
+      Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
+      Self::Stream { content_type, .. } => write!(f, "RequestBody::Stream(ct={content_type:?})"),
+    }
+  }
+}
+macro_rules! req_body_from {
+  ($($t:ty => $f:ident),*) => { $(impl From<$t> for RequestBody { fn from(v: $t) -> Self { Self::$f(v) } })* };
+}
+req_body_from!(&str => text, String => text, Bytes => bytes, Vec<u8> => bytes);
+impl RequestBody {
+  pub fn empty() -> Self {
+    Self::Empty
+  }
+  pub fn text(s: impl Into<String>) -> Self {
+    Self::bytes_with_content_type(Bytes::from(s.into()), "text/plain; charset=utf-8")
+  }
+  pub fn bytes(data: impl Into<Bytes>) -> Self {
+    Self::Bytes { data: data.into(), content_type: None }
+  }
+  pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self {
+    Self::Bytes { data: data.into(), content_type: Some(ct.into()) }
+  }
+  pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    Ok(Self::bytes_with_content_type(Bytes::from(json_to_vec(v).map_err(|e| HttpError::config_error(e.message()))?), "application/json"))
+  }
+  pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    Ok(Self::bytes_with_content_type(Bytes::from(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?), "application/x-postcard"))
+  }
+  pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    let s = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?;
+    Ok(Self::bytes_with_content_type(Bytes::from(s), "application/x-www-form-urlencoded"))
+  }
+  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
+    let mut ser = url::form_urlencoded::Serializer::new(String::new());
+    for (k, v) in pairs {
+      ser.append_pair(k.as_ref(), v.as_ref());
+    }
+    Self::bytes_with_content_type(Bytes::from(ser.finish()), "application/x-www-form-urlencoded")
+  }
+  pub fn is_empty(&self) -> bool {
+    matches!(self, Self::Empty)
+  }
+  pub fn is_replayable(&self) -> bool {
+    !matches!(self, Self::Stream { .. })
+  }
+  pub fn try_clone_replayable(&self) -> Option<Self> {
+    self.is_replayable().then(|| self.clone())
+  }
+  pub fn default_content_type(&self) -> Option<&str> {
+    match self {
+      Self::Empty => None,
+      Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
+    }
+  }
+  pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self {
+    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type }
+  }
+  pub fn take_stream(&self) -> Option<BoxByteStream> {
+    match self {
+      Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
+      _ => None,
+    }
+  }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct HttpRequestMeta {
+  pub method: String,
+  pub url: String,
+}
+enum BodyInner {
+  Empty,
+  Buffered(Bytes),
+  Stream(BoxByteStream),
+}
+type AbortGuard = Arc<dyn Any + Send + Sync>;
+
+#[derive(Clone)]
+pub struct ResponseBody {
+  inner: Arc<Mutex<Option<BodyInner>>>,
+  guard: Arc<Mutex<Option<AbortGuard>>>,
+  cancelled: Arc<AtomicBool>,
+  max_body_bytes: Option<usize>,
+  declared_len: Option<u64>,
+}
+impl fmt::Debug for ResponseBody {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ResponseBody").field("max_body_bytes", &self.max_body_bytes).finish()
+  }
+}
+impl Default for ResponseBody {
+  fn default() -> Self {
+    Self::empty()
+  }
+}
+impl ResponseBody {
+  fn wrap(inner: BodyInner) -> Self {
+    Self { inner: Arc::new(Mutex::new(Some(inner))), guard: Arc::new(Mutex::new(None)), cancelled: Arc::new(AtomicBool::new(false)), max_body_bytes: None, declared_len: None }
+  }
+  pub fn empty() -> Self {
+    Self::wrap(BodyInner::Empty)
+  }
+  pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
+    Self::wrap(BodyInner::Stream(Box::pin(s)))
+  }
+  pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
+    let b = bytes.into();
+    if b.is_empty() { Self::empty() } else { Self::wrap(BodyInner::Buffered(b)) }
+  }
+  pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
+    self.max_body_bytes = max;
+    self
+  }
+  pub fn set_max_body_bytes(&mut self, max: Option<usize>) {
+    self.max_body_bytes = max;
+  }
+  pub fn set_declared_content_length(&mut self, len: Option<u64>) {
+    self.declared_len = len;
+  }
+  pub fn max_body_bytes(&self) -> Option<usize> {
+    self.max_body_bytes
+  }
+  fn set_abort_guard(&self, g: AbortGuard) {
+    if let Ok(mut slot) = self.guard.lock() {
+      *slot = Some(g);
+    }
+  }
+  fn take_abort_guard(&self) -> Option<AbortGuard> {
+    self.guard.lock().ok().and_then(|mut g| g.take())
+  }
+  pub fn cancel(&self) {
+    self.cancelled.store(true, Ordering::Release);
+    if let Ok(mut g) = self.inner.lock() {
+      *g = None;
+    }
+    if let Ok(mut g) = self.guard.lock() {
+      *g = None;
+    }
+  }
+
+  pub fn into_stream(&self) -> BoxByteStream {
+    let (max, cancelled, guard) = (self.max_body_bytes, Arc::clone(&self.cancelled), self.take_abort_guard());
+    match self.inner.lock().ok().and_then(|mut g| g.take()) {
+      None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
+      Some(BodyInner::Buffered(c)) => {
+        Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) } }))
+      }
+      Some(BodyInner::Stream(inner)) => Box::pin(stream::unfold((inner, cancelled, guard, 0usize), move |(mut s, c, g, mut seen)| async move {
+        if c.load(Ordering::Acquire) {
+          return None;
+        }
+        match s.next().await? {
+          Ok(chunk) => {
+            seen = seen.saturating_add(chunk.len());
+            let res = if max.is_some_and(|m| seen > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(chunk) };
+            Some((res, (s, c, g, seen)))
+          }
+          Err(e) => Some((Err(e), (s, c, g, seen))),
+        }
+      })),
+    }
+  }
+  pub async fn bytes(&self) -> Result<Bytes, HttpError> {
+    if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)
+      && decl > max as u64
+    {
+      self.cancel();
+      return Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")));
+    }
+    let mut s = self.into_stream();
+    let Some(first) = s.next().await.transpose()? else {
+      return Ok(Bytes::new());
+    };
+    let Some(second) = s.next().await.transpose()? else {
+      return Ok(first);
+    };
+    let cap =
+      self.declared_len.and_then(|d| usize::try_from(d).ok()).map(|d| d.min(self.max_body_bytes.unwrap_or(usize::MAX)).min(4 * 1024 * 1024)).unwrap_or(0).max(first.len().saturating_add(second.len()));
+    let mut buf = Vec::with_capacity(cap);
+    buf.extend_from_slice(&first);
+    buf.extend_from_slice(&second);
+    while let Some(c) = s.next().await {
+      buf.extend_from_slice(&c?);
+    }
+    Ok(Bytes::from(buf))
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+  pub status: u16,
+  pub status_text: String,
+  pub headers: HttpHeaders,
+  pub url: String,
+  pub body: ResponseBody,
+  meta: Option<HttpRequestMeta>,
+}
+impl HttpResponse {
+  fn with_body(status: u16, status_text: impl Into<String>, body: ResponseBody) -> Self {
+    Self { status, status_text: status_text.into(), headers: HttpHeaders::new(), url: String::new(), body, meta: None }
+  }
+  pub fn new(s: u16, t: impl Into<String>, b: impl Into<Bytes>) -> Self {
+    Self::with_body(s, t, ResponseBody::from_bytes(b))
+  }
+  pub fn empty(s: u16, t: impl Into<String>) -> Self {
+    Self::with_body(s, t, ResponseBody::empty())
+  }
+  pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
+    Self::with_body(s, t, ResponseBody::from_stream(st))
+  }
+  pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
+    self.body.set_max_body_bytes(m);
+    self
+  }
+  pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.headers.append(k, v);
+    self
+  }
+  pub fn with_url(mut self, u: impl Into<String>) -> Self {
+    self.url = u.into();
+    self
+  }
+  pub fn with_meta(mut self, m: HttpRequestMeta) -> Self {
+    self.meta = Some(m);
+    self
+  }
+  pub fn with_headers(mut self, h: HttpHeaders) -> Self {
+    self.headers = h;
+    self
+  }
+  pub fn is_success(&self) -> bool {
+    (200..300).contains(&self.status)
+  }
+  pub fn stream(&self) -> BoxByteStream {
+    self.body.into_stream()
+  }
+  pub fn sse_stream(&self) -> SseStream {
+    SseStream::new(self.stream())
+  }
+  pub fn sse(self) -> SseStream {
+    self.sse_stream()
+  }
+  pub fn cancel(&self) {
+    self.body.cancel()
+  }
+  pub fn error_for_status(self) -> Result<Self, HttpError> {
+    if self.is_success() {
+      return Ok(self);
+    }
+    let m = self.meta.as_ref().map_or("GET", |x| x.method.as_str()).to_owned();
+    let u = self.meta.as_ref().map_or(self.url.as_str(), |x| x.url.as_str()).to_owned();
+    let (st, txt) = (self.status, self.status_text.clone());
+    Err(HttpError::status_error(m, &u, st, &txt, Some(self)))
+  }
+  pub async fn bytes(&self) -> Result<Bytes, HttpError> {
+    self.body.bytes().await
+  }
+  pub async fn text(&self) -> Result<String, HttpError> {
+    Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
+  }
+  pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+    decode_json_bytes(&self.bytes().await?)
+  }
+  pub async fn postcard<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+    from_postcard_bytes(&self.bytes().await?)
+  }
+  pub async fn json_bytes(&self) -> Result<Bytes, HttpError> {
+    let b = self.bytes().await?;
+    let _: serde::de::IgnoredAny = decode_json_bytes(&b)?;
+    Ok(b)
+  }
+}
+
+pub enum DecodedValue {
+  Text(String),
+  JsonBytes(Bytes),
+  Bytes(Bytes),
+  Headers(HttpHeaders),
+  Stream(BoxByteStream),
+}
+impl fmt::Debug for DecodedValue {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Text(s) => write!(f, "DecodedValue::Text({s:?})"),
+      Self::JsonBytes(b) => write!(f, "DecodedValue::JsonBytes({}B)", b.len()),
+      Self::Bytes(b) => write!(f, "DecodedValue::Bytes({}B)", b.len()),
+      Self::Headers(h) => write!(f, "DecodedValue::Headers({h:?})"),
+      Self::Stream(_) => f.write_str("DecodedValue::Stream(..)"),
+    }
+  }
+}
+macro_rules! decoded_into {
+  ($($f:ident => $v:ident ($t:ty),)*) => { $(pub fn $f(self) -> Result<$t, HttpError> { match self { Self::$v(x) => Ok(x), _ => Err(HttpError::decode_error(concat!("expected ", stringify!($v)))) } })* };
+}
+impl DecodedValue {
+  pub fn from_json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    Ok(Self::JsonBytes(Bytes::from(json_to_vec(v)?)))
+  }
+  pub fn into_json<T: DeserializeOwned>(self) -> Result<T, HttpError> {
+    decode_json_bytes(&self.into_json_bytes()?)
+  }
+  decoded_into!(into_text => Text(String), into_json_bytes => JsonBytes(Bytes), into_bytes => Bytes(Bytes), into_headers => Headers(HttpHeaders), into_stream => Stream(BoxByteStream),);
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SseEvent {
+  pub event: String,
+  pub data: String,
+  pub id: Option<String>,
+  pub retry: Option<u64>,
+}
+impl SseEvent {
+  pub fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
+    decode_json_bytes(self.data.as_bytes())
+  }
+}
+pub struct SseStream {
+  inner: BoxByteStream,
+  buf: Vec<u8>,
+  pending: VecDeque<SseEvent>,
+  bom_checked: bool,
+  pending_cr: bool,
+  eof: bool,
+  event_type: String,
+  data: String,
+  last_id_buf: String,
+  last_id: String,
+  retry_ms: Option<u64>,
+  pending_retry: Option<u64>,
+}
+impl SseStream {
+  pub fn new(inner: BoxByteStream) -> Self {
+    Self {
+      inner,
+      buf: Vec::new(),
+      pending: VecDeque::new(),
+      bom_checked: false,
+      pending_cr: false,
+      eof: false,
+      event_type: String::new(),
+      data: String::new(),
+      last_id_buf: String::new(),
+      last_id: String::new(),
+      retry_ms: None,
+      pending_retry: None,
+    }
+  }
+  pub fn last_event_id(&self) -> &str {
+    &self.last_id
+  }
+  pub fn retry_ms(&self) -> Option<u64> {
+    self.retry_ms
+  }
+  fn push_bytes(&mut self, chunk: &[u8]) {
+    if chunk.is_empty() {
+      return;
+    }
+    self.buf.extend_from_slice(chunk);
+    if !self.bom_checked {
+      if self.buf.len() >= 3 {
+        if self.buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+          self.buf.drain(..3);
+        }
+        self.bom_checked = true;
+      } else if self.buf[0] != 0xEF || (self.buf.len() == 2 && self.buf[1] != 0xBB) {
+        self.bom_checked = true;
+      } else {
+        return;
+      }
+    }
+    let mut start = usize::from(std::mem::take(&mut self.pending_cr) && self.buf.first() == Some(&b'\n'));
+    while let Some(rel) = memchr::memchr2(b'\n', b'\r', &self.buf[start..]) {
+      let end = start + rel;
+      let line = String::from_utf8_lossy(&self.buf[start..end]).into_owned();
+      if self.buf[end] == b'\r' {
+        if end + 1 < self.buf.len() {
+          start = end + 1 + usize::from(self.buf[end + 1] == b'\n');
+        } else {
+          self.pending_cr = true;
+          start = end + 1;
+        }
+      } else {
+        start = end + 1;
+      }
+      self.process_line(&line);
+    }
+    if start > 0 {
+      self.buf.drain(..start);
+    }
+  }
+  fn process_line(&mut self, line: &str) {
+    if line.is_empty() {
+      self.last_id.clone_from(&self.last_id_buf);
+      let retry = self.pending_retry.take();
+      if self.data.is_empty() {
+        self.event_type.clear();
+        return;
+      }
+      if self.data.ends_with('\n') {
+        self.data.pop();
+      }
+      let event = if self.event_type.is_empty() { "message".to_owned() } else { std::mem::take(&mut self.event_type) };
+      self.pending.push_back(SseEvent { event, data: std::mem::take(&mut self.data), id: (!self.last_id.is_empty()).then(|| self.last_id.clone()), retry });
+      return;
+    }
+    if line.starts_with(':') {
+      return;
+    }
+    let (field, val) = line.split_once(':').map_or((line, ""), |(f, v)| (f, v.strip_prefix(' ').unwrap_or(v)));
+    match field {
+      "event" => {
+        self.event_type.clear();
+        self.event_type.push_str(val);
+      }
+      "data" => {
+        self.data.push_str(val);
+        self.data.push('\n');
+      }
+      "id" if !val.contains('\0') => {
+        self.last_id_buf.clear();
+        self.last_id_buf.push_str(val);
+      }
+      "retry" if !val.is_empty() && val.bytes().all(|b| b.is_ascii_digit()) => {
+        if let Ok(ms) = val.parse::<u64>() {
+          (self.retry_ms, self.pending_retry) = (Some(ms), Some(ms));
+        }
+      }
+      _ => {}
+    }
+  }
+}
+impl Stream for SseStream {
+  type Item = Result<SseEvent, HttpError>;
+  fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+    let this = self.get_mut();
+    loop {
+      if let Some(ev) = this.pending.pop_front() {
+        return Poll::Ready(Some(Ok(ev)));
+      }
+      if this.eof {
+        return Poll::Ready(None);
+      }
+      match this.inner.as_mut().poll_next(cx) {
+        Poll::Ready(Some(Ok(chunk))) => this.push_bytes(&chunk),
+        Poll::Ready(Some(Err(err))) => {
+          this.eof = true;
+          return Poll::Ready(Some(Err(err)));
+        }
+        Poll::Ready(None) => {
+          this.eof = true;
+          this.buf.clear();
+          return Poll::Ready(None);
+        }
+        Poll::Pending => return Poll::Pending,
+      }
+    }
+  }
+}
+
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
+mod decompress {
+  use crate::{HttpError, HttpResponse, ResponseBody};
+  use bytes::Bytes;
+  use futures_util::stream::{self, StreamExt};
+  use std::io::{self, Write};
+
+  #[derive(Clone, Copy)]
+  struct Budget(Option<usize>, &'static str);
+  impl Budget {
+    fn compute(max_body: Option<usize>, max_ratio: Option<usize>, comp_in: usize, dec_out: usize) -> Result<Self, HttpError> {
+      let rc = max_ratio.map(|r| comp_in.max(1).saturating_mul(r).max(64 * 1024));
+      let (cap, reason) = match (max_body, rc) {
+        (Some(m), Some(r)) if m <= r => (Some(m), "decompressed body exceeded max_body_bytes"),
+        (Some(_), Some(r)) | (None, Some(r)) => (Some(r), "decompressed body exceeded safety ratio"),
+        (Some(m), None) => (Some(m), "decompressed body exceeded max_body_bytes"),
+        (None, None) => (None, ""),
+      };
+      match cap {
+        Some(c) if dec_out > c => Err(HttpError::decode_error(reason)),
+        Some(c) => Ok(Self(Some(c - dec_out), reason)),
+        None => Ok(Self(None, reason)),
+      }
+    }
+    fn consume(self, n: usize) -> Result<Self, HttpError> {
+      match self.0 {
+        Some(rem) if n > rem => Err(HttpError::decode_error(self.1)),
+        Some(rem) => Ok(Self(Some(rem - n), self.1)),
+        None => Ok(self),
+      }
+    }
+  }
+
+  #[derive(Default)]
+  struct LimWriter {
+    buf: Vec<u8>,
+    rem: Option<usize>,
+    reason: &'static str,
+    exceeded: Option<&'static str>,
+  }
+  impl LimWriter {
+    fn set(&mut self, b: Budget) {
+      (self.rem, self.reason, self.exceeded) = (b.0, b.1, None);
+    }
+    fn map_err(&self, e: io::Error) -> HttpError {
+      self.exceeded.map_or_else(|| HttpError::decode_error(format!("decompress: {e}")), HttpError::decode_error)
+    }
+  }
+  impl Write for LimWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+      if let Some(rem) = self.rem {
+        if data.len() > rem {
+          self.exceeded = Some(self.reason);
+          return Err(io::Error::other(self.reason));
+        }
+        self.rem = Some(rem - data.len());
+      }
+      self.buf.extend_from_slice(data);
+      Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  enum Dec {
+    Gz(flate2::write::GzDecoder<LimWriter>),
+    DeflateInit,
+    Zlib(flate2::write::ZlibDecoder<LimWriter>),
+    Raw(flate2::write::DeflateDecoder<LimWriter>),
+    Br(Box<brotli::DecompressorWriter<LimWriter>>),
+  }
+  impl Dec {
+    fn new(enc: &str) -> Self {
+      match enc {
+        "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())),
+        "deflate" => Self::DeflateInit,
+        _ => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))),
+      }
+    }
+    fn map_fin(e: io::Error, b: Budget) -> HttpError {
+      if e.kind() == io::ErrorKind::Other && !b.1.is_empty() && e.to_string() == b.1 { HttpError::decode_error(b.1) } else { HttpError::decode_error(format!("decompress: {e}")) }
+    }
+    fn wf<W: Write>(w: &mut W, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter) -> Result<Vec<u8>, HttpError> {
+      inner(w).set(b);
+      if let Err(e) = w.write_all(input).and_then(|()| w.flush()) {
+        return Err(inner(w).map_err(e));
+      }
+      Ok(std::mem::take(&mut inner(w).buf))
+    }
+    fn push(&mut self, mut input: &[u8], b: Budget) -> Result<Vec<u8>, HttpError> {
+      if input.is_empty() {
+        return Ok(Vec::new());
+      }
+      match self {
+        Self::Gz(d) => {
+          d.get_mut().set(b);
+          while !input.is_empty() {
+            let n = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
+            if n == 0 {
+              let w = std::mem::replace(d, flate2::write::GzDecoder::new(LimWriter::default())).finish().map_err(|e| Self::map_fin(e, b))?;
+              *d = flate2::write::GzDecoder::new(w);
+              let n2 = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
+              if n2 == 0 {
+                return Err(HttpError::decode_error("decompress: stalled gzip stream"));
+              }
+              input = &input[n2..];
+            } else {
+              input = &input[n..];
+            }
+          }
+          d.flush().map_err(|e| d.get_ref().map_err(e))?;
+          Ok(std::mem::take(&mut d.get_mut().buf))
+        }
+        Self::DeflateInit => {
+          let mut z = flate2::write::ZlibDecoder::new(LimWriter::default());
+          if let Ok(out) = Self::wf(&mut z, input, b, flate2::write::ZlibDecoder::get_mut) {
+            *self = Self::Zlib(z);
+            return Ok(out);
+          }
+          if let Some(reason) = z.get_ref().exceeded {
+            return Err(HttpError::decode_error(reason));
+          }
+          let mut r = flate2::write::DeflateDecoder::new(LimWriter::default());
+          let out = Self::wf(&mut r, input, b, flate2::write::DeflateDecoder::get_mut)?;
+          *self = Self::Raw(r);
+          Ok(out)
+        }
+        Self::Zlib(d) => Self::wf(d, input, b, flate2::write::ZlibDecoder::get_mut),
+        Self::Raw(d) => Self::wf(d, input, b, flate2::write::DeflateDecoder::get_mut),
+        Self::Br(d) => Self::wf(d.as_mut(), input, b, brotli::DecompressorWriter::get_mut),
+      }
+    }
+    fn finish(self, b: Budget) -> Result<Vec<u8>, HttpError> {
+      match self {
+        Self::DeflateInit => Ok(Vec::new()),
+        Self::Gz(mut d) => {
+          d.get_mut().set(b);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_fin(e, b))
+        }
+        Self::Zlib(mut d) => {
+          d.get_mut().set(b);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_fin(e, b))
+        }
+        Self::Raw(mut d) => {
+          d.get_mut().set(b);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_fin(e, b))
+        }
+        Self::Br(mut d) => {
+          d.get_mut().set(b);
+          d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))
+        }
+      }
+    }
+  }
+
+  pub(super) fn wrap(mut resp: HttpResponse, encs: &[String], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
+    if encs.len() > 4 {
+      return Err(HttpError::decode_error("too many stacked content-encoding layers"));
+    }
+    let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
+    let layers: Vec<Dec> = encs.iter().rev().map(|e| Dec::new(e)).collect();
+    let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut ls_opt, mut comp_in, mut dec_out, mut seen)| async move {
+      ls_opt.as_ref()?;
+      let step: Result<Option<Bytes>, HttpError> = async {
+        loop {
+          match raw.next().await {
+            Some(Ok(c)) if c.is_empty() => continue,
+            Some(Ok(c)) => {
+              seen = true;
+              comp_in = comp_in.saturating_add(c.len());
+              if max_body.is_some_and(|m| comp_in > m) {
+                return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
+              }
+              let b = Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              let ls = ls_opt.as_mut().expect("present");
+              let mut cur = ls[0].push(&c, b)?;
+              for dec in &mut ls[1..] {
+                cur = dec.push(&cur, b)?;
+              }
+              if !cur.is_empty() {
+                dec_out = dec_out.saturating_add(cur.len());
+                Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
+                return Ok(Some(Bytes::from(cur)));
+              }
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+              let fin = ls_opt.take().unwrap_or_default();
+              if !seen {
+                return Ok(None);
+              }
+              let b = Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              let mut cur = Vec::new();
+              for mut dec in fin {
+                let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, b)? };
+                next.extend_from_slice(&dec.finish(b.consume(next.len())?)?);
+                cur = next;
+              }
+              if cur.is_empty() {
+                return Ok(None);
+              }
+              dec_out = dec_out.saturating_add(cur.len());
+              Budget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              return Ok(Some(Bytes::from(cur)));
+            }
+          }
+        }
+      }
+      .await;
+      match step {
+        Ok(Some(b)) => Some((Ok(b), (raw, ls_opt, comp_in, dec_out, seen))),
+        Ok(None) => None,
+        Err(e) => Some((Err(e), (raw, None, comp_in, dec_out, seen))),
+      }
+    });
+    resp.headers.remove("content-encoding");
+    resp.headers.remove("content-length");
+    resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
+    if let Some(g) = guard {
+      resp.body.set_abort_guard(g);
+    }
+    Ok(resp)
+  }
+}
+
+fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = (max_body, max_ratio);
+    Ok(resp)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    if matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")) || resp.headers.get("content-length").is_some_and(|v| v.trim() == "0")
+    {
+      return Ok(resp);
+    }
+    let Some(ce) = resp.headers.get("content-encoding") else {
+      return Ok(resp);
+    };
+    let encs: Vec<String> = ce.split(',').map(|s| s.trim().to_ascii_lowercase()).filter(|s| !s.is_empty() && s != "identity").collect();
+    if encs.is_empty() || !encs.iter().all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "br")) {
+      return Ok(resp);
+    }
+    #[cfg(not(feature = "compression"))]
+    {
+      let _ = (max_body, max_ratio);
+      let ce_owned = ce.to_owned();
+      resp.cancel();
+      Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
+    }
+    #[cfg(feature = "compression")]
+    decompress::wrap(resp, &encs, max_body, max_ratio)
+  }
+}
+
+#[derive(Clone, Default)]
+pub struct FetchInit {
+  pub method: String,
+  pub headers: HttpHeaders,
+  pub body: RequestBody,
+  pub keep_alive: Option<bool>,
+  pub redirect: RedirectMode,
+  pub max_redirects: Option<usize>,
+  pub connect_timeout: Option<u64>,
+  pub headers_timeout: Option<u64>,
+  pub body_timeout: Option<u64>,
+  pub max_body_bytes: Option<usize>,
+  pub signal: Option<AbortSignal>,
+  pub pinned_addrs: Option<Vec<SocketAddr>>,
+  pub block_private_ips: bool,
+  pub allow_loopback: bool,
+  pub tls: Option<Arc<HttpTlsConfig>>,
+  pub proxy: Option<ResolvedProxy>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  pub(crate) resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+}
+pub struct HttpFetchPayload {
+  pub url: Url,
+  pub init: Mutex<FetchInit>,
+  pub config: HttpConfig,
+}
+impl HttpFetchPayload {
+  pub fn init(&self) -> FetchInit {
+    self.init.lock().map(|g| g.clone()).unwrap_or_default()
+  }
+}
+pub struct HttpFetchEvent;
+impl EventKey for HttpFetchEvent {
+  const NAME: &'static str = "http/fetch";
+  type Mode = AsyncCascadeMode;
+  type Payload = HttpFetchPayload;
+  type Output = Result<HttpResponse, HttpError>;
+}
+
+pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> {
+  if url.scheme() != "data" {
+    return Ok(None);
+  }
+  if init.block_private_ips {
+    return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'data'")));
+  }
+  if !matches!(init.method.as_str(), "GET" | "HEAD") {
+    return Ok(Some(HttpResponse::empty(405, "Method Not Allowed").with_url(url.as_str())));
+  }
+  let (meta, data) = url.as_str().strip_prefix("data:").unwrap_or("").split_once(',').ok_or_else(|| HttpError::invalid_url("invalid data: URL (missing comma)"))?;
+  let (mut b64, mut media) = (false, Vec::new());
+  for p in meta.split(';') {
+    if p.eq_ignore_ascii_case("base64") {
+      b64 = true;
+    } else if !p.is_empty() {
+      media.push(p);
+    }
+  }
+  let ct = match media.first() {
+    None => "text/plain;charset=US-ASCII".into(),
+    Some(f) if f.contains('=') => format!("text/plain;{}", media.join(";")),
+    _ => media.join(";"),
+  };
+  let bytes = if b64 {
+    let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+    BASE64_STANDARD.decode(cleaned.as_bytes()).map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))?
+  } else {
+    decode_percent_strict(data).map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))?.into_bytes()
+  };
+  let body = if init.method.eq_ignore_ascii_case("HEAD") { Bytes::new() } else { Bytes::from(bytes) };
+  Ok(Some(HttpResponse::new(200, "OK", body).with_url(url.as_str()).with_header("content-type", ct)))
+}
+
+pub async fn handle_file_url(url: &Url, init: &FetchInit, fs: &Fs) -> Result<Option<HttpResponse>, HttpError> {
+  if url.scheme() != "file" {
+    return Ok(None);
+  }
+  if init.block_private_ips {
+    return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'file'")));
+  }
+  let href = url.as_str();
+  if !matches!(init.method.as_str(), "GET" | "HEAD") {
+    return Ok(Some(HttpResponse::empty(405, "Method Not Allowed").with_url(href)));
+  }
+  let Ok(file) = fs.file(href) else {
+    return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href)));
+  };
+  let mut stream = match file.stream(None) {
+    Ok(s) => s,
+    Err(err) => {
+      let msg = err.to_string();
+      return Ok(Some(HttpResponse::empty(if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }, msg).with_url(href)));
+    }
+  };
+  let ct = match url.path().rsplit('.').next().map(str::to_ascii_lowercase).as_deref() {
+    Some("txt" | "md" | "csv" | "log") => "text/plain; charset=utf-8",
+    Some("html" | "htm") => "text/html; charset=utf-8",
+    Some("json") => "application/json",
+    Some("xml") => "application/xml",
+    Some("js" | "mjs") => "text/javascript",
+    Some("css") => "text/css",
+    _ => "application/octet-stream",
+  };
+  let first = match stream.next().await {
+    Some(Ok(b)) => Some(Bytes::from(b)),
+    Some(Err(err)) => {
+      let msg = err.to_string();
+      return Ok(Some(HttpResponse::empty(if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }, msg).with_url(href)));
+    }
+    None => None,
+  };
+  if init.method == "HEAD" {
+    return Ok(Some(HttpResponse::empty(200, "OK").with_url(href).with_header("content-type", ct)));
+  }
+  let (m_o, u_o) = (init.method.clone(), href.to_owned());
+  let rest = stream.map(move |c| c.map(Bytes::from).map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)));
+  Ok(Some(HttpResponse::streaming(200, "OK", stream::iter(first.into_iter().map(Ok)).chain(rest)).with_url(href).with_header("content-type", ct)))
+}
+
+pub type DecoderFn = Arc<dyn Fn(HttpResponse) -> Pin<Box<dyn Future<Output = Result<DecodedValue, HttpError>> + Send>> + Send + Sync>;
+pub fn default_transport() -> Arc<dyn HttpTransport> {
+  #[cfg(not(target_arch = "wasm32"))]
+  return Arc::new(NtexHttpTransport::new());
+  #[cfg(target_arch = "wasm32")]
+  return Arc::new(WasmStubTransport);
+}
+
+struct CachedConfig {
+  version: [u8; 32],
+  config: HttpConfig,
+  headers: HttpHeaders,
+  retry: Option<Arc<ResolvedRetryPolicy>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+}
+fn config_digest(cfg: &HttpConfig) -> [u8; 32] {
+  cordis_integrity::codec::encode_postcard(cfg).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes())
+}
+impl CachedConfig {
+  fn compile(config: HttpConfig, base: Option<&Self>) -> Result<Arc<Self>, ConfigValidationError> {
+    validate_http_config_non_tls(&config)?;
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let resolved_tls = match &config.tls {
+      Some(t) => {
+        let dig = t.digest();
+        if let Some((bd, bc)) = base.and_then(|b| b.resolved_tls.as_ref())
+          && *bd == dig
+        {
+          Some((dig, Arc::clone(bc)))
+        } else {
+          validate_tls(t)?;
+          Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?))
+        }
+      }
+      None => None,
+    };
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    {
+      let _ = base;
+      if let Some(t) = &config.tls {
+        validate_tls(t)?;
+      }
+    }
+    let (version, headers, retry) = (config_digest(&config), merge_headers([&config.headers]), config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r))));
+    Ok(Arc::new(Self {
+      version,
+      config,
+      headers,
+      retry,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls,
+    }))
+  }
+}
+
+struct HttpShared {
+  transport: Arc<dyn HttpTransport>,
+  fs: Option<Fs>,
+  decoders: RwLock<HashMap<String, DecoderFn>>,
+}
+#[derive(Clone)]
+pub struct Http {
+  ctx: Context,
+  config: HttpConfig,
+  cached: Result<Arc<CachedConfig>, ConfigValidationError>,
+  shared: Arc<HttpShared>,
+}
+impl fmt::Debug for Http {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("Http").field("config", &self.config).finish()
+  }
+}
+impl cordis_core::Service for Http {
+  const NAME: &'static str = "std:http";
+  type Metadata = HttpIntercept;
+  fn merge_intercept(&self, values: &[Self::Metadata]) -> Self::Metadata {
+    values.iter().fold(self.config.clone(), |acc, v| acc.merge(v))
+  }
+}
+
+macro_rules! http_methods { ($($f:ident => $m:literal),*) => { $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { self.request_builder($m, url) })* }; }
+impl Http {
+  pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
+    Self::register_inner(ctx, config, ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()), default_transport())
+  }
+  pub fn register_with(ctx: &Context, config: HttpConfig, fs: Arc<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
+    Self::register_inner(ctx, config, Some((*fs).clone()), transport)
+  }
+  pub fn config(&self) -> &HttpConfig {
+    &self.config
+  }
+  pub fn for_context(&self, ctx: &Context) -> Self {
+    let mut out = Self { ctx: ctx.use_site(), config: self.config.clone(), cached: self.cached.clone(), shared: Arc::clone(&self.shared) };
+    out.cached = CachedConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx), None);
+    out
+  }
+  fn register_inner(ctx: &Context, config: HttpConfig, fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
+    let tmp = Self {
+      ctx: ctx.use_site(),
+      config: config.clone(),
+      cached: Err(ConfigValidationError { path: String::new(), message: String::new() }),
+      shared: Arc::new(HttpShared { transport: Arc::clone(&transport), fs, decoders: RwLock::new(HashMap::new()) }),
+    };
+    let compiled = CachedConfig::compile(cordis_core::Service::resolve_intercept(&tmp, ctx), None).map_err(|e| CoreError::custom(e.to_string()))?;
+    let svc = Self { cached: Ok(compiled), ..tmp };
+    ctx.provide_named(<Self as cordis_core::Service>::NAME, Arc::new(svc.clone()))?;
+    let td = Arc::clone(&transport);
+    ctx.fiber().effect(
+      move || {
+        let t = Arc::clone(&td);
+        Ok(EffectOutput::async_disposer(move || {
+          let t = Arc::clone(&t);
+          Box::pin(async move {
+            t.close_async().await;
+            Ok(())
+          })
+        }))
+      },
+      Some("ctx.std.http.transport"),
+    )?;
+    Ok(svc)
+  }
+  pub fn extend(&self, overrides: HttpConfig) -> Self {
+    let mut out = Self { ctx: self.ctx.clone(), config: self.config.merge(&overrides), cached: self.cached.clone(), shared: Arc::clone(&self.shared) };
+    out.cached = CachedConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx), None);
+    out
+  }
+  pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig {
+    let merged = cordis_core::Service::resolve_intercept(self, &self.ctx);
+    ov.map_or(merged.clone(), |o| merged.merge(o))
+  }
+  pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> {
+    RequestBuilder { http: self, method: method.into().trim().to_ascii_uppercase(), url: url.into(), req: RequestConfig::default(), build_err: None }
+  }
+  pub fn decoder<F: Fn(HttpResponse) -> Pin<Box<dyn Future<Output = Result<DecodedValue, HttpError>> + Send>> + Send + Sync + 'static>(
+    &self, name: impl Into<String>, decoder: F,
+  ) -> Result<Disposable, CoreError> {
+    let (key, shared, dec): (_, _, DecoderFn) = (name.into(), Arc::clone(&self.shared), Arc::new(decoder));
+    self.ctx.fiber().effect(
+      move || {
+        if let Ok(mut m) = shared.decoders.write() {
+          m.insert(key.clone(), Arc::clone(&dec));
+        }
+        let (sd, kd) = (Arc::clone(&shared), key.clone());
+        Ok(EffectOutput::sync(move || {
+          if let Ok(mut m) = sd.decoders.write() {
+            m.remove(&kd);
+          }
+          Ok(())
+        }))
+      },
+      Some("ctx.std.http.decoder()"),
+    )
+  }
+  pub async fn request(&self, url: &str, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
+    let method = req_cfg.method.as_deref().unwrap_or("GET").trim().to_ascii_uppercase();
+    let body = std::mem::take(&mut req_cfg.body);
+    if req_cfg.config.redirect.is_none() && req_cfg.redirect != RedirectMode::Follow {
+      req_cfg.config.redirect = Some(req_cfg.redirect);
+    }
+    if req_cfg.block_private_ips && req_cfg.config.block_private_ips.is_none() {
+      req_cfg.config.block_private_ips = Some(true);
+    }
+    if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
+      req_cfg.config.allow_loopback = Some(true);
+    }
+    let resolved_base = cordis_core::Service::resolve_intercept(self, &self.ctx);
+    let base_ver = config_digest(&resolved_base);
+    let compiled = match &self.cached {
+      Ok(cached) if cached.version == base_ver && req_cfg.config.is_empty() => Arc::clone(cached),
+      Ok(cached) if cached.version == base_ver => CachedConfig::compile(resolved_base.merge(&req_cfg.config), Some(cached)).map_err(|e| HttpError::config_error(e.to_string()))?,
+      _ => CachedConfig::compile(if req_cfg.config.is_empty() { resolved_base } else { resolved_base.merge(&req_cfg.config) }, None).map_err(|e| HttpError::config_error(e.to_string()))?,
+    };
+    let target = resolve_url(url, compiled.config.base_url.as_deref(), &req_cfg.params)?;
+    check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
+    let (overall_sig, mut overall_guard) = compose_signal(compiled.config.timeout, req_cfg.signal.as_ref());
+    let policy = compiled.retry.as_deref();
+    let max_retries = policy.filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let mut attempt = 0u32;
+    loop {
+      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
+      let attempt_body = if attempt == 0 {
+        body.try_clone_replayable().unwrap_or_else(|| body.clone())
+      } else {
+        body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
+      };
+      let res = self.fetch_single_attempt(&method, &target, attempt_body, &compiled, &req_cfg, overall_sig.as_ref()).await;
+      let Some(p) = policy.filter(|_| attempt < max_retries) else {
+        return attach_guard(res, overall_guard.take());
+      };
+      let wait = match &res {
+        Ok(resp) if p.allows_status(resp.status) => {
+          let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
+          resp.cancel();
+          ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
+        }
+        Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
+        _ => return attach_guard(res, overall_guard.take()),
+      };
+      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
+      sleep_with_abort(wait, overall_sig.as_ref(), &method, target.as_str()).await?;
+      attempt += 1;
+    }
+  }
+  async fn fetch_single_attempt(
+    &self, method: &str, initial_url: &Url, initial_body: RequestBody, compiled: &Arc<CachedConfig>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
+  ) -> Result<HttpResponse, HttpError> {
+    let cfg = &compiled.config;
+    let mut cur_headers = compiled.headers.clone();
+    if let Some(ct) = initial_body.default_content_type()
+      && !cur_headers.contains("content-type")
+    {
+      cur_headers.set("content-type", ct);
+    }
+    let auto_dec = cfg.effective_auto_decompress() && !cur_headers.contains("accept-encoding") && !cur_headers.contains("range");
+    if auto_dec {
+      cur_headers.set("accept-encoding", AUTO_ACCEPT_ENCODING);
+    }
+    let (redirect_mode, max_redirects) = (cfg.redirect.unwrap_or(RedirectMode::Follow), cfg.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS));
+    let (max_body, max_ratio) = (cfg.effective_max_body_bytes(), cfg.effective_max_decompression_ratio());
+    let base_init = FetchInit {
+      method: method.to_owned(),
+      headers: cur_headers,
+      body: initial_body,
+      keep_alive: Some(cfg.effective_keep_alive()),
+      redirect: redirect_mode,
+      max_redirects: Some(max_redirects),
+      connect_timeout: cfg.connect_timeout.or(cfg.timeout),
+      headers_timeout: cfg.headers_timeout.or(cfg.timeout),
+      body_timeout: cfg.body_timeout.or(cfg.timeout),
+      max_body_bytes: max_body,
+      signal: overall_sig.cloned(),
+      pinned_addrs: req_cfg.pinned_addrs.clone(),
+      block_private_ips: cfg.block_private_ips.unwrap_or(false),
+      allow_loopback: cfg.allow_loopback.unwrap_or(false),
+      tls: cfg.tls.clone().map(Arc::new),
+      proxy: None,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls: compiled.resolved_tls.clone(),
+    };
+    let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
+    let (p_in, http, compiled_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), Arc::clone(compiled), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    self
+      .ctx
+      .events()
+      .cascade_async::<HttpFetchEvent, _>(payload, move || {
+        Box::pin(async move {
+          let mut init = p_in.init();
+          let (mut cur_url, mut hops) = (p_in.url.clone(), 0usize);
+          let res: Result<HttpResponse, HttpError> = async {
+            loop {
+              check_abort(req_sig.as_ref(), &init.method, cur_url.as_str())?;
+              let body_backup = init.body.try_clone_replayable();
+              init.signal = req_sig.clone();
+              init.proxy = compiled_c.config.proxy.as_ref().and_then(|p| p.resolve_for(&cur_url).ok().flatten());
+              if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
+                return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
+              }
+              if let Some(r) = handle_data_url(&cur_url, &init)? {
+                return Ok(r.with_max_body_bytes(max_body));
+              }
+              if cur_url.scheme() == "file" {
+                let fs = http
+                  .shared
+                  .fs
+                  .clone()
+                  .or_else(|| http.ctx.get_named::<Fs>(<Fs as cordis_core::Service>::NAME).map(|s| (*s).clone()))
+                  .ok_or_else(|| HttpError::config_error("file: URL requires std:fs service"))?;
+                if let Some(r) = handle_file_url(&cur_url, &init, &fs).await? {
+                  return Ok(r.with_max_body_bytes(max_body));
+                }
+              }
+              let hop_init = FetchInit { body: std::mem::take(&mut init.body), ..init.clone() };
+              let mut resp = http.shared.transport.fetch(cur_url.clone(), hop_init).await?;
+              if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
+                let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
+                match redirect_mode {
+                  RedirectMode::Manual => {}
+                  RedirectMode::Error => {
+                    let (st, loc) = (resp.status, sanitize_url(resp.headers.get("location").unwrap_or_default()));
+                    resp.cancel();
+                    return Err(rerr(format!("redirect blocked (status {st}, location {loc})")));
+                  }
+                  RedirectMode::Follow => {
+                    if hops >= max_redirects {
+                      resp.cancel();
+                      return Err(rerr(format!("exceeded maximum redirects ({max_redirects})")));
+                    }
+                    let raw_loc = resp.headers.get("location").unwrap_or_default();
+                    let next_url = cur_url.join(raw_loc).map_err(|e| {
+                      resp.cancel();
+                      rerr(format!("invalid Location '{}': {e}", sanitize_url(raw_loc)))
+                    })?;
+                    if !matches!(next_url.scheme(), "http" | "https") {
+                      resp.cancel();
+                      return Err(rerr(format!("disallowed redirect scheme: {}", next_url.scheme())));
+                    }
+                    if cur_url.host_str().map(str::to_ascii_lowercase) != next_url.host_str().map(str::to_ascii_lowercase)
+                      || cur_url.port_or_known_default() != next_url.port_or_known_default()
+                      || !cur_url.scheme().eq_ignore_ascii_case(next_url.scheme())
+                    {
+                      init.pinned_addrs = None;
+                      for h in ["authorization", "proxy-authorization", "cookie", "host"] {
+                        init.headers.remove(h);
+                      }
+                    }
+                    if let Some(hook) = &on_redirect {
+                      match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone() }).await {
+                        Ok(action) => {
+                          if action.pinned_addrs.is_some() {
+                            init.pinned_addrs = action.pinned_addrs;
+                          }
+                        }
+                        Err(e) => {
+                          resp.cancel();
+                          return Err(e);
+                        }
+                      }
+                    }
+                    let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
+                    let strip_body = downgrade || resp.status == 303;
+                    resp.cancel();
+                    if strip_body {
+                      if downgrade {
+                        init.method = "GET".into();
+                      }
+                      init.body = RequestBody::Empty;
+                      for h in ["content-length", "content-type", "transfer-encoding"] {
+                        init.headers.remove(h);
+                      }
+                    } else {
+                      init.body = body_backup.ok_or_else(|| rerr("cannot replay streaming body across redirect".into()))?;
+                    }
+                    (cur_url, hops) = (next_url, hops + 1);
+                    continue;
+                  }
+                }
+              }
+              resp.body.set_max_body_bytes(max_body);
+              resp = resp.with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url(&cur_url) });
+              return if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) };
+            }
+          }
+          .await;
+          Ok(res)
+        })
+      })
+      .await
+      .map_err(|e| HttpError::simple(HttpErrorCode::NetworkError, e.to_string()))?
+  }
+  async fn decode_response(&self, resp: HttpResponse, rt: ResponseType) -> Result<DecodedValue, HttpError> {
+    match rt {
+      ResponseType::Json => Ok(DecodedValue::JsonBytes(resp.json_bytes().await?)),
+      ResponseType::Text => Ok(DecodedValue::Text(resp.text().await?)),
+      ResponseType::ArrayBuffer | ResponseType::Blob => Ok(DecodedValue::Bytes(resp.bytes().await?)),
+      ResponseType::Stream => Ok(DecodedValue::Stream(resp.stream())),
+      ResponseType::Headers => {
+        let h = resp.headers.clone();
+        resp.cancel();
+        Ok(DecodedValue::Headers(h))
+      }
+      ResponseType::Custom(name) => {
+        let dec = self.shared.decoders.read().ok().and_then(|m| m.get(&name).cloned()).ok_or_else(|| HttpError::config_error(format!("Unknown responseType: {name}")))?;
+        dec(resp).await
+      }
+    }
+  }
+  http_methods!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
+}
+
+struct ComposedSignalGuard {
+  _sub: Option<AbortSubscription>,
+  #[cfg(not(target_arch = "wasm32"))]
+  timer: Option<tokio::task::JoinHandle<()>>,
+}
+impl Drop for ComposedSignalGuard {
+  fn drop(&mut self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Some(h) = self.timer.take() {
+      h.abort();
+    }
+  }
+}
+fn compose_signal(timeout: Option<u64>, caller: Option<&AbortSignal>) -> (Option<AbortSignal>, Option<ComposedSignalGuard>) {
+  let Some(ms) = timeout.filter(|&ms| ms > 0) else {
+    return (caller.cloned(), None);
+  };
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = ms;
+    (caller.cloned(), None)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let ctrl = AbortController::new();
+    let sub = caller.map(|sig| {
+      let c2 = ctrl.clone();
+      sig.on_abort_with_reason_scoped(move |r| c2.abort_with_reason(r))
+    });
+    let timer = tokio::runtime::Handle::try_current().ok().map(|h| {
+      let ct = ctrl.clone();
+      h.spawn(async move {
+        tokio::time::sleep(Duration::from_millis(ms)).await;
+        ct.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
+      })
+    });
+    (Some(ctrl.signal()), Some(ComposedSignalGuard { _sub: sub, timer }))
+  }
+}
+fn attach_guard(res: Result<HttpResponse, HttpError>, guard: Option<ComposedSignalGuard>) -> Result<HttpResponse, HttpError> {
+  if let (Ok(resp), Some(g)) = (&res, guard) {
+    resp.body.set_abort_guard(Arc::new(g));
+  }
+  res
+}
+fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
+  if let Some(s) = sig
+    && s.is_aborted()
+  {
+    return Err(abort_reason_to_error(s.reason().unwrap_or_else(|| "aborted".into()), method, url));
+  }
+  Ok(())
+}
+async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
+  if dur.is_zero() {
+    return Ok(());
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  if let Some(s) = sig {
+    let (fut, timer) = (s.aborted_with_reason(), tokio::time::sleep(dur));
+    futures_util::pin_mut!(fut, timer);
+    match futures_util::future::select(timer, fut).await {
+      futures_util::future::Either::Left(_) => Ok(()),
+      futures_util::future::Either::Right((r, _)) => Err(abort_reason_to_error(r, method, url)),
+    }
+  } else {
+    tokio::time::sleep(dur).await;
+    Ok(())
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = (dur, sig, method, url);
+    Ok(())
+  }
+}
+
+pub struct RequestBuilder<'a> {
+  http: &'a Http,
+  method: String,
+  url: String,
+  req: RequestConfig,
+  build_err: Option<HttpError>,
+}
+macro_rules! delegate_builder {
+  ($($f:ident ($($a:ident : $t:ty),*)),* $(,)?) => { $(pub fn $f(mut self, $($a: $t),*) -> Self { self.req = self.req.$f($($a),*); self })* };
+}
+impl<'a> RequestBuilder<'a> {
+  delegate_builder!(
+    header(k: impl Into<String>, v: impl Into<String>),
+    append_header(k: impl Into<String>, v: impl Into<String>),
+    omit_header(k: impl Into<String>),
+    headers(patch: HeaderPatch),
+    param(k: impl Into<String>, v: impl Into<String>),
+    body(b: impl Into<RequestBody>),
+    timeout(v: u64),
+    connect_timeout(v: u64),
+    headers_timeout(v: u64),
+    body_timeout(v: u64),
+    redirect(v: RedirectMode),
+    max_redirects(v: usize),
+    max_body_bytes(v: usize),
+    auto_decompress(v: bool),
+    max_decompression_ratio(v: usize),
+    retry(v: RetryConfig),
+    proxy(v: ProxyConfig),
+    block_private_ips(v: bool),
+    allow_loopback(v: bool),
+    signal(v: AbortSignal),
+    pinned_addrs(v: Vec<SocketAddr>),
+    response_type(v: ResponseType),
+    on_redirect(v: RedirectHook),
+  );
+
+  pub fn try_clone(&self) -> Option<Self> {
+    Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
+  }
+  pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self {
+    if !is_valid_http_field_value(tok.as_ref()) {
+      self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token"));
+      return self;
+    }
+    self.header("authorization", format!("Bearer {}", tok.as_ref()))
+  }
+  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self {
+    if u.as_ref().contains(':') {
+      self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'"));
+      return self;
+    }
+    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
+  }
+  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
+    self.req = self.req.params(pairs);
+    self
+  }
+  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
+    self.req = self.req.form_pairs(p);
+    self
+  }
+  pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self {
+    self.req = self.req.validate_status(f);
+    self
+  }
+  pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self {
+    match self.req.query(v) {
+      Ok(r) => self.req = r,
+      Err(e) => {
+        self.req = RequestConfig::default();
+        self.build_err.get_or_insert(e);
+      }
+    }
+    self
+  }
+  fn set_body_res(mut self, res: Result<RequestBody, HttpError>) -> Self {
+    match res {
+      Ok(b) => self.req.body = b,
+      Err(e) => {
+        self.build_err.get_or_insert(e);
+      }
+    }
+    self
+  }
+  pub fn json<T: Serialize + ?Sized>(self, v: &T) -> Self {
+    self.set_body_res(RequestBody::json(v))
+  }
+  pub fn postcard<T: Serialize + ?Sized>(self, v: &T) -> Self {
+    self.set_body_res(RequestBody::postcard(v))
+  }
+  pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self {
+    self.set_body_res(RequestBody::form(v))
+  }
+  pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
+    if let Some(err) = self.build_err.take() {
+      return Err(err);
+    }
+    self.req.method = Some(self.method);
+    self.http.request(&self.url, self.req).await
+  }
+
+  pub async fn send_decoded(mut self) -> Result<DecodedValue, HttpError> {
+    let (explicit_rt, is_head, validator, http) = (self.req.response_type.take(), self.method.eq_ignore_ascii_case("HEAD"), self.req.validate_status.take(), self.http);
+    let resp = self.send().await?;
+    let resp = if validator.as_ref().map_or_else(|| default_validate_status(resp.status), |f| f(resp.status)) { resp } else { resp.error_for_status()? };
+    let rt = explicit_rt.unwrap_or_else(|| {
+      if is_head {
+        ResponseType::Headers
+      } else {
+        match resp.headers.get("content-type").map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).as_deref() {
+          None | Some("application/json") => ResponseType::Json,
+          Some(ct) if ct.ends_with("+json") => ResponseType::Json,
+          Some(ct) if ct.starts_with("text/") => ResponseType::Text,
+          Some(_) => ResponseType::ArrayBuffer,
+        }
+      }
+    });
+    http.decode_response(resp, rt).await
+  }
+}

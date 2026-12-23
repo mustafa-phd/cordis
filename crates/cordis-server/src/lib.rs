@@ -139,6 +139,7 @@ pub mod protocol {
     pub max_header_bytes: usize,
     pub security_headers: SecurityHeadersConfig,
     pub error_format: ErrorFormat,
+    pub expose_internal_errors: bool,
     pub tls: Option<ServerTlsConfig>,
   }
   impl Default for ServerConfig {
@@ -162,6 +163,7 @@ pub mod protocol {
         max_header_bytes: 16_384,
         security_headers: Default::default(),
         error_format: Default::default(),
+        expose_internal_errors: false,
         tls: None,
       }
     }

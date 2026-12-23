@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -339,24 +339,88 @@ fn match_path(pattern: &str, key: &str) -> bool {
   true
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Deserialize)]
 #[serde(default)]
-pub struct RedactConfig {
-  pub paths: Vec<String>,
-  pub censor: String,
-  pub remove: bool,
+struct RedactConfigRaw {
+  paths: Vec<String>,
+  censor: String,
+  remove: bool,
 }
-impl Default for RedactConfig {
+impl Default for RedactConfigRaw {
   fn default() -> Self {
     Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false }
   }
 }
+impl From<RedactConfigRaw> for RedactConfig {
+  fn from(raw: RedactConfigRaw) -> Self {
+    Self::new(raw.paths).with_censor(raw.censor).with_remove(raw.remove)
+  }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(from = "RedactConfigRaw")]
+pub struct RedactConfig {
+  pub paths: Vec<String>,
+  pub censor: String,
+  pub remove: bool,
+  #[serde(skip)]
+  exact: HashSet<String>,
+  #[serde(skip)]
+  wildcards: Vec<String>,
+}
+impl PartialEq for RedactConfig {
+  fn eq(&self, other: &Self) -> bool {
+    self.paths == other.paths && self.censor == other.censor && self.remove == other.remove
+  }
+}
+impl Eq for RedactConfig {}
+impl Default for RedactConfig {
+  fn default() -> Self {
+    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false, exact: HashSet::new(), wildcards: Vec::new() }
+  }
+}
 impl RedactConfig {
+  fn index_path(&mut self, path: &str) {
+    if path.is_empty() {
+      return;
+    }
+    if path.contains('*') {
+      self.wildcards.push(path.to_owned());
+    } else {
+      self.exact.insert(path.to_ascii_lowercase());
+    }
+  }
+  fn contains_exact(&self, key: &str) -> bool {
+    if self.exact.is_empty() {
+      return false;
+    }
+    if !key.bytes().any(|b| b.is_ascii_uppercase()) {
+      return self.exact.contains(key);
+    }
+    if key.len() <= 128 {
+      let mut buf = [0u8; 128];
+      for (dst, &src) in buf.iter_mut().zip(key.as_bytes()) {
+        *dst = src.to_ascii_lowercase();
+      }
+      if let Ok(lower) = std::str::from_utf8(&buf[..key.len()]) {
+        return self.exact.contains(lower);
+      }
+    }
+    self.exact.contains(&key.to_ascii_lowercase())
+  }
   pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    Self { paths: paths.into_iter().map(Into::into).collect(), ..Self::default() }
+    let mut cfg = Self::default();
+    for path in paths {
+      let p = path.into();
+      cfg.index_path(&p);
+      cfg.paths.push(p);
+    }
+    cfg
   }
   pub fn with_path(mut self, path: impl Into<String>) -> Self {
-    self.paths.push(path.into());
+    let p = path.into();
+    self.index_path(&p);
+    self.paths.push(p);
     self
   }
   pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
@@ -371,10 +435,10 @@ impl RedactConfig {
     self.paths.is_empty()
   }
   pub fn matches(&self, key: &str) -> bool {
-    self.paths.iter().any(|p| match_path(p, key))
+    self.contains_exact(key) || self.wildcards.iter().any(|p| match_path(p, key))
   }
   pub fn apply_to_map(&self, map: &mut BTreeMap<String, LogValue>) {
-    if self.paths.is_empty() {
+    if self.exact.is_empty() && self.wildcards.is_empty() {
       return;
     }
     if self.remove {
@@ -388,7 +452,7 @@ impl RedactConfig {
     }
   }
   fn apply_to_arc(&self, bindings: &Arc<BTreeMap<String, LogValue>>) -> Option<Arc<BTreeMap<String, LogValue>>> {
-    if self.paths.is_empty() || bindings.is_empty() {
+    if (self.exact.is_empty() && self.wildcards.is_empty()) || bindings.is_empty() {
       return None;
     }
     let mut iter = bindings.iter();
@@ -938,7 +1002,15 @@ impl LoggerService {
         continue;
       }
       let m = msg.get_or_insert_with(&mut make_msg);
-      match e.exp.export_shared(m) {
+      let per_exporter;
+      let target_msg = match e.cfg.redact.as_ref().and_then(|r| r.apply_to_arc(&m.bindings)) {
+        Some(bindings) => {
+          per_exporter = Arc::new(Message { sn: m.sn, ts: m.ts, name: Arc::clone(&m.name), kind: m.kind, level: m.level, args: m.args.clone(), bindings });
+          &per_exporter
+        }
+        None => m,
+      };
+      match e.exp.export_shared(target_msg) {
         Ok(()) if !is_report => {
           if e.err.load(Ordering::Acquire) != 0 {
             e.ok.fetch_max(m.sn, Ordering::AcqRel);
@@ -1191,7 +1263,7 @@ fn push_pretty_value(out: &mut impl fmt::Write, value: &LogValue) {
   }
 }
 
-fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
+fn write_pretty(out: &mut impl fmt::Write, msg: &Message, redact: Option<&RedactConfig>) {
   let _ = write!(out, "[{}] ", msg.kind.badge());
   push_sanitized(out, &msg.name);
   let _ = out.write_char(' ');
@@ -1202,6 +1274,18 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
     push_pretty_value(out, arg);
   }
   for (k, v) in msg.bindings.as_ref() {
+    if let Some(r) = redact
+      && r.matches(k)
+    {
+      if r.remove {
+        continue;
+      }
+      let _ = out.write_char(' ');
+      push_sanitized(out, k);
+      let _ = out.write_char('=');
+      push_sanitized(out, &r.censor);
+      continue;
+    }
     let _ = out.write_char(' ');
     push_sanitized(out, k);
     let _ = out.write_char('=');
@@ -1211,7 +1295,7 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message) {
 
 pub fn render_pretty(msg: &Message) -> String {
   let mut line = String::new();
-  write_pretty(&mut line, msg);
+  write_pretty(&mut line, msg, None);
   line
 }
 
@@ -1221,7 +1305,10 @@ fn is_reserved_json_key(key: &str) -> bool {
 }
 
 #[cfg(feature = "json")]
-struct JsonRecord<'a>(&'a Message);
+struct JsonRecord<'a> {
+  msg: &'a Message,
+  redact: Option<&'a RedactConfig>,
+}
 
 #[cfg(feature = "json")]
 impl Serialize for JsonRecord<'_> {
@@ -1264,8 +1351,8 @@ impl Serialize for JsonRecord<'_> {
       }
     }
     use serde::ser::SerializeMap as _;
-    let m = self.0;
-    let extra_len = m.bindings.keys().filter(|k| !is_reserved_json_key(k)).count();
+    let m = self.msg;
+    let extra_len = m.bindings.keys().filter(|k| !is_reserved_json_key(k) && !self.redact.is_some_and(|r| r.remove && r.matches(k))).count();
     let mut map = serializer.serialize_map(Some(6 + extra_len))?;
     map.serialize_entry("sn", &m.sn)?;
     map.serialize_entry("ts", &m.ts)?;
@@ -1274,9 +1361,18 @@ impl Serialize for JsonRecord<'_> {
     map.serialize_entry("name", m.name.as_ref())?;
     map.serialize_entry("msg", &JoinedArgs(&m.args))?;
     for (k, v) in m.bindings.as_ref() {
-      if !is_reserved_json_key(k) {
-        map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
+      if is_reserved_json_key(k) {
+        continue;
       }
+      if let Some(r) = self.redact
+        && r.matches(k)
+      {
+        if !r.remove {
+          map.serialize_entry(k.as_str(), r.censor.as_str())?;
+        }
+        continue;
+      }
+      map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
     }
     map.end()
   }
@@ -1284,7 +1380,44 @@ impl Serialize for JsonRecord<'_> {
 
 #[cfg(feature = "json")]
 pub fn render_json(msg: &Message) -> String {
-  serde_json::to_string(&JsonRecord(msg)).unwrap_or_else(|_| "{}".into())
+  serde_json::to_string(&JsonRecord { msg, redact: None }).unwrap_or_else(|_| "{}".into())
+}
+
+struct PostcardBindings<'a> {
+  bindings: &'a BTreeMap<String, LogValue>,
+  redact: &'a RedactConfig,
+}
+impl Serialize for PostcardBindings<'_> {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let r = self.redact;
+    let len = if r.remove { self.bindings.keys().filter(|k| !r.matches(k)).count() } else { self.bindings.len() };
+    let mut map = serializer.serialize_map(Some(len))?;
+    let mut censor_val: Option<LogValue> = None;
+    for (k, v) in self.bindings {
+      if r.matches(k) {
+        if !r.remove {
+          let c = censor_val.get_or_insert_with(|| LogValue::String(r.censor.clone()));
+          map.serialize_entry(k, c)?;
+        }
+      } else {
+        map.serialize_entry(k, v)?;
+      }
+    }
+    map.end()
+  }
+}
+
+#[derive(Serialize)]
+struct PostcardRecord<'a> {
+  sn: u64,
+  ts: u64,
+  name: &'a str,
+  #[serde(rename = "type")]
+  kind: LoggerType,
+  level: u8,
+  args: &'a [LogValue],
+  bindings: PostcardBindings<'a>,
 }
 
 struct Utf8Buf<'a>(&'a mut Vec<u8>);
@@ -1297,23 +1430,16 @@ impl fmt::Write for Utf8Buf<'_> {
 
 fn encode_record_into(format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message, buf: &mut Vec<u8>) -> Result<(), String> {
   buf.clear();
-  let owned;
-  let msg = match redact.and_then(|r| r.apply_to_arc(&msg.bindings)) {
-    Some(bindings) => {
-      owned = Message { sn: msg.sn, ts: msg.ts, name: Arc::clone(&msg.name), kind: msg.kind, level: msg.level, args: msg.args.clone(), bindings };
-      &owned
-    }
-    None => msg,
-  };
+  let active_redact = redact.filter(|r| !r.is_empty() && !msg.bindings.is_empty());
   match format {
     OutputFormat::Pretty => {
-      write_pretty(&mut Utf8Buf(buf), msg);
+      write_pretty(&mut Utf8Buf(buf), msg, active_redact);
       buf.push(b'\n');
       Ok(())
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if serde_json::to_writer(&mut *buf, &JsonRecord(msg)).is_err() {
+      if serde_json::to_writer(&mut *buf, &JsonRecord { msg, redact: active_redact }).is_err() {
         buf.clear();
         buf.extend_from_slice(b"{}");
       }
@@ -1325,7 +1451,14 @@ fn encode_record_into(format: OutputFormat, redact: Option<&RedactConfig>, msg: 
     OutputFormat::Postcard => {
       buf.extend_from_slice(&[0u8; 4]);
       let out = std::mem::take(buf);
-      *buf = postcard::to_extend(msg, out).map_err(|e| e.to_string())?;
+      *buf = match active_redact {
+        Some(r) => postcard::to_extend(
+          &PostcardRecord { sn: msg.sn, ts: msg.ts, name: msg.name.as_ref(), kind: msg.kind, level: msg.level, args: &msg.args, bindings: PostcardBindings { bindings: &msg.bindings, redact: r } },
+          out,
+        )
+        .map_err(|e| e.to_string())?,
+        None => postcard::to_extend(msg, out).map_err(|e| e.to_string())?,
+      };
       let len = u32::try_from(buf.len() - 4).map_err(|_| "postcard frame > u32".to_owned())?;
       buf[..4].copy_from_slice(&len.to_be_bytes());
       Ok(())

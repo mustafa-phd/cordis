@@ -426,3 +426,108 @@ fn http_router_registers_dispatches_and_rolls_back_on_partial_failure() {
 
   run_disposers();
 }
+
+#[test]
+fn cordis_plugin_unit_config_error_propagation_and_custom_overrides() {
+  run_disposers();
+
+  struct UnitConfigPlugin;
+  impl CordisPlugin for UnitConfigPlugin {
+    type Config = ();
+
+    fn apply((): ()) -> Result<(), String> {
+      Ok(())
+    }
+
+    fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
+      if topic == "fail" { Err(format!("rejected:{}", payload.len())) } else { Ok(()) }
+    }
+
+    fn on_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+      Ok(format!("{service}:{method}:{}", payload.len()).into_bytes())
+    }
+  }
+
+  // Empty bytes decode as unit `()` config.
+  cordis_package_sdk::__apply_trait_plugin::<UnitConfigPlugin>(&[]).unwrap();
+  UnitConfigPlugin::on_event("ok", b"abc").unwrap();
+  assert_eq!(UnitConfigPlugin::on_event("fail", b"abcd").unwrap_err(), "rejected:4");
+  assert_eq!(UnitConfigPlugin::on_call("svc", "op", b"xy").unwrap(), b"svc:op:2");
+
+  // Error returned from `apply` propagates through `__apply_trait_plugin` and `plugin!`.
+  mod failing_fn_plugin {
+    use super::*;
+
+    fn fail_init(cfg: PluginConfig) -> Result<(), String> {
+      Err(format!("bad greeting: {}", cfg.greeting))
+    }
+
+    plugin!(PluginConfig, fail_init);
+
+    pub fn verify() {
+      let bytes = encode(&PluginConfig { greeting: String::from("nope") }).unwrap();
+      let err = cordis_package_sdk::__apply_trait_plugin::<__CordisFnPlugin>(&bytes).unwrap_err();
+      assert_eq!(err, "bad greeting: nope");
+    }
+  }
+
+  failing_fn_plugin::verify();
+  run_disposers();
+}
+
+#[test]
+fn dispatch_call_callback_precedence_service_reentrancy_and_disposer_cleanup() {
+  run_disposers();
+
+  let order = Arc::new(Mutex::new(Vec::new()));
+  let disposer_order = Arc::clone(&order);
+
+  // Register a local callback on SERVICE_SERVER and a SERVICE_SERVER router via HttpRouter.
+  register_callback(SERVICE_SERVER, "helper", |n: u32| Ok(n * 3));
+  let ids = HttpRouter::new()
+    .get("/reentrant", move |req| {
+      let o = Arc::clone(&disposer_order);
+      on_dispose(move || o.lock().unwrap().push("from_route"));
+      let inner = dispatch_call(SERVICE_SERVER, "helper", &encode(&7u32).unwrap())?;
+      let val: u32 = decode(&inner).map_err(|e| e.to_string())?;
+      Ok(HttpResponseEnvelope::text(format!("{}:{val}", req.path)))
+    })
+    .register_with(|_, _, _| Ok(1), |_| Ok(true))
+    .unwrap();
+  assert_eq!(ids, vec![1]);
+
+  let req = HttpRequestEnvelope {
+    method: String::from("GET"),
+    url: String::from("/reentrant"),
+    path: String::from("/reentrant"),
+    query: Vec::new(),
+    headers: Vec::new(),
+    params: BTreeMap::new(),
+    body: Vec::new(),
+  };
+
+  // Re-entrant dispatch from service handler into local callback succeeds and restores the service handler.
+  let r1: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(r1.body, b"/reentrant:21");
+  let r2: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(r2.body, b"/reentrant:21");
+
+  // A local callback registered for the exact same (service, method) takes precedence over service_handlers.
+  register_callback_raw(SERVICE_SERVER, "http:0:GET:/reentrant", |_| encode(&HttpResponseEnvelope::text("override")).map_err(|e| e.to_string()));
+  let overridden: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(overridden.body, b"override");
+
+  // Unregistering the local override falls back to the service handler again.
+  assert!(unregister_callback(SERVICE_SERVER, "http:0:GET:/reentrant"));
+  let restored: HttpResponseEnvelope = decode(&dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).unwrap()).unwrap();
+  assert_eq!(restored.body, b"/reentrant:21");
+
+  // run_disposers executes disposers in LIFO order and clears both callback and service handlers.
+  let outer_order = Arc::clone(&order);
+  on_dispose(move || outer_order.lock().unwrap().push("last"));
+  run_disposers();
+
+  assert_eq!(*order.lock().unwrap(), vec!["last", "from_route", "from_route", "from_route"]);
+  assert!(dispatch_call(SERVICE_SERVER, "helper", &encode(&1u32).unwrap()).is_err());
+  assert!(dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).is_err());
+}

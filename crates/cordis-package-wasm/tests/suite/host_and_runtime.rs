@@ -1,5 +1,5 @@
 use crate::common;
-use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+use cordis_core::{Context, EventKey, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_package_wasm::host::{OutboundHostMatcher, WasmRpcService, Wire, format_capability_denial, format_capability_denial_with_source};
 use cordis_package_wasm::{
   CapabilitySource, WasmCapabilitySet, WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmRpcCallerContext, WasmTrustPolicy, decode_postcard,
@@ -191,7 +191,7 @@ fn wire_service_epoch_bumps_on_mutations_only() {
 }
 
 #[test]
-fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
+fn wire_publish_delivers_to_wasm_listeners_and_skips_when_empty() {
   use cordis_core::EventOptions;
   use cordis_package_wasm::WasmEvent;
   use std::sync::Mutex;
@@ -203,8 +203,6 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
   assert_eq!(wire.publish(&ctx, "empty:topic", b"noop".to_vec(), 0).unwrap(), 0);
 
   let wasm_seen = Arc::new(Mutex::new(Vec::new()));
-  let raw_seen = Arc::new(Mutex::new(Vec::new()));
-
   let ws = Arc::clone(&wasm_seen);
   let _d1 = ctx
     .events()
@@ -217,31 +215,17 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
     )
     .unwrap();
 
-  let rs = Arc::clone(&raw_seen);
-  let _d2 = ctx
-    .events()
-    .on_raw(
-      "shared:topic",
-      move |payload| {
-        rs.lock().unwrap().push(payload.to_vec());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
   let _ = wire.publish(&ctx, "shared:topic", b"hello-wire".to_vec(), 2).unwrap();
   assert_eq!(*wasm_seen.lock().unwrap(), vec![("shared:topic".to_owned(), b"hello-wire".to_vec(), 2)]);
-  assert_eq!(*raw_seen.lock().unwrap(), vec![b"hello-wire".to_vec()]);
 }
 
 #[test]
-fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_delivery() {
+fn wire_publish_with_wasm_only_listeners_preserves_exact_delivery() {
   use cordis_core::EventOptions;
   use cordis_package_wasm::WasmEvent;
   use std::sync::Mutex;
 
-  // Case 1: WasmEvent listener present, zero raw listeners on topic (large 64 KiB payload).
+  // WasmEvent listener present with large 64 KiB payload.
   let ctx = Context::new();
   let wire = Wire::for_context(&ctx).unwrap();
   let wasm_seen = Arc::new(Mutex::new(Vec::new()));
@@ -260,33 +244,12 @@ fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_d
   let mut large = vec![0xABu8; 64 * 1024];
   large[0] = 0x11;
   *large.last_mut().unwrap() = 0x99;
-  assert_eq!(ctx.events().listener_count("wasm-only:topic"), 0);
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
   let reached = wire.publish(&ctx, "wasm-only:topic", large.clone(), 3).unwrap();
   assert_eq!(reached, 0);
   assert_eq!(*wasm_seen.lock().unwrap(), vec![("wasm-only:topic".to_owned(), 64 * 1024, 0x11, 0x99, 3)]);
   wasm_disp.dispose_sync().unwrap();
-
-  // Case 2: Raw listener present on topic, zero WasmEvent listeners.
-  let raw_seen = Arc::new(Mutex::new(Vec::new()));
-  let rs = Arc::clone(&raw_seen);
-  let _raw_disp = ctx
-    .events()
-    .on_raw(
-      "raw-only:topic",
-      move |payload| {
-        rs.lock().unwrap().push(payload.to_vec());
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
-  assert_eq!(ctx.events().listener_count("raw-only:topic"), 1);
-  let reached_raw = wire.publish(&ctx, "raw-only:topic", large.clone(), 1).unwrap();
-  assert_eq!(reached_raw, 0);
-  assert_eq!(raw_seen.lock().unwrap().len(), 1);
-  assert_eq!(raw_seen.lock().unwrap()[0], large);
 }
 
 #[tokio::test]
@@ -336,7 +299,8 @@ async fn wire_publish_direct_local_dispatch_and_unsubscribed_fast_path() {
   assert_eq!(fiber_b.settle().await, FiberSnapshot::Active);
 
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
-  assert_eq!(ctx.events().listener_count(TOPIC), 1);
+  assert_eq!(wire.topic_count(), 1);
+  assert_eq!(ctx.events().listener_count(TOPIC), 0);
   assert_eq!(ctx.events().listener_count(UNSUB_TOPIC), 0);
 
   // Unsubscribed topic fast path returns Ok(0) even while another WASM topic is subscribed.
@@ -364,12 +328,12 @@ async fn wire_publish_direct_local_dispatch_and_unsubscribed_fast_path() {
 
   fiber_a.dispose().await.unwrap();
   fiber_b.dispose().await.unwrap();
+  assert_eq!(wire.topic_count(), 0);
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
-  assert_eq!(ctx.events().listener_count(TOPIC), 0);
 }
 
 #[tokio::test]
-async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm_duplicates() {
+async fn wire_publish_external_typed_listeners_deliver_once_without_wasm_duplicates() {
   use crate::common::build_event_pubsub_plugin_wasm;
   use cordis_core::{EventOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{WasmEvent, WasmEventEnvelope, WasmPluginLoader, WasmTrustPolicy};
@@ -411,7 +375,7 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
     )
     .unwrap();
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 2);
-  assert_eq!(ctx.events().listener_count(TOPIC), 1);
+  assert_eq!(wire.topic_count(), 1);
 
   assert_eq!(wire.publish(&ctx, TOPIC, b"case-a".to_vec(), 2).unwrap(), 1);
   let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-a wasm delivery").unwrap();
@@ -421,83 +385,64 @@ async fn wire_publish_external_typed_and_raw_listeners_deliver_once_without_wasm
   assert!(wasm_rx.try_recv().is_err(), "case-a: WASM subscriber must not receive duplicate delivery");
   ext_wasm_disp.dispose_sync().unwrap();
 
-  // Case B: Local WASM subscriber + external on_raw listener only.
-  let ext_raw_seen = Arc::new(Mutex::new(Vec::new()));
-  let ext_raw_arcs: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
-  let ext_wasm_arcs: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
-  let erp = Arc::clone(&ext_raw_arcs);
-  let er = Arc::clone(&ext_raw_seen);
-  let ext_raw_disp = ctx
+  // Case B: Local WASM subscriber + multiple external WasmEvent listeners sharing one Arc<[u8]>.
+  ext_wasm_seen.lock().unwrap().clear();
+  let ext_wasm_seen_2 = Arc::new(Mutex::new(Vec::new()));
+  let ext_wasm_arcs_1: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
+  let ext_wasm_arcs_2: Arc<Mutex<Vec<Arc<[u8]>>>> = Arc::new(Mutex::new(Vec::new()));
+  let ew1 = Arc::clone(&ext_wasm_seen);
+  let ewp1 = Arc::clone(&ext_wasm_arcs_1);
+  let ext_wasm_disp1 = ctx
     .events()
-    .on_raw(
-      TOPIC,
-      move |payload| {
-        erp.lock().unwrap().push(Arc::clone(&payload));
-        er.lock().unwrap().push(payload.to_vec());
+    .on::<WasmEvent, _>(
+      move |env| {
+        ewp1.lock().unwrap().push(Arc::clone(&env.payload));
+        ew1.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec(), env.hops));
         Ok(())
       },
       EventOptions::default(),
     )
     .unwrap();
-  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
-  assert_eq!(ctx.events().listener_count(TOPIC), 2);
-
-  assert_eq!(wire.publish(&ctx, TOPIC, b"case-b".to_vec(), 3).unwrap(), 1);
-  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-b wasm delivery").unwrap();
-  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-b".as_slice()));
-  assert_eq!(*ext_raw_seen.lock().unwrap(), vec![b"case-b".to_vec()]);
-  tokio::task::yield_now().await;
-  assert!(wasm_rx.try_recv().is_err(), "case-b: WASM subscriber must not receive duplicate delivery");
-
-  // Case C: Local WASM subscriber + external WasmEvent + external on_raw.
-  ext_wasm_seen.lock().unwrap().clear();
-  ext_raw_seen.lock().unwrap().clear();
-  ext_raw_arcs.lock().unwrap().clear();
-  let ew2 = Arc::clone(&ext_wasm_seen);
-  let ewp = Arc::clone(&ext_wasm_arcs);
+  let ew2 = Arc::clone(&ext_wasm_seen_2);
+  let ewp2 = Arc::clone(&ext_wasm_arcs_2);
   let ext_wasm_disp2 = ctx
     .events()
     .on::<WasmEvent, _>(
       move |env| {
-        ewp.lock().unwrap().push(Arc::clone(&env.payload));
+        ewp2.lock().unwrap().push(Arc::clone(&env.payload));
         ew2.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec(), env.hops));
         Ok(())
       },
       EventOptions::default(),
     )
     .unwrap();
-  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 2);
-  assert_eq!(ctx.events().listener_count(TOPIC), 2);
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 3);
 
-  assert_eq!(wire.publish(&ctx, TOPIC, b"case-c".to_vec(), 4).unwrap(), 1);
-  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-c wasm delivery").unwrap();
-  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-c".as_slice()));
-  assert_eq!(*ext_wasm_seen.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-c".to_vec(), 4)]);
-  assert_eq!(*ext_raw_seen.lock().unwrap(), vec![b"case-c".to_vec()]);
+  assert_eq!(wire.publish(&ctx, TOPIC, b"case-b".to_vec(), 4).unwrap(), 1);
+  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("case-b wasm delivery").unwrap();
+  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"case-b".as_slice()));
+  assert_eq!(*ext_wasm_seen.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-b".to_vec(), 4)]);
+  assert_eq!(*ext_wasm_seen_2.lock().unwrap(), vec![(TOPIC.to_owned(), b"case-b".to_vec(), 4)]);
   {
-    let wasm_arcs = ext_wasm_arcs.lock().unwrap();
-    let raw_arcs = ext_raw_arcs.lock().unwrap();
-    assert_eq!(wasm_arcs.len(), 1);
-    assert_eq!(raw_arcs.len(), 1);
-    assert!(Arc::ptr_eq(&wasm_arcs[0], &raw_arcs[0]), "Wire::publish must share one Arc<[u8]> across WasmEvent and raw listeners");
+    let arcs_1 = ext_wasm_arcs_1.lock().unwrap();
+    let arcs_2 = ext_wasm_arcs_2.lock().unwrap();
+    assert_eq!(arcs_1.len(), 1);
+    assert_eq!(arcs_2.len(), 1);
+    assert!(Arc::ptr_eq(&arcs_1[0], &arcs_2[0]), "Wire::publish must share one Arc<[u8]> across external WasmEvent listeners");
   }
   tokio::task::yield_now().await;
-  assert!(wasm_rx.try_recv().is_err(), "case-c: WASM subscriber must not receive duplicate delivery");
+  assert!(wasm_rx.try_recv().is_err(), "case-b: WASM subscriber must not receive duplicate delivery");
 
-  // Case D: Direct host emit::<WasmEvent> and emit_raw still reach the WASM subscriber.
+  // Case C: Direct host emit::<WasmEvent> still reaches the WASM subscriber.
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: TOPIC.to_owned(), payload: Arc::from(b"host-wasm".as_slice()), hops: 0 }).unwrap();
   let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("host-wasm delivery").unwrap();
   assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"host-wasm".as_slice()));
 
-  ctx.events().emit_raw(TOPIC, Arc::from(b"host-raw".as_slice())).unwrap();
-  let (t, b) = tokio::time::timeout(Duration::from_secs(2), wasm_rx.recv()).await.expect("host-raw delivery").unwrap();
-  assert_eq!((t.as_str(), b.as_slice()), (TOPIC, b"host-raw".as_slice()));
-
+  ext_wasm_disp1.dispose_sync().unwrap();
   ext_wasm_disp2.dispose_sync().unwrap();
-  ext_raw_disp.dispose_sync().unwrap();
   fiber.dispose().await.unwrap();
+  assert_eq!(wire.topic_count(), 0);
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
-  assert_eq!(ctx.events().listener_count(TOPIC), 0);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -527,25 +472,12 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_with_external_listene
     .unwrap();
 
   let ext_wasm_hits = Arc::new(AtomicUsize::new(0));
-  let ext_raw_a_hits = Arc::new(AtomicUsize::new(0));
   let ewh = Arc::clone(&ext_wasm_hits);
   let ext_wasm_disp = ctx
     .events()
     .on::<WasmEvent, _>(
       move |_| {
         ewh.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let erh = Arc::clone(&ext_raw_a_hits);
-  let ext_raw_disp = ctx
-    .events()
-    .on_raw(
-      TOPIC_A,
-      move |_| {
-        erh.fetch_add(1, Ordering::Relaxed);
         Ok(())
       },
       EventOptions::default(),
@@ -562,9 +494,7 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_with_external_listene
   let pub_ctx = ctx.clone();
   let pub_wire = Arc::clone(&wire);
   let published_total = Arc::new(AtomicUsize::new(0));
-  let published_a = Arc::new(AtomicUsize::new(0));
   let pt = Arc::clone(&published_total);
-  let pa = Arc::clone(&published_a);
   let publisher = tokio::spawn(async move {
     let mut seq = 0usize;
     while !stop_pub.load(Ordering::Acquire) {
@@ -572,9 +502,6 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_with_external_listene
       let topic = if is_a { TOPIC_A } else { TOPIC_B };
       pub_wire.publish(&pub_ctx, topic, b"tick".to_vec(), 0).unwrap();
       pt.fetch_add(1, Ordering::Relaxed);
-      if is_a {
-        pa.fetch_add(1, Ordering::Relaxed);
-      }
       seq = seq.wrapping_add(1);
       tokio::task::yield_now().await;
     }
@@ -611,12 +538,9 @@ async fn wire_concurrent_subscribe_unsubscribe_and_publish_with_external_listene
   assert_eq!(wire.topic_count(), 0);
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1);
   assert_eq!(ext_wasm_hits.load(Ordering::Relaxed), published_total.load(Ordering::Relaxed), "external WasmEvent listener must never drop notifications during concurrent subscribe/unsubscribe");
-  assert_eq!(ext_raw_a_hits.load(Ordering::Relaxed), published_a.load(Ordering::Relaxed), "external on_raw listener must never drop notifications during concurrent subscribe/unsubscribe");
 
   ext_wasm_disp.dispose_sync().unwrap();
-  ext_raw_disp.dispose_sync().unwrap();
   assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
-  assert_eq!(ctx.events().listener_count(TOPIC_A), 0);
 }
 
 #[test]
@@ -1045,17 +969,15 @@ impl cordis_core::EventKey for WasmToNativeTopic {
 }
 
 #[tokio::test]
-async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() {
+async fn bidirectional_native_and_wasm_events_bridge_via_wasm_event() {
   use cordis_core::EventOptions;
-  use cordis_package_wasm::WasmPluginManifest;
+  use cordis_package_wasm::{WasmEvent, WasmEventEnvelope, WasmPluginManifest};
   use std::sync::Mutex;
   use std::time::Duration;
 
   let ctx = Context::new();
-  ctx.events().register_codec::<NativeToWasmTopic>();
-  ctx.events().register_codec::<WasmToNativeTopic>();
 
-  // 1. Native -> WASM: typed `ctx.events().emit::<NativeToWasmTopic>` delivers to WASM subscriber.
+  // 1. Native -> WASM: typed `WasmEvent` emit delivers to WASM subscriber.
   let wasm_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
   let wasm_received_for_svc = Arc::clone(&wasm_received);
   let wasm_received_notify = Arc::new(tokio::sync::Notify::new());
@@ -1081,7 +1003,10 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
   assert_eq!(sub_fiber.settle().await, FiberSnapshot::Active);
 
   let outbound = NativeBridgeMsg { text: "hello-wasm".to_owned(), seq: 1 };
-  ctx.events().emit::<NativeToWasmTopic>(&outbound).expect("typed native emit");
+  ctx
+    .events()
+    .emit::<WasmEvent>(&WasmEventEnvelope { event_name: NativeToWasmTopic::NAME.to_owned(), payload: Arc::from(encode_postcard(&outbound).unwrap()), hops: 0 })
+    .expect("typed native WasmEvent emit");
 
   tokio::time::timeout(Duration::from_secs(2), async {
     loop {
@@ -1093,18 +1018,20 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     }
   })
   .await
-  .expect("timed out waiting for native-to-wasm typed event");
+  .expect("timed out waiting for native-to-wasm event");
   assert_eq!(*wasm_received.lock().unwrap(), vec![outbound]);
 
-  // 2. WASM -> Native: WASM `host.emit("bridge:to-native", postcard_bytes)` delivers to
-  //    native typed listener without any `WasmEvent` wrapper.
+  // 2. WASM -> Native: WASM `host.emit("bridge:to-native", postcard_bytes)` delivers via `WasmEvent`.
   let native_received = Arc::new(Mutex::new(Vec::<NativeBridgeMsg>::new()));
   let native_received_cb = Arc::clone(&native_received);
   let _native_disp = ctx
     .events()
-    .on::<WasmToNativeTopic, _>(
-      move |msg| {
-        native_received_cb.lock().unwrap().push(msg.clone());
+    .on::<WasmEvent, _>(
+      move |env| {
+        if env.event_name == WasmToNativeTopic::NAME {
+          let msg: NativeBridgeMsg = decode_postcard(&env.payload).map_err(|e| cordis_core::CoreError::custom(e.to_string()))?;
+          native_received_cb.lock().unwrap().push(msg);
+        }
         Ok(())
       },
       EventOptions::default(),

@@ -785,7 +785,7 @@ mod server_impl {
   use cordis_server::{HttpError, HttpMiddleware, HttpRoute, Request, RouteOptions, RoutePath, Server, ServerError};
 
   use super::TemplateService;
-  use crate::engine::render_to_ssr_html;
+  use crate::engine::{render_to_ssr_html, render_to_string};
   use crate::{TemplateError, TemplateValue};
 
   fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
@@ -798,14 +798,14 @@ mod server_impl {
       let (t, id, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&pfn));
       Box::pin(async move {
         let map_e = |e: TemplateError| match e {
-          TemplateError::Cache(m) => HttpError::new(404, Some(m)).into(),
+          TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
           o => ServerError::internal(o.to_string()),
         };
+        let (tpl, rc) = t.resolve_for_render(id.as_ref()).map_err(map_e)?;
         if stream {
-          let (tpl, rc) = t.resolve_for_render(id.as_ref()).map_err(map_e)?;
           res.set_html_stream_with_options(render_to_ssr_html(&tpl, &f(&req), &rc).map_err(map_e)?, rc.options);
         } else {
-          res.set_html(&t.render(id.as_ref(), &f(&req)).map_err(map_e)?.html);
+          res.set_html_with_options(render_to_string(&tpl, &f(&req), &rc).map_err(map_e)?, &rc.options);
         }
         Ok(None)
       })

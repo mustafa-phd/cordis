@@ -206,7 +206,6 @@ async fn prepare_failure_rejects_synchronously_before_admission() {
 
   root.flush().await;
   assert_eq!(root.components().len(), 0, "no ComponentRuntime should be created on prepare() failure");
-  assert_eq!(root.dependency_graph().nodes.len(), 1, "only root fiber should exist in dependency graph");
   assert!(applied.lock().unwrap().is_empty(), "apply() must not be invoked when prepare() fails");
   assert!(errors.lock().unwrap().is_empty(), "no on_error lifecycle events should be emitted on prepare() failure");
 }
@@ -1327,11 +1326,16 @@ async fn observe_runtime_reentrant_callbacks_do_not_deadlock_and_panics_are_isol
   let after_panic_count = Arc::new(AtomicUsize::new(0));
   let after_panic_cb = Arc::clone(&after_panic_count);
 
+  let child_active = Arc::new(AtomicBool::new(false));
+  let child_active_cb = Arc::clone(&child_active);
   let _s1 = root
     .observe_runtime(move |obs| {
-      let _graph = root_reentrant.dependency_graph();
+      let _ = root_reentrant.components().len();
       if matches!(obs, RuntimeObservation::FiberAdmitted { name, .. } if name == "trigger") && !spawned_child_cb.swap(true, Ordering::SeqCst) {
         let _ = root_reentrant.use_component(noop_component("reentrant-child"));
+      }
+      if matches!(obs, RuntimeObservation::FiberStateChanged { name, current: FiberState::Active, .. } if name == "reentrant-child") {
+        child_active_cb.store(true, Ordering::SeqCst);
       }
     })
     .unwrap();
@@ -1349,5 +1353,5 @@ async fn observe_runtime_reentrant_callbacks_do_not_deadlock_and_panics_are_isol
 
   assert!(spawned_child.load(Ordering::SeqCst));
   assert!(after_panic_count.load(Ordering::SeqCst) >= 6);
-  assert!(root.dependency_graph().nodes.iter().any(|n| n.name == "reentrant-child" && n.state == FiberState::Active));
+  assert!(child_active.load(Ordering::SeqCst));
 }

@@ -19,7 +19,7 @@ use url::Url;
 use crate::cli::{BuildOptions, DevOptions};
 pub use crate::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
 use crate::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
-use crate::env::loader::{CliEnvResult, is_dangerous_env_key, load_cli_env_for_config_with_process_env};
+use crate::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
 use crate::env::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr, loopback_bind_addr};
@@ -31,6 +31,32 @@ use crate::worker::{NativeRuntime, WatchDebouncer, build_logger};
 type Result<T> = std::result::Result<T, BuildError>;
 
 const MAX_PLUGIN_MANIFESTS: usize = 128;
+
+const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] =
+  &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "WASI_SDK_PATH", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+
+fn apply_preset_build_env(cmd: &mut Command, prog: &str) {
+  cmd.env_clear();
+  for key in PRESET_BUILD_HOST_ENV_ALLOWLIST {
+    if let Some(val) = std::env::var_os(key) {
+      cmd.env(key, val);
+    }
+  }
+  if matches!(prog, "clang" | "clang++")
+    && let Some(sdk) = std::env::var_os("WASI_SDK_PATH").filter(|s| !s.is_empty())
+  {
+    let bin = PathBuf::from(sdk).join("bin");
+    if bin.join(prog).is_file() {
+      let mut ps = vec![bin];
+      if let Some(p) = std::env::var_os("PATH") {
+        ps.extend(std::env::split_paths(&p));
+      }
+      if let Ok(j) = std::env::join_paths(ps) {
+        cmd.env("PATH", j);
+      }
+    }
+  }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BuildError {
@@ -178,7 +204,9 @@ pub fn preset_build_steps(tc: PluginToolchain, dir: &Path, target: &str, world: 
       let entry = probe_entry(dir, &["c"], "src/plugin.c");
       let world_stem = world.replace('-', "_");
       let mut step = vec!["clang".into(), "--target=wasm32-wasip2".into()];
-      if let Ok(sdk) = std::env::var("WASI_SDK_PATH") {
+      if let Ok(sdk) = std::env::var("WASI_SDK_PATH")
+        && !sdk.is_empty()
+      {
         let sysroot = PathBuf::from(sdk).join("share/wasi-sysroot");
         if sysroot.is_dir() {
           step.push(format!("--sysroot={}", sysroot.display()));
@@ -194,7 +222,8 @@ pub fn preset_build_steps(tc: PluginToolchain, dir: &Path, target: &str, world: 
       let entry = probe_entry(dir, &["cpp", "cc", "cxx"], "src/plugin.cpp");
       let world_stem = world.replace('-', "_");
       let opt = if release { "-O2" } else { "-O0" };
-      let sysroot = std::env::var("WASI_SDK_PATH").ok().map(|sdk| PathBuf::from(sdk).join("share/wasi-sysroot")).filter(|p| p.is_dir()).map(|p| format!("--sysroot={}", p.display()));
+      let sysroot =
+        std::env::var("WASI_SDK_PATH").ok().filter(|s| !s.is_empty()).map(|sdk| PathBuf::from(sdk).join("share/wasi-sysroot")).filter(|p| p.is_dir()).map(|p| format!("--sysroot={}", p.display()));
 
       let mut cc_step = vec!["clang".into(), "--target=wasm32-wasip2".into()];
       if let Some(ref sr) = sysroot {
@@ -556,37 +585,11 @@ pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild
     };
     let mut cmd = Command::new(prog);
     cmd.args(args).current_dir(&spec.source_dir);
-    if let Some(env) = env_map {
-      for (k, v) in env {
-        if spec.uses_preset_build && is_dangerous_env_key(k) && !k.eq_ignore_ascii_case("PATH") && !k.eq_ignore_ascii_case("TMPDIR") {
-          continue;
-        }
-        cmd.env(k, v);
-      }
-    }
     if spec.uses_preset_build {
-      for (k, _) in std::env::vars_os() {
-        if let Some(ks) = k.to_str()
-          && is_dangerous_env_key(ks)
-          && !ks.eq_ignore_ascii_case("PATH")
-          && !ks.eq_ignore_ascii_case("TMPDIR")
-        {
-          cmd.env_remove(&k);
-        }
-      }
-      if matches!(prog.as_str(), "clang" | "clang++")
-        && let Some(sdk) = env_map.and_then(|m| m.get("WASI_SDK_PATH").cloned()).or_else(|| std::env::var("WASI_SDK_PATH").ok())
-      {
-        let bin = PathBuf::from(sdk).join("bin");
-        if bin.join(prog).is_file() {
-          let mut ps = vec![bin];
-          if let Some(p) = std::env::var_os("PATH") {
-            ps.extend(std::env::split_paths(&p));
-          }
-          if let Ok(j) = std::env::join_paths(ps) {
-            cmd.env("PATH", j);
-          }
-        }
+      apply_preset_build_env(&mut cmd, prog);
+    } else if let Some(env) = env_map {
+      for (k, v) in env {
+        cmd.env(k, v);
       }
     }
     let out = cmd.output().await.map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
@@ -651,7 +654,8 @@ pub async fn build_all_plugins_with_signing_and_env(
       let (sem, key, env) = (Arc::clone(&sem), cli_key.clone(), shared_env.clone());
       tokio::spawn(async move {
         let _p = sem.acquire_owned().await.expect("semaphore");
-        match build_single_plugin_with_signing_and_env(&spec, key, env.as_deref()).await {
+        let step_env = if spec.uses_preset_build { None } else { env.as_deref() };
+        match build_single_plugin_with_signing_and_env(&spec, key, step_env).await {
           Ok(ok) => PluginBuildOutcome::Success(ok),
           Err(error) => PluginBuildOutcome::Failed { id: spec.id, error },
         }

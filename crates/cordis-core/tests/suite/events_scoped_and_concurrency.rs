@@ -3,8 +3,6 @@ use crate::define_event;
 use cordis_core::{
   AsyncCascadeMode, AsyncMode, CascadeMode, Component, Context, CoreError, CoreErrorKind, EffectOutput, EventKey, EventOptions, FiberErrorCode, FiberOptions, FiberState, Inject, Scope, SyncMode,
 };
-#[cfg(feature = "raw-events")]
-use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier as StdBarrier, Mutex};
 use std::thread;
@@ -404,77 +402,6 @@ async fn async_emit_serial_parallel_bail_once_panics_and_disposal() {
   assert_eq!(fiber_hits.load(Ordering::SeqCst), 1);
 }
 
-#[cfg(feature = "raw-events")]
-#[tokio::test]
-async fn raw_events_interop_with_scopes_and_async_dispatch() {
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  struct WireMsg {
-    n: u32,
-  }
-  define_event!(AsyncWireEvent, "scoped/async-wire", AsyncMode, WireMsg);
-
-  let root = Context::new();
-  let child_a = root.with_child_scope();
-  let child_b = root.with_child_scope();
-  root.events().register_codec::<AsyncWireEvent>();
-
-  let async_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
-  let raw_a_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
-  let raw_b_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
-  let raw_global_seen = Arc::new(Mutex::new(Vec::<u32>::new()));
-
-  let s1 = Arc::clone(&async_seen);
-  let _da = child_a
-    .on_async::<AsyncWireEvent, _, _>(
-      move |m| {
-        let s1 = Arc::clone(&s1);
-        async move {
-          s1.lock().unwrap().push(m.n);
-          Ok(())
-        }
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let reg_raw = |ctx: &Context, target: &Arc<Mutex<Vec<u32>>>, opts: EventOptions| {
-    let t = Arc::clone(target);
-    ctx
-      .events()
-      .on_raw(
-        AsyncWireEvent::NAME,
-        move |bytes| {
-          let m: WireMsg = cordis_core::decode_postcard(&bytes).map_err(|e| CoreError::custom(e.to_string()))?;
-          t.lock().unwrap().push(m.n);
-          Ok(())
-        },
-        opts,
-      )
-      .unwrap()
-  };
-  let _ra = reg_raw(&child_a, &raw_a_seen, EventOptions::default());
-  let _rb = reg_raw(&child_b, &raw_b_seen, EventOptions::default());
-  let _rg = reg_raw(&child_b, &raw_global_seen, EventOptions::global());
-
-  child_a.emit_async::<AsyncWireEvent>(Arc::new(WireMsg { n: 1 })).await.unwrap();
-  assert_eq!(*async_seen.lock().unwrap(), vec![1]);
-  assert_eq!(*raw_a_seen.lock().unwrap(), vec![1]);
-  assert!(raw_b_seen.lock().unwrap().is_empty());
-  assert_eq!(*raw_global_seen.lock().unwrap(), vec![1]);
-
-  child_a.emit_parallel::<AsyncWireEvent>(Arc::new(WireMsg { n: 2 })).await.unwrap();
-  assert_eq!(*async_seen.lock().unwrap(), vec![1, 2]);
-  assert_eq!(*raw_a_seen.lock().unwrap(), vec![1, 2]);
-  assert!(raw_b_seen.lock().unwrap().is_empty());
-  assert_eq!(*raw_global_seen.lock().unwrap(), vec![1, 2]);
-
-  let encoded: Arc<[u8]> = Arc::from(cordis_core::encode_postcard(&WireMsg { n: 3 }).unwrap());
-  child_b.events().emit_raw(AsyncWireEvent::NAME, encoded).unwrap();
-  assert_eq!(*raw_a_seen.lock().unwrap(), vec![1, 2]);
-  assert_eq!(*raw_b_seen.lock().unwrap(), vec![3]);
-  assert_eq!(*raw_global_seen.lock().unwrap(), vec![1, 2, 3]);
-}
-
 // ---------------------------------------------------------------------------
 // EventBus multithreaded concurrency under disposable churn
 // ---------------------------------------------------------------------------
@@ -592,100 +519,6 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
   assert_eq!(root.listener_count_of::<ConcurrentSyncEvent>(), 1);
   assert_eq!(root.listener_count_of::<ConcurrentBailEvent>(), 1);
   assert_eq!(root.listener_count_of::<ConcurrentCascadeEvent>(), 1);
-}
-
-#[cfg(feature = "raw-events")]
-#[test]
-fn multithreaded_emit_raw_and_codec_registration_under_disposable_churn() {
-  define_event!(RawPingEvent, "concurrency/raw-ping", SyncMode, u64);
-
-  let root = Context::new();
-  root.events().register_codec::<RawPingEvent>();
-
-  let raw_hits = Arc::new(AtomicUsize::new(0));
-  let typed_hits = Arc::new(AtomicUsize::new(0));
-
-  let rh = Arc::clone(&raw_hits);
-  let _base_raw = root
-    .events()
-    .on_raw(
-      RawPingEvent::NAME,
-      move |bytes| {
-        let val: u64 = cordis_core::decode_postcard(&bytes).unwrap();
-        assert_eq!(val, 42);
-        rh.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let th = Arc::clone(&typed_hits);
-  let _base_typed = root
-    .on::<RawPingEvent, _>(
-      move |v| {
-        assert_eq!(*v, 42);
-        th.fetch_add(1, Ordering::Relaxed);
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-
-  let payload: Arc<[u8]> = cordis_core::encode_postcard(&42u64).unwrap().into();
-  let stop = Arc::new(AtomicBool::new(false));
-  let barrier = Arc::new(StdBarrier::new(4));
-  let mut handles = Vec::with_capacity(3);
-
-  for tid in 0..2usize {
-    let ctx = root.clone();
-    let payload_c = Arc::clone(&payload);
-    let stop_c = Arc::clone(&stop);
-    let bar = Arc::clone(&barrier);
-    handles.push(thread::spawn(move || {
-      bar.wait();
-      loop {
-        if tid == 0 {
-          ctx.events().emit_raw(RawPingEvent::NAME, Arc::clone(&payload_c)).unwrap();
-        } else {
-          ctx.emit::<RawPingEvent>(&42u64).unwrap();
-        }
-        assert!(ctx.events().listener_count(RawPingEvent::NAME) >= 2);
-        if stop_c.load(Ordering::Acquire) {
-          break;
-        }
-      }
-    }));
-  }
-
-  {
-    let ctx = root.clone();
-    let bar = Arc::clone(&barrier);
-    handles.push(thread::spawn(move || {
-      bar.wait();
-      for i in 0..200usize {
-        if i % 25 == 0 {
-          ctx.events().register_codec::<RawPingEvent>();
-        }
-        let d_raw = ctx.events().on_raw(RawPingEvent::NAME, |_| Ok(()), EventOptions::prepend()).unwrap();
-        let d_typed = ctx.on::<RawPingEvent, _>(|_| Ok(()), EventOptions::default()).unwrap();
-        d_raw.dispose_sync().unwrap();
-        d_typed.dispose_sync().unwrap();
-      }
-    }));
-  }
-
-  barrier.wait();
-  let writer = handles.pop().unwrap();
-  writer.join().unwrap();
-  stop.store(true, Ordering::Release);
-  for reader in handles {
-    reader.join().unwrap();
-  }
-
-  assert!(raw_hits.load(Ordering::Relaxed) > 0);
-  assert!(typed_hits.load(Ordering::Relaxed) > 0);
-  assert_eq!(root.events().listener_count(RawPingEvent::NAME), 2);
 }
 
 // ---------------------------------------------------------------------------
@@ -819,68 +652,6 @@ async fn lazy_event_snapshots_once_async_self_removal() {
 
   persist_disp.dispose_sync().unwrap();
   assert_eq!(root.listener_count_of::<BatchAsyncEvent>(), 0);
-}
-
-#[cfg(feature = "raw-events")]
-#[test]
-fn lazy_event_snapshots_raw_events_emit_after_mutation() {
-  define_event!(RawMutationEvent, "perf/raw-mutation", SyncMode, u64);
-
-  let root = Context::new();
-  root.events().register_codec::<RawMutationEvent>();
-
-  let log = Arc::new(Mutex::new(Vec::<String>::new()));
-  let reg_raw = |prefix: &'static str, opts: EventOptions| {
-    let l = Arc::clone(&log);
-    root
-      .events()
-      .on_raw(
-        RawMutationEvent::NAME,
-        move |bytes| {
-          let v: u64 = cordis_core::decode_postcard(&bytes).unwrap();
-          l.lock().unwrap().push(format!("{prefix}:{v}"));
-          Ok(())
-        },
-        opts,
-      )
-      .unwrap()
-  };
-
-  let d_raw1 = reg_raw("raw1", EventOptions::default());
-  assert_eq!(root.events().listener_count(RawMutationEvent::NAME), 1);
-  let payload: Arc<[u8]> = cordis_core::encode_postcard(&7u64).unwrap().into();
-
-  root.events().emit_raw(RawMutationEvent::NAME, Arc::clone(&payload)).unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["raw1:7"]);
-
-  let l2 = Arc::clone(&log);
-  let d_typed = root
-    .on::<RawMutationEvent, _>(
-      move |v| {
-        l2.lock().unwrap().push(format!("typed:{v}"));
-        Ok(())
-      },
-      EventOptions::default(),
-    )
-    .unwrap();
-  let d_raw2 = reg_raw("raw2", EventOptions::prepend());
-
-  assert_eq!(root.events().listener_count(RawMutationEvent::NAME), 3);
-  assert_eq!(root.listener_count_of::<RawMutationEvent>(), 3);
-
-  log.lock().unwrap().clear();
-  root.events().emit_raw(RawMutationEvent::NAME, Arc::clone(&payload)).unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["raw2:7", "raw1:7", "typed:7"]);
-
-  d_raw1.dispose_sync().unwrap();
-  assert_eq!(root.events().listener_count(RawMutationEvent::NAME), 2);
-  log.lock().unwrap().clear();
-  root.emit::<RawMutationEvent>(&9).unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["raw2:9", "typed:9"]);
-
-  d_typed.dispose_sync().unwrap();
-  d_raw2.dispose_sync().unwrap();
-  assert_eq!(root.events().listener_count(RawMutationEvent::NAME), 0);
 }
 
 #[tokio::test]

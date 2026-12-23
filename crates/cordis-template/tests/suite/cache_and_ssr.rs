@@ -311,16 +311,25 @@ async fn server_route_helpers_mount_buffered_and_streaming_routes() {
   assert_eq!(headers.get("x-leaked"), None);
   assert_eq!(body, "<h1>Buffered</h1>");
 
-  // Dispatch multiple streaming requests and verify ResponseMeta neither leaks nor seals across requests.
+  let mut seen_nonces = Vec::new();
+  // Dispatch multiple streaming requests and verify ResponseMeta neither leaks nor seals across requests,
+  // while nonces rotate fresh per request instead of reusing static "srv-nonce".
   for expected in ["<h1>Streamed-1</h1>", "<h1>Streamed-2</h1>"] {
     let (status, headers, body) = inject_stream(&server, "/stream").await;
     assert_eq!(status, 200);
     assert_eq!(headers.get("x-leaked"), None);
+    let csp = headers.get("content-security-policy").expect("streaming route must emit CSP header");
+    let header_nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("valid CSP nonce header");
+    assert_ne!(header_nonce, "srv-nonce");
+    assert_eq!(header_nonce.len(), 22);
+    seen_nonces.push(header_nonce.to_owned());
     assert_eq!(body, expected);
 
-    // Subsequent render_context() must still have a fresh, unsealed ResponseMeta while preserving config nonce.
+    // Subsequent render_context() must have a fresh, unsealed ResponseMeta and a rotated per-request nonce.
     let rc = svc.render_context();
-    assert_eq!(rc.options.nonce.as_deref(), Some("srv-nonce"));
+    let rc_nonce = rc.options.nonce.as_deref().expect("rotated nonce");
+    assert_ne!(rc_nonce, "srv-nonce");
+    assert_ne!(rc_nonce, header_nonce);
     assert!(!rc.options.response.is_sealed());
     assert_eq!(rc.options.response.status(), None);
     assert!(rc.options.response.headers().is_empty());
@@ -328,6 +337,7 @@ async fn server_route_helpers_mount_buffered_and_streaming_routes() {
     assert!(rc.options.response.insert_header("x-req-only", "isolated"));
     rc.options.response.seal();
   }
+  assert_ne!(seen_nonces[0], seen_nonces[1]);
 
   let next_rc = svc.render_context();
   assert!(!next_rc.options.response.is_sealed());
@@ -725,4 +735,148 @@ fn cache_evicts_cyclic_stubs_bounds_dedup_paths_protects_hot_entries_and_isolate
   scoped.register_template("pages/UseB.cordis", "---\nimport WrapB from \"../dir_b/Wrap.cordis\";\n---\n<WrapB />").unwrap();
   let all_rc = scoped.render_context();
   assert_eq!(render_to_string(&compile("<WrapA /><WrapB />"), &HashMap::new(), &all_rc).unwrap(), "<div><span>A</span></div><div><span>B</span></div>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_template_routes_redact_errors_rotate_csp_nonces_and_preserve_custom_csp() {
+  use std::sync::{Arc, Mutex};
+
+  use cordis_server::{ErrorFormat, RouteOptions, Server, ServerConfig, ServerErrorEvent, ServerRequestEvent};
+  use cordis_template::{mount_template_route, mount_template_stream_route, render_to_ssr_html, template_component};
+
+  use crate::common::{inject_bytes, inject_stream};
+
+  // 1. 404 cache-miss redaction & 500 host/eval redaction in both Legacy and ProblemDetails formats,
+  //    while ServerErrorEvent receives full diagnostics.
+  for format in [ErrorFormat::Legacy, ErrorFormat::ProblemDetails] {
+    let ctx = cordis_core::Context::new();
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_hook = Arc::clone(&observed);
+    ctx
+      .events()
+      .on_cascade_async::<ServerErrorEvent, _>(
+        move |p, next| {
+          let observed_hook = Arc::clone(&observed_hook);
+          Box::pin(async move {
+            observed_hook.lock().unwrap().push(p.error.to_string());
+            next().await
+          })
+        },
+        Default::default(),
+      )
+      .unwrap();
+
+    let server = Server::new_in_memory(&ctx, ServerConfig { error_format: format, ..ServerConfig::default() }).unwrap();
+    let fiber = ctx.use_component(template_component()).unwrap();
+    fiber.await_active().await.unwrap();
+    let svc = ctx.get_service::<TemplateService>().unwrap();
+
+    svc.register_host_fn("boom", |_| Err("secret-host-stack-trace".into()));
+    svc.register_template("broken.cordis", "---\nconst x = boom();\n---\n<p>{x}</p>").unwrap();
+
+    let _missing = mount_template_route(&ctx, "/missing", "/var/private/templates/secret-id.cordis", |_| HashMap::new()).unwrap();
+    let _broken = mount_template_route(&ctx, "/broken", "broken.cordis", |_| HashMap::new()).unwrap();
+
+    let (status_404, _, body_404) = inject_bytes(&server, "/missing").await;
+    assert_eq!(status_404, 404);
+    assert!(body_404.contains("Not Found"), "missing 404 message in {format:?}: {body_404}");
+    assert!(body_404.contains("TEMPLATE_NOT_FOUND"), "missing TEMPLATE_NOT_FOUND in {format:?}: {body_404}");
+    assert!(!body_404.contains("/var/private"), "leaked filesystem path in {format:?}: {body_404}");
+    assert!(!body_404.contains("secret-id.cordis"), "leaked template ID in {format:?}: {body_404}");
+
+    let (status_500, _, body_500) = inject_bytes(&server, "/broken").await;
+    assert_eq!(status_500, 500);
+    assert!(body_500.contains("Internal Server Error"), "missing generic 500 in {format:?}: {body_500}");
+    assert!(!body_500.contains("secret-host-stack-trace"), "leaked host error in {format:?}: {body_500}");
+
+    let seen = observed.lock().unwrap().clone();
+    assert!(seen.iter().any(|m| m.contains("secret-host-stack-trace")), "ServerErrorEvent missing full host diagnostic: {seen:?}");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 2. Consecutive requests to mount_template_route and mount_template_stream_route rotate 128-bit CSP nonces,
+  //    streaming Suspense inline <script nonce="..."> tags match the response CSP header,
+  //    and upstream middleware CSP headers are preserved without overwriting.
+  let ctx = cordis_core::Context::new();
+  ctx
+    .events()
+    .on_cascade_async::<ServerRequestEvent, _>(
+      |p, next| {
+        Box::pin(async move {
+          if p.req.path() == "/custom-csp" {
+            p.res.set_header("content-security-policy", "default-src 'self'; script-src 'strict-dynamic'");
+          }
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let fiber = ctx.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  svc.register_template("page.cordis", "<main><h1>{title}</h1></main>").unwrap();
+  svc.register_template("suspense.cordis", "<div><slot name=\"feed\" defer>Loading...</slot></div>").unwrap();
+
+  let _r_buf = mount_template_route(&ctx, "/buf", "page.cordis", |_| props([("title", TemplateValue::from("Buf"))])).unwrap();
+  let _r_stream = mount_template_stream_route(&ctx, "/stream", "page.cordis", |_| props([("title", TemplateValue::from("Stream"))])).unwrap();
+  let _r_custom = mount_template_route(&ctx, "/custom-csp", "page.cordis", |_| props([("title", TemplateValue::from("Custom"))])).unwrap();
+
+  let svc_susp = svc.clone();
+  server
+    .get(
+      &ctx,
+      "/suspense-stream",
+      Arc::new(move |_req, res, _| {
+        let svc_susp = svc_susp.clone();
+        Box::pin(async move {
+          let tpl = svc_susp.get_by_path("suspense.cordis").unwrap();
+          let rc = svc_susp.render_context().with_async_slot("feed", || async { Ok("<p>Async Live</p>".to_owned()) });
+          let html = render_to_ssr_html(&tpl, &HashMap::new(), &rc).unwrap();
+          res.set_html_stream_with_options(html, rc.options);
+          Ok(None)
+        })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap();
+
+  let extract_nonce = |csp: String| -> String {
+    let n = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+    assert_eq!(n.len(), 22, "expected 128-bit base64url nonce: {n}");
+    n.to_owned()
+  };
+
+  let (s1, h1, _) = inject_bytes(&server, "/buf").await;
+  let (s2, h2, _) = inject_bytes(&server, "/buf").await;
+  assert_eq!((s1, s2), (200, 200));
+  let b1 = extract_nonce(h1.get("content-security-policy").expect("buf CSP 1"));
+  let b2 = extract_nonce(h2.get("content-security-policy").expect("buf CSP 2"));
+  assert_ne!(b1, b2, "buffered template routes must rotate CSP nonces");
+
+  let (ss1, hs1, _) = inject_stream(&server, "/stream").await;
+  let (ss2, hs2, _) = inject_stream(&server, "/stream").await;
+  assert_eq!((ss1, ss2), (200, 200));
+  let st1 = extract_nonce(hs1.get("content-security-policy").expect("stream CSP 1"));
+  let st2 = extract_nonce(hs2.get("content-security-policy").expect("stream CSP 2"));
+  assert_ne!(st1, st2, "streaming template routes must rotate CSP nonces");
+
+  let (su_s, su_h, su_body) = inject_stream(&server, "/suspense-stream").await;
+  assert_eq!(su_s, 200);
+  let su_nonce = extract_nonce(su_h.get("content-security-policy").expect("suspense CSP"));
+  let expected_script = format!("<script nonce=\"{su_nonce}\">");
+  let script_count = su_body.matches("<script").count();
+  assert!(script_count >= 2, "expected Suspense runtime and swap scripts in {su_body}");
+  assert_eq!(su_body.matches(&expected_script).count(), script_count, "all inline scripts must match CSP nonce in {su_body}");
+  assert!(su_body.contains("<p>Async Live</p>"));
+
+  let (sc, hc, _) = inject_bytes(&server, "/custom-csp").await;
+  assert_eq!(sc, 200);
+  assert_eq!(hc.get("content-security-policy").as_deref(), Some("default-src 'self'; script-src 'strict-dynamic'"));
+
+  ctx.fiber().dispose().await.unwrap();
 }

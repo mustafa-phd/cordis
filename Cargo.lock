@@ -456,9 +456,8 @@ name = "cordis-core"
 version = "0.1.0"
 dependencies = [
  "arc-swap",
- "cordis-core",
+ "cordis-integrity",
  "futures-util",
- "postcard",
  "serde",
  "tokio",
 ]
@@ -490,6 +489,7 @@ dependencies = [
  "bytes",
  "cordis-core",
  "cordis-fs",
+ "cordis-integrity",
  "cordis-package-wasm",
  "flate2",
  "futures-util",
@@ -510,7 +510,6 @@ name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cordis-core",
  "cordis-integrity",
  "fips203",
  "fips204",
@@ -601,8 +600,10 @@ dependencies = [
  "base64 0.23.1",
  "bytes",
  "cordis-core",
+ "cordis-integrity",
  "cordis-package-wasm",
  "futures-util",
+ "getrandom 0.4.4",
  "memchr",
  "postcard",
  "serde",
@@ -621,6 +622,7 @@ dependencies = [
  "futures-util",
  "postcard",
  "serde",
+ "serde_json",
  "tokio",
  "url",
 ]
