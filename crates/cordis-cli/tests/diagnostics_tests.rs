@@ -391,3 +391,377 @@ fn export_config_json_schema_emits_complete_draft_2020_12_schemas() {
 
     assert!(export_config_json_schema(Some("@cordisjs/nonexistent")).is_err());
 }
+
+fn run_diff_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
+    let ConfigOutput::Text(json_text) =
+        run_config_with_process_env(opts, penv).expect("diff json output")
+    else {
+        panic!("expected json text output");
+    };
+    serde_json::from_str(&json_text).expect("valid diff json")
+}
+
+#[test]
+fn config_diff_shifted_root_plugin_arrays_use_semantic_spec_id_paths() {
+    let dir = TempDir::new("diff-shifted-root");
+    let cfg_path = dir.path().join("cordis.yml");
+    // Base is an empty root array; staging and production define plugins in different orders
+    // with staging prepending a debug plugin before `server` and `cache`.
+    std::fs::write(&cfg_path, "[]\n").unwrap();
+    std::fs::write(
+        dir.path().join("cordis.staging.yml"),
+        r#"- id: debug
+  name: ./debug.wasm
+  config:
+    verbose: true
+- id: server
+  name: "@cordisjs/server"
+  config:
+    host: 0.0.0.0
+    port: 3000
+    api_secret: ${API_SECRET}
+- id: cache
+  name: ./cache.wasm
+  config:
+    ttl: 60
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cordis.production.yml"),
+        r#"- id: cache
+  name: ./cache.wasm
+  config:
+    ttl: 60
+- id: server
+  name: "@cordisjs/server"
+  config:
+    host: 0.0.0.0
+    port: 8080
+    api_secret: ${API_SECRET}
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".env.staging"), "API_SECRET=stage-sec\n").unwrap();
+    std::fs::write(dir.path().join(".env.production"), "API_SECRET=prod-sec\n").unwrap();
+
+    let penv = BTreeMap::new();
+    let mut opts = base_config_opts(&cfg_path);
+    opts.env.mode = Some("staging".into());
+    opts.diff = Some("production".into());
+
+    // JSON redacted: `cache` is unchanged despite moving from index 2 -> 0; `server` moves
+    // from index 1 -> 1 (or 0 -> 1 in reverse) with only `server.config.port` changed;
+    // `api_secret` is redacted before equality comparison so it produces no diff entry.
+    let parsed = run_diff_json(&opts, &penv);
+    assert_eq!(parsed["from_mode"], "staging");
+    assert_eq!(parsed["to_mode"], "production");
+    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
+    let removed = parsed["removed"].as_object().unwrap();
+    assert!(removed.contains_key("debug.id"));
+    assert!(removed.contains_key("debug.name"));
+    assert!(removed.contains_key("debug.config.verbose"));
+    assert!(
+        !removed.keys().any(|k| k.starts_with("cache.")),
+        "shifted unchanged plugin `cache` must not appear in removed: {removed:?}"
+    );
+    assert!(
+        !removed.keys().any(|k| k.starts_with("server.")),
+        "shifted plugin `server` must not appear in removed: {removed:?}"
+    );
+
+    let changed = parsed["changed"].as_object().unwrap();
+    assert_eq!(changed.len(), 1, "expected only port change: {changed:?}");
+    assert_eq!(changed["server.config.port"]["from"], 3000);
+    assert_eq!(changed["server.config.port"]["to"], 8080);
+
+    // YAML format (redacted).
+    opts.format = ConfigFormat::Yaml;
+    let ConfigOutput::Text(yaml_text) =
+        run_config_with_process_env(&opts, &penv).expect("diff yaml")
+    else {
+        panic!("expected yaml text");
+    };
+    assert!(yaml_text.contains("server.config.port"));
+    assert!(!yaml_text.contains("stage-sec"));
+    assert!(!yaml_text.contains("prod-sec"));
+
+    // Postcard binary format (redacted).
+    opts.format = ConfigFormat::Postcard;
+    let ConfigOutput::Binary(bytes) =
+        run_config_with_process_env(&opts, &penv).expect("diff postcard")
+    else {
+        panic!("expected postcard binary");
+    };
+    let decoded: ConfigValue = postcard::from_bytes(&bytes).expect("decode postcard diff");
+    let ConfigValue::Object(root_fields) = decoded else {
+        panic!("expected ConfigValue::Object");
+    };
+    let changed_val = root_fields
+        .iter()
+        .find(|(k, _)| k == "changed")
+        .map(|(_, v)| v)
+        .expect("changed field");
+    let ConfigValue::Object(changed_entries) = changed_val else {
+        panic!("expected changed object");
+    };
+    assert_eq!(changed_entries.len(), 1);
+    assert_eq!(changed_entries[0].0, "server.config.port");
+
+    // Revealed JSON includes the secret diff under semantic path.
+    opts.format = ConfigFormat::Json;
+    opts.reveal = true;
+    let revealed = run_diff_json(&opts, &penv);
+    assert_eq!(
+        revealed["changed"]["server.config.api_secret"]["from"],
+        "stage-sec"
+    );
+    assert_eq!(
+        revealed["changed"]["server.config.api_secret"]["to"],
+        "prod-sec"
+    );
+}
+
+#[test]
+fn config_diff_key_and_origins_on_shifted_plugins() {
+    let dir = TempDir::new("diff-key-origins");
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "[]\n").unwrap();
+    std::fs::write(
+        dir.path().join("cordis.staging.yml"),
+        r#"- id: server
+  name: "@cordisjs/server"
+  config:
+    host: 127.0.0.1
+    port: ${APP_PORT}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cordis.production.yml"),
+        r#"- id: debug
+  name: ./debug.wasm
+- id: server
+  name: "@cordisjs/server"
+  config:
+    host: 127.0.0.1
+    port: ${APP_PORT}
+"#,
+    )
+    .unwrap();
+    std::fs::write(dir.path().join(".env.staging"), "APP_PORT=3001\n").unwrap();
+    std::fs::write(
+        dir.path().join(".env.production"),
+        "# prod port\nAPP_PORT=8080\n",
+    )
+    .unwrap();
+
+    let penv = BTreeMap::new();
+
+    // 1. `--key server --origins` matches `server` at index 0 (staging) vs index 1 (production).
+    let mut opts = base_config_opts(&cfg_path);
+    opts.env.mode = Some("staging".into());
+    opts.diff = Some("production".into());
+    opts.key = Some("server".into());
+    opts.origins = true;
+
+    let parsed = run_diff_json(&opts, &penv);
+    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
+    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
+    let changed = parsed["changed"].as_object().unwrap();
+    assert_eq!(changed.len(), 1, "unexpected changed entries: {changed:?}");
+    let port = &changed["server.config.port"];
+    assert_eq!(port["from"], "3001");
+    assert_eq!(port["to"], "8080");
+    assert!(
+        port["from_origin"]
+            .as_str()
+            .unwrap()
+            .ends_with("cordis.staging.yml")
+    );
+    assert!(
+        port["to_origin"]
+            .as_str()
+            .unwrap()
+            .ends_with("cordis.production.yml")
+    );
+    assert!(
+        port["from_env_origin"]
+            .as_str()
+            .unwrap()
+            .contains(".env.staging:1")
+    );
+    assert!(
+        port["to_env_origin"]
+            .as_str()
+            .unwrap()
+            .contains(".env.production:2")
+    );
+
+    // 2. `--key server.port --origins` resolves shorthand into `server.config.port`.
+    opts.key = Some("server.port".into());
+    let shorthand = run_diff_json(&opts, &penv);
+    assert_eq!(shorthand["changed"].as_object().unwrap().len(), 1);
+    assert_eq!(shorthand["changed"]["server.config.port"]["from"], "3001");
+    assert_eq!(shorthand["changed"]["server.config.port"]["to"], "8080");
+
+    // 3. `--key debug --origins` when `debug` only exists in target emits pure `added` with origin.
+    opts.key = Some("debug".into());
+    let debug_only = run_diff_json(&opts, &penv);
+    assert_eq!(debug_only["removed"].as_object().unwrap().len(), 0);
+    assert_eq!(debug_only["changed"].as_object().unwrap().len(), 0);
+    let added = debug_only["added"].as_object().unwrap();
+    assert_eq!(added["debug.id"]["value"], "debug");
+    assert!(
+        added["debug.id"]["origin"]
+            .as_str()
+            .unwrap()
+            .ends_with("cordis.production.yml")
+    );
+}
+
+#[test]
+fn config_diff_nested_group_members_shifted_by_spec_id() {
+    let dir = TempDir::new("diff-nested-group");
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "[]\n").unwrap();
+    std::fs::write(
+        dir.path().join("cordis.staging.yml"),
+        r#"- id: web
+  name: "@cordisjs/group"
+  config:
+    - id: api
+      name: ./api.wasm
+      config:
+        port: 3000
+    - id: metrics
+      name: ./metrics.wasm
+      config:
+        enabled: true
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cordis.production.yml"),
+        r#"- id: web
+  name: "@cordisjs/group"
+  config:
+    - id: auth
+      name: ./auth.wasm
+      config:
+        strict: true
+    - id: metrics
+      name: ./metrics.wasm
+      config:
+        enabled: true
+    - id: api
+      name: ./api.wasm
+      config:
+        port: 9000
+"#,
+    )
+    .unwrap();
+
+    let penv = BTreeMap::new();
+    let mut opts = base_config_opts(&cfg_path);
+    opts.env.mode = Some("staging".into());
+    opts.diff = Some("production".into());
+
+    let parsed = run_diff_json(&opts, &penv);
+    let added = parsed["added"].as_object().unwrap();
+    assert!(added.contains_key("web.config.auth.id"));
+    assert!(added.contains_key("web.config.auth.config.strict"));
+    assert!(
+        !added.keys().any(|k| k.contains("metrics")),
+        "unchanged nested group member `metrics` must not be added: {added:?}"
+    );
+    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
+    let changed = parsed["changed"].as_object().unwrap();
+    assert_eq!(
+        changed.len(),
+        1,
+        "expected only nested api port change: {changed:?}"
+    );
+    assert_eq!(changed["web.config.api.config.port"]["from"], 3000);
+    assert_eq!(changed["web.config.api.config.port"]["to"], 9000);
+}
+
+#[test]
+fn config_diff_anonymous_duplicate_and_numeric_id_fallback_without_collisions() {
+    let dir = TempDir::new("diff-fallback");
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "plugins: []\n").unwrap();
+    // Includes:
+    // - duplicate `id: dup` at indices 0 and 1 (must fall back to positional 0 and 1)
+    // - numeric `id: "3"` at index 2 colliding with anonymous item at index 3 (must fall back to 2 and 3)
+    // - plain anonymous scalar list items under `tags`
+    std::fs::write(
+        dir.path().join("cordis.staging.yml"),
+        r#"plugins:
+  - id: dup
+    name: ./first.wasm
+    config:
+      v: 1
+  - id: dup
+    name: ./second.wasm
+    config:
+      v: 2
+  - id: "3"
+    name: ./numeric-id.wasm
+    config:
+      v: 10
+  - name: ./anon.wasm
+    config:
+      v: 20
+tags:
+  - alpha
+  - beta
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dir.path().join("cordis.production.yml"),
+        r#"plugins:
+  - id: dup
+    name: ./first.wasm
+    config:
+      v: 1
+  - id: dup
+    name: ./second.wasm
+    config:
+      v: 22
+  - id: "3"
+    name: ./numeric-id.wasm
+    config:
+      v: 10
+  - name: ./anon.wasm
+    config:
+      v: 200
+tags:
+  - alpha
+  - gamma
+"#,
+    )
+    .unwrap();
+
+    let penv = BTreeMap::new();
+    let mut opts = base_config_opts(&cfg_path);
+    opts.env.mode = Some("staging".into());
+    opts.diff = Some("production".into());
+
+    let parsed = run_diff_json(&opts, &penv);
+    assert_eq!(parsed["added"].as_object().unwrap().len(), 0);
+    assert_eq!(parsed["removed"].as_object().unwrap().len(), 0);
+    let changed = parsed["changed"].as_object().unwrap();
+    assert_eq!(
+        changed.len(),
+        3,
+        "expected 3 positional changes: {changed:?}"
+    );
+    assert_eq!(changed["plugins.1.config.v"]["from"], 2);
+    assert_eq!(changed["plugins.1.config.v"]["to"], 22);
+    assert_eq!(changed["plugins.3.config.v"]["from"], 20);
+    assert_eq!(changed["plugins.3.config.v"]["to"], 200);
+    assert_eq!(changed["tags.1"]["from"], "beta");
+    assert_eq!(changed["tags.1"]["to"], "gamma");
+}
