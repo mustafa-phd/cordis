@@ -134,6 +134,19 @@ impl Headers {
     #[cfg(target_arch = "wasm32")]
     self.inner.remove(&k.to_ascii_lowercase());
   }
+  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let drop_keys: Vec<HeaderName> = self.inner.keys().filter(|k| !keep(k.as_str())).cloned().collect();
+      for k in drop_keys {
+        self.inner.remove(&k);
+      }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.inner.retain(|k, _| keep(k));
+    }
+  }
   pub fn get_all(&self, k: &str) -> Vec<&str> {
     #[cfg(not(target_arch = "wasm32"))]
     {
@@ -934,9 +947,22 @@ impl Response {
     lock(&self.inner).0.status = s;
     self
   }
+  pub fn status_code(&self) -> u16 {
+    lock(&self.inner).0.status
+  }
   pub fn status_text(&self) -> String {
     let g = lock(&self.inner);
     g.0.status_text.clone().unwrap_or_else(|| crate::protocol::default_status_message(g.0.status).to_owned())
+  }
+  pub fn header(&self, name: impl AsRef<str>) -> Option<String> {
+    lock(&self.inner).0.headers.get(name.as_ref())
+  }
+  pub fn has_header(&self, name: impl AsRef<str>) -> bool {
+    lock(&self.inner).0.headers.has(name.as_ref())
+  }
+  pub fn remove_header(&self, name: impl AsRef<str>) -> &Self {
+    lock(&self.inner).0.headers.delete(name.as_ref());
+    self
   }
   fn set_header_str(&self, n: &str, v: &str) -> &Self {
     lock(&self.inner).0.headers.set_str(n, v);
@@ -961,9 +987,18 @@ impl Response {
     g.0.status = 200;
     g.0.status_text = None;
     g.0.body = FinalizedBody::Empty;
-    for h in ["content-type", "content-length", "content-encoding", "content-range", "etag", "last-modified"] {
-      g.0.headers.delete(h);
-    }
+    g.0.headers.retain_keys(|k| {
+      matches!(
+        k,
+        "access-control-allow-origin"
+          | "access-control-allow-credentials"
+          | "access-control-expose-headers"
+          | "access-control-allow-methods"
+          | "access-control-allow-headers"
+          | "access-control-max-age"
+          | "vary"
+      )
+    });
   }
   pub fn is_finalized(&self) -> bool {
     lock(&self.inner).1
@@ -1010,6 +1045,21 @@ impl Response {
   pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
     let header = http::cookie::format_set_cookie(name, value, options)?;
     Ok(self.append_header("set-cookie", header))
+  }
+  /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0`) while preserving scope attributes from `options`.
+  pub fn clear_cookie(&self, name: &str, options: &http::cookie::CookieOptions) -> Res<&Self> {
+    let mut clear_opts = options.clone();
+    clear_opts.max_age = Some(0);
+    self.set_cookie(name, "", &clear_opts)
+  }
+  /// Sends a `204 No Content` response, clearing `content-type` and `content-length` and finalizing an empty body.
+  pub fn no_content(&self) -> &Self {
+    let mut g = lock(&self.inner);
+    g.0.status = 204;
+    g.0.headers.delete("content-type");
+    g.0.headers.delete("content-length");
+    (g.0.body, g.1) = (FinalizedBody::Empty, true);
+    self
   }
   /// Sends a `303 See Other` redirect to `location`, finalizing the response with an empty body.
   pub fn redirect(&self, location: impl AsRef<str>) -> Res<&Self> {
