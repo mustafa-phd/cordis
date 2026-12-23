@@ -1,8 +1,8 @@
 use crate::common::{assert_fiber_error, noop_component};
 use crate::{define_event, define_service};
 use cordis_core::{
-  AccessErrorKind, CascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId, Service,
-  SyncMode,
+  AccessErrorKind, CascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, Fiber, FiberErrorCode, FiberOptions, FiberSnapshot, FiberState, Inject, RealmId,
+  Service, SyncMode,
 };
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -1704,4 +1704,84 @@ async fn fiber_task_rejects_work_during_active_disposal() {
   release.notify_one();
   dispose_handle.await.unwrap().unwrap();
   assert_eq!(fiber.state(), FiberState::Disposed);
+}
+
+#[test]
+fn nested_context_and_fiber_wrappers_are_send_sync_and_once_disposes_cleanly() {
+  struct InnerHolder {
+    ctx: Context,
+    fiber: Fiber,
+  }
+  struct PoolLayer {
+    holder: Arc<InnerHolder>,
+  }
+  struct HandleLayer {
+    pool: Arc<Mutex<Option<PoolLayer>>>,
+    history: Vec<Arc<InnerHolder>>,
+  }
+  struct ObserverWrapper {
+    handle: Arc<HandleLayer>,
+  }
+
+  fn assert_send_sync<T: Send + Sync>() {}
+  fn accept_send_sync_closure<F: Fn() + Send + Sync + 'static>(_f: F) {}
+
+  assert_send_sync::<Context>();
+  assert_send_sync::<Fiber>();
+  assert_send_sync::<Disposable>();
+  assert_send_sync::<ObserverWrapper>();
+
+  let root = Context::new();
+  let fiber = root.use_component(noop_component("nested-send-sync")).unwrap();
+  let holder = Arc::new(InnerHolder { ctx: fiber.ctx(), fiber: fiber.clone() });
+  let observer = ObserverWrapper { handle: Arc::new(HandleLayer { pool: Arc::new(Mutex::new(Some(PoolLayer { holder: Arc::clone(&holder) }))), history: vec![holder] }) };
+  accept_send_sync_closure(move || {
+    let guard = observer.handle.pool.lock().unwrap();
+    let _ = guard.as_ref().map(|p| (&p.holder.ctx, &p.holder.fiber));
+    let _ = observer.handle.history.len();
+  });
+
+  // Verify `once` listener disposal still detaches cleanly via WeakDisposable::dispose_sync.
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_cb = Arc::clone(&calls);
+  let disp = root
+    .once::<OrderEvent, _>(
+      move |_| {
+        calls_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(root.events().listener_count(OrderEvent::NAME), 1);
+  assert!(root.events().has_hooks(OrderEvent::NAME));
+
+  root.emit::<OrderEvent>(&1).unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
+  assert!(!root.events().has_hooks(OrderEvent::NAME));
+
+  // Subsequent emits do not re-invoke the `once` listener, and explicit dispose is an idempotent no-op.
+  root.emit::<OrderEvent>(&2).unwrap();
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
+  disp.dispose_sync().unwrap();
+
+  // Verify dropping the Disposable before firing still allows `once` cleanup to detach cleanly.
+  let calls2 = Arc::new(AtomicUsize::new(0));
+  let calls2_cb = Arc::clone(&calls2);
+  let disp2 = root
+    .once::<OrderEvent, _>(
+      move |_| {
+        calls2_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  drop(disp2);
+  assert_eq!(root.events().listener_count(OrderEvent::NAME), 1);
+  root.emit::<OrderEvent>(&3).unwrap();
+  assert_eq!(calls2.load(Ordering::SeqCst), 1);
+  assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
+  assert!(!root.events().has_hooks(OrderEvent::NAME));
 }
