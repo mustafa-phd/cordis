@@ -6,7 +6,7 @@ mod net_match {
   use std::net::IpAddr;
   use std::net::Ipv6Addr;
 
-  pub(crate) fn parse_bracketed_v6(s: &str, strict_port: bool) -> Option<Ipv6Addr> {
+  pub(super) fn parse_bracketed_v6(s: &str, strict_port: bool) -> Option<Ipv6Addr> {
     let rest = s.strip_prefix('[')?;
     let (inner, after) = rest.split_once(']')?;
     if strict_port && !after.is_empty() {
@@ -15,7 +15,7 @@ mod net_match {
     inner.parse::<Ipv6Addr>().ok()
   }
 
-  pub(crate) fn strip_port_v4_or_host(s: &str) -> Option<&str> {
+  pub(super) fn strip_port_v4_or_host(s: &str) -> Option<&str> {
     match s.rsplit_once(':') {
       Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => Some(h),
       Some(_) => None,
@@ -24,7 +24,7 @@ mod net_match {
   }
 
   #[cfg(feature = "forwarded")]
-  pub(crate) fn normalize_ip(ip: IpAddr) -> IpAddr {
+  pub(super) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
       IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
       v4 => v4,
@@ -32,7 +32,7 @@ mod net_match {
   }
 
   #[cfg(feature = "forwarded")]
-  pub(crate) trait IpBits: Copy + Eq + std::hash::Hash {
+  pub(super) trait IpBits: Copy + Eq + std::hash::Hash {
     const MAX_PREFIX: u8;
     fn mask(prefix: u8) -> Self;
     fn masked(self, mask: Self) -> Self;
@@ -66,14 +66,14 @@ mod net_match {
 
   #[cfg(feature = "forwarded")]
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
-  pub(crate) struct CidrTable<T: IpBits> {
+  pub(super) struct CidrTable<T: IpBits> {
     any: bool,
     buckets: Vec<(T, std::collections::HashSet<T>)>,
   }
 
   #[cfg(feature = "forwarded")]
   impl<T: IpBits> CidrTable<T> {
-    pub(crate) fn from_entries(entries: impl IntoIterator<Item = (T, u8)>) -> Self {
+    pub(super) fn from_entries(entries: impl IntoIterator<Item = (T, u8)>) -> Self {
       let mut any = false;
       let mut map: std::collections::BTreeMap<u8, std::collections::HashSet<T>> = std::collections::BTreeMap::new();
       for (bits, prefix) in entries {
@@ -88,7 +88,7 @@ mod net_match {
       Self { any, buckets }
     }
 
-    pub(crate) fn contains(&self, bits: T) -> bool {
+    pub(super) fn contains(&self, bits: T) -> bool {
       self.any || self.buckets.iter().any(|&(mask, ref nets)| nets.contains(&bits.masked(mask)))
     }
   }
@@ -839,16 +839,8 @@ pub mod static_files {
       return reject(400, next).await;
     }
     let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    if segs.iter().any(|s| s.starts_with('.')) {
-      match st.cfg.dotfiles {
-        DotfilesPolicy::Deny => return empty(403),
-        DotfilesPolicy::Ignore => return reject(404, next).await,
-        DotfilesPolicy::Allow => {}
-      }
-    }
-    let normalized_rel = segs.join("/");
-    if st.excludes.is_match(&normalized_rel) {
-      return reject(404, next).await;
+    if let Err(e) = check_segments_access(&segs, &st.excludes, st.cfg.dotfiles) {
+      return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
     }
     let Ok(cached) = cached_root(st).await else {
       return empty(500);
@@ -994,21 +986,26 @@ pub mod static_files {
     Some(decoded.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect())
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn check_single_url_access(root: &Url, url: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
-    let Some(segs) = url_rel_segments(root, url) else {
-      return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
-    };
-    if segs.iter().any(|s| s.starts_with('.')) {
+  fn check_segments_access<S: AsRef<str>>(segs: &[S], excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+    if segs.iter().any(|s| s.as_ref().starts_with('.')) {
       match dotfiles {
         DotfilesPolicy::Deny => return Err(FsError::new(FsErrorCode::PermissionDenied, None, "dotfile denied")),
         DotfilesPolicy::Ignore => return Err(FsError::new(FsErrorCode::NotFound, None, "dotfile ignored")),
         DotfilesPolicy::Allow => {}
       }
     }
-    if excludes.is_match(&segs.join("/")) {
+    let joined: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
+    if excludes.is_match(&joined.join("/")) {
       return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
     }
     Ok(())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn check_single_url_access(root: &Url, url: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+    let Some(segs) = url_rel_segments(root, url) else {
+      return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+    };
+    check_segments_access(&segs, excludes, dotfiles)
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn check_url_access(root: &Url, logical: &Url, canonical: &Url, excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
