@@ -603,3 +603,65 @@ async fn forwarded_malformed_xff_tokens_stop_traversal_and_prevent_rate_limit_by
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "forwarded", feature = "rate-limit"))]
+#[tokio::test]
+async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_traversal() {
+  use cordis_server::forwarded::{TrustProxyConfig, parse_ip};
+  use cordis_server::rate_limit::{self, RateLimitConfig};
+  use std::net::IpAddr;
+
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+  // Valid bracketed IPv6 tokens (with or without valid u16 port) continue to parse cleanly.
+  assert_eq!(parse_ip("[::1]"), Some(ip("::1")));
+  assert_eq!(parse_ip("[::1]:8080"), Some(ip("::1")));
+  assert_eq!(parse_ip("\"[::1]:443\""), Some(ip("::1")));
+  assert_eq!(parse_ip("[::ffff:10.0.0.2]:8080"), Some(ip("10.0.0.2")));
+
+  // Malformed bracketed IPv6 tokens with trailing garbage or invalid ports must be rejected.
+  let malformed_tokens = ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:99999", "[::1]:+80", "[::1][::2]", "[::1", "[]", "\"[::1]garbage\""];
+  for token in malformed_tokens {
+    assert_eq!(parse_ip(token), None, "expected malformed bracketed IPv6 token {token:?} to be rejected");
+  }
+
+  // TrustProxyMatcher must stop leftward traversal on malformed bracketed IPv6 tokens
+  // instead of treating them as trusted ::1 and walking into attacker-spoofed leftward entries.
+  let ranges = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile();
+  let hops2 = TrustProxyConfig::Hops(2).compile();
+  let all = TrustProxyConfig::All(true).compile();
+
+  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [::1]:8080")), ip("203.0.113.9"));
+
+  for token in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:99999", "[::1]:+80"] {
+    let direct_xff = format!("203.0.113.99, {token}");
+    assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "ranges must stop at peer for {token:?}");
+    assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "hops must stop at peer for {token:?}");
+    assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "all must stop at peer for {token:?}");
+
+    let behind_trusted_xff = format!("203.0.113.99, {token}, 10.0.0.2");
+    assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "ranges must stop at right-side trusted hop for {token:?}");
+    assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "hops must stop at right-side trusted hop for {token:?}");
+    assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "all must stop at right-side trusted hop for {token:?}");
+  }
+
+  // End-to-end HTTP rate_limit regression test: attacker cannot smuggle spoofed leftward IPs
+  // behind malformed bracketed IPv6 tokens to bypass per-IP rate limiting.
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::Ranges(vec!["loopback".into()]), ..RateLimitConfig::default() }).unwrap();
+  server.get(&ctx, "/v6-limited", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  let r1 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.10, [::1]garbage")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
+
+  let r2 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.11, [::1]:notaport")).await;
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
+
+  let r3 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.12, [::1]:8080garbage")).await;
+  assert_eq!(r3.status, 429, "malformed bracketed IPv6 XFF token must not allow spoofing leftward IPs to bypass rate_limit");
+
+  ctx.fiber().dispose().await.unwrap();
+}
