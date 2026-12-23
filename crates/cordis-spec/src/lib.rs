@@ -6,7 +6,6 @@ pub mod value;
 pub use json::{dump_json, dump_json_array};
 pub use schema::{Field, ObjectBuilder, Schema, SchemaError, SchemaType};
 pub use value::{ConfigObject, ConfigValue, GROUP_NAME, PathSegment, deep_equal};
-pub use wire::{decode_wire, encode_wire};
 
 use serde::ser::{Serialize, SerializeMap, SerializeSeq, Serializer};
 
@@ -52,20 +51,6 @@ fn ser_one<S: Serializer, V: Serialize>(s: S, k: &str, v: &V) -> Result<S::Ok, S
     let mut m = s.serialize_map(Some(1))?;
     m.serialize_entry(k, v)?;
     m.end()
-}
-
-pub mod wire {
-    use serde::{Serialize, de::DeserializeOwned};
-    pub fn encode_wire<T: Serialize>(v: &T) -> Result<Vec<u8>, postcard::Error> {
-        postcard::to_allocvec(v)
-    }
-    pub fn decode_wire<T: DeserializeOwned>(b: &[u8]) -> Result<T, postcard::Error> {
-        let (value, trailing) = postcard::take_from_bytes(b)?;
-        if !trailing.is_empty() {
-            return Err(postcard::Error::DeserializeBadEncoding);
-        }
-        Ok(value)
-    }
 }
 
 pub mod json {

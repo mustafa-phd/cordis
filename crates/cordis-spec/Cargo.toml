@@ -1,6 +1,6 @@
 [package]
 name = "cordis-spec"
-description = "Core Cordis specification primitives (ConfigValue/ConfigObject, declarative Schema, keyed group diffing, isolate planning, SpecHostBoundary, JSON formatting, and postcard wire helpers)"
+description = "Core Cordis specification primitives (ConfigValue/ConfigObject, declarative Schema, and JSON formatting)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,9 +8,11 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-postcard = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 serde_json = { workspace = true }
+
+[dev-dependencies]
+postcard = { workspace = true }
 
 [lints]
 workspace = true

@@ -2,7 +2,6 @@ use std::collections::{BTreeMap, HashMap};
 
 use cordis_spec::schema::*;
 use cordis_spec::value::ConfigValue;
-use cordis_spec::{decode_wire, encode_wire};
 
 #[test]
 fn validates_primitives_and_null() {
@@ -288,8 +287,10 @@ fn schema_type_round_trips_through_postcard() {
         .field("headers", BTreeMap::<String, String>::schema(), false)
         .build();
 
-    let bytes = encode_wire(&schema).expect("encode schema with postcard");
-    let decoded: SchemaType = decode_wire(&bytes).expect("decode schema with postcard");
+    let bytes = postcard::to_allocvec(&schema).expect("encode schema with postcard");
+    let (decoded, trailing): (SchemaType, _) =
+        postcard::take_from_bytes(&bytes).expect("decode schema with postcard");
+    assert!(trailing.is_empty());
     assert_eq!(decoded, schema);
 }
 

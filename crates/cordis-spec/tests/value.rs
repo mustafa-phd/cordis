@@ -1,5 +1,4 @@
 use cordis_spec::value::{ConfigObject, ConfigValue};
-use cordis_spec::{decode_wire, encode_wire};
 
 fn assert_object_matches(obj: &ConfigObject, expected: &[(String, ConfigValue)]) {
     assert_eq!(obj.len(), expected.len());
@@ -240,7 +239,7 @@ fn config_object_shrinks_below_threshold_and_regrows_above_threshold() {
 }
 
 #[test]
-fn config_object_above_threshold_equality_and_wire_roundtrip() {
+fn config_object_above_threshold_equality_and_postcard_roundtrip() {
     let entries_a: Vec<(String, ConfigValue)> = (0..15_i64)
         .map(|i| (format!("key_{i:02}"), ConfigValue::Int(i)))
         .collect();
@@ -250,8 +249,10 @@ fn config_object_above_threshold_equality_and_wire_roundtrip() {
     let obj_b = ConfigObject::from_entries(entries_b);
     assert_eq!(obj_a, obj_b);
 
-    let bytes = encode_wire(&obj_a).expect("encode ConfigObject");
-    let decoded: ConfigObject = decode_wire(&bytes).expect("decode ConfigObject");
+    let bytes = postcard::to_allocvec(&obj_a).expect("encode ConfigObject");
+    let (decoded, trailing): (ConfigObject, _) =
+        postcard::take_from_bytes(&bytes).expect("decode ConfigObject");
+    assert!(trailing.is_empty());
     assert_eq!(decoded, obj_a);
     assert_eq!(decoded.as_slice(), obj_a.as_slice());
     assert_eq!(decoded.get("key_00"), Some(&ConfigValue::Int(0)));
