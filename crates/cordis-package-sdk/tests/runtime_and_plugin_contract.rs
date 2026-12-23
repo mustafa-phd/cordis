@@ -531,3 +531,290 @@ fn dispatch_call_callback_precedence_service_reentrancy_and_disposer_cleanup() {
   assert!(dispatch_call(SERVICE_SERVER, "helper", &encode(&1u32).unwrap()).is_err());
   assert!(dispatch_call(SERVICE_SERVER, "http:0:GET:/reentrant", &encode(&req).unwrap()).is_err());
 }
+
+fn make_http_request(method: &str, path: &str) -> HttpRequestEnvelope {
+  HttpRequestEnvelope { method: String::from(method), url: String::from(path), path: String::from(path), query: Vec::new(), headers: Vec::new(), params: BTreeMap::new(), body: Vec::new() }
+}
+
+fn dispatch_http(key: &str, req: &HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> {
+  let bytes = dispatch_call(SERVICE_SERVER, key, &encode(req).unwrap())?;
+  decode(&bytes).map_err(|e| e.to_string())
+}
+
+#[test]
+fn http_router_nest_normalizes_paths_across_edge_cases_and_multi_level_nesting() {
+  run_disposers();
+
+  let users = HttpRouter::new().get("/users", |_| Ok(HttpResponseEnvelope::text("users"))).get("/", |_| Ok(HttpResponseEnvelope::text("api-root")));
+  let root_slash = HttpRouter::new().get("/users", |_| Ok(HttpResponseEnvelope::text("slash-users")));
+  let both_empty = HttpRouter::new().get("", |_| Ok(HttpResponseEnvelope::text("empty-root")));
+  let both_slash = HttpRouter::new().get("/", |_| Ok(HttpResponseEnvelope::text("slash-root")));
+
+  let leaf = HttpRouter::new().get("/items/:id", |_| Ok(HttpResponseEnvelope::text("item")));
+  let v1 = HttpRouter::new().nest("/v1/", leaf);
+
+  let mut registered = Vec::new();
+  let ids = HttpRouter::new()
+    .nest("/api/", users)
+    .nest("/", root_slash)
+    .nest("", both_empty)
+    .nest("/", both_slash)
+    .nest("/api//", v1)
+    .register_with(
+      |method, path, key| {
+        registered.push((method.to_string(), path.to_string(), key.to_string()));
+        Ok(registered.len() as u64)
+      },
+      |_| Ok(true),
+    )
+    .expect("nested router registration should succeed");
+
+  assert_eq!(ids, vec![1, 2, 3, 4, 5, 6]);
+  assert_eq!(
+    registered,
+    vec![
+      (String::from("GET"), String::from("/api/users"), String::from("http:0:GET:/api/users")),
+      (String::from("GET"), String::from("/api"), String::from("http:1:GET:/api")),
+      (String::from("GET"), String::from("/users"), String::from("http:2:GET:/users")),
+      (String::from("GET"), String::from("/"), String::from("http:3:GET:/")),
+      (String::from("GET"), String::from("/"), String::from("http:4:GET:/")),
+      (String::from("GET"), String::from("/api/v1/items/:id"), String::from("http:5:GET:/api/v1/items/:id")),
+    ]
+  );
+
+  assert_eq!(dispatch_http("http:0:GET:/api/users", &make_http_request("GET", "/api/users")).unwrap().body, b"users");
+  assert_eq!(dispatch_http("http:1:GET:/api", &make_http_request("GET", "/api")).unwrap().body, b"api-root");
+  assert_eq!(dispatch_http("http:2:GET:/users", &make_http_request("GET", "/users")).unwrap().body, b"slash-users");
+  assert_eq!(dispatch_http("http:3:GET:/", &make_http_request("GET", "/")).unwrap().body, b"empty-root");
+  assert_eq!(dispatch_http("http:4:GET:/", &make_http_request("GET", "/")).unwrap().body, b"slash-root");
+  assert_eq!(dispatch_http("http:5:GET:/api/v1/items/:id", &make_http_request("GET", "/api/v1/items/7")).unwrap().body, b"item");
+
+  run_disposers();
+}
+
+#[test]
+fn http_router_middleware_order_nesting_mutation_and_short_circuit() {
+  run_disposers();
+
+  let trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+  let t_child = Arc::clone(&trace);
+  let child = HttpRouter::new()
+    .get("/secret", {
+      let t_handler = Arc::clone(&trace);
+      move |req| {
+        t_handler.lock().unwrap().push(String::from("handler"));
+        let hdr = req.headers.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",");
+        Ok(HttpResponseEnvelope::text(hdr))
+      }
+    })
+    .wrap(move |mut req, next| {
+      t_child.lock().unwrap().push(String::from("child:before"));
+      if req.headers.iter().any(|(k, v)| k == "x-block" && v == "child") {
+        t_child.lock().unwrap().push(String::from("child:short"));
+        return Ok(HttpResponseEnvelope { status: 403, ..HttpResponseEnvelope::text("child-denied") });
+      }
+      req.headers.push((String::from("x-child"), String::from("1")));
+      let mut res = next(req)?;
+      res.headers.push((String::from("x-res-child"), String::from("1")));
+      t_child.lock().unwrap().push(String::from("child:after"));
+      Ok(res)
+    });
+
+  let t_outer = Arc::clone(&trace);
+  let t_inner = Arc::clone(&trace);
+  let parent = HttpRouter::new()
+    .wrap(move |mut req, next| {
+      t_outer.lock().unwrap().push(String::from("outer:before"));
+      if req.headers.iter().any(|(k, v)| k == "x-block" && v == "outer") {
+        t_outer.lock().unwrap().push(String::from("outer:short"));
+        return Ok(HttpResponseEnvelope { status: 401, ..HttpResponseEnvelope::text("outer-denied") });
+      }
+      req.headers.push((String::from("x-outer"), String::from("1")));
+      let mut res = next(req)?;
+      res.headers.push((String::from("x-res-outer"), String::from("1")));
+      t_outer.lock().unwrap().push(String::from("outer:after"));
+      Ok(res)
+    })
+    .wrap(move |mut req, next| {
+      t_inner.lock().unwrap().push(String::from("inner:before"));
+      req.headers.push((String::from("x-inner"), String::from("1")));
+      let mut res = next(req)?;
+      res.headers.push((String::from("x-res-inner"), String::from("1")));
+      t_inner.lock().unwrap().push(String::from("inner:after"));
+      Ok(res)
+    })
+    .nest("/v1", child);
+
+  let mut keys = Vec::new();
+  parent
+    .register_with(
+      |_, _, key| {
+        keys.push(key.to_string());
+        Ok(keys.len() as u64)
+      },
+      |_| Ok(true),
+    )
+    .expect("nested middleware router should register");
+  assert_eq!(keys, vec![String::from("http:0:GET:/v1/secret")]);
+
+  // Full pass-through verifies outer -> inner -> child -> handler -> child -> inner -> outer.
+  let res = dispatch_http("http:0:GET:/v1/secret", &make_http_request("GET", "/v1/secret")).unwrap();
+  assert_eq!(res.status, 200);
+  assert_eq!(res.body, b"x-outer=1,x-inner=1,x-child=1");
+  assert_eq!(
+    res.headers,
+    vec![
+      (String::from("content-type"), String::from("text/plain;charset=UTF-8")),
+      (String::from("x-res-child"), String::from("1")),
+      (String::from("x-res-inner"), String::from("1")),
+      (String::from("x-res-outer"), String::from("1")),
+    ]
+  );
+  assert_eq!(*trace.lock().unwrap(), vec!["outer:before", "inner:before", "child:before", "handler", "child:after", "inner:after", "outer:after"]);
+
+  // Child middleware short-circuit skips leaf handler, while outer/inner post-processing still runs.
+  trace.lock().unwrap().clear();
+  let mut child_block_req = make_http_request("GET", "/v1/secret");
+  child_block_req.headers.push((String::from("x-block"), String::from("child")));
+  let blocked_child = dispatch_http("http:0:GET:/v1/secret", &child_block_req).unwrap();
+  assert_eq!(blocked_child.status, 403);
+  assert_eq!(blocked_child.body, b"child-denied");
+  assert_eq!(*trace.lock().unwrap(), vec!["outer:before", "inner:before", "child:before", "child:short", "inner:after", "outer:after"]);
+
+  // Outer middleware short-circuit skips inner middleware, child middleware, and leaf handler.
+  trace.lock().unwrap().clear();
+  let mut outer_block_req = make_http_request("GET", "/v1/secret");
+  outer_block_req.headers.push((String::from("x-block"), String::from("outer")));
+  let blocked_outer = dispatch_http("http:0:GET:/v1/secret", &outer_block_req).unwrap();
+  assert_eq!(blocked_outer.status, 401);
+  assert_eq!(blocked_outer.body, b"outer-denied");
+  assert_eq!(*trace.lock().unwrap(), vec!["outer:before", "outer:short"]);
+
+  run_disposers();
+}
+
+#[test]
+fn http_router_merge_preserves_per_router_middleware_isolation() {
+  run_disposers();
+
+  let router_a = HttpRouter::new().get("/a", |req| Ok(HttpResponseEnvelope::text(req.headers.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")))).wrap(|mut req, next| {
+    req.headers.push((String::from("x-from"), String::from("a")));
+    next(req)
+  });
+
+  let router_b = HttpRouter::new().get("/b", |req| Ok(HttpResponseEnvelope::text(req.headers.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(",")))).wrap(|mut req, next| {
+    req.headers.push((String::from("x-from"), String::from("b")));
+    next(req)
+  });
+
+  let merged = router_a.merge(router_b).wrap(|mut req, next| {
+    req.headers.push((String::from("x-shared"), String::from("1")));
+    next(req)
+  });
+
+  let mut keys = Vec::new();
+  merged
+    .register_with(
+      |_, _, key| {
+        keys.push(key.to_string());
+        Ok(keys.len() as u64)
+      },
+      |_| Ok(true),
+    )
+    .expect("merged router should register");
+  assert_eq!(keys, vec![String::from("http:0:GET:/a"), String::from("http:1:GET:/b")]);
+
+  let res_a = dispatch_http("http:0:GET:/a", &make_http_request("GET", "/a")).unwrap();
+  let res_b = dispatch_http("http:1:GET:/b", &make_http_request("GET", "/b")).unwrap();
+  assert_eq!(res_a.body, b"x-shared=1,x-from=a");
+  assert_eq!(res_b.body, b"x-shared=1,x-from=b");
+
+  run_disposers();
+}
+
+#[test]
+fn http_router_multiple_register_with_calls_coexist_and_rollback_isolated() {
+  run_disposers();
+
+  let mut next_id = 1u64;
+  let mut keys_first = Vec::new();
+  let ids_first = HttpRouter::new()
+    .get("/health", |_| Ok(HttpResponseEnvelope::text("ok")))
+    .get("/version", |_| Ok(HttpResponseEnvelope::text("1.0")))
+    .register_with(
+      |_, _, key| {
+        keys_first.push(key.to_string());
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+      },
+      |_| Ok(true),
+    )
+    .expect("first router should register");
+  assert_eq!(ids_first, vec![1, 2]);
+  assert_eq!(keys_first, vec![String::from("http:0:GET:/health"), String::from("http:1:GET:/version")]);
+
+  // Second independent HttpRouter registers additively with monotonic unique keys.
+  let mut keys_second = Vec::new();
+  let ids_second = HttpRouter::new()
+    .post("/jobs", |_| Ok(HttpResponseEnvelope::text("created")))
+    .register_with(
+      |_, _, key| {
+        keys_second.push(key.to_string());
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+      },
+      |_| Ok(true),
+    )
+    .expect("second router should register additively");
+  assert_eq!(ids_second, vec![3]);
+  assert_eq!(keys_second, vec![String::from("http:2:POST:/jobs")]);
+
+  // Both routers coexist and dispatch via SERVICE_SERVER.
+  assert_eq!(dispatch_http("http:0:GET:/health", &make_http_request("GET", "/health")).unwrap().body, b"ok");
+  assert_eq!(dispatch_http("http:1:GET:/version", &make_http_request("GET", "/version")).unwrap().body, b"1.0");
+  assert_eq!(dispatch_http("http:2:POST:/jobs", &make_http_request("POST", "/jobs")).unwrap().body, b"created");
+
+  // Third router fails partway through: only its own partial routes roll back, while the
+  // previously registered routers remain intact and callable.
+  let mut failed_keys = Vec::new();
+  let mut rolled_back = Vec::new();
+  let err = HttpRouter::new()
+    .get("/partial-1", |_| Ok(HttpResponseEnvelope::text("p1")))
+    .get("/partial-2", |_| Ok(HttpResponseEnvelope::text("p2")))
+    .get("/boom", |_| Ok(HttpResponseEnvelope::text("boom")))
+    .register_with(
+      |_, path, key| {
+        failed_keys.push(key.to_string());
+        if path == "/boom" {
+          return Err(String::from("host rejected /boom"));
+        }
+        let id = next_id;
+        next_id += 1;
+        Ok(id)
+      },
+      |id| {
+        rolled_back.push(id);
+        Ok(true)
+      },
+    )
+    .unwrap_err();
+
+  assert_eq!(err, "host rejected /boom");
+  assert_eq!(rolled_back, vec![5, 4]);
+  assert_eq!(failed_keys, vec![String::from("http:3:GET:/partial-1"), String::from("http:4:GET:/partial-2"), String::from("http:5:GET:/boom")]);
+
+  // Partial routes from the failed batch are NOT installed.
+  assert!(dispatch_http("http:3:GET:/partial-1", &make_http_request("GET", "/partial-1")).is_err());
+  assert!(dispatch_http("http:4:GET:/partial-2", &make_http_request("GET", "/partial-2")).is_err());
+  assert!(dispatch_http("http:5:GET:/boom", &make_http_request("GET", "/boom")).is_err());
+
+  // Previously registered routes from routers 1 & 2 remain completely intact.
+  assert_eq!(dispatch_http("http:0:GET:/health", &make_http_request("GET", "/health")).unwrap().body, b"ok");
+  assert_eq!(dispatch_http("http:1:GET:/version", &make_http_request("GET", "/version")).unwrap().body, b"1.0");
+  assert_eq!(dispatch_http("http:2:POST:/jobs", &make_http_request("POST", "/jobs")).unwrap().body, b"created");
+
+  run_disposers();
+}
