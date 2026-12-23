@@ -3,10 +3,11 @@
 use crate::chain::{Chain, Key};
 use crate::context::{Context, RealmId};
 use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
+use crate::effect::{Disposable, EffectOutput};
 use crate::error::{CoreError, FiberError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Disposable, EffectOutput, Fiber, FiberInner, FiberOptions, FiberState};
+use crate::fiber::{Fiber, FiberInner, FiberOptions, FiberState};
 use crate::lock::{read, write};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
@@ -415,7 +416,6 @@ pub(crate) struct ComponentRegistryInner {
   aliases: RwLock<HashMap<u64, Component>>,
   disposed_nodes: RwLock<VecDeque<DependencyGraphNode>>,
   providers: RwLock<ProviderIndex>,
-  subscribers: RwLock<FastHashMap<String, FastHashMap<u64, Weak<FiberInner>>>>,
   events: Arc<EventBus>,
 }
 
@@ -426,7 +426,6 @@ impl ComponentRegistryInner {
       aliases: RwLock::new(HashMap::new()),
       disposed_nodes: RwLock::new(VecDeque::new()),
       providers: RwLock::new(ProviderIndex::default()),
-      subscribers: RwLock::new(FastHashMap::default()),
       events: Arc::new(EventBus::new()),
     }
   }
@@ -487,71 +486,6 @@ impl ComponentRegistryInner {
       }
     }
     out
-  }
-
-  pub(crate) fn register_subscribers(&self, fiber: &Fiber, inject: &Inject) {
-    if inject.is_empty() {
-      return;
-    }
-    let mut subs = write(&self.subscribers);
-    let fid = fiber.id();
-    let weak = Arc::downgrade(&fiber.inner);
-    for key in inject.keys() {
-      if let Some(bucket) = subs.get_mut(key) {
-        bucket.insert(fid, Weak::clone(&weak));
-      } else {
-        let mut bucket = FastHashMap::default();
-        bucket.insert(fid, Weak::clone(&weak));
-        subs.insert(key.to_owned(), bucket);
-      }
-    }
-  }
-
-  pub(crate) fn update_subscribers(&self, fiber: &Fiber, old_inject: &Inject, new_inject: &Inject) {
-    if old_inject.is_empty() && new_inject.is_empty() {
-      return;
-    }
-    let mut subs = write(&self.subscribers);
-    let fid = fiber.id();
-    for key in old_inject.keys() {
-      if !new_inject.contains(key)
-        && let Some(bucket) = subs.get_mut(key)
-      {
-        bucket.remove(&fid);
-        if bucket.is_empty() {
-          subs.remove(key);
-        }
-      }
-    }
-    if !new_inject.is_empty() {
-      let weak = Arc::downgrade(&fiber.inner);
-      for key in new_inject.keys() {
-        if !old_inject.contains(key) {
-          if let Some(bucket) = subs.get_mut(key) {
-            bucket.insert(fid, Weak::clone(&weak));
-          } else {
-            let mut bucket = FastHashMap::default();
-            bucket.insert(fid, Weak::clone(&weak));
-            subs.insert(key.to_owned(), bucket);
-          }
-        }
-      }
-    }
-  }
-
-  pub(crate) fn unregister_subscribers(&self, fiber_id: u64, inject: &Inject) {
-    if inject.is_empty() {
-      return;
-    }
-    let mut subs = write(&self.subscribers);
-    for key in inject.keys() {
-      if let Some(bucket) = subs.get_mut(key) {
-        bucket.remove(&fiber_id);
-        if bucket.is_empty() {
-          subs.remove(key);
-        }
-      }
-    }
   }
 
   pub(crate) fn events_for(&self, ctx: &Context) -> EventEmitter {
@@ -709,7 +643,7 @@ impl ComponentRegistry {
 
   #[doc(hidden)]
   pub fn subscriber_bucket_count(&self) -> usize {
-    read(&self.inner.subscribers).len()
+    self.ctx.root_state_arc().services.watcher_bucket_count()
   }
 
   #[doc(hidden)]
@@ -754,39 +688,6 @@ impl ComponentRegistry {
     Ok(())
   }
 
-  pub(crate) fn on_service_changed(&self, name: &str, realm: RealmId) {
-    let mut candidates = Vec::new();
-    let mut has_dead = false;
-    {
-      let subs = read(&self.inner.subscribers);
-      let Some(bucket) = subs.get(name) else {
-        return;
-      };
-      candidates.reserve(bucket.len());
-      for weak in bucket.values() {
-        if let Some(inner) = weak.upgrade() {
-          candidates.push(Fiber::from_inner(inner));
-        } else {
-          has_dead = true;
-        }
-      }
-    }
-    if has_dead {
-      let mut subs = write(&self.inner.subscribers);
-      if let Some(bucket) = subs.get_mut(name) {
-        bucket.retain(|_, weak| weak.strong_count() > 0);
-        if bucket.is_empty() {
-          subs.remove(name);
-        }
-      }
-    }
-    for fiber in candidates {
-      if fiber.ctx().realm_of(name) == Some(realm) {
-        fiber.trigger_reevaluate();
-      }
-    }
-  }
-
   pub fn use_component_with(&self, component: Component, config: Arc<dyn Any + Send + Sync>, options: FiberOptions) -> Result<Fiber, CoreError> {
     let component = self.inner.resolve_alias(component);
     let owner = self.ctx.use_site();
@@ -819,7 +720,7 @@ impl ComponentRegistry {
     };
     fiber.set_parent_disposer(parent_disp);
     self.inner.register_declared_providers(&fiber, runtime.provide());
-    fiber.with_inject(|inj| self.inner.register_subscribers(&fiber, inj));
+    fiber.init_dep_watchers();
     fiber.trigger_reevaluate();
     Ok(fiber)
   }
