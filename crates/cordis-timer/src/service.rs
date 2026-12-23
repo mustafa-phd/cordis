@@ -116,12 +116,12 @@ struct DriverState {
 enum ScheduleAction {
   None,
   Wake,
-  Spawn(Option<tokio::runtime::Handle>),
+  Spawn,
 }
 
 enum NextDeadline {
-  At(Option<Instant>),
-  After(Duration),
+  Fixed(Option<Instant>),
+  AfterInterval(Duration),
 }
 
 enum FireCallback {
@@ -167,11 +167,8 @@ impl DriverState {
     self.entries.insert(id, TimerEntry { scope, scope_idx, seq: 0, schedule, callback, named });
     self.heap.push(Reverse(HeapItem { deadline, id, seq: 0 }));
     if !self.driver_running {
-      let handle = tokio::runtime::Handle::try_current().ok();
-      if handle.is_some() {
-        self.driver_running = true;
-      }
-      ScheduleAction::Spawn(handle)
+      self.driver_running = true;
+      ScheduleAction::Spawn
     } else if self.next_wakeup.is_some_and(|w| deadline < w) {
       self.next_wakeup = None;
       ScheduleAction::Wake
@@ -261,11 +258,12 @@ impl DriverState {
         }
         let next_ms = *sched_ms;
         if is_paused {
+          let next_deadline = now.checked_add(period);
           if let Some(ref mut meta) = entry.named {
             meta.next_ms = next_ms;
             meta.skipped += 1;
           }
-          if let Some(dl) = now.checked_add(period) {
+          if let Some(dl) = next_deadline {
             entry.seq = entry.seq.wrapping_add(1);
             let seq = entry.seq;
             self.heap.push(Reverse(HeapItem { deadline: dl, id, seq }));
@@ -289,7 +287,7 @@ impl DriverState {
           meta.running = true;
         }
         self.in_flight_scope = Some(scope_id);
-        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::After(period) } }))
+        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::AfterInterval(period) } }))
       }
       Schedule::Cron { sched, anchor, base, due } => {
         let now_ms = resolve_cron_now_ms(anchor, base);
@@ -327,7 +325,7 @@ impl DriverState {
           meta.running = true;
         }
         self.in_flight_scope = Some(scope_id);
-        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::At(next_deadline) } }))
+        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::Fixed(next_deadline) } }))
       }
     }
   }
@@ -350,26 +348,27 @@ impl Driver {
   }
 
   fn apply_action(self: &Arc<Self>, action: ScheduleAction) {
+    struct SpawnGuard<'a> {
+      driver: &'a Driver,
+      armed: bool,
+    }
+    impl Drop for SpawnGuard<'_> {
+      fn drop(&mut self) {
+        if self.armed {
+          let mut st = lock(&self.driver.state);
+          st.driver_running = false;
+          st.next_wakeup = None;
+        }
+      }
+    }
+
     match action {
       ScheduleAction::None => {}
       ScheduleAction::Wake => self.notify.notify_one(),
-      ScheduleAction::Spawn(Some(handle)) => {
-        struct SpawnGuard<'a>(&'a Driver, bool);
-        impl Drop for SpawnGuard<'_> {
-          fn drop(&mut self) {
-            if !self.1 {
-              let mut st = lock(&self.0.state);
-              st.driver_running = false;
-              st.next_wakeup = None;
-            }
-          }
-        }
-        let mut guard = SpawnGuard(self, false);
-        handle.spawn(run_driver(Arc::clone(self)));
-        guard.1 = true;
-      }
-      ScheduleAction::Spawn(None) => {
-        let _ = tokio::runtime::Handle::current();
+      ScheduleAction::Spawn => {
+        let mut guard = SpawnGuard { driver: self, armed: true };
+        tokio::spawn(run_driver(Arc::clone(self)));
+        guard.armed = false;
       }
     }
   }
@@ -423,7 +422,7 @@ impl Driver {
 async fn run_driver(driver: Arc<Driver>) {
   let mut burst = 0usize;
   loop {
-    let (action, started) = {
+    let action = {
       let mut st = lock(&driver.state);
       let now = Instant::now();
       let mut next_action = DriverAction::Exit;
@@ -461,7 +460,7 @@ async fn run_driver(driver: Arc<Driver>) {
         st.heap.clear();
         st.driver_running = false;
       }
-      (next_action, now)
+      next_action
     };
 
     match action {
@@ -469,7 +468,7 @@ async fn run_driver(driver: Arc<Driver>) {
       DriverAction::DropOnly(cb) => {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(cb)));
         burst += 1;
-        if burst >= DRIVER_YIELD_BUDGET || started.elapsed() >= Duration::from_millis(1) {
+        if burst >= DRIVER_YIELD_BUDGET {
           burst = 0;
           tokio::task::yield_now().await;
         }
@@ -477,7 +476,7 @@ async fn run_driver(driver: Arc<Driver>) {
       DriverAction::Fire(fire) => {
         finish_fire(&driver, fire);
         burst += 1;
-        if burst >= DRIVER_YIELD_BUDGET || started.elapsed() >= Duration::from_millis(1) {
+        if burst >= DRIVER_YIELD_BUDGET {
           burst = 0;
           tokio::task::yield_now().await;
         }
@@ -512,12 +511,10 @@ fn finish_fire(driver: &Driver, fire: FireTask) {
     }
     FireCallback::Repeating { id, cb, next_deadline } => {
       let ok = catch_unwind(AssertUnwindSafe(&cb)).is_ok();
-      let next_deadline = ok
-        .then(|| match next_deadline {
-          NextDeadline::At(dl) => dl,
-          NextDeadline::After(period) => Instant::now().checked_add(period),
-        })
-        .flatten();
+      let next_deadline = match next_deadline {
+        NextDeadline::Fixed(dl) => dl,
+        NextDeadline::AfterInterval(period) => Instant::now().checked_add(period),
+      };
       let mut drop_cb = None;
       {
         let mut st = lock(&driver.state);
