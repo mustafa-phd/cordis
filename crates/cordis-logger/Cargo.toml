@@ -12,6 +12,7 @@ default = ["json"]
 json = ["dep:serde_json"]
 
 [dependencies]
+arc-swap = "1"
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
@@ -21,3 +22,7 @@ libc = { workspace = true }
 
 [lints]
 workspace = true
+
+[[test]]
+name = "logger_tests"
+required-features = ["json"]
