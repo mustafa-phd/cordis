@@ -788,7 +788,10 @@ pub mod intercept {
     path::{normalize_prefix, path_prefix_match},
   };
   use serde::{Deserialize, Serialize};
-  use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign};
+  use std::{
+    collections::HashMap,
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign},
+  };
   use url::Url;
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
   pub struct FsPermissionSet(u8);
@@ -955,32 +958,74 @@ pub mod intercept {
   pub struct FsPolicy {
     intercept: FsIntercept,
     unrestricted: bool,
-    rules: Vec<(String, FsPermissionSet)>,
+    catch_all: FsPermissionSet,
+    schemes: HashMap<String, FsPermissionSet>,
+    prefixes: HashMap<String, HashMap<String, FsPermissionSet>>,
   }
   impl FsPolicy {
     pub fn compile(intercept: FsIntercept) -> FsResult<Self> {
-      let (mut norm, mut rules, unrestricted) = (Vec::new(), Vec::new(), intercept.rules.is_none());
+      let (mut norm, mut seen, unrestricted) = (Vec::<FsInterceptRule>::new(), HashMap::<String, usize>::new(), intercept.rules.is_none());
+      let (mut catch_all, mut schemes, mut prefixes) = (FsPermissionSet::NONE, HashMap::new(), HashMap::<String, HashMap<String, FsPermissionSet>>::new());
       if let Some(raw) = &intercept.rules {
         for r in raw {
-          push_or_merge(&mut norm, normalize_prefix(&r.prefix, true, "intercept")?, r.permissions);
+          let p = normalize_prefix(&r.prefix, true, "intercept")?;
+          if let Some(&idx) = seen.get(&p) {
+            norm[idx].permissions |= r.permissions;
+          } else {
+            seen.insert(p.clone(), norm.len());
+            norm.push(FsInterceptRule::new(p, r.permissions));
+          }
         }
-        rules.extend(norm.iter().filter(|r| !r.permissions.is_empty()).map(|r| (r.prefix.clone(), r.permissions)));
-        rules.sort_by_key(|(p, _)| p.len());
+        for r in &norm {
+          if r.permissions.is_empty() {
+            continue;
+          }
+          if r.prefix.is_empty() {
+            catch_all |= r.permissions;
+          } else if let Some(sc) = r.prefix.strip_suffix(':') {
+            *schemes.entry(sc.to_owned()).or_insert(FsPermissionSet::NONE) |= r.permissions;
+          } else if let Some((sc, _)) = r.prefix.split_once(':') {
+            let key = r.prefix.trim_end_matches('/').to_owned();
+            *prefixes.entry(sc.to_owned()).or_default().entry(key).or_insert(FsPermissionSet::NONE) |= r.permissions;
+          }
+        }
       }
-      Ok(Self { intercept: FsIntercept { rules: intercept.rules.as_ref().map(|_| norm), base_url: intercept.base_url }, unrestricted, rules })
+      Ok(Self { intercept: FsIntercept { rules: intercept.rules.as_ref().map(|_| norm), base_url: intercept.base_url }, unrestricted, catch_all, schemes, prefixes })
     }
     pub fn intercept(&self) -> &FsIntercept {
       &self.intercept
+    }
+    fn visit_prefixes<'a>(map: &HashMap<String, FsPermissionSet>, target: &'a str, mut f: impl FnMut(&'a str, FsPermissionSet) -> bool) -> bool {
+      for (i, &b) in target.as_bytes().iter().enumerate() {
+        if b == b'/'
+          && let Some(&perms) = map.get(&target[..i])
+          && f(&target[..i], perms)
+        {
+          return true;
+        }
+      }
+      map.get(target).is_some_and(|&perms| f(target, perms))
     }
     pub fn permits(&self, url: &Url, req: FsPermissionSet) -> bool {
       if self.unrestricted || req.is_empty() {
         return true;
       }
-      let (href, mut g) = (url.as_str(), FsPermissionSet::NONE);
-      self.rules.iter().any(|(p, perms)| {
-        if prefix_contains(p, href) {
-          g |= *perms;
+      let mut g = self.catch_all;
+      if g.contains(req) {
+        return true;
+      }
+      let sc = url.scheme();
+      if let Some(&perms) = self.schemes.get(sc) {
+        g |= perms;
+        if g.contains(req) {
+          return true;
         }
+      }
+      let Some(map) = self.prefixes.get(sc) else {
+        return false;
+      };
+      Self::visit_prefixes(map, url.as_str().trim_end_matches('/'), |_, perms| {
+        g |= perms;
         g.contains(req)
       })
     }
@@ -989,23 +1034,26 @@ pub mod intercept {
       if self.unrestricted || req.is_empty() || url.scheme() != "file" {
         return None;
       }
-      let (href, mut g, mut best) = (url.as_str(), FsPermissionSet::NONE, None);
-      for (p, perms) in &self.rules {
-        if !prefix_contains(p, href) {
-          continue;
-        }
-        let prev = g;
-        g |= *perms;
-        if p.is_empty() || p.ends_with(':') {
-          if g.contains(req) {
-            return None;
-          }
-          continue;
-        }
-        if g.contains(req) && (best.is_none() || perms.intersects(req) || g != prev) {
-          best = Some(p.trim_end_matches('/'));
+      let mut g = self.catch_all;
+      if g.contains(req) {
+        return None;
+      }
+      if let Some(&perms) = self.schemes.get("file") {
+        g |= perms;
+        if g.contains(req) {
+          return None;
         }
       }
+      let map = self.prefixes.get("file")?;
+      let mut best: Option<&str> = None;
+      Self::visit_prefixes(map, url.as_str().trim_end_matches('/'), |prefix, perms| {
+        let prev = g;
+        g |= perms;
+        if g.contains(req) && (best.is_none() || perms.intersects(req) || g != prev) {
+          best = Some(prefix);
+        }
+        false
+      });
       Url::parse(best?).ok()
     }
   }
@@ -1227,16 +1275,9 @@ pub mod watcher {
   }
 }
 
-pub(crate) fn unescape_glob(s: &str) -> String {
-  let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars());
-  while let Some(c) = cs.next() {
-    out.push(if c == '\\' { cs.next().unwrap_or('\\') } else { c });
-  }
-  out
-}
-
 pub mod glob {
   use std::{
+    cell::RefCell,
     collections::{HashMap, HashSet},
     fmt,
   };
@@ -1260,22 +1301,13 @@ pub mod glob {
     }
   }
   impl std::error::Error for GlobError {}
-  #[derive(Debug, Clone)]
-  struct Bracket {
-    ranges: Box<[(char, char)]>,
-    negated: bool,
-  }
-  impl Bracket {
-    fn matches(&self, ch: char) -> bool {
-      ch != '/' && self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != self.negated
-    }
-  }
+  type Ranges = Box<[(char, char)]>;
   #[derive(Debug, Clone)]
   enum Op {
     Lit(char),
     Any,
     AnyChar,
-    Bracket(Bracket),
+    Bracket(Ranges, bool),
     Split(usize, usize),
     Jump(usize),
     Fail,
@@ -1333,16 +1365,9 @@ pub mod glob {
       if n.is_empty() {
         return false;
       }
-      if self.literals.contains(n) {
-        return true;
-      }
-      let first = n.split('/').next().unwrap_or(n);
-      if let Some(bucket) = self.prefix_buckets.get(first)
-        && bucket.iter().any(|&i| self.programs[i].is_match(n))
-      {
-        return true;
-      }
-      self.fallback.iter().any(|&i| self.programs[i].is_match(n))
+      self.literals.contains(n)
+        || self.prefix_buckets.get(n.split('/').next().unwrap_or(n)).is_some_and(|b| b.iter().any(|&i| self.programs[i].is_match(n)))
+        || self.fallback.iter().any(|&i| self.programs[i].is_match(n))
     }
     fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
       let t = raw.trim_start_matches('/');
@@ -1369,43 +1394,38 @@ pub mod glob {
     }
   }
   pub(super) fn as_literal(s: &str, braces: bool) -> Option<String> {
-    let mut cs = s.chars();
+    let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars());
     while let Some(c) = cs.next() {
       if c == '\\' {
-        cs.next()?;
+        out.push(cs.next()?);
       } else if matches!(c, '*' | '?' | '[') || (braces && c == '{') {
         return None;
+      } else {
+        out.push(c);
       }
     }
-    Some(super::unescape_glob(s))
+    Some(out)
   }
-  fn parse_bracket(s: &str) -> Option<(Bracket, usize)> {
+  fn parse_bracket(s: &str) -> Option<(Ranges, bool, usize)> {
     let mut it = s[1..].char_indices().peekable();
-    let negated = it.peek().is_some_and(|&(_, c)| c == '!' || c == '^');
-    if negated {
-      it.next();
-    }
+    let negated = it.next_if(|&(_, c)| c == '!' || c == '^').is_some();
     let (mut ranges, mut first) = (Vec::new(), true);
     while let Some((idx, c)) = it.next() {
       if c == ']' && !first {
-        return Some((Bracket { ranges: ranges.into_boxed_slice(), negated }, 2 + idx));
+        return Some((ranges.into_boxed_slice(), negated, 2 + idx));
       }
       first = false;
       let a = if c == '\\' { it.next()?.1 } else { c };
-      if it.peek().is_some_and(|&(_, n)| n == '-') {
-        let saved = it.clone();
-        it.next();
-        if let Some(&(_, ec)) = it.peek()
-          && ec != ']'
-        {
-          it.next();
-          let b = if ec == '\\' { it.next()?.1 } else { ec };
-          ranges.push((a.min(b), a.max(b)));
-          continue;
-        }
+      let saved = it.clone();
+      if it.next_if(|&(_, n)| n == '-').is_some()
+        && let Some((_, ec)) = it.next_if(|&(_, n)| n != ']')
+      {
+        let b = if ec == '\\' { it.next()?.1 } else { ec };
+        ranges.push((a.min(b), a.max(b)));
+      } else {
         it = saved;
+        ranges.push((a, a));
       }
-      ranges.push((a, a));
     }
     None
   }
@@ -1414,7 +1434,7 @@ pub mod glob {
     while i < b.len() {
       match b[i] {
         b'\\' => i = (i + 2).min(b.len()),
-        b'[' => i += parse_bracket(&s[i..]).map_or(1, |(_, len)| len),
+        b'[' => i += parse_bracket(&s[i..]).map_or(1, |(_, _, len)| len),
         b'{' => {
           nest += 1;
           i += 1;
@@ -1437,60 +1457,83 @@ pub mod glob {
     }
     None
   }
+  #[derive(Default)]
+  struct Scratch {
+    cur: Vec<usize>,
+    nxt: Vec<usize>,
+    seen: Vec<u32>,
+    stack: Vec<usize>,
+    epoch: u32,
+  }
+  thread_local! {
+    static SCRATCH: RefCell<Scratch> = RefCell::new(Scratch::default());
+  }
   impl Program {
     fn compile(pat: &str, braces: bool, cap: usize) -> Result<Self, GlobError> {
       let mut c = Compiler { ops: Vec::new(), pat, braces, cap };
       c.seq(pat.trim_start_matches('/'), 0, true)?;
       Ok(Self(c.ops))
     }
-    fn is_match(&self, text: &str) -> bool {
-      let n = self.0.len();
-      let (mut cur, mut nxt, mut seen, mut stack) = (Vec::new(), Vec::new(), vec![0u32; n + 1], Vec::new());
-      let mut epoch = 1u32;
-      let close = |start: usize, out: &mut Vec<usize>, seen: &mut [u32], stack: &mut Vec<usize>, g: u32| {
-        stack.push(start);
-        while let Some(pc) = stack.pop() {
-          if seen[pc] == g {
-            continue;
-          }
-          seen[pc] = g;
-          match self.0.get(pc) {
-            Some(&Op::Jump(a)) => stack.push(a),
-            Some(&Op::Split(a, b)) => {
-              stack.push(b);
-              stack.push(a);
-            }
-            Some(&Op::Fail) => {}
-            _ => out.push(pc),
-          }
+    fn close(&self, start: usize, out: &mut Vec<usize>, seen: &mut [u32], stack: &mut Vec<usize>, g: u32) {
+      stack.push(start);
+      while let Some(pc) = stack.pop() {
+        if seen[pc] == g {
+          continue;
         }
-      };
-      close(0, &mut cur, &mut seen, &mut stack, epoch);
-      for ch in text.chars() {
-        epoch = epoch.wrapping_add(1);
-        if epoch == 0 {
-          seen.fill(0);
-          epoch = 1;
-        }
-        nxt.clear();
-        for &pc in &cur {
-          let hit = match self.0.get(pc) {
-            Some(&Op::Lit(c)) => c == ch,
-            Some(&Op::Any) => ch != '/',
-            Some(&Op::AnyChar) => true,
-            Some(Op::Bracket(b)) => b.matches(ch),
-            _ => false,
-          };
-          if hit {
-            close(pc + 1, &mut nxt, &mut seen, &mut stack, epoch);
+        seen[pc] = g;
+        match self.0.get(pc) {
+          Some(&Op::Jump(a)) => stack.push(a),
+          Some(&Op::Split(a, b)) => {
+            stack.push(b);
+            stack.push(a);
           }
-        }
-        std::mem::swap(&mut cur, &mut nxt);
-        if cur.is_empty() {
-          return false;
+          Some(&Op::Fail) => {}
+          _ => out.push(pc),
         }
       }
-      cur.contains(&n)
+    }
+    fn is_match(&self, text: &str) -> bool {
+      let n = self.0.len();
+      SCRATCH.with(|cell| {
+        let mut sc = cell.borrow_mut();
+        let Scratch { cur, nxt, seen, stack, epoch } = &mut *sc;
+        if seen.len() <= n {
+          seen.resize(n + 1, 0);
+        }
+        let next_epoch = |epoch: &mut u32, seen: &mut [u32]| {
+          *epoch = epoch.wrapping_add(1);
+          if *epoch == 0 {
+            seen.fill(0);
+            *epoch = 1;
+          }
+          *epoch
+        };
+        cur.clear();
+        stack.clear();
+        let g = next_epoch(epoch, seen);
+        self.close(0, cur, seen, stack, g);
+        for ch in text.chars() {
+          let g = next_epoch(epoch, seen);
+          nxt.clear();
+          for &pc in cur.iter() {
+            let hit = match self.0.get(pc) {
+              Some(&Op::Lit(c)) => c == ch,
+              Some(&Op::Any) => ch != '/',
+              Some(&Op::AnyChar) => true,
+              Some(Op::Bracket(rs, neg)) => ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg),
+              _ => false,
+            };
+            if hit {
+              self.close(pc + 1, nxt, seen, stack, g);
+            }
+          }
+          std::mem::swap(cur, nxt);
+          if cur.is_empty() {
+            return false;
+          }
+        }
+        cur.contains(&n)
+      })
     }
   }
   struct Compiler<'a> {
@@ -1552,7 +1595,7 @@ pub mod glob {
               self.emit(Op::Lit('{'))?;
             }
           }
-          b'/' if s[i..].starts_with("/**") && i + 3 == b.len() => {
+          b'/' if i + 3 == b.len() && &b[i..] == b"/**" => {
             i += 3;
             let p = self.ops.len();
             self.emit(Op::Split(p + 1, p + 5))?;
@@ -1565,7 +1608,7 @@ pub mod glob {
               j += 1;
             }
             if j - i == 2 && prev_slash && (j == b.len() || b[j] == b'/') {
-              if j < b.len() && b[j] == b'/' {
+              if j < b.len() {
                 i = j + 1;
                 let p = self.ops.len();
                 self.emit(Op::Split(p + 1, p + 5))?;
@@ -1585,9 +1628,9 @@ pub mod glob {
             self.emit(Op::Any)?;
           }
           b'[' => {
-            if let Some((br, len)) = parse_bracket(&s[i..]) {
+            if let Some((rs, neg, len)) = parse_bracket(&s[i..]) {
               i += len;
-              self.emit(Op::Bracket(br))?;
+              self.emit(Op::Bracket(rs, neg))?;
             } else {
               i += 1;
               self.emit(Op::Lit('['))?;

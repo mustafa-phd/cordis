@@ -237,3 +237,112 @@ async fn collect_stream_moves_single_chunk_without_copy_and_concatenates_multi_c
   let s: ByteStream = Box::pin(stream::iter(vec![Ok(b"ok".to_vec()), Err(FsError::new(FsErrorCode::Unknown, None, "boom"))]));
   assert_eq!(collect_stream(s).await.unwrap_err().code, FsErrorCode::Unknown);
 }
+
+#[test]
+fn fs_policy_lookup_accuracy_overlapping_siblings_and_nested_intersections() {
+  let intercept = FsIntercept::allow("file:///workspace/", FsPermissionSet::READ)
+    .with_rule("file:///workspace/sub/", FsPermissionSet::WRITE)
+    .with_rule("file:///workspace/sub/deep/", FsPermissionSet::WATCH)
+    .with_rule("file:///workspace/exact", FsPermissionSet::READ_WATCH)
+    .with_scheme("memory", FsPermissionSet::READ);
+  let policy = FsPolicy::compile(intercept).unwrap();
+
+  let u = |s: &str| Url::parse(s).unwrap();
+
+  // Overlapping prefixes accumulate permissions.
+  assert!(policy.permits(&u("file:///workspace/a.txt"), FsPermissionSet::READ));
+  assert!(!policy.permits(&u("file:///workspace/a.txt"), FsPermissionSet::WRITE));
+  assert!(policy.permits(&u("file:///workspace/sub/b.txt"), FsPermissionSet::READ | FsPermissionSet::WRITE));
+  assert!(!policy.permits(&u("file:///workspace/sub/b.txt"), FsPermissionSet::WATCH));
+  assert!(policy.permits(&u("file:///workspace/sub/deep/c.txt"), FsPermissionSet::ALL));
+
+  // Sibling prefix boundaries must not collide.
+  assert!(policy.permits(&u("file:///workspace/sub2/x.txt"), FsPermissionSet::READ));
+  assert!(!policy.permits(&u("file:///workspace/sub2/x.txt"), FsPermissionSet::WRITE));
+  assert!(!policy.permits(&u("file:///workspace/sub-other/x.txt"), FsPermissionSet::WRITE));
+  assert!(!policy.permits(&u("file:///workspace/sub!/x.txt"), FsPermissionSet::WRITE));
+  assert!(!policy.permits(&u("file:///workspace2/a.txt"), FsPermissionSet::READ));
+  assert!(policy.permits(&u("file:///workspace/exact"), FsPermissionSet::READ_WATCH));
+  assert!(policy.permits(&u("file:///workspace/exact/"), FsPermissionSet::READ_WATCH));
+  assert!(!policy.permits(&u("file:///workspace/exact2"), FsPermissionSet::WATCH));
+
+  // Root URL prefix `file:///` covers all file URLs.
+  let root_pol = FsPolicy::compile(FsIntercept::allow("file:///", FsPermissionSet::READ)).unwrap();
+  assert!(root_pol.permits(&u("file:///"), FsPermissionSet::READ));
+  assert!(root_pol.permits(&u("file:///etc/hosts"), FsPermissionSet::READ));
+  assert!(!root_pol.permits(&u("memory:///a.txt"), FsPermissionSet::READ));
+
+  // Catch-all and scheme-only rules compose with prefix rules.
+  let mixed = FsPolicy::compile(FsIntercept::allow("", FsPermissionSet::READ).with_scheme("memory", FsPermissionSet::WATCH).with_rule("memory:///rw/", FsPermissionSet::WRITE)).unwrap();
+  assert!(mixed.permits(&u("file:///any"), FsPermissionSet::READ));
+  assert!(!mixed.permits(&u("file:///any"), FsPermissionSet::WATCH));
+  assert!(mixed.permits(&u("memory:///any"), FsPermissionSet::READ_WATCH));
+  assert!(mixed.permits(&u("memory:///rw/item"), FsPermissionSet::ALL));
+
+  // Nested intersection with overlapping rules stays narrow.
+  let outer = FsIntercept::allow("file:///workspace/", FsPermissionSet::READ | FsPermissionSet::WRITE).with_rule("file:///workspace/sub/", FsPermissionSet::WATCH);
+  let inner = FsIntercept::allow("file:///workspace/sub/", FsPermissionSet::READ | FsPermissionSet::WATCH);
+  let narrowed = FsPolicy::compile(outer.intersect(&inner)).unwrap();
+  assert!(narrowed.permits(&u("file:///workspace/sub/a.txt"), FsPermissionSet::READ_WATCH));
+  assert!(!narrowed.permits(&u("file:///workspace/sub/a.txt"), FsPermissionSet::WRITE));
+  assert!(!narrowed.permits(&u("file:///workspace/root.txt"), FsPermissionSet::READ));
+}
+
+#[test]
+fn fs_policy_lookup_scales_sublinearly_with_many_rules() {
+  let mut intercept = FsIntercept::deny_all();
+  for i in 0..5_000usize {
+    intercept = intercept.with_rule(format!("file:///tenants/tenant_{i:05}/data/"), FsPermissionSet::READ);
+  }
+  intercept = intercept.with_rule("file:///tenants/tenant_04999/data/uploads/", FsPermissionSet::WRITE);
+  let policy = FsPolicy::compile(intercept).unwrap();
+
+  let hit = Url::parse("file:///tenants/tenant_04999/data/uploads/report.bin").unwrap();
+  let sibling = Url::parse("file:///tenants/tenant_04999/data2/report.bin").unwrap();
+  let miss = Url::parse("file:///tenants/tenant_99999/data/report.bin").unwrap();
+
+  assert!(policy.permits(&hit, FsPermissionSet::READ | FsPermissionSet::WRITE));
+  assert!(!policy.permits(&hit, FsPermissionSet::WATCH));
+  assert!(!policy.permits(&sibling, FsPermissionSet::READ));
+  assert!(!policy.permits(&miss, FsPermissionSet::READ));
+
+  let start = std::time::Instant::now();
+  for _ in 0..2_000 {
+    assert!(policy.permits(&hit, FsPermissionSet::READ | FsPermissionSet::WRITE));
+    assert!(!policy.permits(&miss, FsPermissionSet::READ));
+  }
+  let elapsed = start.elapsed();
+  #[cfg(not(debug_assertions))]
+  assert!(elapsed.as_millis() < 100, "4,000 policy lookups across 5,000 rules took too long: {elapsed:?}");
+  #[cfg(debug_assertions)]
+  let _ = elapsed;
+}
+
+#[cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn fs_policy_confinement_root_selects_tightest_overlapping_rule() {
+  use std::os::unix::fs::symlink;
+  use std::sync::Arc;
+
+  let base = crate::common::TempDir::new("policy-confinement-root");
+  let root = std::fs::canonicalize(base.path()).unwrap();
+  let sub = root.join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  std::fs::write(root.join("parent_secret.txt"), b"parent").unwrap();
+  std::fs::write(sub.join("ok.txt"), b"ok").unwrap();
+  symlink("../parent_secret.txt", sub.join("up_link")).unwrap();
+
+  let root_url = Url::from_directory_path(&root).unwrap();
+  let sub_url = Url::from_directory_path(&sub).unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  // Outer grants READ on root/, inner grants WRITE on sub/.
+  // A WRITE on sub/up_link must be confined to sub/ (NOT root/), blocking ../parent_secret.txt.
+  let scoped = fs.with_intercept(FsIntercept::allow(root_url.as_str(), FsPermissionSet::READ).with_rule(sub_url.as_str(), FsPermissionSet::WRITE)).unwrap();
+
+  let err = scoped.file(sub_url.join("up_link").unwrap()).unwrap().write("blocked", WriteOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read_to_string(root.join("parent_secret.txt")).unwrap(), "parent");
+}
