@@ -204,7 +204,11 @@ impl Message {
         postcard::to_allocvec(self)
     }
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        postcard::from_bytes(bytes)
+        let (msg, trailing) = postcard::take_from_bytes(bytes)?;
+        if !trailing.is_empty() {
+            return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(msg)
     }
 }
 
