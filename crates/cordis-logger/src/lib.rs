@@ -337,6 +337,8 @@ pub struct RedactConfig {
   exact: HashSet<String>,
   #[serde(skip)]
   prefixes: HashSet<String>,
+  #[serde(skip)]
+  wildcards: Vec<String>,
 }
 impl PartialEq for RedactConfig {
   fn eq(&self, other: &Self) -> bool {
@@ -346,7 +348,7 @@ impl PartialEq for RedactConfig {
 impl Eq for RedactConfig {}
 impl Default for RedactConfig {
   fn default() -> Self {
-    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false, exact: HashSet::new(), prefixes: HashSet::new() }
+    Self { paths: Vec::new(), censor: DEFAULT_REDACT_CENSOR.to_owned(), remove: false, exact: HashSet::new(), prefixes: HashSet::new(), wildcards: Vec::new() }
   }
 }
 impl RedactConfig {
@@ -357,14 +359,25 @@ impl RedactConfig {
     let lower = path.to_ascii_lowercase();
     if let Some(pfx) = lower.strip_suffix(".**").or_else(|| lower.strip_suffix(".*")).or_else(|| lower.strip_suffix('.')) {
       if !pfx.is_empty() {
-        self.prefixes.insert(pfx.to_owned());
+        if pfx.contains(['*', '?']) {
+          self.wildcards.push(lower);
+        } else {
+          self.prefixes.insert(pfx.to_owned());
+        }
       }
+    } else if lower.contains(['*', '?']) {
+      self.wildcards.push(lower);
     } else {
       self.exact.insert(lower);
     }
   }
+  fn has_rules(&self) -> bool {
+    !self.exact.is_empty() || !self.prefixes.is_empty() || !self.wildcards.is_empty()
+  }
   fn match_lower(&self, lower: &str) -> bool {
-    self.exact.contains(lower) || (!self.prefixes.is_empty() && lower.match_indices('.').any(|(i, _)| self.prefixes.contains(&lower[..i])))
+    self.exact.contains(lower)
+      || (!self.prefixes.is_empty() && lower.match_indices('.').any(|(i, _)| self.prefixes.contains(&lower[..i])))
+      || self.wildcards.iter().any(|p| cordis_core::wildcard_match(p, lower))
   }
   pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
     let mut cfg = Self::default();
@@ -393,7 +406,7 @@ impl RedactConfig {
     self.paths.is_empty()
   }
   pub fn matches(&self, key: &str) -> bool {
-    if self.exact.is_empty() && self.prefixes.is_empty() {
+    if !self.has_rules() {
       return false;
     }
     if !key.bytes().any(|b| b.is_ascii_uppercase()) {
@@ -411,7 +424,7 @@ impl RedactConfig {
     self.match_lower(&key.to_ascii_lowercase())
   }
   pub fn apply_to_map(&self, map: &mut BTreeMap<String, LogValue>) {
-    if self.exact.is_empty() && self.prefixes.is_empty() {
+    if !self.has_rules() {
       return;
     }
     if self.remove {
@@ -425,7 +438,7 @@ impl RedactConfig {
     }
   }
   fn apply_to_arc(&self, bindings: &Arc<BTreeMap<String, LogValue>>) -> Option<Arc<BTreeMap<String, LogValue>>> {
-    if (self.exact.is_empty() && self.prefixes.is_empty()) || !bindings.keys().any(|k| self.matches(k)) {
+    if !self.has_rules() || !bindings.keys().any(|k| self.matches(k)) {
       return None;
     }
     let mut map = (**bindings).clone();
@@ -864,7 +877,7 @@ impl LoggerService {
     let mut make_msg = || {
       Arc::new(Message {
         sn: self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1,
-        ts: now_ms(),
+        ts: cordis_core::now_epoch_ms(),
         name: Arc::clone(&name),
         kind,
         level,
@@ -942,13 +955,6 @@ impl LoggerService {
 impl cordis_core::Service for LoggerService {
   const NAME: &'static str = "std:logger";
   type Metadata = ();
-}
-
-fn now_ms() -> u64 {
-  #[cfg(not(target_arch = "wasm32"))]
-  return std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
-  #[cfg(target_arch = "wasm32")]
-  0
 }
 
 struct BindingsCache {

@@ -682,3 +682,37 @@ fn single_pass_dispatch_redaction_shares_message_across_exporters() {
     assert!(!rendered.contains("raw-val"), "direct export leaked secret: {rendered}");
   }
 }
+
+#[test]
+fn redact_config_general_wildcard_patterns_via_core() {
+  let cfg = RedactConfig::new(["*.secret", "req.*.token", "api_?_key", "*.headers.*"]).with_censor("[W]");
+
+  assert!(cfg.matches("db.secret"));
+  assert!(cfg.matches("DB.SECRET"));
+  assert!(cfg.matches("a.b.secret"));
+  assert!(!cfg.matches("secret"));
+  assert!(cfg.matches("req.auth.token"));
+  assert!(cfg.matches("REQ.V1.AUTH.TOKEN"));
+  assert!(!cfg.matches("req.token"));
+  assert!(cfg.matches("api_1_key"));
+  assert!(cfg.matches("API_é_KEY"));
+  assert!(!cfg.matches("api_12_key"));
+  assert!(cfg.matches("http.headers.authorization"));
+  assert!(!cfg.matches("http.body.authorization"));
+
+  let mut map = BTreeMap::from([("req.auth.token".to_owned(), LogValue::from("tok")), ("api_x_key".to_owned(), LogValue::from("k")), ("safe".to_owned(), LogValue::from("ok"))]);
+  cfg.apply_to_map(&mut map);
+  assert_eq!(map.get("req.auth.token"), Some(&LogValue::from("[W]")));
+  assert_eq!(map.get("api_x_key"), Some(&LogValue::from("[W]")));
+  assert_eq!(map.get("safe"), Some(&LogValue::from("ok")));
+
+  #[cfg(feature = "json")]
+  {
+    let raw = serde_json::to_string(&cfg).expect("serialize RedactConfig");
+    let decoded: RedactConfig = serde_json::from_str(&raw).expect("deserialize RedactConfig");
+    assert_eq!(decoded, cfg);
+    assert!(decoded.matches("req.v2.token"));
+    assert!(decoded.matches("api_z_key"));
+    assert!(!decoded.matches("safe"));
+  }
+}
