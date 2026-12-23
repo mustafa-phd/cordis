@@ -8,6 +8,7 @@ import (
 	"errors"
 	"math"
 	"strings"
+	"unicode/utf8"
 
 	"go.bytecodealliance.org/cm"
 
@@ -39,11 +40,14 @@ func appendPostcardString(dst []byte, s string) []byte {
 
 func readPostcardString(src []byte) (string, []byte, error) {
 	n, read := binary.Uvarint(src)
-	if read <= 0 || n > uint64(len(src)-read) {
+	if read <= 0 || n > math.MaxUint32 || n > uint64(len(src)-read) {
 		return "", nil, errors.New("invalid postcard string length")
 	}
 	start := read
 	end := read + int(n)
+	if !utf8.Valid(src[start:end]) {
+		return "", nil, errors.New("invalid UTF-8 in postcard string")
+	}
 	return string(src[start:end]), src[end:], nil
 }
 

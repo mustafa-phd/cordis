@@ -604,7 +604,10 @@ fn preset_build_steps_match_cpp_go_and_ts_templates() {
     assert_eq!(strip_sysroot(&steps[1]), vec!["clang", "--target=wasm32-wasip2", opt_flag, "-Igen", "-c", "gen/my_plugin.c", "-o", "gen/my_plugin.o",]);
     assert_eq!(
       strip_sysroot(&steps[2]),
-      vec!["clang++", "--target=wasm32-wasip2", "-std=c++20", opt_flag, "-mexec-model=reactor", "-Igen", "src/plugin.cpp", "gen/my_plugin.o", "gen/my_plugin_component_type.o", "-o", "build/my.wasm",]
+      vec![
+        "clang++", "--target=wasm32-wasip2", "-std=c++20", opt_flag, "-fno-exceptions", "-mexec-model=reactor", "-Igen", "src/plugin.cpp", "gen/my_plugin.o", "gen/my_plugin_component_type.o", "-o",
+        "build/my.wasm",
+      ]
     );
   }
 
