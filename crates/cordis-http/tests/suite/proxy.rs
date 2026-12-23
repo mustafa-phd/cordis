@@ -9,8 +9,8 @@ use bytes::Bytes;
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-  DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NoProxy, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SSRF_BLOCKED_PREFIX,
-  SsrfDnsCache, from_postcard_bytes, to_postcard_bytes, validate_http_config,
+  DnsCacheConfig, Http, HttpConfig, HttpError, HttpErrorCode, NtexHttpTransport, NtexTransportConfig, ProxyConfig, RedirectMode, RequestBody, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache,
+  validate_http_config,
 };
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -34,7 +34,7 @@ fn single_worker_proxy_http(proxy_port: u16) -> (Context, Http) {
 // ============================================================================
 
 #[test]
-fn validate_http_config_rejects_invalid_proxy_and_no_proxy() {
+fn validate_http_config_rejects_invalid_proxy() {
   let bad_url = HttpConfig::default().with_proxy(ProxyConfig::http("not a url"));
   let err = validate_http_config(&bad_url).unwrap_err();
   assert_eq!(err.path, "proxy.http_proxy");
@@ -48,48 +48,8 @@ fn validate_http_config_rejects_invalid_proxy_and_no_proxy() {
   let err = validate_http_config(&bad_all_scheme).unwrap_err();
   assert_eq!(err.path, "proxy.all_proxy");
 
-  for bad_rule in ["", "10.0.0.0/33", "::1/129", "notanip/24", "example.com:0", "example.com:notaport", "[::1", "bad host"] {
-    let cfg = HttpConfig::default().with_proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy(NoProxy::from_rules([bad_rule])));
-    let err = validate_http_config(&cfg).expect_err(&format!("expected NO_PROXY rule {bad_rule:?} to fail validation"));
-    assert_eq!(err.path, "proxy.no_proxy[0]");
-  }
-
-  let valid = HttpConfig::default().with_proxy(
-    ProxyConfig::http("http://user:pass@127.0.0.1:8080")
-      .with_https_proxy("http://127.0.0.1:8443")
-      .with_no_proxy(NoProxy::from_string("localhost, .internal.example, 127.0.0.1:8080, [::1]:8443, 10.0.0.0/8, fe80::/10")),
-  );
+  let valid = HttpConfig::default().with_proxy(ProxyConfig::http("http://user:pass@127.0.0.1:8080").with_https_proxy("http://127.0.0.1:8443"));
   assert!(validate_http_config(&valid).is_ok());
-}
-
-#[test]
-fn no_proxy_matching_exact_suffix_port_wildcard_ip_and_cidr() {
-  let wildcard = NoProxy::from_string("*");
-  assert!(wildcard.matches_url(&Url::parse("https://anything.example.com/path").unwrap()));
-  assert!(wildcard.matches_url(&Url::parse("http://198.51.100.10:8080/").unwrap()));
-
-  let np = NoProxy::from_string("example.com, .corp.local, api.test:8443, 127.0.0.1, [::1]:9000, 10.0.0.0/8, 192.168.1.0/24, fe80::/10, fc00::/7");
-  assert!(np.matches_url(&Url::parse("http://example.com/a").unwrap()));
-  assert!(np.matches_url(&Url::parse("https://sub.EXAMPLE.com./a").unwrap()));
-  assert!(!np.matches_url(&Url::parse("https://notexample.com/a").unwrap()));
-
-  assert!(np.matches_url(&Url::parse("http://svc.corp.local/").unwrap()));
-  assert!(np.matches_url(&Url::parse("http://corp.local/").unwrap()));
-
-  assert!(np.matches_url(&Url::parse("https://api.test:8443/v1").unwrap()));
-  assert!(!np.matches_url(&Url::parse("https://api.test:443/v1").unwrap()));
-
-  assert!(np.matches_url(&Url::parse("http://127.0.0.1:1234/").unwrap()));
-  assert!(np.matches_url(&Url::parse("http://[::1]:9000/").unwrap()));
-  assert!(!np.matches_url(&Url::parse("http://[::1]:9001/").unwrap()));
-
-  assert!(np.matches_url(&Url::parse("http://10.42.99.1/").unwrap()));
-  assert!(np.matches_url(&Url::parse("http://192.168.1.55/").unwrap()));
-  assert!(!np.matches_url(&Url::parse("http://192.168.2.55/").unwrap()));
-
-  assert!(np.matches_url(&Url::parse("http://[fe80::1]/").unwrap()));
-  assert!(np.matches_url(&Url::parse("http://[fd12:3456::1]/").unwrap()));
-  assert!(!np.matches_url(&Url::parse("http://[2001:db8::1]/").unwrap()));
 }
 
 #[test]
@@ -100,13 +60,11 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
     ("http_proxy", "http://alice:top-secret-pw@proxy-http.local:8080"),
     ("HTTPS_PROXY", "http://bob:https-secret@proxy-https.local:8443"),
     ("ALL_PROXY", "http://all-user:all-secret@proxy-all.local:9000"),
-    ("no_proxy", "internal.local, 10.0.0.0/8"),
   ]);
   let cfg = ProxyConfig::from_env_with(|k| env_map.get(k).map(|v| (*v).to_owned()));
   assert_eq!(cfg.http_proxy.as_deref(), Some("http://alice:top-secret-pw@proxy-http.local:8080"));
   assert_eq!(cfg.https_proxy.as_deref(), Some("http://bob:https-secret@proxy-https.local:8443"));
   assert_eq!(cfg.all_proxy.as_deref(), Some("http://all-user:all-secret@proxy-all.local:9000"));
-  assert_eq!(cfg.no_proxy.rules(), &["internal.local", "10.0.0.0/8"]);
 
   let dbg = format!("{cfg:?}");
   assert!(!dbg.contains("top-secret-pw"), "http_proxy password leaked in Debug: {dbg}");
@@ -122,35 +80,14 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
   assert_eq!(p_http.host, "proxy-http.local");
   assert_eq!(p_http.port, 8080);
 
-  let fallback_only = ProxyConfig::all("http://proxy-all.local:9000").with_no_proxy(NoProxy::from_string("internal.local"));
+  let fallback_only = ProxyConfig::all("http://proxy-all.local:9000");
   let p_fb = fallback_only.resolve_for(&Url::parse("https://external.example/").unwrap()).unwrap().unwrap();
   assert_eq!(p_fb.host, "proxy-all.local");
   assert_eq!(p_fb.port, 9000);
-  assert!(fallback_only.resolve_for(&Url::parse("https://sub.internal.local/").unwrap()).unwrap().is_none());
 }
 
 #[tokio::test]
-async fn precompiled_no_proxy_parity_serde_validation_extend_and_scaling() {
-  let np = NoProxy::from_string("Example.COM, .corp.local, api.test:8443, 127.0.0.1, [::1]:9000, 10.0.0.0/8, 0.0.0.0/0");
-  let json = serde_json::to_string(&np).unwrap();
-  let from_json: NoProxy = serde_json::from_str(&json).unwrap();
-  assert_eq!(np, from_json);
-  assert_eq!(np.rules(), from_json.rules());
-  let pc = to_postcard_bytes(&np).unwrap();
-  let from_pc: NoProxy = from_postcard_bytes(&pc).unwrap();
-  assert_eq!(np, from_pc);
-  assert!(format!("{np:?}").contains("Example.COM"));
-  assert!(from_json.matches_url(&Url::parse("https://sub.example.com./x").unwrap()));
-  assert!(from_json.matches_url(&Url::parse("http://198.51.100.1/").unwrap()));
-
-  let bad = NoProxy::from_rules(["ok.example", "10.0.0.0/33", "also-bad:0"]);
-  let err = bad.validate().unwrap_err();
-  assert_eq!(err.path, "proxy.no_proxy[1]");
-  assert!(bad.matches("sub.ok.example", Some(443)));
-
-  let bad_cfg = HttpConfig::default().with_proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy(bad.clone()));
-  assert_eq!(validate_http_config(&bad_cfg).unwrap_err(), err);
-
+async fn http_config_extend_validation_and_is_empty() {
   let ctx = Context::new();
   let base = Http::register(&ctx, HttpConfig::default()).unwrap();
   let broken = base.extend(HttpConfig { base_url: Some("ftp://invalid.example".into()), ..HttpConfig::default() });
@@ -162,23 +99,6 @@ async fn precompiled_no_proxy_parity_serde_validation_extend_and_scaling() {
 
   assert!(HttpConfig::default().is_empty());
   assert!(!HttpConfig { timeout: Some(100), ..HttpConfig::default() }.is_empty());
-
-  let make_rules = |n: usize| -> NoProxy { NoProxy::from_rules((0..n).map(|i| format!("svc-{i}.internal.example"))) };
-  let np_10 = make_rules(10);
-  let np_500 = make_rules(500);
-  let miss_url = Url::parse("https://api.external.example/v1/items").unwrap();
-  let hit_first = Url::parse("https://deep.sub.svc-0.internal.example/v1/items").unwrap();
-  let hit_mid = Url::parse("https://deep.sub.svc-9.internal.example/v1/items").unwrap();
-  let hit_last = Url::parse("https://deep.sub.svc-499.internal.example/v1/items").unwrap();
-  assert!(!np_10.matches_url(&miss_url));
-  assert!(!np_500.matches_url(&miss_url));
-  assert!(np_10.matches_url(&hit_first));
-  assert!(np_10.matches_url(&hit_mid));
-  assert!(!np_10.matches_url(&hit_last));
-  assert!(np_500.matches_url(&hit_first));
-  assert!(np_500.matches_url(&hit_mid));
-  assert!(np_500.matches_url(&hit_last));
-  assert_eq!(np_500.rules().len(), 500);
 }
 
 // ============================================================================
@@ -266,16 +186,11 @@ async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() 
   let post_body = http.post(&target_post).body("payload-123").send().await.unwrap().text().await.unwrap();
   assert_eq!(post_body, "origin:POST /submit HTTP/1.1:payload-123");
   assert_eq!(proxy_hits.load(Ordering::SeqCst), 2);
-
-  let bypassed_http = http.extend(HttpConfig::default().with_proxy(ProxyConfig::http(&proxy_url).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_srv.port())))));
-  let direct_body = bypassed_http.get(&target_get).send().await.unwrap().text().await.unwrap();
-  assert_eq!(direct_body, "origin:GET /hello?x=1 HTTP/1.1:");
-  assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "bypassed request must not hit proxy");
-  assert_eq!(origin_hits.load(Ordering::SeqCst), 3);
+  assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]
-async fn proxy_redirect_reevaluates_no_proxy_strips_auth_and_preserves_ssrf() {
+async fn proxy_redirect_strips_auth_and_preserves_ssrf() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let origin_b_seen_pauth = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
   let origin_b_seen_srv = Arc::clone(&origin_b_seen_pauth);
@@ -331,18 +246,18 @@ async fn proxy_redirect_reevaluates_no_proxy_strips_auth_and_preserves_ssrf() {
   .await;
 
   let ctx = Context::new();
-  let proxy_cfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy_srv.port())).with_no_proxy(NoProxy::from_string(&format!("127.0.0.1:{}", origin_b_srv.port())));
+  let proxy_cfg = ProxyConfig::http(format!("http://user:pw@127.0.0.1:{}", proxy_srv.port()));
   let http = Http::register(&ctx, HttpConfig::default().with_proxy(proxy_cfg.clone())).unwrap();
 
   let body = http.get(origin_a_srv.url_for("/start")).header("proxy-authorization", "Basic explicit-header").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap();
   assert_eq!(body, "origin-b");
-  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "only hop 1 should go through proxy");
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "both hops should go through proxy");
   assert_eq!(origin_b_seen_pauth.lock().unwrap().as_slice(), &[None], "proxy-authorization must be stripped on cross-host redirect");
 
   let ssrf_err = http.request(&origin_a_srv.url_for("/start"), RequestConfig::new().block_private_ips(true).proxy(proxy_cfg)).await.unwrap_err();
   assert_eq!(ssrf_err.code(), Some(HttpErrorCode::ConfigError));
   assert!(ssrf_err.message().starts_with(SSRF_BLOCKED_PREFIX));
-  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "SSRF-blocked request must not touch proxy");
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 2, "SSRF-blocked request must not touch proxy");
 }
 
 #[tokio::test]
@@ -748,7 +663,7 @@ async fn proxy_http_keep_alive_reuses_connections_across_200_requests() {
 }
 
 #[tokio::test]
-async fn proxy_http_stale_pooled_socket_retries_once_for_get_and_post() {
+async fn proxy_http_stale_pooled_socket_retries_idempotent_only() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let conn_num = Arc::new(AtomicUsize::new(0));
   let conn_num_srv = Arc::clone(&conn_num);
@@ -764,21 +679,109 @@ async fn proxy_http_stale_pooled_socket_retries_once_for_get_and_post() {
       let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
       let _ = sock.write_all(resp.as_bytes()).await;
       let _ = sock.flush().await;
-      let _ = sock.shutdown().await;
+      // Keep the pooled keep-alive socket open until the client actually starts reusing it,
+      // then drop it immediately without a response to trigger a deterministic stale-socket disconnect.
+      let mut peek = [0u8; 1];
+      let _ = sock.read(&mut peek).await;
     }
   })
   .await;
 
   let (_ctx, http) = single_worker_proxy_http(proxy_srv.port());
 
+  // 1. Seed the pool with a keep-alive connection.
   let b1 = http.get("http://example.test/one").send().await.unwrap().text().await.unwrap();
   assert!(b1.starts_with("conn1:GET http://example.test/one HTTP/1.1:"));
 
+  // 2. Idempotent GET hits the stale pooled socket on conn1, retries once, and succeeds on conn2.
   let b2 = http.get("http://example.test/two").send().await.unwrap().text().await.unwrap();
   assert!(b2.starts_with("conn2:GET http://example.test/two HTTP/1.1:"));
 
-  let b3 = http.post("http://example.test/three").body("payload-xyz").send().await.unwrap().text().await.unwrap();
-  assert_eq!(b3, "conn3:POST http://example.test/three HTTP/1.1:payload-xyz");
+  // 3. Non-idempotent POST hits the stale pooled socket on conn2 and must fail immediately without replaying.
+  let err = http.post("http://example.test/three").body("payload-xyz").send().await.unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+  assert_eq!(conn_num.load(Ordering::SeqCst), 2, "POST must not open a third connection to replay on stale disconnect");
+}
+
+#[tokio::test]
+async fn direct_http_stale_socket_does_not_retry_non_idempotent_methods() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let hits = Arc::new(AtomicUsize::new(0));
+  let hits_srv = Arc::clone(&hits);
+
+  let srv = spawn_raw_server(move |mut sock| {
+    let hits = Arc::clone(&hits_srv);
+    async move {
+      let mut leftover = Vec::new();
+      let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await else {
+        return;
+      };
+      hits.fetch_add(1, Ordering::SeqCst);
+      if req_line.starts_with("GET ") {
+        // Respond with keep-alive and wait for the client to reuse the socket before dropping it.
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok").await;
+        let _ = sock.flush().await;
+        let mut peek = [0u8; 1];
+        let _ = sock.read(&mut peek).await;
+      } else {
+        // If a non-idempotent request ever reaches a fresh connection, respond 200 so the test catches replay.
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nreplayed").await;
+      }
+    }
+  })
+  .await;
+
+  for method in ["POST", "PATCH"] {
+    hits.store(0, Ordering::SeqCst);
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+    let ctx = Context::new();
+    let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+
+    // Seed pool with GET.
+    let seed = http.get(srv.url_for("/seed")).send().await.unwrap().text().await.unwrap();
+    assert_eq!(seed, "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+    // Next request uses stale pooled socket and must fail immediately without replaying.
+    let err = http.request_builder(method, srv.url_for("/mutate")).body("side-effect").send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "{method} must fail with NetworkError on stale disconnect");
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "{method} must not replay onto a fresh connection");
+  }
+}
+
+#[tokio::test]
+async fn direct_http_stale_socket_retries_all_rfc9110_idempotent_methods() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let srv = spawn_raw_server(move |mut sock| async move {
+    let mut leftover = Vec::new();
+    let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await else {
+      return;
+    };
+    let is_head = req_line.starts_with("HEAD ");
+    let resp = if is_head { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".to_owned() } else { "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok".to_owned() };
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.flush().await;
+    let mut peek = [0u8; 1];
+    let _ = sock.read(&mut peek).await;
+  })
+  .await;
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
+
+  // Seed pool.
+  assert_eq!(http.get(srv.url_for("/seed")).send().await.unwrap().status, 200);
+
+  // Every RFC 9110 idempotent method retries once on stale pooled socket and succeeds.
+  for method in ["GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"] {
+    let mut builder = http.request_builder(method, srv.url_for("/idem"));
+    if method == "PUT" {
+      builder = builder.body("idempotent-body");
+    }
+    let resp = builder.send().await.unwrap_or_else(|e| panic!("{method} should retry stale socket: {e}"));
+    assert_eq!(resp.status, 200, "unexpected status for {method}");
+  }
 }
 
 #[tokio::test]
