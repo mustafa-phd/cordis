@@ -74,36 +74,42 @@ pub trait Plugin: Send + Sync + 'static {
 /// Sealed prepared input bound to a specific plugin type `P` via [`TypeId::of::<P>()`].
 pub(crate) struct SealedInput<P: Plugin> {
   contract: TypeId,
-  input: P::Input,
+  input: Arc<P::Input>,
 }
 
 impl<P: Plugin> SealedInput<P> {
   fn new(input: P::Input) -> Self {
-    Self { contract: TypeId::of::<P>(), input }
+    Self { contract: TypeId::of::<P>(), input: Arc::new(input) }
   }
 
   fn contract(&self) -> TypeId {
     self.contract
   }
 
-  fn input(&self) -> &P::Input {
-    &self.input
+  fn unwrap_any(payload: &Arc<dyn Any + Send + Sync>) -> Option<Arc<dyn Any + Send + Sync>> {
+    let sealed = payload.downcast_ref::<Self>()?;
+    (sealed.contract() == TypeId::of::<P>()).then(|| Arc::clone(&sealed.input) as Arc<dyn Any + Send + Sync>)
   }
 }
 
 struct PreparedPlugin<P: Plugin> {
   plugin: Arc<P>,
-  sealed: Arc<SealedInput<P>>,
+  input: Arc<P::Input>,
   contract: ConfigContract,
 }
 
 impl<P: Plugin> PreparedPlugin<P> {
   fn prepare(plugin: P, config: P::Config) -> Result<Self, P::PrepareError> {
-    let input = plugin.prepare(config)?;
+    let input = Arc::new(plugin.prepare(config)?);
     Ok(Self {
       plugin: Arc::new(plugin),
-      sealed: Arc::new(SealedInput::new(input)),
-      contract: ConfigContract { contract_id: TypeId::of::<P>(), payload_type: TypeId::of::<SealedInput<P>>(), expected_name: std::any::type_name::<P::Input>() },
+      input,
+      contract: ConfigContract {
+        contract_id: TypeId::of::<P>(),
+        payload_type: TypeId::of::<SealedInput<P>>(),
+        expected_name: std::any::type_name::<P::Input>(),
+        unwrap_payload: SealedInput::<P>::unwrap_any,
+      },
     })
   }
 }
@@ -213,16 +219,12 @@ pub(crate) fn admit_plugin<P: Plugin>(ctx: &Context, plugin: P, config: P::Confi
   let prepared = PreparedPlugin::prepare(plugin, config).map_err(PluginError::Prepare)?;
   let plugin_arc = Arc::clone(&prepared.plugin);
   let exec_plugin = Arc::clone(&prepared.plugin);
-  let contract_id = prepared.contract.contract_id;
   let component = Component::from_executor(Arc::new(move |apply_ctx, cfg| {
     let plugin = Arc::clone(&exec_plugin);
     Box::pin(async move {
-      let sealed = cfg
-        .downcast::<SealedInput<P>>()
-        .ok()
-        .filter(|s| s.contract() == contract_id)
-        .ok_or_else(|| CoreError::custom(format!("plugin `{}` config contract mismatch, expected `{}`", apply_ctx.fiber().name(), std::any::type_name::<P::Input>())))?;
-      plugin.apply(apply_ctx, sealed.input()).await.map_err(|err| CoreError::custom(err.to_string()))
+      let input =
+        cfg.downcast::<P::Input>().map_err(|_| CoreError::custom(format!("plugin `{}` config contract mismatch, expected `{}`", apply_ctx.fiber().name(), std::any::type_name::<P::Input>())))?;
+      plugin.apply(apply_ctx, input.as_ref()).await.map_err(|err| CoreError::custom(err.to_string()))
     })
   }))
   .with_name(plugin_arc.name().into_owned())
@@ -230,6 +232,6 @@ pub(crate) fn admit_plugin<P: Plugin>(ctx: &Context, plugin: P, config: P::Confi
   .with_provide(plugin_arc.provide())
   .with_config_contract(prepared.contract);
 
-  let fiber = ctx.components().use_component_with(component, prepared.sealed, options).map_err(PluginError::Core)?;
+  let fiber = ctx.components().use_component_with(component, prepared.input, options).map_err(PluginError::Core)?;
   Ok(PluginFiber { fiber, plugin: plugin_arc })
 }
