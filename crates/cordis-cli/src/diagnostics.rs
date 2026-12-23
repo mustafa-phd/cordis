@@ -4,8 +4,8 @@
 use std::collections::HashMap;
 use std::fmt::Write as _;
 
-use cordis_env::{EnvError, is_sensitive_key};
-use cordis_include::parse_yaml;
+use crate::env::{EnvError, is_sensitive_key};
+use crate::include::parse_yaml;
 use cordis_spec::{ConfigValue, GROUP_NAME, PathSegment};
 use serde::Serialize;
 
@@ -16,26 +16,114 @@ use crate::env_loader::CliEnvResult;
 pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 
-macro_rules! dblk { ($($t:tt)*) => { $($t)* }; }
-dblk! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)] #[serde(rename_all = "lowercase")]
-    pub enum CheckStatus { Pass, Warn, Fail }
-    impl CheckStatus { const fn tag(self) -> &'static str { match self { Self::Pass => "PASS", Self::Warn => "WARN", Self::Fail => "FAIL" } } }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct CheckDiagnostic { pub kind: &'static str, pub severity: CheckStatus, pub path: Option<String>, pub message: String }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct CheckReport { pub config_path: String, pub mode: String, pub diagnostics: Vec<CheckDiagnostic> }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct DoctorCheck { pub name: String, pub status: CheckStatus, pub message: String }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct DoctorReport { pub config_path: String, pub checks: Vec<DoctorCheck> }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize)] pub struct InfoReport { pub version: String, pub config_path: String, pub mode: String, pub log_level: String, pub wasm_policy: String, pub env_files_loaded: Vec<String> }
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)] pub struct DependencyGraphSnapshot { pub nodes: Vec<String>, pub edges: Vec<(String, String)> }
-    impl CheckReport { pub fn is_ok(&self) -> bool { !self.diagnostics.iter().any(|d| d.severity == CheckStatus::Fail) } }
-    impl DoctorReport {
-        pub fn has_failures(&self) -> bool { self.checks.iter().any(|c| c.status == CheckStatus::Fail) }
-        pub fn counts(&self) -> (usize, usize, usize) { self.checks.iter().fold((0, 0, 0), |(p, w, f), c| match c.status { CheckStatus::Pass => (p + 1, w, f), CheckStatus::Warn => (p, w + 1, f), CheckStatus::Fail => (p, w, f + 1) }) }
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CheckStatus {
+    Pass,
+    Warn,
+    Fail,
+}
+impl CheckStatus {
+    const fn tag(self) -> &'static str {
+        match self {
+            Self::Pass => "PASS",
+            Self::Warn => "WARN",
+            Self::Fail => "FAIL",
+        }
     }
-    #[derive(Debug, Clone, PartialEq, Eq)] pub enum ConfigOutput { Text(String), Binary(Vec<u8>) }
-    pub type GraphOutput = ConfigOutput;
-    fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic { CheckDiagnostic { kind, severity: CheckStatus::Fail, path: Some(path.into()), message: msg.into() } }
-    fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck { DoctorCheck { name: name.into(), status, message: msg.into() } }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckDiagnostic {
+    pub kind: &'static str,
+    pub severity: CheckStatus,
+    pub path: Option<String>,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CheckReport {
+    pub config_path: String,
+    pub mode: String,
+    pub diagnostics: Vec<CheckDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorCheck {
+    pub name: String,
+    pub status: CheckStatus,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DoctorReport {
+    pub config_path: String,
+    pub checks: Vec<DoctorCheck>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct InfoReport {
+    pub version: String,
+    pub config_path: String,
+    pub mode: String,
+    pub log_level: String,
+    pub wasm_policy: String,
+    pub env_files_loaded: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct DependencyGraphSnapshot {
+    pub nodes: Vec<String>,
+    pub edges: Vec<(String, String)>,
+}
+
+impl CheckReport {
+    pub fn is_ok(&self) -> bool {
+        !self
+            .diagnostics
+            .iter()
+            .any(|d| d.severity == CheckStatus::Fail)
+    }
+}
+
+impl DoctorReport {
+    pub fn has_failures(&self) -> bool {
+        self.checks.iter().any(|c| c.status == CheckStatus::Fail)
+    }
+
+    pub fn counts(&self) -> (usize, usize, usize) {
+        self.checks
+            .iter()
+            .fold((0, 0, 0), |(p, w, f), c| match c.status {
+                CheckStatus::Pass => (p + 1, w, f),
+                CheckStatus::Warn => (p, w + 1, f),
+                CheckStatus::Fail => (p, w, f + 1),
+            })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigOutput {
+    Text(String),
+    Binary(Vec<u8>),
+}
+pub type GraphOutput = ConfigOutput;
+
+fn fdiag(kind: &'static str, path: &str, msg: impl Into<String>) -> CheckDiagnostic {
+    CheckDiagnostic {
+        kind,
+        severity: CheckStatus::Fail,
+        path: Some(path.into()),
+        message: msg.into(),
+    }
+}
+
+fn dcheck(name: &str, status: CheckStatus, msg: impl Into<String>) -> DoctorCheck {
+    DoctorCheck {
+        name: name.into(),
+        status,
+        message: msg.into(),
+    }
 }
 
 pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
@@ -228,10 +316,10 @@ pub fn check_yaml_content(content: &str, cfg_path: &str, mode: &str) -> CheckRep
     }
 }
 
-fn loaded_env_files(loaded: &cordis_env::LoadedEnv) -> Vec<String> {
+fn loaded_env_files(loaded: &crate::env::LoadedEnv) -> Vec<String> {
     let mut files = Vec::new();
     for src in loaded.sources.values() {
-        if let cordis_env::EnvValueSource::File { file: p, .. } = src
+        if let crate::env::EnvValueSource::File { file: p, .. } = src
             && !files.contains(p)
         {
             files.push(p.clone());
@@ -510,13 +598,13 @@ mod native {
         CORDIS_VERSION, CheckOptions, ConfigFormat, ConfigOptions, DoctorOptions, InfoOptions,
     };
     use crate::config::{EnvLoadOptions, parse_cli_config_value};
+    use crate::env::EnvValueSource;
     use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_effective_mode};
-    use crate::integrity::load_trust_store_from_paths;
-    use cordis_env::EnvValueSource;
-    use cordis_include::{
+    use crate::include::{
         DEFAULT_ENV_SEPARATOR, apply_patches, bind_prefixed_env, dump_yaml, interpolate_env_with,
         overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name,
     };
+    use crate::integrity::load_trust_store_from_paths;
     use cordis_package_wasm::{
         WasmSignatureEnvelope, is_wasm_path, validate_wasm_component_header,
     };
@@ -580,7 +668,7 @@ mod native {
         env_origins.get(pos_path).map(String::as_str)
     }
 
-    fn format_yaml_errors(file: &str, errs: &[cordis_include::YamlError]) -> String {
+    fn format_yaml_errors(file: &str, errs: &[crate::include::YamlError]) -> String {
         errs.iter()
             .map(|e| format!("{file}:{}:{}: {}", e.line, e.column, e.message))
             .collect::<Vec<_>>()

@@ -83,21 +83,44 @@ mod native {
         }
     }
 
-    macro_rules! istructs {
-        ($(#[derive($($d:ident),*)] pub struct $n:ident { $(pub $f:ident: $t:ty),* $(,)? })*) => {
-            $(#[derive($($d),*)] pub struct $n { $(pub $f: $t),* })*
-        };
-    }
     macro_rules! impl_disp {
         ($($t:ty => |$s:ident, $f:ident| $b:expr;)*) => {
             $(impl fmt::Display for $t { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } })*
         };
     }
-    istructs! {
-        #[derive(Debug, Clone)] pub struct KeygenOutput { pub secret_key_path: PathBuf, pub public_key_path: PathBuf, pub key_id: Blake3Hash }
-        #[derive(Debug, Clone)] pub struct SignWasmOutput { pub wasm_path: PathBuf, pub signature_path: PathBuf, pub digest: Blake3Hash, pub signer_key_id: Blake3Hash, pub plugin_name: String }
-        #[derive(Debug, Clone)] pub struct SignLedgerOutput { pub ledger_path: PathBuf, pub signature_path: PathBuf, pub entry_count: u64, pub head_hash: Blake3Hash, pub signer_key_id: Blake3Hash }
-        #[derive(Debug, Clone)] pub struct VerifyWasmOutput { pub wasm_path: PathBuf, pub signature_path: PathBuf, pub digest: Blake3Hash, pub signer_key_id: Blake3Hash, pub plugin_name: Option<String> }
+
+    #[derive(Debug, Clone)]
+    pub struct KeygenOutput {
+        pub secret_key_path: PathBuf,
+        pub public_key_path: PathBuf,
+        pub key_id: Blake3Hash,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SignWasmOutput {
+        pub wasm_path: PathBuf,
+        pub signature_path: PathBuf,
+        pub digest: Blake3Hash,
+        pub signer_key_id: Blake3Hash,
+        pub plugin_name: String,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct SignLedgerOutput {
+        pub ledger_path: PathBuf,
+        pub signature_path: PathBuf,
+        pub entry_count: u64,
+        pub head_hash: Blake3Hash,
+        pub signer_key_id: Blake3Hash,
+    }
+
+    #[derive(Debug, Clone)]
+    pub struct VerifyWasmOutput {
+        pub wasm_path: PathBuf,
+        pub signature_path: PathBuf,
+        pub digest: Blake3Hash,
+        pub signer_key_id: Blake3Hash,
+        pub plugin_name: Option<String>,
     }
     impl_disp! {
         KeygenOutput => |self, f| write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex());

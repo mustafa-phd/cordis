@@ -1,16 +1,18 @@
+#![cfg(feature = "runtime")]
+
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use cordis_core::{Component, Context, EffectOutput};
-use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
-use cordis_include::{
+use cordis_cli::include::{
     ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PRECEDENCE_BASE,
     PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE,
     PRECEDENCE_PATCH, PatchOptions, ProvenanceSnapshot, ProvenanceSource, apply_patches,
     bind_prefixed_env, coerce_env_scalar,
 };
+use cordis_core::{Component, Context, EffectOutput};
+use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
 use url::Url;
 
 static NEXT_DIR: AtomicU64 = AtomicU64::new(1);

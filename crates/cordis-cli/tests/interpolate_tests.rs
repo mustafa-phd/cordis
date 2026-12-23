@@ -1,6 +1,8 @@
+#![cfg(feature = "runtime")]
+
 use std::collections::{BTreeMap, HashMap};
 
-use cordis_include::{
+use cordis_cli::include::{
     ConfigValue, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env, interpolate_env_with,
 };
 

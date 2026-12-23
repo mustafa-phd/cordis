@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_env::{EnvMap, is_sensitive_key};
+use cordis_cli::env::{EnvMap, is_sensitive_key};
 
 #[test]
 fn is_sensitive_key_detects_known_secret_markers() {

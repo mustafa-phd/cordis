@@ -1,4 +1,6 @@
-use cordis_include::decl_wasm_manifest_schema;
+#![cfg(feature = "runtime")]
+
+use cordis_cli::include::decl_wasm_manifest_schema;
 use cordis_spec::SchemaType;
 
 #[test]
@@ -15,12 +17,12 @@ mod wasm_host_tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use cordis_core::Context;
-    use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
-    use cordis_include::{
+    use cordis_cli::include::{
         ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError,
         lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config,
     };
+    use cordis_core::Context;
+    use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
     use cordis_package_wasm::{
         WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits,
         WasmManifestSignature, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile,

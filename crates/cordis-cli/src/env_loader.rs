@@ -1,13 +1,13 @@
 //! Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
 //!
-//! Default cascades remain confined via `cordis_env::FsFileReader` + `try_resolve_env_files`;
+//! Default cascades remain confined via `crate::env::FsFileReader` + `try_resolve_env_files`;
 //! explicit operator `--env-file` paths (including absolute paths and symlinked secret mounts)
 //! use a regular-file, size-bounded native reader.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
-use cordis_env::{
+use crate::env::{
     EnvConfig, EnvError, EnvMap, EnvParseDiagnostic, EnvValueSource, FileReader, LoadedEnv,
     load_env_from_files, try_resolve_env_files,
 };
@@ -128,7 +128,6 @@ struct ExplicitCliEnvReader {
 #[cfg(not(target_arch = "wasm32"))]
 impl FileReader for ExplicitCliEnvReader {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-        use std::io::{ErrorKind, Read};
         if path.as_bytes().contains(&0) {
             return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
         }
@@ -138,30 +137,7 @@ impl FileReader for ExplicitCliEnvReader {
         } else {
             self.base_dir.join(p)
         };
-        let disp = full.display();
-        let map_err = |e: std::io::Error| match e.kind() {
-            ErrorKind::NotFound => EnvError::NotFound(disp.to_string()),
-            ErrorKind::PermissionDenied => EnvError::PermissionDenied(format!("{disp}: {e}")),
-            _ => EnvError::Io(format!("{disp}: {e}")),
-        };
-        if !std::fs::metadata(&full).map_err(map_err)?.is_file() {
-            return Err(EnvError::Io(format!("{disp}: not a regular file")));
-        }
-        let file = std::fs::File::open(&full).map_err(map_err)?;
-        if !file.metadata().map_err(map_err)?.is_file() {
-            return Err(EnvError::Io(format!("{disp}: not a regular file")));
-        }
-        let mut buf = Vec::new();
-        file.take(self.max_bytes.saturating_add(1) as u64)
-            .read_to_end(&mut buf)
-            .map_err(map_err)?;
-        if buf.len() > self.max_bytes {
-            return Err(EnvError::Io(format!(
-                "{disp}: exceeds max size ({} bytes)",
-                self.max_bytes
-            )));
-        }
-        String::from_utf8(buf).map_err(|e| EnvError::Io(format!("{disp}: {e}")))
+        crate::env::read_bounded_regular_file(&full, &full, self.max_bytes)
     }
 }
 
@@ -194,11 +170,11 @@ pub fn load_cli_env_for_config_with_process_env(
     if !opts.env_files.is_empty() {
         let reader = ExplicitCliEnvReader {
             base_dir,
-            max_bytes: cordis_env::DEFAULT_MAX_ENV_FILE_BYTES,
+            max_bytes: crate::env::DEFAULT_MAX_ENV_FILE_BYTES,
         };
         load_cli_env_with_reader(&reader, penv, opts)
     } else {
-        load_cli_env_with_reader(&cordis_env::FsFileReader::new(base_dir), penv, opts)
+        load_cli_env_with_reader(&crate::env::FsFileReader::new(base_dir), penv, opts)
     }
 }
 

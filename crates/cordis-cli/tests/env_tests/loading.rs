@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use cordis_env::{
+use cordis_cli::env::{
     EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv,
     load_env_with_config, try_resolve_env_files,
 };
@@ -524,9 +524,14 @@ fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() 
         "/etc/cordis/base.env".to_string(),
         "/run/secrets/override.env".to_string(),
     ];
-    let loaded =
-        cordis_env::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default())
-            .expect("pre-resolved absolute paths should load via load_env_from_files");
+    let loaded = cordis_cli::env::load_env_from_files(
+        &reader,
+        &process_env,
+        &files,
+        true,
+        &EnvConfig::default(),
+    )
+    .expect("pre-resolved absolute paths should load via load_env_from_files");
     assert_eq!(loaded.env.get("A"), Some("1"));
     assert_eq!(loaded.env.get("B"), Some("secret"));
     assert_eq!(loaded.env.get("C"), Some("1-secret"));
@@ -541,11 +546,17 @@ fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() 
 
     // Explicit mode rejects empty file list and missing files.
     assert!(matches!(
-        cordis_env::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()),
+        cordis_cli::env::load_env_from_files(
+            &reader,
+            &process_env,
+            &[],
+            true,
+            &EnvConfig::default()
+        ),
         Err(EnvError::Config(_))
     ));
     assert!(matches!(
-        cordis_env::load_env_from_files(
+        cordis_cli::env::load_env_from_files(
             &reader,
             &process_env,
             &["/missing.env".to_string()],
@@ -556,7 +567,7 @@ fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() 
     ));
 
     // Non-explicit mode skips missing files cleanly.
-    let cascade = cordis_env::load_env_from_files(
+    let cascade = cordis_cli::env::load_env_from_files(
         &reader,
         &process_env,
         &[

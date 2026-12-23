@@ -1,7 +1,7 @@
 use std::collections::{BTreeMap, HashMap};
 
-use crate::SourceLocation;
-use crate::provenance::{
+use super::SourceLocation;
+use super::provenance::{
     PRECEDENCE_ENV_INTERPOLATION, ProvenanceMap, ProvenanceSource, ValueProvenance,
 };
 use cordis_spec::value::{ConfigValue, PathSegment};

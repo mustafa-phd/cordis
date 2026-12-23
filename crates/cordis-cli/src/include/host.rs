@@ -10,11 +10,11 @@ use cordis_fs::{Fs, FsIntercept, FsPermissionSet, PathInput, resolve_path};
 use cordis_spec::{ConfigValue, GROUP_NAME};
 use url::Url;
 
-use crate::error::HostError;
+use super::error::HostError;
 
-use crate::group::{Group, SpecSpawner};
+use super::group::{Group, SpecSpawner};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-use crate::wasm::{WasmSpawnerState, spawn_wasm_inner_fiber};
+use super::wasm::{WasmSpawnerState, spawn_wasm_inner_fiber};
 
 pub(crate) type GlobalRealmMap = Arc<Mutex<HashMap<(String, String), RealmId>>>;
 

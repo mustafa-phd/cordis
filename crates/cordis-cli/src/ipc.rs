@@ -11,18 +11,42 @@ use crate::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind,
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 4;
 
-macro_rules! pstructs {
-    ($(#[derive($($d:ident),*)] pub struct $n:ident { $(pub $f:ident: $t:ty),* $(,)? })*) => {
-        $(#[derive($($d),*)] pub struct $n { $(pub $f: $t),* })*
-    };
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SharedState {
+    pub start_time_ms: u64,
+    pub entries: BTreeMap<String, Vec<u8>>,
 }
-pstructs! {
-    #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct SharedState { pub start_time_ms: u64, pub entries: BTreeMap<String, Vec<u8>> }
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct ConfigBootstrap { pub config: WorkerConfig, pub shared: SharedState }
-    #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)] pub struct StartPayload { pub daemon: DaemonConfig }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)] pub struct HeartbeatPayload { pub timestamp_ms: u64 }
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ExitPayload { pub signal: Option<SignalKind>, pub reason: Option<String> }
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub struct WorkerExitStatus { pub code: Option<i32>, pub signal: Option<SignalKind>, pub started: bool, pub uptime_ms: Option<u64>, pub exiting: bool, pub heartbeat_timed_out: bool }
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ConfigBootstrap {
+    pub config: WorkerConfig,
+    pub shared: SharedState,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StartPayload {
+    pub daemon: DaemonConfig,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeartbeatPayload {
+    pub timestamp_ms: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExitPayload {
+    pub signal: Option<SignalKind>,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkerExitStatus {
+    pub code: Option<i32>,
+    pub signal: Option<SignalKind>,
+    pub started: bool,
+    pub uptime_ms: Option<u64>,
+    pub exiting: bool,
+    pub heartbeat_timed_out: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

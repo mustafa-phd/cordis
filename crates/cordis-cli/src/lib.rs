@@ -14,10 +14,13 @@ pub mod config;
 pub mod debouncer;
 #[cfg(feature = "runtime")]
 pub mod diagnostics;
+pub mod env;
 #[cfg(feature = "runtime")]
 pub mod env_loader;
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 pub mod hmr;
+#[cfg(feature = "runtime")]
+pub mod include;
 #[cfg(feature = "runtime")]
 pub mod integrity;
 #[cfg(feature = "runtime")]

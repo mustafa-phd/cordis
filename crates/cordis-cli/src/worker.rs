@@ -7,12 +7,12 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cordis_core::Context;
-use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
-use cordis_include::{
+use crate::include::{
     ComponentMap, Include, IncludeConfig, PatchOptions, apply_patches, overlay_layers_to_patches,
     parse_overlay_yaml, parse_yaml, resolve_overlay_paths,
 };
+use cordis_core::Context;
+use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
 use cordis_logger::{
     ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService,
     RotationPolicy,

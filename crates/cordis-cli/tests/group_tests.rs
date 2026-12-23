@@ -1,7 +1,9 @@
+#![cfg(feature = "runtime")]
+
 use std::sync::{Arc, Mutex};
 
+use cordis_cli::include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions};
-use cordis_include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
 
 fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
     ConfigValue::object(

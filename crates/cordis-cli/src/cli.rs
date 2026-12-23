@@ -450,54 +450,101 @@ mod runtime_actions {
     use cordis_package_wasm::WasmResourceProfile;
     use std::collections::HashMap;
 
-    macro_rules! cblk { ($($t:tt)*) => { $($t)* }; }
-    cblk! {
-        #[derive(Debug, Default)] struct Parsed { pos: Vec<String>, flags: HashMap<&'static str, bool>, vals: HashMap<&'static str, Vec<String>> }
-        impl Parsed {
-            fn fl(&self, k: &str) -> bool { self.flags.get(k).copied().unwrap_or(false) }
-            fn opt(&self, k: &str) -> Option<&str> { self.vals.get(k).and_then(|v| v.last()).map(String::as_str) }
-            fn sopt(&self, k: &str) -> Option<String> { self.opt(k).map(ToString::to_string) }
-            fn list(&self, k: &str) -> Vec<String> { self.vals.get(k).cloned().unwrap_or_default() }
-            fn pos0(&self, def: &str) -> String { self.pos.first().cloned().unwrap_or_else(|| def.into()) }
-            fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> { self.pos.get(i).cloned().ok_or_else(|| syn(c, m)) }
-            fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
-                let no_prefix = self.fl("no-env-prefix");
-                let raw_prefix = self.opt("env-prefix").map(str::trim);
-                if no_prefix && raw_prefix.is_some_and(|s| !s.is_empty()) {
-                    return Err(syn(c, "cannot use `--env-prefix` and `--no-env-prefix` together"));
-                }
-                let env_prefix = if no_prefix {
-                    None
-                } else if let Some(p) = raw_prefix {
-                    (!p.is_empty()).then(|| p.to_owned())
-                } else {
-                    Some(DEFAULT_ENV_PREFIX.to_owned())
+    #[derive(Debug, Default)]
+    struct Parsed {
+        pos: Vec<String>,
+        flags: HashMap<&'static str, bool>,
+        vals: HashMap<&'static str, Vec<String>>,
+    }
+    impl Parsed {
+        fn fl(&self, k: &str) -> bool {
+            self.flags.get(k).copied().unwrap_or(false)
+        }
+        fn opt(&self, k: &str) -> Option<&str> {
+            self.vals.get(k).and_then(|v| v.last()).map(String::as_str)
+        }
+        fn sopt(&self, k: &str) -> Option<String> {
+            self.opt(k).map(ToString::to_string)
+        }
+        fn list(&self, k: &str) -> Vec<String> {
+            self.vals.get(k).cloned().unwrap_or_default()
+        }
+        fn pos0(&self, def: &str) -> String {
+            self.pos.first().cloned().unwrap_or_else(|| def.into())
+        }
+        fn req(&self, c: &str, i: usize, m: &str) -> Result<String, CliError> {
+            self.pos.get(i).cloned().ok_or_else(|| syn(c, m))
+        }
+        fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
+            let no_prefix = self.fl("no-env-prefix");
+            let raw_prefix = self.opt("env-prefix").map(str::trim);
+            if no_prefix && raw_prefix.is_some_and(|s| !s.is_empty()) {
+                return Err(syn(
+                    c,
+                    "cannot use `--env-prefix` and `--no-env-prefix` together",
+                ));
+            }
+            let env_prefix = if no_prefix {
+                None
+            } else if let Some(p) = raw_prefix {
+                (!p.is_empty()).then(|| p.to_owned())
+            } else {
+                Some(DEFAULT_ENV_PREFIX.to_owned())
+            };
+            Ok(EnvLoadOptions {
+                mode: self.sopt("mode"),
+                env_files: self.list("env-file"),
+                no_env: self.fl("no-env"),
+                env_prefix,
+            })
+        }
+        fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
+            let mut out = Vec::new();
+            for raw in self.list("config") {
+                let Some((k, v)) = raw.split_once('=') else {
+                    return Err(syn(
+                        c,
+                        format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`"),
+                    ));
                 };
-                Ok(EnvLoadOptions { mode: self.sopt("mode"), env_files: self.list("env-file"), no_env: self.fl("no-env"), env_prefix })
-            }
-            fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
-                let mut out = Vec::new();
-                for raw in self.list("config") {
-                    let Some((k, v)) = raw.split_once('=') else {
-                        return Err(syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")));
-                    };
-                    let key = k.trim();
-                    if key.is_empty() {
-                        return Err(syn(c, format!("invalid `--config` override `{raw}`: key cannot be empty")));
-                    }
-                    out.push((key.to_owned(), v.to_owned()));
+                let key = k.trim();
+                if key.is_empty() {
+                    return Err(syn(
+                        c,
+                        format!("invalid `--config` override `{raw}`: key cannot be empty"),
+                    ));
                 }
-                Ok(out)
+                out.push((key.to_owned(), v.to_owned()));
             }
-            fn build_opts(&self, c: &str) -> Result<BuildRunOptions, CliError> {
-                let world = self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?;
-                let jobs = self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
-                Ok(BuildRunOptions { target: self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET).into(), world, release: self.fl("release"), jobs, sign_key: self.sopt("sign-key") })
+            Ok(out)
+        }
+        fn build_opts(&self, c: &str) -> Result<BuildRunOptions, CliError> {
+            let world = self
+                .opt("world")
+                .map(|w| {
+                    validate_wit_world(w)
+                        .map(str::to_string)
+                        .map_err(|e| syn(c, e))
+                })
+                .transpose()?;
+            let jobs = self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
+            Ok(BuildRunOptions {
+                target: self
+                    .opt("target")
+                    .unwrap_or(DEFAULT_WASM_BUILD_TARGET)
+                    .into(),
+                world,
+                release: self.fl("release"),
+                jobs,
+                sign_key: self.sopt("sign-key"),
+            })
+        }
+        fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
+            for w in self.list("wasm") {
+                validate_wasm_plugin_path(&w).map_err(|e| syn(c, e.to_string()))?;
+                base.push(w);
             }
-            fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
-                for w in self.list("wasm") { validate_wasm_plugin_path(&w).map_err(|e| syn(c, e.to_string()))?; base.push(w); }
-                Ok(base)
-            }
+            Ok(base)
         }
     }
 
@@ -603,40 +650,172 @@ mod runtime_actions {
         err: "unsupported config format"
     }
 
-    macro_rules! opt_structs {
-        ($(#[derive($($d:ident),*)] pub struct $name:ident { $(pub $f:ident: $t:ty),* $(,)? })*) => {
-            $(#[derive($($d),*)] pub struct $name { $(pub $f: $t),* })*
-        };
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ScaffoldActionOptions {
+        pub target: Option<String>,
+        pub template: Option<String>,
+        pub yes: bool,
+        pub force: bool,
+        pub ignore_existing: bool,
+        pub git: bool,
+        pub dry_run: bool,
     }
-    opt_structs! {
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ScaffoldActionOptions { pub target: Option<String>, pub template: Option<String>, pub yes: bool, pub force: bool, pub ignore_existing: bool, pub git: bool, pub dry_run: bool }
-        #[derive(Debug, Clone, PartialEq)] pub struct RunOptions { pub config: WorkerConfig, pub in_process: bool, pub env: EnvLoadOptions }
-        #[derive(Debug, Clone, PartialEq)] pub struct DevOptions { pub config: WorkerConfig, pub build: BuildRunOptions, pub debounce_ms: u64, pub hmr_port: u16, pub no_hmr: bool, pub env: EnvLoadOptions }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct BuildOptions { pub path: String, pub build: BuildRunOptions, pub env: EnvLoadOptions }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct InfoOptions { pub config_path: String, pub log_level: Option<String>, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool, pub graph: Option<GraphFormat> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct CheckOptions { pub path: String, pub extra_plugins: Vec<String>, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool, pub graph: Option<GraphFormat> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct ConfigOptions { pub path: String, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub format: ConfigFormat, pub key: Option<String>, pub origins: bool, pub diff: Option<String>, pub reveal: bool }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct DoctorOptions { pub path: String, pub extra_plugins: Vec<String>, pub trust_keys: Vec<String>, pub allow_unsigned_wasm: bool, pub env: EnvLoadOptions, pub config_overrides: Vec<(String, String)>, pub json: bool }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct KeygenOptions { pub out_secret: String, pub out_public: String, pub force: bool }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignWasmOptions { pub wasm_path: String, pub secret_key_path: String, pub out_path: Option<String>, pub plugin_name: Option<String> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct SignLedgerOptions { pub ledger_path: String, pub secret_key_path: String, pub out_path: Option<String> }
-        #[derive(Debug, Clone, PartialEq, Eq)] pub struct VerifyWasmOptions { pub wasm_path: String, pub sig_path: Option<String>, pub trust_keys: Vec<String>, pub plugin_name: Option<String> }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct RunOptions {
+        pub config: WorkerConfig,
+        pub in_process: bool,
+        pub env: EnvLoadOptions,
     }
-    cblk! {
-        impl ScaffoldActionOptions {
-            pub fn to_create_args(&self) -> crate::scaffold::CreateArgs {
-                crate::scaffold::CreateArgs { dry_run: self.dry_run, forced: self.force, ignore_existing: self.ignore_existing, git: self.git, template: self.template.clone(), yes: self.yes, project: self.target.clone() }
+
+    #[derive(Debug, Clone, PartialEq)]
+    pub struct DevOptions {
+        pub config: WorkerConfig,
+        pub build: BuildRunOptions,
+        pub debounce_ms: u64,
+        pub hmr_port: u16,
+        pub no_hmr: bool,
+        pub env: EnvLoadOptions,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct BuildOptions {
+        pub path: String,
+        pub build: BuildRunOptions,
+        pub env: EnvLoadOptions,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct InfoOptions {
+        pub config_path: String,
+        pub log_level: Option<String>,
+        pub env: EnvLoadOptions,
+        pub config_overrides: Vec<(String, String)>,
+        pub json: bool,
+        pub graph: Option<GraphFormat>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct CheckOptions {
+        pub path: String,
+        pub extra_plugins: Vec<String>,
+        pub env: EnvLoadOptions,
+        pub config_overrides: Vec<(String, String)>,
+        pub json: bool,
+        pub graph: Option<GraphFormat>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct ConfigOptions {
+        pub path: String,
+        pub env: EnvLoadOptions,
+        pub config_overrides: Vec<(String, String)>,
+        pub format: ConfigFormat,
+        pub key: Option<String>,
+        pub origins: bool,
+        pub diff: Option<String>,
+        pub reveal: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct DoctorOptions {
+        pub path: String,
+        pub extra_plugins: Vec<String>,
+        pub trust_keys: Vec<String>,
+        pub allow_unsigned_wasm: bool,
+        pub env: EnvLoadOptions,
+        pub config_overrides: Vec<(String, String)>,
+        pub json: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct KeygenOptions {
+        pub out_secret: String,
+        pub out_public: String,
+        pub force: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignWasmOptions {
+        pub wasm_path: String,
+        pub secret_key_path: String,
+        pub out_path: Option<String>,
+        pub plugin_name: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct SignLedgerOptions {
+        pub ledger_path: String,
+        pub secret_key_path: String,
+        pub out_path: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct VerifyWasmOptions {
+        pub wasm_path: String,
+        pub sig_path: Option<String>,
+        pub trust_keys: Vec<String>,
+        pub plugin_name: Option<String>,
+    }
+
+    impl ScaffoldActionOptions {
+        pub fn to_create_args(&self) -> crate::scaffold::CreateArgs {
+            crate::scaffold::CreateArgs {
+                dry_run: self.dry_run,
+                forced: self.force,
+                ignore_existing: self.ignore_existing,
+                git: self.git,
+                template: self.template.clone(),
+                yes: self.yes,
+                project: self.target.clone(),
             }
         }
-        #[derive(Debug, Clone, PartialEq, Eq)]
-        pub enum ManifestAction { Compile { input_path: String, out_path: Option<String> }, Inspect { path: String, json: bool }, Validate { path: String, json: bool } }
-        #[derive(Debug, Clone, PartialEq)] #[allow(clippy::large_enum_variant)]
-        pub enum CliAction {
-            None, Output(String), Init(ScaffoldActionOptions), New(ScaffoldActionOptions), Run(RunOptions), Dev(Box<DevOptions>), Build(BuildOptions),
-            Info(InfoOptions), Check(CheckOptions), Config(ConfigOptions), Doctor(DoctorOptions), Keygen(KeygenOptions), SignWasm(SignWasmOptions),
-            SignLedger(SignLedgerOptions), VerifyWasm(VerifyWasmOptions), Wit { version: String, out_path: Option<String> }, Schema { service: Option<String>, out_path: Option<String> },
-            Manifest(ManifestAction), Completions(Shell),
-        }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub enum ManifestAction {
+        Compile {
+            input_path: String,
+            out_path: Option<String>,
+        },
+        Inspect {
+            path: String,
+            json: bool,
+        },
+        Validate {
+            path: String,
+            json: bool,
+        },
+    }
+
+    #[derive(Debug, Clone, PartialEq)]
+    #[allow(clippy::large_enum_variant)]
+    pub enum CliAction {
+        None,
+        Output(String),
+        Init(ScaffoldActionOptions),
+        New(ScaffoldActionOptions),
+        Run(RunOptions),
+        Dev(Box<DevOptions>),
+        Build(BuildOptions),
+        Info(InfoOptions),
+        Check(CheckOptions),
+        Config(ConfigOptions),
+        Doctor(DoctorOptions),
+        Keygen(KeygenOptions),
+        SignWasm(SignWasmOptions),
+        SignLedger(SignLedgerOptions),
+        VerifyWasm(VerifyWasmOptions),
+        Wit {
+            version: String,
+            out_path: Option<String>,
+        },
+        Schema {
+            service: Option<String>,
+            out_path: Option<String>,
+        },
+        Manifest(ManifestAction),
+        Completions(Shell),
     }
 
     fn apply_worker(cmd: &str, p: &Parsed, mut c: WorkerConfig) -> Result<WorkerConfig, CliError> {
@@ -732,77 +911,206 @@ mod runtime_actions {
             p.sopt("key")
                 .ok_or_else(|| syn(c, "missing required `--key <path>`"))
         };
-        cblk! {
-            match c {
-                "help" => show_command_help(p.pos.first().map_or("", String::as_str)).map(CliAction::Output).ok_or_else(|| syn(c, "unknown command")),
-                "init" | "new" => {
-                    let (force, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
-                    if force && ignore_existing {
-                        return Err(syn(c, "cannot use `--force` and `--ignore-existing` together"));
-                    }
-                    let target = p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into()));
-                    let o = ScaffoldActionOptions { target, template: p.sopt("template"), yes: p.fl("yes"), force, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
-                    Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
+        match c {
+            "help" => show_command_help(p.pos.first().map_or("", String::as_str))
+                .map(CliAction::Output)
+                .ok_or_else(|| syn(c, "unknown command")),
+            "init" | "new" => {
+                let (force, ignore_existing) = (p.fl("force"), p.fl("ignore-existing"));
+                if force && ignore_existing {
+                    return Err(syn(
+                        c,
+                        "cannot use `--force` and `--ignore-existing` together",
+                    ));
                 }
-                "run" => {
-                    let mut config = apply_worker(c, &p, base)?;
-                    config.env = env.clone();
-                    Ok(CliAction::Run(RunOptions { config, in_process: p.fl("in-process"), env }))
-                }
-                "dev" => {
-                    let mut config = apply_worker(c, &p, base)?;
-                    (config.watch, config.env) = (true, env.clone());
-                    let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
-                    let hmr_port = p.opt("hmr-port").map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
-                    Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, no_hmr: p.fl("no-hmr"), env })))
-                }
-                "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env })),
-                "info" => {
-                    let mut config_overrides = base.config_overrides;
-                    config_overrides.extend(p.config_overrides(c)?);
-                    Ok(CliAction::Info(InfoOptions { config_path: path, log_level: p.sopt("log-level").or(base.log_level), env, config_overrides, json: p.fl("json"), graph: graph()? }))
-                }
-                "check" => {
-                    let mut config_overrides = base.config_overrides;
-                    config_overrides.extend(p.config_overrides(c)?);
-                    Ok(CliAction::Check(CheckOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, env, config_overrides, json: p.fl("json"), graph: graph()? }))
-                }
-                "config" => {
-                    let format = p.opt("format").map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e))).transpose()?.unwrap_or_default();
-                    let mut config_overrides = base.config_overrides;
-                    config_overrides.extend(p.config_overrides(c)?);
-                    Ok(CliAction::Config(ConfigOptions { path, env, config_overrides, format, key: p.sopt("key"), origins: p.fl("origins"), diff: p.sopt("diff"), reveal: p.fl("reveal") }))
-                }
-                "doctor" => {
-                    let mut trust_keys = base.trust_keys;
-                    trust_keys.extend(p.list("trust-key"));
-                    let mut config_overrides = base.config_overrides;
-                    config_overrides.extend(p.config_overrides(c)?);
-                    Ok(CliAction::Doctor(DoctorOptions { path, extra_plugins: p.wasm(c, base.wasm_plugins)?, trust_keys, allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"), env, config_overrides, json: p.fl("json") }))
-                }
-                "keygen" => Ok(CliAction::Keygen(KeygenOptions { out_secret: p.opt("out-secret").unwrap_or(DEFAULT_SECRET_KEY_PATH).into(), out_public: p.opt("out-public").unwrap_or(DEFAULT_PUBLIC_KEY_PATH).into(), force: p.fl("force") })),
-                "sign-wasm" => Ok(CliAction::SignWasm(SignWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, secret_key_path: req_key()?, out_path: p.sopt("out"), plugin_name: p.sopt("plugin-name") })),
-                "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions { ledger_path: p.req(c, 0, "missing required <ledger> path")?, secret_key_path: req_key()?, out_path: p.sopt("out") })),
-                "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions { wasm_path: p.req(c, 0, "missing required <wasm> path")?, sig_path: p.sopt("sig"), trust_keys: p.list("trust-key"), plugin_name: p.sopt("plugin-name") })),
-                "wit" => {
-                    if let Some(sub) = p.pos.first() && sub != "export" { return Err(syn(c, format!("unknown wit subcommand `{sub}`"))); }
-                    let (ver, _) = resolve_wit_contract(p.opt("version").unwrap_or(DEFAULT_WIT_VERSION)).map_err(|e| syn(c, e))?;
-                    Ok(CliAction::Wit { version: ver.into(), out_path: p.sopt("out") })
-                }
-                "schema" => Ok(CliAction::Schema { service: p.sopt("service"), out_path: p.sopt("out") }),
-                "manifest" => {
-                    let (sub, mp, json) = (p.req(c, 0, "missing subcommand (`compile`, `inspect`, or `validate`)")?, p.req(c, 1, "missing required <path>")?, p.fl("json"));
-                    let a = match sub.as_str() {
-                        "compile" => ManifestAction::Compile { input_path: mp, out_path: p.sopt("out") },
-                        "inspect" => ManifestAction::Inspect { path: mp, json },
-                        "validate" => ManifestAction::Validate { path: mp, json },
-                        o => return Err(syn(c, format!("unknown manifest subcommand `{o}`"))),
-                    };
-                    Ok(CliAction::Manifest(a))
-                }
-                "completions" => Ok(CliAction::Completions(Shell::parse(&p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?).map_err(|e| syn(c, e))?)),
-                _ => Ok(CliAction::None),
+                let target = p
+                    .pos
+                    .first()
+                    .cloned()
+                    .or_else(|| (c == "init").then(|| ".".into()));
+                let o = ScaffoldActionOptions {
+                    target,
+                    template: p.sopt("template"),
+                    yes: p.fl("yes"),
+                    force,
+                    ignore_existing,
+                    git: p.fl("git"),
+                    dry_run: p.fl("dry-run"),
+                };
+                Ok(if c == "init" {
+                    CliAction::Init(o)
+                } else {
+                    CliAction::New(o)
+                })
             }
+            "run" => {
+                let mut config = apply_worker(c, &p, base)?;
+                config.env = env.clone();
+                Ok(CliAction::Run(RunOptions {
+                    config,
+                    in_process: p.fl("in-process"),
+                    env,
+                }))
+            }
+            "dev" => {
+                let mut config = apply_worker(c, &p, base)?;
+                (config.watch, config.env) = (true, env.clone());
+                let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| {
+                    v.parse()
+                        .map_err(|_| syn(c, format!("invalid debounce `{v}`")))
+                })?;
+                let hmr_port = p.opt("hmr-port").map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| {
+                    v.parse()
+                        .map_err(|_| syn(c, format!("invalid hmr-port `{v}`")))
+                })?;
+                Ok(CliAction::Dev(Box::new(DevOptions {
+                    config,
+                    build: p.build_opts(c)?,
+                    debounce_ms,
+                    hmr_port,
+                    no_hmr: p.fl("no-hmr"),
+                    env,
+                })))
+            }
+            "build" => Ok(CliAction::Build(BuildOptions {
+                path,
+                build: p.build_opts(c)?,
+                env,
+            })),
+            "info" => {
+                let mut config_overrides = base.config_overrides;
+                config_overrides.extend(p.config_overrides(c)?);
+                Ok(CliAction::Info(InfoOptions {
+                    config_path: path,
+                    log_level: p.sopt("log-level").or(base.log_level),
+                    env,
+                    config_overrides,
+                    json: p.fl("json"),
+                    graph: graph()?,
+                }))
+            }
+            "check" => {
+                let mut config_overrides = base.config_overrides;
+                config_overrides.extend(p.config_overrides(c)?);
+                Ok(CliAction::Check(CheckOptions {
+                    path,
+                    extra_plugins: p.wasm(c, base.wasm_plugins)?,
+                    env,
+                    config_overrides,
+                    json: p.fl("json"),
+                    graph: graph()?,
+                }))
+            }
+            "config" => {
+                let format = p
+                    .opt("format")
+                    .map(|f| ConfigFormat::parse(f).map_err(|e| syn(c, e)))
+                    .transpose()?
+                    .unwrap_or_default();
+                let mut config_overrides = base.config_overrides;
+                config_overrides.extend(p.config_overrides(c)?);
+                Ok(CliAction::Config(ConfigOptions {
+                    path,
+                    env,
+                    config_overrides,
+                    format,
+                    key: p.sopt("key"),
+                    origins: p.fl("origins"),
+                    diff: p.sopt("diff"),
+                    reveal: p.fl("reveal"),
+                }))
+            }
+            "doctor" => {
+                let mut trust_keys = base.trust_keys;
+                trust_keys.extend(p.list("trust-key"));
+                let mut config_overrides = base.config_overrides;
+                config_overrides.extend(p.config_overrides(c)?);
+                Ok(CliAction::Doctor(DoctorOptions {
+                    path,
+                    extra_plugins: p.wasm(c, base.wasm_plugins)?,
+                    trust_keys,
+                    allow_unsigned_wasm: base.allow_unsigned_wasm || p.fl("allow-unsigned-wasm"),
+                    env,
+                    config_overrides,
+                    json: p.fl("json"),
+                }))
+            }
+            "keygen" => Ok(CliAction::Keygen(KeygenOptions {
+                out_secret: p
+                    .opt("out-secret")
+                    .unwrap_or(DEFAULT_SECRET_KEY_PATH)
+                    .into(),
+                out_public: p
+                    .opt("out-public")
+                    .unwrap_or(DEFAULT_PUBLIC_KEY_PATH)
+                    .into(),
+                force: p.fl("force"),
+            })),
+            "sign-wasm" => Ok(CliAction::SignWasm(SignWasmOptions {
+                wasm_path: p.req(c, 0, "missing required <wasm> path")?,
+                secret_key_path: req_key()?,
+                out_path: p.sopt("out"),
+                plugin_name: p.sopt("plugin-name"),
+            })),
+            "sign-ledger" => Ok(CliAction::SignLedger(SignLedgerOptions {
+                ledger_path: p.req(c, 0, "missing required <ledger> path")?,
+                secret_key_path: req_key()?,
+                out_path: p.sopt("out"),
+            })),
+            "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions {
+                wasm_path: p.req(c, 0, "missing required <wasm> path")?,
+                sig_path: p.sopt("sig"),
+                trust_keys: p.list("trust-key"),
+                plugin_name: p.sopt("plugin-name"),
+            })),
+            "wit" => {
+                if let Some(sub) = p.pos.first()
+                    && sub != "export"
+                {
+                    return Err(syn(c, format!("unknown wit subcommand `{sub}`")));
+                }
+                let (ver, _) =
+                    resolve_wit_contract(p.opt("version").unwrap_or(DEFAULT_WIT_VERSION))
+                        .map_err(|e| syn(c, e))?;
+                Ok(CliAction::Wit {
+                    version: ver.into(),
+                    out_path: p.sopt("out"),
+                })
+            }
+            "schema" => Ok(CliAction::Schema {
+                service: p.sopt("service"),
+                out_path: p.sopt("out"),
+            }),
+            "manifest" => {
+                let (sub, mp, json) = (
+                    p.req(
+                        c,
+                        0,
+                        "missing subcommand (`compile`, `inspect`, or `validate`)",
+                    )?,
+                    p.req(c, 1, "missing required <path>")?,
+                    p.fl("json"),
+                );
+                let a = match sub.as_str() {
+                    "compile" => ManifestAction::Compile {
+                        input_path: mp,
+                        out_path: p.sopt("out"),
+                    },
+                    "inspect" => ManifestAction::Inspect { path: mp, json },
+                    "validate" => ManifestAction::Validate { path: mp, json },
+                    o => return Err(syn(c, format!("unknown manifest subcommand `{o}`"))),
+                };
+                Ok(CliAction::Manifest(a))
+            }
+            "completions" => Ok(CliAction::Completions(
+                Shell::parse(&p.req(
+                    c,
+                    0,
+                    "missing shell (expected: bash, zsh, fish, powershell)",
+                )?)
+                .map_err(|e| syn(c, e))?,
+            )),
+            _ => Ok(CliAction::None),
         }
     }
 }
