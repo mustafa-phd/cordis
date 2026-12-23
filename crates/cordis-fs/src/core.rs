@@ -685,6 +685,10 @@ pub mod provider {
       let res = self.resolve_watch_url(&url);
       Box::pin(async move { res })
     }
+    #[doc(hidden)]
+    fn has_local_confinement(&self) -> bool {
+      false
+    }
   }
 }
 

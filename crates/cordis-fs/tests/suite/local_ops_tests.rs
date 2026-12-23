@@ -543,3 +543,135 @@ async fn local_fs_unix_eloop_maps_to_invalid_path() {
   let nofollow = fs.stat(loop_url, false).await.unwrap();
   assert_eq!(nofollow.entry_type, EntryType::Symlink);
 }
+
+#[tokio::test]
+async fn local_fs_advertises_and_executes_native_atomic_writes() {
+  use cordis_fs::{WriteOptions, bytes_stream, is_temporary_file};
+
+  let local = Arc::new(LocalFs::new());
+  assert!(local.capabilities().atomic);
+
+  let dir = TempDir::new("ops-unit-native-atomic");
+  let allowed = dir.path().join("allowed");
+  let outside = dir.path().join("outside");
+  std::fs::create_dir_all(&allowed).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(outside.join("secret.txt"), b"untouched").unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+
+  // 1. Atomic create, overwrite, exclusive, if_match, sync, and multi-chunk payload.
+  let target = allowed.join("atomic.bin");
+  let target_url = Url::from_file_path(&target).unwrap();
+
+  fs.write_file(&target_url, b"v1".as_slice(), WriteOptions { atomic: true, exclusive: true, sync: true, mode: Some(0o640), ..WriteOptions::default() }).await.unwrap();
+  let ver1 = fs.stat(&target_url, StatOptions::default()).await.unwrap().version.expect("stat returns version");
+  assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+  }
+
+  // Exclusive atomic write on existing target fails without clobbering.
+  let ex_err = fs.write_file(&target_url, b"clobber".as_slice(), WriteOptions { atomic: true, exclusive: true, ..WriteOptions::default() }).await.unwrap_err();
+  assert_eq!(ex_err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+  // Stale if_match fails with VersionMismatch without clobbering.
+  let mm_err = fs.write_file(&target_url, b"stale".as_slice(), WriteOptions { atomic: true, if_match: Some("bad-version".to_owned()), ..WriteOptions::default() }).await.unwrap_err();
+  assert_eq!(mm_err.code, FsErrorCode::VersionMismatch);
+  assert_eq!(std::fs::read(&target).unwrap(), b"v1");
+
+  // Matching if_match overwrites and preserves mode when mode is None.
+  let big_payload: Vec<u8> = (0..(CHUNK_SIZE + 4096)).map(|i| (i % 251) as u8).collect();
+  fs.write_file(&target_url, big_payload.as_slice(), WriteOptions { atomic: true, if_match: Some(ver1), ..WriteOptions::default() }).await.unwrap();
+  assert_eq!(std::fs::read(&target).unwrap(), big_payload);
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    assert_eq!(std::fs::metadata(&target).unwrap().permissions().mode() & 0o777, 0o640);
+  }
+
+  // Trailing slash and existing directory are rejected with IsADirectory.
+  let trailing = Url::parse(&format!("{target_url}/")).unwrap();
+  assert_eq!(local.write(trailing, bytes_stream(b"x".to_vec()), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  let dir_url = Url::from_directory_path(&allowed).unwrap();
+  assert_eq!(fs.write_file(&dir_url, b"x".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+
+  // Confined atomic writes: in-root symlink succeeds, escaping symlink fails closed, single-file rule fails closed.
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::symlink;
+
+    let allowed_url = Url::from_directory_path(&allowed).unwrap();
+    let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+    symlink("atomic.bin", allowed.join("in_root.bin")).unwrap();
+    let in_root_url = Url::from_file_path(allowed.join("in_root.bin")).unwrap();
+    confined.write_file(&in_root_url, b"via-link".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap();
+    assert_eq!(std::fs::read(&target).unwrap(), b"via-link");
+
+    symlink(outside.join("secret.txt"), allowed.join("escape.bin")).unwrap();
+    let escape_url = Url::from_file_path(allowed.join("escape.bin")).unwrap();
+    let esc_err = confined.write_file(&escape_url, b"pwned".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err();
+    assert_eq!(esc_err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read(outside.join("secret.txt")).unwrap(), b"untouched");
+
+    // Single-file-only write policy denies atomic write because sibling temp files are outside the rule.
+    let single_file_only = fs.with_intercept(FsIntercept::allow(target_url.as_str(), FsPermissionSet::WRITE)).unwrap();
+    let sf_err = single_file_only.write_file(&target_url, b"denied".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err();
+    assert_eq!(sf_err.code, FsErrorCode::InterceptDenied);
+    assert_eq!(std::fs::read(&target).unwrap(), b"via-link");
+  }
+
+  // No leftover temporary files remain in the directory.
+  for entry in std::fs::read_dir(&allowed).unwrap() {
+    let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+    assert!(!is_temporary_file(&name), "unexpected leftover temp file: {name}");
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_root_cache_invalidates_when_confinement_root_is_replaced() {
+  use std::os::unix::fs::symlink;
+
+  use cordis_fs::WriteOptions;
+
+  let dir = TempDir::new("ops-unit-root-cache-invalidation");
+  let allowed = dir.path().join("allowed");
+  let outside = dir.path().join("outside");
+  std::fs::create_dir_all(&allowed).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  std::fs::write(allowed.join("a.txt"), b"initial").unwrap();
+  std::fs::write(outside.join("a.txt"), b"secret-outside").unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let file_url = Url::from_file_path(allowed.join("a.txt")).unwrap();
+
+  // Warm the LocalFs RootCache with multiple confined operations.
+  assert_eq!(confined.read_bytes(&file_url, None).await.unwrap(), b"initial");
+  assert_eq!(confined.stat(&file_url, StatOptions::default()).await.unwrap().size, 7);
+  assert_eq!(confined.resolve_and_stat(&file_url, StatOptions::default()).await.unwrap().stats.size, 7);
+  confined.write_file(&file_url, b"updated".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap();
+  assert_eq!(confined.read_bytes(&file_url, None).await.unwrap(), b"updated");
+
+  // Replace the confinement root directory with an escaping symlink pointing to `outside`.
+  std::fs::remove_dir_all(&allowed).unwrap();
+  symlink(&outside, &allowed).unwrap();
+
+  // Every confined operation must detect the replaced root and fail closed with InterceptDenied.
+  assert_eq!(confined.read_bytes(&file_url, None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.stat(&file_url, StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.resolve_and_stat(&file_url, StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.readdir(&allowed_url).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.write_file(&file_url, b"pwned".as_slice(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.write_file(&file_url, b"pwned".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(outside.join("a.txt")).unwrap(), b"secret-outside");
+}

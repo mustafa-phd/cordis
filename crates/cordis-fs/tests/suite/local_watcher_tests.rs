@@ -1029,3 +1029,168 @@ fn classify_notify_error_maps_unix_eloop_to_invalid_path() {
   let err = std::io::Error::from_raw_os_error(libc::ELOOP);
   assert_eq!(cordis_fs::local::watcher::classify_notify_error(&notify::ErrorKind::Io(err)), FsErrorCode::InvalidPath);
 }
+
+#[test]
+fn debounce_queue_coalesces_orders_handles_early_wakeups_and_cap() {
+  use std::path::PathBuf;
+
+  use cordis_fs::local::watcher::DebounceQueue;
+
+  let base = Instant::now();
+  let debounce = Duration::from_millis(50);
+  let mut q = DebounceQueue::new(debounce, 3);
+  let mut out = Vec::new();
+
+  // Zero-debounce queue emits immediately.
+  let mut zero = DebounceQueue::new(Duration::ZERO, 8);
+  let immediate = zero.push(PathBuf::from("/a"), WatchEventKind::Create, base);
+  assert_eq!(immediate, Some((PathBuf::from("/a"), WatchEventKind::Create)));
+  assert!(zero.is_empty());
+
+  // Push three distinct paths at t0, t0+10ms, t0+20ms.
+  assert_eq!(q.push(PathBuf::from("/p1"), WatchEventKind::Create, base), None);
+  assert_eq!(q.push(PathBuf::from("/p2"), WatchEventKind::Modify, base + Duration::from_millis(10)), None);
+  assert_eq!(q.push(PathBuf::from("/p3"), WatchEventKind::Create, base + Duration::from_millis(20)), None);
+  assert_eq!(q.len(), 3);
+
+  // At max_pending cap, a new distinct path is emitted immediately.
+  let overflow = q.push(PathBuf::from("/p4"), WatchEventKind::Modify, base + Duration::from_millis(25));
+  assert_eq!(overflow, Some((PathBuf::from("/p4"), WatchEventKind::Modify)));
+  assert_eq!(q.len(), 3);
+
+  // Coalescing an existing path at cap updates in place and extends its deadline.
+  // Create + Modify -> Create; p1 moves behind p2 and p3.
+  assert_eq!(q.push(PathBuf::from("/p1"), WatchEventKind::Modify, base + Duration::from_millis(30)), None);
+  // Create + Remove -> Remove; p3 moves behind p1.
+  assert_eq!(q.push(PathBuf::from("/p3"), WatchEventKind::Remove, base + Duration::from_millis(40)), None);
+  assert_eq!(q.len(), 3);
+
+  // Next due should be p2 at t0+60ms.
+  assert_eq!(q.next_due(), Some(base + Duration::from_millis(60)));
+
+  // Spurious early wakeup drains nothing.
+  q.drain_due(base + Duration::from_millis(59), &mut out);
+  assert!(out.is_empty());
+  assert_eq!(q.len(), 3);
+
+  // At t0+60ms only p2 is due.
+  q.drain_due(base + Duration::from_millis(60), &mut out);
+  assert_eq!(out, vec![(PathBuf::from("/p2"), WatchEventKind::Modify)]);
+  out.clear();
+  assert_eq!(q.next_due(), Some(base + Duration::from_millis(80)));
+
+  // At t0+90ms both p1 and p3 are due in deadline order.
+  q.drain_due(base + Duration::from_millis(90), &mut out);
+  assert_eq!(out, vec![(PathBuf::from("/p1"), WatchEventKind::Create), (PathBuf::from("/p3"), WatchEventKind::Remove)]);
+  assert!(q.is_empty());
+  assert_eq!(q.next_due(), None);
+}
+
+#[test]
+fn debounce_queue_scales_under_repeated_deadline_extensions_and_early_wakeups() {
+  use std::path::PathBuf;
+
+  use cordis_fs::local::watcher::DebounceQueue;
+
+  let base = Instant::now();
+  let debounce = Duration::from_millis(100);
+  let total = 16_384usize;
+  let mut q = DebounceQueue::new(debounce, total);
+
+  for i in 0..total {
+    assert!(q.push(PathBuf::from(format!("/f/{i}")), WatchEventKind::Create, base).is_none());
+  }
+  assert_eq!(q.len(), total);
+
+  // Extend the deadline of all even paths to base + 50ms.
+  let t_ext = base + Duration::from_millis(50);
+  for i in (0..total).step_by(2) {
+    assert!(q.push(PathBuf::from(format!("/f/{i}")), WatchEventKind::Modify, t_ext).is_none());
+  }
+  assert_eq!(q.len(), total);
+
+  // 1,000 spurious early wakeups must be O(1) and drain nothing.
+  let mut out = Vec::new();
+  for _ in 0..1_000 {
+    assert_eq!(q.next_due(), Some(base + debounce));
+    q.drain_due(t_ext, &mut out);
+    assert!(out.is_empty());
+  }
+
+  // Drain odd paths due at base + 100ms.
+  q.drain_due(base + debounce, &mut out);
+  assert_eq!(out.len(), total / 2);
+  assert_eq!(out[0], (PathBuf::from("/f/1"), WatchEventKind::Create));
+  assert_eq!(out[out.len() - 1], (PathBuf::from(format!("/f/{}", total - 1)), WatchEventKind::Create));
+  out.clear();
+
+  // Drain extended even paths due at t_ext + 100ms.
+  assert_eq!(q.next_due(), Some(t_ext + debounce));
+  q.drain_due(t_ext + debounce, &mut out);
+  assert_eq!(out.len(), total / 2);
+  assert_eq!(out[0], (PathBuf::from("/f/0"), WatchEventKind::Create));
+  assert_eq!(out[out.len() - 1], (PathBuf::from(format!("/f/{}", total - 2)), WatchEventKind::Create));
+  assert!(q.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn confined_watcher_reuses_root_across_burst_and_fails_closed_if_root_replaced() {
+  use std::os::unix::fs::symlink;
+
+  let dir = TempDir::new("watcher-confined-root-reuse");
+  let allowed = dir.path().join("allowed");
+  let outside = dir.path().join("outside");
+  std::fs::create_dir_all(allowed.join("sub")).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let base_fs = Fs::new();
+  base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = base_fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let watcher = confined.watch_async(allowed_url.clone(), WatchOptions { filter: None, debounce_ms: Some(15) }).await.unwrap();
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+
+  // Burst of file writes + newly created subdir + in-root symlink.
+  let nested = allowed.join("sub/nested");
+  std::fs::create_dir_all(&nested).unwrap();
+  symlink("sub/nested", allowed.join("in_root_link")).unwrap();
+  let mut expected = HashSet::new();
+  for i in 0..20usize {
+    let name = format!("burst_{i:02}.txt");
+    std::fs::write(nested.join(&name), format!("v{i}")).unwrap();
+    expected.insert(format!("/sub/nested/{name}"));
+  }
+
+  let mut seen = HashSet::new();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while seen.len() < expected.len() {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      for suffix in &expected {
+        if ev.url.as_str().ends_with(suffix) {
+          seen.insert(suffix.clone());
+        }
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for confined burst events");
+
+  // Replace the confinement root with a symlink pointing outside; new watcher setup must fail closed.
+  watcher.dispose();
+  std::fs::remove_dir_all(&allowed).unwrap();
+  symlink(&outside, &allowed).unwrap();
+
+  let err = match confined.watch_async(allowed_url, WatchOptions::default()).await {
+    Ok(w) => {
+      w.dispose();
+      panic!("watching replaced symlink root must fail closed");
+    }
+    Err(err) => err,
+  };
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+}

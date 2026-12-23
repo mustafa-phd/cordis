@@ -318,14 +318,16 @@ async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, 
     }
   }
 }
-fn redact_err(policy: Option<&FsPolicy>, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
+fn redact_err(policy: Option<&FsPolicy>, mut err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
   if let (Some(pol), Some(eu)) = (policy, &err.url)
     && !pol.permits(eu, req)
   {
-    FsError::intercept_denied(Some(requested.clone()), format!("policy denied {op}()"))
-  } else {
-    err
+    return FsError::intercept_denied(Some(requested.clone()), format!("policy denied {op}()"));
   }
+  if policy.is_some() && err.code == FsErrorCode::InterceptDenied {
+    err.url = Some(Box::new(requested.clone()));
+  }
+  err
 }
 async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
   let Some(pol) = policy else {
@@ -439,19 +441,22 @@ impl Fs {
     })))
   }
   pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> {
-    let (m, c, conf) = self.prep_confined(&self.resolve(p)?, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true).await?;
-    with_conf(conf, m.provider.set_permissions(c, mode)).await
+    let u = self.resolve(p)?;
+    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true).await?;
+    with_conf(conf, m.provider.set_permissions(c, mode)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "set_permissions"))
   }
   pub async fn mkdir(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
-    let (m, c, conf) = self.prep_confined(&self.resolve(p)?, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true).await?;
-    with_conf(conf, m.provider.mkdir(c, opts.recursive)).await
+    let u = self.resolve(p)?;
+    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true).await?;
+    with_conf(conf, m.provider.mkdir(c, opts.recursive)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "mkdir"))
   }
   pub async fn remove(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
-    let (m, c, conf) = self.prep_confined(&self.resolve(p)?, FsPermissionSet::WRITE, |o| o.remove, "remove", false).await?;
+    let u = self.resolve(p)?;
+    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.remove, "remove", false).await?;
     match with_conf(conf, m.provider.remove(c, opts.recursive)).await {
       Ok(()) => Ok(()),
       Err(e) if opts.force && e.code == FsErrorCode::NotFound => Ok(()),
-      Err(e) => Err(e),
+      Err(e) => Err(self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "remove")),
     }
   }
   async fn target_is_absent(&self, m: &Mount, url: &Url, op: &str) -> bool {
@@ -507,7 +512,11 @@ impl Fs {
     if target.is_empty() {
       return Err(FsError::invalid_path(Some(u), "empty symlink target"));
     }
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.symlink, "symlink", false).await?;
+    self.check_policy(&u, FsPermissionSet::WRITE, "symlink")?;
+    let m = self.route(&u)?;
+    m.require_op(|o| o.symlink, "symlink", &u)?;
+    let c = self.resolve_policy_url(&m, &u, FsPermissionSet::WRITE, "symlink", false).await?;
+    let conf = s_conf(conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE));
     if self.policy.is_some() {
       let parent = split_parent_leaf(&c).map_or_else(|| c.clone(), |(p, _, _)| p);
       let resolved = resolve_path(target.as_str(), Some(&parent))?;
@@ -571,7 +580,7 @@ impl Fs {
   pub async fn stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
     let u = self.resolve(p)?;
     let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "stat", opts.follow || is_trailing_dir(&u)).await?;
-    with_conf(conf, m.provider.stat(c, opts.follow)).await
+    with_conf(conf, m.provider.stat(c, opts.follow)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "stat"))
   }
   pub async fn exists(&self, p: impl Into<PathInput>) -> FsResult<bool> {
     match self.stat(p, StatOptions::default()).await {
@@ -587,7 +596,7 @@ impl Fs {
     }
     ensure_trailing_slash(&mut url);
     let (m, c, conf) = self.prep_confined(&url, FsPermissionSet::READ, |o| o.readdir, "readdir", true).await?;
-    let (mut st, mut out) = (with_conf(conf, m.provider.readdir(c)).await?, Vec::new());
+    let (mut st, mut out) = (with_conf(conf, m.provider.readdir(c)).await.map_err(|e| self.redact_policy_err(e, &url, FsPermissionSet::READ, "readdir"))?, Vec::new());
     while let Some(item) = st.next().await {
       let e = item?;
       out.push(ReaddirEntry { name: e.name, entry_type: e.entry_type });
@@ -601,8 +610,14 @@ impl Fs {
     if !m.provider.supported_ops().realpath {
       return Ok(u);
     }
-    let c = self.resolve_policy_url(&m, &u, FsPermissionSet::READ, "realpath", true).await?;
-    let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+    let direct_root = if m.provider.has_local_confinement() { conf_root(self.policy.as_deref(), &u, FsPermissionSet::READ) } else { None };
+    let (c, root) = if direct_root.is_some() {
+      (u.clone(), direct_root)
+    } else {
+      let c = self.resolve_policy_url(&m, &u, FsPermissionSet::READ, "realpath", true).await?;
+      let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+      (c, root)
+    };
     let r = with_conf(s_conf(root), m.provider.realpath(c)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "realpath"))?.url;
     self.check_policy(&r, FsPermissionSet::READ, "realpath")?;
     Ok(r)
@@ -642,6 +657,11 @@ impl Fs {
     self.check_policy(url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
+    if m.provider.has_local_confinement()
+      && let Some(root) = conf_root(self.policy.as_deref(), url, req)
+    {
+      return Ok((m, url.clone(), s_conf(Some(root))));
+    }
     let c = self.resolve_policy_url(&m, url, req, name, fl).await?;
     let root = conf_root(self.policy.as_deref(), &c, req);
     Ok((m, c, s_conf(root)))
@@ -716,11 +736,18 @@ impl Fs {
     let (url, policy) = (url.clone(), self.policy.clone());
     Ok(async move {
       let p = mount.provider.as_ref();
-      let url = resolve_policy_url_with(policy.as_deref(), &mount, &url, FsPermissionSet::READ, "read", true).await?;
-      let root = conf_root(policy.as_deref(), &url, FsPermissionSet::READ);
+      let direct_root = if p.has_local_confinement() { conf_root(policy.as_deref(), &url, FsPermissionSet::READ) } else { None };
+      let (req_url, url, root) = if direct_root.is_some() {
+        (url.clone(), url, direct_root)
+      } else {
+        let req_url = url.clone();
+        let c = resolve_policy_url_with(policy.as_deref(), &mount, &url, FsPermissionSet::READ, "read", true).await?;
+        let root = conf_root(policy.as_deref(), &c, FsPermissionSet::READ);
+        (req_url, c, root)
+      };
       let mut st = None;
       if if_match.is_some() && !native {
-        let s = with_conf(s_conf(root.clone()), p.stat(url.clone(), true)).await?;
+        let s = with_conf(s_conf(root.clone()), p.stat(url.clone(), true)).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))?;
         if let Some(ref exp) = if_match {
           match_version(&url, Some(&s), exp, &mount.prefix)?;
         }
@@ -739,7 +766,9 @@ impl Fs {
           end = Some(b.min(i64::MAX as u64) as i64);
         }
       }
-      with_conf(s_conf(root), p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } })).await
+      with_conf(s_conf(root), p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }))
+        .await
+        .map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))
     })
   }
   pub(crate) async fn write_source(&self, url: &Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
@@ -773,6 +802,27 @@ impl Fs {
       WriteSource::Stream(s) => WriteBody::Stream(Arc::new(Mutex::new(StreamSlot { stream: Some(s), polled: false }))),
     };
     let mut fwd = WriteOptions { atomic: opts.atomic && !staged, if_match: native.then(|| opts.if_match.clone()).flatten(), ..opts.clone() };
+    if !staged && p.has_local_confinement() {
+      let direct_root = if let Some(pol) = self.policy.as_deref() {
+        if opts.atomic {
+          if is_hierarchical(url) && url.path().ends_with('/') {
+            return Err(fserr(FsErrorCode::IsADirectory, url, "expected file"));
+          }
+          let cand = temporary_url(url, None)?;
+          if !pol.permits(&cand, FsPermissionSet::WRITE) {
+            return Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied write() for {url}")));
+          }
+          conf_root(Some(pol), &cand, FsPermissionSet::WRITE)
+        } else {
+          conf_root(Some(pol), url, FsPermissionSet::WRITE)
+        }
+      } else {
+        None
+      };
+      if direct_root.is_some() {
+        return with_conf(s_conf(direct_root), p.write(url.clone(), body.take(), fwd)).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
+      }
+    }
     let canon = self.resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", true).await?;
     if !staged && !(opts.exclusive && ops.realpath) {
       if opts.if_match.is_some() && !native {
