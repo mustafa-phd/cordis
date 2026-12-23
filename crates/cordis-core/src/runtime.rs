@@ -1500,6 +1500,15 @@ impl EffectEntry {
   }
 }
 
+trait SyncDispose: Send + Sync {
+  fn dispose_sync_erased(self: Arc<Self>);
+}
+impl SyncDispose for EffectEntry {
+  fn dispose_sync_erased(self: Arc<Self>) {
+    let _ = self.dispose_sync_only();
+  }
+}
+
 #[derive(Clone)]
 pub struct Disposable {
   entry: Arc<EffectEntry>,
@@ -1509,7 +1518,8 @@ impl Disposable {
     self.entry.id
   }
   fn weak(&self) -> WeakDisposable {
-    WeakDisposable(Arc::downgrade(&self.entry))
+    let weak = Arc::downgrade(&self.entry);
+    WeakDisposable(weak)
   }
   pub fn dispose_sync(&self) -> Result<(), CoreError> {
     self.entry.dispose_sync_only()
@@ -1630,11 +1640,11 @@ async fn run_with_deadline<F: Future>(duration: Option<Duration>, fut: F) -> Res
   SharedDeadline::start(duration).run(fut).await
 }
 
-struct WeakDisposable(Weak<EffectEntry>);
+struct WeakDisposable(Weak<dyn SyncDispose>);
 impl WeakDisposable {
   fn dispose_sync(&self) {
     if let Some(entry) = self.0.upgrade() {
-      let _ = entry.dispose_sync_only();
+      entry.dispose_sync_erased();
     }
   }
 }
