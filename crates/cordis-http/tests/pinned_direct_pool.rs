@@ -27,6 +27,7 @@ fn pinned_fetch_init(pinned_addrs: Vec<SocketAddr>, block_private_ips: bool, kee
     block_private_ips,
     allow_loopback: false,
     tls: None,
+    proxy: None,
   }
 }
 

@@ -3,11 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
+use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
@@ -319,6 +320,274 @@ pub struct RedirectAction {
 
 pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoProxy {
+  #[serde(default)]
+  rules: Vec<String>,
+}
+
+#[derive(Clone, Copy)]
+enum NoProxyRule<'a> {
+  Any,
+  Host { domain: &'a str, port: Option<u16> },
+  Ip { ip: IpAddr, port: Option<u16> },
+  Ipv4Cidr { net: u32, prefix: u8 },
+  Ipv6Cidr { net: u128, prefix: u8 },
+}
+
+fn parse_no_proxy_rule(raw: &str) -> Result<NoProxyRule<'_>, &'static str> {
+  let s = raw.trim();
+  if s.is_empty() {
+    return Err("empty NO_PROXY rule");
+  }
+  if s == "*" {
+    return Ok(NoProxyRule::Any);
+  }
+  if let Some((addr_part, prefix_str)) = s.split_once('/') {
+    let addr_clean = addr_part.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(addr_part);
+    let ip = addr_clean.parse::<IpAddr>().map_err(|_| "invalid CIDR IP address")?;
+    let prefix = prefix_str.parse::<u8>().map_err(|_| "invalid CIDR prefix length")?;
+    return match ip {
+      IpAddr::V4(v4) if prefix <= 32 => Ok(NoProxyRule::Ipv4Cidr { net: u32::from(v4), prefix }),
+      IpAddr::V6(v6) if prefix <= 128 => Ok(NoProxyRule::Ipv6Cidr { net: u128::from(v6), prefix }),
+      _ => Err("CIDR prefix length out of range"),
+    };
+  }
+  let (host_part, port) = if let Some(rest) = s.strip_prefix('[') {
+    let Some((inside, after)) = rest.split_once(']') else {
+      return Err("unclosed IPv6 bracket");
+    };
+    let ip = inside.parse::<Ipv6Addr>().map_err(|_| "invalid IPv6 address")?;
+    let port = if after.is_empty() {
+      None
+    } else if let Some(p_str) = after.strip_prefix(':') {
+      let p = p_str.parse::<u16>().map_err(|_| "invalid port number")?;
+      if p == 0 {
+        return Err("port must be non-zero");
+      }
+      Some(p)
+    } else {
+      return Err("invalid trailing characters after IPv6 address");
+    };
+    return Ok(NoProxyRule::Ip { ip: IpAddr::V6(ip), port });
+  } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
+    return Ok(NoProxyRule::Ip { ip: IpAddr::V6(v6), port: None });
+  } else if let Some((h, p_str)) = s.rsplit_once(':') {
+    if h.contains(':') {
+      return Err("invalid IPv6 address");
+    }
+    let p = p_str.parse::<u16>().map_err(|_| "invalid port number")?;
+    if p == 0 {
+      return Err("port must be non-zero");
+    }
+    (h, Some(p))
+  } else {
+    (s, None)
+  };
+  if let Ok(v4) = host_part.parse::<Ipv4Addr>() {
+    return Ok(NoProxyRule::Ip { ip: IpAddr::V4(v4), port });
+  }
+  let domain = host_part.trim_start_matches('.').trim_end_matches('.');
+  if domain.is_empty() || domain.bytes().any(|b| b <= 0x20 || b"/\\@*?[]".contains(&b)) {
+    return Err("invalid hostname in NO_PROXY rule");
+  }
+  Ok(NoProxyRule::Host { domain, port })
+}
+
+fn match_no_proxy_rule(rule: NoProxyRule<'_>, host: &str, host_ip: Option<IpAddr>, port: Option<u16>) -> bool {
+  match rule {
+    NoProxyRule::Any => true,
+    NoProxyRule::Host { domain, port: rport } => {
+      if rport.is_some() && rport != port {
+        return false;
+      }
+      if host.eq_ignore_ascii_case(domain) {
+        return true;
+      }
+      host.len() > domain.len() && host.as_bytes()[host.len() - domain.len() - 1] == b'.' && host[host.len() - domain.len()..].eq_ignore_ascii_case(domain)
+    }
+    NoProxyRule::Ip { ip, port: rport } => (rport.is_none() || rport == port) && host_ip == Some(ip),
+    NoProxyRule::Ipv4Cidr { net, prefix } => matches!(host_ip, Some(IpAddr::V4(v4)) if prefix == 0 || {
+      let mask = !0u32 << (32 - prefix);
+      (u32::from(v4) & mask) == (net & mask)
+    }),
+    NoProxyRule::Ipv6Cidr { net, prefix } => matches!(host_ip, Some(IpAddr::V6(v6)) if prefix == 0 || {
+      let mask = !0u128 << (128 - prefix);
+      (u128::from(v6) & mask) == (net & mask)
+    }),
+  }
+}
+
+impl NoProxy {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn from_string(raw: &str) -> Self {
+    Self { rules: raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect() }
+  }
+  pub fn from_rules<I, S>(rules: I) -> Self
+  where
+    I: IntoIterator<Item = S>,
+    S: Into<String>,
+  {
+    Self { rules: rules.into_iter().map(Into::into).collect() }
+  }
+  pub fn from_env() -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::from_env_with(|k| std::env::var(k).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self::default()
+    }
+  }
+  pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+    lookup("NO_PROXY").filter(|v| !v.trim().is_empty()).or_else(|| lookup("no_proxy").filter(|v| !v.trim().is_empty())).map_or_else(Self::default, |v| Self::from_string(&v))
+  }
+  pub fn is_empty(&self) -> bool {
+    self.rules.is_empty()
+  }
+  pub fn rules(&self) -> &[String] {
+    &self.rules
+  }
+  pub fn validate(&self) -> Result<(), ConfigValidationError> {
+    for (i, raw) in self.rules.iter().enumerate() {
+      if let Err(msg) = parse_no_proxy_rule(raw) {
+        return Err(ConfigValidationError { path: format!("proxy.no_proxy[{i}]"), message: msg.into() });
+      }
+    }
+    Ok(())
+  }
+  pub fn matches(&self, host: &str, port: Option<u16>) -> bool {
+    if self.rules.is_empty() {
+      return false;
+    }
+    let clean_host = host.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(host.trim()).trim_end_matches('.');
+    if clean_host.is_empty() {
+      return false;
+    }
+    let host_ip = clean_host.parse::<IpAddr>().ok();
+    self.rules.iter().any(|r| parse_no_proxy_rule(r).is_ok_and(|parsed| match_no_proxy_rule(parsed, clean_host, host_ip, port)))
+  }
+  pub fn matches_url(&self, url: &Url) -> bool {
+    url.host_str().is_some_and(|h| self.matches(h, url.port_or_known_default()))
+  }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedProxy {
+  pub host: String,
+  pub port: u16,
+  pub authorization: Option<String>,
+  pub sanitized_url: String,
+}
+impl fmt::Debug for ResolvedProxy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ResolvedProxy")
+      .field("host", &self.host)
+      .field("port", &self.port)
+      .field("authorization", &self.authorization.as_ref().map(|_| "[REDACTED]"))
+      .field("sanitized_url", &self.sanitized_url)
+      .finish()
+  }
+}
+impl ResolvedProxy {
+  pub fn from_url(raw: &str) -> Result<Self, HttpError> {
+    let parsed = Url::parse(raw.trim()).map_err(|_| HttpError::config_error(format!("invalid proxy URL '{}'", sanitize_url(raw))))?;
+    if !parsed.scheme().eq_ignore_ascii_case("http") {
+      return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http is supported)", parsed.scheme())));
+    }
+    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?.to_owned();
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
+      let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
+      let pass = parsed.password().map(decode_percent_strict).transpose().map_err(|e| HttpError::config_error(format!("invalid proxy password encoding: {e}")))?.unwrap_or_default();
+      Some(format!("Basic {}", BASE64_STANDARD.encode(format!("{user}:{pass}").as_bytes())))
+    } else {
+      None
+    };
+    Ok(Self { host, port, authorization, sanitized_url: sanitize_parsed_url(&parsed) })
+  }
+  pub fn auth_digest(&self) -> Option<[u8; 32]> {
+    self.authorization.as_deref().map(|a| *blake3::hash(a.as_bytes()).as_bytes())
+  }
+}
+
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProxyConfig {
+  pub http_proxy: Option<String>,
+  pub https_proxy: Option<String>,
+  pub all_proxy: Option<String>,
+  #[serde(default)]
+  pub no_proxy: NoProxy,
+}
+impl fmt::Debug for ProxyConfig {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ProxyConfig")
+      .field("http_proxy", &self.http_proxy.as_deref().map(sanitize_url))
+      .field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url))
+      .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
+      .field("no_proxy", &self.no_proxy)
+      .finish()
+  }
+}
+impl ProxyConfig {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn http(url: impl Into<String>) -> Self {
+    Self { http_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn https(url: impl Into<String>) -> Self {
+    Self { https_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn all(url: impl Into<String>) -> Self {
+    Self { all_proxy: Some(url.into()), ..Self::default() }
+  }
+  pub fn with_http_proxy(mut self, url: impl Into<String>) -> Self {
+    self.http_proxy = Some(url.into());
+    self
+  }
+  pub fn with_https_proxy(mut self, url: impl Into<String>) -> Self {
+    self.https_proxy = Some(url.into());
+    self
+  }
+  pub fn with_all_proxy(mut self, url: impl Into<String>) -> Self {
+    self.all_proxy = Some(url.into());
+    self
+  }
+  pub fn with_no_proxy(mut self, no_proxy: NoProxy) -> Self {
+    self.no_proxy = no_proxy;
+    self
+  }
+  pub fn from_env() -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::from_env_with(|k| std::env::var(k).ok())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self::default()
+    }
+  }
+  pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
+    let pick = |upper: &str, lower: &str| lookup(upper).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()).or_else(|| lookup(lower).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty()));
+    Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: NoProxy::from_env_with(&lookup) }
+  }
+  pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    if !matches!(url.scheme(), "http" | "https") || self.no_proxy.matches_url(url) {
+      return Ok(None);
+    }
+    let selected = match url.scheme() {
+      "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
+      "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
+      _ => None,
+    };
+    selected.map(ResolvedProxy::from_url).transpose()
+  }
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct HttpConfig {
   pub base_url: Option<String>,
@@ -336,6 +605,7 @@ pub struct HttpConfig {
   pub keep_alive: Option<bool>,
   pub retry: Option<RetryConfig>,
   pub tls: Option<HttpTlsConfig>,
+  pub proxy: Option<ProxyConfig>,
   pub block_private_ips: Option<bool>,
   pub allow_loopback: Option<bool>,
   #[serde(skip)]
@@ -367,7 +637,7 @@ fn opt_limit(v: Option<usize>, d: usize) -> Option<usize> {
 }
 cfg_eq_merge!(
     copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
-    clone: [base_url, retry, tls];
+    clone: [base_url, retry, tls, proxy];
     eff: [
         effective_keep_alive(&self) -> bool : self.keep_alive.unwrap_or(true),
         effective_auto_decompress(&self) -> bool : self.auto_decompress.unwrap_or(true),
@@ -377,7 +647,7 @@ cfg_eq_merge!(
 );
 impl fmt::Debug for HttpConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).finish()
+    f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).field("proxy", &self.proxy).finish()
   }
 }
 impl HttpConfig {
@@ -386,6 +656,10 @@ impl HttpConfig {
   }
   pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
     self.tls = Some(tls);
+    self
+  }
+  pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
+    self.proxy = Some(proxy);
     self
   }
   pub fn with_cookie_store(mut self, s: Arc<dyn CookieStore>) -> Self {
@@ -439,7 +713,7 @@ impl RequestConfig {
     })
   }
   req_setters!(
-      cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig];
+      cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig, proxy: ProxyConfig];
       top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType, on_redirect: RedirectHook];
       into_cfg: [base_url];
       both: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
@@ -517,6 +791,14 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
     {
       return err("retry.max_delay", "must be >= retry.delay");
     }
+  }
+  if let Some(proxy) = &config.proxy {
+    for (path, raw_opt) in [("proxy.http_proxy", &proxy.http_proxy), ("proxy.https_proxy", &proxy.https_proxy), ("proxy.all_proxy", &proxy.all_proxy)] {
+      if let Some(raw) = raw_opt {
+        ResolvedProxy::from_url(raw).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })?;
+      }
+    }
+    proxy.no_proxy.validate()?;
   }
   if let Some(tls) = &config.tls {
     if let Some(id) = tls.client_identity() {

@@ -17,8 +17,8 @@ use url::Url;
 use crate::body::{AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::config::cookie::CookieStore;
 use crate::config::{
-  HeaderPatch, HttpConfig, HttpIntercept, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResponseType, RetryConfig, compute_backoff_delay, default_validate_status, merge_headers,
-  parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
+  HeaderPatch, HttpConfig, HttpIntercept, ProxyConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResponseType, RetryConfig, compute_backoff_delay, default_validate_status,
+  merge_headers, parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
 };
 use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
@@ -145,34 +145,39 @@ impl Http {
     let resolved_cfg = self.resolve_config(Some(&req_cfg.config));
     validate_http_config(&resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?;
     let target = resolve_url(url, resolved_cfg.base_url.as_deref(), &req_cfg.params)?;
+    check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
+    let (overall_sig, mut overall_guard) = compose_signal(resolved_cfg.timeout, req_cfg.signal.as_ref());
     let policy = resolved_cfg.retry.as_ref().map(resolve_retry_policy);
     let max_retries = policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let mut attempt = 0u32;
     loop {
+      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
       let attempt_body = if attempt == 0 {
         body.try_clone_replayable().unwrap_or_else(|| body.clone())
       } else {
         body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
       };
-      let res = self.fetch_single_attempt(&method, &target, attempt_body, &resolved_cfg, &req_cfg).await;
+      let res = self.fetch_single_attempt(&method, &target, attempt_body, &resolved_cfg, &req_cfg, overall_sig.as_ref()).await;
       let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else {
-        return res;
+        return attach_guard(res, overall_guard.take());
       };
       let wait = match &res {
         Ok(resp) if p.allows_status(resp.status) => {
-          let ra = resp.headers.get("retry-after").and_then(parse_retry_after);
+          let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
           resp.cancel();
           ra.unwrap_or_else(|| compute_backoff_delay(p, attempt))
         }
         Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
-        _ => return res,
+        _ => return attach_guard(res, overall_guard.take()),
       };
-      check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
-      sleep_with_abort(wait, req_cfg.signal.as_ref()).await?;
+      check_abort(overall_sig.as_ref(), &method, target.as_str())?;
+      sleep_with_abort(wait, overall_sig.as_ref(), &method, target.as_str()).await?;
       attempt += 1;
     }
   }
-  async fn fetch_single_attempt(&self, method: &str, initial_url: &Url, initial_body: RequestBody, cfg: &HttpConfig, req_cfg: &RequestConfig) -> Result<HttpResponse, HttpError> {
+  async fn fetch_single_attempt(
+    &self, method: &str, initial_url: &Url, initial_body: RequestBody, cfg: &HttpConfig, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
+  ) -> Result<HttpResponse, HttpError> {
     let mut cur_headers = merge_headers([&cfg.headers]);
     if let Some(ct) = initial_body.default_content_type()
       && !cur_headers.contains("content-type")
@@ -195,14 +200,15 @@ impl Http {
       connect_timeout: cfg.connect_timeout.or(cfg.timeout),
       headers_timeout: cfg.headers_timeout.or(cfg.timeout),
       body_timeout: cfg.body_timeout.or(cfg.timeout),
-      signal: req_cfg.signal.clone(),
+      signal: overall_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.clone(),
       block_private_ips: cfg.block_private_ips.unwrap_or(false),
       allow_loopback: cfg.allow_loopback.unwrap_or(false),
       tls: cfg.tls.clone().map(Arc::new),
+      proxy: None,
     };
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
-    let (p_in, http, cfg_c, caller_sig, on_redirect) = (Arc::clone(&payload), self.clone(), cfg.clone(), req_cfg.signal.clone(), req_cfg.on_redirect.clone());
+    let (p_in, http, cfg_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), cfg.clone(), overall_sig.cloned(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
@@ -211,8 +217,6 @@ impl Http {
           let mut init = p_in.init();
           let (mut cur_url, mut cur_headers, mut hops, cookies) = (p_in.url.clone(), init.headers.clone(), 0usize, cfg_c.cookie_store.as_deref());
           let res: Result<HttpResponse, HttpError> = async {
-            check_abort(caller_sig.as_ref(), &init.method, cur_url.as_str())?;
-            let (req_sig, mut req_guard) = compose_signal(cfg_c.timeout, caller_sig.as_ref());
             loop {
               check_abort(req_sig.as_ref(), &init.method, cur_url.as_str())?;
               let body_backup = init.body.try_clone_replayable();
@@ -224,6 +228,10 @@ impl Http {
                 hop_headers.set("cookie", h);
               }
               (init.headers, init.signal) = (hop_headers, req_sig.clone());
+              init.proxy = match cfg_c.proxy.as_ref() {
+                Some(proxy_cfg) => proxy_cfg.resolve_for(&cur_url)?,
+                None => None,
+              };
               if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
                 return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
               }
@@ -310,9 +318,6 @@ impl Http {
                   }
                 }
               }
-              if let Some(g) = req_guard.take() {
-                resp.body.set_abort_guard(Arc::new(g));
-              }
               resp.body.set_max_body_bytes(max_body);
               resp = resp.with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url(&cur_url) });
               return if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) };
@@ -385,6 +390,13 @@ fn compose_signal(timeout: Option<u64>, caller: Option<&AbortSignal>) -> (Option
     (Some(ctrl.signal()), Some(ComposedSignalGuard { _sub: sub, timer }))
   }
 }
+fn attach_guard(res: Result<HttpResponse, HttpError>, guard: Option<ComposedSignalGuard>) -> Result<HttpResponse, HttpError> {
+  if let (Ok(resp), Some(g)) = (&res, guard) {
+    resp.body.set_abort_guard(Arc::new(g));
+  }
+  res
+}
+
 fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
   if let Some(s) = sig
     && s.is_aborted()
@@ -393,7 +405,7 @@ fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(),
   }
   Ok(())
 }
-async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<(), HttpError> {
+async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
   if dur.is_zero() {
     return Ok(());
   }
@@ -403,7 +415,7 @@ async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<()
     futures_util::pin_mut!(fut, timer);
     match futures_util::future::select(timer, fut).await {
       futures_util::future::Either::Left(_) => Ok(()),
-      futures_util::future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
+      futures_util::future::Either::Right((r, _)) => Err(abort_reason_to_error(r, method, url)),
     }
   } else {
     tokio::time::sleep(dur).await;
@@ -411,7 +423,7 @@ async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<()
   }
   #[cfg(target_arch = "wasm32")]
   {
-    let _ = (dur, sig);
+    let _ = (dur, sig, method, url);
     Ok(())
   }
 }
@@ -447,6 +459,7 @@ impl<'a> RequestBuilder<'a> {
     max_decompression_ratio(v: usize),
     cookie_store(v: Arc<dyn CookieStore>),
     retry(v: RetryConfig),
+    proxy(v: ProxyConfig),
     block_private_ips(v: bool),
     allow_loopback(v: bool),
     signal(v: AbortSignal),
