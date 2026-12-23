@@ -432,7 +432,10 @@ pub mod forwarded {
       if self.is_trusted(client, 0)
         && let Some(xff) = xff
       {
-        for (i, ip) in xff.split(',').filter_map(parse_ip).rev().enumerate() {
+        for (i, token) in xff.rsplit(',').enumerate() {
+          let Some(ip) = parse_ip(token) else {
+            break;
+          };
           client = ip;
           if !self.is_trusted(ip, i + 1) {
             break;
@@ -799,14 +802,16 @@ pub mod static_files {
     if rel.split('/').any(|s| s == ".." || s.contains('\\') || s.contains('\0')) {
       return reject(400, next).await;
     }
-    if rel.split('/').any(|s| s.starts_with('.') && s != ".") {
+    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segs.iter().any(|s| s.starts_with('.')) {
       match st.cfg.dotfiles {
         DotfilesPolicy::Deny => return empty(403),
         DotfilesPolicy::Ignore => return reject(404, next).await,
         DotfilesPolicy::Allow => {}
       }
     }
-    if st.excludes.is_match(rel) {
+    let normalized_rel = segs.join("/");
+    if st.excludes.is_match(&normalized_rel) {
       return reject(404, next).await;
     }
     let Ok(cached) = cached_root(st).await else {
@@ -835,8 +840,7 @@ pub mod static_files {
     } else {
       &[]
     };
-    let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    let target = resolve(&cached.confined_fs, &cached.root, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
+    let target = resolve(&cached.confined_fs, &cached.root, &st.excludes, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
     let (logical, url, s, pre) = match target {
       Ok(ResolveOutcome::RedirectDir) => {
         let trimmed = raw_path.trim_start_matches('/');
@@ -988,7 +992,22 @@ pub mod static_files {
     Ok(PhasePlan { direct, allow_redirect, precompressed, index, extensions })
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn eval_file_list(fs: &Fs, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], list: &[FileCandidate]) -> Result<Option<ResolveOutcome>, FsError> {
+  fn is_url_excluded(root: &Url, url: &Url, excludes: &GlobMatcher) -> bool {
+    let root_str = root.as_str();
+    let url_str = url.as_str();
+    let Some(encoded_rel) = url_str.strip_prefix(root_str) else {
+      return url_str != root_str.trim_end_matches('/');
+    };
+    let Some(decoded) = cordis_fs::decode_percent_strict(encoded_rel) else {
+      return true;
+    };
+    let rel = decoded.split('/').filter(|s| !s.is_empty() && *s != ".").collect::<Vec<_>>().join("/");
+    excludes.is_match(&rel)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  async fn eval_file_list(
+    fs: &Fs, root: &Url, excludes: &GlobMatcher, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], list: &[FileCandidate],
+  ) -> Result<Option<ResolveOutcome>, FsError> {
     let mut extra: Option<(usize, Vec<Result<ResolveAndStatResult, FsError>>)> = None;
     for (pos, cand) in list.iter().enumerate() {
       let res = if cand.idx < results.len() {
@@ -1003,6 +1022,9 @@ pub mod static_files {
       };
       match res {
         Some(Ok(r)) if r.stats.entry_type == EntryType::File => {
+          if is_url_excluded(root, &cand.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
+            continue;
+          }
           return Ok(Some(into_file_outcome(cand.logical.clone(), r.clone(), cand.precompressed)));
         }
         Some(Err(e)) if cand.precompressed.is_none() && is_security_err(e) => return Err(e.clone()),
@@ -1012,8 +1034,8 @@ pub mod static_files {
     Ok(None)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn eval_phase(fs: &Fs, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan) -> Result<ResolveOutcome, FsError> {
-    if let Some(found) = eval_file_list(fs, urls, results, &phase.precompressed).await? {
+  async fn eval_phase(fs: &Fs, root: &Url, excludes: &GlobMatcher, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan) -> Result<ResolveOutcome, FsError> {
+    if let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.precompressed).await? {
       return Ok(found);
     }
     let direct_res = match results.get(phase.direct.idx) {
@@ -1024,19 +1046,27 @@ pub mod static_files {
       }
     };
     match direct_res {
-      Ok(r) if r.stats.entry_type == EntryType::File => Ok(into_file_outcome(phase.direct.logical.clone(), r, None)),
+      Ok(r) if r.stats.entry_type == EntryType::File => {
+        if is_url_excluded(root, &phase.direct.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
+          return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+        }
+        Ok(into_file_outcome(phase.direct.logical.clone(), r, None))
+      }
       Ok(r) if r.stats.entry_type == EntryType::Directory => {
+        if is_url_excluded(root, &phase.direct.logical, excludes) || is_url_excluded(root, &r.url, excludes) {
+          return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+        }
         if phase.allow_redirect {
           return Ok(ResolveOutcome::RedirectDir);
         }
-        if let Some(found) = eval_file_list(fs, urls, results, &phase.index).await? {
+        if let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.index).await? {
           return Ok(found);
         }
         Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
       }
       Err(e) => {
         if e.code == FsErrorCode::NotFound
-          && let Some(found) = eval_file_list(fs, urls, results, &phase.extensions).await?
+          && let Some(found) = eval_file_list(fs, root, excludes, urls, results, &phase.extensions).await?
         {
           return Ok(found);
         }
@@ -1046,7 +1076,10 @@ pub mod static_files {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn resolve(fs: &Fs, root: &Url, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)]) -> Result<ResolveOutcome, FsError> {
+  #[allow(clippy::too_many_arguments)]
+  async fn resolve(
+    fs: &Fs, root: &Url, excludes: &GlobMatcher, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)],
+  ) -> Result<ResolveOutcome, FsError> {
     let mut urls = Vec::new();
     let primary = build_phase(&mut urls, root, segs, cfg, ends_with_slash, allow_redirect, pre_encs)?;
     let spa = match cfg.spa_fallback {
@@ -1057,7 +1090,7 @@ pub mod static_files {
       None => None,
     };
     let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
-    match eval_phase(fs, &urls, &results, &primary).await {
+    match eval_phase(fs, root, excludes, &urls, &results, &primary).await {
       Err(e) if e.code == FsErrorCode::NotFound => {
         if let Some(ref spa_phase) = spa {
           if results.len() <= spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx) {
@@ -1068,9 +1101,9 @@ pub mod static_files {
               full_results.push(Err(FsError::new(FsErrorCode::NotFound, None, "skipped")));
             }
             full_results.extend(spa_results);
-            eval_phase(fs, &urls, &full_results, spa_phase).await
+            eval_phase(fs, root, excludes, &urls, &full_results, spa_phase).await
           } else {
-            eval_phase(fs, &urls, &results, spa_phase).await
+            eval_phase(fs, root, excludes, &urls, &results, spa_phase).await
           }
         } else {
           Err(e)

@@ -414,3 +414,192 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(feature = "static-files")]
+#[tokio::test]
+async fn static_files_exclude_blocks_unnormalized_paths_fallbacks_index_precompressed_and_symlinks() {
+  use cordis_fs::{Fs, LocalFs};
+  use cordis_server::static_files::{self, StaticConfig};
+
+  let tmp = TempDirGuard::new("cordis-static-exclude");
+  let root = tmp.path().join("root");
+  let nested = root.join("nested");
+  let docs = root.join("docs");
+  let secret_dir = root.join("secret_dir");
+  std::fs::create_dir_all(&nested).unwrap();
+  std::fs::create_dir_all(&docs).unwrap();
+  std::fs::create_dir_all(&secret_dir).unwrap();
+
+  // Direct excluded files (plus precompressed variants of excluded base files)
+  std::fs::write(root.join("secret.txt"), b"ROOT_SECRET").unwrap();
+  std::fs::write(root.join("secret.txt.gz"), b"ROOT_SECRET_GZ").unwrap();
+  std::fs::write(root.join("secret.txt.br"), b"ROOT_SECRET_BR").unwrap();
+  std::fs::write(nested.join("hidden.txt"), b"NESTED_SECRET").unwrap();
+
+  // Directory index matching an exclude rule (with precompressed variant)
+  std::fs::write(docs.join("index.html"), b"EXCLUDED_INDEX").unwrap();
+  std::fs::write(docs.join("index.html.gz"), b"EXCLUDED_INDEX_GZ").unwrap();
+
+  // Extension fallback target matching an exclude rule (with precompressed variant)
+  std::fs::write(root.join("private.html"), b"EXCLUDED_EXT_HTML").unwrap();
+  std::fs::write(root.join("private.html.br"), b"EXCLUDED_EXT_HTML_BR").unwrap();
+
+  // Public file with excluded .gz / .br precompressed variants
+  std::fs::write(root.join("public.txt"), b"PUBLIC_PLAIN").unwrap();
+  std::fs::write(root.join("public.txt.gz"), b"EXCLUDED_PRECOMP_GZ").unwrap();
+  std::fs::write(root.join("public.txt.br"), b"EXCLUDED_PRECOMP_BR").unwrap();
+
+  // Precompressed-only file whose variant is excluded
+  std::fs::write(root.join("onlycomp.txt.gz"), b"ONLYCOMP_GZ_SECRET").unwrap();
+  std::fs::write(root.join("onlycomp.txt.br"), b"ONLYCOMP_BR_SECRET").unwrap();
+
+  // Target inside excluded directory
+  std::fs::write(secret_dir.join("index.html"), b"SECRET_DIR_INDEX").unwrap();
+
+  #[cfg(unix)]
+  {
+    std::os::unix::fs::symlink(root.join("secret.txt"), root.join("alias.txt")).unwrap();
+    std::os::unix::fs::symlink(&secret_dir, root.join("public_dir_link")).unwrap();
+  }
+
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+  static_files::register(
+    &ctx,
+    StaticConfig {
+      root: root.to_string_lossy().into_owned(),
+      index: vec!["index.html".into()],
+      extensions: vec!["html".into()],
+      precompressed: true,
+      redirect: false,
+      fallthrough: false,
+      exclude: vec!["secret.txt".into(), "nested/hidden.txt".into(), "docs/index.html".into(), "private.html".into(), "*.gz".into(), "*.br".into(), "secret_dir/**".into()],
+      ..StaticConfig::default()
+    },
+  )
+  .unwrap();
+
+  // Sanity check: non-excluded file is served
+  let ok = send(&server, TestRequest::get("/public.txt")).await;
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.text(), "PUBLIC_PLAIN");
+
+  // 1. Unnormalized /./ and // path variants against excluded paths must return 404
+  for path in ["/secret.txt", "/./secret.txt", "//secret.txt", "/././secret.txt", "/secret.txt/", "/nested//hidden.txt", "/nested/./hidden.txt", "//nested//./hidden.txt"] {
+    let resp = send(&server, TestRequest::get(path)).await;
+    assert_eq!(resp.status, 404, "unnormalized excluded path {path:?} must return 404");
+    assert!(!resp.text().contains("SECRET"));
+  }
+
+  // 2. Excluded base files must NOT be served via precompressed variants either
+  for enc in ["gzip", "br", "br, gzip"] {
+    for path in ["/secret.txt", "/./secret.txt", "//secret.txt"] {
+      let resp = send(&server, TestRequest::get(path).header("accept-encoding", enc)).await;
+      assert_eq!(resp.status, 404, "excluded base path {path:?} with accept-encoding {enc:?} must return 404");
+      assert!(!resp.text().contains("SECRET"));
+    }
+  }
+
+  // 3. Directory index file resolution matching an exclude rule (with and without Accept-Encoding)
+  for path in ["/docs", "/docs/", "/./docs/", "//docs/"] {
+    let resp = send(&server, TestRequest::get(path).header("accept-encoding", "gzip, br")).await;
+    assert_eq!(resp.status, 404, "excluded directory index for {path:?} must return 404");
+    assert!(!resp.text().contains("EXCLUDED_INDEX"));
+  }
+
+  // 4. Extension fallback resolution matching an exclude rule (with and without Accept-Encoding)
+  for path in ["/private", "/./private", "//private"] {
+    let resp = send(&server, TestRequest::get(path).header("accept-encoding", "br, gzip")).await;
+    assert_eq!(resp.status, 404, "excluded extension fallback for {path:?} must return 404");
+    assert!(!resp.text().contains("EXCLUDED_EXT_HTML"));
+  }
+
+  // 5. Precompressed variants (.gz / .br) matching an exclude rule must NOT be served
+  for enc in ["gzip", "br", "br, gzip"] {
+    let resp = send(&server, TestRequest::get("/public.txt").header("accept-encoding", enc)).await;
+    assert_eq!(resp.status, 200, "public.txt should fall back to uncompressed when precompressed variant is excluded");
+    assert!(resp.headers().get("content-encoding").is_none(), "excluded precompressed variant must not be served for {enc}");
+    assert_eq!(resp.text(), "PUBLIC_PLAIN");
+
+    let only = send(&server, TestRequest::get("/onlycomp.txt").header("accept-encoding", enc)).await;
+    assert_eq!(only.status, 404, "precompressed-only excluded file must return 404 for {enc}");
+    assert!(!only.text().contains("ONLYCOMP"));
+  }
+
+  // 6. Symlink resolution to an excluded target must NOT serve the excluded file
+  #[cfg(unix)]
+  {
+    let sym_file = send(&server, TestRequest::get("/alias.txt")).await;
+    assert_eq!(sym_file.status, 404, "symlink to excluded file must return 404");
+    assert!(!sym_file.text().contains("ROOT_SECRET"));
+
+    let sym_dir = send(&server, TestRequest::get("/public_dir_link/")).await;
+    assert_eq!(sym_dir.status, 404, "symlink to excluded directory must return 404");
+    assert!(!sym_dir.text().contains("SECRET_DIR_INDEX"));
+  }
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(all(feature = "forwarded", feature = "rate-limit"))]
+#[tokio::test]
+async fn forwarded_malformed_xff_tokens_stop_traversal_and_prevent_rate_limit_bypass() {
+  use cordis_server::forwarded::TrustProxyConfig;
+  use cordis_server::rate_limit::{self, RateLimitConfig};
+  use std::net::IpAddr;
+
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+
+  // 1. Hops(2): malformed rightmost or intermediate token stops traversal immediately
+  let hops2 = TrustProxyConfig::Hops(2).compile();
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, not-an-ip")), ip("127.0.0.1"));
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, ")), ip("127.0.0.1"));
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, not-an-ip, 10.0.0.2")), ip("10.0.0.2"));
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, , 10.0.0.2")), ip("10.0.0.2"));
+  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("not-an-ip")), ip("127.0.0.1"));
+
+  // 2. Ranges: malformed token stops traversal before untrusted tokens to its left
+  let ranges = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile();
+  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus")), ip("127.0.0.1"));
+  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus, 10.0.0.2")), ip("10.0.0.2"));
+  // Malformed token to the left of the real untrusted client IP does not disrupt resolution
+  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("bogus, 198.51.100.7, 10.0.0.2")), ip("198.51.100.7"));
+
+  // 3. All(true): malformed token stops traversal immediately
+  let all = TrustProxyConfig::All(true).compile();
+  assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus, 10.0.0.2")), ip("10.0.0.2"));
+  assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus")), ip("127.0.0.1"));
+
+  // 4. End-to-end HTTP rate_limit test: attacker cannot spoof different IPs via malformed XFF tokens
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig::default()).await;
+  rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::Hops(2), ..RateLimitConfig::default() }).unwrap();
+  server.get(&ctx, "/limited", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  // Each request injects a different spoofed IP to the left of a malformed token;
+  // all must collapse to the same peer IP (127.0.0.1) and hit the rate limit on the 3rd request.
+  let r1 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.1, bogus")).await;
+  assert_eq!(r1.status, 200);
+  assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
+
+  let r2 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.2, invalid-token")).await;
+  assert_eq!(r2.status, 200);
+  assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
+
+  let r3 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.3, ")).await;
+  assert_eq!(r3.status, 429, "malformed XFF token must not allow spoofing a fresh IP to bypass rate_limit");
+
+  // Same check when a trusted hop sits to the right of the malformed token (collapses to 10.0.0.2)
+  let t1 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.1, bogus, 10.0.0.2")).await;
+  assert_eq!(t1.status, 200);
+  let t2 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.2, bad-ip, 10.0.0.2")).await;
+  assert_eq!(t2.status, 200);
+  let t3 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.3, , 10.0.0.2")).await;
+  assert_eq!(t3.status, 429, "malformed XFF token before trusted hop must not allow spoofing a fresh IP");
+
+  ctx.fiber().dispose().await.unwrap();
+}
