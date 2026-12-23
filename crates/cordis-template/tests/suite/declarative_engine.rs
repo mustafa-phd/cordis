@@ -971,3 +971,126 @@ async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and
   let safe_html = render_all_modes(&compile("<iframe src={bad} srcdoc={doc}></iframe><noscript><a href={bad}>x</a></noscript>"), &p, &ctx).await;
   assert_eq!(safe_html, "<iframe src=\"about:blank\"></iframe><noscript><a href=\"about:blank\">x</a></noscript>");
 }
+
+#[tokio::test]
+async fn direct_numeric_formatting_edge_cases_and_budget_rollback() {
+  let ctx = RenderContext::new();
+  let tpl = compile("{@html n}|<p>{n}</p>|<div a=\"{n}\" b={n} onclick={n}></div>|<a href=\"{n}\"></a>|<img srcset=\"{n}\">");
+  let cases: Vec<(TemplateValue, String)> = vec![
+    (TemplateValue::Int(i64::MIN), i64::MIN.to_string()),
+    (TemplateValue::Int(i64::MAX), i64::MAX.to_string()),
+    (TemplateValue::Int(0), "0".to_owned()),
+    (TemplateValue::Int(-42), "-42".to_owned()),
+    (TemplateValue::Float(f64::NAN), "NaN".to_owned()),
+    (TemplateValue::Float(f64::INFINITY), "inf".to_owned()),
+    (TemplateValue::Float(f64::NEG_INFINITY), "-inf".to_owned()),
+    (TemplateValue::Float(-0.0), (-0.0_f64).to_string()),
+    (TemplateValue::Float(12.345), "12.345".to_owned()),
+    (TemplateValue::Float(f64::MAX), f64::MAX.to_string()),
+    (TemplateValue::Float(f64::MIN_POSITIVE), f64::MIN_POSITIVE.to_string()),
+  ];
+
+  for (val, s) in &cases {
+    let expected = format!("{s}|<p>{s}</p>|<div a=\"{s}\" b=\"{s}\"></div>|<a href=\"{s}\"></a>|<img srcset=\"{s}\">");
+    assert_eq!(render_all_modes(&tpl, &props([("n", val.clone())]), &ctx).await, expected);
+  }
+
+  // Exact VmBudget boundary and rollback checks across numeric modes (including partial-fit rollback).
+  let budget_cases: &[(&str, TemplateValue, String)] = &[
+    ("{@html n}", TemplateValue::Int(i64::MIN), i64::MIN.to_string()),
+    ("{n}", TemplateValue::Int(i64::MIN), i64::MIN.to_string()),
+    ("<d a=\"{n}\">", TemplateValue::Float(f64::NAN), "<d a=\"NaN\">".to_owned()),
+    ("<d a={n}>", TemplateValue::Int(-12345), "<d a=\"-12345\">".to_owned()),
+    ("<a href=\"{n}\">", TemplateValue::Float(42.75), "<a href=\"42.75\">".to_owned()),
+    ("<img srcset=\"{n}\">", TemplateValue::Float(f64::INFINITY), "<img srcset=\"inf\">".to_owned()),
+    ("{n}", TemplateValue::Float(f64::MAX), f64::MAX.to_string()),
+  ];
+  for (src, val, expected) in budget_cases {
+    let t = compile(src);
+    let p = props([("n", val.clone())]);
+    let mut exact = RenderContext::new();
+    exact.limits.max_allocations = expected.len();
+    assert_eq!(render_to_string(&t, &p, &exact).unwrap(), *expected, "exact budget failed for `{src}`");
+    exact.limits.max_allocations = expected.len() - 1;
+    assert!(
+      matches!(render_to_string(&t, &p, &exact), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })),
+      "expected AllocationLimitExceeded for `{src}` at budget {}",
+      expected.len() - 1
+    );
+  }
+
+  // ForbiddenAttr writes 0 bytes and charges 0 even for large numbers.
+  let forb = compile("<div onclick={n}></div>");
+  let mut forb_ctx = RenderContext::new();
+  forb_ctx.limits.max_allocations = "<div></div>".len();
+  assert_eq!(render_to_string(&forb, &props([("n", TemplateValue::Float(f64::MAX))]), &forb_ctx).unwrap(), "<div></div>");
+}
+
+#[tokio::test]
+async fn borrowed_frontmatter_locals_shadowing_chaining_and_budget() {
+  // 1. Local shadowing prop, later local shadowing earlier local, and self-referencing initializer.
+  let shadow_src = "---\nconst x = x + 1;\nconst y = props.label;\nconst y = y + '!';\nconst z = 'first';\nconst z = 'second';\n---\n{x}|{y}|{z}";
+  assert_eq!(render_all_modes(&compile(shadow_src), &props([("x", TemplateValue::Int(10)), ("label", TemplateValue::from("hi"))]), &RenderContext::new()).await, "11|hi!|second");
+
+  // 2. Nested component calls do not clobber outer locals (neither after child returns nor inside slots).
+  let nested_ctx = ctx_with_components([
+    ("Leaf", "---\nconst a = 'leaf-a';\nconst b = props.v;\n---\n[{a}:{b}|<slot />]"),
+    ("Mid", "---\nconst a = 'mid-a';\nconst b = props.v;\n---\n({a}:{b}|<Leaf v={b}>{a}:{b}</Leaf>|{a}:{b}|<slot />)"),
+  ]);
+  let outer_tpl = compile("---\nconst a = 'root-a';\nconst b = props.v;\n---\n{a}:{b}|<Mid v=\"mv\">{a}:{b}</Mid>|{a}:{b}");
+  assert_eq!(render_all_modes(&outer_tpl, &props([("v", TemplateValue::from("rv"))]), &nested_ctx).await, "root-a:rv|(mid-a:mv|[leaf-a:mv|mid-a:mv]|mid-a:mv|root-a:rv)|root-a:rv");
+
+  // 3. Empty frontmatter, exactly 16 bindings (slice path), and 20 bindings (map path) with shadowing.
+  assert_eq!(render_all_modes(&compile("---\n---\n{v}"), &props([("v", TemplateValue::Int(7))]), &RenderContext::new()).await, "7");
+
+  let mut fm16 = String::from("---\n");
+  for i in 0..14 {
+    fm16.push_str(&format!("const k{i} = {i};\n"));
+  }
+  fm16.push_str("const k0 = props.override;\nconst k13 = k0;\n---\n{k0}|{k7}|{k13}");
+  assert_eq!(render_all_modes(&compile(&fm16), &props([("override", TemplateValue::from("ok16"))]), &RenderContext::new()).await, "ok16|7|ok16");
+
+  let mut fm20 = String::from("---\n");
+  for i in 0..18 {
+    fm20.push_str(&format!("const m{i} = {i};\n"));
+  }
+  fm20.push_str("const m0 = props.override;\nconst m17 = m0 + '-end';\n---\n{m0}|{m9}|{m17}");
+  assert_eq!(render_all_modes(&compile(&fm20), &props([("override", TemplateValue::from("ok20"))]), &RenderContext::new()).await, "ok20|9|ok20-end");
+
+  // 4. Chained borrowed locals from props, nested prop fields/indices, prop_schema defaults, literals, and earlier borrowed locals do not clone.
+  let mut schema = PropSchema::new();
+  schema.insert("def".to_owned(), Some(TemplateValue::from("default-val")));
+  let mut chained_src = String::from("---\nconst a0 = props.big;\n");
+  for i in 1..10 {
+    chained_src.push_str(&format!("const a{i} = a{};\n", i - 1));
+  }
+  chained_src.push_str("const u = props.user.name;\nconst first = props.items[0];\nconst d = props.def;\nconst lit = 'lit';\nconst pick = a9 || lit;\n---\n{pick}");
+  let chained_tpl = TemplateCompiler::new().compile_with_props(&chained_src, schema).unwrap();
+  let big = "x".repeat(512);
+  let mut user = HashMap::new();
+  user.insert("name".to_owned(), TemplateValue::from("Ada"));
+  let chained_props = props([("big", TemplateValue::String(big.clone())), ("user", TemplateValue::Map(user)), ("items", TemplateValue::List(vec![TemplateValue::from("zero")]))]);
+  let mut borrow_ctx = RenderContext::new();
+  borrow_ctx.limits.max_allocations = 512;
+  assert_eq!(render_to_string(&chained_tpl, &chained_props, &borrow_ctx).unwrap(), big);
+  borrow_ctx.limits.max_allocations = 511;
+  assert!(matches!(render_to_string(&chained_tpl, &chained_props, &borrow_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 511 }, .. })));
+
+  // Verify the borrowed prop_schema default, nested field, index, and literal values as well.
+  let mut schema2 = PropSchema::new();
+  schema2.insert("def".to_owned(), Some(TemplateValue::from("default-val")));
+  let vals_tpl = TemplateCompiler::new()
+    .compile_with_props("---\nconst u = props.user.name;\nconst first = props.items[0];\nconst d = props.def;\nconst lit = 'lit';\nconst d2 = d;\n---\n{u}|{first}|{d2}|{lit}", schema2)
+    .unwrap();
+  assert_eq!(render_all_modes(&vals_tpl, &chained_props, &RenderContext::new()).await, "Ada|zero|default-val|lit");
+
+  // 5. Computed expressions and bindings referencing owned locals preserve exact VmBudget accounting.
+  let owned_tpl = compile("---\nconst computed = props.big + '!';\nconst copy = computed;\n---\n{copy}");
+  let mut owned_ctx = RenderContext::new();
+  let expected_len = big.len() + 1; // 513
+  // Charges: computed (513) + copy clone of owned local (513) + output write (513) = 1539.
+  owned_ctx.limits.max_allocations = expected_len * 3;
+  assert_eq!(render_to_string(&owned_tpl, &chained_props, &owned_ctx).unwrap(), format!("{big}!"));
+  owned_ctx.limits.max_allocations = expected_len * 3 - 1;
+  assert!(matches!(render_to_string(&owned_tpl, &chained_props, &owned_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+}
