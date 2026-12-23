@@ -243,6 +243,93 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
 
 #[cfg(feature = "acl")]
 #[tokio::test]
+async fn acl_normalizes_ipv4_mapped_ipv6_hosts() {
+  use cordis_server::acl::{self, AclConfig, AllowedHosts};
+
+  let mapped_loopback_forms = [
+    "[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "::ffff:127.0.0.1", "[::ffff:7f00:1]", "[::ffff:7f00:1]:8080", "::ffff:7f00:1", "[::FFFF:7F00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]",
+    "[0:0:0:0:0:ffff:127.0.0.1]:8080", "0:0:0:0:0:ffff:7f00:1",
+  ];
+
+  // IPv4 deny_hosts blocks all IPv4-mapped IPv6 representations while preserving pure IPv6 and other IPv4 hosts
+  let deny_v4 = AclConfig { allowed_hosts: None, deny_hosts: vec!["127.0.0.1".into()] };
+  for host in mapped_loopback_forms {
+    assert!(!deny_v4.allows_host(host), "IPv4 deny_hosts must block mapped IPv6 host {host:?}");
+  }
+  assert!(deny_v4.allows_host("[::ffff:10.0.0.1]:8080"));
+  assert!(deny_v4.allows_host("[::1]:8080"));
+  assert!(deny_v4.allows_host("::1"));
+  assert!(deny_v4.allows_host("[2001:db8::1]:443"));
+  assert!(deny_v4.allows_host("2001:db8::1"));
+  for malformed in ["[::ffff:127.0.0.1", "[::ffff:127.0.0.1]:bad", "[::ffff:127.0.0.1]evil"] {
+    assert!(!deny_v4.allows_host(malformed), "malformed mapped IPv6 literal {malformed:?} must be denied");
+  }
+
+  // IPv4 allowed_hosts accepts all IPv4-mapped IPv6 representations of the allowed IPv4 address
+  let allow_v4 = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["127.0.0.1:8080".into()])), deny_hosts: vec![] };
+  for host in mapped_loopback_forms {
+    assert!(allow_v4.allows_host(host), "IPv4 allowed_hosts must allow mapped IPv6 host {host:?}");
+  }
+  assert!(!allow_v4.allows_host("[::ffff:10.0.0.1]"));
+  assert!(!allow_v4.allows_host("[::1]:8080"));
+  assert!(!allow_v4.allows_host("[2001:db8::1]:443"));
+
+  // Symmetric: mapped-IPv6 rules in deny_hosts and allowed_hosts match IPv4 requests
+  let deny_mapped = AclConfig { allowed_hosts: None, deny_hosts: vec!["[::ffff:127.0.0.1]:8080".into()] };
+  assert!(!deny_mapped.allows_host("127.0.0.1"));
+  assert!(!deny_mapped.allows_host("127.0.0.1:8080"));
+  assert!(!deny_mapped.allows_host("[::ffff:7f00:1]:443"));
+  assert!(deny_mapped.allows_host("10.0.0.1"));
+  assert!(deny_mapped.allows_host("[::1]"));
+
+  let allow_mapped = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["::ffff:7f00:1".into()])), deny_hosts: vec![] };
+  assert!(allow_mapped.allows_host("127.0.0.1"));
+  assert!(allow_mapped.allows_host("127.0.0.1:3000"));
+  assert!(allow_mapped.allows_host("[::ffff:127.0.0.1]:8080"));
+  assert!(!allow_mapped.allows_host("10.0.0.1"));
+  assert!(!allow_mapped.allows_host("::1"));
+
+  // Live HTTP integration through acl::register: IPv4 deny_hosts rejects mapped IPv6 Host headers
+  let ctx_deny = Context::new();
+  let srv_deny = start_server(&ctx_deny, ServerConfig::default()).await;
+  acl::register(&ctx_deny, deny_v4).unwrap();
+  srv_deny.get(&ctx_deny, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
+    let resp = send(&srv_deny, TestRequest::get("/check").header("host", host)).await;
+    assert_eq!(resp.status, 404, "live HTTP request with Host {host:?} must be denied by IPv4 deny_hosts");
+  }
+  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 200);
+  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
+  ctx_deny.fiber().dispose().await.unwrap();
+
+  // Live HTTP integration through acl::register: IPv4 allowed_hosts accepts mapped IPv6 Host headers
+  let ctx_allow = Context::new();
+  let srv_allow = start_server(&ctx_allow, ServerConfig::default()).await;
+  acl::register(&ctx_allow, allow_v4).unwrap();
+  srv_allow.get(&ctx_allow, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
+    let resp = send(&srv_allow, TestRequest::get("/check").header("host", host)).await;
+    assert_eq!(resp.status, 200, "live HTTP request with Host {host:?} must be allowed by IPv4 allowed_hosts");
+  }
+  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::ffff:10.0.0.1]:8080")).await.status, 404);
+  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 404);
+  ctx_allow.fiber().dispose().await.unwrap();
+
+  // Live HTTP integration through acl::register: mapped IPv6 deny_hosts rejects IPv4 Host headers
+  let ctx_sym = Context::new();
+  let srv_sym = start_server(&ctx_sym, ServerConfig::default()).await;
+  acl::register(&ctx_sym, deny_mapped).unwrap();
+  srv_sym.get(&ctx_sym, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+
+  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "127.0.0.1:8080")).await.status, 404);
+  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
+  ctx_sym.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "acl")]
+#[tokio::test]
 async fn acl_blocks_disallowed_hosts_on_fallbacks_and_health_routes_and_route_check_applies_to_fallbacks() {
   use cordis_server::acl::{self, AclConfig, AllowedHosts};
   use cordis_server::{RoutePatternDescriptor, ServerRouteCheckEvent};

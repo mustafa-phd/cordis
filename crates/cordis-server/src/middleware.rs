@@ -2,9 +2,7 @@
 
 #[cfg(any(feature = "acl", feature = "forwarded"))]
 mod net_match {
-  #[cfg(feature = "forwarded")]
-  use std::net::IpAddr;
-  use std::net::Ipv6Addr;
+  use std::net::{IpAddr, Ipv6Addr};
 
   pub(super) fn parse_bracketed_v6(s: &str) -> Option<Ipv6Addr> {
     let rest = s.strip_prefix('[')?;
@@ -27,7 +25,6 @@ mod net_match {
     }
   }
 
-  #[cfg(feature = "forwarded")]
   pub(super) fn normalize_ip(ip: IpAddr) -> IpAddr {
     match ip {
       IpAddr::V6(v6) => v6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
@@ -100,7 +97,7 @@ mod net_match {
 
 #[cfg(feature = "acl")]
 pub mod acl {
-  use super::net_match::{parse_bracketed_v6, strip_port_v4_or_host};
+  use super::net_match::{normalize_ip, parse_bracketed_v6, strip_port_v4_or_host};
   use serde::{Deserialize, Serialize};
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(rename_all = "snake_case")]
@@ -120,10 +117,10 @@ pub mod acl {
       return None;
     }
     if s.starts_with('[') {
-      return parse_bracketed_v6(&s).map(|ip| ip.to_string());
+      return parse_bracketed_v6(&s).map(|ip| normalize_ip(std::net::IpAddr::V6(ip)).to_string());
     }
     if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
-      return Some(ip.to_string());
+      return Some(normalize_ip(std::net::IpAddr::V6(ip)).to_string());
     }
     let host = strip_port_v4_or_host(&s)?.trim_end_matches('.');
     (!host.is_empty()).then(|| host.to_owned())
