@@ -3,7 +3,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use cordis_core::{Component, Context, EffectOutput, Service};
+use cordis_core::{Component, Context, EffectOutput, RealmId, Service};
 
 #[derive(Debug)]
 struct BenchService {
@@ -18,13 +18,23 @@ impl Service for BenchService {
 fn main() {
   let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
-  let (root, leaf) = rt.block_on(async {
+  let (root, iso64, leaf, iso_leaf) = rt.block_on(async {
     let root = Context::new();
     for i in 0..63u32 {
       let _ = root.provide_named(format!("filler-{i}"), Arc::new(i));
     }
     let _d = root.provide(Arc::new(BenchService { version: 7 })).unwrap();
 
+    // Depth-64 isolated context with 64 distinct isolated service names.
+    let mut iso64 = root.clone();
+    for i in 0..63u32 {
+      iso64 = iso64.isolate_named(format!("iso-filler-{i}"), Some(RealmId::new()));
+    }
+    iso64 = iso64.isolate::<BenchService>(Some(RealmId::new()));
+    let _d_iso64 = iso64.provide(Arc::new(BenchService { version: 64 })).unwrap();
+    assert_eq!(iso64.service::<BenchService>().unwrap().version, 64);
+
+    // Depth-32 non-root cached child fiber (default realm).
     let mut leaf = root.clone();
     for depth in 0..32 {
       let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("BenchDepth{depth}"));
@@ -36,10 +46,28 @@ fn main() {
       leaf = f.ctx();
     }
     assert_eq!(leaf.service::<BenchService>().unwrap().version, 7);
-    (root, leaf)
+
+    // Depth-32 isolated non-root cached child fiber.
+    let iso_realm = RealmId::new();
+    let iso_root = root.isolate::<BenchService>(Some(iso_realm));
+    let _d_iso_leaf = iso_root.provide(Arc::new(BenchService { version: 99 })).unwrap();
+    let mut iso_leaf = iso_root.clone();
+    for depth in 0..32 {
+      let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("IsoBenchDepth{depth}"));
+      if depth == 31 {
+        comp = comp.with_inject([BenchService::NAME]);
+      }
+      let f = iso_leaf.use_component(comp).unwrap();
+      f.await_active().await.unwrap();
+      iso_leaf = f.ctx();
+    }
+    assert_eq!(iso_leaf.service::<BenchService>().unwrap().version, 99);
+
+    (root, iso64, leaf, iso_leaf)
   });
 
   const ST_ITERS: u64 = 2_000_000;
+  const ISO64_100K: u64 = 100_000;
   const MT_THREADS: usize = 8;
   const MT_ITERS_PER_THREAD: u64 = 1_000_000;
 
@@ -51,6 +79,21 @@ fn main() {
   let st_root = t0.elapsed();
   let st_root_ns = st_root.as_nanos() as f64 / ST_ITERS as f64;
 
+  let t_iso64_100k = Instant::now();
+  for _ in 0..ISO64_100K {
+    let svc = iso64.service::<BenchService>().unwrap();
+    black_box(svc.version);
+  }
+  let st_iso64_100k_ms = t_iso64_100k.elapsed().as_secs_f64() * 1e3;
+
+  let t_iso64 = Instant::now();
+  for _ in 0..ST_ITERS {
+    let svc = iso64.service::<BenchService>().unwrap();
+    black_box(svc.version);
+  }
+  let st_iso64 = t_iso64.elapsed();
+  let st_iso64_ns = st_iso64.as_nanos() as f64 / ST_ITERS as f64;
+
   let t1 = Instant::now();
   for _ in 0..ST_ITERS {
     let svc = leaf.service::<BenchService>().unwrap();
@@ -58,6 +101,14 @@ fn main() {
   }
   let st_child = t1.elapsed();
   let st_child_ns = st_child.as_nanos() as f64 / ST_ITERS as f64;
+
+  let t_iso_child = Instant::now();
+  for _ in 0..ST_ITERS {
+    let svc = iso_leaf.service::<BenchService>().unwrap();
+    black_box(svc.version);
+  }
+  let st_iso_child = t_iso_child.elapsed();
+  let st_iso_child_ns = st_iso_child.as_nanos() as f64 / ST_ITERS as f64;
 
   let bar = Arc::new(Barrier::new(MT_THREADS));
   let t2 = Instant::now();
@@ -103,8 +154,10 @@ fn main() {
   let mt_child_ns = (mt_child.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
 
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root:  {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T child: {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:  {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child: {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)",
+    "wait-free lookup benchmark:\n  1T root:              {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 isolated: {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T non-root cached:   {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso non-root:      {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:              {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child:             {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)",
     1e3 / st_root_ns,
+    1e3 / st_iso64_ns,
     1e3 / st_child_ns,
+    1e3 / st_iso_child_ns,
   );
 }
