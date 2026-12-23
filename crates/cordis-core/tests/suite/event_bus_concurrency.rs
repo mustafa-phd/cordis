@@ -60,7 +60,7 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
     handles.push(thread::spawn(move || {
       bar.wait();
       let mut iters = 0u64;
-      while !stop_c.load(Ordering::Relaxed) {
+      loop {
         ctx.emit::<ConcurrentSyncEvent>(&iters).unwrap();
         let bailed = ctx.events().bail::<ConcurrentBailEvent, _>(&iters).unwrap();
         assert!(bailed.is_some(), "baseline bail listener must always respond");
@@ -72,6 +72,9 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
           assert!(ctx.has_hooks_of::<ConcurrentBailEvent>());
         }
         iters += 1;
+        if stop_c.load(Ordering::Acquire) {
+          break;
+        }
       }
       assert!(iters > 0);
     }));
@@ -129,7 +132,7 @@ fn multithreaded_emit_bail_cascade_once_and_listener_count_under_disposable_chur
   let writer1 = handles.pop().unwrap();
   writer1.join().unwrap();
   writer2.join().unwrap();
-  stop.store(true, Ordering::Relaxed);
+  stop.store(true, Ordering::Release);
   for reader in handles {
     reader.join().unwrap();
   }
@@ -197,13 +200,16 @@ fn multithreaded_emit_raw_and_codec_registration_under_disposable_churn() {
     let bar = Arc::clone(&barrier);
     handles.push(thread::spawn(move || {
       bar.wait();
-      while !stop_c.load(Ordering::Relaxed) {
+      loop {
         if tid == 0 {
           ctx.events().emit_raw(RawPingEvent::NAME, Arc::clone(&payload_c)).unwrap();
         } else {
           ctx.emit::<RawPingEvent>(&42u64).unwrap();
         }
         assert!(ctx.events().listener_count(RawPingEvent::NAME) >= 2);
+        if stop_c.load(Ordering::Acquire) {
+          break;
+        }
       }
     }));
   }
@@ -229,7 +235,7 @@ fn multithreaded_emit_raw_and_codec_registration_under_disposable_churn() {
   barrier.wait();
   let writer = handles.pop().unwrap();
   writer.join().unwrap();
-  stop.store(true, Ordering::Relaxed);
+  stop.store(true, Ordering::Release);
   for reader in handles {
     reader.join().unwrap();
   }
