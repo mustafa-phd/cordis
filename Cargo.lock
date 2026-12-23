@@ -521,6 +521,7 @@ dependencies = [
  "cordis-ssr",
  "flate2",
  "futures-util",
+ "httpdate",
  "memchr",
  "ntex",
  "postcard",

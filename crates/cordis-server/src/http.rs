@@ -65,32 +65,12 @@ pub fn decode_percent_lenient(s: &str) -> String {
 }
 
 pub fn format_http_date(s: u64) -> Option<String> {
-    const WD: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-    const MO: [&str; 12] = [
-        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
-    ];
-    let (days, rem) = (i64::try_from(s / 86_400).ok()?, (s % 86_400) as u32);
-    let z = days.checked_add(719_468)?;
-    let era = z.div_euclid(146_097);
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (
-        (doy - (153 * mp + 2) / 5 + 1) as u8,
-        if mp < 10 { mp + 3 } else { mp - 9 } as usize,
-    );
-    let y = (yoe as i64) + era * 400 + i64::from(m <= 2);
-    let (wd, mo, h, mi, sec) = (
-        WD[(days + 4).rem_euclid(7) as usize],
-        MO[m - 1],
-        rem / 3600,
-        (rem % 3600) / 60,
-        rem % 60,
-    );
-    (0..=9999)
-        .contains(&y)
-        .then(|| format!("{wd}, {d:02} {mo} {y:04} {h:02}:{mi:02}:{sec:02} GMT"))
+    const MAX_HTTP_DATE_SECS: u64 = 253_402_300_799; // 9999-12-31T23:59:59Z
+    if s > MAX_HTTP_DATE_SECS {
+        return None;
+    }
+    let time = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs(s))?;
+    Some(httpdate::fmt_http_date(time))
 }
 
 pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool {
@@ -101,10 +81,15 @@ pub fn is_fresh(h: &Headers, etag: Option<&str>, mtime_ms: Option<i64>) -> bool 
         let t = inm.trim();
         return t == "*" || etag.is_some_and(|e| t.split(',').any(|x| strip(x) == strip(e)));
     }
-    let cur = mtime_ms
-        .filter(|&m| m >= 0)
-        .and_then(|m| format_http_date((m / 1000) as u64));
-    matches!((h.get("if-modified-since"), cur), (Some(i), Some(c)) if i.trim() == c)
+    let Some(ims) = h.get("if-modified-since") else {
+        return false;
+    };
+    let Some(res_time) = mtime_ms.filter(|&m| m >= 0).and_then(|m| {
+        std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_secs((m / 1000) as u64))
+    }) else {
+        return false;
+    };
+    httpdate::parse_http_date(ims.trim()).is_ok_and(|ims_time| res_time <= ims_time)
 }
 
 pub fn to_json_vec<T: Serialize>(v: &T) -> Result<Vec<u8>, String> {
@@ -422,6 +407,12 @@ impl Request {
         }
         Ok(out)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) async fn buffer_body(&self) -> Res<Bytes> {
+        let bytes = Bytes::from(self.bytes().await?);
+        *lock(&self.inner.body) = IncomingBody::Buffered(bytes.clone());
+        Ok(bytes)
+    }
     pub async fn text(&self) -> Res<String> {
         String::from_utf8(self.bytes().await?)
             .map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
@@ -462,7 +453,16 @@ impl Request {
             })
             .flatten()
             .ok_or_else(|| herr(415, "Unsupported Media Type"))?;
-        parse_form_data(&self.bytes().await?, b, &limits)
+        let mut s = self.stream().await?;
+        let mut buf = Vec::new();
+        while let Some(c) = s.next().await {
+            let chunk = c?;
+            if buf.len().saturating_add(chunk.len()) > limits.max_total_size {
+                return Err(herr(413, "Payload Too Large"));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        parse_form_data(&buf, b, &limits)
     }
 }
 
@@ -619,18 +619,95 @@ pub struct FormData {
     pub files: Vec<(String, UploadedFile)>,
 }
 
+fn parse_disposition_params(header_value: &str) -> (Option<String>, Option<String>) {
+    let Some((_, rest)) = header_value.split_once(';') else {
+        return (None, None);
+    };
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    let (mut name, mut fname) = (None, None);
+    while i < bytes.len() {
+        while i < bytes.len() && (bytes[i].is_ascii_whitespace() || bytes[i] == b';') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let k_start = i;
+        while i < bytes.len() && bytes[i] != b'=' && bytes[i] != b';' {
+            i += 1;
+        }
+        let key = rest[k_start..i].trim();
+        if i >= bytes.len() || bytes[i] == b';' {
+            i += 1;
+            continue;
+        }
+        i += 1; // skip '='
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        let val = if i < bytes.len() && bytes[i] == b'"' {
+            i += 1;
+            let mut out = String::new();
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    if let Some(ch) = rest[i + 1..].chars().next() {
+                        out.push(ch);
+                        i += 1 + ch.len_utf8();
+                    } else {
+                        break;
+                    }
+                } else if bytes[i] == b'"' {
+                    i += 1;
+                    break;
+                } else if let Some(ch) = rest[i..].chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            out
+        } else {
+            let v_start = i;
+            while i < bytes.len() && bytes[i] != b';' {
+                i += 1;
+            }
+            rest[v_start..i].trim().to_owned()
+        };
+        if key.eq_ignore_ascii_case("name") {
+            name = Some(val);
+        } else if key.eq_ignore_ascii_case("filename") {
+            fname = Some(val);
+        }
+    }
+    (name, fname)
+}
+
 pub fn parse_form_data(body: &[u8], boundary: &str, lim: &MultipartLimits) -> Res<FormData> {
     if body.len() > lim.max_total_size {
         return Err(herr(413, "Payload Too Large"));
     }
     let delim = format!("--{boundary}");
-    let pos: Vec<_> = memchr::memmem::find_iter(body, delim.as_bytes()).collect();
+    let db = delim.as_bytes();
+    let pos: Vec<_> = memchr::memmem::find_iter(body, db)
+        .filter(|&i| {
+            let before_ok = i == 0 || body[i - 1] == b'\n';
+            let after = &body[i + db.len()..];
+            let after_ok =
+                after.starts_with(b"\r\n") || after.starts_with(b"\n") || after.starts_with(b"--");
+            before_ok && after_ok
+        })
+        .collect();
     if pos.len() < 2 {
         return Err(herr(400, "malformed multipart body"));
     }
     let (mut form, mut count) = (FormData::default(), 0usize);
     for w in pos.windows(2) {
-        let p = &body[w[0] + delim.len()..w[1]];
+        let p = &body[w[0] + db.len()..w[1]];
         if p.starts_with(b"--") {
             break;
         }
@@ -658,13 +735,12 @@ pub fn parse_form_data(body: &[u8], boundary: &str, lim: &MultipartLimits) -> Re
             .filter_map(|l| l.split_once(':'))
         {
             if k.trim().eq_ignore_ascii_case("content-disposition") {
-                for (pk, pv) in v.split(';').filter_map(|s| s.trim().split_once('=')) {
-                    let val = pv.trim().trim_matches('"').to_owned();
-                    match pk.trim().to_ascii_lowercase().as_str() {
-                        "name" => name = Some(val),
-                        "filename" => fname = Some(val),
-                        _ => {}
-                    }
+                let (n, f) = parse_disposition_params(v);
+                if n.is_some() {
+                    name = n;
+                }
+                if f.is_some() {
+                    fname = f;
                 }
             } else if k.trim().eq_ignore_ascii_case("content-type") {
                 ct = Some(v.trim().to_owned());
@@ -963,7 +1039,7 @@ pub mod compression {
     use flate2::write::{GzEncoder, ZlibEncoder};
     use futures_util::{StreamExt, stream};
     use std::io::Write;
-    use tokio::{runtime::Handle, sync::mpsc};
+    use tokio::runtime::Handle;
 
     enum Enc {
         Gzip(GzEncoder<Vec<u8>>),
@@ -1097,54 +1173,51 @@ pub mod compression {
         }
     }
 
-    pub fn compress_stream(enc: CompressionEncoding, mut inp: BoxByteStream) -> BoxByteStream {
-        let mut e = Enc::new(enc);
-        if let Ok(h) = Handle::try_current() {
-            let (tx, mut rx) = mpsc::channel(8);
-            let rt = h.clone();
-            h.spawn_blocking(move || {
-                let send = |r: std::io::Result<Vec<u8>>| match r {
-                    Ok(v) if v.is_empty() => true,
-                    Ok(v) => tx.blocking_send(Ok(Bytes::from(v))).is_ok(),
-                    Err(e) => {
-                        let _ = tx.blocking_send(Err(ServerError::internal(e.to_string())));
-                        false
-                    }
-                };
-                while !tx.is_closed()
-                    && let Some(msg) = rt.block_on(inp.next())
-                {
-                    match msg {
-                        Ok(b) if b.is_empty() => {}
-                        Ok(b) if !send(e.push(&b)) => return,
-                        Ok(_) => {}
-                        Err(err) => {
-                            let _ = tx.blocking_send(Err(err));
-                            return;
-                        }
-                    }
-                }
-                if !tx.is_closed() {
-                    let _ = send(e.finish());
-                }
-            });
-            return Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx)));
-        }
-        Box::pin(stream::unfold(Some((inp, e)), |mut st| async move {
-            let (inp, e) = st.as_mut()?;
+    pub fn compress_stream(enc: CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
+        let e = Enc::new(enc);
+        Box::pin(stream::unfold(Some((inp, e)), |st| async move {
+            let (mut inp, mut e) = st?;
             loop {
                 match inp.next().await {
                     Some(Ok(c)) if c.is_empty() => continue,
-                    Some(Ok(c)) => match e.push(&c) {
-                        Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), st)),
-                        Ok(_) => continue,
-                        Err(err) => {
-                            return Some((Err(ServerError::internal(err.to_string())), None));
+                    Some(Ok(c)) => {
+                        let res = if c.len() >= BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD
+                            && let Ok(handle) = Handle::try_current()
+                        {
+                            match handle
+                                .spawn_blocking(move || {
+                                    let r = e.push(&c);
+                                    (e, r)
+                                })
+                                .await
+                            {
+                                Ok((enc_back, r)) => {
+                                    e = enc_back;
+                                    r
+                                }
+                                Err(err) => {
+                                    return Some((
+                                        Err(ServerError::internal(err.to_string())),
+                                        None,
+                                    ));
+                                }
+                            }
+                        } else {
+                            e.push(&c)
+                        };
+                        match res {
+                            Ok(v) if !v.is_empty() => {
+                                return Some((Ok(Bytes::from(v)), Some((inp, e))));
+                            }
+                            Ok(_) => continue,
+                            Err(err) => {
+                                return Some((Err(ServerError::internal(err.to_string())), None));
+                            }
                         }
-                    },
+                    }
                     Some(Err(err)) => return Some((Err(err), None)),
                     None => {
-                        return match st.take()?.1.finish() {
+                        return match e.finish() {
                             Ok(v) if !v.is_empty() => Some((Ok(Bytes::from(v)), None)),
                             Ok(_) => None,
                             Err(err) => Some((Err(ServerError::internal(err.to_string())), None)),

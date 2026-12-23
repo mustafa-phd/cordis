@@ -41,23 +41,68 @@ pub mod acl {
         let host = host.trim_end_matches('.');
         (!host.is_empty()).then(|| host.to_owned())
     }
-    impl AclConfig {
+    #[derive(Debug, Clone, Default)]
+    struct CompiledHostSet {
+        any: bool,
+        exact: std::collections::HashSet<String>,
+        suffixes: Vec<String>,
+    }
+    impl CompiledHostSet {
+        fn from_patterns(patterns: &[String]) -> Self {
+            let mut out = Self::default();
+            for pat in patterns {
+                let Some(p) = norm(pat) else { continue };
+                if p == "*" {
+                    out.any = true;
+                } else if let Some(s) = p.strip_prefix("*.") {
+                    if !s.is_empty() {
+                        out.suffixes.push(s.to_owned());
+                    }
+                } else {
+                    out.exact.insert(p);
+                }
+            }
+            out
+        }
+        fn matches(&self, normalized_host: &str) -> bool {
+            self.any
+                || self.exact.contains(normalized_host)
+                || self.suffixes.iter().any(|s| {
+                    normalized_host.len() > s.len()
+                        && normalized_host.ends_with(s.as_str())
+                        && normalized_host.as_bytes()[normalized_host.len() - s.len() - 1] == b'.'
+                })
+        }
+    }
+    #[derive(Debug, Clone)]
+    pub struct AclMatcher {
+        allow_all: bool,
+        allow: CompiledHostSet,
+        deny: CompiledHostSet,
+    }
+    impl AclMatcher {
+        pub fn new(cfg: &AclConfig) -> Self {
+            let (allow_all, allow) = match &cfg.allowed_hosts {
+                None | Some(AllowedHosts::Any) => (true, CompiledHostSet::default()),
+                Some(AllowedHosts::List(l)) => (false, CompiledHostSet::from_patterns(l)),
+            };
+            Self {
+                allow_all,
+                allow,
+                deny: CompiledHostSet::from_patterns(&cfg.deny_hosts),
+            }
+        }
         pub fn allows_host(&self, raw: &str) -> bool {
             let Some(h) = norm(raw) else { return false };
-            let hit = |pat: &str| {
-                let Some(p) = norm(pat) else { return false };
-                let wc = p.strip_prefix("*.").is_some_and(|s| {
-                    h.len() > s.len()
-                        && h.ends_with(s)
-                        && h.as_bytes()[h.len() - s.len() - 1] == b'.'
-                });
-                p == "*" || p == h || wc
-            };
-            let ok = match &self.allowed_hosts {
-                None | Some(AllowedHosts::Any) => true,
-                Some(AllowedHosts::List(l)) => l.iter().any(|p| hit(p)),
-            };
-            ok && !self.deny_hosts.iter().any(|p| hit(p))
+            (self.allow_all || self.allow.matches(&h)) && !self.deny.matches(&h)
+        }
+    }
+    impl AclConfig {
+        pub fn compile(&self) -> AclMatcher {
+            AclMatcher::new(self)
+        }
+        pub fn allows_host(&self, raw: &str) -> bool {
+            self.compile().allows_host(raw)
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -65,10 +110,13 @@ pub mod acl {
         ctx: &cordis_core::Context,
         cfg: AclConfig,
     ) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
-        let cfg = std::sync::Arc::new(cfg);
+        let matcher = std::sync::Arc::new(cfg.compile());
         ctx.events().on::<crate::ServerRouteCheckEvent, _>(
             move |p| {
-                Ok((!cfg.allows_host(&p.req.header("host").unwrap_or_default())).then_some(true))
+                Ok(
+                    (!matcher.allows_host(&p.req.header("host").unwrap_or_default()))
+                        .then_some(true),
+                )
             },
             Default::default(),
         )
@@ -246,38 +294,80 @@ pub mod forwarded {
         Hops(usize),
         Ranges(Vec<String>),
     }
-    impl TrustProxyConfig {
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum CompiledTrustProxy {
+        None,
+        All,
+        Hops(usize),
+        Ranges(Vec<IpRange>),
+    }
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct TrustProxyMatcher(CompiledTrustProxy);
+    impl TrustProxyMatcher {
+        pub fn new(cfg: &TrustProxyConfig) -> Self {
+            let inner = match cfg {
+                TrustProxyConfig::None | TrustProxyConfig::All(false) => CompiledTrustProxy::None,
+                TrustProxyConfig::All(true) => CompiledTrustProxy::All,
+                TrustProxyConfig::Hops(n) => CompiledTrustProxy::Hops(*n),
+                TrustProxyConfig::Ranges(list) => {
+                    let mut ranges = Vec::with_capacity(list.len());
+                    for e in list {
+                        let t = e.trim();
+                        if t.eq_ignore_ascii_case("loopback") {
+                            ranges.extend([
+                                IpRange(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)), 8),
+                                IpRange(IpAddr::V6(Ipv6Addr::LOCALHOST), 128),
+                            ]);
+                        } else if t.eq_ignore_ascii_case("linklocal") {
+                            ranges.extend([
+                                IpRange(IpAddr::V4(Ipv4Addr::new(169, 254, 0, 0)), 16),
+                                IpRange(IpAddr::V6(Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 0)), 10),
+                            ]);
+                        } else if t.eq_ignore_ascii_case("uniquelocal") {
+                            ranges.extend([
+                                IpRange(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 0)), 8),
+                                IpRange(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)), 12),
+                                IpRange(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 0)), 16),
+                                IpRange(IpAddr::V6(Ipv6Addr::new(0xfc00, 0, 0, 0, 0, 0, 0, 0)), 7),
+                            ]);
+                        } else if let Some(r) = IpRange::parse(t) {
+                            ranges.push(r);
+                        }
+                    }
+                    CompiledTrustProxy::Ranges(ranges)
+                }
+            };
+            Self(inner)
+        }
+        fn is_trusted(&self, ip: IpAddr, hop: usize) -> bool {
+            match &self.0 {
+                CompiledTrustProxy::None => false,
+                CompiledTrustProxy::All => true,
+                CompiledTrustProxy::Hops(n) => hop < *n,
+                CompiledTrustProxy::Ranges(ranges) => ranges.iter().any(|r| r.contains(ip)),
+            }
+        }
         pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
             let mut client = normalize_ip(peer_ip);
-            let trusted = |ip: IpAddr, hop: usize| match self {
-                Self::None | Self::All(false) => false,
-                Self::All(true) => true,
-                Self::Hops(n) => hop < *n,
-                Self::Ranges(list) => list.iter().any(|e| {
-                    let cs: &[&str] = match e.trim().to_ascii_lowercase().as_str() {
-                        "loopback" => &["127.0.0.0/8", "::1/128"],
-                        "linklocal" => &["169.254.0.0/16", "fe80::/10"],
-                        "uniquelocal" => {
-                            &["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7"]
-                        }
-                        other => return IpRange::parse(other).is_some_and(|r| r.contains(ip)),
-                    };
-                    cs.iter()
-                        .filter_map(|c| IpRange::parse(c))
-                        .any(|r| r.contains(ip))
-                }),
-            };
-            if trusted(client, 0)
+            if self.is_trusted(client, 0)
                 && let Some(xff) = xff
             {
                 for (i, ip) in xff.split(',').filter_map(parse_ip).rev().enumerate() {
                     client = ip;
-                    if !trusted(ip, i + 1) {
+                    if !self.is_trusted(ip, i + 1) {
                         break;
                     }
                 }
             }
             client
+        }
+    }
+    impl TrustProxyConfig {
+        pub fn compile(&self) -> TrustProxyMatcher {
+            TrustProxyMatcher::new(self)
+        }
+        pub fn resolve_client_ip(&self, peer_ip: IpAddr, xff: Option<&str>) -> IpAddr {
+            self.compile().resolve_client_ip(peer_ip, xff)
         }
     }
 }
@@ -399,13 +489,14 @@ pub mod rate_limit {
         ctx: &cordis_core::Context,
         cfg: RateLimitConfig,
     ) -> Result<cordis_core::Disposable, crate::ServerError> {
-        let st = std::sync::Arc::new((RateLimitStore::new(&cfg), cfg));
+        let trust_proxy = cfg.trust_proxy.compile();
+        let st = std::sync::Arc::new((RateLimitStore::new(&cfg), trust_proxy, cfg));
         ctx.events()
             .on_cascade_async::<crate::ServerRequestEvent, _>(
                 move |p, next| {
                     let st = std::sync::Arc::clone(&st);
                     Box::pin(async move {
-                        if st.1.max == 0 {
+                        if st.2.max == 0 {
                             return next().await;
                         }
                         let xff = p.req.header("x-forwarded-for");
@@ -415,15 +506,11 @@ pub mod rate_limit {
                             .and_then(super::forwarded::parse_ip)
                             .map_or_else(
                                 || "unknown".into(),
-                                |ip| {
-                                    st.1.trust_proxy
-                                        .resolve_client_ip(ip, xff.as_deref())
-                                        .to_string()
-                                },
+                                |ip| st.1.resolve_client_ip(ip, xff.as_deref()).to_string(),
                             );
                         let r = st.0.check(&key);
                         if r.allowed {
-                            if st.1.add_headers {
+                            if st.2.add_headers {
                                 p.res
                                     .set_header("x-ratelimit-limit", r.limit.to_string())
                                     .set_header("x-ratelimit-remaining", r.remaining.to_string())
@@ -431,9 +518,9 @@ pub mod rate_limit {
                             }
                             return next().await;
                         }
-                        let mut err = crate::HttpError::new(429, Some(st.1.error_message.clone()))
+                        let mut err = crate::HttpError::new(429, Some(st.2.error_message.clone()))
                             .with_code("RATE_LIMITED");
-                        if st.1.add_headers {
+                        if st.2.add_headers {
                             err.headers.extend([
                                 ("x-ratelimit-limit".into(), r.limit.to_string()),
                                 ("x-ratelimit-remaining".into(), "0".into()),
@@ -755,12 +842,22 @@ pub mod static_files {
         let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
             && let Some(ae) = req.header("accept-encoding")
         {
-            let low = ae.to_ascii_lowercase();
-            match (low.contains("br"), low.contains("gzip")) {
-                (true, true) => &[("br", ".br"), ("gzip", ".gz")],
-                (true, false) => &[("br", ".br")],
-                (false, true) => &[("gzip", ".gz")],
-                (false, false) => &[],
+            match crate::http::accept::negotiate_encodings(Some(&ae), &["br", "gzip"]) {
+                Some("br") => {
+                    if crate::http::accept::negotiate_encodings(Some(&ae), &["gzip"]).is_some() {
+                        &[("br", ".br"), ("gzip", ".gz")]
+                    } else {
+                        &[("br", ".br")]
+                    }
+                }
+                Some("gzip") => {
+                    if crate::http::accept::negotiate_encodings(Some(&ae), &["br"]).is_some() {
+                        &[("gzip", ".gz"), ("br", ".br")]
+                    } else {
+                        &[("gzip", ".gz")]
+                    }
+                }
+                _ => &[],
             }
         } else {
             &[]

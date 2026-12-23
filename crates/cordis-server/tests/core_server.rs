@@ -386,9 +386,11 @@ async fn openapi_schema_validation_health_and_wasm_routes() {
         .post(
             &ctx,
             "/items/:id",
-            Arc::new(|_, res, _| {
+            Arc::new(|req, res, _| {
                 Box::pin(async move {
-                    res.status(201).text("created");
+                    let parsed: serde_json::Value = req.json().await?;
+                    res.status(201)
+                        .text(format!("created:{}", parsed["name"].as_str().unwrap_or("")));
                     Ok(None)
                 })
             }),
@@ -399,11 +401,12 @@ async fn openapi_schema_validation_health_and_wasm_routes() {
         )
         .unwrap();
 
-    // Schema validation passes
+    // Schema validation passes and handler can read the validated body via req.json()
     let ok = server
         .inject(InjectRequest::new("POST", "/items/1").body(br#"{"name":"widget"}"#.to_vec()))
         .await;
     assert_eq!(ok.status, 201);
+    assert_eq!(ok.text(), "created:widget");
 
     // Schema validation rejects missing/short/extra fields
     let bad = server
