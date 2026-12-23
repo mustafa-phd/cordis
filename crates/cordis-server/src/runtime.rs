@@ -1237,11 +1237,18 @@ pub mod http {
         self.field(b":", text.as_ref(), false)
       }
       pub fn data(mut self, data: impl AsRef<str>) -> Self {
-        for l in data.as_ref().split('\n') {
+        let bytes = data.as_ref().as_bytes();
+        let mut start = 0;
+        while let Some(rel) = memchr::memchr2(b'\r', b'\n', &bytes[start..]) {
+          let end = start + rel;
           self.buf.extend_from_slice(b"data: ");
-          self.buf.extend_from_slice(l.strip_suffix('\r').unwrap_or(l).as_bytes());
+          self.buf.extend_from_slice(&bytes[start..end]);
           self.buf.extend_from_slice(b"\n");
+          start = if bytes[end] == b'\r' && bytes.get(end + 1) == Some(&b'\n') { end + 2 } else { end + 1 };
         }
+        self.buf.extend_from_slice(b"data: ");
+        self.buf.extend_from_slice(&bytes[start..]);
+        self.buf.extend_from_slice(b"\n");
         self
       }
       fn into_frame(mut self) -> Frame {
