@@ -8,7 +8,7 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "builder", "integrity", "full-services"]
+default = ["runtime", "builder", "full-services"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
@@ -25,8 +25,7 @@ runtime = [
   "dep:tokio",
   "dep:url",
 ]
-builder = ["runtime", "integrity", "dep:toml"]
-integrity = ["runtime"]
+builder = ["runtime", "dep:toml"]
 full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
 server = ["runtime", "dep:cordis-server"]
 http = ["runtime", "dep:cordis-http"]
@@ -38,7 +37,7 @@ hmr = ["runtime", "dep:ntex", "dep:cordis-server"]
 [[bin]]
 name = "cordis"
 path = "src/main.rs"
-required-features = ["runtime", "builder", "integrity"]
+required-features = ["builder"]
 [dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }

@@ -1,7 +1,6 @@
 use std::collections::BTreeMap;
 
 use cordis_cli::cli::{ConfigFormat, ConfigOptions};
-#[cfg(feature = "integrity")]
 use cordis_cli::runtime::diagnostics::integrity::{run_schema, run_schema_file, run_schema_for_type};
 use cordis_cli::runtime::diagnostics::{
   CheckStatus, REDACTED_VALUE, builtin_config_schema, export_config_json_schema, export_schema_type_json_schema, run_config_with_process_env, run_doctor_with_env,
@@ -327,7 +326,6 @@ fn export_custom_plugin_schema_and_enforces_depth_bounds() {
   assert_eq!(cursor, &ConfigValue::object(vec![]));
 }
 
-#[cfg(feature = "integrity")]
 #[test]
 fn schema_cli_parsing_and_custom_schema_file_export() {
   let sv = |xs: &[&str]| xs.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();

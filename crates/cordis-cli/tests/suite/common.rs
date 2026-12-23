@@ -88,7 +88,7 @@ pub(crate) fn subscribe_service_notify(rt: &cordis_cli::runtime::worker::NativeR
   (notify, sub)
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 pub(crate) async fn wait_watcher_ready(watcher: &std::sync::Arc<cordis_fs::Watcher>) {
   let (tx, rx) = tokio::sync::oneshot::channel::<()>();
   let tx = std::sync::Mutex::new(Some(tx));
@@ -126,10 +126,14 @@ pub(crate) fn free_loopback_port() -> u16 {
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) mod wasm_helpers {
+  #[cfg(feature = "hmr")]
   use std::sync::Arc;
 
+  #[cfg(feature = "hmr")]
   use cordis_fs::local::LocalFs;
+  #[cfg(feature = "hmr")]
   use cordis_fs::{Fs, FsProvider};
+  #[cfg(feature = "hmr")]
   use serde::{Deserialize, Serialize};
 
   fn escape_wat_bytes(bytes: &[u8]) -> String {
@@ -219,6 +223,7 @@ pub(crate) mod wasm_helpers {
   }
 
   /// Builds a Component Model `.wasm` binary whose `guest.apply` traps with `unreachable`.
+  #[cfg(feature = "hmr")]
   pub(crate) fn build_trapping_init_plugin_wasm() -> Vec<u8> {
     let wat = format!(
       r#"
@@ -264,6 +269,7 @@ pub(crate) mod wasm_helpers {
     wat::parse_str(&wat).expect("valid trapping component WAT")
   }
 
+  #[cfg(feature = "hmr")]
   pub(crate) fn setup_local_fs() -> Fs {
     let fs = Fs::new();
     let local = Arc::new(LocalFs::new());
@@ -272,6 +278,7 @@ pub(crate) mod wasm_helpers {
     fs
   }
 
+  #[cfg(feature = "hmr")]
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub(crate) struct PluginVersion {
     pub(crate) version: String,

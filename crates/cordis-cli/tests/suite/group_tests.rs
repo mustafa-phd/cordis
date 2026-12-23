@@ -150,27 +150,42 @@ async fn group_spawner_reentrant_child_lookup_succeeds_without_deadlock() {
 
 #[tokio::test]
 async fn group_mid_batch_spawner_failure_disposes_spawned_and_preserves_state() {
-  use cordis_core::CoreError;
+  use cordis_core::{CoreError, Fiber, FiberSnapshot};
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   let ctx = Context::new();
+  let setup_count = Arc::new(AtomicUsize::new(0));
   let disposed_count = Arc::new(AtomicUsize::new(0));
+  let spawned_new_ok: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
+  let setup_clone = Arc::clone(&setup_count);
   let disposed_clone = Arc::clone(&disposed_count);
+  let spawned_clone = Arc::clone(&spawned_new_ok);
 
   let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, cfg| {
     let id = cfg.get("id").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
     if id == "fail-me" {
       return Err(CoreError::custom("intentional mid-batch spawner failure"));
     }
-    let counter = Arc::clone(&disposed_clone);
+    let track = id == "new-ok";
+    let setup_c = Arc::clone(&setup_clone);
+    let disp_c = Arc::clone(&disposed_clone);
     let comp = Component::new(move |_| {
-      let c = Arc::clone(&counter);
+      if track {
+        setup_c.fetch_add(1, Ordering::SeqCst);
+      }
+      let c = Arc::clone(&disp_c);
       Ok(EffectOutput::sync(move || {
-        c.fetch_add(1, Ordering::SeqCst);
+        if track {
+          c.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
       }))
     });
-    child_ctx.use_component_with(comp, Arc::new(()), FiberOptions::default())
+    let fiber = child_ctx.use_component_with(comp, Arc::new(()), FiberOptions::default())?;
+    if track {
+      *spawned_clone.lock().unwrap() = Some(fiber.clone());
+    }
+    Ok(fiber)
   });
 
   let group = Group::new(ctx.clone(), spawner);
@@ -191,37 +206,48 @@ async fn group_mid_batch_spawner_failure_disposes_spawned_and_preserves_state() 
   assert_eq!(ids, vec!["keep"]);
   assert_eq!(group.child("keep").expect("keep still active").id(), keep_fiber_id);
   assert!(group.child("new-ok").is_none());
-  assert_eq!(disposed_count.load(Ordering::SeqCst), 1, "already-spawned fiber must be disposed on mid-batch failure");
+  let new_ok_fiber = spawned_new_ok.lock().unwrap().clone().expect("new-ok fiber handle captured");
+  assert_eq!(new_ok_fiber.snapshot(), FiberSnapshot::Disposed, "already-spawned fiber must be disposed on mid-batch failure");
+  assert_eq!(disposed_count.load(Ordering::SeqCst), setup_count.load(Ordering::SeqCst), "every setup that ran must have executed its disposer");
 
   group.dispose().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers() {
+  use cordis_core::{Fiber, FiberSnapshot};
   use std::sync::Barrier;
   use std::sync::atomic::{AtomicUsize, Ordering};
 
   let ctx = Context::new();
   let entered = Arc::new(Barrier::new(2));
   let release = Arc::new(Barrier::new(2));
+  let setup_count = Arc::new(AtomicUsize::new(0));
   let disposed_count = Arc::new(AtomicUsize::new(0));
+  let late_fiber: Arc<Mutex<Option<Fiber>>> = Arc::new(Mutex::new(None));
 
   let entered_c = Arc::clone(&entered);
   let release_c = Arc::clone(&release);
+  let setup_c = Arc::clone(&setup_count);
   let disposed_c = Arc::clone(&disposed_count);
+  let late_fiber_c = Arc::clone(&late_fiber);
 
   let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
     entered_c.wait();
     release_c.wait();
+    let s = Arc::clone(&setup_c);
     let c = Arc::clone(&disposed_c);
     let comp = Component::new(move |_| {
+      s.fetch_add(1, Ordering::SeqCst);
       let c = Arc::clone(&c);
       Ok(EffectOutput::sync(move || {
         c.fetch_add(1, Ordering::SeqCst);
         Ok(())
       }))
     });
-    child_ctx.use_component_with(comp, Arc::new(()), FiberOptions::default())
+    let fiber = child_ctx.use_component_with(comp, Arc::new(()), FiberOptions::default())?;
+    *late_fiber_c.lock().unwrap() = Some(fiber.clone());
+    Ok(fiber)
   });
 
   let group = Group::new(ctx.clone(), spawner);
@@ -244,5 +270,7 @@ async fn group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers() {
   ctx.flush().await;
 
   assert!(group.children().is_empty(), "disposed group must remain empty after late spawn commit");
-  assert_eq!(disposed_count.load(Ordering::SeqCst), 1, "late-arriving spawned fiber must be disposed instead of leaked");
+  let fiber = late_fiber.lock().unwrap().clone().expect("late fiber handle captured");
+  assert_eq!(fiber.snapshot(), FiberSnapshot::Disposed, "late-arriving spawned fiber must be disposed instead of leaked");
+  assert_eq!(disposed_count.load(Ordering::SeqCst), setup_count.load(Ordering::SeqCst), "every setup that ran must have executed its disposer");
 }

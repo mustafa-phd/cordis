@@ -75,7 +75,7 @@ async fn native_runtime_persists_unified_ledger_on_shutdown_and_verify_ledger_va
   assert!(!ledger_path.exists(), "ledger should not be written before shutdown");
 
   // Clean shutdown persists the unified ledger atomically.
-  rt.shutdown(None).await;
+  rt.shutdown().await;
   assert!(ledger_path.is_file(), "shutdown must persist ledger to {}", ledger_path.display());
 
   // 1. Persisted ledger decodes and contains include + wasm lifecycle events.

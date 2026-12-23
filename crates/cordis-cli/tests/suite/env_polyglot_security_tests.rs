@@ -872,9 +872,26 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     .spawn()
     .expect("spawn cordis dev");
 
+  let watch_fs = cordis_fs::Fs::new();
+  let _watch_mount = watch_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let log_dir = env_log.parent().expect("env_log parent");
+  let log_url = url::Url::from_directory_path(std::fs::canonicalize(log_dir).unwrap_or_else(|_| log_dir.to_path_buf())).unwrap();
+  let (log_tx, log_rx) = std::sync::mpsc::channel::<()>();
+  let log_name = env_log.file_name().unwrap().to_string_lossy().into_owned();
+  let log_watcher = watch_fs
+    .watch(log_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&log_name)))) })
+    .unwrap();
+  let log_unsub = log_watcher.on_change(move |_| {
+    let _ = log_tx.send(());
+  });
+
   let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> String {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut seq = 2u32;
+    if touch_src {
+      std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
+      seq += 1;
+    }
     loop {
       if let Ok(content) = std::fs::read_to_string(&env_log)
         && content.matches("===BUILD===").count() >= min_builds
@@ -888,17 +905,26 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
         }
         panic!("cordis dev exited early ({status}) while waiting for {min_builds} build(s): {err}");
       }
-      assert!(Instant::now() < deadline, "timed out waiting for {min_builds} dev build(s)");
-      if touch_src {
-        std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
-        seq += 1;
+      let remaining = deadline.saturating_duration_since(Instant::now());
+      assert!(!remaining.is_zero(), "timed out waiting for {min_builds} dev build(s)");
+      let wait_slice = remaining.min(Duration::from_millis(250));
+      match log_rx.recv_timeout(wait_slice) {
+        Ok(()) => {}
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+          if touch_src {
+            std::fs::write(&src_file, format!("# v{seq}\n")).unwrap();
+            seq += 1;
+          }
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => panic!("log watcher channel closed"),
       }
-      std::thread::sleep(Duration::from_millis(80));
     }
   };
 
   let after_initial = wait_for_builds(&mut child, 1, false);
   let after_rebuild = wait_for_builds(&mut child, 2, true);
+  log_unsub();
+  log_watcher.dispose();
 
   let _ = child.kill();
   let _ = child.wait();

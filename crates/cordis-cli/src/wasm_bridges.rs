@@ -1338,6 +1338,7 @@ pub mod kv {
     max_total_keys: AtomicUsize,
     max_bytes_per_store: AtomicUsize,
     max_total_bytes: AtomicUsize,
+    clock_offset_ms: std::sync::atomic::AtomicU64,
   }
 
   impl Default for KvInner {
@@ -1350,6 +1351,7 @@ pub mod kv {
         max_total_keys: AtomicUsize::new(DEFAULT_MAX_TOTAL_KEYS),
         max_bytes_per_store: AtomicUsize::new(DEFAULT_MAX_BYTES_PER_STORE),
         max_total_bytes: AtomicUsize::new(DEFAULT_MAX_TOTAL_BYTES),
+        clock_offset_ms: std::sync::atomic::AtomicU64::new(0),
       }
     }
   }
@@ -1362,6 +1364,12 @@ pub mod kv {
   }
 
   impl KvInner {
+    fn now(&self) -> Instant {
+      let offset_ms = self.clock_offset_ms.load(Ordering::Acquire);
+      let now = Instant::now();
+      if offset_ms == 0 { now } else { now.checked_add(Duration::from_millis(offset_ms)).unwrap_or(now) }
+    }
+
     fn apply_purged(&self, removed_keys: usize, removed_bytes: usize) {
       if removed_keys > 0 {
         self.total_keys.fetch_sub(removed_keys, Ordering::AcqRel);
@@ -1526,13 +1534,18 @@ pub mod kv {
       self
     }
 
+    pub fn advance_clock(&self, delta: Duration) {
+      let ms = u64::try_from(delta.as_millis()).unwrap_or(u64::MAX);
+      let _ = self.inner.clock_offset_ms.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| Some(cur.saturating_add(ms)));
+    }
+
     pub fn total_keys(&self) -> usize {
-      self.inner.purge_all_expired(Instant::now());
+      self.inner.purge_all_expired(self.inner.now());
       self.inner.total_keys.load(Ordering::Acquire)
     }
 
     pub fn total_bytes(&self) -> usize {
-      self.inner.purge_all_expired(Instant::now());
+      self.inner.purge_all_expired(self.inner.now());
       self.inner.total_bytes.load(Ordering::Acquire)
     }
 
@@ -1541,7 +1554,7 @@ pub mod kv {
         return 0;
       };
       let mut g = write(&bucket);
-      let (rk, rb) = g.purge_expired(Instant::now());
+      let (rk, rb) = g.purge_expired(self.inner.now());
       let bytes = g.bytes;
       drop(g);
       self.inner.apply_purged(rk, rb);
@@ -1553,14 +1566,14 @@ pub mod kv {
     }
 
     pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
-      let now = Instant::now();
+      let now = self.inner.now();
       let bucket = self.inner.get_bucket(store)?;
       let g = read(&bucket);
       g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.value.clone())
     }
 
     pub fn exists(&self, store: &str, key: &str) -> bool {
-      let now = Instant::now();
+      let now = self.inner.now();
       let Some(bucket) = self.inner.get_bucket(store) else {
         return false;
       };
@@ -1569,7 +1582,7 @@ pub mod kv {
     }
 
     pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
-      let now = Instant::now();
+      let now = self.inner.now();
       let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
       let bucket = self.inner.get_or_create_bucket(&store);
       let mut retried = false;
@@ -1600,7 +1613,7 @@ pub mod kv {
     }
 
     pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
-      let now = Instant::now();
+      let now = self.inner.now();
       let bucket = self.inner.get_or_create_bucket(&store);
       let mut retried = false;
       loop {
@@ -1638,7 +1651,7 @@ pub mod kv {
     }
 
     pub fn delete(&self, store: &str, key: &str) -> bool {
-      let now = Instant::now();
+      let now = self.inner.now();
       let Some(bucket) = self.inner.get_bucket(store) else {
         return false;
       };
@@ -1666,7 +1679,7 @@ pub mod kv {
     }
 
     fn list_keys_impl(&self, store: &str, prefix: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<String>, String> {
-      let now = Instant::now();
+      let now = self.inner.now();
       let Some(bucket) = self.inner.get_bucket(store) else {
         return Ok(Vec::new());
       };

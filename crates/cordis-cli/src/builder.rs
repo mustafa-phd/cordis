@@ -927,7 +927,7 @@ mod build_impl {
   use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path, write_file_atomic};
   use crate::cli::{BuildOptions, DevOptions};
   pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
-  use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, SignalKind, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
+  use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
   use crate::runtime::diagnostics::integrity::load_secret_key;
   use crate::runtime::worker::debouncer::run_debounced_channel_loop;
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
@@ -1855,7 +1855,10 @@ mod build_impl {
 
   pub async fn run_dev_with_cli_env(opts: DevOptions, env: &CliEnvResult) -> Result<i32> {
     let mut signals = crate::runtime::worker::supervisor::ShutdownSignals::new().map_err(|e| bctx("register shutdown signals", e))?;
-    run_dev_with_shutdown_signal(opts, env, async move { Some(signals.recv().await) }).await
+    run_dev_with_shutdown_and_cli_env(opts, env, async move {
+      let _ = signals.recv().await;
+    })
+    .await
   }
 
   pub async fn run_dev_with_shutdown(opts: DevOptions, env_map: &BTreeMap<String, String>, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
@@ -1863,15 +1866,7 @@ mod build_impl {
     run_dev_with_shutdown_and_cli_env(opts, &env, shutdown).await
   }
 
-  pub async fn run_dev_with_shutdown_and_cli_env(opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
-    run_dev_with_shutdown_signal(opts, env, async move {
-      shutdown.await;
-      Some(SignalKind::SigInt)
-    })
-    .await
-  }
-
-  async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = Option<SignalKind>>) -> Result<i32> {
+  pub async fn run_dev_with_shutdown_and_cli_env(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
       return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
@@ -1895,14 +1890,60 @@ mod build_impl {
         return Ok(1);
       }
     }
-    let svc = build_logger(&opts.config).map_err(bmsg)?;
-    let rt = NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, &extra_trust_keys).await.map_err(bmsg)?;
-
     let win = Duration::from_millis(opts.debounce_ms.max(10));
     let max_wait = win.saturating_mul(4);
 
     let fs = Fs::new();
     let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
+
+    // Arm plugin source watchers before runtime boot completes so early edits are queued.
+    let cap = specs.len().saturating_mul(4).clamp(64, 1024);
+    let (tx, rx) = mpsc::channel::<usize>(cap);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
+    let mut ws = Vec::new();
+    for (idx, sp) in specs.iter().enumerate() {
+      if let Ok(canon) = std::fs::canonicalize(&sp.source_dir)
+        && let Ok(url) = Url::from_directory_path(&canon)
+      {
+        let filter = try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
+        if let Ok(w) = fs.watch(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }) {
+          let tx_i = tx.clone();
+          let ov_i = Arc::clone(&overflow);
+          ws.push((
+            w.clone(),
+            w.on_change(move |_| {
+              if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(idx) {
+                ov_i.store(true, Ordering::Release);
+              }
+            }),
+          ));
+        }
+      }
+    }
+    drop(tx);
+    type SourceWatchHandle = (Arc<cordis_fs::Watcher>, Box<dyn FnOnce() + Send>);
+    let dispose_ws = |ws: &mut Vec<SourceWatchHandle>| {
+      for (w, unsub) in ws.drain(..) {
+        unsub();
+        w.dispose();
+      }
+    };
+
+    let svc = match build_logger(&opts.config) {
+      Ok(s) => s,
+      Err(e) => {
+        dispose_ws(&mut ws);
+        return Err(bmsg(e));
+      }
+    };
+    let rt = match NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, &extra_trust_keys).await {
+      Ok(rt) => rt,
+      Err(e) => {
+        dispose_ws(&mut ws);
+        return Err(bmsg(e));
+      }
+    };
 
     #[cfg(feature = "hmr")]
     let hmr = if !opts.no_hmr {
@@ -1947,7 +1988,15 @@ mod build_impl {
         }
       }
       let ctrl = HmrHttpControl::new(hmr.clone());
-      let srv = HmrServerHandle::start(opts.hmr_port, ctrl).await?;
+      let srv = match HmrServerHandle::start(opts.hmr_port, ctrl).await {
+        Ok(srv) => srv,
+        Err(e) => {
+          dispose_ws(&mut ws);
+          hmr.dispose();
+          rt.shutdown().await;
+          return Err(e);
+        }
+      };
       println!("HMR server listening on http://{}", srv.addr);
       Some(srv)
     } else {
@@ -1959,31 +2008,6 @@ mod build_impl {
       eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
     }
 
-    let cap = specs.len().saturating_mul(4).clamp(64, 1024);
-    let (tx, rx) = mpsc::channel::<usize>(cap);
-    let overflow = Arc::new(AtomicBool::new(false));
-    let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
-    let mut ws = Vec::new();
-    for (idx, sp) in specs.iter().enumerate() {
-      if let Ok(canon) = std::fs::canonicalize(&sp.source_dir)
-        && let Ok(url) = Url::from_directory_path(&canon)
-      {
-        let filter = try_source_watch_filter(sp.toolchain, sp.watch_extensions.clone(), sp.ignore_dirs.iter().cloned().collect(), &sp.watch_ignore)?;
-        if let Ok(w) = fs.watch(url, WatchOptions { debounce_ms: Some(fs_debounce_ms), filter: Some(filter) }) {
-          let tx_i = tx.clone();
-          let ov_i = Arc::clone(&overflow);
-          ws.push((
-            w.clone(),
-            w.on_change(move |_| {
-              if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(idx) {
-                ov_i.store(true, Ordering::Release);
-              }
-            }),
-          ));
-        }
-      }
-    }
-    drop(tx);
     let (sc, kc, jobs, live_env) = (specs, key, opts.build.jobs, rt.live_env());
     #[cfg(feature = "hmr")]
     let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
@@ -2039,12 +2063,9 @@ mod build_impl {
       .await;
     });
 
-    let sig = shutdown.await;
+    shutdown.await;
     task.abort();
-    for (w, unsub) in ws {
-      unsub();
-      w.dispose();
-    }
+    dispose_ws(&mut ws);
     #[cfg(feature = "hmr")]
     {
       if let Some(srv) = hmr_server {
@@ -2054,7 +2075,7 @@ mod build_impl {
         hmr.dispose();
       }
     }
-    rt.shutdown(sig).await;
+    rt.shutdown().await;
     Ok(0)
   }
 }

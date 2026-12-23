@@ -1,10 +1,12 @@
 use std::collections::BTreeMap;
 use std::path::Path;
+#[cfg(feature = "builder")]
 use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cordis_cli::ConfigOutput;
+#[cfg(feature = "builder")]
 use cordis_cli::builder::{BuildError, validate_rust_plugin_source};
 use cordis_cli::cli::KeygenOptions;
 use cordis_cli::cli::scaffold::BuiltinTemplate;
@@ -262,7 +264,7 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
   .await
   .unwrap_or(false);
   assert!(reloaded, "expected .env hot-reload to re-apply CORDIS__ prefixed override, got: {}", tree_json(&rt));
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // 2. --no-env-prefix disables prefixed env binding in worker startup.
   cfg.watch = false;
@@ -270,9 +272,10 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
   let rt2 = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with --no-env-prefix");
   let no_pfx_tree = tree_json(&rt2);
   assert!(no_pfx_tree.contains("base-mode"), "expected base-mode when env_prefix is None: {no_pfx_tree}");
-  rt2.shutdown(None).await;
+  rt2.shutdown().await;
 }
 
+#[cfg(feature = "builder")]
 #[test]
 fn cargo_gate_enforces_symlink_containment_and_blocks_cargo_config_overrides() {
   let dir = TempDir::new("cargo-gate-sec");
@@ -343,13 +346,16 @@ fn secret_key_permissions_and_symlink_output_are_hardened() {
     }
 
     // End-to-end CLI `sign-wasm` rejects 0o644 secret key before signing.
-    let wasm_path = dir.path().join("dummy.wasm");
-    std::fs::write(&wasm_path, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
-    std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
-    let output = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["sign-wasm", wasm_path.to_str().unwrap(), "--key", sk.to_str().unwrap()]).output().expect("spawn cordis sign-wasm");
-    assert!(!output.status.success(), "sign-wasm must fail on 0o644 secret key");
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("overly permissive mode"), "expected permission error in stderr, got: {stderr}");
+    #[cfg(feature = "builder")]
+    {
+      let wasm_path = dir.path().join("dummy.wasm");
+      std::fs::write(&wasm_path, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
+      std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
+      let output = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["sign-wasm", wasm_path.to_str().unwrap(), "--key", sk.to_str().unwrap()]).output().expect("spawn cordis sign-wasm");
+      assert!(!output.status.success(), "sign-wasm must fail on 0o644 secret key");
+      let stderr = String::from_utf8_lossy(&output.stderr);
+      assert!(stderr.contains("overly permissive mode"), "expected permission error in stderr, got: {stderr}");
+    }
 
     // Symlink secret key output path is rejected by keygen.
     let target = dir.path().join("victim.txt");
@@ -419,7 +425,7 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
   assert!(sibling_updated, "sibling key edit in cordis.yml must survive watch-mode reload");
   assert_eq!(get_field(&rt, "mode"), Some(ConfigValue::String("from-cli".into())));
   assert_eq!(get_field(&rt, "env_dir"), Some(ConfigValue::String("${UNSET_LITERAL_TOKEN}".into())));
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // 4. Forbidden .so native library path via --config is still rejected at runtime boot.
   cfg.watch = false;
@@ -470,10 +476,13 @@ async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
   assert!(err.to_string().contains("does-not-exist.env") || err.to_string().contains("not found"), "unexpected error: {err}");
 
   // 3. `cordis info --env-file /nonexistent` prints error to stderr and exits non-zero.
-  let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["info", "--env-file", "/nonexistent/cordis-missing.env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis info");
-  assert!(!out.status.success(), "cordis info must exit non-zero on missing --env-file");
-  let stderr = String::from_utf8_lossy(&out.stderr);
-  assert!(stderr.contains("cordis-missing.env") || stderr.contains("failed to load .env"), "unexpected stderr: {stderr}");
+  #[cfg(feature = "builder")]
+  {
+    let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["info", "--env-file", "/nonexistent/cordis-missing.env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis info");
+    assert!(!out.status.success(), "cordis info must exit non-zero on missing --env-file");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("cordis-missing.env") || stderr.contains("failed to load .env"), "unexpected stderr: {stderr}");
+  }
 
   // 4. Watcher logs reload error to log file while preserving last valid live env.
   let env_path = dir.path().join("watched.env");
@@ -493,5 +502,5 @@ async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
   })
   .await;
   assert!(logged, "expected watcher to log .env reload error to {}", log_path.display());
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }

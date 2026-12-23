@@ -110,6 +110,8 @@ mod wasm_host_tests {
 
     let bad_cfg = obj([("token", ConfigValue::Int(123))]);
     assert!(validate_decl_wasm_config("./p.wasm", Some(&bad_cfg), schema).is_err());
+    assert!(validate_decl_wasm_config("./p.wasm", Some(&ConfigValue::String("not-an-object".into())), schema).is_err());
+    assert!(validate_decl_wasm_config("./p.wasm", Some(&ConfigValue::Array(vec![ConfigValue::Int(1)])), schema).is_err());
   }
 
   #[tokio::test]
@@ -462,6 +464,6 @@ mod wasm_host_tests {
     assert_eq!(active.len(), 1);
     assert!(active[0].manifest.allowed_provides.contains("custom:svc"), "CLI --wasm-manifest must preserve allowed_provides");
     assert_eq!(active[0].manifest.limits.as_ref().and_then(|l| l.max_provided_services), Some(5), "CLI --wasm-manifest must preserve max_provided_services");
-    rt.shutdown(None).await;
+    rt.shutdown().await;
   }
 }

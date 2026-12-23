@@ -218,7 +218,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   std::fs::remove_file(&sig_path).unwrap();
   let ev = hmr.reload_path(&wasm_path).await;
   assert!(matches!(ev, cordis_cli::builder::hmr::ReloadEvent::Failed { .. }), "@cordisjs/hmr must reject unsigned reload under strict policy, got: {ev:?}");
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // 2. --allow-unsigned-wasm permits unsigned .wasm via runtime loader.
   let mut unsigned_cfg = base_worker_config(cfg_path);
@@ -227,7 +227,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   let rt2 = NativeRuntime::boot_with_env(&unsigned_cfg, &svc2.logger("cordis"), Some(&penv)).await.expect("boot unsigned runtime");
   assert_eq!(rt2.wasm_loader().trust_policy(), WasmTrustPolicy::AllowUnsigned);
   assert!(rt2.wasm_loader().compile_file_async(&wasm_path).await.is_ok());
-  rt2.shutdown(None).await;
+  rt2.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -256,7 +256,7 @@ async fn native_runtime_wires_cli_wasm_plugins_manifests_and_inject() {
   assert_eq!(loaded[0].manifest.name, "cli-plug-from-manifest");
   assert!(loaded[0].manifest.inject.contains("std:logger"), "expected std:logger in manifest.inject: {:?}", loaded[0].manifest.inject);
   assert!(loaded[0].manifest.allowed_events.contains("demo:ping"), "expected demo:ping from explicit manifest: {:?}", loaded[0].manifest.allowed_events);
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // Forbidden native extension in --wasm is rejected cleanly at boot.
   let mut bad = base_worker_config(cfg_path);
@@ -325,7 +325,7 @@ async fn native_runtime_watch_reloads_config_and_env_files() {
   yml_watcher.dispose();
   assert!(yml_reloaded, "expected cordis.yml change to reload config");
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[cfg(feature = "hmr")]
@@ -490,7 +490,7 @@ async fn native_runtime_watch_reloads_std_env_with_update_removal_and_rollback()
   let recovered = wait_notified(&svc_notify, Duration::from_secs(5), || try_get_std_env(&rt).is_some_and(|cur| cur.env.get("ADDED_KEY") == Some("recovered-val"))).await;
   assert!(recovered, "expected watcher to recover and reload valid .env after rollback");
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -547,7 +547,7 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
   let log_content = std::fs::read_to_string(&log_path).expect("log file written");
   assert!(log_content.contains("skipping .env watcher candidate"), "expected logger.warn for skipped escaping candidates, got:\n{log_content}");
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[test]
@@ -648,7 +648,7 @@ async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
   let converged = wait_notified(&svc_notify, Duration::from_secs(5), || tree_json(&rt).contains("\"v_final\"")).await;
   assert!(converged, "expected final .env value v_final after writes stop");
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -1008,16 +1008,39 @@ fn build_config_logging_plugin_wasm() -> Vec<u8> {
 #[cfg(unix)]
 async fn wait_for_file_contains(path: &std::path::Path, needle: &str, timeout: Duration) -> String {
   let deadline = tokio::time::Instant::now() + timeout;
-  loop {
+  let watch_fs = cordis_fs::Fs::new();
+  let _watch_mount = watch_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let dir = path.parent().expect("watched file must have a parent directory");
+  let dir_url = url::Url::from_directory_path(std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf())).unwrap();
+  let file_name = path.file_name().unwrap().to_string_lossy().into_owned();
+  let (tx, mut rx) = tokio::sync::mpsc::channel::<()>(8);
+  let watcher = watch_fs
+    .watch(dir_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&file_name)))) })
+    .unwrap();
+  let unsub = watcher.on_change(move |_| {
+    let _ = tx.try_send(());
+  });
+  let result = loop {
     let contents = std::fs::read_to_string(path).unwrap_or_default();
     if contents.contains(needle) {
-      return contents;
+      break contents;
     }
-    if tokio::time::Instant::now() >= deadline {
-      panic!("timed out waiting for `{}` to contain `{needle}`; actual contents:\n{contents}", path.display());
+    match tokio::time::timeout_at(deadline, rx.recv()).await {
+      Ok(Some(())) => {}
+      Ok(None) | Err(_) => {
+        let final_contents = std::fs::read_to_string(path).unwrap_or_default();
+        if final_contents.contains(needle) {
+          break final_contents;
+        }
+        unsub();
+        watcher.dispose();
+        panic!("timed out waiting for `{}` to contain `{needle}`; actual contents:\n{final_contents}", path.display());
+      }
     }
-    tokio::time::sleep(Duration::from_millis(25)).await;
-  }
+  };
+  unsub();
+  watcher.dispose();
+  result
 }
 
 #[cfg(unix)]
@@ -1062,7 +1085,7 @@ async fn native_runtime_live_env_reflects_edits_deletions_and_process_env_shadow
   std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();
   let reloaded = wait_notified(&svc_notify, Duration::from_secs(5), || {
     let cur = live_env.snapshot();
-    cur.get("DYNAMIC_KEY").map(String::as_str) == Some("v2") && !cur.contains_key("REMOVABLE_KEY")
+    cur.get("DYNAMIC_KEY").map(String::as_str) == Some("v2") && !cur.contains_key("REMOVABLE_KEY") && try_get_std_env(&rt).is_some_and(|e| e.env.get("DYNAMIC_KEY") == Some("v2"))
   })
   .await;
   assert!(reloaded, "expected live_env snapshot to reflect .env edit and deletion");
@@ -1077,7 +1100,7 @@ async fn native_runtime_live_env_reflects_edits_deletions_and_process_env_shadow
   assert_eq!(std_env.env.get("REMOVABLE_KEY"), None);
   assert_eq!(std_env.env.get("SHADOWED_KEY"), Some("from-os"));
 
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 }
 
 #[cfg(unix)]

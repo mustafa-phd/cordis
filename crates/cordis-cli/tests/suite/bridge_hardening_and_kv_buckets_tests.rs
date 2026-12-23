@@ -433,13 +433,13 @@ async fn kv_store_per_bucket_concurrency_lazy_ttl_and_cross_store_quota_purge() 
   ttl_store.set("ttl".into(), "counter".into(), b"10".to_vec(), Some(80)).unwrap();
   assert_eq!(ttl_store.increment("ttl".into(), "counter".into(), 5, None).unwrap(), 15);
   assert_eq!(ttl_store.get("ttl", "counter").as_deref(), Some(b"15".as_slice()));
-  tokio::time::sleep(Duration::from_millis(110)).await;
+  ttl_store.advance_clock(Duration::from_millis(110));
   assert!(ttl_store.get("ttl", "counter").is_none(), "increment must preserve existing TTL");
   // Incrementing an expired key treats it as fresh (0 + delta).
   assert_eq!(ttl_store.increment("ttl".into(), "counter".into(), 3, None).unwrap(), 3);
 
   // 3. Global quota cross-store purge fallback:
-  // Fill store_a up to global key quota (2 keys) with a short TTL, wait for expiry, then write to store_b.
+  // Fill store_a up to global key quota (2 keys) with a short TTL, advance virtual clock past expiry, then write to store_b.
   let quota_store = KvStore::new().with_max_keys_per_store(2).with_max_total_keys(2).with_max_bytes_per_store(1024).with_max_total_bytes(1024);
   quota_store.set("store_a".into(), "a1".into(), b"1".to_vec(), Some(25)).unwrap();
   quota_store.set("store_a".into(), "a2".into(), b"2".to_vec(), Some(25)).unwrap();
@@ -448,7 +448,7 @@ async fn kv_store_per_bucket_concurrency_lazy_ttl_and_cross_store_quota_purge() 
   assert!(full_err.contains("global key limit exceeded"), "got: {full_err}");
 
   // After store_a's TTL expires, store_b's write triggers cross-store purge fallback and succeeds.
-  tokio::time::sleep(Duration::from_millis(50)).await;
+  quota_store.advance_clock(Duration::from_millis(50));
   quota_store.set("store_b".into(), "b1".into(), b"3".to_vec(), None).expect("cross-store purge fallback must reclaim expired keys");
   assert_eq!(quota_store.get("store_b", "b1").as_deref(), Some(b"3".as_slice()));
 

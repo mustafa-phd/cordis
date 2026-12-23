@@ -83,6 +83,7 @@ fn full_services_check_accepts_valid_builtin_server_config() {
 #[cfg(not(feature = "server"))]
 #[tokio::test]
 async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
+  #[cfg(feature = "builder")]
   use std::process::Command;
 
   use cordis_cli::WorkerConfig;
@@ -107,10 +108,13 @@ async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
   let dir = TempDir::new("slim-check");
   let cfg_path = dir.path().join("cordis.yml");
   std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n").unwrap();
-  let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["check", "--no-env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis check");
-  assert!(!out.status.success(), "cordis check must fail in slim build for @cordisjs/server");
-  let stderr = String::from_utf8_lossy(&out.stderr);
-  assert!(stderr.contains("--features server"), "expected --features server in stderr, got:\n{stderr}");
+  #[cfg(feature = "builder")]
+  {
+    let out = Command::new(env!("CARGO_BIN_EXE_cordis")).args(["check", "--no-env", cfg_path.to_str().unwrap()]).output().expect("spawn cordis check");
+    assert!(!out.status.success(), "cordis check must fail in slim build for @cordisjs/server");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("--features server"), "expected --features server in stderr, got:\n{stderr}");
+  }
 
   // 4. Runtime boot (`validate_decl_target`) fails with FEATURE_DISABLED instead of MODULE_NOT_FOUND.
   let wcfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };

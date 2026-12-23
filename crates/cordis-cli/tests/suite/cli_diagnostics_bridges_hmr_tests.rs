@@ -244,7 +244,7 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   let by_name: BTreeMap<_, _> = loaded.iter().map(|p| (p.manifest.name.as_str(), &p.manifest.allowed_events)).collect();
   assert!(by_name["alpha"].contains("ev:alpha") && !by_name["alpha"].contains("ev:beta"));
   assert!(by_name["beta"].contains("ev:beta") && !by_name["beta"].contains("ev:alpha"));
-  rt.shutdown(None).await;
+  rt.shutdown().await;
 
   // 2. Partial manifest matches only beta.wasm by name; alpha.wasm receives no manifest capabilities.
   let cfg_partial = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_b.to_string_lossy().into_owned()]);
@@ -255,7 +255,7 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   let beta_p = loaded_p.iter().find(|p| p.path.ends_with("beta.wasm")).unwrap();
   assert!(!alpha_p.manifest.allowed_events.contains("ev:beta"), "beta manifest must not leak to alpha.wasm");
   assert!(beta_p.manifest.allowed_events.contains("ev:beta"));
-  rt_partial.shutdown(None).await;
+  rt_partial.shutdown().await;
 
   // 3. Unmatched partial manifest fails closed at startup.
   let man_other = dir.path().join("gamma.manifest.json");
@@ -266,6 +266,16 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
     Err(e) => e,
   };
   assert!(err.to_string().contains("unmatched"), "got: {err}");
+
+  // 3b. Ambiguous positional unnamed manifest count fails closed at startup.
+  let man_unnamed = dir.path().join("unnamed.manifest.json");
+  std::fs::write(&man_unnamed, r#"{"name":"","allowed_events":["ev:anon"]}"#).unwrap();
+  let cfg_ambiguous = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_unnamed.to_string_lossy().into_owned()]);
+  let err_amb = match NativeRuntime::boot_with_env(&cfg_ambiguous, &svc.logger("cordis"), Some(&penv)).await {
+    Ok(_) => panic!("ambiguous positional unnamed manifest must fail"),
+    Err(e) => e,
+  };
+  assert!(err_amb.to_string().contains("unmatched"), "got: {err_amb}");
 
   // 4. Duplicate manifest names fail closed at startup.
   let man_dup = dir.path().join("alpha_dup.manifest.json");
@@ -287,7 +297,7 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   let loaded_s = rt_same.include().wasm_plugins().all();
   let with_ev = loaded_s.iter().filter(|p| p.manifest.allowed_events.contains("ev:alpha")).count();
   assert_eq!(with_ev, 1, "manifest must be bound to at most one plugin");
-  rt_same.shutdown(None).await;
+  rt_same.shutdown().await;
 
   // 6. Signed manifest with real ML-DSA-65 hex signature boots cleanly.
   let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
@@ -308,7 +318,7 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
   let cfg_signed = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_signed_path.to_string_lossy().into_owned()]);
   let rt_signed = NativeRuntime::boot_with_env_and_trust_keys(&cfg_signed, &svc.logger("cordis"), Some(&penv), &[kp.public_key().clone()]).await.expect("signed manifest should boot");
   assert!(rt_signed.include().wasm_plugins().all()[0].manifest.signature.is_some());
-  rt_signed.shutdown(None).await;
+  rt_signed.shutdown().await;
 }
 
 #[cfg(unix)]
@@ -625,17 +635,30 @@ async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
   // With --no-hmr, the HMR HTTP server port must NOT be listening.
   assert!(tokio::net::TcpStream::connect(("127.0.0.1", hmr_port)).await.is_err(), "HMR port must not be bound when --no-hmr is set");
 
-  // Trigger a source change and verify rebuild executes cleanly without HMR.
+  // Trigger a source change and verify rebuild executes cleanly without HMR via event-driven watch.
+  let watch_fs = cordis_fs::Fs::new();
+  let _watch_mount = watch_fs.mount("file:", Arc::new(cordis_fs::LocalFs::new())).unwrap();
+  let out_dir = out_wasm.parent().expect("out_wasm parent");
+  let out_url = url::Url::from_directory_path(std::fs::canonicalize(out_dir).unwrap_or_else(|_| out_dir.to_path_buf())).unwrap();
+  let (chg_tx, mut chg_rx) = tokio::sync::mpsc::channel::<()>(8);
+  let out_name = out_wasm.file_name().unwrap().to_string_lossy().into_owned();
+  let out_watcher = watch_fs
+    .watch(out_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))) })
+    .unwrap();
+  let out_unsub = out_watcher.on_change(move |_| {
+    let _ = chg_tx.try_send(());
+  });
+  crate::common::wait_watcher_ready(&out_watcher).await;
+
   let v2_bytes = build_static_plugin_wasm(b"v2-rebuilt", b"ev");
   std::fs::write(&fixture_wasm, &v2_bytes).unwrap();
   std::fs::write(&marker_src, "// v2\n").unwrap();
-  tokio::time::timeout(Duration::from_secs(5), async {
-    while std::fs::read(&out_wasm).ok().as_deref() != Some(v2_bytes.as_slice()) {
-      tokio::time::sleep(Duration::from_millis(30)).await;
-    }
-  })
-  .await
-  .expect("source change should trigger rebuild even with --no-hmr");
+  let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+  while std::fs::read(&out_wasm).ok().as_deref() != Some(v2_bytes.as_slice()) {
+    tokio::time::timeout_at(deadline, chg_rx.recv()).await.expect("source change should trigger rebuild even with --no-hmr").expect("watcher channel closed");
+  }
+  out_unsub();
+  out_watcher.dispose();
 
   let _ = tx.send(());
   let code = dev_task.await.unwrap().expect("dev should exit cleanly");

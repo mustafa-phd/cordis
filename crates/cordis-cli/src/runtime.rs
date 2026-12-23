@@ -506,7 +506,6 @@ pub mod config {
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  #[cfg(feature = "integrity")]
   pub use cordis_package_wasm::find_wasm_sidecar_manifest;
 
   #[cfg(not(target_arch = "wasm32"))]
@@ -599,7 +598,6 @@ pub mod config {
   pub const COMPILED_FEATURES: &[(&str, bool)] = &[
     ("runtime", cfg!(feature = "runtime")),
     ("builder", cfg!(feature = "builder")),
-    ("integrity", cfg!(feature = "integrity")),
     ("server", cfg!(feature = "server")),
     ("http", cfg!(feature = "http")),
     ("timer", cfg!(feature = "timer")),
@@ -616,7 +614,7 @@ pub mod config {
   /// Returns optional `full-services` Cargo feature names that are not enabled in this build.
   #[cfg(not(target_arch = "wasm32"))]
   pub fn disabled_optional_features() -> Vec<&'static str> {
-    COMPILED_FEATURES[3..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
+    COMPILED_FEATURES[2..].iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
   }
 }
 
@@ -3746,11 +3744,7 @@ pub mod include {
       }
 
       pub fn validate_decl_wasm_config(spec: &str, cfg: Option<&ConfigValue>, schema: &WasmConfigSchema) -> Result<(), CoreError> {
-        let entries = match cfg {
-          Some(v) if !matches!(v, ConfigValue::Null) => lower_config_value_to_entries(v)?,
-          _ => Vec::new(),
-        };
-        schema.validate_config_entries(spec, &entries).map_err(|e| merr(spec, e))
+        schema.validate_config_value(spec, cfg).map_err(|e| merr(spec, e))
       }
 
       // ── Runtime WASM plugin table & spawner ─────────────────────────────────
@@ -3970,7 +3964,7 @@ pub mod include {
         let loader = wasm.loader()?;
         let (path, manifest) = prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
         let manifest = Arc::new(manifest);
-        let inject = merge_component_inject(&manifest.to_inject(), decl_inject);
+        let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject);
         let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned()));
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_cfg| {
           let shared = Arc::clone(&shared);
@@ -5039,7 +5033,6 @@ pub mod diagnostics {
 
   /// ML-DSA-65 keygen/signing/verification with zeroization and symlink-safe atomic key
   /// writes, plus WIT contract, JSON Schema, and WASM plugin manifest tooling.
-  #[cfg(feature = "integrity")]
   pub mod integrity {
     pub use crate::runtime::diagnostics::DEFAULT_WIT_VERSION;
     #[cfg(not(target_arch = "wasm32"))]
@@ -6560,7 +6553,7 @@ pub mod worker {
       use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
       use crate::cli::internal::write_file_atomic;
       use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-      use crate::runtime::config::{EnvLoadOptions, SignalKind, WorkerConfig, load_wasm_manifest_file};
+      use crate::runtime::config::{EnvLoadOptions, WorkerConfig, load_wasm_manifest_file};
       use crate::runtime::diagnostics::load_trust_store_from_paths;
       use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
       use crate::runtime::worker::supervisor::ShutdownSignals;
@@ -6901,31 +6894,34 @@ pub mod worker {
             wasm_manifests,
             ..Default::default()
           };
-          let include = Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone()).await.map_err(StartupError::boot)?;
-          include.settle().await.map_err(StartupError::boot)?;
-          let (watched_env_paths, env_watches, env_watch_task) = if config.watch {
+          let (watched_env_paths, mut env_watches, env_watch_rx) = if config.watch {
             let (confined_paths, by_dir) = collect_confined_env_watch_targets(cfg_dir, &config.env, &penv, logger);
-            let (watches, task) = if !by_dir.is_empty() {
-              spawn_env_watcher(&fs, by_dir, cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone())
-            } else {
-              (Vec::new(), None)
-            };
-            (confined_paths, watches, task)
+            let (watches, rx) = arm_env_watchers(&fs, by_dir);
+            (confined_paths, watches, rx)
           } else {
             (Vec::new(), Vec::new(), None)
           };
+          let include = match Include::start_with_wasm_loader(ctx.clone(), fs.clone(), icfg, components, loader.clone()).await {
+            Ok(inc) => inc,
+            Err(e) => {
+              dispose_env_watches(&mut env_watches);
+              return Err(StartupError::boot(e));
+            }
+          };
+          if let Err(e) = include.settle().await {
+            dispose_env_watches(&mut env_watches);
+            return Err(StartupError::boot(e));
+          }
+          let env_watch_task = env_watch_rx.map(|rx| spawn_env_watcher_task(rx, cfg_str, config.env.clone(), penv, include.clone(), Arc::clone(&bridges.live_env), env_reload.clone(), logger.clone()));
           let ledger_out = config.ledger_out.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(|raw| crate::cli::internal::resolve_relative_path(&base_dir, raw));
           Ok(Self { ctx, include, loader, bridges, env_reload, logger: logger.clone(), ledger_out, _fs_mount: fs_mount, watched_env_paths, env_watches, env_watch_task })
         }
 
-        pub async fn shutdown(mut self, _signal: Option<SignalKind>) {
+        pub async fn shutdown(mut self) {
           if let Some(task) = self.env_watch_task.take() {
             task.abort();
           }
-          for (w, unsub) in self.env_watches.drain(..) {
-            unsub();
-            w.dispose();
-          }
+          dispose_env_watches(&mut self.env_watches);
           let template_ledger = self.ledger_out.is_some().then(|| self.snapshot_template_ledger()).flatten();
           let _ = self.include.dispose().await;
           let _ = self.ctx.fiber().dispose().await;
@@ -6993,11 +6989,14 @@ pub mod worker {
         (watched_paths, by_dir)
       }
 
-      #[allow(clippy::too_many_arguments)]
-      fn spawn_env_watcher(
-        fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>, cfg_str: String, env_opts: EnvLoadOptions, penv: BTreeMap<String, String>, include: Include, live_env: LiveEnvMap,
-        env_reload: EnvReloadRegistry, logger: Logger,
-      ) -> (Vec<EnvWatchHandle>, Option<JoinHandle<()>>) {
+      fn dispose_env_watches(watches: &mut Vec<EnvWatchHandle>) {
+        for (w, unsub) in watches.drain(..) {
+          unsub();
+          w.dispose();
+        }
+      }
+
+      fn arm_env_watchers(fs: &Fs, by_dir: HashMap<PathBuf, HashSet<String>>) -> (Vec<EnvWatchHandle>, Option<mpsc::Receiver<()>>) {
         if by_dir.is_empty() {
           return (Vec::new(), None);
         }
@@ -7024,10 +7023,14 @@ pub mod worker {
           }
         }
         drop(tx);
-        if handles.is_empty() {
-          return (Vec::new(), None);
-        }
-        let task = tokio::spawn(async move {
+        if handles.is_empty() { (Vec::new(), None) } else { (handles, Some(rx)) }
+      }
+
+      #[allow(clippy::too_many_arguments)]
+      fn spawn_env_watcher_task(
+        rx: mpsc::Receiver<()>, cfg_str: String, env_opts: EnvLoadOptions, penv: BTreeMap<String, String>, include: Include, live_env: LiveEnvMap, env_reload: EnvReloadRegistry, logger: Logger,
+      ) -> JoinHandle<()> {
+        tokio::spawn(async move {
           let deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
           run_debounced_channel_loop(rx, Arc::new(AtomicBool::new(false)), deb, move |_batch| {
             let (cfg_str, env_opts, penv, include, live_env, env_reload, logger) =
@@ -7037,12 +7040,13 @@ pub mod worker {
                 Ok(res) => {
                   let next_map = Arc::new(res.loaded.env.as_map().clone());
                   let ienv: HashMap<String, String> = next_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+                  let prev_map = std::mem::replace(&mut *cordis_core::lock::write(&live_env), next_map);
                   match include.refresh_with_env(Arc::new(ienv)).await {
                     Ok(()) => {
-                      *cordis_core::lock::write(&live_env) = next_map;
                       env_reload.reload_all().await;
                     }
                     Err(err) => {
+                      *cordis_core::lock::write(&live_env) = prev_map;
                       logger.error(vec![format!("failed to refresh config after .env reload: {err}").into()]);
                     }
                   }
@@ -7055,8 +7059,7 @@ pub mod worker {
             }
           })
           .await;
-        });
-        (handles, Some(task))
+        })
       }
 
       /// Runs a Cordis worker in-process until a shutdown signal is received.
@@ -7068,8 +7071,8 @@ pub mod worker {
         let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
         let svc = build_logger(&config)?;
         let rt = NativeRuntime::boot_with_env(&config, &svc.logger("cordis"), base_process_env).await?;
-        let sig = signals.recv().await;
-        rt.shutdown(Some(sig)).await;
+        let _ = signals.recv().await;
+        rt.shutdown().await;
         Ok(0)
       }
 
@@ -7096,7 +7099,7 @@ pub mod worker {
         let start = IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() });
         if let Err(err) = write_frame(&mut stream, &start, DEFAULT_MAX_FRAME_SIZE).await {
           eprintln!("cordis worker ipc error: {err}");
-          rt.shutdown(None).await;
+          rt.shutdown().await;
           return Ok(1);
         }
         let (mut rd, mut wr) = stream.into_split();
@@ -7120,30 +7123,30 @@ pub mod worker {
                 } => {
                     let hb = IpcMessage::Heartbeat(HeartbeatPayload { timestamp_ms: now_epoch_ms() });
                     if write_frame(&mut wr, &hb, DEFAULT_MAX_FRAME_SIZE).await.is_err() {
-                        rt.shutdown(None).await;
+                        rt.shutdown().await;
                         return Ok(0);
                     }
                 }
                 sig = signals.recv() => {
                     let _ = write_frame(&mut wr, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), DEFAULT_MAX_FRAME_SIZE).await;
-                    rt.shutdown(Some(sig)).await;
+                    rt.shutdown().await;
                     return Ok(0);
                 }
             }
           };
           match msg {
-            Ok(Some(IpcMessage::Exit(ExitPayload { signal, .. }))) => {
-              rt.shutdown(signal).await;
+            Ok(Some(IpcMessage::Exit(ExitPayload { .. }))) => {
+              rt.shutdown().await;
               return Ok(0);
             }
             Ok(None) => {
-              rt.shutdown(None).await;
+              rt.shutdown().await;
               return Ok(0);
             }
             Ok(_) => {}
             Err(err) => {
               eprintln!("cordis worker ipc error: {err}");
-              rt.shutdown(None).await;
+              rt.shutdown().await;
               return Ok(1);
             }
           }

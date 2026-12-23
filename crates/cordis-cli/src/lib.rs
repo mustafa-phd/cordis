@@ -31,7 +31,7 @@ pub use cli::{CORDIS_VERSION, CliError, extract_global_cwd, format_error, genera
 pub use cli::{CliAction, GraphFormat, parse_args};
 #[cfg(feature = "runtime")]
 pub use runtime::config::{EnvLoadOptions, WorkerConfig};
-#[cfg(all(feature = "integrity", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use runtime::diagnostics::integrity::{run_keygen, run_manifest, run_schema, run_schema_file, run_sign_ledger, run_sign_wasm, run_verify_ledger, run_verify_wasm, run_wit};
 #[cfg(feature = "runtime")]
 pub use runtime::diagnostics::{ConfigOutput, format_check_report, format_dependency_graph, format_doctor_report, format_info};
