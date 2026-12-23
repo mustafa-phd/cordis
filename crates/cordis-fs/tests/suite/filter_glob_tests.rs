@@ -748,3 +748,86 @@ fn glob_matcher_static_prefix_max_depth_and_can_match_under() {
   let dangling = GlobMatcher::try_new(&[r"a/b\".into()]).unwrap();
   assert!(!dangling.can_match_under("a"));
 }
+
+#[test]
+fn glob_single_segment_wildcards_and_globstar_edge_cases() {
+  // Single-segment '*' must never cross '/'
+  let star_root = GlobPattern::compile("*.rs");
+  assert!(star_root.matches("lib.rs"));
+  assert!(star_root.matches(".rs"));
+  assert!(!star_root.matches("src/lib.rs"));
+  assert!(!star_root.matches("a/b/lib.rs"));
+
+  let star_mid = GlobPattern::compile("src/*/mod.rs");
+  assert!(star_mid.matches("src/a/mod.rs"));
+  assert!(star_mid.matches("src//mod.rs"));
+  assert!(!star_mid.matches("src/mod.rs"));
+  assert!(!star_mid.matches("src/a/b/mod.rs"));
+
+  // Non-standalone '**' and '***' remain single-segment wildcards
+  let inline_stars = GlobPattern::compile("a**b");
+  assert!(inline_stars.matches("ab"));
+  assert!(inline_stars.matches("axxxb"));
+  assert!(!inline_stars.matches("a/b"));
+  assert!(!inline_stars.matches("a/x/b"));
+
+  let triple_star = GlobPattern::compile("***");
+  assert!(triple_star.matches(""));
+  assert!(triple_star.matches("segment"));
+  assert!(!triple_star.matches("a/b"));
+
+  // '?' matches exactly one Unicode scalar value and never crosses '/'
+  let q_pat = GlobPattern::compile("a?c");
+  assert!(q_pat.matches("abc"));
+  assert!(q_pat.matches("aéc"));
+  assert!(q_pat.matches("a🦀c"));
+  assert!(!q_pat.matches("a/c"));
+  assert!(!q_pat.matches("ac"));
+  assert!(!q_pat.matches("abbc"));
+  assert!(!GlobPattern::compile("a??c").matches("a🦀c"));
+
+  // Zero-segment, single-segment, and multi-segment '**'
+  let lead_gs = GlobPattern::compile("**/foo?.rs");
+  assert!(lead_gs.matches("foo1.rs"));
+  assert!(lead_gs.matches("a/foo2.rs"));
+  assert!(lead_gs.matches("a/b/c/foo🦀.rs"));
+  assert!(!lead_gs.matches("a/foo.rs"));
+  assert!(!lead_gs.matches("barfoo1.rs"));
+
+  let mid_gs = GlobPattern::compile("src/**/test_*.rs");
+  assert!(mid_gs.matches("src/test_a.rs"));
+  assert!(mid_gs.matches("src/x/test_a.rs"));
+  assert!(mid_gs.matches("src/x/y/z/test_a.rs"));
+  assert!(!mid_gs.matches("src/x/test_a/b.rs"));
+  assert!(!mid_gs.matches("src2/test_a.rs"));
+
+  let trail_gs = GlobPattern::compile("crates/**");
+  assert!(trail_gs.matches("crates"));
+  assert!(trail_gs.matches("crates/cordis-fs"));
+  assert!(trail_gs.matches("crates/cordis-fs/src/lib.rs"));
+  assert!(!trail_gs.matches("crates2/cordis-fs"));
+
+  let multi_gs = GlobPattern::compile("a/**/b/**/c?.txt");
+  assert!(multi_gs.matches("a/b/c1.txt"));
+  assert!(multi_gs.matches("a/x/y/b/z/c2.txt"));
+  assert!(!multi_gs.matches("a/x/b/c12.txt"));
+  assert!(!multi_gs.matches("a/x/c1.txt"));
+
+  // GlobMatcher parity for single-segment '*', '?', and '**'
+  let gm = GlobMatcher::try_new(&["pkg/*/file_?.rs".into(), "docs/**/index.md".into(), "dist/**".into()]).unwrap();
+  assert!(gm.is_match("pkg/fs/file_a.rs"));
+  assert!(gm.is_match("pkg/fs/file_🦀.rs"));
+  assert!(!gm.is_match("pkg/a/b/file_a.rs"));
+  assert!(!gm.is_match("pkg/fs/file_ab.rs"));
+  assert!(gm.is_match("docs/index.md"));
+  assert!(gm.is_match("docs/a/b/index.md"));
+  assert!(gm.is_match("dist"));
+  assert!(gm.is_match("dist/a/b/c.js"));
+  assert!(!gm.is_match("dist2/a.js"));
+  assert!(gm.can_match_under("pkg"));
+  assert!(gm.can_match_under("pkg/fs"));
+  assert!(!gm.can_match_under("pkg/fs/sub"));
+  assert!(gm.can_match_under("docs/deep/nested"));
+  assert!(gm.can_match_under("dist/sub"));
+  assert!(!gm.can_match_under("other"));
+}
