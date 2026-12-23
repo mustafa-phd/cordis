@@ -634,34 +634,6 @@ pub mod static_files {
         )
     }
     #[cfg(not(target_arch = "wasm32"))]
-    fn decode_percent_strict(s: &str) -> Result<String, ()> {
-        if !s.as_bytes().contains(&b'%') {
-            return Ok(s.to_owned());
-        }
-        let (b, mut out, mut i, hx) = (
-            s.as_bytes(),
-            Vec::with_capacity(s.len()),
-            0,
-            cordis_core::hex_nibble,
-        );
-        while i < b.len() {
-            if b[i] == b'%' {
-                if i + 2 >= b.len() {
-                    return Err(());
-                }
-                let (Some(h), Some(l)) = (hx(b[i + 1]), hx(b[i + 2])) else {
-                    return Err(());
-                };
-                out.push((h << 4) | l);
-                i += 3;
-            } else {
-                out.push(b[i]);
-                i += 1;
-            }
-        }
-        String::from_utf8(out).map_err(|_| ())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
     fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
         let mut u = base.clone();
         if !segs.is_empty() {
@@ -684,7 +656,7 @@ pub mod static_files {
         if last.is_empty() {
             return None;
         }
-        let dec = decode_percent_strict(&last).ok()?;
+        let dec = cordis_fs::decode_percent_strict(&last)?;
         let mut ps = u.path_segments_mut().ok()?;
         ps.pop();
         ps.push(&format!("{dec}{ext}"));
@@ -732,7 +704,7 @@ pub mod static_files {
         } else {
             return next().await;
         };
-        let Ok(dec) = decode_percent_strict(sub_path) else {
+        let Some(dec) = cordis_fs::decode_percent_strict(sub_path) else {
             return reject(400, next).await;
         };
         let rel = dec.trim_start_matches('/');
@@ -853,7 +825,7 @@ pub mod static_files {
         for (k, v) in &st.cfg.headers {
             res.set_header(k, v.clone());
         }
-        if is_fresh(&req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
+        if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
             res.status(304).bytes(Vec::new());
             return Ok(None);
         }

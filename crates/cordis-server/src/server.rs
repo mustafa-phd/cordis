@@ -8,7 +8,7 @@ use crate::health::{
 use crate::http::compression::{
     apply_compression_headers, compress_bytes, compress_stream, select_compression,
 };
-use crate::http::{sanitize_header_value, to_json_vec};
+use crate::http::to_json_vec;
 use crate::inject::{InjectRequest, InjectResponse};
 use crate::protocol::*;
 use crate::route::{
@@ -20,7 +20,7 @@ use bytes::Bytes;
 use cordis_core::lock::{into_inner, lock, read, write};
 use cordis_core::{Context, EffectOutput, Service};
 use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use ntex::http::header::{HeaderName, HeaderValue};
+use ntex::http::header::CONNECTION;
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode};
 use ntex::web::{self, App, HttpRequest, HttpResponse, types::Payload};
 use ntex::{SharedCfg, time::Seconds};
@@ -1123,13 +1123,12 @@ async fn handle_ntex_request(
     nreq: HttpRequest,
     mut payload: Payload,
 ) -> HttpResponse {
-    let (mut headers, mut hbytes) = (Headers::new(), 0usize);
-    for (k, v) in nreq.headers() {
-        hbytes = hbytes.saturating_add(k.as_str().len() + v.as_bytes().len() + 4);
-        if let Ok(val) = v.to_str() {
-            headers.append(k.as_str(), val);
-        }
-    }
+    let hbytes = nreq.headers().iter().fold(0usize, |acc, (k, v)| {
+        acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)
+    });
+    let headers = Headers {
+        inner: nreq.headers().clone(),
+    };
     let inc = if matches!(payload.0, ntex::http::Payload::None) {
         IncomingBody::Empty
     } else {
@@ -1172,16 +1171,13 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
     };
     type BoxErr = std::rc::Rc<dyn std::error::Error>;
     let code = StatusCode::from_u16(resp.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let (mut b, mut close) = (HttpResponse::builder(code), resp.force_close);
-    for (k, v) in resp.headers.iter() {
-        close |= k.eq_ignore_ascii_case("connection") && v.eq_ignore_ascii_case("close");
-        if let (Ok(n), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&sanitize_header_value(v)),
-        ) {
-            b.header(n, val);
-        }
-    }
+    let mut b = HttpResponse::builder(code);
+    let close = resp.force_close
+        || resp
+            .headers
+            .inner
+            .get_all(CONNECTION)
+            .any(|v| v.as_bytes().eq_ignore_ascii_case(b"close"));
     let mut r = match resp.body {
         FinalizedBody::Empty => b.build(),
         FinalizedBody::Head {
@@ -1211,6 +1207,7 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
             }
         }
     };
+    *r.headers_mut() = resp.headers.inner;
     if close {
         r.head_mut().set_connection_type(ConnectionType::Close);
     }
