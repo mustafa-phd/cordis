@@ -131,6 +131,8 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     (BuiltinTemplate::WasmPluginCpp, "cpp", "standard"),
     (BuiltinTemplate::WasmPluginGo, "go", "standard"),
     (BuiltinTemplate::WasmPluginPython, "python", "polyglot"),
+    (BuiltinTemplate::WasmPluginJs, "javascript", "polyglot"),
+    (BuiltinTemplate::WasmPluginTs, "typescript", "polyglot"),
   ];
 
   for &(tpl, expected_toolchain, expected_profile) in wasm_templates {
@@ -143,6 +145,8 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(yml.contains("source: ."), "{} cordis.yml must set source: .", tpl.name());
     assert!(yml.contains(&format!("toolchain: {expected_toolchain}")), "{} cordis.yml must set toolchain: {expected_toolchain}", tpl.name());
     assert!(yml.contains(&format!("profile: {expected_profile}")), "{} cordis.yml must set profile: {expected_profile}", tpl.name());
+    assert!(yml.contains("allowed_provides: [{{project_name}}]"), "{} cordis.yml must declare allowed_provides: [{{{{project_name}}}}]", tpl.name());
+    assert!(yml.contains("allowed_events: [lifecycle:disposed]"), "{} cordis.yml must declare allowed_events: [lifecycle:disposed]", tpl.name());
 
     for file in tpl.files() {
       for forbidden in

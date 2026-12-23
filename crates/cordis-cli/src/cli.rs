@@ -743,12 +743,12 @@ mod runtime_actions {
       c.ledger_out = Some(trimmed.to_owned());
     }
     if let Some(pr) = p.opt("wasm-profile") {
-      c.wasm_profile = match pr.to_ascii_lowercase().as_str() {
+      c.wasm_profile = Some(match pr.to_ascii_lowercase().as_str() {
         "minimal" | "strict" => WasmResourceProfile::Minimal,
         "standard" | "balanced" => WasmResourceProfile::Standard,
         "polyglot" | "permissive" => WasmResourceProfile::Polyglot,
         _ => return Err(syn(cmd, format!("invalid wasm profile `{pr}`"))),
-      };
+      });
     }
     c.wasm_plugins = p.wasm(cmd, c.wasm_plugins)?;
     c.wasm_manifests.extend(p.list("wasm-manifest"));

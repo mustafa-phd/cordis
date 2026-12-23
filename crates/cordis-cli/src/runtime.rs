@@ -358,7 +358,7 @@ pub mod config {
     pub daemon: DaemonConfig,
     pub watch: bool,
     pub log_level: Option<String>,
-    pub wasm_profile: WasmResourceProfile,
+    pub wasm_profile: Option<WasmResourceProfile>,
     pub wasm_plugins: Vec<String>,
     pub wasm_manifests: Vec<String>,
     pub wasm_inject: Vec<String>,
@@ -444,7 +444,7 @@ pub mod config {
         daemon: DaemonConfig::default(),
         watch: false,
         log_level: None,
-        wasm_profile: WasmResourceProfile::default(),
+        wasm_profile: None,
         wasm_plugins: Vec::new(),
         wasm_manifests: Vec::new(),
         wasm_inject: Vec::new(),
@@ -6662,7 +6662,7 @@ pub mod worker {
       use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
       use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
       use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
-      use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore};
+      use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmResourceProfile, WasmTrustPolicy, WasmTrustStore};
       use cordis_spec::ConfigValue;
       use tokio::net::UnixStream;
       use tokio::sync::mpsc;
@@ -6674,9 +6674,9 @@ pub mod worker {
       use crate::cli::env::loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
       use crate::cli::internal::write_file_atomic;
       use crate::cli::internal::{ConfineError, canonicalize_under_canon_root, has_traversal_or_abs};
-      use crate::runtime::config::{EnvLoadOptions, WorkerConfig, load_wasm_manifest_file};
+      use crate::runtime::config::{EnvLoadOptions, WorkerConfig, load_wasm_manifest_file, walk_config_objects};
       use crate::runtime::diagnostics::load_trust_store_from_paths;
-      use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions};
+      use crate::runtime::include::{ComponentMap, Include, IncludeConfig, PatchOptions, resolve_config_sync};
       use crate::runtime::worker::supervisor::ShutdownSignals;
       use crate::runtime::worker::supervisor::ipc::{
         DEFAULT_MAX_FRAME_SIZE, ExitPayload, HeartbeatPayload, IpcError, IpcMessage, StartPayload,
@@ -6754,6 +6754,43 @@ pub mod worker {
         };
         let dir = crate::cli::internal::parent_dir_or_dot(config_file_path);
         candidates.into_iter().map(|c| crate::cli::internal::resolve_relative_path(dir, c)).collect()
+      }
+
+      fn profile_rank(p: WasmResourceProfile) -> u8 {
+        match p {
+          WasmResourceProfile::Minimal => 0,
+          WasmResourceProfile::Standard => 1,
+          WasmResourceProfile::Polyglot => 2,
+        }
+      }
+
+      fn resolve_worker_wasm_profile(
+        config: &WorkerConfig, cfg_path: &Path, env_res: &crate::cli::env::loader::CliEnvResult, wasm_manifests: &HashMap<String, WasmPluginManifest>,
+      ) -> WasmResourceProfile {
+        if let Some(explicit) = config.wasm_profile {
+          return explicit;
+        }
+        let mut highest = WasmResourceProfile::Minimal;
+        for m in wasm_manifests.values() {
+          if let Some(p) = m.profile
+            && profile_rank(p) > profile_rank(highest)
+          {
+            highest = p;
+          }
+        }
+        if let Ok(resolved) = resolve_config_sync(cfg_path, env_res, config.env.env_prefix.as_deref(), &config.config_overrides) {
+          let _ = walk_config_objects(&resolved.value, &["plugins", "wasm_plugins", "wasmPlugins"], &mut |_, es, disabled| -> Result<(), ()> {
+            if !disabled
+              && let Some(raw) = es.get("profile").and_then(ConfigValue::as_str)
+              && let Some(p) = WasmResourceProfile::parse(raw)
+              && profile_rank(p) > profile_rank(highest)
+            {
+              highest = p;
+            }
+            Ok(())
+          });
+        }
+        highest
       }
 
       fn build_cli_wasm_patches(config: &WorkerConfig, base_dir: &Path, cfg_dir: &Path) -> Result<(Vec<PatchOptions>, HashMap<String, WasmPluginManifest>), StartupError> {
@@ -6947,7 +6984,10 @@ pub mod worker {
           let cfg_dir = crate::cli::internal::non_empty_parent(&cfg_path).unwrap_or(&base_dir);
           let penv = base_process_env.cloned().unwrap_or_else(|| std::env::vars().collect());
           let cfg_str = cfg_path.to_string_lossy().into_owned();
-          let env_map = Arc::new(load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?.loaded.env.as_map().clone());
+          let env_res = load_cli_env_for_config_with_process_env(&cfg_str, &config.env, &penv).map_err(StartupError::boot)?;
+          let env_map = Arc::new(env_res.loaded.env.as_map().clone());
+          let (patches, wasm_manifests) = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
+          let effective_profile = resolve_worker_wasm_profile(config, &cfg_path, &env_res, &wasm_manifests);
           let base_dir_canon = std::fs::canonicalize(&base_dir).unwrap_or_else(|_| base_dir.clone());
           let base_url = Url::from_directory_path(&base_dir_canon).map_err(|()| StartupError::boot(format!("invalid base directory: {}", base_dir_canon.display())))?;
           let (ctx, fs) = (Context::new(), Fs::with_base_url(base_url.clone()).map_err(StartupError::boot)?);
@@ -6958,7 +6998,7 @@ pub mod worker {
           ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
 
           let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
-          let limits = WasmResourceLimits::from_profile(config.wasm_profile);
+          let limits = WasmResourceLimits::from_profile(effective_profile);
           let sink_logger = logger.clone();
           let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |plugin, level, msg| {
             let mut ch = sink_logger.clone();
@@ -7000,7 +7040,6 @@ pub mod worker {
             #[cfg(feature = "http")]
             Some(bridges.http_bridge.clone()),
           );
-          let (patches, wasm_manifests) = build_cli_wasm_patches(config, &base_dir, cfg_dir)?;
           let ienv: HashMap<String, String> = env_map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
           let env_prefix = config.env.env_prefix.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned);
           let icfg = IncludeConfig {

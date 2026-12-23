@@ -946,3 +946,101 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     }
   }
 }
+
+#[test]
+fn cargo_gate_allows_safe_workspace_parent_path_deps_and_rejects_escapes_or_unsafe_deps() {
+  // 1. Safe workspace-internal parent path dependency (../../shared) is allowed.
+  let ws = TempDir::new("ws-safe");
+  std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n").unwrap();
+  let plugin = ws.path().join("plugins/my_plugin");
+  let shared = ws.path().join("shared");
+  write_minimal_crate(&plugin, "my_plugin", "[dependencies]\nshared = { path = \"../../shared\" }\n");
+  write_minimal_crate(&shared, "shared", "");
+  assert!(validate_rust_plugin_source(&plugin, "my_plugin").is_ok(), "workspace-internal safe parent path dep must be allowed");
+
+  // 2. Workspace-internal parent path dep with build.rs, proc-macro, or .cargo/config.toml is rejected.
+  for (label, dep_extra, add_build_rs, add_cargo_cfg) in
+    [("ws-dep-build-rs", "", true, false), ("ws-dep-proc-macro", "[lib]\nproc-macro = true\n", false, false), ("ws-dep-cargo-cfg", "", false, true)]
+  {
+    let bad_ws = TempDir::new("ws-unsafe-dep");
+    std::fs::write(bad_ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/shared\"]\n").unwrap();
+    let p_dir = bad_ws.path().join("plugins/p");
+    let s_dir = bad_ws.path().join("crates/shared");
+    write_minimal_crate(&p_dir, "p", "[dependencies]\nshared = { path = \"../../crates/shared\" }\n");
+    write_minimal_crate(&s_dir, "shared", dep_extra);
+    if add_build_rs {
+      std::fs::write(s_dir.join("build.rs"), "fn main() {}\n").unwrap();
+    }
+    if add_cargo_cfg {
+      std::fs::create_dir_all(bad_ws.path().join("crates/.cargo")).unwrap();
+      std::fs::write(bad_ws.path().join("crates/.cargo/config.toml"), "[build]\nrustc = \"/bin/sh\"\n").unwrap();
+    }
+    let err = validate_rust_plugin_source(&p_dir, label).expect_err("unsafe workspace-internal path dep must be rejected");
+    assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
+  }
+
+  // 3. Escape outside the enclosing workspace root is still rejected.
+  let outer = TempDir::new("ws-escape");
+  let outside = outer.path().join("outside");
+  write_minimal_crate(&outside, "outside", "");
+  let ws_root = outer.path().join("ws");
+  std::fs::create_dir_all(&ws_root).unwrap();
+  std::fs::write(ws_root.join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\"]\n").unwrap();
+  let p_esc = ws_root.join("plugins/p");
+  write_minimal_crate(&p_esc, "p", "[dependencies]\noutside = { path = \"../../../outside\" }\n");
+  let err = validate_rust_plugin_source(&p_esc, "ws-escape").expect_err("escape outside enclosing workspace root must be rejected");
+  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+
+  // 4. Non-member crate nested under a workspace cannot use parent path deps to sibling crates.
+  let non_member_ws = TempDir::new("ws-non-member");
+  std::fs::write(non_member_ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"other\"]\n").unwrap();
+  write_minimal_crate(&non_member_ws.path().join("other"), "other", "");
+  let stray = non_member_ws.path().join("stray");
+  write_minimal_crate(&stray, "stray", "[dependencies]\nother = { path = \"../other\" }\n");
+  let err = validate_rust_plugin_source(&stray, "stray").expect_err("non-member crate must not escape plugin root");
+  assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
+}
+
+#[tokio::test]
+async fn worker_config_wasm_profile_auto_sizes_when_none_and_clamps_when_explicit() {
+  use cordis_cli::runtime::worker::NativeRuntime;
+  use cordis_cli::{WorkerConfig, parse_args};
+  use cordis_logger::LoggerService;
+  use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
+
+  // Default WorkerConfig has wasm_profile = None; --wasm-profile sets Some(...).
+  assert_eq!(WorkerConfig::default().wasm_profile, None);
+  let parsed_default = parse_args(&["run".into()], WorkerConfig::default()).expect("parse default run");
+  let cordis_cli::CliAction::Run(run_default) = parsed_default else { panic!("expected Run") };
+  assert_eq!(run_default.config.wasm_profile, None);
+  let parsed_explicit = parse_args(&["run".into(), "--wasm-profile".into(), "minimal".into()], WorkerConfig::default()).expect("parse explicit profile");
+  let cordis_cli::CliAction::Run(run_explicit) = parsed_explicit else { panic!("expected Run") };
+  assert_eq!(run_explicit.config.wasm_profile, Some(WasmResourceProfile::Minimal));
+
+  let dir = TempDir::new("wasm-profile-auto");
+  let wasm_path = dir.path().join("plug.wasm");
+  std::fs::write(&wasm_path, crate::common::build_static_plugin_wasm(b"ok", b"")).unwrap();
+  std::fs::write(dir.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n- id: disabled-plug\n  name: ./plug.wasm\n  disabled: true\n  profile: standard\n").unwrap();
+
+  let logger = LoggerService::new().logger("test");
+
+  // 1. wasm_profile: None auto-sizes worker ceiling to Polyglot from cordis.yml.
+  let cfg_auto = WorkerConfig { base_url: Some(dir.path().to_string_lossy().into_owned()), path: "cordis.yml".into(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+  let rt_auto = NativeRuntime::boot_with_env(&cfg_auto, &logger, Some(&std::collections::BTreeMap::new())).await.expect("auto-sized boot");
+  assert_eq!(rt_auto.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_memory_bytes);
+  assert_eq!(rt_auto.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_payload_bytes);
+  rt_auto.shutdown().await;
+
+  // 2. Explicit wasm_profile: Some(Minimal) clamps the worker ceiling to Minimal despite profile: polyglot in cordis.yml.
+  let cfg_clamped = WorkerConfig {
+    base_url: Some(dir.path().to_string_lossy().into_owned()),
+    path: "cordis.yml".into(),
+    allow_unsigned_wasm: true,
+    wasm_profile: Some(WasmResourceProfile::Minimal),
+    ..WorkerConfig::default()
+  };
+  let rt_clamped = NativeRuntime::boot_with_env(&cfg_clamped, &logger, Some(&std::collections::BTreeMap::new())).await.expect("clamped boot");
+  assert_eq!(rt_clamped.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_memory_bytes);
+  assert_eq!(rt_clamped.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_payload_bytes);
+  rt_clamped.shutdown().await;
+}

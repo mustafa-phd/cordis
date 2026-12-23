@@ -1710,23 +1710,25 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
 
 #[cfg(feature = "ssr")]
 #[tokio::test]
-async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
-  use cordis_cli::wasm_bridges::ssr::MAX_SSR_RENDER_DEPTH;
+async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
   use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{
-    RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHtmlNode, WasmPluginConfig, WasmPluginLoader, WasmResourceLimits,
-    WasmTrustPolicy,
+    RegisterHeadHookRequest, RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHeadElement, SsrHtmlNode,
+    WasmPluginConfig, WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy,
   };
 
-  fn build_chain_plugin_wasm(slot_name: &str, next_slot: Option<&str>) -> Vec<u8> {
-    let reg_payload = encode_postcard(&RegisterSlotProviderRequest { slot_name: slot_name.into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
+  fn build_reentrant_plugin_wasm(reg_method: &str, reg_payload: &[u8], next_slot: Option<&str>, head_mode: bool) -> Vec<u8> {
     let ok_leaf = encode_postcard(&"LEAF".to_owned()).unwrap();
-    let ok_pass = encode_postcard(&"OK".to_owned()).unwrap();
-    let ok_rejected = encode_postcard(&"DEPTH_REJECTED".to_owned()).unwrap();
+    let ok_pass = if head_mode { encode_postcard(&vec![SsrHeadElement::Meta { name: "reentry".into(), content: "PASSED".into() }]).unwrap() } else { encode_postcard(&"OK".to_owned()).unwrap() };
+    let ok_rejected = if head_mode {
+      encode_postcard(&vec![SsrHeadElement::Meta { name: "reentry".into(), content: "REENTRY_REJECTED".into() }]).unwrap()
+    } else {
+      encode_postcard(&"REENTRY_REJECTED".to_owned()).unwrap()
+    };
     let (next_req, on_call_body) = match next_slot {
       Some(next) => {
-        let req = encode_postcard(&RenderFragmentRequest { path: "/chain".into(), fragment: next.into(), props: Vec::new() }).unwrap();
+        let req = encode_postcard(&RenderFragmentRequest { path: "/reenter".into(), fragment: next.into(), props: Vec::new() }).unwrap();
         let body = format!(
           r#"
       (call $call (i32.const 512) (i32.const 3) (i32.const 560) (i32.const 15) (i32.const 1536) (i32.const {}) (i32.const 128))
@@ -1787,7 +1789,7 @@ async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
     (import "env" "memory" (memory 1))
     (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
     (data (i32.const 512) "ssr")
-    (data (i32.const 520) "register_slot_provider")
+    (data (i32.const 520) "{reg_method}")
     (data (i32.const 560) "render_fragment")
     (data (i32.const 1024) "{reg_hex}")
     (data (i32.const 1536) "{next_hex}")
@@ -1795,7 +1797,7 @@ async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
     (data (i32.const 2560) "{pass_hex}")
     (data (i32.const 3072) "{rej_hex}")
     (func (export "apply") (param i32 i32) (result i32)
-      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 22) (i32.const 1024) (i32.const {reg_len}) (i32.const 128))
+      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const {reg_method_len}) (i32.const 1024) (i32.const {reg_len}) (i32.const 128))
       (i32.store (i32.const 256) (i32.const 0))
       (i32.const 256)
     )
@@ -1820,7 +1822,9 @@ async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
   (export "cordis:plugin/guest@1.0.0" (instance $g))
 )
 "#,
-      reg_hex = crate::common::wasm_helpers::escape_wat_bytes(&reg_payload),
+      reg_method = reg_method,
+      reg_method_len = reg_method.len(),
+      reg_hex = crate::common::wasm_helpers::escape_wat_bytes(reg_payload),
       reg_len = reg_payload.len(),
       next_hex = crate::common::wasm_helpers::escape_wat_bytes(&next_req),
       leaf_hex = crate::common::wasm_helpers::escape_wat_bytes(&ok_leaf),
@@ -1828,7 +1832,7 @@ async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
       rej_hex = crate::common::wasm_helpers::escape_wat_bytes(&ok_rejected),
       on_call_body = on_call_body,
     );
-    wat::parse_str(&wat).expect("valid ssr chain WAT")
+    wat::parse_str(&wat).expect("valid ssr reentrant WAT")
   }
 
   let ctx = Context::new();
@@ -1837,41 +1841,53 @@ async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
   let _prov = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).expect("provide ssr rpc");
 
   let loader = WasmPluginLoader::new(WasmResourceLimits::default()).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let mut fibers = Vec::new();
   let leaf_obs = cordis_package_wasm::WasmPluginObserver::new();
-  let total_plugins = MAX_SSR_RENDER_DEPTH + 1;
-  for i in 0..total_plugins {
-    let slot = format!("slot_{i}");
-    let next = (i + 1 < total_plugins).then(|| format!("slot_{}", i + 1));
-    let wasm = build_chain_plugin_wasm(&slot, next.as_deref());
-    let compiled = loader.compile_bytes_async(format!("ssr-chain-{i}"), wasm).await.expect("compile chain plugin");
-    let comp: Component = if i + 1 == total_plugins {
-      loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_SSR]), Some(leaf_obs.clone()))
-    } else {
-      loader.into_component(compiled, Inject::from_names([SERVICE_SSR]))
-    };
-    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount chain plugin");
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-    fibers.push(fiber);
-  }
-  assert_eq!(bridge.slot_provider_count(), total_plugins);
 
-  // Starting at slot_0 reaches depth MAX_SSR_RENDER_DEPTH at plugin 7 -> render_fragment("slot_8") is rejected, so leaf plugin is never invoked.
-  let deep_req = encode_postcard(&RenderFragmentRequest { path: "/deep".into(), fragment: "slot_0".into(), props: Vec::new() }).unwrap();
-  let deep_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", deep_req).await.expect("outer render_fragment")).unwrap();
-  assert!(matches!(deep_resp.body, SsrFragmentBody::Nodes(ref nodes) if !nodes.is_empty()));
-  assert_eq!(leaf_obs.snapshot().invocation_count, 0, "leaf plugin beyond MAX_SSR_RENDER_DEPTH must not be invoked");
+  let reg_outer = encode_postcard(&RegisterSlotProviderRequest { slot_name: "slot_outer".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
+  let reg_leaf = encode_postcard(&RegisterSlotProviderRequest { slot_name: "slot_leaf".into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
+  let reg_head = encode_postcard(&RegisterHeadHookRequest { priority: 0, event_name: "head".into() }).unwrap();
 
-  // Starting at slot_1 (depth MAX_SSR_RENDER_DEPTH - 1 hops) stays within limit and invokes the leaf plugin.
-  let ok_req = encode_postcard(&RenderFragmentRequest { path: "/ok".into(), fragment: "slot_1".into(), props: Vec::new() }).unwrap();
-  let ok_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", ok_req).await.expect("bounded render_fragment")).unwrap();
-  assert_eq!(ok_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("OK".into())]));
-  assert_eq!(leaf_obs.snapshot().invocation_count, 1, "leaf plugin within MAX_SSR_RENDER_DEPTH must be invoked");
+  let outer_comp = loader.into_component(
+    loader.compile_bytes_async("ssr-outer", build_reentrant_plugin_wasm("register_slot_provider", &reg_outer, Some("slot_leaf"), false)).await.expect("compile outer"),
+    Inject::from_names([SERVICE_SSR]),
+  );
+  let leaf_comp: Component = loader.into_component_with_observer(
+    loader.compile_bytes_async("ssr-leaf", build_reentrant_plugin_wasm("register_slot_provider", &reg_leaf, None, false)).await.expect("compile leaf"),
+    Inject::from_names([SERVICE_SSR]),
+    Some(leaf_obs.clone()),
+  );
+  let head_comp = loader.into_component(
+    loader.compile_bytes_async("ssr-head", build_reentrant_plugin_wasm("register_head_hook", &reg_head, Some("slot_leaf"), true)).await.expect("compile head"),
+    Inject::from_names([SERVICE_SSR]),
+  );
 
-  for f in fibers.into_iter().rev() {
+  let f_outer = ctx.components().use_component_with(outer_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount outer");
+  let f_leaf = ctx.components().use_component_with(leaf_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount leaf");
+  let f_head = ctx.components().use_component_with(head_comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount head");
+  assert_eq!(f_outer.settle().await, FiberSnapshot::Active);
+  assert_eq!(f_leaf.settle().await, FiberSnapshot::Active);
+  assert_eq!(f_head.settle().await, FiberSnapshot::Active);
+  assert_eq!(bridge.slot_provider_count(), 2);
+  assert_eq!(bridge.head_hook_count(), 1);
+
+  // 1. Nested render_fragment from inside render_slot is rejected immediately (even at depth 1) AND nested render_fragment from inside collect_head_elements is rejected immediately.
+  let outer_req = encode_postcard(&RenderFragmentRequest { path: "/outer".into(), fragment: "slot_outer".into(), props: Vec::new() }).unwrap();
+  let outer_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", outer_req).await.expect("outer render_fragment")).unwrap();
+  assert_eq!(outer_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("REENTRY_REJECTED".into())]));
+  assert_eq!(outer_resp.head, vec![SsrHeadElement::Meta { name: "reentry".into(), content: "REENTRY_REJECTED".into() }]);
+  assert_eq!(leaf_obs.snapshot().invocation_count, 0, "leaf plugin must never be invoked via re-entrant render_fragment");
+
+  // 2. Direct non-reentrant render_fragment to slot_leaf succeeds normally.
+  let leaf_req = encode_postcard(&RenderFragmentRequest { path: "/leaf".into(), fragment: "slot_leaf".into(), props: Vec::new() }).unwrap();
+  let leaf_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", leaf_req).await.expect("leaf render_fragment")).unwrap();
+  assert_eq!(leaf_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("LEAF".into())]));
+  assert_eq!(leaf_obs.snapshot().invocation_count, 1, "direct leaf render_fragment must succeed");
+
+  for f in [f_head, f_leaf, f_outer] {
     f.dispose().await.unwrap();
   }
   assert_eq!(bridge.slot_provider_count(), 0);
+  assert_eq!(bridge.head_hook_count(), 0);
 }
 
 #[cfg(all(feature = "ssr", feature = "server", feature = "timer"))]

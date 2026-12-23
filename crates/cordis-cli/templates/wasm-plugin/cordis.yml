@@ -10,5 +10,7 @@
   source: .
   toolchain: rust
   profile: standard
+  allowed_provides: [{{project_name}}]
+  allowed_events: [lifecycle:disposed]
   config:
     greeting: Hello

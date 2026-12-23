@@ -2644,14 +2644,35 @@ pub mod ssr {
   pub const MAX_GLOBAL_SLOT_PROVIDERS: usize = 512;
   pub const MAX_COLLECTED_HEAD_ELEMENTS: usize = 256;
   pub const MAX_COLLECTED_HEAD_BYTES: usize = 256 * 1024;
-  pub const MAX_SSR_RENDER_DEPTH: usize = 8;
+  pub const MAX_RENDERED_SLOT_BYTES: usize = 256 * 1024;
 
   tokio::task_local! {
-    static SSR_RENDER_DEPTH: usize;
+    static IN_SSR_RENDER: bool;
   }
 
-  fn current_ssr_depth() -> usize {
-    SSR_RENDER_DEPTH.try_with(|&d| d).unwrap_or(0)
+  fn in_ssr_render() -> bool {
+    IN_SSR_RENDER.try_with(|&active| active).unwrap_or(false)
+  }
+
+  fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes { s } else { &s[..s.floor_char_boundary(max_bytes)] }
+  }
+
+  fn escape_text_bounded(raw: &str, max_bytes: usize) -> String {
+    let escaped = escape_text(raw);
+    if escaped.len() <= max_bytes {
+      return escaped.into_owned();
+    }
+    let mut out = String::with_capacity(max_bytes);
+    let mut buf = [0u8; 4];
+    for ch in raw.chars() {
+      let piece = escape_text(ch.encode_utf8(&mut buf));
+      if out.len().saturating_add(piece.len()) > max_bytes {
+        break;
+      }
+      out.push_str(&piece);
+    }
+    out
   }
 
   type HeadDedupKey = (Option<u64>, i32, String);
@@ -2685,7 +2706,6 @@ pub mod ssr {
     handle_slot: Option<WasmPluginHandleSlot>,
   }
 
-  #[derive(Default)]
   struct SsrInner {
     head_hooks: super::OwnedBridgeTable<HeadHookEntry>,
     head_order: BTreeSet<(i32, u64)>,
@@ -2693,6 +2713,29 @@ pub mod ssr {
     slot_providers: super::OwnedBridgeTable<SlotProviderEntry>,
     slots_by_name: HashMap<String, BTreeSet<(i32, u64)>>,
     slot_dedup: HashMap<SlotDedupKey, u64>,
+    max_global_head_hooks: usize,
+    max_global_slot_providers: usize,
+    max_collected_head_elements: usize,
+    max_collected_head_bytes: usize,
+    max_rendered_slot_bytes: usize,
+  }
+
+  impl Default for SsrInner {
+    fn default() -> Self {
+      Self {
+        head_hooks: super::OwnedBridgeTable::default(),
+        head_order: BTreeSet::new(),
+        head_dedup: HashMap::new(),
+        slot_providers: super::OwnedBridgeTable::default(),
+        slots_by_name: HashMap::new(),
+        slot_dedup: HashMap::new(),
+        max_global_head_hooks: MAX_GLOBAL_HEAD_HOOKS,
+        max_global_slot_providers: MAX_GLOBAL_SLOT_PROVIDERS,
+        max_collected_head_elements: MAX_COLLECTED_HEAD_ELEMENTS,
+        max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
+        max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
+      }
+    }
   }
 
   impl SsrInner {
@@ -2745,6 +2788,31 @@ pub mod ssr {
       Self { inner: Arc::default(), next_id: Arc::new(AtomicU64::new(1)) }
     }
 
+    pub fn with_max_global_head_hooks(self, max: usize) -> Self {
+      lock(&self.inner).max_global_head_hooks = max;
+      self
+    }
+
+    pub fn with_max_global_slot_providers(self, max: usize) -> Self {
+      lock(&self.inner).max_global_slot_providers = max;
+      self
+    }
+
+    pub fn with_max_collected_head_elements(self, max: usize) -> Self {
+      lock(&self.inner).max_collected_head_elements = max;
+      self
+    }
+
+    pub fn with_max_collected_head_bytes(self, max: usize) -> Self {
+      lock(&self.inner).max_collected_head_bytes = max;
+      self
+    }
+
+    pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
+      lock(&self.inner).max_rendered_slot_bytes = max;
+      self
+    }
+
     pub fn head_hook_count(&self) -> usize {
       lock(&self.inner).head_hooks.len()
     }
@@ -2758,35 +2826,36 @@ pub mod ssr {
     }
 
     pub async fn collect_head_elements(&self, path: &str, title: &str) -> Vec<SsrHeadElement> {
-      let depth = current_ssr_depth();
-      if depth >= MAX_SSR_RENDER_DEPTH {
+      if in_ssr_render() {
         return Vec::new();
       }
-      let hooks: Vec<(String, WasmPluginHandleSlot)> = {
+      let (hooks, max_elements, max_bytes): (Vec<(String, WasmPluginHandleSlot)>, usize, usize) = {
         let g = lock(&self.inner);
-        g.head_order
+        let hooks = g
+          .head_order
           .iter()
           .filter_map(|&(_, id)| {
             let h = g.head_hooks.get(id)?;
             h.handle_slot.clone().map(|s| (h.event_name.clone(), s))
           })
-          .collect()
+          .collect();
+        (hooks, g.max_collected_head_elements, g.max_collected_head_bytes)
       };
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
       'outer: for (ev, slot) in hooks {
-        if out.len() >= MAX_COLLECTED_HEAD_ELEMENTS || total_bytes >= MAX_COLLECTED_HEAD_BYTES {
+        if out.len() >= max_elements || total_bytes >= max_bytes {
           break;
         }
         if let Some(handle) = slot.get()
-          && let Ok(els) = SSR_RENDER_DEPTH.scope(depth + 1, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title))).await
+          && let Ok(els) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &str), Vec<SsrHeadElement>>(SERVICE_SSR, &ev, &(path, title))).await
         {
           for el in els {
-            if out.len() >= MAX_COLLECTED_HEAD_ELEMENTS {
+            if out.len() >= max_elements {
               break 'outer;
             }
             let next_bytes = total_bytes.saturating_add(head_element_bytes(&el));
-            if next_bytes > MAX_COLLECTED_HEAD_BYTES {
+            if next_bytes > max_bytes {
               break 'outer;
             }
             total_bytes = next_bytes;
@@ -2797,31 +2866,31 @@ pub mod ssr {
       out
     }
 
-    async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<String> {
-      let depth = current_ssr_depth();
-      if depth >= MAX_SSR_RENDER_DEPTH {
+    async fn render_slot_raw(&self, slot_name: &str, props: &[u8]) -> Option<(String, usize)> {
+      if in_ssr_render() {
         return None;
       }
-      let providers: Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)> = {
+      let (providers, max_slot_bytes): (Vec<(SlotProviderSource, Option<WasmPluginHandleSlot>)>, usize) = {
         let g = lock(&self.inner);
         let order = g.slots_by_name.get(slot_name)?;
-        order
+        let providers = order
           .iter()
           .filter_map(|&(_, id)| {
             let p = g.slot_providers.get(id)?;
             Some((p.source.clone(), p.handle_slot.clone()))
           })
-          .collect()
+          .collect();
+        (providers, g.max_rendered_slot_bytes)
       };
       for (source, slot) in providers {
         match source {
-          SlotProviderSource::Text(text) => return Some(text),
+          SlotProviderSource::Text(text) => return Some((truncate_utf8(&text, max_slot_bytes).to_owned(), max_slot_bytes)),
           SlotProviderSource::Event(event_name) => {
             let Some(handle) = slot.and_then(|s| s.get()) else {
               continue;
             };
-            if let Ok(text) = SSR_RENDER_DEPTH.scope(depth + 1, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props))).await {
-              return Some(text);
+            if let Ok(text) = IN_SSR_RENDER.scope(true, handle.call_service_typed::<(&str, &[u8]), String>(SERVICE_SSR, &event_name, &(slot_name, props))).await {
+              return Some((truncate_utf8(&text, max_slot_bytes).to_owned(), max_slot_bytes));
             }
           }
         }
@@ -2830,7 +2899,7 @@ pub mod ssr {
     }
 
     pub async fn render_slot(&self, slot_name: &str, props: &[u8]) -> Option<String> {
-      self.render_slot_raw(slot_name, props).await.map(|text| escape_text(&text).into_owned())
+      self.render_slot_raw(slot_name, props).await.map(|(text, max_bytes)| escape_text_bounded(&text, max_bytes))
     }
   }
 
@@ -2860,7 +2929,8 @@ pub mod ssr {
             }
             let id = {
               let mut g = lock(&bridge.inner);
-              check_ssr_quota(&g.head_hooks, caller.owner_id(), MAX_GLOBAL_HEAD_HOOKS, caller.max_head_hooks_per_plugin(), "head hook")?;
+              let global_max = g.max_global_head_hooks;
+              check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
               g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned() });
               id
@@ -2882,7 +2952,8 @@ pub mod ssr {
             }
             let id = {
               let mut g = lock(&bridge.inner);
-              check_ssr_quota(&g.slot_providers, caller.owner_id(), MAX_GLOBAL_SLOT_PROVIDERS, caller.max_head_hooks_per_plugin(), "slot provider")?;
+              let global_max = g.max_global_slot_providers;
+              check_ssr_quota(&g.slot_providers, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "slot provider")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
               g.insert_slot_provider(id, caller.owner_id(), SlotProviderEntry { priority: req.priority, slot_name: req.slot_name, source: req.source, handle_slot: caller.plugin_handle().cloned() });
               id
@@ -2896,12 +2967,12 @@ pub mod ssr {
             encode_rpc(&UnregisterSlotProviderResponse { removed })
           }
           "render_fragment" => {
-            if current_ssr_depth() >= MAX_SSR_RENDER_DEPTH {
-              return Err(format!("SSR render recursion depth limit exceeded (max {MAX_SSR_RENDER_DEPTH})"));
+            if in_ssr_render() {
+              return Err("re-entrant SSR render_fragment call is forbidden".to_owned());
             }
             let req: RenderFragmentRequest = decode_rpc(&payload)?;
             let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
-              Some(text) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
+              Some((text, _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),
             };
             let head = bridge.collect_head_elements(&req.path, &req.fragment).await;
