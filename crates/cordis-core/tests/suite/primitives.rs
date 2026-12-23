@@ -230,6 +230,57 @@ fn concurrent_poll_drop_and_abort_race_safety() {
   }
 }
 
+#[tokio::test]
+async fn abort_signal_default_reason_idempotence_and_scoped_listeners() {
+  let ctrl = AbortController::new();
+  let sig = ctrl.signal();
+  assert!(!ctrl.is_aborted());
+  assert_eq!(sig.reason(), None);
+
+  let fired = Arc::new(AtomicUsize::new(0));
+  let dropped_sub = {
+    let f = Arc::clone(&fired);
+    sig.on_abort_scoped(move || {
+      f.fetch_add(1, Ordering::SeqCst);
+    })
+  };
+  assert_eq!(sig.listener_count(), 1);
+  drop(dropped_sub);
+  assert_eq!(sig.listener_count(), 0);
+
+  let seen_reason = Arc::new(std::sync::Mutex::new(String::new()));
+  let r_clone = Arc::clone(&seen_reason);
+  let f_clone = Arc::clone(&fired);
+  sig
+    .on_abort_with_reason_scoped(move |r| {
+      *r_clone.lock().unwrap() = r.to_owned();
+      f_clone.fetch_add(1, Ordering::SeqCst);
+    })
+    .detach();
+  assert_eq!(sig.listener_count(), 1);
+
+  ctrl.abort();
+  ctrl.abort_with_reason("ignored-second");
+  assert!(ctrl.is_aborted());
+  assert_eq!(sig.reason(), None);
+  assert_eq!(sig.listener_count(), 0);
+  assert_eq!(fired.load(Ordering::SeqCst), 1);
+  assert_eq!(*seen_reason.lock().unwrap(), "aborted");
+
+  // Pre-aborted futures resolve immediately with zero wakers.
+  sig.aborted().await;
+  assert_eq!(sig.aborted_with_reason().await, "aborted");
+  assert_eq!(sig.waker_count(), 0);
+
+  // Registering a listener after abort fires immediately with the resolved reason.
+  let post = Arc::new(std::sync::Mutex::new(String::new()));
+  let post_clone = Arc::clone(&post);
+  let _ = sig.on_abort_with_reason_scoped(move |r| {
+    *post_clone.lock().unwrap() = r.to_owned();
+  });
+  assert_eq!(*post.lock().unwrap(), "aborted");
+}
+
 // ---------------------------------------------------------------------------
 // Chain<T> arena, EventBus & Fiber high-churn scaling, ComponentRuntime order
 // ---------------------------------------------------------------------------

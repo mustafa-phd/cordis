@@ -846,7 +846,12 @@ impl EventBus {
       let mut cleanup = OnceCleanup(self, Vec::new());
       dispatch_typed_or_mixed!(lookup, scope, cleanup,
         typed: |f| if let Some(val) = f(payload)? { return Ok(Some(val)); },
-        mixed: |h| { let f = h.typed.downcast_ref::<TypedSync<E::Payload, Option<R>>>().ok_or_else(|| mismatch_err::<E>(h, 0, "bail output"))?; if let Some(val) = f(payload)? { return Ok(Some(val)); } }
+        mixed: |h| {
+          let f = h.typed.downcast_ref::<TypedSync<E::Payload, Option<R>>>().ok_or_else(|| mismatch_err::<E>(h, 0, "bail output"))?;
+          if let Some(val) = f(payload)? {
+            return Ok(Some(val));
+          }
+        }
       );
       Ok(None)
     })
@@ -1337,48 +1342,45 @@ impl RuntimeObservers {
 
 struct AbortInner {
   aborted: AtomicBool,
+  #[cfg(not(target_arch = "wasm32"))]
+  tx: tokio::sync::watch::Sender<Option<Option<String>>>,
+  #[cfg(target_arch = "wasm32")]
   reason: Mutex<Option<String>>,
   listeners: Mutex<FastHashMap<u64, AbortListener>>,
-  wakers: Mutex<Chain<Waker>>,
+  #[cfg(target_arch = "wasm32")]
+  wakers: Mutex<Vec<Waker>>,
 }
 impl AbortInner {
   fn new(aborted: bool) -> Arc<Self> {
-    Arc::new(Self { aborted: AtomicBool::new(aborted), reason: Mutex::new(None), listeners: Mutex::new(FastHashMap::default()), wakers: Mutex::new(Chain::new()) })
+    #[cfg(not(target_arch = "wasm32"))]
+    let tx = tokio::sync::watch::channel(aborted.then_some(None)).0;
+    Arc::new(Self {
+      aborted: AtomicBool::new(aborted),
+      #[cfg(not(target_arch = "wasm32"))]
+      tx,
+      #[cfg(target_arch = "wasm32")]
+      reason: Mutex::new(None),
+      listeners: Mutex::new(FastHashMap::default()),
+      #[cfg(target_arch = "wasm32")]
+      wakers: Mutex::new(Vec::new()),
+    })
+  }
+  #[inline]
+  fn is_aborted(&self) -> bool {
+    self.aborted.load(Ordering::SeqCst)
+  }
+  fn reason(&self) -> Option<String> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.tx.borrow().as_ref().and_then(Clone::clone)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      lock(&self.reason).clone()
+    }
   }
   fn resolved_reason(&self) -> String {
-    lock(&self.reason).clone().unwrap_or_else(|| "aborted".to_owned())
-  }
-  fn remove_waker(&self, waker_key: &mut Option<Key>) {
-    if let Some(k) = waker_key.take()
-      && !self.aborted.load(Ordering::SeqCst)
-    {
-      lock(&self.wakers).remove(k);
-    }
-  }
-  fn poll_aborted(&self, waker_key: &mut Option<Key>, cx: &mut TaskContext<'_>) -> bool {
-    if self.aborted.load(Ordering::SeqCst) {
-      if let Some(k) = waker_key.take() {
-        lock(&self.wakers).remove(k);
-      }
-      return true;
-    }
-    let mut wakers = lock(&self.wakers);
-    if self.aborted.load(Ordering::SeqCst) {
-      if let Some(k) = waker_key.take() {
-        wakers.remove(k);
-      }
-      return true;
-    }
-    if let Some(k) = *waker_key
-      && let Some(slot) = wakers.get_mut(k)
-    {
-      if !slot.will_wake(cx.waker()) {
-        *slot = cx.waker().clone();
-      }
-    } else {
-      *waker_key = Some(wakers.push_back(cx.waker().clone()));
-    }
-    false
+    self.reason().unwrap_or_else(|| "aborted".to_owned())
   }
 }
 
@@ -1423,21 +1425,28 @@ impl AbortSignal {
   }
   #[inline]
   pub fn is_aborted(&self) -> bool {
-    self.inner.aborted.load(Ordering::SeqCst)
+    self.inner.is_aborted()
   }
   pub fn reason(&self) -> Option<String> {
-    lock(&self.inner.reason).clone()
+    self.inner.reason()
   }
   pub fn listener_count(&self) -> usize {
     lock(&self.inner.listeners).len()
   }
   #[doc(hidden)]
   pub fn waker_count(&self) -> usize {
-    lock(&self.inner.wakers).len()
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      if self.is_aborted() { 0 } else { self.inner.tx.receiver_count() }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      lock(&self.inner.wakers).len()
+    }
   }
   #[doc(hidden)]
   pub fn waker_slot_count(&self) -> usize {
-    lock(&self.inner.wakers).slot_count()
+    self.waker_count()
   }
   pub fn ptr_eq(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.inner, &other.inner)
@@ -1452,10 +1461,10 @@ impl AbortSignal {
     self.on_abort_scoped(l).detach();
   }
   pub fn aborted(&self) -> AbortedFuture {
-    AbortedFuture { inner: Arc::clone(&self.inner), waker_key: None }
+    AbortedFuture(AbortWait::new(Arc::clone(&self.inner)))
   }
   pub fn aborted_with_reason(&self) -> AbortedReasonFuture {
-    AbortedReasonFuture { inner: Arc::clone(&self.inner), waker_key: None }
+    AbortedReasonFuture(AbortWait::new(Arc::clone(&self.inner)))
   }
   fn trigger(&self) {
     self.trigger_with_reason(None);
@@ -1480,23 +1489,33 @@ impl AbortSignal {
     sub
   }
   fn trigger_with_reason(&self, reason: Option<String>) {
+    #[cfg(not(target_arch = "wasm32"))]
+    let resolved = {
+      let mut resolved = None;
+      self.inner.tx.send_if_modified(|slot| {
+        if slot.is_some() {
+          return false;
+        }
+        resolved = Some(reason.as_deref().unwrap_or("aborted").to_owned());
+        *slot = Some(reason);
+        self.inner.aborted.store(true, Ordering::SeqCst);
+        true
+      });
+      let Some(resolved) = resolved else { return };
+      resolved
+    };
+    #[cfg(target_arch = "wasm32")]
     let resolved = {
       let mut rg = lock(&self.inner.reason);
       if self.inner.aborted.swap(true, Ordering::SeqCst) {
         return;
       }
-      reason
-        .inspect(|r| {
-          *rg = Some(r.clone());
-        })
-        .unwrap_or_else(|| "aborted".to_owned())
+      reason.inspect(|r| *rg = Some(r.clone())).unwrap_or_else(|| "aborted".to_owned())
     };
     let listeners: Vec<_> = lock(&self.inner.listeners).drain().map(|(_, v)| v).collect();
-    let mut wakers = std::mem::take(&mut *lock(&self.inner.wakers));
     listeners.into_iter().for_each(|l| _ = std::panic::catch_unwind(AssertUnwindSafe(|| l(&resolved))));
-    while let Some(w) = wakers.pop_back() {
-      w.wake();
-    }
+    #[cfg(target_arch = "wasm32")]
+    std::mem::take(&mut *lock(&self.inner.wakers)).into_iter().for_each(Waker::wake);
   }
 }
 
@@ -1523,33 +1542,72 @@ impl AbortController {
   }
 }
 
-macro_rules! impl_abort_fut {
-  ($name:ident, $out:ty, |$inner:ident| $val:expr) => {
-    pub struct $name {
-      inner: Arc<AbortInner>,
-      waker_key: Option<Key>,
-    }
-    impl Future for $name {
-      type Output = $out;
-      fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<$out> {
-        let this = self.get_mut();
-        if this.inner.poll_aborted(&mut this.waker_key, cx) {
-          let $inner = &this.inner;
-          Poll::Ready($val)
-        } else {
-          Poll::Pending
-        }
-      }
-    }
-    impl Drop for $name {
-      fn drop(&mut self) {
-        self.inner.remove_waker(&mut self.waker_key);
-      }
-    }
-  };
+struct AbortWait {
+  inner: Arc<AbortInner>,
+  #[cfg(not(target_arch = "wasm32"))]
+  waiter: Mutex<Option<BoxFuture<'static, ()>>>,
 }
-impl_abort_fut!(AbortedFuture, (), |_i| ());
-impl_abort_fut!(AbortedReasonFuture, String, |i| i.resolved_reason());
+impl AbortWait {
+  fn new(inner: Arc<AbortInner>) -> Self {
+    Self {
+      inner,
+      #[cfg(not(target_arch = "wasm32"))]
+      waiter: Mutex::new(None),
+    }
+  }
+  fn poll_ready(&mut self, cx: &mut TaskContext<'_>) -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let waiter = self.waiter.get_mut().unwrap_or_else(std::sync::PoisonError::into_inner);
+      if self.inner.is_aborted() {
+        *waiter = None;
+        return true;
+      }
+      let fut = waiter.get_or_insert_with(|| {
+        let mut rx = self.inner.tx.subscribe();
+        Box::pin(async move {
+          let _ = rx.wait_for(Option::is_some).await;
+        })
+      });
+      if fut.as_mut().poll(cx).is_ready() {
+        *waiter = None;
+        return true;
+      }
+      false
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      if self.inner.is_aborted() {
+        return true;
+      }
+      let mut wakers = lock(&self.inner.wakers);
+      if self.inner.is_aborted() {
+        return true;
+      }
+      if !wakers.iter().any(|w| w.will_wake(cx.waker())) {
+        wakers.push(cx.waker().clone());
+      }
+      false
+    }
+  }
+}
+
+pub struct AbortedFuture(AbortWait);
+impl Future for AbortedFuture {
+  type Output = ();
+  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
+    if self.get_mut().0.poll_ready(cx) { Poll::Ready(()) } else { Poll::Pending }
+  }
+}
+
+pub struct AbortedReasonFuture(AbortWait);
+impl Future for AbortedReasonFuture {
+  type Output = String;
+  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<String> {
+    let this = self.get_mut();
+    if this.0.poll_ready(cx) { Poll::Ready(this.0.inner.resolved_reason()) } else { Poll::Pending }
+  }
+}
 
 pub enum DisposerFn {
   Sync(Box<dyn FnOnce() -> Result<(), CoreError> + Send>),
