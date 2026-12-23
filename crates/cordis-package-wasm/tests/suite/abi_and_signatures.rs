@@ -548,7 +548,7 @@ mod host_abi_and_ledger {
     assert!(loader.verify_ledger().is_ok());
     let snap = loader.ledger_snapshot();
     assert_eq!(snap.len(), 1);
-    assert_eq!(snap.entries()[0].kind, "wasm.rejected");
+    assert_eq!(snap.iter().next().unwrap().kind, "wasm.rejected");
 
     // 2. Unsigned in-memory bytes -> UnsignedPluginRejected.
     let err = loader.compile_bytes_async("inline-unsigned", wasm_bytes.clone()).await.err().unwrap();
@@ -628,7 +628,7 @@ mod host_abi_and_ledger {
 
     let _ = fiber.dispose().await;
     assert!(dev_loader.verify_ledger().is_ok());
-    let kinds: Vec<String> = dev_loader.ledger_snapshot().entries().iter().map(|e| e.kind.clone()).collect();
+    let kinds: Vec<String> = dev_loader.ledger_snapshot().iter().map(|e| e.kind.clone()).collect();
     assert!(kinds.iter().any(|k| k == "wasm.load.unsigned"));
     assert!(kinds.iter().any(|k| k == "wasm.rejected"));
     assert!(kinds.iter().any(|k| k == "wasm.unload"));
@@ -755,7 +755,7 @@ mod host_abi_and_ledger {
 
     let snap = loader.ledger_snapshot();
     assert_eq!(snap.len(), before + 2);
-    for entry in &snap.entries()[before..] {
+    for entry in snap.iter().skip(before) {
       assert_eq!(entry.kind, "wasm.rejected");
     }
     assert!(loader.verify_ledger().is_ok());
@@ -938,7 +938,7 @@ mod host_abi_and_ledger {
     assert!(matches!(err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1), "expected DigestMismatch, got: {err:?}");
     let snap = strict_loader.ledger_snapshot();
     assert_eq!(snap.len(), before + 1);
-    assert_eq!(snap.entries()[before].kind, "wasm.rejected");
+    assert_eq!(snap.iter().nth(before).unwrap().kind, "wasm.rejected");
     assert!(strict_loader.verify_ledger().is_ok());
 
     // AllowUnsigned also enforces expected_blake3 pinning.
@@ -950,7 +950,7 @@ mod host_abi_and_ledger {
     assert!(matches!(dev_err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1));
     let dev_snap = dev_loader.ledger_snapshot();
     assert_eq!(dev_snap.len(), dev_before + 1);
-    assert_eq!(dev_snap.entries()[dev_before].kind, "wasm.rejected");
+    assert_eq!(dev_snap.iter().nth(dev_before).unwrap().kind, "wasm.rejected");
     assert!(dev_loader.verify_ledger().is_ok());
   }
 
@@ -974,7 +974,7 @@ mod host_abi_and_ledger {
     let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unsigned_override_manifest, None).err().expect("unsigned policy overrides must be rejected under Strict");
     assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "trust-test"), "expected UnsignedPluginRejected, got: {err:?}");
     assert_eq!(strict_loader.ledger_len(), before + 1);
-    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+    assert_eq!(strict_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
     // 2. Strict rejects unsigned compiled plugin even when manifest has no policy overrides.
     let plain_manifest = WasmPluginManifest::new("");
@@ -982,7 +982,7 @@ mod host_abi_and_ledger {
     let err = strict_loader.into_component_with_manifest(unsigned_compiled.clone(), &plain_manifest, None).err().expect("unsigned compiled plugin must be rejected under Strict");
     assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "unsigned-test"), "expected UnsignedPluginRejected with compiled name fallback, got: {err:?}");
     assert_eq!(strict_loader.ledger_len(), before + 1);
-    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+    assert_eq!(strict_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
     // 3. Unknown signature algorithm is rejected with IntegrityMismatch and recorded in ledger.
     let unknown_alg_manifest = WasmPluginManifest::new("trust-test").with_signature(WasmManifestSignature { algorithm: "ed25519".to_owned(), public_key: vec![1u8; 32], signature: vec![2u8; 64] });
@@ -990,7 +990,7 @@ mod host_abi_and_ledger {
     let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unknown_alg_manifest, None).err().expect("unknown signature algorithm must be rejected");
     assert!(matches!(err, WasmHostError::IntegrityMismatch { ref plugin_name, ref reason } if plugin_name == "trust-test" && reason.contains("ed25519")));
     assert_eq!(strict_loader.ledger_len(), before + 1);
-    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+    assert_eq!(strict_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
     // 4. Untrusted ML-DSA-65 manifest signature is rejected with IntegrityMismatch and recorded in ledger.
     let untrusted_sig = sign_manifest_inline(&untrusted_kp, &wasm_bytes, &unsigned_override_manifest);
@@ -999,7 +999,7 @@ mod host_abi_and_ledger {
     let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &untrusted_manifest, None).err().expect("untrusted manifest signature must be rejected");
     assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")));
     assert_eq!(strict_loader.ledger_len(), before + 1);
-    assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+    assert_eq!(strict_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
     // 5. Strict accepts signed compiled plugin with unsigned manifest that has no policy overrides (and matching expected_blake3).
     let pinned_plain_manifest = WasmPluginManifest::new("trust-test").with_expected_blake3(digest.to_hex());
@@ -1012,5 +1012,53 @@ mod host_abi_and_ledger {
     assert!(strict_loader.into_component_with_manifest(unsigned_compiled, &valid_signed_manifest, None).is_ok());
 
     assert!(strict_loader.verify_ledger().is_ok());
+  }
+
+  #[test]
+  fn wasm_signature_envelope_prechecks_version_before_deserializing_body_or_signature() {
+    // Only a 1-byte postcard version varint (99) with no body/signature payload at all.
+    let err = WasmSignatureEnvelope::from_postcard(&[99u8]).unwrap_err();
+    assert!(
+      matches!(err, WasmHostError::InvalidSignatureEnvelope { ref reason } if reason.contains("unsupported") && reason.contains("99")),
+      "expected unsupported version error before body/signature decode, got: {err:?}"
+    );
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn safe_open_supports_confined_and_unconfined_io_and_rejects_symlinks_and_parent_traversal() {
+    use cordis_package_wasm::safe_open::{SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir};
+    use std::io::{Read, Write};
+
+    let dir = TempDir::new("safe-open-unit");
+    let nested = dir.path().join("a/b/c");
+    let nested_dir = create_dir_all_nofollow(&nested, Some(0o700)).unwrap();
+
+    let file_path = nested.join("payload.bin");
+    {
+      let mut f = open_file_nofollow(&file_path, SafeOpenOptions::write_create_new()).unwrap();
+      f.write_all(b"hello-safe-open").unwrap();
+    }
+
+    let mut content = Vec::new();
+    open_file_nofollow_in_dir(&nested_dir, std::path::Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content).unwrap();
+    assert_eq!(content, b"hello-safe-open");
+
+    let mut content2 = Vec::new();
+    open_file_nofollow_in(&nested, std::path::Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content2).unwrap();
+    assert_eq!(content2, b"hello-safe-open");
+
+    let reopened = open_dir_nofollow(&nested).unwrap();
+    assert!(open_file_nofollow_in_dir(&reopened, std::path::Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).is_err());
+
+    let link_path = nested.join("link.bin");
+    std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+    assert!(open_file_nofollow(&link_path, SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_nofollow_in_dir(&reopened, std::path::Path::new("link.bin"), SafeOpenOptions::read_only()).is_err());
+
+    let dir_link = dir.path().join("link-dir");
+    std::os::unix::fs::symlink(&nested, &dir_link).unwrap();
+    assert!(open_dir_nofollow(&dir_link).is_err());
+    assert!(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).is_err());
   }
 }

@@ -393,7 +393,7 @@ async fn c2_into_component_with_manifest_enforces_expected_sha256_including_cach
       other => panic!("{label}: expected IntegrityMismatch, got {other:?}"),
     }
     assert_eq!(loader.ledger_len(), ledger_before + 1);
-    assert_eq!(loader.ledger_snapshot().entries().last().unwrap().kind, "wasm.rejected");
+    assert_eq!(loader.ledger_snapshot().iter().next_back().unwrap().kind, "wasm.rejected");
     assert!(loader.verify_ledger().is_ok());
 
     // 2. Malformed expected_sha256 fails with InvalidManifest (preserving parse_sha256_hex semantics).
@@ -1277,7 +1277,7 @@ async fn strict_trust_custom_verifier_outbound_scheme_and_sig_symlink_hardening(
   let err = strict_loader.into_component_with_manifest(compiled.clone(), &renamed_manifest, None).err().expect("renamed unsigned manifest must be rejected under Strict");
   assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "renamed-plugin"), "expected UnsignedPluginRejected, got: {err:?}");
   assert_eq!(strict_loader.ledger_len(), before + 1);
-  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+  assert_eq!(strict_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
   // Same name (or empty name) without policy overrides still succeeds.
   assert!(strict_loader.into_component_with_manifest(compiled.clone(), &WasmPluginManifest::new("orig-plugin"), None).is_ok());
@@ -1296,7 +1296,7 @@ async fn strict_trust_custom_verifier_outbound_scheme_and_sig_symlink_hardening(
   let err = custom_loader.into_component_with_manifest(compiled.clone(), &ml_signed_manifest, None).err().expect("custom verifier must fail closed on un-preverified manifest");
   assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }), "expected IntegrityMismatch, got: {err:?}");
   assert_eq!(custom_loader.ledger_len(), before + 1);
-  assert_eq!(custom_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+  assert_eq!(custom_loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 
   // Req 3: Non-ML-DSA-65 custom-verified plugin records non-empty signer key ID and logs "wasm.load".
   let custom_pk = vec![0xABu8; 32];
@@ -1310,8 +1310,8 @@ async fn strict_trust_custom_verifier_outbound_scheme_and_sig_symlink_hardening(
   let before = custom_loader.ledger_len();
   let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let entries = custom_loader.ledger_snapshot().entries();
-  assert_eq!(entries[before].kind, "wasm.load", "custom-verified plugin must log wasm.load, not wasm.load.unsigned");
+  let snapshot = custom_loader.ledger_snapshot();
+  assert_eq!(snapshot.iter().nth(before).unwrap().kind, "wasm.load", "custom-verified plugin must log wasm.load, not wasm.load.unsigned");
   fiber.dispose().await.unwrap();
 
   // Req 5: OutboundHostMatcher::is_allowed restricts to http/https schemes only.
@@ -1383,7 +1383,7 @@ async fn revoked_ml_dsa_65_key_returns_revoked_key_error_for_envelopes_and_manif
   let err = loader.compile_bytes_with_manifest_async(&signed_manifest, wasm.clone()).await.err().expect("revoked key must be rejected");
   assert!(matches!(err, WasmHostError::RevokedKey { key_id: got } if got == key_id), "expected RevokedKey, got: {err:?}");
   assert_eq!(loader.ledger_len(), before + 1);
-  assert_eq!(loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+  assert_eq!(loader.ledger_snapshot().iter().nth(before).unwrap().kind, "wasm.rejected");
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,7 @@ Wasmtime Component Model host runtime for Cordis with versioned WIT interfaces, 
 - Versioned WIT contract (`cordis:plugin@1.0.0`) with minimal `host` and `guest` byte-bus interfaces.
 - Zero-JSON `postcard` binary framing across the host/guest boundary.
 - Per-store `StoreLimits`, fuel metering, epoch interruption tied to `Fiber` disposal, and `WasmPluginLoader` integrating with `ComponentRegistry::replace` for in-process `.wasm` hot reload.
-- Host Wasmtime runtime enabled by default via the `host` feature (`default = ["host"]`). On `wasm32` (or with `default-features = false`), compiles `postcard` wire types and error types cleanly without host runtime dependencies.
+- Host Wasmtime runtime enabled by default via the `host` feature (`default = ["host"]`). The `safe-open` feature (included in `host`) exposes `cap-std`-backed atomic symlink-safe file and directory open helpers (`safe_open`) without pulling in Wasmtime. On `wasm32` (or with `default-features = false`), compiles `postcard` wire types and error types cleanly without host runtime dependencies.
 
 ## Related
 

@@ -480,259 +480,10 @@ mod sidecar_io {
   use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
   use crate::abi::decode_postcard;
   use crate::error::WasmHostError;
+  use crate::safe_open::{SafeOpenOptions, open_file_leaf_nofollow, open_file_nofollow_in_dir};
   use cap_std::fs::Dir as CapDir;
   use std::io::{self, Read as _};
   use std::path::{Path, PathBuf};
-
-  #[cfg(any(unix, windows))]
-  mod platform {
-    use cap_std::fs::OpenOptionsExt as _;
-    use cap_std::{
-      ambient_authority,
-      fs::{Dir as CapDir, OpenOptions as CapOpenOptions},
-    };
-    use std::ffi::OsStr;
-    use std::io;
-    use std::path::{Component, Path, PathBuf};
-
-    #[cfg(windows)]
-    const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
-    #[cfg(windows)]
-    const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-
-    fn relative_components<'a>(rel: &'a Path, display_path: &Path) -> io::Result<Vec<&'a OsStr>> {
-      let mut comps = Vec::new();
-      for comp in rel.components() {
-        match comp {
-          Component::CurDir => {}
-          Component::Normal(s) => comps.push(s),
-          Component::ParentDir => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in confined path: {}", display_path.display()))),
-          Component::Prefix(_) | Component::RootDir => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("relative path required under capability directory: {}", display_path.display())));
-          }
-        }
-      }
-      Ok(comps)
-    }
-
-    fn has_non_file_suffix(path: &Path) -> bool {
-      let bytes = path.as_os_str().as_encoded_bytes();
-      let bad_unix = bytes.is_empty() || bytes == b"." || bytes == b".." || bytes.ends_with(b"/") || bytes.ends_with(b"/.") || bytes.ends_with(b"/..");
-      #[cfg(windows)]
-      let bad_win = bytes.ends_with(b"\\") || bytes.ends_with(b"\\.") || bytes.ends_with(b"\\..");
-      #[cfg(not(windows))]
-      let bad_win = false;
-      bad_unix || bad_win
-    }
-
-    fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
-      #[cfg(unix)]
-      {
-        let mut opts = CapOpenOptions::new();
-        opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-        match dir.open_with(name, &opts) {
-          Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-          Err(e) if e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
-          Err(e) => Err(e),
-        }
-      }
-      #[cfg(windows)]
-      {
-        let mut opts = CapOpenOptions::new();
-        opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-        let f = dir.open_with(name, &opts)?;
-        let meta = f.metadata()?;
-        if meta.file_type().is_symlink() {
-          return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory component rejected: {}", Path::new(name).display())));
-        }
-        if !meta.is_dir() {
-          return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path component is not a directory: {}", Path::new(name).display())));
-        }
-        Ok(CapDir::from_std_file(f.into_std()))
-      }
-    }
-
-    fn create_dir_step(dir: &CapDir, name: &OsStr, mode: Option<u32>) -> io::Result<CapDir> {
-      match open_dir_step(dir, name) {
-        Ok(next) => Ok(next),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-          #[cfg(unix)]
-          {
-            use cap_std::fs::DirBuilderExt as _;
-            let mut b = cap_std::fs::DirBuilder::new();
-            if let Some(m) = mode {
-              b.mode(m & 0o7777);
-            }
-            match dir.create_dir_with(name, &b) {
-              Ok(()) => {}
-              Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-              Err(ce) => return Err(ce),
-            }
-          }
-          #[cfg(not(unix))]
-          {
-            let _ = mode;
-            match dir.create_dir(name) {
-              Ok(()) => {}
-              Err(ce) if ce.kind() == io::ErrorKind::AlreadyExists => {}
-              Err(ce) => return Err(ce),
-            }
-          }
-          open_dir_step(dir, name)
-        }
-        Err(e) => Err(e),
-      }
-    }
-
-    fn open_leaf_regular_file_nofollow(dir: &CapDir, leaf: &OsStr, display_path: &Path) -> io::Result<std::fs::File> {
-      let mut opts = CapOpenOptions::new();
-      opts.read(true);
-      #[cfg(unix)]
-      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-      #[cfg(windows)]
-      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
-      let file = dir.open_with(leaf, &opts)?.into_std();
-      let meta = file.metadata()?;
-      if meta.file_type().is_symlink() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink file rejected: {}", display_path.display())));
-      }
-      if !meta.is_file() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} is not a regular file", display_path.display())));
-      }
-      Ok(file)
-    }
-
-    fn open_or_create_dir_relative_nofollow(anchor: &CapDir, rel: &Path, mode: Option<u32>) -> io::Result<CapDir> {
-      let comps = relative_components(rel, rel)?;
-      let Some((&first, rest)) = comps.split_first() else {
-        return anchor.try_clone();
-      };
-      let mut cur = create_dir_step(anchor, first, mode)?;
-      for comp in rest {
-        cur = create_dir_step(&cur, comp, mode)?;
-      }
-      Ok(cur)
-    }
-
-    pub(super) fn open_regular_file_relative_nofollow(anchor: &CapDir, rel: &Path, display_path: &Path) -> io::Result<std::fs::File> {
-      let comps = relative_components(rel, display_path)?;
-      let Some((&leaf, parents)) = comps.split_last() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", display_path.display())));
-      };
-      let Some((&first, rest)) = parents.split_first() else {
-        return open_leaf_regular_file_nofollow(anchor, leaf, display_path);
-      };
-      let mut cur = open_dir_step(anchor, first)?;
-      for comp in rest {
-        cur = open_dir_step(&cur, comp)?;
-      }
-      open_leaf_regular_file_nofollow(&cur, leaf, display_path)
-    }
-
-    pub(crate) fn open_or_create_dir_nofollow(path: &Path, mode: Option<u32>) -> io::Result<CapDir> {
-      if path.as_os_str().is_empty() {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, "directory path cannot be empty"));
-      }
-      let normalized: PathBuf = path.components().collect();
-      match std::fs::symlink_metadata(&normalized) {
-        Ok(meta) => {
-          if meta.file_type().is_symlink() {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlink directory rejected: {}", path.display())));
-          }
-          if !meta.is_dir() {
-            return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("path {} is not a directory", path.display())));
-          }
-          if let Some(Component::Normal(leaf)) = normalized.components().next_back() {
-            let parent = match normalized.parent() {
-              Some(p) if !p.as_os_str().is_empty() => p,
-              _ => Path::new("."),
-            };
-            let canon_parent = std::fs::canonicalize(parent)?;
-            let parent_dir = CapDir::open_ambient_dir(&canon_parent, ambient_authority())?;
-            return open_dir_step(&parent_dir, leaf);
-          }
-          let canon = std::fs::canonicalize(&normalized)?;
-          return CapDir::open_ambient_dir(&canon, ambient_authority());
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-        Err(e) => return Err(e),
-      }
-      let mut cur_path = normalized.as_path();
-      let mut missing = Vec::new();
-      let anchor_path = loop {
-        match cur_path.components().next_back() {
-          Some(Component::Normal(name)) => {
-            missing.push(name.to_os_string());
-            cur_path = cur_path.parent().unwrap_or_else(|| Path::new(""));
-          }
-          Some(Component::CurDir) => {
-            cur_path = cur_path.parent().unwrap_or_else(|| Path::new(""));
-          }
-          Some(Component::ParentDir) => {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("parent traversal ('..') disallowed in missing directory suffix: {}", path.display())));
-          }
-          None | Some(Component::RootDir | Component::Prefix(_)) => {
-            break if cur_path.as_os_str().is_empty() { Path::new(".") } else { cur_path };
-          }
-        }
-        let probe = if cur_path.as_os_str().is_empty() { Path::new(".") } else { cur_path };
-        match std::fs::symlink_metadata(probe) {
-          Ok(_) => break probe,
-          Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-          Err(e) => return Err(e),
-        }
-      };
-      let canon_anchor = std::fs::canonicalize(anchor_path)?;
-      let anchor = CapDir::open_ambient_dir(&canon_anchor, ambient_authority())?;
-      let mut rel = PathBuf::new();
-      for seg in missing.into_iter().rev() {
-        rel.push(seg);
-      }
-      open_or_create_dir_relative_nofollow(&anchor, &rel, mode)
-    }
-
-    pub(super) fn open_regular_file_nofollow_read(path: &Path) -> io::Result<std::fs::File> {
-      if has_non_file_suffix(path) {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
-      }
-      let Some(leaf) = path.file_name() else {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("path {} has no file name", path.display())));
-      };
-      let parent = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-      };
-      let canon_parent = std::fs::canonicalize(parent)?;
-      let dir = CapDir::open_ambient_dir(&canon_parent, ambient_authority())?;
-      open_leaf_regular_file_nofollow(&dir, leaf, path)
-    }
-  }
-
-  #[cfg(not(any(unix, windows)))]
-  mod platform {
-    use cap_std::fs::Dir as CapDir;
-    use std::io;
-    use std::path::Path;
-
-    fn unsupported_target() -> io::Error {
-      io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open is not supported on this target")
-    }
-
-    pub(super) fn open_regular_file_relative_nofollow(_anchor: &CapDir, _rel: &Path, _display_path: &Path) -> io::Result<std::fs::File> {
-      Err(unsupported_target())
-    }
-
-    pub(crate) fn open_or_create_dir_nofollow(_path: &Path, _mode: Option<u32>) -> io::Result<CapDir> {
-      Err(unsupported_target())
-    }
-
-    pub(super) fn open_regular_file_nofollow_read(_path: &Path) -> io::Result<std::fs::File> {
-      Err(unsupported_target())
-    }
-  }
-
-  pub(crate) use platform::open_or_create_dir_nofollow;
-  use platform::{open_regular_file_nofollow_read, open_regular_file_relative_nofollow};
 
   fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
     let mut os = p.as_os_str().to_os_string();
@@ -763,12 +514,12 @@ mod sidecar_io {
     }
     Ok(buf)
   }
-  pub(crate) fn read_regular_file_relative_bounded_io(anchor: &CapDir, rel: &Path, display_path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
-    let file = open_regular_file_relative_nofollow(anchor, rel, display_path).map_err(|source| WasmHostError::Io { path: display_path.to_path_buf(), source })?;
+  pub fn read_regular_file_relative_bounded_io(anchor: &CapDir, rel: &Path, display_path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
+    let file = open_file_nofollow_in_dir(anchor, rel, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: display_path.to_path_buf(), source })?;
     read_open_regular_file_bounded(file, display_path, max_bytes)
   }
   pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
-    let file = open_regular_file_nofollow_read(path).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
+    let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
     read_open_regular_file_bounded(file, path, max_bytes)
   }
   pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
@@ -815,16 +566,14 @@ mod sidecar_io {
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
-pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io};
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) use sidecar_io::{open_or_create_dir_nofollow, read_regular_file_relative_bounded_io};
+pub use sidecar_io::{find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, load_wasm_sidecar_manifest_confined, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 
 pub mod signature {
   use super::{WasmManifestSignature, WasmPluginManifest};
   use crate::error::WasmHostError;
-  use cordis_integrity::codec::encode_postcard;
-  use cordis_integrity::{Blake3Hash, Blake3Hasher, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, blake3_hash, decode_versioned_postcard, sidecar_path_for, sign_digest};
+  use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, blake3_hash, sidecar_path_for, sign_digest};
   use cordis_spec::ConfigValue;
+  use postcard::ser_flavors::Flavor;
   use serde::{Deserialize, Serialize};
   use std::collections::{BTreeMap, BTreeSet};
   use std::path::{Path, PathBuf};
@@ -890,11 +639,23 @@ pub mod signature {
       }
       h.finalize()
     }
+    fn to_envelope(&self) -> SignedEnvelope<(Blake3Hash, Option<String>)> {
+      SignedEnvelope { version: self.version, key_id: self.key_id, body: (self.artifact_digest, self.plugin_name.clone()), signature: self.signature.clone() }
+    }
+    fn from_envelope(env: SignedEnvelope<(Blake3Hash, Option<String>)>) -> Self {
+      Self { version: env.version, key_id: env.key_id, artifact_digest: env.body.0, plugin_name: env.body.1, signature: env.signature }
+    }
     fn sign_with(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, det: bool) -> Result<Self, WasmHostError> {
-      let (key_id, artifact_digest) = (sk.public_key().key_id(), blake3_hash(wasm));
-      let p = Self::signing_payload(WASM_SIGNATURE_ENVELOPE_VERSION, &key_id, &artifact_digest, plugin_name.as_deref());
-      let signature = sign_digest(sk, &p, WASM_SIGNATURE_CONTEXT, det).map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })?;
-      Ok(Self { version: WASM_SIGNATURE_ENVELOPE_VERSION, key_id, artifact_digest, plugin_name, signature })
+      let env = SignedEnvelope::sign_with(
+        sk,
+        WASM_SIGNATURE_ENVELOPE_VERSION,
+        (blake3_hash(wasm), plugin_name),
+        |v, key_id, (digest, name)| Self::signing_payload(v, key_id, digest, name.as_deref()),
+        WASM_SIGNATURE_CONTEXT,
+        det,
+      )
+      .map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })?;
+      Ok(Self::from_envelope(env))
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>) -> Result<Self, WasmHostError> {
@@ -904,10 +665,12 @@ pub mod signature {
       Self::sign_with(sk, wasm, plugin_name, true)
     }
     pub fn to_postcard(&self) -> Result<Vec<u8>, WasmHostError> {
-      encode_postcard(self).map_err(WasmHostError::Postcard)
+      self.to_envelope().to_postcard().map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })
     }
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, WasmHostError> {
-      decode_versioned_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, |e: &Self| e.version, "signature envelope").map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })
+      SignedEnvelope::<(Blake3Hash, Option<String>)>::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope")
+        .map(Self::from_envelope)
+        .map_err(|e| WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() })
     }
     pub fn sidecar_path_for(wasm_path: &Path) -> PathBuf {
       sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
@@ -989,12 +752,21 @@ pub mod signature {
       if actual != env.artifact_digest {
         return Err(WasmHostError::DigestMismatch { expected: env.artifact_digest, actual });
       }
-      let pk = self.resolve_key(&env.key_id).map_err(|err| match err {
-        cordis_integrity::IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
-        _ => WasmHostError::UntrustedKey { key_id: env.key_id },
-      })?;
-      let payload = WasmSignatureEnvelope::signing_payload(env.version, &env.key_id, &env.artifact_digest, env.plugin_name.as_deref());
-      pk.verify_strict(payload.as_bytes(), &env.signature, WASM_SIGNATURE_CONTEXT).map_err(|_| WasmHostError::InvalidSignature { key_id: env.key_id })?;
+      env
+        .to_envelope()
+        .verify_with_trust_store(
+          WASM_SIGNATURE_ENVELOPE_VERSION,
+          &self.inner,
+          |v, key_id, (digest, name)| WasmSignatureEnvelope::signing_payload(v, key_id, digest, name.as_deref()),
+          WASM_SIGNATURE_CONTEXT,
+          "signature envelope",
+        )
+        .map_err(|err| match err {
+          IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+          IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+          IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
+          other => WasmHostError::InvalidSignatureEnvelope { reason: other.to_string() },
+        })?;
       if let Some(exp) = expected_name
         && env.plugin_name.as_deref() != Some(exp)
       {
@@ -1034,6 +806,29 @@ pub mod signature {
     }
   }
 
+  struct Blake3Flavor(Blake3Hasher);
+
+  impl Flavor for Blake3Flavor {
+    type Output = Blake3Hash;
+
+    #[inline]
+    fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+      self.0.update(&[data]);
+      Ok(())
+    }
+
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+      self.0.update(data);
+      Ok(())
+    }
+
+    #[inline]
+    fn finalize(self) -> Result<Self::Output, postcard::Error> {
+      Ok(self.0.finalize())
+    }
+  }
+
   pub fn manifest_signing_payload(key_id: &Blake3Hash, digest: &Blake3Hash, m: &WasmPluginManifest) -> Blake3Hash {
     fn sorted_set(s: &std::collections::HashSet<String>) -> BTreeSet<&str> {
       s.iter().map(String::as_str).collect()
@@ -1061,10 +856,9 @@ pub mod signature {
       wasi,
       config_schema,
     );
-    let encoded = encode_postcard(&payload).expect("canonical manifest payload serializes");
     let mut h = Blake3Hasher::new();
-    h.update(MANIFEST_DOMAIN_V2).update(&encoded);
-    h.finalize()
+    h.update(MANIFEST_DOMAIN_V2);
+    postcard::serialize_with_flavor(&payload, Blake3Flavor(h)).expect("canonical manifest payload serializes")
   }
   fn sign_manifest_with(sk: &MlDsa65SecretKey, wasm: &[u8], m: &WasmPluginManifest, det: bool) -> Result<WasmManifestSignature, WasmHostError> {
     let pk = sk.public_key();

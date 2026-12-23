@@ -112,19 +112,19 @@ fn ledger_detects_tampering() {
   chain.append("c", blake3_hash(b"payload-c"));
 
   // 1. Tamper payload_hash via serialized entries
-  let mut entries = chain.entries();
+  let mut entries: Vec<_> = chain.iter().cloned().collect();
   entries[1].payload_hash = blake3_hash(b"forged");
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
 
   // 2. Tamper kind
-  let mut entries = chain.entries();
+  let mut entries: Vec<_> = chain.iter().cloned().collect();
   entries[0].kind = "evil".to_string();
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 0, .. })));
 
   // 3. Tamper sequence number
-  let mut entries = chain.entries();
+  let mut entries: Vec<_> = chain.iter().cloned().collect();
   entries[2].seq = 99;
   let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 2, expected: 2, actual: 99 })));
@@ -354,11 +354,12 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
     assert_eq!(entry.entry_hash, hashes[retained_seq as usize]);
   }
 
-  let via_entries = ledger.entries();
+  let (s1, s2) = ledger.as_slices();
+  let via_slices: Vec<&LedgerEntry> = s1.iter().chain(s2.iter()).collect();
   let via_iter: Vec<&LedgerEntry> = ledger.iter().collect();
-  assert_eq!(via_entries.len(), 4);
-  for (idx, entry) in via_entries.iter().enumerate() {
-    assert_eq!(entry, via_iter[idx]);
+  assert_eq!(via_slices.len(), 4);
+  for (idx, entry) in via_slices.iter().enumerate() {
+    assert_eq!(*entry, via_iter[idx]);
     assert_eq!(entry.seq, 16 + idx as u64);
   }
 
@@ -366,8 +367,8 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
   assert_eq!(ledger.len(), 4);
   assert_eq!(ledger.evicted_count(), 17);
   assert_eq!(ledger.total_count(), 21);
-  assert_eq!(ledger.entries()[0].seq, 17);
-  assert_eq!(ledger.entries()[3].seq, 20);
+  assert_eq!(ledger.iter().next().unwrap().seq, 17);
+  assert_eq!(ledger.iter().next_back().unwrap().seq, 20);
   assert!(ledger.verify().is_ok());
 
   // Checkpoint signing & verification accounts for total monotonic count.
@@ -384,7 +385,7 @@ fn ledger_ring_buffer_bounds_growth_evicts_oldest_and_verifies() {
   single.append("second", blake3_hash(b"2"));
   assert_eq!(single.len(), 1);
   assert_eq!(single.evicted_count(), 1);
-  assert_eq!(single.entries()[0].kind, "second");
+  assert_eq!(single.iter().next().unwrap().kind, "second");
   assert!(single.verify().is_ok());
 }
 
@@ -457,7 +458,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   assert_eq!(restored.anchor_prev_hash(), hashes[5]);
   assert_eq!(restored.total_count(), 10);
   assert_eq!(restored.head(), hashes[9]);
-  assert_eq!(restored.entries(), ledger.entries());
+  assert_eq!(restored.iter().collect::<Vec<_>>(), ledger.iter().collect::<Vec<_>>());
   assert!(restored.verify().is_ok());
   assert!(restored.get(5).is_none());
   assert_eq!(restored.get(6), ledger.get(6));
@@ -470,13 +471,15 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   assert_eq!(cp.head_hash, hashes[9]);
   assert!(restored.verify_checkpoint(&cp, kp.public_key()).is_ok());
 
+  let retained: Vec<LedgerEntry> = ledger.iter().cloned().collect();
+
   // 3. Tampering with evicted_count is rejected.
-  let bad_evicted_wire = postcard::to_allocvec(&(7u64, hashes[5], ledger.entries())).unwrap();
+  let bad_evicted_wire = postcard::to_allocvec(&(7u64, hashes[5], &retained)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_evicted_wire), Err(IntegrityError::SequenceMismatch { index: 0, expected: 7, actual: 6 })));
 
   // 4. Tampering with anchor_prev_hash is rejected.
   let bad_anchor = blake3_hash(b"forged-anchor");
-  let bad_anchor_wire = postcard::to_allocvec(&(6u64, bad_anchor, ledger.entries())).unwrap();
+  let bad_anchor_wire = postcard::to_allocvec(&(6u64, bad_anchor, &retained)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_anchor_wire), Err(IntegrityError::BrokenLink { index: 0, expected, actual }) if expected == bad_anchor && actual == hashes[5]));
 
   // 5. Forging non-zero anchor_prev_hash with evicted_count == 0 is rejected (empty and non-empty).
@@ -487,7 +490,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   ));
 
   let forged_entry_payload = blake3_hash(b"forged-entry");
-  let mut forged_entry = ledger.entries()[0].clone();
+  let mut forged_entry = retained[0].clone();
   forged_entry.seq = 0;
   forged_entry.prev_hash = bad_anchor;
   forged_entry.payload_hash = forged_entry_payload;
@@ -502,7 +505,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_evicted_empty), Err(IntegrityError::SequenceMismatch { index: 0, expected: 6, actual: 0 })));
 
   // 7. Tampering with retained entry data in an evicted ledger is rejected.
-  let mut tampered_entries = ledger.entries();
+  let mut tampered_entries = retained;
   tampered_entries[2].payload_hash = blake3_hash(b"tampered");
   let tampered_entry_wire = postcard::to_allocvec(&(6u64, hashes[5], &tampered_entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&tampered_entry_wire), Err(IntegrityError::EntryHashMismatch { index: 2, .. })));
@@ -724,7 +727,7 @@ fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches(
   let valid_cp = valid.sign_checkpoint_deterministic(kp.secret_key()).expect("sign valid ledger");
 
   // Build a tampered ledger with corrupted interior entry 1 while keeping total_count and head_hash identical.
-  let mut tampered_entries = valid.entries();
+  let mut tampered_entries: Vec<_> = valid.iter().cloned().collect();
   tampered_entries[1].payload_hash = blake3_hash(b"forged-interior-payload");
   let tampered_wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &tampered_entries)).expect("encode tampered");
   let tampered: IntegrityLedger = postcard::from_bytes(&tampered_wire).expect("raw serde deserialize");
@@ -1080,4 +1083,33 @@ fn ledger_streaming_deserialize_seed_rejects_oversized_kind_and_entries_mid_stre
     Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: DEFAULT_LEDGER_MAX_ENTRIES + 1 })
   );
   assert!(postcard::from_bytes::<IntegrityLedger>(&truncated_over).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn signed_envelope_rejects_bad_version_before_body_or_signature_deserialization() {
+  let kp = MlDsa65Keypair::from_seed(&[0xc1u8; ML_DSA_65_SEED_LEN]);
+  let mut store = TrustStore::new();
+  store.insert(kp.public_key().clone()).unwrap();
+
+  let digest_fn = |v: u16, key_id: &Blake3Hash, body: &String| {
+    let mut h = Blake3Hasher::new();
+    h.update(b"cordis:test:env:v1\0").update(&v.to_le_bytes()).update(key_id.as_bytes()).update_len_prefixed(body.as_bytes());
+    h.finalize()
+  };
+
+  let env = SignedEnvelope::sign_deterministic(kp.secret_key(), 1, "hello".to_owned(), digest_fn, b"cordis.test.env").expect("sign envelope");
+  let wire = env.to_postcard().expect("encode envelope");
+  let decoded = SignedEnvelope::<String>::from_postcard(&wire, 1, "test envelope").expect("decode envelope");
+  assert_eq!(decoded, env);
+  assert!(decoded.verify_signature(1, kp.public_key(), digest_fn, b"cordis.test.env", "test envelope").is_ok());
+  assert_eq!(decoded.verify_with_trust_store(1, &store, digest_fn, b"cordis.test.env", "test envelope"), Ok(kp.public_key().key_id()));
+
+  // Truncated payload with unsupported version 99 (no key_id, no body, no signature bytes at all)
+  // must fail with unsupported version error before attempting to allocate body/signature.
+  let bad_version_only = encode_postcard(&99u16).unwrap();
+  assert!(matches!(
+    SignedEnvelope::<String>::from_postcard(&bad_version_only, 1, "test envelope"),
+    Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported test envelope version 99")
+  ));
 }
