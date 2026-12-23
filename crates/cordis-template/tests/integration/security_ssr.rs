@@ -252,20 +252,26 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
         .await
         .expect("initial shell chunk")
         .expect("shell ok");
-    assert!(first_chunk.contains("<header>Ready</header>"));
-    assert!(first_chunk.contains("<footer>Tail</footer>"));
+    assert!(first_chunk.starts_with(
+        "<main><header>Ready</header><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><!--/cordis-s-0--><footer>Tail</footer></main><script nonce=\"csp-nonce-123\">window.$cordisRC="
+    ));
+    assert!(first_chunk.ends_with("</script>"));
     assert!(!first_chunk.contains("ASYNC-FEED-READY"));
 
     // Resolve the deferred slot AFTER verifying the first chunk already flushed
     tx.send("<article>ASYNC-FEED-READY</article>".to_owned())
         .expect("send deferred html");
 
-    let mut rest = String::new();
-    while let Some(chunk) = stream.next().await {
-        rest.push_str(&chunk.expect("deferred chunk ok"));
-    }
-    assert!(rest.contains("<article>ASYNC-FEED-READY</article>"));
-    assert!(rest.contains("nonce=\"csp-nonce-123\""));
+    let deferred_chunk = stream
+        .next()
+        .await
+        .expect("deferred chunk")
+        .expect("deferred chunk ok");
+    assert_eq!(
+        deferred_chunk,
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><article>ASYNC-FEED-READY</article></template><script nonce=\"csp-nonce-123\">$cordisRC(0)</script>"
+    );
+    assert!(stream.next().await.is_none());
 
     // 2. ErrorMode::Fallback renders FALLBACK in both stream and string modes
     let fallback_ctx = RenderContext::new()
@@ -277,16 +283,25 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
         render_to_ssr_html(&tpl, &HashMap::new(), &fallback_ctx).expect("fallback html"),
         fallback_ctx.options.clone(),
     );
-    let mut fb_stream_out = String::new();
+    let mut fb_chunks = Vec::new();
     while let Some(chunk) = fb_stream.next().await {
-        fb_stream_out.push_str(&chunk.expect("fallback chunk ok"));
+        fb_chunks.push(chunk.expect("fallback chunk ok"));
     }
-    assert!(fb_stream_out.contains(FALLBACK));
+    assert_eq!(fb_chunks.len(), 2, "fb_chunks: {fb_chunks:?}");
+    assert_eq!(
+        fb_chunks[1],
+        format!(
+            "<template id=\"cordis-c-0\" data-cordis-c=\"0\">{FALLBACK}</template><script>$cordisRC(0)</script>"
+        )
+    );
 
     let fb_str = render_to_string_async(&tpl, &HashMap::new(), &fallback_ctx)
         .await
         .expect("fallback string ok");
-    assert!(fb_str.contains(FALLBACK));
+    assert_eq!(
+        fb_str,
+        format!("<main><header>Ready</header>{FALLBACK}<footer>Tail</footer></main>")
+    );
 
     // 3. ErrorMode::Strict propagates error in both stream and string modes
     let strict_ctx = RenderContext::new()
@@ -298,19 +313,23 @@ async fn streaming_ssr_flushes_ready_html_before_pending_slots_and_honors_option
         render_to_ssr_html(&tpl, &HashMap::new(), &strict_ctx).expect("strict html"),
         strict_ctx.options.clone(),
     );
-    let mut saw_err = false;
+    let mut strict_stream_err = None;
     while let Some(chunk) = strict_stream.next().await {
-        if chunk.is_err() {
-            saw_err = true;
+        if let Err(err) = chunk {
+            strict_stream_err = Some(err);
             break;
         }
     }
-    assert!(saw_err, "strict stream must yield an error");
+    let strict_stream_err = strict_stream_err.expect("strict stream must yield an error");
+    assert!(
+        strict_stream_err.to_string().contains("strict-boom"),
+        "expected strict-boom error, got {strict_stream_err:?}"
+    );
 
     let strict_err = render_to_string_async(&tpl, &HashMap::new(), &strict_ctx)
         .await
         .unwrap_err();
-    assert!(matches!(strict_err, TemplateError::Render(_)));
+    assert_eq!(strict_err, TemplateError::Render("strict-boom".to_owned()));
 }
 
 #[test]
@@ -441,8 +460,6 @@ fn client_directives_emit_shared_cordis_island_with_binary_postcard_props_and_di
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_suspense() {
-    use std::time::Duration;
-
     use cordis_ssr::{PageInfo, RenderHead, h, style};
     use cordis_template::render_via_ssr_document_stream_async;
 
@@ -464,10 +481,16 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
     .register_fn(|_| vec![style("main{display:block}")]);
 
     let page_info = PageInfo::new("/dashboard", "Cordis <Dashboard>");
+    let (slow_tx, slow_rx) = tokio::sync::oneshot::channel::<()>();
+    let slow_rx = Arc::new(tokio::sync::Mutex::new(Some(slow_rx)));
     let render_ctx = RenderContext::new()
-        .with_async_slot("slow", || async {
-            tokio::time::sleep(Duration::from_millis(45)).await;
-            Ok("<section>SLOW_DATA</section>".to_owned())
+        .with_async_slot("slow", move || {
+            let rx = Arc::clone(&slow_rx);
+            async move {
+                let receiver = rx.lock().await.take().expect("slow receiver");
+                receiver.await.expect("slow gate released");
+                Ok("<section>SLOW_DATA</section>".to_owned())
+            }
         })
         .with_async_slot("fast", || async {
             Ok("<section>FAST_DATA</section>".to_owned())
@@ -484,26 +507,45 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
     .await
     .expect("document stream");
 
-    let mut chunks = Vec::new();
-    while let Some(chunk) = stream.next().await {
-        chunks.push(chunk.expect("ssr chunk"));
-    }
+    // Chunk 0: coalesced shell (doctype + head + body + slot placeholders/fallbacks + swap runtime).
+    let shell_chunk = stream
+        .next()
+        .await
+        .expect("shell chunk")
+        .expect("shell chunk ok");
+    assert!(shell_chunk.starts_with(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Cordis &lt;Dashboard&gt;</title><meta name=\"description\" content=\"Page at /dashboard\"><style>main{display:block}</style></head><body><main><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>Loading slow...</span><!--/cordis-s-0--><template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>Loading fast...</span><!--/cordis-s-1--></main><script>window.$cordisRC="
+    ));
+    assert!(shell_chunk.ends_with("</script>"));
+    assert!(!shell_chunk.contains("</body></html>"));
+    assert!(!shell_chunk.contains("FAST_DATA"));
+    assert!(!shell_chunk.contains("SLOW_DATA"));
 
-    // Shell (prefix + head + body + swap runtime) + fast boundary + slow boundary = 3 chunks.
-    assert_eq!(chunks.len(), 3, "chunks: {chunks:?}");
-    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
-    assert!(chunks[0].contains("<title>Cordis &lt;Dashboard&gt;</title>"));
-    assert!(chunks[0].contains("<meta name=\"description\" content=\"Page at /dashboard\">"));
-    assert!(chunks[0].contains("<style>main{display:block}</style>"));
-    assert!(chunks[0].contains("</head><body>"));
-    // Template <slot> fallbacks appear immediately in the initial shell chunk.
-    assert!(chunks[0].contains("<span>Loading slow...</span>"));
-    assert!(chunks[0].contains("<span>Loading fast...</span>"));
-    assert!(chunks[0].contains("window.$cordisRC"));
-    // Fast async slot swaps BEFORE slow async slot (out-of-order Suspense).
-    assert!(chunks[1].contains("<section>FAST_DATA</section>"));
-    assert!(chunks[2].contains("<section>SLOW_DATA</section>"));
-    assert!(chunks[2].ends_with("</body></html>"));
+    // Chunk 1: fast async slot streams BEFORE slow slot is released (deterministic out-of-order Suspense).
+    let fast_chunk = stream
+        .next()
+        .await
+        .expect("fast chunk")
+        .expect("fast chunk ok");
+    assert_eq!(
+        fast_chunk,
+        "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><section>FAST_DATA</section></template><script>$cordisRC(1)</script>"
+    );
+
+    // Release slow slot only after verifying fast slot has already streamed.
+    slow_tx.send(()).expect("release slow slot");
+
+    // Chunk 2: slow async slot with coalesced closing </body></html> tail.
+    let slow_chunk = stream
+        .next()
+        .await
+        .expect("slow chunk")
+        .expect("slow chunk ok");
+    assert_eq!(
+        slow_chunk,
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><section>SLOW_DATA</section></template><script>$cordisRC(0)</script></body></html>"
+    );
+    assert!(stream.next().await.is_none());
 
     // Fragment-level RenderHead composition hoists head nodes into an enclosing document.
     let inner_html = render_to_ssr_html(
@@ -720,18 +762,21 @@ async fn render_ssr_document_async_executes_mixed_sync_and_async_head_hooks_with
     .await
     .expect("async document stream");
 
-    let mut full = String::new();
+    let mut chunks = Vec::new();
     while let Some(chunk) = stream.next().await {
-        full.push_str(&chunk.expect("chunk"));
+        chunks.push(chunk.expect("chunk"));
     }
-
-    assert!(full.starts_with("<!doctype html><html lang=\"en\"><head>"));
-    assert!(full.contains("<meta name=\"DESCRIPTION\" content=\"async-override:/reports\">"));
-    assert!(!full.contains("sync-default"));
-    assert_eq!(full.matches("/shared.css").count(), 1);
-    assert!(full.contains("<style>.async{display:grid}</style>"));
-    assert!(full.contains("nonce=\"doc-nonce-42\""));
-    assert!(full.contains("<section>ASYNC_WIDGET</section>"));
+    assert_eq!(chunks.len(), 2, "chunks: {chunks:?}");
+    assert!(chunks[0].starts_with("<!doctype html><html lang=\"en\"><head>"));
+    assert!(chunks[0].contains("<meta name=\"DESCRIPTION\" content=\"async-override:/reports\">"));
+    assert!(!chunks[0].contains("sync-default"));
+    assert_eq!(chunks[0].matches("/shared.css").count(), 1);
+    assert!(chunks[0].contains("<style>.async{display:grid}</style>"));
+    assert!(chunks[0].contains("<script nonce=\"doc-nonce-42\">window.$cordisRC="));
+    assert_eq!(
+        chunks[1],
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><section>ASYNC_WIDGET</section></template><script nonce=\"doc-nonce-42\">$cordisRC(0)</script></body></html>"
+    );
 
     // Fragment composition also awaits async head hooks.
     let frag_inner = render_to_ssr_html(
