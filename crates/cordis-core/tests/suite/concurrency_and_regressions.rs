@@ -1785,3 +1785,97 @@ fn nested_context_and_fiber_wrappers_are_send_sync_and_once_disposes_cleanly() {
   assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
   assert!(!root.events().has_hooks(OrderEvent::NAME));
 }
+
+#[tokio::test]
+async fn bucket_map_dynamic_service_and_fiber_cache_scaling_stays_linear() {
+  async fn run_service_cycle(ctx: &Context, count: usize, prefix: &str) -> std::time::Duration {
+    let names: Vec<String> = (0..count).map(|i| format!("{prefix}-{i}")).collect();
+    let start = std::time::Instant::now();
+    let mut disposables = Vec::with_capacity(count);
+    for (i, name) in names.iter().enumerate() {
+      disposables.push(ctx.provide_named(name.clone(), Arc::new(i)).unwrap());
+    }
+    for (i, name) in names.iter().enumerate() {
+      assert_eq!(*ctx.get_named::<usize>(name).unwrap(), i);
+    }
+    for d in disposables {
+      d.dispose().await.unwrap();
+    }
+    let elapsed = start.elapsed();
+    for name in &names {
+      assert!(ctx.get_named::<usize>(name).is_none());
+    }
+    elapsed
+  }
+
+  async fn run_fiber_cache_cycle(count: usize) -> std::time::Duration {
+    let root = Context::new();
+    let _typed = root.provide(Arc::new(SharedSvc(42))).unwrap();
+    let names: Vec<String> = (0..count).map(|i| format!("cached-svc-{i}")).collect();
+    let mut disposables = Vec::with_capacity(count);
+    for (i, name) in names.iter().enumerate() {
+      disposables.push(root.provide_named(name.clone(), Arc::new(i)).unwrap());
+    }
+
+    let fiber = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_name("cache-scale-child").with_inject([SharedSvc::NAME])).unwrap();
+    fiber.await_active().await.unwrap();
+    let base = fiber.ctx();
+    let mut iso_ctxs = Vec::with_capacity(count);
+    let mut cur = base.clone();
+    for i in 0..count {
+      cur = cur.isolate_named(format!("unrelated-iso-{i}"), None);
+      iso_ctxs.push(cur.clone());
+    }
+
+    let start = std::time::Instant::now();
+    for (i, name) in names.iter().enumerate() {
+      assert_eq!(*base.service_named::<usize>(name).unwrap(), i);
+    }
+    for ctx in &iso_ctxs {
+      assert_eq!(ctx.service::<SharedSvc>().unwrap().0, 42);
+    }
+    let elapsed = start.elapsed();
+
+    // Verify warm hits return the exact same values and disposal invalidates the cache.
+    for (i, name) in names.iter().enumerate() {
+      assert_eq!(*base.service_named::<usize>(name).unwrap(), i);
+    }
+    assert_eq!(iso_ctxs[count - 1].service::<SharedSvc>().unwrap().0, 42);
+
+    _typed.dispose().await.unwrap();
+    assert!(base.service::<SharedSvc>().is_err());
+    assert!(iso_ctxs[count - 1].service::<SharedSvc>().is_err());
+    fiber.dispose().await.unwrap();
+    for d in disposables {
+      d.dispose().await.unwrap();
+    }
+    elapsed
+  }
+
+  const SMALL: usize = 100;
+  const LARGE: usize = 2_000;
+
+  // Cold registration + lookup + disposal scaling.
+  let cold_small_ctx = Context::new();
+  let cold_small = run_service_cycle(&cold_small_ctx, SMALL, "cold-s").await;
+  let cold_large_ctx = Context::new();
+  let cold_large = run_service_cycle(&cold_large_ctx, LARGE, "cold-l").await;
+
+  let cold_small_ns = cold_small.as_nanos() as f64 / SMALL as f64;
+  let cold_large_ns = cold_large.as_nanos() as f64 / LARGE as f64;
+  assert!(cold_large_ns <= cold_small_ns * 6.0 + 2_000.0, "cold service register+dispose per-op regressed quadratically: small={cold_small_ns:.1}ns/op, large={cold_large_ns:.1}ns/op");
+
+  // Warm re-registration + disposal on already-interned names (also checks no resize thrash on remove/insert).
+  let warm_small = run_service_cycle(&cold_small_ctx, SMALL, "cold-s").await;
+  let warm_large = run_service_cycle(&cold_large_ctx, LARGE, "cold-l").await;
+  let warm_small_ns = warm_small.as_nanos() as f64 / SMALL as f64;
+  let warm_large_ns = warm_large.as_nanos() as f64 / LARGE as f64;
+  assert!(warm_large_ns <= warm_small_ns * 6.0 + 2_000.0, "warm service register+dispose per-op regressed quadratically: small={warm_small_ns:.1}ns/op, large={warm_large_ns:.1}ns/op");
+
+  // Fiber service cache (both typed `entries` and `named` maps) scaling across cardinalities.
+  let cache_small = run_fiber_cache_cycle(SMALL).await;
+  let cache_large = run_fiber_cache_cycle(LARGE).await;
+  let cache_small_ns = cache_small.as_nanos() as f64 / SMALL as f64;
+  let cache_large_ns = cache_large.as_nanos() as f64 / LARGE as f64;
+  assert!(cache_large_ns <= cache_small_ns * 6.0 + 2_000.0, "fiber service cache population per-op regressed quadratically: small={cache_small_ns:.1}ns/op, large={cache_large_ns:.1}ns/op");
+}
