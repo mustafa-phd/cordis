@@ -2236,3 +2236,121 @@ mod transport_preflight_abort {
     assert!(bare_err.message().contains("request aborted"));
   }
 }
+
+mod response_helpers_e2e {
+  use cordis_http::{AbortController, HttpErrorCode, RequestConfig};
+  use tokio::io::AsyncWriteExt;
+
+  use crate::common::{http_with_base, read_http_request_head, spawn_raw_server, tls_cache_read_guard};
+
+  #[tokio::test]
+  async fn response_content_length_status_ref_and_chunk_end_to_end() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let server = spawn_raw_server(|mut sock| async move {
+      let Some(req) = read_http_request_head(&mut sock).await else {
+        return;
+      };
+      let first_line = req.lines().next().unwrap_or("");
+      let mut parts = first_line.split_whitespace();
+      let method = parts.next().unwrap_or("GET");
+      let path = parts.next().unwrap_or("/");
+      match (method, path) {
+        ("HEAD", "/head") => {
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1234\r\nConnection: close\r\n\r\n").await;
+        }
+        ("GET", "/no-content") => {
+          let _ = sock.write_all(b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n").await;
+        }
+        ("GET", "/fixed") => {
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\nConnection: close\r\n\r\nhello world").await;
+        }
+        ("GET", "/chunked") => {
+          let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n5\r\nalpha\r\n").await;
+          let _ = sock.flush().await;
+          let _ = sock.write_all(b"4\r\nbeta\r\n5\r\ngamma\r\n0\r\n\r\n").await;
+        }
+        ("GET", "/err-404") => {
+          let _ = sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 14\r\nConnection: close\r\n\r\nnot-found-body").await;
+        }
+        ("GET", "/err-503") => {
+          let _ = sock.write_all(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 16\r\nConnection: close\r\n\r\nunavailable-body").await;
+        }
+        _ => {
+          let _ = sock.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;
+        }
+      }
+      let _ = sock.flush().await;
+    })
+    .await;
+
+    let (_ctx, http) = http_with_base(server.url());
+
+    // 1. HEAD with Content-Length reports declared length and yields no chunks.
+    let mut head_resp = http.request("/head", RequestConfig::new().method("HEAD")).await.unwrap();
+    assert_eq!(head_resp.content_length(), Some(1234));
+    assert!(head_resp.is_success());
+    assert_eq!(head_resp.chunk().await.unwrap(), None);
+
+    // 2. 204 No Content without Content-Length reports None (not Some(0)).
+    let mut nc_resp = http.request("/no-content", RequestConfig::new()).await.unwrap();
+    assert_eq!(nc_resp.content_length(), None);
+    assert!(nc_resp.is_success());
+    assert_eq!(nc_resp.chunk().await.unwrap(), None);
+
+    // 3. Fixed Content-Length response reports exact length.
+    let fixed_resp = http.request("/fixed", RequestConfig::new()).await.unwrap();
+    assert_eq!(fixed_resp.content_length(), Some(11));
+    assert_eq!(fixed_resp.text().await.unwrap(), "hello world");
+
+    // 4. Chunked response reports content_length() == None, streams via chunk(), and drops AbortGuard on EOF.
+    let ctrl = AbortController::new();
+    let sig = ctrl.signal();
+    let mut chunked = http.request("/chunked", RequestConfig::new().signal(sig.clone()).timeout(5_000)).await.unwrap();
+    assert_eq!(chunked.content_length(), None);
+    assert_eq!(sig.listener_count(), 1);
+    let mut collected = Vec::new();
+    while let Some(c) = chunked.chunk().await.unwrap() {
+      collected.extend_from_slice(&c);
+    }
+    assert_eq!(collected, b"alphabetagamma");
+    assert_eq!(sig.listener_count(), 0, "AbortGuard must release promptly once chunk() reaches EOF");
+
+    // 5. Chunked response enforces max_body_bytes across chunks.
+    let mut limited = http.request("/chunked", RequestConfig::new().max_body_bytes(6)).await.unwrap();
+    let mut lim_err = None;
+    while let Some(res) = limited.chunk().await.transpose() {
+      if let Err(e) = res {
+        lim_err = Some(e);
+        break;
+      }
+    }
+    assert_eq!(lim_err.expect("must exceed max_body_bytes").code(), Some(HttpErrorCode::DecodeError));
+
+    // 6. Cancelling mid-stream via chunk() stops reading and releases AbortGuard promptly.
+    let mut to_cancel = http.request("/chunked", RequestConfig::new().signal(sig.clone()).timeout(5_000)).await.unwrap();
+    assert_eq!(sig.listener_count(), 1);
+    assert!(to_cancel.chunk().await.unwrap().is_some());
+    to_cancel.cancel();
+    assert_eq!(sig.listener_count(), 0, "cancel() must release AbortGuard promptly");
+    assert_eq!(to_cancel.chunk().await.unwrap(), None);
+
+    // 7. error_for_status_ref() preserves body reads on 4xx and 5xx HTTP responses.
+    let r404 = http.request("/err-404", RequestConfig::new()).await.unwrap();
+    assert!(r404.is_client_error());
+    assert!(!r404.is_server_error());
+    let e404 = r404.error_for_status_ref().unwrap_err();
+    assert_eq!(e404.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(e404.status(), Some(404));
+    assert!(e404.response().is_none());
+    assert_eq!(r404.text().await.unwrap(), "not-found-body");
+
+    let r503 = http.request("/err-503", RequestConfig::new()).await.unwrap();
+    assert!(r503.is_server_error());
+    assert!(!r503.is_client_error());
+    let e503 = r503.error_for_status_ref().unwrap_err();
+    assert_eq!(e503.code(), Some(HttpErrorCode::StatusError));
+    assert_eq!(e503.status(), Some(503));
+    assert!(e503.response().is_none());
+    assert_eq!(r503.text().await.unwrap(), "unavailable-body");
+  }
+}

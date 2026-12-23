@@ -905,3 +905,106 @@ async fn unpinned_keep_alive_pool_isolated_from_pinned_addrs_tls() {
   assert_eq!(fetch_text(&transport_custom, url, init_tls(Some(vec![srv_b.addr()]))).await, "tls-server-b");
   transport_custom.close();
 }
+
+#[tokio::test]
+async fn worker_pin_table_expires_stale_binding_after_ttl_and_respects_active_requests() {
+  use tokio::io::AsyncWriteExt;
+  use tokio::sync::Notify;
+
+  let _tls_guard = tls_cache_read_guard().await;
+
+  // Server A serves 2 requests on a single keep-alive connection and closes after the 2nd
+  // so no stale TCP socket remains open when simulating DNS rotation to Server B.
+  let srv_a_reqs = Arc::new(AtomicUsize::new(0));
+  let srv_a_reqs_inner = Arc::clone(&srv_a_reqs);
+  let srv_a = crate::common::spawn_raw_server(move |mut sock| {
+    let reqs = Arc::clone(&srv_a_reqs_inner);
+    async move {
+      let mut leftover = Vec::new();
+      while crate::common::read_http_request(&mut sock, &mut leftover).await.is_some() {
+        let n = reqs.fetch_add(1, Ordering::SeqCst) + 1;
+        let close = n >= 2;
+        let conn = if close { "close" } else { "keep-alive" };
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: {conn}\r\n\r\nserver-a");
+        if sock.write_all(resp.as_bytes()).await.is_err() || sock.flush().await.is_err() || close {
+          break;
+        }
+      }
+    }
+  })
+  .await;
+  let srv_b = spawn_keep_alive_server("server-b").await;
+
+  let pin_ttl = Duration::from_millis(120);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(pin_ttl)).unwrap();
+  let url = Url::parse(&format!("http://rotated.cordis.invalid:{}/probe", srv_a.port())).unwrap();
+
+  // 1. Initial requests to server A pool on 1 keep-alive connection.
+  for _ in 0..2 {
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_a.addr()]), false, false, Some(true))).await, "server-a");
+  }
+  assert_eq!((srv_a.accepted_conns(), srv_a_reqs.load(Ordering::SeqCst)), (1, 2));
+
+  // 2. While TTL is fresh, rotated IP (server B) conflicts and uses unpooled dedicated connections
+  //    without refreshing the stale binding's last_used timestamp.
+  for _ in 0..2 {
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
+  }
+  assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (2, 2));
+
+  // 3. After TTL elapses with no active requests on server A, server B takes over the pooled binding.
+  tokio::time::sleep(pin_ttl + Duration::from_millis(40)).await;
+  for _ in 0..3 {
+    assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
+  }
+  assert_eq!(srv_b.total_reqs.load(Ordering::SeqCst), 5);
+  assert_eq!(srv_b.accepted_conns(), 3, "rotated IP must resume shared keep-alive pooling once stale binding expires");
+  transport.close();
+
+  // 4. Active in-flight request on old IP blocks binding replacement even after TTL elapses.
+  let entered = Arc::new(Notify::new());
+  let release = Arc::new(Notify::new());
+  let (entered_srv, release_srv) = (Arc::clone(&entered), Arc::clone(&release));
+  let srv_slow = crate::common::spawn_raw_server(move |mut sock| {
+    let (entered, release) = (Arc::clone(&entered_srv), Arc::clone(&release_srv));
+    async move {
+      let mut leftover = Vec::new();
+      if crate::common::read_http_request(&mut sock, &mut leftover).await.is_some() {
+        entered.notify_one();
+        let _ = tokio::time::timeout(Duration::from_secs(2), release.notified()).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nslow-old").await;
+      }
+    }
+  })
+  .await;
+  let srv_c = spawn_keep_alive_server("server-c").await;
+
+  let short_ttl = Duration::from_millis(60);
+  let transport_active = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(short_ttl)).unwrap());
+  let active_url = Url::parse(&format!("http://active-rot.cordis.invalid:{}/probe", srv_slow.port())).unwrap();
+
+  let t_bg = Arc::clone(&transport_active);
+  let u_bg = active_url.clone();
+  let slow_addr = srv_slow.addr();
+  let in_flight = tokio::spawn(async move { fetch_text(&t_bg, u_bg, direct_fetch_init(Some(vec![slow_addr]), false, false, Some(true))).await });
+
+  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("in-flight request must reach old server");
+  tokio::time::sleep(short_ttl + Duration::from_millis(30)).await;
+
+  // Even though short_ttl elapsed, active request on srv_slow must keep srv_c unpooled.
+  for _ in 0..2 {
+    assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
+  }
+  assert_eq!((srv_c.accepted_conns(), srv_c.total_reqs.load(Ordering::SeqCst)), (2, 2));
+
+  release.notify_one();
+  assert_eq!(in_flight.await.unwrap(), "slow-old");
+
+  // Once the active request finishes and TTL has elapsed, srv_c resumes shared keep-alive pooling.
+  for _ in 0..2 {
+    assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
+  }
+  assert_eq!(srv_c.total_reqs.load(Ordering::SeqCst), 4);
+  assert_eq!(srv_c.accepted_conns(), 3, "shared pooling must resume once active request completes and TTL elapsed");
+  transport_active.close();
+}

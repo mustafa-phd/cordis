@@ -600,8 +600,9 @@ fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule, String> {
   if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
     return Ok(NoProxyRule::Ip(IpAddr::V4(ip), port));
   }
-  let domain = host_part.trim_start_matches('.').trim_end_matches('.');
-  if domain.is_empty() || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+  let stripped = host_part.strip_prefix("*.").unwrap_or(host_part);
+  let domain = stripped.trim_start_matches('.').trim_end_matches('.');
+  if domain.is_empty() || domain.contains('*') || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
     return Err(format!("invalid host in no_proxy entry '{entry}'"));
   }
   Ok(NoProxyRule::Domain(domain.to_ascii_lowercase(), port))
@@ -677,7 +678,7 @@ impl ProxyConfig {
     Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
-    let parsed = self.no_proxy.as_deref().and_then(|rules| parse_no_proxy_rules(rules).ok());
+    let parsed = self.no_proxy.as_deref().map(parse_no_proxy_rules).transpose().map_err(HttpError::config_error)?;
     self.resolve_for_with_rules(url, parsed.as_deref())
   }
   fn resolve_for_with_rules(&self, url: &Url, no_proxy: Option<&[NoProxyRule]>) -> Result<Option<ResolvedProxy>, HttpError> {
@@ -1230,6 +1231,7 @@ enum BodyInner {
   Empty,
   Buffered(Bytes),
   Stream(BoxByteStream),
+  ReadyStream(BoxByteStream),
 }
 type AbortGuard = Arc<dyn Any + Send + Sync>;
 
@@ -1263,7 +1265,10 @@ impl ResponseBody {
   }
   pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
     let b = bytes.into();
-    if b.is_empty() { Self::empty() } else { Self::wrap(BodyInner::Buffered(b)) }
+    let len = b.len() as u64;
+    let mut body = if b.is_empty() { Self::empty() } else { Self::wrap(BodyInner::Buffered(b)) };
+    body.declared_len = Some(len);
+    body
   }
   pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
     self.max_body_bytes = max;
@@ -1274,6 +1279,9 @@ impl ResponseBody {
   }
   pub fn set_declared_content_length(&mut self, len: Option<u64>) {
     self.declared_len = len;
+  }
+  pub fn content_length(&self) -> Option<u64> {
+    self.declared_len
   }
   pub fn max_body_bytes(&self) -> Option<usize> {
     self.max_body_bytes
@@ -1296,10 +1304,21 @@ impl ResponseBody {
     }
   }
 
+  fn check_declared_len(&self) -> Result<(), HttpError> {
+    if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)
+      && decl > max as u64
+    {
+      self.cancel();
+      return Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")));
+    }
+    Ok(())
+  }
+
   pub fn into_stream(&self) -> BoxByteStream {
     let (max, cancelled, guard) = (self.max_body_bytes, Arc::clone(&self.cancelled), self.take_abort_guard());
     match self.inner.lock().ok().and_then(|mut g| g.take()) {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
+      Some(BodyInner::ReadyStream(s)) => s,
       Some(BodyInner::Buffered(c)) => {
         Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) } }))
       }
@@ -1318,13 +1337,28 @@ impl ResponseBody {
       })),
     }
   }
-  pub async fn bytes(&self) -> Result<Bytes, HttpError> {
-    if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)
-      && decl > max as u64
-    {
-      self.cancel();
-      return Err(HttpError::decode_error(format!("response Content-Length ({decl}) exceeds max_body_bytes ({max})")));
+  pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+    self.check_declared_len()?;
+    if self.cancelled.load(Ordering::Acquire) {
+      return Ok(None);
     }
+    let mut stream = self.into_stream();
+    match stream.next().await {
+      Some(Ok(chunk)) => {
+        if !self.cancelled.load(Ordering::Acquire)
+          && let Ok(mut g) = self.inner.lock()
+          && !self.cancelled.load(Ordering::Acquire)
+        {
+          *g = Some(BodyInner::ReadyStream(stream));
+        }
+        Ok(Some(chunk))
+      }
+      Some(Err(e)) => Err(e),
+      None => Ok(None),
+    }
+  }
+  pub async fn bytes(&self) -> Result<Bytes, HttpError> {
+    self.check_declared_len()?;
     let mut s = self.into_stream();
     let Some(first) = s.next().await.transpose()? else {
       return Ok(Bytes::new());
@@ -1386,8 +1420,23 @@ impl HttpResponse {
     self.headers = h;
     self
   }
+  pub fn content_length(&self) -> Option<u64> {
+    self.body.content_length()
+  }
+  pub fn is_informational(&self) -> bool {
+    (100..200).contains(&self.status)
+  }
   pub fn is_success(&self) -> bool {
     (200..300).contains(&self.status)
+  }
+  pub fn is_redirection(&self) -> bool {
+    (300..400).contains(&self.status)
+  }
+  pub fn is_client_error(&self) -> bool {
+    (400..500).contains(&self.status)
+  }
+  pub fn is_server_error(&self) -> bool {
+    (500..600).contains(&self.status)
   }
   pub fn stream(&self) -> BoxByteStream {
     self.body.into_stream()
@@ -1401,14 +1450,27 @@ impl HttpResponse {
   pub fn cancel(&self) {
     self.body.cancel()
   }
+  fn status_error_parts(&self) -> (String, String, u16, String) {
+    let m = self.meta.as_ref().map_or("GET", |x| x.method.as_str()).to_owned();
+    let u = self.meta.as_ref().map_or(self.url.as_str(), |x| x.url.as_str()).to_owned();
+    (m, u, self.status, self.status_text.clone())
+  }
   pub fn error_for_status(self) -> Result<Self, HttpError> {
     if self.is_success() {
       return Ok(self);
     }
-    let m = self.meta.as_ref().map_or("GET", |x| x.method.as_str()).to_owned();
-    let u = self.meta.as_ref().map_or(self.url.as_str(), |x| x.url.as_str()).to_owned();
-    let (st, txt) = (self.status, self.status_text.clone());
+    let (m, u, st, txt) = self.status_error_parts();
     Err(HttpError::status_error(m, &u, st, &txt, Some(self)))
+  }
+  pub fn error_for_status_ref(&self) -> Result<&Self, HttpError> {
+    if self.is_success() {
+      return Ok(self);
+    }
+    let (m, u, st, txt) = self.status_error_parts();
+    Err(HttpError::status_error(m, &u, st, &txt, None))
+  }
+  pub async fn chunk(&mut self) -> Result<Option<Bytes>, HttpError> {
+    self.body.chunk().await
   }
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.body.bytes().await
@@ -3370,28 +3432,38 @@ mod transport_native {
     Unpinned,
     Pinned(Vec<SocketAddr>),
   }
+  const H1_KEEP_ALIVE_SECS: u64 = 60;
+
   type PinGuard = ActiveGuard<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>;
   #[derive(Clone)]
   struct WorkerPinTable {
     active: ActiveTable<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>,
-    bound: Rc<RefCell<LruCache<PinKey, PinBinding>>>,
+    bound: Rc<RefCell<LruCache<PinKey, (PinBinding, Instant)>>>,
+    ttl: Duration,
   }
   impl WorkerPinTable {
-    fn new() -> Self {
-      Self { active: ActiveTable::new(), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))) }
+    fn new(ttl: Duration) -> Self {
+      Self { active: ActiveTable::new(), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))), ttl }
     }
     fn acquire_binding(&self, key: PinKey, binding: PinBinding, addrs: Option<Vec<SocketAddr>>, track_ka: bool) -> Option<PinGuard> {
       if self.active.get_map(&key, |(_, b)| *b != binding).unwrap_or(false) {
         return None;
       }
       if track_ka {
+        let now = Instant::now();
+        let can_bind = matches!(&binding, PinBinding::Unpinned) || matches!(&binding, PinBinding::Pinned(norm) if !norm.is_empty());
         let mut b = self.bound.borrow_mut();
-        if let Some(prev) = b.get(&key) {
-          if *prev != binding {
+        if let Some((prev, last_used)) = b.get_mut(&key) {
+          if *prev == binding {
+            *last_used = now;
+          } else if now.saturating_duration_since(*last_used) >= self.ttl && can_bind {
+            *prev = binding.clone();
+            *last_used = now;
+          } else {
             return None;
           }
-        } else if matches!(&binding, PinBinding::Unpinned) || matches!(&binding, PinBinding::Pinned(norm) if !norm.is_empty()) {
-          b.insert(key.clone(), binding.clone());
+        } else if can_bind {
+          b.insert(key.clone(), (binding.clone(), now));
         }
       }
       self.active.acquire(key, (addrs, binding), |a, b| a.1 == b.1)
@@ -3497,7 +3569,7 @@ mod transport_native {
   }
   fn client_shared_cfg(tag: &'static str, no_ka: bool) -> SharedCfg {
     SharedCfg::new(tag)
-      .add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(if no_ka { Seconds::ZERO } else { Seconds(60) }))
+      .add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(if no_ka { Seconds::ZERO } else { Seconds(H1_KEEP_ALIVE_SECS as u16) }))
       .add(IoConfig::new().set_connect_timeout(Millis::ZERO))
       .build()
   }
@@ -3668,10 +3740,11 @@ mod transport_native {
     pub pool_limit: usize,
     pub tls: Option<HttpTlsConfig>,
     pub dns_cache: Option<SsrfDnsCache>,
+    pub pin_ttl: Duration,
   }
   impl Default for NtexTransportConfig {
     fn default() -> Self {
-      Self { workers: 2, pool_limit: 64, tls: None, dns_cache: None }
+      Self { workers: 2, pool_limit: 64, tls: None, dns_cache: None, pin_ttl: Duration::from_secs(H1_KEEP_ALIVE_SECS) }
     }
   }
   impl NtexTransportConfig {
@@ -3692,6 +3765,10 @@ mod transport_native {
     }
     pub fn dns_cache(mut self, dns_cache: SsrfDnsCache) -> Self {
       self.dns_cache = Some(dns_cache);
+      self
+    }
+    pub fn pin_ttl(mut self, ttl: Duration) -> Self {
+      self.pin_ttl = ttl;
       self
     }
   }
@@ -3741,7 +3818,7 @@ mod transport_native {
         let tc = cfg.tls.unwrap_or_default();
         (cached_http_rustls_client_config(&tc)?, tc.digest())
       };
-      let (dns, count, max_pool) = (cfg.dns_cache.unwrap_or_default(), cfg.workers.max(1), cfg.pool_limit);
+      let (dns, count, max_pool, pin_ttl) = (cfg.dns_cache.unwrap_or_default(), cfg.workers.max(1), cfg.pool_limit, cfg.pin_ttl);
       let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
       for i in 0..count {
         let (tx, rx) = mpsc::unbounded_channel();
@@ -3750,8 +3827,12 @@ mod transport_native {
         let wtls: TlsArg = Arc::clone(&default_tls);
         #[cfg(not(feature = "tls"))]
         let wtls: TlsArg = ();
-        handles
-          .push(std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max_pool, wtls, wdns)).map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?);
+        handles.push(
+          std::thread::Builder::new()
+            .name(format!("cordis-http-{i}"))
+            .spawn(move || run_worker(rx, max_pool, wtls, wdns, pin_ttl))
+            .map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?,
+        );
         workers.push(tx);
       }
       Ok(Self {
@@ -3885,9 +3966,9 @@ mod transport_native {
     dns: SsrfDnsCache,
   }
 
-  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
+  fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache, pin_ttl: Duration) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
-      let pins = WorkerPinTable::new();
+      let pins = WorkerPinTable::new(pin_ttl);
       let timeouts = WorkerTimeoutTable::new();
       let mk =
         |bp, lb, no_ka, tag| build_ntex_client(DirectConnector(PinCtx { pins: Some(pins.clone()), pinned: None, proxy_pinned: None, bp, lb }), &default_tls, tag, no_ka, None, Some(timeouts.clone()));
