@@ -6,14 +6,14 @@ use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGra
 use crate::error::{CoreError, FiberError};
 use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Disposable, EffectOutput, Fiber, FiberOptions, FiberState};
+use crate::fiber::{Disposable, EffectOutput, Fiber, FiberInner, FiberOptions, FiberState};
 use crate::lock::{read, write};
 use crate::service::Service;
 use futures_util::future::BoxFuture;
 use std::any::Any;
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, Weak};
 
 static NEXT_COMPONENT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -118,8 +118,20 @@ impl Inject {
         self.entries.contains_key(name)
     }
 
-    pub(crate) fn is_required(&self, name: &str) -> bool {
-        self.entries.get(name).is_some_and(|e| e.required)
+    pub(crate) fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub(crate) fn has_required(&self) -> bool {
+        self.entries.values().any(|e| e.required)
+    }
+
+    pub(crate) fn keys(&self) -> impl Iterator<Item = &str> {
+        self.entries.keys().map(String::as_str)
+    }
+
+    pub(crate) fn requirement(&self, name: &str) -> Option<bool> {
+        self.entries.get(name).map(|e| e.required)
     }
 
     pub(crate) fn is_optional(&self, name: &str) -> bool {
@@ -192,7 +204,50 @@ type ExecutorFn = Arc<
         + Send
         + Sync,
 >;
-type CycleNode = (u64, String, Context, Inject, Vec<(String, Option<RealmId>)>);
+struct OverrideSpec<'a> {
+    name: String,
+    ctx: Context,
+    inject: &'a Inject,
+    provide: Vec<(String, Option<RealmId>)>,
+}
+
+#[derive(Default)]
+struct ProviderIndex {
+    by_service: FastHashMap<String, FastHashMap<u64, u32>>,
+    fibers: FastHashMap<u64, Weak<FiberInner>>,
+}
+
+impl ProviderIndex {
+    fn add_provider(&mut self, fiber: &Fiber, service: &str) {
+        let fid = fiber.id();
+        let bucket = self.by_service.entry(service.to_owned()).or_default();
+        *bucket.entry(fid).or_insert(0) += 1;
+        self.fibers
+            .entry(fid)
+            .or_insert_with(|| Arc::downgrade(&fiber.inner));
+    }
+
+    fn remove_provider(&mut self, fiber_id: u64, service: &str) {
+        if let Some(bucket) = self.by_service.get_mut(service) {
+            if let Some(count) = bucket.get_mut(&fiber_id) {
+                *count -= 1;
+                if *count == 0 {
+                    bucket.remove(&fiber_id);
+                }
+            }
+            if bucket.is_empty() {
+                self.by_service.remove(service);
+            }
+        }
+    }
+
+    fn unregister_fiber(&mut self, fiber_id: u64, declared_provides: &[String]) {
+        for svc in declared_provides {
+            self.remove_provider(fiber_id, svc);
+        }
+        self.fibers.remove(&fiber_id);
+    }
+}
 
 fn downcast_cfg<C: Any + Send + Sync + 'static>(
     name: &str,
@@ -225,32 +280,75 @@ fn fiber_provisions(f: &Fiber) -> Vec<(String, Option<RealmId>)> {
     provs
 }
 
-fn cycle_dfs(
-    cur: usize,
-    start: usize,
-    nodes: &[CycleNode],
-    path: &mut Vec<usize>,
-    visited: &mut HashSet<usize>,
+#[allow(clippy::too_many_arguments)]
+fn cycle_dfs_indexed(
+    registry: &ComponentRegistryInner,
+    cur_id: u64,
+    start_id: u64,
+    overrides: &FastHashMap<u64, OverrideSpec<'_>>,
+    overlay_providers: &FastHashMap<String, Vec<u64>>,
+    live_fibers: &mut FastHashMap<u64, Fiber>,
+    path: &mut Vec<u64>,
+    visited: &mut HashSet<u64>,
 ) -> Option<Vec<String>> {
-    let (_, _, ctx, inject, _) = &nodes[cur];
-    for dep in inject.required_names() {
+    let (ctx, req_deps) = if let Some(ov) = overrides.get(&cur_id) {
+        (ov.ctx.clone(), ov.inject.required_names())
+    } else {
+        let f = live_fibers.get(&cur_id)?;
+        (f.ctx(), f.required_inject_names())
+    };
+    for dep in req_deps {
         let realm = ctx.realm_of(&dep);
-        for (i, (_, _, _, _, provs)) in nodes.iter().enumerate() {
-            if !provs.iter().any(|(p, r)| p == &dep && *r == realm) {
-                continue;
+        let mut next_ids: Vec<u64> = Vec::new();
+        if let Some(ov_ids) = overlay_providers.get(&dep) {
+            for &oid in ov_ids {
+                if overrides[&oid]
+                    .provide
+                    .iter()
+                    .any(|(p, r)| p == &dep && *r == realm)
+                {
+                    next_ids.push(oid);
+                }
             }
-            if i == start {
+        }
+        for fiber in registry.indexed_providers_for(&dep, overrides) {
+            if fiber.provides_in_realm(&dep, realm) {
+                let fid = fiber.id();
+                live_fibers.entry(fid).or_insert(fiber);
+                next_ids.push(fid);
+            }
+        }
+        if next_ids.len() > 1 {
+            next_ids.sort_unstable();
+            next_ids.dedup();
+        }
+        for next_id in next_ids {
+            if next_id == start_id {
                 return Some(
                     path.iter()
                         .copied()
-                        .chain([start])
-                        .map(|idx| nodes[idx].1.clone())
+                        .chain([start_id])
+                        .map(|fid| {
+                            overrides
+                                .get(&fid)
+                                .map(|o| o.name.clone())
+                                .unwrap_or_else(|| live_fibers[&fid].name())
+                        })
                         .collect(),
                 );
             }
-            if visited.insert(i) {
-                path.push(i);
-                if let Some(c) = cycle_dfs(i, start, nodes, path, visited) {
+            if visited.insert(next_id) {
+                path.push(next_id);
+                if let Some(c) = cycle_dfs_indexed(
+                    registry,
+                    next_id,
+                    start_id,
+                    overrides,
+                    overlay_providers,
+                    live_fibers,
+                    path,
+                    visited,
+                ) {
                     return Some(c);
                 }
                 path.pop();
@@ -437,6 +535,8 @@ pub(crate) struct ComponentRegistryInner {
     runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
     aliases: RwLock<HashMap<u64, Component>>,
     disposed_nodes: RwLock<VecDeque<DependencyGraphNode>>,
+    providers: RwLock<ProviderIndex>,
+    subscribers: RwLock<FastHashMap<String, FastHashMap<u64, Weak<FiberInner>>>>,
     events: Arc<EventBus>,
 }
 
@@ -446,7 +546,150 @@ impl ComponentRegistryInner {
             runtimes: RwLock::new(HashMap::new()),
             aliases: RwLock::new(HashMap::new()),
             disposed_nodes: RwLock::new(VecDeque::new()),
+            providers: RwLock::new(ProviderIndex::default()),
+            subscribers: RwLock::new(FastHashMap::default()),
             events: Arc::new(EventBus::new()),
+        }
+    }
+
+    pub(crate) fn register_declared_providers(&self, fiber: &Fiber, provides: &[String]) {
+        if provides.is_empty() {
+            return;
+        }
+        let mut idx = write(&self.providers);
+        for svc in provides {
+            idx.add_provider(fiber, svc);
+        }
+    }
+
+    pub(crate) fn add_live_provider(&self, fiber: &Fiber, service: &str) {
+        write(&self.providers).add_provider(fiber, service);
+    }
+
+    pub(crate) fn remove_live_provider(&self, fiber_id: u64, service: &str) {
+        write(&self.providers).remove_provider(fiber_id, service);
+    }
+
+    pub(crate) fn remove_live_providers<'a>(
+        &self,
+        fiber_id: u64,
+        services: impl IntoIterator<Item = &'a str>,
+    ) {
+        let mut idx = write(&self.providers);
+        for svc in services {
+            idx.remove_provider(fiber_id, svc);
+        }
+    }
+
+    pub(crate) fn replace_declared_providers(
+        &self,
+        fiber: &Fiber,
+        old_provides: &[String],
+        new_provides: &[String],
+    ) {
+        if old_provides == new_provides {
+            return;
+        }
+        let mut idx = write(&self.providers);
+        let fid = fiber.id();
+        for svc in old_provides {
+            idx.remove_provider(fid, svc);
+        }
+        for svc in new_provides {
+            idx.add_provider(fiber, svc);
+        }
+    }
+
+    fn indexed_providers_for(
+        &self,
+        service: &str,
+        overrides: &FastHashMap<u64, OverrideSpec<'_>>,
+    ) -> Vec<Fiber> {
+        let idx = read(&self.providers);
+        let Some(bucket) = idx.by_service.get(service) else {
+            return Vec::new();
+        };
+        let mut out = Vec::with_capacity(bucket.len());
+        for &fid in bucket.keys() {
+            if overrides.contains_key(&fid) {
+                continue;
+            }
+            if let Some(weak) = idx.fibers.get(&fid)
+                && let Some(inner) = weak.upgrade()
+            {
+                out.push(Fiber::from_inner(inner));
+            }
+        }
+        out
+    }
+
+    pub(crate) fn register_subscribers(&self, fiber: &Fiber, inject: &Inject) {
+        if inject.is_empty() {
+            return;
+        }
+        let mut subs = write(&self.subscribers);
+        let fid = fiber.id();
+        let weak = Arc::downgrade(&fiber.inner);
+        for key in inject.keys() {
+            if let Some(bucket) = subs.get_mut(key) {
+                bucket.insert(fid, Weak::clone(&weak));
+            } else {
+                let mut bucket = FastHashMap::default();
+                bucket.insert(fid, Weak::clone(&weak));
+                subs.insert(key.to_owned(), bucket);
+            }
+        }
+    }
+
+    pub(crate) fn update_subscribers(
+        &self,
+        fiber: &Fiber,
+        old_inject: &Inject,
+        new_inject: &Inject,
+    ) {
+        if old_inject.is_empty() && new_inject.is_empty() {
+            return;
+        }
+        let mut subs = write(&self.subscribers);
+        let fid = fiber.id();
+        for key in old_inject.keys() {
+            if !new_inject.contains(key)
+                && let Some(bucket) = subs.get_mut(key)
+            {
+                bucket.remove(&fid);
+                if bucket.is_empty() {
+                    subs.remove(key);
+                }
+            }
+        }
+        if !new_inject.is_empty() {
+            let weak = Arc::downgrade(&fiber.inner);
+            for key in new_inject.keys() {
+                if !old_inject.contains(key) {
+                    if let Some(bucket) = subs.get_mut(key) {
+                        bucket.insert(fid, Weak::clone(&weak));
+                    } else {
+                        let mut bucket = FastHashMap::default();
+                        bucket.insert(fid, Weak::clone(&weak));
+                        subs.insert(key.to_owned(), bucket);
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn unregister_subscribers(&self, fiber_id: u64, inject: &Inject) {
+        if inject.is_empty() {
+            return;
+        }
+        let mut subs = write(&self.subscribers);
+        for key in inject.keys() {
+            if let Some(bucket) = subs.get_mut(key) {
+                bucket.remove(&fiber_id);
+                if bucket.is_empty() {
+                    subs.remove(key);
+                }
+            }
         }
     }
 
@@ -479,6 +722,7 @@ impl ComponentRegistryInner {
                 rts.remove(&id);
             }
         }
+        write(&self.providers).unregister_fiber(fiber_id, &declared_provides);
         let mut disp = write(&self.disposed_nodes);
         disp.push_back(DependencyGraphNode {
             fiber_id,
@@ -522,23 +766,39 @@ impl ComponentRegistryInner {
         inject: &Inject,
         provide: &[(String, Option<RealmId>)],
     ) -> Result<(), FiberError> {
-        let mut nodes: Vec<CycleNode> = self
-            .all_fibers()
-            .into_iter()
-            .filter(|f| f.id() != id)
-            .map(|f| (f.id(), f.name(), f.ctx(), f.inject(), fiber_provisions(&f)))
-            .collect();
-        nodes.push((
+        if !inject.has_required() || provide.is_empty() {
+            return Ok(());
+        }
+        let mut overlay_providers: FastHashMap<String, Vec<u64>> = FastHashMap::default();
+        for (svc, _) in provide {
+            let ids = overlay_providers.entry(svc.clone()).or_default();
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+        }
+        let mut overrides: FastHashMap<u64, OverrideSpec<'_>> = FastHashMap::default();
+        overrides.insert(
             id,
-            name.to_owned(),
-            ctx.clone(),
-            inject.clone(),
-            provide.to_vec(),
-        ));
-        let start = nodes.len() - 1;
-        let mut path = vec![start];
-        let mut visited = HashSet::from([start]);
-        if let Some(cycle) = cycle_dfs(start, start, &nodes, &mut path, &mut visited) {
+            OverrideSpec {
+                name: name.to_owned(),
+                ctx: ctx.clone(),
+                inject,
+                provide: provide.to_vec(),
+            },
+        );
+        let mut live_fibers = FastHashMap::default();
+        let mut path = vec![id];
+        let mut visited = HashSet::from([id]);
+        if let Some(cycle) = cycle_dfs_indexed(
+            self,
+            id,
+            id,
+            &overrides,
+            &overlay_providers,
+            &mut live_fibers,
+            &mut path,
+            &mut visited,
+        ) {
             Err(FiberError::circular_dependency(
                 Some(name.to_owned()),
                 cycle,
@@ -648,6 +908,16 @@ impl ComponentRegistry {
         self.len() == 0
     }
 
+    #[doc(hidden)]
+    pub fn subscriber_bucket_count(&self) -> usize {
+        read(&self.inner.subscribers).len()
+    }
+
+    #[doc(hidden)]
+    pub fn provider_bucket_count(&self) -> usize {
+        read(&self.inner.providers).by_service.len()
+    }
+
     pub fn dependency_graph(&self) -> DependencyGraphSnapshot {
         self.inner.snapshot_graph(self.ctx.root().fiber())
     }
@@ -687,6 +957,9 @@ impl ComponentRegistry {
                 )));
             }
         }
+        if !fiber.has_required_inject() {
+            return Ok(());
+        }
         let mut provs = fiber_provisions(fiber);
         provs.push((name.to_owned(), owner.realm_of(name)));
         self.inner.detect_cycle_for(
@@ -700,11 +973,34 @@ impl ComponentRegistry {
     }
 
     pub(crate) fn on_service_changed(&self, name: &str, realm: RealmId) {
-        for rt in self.inner.runtimes_snapshot() {
-            for fiber in rt.fibers() {
-                if fiber.inject().contains(name) && fiber.ctx().realm_of(name) == Some(realm) {
-                    fiber.trigger_reevaluate();
+        let mut candidates = Vec::new();
+        let mut has_dead = false;
+        {
+            let subs = read(&self.inner.subscribers);
+            let Some(bucket) = subs.get(name) else {
+                return;
+            };
+            candidates.reserve(bucket.len());
+            for weak in bucket.values() {
+                if let Some(inner) = weak.upgrade() {
+                    candidates.push(Fiber::from_inner(inner));
+                } else {
+                    has_dead = true;
                 }
+            }
+        }
+        if has_dead {
+            let mut subs = write(&self.inner.subscribers);
+            if let Some(bucket) = subs.get_mut(name) {
+                bucket.retain(|_, weak| weak.strong_count() > 0);
+                if bucket.is_empty() {
+                    subs.remove(name);
+                }
+            }
+        }
+        for fiber in candidates {
+            if fiber.ctx().realm_of(name) == Some(realm) {
+                fiber.trigger_reevaluate();
             }
         }
     }
@@ -732,7 +1028,7 @@ impl ComponentRegistry {
             owner.clone(),
             runtime.clone(),
             config,
-            component.inject.clone(),
+            component.inject,
             options,
         );
         runtime.add_fiber(fiber.clone());
@@ -751,6 +1047,9 @@ impl ComponentRegistry {
             Some(&label),
         )?;
         fiber.set_parent_disposer(parent_disp);
+        self.inner
+            .register_declared_providers(&fiber, runtime.provide());
+        fiber.with_inject(|inj| self.inner.register_subscribers(&fiber, inj));
         fiber.trigger_reevaluate();
         Ok(fiber)
     }
@@ -760,32 +1059,57 @@ impl ComponentRegistry {
         replacements: I,
     ) -> Result<Vec<Fiber>, CoreError> {
         let pairs: Vec<(Component, Component)> = replacements.into_iter().collect();
-        let by_old_id: HashMap<u64, &Component> = pairs.iter().map(|(o, n)| (o.id, n)).collect();
-        let all = self.inner.all_fibers();
-        let mut nodes = Vec::with_capacity(all.len());
-        let mut replaced_indices = Vec::new();
-        for f in &all {
-            if let Some(new_c) = f.runtime().and_then(|r| by_old_id.get(&r.id()).copied()) {
-                replaced_indices.push(nodes.len());
+        let by_old_id: FastHashMap<u64, &Component> =
+            pairs.iter().map(|(o, n)| (o.id, n)).collect();
+        let mut overrides: FastHashMap<u64, OverrideSpec<'_>> = FastHashMap::default();
+        let mut overlay_providers: FastHashMap<String, Vec<u64>> = FastHashMap::default();
+        let mut replaced_ids: Vec<u64> = Vec::new();
+        for (&old_id, &new_c) in &by_old_id {
+            let Some(old_rt) = read(&self.inner.runtimes).get(&old_id).cloned() else {
+                continue;
+            };
+            for f in old_rt.fibers() {
+                let fid = f.id();
                 let fctx = f.ctx();
-                nodes.push((
-                    f.id(),
-                    new_c.name.clone().unwrap_or_else(|| f.name()),
-                    fctx.clone(),
-                    new_c.inject.clone(),
-                    declared_provisions(&fctx, &new_c.provide),
-                ));
-            } else {
-                nodes.push((f.id(), f.name(), f.ctx(), f.inject(), fiber_provisions(f)));
+                let provide = declared_provisions(&fctx, &new_c.provide);
+                for (svc, _) in &provide {
+                    let ids = overlay_providers.entry(svc.clone()).or_default();
+                    if !ids.contains(&fid) {
+                        ids.push(fid);
+                    }
+                }
+                overrides.insert(
+                    fid,
+                    OverrideSpec {
+                        name: new_c.name.clone().unwrap_or_else(|| f.name()),
+                        ctx: fctx,
+                        inject: &new_c.inject,
+                        provide,
+                    },
+                );
+                replaced_ids.push(fid);
             }
         }
-        for idx in replaced_indices {
-            let mut path = vec![idx];
-            let mut visited = HashSet::from([idx]);
-            if let Some(cycle) = cycle_dfs(idx, idx, &nodes, &mut path, &mut visited) {
-                return Err(
-                    FiberError::circular_dependency(Some(nodes[idx].1.clone()), cycle).into(),
-                );
+        replaced_ids.sort_unstable();
+        for start_id in replaced_ids {
+            let spec = &overrides[&start_id];
+            if !spec.inject.has_required() || spec.provide.is_empty() {
+                continue;
+            }
+            let mut live_fibers = FastHashMap::default();
+            let mut path = vec![start_id];
+            let mut visited = HashSet::from([start_id]);
+            if let Some(cycle) = cycle_dfs_indexed(
+                &self.inner,
+                start_id,
+                start_id,
+                &overrides,
+                &overlay_providers,
+                &mut live_fibers,
+                &mut path,
+                &mut visited,
+            ) {
+                return Err(FiberError::circular_dependency(Some(spec.name.clone()), cycle).into());
             }
         }
         let mut updated = Vec::new();
