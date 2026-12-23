@@ -299,3 +299,99 @@ async fn resolve_and_stat_batch_enforces_resolve_policy_url_and_redacts_custom_p
   assert_eq!(leak_err.url(), Some(&leak_url));
   assert!(!leak_err.message.contains("secret"));
 }
+
+#[tokio::test]
+async fn confined_resolve_and_stat_batch_mixed_hits_misses_symlinks_and_special_roots() {
+  let base = TempDir::new("batch-verified-root");
+  let base_canon = std::fs::canonicalize(base.path()).expect("canonicalize base");
+  let inside = base_canon.join("inside");
+  let sub = inside.join("sub");
+  let outside = base_canon.join("outside");
+  std::fs::create_dir_all(&sub).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let file_a = inside.join("a.txt");
+  let file_b = sub.join("b.txt");
+  let outside_file = outside.join("secret.txt");
+  std::fs::write(&file_a, b"alpha").unwrap();
+  std::fs::write(&file_b, b"beta-payload").unwrap();
+  std::fs::write(&outside_file, b"outside-secret").unwrap();
+
+  symlink("sub/b.txt", inside.join("in_link")).unwrap();
+  symlink("../outside/secret.txt", inside.join("esc_link")).unwrap();
+  symlink("../outside", inside.join("esc_dir")).unwrap();
+
+  let (fs, _guard) = make_confined_fs(&inside);
+
+  let urls = vec![
+    file_url(&file_a),                                // 0: regular file hit
+    dir_url(&sub),                                    // 1: directory hit (trailing slash)
+    dir_url(&inside),                                 // 2: confinement root itself
+    file_url(&inside.join("in_link")),                // 3: in-root symlink
+    file_url(&inside.join("missing.txt")),            // 4: missing file
+    file_url(&inside.join("missing_dir").join("x")),  // 5: missing parent + child
+    file_url(&inside.join("esc_link")),               // 6: escaping leaf symlink
+    file_url(&inside.join("esc_dir").join("secret")), // 7: escaping parent symlink
+    file_url(&file_a.join("child")),                  // 8: file as dir -> NotADirectory
+  ];
+
+  // 1. follow = true
+  let follow_res = fs.resolve_and_stat_batch(&urls, StatOptions { follow: true }).await.unwrap();
+  assert_eq!(follow_res.len(), urls.len());
+  assert_eq!(follow_res[0].as_ref().unwrap().url, file_url(&file_a));
+  assert_eq!(follow_res[0].as_ref().unwrap().stats.size, 5);
+  assert_eq!(follow_res[1].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(follow_res[2].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(follow_res[3].as_ref().unwrap().url, file_url(&file_b));
+  assert_eq!(follow_res[3].as_ref().unwrap().stats.size, 12);
+  assert_eq!(follow_res[4].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(follow_res[5].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(follow_res[6].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(follow_res[7].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(follow_res[8].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
+
+  // 2. follow = false (leaf symlinks return Symlink; intermediate escaping symlinks still fail closed)
+  let nofollow_res = fs.resolve_and_stat_batch(&urls, StatOptions { follow: false }).await.unwrap();
+  assert_eq!(nofollow_res.len(), urls.len());
+  assert_eq!(nofollow_res[0].as_ref().unwrap().stats.entry_type, EntryType::File);
+  assert_eq!(nofollow_res[1].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(nofollow_res[2].as_ref().unwrap().stats.entry_type, EntryType::Directory);
+  assert_eq!(nofollow_res[3].as_ref().unwrap().url, file_url(&inside.join("in_link")));
+  assert_eq!(nofollow_res[3].as_ref().unwrap().stats.entry_type, EntryType::Symlink);
+  assert_eq!(nofollow_res[4].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(nofollow_res[5].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(nofollow_res[6].as_ref().unwrap().stats.entry_type, EntryType::Symlink);
+  assert_eq!(nofollow_res[7].as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(nofollow_res[8].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
+
+  // 3. Symlinked confinement root must fail closed with InterceptDenied for every URL in batch.
+  let sym_root = base_canon.join("sym_root");
+  symlink(&inside, &sym_root).unwrap();
+  let raw_fs = Fs::new();
+  let _raw_guard = raw_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let sym_confined = raw_fs.with_intercept(FsIntercept::allow(dir_url(&sym_root).as_str(), FsPermissionSet::ALL)).unwrap();
+  let sym_batch = sym_confined.resolve_and_stat_batch(&[file_url(&sym_root.join("a.txt")), file_url(&sym_root.join("missing.txt"))], StatOptions { follow: true }).await.unwrap();
+  assert_eq!(sym_batch.len(), 2);
+  for item in &sym_batch {
+    assert_eq!(item.as_ref().unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+
+  // 4. Missing confinement root must preserve NotFound for every URL in batch.
+  let missing_root = base_canon.join("nonexistent_root");
+  let missing_confined = raw_fs.with_intercept(FsIntercept::allow(dir_url(&missing_root).as_str(), FsPermissionSet::ALL)).unwrap();
+  let missing_batch = missing_confined.resolve_and_stat_batch(&[file_url(&missing_root.join("a.txt")), file_url(&missing_root.join("sub").join("b.txt"))], StatOptions { follow: true }).await.unwrap();
+  assert_eq!(missing_batch.len(), 2);
+  for item in &missing_batch {
+    assert_eq!(item.as_ref().unwrap_err().code, FsErrorCode::NotFound);
+  }
+
+  // 5. Single-file confinement root: exact file succeeds, trailing slash / child returns NotADirectory.
+  let single_confined = raw_fs.with_intercept(FsIntercept::allow(file_url(&file_a).as_str(), FsPermissionSet::ALL)).unwrap();
+  let single_urls = vec![file_url(&file_a), Url::parse(&format!("{}/", file_url(&file_a))).unwrap(), file_url(&file_a.join("child"))];
+  let single_batch = single_confined.resolve_and_stat_batch(&single_urls, StatOptions { follow: true }).await.unwrap();
+  assert_eq!(single_batch.len(), 3);
+  assert_eq!(single_batch[0].as_ref().unwrap().url, file_url(&file_a));
+  assert_eq!(single_batch[0].as_ref().unwrap().stats.size, 5);
+  assert_eq!(single_batch[1].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(single_batch[2].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
+}

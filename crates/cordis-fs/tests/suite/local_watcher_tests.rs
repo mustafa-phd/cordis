@@ -837,3 +837,80 @@ async fn confined_watch_and_watch_async_reject_escapes_and_deliver_in_root_event
 
   watcher.dispose();
 }
+
+#[tokio::test]
+async fn watch_path_dir_eviction_preserves_prefix_siblings_and_handles_many_dirs() {
+  let root_dir = TempDir::new("watcher-dir-eviction-siblings");
+  let root = std::fs::canonicalize(root_dir.path()).unwrap();
+
+  // Create target subtree `dir` and prefix-colliding siblings (`dir!`, `dir-other`, `dir2`)
+  // plus a large set of tracked directories to exercise sub-linear eviction.
+  std::fs::create_dir_all(root.join("dir/sub_a/leaf")).unwrap();
+  std::fs::create_dir_all(root.join("dir/sub_b")).unwrap();
+  std::fs::create_dir_all(root.join("dir!/nested")).unwrap();
+  std::fs::create_dir_all(root.join("dir-other/nested")).unwrap();
+  std::fs::create_dir_all(root.join("dir2/nested")).unwrap();
+  for i in 0..300usize {
+    std::fs::create_dir_all(root.join(format!("pool_{i:03}/child"))).unwrap();
+  }
+
+  let url = Url::from_directory_path(&root).unwrap();
+  let watcher = Arc::new(Watcher::new(url, WatchOptions { filter: None, debounce_ms: Some(25) }));
+  let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
+  let _unsub = watcher.on_event(move |ev| {
+    let _ = ev_tx.send(ev);
+  });
+
+  let dispose = watch_path(Arc::clone(&watcher), root.clone()).unwrap();
+  assert!(watcher.is_ready());
+
+  // 1. Remove `dir` subtree — must evict `dir` and its descendants without touching siblings.
+  std::fs::remove_dir_all(root.join("dir")).unwrap();
+  std::fs::write(root.join("step1.txt"), b"ok").unwrap();
+
+  let mut saw_dir_remove = false;
+  let mut saw_step1 = false;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while !(saw_dir_remove && saw_step1) {
+      let ev = ev_rx.recv().await.expect("watcher channel closed");
+      if ev.kind == WatchEventKind::RemoveDir && ev.url.as_str().ends_with("/dir/") {
+        saw_dir_remove = true;
+      } else if ev.url.as_str().ends_with("/step1.txt") {
+        saw_step1 = true;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for `dir` removal and step1 sentinel");
+
+  // 2. Now remove the nested directories inside `dir!`, `dir-other`, and `dir2`.
+  //    Because they were preserved in `known_dirs`, each must be classified as `RemoveDir`.
+  std::fs::remove_dir(root.join("dir!/nested")).unwrap();
+  std::fs::remove_dir(root.join("dir-other/nested")).unwrap();
+  std::fs::remove_dir(root.join("dir2/nested")).unwrap();
+  std::fs::write(root.join("step2.txt"), b"done").unwrap();
+
+  let mut removed_siblings = HashSet::new();
+  let mut saw_step2 = false;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    while !(removed_siblings.len() == 3 && saw_step2) {
+      let ev = ev_rx.recv().await.expect("watcher channel closed");
+      if ev.kind == WatchEventKind::RemoveDir {
+        for sib in ["dir!/nested/", "dir-other/nested/", "dir2/nested/"] {
+          if ev.url.as_str().ends_with(sib) {
+            removed_siblings.insert(sib);
+          }
+        }
+      } else if ev.url.as_str().ends_with("/step2.txt") {
+        saw_step2 = true;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for prefix-colliding sibling RemoveDir events");
+
+  assert_eq!(removed_siblings.len(), 3, "all prefix-colliding siblings must remain tracked after `dir` eviction");
+
+  watcher.dispose();
+  dispose();
+}

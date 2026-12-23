@@ -678,6 +678,124 @@ mod imp {
     Ok(())
   }
 
+  enum VerifiedRoot {
+    Dir { root: PathBuf, canon_root: PathBuf, dir: CapDir },
+    File { root: PathBuf, parent_dir: CapDir, file_name: OsString, canon_path: PathBuf },
+    Failed { root: PathBuf, code: FsErrorCode, message: String },
+  }
+
+  impl VerifiedRoot {
+    fn open(root: &Path, url: &Url) -> Self {
+      let fail = |e: FsError| Self::Failed { root: root.to_path_buf(), code: e.code, message: e.message };
+      match open_root_strict(root, url, Op::Other) {
+        Ok(dir) => {
+          let canon_root = match std::fs::canonicalize(root) {
+            Ok(c) => c,
+            Err(e) => return fail(map_conf_err(e, url, Op::Other)),
+          };
+          #[cfg(unix)]
+          {
+            let dmeta = match dir.dir_metadata() {
+              Ok(m) => m,
+              Err(e) => return fail(map_conf_err(e, url, Op::Other)),
+            };
+            let cmeta = match std::fs::symlink_metadata(&canon_root) {
+              Ok(m) => m,
+              Err(e) => return fail(map_conf_err(e, url, Op::Other)),
+            };
+            if dmeta.dev() != cmeta.dev() || dmeta.ino() != cmeta.ino() {
+              return Self::Failed { root: root.to_path_buf(), code: FsErrorCode::InterceptDenied, message: "confinement root changed".into() };
+            }
+          }
+          Self::Dir { root: root.to_path_buf(), canon_root, dir }
+        }
+        Err(e) if e.code == FsErrorCode::NotADirectory && root.parent().is_some() && root.file_name().is_some() => {
+          let par_entry = match open_parent_entry(root, url, Op::Other) {
+            Ok(c) => c,
+            Err(err) => return fail(err),
+          };
+          let mut canon_path = match std::fs::canonicalize(root.parent().unwrap()) {
+            Ok(c) => c,
+            Err(err) => return fail(map_conf_err(err, url, Op::Other)),
+          };
+          let file_name = root.file_name().unwrap().to_os_string();
+          canon_path.push(&file_name);
+          Self::File { root: root.to_path_buf(), parent_dir: par_entry.dir, file_name, canon_path }
+        }
+        Err(e) => fail(e),
+      }
+    }
+    fn root_path(&self) -> &Path {
+      match self {
+        Self::Dir { root, .. } | Self::File { root, .. } | Self::Failed { root, .. } => root,
+      }
+    }
+  }
+
+  fn resolve_rel_in_dir(root_dir: &CapDir, root: &Path, canon_root: &Path, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool)> {
+    let mut queue: VecDeque<OsString> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s.to_os_string()) } else { None }).collect();
+    let (mut cur_rel, mut dir_flag, mut links) = (PathBuf::new(), trailing, 0usize);
+
+    while let Some(seg) = queue.pop_front() {
+      if seg == OsStr::new("..") {
+        if !cur_rel.pop() {
+          return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
+        }
+        continue;
+      }
+      cur_rel.push(&seg);
+      match root_dir.symlink_metadata(&cur_rel) {
+        Ok(m) if m.file_type().is_symlink() => {
+          if links >= MAX_LINKS {
+            return Err(fserr(FsErrorCode::InvalidPath, url, "too many symlinks"));
+          }
+          links += 1;
+          let target = root_dir.read_link_contents(&cur_rel).map_err(|e| map_conf_err(e, url, Op::Other))?;
+          let t_str = decode_os(target.as_os_str(), url)?;
+          if queue.is_empty() && (t_str.ends_with('/') || (cfg!(windows) && t_str.ends_with('\\'))) {
+            dir_flag = true;
+          }
+          cur_rel.pop();
+          if target.is_absolute() {
+            let stripped = target.strip_prefix(canon_root).or_else(|_| target.strip_prefix(root)).map_err(|_| fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"))?;
+            cur_rel.clear();
+            push_target_front(&mut queue, stripped, url)?;
+          } else {
+            push_target_front(&mut queue, &target, url)?;
+          }
+        }
+        Ok(m) => {
+          if queue.is_empty() {
+            if dir_flag && !m.is_dir() {
+              return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+            }
+            return Ok((cur_rel, false));
+          }
+          if !m.is_dir() {
+            return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+          }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+          if !deep_missing && !queue.is_empty() {
+            return Err(map_conf_err(e, url, Op::Other));
+          }
+          for rem in queue {
+            if rem == OsStr::new("..") {
+              if !cur_rel.pop() {
+                return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
+              }
+            } else {
+              cur_rel.push(decode_os(&rem, url)?);
+            }
+          }
+          return Ok((cur_rel, dir_flag));
+        }
+        Err(e) => return Err(map_conf_err(e, url, Op::Other)),
+      }
+    }
+    Ok((cur_rel, false))
+  }
+
   pub(super) fn resolve_realpath_confined(root: &Path, path: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<Url> {
     let entry = to_entry(path);
     let rel = clean_rel(root, &entry, url)?;
@@ -728,67 +846,8 @@ mod imp {
       }
     }
 
-    let mut queue: VecDeque<OsString> = rel.components().filter_map(|c| if let Component::Normal(s) = c { Some(s.to_os_string()) } else { None }).collect();
-    let (mut cur_rel, mut dir_flag, mut links) = (PathBuf::new(), trailing, 0usize);
-
-    while let Some(seg) = queue.pop_front() {
-      if seg == OsStr::new("..") {
-        if !cur_rel.pop() {
-          return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
-        }
-        continue;
-      }
-      cur_rel.push(&seg);
-      match root_dir.symlink_metadata(&cur_rel) {
-        Ok(m) if m.file_type().is_symlink() => {
-          if links >= MAX_LINKS {
-            return Err(fserr(FsErrorCode::InvalidPath, url, "too many symlinks"));
-          }
-          links += 1;
-          let target = root_dir.read_link_contents(&cur_rel).map_err(|e| map_conf_err(e, url, Op::Other))?;
-          let t_str = decode_os(target.as_os_str(), url)?;
-          if queue.is_empty() && (t_str.ends_with('/') || (cfg!(windows) && t_str.ends_with('\\'))) {
-            dir_flag = true;
-          }
-          cur_rel.pop();
-          if target.is_absolute() {
-            let stripped = target.strip_prefix(&canon_root).or_else(|_| target.strip_prefix(root)).map_err(|_| fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"))?;
-            cur_rel.clear();
-            push_target_front(&mut queue, stripped, url)?;
-          } else {
-            push_target_front(&mut queue, &target, url)?;
-          }
-        }
-        Ok(m) => {
-          if queue.is_empty() {
-            if dir_flag && !m.is_dir() {
-              return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
-            }
-            return path_to_url(&canon_root.join(&cur_rel), false, url);
-          }
-          if !m.is_dir() {
-            return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
-          }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => {
-          if !deep_missing && !queue.is_empty() {
-            return Err(map_conf_err(e, url, Op::Other));
-          }
-          for rem in queue {
-            if rem == OsStr::new("..") {
-              if !cur_rel.pop() {
-                return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
-              }
-            } else {
-              cur_rel.push(decode_os(&rem, url)?);
-            }
-          }
-          return path_to_url(&canon_root.join(&cur_rel), dir_flag, url);
-        }
-        Err(e) => return Err(map_conf_err(e, url, Op::Other)),
-      }
-    }
-    path_to_url(&canon_root.join(&cur_rel), false, url)
+    let (cur_rel, trailing_url) = resolve_rel_in_dir(&root_dir, root, &canon_root, &rel, trailing, url, deep_missing)?;
+    path_to_url(&canon_root.join(&cur_rel), trailing_url, url)
   }
 
   fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&Path>, url: &Url, deep_missing: bool) -> FsResult<Url> {
@@ -1034,7 +1093,13 @@ mod imp {
           return Vec::new();
         };
         let (len, root, follow) = (urls.len(), current_local_confinement().primary, opts.follow);
-        match spawn_fs(&first, move || Ok(urls.iter().map(|u| resolve_and_stat_one_sync(u, root.as_deref(), follow)).collect())).await {
+        let first_for_open = first.clone();
+        match spawn_fs(&first, move || {
+          let verified = root.as_deref().map(|rp| VerifiedRoot::open(rp, &first_for_open));
+          Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, verified.as_ref(), follow)).collect())
+        })
+        .await
+        {
           Ok(out) => out,
           Err(e) => vec![Err(e); len],
         }
@@ -1053,21 +1118,64 @@ mod imp {
     })
   }
 
-  fn resolve_and_stat_one_sync(url: &Url, root: Option<&Path>, follow: bool) -> FsResult<ResolveAndStatResult> {
+  fn resolve_and_stat_with_root(url: &Url, vr: Option<&VerifiedRoot>, follow: bool) -> FsResult<ResolveAndStatResult> {
     let (p, t) = to_path(url)?;
     let (fl, e) = (follow || t, to_entry(&p));
-    let canonical = if !fl
-      && !root.is_some_and(|rp| rp == e)
-      && let (Some(par), Some(leaf)) = (e.parent(), e.file_name())
-    {
-      let (mut c, _) = to_path(&resolve_realpath_sync(par, false, root, url, true)?)?;
-      c.push(decode_os(leaf, url)?);
-      path_to_url(&c, false, url)?
-    } else {
-      resolve_realpath_sync(&p, fl && t, root, url, false)?
+    let Some(vr) = vr else {
+      let canonical = if !fl && let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
+        let (mut c, _) = to_path(&resolve_realpath_sync(par, false, None, url, true)?)?;
+        c.push(decode_os(leaf, url)?);
+        path_to_url(&c, false, url)?
+      } else {
+        resolve_realpath_sync(&p, fl && t, None, url, false)?
+      };
+      let (cp, _) = to_path(&canonical)?;
+      return Ok(ResolveAndStatResult { stats: stat_sync(&to_entry(&cp), None, fl, t, &canonical)?, url: canonical });
     };
-    let (cp, _) = to_path(&canonical)?;
-    Ok(ResolveAndStatResult { stats: stat_sync(&to_entry(&cp), root, fl, t, &canonical)?, url: canonical })
+    let rel = clean_rel(vr.root_path(), &e, url)?;
+    match vr {
+      VerifiedRoot::Failed { code, message, .. } => Err(fserr(*code, url, message.clone())),
+      VerifiedRoot::File { parent_dir, file_name, canon_path, .. } => {
+        if !rel.as_os_str().is_empty() || t {
+          return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+        }
+        let canonical = path_to_url(canon_path, false, url)?;
+        let m = (if fl { parent_dir.metadata(file_name) } else { parent_dir.symlink_metadata(file_name) }).map_err(|err| map_conf_err(err, &canonical, Op::Other))?;
+        Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical })
+      }
+      VerifiedRoot::Dir { root, canon_root, dir } => {
+        let (target_rel, canonical) = if !fl && !rel.as_os_str().is_empty() {
+          let par_rel = rel.parent().unwrap_or_else(|| Path::new(""));
+          let leaf = rel.file_name().ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, "no filename"))?;
+          let (mut resolved_par, _) = resolve_rel_in_dir(dir, root, canon_root, par_rel, false, url, true)?;
+          resolved_par.push(decode_os(leaf, url)?);
+          let canonical = path_to_url(&canon_root.join(&resolved_par), false, url)?;
+          (resolved_par, canonical)
+        } else {
+          let (resolved_rel, trailing_url) = resolve_rel_in_dir(dir, root, canon_root, &rel, fl && t, url, false)?;
+          let canonical = path_to_url(&canon_root.join(&resolved_rel), trailing_url, url)?;
+          (resolved_rel, canonical)
+        };
+        let m = if target_rel.as_os_str().is_empty() {
+          dir.dir_metadata()
+        } else if fl {
+          dir.metadata(&target_rel)
+        } else {
+          dir.symlink_metadata(&target_rel)
+        }
+        .map_err(|err| map_conf_err(err, &canonical, Op::Other))?;
+        let stats = cap_to_stats(&m);
+        if t && stats.entry_type != EntryType::Directory {
+          return Err(fserr(FsErrorCode::NotADirectory, &canonical, "expected dir"));
+        }
+        Ok(ResolveAndStatResult { stats, url: canonical })
+      }
+    }
+  }
+
+  fn resolve_and_stat_one_sync(url: &Url, root: Option<&Path>, follow: bool) -> FsResult<ResolveAndStatResult> {
+    let verified = root.map(|rp| VerifiedRoot::open(rp, url));
+    resolve_and_stat_with_root(url, verified.as_ref(), follow)
   }
 }
 
@@ -1081,7 +1189,7 @@ pub mod watcher {
     event::{ModifyKind, RemoveKind, RenameMode},
   };
   use std::{
-    collections::{BTreeMap, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     ffi::OsStr,
     ops::Bound,
     path::{Path, PathBuf},
@@ -1194,7 +1302,7 @@ pub mod watcher {
         }
       }
     }
-    fn scan_root(&mut self, root: &Path, pol: Option<&FsPolicy>, conf_root: Option<&Path>, mut nw: Option<&mut RecommendedWatcher>, known_dirs: &mut HashSet<PathBuf>) {
+    fn scan_root(&mut self, root: &Path, pol: Option<&FsPolicy>, conf_root: Option<&Path>, mut nw: Option<&mut RecommendedWatcher>, known_dirs: &mut BTreeSet<PathBuf>) {
       for (path, canon) in scan_subdirs(root, root, pol, conf_root, known_dirs) {
         self.register(root, path, canon, nw.as_deref_mut());
       }
@@ -1249,7 +1357,13 @@ pub mod watcher {
   fn permits_dir(pol: Option<&FsPolicy>, canonical_dir: &Path) -> bool {
     pol.is_none_or(|p| Url::from_directory_path(canonical_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
   }
-  fn scan_subdirs(root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_root: Option<&Path>, known_dirs: &mut HashSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
+  fn evict_dir_subtree(known_dirs: &mut BTreeSet<PathBuf>, dir: &Path) {
+    let to_remove: Vec<PathBuf> = known_dirs.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(|d| d.starts_with(dir)).cloned().collect();
+    for d in to_remove {
+      known_dirs.remove(&d);
+    }
+  }
+  fn scan_subdirs(root: &Path, start: &Path, pol: Option<&FsPolicy>, conf_root: Option<&Path>, known_dirs: &mut BTreeSet<PathBuf>) -> Vec<(PathBuf, PathBuf)> {
     let mut links = Vec::new();
     let cap = if let Some(rp) = conf_root {
       let Ok(rp_url) = Url::from_directory_path(rp) else {
@@ -1398,7 +1512,7 @@ pub mod watcher {
     .map_err(map_n)?;
     nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
     let mut aliases = SymlinkAliases::default();
-    let mut known_dirs = HashSet::new();
+    let mut known_dirs = BTreeSet::new();
     if !is_file {
       aliases.scan_root(&root, watcher.policy().map(Arc::as_ref), conf_root.as_deref(), Some(&mut nw), &mut known_dirs);
     }
@@ -1449,7 +1563,7 @@ pub mod watcher {
               && ((is_remove_or_rename_from && (was_dir || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder))))
                 || (!is_remove_or_rename_from && m.is_some() && !is_real_dir && known_dirs.remove(&p)))
             {
-              known_dirs.retain(|d| !d.starts_with(&p));
+              evict_dir_subtree(&mut known_dirs, &p);
             }
             let classified = classify_event_kind(&ev.kind, m.is_some(), is_dir, was_dir);
             let is_removed_dir = classified == Some(WatchEventKind::RemoveDir);
