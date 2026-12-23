@@ -241,6 +241,7 @@ impl TemplateCache {
         pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId { let pb = path.as_ref().to_path_buf(); if let Some(&id) = self.path_to_id.get(&pb) { return id; } let id = TemplateId(self.next_id); self.next_id += 1; self.path_to_id.insert(pb.clone(), id); self.entries.insert(id, Entry { path: pb, hash: None, props: PropSchema::new(), source: None }); id }
         pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) { if let Some(old) = self.forward_deps.remove(&parent) { for d in old { if let Some(r) = self.reverse_deps.get_mut(&d) { r.remove(&parent); if r.is_empty() { self.reverse_deps.remove(&d); } } } } for &d in &deps { self.reverse_deps.entry(d).or_default().insert(parent); } if !deps.is_empty() { self.forward_deps.insert(parent, deps); } }
         pub fn invalidate(&mut self, root: TemplateId) -> Vec<TemplateId> { let evicted = self.reverse_dependents(root); for &id in &evicted { let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take()).inspect(|&h| self.release_ref(id, h)).unwrap_or(Blake3Hash::ZERO); self.ledger.append("template.invalidate", prev); } if let Some(link) = &self.link { link.evict(&evicted, false); } evicted }
+        pub fn invalidate_all(&mut self) -> Vec<TemplateId> { let mut evicted: Vec<_> = self.entries.keys().copied().collect(); evicted.sort_unstable_by_key(|id| id.0); for &id in &evicted { let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take()).inspect(|&h| self.release_ref(id, h)).unwrap_or(Blake3Hash::ZERO); self.ledger.append("template.invalidate", prev); } if let Some(link) = &self.link { link.evict(&evicted, false); } evicted }
         pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> { let Some(id) = self.path_to_id.remove(path.as_ref()) else { return Vec::new(); }; let evicted = self.invalidate(id); self.entries.remove(&id); self.set_dependencies(id, HashSet::new()); if let Some(link) = &self.link { link.evict(&[id], true); } evicted }
         fn try_commit_compiled(&mut self, path: &Path, source: &str, props: &PropSchema, hash: Blake3Hash, pre: Option<&Arc<CompiledTemplate>>) -> Option<CacheUpdateOutcome> {
             let id = self.intern_path(path);
@@ -482,11 +483,13 @@ mod watcher_impl {
     use super::{TemplateCache, TemplateId, TemplateService};
     use cordis_core::lock;
     use cordis_fs::{Fs, FsResult, PathInput, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+    use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Mutex, RwLock};
-    use tokio::sync::mpsc::unbounded_channel;
+    use tokio::sync::Notify;
 
     pub const DEFAULT_TEMPLATE_DEBOUNCE_MS: u64 = 50;
+    pub const DEFAULT_TEMPLATE_MAX_PENDING: usize = 256;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct TemplateWatchInvalidation {
@@ -497,15 +500,47 @@ mod watcher_impl {
     }
     pub type InvalidationListener = Arc<dyn Fn(TemplateWatchInvalidation) + Send + Sync>;
 
+    struct WatchInboxState {
+        pending: HashMap<PathBuf, WatchEvent>,
+        overflowed: bool,
+        closed: bool,
+    }
+    struct WatchInbox {
+        state: Mutex<WatchInboxState>,
+        notify: Notify,
+        max_pending: usize,
+    }
+    impl WatchInbox {
+        crate::m! {
+            fn new(max_pending: usize) -> Self { let cap = max_pending.max(1); Self { state: Mutex::new(WatchInboxState { pending: HashMap::new(), overflowed: false, closed: false }), notify: Notify::new(), max_pending: cap } }
+            fn push(&self, path: PathBuf, ev: WatchEvent) {
+                let wake = {
+                    let mut st = lock::lock(&self.state);
+                    if st.closed { false } else if let Some(slot) = st.pending.get_mut(&path) { *slot = ev; true } else if st.pending.len() < self.max_pending { st.pending.insert(path, ev); true } else { st.overflowed = true; true }
+                };
+                if wake { self.notify.notify_one(); }
+            }
+            fn close(&self) {
+                { let mut st = lock::lock(&self.state); st.closed = true; st.pending.clear(); }
+                self.notify.notify_one();
+            }
+        }
+    }
+    struct CloseOnDrop(Arc<WatchInbox>);
+    impl Drop for CloseOnDrop {
+        crate::m! { fn drop(&mut self) { self.0.close(); } }
+    }
+
     pub struct TemplateWatcher {
         watcher: Arc<Watcher>,
         unsub: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
     impl TemplateWatcher {
         crate::m! {
-            pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> { Ok(Self::attach_inner(fs.watch(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, Some(fs.clone()), cache, on_inv)) }
-            pub fn attach(w: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self { Self::attach_inner(w, None, cache, on_inv) }
-            pub fn attach_with_fs(w: Arc<Watcher>, fs: Fs, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self { Self::attach_inner(w, Some(fs), cache, on_inv) }
+            pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> { Ok(Self::attach_inner(fs.watch(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?, Some(fs.clone()), cache, on_inv, DEFAULT_TEMPLATE_MAX_PENDING)) }
+            pub fn attach(w: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self { Self::attach_inner(w, None, cache, on_inv, DEFAULT_TEMPLATE_MAX_PENDING) }
+            pub fn attach_with_fs(w: Arc<Watcher>, fs: Fs, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self { Self::attach_inner(w, Some(fs), cache, on_inv, DEFAULT_TEMPLATE_MAX_PENDING) }
+            pub fn attach_with_fs_and_capacity(w: Arc<Watcher>, fs: Fs, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, max_pending: usize) -> Self { Self::attach_inner(w, Some(fs), cache, on_inv, max_pending) }
             pub fn watch_service(fs: &Fs, root: impl Into<PathInput>, svc: &TemplateService, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> { Self::watch(fs, root, svc.cache(), debounce_ms, on_inv) }
             pub fn watcher(&self) -> &Arc<Watcher> { &self.watcher }
             pub fn dispose(&self) { if let Some(u) = lock::lock(&self.unsub).take() { u(); } self.watcher.dispose(); }
@@ -521,13 +556,36 @@ mod watcher_impl {
                 if let Some(ref l) = on_inv { l(inv.clone()); }
                 Some(inv)
             }
-            fn attach_inner(watcher: Arc<Watcher>, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
+            fn attach_inner(watcher: Arc<Watcher>, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, max_pending: usize) -> Self {
                 let unsub = if let Some(fs) = fs {
-                    let (tx, mut rx) = unbounded_channel();
-                    let runner = async move { while let Some(ev) = rx.recv().await { Self::handle_watch_event(ev, Some(fs.clone()), Arc::clone(&cache), on_inv.clone()).await; } };
+                    let inbox = Arc::new(WatchInbox::new(max_pending));
+                    let consumer = Arc::clone(&inbox);
+                    let runner = async move {
+                        loop {
+                            let (overflowed, batch, closed) = {
+                                let mut st = lock::lock(&consumer.state);
+                                if st.closed { (false, Vec::new(), true) }
+                                else if st.overflowed { st.overflowed = false; st.pending.clear(); (true, Vec::new(), false) }
+                                else if !st.pending.is_empty() { (false, st.pending.drain().collect(), false) }
+                                else { (false, Vec::new(), false) }
+                            };
+                            if closed { break; }
+                            if overflowed {
+                                let invalidated = lock::write(&cache).invalidate_all();
+                                if let Some(ref l) = on_inv { l(TemplateWatchInvalidation { path: PathBuf::new(), kind: WatchEventKind::Any, invalidated, error: None }); }
+                                continue;
+                            }
+                            if !batch.is_empty() {
+                                for (_, ev) in batch { Self::handle_watch_event(ev, Some(fs.clone()), Arc::clone(&cache), on_inv.clone()).await; }
+                                continue;
+                            }
+                            consumer.notify.notified().await;
+                        }
+                    };
                     if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(runner); }
                     else if let Ok(rt) = tokio::runtime::Builder::new_current_thread().enable_all().build() { let _ = std::thread::Builder::new().name("cordis-template-watcher".into()).spawn(move || rt.block_on(runner)); }
-                    watcher.on_event(move |ev: WatchEvent| { if extract_path(&ev).is_some() { let _ = tx.send(ev); } })
+                    let guard = CloseOnDrop(inbox);
+                    watcher.on_event(move |ev: WatchEvent| { if let Some(path) = extract_path(&ev) { guard.0.push(path, ev); } })
                 } else {
                     watcher.on_event(move |ev: WatchEvent| { if let Some(path) = extract_path(&ev) { let inv = apply_event(&ev, path, None, &cache); if let Some(ref l) = on_inv { l(inv); } } })
                 };
@@ -583,6 +641,6 @@ mod watcher_impl {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher_impl::{
-    DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher,
-    is_template_path,
+    DEFAULT_TEMPLATE_DEBOUNCE_MS, DEFAULT_TEMPLATE_MAX_PENDING, InvalidationListener,
+    TemplateWatchInvalidation, TemplateWatcher, is_template_path,
 };

@@ -121,14 +121,7 @@ impl Eval<'_> {
                         }
                     }
                     IrOp::StyleBlock { .. } => {}
-                    IrOp::ScriptJsonExpr(e) => match self.expr(e, env)? {
-                        TemplateValue::Null => out.push("null"),
-                        TemplateValue::Bool(b) => out.push(if b { "true" } else { "false" }),
-                        TemplateValue::Int(n) => { let _ = write!(out.buf(), "{n}"); }
-                        TemplateValue::Float(f) if f.is_finite() => { let _ = write!(out.buf(), "{f}"); }
-                        TemplateValue::Float(_) => out.push("null"),
-                        o => out.esc(&o.to_json_string(), write_escaped_script_json),
-                    },
+                    IrOp::ScriptJsonExpr(e) => { let v = self.expr(e, env)?; out.esc(&v.to_json_string(), write_escaped_script_json); }
                     IrOp::RawExpr { expr, in_template } => { let v = self.expr(expr, env)?; write_val(&v, out, |s, k| if *in_template { k.esc(s, write_escaped_template); } else { k.push(s); }); }
                     IrOp::Conditional { branches, else_ops } => {
                         let mut hit = false;

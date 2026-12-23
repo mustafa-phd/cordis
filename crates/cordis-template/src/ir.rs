@@ -423,7 +423,7 @@ impl<'a> Parser<'a> {
         fn interp_expr(&self, parts: Vec<InterpPart>, sp: SourceSpan) -> Result<CompiledScript, TemplateError> {
             let mut s = String::from("\"\"");
             for (lit, ex) in parts {
-                if let Some(l) = lit { s.push_str(" + "); TemplateValue::String(l).write_json(&mut s); }
+                if let Some(l) = lit { s.push_str(" + "); if let Ok(j) = serde_json::to_string(&l) { s.push_str(&j); } }
                 if let Some((e, _)) = ex { s.push_str(" + ("); s.push_str(e.trim()); s.push_str("\n)"); }
             }
             self.expr(&s, sp)
