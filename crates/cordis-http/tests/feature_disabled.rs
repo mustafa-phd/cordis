@@ -6,14 +6,14 @@ mod tls_disabled {
   use std::sync::Arc;
 
   use cordis_core::Context;
-  use cordis_http::{FetchInit, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, HttpTransport, NtexHttpTransport, RequestConfig, validate_http_config};
+  use cordis_http::{FetchInit, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, HttpTransport, NtexHttpTransport, NtexTransportConfig, RequestConfig, validate_http_config};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
   use url::Url;
 
   #[test]
   fn with_tls_config_returns_config_error() {
-    let err = match NtexHttpTransport::with_tls_config(HttpTlsConfig::default()) {
+    let err = match NtexHttpTransport::with_config(NtexTransportConfig::new().tls(HttpTlsConfig::default())) {
       Ok(_) => panic!("expected config error when tls feature is disabled"),
       Err(e) => e,
     };
@@ -31,7 +31,7 @@ mod tls_disabled {
 
   #[tokio::test]
   async fn https_request_and_custom_tls_return_config_error() {
-    let transport = NtexHttpTransport::with_workers(1);
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
     let err = transport.fetch(Url::parse("https://example.com/").unwrap(), FetchInit::default()).await.expect_err("HTTPS must fail when tls feature is disabled");
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
 

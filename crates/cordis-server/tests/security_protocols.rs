@@ -1,6 +1,9 @@
 #![forbid(unsafe_code)]
 #![cfg(not(target_arch = "wasm32"))]
 
+mod common;
+use common::{TestRequest, send, start_server};
+
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -9,7 +12,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cordis_core::Context;
 use cordis_http::{HttpTlsConfig, build_rustls_client_config};
-use cordis_server::{HttpResponseData, InjectRequest, RouteOptions, Server, ServerConfig, ServerTlsConfig};
+use cordis_server::{HttpResponseData, RouteOptions, Server, ServerConfig, ServerTlsConfig};
 use futures_util::future::join_all;
 use ntex::SharedCfg;
 use ntex::client::Client;
@@ -198,19 +201,19 @@ async fn static_files_localfs_path_traversal_null_bytes_backslashes_and_double_e
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
 
   let confined_ctx = ctx.intercept::<Fs>(FsIntercept::allow(root_url, FsPermissionSet::READ));
   static_files::register(&confined_ctx, StaticConfig { root: root.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
 
   // Sanity check: legitimate inside file is served.
-  let ok = server.inject(InjectRequest::get("/hello.txt")).await;
+  let ok = send(&server, TestRequest::get("/hello.txt")).await;
   assert_eq!(ok.status, 200);
   assert_eq!(ok.text(), "HELLO_INSIDE");
 
   // 1. Null-byte (%00) injection variants must be rejected with 400.
   for path in ["/hello.txt%00.html", "/%00", "/sub/%00/index.html", "/..%00/outside.txt", "/hello.txt%00"] {
-    let resp = server.inject(InjectRequest::get(path)).await;
+    let resp = send(&server, TestRequest::get(path)).await;
     assert_eq!(resp.status, 400, "null-byte path {path:?} must return 400");
     assert!(!resp.text().contains("OUTSIDE_SECRET"));
     assert!(!resp.text().contains("HELLO_INSIDE"));
@@ -218,14 +221,14 @@ async fn static_files_localfs_path_traversal_null_bytes_backslashes_and_double_e
 
   // 2. Backslash (\) and percent-encoded backslash (%5c / %5C) variants must return 400.
   for path in ["/..\\outside.txt", "/sub\\..\\..\\outside.txt", "/..%5coutside.txt", "/..%5Coutside.txt", "/%2e%2e%5coutside.txt", "/sub/%2e%2e%5C%2e%2e%5Coutside.txt"] {
-    let resp = server.inject(InjectRequest::get(path)).await;
+    let resp = send(&server, TestRequest::get(path)).await;
     assert_eq!(resp.status, 400, "backslash path {path:?} must return 400");
     assert!(!resp.text().contains("OUTSIDE_SECRET"));
   }
 
   // 3. Double-encoded traversal (%252e%252e) must NOT decode twice or escape root.
   for path in ["/%252e%252e/outside.txt", "/%252e%252e%252foutside.txt", "/sub/%252e%252e/%252e%252e/outside.txt", "/%252e%252e%255coutside.txt"] {
-    let resp = server.inject(InjectRequest::get(path)).await;
+    let resp = send(&server, TestRequest::get(path)).await;
     assert!(matches!(resp.status, 400 | 403 | 404), "double-encoded traversal {path:?} returned unexpected status {}", resp.status);
     assert!(!resp.text().contains("OUTSIDE_SECRET"), "double-encoded traversal {path:?} leaked outside file");
   }
@@ -254,7 +257,7 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
 
   // Confine std:fs to `root` so LocalFs uses openat2(RESOLVE_BENEATH) / O_NOFOLLOW.
   let confined_ctx = ctx.intercept::<Fs>(FsIntercept::allow(root_url, FsPermissionSet::READ));
@@ -292,7 +295,7 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
 
   let requests = (0..120).map(|_| {
     let srv = server.clone();
-    async move { srv.inject(InjectRequest::get("/swap.txt")).await }
+    async move { send(&srv, TestRequest::get("/swap.txt")).await }
   });
   let responses = join_all(requests).await;
 
@@ -414,13 +417,13 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
 
   // 3. End-to-end concurrent HTTP pipeline burst enforcement via rate_limit::register.
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 8, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() }).unwrap();
   server.get(&ctx, "/burst", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
   let responses = join_all((0..24).map(|_| {
     let srv = server.clone();
-    async move { srv.inject(InjectRequest::get("/burst")).await }
+    async move { send(&srv, TestRequest::get("/burst")).await }
   }))
   .await;
 

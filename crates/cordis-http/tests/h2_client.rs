@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
-use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, build_rustls_client_config, pq_crypto_provider};
+use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, build_rustls_client_config, pq_crypto_provider};
 use ntex::SharedCfg;
 use ntex::http::{HttpServiceConfig, StatusCode, Version};
 use ntex::tls::Rustls;
@@ -188,7 +188,7 @@ fn test_client_tls() -> HttpTlsConfig {
 }
 
 fn make_http(ctx: &Context, workers: usize, tls: HttpTlsConfig) -> Http {
-  let transport = Arc::new(NtexHttpTransport::with_workers_pool_limit_and_tls(workers, 16, tls).expect("build NtexHttpTransport"));
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(workers).pool_limit(16).tls(tls)).expect("build NtexHttpTransport"));
   Http::register_with(ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).expect("register Http")
 }
 

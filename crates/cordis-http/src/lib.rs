@@ -13,9 +13,6 @@ pub mod transport;
 pub mod types;
 
 pub use config::cookie;
-pub mod event_stream {
-  pub use crate::body::{EventStream, ServerSentEvent, parse_event_stream, parse_event_stream_with_limit};
-}
 pub mod wire {
   pub use crate::config::{default_port, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url};
   pub fn is_scheme_only(input: &str) -> bool {

@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::{TestRequest, send, start_server};
+
 use std::sync::Arc;
 
 use cordis_core::Context;
 use cordis_server::tls::build_ntex_tls_server_config;
-use cordis_server::{HttpResponseData, InjectRequest, RouteOptions, Server, ServerConfig, ServerTlsConfig};
+use cordis_server::{HttpResponseData, RouteOptions, Server, ServerConfig, ServerTlsConfig};
 
 #[cfg(feature = "cors")]
 #[tokio::test]
@@ -15,7 +18,7 @@ async fn cors_preflight_and_origin_policies() {
   // Wildcard + credentials must be rejected
   assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).is_err());
 
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   cors::register(
     &ctx,
     CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, exposed_headers: vec!["x-custom".into()], max_age: Some(600), ..CorsConfig::default() },
@@ -24,9 +27,11 @@ async fn cors_preflight_and_origin_policies() {
   server.get(&ctx, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
   // Preflight OPTIONS
-  let pre = server
-    .inject(InjectRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization"))
-    .await;
+  let pre = send(
+    &server,
+    TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization"),
+  )
+  .await;
   assert_eq!(pre.status, 204);
   assert_eq!(pre.headers().get("access-control-allow-origin").as_deref(), Some("https://app.example"));
   assert_eq!(pre.headers().get("access-control-allow-credentials").as_deref(), Some("true"));
@@ -34,7 +39,7 @@ async fn cors_preflight_and_origin_policies() {
   assert_eq!(pre.headers().get("access-control-max-age").as_deref(), Some("600"));
 
   // Disallowed origin gets no ACAO header
-  let other = server.inject(InjectRequest::new("GET", "/api").header("origin", "https://evil.example")).await;
+  let other = send(&server, TestRequest::new("GET", "/api").header("origin", "https://evil.example")).await;
   assert_eq!(other.status, 200);
   assert!(other.headers().get("access-control-allow-origin").is_none());
 
@@ -47,31 +52,33 @@ async fn acl_host_allow_and_deny() {
   use cordis_server::acl::{self, AclConfig, AllowedHosts};
 
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["*.example.com".into()])), deny_hosts: vec!["blocked.example.com".into()] }).unwrap();
   server.get(&ctx, "/secret", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
-  let ok = server.inject(InjectRequest::new("GET", "/secret").header("host", "api.example.com:8080")).await;
+  let ok = send(&server, TestRequest::new("GET", "/secret").header("host", "api.example.com:8080")).await;
   assert_eq!(ok.status, 200);
 
-  let denied = server.inject(InjectRequest::new("GET", "/secret").header("host", "blocked.example.com")).await;
+  let denied = send(&server, TestRequest::new("GET", "/secret").header("host", "blocked.example.com")).await;
   assert_eq!(denied.status, 404);
 
-  let unlisted = server.inject(InjectRequest::new("GET", "/secret").header("host", "other.org")).await;
+  let unlisted = send(&server, TestRequest::new("GET", "/secret").header("host", "other.org")).await;
   assert_eq!(unlisted.status, 404);
 
   // Trailing-dot and bracketed IPv6 bypass regression checks
   let ctx2 = Context::new();
-  let server2 = Server::new_in_memory(&ctx2, ServerConfig::default()).unwrap();
-  acl::register(&ctx2, AclConfig { allowed_hosts: None, deny_hosts: vec!["admin.internal".into(), "*.restricted.internal".into(), "::1".into()] }).unwrap();
+  let server2 = start_server(&ctx2, ServerConfig::default()).await;
+  let deny_cfg = AclConfig { allowed_hosts: None, deny_hosts: vec!["admin.internal".into(), "*.restricted.internal".into(), "::1".into()] };
+  acl::register(&ctx2, deny_cfg.clone()).unwrap();
   server2.get(&ctx2, "/internal-status", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
   for bypass in ["admin.internal", "admin.internal.", "admin.internal..", "admin.internal.:8080", "api.restricted.internal.", "[::1]", "[::1]:8080", "::1", "", ".", "[::1"] {
-    let resp = server2.inject(InjectRequest::new("GET", "/internal-status").header("host", bypass)).await;
-    assert_eq!(resp.status, 404, "host {bypass:?} must be denied");
+    assert!(!deny_cfg.allows_host(bypass), "AclConfig::allows_host({bypass:?}) must be false");
+    let resp = send(&server2, TestRequest::new("GET", "/internal-status").header("host", bypass)).await;
+    assert!(matches!(resp.status, 400 | 404), "host {bypass:?} must be denied, got {}", resp.status);
   }
 
-  let ok2 = server2.inject(InjectRequest::new("GET", "/internal-status").header("host", "public.example.com.")).await;
+  let ok2 = send(&server2, TestRequest::new("GET", "/internal-status").header("host", "public.example.com.")).await;
   assert_eq!(ok2.status, 200);
 
   // AllowedHosts matches normalized trailing-dot and bracketed IPv6 hosts
@@ -112,19 +119,19 @@ async fn rate_limit_enforces_quota_and_headers() {
   use cordis_server::rate_limit::{self, RateLimitConfig};
 
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, ..RateLimitConfig::default() }).unwrap();
   server.get(&ctx, "/rl", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
-  let r1 = server.inject(InjectRequest::new("GET", "/rl")).await;
+  let r1 = send(&server, TestRequest::new("GET", "/rl")).await;
   assert_eq!(r1.status, 200);
   assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
 
-  let r2 = server.inject(InjectRequest::new("GET", "/rl")).await;
+  let r2 = send(&server, TestRequest::new("GET", "/rl")).await;
   assert_eq!(r2.status, 200);
   assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
 
-  let r3 = server.inject(InjectRequest::new("GET", "/rl")).await;
+  let r3 = send(&server, TestRequest::new("GET", "/rl")).await;
   assert_eq!(r3.status, 429);
   assert!(r3.headers().has("retry-after"));
 
@@ -147,7 +154,7 @@ async fn static_files_etag_range_precompressed_spa_and_security() {
   let fs = cordis_fs::Fs::new();
   let _mount = fs.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   static_files::register(
     &ctx,
     StaticConfig {
@@ -162,35 +169,35 @@ async fn static_files_etag_range_precompressed_spa_and_security() {
   .unwrap();
 
   // Basic serve + ETag -> 304
-  let r = server.inject(InjectRequest::new("GET", "/hello.txt")).await;
+  let r = send(&server, TestRequest::new("GET", "/hello.txt")).await;
   assert_eq!(r.status, 200);
   assert_eq!(r.body, b"0123456789");
   let etag = r.headers().get("etag").unwrap();
-  let r304 = server.inject(InjectRequest::new("GET", "/hello.txt").header("if-none-match", etag)).await;
+  let r304 = send(&server, TestRequest::new("GET", "/hello.txt").header("if-none-match", etag)).await;
   assert_eq!(r304.status, 304);
 
   // Byte range 206 & invalid range 416
-  let r206 = server.inject(InjectRequest::new("GET", "/hello.txt").header("range", "bytes=2-5")).await;
+  let r206 = send(&server, TestRequest::new("GET", "/hello.txt").header("range", "bytes=2-5")).await;
   assert_eq!(r206.status, 206);
   assert_eq!(r206.body, b"2345");
-  let r416 = server.inject(InjectRequest::new("GET", "/hello.txt").header("range", "bytes=99-100")).await;
+  let r416 = send(&server, TestRequest::new("GET", "/hello.txt").header("range", "bytes=99-100")).await;
   assert_eq!(r416.status, 416);
 
   // Precompressed .gz
-  let rgz = server.inject(InjectRequest::new("GET", "/hello.txt").header("accept-encoding", "gzip")).await;
+  let rgz = send(&server, TestRequest::new("GET", "/hello.txt").header("accept-encoding", "gzip")).await;
   assert_eq!(rgz.status, 200);
   assert_eq!(rgz.headers().get("content-encoding").as_deref(), Some("gzip"));
   assert_eq!(rgz.body, b"fake-gz");
 
   // SPA fallback
-  let spa = server.inject(InjectRequest::new("GET", "/app/route")).await;
+  let spa = send(&server, TestRequest::new("GET", "/app/route")).await;
   assert_eq!(spa.status, 200);
   assert_eq!(spa.body, b"<h1>home</h1>");
 
   // Dotfiles denied & path traversal blocked
-  let dot = server.inject(InjectRequest::new("GET", "/.env")).await;
+  let dot = send(&server, TestRequest::new("GET", "/.env")).await;
   assert_eq!(dot.status, 403);
-  let trav = server.inject(InjectRequest::new("GET", "/../etc/passwd")).await;
+  let trav = send(&server, TestRequest::new("GET", "/../etc/passwd")).await;
   assert_eq!(trav.status, 400);
 
   ctx.fiber().dispose().await.unwrap();
@@ -229,7 +236,7 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   let fs = cordis_fs::Fs::new();
   let _mount = fs.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
-  let server = Server::new_in_memory(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).await;
   static_files::register(
     &ctx,
     StaticConfig {
@@ -245,32 +252,32 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   .unwrap();
 
   // Double-encoded dotfile and excluded file must NOT bypass checks
-  let ddot = server.inject(InjectRequest::get("/%252eenv")).await;
+  let ddot = send(&server, TestRequest::get("/%252eenv")).await;
   assert!(matches!(ddot.status, 403 | 404));
   assert!(!ddot.text().contains("DOT_SECRET"));
 
-  let dexc = server.inject(InjectRequest::get("/%2573ecret.txt")).await;
+  let dexc = send(&server, TestRequest::get("/%2573ecret.txt")).await;
   assert_eq!(dexc.status, 404);
   assert!(!dexc.text().contains("EXCLUDED_SECRET"));
 
   // Malformed percent-encoding rejected with 400
-  let bad_pct = server.inject(InjectRequest::get("/%ZZ")).await;
+  let bad_pct = send(&server, TestRequest::get("/%ZZ")).await;
   assert_eq!(bad_pct.status, 400);
 
   // Literal filename containing % served accurately with single decode
-  let lit = server.inject(InjectRequest::get("/100%2525.txt")).await;
+  let lit = send(&server, TestRequest::get("/100%2525.txt")).await;
   assert_eq!(lit.status, 200);
   assert_eq!(lit.text(), "LITERAL_PERCENT");
 
   // Primary and precompressed .gz / .br symlink escapes blocked
   #[cfg(unix)]
   {
-    let esc = server.inject(InjectRequest::get("/escape.txt")).await;
+    let esc = send(&server, TestRequest::get("/escape.txt")).await;
     assert_eq!(esc.status, 403);
     assert!(!esc.text().contains("OUTSIDE_SECRET"));
 
     for enc in ["gzip", "br"] {
-      let pre = server.inject(InjectRequest::get("/index.html").header("accept-encoding", enc)).await;
+      let pre = send(&server, TestRequest::get("/index.html").header("accept-encoding", enc)).await;
       assert!(!pre.text().contains("OUTSIDE_SECRET"));
       assert_eq!(pre.status, 200);
       assert_eq!(pre.text(), "<h1>root</h1>");
@@ -278,15 +285,15 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   }
 
   // Directory redirect (301 with query string & single-leading-slash sanitization)
-  let r_dir = server.inject(InjectRequest::get("/docs?page=2")).await;
+  let r_dir = send(&server, TestRequest::get("/docs?page=2")).await;
   assert_eq!(r_dir.status, 301);
   assert_eq!(r_dir.headers().get("location").as_deref(), Some("/docs/?page=2"));
 
-  let r_open = server.inject(InjectRequest::get("//docs")).await;
+  let r_open = send(&server, TestRequest::get("//docs")).await;
   assert_eq!(r_open.status, 301);
   assert_eq!(r_open.headers().get("location").as_deref(), Some("/docs/"));
 
-  let r_slash = server.inject(InjectRequest::get("/docs/")).await;
+  let r_slash = send(&server, TestRequest::get("/docs/")).await;
   assert_eq!(r_slash.status, 200);
   assert_eq!(r_slash.text(), "<h1>docs</h1>");
 
@@ -295,10 +302,10 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   let fs2 = cordis_fs::Fs::new();
   let _m2 = fs2.mount("file:///", Arc::new(cordis_fs::LocalFs::new())).unwrap();
   ctx_noredir.provide(Arc::new(fs2)).unwrap();
-  let srv_noredir = Server::new_in_memory(&ctx_noredir, ServerConfig::default()).unwrap();
+  let srv_noredir = start_server(&ctx_noredir, ServerConfig::default()).await;
   let scoped_ctx = ctx_noredir.intercept::<Server>(ServerIntercept { path: Some("/assets".into()) });
   static_files::register(&scoped_ctx, StaticConfig { root: root.to_string_lossy().into_owned(), redirect: false, fallthrough: false, ..StaticConfig::default() }).unwrap();
-  let r_no_redir = srv_noredir.inject(InjectRequest::get("/assets/docs")).await;
+  let r_no_redir = send(&srv_noredir, TestRequest::get("/assets/docs")).await;
   assert_eq!(r_no_redir.status, 200);
   assert_eq!(r_no_redir.text(), "<h1>docs</h1>");
   ctx_noredir.fiber().dispose().await.unwrap();
@@ -332,9 +339,9 @@ async fn static_files_confinement_hardening_and_directory_redirect() {
   let fs_fc = cordis_fs::Fs::new();
   let _m_fc = fs_fc.mount("file:///", Arc::new(FailingFileRealpath { inner: cordis_fs::LocalFs::new(), root_url })).unwrap();
   ctx_fc.provide(Arc::new(fs_fc)).unwrap();
-  let srv_fc = Server::new_in_memory(&ctx_fc, ServerConfig::default()).unwrap();
+  let srv_fc = start_server(&ctx_fc, ServerConfig::default()).await;
   static_files::register(&ctx_fc, StaticConfig { root: root.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
-  let fc_resp = srv_fc.inject(InjectRequest::get("/index.html")).await;
+  let fc_resp = send(&srv_fc, TestRequest::get("/index.html")).await;
   assert_eq!(fc_resp.status, 403);
 
   ctx_fc.fiber().dispose().await.unwrap();

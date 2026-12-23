@@ -1,10 +1,8 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use bytes::Bytes;
 use cordis_core::Context;
-use cordis_http::{DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_SSE_EVENT_BYTES, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig, parse_event_stream_with_limit};
-use futures_util::stream::{self, StreamExt};
+use cordis_http::{DEFAULT_MAX_BODY_BYTES, Http, HttpConfig, HttpErrorCode, RequestConfig, RetryConfig};
 use tokio::io::AsyncWriteExt;
 
 use crate::harness::{read_http_request_head, spawn_raw_server};
@@ -17,10 +15,9 @@ use crate::harness::{read_http_request_head, spawn_raw_server};
 fn config_limits_defaults_merge_and_disable() {
   let default_cfg = HttpConfig::default();
   assert_eq!(default_cfg.effective_max_body_bytes(), Some(DEFAULT_MAX_BODY_BYTES));
-  assert_eq!(default_cfg.effective_max_sse_event_bytes(), Some(DEFAULT_MAX_SSE_EVENT_BYTES));
 
   let merged = HttpConfig::merge_all(&[
-    HttpConfig { max_body_bytes: Some(1024), max_sse_event_bytes: Some(2048), ..Default::default() },
+    HttpConfig { max_body_bytes: Some(1024), ..Default::default() },
     HttpConfig {
       max_body_bytes: Some(0), // disable body limit
       ..Default::default()
@@ -28,7 +25,6 @@ fn config_limits_defaults_merge_and_disable() {
   ]);
   assert_eq!(merged.max_body_bytes, Some(0));
   assert_eq!(merged.effective_max_body_bytes(), None);
-  assert_eq!(merged.effective_max_sse_event_bytes(), Some(2048));
 }
 
 #[tokio::test]
@@ -93,68 +89,6 @@ async fn consumer_body_limit_rejects_oversized_content_length_and_chunked_withou
   let extended = http.extend(HttpConfig { max_body_bytes: Some(512), ..Default::default() });
   let full = extended.request("/cl", RequestConfig::default()).await.unwrap().bytes().await.unwrap();
   assert_eq!(full.len(), 256);
-
-  server.abort();
-}
-
-#[tokio::test]
-async fn sse_parser_enforces_max_event_bytes_across_all_fields() {
-  // 1. Oversized unterminated line (pending_line)
-  let mut s = parse_event_stream_with_limit(stream::iter(vec![Ok(Bytes::from(format!("data: {}", "x".repeat(64))))]), Some(32));
-  let err = s.next().await.unwrap().unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-  assert!(s.next().await.is_none());
-
-  // 2. Oversized multi-line data buffer
-  let mut s = parse_event_stream_with_limit(stream::iter(vec![Ok(Bytes::from_static(b"data: 1234567890123456\n")), Ok(Bytes::from_static(b"data: 12345678901234567890\n"))]), Some(32));
-  let err = s.next().await.unwrap().unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-  assert!(s.next().await.is_none());
-
-  // 3. Oversized event name
-  let mut s = parse_event_stream_with_limit(stream::iter(vec![Ok(Bytes::from_static(b"event: very-long-event-name-exceeding-limit\n"))]), Some(16));
-  let err = s.next().await.unwrap().unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-  assert!(s.next().await.is_none());
-
-  // 4. Oversized id field
-  let mut s = parse_event_stream_with_limit(stream::iter(vec![Ok(Bytes::from_static(b"id: very-long-event-id-exceeding-limit\n"))]), Some(16));
-  let err = s.next().await.unwrap().unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-  assert!(s.next().await.is_none());
-
-  // 5. Limit disabled (None) allows large events
-  let mut s = parse_event_stream_with_limit(stream::iter(vec![Ok(Bytes::from(format!("data: {}\n\n", "a".repeat(2048))))]), None);
-  let ev = s.next().await.unwrap().unwrap();
-  assert_eq!(ev.data.len(), 2048);
-}
-
-#[tokio::test]
-async fn sse_stream_terminates_on_oversized_event_error() {
-  let (base, server) = spawn_raw_server(|mut socket| async move {
-    let _ = read_http_request_head(&mut socket).await;
-    let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
-    let _ = socket.write_all(header.as_bytes()).await;
-    let _ = socket.write_all(b"data: ok\n\n").await;
-    let big = format!("data: {}\n\n", "z".repeat(256));
-    let _ = socket.write_all(big.as_bytes()).await;
-    let _ = socket.write_all(b"data: after\n\n").await;
-    let _ = socket.shutdown().await;
-  })
-  .await;
-
-  let ctx = Context::new();
-  let http = Http::register(&ctx, HttpConfig { base_url: Some(base), max_sse_event_bytes: Some(64), ..Default::default() }).unwrap();
-
-  let mut stream = http.request("/sse", RequestConfig::default()).await.unwrap().event_stream();
-  let first = stream.next().await.unwrap().unwrap();
-  assert_eq!(first.data, "ok");
-
-  let second = stream.next().await.unwrap().unwrap_err();
-  assert_eq!(second.code(), Some(HttpErrorCode::DecodeError));
-
-  // Stream must terminate immediately after overflow error
-  assert!(stream.next().await.is_none());
 
   server.abort();
 }

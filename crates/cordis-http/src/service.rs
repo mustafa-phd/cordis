@@ -14,11 +14,11 @@ use cordis_fs::Fs;
 use serde::Serialize;
 use url::Url;
 
-use crate::body::{AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, MultipartForm, RequestBody, maybe_decompress_response};
+use crate::body::{AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::config::cookie::CookieStore;
 use crate::config::{
-  HeaderPatch, HttpConfig, HttpIntercept, RedirectMode, RequestConfig, ResponseType, RetryConfig, compute_backoff_delay, default_validate_status, merge_headers, parse_retry_after,
-  redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
+  HeaderPatch, HttpConfig, HttpIntercept, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResponseType, RetryConfig, compute_backoff_delay, default_validate_status, merge_headers,
+  parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
 };
 use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
@@ -184,7 +184,7 @@ impl Http {
       cur_headers.set("accept-encoding", AUTO_ACCEPT_ENCODING);
     }
     let (redirect_mode, max_redirects) = (cfg.redirect.unwrap_or(RedirectMode::Follow), cfg.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS));
-    let (max_body, max_sse, max_ratio) = (cfg.effective_max_body_bytes(), cfg.effective_max_sse_event_bytes(), cfg.effective_max_decompression_ratio());
+    let (max_body, max_ratio) = (cfg.effective_max_body_bytes(), cfg.effective_max_decompression_ratio());
     let base_init = FetchInit {
       method: method.to_owned(),
       headers: cur_headers,
@@ -202,7 +202,7 @@ impl Http {
       tls: cfg.tls.clone().map(Arc::new),
     };
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
-    let (p_in, http, cfg_c, caller_sig) = (Arc::clone(&payload), self.clone(), cfg.clone(), req_cfg.signal.clone());
+    let (p_in, http, cfg_c, caller_sig, on_redirect) = (Arc::clone(&payload), self.clone(), cfg.clone(), req_cfg.signal.clone(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
@@ -278,6 +278,19 @@ impl Http {
                         cur_headers.remove(h);
                       }
                     }
+                    if let Some(hook) = &on_redirect {
+                      match hook(RedirectHop { status: resp.status, hop: hops + 1, from: cur_url.clone(), to: next_url.clone() }).await {
+                        Ok(action) => {
+                          if action.pinned_addrs.is_some() {
+                            init.pinned_addrs = action.pinned_addrs;
+                          }
+                        }
+                        Err(e) => {
+                          resp.cancel();
+                          return Err(e);
+                        }
+                      }
+                    }
                     let downgrade = (resp.status == 303 && init.method != "HEAD") || (matches!(resp.status, 301 | 302) && init.method == "POST");
                     let strip_body = downgrade || resp.status == 303;
                     resp.cancel();
@@ -301,7 +314,7 @@ impl Http {
                 resp.body.set_abort_guard(Arc::new(g));
               }
               resp.body.set_max_body_bytes(max_body);
-              resp = resp.with_max_sse_event_bytes(max_sse).with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url(&cur_url) });
+              resp = resp.with_meta(HttpRequestMeta { method: init.method, url: sanitize_parsed_url(&cur_url) });
               return if auto_dec { maybe_decompress_response(resp, max_body, max_ratio) } else { Ok(resp) };
             }
           }
@@ -318,7 +331,6 @@ impl Http {
       ResponseType::Text => Ok(DecodedValue::Text(resp.text().await?)),
       ResponseType::ArrayBuffer | ResponseType::Blob => Ok(DecodedValue::Bytes(resp.bytes().await?)),
       ResponseType::Stream => Ok(DecodedValue::Stream(resp.stream())),
-      ResponseType::EventStream => Ok(DecodedValue::EventStream(resp.event_stream())),
       ResponseType::Headers => {
         let h = resp.headers.clone();
         resp.cancel();
@@ -424,7 +436,6 @@ impl<'a> RequestBuilder<'a> {
     headers(patch: HeaderPatch),
     param(k: impl Into<String>, v: impl Into<String>),
     body(b: impl Into<RequestBody>),
-    multipart(form: MultipartForm),
     timeout(v: u64),
     connect_timeout(v: u64),
     headers_timeout(v: u64),
@@ -432,7 +443,6 @@ impl<'a> RequestBuilder<'a> {
     redirect(v: RedirectMode),
     max_redirects(v: usize),
     max_body_bytes(v: usize),
-    max_sse_event_bytes(v: usize),
     auto_decompress(v: bool),
     max_decompression_ratio(v: usize),
     cookie_store(v: Arc<dyn CookieStore>),
@@ -442,6 +452,7 @@ impl<'a> RequestBuilder<'a> {
     signal(v: AbortSignal),
     pinned_addrs(v: Vec<SocketAddr>),
     response_type(v: ResponseType),
+    on_redirect(v: RedirectHook),
   );
   pub fn try_clone(&self) -> Option<Self> {
     Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
@@ -519,7 +530,6 @@ impl<'a> RequestBuilder<'a> {
         match resp.headers.get("content-type").map(|c| c.split(';').next().unwrap_or("").trim().to_ascii_lowercase()).as_deref() {
           None | Some("application/json") => ResponseType::Json,
           Some(ct) if ct.ends_with("+json") => ResponseType::Json,
-          Some("text/event-stream") => ResponseType::EventStream,
           Some(ct) if ct.starts_with("text/") => ResponseType::Text,
           Some(_) => ResponseType::ArrayBuffer,
         }

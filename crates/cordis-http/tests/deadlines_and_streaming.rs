@@ -5,10 +5,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use bytes::Bytes;
 use cordis_core::Context;
-use cordis_http::{AbortController, Http, HttpConfig, HttpError, HttpErrorCode, RequestConfig, parse_event_stream_with_limit};
-use futures_util::{StreamExt, stream};
+use cordis_http::{AbortController, Http, HttpConfig, HttpErrorCode, RequestConfig};
+use futures_util::StreamExt;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 
@@ -163,45 +162,6 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
   assert!(elapsed < Duration::from_millis(400), "slow-drip body timeout took too long: {elapsed:?}");
 
   server.abort();
-}
-
-#[tokio::test]
-async fn sse_parser_handles_lf_cr_split_crlf_bom_and_size_limit() {
-  // 1. UTF-8 BOM stripping (even after an empty chunk), LF, CR, and split CRLF across chunks.
-  let chunks: Vec<Result<Bytes, HttpError>> = vec![
-    Ok(Bytes::new()),
-    Ok(Bytes::from_static(b"\xEF\xBB\xBFevent: greet\ndata: hello\n\n")),
-    Ok(Bytes::from_static(b"data: cr-only\r\r")),
-    Ok(Bytes::from_static(b"id: 42\r\ndata: part1\r")),
-    Ok(Bytes::new()),
-    Ok(Bytes::from_static(b"\ndata: part2\r")),
-    Ok(Bytes::from_static(b"\n\r")),
-    Ok(Bytes::from_static(b"\n")),
-  ];
-  let mut es = parse_event_stream_with_limit(stream::iter(chunks), Some(256));
-  let mut events = Vec::new();
-  while let Some(item) = es.next().await {
-    events.push(item.unwrap());
-  }
-  assert_eq!(events.len(), 3);
-  assert_eq!(events[0].event, "greet");
-  assert_eq!(events[0].data, "hello");
-  assert_eq!(events[1].event, "message");
-  assert_eq!(events[1].data, "cr-only");
-  assert_eq!(events[2].id, "42");
-  assert_eq!(events[2].data, "part1\npart2");
-
-  // 2. Enforces max_sse_event_bytes on a single oversized line without newline.
-  let big_line: Vec<Result<Bytes, HttpError>> = vec![Ok(Bytes::from(vec![b'a'; 64]))];
-  let mut es_over = parse_event_stream_with_limit(stream::iter(big_line), Some(32));
-  let err = es_over.next().await.unwrap().unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-  // 3. Enforces max_sse_event_bytes across multiple data lines in one event.
-  let multi_line: Vec<Result<Bytes, HttpError>> = vec![Ok(Bytes::from_static(b"data: 1234567890\n")), Ok(Bytes::from_static(b"data: 1234567890\n")), Ok(Bytes::from_static(b"data: 1234567890\n\n"))];
-  let mut es_multi = parse_event_stream_with_limit(stream::iter(multi_line), Some(25));
-  let err_multi = es_multi.next().await.unwrap().unwrap_err();
-  assert_eq!(err_multi.code(), Some(HttpErrorCode::DecodeError));
 }
 
 #[cfg(feature = "compression")]

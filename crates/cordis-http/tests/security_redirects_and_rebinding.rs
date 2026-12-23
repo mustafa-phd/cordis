@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
-  CookieStore, DnsCacheConfig, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, MemoryCookieJar, NtexHttpTransport, RedirectMode, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError, pq_crypto_provider,
+  CookieStore, DnsCacheConfig, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport, NtexTransportConfig, RedirectMode, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError, pq_crypto_provider,
 };
 use rustls::ServerConfig;
 use rustls::pki_types::pem::PemObject;
@@ -188,7 +188,7 @@ async fn https_to_http_same_host_downgrade_strips_authorization_and_cookie() {
   let (tls_port, tls_captured, tls_srv) = spawn_tls_redirect_server(plain_port).await;
 
   let tls = HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(TEST_CA_CERT_PEM.as_bytes());
-  let transport = Arc::new(NtexHttpTransport::with_tls_config(tls).expect("build transport"));
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().tls(tls)).expect("build transport"));
   let ctx = Context::new();
   let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
 
@@ -225,7 +225,24 @@ async fn https_to_http_same_host_downgrade_strips_authorization_and_cookie() {
   }
 
   // 2. Cookie jar Secure cookie stored on HTTPS hop must also NOT be sent on downgraded HTTP hop.
-  let jar = Arc::new(MemoryCookieJar::new());
+  struct SecureCookieStore(Mutex<Vec<(String, bool)>>);
+  impl CookieStore for SecureCookieStore {
+    fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
+      let guard = self.0.lock().unwrap();
+      let is_https = url.scheme() == "https";
+      let pairs: Vec<&str> = guard.iter().filter(|(_, secure)| !*secure || is_https).map(|(p, _)| p.as_str()).collect();
+      if pairs.is_empty() { None } else { Some(pairs.join("; ")) }
+    }
+    fn store_response_cookies(&self, _url: &Url, set_cookie_headers: &[String]) {
+      let mut guard = self.0.lock().unwrap();
+      for hdr in set_cookie_headers {
+        let pair = hdr.split(';').next().unwrap_or(hdr).trim().to_string();
+        let secure = hdr.split(';').skip(1).any(|a| a.trim().eq_ignore_ascii_case("secure"));
+        guard.push((pair, secure));
+      }
+    }
+  }
+  let jar = Arc::new(SecureCookieStore(Mutex::new(Vec::new())));
   let resp2 = http
     .get(format!("https://127.0.0.1:{tls_port}/set-secure-cookie-and-downgrade"))
     .redirect(RedirectMode::Follow)
@@ -338,7 +355,9 @@ async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener
   let phase1_inserted = Instant::now();
   assert_eq!(phase1_addrs, vec![format!("93.184.216.34:{local_port}").parse().unwrap()]);
 
-  let transport = Arc::new(NtexHttpTransport::with_workers_pool_limit_tls_and_dns(1, 16, HttpTlsConfig::default(), dns_cache).expect("build transport with custom SsrfDnsCache"));
+  let transport = Arc::new(
+    NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(16).tls(HttpTlsConfig::default()).dns_cache(dns_cache)).expect("build transport with custom SsrfDnsCache"),
+  );
   let ctx = Context::new();
   let http = Http::register_with(&ctx, HttpConfig::default(), Arc::new(Fs::new()), transport).unwrap();
 

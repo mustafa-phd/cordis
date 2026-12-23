@@ -41,46 +41,119 @@ impl SsrfError {
     }
   }
 }
-pub const fn is_private_ip(ip: IpAddr) -> bool {
-  match ip {
-    IpAddr::V4(v4) => is_private_ipv4(v4),
-    IpAddr::V6(v6) => is_private_ipv6(v6),
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum IpClass {
+  Public,
+  Loopback,
+  Private,
+  LinkLocal,
+  Unspecified,
+  Multicast,
+  Broadcast,
+  Discard,
+  Documentation,
+  CarrierGradeNat,
+  Benchmarking,
+  Reserved,
+}
+impl IpClass {
+  pub const fn is_public(self) -> bool {
+    matches!(self, Self::Public)
+  }
+  pub const fn is_always_forbidden(self, allow_loopback: bool) -> bool {
+    match self {
+      Self::Unspecified | Self::Multicast | Self::Broadcast | Self::Discard => true,
+      Self::Loopback => !allow_loopback,
+      _ => false,
+    }
+  }
+  pub const fn reason(self) -> &'static str {
+    match self {
+      Self::Public => "public",
+      Self::Loopback => "loopback",
+      Self::Private => "private",
+      Self::LinkLocal => "link-local",
+      Self::Unspecified => "unspecified",
+      Self::Multicast => "multicast",
+      Self::Broadcast => "broadcast",
+      Self::Discard => "discard",
+      Self::Documentation => "documentation",
+      Self::CarrierGradeNat => "cgnat",
+      Self::Benchmarking => "benchmarking",
+      Self::Reserved => "reserved",
+    }
   }
 }
-pub const fn is_loopback_ip(ip: IpAddr) -> bool {
-  match ip {
-    IpAddr::V4(v4) => v4.is_loopback(),
-    IpAddr::V6(v6) => v6.is_loopback(),
+const fn ipv4_from_u16_pair(hi: u16, lo: u16) -> Ipv4Addr {
+  Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+}
+pub const fn classify_ipv4(ip: Ipv4Addr) -> IpClass {
+  let [a, b, c, d] = ip.octets();
+  match (a, b, c, d) {
+    (0, _, _, _) => IpClass::Unspecified,
+    (10, _, _, _) | (172, 16..=31, _, _) | (192, 168, _, _) => IpClass::Private,
+    (100, 64..=127, _, _) => IpClass::CarrierGradeNat,
+    (127, _, _, _) => IpClass::Loopback,
+    (169, 254, _, _) => IpClass::LinkLocal,
+    (192, 0, 2, _) | (198, 51, 100, _) | (203, 0, 113, _) => IpClass::Documentation,
+    (198, 18 | 19, _, _) => IpClass::Benchmarking,
+    (224..=239, _, _, _) => IpClass::Multicast,
+    (255, 255, 255, 255) => IpClass::Broadcast,
+    (192, 0, 0, _) | (240..=255, _, _, _) => IpClass::Reserved,
+    _ => IpClass::Public,
   }
+}
+pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
+  if let Some(v4) = ip.to_ipv4_mapped() {
+    return classify_ipv4(v4);
+  }
+  let s = ip.segments();
+  match s {
+    [0, 0, 0, 0, 0, 0, 0, 0] => IpClass::Unspecified,
+    [0, 0, 0, 0, 0, 0, 0, 1] => IpClass::Loopback,
+    [0, 0, 0, 0, 0, 0, hi, lo] => classify_ipv4(ipv4_from_u16_pair(hi, lo)),
+    [0x0100, 0, 0, 0, _, _, _, _] => IpClass::Discard,
+    [0x2001, 0x0db8, _, _, _, _, _, _] => IpClass::Documentation,
+    [0x0064, 0xff9b, 0, 0, 0, 0, hi, lo] => match classify_ipv4(ipv4_from_u16_pair(hi, lo)) {
+      IpClass::Public => IpClass::Reserved,
+      other => other,
+    },
+    [0x2002, hi, lo, _, _, _, _, _] => match classify_ipv4(ipv4_from_u16_pair(hi, lo)) {
+      IpClass::Public => IpClass::Reserved,
+      other => other,
+    },
+    [0x2001, 0, _, _, _, _, hi, lo] => match classify_ipv4(ipv4_from_u16_pair(!hi, !lo)) {
+      IpClass::Public => IpClass::Reserved,
+      other => other,
+    },
+    [0, 0, 0, 0, 0xffff, 0, _, _] => IpClass::Reserved,
+    [0x0064, 0xff9b, 1, _, _, _, _, _] => IpClass::Private,
+    _ if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfec0 => IpClass::Private,
+    _ if (s[0] & 0xffc0) == 0xfe80 => IpClass::LinkLocal,
+    _ if (s[0] & 0xff00) == 0xff00 => IpClass::Multicast,
+    _ => IpClass::Public,
+  }
+}
+pub const fn classify_ip(ip: IpAddr) -> IpClass {
+  match ip {
+    IpAddr::V4(v4) => classify_ipv4(v4),
+    IpAddr::V6(v6) => classify_ipv6(v6),
+  }
+}
+pub const fn is_private_ip(ip: IpAddr) -> bool {
+  !classify_ip(ip).is_public()
+}
+pub const fn is_loopback_ip(ip: IpAddr) -> bool {
+  ip.is_loopback()
 }
 pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
   !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip)
 }
 pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
-  let [a, b, c, _] = ip.octets();
-  matches!((a, b, c), (0 | 10 | 127 | 224..=255, _, _) | (100, 64..=127, _) | (169, 254, _) | (172, 16..=31, _) | (192, 0, 0 | 2) | (192, 168, _) | (198, 18 | 19, _) | (198, 51, 100) | (203, 0, 113))
+  !classify_ipv4(ip).is_public()
 }
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-  if let Some(v4) = ip.to_ipv4_mapped() {
-    return is_private_ipv4(v4);
-  }
-  let s = ip.segments();
-  if let [0, 0, 0, 0, 0, 0, hi, lo] = s {
-    return (hi == 0 && (lo == 0 || lo == 1)) || is_private_ipv4(Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8));
-  }
-  matches!(
-    s,
-    [0, 0, 0, 0, 0xffff, 0, _, _]
-      | [0x0064, 0xff9b, 0, 0, 0, 0, _, _]
-      | [0x0064, 0xff9b, 1, _, _, _, _, _]
-      | [0x0100, 0, 0, 0, _, _, _, _]
-      | [0x2001, 0, _, _, _, _, _, _]
-      | [0x2001, 0x0db8, _, _, _, _, _, _]
-      | [0x2002, _, _, _, _, _, _, _]
-  ) || (s[0] & 0xfe00) == 0xfc00
-    || (s[0] & 0xffc0) == 0xfe80
-    || (s[0] & 0xffc0) == 0xfec0
-    || (s[0] & 0xff00) == 0xff00
+  !classify_ipv6(ip).is_public()
 }
 pub fn normalize_hostname(host: &str) -> String {
   host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase()
@@ -344,6 +417,8 @@ mod native {
 
   #[cfg(feature = "tls")]
   static VALIDATED_TLS_CACHE_BUILDS: AtomicU64 = AtomicU64::new(0);
+  #[cfg(feature = "tls")]
+  static VALIDATED_TLS_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
 
   #[cfg(feature = "tls")]
   fn validated_tls_cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> {
@@ -354,6 +429,16 @@ mod native {
   #[cfg(feature = "tls")]
   pub fn validated_tls_cache_builds() -> u64 {
     VALIDATED_TLS_CACHE_BUILDS.load(Ordering::Relaxed)
+  }
+
+  #[cfg(feature = "tls")]
+  pub fn validated_tls_cache_hits() -> u64 {
+    VALIDATED_TLS_CACHE_HITS.load(Ordering::Relaxed)
+  }
+
+  #[cfg(feature = "tls")]
+  pub fn validated_tls_cache_len() -> usize {
+    validated_tls_cache().lock().map_or(0, |g| g.len())
   }
 
   #[cfg(feature = "tls")]
@@ -387,6 +472,7 @@ mod native {
     if let Ok(mut guard) = validated_tls_cache().lock()
       && let Some(hit) = guard.get(&digest)
     {
+      VALIDATED_TLS_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
       return Ok(Arc::clone(hit));
     }
     let built = build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
@@ -455,4 +541,6 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolverFn, SsrfDnsCache};
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-pub use native::{DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config, cached_http_rustls_client_config, pq_crypto_provider, validated_tls_cache_builds};
+pub use native::{
+  DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config, cached_http_rustls_client_config, pq_crypto_provider, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len,
+};

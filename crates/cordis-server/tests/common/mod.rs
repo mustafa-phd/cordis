@@ -1,0 +1,165 @@
+#![allow(dead_code)]
+
+use cordis_core::Context;
+use cordis_server::{Headers, Server, ServerConfig};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpStream;
+
+#[derive(Debug, Clone)]
+pub struct TestRequest {
+  pub method: String,
+  pub url: String,
+  pub headers: Vec<(String, String)>,
+  pub body: Option<Vec<u8>>,
+}
+
+impl TestRequest {
+  pub fn new(m: impl Into<String>, url: impl Into<String>) -> Self {
+    Self { method: m.into().to_ascii_uppercase(), url: url.into(), headers: Vec::new(), body: None }
+  }
+  pub fn get(url: impl Into<String>) -> Self {
+    Self::new("GET", url)
+  }
+  pub fn post(url: impl Into<String>) -> Self {
+    Self::new("POST", url)
+  }
+  pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+    self.headers.push((k.as_ref().to_owned(), v.into()));
+    self
+  }
+  pub fn body(mut self, b: impl Into<Vec<u8>>) -> Self {
+    self.body = Some(b.into());
+    self
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct TestResponse {
+  pub status: u16,
+  pub status_text: String,
+  pub headers: Headers,
+  pub body: Vec<u8>,
+}
+
+impl TestResponse {
+  pub fn status(&self) -> u16 {
+    self.status
+  }
+  pub fn body(&self) -> &[u8] {
+    &self.body
+  }
+  pub fn text(&self) -> String {
+    String::from_utf8_lossy(&self.body).into_owned()
+  }
+  pub fn headers(&self) -> &Headers {
+    &self.headers
+  }
+}
+
+pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
+  cfg.host = "127.0.0.1".into();
+  cfg.port = 0;
+  cfg.max_port = None;
+  Server::start(ctx, cfg).await.expect("start loopback test server")
+}
+
+pub async fn send(server: &Server, req: TestRequest) -> TestResponse {
+  let port = server.port();
+  let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server");
+
+  let has_host = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("host"));
+  let has_conn = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection"));
+  let has_cl = req.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case("content-length"));
+
+  let mut wire = format!("{} {} HTTP/1.1\r\n", req.method, req.url).into_bytes();
+  if !has_host {
+    wire.extend_from_slice(format!("Host: 127.0.0.1:{port}\r\n").as_bytes());
+  }
+  if !has_conn {
+    wire.extend_from_slice(b"Connection: close\r\n");
+  }
+  if let Some(ref b) = req.body
+    && !has_cl
+  {
+    wire.extend_from_slice(format!("Content-Length: {}\r\n", b.len()).as_bytes());
+  }
+  for (k, v) in &req.headers {
+    wire.extend_from_slice(format!("{k}: {v}\r\n").as_bytes());
+  }
+  wire.extend_from_slice(b"\r\n");
+  if let Some(ref b) = req.body {
+    wire.extend_from_slice(b);
+  }
+
+  let _ = stream.write_all(&wire).await;
+  let _ = stream.flush().await;
+
+  let mut raw = Vec::new();
+  let mut buf = [0u8; 8192];
+  loop {
+    match stream.read(&mut buf).await {
+      Ok(0) | Err(_) => break,
+      Ok(n) => raw.extend_from_slice(&buf[..n]),
+    }
+  }
+
+  parse_http_response(&raw, req.method.eq_ignore_ascii_case("HEAD"))
+}
+
+fn parse_http_response(raw: &[u8], is_head: bool) -> TestResponse {
+  let Some(head_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+    panic!("malformed HTTP response (no CRLFCRLF): {:?}", String::from_utf8_lossy(raw));
+  };
+  let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response head");
+  let mut lines = head.split("\r\n");
+  let status_line = lines.next().expect("status line");
+  let mut sp = status_line.splitn(3, ' ');
+  let _ver = sp.next();
+  let status: u16 = sp.next().expect("status code").parse().expect("u16 status");
+  let status_text = sp.next().unwrap_or("").to_owned();
+
+  let mut headers = Headers::new();
+  let mut chunked = false;
+  for line in lines {
+    if let Some((k, v)) = line.split_once(':') {
+      let k = k.trim();
+      let v = v.trim();
+      if k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked") {
+        chunked = true;
+      }
+      headers.append(k, v);
+    }
+  }
+
+  let body_raw = &raw[head_end + 4..];
+  let body = if is_head {
+    Vec::new()
+  } else if chunked {
+    decode_chunked(body_raw)
+  } else {
+    body_raw.to_vec()
+  };
+
+  TestResponse { status, status_text, headers, body }
+}
+
+fn decode_chunked(mut data: &[u8]) -> Vec<u8> {
+  let mut out = Vec::new();
+  while let Some(pos) = data.windows(2).position(|w| w == b"\r\n") {
+    let size_line = std::str::from_utf8(&data[..pos]).unwrap_or("0").split(';').next().unwrap_or("0").trim();
+    let Ok(size) = usize::from_str_radix(size_line, 16) else {
+      break;
+    };
+    data = &data[pos + 2..];
+    if size == 0 {
+      break;
+    }
+    let take = size.min(data.len());
+    out.extend_from_slice(&data[..take]);
+    data = &data[take..];
+    if data.starts_with(b"\r\n") {
+      data = &data[2..];
+    }
+  }
+  out
+}

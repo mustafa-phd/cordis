@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_http::{FetchInit, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, RedirectMode, RequestBody};
+use cordis_http::{FetchInit, HttpErrorCode, HttpHeaders, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestBody};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
@@ -97,7 +97,7 @@ async fn spawn_keep_alive_server(tag: &'static str) -> KeepAliveServer {
 #[tokio::test]
 async fn pinned_direct_requests_reuse_keep_alive_connection() {
   let srv = spawn_keep_alive_server("pooled-ok").await;
-  let transport = NtexHttpTransport::with_workers(1);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
 
   for i in 0..20 {
     let host = if i % 2 == 0 { "Pinned.Cordis.Invalid" } else { "pinned.cordis.invalid" };
@@ -118,7 +118,7 @@ async fn pinned_direct_requests_reuse_keep_alive_connection() {
 #[tokio::test]
 async fn pinned_direct_respects_explicit_keep_alive_false() {
   let srv = spawn_keep_alive_server("close-ok").await;
-  let transport = NtexHttpTransport::with_workers(1);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
   let url = Url::parse(&format!("http://close-test.cordis.invalid:{}/probe", srv.addr.port())).unwrap();
 
   for _ in 0..3 {
@@ -138,7 +138,7 @@ async fn pinned_direct_respects_explicit_keep_alive_false() {
 async fn pinned_direct_isolates_same_hostname_across_ip_sets_and_fails_closed() {
   let srv_a = spawn_keep_alive_server("server-a").await;
   let srv_b = spawn_keep_alive_server("server-b").await;
-  let transport = NtexHttpTransport::with_workers(1);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
   let url = Url::parse(&format!("http://same-host.cordis.invalid:{}/probe", srv_a.addr.port())).unwrap();
 
   // Repeated requests pinned to server A reuse A's connection.
@@ -183,7 +183,7 @@ async fn pinned_direct_lru_eviction_closes_idle_socket_deterministically() {
   let srv_b = spawn_keep_alive_server("srv-b").await;
   let srv_c = spawn_keep_alive_server("srv-c").await;
 
-  let transport = NtexHttpTransport::with_workers_and_pool_limit(1, 2);
+  let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(2)).unwrap();
 
   let url_a = Url::parse(&format!("http://a.cordis.invalid:{}/", srv_a.addr.port())).unwrap();
   let url_b = Url::parse(&format!("http://b.cordis.invalid:{}/", srv_b.addr.port())).unwrap();

@@ -2,20 +2,21 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use url::Url;
 
-use crate::body::{MultipartForm, RequestBody};
+use crate::body::RequestBody;
 use crate::ssrf::HttpTlsConfig;
 use crate::types::{AbortSignal, HttpError};
 use cookie::CookieStore;
 
 pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
-pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 
 pub(crate) fn is_valid_http_token(s: &str) -> bool {
@@ -24,12 +25,37 @@ pub(crate) fn is_valid_http_token(s: &str) -> bool {
 pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
   s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
-pub(crate) fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  let b = input.as_bytes();
-  if b.iter().enumerate().any(|(i, &c)| c == b'%' && (i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit())) {
-    return Err("malformed percent-encoding");
+fn hex_nibble(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
   }
-  percent_encoding::percent_decode_str(input).decode_utf8().map(|c| c.into_owned()).map_err(|_| "invalid UTF-8")
+}
+pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
+  let bytes = input.as_bytes();
+  if !bytes.contains(&b'%') {
+    return Ok(input.to_owned());
+  }
+  let mut out = Vec::with_capacity(bytes.len());
+  let mut i = 0;
+  while i < bytes.len() {
+    if bytes[i] == b'%' {
+      let (Some(&hi), Some(&lo)) = (bytes.get(i + 1), bytes.get(i + 2)) else {
+        return Err("malformed percent-encoding");
+      };
+      let (Some(h), Some(l)) = (hex_nibble(hi), hex_nibble(lo)) else {
+        return Err("malformed percent-encoding");
+      };
+      out.push((h << 4) | l);
+      i += 3;
+    } else {
+      out.push(bytes[i]);
+      i += 1;
+    }
+  }
+  String::from_utf8(out).map_err(|_| "invalid UTF-8")
 }
 pub fn normalize_method(method: &str) -> Result<String, HttpError> {
   let m = method.trim().to_ascii_uppercase();
@@ -200,7 +226,6 @@ pub enum ResponseType {
   ArrayBuffer,
   Blob,
   Stream,
-  EventStream,
   Headers,
   Custom(String),
 }
@@ -279,6 +304,21 @@ pub fn default_validate_status(status: u16) -> bool {
 
 pub type StatusValidator = Arc<dyn Fn(u16) -> bool + Send + Sync>;
 
+#[derive(Debug, Clone)]
+pub struct RedirectHop {
+  pub status: u16,
+  pub hop: usize,
+  pub from: Url,
+  pub to: Url,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RedirectAction {
+  pub pinned_addrs: Option<Vec<SocketAddr>>,
+}
+
+pub type RedirectHook = Arc<dyn Fn(RedirectHop) -> Pin<Box<dyn Future<Output = Result<RedirectAction, HttpError>> + Send>> + Send + Sync>;
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct HttpConfig {
   pub base_url: Option<String>,
@@ -291,7 +331,6 @@ pub struct HttpConfig {
   pub redirect: Option<RedirectMode>,
   pub max_redirects: Option<usize>,
   pub max_body_bytes: Option<usize>,
-  pub max_sse_event_bytes: Option<usize>,
   pub auto_decompress: Option<bool>,
   pub max_decompression_ratio: Option<usize>,
   pub keep_alive: Option<bool>,
@@ -327,13 +366,12 @@ fn opt_limit(v: Option<usize>, d: usize) -> Option<usize> {
   }
 }
 cfg_eq_merge!(
-    copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, max_sse_event_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
+    copy: [timeout, connect_timeout, headers_timeout, body_timeout, redirect, max_redirects, max_body_bytes, auto_decompress, max_decompression_ratio, keep_alive, block_private_ips, allow_loopback];
     clone: [base_url, retry, tls];
     eff: [
         effective_keep_alive(&self) -> bool : self.keep_alive.unwrap_or(true),
         effective_auto_decompress(&self) -> bool : self.auto_decompress.unwrap_or(true),
         effective_max_body_bytes(&self) -> Option<usize> : opt_limit(self.max_body_bytes, DEFAULT_MAX_BODY_BYTES),
-        effective_max_sse_event_bytes(&self) -> Option<usize> : opt_limit(self.max_sse_event_bytes, DEFAULT_MAX_SSE_EVENT_BYTES),
         effective_max_decompression_ratio(&self) -> Option<usize> : opt_limit(self.max_decompression_ratio, DEFAULT_MAX_DECOMPRESSION_RATIO)
     ]
 );
@@ -369,6 +407,7 @@ pub struct RequestConfig {
   pub pinned_addrs: Option<Vec<SocketAddr>>,
   pub response_type: Option<ResponseType>,
   pub validate_status: Option<StatusValidator>,
+  pub on_redirect: Option<RedirectHook>,
 }
 macro_rules! req_setters {
     (cfg: [$($f:ident : $t:ty),*]; top: [$($tf:ident : $tt:ty),*]; into_cfg: [$($ic:ident),*]; both: [$($bf:ident : $bt:ty),*]; custom: [$($cf:ident ($($ca:ident : $ct:ty),*) => |$cs:ident| $cb:expr),*]) => {
@@ -396,11 +435,12 @@ impl RequestConfig {
       pinned_addrs: self.pinned_addrs.clone(),
       response_type: self.response_type.clone(),
       validate_status: self.validate_status.clone(),
+      on_redirect: self.on_redirect.clone(),
     })
   }
   req_setters!(
-      cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, max_sse_event_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig];
-      top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType];
+      cfg: [timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool, max_decompression_ratio: usize, cookie_store: Arc<dyn CookieStore>, retry: RetryConfig];
+      top: [signal: AbortSignal, pinned_addrs: Vec<SocketAddr>, response_type: ResponseType, on_redirect: RedirectHook];
       into_cfg: [base_url];
       both: [redirect: RedirectMode, block_private_ips: bool, allow_loopback: bool];
       custom: [
@@ -410,8 +450,7 @@ impl RequestConfig {
           omit_header(k: impl Into<String>) => |self| self.config.headers.push_omit(k),
           headers(p: HeaderPatch) => |self| self.config.headers.extend_from(&p),
           param(k: impl Into<String>, v: impl Into<String>) => |self| self.params.push((k.into(), v.into())),
-          body(b: impl Into<RequestBody>) => |self| self.body = b.into(),
-          multipart(f: MultipartForm) => |self| self.body = f.into_body()
+          body(b: impl Into<RequestBody>) => |self| self.body = b.into()
       ]
   );
   pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self {
@@ -499,376 +538,10 @@ pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationE
 }
 
 pub mod cookie {
-  use std::collections::{BTreeMap, HashMap};
-  use std::net::IpAddr;
-  use std::sync::Mutex;
-  use std::time::{SystemTime, UNIX_EPOCH};
-
-  use serde::{Deserialize, Serialize};
   use url::Url;
-
-  use crate::types::HttpError;
-
-  pub const DEFAULT_MAX_COOKIES: usize = 4096;
-  pub const DEFAULT_MAX_COOKIES_PER_DOMAIN: usize = 128;
 
   pub trait CookieStore: Send + Sync + 'static {
     fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]);
     fn cookie_header_for_url(&self, url: &Url) -> Option<String>;
-  }
-
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-  pub enum SameSite {
-    Strict,
-    Lax,
-    None,
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct StoredCookie {
-    pub name: String,
-    pub value: String,
-    pub domain: String,
-    pub host_only: bool,
-    pub path: String,
-    pub secure: bool,
-    pub http_only: bool,
-    pub same_site: Option<SameSite>,
-    pub expires_at_unix_secs: Option<i64>,
-    pub creation_order: u64,
-    pub last_access_order: u64,
-  }
-  impl StoredCookie {
-    fn is_expired(&self, now: i64) -> bool {
-      self.expires_at_unix_secs.is_some_and(|e| e <= now)
-    }
-    fn matches(&self, host: &str, path: &str, https: bool) -> bool {
-      (!self.secure || https)
-        && if self.host_only { host == self.domain } else { domain_matches(host, &self.domain) }
-        && (path == self.path || path.strip_prefix(&self.path).is_some_and(|r| self.path.ends_with('/') || r.starts_with('/')))
-    }
-  }
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct CookieJarSnapshot {
-    #[serde(default = "snap_v1")]
-    pub version: u32,
-    pub cookies: Vec<StoredCookie>,
-  }
-  fn snap_v1() -> u32 {
-    1
-  }
-  fn now_secs() -> i64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
-  }
-  fn default_path(p: &str) -> String {
-    if !p.starts_with('/') {
-      return "/".into();
-    }
-    match p.rfind('/') {
-      Some(0) | None => "/".into(),
-      Some(i) => p[..i].to_owned(),
-    }
-  }
-  fn is_ip_host(host: &str) -> bool {
-    let bare = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(host);
-    bare.parse::<IpAddr>().is_ok()
-  }
-  fn domain_matches(host: &str, dom: &str) -> bool {
-    host == dom || (!is_ip_host(host) && host.len() > dom.len() && host.ends_with(dom) && host.as_bytes()[host.len() - dom.len() - 1] == b'.')
-  }
-  pub fn parse_set_cookie(header: &str, url: &Url, now: i64) -> Option<StoredCookie> {
-    let scheme = url.scheme().to_ascii_lowercase();
-    if !matches!(scheme.as_str(), "http" | "https") {
-      return None;
-    }
-    let (host, https) = (url.host_str()?.trim_end_matches('.').to_ascii_lowercase(), scheme == "https");
-    let mut parts = header.split(';');
-    let (rn, rv) = parts.next()?.split_once('=')?;
-    let name = rn.trim();
-    if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7F) {
-      return None;
-    }
-    let (mut domain, mut host_only, mut path) = (host.clone(), true, default_path(url.path()));
-    let (mut secure, mut http_only, mut same_site, mut max_age, mut expires) = (false, false, None, None, None);
-    for attr in parts.map(str::trim).filter(|a| !a.is_empty()) {
-      let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
-      match k.to_ascii_lowercase().as_str() {
-        "domain" => {
-          let d = v.trim_start_matches('.').to_ascii_lowercase();
-          if d.is_empty() || !d.contains('.') || !domain_matches(&host, &d) {
-            return None;
-          }
-          (domain, host_only) = (d, false);
-        }
-        "path" => path = if v.starts_with('/') { v.to_owned() } else { default_path(url.path()) },
-        "secure" => secure = true,
-        "httponly" => http_only = true,
-        "samesite" => {
-          same_site = match v.to_ascii_lowercase().as_str() {
-            "strict" => Some(SameSite::Strict),
-            "lax" => Some(SameSite::Lax),
-            "none" => Some(SameSite::None),
-            _ => None,
-          }
-        }
-        "max-age" => {
-          if let Ok(s) = v.parse::<i64>() {
-            max_age = Some(if s <= 0 { i64::MIN / 2 } else { now.saturating_add(s) });
-          }
-        }
-        "expires" => {
-          if let Ok(st) = httpdate::parse_http_date(v) {
-            expires = Some(st.duration_since(UNIX_EPOCH).map_or_else(|e| -(e.duration().as_secs() as i64), |d| d.as_secs() as i64));
-          }
-        }
-        _ => {}
-      }
-    }
-    let nl = name.to_ascii_lowercase();
-    if (secure && !https) || (nl.starts_with("__secure-") && (!secure || !https)) || (nl.starts_with("__host-") && (!secure || !https || !host_only || path != "/")) {
-      return None;
-    }
-    Some(StoredCookie {
-      name: name.to_owned(),
-      value: rv.trim().to_owned(),
-      domain,
-      host_only,
-      path,
-      secure,
-      http_only,
-      same_site,
-      expires_at_unix_secs: max_age.or(expires),
-      creation_order: 0,
-      last_access_order: 0,
-    })
-  }
-
-  type CookieKey = (String, String, String);
-  type DomainCookieKey = (String, String);
-  struct JarInner {
-    by_domain: HashMap<String, HashMap<DomainCookieKey, StoredCookie>>,
-    access_index: BTreeMap<u64, CookieKey>,
-    total: usize,
-    seq: u64,
-    max_cookies: usize,
-    max_per_domain: usize,
-  }
-  impl JarInner {
-    fn next_seq(&mut self) -> u64 {
-      self.seq = self.seq.wrapping_add(1);
-      self.seq
-    }
-    fn remove_cookie(&mut self, domain: &str, subkey: &DomainCookieKey) {
-      let mut empty = false;
-      if let Some(bucket) = self.by_domain.get_mut(domain) {
-        if let Some(removed) = bucket.remove(subkey) {
-          self.access_index.remove(&removed.last_access_order);
-          self.total = self.total.saturating_sub(1);
-        }
-        empty = bucket.is_empty();
-      }
-      if empty {
-        self.by_domain.remove(domain);
-      }
-    }
-    fn prune_expired_in_domain(&mut self, domain: &str, now: i64) {
-      let mut empty = false;
-      if let Some(bucket) = self.by_domain.get_mut(domain) {
-        bucket.retain(|_, c| {
-          if c.is_expired(now) {
-            self.access_index.remove(&c.last_access_order);
-            self.total = self.total.saturating_sub(1);
-            false
-          } else {
-            true
-          }
-        });
-        empty = bucket.is_empty();
-      }
-      if empty {
-        self.by_domain.remove(domain);
-      }
-    }
-    fn insert(&mut self, mut c: StoredCookie, now: i64, secure_origin: bool) {
-      let dom = c.domain.clone();
-      let subkey = (c.path.clone(), c.name.clone());
-      if !secure_origin && self.by_domain.get(&dom).and_then(|b| b.get(&subkey)).is_some_and(|e| e.secure) {
-        return;
-      }
-      if c.is_expired(now) {
-        self.remove_cookie(&dom, &subkey);
-        return;
-      }
-      let seq = self.next_seq();
-      c.last_access_order = seq;
-      let bucket = self.by_domain.entry(dom.clone()).or_default();
-      if let Some(existing) = bucket.get(&subkey) {
-        c.creation_order = existing.creation_order;
-        self.access_index.remove(&existing.last_access_order);
-        bucket.insert(subkey.clone(), c);
-      } else {
-        c.creation_order = seq;
-        bucket.insert(subkey.clone(), c);
-        self.total += 1;
-      }
-      self.access_index.insert(seq, (dom.clone(), subkey.0, subkey.1));
-
-      if self.max_per_domain > 0 && self.by_domain.get(&dom).is_some_and(|b| b.len() > self.max_per_domain) {
-        self.prune_expired_in_domain(&dom, now);
-        while self.by_domain.get(&dom).is_some_and(|b| b.len() > self.max_per_domain) {
-          let victim = self.by_domain.get(&dom).and_then(|b| b.iter().min_by_key(|(_, v)| v.last_access_order)).map(|(k, _)| k.clone());
-          let Some(vk) = victim else {
-            break;
-          };
-          self.remove_cookie(&dom, &vk);
-        }
-      }
-
-      if self.max_cookies > 0 && self.total > self.max_cookies {
-        while self.total > self.max_cookies {
-          let Some((_, (vdom, vpath, vname))) = self.access_index.pop_first() else {
-            break;
-          };
-          let mut empty = false;
-          if let Some(bucket) = self.by_domain.get_mut(&vdom) {
-            if bucket.remove(&(vpath, vname)).is_some() {
-              self.total = self.total.saturating_sub(1);
-            }
-            empty = bucket.is_empty();
-          }
-          if empty {
-            self.by_domain.remove(&vdom);
-          }
-        }
-      }
-    }
-    fn cookie_header(&mut self, url: &Url, now: i64) -> Option<String> {
-      let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-      let (path, https) = (url.path(), url.scheme().eq_ignore_ascii_case("https"));
-      let is_ip = is_ip_host(&host);
-      let mut matched = Vec::new();
-      let mut cur = Some(host.as_str());
-      while let Some(dom) = cur {
-        if self.by_domain.contains_key(dom) {
-          self.prune_expired_in_domain(dom, now);
-          if let Some(bucket) = self.by_domain.get(dom) {
-            for ((cpath, cname), c) in bucket {
-              if c.matches(&host, path, https) {
-                matched.push((c.path.len(), c.creation_order, (dom.to_owned(), cpath.clone(), cname.clone())));
-              }
-            }
-          }
-        }
-        cur = if is_ip { None } else { dom.split_once('.').map(|(_, rest)| rest).filter(|rest| !rest.is_empty()) };
-      }
-      if matched.is_empty() {
-        return None;
-      }
-      matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-      let mut out = String::new();
-      for (_, _, (dom, cpath, cname)) in matched {
-        let seq = self.next_seq();
-        let subkey = (cpath.clone(), cname.clone());
-        if let Some(c) = self.by_domain.get_mut(&dom).and_then(|b| b.get_mut(&subkey)) {
-          let old_seq = c.last_access_order;
-          c.last_access_order = seq;
-          self.access_index.remove(&old_seq);
-          self.access_index.insert(seq, (dom, cpath, cname));
-          if !out.is_empty() {
-            out.push_str("; ");
-          }
-          out.push_str(&c.name);
-          out.push('=');
-          out.push_str(&c.value);
-        }
-      }
-      Some(out)
-    }
-  }
-
-  pub struct MemoryCookieJar {
-    inner: Mutex<JarInner>,
-  }
-  impl Default for MemoryCookieJar {
-    fn default() -> Self {
-      Self::new()
-    }
-  }
-  impl MemoryCookieJar {
-    pub fn new() -> Self {
-      Self::with_limits(DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN)
-    }
-    pub fn with_limits(max_cookies: usize, max_per_domain: usize) -> Self {
-      Self { inner: Mutex::new(JarInner { by_domain: HashMap::new(), access_index: BTreeMap::new(), total: 0, seq: 0, max_cookies, max_per_domain }) }
-    }
-    pub fn len(&self) -> usize {
-      self.inner.lock().map_or(0, |g| g.total)
-    }
-    pub fn is_empty(&self) -> bool {
-      self.len() == 0
-    }
-    pub fn clear(&self) {
-      if let Ok(mut g) = self.inner.lock() {
-        g.by_domain.clear();
-        g.access_index.clear();
-        g.total = 0;
-      }
-    }
-    pub fn store_response_cookies_at(&self, url: &Url, headers: &[String], now: i64) {
-      let sec = url.scheme().eq_ignore_ascii_case("https");
-      if let Ok(mut g) = self.inner.lock() {
-        for h in headers {
-          if let Some(c) = parse_set_cookie(h, url, now) {
-            g.insert(c, now, sec);
-          }
-        }
-      }
-    }
-    pub fn cookie_header_for_url_at(&self, url: &Url, now: i64) -> Option<String> {
-      self.inner.lock().ok().and_then(|mut g| g.cookie_header(url, now))
-    }
-    pub fn snapshot(&self) -> CookieJarSnapshot {
-      let now = now_secs();
-      let mut cookies: Vec<_> =
-        self.inner.lock().map_or_default(|g| g.by_domain.values().flat_map(HashMap::values).filter(|c| c.expires_at_unix_secs.is_some() && !c.is_expired(now)).cloned().collect());
-      cookies.sort_by_key(|c| c.creation_order);
-      CookieJarSnapshot { version: 1, cookies }
-    }
-    pub fn to_postcard_bytes(&self) -> Result<Vec<u8>, HttpError> {
-      super::to_postcard_bytes(&self.snapshot())
-    }
-    pub fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, HttpError> {
-      let snap: CookieJarSnapshot = super::from_postcard_bytes(bytes)?;
-      let (jar, now) = (Self::new(), now_secs());
-      if let Ok(mut g) = jar.inner.lock() {
-        let live: Vec<_> = snap.cookies.into_iter().filter(|c| !c.is_expired(now)).collect();
-        for c in &live {
-          g.seq = g.seq.max(c.creation_order).max(c.last_access_order);
-        }
-        for mut c in live {
-          if g.access_index.contains_key(&c.last_access_order) {
-            c.last_access_order = g.next_seq();
-          }
-          let dom = c.domain.clone();
-          let subkey = (c.path.clone(), c.name.clone());
-          let access_order = c.last_access_order;
-          let bucket = g.by_domain.entry(dom.clone()).or_default();
-          if let Some(prev) = bucket.insert(subkey.clone(), c) {
-            g.access_index.remove(&prev.last_access_order);
-          } else {
-            g.total += 1;
-          }
-          g.access_index.insert(access_order, (dom, subkey.0, subkey.1));
-        }
-      }
-      Ok(jar)
-    }
-  }
-  impl CookieStore for MemoryCookieJar {
-    fn store_response_cookies(&self, url: &Url, hdrs: &[String]) {
-      self.store_response_cookies_at(url, hdrs, now_secs());
-    }
-    fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
-      self.cookie_header_for_url_at(url, now_secs())
-    }
   }
 }

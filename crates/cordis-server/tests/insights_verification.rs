@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::{TestRequest, send, start_server};
+
 use std::io::Read;
 use std::sync::Arc;
 use std::time::Duration;
@@ -7,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use cordis_core::Context;
 use cordis_server::compression::compress_stream;
-use cordis_server::{BodyLimit, CompressionConfig, CompressionEncoding, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, InjectRequest, RouteOptions, Server, ServerConfig, ServerError};
+use cordis_server::{BodyLimit, CompressionConfig, CompressionEncoding, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, RouteOptions, Server, ServerConfig, ServerError};
 use futures_util::{StreamExt, stream};
 
 #[cfg(feature = "rate-limit")]
@@ -108,14 +111,14 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
 
   // End-to-end HTTP middleware check with IPv6 Host headers
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
   acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["[::1]".into()])), deny_hosts: vec![] }).unwrap();
   server.get(&ctx, "/v6", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
 
-  let ok = server.inject(InjectRequest::new("GET", "/v6").header("host", "[::1]:8080")).await;
+  let ok = send(&server, TestRequest::new("GET", "/v6").header("host", "[::1]:8080")).await;
   assert_eq!(ok.status, 200);
 
-  let denied = server.inject(InjectRequest::new("GET", "/v6").header("host", "[2001:db8::1]:443")).await;
+  let denied = send(&server, TestRequest::new("GET", "/v6").header("host", "[2001:db8::1]:443")).await;
   assert_eq!(denied.status, 404);
 
   ctx.fiber().dispose().await.unwrap();
@@ -158,11 +161,11 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  let r_posts = server.inject(InjectRequest::new("GET", "/users/alice/posts")).await;
+  let r_posts = send(&server, TestRequest::new("GET", "/users/alice/posts")).await;
   assert_eq!(r_posts.status, 200);
   assert_eq!(r_posts.text(), "posts:id=alice");
 
-  let r_profile = server.inject(InjectRequest::new("GET", "/users/bob/profile")).await;
+  let r_profile = send(&server, TestRequest::new("GET", "/users/bob/profile")).await;
   assert_eq!(r_profile.status, 200);
   assert_eq!(r_profile.text(), "profile:userId=bob");
 
@@ -199,7 +202,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  let r_chain = server.inject(InjectRequest::new("GET", "/chain/one/two")).await;
+  let r_chain = send(&server, TestRequest::new("GET", "/chain/one/two")).await;
   assert_eq!(r_chain.status, 200);
   assert_eq!(r_chain.headers().get("x-mw-params").as_deref(), Some("one:two"));
   assert_eq!(r_chain.text(), "one/two");
@@ -248,7 +251,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  let r_wc = server.inject(InjectRequest::new("GET", "/files/docs/sub/a%20b.txt")).await;
+  let r_wc = send(&server, TestRequest::new("GET", "/files/docs/sub/a%20b.txt")).await;
   assert_eq!(r_wc.status, 200);
   assert_eq!(r_wc.headers().get("x-wc-path").as_deref(), Some("docs/sub/a b.txt"));
   assert_eq!(r_wc.headers().get("x-wc-rest").as_deref(), Some("docs/sub/a b.txt"));
@@ -283,10 +286,10 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  let r_wa = server.inject(InjectRequest::new("GET", "/wasm/42/a")).await;
+  let r_wa = send(&server, TestRequest::new("GET", "/wasm/42/a")).await;
   assert_eq!(r_wa.status, 200);
   assert_eq!(r_wa.text(), "a:42");
-  let r_wb = server.inject(InjectRequest::new("GET", "/wasm/99/b")).await;
+  let r_wb = send(&server, TestRequest::new("GET", "/wasm/99/b")).await;
   assert_eq!(r_wb.status, 200);
   assert_eq!(r_wb.text(), "b:99");
 
@@ -318,12 +321,12 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  assert_eq!(server.inject(InjectRequest::new("GET", "/reuse/v1/leaf")).await.text(), "v1");
+  assert_eq!(send(&server, TestRequest::new("GET", "/reuse/v1/leaf")).await.text(), "v1");
   old_param.dispose();
   old_wc.dispose();
 
-  assert_eq!(server.inject(InjectRequest::new("GET", "/reuse/v1/leaf")).await.status, 404);
-  assert_eq!(server.inject(InjectRequest::new("GET", "/reuse-wc/a/b")).await.status, 404);
+  assert_eq!(send(&server, TestRequest::new("GET", "/reuse/v1/leaf")).await.status, 404);
+  assert_eq!(send(&server, TestRequest::new("GET", "/reuse-wc/a/b")).await.status, 404);
 
   server
     .get(
@@ -354,11 +357,11 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
     )
     .unwrap();
 
-  let reused_p = server.inject(InjectRequest::new("GET", "/reuse/v2/leaf")).await;
+  let reused_p = send(&server, TestRequest::new("GET", "/reuse/v2/leaf")).await;
   assert_eq!(reused_p.status, 200);
   assert_eq!(reused_p.text(), "v2");
 
-  let reused_wc = server.inject(InjectRequest::new("GET", "/reuse-wc/x/y")).await;
+  let reused_wc = send(&server, TestRequest::new("GET", "/reuse-wc/x/y")).await;
   assert_eq!(reused_wc.status, 200);
   assert_eq!(reused_wc.text(), "x/y");
 
@@ -398,16 +401,16 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
   let expected: Vec<u8> = chunks.iter().flat_map(|c| c.iter().copied()).collect();
   assert!(expected.len() > 64 * 1024);
 
-  // Verify all three encodings via both direct compress_stream and end-to-end HTTP server inject.
+  // Verify all three encodings via both direct compress_stream and end-to-end HTTP server loopback.
   let ctx = Context::new();
-  let server = Server::new_in_memory(
+  let server = start_server(
     &ctx,
     ServerConfig {
       compression: CompressionConfig { enabled: true, threshold: 64, encodings: vec![CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate], mime_types: None },
       ..ServerConfig::default()
     },
   )
-  .unwrap();
+  .await;
 
   let chunks_arc = Arc::new(chunks.clone());
   server
@@ -438,7 +441,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
     assert_eq!(decompress_all(enc, &compressed), expected);
 
     // End-to-end HTTP pipeline streaming compression
-    let resp = server.inject(InjectRequest::new("GET", "/stream-large").header("accept-encoding", enc.as_str())).await;
+    let resp = send(&server, TestRequest::new("GET", "/stream-large").header("accept-encoding", enc.as_str())).await;
     assert_eq!(resp.status, 200);
     assert_eq!(resp.headers().get("content-encoding").as_deref(), Some(enc.as_str()));
     assert_eq!(decompress_all(enc, resp.body()), expected);
@@ -479,7 +482,7 @@ async fn streaming_compression_multichunk_roundtrip_and_cancellation() {
 #[tokio::test]
 async fn route_group_register_typed_wasm_route_applies_prefix_hooks_options_and_params() {
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let server = start_server(&ctx, ServerConfig::default()).await;
 
   let api = server
     .group(&ctx, "/api/v1")
@@ -520,13 +523,13 @@ async fn route_group_register_typed_wasm_route_applies_prefix_hooks_options_and_
     .unwrap();
 
   // Pre-handler short-circuits unauthorized request
-  let unauth = server.inject(InjectRequest::new("POST", "/api/v1/users/u1/items/i2").body(b"hello".to_vec())).await;
+  let unauth = send(&server, TestRequest::new("POST", "/api/v1/users/u1/items/i2").body(b"hello".to_vec())).await;
   assert_eq!(unauth.status, 401);
   assert_eq!(unauth.text(), "unauthorized");
   assert_eq!(unauth.headers().get("x-group-on-send").as_deref(), Some("done"));
 
   // Authorized request receives group prefix, hooks, and extracted route parameters
-  let ok = server.inject(InjectRequest::new("POST", "/api/v1/users/u1/items/i2").header("x-auth", "secret").body(b"hello".to_vec())).await;
+  let ok = send(&server, TestRequest::new("POST", "/api/v1/users/u1/items/i2").header("x-auth", "secret").body(b"hello".to_vec())).await;
   assert_eq!(ok.status, 201);
   assert_eq!(ok.headers().get("x-group-pre").as_deref(), Some("ok"));
   assert_eq!(ok.headers().get("x-wasm-handler").as_deref(), Some("grouped"));
@@ -534,7 +537,7 @@ async fn route_group_register_typed_wasm_route_applies_prefix_hooks_options_and_
   assert_eq!(ok.text(), "u1:i2:hello");
 
   // Group body_limit option is enforced on grouped typed WASM route
-  let too_large = server.inject(InjectRequest::new("POST", "/api/v1/users/u1/items/i2").header("x-auth", "secret").body(vec![b'z'; 64])).await;
+  let too_large = send(&server, TestRequest::new("POST", "/api/v1/users/u1/items/i2").header("x-auth", "secret").body(vec![b'z'; 64])).await;
   assert_eq!(too_large.status, 413);
 
   ctx.fiber().dispose().await.unwrap();

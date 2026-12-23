@@ -382,17 +382,18 @@ async fn compressed_sse_delivers_events_incrementally_before_stream_closes() {
   let resp = http.request(&format!("http://127.0.0.1:{}/events", addr.port()), RequestConfig::new()).await.unwrap();
   assert!(!resp.headers.contains("content-encoding"));
 
-  let mut sse = resp.event_stream();
-  let ev1 = tokio::time::timeout(Duration::from_secs(5), sse.next()).await.expect("timed out waiting for incremental first SSE event").expect("stream ended early").expect("SSE event 1 ok");
-  assert_eq!(ev1.data, "first-event");
+  let mut stream = resp.stream();
+  let chunk1 = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for incremental first decompressed chunk").expect("stream ended early").expect("chunk 1 ok");
+  assert_eq!(chunk1.as_ref(), b"data: first-event\n\n");
 
   // Only now allow the server to send event 2 and close the response.
   release_second.notify_one();
 
-  let ev2 = tokio::time::timeout(Duration::from_secs(5), sse.next()).await.expect("timed out waiting for second SSE event").expect("stream ended early").expect("SSE event 2 ok");
-  assert_eq!(ev2.data, "second-event");
-
-  assert!(sse.next().await.is_none());
+  let mut rest = Vec::new();
+  while let Some(item) = tokio::time::timeout(Duration::from_secs(5), stream.next()).await.expect("timed out waiting for second decompressed chunk") {
+    rest.extend_from_slice(&item.expect("chunk 2 ok"));
+  }
+  assert_eq!(rest.as_slice(), b"data: second-event\n\n");
   server_task.abort();
 }
 

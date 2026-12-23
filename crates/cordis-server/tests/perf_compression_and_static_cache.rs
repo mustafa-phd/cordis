@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+mod common;
+use common::{TestRequest, send, start_server};
+
 use std::collections::HashMap;
 use std::io::Read;
 use std::sync::Arc;
@@ -9,7 +12,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use cordis_core::Context;
 use cordis_server::compression::{BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, compress_bytes_async};
-use cordis_server::{CompressionConfig, CompressionEncoding, HttpResponseData, InjectRequest, RouteOptions, Server, ServerConfig};
+use cordis_server::{CompressionConfig, CompressionEncoding, HttpResponseData, RouteOptions, Server, ServerConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
@@ -307,7 +310,7 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   let _mount = fs.mount("file:///", Arc::new(CountingLocalFs { inner: cordis_fs::LocalFs::new(), root_url, root_realpath_calls: Arc::clone(&root_realpath_calls), fail_first_root_realpath })).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
 
-  let server = Server::new_in_memory(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
   static_files::register(
     &ctx,
     StaticConfig { root: root.to_string_lossy().into_owned(), precompressed: true, redirect: true, spa_fallback: Some("index.html".into()), fallthrough: false, ..StaticConfig::default() },
@@ -315,12 +318,12 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   .unwrap();
 
   // Transient root realpath failure returns 500 and must NOT poison OnceCell
-  let init_fail = server.inject(InjectRequest::get("/app.js")).await;
+  let init_fail = send(&server, TestRequest::get("/app.js")).await;
   assert_eq!(init_fail.status, 500);
   assert_eq!(root_realpath_calls.load(Ordering::Relaxed), 1);
 
   // First successful request initializes CachedRoot once
-  let r_raw = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "identity")).await;
+  let r_raw = send(&server, TestRequest::get("/app.js").header("accept-encoding", "identity")).await;
   assert_eq!(r_raw.status, 200);
   assert_eq!(r_raw.body(), b"console.log('raw');");
   assert!(r_raw.headers().get("content-encoding").is_none());
@@ -329,7 +332,7 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   assert_eq!(root_realpath_calls.load(Ordering::Relaxed), 2);
 
   // Precompressed .br preferred over .gz while keeping logical JS content-type
-  let r_br = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "gzip, br")).await;
+  let r_br = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip, br")).await;
   assert_eq!(r_br.status, 200);
   assert_eq!(r_br.body(), b"BR_APP_JS");
   assert_eq!(r_br.headers().get("content-encoding").as_deref(), Some("br"));
@@ -337,25 +340,25 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   assert!(r_br.headers().get("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
 
   // Precompressed .gz when only gzip is accepted
-  let r_gz = server.inject(InjectRequest::get("/app.js").header("accept-encoding", "gzip")).await;
+  let r_gz = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip")).await;
   assert_eq!(r_gz.status, 200);
   assert_eq!(r_gz.body(), b"GZ_APP_JS");
   assert_eq!(r_gz.headers().get("content-encoding").as_deref(), Some("gzip"));
   assert_eq!(r_gz.headers().get("content-type").as_deref(), Some(js_ct.as_str()));
 
   // Directory redirect (301 with query preserved) and index precompressed serving
-  let r_dir = server.inject(InjectRequest::get("/docs?tab=api")).await;
+  let r_dir = send(&server, TestRequest::get("/docs?tab=api")).await;
   assert_eq!(r_dir.status, 301);
   assert_eq!(r_dir.headers().get("location").as_deref(), Some("/docs/?tab=api"));
 
-  let r_docs = server.inject(InjectRequest::get("/docs/").header("accept-encoding", "br")).await;
+  let r_docs = send(&server, TestRequest::get("/docs/").header("accept-encoding", "br")).await;
   assert_eq!(r_docs.status, 200);
   assert_eq!(r_docs.body(), b"BR_DOCS_INDEX");
   assert_eq!(r_docs.headers().get("content-encoding").as_deref(), Some("br"));
   assert!(r_docs.headers().get("content-type").is_some_and(|ct| ct.contains("text/html")));
 
   // SPA fallback serves index.html (and precompressed .br when requested)
-  let r_spa = server.inject(InjectRequest::get("/dashboard/settings").header("accept-encoding", "br")).await;
+  let r_spa = send(&server, TestRequest::get("/dashboard/settings").header("accept-encoding", "br")).await;
   assert_eq!(r_spa.status, 200);
   assert_eq!(r_spa.body(), b"BR_INDEX");
   assert_eq!(r_spa.headers().get("content-encoding").as_deref(), Some("br"));
@@ -365,15 +368,15 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   // (must NOT fall back to SPA index.html or issue 301 redirect)
   #[cfg(unix)]
   {
-    let r_in = server.inject(InjectRequest::get("/in_root_link.txt")).await;
+    let r_in = send(&server, TestRequest::get("/in_root_link.txt")).await;
     assert_eq!(r_in.status, 200);
     assert_eq!(r_in.body(), b"HELLO_IN_ROOT");
 
-    let r_esc_file = server.inject(InjectRequest::get("/escape_file.txt")).await;
+    let r_esc_file = send(&server, TestRequest::get("/escape_file.txt")).await;
     assert_eq!(r_esc_file.status, 403);
     assert!(!r_esc_file.text().contains("OUTSIDE_SECRET"));
 
-    let r_esc_dir = server.inject(InjectRequest::get("/escape_dir")).await;
+    let r_esc_dir = send(&server, TestRequest::get("/escape_dir")).await;
     assert_eq!(r_esc_dir.status, 403);
     assert!(r_esc_dir.headers().get("location").is_none());
   }

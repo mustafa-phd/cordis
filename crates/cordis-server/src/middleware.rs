@@ -771,16 +771,21 @@ pub mod static_files {
     Ok(None)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn resolve_stat_file(fs: &Fs, url: &Url) -> Option<ResolveAndStatResult> {
-    fs.resolve_and_stat(url.clone(), StatOptions::default()).await.ok().filter(|r| r.stats.entry_type == EntryType::File)
+  async fn stat_resolved(fs: &Fs, url: &Url) -> Result<ResolveAndStatResult, FsError> {
+    fs.resolve_and_stat(url.clone(), StatOptions::default()).await
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn into_file_outcome(logical: Url, r: ResolveAndStatResult, precompressed: Option<&'static str>) -> ResolveOutcome {
+    ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, precompressed }))
   }
   #[cfg(not(target_arch = "wasm32"))]
   async fn probe_precompressed(fs: &Fs, logical: &Url, pre_encs: &[(&'static str, &'static str)]) -> Option<ResolveOutcome> {
     for &(enc, ext) in pre_encs {
       if let Some(u) = append_ext(logical, ext)
-        && let Some(r) = resolve_stat_file(fs, &u).await
+        && let Ok(r) = stat_resolved(fs, &u).await
+        && r.stats.entry_type == EntryType::File
       {
-        return Some(ResolveOutcome::File(Box::new(ResolvedFile { logical: logical.clone(), canonical: r.url, stats: r.stats, precompressed: Some(enc) })));
+        return Some(into_file_outcome(logical.clone(), r, Some(enc)));
       }
     }
     None
@@ -790,8 +795,8 @@ pub mod static_files {
     if let Some(found) = probe_precompressed(fs, &logical, pre_encs).await {
       return Ok(Some(found));
     }
-    match fs.resolve_and_stat(logical.clone(), StatOptions::default()).await {
-      Ok(r) if r.stats.entry_type == EntryType::File => Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, precompressed: None })))),
+    match stat_resolved(fs, &logical).await {
+      Ok(r) if r.stats.entry_type == EntryType::File => Ok(Some(into_file_outcome(logical, r, None))),
       Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
       _ => Ok(None),
     }
@@ -805,8 +810,8 @@ pub mod static_files {
     {
       return Ok(found);
     }
-    match fs.resolve_and_stat(t.clone(), StatOptions::default()).await {
-      Ok(r) if r.stats.entry_type == EntryType::File => Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, precompressed: None }))),
+    match stat_resolved(fs, &t).await {
+      Ok(r) if r.stats.entry_type == EntryType::File => Ok(into_file_outcome(t, r, None)),
       Ok(r) if r.stats.entry_type == EntryType::Directory => {
         if allow_redirect {
           return Ok(ResolveOutcome::RedirectDir);

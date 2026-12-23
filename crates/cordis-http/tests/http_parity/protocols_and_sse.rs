@@ -8,13 +8,11 @@ use cordis_fs::Fs;
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_http::{
   DecodedValue, HeaderPatch, Http, HttpConfig, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpResponse, NtexHttpTransport, RequestBody, RequestConfig, ResponseType, RetryConfig,
-  ServerSentEvent, from_postcard_bytes, parse_event_stream, to_postcard_bytes, validate_http_config,
+  from_postcard_bytes, to_postcard_bytes, validate_http_config,
 };
 use futures_util::stream::{self, StreamExt};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-
-use crate::harness::spawn_http_server;
 
 #[tokio::test]
 async fn data_url_and_file_url_protocols_via_cordis_fs() {
@@ -86,54 +84,6 @@ async fn custom_decoder_and_http_fetch_interceptor() {
   assert!(missing_err.to_string().contains("Unknown responseType"));
 }
 
-#[tokio::test]
-async fn whatwg_event_stream_parser_and_live_sse() {
-  // Chunked stream with UTF-8 BOM, CRLF/CR/LF split across chunks, comments, id, retry, multi-line data
-  let chunks: Vec<Result<Bytes, HttpError>> = vec![
-    Ok(Bytes::from_static(b"\xEF\xBB\xBF: a comment\r")),
-    Ok(Bytes::from_static(b"\nevent: update\r")),
-    Ok(Bytes::from_static(b"id: 42\nretry: 1500\n")),
-    Ok(Bytes::from_static(b"data: line 1\r\ndata: line 2\n\n")),
-    Ok(Bytes::from_static(b"id: bad\0id\ndata: second\r\r")),
-    Ok(Bytes::from_static(b"data: trailing-no-blank-line")),
-  ];
-  let mut sse = parse_event_stream(stream::iter(chunks));
-  let mut events = Vec::new();
-  while let Some(item) = sse.next().await {
-    events.push(item.unwrap());
-  }
-
-  assert_eq!(events.len(), 2);
-  assert_eq!(events[0].event, "update");
-  assert_eq!(events[0].data, "line 1\nline 2");
-  assert_eq!(events[0].id, "42");
-  assert_eq!(events[0].retry, Some(1500));
-
-  // id containing NUL is ignored so lastEventId persists as "42"
-  assert_eq!(events[1].event, "message");
-  assert_eq!(events[1].data, "second");
-  assert_eq!(events[1].id, "42");
-  assert_eq!(events[1].retry, None);
-
-  // Live HTTP SSE endpoint
-  let (base, server) = spawn_http_server(|_, _, _, _| async move {
-    let payload = b"event: ping\nid: 1\ndata: pong\n\n".to_vec();
-    (200, vec![("Content-Type".into(), "text/event-stream".into())], payload)
-  })
-  .await;
-
-  let ctx = Context::new();
-  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-  let events_url = format!("{base}/events");
-  let mut live_sse = http.get(&events_url).response_type(ResponseType::EventStream).send_decoded().await.unwrap().into_event_stream().unwrap();
-  let first = live_sse.next().await.unwrap().unwrap();
-  assert_eq!(first.event, "ping");
-  assert_eq!(first.id, "1");
-  assert_eq!(first.data, "pong");
-
-  server.abort();
-}
-
 #[test]
 fn config_validation_and_postcard_round_trips() {
   // Config validation
@@ -165,12 +115,6 @@ fn config_validation_and_postcard_round_trips() {
   let em_bytes = to_postcard_bytes(&err_meta).unwrap();
   let em_back: HttpErrorMeta = from_postcard_bytes(&em_bytes).unwrap();
   assert_eq!(em_back, err_meta);
-
-  // Postcard binary round-trip: ServerSentEvent
-  let sse = ServerSentEvent { event: "message".into(), data: "hello".into(), id: "7".into(), retry: Some(3000) };
-  let sse_bytes = to_postcard_bytes(&sse).unwrap();
-  let sse_back: ServerSentEvent = from_postcard_bytes(&sse_bytes).unwrap();
-  assert_eq!(sse_back, sse);
 }
 
 #[test]
