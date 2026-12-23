@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "memory", not(target_arch = "wasm32")))]
-
 use cordis_core::lock::lock;
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};

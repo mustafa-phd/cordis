@@ -1,14 +1,7 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-#[path = "common/conformance.rs"]
-#[macro_use]
-mod conformance;
-
-use conformance::{ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness};
+use crate::common::conformance::{ConformanceCapabilities, ConformanceConditional, ConformanceFixture, ConformanceHarness};
 use cordis_fs::memory::{MemoryFs, MemoryTree};
 use cordis_fs::{BoxFuture, EntryType, Fs, FsErrorCode, FsProvider, ReadOptions, RemoveOptions, StatOptions, TransferOptions, WatchFilter, WatchOptions, WriteOptions, bytes_stream};
 use futures_util::TryStreamExt;

@@ -1,14 +1,9 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "local", not(target_arch = "wasm32")))]
-
 use cordis_fs::local::LocalFs;
 use cordis_fs::{EntryType, FsErrorCode, FsProvider, ReadOptions};
 use futures_util::StreamExt;
 use url::Url;
 
-#[path = "common/temp_dir.rs"]
-mod temp_dir;
-use temp_dir::TempDir;
+use crate::common::TempDir;
 
 const CHUNK_SIZE: usize = 256 * 1024;
 

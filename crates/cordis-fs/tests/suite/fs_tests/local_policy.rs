@@ -17,7 +17,7 @@ use cordis_fs::fs::Fs;
 async fn local_fs_symlink_policy_blocks_all_escape_vectors() {
   use std::os::unix::fs::symlink;
 
-  let dir = crate::temp_dir::TempDir::new("symlink-policy");
+  let dir = crate::common::TempDir::new("symlink-policy");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed")).unwrap();
   std::fs::create_dir_all(root.join("secret")).unwrap();
@@ -114,7 +114,7 @@ async fn local_fs_watch_policy_blocks_preexisting_and_dynamic_symlink_escapes() 
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let dir = crate::temp_dir::TempDir::new("watch-symlink-policy");
+  let dir = crate::common::TempDir::new("watch-symlink-policy");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
   std::fs::create_dir_all(root.join("secret")).unwrap();
@@ -215,7 +215,7 @@ async fn local_fs_watch_dynamic_in_policy_directory_symlink() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let dir = crate::temp_dir::TempDir::new("watch-dyn-symlink");
+  let dir = crate::common::TempDir::new("watch-dyn-symlink");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
 
@@ -272,7 +272,7 @@ async fn local_fs_watch_symlink_removal_stops_alias_fanout() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let dir = crate::temp_dir::TempDir::new("watch-remove-symlink");
+  let dir = crate::common::TempDir::new("watch-remove-symlink");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed/sub")).unwrap();
 
@@ -367,7 +367,7 @@ async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let dir = crate::temp_dir::TempDir::new("watch-symlink-cycles");
+  let dir = crate::common::TempDir::new("watch-symlink-cycles");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed/a")).unwrap();
   std::fs::create_dir_all(root.join("allowed/b")).unwrap();
@@ -447,7 +447,7 @@ async fn local_fs_watch_symlink_cycles_do_not_hang_or_loop() {
 async fn local_fs_resolve_and_stat_respects_follow_and_policy() {
   use std::os::unix::fs::symlink;
 
-  let dir = crate::temp_dir::TempDir::new("resolve-and-stat-policy");
+  let dir = crate::common::TempDir::new("resolve-and-stat-policy");
   let root = dir.path();
   std::fs::create_dir_all(root.join("allowed")).unwrap();
   std::fs::create_dir_all(root.join("secret")).unwrap();

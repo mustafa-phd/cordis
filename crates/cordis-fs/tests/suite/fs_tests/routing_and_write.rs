@@ -471,7 +471,7 @@ async fn memory_read_with_version_matches_stat_and_strips_bom() {
 async fn local_read_with_version_matches_stat_for_empty_small_and_large_files() {
   use cordis_fs::local::LocalFs;
 
-  let temp_dir = crate::temp_dir::TempDir::new("versioned-read-test");
+  let temp_dir = crate::common::TempDir::new("versioned-read-test");
 
   let fs = Fs::new();
   let local = Arc::new(LocalFs::new());

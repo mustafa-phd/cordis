@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
-
 use std::os::unix::fs::symlink;
 use std::path::Path;
 use std::process::Command;
@@ -12,9 +9,7 @@ use cordis_fs::local::LocalFs;
 use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MountGuard, ReadOptions, TransferOptions, WriteOptions, bytes_stream};
 use url::Url;
 
-#[path = "common/temp_dir.rs"]
-mod temp_dir;
-use temp_dir::TempDir;
+use crate::common::TempDir;
 
 fn dir_url(path: &Path) -> Url {
   Url::from_directory_path(path).expect("dir url")
@@ -794,7 +789,7 @@ async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() 
   if uid == 0 && std::env::var_os("CORDIS_FS_UNPRIV_CHILD").is_none() {
     let exe = std::env::current_exe().expect("current_exe");
     let status = Command::new(exe)
-      .args(["--exact", "local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root", "--nocapture"])
+      .args(["--exact", "local_security_tests::local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root", "--nocapture"])
       .env("CORDIS_FS_UNPRIV_CHILD", "1")
       .uid(65534)
       .gid(65534)

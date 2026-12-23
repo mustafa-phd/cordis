@@ -1,24 +1,15 @@
-#[cfg(feature = "memory")]
 use std::sync::Arc;
 
-#[cfg(feature = "memory")]
 use url::Url;
 
-#[cfg(feature = "memory")]
 use cordis_fs::entry::{EntryType, MkdirOptions, RemoveOptions, StatOptions, Stats, TransferOptions, WriteOptions, WriteResult};
-#[cfg(feature = "memory")]
 use cordis_fs::error::{FsErrorCode, FsResult};
-#[cfg(feature = "memory")]
 use cordis_fs::intercept::{FsIntercept, FsPermissionSet};
-#[cfg(feature = "memory")]
 use cordis_fs::provider::{BoxFuture, ByteStream, FsProvider, SupportedOps};
-#[cfg(feature = "memory")]
 use cordis_fs::watcher::WatchOptions;
 
-#[cfg(feature = "memory")]
 use cordis_fs::fs::Fs;
 
-#[cfg(feature = "memory")]
 #[tokio::test]
 async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
   use cordis_fs::memory::MemoryFs;
@@ -63,7 +54,6 @@ async fn intercept_denies_every_fs_and_ref_method_fail_fast() {
   assert_eq!(ro.file("hello.txt").unwrap().write("mutated", WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
 
-#[cfg(feature = "memory")]
 #[tokio::test]
 async fn nested_scoped_intercept_intersection_never_widens() {
   use cordis_core::Context;
@@ -106,7 +96,6 @@ async fn nested_scoped_intercept_intersection_never_widens() {
   assert_eq!(narrowed.stat("file:///etc/hosts", StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
 
-#[cfg(feature = "memory")]
 #[tokio::test]
 async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
   use cordis_fs::memory::MemoryFs;
@@ -183,7 +172,6 @@ async fn rename_copy_dual_endpoints_and_symlink_escape_are_blocked() {
   assert_eq!(sym_provider.write_calls.load(std::sync::atomic::Ordering::SeqCst), 0, "symlink-target intercept check must block before any provider write");
 }
 
-#[cfg(feature = "memory")]
 #[tokio::test]
 async fn mount_is_rejected_on_restricted_and_deny_all_views() {
   let fs = Fs::new();

@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(feature = "memory", not(target_arch = "wasm32")))]
-
 use std::collections::BTreeMap;
 
 use cordis_fs::memory::{MemoryFs, MemoryTree};
