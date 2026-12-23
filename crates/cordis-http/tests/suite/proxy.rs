@@ -527,4 +527,76 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     proxy_srv.abort();
     origin_srv.abort();
   }
+
+  #[tokio::test]
+  async fn concurrent_https_proxy_connect_errors_are_isolated_per_request() {
+    use cordis_fs::Fs;
+    use cordis_http::{NtexHttpTransport, NtexTransportConfig};
+    use tokio::sync::Notify;
+
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
+    let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let proxy_addr = proxy_listener.local_addr().unwrap();
+    let stall_entered = Arc::new(Notify::new());
+    let stall_entered_srv = Arc::clone(&stall_entered);
+
+    let proxy_srv = tokio::spawn(async move {
+      loop {
+        let Ok((mut client_sock, _)) = proxy_listener.accept().await else {
+          break;
+        };
+        let gate = Arc::clone(&stall_entered_srv);
+        tokio::spawn(async move {
+          let Some((req_line, _headers, _)) = read_http_request(&mut client_sock).await else {
+            return;
+          };
+          let mut parts = req_line.split_whitespace();
+          let method = parts.next().unwrap_or("");
+          let authority = parts.next().unwrap_or("");
+          if method != "CONNECT" {
+            let _ = client_sock.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n").await;
+            return;
+          }
+          if authority.starts_with("stall-target.invalid:") {
+            gate.notify_one();
+            futures_util::future::pending::<()>().await;
+          } else {
+            gate.notified().await;
+            let _ = client_sock.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nContent-Length: 0\r\n\r\n").await;
+            let _ = client_sock.flush().await;
+          }
+        });
+      }
+    });
+
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+    let ctx = Context::new();
+    let http = Http::register_with(
+      &ctx,
+      HttpConfig::default().with_proxy(ProxyConfig::https(format!("http://proxyuser:secret-concurrent-pass@127.0.0.1:{}", proxy_addr.port()))),
+      Arc::new(Fs::new()),
+      transport,
+    )
+    .unwrap();
+
+    let stall_req = http.request("https://stall-target.invalid:8443/slow", RequestConfig::new().connect_timeout(120).headers_timeout(120));
+    let deny_req = http.request("https://deny-target.invalid:8443/denied", RequestConfig::new().headers_timeout(5_000));
+    let (stall_res, deny_res) = tokio::join!(stall_req, deny_req);
+
+    let stall_err = stall_res.expect_err("stalling CONNECT request must time out");
+    assert_eq!(stall_err.code(), Some(HttpErrorCode::Timeout), "stalling request must stay Timeout, got: {stall_err:?}");
+    assert!(!stall_err.message().contains("407"), "timeout error must not inherit sibling 407 status: {}", stall_err.message());
+    assert!(!stall_err.message().contains("deny-target.invalid"), "timeout error must not leak sibling target host: {}", stall_err.message());
+    assert!(!stall_err.message().contains("secret-concurrent-pass"), "timeout error must not leak proxy credentials: {}", stall_err.message());
+
+    let deny_err = deny_res.expect_err("407 CONNECT request must fail with NetworkError");
+    assert_eq!(deny_err.code(), Some(HttpErrorCode::NetworkError), "407 request must be NetworkError, got: {deny_err:?}");
+    assert!(deny_err.message().contains("407"), "expected 407 in CONNECT error: {}", deny_err.message());
+    assert!(deny_err.message().contains("deny-target.invalid:8443"), "expected own target authority in 407 error: {}", deny_err.message());
+    assert!(!deny_err.message().contains("stall-target.invalid"), "407 error must not leak sibling target host: {}", deny_err.message());
+    assert!(!deny_err.message().contains("secret-concurrent-pass"), "407 error must not leak proxy credentials: {}", deny_err.message());
+
+    ctx.fiber().dispose().await.unwrap();
+    proxy_srv.abort();
+  }
 }
