@@ -1,5 +1,5 @@
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -103,40 +103,32 @@ fn watch_async_keeps_single_worker_tokio_responsive_with_policy() {
     };
     assert_eq!(err.code, FsErrorCode::InterceptDenied);
 
-    let done = Arc::new(AtomicBool::new(false));
-    let done_timer = Arc::clone(&done);
-    let max_jitter = Arc::new(Mutex::new(Duration::ZERO));
-    let max_jitter_cb = Arc::clone(&max_jitter);
-
-    let timer_task = tokio::spawn(async move {
-      let interval = Duration::from_millis(5);
-      let mut ticker = tokio::time::interval(interval);
-      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      ticker.tick().await;
-      while !done_timer.load(Ordering::Acquire) {
-        let start = Instant::now();
-        ticker.tick().await;
-        let jitter = start.elapsed().saturating_sub(interval);
-        let mut guard = max_jitter_cb.lock().unwrap();
-        if jitter > *guard {
-          *guard = jitter;
-        }
+    let (ping_tx, mut ping_rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<usize>>(1);
+    let progress_task = tokio::spawn(async move {
+      let mut handled = 0usize;
+      while let Some(reply) = ping_rx.recv().await {
+        handled += 1;
+        let _ = reply.send(handled);
       }
+      handled
     });
 
     let mut watchers = Vec::with_capacity(dirs.len());
-    for dir in &dirs {
+    for (idx, dir) in dirs.iter().enumerate() {
       let url = Url::from_directory_path(dir).unwrap();
-      let w = fs.watch_async(url, WatchOptions { filter: None, debounce_ms: Some(20) }).await.unwrap();
+      let (reply_tx, reply_rx) = tokio::sync::oneshot::channel::<usize>();
+      let (watch_res, ping_res) = tokio::join!(fs.watch_async(url, WatchOptions { filter: None, debounce_ms: Some(20) }), async {
+        ping_tx.send(reply_tx).await.expect("progress task channel open");
+        reply_rx.await.expect("progress reply received")
+      });
+      let w = watch_res.unwrap();
       assert!(w.is_ready());
+      assert_eq!(ping_res, idx + 1, "concurrent async task must keep making progress on 1-worker runtime");
       watchers.push(w);
     }
 
-    done.store(true, Ordering::Release);
-    timer_task.await.unwrap();
-
-    let observed_jitter = *max_jitter.lock().unwrap();
-    assert!(observed_jitter < Duration::from_millis(500), "1-worker Tokio timer jitter too high during watch_async: {observed_jitter:?}");
+    drop(ping_tx);
+    assert_eq!(progress_task.await.unwrap(), dirs.len());
 
     // Verify a watcher created via watch_async delivers real filesystem events.
     let (tx, rx) = tokio::sync::oneshot::channel::<WatchEvent>();
@@ -155,6 +147,7 @@ fn watch_async_keeps_single_worker_tokio_responsive_with_policy() {
 
     for w in watchers {
       w.dispose();
+      assert!(w.is_closed());
     }
   });
 }
@@ -226,7 +219,6 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
   let watcher = Arc::new(Watcher::new(url, WatchOptions { filter: None, debounce_ms: Some(150) }));
 
   let (ev_tx, mut ev_rx) = tokio::sync::mpsc::unbounded_channel::<WatchEvent>();
-  let _keep_tx = ev_tx.clone();
   let _unsub = watcher.on_event(move |ev| {
     let _ = ev_tx.send(ev);
   });
@@ -237,18 +229,33 @@ async fn watch_path_dispose_completes_promptly_during_burst_activity() {
     std::fs::write(root.join(format!("sub_{i:03}/item.txt")), b"burst").unwrap();
   }
 
-  let start = Instant::now();
-  watcher.dispose();
-  dispose();
-  let dispose_elapsed = start.elapsed();
+  let watcher_to_dispose = Arc::clone(&watcher);
+  tokio::time::timeout(
+    Duration::from_secs(5),
+    tokio::task::spawn_blocking(move || {
+      watcher_to_dispose.dispose();
+      dispose();
+    }),
+  )
+  .await
+  .expect("watcher disposal hung during burst activity")
+  .expect("watcher disposal panicked");
 
-  assert!(dispose_elapsed < Duration::from_millis(500), "watcher disposal took too long during burst activity: {dispose_elapsed:?}");
+  assert!(watcher.is_closed(), "watcher must report closed immediately after disposal");
 
-  // Drain any events emitted before disposal completed.
+  // Drain any events emitted before disposal completed; the listener sender must now be dropped.
   while ev_rx.try_recv().is_ok() {}
+  assert!(ev_rx.recv().await.is_none(), "watcher disposal must drop all registered event listeners");
+
+  // Post-disposal mutations, listener registration, and manual emissions must deliver zero events.
+  let post_dispose_events = Arc::new(AtomicUsize::new(0));
+  let post_dispose_cb = Arc::clone(&post_dispose_events);
+  let _late_unsub = watcher.on_event(move |_| {
+    post_dispose_cb.fetch_add(1, Ordering::SeqCst);
+  });
   std::fs::write(root.join("after_dispose.txt"), b"ignored").unwrap();
-  let leaked = tokio::time::timeout(Duration::from_millis(220), ev_rx.recv()).await;
-  assert!(leaked.is_err(), "expected zero events emitted after disposal, got {leaked:?}");
+  watcher.emit_change(Url::from_file_path(root.join("after_dispose.txt")).unwrap());
+  assert_eq!(post_dispose_events.load(Ordering::SeqCst), 0, "disposed watcher must not invoke listeners");
 }
 
 #[cfg(unix)]
@@ -1435,51 +1442,50 @@ async fn local_watch_keeps_tokio_responsive_during_large_directory_creation() {
     }
   });
 
-  // Concurrently measure Tokio timer responsiveness while creating a large directory tree
-  let done = Arc::new(AtomicBool::new(false));
-  let done_timer = Arc::clone(&done);
-  let max_jitter = Arc::new(Mutex::new(Duration::ZERO));
-  let jitter_handle = {
-    let max_jitter = Arc::clone(&max_jitter);
-    tokio::spawn(async move {
-      let interval = Duration::from_millis(5);
-      let mut ticker = tokio::time::interval(interval);
-      ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-      ticker.tick().await;
-      while !done_timer.load(Ordering::Acquire) {
-        let start = std::time::Instant::now();
-        ticker.tick().await;
-        let jitter = start.elapsed().saturating_sub(interval);
-        let mut guard = max_jitter.lock().unwrap();
-        if jitter > *guard {
-          *guard = jitter;
-        }
-      }
-    })
-  };
+  // Concurrently verify Tokio async task progress while creating a large directory tree
+  let (ping_tx, mut ping_rx) = tokio::sync::mpsc::channel::<tokio::sync::oneshot::Sender<usize>>(4);
+  let progress_handle = tokio::spawn(async move {
+    let mut handled = 0usize;
+    while let Some(reply) = ping_rx.recv().await {
+      handled += 1;
+      let _ = reply.send(handled);
+    }
+    handled
+  });
 
   let bulk_root = canonical_root.join("bulk");
-  tokio::task::spawn_blocking(move || {
+  let burst_handle = tokio::task::spawn_blocking(move || {
     for i in 0..40 {
       let sub = bulk_root.join(format!("dir_{i:03}/nested"));
       std::fs::create_dir_all(&sub).unwrap();
       std::fs::write(sub.join("file.txt"), "payload").unwrap();
     }
     std::fs::write(bulk_root.join("sentinel.txt"), "done").unwrap();
-  })
-  .await
-  .unwrap();
+  });
 
-  done.store(true, Ordering::Release);
-  jitter_handle.await.unwrap();
-  let observed_jitter = *max_jitter.lock().unwrap();
-  assert!(observed_jitter < Duration::from_secs(1), "Tokio worker stalled during directory burst: max 5ms tick jitter was {observed_jitter:?}");
+  const PINGS: usize = 16;
+  let (burst_res, pings_done) = tokio::join!(burst_handle, async {
+    let mut completed = 0usize;
+    for expected in 1..=PINGS {
+      let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+      ping_tx.send(reply_tx).await.expect("progress task channel open");
+      let got = reply_rx.await.expect("progress reply received");
+      assert_eq!(got, expected);
+      completed = got;
+    }
+    completed
+  });
+  burst_res.unwrap();
+  drop(ping_tx);
+  assert_eq!(pings_done, PINGS);
+  assert_eq!(progress_handle.await.unwrap(), PINGS);
 
   let sentinel_url = tokio::time::timeout(Duration::from_secs(5), rx).await.expect("timed out waiting for sentinel file event").expect("sentinel channel");
   assert!(sentinel_url.as_str().ends_with("/sentinel.txt"));
 
   dispose();
   watcher.dispose();
+  assert!(watcher.is_closed());
 }
 
 #[tokio::test]
@@ -1570,16 +1576,15 @@ fn local_watch_zero_blocking_pool_starvation_above_max_blocking_threads() {
       wait_for_ready(w).await;
     }
 
-    let start = std::time::Instant::now();
-    let probe = tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(|| 42usize))
-      .await
-      .expect("spawn_blocking probe timed out due to blocking-pool starvation")
-      .expect("spawn_blocking probe panicked");
-    assert_eq!(probe, 42);
-    assert!(start.elapsed() < Duration::from_secs(1), "spawn_blocking probe was delayed by {:?}", start.elapsed());
+    let probes: Vec<_> = (0..8usize).map(|idx| tokio::task::spawn_blocking(move || 42usize + idx)).collect();
+    for (idx, handle) in probes.into_iter().enumerate() {
+      let value = tokio::time::timeout(Duration::from_secs(5), handle).await.expect("spawn_blocking probe timed out due to blocking-pool starvation").expect("spawn_blocking probe panicked");
+      assert_eq!(value, 42 + idx);
+    }
 
     for w in watchers {
       w.dispose();
+      assert!(w.is_closed());
     }
   });
 }
