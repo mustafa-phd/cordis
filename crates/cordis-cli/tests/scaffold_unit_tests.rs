@@ -190,26 +190,77 @@ fn ignore_existing_scaffolds_into_non_empty_cwd_preserving_existing_files() {
 
 #[test]
 fn interactive_non_empty_prompt_supports_ignore_retry_and_cancel() {
-    // 0. Non-empty `.` fails fast before the interactive overwrite menu.
-    let dot_cwd = temp_test_dir("interactive-unsafe-dot");
-    std::fs::write(dot_cwd.join("Cargo.toml"), "# keep me\n").unwrap();
-    let mut dot_input = Cursor::new(b"3\n".to_vec());
-    let dot_code = run_scaffold_with_args_reader(
+    // 0a. Interactive Cancel (`1`) on non-empty `.` (`root == cwd`) exits cleanly without writing files.
+    let dot_cancel = temp_test_dir("interactive-dot-cancel");
+    std::fs::write(dot_cancel.join("Cargo.toml"), "# keep me\n").unwrap();
+    let mut dot_cancel_input = Cursor::new(b"1\n".to_vec());
+    let dot_cancel_code = run_scaffold_with_args_reader(
         ScaffoldOptions::default(),
         CreateArgs {
             project: Some(".".to_string()),
             template: Some("rust-app".to_string()),
             ..Default::default()
         },
-        &dot_cwd,
-        &mut dot_input,
+        &dot_cancel,
+        &mut dot_cancel_input,
     );
-    assert_eq!(dot_code, 1);
-    assert_eq!(dot_input.position(), 0, "must fail before reading stdin");
+    assert_eq!(dot_cancel_code, 0);
+    assert!(
+        dot_cancel_input.position() > 0,
+        "must read interactive choice"
+    );
     assert_eq!(
-        std::fs::read_to_string(dot_cwd.join("Cargo.toml")).unwrap(),
+        std::fs::read_to_string(dot_cancel.join("Cargo.toml")).unwrap(),
         "# keep me\n"
     );
+    assert!(!dot_cancel.join("src/main.rs").exists());
+
+    // 0b. Interactive Ignore (`3`) on non-empty `.` (`root == cwd`) scaffolds non-destructively.
+    let dot_ignore = temp_test_dir("interactive-dot-ignore");
+    std::fs::write(dot_ignore.join("Cargo.toml"), "# keep me\n").unwrap();
+    let mut dot_ignore_input = Cursor::new(b"3\n".to_vec());
+    let dot_ignore_code = run_scaffold_with_args_reader(
+        ScaffoldOptions::default(),
+        CreateArgs {
+            project: Some(".".to_string()),
+            template: Some("rust-app".to_string()),
+            ..Default::default()
+        },
+        &dot_ignore,
+        &mut dot_ignore_input,
+    );
+    assert_eq!(dot_ignore_code, 0);
+    assert_eq!(
+        std::fs::read_to_string(dot_ignore.join("Cargo.toml")).unwrap(),
+        "# keep me\n"
+    );
+    assert!(dot_ignore.join("src/main.rs").is_file());
+    assert!(dot_ignore.join("cordis.yml").is_file());
+
+    // 0c. Interactive Remove (`2`) on non-empty `.` (`root == cwd`) is refused and preserves existing files.
+    let dot_remove = temp_test_dir("interactive-dot-remove");
+    std::fs::write(dot_remove.join("Cargo.toml"), "# keep me\n").unwrap();
+    let mut dot_remove_input = Cursor::new(b"2\n".to_vec());
+    let dot_remove_code = run_scaffold_with_args_reader(
+        ScaffoldOptions::default(),
+        CreateArgs {
+            project: Some(".".to_string()),
+            template: Some("rust-app".to_string()),
+            ..Default::default()
+        },
+        &dot_remove,
+        &mut dot_remove_input,
+    );
+    assert_eq!(dot_remove_code, 1);
+    assert!(
+        dot_remove_input.position() > 0,
+        "must read interactive choice before refusing removal"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dot_remove.join("Cargo.toml")).unwrap(),
+        "# keep me\n"
+    );
+    assert!(!dot_remove.join("src/main.rs").exists());
 
     // 1. Selecting option 3 ("Ignore files and continue") on a non-empty sibling succeeds non-destructively.
     let cwd = temp_test_dir("interactive-ignore-sibling");

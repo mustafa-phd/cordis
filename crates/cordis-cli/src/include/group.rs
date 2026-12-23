@@ -191,6 +191,14 @@ impl Group {
         self.apply_actions_inner(actions, None)
     }
 
+    pub fn apply_actions_with_config(
+        &self,
+        actions: &[GroupAction],
+        next_config: Vec<ConfigValue>,
+    ) -> Result<(), CoreError> {
+        self.apply_actions_inner(actions, Some(next_config))
+    }
+
     fn dispose_fibers_bg(&self, fibers: Vec<Fiber>) {
         for f in fibers {
             self.ctx.spawn(Box::pin(async move {

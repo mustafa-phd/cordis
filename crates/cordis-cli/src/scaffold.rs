@@ -250,7 +250,6 @@ mod native {
                 }
             }
             NonEmptyDir => {
-                ensure_safe_overwrite_target(&root, cwd, proj)?;
                 println!(
                     "  Target directory \"{proj}\" is not empty.\n  1) Cancel operation\n  2) Remove existing files and continue\n  3) Ignore files and continue"
                 );
@@ -259,7 +258,10 @@ mod native {
                     let s = prompt(q, "pass --force or --ignore-existing", r)?;
                     match s.trim().to_ascii_lowercase().as_str() {
                         "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(()),
-                        "2" | "remove" | "overwrite" | "y" | "yes" => break false,
+                        "2" | "remove" | "overwrite" | "y" | "yes" => {
+                            ensure_safe_overwrite_target(&root, cwd, proj)?;
+                            break false;
+                        }
                         "3" | "ignore" | "ignore-existing" | "i" => break true,
                         _ => eprintln!("Invalid selection."),
                     }

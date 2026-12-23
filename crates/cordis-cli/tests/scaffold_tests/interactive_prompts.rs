@@ -140,3 +140,41 @@ fn interactive_template_picker_lists_and_selects_all_six_templates() {
     assert_eq!(r_py.code, 0, "output: {}", r_py.output);
     assert!(r_py.cwd.join("py-demo/app.py").exists());
 }
+
+#[test]
+fn interactive_non_empty_dot_refuses_remove_with_ancestor_error_and_allows_ignore() {
+    let cwd_remove = TempDir::new("interactive-dot-remove-cli");
+    std::fs::write(cwd_remove.join("keep.txt"), "safe").unwrap();
+    let r_remove = run_cli_with(CliRunOptions {
+        cwd: &cwd_remove,
+        args: &[".", "--template", "rust-app"],
+        stdin_data: Some("2\n"),
+        extra_env: &[],
+    });
+    assert_eq!(r_remove.code, 1, "output: {}", r_remove.output);
+    assert!(
+        r_remove.stderr.contains("refusing ancestor directory"),
+        "expected ancestor error, got stderr: {}",
+        r_remove.stderr
+    );
+    assert_eq!(
+        std::fs::read_to_string(cwd_remove.join("keep.txt")).unwrap(),
+        "safe"
+    );
+    assert!(!cwd_remove.join("Cargo.toml").exists());
+
+    let cwd_ignore = TempDir::new("interactive-dot-ignore-cli");
+    std::fs::write(cwd_ignore.join("keep.txt"), "safe").unwrap();
+    let r_ignore = run_cli_with(CliRunOptions {
+        cwd: &cwd_ignore,
+        args: &[".", "--template", "rust-app"],
+        stdin_data: Some("3\n"),
+        extra_env: &[],
+    });
+    assert_eq!(r_ignore.code, 0, "output: {}", r_ignore.output);
+    assert_eq!(
+        std::fs::read_to_string(cwd_ignore.join("keep.txt")).unwrap(),
+        "safe"
+    );
+    assert!(cwd_ignore.join("Cargo.toml").is_file());
+}

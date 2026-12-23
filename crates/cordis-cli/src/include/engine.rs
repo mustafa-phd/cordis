@@ -236,7 +236,8 @@ struct IncludeInner {
 
 impl IncludeInner {
     fn commit_staged(&mut self, staged: StagedReconcile) -> Result<(), IncludeError> {
-        self.group.apply_actions(&staged.actions)?;
+        self.group
+            .apply_actions_with_config(&staged.actions, staged.effective_tree.clone())?;
         self.effective_tree = staged.effective_tree;
         self.provenance = staged.provenance;
         self.revision = self.revision.wrapping_add(1);
