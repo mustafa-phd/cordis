@@ -5,6 +5,11 @@ use crate::{Exporter, ExporterConfig, Message};
 pub const DEFAULT_QUEUE_CAPACITY: usize = 1_024;
 
 #[cfg(not(target_arch = "wasm32"))]
+use std::sync::{Mutex, OnceLock};
+
+#[cfg(not(target_arch = "wasm32"))]
+use crate::lock;
+#[cfg(not(target_arch = "wasm32"))]
 use native::{CONSOLE_BUF_CAPACITY, ConsoleSink, WorkerHandle};
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{FileExporter, FileExporterConfig, RotationPolicy};
@@ -210,6 +215,10 @@ mod native {
   }
 
   impl ConsoleSink {
+    pub(super) fn stdio() -> Self {
+      Self::Stdio { stdout: BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, io::stdout()), stderr: BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, io::stderr()) }
+    }
+
     pub(super) fn write_record(&mut self, format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message, scratch: &mut Vec<u8>) -> Result<(), String> {
       encode_record_into(format, redact, msg, scratch)?;
       let immediate = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
@@ -458,7 +467,11 @@ mod native {
 pub struct ConsoleExporter {
   config: ExporterConfig,
   #[cfg(not(target_arch = "wasm32"))]
-  worker: WorkerHandle,
+  capacity: usize,
+  #[cfg(not(target_arch = "wasm32"))]
+  pending_sink: Mutex<Option<ConsoleSink>>,
+  #[cfg(not(target_arch = "wasm32"))]
+  worker: OnceLock<WorkerHandle>,
 }
 impl Default for ConsoleExporter {
   fn default() -> Self {
@@ -470,17 +483,14 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn with_config(config: ExporterConfig) -> Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    let worker = Self::spawn_worker(
-      config.format,
-      config.redact.clone(),
-      ConsoleSink::Stdio { stdout: std::io::BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, std::io::stdout()), stderr: std::io::BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, std::io::stderr()) },
-      DEFAULT_QUEUE_CAPACITY,
-    );
     Self {
       config,
       #[cfg(not(target_arch = "wasm32"))]
-      worker,
+      capacity: DEFAULT_QUEUE_CAPACITY,
+      #[cfg(not(target_arch = "wasm32"))]
+      pending_sink: Mutex::new(None),
+      #[cfg(not(target_arch = "wasm32"))]
+      worker: OnceLock::new(),
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -489,16 +499,23 @@ impl ConsoleExporter {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn with_writer_and_capacity<W: std::io::Write + Send + 'static>(config: ExporterConfig, writer: W, capacity: usize) -> Self {
-    let worker = Self::spawn_worker(config.format, config.redact.clone(), ConsoleSink::Custom(std::io::BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, Box::new(writer))), capacity);
-    Self { config, worker }
+    let sink = ConsoleSink::Custom(std::io::BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, Box::new(writer)));
+    Self { config, capacity, pending_sink: Mutex::new(Some(sink)), worker: OnceLock::new() }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn dropped_count(&self) -> u64 {
-    self.worker.dropped_count()
+    self.worker.get().map_or(0, WorkerHandle::dropped_count)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn last_error(&self) -> Option<String> {
-    self.worker.last_error()
+    self.worker.get().and_then(WorkerHandle::last_error)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn worker(&self) -> &WorkerHandle {
+    self.worker.get_or_init(|| {
+      let sink = lock(&self.pending_sink).take().unwrap_or_else(ConsoleSink::stdio);
+      Self::spawn_worker(self.config.format, self.config.redact.clone(), sink, self.capacity)
+    })
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn spawn_worker(format: crate::OutputFormat, redact: Option<crate::RedactConfig>, sink: ConsoleSink, capacity: usize) -> WorkerHandle {
@@ -513,7 +530,7 @@ impl Exporter for ConsoleExporter {
   fn export(&self, msg: &Message) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      self.worker.enqueue(Arc::new(msg.clone()))
+      self.worker().enqueue(Arc::new(msg.clone()))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -524,7 +541,7 @@ impl Exporter for ConsoleExporter {
   fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-      self.worker.enqueue(Arc::clone(msg))
+      self.worker().enqueue(Arc::clone(msg))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -534,6 +551,8 @@ impl Exporter for ConsoleExporter {
   }
   fn flush(&self) {
     #[cfg(not(target_arch = "wasm32"))]
-    self.worker.flush();
+    if let Some(worker) = self.worker.get() {
+      worker.flush();
+    }
   }
 }

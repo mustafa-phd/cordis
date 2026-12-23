@@ -498,4 +498,81 @@ mod native {
     console.flush();
     assert!(console.last_error().is_none());
   }
+
+  #[test]
+  fn console_exporter_lazy_worker_thread_spawns_only_on_first_export() {
+    use cordis_logger::LoggerService;
+
+    #[cfg(target_os = "linux")]
+    fn count_console_worker_threads() -> usize {
+      std::fs::read_dir("/proc/self/task")
+        .expect("read /proc/self/task")
+        .flatten()
+        .filter(|entry| std::fs::read_to_string(entry.path().join("comm")).is_ok_and(|comm| comm.trim().starts_with("cordis-console-")))
+        .count()
+    }
+
+    struct ThreadNameWriter {
+      thread_name: Arc<Mutex<Option<String>>>,
+      output: Arc<Mutex<Vec<u8>>>,
+    }
+    impl std::io::Write for ThreadNameWriter {
+      fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        *self.thread_name.lock().unwrap() = std::thread::current().name().map(str::to_owned);
+        self.output.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+      }
+      fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+      }
+    }
+
+    // Constructing many LoggerService::new() and ConsoleExporter instances without exporting must not spawn background worker threads.
+    let services: Vec<LoggerService> = (0..32).map(|_| LoggerService::new()).collect();
+    let unused_exporters: Vec<ConsoleExporter> = (0..32).map(|_| ConsoleExporter::with_writer(ExporterConfig::new(), Vec::<u8>::new())).collect();
+    for svc in &services {
+      svc.flush();
+    }
+    for exp in &unused_exporters {
+      assert_eq!(exp.dropped_count(), 0);
+      assert!(exp.last_error().is_none());
+      exp.flush();
+    }
+    #[cfg(target_os = "linux")]
+    {
+      let active = count_console_worker_threads();
+      assert!(active < 16, "constructing 64 unused console exporters must not spawn cordis-console-log threads (found {active})");
+    }
+
+    // Replacing/removing default console exporters on all services also never spawns a worker thread.
+    for svc in &services {
+      if let Some(cid) = svc.console_exporter_id() {
+        assert!(svc.remove_exporter(cid));
+      }
+    }
+    #[cfg(target_os = "linux")]
+    {
+      let active = count_console_worker_threads();
+      assert!(active < 16, "removing unused default console exporters must not spawn cordis-console-log threads (found {active})");
+    }
+
+    // First export on a ConsoleExporter lazily spawns the "cordis-console-log" worker thread and delivers the record.
+    let thread_name = Arc::new(Mutex::new(None));
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let exporter =
+      ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()), ThreadNameWriter { thread_name: Arc::clone(&thread_name), output: Arc::clone(&output) });
+    assert!(thread_name.lock().unwrap().is_none());
+    exporter.flush();
+    assert!(thread_name.lock().unwrap().is_none(), "flush() before first export must not spawn worker");
+
+    exporter.export(&make_message(1, 1_700_000_000_001, "lazy", LoggerType::Info, "first-record")).expect("first export spawns worker");
+    exporter.flush();
+    assert_eq!(thread_name.lock().unwrap().as_deref(), Some("cordis-console-log"));
+    let written = String::from_utf8(output.lock().unwrap().clone()).unwrap();
+    assert!(written.contains("first-record"), "expected record written by lazy worker, got: {written}");
+
+    drop(exporter);
+    drop(unused_exporters);
+    drop(services);
+  }
 }
