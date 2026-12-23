@@ -1416,10 +1416,10 @@ pub mod timer {
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let ev = req.event_name;
-        let data = req.payload;
+        let data: Arc<[u8]> = req.payload.into();
         let (h, timeout_phase) = if req.repeat {
           let h = svc.interval_cb(delay, move || {
-            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
           });
           (h, None)
         } else {
@@ -1467,10 +1467,10 @@ pub mod timer {
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let ev = req.event_name;
-        let data = req.payload;
+        let data: Arc<[u8]> = req.payload.into();
         let h = svc
           .named_cron_cb(format!("{ANON_CRON_PREFIX}{id}"), sched, ConflictPolicy::Replace, move || {
-            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
           })
           .map_err(|e| e.to_string())?;
         g.insert_handle(id, caller.owner_id(), None, h, None);
@@ -1506,7 +1506,7 @@ pub mod timer {
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let ev = req.event_name;
-        let data = req.payload;
+        let data: Arc<[u8]> = req.payload.into();
         let name = req.name;
         let suppressed_phase = if matches!(policy, ConflictPolicy::Replace) { existing.and_then(|(_, old_id)| g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())) } else { None };
         if let Some(ref p) = suppressed_phase {
@@ -1524,13 +1524,13 @@ pub mod timer {
           }
           (Some(delay), None, true) => (
             svc.named_interval_cb(name.clone(), delay, policy, move || {
-              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
             }),
             None,
           ),
           (None, Some(sched), _) => (
             svc.named_cron_cb(name.clone(), sched, policy, move || {
-              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: data.clone(), hops: 1 });
+              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
             }),
             None,
           ),
@@ -1894,9 +1894,9 @@ pub mod ssr {
             let req: RenderTemplateRequest = decode_rpc(&payload)?;
             #[cfg(feature = "template")]
             {
-              let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).map(|s| s.into_inner()).ok_or_else(|| "template service is not registered".to_owned())?;
+              let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
               let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| e.to_string())? };
-              let resp = svc.render(&req.template_id, &props).map_err(|e| e.to_string())?;
+              let resp = svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(|e| e.to_string())?;
               encode_rpc(&RenderTemplateResponse { html: resp.html })
             }
             #[cfg(not(feature = "template"))]

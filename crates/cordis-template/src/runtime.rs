@@ -631,7 +631,7 @@ impl TemplateService {
     let (tpl, resolved) = lock::read(&self.cache).resolve_for_render_cached(path, namespace)?;
     Ok((tpl, self.build_render_context(resolved)))
   }
-  pub(crate) fn resolve_for_render_scoped(&self, scope: &Scoped<Self>, raw_path: &str) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+  fn resolve_for_render_scoped(&self, scope: &Scoped<Self>, raw_path: &str) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let (path, ns) = resolve_scoped_entry(scope, raw_path)?;
     self.resolve_for_render_in(&path, ns.as_deref())
   }
@@ -680,7 +680,7 @@ fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<(PathBuf, PathBuf), T
   Ok((ns_path, joined))
 }
 
-pub(crate) fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
+fn resolve_scoped_entry(scope: &Scoped<TemplateService>, raw_path: &str) -> Result<(PathBuf, Option<PathBuf>), TemplateError> {
   match scope.resolve_intercept().namespace {
     Some(ref ns) if !ns.is_empty() => {
       let (ns_path, joined) = resolve_scoped_path(ns, raw_path)?;
