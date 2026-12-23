@@ -427,12 +427,7 @@ impl ServiceRegistryInner {
       } else if let Some(cached) = fiber.admission_cache().load().get(&TypeId::of::<S>())
         && cached.iso_ver == ctx.isolate_version(S::NAME)
         && cached.admitting_fiber.as_ref().is_none_or(|f| cached.admitting_epoch == f.admission_epoch() && (cached.optional || f.is_running_or_unloading()))
-        && let Some(entry) = self
-          .snapshot
-          .load()
-          .by_typed
-          .get(&(TypeId::of::<S>(), cached.realm))
-          .filter(|e| e.imp.name == S::NAME && e.imp.check.as_ref().is_none_or(|c| c(cached.admitting_def_site.as_ref().unwrap_or(ctx))))
+        && let Some(entry) = self.snapshot.load().get_typed::<S>(cached.realm, cached.admitting_def_site.as_ref().unwrap_or(ctx))
       {
         return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None);
       }

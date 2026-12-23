@@ -5,7 +5,7 @@ use crate::chain::{Chain, Key};
 use crate::context::Context;
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Disposable, EffectOutput};
+use crate::fiber::{Disposable, EffectEntry, EffectOutput};
 use crate::lock::{lock, read, write};
 use futures_util::future::BoxFuture;
 #[cfg(feature = "raw-events")]
@@ -13,7 +13,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 mod sealed {
   pub trait Sealed {}
@@ -100,6 +100,7 @@ enum Handler {
 
 struct HookEntry {
   key: OnceLock<Key>,
+  disposable: OnceLock<Weak<EffectEntry>>,
   once: bool,
   alive: AtomicBool,
   handler: Handler,
@@ -113,6 +114,9 @@ impl HookEntry {
     } else if self.alive.swap(false, Ordering::AcqRel) {
       if let Some(&key) = self.key.get() {
         bus.remove(name, key);
+      }
+      if let Some(entry) = self.disposable.get().and_then(Weak::upgrade) {
+        let _ = entry.dispose_sync_only();
       }
       true
     } else {
@@ -371,16 +375,17 @@ impl EventEmitter {
   fn register(&self, name: &str, handler: Handler, options: EventOptions, once: bool) -> Result<Disposable, CoreError> {
     let owner = self.ctx.use_site();
     let bus = Arc::clone(&self.bus);
-    let entry = Arc::new(HookEntry { key: OnceLock::new(), once, alive: AtomicBool::new(true), handler });
+    let entry = Arc::new(HookEntry { key: OnceLock::new(), disposable: OnceLock::new(), once, alive: AtomicBool::new(true), handler });
+    let entry_reg = Arc::clone(&entry);
     let name_owned = name.to_owned();
     let label = format!("on({name})");
-    owner.fiber().effect_in_context(
+    let disposable = owner.fiber().effect_in_context(
       &owner,
       move || {
-        let key = bus.insert(&name_owned, Arc::clone(&entry), options.prepend);
+        let key = bus.insert(&name_owned, Arc::clone(&entry_reg), options.prepend);
         let bus_d = Arc::clone(&bus);
         let name_d = name_owned.clone();
-        let entry_d = Arc::clone(&entry);
+        let entry_d = Arc::clone(&entry_reg);
         Ok(EffectOutput::sync(move || {
           if entry_d.alive.swap(false, Ordering::AcqRel) {
             bus_d.remove(&name_d, key);
@@ -389,7 +394,14 @@ impl EventEmitter {
         }))
       },
       Some(&label),
-    )
+    )?;
+    if once {
+      let _ = entry.disposable.set(disposable.weak_entry());
+      if !entry.alive.load(Ordering::Acquire) {
+        let _ = disposable.dispose_sync();
+      }
+    }
+    Ok(disposable)
   }
 
   #[cfg(feature = "raw-events")]

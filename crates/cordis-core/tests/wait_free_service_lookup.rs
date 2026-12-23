@@ -1,10 +1,8 @@
 use std::error::Error;
-use std::hint::black_box;
 use std::mem::size_of;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier};
 use std::thread;
-use std::time::Instant;
 
 use cordis_core::{AccessError, AccessErrorKind, Component, Context, EffectOutput, RealmId, Scoped, Service};
 
@@ -235,107 +233,6 @@ async fn concurrent_multithreaded_lookup_and_mutation_with_isolation_and_child_c
   assert_eq!(iso_ctx.service::<BenchService>().unwrap().version, 999_999);
 }
 
-#[test]
-#[ignore = "release benchmark: run with cargo test -p cordis-core --release --test wait_free_service_lookup -- --ignored --nocapture"]
-fn bench_wait_free_service_lookup_single_and_8_threads() {
-  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-
-  let (root, leaf) = rt.block_on(async {
-    let root = Context::new();
-    for i in 0..63u32 {
-      let _ = root.provide_named(format!("filler-{i}"), Arc::new(i));
-    }
-    let _d = root.provide(Arc::new(BenchService { version: 7 })).unwrap();
-
-    let mut leaf = root.clone();
-    for depth in 0..32 {
-      let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("BenchDepth{depth}"));
-      if depth == 31 {
-        comp = comp.with_inject([BenchService::NAME]);
-      }
-      let f = leaf.use_component(comp).unwrap();
-      f.await_active().await.unwrap();
-      leaf = f.ctx();
-    }
-    // Warm child admission cache.
-    assert_eq!(leaf.service::<BenchService>().unwrap().version, 7);
-    (root, leaf)
-  });
-
-  const ST_ITERS: u64 = 2_000_000;
-  const MT_THREADS: usize = 8;
-  const MT_ITERS_PER_THREAD: u64 = 1_000_000;
-
-  // Single-threaded root
-  let t0 = Instant::now();
-  for _ in 0..ST_ITERS {
-    let svc = root.service::<BenchService>().unwrap();
-    black_box(svc.version);
-  }
-  let st_root = t0.elapsed();
-  let st_root_ns = st_root.as_nanos() as f64 / ST_ITERS as f64;
-
-  // Single-threaded warm child
-  let t1 = Instant::now();
-  for _ in 0..ST_ITERS {
-    let svc = leaf.service::<BenchService>().unwrap();
-    black_box(svc.version);
-  }
-  let st_child = t1.elapsed();
-  let st_child_ns = st_child.as_nanos() as f64 / ST_ITERS as f64;
-
-  // 8-thread root
-  let bar = Arc::new(Barrier::new(MT_THREADS));
-  let t2 = Instant::now();
-  let mut handles = Vec::with_capacity(MT_THREADS);
-  for _ in 0..MT_THREADS {
-    let r = root.clone();
-    let b = Arc::clone(&bar);
-    handles.push(thread::spawn(move || {
-      b.wait();
-      for _ in 0..MT_ITERS_PER_THREAD {
-        let svc = r.service::<BenchService>().unwrap();
-        black_box(svc.version);
-      }
-    }));
-  }
-  for h in handles {
-    h.join().unwrap();
-  }
-  let mt_root = t2.elapsed();
-  let mt_root_total = (MT_THREADS as u64 * MT_ITERS_PER_THREAD) as f64;
-  let mt_root_mops = mt_root_total / mt_root.as_secs_f64() / 1e6;
-  let mt_root_ns = (mt_root.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
-
-  // 8-thread warm child
-  let bar2 = Arc::new(Barrier::new(MT_THREADS));
-  let t3 = Instant::now();
-  let mut handles2 = Vec::with_capacity(MT_THREADS);
-  for _ in 0..MT_THREADS {
-    let l = leaf.clone();
-    let b = Arc::clone(&bar2);
-    handles2.push(thread::spawn(move || {
-      b.wait();
-      for _ in 0..MT_ITERS_PER_THREAD {
-        let svc = l.service::<BenchService>().unwrap();
-        black_box(svc.version);
-      }
-    }));
-  }
-  for h in handles2 {
-    h.join().unwrap();
-  }
-  let mt_child = t3.elapsed();
-  let mt_child_mops = mt_root_total / mt_child.as_secs_f64() / 1e6;
-  let mt_child_ns = (mt_child.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
-
-  eprintln!(
-    "wait-free lookup benchmark:\n  1T root:  {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T child: {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:  {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child: {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)",
-    1e3 / st_root_ns,
-    1e3 / st_child_ns,
-  );
-}
-
 #[derive(Debug)]
 struct TypedTargetSvc {
   label: &'static str,
@@ -389,18 +286,33 @@ async fn provide_named_with_canonical_service_name_remains_reachable_by_typed_lo
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
 
-  // Child consumer with inject also resolves cleanly across repeated lookups.
+  // Child consumer with inject resolves cleanly and hits the wait-free admission cache without rewriting it.
   let consumer = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([TypedTargetSvc::NAME])).unwrap();
   consumer.await_active().await.unwrap();
-  assert_eq!(consumer.ctx().service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
-  assert_eq!(consumer.ctx().service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
+  let consumer_ctx = consumer.ctx();
+  assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
+  let cache_ptr_after_warm = consumer.admission_cache_ptr();
+  for _ in 0..8 {
+    assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
+    assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm, "repeated child lookups for provide_named service must not rewrite admission_cache");
+  }
 
-  // Updating via typed set_service and disposing must remain consistent without leaking typed cache entries.
+  // Updating via typed set_service keeps typed_key=None (by_realm only) and must still hit the read-only fast path.
   root.set_service(Arc::new(TypedTargetSvc { label: "named-canonical-v2" })).unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
-  assert_eq!(consumer.ctx().service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
+  for _ in 0..8 {
+    assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
+    assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm, "repeated child lookups after set_service on provide_named must not rewrite admission_cache");
+  }
+
+  // Non-canonical alias registered alongside canonical named service must stay isolated.
+  let alias_disp = root.provide_named("other-alias", Arc::new(TypedTargetSvc { label: "alias" })).unwrap();
+  assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v2");
+  assert_eq!(consumer.admission_cache_ptr(), cache_ptr_after_warm);
+  alias_disp.dispose().await.unwrap();
 
   disp.dispose().await.unwrap();
   assert!(root.get_service::<TypedTargetSvc>().is_none());
   assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::InactiveContext);
 }

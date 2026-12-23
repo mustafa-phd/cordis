@@ -799,7 +799,7 @@ impl ComponentRegistry {
     runtime.add_fiber(fiber.clone());
     let f_disp = fiber.clone();
     let label = format!("fiber({})", fiber.name());
-    let parent_disp = owner.fiber().effect_in_context(
+    let parent_disp = match owner.fiber().effect_in_context(
       &owner,
       move || {
         Ok(EffectOutput::async_disposer(move || {
@@ -810,7 +810,13 @@ impl ComponentRegistry {
         }))
       },
       Some(&label),
-    )?;
+    ) {
+      Ok(d) => d,
+      Err(e) => {
+        runtime.remove_fiber(fiber.id());
+        return Err(e);
+      }
+    };
     fiber.set_parent_disposer(parent_disp);
     self.inner.register_declared_providers(&fiber, runtime.provide());
     fiber.with_inject(|inj| self.inner.register_subscribers(&fiber, inj));

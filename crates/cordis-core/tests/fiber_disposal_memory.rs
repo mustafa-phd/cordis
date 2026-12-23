@@ -2,7 +2,7 @@ use std::any::Any;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
-use cordis_core::{Component, Context, Disposable, EffectOutput, FiberOptions, FiberState, Service};
+use cordis_core::{Component, Context, Disposable, EffectOutput, EventKey, FiberOptions, FiberState, Service};
 
 struct PayloadConfig {
   _bytes: Vec<u8>,
@@ -333,4 +333,46 @@ async fn early_parent_disposal_removes_adopted_child_slots_from_fiber_disposable
 
   fiber_a.dispose().await.unwrap();
   other_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn fired_once_listeners_detach_from_fiber_disposables_and_drop_payloads() {
+  struct OnceEvent;
+  impl cordis_core::EventKey for OnceEvent {
+    const NAME: &'static str = "test/once-detach";
+    type Mode = cordis_core::SyncMode;
+    type Payload = ();
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let mut weak_probes = Vec::new();
+  let mut disposables = Vec::new();
+
+  for _ in 0..16 {
+    let probe = Arc::new(DropProbe);
+    weak_probes.push(Arc::downgrade(&probe));
+    let d = root
+      .once::<OnceEvent, _>(
+        move |_| {
+          let _keep = &probe;
+          Ok(())
+        },
+        cordis_core::EventOptions::default(),
+      )
+      .unwrap();
+    disposables.push(d);
+  }
+
+  assert_eq!(root.events().listener_count(OnceEvent::NAME), 16);
+  root.emit::<OnceEvent>(&()).unwrap();
+  assert_eq!(root.events().listener_count(OnceEvent::NAME), 0);
+
+  // All captured closures must drop immediately even while root fiber stays alive and disposables are still held.
+  assert_eq!(weak_probes.iter().filter(|w| w.upgrade().is_some()).count(), 0, "fired once listeners must detach EffectEntry and drop captured payloads immediately");
+
+  // Manual dispose_sync after firing must be an idempotent no-op.
+  for d in disposables {
+    d.dispose_sync().unwrap();
+  }
 }
