@@ -2,10 +2,24 @@
 
 #![forbid(unsafe_code)]
 
-pub mod eval;
-pub mod ir;
-pub mod render;
+mod engine;
 pub mod runtime;
+
+pub mod eval {
+  pub use crate::engine::{BinOp, Expr, Frontmatter, HostFn, HostRegistry, TemplateImport, VmBudget, VmLimits, compile_expression, compile_frontmatter, eval_expression};
+}
+pub mod ir {
+  pub use crate::engine::{
+    CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, EscapeContext, IrOp, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN, TemplateCompiler, compute_template_hash, split_frontmatter,
+  };
+}
+pub mod render {
+  pub use crate::engine::{
+    AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext, TemplateStream, render_stream, render_to_ssr_html, render_to_string, render_to_string_async, render_via_ssr_document_stream_async,
+  };
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  pub use crate::runtime::{mount_template_route, mount_template_stream_route};
+}
 
 use std::{collections::HashMap, fmt};
 
@@ -14,15 +28,9 @@ use cordis_integrity::IntegrityError;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 pub use cordis_core::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
-pub use eval::{BinOp, Expr, Frontmatter, HostFn, HostRegistry, TemplateImport, VmBudget, VmLimits, compile_expression, compile_frontmatter, eval_expression};
-pub use ir::{
-  CompiledTemplate, ComponentLibrary, DEFAULT_SLOT, EscapeContext, IrOp, PropArg, PropSchema, SanitizedAttrKind, TEMPLATE_HASH_DOMAIN, TemplateCompiler, compute_template_hash, split_frontmatter,
-};
-pub use render::{
-  AsyncSlotProducer, DEFAULT_MAX_COMPONENT_DEPTH, RenderContext, TemplateStream, render_stream, render_to_ssr_html, render_to_string, render_to_string_async, render_via_ssr_document_stream_async,
-};
-#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
-pub use render::{mount_template_route, mount_template_stream_route};
+pub use eval::*;
+pub use ir::*;
+pub use render::*;
 pub use runtime::{
   CacheStatus, CacheUpdateOutcome, DEFAULT_MAX_ARTIFACTS, TEMPLATE_SERVICE_NAME, TemplateCache, TemplateConfig, TemplateId, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService,
   template_component, template_component_with_config,

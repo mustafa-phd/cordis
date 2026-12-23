@@ -1,0 +1,121 @@
+use std::collections::HashMap;
+use std::fmt::Debug;
+use std::sync::Arc;
+
+use cordis_template::{
+  CompiledTemplate, ComponentLibrary, RenderContext, TemplateCompiler, TemplateError, TemplateService, TemplateValue, render_stream, render_to_string, render_to_string_async, template_component,
+};
+use futures_util::{Stream, StreamExt};
+
+pub fn compile(src: &str) -> CompiledTemplate {
+  TemplateCompiler::new().compile(src).unwrap()
+}
+
+pub fn render(src: &str, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
+  let tpl = TemplateCompiler::new().compile(src)?;
+  render_to_string(&tpl, props, ctx)
+}
+
+pub fn props<const N: usize>(entries: [(&str, TemplateValue); N]) -> HashMap<String, TemplateValue> {
+  entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
+}
+
+pub fn ctx_with_components<const N: usize>(entries: [(&str, &str); N]) -> RenderContext {
+  let comps: ComponentLibrary = entries.into_iter().map(|(name, src)| (name.to_owned(), Arc::new(compile(src)))).collect();
+  let mut ctx = RenderContext::new();
+  ctx.components = Arc::new(comps);
+  ctx
+}
+
+pub async fn collect_stream<S, E>(stream: S) -> String
+where
+  S: Stream<Item = Result<String, E>> + Unpin,
+  E: Debug,
+{
+  stream.map(Result::unwrap).collect::<Vec<_>>().await.concat()
+}
+
+pub async fn render_all_modes(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> String {
+  let sync_html = render_to_string(tpl, props, ctx).unwrap();
+  let async_html = render_to_string_async(tpl, props, ctx).await.unwrap();
+  let stream_html = collect_stream(render_stream(tpl, props, ctx).unwrap()).await;
+  assert_eq!(sync_html, async_html);
+  assert_eq!(sync_html, stream_html);
+  sync_html
+}
+
+pub async fn start_template_service() -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
+  let app = cordis_core::Context::new();
+  let fiber = app.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+  (app, svc)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub struct TempDirGuard(std::path::PathBuf);
+
+#[cfg(not(target_arch = "wasm32"))]
+impl TempDirGuard {
+  pub fn new(prefix: &str) -> Self {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+    let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let path = std::env::temp_dir().join(format!("{prefix}-{}-{}-{nonce}", std::process::id(), NEXT_DIR.fetch_add(1, Ordering::Relaxed)));
+    std::fs::create_dir_all(&path).unwrap();
+    Self(path)
+  }
+
+  pub fn path(&self) -> &std::path::Path {
+    &self.0
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Drop for TempDirGuard {
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn start_server_with_templates(cfg: Option<cordis_template::TemplateConfig>) -> (cordis_core::Context, cordis_server::Server, cordis_core::Scoped<TemplateService>) {
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::template_component_with_config;
+
+  let ctx = cordis_core::Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let comp = cfg.map_or_else(template_component, template_component_with_config);
+  let fiber = ctx.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  (ctx, server, svc)
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn inject_bytes(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+
+  let resp = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+  let FinalizedBody::Bytes(bytes) = resp.body else {
+    panic!("expected buffered bytes body for `{path}`");
+  };
+  (resp.status, resp.headers, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub async fn inject_stream(server: &cordis_server::Server, path: &str) -> (u16, cordis_server::Headers, String) {
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+
+  let resp = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+  let FinalizedBody::Stream { stream, .. } = resp.body else {
+    panic!("expected streaming body for `{path}`");
+  };
+  let mut s = stream.into_inner().unwrap();
+  let mut body = Vec::new();
+  while let Some(chunk) = s.next().await {
+    body.extend_from_slice(&chunk.expect("stream chunk ok"));
+  }
+  (resp.status, resp.headers, String::from_utf8(body).unwrap())
+}

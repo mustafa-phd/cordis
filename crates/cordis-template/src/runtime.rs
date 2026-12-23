@@ -9,10 +9,17 @@ use cordis_integrity::{Blake3Hash, IntegrityLedger};
 use cordis_ssr::RenderOptions;
 use serde::{Deserialize, Serialize};
 
-use crate::eval::{HostRegistry, VmLimits};
-use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler, compute_template_hash};
-use crate::render::{RenderContext, ScopedComponents, TemplateStream, render_stream, render_to_string};
+use crate::engine::{CompiledTemplate, ComponentLibrary, HostRegistry, PropSchema, RenderContext, TemplateCompiler, TemplateStream, VmLimits, compute_template_hash, render_stream, render_to_string};
 use crate::{TemplateError, TemplateValue};
+
+type ScopedByPath = HashMap<PathBuf, HashMap<String, (PathBuf, Arc<CompiledTemplate>)>>;
+
+struct ResolvedComponents {
+  components: ComponentLibrary,
+  root: Option<PathBuf>,
+  by_path: ScopedByPath,
+  hash_to_path: HashMap<Blake3Hash, PathBuf>,
+}
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 pub const DEFAULT_MAX_ARTIFACTS: usize = 1024;
@@ -291,7 +298,7 @@ impl TemplateCache {
     self.ledger.append("template.reload", outcome.hash);
     Ok((outcome, affected))
   }
-  pub(crate) fn resolve_components_for(&self, root_path: &Path) -> (ComponentLibrary, ScopedComponents) {
+  fn resolve_components_for(&self, root_path: &Path) -> ResolvedComponents {
     let root = normalize_path(root_path);
     let (mut by_path, mut hash_to_path, mut direct) = (HashMap::new(), HashMap::new(), ComponentLibrary::new());
     let (mut visited, mut queue) = (HashSet::new(), VecDeque::new());
@@ -320,9 +327,9 @@ impl TemplateCache {
         by_path.insert(cur_path, local);
       }
     }
-    (direct, ScopedComponents { root: Some(root), by_path, hash_to_path })
+    ResolvedComponents { components: direct, root: Some(root), by_path, hash_to_path }
   }
-  pub(crate) fn resolve_all_components(&self) -> (ComponentLibrary, ScopedComponents) {
+  fn resolve_all_components(&self) -> ResolvedComponents {
     let (mut by_path, mut hash_to_path, mut flat) = (HashMap::new(), HashMap::new(), ComponentLibrary::new());
     for entry in self.entries.values() {
       let Some(h) = entry.hash else { continue };
@@ -341,7 +348,7 @@ impl TemplateCache {
         by_path.insert(entry.path.clone(), local);
       }
     }
-    (flat, ScopedComponents { root: None, by_path, hash_to_path })
+    ResolvedComponents { components: flat, root: None, by_path, hash_to_path }
   }
 }
 
@@ -428,33 +435,32 @@ impl TemplateService {
   pub fn register_host_fn<F: Fn(&[TemplateValue]) -> Result<TemplateValue, String> + Send + Sync + 'static>(&self, name: impl Into<String>, f: F) {
     Arc::make_mut(&mut *lock::write(&self.hosts)).insert(name.into(), Arc::new(f));
   }
-  fn build_render_context(&self, components: ComponentLibrary, scoped: ScopedComponents) -> RenderContext {
-    RenderContext {
-      components: Arc::new(components),
-      hosts: Arc::clone(&lock::read(&self.hosts)),
-      limits: self.limits,
-      options: self.render_options.for_request(),
-      scoped_components: Some(Arc::new(scoped)),
-      ..RenderContext::new()
-    }
+  fn build_render_context(&self, resolved: ResolvedComponents) -> RenderContext {
+    let mut rc = RenderContext::new();
+    rc.components = Arc::new(resolved.components);
+    rc.hosts = Arc::clone(&lock::read(&self.hosts));
+    rc.limits = self.limits;
+    rc.options = self.render_options.for_request();
+    rc.set_scoped_components(resolved.root, resolved.by_path, resolved.hash_to_path);
+    rc
   }
   pub fn render_context(&self) -> RenderContext {
-    let (components, scoped) = lock::read(&self.cache).resolve_all_components();
-    self.build_render_context(components, scoped)
+    let resolved = lock::read(&self.cache).resolve_all_components();
+    self.build_render_context(resolved)
   }
   pub fn render_context_for(&self, path: impl AsRef<Path>) -> RenderContext {
-    let (components, scoped) = lock::read(&self.cache).resolve_components_for(path.as_ref());
-    self.build_render_context(components, scoped)
+    let resolved = lock::read(&self.cache).resolve_components_for(path.as_ref());
+    self.build_render_context(resolved)
   }
-  pub(crate) fn resolve_for_render(&self, path: impl AsRef<Path>) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
+  fn resolve_for_render(&self, path: impl AsRef<Path>) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
     let path = path.as_ref();
-    let (tpl, components, scoped) = {
+    let (tpl, resolved) = {
       let cache = lock::read(&self.cache);
       let tpl = cache.get_by_path(path).ok_or_else(|| TemplateError::Cache(format!("template `{}` not found in cache", path.display())))?;
-      let (components, scoped) = cache.resolve_components_for(path);
-      (tpl, components, scoped)
+      let resolved = cache.resolve_components_for(path);
+      (tpl, resolved)
     };
-    Ok((tpl, self.build_render_context(components, scoped)))
+    Ok((tpl, self.build_render_context(resolved)))
   }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     let (tpl, rc) = self.resolve_for_render(path.as_ref())?;
@@ -614,3 +620,53 @@ mod watcher_impl {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub use watcher_impl::{DEFAULT_TEMPLATE_DEBOUNCE_MS, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+mod server_impl {
+  use std::collections::HashMap;
+  use std::sync::Arc;
+
+  use cordis_core::Context as CordisContext;
+  use cordis_server::{HttpError, HttpMiddleware, HttpRoute, Request, RouteOptions, RoutePath, Server, ServerError};
+
+  use super::TemplateService;
+  use crate::engine::render_to_ssr_html;
+  use crate::{TemplateError, TemplateValue};
+
+  fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
+    ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
+  ) -> Result<Arc<HttpRoute>, TemplateError> {
+    let server = ctx.get_service::<Server>().ok_or_else(|| TemplateError::Render("cordis-server `Server` service is not registered".into()))?;
+    let templates = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered".into()))?;
+    let (tid, pfn) = (Arc::<str>::from(template_id.into()), Arc::new(props_fn));
+    let h: HttpMiddleware = Arc::new(move |req, res, _| {
+      let (t, id, f) = (templates.clone(), Arc::clone(&tid), Arc::clone(&pfn));
+      Box::pin(async move {
+        let map_e = |e: TemplateError| match e {
+          TemplateError::Cache(m) => HttpError::new(404, Some(m)).into(),
+          o => ServerError::internal(o.to_string()),
+        };
+        if stream {
+          let (tpl, rc) = t.resolve_for_render(id.as_ref()).map_err(map_e)?;
+          res.set_html_stream_with_options(render_to_ssr_html(&tpl, &f(&req), &rc).map_err(map_e)?, rc.options);
+        } else {
+          res.set_html(&t.render(id.as_ref(), &f(&req)).map_err(map_e)?.html);
+        }
+        Ok(None)
+      })
+    });
+    server.get(ctx, path, h, RouteOptions::new()).map_err(|e| TemplateError::Render(e.to_string()))
+  }
+  pub fn mount_template_route<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
+    ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F,
+  ) -> Result<Arc<HttpRoute>, TemplateError> {
+    mount(ctx, path, template_id, props_fn, false)
+  }
+  pub fn mount_template_stream_route<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
+    ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F,
+  ) -> Result<Arc<HttpRoute>, TemplateError> {
+    mount(ctx, path, template_id, props_fn, true)
+  }
+}
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub use server_impl::{mount_template_route, mount_template_stream_route};
