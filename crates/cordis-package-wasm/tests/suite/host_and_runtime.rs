@@ -2773,3 +2773,214 @@ async fn secondary_apply_flag_is_false_on_primary_and_true_only_during_secondary
 
   fiber.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not_poison_retry() {
+  use crate::common::build_prewarm_and_fault_probe_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  let ctx = Context::new();
+  let primary_finished = Arc::new(AtomicBool::new(false));
+  let secondary_saw_unfinished_primary = Arc::new(AtomicBool::new(false));
+  let observed_order = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let fail_first_primary = Arc::new(AtomicBool::new(true));
+  let primary_attempts = Arc::new(AtomicUsize::new(0));
+
+  let pf = Arc::clone(&primary_finished);
+  let su = Arc::clone(&secondary_saw_unfinished_primary);
+  let oo = Arc::clone(&observed_order);
+  let ffp = Arc::clone(&fail_first_primary);
+  let pa = Arc::clone(&primary_attempts);
+  ctx
+    .provide_named(
+      "order-probe",
+      Arc::new(WasmRpcService::new_with_context("order-probe", move |caller, _m, _p| {
+        let is_sec = caller.is_secondary_apply();
+        let pf = Arc::clone(&pf);
+        let su = Arc::clone(&su);
+        let oo = Arc::clone(&oo);
+        let ffp = Arc::clone(&ffp);
+        let pa = Arc::clone(&pa);
+        Box::pin(async move {
+          oo.lock().unwrap().push(is_sec);
+          if !is_sec {
+            pa.fetch_add(1, Ordering::SeqCst);
+            if ffp.swap(false, Ordering::SeqCst) {
+              return Err("simulated primary apply failure".to_owned());
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            pf.store(true, Ordering::Release);
+          } else if !pf.load(Ordering::Acquire) {
+            su.store(true, Ordering::Release);
+          }
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+  ctx.provide_named("order-work", Arc::new(WasmRpcService::new_sync("order-work", |_m, p| Ok(p)))).unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 4, min_idle_instances: 4, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = build_prewarm_and_fault_probe_plugin_wasm("order-probe", "order-work");
+  let compiled = loader.compile_bytes_async("order-probe-plugin", wasm).await.unwrap();
+
+  // First attempt: primary fails, must NOT spawn any secondary instances.
+  let comp1 = loader.into_component(compiled.clone(), Inject::from_names(["order-probe", "order-work"]));
+  let fiber1 = ctx.components().use_component_with(comp1, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_ne!(fiber1.settle().await, FiberSnapshot::Active);
+  assert_eq!(*observed_order.lock().unwrap(), vec![false], "failed primary must not spawn secondary instances");
+  assert_eq!(primary_attempts.load(Ordering::SeqCst), 1);
+
+  // Second attempt: primary runs first as false, completes before any secondary (true) starts.
+  observed_order.lock().unwrap().clear();
+  let observer = WasmPluginObserver::new();
+  let comp2 = loader.into_component_with_observer(compiled, Inject::from_names(["order-probe", "order-work"]), Some(observer.clone()));
+  let fiber2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
+
+  let flags = observed_order.lock().unwrap().clone();
+  assert_eq!(flags, vec![false, true, true, true], "primary must finish before secondary prewarm instances");
+  assert!(!secondary_saw_unfinished_primary.load(Ordering::Acquire), "secondary observed primary before completion");
+  assert_eq!(primary_attempts.load(Ordering::SeqCst), 2);
+
+  fiber2.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn service_providing_plugin_prewarm_4_succeeds_without_duplicate_service_errors() {
+  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+
+  let svc_name = "prewarm-shared-svc";
+  let svc_hex = escape_wat_bytes(svc_name.as_bytes());
+  let svc_len = svc_name.len();
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "provide" (func (param "service" string) (result (result (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "provide" (func $host_provide))
+  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
+    (data (i32.const 1024) "{svc_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (local.get 4))
+      (i32.store (i32.const 264) (local.get 5))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
+  ))
+  {GUEST_LIFTS_AND_EXPORT_WAT}
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("valid provide plugin WAT");
+
+  let ctx = Context::new();
+  let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 4, min_idle_instances: 4, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides([svc_name]);
+  let compiled = loader.compile_bytes_async("prewarm-provider", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+
+  let handle = observer.latest_handle().expect("handle");
+  assert_eq!(handle.pool_metrics().idle_instances, 4);
+  let svc = ctx.get_named::<WasmRpcService>(svc_name).expect("service must be registered");
+  assert_eq!(svc.call("echo", b"hello".to_vec()).await.unwrap(), b"hello");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn startup_replenishment_warms_pool_to_min_idle_instances_without_faults() {
+  use crate::common::build_prewarm_and_fault_probe_plugin_wasm;
+  use cordis_core::{FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
+  use std::sync::Mutex;
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  let ctx = Context::new();
+  let apply_flags = Arc::new(Mutex::new(Vec::<bool>::new()));
+  let apply_notify = Arc::new(Notify::new());
+
+  let af = Arc::clone(&apply_flags);
+  let an = Arc::clone(&apply_notify);
+  ctx
+    .provide_named(
+      "startup-warm-probe",
+      Arc::new(WasmRpcService::new_sync_with_context("startup-warm-probe", move |caller, _m, _p| {
+        af.lock().unwrap().push(caller.is_secondary_apply());
+        an.notify_waiters();
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  ctx.provide_named("startup-warm-work", Arc::new(WasmRpcService::new_sync("startup-warm-work", |_m, p| Ok(p)))).unwrap();
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 1, min_idle_instances: 3, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let wasm = build_prewarm_and_fault_probe_plugin_wasm("startup-warm-probe", "startup-warm-work");
+  let compiled = loader.compile_bytes_async("startup-warm-plugin", wasm).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["startup-warm-probe", "startup-warm-work"]), Some(observer.clone()));
+
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("handle");
+
+  tokio::time::timeout(Duration::from_secs(2), async {
+    loop {
+      let notified = apply_notify.notified();
+      if handle.pool_metrics().idle_instances >= 3 && apply_flags.lock().unwrap().len() >= 3 {
+        break;
+      }
+      if apply_flags.lock().unwrap().len() < 3 {
+        notified.await;
+      } else {
+        tokio::task::yield_now().await;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for startup replenishment to reach min_idle_instances");
+
+  assert_eq!(handle.pool_metrics().idle_instances, 3);
+  let flags = apply_flags.lock().unwrap().clone();
+  assert_eq!(flags, vec![false, true, true]);
+
+  fiber.dispose().await.unwrap();
+}

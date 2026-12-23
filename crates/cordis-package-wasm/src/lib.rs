@@ -161,6 +161,9 @@ pub mod abi {
       Ok(Self { payload: encode_postcard(v)? })
     }
     pub fn from_entries(entries: &[WasmConfigEntry]) -> Result<Self, WasmHostError> {
+      if entries.is_empty() {
+        return Ok(Self::empty());
+      }
       Self::from_value(entries)
     }
     pub fn as_bytes(&self) -> &[u8] {
