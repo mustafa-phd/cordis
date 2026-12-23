@@ -285,3 +285,28 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
   }
   assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
 }
+
+#[test]
+fn escape_template_tracks_nesting_boundaries_comments_and_raw_text_elements() {
+  // Balanced nested <template>, deeply nested <template>, custom <template-box>, and
+  // </template> inside comments, <script>, <style>, <textarea>, <title>, and quoted attrs
+  // must stay unescaped and zero-allocation (Cow::Borrowed).
+  for preserved in [
+    "<template id=\"card\"><div>hi</div></template>", "<template><a><template><b><template>c</template></b></template></a></template>", "<template-box>ok</template-box>",
+    "<TEMPLATE-ITEM data-x=\"1\">ok</TEMPLATE-ITEM>", "<!-- </template> --><p>after</p>", "<script>const s = \"</template>\";</script>", "<style>/* </template> */ .a { color: red; }</style>",
+    "<textarea></template></textarea>", "<title></template></title>", "<div data-x=\"</template>\" title='</template>'>ok</div>",
+    "<template><!-- </template> --><script>var x='</template>';</script><style>/*</template>*/</style>ok</template>",
+  ] {
+    let res = escape_template(preserved);
+    assert!(matches!(res, Cow::Borrowed(_)), "must not allocate for {preserved:?}");
+    assert_eq!(res.as_ref(), preserved);
+    let mut buf = String::new();
+    write_escaped_template(preserved, &mut buf);
+    assert_eq!(buf, preserved);
+  }
+
+  // Unmatched closing </template> at depth 0 is escaped, while balanced inner pair stays intact.
+  assert_eq!(escape_template("<template>ok</template></template>").as_ref(), "<template>ok</template>&lt;/template>");
+  assert_eq!(escape_template("<template-box>ok</template-box></template>").as_ref(), "<template-box>ok</template-box>&lt;/template>");
+  assert_eq!(escape_template("<!--></template>").as_ref(), "<!-->&lt;/template>");
+}

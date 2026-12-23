@@ -393,7 +393,7 @@ impl TemplateService {
       components: Arc::clone(&lock::read(&self.cache).components),
       hosts: Arc::clone(&lock::read(&self.hosts)),
       limits: self.limits,
-      options: self.render_options.clone(),
+      options: self.render_options.for_request(),
       ..RenderContext::new()
     }
   }
