@@ -95,12 +95,12 @@ impl RadixNode {
       c.match_into(rest, cap, out);
     }
     if let Some(ref c) = self.param {
-      cap.push(decode_percent_lenient(h));
+      cap.push(decode_percent_lenient(h).into_owned());
       c.match_into(rest, cap, out);
       cap.pop();
     }
     if !self.wc.is_empty() {
-      let v = decode_percent_lenient(&segs.join("/"));
+      let v = decode_percent_lenient(&segs.join("/")).into_owned();
       for &id in &self.wc {
         out.push((id, cap.clone(), Some(v.clone())));
       }

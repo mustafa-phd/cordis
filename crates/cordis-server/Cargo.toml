@@ -1,6 +1,6 @@
 [package]
 name = "cordis-server"
-description = "Native Rust HTTP server for Cordis built on ntex with dynamic fiber-scoped routing, postcard protocol envelopes, and built-in middleware (forwarded, static files, CORS, echo, ACL)"
+description = "Native Rust HTTP server for Cordis built on ntex with dynamic fiber-scoped routing, postcard protocol envelopes, and built-in middleware (forwarded, static files, CORS, ACL)"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +8,10 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["forwarded", "static-files", "cors", "echo", "acl", "rate-limit"]
+default = ["forwarded", "static-files", "cors", "acl", "rate-limit"]
 forwarded = []
 static-files = ["dep:cordis-fs"]
 cors = []
-echo = []
 acl = []
 rate-limit = ["forwarded"]
 ssr = ["dep:cordis-ssr"]
@@ -25,6 +24,7 @@ cordis-ssr = { path = "../cordis-ssr", optional = true }
 futures-util = { workspace = true }
 httpdate = { workspace = true }
 memchr = { workspace = true }
+percent-encoding = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }

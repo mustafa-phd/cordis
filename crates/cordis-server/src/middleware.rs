@@ -675,10 +675,6 @@ pub mod static_files {
     (a < total && b >= a).then_some(Some((a, b))).ok_or("range")
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub type StaticError = ServerError;
-  #[cfg(not(target_arch = "wasm32"))]
-  pub type StaticHandle = Arc<HttpRoute>;
-  #[cfg(not(target_arch = "wasm32"))]
   struct CachedRoot {
     root: Url,
     confined_fs: Fs,
@@ -693,7 +689,7 @@ pub mod static_files {
     excludes: GlobMatcher,
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<StaticHandle, StaticError> {
+  pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
     let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
     let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
     let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
