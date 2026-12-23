@@ -873,10 +873,12 @@ pub fn render_pretty(msg: &Message) -> String {
   line
 }
 
+#[cfg(feature = "json")]
 fn is_reserved_json_key(key: &str) -> bool {
   matches!(key, "sn" | "ts" | "type" | "level" | "name" | "msg")
 }
 
+#[cfg(feature = "json")]
 pub fn render_json(msg: &Message) -> String {
   struct JsonLogValue<'a>(&'a LogValue);
   impl Serialize for JsonLogValue<'_> {
@@ -949,11 +951,19 @@ fn encode_record(format: OutputFormat, redact: Option<&RedactConfig>, msg: &Mess
     None => msg,
   };
   match format {
-    OutputFormat::Pretty | OutputFormat::Json => {
-      let mut s = if format == OutputFormat::Pretty { render_pretty(msg) } else { render_json(msg) };
+    OutputFormat::Pretty => {
+      let mut s = render_pretty(msg);
       s.push('\n');
       Ok(s.into_bytes())
     }
+    #[cfg(feature = "json")]
+    OutputFormat::Json => {
+      let mut s = render_json(msg);
+      s.push('\n');
+      Ok(s.into_bytes())
+    }
+    #[cfg(not(feature = "json"))]
+    OutputFormat::Json => Err("json output format requires the `json` feature".to_owned()),
     OutputFormat::Postcard => {
       let body = msg.to_postcard().map_err(|e| e.to_string())?;
       let len = u32::try_from(body.len()).map_err(|_| "postcard frame > u32".to_owned())?;
