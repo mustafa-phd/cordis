@@ -1589,6 +1589,38 @@ fn esc_byte(s: &str, p: usize, o: &mut String) -> usize {
   });
   1
 }
+fn find_attr_escape(s: &str, i: usize) -> Option<usize> {
+  const LO: u64 = 0x0101_0101_0101_0101;
+  const HI: u64 = 0x8080_8080_8080_8080;
+  const AMP: u64 = LO * b'&' as u64;
+  const LT: u64 = LO * b'<' as u64;
+  const GT: u64 = LO * b'>' as u64;
+  const QUOT: u64 = LO * b'"' as u64;
+  const APOS: u64 = LO * b'\'' as u64;
+
+  #[inline(always)]
+  const fn has_zero(x: u64) -> u64 {
+    x.wrapping_sub(LO) & !x & HI
+  }
+
+  let (chunks, tail) = s.as_bytes()[i..].as_chunks::<8>();
+  let mut offset = 0;
+  for chunk in chunks {
+    let w = u64::from_le_bytes(*chunk);
+    let m = has_zero(w ^ AMP) | has_zero(w ^ LT) | has_zero(w ^ GT) | has_zero(w ^ QUOT) | has_zero(w ^ APOS);
+    if m != 0 {
+      return Some(i + offset + (m.trailing_zeros() as usize >> 3));
+    }
+    offset += 8;
+  }
+  for (j, &b) in tail.iter().enumerate() {
+    if matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') {
+      return Some(i + offset + j);
+    }
+  }
+  None
+}
+
 macro_rules! def_esc {
     ($($cow:ident, $write:ident, $find:expr, $emit:expr);* $(;)?) => {$(
         pub fn $write(s: &str, o: &mut String) { if let Some(f) = ($find)(s, 0) { write_rep(s, f, o, $find, $emit); } else { o.push_str(s); } }
@@ -1597,7 +1629,7 @@ macro_rules! def_esc {
 }
 def_esc!(
     escape_text, write_escaped_text, |s: &str, i: usize| memchr3(b'&', b'<', b'>', &s.as_bytes()[i..]).map(|r| i + r), esc_byte;
-    escape_attr, write_escaped_attr, |s: &str, i: usize| { let sl = &s.as_bytes()[i..]; let a = memchr3(b'&', b'<', b'>', sl); memchr2(b'"', b'\'', &sl[..a.unwrap_or(sl.len())]).or(a).map(|r| i + r) }, esc_byte;
+    escape_attr, write_escaped_attr, find_attr_escape, esc_byte;
     escape_style, write_escaped_style, |s: &str, mut i: usize| { let b = s.as_bytes(); while let Some(r) = memchr(b'<', &b[i..]) { if b.get(i + r + 1) == Some(&b'/') { return Some(i + r); } i += r + 1; } None }, |_, _, o| { o.push_str("<\\/"); 2 };
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );

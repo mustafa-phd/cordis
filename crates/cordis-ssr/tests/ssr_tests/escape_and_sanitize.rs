@@ -813,3 +813,93 @@ fn decode_entities_handles_named_numeric_utf8_and_zero_alloc() {
   assert_eq!(decode_entities("&unknown;&&colon&#;").as_ref(), "&unknown;&&colon&#;");
   assert_eq!(decode_entities("&ééé;&日本語;&🚀colon;&colon;").as_ref(), "&ééé;&日本語;&🚀colon;:");
 }
+
+#[test]
+fn escape_attr_single_pass_word_offsets_utf8_and_large_json() {
+  const TARGETS: [(char, &str); 5] = [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;"), ('"', "&quot;"), ('\'', "&#39;")];
+
+  // Clean values across 0..=24 bytes (empty, sub-word, exact word multiples, unaligned tails) must stay Cow::Borrowed
+  for len in 0..=24 {
+    let clean = "a".repeat(len);
+    assert_borrowed_eq(escape_attr(&clean), &clean, "clean ascii word len");
+    let mut out = String::new();
+    write_escaped_attr(&clean, &mut out);
+    assert_eq!(out, clean);
+  }
+
+  // Every escapable byte at every 8-byte word offset (0..=16) and every tail length (1..=8)
+  for total in 1..=24 {
+    for pos in 0..total {
+      for &(ch, expected) in &TARGETS {
+        let mut input = "x".repeat(total);
+        input.replace_range(pos..pos + 1, &ch.to_string());
+        let want = format!("{}{}{}", "x".repeat(pos), expected, "x".repeat(total - pos - 1));
+        let escaped = escape_attr(&input);
+        assert!(matches!(escaped, Cow::Owned(_)), "expected Owned for len={total} pos={pos} ch={ch:?}");
+        assert_eq!(escaped.as_ref(), want, "escape_attr mismatch for len={total} pos={pos} ch={ch:?}");
+        let mut buf = String::new();
+        write_escaped_attr(&input, &mut buf);
+        assert_eq!(buf, want, "write_escaped_attr mismatch for len={total} pos={pos} ch={ch:?}");
+      }
+    }
+  }
+
+  // Adjacent escapable bytes & SWAR borrow-propagation edge cases (adjacent byte values differing by 1: &/', </=, =/>)
+  for (input, expected) in [
+    ("&'<=<>\"'", "&amp;&#39;&lt;=&lt;&gt;&quot;&#39;"),
+    ("aaaaaa&'bbbbbbbb", "aaaaaa&amp;&#39;bbbbbbbb"),
+    ("aaaaaaa<=bbbbbbb", "aaaaaaa&lt;=bbbbbbb"),
+    ("0123456\"'0123456", "0123456&quot;&#39;0123456"),
+    ("\"&'<>\"&'<>", "&quot;&amp;&#39;&lt;&gt;&quot;&amp;&#39;&lt;&gt;"),
+  ] {
+    assert_eq!(escape_attr(input).as_ref(), expected);
+    let mut buf = String::new();
+    write_escaped_attr(input, &mut buf);
+    assert_eq!(buf, expected);
+  }
+
+  // Multi-byte UTF-8 sequences (2-, 3-, and 4-byte) spanning 8-byte word boundaries
+  for clean_utf8 in ["éééééééé", "日本語日本語日本語", "🚀🎉🔥✨🚀🎉🔥✨", "aé日本🚀b"] {
+    assert_borrowed_eq(escape_attr(clean_utf8), clean_utf8, "clean utf8");
+  }
+  for pad in 0..=9 {
+    let prefix = "a".repeat(pad);
+    let input = format!("{prefix}é日本🚀\"'&<>🚀日本é{prefix}");
+    let want = format!("{prefix}é日本🚀&quot;&#39;&amp;&lt;&gt;🚀日本é{prefix}");
+    assert_eq!(escape_attr(&input).as_ref(), want);
+    let mut buf = String::new();
+    write_escaped_attr(&input, &mut buf);
+    assert_eq!(buf, want);
+  }
+
+  // Large (~64 KiB) quote-heavy JSON attribute without &, <, or > (regression for O(N^2) rescanning)
+  let entry = r#"{"id":12345,"name":"cordis-island-prop","active":true,"tags":["ssr","wasm","perf"]},"#;
+  let count = (64 * 1024) / entry.len() + 1;
+  let mut json = String::with_capacity(count * entry.len() + 2);
+  json.push('[');
+  for _ in 0..count {
+    json.push_str(entry);
+  }
+  json.pop();
+  json.push(']');
+  assert!(json.len() >= 64 * 1024);
+
+  let expected_entry = entry.replace('"', "&quot;");
+  let mut expected_json = String::with_capacity(json.len() + count * 10 * 5);
+  expected_json.push('[');
+  for i in 0..count {
+    if i + 1 == count {
+      expected_json.push_str(&expected_entry[..expected_entry.len() - 1]);
+    } else {
+      expected_json.push_str(&expected_entry);
+    }
+  }
+  expected_json.push(']');
+
+  let escaped = escape_attr(&json);
+  assert!(matches!(escaped, Cow::Owned(_)));
+  assert_eq!(escaped.as_ref(), expected_json);
+  let mut written = String::with_capacity(expected_json.len());
+  write_escaped_attr(&json, &mut written);
+  assert_eq!(written, expected_json);
+}
