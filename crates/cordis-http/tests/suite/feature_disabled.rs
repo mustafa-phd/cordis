@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 #[cfg(not(feature = "tls"))]
 mod tls_disabled {
   use std::sync::Arc;
@@ -31,6 +28,7 @@ mod tls_disabled {
 
   #[tokio::test]
   async fn https_request_and_custom_tls_return_config_error() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
     let err = transport.fetch(Url::parse("https://example.com/").unwrap(), FetchInit::default()).await.expect_err("HTTPS must fail when tls feature is disabled");
     assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
@@ -53,6 +51,7 @@ mod tls_disabled {
 
   #[tokio::test]
   async fn plain_http_still_succeeds_without_tls_feature() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -98,6 +97,7 @@ mod compression_disabled {
 
   #[tokio::test]
   async fn compressed_response_returns_decode_error_when_compression_disabled() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     for encoding in ["gzip", "deflate", "br"] {
       let (addr, server) = spawn_raw_server(Some(encoding), b"fake-compressed-bytes").await;
       let ctx = Context::new();
@@ -111,6 +111,7 @@ mod compression_disabled {
 
   #[tokio::test]
   async fn identity_and_uncompressed_and_opt_out_pass_through_without_compression_feature() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let (addr, server) = spawn_raw_server(Some("identity"), b"plain-identity").await;
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();

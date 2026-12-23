@@ -1,5 +1,3 @@
-#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -212,6 +210,7 @@ fn make_http_with_tls(ctx: &Context, tls: HttpTlsConfig) -> Http {
 
 #[tokio::test]
 async fn mtls_https_succeeds_with_pem_bundle_and_der_identities() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (port, authed_count, server_task) = spawn_mtls_server(false).await;
 
   let mut combined_pem = Vec::new();
@@ -246,6 +245,7 @@ async fn mtls_https_succeeds_with_pem_bundle_and_der_identities() {
 
 #[tokio::test]
 async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (port, authed_count, server_task) = spawn_mtls_server(false).await;
 
   // 1. No client identity
@@ -281,6 +281,7 @@ async fn mtls_server_rejects_missing_and_untrusted_client_identities() {
 
 #[tokio::test]
 async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (port, authed_count, server_task) = spawn_mtls_server(true).await;
 
   let strict_mtls = HttpTlsConfig::new()
@@ -322,6 +323,7 @@ async fn mtls_preserves_strict_pq_x25519mlkem768_key_exchange() {
 
 #[test]
 fn mtls_validation_and_builder_reject_invalid_and_mismatched_credentials() {
+  let _tls_guard = crate::common::tls_cache_read_guard_blocking();
   let invalid_cases: Vec<(&str, ClientIdentity)> = vec![
     ("empty-pem-cert", ClientIdentity::from_pem(Vec::<u8>::new(), TEST_CLIENT_KEY_PEM.as_bytes())),
     ("empty-pem-key", ClientIdentity::from_pem(TEST_CLIENT_CERT_PEM.as_bytes(), Vec::<u8>::new())),

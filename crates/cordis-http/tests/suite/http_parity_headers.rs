@@ -2,10 +2,11 @@ use cordis_core::Context;
 use cordis_http::{Http, HttpConfig, HttpErrorCode, RequestConfig};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-use crate::harness::spawn_http_server;
+use crate::common::spawn_http_server;
 
 #[tokio::test]
 async fn multi_value_headers_patch_merge_postcard_and_transport() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::{HeaderPatch, HttpHeaders, from_postcard_bytes, merge_headers, to_postcard_bytes};
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -78,6 +79,7 @@ async fn multi_value_headers_patch_merge_postcard_and_transport() {
 
 #[tokio::test]
 async fn direct_fetch_rejects_invalid_headers_with_config_error() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let ctx = Context::new();
   let http = Http::register(&ctx, HttpConfig::default()).unwrap();
 
@@ -94,6 +96,7 @@ async fn direct_fetch_rejects_invalid_headers_with_config_error() {
 
 #[tokio::test]
 async fn direct_fetch_honors_keep_alive_false_with_connection_close() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
 
@@ -131,6 +134,7 @@ async fn direct_fetch_honors_keep_alive_false_with_connection_close() {
 
 #[tokio::test]
 async fn head_validates_status_by_default_and_respects_custom_validator() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|method, path, _, _| async move {
     assert_eq!(method, "HEAD");
     match path.as_str() {
@@ -191,6 +195,7 @@ fn extract_host_header(raw_head: &str) -> Option<String> {
 
 #[tokio::test]
 async fn cross_origin_redirect_strips_caller_host_on_direct_path() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let origin_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let origin_port = origin_listener.local_addr().unwrap().port();
   let target_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -231,6 +236,7 @@ async fn cross_origin_redirect_strips_caller_host_on_direct_path() {
 
 #[tokio::test]
 async fn cross_origin_redirect_strips_caller_host_on_cascade_path() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::HttpFetchEvent;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
@@ -292,6 +298,7 @@ async fn cross_origin_redirect_strips_caller_host_on_cascade_path() {
 
 #[tokio::test]
 async fn multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_host() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let hop1_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
   let hop1_port = hop1_listener.local_addr().unwrap().port();
   let hop2_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -344,6 +351,7 @@ async fn multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_hos
 
 #[tokio::test]
 async fn same_origin_redirect_and_manual_mode_preserve_caller_host() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use cordis_http::RedirectMode;
 
   let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

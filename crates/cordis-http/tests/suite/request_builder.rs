@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::net::SocketAddr;
@@ -171,6 +169,7 @@ impl Serialize for FailingSerialize {
 
 #[tokio::test]
 async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, _addr, server) = spawn_test_server(|method, path, headers, body| async move {
     if method == "HEAD" {
       return (200, vec![("X-Head-Ok".into(), "yes".into())], Vec::new());
@@ -257,6 +256,7 @@ async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
 
 #[tokio::test]
 async fn postcard_request_and_response_roundtrip_and_decode_errors() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, _addr, server) = spawn_test_server(|_method, path, headers, body| async move {
     if path == "/rpc" {
       let ct = headers.get("content-type").and_then(|v| v.first()).cloned().unwrap_or_default();
@@ -300,6 +300,7 @@ async fn postcard_request_and_response_roundtrip_and_decode_errors() {
 
 #[tokio::test]
 async fn forms_form_pairs_multipart_and_response_extraction() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, _addr, server) = spawn_test_server(|method, path, headers, body| async move {
     if path == "/err" {
       return (404, vec![("Content-Type".into(), "text/plain".into())], b"not here".to_vec());
@@ -331,6 +332,7 @@ async fn forms_form_pairs_multipart_and_response_extraction() {
 
 #[tokio::test]
 async fn deferred_builder_errors_surface_without_sending_network_request() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let hits = Arc::new(AtomicUsize::new(0));
   let hits_srv = Arc::clone(&hits);
   let (base, _addr, server) = spawn_test_server(move |_, _, _, _| {
@@ -382,6 +384,7 @@ async fn deferred_builder_errors_surface_without_sending_network_request() {
 
 #[tokio::test]
 async fn send_decoded_custom_decoder_head_and_validate_status() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, _addr, server) = spawn_test_server(|method, path, _, _| async move {
     if method == "HEAD" {
       return (200, vec![("X-Head-Val".into(), "42".into())], Vec::new());
@@ -425,6 +428,7 @@ async fn send_decoded_custom_decoder_head_and_validate_status() {
 
 #[tokio::test]
 async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let attempts = Arc::new(AtomicUsize::new(0));
   let attempts_srv = Arc::clone(&attempts);
   let (base, addr, server) = spawn_test_server(move |_method, path, headers, _| {
@@ -523,6 +527,7 @@ async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
 
 #[tokio::test]
 async fn try_clone_replayable_executes_independently_and_rejects_streams() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let hits = Arc::new(AtomicUsize::new(0));
   let hits_srv = Arc::clone(&hits);
   let (base, _addr, server) = spawn_test_server(move |method, path, headers, body| {
@@ -591,6 +596,7 @@ async fn try_clone_replayable_executes_independently_and_rejects_streams() {
 
 #[tokio::test]
 async fn try_clone_preserves_deferred_build_err_for_replayable_builder() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let hits = Arc::new(AtomicUsize::new(0));
   let hits_srv = Arc::clone(&hits);
   let (base, _addr, server) = spawn_test_server(move |_, _, _, _| {
@@ -621,6 +627,7 @@ async fn try_clone_preserves_deferred_build_err_for_replayable_builder() {
 
 #[tokio::test]
 async fn live_http_error_predicates_match_server_failures() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, _addr, server) = spawn_test_server(|_method, path, _, _| async move {
     match path.as_str() {
       "/status" => (404, vec![("Content-Type".into(), "text/plain".into())], b"missing".to_vec()),

@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -194,6 +191,7 @@ fn make_http(ctx: &Context, workers: usize, tls: HttpTlsConfig) -> Http {
 
 #[tokio::test]
 async fn h2_alpn_negotiation_and_request_response_roundtrip() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = TestTlsServer::spawn(vec![b"h2".to_vec(), b"http/1.1".to_vec()], 1);
   let tls = test_client_tls();
 
@@ -233,6 +231,7 @@ async fn h2_alpn_negotiation_and_request_response_roundtrip() {
 
 #[tokio::test]
 async fn h2_multiplexed_concurrent_requests_over_single_worker() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   const CONCURRENCY: usize = 4;
   let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], CONCURRENCY);
   let ctx = Context::new();
@@ -263,6 +262,7 @@ async fn h2_multiplexed_concurrent_requests_over_single_worker() {
 
 #[tokio::test]
 async fn h2_error_handling_cancellation_and_timeout() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = TestTlsServer::spawn(vec![b"h2".to_vec()], 1);
   let ctx = Context::new();
   let http = make_http(&ctx, 1, test_client_tls());
@@ -306,6 +306,7 @@ async fn h2_error_handling_cancellation_and_timeout() {
 
 #[tokio::test]
 async fn h2_client_falls_back_to_http11_when_server_only_offers_http11() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let srv = TestTlsServer::spawn(vec![b"http/1.1".to_vec()], 1);
   let ctx = Context::new();
   // NtexHttpTransport advertises ["h2", "http/1.1"] and must cleanly negotiate HTTP/1.1.

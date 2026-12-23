@@ -273,7 +273,7 @@ impl HttpTlsConfig {
     self.client_identity.as_ref()
   }
   pub fn digest(&self) -> [u8; 32] {
-    *self.digest_cache.get_or_init(|| postcard::to_allocvec(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes()))
+    *self.digest_cache.get_or_init(|| cordis_core::codec::encode_postcard(self).map(|b| *blake3::hash(&b).as_bytes()).unwrap_or_else(|_| *blake3::hash(&[]).as_bytes()))
   }
   tls_fns!(
       set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];

@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -153,6 +150,7 @@ fn proxy_config_from_env_and_scheme_precedence_and_redaction() {
 
 #[tokio::test]
 async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Real origin server
   let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let origin_addr = origin_listener.local_addr().unwrap();
@@ -259,6 +257,7 @@ async fn http_proxy_forwards_absolute_form_with_auth_body_and_no_proxy_bypass() 
 
 #[tokio::test]
 async fn proxy_redirect_reevaluates_no_proxy_strips_auth_and_preserves_ssrf() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Origin B (bypassed by NO_PROXY)
   let origin_b_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let origin_b_addr = origin_b_listener.local_addr().unwrap();
@@ -422,6 +421,7 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
 
   #[tokio::test]
   async fn https_connect_tunnel_over_rustls_and_non_200_error_redaction() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let server_tls = build_tls_server_config();
     let origin_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin_addr = origin_listener.local_addr().unwrap();

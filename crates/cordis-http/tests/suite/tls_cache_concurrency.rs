@@ -1,12 +1,7 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier};
 use std::thread;
 
 use cordis_http::{DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, HttpTlsConfig, cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
-
-static CACHE_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn distinct_tls_config(session_cap: usize) -> HttpTlsConfig {
   HttpTlsConfig::new().with_session_cache_capacity(session_cap)
@@ -14,7 +9,7 @@ fn distinct_tls_config(session_cap: usize) -> HttpTlsConfig {
 
 #[test]
 fn concurrent_cached_tls_config_contention_converges_on_single_arc() {
-  let _guard = CACHE_TEST_LOCK.lock().unwrap();
+  let _guard = crate::common::tls_cache_exclusive_guard();
 
   // 1. Cold-cache stampede: 16 threads race behind a barrier on the same cold HttpTlsConfig.
   // Every thread must succeed and converge on the exact same cached Arc allocation.
@@ -108,7 +103,7 @@ fn concurrent_cached_tls_config_contention_converges_on_single_arc() {
 
 #[test]
 fn cached_tls_config_enforces_lru_eviction_beyond_capacity_cap() {
-  let _guard = CACHE_TEST_LOCK.lock().unwrap();
+  let _guard = crate::common::tls_cache_exclusive_guard();
 
   let cap = DEFAULT_VALIDATED_TLS_CACHE_CAPACITY;
   assert_eq!(cap, 64);

@@ -5,10 +5,11 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_http::{Http, HttpConfig, HttpErrorCode, HttpFetchEvent, RedirectMode, RequestConfig, ResponseType, RetryConfig};
 
-use crate::harness::spawn_http_server;
+use crate::common::spawn_http_server;
 
 #[tokio::test]
 async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let server_hits = Arc::new(AtomicUsize::new(0));
   let hits_clone = Arc::clone(&server_hits);
   let (base, server) = spawn_http_server(move |_, path, _, _| {
@@ -99,6 +100,7 @@ async fn deterministic_config_decode_and_redirect_errors_perform_zero_retries() 
 
 #[tokio::test]
 async fn credential_redaction_in_response_urls() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|_, path, _, _| async move {
     if path == "/empty" {
       return (204, vec![], Vec::new());
@@ -123,6 +125,7 @@ async fn credential_redaction_in_response_urls() {
 
 #[tokio::test]
 async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disabled() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use futures_util::StreamExt;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
@@ -271,6 +274,7 @@ async fn body_timeout_triggers_on_stalled_body_resets_on_chunks_and_can_be_disab
 
 #[tokio::test]
 async fn headers_timeout_and_connect_timeout_enforce_independently() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use tokio::net::TcpListener;
   use tokio::sync::Notify;
@@ -338,6 +342,7 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
 
 #[tokio::test]
 async fn configurable_redirect_mode_and_max_redirects_including_zero() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (base, server) = spawn_http_server(|_, path, _, _| async move {
     match path.as_str() {
       "/hop0" => (302, vec![("Location".into(), "/hop1".into())], vec![]),
@@ -384,6 +389,7 @@ async fn configurable_redirect_mode_and_max_redirects_including_zero() {
 
 #[tokio::test]
 async fn cascade_redirect_clears_pinned_addrs_on_port_change_and_keeps_on_same_host_port() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   use std::net::SocketAddr;
 
   let target_hits = Arc::new(AtomicUsize::new(0));

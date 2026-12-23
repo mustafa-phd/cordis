@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};
 use std::net::{IpAddr, Ipv4Addr};
@@ -184,6 +181,7 @@ async fn spawn_tls_redirect_server(plain_port: u16) -> (u16, CapturedHeaders, to
 
 #[tokio::test]
 async fn https_to_http_same_host_downgrade_strips_authorization_and_cookie() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let (plain_port, plain_captured, plain_srv) = spawn_plain_capture_server().await;
   let (tls_port, tls_captured, tls_srv) = spawn_tls_redirect_server(plain_port).await;
 
@@ -278,6 +276,7 @@ async fn wait_until_ttl_expired(inserted: Instant, ttl: Duration) {
 
 #[tokio::test]
 async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_after_ttl() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let phase = Arc::new(AtomicUsize::new(0));
   let resolve_calls = Arc::new(AtomicUsize::new(0));
   let phase_r = Arc::clone(&phase);
@@ -332,6 +331,7 @@ async fn ssrf_dns_cache_two_phase_dns_rebinding_rejects_private_and_loopback_aft
 
 #[tokio::test]
 async fn end_to_end_http_fetch_rejects_two_phase_dns_rebinding_to_local_listener() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   // Real local TCP listener representing an internal service that must never be reached.
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let local_port = listener.local_addr().unwrap().port();

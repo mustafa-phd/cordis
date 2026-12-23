@@ -1,6 +1,3 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
@@ -31,6 +28,7 @@ async fn read_request_path(sock: &mut tokio::net::TcpStream) -> Option<String> {
 
 #[tokio::test]
 async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_drop() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let hops_seen = Arc::new(AtomicUsize::new(0));
@@ -112,6 +110,7 @@ async fn overall_timeout_enforced_across_redirect_hops_and_cancelled_on_guard_dr
 
 #[tokio::test]
 async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let chunk_read = Arc::new(Notify::new());
@@ -180,6 +179,7 @@ async fn slow_drip_body_exceeding_overall_body_timeout_fails_promptly() {
 
 #[tokio::test]
 async fn dropping_streaming_response_without_body_timeout_closes_upstream_promptly() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let (eof_tx, eof_rx) = oneshot::channel::<Instant>();
@@ -226,6 +226,7 @@ async fn dropping_streaming_response_without_body_timeout_closes_upstream_prompt
 
 #[tokio::test]
 async fn retry_after_clamped_to_max_delay_and_edge_cases() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let attempts = Arc::new(AtomicUsize::new(0));
@@ -295,6 +296,7 @@ async fn retry_after_clamped_to_max_delay_and_edge_cases() {
 
 #[tokio::test]
 async fn overall_timeout_enforced_across_retry_loop_and_backoff_sleep() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let attempts = Arc::new(AtomicUsize::new(0));
@@ -387,6 +389,7 @@ mod compression_tests {
 
   #[tokio::test(flavor = "current_thread")]
   async fn streaming_large_chunk_decompression_single_and_stacked_with_blocking_offload() {
+    let _tls_guard = crate::common::tls_cache_read_guard().await;
     let plain = pseudo_random_payload(48 * 1024);
     let gz = gzip_bytes(&plain);
     let zl = zlib_bytes(&plain);

@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -27,6 +25,7 @@ async fn read_http_request_head(sock: &mut tokio::net::TcpStream) -> Option<Stri
 
 #[tokio::test]
 async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_and_limits() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
   let abort_ready = Arc::new(Notify::new());
@@ -176,6 +175,7 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
 
 #[tokio::test]
 async fn http_request_fast_path_without_and_with_external_fetch_listeners() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
   let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
   let addr = listener.local_addr().unwrap();
 
