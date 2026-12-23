@@ -219,6 +219,13 @@ pub fn now_epoch_ms() -> u64 {
 }
 
 #[inline]
+fn advance_char(s: &str) -> &str {
+  let mut chars = s.chars();
+  chars.next();
+  chars.as_str()
+}
+
+#[inline]
 pub fn wildcard_match(mut pattern: &str, mut text: &str) -> bool {
   let (mut star_p, mut star_t) = (None, "");
   while !text.is_empty() {
@@ -229,32 +236,24 @@ pub fn wildcard_match(mut pattern: &str, mut text: &str) -> bool {
         if pattern.is_empty() {
           return true;
         }
-        star_p = Some(pattern);
-        star_t = text;
+        (star_p, star_t) = (Some(pattern), text);
         continue;
       }
       Some('?') => {
-        pattern = p_chars.as_str();
-        let mut t_chars = text.chars();
-        t_chars.next();
-        text = t_chars.as_str();
+        (pattern, text) = (p_chars.as_str(), advance_char(text));
         continue;
       }
       Some(pc) => {
         if let Some(rest) = text.strip_prefix(pc) {
-          pattern = p_chars.as_str();
-          text = rest;
+          (pattern, text) = (p_chars.as_str(), rest);
           continue;
         }
       }
       None => {}
     }
     let Some(sp) = star_p else { return false };
-    let mut st_chars = star_t.chars();
-    st_chars.next();
-    star_t = st_chars.as_str();
-    text = star_t;
-    pattern = sp;
+    star_t = advance_char(star_t);
+    (text, pattern) = (star_t, sp);
   }
   pattern.bytes().all(|b| b == b'*')
 }
@@ -355,7 +354,7 @@ pub mod error {
       let missing = missing.filter(|d| !d.is_empty());
       let base =
         component.as_deref().filter(|n| !n.is_empty()).map_or_else(|| format!("fiber {phase} timed out after {timeout_ms}ms"), |n| format!("fiber <{n}> {phase} timed out after {timeout_ms}ms"));
-      let message = missing.as_deref().map_or(base.clone(), |d| format!("{base}: missing {}", d.join(", ")));
+      let message = if let Some(d) = missing.as_deref() { format!("{base}: missing {}", d.join(", ")) } else { base };
       Self { missing, component, timeout: Some(Box::new((phase.to_owned(), Some(timeout_ms)))), ..Self::base(FiberErrorCode::Timeout, message) }
     }
     pub fn circular_dependency(component: Option<String>, cycle: Vec<String>) -> Self {
