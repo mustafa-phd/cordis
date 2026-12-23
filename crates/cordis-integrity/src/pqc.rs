@@ -5,7 +5,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::Arc;
 
-use crate::codec::{decode_postcard, encode_postcard};
+use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard, decode_postcard_with_limits, encode_postcard};
 use fips203::ml_kem_768;
 use fips203::traits::{Decaps, Encaps, KeyGen as KemKeyGen, SerDes as KemSerDes};
 use fips204::ml_dsa_65;
@@ -427,6 +427,31 @@ impl TrustStore {
     self.get(id).ok_or(IntegrityError::UntrustedKey(*id))
   }
 
+  /// Verifies that at least `threshold` distinct, non-revoked, trusted keys in this store
+  /// produced valid ML-DSA-65 signatures over `digest` with context `ctx`.
+  pub fn verify_quorum(&self, digest: &Blake3Hash, ctx: &[u8], signatures: &[SignatureEntry], threshold: u16) -> Result<usize, IntegrityError> {
+    if threshold == 0 {
+      return Err(IntegrityError::InvalidThreshold { threshold });
+    }
+    check_pqc_ctx(ctx)?;
+    let required = usize::from(threshold);
+    let mut verified = HashSet::with_capacity(signatures.len().min(required));
+    for entry in signatures {
+      if verified.contains(&entry.key_id) {
+        continue;
+      }
+      if let Some(pk) = self.get(&entry.key_id)
+        && pk.verify(digest.as_bytes(), &entry.signature, ctx)
+      {
+        verified.insert(entry.key_id);
+        if verified.len() >= required {
+          return Ok(verified.len());
+        }
+      }
+    }
+    Err(IntegrityError::QuorumNotMet { required: threshold, verified: verified.len() })
+  }
+
   pub fn contains(&self, id: &Blake3Hash) -> bool {
     !self.revoked.contains(id) && self.keys.contains_key(id)
   }
@@ -523,12 +548,18 @@ pub fn sign_digest(sk: &MlDsa65SecretKey, digest: &Blake3Hash, ctx: &[u8], deter
 }
 
 pub fn decode_versioned_postcard<T: for<'de> Deserialize<'de>>(bytes: &[u8], expected_version: u16, get_version: impl FnOnce(&T) -> u16, label: &str) -> Result<T, IntegrityError> {
-  let val: T = decode_postcard(bytes).map_err(|e| {
-    if matches!(e, postcard::Error::DeserializeBadEncoding) {
-      IntegrityError::Serialization(format!("failed to decode {label} (invalid encoding or unexpected trailing byte): {e}"))
-    } else {
-      IntegrityError::Serialization(format!("failed to decode {label}: {e}"))
-    }
+  decode_versioned_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, get_version, label)
+}
+
+pub fn decode_versioned_postcard_with_max_bytes<T: for<'de> Deserialize<'de>>(
+  bytes: &[u8], max_bytes: usize, expected_version: u16, get_version: impl FnOnce(&T) -> u16, label: &str,
+) -> Result<T, IntegrityError> {
+  let val: T = decode_postcard_with_limits(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e {
+    PostcardDecodeError::PayloadTooLarge { actual, max } => IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max, actual },
+    PostcardDecodeError::TrailingBytes { count } => IntegrityError::Serialization(format!("failed to decode {label} (unexpected {count} trailing byte(s))")),
+    PostcardDecodeError::DepthExceeded { max } => IntegrityError::Serialization(format!("failed to decode {label}: nesting depth exceeded ({max})")),
+    PostcardDecodeError::Postcard(postcard::Error::DeserializeBadEncoding) => IntegrityError::Serialization(format!("failed to decode {label} (invalid encoding or unexpected trailing byte)")),
+    PostcardDecodeError::Postcard(other) => IntegrityError::Serialization(format!("failed to decode {label}: {other}")),
   })?;
   let v = get_version(&val);
   if v != expected_version {
@@ -591,5 +622,75 @@ impl<B> SignedEnvelope<B> {
 
   pub fn verify_with_trust_store(&self, store: &TrustStore, expected_version: u16, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<(), IntegrityError> {
     self.verify_with_key(store.resolve_key(&self.key_id)?, expected_version, ctx, digest_fn)
+  }
+}
+
+/// Compact signer entry pairing an ML-DSA-65 `key_id` with its signature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SignatureEntry {
+  pub key_id: Blake3Hash,
+  pub signature: MlDsa65Signature,
+}
+
+/// Generic versioned multi-signature ML-DSA-65 envelope serialized with binary `postcard`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MultiSignedEnvelope<B> {
+  pub version: u16,
+  pub body: B,
+  pub signatures: Vec<SignatureEntry>,
+}
+
+impl<B> MultiSignedEnvelope<B> {
+  fn sign_with(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], deterministic: bool, digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
+    let digest = digest_fn(version, &body);
+    let signature = sign_digest(sk, &digest, ctx, deterministic)?;
+    Ok(Self { version, body, signatures: vec![SignatureEntry { key_id: sk.key_id(), signature }] })
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, version, body, ctx, false, digest_fn)
+  }
+
+  pub fn sign_deterministic(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, version, body, ctx, true, digest_fn)
+  }
+
+  fn cosign_with(&mut self, sk: &MlDsa65SecretKey, ctx: &[u8], deterministic: bool, digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<(), IntegrityError> {
+    let digest = digest_fn(self.version, &self.body);
+    let signature = sign_digest(sk, &digest, ctx, deterministic)?;
+    self.signatures.push(SignatureEntry { key_id: sk.key_id(), signature });
+    Ok(())
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn cosign(&mut self, sk: &MlDsa65SecretKey, ctx: &[u8], digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<(), IntegrityError> {
+    self.cosign_with(sk, ctx, false, digest_fn)
+  }
+
+  pub fn cosign_deterministic(&mut self, sk: &MlDsa65SecretKey, ctx: &[u8], digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<(), IntegrityError> {
+    self.cosign_with(sk, ctx, true, digest_fn)
+  }
+
+  pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError>
+  where
+    B: Serialize,
+  {
+    encode_postcard(self).map_err(ser_err)
+  }
+
+  pub fn from_postcard(bytes: &[u8], expected_version: u16, label: &str) -> Result<Self, IntegrityError>
+  where
+    B: for<'de> Deserialize<'de>,
+  {
+    decode_versioned_postcard(bytes, expected_version, |e: &Self| e.version, label)
+  }
+
+  pub fn verify_quorum(&self, store: &TrustStore, expected_version: u16, ctx: &[u8], threshold: u16, digest_fn: impl FnOnce(u16, &B) -> Blake3Hash) -> Result<usize, IntegrityError> {
+    if self.version != expected_version {
+      return Err(IntegrityError::Serialization(format!("unsupported envelope version {} (expected {expected_version})", self.version)));
+    }
+    let digest = digest_fn(self.version, &self.body);
+    store.verify_quorum(&digest, ctx, &self.signatures, threshold)
   }
 }

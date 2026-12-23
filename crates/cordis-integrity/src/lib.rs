@@ -52,6 +52,8 @@ pub enum IntegrityError {
   MerkleSequenceOutOfRange { seq: u64, tree_size: u64 },
   MerkleProofUnavailable(String),
   InvalidMerkleProof(String),
+  InvalidThreshold { threshold: u16 },
+  QuorumNotMet { required: u16, verified: usize },
 }
 
 impl fmt::Display for IntegrityError {
@@ -76,6 +78,8 @@ impl fmt::Display for IntegrityError {
       Self::MerkleSequenceOutOfRange { seq, tree_size } => write!(f, "ledger sequence {seq} out of range for tree size {tree_size}"),
       Self::MerkleProofUnavailable(m) => write!(f, "merkle proof unavailable: {m}"),
       Self::InvalidMerkleProof(m) => write!(f, "invalid merkle proof: {m}"),
+      Self::InvalidThreshold { threshold } => write!(f, "invalid signature quorum threshold {threshold}: must be at least 1"),
+      Self::QuorumNotMet { required, verified } => write!(f, "signature quorum not met: required {required} distinct valid signer(s), verified {verified}"),
     }
   }
 }

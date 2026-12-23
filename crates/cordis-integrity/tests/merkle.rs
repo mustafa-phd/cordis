@@ -436,3 +436,132 @@ fn ledger_verify_and_evicted_peaks_tamper_detection() {
   assert!(matches!(legacy_restored.consistency_proof(6, 10), Err(IntegrityError::MerkleProofUnavailable(_))));
   assert!(matches!(legacy_restored.sign_checkpoint_deterministic(kp.secret_key()), Err(IntegrityError::MerkleProofUnavailable(_))));
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn offline_verification_bundle_roundtrip_quorum_eviction_and_tamper_rejection() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0xe1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xe2u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0xe3u8; ML_DSA_65_SEED_LEN]);
+
+  let mut store = TrustStore::new();
+  let id1 = store.insert(kp1.public_key().clone()).unwrap();
+  store.insert(kp2.public_key().clone()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  for i in 0..5u64 {
+    ledger.append(format!("phase1.{i}"), blake3_hash(&i.to_le_bytes()));
+  }
+  let old_root = ledger.merkle_root();
+  let old_size = ledger.total_count();
+
+  for i in 5..12u64 {
+    ledger.append(format!("phase2.{i}"), blake3_hash(&i.to_le_bytes()));
+  }
+
+  // 1. Freshly signed v2 bundle round-trips and verifies offline without the ledger.
+  let bundle_v2 = ledger.sign_and_export_offline_bundle_deterministic(7, kp1.secret_key()).expect("export v2 bundle");
+  assert_eq!(bundle_v2.version, OFFLINE_BUNDLE_VERSION_V1);
+  assert_eq!(bundle_v2.entry.seq, 7);
+  assert_eq!(bundle_v2.inclusion_proof.tree_size, 12);
+  assert_eq!(bundle_v2.checkpoint.entry_count, 12);
+  assert!(bundle_v2.consistency_proof.is_none());
+
+  let wire = bundle_v2.to_postcard().expect("encode bundle");
+  let decoded = OfflineVerificationBundle::from_postcard(&wire).expect("decode bundle");
+  assert_eq!(decoded, bundle_v2);
+  assert!(decoded.verify_offline(&store).is_ok());
+  assert_eq!(decoded.verify_offline_quorum(&store, 1), Ok(1));
+  assert_eq!(decoded.verify_offline_quorum(&store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+
+  // 2. Malformed, trailing bytes, wrong bundle version, and oversized payload fail cleanly.
+  let mut trailing = wire.clone();
+  trailing.push(0x42);
+  assert!(matches!(OfflineVerificationBundle::from_postcard(&trailing), Err(IntegrityError::Serialization(msg)) if msg.contains("trailing")));
+  assert!(matches!(OfflineVerificationBundle::from_postcard(&wire[..wire.len() / 2]), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(OfflineVerificationBundle::from_postcard_with_max_bytes(&wire, wire.len() - 1), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", .. })));
+
+  let mut bad_ver = decoded.clone();
+  bad_ver.version = 99;
+  let bad_ver_wire = bad_ver.to_postcard().unwrap();
+  assert!(matches!(OfflineVerificationBundle::from_postcard(&bad_ver_wire), Err(IntegrityError::Serialization(_))));
+  assert!(matches!(bad_ver.verify_offline(&store), Err(IntegrityError::Serialization(_))));
+
+  // 3. Tampered entry payload_hash / kind / entry_hash is rejected.
+  let mut tampered_payload = decoded.clone();
+  tampered_payload.entry.payload_hash = blake3_hash(b"forged-payload");
+  assert!(matches!(tampered_payload.verify_offline(&store), Err(IntegrityError::EntryHashMismatch { index: 7, .. })));
+
+  let mut tampered_kind = decoded.clone();
+  tampered_kind.entry.kind = "evil.kind".into();
+  assert!(matches!(tampered_kind.verify_offline(&store), Err(IntegrityError::EntryHashMismatch { index: 7, .. })));
+
+  // 4. Mismatched inclusion_proof.tree_size vs checkpoint.entry_count is rejected.
+  let mut bad_tree_size = decoded.clone();
+  bad_tree_size.inclusion_proof.tree_size = 11;
+  assert!(matches!(bad_tree_size.verify_offline(&store), Err(IntegrityError::InvalidMerkleProof(_))));
+
+  // 5. Mismatched inclusion_proof.leaf_index vs entry.seq is rejected.
+  let mut bad_leaf_idx = decoded.clone();
+  bad_leaf_idx.inclusion_proof.leaf_index = 6;
+  assert!(matches!(bad_leaf_idx.verify_offline(&store), Err(IntegrityError::InvalidMerkleProof(_))));
+
+  // 6. Tampered inclusion proof sibling is rejected with DigestMismatch.
+  let mut bad_sibling = decoded.clone();
+  bad_sibling.inclusion_proof.audit_path[0] = blake3_hash(b"forged-sibling");
+  assert!(matches!(bad_sibling.verify_offline(&store), Err(IntegrityError::DigestMismatch { .. })));
+
+  // 7. Untrusted key is rejected.
+  let untrusted_bundle = ledger.sign_and_export_offline_bundle_deterministic(7, kp_unknown.secret_key()).expect("export untrusted bundle");
+  assert_eq!(untrusted_bundle.verify_offline(&store), Err(IntegrityError::UntrustedKey(kp_unknown.public_key().key_id())));
+
+  // 8. V1 checkpoint lacking merkle_root is rejected by both export_offline_bundle and verify_offline.
+  #[derive(Serialize)]
+  struct LegacyV1Wire {
+    version: u16,
+    entry_count: u64,
+    head_hash: Blake3Hash,
+    key_id: Blake3Hash,
+    signature: MlDsa65Signature,
+  }
+  let v1_payload = LedgerCheckpoint::signing_payload(LEDGER_CHECKPOINT_VERSION_V1, ledger.total_count(), &ledger.head(), &id1);
+  let v1_sig = kp1.secret_key().sign_deterministic(v1_payload.as_bytes(), b"cordis:integrity:ledger-checkpoint:v1").unwrap();
+  let v1_wire = postcard::to_allocvec(&LegacyV1Wire { version: LEDGER_CHECKPOINT_VERSION_V1, entry_count: ledger.total_count(), head_hash: ledger.head(), key_id: id1, signature: v1_sig }).unwrap();
+  let cp_v1 = LedgerCheckpoint::from_postcard(&v1_wire).expect("decode v1");
+  assert!(matches!(ledger.export_offline_bundle(7, cp_v1.clone(), None), Err(IntegrityError::Serialization(_))));
+
+  let mut v1_bundle = decoded.clone();
+  v1_bundle.checkpoint = cp_v1;
+  assert!(matches!(v1_bundle.verify_offline(&store), Err(IntegrityError::Serialization(_))));
+
+  // 9. V3 multisig checkpoint + consistency proof in OfflineVerificationBundle.
+  let mut cp_v3 = ledger.sign_checkpoint_multisig_deterministic(kp1.secret_key()).expect("sign v3");
+  cp_v3.cosign_deterministic(kp2.secret_key()).expect("cosign kp2");
+  let cons_proof = ledger.consistency_proof(old_size, ledger.total_count()).expect("consistency proof");
+  let bundle_v3 = ledger.export_offline_bundle(9, cp_v3, Some(cons_proof)).expect("export v3 bundle");
+  let wire_v3 = bundle_v3.to_postcard().expect("encode v3 bundle");
+  let decoded_v3 = OfflineVerificationBundle::from_postcard(&wire_v3).expect("decode v3 bundle");
+  assert_eq!(decoded_v3, bundle_v3);
+  assert!(decoded_v3.verify_offline(&store).is_ok());
+  assert_eq!(decoded_v3.verify_offline_quorum(&store, 2), Ok(2));
+  assert!(decoded_v3.verify_consistency(&old_root).is_ok());
+  assert!(matches!(decoded_v3.verify_consistency(&blake3_hash(b"wrong-old-root")), Err(IntegrityError::DigestMismatch { .. })));
+
+  // 10. Revoking kp1 rejects v2 bundle with RevokedKey and drops v3 bundle below threshold 2.
+  store.revoke(id1);
+  assert_eq!(decoded.verify_offline(&store), Err(IntegrityError::RevokedKey(id1)));
+  assert_eq!(decoded_v3.verify_offline_quorum(&store, 2), Err(IntegrityError::QuorumNotMet { required: 2, verified: 1 }));
+  assert_eq!(decoded_v3.verify_offline_quorum(&store, 1), Ok(1));
+
+  // 11. Bounded evicted ledger exports and verifies offline bundles for retained entries.
+  let mut evicted_ledger = IntegrityLedger::with_max_entries(4);
+  for i in 0..10u64 {
+    evicted_ledger.append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes()));
+  }
+  assert_eq!(evicted_ledger.evicted_count(), 6);
+  let evicted_bundle = evicted_ledger.sign_and_export_offline_bundle_deterministic(8, kp2.secret_key()).expect("export post-eviction bundle");
+  let evicted_wire = evicted_bundle.to_postcard().expect("encode post-eviction bundle");
+  let evicted_decoded = OfflineVerificationBundle::from_postcard(&evicted_wire).expect("decode post-eviction bundle");
+  assert!(evicted_decoded.verify_offline(&store).is_ok());
+  assert_eq!(evicted_ledger.sign_and_export_offline_bundle_deterministic(2, kp2.secret_key()), Err(IntegrityError::MerkleEntryEvicted { seq: 2, evicted_count: 6 }));
+}
