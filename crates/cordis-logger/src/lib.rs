@@ -121,6 +121,15 @@ impl LogLevelFilter {
   pub fn targets(&self) -> impl Iterator<Item = (&str, u8)> {
     self.targets.iter().map(|(k, &v)| (k.as_str(), v))
   }
+  pub fn set_default_level(&mut self, level: Option<u8>) {
+    self.default_level = level;
+  }
+  pub fn set_target(&mut self, target: impl Into<String>, level: u8) {
+    self.targets.insert(target.into(), level);
+  }
+  pub fn remove_target(&mut self, target: &str) -> Option<u8> {
+    self.targets.remove(target)
+  }
   pub fn effective_level(&self, name: &str) -> Option<u8> {
     lookup_prefix(name, |k| self.targets.get(k).copied()).or(self.default_level)
   }
@@ -385,6 +394,14 @@ impl ExporterConfig {
     map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
     self
   }
+  pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
+    let mut map = HashMap::new();
+    if let Some(d) = filter.default_level() {
+      map.insert("default".into(), d);
+    }
+    map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+    self.levels = (!map.is_empty()).then_some(map);
+  }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
     self.format = format;
     self
@@ -577,12 +594,52 @@ pub trait LogScopeFutureExt: Future + Sized {
 }
 impl<F: Future> LogScopeFutureExt for F {}
 
+struct FailureState {
+  ok: AtomicU64,
+  err: AtomicU64,
+}
+
 struct Entry {
   id: u64,
   exp: Arc<dyn Exporter>,
   cfg: ExporterConfig,
-  ok: AtomicU64,
-  err: AtomicU64,
+  state: Arc<FailureState>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReloadError;
+impl fmt::Display for ReloadError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str("logger service has been dropped")
+  }
+}
+impl std::error::Error for ReloadError {}
+
+#[derive(Clone)]
+pub struct ReloadHandle {
+  inner: Weak<ServiceInner>,
+}
+impl fmt::Debug for ReloadHandle {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("ReloadHandle").field("alive", &(self.inner.strong_count() > 0)).finish()
+  }
+}
+impl ReloadHandle {
+  pub fn reload(&self, filter: LogLevelFilter) -> Result<(), ReloadError> {
+    let inner = self.inner.upgrade().ok_or(ReloadError)?;
+    write(&inner.reg).env_filter = Some(filter);
+    Ok(())
+  }
+  pub fn modify(&self, f: impl FnOnce(&mut LogLevelFilter)) -> Result<(), ReloadError> {
+    let inner = self.inner.upgrade().ok_or(ReloadError)?;
+    let mut reg = write(&inner.reg);
+    f(reg.env_filter.get_or_insert_with(LogLevelFilter::default));
+    Ok(())
+  }
+  pub fn update_exporter_level(&self, id: u64, filter: &LogLevelFilter) -> Result<bool, ReloadError> {
+    let inner = self.inner.upgrade().ok_or(ReloadError)?;
+    Ok(LoggerService { inner }.update_exporter_config(id, |cfg| cfg.set_level_filter(filter)))
+  }
 }
 
 struct Registry {
@@ -618,7 +675,7 @@ impl LoggerService {
     let env_filter = env_filter(|k| std::env::var(k).ok());
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
-    let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), ok: AtomicU64::new(0), err: AtomicU64::new(0) });
+    let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), state: Arc::new(FailureState { ok: AtomicU64::new(0), err: AtomicU64::new(0) }) });
     Self {
       inner: Arc::new(ServiceInner {
         id: NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed),
@@ -644,7 +701,7 @@ impl LoggerService {
     let mut reg = write(&self.inner.reg);
     reg.next_id += 1;
     let id = reg.next_id;
-    reg.exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
+    reg.exporters.push(Arc::new(Entry { id, exp, cfg, state: Arc::new(FailureState { ok: AtomicU64::new(0), err: AtomicU64::new(0) }) }));
     id
   }
   pub fn remove_exporter(&self, id: u64) -> bool {
@@ -658,6 +715,25 @@ impl LoggerService {
   }
   pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
     write(&self.inner.reg).env_filter = env_filter(get_var);
+  }
+  pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
+    write(&self.inner.reg).env_filter = filter;
+  }
+  pub fn level_filter(&self) -> Option<LogLevelFilter> {
+    read(&self.inner.reg).env_filter.clone()
+  }
+  pub fn update_exporter_config(&self, id: u64, f: impl FnOnce(&mut ExporterConfig)) -> bool {
+    let mut reg = write(&self.inner.reg);
+    let Some(slot) = reg.exporters.iter_mut().find(|e| e.id == id) else {
+      return false;
+    };
+    let mut cfg = slot.cfg.clone();
+    f(&mut cfg);
+    *slot = Arc::new(Entry { id: slot.id, exp: Arc::clone(&slot.exp), cfg, state: Arc::clone(&slot.state) });
+    true
+  }
+  pub fn reload_handle(&self) -> ReloadHandle {
+    ReloadHandle { inner: Arc::downgrade(&self.inner) }
   }
   pub fn set_redact_config(&self, config: RedactConfig) {
     let mut reg = write(&self.inner.reg);
@@ -736,15 +812,16 @@ impl LoggerService {
       };
       match e.exp.export_shared(target_msg) {
         Ok(()) if !is_report => {
-          if e.err.load(Ordering::Acquire) != 0 {
-            e.ok.fetch_max(m.sn, Ordering::AcqRel);
+          if e.state.err.load(Ordering::Acquire) != 0 {
+            e.state.ok.fetch_max(m.sn, Ordering::AcqRel);
           }
         }
         Err(err) if !is_report => {
           let reported = e
+            .state
             .err
             .try_update(Ordering::AcqRel, Ordering::Acquire, |rep| {
-              let ok = e.ok.load(Ordering::Acquire);
+              let ok = e.state.ok.load(Ordering::Acquire);
               (rep == 0 || (rep < ok && ok < m.sn)).then_some(m.sn)
             })
             .is_ok();
