@@ -189,8 +189,24 @@ pub mod http {
       self.status
     }
 
+    pub const fn is_success(&self) -> bool {
+      self.status >= 200 && self.status < 300
+    }
+
+    pub const fn is_client_error(&self) -> bool {
+      self.status >= 400 && self.status < 500
+    }
+
+    pub const fn is_server_error(&self) -> bool {
+      self.status >= 500 && self.status < 600
+    }
+
     pub fn headers(&self) -> &[(String, String)] {
       &self.headers
+    }
+
+    pub fn header(&self, name: &str) -> Option<&str> {
+      self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
     pub const fn is_closed(&self) -> bool {
@@ -200,6 +216,33 @@ pub mod http {
     /// Reads the next chunk from the response stream.
     pub fn read(&mut self, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
       stream_read(self.handle.ensure_open("response")?, max_bytes)
+    }
+
+    /// Reads all remaining chunks until EOF, closing the stream on completion, error, or overflow.
+    ///
+    /// Returns an error if the accumulated body exceeds `max_bytes`.
+    pub fn read_all(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
+      let mut out = Vec::new();
+      loop {
+        let remaining = max_bytes.saturating_sub(out.len());
+        let resp = match self.read(Some(remaining.saturating_add(1))) {
+          Ok(resp) => resp,
+          Err(err) => {
+            let _ = self.close();
+            return Err(err);
+          }
+        };
+        if resp.chunk.len() > remaining {
+          let total = out.len().saturating_add(resp.chunk.len());
+          let _ = self.close();
+          return Err(format!("http response stream exceeded max_bytes limit ({total} > {max_bytes})"));
+        }
+        out.extend_from_slice(&resp.chunk);
+        if resp.eof {
+          let _ = self.close();
+          return Ok(out);
+        }
+      }
     }
 
     /// Explicitly closes the response stream. Subsequent calls and `Drop` are no-ops.

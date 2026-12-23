@@ -686,6 +686,7 @@ struct PluginResourceRegistry {
   max_provided_services: usize,
   next_slot_id: AtomicU64,
   service_epoch: Arc<AtomicU64>,
+  provide_lock: Mutex<()>,
   inner: Mutex<RegistryInner>,
 }
 
@@ -717,6 +718,7 @@ impl PluginResourceRegistry {
       max_provided_services,
       next_slot_id: AtomicU64::new(1),
       service_epoch,
+      provide_lock: Mutex::new(()),
       inner: Mutex::new(RegistryInner { service_listener: listener, ..Default::default() }),
     })
   }
@@ -771,6 +773,7 @@ impl PluginResourceRegistry {
   }
 
   fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
+    let _provide_guard = lock(&self.provide_lock);
     {
       let g = lock(&self.inner);
       if g.closed {
@@ -1874,7 +1877,7 @@ impl WasmPluginHandle {
     let mut live = match maybe_idle {
       Some(l) => l,
       None => {
-        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply());
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.pool.factory.instantiate_and_apply(true));
         match race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
           Some(res) => res?,
           None => return Err(disposed()),
@@ -2296,10 +2299,17 @@ fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin:
   lock(ledger).append(kind, h.finalize());
 }
 
-fn verified_custom_manifest_hash(digest: Blake3Hash, m: &WasmPluginManifest, sig: &WasmManifestSignature) -> Blake3Hash {
+static NEXT_SIGNATURE_VERIFIER_ID: AtomicU64 = AtomicU64::new(1);
+
+fn verified_custom_manifest_hash(verifier_id: u64, digest: Blake3Hash, m: &WasmPluginManifest, sig: &WasmManifestSignature) -> Blake3Hash {
   let payload = manifest_signing_payload(&Blake3Hash::ZERO, &digest, m);
   let mut h = Blake3Hasher::new();
-  h.update(b"cordis:wasm:custom-manifest-sig:v1\0").update(payload.as_bytes()).update_len_prefixed(sig.algorithm.as_bytes()).update_len_prefixed(&sig.public_key).update_len_prefixed(&sig.signature);
+  h.update(b"cordis:wasm:custom-manifest-sig:v1\0")
+    .update(&verifier_id.to_le_bytes())
+    .update(payload.as_bytes())
+    .update_len_prefixed(sig.algorithm.as_bytes())
+    .update_len_prefixed(&sig.public_key)
+    .update_len_prefixed(&sig.signature);
   h.finalize()
 }
 
@@ -2710,7 +2720,6 @@ struct InstanceFactory {
   resources: Arc<PluginResourceRegistry>,
   tick_epoch: Arc<AtomicU64>,
   aborted: Arc<AtomicBool>,
-  primary_apply_done: AtomicBool,
   config_bytes: Arc<[u8]>,
 }
 
@@ -2730,8 +2739,7 @@ fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, 
 }
 
 impl InstanceFactory {
-  async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
-    let is_secondary = self.primary_apply_done.swap(true, Ordering::AcqRel);
+  async fn instantiate_and_apply(&self, is_secondary: bool) -> Result<LivePluginInstance, WasmHostError> {
     let state = WasmStoreState::new_with_capabilities(
       Arc::clone(&self.plugin_name),
       self.ctx.clone(),
@@ -2918,7 +2926,7 @@ impl InstancePool {
           return;
         }
         let mut dispose_rx = None;
-        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(pool.factory.instantiate_and_apply());
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(pool.factory.instantiate_and_apply(true));
         if let Some(Ok(Ok(live))) = race_disposed_inner(&pool.disposing, &pool.dispose_tx, &mut dispose_rx, None, inst_fut).await
           && let Some(discarded) = guard.commit_to_idle(live)
         {
@@ -3031,7 +3039,7 @@ pub struct WasmPluginLoader {
   module_root: Option<PathBuf>,
   module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>,
   capabilities: WasmCapabilitySet,
-  signature_verifier: Option<WasmSignatureVerifier>,
+  signature_verifier: Option<(u64, WasmSignatureVerifier)>,
   trust_policy: WasmTrustPolicy,
   trust_store: Arc<WasmTrustStore>,
   ledger: Arc<Mutex<IntegrityLedger>>,
@@ -3228,7 +3236,8 @@ impl WasmPluginLoader {
     &self.capabilities
   }
   pub fn with_signature_verifier(mut self, v: WasmSignatureVerifier) -> Self {
-    self.signature_verifier = Some(v);
+    let id = NEXT_SIGNATURE_VERIFIER_ID.fetch_add(1, Ordering::Relaxed);
+    self.signature_verifier = Some((id, v));
     self
   }
 }
@@ -3340,7 +3349,9 @@ impl WasmPluginLoader {
   }
 
   fn verified_custom_manifest(&self, digest: Blake3Hash, m: &WasmPluginManifest) -> Option<Blake3Hash> {
-    self.signature_verifier.as_ref().and(m.signature.as_ref()).map(|sig| verified_custom_manifest_hash(digest, m, sig))
+    let (verifier_id, _) = self.signature_verifier.as_ref()?;
+    let sig = m.signature.as_ref()?;
+    Some(verified_custom_manifest_hash(*verifier_id, digest, m, sig))
   }
 
   fn verify_manifest_integrity(
@@ -3375,15 +3386,15 @@ impl WasmPluginLoader {
     };
     if let Some(ref sig) = manifest.signature {
       match (self.signature_verifier.as_ref(), custom_input) {
-        (Some(v), CustomVerifierInput::Bytes(wasm_bytes)) => {
+        (Some((_, v)), CustomVerifierInput::Bytes(wasm_bytes)) => {
           v(wasm_bytes, manifest, sig).map_err(|reason| {
             reject();
             WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason }
           })?;
           signer_key_id = Some(blake3_hash(&sig.public_key));
         }
-        (Some(_), CustomVerifierInput::PreVerified { hash, .. }) => {
-          if hash != Some(verified_custom_manifest_hash(digest, manifest, sig)) {
+        (Some((verifier_id, _)), CustomVerifierInput::PreVerified { hash, .. }) => {
+          if hash != Some(verified_custom_manifest_hash(*verifier_id, digest, manifest, sig)) {
             reject();
             return Err(WasmHostError::IntegrityMismatch { plugin_name: plugin_name.to_owned(), reason: "manifest signature was not pre-verified by the configured custom signature verifier".into() });
           }
@@ -3775,7 +3786,6 @@ impl WasmPluginLoader {
           resources: Arc::clone(&resources),
           tick_epoch,
           aborted,
-          primary_apply_done: AtomicBool::new(false),
           config_bytes,
         };
         let max_instances = limits.max_concurrent_instances.max(1);
@@ -3783,8 +3793,12 @@ impl WasmPluginLoader {
         let effective_warm_cap = max_instances.min(pool_slot_cap);
         let prewarm_target = limits.prewarm_instances.clamp(1, effective_warm_cap);
         let min_idle_instances = limits.min_idle_instances.min(effective_warm_cap);
-        let mut idle = try_join_all((0..prewarm_target).map(|_| factory.instantiate_and_apply())).await?;
-        idle.reserve(max_instances.saturating_sub(idle.len()));
+        let mut idle = Vec::with_capacity(max_instances);
+        idle.push(factory.instantiate_and_apply(false).await?);
+        if prewarm_target > 1 {
+          let secondary = try_join_all((1..prewarm_target).map(|_| factory.instantiate_and_apply(true))).await?;
+          idle.extend(secondary);
+        }
         let initial_count = idle.len();
         let (dispose_tx, _dispose_rx) = watch::channel(false);
         let pool = Arc::new(InstancePool {
@@ -3808,6 +3822,9 @@ impl WasmPluginLoader {
         handle_slot.set(handle.clone());
         if let Some(obs) = &observer {
           obs.record_handle(handle.clone());
+        }
+        if min_idle_instances > initial_count {
+          pool.schedule_replenishment();
         }
         record_wasm_ledger_event(&ledger, if signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &plugin_name, digest, signer);
         let (dh, dc, dobs) = (handle.clone(), ctx.clone(), observer.clone());
