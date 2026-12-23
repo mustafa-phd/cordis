@@ -439,3 +439,153 @@ fn multi_record_framed_postcard_console_and_file_exporters_with_per_exporter_red
   assert_eq!(file_frames[1].bindings.get("exp.secret"), Some(&LogValue::from("c-sec")));
   assert_eq!(file_frames[1].bindings.get("ok"), Some(&LogValue::from(1u64)));
 }
+
+#[test]
+fn dispatch_cache_invalidation_and_logger_name_mutation() {
+  let svc = service_without_console();
+  svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "app=info,alt=debug".to_owned()));
+
+  let exp_a = Arc::new(RecordingExporter::new(ExporterConfig::new().with_level_filter(&LogLevelFilter::parse("app=warn,alt=trace,*=error").expect("valid filter"))));
+  let exp_b = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+  let id_a = svc.register_exporter(Arc::clone(&exp_a) as Arc<dyn Exporter>);
+  let id_b = svc.register_exporter(Arc::clone(&exp_b) as Arc<dyn Exporter>);
+
+  // Prime DispatchCache for "app:api:v1": exp_a=Warn, exp_b=Info (via env "app=info").
+  let mut log = svc.logger("app:api:v1");
+  log.info(vec!["prime-info".into()]);
+  log.warn(vec!["prime-warn".into()]);
+  assert_eq!(exp_a.len(), 1);
+  assert_eq!(exp_b.len(), 2);
+
+  // Registering a new exporter with Debug level invalidates DispatchCache immediately.
+  let exp_c = Arc::new(RecordingExporter::new(ExporterConfig::new().with_level_filter(&LogLevelFilter::parse("app:api=debug,*=off").expect("valid filter"))));
+  let id_c = svc.register_exporter(Arc::clone(&exp_c) as Arc<dyn Exporter>);
+  log.debug(vec!["after-register".into()]);
+  assert_eq!(exp_a.len(), 1);
+  assert_eq!(exp_b.len(), 2);
+  assert_eq!(exp_c.len(), 1);
+
+  // Removing exp_c invalidates DispatchCache and restores previous per-exporter routing.
+  assert!(svc.remove_exporter(id_c));
+  log.debug(vec!["after-remove".into()]);
+  assert_eq!(exp_c.len(), 1);
+
+  // Refreshing env filter invalidates cached fallback & fallback-dependent exporters.
+  svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "app=debug,alt=error".to_owned()));
+  log.debug(vec!["after-env-refresh".into()]);
+  assert_eq!(exp_a.len(), 1, "exp_a explicit rule remains Warn");
+  assert_eq!(exp_b.len(), 3, "exp_b fallback updated to Debug");
+
+  // Mutating Logger.name invalidates DispatchCache without returning stale filter decisions.
+  log.name = "alt:worker".to_owned();
+  // For "alt:worker": exp_a=Trace, exp_b=Error (via env "alt=error").
+  log.trace(vec!["alt-trace".into()]);
+  log.warn(vec!["alt-warn".into()]);
+  log.error(vec!["alt-error".into()]);
+  assert_eq!(exp_a.len(), 4, "exp_a must accept trace, warn, and error for alt:worker");
+  assert_eq!(exp_b.len(), 4, "exp_b must accept only error for alt:worker");
+  assert_eq!(exp_a.snapshot().last().unwrap().name.as_ref(), "alt:worker");
+
+  // Second Logger.name mutation + Logger.level override mutation.
+  svc.refresh_env_log_filter_from(|_| None);
+  log.name = "other:svc".to_owned();
+  log.level = Some(LoggerLevel::Debug.as_u8());
+  // For "other:svc": exp_a=Error (*=error), exp_b=Debug (via logger.level override).
+  log.debug(vec!["other-debug".into()]);
+  assert_eq!(exp_a.len(), 4);
+  assert_eq!(exp_b.len(), 5);
+  assert_eq!(exp_b.snapshot().last().unwrap().name.as_ref(), "other:svc");
+
+  assert!(svc.remove_exporter(id_a));
+  assert!(svc.remove_exporter(id_b));
+}
+
+#[test]
+fn set_buffer_size_resizing_preserves_newest_messages_in_order() {
+  let svc = service_without_console();
+  svc.set_buffer_size(10);
+  let log = svc.logger("resize");
+
+  for i in 1..=12u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 10);
+  assert_eq!(snap.iter().map(|m| m.sn).collect::<Vec<_>>(), (3..=12).collect::<Vec<_>>());
+
+  // Shrink across power-of-two boundary (10 -> 4): keeps newest 4 in exact sn order.
+  svc.set_buffer_size(4);
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.iter().map(|m| m.sn).collect::<Vec<_>>(), (9..=12).collect::<Vec<_>>());
+
+  // Grow across power-of-two boundary (4 -> 12): retains existing 4 and accepts new records up to 12.
+  svc.set_buffer_size(12);
+  assert_eq!(svc.buffer_snapshot().iter().map(|m| m.sn).collect::<Vec<_>>(), (9..=12).collect::<Vec<_>>());
+  for i in 13..=24u64 {
+    log.info(vec![LogValue::Uint(i)]);
+  }
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 12);
+  assert_eq!(snap.iter().map(|m| m.sn).collect::<Vec<_>>(), (13..=24).collect::<Vec<_>>());
+
+  // Shrink to non-power-of-two (12 -> 5).
+  svc.set_buffer_size(5);
+  assert_eq!(svc.buffer_snapshot().iter().map(|m| m.sn).collect::<Vec<_>>(), (20..=24).collect::<Vec<_>>());
+
+  // Zero clears buffer and disables buffering; re-enabling starts clean.
+  svc.set_buffer_size(0);
+  assert!(svc.buffer_snapshot().is_empty());
+  log.info(vec![LogValue::Uint(25)]);
+  assert!(svc.buffer_snapshot().is_empty());
+
+  svc.set_buffer_size(3);
+  log.info(vec![LogValue::Uint(26)]);
+  log.info(vec![LogValue::Uint(27)]);
+  let snap = svc.buffer_snapshot();
+  assert_eq!(snap.len(), 2);
+  assert_eq!(snap[0].args, vec![LogValue::Uint(26)]);
+  assert_eq!(snap[1].args, vec![LogValue::Uint(27)]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_ring_wrap_around_preserves_order_and_capacity() {
+  use std::sync::Barrier;
+  use std::thread;
+
+  for cap in [16usize, 25usize] {
+    let svc = service_without_console();
+    svc.set_buffer_size(cap);
+
+    let threads = 8usize;
+    let per_thread = 500usize;
+    let total = (threads * per_thread) as u64;
+    let barrier = Arc::new(Barrier::new(threads));
+
+    let mut handles = Vec::with_capacity(threads);
+    for t in 0..threads {
+      let svc = svc.clone();
+      let barrier = Arc::clone(&barrier);
+      handles.push(thread::spawn(move || {
+        let log = svc.logger(format!("wrap:t{t}"));
+        barrier.wait();
+        for i in 0..per_thread {
+          log.info(vec![LogValue::Uint((t * per_thread + i) as u64)]);
+        }
+      }));
+    }
+    for h in handles {
+      h.join().expect("worker must not panic");
+    }
+
+    assert_eq!(svc.sequence_number(), total);
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), cap, "ring cap {cap} must retain exactly {cap} entries after wrap-around");
+    for w in snap.windows(2) {
+      assert!(w[0].sn < w[1].sn, "snapshot must be strictly ordered by sn");
+    }
+    // The newest sequence number must be present at the tail and never overwritten by a stale sn.
+    assert_eq!(snap.last().map(|m| m.sn), Some(total));
+    assert_eq!(snap.first().map(|m| m.sn), Some(total - cap as u64 + 1));
+  }
+}
