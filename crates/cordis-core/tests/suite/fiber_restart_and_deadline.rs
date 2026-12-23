@@ -992,3 +992,50 @@ async fn child_context_spawn_hung_task_bounded_by_dispose_timeout_and_force_canc
   root.flush().await;
   assert!(dropped.load(Ordering::SeqCst), "timed-out child ctx.spawn future must be force-cancelled");
 }
+
+#[tokio::test(start_paused = true)]
+async fn disposing_fiber_mid_apply_immediately_aborts_active_signal() {
+  let root = Context::new();
+  let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let errors_cb = Arc::clone(&errors);
+  let _err_sub = root
+    .components()
+    .on_error(move |report| {
+      errors_cb.lock().unwrap().push(report.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let entered = Arc::new(Notify::new());
+  let aborted_observed = Arc::new(AtomicBool::new(false));
+  let entered_cb = Arc::clone(&entered);
+  let aborted_cb = Arc::clone(&aborted_observed);
+
+  let comp = Component::with_config_async::<(), _>(move |ctx, _| {
+    let entered = Arc::clone(&entered_cb);
+    let aborted_observed = Arc::clone(&aborted_cb);
+    Box::pin(async move {
+      let sig = ctx.fiber().signal();
+      assert!(!sig.is_aborted(), "ctx.fiber().signal() must start non-aborted during apply");
+      entered.notify_one();
+      sig.aborted().await;
+      aborted_observed.store(true, Ordering::SeqCst);
+      Ok(EffectOutput::None)
+    })
+  })
+  .with_name("MidApplyAbortSignal");
+
+  let fiber = root.use_component_with(comp, Arc::new(()), FiberOptions { apply_timeout: None, dispose_timeout: None }).unwrap();
+  entered.notified().await;
+  assert!(!aborted_observed.load(Ordering::SeqCst));
+
+  let active_signal = fiber.signal();
+  assert!(!active_signal.is_aborted());
+
+  tokio::time::timeout(Duration::from_secs(1), fiber.dispose()).await.expect("disposing fiber mid-apply must immediately abort ctx.signal()").unwrap();
+
+  assert!(active_signal.is_aborted(), "signal obtained before disposal must be aborted");
+  assert!(aborted_observed.load(Ordering::SeqCst), "mid-apply task awaiting ctx.signal() must observe abort");
+  assert_eq!(fiber.state(), FiberState::Disposed);
+  assert!(errors.lock().unwrap().is_empty(), "unexpected errors: {:?}", errors.lock().unwrap());
+}

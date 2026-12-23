@@ -292,11 +292,15 @@ pub(crate) mod fast_hash {
   pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 }
 
-pub(crate) async fn catch_async_res<T>(name: &str, f: impl FnOnce() -> futures_util::future::BoxFuture<'static, Result<T, CoreError>>) -> Result<T, CoreError> {
+pub(crate) fn catch_sync<T>(name: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
+  std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
+}
+
+pub(crate) async fn catch_async_res<T, Fut: std::future::Future<Output = Result<T, CoreError>>>(name: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
   use futures_util::FutureExt;
   use std::panic::AssertUnwindSafe;
 
-  let fut = std::panic::catch_unwind(AssertUnwindSafe(f)).map_err(|p| CoreError::from_panic(p, name))?;
+  let fut = catch_sync(name, || Ok(f()))?;
   AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
 }
 
@@ -408,13 +412,6 @@ pub mod codec {
   pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     let (v, rem) = postcard::take_from_bytes(bytes)?;
     if rem.is_empty() { Ok(v) } else { Err(postcard::Error::DeserializeBadEncoding) }
-  }
-
-  #[inline]
-  pub fn decode_postcard_with_seed<'de, S: serde::de::DeserializeSeed<'de>>(seed: S, bytes: &'de [u8]) -> Result<S::Value, postcard::Error> {
-    let mut de = postcard::Deserializer::from_bytes(bytes);
-    let v = seed.deserialize(&mut de)?;
-    if de.finalize()?.is_empty() { Ok(v) } else { Err(postcard::Error::DeserializeBadEncoding) }
   }
 
   #[inline]
@@ -896,7 +893,7 @@ pub mod error {
   impl std::error::Error for CoreError {}
 }
 
-pub use codec::{HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_with_seed, encode_hex_lower, encode_postcard, hex_nibble};
+pub use codec::{HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard, encode_hex_lower, encode_postcard, hex_nibble};
 pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};

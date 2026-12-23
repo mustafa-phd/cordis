@@ -210,6 +210,106 @@ fn non_tokio_fiber_and_plugin_update_and_dispose_complete_promptly() {
   assert_eq!(disposed.load(Ordering::SeqCst), 2);
 }
 
+#[test]
+fn non_tokio_self_and_ancestor_disposal_during_apply_do_not_deadlock() {
+  let root = Context::new();
+  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
+  let errors_cb = Arc::clone(&errors);
+  let _err_sub = root
+    .components()
+    .on_error(move |report| {
+      errors_cb.lock().unwrap().push(report.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  // Case 1: Self-disposal during async apply on a non-Tokio executor.
+  let self_disposer_ran = Arc::new(AtomicUsize::new(0));
+  let self_disposer_cb = Arc::clone(&self_disposer_ran);
+  let self_gate = ExternalGate::new();
+  let self_gate_bg = Arc::clone(&self_gate);
+  let self_thread = std::thread::spawn(move || {
+    self_gate_bg.wait_until_polled();
+    self_gate_bg.trigger();
+  });
+
+  let self_comp = Component::with_config_async::<(), _>(move |ctx, _| {
+    let disposer_ran = Arc::clone(&self_disposer_cb);
+    let gate = Arc::clone(&self_gate);
+    Box::pin(async move {
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            disposer_ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        Some("non-tokio-self-dispose-effect"),
+      )?;
+      gate.wait().await;
+      ctx.fiber().dispose().await?;
+      Ok(EffectOutput::None)
+    })
+  })
+  .with_name("NonTokioSelfDispose");
+
+  let self_fiber = root.use_component_with(self_comp, Arc::new(()), FiberOptions { apply_timeout: None, dispose_timeout: None }).unwrap();
+  let snap = block_on_non_tokio(self_fiber.settle(), Duration::from_secs(3));
+  self_thread.join().unwrap();
+  assert_eq!(snap.state(), FiberState::Disposed);
+  assert_eq!(self_fiber.state(), FiberState::Disposed);
+  assert_eq!(self_disposer_ran.load(Ordering::SeqCst), 1);
+
+  // Case 2: Child disposes its ancestor during async apply on a non-Tokio executor.
+  let parent_disposer_ran = Arc::new(AtomicUsize::new(0));
+  let parent_disposer_cb = Arc::clone(&parent_disposer_ran);
+  let child_gate = ExternalGate::new();
+  let child_gate_bg = Arc::clone(&child_gate);
+  let child_thread = std::thread::spawn(move || {
+    child_gate_bg.wait_until_polled();
+    child_gate_bg.trigger();
+  });
+
+  let parent_comp = Component::with_config_async::<(), _>(move |ctx, _| {
+    let disposer_ran = Arc::clone(&parent_disposer_cb);
+    let gate = Arc::clone(&child_gate);
+    Box::pin(async move {
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            disposer_ran.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        Some("non-tokio-parent-effect"),
+      )?;
+      let parent_fiber = ctx.fiber().clone();
+      let child_comp = Component::with_config_async::<(), _>(move |_child_ctx, _| {
+        let parent_fiber = parent_fiber.clone();
+        let gate = Arc::clone(&gate);
+        Box::pin(async move {
+          gate.wait().await;
+          parent_fiber.dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("NonTokioChildDisposesParent");
+      let child = ctx.use_component(child_comp)?;
+      let _ = child.settle().await;
+      Ok(EffectOutput::None)
+    })
+  })
+  .with_name("NonTokioParentDisposedByChild");
+
+  let parent_fiber = root.use_component_with(parent_comp, Arc::new(()), FiberOptions { apply_timeout: None, dispose_timeout: None }).unwrap();
+  let parent_snap = block_on_non_tokio(parent_fiber.settle(), Duration::from_secs(3));
+  child_thread.join().unwrap();
+  assert_eq!(parent_snap.state(), FiberState::Disposed);
+  assert_eq!(parent_fiber.state(), FiberState::Disposed);
+  assert_eq!(parent_disposer_ran.load(Ordering::SeqCst), 1);
+  assert!(errors.lock().unwrap().is_empty(), "unexpected errors: {:?}", errors.lock().unwrap());
+}
+
 // ============================================================================
 // 2. Typed Plugin on_update hooks and prepared config access tests
 // ============================================================================
