@@ -130,7 +130,7 @@ pub use builder::hmr::{
 };
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub use builder::{
-  BuildError, ResolvedPluginBuild, build_single_plugin_with_signing, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps,
-  resolve_plugin_builds, resolve_plugin_toolchain, run_build, run_build_with_cli_env, run_dev_with_cli_env, run_dev_with_shutdown, run_dev_with_shutdown_and_cli_env, validate_polyglot_plugin_source,
-  validate_rust_plugin_source,
+  BuildError, BuildSummary, PluginBuildOutcome, ResolvedPluginBuild, atomic_write_wasm, build_all_plugins_with_signing_and_env, build_single_plugin_with_signing, detect_plugin_toolchain,
+  is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, resolve_plugin_builds, resolve_plugin_toolchain, run_build, run_build_with_cli_env, run_dev_with_cli_env,
+  run_dev_with_shutdown, run_dev_with_shutdown_and_cli_env, validate_polyglot_plugin_source, validate_rust_plugin_source,
 };

@@ -1762,25 +1762,31 @@ mod build_impl {
     run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &[]).await
   }
 
+  fn filter_plugin_specs(specs: &mut Vec<ResolvedPluginBuild>, plugins: &[String], config_path: &str) -> Result<()> {
+    if plugins.is_empty() {
+      return Ok(());
+    }
+    let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+    let mut selected: HashSet<&str> = HashSet::with_capacity(plugins.len());
+    for raw in plugins {
+      let id = raw.trim();
+      if id.is_empty() {
+        return Err(bmsg("`--plugin` filter cannot be empty"));
+      }
+      if !available.contains(id) {
+        let mut known: Vec<&str> = available.iter().copied().collect();
+        known.sort_unstable();
+        return Err(bmsg(format!("unknown plugin `{id}` in `{config_path}` (configured: {})", if known.is_empty() { "<none>".to_owned() } else { known.join(", ") })));
+      }
+      selected.insert(id);
+    }
+    specs.retain(|s| selected.contains(s.id.as_str()));
+    Ok(())
+  }
+
   pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
     let (mut specs, key) = prepare_builds(&opts.path, &opts.build, env, env_prefix, config_overrides)?;
-    if !opts.plugins.is_empty() {
-      let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-      let mut selected: HashSet<&str> = HashSet::with_capacity(opts.plugins.len());
-      for raw in &opts.plugins {
-        let id = raw.trim();
-        if id.is_empty() {
-          return Err(bmsg("`--plugin` filter cannot be empty"));
-        }
-        if !available.contains(id) {
-          let mut known: Vec<&str> = available.iter().copied().collect();
-          known.sort_unstable();
-          return Err(bmsg(format!("unknown plugin `{id}` in `{}` (configured: {})", opts.path, if known.is_empty() { "<none>".to_owned() } else { known.join(", ") })));
-        }
-        selected.insert(id);
-      }
-      specs.retain(|s| selected.contains(s.id.as_str()));
-    }
+    filter_plugin_specs(&mut specs, &opts.plugins, &opts.path)?;
     if specs.is_empty() {
       if opts.json {
         println!("{}", format_build_summary_json(&BuildSummary::default())?);
@@ -1879,7 +1885,8 @@ mod build_impl {
     if opts.config.mode.is_none() {
       opts.config.mode = Some(env.mode.clone());
     }
-    let (specs, mut key) = prepare_builds(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides)?;
+    let (mut specs, mut key) = prepare_builds(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides)?;
+    filter_plugin_specs(&mut specs, &opts.plugins, &opts.config.path)?;
     let mut extra_trust_keys = Vec::new();
     if key.is_none() && !opts.config.allow_unsigned_wasm && specs.iter().any(|s| s.sign_key_path.is_none()) {
       let kp = MlDsa65Keypair::generate().map_err(|e| bctx("generate ephemeral dev signing key", e))?;
@@ -1887,7 +1894,7 @@ mod build_impl {
       key = Some(Arc::new(kp.secret_key().clone()));
     }
     let env_map = env.loaded.env.as_map();
-    if !specs.is_empty() {
+    if !opts.skip_build && !specs.is_empty() {
       let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
       print_build_summary(&sum);
       if !sum.all_succeeded() {

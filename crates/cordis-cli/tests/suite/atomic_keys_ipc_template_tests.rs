@@ -266,3 +266,35 @@ async fn private_socket_dir_and_unix_listener_enforce_restrictive_permissions() 
 
   drop(listener);
 }
+
+#[cfg(feature = "builder")]
+#[test]
+fn atomic_write_wasm_writes_valid_components_cleans_temp_files_and_preserves_existing_on_invalid_header() {
+  use cordis_cli::atomic_write_wasm;
+
+  let dir = TempDir::new("atomic-wasm");
+  let dest = dir.path().join("plugin.wasm");
+
+  let v1 = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x01, 0x02];
+  let v2 = [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00, 0x03, 0x04, 0x05];
+
+  // 1. Valid component write succeeds with no leftover temp files.
+  atomic_write_wasm(&dest, &v1).expect("valid component write must succeed");
+  assert_eq!(std::fs::read(&dest).unwrap(), v1);
+  let leftovers = || -> Vec<_> { std::fs::read_dir(dir.path()).unwrap().filter_map(Result::ok).filter(|e| e.file_name().to_string_lossy().contains(".tmp.")).collect() };
+  assert!(leftovers().is_empty(), "no leftover temp files after initial write");
+
+  // 2. Atomic overwrite replaces content cleanly.
+  atomic_write_wasm(&dest, &v2).expect("valid component overwrite must succeed");
+  assert_eq!(std::fs::read(&dest).unwrap(), v2);
+  assert!(leftovers().is_empty(), "no leftover temp files after overwrite");
+
+  // 3. Invalid headers (empty, garbage, core module v1) are rejected without corrupting existing file or leaving temp files.
+  let core_module = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  for (label, bad_bytes) in [("empty", &[][..]), ("garbage", &b"not-a-wasm-file"[..]), ("core-module", &core_module[..])] {
+    let err = atomic_write_wasm(&dest, bad_bytes).expect_err(&format!("{label} header must be rejected"));
+    assert!(err.to_string().contains("invalid WASM component"), "unexpected error for {label}: {err}");
+    assert_eq!(std::fs::read(&dest).unwrap(), v2, "existing valid .wasm must remain intact after rejecting {label}");
+    assert!(leftovers().is_empty(), "no leftover temp files after rejecting {label}");
+  }
+}

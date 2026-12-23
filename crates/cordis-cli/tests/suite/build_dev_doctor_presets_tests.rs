@@ -44,7 +44,17 @@ async fn run_dev_ephemeral_signing_boots_strict_without_flags() {
 
   // Zero-flag strict dev: allow_unsigned_wasm = false, sign_key = None, trust_keys = empty.
   let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), ..Default::default() };
-  let dev_opts = DevOptions { config: cfg, build: BuildRunOptions::default(), env: EnvLoadOptions::default(), debounce_ms: 50, hmr_port: 0, hmr_port_explicit: false, no_hmr: true };
+  let dev_opts = DevOptions {
+    config: cfg,
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
+    env: EnvLoadOptions::default(),
+    debounce_ms: 50,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  };
   let penv = BTreeMap::new();
   let handle = tokio::spawn(async move {
     run_dev_with_shutdown(dev_opts, &penv, async move {
@@ -341,4 +351,125 @@ async fn build_command_supports_plugin_filter_validation_and_json_output() {
 
   let empty_filtered = Command::new(bin).args(["build", empty_cfg.to_str().unwrap(), "-p", "alpha"]).output().unwrap();
   assert!(!empty_filtered.status.success(), "-p on config with no builds must fail fast");
+}
+
+#[test]
+fn parse_args_dev_supports_repeatable_plugin_filter_and_skip_build() {
+  use cordis_cli::{CliAction, WorkerConfig, parse_args, show_command_help};
+
+  let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+
+  // 1. Default `cordis dev` leaves plugins empty and skip_build false.
+  match parse_args(&to_args(&["dev", "cordis.yml"]), WorkerConfig::default()).expect("parse default dev") {
+    CliAction::Dev(opts) => {
+      assert!(opts.plugins.is_empty(), "default dev plugins must be empty");
+      assert!(!opts.skip_build, "default dev skip_build must be false");
+    }
+    other => panic!("expected CliAction::Dev, got: {other:?}"),
+  }
+
+  // 2. Repeatable -p / --plugin and --skip-build are parsed into DevOptions.
+  match parse_args(&to_args(&["dev", "cordis.yml", "-p", "alpha", "--plugin", "beta", "--skip-build"]), WorkerConfig::default()).expect("parse filtered skip-build dev") {
+    CliAction::Dev(opts) => {
+      assert_eq!(opts.plugins, vec!["alpha".to_owned(), "beta".to_owned()]);
+      assert!(opts.skip_build);
+    }
+    other => panic!("expected CliAction::Dev, got: {other:?}"),
+  }
+
+  // 3. Help output documents --plugin and --skip-build for dev.
+  let help = show_command_help("dev").expect("dev help");
+  assert!(help.contains("--plugin"), "dev help must document --plugin:\n{help}");
+  assert!(help.contains("--skip-build"), "dev help must document --skip-build:\n{help}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn build_all_plugins_with_signing_and_env_enforces_jobs_aggregates_failures_forwards_env_and_signs() {
+  use std::sync::Arc;
+
+  use cordis_cli::{PluginBuildOutcome, build_all_plugins_with_signing_and_env};
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
+
+  let dir = TempDir::new("build-all-orchestration");
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+  let lock_dir = dir.path().join("concurrency.lock");
+  let env_log = dir.path().join("env.log");
+
+  let mk_cfg = |id: &str, cmd: String| {
+    let src = dir.path().join(format!("src-{id}"));
+    std::fs::create_dir_all(&src).unwrap();
+    PluginBuildConfig {
+      id: Some(id.into()),
+      source: src.to_string_lossy().into_owned(),
+      toolchain: None,
+      world: None,
+      sign_key: None,
+      watch: vec![],
+      watch_ignore: vec![],
+      ignore_dirs: vec![],
+      watch_extensions: vec![],
+      build: vec!["sh".into(), "-c".into(), cmd],
+      output: dir.path().join(format!("{id}.wasm")).to_string_lossy().into_owned(),
+      artifact: None,
+    }
+  };
+
+  // 1. Semaphore jobs=Some(1) serializes builds (atomic mkdir lock fails if two run concurrently),
+  //    env_map forwards custom env vars, and ML-DSA-65 cli_key writes verifiable .wasm.sig sidecars.
+  let serial_script = |id: &str| {
+    let out = dir.path().join(format!("{id}.wasm"));
+    format!(
+      "mkdir '{}' || {{ echo 'concurrent overlap detected' >&2; exit 2; }}; sleep 0.03; printf '%s=%s\\n' '{}' \"$CORDIS_TEST_ENV_VAR\" >> '{}'; cp '{}' '{}'; rmdir '{}'",
+      lock_dir.display(),
+      id,
+      env_log.display(),
+      stub_wasm.display(),
+      out.display(),
+      lock_dir.display(),
+    )
+  };
+  let serial_cfgs = vec![mk_cfg("p1", serial_script("p1")), mk_cfg("p2", serial_script("p2")), mk_cfg("p3", serial_script("p3"))];
+  let serial_specs = resolve_plugin_builds(dir.path(), &serial_cfgs, &BuildRunOptions::default()).expect("resolve serial specs");
+
+  let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
+  let mut env_map = BTreeMap::new();
+  env_map.insert("CORDIS_TEST_ENV_VAR".into(), "forwarded-42".into());
+
+  let summary = build_all_plugins_with_signing_and_env(&serial_specs, Some(1), Some(Arc::new(kp.secret_key().clone())), Some(&env_map)).await;
+  assert!(summary.all_succeeded(), "expected all serial builds to succeed: {:?}", summary.outcomes);
+  assert_eq!(summary.outcomes.len(), 3);
+
+  for outcome in &summary.outcomes {
+    match outcome {
+      PluginBuildOutcome::Success(s) => {
+        assert!(s.signed, "plugin {} must be signed", s.id);
+        let sig_path = WasmSignatureEnvelope::sidecar_path_for(&s.output_path);
+        assert!(sig_path.is_file(), "signature sidecar must exist at {}", sig_path.display());
+        let env = WasmSignatureEnvelope::from_postcard(&std::fs::read(&sig_path).unwrap()).expect("decode signature envelope");
+        let wasm_bytes = std::fs::read(&s.output_path).unwrap();
+        let trust_store = WasmTrustStore::new().with_key(kp.public_key().clone());
+        trust_store.verify_envelope(&wasm_bytes, &env, Some(s.id.as_str())).expect("ML-DSA-65 sidecar signature must verify");
+      }
+      PluginBuildOutcome::Failed { id, error } => panic!("unexpected build failure for {id}: {error}"),
+    }
+  }
+
+  let env_recorded = std::fs::read_to_string(&env_log).expect("read env log");
+  for id in ["p1", "p2", "p3"] {
+    assert!(env_recorded.contains(&format!("{id}=forwarded-42")), "expected forwarded env for {id}, got:\n{env_recorded}");
+  }
+
+  // 2. Partial-failure aggregation: one succeeding plugin + one failing plugin.
+  let ok_out = dir.path().join("ok-plug.wasm");
+  let partial_cfgs = vec![mk_cfg("ok-plug", format!("cp '{}' '{}'", stub_wasm.display(), ok_out.display())), mk_cfg("fail-plug", "echo 'boom' >&2; exit 1".into())];
+  let partial_specs = resolve_plugin_builds(dir.path(), &partial_cfgs, &BuildRunOptions::default()).expect("resolve partial specs");
+  let partial = build_all_plugins_with_signing_and_env(&partial_specs, Some(2), None, None).await;
+  assert!(!partial.all_succeeded(), "partial failure summary must report all_succeeded() == false");
+  assert_eq!(partial.outcomes.len(), 2);
+  assert!(partial.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Success(s) if s.id == "ok-plug" && !s.signed)));
+  assert!(partial.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Failed { id, error } if id == "fail-plug" && error.to_string().contains("boom"))));
 }

@@ -21,6 +21,19 @@ fn test_loader() -> WasmPluginLoader {
   WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(WasmTrustPolicy::AllowUnsigned)
 }
 
+fn write_wasm_atomic(path: &Path, bytes: &[u8]) {
+  #[cfg(feature = "builder")]
+  {
+    cordis_cli::atomic_write_wasm(path, bytes).expect("atomic_write_wasm");
+  }
+  #[cfg(not(feature = "builder"))]
+  {
+    let tmp = path.with_extension("wasm.tmp");
+    std::fs::write(&tmp, bytes).expect("write temp wasm");
+    std::fs::rename(&tmp, path).expect("rename temp wasm");
+  }
+}
+
 async fn load_comp(loader: &WasmPluginLoader, path: &Path, man: &WasmPluginManifest, obs: Option<WasmPluginObserver>) -> Component {
   let compiled = loader.compile_file_with_manifest_async(path, man).await.expect("compile wasm");
   loader.into_component_with_manifest(compiled, man, obs).expect("into_component")
@@ -199,7 +212,7 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
   tokio::time::timeout(Duration::from_secs(4), ready_rx).await.expect("watcher ready timeout").expect("watcher ready signal");
 
   // Modify wasm -> debounced Reloaded event.
-  std::fs::write(&wasm_path, &wasm_v2).unwrap();
+  write_wasm_atomic(&wasm_path, &wasm_v2);
   let ev1 = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let env = rx.recv().await.unwrap();
@@ -219,7 +232,7 @@ async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
   ));
 
   // Re-write identical bytes -> digest-unchanged Skipped event.
-  std::fs::write(&wasm_path, &wasm_v2).unwrap();
+  write_wasm_atomic(&wasm_path, &wasm_v2);
   let ev2 = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let env = rx.recv().await.unwrap();
@@ -794,7 +807,7 @@ async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounc
   let mut burst_rx = hmr.subscribe();
   for build in 10..15u32 {
     let bytes = encode_postcard(&PluginVersion { version: format!("v{build}"), build }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&bytes, b"eb")).unwrap();
+    write_wasm_atomic(&wasm_path, &build_static_plugin_wasm(&bytes, b"eb"));
   }
   let first_reload = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
@@ -856,7 +869,7 @@ async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
         break;
       }
       let payload = if build % 2 == 1 { &wasm_a } else { &wasm_b };
-      std::fs::write(&wasm_path_c, payload).unwrap();
+      write_wasm_atomic(&wasm_path_c, payload);
       if tokio::time::timeout(Duration::from_millis(75), stop_rx.changed()).await.is_ok() {
         break;
       }
@@ -912,7 +925,7 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
   for i in 0..10u32 {
     std::fs::write(dir.path().join(format!("style_{i}.css")), format!("body {{ z-index: {i}; }}")).unwrap();
   }
-  std::fs::write(&wasm_path, build_static_plugin_wasm(&v2, b"e2")).unwrap();
+  write_wasm_atomic(&wasm_path, &build_static_plugin_wasm(&v2, b"e2"));
 
   let (saw_full_reload, saw_plugin_reloaded) = tokio::time::timeout(Duration::from_secs(5), async {
     let mut full = false;
@@ -1084,7 +1097,7 @@ async fn strict_hmr_reload_enforces_manifest_policy_overrides_digests_and_manife
   let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
   let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
   wait_watcher_ready(&watcher).await;
-  std::fs::write(&renamed_path, &v2_bytes).unwrap();
+  write_wasm_atomic(&renamed_path, &v2_bytes);
   let skipped = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let env = rx.recv().await.unwrap();
@@ -1183,7 +1196,7 @@ async fn register_seeds_initial_digest_and_skips_unchanged_watch_event() {
   wait_watcher_ready(&watcher).await;
 
   // Re-writing identical bytes immediately after register must skip without recompiling.
-  std::fs::write(&wasm_path, &wasm_v1).unwrap();
+  write_wasm_atomic(&wasm_path, &wasm_v1);
   let ev = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let env = rx.recv().await.unwrap();
