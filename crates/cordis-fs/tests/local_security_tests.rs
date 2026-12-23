@@ -780,6 +780,13 @@ async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() 
   use std::os::unix::fs::PermissionsExt;
   use std::os::unix::process::CommandExt;
 
+  struct ModeRestore(std::path::PathBuf, u32);
+  impl Drop for ModeRestore {
+    fn drop(&mut self) {
+      let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(self.1));
+    }
+  }
+
   let uid_out = Command::new("id").arg("-u").output().expect("run id -u");
   assert!(uid_out.status.success(), "id -u failed");
   let uid: u32 = String::from_utf8_lossy(&uid_out.stdout).trim().parse().expect("parse uid");
@@ -790,6 +797,7 @@ async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() 
       .args(["--exact", "local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root", "--nocapture"])
       .env("CORDIS_FS_UNPRIV_CHILD", "1")
       .uid(65534)
+      .gid(65534)
       .status()
       .expect("spawn unprivileged child test");
     assert!(status.success(), "unprivileged child test failed: {status}");
@@ -805,22 +813,18 @@ async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() 
   std::fs::write(&zero_file, b"locked").unwrap();
   std::fs::create_dir(&zero_dir).unwrap();
   std::fs::set_permissions(&zero_file, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let _restore_file = ModeRestore(zero_file.clone(), 0o600);
   std::fs::set_permissions(&zero_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+  let _restore_dir = ModeRestore(zero_dir.clone(), 0o700);
 
   // Verify the kernel genuinely returns EACCES when opening as a non-root user.
   assert_eq!(std::fs::File::open(&zero_file).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
   assert_eq!(std::fs::read_dir(&zero_dir).unwrap_err().kind(), std::io::ErrorKind::PermissionDenied);
 
   let (fs, _guard) = make_confined_fs(&inside);
-  let file_res = fs.set_permissions(file_url(&zero_file), 0o600).await;
-  let dir_res = fs.set_permissions(dir_url(&zero_dir), 0o700).await;
+  fs.set_permissions(file_url(&zero_file), 0o600).await.expect("confined set_permissions on 0o000 file must succeed as non-root");
+  fs.set_permissions(dir_url(&zero_dir), 0o700).await.expect("confined set_permissions on 0o000 dir must succeed as non-root");
 
-  // Ensure TempDir cleanup can remove entries even if assertions fail.
-  let _ = std::fs::set_permissions(&zero_file, std::fs::Permissions::from_mode(0o600));
-  let _ = std::fs::set_permissions(&zero_dir, std::fs::Permissions::from_mode(0o700));
-
-  file_res.expect("confined set_permissions on 0o000 file must succeed as non-root");
-  dir_res.expect("confined set_permissions on 0o000 dir must succeed as non-root");
   assert_eq!(std::fs::metadata(&zero_file).unwrap().permissions().mode() & 0o777, 0o600);
   assert_eq!(std::fs::metadata(&zero_dir).unwrap().permissions().mode() & 0o777, 0o700);
 }
@@ -846,12 +850,19 @@ async fn local_confined_set_permissions_rejects_symlink_and_trailing_slash_file(
   let escape_link = inside.join("escape_link");
   symlink(&outside_file, &escape_link).unwrap();
 
+  let loop_link = inside.join("loop_link");
+  symlink("loop_link", &loop_link).unwrap();
+
   let (fs, _guard) = make_confined_fs(&inside);
 
   // Escaping symlink must fail closed with InterceptDenied.
   let err = fs.set_permissions(file_url(&escape_link), 0o600).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::metadata(&outside_file).unwrap().permissions().mode() & 0o777, 0o644);
+
+  // Self-referential symlink loop (ELOOP) must fail closed.
+  let err = fs.set_permissions(file_url(&loop_link), 0o600).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InvalidPath);
 
   // Trailing slash on a regular file must fail with NotADirectory (ENOTDIR).
   let trailing_file_url = Url::parse(&format!("{}/", file_url(&inside_file))).unwrap();

@@ -272,6 +272,12 @@ async fn assert_no_event_matching(rx: &mut tokio::sync::mpsc::UnboundedReceiver<
 }
 
 #[cfg(unix)]
+async fn sync_watcher_with_sentinel(dir: &std::path::Path, rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, marker: &str, expected_suffix: &str) {
+  std::fs::write(dir.join(marker), b"sync").unwrap();
+  wait_for_event_suffix(rx, expected_suffix, Duration::from_secs(3)).await;
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlinks() {
   use std::os::unix::fs::symlink;
@@ -298,7 +304,7 @@ async fn watch_path_symlink_enforces_root_containment_for_external_nested_symlin
   // Because this symlink is outside `root`, it must NOT be registered as a root alias
   // and must NOT emit out-of-root URLs.
   symlink(ext_nested, ext.join("inner_link")).unwrap();
-  tokio::time::sleep(Duration::from_millis(80)).await;
+  sync_watcher_with_sentinel(ext, &mut ev_rx, "sync_inner_link.txt", "/link_ext/sync_inner_link.txt").await;
   std::fs::write(ext_nested.join("secret.txt"), b"hidden").unwrap();
 
   // Trigger a valid in-root event through link_ext to confirm the watcher is alive.
@@ -341,7 +347,7 @@ async fn watch_path_symlink_retarget_to_ancestor_cleans_up_old_external_watch() 
   let tmp_link = root.join("alias_tmp_swap");
   symlink(root, &tmp_link).unwrap();
   std::fs::rename(&tmp_link, &link_path).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_after_retarget.txt", "/sync_after_retarget.txt").await;
   while ev_rx.try_recv().is_ok() {}
 
   // Writing to the old external target must no longer emit events through `/alias/`.
@@ -381,7 +387,7 @@ async fn watch_path_directory_rename_out_cleans_up_nested_symlink_watches() {
 
   // Rename `container` out of `root` -> RenameMode::From must clean up nested aliases.
   std::fs::rename(&container, outside.join("container_moved")).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_after_move.txt", "/sync_after_move.txt").await;
   while ev_rx.try_recv().is_ok() {}
 
   // Edits to `ext` must no longer produce events under `root`.
@@ -419,7 +425,7 @@ async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
 
   // Remove the parent link -> child_link must still receive events (re-watched if needed).
   std::fs::remove_file(&parent_link).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_remove_parent.txt", "/sync_remove_parent.txt").await;
   while ev_rx.try_recv().is_ok() {}
 
   std::fs::write(ext_child.join("still_watched.txt"), b"child-ok").unwrap();
@@ -427,9 +433,9 @@ async fn watch_path_overlapping_external_targets_preserve_remaining_watches() {
 
   // Re-add parent_link, then remove child_link -> parent_link must still watch ext_child.
   symlink(ext_parent, &parent_link).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_readd_parent.txt", "/sync_readd_parent.txt").await;
   std::fs::remove_file(&child_link).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_remove_child.txt", "/sync_remove_child.txt").await;
   while ev_rx.try_recv().is_ok() {}
 
   std::fs::write(ext_child.join("via_parent.txt"), b"parent-ok").unwrap();
@@ -468,13 +474,13 @@ async fn watch_path_deleted_and_recreated_external_target_rewatches_cleanly() {
 
   // Delete external target so watched_targets prunes the stale watch.
   std::fs::remove_dir_all(&ext_target).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_after_delete.txt", "/sync_after_delete.txt").await;
 
   // Recreate external target and recreate symlink to re-register a fresh OS watch.
   std::fs::create_dir_all(&ext_target).unwrap();
   std::fs::remove_file(&link_path).unwrap();
   symlink(&ext_target, &link_path).unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  sync_watcher_with_sentinel(root, &mut ev_rx, "sync_after_recreate.txt", "/sync_after_recreate.txt").await;
   while ev_rx.try_recv().is_ok() {}
 
   std::fs::write(ext_target.join("v2.txt"), b"v2").unwrap();
