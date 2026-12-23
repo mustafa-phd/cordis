@@ -67,15 +67,14 @@ pub mod safe_open {
     }
     #[cfg(feature = "local")]
     pub(super) fn to_std_options(self) -> std::fs::OpenOptions {
+      #[cfg(unix)]
+      use std::os::unix::fs::OpenOptionsExt as _;
       let mut o = std::fs::OpenOptions::new();
       o.read(self.read).write(self.write).append(self.append).create(!self.create_new && self.create).create_new(self.create_new).truncate(self.truncate);
       #[cfg(unix)]
       {
-        use std::os::unix::fs::OpenOptionsExt as _;
         o.custom_flags(libc::O_NONBLOCK);
-        if let Some(m) = self.mode {
-          o.mode(m & 0o7777);
-        }
+        self.mode.into_iter().for_each(|m| _ = o.mode(m & 0o7777));
       }
       o
     }
@@ -85,9 +84,7 @@ pub mod safe_open {
       #[cfg(unix)]
       {
         o.custom_flags(if nofollow { libc::O_NOFOLLOW | libc::O_NONBLOCK } else { libc::O_NONBLOCK });
-        if let Some(m) = self.mode {
-          o.mode(m & 0o7777);
-        }
+        self.mode.into_iter().for_each(|m| _ = o.mode(m & 0o7777));
       }
       #[cfg(windows)]
       if nofollow {
@@ -307,12 +304,24 @@ mod imp {
   fn is_escape_err(e: &io::Error) -> bool {
     e.kind() == ErrorKind::CrossesDevices || is_eloop(e) || (e.kind() == ErrorKind::PermissionDenied && e.raw_os_error().is_none()) || (cfg!(windows) && e.kind() == ErrorKind::InvalidInput)
   }
+  fn denied(u: &Url, msg: &str) -> FsError {
+    fserr(FsErrorCode::InterceptDenied, u, msg)
+  }
+  fn not_dir(u: &Url) -> FsError {
+    fserr(FsErrorCode::NotADirectory, u, "expected dir")
+  }
+  fn is_dir_err(u: &Url) -> FsError {
+    fserr(FsErrorCode::IsADirectory, u, "is a directory")
+  }
+  fn inv(u: &Url, msg: &str) -> FsError {
+    fserr(FsErrorCode::InvalidPath, u, msg)
+  }
   fn map_conf_err(e: io::Error, u: &Url, op: Op) -> FsError {
-    if is_escape_err(&e) { fserr(FsErrorCode::InterceptDenied, u, "confinement blocked").with_cause(e) } else { io_err(e, u, op) }
+    if is_escape_err(&e) { denied(u, "confinement blocked").with_cause(e) } else { io_err(e, u, op) }
   }
   fn map_open_err(e: io::Error, u: &Url, op: Op, im: Option<&str>, conf: bool) -> FsError {
     match (im, e.kind()) {
-      _ if conf && is_escape_err(&e) => fserr(FsErrorCode::InterceptDenied, u, "confinement blocked").with_cause(e),
+      _ if conf && is_escape_err(&e) => denied(u, "confinement blocked").with_cause(e),
       (Some(exp), ErrorKind::NotFound) => mismatch(u, exp, "no entry").with_cause(e),
       (Some(exp), ErrorKind::IsADirectory) => mismatch(u, exp, "a directory").with_cause(e),
       _ => io_err(e, u, op),
@@ -322,8 +331,8 @@ mod imp {
     s.ends_with('/') || (cfg!(windows) && s.ends_with('\\'))
   }
   fn to_path(url: &Url) -> FsResult<(PathBuf, bool)> {
-    ensure(url.scheme() == "file", || fserr(FsErrorCode::InvalidPath, url, "expected file URL"))?;
-    let p = url.to_file_path().map_err(|()| fserr(FsErrorCode::InvalidPath, url, "invalid file URL"))?;
+    ensure(url.scheme() == "file", || inv(url, "expected file URL"))?;
+    let p = url.to_file_path().map_err(|()| inv(url, "invalid file URL"))?;
     let raw = p.as_os_str().to_string_lossy();
     Ok((p.clone(), has_trailing_sep(&raw) && p.parent().is_some()))
   }
@@ -333,13 +342,13 @@ mod imp {
     if t.is_empty() || t.len() == s.len() || (cfg!(windows) && t.ends_with(':')) { p.to_path_buf() } else { PathBuf::from(t) }
   }
   fn assert_file(trail: bool, u: &Url) -> FsResult<()> {
-    if trail { Err(fserr(FsErrorCode::IsADirectory, u, "is a directory")) } else { Ok(()) }
+    if trail { Err(is_dir_err(u)) } else { Ok(()) }
   }
   fn decode_os(s: &OsStr, u: &Url) -> FsResult<String> {
-    s.to_str().map(str::to_owned).ok_or_else(|| fserr(FsErrorCode::InvalidPath, u, "non-UTF-8 path"))
+    s.to_str().map(str::to_owned).ok_or_else(|| inv(u, "non-UTF-8 path"))
   }
   fn path_to_url(p: &Path, dir: bool, orig: &Url) -> FsResult<Url> {
-    let mut u = (if dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }).map_err(|()| fserr(FsErrorCode::InvalidPath, orig, "invalid path"))?;
+    let mut u = (if dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }).map_err(|()| inv(orig, "invalid path"))?;
     if dir {
       ensure_trailing_slash(&mut u);
     }
@@ -382,21 +391,21 @@ mod imp {
       ino: di.map(|(_, i)| i),
     }
   }
+  macro_rules! meta_to_stats {
+    ($m:expr, $mod:expr) => {{
+      let (m, ft) = ($m, $m.file_type());
+      #[cfg(unix)]
+      let (mode, di) = (m.mode() & 0o7777, Some((m.dev(), m.ino())));
+      #[cfg(not(unix))]
+      let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
+      build_stats(entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.len(), $mod, mode, di)
+    }};
+  }
   fn std_to_stats(m: &Metadata) -> Stats {
-    let ft = m.file_type();
-    #[cfg(unix)]
-    let (mode, di) = (m.mode() & 0o7777, Some((m.dev(), m.ino())));
-    #[cfg(not(unix))]
-    let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
-    build_stats(entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.len(), m.modified().ok(), mode, di)
+    meta_to_stats!(m, m.modified().ok())
   }
   fn cap_to_stats(m: &CapMetadata) -> Stats {
-    let ft = m.file_type();
-    #[cfg(unix)]
-    let (mode, di) = (m.mode() & 0o7777, Some((m.dev(), m.ino())));
-    #[cfg(not(unix))]
-    let (mode, di) = (if m.permissions().readonly() { 0o444 } else { 0o666 }, None);
-    build_stats(entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()), m.len(), m.modified().ok().map(cap_std::time::SystemTime::into_std), mode, di)
+    meta_to_stats!(m, m.modified().ok().map(cap_std::time::SystemTime::into_std))
   }
   fn mismatch(u: &Url, exp: &str, found: &str) -> FsError {
     fserr(FsErrorCode::VersionMismatch, u, format!("version mismatch: expected {exp:?}, found {found}"))
@@ -405,13 +414,13 @@ mod imp {
     tokio::task::spawn_blocking(f).await.map_err(|e| fserr(FsErrorCode::Unknown, u, format!("task failed: {e}")))?
   }
   pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf> {
-    let rel = path.strip_prefix(root).map_err(|_| fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"))?;
+    let rel = path.strip_prefix(root).map_err(|_| denied(url, "escapes confinement"))?;
     let mut clean = PathBuf::new();
     for c in rel.components() {
       match c {
         Component::Normal(s) => clean.push(s),
         Component::CurDir => {}
-        _ => return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement")),
+        _ => return Err(denied(url, "escapes confinement")),
       }
     }
     Ok(clean)
@@ -639,7 +648,7 @@ mod imp {
     }
   }
   fn ensure_dir_stats(st: &Stats, trail: bool, url: &Url) -> FsResult<()> {
-    if trail && st.entry_type != EntryType::Directory { Err(fserr(FsErrorCode::NotADirectory, url, "expected dir")) } else { Ok(()) }
+    if trail && st.entry_type != EntryType::Directory { Err(not_dir(url)) } else { Ok(()) }
   }
 
   fn open_root_handle(root: &Path, cache: Option<&RootCache>, url: &Url, op: Op) -> FsResult<CapHandle> {
@@ -651,7 +660,7 @@ mod imp {
   fn check_preopen_type(is_file: bool, is_dir: bool, url: &Url, im: Option<&str>) -> FsResult<()> {
     match (im, is_file, is_dir) {
       (Some(exp), false, _) => Err(mismatch(url, exp, if is_dir { "a directory" } else { "other type" })),
-      (None, _, true) => Err(fserr(FsErrorCode::IsADirectory, url, "is a directory")),
+      (None, _, true) => Err(is_dir_err(url)),
       (None, false, false) => Err(fserr(FsErrorCode::NotSupported, url, "non-regular file")),
       _ => Ok(()),
     }
@@ -938,13 +947,14 @@ mod imp {
   }
   impl DirIter {
     fn next_entry(&mut self, url: &Url) -> Option<FsResult<DirEntry>> {
+      macro_rules! step {
+        ($rd:expr, $map:expr) => {
+          $rd.next()?.and_then(|e| Ok((e.file_name(), e.file_type()?))).map(|(n, ft)| (n, entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()))).map_err($map)
+        };
+      }
       let raw = match self {
-        Self::Confined(rd) => {
-          rd.next()?.and_then(|e| Ok((e.file_name(), e.file_type()?))).map(|(n, ft)| (n, entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()))).map_err(|e| map_conf_err(e, url, Op::Other))
-        }
-        Self::Ambient(rd) => {
-          rd.next()?.and_then(|e| Ok((e.file_name(), e.file_type()?))).map(|(n, ft)| (n, entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink()))).map_err(|e| io_err(e, url, Op::Other))
-        }
+        Self::Confined(rd) => step!(rd, |e| map_conf_err(e, url, Op::Other)),
+        Self::Ambient(rd) => step!(rd, |e| io_err(e, url, Op::Other)),
       };
       Some(raw.and_then(|(n, entry_type)| Ok(DirEntry { name: decode_os(&n, url)?, entry_type })))
     }
@@ -1213,6 +1223,21 @@ mod imp {
     Read::by_ref(sf).take(to_read as u64).read_to_end(&mut buf).map_err(|e| io_err(e, url, Op::Read))?;
     Ok(buf)
   }
+  type BatchFn<S, T> = fn(S, &Url) -> FsResult<(VecDeque<FsResult<T>>, Option<S>)>;
+  fn batched_stream<S: Send + 'static, T: Send + 'static>(
+    state: S, initial: VecDeque<FsResult<T>>, url: Url, next_batch: BatchFn<S, T>,
+  ) -> std::pin::Pin<Box<dyn futures_util::Stream<Item = FsResult<T>> + Send>> {
+    Box::pin(stream::unfold((Some(state), initial, url), move |(st_opt, mut q, u)| async move {
+      if let Some(item) = q.pop_front() {
+        return Some((item, (st_opt, q, u)));
+      }
+      let (st, u_t) = (st_opt?, u.clone());
+      match spawn_fs(&u, move || next_batch(st, &u_t)).await {
+        Ok((mut batch, next_st)) => Some((batch.pop_front()?, (next_st, batch, u))),
+        Err(e) => Some((Err(e), (None, VecDeque::new(), u))),
+      }
+    }))
+  }
   fn open_for_write(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &TransferOptions) -> FsResult<(std::fs::File, Option<(u64, u64)>)> {
     let no_im = opts.if_match.is_none();
     let spec = SafeOpenOptions {
@@ -1323,37 +1348,26 @@ mod imp {
         })
         .await?;
         let Some((sf, rem)) = cont else { return Ok(ReadResult { stream: crate::bytes_stream(first), version: ver }) };
-        let rest = stream::unfold((Some(sf), rem, VecDeque::<Vec<u8>>::new(), url), |(sf_opt, mut rem, mut q, u)| async move {
-          if let Some(buf) = q.pop_front() {
-            return Some((Ok(buf), (sf_opt, rem, q, u)));
-          }
-          let (mut sf, u_t) = (sf_opt.filter(|_| rem > 0)?, u.clone());
-          match spawn_fs(&u, move || {
-            let (mut batch, mut eof) = (VecDeque::with_capacity(READ_BATCH_CHUNKS), false);
-            for _ in 0..READ_BATCH_CHUNKS {
-              let to_read = rem.min(CHUNK as u64) as usize;
-              if to_read == 0 {
-                break;
-              }
-              let buf = read_chunk_std(&mut sf, to_read, &u_t)?;
-              let n = buf.len();
-              if n > 0 {
-                (rem, _) = (rem.saturating_sub(n as u64), batch.push_back(buf));
-              }
-              if n < to_read {
-                (eof, _) = (true, ());
-                break;
-              }
+        let rest = batched_stream((sf, rem), VecDeque::from([Ok(first)]), url, |(mut sf, mut rem), u| {
+          let (mut batch, mut eof) = (VecDeque::with_capacity(READ_BATCH_CHUNKS), false);
+          for _ in 0..READ_BATCH_CHUNKS {
+            let to_read = rem.min(CHUNK as u64) as usize;
+            if to_read == 0 {
+              break;
             }
-            Ok(((!eof && rem > 0).then_some(sf), rem, batch))
-          })
-          .await
-          {
-            Ok((next_sf, rem_n, mut batch)) => Some((Ok(batch.pop_front()?), (next_sf, rem_n, batch, u))),
-            Err(e) => Some((Err(e), (None, 0, VecDeque::new(), u))),
+            let buf = read_chunk_std(&mut sf, to_read, u)?;
+            let n = buf.len();
+            if n > 0 {
+              (rem, _) = (rem.saturating_sub(n as u64), batch.push_back(Ok(buf)));
+            }
+            if n < to_read {
+              eof = true;
+              break;
+            }
           }
+          Ok((batch, (!eof && rem > 0).then_some((sf, rem))))
         });
-        Ok(ReadResult { stream: Box::pin(stream::once(async move { Ok(first) }).chain(rest)), version: ver })
+        Ok(ReadResult { stream: rest, version: ver })
       })
     }
     fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
@@ -1464,22 +1478,10 @@ mod imp {
         let Some(iter) = cont else {
           return Ok(Box::pin(stream::iter(first)) as DirEntryStream);
         };
-        let st = stream::unfold((Some(iter), first, url), |(iter_opt, mut q, u)| async move {
-          if let Some(item) = q.pop_front() {
-            return Some((item, (iter_opt, q, u)));
-          }
-          let (mut iter, u_t) = (iter_opt?, u.clone());
-          match spawn_fs(&u, move || {
-            let (batch, done) = read_dir_batch(&mut iter, &u_t, READDIR_BATCH);
-            Ok((batch, (!done).then_some(iter)))
-          })
-          .await
-          {
-            Ok((mut batch, next_iter)) => Some((batch.pop_front()?, (next_iter, batch, u))),
-            Err(e) => Some((Err(e), (None, VecDeque::new(), u))),
-          }
-        });
-        Ok(Box::pin(st) as DirEntryStream)
+        Ok(batched_stream(iter, first, url, |mut iter, u| {
+          let (batch, done) = read_dir_batch(&mut iter, u, READDIR_BATCH);
+          Ok((batch, (!done).then_some(iter)))
+        }))
       })
     }
     fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -1774,11 +1776,8 @@ pub mod watcher {
   fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
     if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
   }
-  fn permits_dir(pol: Option<&FsPolicy>, dir: &Path) -> bool {
-    pol.is_none_or(|p| Url::from_directory_path(dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
-  }
-  fn permits_file(pol: Option<&FsPolicy>, file: &Path) -> bool {
-    pol.is_none_or(|p| Url::from_file_path(file).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
+  fn permits_path(pol: Option<&FsPolicy>, path: &Path, is_dir: bool) -> bool {
+    pol.is_none_or(|p| path_url(path, is_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
   }
   fn evict_dir_subtree(set: &mut BTreeSet<PathBuf>, dir: &Path) -> Vec<PathBuf> {
     let rem: Vec<_> = set.range::<Path, _>((Bound::Included(dir), Bound::Unbounded)).take_while(|d| d.starts_with(dir)).cloned().collect();
@@ -1810,7 +1809,7 @@ pub mod watcher {
       };
       for (name, is_file, is_dir, is_sym) in items {
         let path = dir.join(&name);
-        if is_dir && permits_dir(pol, &path) {
+        if is_dir && permits_path(pol, &path, true) {
           known_dirs.insert(path.clone());
           stack.push((path, if cap.is_some() { rel.join(&name) } else { PathBuf::new() }));
         } else if is_sym && path.starts_with(root) {
@@ -1819,10 +1818,10 @@ pub mod watcher {
               let rr = resolve_rel_in_dir(&vd.dir, &vd.root, &vd.canon_root, &rel.join(&name), false, &u, false).ok()?.0;
               let ok = if rr.as_os_str().is_empty() { vd.dir.dir_metadata() } else { vd.dir.metadata(&rr) }.is_ok_and(|m| m.is_dir());
               let c = vd.canon_root.join(&rr);
-              (ok && permits_dir(pol, &c)).then_some(c)
+              (ok && permits_path(pol, &c, true)).then_some(c)
             })
           } else {
-            std::fs::canonicalize(&path).ok().filter(|c| permits_dir(pol, c) && std::fs::metadata(c).is_ok_and(|m| m.is_dir()))
+            std::fs::canonicalize(&path).ok().filter(|c| permits_path(pol, c, true) && std::fs::metadata(c).is_ok_and(|m| m.is_dir()))
           };
           links.extend(canon.map(|c| (path, c)));
         } else if is_file
@@ -1831,8 +1830,8 @@ pub mod watcher {
           && !name.to_str().is_some_and(is_temporary_file)
           && (pol.is_none()
             || match cap {
-              Some((vd, _)) => permits_file(pol, &vd.canon_root.join(&rel).join(&name)),
-              None => permits_file(pol, &path),
+              Some((vd, _)) => permits_path(pol, &vd.canon_root.join(&rel).join(&name), false),
+              None => permits_path(pol, &path, false),
             })
         {
           out.push(path);

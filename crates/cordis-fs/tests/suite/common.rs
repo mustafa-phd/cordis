@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -10,6 +12,28 @@ use cordis_fs::watcher::{WatchDisposer, Watcher};
 use futures_util::StreamExt;
 use url::Url;
 
+pub fn u(s: &str) -> Url {
+  Url::parse(s).expect("valid test URL")
+}
+
+pub fn assert_err<T>(res: FsResult<T>, expected: FsErrorCode) -> FsError {
+  match res {
+    Ok(_) => panic!("expected FsError({expected:?}), got Ok"),
+    Err(err) => {
+      assert_eq!(err.code, expected, "unexpected error: {err}");
+      err
+    }
+  }
+}
+
+#[cfg(feature = "memory")]
+pub fn mem_fs() -> (cordis_fs::Fs, Arc<cordis_fs::MemoryFs>) {
+  let fs = cordis_fs::Fs::with_base_url("memory:///").unwrap();
+  let mem = Arc::new(cordis_fs::MemoryFs::new());
+  fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+  (fs, mem)
+}
+
 #[cfg(feature = "local")]
 mod local_helpers {
   use std::path::{Path, PathBuf};
@@ -17,10 +41,24 @@ mod local_helpers {
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
 
-  use cordis_fs::{WatchEvent, Watcher};
+  use cordis_fs::{Fs, LocalFs, WatchEvent, Watcher};
   use url::Url;
 
   static DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+  pub fn local_fs() -> Fs {
+    let fs = Fs::new();
+    fs.mount("file:", Arc::new(LocalFs::new())).unwrap().detach();
+    fs
+  }
+
+  pub fn watch_events(watcher: &Arc<Watcher>) -> (tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, Box<dyn FnOnce() + Send>) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let unsub = watcher.on_event(move |ev| {
+      let _ = tx.send(ev);
+    });
+    (rx, unsub)
+  }
 
   pub struct TempDir {
     path: PathBuf,
@@ -39,6 +77,36 @@ mod local_helpers {
 
     pub fn path(&self) -> &Path {
       &self.path
+    }
+
+    pub fn join(&self, rel: impl AsRef<Path>) -> PathBuf {
+      self.path.join(rel)
+    }
+
+    pub fn mkdir(&self, rel: impl AsRef<Path>) -> PathBuf {
+      let p = self.path.join(rel);
+      std::fs::create_dir_all(&p).expect("create test dir");
+      p
+    }
+
+    pub fn write(&self, rel: impl AsRef<Path>, data: impl AsRef<[u8]>) -> PathBuf {
+      let p = self.path.join(rel);
+      if let Some(parent) = p.parent() {
+        std::fs::create_dir_all(parent).expect("create parent dir");
+      }
+      std::fs::write(&p, data).expect("write test file");
+      p
+    }
+
+    pub fn read(&self, rel: impl AsRef<Path>) -> Vec<u8> {
+      std::fs::read(self.path.join(rel)).expect("read test file")
+    }
+
+    #[cfg(unix)]
+    pub fn symlink(&self, target: impl AsRef<Path>, link_rel: impl AsRef<Path>) -> PathBuf {
+      let p = self.path.join(link_rel);
+      std::os::unix::fs::symlink(target, &p).expect("create test symlink");
+      p
     }
 
     pub fn url(&self, rel: &str) -> Url {
@@ -87,6 +155,15 @@ mod local_helpers {
     (confined, guard)
   }
 
+  #[cfg(unix)]
+  pub fn make_confined_pair(prefix: &str) -> (TempDir, PathBuf, PathBuf, Fs, cordis_fs::MountGuard) {
+    let base = TempDir::new(prefix);
+    let inside = base.mkdir("inside");
+    let outside = base.mkdir("outside");
+    let (fs, guard) = make_confined_fs(&inside);
+    (base, inside, outside, fs, guard)
+  }
+
   pub async fn wait_for_ready(watcher: &Arc<Watcher>) {
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
     let tx_cell = Arc::new(Mutex::new(Some(tx)));
@@ -109,6 +186,25 @@ mod local_helpers {
     })
     .await
     .unwrap_or_else(|_| panic!("timed out waiting for watch event ending with {suffix}"))
+  }
+
+  pub async fn wait_for_suffixes(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, suffixes: &[&str], timeout: Duration) -> Vec<WatchEvent> {
+    let mut seen = vec![false; suffixes.len()];
+    let mut recorded = Vec::new();
+    tokio::time::timeout(timeout, async {
+      while !seen.iter().all(|&s| s) {
+        let ev = rx.recv().await.expect("watch event channel closed");
+        for (i, suf) in suffixes.iter().enumerate() {
+          if ev.url.as_str().ends_with(suf) {
+            seen[i] = true;
+          }
+        }
+        recorded.push(ev);
+      }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for suffixes {suffixes:?} (seen={seen:?}), got: {recorded:?}"));
+    recorded
   }
 
   #[cfg(unix)]

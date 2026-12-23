@@ -6,11 +6,8 @@ mod common;
 #[macro_use]
 mod conformance;
 
-mod core_tests;
-mod filter_glob_tests;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod fs_tests;
+mod core_and_fs_tests;
+mod glob_walk_tests;
 
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
 mod local_ops_tests;
@@ -21,6 +18,3 @@ mod local_watcher_tests;
 
 #[cfg(all(feature = "memory", not(target_arch = "wasm32")))]
 mod memory_tests;
-
-#[cfg(not(target_arch = "wasm32"))]
-mod walk_glob_tests;
