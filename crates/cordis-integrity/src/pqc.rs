@@ -251,8 +251,10 @@ impl fmt::Debug for SessionKey {
 }
 
 impl SessionKey {
-  fn derive(shared: &[u8]) -> Self {
-    Self(*blake3_derive_key(ML_KEM_SESSION_KEY_CONTEXT, shared).as_bytes())
+  fn derive_and_zeroize(mut shared: [u8; 32]) -> Self {
+    let key = Self(*blake3_derive_key(ML_KEM_SESSION_KEY_CONTEXT, &shared).as_bytes());
+    zeroize_bytes(&mut shared);
+    key
   }
 
   pub fn tag(&self, message: &[u8]) -> [u8; 32] {
@@ -299,32 +301,25 @@ impl MlKem768Receiver {
   pub fn accept(&self, ciphertext: &[u8]) -> Result<SessionKey, IntegrityError> {
     let ct = ml_kem_768::CipherText::try_from_bytes(to_arr(ciphertext, "ML-KEM-768 ciphertext")?).map_err(|e| IntegrityError::BadCiphertext(e.to_string()))?;
     let ss = self.dk.try_decaps(&ct).map_err(|e| IntegrityError::BadCiphertext(e.to_string()))?;
-    let mut raw = ss.into_bytes();
-    let key = SessionKey::derive(&raw);
-    zeroize_bytes(&mut raw);
-    Ok(key)
+    Ok(SessionKey::derive_and_zeroize(ss.into_bytes()))
   }
+}
+
+fn parse_kem_ek(public: &[u8]) -> Result<ml_kem_768::EncapsKey, IntegrityError> {
+  ml_kem_768::EncapsKey::try_from_bytes(to_arr(public, "ML-KEM-768 public key")?).map_err(|e| IntegrityError::InvalidKey(e.to_string()))
 }
 
 /// Encapsulate a fresh session key for the owner of `public` (ML-KEM-768 encapsulation key).
 #[cfg(not(target_arch = "wasm32"))]
 pub fn offer(public: &[u8]) -> Result<(Vec<u8>, SessionKey), IntegrityError> {
-  let ek = ml_kem_768::EncapsKey::try_from_bytes(to_arr(public, "ML-KEM-768 public key")?).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
-  let (ss, ct) = ek.try_encaps().map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
-  let mut raw = ss.into_bytes();
-  let key = SessionKey::derive(&raw);
-  zeroize_bytes(&mut raw);
-  Ok((ct.into_bytes().to_vec(), key))
+  let (ss, ct) = parse_kem_ek(public)?.try_encaps().map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
+  Ok((ct.into_bytes().to_vec(), SessionKey::derive_and_zeroize(ss.into_bytes())))
 }
 
 /// Deterministic ML-KEM-768 encapsulation (usable on `wasm32`).
 pub fn offer_with_seed(public: &[u8], seed: [u8; ML_KEM_768_SEED_LEN]) -> Result<(Vec<u8>, SessionKey), IntegrityError> {
-  let ek = ml_kem_768::EncapsKey::try_from_bytes(to_arr(public, "ML-KEM-768 public key")?).map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
-  let (ss, ct) = ek.encaps_from_seed(&seed);
-  let mut raw = ss.into_bytes();
-  let key = SessionKey::derive(&raw);
-  zeroize_bytes(&mut raw);
-  Ok((ct.into_bytes().to_vec(), key))
+  let (ss, ct) = parse_kem_ek(public)?.encaps_from_seed(&seed);
+  Ok((ct.into_bytes().to_vec(), SessionKey::derive_and_zeroize(ss.into_bytes())))
 }
 
 // ---------------------------------------------------------------------------
@@ -358,11 +353,6 @@ impl TrustStore {
     Ok(id)
   }
 
-  pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Result<Self, IntegrityError> {
-    self.insert(pk)?;
-    Ok(self)
-  }
-
   pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
     self.keys.remove(id)
   }
@@ -394,6 +384,13 @@ impl TrustStore {
 
   pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
     (!self.revoked.contains(id)).then(|| self.keys.get(id)).flatten()
+  }
+
+  pub(crate) fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
+    if self.is_revoked(id) {
+      return Err(IntegrityError::RevokedKey(*id));
+    }
+    self.get(id).ok_or(IntegrityError::UntrustedKey(*id))
   }
 
   pub fn contains(&self, id: &Blake3Hash) -> bool {
@@ -447,17 +444,13 @@ impl TrustStore {
     if let Ok(store) = decode_postcard::<Self>(bytes) {
       return Ok(store);
     }
-    if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
-      let mut s = Self::new();
-      let _ = s.insert(pk);
-      return Ok(s);
-    }
-    if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
-      let mut s = Self::new();
-      let _ = s.insert(pk);
-      return Ok(s);
-    }
-    Err(IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))
+    let pk = decode_postcard::<MlDsa65PublicKey>(bytes)
+      .ok()
+      .or_else(|| MlDsa65PublicKey::try_from_slice(bytes).ok())
+      .ok_or_else(|| IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))?;
+    let mut s = Self::new();
+    let _ = s.insert(pk);
+    Ok(s)
   }
 }
 
@@ -529,19 +522,20 @@ pub struct SignedEnvelope<B> {
 }
 
 impl<B> SignedEnvelope<B> {
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
+  fn sign_with(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], deterministic: bool, digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
     let key_id = sk.key_id();
     let digest = digest_fn(version, &key_id, &body);
-    let signature = sk.sign(digest.as_bytes(), ctx)?;
+    let signature = sign_digest(sk, &digest, ctx, deterministic)?;
     Ok(Self { version, key_id, body, signature })
   }
 
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
+    Self::sign_with(sk, version, body, ctx, false, digest_fn)
+  }
+
   pub fn sign_deterministic(sk: &MlDsa65SecretKey, version: u16, body: B, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<Self, IntegrityError> {
-    let key_id = sk.key_id();
-    let digest = digest_fn(version, &key_id, &body);
-    let signature = sk.sign_deterministic(digest.as_bytes(), ctx)?;
-    Ok(Self { version, key_id, body, signature })
+    Self::sign_with(sk, version, body, ctx, true, digest_fn)
   }
 
   pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError>
@@ -570,10 +564,6 @@ impl<B> SignedEnvelope<B> {
   }
 
   pub fn verify_with_trust_store(&self, store: &TrustStore, expected_version: u16, ctx: &[u8], digest_fn: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash) -> Result<(), IntegrityError> {
-    if store.is_revoked(&self.key_id) {
-      return Err(IntegrityError::RevokedKey(self.key_id));
-    }
-    let pk = store.get(&self.key_id).ok_or(IntegrityError::UntrustedKey(self.key_id))?;
-    self.verify_with_key(pk, expected_version, ctx, digest_fn)
+    self.verify_with_key(store.resolve_key(&self.key_id)?, expected_version, ctx, digest_fn)
   }
 }

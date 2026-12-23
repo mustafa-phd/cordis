@@ -44,9 +44,6 @@ pub enum IntegrityError {
   EntryHashMismatch { index: usize, expected: Blake3Hash, actual: Blake3Hash },
   DigestMismatch { label: String, expected: Blake3Hash, actual: Blake3Hash },
   LimitExceeded { kind: &'static str, limit: usize, actual: usize },
-  Truncated { offset: usize },
-  ForgedCheckpoint { height: u64 },
-  Io(String),
 }
 
 impl fmt::Display for IntegrityError {
@@ -67,13 +64,6 @@ impl fmt::Display for IntegrityError {
       Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
       Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
       Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
-      Self::Truncated { offset } => {
-        write!(f, "ledger stream truncated at byte offset {offset}")
-      }
-      Self::ForgedCheckpoint { height } => {
-        write!(f, "forged ledger checkpoint at height {height}")
-      }
-      Self::Io(m) => write!(f, "integrity I/O error: {m}"),
     }
   }
 }

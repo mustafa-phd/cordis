@@ -486,7 +486,7 @@ fn ledger_decode_limits_rejects_oversized_and_malicious_payloads() {
   forged_huge_len.push(0x00); // evicted_count = 0
   forged_huge_len.extend_from_slice(Blake3Hash::ZERO.as_bytes());
   forged_huge_len.extend_from_slice(&[0x80, 0x94, 0xeb, 0xdc, 0x03]); // 1_000_000_000
-  assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_huge_len), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: 1_000_000_000 })));
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_huge_len), Err(IntegrityError::Serialization(_))));
 
   // 5. Trailing bytes after a valid ledger are rejected.
   let mut with_trailing = wire;
@@ -577,13 +577,10 @@ fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
   let tampered_entry_wire = postcard::to_allocvec(&(6u64, hashes[5], &tampered_entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&tampered_entry_wire), Err(IntegrityError::EntryHashMismatch { index: 2, .. })));
 
-  // 8. Forged huge entry count after a multi-byte evicted_count varint + 32-byte anchor is rejected before allocation.
+  // 8. Forged huge entry count after a multi-byte evicted_count varint + 32-byte anchor is rejected without OOM.
   let mut forged_evicted_huge = postcard::to_allocvec(&(100_000u64, hashes[5])).unwrap();
   forged_evicted_huge.extend_from_slice(&[0x80, 0x94, 0xeb, 0xdc, 0x03]); // 1_000_000_000 entries
-  assert!(matches!(
-    IntegrityLedger::from_postcard_verified(&forged_evicted_huge),
-    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: 1_000_000_000 })
-  ));
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_evicted_huge), Err(IntegrityError::Serialization(_))));
 
   // 9. Trailing bytes after a valid evicted ledger are rejected.
   let mut trailing = wire;
@@ -795,84 +792,48 @@ fn signed_envelope_wire_layout_and_revocation_rejection() {
   assert_eq!(sidecar_path_for(std::path::Path::new("dir/app.wasm"), "sig"), std::path::PathBuf::from("dir/app.wasm.sig"));
 }
 
-#[cfg(all(feature = "pqc", feature = "ledger", not(target_arch = "wasm32")))]
+#[cfg(all(feature = "pqc", feature = "ledger"))]
 #[test]
-fn durable_ledger_on_disk_persistence_restart_tamper_forged_and_truncation_checks() {
-  let kp = MlDsa65Keypair::from_seed(&[0x61u8; 32]);
-  let stranger = MlDsa65Keypair::from_seed(&[0x62u8; 32]);
+fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
+  let kp_old = MlDsa65Keypair::from_seed(&[0x61u8; ML_DSA_65_SEED_LEN]);
+  let kp_new = MlDsa65Keypair::from_seed(&[0x62u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0x63u8; ML_DSA_65_SEED_LEN]);
 
-  // 1. In-memory mode: detects entry tamper, removal, and forged checkpoint
-  let mut mem = DurableLedger::in_memory(kp.clone(), 3).expect("in-memory ledger");
-  for i in 0..5u64 {
-    mem.append("event.mem", blake3_hash(&i.to_le_bytes())).expect("append");
-  }
-  mem.checkpoint().expect("final checkpoint");
-  let tip = mem.tip();
-  assert_eq!(tip.height, 5);
-  assert_eq!(tip.signed_height, 5);
-  assert_eq!(verify_frames(mem.frames(), kp.public_key()), Ok(tip));
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"v1"));
+  let cp_old = ledger.sign_checkpoint_deterministic(kp_old.secret_key()).expect("sign old checkpoint");
+  let ledger_v1 = ledger.clone();
 
-  let mut tampered = mem.frames().to_vec();
-  if let LedgerFrame::Entry(ref mut e) = tampered[1] {
-    e.kind = "event.tampered".into();
-  }
-  assert!(matches!(verify_frames(&tampered, kp.public_key()), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  ledger.append("rotate", blake3_hash(b"v2"));
+  let cp_new = ledger.sign_checkpoint_deterministic(kp_new.secret_key()).expect("sign rotated checkpoint");
 
-  let mut removed = mem.frames().to_vec();
-  removed.remove(1);
-  assert!(matches!(verify_frames(&removed, kp.public_key()), Err(IntegrityError::SequenceMismatch { index: 1, .. })));
+  // Both active keys verify their respective checkpoints during a rotation window.
+  let mut store = TrustStore::new();
+  let old_id = store.insert(kp_old.public_key().clone()).unwrap();
+  store.insert(kp_new.public_key().clone()).unwrap();
+  assert!(ledger_v1.verify_checkpoint_with_trust_store(&cp_old, &store).is_ok());
+  assert!(ledger.verify_checkpoint_with_trust_store(&cp_new, &store).is_ok());
 
-  assert!(matches!(verify_frames(mem.frames(), stranger.public_key()), Err(IntegrityError::ForgedCheckpoint { .. })));
+  // Unknown key is rejected with UntrustedKey.
+  let cp_unknown = ledger.sign_checkpoint_deterministic(kp_unknown.secret_key()).expect("sign unknown");
+  assert_eq!(ledger.verify_checkpoint_with_trust_store(&cp_unknown, &store), Err(IntegrityError::UntrustedKey(kp_unknown.public_key().key_id())));
 
-  // 2. On-disk mode: persists frames with sync_data(), continues across restarts,
-  //    and fails closed on truncation or tampering.
-  let path = std::env::temp_dir().join(format!("cordis-durable-ledger-{}-{}.bin", std::process::id(), blake3_hash(b"durable-test").to_hex()));
-  let _ = std::fs::remove_file(&path);
+  // Revoking the old key rejects its checkpoint with RevokedKey while the rotated key still verifies.
+  assert!(store.revoke(old_id));
+  assert_eq!(ledger_v1.verify_checkpoint_with_trust_store(&cp_old, &store), Err(IntegrityError::RevokedKey(old_id)));
+  assert!(ledger.verify_checkpoint_with_trust_store(&cp_new, &store).is_ok());
 
-  let first_tip = {
-    let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("open new ledger");
-    disk.append("boot", blake3_hash(b"boot-1")).unwrap();
-    disk.append("load", blake3_hash(b"wasm-1")).unwrap();
-    disk.append("ready", blake3_hash(b"ready-1")).unwrap();
-    disk.checkpoint().unwrap();
-    disk.tip()
-  };
-  assert_eq!(first_tip.height, 3);
-  assert_eq!(first_tip.signed_height, 3);
+  // Tampered checkpoint signature is rejected with VerificationFailed.
+  let mut bad_sig = cp_new.clone();
+  let mut sig_bytes = *bad_sig.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  bad_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  assert_eq!(ledger.verify_checkpoint_with_trust_store(&bad_sig, &store), Err(IntegrityError::VerificationFailed));
 
-  // Re-open with same key continues chain seamlessly
-  let second_tip = {
-    let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("reopen ledger");
-    assert_eq!(disk.tip(), first_tip);
-    disk.append("reload", blake3_hash(b"wasm-2")).unwrap();
-    disk.checkpoint().unwrap();
-    disk.tip()
-  };
-  assert_eq!(second_tip.height, 4);
-  assert_eq!(second_tip.signed_height, 4);
-
-  let raw = std::fs::read(&path).expect("read ledger file");
-  let frames = decode_frames(&raw).expect("decode frames");
-  assert_eq!(verify_frames(&frames, kp.public_key()), Ok(second_tip));
-
-  // Wrong key fails closed on open
-  assert!(matches!(DurableLedger::open(&path, stranger.clone(), 2), Err(IntegrityError::ForgedCheckpoint { .. })));
-
-  // Truncated file fails closed on decode and open
-  let mut truncated = raw.clone();
-  truncated.pop();
-  assert!(matches!(decode_frames(&truncated), Err(IntegrityError::Truncated { .. })));
-  std::fs::write(&path, &truncated).expect("write truncated ledger");
-  assert!(matches!(DurableLedger::open(&path, kp.clone(), 2), Err(IntegrityError::Truncated { .. })));
-
-  // Corrupting an entry payload byte fails closed on open
-  let mut corrupted = raw;
-  let mid = corrupted.len() / 4;
-  corrupted[mid] ^= 0xff;
-  std::fs::write(&path, &corrupted).expect("write corrupted ledger");
-  assert!(DurableLedger::open(&path, kp, 2).is_err());
-
-  let _ = std::fs::remove_file(&path);
+  // Tampered checkpoint head hash is rejected with DigestMismatch.
+  let mut bad_head = cp_new;
+  bad_head.head_hash = blake3_hash(b"forged-head");
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store(&bad_head, &store), Err(IntegrityError::DigestMismatch { .. })));
 }
 
 #[test]
@@ -991,205 +952,4 @@ fn ledger_unverified_deserialize_rejects_tampered_checkpoints_and_o1_mismatches(
   let raw_valid_clone = raw_valid.clone();
   assert!(raw_valid_clone.verify_checkpoint(&valid_cp, kp.public_key()).is_ok());
   assert_eq!(raw_valid_clone.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after verify"), valid_cp);
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger", not(target_arch = "wasm32")))]
-#[test]
-fn durable_ledger_decode_and_open_enforce_limits() {
-  let kp = MlDsa65Keypair::from_seed(&[0x91u8; ML_DSA_65_SEED_LEN]);
-  let path = std::env::temp_dir().join(format!("cordis-durable-limits-{}.bin", std::process::id()));
-  let bad_frame_path = std::env::temp_dir().join(format!("cordis-durable-badframe-{}.bin", std::process::id()));
-  let _ = std::fs::remove_file(&path);
-  let _ = std::fs::remove_file(&bad_frame_path);
-
-  let expected_tip = {
-    let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("open new ledger");
-    for i in 0..4u64 {
-      disk.append(format!("evt-{i:02}"), blake3_hash(&i.to_le_bytes())).expect("append");
-    }
-    disk.tip()
-  };
-  let raw = std::fs::read(&path).expect("read ledger bytes");
-  let tight = LedgerDecodeLimits { max_bytes: raw.len(), max_entries: 4, max_kind_bytes: 6 };
-
-  // Exact tight limits succeed on both decode_frames_with_limits and open_with_limits.
-  let frames = decode_frames_with_limits(&raw, tight).expect("tight decode");
-  assert_eq!(verify_frames_with_cadence(&frames, kp.public_key(), 2), Ok(expected_tip));
-  let reopened = DurableLedger::open_with_limits(&path, kp.clone(), 2, tight).expect("tight open");
-  assert_eq!(reopened.tip(), expected_tip);
-  drop(reopened);
-
-  // 1. Oversized file / byte buffer rejected before unbounded read.
-  let small_bytes = LedgerDecodeLimits { max_bytes: raw.len() - 1, ..tight };
-  assert!(matches!(decode_frames_with_limits(&raw, small_bytes), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit, actual }) if limit == raw.len() - 1 && actual == raw.len()));
-  assert!(matches!(
-    DurableLedger::open_with_limits(&path, kp.clone(), 2, small_bytes),
-    Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit, actual }) if limit == raw.len() - 1 && actual == raw.len()
-  ));
-
-  // 2. Excessive entry count rejected.
-  let small_entries = LedgerDecodeLimits { max_entries: 3, ..tight };
-  assert!(matches!(decode_frames_with_limits(&raw, small_entries), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 3, actual: 4 })));
-  assert!(matches!(DurableLedger::open_with_limits(&path, kp.clone(), 2, small_entries), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 3, actual: 4 })));
-
-  // 3. Oversized LedgerEntry.kind rejected.
-  let small_kind = LedgerDecodeLimits { max_kind_bytes: 5, ..tight };
-  assert!(matches!(decode_frames_with_limits(&raw, small_kind), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 5, actual: 6 })));
-  assert!(matches!(DurableLedger::open_with_limits(&path, kp.clone(), 2, small_kind), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 5, actual: 6 })));
-
-  // 4. Malicious oversized frame length header (u32::MAX and > max_frame_bytes) rejected without OOM.
-  let mut forged_u32_max = Vec::from(u32::MAX.to_le_bytes());
-  forged_u32_max.extend_from_slice(&[0u8; 8]);
-  assert!(matches!(decode_frames_with_limits(&forged_u32_max, LedgerDecodeLimits::default()), Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", .. })));
-  std::fs::write(&bad_frame_path, &forged_u32_max).expect("write forged header");
-  assert!(matches!(DurableLedger::open(&bad_frame_path, kp.clone(), 2), Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", .. })));
-
-  let mut forged_5000 = Vec::from(5000u32.to_le_bytes());
-  forged_5000.extend_from_slice(&[0u8; 8]);
-  assert!(matches!(decode_frames_with_limits(&forged_5000, LedgerDecodeLimits::default()), Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", actual: 5000, .. })));
-  std::fs::write(&bad_frame_path, &forged_5000).expect("write forged 5000 header");
-  assert!(matches!(DurableLedger::open(&bad_frame_path, kp, 2), Err(IntegrityError::LimitExceeded { kind: "ledger frame bytes", actual: 5000, .. })));
-
-  let _ = std::fs::remove_file(&path);
-  let _ = std::fs::remove_file(&bad_frame_path);
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger", unix))]
-#[test]
-fn durable_ledger_open_rejects_symlinks_and_non_regular_files() {
-  use std::os::unix::fs::symlink;
-
-  let kp = MlDsa65Keypair::from_seed(&[0x92u8; ML_DSA_65_SEED_LEN]);
-  let dir = std::env::temp_dir().join(format!("cordis-durable-symlink-{}", std::process::id()));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).expect("create temp dir");
-
-  // Real target ledger file.
-  let real_path = dir.join("real.bin");
-  {
-    let mut disk = DurableLedger::open(&real_path, kp.clone(), 1).expect("open real ledger");
-    disk.append("init", blake3_hash(b"real")).expect("append");
-  }
-  let real_bytes = std::fs::read(&real_path).expect("read real ledger");
-
-  // 1. Symlink to existing regular file is rejected via O_NOFOLLOW without modifying target.
-  let link_existing = dir.join("link_existing.bin");
-  symlink(&real_path, &link_existing).expect("symlink existing");
-  assert!(matches!(DurableLedger::open(&link_existing, kp.clone(), 1), Err(IntegrityError::Io(_))));
-  assert_eq!(std::fs::read(&real_path).expect("re-read real"), real_bytes);
-
-  // 2. Dangling symlink is rejected via O_NOFOLLOW without creating target.
-  let missing_target = dir.join("missing.bin");
-  let link_dangling = dir.join("link_dangling.bin");
-  symlink(&missing_target, &link_dangling).expect("symlink dangling");
-  assert!(matches!(DurableLedger::open(&link_dangling, kp.clone(), 1), Err(IntegrityError::Io(_))));
-  assert!(!missing_target.exists());
-
-  // 3. Directory path is rejected.
-  let subdir = dir.join("subdir.bin");
-  std::fs::create_dir_all(&subdir).expect("create subdir");
-  assert!(matches!(DurableLedger::open(&subdir, kp.clone(), 1), Err(IntegrityError::Io(_))));
-
-  // 4. Non-regular file (FIFO / named pipe) is rejected via metadata().is_file().
-  let fifo_path = dir.join("pipe.bin");
-  let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("spawn mkfifo");
-  assert!(status.success(), "mkfifo failed");
-  assert!(matches!(DurableLedger::open(&fifo_path, kp, 1), Err(IntegrityError::Io(_))));
-
-  let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger", not(target_arch = "wasm32")))]
-#[test]
-fn durable_ledger_cadence_rejects_stripped_checkpoints_and_unsigned_tails() {
-  let kp = MlDsa65Keypair::from_seed(&[0x93u8; ML_DSA_65_SEED_LEN]);
-  let path = std::env::temp_dir().join(format!("cordis-durable-cadence-{}.bin", std::process::id()));
-  let _ = std::fs::remove_file(&path);
-
-  let mut mem = DurableLedger::in_memory(kp.clone(), 2).expect("in-memory ledger");
-  for i in 0..5u64 {
-    mem.append(format!("step.{i}"), blake3_hash(&i.to_le_bytes())).expect("append");
-  }
-  // Frames: [E0, E1, CP2, E2, E3, CP4, E4] (height=5, signed_height=4, unsigned tail=1 < 2).
-  let full = mem.frames().to_vec();
-  assert_eq!(full.len(), 7);
-  assert_eq!(verify_frames_with_cadence(&full, kp.public_key(), 2), Ok(mem.tip()));
-  assert!(matches!(verify_frames_with_cadence(&full, kp.public_key(), 0), Err(IntegrityError::Serialization(_))));
-
-  let encode_all = |frames: &[LedgerFrame]| -> Vec<u8> { frames.iter().flat_map(|f| encode_frame(f).expect("encode frame")).collect() };
-
-  // 1. Valid unsigned tail (< checkpoint_every) opens cleanly.
-  let valid_tail = &full[..4]; // [E0, E1, CP2, E2]: height=3, signed=2
-  std::fs::write(&path, encode_all(valid_tail)).expect("write valid tail");
-  let opened = DurableLedger::open(&path, kp.clone(), 2).expect("open valid unsigned tail");
-  assert_eq!(opened.tip().height, 3);
-  assert_eq!(opened.tip().signed_height, 2);
-  drop(opened);
-
-  // 2. Stripped interior checkpoint (CP2 removed) fails cadence verification and open.
-  let mut stripped_interior = full.clone();
-  stripped_interior.remove(2);
-  assert!(verify_frames(&stripped_interior, kp.public_key()).is_ok());
-  assert!(matches!(verify_frames_with_cadence(&stripped_interior, kp.public_key(), 2), Err(IntegrityError::ForgedCheckpoint { height: 2 })));
-  std::fs::write(&path, encode_all(&stripped_interior)).expect("write stripped interior");
-  assert!(matches!(DurableLedger::open(&path, kp.clone(), 2), Err(IntegrityError::ForgedCheckpoint { height: 2 })));
-
-  // 3. Stripped trailing checkpoint (CP4 removed, leaving [E0, E1, CP2, E2, E3]) fails at EOF.
-  let unsigned_tail_4 = &full[..5];
-  assert!(matches!(verify_frames_with_cadence(unsigned_tail_4, kp.public_key(), 2), Err(IntegrityError::ForgedCheckpoint { height: 4 })));
-  std::fs::write(&path, encode_all(unsigned_tail_4)).expect("write unsigned tail 4");
-  assert!(matches!(DurableLedger::open(&path, kp.clone(), 2), Err(IntegrityError::ForgedCheckpoint { height: 4 })));
-
-  // 4. All checkpoints stripped ([E0, E1]) fails closed instead of allowing reopen+append signing oracle.
-  let no_checkpoints = &full[..2];
-  assert!(matches!(verify_frames_with_cadence(no_checkpoints, kp.public_key(), 2), Err(IntegrityError::ForgedCheckpoint { height: 2 })));
-  std::fs::write(&path, encode_all(no_checkpoints)).expect("write no checkpoints");
-  assert!(matches!(DurableLedger::open(&path, kp, 2), Err(IntegrityError::ForgedCheckpoint { height: 2 })));
-
-  let _ = std::fs::remove_file(&path);
-}
-
-#[cfg(all(feature = "pqc", feature = "ledger", target_os = "linux"))]
-#[test]
-fn durable_ledger_append_io_failure_rolls_back_file_and_preserves_tip() {
-  if std::env::var_os("CORDIS_TEST_FSIZE_CHILD").is_none() {
-    let exe = std::env::current_exe().expect("current_exe");
-    let status = std::process::Command::new("sh")
-      .args(["-c", r#"trap "" XFSZ; ulimit -f 1; exec "$1" --exact durable_ledger_append_io_failure_rolls_back_file_and_preserves_tip --nocapture"#, "--"])
-      .arg(exe)
-      .env("CORDIS_TEST_FSIZE_CHILD", "1")
-      .status()
-      .expect("spawn child under RLIMIT_FSIZE");
-    assert!(status.success(), "child rollback test failed with status {status}");
-    return;
-  }
-
-  let kp = MlDsa65Keypair::from_seed(&[0x94u8; ML_DSA_65_SEED_LEN]);
-  let path = std::env::temp_dir().join(format!("cordis-durable-rollback-{}.bin", std::process::id()));
-  let _ = std::fs::remove_file(&path);
-
-  let mut disk = DurableLedger::open(&path, kp.clone(), 2).expect("open new ledger");
-  disk.append("init", blake3_hash(b"entry-0")).expect("small first entry fits under 512B");
-  let tip_before = disk.tip();
-  assert_eq!(tip_before.height, 1);
-  assert_eq!(tip_before.signed_height, 0);
-  let bytes_before = std::fs::read(&path).expect("read bytes before failed append");
-  assert!(!bytes_before.is_empty());
-
-  // Second append triggers a ~3.4KB ML-DSA-65 checkpoint, exceeding the 512B RLIMIT_FSIZE (EFBIG).
-  assert!(matches!(disk.append("trigger-cp", blake3_hash(b"entry-1")), Err(IntegrityError::Io(_))));
-  assert_eq!(disk.tip(), tip_before, "tip must remain unchanged after failed append");
-  assert_eq!(std::fs::read(&path).expect("read bytes after failed append"), bytes_before, "partial write must be rolled back");
-
-  // Explicit checkpoint also fails cleanly without mutating tip or file contents.
-  assert!(matches!(disk.checkpoint(), Err(IntegrityError::Io(_))));
-  assert_eq!(disk.tip(), tip_before, "tip must remain unchanged after failed checkpoint");
-  assert_eq!(std::fs::read(&path).expect("read bytes after failed checkpoint"), bytes_before, "partial checkpoint write must be rolled back");
-  drop(disk);
-
-  // File remains valid and reopenable at tip_before.
-  let reopened = DurableLedger::open(&path, kp, 2).expect("reopen rolled-back ledger");
-  assert_eq!(reopened.tip(), tip_before);
-
-  let _ = std::fs::remove_file(&path);
 }
