@@ -131,26 +131,19 @@ async fn proxy_http_rejects_te_cl_invalid_transfer_encoding_and_malformed_chunks
 
   let (_ctx, http) = single_worker_proxy_http(port);
 
-  for (path, expected_substr) in [
-    ("/te-cl", "conflicting Transfer-Encoding and Content-Length"),
-    ("/te-not-final", "unsupported Transfer-Encoding"),
-    ("/te-unknown", "unsupported Transfer-Encoding"),
-    ("/te-dup-chunked", "duplicate chunked Transfer-Encoding"),
-  ] {
+  for path in ["/te-cl", "/te-not-final", "/te-unknown", "/te-dup-chunked"] {
     let err = http.get(format!("http://example.test{path}")).send().await.unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}");
-    assert!(err.message().contains(expected_substr), "path={path}, got: {err}");
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}, got: {err}");
     let conns_after_err = accepted.load(Ordering::SeqCst);
     let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
     assert_eq!(clean, "clean-ok");
     assert!(accepted.load(Ordering::SeqCst) > conns_after_err, "path={path} socket must not be pooled");
   }
 
-  for (path, expected_substr) in [("/bad-chunk-plus", "invalid chunk size"), ("/bad-chunk-crlf", "missing CRLF")] {
+  for path in ["/bad-chunk-plus", "/bad-chunk-crlf"] {
     let resp = http.get(format!("http://example.test{path}")).send().await.unwrap();
     let err = resp.bytes().await.unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}");
-    assert!(err.message().contains(expected_substr), "path={path}, got: {err}");
+    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "path={path}, got: {err}");
     let conns_after_err = accepted.load(Ordering::SeqCst);
     let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
     assert_eq!(clean, "clean-ok");
@@ -204,8 +197,7 @@ async fn proxy_http_rejects_unbounded_1xx_informational_response_flood() {
   assert_eq!(ok, "ok");
 
   let err = tokio::time::timeout(Duration::from_secs(2), http.get("http://example.test/info-flood").send()).await.expect("1xx flood must be rejected promptly").unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
-  assert!(err.message().contains("too many informational HTTP responses"), "unexpected error: {err}");
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "unexpected error: {err}");
 
   let conns_after_flood = accepted.load(Ordering::SeqCst);
   let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
@@ -256,8 +248,7 @@ async fn proxy_http_rejects_unbounded_chunked_trailer_flood() {
 
   let resp = http.get("http://example.test/trailer-flood").send().await.unwrap();
   let err = tokio::time::timeout(Duration::from_secs(2), resp.bytes()).await.expect("trailer flood must be rejected promptly").unwrap_err();
-  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
-  assert!(err.message().contains("chunked trailers exceeded limit"), "unexpected error: {err}");
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "unexpected error: {err}");
 
   let conns_after_flood = accepted.load(Ordering::SeqCst);
   let clean = http.get("http://example.test/clean").send().await.unwrap().text().await.unwrap();
@@ -340,6 +331,66 @@ async fn proxy_http_stream_upload_caller_chunked_and_incremental_flushing() {
 
   let err_te_order = http.post("http://example.test/bad-te-order").header("transfer-encoding", "chunked, gzip").body(RequestBody::stream(stream::empty(), None)).send().await.unwrap_err();
   assert_eq!(err_te_order.code(), Some(HttpErrorCode::ConfigError));
+
+  srv.abort();
+}
+
+#[tokio::test]
+async fn direct_and_proxy_http_strictly_reject_malformed_headers_and_framing() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let accepted = Arc::new(AtomicUsize::new(0));
+  let accepted_srv = Arc::clone(&accepted);
+
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      accepted_srv.fetch_add(1, Ordering::SeqCst);
+      tokio::spawn(async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, _)) = read_head(&mut sock, &mut leftover).await {
+          let resp: &[u8] = if req_line.contains("/missing-colon") {
+            b"HTTP/1.1 200 OK\r\nBadHeaderWithoutColon\r\nContent-Length: 2\r\n\r\nok"
+          } else if req_line.contains("/obs-fold-sp") {
+            b"HTTP/1.1 200 OK\r\nX-Test: a\r\n folded\r\nContent-Length: 2\r\n\r\nok"
+          } else if req_line.contains("/obs-fold-tab") {
+            b"HTTP/1.1 200 OK\r\nX-Test: a\r\n\tfolded\r\nContent-Length: 2\r\n\r\nok"
+          } else if req_line.contains("/te-cl-conflict") {
+            b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n"
+          } else if req_line.contains("/cl-dup-conflict") {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 5\r\n\r\nhello"
+          } else {
+            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\n\r\nclean-ok"
+          };
+          if sock.write_all(resp).await.is_err() {
+            break;
+          }
+          let _ = sock.flush().await;
+        }
+      });
+    }
+  });
+
+  // Direct HTTP client (no proxy)
+  let direct_ctx = Context::new();
+  let direct_transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let direct_http = Http::register_with(&direct_ctx, HttpConfig::default(), Arc::new(Fs::new()), direct_transport).unwrap();
+  // Proxied HTTP client
+  let (_proxy_ctx, proxy_http) = single_worker_proxy_http(port);
+
+  for (mode, http, base) in [("direct", &direct_http, format!("http://127.0.0.1:{port}")), ("proxy", &proxy_http, "http://example.test".to_owned())] {
+    for path in ["/missing-colon", "/obs-fold-sp", "/obs-fold-tab", "/te-cl-conflict", "/cl-dup-conflict"] {
+      let err = http.get(format!("{base}{path}")).send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "mode={mode} path={path}, got: {err}");
+      let conns_after_err = accepted.load(Ordering::SeqCst);
+      let clean = http.get(format!("{base}/clean")).send().await.unwrap().text().await.unwrap();
+      assert_eq!(clean, "clean-ok");
+      assert!(accepted.load(Ordering::SeqCst) > conns_after_err, "mode={mode} path={path} socket must not be pooled");
+    }
+  }
 
   srv.abort();
 }

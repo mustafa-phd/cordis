@@ -26,36 +26,17 @@ pub(crate) fn is_valid_http_token(s: &str) -> bool {
 pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
   s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
-fn hex_val(b: u8) -> Option<u8> {
-  match b {
-    b'0'..=b'9' => Some(b - b'0'),
-    b'a'..=b'f' => Some(b - b'a' + 10),
-    b'A'..=b'F' => Some(b - b'A' + 10),
-    _ => None,
-  }
-}
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  let bytes = input.as_bytes();
-  let Some(first) = memchr::memchr(b'%', bytes) else {
-    return Ok(input.to_owned());
-  };
-  let mut out = Vec::with_capacity(bytes.len());
-  out.extend_from_slice(&bytes[..first]);
-  let mut i = first;
-  while i < bytes.len() {
-    if bytes[i] == b'%' {
-      let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex_val), bytes.get(i + 2).copied().and_then(hex_val)) else {
-        return Err("malformed percent-encoding");
-      };
-      out.push((hi << 4) | lo);
-      i += 3;
-    } else {
-      let next = memchr::memchr(b'%', &bytes[i..]).map_or(bytes.len(), |rel| i + rel);
-      out.extend_from_slice(&bytes[i..next]);
-      i = next;
+  let b = input.as_bytes();
+  let mut i = 0;
+  while let Some(pos) = memchr::memchr(b'%', &b[i..]) {
+    let p = i + pos;
+    if b.get(p + 1).copied().and_then(cordis_core::hex_nibble).is_none() || b.get(p + 2).copied().and_then(cordis_core::hex_nibble).is_none() {
+      return Err("malformed percent-encoding");
     }
+    i = p + 3;
   }
-  String::from_utf8(out).map_err(|_| "invalid UTF-8")
+  cordis_fs::decode_percent_strict(input).ok_or("invalid UTF-8")
 }
 pub fn normalize_method(method: &str) -> Result<String, HttpError> {
   let m = method.trim().to_ascii_uppercase();
@@ -327,52 +308,101 @@ struct CompiledNoProxy {
   domain_ports: HashMap<String, Vec<u16>>,
   ips: HashSet<IpAddr>,
   ip_ports: HashSet<(IpAddr, u16)>,
-  v4_cidrs: Vec<(u32, u32)>,
-  v6_cidrs: Vec<(u128, u128)>,
+  v4_cidrs: HashMap<u32, HashSet<u32>>,
+  v6_cidrs: HashMap<u128, HashSet<u128>>,
   first_error: Option<(usize, &'static str)>,
+}
+
+fn parse_nonzero_port(s: &str) -> Result<u16, &'static str> {
+  match s.parse::<u16>() {
+    Ok(0) => Err("port must be non-zero"),
+    Ok(p) => Ok(p),
+    Err(_) => Err("invalid port number"),
+  }
 }
 
 impl CompiledNoProxy {
   fn compile(rules: Vec<String>) -> Self {
-    let mut out = Self { rules: Vec::new(), ..Self::default() };
+    let mut out = Self::default();
     for (i, raw) in rules.iter().enumerate() {
-      match parse_no_proxy_rule(raw) {
-        Ok(NoProxyRule::Any) => out.wildcard = true,
-        Ok(NoProxyRule::Host { domain, port }) => {
-          let lower = domain.to_ascii_lowercase();
-          if let Some(p) = port {
-            let ports = out.domain_ports.entry(lower).or_default();
-            if !ports.contains(&p) {
-              ports.push(p);
-            }
-          } else {
-            out.domains.insert(lower);
-          }
-        }
-        Ok(NoProxyRule::Ip { ip, port }) => {
-          if let Some(p) = port {
-            out.ip_ports.insert((ip, p));
-          } else {
-            out.ips.insert(ip);
-          }
-        }
-        Ok(NoProxyRule::Ipv4Cidr { net, prefix }) => {
-          let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
-          out.v4_cidrs.push((net & mask, mask));
-        }
-        Ok(NoProxyRule::Ipv6Cidr { net, prefix }) => {
-          let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
-          out.v6_cidrs.push((net & mask, mask));
-        }
-        Err(msg) => {
-          if out.first_error.is_none() {
-            out.first_error = Some((i, msg));
-          }
-        }
+      if let Err(msg) = out.add_rule(raw.trim())
+        && out.first_error.is_none()
+      {
+        out.first_error = Some((i, msg));
       }
     }
     out.rules = rules;
     out
+  }
+
+  fn add_rule(&mut self, s: &str) -> Result<(), &'static str> {
+    if s.is_empty() {
+      return Err("empty NO_PROXY rule");
+    }
+    if s == "*" {
+      self.wildcard = true;
+      return Ok(());
+    }
+    if let Some((addr_part, p_str)) = s.split_once('/') {
+      let ip = addr_part.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(addr_part).parse::<IpAddr>().map_err(|_| "invalid CIDR IP address")?;
+      let prefix = p_str.parse::<u8>().map_err(|_| "invalid CIDR prefix length")?;
+      match ip {
+        IpAddr::V4(v4) if prefix <= 32 => {
+          let mask = if prefix == 0 { 0u32 } else { !0u32 << (32 - prefix) };
+          self.v4_cidrs.entry(mask).or_default().insert(u32::from(v4) & mask);
+          return Ok(());
+        }
+        IpAddr::V6(v6) if prefix <= 128 => {
+          let mask = if prefix == 0 { 0u128 } else { !0u128 << (128 - prefix) };
+          self.v6_cidrs.entry(mask).or_default().insert(u128::from(v6) & mask);
+          return Ok(());
+        }
+        _ => return Err("CIDR prefix length out of range"),
+      }
+    }
+    let (host, port) = if let Some(rest) = s.strip_prefix('[') {
+      let (inside, after) = rest.split_once(']').ok_or("unclosed IPv6 bracket")?;
+      let ip = IpAddr::V6(inside.parse::<Ipv6Addr>().map_err(|_| "invalid IPv6 address")?);
+      let port = if after.is_empty() { None } else { Some(parse_nonzero_port(after.strip_prefix(':').ok_or("invalid trailing characters after IPv6 address")?)?) };
+      if let Some(p) = port {
+        self.ip_ports.insert((ip, p));
+      } else {
+        self.ips.insert(ip);
+      }
+      return Ok(());
+    } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
+      self.ips.insert(IpAddr::V6(v6));
+      return Ok(());
+    } else if let Some((h, p_str)) = s.rsplit_once(':') {
+      if h.contains(':') {
+        return Err("invalid IPv6 address");
+      }
+      (h, Some(parse_nonzero_port(p_str)?))
+    } else {
+      (s, None)
+    };
+    if let Ok(v4) = host.parse::<Ipv4Addr>() {
+      if let Some(p) = port {
+        self.ip_ports.insert((IpAddr::V4(v4), p));
+      } else {
+        self.ips.insert(IpAddr::V4(v4));
+      }
+      return Ok(());
+    }
+    let domain = host.trim_start_matches('.').trim_end_matches('.');
+    if domain.is_empty() || domain.bytes().any(|b| b <= 0x20 || b"/\\@*?[]".contains(&b)) {
+      return Err("invalid hostname in NO_PROXY rule");
+    }
+    let lower = domain.to_ascii_lowercase();
+    if let Some(p) = port {
+      let ports = self.domain_ports.entry(lower).or_default();
+      if !ports.contains(&p) {
+        ports.push(p);
+      }
+    } else {
+      self.domains.insert(lower);
+    }
+    Ok(())
   }
 }
 
@@ -380,27 +410,22 @@ impl CompiledNoProxy {
 pub struct NoProxy {
   compiled: Arc<CompiledNoProxy>,
 }
-
 impl Default for NoProxy {
   fn default() -> Self {
     Self { compiled: Arc::new(CompiledNoProxy::default()) }
   }
 }
-
 impl PartialEq for NoProxy {
   fn eq(&self, other: &Self) -> bool {
     Arc::ptr_eq(&self.compiled, &other.compiled) || self.compiled.rules == other.compiled.rules
   }
 }
-
 impl Eq for NoProxy {}
-
 impl fmt::Debug for NoProxy {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("NoProxy").field("rules", &self.compiled.rules).finish()
   }
 }
-
 impl Serialize for NoProxy {
   fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
     #[derive(Serialize)]
@@ -410,7 +435,6 @@ impl Serialize for NoProxy {
     NoProxyRef { rules: &self.compiled.rules }.serialize(serializer)
   }
 }
-
 impl<'de> Deserialize<'de> for NoProxy {
   fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
     #[derive(Deserialize)]
@@ -418,77 +442,8 @@ impl<'de> Deserialize<'de> for NoProxy {
       #[serde(default)]
       rules: Vec<String>,
     }
-    let wire = NoProxyWire::deserialize(deserializer)?;
-    Ok(Self::from_vec(wire.rules))
+    Ok(Self::from_vec(NoProxyWire::deserialize(deserializer)?.rules))
   }
-}
-
-#[derive(Clone, Copy)]
-enum NoProxyRule<'a> {
-  Any,
-  Host { domain: &'a str, port: Option<u16> },
-  Ip { ip: IpAddr, port: Option<u16> },
-  Ipv4Cidr { net: u32, prefix: u8 },
-  Ipv6Cidr { net: u128, prefix: u8 },
-}
-
-fn parse_no_proxy_rule(raw: &str) -> Result<NoProxyRule<'_>, &'static str> {
-  let s = raw.trim();
-  if s.is_empty() {
-    return Err("empty NO_PROXY rule");
-  }
-  if s == "*" {
-    return Ok(NoProxyRule::Any);
-  }
-  if let Some((addr_part, prefix_str)) = s.split_once('/') {
-    let addr_clean = addr_part.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(addr_part);
-    let ip = addr_clean.parse::<IpAddr>().map_err(|_| "invalid CIDR IP address")?;
-    let prefix = prefix_str.parse::<u8>().map_err(|_| "invalid CIDR prefix length")?;
-    return match ip {
-      IpAddr::V4(v4) if prefix <= 32 => Ok(NoProxyRule::Ipv4Cidr { net: u32::from(v4), prefix }),
-      IpAddr::V6(v6) if prefix <= 128 => Ok(NoProxyRule::Ipv6Cidr { net: u128::from(v6), prefix }),
-      _ => Err("CIDR prefix length out of range"),
-    };
-  }
-  let (host_part, port) = if let Some(rest) = s.strip_prefix('[') {
-    let Some((inside, after)) = rest.split_once(']') else {
-      return Err("unclosed IPv6 bracket");
-    };
-    let ip = inside.parse::<Ipv6Addr>().map_err(|_| "invalid IPv6 address")?;
-    let port = if after.is_empty() {
-      None
-    } else if let Some(p_str) = after.strip_prefix(':') {
-      let p = p_str.parse::<u16>().map_err(|_| "invalid port number")?;
-      if p == 0 {
-        return Err("port must be non-zero");
-      }
-      Some(p)
-    } else {
-      return Err("invalid trailing characters after IPv6 address");
-    };
-    return Ok(NoProxyRule::Ip { ip: IpAddr::V6(ip), port });
-  } else if let Ok(v6) = s.parse::<Ipv6Addr>() {
-    return Ok(NoProxyRule::Ip { ip: IpAddr::V6(v6), port: None });
-  } else if let Some((h, p_str)) = s.rsplit_once(':') {
-    if h.contains(':') {
-      return Err("invalid IPv6 address");
-    }
-    let p = p_str.parse::<u16>().map_err(|_| "invalid port number")?;
-    if p == 0 {
-      return Err("port must be non-zero");
-    }
-    (h, Some(p))
-  } else {
-    (s, None)
-  };
-  if let Ok(v4) = host_part.parse::<Ipv4Addr>() {
-    return Ok(NoProxyRule::Ip { ip: IpAddr::V4(v4), port });
-  }
-  let domain = host_part.trim_start_matches('.').trim_end_matches('.');
-  if domain.is_empty() || domain.bytes().any(|b| b <= 0x20 || b"/\\@*?[]".contains(&b)) {
-    return Err("invalid hostname in NO_PROXY rule");
-  }
-  Ok(NoProxyRule::Host { domain, port })
 }
 
 impl NoProxy {
@@ -501,22 +456,14 @@ impl NoProxy {
   pub fn from_string(raw: &str) -> Self {
     Self::from_vec(raw.split(',').map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).collect())
   }
-  pub fn from_rules<I, S>(rules: I) -> Self
-  where
-    I: IntoIterator<Item = S>,
-    S: Into<String>,
-  {
+  pub fn from_rules<I: IntoIterator<Item = S>, S: Into<String>>(rules: I) -> Self {
     Self::from_vec(rules.into_iter().map(Into::into).collect())
   }
   pub fn from_env() -> Self {
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      Self::from_env_with(|k| std::env::var(k).ok())
-    }
+    return Self::from_env_with(|k| std::env::var(k).ok());
     #[cfg(target_arch = "wasm32")]
-    {
-      Self::default()
-    }
+    Self::default()
   }
   pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
     lookup("NO_PROXY").filter(|v| !v.trim().is_empty()).or_else(|| lookup("no_proxy").filter(|v| !v.trim().is_empty())).map_or_else(Self::default, |v| Self::from_string(&v))
@@ -538,46 +485,32 @@ impl NoProxy {
     if c.rules.is_empty() {
       return false;
     }
-    let trimmed = host.trim();
-    let clean_host = trimmed.strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(trimmed).trim_end_matches('.');
-    if clean_host.is_empty() {
+    let clean = host.trim().strip_prefix('[').and_then(|v| v.strip_suffix(']')).unwrap_or(host.trim()).trim_end_matches('.');
+    if clean.is_empty() {
       return false;
     }
     if c.wildcard {
       return true;
     }
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-      if c.ips.contains(&ip) || port.is_some_and(|p| c.ip_ports.contains(&(ip, p))) {
-        return true;
-      }
-      return match ip {
-        IpAddr::V4(v4) => {
-          let bits = u32::from(v4);
-          c.v4_cidrs.iter().any(|&(net, mask)| (bits & mask) == net)
-        }
-        IpAddr::V6(v6) => {
-          let bits = u128::from(v6);
-          c.v6_cidrs.iter().any(|&(net, mask)| (bits & mask) == net)
-        }
-      };
+    if let Ok(ip) = clean.parse::<IpAddr>() {
+      return c.ips.contains(&ip)
+        || port.is_some_and(|p| c.ip_ports.contains(&(ip, p)))
+        || match ip {
+          IpAddr::V4(v4) => c.v4_cidrs.iter().any(|(&mask, nets)| nets.contains(&(u32::from(v4) & mask))),
+          IpAddr::V6(v6) => c.v6_cidrs.iter().any(|(&mask, nets)| nets.contains(&(u128::from(v6) & mask))),
+        };
     }
     if !c.domains.is_empty() || (port.is_some() && !c.domain_ports.is_empty()) {
-      let lower: std::borrow::Cow<'_, str> =
-        if clean_host.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(clean_host.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(clean_host) };
-      let mut candidate = lower.as_ref();
+      let lower: std::borrow::Cow<'_, str> = if clean.bytes().any(|b| b.is_ascii_uppercase()) { std::borrow::Cow::Owned(clean.to_ascii_lowercase()) } else { std::borrow::Cow::Borrowed(clean) };
+      let mut cand = lower.as_ref();
       loop {
-        if c.domains.contains(candidate) {
+        if c.domains.contains(cand) || port.is_some_and(|p| c.domain_ports.get(cand).is_some_and(|ps| ps.contains(&p))) {
           return true;
         }
-        if let Some(p) = port
-          && c.domain_ports.get(candidate).is_some_and(|ports| ports.contains(&p))
-        {
-          return true;
-        }
-        let Some((_, rest)) = candidate.split_once('.') else {
+        let Some((_, rest)) = cand.split_once('.') else {
           break;
         };
-        candidate = rest;
+        cand = rest;
       }
     }
     false
