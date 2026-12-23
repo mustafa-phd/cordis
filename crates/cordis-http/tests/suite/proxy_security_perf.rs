@@ -346,6 +346,94 @@ async fn proxy_http_stale_pooled_socket_retries_once_for_get_and_post() {
 }
 
 #[tokio::test]
+async fn proxy_http_stream_body_never_reuses_stale_pooled_socket() {
+  use bytes::Bytes;
+  use cordis_http::{HttpError, RequestBody};
+  use futures_util::stream;
+
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let proxy_addr = proxy_listener.local_addr().unwrap();
+  let conn_num = Arc::new(AtomicUsize::new(0));
+  let conn_num_srv = Arc::clone(&conn_num);
+
+  // Connection 1 serves a keep-alive GET response then immediately closes the idle socket.
+  // Connection 2 receives a chunked RequestBody::Stream POST and echoes the streamed body.
+  let proxy_srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = proxy_listener.accept().await else {
+        break;
+      };
+      let n = conn_num_srv.fetch_add(1, Ordering::SeqCst) + 1;
+      tokio::spawn(async move {
+        let mut leftover = Vec::new();
+        let Some((req_line, headers, mut body)) = read_one_request(&mut sock, &mut leftover).await else {
+          return;
+        };
+        let is_chunked = headers.iter().any(|(k, v)| k == "transfer-encoding" && v.eq_ignore_ascii_case("chunked"));
+        if is_chunked {
+          let mut tmp = [0u8; 4096];
+          loop {
+            while !leftover.windows(2).any(|w| w == b"\r\n") {
+              let Ok(read) = sock.read(&mut tmp).await else {
+                return;
+              };
+              if read == 0 {
+                return;
+              }
+              leftover.extend_from_slice(&tmp[..read]);
+            }
+            let pos = leftover.windows(2).position(|w| w == b"\r\n").unwrap();
+            let sz_str = std::str::from_utf8(&leftover[..pos]).unwrap().trim().to_owned();
+            leftover.drain(..pos + 2);
+            let sz = usize::from_str_radix(&sz_str, 16).unwrap();
+            if sz == 0 {
+              break;
+            }
+            while leftover.len() < sz + 2 {
+              let Ok(read) = sock.read(&mut tmp).await else {
+                return;
+              };
+              if read == 0 {
+                return;
+              }
+              leftover.extend_from_slice(&tmp[..read]);
+            }
+            body.extend_from_slice(&leftover[..sz]);
+            leftover.drain(..sz + 2);
+          }
+        }
+        let payload = format!("conn{n}:{req_line}:{}", String::from_utf8_lossy(&body));
+        let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{payload}", payload.len());
+        let _ = sock.write_all(resp.as_bytes()).await;
+        let _ = sock.flush().await;
+        let _ = sock.shutdown().await;
+      });
+    }
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap());
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let http = Http::register_with(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(format!("http://127.0.0.1:{}", proxy_addr.port()))), fs, transport).unwrap();
+
+  // Request 1 populates the proxy keep-alive pool; the server closes the idle socket right after.
+  let b1 = http.get("http://example.test/prime").send().await.unwrap().text().await.unwrap();
+  assert_eq!(b1, "conn1:GET http://example.test/prime HTTP/1.1:");
+
+  // Give the server's FIN a moment to arrive so the pooled socket is guaranteed stale.
+  tokio::time::sleep(Duration::from_millis(25)).await;
+
+  // Request 2 uses a non-replayable RequestBody::Stream; it must dial a fresh proxy connection
+  // instead of checking out the stale pooled socket and failing mid-stream.
+  let chunks = vec![Ok::<Bytes, HttpError>(Bytes::from_static(b"stream-")), Ok(Bytes::from_static(b"payload-ok"))];
+  let b2 = http.post("http://example.test/upload").body(RequestBody::stream(stream::iter(chunks), Some("text/plain".into()))).send().await.unwrap().text().await.unwrap();
+  assert_eq!(b2, "conn2:POST http://example.test/upload HTTP/1.1:stream-payload-ok");
+
+  proxy_srv.abort();
+}
+
+#[tokio::test]
 async fn proxy_http_chunked_trailers_and_eof_and_dropped_stream_pool_invariants() {
   let _tls_guard = crate::common::tls_cache_read_guard().await;
   let proxy_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

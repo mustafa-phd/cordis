@@ -11,11 +11,10 @@ use futures_util::stream::{self, Stream, StreamExt};
 use serde::{Serialize, de::DeserializeOwned};
 
 use crate::config::HttpHeaders;
+use crate::sse::SseStream;
 use crate::types::HttpError;
 
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Result<Bytes, HttpError>> + Send>>;
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) type BoxNtexByteStream = Pin<Box<dyn Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn ntex_bytes_to_bytes(b: ntex::util::Bytes) -> Bytes {
@@ -122,8 +121,6 @@ enum BodyInner {
   Empty,
   Buffered(Bytes),
   Stream(BoxByteStream),
-  #[cfg(not(target_arch = "wasm32"))]
-  NativeStream(BoxNtexByteStream),
 }
 type AbortGuard = Arc<dyn Any + Send + Sync>;
 
@@ -154,10 +151,6 @@ impl ResponseBody {
   }
   pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
     Self::wrap(BodyInner::Stream(Box::pin(s)))
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn from_ntex_stream<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
-    Self::wrap(BodyInner::NativeStream(Box::pin(s)))
   }
   pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
     self.max_body_bytes = max;
@@ -204,20 +197,6 @@ impl ResponseBody {
           Ok(chunk) => {
             seen = seen.saturating_add(chunk.len());
             let res = if max.is_some_and(|m| seen > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(chunk) };
-            Some((res, (s, c, g, seen)))
-          }
-          Err(e) => Some((Err(e), (s, c, g, seen))),
-        }
-      })),
-      #[cfg(not(target_arch = "wasm32"))]
-      Some(BodyInner::NativeStream(inner)) => Box::pin(stream::unfold((inner, cancelled, guard, 0usize), move |(mut s, c, g, mut seen)| async move {
-        if c.load(Ordering::Acquire) {
-          return None;
-        }
-        match s.next().await? {
-          Ok(chunk) => {
-            seen = seen.saturating_add(chunk.len());
-            let res = if max.is_some_and(|m| seen > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(ntex_bytes_to_bytes(chunk)) };
             Some((res, (s, c, g, seen)))
           }
           Err(e) => Some((Err(e), (s, c, g, seen))),
@@ -277,10 +256,6 @@ impl HttpResponse {
   pub fn streaming<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
     Self::with_body(s, t, ResponseBody::from_stream(st))
   }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn streaming_ntex<S: Stream<Item = Result<ntex::util::Bytes, HttpError>> + Send + 'static>(s: u16, t: impl Into<String>, st: S) -> Self {
-    Self::with_body(s, t, ResponseBody::from_ntex_stream(st))
-  }
   pub fn with_max_body_bytes(mut self, m: Option<usize>) -> Self {
     self.body.set_max_body_bytes(m);
     self
@@ -306,6 +281,12 @@ impl HttpResponse {
   }
   pub fn stream(&self) -> BoxByteStream {
     self.body.into_stream()
+  }
+  pub fn sse_stream(&self) -> SseStream {
+    SseStream::new(self.stream())
+  }
+  pub fn sse(self) -> SseStream {
+    self.sse_stream()
   }
   pub fn cancel(&self) {
     self.body.cancel()
@@ -634,15 +615,6 @@ pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpRespo
       let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
       let layers: Vec<LayerDec> = encs.iter().rev().map(|e| LayerDec::new(e)).collect();
       let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut layers_opt, mut comp_in, mut dec_out, mut seen_any)| async move {
-        let check = |c_in: usize, d_out: usize| -> Result<(), HttpError> {
-          if max_body.is_some_and(|m| d_out > m) {
-            Err(HttpError::decode_error("decompressed body exceeded max_body_bytes"))
-          } else if max_ratio.is_some_and(|r| d_out > c_in.max(1).saturating_mul(r).max(64 * 1024)) {
-            Err(HttpError::decode_error("decompressed body exceeded safety ratio"))
-          } else {
-            Ok(())
-          }
-        };
         layers_opt.as_ref()?;
         let step: Result<Option<Bytes>, HttpError> = async {
           loop {
@@ -670,7 +642,7 @@ pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpRespo
                 };
                 if !cur.is_empty() {
                   dec_out = dec_out.saturating_add(cur.len());
-                  check(comp_in, dec_out)?;
+                  DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
                   return Ok(Some(Bytes::from(cur)));
                 }
               }
@@ -690,7 +662,7 @@ pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpRespo
                   return Ok(None);
                 }
                 dec_out = dec_out.saturating_add(cur.len());
-                check(comp_in, dec_out)?;
+                DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
                 return Ok(Some(Bytes::from(cur)));
               }
             }

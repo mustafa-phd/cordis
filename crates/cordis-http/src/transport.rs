@@ -61,7 +61,7 @@ mod native {
 
   use super::{FetchFuture, HttpTransport};
   use crate::LruCache;
-  use crate::body::{HttpResponse, RequestBody};
+  use crate::body::{HttpResponse, RequestBody, ntex_bytes_to_bytes};
   use crate::config::{HttpHeaders, RedirectMode, ResolvedProxy, is_valid_http_field_value, is_valid_http_token, sanitize_parsed_url};
   use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
@@ -153,14 +153,7 @@ mod native {
       } else {
         resolve_addrs(req.host(), req.port()).await.map_err(io_e)?
       };
-      let mut last = None;
-      for addr in addrs {
-        match ntex::rt::tcp_connect(addr, ctx.st().clone()).await {
-          Ok(io) => return Ok(io),
-          Err(e) => last = Some(e),
-        }
-      }
-      Err(io_e(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses"))))
+      connect_any(addrs, ctx.st().clone()).await.map_err(io_e)
     }
   }
 
@@ -209,8 +202,7 @@ mod native {
     }
   }
 
-  async fn connect_tcp_addrs(host: &str, port: u16, cfg: SharedCfg) -> io::Result<Io<Base>> {
-    let addrs = resolve_addrs(host, port).await?;
+  async fn connect_any(addrs: Vec<SocketAddr>, cfg: SharedCfg) -> io::Result<Io<Base>> {
     let mut last = None;
     for addr in addrs {
       match ntex::rt::tcp_connect(addr, cfg.clone()).await {
@@ -221,52 +213,56 @@ mod native {
     Err(last.unwrap_or_else(|| io::Error::new(io::ErrorKind::AddrNotAvailable, "no addresses")))
   }
 
+  async fn connect_tcp_addrs(host: &str, port: u16, cfg: SharedCfg) -> io::Result<Io<Base>> {
+    connect_any(resolve_addrs(host, port).await?, cfg).await
+  }
+
   fn format_authority(host: &str, port: u16) -> String {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
   }
 
-  async fn read_http_head(io: &Io<Base>, max_bytes: usize) -> io::Result<Vec<u8>> {
+  async fn read_until_delim(io: &Io<Base>, delim: &[u8], max_bytes: usize, include_delim: bool, too_large: &'static str, eof_msg: &'static str) -> io::Result<Vec<u8>> {
     let mut scanned = 0usize;
+    let dlen = delim.len();
     loop {
       let found = io.with_read_dst(|src| {
-        let mut pos = scanned.saturating_sub(3);
-        while let Some(rel) = memchr::memchr(b'\r', &src[pos..]) {
+        let mut pos = scanned.saturating_sub(dlen - 1);
+        while let Some(rel) = memchr::memchr(delim[0], &src[pos..]) {
           let idx = pos + rel;
-          if idx + 4 <= src.len() && &src[idx..idx + 4] == b"\r\n\r\n" {
-            let end = idx + 4;
-            if end > max_bytes {
-              return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response header too large"));
+          if idx + dlen <= src.len() && &src[idx..idx + dlen] == delim {
+            let end = idx + dlen;
+            let check_len = if include_delim { end } else { idx };
+            if check_len > max_bytes {
+              return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
             }
-            let head = src[..end].to_vec();
+            let out = src[..check_len].to_vec();
             src.advance_to(end);
-            return Ok(Some(head));
+            return Ok(Some(out));
           }
           pos = idx + 1;
         }
         scanned = src.len();
         if src.len() > max_bytes {
-          return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP response header too large"));
+          return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
         }
         Ok(None)
       })?;
-      if let Some(head) = found {
-        return Ok(head);
+      if let Some(out) = found {
+        return Ok(out);
       }
       if io.read_more().await?.is_none() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF while reading HTTP response headers"));
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg));
       }
     }
   }
 
+  async fn read_http_head(io: &Io<Base>, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_until_delim(io, b"\r\n\r\n", max_bytes, true, "HTTP response header too large", "unexpected EOF while reading HTTP response headers").await
+  }
+
   async fn read_io_chunk(io: &Io<Base>, max_bytes: usize) -> io::Result<Option<NtexBytes>> {
     loop {
-      let chunk = io.with_read_dst(|src| {
-        if src.is_empty() {
-          return None;
-        }
-        let n = src.len().min(max_bytes);
-        Some(src.split_to(n))
-      });
+      let chunk = io.with_read_dst(|src| (!src.is_empty()).then(|| src.split_to(src.len().min(max_bytes))));
       if let Some(c) = chunk {
         return Ok(Some(c));
       }
@@ -277,39 +273,11 @@ mod native {
   }
 
   async fn read_io_line(io: &Io<Base>, max_bytes: usize) -> io::Result<String> {
-    let mut scanned = 0usize;
-    loop {
-      let found = io.with_read_dst(|src| {
-        let mut pos = scanned.saturating_sub(1);
-        while let Some(rel) = memchr::memchr(b'\r', &src[pos..]) {
-          let idx = pos + rel;
-          if idx + 2 <= src.len() && src[idx + 1] == b'\n' {
-            if idx > max_bytes {
-              return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk header line too large"));
-            }
-            let raw = &src[..idx];
-            if raw.iter().any(|&b| b == b'\r' || b == b'\n') {
-              return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bare CR/LF in chunked framing"));
-            }
-            let line = std::str::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in chunked framing"))?.to_owned();
-            src.advance_to(idx + 2);
-            return Ok(Some(line));
-          }
-          pos = idx + 1;
-        }
-        scanned = src.len();
-        if src.len() > max_bytes {
-          return Err(io::Error::new(io::ErrorKind::InvalidData, "chunk header line too large"));
-        }
-        Ok(None)
-      })?;
-      if let Some(line) = found {
-        return Ok(line);
-      }
-      if io.read_more().await?.is_none() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in chunked body"));
-      }
+    let raw = read_until_delim(io, b"\r\n", max_bytes, false, "chunk header line too large", "unexpected EOF in chunked body").await?;
+    if raw.iter().any(|&b| b == b'\r' || b == b'\n') {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bare CR/LF in chunked framing"));
     }
+    String::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in chunked framing"))
   }
 
   async fn read_io_exact(io: &Io<Base>, len: usize) -> io::Result<NtexBytes> {
@@ -772,6 +740,45 @@ mod native {
     dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), allow_loopback).await.map(Some).map_err(|e| ssrf_err(&e.sanitized_reason()))
   }
 
+  fn check_redirect_scheme(init: &FetchInit, url: &Url, url_str: &str, status: u16, headers: &HttpHeaders) -> Result<(), HttpError> {
+    if init.redirect == RedirectMode::Follow
+      && matches!(status, 301 | 302 | 303 | 307 | 308)
+      && let Some(loc) = headers.get("location")
+      && let Ok(next_url) = url.join(loc)
+      && !matches!(next_url.scheme(), "http" | "https")
+    {
+      return Err(HttpError::redirect_error(&init.method, url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
+    }
+    Ok(())
+  }
+
+  fn remaining_deadline(deadline: Option<Instant>, bt: Option<u64>, method: &str, url_str: &str) -> Result<Option<(Duration, u64)>, HttpError> {
+    match deadline {
+      Some(dl) => match dl.checked_duration_since(Instant::now()) {
+        Some(rem) if !rem.is_zero() => Ok(Some((rem, bt.unwrap_or(0)))),
+        _ => Err(HttpError::timeout(method, url_str, bt.unwrap_or(0))),
+      },
+      None => Ok(None),
+    }
+  }
+
+  fn response_from_rx(status: u16, status_text: String, url_str: String, headers: HttpHeaders, decl_len: Option<u64>, rx: mpsc::Receiver<Result<NtexBytes, HttpError>>) -> HttpResponse {
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item.map(ntex_bytes_to_bytes), rx)) });
+    let mut out = HttpResponse::streaming(status, status_text, stream).with_url(url_str).with_headers(headers);
+    out.body.set_declared_content_length(decl_len);
+    out
+  }
+
+  fn pool_get_or_insert<F: FnOnce() -> Client>(pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, key: ClientPoolKey, build: F) -> Client {
+    let mut p = pool.borrow_mut();
+    if let Some(c) = p.get(&key) {
+      return c.clone();
+    }
+    let entry = build();
+    p.insert(key, entry.clone());
+    entry
+  }
+
   #[allow(clippy::too_many_arguments)]
   async fn execute_fetch(
     direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, proxy_pool: HttpProxyPool, proxy_io_cfg: SharedCfg, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg,
@@ -824,28 +831,18 @@ mod native {
       other => net_err(&init.method, &url_str, other.to_string()),
     })?;
     let (status, status_text, resp_headers) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned(), collect_ntex_headers(resp.headers()));
-    if init.redirect == RedirectMode::Follow
-      && matches!(status, 301 | 302 | 303 | 307 | 308)
-      && let Some(loc) = resp_headers.get("location")
-      && let Ok(next_url) = url.join(loc)
-      && !matches!(next_url.scheme(), "http" | "https")
-    {
-      return Err(HttpError::redirect_error(&init.method, &url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
-    }
+    check_redirect_scheme(&init, &url, &url_str, status, &resp_headers)?;
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.clone());
     let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     ntex::rt::spawn(async move {
       loop {
-        let timeout_spec = match body_deadline {
-          Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-            Some(rem) if !rem.is_zero() => Some((rem, bt.unwrap_or(0))),
-            _ => {
-              let _ = tx.send(Err(HttpError::timeout(&m_o, &u_o, bt.unwrap_or(0)))).await;
-              break;
-            }
-          },
-          None => None,
+        let timeout_spec = match remaining_deadline(body_deadline, bt, &m_o, &u_o) {
+          Ok(spec) => spec,
+          Err(err) => {
+            let _ = tx.send(Err(err)).await;
+            break;
+          }
         };
         let next_chunk = run_with_timeout_and_abort(resp.next(), timeout_spec, sig.as_ref(), &m_o, &u_o);
         let closed = tx.closed();
@@ -872,10 +869,7 @@ mod native {
         }
       }
     });
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
-    let mut out = HttpResponse::streaming_ntex(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
-    out.body.set_declared_content_length(decl_len);
-    Ok(out)
+    Ok(response_from_rx(status, status_text, url_str, resp_headers, decl_len, rx))
   }
 
   enum ProxyReadErr {
@@ -962,45 +956,44 @@ mod native {
 
     let pool_key = HttpProxyPoolKey { proxy_host: proxy.host.to_ascii_lowercase(), proxy_port: proxy.port, auth_digest: proxy.auth_digest() };
     let req_timeout = init.headers_timeout.or(init.connect_timeout).filter(|&ms| ms > 0);
+    let can_checkout = want_keep_alive && init.body.is_replayable();
     let connect_and_head = async {
       let mut attempt = 0u8;
+      let write_err = |op: &str, e: io::Error| net_err(&init.method, url_str, format!("proxy {} {op} failed: {e}", proxy.sanitized_url));
+      let encode_chunk = |io: &Io<Base>, data: &[u8]| -> Result<(), HttpError> {
+        io.encode_slice(format!("{:x}\r\n", data.len()).as_bytes()).map_err(|e| write_err("write", e))?;
+        io.encode_slice(data).map_err(|e| write_err("write body", e))?;
+        io.encode_slice(b"\r\n").map_err(|e| write_err("write", e))
+      };
       loop {
-        let (io, reused) = if attempt == 0 && want_keep_alive {
-          if let Some(pooled_io) = checkout_proxy_conn(&proxy_pool, &pool_key) {
-            (pooled_io, true)
-          } else {
-            let io =
-              connect_tcp_addrs(&proxy.host, proxy.port, proxy_io_cfg.clone()).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} connect failed: {e}", proxy.sanitized_url)))?;
-            (io, false)
-          }
+        let (io, reused) = if let Some(pooled_io) = (attempt == 0 && can_checkout).then(|| checkout_proxy_conn(&proxy_pool, &pool_key)).flatten() {
+          (pooled_io, true)
         } else {
-          let io = connect_tcp_addrs(&proxy.host, proxy.port, proxy_io_cfg.clone()).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} connect failed: {e}", proxy.sanitized_url)))?;
+          let io = connect_tcp_addrs(&proxy.host, proxy.port, proxy_io_cfg.clone()).await.map_err(|e| write_err("connect", e))?;
           (io, false)
         };
         let send_and_read = async {
-          io.encode_slice(head.as_bytes()).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write failed: {e}", proxy.sanitized_url)))?;
+          io.encode_slice(head.as_bytes()).map_err(|e| write_err("write", e))?;
           match &init.body {
             RequestBody::Empty => {
               if send_chunked {
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
               }
-              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+              io.flush(true).await.map_err(|e| write_err("flush", e))?;
             }
             RequestBody::Bytes { data, .. } => {
               if send_chunked {
                 if !data.is_empty() {
-                  io.encode_slice(format!("{:x}\r\n", data.len()).as_bytes()).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
-                  io.encode_slice(data).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write body failed: {e}", proxy.sanitized_url)))?;
-                  io.encode_slice(b"\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                  encode_chunk(&io, data)?;
                 }
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
               } else if !data.is_empty() {
-                io.encode_slice(data).map_err(|e| net_err(&init.method, url_str, format!("proxy {} write body failed: {e}", proxy.sanitized_url)))?;
+                io.encode_slice(data).map_err(|e| write_err("write body", e))?;
               }
-              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+              io.flush(true).await.map_err(|e| write_err("flush", e))?;
             }
             RequestBody::Stream { .. } => {
-              io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+              io.flush(true).await.map_err(|e| write_err("flush", e))?;
               let mut s = init.body.take_stream().ok_or_else(|| net_err(&init.method, url_str, "request body stream already consumed"))?;
               while let Some(item) = s.next().await {
                 let chunk = item?;
@@ -1008,23 +1001,21 @@ mod native {
                   continue;
                 }
                 if send_chunked {
-                  io.encode_slice(format!("{:x}\r\n", chunk.len()).as_bytes()).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
-                  io.encode_slice(&chunk).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
-                  io.encode_slice(b"\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                  encode_chunk(&io, &chunk)?;
                 } else {
-                  io.encode_slice(&chunk).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
+                  io.encode_slice(&chunk).map_err(|e| write_err("write body", e))?;
                 }
-                io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+                io.flush(true).await.map_err(|e| write_err("flush", e))?;
               }
               if send_chunked {
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
-                io.flush(true).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} flush failed: {e}", proxy.sanitized_url)))?;
+                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
+                io.flush(true).await.map_err(|e| write_err("flush", e))?;
               }
             }
           }
           let (mut info_count, mut info_bytes) = (0usize, 0usize);
           loop {
-            let raw_head = read_http_head(&io, 64 * 1024).await.map_err(|e| net_err(&init.method, url_str, format!("proxy {} read failed: {e}", proxy.sanitized_url)))?;
+            let raw_head = read_http_head(&io, 64 * 1024).await.map_err(|e| write_err("read", e))?;
             let (is_http_11, status, status_text, resp_headers) = parse_http_head(&raw_head).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
             if (100..200).contains(&status) && status != 101 {
               info_count += 1;
@@ -1052,14 +1043,9 @@ mod native {
     };
     let (io, is_http_11, status, status_text, resp_headers) =
       run_with_timeout_and_abort(connect_and_head, req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, url_str).await??;
-    if init.redirect == RedirectMode::Follow
-      && matches!(status, 301 | 302 | 303 | 307 | 308)
-      && let Some(loc) = resp_headers.get("location")
-      && let Ok(next_url) = url.join(loc)
-      && !matches!(next_url.scheme(), "http" | "https")
-    {
+    if let Err(err) = check_redirect_scheme(init, url, url_str, status, &resp_headers) {
       io.close();
-      return Err(HttpError::redirect_error(&init.method, url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
+      return Err(err);
     }
     let is_chunked = match parse_transfer_encoding(resp_headers.get_all("transfer-encoding").iter().map(String::as_str)) {
       Ok(chunked) => chunked,
@@ -1102,25 +1088,19 @@ mod native {
           return;
         }
         loop {
-          let timeout_spec = match body_deadline {
-            Some(deadline) => match deadline.checked_duration_since(Instant::now()) {
-              Some(rem) if !rem.is_zero() => Some((rem, bt.unwrap_or(0))),
-              _ => {
-                let _ = tx.send(Err(HttpError::timeout(&m_o, &u_o, bt.unwrap_or(0)))).await;
-                break;
-              }
-            },
-            None => None,
+          let timeout_spec = match remaining_deadline(body_deadline, bt, &m_o, &u_o) {
+            Ok(spec) => spec,
+            Err(err) => {
+              let _ = tx.send(Err(err)).await;
+              break;
+            }
           };
           let rem_snapshot = remaining;
           let step = async {
             if is_chunked {
               if chunk_remaining == 0 {
                 let line = read_io_line(&io, 4096).await?;
-                let hex_part = match line.split_once(';') {
-                  Some((sz, _)) => sz.trim_end_matches([' ', '\t']),
-                  None => line.as_str(),
-                };
+                let hex_part = line.split_once(';').map_or(line.as_str(), |(sz, _)| sz.trim_end_matches([' ', '\t']));
                 if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
                   return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size")));
                 }
@@ -1140,49 +1120,31 @@ mod native {
                   }
                   return Ok::<_, ProxyReadErr>(None);
                 }
-                if let Some(limit) = max_body_bytes
-                  && body_bytes_read.saturating_add(size) > limit
-                {
+                if max_body_bytes.is_some_and(|limit| body_bytes_read.saturating_add(size) > limit) {
                   return Err(ProxyReadErr::Http(HttpError::decode_error("response body exceeded max_body_bytes")));
                 }
                 chunk_remaining = size;
               }
-              let cap = chunk_remaining.min(STREAM_SLICE_BYTES);
-              let Some(slice) = read_io_chunk(&io, cap).await? else {
+              let Some(slice) = read_io_chunk(&io, chunk_remaining.min(STREAM_SLICE_BYTES)).await? else {
                 return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in chunked body")));
               };
               chunk_remaining -= slice.len();
               body_bytes_read = body_bytes_read.saturating_add(slice.len());
-              if chunk_remaining == 0 {
-                let crlf = read_io_exact(&io, 2).await?;
-                if &crlf[..] != b"\r\n" {
-                  return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after chunk data")));
-                }
+              if chunk_remaining == 0 && &read_io_exact(&io, 2).await?[..] != b"\r\n" {
+                return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after chunk data")));
               }
               Ok(Some(slice))
-            } else if let Some(rem) = rem_snapshot {
-              if rem == 0 {
-                return Ok(None);
-              }
-              let cap = (rem as usize).min(STREAM_SLICE_BYTES);
-              let Some(c) = read_io_chunk(&io, cap).await? else {
-                return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated response body")));
-              };
-              body_bytes_read = body_bytes_read.saturating_add(c.len());
-              if let Some(limit) = max_body_bytes
-                && body_bytes_read > limit
-              {
-                return Err(ProxyReadErr::Http(HttpError::decode_error("response body exceeded max_body_bytes")));
-              }
-              Ok(Some(c))
             } else {
-              let Some(c) = read_io_chunk(&io, STREAM_SLICE_BYTES).await? else {
-                return Ok(None);
+              let cap = match rem_snapshot {
+                Some(0) => return Ok(None),
+                Some(rem) => (rem as usize).min(STREAM_SLICE_BYTES),
+                None => STREAM_SLICE_BYTES,
+              };
+              let Some(c) = read_io_chunk(&io, cap).await? else {
+                return if rem_snapshot.is_some() { Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated response body"))) } else { Ok(None) };
               };
               body_bytes_read = body_bytes_read.saturating_add(c.len());
-              if let Some(limit) = max_body_bytes
-                && body_bytes_read > limit
-              {
+              if max_body_bytes.is_some_and(|limit| body_bytes_read > limit) {
                 return Err(ProxyReadErr::Http(HttpError::decode_error("response body exceeded max_body_bytes")));
               }
               Ok(Some(c))
@@ -1236,10 +1198,7 @@ mod native {
       }
       drop(tx);
     }
-    let stream = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|i| (i, rx)) });
-    let mut out = HttpResponse::streaming_ntex(status, status_text, stream).with_url(url_str).with_headers(resp_headers);
-    out.body.set_declared_content_length(decl_len);
-    Ok(out)
+    Ok(response_from_rx(status, status_text, url_str.to_owned(), resp_headers, decl_len, rx))
   }
 
   #[allow(clippy::too_many_arguments)]
@@ -1285,13 +1244,7 @@ mod native {
         allow_loopback: init.allow_loopback,
         tls_digest,
       };
-      let mut p = pool.borrow_mut();
-      if let Some(c) = p.get(&key) {
-        return c.clone();
-      }
-      let entry = mk_proxy(pinned_vec, "cordis-http-proxy-connect");
-      p.insert(key, entry.clone());
-      return entry;
+      return pool_get_or_insert(pool, key, || mk_proxy(pinned_vec, "cordis-http-proxy-connect"));
     }
     let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| {
       build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag)
@@ -1300,14 +1253,7 @@ mod native {
       let Some(digest) = tls_digest else {
         return direct.clone();
       };
-      let key = ClientPoolKey::TlsOnly(digest);
-      let mut p = pool.borrow_mut();
-      if let Some(c) = p.get(&key) {
-        return c.clone();
-      }
-      let entry = mk_direct(None, false, "cordis-http-direct-tls");
-      p.insert(key, entry.clone());
-      return entry;
+      return pool_get_or_insert(pool, ClientPoolKey::TlsOnly(digest), || mk_direct(None, false, "cordis-http-direct-tls"));
     }
     let pinned_vec = resolved_pinned.map(<[SocketAddr]>::to_vec);
     if init.keep_alive == Some(false) {
@@ -1324,13 +1270,7 @@ mod native {
       allow_loopback: init.allow_loopback,
       tls_digest,
     };
-    let mut p = pool.borrow_mut();
-    if let Some(c) = p.get(&key) {
-      return c.clone();
-    }
-    let entry = mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned");
-    p.insert(key, entry.clone());
-    entry
+    pool_get_or_insert(pool, key, || mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned"))
   }
 
   async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, timeout_spec: Option<(Duration, u64)>, sig: Option<&crate::types::AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
