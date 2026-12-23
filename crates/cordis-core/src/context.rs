@@ -63,6 +63,7 @@ pub(crate) struct RootState {
   pub(crate) events: Arc<EventBus>,
   pub(crate) timeouts: RwLock<TimeoutConfig>,
   pub(crate) root_fiber: OnceLock<Fiber>,
+  pub(crate) admission_epoch: AtomicU64,
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) active_apply_tasks: Mutex<FastHashMap<tokio::task::Id, Fiber>>,
   #[cfg(target_arch = "wasm32")]
@@ -101,6 +102,7 @@ impl Context {
       events: Arc::new(EventBus::new()),
       timeouts: RwLock::new(TimeoutConfig::default()),
       root_fiber: OnceLock::new(),
+      admission_epoch: AtomicU64::new(0),
       #[cfg(not(target_arch = "wasm32"))]
       active_apply_tasks: Mutex::new(FastHashMap::default()),
       #[cfg(target_arch = "wasm32")]

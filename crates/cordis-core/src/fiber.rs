@@ -160,7 +160,7 @@ struct FiberData {
   failure: Option<CoreError>,
   disposables: Chain<Arc<EffectEntry>>,
   provisions: FastHashMap<u64, Arc<ServiceImpl>>,
-  provision_realms: FastHashMap<(u64, RealmId), (usize, u64)>,
+  provision_realms: FastHashMap<(u64, RealmId), usize>,
   provision_names: FastHashMap<Cow<'static, str>, usize>,
   inherited_admissions: Option<Arc<FastHashMap<String, InheritedAdmission>>>,
   dependencies: FastHashMap<u64, Arc<ServiceImpl>>,
@@ -224,6 +224,7 @@ impl FiberData {
 pub(crate) struct FiberInner {
   id: u64,
   is_root: bool,
+  inherited_epoch: u64,
   root: Arc<RootState>,
   options: FiberOptions,
   events: Arc<EventBus>,
@@ -307,13 +308,14 @@ impl PartialEq for Fiber {
 impl Eq for Fiber {}
 
 impl Fiber {
-  fn build(id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, data: FiberData) -> Self {
+  fn build(id: u64, is_root: bool, inherited_epoch: u64, root: Arc<RootState>, options: FiberOptions, data: FiberData) -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     let state = data.state;
     Self {
       inner: Arc::new(FiberInner {
         id,
         is_root,
+        inherited_epoch,
         root,
         options,
         events: Arc::new(EventBus::new()),
@@ -328,7 +330,7 @@ impl Fiber {
   }
 
   pub(crate) fn new_root(root: Arc<RootState>) -> Self {
-    Self::build(0, true, root, FiberOptions::default(), FiberData::new(FiberState::Active, 1, Arc::new(()), Inject::empty(), None, None, None))
+    Self::build(0, true, 0, root, FiberOptions::default(), FiberData::new(FiberState::Active, 1, Arc::new(()), Inject::empty(), None, None, None))
   }
 
   fn build_inherited_admissions(parent: &Context) -> Option<Arc<FastHashMap<String, InheritedAdmission>>> {
@@ -367,11 +369,14 @@ impl Fiber {
   }
 
   pub(crate) fn new_child(parent: Context, runtime: Arc<ComponentRuntime>, config: AnyArc, inject: Inject, options: FiberOptions) -> Self {
+    let root = parent.root_state_arc();
+    let inherited_epoch = root.admission_epoch.load(Ordering::Acquire);
     let inherited = Self::build_inherited_admissions(&parent);
     let f = Self::build(
       NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed),
       false,
-      parent.root_state_arc(),
+      inherited_epoch,
+      root,
       options,
       FiberData::new(FiberState::Pending, 0, config, inject, Some(runtime), Some(parent.clone()), inherited),
     );
@@ -431,7 +436,7 @@ impl Fiber {
       let d = read(&self.inner.data);
       if let Some(nid) = name_id
         && !d.provision_realms.is_empty()
-        && d.provision_realms.get(&(nid, realm)).is_some_and(|&(c, _)| c > 0)
+        && d.provision_realms.get(&(nid, realm)).is_some_and(|&c| c > 0)
       {
         return true;
       }
@@ -473,11 +478,32 @@ impl Fiber {
     }
   }
 
-  pub(crate) fn root_has_provision_in_realm(&self, name: &str, realm: RealmId, iso_ver: u64) -> Option<Fiber> {
-    let root_fiber = self.inner.root.root_fiber.get()?;
-    let nid = self.inner.root.services.lookup_name_id(name)?;
-    let d = read(&root_fiber.inner.data);
-    (!d.provision_realms.is_empty() && d.provision_realms.get(&(nid, realm)).is_some_and(|&(c, ver)| c > 0 && ver == iso_ver)).then(|| root_fiber.clone())
+  pub(crate) fn live_ancestor_admission(&self, name: &str, iso_ver: u64, realm: RealmId) -> Option<(Fiber, bool)> {
+    if self.inner.root.admission_epoch.load(Ordering::Acquire) == self.inner.inherited_epoch {
+      return None;
+    }
+    let mut cur_parent = self.parent();
+    while let Some(parent_ctx) = cur_parent {
+      if parent_ctx.isolate_version(name) != iso_ver {
+        break;
+      }
+      let pf = parent_ctx.fiber();
+      if pf.has_provision_in_realm(name, realm) {
+        return Some((pf.clone(), false));
+      }
+      if pf.is_root() {
+        break;
+      }
+      if pf.ctx().isolate_version(name) == iso_ver {
+        for key in std::iter::once(name).chain(name.split_once('.').map(|(p, _)| p)) {
+          if let Some(required) = pf.inject_requirement(key) {
+            return Some((pf.clone(), !required));
+          }
+        }
+      }
+      cur_parent = pf.parent();
+    }
+    None
   }
 
   pub(crate) fn inherited_admission(&self, name: &str, iso_ver: u64, realm: RealmId) -> Option<(Fiber, bool)> {
@@ -800,22 +826,20 @@ impl Fiber {
     let added_name = {
       let mut d = write(&self.inner.data);
       let key = (imp.name_id, imp.isolate);
-      let iso_ver = imp.ctx.isolate_version(&imp.name);
       let name = imp.name.clone();
       if d.provisions.insert(imp.id, imp).is_none() {
-        let entry = d.provision_realms.entry(key).or_insert((0, iso_ver));
-        entry.0 += 1;
-        entry.1 = iso_ver;
+        *d.provision_realms.entry(key).or_insert(0) += 1;
         *d.provision_names.entry(name.clone()).or_insert(0) += 1;
         Some(name)
       } else {
         None
       }
     };
-    if !self.is_root()
-      && let Some(name) = added_name
-    {
-      self.inner.root.components.add_live_provider(self, &name);
+    if let Some(name) = added_name {
+      self.inner.root.admission_epoch.fetch_add(1, Ordering::Release);
+      if !self.is_root() {
+        self.inner.root.components.add_live_provider(self, &name);
+      }
     }
   }
 
@@ -824,7 +848,7 @@ impl Fiber {
       let mut d = write(&self.inner.data);
       if let Some(imp) = d.provisions.remove(&id) {
         let key = (imp.name_id, imp.isolate);
-        if let Some((count, _)) = d.provision_realms.get_mut(&key) {
+        if let Some(count) = d.provision_realms.get_mut(&key) {
           *count -= 1;
           if *count == 0 {
             d.provision_realms.remove(&key);
@@ -853,12 +877,13 @@ impl Fiber {
       return false;
     };
     let d = read(&self.inner.data);
-    !d.provision_realms.is_empty() && d.provision_realms.get(&(nid, realm)).is_some_and(|&(c, _)| c > 0)
+    !d.provision_realms.is_empty() && d.provision_realms.get(&(nid, realm)).is_some_and(|&c| c > 0)
   }
 
   pub(crate) fn missing_required(&self) -> Vec<String> {
     let base = self.ctx();
-    let mut m: Vec<String> = read(&self.inner.data).inject.required_names().into_iter().filter(|d| self.inner.root.services.resolve_impl(&base, d).is_none()).collect();
+    let reqs = read(&self.inner.data).inject.required_names();
+    let mut m: Vec<String> = reqs.into_iter().filter(|d| self.inner.root.services.resolve_impl(&base, d).is_none()).collect();
     m.sort();
     m
   }
@@ -953,6 +978,7 @@ impl Fiber {
       }
     }
     if !self.is_root() && !disposed {
+      self.inner.root.admission_epoch.fetch_add(1, Ordering::Release);
       let old_provides = old_rt.as_ref().map(|r| r.provide()).unwrap_or(&[]);
       self.inner.root.components.replace_declared_providers(self, old_provides, runtime.provide());
       let new_inject = self.inject();
@@ -1498,27 +1524,35 @@ impl Fiber {
 
   async fn step_start(&self) {
     let base = self.ctx();
-    let (reqs, opts) = {
+    let (reqs, opts, seq) = {
       let mut d = write(&self.inner.data);
       d.needs_reeval = false;
-      (d.inject.required_names(), d.inject.optional_names())
+      (d.inject.required_names(), d.inject.optional_names(), d.dep_seq)
     };
     let mut resolved = Vec::with_capacity(reqs.len());
-    let mut any_missing = false;
+    let mut states = Vec::with_capacity(reqs.len());
+    let mut missing = 0usize;
+    for dep in reqs {
+      if let Some(imp) = self.inner.root.services.resolve_impl(&base, &dep) {
+        states.push((dep, true));
+        resolved.push(imp);
+      } else {
+        states.push((dep, false));
+        missing += 1;
+      }
+    }
+    let any_missing = missing > 0;
     {
       let mut d = write(&self.inner.data);
-      let mut missing = 0usize;
-      for dep in &reqs {
-        if let Some(imp) = self.inner.root.services.resolve_impl(&base, dep) {
-          d.dep_states.insert(dep.clone(), true);
-          resolved.push(imp);
-        } else {
-          d.dep_states.insert(dep.clone(), false);
-          missing += 1;
-          any_missing = true;
-        }
+      if d.disposed {
+        return;
       }
-      d.missing = missing;
+      if d.dep_seq == seq {
+        for (dep, met) in states {
+          d.dep_states.insert(dep, met);
+        }
+        d.missing = missing;
+      }
     }
     if any_missing {
       self.set_state(FiberState::Pending);
