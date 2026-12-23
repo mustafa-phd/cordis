@@ -217,24 +217,16 @@ async fn cookie_jar_persists_across_redirects_and_strips_cross_origin() {
 
 #[tokio::test]
 async fn http_config_tls_validation_merge_postcard_and_register() {
-    let tls_a = HttpTlsConfig {
-        require_pq_kex: false,
-        use_webpki_roots: true,
-        custom_ca_certs_pem: vec![
-            "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----".into(),
-        ],
-        custom_ca_certs_der: vec![],
-        session_cache_capacity: 128,
-        client_identity: None,
-    };
-    let tls_b = HttpTlsConfig {
-        require_pq_kex: true,
-        use_webpki_roots: false,
-        custom_ca_certs_pem: vec![],
-        custom_ca_certs_der: vec![vec![0x30, 0x82]],
-        session_cache_capacity: 256,
-        client_identity: None,
-    };
+    let tls_a = HttpTlsConfig::new()
+        .with_require_pq_kex(false)
+        .with_webpki_roots(true)
+        .with_custom_ca_pem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----")
+        .with_session_cache_capacity(128);
+    let tls_b = HttpTlsConfig::new()
+        .with_require_pq_kex(true)
+        .with_webpki_roots(false)
+        .with_custom_ca_der(vec![0x30, 0x82])
+        .with_session_cache_capacity(256);
 
     // PartialEq & merge_all
     assert_ne!(tls_a, tls_b);
@@ -267,20 +259,14 @@ async fn http_config_tls_validation_merge_postcard_and_register() {
 
         // validate_http_config rejects invalid PEM
         let bad_pem_cfg = HttpConfig {
-            tls: Some(HttpTlsConfig {
-                custom_ca_certs_pem: vec!["not-a-pem".into()],
-                ..Default::default()
-            }),
+            tls: Some(HttpTlsConfig::new().with_custom_ca_pem("not-a-pem")),
             ..Default::default()
         };
         assert!(validate_http_config(&bad_pem_cfg).is_err());
 
         // validate_http_config rejects empty DER
         let bad_der_cfg = HttpConfig {
-            tls: Some(HttpTlsConfig {
-                custom_ca_certs_der: vec![vec![]],
-                ..Default::default()
-            }),
+            tls: Some(HttpTlsConfig::new().with_custom_ca_der(vec![])),
             ..Default::default()
         };
         assert!(validate_http_config(&bad_der_cfg).is_err());

@@ -74,7 +74,7 @@ mod native {
         sanitize_parsed_url,
     };
     #[cfg(feature = "tls")]
-    use crate::ssrf::build_rustls_client_config;
+    use crate::ssrf::cached_http_rustls_client_config;
     use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
     use crate::types::{FetchInit, HttpError};
 
@@ -206,7 +206,7 @@ mod native {
 
     #[cfg(feature = "tls")]
     fn build_http_tls(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
-        build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
+        cached_http_rustls_client_config(tls)
     }
 
     #[cfg(feature = "tls")]
