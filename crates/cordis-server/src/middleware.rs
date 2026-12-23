@@ -832,13 +832,7 @@ pub mod static_files {
       &[]
     };
     let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-    let mut target = resolve(&cached.confined_fs, &cached.root, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
-    if target.as_ref().is_err_and(|e| e.code == FsErrorCode::NotFound)
-      && let Some(ref spa) = st.cfg.spa_fallback
-    {
-      let spa_segs: Vec<&str> = spa.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-      target = resolve(&cached.confined_fs, &cached.root, &spa_segs, &st.cfg, spa.ends_with('/'), false, pre_encs).await;
-    }
+    let target = resolve(&cached.confined_fs, &cached.root, &segs, &st.cfg, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/'), pre_encs).await;
     let (logical, url, s, pre) = match target {
       Ok(ResolveOutcome::RedirectDir) => {
         let trimmed = raw_path.trim_start_matches('/');
@@ -917,79 +911,168 @@ pub mod static_files {
     Ok(None)
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn stat_resolved(fs: &Fs, url: &Url) -> Result<ResolveAndStatResult, FsError> {
-    fs.resolve_and_stat(url.clone(), StatOptions::default()).await
-  }
-  #[cfg(not(target_arch = "wasm32"))]
   fn into_file_outcome(logical: Url, r: ResolveAndStatResult, precompressed: Option<&'static str>) -> ResolveOutcome {
     ResolveOutcome::File(Box::new(ResolvedFile { logical, canonical: r.url, stats: r.stats, precompressed }))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn probe_precompressed(fs: &Fs, logical: &Url, pre_encs: &[(&'static str, &'static str)]) -> Option<ResolveOutcome> {
+  fn is_security_err(e: &FsError) -> bool {
+    matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  struct FileCandidate {
+    idx: usize,
+    logical: Url,
+    precompressed: Option<&'static str>,
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  struct PhasePlan {
+    direct: FileCandidate,
+    allow_redirect: bool,
+    precompressed: Vec<FileCandidate>,
+    index: Vec<FileCandidate>,
+    extensions: Vec<FileCandidate>,
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn push_candidate(urls: &mut Vec<Url>, url: Url, logical: Url, precompressed: Option<&'static str>) -> FileCandidate {
+    let idx = urls.len();
+    urls.push(url);
+    FileCandidate { idx, logical, precompressed }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn push_file_variants(urls: &mut Vec<Url>, out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
     for &(enc, ext) in pre_encs {
-      if let Some(u) = append_ext(logical, ext)
-        && let Ok(r) = stat_resolved(fs, &u).await
-        && r.stats.entry_type == EntryType::File
-      {
-        return Some(into_file_outcome(logical.clone(), r, Some(enc)));
+      if let Some(pu) = append_ext(&logical, ext) {
+        out.push(push_candidate(urls, pu, logical.clone(), Some(enc)));
       }
     }
-    None
+    out.push(push_candidate(urls, logical.clone(), logical, None));
   }
   #[cfg(not(target_arch = "wasm32"))]
-  async fn resolve_file_candidate(fs: &Fs, logical: Url, pre_encs: &[(&'static str, &'static str)]) -> Result<Option<ResolveOutcome>, FsError> {
-    if let Some(found) = probe_precompressed(fs, &logical, pre_encs).await {
-      return Ok(Some(found));
-    }
-    match stat_resolved(fs, &logical).await {
-      Ok(r) if r.stats.entry_type == EntryType::File => Ok(Some(into_file_outcome(logical, r, None))),
-      Err(e) if matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => Err(e),
-      _ => Ok(None),
-    }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  async fn resolve(fs: &Fs, root: &Url, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)]) -> Result<ResolveOutcome, FsError> {
+  fn build_phase(
+    urls: &mut Vec<Url>, root: &Url, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)],
+  ) -> Result<PhasePlan, FsError> {
     let t = push_segments(root, segs)?;
-    if !segs.is_empty()
-      && !ends_with_slash
-      && let Some(found) = probe_precompressed(fs, &t, pre_encs).await
-    {
+    let mut precompressed = Vec::new();
+    if !segs.is_empty() && !ends_with_slash {
+      for &(enc, ext) in pre_encs {
+        if let Some(pu) = append_ext(&t, ext) {
+          precompressed.push(push_candidate(urls, pu, t.clone(), Some(enc)));
+        }
+      }
+    }
+    let direct = push_candidate(urls, t.clone(), t.clone(), None);
+    let mut index = Vec::new();
+    if !allow_redirect {
+      for i in &cfg.index {
+        let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
+        if let Ok(u) = push_segments(&t, &idx_segs) {
+          push_file_variants(urls, &mut index, u, pre_encs);
+        }
+      }
+    }
+    let mut extensions = Vec::new();
+    if let Some((last, init)) = segs.split_last() {
+      for x in &cfg.extensions {
+        let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
+        let mut ext_segs = init.to_vec();
+        ext_segs.push(&with_ext);
+        if let Ok(u) = push_segments(root, &ext_segs) {
+          push_file_variants(urls, &mut extensions, u, pre_encs);
+        }
+      }
+    }
+    Ok(PhasePlan { direct, allow_redirect, precompressed, index, extensions })
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  async fn eval_file_list(fs: &Fs, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], list: &[FileCandidate]) -> Result<Option<ResolveOutcome>, FsError> {
+    let mut extra: Option<(usize, Vec<Result<ResolveAndStatResult, FsError>>)> = None;
+    for (pos, cand) in list.iter().enumerate() {
+      let res = if cand.idx < results.len() {
+        results.get(cand.idx)
+      } else {
+        if extra.is_none() {
+          let rem_urls: Vec<Url> = list[pos..].iter().map(|c| urls[c.idx].clone()).collect();
+          extra = Some((pos, fs.resolve_and_stat_batch(&rem_urls, StatOptions::default()).await?));
+        }
+        let (base, fb) = extra.as_ref().unwrap();
+        fb.get(pos - base)
+      };
+      match res {
+        Some(Ok(r)) if r.stats.entry_type == EntryType::File => {
+          return Ok(Some(into_file_outcome(cand.logical.clone(), r.clone(), cand.precompressed)));
+        }
+        Some(Err(e)) if cand.precompressed.is_none() && is_security_err(e) => return Err(e.clone()),
+        _ => {}
+      }
+    }
+    Ok(None)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  async fn eval_phase(fs: &Fs, urls: &[Url], results: &[Result<ResolveAndStatResult, FsError>], phase: &PhasePlan) -> Result<ResolveOutcome, FsError> {
+    if let Some(found) = eval_file_list(fs, urls, results, &phase.precompressed).await? {
       return Ok(found);
     }
-    match stat_resolved(fs, &t).await {
-      Ok(r) if r.stats.entry_type == EntryType::File => Ok(into_file_outcome(t, r, None)),
+    let direct_res = match results.get(phase.direct.idx) {
+      Some(r) => r.clone(),
+      None => {
+        let mut batch = fs.resolve_and_stat_batch(std::slice::from_ref(&urls[phase.direct.idx]), StatOptions::default()).await?;
+        batch.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found")))
+      }
+    };
+    match direct_res {
+      Ok(r) if r.stats.entry_type == EntryType::File => Ok(into_file_outcome(phase.direct.logical.clone(), r, None)),
       Ok(r) if r.stats.entry_type == EntryType::Directory => {
-        if allow_redirect {
+        if phase.allow_redirect {
           return Ok(ResolveOutcome::RedirectDir);
         }
-        for i in &cfg.index {
-          let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
-          if let Ok(u) = push_segments(&t, &idx_segs)
-            && let Some(found) = resolve_file_candidate(fs, u, pre_encs).await?
-          {
-            return Ok(found);
-          }
+        if let Some(found) = eval_file_list(fs, urls, results, &phase.index).await? {
+          return Ok(found);
         }
         Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
       }
       Err(e) => {
         if e.code == FsErrorCode::NotFound
-          && let Some((last, init)) = segs.split_last()
+          && let Some(found) = eval_file_list(fs, urls, results, &phase.extensions).await?
         {
-          for x in &cfg.extensions {
-            let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
-            let mut ext_segs = init.to_vec();
-            ext_segs.push(&with_ext);
-            if let Ok(u) = push_segments(root, &ext_segs)
-              && let Some(found) = resolve_file_candidate(fs, u, pre_encs).await?
-            {
-              return Ok(found);
-            }
-          }
+          return Ok(found);
         }
         Err(e)
       }
       Ok(_) => Err(FsError::new(FsErrorCode::NotFound, None, "not a file")),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  async fn resolve(fs: &Fs, root: &Url, segs: &[&str], cfg: &StaticConfig, ends_with_slash: bool, allow_redirect: bool, pre_encs: &[(&'static str, &'static str)]) -> Result<ResolveOutcome, FsError> {
+    let mut urls = Vec::new();
+    let primary = build_phase(&mut urls, root, segs, cfg, ends_with_slash, allow_redirect, pre_encs)?;
+    let spa = match cfg.spa_fallback {
+      Some(ref fallback) => {
+        let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        Some(build_phase(&mut urls, root, &spa_segs, cfg, fallback.ends_with('/'), false, pre_encs)?)
+      }
+      None => None,
+    };
+    let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
+    match eval_phase(fs, &urls, &results, &primary).await {
+      Err(e) if e.code == FsErrorCode::NotFound => {
+        if let Some(ref spa_phase) = spa {
+          if results.len() <= spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx) {
+            let spa_start = spa_phase.precompressed.first().map_or(spa_phase.direct.idx, |c| c.idx);
+            let spa_results = fs.resolve_and_stat_batch(&urls[spa_start..], StatOptions::default()).await?;
+            let mut full_results = Vec::with_capacity(spa_start + spa_results.len());
+            for _ in 0..spa_start {
+              full_results.push(Err(FsError::new(FsErrorCode::NotFound, None, "skipped")));
+            }
+            full_results.extend(spa_results);
+            eval_phase(fs, &urls, &full_results, spa_phase).await
+          } else {
+            eval_phase(fs, &urls, &results, spa_phase).await
+          }
+        } else {
+          Err(e)
+        }
+      }
+      other => other,
     }
   }
 }

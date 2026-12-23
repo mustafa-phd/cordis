@@ -202,3 +202,38 @@ fn write_and_transfer_options_sync_defaults_and_roundtrip() {
   assert!(!decoded_legacy_to.append);
   assert!(!decoded_legacy_to.sync);
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn collect_stream_moves_single_chunk_without_copy_and_concatenates_multi_chunk() {
+  use futures_util::stream;
+
+  // Empty stream returns empty Vec without error.
+  let empty = collect_stream(empty_stream()).await.unwrap();
+  assert!(empty.is_empty());
+
+  // Single-chunk stream moves the original Vec buffer directly (same heap pointer & capacity).
+  let original = vec![42u8; 4096];
+  let orig_ptr = original.as_ptr();
+  let orig_cap = original.capacity();
+  let collected = collect_stream(bytes_stream(original)).await.unwrap();
+  assert_eq!(collected.len(), 4096);
+  assert_eq!(collected.as_ptr(), orig_ptr, "single-chunk collect_stream must move Vec without copying");
+  assert_eq!(collected.capacity(), orig_cap);
+
+  // Leading empty chunk followed by a single data chunk still moves the data chunk without copy.
+  let payload = vec![7u8; 1024];
+  let payload_ptr = payload.as_ptr();
+  let s: ByteStream = Box::pin(stream::iter(vec![Ok(Vec::new()), Ok(payload)]));
+  let collected = collect_stream(s).await.unwrap();
+  assert_eq!(collected.len(), 1024);
+  assert_eq!(collected.as_ptr(), payload_ptr);
+
+  // Multi-chunk stream concatenates in exact order.
+  let s: ByteStream = Box::pin(stream::iter(vec![Ok(b"hello ".to_vec()), Ok(b"cordis".to_vec()), Ok(b"!".to_vec())]));
+  assert_eq!(collect_stream(s).await.unwrap(), b"hello cordis!");
+
+  // Error propagation stops immediately and returns the error.
+  let s: ByteStream = Box::pin(stream::iter(vec![Ok(b"ok".to_vec()), Err(FsError::new(FsErrorCode::Unknown, None, "boom"))]));
+  assert_eq!(collect_stream(s).await.unwrap_err().code, FsErrorCode::Unknown);
+}
