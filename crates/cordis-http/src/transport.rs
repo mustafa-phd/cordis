@@ -87,13 +87,13 @@ mod native {
     ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
   }
 
-  fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(
-    conn: C, #[allow(unused_variables)] tls: &TlsArg, tag: &'static str,
-  ) -> Client {
+  fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(conn: C, tls: &TlsArg, tag: &'static str) -> Client {
     let cfg = SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO)).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
     let builder = Client::builder().connector(conn.clone());
     #[cfg(feature = "tls")]
     let builder = builder.tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn));
+    #[cfg(not(feature = "tls"))]
+    let _ = tls;
     builder.build(cfg)
   }
 
