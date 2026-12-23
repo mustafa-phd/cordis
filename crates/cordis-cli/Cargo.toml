@@ -43,7 +43,7 @@ required-features = ["runtime", "builder", "integrity"]
 cordis-core = { path = "../cordis-core", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-fs = { path = "../cordis-fs", optional = true }
-cordis-logger = { path = "../cordis-logger", optional = true }
+cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }

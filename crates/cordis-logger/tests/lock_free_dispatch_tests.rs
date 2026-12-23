@@ -239,50 +239,25 @@ fn no_default_features_json_format_returns_error() {
 }
 
 #[test]
-fn redact_dotted_and_wildcard_edge_cases() {
-  // Multi-segment `**` in leading, middle, trailing, consecutive, and standalone positions.
-  let cfg = RedactConfig::new(["**.secret", "a.**.b", "prefix.**", "x.**.**.y", "m.**.n.**.p", "req.hdr_*.auth*", "a.", ".b"]);
+fn redact_exact_and_dot_prefix_edge_cases() {
+  let cfg = RedactConfig::new(["secret", "prefix.**", "req.headers.*", "a.", ""]);
 
   assert!(cfg.matches("secret"));
-  assert!(cfg.matches("db.secret"));
-  assert!(cfg.matches("a.b.c.SECRET"));
-  assert!(!cfg.matches("a.b.secret_id"));
+  assert!(cfg.matches("SECRET"));
+  assert!(!cfg.matches("db.secret"));
+  assert!(!cfg.matches("secret_id"));
 
-  assert!(cfg.matches("a.b"));
-  assert!(cfg.matches("a.mid.b"));
-  assert!(cfg.matches("A.x.y.z.B"));
-  assert!(!cfg.matches("a.x.c"));
-  assert!(!cfg.matches("b"));
-
-  assert!(cfg.matches("prefix"));
   assert!(cfg.matches("prefix.one"));
   assert!(cfg.matches("PREFIX.one.two.three"));
+  assert!(!cfg.matches("prefix"));
   assert!(!cfg.matches("other.prefix"));
 
-  assert!(cfg.matches("x.y"));
-  assert!(cfg.matches("x.1.2.y"));
-  assert!(!cfg.matches("x.1.z"));
+  assert!(cfg.matches("req.headers.authorization"));
+  assert!(cfg.matches("req.headers.nested.cookie"));
+  assert!(!cfg.matches("req.headers"));
 
-  assert!(cfg.matches("m.n.p"));
-  assert!(cfg.matches("m.1.n.2.n.3.p"));
-  assert!(!cfg.matches("m.1.n.2.q"));
-
-  // Intra-segment glob combined with dot paths.
-  assert!(cfg.matches("req.hdr_x.authorization"));
-  assert!(cfg.matches("req.hdr_.auth"));
-  assert!(!cfg.matches("req.hdr_x.nested.auth"));
-
-  // Empty segments from leading/trailing dots.
-  assert!(cfg.matches("a."));
+  assert!(cfg.matches("a.b"));
   assert!(!cfg.matches("a"));
-  assert!(cfg.matches(".b"));
-  assert!(!cfg.matches("b"));
-
-  // Standalone `**` matches single- and multi-segment keys.
-  let star_all = RedactConfig::new(["**"]);
-  assert!(star_all.matches("single"));
-  assert!(star_all.matches("a.b.c"));
-  assert!(star_all.matches(""));
 
   // Empty pattern never matches, even empty key.
   let empty_pat = RedactConfig::new([""]);
@@ -291,7 +266,7 @@ fn redact_dotted_and_wildcard_edge_cases() {
 }
 
 #[test]
-fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
+fn static_bindings_redaction_hot_reload_and_no_match_preservation() {
   let svc = service_without_console();
   let sink = Arc::new(RecordingExporter::new(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8())));
   svc.register_exporter(Arc::clone(&sink) as Arc<dyn Exporter>);
@@ -299,9 +274,8 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
   let mut matching = svc.logger("svc:auth").child([("user".to_owned(), LogValue::from("alice")), ("api.secret".to_owned(), LogValue::from("s1")), ("req.token".to_owned(), LogValue::from("t1"))]);
   let non_matching = svc.logger("svc:pub").child([("user".to_owned(), LogValue::from("bob")), ("region".to_owned(), LogValue::from("us"))]);
 
-  svc.set_redact_config(RedactConfig::new(["*.secret", "req.*token*"]).with_censor("***"));
+  svc.set_redact_config(RedactConfig::new(["api.*", "req.token", "db.*", "extra.*", "new.*"]).with_censor("***"));
 
-  // Repeated static-binding calls reuse the cached pre-redacted Arc without mutating logger.bindings.
   matching.info(vec!["m1".into()]);
   matching.info(vec!["m2".into()]);
   assert_eq!(matching.bindings.get("api.secret"), Some(&LogValue::from("s1")));
@@ -313,10 +287,10 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
   // Static + dynamic fields: both static and dynamic secrets are redacted; non-matching dynamic keys preserved.
   matching.info_fields(vec!["dyn-censor".into()], [("req.token", LogValue::from("t2")), ("db.secret", LogValue::from("s2")), ("status", LogValue::from(200u64))]);
 
-  // Empty extra fields iterator takes the static cached fast path.
+  // Empty extra fields iterator works cleanly.
   matching.info_fields(vec!["dyn-empty".into()], std::iter::empty::<(&str, LogValue)>());
 
-  // Cloned logger inherits cached bindings; child logger computes fresh bindings.
+  // Cloned and child loggers preserve redaction semantics.
   let cloned = matching.clone();
   cloned.info(vec!["cloned".into()]);
   let grandchild = matching.child([("extra.secret".to_owned(), LogValue::from("s3"))]);
@@ -324,12 +298,12 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
 
   let recs = sink.snapshot();
   assert_eq!(recs.len(), 8);
-  assert!(Arc::ptr_eq(&recs[0].bindings, &recs[1].bindings), "repeated static calls must reuse cached redacted Arc");
-  assert!(Arc::ptr_eq(&recs[0].bindings, &recs[5].bindings), "empty extra fields must reuse cached redacted Arc");
-  assert!(Arc::ptr_eq(&recs[0].bindings, &recs[6].bindings), "cloned logger must inherit cached redacted Arc");
   assert_eq!(recs[0].bindings.get("api.secret"), Some(&LogValue::from("***")));
   assert_eq!(recs[0].bindings.get("req.token"), Some(&LogValue::from("***")));
   assert_eq!(recs[0].bindings.get("user"), Some(&LogValue::from("alice")));
+  assert_eq!(recs[1].bindings, recs[0].bindings);
+  assert_eq!(recs[5].bindings, recs[0].bindings);
+  assert_eq!(recs[6].bindings, recs[0].bindings);
 
   assert!(Arc::ptr_eq(&recs[2].bindings, &non_matching.bindings), "non-matching bindings must not clone map");
   assert!(Arc::ptr_eq(&recs[2].bindings, &recs[3].bindings));
@@ -342,13 +316,13 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
   assert_eq!(recs[7].bindings.get("extra.secret"), Some(&LogValue::from("***")));
   assert_eq!(recs[7].bindings.get("api.secret"), Some(&LogValue::from("***")));
 
-  // Hot-reload to remove mode invalidates the cache immediately.
-  svc.set_redact_config(RedactConfig::new(["*.secret", "req.*token*"]).with_remove(true));
+  // Hot-reload to remove mode applies immediately.
+  svc.set_redact_config(RedactConfig::new(["api.*", "req.token", "db.*", "new.*"]).with_remove(true));
   matching.info(vec!["rm1".into()]);
   matching.info(vec!["rm2".into()]);
   matching.info_fields(vec!["rm-dyn".into()], [("db.secret", LogValue::from("drop-me")), ("keep", LogValue::from("ok"))]);
 
-  // Direct mutation of pub `logger.bindings` invalidates the cache via Arc::ptr_eq check.
+  // Direct mutation of pub `logger.bindings` is picked up immediately.
   matching.bindings = Arc::new(BTreeMap::from([("new.secret".to_owned(), LogValue::from("hidden")), ("id".to_owned(), LogValue::from(7u64))]));
   matching.info(vec!["mutated".into()]);
 
@@ -358,7 +332,7 @@ fn static_bindings_redaction_cache_hot_reload_and_no_match_preservation() {
 
   let recs = sink.snapshot();
   assert_eq!(recs.len(), 13);
-  assert!(Arc::ptr_eq(&recs[8].bindings, &recs[9].bindings), "remove-mode static calls must reuse cached Arc");
+  assert_eq!(recs[8].bindings, recs[9].bindings);
   assert!(!recs[8].bindings.contains_key("api.secret"));
   assert!(!recs[8].bindings.contains_key("req.token"));
   assert_eq!(recs[8].bindings.get("user"), Some(&LogValue::from("alice")));

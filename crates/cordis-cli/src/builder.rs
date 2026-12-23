@@ -9,9 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::include::resolve_config_sync;
-use cordis_fs::{Fs, GlobMatcher, LocalFs, WatchFilter, WatchOptions};
+use cordis_fs::{EntryType, Fs, GlobMatcher, LocalFs, WalkOptions, WatchFilter, WatchOptions};
 use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
 use cordis_package_wasm::{WasmSignatureEnvelope, validate_wasm_component_header};
+use futures_util::StreamExt;
 use tokio::process::Command;
 use tokio::sync::{Semaphore, mpsc};
 use url::Url;
@@ -366,8 +367,13 @@ fn check_no_cargo_config(dir: &Path, lbl: &str, pol: &impl Fn(String) -> BuildEr
   Ok(())
 }
 
+fn block_on_walk<T: Send>(fut: impl std::future::Future<Output = T> + Send) -> T {
+  let run = || tokio::runtime::Builder::new_current_thread().enable_all().build().expect("tokio runtime").block_on(fut);
+  if tokio::runtime::Handle::try_current().is_ok() { std::thread::scope(|s| s.spawn(run).join().expect("walk thread")) } else { run() }
+}
+
 fn load_workspace_manifests(root: &Path, parsed: &toml::Value, members: &[String], pol: &impl Fn(String) -> BuildError) -> Result<Vec<PathBuf>> {
-  let matcher = GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
+  GlobMatcher::try_new(members).map_err(|e| pol(format!("invalid workspace glob: {e}")))?;
   let excludes: Vec<String> = tget(parsed, "workspace", "exclude").and_then(toml::Value::as_array).into_iter().flatten().filter_map(toml::Value::as_str).map(ToString::to_string).collect();
   let ex_m = (!excludes.is_empty()).then(|| GlobMatcher::try_new(&excludes)).transpose().map_err(|e| pol(format!("invalid workspace exclude glob: {e}")))?;
   let excluded = |rel: &str| ex_m.as_ref().is_some_and(|ex| ex.is_match(rel) || rel.match_indices('/').any(|(i, _)| ex.is_match(&rel[..i])));
@@ -387,29 +393,36 @@ fn load_workspace_manifests(root: &Path, parsed: &toml::Value, members: &[String
     }
   }
   if has_glob {
-    let (mut seen, mut stack) = (HashSet::new(), vec![(String::new(), root.to_path_buf())]);
-    while let Some((rel, dir)) = stack.pop() {
+    let fs = Fs::new();
+    let root_url = Url::from_directory_path(root).map_err(|()| pol(format!("cannot convert `{}` to file URL", root.display())))?;
+    let _mount = fs.mount(root_url.as_str(), Arc::new(LocalFs::new())).map_err(|e| pol(format!("workspace fs mount failed: {e}")))?;
+    let mut exclude_pats: Vec<String> = DEFAULT_IGNORED_WATCH_DIRS.iter().flat_map(|d| [(*d).to_owned(), format!("**/{d}")]).collect();
+    exclude_pats.extend(excludes.iter().cloned());
+    let opts = WalkOptions { include_dirs: true, follow_symlinks: false, exclude: exclude_pats, ..WalkOptions::default() };
+    let entries = block_on_walk(async {
+      let mut stream = fs.glob(root_url, members, opts);
+      let mut found = Vec::new();
+      while let Some(item) = stream.next().await {
+        if let Ok(entry) = item {
+          found.push(entry);
+        }
+      }
+      found
+    });
+    let mut seen = HashSet::new();
+    for entry in entries {
+      let Ok(dir) = entry.url.to_file_path() else {
+        continue;
+      };
+      if !matches!(entry.entry_type, EntryType::Directory | EntryType::Symlink) || !dir.is_dir() {
+        continue;
+      }
       let canon = canonicalize_under_canon_root(root, &dir, true).map_err(|e| match e {
         ConfineError::Escapes => pol(format!("workspace member `{}` escapes plugin root", dir.display())),
         ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("workspace dir `{}` unreadable: {err}", dir.display())),
       })?;
-      if !seen.insert(canon) {
-        continue;
-      }
-      if !rel.is_empty() && matcher.is_match(&rel) && dir.join("Cargo.toml").is_file() {
-        dirs.push(dir.clone());
-      }
-      for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-        let Some(name) = e.file_name().to_str().map(ToOwned::to_owned) else {
-          continue;
-        };
-        if DEFAULT_IGNORED_WATCH_DIRS.contains(&name.as_str()) {
-          continue;
-        }
-        let next = if rel.is_empty() { name } else { format!("{rel}/{name}") };
-        if !excluded(&next) && e.path().is_dir() {
-          stack.push((next, e.path()));
-        }
+      if seen.insert(canon) && dir.join("Cargo.toml").is_file() {
+        dirs.push(dir);
       }
     }
   }

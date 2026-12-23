@@ -8,17 +8,13 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["json"]
+default = []
 json = ["dep:serde_json"]
 
 [dependencies]
-arc-swap = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true, optional = true }
-
-[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cordis-fs = { path = "../cordis-fs", default-features = false }
 
 [lints]
 workspace = true
