@@ -211,3 +211,73 @@ fn precompiled_acl_and_trust_proxy_matchers_and_serde_schemas() {
   // Untrusted peer ignores X-Forwarded-For
   assert_eq!(tp_matcher.resolve_client_ip("203.0.113.5".parse().unwrap(), Some("198.51.100.99")), "203.0.113.5".parse::<IpAddr>().unwrap());
 }
+
+#[tokio::test]
+async fn live_payload_fast_path_and_route_matching_edge_cases() {
+  use cordis_server::{BodyLimit, RouteOptions};
+
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+  server
+    .get_async(&ctx, "/static/ping", |req, res| async move {
+      let body = req.bytes().await?;
+      assert!(body.is_empty());
+      res.text("pong");
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .post_async(&ctx, "/echo", |req, res| async move {
+      let body = req.bytes().await?;
+      res.bytes(body);
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .on_with_options(&ctx, "POST", "/limited", RouteOptions::new().with_body_limit(BodyLimit::Bytes(8)), |req, res| async move {
+      let body = req.bytes().await?;
+      res.bytes(body);
+      Ok(())
+    })
+    .unwrap();
+
+  server
+    .get_async(&ctx, "/users/:id/files/*path", |req, res| async move {
+      let id = req.param("id").unwrap_or_default();
+      let path = req.param("path").unwrap_or_default();
+      let wc = req.params().wildcard.clone().unwrap_or_default();
+      assert_eq!(path, wc);
+      res.text(format!("{id}|{path}"));
+      Ok(())
+    })
+    .unwrap();
+
+  // Empty GET
+  let r = send(&server, TestRequest::get("/static/ping")).await;
+  assert_eq!(r.status, 200);
+  assert_eq!(r.body(), b"pong");
+
+  // Empty POST
+  let r = send(&server, TestRequest::post("/echo").body(b"".as_slice())).await;
+  assert_eq!(r.status, 200);
+  assert!(r.body().is_empty());
+
+  // Small single-chunk POST (buffered fast-path)
+  let r = send(&server, TestRequest::post("/echo").body(b"hello-fast-path".as_slice())).await;
+  assert_eq!(r.status, 200);
+  assert_eq!(r.body(), b"hello-fast-path");
+
+  // Body limit enforcement on buffered fast-path
+  let r = send(&server, TestRequest::post("/limited").body(b"123456789".as_slice())).await;
+  assert_eq!(r.status, 413);
+
+  // Route matching with percent-encoded param and consecutive slashes in wildcard
+  let r = send(&server, TestRequest::get("/users/alice%20smith/files/a//b%20c/d.txt")).await;
+  assert_eq!(r.status, 200);
+  assert_eq!(r.body(), b"alice smith|a/b c/d.txt");
+
+  ctx.fiber().dispose().await.unwrap();
+}

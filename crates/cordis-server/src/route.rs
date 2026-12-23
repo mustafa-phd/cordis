@@ -2,9 +2,41 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use crate::http::decode_percent_lenient;
+#[cfg(not(target_arch = "wasm32"))]
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
 use std::collections::{BTreeSet, HashMap};
+
+#[cfg(not(target_arch = "wasm32"))]
+type RawMatch<'a> = (u64, Vec<&'a str>, Option<Cow<'a, str>>);
+
+#[cfg(not(target_arch = "wasm32"))]
+fn next_seg(s: &str) -> Option<(&str, &str)> {
+  let s = s.trim_start_matches('/');
+  if s.is_empty() {
+    return None;
+  }
+  match s.split_once('/') {
+    Some((head, rest)) => Some((head, rest.trim_start_matches('/'))),
+    None => Some((s, "")),
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn decode_wildcard(remaining: &str) -> Cow<'_, str> {
+  if !remaining.contains("//") {
+    return decode_percent_lenient(remaining);
+  }
+  let mut joined = String::with_capacity(remaining.len());
+  for seg in remaining.split('/').filter(|s| !s.is_empty()) {
+    if !joined.is_empty() {
+      joined.push('/');
+    }
+    joined.push_str(seg);
+  }
+  Cow::Owned(decode_percent_lenient(&joined).into_owned())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoutePath(String);
@@ -81,13 +113,13 @@ impl RadixNode {
     }
     self.empty()
   }
-  fn match_into(&self, segs: &[&str], cap: &mut Vec<String>, out: &mut Vec<(u64, Vec<String>, Option<String>)>) {
-    let Some((&h, rest)) = segs.split_first() else {
+  fn match_into<'a>(&self, path: &'a str, cap: &mut Vec<&'a str>, out: &mut Vec<RawMatch<'a>>) {
+    let Some((h, rest)) = next_seg(path) else {
       for &id in &self.ids {
         out.push((id, cap.clone(), None));
       }
       for &id in &self.wc {
-        out.push((id, cap.clone(), Some(String::new())));
+        out.push((id, cap.clone(), Some(Cow::Borrowed(""))));
       }
       return;
     };
@@ -95,12 +127,12 @@ impl RadixNode {
       c.match_into(rest, cap, out);
     }
     if let Some(ref c) = self.param {
-      cap.push(decode_percent_lenient(h).into_owned());
+      cap.push(h);
       c.match_into(rest, cap, out);
       cap.pop();
     }
     if !self.wc.is_empty() {
-      let v = decode_percent_lenient(&segs.join("/")).into_owned();
+      let v = decode_wildcard(path);
       for &id in &self.wc {
         out.push((id, cap.clone(), Some(v.clone())));
       }
@@ -145,7 +177,7 @@ impl RouteIndex {
       self.by_method.remove(&method);
     }
   }
-  fn collect_matches(&self, mut raw: Vec<(u64, Vec<String>, Option<String>)>) -> Vec<(u64, RouteParams)> {
+  fn collect_matches(&self, mut raw: Vec<RawMatch<'_>>) -> Vec<(u64, RouteParams)> {
     if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
       raw.sort_by_key(|x| x.0);
     }
@@ -153,10 +185,11 @@ impl RouteIndex {
       .into_iter()
       .filter_map(|(id, vals, wc)| {
         let (_, _, pnames, wname) = self.routes.get(&id)?;
+        let wc = wc.map(Cow::into_owned);
         let params = if pnames.is_empty() && wname.is_none() {
           RouteParams { named: BTreeMap::new(), wildcard: wc }
         } else {
-          let mut named: BTreeMap<_, _> = pnames.iter().cloned().zip(vals).collect();
+          let mut named: BTreeMap<_, _> = pnames.iter().zip(vals).map(|(k, v)| (k.clone(), decode_percent_lenient(v).into_owned())).collect();
           if let (Some(wn), Some(wv)) = (wname, &wc) {
             named.insert(wn.clone(), wv.clone());
           }
@@ -167,31 +200,31 @@ impl RouteIndex {
       .collect()
   }
   pub fn match_for_method(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
-    let segs = Self::segs(path);
+    let trimmed = path.trim().trim_matches('/');
     let (mut raw, mut cap) = (Vec::new(), Vec::new());
     if let Some(node) = self.by_method.get(method) {
-      node.match_into(&segs, &mut cap, &mut raw);
+      node.match_into(trimmed, &mut cap, &mut raw);
     }
     if method != "all"
       && let Some(node) = self.by_method.get("all")
     {
-      node.match_into(&segs, &mut cap, &mut raw);
+      node.match_into(trimmed, &mut cap, &mut raw);
     }
     if method == "head"
       && let Some(node) = self.by_method.get("get")
     {
-      node.match_into(&segs, &mut cap, &mut raw);
+      node.match_into(trimmed, &mut cap, &mut raw);
     }
     self.collect_matches(raw)
   }
   pub fn match_other_methods(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
-    let segs = Self::segs(path);
+    let trimmed = path.trim().trim_matches('/');
     let (mut raw, mut cap) = (Vec::new(), Vec::new());
     for (m, node) in &self.by_method {
       if m == "all" || m == method || (method == "head" && m == "get") {
         continue;
       }
-      node.match_into(&segs, &mut cap, &mut raw);
+      node.match_into(trimmed, &mut cap, &mut raw);
     }
     self.collect_matches(raw)
   }
@@ -247,16 +280,17 @@ impl PrefixIndex {
     }
   }
   pub fn match_longest_first(&self, path: &str) -> Vec<u64> {
-    let norm = RoutePath::new(path).0;
     let mut chain = Vec::new();
     let mut node = &self.root;
     chain.push(&node.ids);
-    for seg in RouteIndex::segs(&norm) {
+    let mut rest = path.trim().trim_matches('/');
+    while let Some((seg, next_rest)) = next_seg(rest) {
       let Some(next) = node.children.get(seg) else {
         break;
       };
       node = next;
       chain.push(&node.ids);
+      rest = next_rest;
     }
     let mut out = Vec::new();
     for ids in chain.into_iter().rev() {
