@@ -801,6 +801,10 @@ pub async fn run_dev_with_shutdown_and_cli_env(opts: DevOptions, env: &CliEnvRes
 }
 
 async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = Option<SignalKind>>) -> Result<i32> {
+  #[cfg(not(feature = "hmr"))]
+  if opts.hmr_port_explicit {
+    return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
+  }
   if opts.config.mode.is_none() {
     opts.config.mode = Some(env.mode.clone());
   }
@@ -844,6 +848,11 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
     None
   };
 
+  #[cfg(not(feature = "hmr"))]
+  if !opts.no_hmr {
+    eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
+  }
+
   let fs = Fs::new();
   let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
   let cap = specs.len().saturating_mul(4).clamp(64, 1024);
@@ -874,6 +883,8 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
   let (sc, kc, jobs, dev_env) = (specs, key, opts.build.jobs, env_map.clone());
   #[cfg(feature = "hmr")]
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
+  #[cfg(not(feature = "hmr"))]
+  let no_hmr_bg = opts.no_hmr;
   let task = tokio::spawn(async move {
     let deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
     run_debounced_channel_loop(rx, overflow, deb, move |batch| {
@@ -904,6 +915,10 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
               let events = hmr_bg.reload_paths(&rebuilt).await;
               log_hmr_reload_events(&events);
             }
+          }
+          #[cfg(not(feature = "hmr"))]
+          if !no_hmr_bg && sum.outcomes.iter().any(|o| matches!(o, PluginBuildOutcome::Success(_))) {
+            eprintln!("cordis dev warning: plugin(s) rebuilt, but HMR is unavailable in this build (missing `hmr` feature); restart `cordis` to apply changes or rebuild with `--features hmr`");
           }
         }
         true

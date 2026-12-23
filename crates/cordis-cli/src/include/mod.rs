@@ -691,6 +691,11 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
     #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
     return Ok(());
   }
+  if let Some(cap) = crate::config::builtin_service_feature(&name)
+    && !cap.enabled
+  {
+    return Err(HostError::new("FEATURE_DISABLED", format!("built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature)));
+  }
   Err(HostError::new("MODULE_NOT_FOUND", format!("component `{name}` is not registered")))
 }
 

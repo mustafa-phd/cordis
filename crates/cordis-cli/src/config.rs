@@ -493,3 +493,63 @@ pub fn validate_secret_key_permissions(path: &std::path::Path) -> Result<(), Str
   let _ = path;
   Ok(())
 }
+
+/// Compile-time capability metadata for an optional built-in `@cordisjs/*` service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BuiltinServiceFeature {
+  pub service: &'static str,
+  pub feature: &'static str,
+  pub enabled: bool,
+}
+
+/// Static table mapping optional built-in services to their Cargo feature flag and compile-time status.
+pub const BUILTIN_SERVICE_FEATURES: &[BuiltinServiceFeature] = &[
+  BuiltinServiceFeature { service: "@cordisjs/server", feature: "server", enabled: cfg!(feature = "server") },
+  BuiltinServiceFeature { service: "@cordisjs/http", feature: "http", enabled: cfg!(feature = "http") },
+  BuiltinServiceFeature { service: "@cordisjs/timer", feature: "timer", enabled: cfg!(feature = "timer") },
+  BuiltinServiceFeature { service: "@cordisjs/ssr", feature: "ssr", enabled: cfg!(feature = "ssr") },
+  BuiltinServiceFeature { service: "@cordisjs/template", feature: "template", enabled: cfg!(feature = "template") },
+];
+
+/// O(1) lookup of an optional built-in service's Cargo feature metadata.
+pub const fn builtin_service_feature(name: &str) -> Option<BuiltinServiceFeature> {
+  match name.as_bytes() {
+    b"@cordisjs/server" => Some(BUILTIN_SERVICE_FEATURES[0]),
+    b"@cordisjs/http" => Some(BUILTIN_SERVICE_FEATURES[1]),
+    b"@cordisjs/timer" => Some(BUILTIN_SERVICE_FEATURES[2]),
+    b"@cordisjs/ssr" => Some(BUILTIN_SERVICE_FEATURES[3]),
+    b"@cordisjs/template" => Some(BUILTIN_SERVICE_FEATURES[4]),
+    _ => None,
+  }
+}
+
+/// Static table of `cordis-cli` Cargo features and their compile-time enabled status.
+pub const COMPILED_FEATURES: &[(&str, bool)] = &[
+  ("runtime", cfg!(feature = "runtime")),
+  ("builder", cfg!(feature = "builder")),
+  ("integrity", cfg!(feature = "integrity")),
+  ("server", cfg!(feature = "server")),
+  ("http", cfg!(feature = "http")),
+  ("timer", cfg!(feature = "timer")),
+  ("ssr", cfg!(feature = "ssr")),
+  ("template", cfg!(feature = "template")),
+  ("hmr", cfg!(feature = "hmr")),
+];
+
+/// Returns the list of Cargo feature names compiled into this `cordis-cli` build.
+pub fn compiled_features() -> Vec<String> {
+  COMPILED_FEATURES.iter().filter(|&&(_, on)| on).map(|&(name, _)| name.to_owned()).collect()
+}
+
+/// Returns optional `full-services` Cargo feature names that are not enabled in this build.
+pub fn disabled_optional_features() -> Vec<&'static str> {
+  const OPTIONAL: &[(&str, bool)] = &[
+    ("server", cfg!(feature = "server")),
+    ("http", cfg!(feature = "http")),
+    ("timer", cfg!(feature = "timer")),
+    ("ssr", cfg!(feature = "ssr")),
+    ("template", cfg!(feature = "template")),
+    ("hmr", cfg!(feature = "hmr")),
+  ];
+  OPTIONAL.iter().filter(|&&(_, on)| !on).map(|&(name, _)| name).collect()
+}

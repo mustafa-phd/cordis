@@ -309,6 +309,11 @@ pub mod builtin_registry {
   }
 
   pub fn validate_builtin_service_config(name: &str, cfg: &ConfigValue) -> Result<(), String> {
+    if let Some(cap) = crate::config::builtin_service_feature(name)
+      && !cap.enabled
+    {
+      return Err(format!("feature_disabled: built-in service `{name}` is not enabled in this build; rebuild with `--features {}` or `--features full-services`", cap.feature));
+    }
     match name {
       "@cordisjs/env" => parse_env_config_value(cfg).map(|_| ()),
       #[cfg(feature = "server")]
@@ -1149,7 +1154,11 @@ mod runtime {
       }
     };
     let start = IpcMessage::Start(StartPayload { daemon: bs.config.daemon.clone() });
-    write_frame(&mut stream, &start, DEFAULT_MAX_FRAME_SIZE).await?;
+    if let Err(err) = write_frame(&mut stream, &start, DEFAULT_MAX_FRAME_SIZE).await {
+      eprintln!("cordis worker ipc error: {err}");
+      rt.shutdown(None).await;
+      return Ok(1);
+    }
     let (mut rd, mut wr) = stream.into_split();
     let heartbeat_interval_ms = bs.config.daemon.heartbeat_interval_ms.filter(|&ms| ms > 0).or_else(|| bs.config.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(|ms| (ms / 3).max(1)));
     let mut heartbeat = heartbeat_interval_ms.map(|ms| {
@@ -1182,16 +1191,21 @@ mod runtime {
             }
         }
       };
-      match msg? {
-        Some(IpcMessage::Exit(ExitPayload { signal, .. })) => {
+      match msg {
+        Ok(Some(IpcMessage::Exit(ExitPayload { signal, .. }))) => {
           rt.shutdown(signal).await;
           return Ok(0);
         }
-        None => {
+        Ok(None) => {
           rt.shutdown(None).await;
           return Ok(0);
         }
-        _ => {}
+        Ok(_) => {}
+        Err(err) => {
+          eprintln!("cordis worker ipc error: {err}");
+          rt.shutdown(None).await;
+          return Ok(1);
+        }
       }
     }
   }

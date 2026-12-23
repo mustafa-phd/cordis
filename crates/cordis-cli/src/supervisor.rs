@@ -408,6 +408,7 @@ mod native {
         let mut exit_timeout_ms = self.config.daemon.exit_timeout_ms;
         let (mut heartbeat_timeout, mut heartbeat_deadline, mut heartbeat_timed_out) = (None::<Duration>, None::<tokio::time::Instant>, false);
         let mut startup_signal = None::<SignalKind>;
+        let mut ipc_error = false;
 
         let accepted = tokio::select! {
             res = listener.accept() => Some(res?),
@@ -420,49 +421,69 @@ mod native {
             }
         };
         if let Some((mut stream, _)) = accepted {
-          write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() }), self.max_frame_size).await?;
-          loop {
-            tokio::select! {
-                frame = read_frame(&mut stream, self.max_frame_size) => match frame? {
-                    Some(IpcMessage::Start(s)) => {
-                        started = true;
-                        started_at = Some(Instant::now());
-                        heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
-                        heartbeat_deadline = heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
-                        exit_timeout_ms = s.daemon.exit_timeout_ms;
-                        policy.set_config(s.daemon);
-                    }
-                    Some(IpcMessage::Shared(st)) => shared = st,
-                    Some(IpcMessage::Heartbeat(_)) => {
-                        if let Some(d) = heartbeat_timeout {
-                            heartbeat_deadline = Some(tokio::time::Instant::now() + d);
-                        }
-                    }
-                    Some(IpcMessage::Exit(_)) => { exiting = true; break; }
-                    Some(IpcMessage::ConfigBootstrap(_)) | None => break,
-                },
-                _ = async {
-                    match heartbeat_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
-                        None => std::future::pending::<()>().await,
-                    }
-                } => {
-                    heartbeat_timed_out = true;
-                    let _ = child.start_kill();
-                    break;
-                }
-                sig = signals.recv() => {
-                    exiting = true;
-                    let _ = write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), self.max_frame_size).await;
-                    break;
-                }
+          if let Err(err) = write_frame(&mut stream, &IpcMessage::ConfigBootstrap(ConfigBootstrap { config: self.config.clone(), shared: shared.clone() }), self.max_frame_size).await {
+            eprintln!("cordis supervisor ipc error: {err}");
+            ipc_error = true;
+          } else {
+            loop {
+              tokio::select! {
+                  frame = read_frame(&mut stream, self.max_frame_size) => match frame {
+                      Ok(Some(IpcMessage::Start(s))) => {
+                          started = true;
+                          started_at = Some(Instant::now());
+                          heartbeat_timeout = s.daemon.heartbeat_timeout_ms.filter(|&ms| ms > 0).map(Duration::from_millis);
+                          heartbeat_deadline = heartbeat_timeout.map(|d| tokio::time::Instant::now() + d);
+                          exit_timeout_ms = s.daemon.exit_timeout_ms;
+                          policy.set_config(s.daemon);
+                      }
+                      Ok(Some(IpcMessage::Shared(st))) => shared = st,
+                      Ok(Some(IpcMessage::Heartbeat(_))) => {
+                          if let Some(d) = heartbeat_timeout {
+                              heartbeat_deadline = Some(tokio::time::Instant::now() + d);
+                          }
+                      }
+                      Ok(Some(IpcMessage::Exit(_))) => { exiting = true; break; }
+                      Ok(Some(IpcMessage::ConfigBootstrap(_)) | None) => break,
+                      Err(err) => {
+                          eprintln!("cordis supervisor ipc error: {err}");
+                          ipc_error = true;
+                          break;
+                      }
+                  },
+                  _ = async {
+                      match heartbeat_deadline {
+                          Some(deadline) => tokio::time::sleep_until(deadline).await,
+                          None => std::future::pending::<()>().await,
+                      }
+                  } => {
+                      heartbeat_timed_out = true;
+                      let _ = child.start_kill();
+                      break;
+                  }
+                  sig = signals.recv() => {
+                      exiting = true;
+                      let _ = write_frame(&mut stream, &IpcMessage::Exit(ExitPayload { signal: Some(sig), reason: None }), self.max_frame_size).await;
+                      break;
+                  }
+              }
             }
           }
         }
+        const IPC_ERROR_REAP_TIMEOUT: Duration = Duration::from_millis(250);
+        let mut ipc_killed = false;
         let status = if exiting && exit_timeout_ms > 0 {
           match tokio::time::timeout(Duration::from_millis(exit_timeout_ms), child.wait()).await {
             Ok(res) => res?,
             Err(_) => {
+              let _ = child.start_kill();
+              child.wait().await?
+            }
+          }
+        } else if ipc_error {
+          match tokio::time::timeout(IPC_ERROR_REAP_TIMEOUT, child.wait()).await {
+            Ok(res) => res?,
+            Err(_) => {
+              ipc_killed = true;
               let _ = child.start_kill();
               child.wait().await?
             }
@@ -473,8 +494,15 @@ mod native {
         if let Some(sig) = startup_signal {
           break SupervisorOutcome { exit_code: sig.exit_code(), restarts, stop_reason: format!("supervisor received {sig} during startup") };
         }
-        let exit_status =
-          WorkerExitStatus { code: status.code(), signal: exit_status_signal(&status), started, uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64), exiting, heartbeat_timed_out };
+        let code = if ipc_error && status.code() == Some(0) { Some(1) } else { status.code() };
+        let exit_status = WorkerExitStatus {
+          code,
+          signal: exit_status_signal(&status),
+          started,
+          uptime_ms: started_at.map(|t| t.elapsed().as_millis() as u64),
+          exiting,
+          heartbeat_timed_out: heartbeat_timed_out || ipc_killed,
+        };
         match policy.evaluate_exit(exit_status, now_epoch_ms()) {
           ExitDecision::Stop { exit_code, reason } => {
             break SupervisorOutcome { exit_code, restarts, stop_reason: reason };

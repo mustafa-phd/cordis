@@ -573,7 +573,7 @@ mod runtime_actions {
   define_opts! {
     #[derive(Eq)] pub struct ScaffoldActionOptions { target: Option<String>, template: Option<String>, yes: bool, force: bool, ignore_existing: bool, git: bool, dry_run: bool }
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
-    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, debounce_ms: u64, hmr_port: u16, no_hmr: bool, env: EnvLoadOptions }
+    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
     #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
@@ -737,8 +737,10 @@ mod runtime_actions {
         let mut config = apply_worker(c, &p, base)?;
         (config.watch, config.env) = (true, env.clone());
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
-        let hmr_port = p.opt("hmr-port").map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
-        Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, no_hmr: p.fl("no-hmr"), env })))
+        let hmr_port_opt = p.opt("hmr-port");
+        let hmr_port_explicit = hmr_port_opt.is_some();
+        let hmr_port = hmr_port_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
+        Ok(CliAction::Dev(Box::new(DevOptions { config, build: p.build_opts(c)?, debounce_ms, hmr_port, hmr_port_explicit, no_hmr: p.fl("no-hmr"), env })))
       }
       "build" => Ok(CliAction::Build(BuildOptions { path, build: p.build_opts(c)?, env })),
       "info" => Ok(CliAction::Info(InfoOptions {

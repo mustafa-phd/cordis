@@ -1,0 +1,274 @@
+use std::collections::BTreeMap;
+#[cfg(all(unix, feature = "hmr"))]
+use std::time::Duration;
+
+#[cfg(all(unix, feature = "hmr"))]
+use crate::common;
+
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::builder::run_dev_with_shutdown;
+use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::cli::DevOptions;
+use cordis_cli::cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::config::WorkerConfig;
+use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain};
+use cordis_cli::diagnostics::{CheckStatus, build_dependency_graph_for_config, build_dependency_graph_with_env_and_overrides, run_doctor_with_env_and_overrides};
+use cordis_cli::integrity::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
+use cordis_integrity::{IntegrityLedger, blake3_hash};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_package_wasm::WasmSignatureEnvelope;
+
+const VALID_COMPONENT_WASM: &[u8] = &[0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00];
+
+use crate::common::TempDir;
+
+#[cfg(all(unix, feature = "hmr"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_dev_ephemeral_signing_boots_strict_without_flags() {
+  let dir = TempDir::new("ephemeral-dev-sign");
+  let cfg_path = dir.path().join("cordis.yml");
+  let src_dir = dir.path().join("plug-src");
+  let stub_wasm = dir.path().join("stub.wasm");
+  let out_wasm = dir.path().join("plug.wasm");
+
+  std::fs::create_dir_all(&src_dir).unwrap();
+  std::fs::write(&stub_wasm, common::build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+  let build_script = format!("cp '{}' '{}'", stub_wasm.display(), out_wasm.display());
+  std::fs::write(&cfg_path, format!("- id: strict-dev-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n", src_dir.display(), build_script))
+    .unwrap();
+
+  let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+  let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+  // Zero-flag strict dev: allow_unsigned_wasm = false, sign_key = None, trust_keys = empty.
+  let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), ..Default::default() };
+  let dev_opts = DevOptions { config: cfg, build: BuildRunOptions::default(), env: EnvLoadOptions::default(), debounce_ms: 50, hmr_port: 0, hmr_port_explicit: false, no_hmr: true };
+  let penv = BTreeMap::new();
+  let handle = tokio::spawn(async move {
+    run_dev_with_shutdown(dev_opts, &penv, async move {
+      let _ = ready_tx.send(());
+      let _ = shutdown_rx.await;
+    })
+    .await
+  });
+
+  match tokio::time::timeout(Duration::from_secs(5), ready_rx).await {
+    Ok(Ok(())) => {}
+    Ok(Err(_)) => panic!("strict zero-flag run_dev exited early: {:?}", handle.await),
+    Err(_) => panic!("strict zero-flag run_dev timed out waiting for ready"),
+  }
+
+  let sig_path = WasmSignatureEnvelope::sidecar_path_for(&out_wasm);
+  assert!(sig_path.is_file(), "ephemeral dev signing must write .wasm.sig sidecar");
+
+  let _ = shutdown_tx.send(());
+  assert_eq!(handle.await.unwrap().expect("clean dev shutdown"), 0);
+}
+
+#[cfg(unix)]
+#[test]
+fn sign_wasm_and_sign_ledger_enforce_key_permissions_and_reject_symlinks() {
+  use std::os::unix::fs::PermissionsExt;
+
+  let dir = TempDir::new("sign-hardening");
+  let sk = dir.path().join("dev.sk");
+  let pk = dir.path().join("dev.pk");
+  run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+
+  let wasm_path = dir.path().join("plug.wasm");
+  std::fs::write(&wasm_path, VALID_COMPONENT_WASM).unwrap();
+
+  let ledger_path = dir.path().join("ledger.bin");
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("plugin:init", blake3_hash(b"hello"));
+  std::fs::write(&ledger_path, ledger.to_postcard().unwrap()).unwrap();
+
+  // 1. Permissive secret key permissions (0o644) must be rejected by both sign-wasm and sign-ledger.
+  std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
+  let err_wasm = run_sign_wasm(&SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()) })
+    .expect_err("permissive key must fail run_sign_wasm");
+  assert!(err_wasm.contains("0644"), "expected mode in error, got: {err_wasm}");
+
+  let err_ledger = run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None })
+    .expect_err("permissive key must fail run_sign_ledger");
+  assert!(err_ledger.contains("0644"), "expected mode in error, got: {err_ledger}");
+
+  // Restore strict 0o600 permissions.
+  std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+  // 2. Symlink destinations must be refused without modifying the symlink target.
+  let victim = dir.path().join("victim.txt");
+  std::fs::write(&victim, "untouched").unwrap();
+  let wasm_sig_link = dir.path().join("link.wasm.sig");
+  let ledger_sig_link = dir.path().join("link.ledger.sig");
+  std::os::unix::fs::symlink(&victim, &wasm_sig_link).unwrap();
+  std::os::unix::fs::symlink(&victim, &ledger_sig_link).unwrap();
+
+  let sym_wasm = run_sign_wasm(&SignWasmOptions {
+    wasm_path: wasm_path.to_string_lossy().into(),
+    secret_key_path: sk.to_string_lossy().into(),
+    out_path: Some(wasm_sig_link.to_string_lossy().into()),
+    plugin_name: Some("plug".into()),
+  })
+  .expect_err("symlink dest must fail run_sign_wasm");
+  assert!(sym_wasm.contains("symlink"), "expected symlink error, got: {sym_wasm}");
+
+  let sym_ledger =
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: Some(ledger_sig_link.to_string_lossy().into()) })
+      .expect_err("symlink dest must fail run_sign_ledger");
+  assert!(sym_ledger.contains("symlink"), "expected symlink error, got: {sym_ledger}");
+  assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
+
+  // 3. Regular destination with 0o600 key succeeds atomically.
+  let signed =
+    run_sign_wasm(&SignWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None, plugin_name: Some("plug".into()) }).unwrap();
+  assert!(signed.signature_path.is_file());
+  let signed_ledger = run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into(), secret_key_path: sk.to_string_lossy().into(), out_path: None }).unwrap();
+  assert!(signed_ledger.signature_path.is_file());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
+  let dir = TempDir::new("build-overlays");
+  let cfg_path = dir.path().join("cordis.yml");
+  let prod_overlay = dir.path().join("cordis.production.yml");
+  let env_prod = dir.path().join(".env.production");
+  let src_dir = dir.path().join("plug-src");
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::create_dir_all(&src_dir).unwrap();
+  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+  std::fs::write(&cfg_path, "plugins: []\n").unwrap();
+  std::fs::write(&env_prod, "OUT_WASM=prod_out.wasm\n").unwrap();
+  let copy_cmd = format!("cp '{}' '{}'", stub_wasm.display(), dir.path().join("prod_out.wasm").display());
+  std::fs::write(
+    &prod_overlay,
+    format!("builds:\n  - id: overlay-plug\n    source: \"{}\"\n    output: \"./${{OUT_WASM}}\"\n    build:\n      - \"sh\"\n      - \"-c\"\n      - \"{}\"\n", src_dir.display(), copy_cmd),
+  )
+  .unwrap();
+
+  let opts = BuildOptions { path: cfg_path.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() } };
+  let code = run_build(&opts, &BTreeMap::new()).await.expect("overlay build must succeed");
+  assert_eq!(code, 0);
+  assert!(dir.path().join("prod_out.wasm").is_file(), "overlay-defined WASM artifact must be produced");
+
+  // Malformed YAML must fail fast instead of returning Ok(0).
+  let bad_cfg = dir.path().join("broken.yml");
+  std::fs::write(&bad_cfg, "plugins: [unclosed\n").unwrap();
+  let bad_opts = BuildOptions { path: bad_cfg.to_string_lossy().into_owned(), build: BuildRunOptions::default(), env: EnvLoadOptions::default() };
+  let err = run_build(&bad_opts, &BTreeMap::new()).await.expect_err("malformed YAML must return Err");
+  assert!(!err.to_string().is_empty());
+}
+
+#[cfg(feature = "hmr")]
+#[test]
+fn format_hmr_reload_event_reports_failures_and_reloads() {
+  use cordis_cli::builder::format_hmr_reload_event;
+  use cordis_cli::hmr::{ReloadError, ReloadErrorPhase, ReloadEvent};
+
+  let fail_ev = ReloadEvent::Failed {
+    path: "/tmp/p.wasm".into(),
+    error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: "demo".into(), path: "/tmp/p.wasm".into(), message: "signature mismatch".into(), fiber_ids: vec![] },
+  };
+  let (is_err, line) = format_hmr_reload_event(&fail_ev).expect("failed event must format");
+  assert!(is_err);
+  assert!(line.contains("demo"));
+  assert!(line.contains("/tmp/p.wasm"));
+  assert!(line.contains("signature mismatch"));
+
+  let ok_ev = ReloadEvent::Reloaded { path: "/tmp/p.wasm".into(), plugin_name: "demo".into(), replaced_fibers: 2 };
+  let (is_err_ok, ok_line) = format_hmr_reload_event(&ok_ev).expect("reloaded event must format");
+  assert!(!is_err_ok);
+  assert!(ok_line.contains("demo"));
+  assert!(ok_line.contains("2 fiber(s)"));
+}
+
+#[test]
+fn doctor_strict_unsigned_wasm_graph_overlays_and_verify_wasm_empty_keys() {
+  let dir = TempDir::new("doctor-graph-verify");
+  let wasm_path = dir.path().join("unsigned.wasm");
+  std::fs::write(&wasm_path, VALID_COMPONENT_WASM).unwrap();
+
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n").unwrap();
+
+  // 1. Doctor fails unsigned WASM plugin when trust_keys is empty and allow_unsigned_wasm is false.
+  let strict_rep = run_doctor_with_env_and_overrides(&cfg_path, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], false, dir.path(), &[]);
+  assert!(strict_rep.has_failures(), "strict doctor must fail on unsigned WASM plugin");
+  let plug_check = strict_rep.checks.iter().find(|c| c.name == "plugin:./unsigned.wasm").expect("plugin check");
+  assert_eq!(plug_check.status, CheckStatus::Fail);
+  assert!(plug_check.message.contains("--trust-key") && plug_check.message.contains("--allow-unsigned-wasm"), "expected remediation guidance, got: {}", plug_check.message);
+
+  // 2. Doctor passes when allow_unsigned_wasm is true.
+  let permissive_rep = run_doctor_with_env_and_overrides(&cfg_path, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], true, dir.path(), &[]);
+  assert!(!permissive_rep.has_failures(), "permissive doctor must pass: {:?}", permissive_rep.checks);
+
+  // 3. Dependency graph resolves mode overlays, deduplicates nodes, and rejects invalid YAML.
+  let overlay_path = dir.path().join("cordis.production.yml");
+  std::fs::write(&overlay_path, "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n  - id: p-prod\n    name: ./unsigned.wasm\n").unwrap();
+  let prod_env = EnvLoadOptions { mode: Some("production".into()), ..Default::default() };
+  let graph = build_dependency_graph_with_env_and_overrides(&cfg_path, &prod_env, &BTreeMap::new(), &[]).expect("overlay graph must succeed");
+  assert!(graph.nodes.contains(&"p-prod".to_string()), "overlay plugin missing from graph: {:?}", graph.nodes);
+  assert_eq!(graph.nodes.iter().filter(|n| n.as_str() == "p-unsigned").count(), 1, "duplicate nodes must be deduplicated");
+
+  let broken_cfg = dir.path().join("broken_graph.yml");
+  std::fs::write(&broken_cfg, "plugins: [broken\n").unwrap();
+  assert!(build_dependency_graph_for_config(&broken_cfg).is_err(), "broken YAML must fail graph generation");
+
+  // 4. run_verify_wasm rejects empty trust_keys with explicit --trust-key message.
+  let verify_err = run_verify_wasm(&VerifyWasmOptions { wasm_path: wasm_path.to_string_lossy().into(), sig_path: None, trust_keys: vec![], plugin_name: None })
+    .expect_err("empty trust_keys must fail run_verify_wasm");
+  assert!(verify_err.contains("--trust-key <path>"), "expected explicit missing --trust-key error, got: {verify_err}");
+}
+
+#[test]
+fn unknown_toolchain_fails_without_custom_build_and_succeeds_with_custom_build() {
+  let dir = TempDir::new("toolchain-presets");
+  let js_dir = dir.path().join("js-plugin");
+  std::fs::create_dir_all(js_dir.join("src")).unwrap();
+  std::fs::write(js_dir.join("src/plugin.js"), "export const lifecycle = {};\n").unwrap();
+
+  // 1. resolve_plugin_toolchain returns an actionable error for None and Auto in an unrecognized dir.
+  for tc in [None, Some(PluginToolchain::Auto)] {
+    let err = resolve_plugin_toolchain(tc, &js_dir).expect_err("unrecognized dir must not silently fall back to Rust");
+    let msg = err.to_string();
+    assert!(msg.contains("rust, c, cpp, go, python"), "expected preset list in error, got: {msg}");
+    assert!(msg.contains("build:"), "expected custom build guidance in error, got: {msg}");
+  }
+
+  // 2. resolve_plugin_builds fails when toolchain is None/Auto and build is empty.
+  let base_cfg = PluginBuildConfig {
+    id: Some("js-plug".into()),
+    source: js_dir.to_string_lossy().into_owned(),
+    toolchain: None,
+    world: None,
+    sign_key: None,
+    watch: vec![],
+    watch_ignore: vec![],
+    ignore_dirs: vec![],
+    watch_extensions: vec!["js".into(), "wit".into()],
+    build: vec![],
+    output: "./build/js_plug.wasm".into(),
+    artifact: None,
+  };
+  assert!(resolve_plugin_builds(dir.path(), std::slice::from_ref(&base_cfg), &BuildRunOptions::default()).is_err());
+
+  // 3. resolve_plugin_builds succeeds when an explicit custom build command is configured.
+  let mut custom_cfg = base_cfg;
+  custom_cfg.build = vec!["npx".into(), "jco".into(), "componentize".into(), "src/plugin.js".into()];
+  let resolved = resolve_plugin_builds(dir.path(), &[custom_cfg], &BuildRunOptions::default()).expect("custom build must succeed without built-in toolchain");
+  assert_eq!(resolved.len(), 1);
+  assert!(!resolved[0].uses_preset_build);
+  assert!(!resolved[0].uses_default_cargo);
+  assert_eq!(resolved[0].command_steps(), &[vec!["npx", "jco", "componentize", "src/plugin.js"]]);
+
+  // 4. PluginToolchain::parse lists built-in presets and mentions custom build commands.
+  for bad in ["js", "ts"] {
+    let err = PluginToolchain::parse(bad).expect_err("js/ts must be rejected");
+    assert!(err.contains("auto, rust, c, cpp, go, python"), "expected presets in parse error, got: {err}");
+    assert!(err.contains("build:"), "expected custom build guidance in parse error, got: {err}");
+  }
+}
