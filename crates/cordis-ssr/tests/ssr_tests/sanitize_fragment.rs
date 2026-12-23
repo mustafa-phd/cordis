@@ -258,3 +258,58 @@ fn sanitize_html_fragment_and_head_link_block_protocol_relative_urls() {
         r#"<link rel="stylesheet" href="about:blank">"#
     );
 }
+
+#[test]
+fn sanitize_html_fragment_normalizes_mixed_case_tags_attrs_and_overlong_names() {
+    let input = concat!(
+        r#"<SECTION ID="Hero" ClAsS="card &amp; lead" ARIA-LABEL="Main &quot;Nav&quot;" DATA-VERY-LONG-CUSTOM-ATTRIBUTE-NAME="val&lt;1&gt;" ARIA-VERY-LONG-DESCRIBEDBY-ATTRIBUTE="desc" VERY-LONG-DISALLOWED-ATTRIBUTE-NAME="drop" DATA-FLAG ARIA-HIDDEN>"#,
+        r#"<FIGCAPTION>Cap</FIGCAPTION>"#,
+        r#"<VERY-LONG-UNKNOWN-ELEMENT-TAG-NAME>kept</VERY-LONG-UNKNOWN-ELEMENT-TAG-NAME>"#,
+        r#"<BR></BR><HR></HR><WBR></WBR>"#,
+        r#"<A HREF="HtTpS://example.com/p?a=1&amp;b=2" TARGET="_blank" REL="noopener">https</A>"#,
+        r#"<A HREF="HTTP://example.com">http</A>"#,
+        r#"<A HREF="MaIlTo:a@b.test">mail</A>"#,
+        r#"<A HREF="TeL:+15551234">tel</A>"#,
+        r#"<A HREF="averylongcustomscheme:payload">long-scheme</A>"#,
+        r#"</SECTION>"#,
+    );
+    let expected = concat!(
+        r#"<section id="Hero" class="card &amp; lead" aria-label="Main &quot;Nav&quot;" data-very-long-custom-attribute-name="val&lt;1&gt;" aria-very-long-describedby-attribute="desc" data-flag aria-hidden>"#,
+        r#"<figcaption>Cap</figcaption>"#,
+        r#"kept"#,
+        r#"<br><hr><wbr>"#,
+        r#"<a href="HtTpS://example.com/p?a=1&amp;b=2" target="_blank" rel="noopener">https</a>"#,
+        r#"<a href="HTTP://example.com">http</a>"#,
+        r#"<a href="MaIlTo:a@b.test">mail</a>"#,
+        r#"<a href="TeL:+15551234">tel</a>"#,
+        r#"<a href="about:blank">long-scheme</a>"#,
+        r#"</section>"#,
+    );
+    assert_eq!(sanitize_html_fragment(input), expected);
+}
+
+#[test]
+fn sanitize_html_fragment_drops_mixed_case_raw_and_nested_drop_tags() {
+    let cases = [
+        "<P>ok</P><ScRiPt>evil()</ScRiPt><P>end</P>",
+        "<P>ok</P><IfRaMe src=\"/x\">inner</IfRaMe><P>end</P>",
+        "<P>ok</P><NoFrAmEs>inner</NoFrAmEs><P>end</P>",
+        "<P>ok</P><NoScRiPt>inner</NoScRiPt><P>end</P>",
+        "<P>ok</P><StYlE>a{}</StYlE><P>end</P>",
+        "<P>ok</P><TeXtArEa>inner</TeXtArEa><P>end</P>",
+        "<P>ok</P><TiTlE>inner</TiTlE><P>end</P>",
+        "<P>ok</P><ApPlEt><ApPlEt>in</ApPlEt></ApPlEt><P>end</P>",
+        "<P>ok</P><MaTh><ScRiPt>x()</ScRiPt></MaTh><P>end</P>",
+        "<P>ok</P><ObJeCt><ObJeCt/>inner</ObJeCt><P>end</P>",
+        "<P>ok</P><SvG><SvG>inner</SvG></SvG><P>end</P>",
+        "<P>ok</P><SvG/><P>end</P>",
+        "<P>ok</P><TeMpLaTe><TeMpLaTe>in</TeMpLaTe></TeMpLaTe><P>end</P>",
+    ];
+    for input in cases {
+        assert_eq!(
+            sanitize_html_fragment(input),
+            "<p>ok</p><p>end</p>",
+            "failed for mixed-case drop payload: {input}"
+        );
+    }
+}
