@@ -59,23 +59,31 @@ async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread
 
   let _http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
 
-  // Concurrent task on the same single-threaded `current_thread` runtime waits until
-  // `close_async` begins, sleeps briefly on the Tokio timer wheel, and then unblocks it.
-  // If disposal ran synchronously on the worker thread, this task could never run and
+  // Concurrent tasks on the same single-threaded `current_thread` runtime wait until
+  // `close_async` begins, complete a deterministic oneshot roundtrip, and then unblock it.
+  // If disposal ran synchronously on the worker thread, these tasks could never run and
   // disposal would deadlock.
-  let timer_progressed = Arc::new(AtomicBool::new(false));
-  let timer_progressed_task = Arc::clone(&timer_progressed);
+  let task_progressed = Arc::new(AtomicBool::new(false));
+  let task_progressed_inner = Arc::clone(&task_progressed);
+  let (ping_tx, ping_rx) = tokio::sync::oneshot::channel::<()>();
+  let (pong_tx, pong_rx) = tokio::sync::oneshot::channel::<()>();
+  let peer = tokio::spawn(async move {
+    ping_rx.await.unwrap();
+    let _ = pong_tx.send(());
+  });
   let helper = tokio::spawn(async move {
     close_started.notified().await;
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    timer_progressed_task.store(true, Ordering::SeqCst);
+    let _ = ping_tx.send(());
+    pong_rx.await.unwrap();
+    task_progressed_inner.store(true, Ordering::SeqCst);
     allow_finish.notify_one();
   });
 
   tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("fiber disposal should not stall current_thread runtime").unwrap();
   helper.await.unwrap();
+  peer.await.unwrap();
 
-  assert!(timer_progressed.load(Ordering::SeqCst));
+  assert!(task_progressed.load(Ordering::SeqCst));
   assert_eq!(close_async_calls.load(Ordering::SeqCst), 1);
   assert_eq!(sync_close_calls.load(Ordering::SeqCst), 0);
 }
@@ -144,10 +152,15 @@ async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_
 async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
   let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(4)).unwrap();
 
+  let started = Arc::new(Notify::new());
+  let started_inner = Arc::clone(&started);
+  let proceed = Arc::new(Notify::new());
+  let proceed_inner = Arc::clone(&proceed);
   let task_completed = Arc::new(AtomicBool::new(false));
   let task_completed_inner = Arc::clone(&task_completed);
   let concurrent = tokio::spawn(async move {
-    tokio::time::sleep(Duration::from_millis(5)).await;
+    started_inner.notify_one();
+    proceed_inner.notified().await;
     task_completed_inner.store(true, Ordering::SeqCst);
   });
 
@@ -155,6 +168,9 @@ async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_blo
   // offload OS thread joins via `Handle::try_current().spawn_blocking(...)` rather
   // than blocking or deadlocking the runtime thread.
   drop(transport);
+
+  tokio::time::timeout(Duration::from_secs(5), started.notified()).await.expect("concurrent task failed to start after dropping NtexHttpTransport");
+  proceed.notify_one();
 
   tokio::time::timeout(Duration::from_secs(5), concurrent).await.expect("concurrent task stalled after dropping NtexHttpTransport").unwrap();
   assert!(task_completed.load(Ordering::SeqCst));
