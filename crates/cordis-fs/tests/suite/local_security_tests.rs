@@ -1305,3 +1305,141 @@ async fn confined_resolve_and_stat_batch_mixed_hits_misses_symlinks_and_special_
   assert_eq!(single_batch[1].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
   assert_eq!(single_batch[2].as_ref().unwrap_err().code, FsErrorCode::NotADirectory);
 }
+
+#[tokio::test]
+async fn local_copy_and_rename_independent_confinement_asymmetric_policies() {
+  let base = TempDir::new("asym-copy-rename");
+  let root = std::fs::canonicalize(base.path()).expect("canonicalize base");
+  let confined_src = root.join("confined_src");
+  let confined_dst = root.join("confined_dst");
+  let ambient_dir = root.join("ambient");
+  let outside = root.join("outside");
+  for dir in [&confined_src, &confined_dst, &ambient_dir, &outside] {
+    std::fs::create_dir_all(dir).unwrap();
+  }
+
+  let outside_secret = outside.join("secret.txt");
+  std::fs::write(&outside_secret, b"OUTSIDE_SECRET").unwrap();
+
+  let src_file = confined_src.join("data.txt");
+  std::fs::write(&src_file, b"from-confined-src").unwrap();
+  std::fs::set_permissions(&src_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+  let ambient_file = ambient_dir.join("plain.txt");
+  std::fs::write(&ambient_file, b"from-ambient-src").unwrap();
+  std::fs::set_permissions(&ambient_file, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+  // Unconfined source symlink pointing outside its parent directory.
+  let ambient_link = ambient_dir.join("link_to_outside.txt");
+  symlink(&outside_secret, &ambient_link).unwrap();
+
+  // Escaping symlinks inside confined roots.
+  let confined_src_escape = confined_src.join("escape_src.txt");
+  symlink(&outside_secret, &confined_src_escape).unwrap();
+  let confined_dst_escape_leaf = confined_dst.join("escape_dst.txt");
+  symlink(&outside_secret, &confined_dst_escape_leaf).unwrap();
+  let confined_dst_escape_dir = confined_dst.join("escape_dir");
+  symlink(&outside, &confined_dst_escape_dir).unwrap();
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  // 1. Confined src -> ambient dst (scheme-wide WRITE, prefix-confined READ).
+  let fs_conf_to_amb = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::WRITE).with_rule(dir_url(&confined_src).as_str(), FsPermissionSet::READ)).unwrap();
+  let amb_out = ambient_dir.join("copied_from_confined.txt");
+  let copied = fs_conf_to_amb.copy(file_url(&src_file), file_url(&amb_out)).await.expect("confined src -> ambient dst copy must succeed");
+  assert_eq!(copied, b"from-confined-src".len() as u64);
+  assert_eq!(std::fs::read(&amb_out).unwrap(), b"from-confined-src");
+  assert_eq!(std::fs::metadata(&amb_out).unwrap().permissions().mode() & 0o777, 0o600);
+
+  // Confined src escape symlink must still fail closed with InterceptDenied.
+  let err = fs_conf_to_amb.copy(file_url(&confined_src_escape), file_url(&ambient_dir.join("stolen.txt"))).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert!(!ambient_dir.join("stolen.txt").exists());
+
+  // 2. Ambient src -> confined dst (scheme-wide READ, prefix-confined WRITE).
+  let fs_amb_to_conf = base_fs.with_intercept(FsIntercept::deny_all().with_scheme("file", FsPermissionSet::READ).with_rule(dir_url(&confined_dst).as_str(), FsPermissionSet::WRITE)).unwrap();
+  let conf_out = confined_dst.join("copied_from_ambient.txt");
+  let copied = fs_amb_to_conf.copy(file_url(&ambient_file), file_url(&conf_out)).await.expect("ambient src -> confined dst copy must succeed");
+  assert_eq!(copied, b"from-ambient-src".len() as u64);
+  assert_eq!(std::fs::read(&conf_out).unwrap(), b"from-ambient-src");
+  assert_eq!(std::fs::metadata(&conf_out).unwrap().permissions().mode() & 0o777, 0o640);
+
+  // Unconfined source symlink pointing outside its parent directory copies cleanly into confined dst.
+  let conf_from_link = confined_dst.join("copied_from_ambient_link.txt");
+  let copied = fs_amb_to_conf.copy(file_url(&ambient_link), file_url(&conf_from_link)).await.expect("ambient symlink src -> confined dst copy must succeed");
+  assert_eq!(copied, b"OUTSIDE_SECRET".len() as u64);
+  assert_eq!(std::fs::read(&conf_from_link).unwrap(), b"OUTSIDE_SECRET");
+
+  // Confined dst escape attempts (leaf symlink & parent dir symlink) must return InterceptDenied.
+  for bad_dst in [confined_dst_escape_leaf.clone(), confined_dst_escape_dir.join("pwned.txt")] {
+    let err = fs_amb_to_conf.copy(file_url(&ambient_file), file_url(&bad_dst)).await.expect_err("copy into escaping confined dst must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  }
+  assert_eq!(std::fs::read(&outside_secret).unwrap(), b"OUTSIDE_SECRET");
+  assert!(!outside.join("pwned.txt").exists());
+
+  // 3. Rename across two independently confined roots in both directions, plus escape rejections.
+  let fs_two_roots = base_fs.with_intercept(FsIntercept::allow(dir_url(&confined_src).as_str(), FsPermissionSet::WRITE).with_rule(dir_url(&confined_dst).as_str(), FsPermissionSet::WRITE)).unwrap();
+  let mv_src = confined_src.join("move_me.txt");
+  let mv_dst = confined_dst.join("moved.txt");
+  std::fs::write(&mv_src, b"move-payload").unwrap();
+
+  fs_two_roots.rename(file_url(&mv_src), file_url(&mv_dst)).await.expect("rename across distinct confined roots must succeed");
+  assert!(!mv_src.exists());
+  assert_eq!(std::fs::read(&mv_dst).unwrap(), b"move-payload");
+
+  // Reverse direction.
+  let mv_back = confined_src.join("moved_back.txt");
+  fs_two_roots.rename(file_url(&mv_dst), file_url(&mv_back)).await.expect("reverse rename across distinct confined roots must succeed");
+  assert!(!mv_dst.exists());
+  assert_eq!(std::fs::read(&mv_back).unwrap(), b"move-payload");
+
+  // Escaping confined src or confined dst on rename must fail closed with InterceptDenied.
+  let confined_src_escape_dir = confined_src.join("escape_dir");
+  symlink(&outside, &confined_src_escape_dir).unwrap();
+  assert_eq!(fs_two_roots.rename(file_url(&confined_src_escape_dir.join("secret.txt")), file_url(&confined_dst.join("stolen.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(fs_two_roots.rename(file_url(&mv_back), file_url(&confined_dst_escape_dir.join("pwned.txt"))).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(std::fs::read(&outside_secret).unwrap(), b"OUTSIDE_SECRET");
+  assert!(!outside.join("pwned.txt").exists());
+  assert!(mv_back.exists());
+}
+
+#[tokio::test]
+async fn safe_open_rejects_unix_fifo_immediately_without_blocking() {
+  use cordis_fs::safe_open::{SafeOpenOptions, open_file_nofollow, open_file_nofollow_in};
+
+  let base = TempDir::new("safe-open-fifo");
+  let root = std::fs::canonicalize(base.path()).expect("canonicalize base");
+  let fifo_path = root.join("pipe.fifo");
+  let status = Command::new("mkfifo").arg(&fifo_path).status().expect("invoke mkfifo");
+  assert!(status.success(), "mkfifo failed");
+
+  let deadline = Duration::from_secs(2);
+
+  // 1. Read-only open on FIFO must not block (O_NONBLOCK) and must fail the non-regular leaf check with InvalidInput.
+  let p1 = fifo_path.clone();
+  let err = tokio::time::timeout(deadline, tokio::task::spawn_blocking(move || open_file_nofollow(&p1, SafeOpenOptions::read_only())))
+    .await
+    .expect("open_file_nofollow(read_only) on FIFO blocked")
+    .expect("blocking task panicked")
+    .expect_err("open_file_nofollow(read_only) on FIFO must fail");
+  assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+  // 2. Relative open_file_nofollow_in(read_only) on FIFO must also reject immediately with InvalidInput.
+  let r2 = root.clone();
+  let err = tokio::time::timeout(deadline, tokio::task::spawn_blocking(move || open_file_nofollow_in(&r2, Path::new("pipe.fifo"), SafeOpenOptions::read_only())))
+    .await
+    .expect("open_file_nofollow_in(read_only) on FIFO blocked")
+    .expect("blocking task panicked")
+    .expect_err("open_file_nofollow_in(read_only) on FIFO must fail");
+  assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+  // 3. Write/append open on FIFO with no reader attached must return an error immediately without blocking.
+  let p3 = fifo_path.clone();
+  let res = tokio::time::timeout(deadline, tokio::task::spawn_blocking(move || open_file_nofollow(&p3, SafeOpenOptions::append_create())))
+    .await
+    .expect("open_file_nofollow(append_create) on FIFO blocked")
+    .expect("blocking task panicked");
+  assert!(res.is_err(), "open_file_nofollow(append_create) on FIFO must fail");
+}

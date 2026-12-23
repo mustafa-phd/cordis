@@ -1146,9 +1146,8 @@ pub mod intercept {
       let (_, root_seg, tail) = url_segments(url.as_str())?;
       let mut best: Option<&str> = None;
       Self::walk_trie(root, root_seg, tail, |prefix, perms| {
-        let prev = g;
         g |= perms;
-        if g.contains(req) && (best.is_none() || perms.intersects(req) || g != prev) {
+        if g.contains(req) && (best.is_none() || perms.intersects(req)) {
           best = Some(prefix);
         }
         false
