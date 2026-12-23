@@ -514,6 +514,7 @@ dependencies = [
  "fips204",
  "postcard",
  "serde",
+ "sha2",
 ]
 
 [[package]]
