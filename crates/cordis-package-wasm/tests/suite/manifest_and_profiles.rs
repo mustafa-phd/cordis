@@ -99,7 +99,7 @@ fn manifest_limits_tighten_and_clamp_to_host_ceiling_and_reject_zero() {
 
 #[tokio::test]
 async fn sibling_plugins_have_isolated_manifest_capabilities_and_limits() {
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["a:ping"]);
 
   let ctx = Context::new();
   ctx
