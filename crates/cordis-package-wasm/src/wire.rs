@@ -1,0 +1,985 @@
+//! `#![no_std]` + `alloc` binary `postcard` wire protocol DTOs, `SERVICE_*` constants,
+//! and bounded codec shared by `cordis-package-wasm` and `cordis-package-sdk` (`cordis:plugin@1.0.0`).
+
+pub mod codec {
+  use alloc::format;
+  use alloc::string::String;
+  use alloc::vec::Vec;
+  use core::fmt;
+  use postcard::ser_flavors::Flavor;
+  use serde::{Serialize, de::DeserializeOwned};
+
+  pub const DEFAULT_MAX_WIRE_PAYLOAD_BYTES: usize = 1024 * 1024;
+  pub const MAX_WIRE_PAYLOAD_BYTES: usize = DEFAULT_MAX_WIRE_PAYLOAD_BYTES;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub enum GuestError {
+    Postcard(postcard::Error),
+    TrailingBytes { remaining: usize },
+    PayloadTooLarge { size: usize, limit: usize },
+    Host(String),
+    HandlerNotFound(String),
+    ConfigDecode(String),
+  }
+
+  impl fmt::Display for GuestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      match self {
+        Self::Postcard(err) => write!(f, "postcard codec error: {err}"),
+        Self::TrailingBytes { remaining } => write!(f, "postcard trailing bytes rejected ({remaining} unread)"),
+        Self::PayloadTooLarge { size, limit } => write!(f, "wire payload size {size} bytes exceeds limit of {limit} bytes"),
+        Self::Host(msg) => f.write_str(msg),
+        Self::HandlerNotFound(event) => write!(f, "no handler registered for event \"{event}\""),
+        Self::ConfigDecode(msg) => write!(f, "config decode error: {msg}"),
+      }
+    }
+  }
+
+  impl core::error::Error for GuestError {}
+
+  impl serde::de::Error for GuestError {
+    fn custom<T: fmt::Display>(msg: T) -> Self {
+      Self::ConfigDecode(format!("{msg}"))
+    }
+  }
+
+  impl From<postcard::Error> for GuestError {
+    fn from(err: postcard::Error) -> Self {
+      Self::Postcard(err)
+    }
+  }
+
+  impl From<GuestError> for String {
+    fn from(err: GuestError) -> Self {
+      format!("{err}")
+    }
+  }
+
+  #[doc(hidden)]
+  pub const INITIAL_ENCODE_CAPACITY: usize = 256;
+
+  struct BoundedMutVec<'a> {
+    buf: &'a mut Vec<u8>,
+    limit: usize,
+    overflow_size: &'a mut Option<usize>,
+  }
+
+  impl Flavor for BoundedMutVec<'_> {
+    type Output = ();
+
+    fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+      let next_len = self.buf.len().saturating_add(1);
+      if next_len > self.limit {
+        *self.overflow_size = Some(next_len);
+        return Err(postcard::Error::SerializeBufferFull);
+      }
+      self.buf.push(data);
+      Ok(())
+    }
+
+    fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+      let next_len = self.buf.len().saturating_add(data.len());
+      if next_len > self.limit {
+        *self.overflow_size = Some(next_len);
+        return Err(postcard::Error::SerializeBufferFull);
+      }
+      self.buf.extend_from_slice(data);
+      Ok(())
+    }
+
+    fn finalize(self) -> Result<Self::Output, postcard::Error> {
+      Ok(())
+    }
+  }
+
+  #[doc(hidden)]
+  pub fn encode_into_bounded<T: Serialize + ?Sized>(value: &T, buf: &mut Vec<u8>, max_bytes: usize) -> Result<(), GuestError> {
+    buf.clear();
+    let mut overflow_size = None;
+    let flavor = BoundedMutVec { buf, limit: max_bytes, overflow_size: &mut overflow_size };
+    match postcard::serialize_with_flavor(value, flavor) {
+      Ok(()) => Ok(()),
+      Err(postcard::Error::SerializeBufferFull) => {
+        buf.clear();
+        if let Some(size) = overflow_size { Err(GuestError::PayloadTooLarge { size, limit: max_bytes }) } else { Err(GuestError::Postcard(postcard::Error::SerializeBufferFull)) }
+      }
+      Err(err) => {
+        buf.clear();
+        Err(GuestError::Postcard(err))
+      }
+    }
+  }
+
+  /// Encodes `value` into a `postcard` binary frame bounded by `max_bytes`.
+  ///
+  /// ```
+  /// use cordis_package_wasm::wire::codec::{GuestError, decode_bounded, encode_bounded};
+  ///
+  /// let bytes = encode_bounded(&42u32, 16).unwrap();
+  /// assert_eq!(decode_bounded::<u32>(&bytes, 16).unwrap(), 42);
+  /// assert!(matches!(
+  ///     encode_bounded(&[0u8; 32][..], 8),
+  ///     Err(GuestError::PayloadTooLarge { limit: 8, .. })
+  /// ));
+  /// ```
+  pub fn encode_bounded<T: Serialize + ?Sized>(value: &T, max_bytes: usize) -> Result<Vec<u8>, GuestError> {
+    let mut buf = Vec::with_capacity(INITIAL_ENCODE_CAPACITY.min(max_bytes));
+    encode_into_bounded(value, &mut buf, max_bytes)?;
+    Ok(buf)
+  }
+
+  pub fn decode_bounded<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, GuestError> {
+    if bytes.len() > max_bytes {
+      return Err(GuestError::PayloadTooLarge { size: bytes.len(), limit: max_bytes });
+    }
+    let (value, trailing) = postcard::take_from_bytes(bytes).map_err(GuestError::from)?;
+    if !trailing.is_empty() {
+      return Err(GuestError::TrailingBytes { remaining: trailing.len() });
+    }
+    Ok(value)
+  }
+
+  pub fn encode<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, GuestError> {
+    encode_bounded(value, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
+  }
+
+  pub fn decode<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, GuestError> {
+    decode_bounded(bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)
+  }
+}
+
+pub mod fs {
+  use alloc::string::String;
+  use alloc::vec::Vec;
+  use serde::{Deserialize, Serialize};
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "lowercase")]
+  pub enum EntryType {
+    File,
+    Directory,
+    Symlink,
+    Other,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct Stats {
+    pub entry_type: EntryType,
+    pub size: u64,
+    pub mtime_ms: i64,
+    pub mode: Option<u32>,
+    pub ino: Option<u64>,
+    pub dev: Option<u64>,
+    pub version: Option<String>,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct DirEntry {
+    pub name: String,
+    pub entry_type: EntryType,
+  }
+
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub enum WatchEventKind {
+    Create,
+    Modify,
+    Remove,
+    Any,
+    CreateDir,
+    RemoveDir,
+  }
+
+  impl WatchEventKind {
+    pub const fn is_dir(self) -> bool {
+      matches!(self, Self::CreateDir | Self::RemoveDir)
+    }
+
+    pub const fn is_file(self) -> bool {
+      !self.is_dir()
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  pub struct WatchEvent {
+    pub path: String,
+    pub kind: WatchEventKind,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct MkdirRequest {
+    pub path: String,
+    pub recursive: bool,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct RemoveRequest {
+    pub path: String,
+    pub recursive: bool,
+    pub force: bool,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct RenameRequest {
+    pub from: String,
+    pub to: String,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct ReadFileRequest {
+    pub path: String,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct ReadFileResponse {
+    pub data: Vec<u8>,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct WriteFileRequest {
+    pub path: String,
+    pub data: Vec<u8>,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct StatRequest {
+    pub path: String,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct ReadDirRequest {
+    pub path: String,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct ReadDirResponse {
+    pub entries: Vec<DirEntry>,
+  }
+}
+
+/// Shared `postcard` wire DTOs and `SERVICE_*` constants for built-in Cordis host services.
+pub mod services {
+  pub const SERVICE_FS: &str = "fs";
+  pub const SERVICE_HTTP: &str = "http";
+  pub const SERVICE_TIMER: &str = "timer";
+  pub const SERVICE_LOGGER: &str = "logger";
+  pub const SERVICE_ENV: &str = "env";
+  pub const SERVICE_SERVER: &str = "server";
+  pub const SERVICE_SSR: &str = "ssr";
+  pub const SERVICE_KV: &str = "kv";
+  pub const SERVICE_VARIABLES: &str = "variables";
+
+  pub mod http {
+    use super::server::POSTCARD_CONTENT_TYPE;
+    use crate::wire::codec::GuestError;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+    use core::str::Utf8Error;
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpRequest {
+      pub method: String,
+      pub url: String,
+      pub headers: Vec<(String, String)>,
+      pub body: Vec<u8>,
+      pub timeout_ms: Option<u64>,
+    }
+
+    macro_rules! http_method_ctors {
+      ($($fn_name:ident => $method:literal),* $(,)?) => {
+        $(
+          pub fn $fn_name(url: impl Into<String>) -> Self {
+            Self::new($method, url)
+          }
+        )*
+      };
+    }
+
+    impl HttpRequest {
+      pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
+        Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
+      }
+
+      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
+
+      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+      }
+
+      pub fn headers<I, K, V>(mut self, headers: I) -> Self
+      where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+      {
+        self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+      }
+
+      pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+      }
+
+      pub fn body_text(mut self, body: impl Into<String>) -> Self {
+        self.body = body.into().into_bytes();
+        self
+      }
+
+      pub fn body_postcard<T: Serialize + ?Sized>(mut self, value: &T) -> Result<Self, GuestError> {
+        self.body = crate::wire::codec::encode(value)?;
+        if !self.headers.iter().any(|(name, _)| name.eq_ignore_ascii_case("content-type")) {
+          self.headers.push(("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string()));
+        }
+        Ok(self)
+      }
+
+      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpResponse {
+      pub status: u16,
+      pub headers: Vec<(String, String)>,
+      pub body: Vec<u8>,
+    }
+
+    impl HttpResponse {
+      pub const fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+      }
+
+      pub const fn is_client_error(&self) -> bool {
+        self.status >= 400 && self.status < 500
+      }
+
+      pub const fn is_server_error(&self) -> bool {
+        self.status >= 500 && self.status < 600
+      }
+
+      pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
+
+      pub fn text(&self) -> Result<&str, Utf8Error> {
+        core::str::from_utf8(&self.body)
+      }
+
+      pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
+        crate::wire::codec::decode(&self.body)
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamOpenRequest {
+      pub method: String,
+      pub url: String,
+      pub headers: Vec<(String, String)>,
+      pub body: Vec<u8>,
+      pub timeout_ms: Option<u64>,
+    }
+
+    impl HttpStreamOpenRequest {
+      pub fn new(method: impl Into<String>, url: impl Into<String>) -> Self {
+        Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
+      }
+
+      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
+
+      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
+      }
+
+      pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
+        self.body = body.into();
+        self
+      }
+
+      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+        self.timeout_ms = Some(timeout_ms);
+        self
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamOpenResponse {
+      pub stream_id: u64,
+      pub status: u16,
+      pub headers: Vec<(String, String)>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamReadRequest {
+      pub stream_id: u64,
+      pub max_bytes: Option<usize>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamReadResponse {
+      pub chunk: Vec<u8>,
+      pub eof: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamCloseRequest {
+      pub stream_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamCloseResponse {
+      pub closed: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamRequestOpenRequest {
+      pub method: String,
+      pub url: String,
+      pub headers: Vec<(String, String)>,
+      pub timeout_ms: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamRequestOpenResponse {
+      pub stream_id: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamWriteRequest {
+      pub stream_id: u64,
+      pub chunk: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamWriteResponse {
+      pub written: usize,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamFinishRequest {
+      pub stream_id: u64,
+    }
+  }
+
+  pub mod server {
+    use alloc::collections::BTreeMap;
+    use alloc::string::{String, ToString};
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterRouteRequest {
+      pub method: String,
+      pub path: String,
+      pub event_name: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterRouteResponse {
+      pub route_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterRouteRequest {
+      pub route_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterRouteResponse {
+      pub removed: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpRequestEnvelope {
+      pub method: String,
+      pub url: String,
+      pub path: String,
+      pub query: Vec<(String, String)>,
+      pub headers: Vec<(String, String)>,
+      pub params: BTreeMap<String, String>,
+      pub body: Vec<u8>,
+    }
+
+    impl HttpRequestEnvelope {
+      pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+      }
+
+      pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (value, trailing) = postcard::take_from_bytes(bytes)?;
+        if !trailing.is_empty() {
+          return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(value)
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpResponseEnvelope {
+      pub status: u16,
+      pub status_text: String,
+      pub headers: Vec<(String, String)>,
+      pub body: Vec<u8>,
+    }
+
+    impl HttpResponseEnvelope {
+      pub fn new(status: u16, body: Vec<u8>) -> Self {
+        Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
+      }
+
+      pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
+        Ok(Self::new(200, postcard::to_allocvec(value)?))
+      }
+
+      pub fn text(body: impl Into<String>) -> Self {
+        Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
+      }
+
+      pub fn with_status(status: u16, body: Vec<u8>) -> Self {
+        Self { status, status_text: String::new(), headers: Vec::new(), body }
+      }
+
+      pub fn with_status_text(mut self, status_text: impl Into<String>) -> Self {
+        self.status_text = status_text.into();
+        self
+      }
+
+      pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+        postcard::to_allocvec(self)
+      }
+
+      pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+        let (value, trailing) = postcard::take_from_bytes(bytes)?;
+        if !trailing.is_empty() {
+          return Err(postcard::Error::DeserializeBadEncoding);
+        }
+        Ok(value)
+      }
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamRouteResponse {
+      pub status: u16,
+      pub status_text: String,
+      pub headers: Vec<(String, String)>,
+      pub stream_id: u64,
+      pub initial_chunk: Vec<u8>,
+      pub eof: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamChunkRequest {
+      pub stream_id: u64,
+      pub max_bytes: Option<usize>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamChunkResponse {
+      pub chunk: Vec<u8>,
+      pub eof: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamRouteCloseRequest {
+      pub stream_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct HttpStreamRouteCloseResponse {
+      pub closed: bool,
+    }
+  }
+
+  pub mod ssr {
+    use alloc::borrow::ToOwned;
+    use alloc::collections::BTreeMap;
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum HeadElement {
+      Meta { name: String, content: String },
+      Link { rel: String, href: String },
+      Style(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum FragmentBody {
+      Text(String),
+      Markup(String),
+      Error(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FragmentRequest {
+      pub slot_id: u64,
+      pub plugin: String,
+      pub fragment: String,
+      pub path: String,
+      pub props: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct FragmentResponse {
+      pub slot_id: u64,
+      pub head: Vec<HeadElement>,
+      pub body: FragmentBody,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderFragmentRequest {
+      pub fragment: String,
+      pub path: String,
+      pub props: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderFragmentResponse {
+      pub head: Vec<HeadElement>,
+      pub body: FragmentBody,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterHeadHookRequest {
+      pub event_name: String,
+      pub priority: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterHeadHookResponse {
+      pub hook_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterHeadHookRequest {
+      pub hook_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterHeadHookResponse {
+      pub removed: bool,
+    }
+
+    /// Wire-compatible with `cordis_template::TemplateValue` (exact 7-variant order).
+    #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+    pub enum TemplateValue {
+      #[default]
+      Null,
+      Bool(bool),
+      Int(i64),
+      Float(f64),
+      String(String),
+      List(Vec<TemplateValue>),
+      Map(BTreeMap<String, TemplateValue>),
+    }
+
+    macro_rules! impl_from_template_value {
+      ($($src:ty => |$v:ident| $body:expr),* $(,)?) => {
+        $(impl From<$src> for TemplateValue { fn from($v: $src) -> Self { $body } })*
+      };
+    }
+
+    impl_from_template_value!(
+      bool => |v| Self::Bool(v),
+      i64 => |v| Self::Int(v),
+      i32 => |v| Self::Int(i64::from(v)),
+      f64 => |v| Self::Float(v),
+      String => |v| Self::String(v),
+      &str => |v| Self::String(v.to_owned()),
+      Vec<TemplateValue> => |v| Self::List(v),
+      BTreeMap<String, TemplateValue> => |v| Self::Map(v),
+    );
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderTemplateRequest {
+      pub template_id: String,
+      pub props: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RenderTemplateResponse {
+      pub html: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum SlotProviderSource {
+      Text(String),
+      Event(String),
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterSlotProviderRequest {
+      pub slot_name: String,
+      pub source: SlotProviderSource,
+      pub priority: i32,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct RegisterSlotProviderResponse {
+      pub slot_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterSlotProviderRequest {
+      pub slot_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct UnregisterSlotProviderResponse {
+      pub removed: bool,
+    }
+  }
+
+  pub mod timer {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleTimerRequest {
+      pub delay_ms: u64,
+      pub event_name: String,
+      pub payload: Vec<u8>,
+      pub repeat: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleTimerResponse {
+      pub timer_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelTimerRequest {
+      pub timer_id: u64,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct CancelTimerResponse {
+      pub cancelled: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum ConflictPolicy {
+      #[default]
+      Reject,
+      Replace,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub enum NamedTimerKind {
+      Timeout { delay_ms: u64 },
+      Interval { delay_ms: u64 },
+      Cron { expression: String, utc_offset_secs: i32 },
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct NamedTimerInfo {
+      pub name: String,
+      pub timer_id: u64,
+      pub kind: NamedTimerKind,
+      pub next_run_utc_ms: Option<i64>,
+      pub paused: bool,
+      pub last_run_utc_ms: Option<i64>,
+      pub run_count: u64,
+      pub skipped_count: u64,
+      pub running: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleCronRequest {
+      pub expression: String,
+      pub utc_offset_secs: i32,
+      pub event_name: String,
+      pub payload: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ScheduleNamedTimerRequest {
+      pub name: String,
+      pub kind: NamedTimerKind,
+      pub policy: ConflictPolicy,
+      pub event_name: String,
+      pub payload: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct NamedTimerRequest {
+      pub name: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct PauseNamedTimerResponse {
+      pub paused: bool,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ResumeNamedTimerResponse {
+      pub resumed: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct GetNamedTimerResponse {
+      pub info: Option<NamedTimerInfo>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct ListNamedTimersResponse {
+      pub timers: Vec<NamedTimerInfo>,
+    }
+  }
+
+  pub mod env {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvGetRequest {
+      pub key: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvGetResponse {
+      pub value: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct EnvListResponse {
+      pub keys: Vec<String>,
+    }
+  }
+
+  pub mod kv {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvGetRequest {
+      pub store: String,
+      pub key: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvGetResponse {
+      pub value: Option<Vec<u8>>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvSetRequest {
+      pub store: String,
+      pub key: String,
+      pub value: Vec<u8>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvDeleteRequest {
+      pub store: String,
+      pub key: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvDeleteResponse {
+      pub deleted: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvExistsRequest {
+      pub store: String,
+      pub key: String,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvExistsResponse {
+      pub exists: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvListKeysRequest {
+      pub store: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvListKeysPrefixRequest {
+      pub store: String,
+      pub prefix: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvListKeysResponse {
+      pub keys: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvSetWithTtlRequest {
+      pub store: String,
+      pub key: String,
+      pub value: Vec<u8>,
+      pub ttl_ms: u64,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvIncrementRequest {
+      pub store: String,
+      pub key: String,
+      pub delta: i64,
+      pub ttl_ms: Option<u64>,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct KvIncrementResponse {
+      pub value: i64,
+    }
+  }
+
+  pub mod logger {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+    #[repr(u8)]
+    pub enum LogLevel {
+      Error = 0,
+      Warn = 1,
+      Info = 2,
+      Debug = 3,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct LogEntry {
+      pub level: LogLevel,
+      pub target: String,
+      pub message: String,
+      pub fields: Vec<(String, String)>,
+    }
+  }
+
+  pub mod variables {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+    use serde::{Deserialize, Serialize};
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct VariableGetRequest {
+      pub key: String,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct VariableGetResponse {
+      pub value: Option<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct VariableListKeysResponse {
+      pub keys: Vec<String>,
+    }
+  }
+}
