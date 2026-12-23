@@ -338,11 +338,6 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
         } else if tag.eq_ignore_ascii_case("noscript") {
           i = find_raw_tag_close(&s[next_i..], tag).map_or(s.len(), |(_, e)| next_i + e);
           escape_template_closes_in(&s[..i], next_i, &mut emit_escape);
-        } else if tag.eq_ignore_ascii_case("script") {
-          let Some((_, end)) = find_script_tag_close(&s[next_i..]) else {
-            return escape_template_closes_in(s, next_i, &mut emit_escape);
-          };
-          i = next_i + end;
         } else if classify_tag(tag) == TagKind::RawDrop {
           let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) else {
             return escape_template_closes_in(s, next_i, &mut emit_escape);
@@ -595,8 +590,12 @@ pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
   }
 }
 
-/// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`.
+/// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`
+/// (applying HTML5 script-data comment rules for `script`).
 pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
+  if tag.eq_ignore_ascii_case("script") {
+    return find_script_tag_close(src);
+  }
   let (b, mut i) = (src.as_bytes(), 0);
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let pos = i + rel;
@@ -719,7 +718,7 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
     return "";
   }
   if !nested {
-    return if tag.eq_ignore_ascii_case("script") { find_script_tag_close(r) } else { find_raw_tag_close(r, tag) }.map_or("", |(_, e)| &r[e..]);
+    return find_raw_tag_close(r, tag).map_or("", |(_, e)| &r[e..]);
   }
   let mut d = 1usize;
   while d > 0 {

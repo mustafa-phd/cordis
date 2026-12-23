@@ -214,6 +214,36 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
   assert_eq!(find_raw_tag_close("x</textarea a=b>tail", "textarea"), Some((1, 16)));
   assert_eq!(find_raw_tag_close("a </ style> b </style>after", "style"), Some((14, 22)));
   assert_eq!(find_raw_tag_close("a </ style> b", "style"), None);
+  assert_eq!(find_raw_tag_close("a <!-- <style></style> --> </style>", "style"), Some((14, 22)));
+  assert_eq!(find_raw_tag_close("<meta></head><body>", "head"), Some((6, 13)));
+
+  // HTML5 `<script>` escaped (`<!--`) and double-escaped (`<!-- <script>`) comment states
+  let double_escaped = "<!-- <script></script> var x = '{payload}'; // --></script>after";
+  let expected_start = double_escaped.rfind("</script>").expect("outer close");
+  assert_eq!(find_raw_tag_close(double_escaped, "script"), Some((expected_start, expected_start + 9)));
+  assert_eq!(find_raw_tag_close(double_escaped, "SCRIPT"), Some((expected_start, expected_start + 9)));
+  assert_eq!(find_raw_tag_close(double_escaped, "ScRiPt"), Some((expected_start, expected_start + 9)));
+
+  let upper_double = "<!-- <SCRIPT></SCRIPT> function f() { return 1; } // --></SCRIPT >tail";
+  let upper_start = upper_double.rfind("</SCRIPT >").expect("outer upper close");
+  assert_eq!(find_raw_tag_close(upper_double, "SCRIPT"), Some((upper_start, upper_start + 10)));
+  assert_eq!(find_raw_tag_close(upper_double, "script"), Some((upper_start, upper_start + 10)));
+
+  // Escaped comment closed cleanly before real closing tag, or closed directly inside Escaped state
+  assert_eq!(find_raw_tag_close("<!-- comment --></script>tail", "script"), Some((16, 25)));
+  assert_eq!(find_raw_tag_close("<!-- </script> -->", "script"), Some((5, 14)));
+  // Abruptly-closed comments (`<!-->` / `<!--->`) stay in Data state
+  assert_eq!(find_raw_tag_close("<!--><script></script>tail", "script"), Some((13, 22)));
+  assert_eq!(find_raw_tag_close("<!---><script></script>tail", "script"), Some((14, 23)));
+
+  // Unclosed script cases (ending inside Data, Escaped, or DoubleEscaped without a real closing tag)
+  for unclosed in [
+    "var x = 1;", "<!-- unclosed escaped comment", "<!-- <script> unclosed double-escaped", "<!-- <SCRIPT> unclosed upper double-escaped", "<!-- <script></script> still escaped without close",
+    "<!-- <script></script> var x = '{payload}'; // -->", "<!-- <script></script> // --></script",
+  ] {
+    assert_eq!(find_raw_tag_close(unclosed, "script"), None, "expected None for unclosed script: {unclosed:?}");
+    assert_eq!(find_raw_tag_close(unclosed, "SCRIPT"), None, "expected None for unclosed SCRIPT: {unclosed:?}");
+  }
 
   let mut attrs = Vec::new();
   let mut s = " class=\"a b\" disabled data-id='42' is:global";
