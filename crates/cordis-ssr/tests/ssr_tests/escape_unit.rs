@@ -310,3 +310,68 @@ fn escape_template_tracks_nesting_boundaries_comments_and_raw_text_elements() {
   assert_eq!(escape_template("<template-box>ok</template-box></template>").as_ref(), "<template-box>ok</template-box>&lt;/template>");
   assert_eq!(escape_template("<!--></template>").as_ref(), "<!-->&lt;/template>");
 }
+
+#[test]
+fn escape_template_blocks_html5_parser_differential_breakouts() {
+  use cordis_ssr::{find_raw_tag_close, scan_close_tag, scan_html_comment};
+
+  // 1. Bang-terminated comments (`--!>`) and abruptly-closed comments (`<!-->`, `<!--->`)
+  assert_eq!(scan_html_comment("<!-- x --!>after"), Some(11));
+  assert_eq!(scan_html_comment("<!-->after"), Some(5));
+  assert_eq!(scan_html_comment("<!--->after"), Some(6));
+  for payload in [
+    "<!-- x --!></template><script>alert(1)</script><!-- -->", "<!-- --!></template><img src=x onerror=alert(1)>", "<!--></template><script>alert(1)</script>",
+    "<!---></template><script>alert(1)</script>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+
+  // 2. Bogus comments & CDATA declarations outside foreign content terminate at first `>`
+  for payload in
+    ["<![CDATA[></template><script>alert(1)</script>]]>", "<![cdata[a></template>]]>", "<!foo></template><script>alert(1)</script>", "<?xml version=\"1.0\"?></template><script>alert(1)</script>"]
+  {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+
+  // 3. Raw-text end tags with attributes, slashes, whitespace, or unquoted quotes before `>`
+  assert_eq!(scan_close_tag("</script foo=\"bar\">rest", "script"), Some(19));
+  assert_eq!(scan_close_tag("</script/>rest", "script"), Some(10));
+  assert_eq!(scan_close_tag("</style/x>rest", "style"), Some(10));
+  assert_eq!(find_raw_tag_close("x</textarea a=b>tail", "textarea"), Some((1, 16)));
+  for payload in [
+    "<script></script foo=\"bar\"></template><script>alert(1)</script></script>", "<script></script/></template><script>alert(1)</script></script>",
+    "<script></script/x></template><script>alert(1)</script></script>", "<script></script a=x\"y></template><script>alert(1)</script>\"",
+    "<style></style foo=1></template><img src=x onerror=alert(1)></style>", "<textarea></textarea/x></template><script>alert(1)</script></textarea>",
+    "<title></title attr=\"1\"></template><script>alert(1)</script></title>", "<div a=x\"y></template><script>alert(1)</script>\"",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+
+  // 4. Omitted raw-text tags and unclosed comments/declarations/raw-text early-exit fallback
+  for payload in [
+    "<xmp><template></xmp></template><script>alert(1)</script>", "<iframe><template></iframe></template><script>alert(1)</script>",
+    "<noembed><template></noembed></template><script>alert(1)</script>", "<noframes><template></noframes></template><script>alert(1)</script>",
+    "<noscript><template></noscript></template><script>alert(1)</script>", "<noscript></template></noscript>", "<plaintext><template></template><script>alert(1)</script>",
+    "<!-- unclosed </template><script>alert(1)</script>", "<!-- unclosed <template></template><script>alert(1)</script>", "<!unclosed </template", "<?unclosed </template",
+    "<!unclosed ></template><script>alert(1)</script>", "<?unclosed ></template><script>alert(1)</script>", "<script>unclosed </template><img src=x onerror=alert(1)>",
+    "<style>unclosed <template></template><img src=x onerror=alert(1)>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+}

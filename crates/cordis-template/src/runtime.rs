@@ -445,13 +445,41 @@ impl Service for TemplateService {
   const NAME: &'static str = TEMPLATE_SERVICE_NAME;
   type Metadata = TemplateInterceptMeta;
 }
+fn resolve_scoped_path(ns: &str, raw_path: &str) -> Result<PathBuf, TemplateError> {
+  let ns_path = normalize_path(Path::new(ns));
+  if ns_path.as_os_str().is_empty() || ns_path.components().any(|c| matches!(c, PathComp::ParentDir)) {
+    return Err(TemplateError::Cache(format!("invalid template namespace `{ns}`")));
+  }
+  if raw_path.starts_with(['/', '\\']) || raw_path.contains(['\\', '\0']) {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` is not allowed within namespace `{ns}`")));
+  }
+  let mut rel = PathBuf::new();
+  for comp in Path::new(raw_path).components() {
+    match comp {
+      PathComp::CurDir => {}
+      PathComp::Normal(seg) => rel.push(seg),
+      PathComp::ParentDir | PathComp::RootDir | PathComp::Prefix(_) => {
+        return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
+      }
+    }
+  }
+  if rel.as_os_str().is_empty() {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` is empty within namespace `{ns}`")));
+  }
+  let joined = normalize_path(&ns_path.join(&rel));
+  if !joined.starts_with(&ns_path) || joined == ns_path {
+    return Err(TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
+  }
+  Ok(joined)
+}
+
 impl CallableService for TemplateService {
   type Input = TemplateRequest;
   type Output = Result<TemplateResponse, TemplateError>;
   fn invoke(&self, scope: &Scoped<Self>, input: Self::Input) -> Self::Output {
     let path = match scope.resolve_intercept().namespace {
-      Some(ref ns) if !ns.is_empty() => format!("{ns}/{}", input.path),
-      _ => input.path,
+      Some(ref ns) if !ns.is_empty() => resolve_scoped_path(ns, &input.path)?,
+      _ => PathBuf::from(input.path),
     };
     self.render(path, &input.props)
   }
