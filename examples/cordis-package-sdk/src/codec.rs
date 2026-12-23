@@ -33,7 +33,7 @@ pub enum GuestError {
   Host(String),
   /// No handler was registered for the dispatched event name.
   HandlerNotFound(String),
-  /// Typed `0.2.0` configuration deserialization failed.
+  /// Typed `cordis:plugin@1.0.0` configuration deserialization failed.
   ConfigDecode(String),
 }
 

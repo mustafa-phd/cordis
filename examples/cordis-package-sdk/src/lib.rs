@@ -41,8 +41,7 @@ pub use runtime::{call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, p
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
-  SERVICE_ENV, SERVICE_FS, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer,
-  variables,
+  SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer, variables,
 };
 
 /// Supported scalar/structural field types in a self-declared guest [`ConfigSchema`].

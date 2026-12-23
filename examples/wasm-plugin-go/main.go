@@ -1,6 +1,6 @@
 // Minimal Go (TinyGo WASI Preview 2) WebAssembly Component Model plugin for Cordis
-// (`cordis:plugin@0.2.0`) reading typed `config-entry` values during `lifecycle.init`
-// and using binary `postcard` framing for custom event payloads (zero JSON).
+// (`cordis:plugin@1.0.0`) implementing `guest` (`apply`, `on-event`, `on-call`, `dispose`)
+// with binary `postcard` framing over the `host` byte-bus (zero JSON).
 package main
 
 import (
@@ -11,12 +11,8 @@ import (
 
 	"go.bytecodealliance.org/cm"
 
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/events"
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/fs"
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/lifecycle"
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/service"
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/ssr"
-	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/types"
+	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/guest"
+	"cordis-example-wasm-plugin-go/internal/gen/cordis/plugin/host"
 )
 
 const pluginName = "cordis-example-wasm-plugin-go"
@@ -57,7 +53,7 @@ func decodePluginRequest(data []byte) (PluginRequest, error) {
 		return PluginRequest{}, err
 	}
 	count, read := binary.Uvarint(rest)
-	if read <= 0 || count > math.MaxUint32 {
+	if read <= 0 || read != len(rest) || count > math.MaxUint32 {
 		return PluginRequest{}, errors.New("invalid postcard u32 count")
 	}
 	return PluginRequest{Name: name, Count: uint32(count)}, nil
@@ -72,23 +68,30 @@ func encodePluginResponse(resp PluginResponse) []byte {
 }
 
 func init() {
-	lifecycle.Exports.Init = func(config cm.List[types.ConfigEntry]) cm.Result[string, cm.List[uint8], string] {
+	guest.Exports.Apply = func(config cm.List[uint8]) cm.Result[string, struct{}, string] {
 		configuredGreeting = "Hello"
-		for _, entry := range config.Slice() {
-			if entry.Key == "greeting" {
-				if val := entry.Value.StringVal(); val != nil {
-					if trimmed := strings.TrimSpace(*val); trimmed != "" {
-						configuredGreeting = trimmed
-					}
-				}
-				break
+		raw := config.Slice()
+		if len(raw) > 0 {
+			greeting, rest, err := readPostcardString(raw)
+			if err != nil || len(rest) != 0 {
+				return cm.Err[cm.Result[string, struct{}, string]]("invalid postcard PluginConfig payload")
+			}
+			if trimmed := strings.TrimSpace(greeting); trimmed != "" {
+				configuredGreeting = trimmed
 			}
 		}
-		return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
+		return host.Provide("example")
 	}
 
-	lifecycle.Exports.OnEvent = func(eventName string, payload cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {
-		switch eventName {
+	guest.Exports.OnEvent = func(_ string, _ cm.List[uint8]) cm.Result[string, struct{}, string] {
+		return cm.OK[cm.Result[string, struct{}, string]](struct{}{})
+	}
+
+	guest.Exports.OnCall = func(service string, method string, payload cm.List[uint8]) cm.Result[string, cm.List[uint8], string] {
+		if service != "example" {
+			return cm.Err[cm.Result[string, cm.List[uint8], string]]("unknown service: " + service)
+		}
+		switch method {
 		case "request":
 			req, err := decodePluginRequest(payload.Slice())
 			if err != nil {
@@ -109,49 +112,15 @@ func init() {
 			}
 			return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList(encodePluginResponse(resp)))
 		case "host_greet":
-			return service.Call("greeter", "greet", payload)
+			return host.Call("greeter", "greet", payload)
 		default:
-			return cm.OK[cm.Result[string, cm.List[uint8], string]](cm.ToList([]byte(nil)))
+			return cm.Err[cm.Result[string, cm.List[uint8], string]]("unknown method: " + method)
 		}
 	}
 
-	lifecycle.Exports.OnHTTPRequest = func(
-		_ string,
-		_ types.HTTPRequestEnvelope,
-	) cm.Result[types.HTTPResponseEnvelopeShape, types.HTTPResponseEnvelope, string] {
-		return cm.OK[cm.Result[types.HTTPResponseEnvelopeShape, types.HTTPResponseEnvelope, string]](
-			types.HTTPResponseEnvelope{
-				Status:     404,
-				StatusText: "Not Found",
-			},
-		)
-	}
-
-	lifecycle.Exports.OnFsWatch = func(_ string, _ fs.WatchEvent) cm.Result[string, struct{}, string] {
-		return cm.OK[cm.Result[string, struct{}, string]](struct{}{})
-	}
-
-	lifecycle.Exports.OnSSRHead = func(
-		_ string,
-		_ ssr.PageInfo,
-	) cm.Result[cm.List[ssr.HeadElement], cm.List[ssr.HeadElement], string] {
-		return cm.OK[cm.Result[cm.List[ssr.HeadElement], cm.List[ssr.HeadElement], string]](
-			cm.ToList([]ssr.HeadElement(nil)),
-		)
-	}
-
-	lifecycle.Exports.OnSSRSlot = func(
-		_ string,
-		_ string,
-		_ cm.List[types.ConfigEntry],
-	) cm.Result[string, string, string] {
-		return cm.OK[cm.Result[string, string, string]]("")
-	}
-
-	lifecycle.Exports.Dispose = func() cm.Result[string, struct{}, string] {
+	guest.Exports.Dispose = func() {
 		encodedName := appendPostcardString(nil, pluginName)
-		_ = events.Emit("lifecycle:disposed", cm.ToList(encodedName))
-		return cm.OK[cm.Result[string, struct{}, string]](struct{}{})
+		_ = host.Emit("lifecycle:disposed", cm.ToList(encodedName))
 	}
 }
 

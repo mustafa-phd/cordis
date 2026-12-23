@@ -8,7 +8,7 @@ edition = "2024"
 rust-version = "1.100.1"
 license = "MIT"
 publish = false
-description = "Minimal WebAssembly Component Model Cordis plugin example (cordis:plugin@0.2.0) using cordis-package-sdk, serde, and binary postcard"
+description = "Minimal WebAssembly Component Model Cordis plugin example (cordis:plugin@1.0.0) using cordis-package-sdk, serde, and binary postcard"
 
 [lib]
 crate-type = ["cdylib", "rlib"]

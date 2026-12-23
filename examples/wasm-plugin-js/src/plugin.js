@@ -1,11 +1,10 @@
 // Minimal JavaScript WebAssembly Component Model plugin for Cordis
-// (`cordis:plugin@0.2.0`) built with `jco componentize`.
+// (`cordis:plugin@1.0.0`) built with `jco componentize`.
 //
-// Reads typed `config-entry` values directly during `lifecycle.init` and uses
-// binary `postcard` framing for custom event payloads (zero JSON across WIT).
+// Implements `guest` (`apply`, `on-event`, `on-call`, `dispose`) with
+// binary `postcard` framing over the `host` byte-bus (zero JSON across WIT).
 
-import { call as callService } from 'cordis:plugin/service@0.2.0'
-import { emit as emitEvent } from 'cordis:plugin/events@0.2.0'
+import { call, emit, provide } from 'cordis:plugin/host@1.0.0'
 
 const PLUGIN_NAME = 'cordis-example-wasm-plugin-js'
 const MAX_U32 = 0xffff_ffff
@@ -56,7 +55,10 @@ function decodePostcardString(bytes, offset) {
 
 function decodePluginRequest(bytes) {
   const [name, offset] = decodePostcardString(bytes, 0)
-  const [count] = decodeVarint(bytes, offset)
+  const [count, end] = decodeVarint(bytes, offset)
+  if (end !== bytes.length) {
+    throw new Error('trailing bytes in postcard PluginRequest')
+  }
   return { name, count }
 }
 
@@ -68,21 +70,27 @@ function encodePluginResponse(resp) {
   ])
 }
 
-export const lifecycle = {
-  init(config) {
+export const guest = {
+  apply(config) {
     configuredGreeting = 'Hello'
-    for (const entry of config ?? []) {
-      if (entry.key === 'greeting' && entry.value?.tag === 'string-val') {
-        const trimmed = entry.value.val.trim()
-        configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
-        break
+    if (config && config.length > 0) {
+      const [rawGreeting, end] = decodePostcardString(config, 0)
+      if (end !== config.length) {
+        throw new Error('trailing bytes in postcard PluginConfig')
       }
+      const trimmed = rawGreeting.trim()
+      configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
     }
-    return new Uint8Array(0)
+    provide('example')
   },
 
-  onEvent(eventName, payload) {
-    if (eventName === 'request') {
+  onEvent(_topic, _payload) {},
+
+  onCall(service, method, payload) {
+    if (service !== 'example') {
+      throw new Error(`unknown service: ${service}`)
+    }
+    if (method === 'request') {
       const req = decodePluginRequest(payload)
       const name = req.name.trim() || 'world'
       const nextCount = req.count < MAX_U32 ? req.count + 1 : MAX_U32
@@ -92,32 +100,13 @@ export const lifecycle = {
         plugin: PLUGIN_NAME,
       })
     }
-    if (eventName === 'host_greet') {
-      return callService('greeter', 'greet', payload)
+    if (method === 'host_greet') {
+      return call('greeter', 'greet', payload)
     }
-    return new Uint8Array(0)
-  },
-
-  onHttpRequest(_eventName, _request) {
-    return {
-      status: 404,
-      statusText: 'Not Found',
-      headers: [],
-      body: new Uint8Array(0),
-    }
-  },
-
-  onFsWatch(_eventName, _event) {},
-
-  onSsrHead(_eventName, _page) {
-    return []
-  },
-
-  onSsrSlot(_eventName, _slotName, _props) {
-    return ''
+    throw new Error(`unknown method: ${method}`)
   },
 
   dispose() {
-    emitEvent('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
+    emit('lifecycle:disposed', Uint8Array.from(encodePostcardString(PLUGIN_NAME)))
   },
 }

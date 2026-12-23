@@ -1,8 +1,8 @@
 /*
- * Minimal C WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.2.0`).
+ * Minimal C WebAssembly Component Model plugin for Cordis (`cordis:plugin@1.0.0`).
  *
- * Reads typed `config-entry` values directly during `lifecycle.init` and uses
- * compact binary `postcard` framing for custom event payloads — never JSON.
+ * Implements `guest` (`apply`, `on-event`, `on-call`, `dispose`) using compact
+ * binary `postcard` framing over the `host` byte-bus — never JSON.
  */
 
 #include <stdbool.h>
@@ -102,42 +102,56 @@ static void trim_ascii_slice(const uint8_t *src, size_t len, char *dst, size_t d
     dst[trimmed_len] = '\0';
 }
 
-bool exports_cordis_plugin_lifecycle_init(
-    cordis_plugin_lifecycle_list_config_entry_t *config,
-    plugin_list_u8_t *ret,
-    plugin_string_t *err
-) {
+bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
     strncpy(g_greeting, "Hello", sizeof(g_greeting) - 1);
     g_greeting[sizeof(g_greeting) - 1] = '\0';
 
-    for (size_t i = 0; i < config->len; i++) {
-        const cordis_plugin_types_config_entry_t *entry = &config->ptr[i];
-        if (entry->key.len == 8 && memcmp(entry->key.ptr, "greeting", 8) == 0 &&
-            entry->value.tag == CORDIS_PLUGIN_TYPES_CONFIG_VALUE_STRING_VAL) {
-            const plugin_string_t *val = &entry->value.val.string_val;
-            trim_ascii_slice(val->ptr, val->len, g_greeting, sizeof(g_greeting), "Hello");
-            break;
+    if (config->len > 0) {
+        size_t offset = 0;
+        char raw_greeting[MAX_TEXT_LEN];
+        if (!read_postcard_string(config->ptr, config->len, &offset, raw_greeting, sizeof(raw_greeting)) ||
+            offset != config->len) {
+            plugin_string_dup(err, "invalid postcard PluginConfig payload");
+            return false;
         }
+        trim_ascii_slice((const uint8_t *)raw_greeting, strlen(raw_greeting), g_greeting, sizeof(g_greeting), "Hello");
     }
 
-    ret->ptr = NULL;
-    ret->len = 0;
+    plugin_string_t svc;
+    plugin_string_set(&svc, "example");
+    return cordis_plugin_host_provide(&svc, err);
+}
+
+bool exports_cordis_plugin_guest_on_event(
+    plugin_string_t *topic,
+    plugin_list_u8_t *payload,
+    plugin_string_t *err
+) {
+    (void)topic;
+    (void)payload;
     (void)err;
     return true;
 }
 
-bool exports_cordis_plugin_lifecycle_on_event(
-    plugin_string_t *event_name,
+bool exports_cordis_plugin_guest_on_call(
+    plugin_string_t *service,
+    plugin_string_t *method,
     plugin_list_u8_t *payload,
     plugin_list_u8_t *ret,
     plugin_string_t *err
 ) {
-    if (event_name->len == 7 && memcmp(event_name->ptr, "request", 7) == 0) {
+    if (service->len != 7 || memcmp(service->ptr, "example", 7) != 0) {
+        plugin_string_dup(err, "unknown service");
+        return false;
+    }
+
+    if (method->len == 7 && memcmp(method->ptr, "request", 7) == 0) {
         size_t offset = 0;
         char raw_name[MAX_TEXT_LEN];
         uint32_t count = 0;
         if (!read_postcard_string(payload->ptr, payload->len, &offset, raw_name, sizeof(raw_name)) ||
-            !read_varint_u32(payload->ptr, payload->len, &offset, &count)) {
+            !read_varint_u32(payload->ptr, payload->len, &offset, &count) ||
+            offset != payload->len) {
             plugin_string_dup(err, "invalid postcard PluginRequest payload");
             return false;
         }
@@ -181,89 +195,25 @@ bool exports_cordis_plugin_lifecycle_on_event(
         return true;
     }
 
-    if (event_name->len == 10 && memcmp(event_name->ptr, "host_greet", 10) == 0) {
+    if (method->len == 10 && memcmp(method->ptr, "host_greet", 10) == 0) {
         plugin_string_t svc;
-        plugin_string_t method;
+        plugin_string_t target_method;
         plugin_string_set(&svc, "greeter");
-        plugin_string_set(&method, "greet");
-        return cordis_plugin_service_call(&svc, &method, payload, ret, err);
+        plugin_string_set(&target_method, "greet");
+        return cordis_plugin_host_call(&svc, &target_method, payload, ret, err);
     }
 
-    ret->ptr = NULL;
-    ret->len = 0;
-    return true;
+    plugin_string_dup(err, "unknown method");
+    return false;
 }
 
-bool exports_cordis_plugin_lifecycle_on_http_request(
-    plugin_string_t *event_name,
-    cordis_plugin_types_http_request_envelope_t *request,
-    cordis_plugin_types_http_response_envelope_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)request;
-    (void)err;
-    ret->status = 404;
-    plugin_string_dup(&ret->status_text, "Not Found");
-    ret->headers.ptr = NULL;
-    ret->headers.len = 0;
-    ret->body.ptr = NULL;
-    ret->body.len = 0;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_fs_watch(
-    plugin_string_t *event_name,
-    cordis_plugin_fs_watch_event_t *event,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)event;
-    (void)err;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_ssr_head(
-    plugin_string_t *event_name,
-    cordis_plugin_ssr_page_info_t *page,
-    cordis_plugin_lifecycle_list_head_element_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)page;
-    (void)err;
-    ret->ptr = NULL;
-    ret->len = 0;
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_on_ssr_slot(
-    plugin_string_t *event_name,
-    plugin_string_t *slot_name,
-    cordis_plugin_lifecycle_list_config_entry_t *props,
-    plugin_string_t *ret,
-    plugin_string_t *err
-) {
-    (void)event_name;
-    (void)slot_name;
-    (void)props;
-    (void)err;
-    plugin_string_dup(ret, "");
-    return true;
-}
-
-bool exports_cordis_plugin_lifecycle_dispose(plugin_string_t *err) {
+void exports_cordis_plugin_guest_dispose(void) {
     uint8_t out_buf[256];
     size_t out_len = 0;
     if (write_postcard_string(out_buf, sizeof(out_buf), &out_len, PLUGIN_NAME)) {
         plugin_string_t topic;
         plugin_list_u8_t data = { .ptr = out_buf, .len = out_len };
-        plugin_string_t emit_err;
         plugin_string_set(&topic, "lifecycle:disposed");
-        if (!cordis_plugin_events_emit(&topic, &data, &emit_err)) {
-            plugin_string_free(&emit_err);
-        }
+        (void)cordis_plugin_host_emit(&topic, &data);
     }
-    (void)err;
-    return true;
 }

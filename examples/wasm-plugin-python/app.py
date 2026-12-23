@@ -1,7 +1,7 @@
-"""Minimal Python WebAssembly Component Model plugin for Cordis (`cordis:plugin@0.2.0`).
+"""Minimal Python WebAssembly Component Model plugin for Cordis (`cordis:plugin@1.0.0`).
 
-Reads typed `config-entry` values directly during `lifecycle.init` and exchanges
-compact binary `postcard` payloads for custom events across the WIT boundary — never JSON.
+Implements `guest` (`apply`, `on-event`, `on-call`, `dispose`) with compact
+binary `postcard` framing over the `host` byte-bus — never JSON.
 """
 
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 import plugin
-from plugin.imports import events, fs, service, ssr, types
+from plugin.imports import host
 
 PLUGIN_NAME = "cordis-example-wasm-plugin-python"
 MAX_U32 = 0xFFFF_FFFF
@@ -71,7 +71,9 @@ def decode_postcard_str(data: bytes, offset: int) -> tuple[str, int]:
 
 def decode_plugin_request(data: bytes) -> PluginRequest:
     name, offset = decode_postcard_str(data, 0)
-    count, _ = decode_varint(data, offset)
+    count, end = decode_varint(data, offset)
+    if end != len(data):
+        raise ValueError("trailing bytes in postcard PluginRequest")
     if count > MAX_U32:
         raise ValueError("postcard u32 overflow")
     return PluginRequest(name=name, count=count)
@@ -85,23 +87,27 @@ def encode_plugin_response(resp: PluginResponse) -> bytes:
     )
 
 
-class Lifecycle(plugin.exports.Lifecycle):
+class Guest(plugin.exports.Guest):
     def __init__(self) -> None:
         self._greeting = "Hello"
 
-    def init(self, config: list[types.ConfigEntry]) -> bytes:
+    def apply(self, config: bytes) -> None:
         self._greeting = "Hello"
-        for entry in config:
-            if entry.key == "greeting" and isinstance(
-                entry.value, types.ConfigValue_StringVal
-            ):
-                trimmed = entry.value.value.strip()
-                self._greeting = trimmed if trimmed else "Hello"
-                break
-        return b""
+        if config:
+            raw_greeting, end = decode_postcard_str(config, 0)
+            if end != len(config):
+                raise ValueError("trailing bytes in postcard PluginConfig")
+            trimmed = raw_greeting.strip()
+            self._greeting = trimmed if trimmed else "Hello"
+        host.provide("example")
 
-    def on_event(self, event_name: str, payload: bytes) -> bytes:
-        if event_name == "request":
+    def on_event(self, topic: str, payload: bytes) -> None:
+        del topic, payload
+
+    def on_call(self, service: str, method: str, payload: bytes) -> bytes:
+        if service != "example":
+            raise ValueError(f"unknown service: {service}")
+        if method == "request":
             req = decode_plugin_request(payload)
             name = req.name.strip() or "world"
             next_count = min(req.count + 1, MAX_U32)
@@ -111,40 +117,9 @@ class Lifecycle(plugin.exports.Lifecycle):
                 plugin=PLUGIN_NAME,
             )
             return encode_plugin_response(resp)
-        if event_name == "host_greet":
-            return service.call("greeter", "greet", payload)
-        return b""
-
-    def on_http_request(
-        self,
-        event_name: str,
-        request: types.HttpRequestEnvelope,
-    ) -> types.HttpResponseEnvelope:
-        del event_name, request
-        return types.HttpResponseEnvelope(
-            status=404,
-            status_text="Not Found",
-            headers=[],
-            body=b"",
-        )
-
-    def on_fs_watch(self, event_name: str, event: fs.WatchEvent) -> None:
-        del event_name, event
-
-    def on_ssr_head(
-        self, event_name: str, page: ssr.PageInfo
-    ) -> list[ssr.HeadElement]:
-        del event_name, page
-        return []
-
-    def on_ssr_slot(
-        self,
-        event_name: str,
-        slot_name: str,
-        props: list[types.ConfigEntry],
-    ) -> str:
-        del event_name, slot_name, props
-        return ""
+        if method == "host_greet":
+            return host.call("greeter", "greet", payload)
+        raise ValueError(f"unknown method: {method}")
 
     def dispose(self) -> None:
-        events.emit("lifecycle:disposed", encode_postcard_str(PLUGIN_NAME))
+        host.emit("lifecycle:disposed", encode_postcard_str(PLUGIN_NAME))

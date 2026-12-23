@@ -1,8 +1,8 @@
 //! Shared `postcard` wire DTO types and `SERVICE_*` constants for built-in Cordis host services.
 //!
 //! Every request and response type matches the binary `postcard` wire envelopes
-//! implemented in `crates/cordis-package-wasm/src/abi.rs` and `bridges.rs`.
-//! For typed runtime host calls on `cordis:plugin@0.2.0`, use [`crate::v2`].
+//! used by Cordis host RPC services over `cordis:plugin@1.0.0`.
+//! For typed runtime host calls on `cordis:plugin@1.0.0`, use [`crate::rpc`].
 
 /// Canonical host RPC service name for sandboxed virtual filesystem operations.
 pub const SERVICE_FS: &str = "fs";
@@ -18,8 +18,6 @@ pub const SERVICE_ENV: &str = "env";
 pub const SERVICE_SERVER: &str = "server";
 /// Canonical host RPC service name for server-side rendering hooks and fragments.
 pub const SERVICE_SSR: &str = "ssr";
-/// Canonical host RPC service name for extended virtual filesystem mutations (`mkdir`, `remove`, `rename`).
-pub const SERVICE_FS_EXT: &str = "fs_ext";
 /// Canonical host RPC service name for isolated key-value storage.
 pub const SERVICE_KV: &str = "kv";
 /// Canonical host RPC service name for per-plugin runtime variables.
@@ -63,7 +61,7 @@ pub mod http {
   use super::server::POSTCARD_CONTENT_TYPE;
   use crate::codec::GuestError;
 
-  /// Outbound HTTP request envelope sent over `cordis:plugin/service` (`http::request`).
+  /// Outbound HTTP request envelope sent over `cordis:plugin@1.0.0` `host.call` (`http::request`).
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct HttpRequest {
     /// HTTP method (e.g. `"GET"`, `"POST"`).
@@ -488,7 +486,7 @@ pub mod server {
     pub method: String,
     /// Route path (e.g. `"/api/v1/hello"`).
     pub path: String,
-    /// Event name delivered to `lifecycle.on-event` when the route matches.
+    /// Event name delivered to `guest.on-event` when the route matches.
     pub event_name: String,
   }
 
@@ -502,7 +500,7 @@ pub mod server {
   /// Request to unregister a previously registered HTTP route.
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub struct UnregisterRouteRequest {
-    /// Route ID returned by `v2::server::register_route`.
+    /// Route ID returned by `crate::rpc::server::register_route`.
     pub route_id: u64,
   }
 
@@ -701,7 +699,7 @@ pub mod ssr {
   /// Request to register a `<head>` rendering hook routed to a guest event (`ssr::register_head_hook`).
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct RegisterHeadHookRequest {
-    /// Event name delivered to `lifecycle.on-event` when rendering `<head>`.
+    /// Event name delivered to `guest.on-event` when rendering `<head>`.
     pub event_name: String,
     /// Ordering priority (lower values execute earlier).
     pub priority: i32,
@@ -717,7 +715,7 @@ pub mod ssr {
   /// Request to unregister a previously registered `<head>` hook (`ssr::unregister_head_hook`).
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub struct UnregisterHeadHookRequest {
-    /// Hook ID returned by `v2::ssr::register_head_hook`.
+    /// Hook ID returned by `crate::rpc::ssr::register_head_hook`.
     pub hook_id: u64,
   }
 
@@ -799,7 +797,7 @@ pub mod ssr {
   pub enum SlotProviderSource {
     /// Static untrusted text contribution (HTML-escaped on the host).
     Text(String),
-    /// Dynamic guest event name invoked via `lifecycle.on-event` (output HTML-escaped on the host).
+    /// Dynamic guest event name invoked via `guest.on-event` (output HTML-escaped on the host).
     Event(String),
   }
 
@@ -824,7 +822,7 @@ pub mod ssr {
   /// Request to unregister a previously registered layout slot provider (`ssr::unregister_slot_provider`).
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub struct UnregisterSlotProviderRequest {
-    /// Slot provider ID returned by `v2::ssr::register_slot_provider`.
+    /// Slot provider ID returned by `ssr::register_slot_provider`.
     pub slot_id: u64,
   }
 
@@ -865,7 +863,7 @@ pub mod timer {
   /// Request to cancel a previously scheduled timer.
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
   pub struct CancelTimerRequest {
-    /// Timer ID returned by `v2::timer::schedule`.
+    /// Timer ID returned by `crate::rpc::timer::schedule`.
     pub timer_id: u64,
   }
 
