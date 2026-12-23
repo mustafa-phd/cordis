@@ -1336,3 +1336,33 @@ async fn memory_fs_prefix_indexed_watcher_delivers_ancestors_ignores_unrelated_a
   assert!(e_unrel.lock().unwrap().is_empty());
   assert!(e_other.lock().unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn memory_policy_exclusive_write_rejects_dangling_and_existing_leaf_symlinks() {
+  let mem = Arc::new(MemoryFs::new());
+  let base = Fs::new();
+  base.mount("memory:", mem).unwrap().detach();
+
+  base.mkdir("memory:///allowed", cordis_fs::MkdirOptions::default()).await.unwrap();
+  base.mkdir("memory:///outside", cordis_fs::MkdirOptions::default()).await.unwrap();
+  base.write_file("memory:///allowed/existing.txt", b"keep".to_vec(), WriteOptions::default()).await.unwrap();
+  base.symlink("missing.txt", "memory:///allowed/dangling.txt").await.unwrap();
+  base.symlink("existing.txt", "memory:///allowed/live.txt").await.unwrap();
+  base.symlink("/outside", "memory:///allowed/escape_dir").await.unwrap();
+
+  let fs = base.with_intercept(cordis_fs::FsIntercept::allow("memory:///allowed/", cordis_fs::FsPermissionSet::ALL)).unwrap();
+  let excl = WriteOptions { exclusive: true, ..Default::default() };
+
+  let err = fs.write_file("memory:///allowed/dangling.txt", b"nope".to_vec(), excl.clone()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(base.stat("memory:///allowed/missing.txt", StatOptions::default()).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  let err = fs.write_file("memory:///allowed/live.txt", b"overwrite".to_vec(), excl.clone()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(base.read_bytes("memory:///allowed/existing.txt", None).await.unwrap(), b"keep");
+
+  // Exclusive write through an escaping parent directory symlink still enforces policy confinement.
+  let err = fs.write_file("memory:///allowed/escape_dir/new.txt", b"pwn".to_vec(), excl).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert_eq!(base.stat("memory:///outside/new.txt", StatOptions::default()).await.unwrap_err().code, FsErrorCode::NotFound);
+}

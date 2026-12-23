@@ -1892,3 +1892,71 @@ async fn explicit_op_context_fs_spawned_streamed_read_staged_write_copy_rename_b
   assert!(!outside.join("pwn.txt").exists());
   assert_eq!(std::fs::read(inside.join("renamed.txt")).unwrap(), b"staged-ok");
 }
+
+#[tokio::test]
+async fn local_confined_symlink_and_read_link_canonicalize_parent_directory() {
+  let base = TempDir::new("confined-symlink-parent-canon");
+  let inside = base.path().join("inside");
+  let outside = base.path().join("outside");
+  std::fs::create_dir_all(inside.join("sub")).unwrap();
+  std::fs::create_dir_all(inside.join("nested").join("dir")).unwrap();
+  std::fs::write(inside.join("nested").join("sibling.txt"), b"ok").unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  // Upward in-root directory symlink: sub/a -> .. (resolves to confinement root at depth 0).
+  symlink("..", inside.join("sub").join("a")).unwrap();
+  // Downward in-root directory symlink: alias -> nested/dir (resolves to depth 2).
+  symlink("nested/dir", inside.join("alias")).unwrap();
+
+  let local = LocalFs::new();
+  let ctx = OpContext::confined(&inside);
+
+  // Direct confined symlink through upward parent symlink must fail closed and create nothing.
+  let escape_via_upward = file_url(&inside.join("sub").join("a").join("escape"));
+  let err = local.symlink("../outside".to_owned(), escape_via_upward.clone(), &ctx).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert!(std::fs::symlink_metadata(inside.join("escape")).is_err());
+
+  // Plant an escaping symlink at <root>/escape -> ../outside and attempt read_link via sub/a/escape.
+  symlink("../outside", inside.join("escape")).unwrap();
+  let err = local.read_link(escape_via_upward, &ctx).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+  // Legitimate in-root symlink creation and read_link through symlinked subdirectory succeed.
+  let valid_via_alias = file_url(&inside.join("alias").join("link.txt"));
+  local.symlink("../sibling.txt".to_owned(), valid_via_alias.clone(), &ctx).await.unwrap();
+  assert_eq!(local.read_link(valid_via_alias, &ctx).await.unwrap(), "../sibling.txt");
+  assert_eq!(std::fs::read(inside.join("nested").join("dir").join("link.txt")).unwrap(), b"ok");
+}
+
+#[tokio::test]
+async fn local_scheme_policy_exclusive_write_rejects_dangling_and_existing_leaf_symlinks() {
+  let base = TempDir::new("scheme-policy-excl-symlink");
+  let root = base.path();
+  let existing = root.join("existing.txt");
+  let missing = root.join("missing.txt");
+  std::fs::write(&existing, b"keep").unwrap();
+
+  let dangling_link = root.join("dangling.txt");
+  let live_link = root.join("live.txt");
+  symlink(&missing, &dangling_link).unwrap();
+  symlink(&existing, &live_link).unwrap();
+
+  // Scheme-level policy without a directory confinement root bypasses `direct_root`.
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let fs = base_fs.with_intercept(FsIntercept::allow("file:", FsPermissionSet::ALL)).unwrap();
+
+  let excl = WriteOptions { exclusive: true, ..Default::default() };
+  let err = fs.write_file(file_url(&dangling_link), b"nope".to_vec(), excl.clone()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+  assert!(!missing.exists(), "exclusive write must not create dangling symlink target");
+
+  let err = fs.write_file(file_url(&live_link), b"overwrite".to_vec(), excl).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&existing).unwrap(), b"keep");
+
+  // Non-exclusive write still follows the in-policy leaf symlink.
+  fs.write_file(file_url(&live_link), b"updated".to_vec(), WriteOptions::default()).await.unwrap();
+  assert_eq!(std::fs::read(&existing).unwrap(), b"updated");
+}

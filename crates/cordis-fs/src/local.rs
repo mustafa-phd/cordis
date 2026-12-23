@@ -918,14 +918,32 @@ mod imp {
     }
     Ok(())
   }
+  fn resolve_confined_symlink_parent(handle: CapHandle, root: &Path, rel: &Path, is_root: bool, url: &Url, op: Op) -> FsResult<(CapHandle, OsString, PathBuf, PathBuf)> {
+    if is_root {
+      return Err(fserr(FsErrorCode::InvalidPath, url, "cannot operate on confinement root"));
+    }
+    let leaf = rel.file_name().filter(|n| !n.is_empty()).ok_or_else(|| fserr(FsErrorCode::InvalidPath, url, "no filename"))?.to_os_string();
+    let canon_root = match handle.canon_root() {
+      Some(cr) => cr.to_path_buf(),
+      None => std::fs::canonicalize(root).map_err(|e| map_conf_err(e, url, op))?,
+    };
+    let par = rel.parent().unwrap_or_else(|| Path::new(""));
+    let par_rel = if par.as_os_str().is_empty() { PathBuf::new() } else { resolve_rel_in_dir(&handle, root, &canon_root, par, true, url, false)?.0 };
+    let mut canon_rel = par_rel.clone();
+    canon_rel.push(&leaf);
+    let par_handle = if par_rel.as_os_str().is_empty() { handle } else { CapHandle::Owned(handle.open_dir(&par_rel).map_err(|e| map_conf_err(e, url, op))?) };
+    Ok((par_handle, leaf, canon_rel, canon_root))
+  }
   fn symlink_sync(target: &str, link: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<()> {
     match LocalTarget::open(link, root, cache, url, Op::Mut, false, false)? {
-      LocalTarget::Confined { handle, rel, .. } => {
-        validate_symlink_target_confined(root.unwrap(), handle.canon_root(), &rel, target, url)?;
+      LocalTarget::Confined { handle, rel, is_root } => {
+        let rp = root.unwrap();
+        let (par_handle, leaf, canon_rel, canon_root) = resolve_confined_symlink_parent(handle, rp, &rel, is_root, url, Op::Mut)?;
+        validate_symlink_target_confined(rp, Some(&canon_root), &canon_rel, target, url)?;
         #[cfg(not(windows))]
-        let res = handle.symlink_contents(target, &rel);
+        let res = par_handle.symlink_contents(target, &leaf);
         #[cfg(windows)]
-        let res = if handle.metadata(target).is_ok_and(|m| m.is_dir()) { handle.symlink_dir(target, &rel) } else { handle.symlink_file(target, &rel) };
+        let res = if par_handle.metadata(target).is_ok_and(|m| m.is_dir()) { par_handle.symlink_dir(target, &leaf) } else { par_handle.symlink_file(target, &leaf) };
         res.map_err(|e| map_conf_err(e, url, Op::Mut))
       }
       LocalTarget::Ambient(p) => {
@@ -945,9 +963,11 @@ mod imp {
   }
   fn read_link_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<String> {
     match LocalTarget::open(path, root, cache, url, Op::Read, false, false)? {
-      LocalTarget::Confined { handle, rel, .. } => {
-        let s = decode_os(handle.read_link_contents(&rel).map_err(|e| map_conf_err(e, url, Op::Read))?.as_os_str(), url)?;
-        validate_symlink_target_confined(root.unwrap(), handle.canon_root(), &rel, &s, url)?;
+      LocalTarget::Confined { handle, rel, is_root } => {
+        let rp = root.unwrap();
+        let (par_handle, leaf, canon_rel, canon_root) = resolve_confined_symlink_parent(handle, rp, &rel, is_root, url, Op::Read)?;
+        let s = decode_os(par_handle.read_link_contents(&leaf).map_err(|e| map_conf_err(e, url, Op::Read))?.as_os_str(), url)?;
+        validate_symlink_target_confined(rp, Some(&canon_root), &canon_rel, &s, url)?;
         Ok(s)
       }
       LocalTarget::Ambient(p) => decode_os(std::fs::read_link(p).map_err(|e| io_err(e, url, Op::Read))?.as_os_str(), url),
@@ -1996,7 +2016,7 @@ pub mod watcher {
   pub fn classify_event_kind(kind: &EventKind, exists: bool, is_dir: bool, was_dir: bool) -> Option<WatchEventKind> {
     let base = map_event_kind(kind)?;
     let is_rem = matches!(kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)))
-      || (matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any))) && !exists);
+      || (matches!(kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any | RenameMode::Both))) && !exists);
     if is_rem && (matches!(kind, EventKind::Remove(RemoveKind::Folder)) || was_dir) {
       return Some(WatchEventKind::RemoveDir);
     }
@@ -2012,6 +2032,7 @@ pub mod watcher {
       (_, K::Remove) => K::Remove,
       (_, K::RemoveDir) => K::RemoveDir,
       (_, K::CreateDir) => K::CreateDir,
+      (K::RemoveDir, K::Modify | K::Any) => K::RemoveDir,
       (K::Create, K::Create | K::Modify | K::Any) => K::Create,
       (K::Any, o) => o,
       (_, K::Create) => K::Create,
@@ -2098,7 +2119,9 @@ pub mod watcher {
             return true;
           }
           let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
-          for p in ev.paths {
+          let both_dst_is_dir =
+            !is_file && matches!(ev.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Both))) && ev.paths.get(1).is_some_and(|dst| std::fs::symlink_metadata(dst).is_ok_and(|dm| dm.is_dir()));
+          for (idx, p) in ev.paths.into_iter().enumerate() {
             if st_w.load(Ordering::Acquire) {
               return false;
             }
@@ -2115,13 +2138,16 @@ pub mod watcher {
             }
             let (is_sym, is_rdir) = (m.as_ref().is_some_and(|m| m.file_type().is_symlink()), m.as_ref().is_some_and(|m| m.is_dir()));
             let is_dir = is_rdir || (is_sym && std::fs::metadata(&p).is_ok_and(|t| t.is_dir()));
+            let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Both)));
             let is_rem = matches!(ev.kind, EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)))
+              || is_both_src
               || (matches!(ev.kind, EventKind::Modify(ModifyKind::Name(RenameMode::Any))) && m.is_none());
-            let was_dir = !is_file && is_rem && known_dirs.remove(&p);
+            let was_dir = !is_file && is_rem && (known_dirs.remove(&p) || (is_both_src && both_dst_is_dir));
             if !is_file && ((is_rem && (was_dir || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder)))) || (!is_rem && m.is_some() && !is_rdir && known_dirs.remove(&p))) {
               evict_dir_subtree(&mut known_dirs, &p);
             }
-            let classified = classify_event_kind(&ev.kind, m.is_some(), is_dir, was_dir);
+            let ev_kind = if is_both_src { EventKind::Modify(ModifyKind::Name(RenameMode::From)) } else { ev.kind };
+            let classified = classify_event_kind(&ev_kind, m.is_some(), is_dir, was_dir);
             let is_rem_dir = classified == Some(WatchEventKind::RemoveDir);
             let (cp, conf_dir_scan) = if let Some(ref mut cs) = conf_state {
               let cp = Url::from_file_path(&p).ok().and_then(|u| cs.resolve_path(&p, &u, true).ok()).and_then(|u| u.to_file_path().ok());
@@ -2151,7 +2177,7 @@ pub mod watcher {
               if is_rem && !p.starts_with(&root) {
                 aliases.prune_watched_target(&p, cp.as_deref(), lock(&nw_w).as_mut());
               }
-              let is_rem_pfx = is_rem_dir || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)));
+              let is_rem_pfx = is_rem_dir || is_both_src || matches!(ev.kind, EventKind::Remove(RemoveKind::Folder | RemoveKind::Any) | EventKind::Modify(ModifyKind::Name(RenameMode::From)));
               if is_rem_pfx && p.starts_with(&root) && !aliases.by_target.is_empty() {
                 aliases.remove_prefix(&root, &p, lock(&nw_w).as_mut());
               } else if !is_rem && p.starts_with(&root) && is_sym && is_dir {
