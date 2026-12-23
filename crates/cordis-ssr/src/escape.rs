@@ -220,7 +220,7 @@ impl TemplateScanState {
     }
     ok
   }
-  pub(crate) fn on_end_tag(&mut self, tag: &str) {
+  fn on_end_tag(&mut self, tag: &str) {
     match self.stack.last_mut() {
       None | Some(ScanScope::Template) => {}
       Some(ScanScope::Foreign { tag_hash, html_depth, .. }) if *html_depth > 0 => {
@@ -286,15 +286,10 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let (pos, rest, after_lt) = (i + rel, &s[i + rel..], &s[i + rel + 1..]);
     if after_lt.starts_with(['!', '?']) {
-      let (end, fail_off) = if rest.starts_with("<!--") {
-        (scan_html_comment(rest).map(|l| pos + l), 4)
-      } else if matches!(state.stack.last(), Some(ScanScope::Foreign { html_depth: 0, .. })) && has_ascii_prefix(after_lt, b"![cdata[") {
-        (after_lt[8..].find("]]>").map(|e| pos + 12 + e), 9)
-      } else {
-        (memchr(b'>', after_lt.as_bytes()).map(|gt| pos + 2 + gt), 2)
-      };
-      let Some(next) = end else { return escape_template_closes_in(s, pos + fail_off, &mut emit_escape) };
-      i = next;
+      let allow_cdata = matches!(state.stack.last(), Some(ScanScope::Foreign { html_depth: 0, .. }));
+      let (end, fail_off) = scan_markup_decl_inner(rest, allow_cdata);
+      let Some(len) = end else { return escape_template_closes_in(s, pos + fail_off, &mut emit_escape) };
+      i = pos + len;
     } else if let Some(after_slash) = after_lt.strip_prefix('/') {
       if is_template_close_at(rest) {
         if !state.on_template_close() {
@@ -483,19 +478,25 @@ pub fn scan_html_comment(src: &str) -> Option<usize> {
   None
 }
 
+fn scan_markup_decl_inner(src: &str, allow_cdata: bool) -> (Option<usize>, usize) {
+  let Some(r) = src.strip_prefix('<') else {
+    return (None, 0);
+  };
+  if r.starts_with("!--") {
+    (scan_html_comment(src), 4)
+  } else if allow_cdata && has_ascii_prefix(r, b"![cdata[") {
+    (r[8..].find("]]>").map(|i| 12 + i), 9)
+  } else if r.starts_with(['!', '?']) {
+    (memchr(b'>', r.as_bytes()).map(|i| i + 2), 2)
+  } else {
+    (None, 0)
+  }
+}
+
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
 /// Returns its byte length if properly terminated, or `None` if unclosed.
 pub fn scan_markup_decl(src: &str) -> Option<usize> {
-  let r = src.strip_prefix('<')?;
-  if r.starts_with("!--") {
-    scan_html_comment(src)
-  } else if has_ascii_prefix(r, b"![cdata[") {
-    r[8..].find("]]>").map(|i| 12 + i)
-  } else if r.starts_with(['!', '?']) {
-    memchr(b'>', r.as_bytes()).map(|i| i + 2)
-  } else {
-    None
-  }
+  scan_markup_decl_inner(src, true).0
 }
 
 enum CloseTagScan {
