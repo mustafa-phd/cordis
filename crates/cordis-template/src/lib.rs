@@ -74,6 +74,7 @@ pub enum VmErrorKind {
   UnknownHostFunction(String),
   HostCallFailed(String),
   TypeMismatch(String),
+  ArithmeticError(String),
 }
 impl fmt::Display for VmErrorKind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -85,6 +86,7 @@ impl fmt::Display for VmErrorKind {
       Self::UnknownHostFunction(n) => write!(f, "host function `{n}` is not allowlisted"),
       Self::HostCallFailed(m) => write!(f, "host call failed: {m}"),
       Self::TypeMismatch(m) => write!(f, "type mismatch: {m}"),
+      Self::ArithmeticError(m) => write!(f, "arithmetic error: {m}"),
     }
   }
 }
