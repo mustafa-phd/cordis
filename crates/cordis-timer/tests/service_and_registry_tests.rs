@@ -760,7 +760,7 @@ async fn cancel_and_replace_named_timer_preserves_newer_generation() {
     root.fiber().dispose().await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn interval_cb_uses_delay_missed_tick_behavior_without_bursting() {
     let root = Context::new();
     let timer = TimerService::for_context(&root);
@@ -768,23 +768,45 @@ async fn interval_cb_uses_delay_missed_tick_behavior_without_bursting() {
     let hits = Arc::new(AtomicUsize::new(0));
     let h_ref = Arc::clone(&hits);
     let handle = timer.interval_cb(Duration::from_millis(20), move || {
-        let n = h_ref.fetch_add(1, Ordering::SeqCst);
-        if n == 0 {
-            // Stall longer than 3 periods on the first tick.
-            std::thread::sleep(Duration::from_millis(75));
-        }
+        h_ref.fetch_add(1, Ordering::SeqCst);
     });
 
-    // Wait long enough for tick 1 + its 75ms stall, then yield without waiting a full extra period.
-    tokio::time::sleep(Duration::from_millis(105)).await;
-    handle.dispose();
-    // With MissedTickBehavior::Delay, no burst of catch-up ticks should fire immediately after stall.
-    assert!(
-        hits.load(Ordering::SeqCst) <= 2,
-        "expected at most 2 ticks (no burst), got {}",
-        hits.load(Ordering::SeqCst)
+    // Poll the spawned interval task once so its initial 20ms deadline is registered.
+    tokio::task::yield_now().await;
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    // Jump virtual time by 95ms (> 3 periods past the 20ms deadline, off the 20ms grid).
+    // With MissedTickBehavior::Delay, only a single tick fires (no burst of catch-up ticks)
+    // and the next deadline is scheduled for now + period (95ms + 20ms = 115ms).
+    tokio::time::advance(Duration::from_millis(95)).await;
+    for _ in 0..4 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "expected exactly 1 tick after 95ms jump (no burst)"
     );
-    assert!(hits.load(Ordering::SeqCst) >= 1);
+
+    // Advancing 19ms to t = 114ms crosses the 100ms grid boundary (where Skip would fire),
+    // but remains 1ms before the Delay deadline at 115ms.
+    tokio::time::advance(Duration::from_millis(19)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "expected Delay behavior to wait a full 20ms period rather than aligning to 100ms"
+    );
+
+    // Advancing the final 1ms to t = 115ms fires the second tick.
+    tokio::time::advance(Duration::from_millis(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+    handle.dispose();
+    tokio::time::advance(Duration::from_millis(40)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
 
     root.fiber().dispose().await.unwrap();
 }
