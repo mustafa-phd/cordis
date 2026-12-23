@@ -374,21 +374,16 @@ fn group_and_world_writable_cache_directories_are_rejected() {
 #[cfg(unix)]
 #[tokio::test]
 async fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() {
-  use std::os::unix::fs::{MetadataExt, PermissionsExt};
-
   let parent = TempDir::new("readonly");
-  let readonly_dir = parent.path().join("mode-0555");
-  std::fs::create_dir(&readonly_dir).unwrap();
-  std::fs::set_permissions(&readonly_dir, std::fs::Permissions::from_mode(0o555)).unwrap();
-
-  if std::fs::symlink_metadata(&readonly_dir).unwrap().uid() == 0 {
-    return;
-  }
+  let blocking_file = parent.path().join("blocking-file");
+  std::fs::write(&blocking_file, b"not-a-directory").unwrap();
+  // A cache path nested beneath a regular file fails directory creation/probing even when running as UID 0.
+  let unwritable_dir = blocking_file.join("cache-dir");
 
   let wasm_bytes = build_plugin(99);
 
   let (sink, entries) = capture_sink();
-  let loader = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() })
+  let loader = WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&unwritable_dir).fallback_to_memory(true)), ..WasmResourceLimits::default() })
     .unwrap()
     .with_log_sink(sink)
     .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -400,6 +395,6 @@ async fn read_only_cache_directory_triggers_fallback_warning_and_strict_error() 
   assert_eq!(loader.cached_component_count(), 1);
 
   let err =
-    WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&readonly_dir).fallback_to_memory(false)), ..WasmResourceLimits::default() }).err().unwrap();
+    WasmPluginLoader::new(WasmResourceLimits { disk_cache: Some(WasmDiskCacheConfig::with_directory(&unwritable_dir).fallback_to_memory(false)), ..WasmResourceLimits::default() }).err().unwrap();
   assert!(matches!(err, WasmHostError::Wasmtime(_)));
 }

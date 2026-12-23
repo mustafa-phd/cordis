@@ -441,3 +441,100 @@ async fn strict_manifest_file_compilation_verifies_sidecar_binding_missing_and_s
   assert!(loader.verify_ledger().is_ok());
   assert!(revoked_loader.verify_ledger().is_ok());
 }
+
+#[tokio::test]
+async fn into_component_with_manifest_enforces_expected_blake3_and_records_rejection() {
+  let wasm_v1 = build_plugin(81);
+  let wasm_v2 = build_plugin(82);
+  let digest_v1 = blake3_hash(&wasm_v1);
+  let digest_v2 = blake3_hash(&wasm_v2);
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+  let env_v1 = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_v1, Some("pin-test".to_owned())).unwrap();
+  let compiled_v1 = strict_loader.compile_signed_bytes_async("pin-test", wasm_v1.clone(), env_v1).await.unwrap();
+
+  let bad_pin_base = WasmPluginManifest::new("pin-test").with_expected_blake3(digest_v2.to_hex());
+  let bad_pin_sig = sign_manifest_inline(&kp, &wasm_v1, &bad_pin_base);
+  let bad_pin_manifest = bad_pin_base.with_signature(bad_pin_sig);
+
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(compiled_v1.clone(), &bad_pin_manifest, None).err().expect("mismatched expected_blake3 must fail");
+  assert!(matches!(err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1), "expected DigestMismatch, got: {err:?}");
+  let snap = strict_loader.ledger_snapshot();
+  assert_eq!(snap.len(), before + 1);
+  assert_eq!(snap.entries()[before].kind, "wasm.rejected");
+  assert!(strict_loader.verify_ledger().is_ok());
+
+  // AllowUnsigned also enforces expected_blake3 pinning.
+  let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled_dev = dev_loader.compile_bytes_async("pin-dev", wasm_v1).await.unwrap();
+  let dev_bad_manifest = WasmPluginManifest::new("pin-dev").with_expected_blake3(digest_v2.to_hex());
+  let dev_before = dev_loader.ledger_len();
+  let dev_err = dev_loader.into_component_with_manifest(compiled_dev, &dev_bad_manifest, None).err().expect("mismatched expected_blake3 must fail under AllowUnsigned");
+  assert!(matches!(dev_err, WasmHostError::DigestMismatch { expected, actual } if expected == digest_v2 && actual == digest_v1));
+  let dev_snap = dev_loader.ledger_snapshot();
+  assert_eq!(dev_snap.len(), dev_before + 1);
+  assert_eq!(dev_snap.entries()[dev_before].kind, "wasm.rejected");
+  assert!(dev_loader.verify_ledger().is_ok());
+}
+
+#[tokio::test]
+async fn into_component_with_manifest_enforces_strict_trust_policy_and_signature_verification() {
+  let wasm_bytes = build_plugin(83);
+  let digest = blake3_hash(&wasm_bytes);
+
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let untrusted_kp = MlDsa65Keypair::generate().unwrap();
+  let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trusted_key(kp.public_key().clone());
+  let dev_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+  let env = WasmSignatureEnvelope::sign(kp.secret_key(), &wasm_bytes, Some("trust-test".to_owned())).unwrap();
+  let signed_compiled = strict_loader.compile_signed_bytes_async("trust-test", wasm_bytes.clone(), env).await.unwrap();
+  let unsigned_compiled = dev_loader.compile_bytes_async("unsigned-test", wasm_bytes.clone()).await.unwrap();
+
+  // 1. Strict rejects unsigned manifest with policy overrides even when compiled plugin is signed.
+  let unsigned_override_manifest = WasmPluginManifest::new("trust-test").with_inject(["kv"]).with_allowed_events(["evt.a"]);
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unsigned_override_manifest, None).err().expect("unsigned policy overrides must be rejected under Strict");
+  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "trust-test"), "expected UnsignedPluginRejected, got: {err:?}");
+  assert_eq!(strict_loader.ledger_len(), before + 1);
+  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // 2. Strict rejects unsigned compiled plugin even when manifest has no policy overrides.
+  let plain_manifest = WasmPluginManifest::new("");
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(unsigned_compiled.clone(), &plain_manifest, None).err().expect("unsigned compiled plugin must be rejected under Strict");
+  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { ref plugin_name } if plugin_name == "unsigned-test"), "expected UnsignedPluginRejected with compiled name fallback, got: {err:?}");
+  assert_eq!(strict_loader.ledger_len(), before + 1);
+  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // 3. Unknown signature algorithm is rejected with IntegrityMismatch and recorded in ledger.
+  let unknown_alg_manifest = WasmPluginManifest::new("trust-test").with_signature(WasmManifestSignature { algorithm: "ed25519".to_owned(), public_key: vec![1u8; 32], signature: vec![2u8; 64] });
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &unknown_alg_manifest, None).err().expect("unknown signature algorithm must be rejected");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref plugin_name, ref reason } if plugin_name == "trust-test" && reason.contains("ed25519")));
+  assert_eq!(strict_loader.ledger_len(), before + 1);
+  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // 4. Untrusted ML-DSA-65 manifest signature is rejected with IntegrityMismatch and recorded in ledger.
+  let untrusted_sig = sign_manifest_inline(&untrusted_kp, &wasm_bytes, &unsigned_override_manifest);
+  let untrusted_manifest = unsigned_override_manifest.clone().with_signature(untrusted_sig);
+  let before = strict_loader.ledger_len();
+  let err = strict_loader.into_component_with_manifest(signed_compiled.clone(), &untrusted_manifest, None).err().expect("untrusted manifest signature must be rejected");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { ref reason, .. } if reason.contains("untrusted")));
+  assert_eq!(strict_loader.ledger_len(), before + 1);
+  assert_eq!(strict_loader.ledger_snapshot().entries()[before].kind, "wasm.rejected");
+
+  // 5. Strict accepts signed compiled plugin with unsigned manifest that has no policy overrides (and matching expected_blake3).
+  let pinned_plain_manifest = WasmPluginManifest::new("trust-test").with_expected_blake3(digest.to_hex());
+  assert!(strict_loader.into_component_with_manifest(signed_compiled.clone(), &pinned_plain_manifest, None).is_ok());
+
+  // 6. Strict accepts validly ML-DSA-65 signed manifest with policy overrides (for both signed and unsigned compiled plugins).
+  let valid_sig = sign_manifest_inline(&kp, &wasm_bytes, &unsigned_override_manifest);
+  let valid_signed_manifest = unsigned_override_manifest.with_signature(valid_sig);
+  assert!(strict_loader.into_component_with_manifest(signed_compiled, &valid_signed_manifest, None).is_ok());
+  assert!(strict_loader.into_component_with_manifest(unsigned_compiled, &valid_signed_manifest, None).is_ok());
+
+  assert!(strict_loader.verify_ledger().is_ok());
+}
