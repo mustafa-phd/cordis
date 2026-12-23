@@ -1507,7 +1507,7 @@ pub mod watcher {
         Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
     };
     use std::{
-        collections::HashMap,
+        collections::{HashMap, HashSet},
         ffi::OsStr,
         path::{Path, PathBuf},
         sync::{
@@ -1518,6 +1518,180 @@ pub mod watcher {
         time::{Duration, Instant},
     };
     use url::Url;
+
+    #[derive(Default)]
+    struct SymlinkAliases {
+        by_target: HashMap<PathBuf, Vec<PathBuf>>,
+        by_link: HashMap<PathBuf, PathBuf>,
+        watched_targets: HashSet<PathBuf>,
+    }
+
+    impl SymlinkAliases {
+        fn is_empty(&self) -> bool {
+            self.by_target.is_empty()
+        }
+
+        fn contains_link(&self, link: &Path) -> bool {
+            self.by_link.contains_key(link)
+        }
+
+        fn register(
+            &mut self,
+            root: &Path,
+            link: PathBuf,
+            target: PathBuf,
+            nw: Option<&mut RecommendedWatcher>,
+        ) {
+            if link.starts_with(&target) {
+                return;
+            }
+            if self.by_link.get(&link).is_some_and(|old| old == &target) {
+                return;
+            }
+            let mut nw = nw;
+            if self.by_link.contains_key(&link) {
+                self.remove_link(root, &link, nw.as_deref_mut());
+            }
+            self.by_link.insert(link.clone(), target.clone());
+            let links = self.by_target.entry(target.clone()).or_default();
+            if !links.iter().any(|existing| existing == &link) {
+                links.push(link);
+            }
+            if !target.starts_with(root)
+                && !self.watched_targets.contains(&target)
+                && let Some(nw) = nw
+                && nw.watch(&target, RecursiveMode::Recursive).is_ok()
+            {
+                self.watched_targets.insert(target);
+            }
+        }
+
+        fn remove_link(&mut self, root: &Path, link: &Path, nw: Option<&mut RecommendedWatcher>) {
+            let Some(old_target) = self.by_link.remove(link) else {
+                return;
+            };
+            let mut target_empty = false;
+            if let Some(links) = self.by_target.get_mut(&old_target) {
+                links.retain(|existing| existing != link);
+                if links.is_empty() {
+                    self.by_target.remove(&old_target);
+                    target_empty = true;
+                }
+            }
+            if target_empty
+                && !old_target.starts_with(root)
+                && self.watched_targets.remove(&old_target)
+                && let Some(nw) = nw
+            {
+                let _ = nw.unwatch(&old_target);
+            }
+        }
+
+        fn remove_prefix(
+            &mut self,
+            root: &Path,
+            dir: &Path,
+            mut nw: Option<&mut RecommendedWatcher>,
+        ) {
+            if self.by_link.is_empty() {
+                return;
+            }
+            let to_remove: Vec<PathBuf> = self
+                .by_link
+                .keys()
+                .filter(|link| link.starts_with(dir))
+                .cloned()
+                .collect();
+            for link in to_remove {
+                self.remove_link(root, &link, nw.as_deref_mut());
+            }
+        }
+
+        fn scan_root(
+            &mut self,
+            root: &Path,
+            pol: Option<&FsPolicy>,
+            mut nw: Option<&mut RecommendedWatcher>,
+        ) {
+            let mut visited = HashSet::new();
+            let mut stack = Vec::new();
+            if visited.insert(root.to_path_buf()) {
+                stack.push(root.to_path_buf());
+            }
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let Ok(ft) = entry.file_type() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    if ft.is_dir() {
+                        let Ok(canon) = std::fs::canonicalize(&path) else {
+                            continue;
+                        };
+                        if !permits_dir(pol, &canon) {
+                            continue;
+                        }
+                        if visited.insert(canon.clone()) {
+                            stack.push(canon);
+                        }
+                    } else if ft.is_symlink() {
+                        let Ok(canon) = std::fs::canonicalize(&path) else {
+                            continue;
+                        };
+                        if !std::fs::metadata(&canon).is_ok_and(|m| m.is_dir()) {
+                            continue;
+                        }
+                        if !permits_dir(pol, &canon) {
+                            continue;
+                        }
+                        self.register(root, path, canon, nw.as_deref_mut());
+                    }
+                }
+            }
+        }
+
+        fn fanout(&self, cp: &Path, original: &Path, out: &mut Vec<PathBuf>) {
+            if self.by_target.is_empty() {
+                return;
+            }
+            let Some(parent) = cp.parent() else {
+                return;
+            };
+            for anc in parent.ancestors() {
+                let Some(links) = self.by_target.get(anc) else {
+                    continue;
+                };
+                let Ok(rel) = cp.strip_prefix(anc) else {
+                    continue;
+                };
+                for link in links {
+                    let logical = link.join(rel);
+                    if logical != original && !out.iter().any(|p| p == &logical) {
+                        out.push(logical);
+                    }
+                }
+            }
+        }
+    }
+
+    fn permits_dir(pol: Option<&FsPolicy>, canonical_dir: &Path) -> bool {
+        pol.is_none_or(|p| {
+            Url::from_directory_path(canonical_dir)
+                .is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH))
+        })
+    }
+
+    fn canonicalize_event_path(p: &Path) -> PathBuf {
+        std::fs::canonicalize(p).unwrap_or_else(|_| {
+            p.parent()
+                .and_then(|par| std::fs::canonicalize(par).ok())
+                .zip(p.file_name())
+                .map_or_else(|| p.to_path_buf(), |(par, name)| par.join(name))
+        })
+    }
     pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
         match kind {
             EventKind::Create(_) => Some(WatchEventKind::Create),
@@ -1610,7 +1784,7 @@ pub mod watcher {
                     cov.store(true, Ordering::Release);
                 }
             },
-            Config::default(),
+            Config::default().with_follow_symlinks(false),
         )
         .map_err(map_n)?;
         nw.watch(
@@ -1622,6 +1796,10 @@ pub mod watcher {
             },
         )
         .map_err(map_n)?;
+        let mut aliases = SymlinkAliases::default();
+        if !is_file {
+            aliases.scan_root(&root, watcher.policy().map(Arc::as_ref), Some(&mut nw));
+        }
         let nw_slot = Arc::new(Mutex::new(Some(nw)));
         let (nw_w, weak, st_w) = (
             Arc::clone(&nw_slot),
@@ -1634,10 +1812,11 @@ pub mod watcher {
                 type PendingMap = HashMap<PathBuf, (WatchEventKind, Instant, u64)>;
                 let (mut pending, mut next_due, mut seq) =
                     (PendingMap::new(), None::<Instant>, 0u64);
-                let handle_ev = |res: notify::Result<Event>,
-                                 pending: &mut PendingMap,
-                                 next_due: &mut Option<Instant>,
-                                 seq: &mut u64|
+                let mut candidates = Vec::new();
+                let mut handle_ev = |res: notify::Result<Event>,
+                                     pending: &mut PendingMap,
+                                     next_due: &mut Option<Instant>,
+                                     seq: &mut u64|
                  -> bool {
                     let Some(w) = weak.upgrade().filter(|w| !w.is_closed()) else {
                         return false;
@@ -1675,67 +1854,112 @@ pub mod watcher {
                         }) {
                             continue;
                         }
+                        let is_symlink = m.as_ref().is_some_and(|m| m.file_type().is_symlink());
                         let is_dir = m.as_ref().is_some_and(|m| {
                             m.is_dir()
-                                || (m.file_type().is_symlink()
-                                    && std::fs::metadata(&p).is_ok_and(|t| t.is_dir()))
+                                || (is_symlink && std::fs::metadata(&p).is_ok_and(|t| t.is_dir()))
                         });
+                        let is_remove_folder = matches!(base_k, WatchEventKind::Remove)
+                            && matches!(
+                                ev.kind,
+                                EventKind::Remove(notify::event::RemoveKind::Folder)
+                            );
+                        let cp =
+                            if pol.is_some() || (!is_file && (is_symlink || !aliases.is_empty())) {
+                                Some(canonicalize_event_path(&p))
+                            } else {
+                                None
+                            };
+                        if let Some(pol) = pol {
+                            let cp_ref = cp.as_deref().unwrap_or(&p);
+                            let u = if is_dir || is_remove_folder {
+                                Url::from_directory_path(cp_ref)
+                            } else {
+                                Url::from_file_path(cp_ref)
+                            };
+                            if !u.is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH)) {
+                                if !is_file && aliases.contains_link(&p) {
+                                    let mut guard = lock(&nw_w);
+                                    aliases.remove_link(&root, &p, guard.as_mut());
+                                }
+                                continue;
+                            }
+                        }
+                        if !is_file {
+                            if matches!(base_k, WatchEventKind::Remove) {
+                                if is_remove_folder {
+                                    if !aliases.is_empty() {
+                                        let mut guard = lock(&nw_w);
+                                        aliases.remove_prefix(&root, &p, guard.as_mut());
+                                    }
+                                } else if aliases.contains_link(&p) {
+                                    let mut guard = lock(&nw_w);
+                                    aliases.remove_link(&root, &p, guard.as_mut());
+                                }
+                            } else if is_symlink && is_dir {
+                                let target =
+                                    cp.clone().unwrap_or_else(|| canonicalize_event_path(&p));
+                                let needs_nw =
+                                    !target.starts_with(&root) || aliases.contains_link(&p);
+                                if needs_nw {
+                                    let mut guard = lock(&nw_w);
+                                    aliases.register(&root, p.clone(), target, guard.as_mut());
+                                } else {
+                                    aliases.register(&root, p.clone(), target, None);
+                                }
+                            } else if aliases.contains_link(&p) {
+                                let mut guard = lock(&nw_w);
+                                aliases.remove_link(&root, &p, guard.as_mut());
+                            }
+                        }
                         let k = match base_k {
                             WatchEventKind::Create if is_dir => WatchEventKind::CreateDir,
-                            WatchEventKind::Remove
-                                if matches!(
-                                    ev.kind,
-                                    EventKind::Remove(notify::event::RemoveKind::Folder)
-                                ) =>
-                            {
-                                WatchEventKind::RemoveDir
-                            }
+                            WatchEventKind::Remove if is_remove_folder => WatchEventKind::RemoveDir,
                             WatchEventKind::Modify | WatchEventKind::Any if is_dir => continue,
                             k => k,
                         };
-                        if !is_file && let Some(ref f) = filter {
-                            let rel = p
-                                .strip_prefix(&root)
-                                .ok()
-                                .and_then(|r| {
-                                    r.components()
-                                        .map(|c| c.as_os_str().to_str())
-                                        .collect::<Option<Vec<_>>>()
-                                })
-                                .filter(|v| !v.is_empty())
-                                .map(|v| v.join("/"));
-                            if !rel.is_some_and(|r| f.matches(&r, is_dir || k.is_dir())) {
-                                continue;
-                            }
+                        candidates.clear();
+                        if is_file || p.starts_with(&root) {
+                            candidates.push(p.clone());
                         }
-                        if let Some(pol) = pol {
-                            let cp = std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
-                            let u = if is_dir || k.is_dir() {
-                                Url::from_directory_path(&cp)
+                        if !is_file && !aliases.is_empty() {
+                            let cp_ref = cp.as_deref().unwrap_or(&p);
+                            aliases.fanout(cp_ref, &p, &mut candidates);
+                        }
+                        for cand in candidates.drain(..) {
+                            if !is_file && let Some(ref f) = filter {
+                                let rel = cand
+                                    .strip_prefix(&root)
+                                    .ok()
+                                    .and_then(|r| {
+                                        r.components()
+                                            .map(|c| c.as_os_str().to_str())
+                                            .collect::<Option<Vec<_>>>()
+                                    })
+                                    .filter(|v| !v.is_empty())
+                                    .map(|v| v.join("/"));
+                                if !rel.is_some_and(|r| f.matches(&r, is_dir || k.is_dir())) {
+                                    continue;
+                                }
+                            }
+                            if debounce.is_zero()
+                                || (pending.len() >= 16_384 && !pending.contains_key(&cand))
+                            {
+                                emit_one(&w, &cand, k);
                             } else {
-                                Url::from_file_path(&cp)
-                            };
-                            if !u.is_ok_and(|u| pol.permits(&u, FsPermissionSet::WATCH)) {
-                                continue;
+                                let due = now + debounce;
+                                *seq = seq.wrapping_add(1);
+                                let s = *seq;
+                                pending
+                                    .entry(cand)
+                                    .and_modify(|(pk, t, ps)| {
+                                        *pk = merge_event_kind(*pk, k);
+                                        *t = due;
+                                        *ps = s;
+                                    })
+                                    .or_insert((k, due, s));
+                                *next_due = Some(next_due.map_or(due, |d| d.min(due)));
                             }
-                        }
-                        if debounce.is_zero()
-                            || (pending.len() >= 16_384 && !pending.contains_key(&p))
-                        {
-                            emit_one(&w, &p, k);
-                        } else {
-                            let due = now + debounce;
-                            *seq = seq.wrapping_add(1);
-                            let s = *seq;
-                            pending
-                                .entry(p)
-                                .and_modify(|(pk, t, ps)| {
-                                    *pk = merge_event_kind(*pk, k);
-                                    *t = due;
-                                    *ps = s;
-                                })
-                                .or_insert((k, due, s));
-                            *next_due = Some(next_due.map_or(due, |d| d.min(due)));
                         }
                     }
                     true
