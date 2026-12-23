@@ -101,7 +101,7 @@ impl WasmConfigFieldSchema {
     self
   }
   fn has_non_null_default(&self) -> bool {
-    self.default.as_ref().is_some_and(|v| !matches!(unwrap_raw(v), ConfigValue::Null))
+    self.default.as_ref().is_some_and(|v| !matches!(v, ConfigValue::Null))
   }
 }
 
@@ -129,11 +129,10 @@ impl WasmConfigSchema {
       if field.trim().is_empty() {
         return Err(inv("config_schema field name cannot be empty"));
       }
-      if let Some(ref d) = spec.default {
-        let v = unwrap_raw(d);
-        if !matches_cv(v, spec.field_type) {
-          return Err(inv(format!("config_schema field `{field}` default value expected {}, got {}", spec.field_type.as_str(), v.kind())));
-        }
+      if let Some(ref d) = spec.default
+        && !matches_cv(d, spec.field_type)
+      {
+        return Err(inv(format!("config_schema field `{field}` default value expected {}, got {}", spec.field_type.as_str(), d.kind())));
       }
     }
     Ok(())
@@ -161,12 +160,11 @@ impl WasmConfigSchema {
     Ok(())
   }
   pub fn validate_config_value(&self, plugin: &str, config: Option<&ConfigValue>) -> Result<(), WasmHostError> {
-    match config.map(unwrap_raw) {
+    match config {
       None | Some(ConfigValue::Null) => self.check_req(plugin, |_| false),
       Some(ConfigValue::Object(es)) => {
-        self.check_req(plugin, |f| !matches!(es.get(f).map(unwrap_raw), None | Some(ConfigValue::Null)))?;
+        self.check_req(plugin, |f| !matches!(es.get(f), None | Some(ConfigValue::Null)))?;
         for (k, v) in es.as_slice() {
-          let v = unwrap_raw(v);
           self.check_field(plugin, k, matches!(v, ConfigValue::Null), v.kind(), |t| matches_cv(v, t))?;
         }
         Ok(())
@@ -228,12 +226,6 @@ fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
     WasmConfigFieldType::Object => matches!(v, ConfigValue::Object(_)),
     WasmConfigFieldType::Any => true,
   }
-}
-fn unwrap_raw(mut v: &ConfigValue) -> &ConfigValue {
-  while let ConfigValue::RawValue(i) = v {
-    v = i;
-  }
-  v
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -968,16 +960,6 @@ pub mod signature {
           h.update_len_prefixed(k.as_bytes());
           hash_config_value(h, v);
         }
-      }
-      ConfigValue::JsExpr(expr) => {
-        h.update(&[7]).update_len_prefixed(expr.as_bytes());
-      }
-      ConfigValue::RawValue(inner) => {
-        h.update(&[8]);
-        hash_config_value(h, inner);
-      }
-      ConfigValue::Opaque(id) => {
-        h.update(&[9]).update(&id.to_le_bytes());
       }
     }
   }

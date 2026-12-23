@@ -258,81 +258,6 @@ fn config_object_above_threshold_equality_and_postcard_roundtrip() {
 }
 
 #[test]
-fn from_value_and_to_value_roundtrip_typed_structs_and_preserve_field_order() {
-  use std::collections::BTreeMap;
-
-  use cordis_spec::schema::{Schema, SchemaType};
-  use serde::{Deserialize, Serialize};
-
-  #[derive(Debug, PartialEq, Serialize, Deserialize)]
-  struct Nested {
-    enabled: bool,
-    ratio: f64,
-  }
-
-  #[derive(Debug, PartialEq, Serialize, Deserialize)]
-  struct ServerCfg {
-    zebra: String,
-    alpha: u16,
-    nested: Nested,
-    tags: Vec<String>,
-    opt_some: Option<i64>,
-    opt_none: Option<String>,
-    labels: BTreeMap<String, String>,
-  }
-
-  let cfg = ServerCfg {
-    zebra: "127.0.0.1".into(),
-    alpha: 8080,
-    nested: Nested { enabled: true, ratio: 1.5 },
-    tags: vec!["a".into(), "b".into()],
-    opt_some: Some(-42),
-    opt_none: None,
-    labels: BTreeMap::from([("env".into(), "prod".into())]),
-  };
-
-  let val = ConfigValue::to_value(&cfg).expect("serialize ServerCfg to ConfigValue");
-  let keys: Vec<&str> = val.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
-  assert_eq!(keys, vec!["zebra", "alpha", "nested", "tags", "opt_some", "opt_none", "labels"]);
-
-  let roundtripped: ServerCfg = val.from_value().expect("deserialize ServerCfg from ConfigValue");
-  assert_eq!(roundtripped, cfg);
-
-  // End-to-end SchemaType::resolve -> ConfigValue::from_value.
-  #[derive(Debug, PartialEq, Deserialize)]
-  struct AppCfg {
-    host: String,
-    port: u16,
-  }
-  let schema = SchemaType::object().field_with_default("host", String::schema(), ConfigValue::String("localhost".into())).field_with_default("port", u16::schema(), ConfigValue::Int(3000)).build();
-  let resolved = schema.resolve(&ConfigValue::object(vec![])).expect("resolve empty config");
-  let app: AppCfg = resolved.from_value().expect("deserialize resolved config");
-  assert_eq!(app, AppCfg { host: "localhost".into(), port: 3000 });
-}
-
-#[test]
-fn to_value_maps_u64_above_i64_max_to_float() {
-  assert_eq!(ConfigValue::to_value(&(i64::MAX as u64)).unwrap(), ConfigValue::Int(i64::MAX));
-  assert_eq!(ConfigValue::to_value(&i64::MIN).unwrap(), ConfigValue::Int(i64::MIN));
-
-  let above = (i64::MAX as u64) + 1;
-  assert!(matches!(ConfigValue::to_value(&above).unwrap(), ConfigValue::Float(f) if f == above as f64));
-  assert!(matches!(ConfigValue::to_value(&u64::MAX).unwrap(), ConfigValue::Float(f) if f == u64::MAX as f64));
-}
-
-#[test]
-fn from_value_and_to_value_propagate_serde_json_errors() {
-  use std::collections::HashMap;
-
-  let bad = ConfigValue::String("not-a-number".into());
-  assert!(bad.from_value::<u16>().is_err());
-
-  let mut unserializable_map = HashMap::new();
-  unserializable_map.insert(vec![1, 2], "v");
-  assert!(ConfigValue::to_value(&unserializable_map).is_err());
-}
-
-#[test]
 fn config_object_swap_remove_repairs_swapped_tail_index_above_threshold() {
   let mut expected: Vec<(String, ConfigValue)> = (0..20_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
   let mut obj = ConfigObject::from_entries(expected.clone());
@@ -449,8 +374,6 @@ fn config_object_repeated_interleaved_mutations_across_threshold() {
 
 #[test]
 fn config_object_from_entries_deduplicates_below_threshold() {
-  use cordis_spec::dump_json;
-
   let raw = vec![
     ("a".into(), ConfigValue::Int(1)),
     ("b".into(), ConfigValue::Int(2)),
@@ -474,7 +397,7 @@ fn config_object_from_entries_deduplicates_below_threshold() {
     inserted.insert(k, ConfigValue::Int(v));
   }
   assert_eq!(obj, inserted);
-  assert_eq!(dump_json(&ConfigValue::Object(obj.clone())), dump_json(&ConfigValue::Object(inserted)));
+  assert_eq!(obj.as_slice(), inserted.as_slice());
 
   // All-identical keys within threshold collapse to a single entry with the last value.
   let collapsed = ConfigObject::from_entries(vec![("dup".into(), ConfigValue::Int(1)), ("dup".into(), ConfigValue::Int(2)), ("dup".into(), ConfigValue::Int(3))]);
@@ -483,8 +406,6 @@ fn config_object_from_entries_deduplicates_below_threshold() {
 
 #[test]
 fn config_object_from_entries_deduplicates_above_threshold_and_collapses_below_threshold() {
-  use cordis_spec::dump_json;
-
   // Case 1: >8 raw entries deduplicating to >8 unique entries (16 raw -> 11 unique).
   let mut raw_above = Vec::new();
   let mut expected_above = Vec::new();
@@ -511,7 +432,7 @@ fn config_object_from_entries_deduplicates_above_threshold_and_collapses_below_t
     inserted_above.insert(k, v);
   }
   assert_eq!(obj_above, inserted_above);
-  assert_eq!(dump_json(&ConfigValue::Object(obj_above)), dump_json(&ConfigValue::Object(inserted_above)));
+  assert_eq!(obj_above.as_slice(), inserted_above.as_slice());
 
   // Case 2: >8 raw entries (15 raw) deduplicating to <=8 unique entries (5 unique).
   let raw_collapsed: Vec<(String, ConfigValue)> = (0..15_i64).map(|i| (format!("u{}", i % 5), ConfigValue::Int(i))).collect();
@@ -549,8 +470,6 @@ fn config_object_from_entries_deduplicates_above_threshold_and_collapses_below_t
 
 #[test]
 fn config_object_swap_remove_on_large_deduplicated_object_and_threshold_crossing() {
-  use cordis_spec::dump_json;
-
   // 12 unique keys with duplicates at front, middle, and tail (previously orphaned on swap_remove).
   let mut raw: Vec<(String, ConfigValue)> = (0..12_i64).map(|i| (format!("k{i:02}"), ConfigValue::Int(i))).collect();
   raw.extend([
@@ -588,7 +507,7 @@ fn config_object_swap_remove_on_large_deduplicated_object_and_threshold_crossing
     let reversed_reference = ConfigObject::from_entries(expected.iter().rev().cloned().collect());
     assert_eq!(obj, reference);
     assert_eq!(obj, reversed_reference);
-    assert_eq!(dump_json(&ConfigValue::Object(obj.clone())), dump_json(&ConfigValue::Object(reference)));
+    assert_eq!(obj.as_slice(), reference.as_slice());
 
     let encoded = postcard::to_allocvec(&obj).expect("encode ConfigObject");
     let decoded: ConfigObject = postcard::from_bytes(&encoded).expect("decode ConfigObject");
@@ -599,56 +518,7 @@ fn config_object_swap_remove_on_large_deduplicated_object_and_threshold_crossing
 }
 
 #[test]
-fn config_object_and_json_deserialization_deduplicate_repeated_keys() {
-  use cordis_spec::dump_json;
-  use serde::ser::{Serialize, SerializeMap, Serializer};
-
-  struct RawJsonObj<'a>(&'a [(&'a str, i64)]);
-  impl Serialize for RawJsonObj<'_> {
-    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      let mut m = s.serialize_map(Some(self.0.len()))?;
-      for (k, v) in self.0 {
-        m.serialize_entry(k, v)?;
-      }
-      m.end()
-    }
-  }
-
-  // 1. JSON deserialization via JsonValVisitor::visit_map below threshold.
-  let small_pairs = [("x", 1), ("y", 2), ("x", 3), ("z", 4), ("y", 5)];
-  let small_val = ConfigValue::to_value(&RawJsonObj(&small_pairs)).expect("deserialize small JSON object");
-  let small_expected = vec![("x".into(), ConfigValue::Int(3)), ("y".into(), ConfigValue::Int(5)), ("z".into(), ConfigValue::Int(4))];
-  assert_object_matches(small_val.as_object_ref().expect("object"), &small_expected);
-
-  // 2. JSON deserialization via JsonValVisitor::visit_map above threshold (>8 unique).
-  let large_pairs = [("k0", 0), ("k1", 1), ("k2", 2), ("k3", 3), ("k4", 4), ("k5", 5), ("k6", 6), ("k7", 7), ("k8", 8), ("k9", 9), ("k0", 100), ("k9", 900)];
-  let mut large_val = ConfigValue::to_value(&RawJsonObj(&large_pairs)).expect("deserialize large JSON object");
-  let mut large_expected = vec![
-    ("k0".into(), ConfigValue::Int(100)),
-    ("k1".into(), ConfigValue::Int(1)),
-    ("k2".into(), ConfigValue::Int(2)),
-    ("k3".into(), ConfigValue::Int(3)),
-    ("k4".into(), ConfigValue::Int(4)),
-    ("k5".into(), ConfigValue::Int(5)),
-    ("k6".into(), ConfigValue::Int(6)),
-    ("k7".into(), ConfigValue::Int(7)),
-    ("k8".into(), ConfigValue::Int(8)),
-    ("k9".into(), ConfigValue::Int(900)),
-  ];
-  assert_object_matches(large_val.as_object_ref().expect("object"), &large_expected);
-
-  // Removing a previously duplicated key from the deserialized JSON object must leave no orphans.
-  assert_eq!(large_val.remove_field("k0"), Some(ConfigValue::Int(100)));
-  large_expected.swap_remove(0);
-  assert_object_matches(large_val.as_object_ref().expect("object"), &large_expected);
-
-  // 3. JSON deserialization with >8 raw entries collapsing to <=8 unique entries.
-  let collapsed_pairs = [("a", 1), ("b", 2), ("c", 3), ("a", 4), ("b", 5), ("c", 6), ("a", 7), ("b", 8), ("c", 9), ("d", 10)];
-  let collapsed_val = ConfigValue::to_value(&RawJsonObj(&collapsed_pairs)).expect("deserialize collapsed JSON object");
-  let collapsed_expected = vec![("a".into(), ConfigValue::Int(7)), ("b".into(), ConfigValue::Int(8)), ("c".into(), ConfigValue::Int(9)), ("d".into(), ConfigValue::Int(10))];
-  assert_object_matches(collapsed_val.as_object_ref().expect("object"), &collapsed_expected);
-
-  // 4. ConfigObject::deserialize with duplicate keys via postcard and serde_json.
+fn config_object_postcard_deserialization_deduplicates_repeated_keys() {
   let raw_entries: Vec<(String, ConfigValue)> = vec![
     ("k0".into(), ConfigValue::Int(0)),
     ("k1".into(), ConfigValue::Int(1)),
@@ -677,10 +547,4 @@ fn config_object_and_json_deserialization_deduplicate_repeated_keys() {
   let postcard_bytes = postcard::to_allocvec(&raw_entries).expect("encode raw entries");
   let decoded_postcard: ConfigObject = postcard::from_bytes(&postcard_bytes).expect("decode ConfigObject from postcard");
   assert_object_matches(&decoded_postcard, &expected_deser);
-
-  let json_entries = serde_json::to_string(&raw_entries).expect("encode raw entries as JSON");
-  let decoded_json: ConfigObject = serde_json::from_str(&json_entries).expect("decode ConfigObject from JSON");
-  assert_object_matches(&decoded_json, &expected_deser);
-  assert_eq!(decoded_postcard, decoded_json);
-  assert_eq!(dump_json(&ConfigValue::Object(decoded_postcard)), dump_json(&ConfigValue::Object(decoded_json)));
 }

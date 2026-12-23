@@ -1,12 +1,9 @@
 use std::collections::HashMap;
-use std::fmt;
 use std::ops::Deref;
 
-use serde::de::{self, DeserializeOwned, MapAccess, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 
 const OBJECT_INDEX_THRESHOLD: usize = 8;
-pub const GROUP_NAME: &str = "@cordisjs/group";
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
@@ -163,9 +160,6 @@ pub enum ConfigValue {
   String(String),
   Array(Vec<ConfigValue>),
   Object(ConfigObject),
-  JsExpr(String),
-  RawValue(Box<ConfigValue>),
-  Opaque(u64),
 }
 
 impl PartialEq for ConfigValue {
@@ -191,9 +185,6 @@ impl ConfigValue {
       Self::String(_) => "string",
       Self::Array(_) => "array",
       Self::Object(_) => "object",
-      Self::JsExpr(_) => "js_expr",
-      Self::RawValue(_) => "raw_value",
-      Self::Opaque(_) => "opaque",
     }
   }
 
@@ -214,78 +205,6 @@ impl ConfigValue {
           spec_name(&self) -> Option<&str> { self.get("name").and_then(Self::as_str) }
           set_field(&mut self, key: impl Into<String>, value: ConfigValue) -> () { if let Some(e) = self.as_object_mut() { e.insert(key, value); } }
   );
-
-  pub fn group_members(&self) -> Option<&[ConfigValue]> {
-    match (self.spec_name() == Some(GROUP_NAME)).then(|| self.get("config"))?? {
-      Self::RawValue(i) => i.as_array(),
-      _ => None,
-    }
-  }
-  pub fn group_members_mut(&mut self) -> Option<&mut Vec<ConfigValue>> {
-    match (self.spec_name() == Some(GROUP_NAME)).then(|| self.get_mut("config"))?? {
-      Self::RawValue(i) => i.as_array_mut(),
-      _ => None,
-    }
-  }
-
-  pub fn from_value<T: DeserializeOwned>(&self) -> Result<T, serde_json::Error> {
-    serde_json::from_value(serde_json::to_value(crate::Ser::Val(self))?)
-  }
-
-  pub fn to_value<T: Serialize>(value: &T) -> Result<Self, serde_json::Error> {
-    let json = serde_json::to_string(value)?;
-    serde_json::from_str::<JsonVal>(&json).map(|v| v.0)
-  }
-}
-
-struct JsonVal(ConfigValue);
-
-impl<'de> Deserialize<'de> for JsonVal {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    struct JsonValVisitor;
-    impl<'de> Visitor<'de> for JsonValVisitor {
-      type Value = ConfigValue;
-      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("any valid JSON value")
-      }
-      fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Null)
-      }
-      fn visit_bool<E: de::Error>(self, v: bool) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Bool(v))
-      }
-      fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Int(v))
-      }
-      fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
-        Ok(i64::try_from(v).map_or(ConfigValue::Float(v as f64), ConfigValue::Int))
-      }
-      fn visit_f64<E: de::Error>(self, v: f64) -> Result<Self::Value, E> {
-        Ok(ConfigValue::Float(v))
-      }
-      fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
-        Ok(ConfigValue::String(v.to_owned()))
-      }
-      fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
-        Ok(ConfigValue::String(v))
-      }
-      fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-        let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-        while let Some(JsonVal(v)) = seq.next_element()? {
-          items.push(v);
-        }
-        Ok(ConfigValue::Array(items))
-      }
-      fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-        let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
-        while let Some((k, JsonVal(v))) = map.next_entry::<String, JsonVal>()? {
-          entries.push((k, v));
-        }
-        Ok(ConfigValue::Object(ConfigObject::from_entries(entries)))
-      }
-    }
-    d.deserialize_any(JsonValVisitor).map(JsonVal)
-  }
 }
 
 pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
@@ -296,9 +215,7 @@ pub fn deep_equal(a: &ConfigValue, b: &ConfigValue) -> bool {
     (V::Int(x), V::Int(y)) => x == y,
     (V::Float(x), V::Float(y)) => (x.is_nan() && y.is_nan()) || x == y,
     (V::Int(x), V::Float(y)) | (V::Float(y), V::Int(x)) => (*x as f64) == *y,
-    (V::String(x), V::String(y)) | (V::JsExpr(x), V::JsExpr(y)) => x == y,
-    (V::RawValue(x), V::RawValue(y)) => deep_equal(x, y),
-    (V::Opaque(x), V::Opaque(y)) => x == y,
+    (V::String(x), V::String(y)) => x == y,
     (V::Array(xs), V::Array(ys)) => xs.len() == ys.len() && xs.iter().zip(ys).all(|(x, y)| deep_equal(x, y)),
     (V::Object(xs), V::Object(ys)) => xs == ys,
     _ => false,

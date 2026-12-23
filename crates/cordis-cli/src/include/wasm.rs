@@ -64,13 +64,12 @@ mod native {
     WasmConfigEntry, WasmConfigField, WasmConfigSchema, WasmConfigValue, WasmManifestLimits, WasmManifestSignature, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmResourceProfile, WasmWasiPolicy, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, parse_blake3_hex, parse_sha256_hex,
   };
-  use cordis_spec::{ConfigValue, GROUP_NAME};
+  use cordis_spec::ConfigValue;
   use serde::Deserialize;
   use url::Url;
 
   use crate::env::{ConfineError, canonicalize_confined, has_traversal_or_abs};
-  use crate::include::parse::unwrap_raw;
-  use crate::include::{ComponentMap, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier, merge_component_inject, strip_query_and_fragment};
+  use crate::include::{ComponentMap, GROUP_NAME, GroupAction, HostError, decl_name, extract_group_items_slice, is_decl_disabled, is_wasm_specifier, merge_component_inject, strip_query_and_fragment};
 
   fn cerr(m: impl std::fmt::Display) -> CoreError {
     CoreError::custom(m.to_string())
@@ -243,7 +242,7 @@ mod native {
   }
 
   fn config_value_to_json(val: &ConfigValue, strip_nulls: bool) -> serde_json::Value {
-    match unwrap_raw(val) {
+    match val {
       ConfigValue::Null => serde_json::Value::Null,
       ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
       ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
@@ -253,21 +252,13 @@ mod native {
       ConfigValue::Object(entries) => {
         let mut map = serde_json::Map::with_capacity(entries.len());
         for (k, v) in entries {
-          let inner = unwrap_raw(v);
-          if strip_nulls && matches!(inner, ConfigValue::Null) {
+          if strip_nulls && matches!(v, ConfigValue::Null) {
             continue;
           }
-          map.insert(k.clone(), config_value_to_json(inner, false));
+          map.insert(k.clone(), config_value_to_json(v, false));
         }
         serde_json::Value::Object(map)
       }
-      ConfigValue::JsExpr(e) => {
-        let mut map = serde_json::Map::with_capacity(1);
-        map.insert("__jsExpr".to_owned(), serde_json::Value::String(e.clone()));
-        serde_json::Value::Object(map)
-      }
-      ConfigValue::Opaque(id) => serde_json::Value::Number((*id).into()),
-      ConfigValue::RawValue(_) => unreachable!("unwrap_raw removes all RawValue wrappers"),
     }
   }
 
@@ -285,7 +276,7 @@ mod native {
       }
       None => (WasmPluginManifest::new(logical.clone()), false, None),
     };
-    let overlay: DeclManifestOverlay = match unwrap_raw(decl) {
+    let overlay: DeclManifestOverlay = match decl {
       ConfigValue::Object(entries) => {
         let json = decl_to_json(entries);
         serde_json::from_value(json).map_err(|e| merr(&spec, e))?
@@ -345,7 +336,7 @@ mod native {
   }
 
   pub fn lower_config_value_to_entries(value: &ConfigValue) -> Result<Vec<WasmConfigEntry>, CoreError> {
-    let ConfigValue::Object(entries) = unwrap_raw(value) else { return Ok(Vec::new()) };
+    let ConfigValue::Object(entries) = value else { return Ok(Vec::new()) };
     entries
       .iter()
       .map(|(k, v)| {
@@ -366,7 +357,7 @@ mod native {
       ns.push(lv);
       Ok(idx)
     };
-    match unwrap_raw(val) {
+    match val {
       ConfigValue::Null => Ok(WasmConfigValue::Null),
       ConfigValue::Bool(b) => Ok(WasmConfigValue::Bool(*b)),
       ConfigValue::Int(i) => Ok(WasmConfigValue::Int(*i)),
@@ -374,13 +365,12 @@ mod native {
       ConfigValue::String(s) => Ok(WasmConfigValue::String(s.clone())),
       ConfigValue::Array(items) => Ok(WasmConfigValue::Array(items.iter().map(|it| push(it, nodes)).collect::<Result<_, _>>()?)),
       ConfigValue::Object(entries) => Ok(WasmConfigValue::Object(entries.iter().map(|(k, v)| Ok(WasmConfigField { key: k.clone(), node: push(v, nodes)? })).collect::<Result<_, CoreError>>()?)),
-      o => Err(CoreError::custom(format!("unsupported WASM config kind: {}", o.kind()))),
     }
   }
 
   pub fn validate_decl_wasm_config(spec: &str, cfg: Option<&ConfigValue>, schema: &WasmConfigSchema) -> Result<(), CoreError> {
     let entries = match cfg {
-      Some(v) if !matches!(unwrap_raw(v), ConfigValue::Null) => lower_config_value_to_entries(v)?,
+      Some(v) if !matches!(v, ConfigValue::Null) => lower_config_value_to_entries(v)?,
       _ => Vec::new(),
     };
     schema.validate_config_entries(spec, &entries).map_err(|e| merr(spec, e))
@@ -549,7 +539,6 @@ mod native {
   pub(crate) fn validate_wasm_actions_sync(actions: &[GroupAction], base_dir: Option<&Path>, loader: Option<&WasmPluginLoader>, components: &ComponentMap) -> Result<(), HostError> {
     let ctx = (base_dir, loader, components);
     fn walk(decl: &ConfigValue, ctx: (Option<&Path>, Option<&WasmPluginLoader>, &ComponentMap), anc_dis: bool) -> Result<(), HostError> {
-      let decl = unwrap_raw(decl);
       let (dis, name) = (anc_dis || is_decl_disabled(decl), decl_name(decl));
       if name == GROUP_NAME {
         for item in extract_group_items_slice(decl) {

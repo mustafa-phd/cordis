@@ -64,16 +64,24 @@ alias_copy: *base
 }
 
 #[test]
-fn supports_js_and_raw_tags() {
-  let yaml = r#"
-expr: !js "1 + 2"
+fn rejects_js_tag_and_parses_raw_directly() {
+  let js_doc = parse_yaml("expr: !js \"1 + 2\"\n");
+  assert!(!js_doc.errors.is_empty(), "legacy !js tag must be rejected");
+  assert!(js_doc.errors[0].message.contains("Unresolved tag: !js"), "got: {:?}", js_doc.errors[0]);
+
+  let raw_yaml = r#"
+raw_scalar: !raw 42
 raw_obj: !raw
   nested: value
+raw_seq: !raw
+  - a
+  - b
 "#;
-  let doc = parse_yaml(yaml);
+  let doc = parse_yaml(raw_yaml);
   assert!(doc.errors.is_empty(), "errors: {:?}", doc.errors);
-  assert_eq!(doc.value.get("expr"), Some(&ConfigValue::JsExpr("1 + 2".into())));
-  assert!(matches!(doc.value.get("raw_obj"), Some(ConfigValue::RawValue(_))));
+  assert_eq!(doc.value.get("raw_scalar"), Some(&ConfigValue::Int(42)));
+  assert_eq!(doc.value.get("raw_obj"), Some(&obj([("nested", ConfigValue::String("value".into()))])));
+  assert_eq!(doc.value.get("raw_seq"), Some(&ConfigValue::Array(vec![ConfigValue::String("a".into()), ConfigValue::String("b".into())])));
 }
 
 #[test]
@@ -122,7 +130,7 @@ fn round_trips_yaml_json_and_postcard() {
 }
 
 #[test]
-fn dump_yaml_rejects_excessive_nesting_depth_and_omits_dead_js_tag() {
+fn dump_yaml_rejects_excessive_nesting_depth() {
   // Deeply nested arrays exceeding MAX_EVAL_DEPTH must return Err instead of overflowing the stack.
   let mut deep_arr = ConfigValue::Int(1);
   for _ in 0..=(MAX_EVAL_DEPTH + 4) {
@@ -138,18 +146,6 @@ fn dump_yaml_rejects_excessive_nesting_depth_and_omits_dead_js_tag() {
   }
   let err = dump_yaml(&deep_obj).expect_err("deep object must exceed dump depth limit");
   assert!(err.message.contains("depth"), "expected depth error, got: {err}");
-
-  // Deeply nested RawValue chains must also be rejected cleanly.
-  let mut deep_raw = ConfigValue::Bool(true);
-  for _ in 0..=(MAX_EVAL_DEPTH + 4) {
-    deep_raw = ConfigValue::RawValue(Box::new(deep_raw));
-  }
-  let err = dump_yaml(&deep_raw).expect_err("deep RawValue must exceed dump depth limit");
-  assert!(err.message.contains("depth"), "expected depth error, got: {err}");
-
-  // Dead `!js` tag emission must not appear in serialized YAML output.
-  let dumped_js = dump_yaml(&obj([("expr", ConfigValue::JsExpr("1 + 2".into()))])).expect("dump JsExpr as plain scalar");
-  assert!(!dumped_js.contains("!js"), "dump_yaml must not emit dead !js tag, got: {dumped_js}");
 }
 
 #[test]

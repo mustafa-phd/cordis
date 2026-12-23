@@ -4,12 +4,14 @@
 use std::fmt::Write as _;
 
 use crate::env::{EnvError, is_sensitive_key};
+use crate::include::GROUP_NAME;
 pub use crate::include::lookup_config_key;
 use crate::include::parse_yaml;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::include::{DiffLeaf, collect_diff_leaves, format_yaml_errors, lookup_config_key_with_paths};
-use cordis_spec::{ConfigValue, GROUP_NAME};
+use cordis_spec::ConfigValue;
 use serde::Serialize;
+use serde::ser::{SerializeMap, SerializeSeq, Serializer};
 
 use crate::cli::GraphFormat;
 use crate::config::{builtin_service_feature, extract_plugin_builds, validate_wasm_plugin_path, walk_config_objects};
@@ -21,6 +23,50 @@ pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
 pub const SUPPORTED_WIT_VERSIONS: &[&str] = &["1.0.0"];
 pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
 pub const CORDIS_PLUGIN_WIT: &str = CORDIS_PLUGIN_WIT_V1_0_0;
+
+enum ConfigValueJson<'a> {
+  Val(&'a ConfigValue),
+  Arr(&'a [ConfigValue]),
+}
+
+impl Serialize for ConfigValueJson<'_> {
+  fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    use ConfigValue as V;
+    match *self {
+      Self::Arr(items) => {
+        let mut seq = s.serialize_seq(Some(items.len()))?;
+        items.iter().try_for_each(|x| seq.serialize_element(&Self::Val(x)))?;
+        seq.end()
+      }
+      Self::Val(v) => match v {
+        V::Null => s.serialize_unit(),
+        V::Bool(b) => s.serialize_bool(*b),
+        V::Int(i) => s.serialize_i64(*i),
+        V::Float(f) if f.is_finite() => s.serialize_f64(*f),
+        V::Float(_) => s.serialize_unit(),
+        V::String(st) => s.serialize_str(st),
+        V::Array(items) => Self::Arr(items).serialize(s),
+        V::Object(obj) => {
+          let mut m = s.serialize_map(Some(obj.len()))?;
+          obj.iter().try_for_each(|(k, v)| m.serialize_entry(k, &Self::Val(v)))?;
+          m.end()
+        }
+      },
+    }
+  }
+}
+
+pub fn dump_json(value: &ConfigValue) -> String {
+  serde_json::to_string_pretty(&ConfigValueJson::Val(value)).unwrap_or_default()
+}
+
+pub fn dump_json_array(items: &[ConfigValue]) -> String {
+  serde_json::to_string_pretty(&ConfigValueJson::Arr(items)).unwrap_or_default()
+}
+
+pub(crate) fn config_value_to_json_value(value: &ConfigValue) -> Result<serde_json::Value, serde_json::Error> {
+  serde_json::to_value(ConfigValueJson::Val(value))
+}
 
 pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str), String> {
   let t = version.trim();
@@ -140,7 +186,6 @@ pub fn redact_config_value(v: &ConfigValue, reveal: bool) -> ConfigValue {
       ConfigValue::object(m.collect::<Vec<_>>())
     }
     ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(|x| redact_config_value(x, false)).collect()),
-    ConfigValue::RawValue(i) => ConfigValue::RawValue(Box::new(redact_config_value(i, false))),
     other => other.clone(),
   }
 }
@@ -484,7 +529,6 @@ mod native {
   use crate::include::{ResolvedConfig, dump_yaml, env_origins_for_path, lookup_winning_file, resolve_config_sync, validate_mode_name};
   use crate::io::{MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, read_bounded_bytes, read_bounded_string};
   use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore, is_wasm_path, validate_wasm_component_header};
-  use cordis_spec::dump_json;
   use std::collections::{BTreeMap, HashMap, HashSet};
   use std::path::{Path, PathBuf};
 
