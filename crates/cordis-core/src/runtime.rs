@@ -2895,6 +2895,7 @@ impl ServiceRegistry {
     }
   }
   fn set_inner(&self, name: &str, typed_key: Option<TypeId>, val: AnyArc, check: Option<ValueCheckFn>) -> Result<(), AccessError> {
+    self.0.fiber().assert_running_generation(self.0.generation()).map_err(|_| AccessError::inactive_context(name))?;
     let inner = self.inner();
     let realm = self.0.realm_id(name);
     let name_id = inner.interner.lookup(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
@@ -2907,6 +2908,9 @@ impl ServiceRegistry {
         };
         if ex.imp.ctx.fiber().id() != self.0.fiber().id() {
           return (BucketOp::Keep, Err(AccessError::cannot_set_in_multiple_fibers(name)));
+        }
+        if ex.imp.ctx.generation() != self.0.generation() || self.0.fiber().assert_running_generation(self.0.generation()).is_err() {
+          return (BucketOp::Keep, Err(AccessError::inactive_context(name)));
         }
         let imp = Arc::clone(&ex.imp);
         let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key }));
@@ -4523,7 +4527,7 @@ impl Fiber {
   }
   async fn mark_disposed_and_cleanup(&self) {
     let in_apply = in_active_apply(self);
-    let (inline, spawn, signal) = {
+    let (spawn, signal) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return;
@@ -4531,34 +4535,13 @@ impl Fiber {
       if !std::mem::replace(&mut d.disposed, true) {
         self.inner.liveness.0.fetch_or(FiberLiveness::DISPOSED_BIT, Ordering::Release);
         let signal = d.signal.take();
-        if !in_apply && !d.driver_active {
-          d.driver_active = true;
-          d.requested += 1;
-          (d.needs_restart, d.needs_reeval) = (false, false);
-          self.inner.root.runtime.work.enter();
-          (true, false, signal)
-        } else {
-          (false, self.poke_locked(&mut d), signal)
-        }
+        (self.poke_locked(&mut d), signal)
       } else {
-        (false, false, None)
+        (false, None)
       }
     };
     if let Some(sig) = signal {
       sig.trigger();
-    }
-    if inline {
-      let mut guard = DropGuard(Some(|| self.notify_driver(true)));
-      if let Err(e) = self.unload_and_cleanup().await {
-        self.report_error(e);
-      }
-      self.complete_disposed();
-      {
-        self.finish_driver_locked(&mut write(&self.inner.data));
-        guard.0 = None;
-      }
-      self.inner.settle_waiters.wake_all();
-      return;
     }
     self.notify_driver(spawn);
     if !in_apply {

@@ -1071,3 +1071,83 @@ async fn concurrent_replace_runtime_and_service_registration_never_strands_fiber
     assert_eq!(fiber.state(), FiberState::Active);
   }
 }
+
+#[tokio::test]
+async fn stale_context_set_and_set_named_after_restart_return_inactive_context() {
+  use cordis_core::{EventOptions, Service, ServiceChangePayload, ServiceEvent};
+
+  struct RestartedTypedService(u32);
+  impl Service for RestartedTypedService {
+    const NAME: &'static str = "restarted_typed";
+    type Metadata = ();
+  }
+
+  let root = Context::new();
+  let apply_count = Arc::new(AtomicUsize::new(0));
+  let stale_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+
+  let (ac, sc) = (Arc::clone(&apply_count), Arc::clone(&stale_ctx_slot));
+  let comp = Component::new(move |ctx| {
+    let n = ac.fetch_add(1, Ordering::SeqCst) as u32 + 1;
+    if n == 1 {
+      *sc.lock().unwrap() = Some(ctx.clone());
+    }
+    ctx.provide(Arc::new(RestartedTypedService(n)))?;
+    ctx.provide_named("restarted_named", Arc::new(n))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("RestartedServiceOwner")
+  .with_provide(["restarted_typed", "restarted_named"]);
+
+  let fiber = root.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+  let stale_ctx = stale_ctx_slot.lock().unwrap().clone().expect("first apply must capture context");
+  assert_eq!(root.services().get::<RestartedTypedService>().unwrap().0, 1);
+  assert_eq!(*root.service_named::<u32>("restarted_named").unwrap(), 1);
+
+  fiber.restart().unwrap();
+  fiber.await_active().await.unwrap();
+  assert!(fiber.generation() > stale_ctx.generation());
+  assert_eq!(root.services().get::<RestartedTypedService>().unwrap().0, 2);
+  assert_eq!(*root.service_named::<u32>("restarted_named").unwrap(), 2);
+
+  let events = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
+  let events_c = Arc::clone(&events);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |payload| {
+        events_c.lock().unwrap().push(payload.clone());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let typed_err = stale_ctx.services().set(Arc::new(RestartedTypedService(999))).expect_err("stale context set() must fail");
+  assert_eq!(typed_err.kind, AccessErrorKind::InactiveContext);
+  assert_eq!(root.services().get::<RestartedTypedService>().unwrap().0, 2, "restarted typed service must remain intact");
+  assert!(events.lock().unwrap().is_empty(), "stale context set() must not emit service_change");
+
+  let named_err = stale_ctx.services().set_named("restarted_named", Arc::new(999u32)).expect_err("stale context set_named() must fail");
+  match named_err.kind() {
+    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::InactiveContext),
+    other => panic!("expected InactiveContext, got {other:?}"),
+  }
+  assert_eq!(*root.service_named::<u32>("restarted_named").unwrap(), 2, "restarted named service must remain intact");
+  assert!(events.lock().unwrap().is_empty(), "stale context set_named() must not emit service_change");
+
+  // Absent service must also return InactiveContext and never fall through to provide_inner.
+  let absent_err = stale_ctx.services().set_named("stale_never_provided", Arc::new(999u32)).expect_err("stale context set_named() on absent service must fail");
+  match absent_err.kind() {
+    CoreErrorKind::Access(ae) => assert_eq!(ae.kind, AccessErrorKind::InactiveContext),
+    other => panic!("expected InactiveContext, got {other:?}"),
+  }
+  assert!(root.service_named::<u32>("stale_never_provided").is_err(), "stale context set_named() must not fall through to provide_inner");
+  assert!(events.lock().unwrap().is_empty(), "stale context set_named() on absent service must not emit service_change");
+
+  // Root context remains exempt from generation checks across root restarts.
+  root.services().set_named("root_restarted_svc", Arc::new(10u32)).unwrap();
+  root.fiber().dispose().await.unwrap();
+  root.services().set_named("root_restarted_svc", Arc::new(20u32)).unwrap();
+  assert_eq!(*root.service_named::<u32>("root_restarted_svc").unwrap(), 20);
+}
