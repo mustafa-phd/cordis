@@ -50,7 +50,7 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
           log.lock().unwrap().push(label.clone());
           Ok(())
         },
-        EventOptions { prepend },
+        EventOptions { prepend, global: false },
       )
       .unwrap()
   };
