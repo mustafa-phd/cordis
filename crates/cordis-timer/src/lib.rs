@@ -46,6 +46,7 @@ pub enum NamedTimerError {
   EmptyName,
   AlreadyExists(String),
   InvalidCron(CronError),
+  InvalidDelay,
 }
 
 impl From<CronError> for NamedTimerError {
@@ -61,6 +62,7 @@ impl fmt::Display for NamedTimerError {
       Self::EmptyName => f.write_str("timer name must not be empty"),
       Self::AlreadyExists(name) => write!(f, "named timer '{name}' already exists"),
       Self::InvalidCron(err) => write!(f, "invalid cron expression: {err}"),
+      Self::InvalidDelay => f.write_str("timer delay exceeds supported range"),
     }
   }
 }

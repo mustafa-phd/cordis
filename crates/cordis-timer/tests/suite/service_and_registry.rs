@@ -834,3 +834,30 @@ async fn list_and_delete_named_timers_respect_scoped_fiber_disposal() {
   provider.fiber().dispose().await.unwrap();
   caller_b.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn duration_overflow_does_not_panic_or_leave_partial_named_entries() {
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  // Anonymous timeout_cb and interval_cb with Duration::MAX return noop handles without panicking.
+  let h1 = timer.timeout_cb(Duration::MAX, || {});
+  let h2 = timer.interval_cb(Duration::MAX, || {});
+  h1.dispose();
+  h2.dispose();
+
+  // Named timeout_cb and interval_cb with Duration::MAX return InvalidDelay and insert nothing into registry.
+  assert_eq!(timer.named_timeout_cb("overflow-to", Duration::MAX, ConflictPolicy::Reject, || {}).err(), Some(NamedTimerError::InvalidDelay));
+  assert_eq!(timer.named_interval_cb("overflow-iv", Duration::MAX, ConflictPolicy::Reject, || {}).err(), Some(NamedTimerError::InvalidDelay));
+  assert!(timer.get_named_timer("overflow-to").is_none());
+  assert!(timer.get_named_timer("overflow-iv").is_none());
+  assert!(timer.list_named_timers().is_empty());
+
+  // Duration::from_millis(u64::MAX) must never panic on any platform.
+  let h3 = timer.timeout_cb(Duration::from_millis(u64::MAX), || {});
+  h3.dispose();
+  let _ = timer.named_timeout_cb("max-ms", Duration::from_millis(u64::MAX), ConflictPolicy::Replace, || {});
+  let _ = timer.delete_named_timer("max-ms");
+
+  root.fiber().dispose().await.unwrap();
+}

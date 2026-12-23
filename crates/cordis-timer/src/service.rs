@@ -31,6 +31,10 @@ fn add_delay_ms(base: i64, delay: Duration) -> Option<i64> {
   base.checked_add(i64::try_from(delay.as_millis()).ok()?)
 }
 
+fn checked_deadline(delay: Duration) -> Option<Instant> {
+  Instant::now().checked_add(delay)
+}
+
 fn resolve_cron_now_ms(anchor: &mut Instant, base: &mut i64) -> i64 {
   let (now, wall) = (Instant::now(), current_utc_ms());
   let elapsed = i64::try_from(now.saturating_duration_since(*anchor).as_millis()).unwrap_or(i64::MAX);
@@ -90,7 +94,10 @@ impl TimerScope {
     while let Some(due) = next {
       if resolve_cron_now_ms(&mut anchor, &mut base) < due {
         let off = u64::try_from(due.saturating_sub(base)).unwrap_or(0);
-        let wake = tokio::time::sleep_until(anchor + Duration::from_millis(off));
+        let Some(deadline) = anchor.checked_add(Duration::from_millis(off)) else {
+          break;
+        };
+        let wake = tokio::time::sleep_until(deadline);
         if self.race_abort(wake).await.is_none() {
           break;
         }
@@ -262,7 +269,9 @@ impl TimerService {
     if self.scope.is_disposed() {
       return TimerHandle(HandleKind::Noop);
     }
-    let dl = Instant::now() + delay;
+    let Some(dl) = checked_deadline(delay) else {
+      return TimerHandle(HandleKind::Noop);
+    };
     let slot: TimeoutSlot = Arc::new(Mutex::new(Some(Box::new(cb))));
     let task_slot = Arc::clone(&slot);
     let scope = self.scope.clone();
@@ -279,7 +288,10 @@ impl TimerService {
 
   pub fn interval_cb<F: Fn() + Send + Sync + 'static>(&self, delay: Duration, cb: F) -> TimerHandle {
     let d = delay.max(Duration::from_millis(1));
-    self.spawn_abort(move |s| s.run_interval(Instant::now() + d, d, None, false, move |_| cb()))
+    let Some(start) = checked_deadline(d) else {
+      return TimerHandle(HandleKind::Noop);
+    };
+    self.spawn_abort(move |s| s.run_interval(start, d, None, false, move |_| cb()))
   }
 
   pub fn cron_cb<F: Fn() + Send + Sync + 'static>(&self, sched: &CronSchedule, cb: F) -> TimerHandle {
@@ -328,14 +340,16 @@ impl TimerService {
 
   pub fn named_interval_cb<F: Fn() + Send + Sync + 'static>(&self, name: impl Into<String>, delay: Duration, policy: ConflictPolicy, cb: F) -> NamedResult {
     let d = delay.max(Duration::from_millis(1));
+    let start = checked_deadline(d).ok_or(NamedTimerError::InvalidDelay)?;
     let kind = NamedTimerKind::Interval { delay_ms: ms_u64(d) };
-    let (start, init, scope) = (Instant::now() + d, add_delay_ms(current_utc_ms(), d), self.scope.clone());
+    let (init, scope) = (add_delay_ms(current_utc_ms(), d), self.scope.clone());
     self.register_named(name.into(), kind, init, policy, move |st| scope.run_interval(start, d, init, true, move |next| st.fire(next, &cb)))
   }
 
   pub fn named_timeout_cb<F: FnOnce() + Send + 'static>(&self, name: impl Into<String>, delay: Duration, policy: ConflictPolicy, cb: F) -> NamedResult {
+    let dl = checked_deadline(delay).ok_or(NamedTimerError::InvalidDelay)?;
     let kind = NamedTimerKind::Timeout { delay_ms: ms_u64(delay) };
-    let (scope, dl, init) = (self.scope.clone(), Instant::now() + delay, add_delay_ms(current_utc_ms(), delay));
+    let (scope, init) = (self.scope.clone(), add_delay_ms(current_utc_ms(), delay));
     self.register_named(name.into(), kind, init, policy, move |st| async move {
       let wake = tokio::time::sleep_until(dl);
       if scope.race_abort(wake).await.is_some() {
