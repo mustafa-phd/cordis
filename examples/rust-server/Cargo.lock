@@ -384,7 +384,6 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "brotli",
  "bytes",
  "cordis-core",
@@ -392,6 +391,7 @@ dependencies = [
  "cordis-package-sdk",
  "flate2",
  "futures-util",
+ "httpdate",
  "memchr",
  "ntex",
  "postcard",
