@@ -1704,3 +1704,59 @@ async fn panic_payload_redacted_in_http_500_responses_and_preserved_for_error_ho
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn expose_internal_errors_opt_in_controls_500_detail_in_both_formats() {
+  for (format, expected_ct) in [(ErrorFormat::ProblemDetails, "application/problem+json"), (ErrorFormat::Legacy, "application/json")] {
+    for expose in [false, true] {
+      let ctx = Context::new();
+      let observed = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+      let observed_hook = Arc::clone(&observed);
+      ctx
+        .events()
+        .on_cascade_async::<ServerErrorEvent, _>(
+          move |p, next| {
+            let observed_hook = Arc::clone(&observed_hook);
+            Box::pin(async move {
+              observed_hook.lock().unwrap().push(p.error.to_string());
+              next().await
+            })
+          },
+          Default::default(),
+        )
+        .unwrap();
+
+      let server = start_server(&ctx, ServerConfig { error_format: format, expose_internal_errors: expose, ..ServerConfig::default() }).await;
+
+      server.get(&ctx, "/internal", Arc::new(|_, _, _| Box::pin(async move { Err(ServerError::internal("db-dsn-secret")) })), RouteOptions::new()).unwrap();
+      server
+        .get(
+          &ctx,
+          "/core",
+          Arc::new(|_, _, _| Box::pin(async move { Err(ServerError::Core(cordis_core::CoreError::from(cordis_core::CoreErrorKind::Custom("core-custom-secret".into())))) })),
+          RouteOptions::new(),
+        )
+        .unwrap();
+
+      for (path, secret) in [("/internal", "db-dsn-secret"), ("/core", "core-custom-secret")] {
+        let resp = send(&server, TestRequest::get(path)).await;
+        assert_eq!(resp.status(), 500);
+        assert_eq!(resp.headers().get("content-type").as_deref(), Some(expected_ct));
+        let body = resp.text();
+        assert!(body.contains("INTERNAL_ERROR"), "missing code in {format:?} (expose={expose}): {body}");
+        if expose {
+          assert!(body.contains(secret), "expected exposed detail `{secret}` in {format:?}: {body}");
+        } else {
+          assert!(!body.contains(secret), "leaked `{secret}` in {format:?}: {body}");
+          assert!(body.contains("Internal Server Error"), "missing generic message in {format:?}: {body}");
+        }
+      }
+
+      let seen = observed.lock().unwrap().clone();
+      assert!(seen.iter().any(|m| m.contains("db-dsn-secret")), "ServerErrorEvent missing internal error: {seen:?}");
+      assert!(seen.iter().any(|m| m.contains("core-custom-secret")), "ServerErrorEvent missing core error: {seen:?}");
+
+      ctx.fiber().dispose().await.unwrap();
+    }
+  }
+}

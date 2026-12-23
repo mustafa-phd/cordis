@@ -1738,4 +1738,89 @@ mod ssr {
 
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn set_html_stream_with_options_rotates_csp_nonces_matches_suspense_scripts_and_preserves_custom_csp() {
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let base_opts = RenderOptions::new();
+
+    let base_stream = base_opts.clone();
+    server
+      .get(
+        &ctx,
+        "/suspense-csp",
+        Arc::new(move |_req, res, _| {
+          let opts = base_stream.for_request();
+          Box::pin(async move {
+            let page = document("en", h("head").child(h("title").text("CSP")), h("body").child(suspense(h("p").text("loading"), async { h("p").text("resolved") })));
+            res.set_html_stream_with_options(page, opts);
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    let base_meta_csp = base_opts.clone();
+    server
+      .get(
+        &ctx,
+        "/meta-csp",
+        Arc::new(move |_req, res, _| {
+          let opts = base_meta_csp.for_request();
+          Box::pin(async move {
+            opts.response.insert_header("content-security-policy", "default-src 'none'; script-src 'self'");
+            res.set_html_stream_with_options(h("p").text("meta-csp"), opts);
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    let base_mw_csp = base_opts.clone();
+    server
+      .get(
+        &ctx,
+        "/middleware-csp",
+        Arc::new(move |_req, res, _| {
+          let opts = base_mw_csp.for_request();
+          Box::pin(async move {
+            res.set_header("Content-Security-Policy", "default-src 'self'; script-src 'strict-dynamic'");
+            res.set_html_with_options("<p>buffered-mw-csp</p>", &opts);
+            Ok(None)
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+
+    let mut seen_nonces = Vec::new();
+    for _ in 0..2 {
+      let resp = send(&server, TestRequest::get("/suspense-csp")).await;
+      assert_eq!(resp.status(), 200);
+      let csp = resp.headers().get("content-security-policy").expect("CSP header present");
+      let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("CSP nonce directive");
+      assert_eq!(nonce.len(), 22, "expected 128-bit base64url nonce: {nonce}");
+
+      let html = resp.text();
+      let expected_tag = format!("<script nonce=\"{nonce}\">");
+      let script_count = html.matches("<script").count();
+      assert!(script_count >= 2, "expected Suspense runtime + swap script tags in {html}");
+      assert_eq!(html.matches(&expected_tag).count(), script_count, "every inline script tag must match CSP nonce in {html}");
+      seen_nonces.push(nonce.to_owned());
+    }
+    assert_ne!(seen_nonces[0], seen_nonces[1], "consecutive requests must rotate CSP nonces");
+
+    let meta_resp = send(&server, TestRequest::get("/meta-csp")).await;
+    assert_eq!(meta_resp.status(), 200);
+    assert_eq!(meta_resp.headers().get("content-security-policy").as_deref(), Some("default-src 'none'; script-src 'self'"));
+
+    let mw_resp = send(&server, TestRequest::get("/middleware-csp")).await;
+    assert_eq!(mw_resp.status(), 200);
+    assert_eq!(mw_resp.headers().get("content-security-policy").as_deref(), Some("default-src 'self'; script-src 'strict-dynamic'"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }

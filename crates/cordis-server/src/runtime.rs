@@ -1091,7 +1091,7 @@ impl Response {
     self.finish_vec(html.into().into_bytes())
   }
   #[cfg(feature = "ssr")]
-  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
+  fn apply_ssr_options(&self, opts: &cordis_ssr::RenderOptions) {
     if let Some(status) = opts.response.status() {
       self.status(status);
     }
@@ -1104,7 +1104,20 @@ impl Response {
       },
     );
     opts.response.seal();
+    if let Some(nonce) = opts.nonce.as_deref().filter(|n| !n.is_empty() && n.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';')) {
+      let csp = format!("script-src 'nonce-{nonce}'");
+      self.set_defaults(&[("content-security-policy", &csp)]);
+    }
     self.html_headers();
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
+    self.apply_ssr_options(opts);
+    self.finish_vec(html.into().into_bytes())
+  }
+  #[cfg(feature = "ssr")]
+  pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
+    self.apply_ssr_options(&opts);
     self.stream(cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string())))
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -2873,7 +2886,10 @@ pub mod server {
     let (status, msg, code, extra, issues) = match err {
       ServerError::Http(e) => (e.status, e.message, e.code, e.headers, None),
       ServerError::Validation(e) => (400, "Validation failed".into(), Some("VALIDATION_ERROR".into()), vec![], Some(e.issues)),
-      ServerError::Internal(_) | ServerError::Core(_) => (500, default_status_message(500).into(), Some("INTERNAL_ERROR".into()), vec![], None),
+      ServerError::Internal(_) | ServerError::Core(_) => {
+        let detail = if state.config.expose_internal_errors { err.to_string() } else { default_status_message(500).into() };
+        (500, detail, Some("INTERNAL_ERROR".into()), vec![], None)
+      }
     };
     res.status(status);
     for (k, v) in extra {
