@@ -4,6 +4,7 @@ use crate::codec::write_base64;
 use crate::escape::*;
 use crate::{ClientDirective, FALLBACK, HeadCollector, HeadKey, Html, SsrError, raw};
 use bytes::Bytes;
+use cordis_core::lock::lock;
 use futures_util::{
   FutureExt,
   future::BoxFuture,
@@ -14,7 +15,7 @@ use std::{
   collections::{BTreeSet, HashMap, HashSet, VecDeque},
   fmt::{self, Write as _},
   pin::Pin,
-  sync::Arc,
+  sync::{Arc, Mutex},
   time::Duration,
 };
 
@@ -37,6 +38,130 @@ pub enum StreamingMode {
 }
 pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum HeaderOp {
+  Set(String, String),
+  Append(String, String),
+}
+impl HeaderOp {
+  fn name(&self) -> &str {
+    match self {
+      Self::Set(k, _) | Self::Append(k, _) => k,
+    }
+  }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ResponseMetaState {
+  status: Option<u16>,
+  headers: Vec<HeaderOp>,
+  sealed: bool,
+}
+
+#[derive(Clone, Default)]
+pub struct ResponseMeta(Arc<Mutex<ResponseMetaState>>);
+
+impl fmt::Debug for ResponseMeta {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let g = lock(&self.0);
+    f.debug_struct("ResponseMeta").field("status", &g.status).field("headers", &g.headers.len()).field("sealed", &g.sealed).finish()
+  }
+}
+
+impl PartialEq for ResponseMeta {
+  fn eq(&self, other: &Self) -> bool {
+    if Arc::ptr_eq(&self.0, &other.0) {
+      return true;
+    }
+    let a = lock(&self.0).clone();
+    let b = lock(&other.0);
+    a == *b
+  }
+}
+impl Eq for ResponseMeta {}
+
+impl ResponseMeta {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn set_status(&self, status: u16) -> bool {
+    if !(100..=599).contains(&status) {
+      return false;
+    }
+    let mut g = lock(&self.0);
+    if g.sealed {
+      return false;
+    }
+    g.status = Some(status);
+    true
+  }
+  pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
+    let name = name.into();
+    if name.is_empty() {
+      return false;
+    }
+    let mut g = lock(&self.0);
+    if g.sealed {
+      return false;
+    }
+    g.headers.retain(|op| !op.name().eq_ignore_ascii_case(&name));
+    g.headers.push(HeaderOp::Set(name, value.into()));
+    true
+  }
+  pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
+    let name = name.into();
+    if name.is_empty() {
+      return false;
+    }
+    let mut g = lock(&self.0);
+    if g.sealed {
+      return false;
+    }
+    g.headers.push(HeaderOp::Append(name, value.into()));
+    true
+  }
+  pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
+    if !(300..=399).contains(&status) {
+      return false;
+    }
+    let mut g = lock(&self.0);
+    if g.sealed {
+      return false;
+    }
+    g.status = Some(status);
+    g.headers.retain(|op| !op.name().eq_ignore_ascii_case("location"));
+    g.headers.push(HeaderOp::Set("location".into(), location.into()));
+    true
+  }
+  pub fn seal(&self) {
+    lock(&self.0).sealed = true;
+  }
+  pub fn is_sealed(&self) -> bool {
+    lock(&self.0).sealed
+  }
+  pub fn status(&self) -> Option<u16> {
+    lock(&self.0).status
+  }
+  pub fn headers(&self) -> Vec<(String, String)> {
+    lock(&self.0)
+      .headers
+      .iter()
+      .map(|op| match op {
+        HeaderOp::Set(k, v) | HeaderOp::Append(k, v) => (k.clone(), v.clone()),
+      })
+      .collect()
+  }
+  pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
+    let ops = lock(&self.0).headers.clone();
+    for op in &ops {
+      match op {
+        HeaderOp::Set(k, v) => set(k, v),
+        HeaderOp::Append(k, v) => append(k, v),
+      }
+    }
+  }
+}
+
 #[derive(Clone)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
@@ -45,6 +170,7 @@ pub struct RenderOptions {
   pub boundary_timeout: Option<Duration>,
   pub render_timeout: Option<Duration>,
   pub error_fallback: Option<ErrorFallback>,
+  pub response: ResponseMeta,
 }
 impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -55,6 +181,7 @@ impl fmt::Debug for RenderOptions {
       .field("boundary_timeout", &self.boundary_timeout)
       .field("render_timeout", &self.render_timeout)
       .field("error_fallback", &self.error_fallback.as_ref().map(|_| "<fn>"))
+      .field("response", &self.response)
       .finish()
   }
 }
@@ -67,6 +194,7 @@ impl Default for RenderOptions {
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
       render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
       error_fallback: None,
+      response: ResponseMeta::new(),
     }
   }
 }
@@ -84,6 +212,10 @@ impl RenderOptions {
   }
   pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
     self.error_fallback = Some(Arc::new(f));
+    self
+  }
+  pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
+    self.response = response;
     self
   }
 }

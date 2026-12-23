@@ -3,7 +3,7 @@
 use crate::protocol::{BodyLimit, HttpError, ServerError};
 use crate::route::RouteParams;
 use bytes::Bytes;
-use cordis_core::lock::lock;
+use cordis_core::lock::{lock, read, write};
 use futures_util::{Stream, StreamExt, stream};
 #[cfg(not(target_arch = "wasm32"))]
 use ntex::http::header::{HeaderMap, HeaderName, HeaderValue};
@@ -13,10 +13,13 @@ use sse::{SSE_CONTENT_TYPE, SseEvent, SseKeepAlive};
 #[cfg(not(target_arch = "wasm32"))]
 use std::task::Poll;
 use std::{
+  any::{Any, TypeId},
   borrow::Cow,
   collections::HashMap,
+  fmt::Display,
   pin::Pin,
-  sync::{Arc, Mutex, OnceLock},
+  str::FromStr,
+  sync::{Arc, Mutex, OnceLock, RwLock},
 };
 
 type Res<T> = Result<T, ServerError>;
@@ -45,11 +48,66 @@ fn is_http_token(s: &str) -> bool {
 }
 
 pub fn decode_percent_lenient(s: &str) -> String {
-  if !s.contains('%') {
+  let bytes = s.as_bytes();
+  let Some(first) = memchr::memchr(b'%', bytes) else {
     return s.to_owned();
+  };
+  let mut out = Vec::with_capacity(bytes.len());
+  out.extend_from_slice(&bytes[..first]);
+  let mut i = first;
+  while i < bytes.len() {
+    if bytes[i] == b'%'
+      && i + 2 < bytes.len()
+      && let (Some(hi), Some(lo)) = (cordis_core::hex_nibble(bytes[i + 1]), cordis_core::hex_nibble(bytes[i + 2]))
+    {
+      out.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      out.push(bytes[i]);
+      i += 1;
+    }
   }
-  let esc = s.replace('+', "%2B").replace('&', "%26").replace('=', "%3D");
-  url::form_urlencoded::parse(esc.as_bytes()).next().map_or_else(|| s.to_owned(), |(k, _)| k.into_owned())
+  match String::from_utf8(out) {
+    Ok(decoded) => decoded,
+    Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+  }
+}
+
+pub(crate) fn is_valid_request_target(method: &str, target: &str) -> bool {
+  let bytes = target.as_bytes();
+  if bytes.is_empty() {
+    return false;
+  }
+  let mut i = 0;
+  while i < bytes.len() {
+    let b = bytes[i];
+    if b <= 0x20 || b >= 0x7f || matches!(b, b'#' | b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}') {
+      return false;
+    }
+    if b == b'%' {
+      if i + 2 >= bytes.len() || cordis_core::hex_nibble(bytes[i + 1]).is_none() || cordis_core::hex_nibble(bytes[i + 2]).is_none() {
+        return false;
+      }
+      i += 3;
+      continue;
+    }
+    i += 1;
+  }
+  if target == "*" {
+    return method.eq_ignore_ascii_case("OPTIONS");
+  }
+  if method.eq_ignore_ascii_case("CONNECT") {
+    return !target.contains('/') && !target.contains('?') && !target.contains('@') && target.rsplit_once(':').is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
+  }
+  if target.starts_with('/') {
+    return true;
+  }
+  if let Some((scheme, rest)) = target.split_once("://") {
+    let valid_scheme = scheme.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) && scheme.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'));
+    let authority = rest.split(['/', '?']).next().unwrap_or("");
+    return valid_scheme && !authority.is_empty() && !authority.contains('@');
+  }
+  false
 }
 
 pub fn format_http_date(s: u64) -> Option<String> {
@@ -205,6 +263,9 @@ impl HttpResponseData {
   }
 }
 
+#[derive(Default)]
+struct Extensions(RwLock<Option<HashMap<TypeId, Arc<dyn Any + Send + Sync>>>>);
+
 struct RequestInner {
   method: String,
   url: String,
@@ -215,6 +276,8 @@ struct RequestInner {
   body_limit: Mutex<BodyLimit>,
   remote_addr: Option<String>,
   cookies: OnceLock<HashMap<String, String>>,
+  extensions: Extensions,
+  valid_target: bool,
 }
 
 #[derive(Clone)]
@@ -228,13 +291,30 @@ impl Request {
     Self::from_incoming(m, u, h, inc, lim)
   }
   pub(crate) fn from_incoming(m: impl Into<String>, u: impl Into<String>, h: Headers, body: IncomingBody, lim: BodyLimit) -> Self {
+    let method = m.into().to_ascii_uppercase();
     let url = u.into();
+    let valid_target = is_valid_request_target(&method, &url);
     let (path, query) = match url.split_once('?') {
       Some((p, q)) => (p.to_owned(), url::form_urlencoded::parse(q.as_bytes()).into_owned().collect()),
       None => (url.clone(), Vec::new()),
     };
-    let inner = RequestInner { method: m.into().to_ascii_uppercase(), url, path, query, headers: h, body: Mutex::new(body), body_limit: Mutex::new(lim), remote_addr: None, cookies: OnceLock::new() };
+    let inner = RequestInner {
+      method,
+      url,
+      path,
+      query,
+      headers: h,
+      body: Mutex::new(body),
+      body_limit: Mutex::new(lim),
+      remote_addr: None,
+      cookies: OnceLock::new(),
+      extensions: Extensions::default(),
+      valid_target,
+    };
     Self { inner: Arc::new(inner), params: Arc::default() }
+  }
+  pub fn has_valid_target(&self) -> bool {
+    self.inner.valid_target
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn with_remote_addr(mut self, addr: String) -> Self {
@@ -255,6 +335,13 @@ impl Request {
   pub fn query(&self) -> &[(String, String)] {
     &self.inner.query
   }
+  pub fn query_param(&self, key: &str) -> Option<&str> {
+    self.inner.query.iter().find_map(|(k, v)| (k == key).then_some(v.as_str()))
+  }
+  pub fn query_as<T: DeserializeOwned>(&self) -> Res<T> {
+    let raw = self.inner.url.split_once('?').map_or("", |(_, q)| q);
+    serde_urlencoded::from_str(raw).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_QUERY").into())
+  }
   pub fn remote_addr(&self) -> Option<&str> {
     self.inner.remote_addr.as_deref()
   }
@@ -269,6 +356,33 @@ impl Request {
   }
   pub fn param(&self, k: &str) -> Option<String> {
     self.params.get(k).map(str::to_owned)
+  }
+  pub fn param_as<T: FromStr>(&self, key: &str) -> Res<T>
+  where
+    T::Err: Display,
+  {
+    let val = self.params.get(key).ok_or_else(|| HttpError::new(400, Some(format!("missing route parameter: {key}"))).with_code("INVALID_PARAM"))?;
+    val.parse::<T>().map_err(|e| HttpError::new(400, Some(format!("invalid route parameter '{key}': {e}"))).with_code("INVALID_PARAM").into())
+  }
+  pub fn params_as<T: DeserializeOwned>(&self) -> Res<T> {
+    let encoded = serde_urlencoded::to_string(&self.params.named).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_PARAM"))?;
+    serde_urlencoded::from_str(&encoded).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_PARAM").into())
+  }
+  pub fn insert_ext<T: Send + Sync + 'static>(&self, value: T) -> Option<Arc<T>> {
+    let mut g = write(&self.inner.extensions.0);
+    g.get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|prev| prev.downcast::<T>().ok())
+  }
+  pub fn ext<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    let g = read(&self.inner.extensions.0);
+    g.as_ref().and_then(|m| m.get(&TypeId::of::<T>())).and_then(|v| Arc::clone(v).downcast::<T>().ok())
+  }
+  pub fn remove_ext<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+    let mut g = write(&self.inner.extensions.0);
+    g.as_mut().and_then(|m| m.remove(&TypeId::of::<T>())).and_then(|v| v.downcast::<T>().ok())
+  }
+  pub fn has_ext<T: 'static>(&self) -> bool {
+    let g = read(&self.inner.extensions.0);
+    g.as_ref().is_some_and(|m| m.contains_key(&TypeId::of::<T>()))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn with_params(&self, p: RouteParams) -> Self {
@@ -328,13 +442,22 @@ impl Request {
   pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
     from_json_slice(&self.bytes().await?).map_err(|e| HttpError::new(400, Some(e)).with_code("INVALID_JSON").into())
   }
-  pub async fn form(&self) -> Res<Vec<(String, String)>> {
+  fn check_form_content_type(&self) -> Res<()> {
     let ct = self.header("content-type").unwrap_or_default();
     let m = ct.split(';').next().unwrap_or("").trim();
     if !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
       return Err(herr(415, "Unsupported Media Type"));
     }
+    Ok(())
+  }
+  pub async fn form(&self) -> Res<Vec<(String, String)>> {
+    self.check_form_content_type()?;
     Ok(url::form_urlencoded::parse(&self.bytes().await?).into_owned().collect())
+  }
+  pub async fn form_as<T: DeserializeOwned>(&self) -> Res<T> {
+    self.check_form_content_type()?;
+    let bytes = self.bytes().await?;
+    serde_urlencoded::from_bytes(&bytes).map_err(|e| HttpError::new(400, Some(e.to_string())).with_code("INVALID_FORM").into())
   }
 }
 
@@ -437,6 +560,18 @@ impl Response {
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
+    if let Some(status) = opts.response.status() {
+      self.status(status);
+    }
+    opts.response.apply_headers(
+      |k, v| {
+        self.set_header(k, v);
+      },
+      |k, v| {
+        self.append_header(k, v);
+      },
+    );
+    opts.response.seal();
     self.html_headers();
     self.stream(cordis_ssr::into_box_byte_stream(html, opts, |e| ServerError::internal(e.to_string())))
   }

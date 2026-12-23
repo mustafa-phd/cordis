@@ -142,23 +142,60 @@ pub mod cors {
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
+  enum CompiledOrigin {
+    Any,
+    Reflect,
+    Exact(String),
+    Set(std::collections::HashSet<String>),
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  struct CompiledCors {
+    origin: CompiledOrigin,
+    methods: String,
+    allowed_headers: Option<String>,
+    exposed_headers: Option<String>,
+    credentials: bool,
+    max_age: Option<String>,
+    preflight_continue: bool,
+    options_success_status: u16,
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  impl CompiledCors {
+    fn new(cfg: CorsConfig) -> Self {
+      let origin = match cfg.origin {
+        OriginPolicy::Any => CompiledOrigin::Any,
+        OriginPolicy::Reflect => CompiledOrigin::Reflect,
+        OriginPolicy::Exact(e) => CompiledOrigin::Exact(e),
+        OriginPolicy::List(l) => CompiledOrigin::Set(l.into_iter().collect()),
+      };
+      let methods = cfg.methods.join(", ");
+      let allowed_headers = cfg.allowed_headers.map(|a| a.join(", "));
+      let exposed_headers = (!cfg.exposed_headers.is_empty()).then(|| cfg.exposed_headers.join(", "));
+      let max_age = cfg.max_age.map(|m| m.to_string());
+      Self { origin, methods, allowed_headers, exposed_headers, credentials: cfg.credentials, max_age, preflight_continue: cfg.preflight_continue, options_success_status: cfg.options_success_status }
+    }
+    fn match_origin(&self, origin: String) -> Option<String> {
+      match &self.origin {
+        CompiledOrigin::Any => Some("*".into()),
+        CompiledOrigin::Reflect => Some(origin),
+        CompiledOrigin::Exact(e) => (e == &origin).then_some(origin),
+        CompiledOrigin::Set(s) => s.contains(&origin).then_some(origin),
+      }
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn register(ctx: &cordis_core::Context, cfg: CorsConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
     if cfg.credentials && matches!(cfg.origin, OriginPolicy::Any) {
       return Err(crate::ServerError::internal("CORS credentials cannot be combined with wildcard origin '*'"));
     }
-    let cfg = std::sync::Arc::new(cfg);
+    let cfg = std::sync::Arc::new(CompiledCors::new(cfg));
     ctx
       .events()
       .on_cascade_async::<crate::ServerRequestEvent, _>(
         move |p, next| {
           let cfg = std::sync::Arc::clone(&cfg);
           Box::pin(async move {
-            let Some(o) = p.req.header("origin").and_then(|o| match &cfg.origin {
-              OriginPolicy::Any => Some("*".into()),
-              OriginPolicy::Reflect => Some(o),
-              OriginPolicy::Exact(e) => (e == &o).then_some(o),
-              OriginPolicy::List(l) => l.contains(&o).then_some(o),
-            }) else {
+            let Some(o) = p.req.header("origin").and_then(|o| cfg.match_origin(o)) else {
               return next().await;
             };
             p.res.set_header("access-control-allow-origin", o.as_str());
@@ -168,17 +205,18 @@ pub mod cors {
             if cfg.credentials {
               p.res.set_header("access-control-allow-credentials", "true");
             }
-            if !cfg.exposed_headers.is_empty() {
-              p.res.set_header("access-control-expose-headers", cfg.exposed_headers.join(", "));
+            if let Some(ref exposed) = cfg.exposed_headers {
+              p.res.set_header("access-control-expose-headers", exposed.as_str());
             }
             if p.req.method() == "OPTIONS" && p.req.header("access-control-request-method").is_some() {
-              p.res.set_header("access-control-allow-methods", cfg.methods.join(", "));
-              let ah = cfg.allowed_headers.as_ref().map(|a| a.join(", ")).or_else(|| p.req.header("access-control-request-headers"));
-              if let Some(h) = ah {
+              p.res.set_header("access-control-allow-methods", cfg.methods.as_str());
+              if let Some(ref ah) = cfg.allowed_headers {
+                p.res.set_header("access-control-allow-headers", ah.as_str());
+              } else if let Some(h) = p.req.header("access-control-request-headers") {
                 p.res.set_header("access-control-allow-headers", h);
               }
-              if let Some(ma) = cfg.max_age {
-                p.res.set_header("access-control-max-age", ma.to_string());
+              if let Some(ref ma) = cfg.max_age {
+                p.res.set_header("access-control-max-age", ma.as_str());
               }
               if !cfg.preflight_continue {
                 p.res.status(cfg.options_success_status).bytes(Vec::new());

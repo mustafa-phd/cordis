@@ -181,11 +181,16 @@ async fn dynamic_route_and_prefix_unregistration_preserves_order() {
 async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_preserves_literals() {
   use cordis_server::static_files::{self, StaticConfig};
 
-  // Verify decode_percent_lenient preserves +, &, = and malformed escapes
+  // Verify decode_percent_lenient preserves +, &, =, malformed escapes, UTF-8, and lossy replacement
+  assert_eq!(decode_percent_lenient("plain-ascii"), "plain-ascii");
   assert_eq!(decode_percent_lenient("hello%20world"), "hello world");
   assert_eq!(decode_percent_lenient("a+b%20c&d=e"), "a+b c&d=e");
+  assert_eq!(decode_percent_lenient("caf%C3%A9%20%f0%9f%9a%80"), "café 🚀");
+  assert_eq!(decode_percent_lenient("bad%"), "bad%");
   assert_eq!(decode_percent_lenient("bad%2"), "bad%2");
   assert_eq!(decode_percent_lenient("bad%ZZ"), "bad%ZZ");
+  assert_eq!(decode_percent_lenient("bad%2gok%21"), "bad%2gok!");
+  assert_eq!(decode_percent_lenient("raw%FFend"), "raw\u{FFFD}end");
 
   let tmp = common::TempDirGuard::new("cordis-percent-test");
   let dir = tmp.path();
@@ -227,9 +232,14 @@ async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_pre
     )
     .unwrap();
 
-  let ft = send(&server, TestRequest::get("/%ZZ")).await;
+  // With fallthrough: true, invalid UTF-8 percent-encoding (%FF) falls through to next route,
+  // while malformed percent syntax (%ZZ) is rejected at the transport layer with 400.
+  let ft = send(&server, TestRequest::get("/%FF")).await;
   assert_eq!(ft.status(), 200);
   assert_eq!(ft.text(), "fell-through");
+
+  let malformed = send(&server, TestRequest::get("/%ZZ")).await;
+  assert_eq!(malformed.status(), 400);
 
   ctx.fiber().dispose().await.unwrap();
 }

@@ -192,10 +192,16 @@ pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec
 pub struct PageInfo {
   pub path: String,
   pub title: String,
+  #[serde(skip)]
+  pub response: ResponseMeta,
 }
 impl PageInfo {
   pub fn new(p: impl Into<String>, t: impl Into<String>) -> Self {
-    Self { path: p.into(), title: t.into() }
+    Self { path: p.into(), title: t.into(), response: ResponseMeta::new() }
+  }
+  pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
+    self.response = response;
+    self
   }
 }
 pub trait AsyncRenderHeadHook: Send + Sync {
