@@ -1151,3 +1151,220 @@ fn conformance_child_bindings_level_parsing_and_invalid_env_fallback() {
     assert!(svc.logger("app").is_enabled(LoggerLevel::Info.as_u8()));
     assert!(!svc.logger("app").is_enabled(LoggerLevel::Debug.as_u8()));
 }
+
+#[cfg(unix)]
+fn unique_unix_test_dir(tag: &str) -> std::path::PathBuf {
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "cordis-logger-nofollow-{tag}-{}-{n}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test dir");
+    dir
+}
+
+#[cfg(unix)]
+fn sample_message(sn: u64, ts: u64, text: &str) -> Message {
+    Message {
+        sn,
+        ts,
+        name: Arc::from("svc"),
+        kind: LoggerType::Info,
+        level: LoggerLevel::Info.as_u8(),
+        args: vec![text.into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_new_rejects_symlink_without_modifying_target() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_unix_test_dir("new-symlink");
+    let target = dir.join("target.txt");
+    let link = dir.join("app.log");
+    std::fs::write(&target, "sentinel-content\n").expect("write sentinel target");
+    symlink(&target, &link).expect("create symlink");
+
+    let err = FileExporter::new(FileExporterConfig::new(&link))
+        .err()
+        .expect("FileExporter::new must reject symlink");
+    assert_ne!(
+        err.kind(),
+        std::io::ErrorKind::NotFound,
+        "unexpected error kind: {err}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read sentinel target"),
+        "sentinel-content\n",
+        "symlink target must not be modified"
+    );
+
+    // Dangling symlink must also be rejected without creating its target.
+    let missing_target = dir.join("missing.txt");
+    let dangling = dir.join("dangling.log");
+    symlink(&missing_target, &dangling).expect("create dangling symlink");
+    assert!(
+        FileExporter::new(FileExporterConfig::new(&dangling)).is_err(),
+        "FileExporter::new must reject dangling symlink"
+    );
+    assert!(
+        !missing_target.exists(),
+        "dangling symlink target must not be created"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_rotation_rejects_symlink_swapped_before_rotation() {
+    use std::os::unix::fs::symlink;
+
+    let dir = unique_unix_test_dir("rotate-symlink");
+    let log_path = dir.join("app.log");
+    let target = dir.join("target.txt");
+    std::fs::write(&target, "do-not-touch\n").expect("write sentinel target");
+
+    let cfg = FileExporterConfig::new(&log_path)
+        .with_rotation(RotationPolicy::Size(16))
+        .with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
+    let exporter = FileExporter::new(cfg).expect("create regular file exporter");
+
+    let ts = 20_000 * 86_400_000;
+    exporter
+        .export(&sample_message(1, ts, "initial-record-exceeding-limit"))
+        .expect("initial export");
+    exporter.flush();
+
+    // Swap the regular log file with a symlink before the next rotation-triggering export.
+    std::fs::remove_file(&log_path).expect("remove original log file");
+    symlink(&target, &log_path).expect("place symlink at log path");
+
+    let res = exporter.export(&sample_message(2, ts + 1, "post-swap-record"));
+    assert!(
+        res.is_err(),
+        "rotation must reject a symlink swapped into place"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).expect("read sentinel target"),
+        "do-not-touch\n",
+        "symlink target must remain unmodified after rejected rotation"
+    );
+
+    let rotated: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("app.log."))
+        .collect();
+    assert!(
+        rotated.is_empty(),
+        "symlink must not be renamed into a rotated archive, got {rotated:?}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_new_rejects_non_regular_files() {
+    let dir = unique_unix_test_dir("non-regular");
+
+    // 1. Directory path must be rejected.
+    let subdir = dir.join("dir.log");
+    std::fs::create_dir(&subdir).expect("create subdir");
+    assert!(
+        FileExporter::new(FileExporterConfig::new(&subdir)).is_err(),
+        "FileExporter::new must reject a directory"
+    );
+
+    // 2. Character device (/dev/null) must be rejected with InvalidInput via meta.is_file().
+    let dev_null = std::path::Path::new("/dev/null");
+    if dev_null.exists() {
+        let err = FileExporter::new(FileExporterConfig::new(dev_null))
+            .err()
+            .expect("FileExporter::new must reject /dev/null");
+        assert_eq!(
+            err.kind(),
+            std::io::ErrorKind::InvalidInput,
+            "expected InvalidInput for /dev/null, got {err}"
+        );
+    }
+
+    // 3. FIFO must be rejected immediately without blocking (O_NONBLOCK + is_file).
+    let fifo = dir.join("pipe.log");
+    let status = std::process::Command::new("mkfifo")
+        .arg(&fifo)
+        .status()
+        .expect("invoke mkfifo");
+    assert!(status.success(), "mkfifo must succeed");
+    assert!(
+        FileExporter::new(FileExporterConfig::new(&fifo)).is_err(),
+        "FileExporter::new must reject a FIFO without blocking"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[cfg(unix)]
+#[test]
+fn file_exporter_rotation_recovers_after_external_removal_and_propagates_rename_errors() {
+    let dir = unique_unix_test_dir("external-removal");
+    let log_path = dir.join("recover.log");
+    let cfg = FileExporterConfig::new(&log_path)
+        .with_rotation(RotationPolicy::Size(16))
+        .with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty));
+    let exporter = FileExporter::new(cfg).expect("create file exporter");
+
+    let day = 20_000u64;
+    let ts = day * 86_400_000;
+    exporter
+        .export(&sample_message(1, ts, "first-record-over-16-bytes"))
+        .expect("first export");
+    exporter.flush();
+
+    // Remove the active log file externally before rotation.
+    std::fs::remove_file(&log_path).expect("remove log file externally");
+
+    exporter
+        .export(&sample_message(2, ts + 1, "recovered-after-removal"))
+        .expect("rotation must recover when active log was externally removed");
+    exporter.flush();
+
+    let meta = std::fs::symlink_metadata(&log_path).expect("stat recreated log");
+    assert!(meta.is_file(), "recreated log path must be a regular file");
+    let content = std::fs::read_to_string(&log_path).expect("read recreated log");
+    assert!(
+        content.contains("recovered-after-removal"),
+        "recreated log must contain the post-rotation record, got {content:?}"
+    );
+
+    // Block the next rotation target (seq 2) with a non-empty directory so fs::rename fails.
+    let blocking_dir = dir.join(format!("recover.log.{day}.2"));
+    std::fs::create_dir(&blocking_dir).expect("create blocking dir");
+    std::fs::write(blocking_dir.join("keep"), "x").expect("populate blocking dir");
+
+    let rename_err = exporter.export(&sample_message(3, ts + 2, "blocked-rotation-record"));
+    assert!(
+        rename_err.is_err(),
+        "unexpected fs::rename error must be propagated"
+    );
+
+    // Removing the blocker allows rotation to succeed with seq 2 (not skipped to seq 3).
+    std::fs::remove_dir_all(&blocking_dir).expect("remove blocking dir");
+    exporter
+        .export(&sample_message(4, ts + 3, "unblocked-rotation-record"))
+        .expect("rotation must succeed once blocker is removed");
+    exporter.flush();
+    assert!(
+        blocking_dir.is_file(),
+        "rotation sequence counter must not advance on failed rename; expected seq 2 archive"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

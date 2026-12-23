@@ -9,7 +9,7 @@ use std::fs::{self, File, OpenOptions};
 #[cfg(not(target_arch = "wasm32"))]
 use std::io::{self, BufWriter, Write};
 #[cfg(not(target_arch = "wasm32"))]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -892,6 +892,73 @@ impl FileExporterConfig {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+fn open_log_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
+        const FLAGS: i32 = 0x10000 | 0x800;
+        #[cfg(all(
+            target_os = "linux",
+            not(any(
+                target_arch = "aarch64",
+                target_arch = "arm",
+                target_arch = "mips",
+                target_arch = "mips64",
+                target_arch = "powerpc",
+                target_arch = "powerpc64",
+                target_arch = "sparc",
+                target_arch = "sparc64"
+            ))
+        ))]
+        const FLAGS: i32 = 0x20000 | 0x800;
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        ))]
+        const FLAGS: i32 = 0x0100 | 0x0004;
+        #[cfg(not(any(
+            all(
+                target_os = "linux",
+                not(any(
+                    target_arch = "mips",
+                    target_arch = "mips64",
+                    target_arch = "powerpc",
+                    target_arch = "powerpc64",
+                    target_arch = "sparc",
+                    target_arch = "sparc64"
+                ))
+            ),
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "netbsd",
+            target_os = "openbsd",
+            target_os = "dragonfly"
+        )))]
+        const FLAGS: i32 = 0;
+        if FLAGS != 0 {
+            opts.custom_flags(FLAGS);
+        }
+    }
+    let file = opts.open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("log path {} is not a regular file", path.display()),
+        ));
+    }
+    Ok((file, meta))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 type Sink = (BufWriter<File>, u64, u64, u64);
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -905,14 +972,10 @@ impl FileExporter {
         if let Some(p) = config.path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(p)?;
         }
-        let f = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&config.path)?;
-        let len = f.metadata().map_or(0, |m| m.len());
+        let (f, meta) = open_log_file_nofollow(&config.path)?;
         Ok(Self {
             config,
-            state: Mutex::new((BufWriter::new(f), len, now_ms() / 86_400_000, 0)),
+            state: Mutex::new((BufWriter::new(f), meta.len(), now_ms() / 86_400_000, 0)),
         })
     }
     fn maybe_rotate(&self, s: &mut Sink, ts: u64, n: usize) -> io::Result<bool> {
@@ -929,12 +992,29 @@ impl FileExporter {
             return Ok(false);
         }
         s.0.flush()?;
-        s.3 += 1;
         let p = &self.config.path;
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let _ = fs::rename(p, p.with_file_name(format!("{name}.{day}.{}", s.3)));
-        let f = OpenOptions::new().create(true).append(true).open(p)?;
-        *s = (BufWriter::new(f), 0, day, s.3);
+        let next_seq = s.3 + 1;
+        match fs::symlink_metadata(p) {
+            Ok(meta) if !meta.is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("log path {} is not a regular file", p.display()),
+                ));
+            }
+            Ok(_) => {
+                let name = p.file_name().unwrap_or_default().to_string_lossy();
+                match fs::rename(p, p.with_file_name(format!("{name}.{day}.{next_seq}"))) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        s.3 = next_seq;
+        let (f, meta) = open_log_file_nofollow(p)?;
+        *s = (BufWriter::new(f), meta.len(), day, s.3);
         Ok(true)
     }
     fn prune_rotated(&self, max: usize) {
