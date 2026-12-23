@@ -462,7 +462,10 @@ pub mod static_files {
         },
         bytes::Bytes,
         cordis_core::Context,
-        cordis_fs::{EntryType, Fs, FsError, FsErrorCode, StatOptions, Stats, glob::GlobMatcher},
+        cordis_fs::{
+            EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, StatOptions, Stats,
+            glob::GlobMatcher,
+        },
         futures_util::StreamExt,
         std::sync::Arc,
         url::Url,
@@ -570,7 +573,7 @@ pub mod static_files {
     pub type StaticHandle = Arc<HttpRoute>;
     #[cfg(not(target_arch = "wasm32"))]
     struct State {
-        fs: cordis_core::Scoped<Fs>,
+        fs: Fs,
         root: Url,
         prefix: String,
         cfg: StaticConfig,
@@ -584,6 +587,9 @@ pub mod static_files {
         let fs = ctx
             .get_named::<Fs>("std:fs")
             .ok_or_else(|| ServerError::internal("std:fs not registered"))?;
+        let fs = fs
+            .with_intercept(fs.resolve_intercept())
+            .map_err(|e| ServerError::internal(e.to_string()))?;
         let raw = if cfg.root.contains("://") {
             Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
         } else {
@@ -864,8 +870,11 @@ pub mod static_files {
             },
             _ => None,
         };
-        let mut file = st
+        let confined_fs = st
             .fs
+            .with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))
+            .map_err(|e| ServerError::internal(e.to_string()))?;
+        let mut file = confined_fs
             .file(url)
             .map_err(|e| ServerError::internal(e.to_string()))?;
         if let Some((a, b)) = range {
