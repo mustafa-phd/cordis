@@ -1355,3 +1355,249 @@ async fn observe_runtime_reentrant_callbacks_do_not_deadlock_and_panics_are_isol
   assert!(after_panic_count.load(Ordering::SeqCst) >= 6);
   assert!(child_active.load(Ordering::SeqCst));
 }
+
+#[tokio::test]
+async fn root_dispose_from_descendant_apply_and_dispose_from_on_update_do_not_deadlock() {
+  // (a) Descendant async apply disposing root fiber with timeouts disabled.
+  let root = Context::new();
+  let errors = record_errors(&root);
+  let effect_disposed = Arc::new(AtomicUsize::new(0));
+  let effect_disposed_cb = Arc::clone(&effect_disposed);
+  let child = root
+    .use_component_with(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let disposed = Arc::clone(&effect_disposed_cb);
+        Box::pin(async move {
+          ctx.effect(
+            move || {
+              Ok(EffectOutput::sync(move || {
+                disposed.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+              }))
+            },
+            Some("root-dispose-child-effect"),
+          )?;
+          ctx.root().fiber().dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("ChildDisposesRoot"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: None },
+    )
+    .unwrap();
+  let snap = tokio::time::timeout(Duration::from_secs(3), child.settle()).await.expect("descendant disposing root must not deadlock");
+  assert_eq!(snap.state(), FiberState::Disposed);
+  assert_eq!(child.state(), FiberState::Disposed);
+  assert_eq!(effect_disposed.load(Ordering::SeqCst), 1);
+  assert!(errors.lock().unwrap().is_empty(), "unexpected errors: {:?}", errors.lock().unwrap());
+
+  // (b) on_update hook calling self dispose().await.
+  let root2 = Context::new();
+  let self_fiber = root2
+    .use_component_with(
+      Component::with_config::<u32, _>(|ctx, _| {
+        let f = ctx.fiber().clone();
+        ctx.fiber().on_update(move |_cfg, _next| {
+          let f = f.clone();
+          Box::pin(async move { f.dispose().await })
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("OnUpdateSelfDispose"),
+      Arc::new(1u32),
+      FiberOptions { apply_timeout: None, dispose_timeout: None },
+    )
+    .unwrap();
+  self_fiber.await_active().await.unwrap();
+  let upd_res = tokio::time::timeout(Duration::from_secs(3), self_fiber.update(Arc::new(2u32))).await.expect("on_update self-dispose must not deadlock");
+  let _ = upd_res;
+  let snap = tokio::time::timeout(Duration::from_secs(3), self_fiber.settle()).await.expect("self_fiber must settle to Disposed");
+  assert_eq!(snap.state(), FiberState::Disposed);
+  assert_eq!(self_fiber.state(), FiberState::Disposed);
+
+  // (c) Child on_update hook calling ancestor dispose().await.
+  let root3 = Context::new();
+  let child_slot: Arc<Mutex<Option<cordis_core::Fiber>>> = Arc::new(Mutex::new(None));
+  let child_slot_cb = Arc::clone(&child_slot);
+  let parent_fiber = root3
+    .use_component_with(
+      Component::new(move |ctx| {
+        let parent = ctx.fiber().clone();
+        let child = ctx.use_component_with(
+          Component::with_config::<u32, _>(move |child_ctx, _| {
+            let parent = parent.clone();
+            child_ctx.fiber().on_update(move |_cfg, _next| {
+              let parent = parent.clone();
+              Box::pin(async move { parent.dispose().await })
+            })?;
+            Ok(EffectOutput::None)
+          })
+          .with_name("OnUpdateChildDisposesParent"),
+          Arc::new(1u32),
+          FiberOptions { apply_timeout: None, dispose_timeout: None },
+        )?;
+        *child_slot_cb.lock().unwrap() = Some(child);
+        Ok(EffectOutput::None)
+      })
+      .with_name("OnUpdateParent"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: None },
+    )
+    .unwrap();
+  parent_fiber.await_active().await.unwrap();
+  let child_fiber = child_slot.lock().unwrap().take().unwrap();
+  child_fiber.await_active().await.unwrap();
+
+  let upd_res = tokio::time::timeout(Duration::from_secs(3), child_fiber.update(Arc::new(2u32))).await.expect("on_update ancestor-dispose must not deadlock");
+  let _ = upd_res;
+  let parent_snap = tokio::time::timeout(Duration::from_secs(3), parent_fiber.settle()).await.expect("parent_fiber must settle to Disposed");
+  assert_eq!(parent_snap.state(), FiberState::Disposed);
+  assert_eq!(child_fiber.state(), FiberState::Disposed);
+}
+
+#[test]
+fn non_tokio_root_dispose_during_apply_and_on_update_dispose_do_not_deadlock() {
+  // Case 1: Descendant async apply disposes root on a non-Tokio executor.
+  let root = Context::new();
+  let gate = ExternalGate::new();
+  let gate_bg = Arc::clone(&gate);
+  let t1 = std::thread::spawn(move || {
+    gate_bg.wait_until_polled();
+    gate_bg.trigger();
+  });
+  let child = root
+    .use_component_with(
+      Component::with_config_async::<(), _>(move |ctx, _| {
+        let gate = Arc::clone(&gate);
+        Box::pin(async move {
+          gate.wait().await;
+          ctx.root().fiber().dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("NonTokioChildDisposesRoot"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: None },
+    )
+    .unwrap();
+  let snap = block_on_non_tokio(child.settle(), Duration::from_secs(3));
+  t1.join().unwrap();
+  assert_eq!(snap.state(), FiberState::Disposed);
+
+  // Case 2: on_update self-dispose on a non-Tokio executor.
+  let root2 = Context::new();
+  let upd_gate = ExternalGate::new();
+  let upd_gate_bg = Arc::clone(&upd_gate);
+  let t2 = std::thread::spawn(move || {
+    upd_gate_bg.wait_until_polled();
+    upd_gate_bg.trigger();
+  });
+  let f = root2
+    .use_component_with(
+      Component::with_config::<u32, _>(move |ctx, _| {
+        let (f, gate) = (ctx.fiber().clone(), Arc::clone(&upd_gate));
+        ctx.fiber().on_update(move |_cfg, _next| {
+          let (f, gate) = (f.clone(), Arc::clone(&gate));
+          Box::pin(async move {
+            gate.wait().await;
+            f.dispose().await
+          })
+        })?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("NonTokioOnUpdateSelfDispose"),
+      Arc::new(1u32),
+      FiberOptions { apply_timeout: None, dispose_timeout: None },
+    )
+    .unwrap();
+  block_on_non_tokio(f.await_active(), Duration::from_secs(3)).unwrap();
+  let _ = block_on_non_tokio(f.update(Arc::new(2u32)), Duration::from_secs(3));
+  let snap = block_on_non_tokio(f.settle(), Duration::from_secs(3));
+  t2.join().unwrap();
+  assert_eq!(snap.state(), FiberState::Disposed);
+}
+
+#[test]
+fn non_tokio_service_and_provider_disposal_poll_deferred_dependents() {
+  // Case 1: Direct service disposal via provide_named Disposable with active async dependent.
+  let root = Context::new();
+  let svc_disp = root.provide_named("direct_deferred_svc", Arc::new(1u32)).unwrap();
+  let dep1_teardown = Arc::new(AtomicUsize::new(0));
+  let dep1_teardown_cb = Arc::clone(&dep1_teardown);
+  let gate1 = ExternalGate::new();
+  let gate1_cb = Arc::clone(&gate1);
+  let dep1 = root
+    .use_component(
+      Component::new(move |_ctx| {
+        let (teardown, gate) = (Arc::clone(&dep1_teardown_cb), Arc::clone(&gate1_cb));
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            gate.wait().await;
+            teardown.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })
+        }))
+      })
+      .with_name("NonTokioDirectDependent")
+      .with_inject(["direct_deferred_svc"]),
+    )
+    .unwrap();
+  block_on_non_tokio(dep1.await_active(), Duration::from_secs(3)).unwrap();
+
+  let gate1_bg = Arc::clone(&gate1);
+  let t1 = std::thread::spawn(move || {
+    gate1_bg.wait_until_polled();
+    gate1_bg.trigger();
+  });
+  block_on_non_tokio(svc_disp.dispose(), Duration::from_secs(3)).unwrap();
+  t1.join().unwrap();
+  assert_eq!(dep1_teardown.load(Ordering::SeqCst), 1);
+  assert_eq!(dep1.state(), FiberState::Pending);
+
+  // Case 2: Provider fiber disposal via cleanup_effects_and_deps with active async dependent.
+  let root2 = Context::new();
+  let provider = root2
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("fiber_deferred_svc", Arc::new(2u32))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("NonTokioDeferredProvider"),
+    )
+    .unwrap();
+  block_on_non_tokio(provider.await_active(), Duration::from_secs(3)).unwrap();
+
+  let dep2_teardown = Arc::new(AtomicUsize::new(0));
+  let dep2_teardown_cb = Arc::clone(&dep2_teardown);
+  let gate2 = ExternalGate::new();
+  let gate2_cb = Arc::clone(&gate2);
+  let dep2 = root2
+    .use_component(
+      Component::new(move |_ctx| {
+        let (teardown, gate) = (Arc::clone(&dep2_teardown_cb), Arc::clone(&gate2_cb));
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            gate.wait().await;
+            teardown.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          })
+        }))
+      })
+      .with_name("NonTokioFiberDependent")
+      .with_inject(["fiber_deferred_svc"]),
+    )
+    .unwrap();
+  block_on_non_tokio(dep2.await_active(), Duration::from_secs(3)).unwrap();
+
+  let gate2_bg = Arc::clone(&gate2);
+  let t2 = std::thread::spawn(move || {
+    gate2_bg.wait_until_polled();
+    gate2_bg.trigger();
+  });
+  block_on_non_tokio(provider.dispose(), Duration::from_secs(3)).unwrap();
+  t2.join().unwrap();
+  assert_eq!(provider.state(), FiberState::Disposed);
+  assert_eq!(dep2_teardown.load(Ordering::SeqCst), 1);
+  assert_eq!(dep2.state(), FiberState::Pending);
+}

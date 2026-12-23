@@ -1033,3 +1033,62 @@ async fn fired_once_listeners_detach_from_fiber_disposables_and_drop_payloads() 
     d.dispose_sync().unwrap();
   }
 }
+
+#[tokio::test]
+async fn disposed_contenders_drop_handles_and_prune_buckets_while_incumbent_stays_active() {
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+
+  let incumbent = root.use_component(named_provider("IncumbentSvc", "contended_svc", 1u32)).unwrap();
+  incumbent.await_active().await.unwrap();
+  assert_eq!(root.components().contender_bucket_count(), 0);
+
+  let mut weak_cfgs: Vec<Weak<PayloadConfig>> = Vec::new();
+  let mut weak_parent_probes: Vec<Weak<DropProbe>> = Vec::new();
+
+  for i in 0..16u32 {
+    let cfg = Arc::new(PayloadConfig { _bytes: vec![i as u8; 64 * 1024] });
+    weak_cfgs.push(Arc::downgrade(&cfg));
+    let probe = Arc::new(DropProbe);
+    weak_parent_probes.push(Arc::downgrade(&probe));
+    let scoped_parent = root.extend_with("parent_probe", Arc::clone(&probe));
+    drop(probe);
+
+    let comp = Component::with_config::<PayloadConfig, _>(move |ctx, _cfg| {
+      ctx.provide_named("contended_svc", Arc::new(i + 10))?;
+      Ok(EffectOutput::None)
+    })
+    .with_name(format!("ChurnContender-{i}"));
+
+    let contender = scoped_parent.use_component_with(comp, cfg as Arc<dyn Any + Send + Sync>, FiberOptions::default()).unwrap();
+    drop(scoped_parent);
+
+    assert!(contender.await_active().await.is_err());
+    assert_eq!(contender.state(), FiberState::Failed);
+    assert_eq!(root.components().contender_bucket_count(), 1);
+
+    contender.dispose().await.unwrap();
+    assert_eq!(contender.state(), FiberState::Disposed);
+    assert_eq!(root.components().contender_bucket_count(), 0, "disposed contender bucket must be pruned immediately while incumbent is active");
+    assert!(weak_cfgs.last().unwrap().upgrade().is_none(), "disposed contender config must drop immediately");
+
+    drop(contender);
+    assert!(weak_parent_probes.last().unwrap().upgrade().is_none(), "disposed contender FiberInner and parent context chain must drop once handle is dropped");
+  }
+
+  assert_eq!(incumbent.state(), FiberState::Active);
+  assert_eq!(weak_cfgs.iter().filter(|w| w.upgrade().is_some()).count(), 0);
+  assert_eq!(weak_parent_probes.iter().filter(|w| w.upgrade().is_some()).count(), 0);
+
+  // Verify a live contender still wakes and takes over when the incumbent disposes.
+  let backup = root.use_component(named_provider("LiveBackupSvc", "contended_svc", 99u32)).unwrap();
+  assert!(backup.await_active().await.is_err());
+  assert_eq!(backup.state(), FiberState::Failed);
+  assert_eq!(root.components().contender_bucket_count(), 1);
+
+  incumbent.dispose().await.unwrap();
+  backup.await_active().await.unwrap();
+  assert_eq!(backup.state(), FiberState::Active);
+  assert_eq!(*root.service_named::<u32>("contended_svc").unwrap(), 99);
+  assert_eq!(root.components().contender_bucket_count(), 0);
+}
