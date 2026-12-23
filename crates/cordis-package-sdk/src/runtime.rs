@@ -1,6 +1,7 @@
 use alloc::boxed::Box;
 use alloc::format;
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use hashbrown::{Equivalent, HashMap};
 use serde::{Serialize, de::DeserializeOwned};
@@ -11,10 +12,14 @@ use crate::rpc;
 use crate::services::SERVICE_SERVER;
 use crate::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
 
+/// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
+pub type HttpNext<'a> = &'a mut dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String>;
+
 type EventHandler = Box<dyn FnMut(&[u8]) -> Result<(), String> + Send>;
 type RpcHandler = Box<dyn FnMut(&str, &[u8]) -> Result<Vec<u8>, String> + Send>;
 type CallbackHandler = Box<dyn FnMut(&[u8]) -> Result<Vec<u8>, String> + Send>;
 type HttpHandler = Box<dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send>;
+type HttpMiddleware = Arc<dyn Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync>;
 type DisposeCallback = Box<dyn FnOnce() + Send>;
 
 #[derive(Hash)]
@@ -30,12 +35,14 @@ struct RuntimeState {
   event_handlers: HashMap<String, Vec<EventHandler>>,
   callback_handlers: HashMap<(String, String), Option<CallbackHandler>>,
   service_handlers: HashMap<String, RpcHandler>,
+  http_route_handlers: HashMap<String, Option<CallbackHandler>>,
+  next_http_route_key: u64,
   disposers: Vec<DisposeCallback>,
 }
 
 impl RuntimeState {
   fn new() -> Self {
-    Self { event_handlers: HashMap::new(), callback_handlers: HashMap::new(), service_handlers: HashMap::new(), disposers: Vec::new() }
+    Self { event_handlers: HashMap::new(), callback_handlers: HashMap::new(), service_handlers: HashMap::new(), http_route_handlers: HashMap::new(), next_http_route_key: 0, disposers: Vec::new() }
   }
 }
 
@@ -203,6 +210,19 @@ pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<
     });
     return res;
   }
+  if service == SERVICE_SERVER
+    && let Some(mut cb) = state_cell::with_state(|state| state.http_route_handlers.get_mut(method).and_then(Option::take))
+  {
+    let res = cb(payload);
+    state_cell::with_state(|state| {
+      if let Some(slot) = state.http_route_handlers.get_mut(method)
+        && slot.is_none()
+      {
+        *slot = Some(cb);
+      }
+    });
+    return res;
+  }
   let (key, mut handler) =
     state_cell::with_state(|state| state.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
   let res = handler(method, payload);
@@ -220,6 +240,8 @@ pub fn run_disposers() {
     state.event_handlers.clear();
     state.callback_handlers.clear();
     state.service_handlers.clear();
+    state.http_route_handlers.clear();
+    state.next_http_route_key = 0;
     core::mem::take(&mut state.disposers)
   });
   for cb in disposers.into_iter().rev() {
@@ -274,12 +296,6 @@ impl ServiceRouter {
   pub fn register(mut self, service: &str) -> Result<(), GuestError> {
     provide(service, move |method, payload| self.dispatch(method, payload))
   }
-
-  pub(crate) fn register_local(mut self, service: &str) {
-    state_cell::with_state(|state| {
-      state.service_handlers.insert(service.to_string(), Box::new(move |method, payload| self.dispatch(method, payload)));
-    });
-  }
 }
 
 struct HttpRouteEntry {
@@ -288,11 +304,35 @@ struct HttpRouteEntry {
   handler: HttpHandler,
 }
 
+fn join_paths(prefix: &str, path: &str) -> String {
+  let mut out = String::new();
+  for seg in prefix.split('/').chain(path.split('/')).filter(|s| !s.is_empty()) {
+    out.push('/');
+    out.push_str(seg);
+  }
+  if out.is_empty() {
+    out.push('/');
+  }
+  out
+}
+
+fn apply_middlewares(mut routes: Vec<HttpRouteEntry>, middlewares: Vec<HttpMiddleware>) -> Vec<HttpRouteEntry> {
+  for mw in middlewares.into_iter().rev() {
+    for entry in &mut routes {
+      let mut inner = core::mem::replace(&mut entry.handler, Box::new(|_| unreachable!()));
+      let layer = Arc::clone(&mw);
+      entry.handler = Box::new(move |req| layer(req, &mut *inner));
+    }
+  }
+  routes
+}
+
 /// Declarative HTTP route builder that registers routes with the host server and dispatches
-/// incoming [`HttpRequestEnvelope`] calls in O(1) via a [`ServiceRouter`] on [`SERVICE_SERVER`].
+/// incoming [`HttpRequestEnvelope`] calls in O(1) on [`SERVICE_SERVER`].
 #[derive(Default)]
 pub struct HttpRouter {
   routes: Vec<HttpRouteEntry>,
+  middlewares: Vec<HttpMiddleware>,
 }
 
 impl HttpRouter {
@@ -350,30 +390,83 @@ impl HttpRouter {
     self.route("DELETE", path, handler)
   }
 
-  /// Registers all routes with the host via [`rpc::server::register_route`] and binds one
-  /// [`SERVICE_SERVER`] [`ServiceRouter`] for O(1) envelope dispatch.
+  /// Attaches a middleware layer to this router.
+  ///
+  /// Middleware layers execute in outer-to-inner registration order: the first layer attached with
+  /// `wrap` runs first on the request and last on the response. Parent router middleware always
+  /// wraps nested sub-router middleware, which in turn wraps leaf route handlers.
+  pub fn wrap<M>(mut self, middleware: M) -> Self
+  where
+    M: Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync + 'static,
+  {
+    self.middlewares.push(Arc::new(middleware));
+    self
+  }
+
+  /// Mounts `sub_router` under `prefix`, normalizing leading and trailing slashes.
+  ///
+  /// Any middleware attached to `sub_router` is preserved and executes inside this router's
+  /// middleware layers.
+  pub fn nest(mut self, prefix: impl AsRef<str>, sub_router: HttpRouter) -> Self {
+    let prefix = prefix.as_ref();
+    for mut entry in sub_router.into_wrapped_routes() {
+      entry.path = join_paths(prefix, &entry.path);
+      self.routes.push(entry);
+    }
+    self
+  }
+
+  /// Merges all routes from `other` into this router while preserving per-router middleware
+  /// isolation.
+  ///
+  /// Existing middleware on `self` only wraps `self`'s routes, and middleware on `other` only
+  /// wraps `other`'s routes. Calling [`HttpRouter::wrap`] after `merge` wraps all merged routes.
+  pub fn merge(mut self, other: HttpRouter) -> Self {
+    self.routes = apply_middlewares(self.routes, core::mem::take(&mut self.middlewares));
+    self.routes.extend(other.into_wrapped_routes());
+    self
+  }
+
+  fn into_wrapped_routes(self) -> Vec<HttpRouteEntry> {
+    apply_middlewares(self.routes, self.middlewares)
+  }
+
+  /// Registers all routes with the host via [`rpc::server::register_route`] and additively binds
+  /// their handlers on [`SERVICE_SERVER`] for O(1) envelope dispatch.
   ///
   /// If registration fails partway through, any routes already registered in this call are
-  /// unregistered before returning the error.
+  /// unregistered before returning the error without disturbing previously registered routers.
   pub fn register(self) -> Result<Vec<u64>, String> {
     self.register_with(|method, path, key| rpc::server::register_route(method, path, key), rpc::server::unregister_route)
   }
 
-  /// Registers all routes using custom host registration and rollback hooks, then binds one
-  /// [`SERVICE_SERVER`] [`ServiceRouter`] for O(1) envelope dispatch.
+  /// Registers all routes using custom host registration and rollback hooks, then additively binds
+  /// their handlers on [`SERVICE_SERVER`] for O(1) envelope dispatch.
   pub fn register_with<R, U>(self, mut register_route: R, mut unregister_route: U) -> Result<Vec<u64>, String>
   where
     R: FnMut(&str, &str, &str) -> Result<u64, String>,
     U: FnMut(u64) -> Result<bool, String>,
   {
-    let mut registered_ids = Vec::with_capacity(self.routes.len());
-    let mut router = ServiceRouter::new();
-    for (idx, entry) in self.routes.into_iter().enumerate() {
-      let key = format!("http:{idx}:{}:{}", entry.method, entry.path);
+    let routes = self.into_wrapped_routes();
+    let mut registered_ids = Vec::with_capacity(routes.len());
+    let mut pending_handlers: Vec<(String, CallbackHandler)> = Vec::with_capacity(routes.len());
+    let base_key = state_cell::with_state(|state| {
+      let start = state.next_http_route_key;
+      state.next_http_route_key = start.saturating_add(routes.len() as u64);
+      start
+    });
+    for (offset, mut entry) in routes.into_iter().enumerate() {
+      let key_id = base_key.saturating_add(offset as u64);
+      let key = format!("http:{key_id}:{}:{}", entry.method, entry.path);
       match register_route(&entry.method, &entry.path, &key) {
         Ok(route_id) => {
           registered_ids.push(route_id);
-          router = router.method::<HttpRequestEnvelope, HttpResponseEnvelope, _>(key, entry.handler);
+          let cb: CallbackHandler = Box::new(move |payload| {
+            let req: HttpRequestEnvelope = decode(payload).map_err(|e| e.to_string())?;
+            let res = (entry.handler)(req)?;
+            encode(&res).map_err(|e| e.to_string())
+          });
+          pending_handlers.push((key, cb));
         }
         Err(err) => {
           for route_id in registered_ids.into_iter().rev() {
@@ -383,7 +476,11 @@ impl HttpRouter {
         }
       }
     }
-    router.register_local(SERVICE_SERVER);
+    state_cell::with_state(|state| {
+      for (key, cb) in pending_handlers {
+        state.http_route_handlers.insert(key, Some(cb));
+      }
+    });
     Ok(registered_ids)
   }
 }

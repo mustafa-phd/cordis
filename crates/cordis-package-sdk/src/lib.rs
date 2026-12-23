@@ -34,7 +34,7 @@ pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub use rpc::kv::KvStore;
 #[cfg(all(feature = "runtime", feature = "std"))]
-pub use runtime::{HttpRouter, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, unregister_callback};
+pub use runtime::{HttpNext, HttpRouter, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback, register_callback_raw, unregister_callback};
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
@@ -78,7 +78,7 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 #[cfg(all(feature = "runtime", feature = "std"))]
 pub mod prelude {
   pub use crate::{
-    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpRequestEnvelope, HttpRequestStream,
+    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope, HttpRequestStream,
     HttpResponseEnvelope, HttpResponseStream, HttpRouter, KvStore, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR,
     SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WireConfigValue, call, call_raw, decode, decode_bounded, emit, emit_raw, encode, encode_bounded, env,
     export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer, unregister_callback, variables, vec,
