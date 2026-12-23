@@ -337,11 +337,6 @@ struct TrustStoreWire {
   revoked: Vec<Blake3Hash>,
 }
 
-#[derive(Serialize, Deserialize)]
-struct LegacyTrustBundle {
-  keys: Vec<MlDsa65PublicKey>,
-}
-
 /// O(1) ML-DSA-65 trust store with permanent revocation tracking and canonical sorted serde.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TrustStore {
@@ -425,10 +420,6 @@ impl TrustStore {
     self.keys.keys()
   }
 
-  pub fn revoked_ids(&self) -> impl Iterator<Item = &Blake3Hash> {
-    self.revoked.iter()
-  }
-
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
     let mut active: Vec<Blake3Hash> = self.keys.keys().copied().collect();
     let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
@@ -450,7 +441,7 @@ impl TrustStore {
     encode_postcard(self).map_err(ser_err)
   }
 
-  /// Decodes a full `TrustStore` bundle (with revocations), a legacy key-only bundle,
+  /// Decodes a full `TrustStore` bundle (with revocations),
   /// a single postcard-encoded `MlDsa65PublicKey`, or raw `ML_DSA_65_PUBLIC_KEY_LEN` bytes.
   pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
     if let Ok(store) = decode_postcard::<Self>(bytes) {
@@ -459,13 +450,6 @@ impl TrustStore {
     if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
       let mut s = Self::new();
       let _ = s.insert(pk);
-      return Ok(s);
-    }
-    if let Ok(legacy) = decode_postcard::<LegacyTrustBundle>(bytes) {
-      let mut s = Self::new();
-      for pk in legacy.keys {
-        let _ = s.insert(pk);
-      }
       return Ok(s);
     }
     if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
