@@ -1213,8 +1213,8 @@ impl<'a> Scanner<'a> {
             self.i += clen;
           } else if text_ctx == EscapeContext::Text && (rest.starts_with("<!") || rest.starts_with("<?")) {
             self.scan_markup_or_comment(&mut lit)?;
-          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit)? {
-            // Raw-text element appended verbatim to `lit`.
+          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit, named_slots.as_deref_mut())? {
+            // Raw-text element routed to `named_slots` or appended verbatim to `lit`.
           } else if text_ctx == EscapeContext::Text
             && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
           {
@@ -1314,7 +1314,7 @@ impl<'a> Scanner<'a> {
       Ok(())
     }
   }
-  fn try_scan_raw_text_element(&mut self, lit: &mut String) -> Result<bool, TemplateError> {
+  fn try_scan_raw_text_element(&mut self, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<bool, TemplateError> {
     let rest = self.rest();
     let Some(after_lt) = rest.strip_prefix('<') else {
       return Ok(false);
@@ -1328,20 +1328,28 @@ impl<'a> Scanner<'a> {
       return Ok(false);
     }
     let open = self.i;
-    let (_, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    let (header, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
     if self_closing {
       return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
     }
-    if tag.eq_ignore_ascii_case("plaintext") {
-      lit.push_str(&self.src[open..self.end]);
-      self.i = self.end;
+    let after_open = self.end - after.len();
+    let full_end = if tag.eq_ignore_ascii_case("plaintext") {
+      self.end
     } else {
-      let after_open = self.end - after.len();
       let (_, close_end) = find_raw_tag_close(&self.src[after_open..self.end], tag).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>` raw-text element"), self.sp(open)))?;
-      let full_end = after_open + close_end;
+      after_open + close_end
+    };
+    if let Some(slots) = named_slots
+      && let Some(sname) = peek_static_slot_attr(rest)
+    {
+      let mut elem = String::with_capacity(full_end - open);
+      write_raw_open_tag_without_slot(&mut elem, tag, &header[nlen..]);
+      elem.push_str(&self.src[after_open..full_end]);
+      Self::push_text(slots.entry(sname).or_default(), &elem);
+    } else {
       lit.push_str(&self.src[open..full_end]);
-      self.i = full_end;
     }
+    self.i = full_end;
     Ok(true)
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
@@ -1752,6 +1760,73 @@ fn is_raw_text_tag(tag: &str) -> bool {
     || tag.eq_ignore_ascii_case("noembed")
     || tag.eq_ignore_ascii_case("noframes")
     || tag.eq_ignore_ascii_case("plaintext")
+}
+
+fn write_raw_open_tag_without_slot(out: &mut String, tag: &str, attrs: &str) {
+  out.push('<');
+  out.push_str(tag);
+  let bytes = attrs.as_bytes();
+  let mut p = 0usize;
+  let mut stripped_prev = false;
+  while p < bytes.len() {
+    let ws_start = p;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+      p += 1;
+    }
+    if p >= bytes.len() {
+      out.push_str(&attrs[ws_start..p]);
+      break;
+    }
+    let name_start = p;
+    while p < bytes.len() && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'/' | b'"' | b'\'') {
+      p += 1;
+    }
+    if p == name_start {
+      out.push_str(&attrs[ws_start..=p]);
+      p += 1;
+      stripped_prev = false;
+      continue;
+    }
+    let attr_name = &attrs[name_start..p];
+    let after_name = p;
+    while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+      p += 1;
+    }
+    if p < bytes.len() && bytes[p] == b'=' {
+      p += 1;
+      while p < bytes.len() && bytes[p].is_ascii_whitespace() {
+        p += 1;
+      }
+      if p < bytes.len() {
+        let qb = bytes[p];
+        if matches!(qb, b'"' | b'\'') {
+          p += 1;
+          while p < bytes.len() && bytes[p] != qb {
+            p += 1;
+          }
+          if p < bytes.len() {
+            p += 1;
+          }
+        } else {
+          while p < bytes.len() && !bytes[p].is_ascii_whitespace() {
+            p += 1;
+          }
+        }
+      }
+    } else {
+      p = after_name;
+    }
+    if attr_name.eq_ignore_ascii_case("slot") {
+      stripped_prev = true;
+    } else {
+      if stripped_prev && ws_start == name_start {
+        out.push(' ');
+      }
+      out.push_str(&attrs[ws_start..p]);
+      stripped_prev = false;
+    }
+  }
+  out.push('>');
 }
 
 fn is_lowercase_html_start(rest: &str) -> bool {
