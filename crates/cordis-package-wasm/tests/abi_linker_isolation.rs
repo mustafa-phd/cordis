@@ -4,8 +4,8 @@ use cordis_package_wasm::{WasmPluginAbiVersion, WasmPluginLoader, WasmTrustPolic
 /// `cordis:plugin/events@0.2.0` or mismatched `cordis:plugin/events@0.1.0`) and exports
 /// `cordis:plugin/lifecycle@0.2.0`.
 fn v2_component_wat(events_import: &str) -> String {
-    format!(
-        r#"
+  format!(
+    r#"
 (component
   (import "{events_import}" (instance $events
     (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
@@ -169,15 +169,15 @@ fn v2_component_wat(events_import: &str) -> String {
   (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
-    )
+  )
 }
 
 /// Minimal `cordis:plugin@0.1.0` component WAT that imports `events_import` (either
 /// `cordis:plugin/events@0.1.0` or mismatched `cordis:plugin/events@0.2.0`) and exports
 /// `cordis:plugin/lifecycle@0.1.0`.
 fn v1_component_wat(events_import: &str) -> String {
-    format!(
-        r#"
+  format!(
+    r#"
 (component
   (import "{events_import}" (instance $events
     (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
@@ -246,68 +246,34 @@ fn v1_component_wat(events_import: &str) -> String {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    )
+  )
 }
 
 #[tokio::test]
 async fn loader_rejects_v2_component_importing_v1_events_and_accepts_matching_abis() {
-    let loader = WasmPluginLoader::with_defaults()
-        .expect("loader")
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-    // 1. Legacy 0.1.0 component MUST be rejected now that v0.1.0 is retired.
-    let legacy_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.1.0"))
-        .expect("legacy v1 component WAT");
-    let err_legacy = loader
-        .compile_bytes("legacy-v1", &legacy_v1)
-        .err()
-        .expect("legacy 0.1.0 component must be rejected");
-    assert!(
-        err_legacy
-            .to_string()
-            .contains("cordis:plugin/lifecycle@0.2.0"),
-        "expected v0.2.0 lifecycle requirement error, got: {err_legacy}"
-    );
+  // 1. Legacy 0.1.0 component MUST be rejected now that v0.1.0 is retired.
+  let legacy_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.1.0")).expect("legacy v1 component WAT");
+  let err_legacy = loader.compile_bytes("legacy-v1", &legacy_v1).err().expect("legacy 0.1.0 component must be rejected");
+  assert!(err_legacy.to_string().contains("cordis:plugin/lifecycle@0.2.0"), "expected v0.2.0 lifecycle requirement error, got: {err_legacy}");
 
-    // 2. Valid 0.2.0 component (imports 0.2.0 events) compiles cleanly.
-    let valid_v2 = wat::parse_str(v2_component_wat("cordis:plugin/events@0.2.0"))
-        .expect("valid v2 component WAT");
-    let compiled_v2 = loader
-        .compile_bytes("valid-v2", &valid_v2)
-        .expect("valid 0.2.0 component must compile");
-    assert_eq!(compiled_v2.abi_version(), WasmPluginAbiVersion::V0_2_0);
+  // 2. Valid 0.2.0 component (imports 0.2.0 events) compiles cleanly.
+  let valid_v2 = wat::parse_str(v2_component_wat("cordis:plugin/events@0.2.0")).expect("valid v2 component WAT");
+  let compiled_v2 = loader.compile_bytes("valid-v2", &valid_v2).expect("valid 0.2.0 component must compile");
+  assert_eq!(compiled_v2.abi_version(), WasmPluginAbiVersion::V0_2_0);
 
-    // 3. Mismatched 0.2.0 component importing 0.1.0 events MUST be rejected (sync & async).
-    let mismatched_v2 = wat::parse_str(v2_component_wat("cordis:plugin/events@0.1.0"))
-        .expect("mismatched v2 component WAT");
-    let err_sync = loader
-        .compile_bytes("mismatched-v2", &mismatched_v2)
-        .err()
-        .expect("0.2.0 component importing 0.1.0 events must fail pre-instantiation");
-    let msg_sync = err_sync.to_string();
-    assert!(
-        msg_sync.contains("ABI mismatch") && msg_sync.contains("cordis:plugin/events@0.1.0"),
-        "expected clear ABI mismatch error mentioning cordis:plugin/events@0.1.0, got: {msg_sync}"
-    );
+  // 3. Mismatched 0.2.0 component importing 0.1.0 events MUST be rejected (sync & async).
+  let mismatched_v2 = wat::parse_str(v2_component_wat("cordis:plugin/events@0.1.0")).expect("mismatched v2 component WAT");
+  let err_sync = loader.compile_bytes("mismatched-v2", &mismatched_v2).err().expect("0.2.0 component importing 0.1.0 events must fail pre-instantiation");
+  let msg_sync = err_sync.to_string();
+  assert!(msg_sync.contains("ABI mismatch") && msg_sync.contains("cordis:plugin/events@0.1.0"), "expected clear ABI mismatch error mentioning cordis:plugin/events@0.1.0, got: {msg_sync}");
 
-    let err_async = loader
-        .compile_bytes_async("mismatched-v2-async", mismatched_v2)
-        .await
-        .err()
-        .expect("async compile must also reject 0.2.0 component importing 0.1.0 events");
-    let msg_async = err_async.to_string();
-    assert!(
-        msg_async.contains("ABI mismatch") && msg_async.contains("cordis:plugin/events@0.1.0"),
-        "expected clear async ABI mismatch error, got: {msg_async}"
-    );
+  let err_async = loader.compile_bytes_async("mismatched-v2-async", mismatched_v2).await.err().expect("async compile must also reject 0.2.0 component importing 0.1.0 events");
+  let msg_async = err_async.to_string();
+  assert!(msg_async.contains("ABI mismatch") && msg_async.contains("cordis:plugin/events@0.1.0"), "expected clear async ABI mismatch error, got: {msg_async}");
 
-    // 4. Legacy 0.1.0 component importing 0.2.0 events MUST also be rejected.
-    let mismatched_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.2.0"))
-        .expect("mismatched v1 component WAT");
-    assert!(
-        loader
-            .compile_bytes("mismatched-v1", &mismatched_v1)
-            .is_err(),
-        "0.1.0 component importing 0.2.0 events must fail pre-instantiation"
-    );
+  // 4. Legacy 0.1.0 component importing 0.2.0 events MUST also be rejected.
+  let mismatched_v1 = wat::parse_str(v1_component_wat("cordis:plugin/events@0.2.0")).expect("mismatched v1 component WAT");
+  assert!(loader.compile_bytes("mismatched-v1", &mismatched_v1).is_err(), "0.1.0 component importing 0.2.0 events must fail pre-instantiation");
 }

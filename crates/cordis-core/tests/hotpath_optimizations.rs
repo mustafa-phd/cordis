@@ -2,389 +2,342 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_core::{
-    Component, Context, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Service,
-    SyncMode,
-};
+use cordis_core::{Component, Context, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Service, SyncMode};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug)]
 struct TargetService {
-    label: String,
+  label: String,
 }
 
 impl Service for TargetService {
-    const NAME: &'static str = "target-service";
-    type Metadata = ();
+  const NAME: &'static str = "target-service";
+  type Metadata = ();
 }
 
 #[derive(Debug)]
 struct SiblingService(u32);
 
 impl Service for SiblingService {
-    const NAME: &'static str = "sibling-service";
-    type Metadata = ();
+  const NAME: &'static str = "sibling-service";
+  type Metadata = ();
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct RichBailEvent;
 
 impl EventKey for RichBailEvent {
-    const NAME: &'static str = "hotpath/rich-bail";
-    type Payload = u32;
-    type Output = Option<String>;
-    type Mode = SyncMode;
+  const NAME: &'static str = "hotpath/rich-bail";
+  type Payload = u32;
+  type Output = Option<String>;
+  type Mode = SyncMode;
 }
 
 #[tokio::test]
 async fn per_service_epochs_and_value_epoch_refresh_on_set_service() {
-    let root = Context::new();
-    let provider = Component::new(|ctx| {
-        ctx.provide(Arc::new(TargetService {
-            label: "v1".to_owned(),
-        }))?;
-        Ok(EffectOutput::None)
-    })
-    .with_name("TargetProvider");
-    let provider_fiber = root.use_component(provider).unwrap();
-    provider_fiber.await_active().await.unwrap();
+  let root = Context::new();
+  let provider = Component::new(|ctx| {
+    ctx.provide(Arc::new(TargetService { label: "v1".to_owned() }))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("TargetProvider");
+  let provider_fiber = root.use_component(provider).unwrap();
+  provider_fiber.await_active().await.unwrap();
 
-    // Build a deep chain of child contexts.
-    let mut leaf = root.clone();
-    for depth in 0..32 {
-        let mut comp =
-            Component::new(|_| Ok(EffectOutput::None)).with_name(format!("Depth{depth}"));
-        if depth == 31 {
-            comp = comp.with_inject([TargetService::NAME]);
-        }
-        let fiber = leaf.use_component(comp).unwrap();
-        fiber.await_active().await.unwrap();
-        leaf = fiber.ctx();
+  // Build a deep chain of child contexts.
+  let mut leaf = root.clone();
+  for depth in 0..32 {
+    let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("Depth{depth}"));
+    if depth == 31 {
+      comp = comp.with_inject([TargetService::NAME]);
     }
+    let fiber = leaf.use_component(comp).unwrap();
+    fiber.await_active().await.unwrap();
+    leaf = fiber.ctx();
+  }
 
-    // Warm the leaf fiber's typed cache for TargetService.
-    let first = leaf.service::<TargetService>().unwrap();
-    assert_eq!(first.label, "v1");
+  // Warm the leaf fiber's typed cache for TargetService.
+  let first = leaf.service::<TargetService>().unwrap();
+  assert_eq!(first.label, "v1");
 
-    // Register unrelated sibling services at root; TargetService lookup must remain valid.
-    for i in 0..16u32 {
-        let name = format!("unrelated-{i}");
-        let comp = Component::new(move |ctx| {
-            ctx.provide_named(name.clone(), Arc::new(i))?;
-            Ok(EffectOutput::None)
-        });
-        let f = root.use_component(comp).unwrap();
-        f.await_active().await.unwrap();
-    }
-    let after_siblings = leaf.service::<TargetService>().unwrap();
-    assert_eq!(after_siblings.label, "v1");
-    assert!(std::ptr::eq(&*first, &*after_siblings));
+  // Register unrelated sibling services at root; TargetService lookup must remain valid.
+  for i in 0..16u32 {
+    let name = format!("unrelated-{i}");
+    let comp = Component::new(move |ctx| {
+      ctx.provide_named(name.clone(), Arc::new(i))?;
+      Ok(EffectOutput::None)
+    });
+    let f = root.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+  }
+  let after_siblings = leaf.service::<TargetService>().unwrap();
+  assert_eq!(after_siblings.label, "v1");
+  assert!(std::ptr::eq(&*first, &*after_siblings));
 
-    // Mutate TargetService via set_service on the provider context; leaf cache must refresh immediately.
-    provider_fiber
-        .ctx()
-        .set_service(Arc::new(TargetService {
-            label: "v2".to_owned(),
-        }))
-        .unwrap();
-    let updated = leaf.service::<TargetService>().unwrap();
-    assert_eq!(updated.label, "v2");
-    assert!(!std::ptr::eq(&*first, &*updated));
+  // Mutate TargetService via set_service on the provider context; leaf cache must refresh immediately.
+  provider_fiber.ctx().set_service(Arc::new(TargetService { label: "v2".to_owned() })).unwrap();
+  let updated = leaf.service::<TargetService>().unwrap();
+  assert_eq!(updated.label, "v2");
+  assert!(!std::ptr::eq(&*first, &*updated));
 }
 
 #[tokio::test]
 async fn direct_service_lookup_respects_isolation_boundaries() {
-    let root = Context::new();
-    let p = Component::new(|ctx| {
-        ctx.provide(Arc::new(SiblingService(42)))?;
-        Ok(EffectOutput::None)
-    });
-    root.use_component(p).unwrap().await_active().await.unwrap();
+  let root = Context::new();
+  let p = Component::new(|ctx| {
+    ctx.provide(Arc::new(SiblingService(42)))?;
+    Ok(EffectOutput::None)
+  });
+  root.use_component(p).unwrap().await_active().await.unwrap();
 
-    let isolated = root.isolate::<SiblingService>(None);
-    assert_eq!(root.service::<SiblingService>().unwrap().0, 42);
-    assert!(isolated.service::<SiblingService>().is_err());
-    assert!(isolated.services().get::<SiblingService>().is_none());
+  let isolated = root.isolate::<SiblingService>(None);
+  assert_eq!(root.service::<SiblingService>().unwrap().0, 42);
+  assert!(isolated.service::<SiblingService>().is_err());
+  assert!(isolated.services().get::<SiblingService>().is_none());
 }
 
 #[tokio::test]
 async fn typed_bail_returns_non_zst_output_with_order_and_once() {
-    let root = Context::new();
-    let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
+  let root = Context::new();
+  let order = Arc::new(std::sync::Mutex::new(Vec::<&'static str>::new()));
 
-    let o1 = Arc::clone(&order);
-    root.on::<RichBailEvent, _>(
-        move |v| {
-            o1.lock().unwrap().push("append-none");
-            Ok((*v == 99).then(|| "matched-99".to_owned()))
-        },
-        EventOptions::default(),
+  let o1 = Arc::clone(&order);
+  root
+    .on::<RichBailEvent, _>(
+      move |v| {
+        o1.lock().unwrap().push("append-none");
+        Ok((*v == 99).then(|| "matched-99".to_owned()))
+      },
+      EventOptions::default(),
     )
     .unwrap();
 
-    let o2 = Arc::clone(&order);
-    root.on::<RichBailEvent, _>(
-        move |v| {
-            o2.lock().unwrap().push("prepend-hit");
-            Ok((*v == 7).then(|| format!("hit-{v}")))
-        },
-        EventOptions {
-            prepend: true,
-            ..Default::default()
-        },
+  let o2 = Arc::clone(&order);
+  root
+    .on::<RichBailEvent, _>(
+      move |v| {
+        o2.lock().unwrap().push("prepend-hit");
+        Ok((*v == 7).then(|| format!("hit-{v}")))
+      },
+      EventOptions { prepend: true, ..Default::default() },
     )
     .unwrap();
 
-    let o3 = Arc::clone(&order);
-    root.events()
-        .once::<RichBailEvent, _>(
-            move |v| {
-                o3.lock().unwrap().push("once-fallback");
-                Ok(Some(format!("once-{v}")))
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  let o3 = Arc::clone(&order);
+  root
+    .events()
+    .once::<RichBailEvent, _>(
+      move |v| {
+        o3.lock().unwrap().push("once-fallback");
+        Ok(Some(format!("once-{v}")))
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    // Prepend hits on 7 and short-circuits before append-none / once-fallback.
-    let res = root.events().bail::<RichBailEvent, _>(&7).unwrap();
-    assert_eq!(res.as_deref(), Some("hit-7"));
-    assert_eq!(*order.lock().unwrap(), vec!["prepend-hit"]);
+  // Prepend hits on 7 and short-circuits before append-none / once-fallback.
+  let res = root.events().bail::<RichBailEvent, _>(&7).unwrap();
+  assert_eq!(res.as_deref(), Some("hit-7"));
+  assert_eq!(*order.lock().unwrap(), vec!["prepend-hit"]);
 
-    // On 1, prepend returns None, append returns None, once returns Some("once-1").
-    order.lock().unwrap().clear();
-    let res2 = root.events().bail::<RichBailEvent, _>(&1).unwrap();
-    assert_eq!(res2.as_deref(), Some("once-1"));
-    assert_eq!(
-        *order.lock().unwrap(),
-        vec!["prepend-hit", "append-none", "once-fallback"]
-    );
+  // On 1, prepend returns None, append returns None, once returns Some("once-1").
+  order.lock().unwrap().clear();
+  let res2 = root.events().bail::<RichBailEvent, _>(&1).unwrap();
+  assert_eq!(res2.as_deref(), Some("once-1"));
+  assert_eq!(*order.lock().unwrap(), vec!["prepend-hit", "append-none", "once-fallback"]);
 
-    // Second call with 1 skips the already-consumed once listener and returns None.
-    order.lock().unwrap().clear();
-    let res3 = root.events().bail::<RichBailEvent, _>(&1).unwrap();
-    assert_eq!(res3, None);
-    assert_eq!(*order.lock().unwrap(), vec!["prepend-hit", "append-none"]);
+  // Second call with 1 skips the already-consumed once listener and returns None.
+  order.lock().unwrap().clear();
+  let res3 = root.events().bail::<RichBailEvent, _>(&1).unwrap();
+  assert_eq!(res3, None);
+  assert_eq!(*order.lock().unwrap(), vec!["prepend-hit", "append-none"]);
 }
 
 #[tokio::test]
 async fn shared_root_deadline_coordinator_preempts_later_deadline() {
-    let root = Context::new();
-    let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
 
-    let slow_comp = Component::with_config_async::<(), _>(|_, _| {
-        Box::pin(async {
-            futures_util::future::pending::<()>().await;
-            Ok(EffectOutput::None)
-        })
+  let slow_comp = Component::with_config_async::<(), _>(|_, _| {
+    Box::pin(async {
+      futures_util::future::pending::<()>().await;
+      Ok(EffectOutput::None)
     })
-    .with_name("SlowHung");
+  })
+  .with_name("SlowHung");
 
-    let fast_comp = Component::with_config_async::<(), _>(|_, _| {
-        Box::pin(async {
-            futures_util::future::pending::<()>().await;
-            Ok(EffectOutput::None)
-        })
+  let fast_comp = Component::with_config_async::<(), _>(|_, _| {
+    Box::pin(async {
+      futures_util::future::pending::<()>().await;
+      Ok(EffectOutput::None)
     })
-    .with_name("FastHung");
+  })
+  .with_name("FastHung");
 
-    let slow_fiber = root
-        .use_component_with(
-            slow_comp,
-            Arc::new(()),
-            FiberOptions {
-                apply_timeout: Some(Duration::from_millis(500)),
-                dispose_timeout: Some(Duration::from_millis(50)),
-            },
-        )
-        .unwrap();
+  let slow_fiber = root.use_component_with(slow_comp, Arc::new(()), FiberOptions { apply_timeout: Some(Duration::from_millis(500)), dispose_timeout: Some(Duration::from_millis(50)) }).unwrap();
 
-    // Give slow_fiber a tick to arm its 500ms deadline on the shared coordinator first.
-    tokio::task::yield_now().await;
+  // Give slow_fiber a tick to arm its 500ms deadline on the shared coordinator first.
+  tokio::task::yield_now().await;
 
-    let started = std::time::Instant::now();
-    let fast_fiber = root
-        .use_component_with(
-            fast_comp,
-            Arc::new(()),
-            FiberOptions {
-                apply_timeout: Some(Duration::from_millis(30)),
-                dispose_timeout: Some(Duration::from_millis(50)),
-            },
-        )
-        .unwrap();
+  let started = std::time::Instant::now();
+  let fast_fiber = root.use_component_with(fast_comp, Arc::new(()), FiberOptions { apply_timeout: Some(Duration::from_millis(30)), dispose_timeout: Some(Duration::from_millis(50)) }).unwrap();
 
-    let fast_err = fast_fiber.await_active().await.unwrap_err();
-    let elapsed = started.elapsed();
-    assert!(
-        fast_err.to_string().contains("timed out"),
-        "expected timeout error, got {fast_err:?}"
-    );
-    assert!(
-        elapsed < Duration::from_millis(250),
-        "earlier 30ms deadline must preempt 500ms deadline (elapsed {elapsed:?})"
-    );
+  let fast_err = fast_fiber.await_active().await.unwrap_err();
+  let elapsed = started.elapsed();
+  assert!(fast_err.to_string().contains("timed out"), "expected timeout error, got {fast_err:?}");
+  assert!(elapsed < Duration::from_millis(250), "earlier 30ms deadline must preempt 500ms deadline (elapsed {elapsed:?})");
 
-    slow_fiber.dispose().await.unwrap();
+  slow_fiber.dispose().await.unwrap();
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct SyncPingEvent;
 
 impl EventKey for SyncPingEvent {
-    const NAME: &'static str = "hotpath/sync-ping";
-    type Payload = u32;
-    type Output = ();
-    type Mode = SyncMode;
+  const NAME: &'static str = "hotpath/sync-ping";
+  type Payload = u32;
+  type Output = ();
+  type Mode = SyncMode;
 }
 
 #[test]
 fn empty_emitter_short_circuit_and_total_hooks_accuracy_across_dispose_and_once() {
-    let ctx = Context::new();
-    // Fresh context has 0 hooks; emit must succeed immediately via empty short-circuit.
-    ctx.emit::<SyncPingEvent>(&1).unwrap();
+  let ctx = Context::new();
+  // Fresh context has 0 hooks; emit must succeed immediately via empty short-circuit.
+  ctx.emit::<SyncPingEvent>(&1).unwrap();
 
-    let count = Arc::new(AtomicUsize::new(0));
-    let c1 = Arc::clone(&count);
-    let d1 = ctx
-        .on::<SyncPingEvent, _>(
-            move |v| {
-                c1.fetch_add(*v as usize, Ordering::SeqCst);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  let count = Arc::new(AtomicUsize::new(0));
+  let c1 = Arc::clone(&count);
+  let d1 = ctx
+    .on::<SyncPingEvent, _>(
+      move |v| {
+        c1.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    ctx.emit::<SyncPingEvent>(&2).unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+  ctx.emit::<SyncPingEvent>(&2).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 2);
 
-    // Double-disposing the same handle must not underflow total_hooks.
-    d1.dispose_sync().unwrap();
-    d1.dispose_sync().unwrap();
+  // Double-disposing the same handle must not underflow total_hooks.
+  d1.dispose_sync().unwrap();
+  d1.dispose_sync().unwrap();
 
-    ctx.emit::<SyncPingEvent>(&4).unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 2);
+  ctx.emit::<SyncPingEvent>(&4).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 2);
 
-    // Register a once listener, consume it, and verify subsequent emit + re-registration work.
-    let c2 = Arc::clone(&count);
-    ctx.events()
-        .once::<SyncPingEvent, _>(
-            move |v| {
-                c2.fetch_add(*v as usize, Ordering::SeqCst);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    ctx.emit::<SyncPingEvent>(&10).unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 12);
-    ctx.emit::<SyncPingEvent>(&10).unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 12);
+  // Register a once listener, consume it, and verify subsequent emit + re-registration work.
+  let c2 = Arc::clone(&count);
+  ctx
+    .events()
+    .once::<SyncPingEvent, _>(
+      move |v| {
+        c2.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  ctx.emit::<SyncPingEvent>(&10).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 12);
+  ctx.emit::<SyncPingEvent>(&10).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 12);
 
-    // Register again after draining to 0 hooks.
-    let c3 = Arc::clone(&count);
-    let d2 = ctx
-        .on::<SyncPingEvent, _>(
-            move |v| {
-                c3.fetch_add(*v as usize, Ordering::SeqCst);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    ctx.emit::<SyncPingEvent>(&3).unwrap();
-    assert_eq!(count.load(Ordering::SeqCst), 15);
-    d2.dispose_sync().unwrap();
+  // Register again after draining to 0 hooks.
+  let c3 = Arc::clone(&count);
+  let d2 = ctx
+    .on::<SyncPingEvent, _>(
+      move |v| {
+        c3.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  ctx.emit::<SyncPingEvent>(&3).unwrap();
+  assert_eq!(count.load(Ordering::SeqCst), 15);
+  d2.dispose_sync().unwrap();
 }
 
 #[test]
 fn hook_bucket_single_slot_fast_path_and_invalidation_on_register_and_dispose() {
-    let ctx = Context::new();
-    let sum = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  let sum = Arc::new(AtomicUsize::new(0));
 
-    let s1 = Arc::clone(&sum);
-    let d1 = ctx
-        .on::<SyncPingEvent, _>(
-            move |v| {
-                s1.fetch_add(*v as usize, Ordering::SeqCst);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
+  let s1 = Arc::clone(&sum);
+  let d1 = ctx
+    .on::<SyncPingEvent, _>(
+      move |v| {
+        s1.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
 
-    // Populate single-slot typed cache and hit it repeatedly.
-    ctx.emit::<SyncPingEvent>(&1).unwrap();
-    ctx.emit::<SyncPingEvent>(&2).unwrap();
-    assert_eq!(sum.load(Ordering::SeqCst), 3);
+  // Populate single-slot typed cache and hit it repeatedly.
+  ctx.emit::<SyncPingEvent>(&1).unwrap();
+  ctx.emit::<SyncPingEvent>(&2).unwrap();
+  assert_eq!(sum.load(Ordering::SeqCst), 3);
 
-    // Register a second listener on the same event; cache must invalidate and include both.
-    let s2 = Arc::clone(&sum);
-    let d2 = ctx
-        .on::<SyncPingEvent, _>(
-            move |v| {
-                s2.fetch_add((*v as usize) * 10, Ordering::SeqCst);
-                Ok(())
-            },
-            EventOptions::default(),
-        )
-        .unwrap();
-    ctx.emit::<SyncPingEvent>(&1).unwrap();
-    assert_eq!(sum.load(Ordering::SeqCst), 14);
+  // Register a second listener on the same event; cache must invalidate and include both.
+  let s2 = Arc::clone(&sum);
+  let d2 = ctx
+    .on::<SyncPingEvent, _>(
+      move |v| {
+        s2.fetch_add((*v as usize) * 10, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  ctx.emit::<SyncPingEvent>(&1).unwrap();
+  assert_eq!(sum.load(Ordering::SeqCst), 14);
 
-    // Dispose the first listener; cache must invalidate and only fire the second.
-    d1.dispose_sync().unwrap();
-    ctx.emit::<SyncPingEvent>(&2).unwrap();
-    assert_eq!(sum.load(Ordering::SeqCst), 34);
+  // Dispose the first listener; cache must invalidate and only fire the second.
+  d1.dispose_sync().unwrap();
+  ctx.emit::<SyncPingEvent>(&2).unwrap();
+  assert_eq!(sum.load(Ordering::SeqCst), 34);
 
-    d2.dispose_sync().unwrap();
-    ctx.emit::<SyncPingEvent>(&5).unwrap();
-    assert_eq!(sum.load(Ordering::SeqCst), 34);
+  d2.dispose_sync().unwrap();
+  ctx.emit::<SyncPingEvent>(&5).unwrap();
+  assert_eq!(sum.load(Ordering::SeqCst), 34);
 }
 
 #[test]
 fn root_realm_flag_transitions_from_empty_to_populated_and_builtin_std_namespace_is_seeded() {
-    let ctx = Context::new();
+  let ctx = Context::new();
 
-    // Fresh context has no root realms yet (lock-free None fast path).
-    assert_eq!(ctx.realm_of(TargetService::NAME), None);
-    assert_eq!(ctx.realm_of("custom-service"), None);
+  // Fresh context has no root realms yet (lock-free None fast path).
+  assert_eq!(ctx.realm_of(TargetService::NAME), None);
+  assert_eq!(ctx.realm_of("custom-service"), None);
 
-    // Providing a typed service populates root realms and flips has_root_realms.
-    let _d1 = ctx
-        .provide(Arc::new(TargetService {
-            label: "root".to_owned(),
-        }))
-        .unwrap();
-    assert!(ctx.realm_of(TargetService::NAME).is_some());
-    assert_eq!(ctx.realm_of("custom-service"), None);
+  // Providing a typed service populates root realms and flips has_root_realms.
+  let _d1 = ctx.provide(Arc::new(TargetService { label: "root".to_owned() })).unwrap();
+  assert!(ctx.realm_of(TargetService::NAME).is_some());
+  assert_eq!(ctx.realm_of("custom-service"), None);
 
-    // Providing a named service populates its root realm as well.
-    let _d2 = ctx
-        .provide_named("custom-service", Arc::new(99u32))
-        .unwrap();
-    assert!(ctx.realm_of("custom-service").is_some());
+  // Providing a named service populates its root realm as well.
+  let _d2 = ctx.provide_named("custom-service", Arc::new(99u32)).unwrap();
+  assert!(ctx.realm_of("custom-service").is_some());
 }
 
 #[tokio::test]
 async fn lock_free_fiber_state_rejects_operations_after_disposal() {
-    let root = Context::new();
-    let comp = Component::new(|_| Ok(EffectOutput::None)).with_name("TempChild");
-    let fiber = root.use_component(comp).unwrap();
-    fiber.await_active().await.unwrap();
-    let child_ctx = fiber.ctx();
+  let root = Context::new();
+  let comp = Component::new(|_| Ok(EffectOutput::None)).with_name("TempChild");
+  let fiber = root.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+  let child_ctx = fiber.ctx();
 
-    assert_eq!(fiber.state(), FiberState::Active);
-    fiber.dispose().await.unwrap();
-    assert_eq!(fiber.state(), FiberState::Disposed);
+  assert_eq!(fiber.state(), FiberState::Active);
+  fiber.dispose().await.unwrap();
+  assert_eq!(fiber.state(), FiberState::Disposed);
 
-    // Registering an effect, listener, or service on the disposed child context must fail.
-    assert!(child_ctx.effect(|| Ok(EffectOutput::None), None).is_err());
-    assert!(
-        child_ctx
-            .on::<SyncPingEvent, _>(|_| Ok(()), EventOptions::default())
-            .is_err()
-    );
-    assert!(child_ctx.provide(Arc::new(SiblingService(1))).is_err());
+  // Registering an effect, listener, or service on the disposed child context must fail.
+  assert!(child_ctx.effect(|| Ok(EffectOutput::None), None).is_err());
+  assert!(child_ctx.on::<SyncPingEvent, _>(|_| Ok(()), EventOptions::default()).is_err());
+  assert!(child_ctx.provide(Arc::new(SiblingService(1))).is_err());
 }

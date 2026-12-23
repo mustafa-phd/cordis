@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub(super) fn minimal_component_bytes(tag: u8) -> Vec<u8> {
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (core module $m
 (memory (export "memory") 1)
@@ -50,121 +50,94 @@ pub(super) fn minimal_component_bytes(tag: u8) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lc))
 )
 "#
-    );
-    crate::common::parse_v2_component_wat(&wat)
+  );
+  crate::common::parse_v2_component_wat(&wat)
 }
 
 #[test]
 fn component_lru_cache_evicts_least_recently_used_and_supports_remove_and_clear() {
-    let loader = WasmPluginLoader::new(WasmResourceLimits {
-        max_cached_components: 2,
-        ..WasmResourceLimits::default()
-    })
-    .unwrap()
-    .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::new(WasmResourceLimits { max_cached_components: 2, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-    let a = minimal_component_bytes(1);
-    let b = minimal_component_bytes(2);
-    let c = minimal_component_bytes(3);
+  let a = minimal_component_bytes(1);
+  let b = minimal_component_bytes(2);
+  let c = minimal_component_bytes(3);
 
-    loader.compile_bytes("a", &a).unwrap();
-    loader.compile_bytes("b", &b).unwrap();
-    assert_eq!(loader.cached_component_count(), 2);
+  loader.compile_bytes("a", &a).unwrap();
+  loader.compile_bytes("b", &b).unwrap();
+  assert_eq!(loader.cached_component_count(), 2);
 
-    // Touch `a` so `b` becomes LRU.
-    loader.compile_bytes("a-hit", &a).unwrap();
-    // Insert `c` -> evicts `b`, keeping `a` and `c`.
-    loader.compile_bytes("c", &c).unwrap();
-    assert_eq!(loader.cached_component_count(), 2);
+  // Touch `a` so `b` becomes LRU.
+  loader.compile_bytes("a-hit", &a).unwrap();
+  // Insert `c` -> evicts `b`, keeping `a` and `c`.
+  loader.compile_bytes("c", &c).unwrap();
+  assert_eq!(loader.cached_component_count(), 2);
 
-    // `b` was evicted, so explicit eviction of `b` returns false while `a` returns true.
-    assert!(!loader.evict_cached_component(&b));
-    assert!(loader.evict_cached_component(&a));
-    assert_eq!(loader.cached_component_count(), 1);
+  // `b` was evicted, so explicit eviction of `b` returns false while `a` returns true.
+  assert!(!loader.evict_cached_component(&b));
+  assert!(loader.evict_cached_component(&a));
+  assert_eq!(loader.cached_component_count(), 1);
 
-    loader.clear_component_cache();
-    assert_eq!(loader.cached_component_count(), 0);
+  loader.clear_component_cache();
+  assert_eq!(loader.cached_component_count(), 0);
 }
 
 #[test]
 fn default_loader_verifies_inline_ml_dsa_65_manifest_signature_without_custom_verifier() {
-    use cordis_integrity::MlDsa65Keypair;
-    use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
+  use cordis_integrity::MlDsa65Keypair;
+  use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
 
-    let kp = MlDsa65Keypair::generate().unwrap();
-    let wasm_bytes = minimal_component_bytes(7);
-    let base_manifest = WasmPluginManifest::new("inline-signed-plugin")
-        .with_inject(["logger"])
-        .with_allowed_events(["ping"]);
-    let sig =
-        sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &base_manifest).unwrap();
-    let manifest = base_manifest.with_signature(sig);
+  let kp = MlDsa65Keypair::generate().unwrap();
+  let wasm_bytes = minimal_component_bytes(7);
+  let base_manifest = WasmPluginManifest::new("inline-signed-plugin").with_inject(["logger"]).with_allowed_events(["ping"]);
+  let sig = sign_manifest_ml_dsa_65_signature(kp.secret_key(), &wasm_bytes, &base_manifest).unwrap();
+  let manifest = base_manifest.with_signature(sig);
 
-    // Loader constructed via `WasmPluginLoader::new` with a trusted key (NO `with_signature_verifier`).
-    let loader = WasmPluginLoader::new(WasmResourceLimits::default())
-        .unwrap()
-        .with_trusted_key(kp.public_key().clone());
+  // Loader constructed via `WasmPluginLoader::new` with a trusted key (NO `with_signature_verifier`).
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap().with_trusted_key(kp.public_key().clone());
 
-    let compiled = loader
-        .compile_bytes_with_manifest(&manifest, &wasm_bytes)
-        .expect("default loader must verify inline ml-dsa-65 signature");
-    assert_eq!(compiled.name(), "inline-signed-plugin");
-    assert_eq!(compiled.signer_key_id(), Some(kp.public_key().key_id()));
+  let compiled = loader.compile_bytes_with_manifest(&manifest, &wasm_bytes).expect("default loader must verify inline ml-dsa-65 signature");
+  assert_eq!(compiled.name(), "inline-signed-plugin");
+  assert_eq!(compiled.signer_key_id(), Some(kp.public_key().key_id()));
 
-    // Tampered bytes must be rejected.
-    let tampered = minimal_component_bytes(8);
-    let err = loader
-        .compile_bytes_with_manifest(&manifest, &tampered)
-        .err()
-        .expect("tampered bytes must fail inline ml-dsa-65 verification");
-    assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
+  // Tampered bytes must be rejected.
+  let tampered = minimal_component_bytes(8);
+  let err = loader.compile_bytes_with_manifest(&manifest, &tampered).err().expect("tampered bytes must fail inline ml-dsa-65 verification");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
 
-    // Replaying the same signature under a different name or escalated capability must fail.
-    let mut renamed_manifest = manifest.clone();
-    renamed_manifest.name = "replayed-plugin".to_owned();
-    assert!(matches!(
-        loader.compile_bytes_with_manifest(&renamed_manifest, &wasm_bytes),
-        Err(WasmHostError::IntegrityMismatch { .. })
-    ));
+  // Replaying the same signature under a different name or escalated capability must fail.
+  let mut renamed_manifest = manifest.clone();
+  renamed_manifest.name = "replayed-plugin".to_owned();
+  assert!(matches!(loader.compile_bytes_with_manifest(&renamed_manifest, &wasm_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
 
-    let mut escalated_manifest = manifest.clone();
-    escalated_manifest.inject.insert("http".to_owned());
-    assert!(matches!(
-        loader.compile_bytes_with_manifest(&escalated_manifest, &wasm_bytes),
-        Err(WasmHostError::IntegrityMismatch { .. })
-    ));
+  let mut escalated_manifest = manifest.clone();
+  escalated_manifest.inject.insert("http".to_owned());
+  assert!(matches!(loader.compile_bytes_with_manifest(&escalated_manifest, &wasm_bytes), Err(WasmHostError::IntegrityMismatch { .. })));
 
-    // Untrusted key under Strict policy must be rejected.
-    let untrusted_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
-    let untrusted_err = untrusted_loader
-        .compile_bytes_with_manifest(&manifest, &wasm_bytes)
-        .err()
-        .expect("untrusted key must be rejected under strict policy");
-    assert!(matches!(
-        untrusted_err,
-        WasmHostError::IntegrityMismatch { .. }
-    ));
+  // Untrusted key under Strict policy must be rejected.
+  let untrusted_loader = WasmPluginLoader::new(WasmResourceLimits::default()).unwrap();
+  let untrusted_err = untrusted_loader.compile_bytes_with_manifest(&manifest, &wasm_bytes).err().expect("untrusted key must be rejected under strict policy");
+  assert!(matches!(untrusted_err, WasmHostError::IntegrityMismatch { .. }));
 }
 
 fn escape_wat_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for &b in bytes {
-        use std::fmt::Write as _;
-        let _ = write!(&mut out, "\\{b:02x}");
-    }
-    out
+  let mut out = String::with_capacity(bytes.len() * 3);
+  for &b in bytes {
+    use std::fmt::Write as _;
+    let _ = write!(&mut out, "\\{b:02x}");
+  }
+  out
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` during `init`
 /// and forwards every `on-event` call to `service#call(service_name, event_name, payload)`.
 pub(super) fn subscribing_rpc_component_bytes(topic: &str, service_name: &str) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let svc_hex = escape_wat_bytes(service_name.as_bytes());
-    let svc_len = service_name.len();
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let svc_hex = escape_wat_bytes(service_name.as_bytes());
+  let svc_len = service_name.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/events@0.1.0" (instance $events
 (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
@@ -253,343 +226,258 @@ pub(super) fn subscribing_rpc_component_bytes(topic: &str, service_name: &str) -
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
-    crate::common::parse_v2_component_wat(&wat)
+  );
+  crate::common::parse_v2_component_wat(&wat)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_cold_compile_bytes_async_deduplicates_singleflight() {
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let bytes = minimal_component_bytes(42);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let bytes = minimal_component_bytes(42);
 
-    let barrier = Arc::new(tokio::sync::Barrier::new(4));
-    let mut tasks = tokio::task::JoinSet::new();
-    for idx in 0..4usize {
-        let loader = loader.clone();
-        let bytes = bytes.clone();
-        let barrier = Arc::clone(&barrier);
-        tasks.spawn(async move {
-            barrier.wait().await;
-            loader
-                .compile_bytes_async(format!("singleflight-{idx}"), bytes)
-                .await
-        });
-    }
+  let barrier = Arc::new(tokio::sync::Barrier::new(4));
+  let mut tasks = tokio::task::JoinSet::new();
+  for idx in 0..4usize {
+    let loader = loader.clone();
+    let bytes = bytes.clone();
+    let barrier = Arc::clone(&barrier);
+    tasks.spawn(async move {
+      barrier.wait().await;
+      loader.compile_bytes_async(format!("singleflight-{idx}"), bytes).await
+    });
+  }
 
-    let mut compiled = Vec::with_capacity(4);
-    while let Some(res) = tasks.join_next().await {
-        compiled.push(res.expect("task joined").expect("compile ok"));
-    }
+  let mut compiled = Vec::with_capacity(4);
+  while let Some(res) = tasks.join_next().await {
+    compiled.push(res.expect("task joined").expect("compile ok"));
+  }
 
-    assert_eq!(loader.compile_count(), 1);
-    assert_eq!(loader.cached_component_count(), 1);
-    assert!(loader.in_flight_len() == 0);
-    for item in &compiled[1..] {
-        assert!(compiled[0].same_pre(item));
-        assert_eq!(compiled[0].digest(), item.digest());
-    }
+  assert_eq!(loader.compile_count(), 1);
+  assert_eq!(loader.cached_component_count(), 1);
+  assert!(loader.in_flight_len() == 0);
+  for item in &compiled[1..] {
+    assert!(compiled[0].same_pre(item));
+    assert_eq!(compiled[0].digest(), item.digest());
+  }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn singleflight_cleans_up_in_flight_on_failure_and_cancellation() {
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
 
-    // 1. Failure cleanup: concurrent invalid compiles all error and leave `in_flight` empty.
-    let invalid_bytes = b"\0asm\x0d\x00\x01\x00invalid-component".to_vec();
-    let (r1, r2) = tokio::join!(
-        loader.compile_bytes_async("bad-1", invalid_bytes.clone()),
-        loader.compile_bytes_async("bad-2", invalid_bytes.clone()),
-    );
-    assert!(r1.is_err());
-    assert!(r2.is_err());
-    assert!(loader.in_flight_len() == 0);
+  // 1. Failure cleanup: concurrent invalid compiles all error and leave `in_flight` empty.
+  let invalid_bytes = b"\0asm\x0d\x00\x01\x00invalid-component".to_vec();
+  let (r1, r2) = tokio::join!(loader.compile_bytes_async("bad-1", invalid_bytes.clone()), loader.compile_bytes_async("bad-2", invalid_bytes.clone()),);
+  assert!(r1.is_err());
+  assert!(r2.is_err());
+  assert!(loader.in_flight_len() == 0);
 
-    // 2. Cancellation cleanup: drop a leading in-flight guard while a waiter is subscribed;
-    //    the waiter observes channel close, retries as leader, and succeeds cleanly.
-    let valid_bytes = minimal_component_bytes(55);
-    let digest = blake3_hash(&valid_bytes);
-    let guard = loader.insert_in_flight_guard(digest);
+  // 2. Cancellation cleanup: drop a leading in-flight guard while a waiter is subscribed;
+  //    the waiter observes channel close, retries as leader, and succeeds cleanly.
+  let valid_bytes = minimal_component_bytes(55);
+  let digest = blake3_hash(&valid_bytes);
+  let guard = loader.insert_in_flight_guard(digest);
 
-    let waiter_loader = loader.clone();
-    let waiter_bytes = valid_bytes.clone();
-    let waiter = tokio::spawn(async move {
-        waiter_loader
-            .compile_bytes_async("waiter-after-cancel", waiter_bytes)
-            .await
-    });
-    tokio::task::yield_now().await;
+  let waiter_loader = loader.clone();
+  let waiter_bytes = valid_bytes.clone();
+  let waiter = tokio::spawn(async move { waiter_loader.compile_bytes_async("waiter-after-cancel", waiter_bytes).await });
+  tokio::task::yield_now().await;
 
-    // Simulate leader cancellation by dropping the guard (and its sender).
-    drop(guard);
+  // Simulate leader cancellation by dropping the guard (and its sender).
+  drop(guard);
 
-    let compiled = waiter
-        .await
-        .expect("waiter joined")
-        .expect("waiter must retry and compile after leader cancellation");
-    assert_eq!(compiled.digest(), digest);
-    assert!(loader.in_flight_len() == 0);
-    assert_eq!(loader.cached_component_count(), 1);
+  let compiled = waiter.await.expect("waiter joined").expect("waiter must retry and compile after leader cancellation");
+  assert_eq!(compiled.digest(), digest);
+  assert!(loader.in_flight_len() == 0);
+  assert_eq!(loader.cached_component_count(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn compile_with_manifest_async_verifies_blake3_and_sha256() {
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let bytes = minimal_component_bytes(99);
-    let blake3_hex = blake3_hash(&bytes).to_hex();
-    let sha256_str = sha256_hex(&bytes);
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let bytes = minimal_component_bytes(99);
+  let blake3_hex = blake3_hash(&bytes).to_hex();
+  let sha256_str = sha256_hex(&bytes);
 
-    // Valid expected_blake3 + expected_sha256
-    let manifest_both = WasmPluginManifest::new("both-pins")
-        .with_expected_blake3(blake3_hex.clone())
-        .with_expected_sha256(sha256_str.clone());
-    let compiled = loader
-        .compile_bytes_with_manifest_async(&manifest_both, bytes.clone())
-        .await
-        .expect("valid blake3 + sha256 manifest must compile");
-    assert_eq!(compiled.name(), "both-pins");
+  // Valid expected_blake3 + expected_sha256
+  let manifest_both = WasmPluginManifest::new("both-pins").with_expected_blake3(blake3_hex.clone()).with_expected_sha256(sha256_str.clone());
+  let compiled = loader.compile_bytes_with_manifest_async(&manifest_both, bytes.clone()).await.expect("valid blake3 + sha256 manifest must compile");
+  assert_eq!(compiled.name(), "both-pins");
 
-    // Mismatched expected_blake3
-    let wrong_blake3 = "0".repeat(64);
-    let manifest_bad_b3 = WasmPluginManifest::new("bad-b3").with_expected_blake3(wrong_blake3);
-    let err = loader
-        .compile_bytes_with_manifest_async(&manifest_bad_b3, bytes.clone())
-        .await
-        .err()
-        .expect("mismatched expected_blake3 must fail");
-    assert!(matches!(err, WasmHostError::DigestMismatch { .. }));
+  // Mismatched expected_blake3
+  let wrong_blake3 = "0".repeat(64);
+  let manifest_bad_b3 = WasmPluginManifest::new("bad-b3").with_expected_blake3(wrong_blake3);
+  let err = loader.compile_bytes_with_manifest_async(&manifest_bad_b3, bytes.clone()).await.err().expect("mismatched expected_blake3 must fail");
+  assert!(matches!(err, WasmHostError::DigestMismatch { .. }));
 
-    // Mismatched expected_sha256
-    let wrong_sha256 = "f".repeat(64);
-    let manifest_bad_sha = WasmPluginManifest::new("bad-sha").with_expected_sha256(wrong_sha256);
-    let err = loader
-        .compile_bytes_with_manifest_async(&manifest_bad_sha, bytes.clone())
-        .await
-        .err()
-        .expect("mismatched expected_sha256 must fail");
-    assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
+  // Mismatched expected_sha256
+  let wrong_sha256 = "f".repeat(64);
+  let manifest_bad_sha = WasmPluginManifest::new("bad-sha").with_expected_sha256(wrong_sha256);
+  let err = loader.compile_bytes_with_manifest_async(&manifest_bad_sha, bytes.clone()).await.err().expect("mismatched expected_sha256 must fail");
+  assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
 
-    // File-based async manifest verification
-    let tmp_dir = crate::common::TempDir::new("loader-async-manifest");
-    let tmp_path = tmp_dir.join("plugin.wasm");
-    std::fs::write(&tmp_path, &bytes).unwrap();
-    let compiled_file = loader
-        .compile_file_with_manifest_async(&tmp_path, &manifest_both)
-        .await
-        .expect("compile_file_with_manifest_async must succeed");
-    assert_eq!(compiled_file.digest(), compiled.digest());
+  // File-based async manifest verification
+  let tmp_dir = crate::common::TempDir::new("loader-async-manifest");
+  let tmp_path = tmp_dir.join("plugin.wasm");
+  std::fs::write(&tmp_path, &bytes).unwrap();
+  let compiled_file = loader.compile_file_with_manifest_async(&tmp_path, &manifest_both).await.expect("compile_file_with_manifest_async must succeed");
+  assert_eq!(compiled_file.digest(), compiled.digest());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn call_event_bytes_invokes_guest_without_cloning_payload() {
-    use cordis_core::{FiberOptions, FiberSnapshot};
-    use cordis_package_wasm::host::WasmRpcService;
+  use cordis_core::{FiberOptions, FiberSnapshot};
+  use cordis_package_wasm::host::WasmRpcService;
 
-    let ctx = Context::new();
-    ctx.provide_named(
-        "echo",
-        Arc::new(WasmRpcService::new("echo", |_method, payload| {
-            Box::pin(async move { Ok(payload) })
-        })),
-    )
-    .unwrap();
+  let ctx = Context::new();
+  ctx.provide_named("echo", Arc::new(WasmRpcService::new("echo", |_method, payload| Box::pin(async move { Ok(payload) })))).unwrap();
 
-    let loader = WasmPluginLoader::with_defaults()
-        .unwrap()
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(["ping"]);
-    let bytes = subscribing_rpc_component_bytes("ping", "echo");
-    let compiled = loader
-        .compile_bytes_async("echo-plugin", bytes)
-        .await
-        .unwrap();
-    let observer = WasmPluginObserver::new();
-    let component = loader.into_component_with_observer(
-        compiled,
-        Inject::from_names(["echo"]),
-        Some(observer.clone()),
-    );
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["ping"]);
+  let bytes = subscribing_rpc_component_bytes("ping", "echo");
+  let compiled = loader.compile_bytes_async("echo-plugin", bytes).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let component = loader.into_component_with_observer(compiled, Inject::from_names(["echo"]), Some(observer.clone()));
 
-    let fiber = ctx
-        .components()
-        .use_component_with(component, Arc::new(()), FiberOptions::default())
-        .unwrap();
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let fiber = ctx.components().use_component_with(component, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-    let handle = observer.latest_handle().expect("handle");
-    let payload = b"borrowed-payload".to_vec();
-    let resp = handle.call_event_bytes("ping", &payload).await.unwrap();
-    assert_eq!(resp, payload);
+  let handle = observer.latest_handle().expect("handle");
+  let payload = b"borrowed-payload".to_vec();
+  let resp = handle.call_event_bytes("ping", &payload).await.unwrap();
+  assert_eq!(resp, payload);
 
-    fiber.dispose().await.unwrap();
-    assert!(observer.drop_tracker().all_dropped());
+  fiber.dispose().await.unwrap();
+  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn subscribed_event_delivery_runs_concurrently_up_to_max_instances() {
-    use cordis_core::{FiberOptions, FiberSnapshot};
-    use cordis_package_wasm::host::WasmRpcService;
-    use std::sync::atomic::AtomicUsize;
+  use cordis_core::{FiberOptions, FiberSnapshot};
+  use cordis_package_wasm::host::WasmRpcService;
+  use std::sync::atomic::AtomicUsize;
 
-    let ctx = Context::new();
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let completed = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(tokio::sync::Barrier::new(4));
-    let done_notify = Arc::new(tokio::sync::Notify::new());
+  let ctx = Context::new();
+  let active = Arc::new(AtomicUsize::new(0));
+  let peak = Arc::new(AtomicUsize::new(0));
+  let completed = Arc::new(AtomicUsize::new(0));
+  let barrier = Arc::new(tokio::sync::Barrier::new(4));
+  let done_notify = Arc::new(tokio::sync::Notify::new());
 
-    {
-        let active = Arc::clone(&active);
-        let peak = Arc::clone(&peak);
-        let completed = Arc::clone(&completed);
-        let barrier = Arc::clone(&barrier);
-        let done_notify = Arc::clone(&done_notify);
-        ctx.provide_named(
-            "work",
-            Arc::new(WasmRpcService::new("work", move |_method, payload| {
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                let completed = Arc::clone(&completed);
-                let barrier = Arc::clone(&barrier);
-                let done_notify = Arc::clone(&done_notify);
-                Box::pin(async move {
-                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak.fetch_max(cur, Ordering::AcqRel);
-                    barrier.wait().await;
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    if completed.fetch_add(1, Ordering::AcqRel) + 1 == 4 {
-                        done_notify.notify_one();
-                    }
-                    Ok(payload)
-                })
-            })),
-        )
-        .unwrap();
-    }
+  {
+    let active = Arc::clone(&active);
+    let peak = Arc::clone(&peak);
+    let completed = Arc::clone(&completed);
+    let barrier = Arc::clone(&barrier);
+    let done_notify = Arc::clone(&done_notify);
+    ctx
+      .provide_named(
+        "work",
+        Arc::new(WasmRpcService::new("work", move |_method, payload| {
+          let active = Arc::clone(&active);
+          let peak = Arc::clone(&peak);
+          let completed = Arc::clone(&completed);
+          let barrier = Arc::clone(&barrier);
+          let done_notify = Arc::clone(&done_notify);
+          Box::pin(async move {
+            let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(cur, Ordering::AcqRel);
+            barrier.wait().await;
+            active.fetch_sub(1, Ordering::AcqRel);
+            if completed.fetch_add(1, Ordering::AcqRel) + 1 == 4 {
+              done_notify.notify_one();
+            }
+            Ok(payload)
+          })
+        })),
+      )
+      .unwrap();
+  }
 
-    let loader = WasmPluginLoader::new(WasmResourceLimits {
-        max_concurrent_instances: 4,
-        ..WasmResourceLimits::default()
-    })
-    .unwrap()
-    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-    .with_allowed_events(["job"]);
-    let bytes = subscribing_rpc_component_bytes("job", "work");
-    let compiled = loader
-        .compile_bytes_async("concurrent-sub", bytes)
-        .await
-        .unwrap();
-    let observer = WasmPluginObserver::new();
-    let component = loader.into_component_with_observer(
-        compiled,
-        Inject::from_names(["work"]),
-        Some(observer.clone()),
-    );
+  let loader =
+    WasmPluginLoader::new(WasmResourceLimits { max_concurrent_instances: 4, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["job"]);
+  let bytes = subscribing_rpc_component_bytes("job", "work");
+  let compiled = loader.compile_bytes_async("concurrent-sub", bytes).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let component = loader.into_component_with_observer(compiled, Inject::from_names(["work"]), Some(observer.clone()));
 
-    let fiber = ctx
-        .components()
-        .use_component_with(component, Arc::new(()), FiberOptions::default())
-        .unwrap();
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let fiber = ctx.components().use_component_with(component, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-    for i in 0u8..4 {
-        ctx.events().emit_raw("job", Arc::from(vec![i])).unwrap();
-    }
+  for i in 0u8..4 {
+    ctx.events().emit_raw("job", Arc::from(vec![i])).unwrap();
+  }
 
-    tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
-        .await
-        .expect("all 4 concurrent deliveries must meet at the 4-party barrier");
-    assert_eq!(peak.load(Ordering::Acquire), 4);
-    assert_eq!(completed.load(Ordering::Acquire), 4);
+  tokio::time::timeout(Duration::from_secs(5), done_notify.notified()).await.expect("all 4 concurrent deliveries must meet at the 4-party barrier");
+  assert_eq!(peak.load(Ordering::Acquire), 4);
+  assert_eq!(completed.load(Ordering::Acquire), 4);
 
-    fiber.dispose().await.unwrap();
-    assert!(observer.drop_tracker().all_dropped());
+  fiber.dispose().await.unwrap();
+  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn subscribed_event_delivery_is_strictly_serial_when_max_instances_is_one() {
-    use cordis_core::{FiberOptions, FiberSnapshot};
-    use cordis_package_wasm::host::WasmRpcService;
-    use std::sync::atomic::AtomicUsize;
+  use cordis_core::{FiberOptions, FiberSnapshot};
+  use cordis_package_wasm::host::WasmRpcService;
+  use std::sync::atomic::AtomicUsize;
 
-    let ctx = Context::new();
-    let active = Arc::new(AtomicUsize::new(0));
-    let peak = Arc::new(AtomicUsize::new(0));
-    let order = Arc::new(Mutex::new(Vec::new()));
-    let done_notify = Arc::new(tokio::sync::Notify::new());
+  let ctx = Context::new();
+  let active = Arc::new(AtomicUsize::new(0));
+  let peak = Arc::new(AtomicUsize::new(0));
+  let order = Arc::new(Mutex::new(Vec::new()));
+  let done_notify = Arc::new(tokio::sync::Notify::new());
 
-    {
-        let active = Arc::clone(&active);
-        let peak = Arc::clone(&peak);
-        let order = Arc::clone(&order);
-        let done_notify = Arc::clone(&done_notify);
-        ctx.provide_named(
-            "serial",
-            Arc::new(WasmRpcService::new("serial", move |_method, payload| {
-                let active = Arc::clone(&active);
-                let peak = Arc::clone(&peak);
-                let order = Arc::clone(&order);
-                let done_notify = Arc::clone(&done_notify);
-                Box::pin(async move {
-                    let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
-                    peak.fetch_max(cur, Ordering::AcqRel);
-                    tokio::task::yield_now().await;
-                    let len = {
-                        let mut guard = order.lock().unwrap();
-                        guard.push(payload[0]);
-                        guard.len()
-                    };
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    if len == 4 {
-                        done_notify.notify_one();
-                    }
-                    Ok(payload)
-                })
-            })),
-        )
-        .unwrap();
-    }
+  {
+    let active = Arc::clone(&active);
+    let peak = Arc::clone(&peak);
+    let order = Arc::clone(&order);
+    let done_notify = Arc::clone(&done_notify);
+    ctx
+      .provide_named(
+        "serial",
+        Arc::new(WasmRpcService::new("serial", move |_method, payload| {
+          let active = Arc::clone(&active);
+          let peak = Arc::clone(&peak);
+          let order = Arc::clone(&order);
+          let done_notify = Arc::clone(&done_notify);
+          Box::pin(async move {
+            let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
+            peak.fetch_max(cur, Ordering::AcqRel);
+            tokio::task::yield_now().await;
+            let len = {
+              let mut guard = order.lock().unwrap();
+              guard.push(payload[0]);
+              guard.len()
+            };
+            active.fetch_sub(1, Ordering::AcqRel);
+            if len == 4 {
+              done_notify.notify_one();
+            }
+            Ok(payload)
+          })
+        })),
+      )
+      .unwrap();
+  }
 
-    let loader = WasmPluginLoader::new(WasmResourceLimits {
-        max_concurrent_instances: 1,
-        ..WasmResourceLimits::default()
-    })
-    .unwrap()
-    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-    .with_allowed_events(["fifo"]);
-    let bytes = subscribing_rpc_component_bytes("fifo", "serial");
-    let compiled = loader
-        .compile_bytes_async("serial-sub", bytes)
-        .await
-        .unwrap();
-    let observer = WasmPluginObserver::new();
-    let component = loader.into_component_with_observer(
-        compiled,
-        Inject::from_names(["serial"]),
-        Some(observer.clone()),
-    );
+  let loader =
+    WasmPluginLoader::new(WasmResourceLimits { max_concurrent_instances: 1, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["fifo"]);
+  let bytes = subscribing_rpc_component_bytes("fifo", "serial");
+  let compiled = loader.compile_bytes_async("serial-sub", bytes).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  let component = loader.into_component_with_observer(compiled, Inject::from_names(["serial"]), Some(observer.clone()));
 
-    let fiber = ctx
-        .components()
-        .use_component_with(component, Arc::new(()), FiberOptions::default())
-        .unwrap();
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let fiber = ctx.components().use_component_with(component, Arc::new(()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
 
-    for i in 0u8..4 {
-        ctx.events().emit_raw("fifo", Arc::from(vec![i])).unwrap();
-    }
+  for i in 0u8..4 {
+    ctx.events().emit_raw("fifo", Arc::from(vec![i])).unwrap();
+  }
 
-    tokio::time::timeout(Duration::from_secs(5), done_notify.notified())
-        .await
-        .expect("serial deliveries must finish");
-    assert_eq!(peak.load(Ordering::Acquire), 1);
-    assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
+  tokio::time::timeout(Duration::from_secs(5), done_notify.notified()).await.expect("serial deliveries must finish");
+  assert_eq!(peak.load(Ordering::Acquire), 1);
+  assert_eq!(*order.lock().unwrap(), vec![0, 1, 2, 3]);
 
-    fiber.dispose().await.unwrap();
-    assert!(observer.drop_tracker().all_dropped());
+  fiber.dispose().await.unwrap();
+  assert!(observer.drop_tracker().all_dropped());
 }

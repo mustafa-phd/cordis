@@ -2,7 +2,7 @@ use super::escape_wat_bytes;
 
 /// Builds a Component Model `.wasm` binary that traps (`unreachable`) inside `lifecycle.init`.
 pub fn build_trapping_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+  let wat = r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -44,12 +44,12 @@ pub fn build_trapping_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    super::parse_v2_component_wat(wat)
+  super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that enters an infinite loop inside `lifecycle.init`.
 pub fn build_infinite_loop_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+  let wat = r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -97,13 +97,13 @@ pub fn build_infinite_loop_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    super::parse_v2_component_wat(wat)
+  super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that attempts to grow linear memory beyond `StoreLimits`.
 pub fn build_memory_bomb_plugin_wasm(pages_to_grow: u32) -> Vec<u8> {
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -150,25 +150,22 @@ pub fn build_memory_bomb_plugin_wasm(pages_to_grow: u32) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
-    super::parse_v2_component_wat(&wat)
+  );
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
 /// - In `lifecycle.init`: succeeds immediately.
 /// - In `lifecycle.on-event`: calls `ready_service#ready`, then spins in an infinite loop.
 /// - In `lifecycle.dispose`: calls `dispose_service#disposed`, then returns `Ok(())`.
-pub fn build_spin_and_dispose_tracker_plugin_wasm(
-    ready_service: &str,
-    dispose_service: &str,
-) -> Vec<u8> {
-    let ready_hex = escape_wat_bytes(ready_service.as_bytes());
-    let ready_len = ready_service.len();
-    let disp_hex = escape_wat_bytes(dispose_service.as_bytes());
-    let disp_len = dispose_service.len();
+pub fn build_spin_and_dispose_tracker_plugin_wasm(ready_service: &str, dispose_service: &str) -> Vec<u8> {
+  let ready_hex = escape_wat_bytes(ready_service.as_bytes());
+  let ready_len = ready_service.len();
+  let disp_hex = escape_wat_bytes(dispose_service.as_bytes());
+  let disp_len = dispose_service.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.1.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -259,9 +256,9 @@ pub fn build_spin_and_dispose_tracker_plugin_wasm(
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
@@ -269,21 +266,16 @@ pub fn build_spin_and_dispose_tracker_plugin_wasm(
 /// - In `lifecycle.on-event`: calls `gate_service#wait`, runs a bounded loop of
 ///   `loop_iters` iterations (exercising epoch checks), and returns `Ok(reply_bytes)`.
 /// - In `lifecycle.dispose`: calls `dispose_service#disposed`, then returns `Ok(())`.
-pub fn build_gated_loop_plugin_wasm(
-    gate_service: &str,
-    dispose_service: &str,
-    loop_iters: u32,
-    reply_bytes: &[u8],
-) -> Vec<u8> {
-    let gate_hex = escape_wat_bytes(gate_service.as_bytes());
-    let gate_len = gate_service.len();
-    let disp_hex = escape_wat_bytes(dispose_service.as_bytes());
-    let disp_len = dispose_service.len();
-    let reply_hex = escape_wat_bytes(reply_bytes);
-    let reply_len = reply_bytes.len();
+pub fn build_gated_loop_plugin_wasm(gate_service: &str, dispose_service: &str, loop_iters: u32, reply_bytes: &[u8]) -> Vec<u8> {
+  let gate_hex = escape_wat_bytes(gate_service.as_bytes());
+  let gate_len = gate_service.len();
+  let disp_hex = escape_wat_bytes(dispose_service.as_bytes());
+  let disp_len = dispose_service.len();
+  let reply_hex = escape_wat_bytes(reply_bytes);
+  let reply_len = reply_bytes.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.1.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -381,15 +373,15 @@ pub fn build_gated_loop_plugin_wasm(
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that infinitely recurses inside `lifecycle.init`
 /// to trigger Wasmtime's `max_wasm_stack` overflow trap.
 pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+  let wat = r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -437,18 +429,18 @@ pub fn build_stack_overflow_plugin_wasm() -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#;
-    super::parse_v2_component_wat(wat)
+  super::parse_v2_component_wat(wat)
 }
 
 /// Builds a multi-function Component Model `.wasm` binary with `fn_count` arithmetic
 /// functions so Cranelift JIT compilation performs measurable CPU work during async
 /// offload / timer-jitter regression tests.
 pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
-    let mut funcs = String::with_capacity(fn_count * 180);
-    for i in 0..fn_count {
-        let next = (i + 1) % fn_count;
-        funcs.push_str(&format!(
-            r#"
+  let mut funcs = String::with_capacity(fn_count * 180);
+  for i in 0..fn_count {
+    let next = (i + 1) % fn_count;
+    funcs.push_str(&format!(
+      r#"
     (func $f_{i} (param $x i32) (result i32)
       (local $acc i32)
       (local.set $acc (i32.xor (i32.mul (local.get $x) (i32.const {mul})) (i32.const {add})))
@@ -457,13 +449,13 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
       (local.get $acc)
     )
 "#,
-            mul = (i as u32).wrapping_mul(31).wrapping_add(7),
-            add = (i as u32).wrapping_mul(17).wrapping_add(13),
-        ));
-    }
+      mul = (i as u32).wrapping_mul(31).wrapping_add(7),
+      add = (i as u32).wrapping_mul(17).wrapping_add(13),
+    ));
+  }
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -515,19 +507,19 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.dispose()` returns
 /// `Err(error_message)`.
 pub fn build_failing_dispose_plugin_wasm(error_message: &str) -> Vec<u8> {
-    let err_hex = escape_wat_bytes(error_message.as_bytes());
-    let err_len = error_message.len();
+  let err_hex = escape_wat_bytes(error_message.as_bytes());
+  let err_len = error_message.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -587,15 +579,15 @@ pub fn build_failing_dispose_plugin_wasm(error_message: &str) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.dispose()` enters an
 /// infinite loop so it exhausts `dispose_fuel`.
 pub fn build_infinite_dispose_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+  let wat = r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -654,13 +646,13 @@ pub fn build_infinite_dispose_plugin_wasm() -> Vec<u8> {
 )
 "#;
 
-    super::parse_v2_component_wat(wat)
+  super::parse_v2_component_wat(wat)
 }
 
 /// Builds a Component Model `.wasm` binary that initializes cleanly and traps
 /// with `unreachable` when `lifecycle.on-event` is invoked.
 pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+  let wat = r#"
 (component
   (core module $impl_mod
     (memory (export "memory") 1)
@@ -714,5 +706,5 @@ pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
 )
 "#;
 
-    super::parse_v2_component_wat(wat)
+  super::parse_v2_component_wat(wat)
 }

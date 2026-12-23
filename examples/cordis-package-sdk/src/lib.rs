@@ -71,7 +71,7 @@ pub mod wit_v2;
 /// Native host testing harness available on non-`wasm32` targets for `cargo test`.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub mod testing {
-    pub use crate::host::TestHarness;
+  pub use crate::host::TestHarness;
 }
 
 pub use alloc::collections::BTreeMap;
@@ -79,18 +79,13 @@ pub use alloc::format;
 pub use alloc::string::{String, ToString};
 pub use alloc::vec;
 pub use alloc::vec::Vec;
-pub use codec::{
-    DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded,
-    encode, encode_bounded,
-};
+pub use codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, MAX_WIRE_PAYLOAD_BYTES, decode, decode_bounded, encode, encode_bounded};
 #[cfg(feature = "runtime")]
 pub use runtime::{emit, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
-    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER,
-    SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer,
-    variables,
+  SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, env, http, kv, logger, server, ssr, timer, variables,
 };
 pub use v2::CordisPluginV2;
 
@@ -100,22 +95,22 @@ pub use v2::CordisPluginV2;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfigFieldType {
-    /// UTF-8 string value.
-    String,
-    /// Signed/unsigned integer value.
-    Int,
-    /// Floating-point number value.
-    Float,
-    /// Any numeric value (integer or float).
-    Number,
-    /// Boolean value.
-    Bool,
-    /// Sequence/array value.
-    Array,
-    /// Key-value map/object value.
-    Object,
-    /// Any value type.
-    Any,
+  /// UTF-8 string value.
+  String,
+  /// Signed/unsigned integer value.
+  Int,
+  /// Floating-point number value.
+  Float,
+  /// Any numeric value (integer or float).
+  Number,
+  /// Boolean value.
+  Bool,
+  /// Sequence/array value.
+  Array,
+  /// Key-value map/object value.
+  Object,
+  /// Any value type.
+  Any,
 }
 
 /// Per-field type and requirement specification inside [`ConfigSchema`].
@@ -123,30 +118,24 @@ pub enum ConfigFieldType {
 /// Wire-compatible via `postcard` with `cordis_package_wasm::WasmConfigFieldSchema`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigFieldSchema {
-    /// Expected configuration value type.
-    #[serde(rename = "type")]
-    pub field_type: ConfigFieldType,
-    /// Whether this field must be present and non-null.
-    #[serde(default)]
-    pub required: bool,
+  /// Expected configuration value type.
+  #[serde(rename = "type")]
+  pub field_type: ConfigFieldType,
+  /// Whether this field must be present and non-null.
+  #[serde(default)]
+  pub required: bool,
 }
 
 impl ConfigFieldSchema {
-    /// Creates an optional field schema of the given type.
-    pub const fn optional(field_type: ConfigFieldType) -> Self {
-        Self {
-            field_type,
-            required: false,
-        }
-    }
+  /// Creates an optional field schema of the given type.
+  pub const fn optional(field_type: ConfigFieldType) -> Self {
+    Self { field_type, required: false }
+  }
 
-    /// Creates a required field schema of the given type.
-    pub const fn required(field_type: ConfigFieldType) -> Self {
-        Self {
-            field_type,
-            required: true,
-        }
-    }
+  /// Creates a required field schema of the given type.
+  pub const fn required(field_type: ConfigFieldType) -> Self {
+    Self { field_type, required: true }
+  }
 }
 
 /// Declarative typed configuration schema returned by [`CordisPluginV2::schema`].
@@ -155,56 +144,41 @@ impl ConfigFieldSchema {
 /// `postcard` with `cordis_package_wasm::WasmConfigSchema`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigSchema {
-    /// Expected configuration fields keyed by name.
-    #[serde(default)]
-    pub fields: BTreeMap<String, ConfigFieldSchema>,
-    /// When `true`, reject unknown configuration keys not declared in `fields`.
-    #[serde(default)]
-    pub strict: bool,
+  /// Expected configuration fields keyed by name.
+  #[serde(default)]
+  pub fields: BTreeMap<String, ConfigFieldSchema>,
+  /// When `true`, reject unknown configuration keys not declared in `fields`.
+  #[serde(default)]
+  pub strict: bool,
 }
 
 impl ConfigSchema {
-    /// Creates an empty, non-strict [`ConfigSchema`].
-    pub fn new() -> Self {
-        Self::default()
-    }
+  /// Creates an empty, non-strict [`ConfigSchema`].
+  pub fn new() -> Self {
+    Self::default()
+  }
 
-    /// Inserts a field schema definition.
-    pub fn with_field(
-        mut self,
-        name: impl Into<String>,
-        field_type: ConfigFieldType,
-        required: bool,
-    ) -> Self {
-        self.fields.insert(
-            name.into(),
-            ConfigFieldSchema {
-                field_type,
-                required,
-            },
-        );
-        self
-    }
+  /// Inserts a field schema definition.
+  pub fn with_field(mut self, name: impl Into<String>, field_type: ConfigFieldType, required: bool) -> Self {
+    self.fields.insert(name.into(), ConfigFieldSchema { field_type, required });
+    self
+  }
 
-    /// Enables or disables strict mode (rejecting undeclared config fields).
-    pub fn with_strict(mut self, strict: bool) -> Self {
-        self.strict = strict;
-        self
-    }
+  /// Enables or disables strict mode (rejecting undeclared config fields).
+  pub fn with_strict(mut self, strict: bool) -> Self {
+    self.strict = strict;
+    self
+  }
 }
 
 /// Convenient prelude re-exporting the most commonly used plugin SDK items.
 #[cfg(feature = "runtime")]
 pub mod prelude {
-    pub use crate::{
-        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPluginV2,
-        DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HttpRequestEnvelope,
-        HttpResponseEnvelope, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP,
-        SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-        Serialize, String, ToString, Vec, decode, decode_bounded, emit, encode, encode_bounded,
-        env, export_plugin_v2, format, fs, http, kv, logger, on, on_dispose, on_reply, plugin_v2,
-        server, ssr, timer, unsubscribe, v2, variables, vec,
-    };
+  pub use crate::{
+    ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPluginV2, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HttpRequestEnvelope, HttpResponseEnvelope, MAX_WIRE_PAYLOAD_BYTES,
+    SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, String, ToString, Vec, decode, decode_bounded,
+    emit, encode, encode_bounded, env, export_plugin_v2, format, fs, http, kv, logger, on, on_dispose, on_reply, plugin_v2, server, ssr, timer, unsubscribe, v2, variables, vec,
+  };
 }
 
 /// Exports a function-based Cordis WASM plugin for `cordis:plugin@0.2.0`.

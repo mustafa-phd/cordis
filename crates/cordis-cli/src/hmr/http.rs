@@ -12,10 +12,7 @@ use tokio::sync::broadcast::error::RecvError;
 use url::{Host, Url};
 
 use super::watcher::{WasmHmr, now_ms};
-use super::{
-    HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent,
-    SSE_CONTENT_TYPE, decode_postcard, encode_postcard,
-};
+use super::{HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, POSTCARD_CONTENT_TYPE, ReloadEvent, SSE_CONTENT_TYPE, decode_postcard, encode_postcard};
 
 pub const HMR_RELOAD_ROUTE: &str = "/hmr/reload";
 pub const HMR_EVENTS_ROUTE: &str = "/hmr/events";
@@ -24,310 +21,216 @@ pub const HMR_SESSION_COOKIE_NAME: &str = "cordis_hmr_session";
 pub const JS_CONTENT_TYPE: &str = "application/javascript; charset=utf-8";
 
 pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
-    SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
 }
 
 #[derive(Clone)]
 pub struct HmrHttpControl {
-    hmr: WasmHmr,
-    auth_token: Arc<str>,
-    auth_digest: Blake3Hash,
+  hmr: WasmHmr,
+  auth_token: Arc<str>,
+  auth_digest: Blake3Hash,
 }
 
 impl HmrHttpControl {
-    pub fn new(hmr: WasmHmr) -> Self {
-        let mut bytes = [0u8; 32];
-        getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
-        Self::with_token(hmr, encode_hex_lower(&bytes))
-    }
+  pub fn new(hmr: WasmHmr) -> Self {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+    Self::with_token(hmr, encode_hex_lower(&bytes))
+  }
 
-    pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
-        let token = token.into();
-        let auth_digest = blake3_hash(token.as_bytes());
-        Self {
-            hmr,
-            auth_token: Arc::from(token),
-            auth_digest,
+  pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
+    let token = token.into();
+    let auth_digest = blake3_hash(token.as_bytes());
+    Self { hmr, auth_token: Arc::from(token), auth_digest }
+  }
+
+  pub fn auth_token(&self) -> &str {
+    &self.auth_token
+  }
+
+  pub async fn handle_ntex_request(&self, req: &web::HttpRequest, body: Bytes) -> web::HttpResponse {
+    if !is_valid_loopback_request(req) {
+      return web::HttpResponse::Forbidden().body("forbidden");
+    }
+    match (req.method().as_str(), req.path()) {
+      ("GET" | "HEAD", HMR_CLIENT_ROUTE) => self.handle_client_js(req, req.method() == "HEAD"),
+      ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => self.handle_events(req),
+      ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => self.handle_reload(req, body).await,
+      _ if !self.has_bearer(req) => web::HttpResponse::Unauthorized().body("unauthorized"),
+      _ => web::HttpResponse::NotFound().body("not found"),
+    }
+  }
+
+  fn verify(&self, tok: &str) -> bool {
+    !self.auth_token.is_empty() && !tok.is_empty() && self.auth_digest == blake3_hash(tok.as_bytes())
+  }
+
+  fn has_bearer(&self, req: &web::HttpRequest) -> bool {
+    single_hdr(req, "authorization", 4096).is_some_and(|raw| {
+      let s = raw.trim();
+      s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && self.verify(s[7..].trim_start())
+    })
+  }
+
+  fn has_cookie(&self, req: &web::HttpRequest) -> bool {
+    let (mut bytes, mut pairs) = (0usize, 0usize);
+    for v in req.headers().get_all("cookie") {
+      bytes += v.as_bytes().len();
+      let Some(raw) = (bytes <= 4096).then(|| v.to_str().ok()).flatten() else {
+        return false;
+      };
+      for (k, val) in raw.split(';').filter_map(|s| s.split_once('=')) {
+        pairs += 1;
+        if pairs > 64 {
+          return false;
         }
-    }
-
-    pub fn auth_token(&self) -> &str {
-        &self.auth_token
-    }
-
-    pub async fn handle_ntex_request(
-        &self,
-        req: &web::HttpRequest,
-        body: Bytes,
-    ) -> web::HttpResponse {
-        if !is_valid_loopback_request(req) {
-            return web::HttpResponse::Forbidden().body("forbidden");
+        if k.trim() == HMR_SESSION_COOKIE_NAME {
+          return self.verify(val.trim().trim_matches('"'));
         }
-        match (req.method().as_str(), req.path()) {
-            ("GET" | "HEAD", HMR_CLIENT_ROUTE) => {
-                self.handle_client_js(req, req.method() == "HEAD")
-            }
-            ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => {
-                self.handle_events(req)
-            }
-            ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => {
-                self.handle_reload(req, body).await
-            }
-            _ if !self.has_bearer(req) => web::HttpResponse::Unauthorized().body("unauthorized"),
-            _ => web::HttpResponse::NotFound().body("not found"),
+      }
+    }
+    false
+  }
+
+  fn handle_client_js(&self, req: &web::HttpRequest, head: bool) -> web::HttpResponse {
+    if self.auth_token.is_empty() {
+      return web::HttpResponse::Unauthorized().body("unauthorized");
+    }
+    let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
+    let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.auth_token, &opts) else {
+      return web::HttpResponse::InternalServerError().body("invalid cookie");
+    };
+    let mut r = if head { web::HttpResponse::NoContent() } else { web::HttpResponse::Ok() };
+    r.set_header("cache-control", "no-store").set_header("set-cookie", cookie);
+    if head {
+      apply_cors(&mut r, req);
+      return r.build();
+    }
+    r.set_header("content-type", JS_CONTENT_TYPE).body(HMR_CLIENT_JS)
+  }
+
+  async fn handle_reload(&self, req: &web::HttpRequest, body: Bytes) -> web::HttpResponse {
+    let ct_ok = single_hdr(req, "content-type", 256).and_then(|r| r.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE));
+    if !ct_ok {
+      return web::HttpResponse::UnsupportedMediaType().body("requires application/x-postcard");
+    }
+    let parsed = if body.is_empty() {
+      HmrReloadRequest::default()
+    } else {
+      match decode_postcard::<HmrReloadRequest>(&body) {
+        Ok(v) => v,
+        Err(e) => return web::HttpResponse::BadRequest().body(e.to_string()),
+      }
+    };
+    let results = self.hmr.reload_paths(&parsed.paths).await;
+    web::HttpResponse::Ok().set_header("content-type", POSTCARD_CONTENT_TYPE).body(encode_postcard(&HmrReloadResponse { results }).unwrap_or_default())
+  }
+
+  fn handle_events(&self, req: &web::HttpRequest) -> web::HttpResponse {
+    let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
+    let body = stream::unfold((true, rx, seq), |(first, mut rx, mut s)| async move {
+      let mk = |seq, event| HmrEventEnvelope { seq, timestamp_ms: now_ms(), event };
+      let env = if first {
+        mk(s, ReloadEvent::Connected { latest_seq: s })
+      } else {
+        match rx.recv().await {
+          Ok(env) => {
+            s = env.seq;
+            env
+          }
+          Err(RecvError::Lagged(n)) => mk(s, ReloadEvent::FullReload { reason: format!("lagged {n}") }),
+          Err(RecvError::Closed) => return None,
         }
-    }
+      };
+      Some((Ok::<Bytes, std::io::Error>(encode_sse(&env)), (false, rx, s)))
+    });
+    let mut resp = web::HttpResponse::Ok();
+    resp.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache");
+    apply_cors(&mut resp, req);
+    resp.streaming(Box::pin(body))
+  }
 
-    fn verify(&self, tok: &str) -> bool {
-        !self.auth_token.is_empty()
-            && !tok.is_empty()
-            && self.auth_digest == blake3_hash(tok.as_bytes())
+  pub fn configure_ntex(self, cfg: &mut web::ServiceConfig) {
+    for (path, route) in [(HMR_CLIENT_ROUTE, web::get()), (HMR_CLIENT_ROUTE, web::head()), (HMR_EVENTS_ROUTE, web::get()), (HMR_RELOAD_ROUTE, web::post())] {
+      let c = self.clone();
+      cfg.route(
+        path,
+        route.to(move |req: web::HttpRequest, body: Bytes| {
+          let c = c.clone();
+          async move { c.handle_ntex_request(&req, body).await }
+        }),
+      );
     }
-
-    fn has_bearer(&self, req: &web::HttpRequest) -> bool {
-        single_hdr(req, "authorization", 4096).is_some_and(|raw| {
-            let s = raw.trim();
-            s.len() >= 7
-                && s.is_char_boundary(7)
-                && s[..7].eq_ignore_ascii_case("bearer ")
-                && self.verify(s[7..].trim_start())
-        })
-    }
-
-    fn has_cookie(&self, req: &web::HttpRequest) -> bool {
-        let (mut bytes, mut pairs) = (0usize, 0usize);
-        for v in req.headers().get_all("cookie") {
-            bytes += v.as_bytes().len();
-            let Some(raw) = (bytes <= 4096).then(|| v.to_str().ok()).flatten() else {
-                return false;
-            };
-            for (k, val) in raw.split(';').filter_map(|s| s.split_once('=')) {
-                pairs += 1;
-                if pairs > 64 {
-                    return false;
-                }
-                if k.trim() == HMR_SESSION_COOKIE_NAME {
-                    return self.verify(val.trim().trim_matches('"'));
-                }
-            }
-        }
-        false
-    }
-
-    fn handle_client_js(&self, req: &web::HttpRequest, head: bool) -> web::HttpResponse {
-        if self.auth_token.is_empty() {
-            return web::HttpResponse::Unauthorized().body("unauthorized");
-        }
-        let opts = CookieOptions::new()
-            .with_path(HMR_EVENTS_ROUTE)
-            .with_same_site(SameSite::Strict);
-        let Ok(cookie) = format_set_cookie(HMR_SESSION_COOKIE_NAME, &self.auth_token, &opts) else {
-            return web::HttpResponse::InternalServerError().body("invalid cookie");
-        };
-        let mut r = if head {
-            web::HttpResponse::NoContent()
-        } else {
-            web::HttpResponse::Ok()
-        };
-        r.set_header("cache-control", "no-store")
-            .set_header("set-cookie", cookie);
-        if head {
-            apply_cors(&mut r, req);
-            return r.build();
-        }
-        r.set_header("content-type", JS_CONTENT_TYPE)
-            .body(HMR_CLIENT_JS)
-    }
-
-    async fn handle_reload(&self, req: &web::HttpRequest, body: Bytes) -> web::HttpResponse {
-        let ct_ok = single_hdr(req, "content-type", 256)
-            .and_then(|r| r.split(';').next())
-            .is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE));
-        if !ct_ok {
-            return web::HttpResponse::UnsupportedMediaType()
-                .body("requires application/x-postcard");
-        }
-        let parsed = if body.is_empty() {
-            HmrReloadRequest::default()
-        } else {
-            match decode_postcard::<HmrReloadRequest>(&body) {
-                Ok(v) => v,
-                Err(e) => return web::HttpResponse::BadRequest().body(e.to_string()),
-            }
-        };
-        let results = self.hmr.reload_paths(&parsed.paths).await;
-        web::HttpResponse::Ok()
-            .set_header("content-type", POSTCARD_CONTENT_TYPE)
-            .body(encode_postcard(&HmrReloadResponse { results }).unwrap_or_default())
-    }
-
-    fn handle_events(&self, req: &web::HttpRequest) -> web::HttpResponse {
-        let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
-        let body = stream::unfold((true, rx, seq), |(first, mut rx, mut s)| async move {
-            let mk = |seq, event| HmrEventEnvelope {
-                seq,
-                timestamp_ms: now_ms(),
-                event,
-            };
-            let env = if first {
-                mk(s, ReloadEvent::Connected { latest_seq: s })
-            } else {
-                match rx.recv().await {
-                    Ok(env) => {
-                        s = env.seq;
-                        env
-                    }
-                    Err(RecvError::Lagged(n)) => mk(
-                        s,
-                        ReloadEvent::FullReload {
-                            reason: format!("lagged {n}"),
-                        },
-                    ),
-                    Err(RecvError::Closed) => return None,
-                }
-            };
-            Some((
-                Ok::<Bytes, std::io::Error>(encode_sse(&env)),
-                (false, rx, s),
-            ))
-        });
-        let mut resp = web::HttpResponse::Ok();
-        resp.set_header("content-type", SSE_CONTENT_TYPE)
-            .set_header("cache-control", "no-cache");
-        apply_cors(&mut resp, req);
-        resp.streaming(Box::pin(body))
-    }
-
-    pub fn configure_ntex(self, cfg: &mut web::ServiceConfig) {
-        for (path, route) in [
-            (HMR_CLIENT_ROUTE, web::get()),
-            (HMR_CLIENT_ROUTE, web::head()),
-            (HMR_EVENTS_ROUTE, web::get()),
-            (HMR_RELOAD_ROUTE, web::post()),
-        ] {
-            let c = self.clone();
-            cfg.route(
-                path,
-                route.to(move |req: web::HttpRequest, body: Bytes| {
-                    let c = c.clone();
-                    async move { c.handle_ntex_request(&req, body).await }
-                }),
-            );
-        }
-    }
+  }
 }
 
 fn apply_cors(resp: &mut web::HttpResponseBuilder, req: &web::HttpRequest) {
-    if let Some(o) = single_hdr(req, "origin", 128)
-        .map(str::trim)
-        .filter(|o| is_loopback(o, false))
-    {
-        resp.set_header("access-control-allow-origin", o)
-            .set_header("access-control-allow-credentials", "true")
-            .set_header("vary", "Origin");
-    }
+  if let Some(o) = single_hdr(req, "origin", 128).map(str::trim).filter(|o| is_loopback(o, false)) {
+    resp.set_header("access-control-allow-origin", o).set_header("access-control-allow-credentials", "true").set_header("vary", "Origin");
+  }
 }
 
 fn is_valid_loopback_request(req: &web::HttpRequest) -> bool {
-    if !single_hdr(req, "host", 128).is_some_and(|h| {
-        let h = h.trim();
-        !h.is_empty()
-            && !h.contains(['/', '?', '#', '@', '\\'])
-            && is_loopback(&format!("http://{h}"), false)
-    }) {
-        return false;
+  if !single_hdr(req, "host", 128).is_some_and(|h| {
+    let h = h.trim();
+    !h.is_empty() && !h.contains(['/', '?', '#', '@', '\\']) && is_loopback(&format!("http://{h}"), false)
+  }) {
+    return false;
+  }
+  let allow_ss = matches!((req.method().as_str(), req.path()), ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE));
+  let mut saw_ss = false;
+  let mut sfs_count = 0usize;
+  for v in req.headers().get_all("sec-fetch-site") {
+    sfs_count += 1;
+    if sfs_count > 1 {
+      return false;
     }
-    let allow_ss = matches!(
-        (req.method().as_str(), req.path()),
-        ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE)
-    );
-    let mut saw_ss = false;
-    let mut sfs_count = 0usize;
-    for v in req.headers().get_all("sec-fetch-site") {
-        sfs_count += 1;
-        if sfs_count > 1 {
-            return false;
-        }
-        let Some(t) = (v.as_bytes().len() <= 32)
-            .then(|| v.to_str().ok())
-            .flatten()
-        else {
-            return false;
-        };
-        match t.trim().to_ascii_lowercase().as_str() {
-            "same-origin" | "none" => {}
-            "same-site" if allow_ss => saw_ss = true,
-            _ => return false,
-        }
+    let Some(t) = (v.as_bytes().len() <= 32).then(|| v.to_str().ok()).flatten() else {
+      return false;
+    };
+    match t.trim().to_ascii_lowercase().as_str() {
+      "same-origin" | "none" => {}
+      "same-site" if allow_ss => saw_ss = true,
+      _ => return false,
     }
-    let hdr_ok = [("origin", 128, false), ("referer", 2048, true)]
-        .into_iter()
-        .all(|(n, max, ap)| {
-            req.headers().get_all(n).all(|v| {
-                v.as_bytes().len() <= max && v.to_str().is_ok_and(|s| is_loopback(s.trim(), ap))
-            })
-        });
-    hdr_ok
-        && (!saw_ss
-            || req.headers().contains_key("origin")
-            || req.headers().contains_key("referer"))
+  }
+  let hdr_ok = [("origin", 128, false), ("referer", 2048, true)]
+    .into_iter()
+    .all(|(n, max, ap)| req.headers().get_all(n).all(|v| v.as_bytes().len() <= max && v.to_str().is_ok_and(|s| is_loopback(s.trim(), ap))));
+  hdr_ok && (!saw_ss || req.headers().contains_key("origin") || req.headers().contains_key("referer"))
 }
 
 fn is_loopback(raw: &str, allow_path: bool) -> bool {
-    let Some(url) = (!raw.contains('\\'))
-        .then(|| Url::parse(raw).ok())
-        .flatten()
-    else {
-        return false;
-    };
-    if !matches!(url.scheme(), "http" | "https")
-        || !url.username().is_empty()
-        || url.password().is_some()
-        || url.port() == Some(0)
-    {
-        return false;
-    }
-    let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
-    if after
-        .split(['/', '?', '#'])
-        .next()
-        .unwrap_or("")
-        .contains('@')
-    {
-        return false;
-    }
-    let ok = match url.host() {
-        Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
-        Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
-        Some(Host::Ipv6(Ipv6Addr::LOCALHOST)) => after.starts_with("[::1]"),
-        _ => false,
-    };
-    ok && (allow_path
-        || (url.path() == "/"
-            && url.query().is_none()
-            && url.fragment().is_none()
-            && !raw.ends_with(['/', ':', '?', '#'])))
+  let Some(url) = (!raw.contains('\\')).then(|| Url::parse(raw).ok()).flatten() else {
+    return false;
+  };
+  if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
+    return false;
+  }
+  let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
+  if after.split(['/', '?', '#']).next().unwrap_or("").contains('@') {
+    return false;
+  }
+  let ok = match url.host() {
+    Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+    Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
+    Some(Host::Ipv6(Ipv6Addr::LOCALHOST)) => after.starts_with("[::1]"),
+    _ => false,
+  };
+  ok && (allow_path || (url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !raw.ends_with(['/', ':', '?', '#'])))
 }
 
 fn single_hdr<'a>(req: &'a web::HttpRequest, name: &str, max: usize) -> Option<&'a str> {
-    let mut it = req.headers().get_all(name);
-    let v = it.next()?;
-    (it.next().is_none() && v.as_bytes().len() <= max)
-        .then(|| v.to_str().ok())
-        .flatten()
+  let mut it = req.headers().get_all(name);
+  let v = it.next()?;
+  (it.next().is_none() && v.as_bytes().len() <= max).then(|| v.to_str().ok()).flatten()
 }
 
 fn encode_sse(env: &HmrEventEnvelope) -> Bytes {
-    let val = serde_json::to_value(&env.event).unwrap_or_default();
-    let ev = val
-        .as_object()
-        .and_then(|o| o.iter().next().map(|(_, v)| v));
-    let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
-    SseEvent::new()
-        .id(env.seq.to_string())
-        .and_then(|e| e.event(env.event.event_type()))
-        .map(|e| Bytes::from(e.data(&data).into_bytes().to_vec()))
-        .unwrap_or_default()
+  let val = serde_json::to_value(&env.event).unwrap_or_default();
+  let ev = val.as_object().and_then(|o| o.iter().next().map(|(_, v)| v));
+  let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": ev }).to_string();
+  SseEvent::new().id(env.seq.to_string()).and_then(|e| e.event(env.event.event_type())).map(|e| Bytes::from(e.data(&data).into_bytes().to_vec())).unwrap_or_default()
 }
 
 #[doc(hidden)]

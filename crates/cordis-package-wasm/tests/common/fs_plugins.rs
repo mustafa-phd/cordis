@@ -3,11 +3,11 @@ use super::escape_wat_bytes;
 /// Builds a Component Model `.wasm` binary that invokes a unary `cordis:plugin/fs@0.1.0`
 /// import (`read-file`, `stat`, or `read-dir`) during `lifecycle.init` and returns its bytes.
 fn build_fs_unary_plugin_wasm(func_name: &str, virtual_path: &str) -> Vec<u8> {
-    let path_hex = escape_wat_bytes(virtual_path.as_bytes());
-    let path_len = virtual_path.len();
+  let path_hex = escape_wat_bytes(virtual_path.as_bytes());
+  let path_len = virtual_path.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/fs@0.1.0" (instance $fs
     (export "{func_name}" (func (param "virtual-path" string) (result (result (list u8) (error string)))))
@@ -81,25 +81,25 @@ fn build_fs_unary_plugin_wasm(func_name: &str, virtual_path: &str) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that reads a virtual file via `cordis:plugin/fs@0.1.0#read-file`
 /// during `lifecycle.init` and returns its bytes.
 pub fn build_fs_reader_plugin_wasm(virtual_path: &str) -> Vec<u8> {
-    build_fs_unary_plugin_wasm("read-file", virtual_path)
+  build_fs_unary_plugin_wasm("read-file", virtual_path)
 }
 
 /// Builds a Component Model v0.2.0 `.wasm` binary that stats a virtual path via
 /// `cordis:plugin/fs@0.2.0#stat` during `lifecycle.init` and returns `Ok(b"ok")` or `Err(msg)`.
 pub fn build_fs_stat_plugin_wasm(virtual_path: &str) -> Vec<u8> {
-    let path_hex = escape_wat_bytes(virtual_path.as_bytes());
-    let path_len = virtual_path.len();
+  let path_hex = escape_wat_bytes(virtual_path.as_bytes());
+  let path_len = virtual_path.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/fs@0.2.0" (instance $fs
     (type $entry-type (enum "file" "directory" "symlink" "other"))
@@ -199,20 +199,20 @@ pub fn build_fs_stat_plugin_wasm(virtual_path: &str) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model v0.2.0 `.wasm` binary that lists a virtual directory via
 /// `cordis:plugin/fs@0.2.0#read-dir` during `lifecycle.init` and returns the 4-byte LE
 /// entry count on `Ok` or propagates `Err(msg)`.
 pub fn build_fs_readdir_plugin_wasm(virtual_path: &str) -> Vec<u8> {
-    let path_hex = escape_wat_bytes(virtual_path.as_bytes());
-    let path_len = virtual_path.len();
+  let path_hex = escape_wat_bytes(virtual_path.as_bytes());
+  let path_len = virtual_path.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/fs@0.2.0" (instance $fs
     (type $entry-type (enum "file" "directory" "symlink" "other"))
@@ -307,21 +307,21 @@ pub fn build_fs_readdir_plugin_wasm(virtual_path: &str) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that writes bytes to a virtual file via
 /// `cordis:plugin/fs@0.1.0#write-file` during `lifecycle.init`.
 pub fn build_fs_writer_plugin_wasm(virtual_path: &str, data: &[u8]) -> Vec<u8> {
-    let path_hex = escape_wat_bytes(virtual_path.as_bytes());
-    let path_len = virtual_path.len();
-    let data_hex = escape_wat_bytes(data);
-    let data_len = data.len();
+  let path_hex = escape_wat_bytes(virtual_path.as_bytes());
+  let path_len = virtual_path.len();
+  let data_hex = escape_wat_bytes(data);
+  let data_len = data.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/fs@0.1.0" (instance $fs
     (export "write-file" (func (param "virtual-path" string) (param "data" (list u8)) (result (result (error string)))))
@@ -402,7 +402,7 @@ pub fn build_fs_writer_plugin_wasm(virtual_path: &str, data: &[u8]) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }

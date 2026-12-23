@@ -6,10 +6,7 @@ use std::time::Duration;
 
 use cordis_core::Context;
 use cordis_fs::Fs;
-use cordis_http::{
-    FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport,
-    NtexHttpTransport,
-};
+use cordis_http::{FetchInit, Http, HttpConfig, HttpError, HttpErrorCode, HttpResponse, HttpTransport, NtexHttpTransport};
 use futures_util::FutureExt;
 use futures_util::future::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -18,202 +15,170 @@ use tokio::sync::Notify;
 use url::Url;
 
 struct AsyncYieldTransport {
-    close_started: Arc<Notify>,
-    allow_finish: Arc<Notify>,
-    close_async_calls: Arc<AtomicUsize>,
-    sync_close_calls: Arc<AtomicUsize>,
+  close_started: Arc<Notify>,
+  allow_finish: Arc<Notify>,
+  close_async_calls: Arc<AtomicUsize>,
+  sync_close_calls: Arc<AtomicUsize>,
 }
 
 impl HttpTransport for AsyncYieldTransport {
-    fn fetch(
-        &self,
-        url: Url,
-        init: FetchInit,
-    ) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
-        Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "test", None)) })
-    }
+  fn fetch(&self, url: Url, init: FetchInit) -> BoxFuture<'static, Result<HttpResponse, HttpError>> {
+    Box::pin(async move { Err(HttpError::network(init.method, url.as_str(), "test", None)) })
+  }
 
-    fn close(&self) {
-        self.sync_close_calls.fetch_add(1, Ordering::SeqCst);
-    }
+  fn close(&self) {
+    self.sync_close_calls.fetch_add(1, Ordering::SeqCst);
+  }
 
-    fn close_async(&self) -> BoxFuture<'static, ()> {
-        self.close_async_calls.fetch_add(1, Ordering::SeqCst);
-        let close_started = Arc::clone(&self.close_started);
-        let allow_finish = Arc::clone(&self.allow_finish);
-        Box::pin(async move {
-            close_started.notify_one();
-            allow_finish.notified().await;
-        })
-    }
+  fn close_async(&self) -> BoxFuture<'static, ()> {
+    self.close_async_calls.fetch_add(1, Ordering::SeqCst);
+    let close_started = Arc::clone(&self.close_started);
+    let allow_finish = Arc::clone(&self.allow_finish);
+    Box::pin(async move {
+      close_started.notify_one();
+      allow_finish.notified().await;
+    })
+  }
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_fiber_disposal_uses_async_disposer_without_stalling_current_thread_runtime() {
-    let ctx = Context::new();
-    let fs = Arc::new(Fs::new());
-    let close_started = Arc::new(Notify::new());
-    let allow_finish = Arc::new(Notify::new());
-    let close_async_calls = Arc::new(AtomicUsize::new(0));
-    let sync_close_calls = Arc::new(AtomicUsize::new(0));
+  let ctx = Context::new();
+  let fs = Arc::new(Fs::new());
+  let close_started = Arc::new(Notify::new());
+  let allow_finish = Arc::new(Notify::new());
+  let close_async_calls = Arc::new(AtomicUsize::new(0));
+  let sync_close_calls = Arc::new(AtomicUsize::new(0));
 
-    let transport = Arc::new(AsyncYieldTransport {
-        close_started: Arc::clone(&close_started),
-        allow_finish: Arc::clone(&allow_finish),
-        close_async_calls: Arc::clone(&close_async_calls),
-        sync_close_calls: Arc::clone(&sync_close_calls),
-    });
+  let transport = Arc::new(AsyncYieldTransport {
+    close_started: Arc::clone(&close_started),
+    allow_finish: Arc::clone(&allow_finish),
+    close_async_calls: Arc::clone(&close_async_calls),
+    sync_close_calls: Arc::clone(&sync_close_calls),
+  });
 
-    let _http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
+  let _http = Http::register_with(&ctx, HttpConfig::default(), fs, transport).unwrap();
 
-    // Concurrent task on the same single-threaded `current_thread` runtime waits until
-    // `close_async` begins, sleeps briefly on the Tokio timer wheel, and then unblocks it.
-    // If disposal ran synchronously on the worker thread, this task could never run and
-    // disposal would deadlock.
-    let timer_progressed = Arc::new(AtomicBool::new(false));
-    let timer_progressed_task = Arc::clone(&timer_progressed);
-    let helper = tokio::spawn(async move {
-        close_started.notified().await;
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        timer_progressed_task.store(true, Ordering::SeqCst);
-        allow_finish.notify_one();
-    });
+  // Concurrent task on the same single-threaded `current_thread` runtime waits until
+  // `close_async` begins, sleeps briefly on the Tokio timer wheel, and then unblocks it.
+  // If disposal ran synchronously on the worker thread, this task could never run and
+  // disposal would deadlock.
+  let timer_progressed = Arc::new(AtomicBool::new(false));
+  let timer_progressed_task = Arc::clone(&timer_progressed);
+  let helper = tokio::spawn(async move {
+    close_started.notified().await;
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    timer_progressed_task.store(true, Ordering::SeqCst);
+    allow_finish.notify_one();
+  });
 
-    tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose())
-        .await
-        .expect("fiber disposal should not stall current_thread runtime")
-        .unwrap();
-    helper.await.unwrap();
+  tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("fiber disposal should not stall current_thread runtime").unwrap();
+  helper.await.unwrap();
 
-    assert!(timer_progressed.load(Ordering::SeqCst));
-    assert_eq!(close_async_calls.load(Ordering::SeqCst), 1);
-    assert_eq!(sync_close_calls.load(Ordering::SeqCst), 0);
+  assert!(timer_progressed.load(Ordering::SeqCst));
+  assert_eq!(close_async_calls.load(Ordering::SeqCst), 1);
+  assert_eq!(sync_close_calls.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn http_fiber_disposal_with_ntex_transport_completes_alongside_concurrent_timer() {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let accepted = Arc::new(AtomicUsize::new(0));
-    let accepted_srv = Arc::clone(&accepted);
-    let server = tokio::spawn(async move {
-        loop {
-            let Ok((mut sock, _)) = listener.accept().await else {
-                break;
-            };
-            accepted_srv.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                let _ = sock.read(&mut buf).await;
-                let _ = sock
-                    .write_all(
-                        b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
-                    )
-                    .await;
-                let _ = sock.flush().await;
-            });
-        }
-    });
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let addr = listener.local_addr().unwrap();
+  let accepted = Arc::new(AtomicUsize::new(0));
+  let accepted_srv = Arc::clone(&accepted);
+  let server = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      accepted_srv.fetch_add(1, Ordering::SeqCst);
+      tokio::spawn(async move {
+        let mut buf = [0u8; 1024];
+        let _ = sock.read(&mut buf).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+        let _ = sock.flush().await;
+      });
+    }
+  });
 
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    let url = format!("http://{addr}/ping");
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+  let url = format!("http://{addr}/ping");
 
-    // Verify the transport serves a real request before fiber disposal.
-    let resp = http.get(&url).send().await.unwrap();
-    assert_eq!(resp.status, 200);
-    assert_eq!(resp.text().await.unwrap(), "ok");
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+  // Verify the transport serves a real request before fiber disposal.
+  let resp = http.get(&url).send().await.unwrap();
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.text().await.unwrap(), "ok");
+  assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    let ticks = Arc::new(AtomicUsize::new(0));
-    let ticks_task = Arc::clone(&ticks);
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_task = Arc::clone(&stop);
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let ticks_task = Arc::clone(&ticks);
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_task = Arc::clone(&stop);
 
-    let ticker = tokio::spawn(async move {
-        while !stop_task.load(Ordering::SeqCst) {
-            ticks_task.fetch_add(1, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_millis(2)).await;
-        }
-    });
+  let ticker = tokio::spawn(async move {
+    while !stop_task.load(Ordering::SeqCst) {
+      ticks_task.fetch_add(1, Ordering::SeqCst);
+      tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+  });
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose())
-        .await
-        .expect("Http fiber disposal with NtexHttpTransport timed out")
-        .unwrap();
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  tokio::time::timeout(Duration::from_secs(5), ctx.fiber().dispose()).await.expect("Http fiber disposal with NtexHttpTransport timed out").unwrap();
 
-    tokio::time::sleep(Duration::from_millis(10)).await;
-    stop.store(true, Ordering::SeqCst);
-    ticker.await.unwrap();
-    assert!(ticks.load(Ordering::SeqCst) > 0);
+  tokio::time::sleep(Duration::from_millis(10)).await;
+  stop.store(true, Ordering::SeqCst);
+  ticker.await.unwrap();
+  assert!(ticks.load(Ordering::SeqCst) > 0);
 
-    // After fiber disposal closes the transport, subsequent requests must fail cleanly
-    // without opening a new connection to the still-running server.
-    let post_close_err = http.get(&url).send().await.unwrap_err();
-    assert_eq!(post_close_err.code(), Some(HttpErrorCode::NetworkError));
-    assert!(
-        post_close_err.message().contains("transport closed"),
-        "expected transport closed error, got: {}",
-        post_close_err.message()
-    );
-    assert_eq!(accepted.load(Ordering::SeqCst), 1);
+  // After fiber disposal closes the transport, subsequent requests must fail cleanly
+  // without opening a new connection to the still-running server.
+  let post_close_err = http.get(&url).send().await.unwrap_err();
+  assert_eq!(post_close_err.code(), Some(HttpErrorCode::NetworkError));
+  assert!(post_close_err.message().contains("transport closed"), "expected transport closed error, got: {}", post_close_err.message());
+  assert_eq!(accepted.load(Ordering::SeqCst), 1);
 
-    server.abort();
+  server.abort();
 }
 
 #[tokio::test(flavor = "current_thread")]
 async fn dropping_unclosed_ntex_transport_on_current_thread_runtime_does_not_block() {
-    let transport = NtexHttpTransport::with_workers(4);
+  let transport = NtexHttpTransport::with_workers(4);
 
-    let task_completed = Arc::new(AtomicBool::new(false));
-    let task_completed_inner = Arc::clone(&task_completed);
-    let concurrent = tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(5)).await;
-        task_completed_inner.store(true, Ordering::SeqCst);
-    });
+  let task_completed = Arc::new(AtomicBool::new(false));
+  let task_completed_inner = Arc::clone(&task_completed);
+  let concurrent = tokio::spawn(async move {
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    task_completed_inner.store(true, Ordering::SeqCst);
+  });
 
-    // Dropping an unclosed transport on a `current_thread` Tokio worker thread must
-    // offload OS thread joins via `Handle::try_current().spawn_blocking(...)` rather
-    // than blocking or deadlocking the runtime thread.
-    drop(transport);
+  // Dropping an unclosed transport on a `current_thread` Tokio worker thread must
+  // offload OS thread joins via `Handle::try_current().spawn_blocking(...)` rather
+  // than blocking or deadlocking the runtime thread.
+  drop(transport);
 
-    tokio::time::timeout(Duration::from_secs(5), concurrent)
-        .await
-        .expect("concurrent task stalled after dropping NtexHttpTransport")
-        .unwrap();
-    assert!(task_completed.load(Ordering::SeqCst));
+  tokio::time::timeout(Duration::from_secs(5), concurrent).await.expect("concurrent task stalled after dropping NtexHttpTransport").unwrap();
+  assert!(task_completed.load(Ordering::SeqCst));
 }
 
 #[test]
 fn sync_close_and_sync_drop_work_outside_tokio_runtime() {
-    let transport = NtexHttpTransport::with_workers(2);
-    assert!(!transport.is_closed());
-    transport.close();
-    assert!(transport.is_closed());
-    // Idempotent second synchronous close followed by Drop.
-    transport.close();
-    assert!(transport.is_closed());
+  let transport = NtexHttpTransport::with_workers(2);
+  assert!(!transport.is_closed());
+  transport.close();
+  assert!(transport.is_closed());
+  // Idempotent second synchronous close followed by Drop.
+  transport.close();
+  assert!(transport.is_closed());
 
-    // Subsequent fetch on a closed transport must fail immediately with NetworkError.
-    let err = transport
-        .fetch(
-            Url::parse("http://127.0.0.1:9/after-close").unwrap(),
-            FetchInit::default(),
-        )
-        .now_or_never()
-        .expect("closed transport fetch should resolve immediately")
-        .unwrap_err();
-    assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
-    assert!(
-        err.message().contains("transport closed"),
-        "expected transport closed error, got: {}",
-        err.message()
-    );
-    drop(transport);
+  // Subsequent fetch on a closed transport must fail immediately with NetworkError.
+  let err = transport.fetch(Url::parse("http://127.0.0.1:9/after-close").unwrap(), FetchInit::default()).now_or_never().expect("closed transport fetch should resolve immediately").unwrap_err();
+  assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
+  assert!(err.message().contains("transport closed"), "expected transport closed error, got: {}", err.message());
+  drop(transport);
 
-    // Dropping an unclosed transport outside any Tokio runtime joins inline cleanly.
-    let unclosed = NtexHttpTransport::with_workers(2);
-    assert!(!unclosed.is_closed());
-    drop(unclosed);
+  // Dropping an unclosed transport outside any Tokio runtime joins inline cleanly.
+  let unclosed = NtexHttpTransport::with_workers(2);
+  assert!(!unclosed.is_closed());
+  drop(unclosed);
 }

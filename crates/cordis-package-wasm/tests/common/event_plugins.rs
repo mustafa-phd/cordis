@@ -9,13 +9,13 @@ use super::escape_wat_bytes;
 ///   - Otherwise, forwards `(event_name, payload)` to `service#call(recorder_service, event_name, payload)`.
 /// - In `lifecycle.dispose`: returns `Ok(())`.
 pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
-    let svc_len = recorder_service.len();
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
+  let svc_len = recorder_service.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.1.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -157,27 +157,27 @@ pub fn build_event_pubsub_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that emits `topic` with the `config` bytes
 /// inside `lifecycle.init` and propagates any host error string directly as `Err(string)`.
 pub fn build_event_emit_plugin_wasm(topic: &str) -> Vec<u8> {
-    build_event_emit_plugin_wasm_with_payload(topic, &[])
+  build_event_emit_plugin_wasm_with_payload(topic, &[])
 }
 
 pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let payload_hex = escape_wat_bytes(payload);
-    let payload_len = payload.len();
-    let pages = ((payload_len + 4096) / 65536) + 4;
-    let bump_start = (2048 + payload_len + 64).max(4096);
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let payload_hex = escape_wat_bytes(payload);
+  let payload_len = payload.len();
+  let pages = ((payload_len + 4096) / 65536) + 4;
+  let bump_start = (2048 + payload_len + 64).max(4096);
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/events@0.2.0" (instance $events
     (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
@@ -258,19 +258,19 @@ pub fn build_event_emit_plugin_wasm_with_payload(topic: &str, payload: &[u8]) ->
   (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` `count` times
 /// during `lifecycle.init`, returning the host error string immediately if any call fails.
 pub fn build_event_multi_subscribe_plugin_wasm(topic: &str, count: u32) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/events@0.1.0" (instance $events
     (export "subscribe" (func (param "event-name" string) (result (result u64 (error string)))))
@@ -368,22 +368,22 @@ pub fn build_event_multi_subscribe_plugin_wasm(topic: &str, count: u32) -> Vec<u
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` in `init`
 /// and on every `on-event` records the delivery via `recorder_service#bounce`
 /// and immediately re-emits `topic`, propagating any hop-limit error.
 pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
-    let svc_len = recorder_service.len();
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
+  let svc_len = recorder_service.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.1.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -493,20 +493,20 @@ pub fn build_event_bounce_plugin_wasm(topic: &str, recorder_service: &str) -> Ve
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary whose `lifecycle.on-event(event_name, payload)`
 /// forwards `(event_name, payload)` to `cordis:plugin/service@0.1.0#call(service_name, event_name, payload)`
 /// and returns the resulting `result<list<u8>, string>` directly.
 pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
-    let svc_hex = escape_wat_bytes(service_name.as_bytes());
-    let svc_len = service_name.len();
+  let svc_hex = escape_wat_bytes(service_name.as_bytes());
+  let svc_len = service_name.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.1.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -585,9 +585,9 @@ pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that subscribes to `topic` during `init`.
@@ -596,17 +596,14 @@ pub fn build_event_forwarding_plugin_wasm(service_name: &str) -> Vec<u8> {
 /// - If `payload.len() > 0 && payload[0] == 2`: loops infinitely (OutOfFuel trap).
 /// - Otherwise: invokes `service::call(recorder_service, "record", payload)` and returns its result
 ///   (allowing the host service to return `Ok` or `Err` for `GuestError` testing).
-pub fn build_subscribed_conditional_trap_plugin_wasm(
-    topic: &str,
-    recorder_service: &str,
-) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
-    let svc_len = recorder_service.len();
+pub fn build_subscribed_conditional_trap_plugin_wasm(topic: &str, recorder_service: &str) -> Vec<u8> {
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let svc_hex = escape_wat_bytes(recorder_service.as_bytes());
+  let svc_len = recorder_service.len();
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/events@0.1.0" (instance $ev
     (export "emit" (func (param "event-name" string) (param "payload" (list u8)) (result (result (error string)))))
@@ -712,9 +709,9 @@ pub fn build_subscribed_conditional_trap_plugin_wasm(
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }
 
 /// Builds a Component Model `.wasm` binary that:
@@ -724,19 +721,19 @@ pub fn build_subscribed_conditional_trap_plugin_wasm(
 ///   `service#call("timer", "schedule", payload)` and returns its result.
 /// - In `lifecycle.dispose`: returns `Ok(())`.
 pub fn build_timer_hop_loop_plugin_wasm(topic: &str) -> Vec<u8> {
-    build_timer_hop_loop_plugin_wasm_with_payload(topic, &[])
+  build_timer_hop_loop_plugin_wasm_with_payload(topic, &[])
 }
 
 pub fn build_timer_hop_loop_plugin_wasm_with_payload(topic: &str, init_payload: &[u8]) -> Vec<u8> {
-    let topic_hex = escape_wat_bytes(topic.as_bytes());
-    let topic_len = topic.len();
-    let payload_hex = escape_wat_bytes(init_payload);
-    let payload_len = init_payload.len();
-    let pages = ((payload_len + 4096) / 65536) + 2;
-    let bump = (2048 + payload_len + 64).max(4096);
+  let topic_hex = escape_wat_bytes(topic.as_bytes());
+  let topic_len = topic.len();
+  let payload_hex = escape_wat_bytes(init_payload);
+  let payload_len = init_payload.len();
+  let pages = ((payload_len + 4096) / 65536) + 2;
+  let bump = (2048 + payload_len + 64).max(4096);
 
-    let wat = format!(
-        r#"
+  let wat = format!(
+    r#"
 (component
   (import "cordis:plugin/service@0.2.0" (instance $svc
     (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
@@ -832,7 +829,7 @@ pub fn build_timer_hop_loop_plugin_wasm_with_payload(topic: &str, init_payload: 
   (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
 )
 "#
-    );
+  );
 
-    super::parse_v2_component_wat(&wat)
+  super::parse_v2_component_wat(&wat)
 }

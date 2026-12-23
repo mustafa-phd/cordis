@@ -4,168 +4,103 @@ use std::sync::Arc;
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_example_wasmtime_plugin::{
-    PluginRequest, PluginResponse, build_demo_config, create_demo_loader, parse_profile_args,
-    resolve_compiled_plugin_wasm, resolve_guest_target_dir, run_plugin_demo,
-    sign_plugin_with_ephemeral_key,
+  PluginRequest, PluginResponse, build_demo_config, create_demo_loader, parse_profile_args, resolve_compiled_plugin_wasm, resolve_guest_target_dir, run_plugin_demo, sign_plugin_with_ephemeral_key,
 };
-use cordis_package_wasm::{
-    WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService,
-    WasmSignatureEnvelope, WasmTrustPolicy, encode_postcard,
-};
+use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, WasmTrustPolicy, encode_postcard};
 
 #[test]
 fn parses_profile_cli_flags_and_rejects_invalid_values() {
-    assert_eq!(
-        parse_profile_args::<[&str; 0], &str>([]).unwrap(),
-        WasmResourceProfile::Standard
-    );
-    assert_eq!(
-        parse_profile_args(["--profile", "minimal"]).unwrap(),
-        WasmResourceProfile::Minimal
-    );
-    assert_eq!(
-        parse_profile_args(["--profile", "standard"]).unwrap(),
-        WasmResourceProfile::Standard
-    );
-    assert_eq!(
-        parse_profile_args(["--profile", "polyglot"]).unwrap(),
-        WasmResourceProfile::Polyglot
-    );
-    assert_eq!(
-        parse_profile_args(["--profile=polyglot"]).unwrap(),
-        WasmResourceProfile::Polyglot
-    );
-    assert!(parse_profile_args(["--profile"]).is_err());
-    assert!(parse_profile_args(["--profile", "unlimited"]).is_err());
-    assert!(parse_profile_args(["--unknown"]).is_err());
+  assert_eq!(parse_profile_args::<[&str; 0], &str>([]).unwrap(), WasmResourceProfile::Standard);
+  assert_eq!(parse_profile_args(["--profile", "minimal"]).unwrap(), WasmResourceProfile::Minimal);
+  assert_eq!(parse_profile_args(["--profile", "standard"]).unwrap(), WasmResourceProfile::Standard);
+  assert_eq!(parse_profile_args(["--profile", "polyglot"]).unwrap(), WasmResourceProfile::Polyglot);
+  assert_eq!(parse_profile_args(["--profile=polyglot"]).unwrap(), WasmResourceProfile::Polyglot);
+  assert!(parse_profile_args(["--profile"]).is_err());
+  assert!(parse_profile_args(["--profile", "unlimited"]).is_err());
+  assert!(parse_profile_args(["--unknown"]).is_err());
 }
 
 #[tokio::test]
 async fn runs_compiled_wasm32_wasip2_v0_2_0_guest_with_typed_config_and_postcard_rpc() {
-    for profile in [
-        WasmResourceProfile::Minimal,
-        WasmResourceProfile::Standard,
-        WasmResourceProfile::Polyglot,
-    ] {
-        let (local_reply, rpc_reply) = run_plugin_demo(profile)
-            .await
-            .unwrap_or_else(|err| panic!("wasmtime plugin demo failed for {profile}: {err}"));
+  for profile in [WasmResourceProfile::Minimal, WasmResourceProfile::Standard, WasmResourceProfile::Polyglot] {
+    let (local_reply, rpc_reply) = run_plugin_demo(profile).await.unwrap_or_else(|err| panic!("wasmtime plugin demo failed for {profile}: {err}"));
 
-        assert_eq!(
-            local_reply,
-            PluginResponse {
-                greeting: "Welcome, Cordis!".to_owned(),
-                count: 42,
-                plugin: "cordis-example-wasm-plugin".to_owned(),
-            }
-        );
-        assert_eq!(
-            rpc_reply,
-            PluginResponse {
-                greeting: "Hello from Wasmtime host, Wasmtime!".to_owned(),
-                count: 10,
-                plugin: "host-greeter-rpc".to_owned(),
-            }
-        );
-    }
+    assert_eq!(local_reply, PluginResponse { greeting: "Welcome, Cordis!".to_owned(), count: 42, plugin: "cordis-example-wasm-plugin".to_owned() });
+    assert_eq!(rpc_reply, PluginResponse { greeting: "Hello from Wasmtime host, Wasmtime!".to_owned(), count: 10, plugin: "host-greeter-rpc".to_owned() });
+  }
 }
 
 #[tokio::test]
 async fn enforces_inject_capability_scoping_on_compiled_guest() {
-    let ctx = Context::new();
-    let greeter = Arc::new(WasmRpcService::new_sync("greeter", |_method, _payload| {
-        encode_postcard(&"ok").map_err(|err| err.to_string())
-    }));
-    ctx.provide_named("greeter", greeter).unwrap();
+  let ctx = Context::new();
+  let greeter = Arc::new(WasmRpcService::new_sync("greeter", |_method, _payload| encode_postcard(&"ok").map_err(|err| err.to_string())));
+  ctx.provide_named("greeter", greeter).unwrap();
 
-    let wasm_path = resolve_compiled_plugin_wasm().unwrap();
-    let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
-    let loader = create_demo_loader(WasmResourceProfile::Standard, trusted_key).unwrap();
-    let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
-    let observer = WasmPluginObserver::new();
-    // Omit "greeter" from Inject to verify the host denies the capability call.
-    let component =
-        loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
+  let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+  let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
+  let loader = create_demo_loader(WasmResourceProfile::Standard, trusted_key).unwrap();
+  let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
+  let observer = WasmPluginObserver::new();
+  // Omit "greeter" from Inject to verify the host denies the capability call.
+  let component = loader.into_component_with_observer(compiled, Inject::empty(), Some(observer.clone()));
 
-    let plugin_config = build_demo_config("Hello");
-    let fiber = ctx
-        .components()
-        .use_component_with(component, Arc::new(plugin_config), FiberOptions::default())
-        .unwrap();
+  let plugin_config = build_demo_config("Hello");
+  let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default()).unwrap();
 
-    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-    let handle = observer.latest_handle().expect("plugin handle");
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = observer.latest_handle().expect("plugin handle");
 
-    let req = PluginRequest {
-        name: "Blocked".to_owned(),
-        count: 1,
-    };
-    let err = handle
-        .call_event("host_greet", encode_postcard(&req).unwrap())
-        .await
-        .expect_err("host_greet must be denied without Inject(\"greeter\")");
-    assert!(
-        err.to_string().contains("capability denied"),
-        "expected capability denied error, got: {err}"
-    );
+  let req = PluginRequest { name: "Blocked".to_owned(), count: 1 };
+  let err = handle.call_event("host_greet", encode_postcard(&req).unwrap()).await.expect_err("host_greet must be denied without Inject(\"greeter\")");
+  assert!(err.to_string().contains("capability denied"), "expected capability denied error, got: {err}");
 
-    fiber.dispose().await.unwrap();
-    assert!(observer.drop_tracker().all_dropped());
+  fiber.dispose().await.unwrap();
+  assert!(observer.drop_tracker().all_dropped());
 }
 
 #[test]
 fn resolve_guest_target_dir_falls_back_when_unset_or_empty() {
-    let guest_dir = Path::new("/workspace/examples/wasm-plugin");
-    let expected = guest_dir.join("target");
+  let guest_dir = Path::new("/workspace/examples/wasm-plugin");
+  let expected = guest_dir.join("target");
 
-    assert_eq!(resolve_guest_target_dir(guest_dir, None), expected);
-    assert_eq!(
-        resolve_guest_target_dir(guest_dir, Some(OsStr::new(""))),
-        expected
-    );
+  assert_eq!(resolve_guest_target_dir(guest_dir, None), expected);
+  assert_eq!(resolve_guest_target_dir(guest_dir, Some(OsStr::new(""))), expected);
 }
 
 #[test]
 fn resolve_guest_target_dir_preserves_relative_and_absolute_paths() {
-    let guest_dir = Path::new("/workspace/examples/wasm-plugin");
+  let guest_dir = Path::new("/workspace/examples/wasm-plugin");
 
-    assert_eq!(
-        resolve_guest_target_dir(guest_dir, Some(OsStr::new("custom-target"))),
-        PathBuf::from("custom-target")
-    );
-    assert_eq!(
-        resolve_guest_target_dir(guest_dir, Some(OsStr::new("/tmp/cordis-custom-target"))),
-        PathBuf::from("/tmp/cordis-custom-target")
-    );
+  assert_eq!(resolve_guest_target_dir(guest_dir, Some(OsStr::new("custom-target"))), PathBuf::from("custom-target"));
+  assert_eq!(resolve_guest_target_dir(guest_dir, Some(OsStr::new("/tmp/cordis-custom-target"))), PathBuf::from("/tmp/cordis-custom-target"));
 }
 
 #[tokio::test]
 async fn enforces_strict_ml_dsa_65_verification_policy() {
-    let wasm_path = resolve_compiled_plugin_wasm().unwrap();
-    let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
-    let loader = create_demo_loader(WasmResourceProfile::Polyglot, trusted_key).unwrap();
-    assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
-    assert_eq!(loader.limits().max_wasm_module_bytes, 64 * 1024 * 1024);
+  let wasm_path = resolve_compiled_plugin_wasm().unwrap();
+  let trusted_key = sign_plugin_with_ephemeral_key(&wasm_path).unwrap();
+  let loader = create_demo_loader(WasmResourceProfile::Polyglot, trusted_key).unwrap();
+  assert_eq!(loader.trust_policy(), WasmTrustPolicy::Strict);
+  assert_eq!(loader.limits().max_wasm_module_bytes, 64 * 1024 * 1024);
 
-    // A strict loader without the trusted key must reject the signed artifact.
-    let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
-    assert_eq!(untrusted_loader.trust_policy(), WasmTrustPolicy::Strict);
-    match untrusted_loader.compile_file_async(&wasm_path).await {
-        Err(WasmHostError::UntrustedKey { .. }) => {}
-        Err(other) => panic!("expected UntrustedKey, got: {other}"),
-        Ok(_) => panic!("strict loader without trusted key must reject signed artifact"),
-    }
+  // A strict loader without the trusted key must reject the signed artifact.
+  let untrusted_loader = WasmPluginLoader::with_defaults().unwrap();
+  assert_eq!(untrusted_loader.trust_policy(), WasmTrustPolicy::Strict);
+  match untrusted_loader.compile_file_async(&wasm_path).await {
+    Err(WasmHostError::UntrustedKey { .. }) => {}
+    Err(other) => panic!("expected UntrustedKey, got: {other}"),
+    Ok(_) => panic!("strict loader without trusted key must reject signed artifact"),
+  }
 
-    // A strict loader must reject an unsigned copy with MissingSignature.
-    let unsigned_copy =
-        std::env::temp_dir().join(format!("cordis-unsigned-test-{}.wasm", std::process::id()));
-    let _ = std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&unsigned_copy));
-    std::fs::copy(&wasm_path, &unsigned_copy).unwrap();
-    let missing_res = loader.compile_file_async(&unsigned_copy).await;
-    let _ = std::fs::remove_file(&unsigned_copy);
-    match missing_res {
-        Err(WasmHostError::MissingSignature { .. }) => {}
-        Err(other) => panic!("expected MissingSignature, got: {other}"),
-        Ok(_) => panic!("strict loader must reject unsigned .wasm without .wasm.sig"),
-    }
+  // A strict loader must reject an unsigned copy with MissingSignature.
+  let unsigned_copy = std::env::temp_dir().join(format!("cordis-unsigned-test-{}.wasm", std::process::id()));
+  let _ = std::fs::remove_file(WasmSignatureEnvelope::sidecar_path_for(&unsigned_copy));
+  std::fs::copy(&wasm_path, &unsigned_copy).unwrap();
+  let missing_res = loader.compile_file_async(&unsigned_copy).await;
+  let _ = std::fs::remove_file(&unsigned_copy);
+  match missing_res {
+    Err(WasmHostError::MissingSignature { .. }) => {}
+    Err(other) => panic!("expected MissingSignature, got: {other}"),
+    Ok(_) => panic!("strict loader must reject unsigned .wasm without .wasm.sig"),
+  }
 }

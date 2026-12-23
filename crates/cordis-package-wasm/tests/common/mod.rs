@@ -24,52 +24,51 @@ static TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
 pub struct TempDir(PathBuf);
 
 impl TempDir {
-    pub fn new(label: &str) -> Self {
-        let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp test directory");
-        Self(dir)
-    }
+  pub fn new(label: &str) -> Self {
+    let id = TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("cordis-wasm-{label}-{}-{id}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp test directory");
+    Self(dir)
+  }
 
-    pub fn path(&self) -> &Path {
-        &self.0
-    }
+  pub fn path(&self) -> &Path {
+    &self.0
+  }
 }
 
 impl Deref for TempDir {
-    type Target = Path;
+  type Target = Path;
 
-    fn deref(&self) -> &Self::Target {
-        &self.0
-    }
+  fn deref(&self) -> &Self::Target {
+    &self.0
+  }
 }
 
 impl AsRef<Path> for TempDir {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
+  fn as_ref(&self) -> &Path {
+    &self.0
+  }
 }
 
 impl AsRef<std::ffi::OsStr> for TempDir {
-    fn as_ref(&self) -> &std::ffi::OsStr {
-        self.0.as_os_str()
-    }
+  fn as_ref(&self) -> &std::ffi::OsStr {
+    self.0.as_os_str()
+  }
 }
 
 impl Drop for TempDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
-    }
+  fn drop(&mut self) {
+    let _ = std::fs::remove_dir_all(&self.0);
+  }
 }
 
 pub(super) fn escape_wat_bytes(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 3);
-    for &b in bytes {
-        out.push_str(&format!("\\{b:02x}"));
-    }
-    out
+  let mut out = String::with_capacity(bytes.len() * 3);
+  for &b in bytes {
+    out.push_str(&format!("\\{b:02x}"));
+  }
+  out
 }
 
 pub const V2_TYPES_WAT: &str = r#"
@@ -159,59 +158,45 @@ pub const V2_EXTRA_CORE_EXPORTS_WAT: &str = r#"
 /// Upgrades a standard Cordis component WAT fixture to `cordis:plugin@0.2.0`
 /// and compiles it to WASM bytes.
 pub fn parse_v2_component_wat(wat: &str) -> Vec<u8> {
-    let mut s = wat.replace("@0.1.0", "@0.2.0");
-    // Insert v0.2.0 type definitions right after `(component`.
-    let comp_idx = s.find("(component").expect("component root");
-    let insert_pos = comp_idx + "(component".len();
-    s.insert_str(insert_pos, V2_TYPES_WAT);
+  let mut s = wat.replace("@0.1.0", "@0.2.0");
+  // Insert v0.2.0 type definitions right after `(component`.
+  let comp_idx = s.find("(component").expect("component root");
+  let insert_pos = comp_idx + "(component".len();
+  s.insert_str(insert_pos, V2_TYPES_WAT);
 
-    // Upgrade init config parameter type from `(list u8)` to `(list $config-entry)`.
-    s = s.replace(
-        "(param \"config\" (list u8))",
-        "(param \"config\" (list $config-entry))",
-    );
+  // Upgrade init config parameter type from `(list u8)` to `(list $config-entry)`.
+  s = s.replace("(param \"config\" (list u8))", "(param \"config\" (list $config-entry))");
 
-    // Insert the 4 v0.2.0 core stub funcs right before `(func (export "dispose")`.
-    let dispose_core = "(func (export \"dispose\")";
-    let pos = s.find(dispose_core).expect("core dispose export");
-    s.insert_str(pos, V2_EXTRA_CORE_EXPORTS_WAT);
+  // Insert the 4 v0.2.0 core stub funcs right before `(func (export "dispose")`.
+  let dispose_core = "(func (export \"dispose\")";
+  let pos = s.find(dispose_core).expect("core dispose export");
+  s.insert_str(pos, V2_EXTRA_CORE_EXPORTS_WAT);
 
-    // Detect the core instance, memory, and realloc names from the dispose canon lift.
-    let lift_marker = "(canon lift (core func ";
-    let dispose_lift_idx = s.rfind("\"dispose\")").expect("canon lift for dispose");
-    let lift_start = s[..dispose_lift_idx]
-        .rfind(lift_marker)
-        .expect("canon lift prefix");
-    let lift_line_end = s[dispose_lift_idx..]
-        .find('\n')
-        .map(|o| dispose_lift_idx + o)
-        .unwrap_or(s.len());
-    let lift_snippet = &s[lift_start..lift_line_end];
-    // e.g. `(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))`
-    let after_core_func = &lift_snippet[lift_marker.len()..];
-    let inst_name = after_core_func
-        .split_whitespace()
-        .next()
-        .expect("core instance name");
-    let mem_tail = lift_snippet
-        .find("(memory ")
-        .map(|i| &lift_snippet[i..])
-        .unwrap_or("(memory $memory) (realloc $realloc))");
-    // Strip trailing `)`s of `(canon lift ...)` / `(func ...)` while keeping `(realloc $name)` closed.
-    let mut mem_realloc = format!("{})", mem_tail.trim_end().trim_end_matches(')'));
-    if !mem_realloc.contains("(realloc ") {
-        let realloc_opt = s
-            .find("(realloc ")
-            .and_then(|i| {
-                let tail = &s[i..];
-                tail.find(')').map(|end| &tail[..=end])
-            })
-            .unwrap_or("(realloc $realloc)");
-        mem_realloc = format!("{mem_realloc} {realloc_opt}");
-    }
+  // Detect the core instance, memory, and realloc names from the dispose canon lift.
+  let lift_marker = "(canon lift (core func ";
+  let dispose_lift_idx = s.rfind("\"dispose\")").expect("canon lift for dispose");
+  let lift_start = s[..dispose_lift_idx].rfind(lift_marker).expect("canon lift prefix");
+  let lift_line_end = s[dispose_lift_idx..].find('\n').map(|o| dispose_lift_idx + o).unwrap_or(s.len());
+  let lift_snippet = &s[lift_start..lift_line_end];
+  // e.g. `(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))`
+  let after_core_func = &lift_snippet[lift_marker.len()..];
+  let inst_name = after_core_func.split_whitespace().next().expect("core instance name");
+  let mem_tail = lift_snippet.find("(memory ").map(|i| &lift_snippet[i..]).unwrap_or("(memory $memory) (realloc $realloc))");
+  // Strip trailing `)`s of `(canon lift ...)` / `(func ...)` while keeping `(realloc $name)` closed.
+  let mut mem_realloc = format!("{})", mem_tail.trim_end().trim_end_matches(')'));
+  if !mem_realloc.contains("(realloc ") {
+    let realloc_opt = s
+      .find("(realloc ")
+      .and_then(|i| {
+        let tail = &s[i..];
+        tail.find(')').map(|end| &tail[..=end])
+      })
+      .unwrap_or("(realloc $realloc)");
+    mem_realloc = format!("{mem_realloc} {realloc_opt}");
+  }
 
-    let extra_lifts = format!(
-        r#"
+  let extra_lifts = format!(
+    r#"
   (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string)))
     (canon lift (core func {inst_name} "on-http-request") {mem_realloc})
   )
@@ -225,27 +210,25 @@ pub fn parse_v2_component_wat(wat: &str) -> Vec<u8> {
     (canon lift (core func {inst_name} "on-ssr-slot") {mem_realloc})
   )
 "#
-    );
+  );
 
-    // Insert extra lifts right before `(func $lifted_dispose` (or whatever func wraps dispose).
-    let func_start = s[..lift_start]
-        .rfind("(func ")
-        .expect("lifted dispose func");
-    s.insert_str(func_start, &extra_lifts);
+  // Insert extra lifts right before `(func $lifted_dispose` (or whatever func wraps dispose).
+  let func_start = s[..lift_start].rfind("(func ").expect("lifted dispose func");
+  s.insert_str(func_start, &extra_lifts);
 
-    // Insert extra lifecycle instance exports right before `(export "dispose"`.
-    let export_dispose = "(export \"dispose\"";
-    let exp_pos = s.rfind(export_dispose).expect("lifecycle dispose export");
-    s.insert_str(
-        exp_pos,
-        r#"(export "on-http-request" (func $lifted_on_http_request))
+  // Insert extra lifecycle instance exports right before `(export "dispose"`.
+  let export_dispose = "(export \"dispose\"";
+  let exp_pos = s.rfind(export_dispose).expect("lifecycle dispose export");
+  s.insert_str(
+    exp_pos,
+    r#"(export "on-http-request" (func $lifted_on_http_request))
     (export "on-fs-watch" (func $lifted_on_fs_watch))
     (export "on-ssr-head" (func $lifted_on_ssr_head))
     (export "on-ssr-slot" (func $lifted_on_ssr_slot))
     "#,
-    );
+  );
 
-    wat::parse_str(&s).unwrap_or_else(|e| panic!("valid v0.2.0 component WAT failed: {e}\n{s}"))
+  wat::parse_str(&s).unwrap_or_else(|e| panic!("valid v0.2.0 component WAT failed: {e}\n{s}"))
 }
 
 static E2E_V2_BUILD_LOCK: Mutex<()> = Mutex::new(());
@@ -253,88 +236,68 @@ static HAS_WASM32_WASIP2: OnceLock<bool> = OnceLock::new();
 static E2E_V2_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
 
 pub fn has_wasm32_wasip2_target() -> bool {
-    *HAS_WASM32_WASIP2.get_or_init(|| {
-        if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
-            && output.status.success()
-        {
-            let sysroot = String::from_utf8_lossy(&output.stdout);
-            let target_dir = Path::new(sysroot.trim())
-                .join("lib")
-                .join("rustlib")
-                .join("wasm32-wasip2");
-            if target_dir.is_dir() {
-                return true;
-            }
-        }
-        if let Ok(output) = Command::new("rustup")
-            .args(["target", "list", "--installed"])
-            .output()
-            && output.status.success()
-        {
-            let installed = String::from_utf8_lossy(&output.stdout);
-            return installed.lines().any(|line| line.trim() == "wasm32-wasip2");
-        }
-        false
-    })
+  *HAS_WASM32_WASIP2.get_or_init(|| {
+    if let Ok(output) = Command::new("rustc").args(["--print", "sysroot"]).output()
+      && output.status.success()
+    {
+      let sysroot = String::from_utf8_lossy(&output.stdout);
+      let target_dir = Path::new(sysroot.trim()).join("lib").join("rustlib").join("wasm32-wasip2");
+      if target_dir.is_dir() {
+        return true;
+      }
+    }
+    if let Ok(output) = Command::new("rustup").args(["target", "list", "--installed"]).output()
+      && output.status.success()
+    {
+      let installed = String::from_utf8_lossy(&output.stdout);
+      return installed.lines().any(|line| line.trim() == "wasm32-wasip2");
+    }
+    false
+  })
 }
 
 pub fn ensure_wasm32_wasip2_target() {
-    assert!(
-        has_wasm32_wasip2_target(),
-        "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. \
+  assert!(
+    has_wasm32_wasip2_target(),
+    "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. \
          Install it with: `rustup target add wasm32-wasip2`"
-    );
+  );
 }
 
 pub fn compiled_e2e_guest_v2_wasm() -> PathBuf {
-    ensure_wasm32_wasip2_target();
-    if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return path.clone();
-    }
-    let _guard = E2E_V2_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-    if let Some(path) = E2E_V2_WASM_PATH.get() {
-        return path.clone();
-    }
+  ensure_wasm32_wasip2_target();
+  if let Some(path) = E2E_V2_WASM_PATH.get() {
+    return path.clone();
+  }
+  let _guard = E2E_V2_BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+  if let Some(path) = E2E_V2_WASM_PATH.get() {
+    return path.clone();
+  }
 
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let guest_dir = manifest_dir.join("tests").join("e2e_guest");
-    let guest_manifest = guest_dir.join("Cargo.toml");
-    let target_dir = manifest_dir
-        .parent()
-        .and_then(Path::parent)
-        .expect("workspace root")
-        .join("target")
-        .join("e2e-guest-v2-target");
+  let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+  let guest_dir = manifest_dir.join("tests").join("e2e_guest");
+  let guest_manifest = guest_dir.join("Cargo.toml");
+  let target_dir = manifest_dir.parent().and_then(Path::parent).expect("workspace root").join("target").join("e2e-guest-v2-target");
 
-    let status = Command::new("cargo")
-        .arg("build")
-        .arg("--release")
-        .arg("--locked")
-        .arg("--features")
-        .arg("v2")
-        .arg("--manifest-path")
-        .arg(&guest_manifest)
-        .arg("--target")
-        .arg("wasm32-wasip2")
-        .arg("--target-dir")
-        .arg(&target_dir)
-        .status()
-        .expect("spawn cargo build for e2e_guest v2");
-    assert!(
-        status.success(),
-        "failed to build e2e_guest --features v2 for wasm32-wasip2: {status}"
-    );
+  let status = Command::new("cargo")
+    .arg("build")
+    .arg("--release")
+    .arg("--locked")
+    .arg("--features")
+    .arg("v2")
+    .arg("--manifest-path")
+    .arg(&guest_manifest)
+    .arg("--target")
+    .arg("wasm32-wasip2")
+    .arg("--target-dir")
+    .arg(&target_dir)
+    .status()
+    .expect("spawn cargo build for e2e_guest v2");
+  assert!(status.success(), "failed to build e2e_guest --features v2 for wasm32-wasip2: {status}");
 
-    let wasm_path = target_dir
-        .join("wasm32-wasip2")
-        .join("release")
-        .join("cordis_wasm_e2e_guest.wasm");
-    assert!(
-        wasm_path.exists(),
-        "expected compiled e2e_guest v2 wasm at {}",
-        wasm_path.display()
-    );
+  let wasm_path = target_dir.join("wasm32-wasip2").join("release").join("cordis_wasm_e2e_guest.wasm");
+  assert!(wasm_path.exists(), "expected compiled e2e_guest v2 wasm at {}", wasm_path.display());
 
-    let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
-    wasm_path
+  let _ = E2E_V2_WASM_PATH.set(wasm_path.clone());
+  wasm_path
 }
