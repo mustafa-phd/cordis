@@ -418,17 +418,32 @@ fn response_meta_lifecycle_hook_sharing_and_for_request_isolation() {
   assert_eq!(sync_meta.status(), Some(404));
   assert_eq!(sync_meta.headers(), vec![("cache-control".into(), "private, max-age=10".into())]);
 
-  // RenderOptions::for_request config preservation & ResponseMeta isolation
+  // RenderOptions::for_request config preservation, per-request CSP nonce rotation & ResponseMeta isolation
   let mut base = RenderOptions::new().with_nonce("req-nonce").with_error_mode(ErrorMode::Strict).with_error_fallback(|e| format!("<p>{e}</p>"));
   base.streaming_mode = StreamingMode::InOrder;
   base.boundary_timeout = Some(Duration::from_secs(7));
   base.render_timeout = Some(Duration::from_secs(21));
+  assert_eq!(base.nonce.as_deref(), Some("req-nonce"));
+  assert_eq!(base.nonce_policy, NoncePolicy::PerRequest);
   assert!(base.response.set_status(418) && base.response.insert_header("x-base", "1"));
   base.response.seal();
 
   let req_a = base.for_request();
   let req_b = base.for_request();
-  assert_eq!(req_a.nonce.as_deref(), Some("req-nonce"));
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let na = req_a.nonce.as_deref().expect("fresh nonce for req_a");
+    let nb = req_b.nonce.as_deref().expect("fresh nonce for req_b");
+    assert_ne!(na, "req-nonce");
+    assert_ne!(nb, "req-nonce");
+    assert_ne!(na, nb);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(na).unwrap().len(), 16);
+    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(nb).unwrap().len(), 16);
+  }
+  let explicit_single = base.for_request().with_nonce("single-render-nonce");
+  assert_eq!(explicit_single.nonce.as_deref(), Some("single-render-nonce"));
+  let disabled = base.clone().with_nonce_policy(NoncePolicy::Disabled).for_request();
+  assert_eq!(disabled.nonce, None);
   assert_eq!(req_a.error_mode, ErrorMode::Strict);
   assert_eq!(req_a.streaming_mode, StreamingMode::InOrder);
   assert_eq!(req_a.boundary_timeout, Some(Duration::from_secs(7)));

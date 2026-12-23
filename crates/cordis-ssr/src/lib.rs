@@ -2,6 +2,8 @@
 
 mod escape;
 
+#[cfg(not(target_arch = "wasm32"))]
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
 use cordis_core::{
@@ -575,9 +577,28 @@ impl ResponseMeta {
   }
 }
 
+/// Controls how [`RenderOptions::for_request`] populates per-request CSP nonces.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NoncePolicy {
+  /// Generate a fresh 128-bit cryptographic nonce on every [`RenderOptions::for_request`] call.
+  #[default]
+  PerRequest,
+  /// Do not generate a nonce automatically in [`RenderOptions::for_request`].
+  Disabled,
+}
+
+/// Generates a fresh 128-bit cryptographic CSP nonce encoded as URL-safe base64 without padding.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn generate_csp_nonce() -> String {
+  let mut bytes = [0u8; 16];
+  getrandom::fill(&mut bytes).expect("OS CSPRNG failed");
+  URL_SAFE_NO_PAD.encode(bytes)
+}
+
 #[derive(Clone)]
 pub struct RenderOptions {
   pub nonce: Option<String>,
+  pub nonce_policy: NoncePolicy,
   pub error_mode: ErrorMode,
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
@@ -589,6 +610,7 @@ impl fmt::Debug for RenderOptions {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("RenderOptions")
       .field("nonce", &self.nonce)
+      .field("nonce_policy", &self.nonce_policy)
       .field("error_mode", &self.error_mode)
       .field("streaming_mode", &self.streaming_mode)
       .field("boundary_timeout", &self.boundary_timeout)
@@ -602,6 +624,7 @@ impl Default for RenderOptions {
   fn default() -> Self {
     Self {
       nonce: None,
+      nonce_policy: NoncePolicy::PerRequest,
       error_mode: ErrorMode::Fallback,
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
@@ -619,6 +642,10 @@ impl RenderOptions {
     self.nonce = Some(n.into());
     self
   }
+  pub fn with_nonce_policy(mut self, policy: NoncePolicy) -> Self {
+    self.nonce_policy = policy;
+    self
+  }
   pub fn with_error_mode(mut self, m: ErrorMode) -> Self {
     self.error_mode = m;
     self
@@ -634,6 +661,21 @@ impl RenderOptions {
   pub fn for_request(&self) -> Self {
     let mut copy = self.clone();
     copy.response = ResponseMeta::new();
+    match self.nonce_policy {
+      NoncePolicy::PerRequest => {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          copy.nonce = Some(generate_csp_nonce());
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          copy.nonce = None;
+        }
+      }
+      NoncePolicy::Disabled => {
+        copy.nonce = None;
+      }
+    }
     copy
   }
 }
