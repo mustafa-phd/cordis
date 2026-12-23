@@ -1,8 +1,7 @@
 //! Streaming `Suspense` engine (`OutOfOrder` and JS-free `InOrder`), buffered `render_to_string`, and HTML writer.
 
-use crate::codec::write_base64;
 use crate::escape::*;
-use crate::{ClientDirective, FALLBACK, HeadCollector, HeadKey, Html, SsrError, raw};
+use crate::{ClientDirective, FALLBACK, HeadCollector, HeadKey, Html, SsrError, raw, write_base64};
 use bytes::Bytes;
 use cordis_core::lock::lock;
 use futures_util::{
@@ -95,8 +94,7 @@ impl ResponseMeta {
     g.status = Some(status);
     true
   }
-  pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
-    let name = name.into();
+  fn push_header(&self, name: String, value: String, replace: bool) -> bool {
     if name.is_empty() {
       return false;
     }
@@ -104,21 +102,19 @@ impl ResponseMeta {
     if g.sealed {
       return false;
     }
-    g.headers.retain(|op| !op.name().eq_ignore_ascii_case(&name));
-    g.headers.push(HeaderOp::Set(name, value.into()));
+    if replace {
+      g.headers.retain(|op| !op.name().eq_ignore_ascii_case(&name));
+      g.headers.push(HeaderOp::Set(name, value));
+    } else {
+      g.headers.push(HeaderOp::Append(name, value));
+    }
     true
   }
+  pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
+    self.push_header(name.into(), value.into(), true)
+  }
   pub fn append_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
-    let name = name.into();
-    if name.is_empty() {
-      return false;
-    }
-    let mut g = lock(&self.0);
-    if g.sealed {
-      return false;
-    }
-    g.headers.push(HeaderOp::Append(name, value.into()));
-    true
+    self.push_header(name.into(), value.into(), false)
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     if !(300..=399).contains(&status) {
@@ -219,15 +215,9 @@ impl RenderOptions {
     self
   }
   pub fn for_request(&self) -> Self {
-    Self {
-      nonce: self.nonce.clone(),
-      error_mode: self.error_mode,
-      streaming_mode: self.streaming_mode,
-      boundary_timeout: self.boundary_timeout,
-      render_timeout: self.render_timeout,
-      error_fallback: self.error_fallback.clone(),
-      response: ResponseMeta::new(),
-    }
+    let mut copy = self.clone();
+    copy.response = ResponseMeta::new();
+    copy
   }
 }
 
@@ -246,37 +236,32 @@ type Pend = (Vec<PendItem>, u64);
 type InFlight = FuturesUnordered<BoxFuture<'static, (u64, Result<Html, SsrError>)>>;
 type HeadState = (HeadCollector, Option<usize>);
 
-pub(crate) async fn await_head_hook<F: std::future::Future<Output = Vec<Html>>>(fut: F, opts: &RenderOptions, idx: usize) -> Result<Vec<Html>, SsrError> {
+async fn await_timeout<T, F: std::future::Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &str, id: u64) -> Result<T, SsrError> {
   #[cfg(not(target_arch = "wasm32"))]
   if tokio::runtime::Handle::try_current().is_ok()
-    && let Some(dur) = opts.boundary_timeout.into_iter().chain(opts.render_timeout).min()
+    && let Some(dur) = boundary.into_iter().chain(rem).min()
   {
-    let err = || SsrError::Timeout(format!("head hook {idx} timeout ({}ms)", dur.as_millis()));
-    if dur.is_zero() && opts.render_timeout == Some(Duration::ZERO) {
+    let err = || SsrError::Timeout(format!("{label} {id} timeout ({}ms)", dur.as_millis()));
+    if dur.is_zero() && rem == Some(Duration::ZERO) {
       return Err(err());
     }
-    return tokio::time::timeout(dur, fut).await.map_err(|_| err());
+    return tokio::time::timeout(dur, fut).await.unwrap_or_else(|_| Err(err()));
   }
   #[cfg(target_arch = "wasm32")]
-  let _ = (opts, idx);
-  Ok(fut.await)
+  let _ = (boundary, rem, label, id);
+  fut.await
+}
+
+pub(crate) async fn await_head_hook<F: std::future::Future<Output = Vec<Html>>>(fut: F, opts: &RenderOptions, idx: usize) -> Result<Vec<Html>, SsrError> {
+  await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", idx as u64).await
 }
 
 async fn await_to(fut: SuspFut, to: To, id: u64) -> Result<Html, SsrError> {
   #[cfg(not(target_arch = "wasm32"))]
-  if tokio::runtime::Handle::try_current().is_ok() {
-    let o = to.1.map(|t| t.saturating_duration_since(tokio::time::Instant::now()));
-    if let Some(dur) = to.0.into_iter().chain(o).min() {
-      let err = || SsrError::Timeout(format!("boundary {id} timeout ({}ms)", dur.as_millis()));
-      if dur.is_zero() && o == Some(Duration::ZERO) {
-        return Err(err());
-      }
-      return tokio::time::timeout(dur, fut).await.unwrap_or_else(|_| Err(err()));
-    }
-  }
+  let rem = to.1.map(|t| t.saturating_duration_since(tokio::time::Instant::now()));
   #[cfg(target_arch = "wasm32")]
-  let _ = (to, id);
-  fut.await
+  let rem = None;
+  await_timeout(fut, to.0, rem, "boundary", id).await
 }
 pub fn write_island_open_with_encoded_props(n: &str, p: &str, d: Option<&ClientDirective>, o: &mut String) {
   o.push_str("<cordis-island data-cordis-island=\"");
@@ -330,23 +315,20 @@ fn prepend(q: &mut VecDeque<Seg>, segs: Vec<Seg>) {
 fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
   st.extend(v.into_iter().rev().map(Frame::Node));
 }
-fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut usize>, p: Option<&mut Pend>) {
+fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>) {
   let mut st = Vec::with_capacity(v.len());
   push_rev(&mut st, v);
   walk(&mut st, o, h, t, Mode::Ooo(p));
 }
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut usize>, mut mode: Mode<'_>) {
+fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>) {
   while let Some(f) = st.pop() {
     match f {
       Frame::Close(t) => {
-        if let Some(d) = tmpl.as_deref_mut()
-          && t.eq_ignore_ascii_case("template")
+        if let Some(state) = tmpl.as_deref_mut()
+          && !state.on_element_close(t)
         {
-          if *d == 0 {
-            out.extend(["&lt;/", t, ">"]);
-            continue;
-          }
-          *d -= 1;
+          out.extend(["&lt;/", t, ">"]);
+          continue;
         }
         out.extend(["</", t, ">"]);
       }
@@ -356,8 +338,8 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
       Frame::Node(Html::Empty) => {}
       Frame::Node(Html::Text(t)) => write_escaped_text(&t, out),
       Frame::Node(Html::Raw(r)) => {
-        if let Some(d) = tmpl.as_deref_mut() {
-          write_escaped_template_with_depth(&r, out, d);
+        if let Some(state) = tmpl.as_deref_mut() {
+          write_escaped_template_with_state(&r, out, state);
         } else {
           out.push_str(&r);
         }
@@ -401,10 +383,8 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
               push_rev(st, ch);
             }
           } else {
-            if let Some(d) = tmpl.as_deref_mut()
-              && tag.eq_ignore_ascii_case("template")
-            {
-              *d += 1;
+            if let Some(state) = tmpl.as_deref_mut() {
+              state.on_element_open(tag, &attrs);
             }
             st.push(Frame::Close(tag));
             push_rev(st, ch);
@@ -449,20 +429,16 @@ fn splice_head(mut html: String, head: &str, off: Option<usize>) -> String {
 fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>) {
   let _ = write!(out, "<template id=\"cordis-c-{id}\" data-cordis-c=\"{id}\">");
   let mut hs = HeadState::default();
-  let mut depth = 0usize;
-  walk_v(vec![body], out, Some(&mut hs), Some(&mut depth), p.as_deref_mut());
-  for _ in 0..depth {
-    out.push_str("</template>");
-  }
+  let mut state = TemplateScanState::default();
+  walk_v(vec![body], out, Some(&mut hs), Some(&mut state), p.as_deref_mut());
+  state.close_unclosed_templates(out);
   out.push_str("</template>");
   let nodes = hs.0.filter_emit_once(em);
   if !nodes.is_empty() {
     let _ = write!(out, "<template id=\"cordis-head-{id}\">");
-    let mut head_depth = 0usize;
-    walk_v(nodes, out, None, Some(&mut head_depth), p);
-    for _ in 0..head_depth {
-      out.push_str("</template>");
-    }
+    let mut head_state = TemplateScanState::default();
+    walk_v(nodes, out, None, Some(&mut head_state), p);
+    head_state.close_unclosed_templates(out);
     out.push_str("</template>");
   }
   let _ = write!(out, "{open}$cordisRC({id})</script>");
@@ -560,72 +536,87 @@ struct InOrderState {
   ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
   err_fbs: HashMap<u64, Html>,
 }
-fn walk_in_order(html: Html, nid: &mut u64, err_fbs: &mut HashMap<u64, Html>, inf: &mut InFlight, to: To) -> Vec<Seg> {
-  let (mut st, mut out, mut segs, mut pend) = (vec![Frame::Node(html)], String::new(), Vec::new(), (Vec::new(), *nid));
-  walk(&mut st, &mut out, None, None, Mode::InOrder(&mut segs, &mut pend));
-  if !out.is_empty() {
-    segs.push(Seg::Html(out));
+impl InOrderState {
+  fn walk(&mut self, html: Html, to: To) -> Vec<Seg> {
+    let (mut st, mut out, mut segs, mut pend) = (vec![Frame::Node(html)], String::new(), Vec::new(), (Vec::new(), self.nid));
+    walk(&mut st, &mut out, None, None, Mode::InOrder(&mut segs, &mut pend));
+    if !out.is_empty() {
+      segs.push(Seg::Html(out));
+    }
+    self.nid = pend.1;
+    spawn_all(pend.0, None, &mut self.err_fbs, &mut self.inf, to);
+    segs
   }
-  *nid = pend.1;
-  spawn_all(pend.0, None, err_fbs, inf, to);
-  segs
-}
-async fn flush_head_async(s: &mut InOrderState, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<Option<String>, SsrError> {
-  let nodes = std::mem::take(&mut s.hs.0).0;
-  let off = s.hs.1.take();
-  let mut head = String::new();
-  if !nodes.is_empty() {
-    let mut hq = VecDeque::from(walk_in_order(Html::Fragment(nodes), &mut s.nid, &mut s.err_fbs, &mut s.inf, to));
-    loop {
-      while let Some(seg) = hq.pop_front() {
-        match seg {
-          Seg::Html(h) => head.push_str(&h),
-          Seg::Head(v) => {
-            let mut hc = HeadCollector::default();
-            hc.extend(v);
-            prepend(&mut hq, walk_in_order(Html::Fragment(hc.0), &mut s.nid, &mut s.err_fbs, &mut s.inf, to));
-          }
-          Seg::HeadTag(tag, ch) => {
-            let mut segs = walk_in_order(Html::Fragment(ch), &mut s.nid, &mut s.err_fbs, &mut s.inf, to);
-            segs.push(Seg::Html(format!("</{tag}>")));
-            prepend(&mut hq, segs);
-          }
-          Seg::Slot(id) => match s.ready.remove(&id) {
-            Some(Err(e)) if mode == ErrorMode::Strict => return Err(e),
-            Some(Err(e)) => {
-              if let Some(node) = s.err_fbs.remove(&id) {
-                walk_v(vec![node], &mut head, None, None, None);
-              } else {
-                head.push_str(&fallback_html(fb, &e));
-              }
-            }
-            Some(Ok(segs)) => {
-              s.err_fbs.remove(&id);
-              prepend(&mut hq, segs);
-            }
-            None => {
-              hq.push_front(Seg::Slot(id));
-              break;
-            }
-          },
-        }
-      }
-      if hq.is_empty() {
-        break;
-      }
-      let Some((id, res)) = s.inf.next().await else {
-        break;
-      };
-      let entry = res.map(|node| walk_in_order(node, &mut s.nid, &mut s.err_fbs, &mut s.inf, to));
-      s.ready.insert(id, entry);
+  fn expand_head_tag(&mut self, q: &mut VecDeque<Seg>, tag: &'static str, ch: Vec<Html>, to: To) {
+    let mut segs = self.walk(Html::Fragment(ch), to);
+    segs.push(Seg::Html(format!("</{tag}>")));
+    prepend(q, segs);
+  }
+  fn push_fallback(&mut self, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>) {
+    if let Some(node) = self.err_fbs.remove(&id) {
+      walk_v(vec![node], out, None, None, None);
+    } else {
+      out.push_str(&fallback_html(fb, err));
     }
   }
-  Ok((!s.out.is_empty() || !head.is_empty()).then(|| splice_head(std::mem::take(&mut s.out), &head, off)))
+  async fn poll_next(&mut self, to: To) -> bool {
+    let Some((id, res)) = self.inf.next().await else {
+      return false;
+    };
+    let entry = res.map(|node| self.walk(node, to));
+    self.ready.insert(id, entry);
+    true
+  }
+  async fn flush_head(&mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<Option<String>, SsrError> {
+    let nodes = std::mem::take(&mut self.hs.0).0;
+    let off = self.hs.1.take();
+    let mut head = String::new();
+    if !nodes.is_empty() {
+      let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes), to));
+      loop {
+        while let Some(seg) = hq.pop_front() {
+          match seg {
+            Seg::Html(h) => head.push_str(&h),
+            Seg::Head(v) => {
+              let mut hc = HeadCollector::default();
+              hc.extend(v);
+              let segs = self.walk(Html::Fragment(hc.0), to);
+              prepend(&mut hq, segs);
+            }
+            Seg::HeadTag(tag, ch) => self.expand_head_tag(&mut hq, tag, ch, to),
+            Seg::Slot(id) => match self.ready.remove(&id) {
+              Some(Err(e)) if mode == ErrorMode::Strict => return Err(e),
+              Some(Err(e)) => self.push_fallback(id, &e, &mut head, fb),
+              Some(Ok(segs)) => {
+                self.err_fbs.remove(&id);
+                prepend(&mut hq, segs);
+              }
+              None => {
+                hq.push_front(Seg::Slot(id));
+                break;
+              }
+            },
+          }
+        }
+        if hq.is_empty() || !self.poll_next(to).await {
+          break;
+        }
+      }
+    }
+    Ok((!self.out.is_empty() || !head.is_empty()).then(|| splice_head(std::mem::take(&mut self.out), &head, off)))
+  }
+}
+fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Option<(Result<String, SsrError>, InOrderState)> {
+  match res {
+    Ok(Some(b)) => Some((Ok(b), s)),
+    Ok(None) => None,
+    Err(e) => Some((Err(e), InOrderState::default())),
+  }
 }
 fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream {
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
   let mut st = InOrderState::default();
-  st.q = VecDeque::from(walk_in_order(html, &mut st.nid, &mut st.err_fbs, &mut st.inf, to));
+  st.q = VecDeque::from(st.walk(html, to));
   Box::pin(unfold(st, move |mut s| {
     let fb = fb.clone();
     async move {
@@ -641,14 +632,14 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
               s.out.extend(["</", tag, ">"]);
             }
             Seg::HeadTag(tag, ch) => {
-              let mut segs = walk_in_order(Html::Fragment(ch), &mut s.nid, &mut s.err_fbs, &mut s.inf, to);
-              segs.push(Seg::Html(format!("</{tag}>")));
-              prepend(&mut s.q, segs);
+              let mut q = std::mem::take(&mut s.q);
+              s.expand_head_tag(&mut q, tag, ch, to);
+              s.q = q;
             }
             Seg::Slot(id) => match s.ready.remove(&id) {
               Some(Err(e)) if mode == ErrorMode::Strict => {
                 if !buf_all {
-                  match flush_head_async(&mut s, to, mode, fb.as_ref()).await {
+                  match s.flush_head(to, mode, fb.as_ref()).await {
                     Ok(Some(b)) => {
                       s.flushed = true;
                       s.ready.insert(id, Err(e));
@@ -662,11 +653,9 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
                 return Some((Err(e), InOrderState::default()));
               }
               Some(Err(e)) => {
-                if let Some(node) = s.err_fbs.remove(&id) {
-                  walk_v(vec![node], &mut s.out, None, None, None);
-                } else {
-                  s.out.push_str(&fallback_html(fb.as_ref(), &e));
-                }
+                let mut out = std::mem::take(&mut s.out);
+                s.push_fallback(id, &e, &mut out, fb.as_ref());
+                s.out = out;
               }
               Some(Ok(segs)) => {
                 s.err_fbs.remove(&id);
@@ -675,7 +664,7 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
               None => {
                 s.q.push_front(Seg::Slot(id));
                 if !buf_all {
-                  match flush_head_async(&mut s, to, mode, fb.as_ref()).await {
+                  match s.flush_head(to, mode, fb.as_ref()).await {
                     Ok(Some(b)) => {
                       s.flushed = true;
                       return Some((Ok(b), s));
@@ -689,22 +678,10 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
             },
           }
         }
-        if s.q.is_empty() {
-          return match flush_head_async(&mut s, to, mode, fb.as_ref()).await {
-            Ok(Some(b)) => Some((Ok(b), s)),
-            Ok(None) => None,
-            Err(e) => Some((Err(e), InOrderState::default())),
-          };
+        if s.q.is_empty() || !s.poll_next(to).await {
+          let res = s.flush_head(to, mode, fb.as_ref()).await;
+          return finish_flush(res, s);
         }
-        let Some((id, res)) = s.inf.next().await else {
-          return match flush_head_async(&mut s, to, mode, fb.as_ref()).await {
-            Ok(Some(b)) => Some((Ok(b), s)),
-            Ok(None) => None,
-            Err(e) => Some((Err(e), InOrderState::default())),
-          };
-        };
-        let entry = res.map(|node| walk_in_order(node, &mut s.nid, &mut s.err_fbs, &mut s.inf, to));
-        s.ready.insert(id, entry);
       }
     }
   }))
