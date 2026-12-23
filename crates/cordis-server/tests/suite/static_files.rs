@@ -672,6 +672,9 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
   let root_swap = root.clone();
   let outside_swap = outside.clone();
 
+  let safe_src = root.join(".safe-src");
+  std::fs::write(&safe_src, b"INSIDE_SAFE_PAYLOAD").unwrap();
+
   // Background OS thread rapidly atomically swaps `root/swap.txt` between a
   // regular file inside `root` and a symlink pointing outside `root`.
   let swapper = std::thread::spawn(move || {
@@ -685,8 +688,11 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
         if std::os::unix::fs::symlink(&outside_swap, &tmp_link).is_ok() {
           let _ = std::fs::rename(&tmp_link, &dst);
         }
-      } else if std::fs::write(&tmp_file, b"INSIDE_SAFE_PAYLOAD").is_ok() {
-        let _ = std::fs::rename(&tmp_file, &dst);
+      } else {
+        let _ = std::fs::remove_file(&tmp_file);
+        if std::fs::hard_link(&safe_src, &tmp_file).is_ok() {
+          let _ = std::fs::rename(&tmp_file, &dst);
+        }
       }
       iter = iter.wrapping_add(1);
     }
@@ -695,33 +701,36 @@ async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
   let mut saw_safe = 0usize;
   let mut saw_rejected = 0usize;
 
-  let requests = (0..120).map(|_| {
-    let srv = server.clone();
-    async move { send(&srv, TestRequest::get("/swap.txt")).await }
-  });
-  let responses = join_all(requests).await;
+  for _ in 0..8 {
+    let requests = (0..120).map(|_| {
+      let srv = server.clone();
+      async move { send(&srv, TestRequest::get("/swap.txt")).await }
+    });
+    let responses = join_all(requests).await;
+
+    for resp in responses {
+      let body = resp.text();
+      assert!(!body.contains("OUTSIDE_SECRET_TOCTOU"), "TOCTOU symlink swap leaked outside file! status={}, body={body:?}", resp.status);
+      match resp.status {
+        200 => {
+          assert_eq!(body, "INSIDE_SAFE_PAYLOAD", "unexpected 200 body during TOCTOU race: {body:?}");
+          saw_safe += 1;
+        }
+        403 | 404 => {
+          saw_rejected += 1;
+        }
+        other => panic!("unexpected status {other} during TOCTOU symlink-swap test"),
+      }
+    }
+    if saw_safe > 0 && saw_rejected > 0 {
+      break;
+    }
+  }
 
   stop.store(true, Ordering::Release);
   swapper.join().expect("swapper thread joined");
 
-  for resp in responses {
-    let body = resp.text();
-    assert!(!body.contains("OUTSIDE_SECRET_TOCTOU"), "TOCTOU symlink swap leaked outside file! status={}, body={body:?}", resp.status);
-    match resp.status {
-      200 => {
-        assert!(body == "INSIDE_SAFE_PAYLOAD" || body.is_empty(), "unexpected 200 body during TOCTOU race: {body:?}");
-        if body == "INSIDE_SAFE_PAYLOAD" {
-          saw_safe += 1;
-        }
-      }
-      403 | 404 | 500 => {
-        saw_rejected += 1;
-      }
-      other => panic!("unexpected status {other} during TOCTOU symlink-swap test"),
-    }
-  }
-
-  assert!(saw_safe + saw_rejected > 0, "expected valid or fail-closed outcomes during TOCTOU symlink-swap test");
+  assert!(saw_safe > 0 && saw_rejected > 0, "expected both safe ({saw_safe}) and fail-closed rejected ({saw_rejected}) outcomes during TOCTOU symlink-swap test");
 
   ctx.fiber().dispose().await.unwrap();
 }
