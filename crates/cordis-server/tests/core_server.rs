@@ -10,8 +10,8 @@ use cordis_server::sse::SseEvent;
 use cordis_server::{
     BodyLimit, CompressionConfig, ErrorFormat, Headers, HttpError, HttpRequestEnvelope,
     HttpResponseData, HttpResponseEnvelope, InjectRequest, MultipartLimits, OpenApiInfo,
-    POSTCARD_CONTENT_TYPE, RouteOptions, RouteSchema, SchemaType, Server, ServerConfig,
-    ServerError,
+    POSTCARD_CONTENT_TYPE, RouteOptions, RoutePatternDescriptor, RouteSchema, SchemaType, Server,
+    ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent,
 };
 use futures_util::stream;
 
@@ -41,7 +41,8 @@ async fn routing_params_wildcards_chaining_and_disposal() {
             "/users/:id",
             Arc::new(|req, res, _next| {
                 Box::pin(async move {
-                    let id = req.param("id").unwrap_or_default();
+                    let id = req.params().get("id").unwrap_or_default().to_owned();
+                    assert!(req.params().get("missing").is_none());
                     let q = req
                         .query()
                         .iter()
@@ -62,7 +63,9 @@ async fn routing_params_wildcards_chaining_and_disposal() {
             "/files/*rest",
             Arc::new(|req, res, _next| {
                 Box::pin(async move {
-                    res.text(req.param("rest").unwrap_or_default());
+                    let rest = req.params().get("rest").unwrap_or_default().to_owned();
+                    assert!(req.params().get("other").is_none());
+                    res.text(rest);
                     Ok(None)
                 })
             }),
@@ -552,6 +555,500 @@ async fn real_tcp_server_roundtrip_and_custom_error() {
         .await
         .unwrap();
     assert_eq!(e.status, 409);
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn method_not_allowed_405_with_allow_header_and_acl_hiding() {
+    let ctx = Context::new();
+    let server = Server::new_in_memory(
+        &ctx,
+        ServerConfig {
+            error_format: ErrorFormat::ProblemDetails,
+            ..ServerConfig::default()
+        },
+    )
+    .unwrap();
+
+    server
+        .get(
+            &ctx,
+            "/items",
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "list"))) })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    server
+        .get(
+            &ctx,
+            "/multi",
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "get"))) })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    server
+        .post(
+            &ctx,
+            "/multi",
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(201, "post"))) })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+    server
+        .all(
+            &ctx,
+            "/any",
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "any"))) })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // GET-only path rejects POST/PUT/DELETE with 405 and Allow: GET, HEAD
+    for method in ["POST", "PUT", "DELETE"] {
+        let r = server.inject(InjectRequest::new(method, "/items")).await;
+        assert_eq!(r.status, 405);
+        assert_eq!(r.headers().get("allow").as_deref(), Some("GET, HEAD"));
+        assert_eq!(
+            r.headers().get("content-type").as_deref(),
+            Some("application/problem+json")
+        );
+    }
+
+    // Multiple registered methods yield sorted deduplicated Allow header
+    let multi = server.inject(InjectRequest::new("DELETE", "/multi")).await;
+    assert_eq!(multi.status, 405);
+    assert_eq!(
+        multi.headers().get("allow").as_deref(),
+        Some("GET, HEAD, POST")
+    );
+
+    // Catch-all ALL route is not rejected with 405
+    let any = server.inject(InjectRequest::new("PATCH", "/any")).await;
+    assert_eq!(any.status, 200);
+
+    // Unregistered path returns 404 with no Allow header
+    let nf = server.inject(InjectRequest::new("POST", "/unknown")).await;
+    assert_eq!(nf.status, 404);
+    assert!(nf.headers().get("allow").is_none());
+
+    // ACL-disallowed host receives 404 with no Allow header (no route existence leak)
+    #[cfg(feature = "acl")]
+    {
+        use cordis_server::acl::{self, AclConfig, AllowedHosts};
+        let acl_ctx = Context::new();
+        let acl_server = Server::new_in_memory(&acl_ctx, ServerConfig::default()).unwrap();
+        acl::register(
+            &acl_ctx,
+            AclConfig {
+                allowed_hosts: Some(AllowedHosts::List(vec!["allowed.example".into()])),
+                deny_hosts: vec![],
+            },
+        )
+        .unwrap();
+        acl_server
+            .get(
+                &acl_ctx,
+                "/private",
+                Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })),
+                RouteOptions::new(),
+            )
+            .unwrap();
+
+        let blocked = acl_server
+            .inject(InjectRequest::new("POST", "/private").header("host", "evil.example"))
+            .await;
+        assert_eq!(blocked.status, 404);
+        assert!(blocked.headers().get("allow").is_none());
+
+        let allowed = acl_server
+            .inject(InjectRequest::new("POST", "/private").header("host", "allowed.example"))
+            .await;
+        assert_eq!(allowed.status, 405);
+        assert_eq!(allowed.headers().get("allow").as_deref(), Some("GET, HEAD"));
+
+        acl_ctx.fiber().dispose().await.unwrap();
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    assert_eq!(RouteOptions::default().timeout_ms, None);
+    assert_eq!(
+        RouteOptions::new().with_timeout_ms(250).timeout_ms,
+        Some(250)
+    );
+
+    let ctx = Context::new();
+    let saw_error_event = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&saw_error_event);
+    ctx.events()
+        .on_cascade_async::<ServerErrorEvent, _>(
+            move |p, next| {
+                let flag = Arc::clone(&flag);
+                Box::pin(async move {
+                    if matches!(p.error, ServerError::Http(ref e) if e.status == 408) {
+                        flag.store(true, Ordering::SeqCst);
+                    }
+                    next().await
+                })
+            },
+            Default::default(),
+        )
+        .unwrap();
+
+    // Pre-route middleware that sleeps when x-slow-mw header is set
+    ctx.events()
+        .on_cascade_async::<ServerRequestEvent, _>(
+            |p, next| {
+                Box::pin(async move {
+                    if p.req.header("x-slow-mw").is_some() {
+                        tokio::time::sleep(Duration::from_millis(80)).await;
+                    }
+                    next().await
+                })
+            },
+            Default::default(),
+        )
+        .unwrap();
+
+    let server = Server::start(
+        &ctx,
+        ServerConfig {
+            port: 0,
+            request_timeout_ms: 40,
+            error_format: ErrorFormat::ProblemDetails,
+            ..ServerConfig::default()
+        },
+    )
+    .await
+    .unwrap();
+
+    // Default inherits server 40ms -> times out on 80ms sleep
+    server
+        .get(
+            &ctx,
+            "/default-slow",
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(Some(HttpResponseData::text(200, "late")))
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // Tightened 15ms timeout -> times out on 35ms sleep (below 40ms global)
+    server
+        .get(
+            &ctx,
+            "/tight",
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(35)).await;
+                    Ok(Some(HttpResponseData::text(200, "late")))
+                })
+            }),
+            RouteOptions::new().with_timeout_ms(15),
+        )
+        .unwrap();
+
+    // Relaxed 250ms timeout -> succeeds on 80ms sleep (above 40ms global)
+    server
+        .get(
+            &ctx,
+            "/relaxed",
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(Some(HttpResponseData::text(200, "relaxed-ok")))
+                })
+            }),
+            RouteOptions::new().with_timeout_ms(250),
+        )
+        .unwrap();
+
+    // Disabled timeout (0) -> succeeds on 80ms sleep (above 40ms global)
+    server
+        .get(
+            &ctx,
+            "/unlimited",
+            Arc::new(|_, _, _| {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(80)).await;
+                    Ok(Some(HttpResponseData::text(200, "unlimited-ok")))
+                })
+            }),
+            RouteOptions::new().with_timeout_ms(0),
+        )
+        .unwrap();
+
+    let r_def = server.inject(InjectRequest::get("/default-slow")).await;
+    assert_eq!(r_def.status, 408);
+    assert_eq!(
+        r_def.headers().get("content-type").as_deref(),
+        Some("application/problem+json")
+    );
+    assert!(saw_error_event.load(Ordering::SeqCst));
+
+    let r_tight = server.inject(InjectRequest::get("/tight")).await;
+    assert_eq!(r_tight.status, 408);
+
+    let r_relaxed = server.inject(InjectRequest::get("/relaxed")).await;
+    assert_eq!(r_relaxed.status, 200);
+    assert_eq!(r_relaxed.text(), "relaxed-ok");
+
+    let r_unlim = server.inject(InjectRequest::get("/unlimited")).await;
+    assert_eq!(r_unlim.status, 200);
+    assert_eq!(r_unlim.text(), "unlimited-ok");
+
+    // Pre-route ServerRequestEvent middleware still bounded by global timeout
+    let r_mw = server
+        .inject(InjectRequest::get("/unlimited").header("x-slow-mw", "1"))
+        .await;
+    assert_eq!(r_mw.status, 408);
+
+    // Verify live ntex HTTP server uses the exact same per-route timeout pipeline
+    let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
+    let live_ok = http
+        .get(format!("{}/unlimited", server.public_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_ok.status, 200);
+    assert_eq!(live_ok.text().await.unwrap(), "unlimited-ok");
+
+    let live_408 = http
+        .get(format!("{}/default-slow", server.public_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live_408.status, 408);
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
+
+    // Normal route that falls through without finalizing
+    server
+        .get(
+            &ctx,
+            "/fallthrough",
+            Arc::new(|_, _, next| Box::pin(async move { next().await })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // GET-only route to verify 405 takes precedence over fallbacks
+    server
+        .get(
+            &ctx,
+            "/api/only-get",
+            Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    // Root fallback (default 404 when status not explicitly changed)
+    let _root_fb = server
+        .fallback(
+            &ctx,
+            Arc::new(|req, res, _| {
+                Box::pin(async move {
+                    if req.path() == "/custom-ok" {
+                        res.status(200).text("custom-200");
+                    } else {
+                        res.text(format!("root-fb:{}", req.path()));
+                    }
+                    Ok(None)
+                })
+            }),
+        )
+        .unwrap();
+
+    // /api group fallback with pre_handler and on_send hooks
+    let api = server
+        .group(&ctx, "/api")
+        .pre_handler(|_req, res| {
+            Box::pin(async move {
+                res.set_header("x-api-pre", "yes");
+                Ok(None)
+            })
+        })
+        .on_send(|_req, res| {
+            Box::pin(async move {
+                res.set_header("x-api-send", "yes");
+                Ok(())
+            })
+        });
+    let _api_fb = api
+        .fallback(Arc::new(|req, res, _| {
+            Box::pin(async move {
+                res.text(format!("api-fb:{}", req.path()));
+                Ok(None)
+            })
+        }))
+        .unwrap();
+
+    // Nested /api/v1 fallback that cascades on /api/v1/pass
+    let v1 = api.group("/v1");
+    let v1_fb = v1
+        .fallback(Arc::new(|req, res, _| {
+            Box::pin(async move {
+                if req.path() == "/api/v1/pass" {
+                    return Ok(None);
+                }
+                res.text(format!("v1-fb:{}", req.path()));
+                Ok(None)
+            })
+        }))
+        .unwrap();
+
+    // WASM typed fallback under /wasm-scope
+    let wasm_group = server.group(&ctx, "/wasm-scope");
+    let _wasm_fb = wasm_group
+        .fallback_typed_wasm(Arc::new(|env: HttpRequestEnvelope| {
+            Box::pin(async move {
+                Ok(HttpResponseEnvelope {
+                    status: 404,
+                    status_text: "Not Found".into(),
+                    headers: vec![("x-wasm-fb".into(), "1".into())],
+                    body: format!("wasm-fb:{}", env.path).into_bytes(),
+                })
+            })
+        }))
+        .unwrap();
+
+    // Longest prefix wins (/api/v1) and executes group hooks
+    let r_v1 = server.inject(InjectRequest::get("/api/v1/missing")).await;
+    assert_eq!(r_v1.status, 404);
+    assert_eq!(r_v1.text(), "v1-fb:/api/v1/missing");
+    assert_eq!(r_v1.headers().get("x-api-pre").as_deref(), Some("yes"));
+    assert_eq!(r_v1.headers().get("x-api-send").as_deref(), Some("yes"));
+
+    // Unfinalized nested fallback cascades to parent /api fallback
+    let r_pass = server.inject(InjectRequest::get("/api/v1/pass")).await;
+    assert_eq!(r_pass.status, 404);
+    assert_eq!(r_pass.text(), "api-fb:/api/v1/pass");
+
+    // Segment boundary safety: /api-other does NOT match /api
+    let r_seg = server.inject(InjectRequest::get("/api-other")).await;
+    assert_eq!(r_seg.status, 404);
+    assert_eq!(r_seg.text(), "root-fb:/api-other");
+    assert!(r_seg.headers().has("x-request-id"));
+    assert_eq!(
+        r_seg.headers().get("x-content-type-options").as_deref(),
+        Some("nosniff")
+    );
+
+    // Custom status from fallback
+    let r_200 = server.inject(InjectRequest::get("/custom-ok")).await;
+    assert_eq!(r_200.status, 200);
+    assert_eq!(r_200.text(), "custom-200");
+
+    // Matched route that falls through without finalizing invokes fallback
+    let r_ft = server.inject(InjectRequest::get("/fallthrough")).await;
+    assert_eq!(r_ft.status, 404);
+    assert_eq!(r_ft.text(), "root-fb:/fallthrough");
+
+    // 405 takes precedence over prefix fallback
+    let r_405 = server.inject(InjectRequest::post("/api/only-get")).await;
+    assert_eq!(r_405.status, 405);
+    assert_eq!(r_405.headers().get("allow").as_deref(), Some("GET, HEAD"));
+
+    // WASM fallback works
+    let r_wasm = server
+        .inject(InjectRequest::get("/wasm-scope/anything"))
+        .await;
+    assert_eq!(r_wasm.status, 404);
+    assert_eq!(r_wasm.headers().get("x-wasm-fb").as_deref(), Some("1"));
+    assert_eq!(r_wasm.text(), "wasm-fb:/wasm-scope/anything");
+
+    // Disposing v1 fallback restores /api fallback for /api/v1/*
+    v1_fb.dispose();
+    let r_after_dispose = server.inject(InjectRequest::get("/api/v1/missing")).await;
+    assert_eq!(r_after_dispose.status, 404);
+    assert_eq!(r_after_dispose.text(), "api-fb:/api/v1/missing");
+
+    // Routes and OpenAPI exclude all fallback handlers
+    assert_eq!(server.routes().len(), 2);
+    assert_eq!(server.http_routes().len(), 2);
+    let doc_bytes = server
+        .openapi_document_bytes(&OpenApiInfo {
+            title: "FB Test".into(),
+            version: "1.0.0".into(),
+        })
+        .unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&doc_bytes).unwrap();
+    assert_eq!(doc["paths"].as_object().unwrap().len(), 2);
+
+    // Live ntex TCP roundtrip hits prefix fallback
+    let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
+    let live = http
+        .get(format!("{}/api/live-miss", server.public_url()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(live.status, 404);
+    assert_eq!(live.text().await.unwrap(), "api-fb:/api/live-miss");
+
+    ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn server_intercept_concatenates_nested_prefixes_and_populates_descriptor() {
+    let ctx = Context::new();
+    let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+
+    let api_ctx = ctx.intercept::<Server>(ServerIntercept {
+        path: Some("/api".into()),
+    });
+    let v1_ctx = api_ctx.intercept::<Server>(ServerIntercept {
+        path: Some("/v1/".into()),
+    });
+
+    server
+        .get(
+            &v1_ctx,
+            "/items/:id",
+            Arc::new(|req, res, _| {
+                Box::pin(async move {
+                    let id = req.params().get("id").unwrap_or_default().to_owned();
+                    res.text(format!("item:{id}"));
+                    Ok(None)
+                })
+            }),
+            RouteOptions::new(),
+        )
+        .unwrap();
+
+    let routes = server.routes();
+    assert_eq!(routes.len(), 1);
+    let RoutePatternDescriptor::Pattern {
+        ref prefix,
+        ref pattern,
+        ref full_pattern,
+    } = routes[0].pattern;
+    assert_eq!(prefix, "/api/v1");
+    assert_eq!(pattern, "/items/:id");
+    assert_eq!(full_pattern, "/api/v1/items/:id");
+
+    let ok = server.inject(InjectRequest::get("/api/v1/items/42")).await;
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.text(), "item:42");
+
+    let unprefixed = server.inject(InjectRequest::get("/items/42")).await;
+    assert_eq!(unprefixed.status, 404);
 
     ctx.fiber().dispose().await.unwrap();
 }

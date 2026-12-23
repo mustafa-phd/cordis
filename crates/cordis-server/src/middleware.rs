@@ -18,7 +18,7 @@ pub mod acl {
     fn norm(raw: &str) -> Option<String> {
         let s = raw.trim().to_ascii_lowercase();
         if s.is_empty() {
-            return Some(s);
+            return None;
         }
         if let Some(r) = s.strip_prefix('[') {
             let (inner, after) = r.split_once(']')?;
@@ -33,10 +33,13 @@ pub mod acl {
         if let Ok(ip) = s.parse::<std::net::Ipv6Addr>() {
             return Some(ip.to_string());
         }
-        match s.rsplit_once(':') {
-            Some((h, p)) => (!h.contains(':') && p.parse::<u16>().is_ok()).then(|| h.to_owned()),
-            None => Some(s),
-        }
+        let host = match s.rsplit_once(':') {
+            Some((h, p)) if !h.contains(':') && p.parse::<u16>().is_ok() => h,
+            Some(_) => return None,
+            None => s.as_str(),
+        };
+        let host = host.trim_end_matches('.');
+        (!host.is_empty()).then(|| host.to_owned())
     }
     impl AclConfig {
         pub fn allows_host(&self, raw: &str) -> bool {
@@ -452,10 +455,10 @@ pub mod static_files {
     use std::collections::BTreeMap;
     #[cfg(not(target_arch = "wasm32"))]
     use {
-        crate::http::{decode_percent_lenient, format_http_date, is_fresh},
+        crate::http::{format_http_date, is_fresh},
         crate::{
-            HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server,
-            ServerError,
+            HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, RoutePath,
+            Server, ServerError,
         },
         bytes::Bytes,
         cordis_core::Context,
@@ -569,6 +572,7 @@ pub mod static_files {
     struct State {
         fs: cordis_core::Scoped<Fs>,
         root: Url,
+        prefix: String,
         cfg: StaticConfig,
         excludes: GlobMatcher,
     }
@@ -594,9 +598,22 @@ pub mod static_files {
         };
         let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/')))
             .map_err(|e| ServerError::internal(e.to_string()))?;
+        let prefix = srv
+            .resolve_intercept()
+            .path
+            .map(|p| {
+                let rp = RoutePath::new(p);
+                if rp.as_str() == "/" {
+                    String::new()
+                } else {
+                    rp.as_str().to_owned()
+                }
+            })
+            .unwrap_or_default();
         let st = Arc::new(State {
             fs,
             root,
+            prefix,
             excludes: GlobMatcher::new(&cfg.exclude),
             cfg,
         });
@@ -609,6 +626,75 @@ pub mod static_files {
             }),
             RouteOptions::new(),
         )
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn decode_percent_strict(s: &str) -> Result<String, ()> {
+        if !s.as_bytes().contains(&b'%') {
+            return Ok(s.to_owned());
+        }
+        let (b, mut out, mut i, hx) = (
+            s.as_bytes(),
+            Vec::with_capacity(s.len()),
+            0,
+            cordis_core::hex_nibble,
+        );
+        while i < b.len() {
+            if b[i] == b'%' {
+                if i + 2 >= b.len() {
+                    return Err(());
+                }
+                let (Some(h), Some(l)) = (hx(b[i + 1]), hx(b[i + 2])) else {
+                    return Err(());
+                };
+                out.push((h << 4) | l);
+                i += 3;
+            } else {
+                out.push(b[i]);
+                i += 1;
+            }
+        }
+        String::from_utf8(out).map_err(|_| ())
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
+        let mut u = base.clone();
+        if !segs.is_empty() {
+            let mut ps = u.path_segments_mut().map_err(|()| {
+                FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path")
+            })?;
+            ps.pop_if_empty();
+            for &seg in segs {
+                if !seg.is_empty() {
+                    ps.push(seg);
+                }
+            }
+        }
+        Ok(u)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn append_ext(url: &Url, ext: &str) -> Option<Url> {
+        let mut u = url.clone();
+        let last = u.path_segments()?.next_back()?.to_owned();
+        if last.is_empty() {
+            return None;
+        }
+        let dec = decode_percent_strict(&last).ok()?;
+        let mut ps = u.path_segments_mut().ok()?;
+        ps.pop();
+        ps.push(&format!("{dec}{ext}"));
+        drop(ps);
+        Some(u)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn verify_confined(fs: &Fs, pfx: &str, url: &Url) -> bool {
+        fs.realpath(url.clone())
+            .await
+            .is_ok_and(|c| c.as_str().starts_with(pfx))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    enum ResolveOutcome {
+        File(Url, Stats),
+        RedirectDir(Url),
     }
     #[cfg(not(target_arch = "wasm32"))]
     async fn serve(
@@ -628,7 +714,21 @@ pub mod static_files {
                 empty(s)
             }
         };
-        let dec = decode_percent_lenient(req.path());
+        let raw_path = req.path();
+        let sub_path = if st.prefix.is_empty() {
+            raw_path
+        } else if raw_path == st.prefix {
+            ""
+        } else if let Some(rest) = raw_path.strip_prefix(&st.prefix)
+            && rest.starts_with('/')
+        {
+            rest
+        } else {
+            return next().await;
+        };
+        let Ok(dec) = decode_percent_strict(sub_path) else {
+            return reject(400, next).await;
+        };
         let rel = dec.trim_start_matches('/');
         if rel
             .split('/')
@@ -649,14 +749,45 @@ pub mod static_files {
         let Ok(croot) = st.fs.realpath(st.root.clone()).await else {
             return empty(500);
         };
-        let mut target = resolve(&st.fs, &st.root, rel, &st.cfg).await;
+        let croot_trimmed = croot.as_str().trim_end_matches('/');
+        let pfx = format!("{croot_trimmed}/");
+        let segs: Vec<&str> = rel
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        let mut target = resolve(&st.fs, &st.root, &segs, &st.cfg, raw_path.ends_with('/')).await;
         if target.is_err()
             && let Some(ref spa) = st.cfg.spa_fallback
         {
-            target = resolve(&st.fs, &st.root, spa.trim_start_matches('/'), &st.cfg).await;
+            let spa_segs: Vec<&str> = spa
+                .trim_start_matches('/')
+                .split('/')
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            target = resolve(&st.fs, &st.root, &spa_segs, &st.cfg, true).await;
         }
         let (furl, stats) = match target {
-            Ok(p) => p,
+            Ok(ResolveOutcome::RedirectDir(dir_url)) => {
+                let confined = st
+                    .fs
+                    .realpath(dir_url)
+                    .await
+                    .is_ok_and(|c| c.as_str() == croot_trimmed || c.as_str().starts_with(&pfx));
+                if !confined {
+                    return empty(403);
+                }
+                let trimmed = raw_path.trim_start_matches('/');
+                let mut loc = format!("/{trimmed}/");
+                if let Some((_, q)) = req.url().split_once('?') {
+                    loc.push('?');
+                    loc.push_str(q);
+                }
+                res.status(301)
+                    .set_header("location", loc)
+                    .bytes(Vec::new());
+                return Ok(None);
+            }
+            Ok(ResolveOutcome::File(u, s)) => (u, s),
             Err(e) => {
                 return match e.code {
                     FsErrorCode::NotFound => reject(404, next).await,
@@ -666,13 +797,7 @@ pub mod static_files {
                 };
             }
         };
-        let pfx = format!("{}/", croot.as_str().trim_end_matches('/'));
-        if st
-            .fs
-            .realpath(furl.clone())
-            .await
-            .is_ok_and(|c| !c.as_str().starts_with(&pfx))
-        {
+        if !verify_confined(&st.fs, &pfx, &furl).await {
             return empty(403);
         }
         let (mut url, mut s, mut pre) = (furl.clone(), stats, None);
@@ -682,8 +807,9 @@ pub mod static_files {
             let low = ae.to_ascii_lowercase();
             for (enc, ext) in [("br", ".br"), ("gzip", ".gz")] {
                 if low.contains(enc)
-                    && let Ok(u) = Url::parse(&format!("{}{ext}", furl.as_str()))
+                    && let Some(u) = append_ext(&furl, ext)
                     && let Some(fs) = stat_file(&st.fs, &u).await
+                    && verify_confined(&st.fs, &pfx, &u).await
                 {
                     (url, s, pre) = (u, fs, Some(enc));
                     break;
@@ -772,31 +898,38 @@ pub mod static_files {
     async fn resolve(
         fs: &Fs,
         root: &Url,
-        rel: &str,
+        segs: &[&str],
         cfg: &StaticConfig,
-    ) -> Result<(Url, Stats), FsError> {
-        let bad = |e: url::ParseError| FsError::new(FsErrorCode::InvalidPath, None, e.to_string());
-        let t = root.join(rel).map_err(bad)?;
+        ends_with_slash: bool,
+    ) -> Result<ResolveOutcome, FsError> {
+        let t = push_segments(root, segs)?;
         match fs.stat(t.clone(), StatOptions::default()).await {
-            Ok(st) if st.entry_type == EntryType::File => Ok((t, st)),
+            Ok(st) if st.entry_type == EntryType::File => Ok(ResolveOutcome::File(t, st)),
             Ok(st) if st.entry_type == EntryType::Directory => {
-                let d =
-                    Url::parse(&format!("{}/", t.as_str().trim_end_matches('/'))).map_err(bad)?;
+                if cfg.redirect && !ends_with_slash {
+                    return Ok(ResolveOutcome::RedirectDir(t));
+                }
                 for i in &cfg.index {
-                    if let Ok(u) = d.join(i)
+                    let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
+                    if let Ok(u) = push_segments(&t, &idx_segs)
                         && let Some(s) = stat_file(fs, &u).await
                     {
-                        return Ok((u, s));
+                        return Ok(ResolveOutcome::File(u, s));
                     }
                 }
                 Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
             }
             Err(e) => {
-                for x in &cfg.extensions {
-                    if let Ok(u) = root.join(&format!("{rel}.{}", x.trim_start_matches('.')))
-                        && let Some(s) = stat_file(fs, &u).await
-                    {
-                        return Ok((u, s));
+                if let Some((last, init)) = segs.split_last() {
+                    for x in &cfg.extensions {
+                        let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
+                        let mut ext_segs = init.to_vec();
+                        ext_segs.push(&with_ext);
+                        if let Ok(u) = push_segments(root, &ext_segs)
+                            && let Some(s) = stat_file(fs, &u).await
+                        {
+                            return Ok(ResolveOutcome::File(u, s));
+                        }
                     }
                 }
                 Err(e)
