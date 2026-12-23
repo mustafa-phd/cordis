@@ -297,7 +297,7 @@ async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
                 Box::pin(async move {
                     let p = req.params();
                     assert!(p.named.is_empty());
-                    res.text(p.wildcard.unwrap_or_default());
+                    res.text(p.wildcard.as_deref().unwrap_or_default());
                     Ok(None)
                 })
             }),

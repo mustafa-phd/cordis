@@ -455,7 +455,7 @@ fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
                 path: req.path().to_owned(),
                 query: req.query().to_vec(),
                 headers,
-                params: req.params().named,
+                params: req.params().named.clone(),
                 body: req.bytes().await?,
             };
             let out = h(env).await?;
@@ -839,8 +839,8 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
         let Some((entry, params)) = ctx.3.get(idx) else {
             return Ok(None);
         };
-        let (state, req, res) = (&ctx.0, &ctx.1, &ctx.2);
-        req.set_params(params.clone());
+        let (state, res) = (&ctx.0, &ctx.2);
+        let req = ctx.1.with_params(params.clone());
         req.set_body_limit(
             entry
                 .0
