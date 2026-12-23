@@ -4,9 +4,9 @@ mod tls_disabled {
 
   use cordis_core::Context;
   use cordis_http::{FetchInit, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, HttpTransport, NtexHttpTransport, NtexTransportConfig, RequestConfig, validate_http_config};
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
   use url::Url;
+
+  use crate::common::spawn_http_server;
 
   #[test]
   fn with_tls_config_returns_config_error() {
@@ -52,24 +52,13 @@ mod tls_disabled {
   #[tokio::test]
   async fn plain_http_still_succeeds_without_tls_feature() {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let server = tokio::spawn(async move {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = [0u8; 1024];
-      let _ = sock.read(&mut buf).await;
-      let body = b"plain-ok";
-      let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-      sock.write_all(resp.as_bytes()).await.unwrap();
-      sock.write_all(body).await.unwrap();
-    });
+    let server = spawn_http_server(|_req| async { (200, Vec::new(), b"plain-ok".to_vec()) }).await;
 
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    let resp = http.get(format!("http://{addr}/hello")).send().await.expect("plain HTTP must succeed without tls");
+    let resp = http.get(server.url_for("/hello")).send().await.expect("plain HTTP must succeed without tls");
     assert_eq!(resp.status, 200);
     assert_eq!(resp.text().await.unwrap(), "plain-ok");
-    server.await.unwrap();
   }
 }
 
@@ -77,51 +66,40 @@ mod tls_disabled {
 mod compression_disabled {
   use cordis_core::Context;
   use cordis_http::{Http, HttpConfig, HttpErrorCode};
-  use tokio::io::{AsyncReadExt, AsyncWriteExt};
-  use tokio::net::TcpListener;
 
-  async fn spawn_raw_server(content_encoding: Option<&'static str>, body: &'static [u8]) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
-    let handle = tokio::spawn(async move {
-      let (mut sock, _) = listener.accept().await.unwrap();
-      let mut buf = [0u8; 1024];
-      let _ = sock.read(&mut buf).await;
-      let ce_hdr = content_encoding.map(|ce| format!("Content-Encoding: {ce}\r\n")).unwrap_or_default();
-      let resp = format!("HTTP/1.1 200 OK\r\n{ce_hdr}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len());
-      sock.write_all(resp.as_bytes()).await.unwrap();
-      sock.write_all(body).await.unwrap();
-    });
-    (addr, handle)
-  }
+  use crate::common::spawn_http_server;
 
   #[tokio::test]
   async fn compressed_response_returns_decode_error_when_compression_disabled() {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
     for encoding in ["gzip", "deflate", "br"] {
-      let (addr, server) = spawn_raw_server(Some(encoding), b"fake-compressed-bytes").await;
+      let server = spawn_http_server(move |_req| async move { (200, vec![("Content-Encoding".into(), encoding.into())], b"fake-compressed-bytes".to_vec()) }).await;
       let ctx = Context::new();
       let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-      let err = http.get(format!("http://{addr}/compressed")).send().await.expect_err("compressed response must fail with decode_error");
+      let err = http.get(server.url_for("/compressed")).send().await.expect_err("compressed response must fail with decode_error");
       assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "expected DecodeError for Content-Encoding: {encoding}");
       assert!(err.message().contains("compression"));
-      server.await.unwrap();
     }
   }
 
   #[tokio::test]
   async fn identity_and_uncompressed_and_opt_out_pass_through_without_compression_feature() {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
-    let (addr, server) = spawn_raw_server(Some("identity"), b"plain-identity").await;
+    let server = spawn_http_server(|req| async move {
+      match req.path.as_str() {
+        "/identity" => (200, vec![("Content-Encoding".into(), "identity".into())], b"plain-identity".to_vec()),
+        "/raw" => (200, vec![("Content-Encoding".into(), "gzip".into())], b"raw-gzip-payload".to_vec()),
+        _ => (404, Vec::new(), Vec::new()),
+      }
+    })
+    .await;
+
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    let resp = http.get(format!("http://{addr}/identity")).send().await.unwrap();
+    let resp = http.get(server.url_for("/identity")).send().await.unwrap();
     assert_eq!(resp.text().await.unwrap(), "plain-identity");
-    server.await.unwrap();
 
-    let (addr2, server2) = spawn_raw_server(Some("gzip"), b"raw-gzip-payload").await;
-    let resp2 = http.get(format!("http://{addr2}/raw")).auto_decompress(false).send().await.unwrap();
+    let resp2 = http.get(server.url_for("/raw")).auto_decompress(false).send().await.unwrap();
     assert_eq!(resp2.bytes().await.unwrap().as_ref(), b"raw-gzip-payload");
-    server2.await.unwrap();
   }
 }
