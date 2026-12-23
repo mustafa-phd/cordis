@@ -6,7 +6,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak};
 use std::task::{Context, Poll};
 
 use serde::{Deserialize, Serialize};
@@ -426,8 +426,55 @@ pub trait Exporter: Send + Sync {
 
 type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 
+const MAX_SCOPE_REDACT_CACHE: usize = 8;
+
+static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ScopeFrame {
+  id: u64,
+  merged: BindingsArc,
+  redacted: Vec<(u64, u64, BindingsArc)>,
+}
+
 thread_local! {
-  static SCOPE_STACK: RefCell<Vec<BindingsArc>> = const { RefCell::new(Vec::new()) };
+  static SCOPE_STACK: RefCell<Vec<ScopeFrame>> = const { RefCell::new(Vec::new()) };
+}
+
+fn scope_top_id() -> Option<u64> {
+  SCOPE_STACK.try_with(|s| s.borrow().last().map(|f| f.id)).ok().flatten()
+}
+
+fn scope_top_merged() -> Option<(u64, BindingsArc)> {
+  SCOPE_STACK.try_with(|s| s.borrow().last().map(|f| (f.id, Arc::clone(&f.merged)))).ok().flatten()
+}
+
+fn scope_top_redacted(service_id: u64, redact: Option<&RedactConfig>, redact_gen: u64) -> Option<BindingsArc> {
+  SCOPE_STACK
+    .try_with(|s| {
+      let Some(r) = redact else {
+        return s.borrow().last().map(|f| Arc::clone(&f.merged));
+      };
+      let mut stack = s.borrow_mut();
+      let top = stack.last_mut()?;
+      if let Some(entry) = top.redacted.iter_mut().find(|e| e.0 == service_id) {
+        if entry.1 == redact_gen {
+          return Some(Arc::clone(&entry.2));
+        }
+        let red = r.apply_to_arc(&top.merged).unwrap_or_else(|| Arc::clone(&top.merged));
+        entry.1 = redact_gen;
+        entry.2 = Arc::clone(&red);
+        return Some(red);
+      }
+      let red = r.apply_to_arc(&top.merged).unwrap_or_else(|| Arc::clone(&top.merged));
+      if top.redacted.len() >= MAX_SCOPE_REDACT_CACHE {
+        top.redacted.remove(0);
+      }
+      top.redacted.push((service_id, redact_gen, Arc::clone(&red)));
+      Some(red)
+    })
+    .ok()
+    .flatten()
 }
 
 struct ScopeGuard(bool);
@@ -436,7 +483,23 @@ impl ScopeGuard {
     if fields.is_empty() {
       return Self(false);
     }
-    Self(SCOPE_STACK.try_with(|s| s.borrow_mut().push(Arc::clone(fields))).is_ok())
+    let pushed = SCOPE_STACK
+      .try_with(|s| {
+        let mut stack = s.borrow_mut();
+        let merged = match stack.last() {
+          None => Arc::clone(fields),
+          Some(prev) => {
+            let mut map = (*prev.merged).clone();
+            for (k, v) in fields.iter() {
+              map.insert(k.clone(), v.clone());
+            }
+            Arc::new(map)
+          }
+        };
+        stack.push(ScopeFrame { id: NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed), merged, redacted: Vec::new() });
+      })
+      .is_ok();
+    Self(pushed)
   }
 }
 impl Drop for ScopeGuard {
@@ -456,24 +519,7 @@ impl LogScope {
     Self { fields: Arc::new(fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect()) }
   }
   pub fn current() -> Self {
-    SCOPE_STACK
-      .try_with(|stack| {
-        let s = stack.borrow();
-        match s.as_slice() {
-          [] => Self::default(),
-          [only] => Self { fields: Arc::clone(only) },
-          frames => {
-            let mut merged = BTreeMap::new();
-            for frame in frames {
-              for (k, v) in frame.iter() {
-                merged.insert(k.clone(), v.clone());
-              }
-            }
-            Self { fields: Arc::new(merged) }
-          }
-        }
-      })
-      .unwrap_or_default()
+    SCOPE_STACK.try_with(|stack| stack.borrow().last().map_or_else(Self::default, |top| Self { fields: Arc::clone(&top.merged) })).unwrap_or_default()
   }
   pub fn is_empty(&self) -> bool {
     self.fields.is_empty()
@@ -544,10 +590,12 @@ struct Registry {
   exporters: Vec<Arc<Entry>>,
   env_filter: Option<LogLevelFilter>,
   redact: Option<Arc<RedactConfig>>,
+  redact_gen: u64,
   console_id: Option<u64>,
 }
 
 struct ServiceInner {
+  id: u64,
   reg: RwLock<Registry>,
   ring: Mutex<(usize, VecDeque<Arc<Message>>)>,
   empty_bindings: BindingsArc,
@@ -573,7 +621,8 @@ impl LoggerService {
     let console = Arc::new(Entry { id: 1, exp: Arc::new(ConsoleExporter::new()), cfg: ExporterConfig::default(), ok: AtomicU64::new(0), err: AtomicU64::new(0) });
     Self {
       inner: Arc::new(ServiceInner {
-        reg: RwLock::new(Registry { next_id: 1, exporters: vec![console], env_filter, redact: None, console_id: Some(1) }),
+        id: NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed),
+        reg: RwLock::new(Registry { next_id: 1, exporters: vec![console], env_filter, redact: None, redact_gen: 0, console_id: Some(1) }),
         ring: Mutex::new((DEFAULT_BUFFER_SIZE, VecDeque::new())),
         empty_bindings: Arc::new(BTreeMap::new()),
         logger_name: Arc::from("logger"),
@@ -611,7 +660,9 @@ impl LoggerService {
     write(&self.inner.reg).env_filter = env_filter(get_var);
   }
   pub fn set_redact_config(&self, config: RedactConfig) {
-    write(&self.inner.reg).redact = (!config.is_empty()).then(|| Arc::new(config));
+    let mut reg = write(&self.inner.reg);
+    reg.redact = (!config.is_empty()).then(|| Arc::new(config));
+    reg.redact_gen = reg.redact_gen.wrapping_add(1);
   }
   pub fn redact_config(&self) -> RedactConfig {
     read(&self.inner.reg).redact.as_deref().cloned().unwrap_or_default()
@@ -638,7 +689,7 @@ impl LoggerService {
   pub fn logger(&self, name: impl Into<String>) -> Logger {
     let name = name.into();
     let shared_name = Arc::from(name.as_str());
-    Logger { name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), shared_name, service: self.clone() }
+    Logger { name, level: None, bindings: Arc::clone(&self.inner.empty_bindings), shared_name, service: self.clone(), bindings_cache: Mutex::new(None) }
   }
   pub fn is_enabled(&self, level: u8, name: &str, level_override: Option<u8>) -> bool {
     let reg = read(&self.inner.reg);
@@ -650,12 +701,12 @@ impl LoggerService {
     };
     max != LoggerLevel::Off.as_u8() && level <= max
   }
-  fn dispatch(&self, meta: (LoggerType, u8, bool), name: Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut(Option<&RedactConfig>) -> BindingsArc) {
+  fn dispatch(&self, meta: (LoggerType, u8, bool), name: Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut(Option<&RedactConfig>, u64) -> BindingsArc) {
     let (kind, level, is_report) = meta;
-    let (exporters, fb, redact) = {
+    let (exporters, fb, redact, redact_gen) = {
       let reg = read(&self.inner.reg);
       let fb = reg.env_filter.as_ref().and_then(|f| f.effective_level(&name)).or(level_override);
-      (reg.exporters.clone(), fb, reg.redact.clone())
+      (reg.exporters.clone(), fb, reg.redact.clone(), reg.redact_gen)
     };
     let (mut args, mut msg, mut failures) = (Some(args), None::<Arc<Message>>, Vec::new());
     let mut make_msg = || {
@@ -666,7 +717,7 @@ impl LoggerService {
         kind,
         level,
         args: args.take().unwrap_or_default(),
-        bindings: make_bindings(redact.as_deref()),
+        bindings: make_bindings(redact.as_deref(), redact_gen),
       })
     };
     for e in &exporters {
@@ -730,7 +781,7 @@ impl LoggerService {
       }
     }
     for err in failures {
-      self.dispatch((LoggerType::Error, 0, true), Arc::clone(&self.inner.logger_name), None, vec![LogValue::String(err)], &mut |_| Arc::clone(&self.inner.empty_bindings));
+      self.dispatch((LoggerType::Error, 0, true), Arc::clone(&self.inner.logger_name), None, vec![LogValue::String(err)], &mut |_, _| Arc::clone(&self.inner.empty_bindings));
     }
   }
 }
@@ -742,13 +793,34 @@ fn now_ms() -> u64 {
   0
 }
 
-#[derive(Clone)]
+struct BindingsCache {
+  scope_id: u64,
+  base_ptr: usize,
+  base_weak: Weak<BTreeMap<String, LogValue>>,
+  service_id: u64,
+  redact_gen: u64,
+  resolved: BindingsArc,
+}
+
 pub struct Logger {
   pub name: String,
   pub level: Option<u8>,
   pub bindings: BindingsArc,
   shared_name: Arc<str>,
   service: LoggerService,
+  bindings_cache: Mutex<Option<BindingsCache>>,
+}
+impl Clone for Logger {
+  fn clone(&self) -> Self {
+    Self {
+      name: self.name.clone(),
+      level: self.level,
+      bindings: Arc::clone(&self.bindings),
+      shared_name: Arc::clone(&self.shared_name),
+      service: self.service.clone(),
+      bindings_cache: Mutex::new(None),
+    }
+  }
 }
 impl Logger {
   pub fn child(&self, extra: impl IntoIterator<Item = (String, LogValue)>) -> Self {
@@ -762,22 +834,67 @@ impl Logger {
   pub fn is_enabled(&self, level: u8) -> bool {
     self.service.is_enabled(level, &self.name, self.level)
   }
-  fn resolve_bindings<I: IntoIterator<Item = (K, LogValue)>, K: Into<String>>(&self, extra: Option<I>, redact: Option<&RedactConfig>) -> BindingsArc {
+  fn resolve_bindings<I: IntoIterator<Item = (K, LogValue)>, K: Into<String>>(&self, extra: Option<I>, redact: Option<&RedactConfig>, redact_gen: u64) -> BindingsArc {
     let mut extra = extra.into_iter().flatten().peekable();
-    let has_scope = SCOPE_STACK.try_with(|s| !s.borrow().is_empty()).unwrap_or(false);
-    if !has_scope && extra.peek().is_none() {
-      return redact.and_then(|r| r.apply_to_arc(&self.bindings)).unwrap_or_else(|| Arc::clone(&self.bindings));
-    }
-    let mut map = (*self.bindings).clone();
-    if has_scope {
-      let _ = SCOPE_STACK.try_with(|s| {
-        for frame in s.borrow().iter() {
-          for (k, v) in frame.iter() {
-            map.insert(k.clone(), v.clone());
-          }
+    let service_id = self.service.inner.id;
+    if extra.peek().is_none() {
+      let Some(scope_id) = scope_top_id() else {
+        if redact.is_none() || self.bindings.is_empty() {
+          return Arc::clone(&self.bindings);
         }
-      });
+        let base_ptr = Arc::as_ptr(&self.bindings) as usize;
+        if let Some(c) = lock(&self.bindings_cache).as_ref()
+          && c.scope_id == 0
+          && c.base_ptr == base_ptr
+          && c.service_id == service_id
+          && c.redact_gen == redact_gen
+          && c.base_weak.strong_count() > 0
+        {
+          return Arc::clone(&c.resolved);
+        }
+        let resolved = redact.and_then(|r| r.apply_to_arc(&self.bindings)).unwrap_or_else(|| Arc::clone(&self.bindings));
+        *lock(&self.bindings_cache) = Some(BindingsCache { scope_id: 0, base_ptr, base_weak: Arc::downgrade(&self.bindings), service_id, redact_gen, resolved: Arc::clone(&resolved) });
+        return resolved;
+      };
+      if self.bindings.is_empty() {
+        return scope_top_redacted(service_id, redact, redact_gen).unwrap_or_else(|| Arc::clone(&self.bindings));
+      }
+      let base_ptr = Arc::as_ptr(&self.bindings) as usize;
+      if let Some(c) = lock(&self.bindings_cache).as_ref()
+        && c.scope_id == scope_id
+        && c.base_ptr == base_ptr
+        && c.service_id == service_id
+        && c.redact_gen == redact_gen
+        && c.base_weak.strong_count() > 0
+      {
+        return Arc::clone(&c.resolved);
+      }
+      let mut map = (*self.bindings).clone();
+      let mut active_scope_id = scope_id;
+      if let Some((top_id, scope_fields)) = scope_top_merged() {
+        active_scope_id = top_id;
+        for (k, v) in scope_fields.iter() {
+          map.insert(k.clone(), v.clone());
+        }
+      }
+      if let Some(r) = redact {
+        r.apply_to_map(&mut map);
+      }
+      let resolved = Arc::new(map);
+      *lock(&self.bindings_cache) = Some(BindingsCache { scope_id: active_scope_id, base_ptr, base_weak: Arc::downgrade(&self.bindings), service_id, redact_gen, resolved: Arc::clone(&resolved) });
+      return resolved;
     }
+    let mut map = match scope_top_merged() {
+      Some((_, scope_fields)) if self.bindings.is_empty() => (*scope_fields).clone(),
+      Some((_, scope_fields)) => {
+        let mut map = (*self.bindings).clone();
+        for (k, v) in scope_fields.iter() {
+          map.insert(k.clone(), v.clone());
+        }
+        map
+      }
+      None => (*self.bindings).clone(),
+    };
     for (k, v) in extra {
       map.insert(k.into(), v);
     }
@@ -792,7 +909,7 @@ impl Logger {
     }
     let mut fields = fields;
     let name = if self.shared_name.as_ref() == self.name { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) };
-    self.service.dispatch((kind, level, false), name, self.level, args, &mut |redact| self.resolve_bindings(fields.take(), redact));
+    self.service.dispatch((kind, level, false), name, self.level, args, &mut |redact, redact_gen| self.resolve_bindings(fields.take(), redact, redact_gen));
   }
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
     self.dispatch_inner(kind, level, args, None::<std::iter::Empty<(String, LogValue)>>);
