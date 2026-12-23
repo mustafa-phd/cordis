@@ -160,7 +160,6 @@ impl TemplateValue {
       Self::Map(m) => !m.is_empty(),
     }
   }
-  #[cfg(feature = "json")]
   pub fn to_json_string(&self) -> String {
     struct JsonValue<'a>(&'a TemplateValue);
     impl Serialize for JsonValue<'_> {
@@ -192,67 +191,6 @@ impl TemplateValue {
       }
     }
     serde_json::to_string(&JsonValue(self)).unwrap_or_default()
-  }
-  #[cfg(not(feature = "json"))]
-  pub fn to_json_string(&self) -> String {
-    fn push_escaped(out: &mut String, s: &str) {
-      out.push('"');
-      for ch in s.chars() {
-        match ch {
-          '"' => out.push_str("\\\""),
-          '\\' => out.push_str("\\\\"),
-          '\x08' => out.push_str("\\b"),
-          '\x0c' => out.push_str("\\f"),
-          '\n' => out.push_str("\\n"),
-          '\r' => out.push_str("\\r"),
-          '\t' => out.push_str("\\t"),
-          c if (c as u32) < 0x20 => {
-            let _ = fmt::Write::write_fmt(out, format_args!("\\u{:04x}", c as u32));
-          }
-          c => out.push(c),
-        }
-      }
-      out.push('"');
-    }
-    fn write_val(out: &mut String, v: &TemplateValue) {
-      match v {
-        TemplateValue::Null => out.push_str("null"),
-        TemplateValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-        TemplateValue::Int(n) => {
-          let _ = fmt::Write::write_fmt(out, format_args!("{n}"));
-        }
-        TemplateValue::Float(f) if f.is_finite() => {
-          let _ = fmt::Write::write_fmt(out, format_args!("{f}"));
-        }
-        TemplateValue::Float(_) => out.push_str("null"),
-        TemplateValue::String(s) => push_escaped(out, s),
-        TemplateValue::List(xs) => {
-          out.push('[');
-          for (i, x) in xs.iter().enumerate() {
-            if i > 0 {
-              out.push(',');
-            }
-            write_val(out, x);
-          }
-          out.push(']');
-        }
-        TemplateValue::Map(m) => {
-          out.push('{');
-          for (i, (k, v)) in m.iter().enumerate() {
-            if i > 0 {
-              out.push(',');
-            }
-            push_escaped(out, k);
-            out.push(':');
-            write_val(out, v);
-          }
-          out.push('}');
-        }
-      }
-    }
-    let mut out = String::new();
-    write_val(&mut out, self);
-    out
   }
   pub fn alloc_weight_capped(&self, limit: usize) -> usize {
     let (mut total, mut st) = (0usize, vec![self]);
