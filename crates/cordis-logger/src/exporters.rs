@@ -21,7 +21,7 @@ mod native {
 
   use serde::{Deserialize, Serialize};
 
-  use crate::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RedactConfig, encode_record, lock, now_ms};
+  use crate::{Exporter, ExporterConfig, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RedactConfig, encode_record_into, lock, now_ms};
 
   use super::DEFAULT_QUEUE_CAPACITY;
 
@@ -44,6 +44,7 @@ mod native {
 
   struct WorkerLoop<S, FRecord, FFlush> {
     sink: S,
+    scratch: Vec<u8>,
     on_record: FRecord,
     on_flush: FFlush,
     pending_dropped: Arc<AtomicU64>,
@@ -54,7 +55,7 @@ mod native {
 
   impl<S, FRecord, FFlush> WorkerLoop<S, FRecord, FFlush>
   where
-    FRecord: FnMut(&mut S, &Message) -> Result<(), String>,
+    FRecord: FnMut(&mut S, &Message, &mut Vec<u8>) -> Result<(), String>,
     FFlush: FnMut(&mut S) -> Result<(), String>,
   {
     fn latch_error(&mut self, err: String) {
@@ -65,7 +66,7 @@ mod native {
     fn report_drops(&mut self) {
       let dropped = self.pending_dropped.swap(0, Ordering::AcqRel);
       if dropped > 0
-        && let Err(err) = (self.on_record)(&mut self.sink, &dropped_notice_message(dropped))
+        && let Err(err) = (self.on_record)(&mut self.sink, &dropped_notice_message(dropped), &mut self.scratch)
       {
         self.latch_error(err);
       }
@@ -82,20 +83,28 @@ mod native {
     pub(super) fn spawn<S, FRecord, FFlush>(thread_name: &str, capacity: usize, sink: S, on_record: FRecord, on_flush: FFlush) -> io::Result<Self>
     where
       S: Send + 'static,
-      FRecord: FnMut(&mut S, &Message) -> Result<(), String> + Send + 'static,
+      FRecord: FnMut(&mut S, &Message, &mut Vec<u8>) -> Result<(), String> + Send + 'static,
       FFlush: FnMut(&mut S) -> Result<(), String> + Send + 'static,
     {
       let (tx, rx) = mpsc::sync_channel::<WorkerCmd>(capacity.max(1));
       let (pending_dropped, total_dropped) = (Arc::new(AtomicU64::new(0)), Arc::new(AtomicU64::new(0)));
       let (error_latched, last_error) = (Arc::new(AtomicBool::new(false)), Arc::new(Mutex::new(None::<String>)));
-      let mut runner =
-        WorkerLoop { sink, on_record, on_flush, pending_dropped: Arc::clone(&pending_dropped), error_latched: Arc::clone(&error_latched), last_error: Arc::clone(&last_error), had_error: false };
+      let mut runner = WorkerLoop {
+        sink,
+        scratch: Vec::new(),
+        on_record,
+        on_flush,
+        pending_dropped: Arc::clone(&pending_dropped),
+        error_latched: Arc::clone(&error_latched),
+        last_error: Arc::clone(&last_error),
+        had_error: false,
+      };
       let handle = thread::Builder::new().name(thread_name.to_owned()).spawn(move || {
         while let Ok(cmd) = rx.recv() {
           match cmd {
             WorkerCmd::Record(msg) => {
               runner.report_drops();
-              match (runner.on_record)(&mut runner.sink, &msg) {
+              match (runner.on_record)(&mut runner.sink, &msg, &mut runner.scratch) {
                 Ok(()) if runner.had_error => {
                   *lock(&runner.last_error) = None;
                   runner.error_latched.store(false, Ordering::Release);
@@ -198,15 +207,15 @@ mod native {
   }
 
   impl ConsoleSink {
-    pub(super) fn write_record(&mut self, format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message) -> Result<(), String> {
-      let bytes = encode_record(format, redact, msg)?;
+    pub(super) fn write_record(&mut self, format: OutputFormat, redact: Option<&RedactConfig>, msg: &Message, scratch: &mut Vec<u8>) -> Result<(), String> {
+      encode_record_into(format, redact, msg, scratch)?;
       let immediate = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
       let w: &mut dyn Write = match self {
         Self::Stdio { stderr, .. } if immediate => stderr,
         Self::Stdio { stdout, .. } => stdout,
         Self::Custom(writer) => writer,
       };
-      w.write_all(&bytes).and_then(|()| if immediate { w.flush() } else { Ok(()) }).map_err(|e| e.to_string())
+      w.write_all(scratch).and_then(|()| if immediate { w.flush() } else { Ok(()) }).map_err(|e| e.to_string())
     }
 
     pub(super) fn flush(&mut self) -> Result<(), String> {
@@ -320,11 +329,11 @@ mod native {
     seq: u64,
   }
   impl FileSink {
-    fn write_record(&mut self, msg: &Message) -> Result<(), String> {
-      let bytes = encode_record(self.config.exporter.format, self.config.exporter.redact.as_ref(), msg)?;
-      let rotated = self.maybe_rotate(msg.ts, bytes.len()).map_err(|e| e.to_string())?;
-      self.writer.write_all(&bytes).map_err(|e| e.to_string())?;
-      self.size = self.size.saturating_add(bytes.len() as u64);
+    fn write_record(&mut self, msg: &Message, scratch: &mut Vec<u8>) -> Result<(), String> {
+      encode_record_into(self.config.exporter.format, self.config.exporter.redact.as_ref(), msg, scratch)?;
+      let rotated = self.maybe_rotate(msg.ts, scratch.len()).map_err(|e| e.to_string())?;
+      self.writer.write_all(scratch).map_err(|e| e.to_string())?;
+      self.size = self.size.saturating_add(scratch.len() as u64);
       if rotated && let Some(max) = self.config.max_files {
         self.prune_rotated(max);
       }
@@ -497,7 +506,7 @@ impl ConsoleExporter {
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn spawn_worker(format: crate::OutputFormat, redact: Option<crate::RedactConfig>, sink: ConsoleSink, capacity: usize) -> WorkerHandle {
-    WorkerHandle::spawn("cordis-console-log", capacity, sink, move |s, msg| s.write_record(format, redact.as_ref(), msg), ConsoleSink::flush)
+    WorkerHandle::spawn("cordis-console-log", capacity, sink, move |s, msg, scratch| s.write_record(format, redact.as_ref(), msg, scratch), ConsoleSink::flush)
       .unwrap_or_else(|e| WorkerHandle::disconnected(format!("failed to spawn console logger worker: {e}")))
   }
 }
@@ -512,8 +521,8 @@ impl Exporter for ConsoleExporter {
     }
     #[cfg(target_arch = "wasm32")]
     {
-      let _ = crate::encode_record(self.config.format, self.config.redact.as_ref(), msg)?;
-      Ok(())
+      let mut scratch = Vec::new();
+      crate::encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut scratch)
     }
   }
   fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
@@ -523,8 +532,8 @@ impl Exporter for ConsoleExporter {
     }
     #[cfg(target_arch = "wasm32")]
     {
-      let _ = crate::encode_record(self.config.format, self.config.redact.as_ref(), msg)?;
-      Ok(())
+      let mut scratch = Vec::new();
+      crate::encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut scratch)
     }
   }
   fn flush(&self) {
