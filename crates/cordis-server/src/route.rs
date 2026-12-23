@@ -42,6 +42,11 @@ pub struct RouteParams {
     pub named: BTreeMap<String, String>,
     pub wildcard: Option<String>,
 }
+impl RouteParams {
+    pub fn get(&self, key: &str) -> Option<&str> {
+        self.named.get(key).map(String::as_str)
+    }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]

@@ -219,7 +219,6 @@ struct RequestInner {
     path: String,
     query: Vec<(String, String)>,
     headers: Headers,
-    params: Mutex<RouteParams>,
     body: Mutex<IncomingBody>,
     body_limit: Mutex<BodyLimit>,
     remote_addr: Option<String>,
@@ -229,6 +228,7 @@ struct RequestInner {
 #[derive(Clone)]
 pub struct Request {
     inner: Arc<RequestInner>,
+    params: Arc<RouteParams>,
 }
 impl Request {
     pub fn new(
@@ -266,7 +266,6 @@ impl Request {
             path,
             query,
             headers: h,
-            params: Mutex::default(),
             body: Mutex::new(body),
             body_limit: Mutex::new(lim),
             remote_addr: None,
@@ -274,6 +273,7 @@ impl Request {
         };
         Self {
             inner: Arc::new(inner),
+            params: Arc::default(),
         }
     }
     #[cfg(not(target_arch = "wasm32"))]
@@ -304,15 +304,18 @@ impl Request {
     pub fn header(&self, k: &str) -> Option<String> {
         self.inner.headers.get(k)
     }
-    pub fn params(&self) -> RouteParams {
-        lock(&self.inner.params).clone()
+    pub fn params(&self) -> &RouteParams {
+        &self.params
     }
     pub fn param(&self, k: &str) -> Option<String> {
-        lock(&self.inner.params).named.get(k).cloned()
+        self.params.get(k).map(str::to_owned)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn set_params(&self, p: RouteParams) {
-        *lock(&self.inner.params) = p;
+    pub(crate) fn with_params(&self, p: RouteParams) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+            params: Arc::new(p),
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) fn set_body_limit(&self, lim: BodyLimit) {
