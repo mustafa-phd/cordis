@@ -6,30 +6,9 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
+pub use cordis_example_wasm_plugin::{PluginConfig, PluginRequest, PluginResponse};
 use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSignatureEnvelope, decode_postcard, encode_postcard};
-use serde::{Deserialize, Serialize};
-
-/// Matches `PluginConfig` in `examples/wasm-plugin/src/lib.rs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginConfig {
-  pub greeting: String,
-}
-
-/// Matches `PluginRequest` in `examples/wasm-plugin/src/lib.rs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginRequest {
-  pub name: String,
-  pub count: u32,
-}
-
-/// Matches `PluginResponse` in `examples/wasm-plugin/src/lib.rs`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct PluginResponse {
-  pub greeting: String,
-  pub count: u32,
-  pub plugin: String,
-}
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static SIGN_LOCK: Mutex<()> = Mutex::new(());
