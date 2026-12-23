@@ -1228,7 +1228,10 @@ impl<'a> Scanner<'a> {
       return Ok(false);
     }
     let open = self.i;
-    let (_, after, _) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    let (_, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    if self_closing {
+      return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
+    }
     if tag.eq_ignore_ascii_case("plaintext") {
       lit.push_str(&self.src[open..self.end]);
       self.i = self.end;
