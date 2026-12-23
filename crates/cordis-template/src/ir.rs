@@ -164,7 +164,7 @@ pub mod parser {
         b']' => self.br = self.br.saturating_sub(1),
         _ => {}
       }
-      self.i += 1;
+      self.i += if c < 0x80 { 1 } else { self.s[self.i..].chars().next().map_or(1, char::len_utf8) };
       c
     }
     fn trivia(&mut self) -> bool {
@@ -176,7 +176,7 @@ pub mod parser {
           if c == qt {
             self.q = None;
           }
-          i + 1
+          i + if c < 0x80 { 1 } else { self.s[i..].chars().next().map_or(1, char::len_utf8) }
         }
       } else if c == b'/' && self.b.get(i + 1) == Some(&b'*') {
         self.s[i + 2..].find("*/").map_or(self.s.len(), |n| i + 4 + n)
@@ -354,7 +354,7 @@ pub mod parser {
         last = sc.i;
         continue;
       }
-      sc.i += 1;
+      sc.bump();
     }
     out.push_str(&seg[last..]);
   }
@@ -416,6 +416,9 @@ impl PropSchema {
     self.define_with_default(name, None);
   }
   pub fn define_with_default(&mut self, name: impl Into<String>, d: Option<TemplateValue>) {
+    if self.defaults.len() != self.names.len() {
+      self.defaults.resize(self.names.len(), None);
+    }
     let n = name.into();
     if let Some(i) = self.names.iter().position(|x| x == &n) {
       self.defaults[i] = d;
@@ -435,7 +438,7 @@ impl PropSchema {
   }
   pub(crate) fn lookup<'a>(&'a self, props: &'a HashMap<String, TemplateValue>, name: &str) -> Option<crate::vm::Val<'a>> {
     if let Some(i) = self.names.iter().position(|n| n == name) {
-      return Some(match props.get(name).or(self.defaults[i].as_ref()) {
+      return Some(match props.get(name).or_else(|| self.defaults.get(i).and_then(Option::as_ref)) {
         Some(v) => crate::vm::Val::Ref(v),
         None => crate::vm::Val::Own(TemplateValue::Null),
       });
@@ -619,6 +622,9 @@ impl CompiledTemplate {
   }
   pub fn from_postcard_with_limits(b: &[u8], max_b: usize, max_d: usize) -> Result<Self, TemplateError> {
     let tpl: Self = from_postcard_with_limits(b, max_b, max_d)?;
+    if tpl.prop_schema.defaults.len() != tpl.prop_schema.names.len() {
+      return Err(TemplateError::Codec("prop schema defaults length mismatch".into()));
+    }
     if let Some(fm) = &tpl.frontmatter {
       fm.validate()?;
     }
@@ -630,7 +636,7 @@ impl CompiledTemplate {
         match op {
           IrOp::TextExpr(s) | IrOp::StyleExpr(s) | IrOp::ScriptJsonExpr(s) | IrOp::RawExpr { expr: s, .. } => s.validate()?,
           IrOp::AttrExpr { name, expr, sanitizer, .. } => {
-            if is_event_handler_attr(name) || is_srcdoc_attr(name) || *sanitizer != attr_sanitizer(name) {
+            if !valid_name(name) || is_event_handler_attr(name) || is_srcdoc_attr(name) || *sanitizer != attr_sanitizer(name) {
               return Err(TemplateError::Codec(format!("invalid attribute IR `{name}`")));
             }
             expr.validate()?;
@@ -1085,8 +1091,21 @@ impl<'a> Parser<'a> {
       return Err(pe(format!("invalid tag `<{tag}>`"), self.sp(open)));
     }
     let (mut attrs, self_close) = self.read_attrs()?;
+    let tgt = if let Some(sm) = slot_sink {
+      let sname = attrs
+        .iter()
+        .position(|(n, _, _)| n == "slot")
+        .map(|pos| match attrs.remove(pos).1 {
+          AttrVal::Static(s) if !s.is_empty() => s,
+          _ => DEFAULT_SLOT.to_owned(),
+        })
+        .unwrap_or_else(|| DEFAULT_SLOT.to_owned());
+      sm.entry(sname).or_default()
+    } else {
+      ops
+    };
     if is_raw_html_tag(&tag) {
-      return self.raw_tag(&tag, attrs, self_close, open, sink(ops, slot_sink, DEFAULT_SLOT));
+      return self.raw_tag(&tag, attrs, self_close, open, tgt);
     }
     if tag.eq_ignore_ascii_case("slot") {
       let name = attrs
@@ -1099,7 +1118,7 @@ impl<'a> Parser<'a> {
         })
         .filter(|s| !s.is_empty());
       let fallback = if self_close { Vec::new() } else { self.dive(open, |p| p.nodes(Some(&tag), &[], None))? };
-      sink(ops, slot_sink, DEFAULT_SLOT).push(IrOp::SlotOutlet { name, fallback });
+      tgt.push(IrOp::SlotOutlet { name, fallback });
       return Ok(());
     }
     if is_component_tag(&tag) {
@@ -1124,22 +1143,9 @@ impl<'a> Parser<'a> {
       if !self_close {
         self.dive(open, |p| p.nodes(Some(&tag), &[], Some(&mut slots)))?;
       }
-      sink(ops, slot_sink, DEFAULT_SLOT).push(IrOp::ComponentCall { name: tag, props, slots, client });
+      tgt.push(IrOp::ComponentCall { name: tag, props, slots, client });
       return Ok(());
     }
-    let tgt = if let Some(sm) = slot_sink {
-      let sname = attrs
-        .iter()
-        .position(|(n, _, _)| n == "slot")
-        .map(|pos| match attrs.remove(pos).1 {
-          AttrVal::Static(s) if !s.is_empty() => s,
-          _ => DEFAULT_SLOT.to_owned(),
-        })
-        .unwrap_or_else(|| DEFAULT_SLOT.to_owned());
-      sm.entry(sname).or_default()
-    } else {
-      ops
-    };
     Self::push(tgt, &format!("<{tag}"));
     self.emit_attrs(attrs, tgt)?;
     if !is_meta_tag(&tag)

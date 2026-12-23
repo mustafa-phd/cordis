@@ -137,10 +137,7 @@ fn write_val(v: &Val<'_>, budget: &mut VmBudget, sp: SourceSpan, out: &mut Out, 
       f(s, out);
     }
     _ => {
-      let s = v.to_json_string();
-      if !s.is_empty() {
-        budget.charge_alloc(s.len(), sp)?;
-      }
+      let s = v.to_json_string_bounded(budget, sp)?;
       f(&s, out);
     }
   }
@@ -262,10 +259,7 @@ impl Eval<'_> {
         IrOp::StyleBlock { .. } => {}
         IrOp::ScriptJsonExpr(e) => {
           let v = eval_script_val(e, env, frames, &self.ctx.hosts, self.budget)?;
-          let s = v.to_json_string();
-          if !s.is_empty() {
-            self.budget.charge_alloc(s.len(), e.first_span())?;
-          }
+          let s = v.to_json_string_bounded(self.budget, e.first_span())?;
           out.esc(&s, write_escaped_script_json);
         }
         IrOp::RawExpr { expr, in_template } => {

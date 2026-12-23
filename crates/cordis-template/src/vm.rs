@@ -218,26 +218,28 @@ impl<'a> Val<'a> {
       Self::MapRef(_) => None,
     }
   }
-  pub(crate) fn to_display_string(&self) -> String {
+  pub(crate) fn to_json_string_bounded(&self, b: &mut VmBudget, sp: SourceSpan) -> Result<String, TemplateError> {
+    let mut buf = crate::value::BudgetBuf::new(b, sp);
     match self {
-      Self::Ref(v) => v.to_display_string(),
-      Self::Own(v) => v.to_display_string(),
-      Self::MapRef(m) => {
-        let mut s = String::new();
-        TemplateValue::write_map_json(m, &mut s);
-        s
-      }
+      Self::Ref(v) => buf.write_val_json(v)?,
+      Self::Own(v) => buf.write_val_json(v)?,
+      Self::MapRef(m) => buf.write_map_json(m)?,
     }
+    buf.finish()
   }
-  pub(crate) fn to_json_string(&self) -> String {
-    match self {
-      Self::Ref(v) => v.to_json_string(),
-      Self::Own(v) => v.to_json_string(),
-      Self::MapRef(m) => {
-        let mut s = String::new();
-        TemplateValue::write_map_json(m, &mut s);
-        s
-      }
+  fn write_display_bounded(&self, buf: &mut crate::value::BudgetBuf<'_>) -> Result<(), TemplateError> {
+    use std::fmt::Write as _;
+    match self.as_tv() {
+      Some(TemplateValue::Null) => Ok(()),
+      Some(TemplateValue::Bool(v)) => buf.push_bytes(if *v { b"true" } else { b"false" }),
+      Some(TemplateValue::Int(n)) => write!(buf, "{n}").map_err(|_| buf.take_err()),
+      Some(TemplateValue::Float(f)) => write!(buf, "{f}").map_err(|_| buf.take_err()),
+      Some(TemplateValue::String(s)) => buf.push_bytes(s.as_bytes()),
+      Some(other) => buf.write_val_json(other),
+      None => match self {
+        Self::MapRef(m) => buf.write_map_json(m),
+        _ => unreachable!(),
+      },
     }
   }
   fn is_string(&self) -> bool {
@@ -860,11 +862,7 @@ impl<'a> Compiler<'a> {
     }
     if self.eat_kw("if") {
       return self.dive(sp, |c| {
-        let p = c.eat_ch(b'(');
         c.expr()?;
-        if p {
-          c.expect_ch(b')', "expected `)`")?;
-        }
         let j_else = c.emit(Op::JumpIfFalse(0), sp);
         c.block()?;
         if c.eat_kw("else") {
@@ -1183,12 +1181,12 @@ fn run_segment<'a>(
         if st.len() < n {
           return Err(ib("list stack underflow", sp));
         }
+        b.charge_alloc(n.max(1), sp)?;
         let start = st.len() - n;
         let mut xs = Vec::with_capacity(n);
         for v in st.drain(start..) {
           xs.push(v.materialize(b, sp)?);
         }
-        b.charge_alloc(xs.len().max(1), sp)?;
         st.push(Val::Own(TemplateValue::List(xs)));
       }
       Op::MakeMap(n) => {
@@ -1197,6 +1195,7 @@ fn run_segment<'a>(
         if st.len() < need {
           return Err(ib("map stack underflow", sp));
         }
+        b.charge_alloc(pairs.max(1), sp)?;
         let start = st.len() - need;
         let mut m = HashMap::with_capacity(pairs);
         {
@@ -1204,14 +1203,16 @@ fn run_segment<'a>(
           while let Some(k) = it.next() {
             let v = it.next().ok_or_else(|| ib("map pair mismatch", sp))?;
             let key = match k {
-              Val::Ref(TemplateValue::String(s)) => s.clone(),
+              Val::Ref(TemplateValue::String(s)) => {
+                b.charge_alloc(s.len().max(1), sp)?;
+                s.clone()
+              }
               Val::Own(TemplateValue::String(s)) => s,
               _ => return Err(ib("non-string map key", sp)),
             };
             m.insert(key, v.materialize(b, sp)?);
           }
         }
-        b.charge_alloc(m.len().max(1), sp)?;
         st.push(Val::Own(TemplateValue::Map(m)));
       }
       Op::Call { name, argc } => {
@@ -1367,9 +1368,18 @@ fn as_f64(v: &Val<'_>, sp: SourceSpan) -> Result<f64, TemplateError> {
 }
 fn eval_arith(op: &Op, l: &Val<'_>, r: &Val<'_>, b: &mut VmBudget, sp: SourceSpan) -> Result<TemplateValue, TemplateError> {
   if *op == Op::Add && (l.is_string() || r.is_string()) {
-    let s = format!("{}{}", l.to_display_string(), r.to_display_string());
-    b.charge_alloc(s.len().max(1), sp)?;
-    return Ok(TemplateValue::String(s));
+    if let (Some(TemplateValue::String(ls)), Some(TemplateValue::String(rs))) = (l.as_tv(), r.as_tv()) {
+      let total = ls.len().saturating_add(rs.len());
+      b.charge_alloc(total.max(1), sp)?;
+      let mut s = String::with_capacity(total);
+      s.push_str(ls);
+      s.push_str(rs);
+      return Ok(TemplateValue::String(s));
+    }
+    let mut buf = crate::value::BudgetBuf::new(b, sp);
+    l.write_display_bounded(&mut buf)?;
+    r.write_display_bounded(&mut buf)?;
+    return Ok(TemplateValue::String(buf.finish_non_empty_charge()?));
   }
   if let (Some(TemplateValue::Int(x)), Some(TemplateValue::Int(y))) = (l.as_tv(), r.as_tv()) {
     return Ok(TemplateValue::Int(match op {

@@ -418,11 +418,39 @@ fn compiled_template_from_postcard_validates_ir_depth_and_limits() {
   let encoded_ok = base.to_postcard().expect("encode ok");
   assert!(matches!(CompiledTemplate::from_postcard_with_limits(&encoded_ok, 4, 128), Err(TemplateError::Codec(_))));
 
-  // 3. Truncated PropSchema::defaults renders safely without panicking
-  let mut truncated = base;
+  // 3. Truncated PropSchema::defaults renders index 1 safely without panicking and define_with_default resizes
+  let mut truncated = TemplateCompiler::new().compile("<p>{title}|{subtitle}</p>").expect("compile title+subtitle");
   truncated.prop_schema = PropSchema { names: vec!["title".to_owned(), "subtitle".to_owned()], defaults: vec![Some(TemplateValue::from("Hi"))] };
   let rendered = render_to_string(&truncated, &HashMap::new(), &RenderContext::new()).expect("render with truncated defaults");
-  assert_eq!(rendered, "<p>Hi</p>");
+  assert_eq!(rendered, "<p>Hi|</p>");
+  truncated.prop_schema.define_with_default("subtitle", Some(TemplateValue::from("Sub")));
+  assert_eq!(truncated.prop_schema.defaults.len(), 2);
+  let rendered_after = render_to_string(&truncated, &HashMap::new(), &RenderContext::new()).expect("render after define_with_default");
+  assert_eq!(rendered_after, "<p>Hi|Sub</p>");
+
+  // 4. Postcard deserialization rejects mismatched PropSchema lengths (both shorter and longer)
+  let mut short_schema = base.clone();
+  short_schema.prop_schema = PropSchema { names: vec!["a".to_owned(), "b".to_owned()], defaults: vec![None] };
+  let short_err = CompiledTemplate::from_postcard(&short_schema.to_postcard().expect("encode short schema")).unwrap_err();
+  assert!(matches!(short_err, TemplateError::Codec(_)), "expected Codec error for short defaults, got {short_err:?}");
+
+  let mut long_schema = base.clone();
+  long_schema.prop_schema = PropSchema { names: vec!["a".to_owned()], defaults: vec![None, None] };
+  let long_err = CompiledTemplate::from_postcard(&long_schema.to_postcard().expect("encode long schema")).unwrap_err();
+  assert!(matches!(long_err, TemplateError::Codec(_)), "expected Codec error for long defaults, got {long_err:?}");
+
+  // 5. Postcard deserialization rejects crafted IrOp::AttrExpr names (empty, spaces, quotes)
+  for bad_name in ["", "foo bar", "x\" onclick=\"alert(1)", "a><b>"] {
+    let mut bad_attr = base.clone();
+    bad_attr.ops = vec![cordis_template::IrOp::AttrExpr {
+      name: bad_name.to_owned(),
+      expr: cordis_template::compile_expression("\"v\"", cordis_template::SourceSpan::default(), &cordis_template::VmLimits::default()).expect("expr"),
+      standalone: true,
+      sanitizer: cordis_template::AttrSanitizer::Plain,
+    }];
+    let err = CompiledTemplate::from_postcard(&bad_attr.to_postcard().expect("encode bad attr")).unwrap_err();
+    assert!(matches!(err, TemplateError::Codec(_)), "expected Codec error for attr `{bad_name}`, got {err:?}");
+  }
 }
 
 #[test]
