@@ -489,40 +489,71 @@ async fn ssrf_unpinned_reuses_keep_alive_across_more_than_64_origins_and_multi_w
   transport.close();
 }
 
+async fn poll_until_pending<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) -> Option<F::Output> {
+  let mut polled = false;
+  std::future::poll_fn(|cx| {
+    if polled {
+      return std::task::Poll::Ready(None);
+    }
+    polled = true;
+    match fut.as_mut().poll(cx) {
+      std::task::Poll::Ready(out) => std::task::Poll::Ready(Some(out)),
+      std::task::Poll::Pending => std::task::Poll::Ready(None),
+    }
+  })
+  .await
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misses() {
   let resolve_calls = Arc::new(AtomicUsize::new(0));
-  let (started_tx, started_rx) = mpsc::channel::<()>();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = mpsc::channel::<()>();
   let release_rx = Arc::new(Mutex::new(release_rx));
 
   let calls_r = Arc::clone(&resolve_calls);
-  let started_r = Mutex::new(started_tx);
+  let started_r = Mutex::new(Some(started_tx));
   let release_r = Arc::clone(&release_rx);
 
   let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |host, _| {
     assert_eq!(host, "singleflight.cordis.test");
     calls_r.fetch_add(1, Ordering::SeqCst);
-    let _ = started_r.lock().unwrap().send(());
+    if let Some(tx) = started_r.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
     let _ = release_r.lock().unwrap().recv();
     Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))])
   });
 
   const CALLERS: usize = 16;
   let mut handles = Vec::with_capacity(CALLERS);
-  for i in 0..CALLERS {
+  let leader_cache = cache.clone();
+  handles.push(tokio::spawn(async move { leader_cache.resolve_host_port_with_loopback("SingleFlight.Cordis.Test.", 8000, false).await }));
+
+  tokio::time::timeout(Duration::from_secs(2), started_rx).await.expect("leader must enter resolver").expect("leader started channel closed");
+
+  let (joined_tx, mut joined_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+  for i in 1..CALLERS {
     let c = cache.clone();
+    let tx = joined_tx.clone();
     let host = if i % 2 == 0 { "SingleFlight.Cordis.Test." } else { "singleflight.cordis.test" };
     let port = 8000 + i as u16;
-    handles.push(tokio::spawn(async move { c.resolve_host_port_with_loopback(host, port, false).await }));
+    handles.push(tokio::spawn(async move {
+      let fut = c.resolve_host_port_with_loopback(host, port, false);
+      let mut fut = std::pin::pin!(fut);
+      if let Some(res) = poll_until_pending(fut.as_mut()).await {
+        let _ = tx.send(false);
+        return res;
+      }
+      let _ = tx.send(true);
+      fut.await
+    }));
   }
+  drop(joined_tx);
 
-  for _ in 0..32 {
-    tokio::task::yield_now().await;
-  }
-  started_rx.recv_timeout(Duration::from_secs(2)).expect("leader must enter resolver");
-  for _ in 0..32 {
-    tokio::task::yield_now().await;
+  for _ in 1..CALLERS {
+    let suspended = tokio::time::timeout(Duration::from_secs(2), joined_rx.recv()).await.expect("follower must join singleflight").expect("follower arrival channel closed");
+    assert!(suspended, "follower must suspend on in-flight singleflight lookup");
   }
   release_tx.send(()).unwrap();
 
@@ -537,19 +568,21 @@ async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misse
   assert_eq!(resolve_calls.load(Ordering::SeqCst), 1);
 
   let exp_calls = Arc::new(AtomicUsize::new(0));
-  let (exp_started_tx, exp_started_rx) = mpsc::channel::<()>();
+  let (exp_started_tx, exp_started_rx) = tokio::sync::oneshot::channel::<()>();
   let (exp_release_tx, exp_release_rx) = mpsc::channel::<()>();
   let exp_release_rx = Arc::new(Mutex::new(exp_release_rx));
 
   let exp_calls_r = Arc::clone(&exp_calls);
-  let exp_started_r = Mutex::new(exp_started_tx);
+  let exp_started_r = Mutex::new(Some(exp_started_tx));
   let exp_release_r = Arc::clone(&exp_release_rx);
 
   let exp_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::ZERO }, move |host, _| {
     assert_eq!(host, "expired.cordis.test");
     let n = exp_calls_r.fetch_add(1, Ordering::SeqCst);
     if n == 1 {
-      let _ = exp_started_r.lock().unwrap().send(());
+      if let Some(tx) = exp_started_r.lock().unwrap().take() {
+        let _ = tx.send(());
+      }
       let _ = exp_release_r.lock().unwrap().recv();
     }
     Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 35))])
@@ -559,17 +592,35 @@ async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misse
   assert_eq!(primed, vec!["93.184.216.35:80".parse().unwrap()]);
   assert_eq!(exp_calls.load(Ordering::SeqCst), 1);
 
-  let mut exp_handles = Vec::with_capacity(12);
-  for i in 0..12 {
+  const EXP_CALLERS: usize = 12;
+  let mut exp_handles = Vec::with_capacity(EXP_CALLERS);
+  let exp_leader_cache = exp_cache.clone();
+  exp_handles.push(tokio::spawn(async move { exp_leader_cache.resolve_host_port_with_loopback("expired.cordis.test", 9000, false).await }));
+
+  tokio::time::timeout(Duration::from_secs(2), exp_started_rx).await.expect("expired-miss leader must enter resolver").expect("expired-miss started channel closed");
+
+  let (exp_joined_tx, mut exp_joined_rx) = tokio::sync::mpsc::unbounded_channel::<bool>();
+  for i in 1..EXP_CALLERS {
     let c = exp_cache.clone();
-    exp_handles.push(tokio::spawn(async move { c.resolve_host_port_with_loopback("expired.cordis.test", 9000 + i as u16, false).await }));
+    let tx = exp_joined_tx.clone();
+    let port = 9000 + i as u16;
+    exp_handles.push(tokio::spawn(async move {
+      let fut = c.resolve_host_port_with_loopback("expired.cordis.test", port, false);
+      let mut fut = std::pin::pin!(fut);
+      if let Some(res) = poll_until_pending(fut.as_mut()).await {
+        let _ = tx.send(false);
+        return res;
+      }
+      let _ = tx.send(true);
+      fut.await
+    }));
   }
-  for _ in 0..32 {
-    tokio::task::yield_now().await;
-  }
-  exp_started_rx.recv_timeout(Duration::from_secs(2)).expect("expired-miss leader must enter resolver");
-  for _ in 0..32 {
-    tokio::task::yield_now().await;
+  drop(exp_joined_tx);
+
+  for _ in 1..EXP_CALLERS {
+    let suspended =
+      tokio::time::timeout(Duration::from_secs(2), exp_joined_rx.recv()).await.expect("expired-miss follower must join singleflight").expect("expired-miss follower arrival channel closed");
+    assert!(suspended, "expired-miss follower must suspend on in-flight singleflight lookup");
   }
   exp_release_tx.send(()).unwrap();
 
@@ -582,13 +633,15 @@ async fn ssrf_dns_cache_singleflight_coalesces_concurrent_cold_and_expired_misse
 
 #[tokio::test(flavor = "current_thread")]
 async fn ssrf_dns_cache_singleflight_survives_leader_cancellation() {
-  let (started_tx, started_rx) = mpsc::channel::<()>();
+  let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
   let (release_tx, release_rx) = mpsc::channel::<()>();
-  let started_r = Mutex::new(started_tx);
+  let started_r = Mutex::new(Some(started_tx));
   let release_r = Arc::new(Mutex::new(release_rx));
 
   let cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig { capacity: 16, ttl: Duration::from_secs(60) }, move |_, _| {
-    let _ = started_r.lock().unwrap().send(());
+    if let Some(tx) = started_r.lock().unwrap().take() {
+      let _ = tx.send(());
+    }
     let _ = release_r.lock().unwrap().recv();
     Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 36))])
   });
@@ -596,15 +649,22 @@ async fn ssrf_dns_cache_singleflight_survives_leader_cancellation() {
   let c1 = cache.clone();
   let c2 = cache.clone();
   let leader = tokio::spawn(async move { c1.resolve_host_port_with_loopback("cancel.cordis.test", 443, false).await });
-  let follower = tokio::spawn(async move { c2.resolve_host_port_with_loopback("cancel.cordis.test", 8443, false).await });
+  tokio::time::timeout(Duration::from_secs(2), started_rx).await.expect("leader must enter resolver").expect("leader started channel closed");
 
-  for _ in 0..16 {
-    tokio::task::yield_now().await;
-  }
-  started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-  for _ in 0..16 {
-    tokio::task::yield_now().await;
-  }
+  let (joined_tx, joined_rx) = tokio::sync::oneshot::channel::<bool>();
+  let follower = tokio::spawn(async move {
+    let fut = c2.resolve_host_port_with_loopback("cancel.cordis.test", 8443, false);
+    let mut fut = std::pin::pin!(fut);
+    if let Some(res) = poll_until_pending(fut.as_mut()).await {
+      let _ = joined_tx.send(false);
+      return res;
+    }
+    let _ = joined_tx.send(true);
+    fut.await
+  });
+
+  let suspended = tokio::time::timeout(Duration::from_secs(2), joined_rx).await.expect("follower must join singleflight before leader abort").expect("follower arrival channel closed");
+  assert!(suspended, "follower must suspend on in-flight singleflight lookup");
 
   leader.abort();
   let _ = leader.await;
