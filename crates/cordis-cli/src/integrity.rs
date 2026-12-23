@@ -24,7 +24,8 @@ mod native {
 
     use cordis_core::PostcardCodec;
     use cordis_core::integrity::{
-        Blake3Hash, IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey,
+        Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair,
+        MlDsa65SecretKey,
     };
     use cordis_package_wasm::{
         WasmSignatureEnvelope, WasmTrustStore, decode_postcard, encode_postcard,
@@ -34,7 +35,8 @@ mod native {
 
     use super::resolve_wit_contract;
     use crate::cli::{
-        KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions,
+        KeygenOptions, ManifestAction, SignLedgerOptions, SignWasmOptions, VerifyLedgerOptions,
+        VerifyWasmOptions,
     };
     use crate::config::{find_wasm_sidecar_manifest, load_wasm_manifest_file};
     use crate::diagnostics::export_config_json_schema;
@@ -115,6 +117,15 @@ mod native {
     }
 
     #[derive(Debug, Clone)]
+    pub struct VerifyLedgerOutput {
+        pub ledger_path: PathBuf,
+        pub signature_path: Option<PathBuf>,
+        pub entry_count: u64,
+        pub head_hash: Blake3Hash,
+        pub signer_key_id: Option<Blake3Hash>,
+    }
+
+    #[derive(Debug, Clone)]
     pub struct VerifyWasmOutput {
         pub wasm_path: PathBuf,
         pub signature_path: PathBuf,
@@ -126,6 +137,10 @@ mod native {
         KeygenOutput => |self, f| write!(f, "Generated ML-DSA-65 keypair\nSecret key : {}\nPublic key : {}\nKey ID     : {}", self.secret_key_path.display(), self.public_key_path.display(), self.key_id.to_hex());
         SignWasmOutput => |self, f| write!(f, "Signed WASM component\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name, self.digest.to_hex(), self.signer_key_id.to_hex());
         SignLedgerOutput => |self, f| write!(f, "Signed integrity ledger\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), self.signature_path.display(), self.entry_count, self.head_hash.to_hex(), self.signer_key_id.to_hex());
+        VerifyLedgerOutput => |self, f| match (&self.signature_path, &self.signer_key_id) {
+            (Some(sig), Some(kid)) => write!(f, "Verified integrity ledger and checkpoint\nLedger    : {}\nSignature : {}\nEntries   : {}\nHead Hash : {}\nSigner ID : {}", self.ledger_path.display(), sig.display(), self.entry_count, self.head_hash.to_hex(), kid.to_hex()),
+            _ => write!(f, "Verified integrity ledger\nLedger    : {}\nEntries   : {}\nHead Hash : {}", self.ledger_path.display(), self.entry_count, self.head_hash.to_hex()),
+        };
         VerifyWasmOutput => |self, f| write!(f, "Verified WASM signature\nWASM      : {}\nSignature : {}\nPlugin    : {}\nDigest    : {}\nSigner ID : {}", self.wasm_path.display(), self.signature_path.display(), self.plugin_name.as_deref().unwrap_or("<unspecified>"), self.digest.to_hex(), self.signer_key_id.to_hex());
     }
 
@@ -271,6 +286,12 @@ mod native {
         })
     }
 
+    /// Writes a file atomically via a unique sibling temporary file and rename,
+    /// refusing symlink or directory destinations.
+    pub(crate) fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> Result<(), String> {
+        write_key_file(p, b, 0o644, lbl, true)
+    }
+
     pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
         let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
         let kp = MlDsa65Keypair::generate().map_err(|e| em("keygen failed", e))?;
@@ -362,6 +383,52 @@ mod native {
             entry_count,
             head_hash,
             signer_key_id,
+        })
+    }
+
+    pub fn run_verify_ledger(o: &VerifyLedgerOptions) -> Result<VerifyLedgerOutput, String> {
+        let lp = PathBuf::from(&o.ledger_path);
+        let raw = std::fs::read(&lp).map_err(|e| em("read ledger", e))?;
+        let ledger =
+            IntegrityLedger::from_postcard_verified(&raw).map_err(|e| em("invalid ledger", e))?;
+        let (entry_count, head_hash) = (ledger.total_count(), ledger.head());
+        if o.sig_path.is_none() && o.trust_keys.is_empty() {
+            return Ok(VerifyLedgerOutput {
+                ledger_path: lp,
+                signature_path: None,
+                entry_count,
+                head_hash,
+                signer_key_id: None,
+            });
+        }
+        if o.trust_keys.is_empty() {
+            return Err(
+                "missing required `--trust-key <path>` to verify ledger checkpoint".to_owned(),
+            );
+        }
+        let sp = o
+            .sig_path
+            .as_ref()
+            .map_or_else(|| LedgerCheckpoint::sidecar_path_for(&lp), PathBuf::from);
+        let sig_raw = std::fs::read(&sp).map_err(|e| em("read checkpoint", e))?;
+        let cp =
+            LedgerCheckpoint::from_postcard(&sig_raw).map_err(|e| em("invalid checkpoint", e))?;
+        let store = load_trust_store_from_paths(&o.trust_keys, None)?;
+        let Some(pk) = store.get(&cp.key_id) else {
+            return Err(format!(
+                "verify checkpoint failed: untrusted signer key {}",
+                cp.key_id.to_hex()
+            ));
+        };
+        ledger
+            .verify_checkpoint(&cp, pk)
+            .map_err(|e| em("verify checkpoint failed", e))?;
+        Ok(VerifyLedgerOutput {
+            ledger_path: lp,
+            signature_path: Some(sp),
+            entry_count,
+            head_hash,
+            signer_key_id: Some(cp.key_id),
         })
     }
 

@@ -156,6 +156,7 @@ const JS: OptSpec = opt!(b "json", None, "Emit JSON");
 const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format");
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
+const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
 const ROOT_O: &[OptSpec] = &[
     opt!(b "version", Some('v'), "Show version"),
     opt!(v "cwd", Some('C'), "dir", "Change working directory"),
@@ -176,8 +177,8 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "help" ["h"] "cordis help [command]" => "Display command help" : [H];
     "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
     "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
-    "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
-    "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
+    "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"), opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"), LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
+    "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"), opt!(b "no-hmr", None, "Disable HMR server"), LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H];
     "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [TG, WD, RL, JB, SK, MD, EF, NE, H];
     "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
     "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, CF, JS, GR, H];
@@ -186,6 +187,7 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : [opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H];
     "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : [KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
     "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : [KEY, OUT, H];
+    "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : [opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, H];
     "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : [opt!(v "sig", None, "path", "Detached signature path"), TK, opt!(v "plugin-name", None, "name", "Expected plugin name"), H];
     "wit" [] "cordis wit [export] [options]" => "Export plugin WIT contract" : [opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
     "schema" [] "cordis schema [options]" => "Export config JSON Schema" : [opt!(v "service", None, "name", "Built-in service name"), OUT, H];
@@ -751,6 +753,13 @@ mod runtime_actions {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct VerifyLedgerOptions {
+        pub ledger_path: String,
+        pub sig_path: Option<String>,
+        pub trust_keys: Vec<String>,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct VerifyWasmOptions {
         pub wasm_path: String,
         pub sig_path: Option<String>,
@@ -805,6 +814,7 @@ mod runtime_actions {
         Keygen(KeygenOptions),
         SignWasm(SignWasmOptions),
         SignLedger(SignLedgerOptions),
+        VerifyLedger(VerifyLedgerOptions),
         VerifyWasm(VerifyWasmOptions),
         Wit {
             version: String,
@@ -849,6 +859,13 @@ mod runtime_actions {
         }
         if let Some(mf) = p.opt("log-max-files") {
             c.log_max_files = Some(posint(cmd, "log-max-files", mf)?);
+        }
+        if let Some(lo) = p.opt("ledger-out") {
+            let trimmed = lo.trim();
+            if trimmed.is_empty() {
+                return Err(syn(cmd, "`--ledger-out` requires a non-empty file path"));
+            }
+            c.ledger_out = Some(trimmed.to_owned());
         }
         if let Some(pr) = p.opt("wasm-profile") {
             c.wasm_profile = match pr.to_ascii_lowercase().as_str() {
@@ -1056,6 +1073,11 @@ mod runtime_actions {
                 ledger_path: p.req(c, 0, "missing required <ledger> path")?,
                 secret_key_path: req_key()?,
                 out_path: p.sopt("out"),
+            })),
+            "verify-ledger" => Ok(CliAction::VerifyLedger(VerifyLedgerOptions {
+                ledger_path: p.req(c, 0, "missing required <ledger> path")?,
+                sig_path: p.sopt("sig"),
+                trust_keys: p.list("trust-key"),
             })),
             "verify-wasm" => Ok(CliAction::VerifyWasm(VerifyWasmOptions {
                 wasm_path: p.req(c, 0, "missing required <wasm> path")?,

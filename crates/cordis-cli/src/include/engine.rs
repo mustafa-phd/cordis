@@ -628,6 +628,9 @@ impl Include {
     pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
         lock(&self.state.inner).ledger.verify()
     }
+    pub fn ledger_snapshot(&self) -> IntegrityLedger {
+        lock(&self.state.inner).ledger.clone()
+    }
     pub async fn refresh(&self) -> Result<(), IncludeError> {
         self.state.dirty_read.store(true, Ordering::SeqCst);
         self.flush().await

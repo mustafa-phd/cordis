@@ -156,6 +156,7 @@ mod app {
                     .and_then(|()| run_sign_ledger(&o));
                 emit_res("sign-ledger", res);
             }
+            Ok(CliAction::VerifyLedger(o)) => emit_res("verify-ledger", run_verify_ledger(&o)),
             Ok(CliAction::VerifyWasm(o)) => emit_res("verify-wasm", run_verify_wasm(&o)),
             Ok(CliAction::Wit { version, out_path }) => {
                 emit_res("wit", run_wit(&version, out_path.as_deref()))

@@ -12,6 +12,7 @@ use crate::include::{
     parse_overlay_yaml, parse_yaml, resolve_overlay_paths,
 };
 use cordis_core::Context;
+use cordis_core::integrity::IntegrityLedger;
 use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
 use cordis_logger::{
     ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService,
@@ -33,7 +34,7 @@ use crate::config::{
     parse_cli_config_value,
 };
 use crate::env_loader::{load_cli_env_for_config_with_process_env, resolve_cli_env_files};
-use crate::integrity::load_trust_store_from_paths;
+use crate::integrity::{load_trust_store_from_paths, write_file_atomic};
 use crate::ipc::{
     DEFAULT_MAX_FRAME_SIZE, ExitPayload, IpcError, IpcMessage, StartPayload,
     async_io::{read_frame, write_frame},
@@ -434,6 +435,8 @@ pub struct NativeRuntime {
     loader: WasmPluginLoader,
     bridges: RegisteredWasmBridges,
     env_reload: EnvReloadRegistry,
+    logger: Logger,
+    ledger_out: Option<PathBuf>,
     _fs_mount: MountGuard,
     watched_env_paths: Vec<PathBuf>,
     env_watches: Vec<EnvWatchHandle>,
@@ -457,6 +460,48 @@ impl NativeRuntime {
     }
     pub fn env_reload(&self) -> &EnvReloadRegistry {
         &self.env_reload
+    }
+    pub fn ledger_out(&self) -> Option<&Path> {
+        self.ledger_out.as_deref()
+    }
+    fn snapshot_template_ledger(&self) -> Option<IntegrityLedger> {
+        #[cfg(feature = "template")]
+        {
+            let svc = self
+                .ctx
+                .get_service::<cordis_template::TemplateService>()
+                .or_else(|| {
+                    self.include.children().into_iter().find_map(|(_, f)| {
+                        f.ctx().get_service::<cordis_template::TemplateService>()
+                    })
+                });
+            svc.map(|s| cordis_core::lock::read(&s.cache()).ledger().clone())
+        }
+        #[cfg(not(feature = "template"))]
+        {
+            None
+        }
+    }
+    fn build_unified_ledger(&self, template_ledger: Option<IntegrityLedger>) -> IntegrityLedger {
+        let mut unified = IntegrityLedger::new();
+        for src in [
+            Some(self.include.ledger_snapshot()),
+            Some(self.include.wasm_plugins().ledger_snapshot()),
+            Some(self.loader.ledger_snapshot()),
+            template_ledger,
+        ]
+        .into_iter()
+        .flatten()
+        {
+            for entry in src.iter() {
+                unified.append(entry.kind.clone(), entry.payload_hash);
+            }
+        }
+        unified
+    }
+    pub fn collect_unified_ledger(&self) -> IntegrityLedger {
+        let tpl = self.snapshot_template_ledger();
+        self.build_unified_ledger(tpl)
     }
     pub async fn boot(config: &WorkerConfig, logger: &Logger) -> Result<Self, StartupError> {
         Self::boot_with_env(config, logger, Some(&std::env::vars().collect())).await
@@ -606,12 +651,27 @@ impl NativeRuntime {
         } else {
             (Vec::new(), Vec::new(), None)
         };
+        let ledger_out = config
+            .ledger_out
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|raw| {
+                let p = Path::new(raw);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    base_dir.join(p)
+                }
+            });
         Ok(Self {
             ctx,
             include,
             loader,
             bridges,
             env_reload,
+            logger: logger.clone(),
+            ledger_out,
             _fs_mount: fs_mount,
             watched_env_paths,
             env_watches,
@@ -627,9 +687,33 @@ impl NativeRuntime {
             unsub();
             w.dispose();
         }
+        let template_ledger = self
+            .ledger_out
+            .is_some()
+            .then(|| self.snapshot_template_ledger())
+            .flatten();
         let _ = self.include.dispose().await;
         let _ = self.ctx.fiber().dispose().await;
         self.bridges.dispose();
+        if let Some(ref out_path) = self.ledger_out {
+            let unified = self.build_unified_ledger(template_ledger);
+            match unified
+                .to_postcard()
+                .map_err(|e| format!("encode integrity ledger: {e}"))
+                .and_then(|bytes| write_file_atomic(out_path, &bytes, "integrity ledger"))
+            {
+                Ok(()) => {}
+                Err(err) => {
+                    self.logger.error(vec![
+                        format!(
+                            "failed to persist integrity ledger to `{}`: {err}",
+                            out_path.display()
+                        )
+                        .into(),
+                    ]);
+                }
+            }
+        }
     }
 }
 
