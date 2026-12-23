@@ -7,7 +7,7 @@ use cordis_package_wasm::{
   RenderTemplateResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest,
   UnregisterSlotProviderResponse, WasmPluginHandleSlot, WasmRpcService,
 };
-use cordis_ssr::{escape_attr, escape_text};
+use cordis_ssr::{escape_text, sanitize_url_attr, write_escaped_attr, write_escaped_style};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -56,21 +56,22 @@ impl SsrBridge {
       match el {
         SsrHeadElement::Meta { name, content } => {
           out.push_str("<meta name=\"");
-          out.push_str(&escape_attr(name));
+          write_escaped_attr(name, &mut out);
           out.push_str("\" content=\"");
-          out.push_str(&escape_attr(content));
+          write_escaped_attr(content, &mut out);
           out.push_str("\">");
         }
         SsrHeadElement::Link { rel, href } => {
           out.push_str("<link rel=\"");
-          out.push_str(&escape_attr(rel));
+          write_escaped_attr(rel, &mut out);
           out.push_str("\" href=\"");
-          out.push_str(&escape_attr(href));
+          let safe_href = sanitize_url_attr(href);
+          write_escaped_attr(&safe_href, &mut out);
           out.push_str("\">");
         }
         SsrHeadElement::Style(css) => {
           out.push_str("<style>");
-          out.push_str(&css.replace("</style", "<\\/style"));
+          write_escaped_style(css, &mut out);
           out.push_str("</style>");
         }
       }

@@ -11,6 +11,8 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+
 struct KvEntry {
   value: Vec<u8>,
   expires_at: Option<Instant>,
@@ -74,7 +76,7 @@ impl KvStore {
     g.purge_expired(now);
     g.next_version = g.next_version.wrapping_add(1);
     let version = g.next_version;
-    let expires_at = ttl_ms.map(|ms| now + Duration::from_millis(ms));
+    let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
     if let Some(exp) = expires_at {
       g.expiry_heap.push(Reverse((exp, version, store.clone(), key.clone())));
     }
@@ -151,6 +153,9 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       caller.check_kv_store(&req.store)?;
       if req.value.len() > caller.max_payload_bytes() {
         return Err(format!("kv value ({} bytes) exceeds maximum allowed ({} bytes)", req.value.len(), caller.max_payload_bytes()));
+      }
+      if req.ttl_ms > MAX_TTL_MS || Instant::now().checked_add(Duration::from_millis(req.ttl_ms)).is_none() {
+        return Err(format!("kv ttl_ms ({}) exceeds maximum allowed ({MAX_TTL_MS}ms)", req.ttl_ms));
       }
       store.set(req.store, req.key, req.value, Some(req.ttl_ms));
       encode_rpc(&())
