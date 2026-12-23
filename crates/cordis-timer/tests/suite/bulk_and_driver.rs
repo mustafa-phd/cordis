@@ -280,3 +280,55 @@ async fn reentrant_named_replacement_and_drop_callback_scheduling_do_not_deadloc
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(flavor = "current_thread")]
+async fn overrunning_interval_does_not_starve_current_thread_dispose() {
+  use tokio::sync::Notify;
+
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let first_tick = Arc::new(Notify::new());
+
+  let (t_cb, notify_cb) = (Arc::clone(&ticks), Arc::clone(&first_tick));
+  let handle = timer.interval_cb(Duration::from_millis(1), move || {
+    if t_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+      notify_cb.notify_one();
+    }
+    std::thread::sleep(Duration::from_millis(2));
+  });
+
+  tokio::time::timeout(Duration::from_secs(2), first_tick.notified()).await.expect("overrunning interval must yield to current_thread tasks");
+  handle.dispose();
+  tokio::time::timeout(Duration::from_secs(2), root.fiber().dispose()).await.expect("fiber dispose must complete promptly").unwrap();
+  assert!(ticks.load(Ordering::SeqCst) >= 1);
+}
+
+#[test]
+fn schedule_panic_outside_runtime_does_not_wedge_driver() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+  use tokio::sync::Notify;
+
+  let root = Context::new();
+  let timer = TimerService::for_context(&root);
+
+  let panicked = catch_unwind(AssertUnwindSafe(|| {
+    let _ = timer.timeout_cb(Duration::from_millis(10), || {});
+  }));
+  assert!(panicked.is_err(), "scheduling outside a Tokio runtime must panic");
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+  rt.block_on(async {
+    let fired = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(Notify::new());
+    let (f_cb, d_cb) = (Arc::clone(&fired), Arc::clone(&done));
+    let _h = timer.timeout_cb(Duration::from_millis(1), move || {
+      f_cb.fetch_add(1, Ordering::SeqCst);
+      d_cb.notify_one();
+    });
+
+    tokio::time::timeout(Duration::from_secs(2), done.notified()).await.expect("subsequent timer must fire after spawn panic");
+    assert_eq!(fired.load(Ordering::SeqCst), 1);
+    root.fiber().dispose().await.unwrap();
+  });
+}

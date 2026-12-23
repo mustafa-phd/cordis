@@ -215,44 +215,64 @@ mod native {
     assert_eq!(hits.load(Ordering::SeqCst), 0);
   }
 
-  #[tokio::test(start_paused = true)]
+  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn fiber_disposal_drains_in_flight_callback_and_stops_interval_immediately() {
+    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
-    use tokio::sync::Notify;
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
 
     use crate::common::DropCounter;
 
     let root = Context::new();
     let timer = TimerService::for_context(&root);
-    let rt = tokio::runtime::Handle::current();
     let ticks = Arc::new(AtomicUsize::new(0));
     let dropped = Arc::new(AtomicUsize::new(0));
     let cb_done = Arc::new(AtomicBool::new(false));
-    let dispose_done = Arc::new(Notify::new());
+    let (entered_tx, entered_rx) = oneshot::channel::<()>();
+    let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+    let entered_tx = Mutex::new(Some(entered_tx));
+    let release_rx = Mutex::new(Some(release_rx));
 
-    let (t_c, d_c, dd_c, root_c) = (Arc::clone(&ticks), Arc::clone(&cb_done), Arc::clone(&dispose_done), root.clone());
+    let (t_c, d_c) = (Arc::clone(&ticks), Arc::clone(&cb_done));
     let guard = DropCounter(Arc::clone(&dropped));
-    let _h = timer.interval_cb(Duration::from_millis(10), move || {
+    let _h = timer.interval_cb(Duration::from_millis(1), move || {
       let _keep = &guard;
       if t_c.fetch_add(1, Ordering::SeqCst) == 0 {
-        let (r, done_flag, notify) = (root_c.clone(), Arc::clone(&d_c), Arc::clone(&dd_c));
-        rt.spawn(async move {
-          r.fiber().dispose().await.unwrap();
-          assert!(done_flag.load(Ordering::SeqCst), "fiber.dispose() must wait for in-flight callback");
-          notify.notify_one();
-        });
+        if let Some(tx) = entered_tx.lock().unwrap().take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = release_rx.lock().unwrap().take() {
+          let _ = rx.recv();
+        }
       }
       d_c.store(true, Ordering::SeqCst);
     });
 
-    tokio::time::advance(Duration::from_millis(10)).await;
-    tokio::time::timeout(Duration::from_secs(5), dispose_done.notified()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), entered_rx).await.expect("interval callback must start").unwrap();
+
+    let dispose_done = Arc::new(AtomicBool::new(false));
+    let (dd_c, root_c) = (Arc::clone(&dispose_done), root.clone());
+    let dispose_handle = tokio::spawn(async move {
+      root_c.fiber().dispose().await.unwrap();
+      dd_c.store(true, Ordering::SeqCst);
+    });
+
+    while !timer.is_disposed() {
+      tokio::task::yield_now().await;
+    }
+    yield_rounds(8).await;
+    assert!(!cb_done.load(Ordering::SeqCst), "callback must still be blocked in-flight");
+    assert!(!dispose_done.load(Ordering::SeqCst), "fiber.dispose() must block until in-flight callback finishes");
+    assert!(!dispose_handle.is_finished(), "dispose task must remain pending while callback is in-flight");
+
+    release_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), dispose_handle).await.expect("fiber.dispose() must complete once callback returns").unwrap();
+
+    assert!(cb_done.load(Ordering::SeqCst));
+    assert!(dispose_done.load(Ordering::SeqCst));
     assert_eq!(ticks.load(Ordering::SeqCst), 1);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
-
-    tokio::time::advance(Duration::from_millis(100)).await;
-    yield_rounds(4).await;
-    assert_eq!(ticks.load(Ordering::SeqCst), 1);
   }
 
   #[tokio::test(start_paused = true)]

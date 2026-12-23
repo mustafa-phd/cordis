@@ -861,3 +861,49 @@ async fn duration_overflow_does_not_panic_or_leave_partial_named_entries() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn disposed_caller_and_provider_scopes_cannot_mutate_named_timers() {
+  let (provider, caller_a, caller_b, base, scoped_a, scoped_b) = crate::common::scoped_pair();
+
+  let hits_b = Arc::new(AtomicUsize::new(0));
+  let hb = Arc::clone(&hits_b);
+  let _tb = scoped_b
+    .named_interval_cb("sibling-job", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      hb.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+
+  // Disposing caller_a blocks scoped_a from deleting, pausing, or resuming caller_b's timer.
+  caller_a.fiber().dispose().await.unwrap();
+  assert!(scoped_a.is_disposed());
+  assert!(!scoped_a.delete_named_timer("sibling-job"));
+  assert!(!scoped_a.pause_named_timer("sibling-job"));
+  assert!(!scoped_a.resume_named_timer("sibling-job"));
+
+  let info = base.get_named_timer("sibling-job").expect("sibling timer must remain registered");
+  assert!(!info.paused);
+  advance_ticks(1, Duration::from_millis(20)).await;
+  assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+
+  // Even when paused by an active scope, disposed scoped_a cannot resume or delete it.
+  assert!(scoped_b.pause_named_timer("sibling-job"));
+  assert!(base.get_named_timer("sibling-job").unwrap().paused);
+  assert!(!scoped_a.resume_named_timer("sibling-job"));
+  assert!(!scoped_a.delete_named_timer("sibling-job"));
+  assert!(base.get_named_timer("sibling-job").unwrap().paused);
+
+  // Active sibling can still resume and tick.
+  assert!(scoped_b.resume_named_timer("sibling-job"));
+  advance_ticks(1, Duration::from_millis(20)).await;
+  assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+  // Disposing the provider fiber also blocks mutations from scoped_b.
+  provider.fiber().dispose().await.unwrap();
+  assert!(scoped_b.is_disposed());
+  assert!(!scoped_b.delete_named_timer("sibling-job"));
+  assert!(!scoped_b.pause_named_timer("sibling-job"));
+  assert!(!scoped_b.resume_named_timer("sibling-job"));
+
+  caller_b.fiber().dispose().await.unwrap();
+}

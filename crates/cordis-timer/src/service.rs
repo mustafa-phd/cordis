@@ -15,6 +15,7 @@ use crate::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerInfo, Named
 
 const WALL_CLOCK_RESYNC_MS: i64 = 1_000;
 const HEAP_COMPACT_MIN: usize = 64;
+const DRIVER_YIELD_BUDGET: usize = 128;
 
 type NamedResult = Result<TimerHandle, NamedTimerError>;
 type TimerScope = Arc<ScopeInner>;
@@ -115,12 +116,17 @@ struct DriverState {
 enum ScheduleAction {
   None,
   Wake,
-  Spawn,
+  Spawn(Option<tokio::runtime::Handle>),
+}
+
+enum NextDeadline {
+  At(Option<Instant>),
+  After(Duration),
 }
 
 enum FireCallback {
   Once(Box<dyn FnOnce() + Send>),
-  Repeating { id: u64, cb: Box<dyn Fn() + Send + Sync>, next_deadline: Option<Instant> },
+  Repeating { id: u64, cb: Box<dyn Fn() + Send + Sync>, next_deadline: NextDeadline },
 }
 
 struct FireTask {
@@ -161,8 +167,11 @@ impl DriverState {
     self.entries.insert(id, TimerEntry { scope, scope_idx, seq: 0, schedule, callback, named });
     self.heap.push(Reverse(HeapItem { deadline, id, seq: 0 }));
     if !self.driver_running {
-      self.driver_running = true;
-      ScheduleAction::Spawn
+      let handle = tokio::runtime::Handle::try_current().ok();
+      if handle.is_some() {
+        self.driver_running = true;
+      }
+      ScheduleAction::Spawn(handle)
     } else if self.next_wakeup.is_some_and(|w| deadline < w) {
       self.next_wakeup = None;
       ScheduleAction::Wake
@@ -251,13 +260,12 @@ impl DriverState {
           *sched_ms = add_delay_ms(sched_ms.map_or_else(current_utc_ms, |ms| current_utc_ms().max(ms)), period);
         }
         let next_ms = *sched_ms;
-        let next_deadline = now.checked_add(period);
         if is_paused {
           if let Some(ref mut meta) = entry.named {
             meta.next_ms = next_ms;
             meta.skipped += 1;
           }
-          if let Some(dl) = next_deadline {
+          if let Some(dl) = now.checked_add(period) {
             entry.seq = entry.seq.wrapping_add(1);
             let seq = entry.seq;
             self.heap.push(Reverse(HeapItem { deadline: dl, id, seq }));
@@ -281,7 +289,7 @@ impl DriverState {
           meta.running = true;
         }
         self.in_flight_scope = Some(scope_id);
-        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline } }))
+        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::After(period) } }))
       }
       Schedule::Cron { sched, anchor, base, due } => {
         let now_ms = resolve_cron_now_ms(anchor, base);
@@ -319,7 +327,7 @@ impl DriverState {
           meta.running = true;
         }
         self.in_flight_scope = Some(scope_id);
-        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline } }))
+        Some(DriverAction::Fire(FireTask { id, scope_id, cb: FireCallback::Repeating { id, cb, next_deadline: NextDeadline::At(next_deadline) } }))
       }
     }
   }
@@ -345,8 +353,23 @@ impl Driver {
     match action {
       ScheduleAction::None => {}
       ScheduleAction::Wake => self.notify.notify_one(),
-      ScheduleAction::Spawn => {
-        tokio::spawn(run_driver(Arc::clone(self)));
+      ScheduleAction::Spawn(Some(handle)) => {
+        struct SpawnGuard<'a>(&'a Driver, bool);
+        impl Drop for SpawnGuard<'_> {
+          fn drop(&mut self) {
+            if !self.1 {
+              let mut st = lock(&self.0.state);
+              st.driver_running = false;
+              st.next_wakeup = None;
+            }
+          }
+        }
+        let mut guard = SpawnGuard(self, false);
+        handle.spawn(run_driver(Arc::clone(self)));
+        guard.1 = true;
+      }
+      ScheduleAction::Spawn(None) => {
+        let _ = tokio::runtime::Handle::current();
       }
     }
   }
@@ -398,8 +421,9 @@ impl Driver {
 }
 
 async fn run_driver(driver: Arc<Driver>) {
+  let mut burst = 0usize;
   loop {
-    let action = {
+    let (action, started) = {
       let mut st = lock(&driver.state);
       let now = Instant::now();
       let mut next_action = DriverAction::Exit;
@@ -437,16 +461,29 @@ async fn run_driver(driver: Arc<Driver>) {
         st.heap.clear();
         st.driver_running = false;
       }
-      next_action
+      (next_action, now)
     };
 
     match action {
       DriverAction::Exit => return,
       DriverAction::DropOnly(cb) => {
         let _ = catch_unwind(AssertUnwindSafe(|| drop(cb)));
+        burst += 1;
+        if burst >= DRIVER_YIELD_BUDGET || started.elapsed() >= Duration::from_millis(1) {
+          burst = 0;
+          tokio::task::yield_now().await;
+        }
       }
-      DriverAction::Fire(fire) => finish_fire(&driver, fire),
+      DriverAction::Fire(fire) => {
+        finish_fire(&driver, fire);
+        burst += 1;
+        if burst >= DRIVER_YIELD_BUDGET || started.elapsed() >= Duration::from_millis(1) {
+          burst = 0;
+          tokio::task::yield_now().await;
+        }
+      }
       DriverAction::Sleep(deadline) => {
+        burst = 0;
         let notified = driver.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -475,6 +512,12 @@ fn finish_fire(driver: &Driver, fire: FireTask) {
     }
     FireCallback::Repeating { id, cb, next_deadline } => {
       let ok = catch_unwind(AssertUnwindSafe(&cb)).is_ok();
+      let next_deadline = ok
+        .then(|| match next_deadline {
+          NextDeadline::At(dl) => dl,
+          NextDeadline::After(period) => Instant::now().checked_add(period),
+        })
+        .flatten();
       let mut drop_cb = None;
       {
         let mut st = lock(&driver.state);
@@ -746,8 +789,14 @@ impl TimerService {
   }
 
   pub fn delete_named_timer(&self, name: &str) -> bool {
+    if self.is_disposed() {
+      return false;
+    }
     let (removed, wake) = {
       let mut st = lock(&self.driver.state);
+      if self.is_disposed() {
+        return false;
+      }
       let Some(id) = st.named.remove(name) else {
         return false;
       };
@@ -766,8 +815,14 @@ impl TimerService {
     was_live
   }
 
-  pub fn pause_named_timer(&self, name: &str) -> bool {
+  fn set_named_timer_paused(&self, name: &str, paused: bool) -> bool {
+    if self.is_disposed() {
+      return false;
+    }
     let mut st = lock(&self.driver.state);
+    if self.is_disposed() {
+      return false;
+    }
     let Some(&id) = st.named.get(name) else {
       return false;
     };
@@ -775,26 +830,18 @@ impl TimerService {
       return false;
     };
     if let Some(ref mut meta) = entry.named {
-      meta.paused = true;
+      meta.paused = paused;
       true
     } else {
       false
     }
   }
 
+  pub fn pause_named_timer(&self, name: &str) -> bool {
+    self.set_named_timer_paused(name, true)
+  }
+
   pub fn resume_named_timer(&self, name: &str) -> bool {
-    let mut st = lock(&self.driver.state);
-    let Some(&id) = st.named.get(name) else {
-      return false;
-    };
-    let Some(entry) = st.entries.get_mut(&id).filter(|e| !e.scope.is_disposed()) else {
-      return false;
-    };
-    if let Some(ref mut meta) = entry.named {
-      meta.paused = false;
-      true
-    } else {
-      false
-    }
+    self.set_named_timer_paused(name, false)
   }
 }
