@@ -2,7 +2,7 @@ use crate::serde_bridge::{ConfigSerdeError, from_config_value, from_config_value
 use crate::value::{ConfigObject, ConfigValue};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt::{self, Write as _};
 
 #[doc(hidden)]
@@ -146,64 +146,180 @@ macro_rules! reject_if {
   ($c:expr, $opt:expr => |$m:ident| $cond:expr, $($arg:tt)+) => { if let Some($m) = $opt { reject_if!($c, $cond, $($arg)+); } };
 }
 
+fn check_int(i: i64, min: Option<f64>, max: Option<f64>, c: &mut Ctx) {
+  let n = i as f64;
+  reject_if!(c, min => |m| n < m, "{i} is below the minimum {m}");
+  reject_if!(c, max => |m| n > m, "{i} is above the maximum {m}");
+}
+
+fn check_float(f: f64, min: Option<f64>, max: Option<f64>, integer: bool, c: &mut Ctx) {
+  if !f.is_finite() {
+    c.fail(format!("expected finite number, got {f}"));
+    return;
+  }
+  reject_if!(c, integer && f.fract() != 0.0, "expected integer, got {f}");
+  reject_if!(c, min => |m| f < m, "{f} is below the minimum {m}");
+  reject_if!(c, max => |m| f > m, "{f} is above the maximum {m}");
+}
+
+fn check_str_len(s: &str, min_len: Option<usize>, max_len: Option<usize>, c: &mut Ctx) -> bool {
+  let len = if s.is_ascii() { s.len() } else { s.chars().count() };
+  if let Some(m) = min_len
+    && len < m
+    && c.fail(format!("string shorter than {m} chars"))
+  {
+    return true;
+  }
+  if let Some(m) = max_len
+    && len > m
+    && c.fail(format!("string longer than {m} chars"))
+  {
+    return true;
+  }
+  false
+}
+
+#[inline]
+fn value_kind_idx(val: &ConfigValue) -> usize {
+  match val {
+    ConfigValue::Null => 0,
+    ConfigValue::Bool(_) => 1,
+    ConfigValue::Int(_) | ConfigValue::Float(_) => 2,
+    ConfigValue::String(_) => 3,
+    ConfigValue::Array(_) => 4,
+    ConfigValue::Object(_) => 5,
+  }
+}
+
+fn push_union_reason(base: &str, e0: SchemaError, reasons: &mut Vec<String>) {
+  reasons.push(if e0.path == base { e0.message } else { format!("{}: {}", e0.path, e0.message) });
+}
+
+fn finish_union_err(c: &mut Ctx, val: &ConfigValue, reasons: Vec<String>) {
+  let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
+  c.fail(format!("no union variant matched a {}{s}", val.kind()));
+}
+
 impl SchemaType {
   spec_methods! {
     pub fn object() -> ObjectBuilder { ObjectBuilder { fields: BTreeMap::new(), strict: true, last: None } }
+    pub fn compile(&self) -> CompiledSchema { CompiledSchema { root: CompiledNode::compile(self) } }
     pub fn name(&self) -> &'static str { match self { Self::Any => "any", Self::Null => "null", Self::Boolean => "boolean", Self::Number { .. } => "number", Self::String { .. } => "string", Self::Array { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" } }
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> { let mut c = Ctx::new("$", true); self.check(value, &mut c, 0); c.errs.into_iter().next().map_or(Ok(()), Err) }
     pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> { self.validate_all_at(value, "$") }
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> { let mut c = Ctx::new(path, false); self.check(value, &mut c, 0); c.errs.is_empty().then_some(()).ok_or(c.errs) }
     pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> { self.resolve_cow(value).map(Cow::into_owned) }
     pub fn resolve_typed[T: serde::de::DeserializeOwned](&self, value: &ConfigValue) -> Result<T, ResolveError> { Ok(match self.resolve_cow(value)? { Cow::Borrowed(v) => from_config_value_ref(v)?, Cow::Owned(v) => from_config_value(v)? }) }
-    fn resolve_cow['a](&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> { let resolved = if self.has_defaults_at(0) { self.apply_defaults(value, 0) } else { Cow::Borrowed(value) }; self.validate_all(&resolved)?; Ok(resolved) }
-    fn has_defaults_at(&self, d: usize) -> bool {
-      d < MAX_SCHEMA_DEPTH && match self {
-        Self::Object { fields, .. } => fields.values().any(|f| f.default.is_some() || f.schema.has_defaults_at(d + 1)),
-        Self::Array { items, .. } => items.has_defaults_at(d + 1),
-        Self::Map { values } => values.has_defaults_at(d + 1),
-        Self::Optional { inner } => inner.has_defaults_at(d + 1),
-        Self::Union { variants } => variants.iter().any(|v| v.has_defaults_at(d + 1)),
-        _ => false,
+    fn resolve_cow['a](&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> {
+      let mut c = Ctx::new("$", false);
+      let resolved = self.resolve_check(value, &mut c, 0);
+      c.errs.is_empty().then_some(resolved).ok_or(c.errs)
+    }
+    fn may_match(&self, val: &ConfigValue, d: usize) -> bool {
+      use ConfigValue as V;
+      if d >= MAX_SCHEMA_DEPTH { return false; }
+      match self {
+        Self::Any => true,
+        Self::Null => matches!(val, V::Null),
+        Self::Boolean => matches!(val, V::Bool(_)),
+        Self::Number { .. } => matches!(val, V::Int(_) | V::Float(_)),
+        Self::String { .. } => matches!(val, V::String(_)),
+        Self::Array { max_items, .. } => matches!(val, V::Array(a) if max_items.is_none_or(|m| a.len() <= m)),
+        Self::Map { .. } => matches!(val, V::Object(_)),
+        Self::Optional { inner } => matches!(val, V::Null) || inner.may_match(val, d + 1),
+        Self::Union { variants } => variants.iter().any(|v| v.may_match(val, d + 1)),
+        Self::Object { fields, strict } => {
+          let V::Object(entries) = val else { return false };
+          if fields.iter().any(|(k, f)| f.required && f.default.is_none() && !entries.contains_key(k.as_str())) { return false; }
+          !*strict || entries.iter().all(|(u, _)| fields.contains_key(u))
+        }
       }
     }
-    fn apply_defaults['a](&self, val: &'a ConfigValue, d: usize) -> Cow<'a, ConfigValue> {
+    fn resolve_check['a](&self, val: &'a ConfigValue, c: &mut Ctx, d: usize) -> Cow<'a, ConfigValue> {
       use ConfigValue as V;
-      if d >= MAX_SCHEMA_DEPTH { return Cow::Borrowed(val); }
+      if c.done() { return Cow::Borrowed(val); }
+      if d >= MAX_SCHEMA_DEPTH { c.fail(format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")); return Cow::Borrowed(val); }
       match (self, val) {
-        (Self::Object { fields, .. }, V::Object(entries)) => {
+        (Self::Any, _) | (Self::Null, V::Null) | (Self::Boolean, V::Bool(_)) | (Self::Optional { .. }, V::Null) => Cow::Borrowed(val),
+        (Self::Number { min, max, .. }, V::Int(i)) => { check_int(*i, *min, *max, c); Cow::Borrowed(val) }
+        (Self::Number { min, max, integer }, V::Float(f)) => { check_float(*f, *min, *max, *integer, c); Cow::Borrowed(val) }
+        (Self::String { min_len, max_len, one_of }, V::String(s)) => {
+          if !check_str_len(s, *min_len, *max_len, c) && let Some(a) = one_of && !a.iter().any(|x| x == s) { c.fail(format!("value must be one of {a:?}")); }
+          Cow::Borrowed(val)
+        }
+        (Self::Array { items, max_items }, V::Array(arr)) => {
+          if let Some(m) = max_items && arr.len() > *m && c.fail(format!("more than {m} items")) { return Cow::Borrowed(val); }
+          let mut out: Option<Vec<ConfigValue>> = None;
+          for (i, v) in arr.iter().enumerate() {
+            let mut updated = None;
+            if c.at(format_args!("[{i}]"), |c| {
+              let res = items.resolve_check(v, c, d + 1);
+              if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+            }) { return Cow::Borrowed(val); }
+            if let Some(u) = updated { out.get_or_insert_with(|| arr.clone())[i] = u; }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))) } else { Cow::Borrowed(val) }
+        }
+        (Self::Object { fields, strict }, V::Object(entries)) => {
+          let mut matched = 0usize;
           let mut out: Option<ConfigObject> = None;
           for (k, f) in fields {
-            if let Some(v) = entries.get(k.as_str()) {
-              if f.schema.has_defaults_at(d + 1) && let Cow::Owned(updated) = f.schema.apply_defaults(v, d + 1) && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = updated; }
-            } else if let Some(def) = &f.default {
-              let v = if f.schema.has_defaults_at(d + 1) { f.schema.apply_defaults(def, d + 1).into_owned() } else { def.clone() };
-              out.get_or_insert_with(|| entries.clone()).insert(k.clone(), v);
+            match entries.get(k.as_str()) {
+              Some(v) => {
+                matched += 1;
+                let mut updated = None;
+                if c.at(format_args!(".{k}"), |c| {
+                  let res = f.schema.resolve_check(v, c, d + 1);
+                  if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+                }) { return Cow::Borrowed(val); }
+                if let Some(u) = updated && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = u; }
+              }
+              None => if let Some(def) = &f.default {
+                let mut inserted = None;
+                if c.at(format_args!(".{k}"), |c| {
+                  let res = f.schema.resolve_check(def, c, d + 1);
+                  if c.errs.is_empty() { inserted = Some(res.into_owned()); }
+                }) { return Cow::Borrowed(val); }
+                if let Some(u) = inserted { out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u); }
+              } else if f.required && c.fail(format!("missing required field \"{k}\"")) { return Cow::Borrowed(val); },
             }
           }
-          out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o)))
-        }
-        (Self::Array { items, .. }, V::Array(arr)) => {
-          let mut out: Option<Vec<ConfigValue>> = None;
-          for (i, v) in arr.iter().enumerate() { if let Cow::Owned(updated) = items.apply_defaults(v, d + 1) { out.get_or_insert_with(|| arr.clone())[i] = updated; } }
-          out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a)))
+          if *strict && matched != entries.len() {
+            for (u, _) in entries { if !fields.contains_key(u) && c.fail(format!("unknown field \"{u}\"")) { return Cow::Borrowed(val); } }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
         }
         (Self::Map { values }, V::Object(entries)) => {
           let mut out: Option<ConfigObject> = None;
-          for (k, v) in entries { if let Cow::Owned(updated) = values.apply_defaults(v, d + 1) && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = updated; } }
-          out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o)))
+          for (k, v) in entries {
+            let mut updated = None;
+            if c.at(format_args!(".{k}"), |c| {
+              let res = values.resolve_check(v, c, d + 1);
+              if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+            }) { return Cow::Borrowed(val); }
+            if let Some(u) = updated && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = u; }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
         }
-        (Self::Optional { .. }, V::Null) => Cow::Borrowed(val),
-        (Self::Optional { inner }, v) => inner.apply_defaults(v, d + 1),
+        (Self::Optional { inner }, v) => inner.resolve_check(v, c, d + 1),
         (Self::Union { variants }, v) => {
           for var in variants {
-            let cand = if var.has_defaults_at(d + 1) { var.apply_defaults(v, d + 1) } else { Cow::Borrowed(v) };
-            let mut vc = Ctx::new("$", true);
-            var.check(&cand, &mut vc, d + 1);
+            if !var.may_match(v, d + 1) { continue; }
+            let mut vc = Ctx::new("", true);
+            let cand = var.resolve_check(v, &mut vc, d + 1);
             if vc.errs.is_empty() { return cand; }
           }
-          Cow::Borrowed(v)
+          let mut reasons = Vec::with_capacity(variants.len());
+          for var in variants {
+            let mut vc = Ctx::new(&c.path, true);
+            var.check(v, &mut vc, d + 1);
+            if vc.errs.is_empty() { var.resolve_check(v, &mut vc, d + 1); }
+            if let Some(e0) = vc.errs.pop() { push_union_reason(&c.path, e0, &mut reasons); }
+          }
+          finish_union_err(c, v, reasons);
+          Cow::Borrowed(val)
         }
-        _ => Cow::Borrowed(val),
+        (ex, got) => { c.fail(format!("expected {}, got {}", ex.name(), got.kind())); Cow::Borrowed(val) }
       }
     }
     fn check(&self, val: &ConfigValue, c: &mut Ctx, d: usize) {
@@ -212,18 +328,10 @@ impl SchemaType {
       if d >= MAX_SCHEMA_DEPTH { c.fail(format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")); return; }
       match (self, val) {
         (Self::Any, _) | (Self::Null, V::Null) | (Self::Boolean, V::Bool(_)) | (Self::Optional { .. }, V::Null) => {}
-        (Self::Number { min, max, .. }, V::Int(i)) => { let n = *i as f64; reject_if!(c, min => |m| n < *m, "{i} is below the minimum {m}"); reject_if!(c, max => |m| n > *m, "{i} is above the maximum {m}"); }
-        (Self::Number { min, max, integer }, V::Float(f)) => {
-          if !f.is_finite() { c.fail(format!("expected finite number, got {f}")); return; }
-          reject_if!(c, *integer && f.fract() != 0.0, "expected integer, got {f}");
-          reject_if!(c, min => |m| *f < *m, "{f} is below the minimum {m}");
-          reject_if!(c, max => |m| *f > *m, "{f} is above the maximum {m}");
-        }
+        (Self::Number { min, max, .. }, V::Int(i)) => check_int(*i, *min, *max, c),
+        (Self::Number { min, max, integer }, V::Float(f)) => check_float(*f, *min, *max, *integer, c),
         (Self::String { min_len, max_len, one_of }, V::String(s)) => {
-          let len = if s.is_ascii() { s.len() } else { s.chars().count() };
-          reject_if!(c, min_len => |m| len < *m, "string shorter than {m} chars");
-          reject_if!(c, max_len => |m| len > *m, "string longer than {m} chars");
-          if let Some(a) = one_of && !a.iter().any(|x| x == s) { c.fail(format!("value must be one of {a:?}")); }
+          if !check_str_len(s, *min_len, *max_len, c) && let Some(a) = one_of && !a.iter().any(|x| x == s) { c.fail(format!("value must be one of {a:?}")); }
         }
         (Self::Array { items, max_items }, V::Array(a)) => {
           reject_if!(c, max_items => |m| a.len() > *m, "more than {m} items");
@@ -242,18 +350,293 @@ impl SchemaType {
         }
         (Self::Map { values }, V::Object(entries)) => { for (k, v) in entries { if c.at(format_args!(".{k}"), |c| values.check(v, c, d + 1)) { return; } } }
         (Self::Union { variants }, v) => {
-          let mut reasons = Vec::new();
+          for var in variants {
+            if !var.may_match(v, d + 1) { continue; }
+            let mut vc = Ctx::new("", true);
+            var.check(v, &mut vc, d + 1);
+            if vc.errs.is_empty() { return; }
+          }
+          let mut reasons = Vec::with_capacity(variants.len());
           for var in variants {
             let mut vc = Ctx::new(&c.path, true);
             var.check(v, &mut vc, d + 1);
-            let Some(e0) = vc.errs.pop() else { return };
-            reasons.push(if e0.path == c.path { e0.message } else { format!("{}: {}", e0.path, e0.message) });
+            if let Some(e0) = vc.errs.pop() { push_union_reason(&c.path, e0, &mut reasons); }
           }
-          let s = if reasons.is_empty() { String::new() } else { format!(" ({})", reasons.join("; ")) };
-          c.fail(format!("no union variant matched a {}{s}", v.kind()));
+          finish_union_err(c, v, reasons);
         }
         (Self::Optional { inner }, v) => inner.check(v, c, d + 1),
         (ex, got) => _ = c.fail(format!("expected {}, got {}", ex.name(), got.kind())),
+      }
+    }
+  }
+}
+
+#[derive(Debug, Clone)]
+pub struct CompiledSchema {
+  root: CompiledNode,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledNode {
+  kind: CompiledKind,
+  has_defaults: bool,
+  kind_mask: u8,
+}
+
+#[derive(Debug, Clone)]
+struct CompiledField {
+  schema: CompiledNode,
+  required: bool,
+  default: Option<ConfigValue>,
+}
+
+#[derive(Debug, Clone)]
+enum CompiledKind {
+  Any,
+  Null,
+  Boolean,
+  Number { min: Option<f64>, max: Option<f64>, integer: bool },
+  String { min_len: Option<usize>, max_len: Option<usize>, one_of: Option<(HashSet<String>, String)> },
+  Array { items: Box<CompiledNode>, max_items: Option<usize> },
+  Object { fields: BTreeMap<String, CompiledField>, required_no_default: Vec<String>, strict: bool },
+  Union { variants: Vec<CompiledNode>, by_kind: [Vec<usize>; 6] },
+  Optional { inner: Box<CompiledNode> },
+  Map { values: Box<CompiledNode> },
+}
+
+impl CompiledSchema {
+  spec_methods! {
+    pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> { let mut c = Ctx::new("$", true); self.root.check(value, &mut c, 0); c.errs.into_iter().next().map_or(Ok(()), Err) }
+    pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> { self.validate_all_at(value, "$") }
+    pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> { let mut c = Ctx::new(path, false); self.root.check(value, &mut c, 0); c.errs.is_empty().then_some(()).ok_or(c.errs) }
+    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> { self.resolve_cow(value).map(Cow::into_owned) }
+    pub fn resolve_typed[T: serde::de::DeserializeOwned](&self, value: &ConfigValue) -> Result<T, ResolveError> { Ok(match self.resolve_cow(value)? { Cow::Borrowed(v) => from_config_value_ref(v)?, Cow::Owned(v) => from_config_value(v)? }) }
+    fn resolve_cow['a](&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> {
+      let mut c = Ctx::new("$", false);
+      let resolved = self.root.resolve_check(value, &mut c, 0);
+      c.errs.is_empty().then_some(resolved).ok_or(c.errs)
+    }
+  }
+}
+
+impl CompiledNode {
+  spec_methods! {
+    fn compile(schema: &SchemaType) -> Self {
+      match schema {
+        SchemaType::Any => Self { kind: CompiledKind::Any, has_defaults: false, kind_mask: 0b11_1111 },
+        SchemaType::Null => Self { kind: CompiledKind::Null, has_defaults: false, kind_mask: 1 << 0 },
+        SchemaType::Boolean => Self { kind: CompiledKind::Boolean, has_defaults: false, kind_mask: 1 << 1 },
+        SchemaType::Number { min, max, integer } => Self { kind: CompiledKind::Number { min: *min, max: *max, integer: *integer }, has_defaults: false, kind_mask: 1 << 2 },
+        SchemaType::String { min_len, max_len, one_of } => {
+          let compiled_one_of = one_of.as_ref().map(|a| (a.iter().cloned().collect::<HashSet<_>>(), format!("value must be one of {a:?}")));
+          Self { kind: CompiledKind::String { min_len: *min_len, max_len: *max_len, one_of: compiled_one_of }, has_defaults: false, kind_mask: 1 << 3 }
+        }
+        SchemaType::Array { items, max_items } => {
+          let items = Self::compile(items);
+          let has_defaults = items.has_defaults;
+          Self { kind: CompiledKind::Array { items: Box::new(items), max_items: *max_items }, has_defaults, kind_mask: 1 << 4 }
+        }
+        SchemaType::Object { fields, strict } => {
+          let mut compiled_fields = BTreeMap::new();
+          let mut required_no_default = Vec::new();
+          let mut has_defaults = false;
+          for (k, f) in fields {
+            let cs = Self::compile(&f.schema);
+            if f.default.is_some() || cs.has_defaults { has_defaults = true; }
+            if f.required && f.default.is_none() { required_no_default.push(k.clone()); }
+            compiled_fields.insert(k.clone(), CompiledField { schema: cs, required: f.required, default: f.default.clone() });
+          }
+          Self { kind: CompiledKind::Object { fields: compiled_fields, required_no_default, strict: *strict }, has_defaults, kind_mask: 1 << 5 }
+        }
+        SchemaType::Union { variants } => {
+          let mut compiled = Vec::with_capacity(variants.len());
+          let mut by_kind: [Vec<usize>; 6] = Default::default();
+          let mut has_defaults = false;
+          let mut kind_mask = 0u8;
+          for (i, v) in variants.iter().enumerate() {
+            let cv = Self::compile(v);
+            has_defaults |= cv.has_defaults;
+            kind_mask |= cv.kind_mask;
+            for (k, bucket) in by_kind.iter_mut().enumerate() {
+              if (cv.kind_mask & (1 << k)) != 0 { bucket.push(i); }
+            }
+            compiled.push(cv);
+          }
+          Self { kind: CompiledKind::Union { variants: compiled, by_kind }, has_defaults, kind_mask }
+        }
+        SchemaType::Optional { inner } => {
+          let inner = Self::compile(inner);
+          let has_defaults = inner.has_defaults;
+          let kind_mask = (1 << 0) | inner.kind_mask;
+          Self { kind: CompiledKind::Optional { inner: Box::new(inner) }, has_defaults, kind_mask }
+        }
+        SchemaType::Map { values } => {
+          let values = Self::compile(values);
+          let has_defaults = values.has_defaults;
+          Self { kind: CompiledKind::Map { values: Box::new(values) }, has_defaults, kind_mask: 1 << 5 }
+        }
+      }
+    }
+    fn name(&self) -> &'static str {
+      match &self.kind {
+        CompiledKind::Any => "any",
+        CompiledKind::Null => "null",
+        CompiledKind::Boolean => "boolean",
+        CompiledKind::Number { .. } => "number",
+        CompiledKind::String { .. } => "string",
+        CompiledKind::Array { .. } => "array",
+        CompiledKind::Object { .. } => "object",
+        CompiledKind::Union { .. } => "union",
+        CompiledKind::Optional { .. } => "optional",
+        CompiledKind::Map { .. } => "map",
+      }
+    }
+    fn may_match(&self, val: &ConfigValue, d: usize) -> bool {
+      use ConfigValue as V;
+      if d >= MAX_SCHEMA_DEPTH || (self.kind_mask & (1 << value_kind_idx(val))) == 0 { return false; }
+      match &self.kind {
+        CompiledKind::Array { max_items, .. } => matches!(val, V::Array(a) if max_items.is_none_or(|m| a.len() <= m)),
+        CompiledKind::Optional { inner } => matches!(val, V::Null) || inner.may_match(val, d + 1),
+        CompiledKind::Union { variants, by_kind } => by_kind[value_kind_idx(val)].iter().any(|&i| variants[i].may_match(val, d + 1)),
+        CompiledKind::Object { fields, required_no_default, strict } => {
+          let V::Object(entries) = val else { return false };
+          if required_no_default.iter().any(|k| !entries.contains_key(k.as_str())) { return false; }
+          !*strict || entries.iter().all(|(u, _)| fields.contains_key(u))
+        }
+        _ => true,
+      }
+    }
+    fn resolve_check['a](&self, val: &'a ConfigValue, c: &mut Ctx, d: usize) -> Cow<'a, ConfigValue> {
+      use ConfigValue as V;
+      if !self.has_defaults {
+        self.check(val, c, d);
+        return Cow::Borrowed(val);
+      }
+      if c.done() { return Cow::Borrowed(val); }
+      if d >= MAX_SCHEMA_DEPTH { c.fail(format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")); return Cow::Borrowed(val); }
+      match (&self.kind, val) {
+        (CompiledKind::Optional { .. }, V::Null) => Cow::Borrowed(val),
+        (CompiledKind::Optional { inner }, v) => inner.resolve_check(v, c, d + 1),
+        (CompiledKind::Array { items, max_items }, V::Array(arr)) => {
+          if let Some(m) = max_items && arr.len() > *m && c.fail(format!("more than {m} items")) { return Cow::Borrowed(val); }
+          let mut out: Option<Vec<ConfigValue>> = None;
+          for (i, v) in arr.iter().enumerate() {
+            let mut updated = None;
+            if c.at(format_args!("[{i}]"), |c| {
+              let res = items.resolve_check(v, c, d + 1);
+              if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+            }) { return Cow::Borrowed(val); }
+            if let Some(u) = updated { out.get_or_insert_with(|| arr.clone())[i] = u; }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))) } else { Cow::Borrowed(val) }
+        }
+        (CompiledKind::Object { fields, strict, .. }, V::Object(entries)) => {
+          let mut matched = 0usize;
+          let mut out: Option<ConfigObject> = None;
+          for (k, f) in fields {
+            match entries.get(k.as_str()) {
+              Some(v) => {
+                matched += 1;
+                let mut updated = None;
+                if c.at(format_args!(".{k}"), |c| {
+                  let res = f.schema.resolve_check(v, c, d + 1);
+                  if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+                }) { return Cow::Borrowed(val); }
+                if let Some(u) = updated && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = u; }
+              }
+              None => if let Some(def) = &f.default {
+                let mut inserted = None;
+                if c.at(format_args!(".{k}"), |c| {
+                  let res = f.schema.resolve_check(def, c, d + 1);
+                  if c.errs.is_empty() { inserted = Some(res.into_owned()); }
+                }) { return Cow::Borrowed(val); }
+                if let Some(u) = inserted { out.get_or_insert_with(|| entries.clone()).insert(k.clone(), u); }
+              } else if f.required && c.fail(format!("missing required field \"{k}\"")) { return Cow::Borrowed(val); },
+            }
+          }
+          if *strict && matched != entries.len() {
+            for (u, _) in entries { if !fields.contains_key(u) && c.fail(format!("unknown field \"{u}\"")) { return Cow::Borrowed(val); } }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+        }
+        (CompiledKind::Map { values }, V::Object(entries)) => {
+          let mut out: Option<ConfigObject> = None;
+          for (k, v) in entries {
+            let mut updated = None;
+            if c.at(format_args!(".{k}"), |c| {
+              let res = values.resolve_check(v, c, d + 1);
+              if c.errs.is_empty() && let Cow::Owned(u) = res { updated = Some(u); }
+            }) { return Cow::Borrowed(val); }
+            if let Some(u) = updated && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str()) { *slot = u; }
+          }
+          if c.errs.is_empty() { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+        }
+        (CompiledKind::Union { variants, by_kind }, v) => {
+          for &idx in &by_kind[value_kind_idx(v)] {
+            let var = &variants[idx];
+            if !var.may_match(v, d + 1) { continue; }
+            let mut vc = Ctx::new("", true);
+            let cand = var.resolve_check(v, &mut vc, d + 1);
+            if vc.errs.is_empty() { return cand; }
+          }
+          let mut reasons = Vec::with_capacity(variants.len());
+          for var in variants {
+            let mut vc = Ctx::new(&c.path, true);
+            var.check(v, &mut vc, d + 1);
+            if vc.errs.is_empty() { var.resolve_check(v, &mut vc, d + 1); }
+            if let Some(e0) = vc.errs.pop() { push_union_reason(&c.path, e0, &mut reasons); }
+          }
+          finish_union_err(c, v, reasons);
+          Cow::Borrowed(val)
+        }
+        _ => { c.fail(format!("expected {}, got {}", self.name(), val.kind())); Cow::Borrowed(val) }
+      }
+    }
+    fn check(&self, val: &ConfigValue, c: &mut Ctx, d: usize) {
+      use ConfigValue as V;
+      if c.done() { return; }
+      if d >= MAX_SCHEMA_DEPTH { c.fail(format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})")); return; }
+      match (&self.kind, val) {
+        (CompiledKind::Any, _) | (CompiledKind::Null, V::Null) | (CompiledKind::Boolean, V::Bool(_)) | (CompiledKind::Optional { .. }, V::Null) => {}
+        (CompiledKind::Number { min, max, .. }, V::Int(i)) => check_int(*i, *min, *max, c),
+        (CompiledKind::Number { min, max, integer }, V::Float(f)) => check_float(*f, *min, *max, *integer, c),
+        (CompiledKind::String { min_len, max_len, one_of }, V::String(s)) => {
+          if !check_str_len(s, *min_len, *max_len, c) && let Some((set, msg)) = one_of && !set.contains(s.as_str()) { c.fail(msg.clone()); }
+        }
+        (CompiledKind::Array { items, max_items }, V::Array(a)) => {
+          reject_if!(c, max_items => |m| a.len() > *m, "more than {m} items");
+          for (i, v) in a.iter().enumerate() { if c.at(format_args!("[{i}]"), |c| items.check(v, c, d + 1)) { return; } }
+        }
+        (CompiledKind::Object { fields, strict, .. }, V::Object(entries)) => {
+          let mut matched = 0usize;
+          for (k, f) in fields {
+            match entries.get(k.as_str()) {
+              Some(v) => { matched += 1; if c.at(format_args!(".{k}"), |c| f.schema.check(v, c, d + 1)) { return; } }
+              None if f.required && c.fail(format!("missing required field \"{k}\"")) => return,
+              None => {}
+            }
+          }
+          if *strict && matched != entries.len() { for (u, _) in entries { if !fields.contains_key(u) { reject_if!(c, true, "unknown field \"{u}\""); } } }
+        }
+        (CompiledKind::Map { values }, V::Object(entries)) => { for (k, v) in entries { if c.at(format_args!(".{k}"), |c| values.check(v, c, d + 1)) { return; } } }
+        (CompiledKind::Union { variants, by_kind }, v) => {
+          for &idx in &by_kind[value_kind_idx(v)] {
+            let var = &variants[idx];
+            if !var.may_match(v, d + 1) { continue; }
+            let mut vc = Ctx::new("", true);
+            var.check(v, &mut vc, d + 1);
+            if vc.errs.is_empty() { return; }
+          }
+          let mut reasons = Vec::with_capacity(variants.len());
+          for var in variants {
+            let mut vc = Ctx::new(&c.path, true);
+            var.check(v, &mut vc, d + 1);
+            if let Some(e0) = vc.errs.pop() { push_union_reason(&c.path, e0, &mut reasons); }
+          }
+          finish_union_err(c, v, reasons);
+        }
+        (CompiledKind::Optional { inner }, v) => inner.check(v, c, d + 1),
+        (_, got) => _ = c.fail(format!("expected {}, got {}", self.name(), got.kind())),
       }
     }
   }
