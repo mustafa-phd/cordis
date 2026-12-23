@@ -232,21 +232,13 @@ mod wasm_host_tests {
   }
 
   #[test]
-  fn parses_camel_case_aliases_inject_map_raw_value_hex_signature_and_null_stripping() {
+  fn parses_camel_case_aliases_inject_map_hex_signature_and_null_stripping() {
     let blake3_upper = "A".repeat(64);
     let sha256_upper = "B".repeat(64);
-    let decl = ConfigValue::RawValue(Box::new(obj([
+    let decl = obj([
       ("id", ConfigValue::String("alias-plugin".into())),
       ("name", ConfigValue::String("./alias.wasm".into())),
-      (
-        "inject",
-        ConfigValue::RawValue(Box::new(obj([
-          (" logger ", ConfigValue::Bool(true)),
-          ("disabled", ConfigValue::Bool(false)),
-          ("ignored", ConfigValue::Null),
-          ("fs", obj([("required", ConfigValue::Bool(true))])),
-        ]))),
-      ),
+      ("inject", obj([(" logger ", ConfigValue::Bool(true)), ("disabled", ConfigValue::Bool(false)), ("ignored", ConfigValue::Null), ("fs", obj([("required", ConfigValue::Bool(true))]))])),
       ("allowed_events", ConfigValue::Array(vec![ConfigValue::String(" app/a ".into()), ConfigValue::String("   ".into())])),
       ("allowedOutboundHosts", ConfigValue::String("api.example.com".into())),
       ("allowedEnv", ConfigValue::Array(vec![ConfigValue::String("APP_ENV".into())])),
@@ -269,7 +261,7 @@ mod wasm_host_tests {
       ("signature", obj([("algorithm", ConfigValue::String("ed25519".into())), ("publicKey", ConfigValue::String("0a0b0c0d".into())), ("signature", ConfigValue::String("deadbeef".into()))])),
       ("expected_blake3", ConfigValue::String(format!("  {blake3_upper}  "))),
       ("expected_sha256", ConfigValue::String(format!("  {sha256_upper}  "))),
-    ])));
+    ]);
 
     let m = parse_decl_wasm_manifest(&decl).expect("parse aliased manifest");
     assert!(m.inject.contains("logger"));

@@ -223,7 +223,7 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with prefixed env and --config override");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_spec::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
   let initial_tree = tree_json(&rt);
   assert!(initial_tree.contains("prefixed-initial"), "expected CORDIS__ prefixed env override at startup: {initial_tree}");
   assert!(initial_tree.contains("\"populate\": true"), "expected --config override applied via PatchOptions: {initial_tree}");

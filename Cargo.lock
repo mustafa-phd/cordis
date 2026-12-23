@@ -494,7 +494,6 @@ dependencies = [
  "httpdate",
  "memchr",
  "ntex",
- "postcard",
  "rustls",
  "serde",
  "serde_json",
@@ -557,7 +556,6 @@ dependencies = [
 name = "cordis-server"
 version = "0.1.0"
 dependencies = [
- "blake3",
  "brotli",
  "bytes",
  "cordis-core",
@@ -586,7 +584,6 @@ version = "0.1.0"
 dependencies = [
  "postcard",
  "serde",
- "serde_json",
 ]
 
 [[package]]

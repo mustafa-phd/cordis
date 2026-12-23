@@ -22,9 +22,6 @@ fn postcard_roundtrip_all_config_value_variants() {
     ("float".into(), ConfigValue::Float(std::f64::consts::PI)),
     ("string".into(), ConfigValue::String("héllo 🚀".into())),
     ("array".into(), ConfigValue::Array(vec![ConfigValue::Int(-1), ConfigValue::String("x".into()), ConfigValue::Null])),
-    ("js_expr".into(), ConfigValue::JsExpr("1 + foo".into())),
-    ("raw".into(), ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![ConfigValue::Int(42)])))),
-    ("opaque".into(), ConfigValue::Opaque(999_999_999_999)),
   ]);
 
   let bytes = postcard::to_allocvec(&val).expect("encode ConfigValue");
@@ -76,7 +73,7 @@ fn postcard_strict_decode_rejects_truncated_frames() {
     ("host".into(), ConfigValue::String("localhost".into())),
     ("port".into(), ConfigValue::Int(8080)),
     ("ratio".into(), ConfigValue::Float(1.25)),
-    ("nested".into(), ConfigValue::Array(vec![ConfigValue::Bool(true), ConfigValue::Opaque(42)])),
+    ("nested".into(), ConfigValue::Array(vec![ConfigValue::Bool(true), ConfigValue::Int(42)])),
   ]);
   let val_bytes = postcard::to_allocvec(&val).expect("encode ConfigValue");
   assert_eq!(decode_strict::<ConfigValue>(&val_bytes), Ok(val));
@@ -101,8 +98,8 @@ fn postcard_strict_decode_rejects_truncated_frames() {
 
 #[test]
 fn postcard_strict_decode_rejects_corrupted_and_malformed_bytes() {
-  // Invalid enum discriminants (ConfigValue has 10 variants: 0..=9; PathSegment has 2: 0..=1).
-  assert_eq!(decode_strict::<ConfigValue>(&[10]), Err(postcard::Error::SerdeDeCustom));
+  // Invalid enum discriminants (ConfigValue has 7 variants: 0..=6; PathSegment has 2: 0..=1).
+  assert_eq!(decode_strict::<ConfigValue>(&[7]), Err(postcard::Error::SerdeDeCustom));
   assert_eq!(decode_strict::<ConfigValue>(&[0x7f]), Err(postcard::Error::SerdeDeCustom));
   assert_eq!(decode_strict::<PathSegment>(&[2]), Err(postcard::Error::SerdeDeCustom));
 
@@ -114,10 +111,8 @@ fn postcard_strict_decode_rejects_corrupted_and_malformed_bytes() {
   assert_eq!(decode_strict::<ConfigValue>(&[0x80; 11]), Err(postcard::Error::DeserializeBadVarint));
   assert_eq!(decode_strict::<u64>(&[0xff; 11]), Err(postcard::Error::DeserializeBadVarint));
 
-  // Invalid UTF-8 in ConfigValue::String (variant 4), ConfigValue::JsExpr (variant 7),
-  // and PathSegment::Key (variant 0).
+  // Invalid UTF-8 in ConfigValue::String (variant 4) and PathSegment::Key (variant 0).
   assert_eq!(decode_strict::<ConfigValue>(&[4, 2, 0xff, 0xfe]), Err(postcard::Error::DeserializeBadUtf8));
-  assert_eq!(decode_strict::<ConfigValue>(&[7, 3, 0xe2, 0x28, 0xa1]), Err(postcard::Error::DeserializeBadUtf8));
   assert_eq!(decode_strict::<PathSegment>(&[0, 2, 0xc0, 0xaf]), Err(postcard::Error::DeserializeBadUtf8));
 
   // Invalid boolean byte in ConfigValue::Bool (variant 1; valid values are 0 or 1).

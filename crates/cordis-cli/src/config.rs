@@ -1,7 +1,8 @@
 use std::fmt;
 
+use crate::include::GROUP_NAME;
 use cordis_package_wasm::{WasmResourceProfile, find_forbidden_native_extension, is_wasm_path};
-use cordis_spec::{ConfigValue, GROUP_NAME};
+use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
 
 pub const EXIT_CODE_RELOAD: i32 = 51;
@@ -24,7 +25,6 @@ fn default_env_prefix() -> Option<String> {
 /// Recursively converts `camelCase` object keys in a [`ConfigValue`] to `snake_case`.
 pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
   match v {
-    ConfigValue::RawValue(i) => normalize_config_keys(i),
     ConfigValue::Array(xs) => ConfigValue::Array(xs.iter().map(normalize_config_keys).collect()),
     ConfigValue::Object(es) => ConfigValue::object(es.iter().map(|(k, v)| (camel_to_snake(k), normalize_config_keys(v))).collect::<Vec<_>>()),
     other => other.clone(),
@@ -32,8 +32,8 @@ pub fn normalize_config_keys(v: &ConfigValue) -> ConfigValue {
 }
 
 pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
-  let json = cordis_spec::dump_json(&normalize_config_keys(v));
-  serde_json::from_str(&json)
+  let json = crate::diagnostics::config_value_to_json_value(&normalize_config_keys(v))?;
+  serde_json::from_value(json)
 }
 
 fn camel_to_snake(s: &str) -> String {
@@ -410,7 +410,6 @@ pub fn validate_log_rotate_spec(raw: &str) -> Result<String, String> {
 pub(crate) fn walk_config_objects<'a, E>(v: &'a ConfigValue, extra_keys: &[&str], visit: &mut impl FnMut(&'a ConfigValue, &'a cordis_spec::ConfigObject) -> Result<(), E>) -> Result<(), E> {
   match v {
     ConfigValue::Array(xs) => xs.iter().try_for_each(|i| walk_config_objects(i, extra_keys, visit)),
-    ConfigValue::RawValue(inner) => walk_config_objects(inner, extra_keys, visit),
     ConfigValue::Object(es) => {
       if es.get("name").and_then(ConfigValue::as_str) == Some(GROUP_NAME)
         && let Some(inner) = es.get("config")

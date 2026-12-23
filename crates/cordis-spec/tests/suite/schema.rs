@@ -6,7 +6,7 @@ use cordis_spec::value::ConfigValue;
 #[test]
 fn validates_primitives_and_null() {
   assert!(SchemaType::Any.validate(&ConfigValue::Null).is_ok());
-  assert!(SchemaType::Any.validate(&ConfigValue::Opaque(7)).is_ok());
+  assert!(SchemaType::Any.validate(&ConfigValue::Int(7)).is_ok());
 
   assert!(SchemaType::Null.validate(&ConfigValue::Null).is_ok());
   let err = SchemaType::Null.validate(&ConfigValue::Bool(true)).unwrap_err();
@@ -178,7 +178,7 @@ fn validate_all_collects_multiple_errors_across_objects_arrays_and_maps() {
   assert!(errs.iter().any(|e| e.path == "$.tags[1]"));
   assert!(errs.iter().any(|e| e.path == "$.tags[2]"));
   assert!(errs.iter().any(|e| e.path == "$.headers.X-Bad" && e.message == "expected string, got number"));
-  assert!(errs.iter().any(|e| e.path == "$" && e.message.contains("unknown field \"hosst\"") && e.message.contains("did you mean \"host\"?")));
+  assert!(errs.iter().any(|e| e.path == "$" && e.message == "unknown field \"hosst\""));
   assert!(errs.iter().any(|e| e.path == "$" && e.message == "unknown field \"unknown_key\""));
 
   // validate() remains backward-compatible and returns the first collected error.
@@ -187,13 +187,18 @@ fn validate_all_collects_multiple_errors_across_objects_arrays_and_maps() {
 }
 
 #[test]
-fn suggests_did_you_mean_for_one_of_and_strict_fields() {
+fn reports_direct_errors_for_one_of_and_strict_fields() {
   let env_schema = SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["development".into(), "production".into()]) };
   let err = env_schema.validate(&ConfigValue::String("producton".into())).unwrap_err();
-  assert!(err.message.contains("did you mean \"production\"?"));
+  assert_eq!(err.message, "value must be one of [\"development\", \"production\"]");
 
   let far = env_schema.validate(&ConfigValue::String("zzzzzz".into())).unwrap_err();
-  assert!(!far.message.contains("did you mean"));
+  assert_eq!(far.message, "value must be one of [\"development\", \"production\"]");
+
+  let strict_obj = SchemaType::object().field("host", String::schema(), true).build();
+  let field_err = strict_obj.validate(&ConfigValue::object(vec![("host".into(), ConfigValue::String("localhost".into())), ("hosst".into(), ConfigValue::String("typo".into()))])).unwrap_err();
+  assert_eq!(field_err.path, "$");
+  assert_eq!(field_err.message, "unknown field \"hosst\"");
 }
 
 #[test]
@@ -392,7 +397,7 @@ fn resolve_reports_validation_errors_after_applying_defaults() {
 }
 
 #[test]
-fn resolve_and_to_json_schema_enforce_max_schema_depth() {
+fn resolve_enforces_max_schema_depth() {
   let mut schema = SchemaType::Boolean;
   let mut value = ConfigValue::Bool(true);
   for _ in 0..=MAX_SCHEMA_DEPTH {
@@ -401,72 +406,15 @@ fn resolve_and_to_json_schema_enforce_max_schema_depth() {
   }
   let errs = schema.resolve(&value).unwrap_err();
   assert!(errs.iter().any(|e| e.message.contains("nesting depth exceeded")), "unexpected errors: {errs:?}");
-
-  // to_json_schema terminates cleanly at MAX_SCHEMA_DEPTH without stack overflow.
-  let json = schema.to_json_schema();
-  let mut cursor = &json;
-  for _ in 0..MAX_SCHEMA_DEPTH {
-    assert_eq!(cursor["type"], "array");
-    cursor = &cursor["items"];
-  }
-  assert_eq!(cursor, &serde_json::json!({}));
 }
 
 #[test]
-fn to_json_schema_covers_all_schema_type_variants() {
-  assert_eq!(SchemaType::Any.to_json_schema(), serde_json::json!({}));
-  assert_eq!(SchemaType::Null.to_json_schema(), serde_json::json!({"type": "null"}));
-  assert_eq!(SchemaType::Boolean.to_json_schema(), serde_json::json!({"type": "boolean"}));
-  assert_eq!(SchemaType::Number { min: Some(1.5), max: Some(9.5), integer: false }.to_json_schema(), serde_json::json!({"type": "number", "minimum": 1.5, "maximum": 9.5}));
-  assert_eq!(SchemaType::Number { min: Some(0.0), max: Some(f64::INFINITY), integer: true }.to_json_schema(), serde_json::json!({"type": "integer", "minimum": 0.0}));
-  assert_eq!(
-    SchemaType::String { min_len: Some(2), max_len: Some(10), one_of: Some(vec!["dev".into(), "prod".into()]) }.to_json_schema(),
-    serde_json::json!({"type": "string", "minLength": 2, "maxLength": 10, "enum": ["dev", "prod"]})
-  );
-  assert_eq!(SchemaType::Array { items: Box::new(SchemaType::Boolean), max_items: Some(4) }.to_json_schema(), serde_json::json!({"type": "array", "items": {"type": "boolean"}, "maxItems": 4}));
-  assert_eq!(SchemaType::Union { variants: vec![SchemaType::Boolean, SchemaType::Null] }.to_json_schema(), serde_json::json!({"anyOf": [{"type": "boolean"}, {"type": "null"}]}));
-  assert_eq!(SchemaType::Optional { inner: Box::new(String::schema()) }.to_json_schema(), serde_json::json!({"anyOf": [{"type": "string"}, {"type": "null"}]}));
-  assert_eq!(SchemaType::Map { values: Box::new(SchemaType::Boolean) }.to_json_schema(), serde_json::json!({"type": "object", "additionalProperties": {"type": "boolean"}}));
-
-  let obj = SchemaType::object()
-    .field("host", String::schema(), true)
-    .with_description("Bind address")
-    .field_with_default("port", SchemaType::Number { min: Some(1.0), max: Some(65535.0), integer: true }, ConfigValue::Int(8080))
-    .with_description("Listen port")
-    .build();
-  assert_eq!(
-    obj.to_json_schema(),
-    serde_json::json!({
-      "type": "object",
-      "properties": {
-        "host": { "type": "string", "description": "Bind address" },
-        "port": { "type": "integer", "minimum": 1.0, "maximum": 65535.0, "description": "Listen port", "default": 8080 }
-      },
-      "required": ["host"],
-      "additionalProperties": false
-    })
-  );
-
-  let lenient = SchemaType::object().field("x", SchemaType::Boolean, false).lenient().build();
-  assert_eq!(
-    lenient.to_json_schema(),
-    serde_json::json!({
-      "type": "object",
-      "properties": { "x": { "type": "boolean" } },
-      "additionalProperties": true
-    })
-  );
-}
-
-#[test]
-fn field_serde_json_and_postcard_compatibility() {
+fn field_postcard_roundtrip_compatibility() {
   let bare = Field::new(SchemaType::Boolean, true);
-  let json = serde_json::to_value(&bare).expect("serialize bare Field");
-  assert!(json.get("default").is_none());
-  assert!(json.get("description").is_none());
-
-  let legacy: Field = serde_json::from_value(serde_json::json!({"schema": "Boolean", "required": true})).expect("deserialize legacy Field");
-  assert_eq!(legacy, bare);
+  let bare_bytes = postcard::to_allocvec(&bare).expect("encode bare Field with postcard");
+  let (bare_decoded, bare_trailing): (Field, _) = postcard::take_from_bytes(&bare_bytes).expect("decode bare Field with postcard");
+  assert!(bare_trailing.is_empty());
+  assert_eq!(bare_decoded, bare);
 
   let rich = SchemaType::object().field("plain", String::schema(), true).field_with_default("port", u16::schema(), ConfigValue::Int(8080)).with_description("HTTP port").build();
   let bytes = postcard::to_allocvec(&rich).expect("encode rich SchemaType with postcard");

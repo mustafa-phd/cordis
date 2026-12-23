@@ -1,5 +1,5 @@
+use cordis_cli::diagnostics::{dump_json, dump_json_array};
 use cordis_spec::value::ConfigValue;
-use cordis_spec::{dump_json, dump_json_array};
 
 #[test]
 fn preserves_object_key_order_with_two_space_indent() {
@@ -22,11 +22,11 @@ fn preserves_object_key_order_with_two_space_indent() {
 }
 
 #[test]
-fn formats_extension_variants_and_special_scalars() {
+fn formats_native_variants_and_special_scalars() {
   let value = ConfigValue::Array(vec![
-    ConfigValue::JsExpr("1 + 2".into()),
-    ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![ConfigValue::Int(42)]))),
-    ConfigValue::Opaque(99),
+    ConfigValue::Null,
+    ConfigValue::Bool(false),
+    ConfigValue::Int(-42),
     ConfigValue::Float(2.5),
     ConfigValue::Float(3.0),
     ConfigValue::Float(f64::NAN),
@@ -38,15 +38,9 @@ fn formats_extension_variants_and_special_scalars() {
 
   let expected = "\
 [
-  {
-    \"__jsExpr\": \"1 + 2\"
-  },
-  {
-    \"__rawValue\": [
-      42
-    ]
-  },
-  99,
+  null,
+  false,
+  -42,
   2.5,
   3.0,
   null,
@@ -65,9 +59,6 @@ fn dump_json_array_is_byte_identical_to_dump_json() {
 
   let items = vec![
     ConfigValue::object(vec![("id".into(), ConfigValue::String("p1".into())), ("zebra".into(), ConfigValue::Int(1)), ("alpha".into(), ConfigValue::Bool(false))]),
-    ConfigValue::JsExpr("1 + 2".into()),
-    ConfigValue::RawValue(Box::new(ConfigValue::Array(vec![ConfigValue::Int(42)]))),
-    ConfigValue::Opaque(99),
     ConfigValue::Float(2.5),
     ConfigValue::Float(3.0),
     ConfigValue::Float(-0.0),

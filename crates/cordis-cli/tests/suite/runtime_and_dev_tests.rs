@@ -201,7 +201,7 @@ async fn native_runtime_watch_reloads_config_and_env_files() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_spec::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("initial-mode"), "expected initial env value in effective tree: {}", tree_json(&rt));
 
   // OS watches are registered synchronously before boot_with_env returns;
@@ -522,7 +522,7 @@ async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_spec::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("v0"));
 
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);

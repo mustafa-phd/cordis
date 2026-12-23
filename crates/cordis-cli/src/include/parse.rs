@@ -73,11 +73,10 @@ pub fn resolve_core_scalar(s: &str) -> ConfigValue {
 
 fn scalar_key(val: &ConfigValue) -> String {
   match val {
-    ConfigValue::String(s) | ConfigValue::JsExpr(s) => s.clone(),
+    ConfigValue::String(s) => s.clone(),
     ConfigValue::Int(i) => i.to_string(),
     ConfigValue::Float(f) => f.to_string(),
     ConfigValue::Bool(b) => b.to_string(),
-    ConfigValue::RawValue(inner) => scalar_key(inner),
     _ => String::new(),
   }
 }
@@ -104,8 +103,8 @@ fn apply_merge(target: &mut ConfigObject, val: &ConfigValue) {
 }
 
 enum Frame {
-  Seq(Vec<ConfigValue>, usize, bool),
-  Map(Vec<(String, ConfigValue, bool)>, Option<(String, bool)>, usize, bool),
+  Seq(Vec<ConfigValue>, usize),
+  Map(Vec<(String, ConfigValue, bool)>, Option<(String, bool)>, usize),
 }
 
 fn push_val(val: ConfigValue, stack: &mut [Frame], root: &mut Option<ConfigValue>) {
@@ -127,7 +126,6 @@ fn count_nodes(val: &ConfigValue, rem: &mut usize) -> bool {
   match val {
     ConfigValue::Array(a) => a.iter().all(|v| count_nodes(v, rem)),
     ConfigValue::Object(m) => m.iter().all(|(_, v)| count_nodes(v, rem)),
-    ConfigValue::RawValue(inner) => count_nodes(inner, rem),
     _ => true,
   }
 }
@@ -180,12 +178,10 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
           _ => ConfigValue::String(r.to_owned()),
         };
         let val = match (tag.as_deref(), tag_sfx(tag.as_deref())) {
-          (None, _) => plain(raw),
-          (_, Some("js")) => ConfigValue::JsExpr(raw.to_owned()),
+          (None, _) | (_, Some("raw")) => plain(raw),
           (_, Some("str")) => ConfigValue::String(raw.to_owned()),
           (_, Some("null")) => ConfigValue::Null,
           (_, Some("bool" | "int" | "float")) => resolve_core_scalar(raw),
-          (_, Some("raw")) => ConfigValue::RawValue(Box::new(plain(raw))),
           (Some(t), _) => {
             let msg = format!("Unresolved tag: {}{}", t.handle, t.suffix);
             errors.push(YamlError::at(msg, span));
@@ -222,14 +218,13 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
           let msg = format!("Unresolved tag: {}{}", t.handle, t.suffix);
           errors.push(YamlError::at(msg, span));
         }
-        let raw = suffix == Some("raw");
-        stack.push(if matches!(event, Event::SequenceStart(..)) { Frame::Seq(Vec::new(), aid, raw) } else { Frame::Map(Vec::new(), None, aid, raw) });
+        stack.push(if matches!(event, Event::SequenceStart(..)) { Frame::Seq(Vec::new(), aid) } else { Frame::Map(Vec::new(), None, aid) });
       }
       Event::SequenceEnd | Event::MappingEnd => {
         let Some(frame) = stack.pop() else { continue };
-        let (mut val, aid, raw) = match frame {
-          Frame::Seq(items, aid, raw) => (ConfigValue::Array(items), aid, raw),
-          Frame::Map(entries, _, aid, raw) => {
+        let (val, aid) = match frame {
+          Frame::Seq(items, aid) => (ConfigValue::Array(items), aid),
+          Frame::Map(entries, _, aid) => {
             let (mut obj, mut merges) = (ConfigObject::new(), Vec::new());
             for (k, v, m) in entries {
               if m {
@@ -241,12 +236,9 @@ pub fn parse_yaml(content: &str) -> ParsedDocument {
             for m in merges {
               apply_merge(&mut obj, &m);
             }
-            (ConfigValue::Object(obj), aid, raw)
+            (ConfigValue::Object(obj), aid)
           }
         };
-        if raw {
-          val = ConfigValue::RawValue(Box::new(val));
-        }
         if aid != 0 {
           anchors.insert(aid, val.clone());
         }
@@ -319,10 +311,7 @@ fn emit_str(s: &str, out: &mut String) {
   out.push('"');
 }
 
-fn is_inline(mut v: &ConfigValue) -> bool {
-  while let ConfigValue::RawValue(inner) = v {
-    v = inner;
-  }
+fn is_inline(v: &ConfigValue) -> bool {
   match v {
     ConfigValue::Array(a) => a.is_empty(),
     ConfigValue::Object(o) => o.is_empty(),
@@ -351,13 +340,7 @@ fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) 
         out.push_str(".0");
       }
     }
-    ConfigValue::String(s) | ConfigValue::JsExpr(s) => emit_str(s, out),
-    ConfigValue::RawValue(inner) => {
-      let inl = is_inline(inner);
-      out.push_str(if inl { "!raw " } else { "!raw\n" });
-      emit_value(inner, if inl { indent } else { indent + 2 }, depth + 1, out)?;
-    }
-    ConfigValue::Opaque(id) => out.push_str(&id.to_string()),
+    ConfigValue::String(s) => emit_str(s, out),
     ConfigValue::Array(items) if items.is_empty() => out.push_str("[]"),
     ConfigValue::Array(items) => {
       let pad = " ".repeat(indent);
@@ -467,7 +450,7 @@ fn index_entries<'a>(list: &'a [ConfigValue], index: &mut HashMap<&'a str, Cow<'
     if let Some(id) = entry.spec_id() {
       index.insert(id, Cow::Borrowed(entry));
     }
-    if let Some(children) = entry.group_members() {
+    if let Some(children) = super::group_members(entry) {
       index_entries(children, index);
     }
   }
@@ -477,7 +460,6 @@ type OriginMap = HashMap<Vec<PathSegment>, String>;
 
 fn record_leaf_origins(v: &ConfigValue, pos_path: &mut Vec<PathSegment>, source: &str, out: &mut OriginMap) {
   match v {
-    ConfigValue::RawValue(i) => record_leaf_origins(i, pos_path, source, out),
     ConfigValue::Object(es) => {
       if es.is_empty() && !pos_path.is_empty() {
         out.insert(pos_path.clone(), source.to_owned());
@@ -591,7 +573,7 @@ fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a mut C
     if item.spec_id() == Some(id) {
       return Some(item);
     }
-    if let Some(found) = item.group_members_mut().and_then(|m| find_entry_mut(m, id)) {
+    if let Some(found) = super::group_members_mut(item).and_then(|m| find_entry_mut(m, id)) {
       return Some(found);
     }
   }
@@ -640,7 +622,7 @@ pub fn apply_patches(data: &[ConfigValue], patches: &[PatchOptions]) -> PatchRes
             warn("patch name mismatch for %C: expected %C", vec![gid.to_owned(), exp.clone()]);
             continue;
           }
-          match entry.group_members_mut() {
+          match super::group_members_mut(entry) {
             Some(m) => m.extend(ins.iter().cloned()),
             None => warn("cannot insert into group %C: not a group", vec![gid.to_owned()]),
           }
@@ -965,7 +947,6 @@ fn record_value_paths(prefix: &str, val: &ConfigValue, prov: &ValueProvenance, o
         record_value_paths(&format!("{prefix}.{idx}"), item, prov, out);
       }
     }
-    ConfigValue::RawValue(inner) => record_value_paths(prefix, inner, prov, out),
     _ => {
       out.insert(prefix.to_owned(), prov.clone());
     }
@@ -983,7 +964,7 @@ pub(crate) fn record_decls_provenance(decls: &[ConfigValue], prov: &ValueProvena
         }
       }
     }
-    if let Some(members) = decl.group_members() {
+    if let Some(members) = super::group_members(decl) {
       record_decls_provenance(members, prov, out);
     }
   }
@@ -1031,7 +1012,7 @@ pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
 }
 
 fn has_exact_decl(items: &[ConfigValue], target: &str) -> bool {
-  items.iter().any(|item| item.spec_id() == Some(target) || item.group_members().is_some_and(|m| has_exact_decl(m, target)))
+  items.iter().any(|item| item.spec_id() == Some(target) || super::group_members(item).is_some_and(|m| has_exact_decl(m, target)))
 }
 
 fn find_decl_mut<'a>(items: &'a mut [ConfigValue], target: &str) -> Option<&'a mut ConfigValue> {
@@ -1045,7 +1026,7 @@ fn find_decl_mut_mode<'a>(items: &'a mut [ConfigValue], target: &str, exact: boo
     if matched {
       return Some(item);
     }
-    if let Some(found) = item.group_members_mut().and_then(|m| find_decl_mut_mode(m, target, exact)) {
+    if let Some(found) = super::group_members_mut(item).and_then(|m| find_decl_mut_mode(m, target, exact)) {
       return Some(found);
     }
   }
@@ -1085,13 +1066,6 @@ fn set_nested_path(root: &mut ConfigValue, segments: &[&str], value: ConfigValue
     cur.as_object_mut()?;
   }
   None
-}
-
-pub(crate) fn unwrap_raw(mut v: &ConfigValue) -> &ConfigValue {
-  while let ConfigValue::RawValue(inner) = v {
-    v = inner;
-  }
-  v
 }
 
 fn is_reserved_or_existing_field(decl: &ConfigValue, first: &str) -> bool {
@@ -1171,9 +1145,6 @@ fn set_nested_preserve_case(root: &mut ConfigValue, segments: &[&str], value: Co
   let mut resolved_keys = Vec::with_capacity(segments.len());
   let mut cur = root;
   for (idx, seg) in segments.iter().enumerate() {
-    if let ConfigValue::RawValue(inner) = cur {
-      cur = inner;
-    }
     if idx + 1 == segments.len() {
       match cur {
         ConfigValue::Object(obj) => {
@@ -1261,7 +1232,7 @@ pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, Strin
 fn array_spec_id_counts(xs: &[ConfigValue]) -> HashMap<&str, usize> {
   let mut counts = HashMap::with_capacity(xs.len());
   for item in xs {
-    if let Some(id) = unwrap_raw(item).spec_id() {
+    if let Some(id) = item.spec_id() {
       *counts.entry(id).or_insert(0) += 1;
     }
   }
@@ -1269,7 +1240,7 @@ fn array_spec_id_counts(xs: &[ConfigValue]) -> HashMap<&str, usize> {
 }
 
 fn array_semantic_segment(item: &ConfigValue, idx: usize, len: usize, counts: &HashMap<&str, usize>) -> String {
-  if let Some(id) = unwrap_raw(item).spec_id()
+  if let Some(id) = item.spec_id()
     && counts.get(id) == Some(&1)
     && !id.parse::<usize>().is_ok_and(|n| n < len && n != idx && n.to_string() == id)
   {
@@ -1279,10 +1250,10 @@ fn array_semantic_segment(item: &ConfigValue, idx: usize, len: usize, counts: &H
 }
 
 fn find_array_element<'a>(xs: &'a [ConfigValue], seg: &str) -> Option<(usize, &'a ConfigValue)> {
-  if let Some(found) = xs.iter().enumerate().find(|(_, item)| unwrap_raw(item).spec_id() == Some(seg)) {
+  if let Some(found) = xs.iter().enumerate().find(|(_, item)| item.spec_id() == Some(seg)) {
     return Some(found);
   }
-  if let Some(found) = xs.iter().enumerate().find(|(_, item)| unwrap_raw(item).spec_name() == Some(seg)) {
+  if let Some(found) = xs.iter().enumerate().find(|(_, item)| item.spec_name() == Some(seg)) {
     return Some(found);
   }
   let idx = seg.parse::<usize>().ok()?;
@@ -1300,7 +1271,6 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
     prefix.push_str(seg);
   };
   for seg in key_path.split('.').filter(|s| !s.is_empty()) {
-    cur = unwrap_raw(cur);
     match cur {
       ConfigValue::Object(es) => {
         if let Some(val) = es.get(seg) {
@@ -1309,7 +1279,7 @@ pub fn lookup_config_key_with_paths<'a>(v: &'a ConfigValue, key_path: &str) -> O
           cur = val;
         } else if cur.spec_name().is_some()
           && let Some(cfg_val) = es.get("config")
-          && let ConfigValue::Object(cfg_es) = unwrap_raw(cfg_val)
+          && let ConfigValue::Object(cfg_es) = cfg_val
           && let Some(val) = cfg_es.get(seg)
         {
           push_sem(&mut semantic_prefix, "config");
@@ -1347,7 +1317,6 @@ pub struct DiffLeaf {
 
 pub fn collect_diff_leaves(v: &ConfigValue, semantic_prefix: &str, pos_path: &mut Vec<PathSegment>, out: &mut Vec<DiffLeaf>) {
   match v {
-    ConfigValue::RawValue(i) => collect_diff_leaves(i, semantic_prefix, pos_path, out),
     ConfigValue::Object(es) => {
       if es.is_empty() && !semantic_prefix.is_empty() {
         out.push(DiffLeaf { path: semantic_prefix.to_owned(), positional_path: pos_path.clone(), value: ConfigValue::object(Vec::<(String, ConfigValue)>::new()) });
@@ -1427,12 +1396,11 @@ mod sync_resolver {
     for (idx, item) in items.iter().enumerate() {
       let mut cur = prefix.to_vec();
       cur.push(PathSegment::Index(idx));
-      let unwrapped = unwrap_raw(item);
-      let matched = unwrapped.spec_id().is_some_and(|id| if exact { id == target_id } else { id.eq_ignore_ascii_case(target_id) });
+      let matched = item.spec_id().is_some_and(|id| if exact { id == target_id } else { id.eq_ignore_ascii_case(target_id) });
       if matched {
         return Some(cur);
       }
-      if let Some(members) = unwrapped.group_members() {
+      if let Some(members) = crate::include::group_members(item) {
         cur.push(PathSegment::Key("config".to_owned()));
         if let Some(found) = find_decl_pos_path_mode(members, target_id, &cur, exact) {
           return Some(found);
@@ -1484,9 +1452,6 @@ mod sync_resolver {
     let mut cur = root;
     let mut pos_path = base_pos.to_vec();
     for (idx, seg) in segments.iter().enumerate() {
-      if let ConfigValue::RawValue(inner) = cur {
-        cur = inner;
-      }
       if idx + 1 == segments.len() {
         match cur {
           ConfigValue::Object(obj) => {
@@ -1542,9 +1507,6 @@ mod sync_resolver {
 
   fn resolve_pos_path_mut<'a>(mut cur: &'a mut ConfigValue, pos_path: &[PathSegment]) -> Option<&'a mut ConfigValue> {
     for seg in pos_path {
-      if let ConfigValue::RawValue(inner) = cur {
-        cur = inner;
-      }
       cur = match (cur, seg) {
         (ConfigValue::Array(xs), PathSegment::Index(i)) => xs.get_mut(*i)?,
         (ConfigValue::Object(o), PathSegment::Key(k)) => o.get_mut(k)?,

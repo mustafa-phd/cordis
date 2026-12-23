@@ -30,6 +30,8 @@ mod hmr_integration;
 mod include_tests;
 #[cfg(feature = "runtime")]
 mod interpolate_tests;
+#[cfg(feature = "runtime")]
+mod json_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod ledger_cli_tests;
 #[cfg(feature = "runtime")]

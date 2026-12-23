@@ -1,9 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::{self, Write as _};
 
 use serde::{Deserialize, Serialize};
 
-use crate::Ser;
 use crate::value::{ConfigObject, ConfigValue};
 
 #[doc(hidden)]
@@ -208,9 +207,6 @@ impl SchemaType {
     self.validate_all(&resolved)?;
     Ok(resolved)
   }
-  pub fn to_json_schema(&self) -> serde_json::Value {
-    self.to_json_schema_at(0)
-  }
 
   fn apply_defaults(&self, val: &ConfigValue, d: usize) -> ConfigValue {
     use ConfigValue as V;
@@ -248,85 +244,6 @@ impl SchemaType {
     }
   }
 
-  fn to_json_schema_at(&self, d: usize) -> serde_json::Value {
-    use serde_json::{Map, Number, Value};
-    let mut m = Map::new();
-    if d >= MAX_SCHEMA_DEPTH {
-      return Value::Object(m);
-    }
-    match self {
-      Self::Any => {}
-      Self::Null => _ = m.insert("type".into(), Value::String("null".into())),
-      Self::Boolean => _ = m.insert("type".into(), Value::String("boolean".into())),
-      Self::Number { min, max, integer } => {
-        m.insert("type".into(), Value::String(if *integer { "integer" } else { "number" }.into()));
-        if let Some(n) = min.and_then(Number::from_f64) {
-          m.insert("minimum".into(), Value::Number(n));
-        }
-        if let Some(n) = max.and_then(Number::from_f64) {
-          m.insert("maximum".into(), Value::Number(n));
-        }
-      }
-      Self::String { min_len, max_len, one_of } => {
-        m.insert("type".into(), Value::String("string".into()));
-        if let Some(n) = min_len {
-          m.insert("minLength".into(), Value::from(*n));
-        }
-        if let Some(n) = max_len {
-          m.insert("maxLength".into(), Value::from(*n));
-        }
-        if let Some(vals) = one_of {
-          m.insert("enum".into(), Value::Array(vals.iter().cloned().map(Value::String).collect()));
-        }
-      }
-      Self::Array { items, max_items } => {
-        m.insert("type".into(), Value::String("array".into()));
-        m.insert("items".into(), items.to_json_schema_at(d + 1));
-        if let Some(n) = max_items {
-          m.insert("maxItems".into(), Value::from(*n));
-        }
-      }
-      Self::Object { fields, strict } => {
-        m.insert("type".into(), Value::String("object".into()));
-        let mut props = Map::with_capacity(fields.len());
-        let mut req = Vec::new();
-        for (k, f) in fields {
-          let mut prop = f.schema.to_json_schema_at(d + 1);
-          if let Value::Object(ref mut pm) = prop {
-            if let Some(desc) = &f.description {
-              pm.insert("description".into(), Value::String(desc.clone()));
-            }
-            if let Some(def) = &f.default
-              && let Ok(v) = serde_json::to_value(Ser::Val(def))
-            {
-              pm.insert("default".into(), v);
-            }
-          }
-          props.insert(k.clone(), prop);
-          if f.required {
-            req.push(Value::String(k.clone()));
-          }
-        }
-        m.insert("properties".into(), Value::Object(props));
-        if !req.is_empty() {
-          m.insert("required".into(), Value::Array(req));
-        }
-        m.insert("additionalProperties".into(), Value::Bool(!*strict));
-      }
-      Self::Union { variants } => _ = m.insert("anyOf".into(), Value::Array(variants.iter().map(|v| v.to_json_schema_at(d + 1)).collect())),
-      Self::Optional { inner } => {
-        let mut null_ty = Map::with_capacity(1);
-        null_ty.insert("type".into(), Value::String("null".into()));
-        m.insert("anyOf".into(), Value::Array(vec![inner.to_json_schema_at(d + 1), Value::Object(null_ty)]));
-      }
-      Self::Map { values } => {
-        m.insert("type".into(), Value::String("object".into()));
-        m.insert("additionalProperties".into(), values.to_json_schema_at(d + 1));
-      }
-    }
-    Value::Object(m)
-  }
-
   fn check(&self, val: &ConfigValue, c: &mut Ctx, d: usize) {
     use ConfigValue as V;
     if c.done() {
@@ -359,8 +276,7 @@ impl SchemaType {
         if let Some(a) = one_of
           && !a.iter().any(|x| x == s)
         {
-          let h = did_you_mean(s, a.iter().map(String::as_str));
-          c.fail(format!("value must be one of {a:?}{h}"));
+          c.fail(format!("value must be one of {a:?}"));
         }
       }
       (Self::Array { items, max_items }, V::Array(a)) => {
@@ -390,8 +306,7 @@ impl SchemaType {
         if *strict && matched != entries.len() {
           for (u, _) in entries {
             if !fields.contains_key(u) {
-              let h = did_you_mean(u, fields.keys().map(String::as_str));
-              reject_if!(c, true, "unknown field \"{u}\"{h}");
+              reject_if!(c, true, "unknown field \"{u}\"");
             }
           }
         }
@@ -419,52 +334,4 @@ impl SchemaType {
       (ex, got) => _ = c.fail(format!("expected {}, got {}", ex.name(), got.kind())),
     }
   }
-}
-
-fn bounded_levenshtein(a: &[char], b: &[char], max_distance: usize) -> Option<usize> {
-  if a.len().abs_diff(b.len()) > max_distance {
-    return None;
-  }
-  let mut prev: Vec<usize> = (0..=b.len()).collect();
-  let mut curr = vec![0usize; b.len() + 1];
-  for (i, ca) in a.iter().enumerate() {
-    curr[0] = i + 1;
-    let mut row_min = curr[0];
-    for (j, cb) in b.iter().enumerate() {
-      curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-      row_min = row_min.min(curr[j + 1]);
-    }
-    if row_min > max_distance {
-      return None;
-    }
-    std::mem::swap(&mut prev, &mut curr);
-  }
-  (prev[b.len()] <= max_distance).then_some(prev[b.len()])
-}
-
-fn did_you_mean<'a>(target: &str, cands: impl IntoIterator<Item = &'a str>) -> String {
-  const MAX_DISTANCE: usize = 2;
-  let target_len = target.chars().count();
-  let mut target_chars: Option<Vec<char>> = None;
-  let mut seen = HashSet::new();
-  let mut matches: Vec<(&'a str, usize)> = Vec::new();
-  for c in cands {
-    if c == target || !seen.insert(c) {
-      continue;
-    }
-    if c.chars().count().abs_diff(target_len) > MAX_DISTANCE {
-      continue;
-    }
-    let a = target_chars.get_or_insert_with(|| target.chars().collect());
-    let b: Vec<char> = c.chars().collect();
-    if let Some(dist) = bounded_levenshtein(a, &b, MAX_DISTANCE) {
-      matches.push((c, dist));
-    }
-  }
-  if matches.is_empty() {
-    return String::new();
-  }
-  matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(b.0)));
-  let items: Vec<_> = matches.iter().map(|(n, _)| format!("\"{n}\"")).collect();
-  format!(" (did you mean {}?)", items.join(" or "))
 }

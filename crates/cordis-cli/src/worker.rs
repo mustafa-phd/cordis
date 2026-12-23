@@ -270,10 +270,7 @@ pub mod builtin_registry {
   fn pn<T: Send + Sync + 'static>(ctx: &Context, k: &str, v: T) -> Result<(), CoreError> {
     ctx.provide_named(k, Arc::new(v)).map(|_| ())
   }
-  fn decode_cv<T: Default + serde::de::DeserializeOwned>(mut v: &ConfigValue) -> Result<T, String> {
-    while let ConfigValue::RawValue(i) = v {
-      v = i;
-    }
+  fn decode_cv<T: Default + serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, String> {
     if matches!(v, ConfigValue::Null) { Ok(T::default()) } else { crate::config::extract_config::<T>(v).map_err(|e| e.to_string()) }
   }
 

@@ -19,7 +19,16 @@ use futures_util::future::join_all;
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-pub use cordis_spec::GROUP_NAME;
+pub const GROUP_NAME: &str = "@cordisjs/group";
+
+pub fn group_members(value: &ConfigValue) -> Option<&[ConfigValue]> {
+  (value.spec_name() == Some(GROUP_NAME)).then(|| value.get("config")?.as_array()).flatten()
+}
+
+pub fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue>> {
+  (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
+}
+
 pub use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment};
 pub use parse::{
   DECL_RESERVED_FIELDS, DEFAULT_ENV_SEPARATOR, DiffLeaf, EnvLookup, InterpolateEnvResponse, InterpolationIssue, InvalidModeError, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH,
@@ -34,7 +43,7 @@ pub use wasm::decl_wasm_manifest_schema;
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub use wasm::{ActiveWasmPlugin, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
 
-use parse::{ProvenanceMap, interpolate_env_items_with_provenance, parse_top_level_array, record_decls_provenance, record_patches_provenance, snapshot_provenance, unwrap_raw};
+use parse::{ProvenanceMap, interpolate_env_items_with_provenance, parse_top_level_array, record_decls_provenance, record_patches_provenance, snapshot_provenance};
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 use wasm::{WasmSpawnerState, prevalidate_wasm_actions_async, spawn_wasm_inner_fiber, validate_wasm_actions_sync};
 
@@ -474,25 +483,22 @@ pub(crate) fn is_wasm_specifier(spec: &str) -> bool {
   ends_with_ci(strip_query_and_fragment(spec), ".wasm")
 }
 pub(crate) fn is_decl_disabled(d: &ConfigValue) -> bool {
-  matches!(d.get("disabled").map(unwrap_raw), Some(ConfigValue::Bool(true)))
+  matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
 }
 pub(crate) fn decl_name(d: &ConfigValue) -> String {
-  d.get("name").and_then(|v| unwrap_raw(v).as_str()).unwrap_or_default().to_owned()
+  d.get("name").and_then(ConfigValue::as_str).unwrap_or_default().to_owned()
 }
 pub(crate) fn extract_group_items_slice(d: &ConfigValue) -> &[ConfigValue] {
-  match d.get("config").map(unwrap_raw) {
-    Some(ConfigValue::Array(items)) => items.as_slice(),
-    _ => &[],
-  }
+  d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
 }
 
 fn parse_decl_inject(decl: &ConfigValue) -> Inject {
   let Some(raw) = decl.get("inject") else { return Inject::empty() };
   let mut inject = Inject::empty();
-  match unwrap_raw(raw) {
+  match raw {
     ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(n.clone()),
     ConfigValue::Array(items) => {
-      for n in items.iter().filter_map(|i| unwrap_raw(i).as_str()) {
+      for n in items.iter().filter_map(ConfigValue::as_str) {
         if !n.is_empty() {
           inject = inject.with_name(n.to_owned());
         }
@@ -503,10 +509,10 @@ fn parse_decl_inject(decl: &ConfigValue) -> Inject {
         if svc.is_empty() {
           continue;
         }
-        match unwrap_raw(raw_spec) {
+        match raw_spec {
           ConfigValue::Bool(false) | ConfigValue::Null => {}
           ConfigValue::Bool(true) => inject = inject.with_name(svc.clone()),
-          s @ ConfigValue::Object(_) if matches!(s.get("required").map(unwrap_raw), Some(ConfigValue::Bool(false))) => {}
+          s @ ConfigValue::Object(_) if matches!(s.get("required"), Some(ConfigValue::Bool(false))) => {}
           s @ ConfigValue::Object(_) if svc == Fs::NAME => {
             inject = match parse_fs_intercept(s) {
               Ok(ic) => inject.with_named_meta(svc.clone(), ic),
@@ -530,7 +536,7 @@ pub(crate) fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
 }
 
 fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mut HashMap<String, RealmId>, global_realms: &GlobalRealmMap) -> Result<Context, CoreError> {
-  let entries = match decl.get("isolate").map(unwrap_raw) {
+  let entries = match decl.get("isolate") {
     None | Some(ConfigValue::Null) => return Ok(base_ctx.clone()),
     Some(ConfigValue::Object(e)) => e,
     Some(o) => return Err(cerr(format!("isolate must be object, got {}", o.kind()))),
@@ -540,7 +546,7 @@ fn apply_decl_isolates(base_ctx: &Context, decl: &ConfigValue, local_realms: &mu
     if svc.is_empty() {
       continue;
     }
-    let id = match unwrap_raw(raw_t) {
+    let id = match raw_t {
       ConfigValue::Null | ConfigValue::Bool(false) => continue,
       ConfigValue::Bool(true) => *local_realms.entry(svc.clone()).or_default(),
       ConfigValue::String(l) if !l.trim().is_empty() => *lock(global_realms).entry((svc.clone(), l.clone())).or_default(),
@@ -563,11 +569,11 @@ fn parse_fs_perms(val: &ConfigValue) -> Result<FsPermissionSet, CoreError> {
     "none" => Ok(FsPermissionSet::NONE),
     o => Err(fserr(format!("unknown permission `{o}`"))),
   };
-  match unwrap_raw(val) {
+  match val {
     ConfigValue::Null => Ok(FsPermissionSet::ALL),
     ConfigValue::String(s) => one(s),
     ConfigValue::Array(items) => items.iter().try_fold(FsPermissionSet::NONE, |acc, it| {
-      let s = unwrap_raw(it).as_str().ok_or_else(|| fserr("`permissions` must be strings"))?;
+      let s = it.as_str().ok_or_else(|| fserr("`permissions` must be strings"))?;
       Ok(acc | one(s)?)
     }),
     o => Err(fserr(format!("invalid permissions {}", o.kind()))),
@@ -590,7 +596,6 @@ fn norm_fs_dir(raw: &str) -> Result<Url, CoreError> {
 }
 
 pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> {
-  let spec = unwrap_raw(spec);
   if matches!(spec, ConfigValue::Null) {
     return Ok(FsIntercept::unrestricted());
   }
@@ -605,7 +610,7 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
     let t = raw.trim();
     if t.is_empty() || cordis_fs::is_scheme_only(t) || t.contains("://") { Ok(t.to_owned()) } else { Ok(norm_fs_dir(t)?.as_str().to_owned()) }
   };
-  let get = |k, a: Option<&str>| spec.get(k).or_else(|| a.and_then(|al| spec.get(al))).map(unwrap_raw);
+  let get = |k, a: Option<&str>| spec.get(k).or_else(|| a.and_then(|al| spec.get(al)));
   let flag = |k, a| matches!(get(k, Some(a)), Some(ConfigValue::Bool(true)));
   let opt_s = |k, a| match get(k, a) {
     None | Some(ConfigValue::Null) => Ok(None),
@@ -638,9 +643,9 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
   if let Some(s) = opt_s("scheme", None)?.map(str::trim).filter(|s| !s.is_empty()) {
     icpt = icpt.with_scheme(s, perms);
   }
-  if let Some(ConfigValue::Array(items)) = spec.get("rules").map(unwrap_raw) {
-    for item in items.iter().map(unwrap_raw) {
-      let pfx = item.get("prefix").and_then(|v| unwrap_raw(v).as_str()).ok_or_else(|| fserr("rule needs `prefix`"))?;
+  if let Some(ConfigValue::Array(items)) = spec.get("rules") {
+    for item in items {
+      let pfx = item.get("prefix").and_then(ConfigValue::as_str).ok_or_else(|| fserr("rule needs `prefix`"))?;
       icpt = icpt.with_rule(norm_pfx(pfx)?, item.get("permissions").map_or(Ok(perms), parse_fs_perms)?);
     }
   }
@@ -648,14 +653,13 @@ pub fn parse_fs_intercept(spec: &ConfigValue) -> Result<FsIntercept, CoreError> 
 }
 
 fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
-  let entries = match decl.get("intercept").map(unwrap_raw) {
+  let entries = match decl.get("intercept") {
     None | Some(ConfigValue::Null) => return Ok(ctx.clone()),
     Some(ConfigValue::Object(e)) => e,
     Some(o) => return Err(cerr(format!("intercept must be object, got {}", o.kind()))),
   };
   let mut batch: Vec<(String, Arc<dyn Any + Send + Sync>)> = Vec::with_capacity(entries.len() * 2);
-  for (svc, raw_meta) in entries {
-    let meta = unwrap_raw(raw_meta);
+  for (svc, meta) in entries {
     if svc.is_empty() || matches!(meta, ConfigValue::Null) {
       continue;
     }
@@ -670,7 +674,6 @@ fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, C
 }
 
 fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: bool) -> Result<(), HostError> {
-  let decl = unwrap_raw(decl);
   let name = decl_name(decl);
   if is_native_dynamic_library(&name) {
     return Err(HostError::new("NATIVE_MODULE_REJECTED", format!("native dynamic library `{name}` is forbidden")));
