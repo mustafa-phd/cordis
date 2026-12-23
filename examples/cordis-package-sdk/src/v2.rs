@@ -24,6 +24,24 @@ mod native_stubs {
   #[cfg(not(feature = "runtime"))]
   const NO_RUNTIME_ERR: &str = "cordis-package-sdk runtime feature is disabled";
 
+  macro_rules! host_stubs {
+    ($(pub fn $name:ident($($arg:ident: $arg_ty:ty),* $(,)?) -> $ret:ty => $host_fn:ident;)*) => {
+      $(
+        pub fn $name($($arg: $arg_ty),*) -> $ret {
+          #[cfg(feature = "runtime")]
+          {
+            crate::host::$host_fn($($arg),*)
+          }
+          #[cfg(not(feature = "runtime"))]
+          {
+            $(let _ = $arg;)*
+            Err(String::from(super::NO_RUNTIME_ERR))
+          }
+        }
+      )*
+    };
+  }
+
   pub mod types {
     use super::{String, Vec};
 
@@ -108,40 +126,10 @@ mod native_stubs {
   pub mod events {
     use super::String;
 
-    pub fn emit(event_name: &str, payload: &[u8]) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::event_emit(event_name, payload)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (event_name, payload);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn subscribe(event_name: &str) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::event_subscribe(event_name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = event_name;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn unsubscribe(subscription_id: u64) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::event_unsubscribe(subscription_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = subscription_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn emit(event_name: &str, payload: &[u8]) -> Result<(), String> => event_emit;
+      pub fn subscribe(event_name: &str) -> Result<u64, String> => event_subscribe;
+      pub fn unsubscribe(subscription_id: u64) -> Result<(), String> => event_unsubscribe;
     }
   }
 
@@ -189,112 +177,16 @@ mod native_stubs {
       pub kind: WatchEventKind,
     }
 
-    pub fn read_file(virtual_path: &str) -> Result<Vec<u8>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_read_file(virtual_path)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = virtual_path;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn write_file(virtual_path: &str, data: &[u8]) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_write_file(virtual_path, data)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (virtual_path, data);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn stat(virtual_path: &str) -> Result<Stats, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_fs_stat(virtual_path)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = virtual_path;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn read_dir(virtual_path: &str) -> Result<Vec<DirEntry>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_fs_read_dir(virtual_path)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = virtual_path;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_mkdir(virtual_path, recursive)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (virtual_path, recursive);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn remove(virtual_path: &str, recursive: bool, force: bool) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_remove(virtual_path, recursive, force)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (virtual_path, recursive, force);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn rename(from_path: &str, to_path: &str) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_rename(from_path, to_path)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (from_path, to_path);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn watch(virtual_path: &str, event_name: &str) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_watch(virtual_path, event_name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (virtual_path, event_name);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn unwatch(watch_id: u64) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::fs_unwatch(watch_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = watch_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn read_file(virtual_path: &str) -> Result<Vec<u8>, String> => fs_read_file;
+      pub fn write_file(virtual_path: &str, data: &[u8]) -> Result<(), String> => fs_write_file;
+      pub fn stat(virtual_path: &str) -> Result<Stats, String> => v2_fs_stat;
+      pub fn read_dir(virtual_path: &str) -> Result<Vec<DirEntry>, String> => v2_fs_read_dir;
+      pub fn mkdir(virtual_path: &str, recursive: bool) -> Result<(), String> => fs_mkdir;
+      pub fn remove(virtual_path: &str, recursive: bool, force: bool) -> Result<(), String> => fs_remove;
+      pub fn rename(from_path: &str, to_path: &str) -> Result<(), String> => fs_rename;
+      pub fn watch(virtual_path: &str, event_name: &str) -> Result<u64, String> => fs_watch;
+      pub fn unwatch(watch_id: u64) -> Result<(), String> => fs_unwatch;
     }
   }
 
@@ -319,16 +211,8 @@ mod native_stubs {
       pub body: Vec<u8>,
     }
 
-    pub fn request(req: &HttpRequest) -> Result<HttpResponse, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_http_request(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn request(req: &HttpRequest) -> Result<HttpResponse, String> => v2_http_request;
     }
   }
 
@@ -392,111 +276,16 @@ mod native_stubs {
       pub payload: Vec<u8>,
     }
 
-    pub fn schedule(req: &ScheduleTimerRequest) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_schedule(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn cancel(timer_id: u64) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_cancel(timer_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = timer_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn schedule_cron(req: &ScheduleCronRequest) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_schedule_cron(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn schedule_named(req: &ScheduleNamedTimerRequest) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_schedule_named(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn pause_named(name: &str) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_pause_named(name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = name;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn resume_named(name: &str) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_resume_named(name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = name;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn cancel_named(name: &str) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_cancel_named(name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = name;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn get_named(name: &str) -> Result<Option<NamedTimerInfo>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_get_named(name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = name;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_named() -> Result<Vec<NamedTimerInfo>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_timer_list_named()
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn schedule(req: &ScheduleTimerRequest) -> Result<u64, String> => v2_timer_schedule;
+      pub fn cancel(timer_id: u64) -> Result<bool, String> => v2_timer_cancel;
+      pub fn schedule_cron(req: &ScheduleCronRequest) -> Result<u64, String> => v2_timer_schedule_cron;
+      pub fn schedule_named(req: &ScheduleNamedTimerRequest) -> Result<u64, String> => v2_timer_schedule_named;
+      pub fn pause_named(name: &str) -> Result<bool, String> => v2_timer_pause_named;
+      pub fn resume_named(name: &str) -> Result<bool, String> => v2_timer_resume_named;
+      pub fn cancel_named(name: &str) -> Result<bool, String> => v2_timer_cancel_named;
+      pub fn get_named(name: &str) -> Result<Option<NamedTimerInfo>, String> => v2_timer_get_named;
+      pub fn list_named() -> Result<Vec<NamedTimerInfo>, String> => v2_timer_list_named;
     }
   }
 
@@ -521,71 +310,26 @@ mod native_stubs {
       pub fields: Vec<KeyValue>,
     }
 
-    pub fn log(entry: &LogEntry) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_logger_log(entry)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = entry;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn log(entry: &LogEntry) -> Result<(), String> => v2_logger_log;
     }
   }
 
   pub mod env {
     use super::{String, Vec};
 
-    pub fn get(key: &str) -> Result<Option<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_env_get(key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = key;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_keys() -> Result<Vec<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_env_list_keys()
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn get(key: &str) -> Result<Option<String>, String> => v2_env_get;
+      pub fn list_keys() -> Result<Vec<String>, String> => v2_env_list_keys;
     }
   }
 
   pub mod server {
     use super::String;
 
-    pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_server_register_route(method, path, event_name)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (method, path, event_name);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn unregister_route(route_id: u64) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_server_unregister_route(route_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = route_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, String> => v2_server_register_route;
+      pub fn unregister_route(route_id: u64) -> Result<bool, String> => v2_server_unregister_route;
     }
   }
 
@@ -656,76 +400,13 @@ mod native_stubs {
       Event(String),
     }
 
-    pub fn render_fragment(req: &RenderFragmentRequest) -> Result<RenderFragmentResponse, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_render_fragment(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_register_head_hook(event_name, priority)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (event_name, priority);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn unregister_head_hook(hook_id: u64) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_unregister_head_hook(hook_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = hook_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn render_template(req: &RenderTemplateRequest) -> Result<RenderTemplateResponse, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_render_template(req)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = req;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn register_slot_provider(slot_name: &str, source: &SlotProviderSource, priority: i32) -> Result<u64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_register_slot_provider(slot_name, source, priority)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (slot_name, source, priority);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_ssr_unregister_slot_provider(slot_id)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = slot_id;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn render_fragment(req: &RenderFragmentRequest) -> Result<RenderFragmentResponse, String> => v2_ssr_render_fragment;
+      pub fn register_head_hook(event_name: &str, priority: i32) -> Result<u64, String> => v2_ssr_register_head_hook;
+      pub fn unregister_head_hook(hook_id: u64) -> Result<bool, String> => v2_ssr_unregister_head_hook;
+      pub fn render_template(req: &RenderTemplateRequest) -> Result<RenderTemplateResponse, String> => v2_ssr_render_template;
+      pub fn register_slot_provider(slot_name: &str, source: &SlotProviderSource, priority: i32) -> Result<u64, String> => v2_ssr_register_slot_provider;
+      pub fn unregister_slot_provider(slot_id: u64) -> Result<bool, String> => v2_ssr_unregister_slot_provider;
     }
   }
 
@@ -758,199 +439,30 @@ mod native_stubs {
       pub ttl_ms: Option<u64>,
     }
 
-    pub fn get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_get(store, key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn set(store: &str, key: &str, value: &[u8]) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_set(store, key, value)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key, value);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn set_with_ttl(store: &str, key: &str, value: &[u8], ttl_ms: u64) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_set_with_ttl(store, key, value, ttl_ms)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key, value, ttl_ms);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn delete(store: &str, key: &str) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_delete(store, key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn exists(store: &str, key: &str) -> Result<bool, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_exists(store, key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_keys(store: &str) -> Result<Vec<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_list_keys(store)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = store;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_keys_prefix(store: &str, prefix: &str) -> Result<Vec<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_list_keys_prefix(store, prefix)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, prefix);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_keys_page(store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>) -> Result<ListKeysPageResult, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_list_keys_page(store, prefix, cursor, limit)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, prefix, cursor, limit);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn get_many(store: &str, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_get_many(store, keys)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, keys);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn set_many(store: &str, entries: &[SetManyEntry]) -> Result<(), String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_set_many(store, entries)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, entries);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn delete_many(store: &str, keys: &[String]) -> Result<Vec<bool>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_delete_many(store, keys)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, keys);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn increment(store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_increment(store, key, delta, ttl_ms)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key, delta, ttl_ms);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn get_with_version(store: &str, key: &str) -> Result<Option<VersionedValue>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_get_with_version(store, key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn compare_and_swap(store: &str, key: &str, expected_version: Option<u64>, value: &[u8], ttl_ms: Option<u64>) -> Result<CasResult, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_kv_compare_and_swap(store, key, expected_version, value, ttl_ms)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = (store, key, expected_version, value, ttl_ms);
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn get(store: &str, key: &str) -> Result<Option<Vec<u8>>, String> => v2_kv_get;
+      pub fn set(store: &str, key: &str, value: &[u8]) -> Result<(), String> => v2_kv_set;
+      pub fn set_with_ttl(store: &str, key: &str, value: &[u8], ttl_ms: u64) -> Result<(), String> => v2_kv_set_with_ttl;
+      pub fn delete(store: &str, key: &str) -> Result<bool, String> => v2_kv_delete;
+      pub fn exists(store: &str, key: &str) -> Result<bool, String> => v2_kv_exists;
+      pub fn list_keys(store: &str) -> Result<Vec<String>, String> => v2_kv_list_keys;
+      pub fn list_keys_prefix(store: &str, prefix: &str) -> Result<Vec<String>, String> => v2_kv_list_keys_prefix;
+      pub fn list_keys_page(store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>) -> Result<ListKeysPageResult, String> => v2_kv_list_keys_page;
+      pub fn get_many(store: &str, keys: &[String]) -> Result<Vec<Option<Vec<u8>>>, String> => v2_kv_get_many;
+      pub fn set_many(store: &str, entries: &[SetManyEntry]) -> Result<(), String> => v2_kv_set_many;
+      pub fn delete_many(store: &str, keys: &[String]) -> Result<Vec<bool>, String> => v2_kv_delete_many;
+      pub fn increment(store: &str, key: &str, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> => v2_kv_increment;
+      pub fn get_with_version(store: &str, key: &str) -> Result<Option<VersionedValue>, String> => v2_kv_get_with_version;
+      pub fn compare_and_swap(store: &str, key: &str, expected_version: Option<u64>, value: &[u8], ttl_ms: Option<u64>) -> Result<CasResult, String> => v2_kv_compare_and_swap;
     }
   }
 
   pub mod variables {
     use super::{String, Vec};
 
-    pub fn get(key: &str) -> Result<Option<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_variables_get(key)
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        let _ = key;
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
-    }
-
-    pub fn list_keys() -> Result<Vec<String>, String> {
-      #[cfg(feature = "runtime")]
-      {
-        crate::host::v2_variables_list_keys()
-      }
-      #[cfg(not(feature = "runtime"))]
-      {
-        Err(String::from(super::NO_RUNTIME_ERR))
-      }
+    host_stubs! {
+      pub fn get(key: &str) -> Result<Option<String>, String> => v2_variables_get;
+      pub fn list_keys() -> Result<Vec<String>, String> => v2_variables_list_keys;
     }
   }
 
@@ -1135,50 +647,24 @@ pub fn unregister_route(route_id: u64) -> Result<bool, crate::GuestError> {
   crate::runtime::unregister_http_route_v2(route_id)
 }
 
-/// Registers a `GET` HTTP route in the `0.2.0` guest HTTP router.
 #[cfg(feature = "runtime")]
-pub fn get<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
-where
-  F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-{
-  route("GET", path, handler)
+macro_rules! http_route_verbs {
+  ($($fn_name:ident => $method:literal),* $(,)?) => {
+    $(
+      #[doc = concat!("Registers a `", $method, "` HTTP route in the `0.2.0` guest HTTP router.")]
+      #[cfg(feature = "runtime")]
+      pub fn $fn_name<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
+      where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
+      {
+        route($method, path, handler)
+      }
+    )*
+  };
 }
 
-/// Registers a `POST` HTTP route in the `0.2.0` guest HTTP router.
 #[cfg(feature = "runtime")]
-pub fn post<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
-where
-  F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-{
-  route("POST", path, handler)
-}
-
-/// Registers a `PUT` HTTP route in the `0.2.0` guest HTTP router.
-#[cfg(feature = "runtime")]
-pub fn put<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
-where
-  F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-{
-  route("PUT", path, handler)
-}
-
-/// Registers a `DELETE` HTTP route in the `0.2.0` guest HTTP router.
-#[cfg(feature = "runtime")]
-pub fn delete<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
-where
-  F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-{
-  route("DELETE", path, handler)
-}
-
-/// Registers a `PATCH` HTTP route in the `0.2.0` guest HTTP router.
-#[cfg(feature = "runtime")]
-pub fn patch<F>(path: &str, handler: F) -> Result<u64, crate::GuestError>
-where
-  F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-{
-  route("PATCH", path, handler)
-}
+http_route_verbs!(get => "GET", post => "POST", put => "PUT", delete => "DELETE", patch => "PATCH");
 
 #[cfg(feature = "runtime")]
 fn join_route_path(prefix: &str, path: &str) -> String {
@@ -1200,6 +686,21 @@ fn join_route_path(prefix: &str, path: &str) -> String {
 pub struct HttpRouter {
   prefix: String,
   route_ids: Vec<u64>,
+}
+
+#[cfg(feature = "runtime")]
+macro_rules! router_route_verbs {
+  ($($fn_name:ident => $method:literal),* $(,)?) => {
+    $(
+      #[doc = concat!("Registers a `", $method, "` route under this router.")]
+      pub fn $fn_name<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
+      where
+        F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
+      {
+        self.route($method, path, handler)
+      }
+    )*
+  };
 }
 
 #[cfg(feature = "runtime")]
@@ -1236,45 +737,7 @@ impl HttpRouter {
     Ok(id)
   }
 
-  /// Registers a `GET` route under this router.
-  pub fn get<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
-  where
-    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-  {
-    self.route("GET", path, handler)
-  }
-
-  /// Registers a `POST` route under this router.
-  pub fn post<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
-  where
-    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-  {
-    self.route("POST", path, handler)
-  }
-
-  /// Registers a `PUT` route under this router.
-  pub fn put<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
-  where
-    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-  {
-    self.route("PUT", path, handler)
-  }
-
-  /// Registers a `DELETE` route under this router.
-  pub fn delete<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
-  where
-    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-  {
-    self.route("DELETE", path, handler)
-  }
-
-  /// Registers a `PATCH` route under this router.
-  pub fn patch<F>(&mut self, path: &str, handler: F) -> Result<u64, crate::GuestError>
-  where
-    F: FnMut(types::HttpRequestEnvelope) -> Result<types::HttpResponseEnvelope, String> + Send + 'static,
-  {
-    self.route("PATCH", path, handler)
-  }
+  router_route_verbs!(get => "GET", post => "POST", put => "PUT", delete => "DELETE", patch => "PATCH");
 
   /// Unregisters a single route ID and removes it from this router's tracked list.
   pub fn unregister_route(&mut self, route_id: u64) -> Result<bool, crate::GuestError> {
