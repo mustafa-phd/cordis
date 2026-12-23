@@ -168,18 +168,15 @@ mod native {
     sanitized_proxy: String,
     pinned: Option<Vec<SocketAddr>>,
     block_private: bool,
-    last_err: Rc<RefCell<Option<String>>>,
   }
   impl Service<SharedCfg, Connect<ntex::url::Url>> for ProxyConnectConnector {
     type Res = Io<Base>;
     type Error = NtexError<ConnectError>;
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      *self.last_err.borrow_mut() = None;
       let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
       let authority = if self.block_private {
         let Some(addr) = self.pinned.as_deref().and_then(|addrs| addrs.first().copied()) else {
           let msg = format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied CONNECT");
-          *self.last_err.borrow_mut() = Some(msg.clone());
           return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, msg)));
         };
         format_authority(&addr.ip().to_string(), addr.port())
@@ -202,7 +199,6 @@ mod native {
       let (_, status, reason) = parse_status_line(status_line).map_err(io_e)?;
       if status != 200 {
         let msg = format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized_proxy);
-        *self.last_err.borrow_mut() = Some(msg.clone());
         return Err(io_e(io::Error::other(msg)));
       }
       Ok(io)
@@ -623,12 +619,6 @@ mod native {
     },
   }
 
-  #[derive(Clone)]
-  struct PooledClient {
-    client: Client,
-    last_proxy_err: Option<Rc<RefCell<Option<String>>>>,
-  }
-
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   struct HttpProxyPoolKey {
     proxy_host: String,
@@ -683,7 +673,7 @@ mod native {
   fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
       let direct = build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct");
-      let pool = Rc::new(RefCell::new(LruCache::<ClientPoolKey, PooledClient>::with_capacity(max_pool.max(1))));
+      let pool = Rc::new(RefCell::new(LruCache::<ClientPoolKey, Client>::with_capacity(max_pool.max(1))));
       let proxy_pool: HttpProxyPool = Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1))));
       let proxy_io_cfg = SharedCfg::new("cordis-http-proxy").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
       while let Some(cmd) = rx.recv().await {
@@ -731,7 +721,7 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   async fn execute_fetch(
-    direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, PooledClient>>>, proxy_pool: HttpProxyPool, proxy_io_cfg: SharedCfg, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg,
+    direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, proxy_pool: HttpProxyPool, proxy_io_cfg: SharedCfg, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg,
     tls_digest: Option<[u8; 32]>,
   ) -> Result<HttpResponse, HttpError> {
     let url_str = sanitize_parsed_url(&url);
@@ -748,8 +738,8 @@ mod native {
     {
       return execute_http_proxy_fetch(proxy_pool, proxy_io_cfg, &url, &url_str, &init, &validated, proxy, resolved_pinned.as_deref()).await;
     }
-    let pooled = select_client(&direct, &pool, &dns, &url, &init, resolved_pinned.as_deref(), &tls, tls_digest);
-    let mut req = pooled.client.request(method, url.as_str());
+    let client = select_client(&direct, &pool, &dns, &url, &init, resolved_pinned.as_deref(), &tls, tls_digest);
+    let mut req = client.request(method, url.as_str());
     for (k, v) in &validated {
       req = req.header(k.as_str(), v.as_str());
     }
@@ -767,15 +757,18 @@ mod native {
         }
       }
     };
-    let mut resp = run_with_timeout_and_abort(send_fut, req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, &url_str).await?.map_err(|e| {
-      if let Some(reason) = pooled.last_proxy_err.as_ref().and_then(|cell| cell.borrow_mut().take()) {
-        return if reason.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(reason) } else { net_err(&init.method, &url_str, reason) };
+    let mut resp = run_with_timeout_and_abort(send_fut, req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, &url_str).await?.map_err(|e| match &*e {
+      ClientError::Timeout => HttpError::timeout(&init.method, &url_str, req_timeout.unwrap_or(0)),
+      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_err)) | ntex::client::error::ConnectError::Resolver(io_err)) => {
+        if io_err.kind() == io::ErrorKind::TimedOut {
+          HttpError::timeout(&init.method, &url_str, init.connect_timeout.unwrap_or(0))
+        } else {
+          let msg = io_err.to_string();
+          if msg.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(msg) } else { net_err(&init.method, &url_str, msg) }
+        }
       }
-      match &*e {
-        ClientError::Timeout => HttpError::timeout(&init.method, &url_str, req_timeout.unwrap_or(0)),
-        other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, &url_str, init.connect_timeout.unwrap_or(0)),
-        other => net_err(&init.method, &url_str, other.to_string()),
-      }
+      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, &url_str, init.connect_timeout.unwrap_or(0)),
+      other => net_err(&init.method, &url_str, other.to_string()),
     })?;
     let (status, status_text, resp_headers) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned(), collect_ntex_headers(resp.headers()));
     if init.redirect == RedirectMode::Follow
@@ -1139,14 +1132,13 @@ mod native {
 
   #[allow(clippy::too_many_arguments)]
   fn select_client(
-    direct: &Client, pool: &Rc<RefCell<LruCache<ClientPoolKey, PooledClient>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg,
+    direct: &Client, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg,
     tls_digest: Option<[u8; 32]>,
-  ) -> PooledClient {
+  ) -> Client {
     if let Some(proxy) = &init.proxy {
       let pinned_vec = if init.block_private_ips { resolved_pinned.map(<[SocketAddr]>::to_vec) } else { None };
       let mk_proxy = |pinned: Option<Vec<SocketAddr>>, tag: &'static str| {
-        let last_err = Rc::new(RefCell::new(None));
-        let client = build_ntex_client(
+        build_ntex_client(
           ProxyConnectConnector {
             proxy_host: proxy.host.clone(),
             proxy_port: proxy.port,
@@ -1154,12 +1146,10 @@ mod native {
             sanitized_proxy: proxy.sanitized_url.clone(),
             pinned,
             block_private: init.block_private_ips,
-            last_err: Rc::clone(&last_err),
           },
           tls,
           tag,
-        );
-        PooledClient { client, last_proxy_err: Some(last_err) }
+        )
       };
       if init.keep_alive == Some(false) {
         return mk_proxy(pinned_vec, "cordis-http-proxy-once");
@@ -1191,13 +1181,12 @@ mod native {
       p.insert(key, entry.clone());
       return entry;
     }
-    let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| PooledClient {
-      client: build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag),
-      last_proxy_err: None,
+    let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| {
+      build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag)
     };
     if resolved_pinned.is_none() && !init.block_private_ips {
       let Some(digest) = tls_digest else {
-        return PooledClient { client: direct.clone(), last_proxy_err: None };
+        return direct.clone();
       };
       let key = ClientPoolKey::TlsOnly(digest);
       let mut p = pool.borrow_mut();
