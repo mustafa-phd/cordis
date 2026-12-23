@@ -3,5 +3,5 @@ mod error;
 mod multipart;
 mod retry;
 mod ssrf;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 mod tls;

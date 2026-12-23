@@ -255,39 +255,50 @@ async fn http_config_tls_validation_merge_postcard_and_register() {
     let decoded: HttpConfig = from_postcard_bytes(&encoded).unwrap();
     assert_eq!(decoded.tls, Some(tls_b));
 
-    // validate_http_config accepts valid TLS config
     let valid_cfg = HttpConfig {
         tls: Some(HttpTlsConfig::default()),
         ..Default::default()
     };
-    assert!(validate_http_config(&valid_cfg).is_ok());
 
-    // validate_http_config rejects invalid PEM
-    let bad_pem_cfg = HttpConfig {
-        tls: Some(HttpTlsConfig {
-            custom_ca_certs_pem: vec!["not-a-pem".into()],
+    #[cfg(feature = "tls")]
+    {
+        // validate_http_config accepts valid TLS config
+        assert!(validate_http_config(&valid_cfg).is_ok());
+
+        // validate_http_config rejects invalid PEM
+        let bad_pem_cfg = HttpConfig {
+            tls: Some(HttpTlsConfig {
+                custom_ca_certs_pem: vec!["not-a-pem".into()],
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    };
-    assert!(validate_http_config(&bad_pem_cfg).is_err());
+        };
+        assert!(validate_http_config(&bad_pem_cfg).is_err());
 
-    // validate_http_config rejects empty DER
-    let bad_der_cfg = HttpConfig {
-        tls: Some(HttpTlsConfig {
-            custom_ca_certs_der: vec![vec![]],
+        // validate_http_config rejects empty DER
+        let bad_der_cfg = HttpConfig {
+            tls: Some(HttpTlsConfig {
+                custom_ca_certs_der: vec![vec![]],
+                ..Default::default()
+            }),
             ..Default::default()
-        }),
-        ..Default::default()
-    };
-    assert!(validate_http_config(&bad_der_cfg).is_err());
+        };
+        assert!(validate_http_config(&bad_der_cfg).is_err());
 
-    // Http::register succeeds with valid HttpTlsConfig
-    let ctx = Context::new();
-    let http = Http::register(&ctx, valid_cfg);
-    assert!(http.is_ok());
+        // Http::register succeeds with valid HttpTlsConfig
+        let ctx = Context::new();
+        let http = Http::register(&ctx, valid_cfg);
+        assert!(http.is_ok());
 
-    // Http::register fails with invalid custom CA PEM
-    let ctx2 = Context::new();
-    assert!(Http::register(&ctx2, bad_pem_cfg).is_err());
+        // Http::register fails with invalid custom CA PEM
+        let ctx2 = Context::new();
+        assert!(Http::register(&ctx2, bad_pem_cfg).is_err());
+    }
+
+    #[cfg(not(feature = "tls"))]
+    {
+        assert!(validate_http_config(&valid_cfg).is_err());
+        let ctx = Context::new();
+        assert!(Http::register(&ctx, valid_cfg).is_err());
+    }
 }

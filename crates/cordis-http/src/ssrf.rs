@@ -125,7 +125,11 @@ macro_rules! tls_fns {
 impl HttpTlsConfig {
     ssrf_fns! {
         pub fn new() -> Self { Self::default() }
-        pub fn digest(&self) -> [u8; 32] { *blake3::hash(&cordis_core::codec::encode_postcard(self).unwrap_or_default()).as_bytes() }
+        pub fn digest(&self) -> [u8; 32] {
+            *cordis_core::integrity::blake3_hash_postcard(self)
+                .unwrap_or_else(|_| cordis_core::integrity::blake3_hash(&[]))
+                .as_bytes()
+        }
     }
     tls_fns!(
         set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];
@@ -145,16 +149,20 @@ mod native {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
+    #[cfg(feature = "tls")]
     use rustls::client::{ClientConfig as RustlsClientConfig, ClientSessionMemoryCache};
+    #[cfg(feature = "tls")]
     use rustls::crypto::CryptoProvider;
+    #[cfg(feature = "tls")]
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
+    #[cfg(feature = "tls")]
     use rustls::{ClientConfig, RootCertStore};
 
-    use super::{
-        ClientIdentity, HttpTlsConfig, SsrfError, is_blocked_hostname, is_blocked_ip,
-        normalize_hostname,
-    };
+    #[cfg(feature = "tls")]
+    use super::{ClientIdentity, HttpTlsConfig};
+    use super::{SsrfError, is_blocked_hostname, is_blocked_ip, normalize_hostname};
     use crate::LruCache;
+    #[cfg(feature = "tls")]
     use crate::types::HttpError;
 
     pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
@@ -220,6 +228,7 @@ mod native {
         }
     }
 
+    #[cfg(feature = "tls")]
     ssrf_fns! {
         pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
             let mut p = rustls::crypto::aws_lc_rs::default_provider();
@@ -263,5 +272,7 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
     DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolverFn,
-    SsrfDnsCache, build_rustls_client_config, pq_crypto_provider,
+    SsrfDnsCache,
 };
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+pub use native::{build_rustls_client_config, pq_crypto_provider};

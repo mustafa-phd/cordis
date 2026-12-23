@@ -443,15 +443,18 @@ fns! {
     }
 }
 
+#[cfg(feature = "compression")]
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
+#[cfg(not(feature = "compression"))]
+pub(crate) const AUTO_ACCEPT_ENCODING: &str = "identity";
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[derive(Clone, Copy)]
 struct DecBudget {
     remaining: Option<usize>,
     reason: &'static str,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 impl DecBudget {
     fn compute(
         max_body: Option<usize>,
@@ -489,7 +492,7 @@ impl DecBudget {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 #[derive(Default)]
 struct LimitedVecWriter {
     buf: Vec<u8>,
@@ -497,7 +500,7 @@ struct LimitedVecWriter {
     reason: &'static str,
     exceeded_reason: Option<&'static str>,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 impl LimitedVecWriter {
     fn with_budget(budget: DecBudget) -> Self {
         let mut w = Self::default();
@@ -527,7 +530,7 @@ impl LimitedVecWriter {
         }
     }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 impl std::io::Write for LimitedVecWriter {
     fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
         if let Some(rem) = self.remaining {
@@ -546,7 +549,7 @@ impl std::io::Write for LimitedVecWriter {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 enum LayerDec {
     Gz(flate2::write::GzDecoder<LimitedVecWriter>),
     DeflateInit,
@@ -554,7 +557,7 @@ enum LayerDec {
     DeflateRaw(flate2::write::DeflateDecoder<LimitedVecWriter>),
     Br(Box<brotli::DecompressorWriter<LimitedVecWriter>>),
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 impl LayerDec {
     fns! {
         fn new(enc: &str) -> Self { match enc { "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimitedVecWriter::default())), "deflate" => Self::DeflateInit, "br" => Self::Br(Box::new(brotli::DecompressorWriter::new(LimitedVecWriter::default(), 4096))), _ => unreachable!() } }
@@ -629,7 +632,7 @@ impl LayerDec {
     }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 fns! {
     pub(crate) fn maybe_decompress_response(mut resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
         if matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")) || resp.headers.get("content-length").is_some_and(|v| v.trim() == "0") { return Ok(resp); }
@@ -687,6 +690,45 @@ fns! {
         if let Some(g) = guard { resp.body.set_abort_guard(g); }
         Ok(resp)
     }
+}
+#[cfg(all(not(target_arch = "wasm32"), not(feature = "compression")))]
+pub(crate) fn maybe_decompress_response(
+    resp: HttpResponse,
+    _max_body: Option<usize>,
+    _max_ratio: Option<usize>,
+) -> Result<HttpResponse, HttpError> {
+    if matches!(resp.status, 100..=199 | 204 | 304)
+        || resp
+            .meta
+            .as_ref()
+            .is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD"))
+        || resp
+            .headers
+            .get("content-length")
+            .is_some_and(|v| v.trim() == "0")
+    {
+        return Ok(resp);
+    }
+    let Some(ce) = resp.headers.get("content-encoding") else {
+        return Ok(resp);
+    };
+    let encs: Vec<String> = ce
+        .split(',')
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty() && s != "identity")
+        .collect();
+    if encs.is_empty()
+        || !encs
+            .iter()
+            .all(|e| matches!(e.as_str(), "gzip" | "x-gzip" | "deflate" | "br"))
+    {
+        return Ok(resp);
+    }
+    let ce_owned = ce.to_owned();
+    resp.cancel();
+    Err(HttpError::decode_error(format!(
+        "compressed response ('{ce_owned}') requires the `compression` feature"
+    )))
 }
 #[cfg(target_arch = "wasm32")]
 pub(crate) fn maybe_decompress_response(

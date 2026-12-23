@@ -338,8 +338,10 @@ pub_fns! {
                 };
                 if empty { return err("tls.clientIdentity", "client identity buffers must not be empty"); }
             }
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
             crate::ssrf::build_rustls_client_config(tls, vec![b"http/1.1".to_vec()]).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
+            #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+            return err("tls", "TLS configuration requires the `tls` feature");
         }
         Ok(())
     }

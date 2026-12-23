@@ -1,4 +1,4 @@
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 
 use std::io::{Cursor, Read, Write};
 use std::sync::Arc;

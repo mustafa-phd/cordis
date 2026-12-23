@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 
 use std::net::TcpListener as StdTcpListener;
 use std::sync::Arc;

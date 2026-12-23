@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
+#![cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 
 use std::collections::HashMap;
 use std::io::{Cursor, Read, Write};

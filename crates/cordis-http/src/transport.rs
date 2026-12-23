@@ -36,8 +36,12 @@ mod native {
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
     use std::pin::Pin;
     use std::rc::Rc;
-    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-    use std::sync::{Arc, Mutex};
+    #[cfg(feature = "tls")]
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    #[cfg(feature = "tls")]
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::thread::JoinHandle;
     use std::time::Duration;
 
@@ -48,9 +52,11 @@ mod native {
     use ntex::io::{Base, Io, IoConfig};
     use ntex::service::{Ctx, Service};
     use ntex::time::{Millis, timeout};
+    #[cfg(feature = "tls")]
     use ntex::tls::rustls::TlsConnector;
     use ntex::util::Bytes as NtexBytes;
     use ntex::{Error as NtexError, SharedCfg};
+    #[cfg(feature = "tls")]
     use rustls::ClientConfig as RustlsClientConfig;
     use tokio::sync::{mpsc, oneshot};
     use url::Url;
@@ -62,9 +68,9 @@ mod native {
         HttpHeaders, RedirectMode, is_valid_http_field_value, is_valid_http_token,
         sanitize_parsed_url,
     };
-    use crate::ssrf::{
-        HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, build_rustls_client_config, is_blocked_ip,
-    };
+    #[cfg(feature = "tls")]
+    use crate::ssrf::build_rustls_client_config;
+    use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
     use crate::types::{FetchInit, HttpError};
 
     const DEFAULT_CLIENT_POOL_LIMIT: usize = 64;
@@ -76,9 +82,15 @@ mod native {
             let h = host.to_owned();
             ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
         }
+        #[cfg(feature = "tls")]
         fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(conn: C, tls: &Arc<RustlsClientConfig>, tag: &'static str) -> Client {
             let cfg = SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO)).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
             Client::builder().connector(conn.clone()).tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn)).build(cfg)
+        }
+        #[cfg(not(feature = "tls"))]
+        fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(conn: C, tag: &'static str) -> Client {
+            let cfg = SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO)).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
+            Client::builder().connector(conn).build(cfg)
         }
         fn validate_request_headers(headers: &HttpHeaders) -> Result<Vec<(String, String)>, HttpError> {
             headers.iter().map(|(k, v)| (is_valid_http_token(k) && is_valid_http_field_value(v) && (!k.eq_ignore_ascii_case("host") || (!v.is_empty() && !v.bytes().any(|b| b <= 0x20 || b"/?#@".contains(&b))))).then(|| (k.to_owned(), v.to_owned())).ok_or_else(|| HttpError::config_error(format!("invalid HTTP header '{k}'")))).collect()
@@ -113,10 +125,12 @@ mod native {
         }
     }
 
+    #[cfg(feature = "tls")]
     fn build_http_tls(tls: &HttpTlsConfig) -> Result<Arc<RustlsClientConfig>, HttpError> {
         build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])
     }
 
+    #[cfg(feature = "tls")]
     enum WorkerCmd {
         Fetch(
             Url,
@@ -127,16 +141,30 @@ mod native {
         ),
         Shutdown,
     }
+    #[cfg(not(feature = "tls"))]
+    enum WorkerCmd {
+        Fetch(
+            Url,
+            Box<FetchInit>,
+            oneshot::Sender<Result<HttpResponse, HttpError>>,
+        ),
+        Shutdown,
+    }
 
     pub struct NtexHttpTransport {
         workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
         handles: Mutex<Vec<JoinHandle<()>>>,
         next_worker: AtomicUsize,
         closed: AtomicBool,
+        #[cfg(feature = "tls")]
         default_tls: Arc<RustlsClientConfig>,
+        #[cfg(feature = "tls")]
         default_tls_digest: [u8; 32],
+        #[cfg(feature = "tls")]
         tls_cache: Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>,
+        #[cfg(feature = "tls")]
         tls_builds: AtomicU64,
+        #[cfg(feature = "tls")]
         tls_hits: AtomicU64,
     }
     impl Default for NtexHttpTransport {
@@ -155,24 +183,43 @@ mod native {
             ctors: [
                 new() -> Self : Self::with_workers_and_pool_limit(2, DEFAULT_CLIENT_POOL_LIMIT),
                 with_tls_config(tls: HttpTlsConfig) -> Result<Self, HttpError> : Self::with_workers_pool_limit_and_tls(2, DEFAULT_CLIENT_POOL_LIMIT, tls),
-                with_workers(w: usize) -> Self : Self::with_workers_and_pool_limit(w, DEFAULT_CLIENT_POOL_LIMIT),
+                with_workers(w: usize) -> Self : Self::with_workers_and_pool_limit(w, DEFAULT_CLIENT_POOL_LIMIT)
+            ];
+            get: [
+                worker_count(&self) -> usize : self.workers.len(),
+                thread_count(&self) -> usize : self.workers.len(),
+                is_closed(&self) -> bool : self.closed.load(Ordering::Acquire),
+                next_worker_slot(&self) -> usize : self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
+            ]
+        );
+        #[cfg(feature = "tls")]
+        transport_api!(
+            ctors: [
                 with_workers_and_pool_limit(w: usize, max: usize) -> Self : Self::with_workers_pool_limit_and_tls(w, max, HttpTlsConfig::default()).expect("default TLS")
             ];
             get: [
                 tls_client_config(&self) -> &Arc<RustlsClientConfig> : &self.default_tls,
-                worker_count(&self) -> usize : self.workers.len(),
-                thread_count(&self) -> usize : self.workers.len(),
-                is_closed(&self) -> bool : self.closed.load(Ordering::Acquire),
-                next_worker_slot(&self) -> usize : self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len(),
                 tls_cache_len(&self) -> usize : self.tls_cache.lock().map_or(0, |g| g.len()),
                 tls_cache_builds(&self) -> u64 : self.tls_builds.load(Ordering::Relaxed),
                 tls_cache_hits(&self) -> u64 : self.tls_hits.load(Ordering::Relaxed)
+            ]
+        );
+        #[cfg(not(feature = "tls"))]
+        transport_api!(
+            ctors: [
+                with_workers_and_pool_limit(w: usize, max: usize) -> Self : Self::spawn_plain_workers(w, max, SsrfDnsCache::new()).expect("spawn worker")
+            ];
+            get: [
+                tls_cache_len(&self) -> usize : 0,
+                tls_cache_builds(&self) -> u64 : 0,
+                tls_cache_hits(&self) -> u64 : 0
             ]
         );
         fns! {
             pub fn with_workers_pool_limit_and_tls(w: usize, max: usize, tls: HttpTlsConfig) -> Result<Self, HttpError> {
                 Self::with_workers_pool_limit_tls_and_dns(w, max, tls, SsrfDnsCache::new())
             }
+            #[cfg(feature = "tls")]
             pub fn with_workers_pool_limit_tls_and_dns(w: usize, max: usize, tls: HttpTlsConfig, dns_cache: SsrfDnsCache) -> Result<Self, HttpError> {
                 let (default_tls_digest, default_tls, count) = (tls.digest(), build_http_tls(&tls)?, w.max(1));
                 let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
@@ -184,7 +231,24 @@ mod native {
                 }
                 Ok(Self { workers, handles: Mutex::new(handles), next_worker: AtomicUsize::new(0), closed: AtomicBool::new(false), default_tls, default_tls_digest, tls_cache: Mutex::new(LruCache::with_capacity(32)), tls_builds: AtomicU64::new(0), tls_hits: AtomicU64::new(0) })
             }
+            #[cfg(not(feature = "tls"))]
+            pub fn with_workers_pool_limit_tls_and_dns(_w: usize, _max: usize, _tls: HttpTlsConfig, _dns_cache: SsrfDnsCache) -> Result<Self, HttpError> {
+                Err(HttpError::config_error("TLS support is disabled; enable the `tls` feature"))
+            }
+            #[cfg(not(feature = "tls"))]
+            fn spawn_plain_workers(w: usize, max: usize, dns_cache: SsrfDnsCache) -> Result<Self, HttpError> {
+                let count = w.max(1);
+                let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
+                for i in 0..count {
+                    let (tx, rx) = mpsc::unbounded_channel();
+                    let wdns = dns_cache.clone();
+                    handles.push(std::thread::Builder::new().name(format!("cordis-http-{i}")).spawn(move || run_worker(rx, max, wdns)).map_err(|e| HttpError::config_error(format!("spawn worker: {e}")))?);
+                    workers.push(tx);
+                }
+                Ok(Self { workers, handles: Mutex::new(handles), next_worker: AtomicUsize::new(0), closed: AtomicBool::new(false) })
+            }
             fn initiate_shutdown(&self) -> Vec<JoinHandle<()>> { if !self.closed.swap(true, Ordering::AcqRel) { for tx in &self.workers { let _ = tx.send(WorkerCmd::Shutdown); } } self.handles.lock().map_or_default(|mut g| std::mem::take(&mut *g)) }
+            #[cfg(feature = "tls")]
             fn resolve_tls(&self, cfg: Option<&HttpTlsConfig>) -> Result<(Arc<RustlsClientConfig>, Option<[u8; 32]>), HttpError> {
                 let Some(cfg) = cfg else { return Ok((Arc::clone(&self.default_tls), None)) };
                 let dig = cfg.digest();
@@ -203,9 +267,25 @@ mod native {
         impl HttpTransport for NtexHttpTransport {
             fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
                 if self.is_closed() { return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "transport closed")) }); }
-                let (tls, dig) = match self.resolve_tls(init.tls.as_deref()) { Ok(v) => v, Err(e) => return Box::pin(async move { Err(e) }) };
-                let (tx, rx) = oneshot::channel();
-                let ok = self.workers[self.next_worker_slot()].send(WorkerCmd::Fetch(url.clone(), Box::new(init), tls, dig, tx)).is_ok();
+                #[cfg(feature = "tls")]
+                let (rx, ok) = {
+                    let (tls, dig) = match self.resolve_tls(init.tls.as_deref()) { Ok(v) => v, Err(e) => return Box::pin(async move { Err(e) }) };
+                    let (tx, rx) = oneshot::channel();
+                    let ok = self.workers[self.next_worker_slot()].send(WorkerCmd::Fetch(url.clone(), Box::new(init), tls, dig, tx)).is_ok();
+                    (rx, ok)
+                };
+                #[cfg(not(feature = "tls"))]
+                let (rx, ok) = {
+                    if url.scheme().eq_ignore_ascii_case("https") {
+                        return Box::pin(async move { Err(HttpError::config_error("HTTPS requests require the `tls` feature")) });
+                    }
+                    if init.tls.is_some() {
+                        return Box::pin(async move { Err(HttpError::config_error("custom TLS configuration requires the `tls` feature")) });
+                    }
+                    let (tx, rx) = oneshot::channel();
+                    let ok = self.workers[self.next_worker_slot()].send(WorkerCmd::Fetch(url.clone(), Box::new(init), tx)).is_ok();
+                    (rx, ok)
+                };
                 Box::pin(async move { if !ok { return Err(net_err("GET", url.as_str(), "worker unavailable")); } rx.await.unwrap_or_else(|_| Err(net_err("GET", url.as_str(), "worker dropped reply"))) })
             }
             fn close(&self) { for h in self.initiate_shutdown() { let _ = h.join(); } }
@@ -220,10 +300,12 @@ mod native {
         addrs: Vec<SocketAddr>,
         block_private: bool,
         allow_loopback: bool,
+        #[cfg(feature = "tls")]
         tls_digest: Option<[u8; 32]>,
     }
 
     fns! {
+        #[cfg(feature = "tls")]
         fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: Arc<RustlsClientConfig>, dns: SsrfDnsCache) {
             ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
                 let direct = build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct");
@@ -236,6 +318,22 @@ mod native {
                             ntex::rt::spawn(async move { let _ = reply.send(execute_fetch(d, tp, pp, dns, url, *init, tls, dig).await); });
                         }
                         WorkerCmd::Shutdown => { tls_pool.borrow_mut().drain_all(); pinned_pool.borrow_mut().drain_all(); break; }
+                    }
+                }
+            });
+        }
+        #[cfg(not(feature = "tls"))]
+        fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, dns: SsrfDnsCache) {
+            ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
+                let direct = build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, "cordis-http-direct");
+                let pinned_pool = Rc::new(RefCell::new(LruCache::<PinnedDirectKey, Client>::with_capacity(max_pool.max(1))));
+                while let Some(cmd) = rx.recv().await {
+                    match cmd {
+                        WorkerCmd::Fetch(url, init, reply) => {
+                            let (d, pp, dns) = (direct.clone(), Rc::clone(&pinned_pool), dns.clone());
+                            ntex::rt::spawn(async move { let _ = reply.send(execute_fetch(d, pp, dns, url, *init).await); });
+                        }
+                        WorkerCmd::Shutdown => { pinned_pool.borrow_mut().drain_all(); break; }
                     }
                 }
             });
@@ -253,13 +351,25 @@ mod native {
             dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), allow_loopback).await.map(Some).map_err(|e| ssrf_err(&e.sanitized_reason()))
         }
         #[allow(clippy::too_many_arguments)]
-        async fn execute_fetch(direct: Client, tls_pool: Rc<RefCell<LruCache<[u8; 32], Client>>>, pinned_pool: Rc<RefCell<LruCache<PinnedDirectKey, Client>>>, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: Arc<RustlsClientConfig>, dig: Option<[u8; 32]>) -> Result<HttpResponse, HttpError> {
+        async fn execute_fetch(
+            direct: Client,
+            #[cfg(feature = "tls")] tls_pool: Rc<RefCell<LruCache<[u8; 32], Client>>>,
+            pinned_pool: Rc<RefCell<LruCache<PinnedDirectKey, Client>>>,
+            dns: SsrfDnsCache,
+            url: Url,
+            init: FetchInit,
+            #[cfg(feature = "tls")] tls: Arc<RustlsClientConfig>,
+            #[cfg(feature = "tls")] dig: Option<[u8; 32]>,
+        ) -> Result<HttpResponse, HttpError> {
             let url_str = sanitize_parsed_url(&url);
             if let Some(sig) = &init.signal && sig.is_aborted() { return Err(HttpError::aborted(sig.reason().unwrap_or_else(|| "request aborted".into()))); }
             let resolved_pinned = validate_ssrf_target(&dns, &url, init.pinned_addrs.as_deref(), init.block_private_ips, init.allow_loopback).await?;
             let validated = validate_request_headers(&init.headers)?;
             let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
+            #[cfg(feature = "tls")]
             let client = select_client(&direct, &tls_pool, &pinned_pool, &dns, &url, &init, resolved_pinned.as_deref(), &tls, dig);
+            #[cfg(not(feature = "tls"))]
+            let client = select_client(&direct, &pinned_pool, &dns, &url, &init, resolved_pinned.as_deref());
             let mut req = client.request(method, url.as_str());
             for (k, v) in &validated { req = req.header(k.as_str(), v.as_str()); }
             if init.keep_alive == Some(false) && !validated.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) { req = req.header("connection", "close"); }
@@ -296,6 +406,7 @@ mod native {
             Ok(out)
         }
         #[allow(clippy::too_many_arguments)]
+        #[cfg(feature = "tls")]
         fn select_client(direct: &Client, tls_pool: &Rc<RefCell<LruCache<[u8; 32], Client>>>, pinned_pool: &Rc<RefCell<LruCache<PinnedDirectKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, resolved_pinned: Option<&[SocketAddr]>, tls: &Arc<RustlsClientConfig>, dig: Option<[u8; 32]>) -> Client {
             let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag);
             if resolved_pinned.is_none() && !init.block_private_ips {
@@ -312,6 +423,24 @@ mod native {
             norm_addrs.sort_unstable();
             norm_addrs.dedup();
             let key = PinnedDirectKey { host: url.host_str().unwrap_or("").to_ascii_lowercase(), port: url.port_or_known_default().unwrap_or(80), addrs: norm_addrs, block_private: init.block_private_ips, allow_loopback: init.allow_loopback, tls_digest: dig };
+            let mut pp = pinned_pool.borrow_mut();
+            if let Some(c) = pp.get(&key) { return c.clone(); }
+            let client = mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned");
+            pp.insert(key, client.clone());
+            client
+        }
+        #[cfg(not(feature = "tls"))]
+        fn select_client(direct: &Client, pinned_pool: &Rc<RefCell<LruCache<PinnedDirectKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, resolved_pinned: Option<&[SocketAddr]>) -> Client {
+            let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tag);
+            if resolved_pinned.is_none() && !init.block_private_ips {
+                return direct.clone();
+            }
+            let pinned_vec = resolved_pinned.map(<[SocketAddr]>::to_vec);
+            if init.keep_alive == Some(false) { return mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-once"); }
+            let mut norm_addrs = pinned_vec.clone().unwrap_or_default();
+            norm_addrs.sort_unstable();
+            norm_addrs.dedup();
+            let key = PinnedDirectKey { host: url.host_str().unwrap_or("").to_ascii_lowercase(), port: url.port_or_known_default().unwrap_or(80), addrs: norm_addrs, block_private: init.block_private_ips, allow_loopback: init.allow_loopback };
             let mut pp = pinned_pool.borrow_mut();
             if let Some(c) = pp.get(&key) { return c.clone(); }
             let client = mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned");
