@@ -329,7 +329,7 @@ impl From<RedactConfigRaw> for RedactConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(from = "RedactConfigRaw")]
 pub struct RedactConfig {
-  pub paths: Vec<String>,
+  paths: Vec<String>,
   pub censor: String,
   pub remove: bool,
   #[serde(skip)]
@@ -381,10 +381,25 @@ impl RedactConfig {
   pub fn new(paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
     paths.into_iter().fold(Self::default(), Self::with_path)
   }
-  pub fn with_path(mut self, path: impl Into<String>) -> Self {
+  pub fn paths(&self) -> &[String] {
+    &self.paths
+  }
+  pub fn push_path(&mut self, path: impl Into<String>) {
     let p = path.into();
     self.index_path(&p);
     self.paths.push(p);
+  }
+  pub fn set_paths(&mut self, paths: impl IntoIterator<Item = impl Into<String>>) {
+    self.paths.clear();
+    self.exact.clear();
+    self.prefixes.clear();
+    self.wildcards.clear();
+    for path in paths {
+      self.push_path(path);
+    }
+  }
+  pub fn with_path(mut self, path: impl Into<String>) -> Self {
+    self.push_path(path);
     self
   }
   pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
@@ -505,6 +520,9 @@ pub trait Exporter: Send + Sync {
   fn export(&self, message: &Message) -> Result<(), String>;
   fn export_shared(&self, message: &Arc<Message>) -> Result<(), String> {
     self.export(message)
+  }
+  fn export_with_config(&self, message: &Arc<Message>, _config: &ExporterConfig) -> Result<(), String> {
+    self.export_shared(message)
   }
   fn flush(&self) {}
 }
@@ -658,6 +676,108 @@ pub trait LogScopeFutureExt: Future + Sized {
   }
 }
 impl<F: Future> LogScopeFutureExt for F {}
+
+struct SpanTimer(#[cfg(not(target_arch = "wasm32"))] std::time::Instant, #[cfg(target_arch = "wasm32")] u64);
+impl SpanTimer {
+  fn now() -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self(std::time::Instant::now())
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self(cordis_core::now_epoch_ms())
+    }
+  }
+  fn elapsed_ms(&self) -> u64 {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      cordis_core::now_epoch_ms().saturating_sub(self.0)
+    }
+  }
+}
+
+fn span_scope<K: Into<String>, V: Into<LogValue>>(name: &str, fields: impl IntoIterator<Item = (K, V)>) -> LogScope {
+  let mut map: BTreeMap<String, LogValue> = fields.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+  map.entry("span".to_owned()).or_insert_with(|| LogValue::from(name));
+  LogScope { fields: Arc::new(map) }
+}
+
+#[must_use = "span guard is immediately dropped if not bound"]
+pub struct SpanGuard {
+  logger: Logger,
+  name: String,
+  kind: LoggerType,
+  level: u8,
+  timer: SpanTimer,
+  _scope: ScopeGuard,
+}
+impl fmt::Debug for SpanGuard {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("SpanGuard").field("name", &self.name).field("kind", &self.kind).field("level", &self.level).finish()
+  }
+}
+impl Drop for SpanGuard {
+  fn drop(&mut self) {
+    if !self.logger.is_enabled(self.level) {
+      return;
+    }
+    let duration_ms = self.timer.elapsed_ms();
+    self.logger.log_with_fields(self.kind, self.level, vec![LogValue::from(self.name.as_str())], [("span", LogValue::from(self.name.as_str())), ("duration_ms", LogValue::from(duration_ms))]);
+  }
+}
+
+pub struct TimedFuture<F> {
+  future: Pin<Box<F>>,
+  scope: LogScope,
+  logger: Logger,
+  name: String,
+  kind: LoggerType,
+  level: u8,
+  timer: SpanTimer,
+  finished: bool,
+}
+impl<F> fmt::Debug for TimedFuture<F> {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("TimedFuture").field("name", &self.name).field("kind", &self.kind).field("level", &self.level).field("finished", &self.finished).finish()
+  }
+}
+impl<F: Future> Future for TimedFuture<F> {
+  type Output = F::Output;
+  fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    let _guard = ScopeGuard::enter(&self.scope.fields);
+    match self.future.as_mut().poll(cx) {
+      Poll::Ready(out) => {
+        self.finished = true;
+        if self.logger.is_enabled(self.level) {
+          let duration_ms = self.timer.elapsed_ms();
+          self.logger.log_with_fields(self.kind, self.level, vec![LogValue::from(self.name.as_str())], [("span", LogValue::from(self.name.as_str())), ("duration_ms", LogValue::from(duration_ms))]);
+        }
+        Poll::Ready(out)
+      }
+      Poll::Pending => Poll::Pending,
+    }
+  }
+}
+impl<F> Drop for TimedFuture<F> {
+  fn drop(&mut self) {
+    if self.finished || !self.logger.is_enabled(self.level) {
+      return;
+    }
+    let _guard = ScopeGuard::enter(&self.scope.fields);
+    let duration_ms = self.timer.elapsed_ms();
+    self.logger.log_with_fields(
+      self.kind,
+      self.level,
+      vec![LogValue::from(self.name.as_str())],
+      [("span", LogValue::from(self.name.as_str())), ("duration_ms", LogValue::from(duration_ms)), ("cancelled", LogValue::from(true))],
+    );
+  }
+}
 
 #[derive(Default)]
 struct FailureState {
@@ -891,7 +1011,7 @@ impl LoggerService {
         }
         None => m,
       };
-      match e.exp.export_shared(target_msg) {
+      match e.exp.export_with_config(target_msg, &e.cfg) {
         Ok(()) if !is_report => {
           if e.state.err.load(Ordering::Acquire) != 0 {
             e.state.ok.fetch_max(m.sn, Ordering::AcqRel);
@@ -1082,6 +1202,25 @@ impl Logger {
   pub fn trace_fields<K: Into<String>>(&self, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
     self.log_with_fields(LoggerType::Trace, 4, args, fields);
   }
+  pub fn span<K: Into<String>, V: Into<LogValue>>(&self, name: impl Into<String>, fields: impl IntoIterator<Item = (K, V)>) -> SpanGuard {
+    self.span_at(LoggerType::Info, LoggerLevel::Info.as_u8(), name, fields)
+  }
+  pub fn span_at<K: Into<String>, V: Into<LogValue>>(&self, kind: LoggerType, level: u8, name: impl Into<String>, fields: impl IntoIterator<Item = (K, V)>) -> SpanGuard {
+    let name = name.into();
+    let scope = span_scope(&name, fields);
+    let _scope = ScopeGuard::enter(&scope.fields);
+    SpanGuard { logger: self.clone(), name, kind, level, timer: SpanTimer::now(), _scope }
+  }
+  pub fn instrument_span<F: Future, K: Into<String>, V: Into<LogValue>>(&self, name: impl Into<String>, fields: impl IntoIterator<Item = (K, V)>, future: F) -> TimedFuture<F> {
+    self.instrument_span_at(LoggerType::Info, LoggerLevel::Info.as_u8(), name, fields, future)
+  }
+  pub fn instrument_span_at<F: Future, K: Into<String>, V: Into<LogValue>>(
+    &self, kind: LoggerType, level: u8, name: impl Into<String>, fields: impl IntoIterator<Item = (K, V)>, future: F,
+  ) -> TimedFuture<F> {
+    let name = name.into();
+    let scope = span_scope(&name, fields);
+    TimedFuture { future: Box::pin(future), scope, logger: self.clone(), name, kind, level, timer: SpanTimer::now(), finished: false }
+  }
 }
 
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
@@ -1263,9 +1402,9 @@ mod native_exporters {
   use std::fs::{self, File, OpenOptions};
   use std::io::{self, Write};
   use std::path::{Path, PathBuf};
-  use std::sync::Mutex;
+  use std::sync::{Arc, Mutex};
 
-  use crate::{Exporter, ExporterConfig, Message, RotationPolicy, encode_record_into, lock};
+  use crate::{Exporter, ExporterConfig, Message, OutputFormat, RedactConfig, RotationPolicy, encode_record_into, lock};
 
   const DAY_MS: u64 = 86_400_000;
 
@@ -1305,26 +1444,62 @@ mod native_exporters {
     }
   }
 
-  fn ensure_parent_nofollow(path: &Path) -> io::Result<()> {
-    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-      return Ok(());
+  fn ensure_parent_nofollow(path: &Path) -> io::Result<PathBuf> {
+    let Some(file_name) = path.file_name() else {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("invalid log file name {}", path.display())));
     };
-    let mut cur = PathBuf::new();
-    for comp in parent.components() {
-      cur.push(comp);
-      match fs::symlink_metadata(&cur) {
-        Ok(m) if m.file_type().is_symlink() => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log directory {}", cur.display()))),
-        Ok(m) if m.is_dir() => {}
-        Ok(_) => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log parent {} is not a directory", cur.display()))),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => fs::create_dir(&cur)?,
+    let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+      return Ok(path.to_path_buf());
+    };
+    let mut missing = Vec::new();
+    let mut ancestor = parent;
+    loop {
+      match fs::symlink_metadata(ancestor) {
+        Ok(_) => break,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+          let Some(name) = ancestor.file_name() else {
+            break;
+          };
+          missing.push(name);
+          match ancestor.parent().filter(|p| !p.as_os_str().is_empty()) {
+            Some(p) => ancestor = p,
+            None => {
+              ancestor = Path::new(".");
+              break;
+            }
+          }
+        }
         Err(e) => return Err(e),
       }
     }
-    Ok(())
+    let mut cur = fs::canonicalize(ancestor)?;
+    if !fs::symlink_metadata(&cur)?.is_dir() {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log parent {} is not a directory", cur.display())));
+    }
+    for comp in missing.into_iter().rev() {
+      cur.push(comp);
+      match fs::create_dir(&cur) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+          let m = fs::symlink_metadata(&cur)?;
+          if m.file_type().is_symlink() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log directory {}", cur.display())));
+          }
+          if !m.is_dir() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log parent {} is not a directory", cur.display())));
+          }
+        }
+        Err(e) => return Err(e),
+      }
+    }
+    Ok(cur.join(file_name))
   }
 
   fn open_log_file_nofollow(path: &Path) -> io::Result<(File, u64)> {
-    ensure_parent_nofollow(path)?;
+    let resolved = ensure_parent_nofollow(path)?;
+    if matches!(fs::symlink_metadata(&resolved), Ok(m) if m.file_type().is_symlink()) {
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())));
+    }
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
@@ -1337,10 +1512,12 @@ mod native_exporters {
       use std::os::windows::fs::OpenOptionsExt;
       opts.custom_flags(0x0020_0000);
     }
-    let file = opts.open(path)?;
+    let file = opts.open(&resolved).map_err(|e| {
+      if matches!(fs::symlink_metadata(&resolved), Ok(m) if m.file_type().is_symlink()) { io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display())) } else { e }
+    })?;
     let meta = file.metadata()?;
     if !meta.is_file() {
-      return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", path.display())));
+      return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", resolved.display())));
     }
     Ok((file, meta.len()))
   }
@@ -1470,22 +1647,22 @@ mod native_exporters {
         f.flush()?;
       }
       self.file = None;
-      ensure_parent_nofollow(path)?;
-      match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_symlink() => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", path.display()))),
+      let resolved = ensure_parent_nofollow(path)?;
+      match fs::symlink_metadata(&resolved) {
+        Ok(m) if m.file_type().is_symlink() => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", resolved.display()))),
         Ok(_) => {
-          let archive_path = self.next_archive_path(path, archive_day)?;
-          fs::rename(path, &archive_path)?;
+          let archive_path = self.next_archive_path(&resolved, archive_day)?;
+          fs::rename(&resolved, &archive_path)?;
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
-      let (file, size) = open_log_file_nofollow(path)?;
+      let (file, size) = open_log_file_nofollow(&resolved)?;
       self.file = Some(file);
       self.size = size;
       self.day = Some(next_day);
       if let Some(limit) = max_files {
-        prune_archives(path, limit)?;
+        prune_archives(&resolved, limit)?;
       }
       Ok(())
     }
@@ -1520,14 +1697,9 @@ mod native_exporters {
     pub fn last_error(&self) -> Option<String> {
       lock(&self.last_error).clone()
     }
-  }
-  impl Exporter for FileExporter {
-    fn config(&self) -> ExporterConfig {
-      self.config.clone()
-    }
-    fn export(&self, msg: &Message) -> Result<(), String> {
+    fn write_record(&self, msg: &Message, format: OutputFormat, redact: Option<&RedactConfig>) -> Result<(), String> {
       let mut g = lock(&self.state);
-      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut g.scratch).and_then(|()| {
+      let res = encode_record_into(format, redact, msg, &mut g.scratch).and_then(|()| {
         let (rec_len, msg_day, cur_size) = (g.scratch.len() as u64, msg.ts / DAY_MS, g.size);
         let size_exceeded = |limit| cur_size > 0 && cur_size.saturating_add(rec_len) > limit;
         let rotate = match self.rotation {
@@ -1555,6 +1727,17 @@ mod native_exporters {
       });
       *lock(&self.last_error) = res.as_ref().err().cloned();
       res
+    }
+  }
+  impl Exporter for FileExporter {
+    fn config(&self) -> ExporterConfig {
+      self.config.clone()
+    }
+    fn export(&self, msg: &Message) -> Result<(), String> {
+      self.write_record(msg, self.config.format, self.config.redact.as_ref())
+    }
+    fn export_with_config(&self, msg: &Arc<Message>, config: &ExporterConfig) -> Result<(), String> {
+      self.write_record(msg, config.format, None)
     }
     fn flush(&self) {
       if let Some(f) = lock(&self.state).file.as_mut()
@@ -1607,25 +1790,31 @@ impl ConsoleExporter {
   pub fn last_error(&self) -> Option<String> {
     lock(&self.last_error).clone()
   }
-}
-impl Exporter for ConsoleExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
+  fn write_record(&self, msg: &Message, format: OutputFormat, redact: Option<&RedactConfig>) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
       let mut g = lock(&self.sink);
       let (sink, scratch) = &mut *g;
-      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, scratch).and_then(|()| sink.write_bytes(scratch, matches!(msg.kind, LoggerType::Error | LoggerType::Warn)));
+      let res = encode_record_into(format, redact, msg, scratch).and_then(|()| sink.write_bytes(scratch, matches!(msg.kind, LoggerType::Error | LoggerType::Warn)));
       *lock(&self.last_error) = res.as_ref().err().cloned();
       res
     }
     #[cfg(target_arch = "wasm32")]
     {
       let mut scratch = Vec::new();
-      encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut scratch)
+      encode_record_into(format, redact, msg, &mut scratch)
     }
+  }
+}
+impl Exporter for ConsoleExporter {
+  fn config(&self) -> ExporterConfig {
+    self.config.clone()
+  }
+  fn export(&self, msg: &Message) -> Result<(), String> {
+    self.write_record(msg, self.config.format, self.config.redact.as_ref())
+  }
+  fn export_with_config(&self, msg: &Arc<Message>, config: &ExporterConfig) -> Result<(), String> {
+    self.write_record(msg, config.format, None)
   }
   fn flush(&self) {
     #[cfg(not(target_arch = "wasm32"))]
