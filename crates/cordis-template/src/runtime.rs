@@ -275,6 +275,12 @@ impl TemplateCache {
           r.remove(&parent);
           if r.is_empty() {
             self.reverse_deps.remove(&d);
+            if !deps.contains(&d)
+              && self.entries.get(&d).is_some_and(|e| e.hash.is_none() && e.source.is_none())
+              && let Some(e) = self.entries.remove(&d)
+            {
+              self.path_to_id.remove(&e.path);
+            }
           }
         }
       }
@@ -310,14 +316,36 @@ impl TemplateCache {
     evicted
   }
   pub fn remove_path(&mut self, path: impl AsRef<Path>) -> Vec<TemplateId> {
-    let Some(id) = self.path_to_id.remove(path.as_ref()) else {
+    let Some(&id) = self.path_to_id.get(path.as_ref()) else {
       return Vec::new();
     };
     let evicted = self.invalidate(id);
-    self.entries.remove(&id);
     self.set_dependencies(id, HashSet::new());
+    if self.reverse_deps.get(&id).is_some_and(|r| !r.is_empty()) {
+      if let Some(e) = self.entries.get_mut(&id) {
+        e.hash = None;
+        e.source = None;
+      }
+    } else {
+      self.path_to_id.remove(path.as_ref());
+      self.entries.remove(&id);
+    }
     if let Some(link) = &self.link {
       link.evict(&[id], true);
+    }
+    evicted
+  }
+  pub fn remove_prefix(&mut self, dir: impl AsRef<Path>) -> Vec<TemplateId> {
+    let dir = dir.as_ref();
+    let paths: Vec<PathBuf> = self.path_to_id.keys().filter(|p| p.starts_with(dir)).cloned().collect();
+    let mut evicted = Vec::new();
+    let mut seen = HashSet::new();
+    for p in paths {
+      for id in self.remove_path(&p) {
+        if seen.insert(id) {
+          evicted.push(id);
+        }
+      }
     }
     evicted
   }
@@ -540,7 +568,7 @@ impl TemplateService {
     let cache = TemplateCache::new().with_compiler(TemplateCompiler::new().with_limits(cfg.limits)).with_component_link(Arc::clone(&link));
     Self { cache: Arc::new(RwLock::new(cache)), link, hosts: RwLock::new(Arc::new(HostRegistry::new())), limits: cfg.limits, render_options: cfg.render_options }
   }
-  fn compile_and_insert_unlocked(&self, path: &Path, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
+  fn compile_and_insert_unlocked(&self, path: &Path, source: &str, props: PropSchema, component_name: Option<String>) -> Result<CacheUpdateOutcome, TemplateError> {
     let hash = compute_template_hash(source, &props);
     let mut pre: Option<Arc<CompiledTemplate>> = None;
     loop {
@@ -555,12 +583,15 @@ impl TemplateService {
       }
       let mut g = lock::write(&self.cache);
       if let Some(out) = g.try_commit_compiled(path, source, &props, hash, pre.as_ref()) {
+        if let Some(name) = component_name {
+          self.link.register(out.id(), name, Arc::clone(out.template()));
+        }
         return Ok(out);
       }
     }
   }
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
-    self.compile_and_insert_unlocked(path.as_ref(), source, PropSchema::new())
+    self.compile_and_insert_unlocked(path.as_ref(), source, PropSchema::new(), None)
   }
   pub fn new() -> Self {
     Self::with_config(TemplateConfig::default())
@@ -569,9 +600,7 @@ impl TemplateService {
     Arc::clone(&self.cache)
   }
   pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
-    let out = self.compile_and_insert_unlocked(path.as_ref(), source, props)?;
-    self.link.register(out.id(), name.into(), Arc::clone(out.template()));
-    Ok(out)
+    self.compile_and_insert_unlocked(path.as_ref(), source, props, Some(name.into()))
   }
   pub fn render_context(&self) -> RenderContext {
     RenderContext::new().with_components(self.link.snapshot()).with_hosts(Arc::clone(&lock::read(&self.hosts))).with_limits(self.limits).with_options(self.render_options.clone())
@@ -711,19 +740,19 @@ mod watcher_impl {
       self.watcher.dispose();
     }
     pub async fn handle_watch_event(ev: WatchEvent, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Option<TemplateWatchInvalidation> {
-      let path = extract_path(&ev)?;
-      let inv = match (&ev.kind, &fs) {
-        (WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any, Some(f)) => {
+      let action = classify_event(&ev, None)?;
+      let inv = match (&action, &ev.kind, &fs) {
+        (WatchAction::File(path), WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any, Some(f)) => {
           let read = async {
             let bytes = f.file(ev.url.clone()).map_err(|e| e.to_string())?.bytes(None).await.map_err(|e| e.to_string())?;
             String::from_utf8(bytes).map_err(|e| format!("invalid UTF-8: {e}"))
           };
           match read.await {
-            Ok(src) => apply_event(&ev, path, Some(&src), &cache),
-            Err(e) => TemplateWatchInvalidation { path, kind: ev.kind, invalidated: Vec::new(), error: Some(e) },
+            Ok(src) => apply_action(&ev, action, Some(&src), &cache),
+            Err(e) => TemplateWatchInvalidation { path: path.clone(), kind: ev.kind, invalidated: Vec::new(), error: Some(e) },
           }
         }
-        _ => apply_event(&ev, path, None, &cache),
+        _ => apply_action(&ev, action, None, &cache),
       };
       if let Some(ref l) = on_inv {
         l(inv.clone());
@@ -731,6 +760,7 @@ mod watcher_impl {
       Some(inv)
     }
     fn attach_inner(watcher: Arc<Watcher>, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, max_pending: usize) -> Self {
+      let root_path = watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path()));
       let unsub = if let Some(fs) = fs {
         let inbox: SharedInbox = Arc::new((Mutex::new(WatchInbox::default()), Notify::new(), max_pending.max(1)));
         let consumer = Arc::clone(&inbox);
@@ -773,8 +803,17 @@ mod watcher_impl {
           let _ = std::thread::Builder::new().name("cordis-template-watcher".into()).spawn(move || rt.block_on(runner));
         }
         let guard = CloseOnDrop(inbox);
-        watcher.on_event(move |ev: WatchEvent| {
-          if let Some(path) = extract_path(&ev) {
+        watcher.on_event(move |ev: WatchEvent| match classify_event(&ev, Some(&root_path)) {
+          Some(WatchAction::Overflow(_)) => {
+            let mut st = lock::lock(&guard.0.0);
+            if st.closed {
+              return;
+            }
+            st.overflowed = true;
+            drop(st);
+            guard.0.1.notify_one();
+          }
+          Some(WatchAction::File(path) | WatchAction::RemoveDir(path)) => {
             let mut st = lock::lock(&guard.0.0);
             if st.closed {
               return;
@@ -787,11 +826,12 @@ mod watcher_impl {
             drop(st);
             guard.0.1.notify_one();
           }
+          None => {}
         })
       } else {
         watcher.on_event(move |ev: WatchEvent| {
-          if let Some(path) = extract_path(&ev) {
-            let inv = apply_event(&ev, path, None, &cache);
+          if let Some(action) = classify_event(&ev, Some(&root_path)) {
+            let inv = apply_action(&ev, action, None, &cache);
             if let Some(ref l) = on_inv {
               l(inv);
             }
@@ -874,24 +914,46 @@ mod watcher_impl {
       return Ok(g.commit_reload(path, new_source, cur_id, template, dedup, staged).1);
     }
   }
-  fn extract_path(ev: &WatchEvent) -> Option<PathBuf> {
-    if !matches!(ev.kind, WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove | WatchEventKind::Any) {
-      return None;
-    }
-    let path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
-    is_template_path(&path).then_some(path)
+  enum WatchAction {
+    File(PathBuf),
+    RemoveDir(PathBuf),
+    Overflow(PathBuf),
   }
-  fn apply_event(ev: &WatchEvent, path: PathBuf, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation {
-    let (invalidated, error) = match ev.kind {
-      WatchEventKind::Remove => (lock::write(cache).remove_path(&path), None),
-      WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src {
-        Some(s) => match reload_source_unlocked(cache, &path, s) {
-          Ok(a) => (a, None),
-          Err(e) => (Vec::new(), Some(e.to_string())),
-        },
-        None => (lock::write(cache).invalidate_path(&path), None),
-      },
-      WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None),
+  fn classify_event(ev: &WatchEvent, root: Option<&Path>) -> Option<WatchAction> {
+    let path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
+    match ev.kind {
+      WatchEventKind::RemoveDir => Some(WatchAction::RemoveDir(path)),
+      WatchEventKind::Any => {
+        if is_template_path(&path) {
+          Some(WatchAction::File(path))
+        } else if root.map_or_else(|| path.extension().is_none(), |r| r == path) {
+          Some(WatchAction::Overflow(path))
+        } else {
+          None
+        }
+      }
+      WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Remove => is_template_path(&path).then_some(WatchAction::File(path)),
+      WatchEventKind::CreateDir => None,
+    }
+  }
+  fn apply_action(ev: &WatchEvent, action: WatchAction, src: Option<&str>, cache: &Arc<RwLock<TemplateCache>>) -> TemplateWatchInvalidation {
+    let (path, invalidated, error) = match action {
+      WatchAction::RemoveDir(path) => (path.clone(), lock::write(cache).remove_prefix(&path), None),
+      WatchAction::Overflow(path) => (path, lock::write(cache).invalidate_all(), None),
+      WatchAction::File(path) => {
+        let (invalidated, error) = match ev.kind {
+          WatchEventKind::Remove => (lock::write(cache).remove_path(&path), None),
+          WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any => match src {
+            Some(s) => match reload_source_unlocked(cache, &path, s) {
+              Ok(a) => (a, None),
+              Err(e) => (Vec::new(), Some(e.to_string())),
+            },
+            None => (lock::write(cache).invalidate_path(&path), None),
+          },
+          WatchEventKind::CreateDir | WatchEventKind::RemoveDir => (Vec::new(), None),
+        };
+        (path, invalidated, error)
+      }
     };
     TemplateWatchInvalidation { path, kind: ev.kind, invalidated, error }
   }

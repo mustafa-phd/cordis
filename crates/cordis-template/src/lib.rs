@@ -271,11 +271,6 @@ pub mod value {
         out.push_str(&s);
       }
     }
-    pub(crate) fn write_map_json(m: &HashMap<String, Self>, out: &mut String) {
-      if let Ok(s) = serde_json::to_string(&JsonMap(m)) {
-        out.push_str(&s);
-      }
-    }
     pub(crate) fn map_alloc_weight_capped(m: &HashMap<String, Self>, limit: usize) -> usize {
       let mut total = 1usize;
       let mut st = Vec::with_capacity(m.len());
@@ -290,6 +285,127 @@ pub mod value {
     }
     pub fn alloc_weight_bounded(&self, limit: usize) -> Result<usize, usize> {
       alloc_weight_stack(0, vec![self], limit)
+    }
+  }
+
+  pub(crate) struct BudgetBuf<'a> {
+    buf: Vec<u8>,
+    budget: &'a mut crate::vm::VmBudget,
+    span: crate::error::SourceSpan,
+    err: Option<TemplateError>,
+  }
+  enum JsonFrame<'a> {
+    Bytes(&'static [u8]),
+    Key(&'a str),
+    Val(&'a TemplateValue),
+    Map(&'a HashMap<String, TemplateValue>),
+  }
+  impl<'a> BudgetBuf<'a> {
+    pub(crate) fn new(budget: &'a mut crate::vm::VmBudget, span: crate::error::SourceSpan) -> Self {
+      Self { buf: Vec::new(), budget, span, err: None }
+    }
+    pub(crate) fn push_bytes(&mut self, data: &[u8]) -> Result<(), TemplateError> {
+      if !data.is_empty() {
+        self.budget.charge_alloc(data.len(), self.span)?;
+        self.buf.extend_from_slice(data);
+      }
+      Ok(())
+    }
+    pub(crate) fn take_err(&mut self) -> TemplateError {
+      self.err.take().unwrap_or_else(|| TemplateError::Codec("json serialization failed".into()))
+    }
+    pub(crate) fn finish(self) -> Result<String, TemplateError> {
+      if let Some(e) = self.err {
+        return Err(e);
+      }
+      Ok(String::from_utf8(self.buf).unwrap_or_default())
+    }
+    pub(crate) fn finish_non_empty_charge(self) -> Result<String, TemplateError> {
+      if let Some(e) = self.err {
+        return Err(e);
+      }
+      if self.buf.is_empty() {
+        self.budget.charge_alloc(1, self.span)?;
+      }
+      Ok(String::from_utf8(self.buf).unwrap_or_default())
+    }
+    pub(crate) fn write_val_json(&mut self, v: &TemplateValue) -> Result<(), TemplateError> {
+      self.write_json_iter(JsonFrame::Val(v))
+    }
+    pub(crate) fn write_map_json(&mut self, m: &HashMap<String, TemplateValue>) -> Result<(), TemplateError> {
+      self.write_json_iter(JsonFrame::Map(m))
+    }
+    fn write_json_iter(&mut self, root: JsonFrame<'_>) -> Result<(), TemplateError> {
+      let mut st = vec![root];
+      while let Some(frame) = st.pop() {
+        match frame {
+          JsonFrame::Bytes(b) => self.push_bytes(b)?,
+          JsonFrame::Key(k) => {
+            serde_json::to_writer(&mut *self, k).map_err(|_| self.take_err())?;
+            self.push_bytes(b":")?;
+          }
+          JsonFrame::Map(m) => {
+            self.push_bytes(b"{")?;
+            if m.len() > self.budget.remaining_allocations() {
+              return Err(TemplateError::vm(crate::error::VmErrorKind::AllocationLimitExceeded { limit: self.budget.limits().max_allocations }, self.span));
+            }
+            st.push(JsonFrame::Bytes(b"}"));
+            let mut first = true;
+            for (k, v) in m {
+              if !first {
+                st.push(JsonFrame::Bytes(b","));
+              }
+              first = false;
+              st.push(JsonFrame::Val(v));
+              st.push(JsonFrame::Key(k));
+            }
+          }
+          JsonFrame::Val(v) => match v {
+            TemplateValue::Null => self.push_bytes(b"null")?,
+            TemplateValue::Bool(b) => self.push_bytes(if *b { b"true" } else { b"false" })?,
+            TemplateValue::Int(n) => serde_json::to_writer(&mut *self, n).map_err(|_| self.take_err())?,
+            TemplateValue::Float(f) if f.is_finite() => serde_json::to_writer(&mut *self, f).map_err(|_| self.take_err())?,
+            TemplateValue::Float(_) => self.push_bytes(b"null")?,
+            TemplateValue::String(s) => serde_json::to_writer(&mut *self, s).map_err(|_| self.take_err())?,
+            TemplateValue::List(xs) => {
+              self.push_bytes(b"[")?;
+              if xs.len() > self.budget.remaining_allocations() {
+                return Err(TemplateError::vm(crate::error::VmErrorKind::AllocationLimitExceeded { limit: self.budget.limits().max_allocations }, self.span));
+              }
+              st.push(JsonFrame::Bytes(b"]"));
+              for (idx, x) in xs.iter().enumerate().rev() {
+                st.push(JsonFrame::Val(x));
+                if idx > 0 {
+                  st.push(JsonFrame::Bytes(b","));
+                }
+              }
+            }
+            TemplateValue::Map(m) => st.push(JsonFrame::Map(m)),
+          },
+        }
+      }
+      Ok(())
+    }
+  }
+  impl std::io::Write for BudgetBuf<'_> {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+      if let Err(e) = self.push_bytes(data) {
+        self.err = Some(e);
+        return Err(std::io::Error::other("allocation budget exceeded"));
+      }
+      Ok(data.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+      Ok(())
+    }
+  }
+  impl fmt::Write for BudgetBuf<'_> {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+      if let Err(e) = self.push_bytes(s.as_bytes()) {
+        self.err = Some(e);
+        return Err(fmt::Error);
+      }
+      Ok(())
     }
   }
 

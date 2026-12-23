@@ -650,3 +650,99 @@ fn map_iteration_in_for_init_and_each_enforces_alloc_and_bounded_loop_limits() {
   let owned_loop_err = render_to_string(&owned_each, &HashMap::new(), &bounded_ctx).unwrap_err();
   assert!(matches!(owned_loop_err, TemplateError::Vm { kind: VmErrorKind::LoopLimitExceeded { limit: 2 }, .. }), "expected LoopLimitExceeded(2) for owned map each, got {owned_loop_err:?}");
 }
+
+#[test]
+fn pre_allocation_budgets_enforce_containers_map_keys_concat_and_json_contexts() {
+  let compiler = TemplateCompiler::new();
+  let hosts = HostRegistry::new();
+
+  // 1. Borrowed string key length is charged in Op::MakeMap
+  let long_key = "k".repeat(120);
+  let map_key_expr = format!("{{ \"{long_key}\": 1 }}");
+  let tight = VmLimits { max_allocations: 50, ..VmLimits::default() };
+  let err = eval_expression(&map_key_expr, &HashMap::new(), &hosts, &tight).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 50 }, .. }), "expected AllocationLimitExceeded for large map key, got {err:?}");
+
+  // 2. Oversized list and map literals fail before container allocation
+  let list_expr = format!("[{}]", vec!["1"; 40].join(", "));
+  let tiny = VmLimits { max_allocations: 10, ..VmLimits::default() };
+  let list_err = eval_expression(&list_expr, &HashMap::new(), &hosts, &tiny).unwrap_err();
+  assert!(matches!(list_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 10 }, .. }), "expected AllocationLimitExceeded for list literal, got {list_err:?}");
+
+  let map_expr = format!("{{{}}}", (0..20).map(|i| format!("k{i}: {i}")).collect::<Vec<_>>().join(", "));
+  let map_err = eval_expression(&map_expr, &HashMap::new(), &hosts, &tiny).unwrap_err();
+  assert!(matches!(map_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 10 }, .. }), "expected AllocationLimitExceeded for map literal, got {map_err:?}");
+
+  // 3. String concatenation (string+string, mixed string+map, and empty "" + "" charging 1 unit)
+  let big_str_env = HashMap::from([
+    ("a".to_owned(), TemplateValue::from("a".repeat(40))),
+    ("b".to_owned(), TemplateValue::from("b".repeat(40))),
+    ("m".to_owned(), TemplateValue::Map((0..30).map(|i| (format!("k{i:02}"), TemplateValue::Int(i))).collect())),
+  ]);
+  let concat_err = eval_expression("a + b", &big_str_env, &hosts, &tight).unwrap_err();
+  assert!(matches!(concat_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 50 }, .. }), "expected AllocationLimitExceeded for string+string, got {concat_err:?}");
+
+  let mixed_err = eval_expression("\"pre:\" + m", &big_str_env, &hosts, &tight).unwrap_err();
+  assert!(matches!(mixed_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 50 }, .. }), "expected AllocationLimitExceeded for mixed string+map, got {mixed_err:?}");
+
+  let zero_budget = VmLimits { max_allocations: 0, ..VmLimits::default() };
+  let empty_err = eval_expression("\"\" + \"\"", &HashMap::new(), &hosts, &zero_budget).unwrap_err();
+  assert!(matches!(empty_err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 0 }, .. }), "empty concat must still charge 1 unit, got {empty_err:?}");
+
+  // 4. Bounded JSON rendering in text, style, and script contexts + non-finite float -> null
+  let schema = PropSchema::new().with_prop("data");
+  let props = HashMap::from([("data".to_owned(), big_str_env["m"].clone())]);
+  let tight_ctx = RenderContext::new().with_limits(VmLimits { max_allocations: 20, ..VmLimits::default() });
+  for (label, src) in [("text", "<p>{data}</p>"), ("style", "<style set:text={data}></style>"), ("script", "<script type=\"application/json\" set:json={data}></script>")] {
+    let tpl = compiler.compile_with_props(src, schema.clone()).expect("compile json render tpl");
+    let err = render_to_string(&tpl, &props, &tight_ctx).unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 20 }, .. }), "{label}: expected AllocationLimitExceeded(20), got {err:?}");
+  }
+
+  let nan_tpl = compiler.compile_with_props("<script type=\"application/json\" set:json={data}></script>", schema).expect("compile nan script");
+  let nan_props = HashMap::from([("data".to_owned(), TemplateValue::List(vec![TemplateValue::Float(f64::NAN), TemplateValue::Float(f64::INFINITY), TemplateValue::Int(3)]))]);
+  let nan_html = render_to_string(&nan_tpl, &nan_props, &RenderContext::new()).expect("render non-finite json");
+  assert_eq!(nan_html, "<script type=\"application/json\">[null,null,3]</script>");
+}
+
+#[test]
+fn frontmatter_if_parses_compound_parenthesized_and_unparenthesized_conditions() {
+  let compiler = TemplateCompiler::new();
+  let tpl = compiler
+    .compile_with_props(
+      r#"---
+let out = "";
+if (a) && (b) { out = out + "1,"; }
+if a && b { out = out + "2,"; }
+if (a || b) && c { out = out + "3,"; }
+if (x + y) > 10 { out = out + "4,"; }
+if (obj).flag { out = out + "5,"; }
+if (!c) {
+  out = out + "bad,";
+} else if (a || b) && c {
+  out = out + "6,";
+}
+if (c) { out = out + "7"; }
+---
+<p>{out}</p>"#,
+      PropSchema::new().with_prop("a").with_prop("b").with_prop("c").with_prop("x").with_prop("y").with_prop("obj"),
+    )
+    .expect("compile compound if conditions");
+
+  let props = HashMap::from([
+    ("a".to_owned(), TemplateValue::Bool(true)),
+    ("b".to_owned(), TemplateValue::Bool(true)),
+    ("c".to_owned(), TemplateValue::Bool(true)),
+    ("x".to_owned(), TemplateValue::Int(6)),
+    ("y".to_owned(), TemplateValue::Int(7)),
+    ("obj".to_owned(), TemplateValue::Map(HashMap::from([("flag".to_owned(), TemplateValue::Bool(true))]))),
+  ]);
+  let html = render_to_string(&tpl, &props, &RenderContext::new()).expect("render compound if");
+  assert_eq!(html, "<p>1,2,3,4,5,6,7</p>");
+
+  // Mismatched parentheses must still return parse errors
+  for bad in ["---\nif (a { const x = 1; }\n---", "---\nif (a)) { const x = 1; }\n---"] {
+    let err = compiler.compile(bad).unwrap_err();
+    assert!(matches!(err, TemplateError::Parse { .. }), "expected Parse error for `{bad}`, got {err:?}");
+  }
+}

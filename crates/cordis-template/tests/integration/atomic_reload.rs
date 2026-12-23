@@ -403,3 +403,183 @@ async fn watcher_preserves_last_known_good_cache_on_unreadable_and_invalid_utf8_
   assert!(ok_evt.invalidated.contains(&page_id));
   assert_eq!(service.render(page_path, &HashMap::new()).unwrap().html, "<p><em>ok-v2</em></p>");
 }
+
+#[test]
+fn remove_path_keeps_tombstone_for_dependents_and_prunes_when_last_dependent_drops() {
+  let service = TemplateService::new();
+  let dep_path = Path::new("components/Part.cordis");
+  let page_path = Path::new("pages/Main.cordis");
+
+  let dep_id = service.register_component("Part", dep_path, "<span>v1</span>", PropSchema::new()).expect("register Part").id();
+  let page_id = service.register_template(page_path, "---\nimport Part from \"../components/Part.cordis\";\n---\n<main><Part /></main>").expect("register Main").id();
+
+  // 1. Removing dep_path while Main depends on it keeps a cold tombstone with the same TemplateId
+  {
+    let cache = service.cache();
+    let mut guard = cache.write().unwrap();
+    let evicted = guard.remove_path(dep_path);
+    assert!(evicted.contains(&dep_id));
+    assert!(evicted.contains(&page_id));
+    assert_eq!(guard.id_for_path(dep_path), Some(dep_id), "tombstone must preserve TemplateId while reverse_deps is non-empty");
+    assert!(guard.get_by_path(dep_path).is_none(), "tombstone must be cold");
+    assert_eq!(guard.warm_count(), 0);
+  }
+  assert!(service.render_context().components.get("Part").is_none(), "remove_path must evict component mapping permanently");
+
+  // 2. Recreating dep_path via reload_source reuses dep_id and recompiles dependent Main
+  {
+    let cache = service.cache();
+    let mut guard = cache.write().unwrap();
+    let (out, affected) = guard.reload_source(dep_path, "<span>v2</span>").expect("recreate Part");
+    assert_eq!(out.id(), dep_id);
+    assert!(affected.contains(&dep_id));
+    assert!(affected.contains(&page_id));
+    assert!(guard.get_by_id(page_id).is_some(), "dependent Main must be recompiled on recreate");
+  }
+
+  // 3. Removing dep_path again and then dropping the import from Main prunes the tombstone completely
+  {
+    let cache = service.cache();
+    let mut guard = cache.write().unwrap();
+    guard.remove_path(dep_path);
+    assert_eq!(guard.id_for_path(dep_path), Some(dep_id));
+
+    guard.reload_source(page_path, "<main>no-dep</main>").expect("reload Main without import");
+    assert_eq!(guard.id_for_path(dep_path), None, "tombstone must be pruned once last dependent drops");
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_register_component_vs_reload_and_remove_keeps_cache_and_registry_consistent() {
+  use std::sync::Barrier;
+  use std::thread;
+
+  let service = Arc::new(TemplateService::new());
+  let comp_path = Path::new("components/Widget.cordis");
+  let barrier = Arc::new(Barrier::new(3));
+
+  let s1 = Arc::clone(&service);
+  let b1 = Arc::clone(&barrier);
+  let t1 = thread::spawn(move || {
+    b1.wait();
+    for i in 0..100 {
+      let src = format!("<div>reg-{i}</div>");
+      let _ = s1.register_component("Widget", comp_path, &src, PropSchema::new());
+    }
+  });
+
+  let s2 = Arc::clone(&service);
+  let b2 = Arc::clone(&barrier);
+  let t2 = thread::spawn(move || {
+    b2.wait();
+    for i in 0..100 {
+      let cache = s2.cache();
+      let mut guard = cache.write().unwrap();
+      if i % 3 == 0 {
+        guard.remove_path(comp_path);
+      } else {
+        let _ = guard.reload_source(comp_path, &format!("<div>rel-{i}</div>"));
+      }
+    }
+  });
+
+  barrier.wait();
+  t1.join().expect("register thread");
+  t2.join().expect("reload/remove thread");
+
+  // After quiescence, if Widget is registered in ComponentLibrary, its template hash must match TemplateCache.
+  let cached = service.get_by_path(comp_path);
+  let registered = service.render_context().components.get("Widget").cloned();
+  match (cached, registered) {
+    (Some(c), Some(r)) => assert_eq!(c.hash, r.hash, "ComponentRegistryLink must never hold a stale template relative to TemplateCache"),
+    (None, Some(_)) => panic!("ComponentRegistryLink holds Widget after TemplateCache removed it"),
+    _ => {}
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn watcher_handles_remove_dir_and_root_any_overflow_in_async_and_sync_modes() {
+  use std::time::Duration;
+
+  use cordis_fs::{Fs, MemoryFs, MkdirOptions, WatchEvent, WatchEventKind, WatchOptions};
+  use cordis_template::TemplateWatcher;
+
+  let fs = Fs::new();
+  let _mount = fs.mount("mem:///", Arc::new(MemoryFs::new())).expect("mount memory fs");
+  fs.mkdir("mem:///templates/sub", MkdirOptions { recursive: true }).await.expect("mkdir sub");
+
+  // 1. Async mode (attach_with_fs): RemoveDir removes prefix only; non-template Any ignored; root Any overflows all
+  let service = TemplateService::new();
+  let sub_a = Path::new("/templates/sub/A.cordis");
+  let sub_b = Path::new("/templates/sub/B.cordis");
+  let keep = Path::new("/templates/Keep.cordis");
+  let id_a = service.register_template(sub_a, "<p>a</p>").unwrap().id();
+  let id_b = service.register_template(sub_b, "<p>b</p>").unwrap().id();
+  let id_keep = service.register_template(keep, "<p>keep</p>").unwrap().id();
+
+  let fs_watcher = fs.watch("mem:///templates", WatchOptions { filter: None, debounce_ms: None }).expect("fs watch");
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+  let tw = TemplateWatcher::attach_with_fs(
+    Arc::clone(&fs_watcher),
+    fs.clone(),
+    service.cache(),
+    Some(Arc::new(move |ev| {
+      let _ = tx.send(ev);
+    })),
+  );
+
+  // RemoveDir on /templates/sub invalidates and removes A and B while keeping Keep
+  let sub_url = fs_watcher.url().join("/templates/sub").unwrap();
+  fs_watcher.emit_event(WatchEvent { url: sub_url, kind: WatchEventKind::RemoveDir });
+  let dir_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("remove dir timeout").expect("channel");
+  assert_eq!(dir_ev.kind, WatchEventKind::RemoveDir);
+  assert!(dir_ev.invalidated.contains(&id_a));
+  assert!(dir_ev.invalidated.contains(&id_b));
+  assert!(!dir_ev.invalidated.contains(&id_keep));
+  assert!(service.get_by_path(sub_a).is_none());
+  assert!(service.get_by_path(sub_b).is_none());
+  assert!(service.get_by_path(keep).is_some());
+
+  // Non-template Any event is ignored, then root Any triggers full cache invalidation
+  let txt_url = fs_watcher.url().join("/templates/notes.txt").unwrap();
+  fs_watcher.emit_event(WatchEvent { url: txt_url, kind: WatchEventKind::Any });
+  fs_watcher.emit_event(WatchEvent { url: fs_watcher.url().clone(), kind: WatchEventKind::Any });
+  let ov_ev = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await.expect("overflow timeout").expect("channel");
+  assert_eq!(ov_ev.kind, WatchEventKind::Any);
+  assert!(ov_ev.invalidated.contains(&id_keep));
+  assert!(service.get_by_path(keep).is_none());
+  tw.dispose();
+
+  // 2. Sync mode (attach): RemoveDir and root Any overflow invalidate immediately
+  let sync_service = TemplateService::new();
+  let sync_sub = Path::new("/templates/sub/C.cordis");
+  let sync_keep = Path::new("/templates/Keep2.cordis");
+  let id_c = sync_service.register_template(sync_sub, "<p>c</p>").unwrap().id();
+  let id_k2 = sync_service.register_template(sync_keep, "<p>k2</p>").unwrap().id();
+
+  let sync_watcher = fs.watch("mem:///templates", WatchOptions { filter: None, debounce_ms: None }).expect("sync fs watch");
+  let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+  let ev_sink = Arc::clone(&events);
+  let sync_tw = TemplateWatcher::attach(
+    Arc::clone(&sync_watcher),
+    sync_service.cache(),
+    Some(Arc::new(move |ev| {
+      ev_sink.lock().unwrap().push(ev);
+    })),
+  );
+
+  sync_watcher.emit_event(WatchEvent { url: sync_watcher.url().join("/templates/sub").unwrap(), kind: WatchEventKind::RemoveDir });
+  assert!(sync_service.get_by_path(sync_sub).is_none());
+  assert!(sync_service.get_by_path(sync_keep).is_some());
+
+  sync_watcher.emit_event(WatchEvent { url: sync_watcher.url().clone(), kind: WatchEventKind::Any });
+  assert!(sync_service.get_by_path(sync_keep).is_none());
+
+  let recorded = events.lock().unwrap();
+  assert_eq!(recorded.len(), 2);
+  assert!(recorded[0].invalidated.contains(&id_c));
+  assert!(recorded[1].invalidated.contains(&id_k2));
+  sync_tw.dispose();
+}

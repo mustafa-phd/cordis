@@ -47,6 +47,47 @@ const pageTitle = "Dashboard";
 }
 
 #[test]
+fn named_slot_routing_handles_components_forwarded_slots_raw_tags_and_fallbacks() {
+  let compiler = TemplateCompiler::new();
+
+  let layout = Arc::new(
+    compiler.compile(r#"<div class="layout"><head-slot><slot name="head" /></head-slot><header><slot name="header">No Header</slot></header><main><slot /></main></div>"#).expect("compile Layout"),
+  );
+  // Child component inspects `props.slot` to prove `slot="..."` is stripped and not passed as a prop.
+  let badge = Arc::new(
+    compiler
+      .compile_with_props(r#"<span data-label={label} data-has-slot={props.slot != null}>{label}</span>"#, PropSchema::new().with_default("label", TemplateValue::from("none")))
+      .expect("compile Badge"),
+  );
+  // Wrapper forwards its own `<slot name="header">` into Layout's `header` slot.
+  let wrapper = Arc::new(compiler.compile(r#"<Layout><slot name="header" slot="header">Wrapper Fallback</slot><slot /></Layout>"#).expect("compile Wrapper"));
+
+  let mut lib = ComponentLibrary::new();
+  lib.register("Layout", layout).register("Badge", badge).register("Wrapper", wrapper);
+  let ctx = RenderContext::new().with_components(Arc::new(lib));
+
+  // 1. Child component + raw <style is:inline> routed into named slots; `slot` prop excluded; empty/dynamic slot falls back to default
+  let page = compiler
+    .compile(
+      r#"---
+const dynSlot = "header";
+---
+<Layout><style is:inline slot="head">.x{color:red}</style><Badge slot="header" label="Top" /><Badge slot="" label="EmptySlot" /><Badge slot={dynSlot} label="DynSlot" /></Layout><div slot="kept">top</div>"#,
+    )
+    .expect("compile page");
+  let html = render_to_string(&page, &HashMap::new(), &ctx).expect("render page");
+  assert_eq!(
+    html,
+    "<div class=\"layout\"><head-slot><style>.x{color:red}</style></head-slot><header><span data-label=\"Top\">Top</span></header><main><span data-label=\"EmptySlot\">EmptySlot</span><span data-label=\"DynSlot\">DynSlot</span></main></div><div slot=\"kept\">top</div>"
+  );
+
+  // 2. Forwarded `<slot name="header" slot="header">` inside Wrapper routes caller's header slot into Layout's header slot
+  let wrapped_page = compiler.compile(r#"<Wrapper><Badge slot="header" label="Forwarded" /><p>Body</p></Wrapper>"#).expect("compile wrapped page");
+  let wrapped_html = render_to_string(&wrapped_page, &HashMap::new(), &ctx).expect("render wrapped page");
+  assert_eq!(wrapped_html, "<div class=\"layout\"><head-slot></head-slot><header><span data-label=\"Forwarded\">Forwarded</span></header><main><p>Body</p></main></div>");
+}
+
+#[test]
 fn context_aware_xss_escaping_in_all_five_contexts() {
   let compiler = TemplateCompiler::new();
   let src = r#"---

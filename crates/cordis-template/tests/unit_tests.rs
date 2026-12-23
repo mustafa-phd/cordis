@@ -532,6 +532,35 @@ fn raw_tag_handles_multibyte_utf8_in_style_and_script_without_panicking() {
 }
 
 #[test]
+fn multibyte_utf8_templates_and_scoped_style_compile_without_panicking() {
+  let compiler = TemplateCompiler::new();
+
+  // 1. Multi-byte characters right after `<` and straddling byte offsets 5..6
+  for src in ["<p>🎉</p>", "<h1>日本語</h1>", "<p>aaé</p>", "<p>a🚀b</p>"] {
+    let compiled = compiler.compile(src).expect("compile multibyte html");
+    assert!(compiled.scope_attr.is_none());
+    let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render multibyte html");
+    assert_eq!(html, src);
+  }
+
+  // 2. Scoped `<style>` (without is:inline/is:global) with multi-byte quoted strings, escapes, comments, and selectors
+  let scoped_src = r#"<p class="日本語">🎉</p><style>/* 日本語コメント */ .日本語:global(.ok)::after { content: "🚀 日本語 café \🎉"; } .é { color: red; }</style>"#;
+  let compiled = compiler.compile(scoped_src).expect("compile scoped utf-8 style");
+  let scope = compiled.scope_attr.as_deref().expect("scoped style must produce scope_attr");
+  let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render scoped utf-8 style");
+  assert!(html.contains(scope), "expected scope attr `{scope}` in `{html}`");
+  assert!(html.contains(r#"content: "🚀 日本語 café \🎉";"#), "expected quoted utf-8 string preserved in `{html}`");
+  assert!(html.contains(&format!(".日本語.ok:where([{scope}])::after")), "expected scoped multibyte selector in `{html}`");
+  assert!(html.contains(&format!(".é:where([{scope}])")), "expected scoped .é selector in `{html}`");
+
+  // 3. Unterminated quoted CSS string containing multi-byte UTF-8 at EOF does not panic
+  let unterminated = r#"<p>hi</p><style>.a { content: "日本語🎉</style>"#;
+  let compiled_unterm = compiler.compile(unterminated).expect("compile unterminated css string");
+  let html_unterm = render_to_string(&compiled_unterm, &HashMap::new(), &RenderContext::new()).expect("render unterminated css string");
+  assert!(html_unterm.contains("日本語🎉"));
+}
+
+#[test]
 fn interpolated_srcset_sanitizes_unsafe_static_prefixes_and_cross_boundary_schemes() {
   assert!(AttrSanitizer::Url.requires_full_value());
   assert!(AttrSanitizer::Srcset.requires_full_value());
