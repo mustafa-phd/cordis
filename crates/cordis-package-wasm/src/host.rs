@@ -158,15 +158,16 @@ impl Wire {
           if active_cb.load(Ordering::Acquire)
             && let Some(wire) = weak.upgrade()
           {
-            let payload = PUBLISH_PAYLOAD_SLOT
-              .with(|c| {
-                let s = c.take();
-                let matched = s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)));
-                c.set(s);
-                matched
-              })
-              .unwrap_or_else(|| Arc::from(env.payload.as_slice()));
-            let reached = wire.dispatch_to_topic(&env.event_name, payload, env.hops);
+            let reached = wire.dispatch_to_topic_with(&env.event_name, env.hops, || {
+              PUBLISH_PAYLOAD_SLOT
+                .with(|c| {
+                  let s = c.take();
+                  let matched = s.as_ref().and_then(|(ptr, len, arc)| (std::ptr::eq(*ptr, env.payload.as_ptr()) && *len == env.payload.len()).then(|| Arc::clone(arc)));
+                  c.set(s);
+                  matched
+                })
+                .unwrap_or_else(|| Arc::from(env.payload.as_slice()))
+            });
             LAST_DISPATCH_COUNT.with(|c| c.set(reached));
           }
           Ok::<(), CoreError>(())
@@ -178,6 +179,10 @@ impl Wire {
   }
 
   fn dispatch_to_topic(&self, topic: &str, payload: Arc<[u8]>, hops: u8) -> u32 {
+    self.dispatch_to_topic_with(topic, hops, || payload)
+  }
+
+  fn dispatch_to_topic_with(&self, topic: &str, hops: u8, make_payload: impl FnOnce() -> Arc<[u8]>) -> u32 {
     let (topic_key, reached, dropped) = {
       let topics = read(&self.topics);
       let Some((k, bucket)) = topics.map.get_key_value(topic) else {
@@ -186,7 +191,7 @@ impl Wire {
       if bucket.subscribers.is_empty() {
         return 0;
       }
-      let shared = SharedWasmEvent { topic: Arc::clone(k), payload, hops };
+      let shared = SharedWasmEvent { topic: Arc::clone(k), payload: make_payload(), hops };
       let mut reached = 0u32;
       let mut dropped = Vec::new();
       for sub in bucket.subscribers.values() {
@@ -332,14 +337,20 @@ impl Wire {
     if !has_wasm_listeners && !has_raw_listeners {
       return Ok(0);
     }
-    let shared: Arc<[u8]> = Arc::from(payload.as_slice());
-    if has_wasm_listeners {
-      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
-      let _payload_guard = TlsGuard::enter(&PUBLISH_PAYLOAD_SLOT, Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
-      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
-    }
     if has_raw_listeners {
+      let shared: Arc<[u8]> = if has_wasm_listeners {
+        let shared: Arc<[u8]> = Arc::from(payload.as_slice());
+        let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+        let _payload_guard = TlsGuard::enter(&PUBLISH_PAYLOAD_SLOT, Some((env.payload.as_ptr(), env.payload.len(), Arc::clone(&shared))));
+        events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
+        shared
+      } else {
+        Arc::from(payload)
+      };
       let _ = events.emit_raw(topic, shared);
+    } else {
+      let env = WasmEventEnvelope { event_name: topic.to_owned(), payload, hops };
+      events.emit::<WasmEvent>(&env).map_err(|e| e.to_string())?;
     }
     Ok(LAST_DISPATCH_COUNT.with(Cell::get))
   }

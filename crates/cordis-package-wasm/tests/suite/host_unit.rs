@@ -232,6 +232,60 @@ fn wire_publish_delivers_to_wasm_and_raw_listeners_and_skips_when_empty() {
 }
 
 #[test]
+fn wire_publish_with_zero_raw_listeners_and_raw_only_listeners_preserves_exact_delivery() {
+  use cordis_core::EventOptions;
+  use cordis_package_wasm::WasmEvent;
+  use std::sync::Mutex;
+
+  // Case 1: WasmEvent listener present, zero raw listeners on topic (large 64 KiB payload).
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+  let wasm_seen = Arc::new(Mutex::new(Vec::new()));
+  let ws = Arc::clone(&wasm_seen);
+  let wasm_disp = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        ws.lock().unwrap().push((env.event_name.clone(), env.payload.len(), env.payload[0], env.payload[env.payload.len() - 1], env.hops));
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let mut large = vec![0xABu8; 64 * 1024];
+  large[0] = 0x11;
+  *large.last_mut().unwrap() = 0x99;
+  assert_eq!(ctx.events().listener_count("wasm-only:topic"), 0);
+  let reached = wire.publish(&ctx, "wasm-only:topic", large.clone(), 3).unwrap();
+  assert_eq!(reached, 0);
+  assert_eq!(*wasm_seen.lock().unwrap(), vec![("wasm-only:topic".to_owned(), 64 * 1024, 0x11, 0x99, 3)]);
+  wasm_disp.dispose_sync().unwrap();
+
+  // Case 2: Raw listener present on topic, zero WasmEvent listeners.
+  let raw_seen = Arc::new(Mutex::new(Vec::new()));
+  let rs = Arc::clone(&raw_seen);
+  let _raw_disp = ctx
+    .events()
+    .on_raw(
+      "raw-only:topic",
+      move |payload| {
+        rs.lock().unwrap().push(payload.to_vec());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+  assert_eq!(ctx.events().listener_count("raw-only:topic"), 1);
+  let reached_raw = wire.publish(&ctx, "raw-only:topic", large.clone(), 1).unwrap();
+  assert_eq!(reached_raw, 0);
+  assert_eq!(raw_seen.lock().unwrap().len(), 1);
+  assert_eq!(raw_seen.lock().unwrap()[0], large);
+}
+
+#[test]
 fn max_call_duration_clamps_to_tighter_ceiling() {
   use std::time::Duration;
 
