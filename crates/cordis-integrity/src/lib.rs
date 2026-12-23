@@ -822,13 +822,35 @@ pub mod ledger {
   const LEDGER_CHECKPOINT_SIDECAR_EXT: &str = "sig";
 
   #[cfg(feature = "pqc")]
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct LedgerCheckpoint {
     pub version: u16,
     pub entry_count: u64,
     pub head_hash: Blake3Hash,
     pub key_id: Blake3Hash,
     pub signature: crate::pqc::MlDsa65Signature,
+  }
+
+  #[cfg(feature = "pqc")]
+  impl Serialize for LedgerCheckpoint {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      #[derive(Serialize)]
+      #[serde(rename = "SignedEnvelope")]
+      struct LedgerCheckpointEnvelope<'a> {
+        version: u16,
+        key_id: &'a Blake3Hash,
+        body: (u64, &'a Blake3Hash),
+        signature: &'a crate::pqc::MlDsa65Signature,
+      }
+      LedgerCheckpointEnvelope { version: self.version, key_id: &self.key_id, body: (self.entry_count, &self.head_hash), signature: &self.signature }.serialize(s)
+    }
+  }
+
+  #[cfg(feature = "pqc")]
+  impl<'de> Deserialize<'de> for LedgerCheckpoint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      crate::pqc::SignedEnvelope::<(u64, Blake3Hash)>::deserialize(d).map(Self::from_envelope)
+    }
   }
 
   #[cfg(feature = "pqc")]
