@@ -363,6 +363,26 @@ mod native {
     headers.get_all(name).iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
   }
 
+  fn parse_content_length(headers: &HttpHeaders) -> Result<Option<u64>, &'static str> {
+    let mut resolved: Option<u64> = None;
+    for raw in headers.get_all("content-length") {
+      for part in raw.split(',') {
+        let trimmed = part.trim();
+        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+          return Err("invalid Content-Length header");
+        }
+        let n = trimmed.parse::<u64>().map_err(|_| "invalid Content-Length header")?;
+        if let Some(prev) = resolved
+          && prev != n
+        {
+          return Err("conflicting Content-Length headers");
+        }
+        resolved = Some(n);
+      }
+    }
+    Ok(resolved)
+  }
+
   fn absolute_form_target(url: &Url, pinned: Option<SocketAddr>) -> Result<String, HttpError> {
     let mut clean = url.clone();
     let _ = (clean.set_username(""), clean.set_password(None));
@@ -475,9 +495,6 @@ mod native {
         default_tls_digest,
       })
     }
-    pub fn worker_count(&self) -> usize {
-      self.workers.len()
-    }
     pub fn thread_count(&self) -> usize {
       self.workers.len()
     }
@@ -486,10 +503,6 @@ mod native {
     }
     pub fn next_worker_slot(&self) -> usize {
       self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len()
-    }
-    #[cfg(feature = "tls")]
-    pub fn tls_client_config(&self) -> &Arc<RustlsClientConfig> {
-      &self.default_tls
     }
     pub fn tls_cache_len(&self) -> usize {
       #[cfg(feature = "tls")]
@@ -980,11 +993,20 @@ mod native {
       return Err(HttpError::redirect_error(&init.method, url_str, format!("unsupported redirect scheme '{}'", next_url.scheme())));
     }
     let is_chunked = header_has_token(&resp_headers, "transfer-encoding", "chunked");
-    let decl_len = if is_chunked { None } else { resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok()) };
+    let parsed_cl = match parse_content_length(&resp_headers) {
+      Ok(len) => len,
+      Err(msg) => {
+        io.close();
+        return Err(net_err(&init.method, url_str, msg));
+      }
+    };
+    let has_te_cl = is_chunked && parsed_cl.is_some();
+    let decl_len = if is_chunked { None } else { parsed_cl };
     let no_body = init.method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) || decl_len == Some(0);
     let resp_close = header_has_token(&resp_headers, "connection", "close") || header_has_token(&resp_headers, "proxy-connection", "close");
+    let resp_upgrade = status == 101 || header_has_token(&resp_headers, "connection", "upgrade") || header_has_token(&resp_headers, "proxy-connection", "upgrade");
     let resp_keep_alive = is_http_11 || header_has_token(&resp_headers, "connection", "keep-alive") || header_has_token(&resp_headers, "proxy-connection", "keep-alive");
-    let can_reuse = want_keep_alive && !resp_close && resp_keep_alive && (no_body || is_chunked || decl_len.is_some());
+    let can_reuse = want_keep_alive && !resp_close && !resp_upgrade && !has_te_cl && resp_keep_alive && (no_body || is_chunked || decl_len.is_some());
     let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.to_owned());
     let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
     let max_body_bytes = init.max_body_bytes;
@@ -1229,7 +1251,7 @@ mod native {
       }
     };
     if let Some(s) = sig {
-      let ab = s.cancelled();
+      let ab = s.aborted_with_reason();
       futures_util::pin_mut!(timed, ab);
       match future::select(timed, ab).await {
         future::Either::Left((res, _)) => res,

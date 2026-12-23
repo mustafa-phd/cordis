@@ -26,20 +26,36 @@ pub(crate) fn is_valid_http_token(s: &str) -> bool {
 pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
   s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
 }
+fn hex_val(b: u8) -> Option<u8> {
+  match b {
+    b'0'..=b'9' => Some(b - b'0'),
+    b'a'..=b'f' => Some(b - b'a' + 10),
+    b'A'..=b'F' => Some(b - b'A' + 10),
+    _ => None,
+  }
+}
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  if let Some(decoded) = cordis_fs::decode_percent_strict(input) {
-    return Ok(decoded);
-  }
   let bytes = input.as_bytes();
-  let mut i = 0;
-  while let Some(pos) = bytes[i..].iter().position(|&c| c == b'%') {
-    let p = i + pos;
-    if p + 2 >= bytes.len() || !bytes[p + 1].is_ascii_hexdigit() || !bytes[p + 2].is_ascii_hexdigit() {
-      return Err("malformed percent-encoding");
+  let Some(first) = memchr::memchr(b'%', bytes) else {
+    return Ok(input.to_owned());
+  };
+  let mut out = Vec::with_capacity(bytes.len());
+  out.extend_from_slice(&bytes[..first]);
+  let mut i = first;
+  while i < bytes.len() {
+    if bytes[i] == b'%' {
+      let (Some(hi), Some(lo)) = (bytes.get(i + 1).copied().and_then(hex_val), bytes.get(i + 2).copied().and_then(hex_val)) else {
+        return Err("malformed percent-encoding");
+      };
+      out.push((hi << 4) | lo);
+      i += 3;
+    } else {
+      let next = memchr::memchr(b'%', &bytes[i..]).map_or(bytes.len(), |rel| i + rel);
+      out.extend_from_slice(&bytes[i..next]);
+      i = next;
     }
-    i = p + 3;
   }
-  Err("invalid UTF-8")
+  String::from_utf8(out).map_err(|_| "invalid UTF-8")
 }
 pub fn normalize_method(method: &str) -> Result<String, HttpError> {
   let m = method.trim().to_ascii_uppercase();
@@ -641,16 +657,8 @@ impl ProxyConfig {
   pub fn all(url: impl Into<String>) -> Self {
     Self { all_proxy: Some(url.into()), ..Self::default() }
   }
-  pub fn with_http_proxy(mut self, url: impl Into<String>) -> Self {
-    self.http_proxy = Some(url.into());
-    self
-  }
   pub fn with_https_proxy(mut self, url: impl Into<String>) -> Self {
     self.https_proxy = Some(url.into());
-    self
-  }
-  pub fn with_all_proxy(mut self, url: impl Into<String>) -> Self {
-    self.all_proxy = Some(url.into());
     self
   }
   pub fn with_no_proxy(mut self, no_proxy: NoProxy) -> Self {
@@ -789,10 +797,6 @@ impl HttpConfig {
   }
   pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
     self.proxy = Some(proxy);
-    self
-  }
-  pub fn with_cookie_store(mut self, s: Arc<dyn CookieStore>) -> Self {
-    self.cookie_store = Some(s);
     self
   }
 }

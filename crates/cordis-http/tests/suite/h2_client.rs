@@ -282,7 +282,7 @@ async fn h2_error_handling_cancellation_and_timeout() {
   let started = Arc::clone(&srv.state.slow_started);
   let abort_task = tokio::spawn(async move {
     started.notified().await;
-    ctrl.abort("cancel-h2-stream");
+    ctrl.abort_with_reason("cancel-h2-stream");
   });
 
   let cancel_err = http.get(format!("https://127.0.0.1:{}/slow", srv.port)).signal(sig).send().await.expect_err("aborted H2 request must return Aborted");

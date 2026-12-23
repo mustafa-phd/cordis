@@ -407,13 +407,13 @@ fn compose_signal(timeout: Option<u64>, caller: Option<&AbortSignal>) -> (Option
     let ctrl = AbortController::new();
     let sub = caller.map(|sig| {
       let c2 = ctrl.clone();
-      sig.on_abort_scoped(move |r| c2.abort(r))
+      sig.on_abort_with_reason_scoped(move |r| c2.abort_with_reason(r))
     });
     let timer = tokio::runtime::Handle::try_current().ok().map(|handle| {
       let c_timer = ctrl.clone();
       handle.spawn(async move {
         tokio::time::sleep(Duration::from_millis(ms)).await;
-        c_timer.abort(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
+        c_timer.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
       })
     });
     (Some(ctrl.signal()), Some(ComposedSignalGuard { _sub: sub, timer }))
@@ -440,7 +440,7 @@ async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str
   }
   #[cfg(not(target_arch = "wasm32"))]
   if let Some(s) = sig {
-    let (fut, timer) = (s.cancelled(), tokio::time::sleep(dur));
+    let (fut, timer) = (s.aborted_with_reason(), tokio::time::sleep(dur));
     futures_util::pin_mut!(fut, timer);
     match futures_util::future::select(timer, fut).await {
       futures_util::future::Either::Left(_) => Ok(()),

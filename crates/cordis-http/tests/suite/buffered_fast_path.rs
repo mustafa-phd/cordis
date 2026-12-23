@@ -155,7 +155,7 @@ async fn inline_buffered_fast_path_handles_empty_small_boundary_timeout_abort_an
   let ctrl_bg = ctrl.clone();
   let aborter = tokio::spawn(async move {
     abort_ready.notified().await;
-    ctrl_bg.abort("inline-body-abort");
+    ctrl_bg.abort_with_reason("inline-body-abort");
   });
   let err_abort = match http.request("/stall-bounded-abort", RequestConfig::new().signal(ctrl.signal())).await {
     Ok(resp) => resp.text().await.unwrap_err(),

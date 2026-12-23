@@ -301,9 +301,6 @@ impl HttpResponse {
     self.headers = h;
     self
   }
-  pub fn has_meta(&self) -> bool {
-    self.meta.is_some()
-  }
   pub fn is_success(&self) -> bool {
     (200..300).contains(&self.status)
   }
@@ -323,13 +320,6 @@ impl HttpResponse {
     let (m, u) = (self.err_meta().0.to_owned(), self.err_meta().1.to_owned());
     let (st, txt) = (self.status, self.status_text.clone());
     Err(HttpError::status_error(m, &u, st, &txt, Some(self)))
-  }
-  pub fn error_for_status_ref(&self) -> Result<&Self, HttpError> {
-    if self.is_success() {
-      return Ok(self);
-    }
-    let (m, u) = self.err_meta();
-    Err(HttpError::status_error(m, u, self.status, &self.status_text, None))
   }
   pub async fn bytes(&self) -> Result<Bytes, HttpError> {
     self.body.bytes().await

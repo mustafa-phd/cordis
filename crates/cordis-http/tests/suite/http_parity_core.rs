@@ -189,7 +189,7 @@ async fn timeout_and_abort_signal() {
 
   // Pre-aborted signal
   let controller = AbortController::new();
-  controller.abort("cancelled early");
+  controller.abort_with_reason("cancelled early");
   let slow_url = format!("{base}/slow");
   let err = http.get(&slow_url).signal(controller.signal()).send().await.unwrap_err();
   assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
@@ -200,7 +200,7 @@ async fn timeout_and_abort_signal() {
   let mid_flight_url = format!("{base}/abort-mid-flight");
   let aborter = tokio::spawn(async move {
     mid_flight_received.notified().await;
-    controller2.abort("mid-flight");
+    controller2.abort_with_reason("mid-flight");
   });
   let err2 = http.get(&mid_flight_url).signal(signal2).send().await.unwrap_err();
   aborter.await.unwrap();
