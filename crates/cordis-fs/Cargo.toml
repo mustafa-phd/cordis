@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:notify", "dep:libc"]
+local = ["dep:cap-std", "dep:notify"]
 memory = []
 conformance = []
 
@@ -17,15 +17,14 @@ conformance = []
 cordis-core = { path = "../cordis-core" }
 cordis-package-sdk = { workspace = true }
 futures-util = { workspace = true }
+percent-encoding = { workspace = true }
 serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cap-std = { workspace = true, optional = true }
 notify = { version = "8", optional = true }
 tokio = { workspace = true, features = ["fs", "io-util", "rt"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 postcard = { workspace = true }
@@ -41,8 +40,5 @@ required-features = ["local"]
 name = "memory_conformance"
 required-features = ["memory"]
 
-[lints.rust]
-unsafe_code = "deny"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
+[lints]
+workspace = true

@@ -315,65 +315,52 @@ impl MemoryFs {
       Ok(())
     }
     collect(tree, &base, self.quotas, &mut ops)?;
-    enum OverlayEntry {
-      Dir,
-      File(usize),
-    }
-    enum Existing {
-      Dir,
-      File(usize),
-      Missing,
-    }
-    fn lookup(overlay: &HashMap<String, BTreeMap<Vec<String>, OverlayEntry>>, roots: &HashMap<String, BTreeMap<Vec<String>, Node>>, root: &str, segs: &[String]) -> Existing {
-      if let Some(entry) = overlay.get(root).and_then(|t| t.get(segs)) {
-        return match entry {
-          OverlayEntry::Dir => Existing::Dir,
-          OverlayEntry::File(len) => Existing::File(*len),
-        };
-      }
-      if let Some(node) = roots.get(root).and_then(|t| t.get(segs)) {
-        return if node.is_dir() { Existing::Dir } else { Existing::File(node.bytes()) };
-      }
-      if segs.is_empty() { Existing::Dir } else { Existing::Missing }
-    }
     let (now, mut st) = (now_millis(), write(&self.state));
-    let (mut overlay, mut bd, mut ed) = (HashMap::<String, BTreeMap<Vec<String>, OverlayEntry>>::new(), 0isize, 0isize);
+    let (mut pending, mut bd, mut ed) = (HashMap::<(&str, &[String]), Option<usize>>::new(), 0isize, 0isize);
+    let lookup = |pending: &HashMap<(&str, &[String]), Option<usize>>, roots: &HashMap<String, BTreeMap<Vec<String>, Node>>, root: &str, segs: &[String]| -> Option<Option<usize>> {
+      if let Some(&v) = pending.get(&(root, segs)) {
+        return Some(v);
+      }
+      if let Some(n) = roots.get(root).and_then(|t| t.get(segs)) {
+        return Some((!n.is_dir()).then_some(n.bytes()));
+      }
+      segs.is_empty().then_some(None)
+    };
     for (loc, data) in &ops {
       for i in 1..loc.segs.len() {
         let p = &loc.segs[..i];
-        match lookup(&overlay, &st.roots, &loc.root, p) {
-          Existing::Dir => {}
-          Existing::File(_) => return Err(not_dir(&loc.url)),
-          Existing::Missing => {
-            overlay.entry(loc.root.clone()).or_default().insert(p.to_vec(), OverlayEntry::Dir);
+        match lookup(&pending, &st.roots, &loc.root, p) {
+          Some(None) => {}
+          Some(Some(_)) => return Err(not_dir(&loc.url)),
+          None => {
+            pending.insert((loc.root.as_str(), p), None);
             ed += 1;
           }
         }
       }
       match data {
         Some(bytes) => {
-          match lookup(&overlay, &st.roots, &loc.root, &loc.segs) {
-            Existing::Dir => return Err(is_dir(&loc.url)),
-            Existing::File(prev_len) => {
-              bd += bytes.len() as isize - prev_len as isize;
-            }
-            Existing::Missing => {
+          match lookup(&pending, &st.roots, &loc.root, &loc.segs) {
+            Some(None) => return Err(is_dir(&loc.url)),
+            Some(Some(prev_len)) => bd += bytes.len() as isize - prev_len as isize,
+            None => {
               bd += bytes.len() as isize;
               ed += 1;
             }
           }
-          overlay.entry(loc.root.clone()).or_default().insert(loc.segs.clone(), OverlayEntry::File(bytes.len()));
+          pending.insert((loc.root.as_str(), loc.segs.as_slice()), Some(bytes.len()));
         }
-        None => match lookup(&overlay, &st.roots, &loc.root, &loc.segs) {
-          Existing::Dir => {}
-          Existing::File(_) => return Err(not_dir(&loc.url)),
-          Existing::Missing => {
-            overlay.entry(loc.root.clone()).or_default().insert(loc.segs.clone(), OverlayEntry::Dir);
+        None => match lookup(&pending, &st.roots, &loc.root, &loc.segs) {
+          Some(None) => {}
+          Some(Some(_)) => return Err(not_dir(&loc.url)),
+          None => {
+            pending.insert((loc.root.as_str(), loc.segs.as_slice()), None);
             ed += 1;
           }
         },
       }
     }
+    drop(pending);
     let ref_u = ops.first().map(|(l, _)| l.url.clone()).unwrap_or_else(|| Url::parse("memory:///").unwrap());
     check_quotas(&st, self.quotas, bd, ed, None, &ref_u)?;
     for (loc, data) in ops {

@@ -206,8 +206,10 @@ pub mod version {
 
 pub mod path {
   use crate::error::{FsError, FsResult};
-  use std::fmt::Write as _;
+  use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
+  use std::borrow::Cow;
   use url::Url;
+  const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum PathInput {
     Url(Url),
@@ -333,35 +335,19 @@ pub mod path {
     (a, end.map_or(len, c).max(a))
   }
   pub fn encode_name(name: &str) -> String {
-    let mut out = String::with_capacity(name.len());
-    for ch in name.chars() {
-      if (ch as u32) <= 0x20 || matches!(ch, '%' | '?' | '#' | '\\') {
-        let _ = write!(out, "%{:02X}", ch as u32);
-      } else {
-        out.push(ch);
-      }
-    }
-    out
+    utf8_percent_encode(name, NAME_ENCODE_SET).to_string()
   }
   pub fn decode_percent_strict(input: &str) -> Option<String> {
     let b = input.as_bytes();
-    if !b.contains(&b'%') {
-      return Some(input.to_owned());
-    }
-    let (mut out, mut i) = (Vec::with_capacity(b.len()), 0);
-    while i < b.len() {
-      if b[i] == b'%' {
-        if i + 2 >= b.len() {
-          return None;
-        }
-        out.push((cordis_core::hex_nibble(b[i + 1])? << 4) | cordis_core::hex_nibble(b[i + 2])?);
-        i += 3;
-      } else {
-        out.push(b[i]);
-        i += 1;
+    let mut i = 0;
+    while let Some(pos) = b[i..].iter().position(|&c| c == b'%') {
+      let p = i + pos;
+      if p + 2 >= b.len() || !b[p + 1].is_ascii_hexdigit() || !b[p + 2].is_ascii_hexdigit() {
+        return None;
       }
+      i = p + 3;
     }
-    String::from_utf8(out).ok()
+    percent_decode_str(input).decode_utf8().ok().map(Cow::into_owned)
   }
   fn to_segments(names: &[&str], prefix: &str, base: &Url) -> Vec<String> {
     let mut segs: Vec<String> = Vec::new();
@@ -1251,8 +1237,6 @@ pub(crate) fn unescape_glob(s: &str) -> String {
 
 pub mod glob {
   use std::{
-    cell::RefCell,
-    cmp::Ordering,
     collections::{HashMap, HashSet},
     fmt,
   };
@@ -1270,83 +1254,38 @@ pub mod glob {
       match self {
         Self::UnclosedBracket { pattern } => write!(f, "unclosed '[' in {pattern:?}"),
         Self::UnclosedBrace { pattern } => write!(f, "unclosed '{{' in {pattern:?}"),
-        Self::NestedBraceTooDeep { pattern, max_depth } => {
-          write!(f, "brace depth > {max_depth} in {pattern:?}")
-        }
+        Self::NestedBraceTooDeep { pattern, max_depth } => write!(f, "brace depth > {max_depth} in {pattern:?}"),
         Self::PatternTooComplex { pattern, max_states } => write!(f, "glob {pattern:?} exceeds cap {max_states}"),
       }
     }
   }
   impl std::error::Error for GlobError {}
   #[derive(Debug, Clone)]
-  struct BracketClass {
-    ascii: [u64; 2],
-    unicode: Box<[(char, char)]>,
+  struct Bracket {
+    ranges: Box<[(char, char)]>,
     negated: bool,
   }
-  impl BracketClass {
+  impl Bracket {
     fn matches(&self, ch: char) -> bool {
-      if ch == '/' {
-        return false;
-      }
-      let hit = if ch.is_ascii() {
-        let b = ch as usize;
-        (self.ascii[b >> 6] & (1u64 << (b & 63))) != 0
-      } else {
-        self
-          .unicode
-          .binary_search_by(|&(lo, hi)| {
-            if ch < lo {
-              Ordering::Greater
-            } else if ch > hi {
-              Ordering::Less
-            } else {
-              Ordering::Equal
-            }
-          })
-          .is_ok()
-      };
-      hit != self.negated
+      ch != '/' && self.ranges.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != self.negated
     }
   }
   #[derive(Debug, Clone)]
-  enum Inst {
-    Match,
-    Fail,
-    Jump(usize),
+  enum Op {
+    Lit(char),
+    Any,
+    AnyChar,
+    Bracket(Bracket),
     Split(usize, usize),
-    AnyNonSlash(usize),
-    AnyChar(usize),
-    Lit(char, usize),
-    Bracket(BracketClass, usize),
+    Jump(usize),
+    Fail,
   }
   #[derive(Debug, Clone)]
-  struct Nfa {
-    code: Vec<Inst>,
-    start: usize,
-  }
-  struct NfaScratch {
-    cur: Vec<usize>,
-    nxt: Vec<usize>,
-    seen: Vec<u32>,
-    stack: Vec<usize>,
-    epoch: u32,
-  }
-  thread_local! {
-      static NFA_SCRATCH: RefCell<NfaScratch> = const {
-          RefCell::new(NfaScratch {
-              cur: Vec::new(),
-              nxt: Vec::new(),
-              seen: Vec::new(),
-              stack: Vec::new(),
-              epoch: 0,
-          })
-      };
-  }
+  struct Program(Vec<Op>);
   #[derive(Debug, Clone)]
   enum PatRepr {
     Lit(String),
-    Nfa(Nfa),
+    Prog(Program),
   }
   #[derive(Debug, Clone)]
   pub struct GlobPattern(PatRepr);
@@ -1355,21 +1294,21 @@ pub mod glob {
       let p = pat.trim_end_matches('/');
       Self(match as_literal(p, false) {
         Some(lit) => PatRepr::Lit(lit),
-        None => PatRepr::Nfa(Nfa::compile(p, false, usize::MAX).unwrap()),
+        None => PatRepr::Prog(Program::compile(p, false, usize::MAX).unwrap()),
       })
     }
     pub fn matches(&self, path: &str) -> bool {
       let p = path.trim_start_matches('/');
       match &self.0 {
         PatRepr::Lit(l) => l == p,
-        PatRepr::Nfa(n) => n.is_match(p),
+        PatRepr::Prog(prog) => prog.is_match(p),
       }
     }
   }
   #[derive(Debug, Clone, Default)]
   pub struct GlobMatcher {
     literals: HashSet<String>,
-    nfas: Vec<Nfa>,
+    programs: Vec<Program>,
     prefix_buckets: HashMap<String, Vec<usize>>,
     fallback: Vec<usize>,
     states: usize,
@@ -1399,11 +1338,11 @@ pub mod glob {
       }
       let first = n.split('/').next().unwrap_or(n);
       if let Some(bucket) = self.prefix_buckets.get(first)
-        && bucket.iter().any(|&i| self.nfas[i].is_match(n))
+        && bucket.iter().any(|&i| self.programs[i].is_match(n))
       {
         return true;
       }
-      self.fallback.iter().any(|&i| self.nfas[i].is_match(n))
+      self.fallback.iter().any(|&i| self.programs[i].is_match(n))
     }
     fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
       let t = raw.trim_start_matches('/');
@@ -1414,24 +1353,20 @@ pub mod glob {
         self.literals.insert(lit);
         return Ok(());
       }
-      let nfa = Nfa::compile(t, true, MAX_EXPANDED)?;
-      if self.states + nfa.code.len() > MAX_EXPANDED {
+      let prog = Program::compile(t, true, MAX_EXPANDED)?;
+      if self.states + prog.0.len() > MAX_EXPANDED {
         return Err(GlobError::PatternTooComplex { pattern: raw.into(), max_states: MAX_EXPANDED });
       }
-      self.states += nfa.code.len();
-      let idx = self.nfas.len();
-      self.nfas.push(nfa);
-      if let Some(prefix) = static_first_segment(t) {
+      self.states += prog.0.len();
+      let idx = self.programs.len();
+      self.programs.push(prog);
+      if let Some(prefix) = t.split_once('/').and_then(|(first, _)| as_literal(first, true)) {
         self.prefix_buckets.entry(prefix).or_default().push(idx);
       } else {
         self.fallback.push(idx);
       }
       Ok(())
     }
-  }
-  fn static_first_segment(t: &str) -> Option<String> {
-    let (first, _) = t.split_once('/')?;
-    as_literal(first, true)
   }
   fn as_literal(s: &str, braces: bool) -> Option<String> {
     let mut cs = s.chars();
@@ -1444,43 +1379,16 @@ pub mod glob {
     }
     Some(super::unescape_glob(s))
   }
-  fn compile_bracket(s: &str) -> Option<(BracketClass, usize)> {
+  fn parse_bracket(s: &str) -> Option<(Bracket, usize)> {
     let mut it = s[1..].char_indices().peekable();
     let negated = it.peek().is_some_and(|&(_, c)| c == '!' || c == '^');
     if negated {
       it.next();
     }
-    let (mut ascii, mut unicode, mut first) = ([0u64; 2], Vec::<(char, char)>::new(), true);
-    let mut add_range = |a: char, b: char| {
-      let (lo, hi) = (a.min(b), a.max(b));
-      let (lo_u, hi_u) = (lo as u32, hi as u32);
-      if lo_u < 128 {
-        let end = hi_u.min(127) as usize;
-        for c in (lo_u as usize)..=end {
-          ascii[c >> 6] |= 1u64 << (c & 63);
-        }
-      }
-      if hi_u >= 128 {
-        let start = char::from_u32(lo_u.max(128)).unwrap();
-        unicode.push((start, hi));
-      }
-    };
+    let (mut ranges, mut first) = (Vec::new(), true);
     while let Some((idx, c)) = it.next() {
       if c == ']' && !first {
-        unicode.sort_unstable_by_key(|&(lo, _)| lo);
-        let mut merged: Vec<(char, char)> = Vec::with_capacity(unicode.len());
-        for (lo, hi) in unicode {
-          if let Some(last) = merged.last_mut()
-            && (lo as u32) <= (last.1 as u32).saturating_add(1)
-          {
-            if hi > last.1 {
-              last.1 = hi;
-            }
-            continue;
-          }
-          merged.push((lo, hi));
-        }
-        return Some((BracketClass { ascii, unicode: merged.into_boxed_slice(), negated }, 2 + idx));
+        return Some((Bracket { ranges: ranges.into_boxed_slice(), negated }, 2 + idx));
       }
       first = false;
       let a = if c == '\\' { it.next()?.1 } else { c };
@@ -1492,221 +1400,164 @@ pub mod glob {
         {
           it.next();
           let b = if ec == '\\' { it.next()?.1 } else { ec };
-          add_range(a, b);
+          ranges.push((a.min(b), a.max(b)));
           continue;
         }
         it = saved;
       }
-      add_range(a, a);
+      ranges.push((a, a));
     }
     None
   }
-  fn bracket_len(s: &str) -> Option<usize> {
-    let mut it = s[1..].char_indices().peekable();
-    if it.peek().is_some_and(|&(_, c)| c == '!' || c == '^') {
-      it.next();
-    }
-    let mut first = true;
-    while let Some((idx, c)) = it.next() {
-      if c == ']' && !first {
-        return Some(2 + idx);
-      }
-      first = false;
-      if c == '\\' {
-        it.next()?;
-      }
-      if it.peek().is_some_and(|&(_, n)| n == '-') {
-        let saved = it.clone();
-        it.next();
-        if let Some(&(_, ec)) = it.peek()
-          && ec != ']'
-        {
-          it.next();
-          if ec == '\\' {
-            it.next()?;
-          }
-          continue;
+  fn find_brace(s: &str) -> Option<(Vec<&str>, usize)> {
+    let (b, mut i, mut nest, mut start, mut alts) = (s.as_bytes(), 1, 0usize, 1, Vec::new());
+    while i < b.len() {
+      match b[i] {
+        b'\\' => i = (i + 2).min(b.len()),
+        b'[' => i += parse_bracket(&s[i..]).map_or(1, |(_, len)| len),
+        b'{' => {
+          nest += 1;
+          i += 1;
         }
-        it = saved;
+        b',' if nest == 0 => {
+          alts.push(&s[start..i]);
+          start = i + 1;
+          i += 1;
+        }
+        b'}' if nest == 0 => {
+          alts.push(&s[start..i]);
+          return Some((alts, i + 1));
+        }
+        b'}' => {
+          nest -= 1;
+          i += 1;
+        }
+        _ => i += 1,
       }
     }
     None
   }
-  impl Nfa {
+  impl Program {
     fn compile(pat: &str, braces: bool, cap: usize) -> Result<Self, GlobError> {
-      let mut c = Compiler { code: Vec::new(), pat, braces, cap };
-      let (start, tails) = c.seq(pat.trim_start_matches('/'), 0, true)?;
-      let m = c.emit(Inst::Match)?;
-      c.patch(tails, m);
-      Ok(Self { code: c.code, start })
+      let mut c = Compiler { ops: Vec::new(), pat, braces, cap };
+      c.seq(pat.trim_start_matches('/'), 0, true)?;
+      Ok(Self(c.ops))
     }
     fn is_match(&self, text: &str) -> bool {
-      NFA_SCRATCH.with(|cell| {
-        let mut sc = cell.borrow_mut();
-        let sc = &mut *sc;
-        if sc.seen.len() < self.code.len() {
-          sc.seen.resize(self.code.len(), 0);
-        }
-        sc.cur.clear();
-        sc.nxt.clear();
-        sc.stack.clear();
-        let next_epoch = |seen: &mut [u32], epoch: &mut u32| -> u32 {
-          *epoch = epoch.wrapping_add(1);
-          if *epoch == 0 {
-            seen.fill(0);
-            *epoch = 1;
+      let n = self.0.len();
+      let (mut cur, mut nxt, mut seen, mut stack) = (Vec::new(), Vec::new(), vec![0u32; n + 1], Vec::new());
+      let mut epoch = 1u32;
+      let close = |start: usize, out: &mut Vec<usize>, seen: &mut [u32], stack: &mut Vec<usize>, g: u32| {
+        stack.push(start);
+        while let Some(pc) = stack.pop() {
+          if seen[pc] == g {
+            continue;
           }
-          *epoch
-        };
-        let add = |st: usize, list: &mut Vec<usize>, seen: &mut [u32], stack: &mut Vec<usize>, g: u32| {
-          stack.clear();
-          stack.push(st);
-          while let Some(s) = stack.pop() {
-            if seen[s] == g {
-              continue;
+          seen[pc] = g;
+          match self.0.get(pc) {
+            Some(&Op::Jump(a)) => stack.push(a),
+            Some(&Op::Split(a, b)) => {
+              stack.push(b);
+              stack.push(a);
             }
-            seen[s] = g;
-            match self.code[s] {
-              Inst::Jump(a) => stack.push(a),
-              Inst::Split(a, b) => {
-                stack.push(b);
-                stack.push(a);
-              }
-              Inst::Fail => {}
-              _ => list.push(s),
-            }
-          }
-        };
-        let mut g = next_epoch(&mut sc.seen, &mut sc.epoch);
-        add(self.start, &mut sc.cur, &mut sc.seen, &mut sc.stack, g);
-        for ch in text.chars() {
-          g = next_epoch(&mut sc.seen, &mut sc.epoch);
-          sc.nxt.clear();
-          for &s in &sc.cur {
-            match &self.code[s] {
-              Inst::AnyNonSlash(t) if ch != '/' => {
-                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
-              }
-              Inst::AnyChar(t) => {
-                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
-              }
-              Inst::Lit(c, t) if *c == ch => {
-                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
-              }
-              Inst::Bracket(b, t) if b.matches(ch) => {
-                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
-              }
-              _ => {}
-            }
-          }
-          std::mem::swap(&mut sc.cur, &mut sc.nxt);
-          if sc.cur.is_empty() {
-            return false;
+            Some(&Op::Fail) => {}
+            _ => out.push(pc),
           }
         }
-        sc.cur.iter().any(|&s| matches!(self.code[s], Inst::Match))
-      })
+      };
+      close(0, &mut cur, &mut seen, &mut stack, epoch);
+      for ch in text.chars() {
+        epoch = epoch.wrapping_add(1);
+        if epoch == 0 {
+          seen.fill(0);
+          epoch = 1;
+        }
+        nxt.clear();
+        for &pc in &cur {
+          let hit = match self.0.get(pc) {
+            Some(&Op::Lit(c)) => c == ch,
+            Some(&Op::Any) => ch != '/',
+            Some(&Op::AnyChar) => true,
+            Some(Op::Bracket(b)) => b.matches(ch),
+            _ => false,
+          };
+          if hit {
+            close(pc + 1, &mut nxt, &mut seen, &mut stack, epoch);
+          }
+        }
+        std::mem::swap(&mut cur, &mut nxt);
+        if cur.is_empty() {
+          return false;
+        }
+      }
+      cur.contains(&n)
     }
   }
   struct Compiler<'a> {
-    code: Vec<Inst>,
+    ops: Vec<Op>,
     pat: &'a str,
     braces: bool,
     cap: usize,
   }
   impl<'a> Compiler<'a> {
-    fn emit(&mut self, i: Inst) -> Result<usize, GlobError> {
-      if self.code.len() >= self.cap {
+    fn emit(&mut self, op: Op) -> Result<usize, GlobError> {
+      if self.ops.len() >= self.cap {
         return Err(GlobError::PatternTooComplex { pattern: self.pat.into(), max_states: self.cap });
       }
-      self.code.push(i);
-      Ok(self.code.len() - 1)
+      self.ops.push(op);
+      Ok(self.ops.len() - 1)
     }
-    fn one(&mut self, i: Inst) -> Result<(usize, Vec<usize>), GlobError> {
-      let id = self.emit(i)?;
-      Ok((id, vec![id]))
+    fn emit_star(&mut self, op: Op) -> Result<(), GlobError> {
+      let p = self.ops.len();
+      self.emit(Op::Split(p + 1, p + 3))?;
+      self.emit(op)?;
+      self.emit(Op::Jump(p))?;
+      Ok(())
     }
-    fn star(&mut self, any: fn(usize) -> Inst) -> Result<(usize, Vec<usize>), GlobError> {
-      let sp = self.emit(Inst::Split(0, 0))?;
-      let a = self.emit(any(sp))?;
-      self.code[sp] = Inst::Split(a, 0);
-      Ok((sp, vec![sp]))
-    }
-    fn patch(&mut self, list: Vec<usize>, target: usize) {
-      for i in list {
-        if let Inst::Jump(a) | Inst::AnyNonSlash(a) | Inst::AnyChar(a) | Inst::Lit(_, a) | Inst::Bracket(_, a) | Inst::Split(_, a) = &mut self.code[i] {
-          *a = target;
-        }
-      }
-    }
-    fn find_brace(s: &str) -> Option<(Vec<&str>, usize)> {
-      let (b, mut i, mut nest, mut start, mut alts) = (s.as_bytes(), 1, 0usize, 1, Vec::new());
-      while i < b.len() {
-        match b[i] {
-          b'\\' => i = (i + 2).min(b.len()),
-          b'[' => i += bracket_len(&s[i..]).unwrap_or(1),
-          b'{' => {
-            nest += 1;
-            i += 1;
-          }
-          b',' if nest == 0 => {
-            alts.push(&s[start..i]);
-            start = i + 1;
-            i += 1;
-          }
-          b'}' if nest == 0 => {
-            alts.push(&s[start..i]);
-            return Some((alts, i + 1));
-          }
-          b'}' => {
-            nest -= 1;
-            i += 1;
-          }
-          _ => i += 1,
-        }
-      }
-      None
-    }
-    fn seq(&mut self, s: &str, depth: usize, at_start: bool) -> Result<(usize, Vec<usize>), GlobError> {
+    fn seq(&mut self, s: &str, depth: usize, at_start: bool) -> Result<(), GlobError> {
       let s = if at_start { s.trim_start_matches('/') } else { s };
-      let (b, mut i, mut head, mut tails) = (s.as_bytes(), 0, None, Vec::new());
+      let (b, mut i) = (s.as_bytes(), 0);
       while i < b.len() {
-        let (st, nt) = match b[i] {
+        let at_head = at_start && i == 0;
+        match b[i] {
           b'\\' => {
             let ch = s[i + 1..].chars().next();
             i += 1 + ch.map_or(0, char::len_utf8);
-            match ch {
-              Some(c) => self.one(Inst::Lit(c, 0))?,
-              None => (self.emit(Inst::Fail)?, Vec::new()),
-            }
+            self.emit(ch.map_or(Op::Fail, Op::Lit))?;
           }
           b'{' if self.braces => {
-            if let Some((alts, len)) = Self::find_brace(&s[i..]) {
+            if let Some((alts, len)) = find_brace(&s[i..]) {
               if depth >= MAX_BRACE_DEPTH {
                 return Err(GlobError::NestedBraceTooDeep { pattern: self.pat.into(), max_depth: MAX_BRACE_DEPTH });
               }
               i += len;
-              let mut comp = Vec::with_capacity(alts.len());
-              for a in alts {
-                comp.push(self.seq(a, depth + 1, at_start && head.is_none())?);
+              let mut jumps = Vec::with_capacity(alts.len().saturating_sub(1));
+              for (idx, alt) in alts.iter().enumerate() {
+                if idx + 1 < alts.len() {
+                  let sp = self.emit(Op::Split(0, 0))?;
+                  let alt_start = self.ops.len();
+                  self.seq(alt, depth + 1, at_head)?;
+                  jumps.push(self.emit(Op::Jump(0))?);
+                  self.ops[sp] = Op::Split(alt_start, self.ops.len());
+                } else {
+                  self.seq(alt, depth + 1, at_head)?;
+                }
               }
-              let (mut cur, mut all_t) = comp.pop().unwrap();
-              while let Some((as_, at_)) = comp.pop() {
-                cur = self.emit(Inst::Split(as_, cur))?;
-                all_t.extend(at_);
+              let end = self.ops.len();
+              for j in jumps {
+                self.ops[j] = Op::Jump(end);
               }
-              (cur, all_t)
             } else {
               i += 1;
-              self.one(Inst::Lit('{', 0))?
+              self.emit(Op::Lit('{'))?;
             }
           }
           b'/' if s[i..].starts_with("/**") && i + 3 == b.len() => {
             i += 3;
-            let (sp, _) = self.star(Inst::AnyChar)?;
-            let sl = self.emit(Inst::Lit('/', sp))?;
-            let opt = self.emit(Inst::Split(sl, 0))?;
-            (opt, vec![sp, opt])
+            let p = self.ops.len();
+            self.emit(Op::Split(p + 1, p + 5))?;
+            self.emit(Op::Lit('/'))?;
+            self.emit_star(Op::AnyChar)?;
           }
           b'*' => {
             let (prev_slash, mut j) = (i == 0 || b[i - 1] == b'/', i);
@@ -1714,51 +1565,42 @@ pub mod glob {
               j += 1;
             }
             if j - i == 2 && prev_slash && (j == b.len() || b[j] == b'/') {
-              let has_slash = j < b.len() && b[j] == b'/';
-              i = if has_slash { j + 1 } else { j };
-              if has_slash {
-                let sp = self.emit(Inst::Split(0, 0))?;
-                let any = self.emit(Inst::AnyChar(sp))?;
-                let sl = self.emit(Inst::Lit('/', 0))?;
-                let sp2 = self.emit(Inst::Split(any, sl))?;
-                self.code[sp] = Inst::Split(any, sl);
-                let skip = self.emit(Inst::Split(sp2, 0))?;
-                (skip, vec![sl, skip])
+              if j < b.len() && b[j] == b'/' {
+                i = j + 1;
+                let p = self.ops.len();
+                self.emit(Op::Split(p + 1, p + 5))?;
+                self.emit_star(Op::AnyChar)?;
+                self.emit(Op::Lit('/'))?;
               } else {
-                self.star(Inst::AnyChar)?
+                i = j;
+                self.emit_star(Op::AnyChar)?;
               }
             } else {
               i = j;
-              self.star(Inst::AnyNonSlash)?
+              self.emit_star(Op::Any)?;
             }
           }
           b'?' => {
             i += 1;
-            self.one(Inst::AnyNonSlash(0))?
+            self.emit(Op::Any)?;
           }
           b'[' => {
-            if let Some((br, len)) = compile_bracket(&s[i..]) {
+            if let Some((br, len)) = parse_bracket(&s[i..]) {
               i += len;
-              self.one(Inst::Bracket(br, 0))?
+              self.emit(Op::Bracket(br))?;
             } else {
               i += 1;
-              self.one(Inst::Lit('[', 0))?
+              self.emit(Op::Lit('['))?;
             }
           }
           _ => {
             let ch = s[i..].chars().next().unwrap();
             i += ch.len_utf8();
-            self.one(Inst::Lit(ch, 0))?
+            self.emit(Op::Lit(ch))?;
           }
-        };
-        if head.is_none() {
-          head = Some(st);
-        } else {
-          self.patch(std::mem::take(&mut tails), st);
         }
-        tails = nt;
       }
-      if let Some(h) = head { Ok((h, tails)) } else { self.one(Inst::Jump(0)) }
+      Ok(())
     }
   }
 }

@@ -11,7 +11,6 @@ use super::harness::TempDir;
 #[tokio::test]
 async fn local_fifo_nonblock_and_bounded_range_reads() {
   use std::io::{Read, Write};
-  use std::os::unix::fs::OpenOptionsExt;
 
   let dir = TempDir::new("fifo");
   let fifo_path = dir.path().join("fifo");
@@ -29,7 +28,7 @@ async fn local_fifo_nonblock_and_bounded_range_reads() {
   assert_eq!(fs.file(fifo_url.clone()).unwrap().write("bar", WriteOptions { if_match: Some(ver), ..Default::default() },).await.unwrap_err().code, FsErrorCode::VersionMismatch);
 
   // Unconditional reads on a FIFO fail immediately with NotSupported without consuming bytes.
-  let mut rw = std::fs::OpenOptions::new().read(true).write(true).custom_flags(libc::O_NONBLOCK).open(&fifo_path).unwrap();
+  let mut rw = std::fs::OpenOptions::new().read(true).write(true).open(&fifo_path).unwrap();
   rw.write_all(b"abcdef").unwrap();
 
   assert_eq!(fs.file(fifo_url.clone()).unwrap().slice(Some(0), Some(2)).text(None).await.unwrap_err().code, FsErrorCode::NotSupported);
