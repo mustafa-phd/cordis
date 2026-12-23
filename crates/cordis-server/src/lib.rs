@@ -367,7 +367,13 @@ pub mod events {
     }
   ev!(ServerRequestEvent, "server/request", AsyncCascadeMode, Result<(), ServerError>, ServerRequestPayload { req: Request, res: Response });
   ev!(ServerRouteCheckEvent, "server/route-check", SyncMode, Option<bool>, ServerRouteCheckPayload { req: Request, route: Arc<RouteDescriptor> });
-  ev!(ServerRouteRequestEvent, "server/route-request", AsyncCascadeMode, Result<Option<HttpResponseData>, ServerError>, ServerRouteRequestPayload { req: Request, res: Response, route: Arc<RouteDescriptor> });
+  ev!(
+    ServerRouteRequestEvent,
+    "server/route-request",
+    AsyncCascadeMode,
+    Result<Option<HttpResponseData>, ServerError>,
+    ServerRouteRequestPayload { req: Request, res: Response, route: Arc<RouteDescriptor> }
+  );
   ev!(ServerErrorEvent, "server/error", AsyncCascadeMode, Result<(), ServerError>, ServerErrorPayload { error: ServerError, req: Request, res: Response });
 }
 

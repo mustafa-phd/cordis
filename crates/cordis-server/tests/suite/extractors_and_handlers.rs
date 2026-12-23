@@ -1,13 +1,11 @@
 use std::sync::Arc;
 
-use crate::common::{TestRequest, send, start_server};
+use crate::common::{TestRequest, send, send_raw_chunked, start_server};
 use cordis_core::Context;
 use cordis_server::accept::negotiate_media_type;
 use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
-use cordis_server::{BodyLimit, Headers, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
+use cordis_server::{BodyLimit, Headers, MultipartLimits, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, Server, ServerConfig, ServerError, async_handler, async_middleware};
 use serde::{Deserialize, Serialize};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 
 #[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
 struct SearchQuery {
@@ -702,22 +700,10 @@ async fn extractor_multipart_chunk_split_boundaries() {
   let body = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"a\"\r\n\r\nfirst\r\nline\r\n--{bnd}\r\nContent-Disposition: form-data; name=\"b\"\r\n\r\nsecond-value\r\n--{bnd}--\r\n");
 
   for chunk_size in [1usize, 3] {
-    let mut stream = TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
     let header =
       format!("POST /chunked-mp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: multipart/form-data; boundary={bnd}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n", server.port());
-    stream.write_all(header.as_bytes()).await.unwrap();
-    for piece in body.as_bytes().chunks(chunk_size) {
-      let frame = format!("{:x}\r\n", piece.len());
-      stream.write_all(frame.as_bytes()).await.unwrap();
-      stream.write_all(piece).await.unwrap();
-      stream.write_all(b"\r\n").await.unwrap();
-      stream.flush().await.unwrap();
-    }
-    stream.write_all(b"0\r\n\r\n").await.unwrap();
-    stream.flush().await.unwrap();
-
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    let chunks: Vec<&[u8]> = body.as_bytes().chunks(chunk_size).collect();
+    let raw = send_raw_chunked(&server, header.as_bytes(), &chunks).await;
     let text = String::from_utf8_lossy(&raw);
     assert!(text.starts_with("HTTP/1.1 200"), "chunk_size={chunk_size} failed: {text}");
     let json_body = text.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
@@ -741,21 +727,10 @@ async fn extractor_multipart_chunk_split_boundaries() {
     })
     .unwrap();
 
-  async fn send_chunked_pieces(port: u16, path: &str, boundary: &str, pieces: Vec<Vec<u8>>) -> String {
-    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+  async fn send_chunked_pieces(server: &Server, path: &str, boundary: &str, pieces: Vec<Vec<u8>>) -> String {
+    let port = server.port();
     let header = format!("POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: multipart/form-data; boundary={boundary}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n");
-    stream.write_all(header.as_bytes()).await.unwrap();
-    for piece in pieces {
-      let frame = format!("{:x}\r\n", piece.len());
-      stream.write_all(frame.as_bytes()).await.unwrap();
-      stream.write_all(&piece).await.unwrap();
-      stream.write_all(b"\r\n").await.unwrap();
-      stream.flush().await.unwrap();
-    }
-    stream.write_all(b"0\r\n\r\n").await.unwrap();
-    stream.flush().await.unwrap();
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw).await.unwrap();
+    let raw = send_raw_chunked(server, header.as_bytes(), &pieces).await;
     String::from_utf8_lossy(&raw).into_owned()
   }
 
@@ -766,7 +741,7 @@ async fn extractor_multipart_chunk_split_boundaries() {
     pieces.push(split_a.to_vec());
     pieces.push(split_b.to_vec());
     pieces.push(suffix.as_bytes().to_vec());
-    let resp = send_chunked_pieces(server.port(), "/chunked-mp-hdr-limit", bnd, pieces).await;
+    let resp = send_chunked_pieces(&server, "/chunked-mp-hdr-limit", bnd, pieces).await;
     assert!(resp.starts_with("HTTP/1.1 200"), "split ({}, {}) failed: {resp}", split_a.len(), split_b.len());
     let json_body = resp.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("");
     let pairs: Vec<(String, String)> = serde_json::from_str(json_body).unwrap();
@@ -776,7 +751,7 @@ async fn extractor_multipart_chunk_split_boundaries() {
   // Fragmented header exceeding max_header_bytes (256) must return 413.
   let oversized = format!("--{bnd}\r\nContent-Disposition: form-data; name=\"k\"\r\nX-Big: {}\r\n\r\nval\r\n--{bnd}--\r\n", "z".repeat(260));
   let pieces: Vec<Vec<u8>> = oversized.as_bytes().chunks(16).map(|c| c.to_vec()).collect();
-  let resp_413 = send_chunked_pieces(server.port(), "/chunked-mp-hdr-limit", bnd, pieces).await;
+  let resp_413 = send_chunked_pieces(&server, "/chunked-mp-hdr-limit", bnd, pieces).await;
   assert!(resp_413.starts_with("HTTP/1.1 413"), "expected 413 for fragmented oversized header, got: {resp_413}");
 
   ctx.fiber().dispose().await.unwrap();
