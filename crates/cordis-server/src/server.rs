@@ -2,7 +2,7 @@
 
 use crate::body::{FinalizedBody, Headers, HttpResponseData, IncomingBody, Request, Response};
 use crate::events::*;
-use crate::http::compression::{apply_compression_headers, compress_bytes_async, compress_stream, select_compression};
+use crate::http::compression::{apply_compression_headers, compress_bytes_native_async, compress_stream_to_native, select_compression};
 use crate::http::to_json_vec;
 use crate::protocol::*;
 use crate::route::{PrefixIndex, RouteIndex, RouteParams, RoutePath};
@@ -339,7 +339,13 @@ impl Server {
   }
   pub async fn inject(&self, req: Request) -> HttpResponseData {
     let hbytes = req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
-    execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
+    let mut data = execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await;
+    data.body = match data.body {
+      FinalizedBody::NativeBytes(nb) => FinalizedBody::Bytes(Bytes::from_owner(nb)),
+      FinalizedBody::NativeStream { stream, content_length } => FinalizedBody::Stream { stream: Mutex::new(Box::pin(into_inner(stream).map(|r| r.map(Bytes::from_owner)))), content_length },
+      other => other,
+    };
+    data
   }
   pub async fn close(&self) {
     if self.state.closing.swap(true, Ordering::AcqRel) {
@@ -388,7 +394,7 @@ fn typed_wasm_middleware(h: WasmHttpHandler) -> HttpMiddleware {
         body: req.bytes().await?,
       };
       let out = h(env).await?;
-      let mut res = HttpResponseData::new(out.status, out.body);
+      let mut res = HttpResponseData::from_native_bytes(out.status, ntex::util::Bytes::from(out.body));
       res.status_text = (!out.status_text.is_empty()).then_some(out.status_text);
       out.headers.into_iter().for_each(|(k, v)| res.headers.append(k, v));
       Ok(Some(res))
@@ -516,7 +522,7 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
   state.active.fetch_add(1, Ordering::AcqRel);
   let _guard = ActiveGuard(Arc::clone(&state));
   let early = |s, body: &'static [u8], close_hdr: bool| {
-    let mut r = HttpResponseData::new(s, Bytes::from_static(body));
+    let mut r = HttpResponseData::from_native_bytes(s, ntex::util::Bytes::from_static(body));
     if close_hdr {
       r.headers.set("connection", "close");
     }
@@ -561,7 +567,8 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
   if is_head {
     let content_length = match &data.body {
       FinalizedBody::Bytes(b) => Some(b.len() as u64),
-      FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or(hdr_cl),
+      FinalizedBody::NativeBytes(b) => Some(b.len() as u64),
+      FinalizedBody::Stream { content_length, .. } | FinalizedBody::NativeStream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or(hdr_cl),
       FinalizedBody::Empty => hdr_cl,
     };
     data.body = FinalizedBody::Head { content_length };
@@ -570,21 +577,39 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
     data.body = match data.body {
       FinalizedBody::Bytes(b) => {
         if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
-          && let Ok(c) = compress_bytes_async(e, b.clone()).await
+          && let Ok(c) = compress_bytes_native_async(e, b.clone()).await
         {
           apply_compression_headers(&mut data.headers, e);
-          FinalizedBody::Bytes(c)
+          FinalizedBody::NativeBytes(c)
         } else {
           FinalizedBody::Bytes(b)
+        }
+      }
+      FinalizedBody::NativeBytes(b) => {
+        if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, Some(b.len() as u64))
+          && let Ok(c) = compress_bytes_native_async(e, b.clone()).await
+        {
+          apply_compression_headers(&mut data.headers, e);
+          FinalizedBody::NativeBytes(c)
+        } else {
+          FinalizedBody::NativeBytes(b)
         }
       }
       FinalizedBody::Stream { stream, content_length } => match select_compression(comp, data.status, ae.as_deref(), &data.headers, None) {
         Some(e) => {
           apply_compression_headers(&mut data.headers, e);
           let inner = into_inner(stream);
-          FinalizedBody::Stream { stream: Mutex::new(compress_stream(e, inner)), content_length: None }
+          FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, inner)), content_length: None }
         }
         None => FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) },
+      },
+      FinalizedBody::NativeStream { stream, content_length } => match select_compression(comp, data.status, ae.as_deref(), &data.headers, None) {
+        Some(e) => {
+          apply_compression_headers(&mut data.headers, e);
+          let inner = into_inner(stream);
+          FinalizedBody::NativeStream { stream: Mutex::new(compress_stream_to_native(e, inner)), content_length: None }
+        }
+        None => FinalizedBody::NativeStream { stream, content_length: content_length.or(hdr_cl) },
       },
       other => other,
     };
@@ -729,7 +754,7 @@ async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, e
       map.insert("issues".into(), serde_json::json!(iss));
     }
   }
-  res.set_header("content-type", ct).bytes(to_json_vec(&obj).unwrap_or_default());
+  res.set_header("content-type", ct).native_bytes(ntex::util::Bytes::from(to_json_vec(&obj).unwrap_or_default()));
 }
 
 async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, mut payload: Payload) -> HttpResponse {
@@ -738,16 +763,16 @@ async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, mut pay
   let inc = if matches!(payload.0, ntex::http::Payload::None) {
     IncomingBody::Empty
   } else {
-    let (tx, mut rx) = mpsc::channel::<Res<Bytes>>(4);
+    let (tx, mut rx) = mpsc::channel::<Res<ntex::util::Bytes>>(4);
     ntex::rt::spawn(async move {
       while let Some(c) = payload.next().await {
-        let it = c.map(|b| Bytes::copy_from_slice(&b)).map_err(|e| ServerError::internal(format!("payload read: {e}")));
+        let it = c.map_err(|e| ServerError::internal(format!("payload read: {e}")));
         if tx.send(it).await.is_err() {
           break;
         }
       }
     });
-    IncomingBody::Stream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
+    IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
   };
   let uri = nreq.uri().path_and_query().as_str().to_owned();
   let mut req = Request::from_incoming(nreq.method().as_str(), uri, headers, inc, state.config.body_limit);
@@ -770,6 +795,14 @@ fn encode_ntex_response(resp: HttpResponseData) -> HttpResponse {
     FinalizedBody::Empty => b.build(),
     FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
     FinalizedBody::Head { content_length: None } => b.body(Body::None),
+    FinalizedBody::NativeBytes(d) => b.body(d),
+    FinalizedBody::NativeStream { stream, content_length } => {
+      let s = into_inner(stream).map(|x| x.map_err(|e| std::io::Error::other(e.to_string())));
+      match content_length {
+        Some(len) => b.body(Body::from_message(SizedStream::new(len, s.map(|x| x.map_err(|e| std::rc::Rc::new(e) as BoxErr))))),
+        None => b.streaming(s),
+      }
+    }
     FinalizedBody::Bytes(d) => b.body(NB::copy_from_slice(&d)),
     FinalizedBody::Stream { stream, content_length } => {
       let s = into_inner(stream).map(|x| x.map(|d| NB::copy_from_slice(&d)).map_err(|e| std::io::Error::other(e.to_string())));

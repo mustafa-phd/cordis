@@ -437,11 +437,11 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
   }
 
   // Verify short-window expiry resets cleanly after concurrent exhaustion.
+  let t0 = std::time::Instant::now();
   let expiry_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 30, max_keys: 16, ..RateLimitConfig::default() });
-  assert!(expiry_store.check("win-key").allowed);
-  assert!(!expiry_store.check("win-key").allowed);
-  tokio::time::sleep(Duration::from_millis(45)).await;
-  assert!(expiry_store.check("win-key").allowed);
+  assert!(expiry_store.check_at("win-key", t0).allowed);
+  assert!(!expiry_store.check_at("win-key", t0).allowed);
+  assert!(expiry_store.check_at("win-key", t0 + Duration::from_millis(30)).allowed);
 
   ctx.fiber().dispose().await.unwrap();
 }

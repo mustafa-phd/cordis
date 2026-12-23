@@ -25,6 +25,8 @@ use std::{
 type Res<T> = Result<T, ServerError>;
 pub type JsonValue = serde_json::Value;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<ntex::util::Bytes>> + Send>>;
 
 pub mod body {
   #[cfg(not(target_arch = "wasm32"))]
@@ -34,6 +36,10 @@ pub mod body {
 
 fn herr(s: u16, m: &str) -> ServerError {
   HttpError::new(s, Some(m)).into()
+}
+
+fn payload_too_large() -> ServerError {
+  HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into()
 }
 
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
@@ -226,19 +232,37 @@ pub(crate) enum IncomingBody {
   Empty,
   Buffered(Bytes),
   #[cfg(not(target_arch = "wasm32"))]
-  Stream(BoxByteStream),
+  NativeStream(BoxNativeByteStream),
   Consumed,
 }
 
 pub enum FinalizedBody {
   Empty,
-  Head { content_length: Option<u64> },
+  Head {
+    content_length: Option<u64>,
+  },
   Bytes(Bytes),
-  Stream { stream: Mutex<BoxByteStream>, content_length: Option<u64> },
+  Stream {
+    stream: Mutex<BoxByteStream>,
+    content_length: Option<u64>,
+  },
+  #[cfg(not(target_arch = "wasm32"))]
+  #[doc(hidden)]
+  NativeBytes(ntex::util::Bytes),
+  #[cfg(not(target_arch = "wasm32"))]
+  #[doc(hidden)]
+  NativeStream {
+    stream: Mutex<BoxNativeByteStream>,
+    content_length: Option<u64>,
+  },
 }
 impl FinalizedBody {
   fn from_bytes(b: Bytes) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn from_native_bytes(b: ntex::util::Bytes) -> Self {
+    if b.is_empty() { Self::Empty } else { Self::NativeBytes(b) }
   }
 }
 
@@ -254,8 +278,19 @@ impl HttpResponseData {
     let body = FinalizedBody::from_bytes(body.into());
     Self { status, status_text: None, headers: Headers::new(), body, force_close: false }
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn from_native_bytes(status: u16, body: ntex::util::Bytes) -> Self {
+    Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_native_bytes(body), force_close: false }
+  }
   pub fn text(status: u16, text: impl Into<String>) -> Self {
-    Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8")
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::from_native_bytes(status, ntex::util::Bytes::from(text.into())).with_header("content-type", "text/plain; charset=utf-8")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8")
+    }
   }
   pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.set(k, v);
@@ -401,26 +436,30 @@ impl Request {
       m
     })
   }
-  pub async fn stream(&self) -> Res<BoxByteStream> {
-    let lim = match *lock(&self.inner.body_limit) {
+  fn effective_body_limit(&self) -> Option<usize> {
+    match *lock(&self.inner.body_limit) {
       BodyLimit::Bytes(n) if n > 0 => Some(n),
       _ => None,
-    };
-    let big = || HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into();
+    }
+  }
+  pub async fn stream(&self) -> Res<BoxByteStream> {
+    let lim = self.effective_body_limit();
     match std::mem::replace(&mut *lock(&self.inner.body), IncomingBody::Consumed) {
       IncomingBody::Empty => Ok(Box::pin(stream::empty())),
-      IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(big()),
+      IncomingBody::Buffered(b) if lim.is_some_and(|m| b.len() > m) => Err(payload_too_large()),
       IncomingBody::Buffered(b) => Ok(Box::pin(stream::once(async move { Ok(b) }))),
       #[cfg(not(target_arch = "wasm32"))]
-      IncomingBody::Stream(s) => {
-        let Some(max) = lim else { return Ok(s) };
+      IncomingBody::NativeStream(s) => {
+        let Some(max) = lim else {
+          return Ok(Box::pin(s.map(|item| item.map(Bytes::from_owner))));
+        };
         Ok(Box::pin(stream::unfold((Some(s), 0usize), move |(s, mut seen)| async move {
           let mut s = s?;
           match s.next().await? {
-            Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(big()), (None, seen))),
+            Ok(c) if seen.saturating_add(c.len()) > max => Some((Err(payload_too_large()), (None, seen))),
             Ok(c) => {
               seen += c.len();
-              Some((Ok(c), (Some(s), seen)))
+              Some((Ok(Bytes::from_owner(c)), (Some(s), seen)))
             }
             Err(e) => Some((Err(e), (None, seen))),
           }
@@ -430,6 +469,32 @@ impl Request {
     }
   }
   pub async fn bytes(&self) -> Res<Vec<u8>> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let native = {
+        let mut guard = lock(&self.inner.body);
+        if matches!(*guard, IncomingBody::NativeStream(_)) {
+          match std::mem::replace(&mut *guard, IncomingBody::Consumed) {
+            IncomingBody::NativeStream(s) => Some(s),
+            _ => unreachable!(),
+          }
+        } else {
+          None
+        }
+      };
+      if let Some(mut s) = native {
+        let lim = self.effective_body_limit();
+        let mut out = Vec::new();
+        while let Some(c) = s.next().await {
+          let chunk = c?;
+          if lim.is_some_and(|max| out.len().saturating_add(chunk.len()) > max) {
+            return Err(payload_too_large());
+          }
+          out.extend_from_slice(&chunk);
+        }
+        return Ok(out);
+      }
+    }
     let (mut s, mut out) = (self.stream().await?, Vec::new());
     while let Some(c) = s.next().await {
       out.extend_from_slice(&c?);
@@ -509,13 +574,35 @@ impl Response {
   pub fn bytes(&self, d: impl Into<Bytes>) -> &Self {
     self.finish(FinalizedBody::from_bytes(d.into()))
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn native_bytes(&self, d: ntex::util::Bytes) -> &Self {
+    self.finish(FinalizedBody::from_native_bytes(d))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
+    self.finish(FinalizedBody::NativeStream { stream: Mutex::new(s), content_length: None })
+  }
   pub fn text(&self, text: impl Into<String>) -> &Self {
     self.set_defaults(&[("content-type", "text/plain; charset=utf-8")]);
-    self.bytes(text.into().into_bytes())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.native_bytes(ntex::util::Bytes::from(text.into()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.bytes(text.into().into_bytes())
+    }
   }
   pub fn json<T: Serialize>(&self, v: &T) -> Res<&Self> {
     let b = to_json_vec(v).map_err(ServerError::internal)?;
-    self.set_header("content-type", "application/json").bytes(b);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.set_header("content-type", "application/json").native_bytes(ntex::util::Bytes::from(b));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.set_header("content-type", "application/json").bytes(b);
+    }
     Ok(self)
   }
   pub fn stream(&self, s: BoxByteStream) -> &Self {
@@ -523,8 +610,8 @@ impl Response {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sse<S: Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S) -> &Self {
-    let s = Box::pin(events.map(|r| r.map(SseEvent::into_bytes).map_err(Into::into)));
-    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
+    let s = Box::pin(events.map(|r| r.map(SseEvent::into_native_bytes).map_err(Into::into)));
+    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").native_stream(s)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn sse_with_keepalive<S: Stream<Item = Result<SseEvent, E>> + Send + 'static, E: Into<ServerError> + 'static>(&self, events: S, keep_alive: SseKeepAlive) -> &Self {
@@ -535,11 +622,11 @@ impl Response {
     let mut events = Box::pin(events);
     let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let s: BoxByteStream = Box::pin(stream::poll_fn(move |cx| {
+    let s: BoxNativeByteStream = Box::pin(stream::poll_fn(move |cx| {
       match events.as_mut().poll_next(cx) {
         Poll::Ready(Some(item)) => {
           ticker.reset();
-          return Poll::Ready(Some(item.map(SseEvent::into_bytes).map_err(Into::into)));
+          return Poll::Ready(Some(item.map(SseEvent::into_native_bytes).map_err(Into::into)));
         }
         Poll::Ready(None) => return Poll::Ready(None),
         Poll::Pending => {}
@@ -549,14 +636,21 @@ impl Response {
         Poll::Pending => Poll::Pending,
       }
     }));
-    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").stream(s)
+    self.set_header("content-type", SSE_CONTENT_TYPE).set_header("cache-control", "no-cache").native_stream(s)
   }
   fn html_headers(&self) {
     self.set_defaults(&[("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")]);
   }
   pub fn set_html(&self, html: impl Into<String>) -> &Self {
     self.html_headers();
-    self.bytes(html.into().into_bytes())
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.native_bytes(ntex::util::Bytes::from(html.into()))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      self.bytes(html.into().into_bytes())
+    }
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
@@ -659,7 +753,6 @@ pub mod accept {
 pub mod cookie {
   use super::Res;
   use crate::protocol::ServerError;
-  use cordis_core::codec::{decode_hex_array, encode_hex_lower};
   use serde::{Deserialize, Serialize};
   use std::{collections::HashMap, fmt::Write};
 
@@ -734,38 +827,21 @@ pub mod cookie {
     }
     Ok(out)
   }
-  #[derive(Clone)]
-  pub struct CookieSigner {
-    keys: Vec<[u8; 32]>,
-  }
-  impl CookieSigner {
-    pub fn new(secrets: &[&[u8]]) -> Res<Self> {
-      let keys: Vec<_> = secrets.iter().filter(|s| !s.is_empty()).map(|s| blake3::derive_key("cordis-server cookie-signer v1", s)).collect();
-      if keys.is_empty() {
-        return Err(ServerError::internal("empty cookie secret"));
-      }
-      Ok(Self { keys })
-    }
-    pub fn sign(&self, v: &str) -> String {
-      format!("{v}.{}", encode_hex_lower(blake3::keyed_hash(&self.keys[0], v.as_bytes()).as_bytes()))
-    }
-    pub fn unsign<'a>(&self, signed: &'a str) -> Option<&'a str> {
-      let (val, hex) = signed.rsplit_once('.')?;
-      let exp = blake3::Hash::from(decode_hex_array::<32>(hex).ok()?);
-      self.keys.iter().any(|k| blake3::keyed_hash(k, val.as_bytes()) == exp).then_some(val)
-    }
-  }
 }
 
 pub mod sse {
   use super::Res;
   use crate::protocol::ServerError;
-  use bytes::{BufMut, Bytes, BytesMut};
-  use std::{fmt::Write, time::Duration};
+  use bytes::Bytes;
+  #[cfg(target_arch = "wasm32")]
+  use bytes::BytesMut as Buf;
+  #[cfg(not(target_arch = "wasm32"))]
+  use ntex::util::{Bytes as NativeBytes, BytesMut as Buf};
+  use std::time::Duration;
   pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
   #[derive(Debug, Clone, Default, PartialEq, Eq)]
   pub struct SseEvent {
-    buf: BytesMut,
+    buf: Buf,
   }
   impl SseEvent {
     pub fn new() -> Self {
@@ -777,9 +853,9 @@ pub mod sse {
       if bad.is_some() {
         return Err(ServerError::internal("invalid SSE field"));
       }
-      self.buf.put_slice(pfx);
-      self.buf.put_slice(b);
-      self.buf.put_u8(b'\n');
+      self.buf.extend_from_slice(pfx);
+      self.buf.extend_from_slice(b);
+      self.buf.extend_from_slice(b"\n");
       Ok(self)
     }
     pub fn event(self, name: impl AsRef<str>) -> Res<Self> {
@@ -789,7 +865,7 @@ pub mod sse {
       self.field(b"id: ", id.as_ref(), true)
     }
     pub fn retry(mut self, duration: Duration) -> Self {
-      let _ = writeln!(self.buf, "retry: {}", duration.as_millis());
+      self.buf.extend_from_slice(format!("retry: {}\n", duration.as_millis()).as_bytes());
       self
     }
     pub fn comment(self, text: impl AsRef<str>) -> Res<Self> {
@@ -797,25 +873,44 @@ pub mod sse {
     }
     pub fn data(mut self, data: impl AsRef<str>) -> Self {
       for l in data.as_ref().split('\n') {
-        self.buf.put_slice(b"data: ");
-        self.buf.put_slice(l.strip_suffix('\r').unwrap_or(l).as_bytes());
-        self.buf.put_u8(b'\n');
+        self.buf.extend_from_slice(b"data: ");
+        self.buf.extend_from_slice(l.strip_suffix('\r').unwrap_or(l).as_bytes());
+        self.buf.extend_from_slice(b"\n");
       }
       self
     }
-    pub fn into_bytes(mut self) -> Bytes {
-      self.buf.put_u8(b'\n');
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn into_native_bytes(mut self) -> NativeBytes {
+      self.buf.extend_from_slice(b"\n");
       self.buf.freeze()
+    }
+    pub fn into_bytes(mut self) -> Bytes {
+      self.buf.extend_from_slice(b"\n");
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        Bytes::from_owner(self.buf.freeze())
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        self.buf.freeze()
+      }
     }
   }
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub struct SseKeepAlive {
     interval: Duration,
+    #[cfg(not(target_arch = "wasm32"))]
+    frame: NativeBytes,
+    #[cfg(target_arch = "wasm32")]
     frame: Bytes,
   }
   impl Default for SseKeepAlive {
     fn default() -> Self {
-      Self { interval: Duration::from_secs(15), frame: Bytes::from_static(b":\n\n") }
+      #[cfg(not(target_arch = "wasm32"))]
+      let frame = NativeBytes::from_static(b":\n\n");
+      #[cfg(target_arch = "wasm32")]
+      let frame = Bytes::from_static(b":\n\n");
+      Self { interval: Duration::from_secs(15), frame }
     }
   }
   impl SseKeepAlive {
@@ -827,15 +922,30 @@ pub mod sse {
       self
     }
     pub fn text(mut self, text: impl AsRef<str>) -> Res<Self> {
-      self.frame = SseEvent::new().comment(text)?.into_bytes();
+      let ev = SseEvent::new().comment(text)?;
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        self.frame = ev.into_native_bytes();
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        self.frame = ev.into_bytes();
+      }
       Ok(self)
     }
     pub fn event(mut self, event: SseEvent) -> Self {
-      self.frame = event.into_bytes();
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        self.frame = event.into_native_bytes();
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        self.frame = event.into_bytes();
+      }
       self
     }
     #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn into_parts(self) -> (Duration, Bytes) {
+    pub(crate) fn into_parts(self) -> (Duration, NativeBytes) {
       (self.interval, self.frame)
     }
   }
@@ -843,11 +953,11 @@ pub mod sse {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod compression {
-  use super::{BoxByteStream, Headers};
+  use super::{BoxByteStream, BoxNativeByteStream, Headers};
   use crate::protocol::{CompressionConfig, CompressionEncoding, ServerError};
   use bytes::Bytes;
   use flate2::write::{GzEncoder, ZlibEncoder};
-  use futures_util::{StreamExt, stream};
+  use futures_util::{Stream, StreamExt, stream};
   use std::io::Write;
   use tokio::runtime::Handle;
 
@@ -924,29 +1034,42 @@ pub mod compression {
   }
 
   pub async fn compress_bytes_async(enc: CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-    if input.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
-      return compress_bytes(enc, &input).map(Bytes::from);
+    compress_slice_async(enc, input).await.map(Bytes::from)
+  }
+
+  pub(crate) async fn compress_bytes_native_async<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<ntex::util::Bytes> {
+    compress_slice_async(enc, input).await.map(ntex::util::Bytes::from)
+  }
+
+  async fn compress_slice_async<B: AsRef<[u8]> + Send + 'static>(enc: CompressionEncoding, input: B) -> std::io::Result<Vec<u8>> {
+    if input.as_ref().len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+      return compress_bytes(enc, input.as_ref());
     }
     match Handle::try_current() {
-      Ok(handle) => handle.spawn_blocking(move || compress_bytes(enc, &input)).await.map_err(std::io::Error::other)?.map(Bytes::from),
-      Err(_) => compress_bytes(enc, &input).map(Bytes::from),
+      Ok(handle) => handle.spawn_blocking(move || compress_bytes(enc, input.as_ref())).await.map_err(std::io::Error::other)?,
+      Err(_) => compress_bytes(enc, input.as_ref()),
     }
   }
 
-  pub fn compress_stream(enc: CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
+  fn compress_stream_generic<B, O, S>(enc: CompressionEncoding, inp: S, wrap: fn(Vec<u8>) -> O) -> impl Stream<Item = Result<O, ServerError>> + Send
+  where
+    B: AsRef<[u8]> + Send + 'static,
+    O: Send + 'static,
+    S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
+  {
     let e = Enc::new(enc);
-    Box::pin(stream::unfold(Some((inp, e)), |st| async move {
+    stream::unfold(Some((inp, e)), move |st| async move {
       let (mut inp, mut e) = st?;
       loop {
         match inp.next().await {
-          Some(Ok(c)) if c.is_empty() => continue,
+          Some(Ok(c)) if c.as_ref().is_empty() => continue,
           Some(Ok(c)) => {
-            let res = if c.len() >= BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD
+            let res = if c.as_ref().len() >= BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD
               && let Ok(handle) = Handle::try_current()
             {
               match handle
                 .spawn_blocking(move || {
-                  let r = e.push(&c);
+                  let r = e.push(c.as_ref());
                   (e, r)
                 })
                 .await
@@ -960,11 +1083,11 @@ pub mod compression {
                 }
               }
             } else {
-              e.push(&c)
+              e.push(c.as_ref())
             };
             match res {
               Ok(v) if !v.is_empty() => {
-                return Some((Ok(Bytes::from(v)), Some((inp, e))));
+                return Some((Ok(wrap(v)), Some((inp, e))));
               }
               Ok(_) => continue,
               Err(err) => {
@@ -975,13 +1098,25 @@ pub mod compression {
           Some(Err(err)) => return Some((Err(err), None)),
           None => {
             return match e.finish() {
-              Ok(v) if !v.is_empty() => Some((Ok(Bytes::from(v)), None)),
+              Ok(v) if !v.is_empty() => Some((Ok(wrap(v)), None)),
               Ok(_) => None,
               Err(err) => Some((Err(ServerError::internal(err.to_string())), None)),
             };
           }
         }
       }
-    }))
+    })
+  }
+
+  pub fn compress_stream(enc: CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
+    Box::pin(compress_stream_generic(enc, inp, Bytes::from))
+  }
+
+  pub(crate) fn compress_stream_to_native<B, S>(enc: CompressionEncoding, inp: S) -> BoxNativeByteStream
+  where
+    B: AsRef<[u8]> + Send + 'static,
+    S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
+  {
+    Box::pin(compress_stream_generic(enc, inp, ntex::util::Bytes::from))
   }
 }

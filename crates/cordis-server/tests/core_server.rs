@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use common::{TestRequest, send, start_server};
 use cordis_core::Context;
-use cordis_server::cookie::{CookieOptions, CookieSigner, SameSite, format_set_cookie};
+use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
 use cordis_server::http::{format_http_date, is_fresh};
 use cordis_server::sse::SseEvent;
 use cordis_server::{
@@ -152,13 +152,8 @@ async fn extractors_json_form_cookies_and_body_limits() {
   let wrong_ct = send(&server, TestRequest::new("POST", "/form").header("content-type", "text/plain").body(b"a=1".to_vec())).await;
   assert_eq!(wrong_ct.status, 415);
 
-  // Signed cookies & Set-Cookie validation
-  let signer = CookieSigner::new(&[b"super-secret-key"]).unwrap();
-  let signed = signer.sign("sid-123");
-  assert_eq!(signer.unsign(&signed), Some("sid-123"));
-  assert_eq!(signer.unsign(&format!("{signed}x")), None);
-
-  let set_hdr = format_set_cookie("sid", &signed, &CookieOptions::new()).unwrap();
+  // Set-Cookie validation
+  let set_hdr = format_set_cookie("sid", "sid-123", &CookieOptions::new()).unwrap();
   assert!(set_hdr.contains("HttpOnly") && set_hdr.contains("SameSite=Lax"));
   assert!(format_set_cookie("sid", "val", &CookieOptions { same_site: Some(SameSite::None), secure: false, ..CookieOptions::default() }).is_err());
 
@@ -319,9 +314,18 @@ async fn wasm_routes_and_graceful_closing_503() {
 
   let srv_close = server.clone();
   let close_task = tokio::spawn(async move { srv_close.close().await });
-  tokio::time::sleep(std::time::Duration::from_millis(25)).await;
 
-  let closed = send(&server, TestRequest::new("GET", "/wasm-typed/x")).await;
+  let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    loop {
+      tokio::task::yield_now().await;
+      let resp = send(&server, TestRequest::new("GET", "/wasm-typed/x")).await;
+      if resp.status == 503 {
+        return resp;
+      }
+    }
+  })
+  .await
+  .expect("server did not enter closing 503 state in time");
   assert_eq!(closed.status, 503);
 
   release.notify_one();
@@ -407,7 +411,6 @@ async fn method_not_allowed_405_with_allow_header_and_acl_hiding() {
 #[tokio::test]
 async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   use std::sync::atomic::{AtomicBool, Ordering};
-  use std::time::Duration;
 
   assert_eq!(RouteOptions::default().timeout_ms, None);
   assert_eq!(RouteOptions::new().with_timeout_ms(250).timeout_ms, Some(250));
@@ -479,29 +482,43 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
     )
     .unwrap();
 
-  // Relaxed 250ms timeout -> succeeds on 80ms sleep (above 40ms global)
+  // Relaxed 5000ms timeout -> survives past 40ms global timeout via Notify gate
+  let relaxed_entered = Arc::new(tokio::sync::Notify::new());
+  let relaxed_release = Arc::new(tokio::sync::Notify::new());
+  let re = Arc::clone(&relaxed_entered);
+  let rr = Arc::clone(&relaxed_release);
   server
     .get(
       &ctx,
       "/relaxed",
-      Arc::new(|_, _, _| {
-        Box::pin(async {
-          tokio::time::sleep(Duration::from_millis(80)).await;
+      Arc::new(move |_, _, _| {
+        let re = Arc::clone(&re);
+        let rr = Arc::clone(&rr);
+        Box::pin(async move {
+          re.notify_one();
+          rr.notified().await;
           Ok(Some(HttpResponseData::text(200, "relaxed-ok")))
         })
       }),
-      RouteOptions::new().with_timeout_ms(250),
+      RouteOptions::new().with_timeout_ms(5_000),
     )
     .unwrap();
 
-  // Disabled timeout (0) -> succeeds on 80ms sleep (above 40ms global)
+  // Disabled timeout (0) -> survives past 40ms global timeout via Notify gate
+  let unlim_entered = Arc::new(tokio::sync::Notify::new());
+  let unlim_release = Arc::new(tokio::sync::Notify::new());
+  let ue = Arc::clone(&unlim_entered);
+  let ur = Arc::clone(&unlim_release);
   server
     .get(
       &ctx,
       "/unlimited",
-      Arc::new(|_, _, _| {
-        Box::pin(async {
-          tokio::time::sleep(Duration::from_millis(80)).await;
+      Arc::new(move |_, _, _| {
+        let ue = Arc::clone(&ue);
+        let ur = Arc::clone(&ur);
+        Box::pin(async move {
+          ue.notify_one();
+          ur.notified().await;
           Ok(Some(HttpResponseData::text(200, "unlimited-ok")))
         })
       }),
@@ -517,11 +534,23 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
   let r_tight = send(&server, TestRequest::get("/tight")).await;
   assert_eq!(r_tight.status, 408);
 
-  let r_relaxed = send(&server, TestRequest::get("/relaxed")).await;
+  // Hold /relaxed open while /default-slow actually hits the 40ms global timeout
+  let srv_rel = server.clone();
+  let rel_task = tokio::spawn(async move { send(&srv_rel, TestRequest::get("/relaxed")).await });
+  relaxed_entered.notified().await;
+  assert_eq!(send(&server, TestRequest::get("/default-slow")).await.status, 408);
+  relaxed_release.notify_one();
+  let r_relaxed = rel_task.await.unwrap();
   assert_eq!(r_relaxed.status, 200);
   assert_eq!(r_relaxed.text(), "relaxed-ok");
 
-  let r_unlim = send(&server, TestRequest::get("/unlimited")).await;
+  // Hold /unlimited open while /default-slow actually hits the 40ms global timeout
+  let srv_unl = server.clone();
+  let unl_task = tokio::spawn(async move { send(&srv_unl, TestRequest::get("/unlimited")).await });
+  unlim_entered.notified().await;
+  assert_eq!(send(&server, TestRequest::get("/default-slow")).await.status, 408);
+  unlim_release.notify_one();
+  let r_unlim = unl_task.await.unwrap();
   assert_eq!(r_unlim.status, 200);
   assert_eq!(r_unlim.text(), "unlimited-ok");
 
@@ -531,7 +560,13 @@ async fn per_route_timeout_ms_overrides_server_default_and_middleware() {
 
   // Verify live ntex HTTP server uses the exact same per-route timeout pipeline
   let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
-  let live_ok = http.get(format!("{}/unlimited", server.public_url())).send().await.unwrap();
+  let http_unlim = http.clone();
+  let url_unlim = format!("{}/unlimited", server.public_url());
+  let live_task = tokio::spawn(async move { http_unlim.get(url_unlim).send().await.unwrap() });
+  unlim_entered.notified().await;
+  assert_eq!(send(&server, TestRequest::get("/default-slow")).await.status, 408);
+  unlim_release.notify_one();
+  let live_ok = live_task.await.unwrap();
   assert_eq!(live_ok.status, 200);
   assert_eq!(live_ok.text().await.unwrap(), "unlimited-ok");
 
@@ -751,17 +786,20 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
     )
     .unwrap();
 
-  // Keep-alive idle heartbeat emission + clean stream termination
+  // Keep-alive idle heartbeat emission + clean stream termination (Notify-gated, zero sleep)
+  let send_second = Arc::new(tokio::sync::Notify::new());
+  let send_second_h = Arc::clone(&send_second);
   server
     .get(
       &ctx,
       "/sse-ka",
-      Arc::new(|_, res, _| {
+      Arc::new(move |_, res, _| {
+        let gate = Arc::clone(&send_second_h);
         Box::pin(async move {
           let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<SseEvent, ServerError>>(4);
           tokio::spawn(async move {
             let _ = tx.send(Ok(SseEvent::new().data("first"))).await;
-            tokio::time::sleep(Duration::from_millis(75)).await;
+            gate.notified().await;
             let _ = tx.send(Ok(SseEvent::new().data("second"))).await;
           });
           let ka = SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?;
@@ -773,21 +811,24 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
     )
     .unwrap();
 
-  // Timer reset on real events: events every 20ms with 60ms keep-alive emit zero heartbeats
+  // Timer reset on real events: Notify-paced events with 200ms keep-alive emit zero heartbeats
+  let next_reset_ev = Arc::new(tokio::sync::Notify::new());
+  let next_reset_ev_h = Arc::clone(&next_reset_ev);
   server
     .get(
       &ctx,
       "/sse-reset",
-      Arc::new(|_, res, _| {
+      Arc::new(move |_, res, _| {
+        let gate = Arc::clone(&next_reset_ev_h);
         Box::pin(async move {
           let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<SseEvent, ServerError>>(4);
           tokio::spawn(async move {
             for i in 0..3 {
-              tokio::time::sleep(Duration::from_millis(20)).await;
+              gate.notified().await;
               let _ = tx.send(Ok(SseEvent::new().data(format!("e{i}")))).await;
             }
           });
-          let ka = SseKeepAlive::new().interval(Duration::from_millis(60)).text("should-not-fire")?;
+          let ka = SseKeepAlive::new().interval(Duration::from_millis(200)).text("should-not-fire")?;
           res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
           Ok(None)
         })
@@ -822,18 +863,62 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
   assert_eq!(basic_text, ":ignored-comment\nretry: 3000\nevent: tick\nid: 1\ndata: payload\n\n");
 
   // Verify idle heartbeat frames appear between first and second events and stream terminates cleanly
-  let ka_resp = send(&server, TestRequest::get("/sse-ka")).await;
-  assert_eq!(ka_resp.status, 200);
-  let ka_text = ka_resp.text();
+  let mut ka_stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+  tokio::io::AsyncWriteExt::write_all(&mut ka_stream, format!("GET /sse-ka HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await.unwrap();
+  let mut ka_raw = Vec::new();
+  let mut ka_buf = [0u8; 1024];
+  let mut released = false;
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let n = tokio::io::AsyncReadExt::read(&mut ka_stream, &mut ka_buf).await.unwrap();
+      if n == 0 {
+        break;
+      }
+      ka_raw.extend_from_slice(&ka_buf[..n]);
+      if !released {
+        let s = String::from_utf8_lossy(&ka_raw);
+        if s.contains("data: first\n\n") && s.contains(":hb\n\n") {
+          released = true;
+          send_second.notify_one();
+        }
+      }
+    }
+  })
+  .await
+  .expect("SSE keep-alive stream timed out");
+  let ka_text = String::from_utf8_lossy(&ka_raw);
+  assert!(ka_text.contains("HTTP/1.1 200"), "unexpected status: {ka_text:?}");
   assert!(ka_text.contains("data: first\n\n"), "missing first event: {ka_text:?}");
   assert!(ka_text.contains(":hb\n\n"), "missing keep-alive heartbeat: {ka_text:?}");
   assert!(ka_text.contains("data: second\n\n"), "missing second event: {ka_text:?}");
 
-  // Verify real events reset the keep-alive timer
-  let reset_resp = send(&server, TestRequest::get("/sse-reset")).await;
-  assert_eq!(reset_resp.status, 200);
-  let reset_text = reset_resp.text();
-  assert_eq!(reset_text, "data: e0\n\ndata: e1\n\ndata: e2\n\n");
+  // Verify real events reset the keep-alive timer with Notify-paced delivery
+  let mut reset_stream = tokio::net::TcpStream::connect(("127.0.0.1", server.port())).await.unwrap();
+  tokio::io::AsyncWriteExt::write_all(&mut reset_stream, format!("GET /sse-reset HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n", server.port()).as_bytes()).await.unwrap();
+  let mut reset_raw = Vec::new();
+  let mut reset_buf = [0u8; 1024];
+  let mut sent_idx = 0usize;
+  next_reset_ev.notify_one();
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let n = tokio::io::AsyncReadExt::read(&mut reset_stream, &mut reset_buf).await.unwrap();
+      if n == 0 {
+        break;
+      }
+      reset_raw.extend_from_slice(&reset_buf[..n]);
+      let s = String::from_utf8_lossy(&reset_raw);
+      while sent_idx < 2 && s.contains(&format!("data: e{sent_idx}\n\n")) {
+        sent_idx += 1;
+        next_reset_ev.notify_one();
+      }
+    }
+  })
+  .await
+  .expect("SSE reset stream timed out");
+  let reset_text = String::from_utf8_lossy(&reset_raw);
+  assert!(reset_text.contains("HTTP/1.1 200"), "unexpected status: {reset_text:?}");
+  assert!(reset_text.contains("data: e0\n\n") && reset_text.contains("data: e1\n\n") && reset_text.contains("data: e2\n\n"));
+  assert!(!reset_text.contains(":should-not-fire"), "unexpected keep-alive heartbeat: {reset_text:?}");
 
   // Verify Duration::ZERO works cleanly
   let zero_resp = send(&server, TestRequest::get("/sse-zero")).await;

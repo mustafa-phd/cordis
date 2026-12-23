@@ -42,7 +42,7 @@ pub mod acl {
   struct CompiledHostSet {
     any: bool,
     exact: std::collections::HashSet<String>,
-    suffixes: Vec<String>,
+    suffixes: std::collections::HashSet<String>,
   }
   impl CompiledHostSet {
     fn from_patterns(patterns: &[String]) -> Self {
@@ -53,7 +53,7 @@ pub mod acl {
           out.any = true;
         } else if let Some(s) = p.strip_prefix("*.") {
           if !s.is_empty() {
-            out.suffixes.push(s.to_owned());
+            out.suffixes.insert(s.to_owned());
           }
         } else {
           out.exact.insert(p);
@@ -62,9 +62,20 @@ pub mod acl {
       out
     }
     fn matches(&self, normalized_host: &str) -> bool {
-      self.any
-        || self.exact.contains(normalized_host)
-        || self.suffixes.iter().any(|s| normalized_host.len() > s.len() && normalized_host.ends_with(s.as_str()) && normalized_host.as_bytes()[normalized_host.len() - s.len() - 1] == b'.')
+      if self.any || self.exact.contains(normalized_host) {
+        return true;
+      }
+      if self.suffixes.is_empty() {
+        return false;
+      }
+      let mut rest = normalized_host;
+      while let Some((_, suffix)) = rest.split_once('.') {
+        if self.suffixes.contains(suffix) {
+          return true;
+        }
+        rest = suffix;
+      }
+      false
     }
   }
   #[derive(Debug, Clone)]
@@ -451,9 +462,12 @@ pub mod rate_limit {
       let shards = std::array::from_fn(|i| Mutex::new(Shard { cap: (t / SHARDS + usize::from(i < t % SHARDS)).max(1), seq: 0, map: HashMap::new(), order: VecDeque::new() }));
       Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
     }
-    pub fn check(&self, key: &str) -> RateLimitResult {
+    pub fn check_at(&self, key: &str, now: Instant) -> RateLimitResult {
       let i = (self.hasher.hash_one(key) as usize) & (SHARDS - 1);
-      lock(&self.shards[i]).check(key, Instant::now(), self.max, self.window)
+      lock(&self.shards[i]).check(key, now, self.max, self.window)
+    }
+    pub fn check(&self, key: &str) -> RateLimitResult {
+      self.check_at(key, Instant::now())
     }
   }
   #[cfg(not(target_arch = "wasm32"))]
@@ -828,7 +842,7 @@ pub mod static_files {
         file = file.slice(Some(a as i64), Some((b + 1) as i64));
       }
       let strm = file.stream(None).map_err(|e| ServerError::internal(e.to_string()))?;
-      res.stream(Box::pin(strm.map(|r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())))));
+      res.native_stream(Box::pin(strm.map(|r| r.map(ntex::util::Bytes::from).map_err(|e| ServerError::internal(e.to_string())))));
     }
     Ok(None)
   }

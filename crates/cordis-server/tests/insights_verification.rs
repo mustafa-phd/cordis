@@ -55,11 +55,11 @@ async fn rate_limit_store_saturation_eviction_and_expiry_reset() {
   assert_eq!(readmitted.remaining, 1);
 
   // Verify window expiration resets count/expiry and moves slot to tail in O(1).
+  let t0 = std::time::Instant::now();
   let short_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 25, max_keys: 16, ..RateLimitConfig::default() });
-  assert!(short_store.check("ephemeral").allowed);
-  assert!(!short_store.check("ephemeral").allowed);
-  tokio::time::sleep(Duration::from_millis(40)).await;
-  let reset = short_store.check("ephemeral");
+  assert!(short_store.check_at("ephemeral", t0).allowed);
+  assert!(!short_store.check_at("ephemeral", t0).allowed);
+  let reset = short_store.check_at("ephemeral", t0 + Duration::from_millis(25));
   assert!(reset.allowed);
   assert_eq!(reset.remaining, 0);
 }
@@ -98,6 +98,17 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
   assert!(!cfg.allows_host("[::1"));
   assert!(!cfg.allows_host("[::1]evil"));
   assert!(!cfg.allows_host("[not-an-ip]:8080"));
+
+  // Large wildcard set O(1) dot-boundary lookup with deep subdomains & deny precedence
+  let mut many_wildcards: Vec<String> = (0..256).map(|i| format!("*.tenant-{i}.service.internal")).collect();
+  many_wildcards.push("*.sub.example.org".into());
+  let large_matcher = AclConfig { allowed_hosts: Some(AllowedHosts::List(many_wildcards)), deny_hosts: vec!["*.blocked.tenant-42.service.internal".into()] }.compile();
+  assert!(large_matcher.allows_host("api.tenant-42.service.internal"));
+  assert!(large_matcher.allows_host("a.b.c.tenant-255.service.internal:8443"));
+  assert!(large_matcher.allows_host("deep.sub.example.org."));
+  assert!(!large_matcher.allows_host("tenant-42.service.internal"));
+  assert!(!large_matcher.allows_host("evil-tenant-42.service.internal"));
+  assert!(!large_matcher.allows_host("x.blocked.tenant-42.service.internal"));
   assert!(!cfg.allows_host("api.example.com:notaport"));
 
   // Deny rule with IPv6 overrides AllowedHosts::Any
