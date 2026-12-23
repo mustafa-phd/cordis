@@ -147,6 +147,20 @@ pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
   let bad = |i| t.as_bytes()[i] == b':' && !is_safe_url_scheme(&t[..i]);
   Cow::Borrowed(if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(bad) { "about:blank" } else { t })
 }
+fn srcset_descriptor_end(t: &str) -> usize {
+  let (b, mut i) = (t.as_bytes(), 0);
+  while let Some(rel) = memchr2(b',', b'(', &b[i..]) {
+    i += rel;
+    if b[i] == b',' {
+      return i + 1;
+    }
+    let Some(close) = memchr(b')', &b[i + 1..]) else {
+      return b.len();
+    };
+    i += close + 2;
+  }
+  b.len()
+}
 pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
   let (mut out, mut r, mut chg) = (String::new(), srcset, false);
   while !r.is_empty() {
@@ -158,15 +172,16 @@ pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
     }
     let sp = rest.find(|c: char| c.is_ascii_whitespace());
     let (u, t) = rest.split_at(sp.unwrap_or(rest.len()));
-    let (u, c) = u.strip_suffix(',').map_or((u, false), |s| (s, true));
-    let cl = sanitize_url_attr(u);
-    chg |= cl.as_ref() != u;
+    let trimmed = u.trim_end_matches(',');
+    let trail = &u[trimmed.len()..];
+    let cl = sanitize_url_attr(trimmed);
+    chg |= cl.as_ref() != trimmed;
     out.push_str(&cl);
-    let end = if c {
-      out.push(',');
+    let end = if !trail.is_empty() {
+      out.push_str(trail);
       0
     } else {
-      memchr(b',', t.as_bytes()).map_or(t.len(), |i| i + 1)
+      srcset_descriptor_end(t)
     };
     out.push_str(&t[..end]);
     r = &t[end..];

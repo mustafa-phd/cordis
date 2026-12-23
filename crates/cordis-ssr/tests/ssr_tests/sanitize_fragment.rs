@@ -201,3 +201,24 @@ fn sanitize_html_fragment_drops_mixed_case_raw_and_nested_drop_tags() {
     assert_eq!(sanitize_html_fragment(input), "<p>ok</p><p>end</p>", "failed for mixed-case drop payload: {input}");
   }
 }
+
+#[test]
+fn sanitize_html_fragment_blocks_parenthesized_srcset_smuggling_and_preserves_safe_commas() {
+  let input = concat!(
+    r#"<img srcset="/a.png (1,2/3),data:image/svg+xml,&lt;svg/&gt; 2x" alt="data">"#, r#"<img srcset="/a.png (1,2/3), javascript:alert(1) 2x" alt="js">"#,
+    r#"<img srcset="/a.png (1,2/3), //evil.com/x.png 2x" alt="proto">"#, r#"<img srcset="/a.png ((1,2/3), javascript:alert(1))" alt="nested">"#,
+    r#"<img srcset="/a.png (1,2/3) (4,5/6), data:text/html,x 2x" alt="multi">"#, r#"<img srcset="/a.png,,, javascript:alert(1),, /ok.png 2x" alt="commas">"#,
+    r#"<img srcset="/a.png (1,2, javascript:alert(1)" alt="unclosed">"#, r#"<img srcset="/a.png (1,2/3), /b.png 2x" alt="safe">"#,
+  );
+
+  let out = sanitize_html_fragment(input);
+  assert_eq!(
+    out,
+    concat!(
+      r#"<img srcset="/a.png (1,2/3),about:blank 2x" alt="data">"#, r#"<img srcset="/a.png (1,2/3), about:blank 2x" alt="js">"#, r#"<img srcset="/a.png (1,2/3), about:blank 2x" alt="proto">"#,
+      r#"<img srcset="/a.png ((1,2/3), about:blank" alt="nested">"#, r#"<img srcset="/a.png (1,2/3) (4,5/6), about:blank 2x" alt="multi">"#,
+      r#"<img srcset="/a.png,,, about:blank,, /ok.png 2x" alt="commas">"#, r#"<img srcset="/a.png (1,2, javascript:alert(1)" alt="unclosed">"#,
+      r#"<img srcset="/a.png (1,2/3), /b.png 2x" alt="safe">"#,
+    )
+  );
+}

@@ -121,6 +121,42 @@ fn sanitize_srcset_attr_neutralizes_disallowed_schemes_across_candidates() {
 }
 
 #[test]
+fn sanitize_srcset_attr_tracks_whatwg_in_parens_descriptors_and_trailing_commas() {
+  // Parenthesized comma-slash smuggling for data:, javascript:, and protocol-relative // URLs.
+  let smuggled = [
+    ("/a.png (1,2/3),data:image/svg+xml,<svg/> 2x", "/a.png (1,2/3),about:blank 2x"),
+    ("/a.png (1,2/3), javascript:alert(1) 2x", "/a.png (1,2/3), about:blank 2x"),
+    ("/a.png (1,2/3), //evil.com/x.png 2x", "/a.png (1,2/3), about:blank 2x"),
+    ("/a.png (1,2/3), /\\evil.com/x.png 2x", "/a.png (1,2/3), about:blank 2x"),
+    // Nested ((...) exits `in parens` on the very first `)` per WHATWG 4.8.4.2.1.
+    ("/a.png ((1,2/3), javascript:alert(1))", "/a.png ((1,2/3), about:blank"),
+    ("/a.png ((1), data:text/html,<svg/>)", "/a.png ((1), about:blank"),
+    ("/a.png ((1,2/3)), //evil.com/x.png 2x", "/a.png ((1,2/3)), about:blank 2x"),
+    // Multiple parenthesized groups before candidate separator.
+    ("/a.png (1,2/3) (4,5/6), javascript:alert(1) 2x", "/a.png (1,2/3) (4,5/6), about:blank 2x"),
+    ("/a.png (1,2/3) (4,5/6), data:text/html,x 2x, /ok.png (7,8/9), //evil.com/y.png 3x", "/a.png (1,2/3) (4,5/6), about:blank 2x, /ok.png (7,8/9), about:blank 3x"),
+    // Unclosed `(` consumes to EOF; unsafe first candidate is still neutralized.
+    ("javascript:alert(1) (1,2, /ok.png", "about:blank (1,2, /ok.png"),
+    // Repeated trailing commas on candidate URLs preserve exact comma slices.
+    ("javascript:alert(1),,, /ok.png 2x", "about:blank,,, /ok.png 2x"),
+    ("/ok.png,,, javascript:alert(1),, //evil.com/x.png,,,", "/ok.png,,, about:blank,, about:blank,,,"),
+    ("data:text/html,x,,", "about:blank,,"),
+  ];
+
+  for (input, expected) in smuggled {
+    let res = sanitize_srcset_attr(input);
+    assert_eq!(res.as_ref(), expected, "unexpected sanitization for srcset {input:?}");
+  }
+
+  // Safe inputs with parenthesized descriptors, unclosed `(`, and repeated trailing commas remain Cow::Borrowed.
+  for safe in ["/a.png (1,2/3), /b.png 2x", "/a.png (1,2) (3,4), https://cdn.example.com/b.png 2x", "/a.png (1,2, javascript:alert(1)", "/a.png ((1,2/3), /b.png 2x", "/a.png,,, /b.png,,", ",,,"] {
+    let res = sanitize_srcset_attr(safe);
+    assert!(matches!(res, Cow::Borrowed(_)), "must not allocate for safe srcset {safe:?}");
+    assert_eq!(res.as_ref(), safe);
+  }
+}
+
+#[test]
 fn write_escaped_helpers_match_cow_escapers_across_all_contexts() {
   let samples = [
     "", "plain text 12345", "café 🚀 日本語", "a & b < c > d \"e\" 'f'", "<script>alert('xss')</script>", "body { color: red; } </style></STYLE><script>",
