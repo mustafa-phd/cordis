@@ -319,24 +319,22 @@ fn is_inline(v: &ConfigValue) -> bool {
   }
 }
 
-fn depth_err() -> YamlError {
-  YamlError::new(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), 1, 1)
-}
-
 fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) -> Result<(), YamlError> {
   if depth > MAX_EVAL_DEPTH {
-    return Err(depth_err());
+    return Err(YamlError::new(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), 1, 1));
   }
   match val {
     ConfigValue::Null => out.push_str("null"),
     ConfigValue::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
-    ConfigValue::Int(i) => out.push_str(&i.to_string()),
+    ConfigValue::Int(i) => {
+      let _ = write!(out, "{i}");
+    }
     ConfigValue::Float(f) if f.is_nan() => out.push_str(".nan"),
     ConfigValue::Float(f) if f.is_infinite() => out.push_str(if f.is_sign_negative() { "-.inf" } else { ".inf" }),
     ConfigValue::Float(f) => {
-      let s = f.to_string();
-      out.push_str(&s);
-      if !s.contains(['.', 'e', 'E']) {
+      let start = out.len();
+      let _ = write!(out, "{f}");
+      if !out[start..].contains(['.', 'e', 'E']) {
         out.push_str(".0");
       }
     }
@@ -373,7 +371,7 @@ fn emit_value(val: &ConfigValue, indent: usize, depth: usize, out: &mut String) 
 
 fn emit_map(obj: &ConfigObject, indent: usize, first_inline: bool, depth: usize, out: &mut String) -> Result<(), YamlError> {
   if depth > MAX_EVAL_DEPTH {
-    return Err(depth_err());
+    return Err(YamlError::new(format!("YAML nesting depth limit exceeded (max {MAX_EVAL_DEPTH})"), 1, 1));
   }
   let pad = " ".repeat(indent);
   for (idx, (k, v)) in obj.iter().enumerate() {
@@ -688,19 +686,16 @@ pub fn interpolate_env(v: &ConfigValue, env: &BTreeMap<String, String>, base: &[
 
 pub fn interpolate_env_with<E: EnvLookup>(v: &ConfigValue, env: &E, base: &[PathSegment]) -> InterpolateEnvResponse {
   let (mut path, mut issues) = (base.to_vec(), Vec::new());
-  let value = walk(v, env, &mut path, None, &mut issues, None, None, 0);
+  let value = walk(v, env, &mut path, &mut issues, None, 0);
   InterpolateEnvResponse { value, issues }
 }
 
-pub(crate) fn interpolate_env_items_with_provenance<E: EnvLookup>(
-  items: &[ConfigValue], env: &E, base: &[PathSegment], mut provenance: Option<&mut ProvenanceMap>,
-) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
+pub(crate) fn interpolate_env_items<E: EnvLookup>(items: &[ConfigValue], env: &E, base: &[PathSegment]) -> (Vec<ConfigValue>, Vec<InterpolationIssue>) {
   let (mut path, mut issues) = (base.to_vec(), Vec::new());
   let mut out = Vec::with_capacity(items.len());
   for (idx, item) in items.iter().enumerate() {
     path.push(PathSegment::Index(idx));
-    let prov_prefix = item.spec_id().map(str::to_owned);
-    let val = walk(item, env, &mut path, prov_prefix.as_deref(), &mut issues, provenance.as_deref_mut(), None, 1);
+    let val = walk(item, env, &mut path, &mut issues, None, 1);
     path.pop();
     out.push(val);
   }
@@ -711,10 +706,8 @@ fn push_issue(issues: &mut Vec<InterpolationIssue>, key: &str, path: &[PathSegme
   issues.push(InterpolationIssue { key: key.to_owned(), path: path.to_vec(), message: msg.into(), location: None });
 }
 
-#[allow(clippy::too_many_arguments)]
 fn walk<E: EnvLookup>(
-  v: &ConfigValue, env: &E, path: &mut Vec<PathSegment>, prov_path: Option<&str>, issues: &mut Vec<InterpolationIssue>, mut provenance: Option<&mut ProvenanceMap>,
-  mut pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>, depth: usize,
+  v: &ConfigValue, env: &E, path: &mut Vec<PathSegment>, issues: &mut Vec<InterpolationIssue>, mut pos_vars: Option<&mut HashMap<Vec<PathSegment>, Vec<String>>>, depth: usize,
 ) -> ConfigValue {
   if depth >= MAX_INTERPOLATION_DEPTH {
     push_issue(issues, "", path, DEPTH_MSG);
@@ -736,19 +729,14 @@ fn walk<E: EnvLookup>(
         }
         i += 1;
       }
-      let track = provenance.is_some() || pos_vars.is_some();
       let mut used_vars = Vec::new();
-      let mut interp = Interp { input: s, braces, env, path, issues, used_vars: track.then_some(&mut used_vars) };
+      let mut interp = Interp { input: s, braces, env, path, issues, used_vars: pos_vars.is_some().then_some(&mut used_vars) };
       let resolved = interp.run(0, s.len(), depth);
-      if !used_vars.is_empty() {
-        if let (Some(map), Some(p)) = (provenance, prov_path) {
-          map.insert(p.to_owned(), ValueProvenance::new(ProvenanceSource::EnvInterpolation { vars: used_vars.clone() }, PRECEDENCE_ENV_INTERPOLATION));
-        }
-        if let Some(pv) = pos_vars
-          && !path.is_empty()
-        {
-          pv.insert(path.clone(), used_vars);
-        }
+      if !used_vars.is_empty()
+        && let Some(pv) = pos_vars
+        && !path.is_empty()
+      {
+        pv.insert(path.clone(), used_vars);
       }
       ConfigValue::String(resolved)
     }
@@ -758,8 +746,7 @@ fn walk<E: EnvLookup>(
         .enumerate()
         .map(|(idx, item)| {
           path.push(PathSegment::Index(idx));
-          let child_prov = prov_path.map(|p| format!("{p}.{idx}"));
-          let val = walk(item, env, path, child_prov.as_deref(), issues, provenance.as_deref_mut(), pos_vars.as_deref_mut(), depth + 1);
+          let val = walk(item, env, path, issues, pos_vars.as_deref_mut(), depth + 1);
           path.pop();
           val
         })
@@ -770,8 +757,7 @@ fn walk<E: EnvLookup>(
         .iter()
         .map(|(k, v)| {
           path.push(PathSegment::Key(k.clone()));
-          let child_prov = prov_path.map(|p| format!("{p}.{k}"));
-          let val = walk(v, env, path, child_prov.as_deref(), issues, provenance.as_deref_mut(), pos_vars.as_deref_mut(), depth + 1);
+          let val = walk(v, env, path, issues, pos_vars.as_deref_mut(), depth + 1);
           path.pop();
           (k.clone(), val)
         })
@@ -874,117 +860,12 @@ fn is_var(s: &str) -> bool {
   !b.is_empty() && (b[0].is_ascii_alphabetic() || b[0] == b'_') && b[1..].iter().all(|&c| c.is_ascii_alphanumeric() || c == b'_')
 }
 
-// ── Provenance, prefixed env binding, diff/lookup & sync config resolver ────
+// ── Prefixed env binding, CLI overrides, diff/lookup & sync config resolver ─
 
 /// Default key-segment separator for prefixed environment variable bindings.
 pub const DEFAULT_ENV_SEPARATOR: &str = "__";
 
-/// Precedence ranks for provenance layers (higher value wins).
-pub const PRECEDENCE_BASE: u16 = 0;
-pub const PRECEDENCE_OVERLAY_BASE: u16 = 1;
-pub const PRECEDENCE_PATCH: u16 = 100;
-pub const PRECEDENCE_ENV_INTERPOLATION: u16 = 200;
-pub const PRECEDENCE_ENV_PREFIXED: u16 = 300;
-pub const PRECEDENCE_CLI_OVERRIDE: u16 = 400;
-
 pub const DECL_RESERVED_FIELDS: &[&str] = &["id", "name", "config", "disabled", "inject", "isolate", "when", "manifest"];
-
-/// Identifies the configuration layer that supplied a resolved value.
-///
-/// Raw environment variable values are intentionally never stored here to
-/// prevent secret leakage in diagnostics or serialized snapshots.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub enum ProvenanceSource {
-  BaseFile { path: String },
-  OverlayFile { path: String, layer: usize },
-  Patch { index: usize },
-  EnvInterpolation { vars: Vec<String> },
-  EnvPrefixed { var: String },
-  CliOverride { key: String },
-}
-
-/// Per-key provenance metadata for a resolved configuration path.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ValueProvenance {
-  pub source: ProvenanceSource,
-  pub precedence: u16,
-}
-
-impl ValueProvenance {
-  pub fn new(source: ProvenanceSource, precedence: u16) -> Self {
-    Self { source, precedence }
-  }
-}
-
-/// Deterministic, `postcard`-serializable snapshot of all tracked provenance entries.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProvenanceSnapshot {
-  pub entries: Vec<(String, ValueProvenance)>,
-}
-
-pub(crate) type ProvenanceMap = HashMap<String, ValueProvenance>;
-
-pub(crate) fn snapshot_provenance(map: &ProvenanceMap) -> ProvenanceSnapshot {
-  let mut entries: Vec<(String, ValueProvenance)> = map.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
-  entries.sort_by(|a, b| a.0.cmp(&b.0));
-  ProvenanceSnapshot { entries }
-}
-
-fn record_value_paths(prefix: &str, val: &ConfigValue, prov: &ValueProvenance, out: &mut ProvenanceMap) {
-  match val {
-    ConfigValue::Object(obj) => {
-      if obj.is_empty() {
-        out.insert(prefix.to_owned(), prov.clone());
-        return;
-      }
-      for (k, v) in obj {
-        record_value_paths(&format!("{prefix}.{k}"), v, prov, out);
-      }
-    }
-    ConfigValue::Array(items) => {
-      out.insert(prefix.to_owned(), prov.clone());
-      for (idx, item) in items.iter().enumerate() {
-        record_value_paths(&format!("{prefix}.{idx}"), item, prov, out);
-      }
-    }
-    _ => {
-      out.insert(prefix.to_owned(), prov.clone());
-    }
-  }
-}
-
-pub(crate) fn record_decls_provenance(decls: &[ConfigValue], prov: &ValueProvenance, out: &mut ProvenanceMap) {
-  for decl in decls {
-    if let Some(id) = decl.spec_id()
-      && let Some(fields) = decl.as_object()
-    {
-      for (k, v) in fields {
-        if k != "id" {
-          record_value_paths(&format!("{id}.{k}"), v, prov, out);
-        }
-      }
-    }
-    if let Some(members) = super::group_members(decl) {
-      record_decls_provenance(members, prov, out);
-    }
-  }
-}
-
-pub(crate) fn record_patches_provenance(patches: &[PatchOptions], out: &mut ProvenanceMap) {
-  for (index, patch) in patches.iter().enumerate() {
-    let prov = ValueProvenance::new(ProvenanceSource::Patch { index }, PRECEDENCE_PATCH);
-    if let Some(ref ins) = patch.insert {
-      record_decls_provenance(ins, &prov, out);
-      continue;
-    }
-    let Some(ref id) = patch.id else { continue };
-    for (k, v) in &patch.overrides {
-      if k != "id" {
-        record_value_paths(&format!("{id}.{k}"), v, &prov, out);
-      }
-    }
-  }
-}
 
 /// Safely coerces a raw environment variable string into a `ConfigValue` scalar.
 ///
@@ -1011,59 +892,117 @@ pub fn coerce_env_scalar(raw: &str) -> ConfigValue {
   }
 }
 
-fn has_exact_decl(items: &[ConfigValue], target: &str) -> bool {
-  items.iter().any(|item| item.spec_id() == Some(target) || super::group_members(item).is_some_and(|m| has_exact_decl(m, target)))
-}
-
-fn find_decl_mut<'a>(items: &'a mut [ConfigValue], target: &str) -> Option<&'a mut ConfigValue> {
-  let exact = has_exact_decl(items, target);
-  find_decl_mut_mode(items, target, exact)
-}
-
-fn find_decl_mut_mode<'a>(items: &'a mut [ConfigValue], target: &str, exact: bool) -> Option<&'a mut ConfigValue> {
-  for item in items {
-    let matched = item.spec_id().is_some_and(|id| if exact { id == target } else { id.eq_ignore_ascii_case(target) });
-    if matched {
-      return Some(item);
+fn find_decl_pos_path_mode(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment], exact: bool) -> Option<Vec<PathSegment>> {
+  for (idx, item) in items.iter().enumerate() {
+    let mut cur = prefix.to_vec();
+    cur.push(PathSegment::Index(idx));
+    if item.spec_id().is_some_and(|id| if exact { id == target_id } else { id.eq_ignore_ascii_case(target_id) }) {
+      return Some(cur);
     }
-    if let Some(found) = super::group_members_mut(item).and_then(|m| find_decl_mut_mode(m, target, exact)) {
-      return Some(found);
+    if let Some(members) = super::group_members(item) {
+      cur.push(PathSegment::Key("config".to_owned()));
+      if let Some(found) = find_decl_pos_path_mode(members, target_id, &cur, exact) {
+        return Some(found);
+      }
     }
   }
   None
 }
 
-fn resolve_obj_key(obj: &ConfigObject, seg: &str) -> String {
-  if obj.contains_key(seg) {
-    return seg.to_owned();
-  }
-  for (k, _) in obj {
-    if k.eq_ignore_ascii_case(seg) {
-      return k.clone();
-    }
-  }
-  seg.to_ascii_lowercase()
+fn find_decl_pos_path_ci(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment]) -> Option<Vec<PathSegment>> {
+  find_decl_pos_path_mode(items, target_id, prefix, true).or_else(|| find_decl_pos_path_mode(items, target_id, prefix, false))
 }
 
-fn set_nested_path(root: &mut ConfigValue, segments: &[&str], value: ConfigValue) -> Option<Vec<String>> {
+fn resolve_pos_path_mut<'a>(mut cur: &'a mut ConfigValue, pos_path: &[PathSegment]) -> Option<&'a mut ConfigValue> {
+  for seg in pos_path {
+    cur = match (cur, seg) {
+      (ConfigValue::Array(xs), PathSegment::Index(i)) => xs.get_mut(*i)?,
+      (ConfigValue::Object(o), PathSegment::Key(k)) => o.get_mut(k)?,
+      _ => return None,
+    };
+  }
+  Some(cur)
+}
+
+fn resolve_items_pos_path_mut<'a>(items: &'a mut [ConfigValue], pos_path: &[PathSegment]) -> Option<&'a mut ConfigValue> {
+  let (PathSegment::Index(first), rest) = (pos_path.first()?, &pos_path[1..]) else { return None };
+  resolve_pos_path_mut(items.get_mut(*first)?, rest)
+}
+
+fn resolve_obj_key(obj: &ConfigObject, seg: &str, lowercase_new: bool) -> String {
+  if obj.contains_key(seg) {
+    seg.to_owned()
+  } else if let Some((k, _)) = obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)) {
+    k.clone()
+  } else if lowercase_new {
+    seg.to_ascii_lowercase()
+  } else {
+    seg.to_owned()
+  }
+}
+
+struct OriginTrack<'a> {
+  base_pos: &'a [PathSegment],
+  source: &'a str,
+  file_origins: &'a mut OriginMap,
+  env_origins: &'a mut OriginMap,
+}
+
+fn set_nested_value(root: &mut ConfigValue, segments: &[&str], value: ConfigValue, lowercase_new: bool, allow_array_index: bool, mut origins: Option<OriginTrack<'_>>) -> Option<Vec<String>> {
   if segments.is_empty() {
     return None;
   }
   let mut resolved_keys = Vec::with_capacity(segments.len());
+  let mut pos_path = origins.as_ref().map_or_else(Vec::new, |o| o.base_pos.to_vec());
   let mut cur = root;
   for (idx, seg) in segments.iter().enumerate() {
-    let obj = cur.as_object_mut()?;
-    let key = resolve_obj_key(obj, seg);
-    resolved_keys.push(key.clone());
-    if idx + 1 == segments.len() {
-      obj.insert(key, value);
-      return Some(resolved_keys);
+    let is_last = idx + 1 == segments.len();
+    match cur {
+      ConfigValue::Object(obj) => {
+        let key = resolve_obj_key(obj, seg, lowercase_new);
+        resolved_keys.push(key.clone());
+        if origins.is_some() {
+          pos_path.push(PathSegment::Key(key.clone()));
+        }
+        if is_last {
+          if let Some(o) = origins.as_mut() {
+            o.file_origins.retain(|p, _| !p.starts_with(&pos_path));
+            o.env_origins.retain(|p, _| !p.starts_with(&pos_path));
+            record_leaf_origins(&value, &mut pos_path, o.source, o.file_origins);
+          }
+          obj.insert(key, value);
+          return Some(resolved_keys);
+        }
+        if !obj.contains_key(&key) {
+          obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
+        }
+        cur = obj.get_mut(&key)?;
+        if !allow_array_index {
+          cur.as_object_mut()?;
+        }
+      }
+      ConfigValue::Array(xs) if allow_array_index => {
+        let i = seg.parse::<usize>().ok()?;
+        if i >= xs.len() {
+          return None;
+        }
+        resolved_keys.push(i.to_string());
+        if origins.is_some() {
+          pos_path.push(PathSegment::Index(i));
+        }
+        if is_last {
+          if let Some(o) = origins.as_mut() {
+            o.file_origins.retain(|p, _| !p.starts_with(&pos_path));
+            o.env_origins.retain(|p, _| !p.starts_with(&pos_path));
+            record_leaf_origins(&value, &mut pos_path, o.source, o.file_origins);
+          }
+          xs[i] = value;
+          return Some(resolved_keys);
+        }
+        cur = xs.get_mut(i)?;
+      }
+      _ => return None,
     }
-    if !obj.contains_key(&key) {
-      obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
-    }
-    cur = obj.get_mut(&key)?;
-    cur.as_object_mut()?;
   }
   None
 }
@@ -1108,7 +1047,8 @@ pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String
     if segments.len() < 2 || segments.iter().any(|s| s.is_empty()) || segments[1].eq_ignore_ascii_case("id") {
       continue;
     }
-    let Some(decl) = find_decl_mut(items, segments[0]) else { continue };
+    let Some(pos_path) = find_decl_pos_path_ci(items, segments[0], &[]) else { continue };
+    let Some(decl) = resolve_items_pos_path_mut(items, &pos_path) else { continue };
     let Some(decl_id) = decl.spec_id().map(str::to_owned) else { continue };
 
     let coerced = coerce_env_scalar(raw_val);
@@ -1116,9 +1056,9 @@ pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String
       let mut path_segs = Vec::with_capacity(segments.len());
       path_segs.push("config");
       path_segs.extend_from_slice(&segments[1..]);
-      set_nested_path(decl, &path_segs, coerced)
+      set_nested_value(decl, &path_segs, coerced, true, false, None)
     } else {
-      set_nested_path(decl, &segments[1..], coerced)
+      set_nested_value(decl, &segments[1..], coerced, true, false, None)
     };
 
     if let Some(keys) = bound_keys {
@@ -1134,60 +1074,28 @@ pub fn bind_prefixed_env(items: &mut [ConfigValue], env: &HashMap<String, String
   applied
 }
 
-fn resolve_key_preserve_case(obj: &ConfigObject, seg: &str) -> String {
-  if obj.contains_key(seg) { seg.to_owned() } else { obj.iter().find(|(k, _)| k.eq_ignore_ascii_case(seg)).map_or_else(|| seg.to_owned(), |(k, _)| k.clone()) }
+fn find_cli_override_target(items: &[ConfigValue], seg0: &str) -> Option<Vec<PathSegment>> {
+  if let Ok(i) = seg0.parse::<usize>()
+    && i < items.len()
+  {
+    Some(vec![PathSegment::Index(i)])
+  } else {
+    find_decl_pos_path_ci(items, seg0, &[])
+  }
 }
 
-fn set_nested_preserve_case(root: &mut ConfigValue, segments: &[&str], value: ConfigValue) -> Option<Vec<String>> {
-  if segments.is_empty() {
-    return None;
+fn apply_cli_override_on_decl(target: &mut ConfigValue, segs: &[&str], parsed: ConfigValue, origins: Option<OriginTrack<'_>>) -> Option<Vec<String>> {
+  if !is_reserved_or_existing_field(target, segs[1]) {
+    let mut full = Vec::with_capacity(segs.len());
+    full.push("config");
+    full.extend_from_slice(&segs[1..]);
+    set_nested_value(target, &full, parsed, false, true, origins)
+  } else {
+    set_nested_value(target, &segs[1..], parsed, false, true, origins)
   }
-  let mut resolved_keys = Vec::with_capacity(segments.len());
-  let mut cur = root;
-  for (idx, seg) in segments.iter().enumerate() {
-    if idx + 1 == segments.len() {
-      match cur {
-        ConfigValue::Object(obj) => {
-          let key = resolve_key_preserve_case(obj, seg);
-          resolved_keys.push(key.clone());
-          obj.insert(key, value);
-          return Some(resolved_keys);
-        }
-        ConfigValue::Array(xs) => {
-          let i = seg.parse::<usize>().ok()?;
-          if i < xs.len() {
-            resolved_keys.push(i.to_string());
-            xs[i] = value;
-            return Some(resolved_keys);
-          }
-          return None;
-        }
-        _ => return None,
-      }
-    }
-    match cur {
-      ConfigValue::Object(obj) => {
-        let key = resolve_key_preserve_case(obj, seg);
-        resolved_keys.push(key.clone());
-        if !obj.contains_key(&key) {
-          obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
-        }
-        cur = obj.get_mut(&key)?;
-      }
-      ConfigValue::Array(xs) => {
-        let i = seg.parse::<usize>().ok()?;
-        resolved_keys.push(i.to_string());
-        cur = xs.get_mut(i)?;
-      }
-      _ => return None,
-    }
-  }
-  None
 }
 
-/// Applies raw CLI `--config key=value` overrides in place onto top-level declarations,
-/// returning applied `(canonical_path, raw_key)` pairs without storing raw values.
-pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> {
+fn apply_cli_overrides_to_items(items: &mut [ConfigValue], overrides: &[(String, String)], mut origins: Option<(&mut OriginMap, &mut OriginMap)>) -> Vec<(String, String)> {
   if items.is_empty() || overrides.is_empty() {
     return Vec::new();
   }
@@ -1197,26 +1105,12 @@ pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, Strin
     if segs.len() < 2 || segs[1].eq_ignore_ascii_case("id") {
       continue;
     }
-    let target = if let Ok(i) = segs[0].parse::<usize>()
-      && i < items.len()
-    {
-      &mut items[i]
-    } else if let Some(decl) = find_decl_mut(items, segs[0]) {
-      decl
-    } else {
-      continue;
-    };
+    let Some(pos_path) = find_cli_override_target(items, segs[0]) else { continue };
+    let Some(target) = resolve_items_pos_path_mut(items, &pos_path) else { continue };
     let decl_id = target.spec_id().unwrap_or(segs[0]).to_owned();
     let parsed = crate::config::parse_cli_config_value(raw_val);
-    let bound_keys = if !is_reserved_or_existing_field(target, segs[1]) {
-      let mut full = Vec::with_capacity(segs.len());
-      full.push("config");
-      full.extend_from_slice(&segs[1..]);
-      set_nested_preserve_case(target, &full, parsed)
-    } else {
-      set_nested_preserve_case(target, &segs[1..], parsed)
-    };
-    if let Some(keys) = bound_keys {
+    let track = origins.as_mut().map(|(fo, eo)| OriginTrack { base_pos: &pos_path, source: "cli", file_origins: fo, env_origins: eo });
+    if let Some(keys) = apply_cli_override_on_decl(target, &segs, parsed, track) {
       let mut canonical = String::with_capacity(decl_id.len() + raw_key.len() + 8);
       canonical.push_str(&decl_id);
       for key in keys {
@@ -1227,6 +1121,12 @@ pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, Strin
     }
   }
   applied
+}
+
+/// Applies raw CLI `--config key=value` overrides in place onto top-level declarations,
+/// returning applied `(canonical_path, raw_key)` pairs without storing raw values.
+pub fn bind_cli_overrides(items: &mut [ConfigValue], overrides: &[(String, String)]) -> Vec<(String, String)> {
+  apply_cli_overrides_to_items(items, overrides, None)
 }
 
 fn array_spec_id_counts(xs: &[ConfigValue]) -> HashMap<&str, usize> {
@@ -1359,7 +1259,7 @@ mod sync_resolver {
   use super::*;
   use crate::config::parse_cli_config_value;
   use crate::env::EnvValueSource;
-  use crate::env_loader::CliEnvResult;
+  use crate::env::loader::CliEnvResult;
 
   pub struct ResolvedConfig {
     pub value: ConfigValue,
@@ -1390,28 +1290,6 @@ mod sync_resolver {
       }
     }
     out
-  }
-
-  fn find_decl_pos_path_mode(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment], exact: bool) -> Option<Vec<PathSegment>> {
-    for (idx, item) in items.iter().enumerate() {
-      let mut cur = prefix.to_vec();
-      cur.push(PathSegment::Index(idx));
-      let matched = item.spec_id().is_some_and(|id| if exact { id == target_id } else { id.eq_ignore_ascii_case(target_id) });
-      if matched {
-        return Some(cur);
-      }
-      if let Some(members) = crate::include::group_members(item) {
-        cur.push(PathSegment::Key("config".to_owned()));
-        if let Some(found) = find_decl_pos_path_mode(members, target_id, &cur, exact) {
-          return Some(found);
-        }
-      }
-    }
-    None
-  }
-
-  fn find_decl_pos_path_ci(items: &[ConfigValue], target_id: &str, prefix: &[PathSegment]) -> Option<Vec<PathSegment>> {
-    find_decl_pos_path_mode(items, target_id, prefix, true).or_else(|| find_decl_pos_path_mode(items, target_id, prefix, false))
   }
 
   fn format_env_source(src: &EnvValueSource) -> String {
@@ -1445,110 +1323,20 @@ mod sync_resolver {
     }
   }
 
-  fn set_nested_with_origin(root: &mut ConfigValue, segments: &[&str], value: ConfigValue, base_pos: &[PathSegment], source: &str, mut origins: Option<(&mut OriginMap, &mut OriginMap)>) -> bool {
-    if segments.is_empty() {
-      return false;
-    }
-    let mut cur = root;
-    let mut pos_path = base_pos.to_vec();
-    for (idx, seg) in segments.iter().enumerate() {
-      if idx + 1 == segments.len() {
-        match cur {
-          ConfigValue::Object(obj) => {
-            let key = resolve_key_preserve_case(obj, seg);
-            pos_path.push(PathSegment::Key(key.clone()));
-            if let Some((file_o, env_o)) = origins.as_mut() {
-              file_o.retain(|p, _| !p.starts_with(&pos_path));
-              env_o.retain(|p, _| !p.starts_with(&pos_path));
-              record_leaf_origins(&value, &mut pos_path, source, file_o);
-            }
-            obj.insert(key, value);
-            return true;
-          }
-          ConfigValue::Array(xs) => {
-            if let Ok(i) = seg.parse::<usize>()
-              && i < xs.len()
-            {
-              pos_path.push(PathSegment::Index(i));
-              if let Some((file_o, env_o)) = origins.as_mut() {
-                file_o.retain(|p, _| !p.starts_with(&pos_path));
-                env_o.retain(|p, _| !p.starts_with(&pos_path));
-                record_leaf_origins(&value, &mut pos_path, source, file_o);
-              }
-              xs[i] = value;
-              return true;
-            }
-          }
-          _ => {}
-        }
-        return false;
-      }
-      match cur {
-        ConfigValue::Object(obj) => {
-          let key = resolve_key_preserve_case(obj, seg);
-          pos_path.push(PathSegment::Key(key.clone()));
-          if !obj.contains_key(&key) {
-            obj.insert(key.clone(), ConfigValue::Object(ConfigObject::new()));
-          }
-          let Some(next) = obj.get_mut(&key) else { return false };
-          cur = next;
-        }
-        ConfigValue::Array(xs) => {
-          let Ok(i) = seg.parse::<usize>() else { return false };
-          let Some(next) = xs.get_mut(i) else { return false };
-          pos_path.push(PathSegment::Index(i));
-          cur = next;
-        }
-        _ => return false,
-      }
-    }
-    false
-  }
-
-  fn resolve_pos_path_mut<'a>(mut cur: &'a mut ConfigValue, pos_path: &[PathSegment]) -> Option<&'a mut ConfigValue> {
-    for seg in pos_path {
-      cur = match (cur, seg) {
-        (ConfigValue::Array(xs), PathSegment::Index(i)) => xs.get_mut(*i)?,
-        (ConfigValue::Object(o), PathSegment::Key(k)) => o.get_mut(k)?,
-        _ => return None,
-      };
-    }
-    Some(cur)
-  }
-
   /// CLI `--config` override applicator used by `resolve_config_sync` with origin tracking.
   fn apply_cli_overrides_with_origins(value: &mut ConfigValue, overrides: &[(String, String)], file_origins: &mut OriginMap, env_origins: &mut OriginMap) {
+    if let ConfigValue::Array(items) = value {
+      let _ = apply_cli_overrides_to_items(items, overrides, Some((file_origins, env_origins)));
+      return;
+    }
     for (raw_key, raw_val) in overrides {
       let segs: Vec<&str> = raw_key.split('.').map(str::trim).filter(|s| !s.is_empty()).collect();
       if segs.is_empty() {
         continue;
       }
       let parsed = parse_cli_config_value(raw_val);
-      match value {
-        ConfigValue::Array(items) if segs.len() >= 2 => {
-          let pos_path = if let Ok(i) = segs[0].parse::<usize>()
-            && i < items.len()
-          {
-            Some(vec![PathSegment::Index(i)])
-          } else {
-            find_decl_pos_path_ci(items, segs[0], &[])
-          };
-          let Some(pos_path) = pos_path else { continue };
-          let Some(target) = resolve_pos_path_mut(value, &pos_path) else { continue };
-          let first = segs[1];
-          if !is_reserved_or_existing_field(target, first) {
-            let mut full = Vec::with_capacity(segs.len());
-            full.push("config");
-            full.extend_from_slice(&segs[1..]);
-            set_nested_with_origin(target, &full, parsed, &pos_path, "cli", Some((file_origins, env_origins)));
-          } else {
-            set_nested_with_origin(target, &segs[1..], parsed, &pos_path, "cli", Some((file_origins, env_origins)));
-          }
-        }
-        _ => {
-          set_nested_with_origin(value, &segs, parsed, &[], "cli", Some((file_origins, env_origins)));
-        }
-      }
+      let track = OriginTrack { base_pos: &[], source: "cli", file_origins, env_origins };
+      let _ = set_nested_value(value, &segs, parsed, false, true, Some(track));
     }
   }
 
@@ -1613,7 +1401,7 @@ mod sync_resolver {
 
     let mut pos_vars: HashMap<Vec<PathSegment>, Vec<String>> = HashMap::new();
     let (mut path, mut issues) = (Vec::new(), Vec::new());
-    let mut resolved_value = walk(&merged, env_res.loaded.env.as_map(), &mut path, None, &mut issues, None, Some(&mut pos_vars), 0);
+    let mut resolved_value = walk(&merged, env_res.loaded.env.as_map(), &mut path, &mut issues, Some(&mut pos_vars), 0);
     if !issues.is_empty() {
       let msg = issues
         .iter()

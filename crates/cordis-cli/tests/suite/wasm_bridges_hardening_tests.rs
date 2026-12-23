@@ -68,7 +68,7 @@ async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
       tokio::spawn(async move {
         let mut buf = [0u8; 512];
         let _ = sock.read(&mut buf).await;
-        tokio::time::sleep(Duration::from_secs(30)).await;
+        std::future::pending::<()>().await;
       });
     }
   });
@@ -126,15 +126,12 @@ async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
   use std::collections::BTreeMap;
-  use std::sync::atomic::{AtomicU64, Ordering};
 
   use cordis_cli::config::WorkerConfig;
   use cordis_cli::worker::{NativeRuntime, build_logger};
 
-  static CTR: AtomicU64 = AtomicU64::new(0);
-  let dir = std::env::temp_dir().join(format!("cordis-cli-ssr-wiring-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let tmp = crate::common::TempDir::new("ssr-wiring");
+  let dir = tmp.path();
 
   let cfg_path = dir.join("cordis.yml");
   std::fs::write(&cfg_path, "- id: ssr\n  name: \"@cordisjs/ssr\"\n").unwrap();
@@ -156,7 +153,6 @@ async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
   assert!(collected.is_empty());
 
   rt.shutdown(None).await;
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -405,20 +401,16 @@ async fn timer_bridge_enforces_named_owner_isolation_quotas_and_delay_bounds() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_and_mem_mount() {
-  use std::sync::atomic::{AtomicU64, Ordering};
-
   use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, FsProvider, LocalFs, MemoryFs};
   use cordis_package_wasm::{FsMkdirRequest, FsReadFileRequest, FsReadFileResponse, FsRenameRequest, FsStatRequest, FsWriteFileRequest};
   use url::Url;
 
-  static CTR: AtomicU64 = AtomicU64::new(0);
-  let id = CTR.fetch_add(1, Ordering::Relaxed);
-  let base = std::env::temp_dir().join(format!("cordis-fs-bridge-hardening-{}-{id}", std::process::id()));
+  let tmp = crate::common::TempDir::new("fs-bridge-hardening");
+  let base = tmp.path();
   let ws_dir = base.join("ws");
   let sandbox_dir = ws_dir.join("sandbox");
   let outside_dir = base.join("outside");
-  let _ = std::fs::remove_dir_all(&base);
   std::fs::create_dir_all(&sandbox_dir).unwrap();
   std::fs::create_dir_all(&outside_dir).unwrap();
   std::fs::write(sandbox_dir.join("inside.txt"), b"INSIDE_CANARY").unwrap();
@@ -498,14 +490,11 @@ async fn fs_bridge_confines_symlinks_caches_sub_scopes_and_supports_lazy_root_an
   let mem_raw = mem_rpc.call_with_context(&mem_caller, "read_file", encode_postcard(&FsReadFileRequest { path: "dir/f.txt".into() }).unwrap()).await.expect("mem read");
   let mem_resp: FsReadFileResponse = decode_postcard(&mem_raw).unwrap();
   assert_eq!(mem_resp.data, b"mem-ok");
-
-  let _ = std::fs::remove_dir_all(&base);
 }
 
 #[cfg(all(feature = "hmr", feature = "template"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes() {
-  use std::sync::atomic::{AtomicU64, Ordering};
   use std::time::Duration;
 
   use cordis_cli::hmr::{HmrConfig, ReloadEvent, WasmHmr};
@@ -515,10 +504,8 @@ async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes()
   use cordis_template::TemplateService;
   use url::Url;
 
-  static CTR: AtomicU64 = AtomicU64::new(0);
-  let dir = std::env::temp_dir().join(format!("cordis-hmr-tpl-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let tmp = crate::common::TempDir::new("hmr-tpl");
+  let dir = tmp.path();
   let tpl_path = dir.join("page.cordis");
   std::fs::write(&tpl_path, "<h1>v1</h1>").unwrap();
 
@@ -534,7 +521,7 @@ async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes()
 
   let fs = Fs::new();
   let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
-  let dir_url = Url::from_directory_path(&dir).unwrap();
+  let dir_url = Url::from_directory_path(dir).unwrap();
   let _watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
 
   tokio::time::sleep(Duration::from_millis(60)).await;
@@ -562,12 +549,9 @@ async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes()
   // Disposing WasmHmr must dispose the attached TemplateWatcher too.
   hmr.dispose();
   tpl_svc.register_template(&tpl_path, "<h1>v3</h1>").expect("re-register template");
-  tokio::time::sleep(Duration::from_millis(50)).await;
   std::fs::write(&tpl_path, "<h1>v4</h1>").unwrap();
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  let _ = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
   assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
-
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(feature = "template")]
@@ -776,17 +760,14 @@ async fn kv_increment_atomic_signed_updates_ttl_overflow_and_capabilities() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_env() {
   use std::collections::BTreeMap;
-  use std::sync::atomic::{AtomicU64, Ordering};
 
   use cordis_cli::config::WorkerConfig;
   use cordis_cli::wasm_bridges::env_rpc_service_with_keys;
   use cordis_cli::worker::{NativeRuntime, build_logger};
   use cordis_package_wasm::{EnvGetRequest, EnvGetResponse, EnvListResponse, SERVICE_ENV, WasmRpcService};
 
-  static CTR: AtomicU64 = AtomicU64::new(0);
-  let dir = std::env::temp_dir().join(format!("cordis-env-live-{}-{}", std::process::id(), CTR.fetch_add(1, Ordering::Relaxed)));
-  let _ = std::fs::remove_dir_all(&dir);
-  std::fs::create_dir_all(&dir).unwrap();
+  let tmp = crate::common::TempDir::new("env-live");
+  let dir = tmp.path();
   std::fs::write(dir.join(".env"), "DOTENV_ONLY_KEY=from-dotenv\nSECRET_KEY=hidden\n").unwrap();
   let cfg_path = dir.join("cordis.yml");
   std::fs::write(&cfg_path, "[]\n").unwrap();
@@ -838,7 +819,6 @@ async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_en
   assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY", "PATH"]);
 
   rt2.shutdown(None).await;
-  let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -1300,7 +1280,7 @@ async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
       let mut buf = [0u8; 512];
       let _ = sock.read(&mut buf).await;
       let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1048576\r\nConnection: close\r\n\r\n").await;
-      tokio::time::sleep(Duration::from_secs(30)).await;
+      std::future::pending::<()>().await;
     }
   });
 

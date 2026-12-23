@@ -29,14 +29,6 @@ pub mod wasm_bridges;
 #[cfg(all(any(feature = "runtime", feature = "hmr"), not(target_arch = "wasm32")))]
 pub mod worker;
 
-// Compatibility module re-exports preserving the pre-consolidation public module paths.
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub use worker::builtin_registry;
-#[cfg(all(any(feature = "runtime", feature = "hmr"), not(target_arch = "wasm32")))]
-pub use worker::debouncer;
-#[cfg(feature = "runtime")]
-pub use {env::loader as env_loader, supervisor::ipc};
-
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 pub use builder::*;
 pub use cli::*;
@@ -50,7 +42,5 @@ pub use env::loader::*;
 pub use integrity::*;
 #[cfg(feature = "runtime")]
 pub use scaffold::*;
-#[cfg(feature = "runtime")]
-pub use supervisor::ipc::*;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {supervisor::*, worker::builtin_registry::*, worker::*};

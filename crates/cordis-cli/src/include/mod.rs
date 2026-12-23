@@ -29,22 +29,22 @@ pub fn group_members_mut(value: &mut ConfigValue) -> Option<&mut Vec<ConfigValue
   (value.spec_name() == Some(GROUP_NAME)).then(|| value.get_mut("config")?.as_array_mut()).flatten()
 }
 
+pub use cordis_package_wasm::wasm_policy::is_forbidden_native_extension as is_native_dynamic_library;
 pub use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment};
 pub use parse::{
   DECL_RESERVED_FIELDS, DEFAULT_ENV_SEPARATOR, DiffLeaf, EnvLookup, InterpolateEnvResponse, InterpolationIssue, InvalidModeError, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH,
-  PRECEDENCE_BASE, PRECEDENCE_CLI_OVERRIDE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE, PRECEDENCE_PATCH, ParsedDocument, PatchOptions, PatchResult,
-  ProvenanceSnapshot, ProvenanceSource, ValueProvenance, YamlError, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, collect_diff_leaves, dump_yaml, format_yaml_errors,
-  interpolate_env, interpolate_env_with, lookup_config_key, lookup_config_key_with_paths, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_core_scalar, resolve_overlay_paths,
-  validate_mode_name,
+  ParsedDocument, PatchOptions, PatchResult, YamlError, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, collect_diff_leaves, dump_yaml, format_yaml_errors, interpolate_env,
+  interpolate_env_with, lookup_config_key, lookup_config_key_with_paths, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_core_scalar, resolve_overlay_paths, validate_mode_name,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use parse::{ResolvedConfig, env_origins_for_path, lookup_winning_file, resolve_config_sync};
 pub use wasm::decl_wasm_manifest_schema;
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+#[cfg(not(target_arch = "wasm32"))]
 pub use wasm::{ActiveWasmPlugin, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
 
-use parse::{ProvenanceMap, interpolate_env_items_with_provenance, parse_top_level_array, record_decls_provenance, record_patches_provenance, snapshot_provenance};
-#[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+use cordis_package_wasm::wasm_policy::is_wasm_path;
+use parse::{interpolate_env_items, parse_top_level_array};
+#[cfg(not(target_arch = "wasm32"))]
 use wasm::{WasmSpawnerState, prevalidate_wasm_actions_async, spawn_wasm_inner_fiber, validate_wasm_actions_sync};
 
 // ── Errors & diagnostics ────────────────────────────────────────────────────
@@ -460,27 +460,11 @@ impl ComponentMap {
   }
 }
 
-const FORBIDDEN_NATIVE_EXTS: &[&str] = &[".node", ".so", ".dylib", ".dll", ".pyd", ".sl"];
-
 fn cerr(m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(m.to_string())
 }
 fn fserr(m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(format!("intercept.std:fs: {m}"))
-}
-pub(crate) fn strip_query_and_fragment(path: &str) -> &str {
-  let s = path.split('#').next().unwrap_or(path);
-  s.split('?').next().unwrap_or(s).trim()
-}
-fn ends_with_ci(s: &str, suf: &str) -> bool {
-  s.len() >= suf.len() && s.as_bytes()[s.len() - suf.len()..].eq_ignore_ascii_case(suf.as_bytes())
-}
-pub fn is_native_dynamic_library(spec: &str) -> bool {
-  let c = strip_query_and_fragment(spec);
-  FORBIDDEN_NATIVE_EXTS.iter().any(|e| ends_with_ci(c, e))
-}
-pub(crate) fn is_wasm_specifier(spec: &str) -> bool {
-  ends_with_ci(strip_query_and_fragment(spec), ".wasm")
 }
 pub(crate) fn is_decl_disabled(d: &ConfigValue) -> bool {
   matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
@@ -688,10 +672,10 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
   if dis || components.contains(&name) {
     return Ok(());
   }
-  if is_wasm_specifier(&name) {
-    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
-    return Err(HostError::new("WASM_HOST_DISABLED", format!("WASM module `{name}` requires `wasm-host`")));
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+  if is_wasm_path(&name) {
+    #[cfg(target_arch = "wasm32")]
+    return Err(HostError::new("WASM_HOST_DISABLED", format!("WASM module `{name}` requires a native host")));
+    #[cfg(not(target_arch = "wasm32"))]
     return Ok(());
   }
   if let Some(cap) = crate::config::builtin_service_feature(&name)
@@ -706,7 +690,7 @@ fn validate_decl_target(decl: &ConfigValue, components: &ComponentMap, anc_dis: 
 struct SpecRuntimeEnv {
   components: ComponentMap,
   global_realms: GlobalRealmMap,
-  #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+  #[cfg(not(target_arch = "wasm32"))]
   wasm: WasmSpawnerState,
 }
 
@@ -714,7 +698,7 @@ pub fn build_spec_spawner(components: ComponentMap) -> SpecSpawner {
   build_spec_spawner_from_env(SpecRuntimeEnv {
     components,
     global_realms: Arc::new(Mutex::new(HashMap::new())),
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     wasm: WasmSpawnerState::new(None, None),
   })
 }
@@ -733,8 +717,8 @@ fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Resul
   } else if let Some(comp) = env.components.get(&name) {
     (comp, Arc::new(decl.get("config").cloned().unwrap_or(ConfigValue::Null)))
   } else {
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
-    if is_wasm_specifier(&name) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if is_wasm_path(&name) {
       return spawn_wasm_inner_fiber(&inner_ctx, decl, &name, decl_inject, &env.wasm);
     }
     return Err(cerr(format!("MODULE_NOT_FOUND: component `{name}` not registered")));
@@ -849,14 +833,12 @@ impl IncludeConfig {
 
 struct StagedReconcile {
   effective_tree: Vec<ConfigValue>,
-  provenance: ProvenanceMap,
   actions: Vec<GroupAction>,
 }
 
 struct StageInput<'a> {
-  base_source: &'a str,
   base_items: &'a [ConfigValue],
-  overlay_layers: &'a [(usize, String, Vec<ConfigValue>)],
+  overlay_layers: &'a [Vec<ConfigValue>],
   programmatic_patches: &'a [PatchOptions],
   env: &'a HashMap<String, String>,
   env_prefix: Option<&'a str>,
@@ -867,24 +849,12 @@ struct StageInput<'a> {
 }
 
 fn stage_reconcile(input: StageInput<'_>) -> Result<StagedReconcile, IncludeError> {
-  let mut provenance = ProvenanceMap::new();
-  let base_prov = ValueProvenance::new(ProvenanceSource::BaseFile { path: input.base_source.to_owned() }, PRECEDENCE_BASE);
-  record_decls_provenance(input.base_items, &base_prov, &mut provenance);
-
   let overlay_patches = if input.overlay_layers.is_empty() {
     Vec::new()
   } else {
-    for (layer_idx, path, items) in input.overlay_layers {
-      let prov = ValueProvenance::new(ProvenanceSource::OverlayFile { path: path.clone(), layer: *layer_idx }, PRECEDENCE_OVERLAY_BASE.saturating_add(*layer_idx as u16));
-      record_decls_provenance(items, &prov, &mut provenance);
-    }
-    let slices: Vec<&[ConfigValue]> = input.overlay_layers.iter().map(|(_, _, items)| items.as_slice()).collect();
+    let slices: Vec<&[ConfigValue]> = input.overlay_layers.iter().map(Vec::as_slice).collect();
     overlay_layers_to_patches(input.base_items, &slices)
   };
-
-  if !input.programmatic_patches.is_empty() {
-    record_patches_provenance(input.programmatic_patches, &mut provenance);
-  }
 
   let candidate_owned = if overlay_patches.is_empty() && input.programmatic_patches.is_empty() {
     None
@@ -899,21 +869,17 @@ fn stage_reconcile(input: StageInput<'_>) -> Result<StagedReconcile, IncludeErro
   };
   let candidate_slice = candidate_owned.as_deref().unwrap_or(input.base_items);
 
-  let (mut interpolated, issues) = interpolate_env_items_with_provenance(candidate_slice, input.env, &[], Some(&mut provenance));
+  let (mut interpolated, issues) = interpolate_env_items(candidate_slice, input.env, &[]);
   if !issues.is_empty() {
     return Err(LoadReconcileError::EnvInterpolation(issues).into());
   }
 
   if let Some(prefix) = input.env_prefix.filter(|p| !p.is_empty()) {
-    for (path, var) in bind_prefixed_env(&mut interpolated, input.env, prefix, input.env_separator) {
-      provenance.insert(path, ValueProvenance::new(ProvenanceSource::EnvPrefixed { var }, PRECEDENCE_ENV_PREFIXED));
-    }
+    let _ = bind_prefixed_env(&mut interpolated, input.env, prefix, input.env_separator);
   }
 
   if !input.cli_overrides.is_empty() {
-    for (path, key) in bind_cli_overrides(&mut interpolated, input.cli_overrides) {
-      provenance.insert(path, ValueProvenance::new(ProvenanceSource::CliOverride { key }, PRECEDENCE_CLI_OVERRIDE));
-    }
+    let _ = bind_cli_overrides(&mut interpolated, input.cli_overrides);
   }
 
   let actions = diff_group(input.prev_effective_tree, &interpolated);
@@ -923,7 +889,7 @@ fn stage_reconcile(input: StageInput<'_>) -> Result<StagedReconcile, IncludeErro
     }
   }
 
-  Ok(StagedReconcile { effective_tree: interpolated, provenance, actions })
+  Ok(StagedReconcile { effective_tree: interpolated, actions })
 }
 
 fn composite_digest(base: Blake3Hash, overlays: &[Option<Blake3Hash>; 3]) -> Blake3Hash {
@@ -964,10 +930,9 @@ impl Drop for WatchGuard {
 struct IncludeInner {
   group: Group,
   components: ComponentMap,
-  #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+  #[cfg(not(target_arch = "wasm32"))]
   wasm: WasmSpawnerState,
   effective_tree: Vec<ConfigValue>,
-  provenance: ProvenanceMap,
   programmatic_patches: Vec<PatchOptions>,
   patches_dirty: bool,
   env: Arc<HashMap<String, String>>,
@@ -986,14 +951,12 @@ impl IncludeInner {
   fn commit_staged(&mut self, staged: StagedReconcile) -> Result<(), IncludeError> {
     self.group.apply_actions_with_config(&staged.actions, staged.effective_tree.clone())?;
     self.effective_tree = staged.effective_tree;
-    self.provenance = staged.provenance;
     self.revision = self.revision.wrapping_add(1);
     Ok(())
   }
 
-  fn reconcile_locked(&mut self, base_source: &str, base_items: &[ConfigValue], overlay_layers: &[(usize, String, Vec<ConfigValue>)]) -> Result<(), IncludeError> {
+  fn reconcile_locked(&mut self, base_items: &[ConfigValue], overlay_layers: &[Vec<ConfigValue>]) -> Result<(), IncludeError> {
     let staged = stage_reconcile(StageInput {
-      base_source,
       base_items,
       overlay_layers,
       programmatic_patches: &self.programmatic_patches,
@@ -1004,7 +967,7 @@ impl IncludeInner {
       prev_effective_tree: &self.effective_tree,
       components: &self.components,
     })?;
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     {
       let loader = lock(&self.wasm.loader).clone();
       validate_wasm_actions_sync(&staged.actions, self.wasm.base_dir.as_deref(), loader.as_ref(), &self.components)?;
@@ -1039,13 +1002,13 @@ pub struct Include {
 impl Include {
   pub async fn start(ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap) -> Result<Self, IncludeError> {
     Self::start_internal(
-      ctx, fs, config, components, #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+      ctx, fs, config, components, #[cfg(not(target_arch = "wasm32"))]
       None,
     )
     .await
   }
 
-  #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+  #[cfg(not(target_arch = "wasm32"))]
   pub async fn start_with_wasm_loader(
     ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, wasm_loader: cordis_package_wasm::WasmPluginLoader, _expr_evaluator: Option<()>,
   ) -> Result<Self, IncludeError> {
@@ -1053,7 +1016,7 @@ impl Include {
   }
 
   async fn start_internal(
-    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))] wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
+    ctx: Context, fs: Fs, config: IncludeConfig, components: ComponentMap, #[cfg(not(target_arch = "wasm32"))] wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
   ) -> Result<Self, IncludeError> {
     let url = fs.resolve(PathInput::from(config.path.as_str()))?;
     let p = url.path();
@@ -1068,7 +1031,7 @@ impl Include {
       })
     });
     let global_realms: GlobalRealmMap = Arc::new(Mutex::new(HashMap::new()));
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     let (wasm, spawner) = {
       let base_dir = url.to_file_path().ok().and_then(|p| p.parent().map(std::path::Path::to_path_buf));
       let loader = match (wasm_loader, base_dir.as_ref()) {
@@ -1079,7 +1042,7 @@ impl Include {
       let env = SpecRuntimeEnv { components: components.clone(), global_realms, wasm: wasm.clone() };
       (wasm, build_spec_spawner_from_env(env))
     };
-    #[cfg(not(all(feature = "wasm-host", not(target_arch = "wasm32"))))]
+    #[cfg(target_arch = "wasm32")]
     let spawner = build_spec_spawner_from_env(SpecRuntimeEnv { components: components.clone(), global_realms });
     let env = config.env.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
     let env_separator = if config.env_separator.is_empty() { DEFAULT_ENV_SEPARATOR.to_owned() } else { config.env_separator };
@@ -1097,10 +1060,9 @@ impl Include {
         inner: Mutex::new(IncludeInner {
           group,
           components,
-          #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+          #[cfg(not(target_arch = "wasm32"))]
           wasm,
           effective_tree: Vec::new(),
-          provenance: ProvenanceMap::new(),
           programmatic_patches: config.patches,
           patches_dirty: false,
           env,
@@ -1121,7 +1083,7 @@ impl Include {
     }
     let init_res = match include.read_and_reconcile().await {
       Err(IncludeError::Fs(e)) if e.code == FsErrorCode::NotFound => match config.initial {
-        Some(decls) => lock(&include.state.inner).reconcile_locked("<initial>", &decls, &[]),
+        Some(decls) => lock(&include.state.inner).reconcile_locked(&decls, &[]),
         None => Err(IncludeError::NotFound(include.state.url.as_str().to_owned())),
       },
       res => res,
@@ -1192,13 +1154,7 @@ impl Include {
       }
     }
     let base_items = parse_top_level_array(st.url.as_str(), &content).map_err(LoadReconcileError::Yaml)?;
-    let overlay_layers = ov_texts
-      .into_iter()
-      .map(|(layer_idx, path, text)| {
-        let items = parse_overlay_yaml(&path, &text).map_err(LoadReconcileError::Yaml)?;
-        Ok::<_, IncludeError>((layer_idx, path, items))
-      })
-      .collect::<Result<Vec<_>, _>>()?;
+    let overlay_layers = ov_texts.into_iter().map(|(_, path, text)| parse_overlay_yaml(&path, &text).map_err(|e| IncludeError::from(LoadReconcileError::Yaml(e)))).collect::<Result<Vec<_>, _>>()?;
 
     struct StageSnapshot {
       revision: u64,
@@ -1209,9 +1165,9 @@ impl Include {
       env_separator: String,
       cli_overrides: Vec<(String, String)>,
       components: ComponentMap,
-      #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+      #[cfg(not(target_arch = "wasm32"))]
       wasm_base_dir: Option<std::path::PathBuf>,
-      #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+      #[cfg(not(target_arch = "wasm32"))]
       wasm_loader: Option<cordis_package_wasm::WasmPluginLoader>,
     }
 
@@ -1229,15 +1185,14 @@ impl Include {
         env_separator: inner.env_separator.clone(),
         cli_overrides: inner.cli_overrides.clone(),
         components: inner.components.clone(),
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         wasm_base_dir: inner.wasm.base_dir.clone(),
-        #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+        #[cfg(not(target_arch = "wasm32"))]
         wasm_loader: lock(&inner.wasm.loader).clone(),
       }
     };
 
     let staged = stage_reconcile(StageInput {
-      base_source: st.url.as_str(),
       base_items: &base_items,
       overlay_layers: &overlay_layers,
       programmatic_patches: &snap.prog_patches,
@@ -1249,7 +1204,7 @@ impl Include {
       components: &snap.components,
     })?;
 
-    #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+    #[cfg(not(target_arch = "wasm32"))]
     prevalidate_wasm_actions_async(staged.actions.clone(), snap.wasm_base_dir, snap.wasm_loader, snap.components).await?;
 
     let mut inner = lock(&st.inner);
@@ -1257,7 +1212,7 @@ impl Include {
       return Ok(());
     }
     if inner.revision != snap.revision {
-      inner.reconcile_locked(st.url.as_str(), &base_items, &overlay_layers)?;
+      inner.reconcile_locked(&base_items, &overlay_layers)?;
     } else {
       inner.commit_staged(staged)?;
     }
@@ -1280,19 +1235,13 @@ impl Include {
   pub fn effective_tree(&self) -> Vec<ConfigValue> {
     lock(&self.state.inner).effective_tree.clone()
   }
-  pub fn provenance(&self, path: &str) -> Option<ValueProvenance> {
-    lock(&self.state.inner).provenance.get(path).cloned()
-  }
-  pub fn provenance_snapshot(&self) -> ProvenanceSnapshot {
-    snapshot_provenance(&lock(&self.state.inner).provenance)
-  }
   pub fn revision(&self) -> u64 {
     lock(&self.state.inner).revision
   }
   pub fn children(&self) -> Vec<(String, Fiber)> {
     lock(&self.state.inner).group.children()
   }
-  #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn wasm_plugins(&self) -> WasmPluginTable {
     lock(&self.state.inner).wasm.plugins.clone()
   }

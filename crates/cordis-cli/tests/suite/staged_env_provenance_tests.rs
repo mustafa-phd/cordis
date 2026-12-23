@@ -1,28 +1,24 @@
-use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use cordis_cli::config::EnvLoadOptions;
+use cordis_cli::env::loader::load_cli_env_for_config_with_process_env;
 use cordis_cli::include::{
-  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PRECEDENCE_BASE, PRECEDENCE_CLI_OVERRIDE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE,
-  PRECEDENCE_PATCH, PatchOptions, ProvenanceSnapshot, ProvenanceSource, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar,
+  ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, resolve_config_sync,
 };
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
 use url::Url;
 
-static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
+use crate::common::TempDir;
 
 struct TempWorkspace {
-  dir: PathBuf,
+  dir: TempDir,
 }
 
 impl TempWorkspace {
   fn new(prefix: &str) -> Self {
-    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-include-prov-{prefix}-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    Self { dir }
+    Self { dir: TempDir::new(&format!("include-prov-{prefix}")) }
   }
 
   fn write(&self, rel: &str, content: &str) {
@@ -38,16 +34,10 @@ impl TempWorkspace {
   }
 
   fn fs(&self) -> (Fs, MountGuard) {
-    let url = Url::from_directory_path(&self.dir).expect("dir url");
+    let url = Url::from_directory_path(self.dir.path()).expect("dir url");
     let fs = Fs::with_base_url(url).expect("fs with base");
     let guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount local fs");
     (fs, guard)
-  }
-}
-
-impl Drop for TempWorkspace {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
@@ -208,59 +198,6 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
   assert_eq!(app_cfg.get("overrideInterpKey"), Some(&ConfigValue::String("from-prefixed-env".into())));
   assert_eq!(app_cfg.get("secretKey"), Some(&ConfigValue::String(secret_prefixed.into())));
 
-  // Verify O(1) per-key provenance for every layer
-  let p_base = inc.provenance("app.config.baseOnly").expect("base prov");
-  assert_eq!(p_base.precedence, PRECEDENCE_BASE);
-  assert!(matches!(p_base.source, ProvenanceSource::BaseFile { .. }));
-
-  let p_literal = inc.provenance("app.config.literalKey").expect("literal prov");
-  assert_eq!(p_literal.precedence, PRECEDENCE_BASE);
-
-  let p_local = inc.provenance("app.config.localKey").expect("local prov");
-  assert_eq!(p_local.precedence, PRECEDENCE_OVERLAY_BASE);
-  assert!(matches!(
-      p_local.source,
-      ProvenanceSource::OverlayFile { layer: 0, ref path } if path.ends_with("cordis.local.yml")
-  ));
-
-  let p_mode = inc.provenance("app.config.modeKey").expect("mode prov");
-  assert_eq!(p_mode.precedence, PRECEDENCE_OVERLAY_BASE + 1);
-  assert!(matches!(
-      p_mode.source,
-      ProvenanceSource::OverlayFile { layer: 1, ref path } if path.ends_with("cordis.dev.yml")
-  ));
-
-  let p_mode_local = inc.provenance("app.config.modeLocalKey").expect("mode local prov");
-  assert_eq!(p_mode_local.precedence, PRECEDENCE_OVERLAY_BASE + 2);
-  assert!(matches!(
-      p_mode_local.source,
-      ProvenanceSource::OverlayFile { layer: 2, ref path } if path.ends_with("cordis.dev.local.yml")
-  ));
-
-  let p_patch = inc.provenance("app.disabled").expect("patch prov");
-  assert_eq!(p_patch.precedence, PRECEDENCE_PATCH);
-  assert_eq!(p_patch.source, ProvenanceSource::Patch { index: 0 });
-
-  let p_interp = inc.provenance("app.config.interpKey").expect("interp prov");
-  assert_eq!(p_interp.precedence, PRECEDENCE_ENV_INTERPOLATION);
-  assert_eq!(p_interp.source, ProvenanceSource::EnvInterpolation { vars: vec!["SECRET_TOKEN".into()] });
-
-  let p_prefixed = inc.provenance("app.config.overrideInterpKey").expect("prefixed prov");
-  assert_eq!(p_prefixed.precedence, PRECEDENCE_ENV_PREFIXED);
-  assert_eq!(p_prefixed.source, ProvenanceSource::EnvPrefixed { var: "CORDIS__APP__CONFIG__OVERRIDEINTERPKEY".into() });
-
-  // Postcard round-trip + secret redaction check
-  let snap = inc.provenance_snapshot();
-  let encoded = postcard::to_allocvec(&snap).expect("encode postcard");
-  let decoded: ProvenanceSnapshot = postcard::from_bytes(&encoded).expect("decode postcard");
-  assert_eq!(snap, decoded);
-
-  let debug_str = format!("{snap:?}");
-  assert!(!debug_str.contains(secret_interp));
-  assert!(!debug_str.contains(secret_prefixed));
-  assert!(!encoded.windows(secret_interp.len()).any(|w| w == secret_interp.as_bytes()));
-  assert!(!encoded.windows(secret_prefixed.len()).any(|w| w == secret_prefixed.as_bytes()));
-
   // Reload invalidation: remove cordis.dev.local.yml and remove prefixed env override
   ws.remove("cordis.dev.local.yml");
   let mut env2 = HashMap::new();
@@ -274,12 +211,6 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
   assert_eq!(app_cfg2.get("modeLocalKey"), Some(&ConfigValue::String("from-dev".into())));
   assert_eq!(app_cfg2.get("overrideInterpKey"), Some(&ConfigValue::String("fallback".into())));
   assert_eq!(app_cfg2.get("secretKey"), Some(&ConfigValue::String("placeholder".into())));
-
-  // Provenance updated atomically with effective_tree
-  let p_mode_local_after = inc.provenance("app.config.modeLocalKey").expect("modeLocalKey prov after removal");
-  assert!(matches!(p_mode_local_after.source, ProvenanceSource::OverlayFile { layer: 1, .. }));
-  let p_secret_after = inc.provenance("app.config.secretKey").expect("secretKey prov after env removal");
-  assert_eq!(p_secret_after.precedence, PRECEDENCE_BASE);
 
   inc.dispose().await.expect("dispose");
 }
@@ -361,17 +292,12 @@ async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
   assert_eq!(cfg.get("port"), Some(&ConfigValue::Int(9999)));
   assert_eq!(cfg.get("tag"), Some(&ConfigValue::String("v2".into())));
   assert_eq!(tree[0].get("disabled"), Some(&ConfigValue::Bool(false)));
-  assert_eq!(inc.provenance("app.config.port").map(|p| p.source), Some(ProvenanceSource::EnvPrefixed { var: "CORDIS__APP__CONFIG__PORT".into() }));
-  assert_eq!(inc.provenance("app.disabled").map(|p| p.source), Some(ProvenanceSource::Patch { index: 0 }));
 
   inc.dispose().await.expect("dispose");
 }
 
 #[tokio::test]
-async fn cli_override_stage_beats_prefixed_env_records_rank_400_and_redacts_secrets() {
-  assert_eq!(PRECEDENCE_CLI_OVERRIDE, 400);
-  const { assert!(PRECEDENCE_CLI_OVERRIDE > PRECEDENCE_ENV_PREFIXED) };
-
+async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
   // Unit-check bind_cli_overrides rules: index lookup, case-insensitive ID, id mutation blocked.
   let mut items = vec![obj([
     ("id", ConfigValue::String("AppSvc".into())),
@@ -384,7 +310,7 @@ async fn cli_override_stage_beats_prefixed_env_records_rank_400_and_redacts_secr
   assert_eq!(items[0].get("config").and_then(|c| c.get("mode")), Some(&ConfigValue::String("debug".into())));
   assert_eq!(items[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(8080)));
 
-  // Full Include provenance + watch-mode sibling key preservation.
+  // Full Include CLI overrides + watch-mode sibling key preservation.
   let ws = TempWorkspace::new("cli-ovr-prov");
   ws.write(
     "cordis.yml", r#"
@@ -397,6 +323,15 @@ async fn cli_override_stage_beats_prefixed_env_records_rank_400_and_redacts_secr
     api_token: "placeholder"
 "#,
   );
+
+  // Sync resolver must also block mutating declaration `id` (both by id and by numeric index).
+  let cfg_path = ws.dir.join("cordis.yml");
+  let env_res = load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), &BTreeMap::new()).expect("load cli env");
+  let sync_res = resolve_config_sync(&cfg_path, &env_res, Some("CORDIS"), &[("app.id".into(), "hijacked".into()), ("0.ID".into(), "hijacked2".into()), ("app.mode".into(), "from-sync-cli".into())])
+    .expect("resolve_config_sync");
+  let sync_items = sync_res.value.as_array().expect("array root");
+  assert_eq!(sync_items[0].spec_id(), Some("app"), "resolve_config_sync must block declaration id mutation");
+  assert_eq!(sync_items[0].get("config").and_then(|c| c.get("mode")), Some(&ConfigValue::String("from-sync-cli".into())));
 
   let ctx = Context::new();
   let comps = ComponentMap::new();
@@ -421,18 +356,6 @@ async fn cli_override_stage_beats_prefixed_env_records_rank_400_and_redacts_secr
   assert_eq!(cfg.get("mode"), Some(&ConfigValue::String("from-cli".into())));
   assert_eq!(cfg.get("pattern"), Some(&ConfigValue::String("${UNSET_VAR}".into())));
   assert_eq!(cfg.get("sibling"), Some(&ConfigValue::String("v1".into())));
-
-  let p_mode = inc.provenance("app.config.mode").expect("cli mode provenance");
-  assert_eq!(p_mode.precedence, PRECEDENCE_CLI_OVERRIDE);
-  assert_eq!(p_mode.source, ProvenanceSource::CliOverride { key: "app.mode".into() });
-
-  // Secret hygiene: raw CLI value must never appear in provenance snapshot or postcard encoding.
-  let snap = inc.provenance_snapshot();
-  let encoded = postcard::to_allocvec(&snap).expect("encode provenance snapshot");
-  let decoded: ProvenanceSnapshot = postcard::from_bytes(&encoded).expect("decode provenance snapshot");
-  assert_eq!(snap, decoded);
-  assert!(!format!("{snap:?}").contains(cli_secret));
-  assert!(!encoded.windows(cli_secret.len()).any(|w| w == cli_secret.as_bytes()));
 
   // Sibling key edit in cordis.yml survives refresh while CLI override remains pinned.
   ws.write(

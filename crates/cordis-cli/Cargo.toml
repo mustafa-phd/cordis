@@ -8,43 +8,32 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["runtime", "builder", "integrity", "full-services"]
-wasm-host = ["dep:cordis-package-wasm", "dep:serde_json"]
+default = ["runtime", "wasm-host", "builder", "integrity", "full-services"]
+wasm-host = ["runtime"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
   "dep:cordis-fs",
   "dep:cordis-logger",
   "dep:cordis-spec",
-  "wasm-host",
+  "dep:cordis-package-wasm",
   "dep:futures-util",
   "dep:getrandom",
   "dep:postcard",
   "dep:saphyr-parser",
+  "dep:serde_json",
   "dep:tokio",
   "dep:url",
 ]
 builder = ["runtime", "integrity", "dep:toml"]
 integrity = ["runtime"]
-full-services = ["server", "http", "timer", "ssr", "template", "hmr"]
-server = ["dep:cordis-server"]
-http = ["dep:cordis-http"]
-timer = ["dep:cordis-timer"]
-ssr = ["dep:cordis-ssr"]
-template = ["dep:cordis-template", "ssr"]
-hmr = [
-  "dep:ntex",
-  "dep:cordis-core",
-  "dep:cordis-integrity",
-  "dep:cordis-fs",
-  "dep:cordis-package-wasm",
-  "dep:cordis-server",
-  "dep:futures-util",
-  "dep:getrandom",
-  "dep:serde_json",
-  "dep:tokio",
-  "dep:url",
-]
+full-services = ["runtime", "server", "http", "timer", "ssr", "template", "hmr"]
+server = ["runtime", "dep:cordis-server"]
+http = ["runtime", "dep:cordis-http"]
+timer = ["runtime", "dep:cordis-timer"]
+ssr = ["runtime", "dep:cordis-ssr"]
+template = ["runtime", "dep:cordis-template", "ssr"]
+hmr = ["runtime", "dep:ntex", "dep:cordis-server"]
 
 [[bin]]
 name = "cordis"
@@ -56,7 +45,7 @@ cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"],
 cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-logger = { path = "../cordis-logger", optional = true }
 cordis-spec = { path = "../cordis-spec", optional = true }
-cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false, optional = true }
+cordis-package-wasm = { path = "../cordis-package-wasm", optional = true }
 futures-util = { workspace = true, optional = true }
 postcard = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }

@@ -1,6 +1,4 @@
 use std::collections::HashMap;
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cordis_cli::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library, parse_fs_intercept};
@@ -12,22 +10,15 @@ fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> Config
   ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
 }
 
-static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
-
-struct TempWorkspace {
-  dir: PathBuf,
-}
+struct TempWorkspace(crate::common::TempDir);
 
 impl TempWorkspace {
   fn new(prefix: &str) -> Self {
-    let id = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-include-{prefix}-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    Self { dir }
+    Self(crate::common::TempDir::new(&format!("include-{prefix}")))
   }
 
   fn write(&self, rel: &str, content: &str) {
-    let p = self.dir.join(rel);
+    let p = self.0.path().join(rel);
     if let Some(parent) = p.parent() {
       std::fs::create_dir_all(parent).expect("create parent");
     }
@@ -35,16 +26,10 @@ impl TempWorkspace {
   }
 
   fn fs(&self) -> (Fs, MountGuard) {
-    let url = Url::from_directory_path(&self.dir).expect("dir url");
+    let url = Url::from_directory_path(self.0.path()).expect("dir url");
     let fs = Fs::with_base_url(url).expect("fs with base");
     let guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount local fs");
     (fs, guard)
-  }
-}
-
-impl Drop for TempWorkspace {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.dir);
   }
 }
 
@@ -151,7 +136,7 @@ async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
   let (fs, _mount) = ws.fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.json".into(), initial: Some(initial), ..Default::default() }, comps).await.expect("start with initial json fallback");
   inc.settle().await.expect("settle");
-  assert!(!ws.dir.join("cordis.json").exists());
+  assert!(!ws.0.path().join("cordis.json").exists());
   assert_eq!(*seen.lock().unwrap(), vec![1]);
 
   ws.write("cordis.json", "[{\"id\":\"n1\",\"name\":\"counter\",\"config\":{\"count\":2}}]\n");

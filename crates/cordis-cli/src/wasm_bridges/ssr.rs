@@ -2,10 +2,12 @@
 
 use crate::wasm_bridges::{decode_rpc, encode_rpc};
 use cordis_core::lock::lock;
+#[cfg(feature = "template")]
+use cordis_package_wasm::RenderTemplateResponse;
 use cordis_package_wasm::{
-  RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest,
-  RenderTemplateResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest,
-  UnregisterSlotProviderResponse, WasmPluginHandleSlot, WasmRpcService,
+  RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse, RenderTemplateRequest, SERVICE_SSR,
+  SlotProviderSource, SsrFragmentBody, SsrHeadElement, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse, WasmPluginHandleSlot,
+  WasmRpcService,
 };
 use cordis_ssr::{escape_text, sanitize_url_attr, write_escaped_attr, write_escaped_style};
 use std::collections::HashMap;

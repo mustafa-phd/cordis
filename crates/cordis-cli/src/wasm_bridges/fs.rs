@@ -85,7 +85,7 @@ fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<
 
 fn map_confine_err(sub_root: &str, err: ConfineError) -> WasmHostError {
   match err {
-    ConfineError::Escapes { .. } => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?} symlink escapes workspace root")),
+    ConfineError::Escapes => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?} symlink escapes workspace root")),
     other => WasmHostError::CapabilityDenied(format!("access denied: fs_root {sub_root:?}: {other:?}")),
   }
 }
