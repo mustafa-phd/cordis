@@ -1089,7 +1089,8 @@ async fn bidirectional_native_and_wasm_events_bridge_via_wasm_event() {
     )
     .unwrap();
 
-  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["bridge:to-wasm", "bridge:to-native"]);
+  let loader =
+    WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["recorder"]).with_allowed_events(["bridge:to-wasm", "bridge:to-native"]);
 
   let sub_manifest = WasmPluginManifest::new("wasm-typed-sub").with_inject(["recorder"]).with_allowed_events(["bridge:to-wasm"]);
   let sub_wasm = common::build_event_pubsub_plugin_wasm("bridge:to-wasm", "recorder");
@@ -1499,7 +1500,7 @@ async fn pooled_event_delivery_reports_task_join_panics_via_observer_and_error_e
     .unwrap();
 
   let limits = WasmResourceLimits { max_concurrent_instances: 2, ..WasmResourceLimits::default() };
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events(["pool:panic"]);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["panicking_rpc"]).with_allowed_events(["pool:panic"]);
 
   let manifest = WasmPluginManifest::new("pooled-panic-plugin").with_inject(["panicking_rpc"]).with_allowed_events(["pool:panic"]);
   let wasm = common::build_event_pubsub_plugin_wasm("pool:panic", "panicking_rpc");

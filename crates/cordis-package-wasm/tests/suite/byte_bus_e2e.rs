@@ -90,6 +90,7 @@ async fn byte_bus_host_rpc_guest_to_guest_rpc_and_pubsub_roundtrip() {
   let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
     .unwrap()
     .with_trusted_key(kp.public_key().clone())
+    .with_allowed_inject(["host_echo", "svc_a"])
     .with_allowed_events(["bus:ping", "e2e:disposed"])
     .with_allowed_provides(["svc_a", "svc_b"])
     .with_log_sink(Arc::new(move |plugin, level, msg| {
@@ -326,7 +327,7 @@ async fn byte_bus_kv_rpc_and_concurrent_pool() {
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_concurrent_instances = 4;
 
-  let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_provides(["kv_client"]);
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
   let manifest_base = WasmPluginManifest::new("kv-guest").with_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
   let manifest = manifest_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &manifest_base).unwrap());
   let compiled = loader.compile_signed_bytes_async("kv-guest", wasm.to_vec(), sig).await.unwrap();

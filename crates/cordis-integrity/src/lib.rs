@@ -285,12 +285,16 @@ pub mod codec {
   }
 
   pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
+    decode_postcard_seed_with_limits(bytes, max_bytes, max_depth, std::marker::PhantomData::<T>)
+  }
+
+  pub(crate) fn decode_postcard_seed_with_limits<'de, S: DeserializeSeed<'de>>(bytes: &'de [u8], max_bytes: usize, max_depth: usize, seed: S) -> Result<S::Value, PostcardDecodeError> {
     if bytes.len() > max_bytes {
       return Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: max_bytes });
     }
     let mut inner = postcard::Deserializer::from_bytes(bytes);
     let st = DepthState(Cell::new(0), max_depth, Cell::new(false));
-    let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.2.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
+    let val = seed.deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.2.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
     let rem = inner.finalize()?;
     if !rem.is_empty() {
       return Err(PostcardDecodeError::TrailingBytes { count: rem.len() });
@@ -450,11 +454,13 @@ pub mod codec {
 /// Tamper-evident BLAKE3 hash-chained audit ledger with ML-DSA-65 checkpoints.
 #[cfg(feature = "ledger")]
 pub mod ledger {
+  use std::cell::Cell;
   use std::collections::VecDeque;
   use std::fmt;
   use std::sync::atomic::{AtomicBool, Ordering};
 
-  use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard};
+  use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_seed_with_limits, encode_postcard};
+  use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
 
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, map_decode_err, ser_err};
@@ -481,23 +487,159 @@ pub mod ledger {
     }
   }
 
-  #[derive(Deserialize)]
   struct LedgerWire {
     evicted_count: u64,
     anchor_prev_hash: Blake3Hash,
     entries: VecDeque<LedgerEntry>,
   }
 
-  fn validate_ledger_wire_limits(w: &LedgerWire) -> Result<(), IntegrityError> {
-    if w.entries.len() > DEFAULT_LEDGER_MAX_ENTRIES {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: w.entries.len() });
+  struct BoundedKindSeed<'a> {
+    max_kind_bytes: usize,
+    limit_err: &'a Cell<Option<IntegrityError>>,
+  }
+
+  impl<'de> DeserializeSeed<'de> for BoundedKindSeed<'_> {
+    type Value = String;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_str(self)
     }
-    for e in &w.entries {
-      if e.kind.len() > DEFAULT_LEDGER_MAX_KIND_BYTES {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: e.kind.len() });
+  }
+
+  impl<'de> Visitor<'de> for BoundedKindSeed<'_> {
+    type Value = String;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "ledger entry kind string (max {} bytes)", self.max_kind_bytes)
+    }
+    fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+      if v.len() > self.max_kind_bytes {
+        let err = IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.max_kind_bytes, actual: v.len() };
+        let msg = err.to_string();
+        self.limit_err.set(Some(err));
+        return Err(E::custom(msg));
       }
+      Ok(v.to_owned())
     }
-    Ok(())
+    fn visit_string<E: de::Error>(self, v: String) -> Result<Self::Value, E> {
+      if v.len() > self.max_kind_bytes {
+        let err = IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.max_kind_bytes, actual: v.len() };
+        let msg = err.to_string();
+        self.limit_err.set(Some(err));
+        return Err(E::custom(msg));
+      }
+      Ok(v)
+    }
+  }
+
+  struct BoundedEntrySeed<'a> {
+    max_kind_bytes: usize,
+    limit_err: &'a Cell<Option<IntegrityError>>,
+  }
+
+  impl<'de> DeserializeSeed<'de> for BoundedEntrySeed<'_> {
+    type Value = LedgerEntry;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      const FIELDS: &[&str] = &["seq", "prev_hash", "payload_hash", "kind", "entry_hash"];
+      d.deserialize_struct("LedgerEntry", FIELDS, self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for BoundedEntrySeed<'_> {
+    type Value = LedgerEntry;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("struct LedgerEntry")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let seq_num = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let prev_hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let payload_hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+      let kind = seq.next_element_seed(BoundedKindSeed { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })?.ok_or_else(|| de::Error::invalid_length(3, &self))?;
+      let entry_hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(4, &self))?;
+      Ok(LedgerEntry { seq: seq_num, prev_hash, payload_hash, kind, entry_hash })
+    }
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+      let (mut seq_num, mut prev_hash, mut payload_hash, mut kind, mut entry_hash) = (None, None, None, None, None);
+      while let Some(key) = map.next_key::<String>()? {
+        match key.as_str() {
+          "seq" => seq_num = Some(map.next_value()?),
+          "prev_hash" => prev_hash = Some(map.next_value()?),
+          "payload_hash" => payload_hash = Some(map.next_value()?),
+          "kind" => kind = Some(map.next_value_seed(BoundedKindSeed { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })?),
+          "entry_hash" => entry_hash = Some(map.next_value()?),
+          _ => {
+            let _: de::IgnoredAny = map.next_value()?;
+          }
+        }
+      }
+      Ok(LedgerEntry {
+        seq: seq_num.ok_or_else(|| de::Error::missing_field("seq"))?,
+        prev_hash: prev_hash.ok_or_else(|| de::Error::missing_field("prev_hash"))?,
+        payload_hash: payload_hash.ok_or_else(|| de::Error::missing_field("payload_hash"))?,
+        kind: kind.ok_or_else(|| de::Error::missing_field("kind"))?,
+        entry_hash: entry_hash.ok_or_else(|| de::Error::missing_field("entry_hash"))?,
+      })
+    }
+  }
+
+  struct BoundedEntriesSeed<'a> {
+    max_entries: usize,
+    max_kind_bytes: usize,
+    limit_err: &'a Cell<Option<IntegrityError>>,
+  }
+
+  impl<'de> DeserializeSeed<'de> for BoundedEntriesSeed<'_> {
+    type Value = VecDeque<LedgerEntry>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_seq(self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for BoundedEntriesSeed<'_> {
+    type Value = VecDeque<LedgerEntry>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "a sequence of at most {} ledger entries", self.max_entries)
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let mut entries = VecDeque::new();
+      while let Some(entry) = seq.next_element_seed(BoundedEntrySeed { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })? {
+        if entries.len() >= self.max_entries {
+          let actual = entries.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+          let err = IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.max_entries, actual };
+          let msg = err.to_string();
+          self.limit_err.set(Some(err));
+          return Err(de::Error::custom(msg));
+        }
+        entries.push_back(entry);
+      }
+      Ok(entries)
+    }
+  }
+
+  struct LedgerWireSeed<'a> {
+    max_entries: usize,
+    max_kind_bytes: usize,
+    limit_err: &'a Cell<Option<IntegrityError>>,
+  }
+
+  impl<'de> DeserializeSeed<'de> for LedgerWireSeed<'_> {
+    type Value = LedgerWire;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_tuple(3, self)
+    }
+  }
+
+  impl<'de> Visitor<'de> for LedgerWireSeed<'_> {
+    type Value = LedgerWire;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("IntegrityLedger wire tuple (evicted_count, anchor_prev_hash, entries)")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let evicted_count = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let anchor_prev_hash = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let entries = seq
+        .next_element_seed(BoundedEntriesSeed { max_entries: self.max_entries, max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })?
+        .ok_or_else(|| de::Error::invalid_length(2, &self))?;
+      Ok(LedgerWire { evicted_count, anchor_prev_hash, entries })
+    }
   }
 
   pub struct IntegrityLedger {
@@ -553,8 +695,8 @@ pub mod ledger {
 
   impl<'de> Deserialize<'de> for IntegrityLedger {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      let w = LedgerWire::deserialize(d)?;
-      validate_ledger_wire_limits(&w).map_err(serde::de::Error::custom)?;
+      let limit_err = Cell::new(None);
+      let w = LedgerWireSeed { max_entries: DEFAULT_LEDGER_MAX_ENTRIES, max_kind_bytes: DEFAULT_LEDGER_MAX_KIND_BYTES, limit_err: &limit_err }.deserialize(d)?;
       Ok(Self::from_wire(w, DEFAULT_LEDGER_MAX_ENTRIES))
     }
   }
@@ -609,8 +751,10 @@ pub mod ledger {
     }
 
     pub fn from_postcard_verified(bytes: &[u8]) -> Result<Self, IntegrityError> {
-      let w: LedgerWire = decode_postcard_with_limits(bytes, DEFAULT_LEDGER_MAX_BYTES, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| map_decode_err(e, "ledger bytes", "ledger"))?;
-      validate_ledger_wire_limits(&w)?;
+      let limit_err = Cell::new(None);
+      let seed = LedgerWireSeed { max_entries: DEFAULT_LEDGER_MAX_ENTRIES, max_kind_bytes: DEFAULT_LEDGER_MAX_KIND_BYTES, limit_err: &limit_err };
+      let w = decode_postcard_seed_with_limits(bytes, DEFAULT_LEDGER_MAX_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, seed)
+        .map_err(|e| limit_err.take().unwrap_or_else(|| map_decode_err(e, "ledger bytes", "ledger")))?;
       let l = Self::from_wire(w, DEFAULT_LEDGER_MAX_ENTRIES);
       l.verify()?;
       Ok(l)
