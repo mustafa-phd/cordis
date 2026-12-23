@@ -568,6 +568,7 @@ dependencies = [
  "httpdate",
  "memchr",
  "ntex",
+ "percent-encoding",
  "postcard",
  "rcgen",
  "rustls",
