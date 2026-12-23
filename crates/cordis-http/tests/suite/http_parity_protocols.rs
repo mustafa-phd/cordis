@@ -312,7 +312,8 @@ mod new_apis {
     let _tls_guard = crate::common::tls_cache_read_guard().await;
     let ctx = Context::new();
     let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-    let get_init = FetchInit { method: "GET".into(), ..FetchInit::default() };
+    let mut get_init = FetchInit::default();
+    get_init.method = "GET".into();
 
     for (raw, expected_msg) in [
       ("data:text/plain,bad%2", "invalid percent-encoding: malformed percent-encoding"),

@@ -17,9 +17,9 @@ use url::Url;
 use crate::body::{AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::config::cookie::CookieStore;
 use crate::config::{
-  CompiledProxy, ConfigValidationError, HeaderPatch, HttpConfig, HttpIntercept, ProxyConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResolvedRetryPolicy, ResponseType, RetryConfig,
-  compute_backoff_delay, default_validate_status, merge_headers, parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url,
-  validate_and_compile_proxy,
+  CompiledProxy, ConfigValidationError, HeaderPatch, HttpConfig, HttpHeaders, HttpIntercept, ProxyConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResolvedRetryPolicy, ResponseType,
+  RetryConfig, compute_backoff_delay, default_validate_status, merge_headers, parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url,
+  validate_base_url, validate_header_patch, validate_retry_config, validate_tls_config,
 };
 use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
@@ -40,14 +40,84 @@ pub fn default_transport() -> Arc<dyn HttpTransport> {
 
 struct CompiledHttpConfig {
   config: HttpConfig,
-  proxy: Option<CompiledProxy>,
-  retry: Option<ResolvedRetryPolicy>,
+  headers: Arc<HttpHeaders>,
+  proxy: Option<Arc<CompiledProxy>>,
+  retry: Option<Arc<ResolvedRetryPolicy>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
 }
 impl CompiledHttpConfig {
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
-    let proxy = validate_and_compile_proxy(&config)?;
-    let retry = config.retry.as_ref().map(resolve_retry_policy);
-    Ok(Arc::new(Self { config, proxy, retry }))
+    if let Some(base) = &config.base_url {
+      validate_base_url(base)?;
+    }
+    validate_header_patch(&config.headers)?;
+    if let Some(r) = &config.retry {
+      validate_retry_config(r)?;
+    }
+    let proxy = config.proxy.as_ref().map(CompiledProxy::compile).transpose()?.map(Arc::new);
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let resolved_tls = config.tls.as_ref().map(validate_tls_config).transpose()?;
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    if let Some(tls) = &config.tls {
+      validate_tls_config(tls)?;
+    }
+    let headers = Arc::new(merge_headers([&config.headers]));
+    let retry = config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
+    Ok(Arc::new(Self {
+      config,
+      headers,
+      proxy,
+      retry,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls,
+    }))
+  }
+  fn with_override(&self, ov: &HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
+    if let Some(base) = &ov.base_url {
+      validate_base_url(base)?;
+    }
+    let headers = if ov.headers.is_empty() {
+      Arc::clone(&self.headers)
+    } else {
+      validate_header_patch(&ov.headers)?;
+      let mut merged = (*self.headers).clone();
+      ov.headers.apply_to(&mut merged);
+      Arc::new(merged)
+    };
+    let retry = if let Some(r) = &ov.retry {
+      validate_retry_config(r)?;
+      Some(Arc::new(resolve_retry_policy(r)))
+    } else {
+      self.retry.as_ref().map(Arc::clone)
+    };
+    let proxy = if let Some(p) = &ov.proxy { Some(Arc::new(CompiledProxy::compile(p)?)) } else { self.proxy.as_ref().map(Arc::clone) };
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let resolved_tls = if let Some(tls) = &ov.tls {
+      let dig = tls.digest();
+      if let Some((base_dig, base_cfg)) = &self.resolved_tls
+        && *base_dig == dig
+      {
+        Some((*base_dig, Arc::clone(base_cfg)))
+      } else {
+        Some(validate_tls_config(tls)?)
+      }
+    } else {
+      self.resolved_tls.as_ref().map(|(d, c)| (*d, Arc::clone(c)))
+    };
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    if let Some(tls) = &ov.tls {
+      validate_tls_config(tls)?;
+    }
+    let config = self.config.merge(ov);
+    Ok(Arc::new(Self {
+      config,
+      headers,
+      proxy,
+      retry,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls,
+    }))
   }
 }
 
@@ -169,6 +239,8 @@ impl Http {
     }
     let compiled = if req_cfg.config.is_empty() {
       self.compiled.clone().map_err(|e| HttpError::config_error(e.to_string()))?
+    } else if let Ok(base) = &self.compiled {
+      base.with_override(&req_cfg.config).map_err(|e| HttpError::config_error(e.to_string()))?
     } else {
       let resolved_cfg = self.resolve_config(Some(&req_cfg.config));
       CompiledHttpConfig::compile(resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?
@@ -177,7 +249,7 @@ impl Http {
     let target = resolve_url(url, resolved_cfg.base_url.as_deref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
     let (overall_sig, mut overall_guard) = compose_signal(resolved_cfg.timeout, req_cfg.signal.as_ref());
-    let policy = compiled.retry.as_ref();
+    let policy = compiled.retry.as_deref();
     let max_retries = policy.filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let mut attempt = 0u32;
     loop {
@@ -209,7 +281,7 @@ impl Http {
     &self, method: &str, initial_url: &Url, initial_body: RequestBody, compiled: &Arc<CompiledHttpConfig>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
   ) -> Result<HttpResponse, HttpError> {
     let cfg = &compiled.config;
-    let mut cur_headers = merge_headers([&cfg.headers]);
+    let mut cur_headers = (*compiled.headers).clone();
     if let Some(ct) = initial_body.default_content_type()
       && !cur_headers.contains("content-type")
     {
@@ -238,6 +310,8 @@ impl Http {
       allow_loopback: cfg.allow_loopback.unwrap_or(false),
       tls: cfg.tls.clone().map(Arc::new),
       proxy: None,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      resolved_tls: compiled.resolved_tls.clone(),
     };
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
     let (p_in, http, compiled_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), Arc::clone(compiled), overall_sig.cloned(), req_cfg.on_redirect.clone());

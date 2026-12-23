@@ -9,24 +9,18 @@ mod allow_loopback {
   const SSRF_PREFIX: &str = "SSRF blocked:";
 
   fn make_fetch_init(pinned_addrs: Option<Vec<SocketAddr>>, block_private_ips: bool, allow_loopback: bool) -> FetchInit {
-    FetchInit {
-      method: "GET".to_owned(),
-      headers: HttpHeaders::new(),
-      body: RequestBody::Empty,
-      keep_alive: Some(true),
-      redirect: RedirectMode::Manual,
-      max_redirects: None,
-      connect_timeout: Some(2_000),
-      headers_timeout: Some(2_000),
-      body_timeout: None,
-      max_body_bytes: None,
-      signal: None,
-      pinned_addrs,
-      block_private_ips,
-      allow_loopback,
-      tls: None,
-      proxy: None,
-    }
+    let mut init = FetchInit::default();
+    init.method = "GET".to_owned();
+    init.headers = HttpHeaders::new();
+    init.body = RequestBody::Empty;
+    init.keep_alive = Some(true);
+    init.redirect = RedirectMode::Manual;
+    init.connect_timeout = Some(2_000);
+    init.headers_timeout = Some(2_000);
+    init.pinned_addrs = pinned_addrs;
+    init.block_private_ips = block_private_ips;
+    init.allow_loopback = allow_loopback;
+    init
   }
 
   async fn spawn_keep_alive_ok_server() -> (SocketAddr, tokio::task::JoinHandle<()>) {
@@ -179,7 +173,9 @@ mod proxy_ssrf {
     }
 
     // 3. Defense-in-depth: direct handle_file_url and handle_data_url fail closed.
-    let blocked_init = FetchInit { method: "GET".to_owned(), block_private_ips: true, ..FetchInit::default() };
+    let mut blocked_init = FetchInit::default();
+    blocked_init.method = "GET".to_owned();
+    blocked_init.block_private_ips = true;
     let direct_file_err = handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true");
     assert_eq!(direct_file_err.code(), Some(HttpErrorCode::ConfigError));
     assert!(direct_file_err.message().starts_with(SSRF_BLOCKED_PREFIX));

@@ -1,4 +1,4 @@
-mod server {
+pub(crate) mod server {
   use std::io::{Cursor, Read, Write};
   use std::net::SocketAddr;
   use std::sync::Arc;
@@ -430,28 +430,35 @@ async fn tls_config_cache_hits_on_repeated_overrides_and_bypasses_root_digest() 
   let _ = root.request(&format!("https://localhost:{port}/root-match"), req_with_config(HttpConfig::default().with_tls(HttpTlsConfig::default())).timeout(2_000)).await;
   assert_eq!(transport.tls_cache_builds(), builds_0);
 
-  // 2. Repeated requests with the same custom HttpTlsConfig build once and hit cache thereafter.
+  // 2. Repeated requests with the same custom HttpTlsConfig build once and hit cache on explicit overrides.
   let unique_a = mtls_config_a().with_session_cache_capacity(911);
   let builds_before_a = transport.tls_cache_builds();
   let hits_before_a = transport.tls_cache_hits();
-  let client_a = root.extend(HttpConfig::default().with_tls(unique_a));
+  let client_a = root.extend(HttpConfig::default().with_tls(unique_a.clone()));
   for i in 0..4 {
     let resp = client_a.request(&format!("https://localhost:{port}/cached-a-{i}"), RequestConfig::new()).await.expect("cached mTLS A request must succeed");
+    assert_eq!(resp.status, 200);
+  }
+  for i in 0..3 {
+    let resp =
+      root.request(&format!("https://localhost:{port}/override-a-{i}"), req_with_config(HttpConfig::default().with_tls(unique_a.clone()))).await.expect("override mTLS A request must succeed");
     assert_eq!(resp.status, 200);
   }
   assert!(transport.tls_cache_len() >= 1);
   assert!(transport.tls_cache_builds() > builds_before_a);
   assert!(transport.tls_cache_hits() >= hits_before_a + 3);
 
-  // 3. Distinct custom HttpTlsConfig inserts a second entry and hits on repeat.
+  // 3. Distinct custom HttpTlsConfig inserts a second entry and hits on repeat override.
   let unique_b = mtls_config_b().with_session_cache_capacity(912);
   let builds_before_b = transport.tls_cache_builds();
   let hits_before_b = transport.tls_cache_hits();
-  let client_b = root.extend(HttpConfig::default().with_tls(unique_b));
+  let client_b = root.extend(HttpConfig::default().with_tls(unique_b.clone()));
   for i in 0..2 {
     let resp = client_b.request(&format!("https://localhost:{port}/cached-b-{i}"), RequestConfig::new()).await.expect("cached mTLS B request must succeed");
     assert_eq!(resp.status, 200);
   }
+  let resp = root.request(&format!("https://localhost:{port}/override-b"), req_with_config(HttpConfig::default().with_tls(unique_b))).await.expect("override mTLS B request must succeed");
+  assert_eq!(resp.status, 200);
   assert!(transport.tls_cache_len() >= 2);
   assert!(transport.tls_cache_builds() > builds_before_b);
   assert!(transport.tls_cache_hits() > hits_before_b);
@@ -530,10 +537,10 @@ async fn shared_validated_tls_cache_builds_once_across_validation_and_requests()
   let fresh_resp = root.request(&url, req_with_config(HttpConfig::default().with_tls(fresh_tls))).await.unwrap();
   assert_eq!(fresh_resp.status, 200);
 
-  // One build occurred during validate_http_config, and all subsequent requests hit the single shared cache.
+  // One build occurred during validate_http_config; extend, fresh lookup, and explicit override hit the shared cache while inherited requests reuse pre-resolved TLS directly.
   assert!(validated_tls_cache_builds() > builds_before);
   assert!(transport.tls_cache_len() >= 1);
-  assert!(transport.tls_cache_hits() >= hits_before_reqs + 4);
+  assert!(transport.tls_cache_hits() >= hits_before_reqs + 3);
 
   ctx.fiber().dispose().await.unwrap();
   server_task.abort();
