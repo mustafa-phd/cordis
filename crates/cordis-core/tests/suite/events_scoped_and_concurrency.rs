@@ -893,3 +893,105 @@ async fn replace_component_from_non_empty_inject_to_empty_inject_clears_deps_cle
   assert_eq!(fiber2.generation(), gen2);
   fiber2.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn direct_context_sync_and_async_dispatch_with_concurrent_mutations() {
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let s_hits = Arc::clone(&sync_hits);
+  let _steady_sync = child_a
+    .on::<SyncPing, _>(
+      move |_| {
+        s_hits.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let bar = Arc::new(StdBarrier::new(5));
+  let mut threads = Vec::new();
+  for t in 0..4usize {
+    let (r, ca, cb, b, st) = (root.clone(), child_a.clone(), child_b.clone(), Arc::clone(&bar), Arc::clone(&stop));
+    threads.push(thread::spawn(move || {
+      b.wait();
+      for i in 0..400usize {
+        if t % 2 == 0 {
+          ca.emit::<SyncPing>(&format!("t{t}-{i}")).unwrap();
+        } else {
+          r.emit_with::<SyncPing>(&ca, &format!("w{t}-{i}")).unwrap();
+          cb.emit::<SyncPing>(&format!("b{t}-{i}")).unwrap();
+        }
+        assert!(r.listener_count_of::<SyncPing>() >= 1);
+      }
+      st.load(Ordering::Acquire)
+    }));
+  }
+  {
+    let (ca, b, st) = (child_a.clone(), Arc::clone(&bar), Arc::clone(&stop));
+    threads.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..120usize {
+        let d1 = ca.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        let _d2 = ca.once::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+        d1.dispose_sync().unwrap();
+      }
+      st.store(true, Ordering::Release);
+      true
+    }));
+  }
+  for h in threads {
+    h.join().unwrap();
+  }
+  assert_eq!(sync_hits.load(Ordering::Relaxed), 4 * 400);
+
+  let async_hits = Arc::new(AtomicUsize::new(0));
+  let a1 = Arc::clone(&async_hits);
+  let _d_async1 = child_a
+    .on_async::<AsyncPing, _, _>(
+      move |_| {
+        let a1 = Arc::clone(&a1);
+        async move {
+          tokio::task::yield_now().await;
+          a1.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let a2 = Arc::clone(&async_hits);
+  let _d_async2 = root
+    .on_async::<AsyncPing, _, _>(
+      move |_| {
+        let a2 = Arc::clone(&a2);
+        async move {
+          a2.fetch_add(1, Ordering::Relaxed);
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let _d_bail = child_a.on_async::<AsyncBail, _, _>(|v| async move { Ok((*v > 10).then(|| format!("hit:{v}"))) }, EventOptions::default()).unwrap();
+
+  let mut tasks = Vec::new();
+  for i in 0..8usize {
+    let ca = child_a.clone();
+    tasks.push(tokio::spawn(async move {
+      ca.emit_async::<AsyncPing>(Arc::new(format!("s-{i}"))).await.unwrap();
+      ca.emit_parallel::<AsyncPing>(Arc::new(format!("p-{i}"))).await.unwrap();
+      assert_eq!(ca.bail_async::<AsyncBail, _>(Arc::new(5)).await.unwrap(), None);
+      assert_eq!(ca.bail_async::<AsyncBail, _>(Arc::new(15)).await.unwrap().as_deref(), Some("hit:15"));
+    }));
+  }
+  for t in tasks {
+    t.await.unwrap();
+  }
+  assert_eq!(async_hits.load(Ordering::Relaxed), 8 * 2 * 2);
+}

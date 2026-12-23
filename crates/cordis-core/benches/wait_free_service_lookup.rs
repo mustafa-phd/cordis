@@ -3,7 +3,15 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::Instant;
 
-use cordis_core::{Component, Context, EffectOutput, RealmId, Service};
+use cordis_core::{Component, Context, EffectOutput, EventKey, EventOptions, RealmId, Service, SyncMode};
+
+struct BenchEvent;
+impl EventKey for BenchEvent {
+  const NAME: &'static str = "bench/hot-topic";
+  type Mode = SyncMode;
+  type Payload = u64;
+  type Output = ();
+}
 
 #[derive(Debug)]
 struct BenchService {
@@ -153,11 +161,49 @@ fn main() {
   let mt_child_mops = mt_root_total / mt_child.as_secs_f64() / 1e6;
   let mt_child_ns = (mt_child.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
 
+  let _d_ev = root
+    .on::<BenchEvent, _>(
+      |v| {
+        black_box(*v);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let t4 = Instant::now();
+  for i in 0..ST_ITERS {
+    root.emit::<BenchEvent>(&i).unwrap();
+  }
+  let st_emit = t4.elapsed();
+  let st_emit_ns = st_emit.as_nanos() as f64 / ST_ITERS as f64;
+  let st_emit_mops = 1e3 / st_emit_ns;
+
+  let bar3 = Arc::new(Barrier::new(MT_THREADS));
+  let t5 = Instant::now();
+  let mut handles3 = Vec::with_capacity(MT_THREADS);
+  for _ in 0..MT_THREADS {
+    let r = root.clone();
+    let b = Arc::clone(&bar3);
+    handles3.push(thread::spawn(move || {
+      b.wait();
+      for i in 0..MT_ITERS_PER_THREAD {
+        r.emit::<BenchEvent>(&i).unwrap();
+      }
+    }));
+  }
+  for h in handles3 {
+    h.join().unwrap();
+  }
+  let mt_emit = t5.elapsed();
+  let mt_emit_mops = mt_root_total / mt_emit.as_secs_f64() / 1e6;
+  let mt_emit_ns = (mt_emit.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
+
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root:              {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 isolated: {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T non-root cached:   {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso non-root:      {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:              {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child:             {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)",
+    "wait-free lookup benchmark:\n  1T root:              {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 isolated: {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T non-root cached:   {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso non-root:      {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:              {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child:             {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T emit (1-listener): {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s)\n  8T emit (1-listener): {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]",
     1e3 / st_root_ns,
     1e3 / st_iso64_ns,
     1e3 / st_child_ns,
     1e3 / st_iso_child_ns,
+    mt_emit_mops / st_emit_mops,
   );
 }
