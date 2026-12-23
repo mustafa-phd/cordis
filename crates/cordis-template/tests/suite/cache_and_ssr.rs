@@ -498,3 +498,108 @@ async fn cached_component_graph_reuses_arc_in_steady_state_and_invalidates_on_mu
   assert!(bounded.get_by_path("c/Leaf.cordis").is_none());
   assert!(matches!(bounded.render("p/Root.cordis", &HashMap::new()), Err(TemplateError::Render(_))));
 }
+
+#[test]
+fn cache_releases_prior_artifact_before_insert_and_prunes_transitive_stubs() {
+  use std::collections::HashSet;
+
+  // 1. Re-compiling the sole entry at max_artifacts = 1 keeps the path live with its new artifact.
+  let mut cache1 = TemplateCache::new();
+  cache1.set_max_artifacts(1);
+  let v1 = cache1.compile_and_insert("a.cordis", "<p>v1</p>").unwrap();
+  let v2 = cache1.compile_and_insert("a.cordis", "<p>v2</p>").unwrap();
+  assert_eq!(cache1.artifact_count(), 1);
+  assert!(cache1.get_by_hash(&v1.hash).is_none());
+  assert_eq!(cache1.get_by_path("a.cordis").unwrap().hash, v2.hash);
+  assert_eq!(cache1.get_by_id(v2.id).unwrap().hash, v2.hash);
+
+  // 2. Re-compiling at max_artifacts = 2 releases the old artifact before inserting so unrelated live entries survive.
+  let mut cache2 = TemplateCache::new();
+  cache2.set_max_artifacts(2);
+  let keep = cache2.compile_and_insert("keep.cordis", "<p>keep</p>").unwrap();
+  cache2.compile_and_insert("a.cordis", "<p>v1</p>").unwrap();
+  let a2 = cache2.compile_and_insert("a.cordis", "<p>v2</p>").unwrap();
+  assert_eq!(cache2.artifact_count(), 2);
+  assert_eq!(cache2.get_by_path("keep.cordis").unwrap().hash, keep.hash);
+  assert_eq!(cache2.get_by_path("a.cordis").unwrap().hash, a2.hash);
+
+  // 3. Transitive unhashed stub pruning detaches downstream rdeps and attaches new deps before pruning.
+  let mut graph = TemplateCache::new();
+  let a = graph.compile_and_insert("a.cordis", "<p>a</p>").unwrap().id;
+  let b = graph.intern_path("b.cordis");
+  let c = graph.intern_path("c.cordis");
+  let d = graph.intern_path("d.cordis");
+  graph.set_dependencies(a, HashSet::from([b]));
+  graph.set_dependencies(b, HashSet::from([c]));
+  graph.set_dependencies(c, HashSet::from([d]));
+
+  // Switching a -> d directly prunes unhashed stubs b and c while keeping d alive.
+  graph.set_dependencies(a, HashSet::from([d]));
+  assert!(graph.invalidate_path("b.cordis").is_empty());
+  assert!(graph.invalidate_path("c.cordis").is_empty());
+  let inv_d = graph.invalidate_path("d.cordis");
+  assert!(inv_d.contains(&d) && inv_d.contains(&a));
+
+  // Clearing a's deps now prunes d as well.
+  graph.set_dependencies(a, HashSet::new());
+  assert!(graph.invalidate_path("d.cordis").is_empty());
+
+  // Cycle involving an unhashed stub (a -> stub -> a) prunes stub without pruning a.
+  let a_live = graph.compile_and_insert("a.cordis", "<p>a2</p>").unwrap().id;
+  let stub = graph.intern_path("stub.cordis");
+  graph.set_dependencies(a_live, HashSet::from([stub]));
+  graph.set_dependencies(stub, HashSet::from([a_live]));
+  graph.set_dependencies(a_live, HashSet::new());
+  assert!(graph.invalidate_path("stub.cordis").is_empty());
+  assert!(graph.get_by_id(a_live).is_some());
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn template_watcher_root_remove_dir_evicts_relative_keys_and_preserves_shared_watcher() {
+  use std::sync::{Arc, RwLock};
+
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+
+  let root_url = url::Url::parse("file:///templates").unwrap();
+  let file_url = url::Url::parse("file:///templates/page.cordis").unwrap();
+  let shared = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
+
+  let cache1 = Arc::new(RwLock::new(TemplateCache::new()));
+  let cache2 = Arc::new(RwLock::new(TemplateCache::new()));
+  for cache in [&cache1, &cache2] {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("page.cordis", "<p>rel</p>").unwrap();
+    c.compile_and_insert("sub/child.cordis", "<p>sub</p>").unwrap();
+    c.compile_and_insert("/templates/page.cordis", "<p>abs</p>").unwrap();
+    c.compile_and_insert("/other/outside.cordis", "<p>out</p>").unwrap();
+  }
+
+  let w1 = TemplateWatcher::attach(Arc::clone(&shared), Arc::clone(&cache1), None);
+  let w2 = TemplateWatcher::attach(Arc::clone(&shared), Arc::clone(&cache2), None);
+
+  // Disposing w1 unsubscribes w1 without disposing the shared Watcher.
+  w1.dispose();
+  assert!(!shared.is_closed());
+  shared.emit_event(WatchEvent { url: file_url, kind: WatchEventKind::Modify });
+  assert!(cache1.read().unwrap().get_by_path("page.cordis").is_some());
+  assert!(cache2.read().unwrap().get_by_path("page.cordis").is_none());
+  assert!(cache2.read().unwrap().get_by_path("/templates/page.cordis").is_none());
+
+  // RemoveDir on the watched root evicts all relative keys and in-root absolute keys while preserving unrelated absolute keys.
+  cache2.write().unwrap().compile_and_insert("page.cordis", "<p>rel2</p>").unwrap();
+  cache2.write().unwrap().compile_and_insert("/templates/page.cordis", "<p>abs2</p>").unwrap();
+  shared.emit_event(WatchEvent { url: root_url, kind: WatchEventKind::RemoveDir });
+  {
+    let c2 = cache2.read().unwrap();
+    assert!(c2.get_by_path("page.cordis").is_none());
+    assert!(c2.get_by_path("sub/child.cordis").is_none());
+    assert!(c2.get_by_path("/templates/page.cordis").is_none());
+    assert!(c2.get_by_path("/other/outside.cordis").is_some());
+  }
+
+  drop(w2);
+  assert!(!shared.is_closed());
+  shared.dispose();
+}
