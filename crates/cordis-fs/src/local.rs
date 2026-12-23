@@ -256,6 +256,57 @@ mod imp {
             ino,
         }
     }
+    #[cfg(unix)]
+    #[allow(clippy::unnecessary_cast)]
+    fn stat_to_stats(st: &libc::stat) -> Stats {
+        let et = match st.st_mode & libc::S_IFMT {
+            libc::S_IFREG => EntryType::File,
+            libc::S_IFDIR => EntryType::Directory,
+            libc::S_IFLNK => EntryType::Symlink,
+            _ => EntryType::Other,
+        };
+        let size = if et == EntryType::File {
+            st.st_size.max(0) as u64
+        } else {
+            0
+        };
+        let mtime_ms = if st.st_mtime >= 0 {
+            (st.st_mtime as i64)
+                .saturating_mul(1000)
+                .saturating_add((st.st_mtime_nsec as i64) / 1_000_000)
+        } else {
+            let nanos_before = (-(st.st_mtime as i128))
+                .saturating_mul(1_000_000_000)
+                .saturating_sub(st.st_mtime_nsec as i128);
+            -((nanos_before / 1_000_000) as i64)
+        };
+        let dev = st.st_dev as u64;
+        let ino = st.st_ino as u64;
+        let mt_nanos: u128 = if st.st_mtime >= 0 {
+            (st.st_mtime as u128) * 1_000_000_000 + (st.st_mtime_nsec as u128)
+        } else {
+            0
+        };
+        Stats {
+            entry_type: et,
+            size,
+            mtime_ms,
+            mode: Some((st.st_mode as u32) & 0o7777),
+            version: (et == EntryType::File)
+                .then(|| format!("{dev:x}:{ino:x}:{size:x}:{mt_nanos:x}")),
+            dev: Some(dev),
+            ino: Some(ino),
+        }
+    }
+    #[cfg(unix)]
+    fn map_conf_err(err: io::Error, url: &Url, op: Op) -> FsError {
+        if let Some(e) = err.raw_os_error()
+            && (e == libc::EXDEV || e == libc::ELOOP)
+        {
+            return fserr(FsErrorCode::InterceptDenied, url, "confinement blocked").with_cause(err);
+        }
+        io_err(err, url, op)
+    }
     fn map_open_err(err: io::Error, url: &Url, op: Op, im: Option<&str>, conf: bool) -> FsError {
         #[cfg(unix)]
         if let Some(e) = err.raw_os_error() {
@@ -486,6 +537,16 @@ mod imp {
             };
             Some(resolve_realpath_sync(&p, t, url, true))
         }
+        fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
+            Box::pin(async move {
+                let (p, t) = match to_path(&url) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                };
+                let u = url.clone();
+                Some(spawn_fs(&url, move || resolve_realpath_sync(&p, t, &u, true)).await)
+            })
+        }
         fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
             Box::pin(async move {
                 let (p, t) = to_path(&url)?;
@@ -640,8 +701,18 @@ mod imp {
         }
         fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
-                let ((p, t), me) = (to_path(&url)?, |err| io_err(err, &url, Op::Mut));
+                let (p, t) = to_path(&url)?;
                 let e = to_entry(&p);
+                #[cfg(unix)]
+                if let Some(root) = current_local_confinement().primary {
+                    let u = url.clone();
+                    return spawn_fs(&url, move || {
+                        super::sys::set_permissions_beneath(&root, &e, mode, t)
+                            .map_err(|err| map_conf_err(err, &u, Op::Mut))
+                    })
+                    .await;
+                }
+                let me = |err| io_err(err, &url, Op::Mut);
                 check_trail_dir(&e, t, &url, Op::Mut).await?;
                 #[cfg(unix)]
                 {
@@ -661,6 +732,28 @@ mod imp {
             Box::pin(async move {
                 let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
                 let (s, d) = (to_entry(&fp), to_entry(&tp));
+                #[cfg(unix)]
+                {
+                    let conf = current_local_confinement();
+                    if conf.primary.is_some() || conf.secondary.is_some() {
+                        let sr = conf.primary.or_else(|| conf.secondary.clone()).unwrap();
+                        let dr = conf.secondary.unwrap_or_else(|| sr.clone());
+                        let (su, du) = (src.clone(), dest.clone());
+                        return spawn_fs(&src, move || {
+                            super::sys::rename_beneath(&sr, &s, &dr, &d, ft || tt).map_err(
+                                |(err, is_conf, is_dest)| {
+                                    let u = if is_dest { &du } else { &su };
+                                    if is_conf {
+                                        map_conf_err(err, u, Op::DirMut)
+                                    } else {
+                                        io_err(err, &su, Op::DirMut)
+                                    }
+                                },
+                            )
+                        })
+                        .await;
+                    }
+                }
                 check_trail_dir(&s, ft || tt, &src, Op::DirMut).await?;
                 tokio::fs::rename(&s, &d)
                     .await
@@ -669,8 +762,18 @@ mod imp {
         }
         fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
             Box::pin(async move {
-                let ((p, t), me) = (to_path(&url)?, |err| io_err(err, &url, Op::DirMut));
+                let (p, t) = to_path(&url)?;
                 let e = to_entry(&p);
+                #[cfg(unix)]
+                if let Some(root) = current_local_confinement().primary {
+                    let u = url.clone();
+                    return spawn_fs(&url, move || {
+                        super::sys::remove_beneath(&root, &e, recursive, t)
+                            .map_err(|err| map_conf_err(err, &u, Op::DirMut))
+                    })
+                    .await;
+                }
+                let me = |err| io_err(err, &url, Op::DirMut);
                 let meta = tokio::fs::symlink_metadata(&e).await.map_err(me)?;
                 check_trail_dir(&e, t, &url, Op::DirMut).await?;
                 (if !meta.is_dir() {
@@ -687,6 +790,16 @@ mod imp {
             Box::pin(async move {
                 let (p, t) = to_path(&url)?;
                 let e = to_entry(&p);
+                #[cfg(unix)]
+                if let Some(root) = current_local_confinement().primary {
+                    let u = url.clone();
+                    return spawn_fs(&url, move || {
+                        super::sys::stat_beneath(&root, &e, follow, t)
+                            .map(|st| stat_to_stats(&st))
+                            .map_err(|err| map_conf_err(err, &u, Op::Other))
+                    })
+                    .await;
+                }
                 if let Some(m) = check_trail_dir(&e, t, &url, Op::Other).await? {
                     return Ok(to_stats(&m));
                 }
@@ -702,6 +815,24 @@ mod imp {
         fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
             Box::pin(async move {
                 let (p, _) = to_path(&url)?;
+                #[cfg(unix)]
+                if let Some(root) = current_local_confinement().primary {
+                    let (e, u) = (to_entry(&p), url.clone());
+                    let items = spawn_fs(&url, move || {
+                        let raw = super::sys::readdir_beneath(&root, &e)
+                            .map_err(|err| map_conf_err(err, &u, Op::Other))?;
+                        let mut out = Vec::with_capacity(raw.len());
+                        for (name, et) in raw {
+                            out.push(Ok(DirEntry {
+                                name: decode_os(&name, &u)?,
+                                entry_type: et,
+                            }));
+                        }
+                        Ok(out)
+                    })
+                    .await?;
+                    return Ok(Box::pin(stream::iter(items)) as DirEntryStream);
+                }
                 let rd = tokio::fs::read_dir(&p)
                     .await
                     .map_err(|e| io_err(e, &url, Op::Other))?;
@@ -736,6 +867,15 @@ mod imp {
             Box::pin(async move {
                 let (p, _) = to_path(&url)?;
                 let e = to_entry(&p);
+                #[cfg(unix)]
+                if let Some(root) = current_local_confinement().primary {
+                    let u = url.clone();
+                    return spawn_fs(&url, move || {
+                        super::sys::mkdir_beneath(&root, &e, recursive)
+                            .map_err(|err| map_conf_err(err, &u, Op::Other))
+                    })
+                    .await;
+                }
                 (if recursive {
                     tokio::fs::create_dir_all(&e).await
                 } else {
@@ -758,7 +898,11 @@ mod imp {
             follow: bool,
         ) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
             Box::pin(async move {
-                let ((p, t), u) = (to_path(&url)?, url.clone());
+                let ((p, t), u, root) = (
+                    to_path(&url)?,
+                    url.clone(),
+                    current_local_confinement().primary,
+                );
                 spawn_fs(&url, move || {
                     let fl = follow || t;
                     let canonical = if fl {
@@ -775,6 +919,17 @@ mod imp {
                         }
                     };
                     let (cp, _) = to_path(&canonical)?;
+                    #[cfg(unix)]
+                    if let Some(ref rp) = root {
+                        let st = super::sys::stat_beneath(rp, &to_entry(&cp), fl, t)
+                            .map_err(|err| map_conf_err(err, &canonical, Op::Other))?;
+                        return Ok(ResolveAndStatResult {
+                            url: canonical,
+                            stats: stat_to_stats(&st),
+                        });
+                    }
+                    #[cfg(not(unix))]
+                    let _ = root;
                     let meta = if fl {
                         std::fs::metadata(&cp)
                     } else {
@@ -801,14 +956,15 @@ mod imp {
 
 #[cfg(all(not(target_arch = "wasm32"), unix))]
 mod sys {
+    use crate::EntryType;
     use std::{
-        ffi::{CStr, CString, OsStr},
+        ffi::{CStr, CString, OsStr, OsString},
         io,
         os::unix::{
             ffi::OsStrExt,
-            io::{AsRawFd, FromRawFd, OwnedFd, RawFd},
+            io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd},
         },
-        path::{Component, Path},
+        path::{Component, Path, PathBuf},
     };
     fn cstr(s: &OsStr) -> io::Result<CString> {
         CString::new(s.as_bytes()).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL"))
@@ -818,6 +974,31 @@ mod sys {
             Err(io::Error::last_os_error())
         } else {
             Ok(fd)
+        }
+    }
+    fn check_rc(rc: libc::c_int) -> io::Result<()> {
+        if rc < 0 {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(())
+        }
+    }
+    #[allow(unsafe_code)]
+    fn clear_errno() {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(
+            target_os = "macos",
+            target_os = "ios",
+            target_os = "freebsd",
+            target_os = "dragonfly",
+            target_os = "openbsd",
+            target_os = "netbsd"
+        ))]
+        unsafe {
+            *libc::__error() = 0;
         }
     }
     #[allow(unsafe_code)]
@@ -839,12 +1020,12 @@ mod sys {
         resolve: u64,
     }
     #[allow(unsafe_code)]
-    pub(super) fn open_beneath(
+    pub(super) fn open_beneath_fd(
         root_fd: &OwnedFd,
         rel: &Path,
         flags: libc::c_int,
         mode: u32,
-    ) -> io::Result<std::fs::File> {
+    ) -> io::Result<OwnedFd> {
         let full = flags | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         #[cfg(target_os = "linux")]
         {
@@ -872,22 +1053,30 @@ mod sys {
                 )
             };
             if fd >= 0 {
-                return Ok(unsafe { std::fs::File::from_raw_fd(fd as RawFd) });
+                return Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) });
             }
             let err = io::Error::last_os_error();
             if err.raw_os_error() != Some(libc::ENOSYS) {
                 return Err(err);
             }
         }
-        open_beneath_via_openat(root_fd, rel, full, mode)
+        open_beneath_via_openat_fd(root_fd, rel, full, mode)
     }
-    #[allow(unsafe_code)]
-    fn open_beneath_via_openat(
+    pub(super) fn open_beneath(
         root_fd: &OwnedFd,
         rel: &Path,
         flags: libc::c_int,
         mode: u32,
     ) -> io::Result<std::fs::File> {
+        open_beneath_fd(root_fd, rel, flags, mode).map(std::fs::File::from)
+    }
+    #[allow(unsafe_code)]
+    fn open_beneath_via_openat_fd(
+        root_fd: &OwnedFd,
+        rel: &Path,
+        flags: libc::c_int,
+        mode: u32,
+    ) -> io::Result<OwnedFd> {
         let (full, mut segs) = (flags | libc::O_NOFOLLOW | libc::O_CLOEXEC, Vec::new());
         for c in rel.components() {
             match c {
@@ -901,9 +1090,9 @@ mod sys {
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             None::<OwnedFd>,
         );
-        let open_last = |pfd: RawFd, name: &CStr| -> io::Result<std::fs::File> {
+        let open_last = |pfd: RawFd, name: &CStr| -> io::Result<OwnedFd> {
             let fd = check_fd(unsafe { libc::openat(pfd, name.as_ptr(), full, cm) })?;
-            Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+            Ok(unsafe { OwnedFd::from_raw_fd(fd) })
         };
         let Some((last, parents)) = segs.split_last() else {
             return open_last(root_fd.as_raw_fd(), c".");
@@ -937,6 +1126,364 @@ mod sys {
             &cstr(last)?,
         )
     }
+    fn normal_segments<'a>(root: &Path, path: &'a Path) -> io::Result<Vec<&'a OsStr>> {
+        let rel = path
+            .strip_prefix(root)
+            .map_err(|_| io::Error::from_raw_os_error(libc::EXDEV))?;
+        let mut segs = Vec::new();
+        for c in rel.components() {
+            match c {
+                Component::Normal(s) => segs.push(s),
+                Component::CurDir => {}
+                _ => return Err(io::Error::from_raw_os_error(libc::EXDEV)),
+            }
+        }
+        Ok(segs)
+    }
+    fn resolve_parent_and_leaf(root: &Path, path: &Path) -> io::Result<(OwnedFd, CString)> {
+        let segs = normal_segments(root, path)?;
+        let Some((leaf, parents)) = segs.split_last() else {
+            let par = root
+                .parent()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EXDEV))?;
+            let name = root
+                .file_name()
+                .ok_or_else(|| io::Error::from_raw_os_error(libc::EXDEV))?;
+            return Ok((open_root(par)?, cstr(name)?));
+        };
+        let rfd = open_root(root)?;
+        if parents.is_empty() {
+            return Ok((rfd, cstr(leaf)?));
+        }
+        let mut parent_rel = PathBuf::new();
+        for seg in parents {
+            parent_rel.push(seg);
+        }
+        let pfd = open_beneath_fd(&rfd, &parent_rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        Ok((pfd, cstr(leaf)?))
+    }
+    #[allow(unsafe_code)]
+    fn fstat_fd(fd: RawFd) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        check_rc(unsafe { libc::fstat(fd, st.as_mut_ptr()) })?;
+        Ok(unsafe { st.assume_init() })
+    }
+    #[allow(unsafe_code)]
+    fn fstatat_nofollow(pfd: RawFd, name: &CStr) -> io::Result<libc::stat> {
+        let mut st = std::mem::MaybeUninit::<libc::stat>::uninit();
+        check_rc(unsafe {
+            libc::fstatat(
+                pfd,
+                name.as_ptr(),
+                st.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        })?;
+        Ok(unsafe { st.assume_init() })
+    }
+    #[allow(unsafe_code)]
+    fn dup_cloexec(fd: &OwnedFd) -> io::Result<OwnedFd> {
+        let nfd = check_fd(unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) })?;
+        Ok(unsafe { OwnedFd::from_raw_fd(nfd) })
+    }
+    struct DirGuard(*mut libc::DIR);
+    impl DirGuard {
+        #[allow(unsafe_code)]
+        fn from_fd(fd: OwnedFd) -> io::Result<Self> {
+            let raw = fd.into_raw_fd();
+            let dir = unsafe { libc::fdopendir(raw) };
+            if dir.is_null() {
+                let err = io::Error::last_os_error();
+                unsafe {
+                    libc::close(raw);
+                }
+                Err(err)
+            } else {
+                Ok(Self(dir))
+            }
+        }
+    }
+    impl Drop for DirGuard {
+        #[allow(unsafe_code)]
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    pub(super) fn stat_beneath(
+        root: &Path,
+        path: &Path,
+        follow: bool,
+        trailing_dir: bool,
+    ) -> io::Result<libc::stat> {
+        let segs = normal_segments(root, path)?;
+        let st = if segs.is_empty() {
+            match open_root(root) {
+                Ok(rfd) => fstat_fd(rfd.as_raw_fd())?,
+                Err(e)
+                    if matches!(e.raw_os_error(), Some(libc::ENOTDIR) | Some(libc::ENOENT))
+                        && root.parent().is_some()
+                        && root.file_name().is_some() =>
+                {
+                    let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+                    fstatat_nofollow(pfd.as_raw_fd(), &leaf)?
+                }
+                Err(e) => return Err(e),
+            }
+        } else {
+            let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+            fstatat_nofollow(pfd.as_raw_fd(), &leaf)?
+        };
+        let ftype = st.st_mode & libc::S_IFMT;
+        if (follow || trailing_dir) && ftype == libc::S_IFLNK {
+            return Err(io::Error::from_raw_os_error(libc::ELOOP));
+        }
+        if trailing_dir && ftype != libc::S_IFDIR {
+            return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+        }
+        Ok(st)
+    }
+    #[allow(unsafe_code)]
+    pub(super) fn set_permissions_beneath(
+        root: &Path,
+        path: &Path,
+        mode: u32,
+        trailing_dir: bool,
+    ) -> io::Result<()> {
+        let segs = normal_segments(root, path)?;
+        let mut flags = libc::O_RDONLY | libc::O_NONBLOCK;
+        if trailing_dir {
+            flags |= libc::O_DIRECTORY;
+        }
+        let open_res = if segs.is_empty() {
+            match open_root(root) {
+                Ok(rfd) => Ok(rfd),
+                Err(e)
+                    if e.raw_os_error() == Some(libc::ENOTDIR)
+                        && root.parent().is_some()
+                        && root.file_name().is_some() =>
+                {
+                    let pfd = open_root(root.parent().unwrap())?;
+                    open_beneath_fd(&pfd, Path::new(root.file_name().unwrap()), flags, 0)
+                }
+                Err(e) => Err(e),
+            }
+        } else {
+            let rfd = open_root(root)?;
+            let mut rel = PathBuf::new();
+            for s in &segs {
+                rel.push(s);
+            }
+            open_beneath_fd(&rfd, &rel, flags, 0)
+        };
+        let cm = (mode & 0o7777) as libc::mode_t;
+        match open_res {
+            Ok(fd) => {
+                if trailing_dir {
+                    let st = fstat_fd(fd.as_raw_fd())?;
+                    if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR {
+                        return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                    }
+                }
+                check_rc(unsafe { libc::fchmod(fd.as_raw_fd(), cm) })
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EACCES) => {
+                let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+                let st = fstatat_nofollow(pfd.as_raw_fd(), &leaf)?;
+                let ftype = st.st_mode & libc::S_IFMT;
+                if ftype == libc::S_IFLNK {
+                    return Err(io::Error::from_raw_os_error(libc::ELOOP));
+                }
+                if trailing_dir && ftype != libc::S_IFDIR {
+                    return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+                }
+                check_rc(unsafe { libc::fchmodat(pfd.as_raw_fd(), leaf.as_ptr(), cm, 0) })
+            }
+            Err(e) => Err(e),
+        }
+    }
+    #[allow(unsafe_code)]
+    pub(super) fn mkdir_beneath(root: &Path, path: &Path, recursive: bool) -> io::Result<()> {
+        let segs = normal_segments(root, path)?;
+        if segs.is_empty() {
+            return match open_root(root) {
+                Ok(_) if recursive => Ok(()),
+                Ok(_) => Err(io::Error::from_raw_os_error(libc::EEXIST)),
+                Err(e) if e.raw_os_error() == Some(libc::ENOENT) => {
+                    let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+                    check_rc(unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf.as_ptr(), 0o777) })
+                }
+                Err(e) => Err(e),
+            };
+        }
+        if !recursive {
+            let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+            return check_rc(unsafe { libc::mkdirat(pfd.as_raw_fd(), leaf.as_ptr(), 0o777) });
+        }
+        let mut cur = open_root(root)?;
+        for seg in segs {
+            let cs = cstr(seg)?;
+            let rc = unsafe { libc::mkdirat(cur.as_raw_fd(), cs.as_ptr(), 0o777) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error() != Some(libc::EEXIST) {
+                    return Err(err);
+                }
+            }
+            cur = open_beneath_fd(&cur, Path::new(seg), libc::O_RDONLY | libc::O_DIRECTORY, 0)?;
+        }
+        Ok(())
+    }
+    #[allow(unsafe_code)]
+    fn read_dir_fd(dir_fd: &OwnedFd) -> io::Result<Vec<(CString, OsString, EntryType)>> {
+        let dup = dup_cloexec(dir_fd)?;
+        let guard = DirGuard::from_fd(dup)?;
+        let mut out = Vec::new();
+        loop {
+            clear_errno();
+            let ent = unsafe { libc::readdir(guard.0) };
+            if ent.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().is_some_and(|e| e != 0) {
+                    return Err(err);
+                }
+                break;
+            }
+            let cname = unsafe { CStr::from_ptr((*ent).d_name.as_ptr()) };
+            let bytes = cname.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            let et = match unsafe { (*ent).d_type } {
+                libc::DT_REG => EntryType::File,
+                libc::DT_DIR => EntryType::Directory,
+                libc::DT_LNK => EntryType::Symlink,
+                libc::DT_UNKNOWN => {
+                    let st = fstatat_nofollow(dir_fd.as_raw_fd(), cname)?;
+                    match st.st_mode & libc::S_IFMT {
+                        libc::S_IFREG => EntryType::File,
+                        libc::S_IFDIR => EntryType::Directory,
+                        libc::S_IFLNK => EntryType::Symlink,
+                        _ => EntryType::Other,
+                    }
+                }
+                _ => EntryType::Other,
+            };
+            out.push((
+                cname.to_owned(),
+                OsStr::from_bytes(bytes).to_os_string(),
+                et,
+            ));
+        }
+        Ok(out)
+    }
+    #[allow(unsafe_code)]
+    fn remove_dir_contents_fd(dir_fd: &OwnedFd) -> io::Result<()> {
+        let entries = read_dir_fd(dir_fd)?;
+        for (cname, os_name, et) in entries {
+            if et == EntryType::Directory {
+                let child = open_beneath_fd(
+                    dir_fd,
+                    Path::new(&os_name),
+                    libc::O_RDONLY | libc::O_DIRECTORY,
+                    0,
+                )?;
+                remove_dir_contents_fd(&child)?;
+                drop(child);
+                check_rc(unsafe {
+                    libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), libc::AT_REMOVEDIR)
+                })?;
+            } else {
+                check_rc(unsafe { libc::unlinkat(dir_fd.as_raw_fd(), cname.as_ptr(), 0) })?;
+            }
+        }
+        Ok(())
+    }
+    #[allow(unsafe_code)]
+    pub(super) fn remove_beneath(
+        root: &Path,
+        path: &Path,
+        recursive: bool,
+        trailing_dir: bool,
+    ) -> io::Result<()> {
+        let (pfd, leaf) = resolve_parent_and_leaf(root, path)?;
+        let st = fstatat_nofollow(pfd.as_raw_fd(), &leaf)?;
+        let ftype = st.st_mode & libc::S_IFMT;
+        if trailing_dir {
+            if ftype == libc::S_IFLNK {
+                return Err(io::Error::from_raw_os_error(libc::ELOOP));
+            }
+            if ftype != libc::S_IFDIR {
+                return Err(io::Error::from_raw_os_error(libc::ENOTDIR));
+            }
+        }
+        if ftype != libc::S_IFDIR {
+            return check_rc(unsafe { libc::unlinkat(pfd.as_raw_fd(), leaf.as_ptr(), 0) });
+        }
+        if recursive {
+            let leaf_os = OsStr::from_bytes(leaf.as_bytes());
+            let dir_fd = open_beneath_fd(
+                &pfd,
+                Path::new(leaf_os),
+                libc::O_RDONLY | libc::O_DIRECTORY,
+                0,
+            )?;
+            remove_dir_contents_fd(&dir_fd)?;
+        }
+        check_rc(unsafe { libc::unlinkat(pfd.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) })
+    }
+    #[allow(unsafe_code)]
+    pub(super) fn rename_beneath(
+        src_root: &Path,
+        src: &Path,
+        dst_root: &Path,
+        dst: &Path,
+        require_dir: bool,
+    ) -> Result<(), (io::Error, bool, bool)> {
+        let (spfd, sleaf) = resolve_parent_and_leaf(src_root, src).map_err(|e| (e, true, false))?;
+        let (dpfd, dleaf) = resolve_parent_and_leaf(dst_root, dst).map_err(|e| (e, true, true))?;
+        if require_dir {
+            let st = fstatat_nofollow(spfd.as_raw_fd(), &sleaf).map_err(|e| (e, true, false))?;
+            let ftype = st.st_mode & libc::S_IFMT;
+            if ftype == libc::S_IFLNK {
+                return Err((io::Error::from_raw_os_error(libc::ELOOP), true, false));
+            }
+            if ftype != libc::S_IFDIR {
+                return Err((io::Error::from_raw_os_error(libc::ENOTDIR), true, false));
+            }
+        }
+        check_rc(unsafe {
+            libc::renameat(
+                spfd.as_raw_fd(),
+                sleaf.as_ptr(),
+                dpfd.as_raw_fd(),
+                dleaf.as_ptr(),
+            )
+        })
+        .map_err(|e| (e, false, false))
+    }
+    pub(super) fn readdir_beneath(
+        root: &Path,
+        path: &Path,
+    ) -> io::Result<Vec<(OsString, EntryType)>> {
+        let segs = normal_segments(root, path)?;
+        let rfd = open_root(root)?;
+        let dir_fd = if segs.is_empty() {
+            rfd
+        } else {
+            let mut rel = PathBuf::new();
+            for s in segs {
+                rel.push(s);
+            }
+            open_beneath_fd(&rfd, &rel, libc::O_RDONLY | libc::O_DIRECTORY, 0)?
+        };
+        let entries = read_dir_fd(&dir_fd)?;
+        Ok(entries
+            .into_iter()
+            .map(|(_, name, et)| (name, et))
+            .collect())
+    }
     #[cfg(feature = "conformance")]
     pub fn open_beneath_via_openat_for_test(
         root: &Path,
@@ -944,7 +1491,7 @@ mod sys {
         flags: libc::c_int,
         mode: u32,
     ) -> io::Result<std::fs::File> {
-        open_beneath_via_openat(&open_root(root)?, rel, flags, mode)
+        open_beneath_via_openat_fd(&open_root(root)?, rel, flags, mode).map(std::fs::File::from)
     }
 }
 

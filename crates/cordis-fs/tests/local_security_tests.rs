@@ -666,3 +666,284 @@ fn open_beneath_via_openat_rejects_escape_symlinks_and_nul_bytes() {
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
+
+#[tokio::test]
+async fn local_policy_all_metadata_and_mutation_ops_reject_symlink_escapes() {
+    use cordis_fs::{MkdirOptions, RemoveOptions, StatOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = TempDir::new("all-ops-escape");
+    let inside = base.path().join("inside");
+    let outside = base.path().join("outside");
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let outside_file = outside.join("secret.txt");
+    std::fs::write(&outside_file, b"OUTSIDE_SECRET").unwrap();
+    std::fs::set_permissions(&outside_file, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let outside_sub = outside.join("keep_dir");
+    std::fs::create_dir_all(&outside_sub).unwrap();
+    std::fs::write(outside_sub.join("nested.txt"), b"KEEP_ME").unwrap();
+
+    // Intermediate directory symlink pointing outside the policy root.
+    let escape_dir = inside.join("escape_dir");
+    symlink(&outside, &escape_dir).unwrap();
+
+    // Leaf symlink pointing outside the policy root.
+    let escape_leaf = inside.join("escape_leaf.txt");
+    symlink(&outside_file, &escape_leaf).unwrap();
+
+    // Inside file for rename source/dest tests.
+    let inside_file = inside.join("inside.txt");
+    std::fs::write(&inside_file, b"INSIDE_DATA").unwrap();
+
+    let (fs, _guard) = make_confined_fs(&inside);
+
+    // 1. set_permissions through intermediate and leaf escape symlinks -> InterceptDenied.
+    for target in [escape_dir.join("secret.txt"), escape_leaf.clone()] {
+        let err = fs
+            .set_permissions(file_url(&target), 0o600)
+            .await
+            .expect_err("set_permissions through escape symlink must fail");
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    }
+    assert_eq!(
+        std::fs::metadata(&outside_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+
+    // 2. mkdir (non-recursive & recursive) through escape dir symlink -> InterceptDenied.
+    for recursive in [false, true] {
+        let err = fs
+            .mkdir(
+                file_url(&escape_dir.join("new_dir").join("deep")),
+                MkdirOptions { recursive },
+            )
+            .await
+            .expect_err("mkdir through escape symlink must fail");
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    }
+    assert!(!outside.join("new_dir").exists());
+
+    // 3. remove (non-recursive & recursive) through escape dir symlink -> InterceptDenied.
+    for recursive in [false, true] {
+        let err = fs
+            .remove(
+                file_url(&escape_dir.join("keep_dir")),
+                RemoveOptions {
+                    recursive,
+                    force: false,
+                },
+            )
+            .await
+            .expect_err("remove through escape symlink must fail");
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    }
+    assert!(outside_sub.join("nested.txt").exists());
+
+    // 4. rename with src or dest escaping via symlink -> InterceptDenied.
+    let err = fs
+        .rename(
+            file_url(&escape_dir.join("secret.txt")),
+            file_url(&inside.join("stolen.txt")),
+        )
+        .await
+        .expect_err("rename from escape symlink must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    let err = fs
+        .rename(
+            file_url(&inside_file),
+            file_url(&escape_dir.join("pwned.txt")),
+        )
+        .await
+        .expect_err("rename into escape symlink must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    assert!(outside_file.exists());
+    assert!(!outside.join("pwned.txt").exists());
+    assert!(inside_file.exists());
+
+    // 5. stat (follow=true & follow=false) through escape dir symlink -> InterceptDenied.
+    for follow in [false, true] {
+        let err = fs
+            .stat(
+                file_url(&escape_dir.join("secret.txt")),
+                StatOptions { follow },
+            )
+            .await
+            .expect_err("stat through escape dir symlink must fail");
+        assert_eq!(err.code, FsErrorCode::InterceptDenied);
+    }
+    // stat(follow=true) on leaf escape symlink -> InterceptDenied.
+    let err = fs
+        .stat(file_url(&escape_leaf), StatOptions { follow: true })
+        .await
+        .expect_err("stat(follow=true) on escape leaf symlink must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    // 6. readdir through escape dir symlink -> InterceptDenied.
+    let err = fs
+        .readdir(dir_url(&escape_dir))
+        .await
+        .expect_err("readdir on escape dir symlink must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    // 7. resolve_and_stat through escape symlinks -> InterceptDenied.
+    let err = fs
+        .resolve_and_stat(file_url(&escape_leaf), StatOptions { follow: true })
+        .await
+        .expect_err("resolve_and_stat on escape leaf symlink must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+    // 8. Recursive remove of an inside directory containing an escape symlink removes ONLY the
+    //    inside directory and symlink itself, leaving the outside directory untouched.
+    let trap_dir = inside.join("trap_dir");
+    std::fs::create_dir_all(&trap_dir).unwrap();
+    symlink(&outside_sub, trap_dir.join("link_to_outside")).unwrap();
+    std::fs::write(trap_dir.join("local.txt"), b"local").unwrap();
+
+    fs.remove(
+        dir_url(&trap_dir),
+        RemoveOptions {
+            recursive: true,
+            force: false,
+        },
+    )
+    .await
+    .expect("recursive remove of confined dir with escape symlink succeeds safely");
+    assert!(!trap_dir.exists());
+    assert_eq!(
+        std::fs::read(outside_sub.join("nested.txt")).unwrap(),
+        b"KEEP_ME"
+    );
+}
+
+#[tokio::test]
+async fn local_policy_symlink_swap_race_metadata_and_mutations_fail_closed() {
+    use cordis_fs::{MkdirOptions, RemoveOptions, StatOptions};
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = TempDir::new("swap-race-all-ops");
+    let inside = base.path().join("inside");
+    let outside = base.path().join("outside");
+    let real_sub = inside.join("real_sub");
+    std::fs::create_dir_all(&real_sub).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+
+    let outside_secret = outside.join("target.txt");
+    let secret_bytes = b"OUTSIDE_UNTOUCHED";
+    std::fs::write(&outside_secret, secret_bytes).unwrap();
+    std::fs::set_permissions(&outside_secret, std::fs::Permissions::from_mode(0o644)).unwrap();
+    std::fs::write(outside.join("outside_only_sentinel"), b"sentinel").unwrap();
+
+    std::fs::write(real_sub.join("target.txt"), b"inside").unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swapper = Arc::clone(&stop);
+    let inside_clone = inside.clone();
+    let outside_clone = outside.clone();
+    let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+
+    let swapper = std::thread::spawn(move || {
+        let mut ready_tx = Some(ready_tx);
+        let mut iter = 0u64;
+        while !stop_swapper.load(Ordering::Relaxed) {
+            let tmp_link = inside_clone.join("swap_tmp");
+            let _ = std::fs::remove_file(&tmp_link);
+            let target = if iter.is_multiple_of(2) {
+                inside_clone.join("real_sub")
+            } else {
+                outside_clone.clone()
+            };
+            if symlink(&target, &tmp_link).is_ok() {
+                let _ = std::fs::rename(&tmp_link, inside_clone.join("sub"));
+            }
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(());
+            }
+            iter = iter.wrapping_add(1);
+        }
+    });
+
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .expect("timed out waiting for swapper")
+        .expect("swapper channel closed");
+
+    let (fs, _guard) = make_confined_fs(&inside);
+    let swapped_sub = inside.join("sub");
+    let swapped_target = swapped_sub.join("target.txt");
+
+    for i in 0..60usize {
+        let _ = fs.set_permissions(file_url(&swapped_target), 0o600).await;
+        let _ = fs
+            .mkdir(
+                file_url(&swapped_sub.join(format!("d_{i}"))),
+                MkdirOptions { recursive: false },
+            )
+            .await;
+        let _ = fs
+            .remove(
+                file_url(&swapped_sub.join(format!("d_{i}"))),
+                RemoveOptions {
+                    recursive: true,
+                    force: true,
+                },
+            )
+            .await;
+        let _ = fs
+            .rename(
+                file_url(&swapped_target),
+                file_url(&swapped_sub.join("renamed.txt")),
+            )
+            .await;
+        let _ = fs
+            .stat(file_url(&swapped_target), StatOptions { follow: true })
+            .await;
+        if let Ok(entries) = fs.readdir(dir_url(&swapped_sub)).await {
+            // Readdir must never leak outside-only entries.
+            assert!(!entries.iter().any(|e| e.name() == "outside_only_sentinel"));
+        }
+    }
+
+    stop.store(true, Ordering::Relaxed);
+    swapper.join().expect("swapper panicked");
+
+    // Outside secret must be completely unmodified and still mode 0o644.
+    assert_eq!(std::fs::read(&outside_secret).unwrap(), secret_bytes);
+    assert_eq!(
+        std::fs::metadata(&outside_secret)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o644
+    );
+    assert!(!outside.join("renamed.txt").exists());
+}
+
+#[tokio::test]
+async fn local_fs_resolve_policy_url_runs_asynchronously_off_worker_thread() {
+    let base = TempDir::new("async-policy-resolve");
+    let root = std::fs::canonicalize(base.path()).unwrap();
+    let real_dir = root.join("real");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = root.join("link");
+    symlink(&real_dir, &link_dir).unwrap();
+
+    let local = LocalFs::new();
+    let missing_through_link = file_url(&link_dir.join("nonexistent").join("leaf.txt"));
+    let resolved = local
+        .resolve_policy_url(missing_through_link)
+        .await
+        .expect("LocalFs implements resolve_policy_url")
+        .expect("async policy resolution succeeds");
+    assert_eq!(
+        resolved,
+        file_url(&real_dir.join("nonexistent").join("leaf.txt"))
+    );
+}

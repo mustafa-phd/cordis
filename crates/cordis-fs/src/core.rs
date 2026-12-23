@@ -853,6 +853,10 @@ pub mod provider {
         fn resolve_watch_url(&self, _url: &Url) -> Option<FsResult<Url>> {
             None
         }
+        fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
+            let res = self.resolve_watch_url(&url);
+            Box::pin(async move { res })
+        }
     }
 }
 
@@ -1539,7 +1543,12 @@ pub(crate) fn unescape_glob(s: &str) -> String {
 }
 
 pub mod glob {
-    use std::{collections::HashSet, fmt};
+    use std::{
+        cell::RefCell,
+        cmp::Ordering,
+        collections::{HashMap, HashSet},
+        fmt,
+    };
     const MAX_BRACE_DEPTH: usize = 16;
     const MAX_EXPANDED: usize = 4096;
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1566,6 +1575,36 @@ pub mod glob {
     }
     impl std::error::Error for GlobError {}
     #[derive(Debug, Clone)]
+    struct BracketClass {
+        ascii: [u64; 2],
+        unicode: Box<[(char, char)]>,
+        negated: bool,
+    }
+    impl BracketClass {
+        fn matches(&self, ch: char) -> bool {
+            if ch == '/' {
+                return false;
+            }
+            let hit = if ch.is_ascii() {
+                let b = ch as usize;
+                (self.ascii[b >> 6] & (1u64 << (b & 63))) != 0
+            } else {
+                self.unicode
+                    .binary_search_by(|&(lo, hi)| {
+                        if ch < lo {
+                            Ordering::Greater
+                        } else if ch > hi {
+                            Ordering::Less
+                        } else {
+                            Ordering::Equal
+                        }
+                    })
+                    .is_ok()
+            };
+            hit != self.negated
+        }
+    }
+    #[derive(Debug, Clone)]
     enum Inst {
         Match,
         Fail,
@@ -1574,12 +1613,30 @@ pub mod glob {
         AnyNonSlash(usize),
         AnyChar(usize),
         Lit(char, usize),
-        Bracket(String, usize),
+        Bracket(BracketClass, usize),
     }
     #[derive(Debug, Clone)]
     struct Nfa {
         code: Vec<Inst>,
         start: usize,
+    }
+    struct NfaScratch {
+        cur: Vec<usize>,
+        nxt: Vec<usize>,
+        seen: Vec<u32>,
+        stack: Vec<usize>,
+        epoch: u32,
+    }
+    thread_local! {
+        static NFA_SCRATCH: RefCell<NfaScratch> = const {
+            RefCell::new(NfaScratch {
+                cur: Vec::new(),
+                nxt: Vec::new(),
+                seen: Vec::new(),
+                stack: Vec::new(),
+                epoch: 0,
+            })
+        };
     }
     #[derive(Debug, Clone)]
     enum PatRepr {
@@ -1608,6 +1665,8 @@ pub mod glob {
     pub struct GlobMatcher {
         literals: HashSet<String>,
         nfas: Vec<Nfa>,
+        prefix_buckets: HashMap<String, Vec<usize>>,
+        fallback: Vec<usize>,
         states: usize,
     }
     impl GlobMatcher {
@@ -1627,7 +1686,19 @@ pub mod glob {
         }
         pub fn is_match(&self, path: &str) -> bool {
             let n = path.trim_start_matches('/');
-            !n.is_empty() && (self.literals.contains(n) || self.nfas.iter().any(|p| p.is_match(n)))
+            if n.is_empty() {
+                return false;
+            }
+            if self.literals.contains(n) {
+                return true;
+            }
+            let first = n.split('/').next().unwrap_or(n);
+            if let Some(bucket) = self.prefix_buckets.get(first)
+                && bucket.iter().any(|&i| self.nfas[i].is_match(n))
+            {
+                return true;
+            }
+            self.fallback.iter().any(|&i| self.nfas[i].is_match(n))
         }
         fn push_raw(&mut self, raw: &str) -> Result<(), GlobError> {
             let t = raw.trim_start_matches('/');
@@ -1646,9 +1717,19 @@ pub mod glob {
                 });
             }
             self.states += nfa.code.len();
+            let idx = self.nfas.len();
             self.nfas.push(nfa);
+            if let Some(prefix) = static_first_segment(t) {
+                self.prefix_buckets.entry(prefix).or_default().push(idx);
+            } else {
+                self.fallback.push(idx);
+            }
             Ok(())
         }
+    }
+    fn static_first_segment(t: &str) -> Option<String> {
+        let (first, _) = t.split_once('/')?;
+        as_literal(first, true)
     }
     fn as_literal(s: &str, braces: bool) -> Option<String> {
         let mut cs = s.chars();
@@ -1661,16 +1742,50 @@ pub mod glob {
         }
         Some(super::unescape_glob(s))
     }
-    fn parse_bracket(s: &str, ch: char) -> Option<(bool, usize)> {
+    fn compile_bracket(s: &str) -> Option<(BracketClass, usize)> {
         let mut it = s[1..].char_indices().peekable();
-        let neg = it.peek().is_some_and(|&(_, c)| c == '!' || c == '^');
-        if neg {
+        let negated = it.peek().is_some_and(|&(_, c)| c == '!' || c == '^');
+        if negated {
             it.next();
         }
-        let (mut ok, mut first) = (false, true);
+        let (mut ascii, mut unicode, mut first) = ([0u64; 2], Vec::<(char, char)>::new(), true);
+        let mut add_range = |a: char, b: char| {
+            let (lo, hi) = (a.min(b), a.max(b));
+            let (lo_u, hi_u) = (lo as u32, hi as u32);
+            if lo_u < 128 {
+                let end = hi_u.min(127) as usize;
+                for c in (lo_u as usize)..=end {
+                    ascii[c >> 6] |= 1u64 << (c & 63);
+                }
+            }
+            if hi_u >= 128 {
+                let start = char::from_u32(lo_u.max(128)).unwrap();
+                unicode.push((start, hi));
+            }
+        };
         while let Some((idx, c)) = it.next() {
             if c == ']' && !first {
-                return Some((ch != '/' && (ok != neg), 2 + idx));
+                unicode.sort_unstable_by_key(|&(lo, _)| lo);
+                let mut merged: Vec<(char, char)> = Vec::with_capacity(unicode.len());
+                for (lo, hi) in unicode {
+                    if let Some(last) = merged.last_mut()
+                        && (lo as u32) <= (last.1 as u32).saturating_add(1)
+                    {
+                        if hi > last.1 {
+                            last.1 = hi;
+                        }
+                        continue;
+                    }
+                    merged.push((lo, hi));
+                }
+                return Some((
+                    BracketClass {
+                        ascii,
+                        unicode: merged.into_boxed_slice(),
+                        negated,
+                    },
+                    2 + idx,
+                ));
             }
             first = false;
             let a = if c == '\\' { it.next()?.1 } else { c };
@@ -1682,12 +1797,43 @@ pub mod glob {
                 {
                     it.next();
                     let b = if ec == '\\' { it.next()?.1 } else { ec };
-                    ok |= ch >= a.min(b) && ch <= a.max(b);
+                    add_range(a, b);
                     continue;
                 }
                 it = saved;
             }
-            ok |= ch == a;
+            add_range(a, a);
+        }
+        None
+    }
+    fn bracket_len(s: &str) -> Option<usize> {
+        let mut it = s[1..].char_indices().peekable();
+        if it.peek().is_some_and(|&(_, c)| c == '!' || c == '^') {
+            it.next();
+        }
+        let mut first = true;
+        while let Some((idx, c)) = it.next() {
+            if c == ']' && !first {
+                return Some(2 + idx);
+            }
+            first = false;
+            if c == '\\' {
+                it.next()?;
+            }
+            if it.peek().is_some_and(|&(_, n)| n == '-') {
+                let saved = it.clone();
+                it.next();
+                if let Some(&(_, ec)) = it.peek()
+                    && ec != ']'
+                {
+                    it.next();
+                    if ec == '\\' {
+                        it.next()?;
+                    }
+                    continue;
+                }
+                it = saved;
+            }
         }
         None
     }
@@ -1708,47 +1854,75 @@ pub mod glob {
             })
         }
         fn is_match(&self, text: &str) -> bool {
-            let (mut cur, mut nxt, mut seen, mut epoch) =
-                (Vec::new(), Vec::new(), vec![0u32; self.code.len()], 1u32);
-            let add = |st: usize, list: &mut Vec<usize>, seen: &mut [u32], g: u32| {
-                let mut stack = vec![st];
-                while let Some(s) = stack.pop() {
-                    if seen[s] == g {
-                        continue;
+            NFA_SCRATCH.with(|cell| {
+                let mut sc = cell.borrow_mut();
+                let sc = &mut *sc;
+                if sc.seen.len() < self.code.len() {
+                    sc.seen.resize(self.code.len(), 0);
+                }
+                sc.cur.clear();
+                sc.nxt.clear();
+                sc.stack.clear();
+                let next_epoch = |seen: &mut [u32], epoch: &mut u32| -> u32 {
+                    *epoch = epoch.wrapping_add(1);
+                    if *epoch == 0 {
+                        seen.fill(0);
+                        *epoch = 1;
                     }
-                    seen[s] = g;
-                    match self.code[s] {
-                        Inst::Jump(a) => stack.push(a),
-                        Inst::Split(a, b) => {
-                            stack.push(b);
-                            stack.push(a);
+                    *epoch
+                };
+                let add = |st: usize,
+                           list: &mut Vec<usize>,
+                           seen: &mut [u32],
+                           stack: &mut Vec<usize>,
+                           g: u32| {
+                    stack.clear();
+                    stack.push(st);
+                    while let Some(s) = stack.pop() {
+                        if seen[s] == g {
+                            continue;
                         }
-                        Inst::Fail => {}
-                        _ => list.push(s),
-                    }
-                }
-            };
-            add(self.start, &mut cur, &mut seen, epoch);
-            for ch in text.chars() {
-                epoch += 1;
-                nxt.clear();
-                for &s in &cur {
-                    match &self.code[s] {
-                        Inst::AnyNonSlash(t) if ch != '/' => add(*t, &mut nxt, &mut seen, epoch),
-                        Inst::AnyChar(t) => add(*t, &mut nxt, &mut seen, epoch),
-                        Inst::Lit(c, t) if *c == ch => add(*t, &mut nxt, &mut seen, epoch),
-                        Inst::Bracket(b, t) if parse_bracket(b, ch).is_some_and(|(ok, _)| ok) => {
-                            add(*t, &mut nxt, &mut seen, epoch)
+                        seen[s] = g;
+                        match self.code[s] {
+                            Inst::Jump(a) => stack.push(a),
+                            Inst::Split(a, b) => {
+                                stack.push(b);
+                                stack.push(a);
+                            }
+                            Inst::Fail => {}
+                            _ => list.push(s),
                         }
-                        _ => {}
+                    }
+                };
+                let mut g = next_epoch(&mut sc.seen, &mut sc.epoch);
+                add(self.start, &mut sc.cur, &mut sc.seen, &mut sc.stack, g);
+                for ch in text.chars() {
+                    g = next_epoch(&mut sc.seen, &mut sc.epoch);
+                    sc.nxt.clear();
+                    for &s in &sc.cur {
+                        match &self.code[s] {
+                            Inst::AnyNonSlash(t) if ch != '/' => {
+                                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
+                            }
+                            Inst::AnyChar(t) => {
+                                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
+                            }
+                            Inst::Lit(c, t) if *c == ch => {
+                                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
+                            }
+                            Inst::Bracket(b, t) if b.matches(ch) => {
+                                add(*t, &mut sc.nxt, &mut sc.seen, &mut sc.stack, g);
+                            }
+                            _ => {}
+                        }
+                    }
+                    std::mem::swap(&mut sc.cur, &mut sc.nxt);
+                    if sc.cur.is_empty() {
+                        return false;
                     }
                 }
-                std::mem::swap(&mut cur, &mut nxt);
-                if cur.is_empty() {
-                    return false;
-                }
-            }
-            cur.iter().any(|&s| matches!(self.code[s], Inst::Match))
+                sc.cur.iter().any(|&s| matches!(self.code[s], Inst::Match))
+            })
         }
     }
     struct Compiler<'a> {
@@ -1797,7 +1971,7 @@ pub mod glob {
             while i < b.len() {
                 match b[i] {
                     b'\\' => i = (i + 2).min(b.len()),
-                    b'[' => i += parse_bracket(&s[i..], 'a').map_or(1, |(_, l)| l),
+                    b'[' => i += bracket_len(&s[i..]).unwrap_or(1),
                     b'{' => {
                         nest += 1;
                         i += 1;
@@ -1902,8 +2076,7 @@ pub mod glob {
                         self.one(Inst::AnyNonSlash(0))?
                     }
                     b'[' => {
-                        if let Some((_, len)) = parse_bracket(&s[i..], 'a') {
-                            let br = s[i..i + len].to_owned();
+                        if let Some((br, len)) = compile_bracket(&s[i..]) {
                             i += len;
                             self.one(Inst::Bracket(br, 0))?
                         } else {
