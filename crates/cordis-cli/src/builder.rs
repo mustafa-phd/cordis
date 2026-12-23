@@ -166,6 +166,8 @@ pub(crate) mod hmr {
       WasmSig(PathBuf),
       WasmManifest(PathBuf),
       Css(PathBuf, String),
+      #[cfg(feature = "template")]
+      Template(PathBuf),
     }
 
     type Binding = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
@@ -309,6 +311,21 @@ pub(crate) mod hmr {
         Ok(self.publish_event(ReloadEvent::Custom { event, payload }))
       }
 
+      fn ensure_debounce_sender(&self) -> (mpsc::Sender<Change>, Arc<AtomicBool>) {
+        let mut slot = lock(&self.inner.debounce);
+        match slot.as_ref() {
+          Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => (tx.clone(), Arc::clone(ov)),
+          _ => {
+            let cap = self.inner.config.channel_capacity.max(1);
+            let (tx, rx) = mpsc::channel(cap);
+            let ov = Arc::new(AtomicBool::new(false));
+            let t = tokio::spawn(debounce_loop(Arc::downgrade(&self.inner), rx, Arc::clone(&ov), self.inner.config.clone()));
+            *slot = Some((tx.clone(), Arc::clone(&ov), t));
+            (tx, ov)
+          }
+        }
+      }
+
       pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
         let input = dir.into();
         let root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| canon(&p));
@@ -333,22 +350,11 @@ pub(crate) mod hmr {
             || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
             || t.rsplit('/').next().and_then(sidecar_manifest_wasm_name).is_some()
         }));
-        let opts = WatchOptions { filter: Some(filter), ..Default::default() };
+        let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
+        let fs_debounce_ms = (debounce_ms / 4).clamp(10, 40).min(debounce_ms.max(1));
+        let opts = WatchOptions { filter: Some(filter), debounce_ms: Some(fs_debounce_ms) };
         let watcher = fs.watch(input, opts).map_err(HmrError::Fs)?;
-        let (tx, overflow) = {
-          let mut slot = lock(&self.inner.debounce);
-          match slot.as_ref() {
-            Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => (tx.clone(), Arc::clone(ov)),
-            _ => {
-              let cap = self.inner.config.channel_capacity.max(1);
-              let (tx, rx) = mpsc::channel(cap);
-              let ov = Arc::new(AtomicBool::new(false));
-              let t = tokio::spawn(debounce_loop(Arc::downgrade(&self.inner), rx, Arc::clone(&ov), self.inner.config.clone()));
-              *slot = Some((tx.clone(), Arc::clone(&ov), t));
-              (tx, ov)
-            }
-          }
-        };
+        let (tx, overflow) = self.ensure_debounce_sender();
         let weak = Arc::downgrade(&self.inner);
         let unsub = watcher.on_change(move |url| {
           let Some(inner) = weak.upgrade() else { return };
@@ -398,7 +404,7 @@ pub(crate) mod hmr {
 
       #[cfg(feature = "template")]
       fn template_invalidation_listener(&self) -> cordis_template::InvalidationListener {
-        let weak_tpl = Arc::downgrade(&self.inner);
+        let (tx, overflow) = self.ensure_debounce_sender();
         Arc::new(move |inv| {
           if inv.path.components().any(|c| c.as_os_str().to_str().is_some_and(|s| crate::config::DEFAULT_IGNORED_WATCH_DIRS.contains(&s))) {
             return;
@@ -406,8 +412,9 @@ pub(crate) mod hmr {
           if inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path) {
             return;
           }
-          let Some(inner) = weak_tpl.upgrade() else { return };
-          WasmHmr { inner }.publish_event(ReloadEvent::FullReload { reason: format!("template invalidated: {}", inv.path.display()) });
+          if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(Change::Template(inv.path)) {
+            overflow.store(true, Ordering::Release);
+          }
         })
       }
 
@@ -415,6 +422,26 @@ pub(crate) mod hmr {
       pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
         let tw = cordis_template::TemplateWatcher::attach(watcher, cache, Some(self.template_invalidation_listener()));
         lock(&self.inner.template_watchers).push(tw);
+      }
+
+      #[cfg(feature = "template")]
+      pub fn attach_child_template_watchers<I>(&self, watcher: &Arc<Watcher>, children: I) -> usize
+      where
+        I: IntoIterator<Item = cordis_core::Fiber>,
+      {
+        let root_cache = self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| svc.cache());
+        let mut caches: Vec<Arc<std::sync::RwLock<cordis_template::TemplateCache>>> = Vec::new();
+        for fiber in children {
+          if let Some(svc) = fiber.ctx().get_service::<cordis_template::TemplateService>() {
+            let cache = svc.cache();
+            if root_cache.as_ref().is_some_and(|rc| Arc::ptr_eq(rc, &cache)) || caches.iter().any(|c| Arc::ptr_eq(c, &cache)) {
+              continue;
+            }
+            self.attach_template_watcher(Arc::clone(watcher), Arc::clone(&cache));
+            caches.push(cache);
+          }
+        }
+        caches.len()
       }
 
       pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
@@ -551,12 +578,29 @@ pub(crate) mod hmr {
               h.publish_event(ev);
             }
           } else {
+            #[cfg(feature = "template")]
+            let mut template_paths: Vec<PathBuf> = Vec::new();
             for ch in batch.items {
-              let ev = match ch {
-                Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => h.reload_one(&p, true).await,
-                Change::Css(p, href) => ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_ms() },
+              match ch {
+                Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => {
+                  let ev = h.reload_one(&p, true).await;
+                  h.publish_event(ev);
+                }
+                Change::Css(p, href) => {
+                  h.publish_event(ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_ms() });
+                }
+                #[cfg(feature = "template")]
+                Change::Template(p) => template_paths.push(p),
+              }
+            }
+            #[cfg(feature = "template")]
+            if !template_paths.is_empty() {
+              let reason = if template_paths.len() == 1 {
+                format!("template invalidated: {}", template_paths[0].display())
+              } else {
+                format!("{} templates invalidated (including {})", template_paths.len(), template_paths[0].display())
               };
-              h.publish_event(ev);
+              h.publish_event(ReloadEvent::FullReload { reason });
             }
           }
           true
@@ -1800,12 +1844,6 @@ mod build_impl {
         }
       }
       watch_candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
-      #[cfg(feature = "template")]
-      let child_template_svc = if rt.ctx().get_service::<cordis_template::TemplateService>().is_none() {
-        rt.include().children().into_iter().find_map(|(_, f)| f.ctx().get_service::<cordis_template::TemplateService>())
-      } else {
-        None
-      };
       let mut watched_dirs: HashSet<PathBuf> = HashSet::with_capacity(watch_candidates.len());
       for dir in watch_candidates {
         if dir.ancestors().any(|anc| watched_dirs.contains(anc)) {
@@ -1815,9 +1853,7 @@ mod build_impl {
           && let Ok(watcher) = hmr.watch_dir(&fs, url)
         {
           #[cfg(feature = "template")]
-          if let Some(ref tpl_svc) = child_template_svc {
-            hmr.attach_template_watcher(watcher, tpl_svc.cache());
-          }
+          let _ = hmr.attach_child_template_watchers(&watcher, rt.include().children().into_iter().map(|(_, f)| f));
           #[cfg(not(feature = "template"))]
           let _ = watcher;
           watched_dirs.insert(dir);
