@@ -964,15 +964,18 @@ async fn static_files_precompressed_respects_q_values_and_q_zero() {
 }
 
 #[tokio::test]
-async fn static_files_spa_fallback_directory_without_trailing_slash_probes_index() {
+async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_slash() {
   let tmp = TempDirGuard::new("cordis-static-spa-dir");
-  let root = tmp.path().join("root");
-  let app_dir = root.join("app");
+  let base = tmp.path();
+  let app_dir = base.join("app");
+  let empty_dir = base.join("empty");
   std::fs::create_dir_all(&app_dir).unwrap();
-  std::fs::write(root.join("index.html"), b"<h1>root-spa-index</h1>").unwrap();
-  std::fs::write(app_dir.join("index.html"), b"<h1>app-spa-index</h1>").unwrap();
+  std::fs::create_dir_all(&empty_dir).unwrap();
+  std::fs::write(base.join("index.html"), b"<h1>root-spa</h1>").unwrap();
+  std::fs::write(app_dir.join("index.html"), b"<h1>app-spa</h1>").unwrap();
 
-  for (fallback, req_path, expected_body) in [("/app", "/app/missing/route", b"<h1>app-spa-index</h1>".as_slice()), ("", "/missing/route", b"<h1>root-spa-index</h1>".as_slice())] {
+  // Case 1: spa_fallback = Some("/app") without trailing slash probes /app/index.html
+  {
     let ctx = Context::new();
     let fs = Fs::new();
     let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
@@ -980,13 +983,56 @@ async fn static_files_spa_fallback_directory_without_trailing_slash_probes_index
     let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
     static_files::register(
       &ctx,
-      StaticConfig { root: root.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some(fallback.into()), fallthrough: false, ..StaticConfig::default() },
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("/app".into()), fallthrough: false, ..StaticConfig::default() },
     )
     .unwrap();
 
-    let resp = send(&server, TestRequest::get(req_path)).await;
-    assert_eq!(resp.status, 200, "spa_fallback={fallback:?} for {req_path} must serve directory index");
-    assert_eq!(resp.body(), expected_body);
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body(), b"<h1>app-spa</h1>");
+
+    let other = send(&server, TestRequest::get("/other/missing")).await;
+    assert_eq!(other.status, 200);
+    assert_eq!(other.body(), b"<h1>app-spa</h1>");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Case 2: spa_fallback = Some("") without trailing slash probes root index.html
+  {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(
+      &ctx,
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("".into()), fallthrough: false, ..StaticConfig::default() },
+    )
+    .unwrap();
+
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.body(), b"<h1>root-spa</h1>");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // Case 3: directory spa_fallback with no matching index file still returns 404
+  {
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    static_files::register(
+      &ctx,
+      StaticConfig { root: base.to_string_lossy().into_owned(), index: vec!["index.html".into()], spa_fallback: Some("/empty".into()), fallthrough: false, ..StaticConfig::default() },
+    )
+    .unwrap();
+
+    let resp = send(&server, TestRequest::get("/app/missing")).await;
+    assert_eq!(resp.status, 404);
 
     ctx.fiber().dispose().await.unwrap();
   }

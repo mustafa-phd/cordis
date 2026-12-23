@@ -381,6 +381,10 @@ impl MemoryFs {
     self.quotas.max_file = n;
     self
   }
+  pub fn with_max_total_bytes(mut self, n: usize) -> Self {
+    self.quotas.max_total = n;
+    self
+  }
   pub fn with_max_entries(mut self, n: usize) -> Self {
     self.quotas.max_entries = n;
     self

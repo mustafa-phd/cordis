@@ -4,9 +4,11 @@ use crate::host::{CapabilitySource, PluginResourceRegistry, SharedWasmEvent, Was
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{
   WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, open_or_create_dir_nofollow, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
+  read_regular_file_relative_bounded_io,
 };
 use crate::signature::{VerifiedWasmArtifact, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, manifest_signing_payload, verify_manifest_ml_dsa_65_signature_with_digest};
 pub use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSION_STEMS as FORBIDDEN_NATIVE_EXTENSIONS;
+use cap_std::{ambient_authority, fs::Dir as CapDir};
 use cordis_core::lock::{lock, read, write};
 use cordis_core::{Component, Context, CoreError, EffectOutput, ErrorEvent, EventKey, FiberErrorReport, Inject, LruCache};
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65PublicKey, blake3_hash, constant_time_eq_32};
@@ -608,19 +610,35 @@ fn has_wasm_sig_suffix(path: &Path) -> bool {
   path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".wasm.sig"))
 }
 
-fn check_confined_target(path: &Path, root: &Path, target: &Path, is_sig: bool) -> Result<(), WasmHostError> {
+fn is_symlink_io_error(err: &std::io::Error) -> bool {
+  #[cfg(unix)]
+  if err.raw_os_error() == Some(libc::ELOOP) {
+    return true;
+  }
+  #[cfg(windows)]
+  if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
+    return true;
+  }
+  let _ = err;
+  false
+}
+
+fn normalize_confined_rel(rel: &Path, path: &Path, root: &Path, is_sig: bool) -> Result<PathBuf, WasmHostError> {
   let kind = if is_sig { "signature" } else { "module" };
-  if !target.starts_with(root) || target == root {
-    return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} resolves to {} which escapes configured module root {}", path.display(), target.display(), root.display())));
-  }
-  if is_sig {
-    if !has_wasm_sig_suffix(target) {
-      return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} resolves to {} which lacks required .wasm.sig suffix", path.display(), target.display())));
+  let mut out = PathBuf::new();
+  for comp in rel.components() {
+    match comp {
+      std::path::Component::CurDir => {}
+      std::path::Component::Normal(s) => out.push(s),
+      std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
+        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes configured module root {}", path.display(), root.display())));
+      }
     }
-  } else {
-    validate_wasm_file_path(target)?;
   }
-  Ok(())
+  if out.as_os_str().is_empty() {
+    return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} resolves to configured module root {}", path.display(), root.display())));
+  }
+  Ok(out)
 }
 
 fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
@@ -1200,6 +1218,25 @@ fn clamp_wasi_with_limits(policy: &WasmWasiPolicy, ceiling: &WasmWasiPolicy, l: 
   )
 }
 
+struct ModuleRootAnchor {
+  canonical_root: PathBuf,
+  dir: CapDir,
+}
+
+enum ResolvedModuleTarget<'a> {
+  Confined { anchor: &'a ModuleRootAnchor, rel: PathBuf, display: PathBuf },
+  Unconfined(PathBuf),
+}
+
+impl ResolvedModuleTarget<'_> {
+  fn display_path(&self) -> &Path {
+    match self {
+      Self::Confined { display, .. } => display,
+      Self::Unconfined(p) => p,
+    }
+  }
+}
+
 #[derive(Clone)]
 pub struct WasmPluginLoader {
   engine: Engine,
@@ -1209,7 +1246,7 @@ pub struct WasmPluginLoader {
   fs_root: Option<String>,
   log_sink: Option<WasmLogSink>,
   module_root: Option<PathBuf>,
-  canonical_module_root: Arc<OnceLock<PathBuf>>,
+  module_root_anchor: Arc<OnceLock<ModuleRootAnchor>>,
   capabilities: WasmCapabilitySet,
   signature_verifier: Option<WasmSignatureVerifier>,
   trust_policy: WasmTrustPolicy,
@@ -1247,7 +1284,7 @@ impl WasmPluginLoader {
       fs_root: None,
       log_sink,
       module_root: None,
-      canonical_module_root: Arc::new(OnceLock::new()),
+      module_root_anchor: Arc::new(OnceLock::new()),
       capabilities: WasmCapabilitySet::deny_all(),
       signature_verifier: None,
       trust_policy: WasmTrustPolicy::Strict,
@@ -1386,7 +1423,7 @@ impl WasmPluginLoader {
 
   pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
     self.module_root = Some(root.into());
-    self.canonical_module_root = Arc::new(OnceLock::new());
+    self.module_root_anchor = Arc::new(OnceLock::new());
     self
   }
   pub fn module_root(&self) -> Option<&Path> {
@@ -1533,7 +1570,19 @@ impl WasmPluginLoader {
     Ok((VerifiedWasmArtifact { digest, signer_key_id }, verified_sha256))
   }
 
-  fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<PathBuf, WasmHostError> {
+  fn module_root_anchor_sync(&self) -> Result<Option<&ModuleRootAnchor>, WasmHostError> {
+    let Some(ref root) = self.module_root else {
+      return Ok(None);
+    };
+    if let Some(anchor) = self.module_root_anchor.get() {
+      return Ok(Some(anchor));
+    }
+    let canonical_root = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
+    let dir = CapDir::open_ambient_dir(&canonical_root, ambient_authority()).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm module root {}: {e}", root.display())))?;
+    Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
+  }
+
+  fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
     if is_sig {
       if !has_wasm_sig_suffix(path) {
         return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} lacks required .wasm.sig suffix", path.display())));
@@ -1541,32 +1590,57 @@ impl WasmPluginLoader {
     } else {
       validate_wasm_file_path(path)?;
     }
-    let Some(ref root) = self.module_root else {
-      return Ok(path.to_path_buf());
+    let Some(anchor) = self.module_root_anchor_sync()? else {
+      return Ok(ResolvedModuleTarget::Unconfined(path.to_path_buf()));
     };
-    let canon_root = match self.canonical_module_root.get() {
-      Some(c) => c.clone(),
-      None => {
-        let c = std::fs::canonicalize(root).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm module root {}: {e}", root.display())))?;
-        self.canonical_module_root.get_or_init(|| c).clone()
-      }
-    };
-    let cand = if path.is_absolute() { path.to_path_buf() } else { canon_root.join(path) };
-    let target = match std::fs::canonicalize(&cand) {
-      Ok(t) => t,
-      Err(e) if is_sig && e.kind() == std::io::ErrorKind::NotFound => {
-        if std::fs::symlink_metadata(&cand).is_ok_and(|m| m.file_type().is_symlink()) {
-          return Err(WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm signature path {} within module root {}: {e}", path.display(), canon_root.display())));
-        }
-        return Err(WasmHostError::MissingSignature { path: path.to_path_buf() });
-      }
-      Err(e) => {
+    let raw_rel = if !path.is_absolute() {
+      path
+    } else if let Ok(r) = path.strip_prefix(&anchor.canonical_root) {
+      r
+    } else if let Some(raw_root) = self.module_root.as_deref()
+      && let Ok(r) = path.strip_prefix(raw_root)
+    {
+      r
+    } else {
+      let matched = path.ancestors().skip(1).find_map(|anc| if std::fs::canonicalize(anc).ok().as_deref() == Some(anchor.canonical_root.as_path()) { path.strip_prefix(anc).ok() } else { None });
+      let Some(r) = matched else {
         let kind = if is_sig { "signature" } else { "module" };
-        return Err(WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm {kind} path {} within module root {}: {e}", path.display(), canon_root.display())));
-      }
+        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes configured module root {}", path.display(), anchor.canonical_root.display())));
+      };
+      r
     };
-    check_confined_target(path, &canon_root, &target, is_sig)?;
-    Ok(if is_sig { target } else { cand })
+    let rel = normalize_confined_rel(raw_rel, path, &anchor.canonical_root, is_sig)?;
+    let display = anchor.canonical_root.join(&rel);
+    Ok(ResolvedModuleTarget::Confined { anchor, rel, display })
+  }
+
+  fn read_resolved_file_bounded(&self, target: &ResolvedModuleTarget<'_>, max_bytes: usize, is_sig: bool) -> Result<Vec<u8>, WasmHostError> {
+    match target {
+      ResolvedModuleTarget::Unconfined(path) => read_regular_file_bounded_io(path, max_bytes).map_err(|err| match err {
+        WasmHostError::Io { path, source } if is_sig && source.kind() == std::io::ErrorKind::NotFound => WasmHostError::MissingSignature { path },
+        other => other,
+      }),
+      ResolvedModuleTarget::Confined { anchor, rel, display } => read_regular_file_relative_bounded_io(&anchor.dir, rel, display, max_bytes).map_err(|err| match err {
+        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => {
+          if is_sig {
+            WasmHostError::MissingSignature { path }
+          } else {
+            WasmHostError::CapabilityDenied(format!("failed to open wasm module path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
+          }
+        }
+        WasmHostError::Io { path, source } if is_symlink_io_error(&source) => {
+          if !is_sig
+            && let Ok(link_target) = anchor.dir.read_link_contents(rel)
+            && let Err(e @ WasmHostError::NativeAddonForbidden { .. }) = validate_wasm_file_path(&link_target)
+          {
+            return e;
+          }
+          let kind = if is_sig { "signature" } else { "module" };
+          WasmHostError::CapabilityDenied(format!("symlink rejected for wasm {kind} path {} within module root {}: {source}", path.display(), anchor.canonical_root.display()))
+        }
+        other => other,
+      }),
+    }
   }
 
   fn check_wasm_bytes_len(&self, name: &str, bytes: &[u8]) -> Result<(), WasmHostError> {
@@ -1584,13 +1658,7 @@ impl WasmPluginLoader {
     let sig_path = WasmSignatureEnvelope::sidecar_path_for(path);
     let reject = || self.record_ledger_event("wasm.rejected", name, digest.unwrap_or_else(|| blake3_hash(bytes)), None);
     let confined = self.resolve_confined_path_sync(&sig_path, true).inspect_err(|_| reject())?;
-    let sig_bytes = read_regular_file_bounded_io(&confined, self.limits.max_signature_bytes).map_err(|err| {
-      reject();
-      match err {
-        WasmHostError::Io { path, source } if source.kind() == std::io::ErrorKind::NotFound => WasmHostError::MissingSignature { path },
-        other => other,
-      }
-    })?;
+    let sig_bytes = self.read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, true).inspect_err(|_| reject())?;
     WasmSignatureEnvelope::from_postcard(&sig_bytes).inspect_err(|_| reject())
   }
 
@@ -1624,11 +1692,12 @@ impl WasmPluginLoader {
   }
 
   fn read_verified_wasm_file(&self, path: &Path) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> {
-    let path = self.resolve_confined_path_sync(path, false)?;
-    let bytes = read_regular_file_bounded_io(&path, self.limits.max_wasm_module_bytes)?;
-    validate_wasm_component_header(Some(&path), &bytes)?;
+    let resolved = self.resolve_confined_path_sync(path, false)?;
+    let bytes = self.read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?;
+    let display = resolved.display_path().to_path_buf();
+    validate_wasm_component_header(Some(&display), &bytes)?;
     let digest = blake3_hash(&bytes);
-    Ok((path, bytes, digest))
+    Ok((display, bytes, digest))
   }
 
   fn prepare_file(&self, path: &Path) -> Result<PreparedWasmModule, WasmHostError> {

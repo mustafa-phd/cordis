@@ -1200,3 +1200,76 @@ async fn memory_mkdir_resolves_symlinks_with_local_parity() {
     assert_eq!(local_fs.mkdir(tmp.url("loop_a"), MkdirOptions { recursive: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   }
 }
+
+#[tokio::test]
+async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
+  use cordis_fs::{ByteStream, FsError};
+  use futures_util::stream;
+
+  let mem = MemoryFs::new().with_max_total_bytes(64);
+
+  // 1. Direct write exceeding max_total_bytes fails without persisting.
+  let err = mem.write(mem_url("/too_big.bin"), bytes_stream(vec![1u8; 65]), TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert_eq!(mem.stat(mem_url("/too_big.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // 2. Cumulative writes up to max_total_bytes succeed; exceeding fails.
+  mem.write(mem_url("/a.bin"), bytes_stream(vec![0xAA; 40]), TransferOptions::default()).await.unwrap();
+  let err = mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 25]), TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 24]), TransferOptions::default()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/b.bin"), false).await.unwrap().size, 24);
+
+  // Clean up so full 64-byte budget is available for BudgetGuard rollback tests.
+  mem.remove(mem_url("/a.bin"), false).await.unwrap();
+  mem.remove(mem_url("/b.bin"), false).await.unwrap();
+
+  // 3. BudgetGuard rollback on stream error after reserving 48 bytes.
+  let failing_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x11; 48]), Err(FsError::new(FsErrorCode::Unknown, None, "injected stream failure"))]));
+  let err = mem.write(mem_url("/err.bin"), failing_stream, TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  assert_eq!(mem.stat(mem_url("/err.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // Full 64 bytes must be available again after rollback.
+  mem.write(mem_url("/full1.bin"), bytes_stream(vec![0x22; 64]), TransferOptions::default()).await.unwrap();
+  mem.remove(mem_url("/full1.bin"), false).await.unwrap();
+
+  // 4. BudgetGuard rollback on multi-chunk write exceeding max_total on second chunk (40 + 30 > 64).
+  let over_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x33; 40]), Ok(vec![0x44; 30])]));
+  let err = mem.write(mem_url("/over.bin"), over_stream, TransferOptions::default()).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::Unknown);
+  mem.write(mem_url("/full2.bin"), bytes_stream(vec![0x55; 64]), TransferOptions::default()).await.unwrap();
+  mem.remove(mem_url("/full2.bin"), false).await.unwrap();
+
+  // 5. BudgetGuard rollback when an in-flight write future is dropped mid-stream after reserving 48 bytes.
+  let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel::<()>();
+  let (_hold_tx, hold_rx) = tokio::sync::oneshot::channel::<()>();
+  let pending_stream: ByteStream = Box::pin(stream::unfold((0u8, Some(reserved_tx), Some(hold_rx)), |(step, mut rtx, mut hrx)| async move {
+    match step {
+      0 => Some((Ok(vec![0x66; 48]), (1, rtx, hrx))),
+      1 => {
+        if let Some(tx) = rtx.take() {
+          let _ = tx.send(());
+        }
+        if let Some(rx) = hrx.take() {
+          let _ = rx.await;
+        }
+        None
+      }
+      _ => None,
+    }
+  }));
+
+  let write_fut = mem.write(mem_url("/dropped.bin"), pending_stream, TransferOptions::default());
+  let mut pinned = Box::pin(write_fut);
+  tokio::select! {
+    _ = &mut pinned => panic!("pending write should not finish before hold_rx"),
+    res = reserved_rx => res.expect("first chunk must be reserved before dropping future"),
+  }
+  // Drop the in-flight write future; BudgetGuard::drop must release the 48 reserved bytes.
+  drop(pinned);
+
+  // Full 64-byte write must succeed now that reserved capacity was released.
+  mem.write(mem_url("/full3.bin"), bytes_stream(vec![0x77; 64]), TransferOptions::default()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/full3.bin"), false).await.unwrap().size, 64);
+}

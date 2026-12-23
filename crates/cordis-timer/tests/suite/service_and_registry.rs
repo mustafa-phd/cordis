@@ -861,3 +861,89 @@ async fn duration_overflow_does_not_panic_or_leave_partial_named_entries() {
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test(start_paused = true)]
+async fn disposed_consumer_scope_cannot_mutate_other_scopes_named_timers() {
+  let provider = Context::new();
+  let caller_a = Context::new();
+  let caller_b = Context::new();
+
+  let base = Arc::new(TimerService::for_context(&provider));
+  let scoped_a = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), provider.clone(), caller_a.clone(), caller_a.clone()));
+  let scoped_b = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), provider.clone(), caller_b.clone(), caller_b.clone()));
+
+  let hits_b = Arc::new(AtomicUsize::new(0));
+  let hb = Arc::clone(&hits_b);
+  let _tb = scoped_b
+    .named_interval_cb("active-b", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      hb.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+
+  caller_a.fiber().dispose().await.unwrap();
+  assert!(scoped_a.is_disposed());
+
+  // Disposed caller_a cannot pause or delete caller_b's active named timer.
+  assert!(!scoped_a.pause_named_timer("active-b"));
+  assert!(!base.get_named_timer("active-b").unwrap().paused);
+  assert!(!scoped_a.delete_named_timer("active-b"));
+  assert!(base.get_named_timer("active-b").is_some());
+
+  // Even when paused by active caller_b, disposed caller_a cannot resume or delete it.
+  assert!(scoped_b.pause_named_timer("active-b"));
+  assert!(base.get_named_timer("active-b").unwrap().paused);
+  assert!(!scoped_a.resume_named_timer("active-b"));
+  assert!(base.get_named_timer("active-b").unwrap().paused);
+  assert!(!scoped_a.delete_named_timer("active-b"));
+  assert!(base.get_named_timer("active-b").is_some());
+
+  // Active caller_b can still resume and run its timer normally.
+  assert!(scoped_b.resume_named_timer("active-b"));
+  assert!(!base.get_named_timer("active-b").unwrap().paused);
+  advance_ticks(2, Duration::from_millis(20)).await;
+  assert_eq!(hits_b.load(Ordering::SeqCst), 2);
+
+  provider.fiber().dispose().await.unwrap();
+  caller_b.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn provider_disposal_blocks_named_timer_mutations_from_scoped_consumers() {
+  let provider = Context::new();
+  let caller_a = Context::new();
+  let independent = Context::new();
+
+  let base = Arc::new(TimerService::for_context(&provider));
+  let scoped_a = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), provider.clone(), caller_a.clone(), caller_a.clone()));
+  let scoped_independent = TimerService::from_scoped(&Scoped::new(Arc::clone(&base), independent.clone(), independent.clone(), independent.clone()));
+
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h_ref = Arc::clone(&hits);
+  let _t = scoped_independent
+    .named_interval_cb("live-job", Duration::from_millis(20), ConflictPolicy::Reject, move || {
+      h_ref.fetch_add(1, Ordering::SeqCst);
+    })
+    .unwrap();
+
+  // Disposing provider disposes scoped_a via its def-site signal while caller_a and live-job stay active.
+  provider.fiber().dispose().await.unwrap();
+  assert!(scoped_a.is_disposed());
+  assert!(!caller_a.fiber().signal().is_aborted());
+  assert!(scoped_independent.get_named_timer("live-job").is_some());
+
+  assert!(!scoped_a.pause_named_timer("live-job"));
+  assert!(!scoped_independent.get_named_timer("live-job").unwrap().paused);
+  assert!(!scoped_a.delete_named_timer("live-job"));
+  assert!(scoped_independent.get_named_timer("live-job").is_some());
+
+  assert!(scoped_independent.pause_named_timer("live-job"));
+  assert!(!scoped_a.resume_named_timer("live-job"));
+  assert!(scoped_independent.get_named_timer("live-job").unwrap().paused);
+  assert!(scoped_independent.resume_named_timer("live-job"));
+
+  advance_ticks(2, Duration::from_millis(20)).await;
+  assert_eq!(hits.load(Ordering::SeqCst), 2);
+
+  caller_a.fiber().dispose().await.unwrap();
+  independent.fiber().dispose().await.unwrap();
+}

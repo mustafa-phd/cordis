@@ -2433,7 +2433,7 @@ pub mod server {
     let (status, msg, code, extra, issues) = match err {
       ServerError::Http(e) => (e.status, e.message, e.code, e.headers, None),
       ServerError::Validation(e) => (400, "Validation failed".into(), Some("VALIDATION_ERROR".into()), vec![], Some(e.issues)),
-      _ => (500, "Internal Server Error".into(), Some("INTERNAL_ERROR".into()), vec![], None),
+      ServerError::Internal(_) | ServerError::Core(_) => (500, default_status_message(500).into(), Some("INTERNAL_ERROR".into()), vec![], None),
     };
     res.status(status);
     for (k, v) in extra {

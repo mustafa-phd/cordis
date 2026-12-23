@@ -738,12 +738,24 @@ mod imp {
     res.map_err(|e| target.map_err(e, url, Op::DirMut))
   }
 
+  fn open_ambient_entry(path: &Path, url: &Url, op: Op) -> FsResult<Confined> {
+    let (par, name) = (path.parent().ok_or_else(|| fserr(FsErrorCode::PermissionDenied, url, "no parent"))?, path.file_name().ok_or_else(|| fserr(FsErrorCode::PermissionDenied, url, "no filename"))?);
+    let dir = CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| io_err(e, url, op))?;
+    Ok(Confined { dir: DirHandle::Owned(dir), rel: PathBuf::from(name), is_root: false })
+  }
+
   fn open_pair(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, op: Op, parent_for_root: bool) -> FsResult<Option<(Confined, Confined)>> {
-    let Some(sr) = src.1.or(dst.1) else {
+    if src.1.is_none() && dst.1.is_none() {
       return Ok(None);
+    }
+    let sc = match src.1 {
+      Some(sr) => open_confined(sr, cache, src.0, src.2, op, parent_for_root, false)?,
+      None => open_ambient_entry(src.0, src.2, op)?,
     };
-    let sc = open_confined(sr, cache, src.0, src.2, op, parent_for_root, false)?;
-    let dc = open_confined(dst.1.unwrap_or(sr), cache, dst.0, dst.2, op, parent_for_root, true)?;
+    let dc = match dst.1 {
+      Some(dr) => open_confined(dr, cache, dst.0, dst.2, op, parent_for_root, true)?,
+      None => open_ambient_entry(dst.0, dst.2, op)?,
+    };
     Ok(Some((sc, dc)))
   }
 
@@ -751,8 +763,8 @@ mod imp {
     let pair = open_pair(src, dst, cache, Op::DirMut, true)?;
     if require_dir {
       let is_dir = match &pair {
-        Some((sc, _)) => sc.as_dir().metadata(&sc.rel).map_err(|e| map_conf_err(e, src.2, Op::DirMut))?.is_dir(),
-        None => std::fs::metadata(src.0).map_err(|e| io_err(e, src.2, Op::DirMut))?.is_dir(),
+        Some((sc, _)) if src.1.is_some() => sc.as_dir().metadata(&sc.rel).map_err(|e| map_conf_err(e, src.2, Op::DirMut))?.is_dir(),
+        _ => std::fs::metadata(src.0).map_err(|e| io_err(e, src.2, Op::DirMut))?.is_dir(),
       };
       if !is_dir {
         return Err(fserr(FsErrorCode::NotADirectory, src.2, "expected dir"));
@@ -765,21 +777,36 @@ mod imp {
   }
 
   fn copy_sync(src: &Path, dst: &Path, s_root: Option<&Path>, d_root: Option<&Path>, cache: Option<&RootCache>, su: &Url, du: &Url) -> FsResult<u64> {
-    let pair = open_pair((src, s_root, su), (dst, d_root, du), cache, Op::Mut, false)?;
-    let (is_file, is_dir) = match &pair {
-      Some((sc, _)) => {
-        let m = sc.as_dir().metadata(&sc.rel).map_err(|e| map_conf_err(e, su, Op::Read))?;
-        (m.is_file(), m.is_dir())
+    let s_target = Target::open(src, s_root, cache, su, Op::Read, false, false)?;
+    let d_target = Target::open(dst, d_root, cache, du, Op::Mut, false, true)?;
+    let st = s_target.stat_raw(true).map_err(|e| s_target.map_err(e, su, Op::Read))?;
+    check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, su, None)?;
+    match (&s_target, &d_target) {
+      (Target::Confined(sc), Target::Confined(dc)) => sc.as_dir().copy(&sc.rel, dc.as_dir(), &dc.rel).map_err(|e| map_conf_err(e, su, Op::Mut)),
+      (Target::Ambient(sp), Target::Ambient(dp)) => std::fs::copy(sp, dp).map_err(|e| io_err(e, su, Op::Mut)),
+      _ => {
+        let mut reader = match &s_target {
+          Target::Confined(sc) => sc.as_dir().open(&sc.rel).map_err(|e| map_conf_err(e, su, Op::Read))?.into_std(),
+          Target::Ambient(sp) => std::fs::File::open(sp).map_err(|e| io_err(e, su, Op::Read))?,
+        };
+        let src_meta = reader.metadata().map_err(|e| s_target.map_err(e, su, Op::Read))?;
+        check_preopen_type(src_meta.is_file(), src_meta.is_dir(), su, None)?;
+        let mut writer = match &d_target {
+          Target::Confined(dc) => {
+            let mut opts = CapOpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            dc.as_dir().open_with(&dc.rel, &opts).map_err(|e| map_conf_err(e, du, Op::Mut))?.into_std()
+          }
+          Target::Ambient(dp) => {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create(true).truncate(true);
+            opts.open(dp).map_err(|e| io_err(e, du, Op::Mut))?
+          }
+        };
+        let n = io::copy(&mut reader, &mut writer).map_err(|e| d_target.map_err(e, du, Op::Mut))?;
+        writer.set_permissions(src_meta.permissions()).map_err(|e| d_target.map_err(e, du, Op::Mut))?;
+        Ok(n)
       }
-      None => {
-        let m = std::fs::metadata(src).map_err(|e| io_err(e, su, Op::Read))?;
-        (m.is_file(), m.is_dir())
-      }
-    };
-    check_preopen_type(is_file, is_dir, su, None)?;
-    match pair {
-      Some((sc, dc)) => sc.as_dir().copy(&sc.rel, dc.as_dir(), &dc.rel).map_err(|e| map_conf_err(e, su, Op::Mut)),
-      None => std::fs::copy(src, dst).map_err(|e| io_err(e, su, Op::Mut)),
     }
   }
 

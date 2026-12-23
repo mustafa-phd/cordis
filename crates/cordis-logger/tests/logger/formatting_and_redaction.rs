@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use cordis_logger::{
-  ConsoleExporter, DEFAULT_REDACT_CENSOR, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RedactConfig, render_json, render_pretty,
-};
+#[cfg(feature = "json")]
+use cordis_logger::render_json;
+use cordis_logger::{ConsoleExporter, DEFAULT_REDACT_CENSOR, Exporter, ExporterConfig, LogLevelFilter, LogValue, LoggerLevel, LoggerType, Message, OutputFormat, RedactConfig, render_pretty};
 
 use crate::common::{RecordingExporter, service_without_console};
 #[cfg(not(target_arch = "wasm32"))]
@@ -38,12 +38,15 @@ fn formatting_sanitization_and_postcard_round_trip() {
   };
   assert_eq!(render_pretty(&injected), "[I] app\\nforged ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep k\\r=v\\n2");
 
-  let json_line = render_json(&msg);
-  let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON");
-  assert_eq!(parsed["type"], "info");
-  assert_eq!(parsed["name"], "app");
-  assert_eq!(parsed["msg"], "ready on 8080");
-  assert_eq!(parsed["env"], "prod");
+  #[cfg(feature = "json")]
+  {
+    let json_line = render_json(&msg);
+    let parsed: serde_json::Value = serde_json::from_str(&json_line).expect("valid JSON");
+    assert_eq!(parsed["type"], "info");
+    assert_eq!(parsed["name"], "app");
+    assert_eq!(parsed["msg"], "ready on 8080");
+    assert_eq!(parsed["env"], "prod");
+  }
 
   let encoded = msg.to_postcard().expect("encode postcard");
   let decoded = Message::from_postcard(&encoded).expect("decode postcard");
@@ -88,15 +91,19 @@ fn e2e_control_character_sanitization_prevents_log_injection() {
 
   let dir = TempDirGuard::new("sanitize-e2e");
   let pretty_file = dir.join("pretty.log");
+  #[cfg(feature = "json")]
   let json_file = dir.join("json.log");
   let (pretty_writer, console_pretty_buf) = SharedBuf::pair();
+  #[cfg(feature = "json")]
   let (json_writer, console_json_buf) = SharedBuf::pair();
 
   let svc = service_clean();
   svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Pretty), pretty_writer)));
+  #[cfg(feature = "json")]
   svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), json_writer)));
   svc
     .register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&pretty_file).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Pretty))).expect("pretty file exporter")));
+  #[cfg(feature = "json")]
   svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&json_file).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).expect("json file exporter")));
 
   let logger = svc.logger("auth\n[E] forged").child([("user\rkey".to_owned(), LogValue::from("alice\x1b[31m\x00\tok"))]);
@@ -110,15 +117,18 @@ fn e2e_control_character_sanitization_prevents_log_injection() {
   assert!(!file_pretty.contains('\x1b') && !file_pretty.contains('\x00') && !file_pretty.contains('\r'));
   assert_eq!(file_pretty.trim_end_matches('\n'), "[I] auth\\n[E] forged login\\r\\n[E] forged-line\\x1b[0m user\\rkey=alice\\x1b[31m\\u{0000}\tok");
 
-  let console_json = SharedBuf::read_utf8(&console_json_buf);
-  let file_json = std::fs::read_to_string(&json_file).unwrap();
-  assert_eq!(console_json, file_json);
-  assert_eq!(file_json.lines().count(), 1, "NDJSON output must remain a single line per record");
-  assert!(!file_json.contains('\x1b') && !file_json.contains('\x00') && !file_json.contains('\r'));
-  let parsed: serde_json::Value = serde_json::from_str(file_json.trim_end_matches('\n')).expect("valid single-line JSON");
-  assert_eq!(parsed["name"], "auth\n[E] forged");
-  assert_eq!(parsed["msg"], "login\r\n[E] forged-line\x1b[0m");
-  assert_eq!(parsed["user\rkey"], "alice\x1b[31m\x00\tok");
+  #[cfg(feature = "json")]
+  {
+    let console_json = SharedBuf::read_utf8(&console_json_buf);
+    let file_json = std::fs::read_to_string(&json_file).unwrap();
+    assert_eq!(console_json, file_json);
+    assert_eq!(file_json.lines().count(), 1, "NDJSON output must remain a single line per record");
+    assert!(!file_json.contains('\x1b') && !file_json.contains('\x00') && !file_json.contains('\r'));
+    let parsed: serde_json::Value = serde_json::from_str(file_json.trim_end_matches('\n')).expect("valid single-line JSON");
+    assert_eq!(parsed["name"], "auth\n[E] forged");
+    assert_eq!(parsed["msg"], "login\r\n[E] forged-line\x1b[0m");
+    assert_eq!(parsed["user\rkey"], "alice\x1b[31m\x00\tok");
+  }
 }
 
 #[test]
@@ -176,18 +186,21 @@ fn typed_log_value_variants_conversions_json_pretty_and_postcard() {
     ])),
   };
 
-  // Native JSON output with non-finite floats mapped to null.
-  let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).expect("valid JSON even with non-finite floats");
-  assert_eq!(parsed["msg"], "status 200 true null");
-  assert_eq!(parsed["active"], serde_json::json!(true));
-  assert_eq!(parsed["count"], serde_json::json!(42));
-  assert_eq!(parsed["delta"], serde_json::json!(-7));
-  assert_eq!(parsed["ratio"], serde_json::json!(0.75));
-  assert!(parsed["empty"].is_null());
-  assert!(parsed["nan"].is_null());
-  assert!(parsed["inf"].is_null());
-  assert!(parsed["neg_inf"].is_null());
-  assert_eq!(parsed["note"], serde_json::json!("ok\nline2"));
+  #[cfg(feature = "json")]
+  {
+    // Native JSON output with non-finite floats mapped to null.
+    let parsed: serde_json::Value = serde_json::from_str(&render_json(&msg)).expect("valid JSON even with non-finite floats");
+    assert_eq!(parsed["msg"], "status 200 true null");
+    assert_eq!(parsed["active"], serde_json::json!(true));
+    assert_eq!(parsed["count"], serde_json::json!(42));
+    assert_eq!(parsed["delta"], serde_json::json!(-7));
+    assert_eq!(parsed["ratio"], serde_json::json!(0.75));
+    assert!(parsed["empty"].is_null());
+    assert!(parsed["nan"].is_null());
+    assert!(parsed["inf"].is_null());
+    assert!(parsed["neg_inf"].is_null());
+    assert_eq!(parsed["note"], serde_json::json!("ok\nline2"));
+  }
 
   // Pretty rendering sanitizes String while formatting scalars via Display.
   let pretty = render_pretty(&msg);
@@ -229,27 +242,31 @@ fn render_json_parity_and_exporter_config_hashmap_levels() {
   assert_eq!(cfg.effective_level("net:tcp", None), LoggerLevel::Debug.as_u8());
   assert_eq!(cfg.effective_level("other", None), LoggerLevel::Warn.as_u8());
 
-  // Empty args.
-  let empty_msg = Message { sn: 1, ts: 100, name: Arc::from("svc"), kind: LoggerType::Info, level: 2, args: vec![], bindings: Arc::new(BTreeMap::new()) };
-  assert_eq!(render_json(&empty_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":""}"#);
+  #[cfg(feature = "json")]
+  {
+    // Empty args.
+    let empty_msg = Message { sn: 1, ts: 100, name: Arc::from("svc"), kind: LoggerType::Info, level: 2, args: vec![], bindings: Arc::new(BTreeMap::new()) };
+    assert_eq!(render_json(&empty_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":""}"#);
 
-  // Single string arg (fast path).
-  let single_msg = Message { args: vec!["hello \"world\"".into()], ..empty_msg.clone() };
-  assert_eq!(render_json(&single_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":"hello \"world\""}"#);
+    // Single string arg (fast path).
+    let single_msg = Message { args: vec!["hello \"world\"".into()], ..empty_msg.clone() };
+    assert_eq!(render_json(&single_msg), r#"{"sn":1,"ts":100,"type":"info","level":2,"name":"svc","msg":"hello \"world\""}"#);
 
-  // Multi-arg mixed LogValues + sorted bindings + non-finite floats.
-  let multi_msg = Message {
-    sn: 7,
-    ts: 200,
-    name: Arc::from("api"),
-    kind: LoggerType::Warn,
-    level: 1,
-    args: vec!["code".into(), LogValue::Uint(503), LogValue::Bool(false), LogValue::Null],
-    bindings: Arc::new(BTreeMap::from([("a".to_owned(), LogValue::Int(-3)), ("b".to_owned(), LogValue::Float(f64::NAN)), ("c".to_owned(), LogValue::String("ok".into()))])),
-  };
-  assert_eq!(render_json(&multi_msg), r#"{"sn":7,"ts":200,"type":"warn","level":1,"name":"api","msg":"code 503 false null","a":-3,"b":null,"c":"ok"}"#);
+    // Multi-arg mixed LogValues + sorted bindings + non-finite floats.
+    let multi_msg = Message {
+      sn: 7,
+      ts: 200,
+      name: Arc::from("api"),
+      kind: LoggerType::Warn,
+      level: 1,
+      args: vec!["code".into(), LogValue::Uint(503), LogValue::Bool(false), LogValue::Null],
+      bindings: Arc::new(BTreeMap::from([("a".to_owned(), LogValue::Int(-3)), ("b".to_owned(), LogValue::Float(f64::NAN)), ("c".to_owned(), LogValue::String("ok".into()))])),
+    };
+    assert_eq!(render_json(&multi_msg), r#"{"sn":7,"ts":200,"type":"warn","level":1,"name":"api","msg":"code 503 false null","a":-3,"b":null,"c":"ok"}"#);
+  }
 }
 
+#[cfg(feature = "json")]
 #[test]
 fn render_json_filters_reserved_top_level_keys_without_duplicates() {
   struct UniqueKeyObject(Vec<(String, serde_json::Value)>);
@@ -357,14 +374,17 @@ fn redact_config_matching_case_insensitive_dot_paths_wildcards_and_serde() {
   assert!(!cfg.matches("username"));
   assert!(!cfg.matches("req.method"));
 
-  // Serde `#[serde(default)]` backwards compatibility.
-  let from_partial: RedactConfig = serde_json::from_str(r#"{"paths":["password"]}"#).expect("deserialize partial RedactConfig");
-  assert_eq!(from_partial.paths, vec!["password"]);
-  assert_eq!(from_partial.censor, DEFAULT_REDACT_CENSOR);
-  assert!(!from_partial.remove);
+  #[cfg(feature = "json")]
+  {
+    // Serde `#[serde(default)]` backwards compatibility.
+    let from_partial: RedactConfig = serde_json::from_str(r#"{"paths":["password"]}"#).expect("deserialize partial RedactConfig");
+    assert_eq!(from_partial.paths, vec!["password"]);
+    assert_eq!(from_partial.censor, DEFAULT_REDACT_CENSOR);
+    assert!(!from_partial.remove);
 
-  let from_empty: RedactConfig = serde_json::from_str("{}").expect("deserialize empty RedactConfig");
-  assert_eq!(from_empty, RedactConfig::default());
+    let from_empty: RedactConfig = serde_json::from_str("{}").expect("deserialize empty RedactConfig");
+    assert_eq!(from_empty, RedactConfig::default());
+  }
 }
 
 #[test]
@@ -401,16 +421,21 @@ fn redact_service_dispatch_protects_buffer_pretty_json_and_child_and_extra_field
   for needle in ["user=alice", "status=200", "PASSWORD=[Redacted]", "req.headers.Authorization=[Redacted]"] {
     assert!(pretty.contains(needle), "pretty missing {needle}: {pretty}");
   }
-  let json_str = render_json(&exported[0]);
-  let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
-  assert_eq!(json_val["user"], "alice");
-  assert_eq!(json_val["status"], 200);
-  for key in ["PASSWORD", "db.secret", "req.headers.Authorization", "access_token"] {
-    assert_eq!(json_val[key], DEFAULT_REDACT_CENSOR);
-  }
   for secret in ["hunter2", "s3cr3t", "Bearer xyz-999", "tok-12345"] {
     assert!(!pretty.contains(secret), "pretty output leaked {secret}: {pretty}");
-    assert!(!json_str.contains(secret), "JSON output leaked {secret}: {json_str}");
+  }
+  #[cfg(feature = "json")]
+  {
+    let json_str = render_json(&exported[0]);
+    let json_val: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON");
+    assert_eq!(json_val["user"], "alice");
+    assert_eq!(json_val["status"], 200);
+    for key in ["PASSWORD", "db.secret", "req.headers.Authorization", "access_token"] {
+      assert_eq!(json_val[key], DEFAULT_REDACT_CENSOR);
+    }
+    for secret in ["hunter2", "s3cr3t", "Bearer xyz-999", "tok-12345"] {
+      assert!(!json_str.contains(secret), "JSON output leaked {secret}: {json_str}");
+    }
   }
 
   // Clearing redaction restores passthrough fast path.
@@ -450,30 +475,40 @@ fn redact_custom_censor_and_remove_mode() {
   assert!(!pretty.contains("api_key") && !pretty.contains("password") && !pretty.contains("k-secret") && !pretty.contains("pw-2"));
   assert!(pretty.contains("req_id=r-1") && pretty.contains("ok=true"));
 
-  let json_val: serde_json::Value = serde_json::from_str(&render_json(&snap[1])).expect("valid JSON");
-  assert!(json_val.get("api_key").is_none());
-  assert!(json_val.get("password").is_none());
-  assert_eq!(json_val["req_id"], "r-1");
-  assert_eq!(json_val["ok"], true);
+  #[cfg(feature = "json")]
+  {
+    let json_val: serde_json::Value = serde_json::from_str(&render_json(&snap[1])).expect("valid JSON");
+    assert!(json_val.get("api_key").is_none());
+    assert!(json_val.get("password").is_none());
+    assert_eq!(json_val["req_id"], "r-1");
+    assert_eq!(json_val["ok"], true);
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn redact_e2e_console_pretty_json_and_file_exporter_per_exporter_config() {
+  #[cfg(feature = "json")]
   use cordis_logger::{FileExporter, FileExporterConfig};
 
+  #[cfg(feature = "json")]
   let dir = TempDirGuard::new("redact-e2e");
+  #[cfg(feature = "json")]
   let file_path = dir.join("redacted.jsonl");
   let (pretty_writer, pretty_buf) = SharedBuf::pair();
+  #[cfg(feature = "json")]
   let (json_writer, json_buf) = SharedBuf::pair();
 
   let svc = service_without_console();
   svc.set_redact_config(RedactConfig::new(["password", "req.headers.authorization"]));
   svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Pretty), pretty_writer)));
-  svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), json_writer)));
-  // File exporter adds an extra per-exporter redaction rule for `internal_note`.
-  let file_exp_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_redact(RedactConfig::new(["internal_note"]).with_remove(true));
-  svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&file_path).with_exporter_config(file_exp_cfg)).expect("create file exporter")));
+  #[cfg(feature = "json")]
+  {
+    svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), json_writer)));
+    // File exporter adds an extra per-exporter redaction rule for `internal_note`.
+    let file_exp_cfg = ExporterConfig::new().with_format(OutputFormat::Json).with_redact(RedactConfig::new(["internal_note"]).with_remove(true));
+    svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&file_path).with_exporter_config(file_exp_cfg)).expect("create file exporter")));
+  }
 
   let log = svc.logger("http").child([("password".to_owned(), LogValue::from("p@ss")), ("req_id".to_owned(), LogValue::from("req-7"))]);
   log.info_fields(vec!["handled".into()], [("req.headers.authorization", LogValue::from("Bearer abc")), ("internal_note", LogValue::from("debug-only"))]);
@@ -486,15 +521,18 @@ fn redact_e2e_console_pretty_json_and_file_exporter_per_exporter_config() {
   assert!(pretty_out.contains("internal_note=debug-only"));
   assert!(!pretty_out.contains("p@ss") && !pretty_out.contains("Bearer abc"));
 
-  let json_rec: serde_json::Value = serde_json::from_str(SharedBuf::read_utf8(&json_buf).trim()).expect("valid console JSON");
-  assert_eq!(json_rec["password"], DEFAULT_REDACT_CENSOR);
-  assert_eq!(json_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
-  assert_eq!(json_rec["req_id"], "req-7");
-  assert_eq!(json_rec["internal_note"], "debug-only");
+  #[cfg(feature = "json")]
+  {
+    let json_rec: serde_json::Value = serde_json::from_str(SharedBuf::read_utf8(&json_buf).trim()).expect("valid console JSON");
+    assert_eq!(json_rec["password"], DEFAULT_REDACT_CENSOR);
+    assert_eq!(json_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
+    assert_eq!(json_rec["req_id"], "req-7");
+    assert_eq!(json_rec["internal_note"], "debug-only");
 
-  let file_rec: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&file_path).expect("read redacted file").trim()).expect("valid file JSON");
-  assert_eq!(file_rec["password"], DEFAULT_REDACT_CENSOR);
-  assert_eq!(file_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
-  assert_eq!(file_rec["req_id"], "req-7");
-  assert!(file_rec.get("internal_note").is_none(), "per-exporter remove rule must drop internal_note");
+    let file_rec: serde_json::Value = serde_json::from_str(std::fs::read_to_string(&file_path).expect("read redacted file").trim()).expect("valid file JSON");
+    assert_eq!(file_rec["password"], DEFAULT_REDACT_CENSOR);
+    assert_eq!(file_rec["req.headers.authorization"], DEFAULT_REDACT_CENSOR);
+    assert_eq!(file_rec["req_id"], "req-7");
+    assert!(file_rec.get("internal_note").is_none(), "per-exporter remove rule must drop internal_note");
+  }
 }
