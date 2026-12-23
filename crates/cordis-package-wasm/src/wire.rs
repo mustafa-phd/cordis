@@ -541,15 +541,6 @@ pub mod services {
         Self { status: 200, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), "text/plain;charset=UTF-8".to_string())], body: body.into().into_bytes() }
       }
 
-      pub fn with_status(status: u16, body: Vec<u8>) -> Self {
-        Self { status, status_text: String::new(), headers: Vec::new(), body }
-      }
-
-      pub fn with_status_text(mut self, status_text: impl Into<String>) -> Self {
-        self.status_text = status_text.into();
-        self
-      }
-
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         postcard::to_allocvec(self)
       }

@@ -244,3 +244,95 @@ fn max_call_duration_clamps_to_tighter_ceiling() {
   assert_eq!(tighter.clamp_to(&ceiling).max_call_duration, Some(Duration::from_secs(2)));
   assert_eq!(unbounded.clamp_to(&ceiling).max_call_duration, Some(Duration::from_secs(5)));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn wire_concurrent_subscribe_unsubscribe_and_publish_preserves_shared_listener() {
+  use crate::common::build_event_pubsub_plugin_wasm;
+  use cordis_core::{FiberSnapshot, Inject};
+  use cordis_package_wasm::{WasmEvent, WasmPluginLoader, WasmTrustPolicy};
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use std::time::Duration;
+  use tokio::sync::mpsc;
+
+  const TOPIC_A: &str = "wire:race:a";
+  const TOPIC_B: &str = "wire:race:b";
+  const RECORDER: &str = "wire_race_recorder";
+
+  let ctx = Context::new();
+  let wire = Wire::for_context(&ctx).unwrap();
+
+  let (tx, mut rx) = mpsc::unbounded_channel::<(String, Vec<u8>)>();
+  let recorder = Arc::new(WasmRpcService::new_sync(RECORDER, move |method, payload| {
+    let _ = tx.send((method.to_owned(), payload));
+    Ok(Vec::new())
+  }));
+  ctx.provide_named(RECORDER, recorder).unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([TOPIC_A, TOPIC_B]);
+  let compiled_a = loader.compile_bytes_async("wire-race-a", build_event_pubsub_plugin_wasm(TOPIC_A, RECORDER)).await.unwrap();
+  let compiled_b = loader.compile_bytes_async("wire-race-b", build_event_pubsub_plugin_wasm(TOPIC_B, RECORDER)).await.unwrap();
+  let inject = Inject::from_names([RECORDER]);
+
+  let stop_publisher = Arc::new(AtomicBool::new(false));
+  let pub_stop = Arc::clone(&stop_publisher);
+  let pub_ctx = ctx.clone();
+  let pub_wire = Arc::clone(&wire);
+  let publisher = tokio::spawn(async move {
+    let mut seq = 0u64;
+    while !pub_stop.load(Ordering::Acquire) {
+      let topic = if seq.is_multiple_of(2) { TOPIC_A } else { TOPIC_B };
+      let _ = pub_wire.publish(&pub_ctx, topic, b"noise".to_vec(), 0);
+      seq = seq.wrapping_add(1);
+      tokio::task::yield_now().await;
+    }
+  });
+
+  let comp_init = loader.into_component(compiled_a.clone(), inject.clone());
+  let mut active_fiber = ctx.components().use_component(comp_init).unwrap();
+  assert_eq!(active_fiber.settle().await, FiberSnapshot::Active);
+  let mut active_topic = TOPIC_A;
+
+  for iter in 0..24u32 {
+    let (next_compiled, next_topic) = if active_topic == TOPIC_A { (&compiled_b, TOPIC_B) } else { (&compiled_a, TOPIC_A) };
+    let next_comp = loader.into_component(next_compiled.clone(), inject.clone());
+    let old_fiber = active_fiber;
+
+    let ctx_mount = ctx.clone();
+    let dispose_task = tokio::spawn(async move {
+      old_fiber.dispose().await.unwrap();
+    });
+    let mount_task = tokio::spawn(async move {
+      let fiber = ctx_mount.components().use_component(next_comp).unwrap();
+      assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+      fiber
+    });
+
+    let (dispose_res, mount_res) = tokio::join!(dispose_task, mount_task);
+    dispose_res.unwrap();
+    active_fiber = mount_res.unwrap();
+    active_topic = next_topic;
+
+    assert_eq!(wire.topic_count(), 1, "iteration {iter}: expected exactly 1 active topic");
+    assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 1, "iteration {iter}: shared WasmEvent listener must remain installed while topics is non-empty");
+
+    let marker = format!("probe-{iter}").into_bytes();
+    let reached = wire.publish(&ctx, active_topic, marker.clone(), 0).unwrap();
+    assert!(reached >= 1, "iteration {iter}: publish dropped event despite active subscriber on {active_topic}");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+      let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+      let (seen_topic, seen_payload) = tokio::time::timeout(remaining, rx.recv()).await.expect("timed out waiting for surviving subscriber delivery").expect("recorder channel open");
+      if seen_topic == active_topic && seen_payload == marker {
+        break;
+      }
+    }
+  }
+
+  stop_publisher.store(true, Ordering::Release);
+  publisher.await.unwrap();
+
+  active_fiber.dispose().await.unwrap();
+  assert_eq!(wire.topic_count(), 0);
+  assert_eq!(ctx.events().listener_count_of::<WasmEvent>(), 0);
+}
