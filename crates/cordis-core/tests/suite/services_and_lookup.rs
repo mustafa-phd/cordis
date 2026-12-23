@@ -1672,3 +1672,124 @@ async fn bound_dependency_index_fallback_and_cleanup_consistency() {
   prov_b.dispose().await.unwrap();
   consumer.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn set_named_inserts_when_absent_emits_service_event_and_cleans_up_on_disposal() {
+  use cordis_core::{CoreErrorKind, ServiceChangePayload, ServiceEvent};
+
+  let root = Context::new();
+  let events = Arc::new(Mutex::new(Vec::<ServiceChangePayload>::new()));
+  let events_c = Arc::clone(&events);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |payload| {
+        events_c.lock().unwrap().push(payload.clone());
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let v1 = Arc::new(10u64);
+  let v1_weak = Arc::downgrade(&v1);
+  root.set_named("fresh-named", v1).unwrap();
+  assert_eq!(*root.service_named::<u64>("fresh-named").unwrap(), 10);
+  assert_eq!(*root.get_named::<u64>("fresh-named").unwrap(), 10);
+  assert_eq!(*events.lock().unwrap(), vec![ServiceChangePayload { name: "fresh-named".into(), realm: RealmId::SHARED }]);
+
+  root.services().set_named("fresh-named", Arc::new(20u64)).unwrap();
+  assert_eq!(v1_weak.strong_count(), 0, "replaced named Arc must drop immediately");
+  assert_eq!(*root.service_named::<u64>("fresh-named").unwrap(), 20);
+  assert_eq!(events.lock().unwrap().len(), 2);
+
+  // Non-root fiber insert via set_named cleans up on disposal and rejects cross-fiber set_named.
+  let owner = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.set_named("fiber-named", Arc::new("v1"))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("NamedOwner"),
+    )
+    .unwrap();
+  owner.await_active().await.unwrap();
+  assert_eq!(*root.service_named::<&'static str>("fiber-named").unwrap(), "v1");
+
+  let err = root.set_named("fiber-named", Arc::new("hijack")).unwrap_err();
+  assert!(matches!(err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::CannotSetInMultipleFibers));
+  assert_eq!(*root.service_named::<&'static str>("fiber-named").unwrap(), "v1");
+
+  owner.ctx().set_named("fiber-named", Arc::new("v2")).unwrap();
+  assert_eq!(*root.service_named::<&'static str>("fiber-named").unwrap(), "v2");
+
+  owner.dispose().await.unwrap();
+  assert!(root.get_named::<&'static str>("fiber-named").is_none());
+
+  // Superseding a typed service via set_named removes the stale typed slot.
+  let typed_disp = root.provide(Arc::new(SlotSvcA(1))).unwrap();
+  assert_eq!(root.service::<SlotSvcA>().unwrap().0, 1);
+  root.set_named(SlotSvcA::NAME, Arc::new(99u64)).unwrap();
+  assert!(root.get_service::<SlotSvcA>().is_none());
+  assert_eq!(*root.get_named::<u64>(SlotSvcA::NAME).unwrap(), 99);
+  typed_disp.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_named_atomic_swap_has_zero_empty_lookup_window_under_concurrent_readers() {
+  use cordis_core::ServiceEvent;
+
+  let root = Context::new();
+  root.set_named("atomic-named", Arc::new(1u64)).unwrap();
+
+  let event_count = Arc::new(AtomicUsize::new(0));
+  let event_count_c = Arc::clone(&event_count);
+  let _sub = root
+    .on::<ServiceEvent, _>(
+      move |payload| {
+        if payload.name == "atomic-named" {
+          event_count_c.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let reads = Arc::new(AtomicUsize::new(0));
+  let barrier = Arc::new(Barrier::new(5));
+
+  let mut handles = Vec::with_capacity(4);
+  for _ in 0..4usize {
+    let ctx = root.clone();
+    let stop_c = Arc::clone(&stop);
+    let reads_c = Arc::clone(&reads);
+    let bar = Arc::clone(&barrier);
+    handles.push(thread::spawn(move || {
+      bar.wait();
+      let mut local = 0usize;
+      while !stop_c.load(Ordering::Relaxed) {
+        let v = ctx.get_named::<u64>("atomic-named").expect("atomic-named must never be missing during set_named swap");
+        assert!((1..=500).contains(&*v), "unexpected value {}", *v);
+        let s = ctx.service_named::<u64>("atomic-named").expect("service_named must never fail during set_named swap");
+        assert!((1..=500).contains(&*s), "unexpected value {}", *s);
+        local += 1;
+      }
+      reads_c.fetch_add(local, Ordering::Relaxed);
+    }));
+  }
+
+  barrier.wait();
+  for v in 2..=500u64 {
+    root.set_named("atomic-named", Arc::new(v)).unwrap();
+  }
+
+  stop.store(true, Ordering::Relaxed);
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  assert!(reads.load(Ordering::Relaxed) > 0);
+  assert_eq!(*root.service_named::<u64>("atomic-named").unwrap(), 500);
+  assert_eq!(event_count.load(Ordering::Relaxed), 499);
+}

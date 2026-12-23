@@ -1,7 +1,7 @@
 //! Core runtime: event bus, scoped contexts, services, components, lifecycle fibers, effects, and typed plugins.
 
 use crate::chain::{Chain, Key};
-use crate::error::{AccessError, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
+use crate::error::{AccessError, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 use crate::lock::{lock, read, write};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::future::{BoxFuture, Either, join_all, ready, select};
@@ -2283,6 +2283,9 @@ impl Context {
   pub fn set_service<S: Service>(&self, service: Arc<S>) -> Result<(), AccessError> {
     self.services().set(service)
   }
+  pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<(), CoreError> {
+    self.services().set_named(name, value)
+  }
   pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
     self.components().use_component(component)
   }
@@ -2985,11 +2988,10 @@ impl ServiceRegistry {
       }
     }
   }
-  pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
+  fn set_inner(&self, name: &str, typed_key: Option<TypeId>, val: AnyArc, check: Option<ValueCheckFn>) -> Result<(), AccessError> {
     let inner = self.inner();
-    let (name, tid, realm) = (S::NAME, TypeId::of::<S>(), self.0.realm_id(S::NAME));
+    let realm = self.0.realm_id(name);
     let name_id = inner.interner.lookup(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
-    let val: AnyArc = value;
     let (_old_val, _old_named, _old_typed, _prev_typed) = {
       let _g = lock(&inner.slots_write);
       let named_key = (name_id, realm);
@@ -3001,17 +3003,33 @@ impl ServiceRegistry {
           return (BucketOp::Keep, Err(AccessError::cannot_set_in_multiple_fibers(name)));
         }
         let imp = Arc::clone(&ex.imp);
-        let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key: Some(tid) }));
-        let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check: Some(typed_check::<S>) };
+        let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key }));
+        let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check };
         let old_named = Some(ex.clone());
         (BucketOp::Set(named_key, updated.clone()), Ok((imp, old, updated, old_named)))
       })?;
-      let old_typed = old.typed_key.filter(|&old_tid| old_tid != tid).and_then(|old_tid| inner.slots.remove_typed_if_id(old_tid, realm, imp.id));
-      let prev_typed = inner.slots.insert_typed(tid, realm, updated);
+      let old_typed = old.typed_key.filter(|&old_tid| Some(old_tid) != typed_key).and_then(|old_tid| inner.slots.remove_typed_if_id(old_tid, realm, imp.id));
+      let prev_typed = typed_key.and_then(|tid| inner.slots.insert_typed(tid, realm, updated));
       (old, old_named, old_typed, prev_typed)
     };
     inner.notify_service_change(&self.0, name, name_id, realm, true);
     Ok(())
+  }
+  pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
+    self.set_inner(S::NAME, Some(TypeId::of::<S>()), value, Some(typed_check::<S>))
+  }
+  pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<(), CoreError> {
+    let name = name.into();
+    let val: AnyArc = value;
+    match self.set_inner(&name, None, Arc::clone(&val), None) {
+      Ok(()) => Ok(()),
+      Err(err) if err.kind == AccessErrorKind::CannotSetWithoutProvide => match self.provide_inner(Cow::Owned(name.clone()), None, Arc::clone(&val), None) {
+        Ok(_) => Ok(()),
+        Err(provide_err) if matches!(provide_err.kind(), CoreErrorKind::Access(a) if a.kind == AccessErrorKind::AlreadyRegistered) => self.set_inner(&name, None, val, None).map_err(CoreError::from),
+        Err(provide_err) => Err(provide_err),
+      },
+      Err(err) => Err(err.into()),
+    }
   }
   fn provide_inner(&self, name: Cow<'static, str>, typed_key: Option<TypeId>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
     let inner = Arc::clone(self.inner());
