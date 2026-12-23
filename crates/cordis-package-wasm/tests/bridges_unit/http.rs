@@ -8,6 +8,7 @@ use cordis_package_wasm::bridges::{
 use cordis_package_wasm::host::{OutboundHostMatcher, WasmRpcCallerContext};
 use cordis_package_wasm::limits::WasmResourceLimits;
 use std::collections::HashSet;
+#[cfg(feature = "http-bridge")]
 use std::net::SocketAddr;
 use std::sync::Arc;
 #[cfg(feature = "http-bridge")]

@@ -1,4 +1,6 @@
-use std::collections::{HashMap, HashSet};
+#[cfg(all(feature = "ssr-bridge", feature = "template-bridge"))]
+use std::collections::HashMap;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use cordis_package_wasm::abi::{

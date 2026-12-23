@@ -25,8 +25,9 @@ use cordis_timer::{
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::Bound;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2180,6 +2181,7 @@ pub struct KvBucket {
     pub sorted_keys: BTreeSet<String>,
     #[doc(hidden)]
     pub total_bytes: usize,
+    expiry_queue: BinaryHeap<Reverse<(u64, u64, String)>>,
     next_version: u64,
     removed: bool,
 }
@@ -2188,23 +2190,48 @@ impl KvBucket {
         self.next_version = self.next_version.saturating_add(1).max(1);
         self.next_version
     }
+    fn push_expiry(&mut self, expires_at_ms: u64, version: u64, key: String) {
+        self.expiry_queue
+            .push(Reverse((expires_at_ms, version, key)));
+        if self.expiry_queue.len() > self.entries.len().saturating_mul(4).max(1024) {
+            let entries = &self.entries;
+            self.expiry_queue.retain(|Reverse((exp, ver, k))| {
+                entries
+                    .get(k)
+                    .is_some_and(|e| e.version == *ver && e.expires_at_ms == Some(*exp))
+            });
+        }
+    }
     fn evict(&mut self, now: u64) {
         let mut rm = 0usize;
-        self.entries.retain(|k, e| {
-            if e.is_expired(now) {
-                self.sorted_keys.remove(k);
-                rm = rm.saturating_add(k.len() + e.value.len());
-                false
-            } else {
-                true
+        while let Some(&Reverse((expires_at_ms, _, _))) = self.expiry_queue.peek() {
+            if expires_at_ms > now {
+                break;
             }
-        });
+            let Some(Reverse((exp, version, key))) = self.expiry_queue.pop() else {
+                break;
+            };
+            let is_current = self
+                .entries
+                .get(&key)
+                .is_some_and(|e| e.version == version && e.expires_at_ms == Some(exp));
+            if is_current && let Some(old) = self.entries.remove(&key) {
+                self.sorted_keys.remove(&key);
+                rm = rm.saturating_add(key.len() + old.value.len());
+            }
+        }
         self.total_bytes = self.total_bytes.saturating_sub(rm);
+        if self.entries.is_empty() {
+            self.expiry_queue.clear();
+        }
     }
     fn remove_key(&mut self, k: &str) -> Option<KvEntry> {
         let old = self.entries.remove(k)?;
         self.sorted_keys.remove(k);
         self.total_bytes = self.total_bytes.saturating_sub(k.len() + old.value.len());
+        if self.entries.is_empty() {
+            self.expiry_queue.clear();
+        }
         Some(old)
     }
     fn upsert(
@@ -2236,7 +2263,7 @@ impl KvBucket {
             self.entries.len(),
             self.next_version.saturating_add(1).max(1),
         );
-        match self.entries.entry(key) {
+        let expiry_key = match self.entries.entry(key) {
             Entry::Occupied(mut o) => {
                 let proj = self
                     .total_bytes
@@ -2255,6 +2282,7 @@ impl KvBucket {
                     expires_at_ms: exp,
                     version: ver,
                 };
+                exp.map(|e| (e, o.key().clone()))
             }
             Entry::Vacant(v) => {
                 if len >= lim.max_entries_per_store {
@@ -2273,12 +2301,17 @@ impl KvBucket {
                 self.total_bytes = proj;
                 self.next_version = ver;
                 self.sorted_keys.insert(v.key().clone());
+                let exp_key = exp.map(|e| (e, v.key().clone()));
                 v.insert(KvEntry {
                     value,
                     expires_at_ms: exp,
                     version: ver,
                 });
+                exp_key
             }
+        };
+        if let Some((expires_at_ms, k)) = expiry_key {
+            self.push_expiry(expires_at_ms, ver, k);
         }
         Ok(ver)
     }

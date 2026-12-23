@@ -38,13 +38,13 @@ use std::any::Any;
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::time::{Duration, Instant};
 use tokio::sync::{Semaphore, mpsc, watch};
 use wasmtime::component::{Component as WasmComponent, Instance, Linker};
 use wasmtime::{
-    Cache, CacheConfig, Config, Engine, InstanceAllocationStrategy, PoolingAllocationConfig, Store,
-    Trap, UpdateDeadline,
+    Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy,
+    PoolingAllocationConfig, Store, Trap, UpdateDeadline,
 };
 
 pub type WasmEventDropHook = Arc<dyn Fn(&str) + Send + Sync + 'static>;
@@ -848,18 +848,115 @@ fn contextualize_wasmtime_error(
     }
     WasmHostError::Wasmtime(err).with_context(ctx)
 }
-fn spawn_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
-    let (interval, weak) = (interval.max(Duration::from_nanos(1)), engine.weak());
-    let _ = std::thread::Builder::new()
-        .name("cordis-wasm-epoch-ticker".to_owned())
-        .spawn(move || {
-            loop {
-                std::thread::sleep(interval);
-                let Some(e) = weak.upgrade() else { break };
-                tick_epoch.fetch_add(1, Ordering::Release);
-                e.increment_epoch();
-            }
+struct EpochTickerEntry {
+    engine: EngineWeak,
+    tick_epoch: Arc<AtomicU64>,
+    interval: Duration,
+    next_tick: Instant,
+}
+struct EpochTickerRegistry {
+    entries: Vec<EpochTickerEntry>,
+    generation: u64,
+}
+struct SharedEpochTicker {
+    registry: Mutex<EpochTickerRegistry>,
+    notify: Condvar,
+}
+static SHARED_EPOCH_TICKER: OnceLock<Arc<SharedEpochTicker>> = OnceLock::new();
+fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
+    SHARED_EPOCH_TICKER.get_or_init(|| {
+        let state = Arc::new(SharedEpochTicker {
+            registry: Mutex::new(EpochTickerRegistry {
+                entries: Vec::new(),
+                generation: 0,
+            }),
+            notify: Condvar::new(),
         });
+        let worker_state = Arc::clone(&state);
+        let _ = std::thread::Builder::new()
+            .name("cordis-wasm-epoch-ticker".to_owned())
+            .spawn(move || {
+                let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
+                let mut to_drop: Vec<Engine> = Vec::new();
+                loop {
+                    let (gen_before, earliest) = {
+                        let mut guard = worker_state
+                            .registry
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let now = Instant::now();
+                        let mut earliest: Option<Instant> = None;
+                        guard.entries.retain_mut(|entry| {
+                            let Some(engine) = entry.engine.upgrade() else {
+                                return false;
+                            };
+                            if now >= entry.next_tick {
+                                entry.next_tick = now + entry.interval;
+                                to_tick.push((engine, Arc::clone(&entry.tick_epoch)));
+                            } else {
+                                to_drop.push(engine);
+                            }
+                            earliest = Some(match earliest {
+                                Some(cur) => cur.min(entry.next_tick),
+                                None => entry.next_tick,
+                            });
+                            true
+                        });
+                        (guard.generation, earliest)
+                    };
+                    for (engine, tick_epoch) in to_tick.drain(..) {
+                        tick_epoch.fetch_add(1, Ordering::Release);
+                        engine.increment_epoch();
+                    }
+                    to_drop.clear();
+                    let guard = worker_state
+                        .registry
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.generation != gen_before {
+                        continue;
+                    }
+                    match earliest {
+                        None => {
+                            drop(
+                                worker_state
+                                    .notify
+                                    .wait(guard)
+                                    .unwrap_or_else(|e| e.into_inner()),
+                            );
+                        }
+                        Some(deadline) => {
+                            let now = Instant::now();
+                            if deadline > now {
+                                drop(
+                                    worker_state
+                                        .notify
+                                        .wait_timeout(
+                                            guard,
+                                            deadline.saturating_duration_since(now),
+                                        )
+                                        .unwrap_or_else(|e| e.into_inner()),
+                                );
+                            }
+                        }
+                    }
+                }
+            });
+        state
+    })
+}
+fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) {
+    let interval = interval.max(Duration::from_nanos(1));
+    let ticker = shared_epoch_ticker();
+    let mut guard = ticker.registry.lock().unwrap_or_else(|e| e.into_inner());
+    guard.entries.push(EpochTickerEntry {
+        engine: engine.weak(),
+        tick_epoch,
+        interval,
+        next_tick: Instant::now() + interval,
+    });
+    guard.generation = guard.generation.wrapping_add(1);
+    ticker.notify.notify_one();
 }
 fn config_value_to_wasm(v: ConfigValue, nodes: &mut Vec<WasmConfigValue>) -> WasmConfigValue {
     match v {
@@ -1206,7 +1303,7 @@ fn build_engine_components(
     v2::Plugin::add_to_linker::<_, wasmtime::component::HasSelf<_>>(&mut linker, |s| s)?;
     let tick_epoch = Arc::new(AtomicU64::new(0));
     if let Some(interval) = limits.epoch_tick_interval {
-        spawn_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
+        register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval);
     }
     Ok(BuiltEngineComponents {
         engine,
@@ -1718,6 +1815,20 @@ impl WasmPluginLoader {
         self.compile_count.load(Ordering::Acquire)
     }
     #[doc(hidden)]
+    pub fn tick_epoch(&self) -> u64 {
+        self.tick_epoch.load(Ordering::Acquire)
+    }
+    #[doc(hidden)]
+    pub fn shared_epoch_ticker_entry_count() -> usize {
+        SHARED_EPOCH_TICKER.get().map_or(0, |t| {
+            t.registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entries
+                .len()
+        })
+    }
+    #[doc(hidden)]
     pub fn in_flight_len(&self) -> usize {
         self.lock_in_flight().len()
     }
@@ -2002,6 +2113,16 @@ impl WasmPluginLoader {
         }
         Ok(v.signer_key_id)
     }
+    fn check_wasm_bytes_len(&self, name: &str, bytes: &[u8]) -> Result<(), WasmHostError> {
+        if bytes.len() > self.limits.max_wasm_module_bytes {
+            return Err(WasmHostError::PayloadTooLarge {
+                actual_bytes: bytes.len(),
+                max_bytes: self.limits.max_wasm_module_bytes,
+            }
+            .with_context(WasmErrorContext::new(name, WasmLifecycleStage::Compile)));
+        }
+        Ok(())
+    }
     fn compile_verified_bytes_inner(
         &self,
         name: String,
@@ -2009,6 +2130,7 @@ impl WasmPluginLoader {
         digest: Blake3Hash,
         signer: Option<Blake3Hash>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        self.check_wasm_bytes_len(&name, bytes)?;
         if let Some(c) = self.lock_cache().get(&digest) {
             return Ok(Self::build_compiled(name, digest, signer, c));
         }
@@ -2028,6 +2150,7 @@ impl WasmPluginLoader {
         digest: Blake3Hash,
         signer: Option<Blake3Hash>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        self.check_wasm_bytes_len(&name, &bytes)?;
         if let Some(c) = self.lock_cache().get(&digest) {
             return Ok(Self::build_compiled(name, digest, signer, c));
         }
@@ -2103,7 +2226,9 @@ impl WasmPluginLoader {
         name: impl Into<String>,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let (name, digest) = (name.into(), blake3_hash(bytes));
+        let name = name.into();
+        self.check_wasm_bytes_len(&name, bytes)?;
+        let digest = blake3_hash(bytes);
         if self.trust_policy == WasmTrustPolicy::Strict {
             self.record_ledger_event("wasm.rejected", &name, digest, None);
             return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
@@ -2116,6 +2241,7 @@ impl WasmPluginLoader {
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
+        self.check_wasm_bytes_len(&name, &bytes)?;
         let (bytes, digest) = hash_bytes_async(&name, bytes).await?;
         if self.trust_policy == WasmTrustPolicy::Strict {
             self.record_ledger_event("wasm.rejected", &name, digest, None);
@@ -2159,7 +2285,9 @@ impl WasmPluginLoader {
         bytes: &[u8],
         env: &WasmSignatureEnvelope,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
-        let (name, digest) = (name.into(), blake3_hash(bytes));
+        let name = name.into();
+        self.check_wasm_bytes_len(&name, bytes)?;
+        let digest = blake3_hash(bytes);
         let v = self.verify_envelope_sync(&name, digest, env)?;
         self.compile_verified_bytes_inner(name, bytes, v.digest, v.signer_key_id)
     }
@@ -2170,6 +2298,7 @@ impl WasmPluginLoader {
         env: WasmSignatureEnvelope,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = name.into();
+        self.check_wasm_bytes_len(&name, &bytes)?;
         let (ts, key_id, exp) = (Arc::clone(&self.trust_store), env.key_id, name.clone());
         let (bytes, digest, res) = tokio::task::spawn_blocking(move || {
             let d = blake3_hash(&bytes);
@@ -2314,6 +2443,8 @@ impl WasmPluginLoader {
         m: &WasmPluginManifest,
         bytes: &[u8],
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
+        let name = resolve_manifest_plugin_name(m, None);
+        self.check_wasm_bytes_len(&name, bytes)?;
         let v = verify_manifest_integrity_with_known_digest(
             m,
             bytes,
@@ -2322,7 +2453,6 @@ impl WasmPluginLoader {
             self.trust_store.as_ref(),
             self.ledger.as_ref(),
         )?;
-        let name = resolve_manifest_plugin_name(m, None);
         let signer = self.prepare_manifest_bytes(m, &name, v)?;
         self.compile_verified_bytes_inner(name, bytes, v.digest, signer)
     }
@@ -2332,6 +2462,7 @@ impl WasmPluginLoader {
         bytes: Vec<u8>,
     ) -> Result<CompiledWasmPlugin, WasmHostError> {
         let name = resolve_manifest_plugin_name(m, None);
+        self.check_wasm_bytes_len(&name, &bytes)?;
         let (bytes, v) = self.verify_manifest_async(&name, m, bytes, None).await?;
         let signer = self.prepare_manifest_bytes(m, &name, v)?;
         self.compile_verified_bytes_async_inner(name, bytes, v.digest, signer)
