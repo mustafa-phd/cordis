@@ -399,3 +399,100 @@ mod ssrf {
     }
   }
 }
+
+mod headers_delta {
+  use std::collections::BTreeMap;
+
+  use cordis_http::HttpHeaders;
+  use cordis_http::config::{from_postcard_bytes, to_postcard_bytes};
+
+  #[test]
+  fn shared_arc_delta_overlay_set_append_remove_eq_and_serde() {
+    let mut base = HttpHeaders::new();
+    base.set("X-Base", "v1");
+    base.append("X-Multi", "a");
+    base.set("X-Remove", "gone");
+    base.set("X-Keep", "stay");
+
+    let shared_ref = base.clone();
+    let mut overlay = base.clone();
+
+    // Mutating overlay while shared must not affect base or shared_ref.
+    overlay.set("X-Base", "v2");
+    overlay.append("X-Multi", "b");
+    assert_eq!(overlay.remove("X-Remove"), Some(vec!["gone".to_owned()]));
+    assert_eq!(overlay.remove("X-Remove"), None);
+    assert_eq!(overlay.remove("X-Nonexistent"), None);
+    overlay.set("X-Added", "new");
+    overlay.append("X-New-Multi", "m1");
+    overlay.append("X-New-Multi", "m2");
+    assert_eq!(overlay.remove("X-New-Multi"), Some(vec!["m1".to_owned(), "m2".to_owned()]));
+    assert_eq!(overlay.remove("X-New-Multi"), None);
+
+    // Base remains completely unchanged.
+    assert_eq!(base, shared_ref);
+    assert_eq!(base.len(), 4);
+    assert_eq!(base.get("x-base"), Some("v1"));
+    assert_eq!(base.get_all("x-multi"), &["a".to_owned()]);
+    assert!(base.contains("x-remove"));
+    assert!(!base.contains("x-added"));
+
+    // Overlay reflects all delta mutations and tombstones.
+    assert_eq!(overlay.len(), 4);
+    assert!(!overlay.is_empty());
+    assert_eq!(overlay.get("X-Base"), Some("v2"));
+    assert_eq!(overlay.get_all("X-Multi"), &["a".to_owned(), "b".to_owned()]);
+    assert!(!overlay.contains("x-remove"));
+    assert_eq!(overlay.get("x-remove"), None);
+    assert!(overlay.get_all("x-remove").is_empty());
+    assert_eq!(overlay.get("x-added"), Some("new"));
+    assert_eq!(overlay.get("x-keep"), Some("stay"));
+
+    // Re-appending a tombstoned key starts fresh without base value.
+    overlay.append("X-Remove", "reborn");
+    assert_eq!(overlay.get_all("x-remove"), &["reborn".to_owned()]);
+    assert_eq!(overlay.len(), 5);
+    assert_eq!(overlay.remove("x-remove"), Some(vec!["reborn".to_owned()]));
+    assert_eq!(overlay.len(), 4);
+
+    // Equivalence with a freshly constructed flat HttpHeaders.
+    let mut flat = HttpHeaders::new();
+    flat.set("x-base", "v2");
+    flat.append("x-multi", "a");
+    flat.append("x-multi", "b");
+    flat.set("x-keep", "stay");
+    flat.set("x-added", "new");
+    assert_eq!(overlay, flat);
+    assert_eq!(flat, overlay);
+
+    let mut overlay_items: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in overlay.iter() {
+      overlay_items.entry(k.to_owned()).or_default().push(v.to_owned());
+    }
+    let mut flat_items: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for (k, v) in flat.iter() {
+      flat_items.entry(k.to_owned()).or_default().push(v.to_owned());
+    }
+    assert_eq!(overlay_items, flat_items);
+
+    // JSON & postcard round-trips materialize the exact live entries without tombstones.
+    let json = serde_json::to_string(&overlay).unwrap();
+    assert!(!json.contains("x-remove"), "tombstoned key leaked into JSON: {json}");
+    let from_json: HttpHeaders = serde_json::from_str(&json).unwrap();
+    assert_eq!(from_json, overlay);
+    assert_eq!(from_json, flat);
+
+    let pc = to_postcard_bytes(&overlay).unwrap();
+    let from_pc: HttpHeaders = from_postcard_bytes(&pc).unwrap();
+    assert_eq!(from_pc, overlay);
+
+    // Removing all keys leaves overlay empty.
+    for k in ["x-base", "x-multi", "x-keep", "x-added"] {
+      assert!(overlay.remove(k).is_some());
+    }
+    assert!(overlay.is_empty());
+    assert_eq!(overlay.len(), 0);
+    assert_eq!(overlay, HttpHeaders::new());
+    assert_eq!(overlay.iter().count(), 0);
+  }
+}

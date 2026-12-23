@@ -1889,3 +1889,159 @@ mod multipart {
     assert_eq!(got_retry_body, expected_bytes.as_ref());
   }
 }
+
+mod headers_delta_and_config_view {
+  use std::sync::{Arc, Mutex};
+
+  use cordis_core::{Context, EventOptions};
+  use cordis_fs::Fs;
+  use cordis_http::{FetchFuture, FetchInit, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, HttpResponse, HttpTransport, ProxyConfig, RequestConfig, RetryConfig};
+  use url::Url;
+
+  struct CaptureTransport {
+    last_headers: Mutex<Option<HttpHeaders>>,
+    last_timeout: Mutex<Option<u64>>,
+  }
+  impl CaptureTransport {
+    fn new() -> Self {
+      Self { last_headers: Mutex::new(None), last_timeout: Mutex::new(None) }
+    }
+    fn take_headers(&self) -> HttpHeaders {
+      self.last_headers.lock().unwrap().take().expect("transport was called")
+    }
+    fn last_timeout(&self) -> Option<u64> {
+      *self.last_timeout.lock().unwrap()
+    }
+  }
+  impl HttpTransport for CaptureTransport {
+    fn fetch(&self, url: Url, init: FetchInit) -> FetchFuture {
+      *self.last_headers.lock().unwrap() = Some(init.headers);
+      *self.last_timeout.lock().unwrap() = init.headers_timeout;
+      Box::pin(async move { Ok(HttpResponse::new(200, "OK", "ok").with_url(url.as_str())) })
+    }
+  }
+
+  fn make_client(n_headers: usize, extra_patch: HeaderPatch, auto_decompress: Option<bool>) -> (Context, Http, Arc<CaptureTransport>) {
+    let mut patch = HeaderPatch::new();
+    for i in 0..n_headers {
+      patch.push_set(format!("x-default-{i}"), format!("val-{i}"));
+    }
+    patch.extend_from(&extra_patch);
+    let cfg = HttpConfig { base_url: Some("http://example.test".into()), headers: patch, timeout: Some(5_000), auto_decompress, ..HttpConfig::default() };
+    let ctx = Context::new();
+    let transport = Arc::new(CaptureTransport::new());
+    let http = Http::register_with(&ctx, cfg, Arc::new(Fs::new()), Arc::clone(&transport) as Arc<dyn HttpTransport>).unwrap();
+    (ctx, http, transport)
+  }
+
+  #[tokio::test]
+  async fn borrowed_config_view_and_delta_headers_cover_defaults_overrides_and_auto_decompress_edges() {
+    for n in [4usize, 64] {
+      let (_ctx, http, transport) = make_client(n, HeaderPatch::new(), None);
+
+      // 1. Default GET uses pre-baked accept-encoding and preserves all N base headers.
+      http.get("/a").send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.len(), n + 1);
+      assert!(h.contains("accept-encoding"));
+      assert_eq!(h.get("x-default-0"), Some("val-0"));
+      assert_eq!(h.get(&format!("x-default-{}", n - 1)), Some(format!("val-{}", n - 1).as_str()));
+
+      // 2. Typed JSON POST injects content-type into delta without clobbering base headers.
+      http.post("/b").json(&serde_json::json!({"ok": true})).send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.len(), n + 2);
+      assert_eq!(h.get("content-type"), Some("application/json"));
+      assert!(h.contains("accept-encoding"));
+
+      // 3. Per-request timeout override reuses pre-baked headers and updates timeout.
+      http.get("/c").timeout(1234).send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(transport.last_timeout(), Some(1234));
+      assert_eq!(h.len(), n + 1);
+      assert!(h.contains("accept-encoding"));
+
+      // 4. Per-request Set, Append over base key, and Omit of base key.
+      http.get("/d").header("x-override", "yes").append_header("x-default-0", "extra").omit_header("x-default-1").send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.get("x-override"), Some("yes"));
+      assert_eq!(h.get_all("x-default-0"), &["val-0".to_owned(), "extra".to_owned()]);
+      assert!(!h.contains("x-default-1"));
+      assert!(h.contains("accept-encoding"));
+      assert_eq!(h.len(), n + 1);
+
+      // 5. Per-request Range or Accept-Encoding suppresses auto accept-encoding.
+      http.get("/e").header("range", "bytes=0-10").send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.get("range"), Some("bytes=0-10"));
+      assert!(!h.contains("accept-encoding"));
+
+      http.get("/f").header("accept-encoding", "identity").send().await.unwrap();
+      let h = transport.take_headers();
+      assert_eq!(h.get("accept-encoding"), Some("identity"));
+
+      // 6. Per-request auto_decompress(false) omits accept-encoding.
+      http.get("/g").auto_decompress(false).send().await.unwrap();
+      let h = transport.take_headers();
+      assert!(!h.contains("accept-encoding"));
+      assert_eq!(h.len(), n);
+    }
+
+    // 7. Omitting a base Range or Accept-Encoding re-enables automatic Accept-Encoding.
+    let (_ctx, http, transport) = make_client(4, HeaderPatch::new().set("range", "bytes=0-1"), None);
+    http.get("/with-base-range").send().await.unwrap();
+    let h = transport.take_headers();
+    assert!(!h.contains("accept-encoding"));
+    http.get("/omit-base-range").omit_header("range").send().await.unwrap();
+    let h = transport.take_headers();
+    assert!(!h.contains("range"));
+    assert!(h.contains("accept-encoding"));
+
+    // 8. Per-request auto_decompress(true) over base auto_decompress(false) adds accept-encoding.
+    let (_ctx, http, transport) = make_client(4, HeaderPatch::new(), Some(false));
+    http.get("/base-off").send().await.unwrap();
+    assert!(!transport.take_headers().contains("accept-encoding"));
+    http.get("/req-on").auto_decompress(true).send().await.unwrap();
+    assert!(transport.take_headers().contains("accept-encoding"));
+  }
+
+  #[tokio::test]
+  async fn per_request_validation_preserves_error_paths_and_fetch_hook_materializes_config() {
+    let (ctx, http, _transport) = make_client(8, HeaderPatch::new(), None);
+
+    let err_url = http.request("/x", RequestConfig::new().base_url("ftp://bad.example")).await.unwrap_err();
+    assert_eq!(err_url.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err_url.message().contains("base_url"));
+
+    let err_hdr = http.get("/x").header("bad header", "v").send().await.unwrap_err();
+    assert_eq!(err_hdr.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err_hdr.message().contains("headers.bad header"));
+
+    let err_retry = http.get("/x").retry(RetryConfig { delay: Some(1_000), max_delay: Some(100), ..Default::default() }).send().await.unwrap_err();
+    assert_eq!(err_retry.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err_retry.message().contains("retry.max_delay"));
+
+    let err_proxy = http.get("/x").proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("10.0.0.0/33")).send().await.unwrap_err();
+    assert_eq!(err_proxy.code(), Some(HttpErrorCode::ConfigError));
+    assert!(err_proxy.message().contains("proxy.no_proxy"));
+
+    // Register an HttpFetchEvent hook and verify it sees the merged config.
+    let seen_timeout = Arc::new(Mutex::new(None));
+    let seen_timeout_cb = Arc::clone(&seen_timeout);
+    let _disp = ctx
+      .events()
+      .on_cascade_async::<HttpFetchEvent, _>(
+        move |payload, next| {
+          let seen = Arc::clone(&seen_timeout_cb);
+          Box::pin(async move {
+            *seen.lock().unwrap() = payload.config.timeout;
+            next().await
+          })
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+    http.get("/hooked").timeout(4321).send().await.unwrap();
+    assert_eq!(*seen_timeout.lock().unwrap(), Some(4321));
+  }
+}

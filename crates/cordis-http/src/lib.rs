@@ -23,7 +23,7 @@ use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
 use std::future::Future;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -136,17 +136,49 @@ fn lower_key<'a>(k: &'a str, buf: &'a mut [u8; 64]) -> Cow<'a, str> {
   }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+fn into_lower(mut s: String) -> String {
+  if s.bytes().any(|b| b.is_ascii_uppercase()) {
+    s.make_ascii_lowercase();
+  }
+  s
+}
+
+#[derive(Debug, Clone, Default)]
 pub struct HttpHeaders {
   entries: Arc<HashMap<String, Vec<String>>>,
+  #[allow(clippy::box_collection)]
+  delta: Option<Box<HashMap<String, Option<Vec<String>>>>>,
 }
+impl PartialEq for HttpHeaders {
+  fn eq(&self, other: &Self) -> bool {
+    if self.delta.is_none() && other.delta.is_none() {
+      return Arc::ptr_eq(&self.entries, &other.entries) || self.entries == other.entries;
+    }
+    if self.len() != other.len() {
+      return false;
+    }
+    self.live_entries().all(|(k, vs)| other.get_raw(k) == Some(vs))
+  }
+}
+impl Eq for HttpHeaders {}
 impl Serialize for HttpHeaders {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+    struct Entries<'a>(&'a HttpHeaders);
+    impl Serialize for Entries<'_> {
+      fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let mut m = s.serialize_map(Some(self.0.len()))?;
+        for (k, vs) in self.0.live_entries() {
+          m.serialize_entry(k, vs)?;
+        }
+        m.end()
+      }
+    }
     #[derive(Serialize)]
     struct W<'a> {
-      entries: &'a HashMap<String, Vec<String>>,
+      entries: Entries<'a>,
     }
-    W { entries: &self.entries }.serialize(s)
+    W { entries: Entries(self) }.serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for HttpHeaders {
@@ -156,47 +188,113 @@ impl<'de> Deserialize<'de> for HttpHeaders {
       #[serde(default)]
       entries: HashMap<String, Vec<String>>,
     }
-    Ok(Self { entries: Arc::new(W::deserialize(d)?.entries) })
+    Ok(Self { entries: Arc::new(W::deserialize(d)?.entries), delta: None })
   }
 }
 impl HttpHeaders {
   pub fn new() -> Self {
     Self::default()
   }
+  fn get_raw(&self, lower_k: &str) -> Option<&[String]> {
+    if let Some(delta) = &self.delta
+      && let Some(entry) = delta.get(lower_k)
+    {
+      return entry.as_deref();
+    }
+    self.entries.get(lower_k).map(Vec::as_slice)
+  }
+  fn live_entries(&self) -> impl Iterator<Item = (&str, &[String])> {
+    let base = self.entries.iter().filter(|(k, _)| self.delta.as_ref().is_none_or(|d| !d.contains_key(k.as_str()))).map(|(k, vs)| (k.as_str(), vs.as_slice()));
+    let overlay = self.delta.iter().flat_map(|d| d.iter()).filter_map(|(k, opt)| opt.as_deref().map(|vs| (k.as_str(), vs)));
+    base.chain(overlay)
+  }
   pub fn is_empty(&self) -> bool {
-    self.entries.is_empty()
+    self.len() == 0
   }
   pub fn len(&self) -> usize {
-    self.entries.len()
+    let Some(delta) = &self.delta else {
+      return self.entries.len();
+    };
+    let mut n = self.entries.len();
+    for (k, opt) in delta.iter() {
+      match (self.entries.contains_key(k), opt.is_some()) {
+        (false, true) => n += 1,
+        (true, false) => n -= 1,
+        _ => {}
+      }
+    }
+    n
+  }
+  fn set_lower(&mut self, k: String, v: String) {
+    if self.delta.is_none()
+      && let Some(map) = Arc::get_mut(&mut self.entries)
+    {
+      map.insert(k, vec![v]);
+    } else {
+      self.delta.get_or_insert_with(Default::default).insert(k, Some(vec![v]));
+    }
   }
   pub fn set(&mut self, k: impl Into<String>, v: impl Into<String>) {
-    Arc::make_mut(&mut self.entries).insert(k.into().to_ascii_lowercase(), vec![v.into()]);
+    self.set_lower(into_lower(k.into()), v.into());
   }
   pub fn with(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
     self.set(k, v);
     self
   }
+  pub(crate) fn append_lower(&mut self, k: impl Into<String>, v: impl Into<String>) {
+    let (k, v) = (k.into(), v.into());
+    if self.delta.is_none()
+      && let Some(map) = Arc::get_mut(&mut self.entries)
+    {
+      map.entry(k).or_default().push(v);
+      return;
+    }
+    let delta = self.delta.get_or_insert_with(Default::default);
+    if let Some(slot) = delta.get_mut(&k) {
+      match slot {
+        Some(vs) => vs.push(v),
+        None => *slot = Some(vec![v]),
+      }
+    } else {
+      let mut vs = self.entries.get(&k).cloned().unwrap_or_default();
+      vs.push(v);
+      delta.insert(k, Some(vs));
+    }
+  }
   pub fn append(&mut self, k: impl Into<String>, v: impl Into<String>) {
-    Arc::make_mut(&mut self.entries).entry(k.into().to_ascii_lowercase()).or_default().push(v.into());
+    self.append_lower(into_lower(k.into()), v);
   }
   pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
     let mut b = [0u8; 64];
-    Arc::make_mut(&mut self.entries).remove(lower_key(k, &mut b).as_ref())
+    let lk = lower_key(k, &mut b);
+    if self.delta.is_none()
+      && let Some(map) = Arc::get_mut(&mut self.entries)
+    {
+      return map.remove(lk.as_ref());
+    }
+    if let Some(delta) = &mut self.delta
+      && let Some(slot) = delta.get_mut(lk.as_ref())
+    {
+      return if self.entries.contains_key(lk.as_ref()) { slot.take() } else { delta.remove(lk.as_ref()).flatten() };
+    }
+    let prev = self.entries.get(lk.as_ref())?.clone();
+    self.delta.get_or_insert_with(Default::default).insert(lk.into_owned(), None);
+    Some(prev)
   }
   pub fn contains(&self, k: &str) -> bool {
     let mut b = [0u8; 64];
-    self.entries.contains_key(lower_key(k, &mut b).as_ref())
+    self.get_raw(lower_key(k, &mut b).as_ref()).is_some()
   }
   pub fn get(&self, k: &str) -> Option<&str> {
     let mut b = [0u8; 64];
-    self.entries.get(lower_key(k, &mut b).as_ref()).and_then(|v| v.first()).map(String::as_str)
+    self.get_raw(lower_key(k, &mut b).as_ref()).and_then(|v| v.first()).map(String::as_str)
   }
   pub fn get_all(&self, k: &str) -> &[String] {
     let mut b = [0u8; 64];
-    self.entries.get(lower_key(k, &mut b).as_ref()).map_or(&[], Vec::as_slice)
+    self.get_raw(lower_key(k, &mut b).as_ref()).unwrap_or(&[])
   }
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    self.entries.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
+    self.live_entries().flat_map(|(k, vs)| vs.iter().map(move |v| (k, v.as_str())))
   }
 }
 
@@ -426,11 +524,117 @@ impl ResolvedProxy {
   }
 }
 
+enum NoProxyRule<'a> {
+  Wildcard,
+  Cidr(IpAddr, u8),
+  Ip(IpAddr, Option<u16>),
+  Domain(&'a str, Option<u16>),
+}
+fn parse_no_proxy_port(raw: &str, entry: &str) -> Result<u16, String> {
+  raw.parse::<u16>().ok().filter(|&p| p > 0).ok_or_else(|| format!("invalid port in no_proxy entry '{entry}'"))
+}
+fn parse_no_proxy_entry(entry: &str) -> Result<NoProxyRule<'_>, String> {
+  if entry == "*" {
+    return Ok(NoProxyRule::Wildcard);
+  }
+  if let Some((addr_s, pfx_s)) = entry.split_once('/') {
+    let addr_s = addr_s.strip_prefix('[').and_then(|s| s.strip_suffix(']')).unwrap_or(addr_s);
+    let net: IpAddr = addr_s.parse().map_err(|_| format!("invalid CIDR address in no_proxy entry '{entry}'"))?;
+    let pfx: u8 = pfx_s.parse().map_err(|_| format!("invalid CIDR prefix in no_proxy entry '{entry}'"))?;
+    let max_pfx = if net.is_ipv4() { 32 } else { 128 };
+    if pfx > max_pfx {
+      return Err(format!("CIDR prefix /{pfx} out of range in no_proxy entry '{entry}'"));
+    }
+    return Ok(NoProxyRule::Cidr(net, pfx));
+  }
+  if let Some(after_open) = entry.strip_prefix('[') {
+    let Some((ip_s, rest)) = after_open.split_once(']') else {
+      return Err(format!("unclosed IPv6 bracket in no_proxy entry '{entry}'"));
+    };
+    let ip: Ipv6Addr = ip_s.parse().map_err(|_| format!("invalid IPv6 address in no_proxy entry '{entry}'"))?;
+    let port = if rest.is_empty() {
+      None
+    } else if let Some(p_s) = rest.strip_prefix(':') {
+      Some(parse_no_proxy_port(p_s, entry)?)
+    } else {
+      return Err(format!("invalid suffix after IPv6 address in no_proxy entry '{entry}'"));
+    };
+    return Ok(NoProxyRule::Ip(IpAddr::V6(ip), port));
+  }
+  if let Ok(ip) = entry.parse::<Ipv6Addr>() {
+    return Ok(NoProxyRule::Ip(IpAddr::V6(ip), None));
+  }
+  let (host_part, port) = if let Some((h, p_s)) = entry.rsplit_once(':') {
+    if h.contains(':') {
+      return Err(format!("invalid IPv6 or port in no_proxy entry '{entry}'"));
+    }
+    (h, Some(parse_no_proxy_port(p_s, entry)?))
+  } else {
+    (entry, None)
+  };
+  if let Ok(ip) = host_part.parse::<Ipv4Addr>() {
+    return Ok(NoProxyRule::Ip(IpAddr::V4(ip), port));
+  }
+  let domain = host_part.trim_start_matches('.').trim_end_matches('.');
+  if domain.is_empty() || domain.bytes().any(|b| b.is_ascii_whitespace() || b.is_ascii_control()) {
+    return Err(format!("invalid host in no_proxy entry '{entry}'"));
+  }
+  Ok(NoProxyRule::Domain(domain, port))
+}
+fn validate_no_proxy(rules: &str) -> Result<(), String> {
+  for entry in rules.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let _ = parse_no_proxy_entry(entry)?;
+  }
+  Ok(())
+}
+fn cidr_matches(net: IpAddr, prefix: u8, target: IpAddr) -> bool {
+  match (net, target) {
+    (IpAddr::V4(n), IpAddr::V4(t)) => prefix == 0 || (u32::from(n) ^ u32::from(t)) >> (32 - prefix) == 0,
+    (IpAddr::V6(n), IpAddr::V6(t)) => prefix == 0 || (u128::from(n) ^ u128::from(t)) >> (128 - prefix) == 0,
+    _ => false,
+  }
+}
+fn host_matches_domain(host: &str, domain: &str) -> bool {
+  if host.len() == domain.len() {
+    host.eq_ignore_ascii_case(domain)
+  } else if host.len() > domain.len() {
+    let split = host.len() - domain.len();
+    host.as_bytes()[split - 1] == b'.' && host[split..].eq_ignore_ascii_case(domain)
+  } else {
+    false
+  }
+}
+fn matches_no_proxy(rules: &str, url: &Url) -> bool {
+  let Some(raw_host) = url.host_str() else {
+    return false;
+  };
+  let host = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw_host).trim_end_matches('.');
+  let target_port = url.port_or_known_default();
+  let target_ip = host.parse::<IpAddr>().ok();
+  for entry in rules.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+    let Ok(rule) = parse_no_proxy_entry(entry) else {
+      continue;
+    };
+    let matched = match rule {
+      NoProxyRule::Wildcard => true,
+      NoProxyRule::Cidr(net, pfx) => target_ip.is_some_and(|ip| cidr_matches(net, pfx, ip)),
+      NoProxyRule::Ip(ip, port) => port.is_none_or(|p| Some(p) == target_port) && target_ip == Some(ip),
+      NoProxyRule::Domain(dom, port) => port.is_none_or(|p| Some(p) == target_port) && host_matches_domain(host, dom),
+    };
+    if matched {
+      return true;
+    }
+  }
+  false
+}
+
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ProxyConfig {
   pub http_proxy: Option<String>,
   pub https_proxy: Option<String>,
   pub all_proxy: Option<String>,
+  #[serde(default)]
+  pub no_proxy: Option<String>,
 }
 impl fmt::Debug for ProxyConfig {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -438,6 +642,7 @@ impl fmt::Debug for ProxyConfig {
       .field("http_proxy", &self.http_proxy.as_deref().map(sanitize_url))
       .field("https_proxy", &self.https_proxy.as_deref().map(sanitize_url))
       .field("all_proxy", &self.all_proxy.as_deref().map(sanitize_url))
+      .field("no_proxy", &self.no_proxy)
       .finish()
   }
 }
@@ -458,6 +663,10 @@ impl ProxyConfig {
     self.https_proxy = Some(url.into());
     self
   }
+  pub fn with_no_proxy(mut self, rules: impl Into<String>) -> Self {
+    self.no_proxy = Some(rules.into());
+    self
+  }
   pub fn from_env() -> Self {
     #[cfg(not(target_arch = "wasm32"))]
     return Self::from_env_with(|k| std::env::var(k).ok());
@@ -466,9 +675,12 @@ impl ProxyConfig {
   }
   pub fn from_env_with<F: Fn(&str) -> Option<String>>(lookup: F) -> Self {
     let pick = |u: &str, l: &str| lookup(u).or_else(|| lookup(l)).map(|v| v.trim().to_owned()).filter(|v| !v.is_empty());
-    Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy") }
+    Self { http_proxy: pick("HTTP_PROXY", "http_proxy"), https_proxy: pick("HTTPS_PROXY", "https_proxy"), all_proxy: pick("ALL_PROXY", "all_proxy"), no_proxy: pick("NO_PROXY", "no_proxy") }
   }
   pub fn resolve_for(&self, url: &Url) -> Result<Option<ResolvedProxy>, HttpError> {
+    if self.no_proxy.as_deref().is_some_and(|rules| matches_no_proxy(rules, url)) {
+      return Ok(None);
+    }
     let sel = match url.scheme() {
       "http" => self.http_proxy.as_deref().or(self.all_proxy.as_deref()),
       "https" => self.https_proxy.as_deref().or(self.all_proxy.as_deref()),
@@ -654,6 +866,9 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<(), ConfigValidat
       if let Some(s) = raw {
         ResolvedProxy::from_url(s).map_err(|e| ConfigValidationError { path: path.into(), message: e.message().to_owned() })?;
       }
+    }
+    if let Some(np) = &p.no_proxy {
+      validate_no_proxy(np).map_err(|message| ConfigValidationError { path: "proxy.no_proxy".into(), message })?;
     }
   }
   Ok(())
@@ -1829,6 +2044,7 @@ pub fn default_transport() -> Arc<dyn HttpTransport> {
 struct CachedConfig {
   config: HttpConfig,
   headers: HttpHeaders,
+  headers_auto_dec: Option<HttpHeaders>,
   retry: Option<Arc<ResolvedRetryPolicy>>,
   #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
   resolved_tls: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
@@ -1858,14 +2074,169 @@ impl CachedConfig {
         validate_tls(t)?;
       }
     }
-    let (headers, retry) = (merge_headers([&config.headers]), config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r))));
+    let headers = merge_headers([&config.headers]);
+    let headers_auto_dec = (config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range")).then(|| {
+      let mut entries = (*headers.entries).clone();
+      entries.insert("accept-encoding".to_owned(), vec![AUTO_ACCEPT_ENCODING.to_owned()]);
+      HttpHeaders { entries: Arc::new(entries), delta: None }
+    });
+    let retry = config.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
     Ok(Arc::new(Self {
       config,
       headers,
+      headers_auto_dec,
       retry,
       #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
       resolved_tls,
     }))
+  }
+}
+
+struct ResolvedRequestConfig<'a> {
+  base: &'a CachedConfig,
+  ov: Option<&'a HttpConfig>,
+  retry_override: Option<Arc<ResolvedRetryPolicy>>,
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  tls_override: Option<([u8; 32], Arc<rustls::ClientConfig>)>,
+}
+impl<'a> ResolvedRequestConfig<'a> {
+  fn resolve(base: &'a CachedConfig, ov: Option<&'a HttpConfig>) -> Result<Self, ConfigValidationError> {
+    let Some(ov) = ov else {
+      return Ok(Self {
+        base,
+        ov: None,
+        retry_override: None,
+        #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+        tls_override: None,
+      });
+    };
+    validate_http_config_non_tls(ov)?;
+    let retry_override = ov.retry.as_ref().map(|r| Arc::new(resolve_retry_policy(r)));
+    #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+    let tls_override = match &ov.tls {
+      Some(t) => {
+        let dig = t.digest();
+        if let Some((bd, bc)) = base.resolved_tls.as_ref()
+          && *bd == dig
+        {
+          Some((dig, Arc::clone(bc)))
+        } else {
+          validate_tls(t)?;
+          Some((dig, cached_http_rustls_client_config(t).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?))
+        }
+      }
+      None => None,
+    };
+    #[cfg(not(all(not(target_arch = "wasm32"), feature = "tls")))]
+    if let Some(t) = &ov.tls {
+      validate_tls(t)?;
+    }
+    Ok(Self {
+      base,
+      ov: Some(ov),
+      retry_override,
+      #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+      tls_override,
+    })
+  }
+  fn base_url(&self) -> Option<&str> {
+    self.ov.and_then(|o| o.base_url.as_deref()).or(self.base.config.base_url.as_deref())
+  }
+  fn timeout(&self) -> Option<u64> {
+    self.ov.and_then(|o| o.timeout).or(self.base.config.timeout)
+  }
+  fn connect_timeout(&self) -> Option<u64> {
+    self.ov.and_then(|o| o.connect_timeout).or(self.base.config.connect_timeout)
+  }
+  fn headers_timeout(&self) -> Option<u64> {
+    self.ov.and_then(|o| o.headers_timeout).or(self.base.config.headers_timeout)
+  }
+  fn body_timeout(&self) -> Option<u64> {
+    self.ov.and_then(|o| o.body_timeout).or(self.base.config.body_timeout)
+  }
+  fn redirect(&self) -> RedirectMode {
+    self.ov.and_then(|o| o.redirect).or(self.base.config.redirect).unwrap_or(RedirectMode::Follow)
+  }
+  fn max_redirects(&self) -> usize {
+    self.ov.and_then(|o| o.max_redirects).or(self.base.config.max_redirects).unwrap_or(DEFAULT_MAX_REDIRECTS)
+  }
+  fn effective_keep_alive(&self) -> bool {
+    self.ov.and_then(|o| o.keep_alive).or(self.base.config.keep_alive).unwrap_or(true)
+  }
+  fn effective_auto_decompress(&self) -> bool {
+    self.ov.and_then(|o| o.auto_decompress).or(self.base.config.auto_decompress).unwrap_or(true)
+  }
+  fn effective_max_body_bytes(&self) -> Option<usize> {
+    match self.ov.and_then(|o| o.max_body_bytes).or(self.base.config.max_body_bytes) {
+      Some(0) => None,
+      Some(n) => Some(n),
+      None => Some(DEFAULT_MAX_BODY_BYTES),
+    }
+  }
+  fn effective_max_decompression_ratio(&self) -> Option<usize> {
+    match self.ov.and_then(|o| o.max_decompression_ratio).or(self.base.config.max_decompression_ratio) {
+      Some(0) => None,
+      Some(n) => Some(n),
+      None => Some(DEFAULT_MAX_DECOMPRESSION_RATIO),
+    }
+  }
+  fn block_private_ips(&self) -> bool {
+    self.ov.and_then(|o| o.block_private_ips).or(self.base.config.block_private_ips).unwrap_or(false)
+  }
+  fn allow_loopback(&self) -> bool {
+    self.ov.and_then(|o| o.allow_loopback).or(self.base.config.allow_loopback).unwrap_or(false)
+  }
+  fn tls(&self) -> Option<&HttpTlsConfig> {
+    self.ov.and_then(|o| o.tls.as_ref()).or(self.base.config.tls.as_ref())
+  }
+  fn proxy(&self) -> Option<&ProxyConfig> {
+    self.ov.and_then(|o| o.proxy.as_ref()).or(self.base.config.proxy.as_ref())
+  }
+  fn retry(&self) -> Option<&ResolvedRetryPolicy> {
+    self.retry_override.as_deref().or(self.base.retry.as_deref())
+  }
+  #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+  fn resolved_tls(&self) -> Option<([u8; 32], Arc<rustls::ClientConfig>)> {
+    self.tls_override.as_ref().or(self.base.resolved_tls.as_ref()).cloned()
+  }
+  fn build_headers(&self, default_ct: Option<&str>) -> (HttpHeaders, bool) {
+    let eff_auto_dec = self.effective_auto_decompress();
+    let ov_headers = self.ov.map(|o| &o.headers).filter(|h| !h.is_empty());
+    let (mut cur_headers, auto_dec) = match ov_headers {
+      None if eff_auto_dec => match &self.base.headers_auto_dec {
+        Some(h) => (h.clone(), true),
+        None => {
+          let mut h = self.base.headers.clone();
+          let auto_dec = !h.contains("accept-encoding") && !h.contains("range");
+          if auto_dec {
+            h.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
+          }
+          (h, auto_dec)
+        }
+      },
+      None => (self.base.headers.clone(), false),
+      Some(patch) => {
+        let mut h = self.base.headers.clone();
+        patch.apply_to(&mut h);
+        let auto_dec = eff_auto_dec && !h.contains("accept-encoding") && !h.contains("range");
+        if auto_dec {
+          h.set_lower("accept-encoding".to_owned(), AUTO_ACCEPT_ENCODING.to_owned());
+        }
+        (h, auto_dec)
+      }
+    };
+    if let Some(ct) = default_ct
+      && !cur_headers.contains("content-type")
+    {
+      cur_headers.set_lower("content-type".to_owned(), ct.to_owned());
+    }
+    (cur_headers, auto_dec)
+  }
+  fn materialize_config(&self) -> HttpConfig {
+    match self.ov {
+      Some(o) => self.base.config.merge(o),
+      None => self.base.config.clone(),
+    }
   }
 }
 
@@ -1980,16 +2351,20 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let compiled = match &self.cached {
-      Ok(cached) if req_cfg.config.is_empty() => Arc::clone(cached),
-      Ok(cached) => CachedConfig::compile(cached.config.merge(&req_cfg.config), Some(cached)).map_err(|e| HttpError::config_error(e.to_string()))?,
+    let fallback_compiled;
+    let resolved = match &self.cached {
+      Ok(cached) if req_cfg.config.is_empty() => ResolvedRequestConfig::resolve(cached, None).map_err(|e| HttpError::config_error(e.to_string()))?,
+      Ok(cached) => ResolvedRequestConfig::resolve(cached, Some(&req_cfg.config)).map_err(|e| HttpError::config_error(e.to_string()))?,
       Err(err) if req_cfg.config.is_empty() => return Err(HttpError::config_error(err.to_string())),
-      Err(_) => CachedConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&req_cfg.config), None).map_err(|e| HttpError::config_error(e.to_string()))?,
+      Err(_) => {
+        fallback_compiled = CachedConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&req_cfg.config), None).map_err(|e| HttpError::config_error(e.to_string()))?;
+        ResolvedRequestConfig::resolve(&fallback_compiled, None).map_err(|e| HttpError::config_error(e.to_string()))?
+      }
     };
-    let target = resolve_url(url, compiled.config.base_url.as_deref(), &req_cfg.params)?;
+    let target = resolve_url(url, resolved.base_url(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
-    let (overall_sig, mut overall_guard) = compose_signal(compiled.config.timeout, req_cfg.signal.as_ref());
-    let policy = compiled.retry.as_deref();
+    let (overall_sig, mut overall_guard) = compose_signal(resolved.timeout(), req_cfg.signal.as_ref());
+    let policy = resolved.retry();
     let max_retries = policy.filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let mut attempt = 0u32;
     loop {
@@ -1999,7 +2374,7 @@ impl Http {
       } else {
         body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
       };
-      let res = self.fetch_single_attempt(&method, &target, attempt_body, &compiled, &req_cfg, overall_sig.as_ref()).await;
+      let res = self.fetch_single_attempt(&method, &target, attempt_body, &resolved, &req_cfg, overall_sig.as_ref()).await;
       let Some(p) = policy.filter(|_| attempt < max_retries) else {
         return attach_guard(res, overall_guard.take());
       };
@@ -2018,53 +2393,44 @@ impl Http {
     }
   }
   async fn fetch_single_attempt(
-    &self, method: &str, initial_url: &Url, initial_body: RequestBody, compiled: &Arc<CachedConfig>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
+    &self, method: &str, initial_url: &Url, initial_body: RequestBody, resolved: &ResolvedRequestConfig<'_>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
   ) -> Result<HttpResponse, HttpError> {
-    let cfg = &compiled.config;
-    let mut cur_headers = compiled.headers.clone();
-    if let Some(ct) = initial_body.default_content_type()
-      && !cur_headers.contains("content-type")
-    {
-      cur_headers.set("content-type", ct);
-    }
-    let auto_dec = cfg.effective_auto_decompress() && !cur_headers.contains("accept-encoding") && !cur_headers.contains("range");
-    if auto_dec {
-      cur_headers.set("accept-encoding", AUTO_ACCEPT_ENCODING);
-    }
-    let (redirect_mode, max_redirects) = (cfg.redirect.unwrap_or(RedirectMode::Follow), cfg.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS));
-    let (max_body, max_ratio) = (cfg.effective_max_body_bytes(), cfg.effective_max_decompression_ratio());
+    let (cur_headers, auto_dec) = resolved.build_headers(initial_body.default_content_type());
+    let (redirect_mode, max_redirects) = (resolved.redirect(), resolved.max_redirects());
+    let (max_body, max_ratio) = (resolved.effective_max_body_bytes(), resolved.effective_max_decompression_ratio());
+    let timeout = resolved.timeout();
     let base_init = FetchInit {
       method: method.to_owned(),
       headers: cur_headers,
       body: initial_body,
-      keep_alive: Some(cfg.effective_keep_alive()),
+      keep_alive: Some(resolved.effective_keep_alive()),
       redirect: redirect_mode,
       max_redirects: Some(max_redirects),
-      connect_timeout: cfg.connect_timeout.or(cfg.timeout),
-      headers_timeout: cfg.headers_timeout.or(cfg.timeout),
-      body_timeout: cfg.body_timeout.or(cfg.timeout),
+      connect_timeout: resolved.connect_timeout().or(timeout),
+      headers_timeout: resolved.headers_timeout().or(timeout),
+      body_timeout: resolved.body_timeout().or(timeout),
       max_body_bytes: max_body,
       signal: overall_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.clone(),
-      block_private_ips: cfg.block_private_ips.unwrap_or(false),
-      allow_loopback: cfg.allow_loopback.unwrap_or(false),
-      tls: cfg.tls.clone().map(Arc::new),
+      block_private_ips: resolved.block_private_ips(),
+      allow_loopback: resolved.allow_loopback(),
+      tls: resolved.tls().cloned().map(Arc::new),
       proxy: None,
       #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-      resolved_tls: compiled.resolved_tls.clone(),
+      resolved_tls: resolved.resolved_tls(),
     };
     if !self.ctx.has_hooks_of::<HttpFetchEvent>() {
-      return self.run_fetch_hops(initial_url.clone(), base_init, compiled, overall_sig, req_cfg.on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
+      return self.run_fetch_hops(initial_url.clone(), base_init, resolved.proxy(), overall_sig, req_cfg.on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
     }
-    let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
-    let (p_in, http, compiled_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), Arc::clone(compiled), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: resolved.materialize_config() });
+    let (p_in, http, proxy_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), resolved.proxy().cloned(), overall_sig.cloned(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
       .cascade_async::<HttpFetchEvent, _>(payload, move || {
         Box::pin(async move {
           let init = p_in.take_init();
-          let res = http.run_fetch_hops(p_in.url.clone(), init, &compiled_c, req_sig.as_ref(), on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
+          let res = http.run_fetch_hops(p_in.url.clone(), init, proxy_c.as_ref(), req_sig.as_ref(), on_redirect.as_ref(), redirect_mode, max_redirects, max_body, max_ratio, auto_dec).await;
           Ok(res)
         })
       })
@@ -2073,7 +2439,7 @@ impl Http {
   }
   #[allow(clippy::too_many_arguments)]
   async fn run_fetch_hops(
-    &self, mut cur_url: Url, mut init: FetchInit, compiled: &CachedConfig, req_sig: Option<&AbortSignal>, on_redirect: Option<&RedirectHook>, redirect_mode: RedirectMode, max_redirects: usize,
+    &self, mut cur_url: Url, mut init: FetchInit, proxy: Option<&ProxyConfig>, req_sig: Option<&AbortSignal>, on_redirect: Option<&RedirectHook>, redirect_mode: RedirectMode, max_redirects: usize,
     max_body: Option<usize>, max_ratio: Option<usize>, auto_dec: bool,
   ) -> Result<HttpResponse, HttpError> {
     let mut hops = 0usize;
@@ -2082,7 +2448,7 @@ impl Http {
       let follow = redirect_mode == RedirectMode::Follow;
       let body_backup = if follow { init.body.try_clone_replayable() } else { None };
       init.signal = req_sig.cloned();
-      init.proxy = compiled.config.proxy.as_ref().and_then(|p| p.resolve_for(&cur_url).ok().flatten());
+      init.proxy = proxy.and_then(|p| p.resolve_for(&cur_url).ok().flatten());
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
       }

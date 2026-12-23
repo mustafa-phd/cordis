@@ -1539,3 +1539,123 @@ async fn proxy_ssrf_pins_proxy_hostname_via_dns_cache_without_second_lookup() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[test]
+fn proxy_no_proxy_env_loading_debug_and_serde_defaults() {
+  let upper_and_lower: HashMap<&str, &str> = HashMap::from([("HTTP_PROXY", "http://proxy.local:8080"), ("NO_PROXY", " internal.local , 10.0.0.0/8 "), ("no_proxy", "ignored.local")]);
+  let cfg = ProxyConfig::from_env_with(|k| upper_and_lower.get(k).map(|v| (*v).to_owned()));
+  assert_eq!(cfg.no_proxy.as_deref(), Some("internal.local , 10.0.0.0/8"));
+  assert!(format!("{cfg:?}").contains("internal.local"), "Debug should include no_proxy: {cfg:?}");
+
+  let lower_only: HashMap<&str, &str> = HashMap::from([("no_proxy", "localhost, .corp.example")]);
+  let cfg_low = ProxyConfig::from_env_with(|k| lower_only.get(k).map(|v| (*v).to_owned()));
+  assert_eq!(cfg_low.no_proxy.as_deref(), Some("localhost, .corp.example"));
+
+  // Backward compatibility: serde JSON without `no_proxy` defaults to None.
+  let legacy: ProxyConfig = serde_json::from_str(r#"{"http_proxy":"http://proxy.local:8080","https_proxy":null,"all_proxy":null}"#).unwrap();
+  assert_eq!(legacy.no_proxy, None);
+  assert_eq!(legacy.http_proxy.as_deref(), Some("http://proxy.local:8080"));
+}
+
+#[test]
+fn proxy_no_proxy_matching_rules_and_validation() {
+  let base = ProxyConfig::all("http://proxy.local:8080");
+
+  // Wildcard `*` bypasses everything.
+  let star = base.clone().with_no_proxy("*");
+  assert!(star.resolve_for(&Url::parse("http://anything.example/").unwrap()).unwrap().is_none());
+  assert!(star.resolve_for(&Url::parse("https://1.2.3.4:8443/").unwrap()).unwrap().is_none());
+
+  // Domain suffixes (label-boundary safe, ASCII case-insensitive), exact hosts, empty entries, and ports.
+  let dom = base.clone().with_no_proxy(" , example.com , .corp.test , api.port.test:8443 , exact.local:80 , ");
+  assert!(dom.resolve_for(&Url::parse("http://example.com/").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("https://API.EXAMPLE.COM/v1").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("http://a.b.corp.test/").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("http://corp.test/").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("http://badexample.com/").unwrap()).unwrap().is_some(), "must enforce label boundary");
+  assert!(dom.resolve_for(&Url::parse("http://notcorp.test/").unwrap()).unwrap().is_some(), "must enforce label boundary");
+  assert!(dom.resolve_for(&Url::parse("https://api.port.test:8443/").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("https://sub.api.port.test:8443/").unwrap()).unwrap().is_none());
+  assert!(dom.resolve_for(&Url::parse("https://api.port.test:443/").unwrap()).unwrap().is_some());
+  assert!(dom.resolve_for(&Url::parse("http://exact.local/").unwrap()).unwrap().is_none(), "default port 80 matches :80");
+  assert!(dom.resolve_for(&Url::parse("http://exact.local:8080/").unwrap()).unwrap().is_some());
+
+  // IPv4, IPv6 (bracketed and unbracketed), optional ports, and CIDR blocks.
+  let net = base.clone().with_no_proxy("127.0.0.1, 192.168.1.5:9000, 10.0.0.0/8, ::1, [2001:db8::1]:8443, fe80::/10");
+  assert!(net.resolve_for(&Url::parse("http://127.0.0.1:1234/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("http://192.168.1.5:9000/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("http://192.168.1.5:9001/").unwrap()).unwrap().is_some());
+  assert!(net.resolve_for(&Url::parse("http://10.25.30.40/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("http://11.0.0.1/").unwrap()).unwrap().is_some());
+  assert!(net.resolve_for(&Url::parse("http://[::1]:8080/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("https://[2001:db8::1]:8443/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("https://[2001:db8::1]:443/").unwrap()).unwrap().is_some());
+  assert!(net.resolve_for(&Url::parse("http://[fe80::1234]/").unwrap()).unwrap().is_none());
+  assert!(net.resolve_for(&Url::parse("http://[2001:4860:4860::8888]/").unwrap()).unwrap().is_some());
+
+  // CIDR /0 matches all addresses of the same family.
+  let all_v4 = base.clone().with_no_proxy("0.0.0.0/0");
+  assert!(all_v4.resolve_for(&Url::parse("http://93.184.216.34/").unwrap()).unwrap().is_none());
+  assert!(all_v4.resolve_for(&Url::parse("http://[::1]/").unwrap()).unwrap().is_some());
+
+  // Validation accepts valid rules and rejects invalid CIDRs and ports.
+  assert!(validate_http_config(&HttpConfig::default().with_proxy(net)).is_ok());
+  assert!(validate_http_config(&HttpConfig::default().with_proxy(base.clone().with_no_proxy(" , , "))).is_ok());
+  for bad in ["10.0.0.0/33", "::1/129", "10.0.0.0/abc", "notanip/24", "example.com:0", "example.com:99999", "example.com:abc", "[::1", "[::1]:0", ":8080", "."] {
+    let err = validate_http_config(&HttpConfig::default().with_proxy(base.clone().with_no_proxy(bad))).expect_err(&format!("expected validation error for no_proxy='{bad}'"));
+    assert_eq!(err.path, "proxy.no_proxy", "wrong path for '{bad}': {err}");
+  }
+}
+
+#[tokio::test]
+async fn proxy_no_proxy_bypasses_initial_request_and_redirect_hop() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let origin_hits = Arc::new(AtomicUsize::new(0));
+  let origin_hits_srv = Arc::clone(&origin_hits);
+  let origin_srv = spawn_raw_server(move |mut sock| {
+    let hits = Arc::clone(&origin_hits_srv);
+    async move {
+      let mut leftover = Vec::new();
+      if read_http_request(&mut sock, &mut leftover).await.is_some() {
+        hits.fetch_add(1, Ordering::SeqCst);
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\ndirect-ok").await;
+      }
+    }
+  })
+  .await;
+
+  let redirect_target = origin_srv.url_for("/bypassed");
+  let proxy_hits = Arc::new(AtomicUsize::new(0));
+  let proxy_hits_srv = Arc::clone(&proxy_hits);
+  let proxy_srv = spawn_raw_server(move |mut sock| {
+    let hits = Arc::clone(&proxy_hits_srv);
+    let loc = redirect_target.clone();
+    async move {
+      let mut leftover = Vec::new();
+      if read_http_request(&mut sock, &mut leftover).await.is_some() {
+        hits.fetch_add(1, Ordering::SeqCst);
+        let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        let _ = sock.write_all(resp.as_bytes()).await;
+      }
+    }
+  })
+  .await;
+
+  let ctx = Context::new();
+  let proxy_cfg = ProxyConfig::http(proxy_srv.url()).with_no_proxy(format!("127.0.0.1:{}", origin_srv.port()));
+  let http = Http::register(&ctx, HttpConfig::default().with_proxy(proxy_cfg)).unwrap();
+
+  // 1. Initial request to external.example goes through proxy, which redirects to bypassed 127.0.0.1:<origin_port>.
+  let body = http.get("http://external.example/start").redirect(RedirectMode::Follow).send().await.unwrap().text().await.unwrap();
+  assert_eq!(body, "direct-ok");
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "only initial hop should hit proxy");
+  assert_eq!(origin_hits.load(Ordering::SeqCst), 1, "redirect hop must bypass proxy and hit origin directly");
+
+  // 2. Direct initial request to bypassed host skips proxy completely.
+  let body2 = http.get(origin_srv.url_for("/direct")).send().await.unwrap().text().await.unwrap();
+  assert_eq!(body2, "direct-ok");
+  assert_eq!(proxy_hits.load(Ordering::SeqCst), 1, "bypassed initial request must not hit proxy");
+  assert_eq!(origin_hits.load(Ordering::SeqCst), 2);
+
+  ctx.fiber().dispose().await.unwrap();
+}
