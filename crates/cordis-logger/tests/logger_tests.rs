@@ -11,6 +11,8 @@ mod file_exporter;
 mod filtering_and_dispatch;
 #[path = "logger/formatting_and_redaction.rs"]
 mod formatting_and_redaction;
+#[path = "logger/lock_free_dispatch.rs"]
+mod lock_free_dispatch;
 #[path = "logger/runtime_reload.rs"]
 mod runtime_reload;
 #[path = "logger/scope.rs"]
