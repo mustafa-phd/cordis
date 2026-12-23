@@ -540,7 +540,7 @@ impl WasmPluginObserver {
     self.total_latency_us.fetch_add(us, Ordering::Release);
     self.max_latency_us.fetch_max(us, Ordering::AcqRel);
   }
-  pub(crate) fn record_error(&self, err: &WasmHostError) {
+  fn record_error(&self, err: &WasmHostError) {
     self.error_count.fetch_add(1, Ordering::Release);
     if let Some(h) = lock(&self.on_error).clone() {
       h(err);

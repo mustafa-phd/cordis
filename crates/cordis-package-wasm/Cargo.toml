@@ -15,6 +15,7 @@ host = [
   "dep:cordis-spec",
   "serde/std",
   "dep:futures-util",
+  "dep:libc",
   "dep:tokio",
   "dep:url",
   "dep:wasmtime",
@@ -27,6 +28,9 @@ cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"],
 cordis-spec = { path = "../cordis-spec", optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 futures-util = { workspace = true, optional = true }

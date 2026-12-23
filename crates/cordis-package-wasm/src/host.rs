@@ -183,7 +183,7 @@ impl Wire {
     reached
   }
 
-  pub(crate) fn subscribe(self: &Arc<Self>, root: &Context, fiber_id: u64, topic: &str, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
+  fn subscribe(self: &Arc<Self>, root: &Context, fiber_id: u64, topic: &str, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
     self.ensure_listener(root)?;
     let (needs_raw, topic_arc) = {
       let mut topics = write(&self.topics);
@@ -239,7 +239,7 @@ impl Wire {
     Ok(())
   }
 
-  pub(crate) fn unsubscribe(&self, fiber_id: u64, topic: &str) {
+  fn unsubscribe(&self, fiber_id: u64, topic: &str) {
     let (raw, shared) = {
       let mut topics = write(&self.topics);
       let empty = if let Some(bucket) = topics.get_mut(topic) {
@@ -483,7 +483,7 @@ impl OutboundHostMatcher {
     self.rule_count == 0
   }
 
-  pub(crate) fn merge(&mut self, other: Self) {
+  fn merge(&mut self, other: Self) {
     if other.rule_count == 0 {
       return;
     }
@@ -530,12 +530,12 @@ impl OutboundHostMatcher {
 
 #[derive(Debug, Clone, Default)]
 pub struct WasmCapabilitySet {
-  pub(crate) allowed_events: Arc<HashSet<String>>,
-  pub(crate) allowed_outbound_hosts: Arc<OutboundHostMatcher>,
-  pub(crate) allowed_env: Arc<HashSet<String>>,
-  pub(crate) allowed_kv_stores: Arc<HashSet<String>>,
-  pub(crate) allowed_variables: Arc<HashSet<String>>,
-  pub(crate) allowed_provides: Arc<HashSet<String>>,
+  allowed_events: Arc<HashSet<String>>,
+  allowed_outbound_hosts: Arc<OutboundHostMatcher>,
+  allowed_env: Arc<HashSet<String>>,
+  allowed_kv_stores: Arc<HashSet<String>>,
+  allowed_variables: Arc<HashSet<String>>,
+  allowed_provides: Arc<HashSet<String>>,
 }
 
 macro_rules! cap_set_accessors {
@@ -662,15 +662,15 @@ impl PluginResourceRegistry {
     self.fiber_id
   }
 
-  pub(crate) fn service_epoch(&self) -> u64 {
+  fn service_epoch(&self) -> u64 {
     self.service_epoch.load(Ordering::Acquire)
   }
 
-  pub(crate) fn alloc_slot_id(&self) -> u64 {
+  fn alloc_slot_id(&self) -> u64 {
     self.next_slot_id.fetch_add(1, Ordering::Relaxed)
   }
 
-  pub(crate) fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
+  fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
     {
       let mut g = lock(&self.inner);
       if g.closed {
@@ -707,7 +707,7 @@ impl PluginResourceRegistry {
     Ok(())
   }
 
-  pub(crate) fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
+  fn provide(&self, ctx: &Context, service: String, rpc: Arc<WasmRpcService>) -> Result<(), String> {
     {
       let g = lock(&self.inner);
       if g.closed {
@@ -826,7 +826,7 @@ impl WasmRpcCallerContext {
     self.fs_root = r;
     self
   }
-  pub(crate) fn set_active_event_hops(&self, h: u8) {
+  fn set_active_event_hops(&self, h: u8) {
     self.active_event_hops.store(h, Ordering::Release);
   }
   pub fn with_allowed_outbound_hosts(mut self, v: Arc<OutboundHostMatcher>) -> Self {
@@ -951,7 +951,7 @@ impl WasmRpcCallerContext {
     self.check_set("variable", k, "allowed_variables", WasmCapabilitySet::allowed_variables)
   }
 
-  pub(crate) fn check_provide_capability(&self, service: &str) -> Result<(), String> {
+  fn check_provide_capability(&self, service: &str) -> Result<(), String> {
     self.check_set("provided service", service, "allowed_provides", WasmCapabilitySet::allowed_provides)?;
     if is_reserved_service_name(service) {
       return Err(format!("cannot provide reserved host service \"{service}\""));

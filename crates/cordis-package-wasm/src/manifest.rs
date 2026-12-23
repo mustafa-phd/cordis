@@ -572,25 +572,6 @@ mod sidecar_io {
     let (direct, alt) = sidecar_candidates(p);
     if ok(&direct) { Some(direct) } else { alt.filter(|x| ok(x)) }
   }
-  #[cfg(unix)]
-  const fn unix_o_nofollow() -> i32 {
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
-    {
-      0x0100
-    }
-    #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
-    {
-      0o100_000
-    }
-    #[cfg(all(any(target_os = "linux", target_os = "android"), not(any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64"))))]
-    {
-      0o400_000
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly", target_os = "linux", target_os = "android",)))]
-    {
-      0
-    }
-  }
   pub fn read_regular_file_bounded_io(path: &Path, max_bytes: usize) -> Result<Vec<u8>, WasmHostError> {
     let io_err = |source| WasmHostError::Io { path: path.to_path_buf(), source };
     #[cfg(not(unix))]
@@ -605,7 +586,7 @@ mod sidecar_io {
     #[cfg(unix)]
     {
       use std::os::unix::fs::OpenOptionsExt;
-      opts.custom_flags(unix_o_nofollow());
+      opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC);
     }
     let file = opts.open(path).map_err(io_err)?;
     let meta = file.metadata().map_err(io_err)?;
