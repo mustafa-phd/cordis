@@ -589,6 +589,7 @@ dependencies = [
 name = "cordis-spec"
 version = "0.1.0"
 dependencies = [
+ "hashbrown 0.17.2",
  "postcard",
  "serde",
 ]

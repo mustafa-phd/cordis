@@ -1,4 +1,3 @@
-use crate::serde_bridge::{ConfigSerdeError, from_config_value, from_config_value_ref};
 use crate::value::{ConfigObject, ConfigValue};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -63,24 +62,6 @@ impl fmt::Display for SchemaError {
   spec_methods! { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}: {}", self.path, self.message) } }
 }
 impl std::error::Error for SchemaError {}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ResolveError {
-  Schema(Vec<SchemaError>),
-  Serde(ConfigSerdeError),
-}
-impl fmt::Display for ResolveError {
-  spec_methods! {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      match self { Self::Schema(errs) => errs.iter().enumerate().try_for_each(|(i, e)| write!(f, "{}{e}", if i > 0 { "; " } else { "" })), Self::Serde(err) => fmt::Display::fmt(err, f) }
-    }
-  }
-}
-impl std::error::Error for ResolveError {}
-macro_rules! impl_resolve_from {
-  ($($t:ty => $v:ident),*) => { $(impl From<$t> for ResolveError { fn from(e: $t) -> Self { Self::$v(e) } })* };
-}
-impl_resolve_from!(Vec<SchemaError> => Schema, ConfigSerdeError => Serde);
 
 #[derive(Debug, Clone)]
 pub struct ObjectBuilder {
@@ -208,12 +189,10 @@ impl SchemaType {
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> { let mut c = Ctx::new("$", true); self.check(value, &mut c, 0); c.errs.into_iter().next().map_or(Ok(()), Err) }
     pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> { self.validate_all_at(value, "$") }
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> { let mut c = Ctx::new(path, false); self.check(value, &mut c, 0); c.errs.is_empty().then_some(()).ok_or(c.errs) }
-    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> { self.resolve_cow(value).map(Cow::into_owned) }
-    pub fn resolve_typed[T: serde::de::DeserializeOwned](&self, value: &ConfigValue) -> Result<T, ResolveError> { Ok(match self.resolve_cow(value)? { Cow::Borrowed(v) => from_config_value_ref(v)?, Cow::Owned(v) => from_config_value(v)? }) }
-    fn resolve_cow['a](&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> {
+    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
       let mut c = Ctx::new("$", false);
       let resolved = self.resolve_check(value, &mut c, 0);
-      c.errs.is_empty().then_some(resolved).ok_or(c.errs)
+      c.errs.is_empty().then(|| resolved.into_owned()).ok_or(c.errs)
     }
     fn may_match(&self, val: &ConfigValue, d: usize) -> bool {
       use ConfigValue as V;
@@ -409,12 +388,10 @@ impl CompiledSchema {
     pub fn validate(&self, value: &ConfigValue) -> Result<(), SchemaError> { let mut c = Ctx::new("$", true); self.root.check(value, &mut c, 0); c.errs.into_iter().next().map_or(Ok(()), Err) }
     pub fn validate_all(&self, value: &ConfigValue) -> Result<(), Vec<SchemaError>> { self.validate_all_at(value, "$") }
     pub fn validate_all_at(&self, value: &ConfigValue, path: &str) -> Result<(), Vec<SchemaError>> { let mut c = Ctx::new(path, false); self.root.check(value, &mut c, 0); c.errs.is_empty().then_some(()).ok_or(c.errs) }
-    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> { self.resolve_cow(value).map(Cow::into_owned) }
-    pub fn resolve_typed[T: serde::de::DeserializeOwned](&self, value: &ConfigValue) -> Result<T, ResolveError> { Ok(match self.resolve_cow(value)? { Cow::Borrowed(v) => from_config_value_ref(v)?, Cow::Owned(v) => from_config_value(v)? }) }
-    fn resolve_cow['a](&self, value: &'a ConfigValue) -> Result<Cow<'a, ConfigValue>, Vec<SchemaError>> {
+    pub fn resolve(&self, value: &ConfigValue) -> Result<ConfigValue, Vec<SchemaError>> {
       let mut c = Ctx::new("$", false);
       let resolved = self.root.resolve_check(value, &mut c, 0);
-      c.errs.is_empty().then_some(resolved).ok_or(c.errs)
+      c.errs.is_empty().then(|| resolved.into_owned()).ok_or(c.errs)
     }
   }
 }

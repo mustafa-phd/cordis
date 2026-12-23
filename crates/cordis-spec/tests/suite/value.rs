@@ -548,3 +548,141 @@ fn config_object_postcard_deserialization_deduplicates_repeated_keys() {
   let decoded_postcard: ConfigObject = postcard::from_bytes(&postcard_bytes).expect("decode ConfigObject from postcard");
   assert_object_matches(&decoded_postcard, &expected_deser);
 }
+
+#[test]
+fn config_object_small_edge_cases_empty_single_and_pair() {
+  // Empty object.
+  let mut empty = ConfigObject::from_entries(Vec::new());
+  assert_object_matches(&empty, &[]);
+  assert_eq!(empty.remove("anything"), None);
+  assert_eq!(empty.get_mut("anything"), None);
+
+  // Single entry: insert, overwrite, get_mut, remove (no tail swap), re-insert.
+  empty.insert("only", ConfigValue::Int(1));
+  assert_object_matches(&empty, &[("only".into(), ConfigValue::Int(1))]);
+  empty.insert("only", ConfigValue::Int(2));
+  assert_object_matches(&empty, &[("only".into(), ConfigValue::Int(2))]);
+  *empty.get_mut("only").unwrap() = ConfigValue::Int(3);
+  assert_eq!(empty.remove("only"), Some(ConfigValue::Int(3)));
+  assert_object_matches(&empty, &[]);
+  assert_eq!(empty.remove("only"), None);
+
+  // Two entries: remove first (tail swaps into index 0), verify swapped element lookup and removal.
+  let mut pair = ConfigObject::from_entries(vec![("first".into(), ConfigValue::Int(10)), ("second".into(), ConfigValue::Int(20))]);
+  assert_eq!(pair.remove("first"), Some(ConfigValue::Int(10)));
+  assert_object_matches(&pair, &[("second".into(), ConfigValue::Int(20))]);
+  *pair.get_mut("second").unwrap() = ConfigValue::Int(21);
+  assert_eq!(pair.remove("second"), Some(ConfigValue::Int(21)));
+  assert_object_matches(&pair, &[]);
+}
+
+#[test]
+fn config_object_large_scale_lookup_dedup_swap_remove_and_order() {
+  const N: usize = 2_000;
+  let mut raw: Vec<(String, ConfigValue)> = Vec::with_capacity(N + 400);
+  let mut expected: Vec<(String, ConfigValue)> = Vec::with_capacity(N);
+  for i in 0..N {
+    let k = format!("key_{i:04}");
+    let v = ConfigValue::Int(i as i64);
+    raw.push((k.clone(), v.clone()));
+    expected.push((k, v));
+  }
+  // Interleave duplicate overwrites at front, middle, and tail positions.
+  for step in 0..400 {
+    let target = (step * 5) % N;
+    let new_val = ConfigValue::Int(100_000 + step as i64);
+    raw.push((format!("key_{target:04}"), new_val.clone()));
+    expected[target].1 = new_val;
+  }
+
+  let mut obj = ConfigObject::from_entries(raw);
+  assert_object_matches(&obj, &expected);
+
+  // Verify O(1) lookup, get_mut, and swap-remove index maintenance across 500 removals.
+  for round in 0..500 {
+    let idx = match round % 3 {
+      0 => 0,
+      1 => expected.len() / 2,
+      _ => expected.len() - 1,
+    };
+    let (key, val) = expected.swap_remove(idx);
+    assert_eq!(obj.remove(&key), Some(val));
+    assert!(!obj.contains_key(&key));
+    assert_eq!(obj.get(&key), None);
+
+    // If a tail element was swapped into `idx`, verify its updated index via get & get_mut.
+    if idx < expected.len() {
+      let swapped_key = expected[idx].0.clone();
+      let bumped = ConfigValue::Int(200_000 + round as i64);
+      *obj.get_mut(&swapped_key).expect("swapped tail must remain indexed") = bumped.clone();
+      expected[idx].1 = bumped;
+    }
+  }
+  assert_object_matches(&obj, &expected);
+
+  // Re-insert previously removed keys and verify insertion order appends at the end.
+  for i in 0..50 {
+    let key = format!("reinserted_{i:02}");
+    let val = ConfigValue::String(format!("v{i}"));
+    obj.insert(key.clone(), val.clone());
+    expected.push((key, val));
+  }
+  assert_object_matches(&obj, &expected);
+}
+
+#[test]
+fn config_object_clone_preserves_hash_state_and_mutates_independently() {
+  let original = ConfigObject::from_entries((0..64_i64).map(|i| (format!("c_{i:02}"), ConfigValue::Int(i))).collect());
+  let mut cloned = original.clone();
+
+  assert_eq!(cloned, original);
+  assert_eq!(cloned.as_slice(), original.as_slice());
+
+  // Mutate, remove, and insert on the clone; original must remain intact.
+  assert_eq!(cloned.remove("c_00"), Some(ConfigValue::Int(0)));
+  assert_eq!(cloned.remove("c_31"), Some(ConfigValue::Int(31)));
+  *cloned.get_mut("c_63").expect("swapped tail in clone") = ConfigValue::Int(6300);
+  cloned.insert("brand_new", ConfigValue::Bool(true));
+
+  assert_eq!(original.len(), 64);
+  assert_eq!(original.get("c_00"), Some(&ConfigValue::Int(0)));
+  assert_eq!(original.get("c_31"), Some(&ConfigValue::Int(31)));
+  assert_eq!(original.get("c_63"), Some(&ConfigValue::Int(63)));
+  assert!(!original.contains_key("brand_new"));
+
+  assert!(!cloned.contains_key("c_00"));
+  assert!(!cloned.contains_key("c_31"));
+  assert_eq!(cloned.get("c_63"), Some(&ConfigValue::Int(6300)));
+  assert_eq!(cloned.get("brand_new"), Some(&ConfigValue::Bool(true)));
+}
+
+#[test]
+fn config_object_serde_roundtrip_preserves_order_and_supports_post_decode_mutations() {
+  let entries: Vec<(String, ConfigValue)> = (0..128_i64)
+    .map(|i| {
+      let val = match i % 4 {
+        0 => ConfigValue::Int(i),
+        1 => ConfigValue::String(format!("s_{i}")),
+        2 => ConfigValue::Bool(i % 8 == 2),
+        _ => ConfigValue::Array(vec![ConfigValue::Int(i), ConfigValue::Null]),
+      };
+      (format!("field_{:03}", 127 - i), val)
+    })
+    .collect();
+
+  let obj = ConfigObject::from_entries(entries.clone());
+  let bytes = postcard::to_allocvec(&obj).expect("encode large ConfigObject");
+  let (mut decoded, trailing): (ConfigObject, _) = postcard::take_from_bytes(&bytes).expect("decode large ConfigObject");
+  assert!(trailing.is_empty());
+  assert_object_matches(&decoded, &entries);
+
+  // Verify post-deserialization index works for remove + insert + get_mut.
+  let mut expected = entries;
+  let (rm_key, rm_val) = expected.swap_remove(0);
+  assert_eq!(decoded.remove(&rm_key), Some(rm_val));
+  *decoded.get_mut(&expected[0].0).expect("swapped tail after decode") = ConfigValue::String("mutated".into());
+  expected[0].1 = ConfigValue::String("mutated".into());
+  decoded.insert("appended", ConfigValue::Int(999));
+  expected.push(("appended".into(), ConfigValue::Int(999)));
+  assert_object_matches(&decoded, &expected);
+}

@@ -5,7 +5,7 @@ Pure, minimal Rust/WebAssembly specification primitives backing `@cordisjs/spec`
 ## Highlights
 
 - Compiles cleanly for native targets and `wasm32-unknown-unknown`.
-- Strictly flat module layout: `value`, `schema`, and `serde_bridge`.
+- Strictly flat module layout: `value` and `schema`.
 
 ## Build & Verification
 

@@ -1,58 +1,96 @@
+use hashbrown::{DefaultHashBuilder, HashTable};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::hash::BuildHasher;
 use std::ops::Deref;
 
-const OBJECT_INDEX_THRESHOLD: usize = 8;
+#[inline]
+fn hash_key(hasher: &DefaultHashBuilder, key: &str) -> u64 {
+  hasher.hash_one(key)
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
   entries: Vec<(String, ConfigValue)>,
-  index: Option<HashMap<String, usize>>,
+  index: HashTable<usize>,
+  hasher: DefaultHashBuilder,
 }
 
 impl ConfigObject {
-  spec_methods! {
-    pub fn new() -> Self { Self::default() }
-    pub fn as_slice(&self) -> &[(String, ConfigValue)] { &self.entries }
-    pub fn into_entries(self) -> Vec<(String, ConfigValue)> { self.entries }
-    fn rebuild_index(&mut self) { self.index = Some(self.entries.iter().enumerate().map(|(pos, (k, _))| (k.clone(), pos)).collect()); }
-    #[inline] fn pos(&self, key: &str) -> Option<usize> { match &self.index { Some(map) => map.get(key).copied(), None => self.entries.iter().position(|(k, _)| k == key) } }
-    pub fn get(&self, key: &str) -> Option<&ConfigValue> { self.pos(key).map(|p| &self.entries[p].1) }
-    pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.pos(key).map(|p| &mut self.entries[p].1) }
-    pub fn contains_key(&self, key: &str) -> bool { self.pos(key).is_some() }
-    pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
-      let mut map = (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| HashMap::with_capacity(entries.len()));
-      let mut len = 0;
-      for i in 0..entries.len() {
-        let existing = match &map { Some(m) => m.get(&entries[i].0).copied(), None => entries[..len].iter().position(|(k, _)| k == &entries[i].0) };
-        if let Some(pos) = existing { entries.swap(pos, i); } else {
-          if let Some(m) = &mut map { m.insert(entries[i].0.clone(), len); }
-          if len != i { entries.swap(len, i); }
-          len += 1;
+  pub fn new() -> Self {
+    Self::default()
+  }
+
+  pub fn as_slice(&self) -> &[(String, ConfigValue)] {
+    &self.entries
+  }
+
+  pub fn into_entries(self) -> Vec<(String, ConfigValue)> {
+    self.entries
+  }
+
+  #[inline]
+  fn pos(&self, key: &str) -> Option<usize> {
+    let hash = hash_key(&self.hasher, key);
+    self.index.find(hash, |&idx| self.entries[idx].0 == key).copied()
+  }
+
+  pub fn get(&self, key: &str) -> Option<&ConfigValue> {
+    self.pos(key).map(|p| &self.entries[p].1)
+  }
+
+  pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> {
+    self.pos(key).map(|p| &mut self.entries[p].1)
+  }
+
+  pub fn contains_key(&self, key: &str) -> bool {
+    self.pos(key).is_some()
+  }
+
+  pub fn from_entries(mut entries: Vec<(String, ConfigValue)>) -> Self {
+    let hasher = DefaultHashBuilder::default();
+    let mut index: HashTable<usize> = HashTable::with_capacity(entries.len());
+    let mut len = 0;
+    for i in 0..entries.len() {
+      let hash = hash_key(&hasher, &entries[i].0);
+      if let Some(&pos) = index.find(hash, |&idx| entries[idx].0 == entries[i].0) {
+        entries.swap(pos, i);
+      } else {
+        if len != i {
+          entries.swap(len, i);
         }
+        index.insert_unique(hash, len, |&idx| hash_key(&hasher, &entries[idx].0));
+        len += 1;
       }
-      entries.truncate(len);
-      Self { entries, index: map.filter(|_| len > OBJECT_INDEX_THRESHOLD) }
     }
-    pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
-      let key = key.into();
-      if let Some(pos) = self.pos(&key) { self.entries[pos].1 = value; return; }
-      let pos = self.entries.len();
-      if let Some(ref mut map) = self.index { map.insert(key.clone(), pos); }
-      self.entries.push((key, value));
-      if self.index.is_none() && self.entries.len() > OBJECT_INDEX_THRESHOLD { self.rebuild_index(); }
+    entries.truncate(len);
+    Self { entries, index, hasher }
+  }
+
+  pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
+    let key = key.into();
+    let hash = hash_key(&self.hasher, &key);
+    if let Some(&pos) = self.index.find(hash, |&idx| self.entries[idx].0 == key) {
+      self.entries[pos].1 = value;
+      return;
     }
-    pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
-      let idx = self.pos(key)?;
-      let removed = self.entries.swap_remove(idx).1;
-      if let Some(ref mut map) = self.index {
-        if self.entries.len() <= OBJECT_INDEX_THRESHOLD { self.index = None; } else {
-          map.remove(key);
-          if let Some((moved_key, _)) = self.entries.get(idx) && let Some(slot) = map.get_mut(moved_key) { *slot = idx; }
-        }
+    let pos = self.entries.len();
+    self.entries.push((key, value));
+    self.index.insert_unique(hash, pos, |&idx| hash_key(&self.hasher, &self.entries[idx].0));
+  }
+
+  pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
+    let hash = hash_key(&self.hasher, key);
+    let entry = self.index.find_entry(hash, |&idx| self.entries[idx].0 == key).ok()?;
+    let (idx, _) = entry.remove();
+    let removed = self.entries.swap_remove(idx).1;
+    if let Some((moved_key, _)) = self.entries.get(idx) {
+      let moved_hash = hash_key(&self.hasher, moved_key);
+      let old_pos = self.entries.len();
+      if let Some(slot) = self.index.find_mut(moved_hash, |&i| i == old_pos) {
+        *slot = idx;
       }
-      Some(removed)
     }
+    Some(removed)
   }
 }
 
