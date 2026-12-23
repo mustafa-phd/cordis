@@ -2,11 +2,10 @@
 
 use crate::catch_async_res;
 use crate::chain::{Chain, Key};
-use crate::context::Context;
-use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
 use crate::lock::lock;
+use crate::runtime::{Context, Disposable, EffectOutput, WeakDisposable};
 use arc_swap::{ArcSwap, ArcSwapOption};
 use futures_util::FutureExt;
 use futures_util::future::{BoxFuture, join_all, ready};
@@ -15,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, Weak};
+use std::sync::{Arc, Mutex, OnceLock};
 
 static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -232,7 +231,7 @@ enum Handler {
 
 struct HookEntry {
   slot: OnceLock<(Key, Key)>,
-  disposable: OnceLock<Weak<EffectEntry>>,
+  disposable: OnceLock<WeakDisposable>,
   scope: Scope,
   global: bool,
   once: bool,
@@ -510,8 +509,8 @@ impl EventBus {
       self.remove_slots_locked(&mut lock(&self.state), &slots);
     }
     for e in entries {
-      if let Some(disp) = e.disposable.get().and_then(Weak::upgrade) {
-        let _ = disp.dispose_sync_only();
+      if let Some(disp) = e.disposable.get() {
+        disp.dispose_sync();
       }
     }
   }
@@ -888,7 +887,7 @@ impl EventEmitter {
       Some(&label),
     )?;
     if once {
-      let _ = entry.disposable.set(disposable.weak_entry());
+      let _ = entry.disposable.set(disposable.weak());
       if !entry.alive.load(Ordering::Acquire) {
         let _ = disposable.dispose_sync();
       }

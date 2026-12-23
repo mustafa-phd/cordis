@@ -307,13 +307,31 @@ async fn shared_dispose_deadline_bounds_multiple_slow_disposables() {
     })
     .unwrap();
 
-  let comp = Component::new(|ctx| {
-    for _ in 0..4 {
+  let entered_first = Arc::new(Notify::new());
+  let release_first = Arc::new(Notify::new());
+  let completed = Arc::new(AtomicUsize::new(0));
+  let ef = Arc::clone(&entered_first);
+  let rf = Arc::clone(&release_first);
+  let comp_done = Arc::clone(&completed);
+
+  // Disposables run in LIFO order: index 3 runs first and takes 45ms of virtual time;
+  // indices 2, 1, 0 hang and must share the remaining 15ms of the 60ms dispose_timeout.
+  let comp = Component::new(move |ctx| {
+    for i in 0..4 {
+      let ef = Arc::clone(&ef);
+      let rf = Arc::clone(&rf);
+      let comp_done = Arc::clone(&comp_done);
       ctx.effect(
-        || {
-          Ok(EffectOutput::async_disposer(|| {
-            Box::pin(async {
-              tokio::time::sleep(Duration::from_millis(45)).await;
+        move || {
+          Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move {
+              if i == 3 {
+                ef.notify_one();
+                rf.notified().await;
+                comp_done.fetch_add(1, Ordering::SeqCst);
+              } else {
+                std::future::pending::<()>().await;
+              }
               Ok::<(), CoreError>(())
             })
           }))
@@ -329,11 +347,19 @@ async fn shared_dispose_deadline_bounds_multiple_slow_disposables() {
   fiber.await_active().await.unwrap();
 
   let start = Instant::now();
-  fiber.dispose().await.unwrap();
+  let dispose_fut = fiber.dispose();
+  tokio::pin!(dispose_fut);
+  tokio::select! {
+    _ = entered_first.notified() => {}
+    _ = &mut dispose_fut => panic!("dispose finished before first disposer ran"),
+  }
+  tokio::time::advance(Duration::from_millis(45)).await;
+  release_first.notify_one();
+  dispose_fut.await.unwrap();
   let elapsed = start.elapsed();
 
-  // 4 * 45ms = 180ms without a shared deadline; with a shared 60ms deadline it must finish well under 150ms.
-  assert!(elapsed < Duration::from_millis(150), "expected shared deadline (~60ms), took {elapsed:?}");
+  assert_eq!(completed.load(Ordering::SeqCst), 1, "only the first disposer should complete before the shared deadline");
+  assert!(elapsed >= Duration::from_millis(60) && elapsed < Duration::from_millis(150), "expected shared deadline (~60ms), took {elapsed:?}");
   assert_eq!(fiber.state(), FiberState::Disposed);
   assert!(timeout_seen.load(Ordering::SeqCst) >= 1);
 }
@@ -859,8 +885,12 @@ async fn failed_use_component_with_rolls_back_runtime_fiber() {
 async fn child_context_spawn_drains_cleanly_before_dispose_returns() {
   let root = Context::new();
   let started = Arc::new(Notify::new());
+  let abort_seen = Arc::new(Notify::new());
+  let allow_finish = Arc::new(Notify::new());
   let cleaned_up = Arc::new(AtomicBool::new(false));
   let started_c = Arc::clone(&started);
+  let abort_seen_c = Arc::clone(&abort_seen);
+  let allow_finish_c = Arc::clone(&allow_finish);
   let cleaned_c = Arc::clone(&cleaned_up);
 
   let fiber = root
@@ -868,11 +898,14 @@ async fn child_context_spawn_drains_cleanly_before_dispose_returns() {
       Component::new(move |ctx| {
         let sig = ctx.fiber().signal();
         let started_c = Arc::clone(&started_c);
+        let abort_seen_c = Arc::clone(&abort_seen_c);
+        let allow_finish_c = Arc::clone(&allow_finish_c);
         let cleaned_c = Arc::clone(&cleaned_c);
         ctx.spawn(Box::pin(async move {
           started_c.notify_one();
           sig.aborted().await;
-          tokio::time::sleep(Duration::from_millis(20)).await;
+          abort_seen_c.notify_one();
+          allow_finish_c.notified().await;
           cleaned_c.store(true, Ordering::SeqCst);
         }));
         Ok(EffectOutput::None)
@@ -885,7 +918,15 @@ async fn child_context_spawn_drains_cleanly_before_dispose_returns() {
   started.notified().await;
   let disposed_ctx = fiber.ctx();
 
-  fiber.dispose().await.unwrap();
+  let dispose_fut = fiber.dispose();
+  tokio::pin!(dispose_fut);
+  tokio::select! {
+    _ = abort_seen.notified() => {}
+    _ = &mut dispose_fut => panic!("fiber.dispose() must wait for spawned task cleanup before returning"),
+  }
+  assert!(!cleaned_up.load(Ordering::SeqCst));
+  allow_finish.notify_one();
+  dispose_fut.await.unwrap();
   assert!(cleaned_up.load(Ordering::SeqCst), "fiber.dispose().await must drain child ctx.spawn tasks before returning");
 
   // Spawning on an already-disposed child fiber must be ignored.

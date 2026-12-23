@@ -74,11 +74,20 @@ fn block_on_non_tokio<F: Future>(fut: F, timeout: Duration) -> F::Output {
 struct ExternalGate {
   ready: AtomicBool,
   waker: Mutex<Option<Waker>>,
+  polled: Mutex<bool>,
+  polled_cvar: Condvar,
 }
 
 impl ExternalGate {
   fn new() -> Arc<Self> {
-    Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None) })
+    Arc::new(Self { ready: AtomicBool::new(false), waker: Mutex::new(None), polled: Mutex::new(false), polled_cvar: Condvar::new() })
+  }
+
+  fn wait_until_polled(&self) {
+    let mut g = self.polled.lock().unwrap();
+    while !*g {
+      g = self.polled_cvar.wait(g).unwrap();
+    }
   }
 
   fn trigger(&self) {
@@ -94,6 +103,13 @@ impl ExternalGate {
         return Poll::Ready(());
       }
       *self.waker.lock().unwrap() = Some(cx.waker().clone());
+      {
+        let mut p = self.polled.lock().unwrap();
+        if !*p {
+          *p = true;
+          self.polled_cvar.notify_all();
+        }
+      }
       if self.ready.load(Ordering::Acquire) { Poll::Ready(()) } else { Poll::Pending }
     })
     .await;
@@ -137,9 +153,9 @@ fn non_tokio_flush_completes_for_mounted_fibers_and_spawned_tasks() {
   let gate_t = Arc::clone(&gate);
   let bg_gate_t = Arc::clone(&bg_gate);
   let handle = std::thread::spawn(move || {
-    std::thread::sleep(Duration::from_millis(15));
+    gate_t.wait_until_polled();
     gate_t.trigger();
-    std::thread::sleep(Duration::from_millis(15));
+    bg_gate_t.wait_until_polled();
     bg_gate_t.trigger();
   });
 
@@ -166,7 +182,7 @@ fn non_tokio_fiber_and_plugin_update_and_dispose_complete_promptly() {
       let gate = ExternalGate::new();
       let gate_t = Arc::clone(&gate);
       std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(10));
+        gate_t.wait_until_polled();
         gate_t.trigger();
       });
       Box::pin(async move {
