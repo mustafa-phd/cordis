@@ -238,6 +238,8 @@ impl ServiceImpl {
     {
       loop {
         let notified = self.release_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if !self.has_dependents() {
           return;
         }
