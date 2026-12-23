@@ -1,7 +1,6 @@
-use cordis_package_sdk::testing::TestHarness;
-use cordis_package_sdk::{CordisPlugin, decode, encode};
+use cordis_package_sdk::{decode, encode};
 use {{crate_name}}::{
-    Plugin, PluginConfig, PluginRequest, PluginResponse, handle_request, handle_request_bytes,
+    PluginConfig, PluginRequest, PluginResponse, handle_request, handle_request_bytes,
 };
 
 #[test]
@@ -17,60 +16,49 @@ fn handles_request_and_increments_count() {
 }
 
 #[test]
-fn handles_blank_name_with_default() {
+fn handles_blank_name_and_greeting_with_defaults() {
     let req = PluginRequest {
         name: "   ".to_string(),
         count: 0,
     };
-    let res = handle_request("Hello", &req);
+    let res = handle_request("   ", &req);
     assert_eq!(res.greeting, "Hello, world!");
     assert_eq!(res.count, 1);
+
+    let trimmed = handle_request(
+        "  Welcome  ",
+        &PluginRequest {
+            name: "Cordis".to_string(),
+            count: u32::MAX,
+        },
+    );
+    assert_eq!(trimmed.greeting, "Welcome, Cordis!");
+    assert_eq!(trimmed.count, u32::MAX);
 }
 
 #[test]
 fn postcard_binary_round_trip() {
+    let cfg_bytes = encode(&PluginConfig {
+        greeting: "Welcome".to_string(),
+    })
+    .expect("encode config");
+    let cfg: PluginConfig = decode(&cfg_bytes).expect("decode config");
+
     let req = PluginRequest {
         name: "wasm".to_string(),
         count: 7,
     };
-    let encoded = postcard::to_allocvec(&req).expect("encode request");
-    let out = handle_request_bytes("Hello", &encoded).expect("handle postcard bytes");
-    let decoded: PluginResponse = postcard::from_bytes(&out).expect("decode response");
+    let encoded = encode(&req).expect("encode request");
+    let output_bytes = handle_request_bytes(&cfg.greeting, &encoded).expect("handle postcard bytes");
+    let decoded: PluginResponse = decode(&output_bytes).expect("decode response");
     assert_eq!(
         decoded,
         PluginResponse {
-            greeting: "Hello, wasm!".to_string(),
+            greeting: "Welcome, wasm!".to_string(),
             count: 8,
             plugin: "{{project_name}}".to_string(),
         }
     );
-}
-
-#[test]
-fn component_lifecycle_round_trip_with_test_harness() {
-    let harness = TestHarness::new();
-    Plugin::apply(PluginConfig {
-        greeting: "Welcome".to_string(),
-    })
-    .expect("apply plugin");
-
-    let req = encode(&PluginRequest {
-        name: "Cordis".to_string(),
-        count: 1,
-    })
-    .expect("encode request");
-    let reply_bytes =
-        Plugin::on_call("{{project_name}}", "request", &req).expect("dispatch request");
-    let reply: PluginResponse = decode(&reply_bytes).expect("decode reply");
-    assert_eq!(reply.greeting, "Welcome, Cordis!");
-    assert_eq!(reply.count, 2);
-    assert_eq!(reply.plugin, "{{project_name}}");
-
-    Plugin::dispose();
-    let disposed: Vec<String> = harness
-        .emitted_events_typed("lifecycle:disposed")
-        .expect("read disposed events");
-    assert_eq!(disposed, vec!["{{project_name}}".to_string()]);
 }
 
 #[test]

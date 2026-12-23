@@ -791,3 +791,247 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
   let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
   assert_eq!(exit_code, 0);
 }
+
+#[cfg(unix)]
+fn build_config_logging_plugin_wasm() -> Vec<u8> {
+  const WAT: &str = r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (type $level (enum "trace" "debug" "info" "warn" "error"))
+    (export "level" (type $level_t (eq $level)))
+    (export "log" (func $log (param "level" $level_t) (param "message" string)))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "log" (func $host_log))
+  (core func $host_log_lower (canon lower (func $host_log) (memory $mem)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "log" (func $log (param i32 i32 i32)))
+    (func (export "apply") (param $ptr i32) (param $len i32) (result i32)
+      (local $i i32)
+      (local $b i32)
+      (block $done
+        (loop $lp
+          (br_if $done (i32.ge_u (local.get $i) (local.get $len)))
+          (local.set $b (i32.load8_u (i32.add (local.get $ptr) (local.get $i))))
+          (if (i32.or (i32.lt_u (local.get $b) (i32.const 32)) (i32.ge_u (local.get $b) (i32.const 127)))
+            (then (i32.store8 (i32.add (local.get $ptr) (local.get $i)) (i32.const 32)))
+          )
+          (local.set $i (i32.add (local.get $i) (i32.const 1)))
+          (br $lp)
+        )
+      )
+      (call $log (i32.const 3) (local.get $ptr) (local.get $len))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 16))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "log" (func $host_log_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#;
+  wat::parse_str(WAT).expect("parse config-logging observer WAT")
+}
+
+#[cfg(unix)]
+async fn wait_for_file_contains(path: &std::path::Path, needle: &str, timeout: Duration) -> String {
+  let deadline = tokio::time::Instant::now() + timeout;
+  loop {
+    let contents = std::fs::read_to_string(path).unwrap_or_default();
+    if contents.contains(needle) {
+      return contents;
+    }
+    if tokio::time::Instant::now() >= deadline {
+      panic!("timed out waiting for `{}` to contain `{needle}`; actual contents:\n{contents}", path.display());
+    }
+    tokio::time::sleep(Duration::from_millis(25)).await;
+  }
+}
+
+#[cfg(unix)]
+async fn stop_child_gracefully(child: &mut tokio::process::Child) {
+  if let Some(pid) = child.id() {
+    let _ = std::process::Command::new("kill").args(["-INT", &pid.to_string()]).status();
+  }
+  if tokio::time::timeout(Duration::from_secs(5), child.wait()).await.is_err() {
+    let _ = child.kill().await;
+    let _ = child.wait().await;
+  }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_live_env_reflects_edits_deletions_and_process_env_shadowing() {
+  let dir = TempDir::new("live-env-reader");
+  let cfg_path = dir.path().join("cordis.yml");
+  let env_path = dir.path().join(".env");
+
+  std::fs::write(&env_path, "DYNAMIC_KEY=v1\nREMOVABLE_KEY=present\nSHADOWED_KEY=from-dotenv-v1\n").unwrap();
+  std::fs::write(&cfg_path, "- id: env-svc\n  name: \"@cordisjs/env\"\n  config:\n    summary: \"${DYNAMIC_KEY}|${REMOVABLE_KEY:-unset}|${SHADOWED_KEY}\"\n").unwrap();
+
+  let mut cfg = base_worker_config(cfg_path);
+  cfg.watch = true;
+  let svc = build_logger(&cfg).unwrap();
+  let mut penv = BTreeMap::new();
+  penv.insert("SHADOWED_KEY".into(), "from-os".into());
+
+  let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+  let live_env = rt.live_env();
+
+  let snap1 = live_env.snapshot();
+  assert_eq!(snap1.get("DYNAMIC_KEY").map(String::as_str), Some("v1"));
+  assert_eq!(snap1.get("REMOVABLE_KEY").map(String::as_str), Some("present"));
+  assert_eq!(snap1.get("SHADOWED_KEY").map(String::as_str), Some("from-os"));
+
+  let try_get_std_env = |r: &NativeRuntime| {
+    r.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env")))
+  };
+  let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
+
+  std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();
+  let reloaded = wait_notified(&svc_notify, Duration::from_secs(5), || {
+    let cur = live_env.snapshot();
+    cur.get("DYNAMIC_KEY").map(String::as_str) == Some("v2") && !cur.contains_key("REMOVABLE_KEY")
+  })
+  .await;
+  assert!(reloaded, "expected live_env snapshot to reflect .env edit and deletion");
+
+  let snap2 = live_env.snapshot();
+  assert_eq!(snap2.get("DYNAMIC_KEY").map(String::as_str), Some("v2"));
+  assert!(!snap2.contains_key("REMOVABLE_KEY"));
+  assert_eq!(snap2.get("SHADOWED_KEY").map(String::as_str), Some("from-os"));
+
+  let std_env = try_get_std_env(&rt).expect("std:env registered");
+  assert_eq!(std_env.env.get("DYNAMIC_KEY"), Some("v2"));
+  assert_eq!(std_env.env.get("REMOVABLE_KEY"), None);
+  assert_eq!(std_env.env.get("SHADOWED_KEY"), Some("from-os"));
+
+  rt.shutdown(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_run_in_process_watch_reloads_dotenv_edits_deletions_and_preserves_process_env() {
+  let dir = TempDir::new("cli-inproc-watch-env");
+  let cfg_path = dir.path().join("cordis.yml");
+  let env_path = dir.path().join(".env");
+  let log_path = dir.path().join("cordis.out.log");
+  let observer_wasm = dir.path().join("observer.wasm");
+
+  std::fs::write(&observer_wasm, build_config_logging_plugin_wasm()).unwrap();
+  std::fs::write(&env_path, "DYNAMIC_KEY=v1\nREMOVABLE_KEY=present\nSHADOWED_KEY=from-dotenv-v1\n").unwrap();
+  std::fs::write(&cfg_path, "- id: env-observer\n  name: \"./observer.wasm\"\n  config:\n    summary: \"DYNAMIC=${DYNAMIC_KEY}|REMOVABLE=${REMOVABLE_KEY:-unset}|SHADOWED=${SHADOWED_KEY}\"\n")
+    .unwrap();
+
+  let out_file = std::fs::File::create(&log_path).expect("create log file");
+  let err_file = out_file.try_clone().expect("clone log file");
+  let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis"))
+    .current_dir(dir.path())
+    .env("SHADOWED_KEY", "from-os")
+    .env_remove("DYNAMIC_KEY")
+    .env_remove("REMOVABLE_KEY")
+    .args(["run", "--in-process", "--watch", "--allow-unsigned-wasm", cfg_path.to_str().unwrap()])
+    .stdout(std::process::Stdio::from(out_file))
+    .stderr(std::process::Stdio::from(err_file))
+    .spawn()
+    .expect("spawn cordis run --in-process --watch");
+
+  let _ = wait_for_file_contains(&log_path, "DYNAMIC=v1|REMOVABLE=present|SHADOWED=from-os", Duration::from_secs(8)).await;
+
+  // Edit DYNAMIC_KEY, delete REMOVABLE_KEY, and attempt to override OS-shadowed SHADOWED_KEY.
+  std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();
+  let _ = wait_for_file_contains(&log_path, "DYNAMIC=v2|REMOVABLE=unset|SHADOWED=from-os", Duration::from_secs(8)).await;
+
+  stop_child_gracefully(&mut child).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cli_dev_reloads_dotenv_for_runtime_and_debounced_plugin_rebuilds() {
+  let dir = TempDir::new("cli-dev-watch-env");
+  let cfg_path = dir.path().join("cordis.yml");
+  let env_path = dir.path().join(".env");
+  let log_path = dir.path().join("cordis.out.log");
+  let build_log = dir.path().join("build-env.log");
+  let src_dir = dir.path().join("plug-src");
+  let src_file = src_dir.join("main.rs");
+  let stub_wasm = dir.path().join("stub.wasm");
+  let out_wasm = dir.path().join("plug.wasm");
+  let observer_wasm = dir.path().join("observer.wasm");
+
+  std::fs::create_dir_all(&src_dir).unwrap();
+  std::fs::write(&src_file, "// v1\n").unwrap();
+  std::fs::write(&stub_wasm, build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+  std::fs::write(&observer_wasm, build_config_logging_plugin_wasm()).unwrap();
+  std::fs::write(&env_path, "DYNAMIC_KEY=v1\nREMOVABLE_KEY=present\nSHADOWED_KEY=from-dotenv-v1\n").unwrap();
+
+  std::fs::write(
+    &cfg_path,
+    format!(
+      "- id: env-observer\n  name: \"./observer.wasm\"\n  config:\n    summary: \"DYNAMIC=${{DYNAMIC_KEY}}|REMOVABLE=${{REMOVABLE_KEY:-unset}}|SHADOWED=${{SHADOWED_KEY}}\"\n- id: buildable\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build:\n    - sh\n    - -c\n    - |\n      cp '{}' '{}'\n      printf 'DYNAMIC=%s|REMOVABLE=%s|SHADOWED=%s\\n' \"$DYNAMIC_KEY\" \"$REMOVABLE_KEY\" \"$SHADOWED_KEY\" >> '{}'\n",
+      src_dir.display(),
+      stub_wasm.display(),
+      out_wasm.display(),
+      build_log.display(),
+    ),
+  )
+  .unwrap();
+
+  let out_file = std::fs::File::create(&log_path).expect("create log file");
+  let err_file = out_file.try_clone().expect("clone log file");
+  let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_cordis"))
+    .current_dir(dir.path())
+    .env("SHADOWED_KEY", "from-os")
+    .env_remove("DYNAMIC_KEY")
+    .env_remove("REMOVABLE_KEY")
+    .args(["dev", "--allow-unsigned-wasm", "--no-hmr", "--debounce", "40", cfg_path.to_str().unwrap()])
+    .stdout(std::process::Stdio::from(out_file))
+    .stderr(std::process::Stdio::from(err_file))
+    .spawn()
+    .expect("spawn cordis dev");
+
+  let _ = wait_for_file_contains(&build_log, "DYNAMIC=v1|REMOVABLE=present|SHADOWED=from-os", Duration::from_secs(8)).await;
+  let _ = wait_for_file_contains(&log_path, "DYNAMIC=v1|REMOVABLE=present|SHADOWED=from-os", Duration::from_secs(8)).await;
+
+  // Edit DYNAMIC_KEY, delete REMOVABLE_KEY, and attempt to override OS-shadowed SHADOWED_KEY.
+  std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();
+  let _ = wait_for_file_contains(&log_path, "DYNAMIC=v2|REMOVABLE=unset|SHADOWED=from-os", Duration::from_secs(8)).await;
+
+  // Trigger a debounced plugin rebuild and verify it receives the reloaded live_env snapshot.
+  std::fs::write(&src_file, "// v2\n").unwrap();
+  let _ = wait_for_file_contains(&build_log, "DYNAMIC=v2|REMOVABLE=|SHADOWED=from-os", Duration::from_secs(8)).await;
+
+  stop_child_gracefully(&mut child).await;
+}

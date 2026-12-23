@@ -882,7 +882,7 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
     }
   }
   let svc = build_logger(&opts.config).map_err(bmsg)?;
-  let rt = NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), Some(env_map), &extra_trust_keys).await.map_err(bmsg)?;
+  let rt = NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, &extra_trust_keys).await.map_err(bmsg)?;
 
   let win = Duration::from_millis(opts.debounce_ms.max(10));
   let max_wait = win.saturating_mul(4);
@@ -976,7 +976,7 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
     }
   }
   drop(tx);
-  let (sc, kc, jobs, dev_env) = (specs, key, opts.build.jobs, env_map.clone());
+  let (sc, kc, jobs, live_env) = (specs, key, opts.build.jobs, rt.live_env());
   #[cfg(feature = "hmr")]
   let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
   #[cfg(not(feature = "hmr"))]
@@ -984,13 +984,14 @@ async fn run_dev_with_shutdown_signal(mut opts: DevOptions, env: &CliEnvResult, 
   let task = tokio::spawn(async move {
     let deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
     run_debounced_channel_loop(rx, overflow, deb, move |batch| {
-      let (sc, kc, dev_env) = (sc.clone(), kc.clone(), dev_env.clone());
+      let (sc, kc, live_env) = (sc.clone(), kc.clone(), live_env.clone());
       #[cfg(feature = "hmr")]
       let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
       async move {
         let dirty: Vec<_> = if batch.overflowed { sc } else { batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect() };
         if !dirty.is_empty() {
-          let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(&dev_env)).await;
+          let dev_env = live_env.snapshot();
+          let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(dev_env.as_ref())).await;
           print_build_summary(&sum);
           #[cfg(feature = "hmr")]
           {

@@ -333,3 +333,20 @@ fn ignore_existing_refuses_symlink_targets_and_preserves_preexisting_files() {
   assert!(!cwd2.join("rust-toolchain.toml").exists());
   assert_eq!(std::fs::read_to_string(cwd2.join("Cargo.toml")).unwrap(), "# preexisting cargo\n");
 }
+
+#[test]
+fn wasm_plugin_scaffold_renders_clean_tests_without_test_harness() {
+  let cwd = temp_test_dir("wasm-plugin-no-harness");
+  let code = run_scaffold_with_args(ScaffoldOptions::default(), CreateArgs { project: Some("my-wasm-plugin".to_string()), template: Some("wasm-plugin".to_string()), ..Default::default() }, &cwd);
+  assert_eq!(code, 0);
+
+  let rendered = std::fs::read_to_string(cwd.join("my-wasm-plugin/tests/plugin_tests.rs")).expect("read rendered tests/plugin_tests.rs");
+  assert!(!rendered.contains("TestHarness"), "rendered tests must not reference TestHarness:\n{rendered}");
+  assert!(!rendered.contains("cordis_package_sdk::testing"), "rendered tests must not import cordis_package_sdk::testing:\n{rendered}");
+  assert!(!rendered.contains("{{crate_name}}"), "crate_name placeholder must be substituted:\n{rendered}");
+  assert!(!rendered.contains("{{project_name}}"), "project_name placeholder must be substituted:\n{rendered}");
+  assert!(rendered.contains("use my_wasm_plugin::{"), "expected hyphenated crate identifier substitution:\n{rendered}");
+  assert!(rendered.contains("\"my-wasm-plugin\""), "expected project_name substitution:\n{rendered}");
+  assert!(rendered.contains("PluginConfig"), "expected PluginConfig codec round-trip test:\n{rendered}");
+  assert!(rendered.contains("u32::MAX"), "expected u32::MAX saturation assertion:\n{rendered}");
+}
