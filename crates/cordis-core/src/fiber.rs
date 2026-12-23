@@ -146,6 +146,8 @@ struct FiberData {
   live: bool,
   needs_restart: bool,
   needs_reeval: bool,
+  dep_seq: u64,
+  retry_on_failure_gen: Option<u64>,
   missing: usize,
   dep_states: FastHashMap<String, bool>,
   config: AnyArc,
@@ -186,6 +188,8 @@ impl FiberData {
       live: false,
       needs_restart: false,
       needs_reeval: false,
+      dep_seq: 0,
+      retry_on_failure_gen: None,
       missing: 0,
       dep_states: FastHashMap::default(),
       config,
@@ -614,23 +618,50 @@ impl Fiber {
   pub(crate) fn init_dep_watchers(&self) {
     let base = self.ctx();
     let inject = self.inject();
-    self.recompute_dep_states(&base, &inject);
+    {
+      let reqs = inject.required_names();
+      let mut d = write(&self.inner.data);
+      d.dep_states.clear();
+      d.dep_states.reserve(reqs.len());
+      for dep in reqs {
+        d.dep_states.insert(dep, false);
+      }
+      d.missing = d.dep_states.len();
+    }
     self.inner.root.services.register_watchers(self, &base, &inject);
+    self.recompute_dep_states(&base, &inject);
   }
 
   fn recompute_dep_states(&self, base: &Context, inject: &Inject) {
-    let mut dep_states = FastHashMap::default();
-    let mut missing = 0usize;
-    for dep in inject.required_names() {
-      let met = self.inner.root.services.resolve_impl(base, &dep).is_some();
-      if !met {
-        missing += 1;
+    let reqs = inject.required_names();
+    loop {
+      let seq = {
+        let d = read(&self.inner.data);
+        if d.disposed {
+          return;
+        }
+        d.dep_seq
+      };
+      let mut dep_states = FastHashMap::default();
+      dep_states.reserve(reqs.len());
+      let mut missing = 0usize;
+      for dep in &reqs {
+        let met = self.inner.root.services.resolve_impl(base, dep).is_some();
+        if !met {
+          missing += 1;
+        }
+        dep_states.insert(dep.clone(), met);
       }
-      dep_states.insert(dep, met);
+      let mut d = write(&self.inner.data);
+      if d.disposed {
+        return;
+      }
+      if d.dep_seq == seq {
+        d.dep_states = dep_states;
+        d.missing = missing;
+        return;
+      }
     }
-    let mut d = write(&self.inner.data);
-    d.dep_states = dep_states;
-    d.missing = missing;
   }
 
   pub(crate) fn on_slot_changed(&self, name: &str, available: bool, force_reeval: bool) {
@@ -642,6 +673,7 @@ impl Fiber {
       if d.disposed {
         return;
       }
+      d.dep_seq = d.dep_seq.wrapping_add(1);
       let mut should_poke = false;
       if let Some(met) = d.dep_states.get_mut(name) {
         if *met != available {
@@ -995,6 +1027,32 @@ impl Fiber {
     Ok(())
   }
 
+  pub(crate) fn wake_as_contender(&self, generation: u64) {
+    let spawn = {
+      let mut d = write(&self.inner.data);
+      if d.disposed || d.generation != generation {
+        return;
+      }
+      match d.state {
+        FiberState::Failed => {
+          d.failure = None;
+          d.retry_on_failure_gen = None;
+          d.needs_restart = true;
+          d.needs_reeval = true;
+          Some(self.poke_locked(&mut d))
+        }
+        FiberState::Loading => {
+          d.retry_on_failure_gen = Some(generation);
+          None
+        }
+        _ => None,
+      }
+    };
+    if let Some(spawn) = spawn {
+      self.notify_driver(spawn);
+    }
+  }
+
   pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
     #[cfg(not(target_arch = "wasm32"))]
     let (reply, rx) = tokio::sync::oneshot::channel();
@@ -1008,12 +1066,15 @@ impl Fiber {
       if d.disposed {
         return Box::pin(async { Err(FiberError::new(FiberErrorCode::Disposed).into()) });
       }
-      if let Some(rt) = &d.runtime {
+      let config = if let Some(rt) = &d.runtime {
         let fiber_name = rt.name().map(str::to_owned).unwrap_or_else(|| format!("fiber#{}", self.inner.id));
-        if let Err(err) = rt.validate_config(&fiber_name, &config) {
-          return Box::pin(async move { Err(err) });
+        match rt.validate_and_unwrap_config(&fiber_name, config) {
+          Ok(unwrapped) => unwrapped,
+          Err(err) => return Box::pin(async move { Err(err) }),
         }
-      }
+      } else {
+        config
+      };
       let superseded = d.pending_update.replace(PendingUpdate { config, reply });
       (self.poke_locked(&mut d), superseded)
     };
@@ -1071,16 +1132,28 @@ impl Fiber {
   }
 
   fn record_failure(&self, err: CoreError) {
-    if read(&self.inner.data).disposed {
-      return;
-    }
     let err = self.annotate_err(err);
-    {
+    let retry_spawn = {
       let mut d = write(&self.inner.data);
-      d.failure = Some(err.clone());
-      d.state = FiberState::Failed;
-      #[cfg(not(target_arch = "wasm32"))]
-      self.inner.status.send_modify(|s| s.state = FiberState::Failed);
+      if d.disposed {
+        return;
+      }
+      if d.retry_on_failure_gen.take() == Some(d.generation) {
+        d.failure = None;
+        d.needs_restart = true;
+        d.needs_reeval = true;
+        Some(self.poke_locked(&mut d))
+      } else {
+        d.failure = Some(err.clone());
+        d.state = FiberState::Failed;
+        #[cfg(not(target_arch = "wasm32"))]
+        self.inner.status.send_modify(|s| s.state = FiberState::Failed);
+        None
+      }
+    };
+    if let Some(spawn) = retry_spawn {
+      self.notify_driver(spawn);
+      return;
     }
     self.report_error(err);
   }
@@ -1095,6 +1168,7 @@ impl Fiber {
       d.live = false;
       d.needs_reeval = false;
       d.needs_restart = false;
+      d.retry_on_failure_gen = None;
       let pending_update = d.pending_update.take();
       let res = if !self.is_root() {
         d.config = Arc::new(());
@@ -1464,9 +1538,23 @@ impl Fiber {
     let Some(upd) = write(&self.inner.data).pending_update.take() else {
       return;
     };
-    let res = self.run_update(upd.config).await;
+    let mut res = self.run_update(upd.config).await;
     self.drain_after_update().await;
+    if res.is_ok() {
+      res = self.post_update_outcome();
+    }
     send_update_reply(upd.reply, res);
+  }
+
+  fn post_update_outcome(&self) -> Result<(), CoreError> {
+    let d = read(&self.inner.data);
+    if d.disposed {
+      return Err(FiberError::new(FiberErrorCode::Disposed).into());
+    }
+    if let Some(err) = &d.failure {
+      return Err(err.clone());
+    }
+    Ok(())
   }
 
   async fn drain_after_update(&self) {
@@ -1505,7 +1593,7 @@ impl Fiber {
     }
   }
 
-  async fn execute_update_restart(&self) {
+  async fn execute_update_restart(&self) -> Result<(), CoreError> {
     {
       let mut d = write(&self.inner.data);
       d.failure = None;
@@ -1513,10 +1601,14 @@ impl Fiber {
       d.needs_reeval = true;
     }
     self.step_stop().await;
-    if !read(&self.inner.data).disposed && read(&self.inner.data).failure.is_none() {
-      write(&self.inner.data).needs_reeval = true;
+    {
+      let mut d = write(&self.inner.data);
+      if !d.disposed && d.failure.is_none() {
+        d.needs_reeval = true;
+      }
     }
     self.drain_after_update().await;
+    self.post_update_outcome()
   }
 
   async fn run_apply(&self, mut resolved: Vec<Arc<ServiceImpl>>, opt_resolved: Vec<(String, Option<Arc<ServiceImpl>>)>) {
@@ -1531,6 +1623,7 @@ impl Fiber {
       d.ctx = Some(run_ctx.clone());
       d.signal = Some(AbortSignal::new());
       d.failure = None;
+      d.retry_on_failure_gen = None;
       d.optional_ids = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
       resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
       d.dependencies.clear();
@@ -1588,10 +1681,15 @@ impl Fiber {
           self.fail_with(CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing_provs.join(", ")))).await;
           return;
         }
-        let d = read(&self.inner.data);
+        let mut d = write(&self.inner.data);
+        d.retry_on_failure_gen = None;
         if !d.disposed && !d.needs_restart {
-          drop(d);
-          self.set_state(FiberState::Active);
+          d.state = FiberState::Active;
+          #[cfg(not(target_arch = "wasm32"))]
+          self.inner.status.send_modify(|s| {
+            s.state = FiberState::Active;
+            s.disposed = d.disposed;
+          });
         }
       }
       Err(err) => {
@@ -1621,8 +1719,7 @@ impl Fiber {
           Box::pin(async move {
             r_in.store(true, Ordering::SeqCst);
             write(&f_in.inner.data).config = cfg_in;
-            f_in.execute_update_restart().await;
-            Ok(())
+            f_in.execute_update_restart().await
           })
         })
         .await;
@@ -1640,7 +1737,7 @@ impl Fiber {
       res?;
     } else {
       write(&self.inner.data).config = to_commit;
-      self.execute_update_restart().await;
+      self.execute_update_restart().await?;
     }
     Ok(())
   }

@@ -459,3 +459,251 @@ async fn prepare_runs_before_cycle_detection_and_coexists_with_component() {
   assert!(matches!(cycle_err, PluginError::Core(_)));
   assert!(cycle_err.source().is_some());
 }
+
+#[tokio::test]
+async fn plugin_update_propagates_apply_error_and_records_failed_state() {
+  let root = Context::new();
+  let reports = Arc::new(Mutex::new(Vec::new()));
+  let reports_cb = Arc::clone(&reports);
+  root
+    .components()
+    .on_error(move |report| {
+      reports_cb.lock().unwrap().push(report.error.to_string());
+      Ok(())
+    })
+    .unwrap();
+
+  let applied = Arc::new(Mutex::new(Vec::new()));
+  let disposed = Arc::new(AtomicUsize::new(0));
+  let pf = root.use_plugin_default(ServerPlugin { applied: Arc::clone(&applied), disposed: Arc::clone(&disposed) }, RawConfig { port: 3100, fail_apply: false }).unwrap();
+  pf.await_active().await.unwrap();
+
+  let err = pf.update(RawConfig { port: 4100, fail_apply: true }).await.unwrap_err();
+  match err {
+    PluginError::Core(core_err) => {
+      assert!(core_err.to_string().contains("failed to bind port 4100"), "unexpected error: {core_err}");
+      assert!(core_err.to_string().contains("server-plugin"), "expected plugin name annotation: {core_err}");
+    }
+    other => panic!("expected PluginError::Core, got {other:?}"),
+  }
+  assert_eq!(pf.state(), FiberState::Failed);
+  assert_eq!(disposed.load(Ordering::SeqCst), 1);
+  assert_eq!(reports.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn fiber_update_propagates_apply_timeout_missing_service_and_concurrent_disposal() {
+  use cordis_core::Component;
+  use std::time::Duration;
+  use tokio::sync::Notify;
+
+  // 1. Apply timeout during Fiber::update
+  {
+    let root = Context::new();
+    let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+    let comp = Component::with_config_async::<bool, _>(|_ctx, hang| {
+      Box::pin(async move {
+        if *hang {
+          std::future::pending::<()>().await;
+        }
+        Ok(EffectOutput::None)
+      })
+    })
+    .with_name("TimeoutOnUpdate");
+
+    let fiber = root.use_component_with(comp, Arc::new(false), FiberOptions { apply_timeout: Some(Duration::from_millis(40)), dispose_timeout: None }).unwrap();
+    fiber.await_active().await.unwrap();
+
+    let err = fiber.update(Arc::new(true)).await.unwrap_err();
+    match err.kind() {
+      CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Timeout),
+      other => panic!("expected Timeout FiberError, got {other:?}"),
+    }
+    assert_eq!(fiber.state(), FiberState::Failed);
+  }
+
+  // 2. Missing declared service provision during PluginFiber::update
+  {
+    struct ToggleProvidePlugin;
+    impl Plugin for ToggleProvidePlugin {
+      type Config = bool;
+      type Input = bool;
+      type PrepareError = PrepareErr;
+      type ApplyError = ApplyErr;
+
+      fn name(&self) -> Cow<'_, str> {
+        Cow::Borrowed("toggle-provide")
+      }
+
+      fn provide(&self) -> Vec<String> {
+        vec!["toggle_svc".to_owned()]
+      }
+
+      fn prepare(&self, config: bool) -> Result<bool, PrepareErr> {
+        Ok(config)
+      }
+
+      async fn apply(&self, ctx: Context, should_provide: &bool) -> Result<EffectOutput, ApplyErr> {
+        if *should_provide {
+          ctx.provide_named("toggle_svc", Arc::new(1u32)).map_err(|e| ApplyErr(e.to_string()))?;
+        }
+        Ok(EffectOutput::None)
+      }
+    }
+
+    let root = Context::new();
+    let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+    let pf = root.use_plugin_default(ToggleProvidePlugin, true).unwrap();
+    pf.await_active().await.unwrap();
+
+    let err = pf.update(false).await.unwrap_err();
+    match err {
+      PluginError::Core(core_err) => {
+        assert!(core_err.to_string().contains("did not provide declared service(s): toggle_svc"), "unexpected error: {core_err}");
+      }
+      other => panic!("expected PluginError::Core, got {other:?}"),
+    }
+    assert_eq!(pf.state(), FiberState::Failed);
+  }
+
+  // 3. Concurrent disposal during Fiber::update
+  {
+    let root = Context::new();
+    let entered_apply = Arc::new(Notify::new());
+    let release_apply = Arc::new(Notify::new());
+    let entered_cb = Arc::clone(&entered_apply);
+    let release_cb = Arc::clone(&release_apply);
+
+    let comp = Component::with_config_async::<u32, _>(move |_ctx, ver| {
+      let entered = Arc::clone(&entered_cb);
+      let release = Arc::clone(&release_cb);
+      Box::pin(async move {
+        if *ver == 2 {
+          entered.notify_one();
+          release.notified().await;
+        }
+        Ok(EffectOutput::None)
+      })
+    })
+    .with_name("DisposeDuringUpdate");
+
+    let fiber = root.use_component_with(comp, Arc::new(1u32), FiberOptions::default()).unwrap();
+    fiber.await_active().await.unwrap();
+
+    let update_fut = fiber.update(Arc::new(2u32));
+    tokio::pin!(update_fut);
+
+    tokio::select! {
+      res = &mut update_fut => panic!("update finished before apply was released: {res:?}"),
+      () = entered_apply.notified() => {}
+    }
+
+    let dispose_fut = fiber.dispose();
+    tokio::pin!(dispose_fut);
+    assert!(futures_util::poll!(&mut dispose_fut).is_pending(), "dispose must wait for in-flight update apply");
+    release_apply.notify_one();
+
+    let err = update_fut.await.unwrap_err();
+    dispose_fut.await.unwrap();
+    match err.kind() {
+      CoreErrorKind::Fiber(fe) => assert_eq!(fe.code, FiberErrorCode::Disposed),
+      other => panic!("expected Disposed FiberError, got {other:?}"),
+    }
+    assert_eq!(fiber.state(), FiberState::Disposed);
+  }
+}
+
+#[tokio::test]
+async fn plugin_config_and_on_update_expose_downcastable_input_while_rejecting_replayed_untyped_updates() {
+  struct HotReloadPlugin {
+    applied: Arc<Mutex<Vec<u16>>>,
+    in_place: Arc<Mutex<Vec<u16>>>,
+  }
+
+  impl Plugin for HotReloadPlugin {
+    type Config = RawConfig;
+    type Input = ValidatedInput;
+    type PrepareError = PrepareErr;
+    type ApplyError = ApplyErr;
+
+    fn name(&self) -> Cow<'_, str> {
+      Cow::Borrowed("hot-reload-plugin")
+    }
+
+    fn prepare(&self, config: Self::Config) -> Result<Self::Input, Self::PrepareError> {
+      if config.port == 0 {
+        return Err(PrepareErr("port must be non-zero".to_owned()));
+      }
+      Ok(ValidatedInput { port: config.port, fail_apply: config.fail_apply })
+    }
+
+    async fn apply(&self, ctx: Context, input: &Self::Input) -> Result<EffectOutput, Self::ApplyError> {
+      if input.fail_apply {
+        return Err(ApplyErr(format!("restart apply failed on port {}", input.port)));
+      }
+      self.applied.lock().unwrap().push(input.port);
+      let in_place = Arc::clone(&self.in_place);
+      ctx
+        .fiber()
+        .on_update(move |cfg, next| {
+          let in_place = Arc::clone(&in_place);
+          Box::pin(async move {
+            let next_input = cfg.downcast::<ValidatedInput>().expect("on_update must receive downcastable P::Input");
+            // Ports < 9000 hot-reload in-place without restart; ports >= 9000 delegate to next().await to restart.
+            if next_input.port < 9000 {
+              in_place.lock().unwrap().push(next_input.port);
+              Ok(())
+            } else {
+              next().await
+            }
+          })
+        })
+        .map_err(|e| ApplyErr(e.to_string()))?;
+      Ok(EffectOutput::None)
+    }
+  }
+
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+  let applied = Arc::new(Mutex::new(Vec::new()));
+  let in_place = Arc::new(Mutex::new(Vec::new()));
+  let pf = root.use_plugin_default(HotReloadPlugin { applied: Arc::clone(&applied), in_place: Arc::clone(&in_place) }, RawConfig { port: 8080, fail_apply: false }).unwrap();
+  pf.await_active().await.unwrap();
+
+  // 1. Fiber::config() directly downcasts to P::Input.
+  let initial_cfg = pf.config().downcast::<ValidatedInput>().expect("Fiber::config() must downcast to P::Input");
+  assert_eq!(initial_cfg.port, 8080);
+  let gen_after_start = pf.generation();
+
+  // 2. In-place hot reload via on_update does not restart the fiber and updates Fiber::config().
+  pf.update(RawConfig { port: 8081, fail_apply: false }).await.unwrap();
+  assert_eq!(pf.state(), FiberState::Active);
+  assert_eq!(pf.generation(), gen_after_start);
+  assert_eq!(*applied.lock().unwrap(), vec![8080]);
+  assert_eq!(*in_place.lock().unwrap(), vec![8081]);
+  assert_eq!(pf.config().downcast::<ValidatedInput>().unwrap().port, 8081);
+
+  // 3. Delegating to next().await restarts with the new P::Input.
+  pf.update(RawConfig { port: 9090, fail_apply: false }).await.unwrap();
+  assert_eq!(pf.state(), FiberState::Active);
+  assert!(pf.generation() > gen_after_start);
+  assert_eq!(*applied.lock().unwrap(), vec![8080, 9090]);
+  assert_eq!(pf.config().downcast::<ValidatedInput>().unwrap().port, 9090);
+
+  // 4. Untyped Fiber::update still rejects raw Arc<P::Input> AND replayed fiber.config().
+  let raw_err = pf.fiber().update(Arc::new(ValidatedInput { port: 8082, fail_apply: false })).await.unwrap_err();
+  assert!(raw_err.to_string().contains("config type mismatch"), "unexpected error: {raw_err}");
+  let replay_err = pf.fiber().update(pf.config()).await.unwrap_err();
+  assert!(replay_err.to_string().contains("config type mismatch"), "unexpected error: {replay_err}");
+  assert_eq!(pf.config().downcast::<ValidatedInput>().unwrap().port, 9090);
+
+  // 5. Delegating to next().await when the restarted apply fails propagates the ApplyError.
+  let err = pf.update(RawConfig { port: 9091, fail_apply: true }).await.unwrap_err();
+  match err {
+    PluginError::Core(core_err) => {
+      assert!(core_err.to_string().contains("restart apply failed on port 9091"), "unexpected error: {core_err}");
+    }
+    other => panic!("expected PluginError::Core, got {other:?}"),
+  }
+  assert_eq!(pf.state(), FiberState::Failed);
+}

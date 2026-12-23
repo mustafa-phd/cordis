@@ -144,3 +144,92 @@ async fn notify_waiters_loops_drain_tasks_flush_and_release_dependents_without_h
     tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("post-dispose RuntimeTracker::flush must not hang");
   }
 }
+
+#[tokio::test]
+async fn concurrent_fiber_mount_and_service_registration_never_hangs_await_active() {
+  let handle = tokio::runtime::Handle::current();
+  for iter in 0..64u32 {
+    let root = Context::new();
+    let dep_a = format!("race_dep_a_{iter}");
+    let dep_b = format!("race_dep_b_{iter}");
+    let dep_c = format!("race_dep_c_{iter}");
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+
+    let root_mount = root.clone();
+    let barrier_mount = Arc::clone(&barrier);
+    let deps_mount = vec![dep_a.clone(), dep_b.clone(), dep_c.clone()];
+    let h_mount = handle.clone();
+    let mount_thread = std::thread::spawn(move || {
+      let _guard = h_mount.enter();
+      barrier_mount.wait();
+      let mut fibers = Vec::with_capacity(8);
+      for idx in 0..8usize {
+        let comp = Component::new(|_ctx| Ok(EffectOutput::None)).with_name(format!("RaceMount_{iter}_{idx}")).with_inject(Inject::from_names(deps_mount.clone()));
+        fibers.push(root_mount.use_component(comp).unwrap());
+      }
+      fibers
+    });
+
+    let root_prov = root.clone();
+    let barrier_prov = Arc::clone(&barrier);
+    let h_prov = handle.clone();
+    let prov_thread = std::thread::spawn(move || {
+      let _guard = h_prov.enter();
+      barrier_prov.wait();
+      let g1 = root_prov.provide_named(dep_a, Arc::new(1u32)).unwrap();
+      let g2 = root_prov.provide_named(dep_b, Arc::new(2u32)).unwrap();
+      let g3 = root_prov.provide_named(dep_c, Arc::new(3u32)).unwrap();
+      (g1, g2, g3)
+    });
+
+    let fibers = mount_thread.join().unwrap();
+    let _guards = prov_thread.join().unwrap();
+
+    for fiber in &fibers {
+      tokio::time::timeout(Duration::from_secs(2), fiber.await_active()).await.expect("fiber.await_active() must not hang on concurrent mount + service registration").unwrap();
+      assert_eq!(fiber.state(), FiberState::Active);
+    }
+  }
+}
+
+#[tokio::test]
+async fn concurrent_replace_runtime_and_service_registration_never_strands_fiber() {
+  let handle = tokio::runtime::Handle::current();
+  for iter in 0..48u32 {
+    let root = Context::new();
+    let new_dep_a = format!("rep_dep_a_{iter}");
+    let new_dep_b = format!("rep_dep_b_{iter}");
+
+    let comp_v1 = Component::new(|_ctx| Ok(EffectOutput::None)).with_name(format!("RepTarget_{iter}"));
+    let fiber = root.use_component(comp_v1.clone()).unwrap();
+    fiber.await_active().await.unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let root_rep = root.clone();
+    let barrier_rep = Arc::clone(&barrier);
+    let comp_v2 = Component::new(|_ctx| Ok(EffectOutput::None)).with_name(format!("RepTarget_{iter}_v2")).with_inject(Inject::from_names(vec![new_dep_a.clone(), new_dep_b.clone()]));
+    let h_rep = handle.clone();
+    let rep_thread = std::thread::spawn(move || {
+      let _guard = h_rep.enter();
+      barrier_rep.wait();
+      root_rep.components().replace(&comp_v1, comp_v2);
+    });
+
+    let root_prov = root.clone();
+    let barrier_prov = Arc::clone(&barrier);
+    let h_prov = handle.clone();
+    let prov_thread = std::thread::spawn(move || {
+      let _guard = h_prov.enter();
+      barrier_prov.wait();
+      let g1 = root_prov.provide_named(new_dep_a, Arc::new(10u32)).unwrap();
+      let g2 = root_prov.provide_named(new_dep_b, Arc::new(20u32)).unwrap();
+      (g1, g2)
+    });
+
+    rep_thread.join().unwrap();
+    let _guards = prov_thread.join().unwrap();
+
+    tokio::time::timeout(Duration::from_secs(2), fiber.await_active()).await.expect("fiber.await_active() must not hang on concurrent replace_runtime + service registration").unwrap();
+    assert_eq!(fiber.state(), FiberState::Active);
+  }
+}

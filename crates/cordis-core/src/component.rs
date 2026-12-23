@@ -273,11 +273,15 @@ fn cycle_dfs_indexed(
   None
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+type AnyArc = Arc<dyn Any + Send + Sync>;
+type UnwrapPayloadFn = fn(&AnyArc) -> Option<AnyArc>;
+
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ConfigContract {
   pub(crate) contract_id: TypeId,
   pub(crate) payload_type: TypeId,
   pub(crate) expected_name: &'static str,
+  pub(crate) unwrap_payload: UnwrapPayloadFn,
 }
 
 #[derive(Clone)]
@@ -388,13 +392,14 @@ impl ComponentRuntime {
     self.config_contract.map(|c| c.contract_id)
   }
 
-  pub(crate) fn validate_config(&self, fiber_name: &str, config: &Arc<dyn Any + Send + Sync>) -> Result<(), CoreError> {
-    if let Some(contract) = self.config_contract
-      && config.as_ref().type_id() != contract.payload_type
-    {
-      return Err(CoreError::custom(format!("component `{fiber_name}` config type mismatch, expected `{}`", contract.expected_name)));
+  pub(crate) fn validate_and_unwrap_config(&self, fiber_name: &str, config: Arc<dyn Any + Send + Sync>) -> Result<Arc<dyn Any + Send + Sync>, CoreError> {
+    if let Some(contract) = self.config_contract {
+      if config.as_ref().type_id() != contract.payload_type {
+        return Err(CoreError::custom(format!("component `{fiber_name}` config type mismatch, expected `{}`", contract.expected_name)));
+      }
+      return (contract.unwrap_payload)(&config).ok_or_else(|| CoreError::custom(format!("component `{fiber_name}` config type mismatch, expected `{}`", contract.expected_name)));
     }
-    Ok(())
+    Ok(config)
   }
 
   pub(crate) fn id(&self) -> u64 {

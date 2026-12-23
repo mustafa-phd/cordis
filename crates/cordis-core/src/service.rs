@@ -8,7 +8,7 @@ use crate::effect::{Disposable, EffectOutput};
 use crate::error::{AccessError, CoreError};
 use crate::events::{EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
-use crate::fiber::{Fiber, FiberInner, FiberState};
+use crate::fiber::{Fiber, FiberInner};
 use crate::lock::{lock, read, write};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
@@ -365,11 +365,12 @@ fn wrap_slot<T: Any + Send + Sync + 'static>(name: &str, slot: &ServiceSlot, use
 }
 
 type RealmWatchers = FastHashMap<RealmId, FastHashMap<u64, Weak<FiberInner>>>;
+type ContenderBucket = FastHashMap<u64, (Fiber, u64)>;
 
 pub(crate) struct ServiceRegistryInner {
   interner: NameInterner,
   slots: RwLock<FastHashMap<(SlotId, RealmId), ServiceSlot>>,
-  contenders: Mutex<FastHashMap<(u64, RealmId), Vec<Fiber>>>,
+  contenders: Mutex<FastHashMap<(u64, RealmId), ContenderBucket>>,
   watchers: RwLock<FastHashMap<u64, RealmWatchers>>,
 }
 
@@ -557,11 +558,9 @@ impl ServiceRegistryInner {
 
   pub(crate) fn wake_contenders_if_vacant(&self, name_id: u64, realm: RealmId) {
     let vacant = !read(&self.slots).contains_key(&(SlotId::Named(name_id), realm));
-    if vacant && let Some(list) = lock(&self.contenders).remove(&(name_id, realm)) {
-      for f in list {
-        if f.state() == FiberState::Failed {
-          let _ = f.restart();
-        }
+    if vacant && let Some(contenders) = lock(&self.contenders).remove(&(name_id, realm)) {
+      for (fiber, generation) in contenders.into_values() {
+        fiber.wake_as_contender(generation);
       }
     }
   }
@@ -740,11 +739,10 @@ impl ServiceRegistry {
           let named_key = (SlotId::Named(name_id), realm);
           if let Some(ex) = table.get(&named_key) {
             if ex.imp.owner_fiber_id() != owner_e.fiber().id() && !owner_e.fiber().is_root() {
-              let mut c = lock(&inner.contenders);
-              let list = c.entry((name_id, realm)).or_default();
-              if !list.iter().any(|f| f.id() == owner_e.fiber().id()) {
-                list.push(owner_e.fiber().clone());
-              }
+              let fiber = owner_e.fiber().clone();
+              let fid = fiber.id();
+              let generation = owner_e.generation();
+              lock(&inner.contenders).entry((name_id, realm)).or_default().insert(fid, (fiber, generation));
             }
             return Err(AccessError::already_registered(name.as_ref(), &ex.imp.ctx.fiber().name()).into());
           }

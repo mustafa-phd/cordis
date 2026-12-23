@@ -335,3 +335,171 @@ async fn contenders_transfer_across_hot_reload_and_retry_when_replacement_dispos
   assert_eq!(contender_fiber.state(), FiberState::Active);
   assert_eq!(*root.service_named::<&'static str>("broker").unwrap(), "backup");
 }
+
+#[tokio::test]
+async fn contender_paused_in_async_cleanup_retries_automatically_when_incumbent_disposes() {
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+  let entered_cleanup = Arc::new(Notify::new());
+  let release_cleanup = Arc::new(Notify::new());
+  let attempts = Arc::new(AtomicUsize::new(0));
+
+  let primary = Component::new(|ctx| {
+    ctx.provide_named("async_race_svc", Arc::new("primary"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("PrimaryAsyncRace");
+  let primary_fiber = root.use_component(primary).unwrap();
+  primary_fiber.await_active().await.unwrap();
+
+  let entered_cb = Arc::clone(&entered_cleanup);
+  let release_cb = Arc::clone(&release_cleanup);
+  let attempts_cb = Arc::clone(&attempts);
+  let contender = Component::new(move |ctx| {
+    let attempt = attempts_cb.fetch_add(1, Ordering::SeqCst) + 1;
+    if attempt == 1 {
+      let entered = Arc::clone(&entered_cb);
+      let release = Arc::clone(&release_cb);
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::async_disposer(move || {
+            Box::pin(async move {
+              entered.notify_one();
+              release.notified().await;
+              Ok(())
+            })
+          }))
+        },
+        Some("slow_cleanup"),
+      )?;
+    }
+    ctx.provide_named("async_race_svc", Arc::new("contender"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("ContenderAsyncRace");
+
+  let contender_fiber = root.use_component(contender).unwrap();
+
+  // Wait until contender fails provide_named and pauses inside its async effect disposer while still Loading.
+  entered_cleanup.notified().await;
+  assert_eq!(contender_fiber.state(), FiberState::Loading);
+
+  // Dispose incumbent while contender is still Loading inside async cleanup.
+  primary_fiber.dispose().await.unwrap();
+  assert_eq!(primary_fiber.state(), FiberState::Disposed);
+
+  // Release contender cleanup -> deferred contender wakeup must automatically restart and claim the slot.
+  release_cleanup.notify_one();
+  contender_fiber.await_active().await.unwrap();
+  assert_eq!(contender_fiber.state(), FiberState::Active);
+  assert_eq!(attempts.load(Ordering::SeqCst), 2);
+  assert_eq!(*root.service_named::<&'static str>("async_race_svc").unwrap(), "contender");
+}
+
+#[tokio::test]
+async fn loading_contender_catching_already_registered_clears_retry_flag_without_spurious_restart() {
+  let root = Context::new();
+  let caught_err = Arc::new(Notify::new());
+  let proceed_apply = Arc::new(Notify::new());
+  let attempts = Arc::new(AtomicUsize::new(0));
+
+  let primary = Component::new(|ctx| {
+    ctx.provide_named("catch_race_svc", Arc::new("primary"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("PrimaryCatchRace");
+  let primary_fiber = root.use_component(primary).unwrap();
+  primary_fiber.await_active().await.unwrap();
+
+  let caught_cb = Arc::clone(&caught_err);
+  let proceed_cb = Arc::clone(&proceed_apply);
+  let attempts_cb = Arc::clone(&attempts);
+  let contender = Component::from_executor(Arc::new(move |ctx, _| {
+    let caught = Arc::clone(&caught_cb);
+    let proceed = Arc::clone(&proceed_cb);
+    let attempts = Arc::clone(&attempts_cb);
+    Box::pin(async move {
+      attempts.fetch_add(1, Ordering::SeqCst);
+      // Collide with incumbent, registering as contender, then swallow the error and return Ok.
+      let res = ctx.provide_named("catch_race_svc", Arc::new("contender"));
+      assert!(res.is_err());
+      caught.notify_one();
+      proceed.notified().await;
+      Ok(EffectOutput::None)
+    })
+  }))
+  .with_name("ContenderCatchRace");
+
+  let contender_fiber = root.use_component(contender).unwrap();
+  caught_err.notified().await;
+  assert_eq!(contender_fiber.state(), FiberState::Loading);
+
+  // Incumbent disposes while contender is still Loading, setting retry_on_failure_gen.
+  primary_fiber.dispose().await.unwrap();
+
+  // Contender returns Ok -> must clear retry flag and reach Active without any spurious restart.
+  proceed_apply.notify_one();
+  contender_fiber.await_active().await.unwrap();
+  root.flush().await;
+  assert_eq!(contender_fiber.state(), FiberState::Active);
+  assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn contender_disposed_before_async_cleanup_finishes_stays_disposed_without_restart() {
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+  let entered_cleanup = Arc::new(Notify::new());
+  let release_cleanup = Arc::new(Notify::new());
+  let attempts = Arc::new(AtomicUsize::new(0));
+
+  let primary = Component::new(|ctx| {
+    ctx.provide_named("dispose_race_svc", Arc::new("primary"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("PrimaryDisposeRace");
+  let primary_fiber = root.use_component(primary).unwrap();
+  primary_fiber.await_active().await.unwrap();
+
+  let entered_cb = Arc::clone(&entered_cleanup);
+  let release_cb = Arc::clone(&release_cleanup);
+  let attempts_cb = Arc::clone(&attempts);
+  let contender = Component::new(move |ctx| {
+    attempts_cb.fetch_add(1, Ordering::SeqCst);
+    let entered = Arc::clone(&entered_cb);
+    let release = Arc::clone(&release_cb);
+    ctx.effect(
+      move || {
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            entered.notify_one();
+            release.notified().await;
+            Ok(())
+          })
+        }))
+      },
+      Some("slow_cleanup"),
+    )?;
+    ctx.provide_named("dispose_race_svc", Arc::new("contender"))?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("ContenderDisposeRace");
+
+  let contender_fiber = root.use_component(contender).unwrap();
+  entered_cleanup.notified().await;
+  assert_eq!(contender_fiber.state(), FiberState::Loading);
+
+  // Incumbent disposes, flagging contender for deferred retry.
+  primary_fiber.dispose().await.unwrap();
+
+  // Dispose contender before its async cleanup finishes.
+  let dispose_fut = contender_fiber.dispose();
+  tokio::pin!(dispose_fut);
+  assert!(futures_util::poll!(&mut dispose_fut).is_pending(), "dispose must wait for in-flight cleanup");
+  release_cleanup.notify_one();
+  dispose_fut.await.unwrap();
+  root.flush().await;
+
+  assert_eq!(contender_fiber.state(), FiberState::Disposed);
+  assert_eq!(attempts.load(Ordering::SeqCst), 1);
+}
