@@ -854,3 +854,100 @@ async fn failed_use_component_with_rolls_back_runtime_fiber() {
     }
   }
 }
+
+#[tokio::test(start_paused = true)]
+async fn child_context_spawn_drains_cleanly_before_dispose_returns() {
+  let root = Context::new();
+  let started = Arc::new(Notify::new());
+  let cleaned_up = Arc::new(AtomicBool::new(false));
+  let started_c = Arc::clone(&started);
+  let cleaned_c = Arc::clone(&cleaned_up);
+
+  let fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        let sig = ctx.fiber().signal();
+        let started_c = Arc::clone(&started_c);
+        let cleaned_c = Arc::clone(&cleaned_c);
+        ctx.spawn(Box::pin(async move {
+          started_c.notify_one();
+          sig.aborted().await;
+          tokio::time::sleep(Duration::from_millis(20)).await;
+          cleaned_c.store(true, Ordering::SeqCst);
+        }));
+        Ok(EffectOutput::None)
+      })
+      .with_name("GracefulSpawnedTask"),
+    )
+    .unwrap();
+
+  fiber.await_active().await.unwrap();
+  started.notified().await;
+  let disposed_ctx = fiber.ctx();
+
+  fiber.dispose().await.unwrap();
+  assert!(cleaned_up.load(Ordering::SeqCst), "fiber.dispose().await must drain child ctx.spawn tasks before returning");
+
+  // Spawning on an already-disposed child fiber must be ignored.
+  let late_ran = Arc::new(AtomicBool::new(false));
+  let late_c = Arc::clone(&late_ran);
+  disposed_ctx.spawn(Box::pin(async move {
+    late_c.store(true, Ordering::SeqCst);
+  }));
+  root.flush().await;
+  assert!(!late_ran.load(Ordering::SeqCst), "ctx.spawn on a disposed child fiber must not run");
+}
+
+#[tokio::test(start_paused = true)]
+async fn child_context_spawn_hung_task_bounded_by_dispose_timeout_and_force_cancelled() {
+  let root = Context::new();
+  let timeout_reports = Arc::new(AtomicUsize::new(0));
+  let tr = Arc::clone(&timeout_reports);
+  let _err_sub = root
+    .components()
+    .on_error(move |report| {
+      if let CoreErrorKind::Fiber(fe) = report.error.kind()
+        && fe.code == FiberErrorCode::Timeout
+      {
+        tr.fetch_add(1, Ordering::SeqCst);
+      }
+      Ok(())
+    })
+    .unwrap();
+
+  let dropped = Arc::new(AtomicBool::new(false));
+  let dropped_c = Arc::clone(&dropped);
+  let fiber = root
+    .use_component_with(
+      Component::new(move |ctx| {
+        let dropped_c = Arc::clone(&dropped_c);
+        ctx.spawn(Box::pin(async move {
+          struct DropFlag(Arc<AtomicBool>);
+          impl Drop for DropFlag {
+            fn drop(&mut self) {
+              self.0.store(true, Ordering::SeqCst);
+            }
+          }
+          let _flag = DropFlag(dropped_c);
+          std::future::pending::<()>().await;
+        }));
+        Ok(EffectOutput::None)
+      })
+      .with_name("HungSpawnedTask"),
+      Arc::new(()),
+      FiberOptions { apply_timeout: None, dispose_timeout: Some(Duration::from_millis(40)) },
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  let start = Instant::now();
+  fiber.dispose().await.unwrap();
+  let elapsed = start.elapsed();
+  assert!(elapsed < Duration::from_millis(500), "dispose hung for {elapsed:?}");
+  assert_eq!(fiber.state(), FiberState::Disposed);
+  assert!(timeout_reports.load(Ordering::SeqCst) >= 1, "timed-out spawned task must report Timeout");
+
+  // Force-cancellation must drop the hung future so root.flush() completes immediately.
+  root.flush().await;
+  assert!(dropped.load(Ordering::SeqCst), "timed-out child ctx.spawn future must be force-cancelled");
+}

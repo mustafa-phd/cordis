@@ -56,6 +56,24 @@ impl Waiters {
   }
 }
 
+/// Runs a closure on drop.
+pub(crate) struct DropGuard<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> DropGuard<F> {
+  #[inline]
+  pub(crate) fn new(f: F) -> Self {
+    Self(Some(f))
+  }
+}
+
+impl<F: FnOnce()> Drop for DropGuard<F> {
+  fn drop(&mut self) {
+    if let Some(f) = self.0.take() {
+      f();
+    }
+  }
+}
+
 /// Shared active-work counter + waiter list for `TaskTracker` and `RuntimeTracker`.
 pub(crate) struct WorkCounter {
   active: AtomicUsize,
@@ -84,10 +102,172 @@ impl WorkCounter {
     self.active.load(Ordering::Acquire) == 0
   }
 
-  pub(crate) async fn wait_idle(&self) {
-    self.waiters.wait_until(|_| self.is_idle()).await;
+  pub(crate) async fn wait_idle_with(&self, mut poll: impl FnMut(&mut TaskContext<'_>)) {
+    self
+      .waiters
+      .wait_until(|cx| {
+        poll(cx);
+        self.is_idle()
+      })
+      .await;
   }
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+mod platform {
+  use crate::fast_hash::FastHashMap;
+  use crate::fiber::Fiber;
+  use crate::lock::lock;
+  use futures_util::future::BoxFuture;
+  use std::future::Future;
+  use std::sync::{Arc, Mutex};
+  use std::time::Duration;
+
+  pub async fn sleep_ms(ms: u64) {
+    tokio::time::sleep(Duration::from_millis(ms)).await;
+  }
+
+  pub(crate) fn try_spawn(fut: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+    match tokio::runtime::Handle::try_current() {
+      Ok(h) => {
+        h.spawn(fut);
+        Ok(())
+      }
+      Err(_) => Err(fut),
+    }
+  }
+
+  pub(crate) fn has_tokio_runtime() -> bool {
+    tokio::runtime::Handle::try_current().is_ok()
+  }
+
+  pub(crate) async fn yield_tokio() {
+    tokio::task::yield_now().await;
+  }
+
+  pub(crate) struct ActiveApplyTracker(Mutex<FastHashMap<tokio::task::Id, Fiber>>);
+
+  impl ActiveApplyTracker {
+    pub(crate) fn new() -> Self {
+      Self(Mutex::new(FastHashMap::default()))
+    }
+
+    pub(crate) fn enter(self: &Arc<Self>, fiber: &Fiber) -> ApplyScopeGuard {
+      let task_id = tokio::task::try_id();
+      if let Some(id) = task_id {
+        lock(&self.0).insert(id, fiber.clone());
+      }
+      ApplyScopeGuard { tracker: Arc::clone(self), task_id }
+    }
+
+    pub(crate) fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
+      tokio::task::try_id().and_then(|tid| lock(&self.0).get(&tid).cloned()).is_some_and(|cur| fiber.is_ancestor_of(cur))
+    }
+  }
+
+  pub(crate) struct ApplyScopeGuard {
+    tracker: Arc<ActiveApplyTracker>,
+    task_id: Option<tokio::task::Id>,
+  }
+
+  impl Drop for ApplyScopeGuard {
+    fn drop(&mut self) {
+      if let Some(id) = self.task_id {
+        lock(&self.tracker.0).remove(&id);
+      }
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  pub(crate) struct SharedDeadline {
+    total: Option<Duration>,
+    deadline: Option<tokio::time::Instant>,
+  }
+
+  impl SharedDeadline {
+    pub(crate) fn start(duration: Option<Duration>) -> Self {
+      let total = duration.filter(|d| !d.is_zero());
+      let deadline = total.and_then(|d| has_tokio_runtime().then(|| tokio::time::Instant::now() + d));
+      Self { total, deadline }
+    }
+
+    pub(crate) async fn run<F: Future>(&self, fut: F) -> Result<F::Output, Duration> {
+      match self.deadline {
+        Some(dl) => tokio::time::timeout_at(dl, fut).await.map_err(|_| self.total.unwrap_or_default()),
+        None => Ok(fut.await),
+      }
+    }
+  }
+}
+
+#[cfg(target_arch = "wasm32")]
+mod platform {
+  use crate::fiber::Fiber;
+  use crate::lock::lock;
+  use futures_util::future::BoxFuture;
+  use std::future::Future;
+  use std::sync::{Arc, Mutex};
+  use std::time::Duration;
+
+  pub async fn sleep_ms(_ms: u64) {}
+
+  pub(crate) fn try_spawn(fut: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> {
+    Err(fut)
+  }
+
+  pub(crate) fn has_tokio_runtime() -> bool {
+    false
+  }
+
+  pub(crate) async fn yield_tokio() {}
+
+  pub(crate) struct ActiveApplyTracker(Mutex<Vec<Fiber>>);
+
+  impl ActiveApplyTracker {
+    pub(crate) fn new() -> Self {
+      Self(Mutex::new(Vec::new()))
+    }
+
+    pub(crate) fn enter(self: &Arc<Self>, fiber: &Fiber) -> ApplyScopeGuard {
+      lock(&self.0).push(fiber.clone());
+      ApplyScopeGuard { tracker: Arc::clone(self), fiber_id: fiber.id() }
+    }
+
+    pub(crate) fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
+      lock(&self.0).clone().into_iter().any(|cur| fiber.is_ancestor_of(cur))
+    }
+  }
+
+  pub(crate) struct ApplyScopeGuard {
+    tracker: Arc<ActiveApplyTracker>,
+    fiber_id: u64,
+  }
+
+  impl Drop for ApplyScopeGuard {
+    fn drop(&mut self) {
+      let mut stack = lock(&self.tracker.0);
+      if let Some(pos) = stack.iter().rposition(|f| f.id() == self.fiber_id) {
+        stack.remove(pos);
+      }
+    }
+  }
+
+  #[derive(Clone, Copy)]
+  pub(crate) struct SharedDeadline;
+
+  impl SharedDeadline {
+    pub(crate) fn start(_duration: Option<Duration>) -> Self {
+      Self
+    }
+
+    pub(crate) async fn run<F: Future>(&self, fut: F) -> Result<F::Output, Duration> {
+      Ok(fut.await)
+    }
+  }
+}
+
+pub use platform::sleep_ms;
+pub(crate) use platform::{ActiveApplyTracker, SharedDeadline};
 
 /// O(1) push-based runtime lifecycle observer registry with zero overhead when empty.
 pub(crate) struct RuntimeObservers {
@@ -460,23 +640,10 @@ pub(crate) struct EffectEntry {
 }
 
 impl EffectEntry {
-  fn new(label: Option<String>, has_async_subtree: bool, children: Vec<Arc<EffectEntry>>, disposer: Option<DisposerFn>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
-    Arc::new(Self {
-      id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
-      label,
-      has_async_subtree,
-      disposed: AtomicBool::new(false),
-      state: Mutex::new(EffectState { children, disposer, owner_fiber, owner_key: None }),
-    })
-  }
-
   pub(crate) fn from_output(output: EffectOutput, label: Option<&str>, owner_fiber: Option<Weak<FiberInner>>) -> Arc<Self> {
-    let (children, disposer, has_async) = match output {
-      EffectOutput::None => (Vec::new(), None, false),
-      EffectOutput::Disposer(d) => {
-        let a = matches!(d, DisposerFn::Async(_));
-        (Vec::new(), Some(d), a)
-      }
+    let (has_async_subtree, children, disposer) = match output {
+      EffectOutput::None => (false, Vec::new(), None),
+      EffectOutput::Disposer(d) => (matches!(d, DisposerFn::Async(_)), Vec::new(), Some(d)),
       EffectOutput::Children(ds) => {
         let a = ds.iter().any(|d| d.entry.has_async_subtree);
         let entries = ds
@@ -486,26 +653,24 @@ impl EffectEntry {
             d.entry
           })
           .collect();
-        (entries, None, a)
+        (a, entries, None)
       }
     };
-    Self::new(label.map(str::to_owned), has_async, children, disposer, owner_fiber)
+    Arc::new(Self {
+      id: NEXT_EFFECT_ID.fetch_add(1, Ordering::Relaxed),
+      label: label.map(str::to_owned),
+      has_async_subtree,
+      disposed: AtomicBool::new(false),
+      state: Mutex::new(EffectState { children, disposer, owner_fiber, owner_key: None }),
+    })
   }
 
   pub(crate) fn set_owner_key(&self, key: Key) {
     lock(&self.state).owner_key = Some(key);
   }
 
-  pub(crate) fn has_async_disposer(&self) -> bool {
-    if !self.has_async_subtree || self.disposed.load(Ordering::SeqCst) {
-      return false;
-    }
-    let s = lock(&self.state);
-    if matches!(s.disposer, Some(DisposerFn::Async(_))) {
-      return true;
-    }
-    let mut stack = s.children.clone();
-    drop(s);
+  pub(crate) fn has_async_disposer(self: &Arc<Self>) -> bool {
+    let mut stack = vec![Arc::clone(self)];
     while let Some(c) = stack.pop() {
       if !c.has_async_subtree || c.disposed.load(Ordering::SeqCst) {
         continue;
@@ -519,42 +684,30 @@ impl EffectEntry {
     false
   }
 
-  fn take_parts(&self) -> EffectState {
-    std::mem::take(&mut *lock(&self.state))
-  }
-
   pub(crate) fn detach_from_owner(&self) {
     let (owner, key) = {
       let mut s = lock(&self.state);
       (s.owner_fiber.take(), s.owner_key.take())
     };
-    if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), key) {
-      inner.remove_disposable(key, self.id);
-    }
+    Self::remove_from_owner(self.id, owner, key);
   }
 
   fn collect_dispose_steps(self: &Arc<Self>) -> Vec<DisposeStep> {
-    struct Frame {
-      node: Arc<EffectEntry>,
-      disposer: Option<DisposerFn>,
-      owner: Option<Weak<FiberInner>>,
-      owner_key: Option<Key>,
-      expanded: bool,
+    enum Frame {
+      Visit(Arc<EffectEntry>),
+      Emit(DisposeStep),
     }
-    let mut stack = vec![Frame { node: Arc::clone(self), disposer: None, owner: None, owner_key: None, expanded: false }];
+    let mut stack = vec![Frame::Visit(Arc::clone(self))];
     let mut steps = Vec::new();
     while let Some(frame) = stack.pop() {
-      if frame.expanded {
-        steps.push((frame.node.id, frame.disposer, frame.owner, frame.owner_key));
-        continue;
-      }
-      if frame.node.disposed.swap(true, Ordering::SeqCst) {
-        continue;
-      }
-      let parts = frame.node.take_parts();
-      stack.push(Frame { node: frame.node, disposer: parts.disposer, owner: parts.owner_fiber, owner_key: parts.owner_key, expanded: true });
-      for c in parts.children {
-        stack.push(Frame { node: c, disposer: None, owner: None, owner_key: None, expanded: false });
+      match frame {
+        Frame::Emit(step) => steps.push(step),
+        Frame::Visit(node) if !node.disposed.swap(true, Ordering::SeqCst) => {
+          let parts = std::mem::take(&mut *lock(&node.state));
+          stack.push(Frame::Emit((node.id, parts.disposer, parts.owner_fiber, parts.owner_key)));
+          stack.extend(parts.children.into_iter().map(Frame::Visit));
+        }
+        Frame::Visit(_) => {}
       }
     }
     steps
@@ -667,41 +820,36 @@ impl RuntimeTracker {
   pub(crate) fn spawn(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
     self.begin_work();
     let tracker = Arc::clone(self);
-    let wrapped: BoxFuture<'static, ()> = Box::pin(async move {
-      struct Guard(Arc<RuntimeTracker>);
-      impl Drop for Guard {
-        fn drop(&mut self) {
-          self.0.end_work();
-        }
-      }
-      let _g = Guard(tracker);
+    self.spawn_driver(Box::pin(async move {
+      let _g = DropGuard::new(move || tracker.end_work());
       fut.await;
-    });
-    self.spawn_driver(wrapped);
+    }));
   }
 
   pub(crate) fn spawn_driver(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Ok(handle) = tokio::runtime::Handle::try_current() {
-      handle.spawn(fut);
-      return;
+    if let Err(fut) = platform::try_spawn(fut) {
+      self.push_deferred(fut);
     }
-    self.push_deferred(fut);
+  }
+
+  fn take_deferred(&self) -> Vec<BoxFuture<'static, ()>> {
+    let mut q = lock(&self.deferred);
+    let b = std::mem::take(&mut *q);
+    if b.is_empty() {
+      self.has_deferred.store(false, Ordering::Release);
+    }
+    b
   }
 
   pub(crate) fn drain_deferred(self: &Arc<Self>) {
-    #[cfg(not(target_arch = "wasm32"))]
-    if self.has_deferred.load(Ordering::Acquire)
-      && let Ok(handle) = tokio::runtime::Handle::try_current()
-    {
+    if self.has_deferred.load(Ordering::Acquire) && platform::has_tokio_runtime() {
       let batch = {
         let mut q = lock(&self.deferred);
-        let b = std::mem::take(&mut *q);
         self.has_deferred.store(false, Ordering::Release);
-        b
+        std::mem::take(&mut *q)
       };
       for fut in batch {
-        handle.spawn(fut);
+        self.spawn_driver(fut);
       }
     }
   }
@@ -711,14 +859,7 @@ impl RuntimeTracker {
       return;
     }
     loop {
-      let batch = {
-        let mut q = lock(&self.deferred);
-        let b = std::mem::take(&mut *q);
-        if b.is_empty() {
-          self.has_deferred.store(false, Ordering::Release);
-        }
-        b
-      };
+      let batch = self.take_deferred();
       if batch.is_empty() {
         break;
       }
@@ -747,9 +888,8 @@ impl RuntimeTracker {
 
   pub(crate) async fn tick(self: &Arc<Self>) {
     self.drain_deferred();
-    #[cfg(not(target_arch = "wasm32"))]
-    if tokio::runtime::Handle::try_current().is_ok() {
-      tokio::task::yield_now().await;
+    if platform::has_tokio_runtime() {
+      platform::yield_tokio().await;
       return;
     }
     let mut yielded = false;
@@ -768,49 +908,10 @@ impl RuntimeTracker {
 
   pub(crate) async fn flush(self: &Arc<Self>) {
     self.drain_deferred();
-    self
-      .work
-      .waiters
-      .wait_until(|cx| {
-        self.poll_deferred(cx);
-        self.work.is_idle()
-      })
-      .await;
+    self.work.wait_idle_with(|cx| self.poll_deferred(cx)).await;
   }
 }
 
 pub(crate) async fn run_with_deadline<F: Future>(duration: Option<Duration>, fut: F) -> Result<F::Output, Duration> {
   SharedDeadline::start(duration).run(fut).await
-}
-
-#[derive(Clone, Copy)]
-pub(crate) struct SharedDeadline {
-  #[cfg(not(target_arch = "wasm32"))]
-  total: Option<Duration>,
-  #[cfg(not(target_arch = "wasm32"))]
-  deadline: Option<tokio::time::Instant>,
-}
-
-impl SharedDeadline {
-  pub(crate) fn start(duration: Option<Duration>) -> Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let total = duration.filter(|d| !d.is_zero());
-      let deadline = total.and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| tokio::time::Instant::now() + d));
-      Self { total, deadline }
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      let _ = duration;
-      Self {}
-    }
-  }
-
-  pub(crate) async fn run<F: Future>(&self, fut: F) -> Result<F::Output, Duration> {
-    #[cfg(not(target_arch = "wasm32"))]
-    if let Some(deadline) = self.deadline {
-      return tokio::time::timeout_at(deadline, fut).await.map_err(|_| self.total.unwrap_or_default());
-    }
-    Ok(fut.await)
-  }
 }

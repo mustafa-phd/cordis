@@ -311,3 +311,75 @@ async fn provide_named_with_canonical_service_name_remains_reachable_by_typed_lo
   assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
   assert_eq!(consumer_ctx.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::InactiveContext);
 }
+
+#[tokio::test]
+async fn per_fiber_service_cache_invalidates_on_set_dispose_reprovide_isolate_and_reload() {
+  let root = Context::new();
+  let provider = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(BenchService { version: 1 }))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("CacheProvider"),
+    )
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  // Parent injects BenchService; grandchild inherits admission without declaring its own inject.
+  let parent = root.use_component(Component::new(|_| Ok(EffectOutput::None)).with_inject([BenchService::NAME])).unwrap();
+  parent.await_active().await.unwrap();
+  let child = parent.ctx().use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  child.await_active().await.unwrap();
+  let child_ctx = child.ctx();
+
+  // Warm the per-fiber lock-free cache with v1, then swap to v2 and warm again.
+  for _ in 0..8 {
+    assert_eq!(child_ctx.service::<BenchService>().unwrap().version, 1);
+    assert_eq!(child_ctx.get_service::<BenchService>().unwrap().version, 1);
+  }
+  let v2 = Arc::new(BenchService { version: 2 });
+  let v2_weak = Arc::downgrade(&v2);
+  provider.ctx().set_service(v2).unwrap();
+  for _ in 0..8 {
+    assert_eq!(child_ctx.service::<BenchService>().unwrap().version, 2);
+  }
+
+  // Replacing v2 with v3 invalidates the cached value and drops v2 immediately.
+  provider.ctx().set_service(Arc::new(BenchService { version: 3 })).unwrap();
+  assert_eq!(v2_weak.strong_count(), 0, "per-fiber cache must not retain replaced Arc");
+  assert_eq!(child_ctx.service::<BenchService>().unwrap().version, 3);
+
+  // Isolated realm on the same context must not collide with the cached default-realm entry.
+  let iso_ctx = child_ctx.isolate::<BenchService>(None);
+  let iso_disp = iso_ctx.provide(Arc::new(BenchService { version: 77 })).unwrap();
+  assert_eq!(iso_ctx.service::<BenchService>().unwrap().version, 77);
+  assert_eq!(child_ctx.service::<BenchService>().unwrap().version, 3);
+  iso_disp.dispose().await.unwrap();
+
+  // Provider disposal invalidates the cache; re-providing restores access.
+  provider.dispose().await.unwrap();
+  parent.settle().await;
+  assert_eq!(child_ctx.service::<BenchService>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+
+  let provider2 = root
+    .use_component(Component::new(|ctx| {
+      ctx.provide(Arc::new(BenchService { version: 3 }))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider2.await_active().await.unwrap();
+  parent.await_active().await.unwrap();
+  let child2 = parent.ctx().use_component(Component::new(|_| Ok(EffectOutput::None))).unwrap();
+  child2.await_active().await.unwrap();
+  assert_eq!(child2.ctx().service::<BenchService>().unwrap().version, 3);
+
+  // Reloading child2 invalidates its cache cleanly.
+  child2.restart().unwrap();
+  child2.await_active().await.unwrap();
+  assert_eq!(child2.ctx().service::<BenchService>().unwrap().version, 3);
+
+  // Disposing parent cascades disposal to child2, invalidating its cache and clearing inherited admission.
+  parent.dispose().await.unwrap();
+  assert_eq!(child2.ctx().service::<BenchService>().unwrap_err().kind, AccessErrorKind::NotInjected);
+}
