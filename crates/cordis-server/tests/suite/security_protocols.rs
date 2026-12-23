@@ -620,7 +620,7 @@ async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_t
   assert_eq!(parse_ip("[::ffff:10.0.0.2]:8080"), Some(ip("10.0.0.2")));
 
   // Malformed bracketed IPv6 tokens with trailing garbage or invalid ports must be rejected.
-  let malformed_tokens = ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:99999", "[::1]:+80", "[::1][::2]", "[::1", "[]", "\"[::1]garbage\""];
+  let malformed_tokens = ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80", "[::1][::2]", "[::1", "[]", "\"[::1]garbage\""];
   for token in malformed_tokens {
     assert_eq!(parse_ip(token), None, "expected malformed bracketed IPv6 token {token:?} to be rejected");
   }
@@ -633,7 +633,7 @@ async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_t
 
   assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [::1]:8080")), ip("203.0.113.9"));
 
-  for token in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:99999", "[::1]:+80"] {
+  for token in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80"] {
     let direct_xff = format!("203.0.113.99, {token}");
     assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "ranges must stop at peer for {token:?}");
     assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "hops must stop at peer for {token:?}");
