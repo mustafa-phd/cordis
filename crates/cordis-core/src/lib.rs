@@ -218,6 +218,47 @@ pub fn now_epoch_ms() -> u64 {
   }
 }
 
+#[inline]
+pub fn wildcard_match(mut pattern: &str, mut text: &str) -> bool {
+  let (mut star_p, mut star_t) = (None, "");
+  while !text.is_empty() {
+    let mut p_chars = pattern.chars();
+    match p_chars.next() {
+      Some('*') => {
+        pattern = p_chars.as_str().trim_start_matches('*');
+        if pattern.is_empty() {
+          return true;
+        }
+        star_p = Some(pattern);
+        star_t = text;
+        continue;
+      }
+      Some('?') => {
+        pattern = p_chars.as_str();
+        let mut t_chars = text.chars();
+        t_chars.next();
+        text = t_chars.as_str();
+        continue;
+      }
+      Some(pc) => {
+        if let Some(rest) = text.strip_prefix(pc) {
+          pattern = p_chars.as_str();
+          text = rest;
+          continue;
+        }
+      }
+      None => {}
+    }
+    let Some(sp) = star_p else { return false };
+    let mut st_chars = star_t.chars();
+    st_chars.next();
+    star_t = st_chars.as_str();
+    text = star_t;
+    pattern = sp;
+  }
+  pattern.bytes().all(|b| b == b'*')
+}
+
 pub use effect::sleep_ms;
 
 pub mod lock {
