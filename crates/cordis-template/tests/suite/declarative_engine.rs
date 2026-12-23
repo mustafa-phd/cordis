@@ -1647,3 +1647,52 @@ fn reports_exact_deferred_error_spans_for_multiline_expressions_and_compiles_lar
   assert_eq!(items[1], Expr::Literal(TemplateValue::Int(1)));
   assert_eq!(items[ITEMS - 1], Expr::Literal(TemplateValue::Int((ITEMS - 1) as i64)));
 }
+
+#[tokio::test]
+async fn routes_slotted_raw_text_elements_to_named_slots_and_preserves_body_verbatim() {
+  let ctx = ctx_with_components([("Layout", "<html><head><slot name=\"head\" /></head><body><main><slot>default-fallback</slot></main><section><slot name=\"editor\" /></section></body></html>")]);
+
+  // 1. `<title>`, `<style>`, `<script>`, and `<textarea>` with static `slot` route to their named slots,
+  // strip only `slot`, preserve other attributes, preserve raw text verbatim, and do not leak into default slot.
+  let page = concat!(
+    "<Layout>", "<title slot=\"head\">A &amp; B < 2 \"quoted\"</title>", "<style type=\"text/css\" slot=\"head\" media=\"screen\">.card > p { content: \"<x>\"; }</style>",
+    "<script defer slot='head' data-cfg='{\"k\":1}'>if (a < b && c > d) { const s = \"{not_expr}\"; }</script>",
+    "<textarea slot=editor rows=\"4\" cols=\"40\"><div class=\"raw\">\"hello\" & {not_expr}</div></textarea>", "<p>Body content</p>", "</Layout>",
+  );
+  let rendered = render_all_modes(&compile(page), &HashMap::new(), &ctx).await;
+  assert_eq!(
+    rendered,
+    concat!(
+      "<html><head>", "<title>A &amp; B < 2 \"quoted\"</title>", "<style type=\"text/css\" media=\"screen\">.card > p { content: \"<x>\"; }</style>",
+      "<script defer data-cfg='{\"k\":1}'>if (a < b && c > d) { const s = \"{not_expr}\"; }</script>", "</head><body><main>", "<p>Body content</p>", "</main><section>",
+      "<textarea rows=\"4\" cols=\"40\"><div class=\"raw\">\"hello\" & {not_expr}</div></textarea>", "</section></body></html>",
+    )
+  );
+
+  // 2. When only slotted raw-text elements are passed, default slot receives nothing and renders fallback.
+  let head_only = "<Layout>\n  <STYLE SLOT=\"head\">body { margin: 0; }</STYLE>\n  <script slot=\"head\">const ok = 1 < 2;</script>\n</Layout>";
+  assert_eq!(
+    render_all_modes(&compile(head_only), &HashMap::new(), &ctx).await,
+    "<html><head><STYLE>body { margin: 0; }</STYLE><script>const ok = 1 < 2;</script></head><body><main>default-fallback</main><section></section></body></html>"
+  );
+
+  // 3. Unslotted raw-text elements inside component bodies stay in the default slot verbatim.
+  let unslotted = "<Layout><style>.inline { color: red; }</style><script>const x = 1 < 2;</script></Layout>";
+  assert_eq!(
+    render_all_modes(&compile(unslotted), &HashMap::new(), &ctx).await,
+    "<html><head></head><body><main><style>.inline { color: red; }</style><script>const x = 1 < 2;</script></main><section></section></body></html>"
+  );
+
+  // 4. Raw-text elements outside component bodies keep identical behavior (including `slot` attr untouched).
+  let top_level = "<style slot=\"head\">.top { color: blue; }</style><script slot=\"head\">const a = 1 < 2;</script>";
+  assert_eq!(render_all_modes(&compile(top_level), &HashMap::new(), &ctx).await, top_level);
+
+  // 5. Self-closing slotted raw-text elements inside components still fail with the HTML5 self-closing error.
+  for bad in ["<Layout><style slot=\"head\" /></Layout>", "<Layout><script slot=\"head\"/></Layout>", "<Layout><title slot=\"head\" /></Layout>", "<Layout><textarea slot=\"editor\" /></Layout>"] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, .. } if message.contains("HTML5 forbids self-closing") && message.contains("closing tag")),
+      "expected self-closing raw-text Parse error for `{bad}`, got {err:?}",
+    );
+  }
+}
