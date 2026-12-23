@@ -140,6 +140,11 @@ pub mod server {
   use crate::services::SERVICE_SERVER;
   use crate::services::server::*;
 
+  /// Host-to-guest callback method name for streaming response chunk pulls.
+  pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
+  /// Host-to-guest callback method name for streaming client disconnect notices.
+  pub const METHOD_STREAM_CLOSE: &str = "stream_close";
+
   rpc_fn!(SERVICE_SERVER, register_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) => "register_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() } => RegisterRouteResponse : route_id -> u64);
   rpc_fn!(SERVICE_SERVER, register_streaming_route(method: impl Into<String>, path: impl Into<String>, event_name: impl Into<String>) => "register_streaming_route", &RegisterRouteRequest { method: method.into(), path: path.into(), event_name: event_name.into() } => RegisterRouteResponse : route_id -> u64);
   rpc_fn!(SERVICE_SERVER, unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool);
@@ -170,12 +175,12 @@ pub mod server {
   where
     F: FnMut(HttpStreamChunkRequest) -> Result<HttpStreamChunkResponse, String> + Send + 'static,
   {
-    register_callback(SERVICE_SERVER, "stream_chunk", handler);
+    register_callback(SERVICE_SERVER, METHOD_STREAM_CHUNK, handler);
   }
 
   /// Removes the local `stream_chunk` callback. Returns `true` if one was registered.
   pub fn off_stream_chunk() -> bool {
-    unregister_callback(SERVICE_SERVER, "stream_chunk")
+    unregister_callback(SERVICE_SERVER, METHOD_STREAM_CHUNK)
   }
 
   /// Registers the local typed `stream_close` disconnect callback (`guest.on-call("server", "stream_close", payload)`).
@@ -183,12 +188,12 @@ pub mod server {
   where
     F: FnMut(HttpStreamRouteCloseRequest) -> Result<HttpStreamRouteCloseResponse, String> + Send + 'static,
   {
-    register_callback(SERVICE_SERVER, "stream_close", handler);
+    register_callback(SERVICE_SERVER, METHOD_STREAM_CLOSE, handler);
   }
 
   /// Removes the local `stream_close` callback. Returns `true` if one was registered.
   pub fn off_stream_close() -> bool {
-    unregister_callback(SERVICE_SERVER, "stream_close")
+    unregister_callback(SERVICE_SERVER, METHOD_STREAM_CLOSE)
   }
 
   /// Registers a buffered HTTP route with the host and binds its local typed callback.
