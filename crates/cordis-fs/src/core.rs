@@ -191,8 +191,7 @@ pub mod version {
 
 pub mod path {
   use crate::error::{FsError, FsResult};
-  use percent_encoding::{AsciiSet, CONTROLS, percent_decode_str, utf8_percent_encode};
-  use std::borrow::Cow;
+  use percent_encoding::{AsciiSet, CONTROLS, utf8_percent_encode};
   use url::Url;
   const NAME_ENCODE_SET: &AsciiSet = &CONTROLS.remove(0x7F).add(b' ').add(b'%').add(b'?').add(b'#').add(b'\\');
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -322,17 +321,32 @@ pub mod path {
   pub fn encode_name(name: &str) -> String {
     utf8_percent_encode(name, NAME_ENCODE_SET).to_string()
   }
-  pub fn decode_percent_strict(input: &str) -> Option<String> {
+  pub fn decode_percent_strict_result(input: &str) -> Result<String, &'static str> {
     let b = input.as_bytes();
+    let Some(mut p) = b.iter().position(|&c| c == b'%') else {
+      return Ok(input.to_owned());
+    };
+    let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
-    while let Some(pos) = b[i..].iter().position(|&c| c == b'%') {
-      let p = i + pos;
-      if p + 2 >= b.len() || !b[p + 1].is_ascii_hexdigit() || !b[p + 2].is_ascii_hexdigit() {
-        return None;
-      }
+    loop {
+      out.extend_from_slice(&b[i..p]);
+      let (Some(hi), Some(lo)) = (b.get(p + 1).copied().and_then(cordis_core::hex_nibble), b.get(p + 2).copied().and_then(cordis_core::hex_nibble)) else {
+        return Err("malformed percent-encoding");
+      };
+      out.push((hi << 4) | lo);
       i = p + 3;
+      match b[i..].iter().position(|&c| c == b'%') {
+        Some(rel) => p = i + rel,
+        None => {
+          out.extend_from_slice(&b[i..]);
+          break;
+        }
+      }
     }
-    percent_decode_str(input).decode_utf8().ok().map(Cow::into_owned)
+    String::from_utf8(out).map_err(|_| "invalid UTF-8")
+  }
+  pub fn decode_percent_strict(input: &str) -> Option<String> {
+    decode_percent_strict_result(input).ok()
   }
   fn to_segments(names: &[&str], prefix: &str, base: &Url) -> Vec<String> {
     let mut segs: Vec<String> = Vec::new();
@@ -1164,23 +1178,7 @@ pub mod watcher {
     pub filter: Option<WatchFilter>,
     pub debounce_ms: Option<u64>,
   }
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-  pub enum WatchEventKind {
-    Create,
-    Modify,
-    Remove,
-    Any,
-    CreateDir,
-    RemoveDir,
-  }
-  impl WatchEventKind {
-    pub const fn is_dir(self) -> bool {
-      matches!(self, Self::CreateDir | Self::RemoveDir)
-    }
-    pub const fn is_file(self) -> bool {
-      !self.is_dir()
-    }
-  }
+  pub use cordis_package_wasm::wire::fs::WatchEventKind;
   #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub struct WatchEvent {
     pub url: Url,

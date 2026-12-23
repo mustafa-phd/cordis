@@ -723,3 +723,56 @@ async fn concurrent_dispose_wakes_on_ready_oneshot_waiter() {
   assert!(res.is_err(), "disposing before emit_ready should drop sender and return RecvError");
   handle.await.unwrap();
 }
+
+#[test]
+fn decode_percent_strict_result_valid_malformed_utf8_and_parity() {
+  // Fast-path plain inputs (no `%`)
+  let valid_cases = [
+    ("", ""),
+    ("plain", "plain"),
+    ("plain+text", "plain+text"),
+    ("café/résumé", "café/résumé"),
+    // Valid ASCII percent-encoding (start, middle, end, mixed case, NUL)
+    ("%20", " "),
+    ("hello%20world%21", "hello world!"),
+    ("%2f%2F%3a%3A", "//::"),
+    ("a%00b", "a\0b"),
+    // Valid multi-byte UTF-8 percent-encoding (upper/lower/mixed hex and mixed raw UTF-8)
+    ("caf%C3%A9", "café"),
+    ("caf%c3%a9", "café"),
+    ("caf%C3%a9", "café"),
+    ("%F0%9F%A6%80", "🦀"),
+    ("héllo%20%E2%9C%93", "héllo ✓"),
+  ];
+  for (input, expected) in valid_cases {
+    let res = decode_percent_strict_result(input);
+    assert_eq!(res.as_deref(), Ok(expected), "input={input:?}");
+    assert_eq!(decode_percent_strict(input), res.ok(), "parity for input={input:?}");
+  }
+
+  // Malformed `%` escapes (truncated, non-hex, malformed after invalid UTF-8 bytes)
+  let malformed_cases = ["%", "bad%", "bad%2", "%20%", "bad%ZZ", "%2G", "%G2", "%%20", "%FF%2", "%FF%ZZ"];
+  for input in malformed_cases {
+    let res = decode_percent_strict_result(input);
+    assert_eq!(res, Err("malformed percent-encoding"), "input={input:?}");
+    assert_eq!(decode_percent_strict(input), None, "parity for input={input:?}");
+  }
+
+  // Valid `%XX` escapes that decode to invalid UTF-8 sequences
+  let invalid_utf8_cases = ["%FF", "%FF%FE", "prefix%80suffix", "%C3%28", "%ED%A0%80"];
+  for input in invalid_utf8_cases {
+    let res = decode_percent_strict_result(input);
+    assert_eq!(res, Err("invalid UTF-8"), "input={input:?}");
+    assert_eq!(decode_percent_strict(input), None, "parity for input={input:?}");
+  }
+}
+
+#[test]
+fn watch_event_kind_is_unified_with_wire_type() {
+  let kind: cordis_package_wasm::wire::fs::WatchEventKind = WatchEventKind::CreateDir;
+  assert_eq!(kind, cordis_fs::watcher::WatchEventKind::CreateDir);
+  assert!(kind.is_dir());
+  assert!(!kind.is_file());
+  assert!(WatchEventKind::Modify.is_file());
+  assert!(!WatchEventKind::Modify.is_dir());
+}
