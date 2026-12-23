@@ -1053,7 +1053,6 @@ fn configure_store(
 struct InstanceFactory {
   engine: Engine,
   plugin_pre: Arc<PluginPre>,
-  manifest_schema: Option<Arc<WasmConfigSchema>>,
   plugin_name: Arc<str>,
   ctx: Context,
   inject: Inject,
@@ -1072,22 +1071,23 @@ struct InstanceFactory {
   config_bytes: Arc<[u8]>,
 }
 
+fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, config_bytes: &[u8]) -> Result<(), WasmHostError> {
+  if config_bytes.is_empty() {
+    schema.validate_config_value(plugin_name, None)
+  } else if let Ok(val) = decode_postcard::<ConfigValue>(config_bytes) {
+    schema.validate_config_value(plugin_name, Some(&val))
+  } else if let Ok(entries) = decode_postcard::<Vec<WasmConfigEntry>>(config_bytes) {
+    schema.validate_config_entries(plugin_name, &entries)
+  } else {
+    Err(
+      WasmHostError::InvalidManifest(format!("wasm plugin `{plugin_name}`: config payload could not be decoded as ConfigValue or Vec<WasmConfigEntry> for config_schema validation"))
+        .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init)),
+    )
+  }
+}
+
 impl InstanceFactory {
   async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
-    if let Some(schema) = self.manifest_schema.as_deref() {
-      if self.config_bytes.is_empty() {
-        schema.validate_config_value(&self.plugin_name, None)?;
-      } else if let Ok(val) = decode_postcard::<ConfigValue>(&self.config_bytes) {
-        schema.validate_config_value(&self.plugin_name, Some(&val))?;
-      } else if let Ok(entries) = decode_postcard::<Vec<WasmConfigEntry>>(&self.config_bytes) {
-        schema.validate_config_entries(&self.plugin_name, &entries)?;
-      } else {
-        return Err(
-          WasmHostError::InvalidManifest(format!("wasm plugin `{}`: config payload could not be decoded as ConfigValue or Vec<WasmConfigEntry> for config_schema validation", self.plugin_name))
-            .with_context(WasmErrorContext::new(&*self.plugin_name, WasmLifecycleStage::Init)),
-        );
-      }
-    }
     let state = WasmStoreState::new_with_capabilities(
       Arc::clone(&self.plugin_name),
       self.ctx.clone(),
@@ -1476,10 +1476,25 @@ impl WasmPluginLoader {
     Ok(clamp_wasi_with_limits(req, &self.wasi_policy, l))
   }
   pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
-    match &m.fs_root {
-      Some(sub) => Ok(Some(validate_fs_root(sub)?)),
-      None => Ok(self.fs_root.clone()),
+    let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
+    let Some(loader_root) = self.fs_root.as_deref() else {
+      return Ok(None);
+    };
+    let Some(manifest_root) = manifest_root else {
+      return Ok(Some(loader_root.to_owned()));
+    };
+    fn norm(p: &str) -> Vec<&str> {
+      p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect()
     }
+    let (a, b) = (norm(loader_root), norm(&manifest_root));
+    let narrower = if b.starts_with(&a) {
+      &b
+    } else if a.starts_with(&b) {
+      &a
+    } else {
+      return Ok(None);
+    };
+    Ok(Some(if narrower.is_empty() { ".".to_owned() } else { narrower.join("/") }))
   }
 
   pub fn cached_component_count(&self) -> usize {
@@ -1881,7 +1896,7 @@ impl WasmPluginLoader {
     let limits = self.resolve_manifest_limits(m)?;
     let wasi = self.resolve_manifest_wasi_policy_with_limits(m, &limits)?;
     let fs_root = self.resolve_manifest_fs_root(m)?;
-    let caps = WasmCapabilitySet::from_manifest(m)?;
+    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to(&self.capabilities);
     let schema = m.config_schema.clone().map(Arc::new);
     let inject = m.to_inject();
     if !m.name.trim().is_empty() {
@@ -1905,6 +1920,9 @@ impl WasmPluginLoader {
       let (manifest_schema, inject_exec, observer) = (manifest_schema.clone(), inject_exec.clone(), observer.clone());
       Box::pin(async move {
         let config_bytes: Arc<[u8]> = Arc::from(extract_config_bytes(&raw_config, limits.max_payload_bytes)?);
+        if let Some(schema) = manifest_schema.as_deref() {
+          validate_manifest_config_bytes(schema, &plugin_name, &config_bytes)?;
+        }
         let (event_tx, mut event_rx) = mpsc::channel(limits.event_queue_capacity.max(1));
         let aborted = Arc::new(AtomicBool::new(false));
         let (ea, aa) = (engine.clone(), Arc::clone(&aborted));
@@ -1917,7 +1935,6 @@ impl WasmPluginLoader {
         let factory = InstanceFactory {
           engine,
           plugin_pre,
-          manifest_schema,
           plugin_name: Arc::clone(&plugin_name),
           ctx: ctx.clone(),
           inject: inject_exec,

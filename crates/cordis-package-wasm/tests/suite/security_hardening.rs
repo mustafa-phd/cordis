@@ -683,3 +683,488 @@ fn trust_store_load_from_path_allows_symlinked_ancestors_and_rejects_symlinked_k
   let err = WasmTrustStore::load_from_path(&sym_parent.join("keys")).expect_err("symlinked key inside trust directory must fail");
   assert!(matches!(err, WasmHostError::Io { .. }));
 }
+
+// ---------------------------------------------------------------------------
+// Manifest capability clamping, fs_root intersection, single-shot config
+// validation, and host import string bounds
+// ---------------------------------------------------------------------------
+
+fn build_provide_plugin_wasm(service: &str) -> Vec<u8> {
+  let svc_hex = common::escape_wat_bytes(service.as_bytes());
+  let svc_len = service.len();
+  let bump = (2048 + svc_len + 64).max(4096);
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "provide" (func (param "service" string) (result (result (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const {bump}))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "provide" (func $host_provide))
+  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
+    (data (i32.const 1024) "{svc_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
+  ))
+  {lifts}
+)"#,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  wat::parse_str(&wat).expect("provide plugin WAT")
+}
+
+fn build_log_plugin_wasm(message: &str) -> Vec<u8> {
+  let msg_hex = common::escape_wat_bytes(message.as_bytes());
+  let msg_len = message.len();
+  let bump = (2048 + msg_len + 64).max(4096);
+  let wat = format!(
+    r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (type $level' (enum "trace" "debug" "info" "warn" "error"))
+    (export "level" (type $level (eq $level')))
+    (export "log" (func (param "level" $level) (param "message" string)))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const {bump}))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "log" (func $host_log))
+  (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_log" (func $host_log (param i32 i32 i32)))
+    (data (i32.const 1024) "{msg_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $host_log (i32.const 2) (i32.const 1024) (i32.const {msg_len}))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_log" (func $core_host_log))))
+  ))
+  {lifts}
+)"#,
+    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  );
+  wat::parse_str(&wat).expect("log plugin WAT")
+}
+
+#[tokio::test]
+async fn manifest_capability_clamping_enforces_loader_ceilings_across_all_capabilities() {
+  use cordis_package_wasm::{OutboundHostMatcher, WasmCapabilitySet, WasmRpcService};
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use url::Url;
+
+  // 1. Direct OutboundHostMatcher::clamp_to and WasmCapabilitySet::clamp_to checks.
+  let m_exact = OutboundHostMatcher::compile(["api.example.com", "evil.org"]).unwrap();
+  let m_wild = OutboundHostMatcher::compile(["https://*.example.com"]).unwrap();
+  let clamped_host = m_exact.clamp_to(&m_wild);
+  assert!(clamped_host.is_allowed(&Url::parse("https://api.example.com/v1").unwrap()));
+  assert!(!clamped_host.is_allowed(&Url::parse("http://api.example.com/v1").unwrap()));
+  assert!(!clamped_host.is_allowed(&Url::parse("https://other.example.com/v1").unwrap()));
+  assert!(!clamped_host.is_allowed(&Url::parse("https://evil.org/").unwrap()));
+  assert!(m_exact.clamp_to(&OutboundHostMatcher::empty()).is_empty());
+
+  let m_sub = OutboundHostMatcher::compile(["*.sub.example.com"]).unwrap();
+  let m_top = OutboundHostMatcher::compile(["*.example.com"]).unwrap();
+  let chained = m_top.clamp_to(&m_sub).clamp_to(&OutboundHostMatcher::compile(["https://a.sub.example.com:8443"]).unwrap());
+  assert!(chained.is_allowed(&Url::parse("https://a.sub.example.com:8443/ok").unwrap()));
+  assert!(!chained.is_allowed(&Url::parse("https://a.sub.example.com/no").unwrap()));
+  assert!(!chained.is_allowed(&Url::parse("https://b.sub.example.com:8443/no").unwrap()));
+
+  let empty_caps = WasmCapabilitySet::deny_all();
+  let broad_caps = WasmCapabilitySet::deny_all()
+    .with_allowed_events(["e1"])
+    .with_allowed_env(["K1"])
+    .with_allowed_kv_stores(["s1"])
+    .with_allowed_variables(["v1"])
+    .with_allowed_provides(["p1"])
+    .with_allowed_outbound_hosts(["api.example.com"])
+    .unwrap();
+  let zero = broad_caps.clamp_to(&empty_caps);
+  assert!(zero.allowed_events().is_empty());
+  assert!(zero.allowed_env().is_empty());
+  assert!(zero.allowed_kv_stores().is_empty());
+  assert!(zero.allowed_variables().is_empty());
+  assert!(zero.allowed_provides().is_empty());
+  assert!(zero.allowed_outbound_hosts().is_empty());
+
+  // 2. Real Wasmtime execution with loader ceilings vs over-privileged manifest.
+  let loader = WasmPluginLoader::with_defaults()
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_events(["evt:shared", "evt:loader_only"])
+    .with_allowed_env(["ENV_SHARED", "ENV_LOADER"])
+    .with_allowed_kv_stores(["kv_shared", "kv_loader"])
+    .with_allowed_variables(["var_shared", "var_loader"])
+    .with_allowed_provides(["svc_shared", "svc_loader"])
+    .with_allowed_outbound_hosts(["https://*.example.com"])
+    .unwrap();
+
+  let manifest = WasmPluginManifest::new("clamped-plugin")
+    .with_inject(["cap_probe"])
+    .with_allowed_events(["evt:shared", "evt:escalated"])
+    .with_allowed_env(["ENV_SHARED", "ENV_ESCALATED"])
+    .with_allowed_kv_stores(["kv_shared", "kv_escalated"])
+    .with_allowed_variables(["var_shared", "var_escalated"])
+    .with_allowed_provides(["svc_shared", "svc_escalated"])
+    .with_allowed_outbound_hosts(["api.example.com", "evil.org"]);
+
+  let probed = Arc::new(AtomicBool::new(false));
+  let probed_cb = Arc::clone(&probed);
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "cap_probe",
+      Arc::new(WasmRpcService::new_sync_with_context("cap_probe", move |caller, _method, _payload| {
+        assert!(caller.check_event_capability("evt:shared").is_ok());
+        assert!(caller.check_event_capability("evt:escalated").is_err());
+        assert!(caller.check_event_capability("evt:loader_only").is_err());
+
+        assert!(caller.check_env_key("ENV_SHARED").is_ok());
+        assert!(caller.check_env_key("ENV_ESCALATED").is_err());
+        assert!(caller.check_env_key("ENV_LOADER").is_err());
+
+        assert!(caller.check_kv_store("kv_shared").is_ok());
+        assert!(caller.check_kv_store("kv_escalated").is_err());
+        assert!(caller.check_kv_store("kv_loader").is_err());
+
+        assert!(caller.check_variable("var_shared").is_ok());
+        assert!(caller.check_variable("var_escalated").is_err());
+        assert!(caller.check_variable("var_loader").is_err());
+
+        assert!(caller.check_outbound_host(&Url::parse("https://api.example.com/ok").unwrap()).is_ok());
+        assert!(caller.check_outbound_host(&Url::parse("http://api.example.com/no").unwrap()).is_err());
+        assert!(caller.check_outbound_host(&Url::parse("https://other.example.com/no").unwrap()).is_err());
+        assert!(caller.check_outbound_host(&Url::parse("https://evil.org/no").unwrap()).is_err());
+
+        probed_cb.store(true, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let probe_wasm = common::build_service_calling_plugin_wasm("cap_probe", "check", None);
+  let comp = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, probe_wasm).await.unwrap(), &manifest, None).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  assert!(probed.load(Ordering::SeqCst));
+  fiber.dispose().await.unwrap();
+
+  // Event subscribe: shared succeeds, escalated fails with capability denial.
+  let sub_ok_wasm = common::build_event_pubsub_plugin_wasm("evt:shared", "cap_probe");
+  let sub_ok = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, sub_ok_wasm).await.unwrap(), &manifest, None).unwrap();
+  let f_sub_ok = ctx.components().use_component_with(sub_ok, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_sub_ok.settle().await, FiberSnapshot::Active);
+  f_sub_ok.dispose().await.unwrap();
+
+  let sub_bad_wasm = common::build_event_pubsub_plugin_wasm("evt:escalated", "cap_probe");
+  let sub_bad = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, sub_bad_wasm).await.unwrap(), &manifest, None).unwrap();
+  let f_sub_bad = ctx.components().use_component_with(sub_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_sub_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+
+  // Service provide: shared succeeds, escalated fails with capability denial.
+  let prov_ok_wasm = build_provide_plugin_wasm("svc_shared");
+  let prov_ok = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, prov_ok_wasm).await.unwrap(), &manifest, None).unwrap();
+  let f_prov_ok = ctx.components().use_component_with(prov_ok, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_prov_ok.settle().await, FiberSnapshot::Active);
+  f_prov_ok.dispose().await.unwrap();
+
+  let prov_bad_wasm = build_provide_plugin_wasm("svc_escalated");
+  let prov_bad = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, prov_bad_wasm).await.unwrap(), &manifest, None).unwrap();
+  let f_prov_bad = ctx.components().use_component_with(prov_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_prov_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+}
+
+#[tokio::test]
+async fn manifest_fs_root_intersection_handles_none_disjoint_and_subpath_narrowing() {
+  use cordis_package_wasm::WasmRpcService;
+  use std::sync::Mutex;
+
+  // Loader with no fs_root always resolves to None (while still rejecting invalid manifest paths).
+  let no_root_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  assert_eq!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap(), None);
+  assert_eq!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap(), None);
+  assert!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")).is_err());
+
+  // Loader with fs_root = "data" intersects with manifest fs_root.
+  let data_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_root("./data/").unwrap();
+  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap().as_deref(), Some("./data/"));
+  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data//sub/.")).unwrap().as_deref(), Some("data/sub"));
+  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("other/sub")).unwrap(), None);
+  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data2")).unwrap(), None);
+
+  // Narrower loader sub-path wins over broader manifest path.
+  let sub_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_root("data/sub").unwrap();
+  assert_eq!(sub_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data")).unwrap().as_deref(), Some("data/sub"));
+  assert_eq!(sub_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/other")).unwrap(), None);
+
+  // Dot root normalization.
+  let dot_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_fs_root(".").unwrap();
+  assert_eq!(dot_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap().as_deref(), Some("data/sub"));
+  assert_eq!(dot_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root(".")).unwrap().as_deref(), Some("."));
+
+  // Real Wasmtime verification of caller.fs_root() across narrowed, disjoint, and unconfigured loader.
+  let observed = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+  let observed_cb = Arc::clone(&observed);
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "fs_probe",
+      Arc::new(WasmRpcService::new_sync_with_context("fs_probe", move |caller, _m, _p| {
+        observed_cb.lock().unwrap().push(caller.fs_root().map(str::to_owned));
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let wasm = common::build_service_calling_plugin_wasm("fs_probe", "check", None);
+  for (loader, manifest) in [
+    (&data_loader, WasmPluginManifest::new("narrow").with_inject(["fs_probe"]).with_fs_root("data/sub")),
+    (&data_loader, WasmPluginManifest::new("disjoint").with_inject(["fs_probe"]).with_fs_root("other")),
+    (&no_root_loader, WasmPluginManifest::new("no-loader-root").with_inject(["fs_probe"]).with_fs_root("data/sub")),
+  ] {
+    let comp = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&manifest, wasm.clone()).await.unwrap(), &manifest, None).unwrap();
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    fiber.dispose().await.unwrap();
+  }
+  assert_eq!(*observed.lock().unwrap(), vec![Some("data/sub".to_owned()), None, None]);
+}
+
+#[tokio::test]
+async fn config_schema_validates_once_at_activation_and_scales_pooled_instances() {
+  use cordis_package_wasm::WasmRpcService;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let schema = WasmConfigSchema::new().with_field("token", WasmConfigFieldType::String, true);
+  let limits = WasmResourceLimits { max_concurrent_instances: 3, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let manifest = WasmPluginManifest::new("pooled-schema-plugin").with_inject(["pool_probe"]).with_config_schema(schema);
+
+  let apply_calls = Arc::new(AtomicUsize::new(0));
+  let apply_calls_cb = Arc::clone(&apply_calls);
+  let barrier = Arc::new(tokio::sync::Barrier::new(2));
+  let barrier_cb = Arc::clone(&barrier);
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "pool_probe",
+      Arc::new(WasmRpcService::new("pool_probe", move |method, _payload| {
+        let apply_calls = Arc::clone(&apply_calls_cb);
+        let barrier = Arc::clone(&barrier_cb);
+        let is_init = method == "init";
+        Box::pin(async move {
+          if is_init {
+            apply_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(Vec::new())
+          } else {
+            barrier.wait().await;
+            Ok(b"ok".to_vec())
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  // Plugin that calls pool_probe::init in apply and pool_probe::work in on-call.
+  let wasm = {
+    let svc_hex = common::escape_wat_bytes(b"pool_probe");
+    let wat = format!(
+      r#"(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
+      (local $p i32) (local $m i32)
+      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $n)))
+      (local.get $p)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $memory))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 2))
+    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_hex}")
+    (data (i32.const 128) "init")
+    (data (i32.const 192) "work")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $host_call (i32.const 64) (i32.const 10) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (call $host_call (i32.const 64) (i32.const 10) (i32.const 192) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
+  ))
+  {lifts}
+)"#,
+      lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+    );
+    wat::parse_str(&wat).expect("pooled schema plugin WAT")
+  };
+
+  let compiled = loader.compile_bytes_with_manifest_async(&manifest, wasm).await.unwrap();
+
+  // 1. Invalid config fails once in build_component before any WASM instance is instantiated.
+  let comp_bad = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let fiber_bad = ctx.components().use_component_with(comp_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(fiber_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("token")));
+  assert_eq!(apply_calls.load(Ordering::SeqCst), 0, "invalid config must fail before instantiating any WASM instance");
+
+  // 2. Valid config activates and scales out a second pooled instance concurrently.
+  let observer = WasmPluginObserver::new();
+  let comp_ok = loader.into_component_with_manifest(compiled, &manifest, Some(observer.clone())).unwrap();
+  let valid_cfg = WasmPluginConfig::from_entries(&[WasmConfigEntry { key: "token".into(), value: WasmConfigValue::String("secret".into()), nodes: Vec::new() }]).unwrap();
+  let fiber_ok = ctx.components().use_component_with(comp_ok, Arc::new(valid_cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber_ok.settle().await, FiberSnapshot::Active);
+  assert_eq!(apply_calls.load(Ordering::SeqCst), 1);
+
+  let handle = observer.latest_handle().unwrap();
+  let (r1, r2) = tokio::join!(handle.call_service_bytes("svc", "work", &[]), handle.call_service_bytes("svc", "work", &[]));
+  assert_eq!(r1.unwrap(), b"ok");
+  assert_eq!(r2.unwrap(), b"ok");
+  assert_eq!(apply_calls.load(Ordering::SeqCst), 2, "concurrent calls must scale out a second pooled instance");
+  fiber_ok.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn host_imports_enforce_string_length_bounds_and_utf8_log_truncation() {
+  use cordis_package_wasm::{WasmLogLevel, WasmRpcService};
+  use std::sync::Mutex;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ctx = Context::new();
+  let probe_hits = Arc::new(AtomicUsize::new(0));
+  let probe_hits_cb = Arc::clone(&probe_hits);
+  ctx
+    .provide_named(
+      "probe",
+      Arc::new(WasmRpcService::new_sync("probe", move |_m, _p| {
+        probe_hits_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  // 1. Host::call rejects oversized method (> 256 bytes) before resolving service and without echoing it.
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let long_method = "m".repeat(400);
+  let call_wasm = common::build_service_calling_plugin_wasm("probe", &long_method, None);
+  let comp = loader.into_component(loader.compile_bytes_async("oversized-method", call_wasm).await.unwrap(), Inject::from_names(["probe"]));
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  match fiber.settle().await {
+    FiberSnapshot::Failed { reason } => {
+      assert!(reason.contains("exceeds maximum allowed 256 bytes"), "unexpected reason: {reason}");
+      assert!(!reason.contains(&long_method), "error must not echo unbounded method string");
+    }
+    other => panic!("expected failure for oversized method, got {other:?}"),
+  }
+  assert_eq!(probe_hits.load(Ordering::SeqCst), 0, "oversized method must fail before invoking service");
+
+  // 2. Host::call caps method ceiling by max_payload_bytes when smaller than 256.
+  let small_loader = WasmPluginLoader::new(WasmResourceLimits { max_payload_bytes: 32, ..WasmResourceLimits::default() }).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let method_40 = "x".repeat(40);
+  let small_wasm = common::build_service_calling_plugin_wasm("probe", &method_40, None);
+  let comp_small = small_loader.into_component(small_loader.compile_bytes_async("small-cap-method", small_wasm).await.unwrap(), Inject::from_names(["probe"]));
+  let fiber_small = ctx.components().use_component_with(comp_small, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(fiber_small.settle().await, FiberSnapshot::Failed { reason } if reason.contains("exceeds maximum allowed 32 bytes") && !reason.contains(&method_40)));
+  assert_eq!(probe_hits.load(Ordering::SeqCst), 0);
+
+  // 3. Oversized service name in Host::call and Host::provide, and oversized topic in Host::subscribe / Host::emit.
+  let long_ident = "z".repeat(300);
+  let bad_svc_wasm = common::build_service_calling_plugin_wasm(&long_ident, "ok", None);
+  let comp_bad_svc = loader.into_component(loader.compile_bytes_async("oversized-svc", bad_svc_wasm).await.unwrap(), Inject::default());
+  let f_bad_svc = ctx.components().use_component_with(comp_bad_svc, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_bad_svc.settle().await, FiberSnapshot::Failed { reason } if reason.contains("exceeds maximum allowed 256 bytes") && !reason.contains(&long_ident)));
+
+  let bad_prov_wasm = build_provide_plugin_wasm(&long_ident);
+  let comp_bad_prov = loader.into_component(loader.compile_bytes_async("oversized-prov", bad_prov_wasm).await.unwrap(), Inject::default());
+  let f_bad_prov = ctx.components().use_component_with(comp_bad_prov, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_bad_prov.settle().await, FiberSnapshot::Failed { reason } if reason.contains("exceeds maximum allowed 256 bytes") && !reason.contains(&long_ident)));
+
+  let bad_sub_wasm = common::build_event_pubsub_plugin_wasm(&long_ident, "probe");
+  let comp_bad_sub = loader.into_component(loader.compile_bytes_async("oversized-sub", bad_sub_wasm).await.unwrap(), Inject::default());
+  let f_bad_sub = ctx.components().use_component_with(comp_bad_sub, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_bad_sub.settle().await, FiberSnapshot::Failed { reason } if reason.contains("exceeds maximum allowed 256 bytes") && !reason.contains(&long_ident)));
+
+  // 4. Host::log truncates at a valid UTF-8 boundary within max_stdio_line_bytes.min(max_payload_bytes),
+  //    and Host::emit logs bounded warning without echoing oversized topic.
+  let logs: Arc<Mutex<Vec<(WasmLogLevel, String)>>> = Arc::new(Mutex::new(Vec::new()));
+  let logs_cb = Arc::clone(&logs);
+  let log_limits = WasmResourceLimits { max_stdio_line_bytes: 16, max_stdio_buffer_bytes: 1024, max_payload_bytes: 1024, ..WasmResourceLimits::default() };
+  let log_loader = WasmPluginLoader::new(log_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_log_sink(Arc::new(move |_plugin, level, msg| {
+    logs_cb.lock().unwrap().push((level, msg.to_owned()));
+  }));
+
+  // 14 ASCII 'a' bytes + 4-byte emoji '🦀' (bytes 14..18) + "tail": floor_char_boundary(16) == 14.
+  let log_wasm = build_log_plugin_wasm("aaaaaaaaaaaaaa🦀tail");
+  let comp_log = log_loader.into_component(log_loader.compile_bytes_async("utf8-log", log_wasm).await.unwrap(), Inject::default());
+  let f_log = ctx.components().use_component_with(comp_log, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_log.settle().await, FiberSnapshot::Active);
+  f_log.dispose().await.unwrap();
+
+  let emit_wasm = common::build_event_emit_plugin_wasm(&long_ident);
+  let comp_emit = log_loader.into_component(log_loader.compile_bytes_async("oversized-emit", emit_wasm).await.unwrap(), Inject::default());
+  let f_emit = ctx.components().use_component_with(comp_emit, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_emit.settle().await, FiberSnapshot::Active);
+  f_emit.dispose().await.unwrap();
+
+  let captured = logs.lock().unwrap();
+  assert!(captured.iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Info && msg == "aaaaaaaaaaaaaa"), "expected UTF-8 truncated log line, got: {captured:?}");
+  assert!(
+    captured.iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("exceeds maximum allowed 256 bytes") && !msg.contains(&long_ident)),
+    "expected bounded emit warning without echoing oversized topic, got: {captured:?}"
+  );
+}
