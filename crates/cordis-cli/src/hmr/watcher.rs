@@ -1,8 +1,8 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use cordis_core::integrity::Blake3Hash;
 use cordis_core::lock::lock;
@@ -14,6 +14,8 @@ use cordis_package_wasm::{
 use futures_util::future::join_all;
 use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
 use tokio::task::JoinHandle;
+
+use crate::debouncer::WatchDebouncer;
 
 use super::{
     HmrConfig, HmrError, HmrEventEnvelope, ReloadError, ReloadErrorPhase, ReloadEvent, is_css_path,
@@ -36,16 +38,18 @@ enum Change {
 
 type Binding = (Arc<Watcher>, Box<dyn FnOnce() + Send>);
 
+type DebounceSlot = (mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>);
+
 struct Inner {
     ctx: Context,
     loader: WasmPluginLoader,
-    debounce_dur: Duration,
+    config: HmrConfig,
     plugins: Mutex<HashMap<PathBuf, Entry>>,
     reload_lock: AsyncMutex<()>,
     events_tx: broadcast::Sender<HmrEventEnvelope>,
     next_seq: AtomicU64,
     watches: Mutex<Vec<Binding>>,
-    debounce: Mutex<Option<(mpsc::UnboundedSender<Change>, JoinHandle<()>)>>,
+    debounce: Mutex<Option<DebounceSlot>>,
 }
 
 impl Drop for Inner {
@@ -60,7 +64,7 @@ impl Inner {
             unsub();
             w.dispose();
         }
-        if let Some((_, t)) = lock(&self.debounce).take() {
+        if let Some((_, _, t)) = lock(&self.debounce).take() {
             t.abort();
         }
     }
@@ -78,7 +82,7 @@ impl WasmHmr {
             inner: Arc::new(Inner {
                 ctx,
                 loader,
-                debounce_dur: config.debounce,
+                config,
                 plugins: Mutex::new(HashMap::new()),
                 reload_lock: AsyncMutex::new(()),
                 events_tx,
@@ -211,19 +215,24 @@ impl WasmHmr {
             ..Default::default()
         };
         let watcher = fs.watch(input, opts).map_err(HmrError::Fs)?;
-        let tx = {
+        let (tx, overflow) = {
             let mut slot = lock(&self.inner.debounce);
             match slot.as_ref() {
-                Some((tx, t)) if !t.is_finished() && !tx.is_closed() => tx.clone(),
+                Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => {
+                    (tx.clone(), Arc::clone(ov))
+                }
                 _ => {
-                    let (tx, rx) = mpsc::unbounded_channel();
+                    let cap = self.inner.config.channel_capacity.max(1);
+                    let (tx, rx) = mpsc::channel(cap);
+                    let ov = Arc::new(AtomicBool::new(false));
                     let t = tokio::spawn(debounce_loop(
                         Arc::downgrade(&self.inner),
                         rx,
-                        self.inner.debounce_dur,
+                        Arc::clone(&ov),
+                        self.inner.config.clone(),
                     ));
-                    *slot = Some((tx.clone(), t));
-                    tx
+                    *slot = Some((tx.clone(), Arc::clone(&ov), t));
+                    (tx, ov)
                 }
             }
         };
@@ -259,7 +268,9 @@ impl WasmHmr {
             } else {
                 Change::Wasm(c)
             };
-            let _ = tx.send(ch);
+            if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(ch) {
+                overflow.store(true, Ordering::Release);
+            }
         });
         lock(&self.inner.watches).push((Arc::clone(&watcher), unsub));
         Ok(watcher)
@@ -385,28 +396,69 @@ impl WasmHmr {
     }
 }
 
-async fn debounce_loop(hmr: Weak<Inner>, mut rx: mpsc::UnboundedReceiver<Change>, dur: Duration) {
-    let mut pending = HashSet::new();
-    while let Some(first) = rx.recv().await {
-        pending.insert(first);
-        let mut dl = tokio::time::Instant::now() + dur;
-        while let Ok(Some(ch)) = tokio::time::timeout_at(dl, rx.recv()).await {
-            pending.insert(ch);
-            dl = tokio::time::Instant::now() + dur;
-        }
-        let Some(inner) = hmr.upgrade() else { return };
-        let h = WasmHmr { inner };
-        let _g = h.inner.reload_lock.lock().await;
-        for ch in pending.drain() {
-            let ev = match ch {
-                Change::Wasm(p) => h.reload_one(&p, true).await,
-                Change::Css(p, href) => ReloadEvent::CssUpdated {
-                    path: p.to_string_lossy().into_owned(),
-                    href,
-                    timestamp_ms: now_ms(),
-                },
-            };
-            h.publish_event(ev);
+async fn debounce_loop(
+    hmr: Weak<Inner>,
+    mut rx: mpsc::Receiver<Change>,
+    overflow: Arc<AtomicBool>,
+    cfg: HmrConfig,
+) {
+    let mut deb = WatchDebouncer::with_limits(cfg.debounce, cfg.max_wait, cfg.max_pending);
+    loop {
+        tokio::select! {
+            biased;
+            _ = async {
+                if let Some(dl) = deb.deadline() {
+                    tokio::time::sleep_until(dl.into()).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let now = Instant::now();
+                if overflow.swap(false, Ordering::AcqRel) {
+                    deb.mark_overflow(now);
+                }
+                if let Some(batch) = deb.drain_ready(now) {
+                    let Some(inner) = hmr.upgrade() else { return };
+                    let h = WasmHmr { inner };
+                    let _g = h.inner.reload_lock.lock().await;
+                    if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
+                        h.publish_event(ReloadEvent::FullReload {
+                            reason: "watch queue overflow".into(),
+                        });
+                        let mut keys: Vec<PathBuf> =
+                            lock(&h.inner.plugins).keys().cloned().collect();
+                        keys.sort();
+                        for p in keys {
+                            let ev = h.reload_one(&p, true).await;
+                            h.publish_event(ev);
+                        }
+                    } else {
+                        for ch in batch.items {
+                            let ev = match ch {
+                                Change::Wasm(p) => h.reload_one(&p, true).await,
+                                Change::Css(p, href) => ReloadEvent::CssUpdated {
+                                    path: p.to_string_lossy().into_owned(),
+                                    href,
+                                    timestamp_ms: now_ms(),
+                                },
+                            };
+                            h.publish_event(ev);
+                        }
+                    }
+                }
+            }
+            maybe_ch = rx.recv() => {
+                match maybe_ch {
+                    Some(ch) => {
+                        let now = Instant::now();
+                        deb.push(ch, now);
+                        if overflow.swap(false, Ordering::AcqRel) {
+                            deb.mark_overflow(now);
+                        }
+                    }
+                    None => break,
+                }
+            }
         }
     }
 }

@@ -20,7 +20,7 @@ use cordis_logger::{
 use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy};
 use cordis_spec::ConfigValue;
 use tokio::net::UnixStream;
-use tokio::sync::mpsc;
+use tokio::sync::Notify;
 use tokio::task::JoinHandle;
 use url::Url;
 
@@ -39,36 +39,7 @@ use crate::ipc::{
     async_io::{read_frame, write_frame},
 };
 
-/// Generic bounded debounced watch coordinator shared by `cordis dev` and worker hot-reload.
-#[derive(Debug)]
-pub struct WatchDebouncer<T: Eq + std::hash::Hash> {
-    window: Duration,
-    pending: HashSet<T>,
-    deadline: Option<Instant>,
-}
-impl<T: Eq + std::hash::Hash> WatchDebouncer<T> {
-    pub fn new(window: Duration) -> Self {
-        Self {
-            window,
-            pending: HashSet::new(),
-            deadline: None,
-        }
-    }
-    pub fn push(&mut self, item: T, now: Instant) {
-        self.pending.insert(item);
-        self.deadline = Some(now + self.window);
-    }
-    pub fn deadline(&self) -> Option<Instant> {
-        self.deadline
-    }
-    pub fn drain_ready(&mut self, now: Instant) -> Option<Vec<T>> {
-        if now < self.deadline? {
-            return None;
-        }
-        self.deadline = None;
-        Some(self.pending.drain().collect())
-    }
-}
+pub use crate::debouncer::{DEFAULT_WATCH_MAX_PENDING, WatchBatch, WatchDebouncer};
 
 pub fn now_epoch_ms() -> u64 {
     SystemTime::now()
@@ -756,7 +727,7 @@ fn spawn_env_watcher(
     if by_dir.is_empty() {
         return (Vec::new(), None);
     }
-    let (tx, mut rx) = mpsc::unbounded_channel::<()>();
+    let notify = Arc::new(Notify::new());
     let mut handles = Vec::with_capacity(by_dir.len());
     for (dir, names) in by_dir {
         let Ok(url) = Url::from_directory_path(&dir) else {
@@ -770,13 +741,13 @@ fn spawn_env_watcher(
         if let Ok(w) = fs.watch(
             url,
             WatchOptions {
-                debounce_ms: Some(40),
+                debounce_ms: Some(15),
                 filter: Some(filter),
             },
         ) {
-            let tx_c = tx.clone();
+            let notify_c = Arc::clone(&notify);
             let unsub = w.on_change(move |_| {
-                let _ = tx_c.send(());
+                notify_c.notify_one();
             });
             handles.push((w, unsub));
         }
@@ -785,10 +756,11 @@ fn spawn_env_watcher(
         return (Vec::new(), None);
     }
     let task = tokio::spawn(async move {
-        let mut deb = WatchDebouncer::new(Duration::from_millis(50));
+        let mut deb =
+            WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(250), 1);
         loop {
             tokio::select! {
-                Some(()) = rx.recv() => deb.push((), Instant::now()),
+                biased;
                 _ = async {
                     if let Some(dl) = deb.deadline() {
                         tokio::time::sleep_until(dl.into()).await;
@@ -810,6 +782,7 @@ fn spawn_env_watcher(
                         }
                     }
                 }
+                _ = notify.notified() => deb.push((), Instant::now()),
             }
         }
     });

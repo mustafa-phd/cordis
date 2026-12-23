@@ -10,6 +10,8 @@ pub mod builtin_registry;
 pub mod cli;
 #[cfg(feature = "runtime")]
 pub mod config;
+#[cfg(all(any(feature = "runtime", feature = "hmr"), not(target_arch = "wasm32")))]
+pub mod debouncer;
 #[cfg(feature = "runtime")]
 pub mod diagnostics;
 #[cfg(feature = "runtime")]

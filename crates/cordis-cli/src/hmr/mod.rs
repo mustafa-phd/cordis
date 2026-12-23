@@ -24,6 +24,9 @@ pub use cordis_package_wasm::{
 
 pub const SSE_CONTENT_TYPE: &str = "text/event-stream";
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
+pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
+pub const DEFAULT_MAX_PENDING: usize = 256;
+pub const DEFAULT_CHANNEL_CAPACITY: usize = 256;
 
 pub fn is_css_path(path: &str) -> bool {
     let clean = path.split(['#', '?']).next().unwrap_or(path).trim();
@@ -36,12 +39,18 @@ pub fn is_css_path(path: &str) -> bool {
 #[derive(Debug, Clone)]
 pub struct HmrConfig {
     pub debounce: Duration,
+    pub max_wait: Duration,
+    pub max_pending: usize,
+    pub channel_capacity: usize,
 }
 
 impl Default for HmrConfig {
     fn default() -> Self {
         Self {
             debounce: DEFAULT_DEBOUNCE,
+            max_wait: DEFAULT_MAX_WAIT,
+            max_pending: DEFAULT_MAX_PENDING,
+            channel_capacity: DEFAULT_CHANNEL_CAPACITY,
         }
     }
 }

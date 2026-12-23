@@ -583,3 +583,258 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
 
     rt.shutdown(None).await;
 }
+
+#[test]
+fn watch_debouncer_enforces_max_wait_and_max_pending_overflow() {
+    use std::time::Instant;
+
+    use cordis_cli::worker::WatchDebouncer;
+
+    let t0 = Instant::now();
+    let mut deb =
+        WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(150), 2);
+
+    // Continuous pushes every 30ms must cap deadline at t0 + 150ms.
+    deb.push("a", t0);
+    assert_eq!(deb.deadline(), Some(t0 + Duration::from_millis(50)));
+    deb.push("a", t0 + Duration::from_millis(30));
+    assert_eq!(deb.deadline(), Some(t0 + Duration::from_millis(80)));
+    deb.push("a", t0 + Duration::from_millis(120));
+    assert_eq!(deb.deadline(), Some(t0 + Duration::from_millis(150)));
+    assert!(deb.drain_ready(t0 + Duration::from_millis(149)).is_none());
+
+    let batch = deb
+        .drain_ready(t0 + Duration::from_millis(150))
+        .expect("batch ready at max_wait");
+    assert_eq!(batch.items, vec!["a"]);
+    assert!(!batch.overflowed);
+    assert_eq!(deb.deadline(), None);
+
+    // After draining, first_event_at resets so a new cycle gets a fresh max_wait window.
+    let t1 = t0 + Duration::from_millis(200);
+    deb.push("x", t1);
+    deb.push("y", t1 + Duration::from_millis(10));
+    // Re-pushing an existing key at capacity must NOT overflow.
+    deb.push("x", t1 + Duration::from_millis(15));
+    assert!(!deb.is_overflowed());
+    assert_eq!(deb.pending_len(), 2);
+
+    // Pushing a distinct key past max_pending rejects insertion and sets overflowed.
+    deb.push("z", t1 + Duration::from_millis(20));
+    assert!(deb.is_overflowed());
+    assert_eq!(deb.pending_len(), 2);
+
+    let batch2 = deb
+        .drain_ready(t1 + Duration::from_millis(70))
+        .expect("overflowed batch ready");
+    assert!(batch2.overflowed);
+    assert_eq!(batch2.items.len(), 2);
+    assert!(!deb.is_overflowed());
+    assert_eq!(deb.pending_len(), 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("watch-env-starve");
+    let cfg_path = dir.path().join("cordis.yml");
+    let env_path = dir.path().join(".env");
+
+    std::fs::write(&env_path, "APP_MODE=v0\n").unwrap();
+    std::fs::write(
+        &cfg_path,
+        "- id: env-check\n  name: \"@cordisjs/env\"\n  config:\n    mode: ${APP_MODE}\n",
+    )
+    .unwrap();
+
+    let mut cfg = base_worker_config(cfg_path);
+    cfg.watch = true;
+    let svc = build_logger(&cfg).unwrap();
+    let penv = BTreeMap::new();
+    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv))
+        .await
+        .expect("boot watch runtime");
+
+    let tree_json = |r: &NativeRuntime| {
+        r.include()
+            .effective_tree()
+            .iter()
+            .map(cordis_spec::dump_json)
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    assert!(tree_json(&rt).contains("v0"));
+
+    // Allow OS watcher registration to settle.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let writer_done_c = Arc::clone(&writer_done);
+    let env_path_c = env_path.clone();
+    let writer = tokio::spawn(async move {
+        for i in 1..=35u32 {
+            std::fs::write(&env_path_c, format!("APP_MODE=v{i}\n")).unwrap();
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        writer_done_c.store(true, Ordering::Release);
+    });
+
+    // Writes arrive every 30ms (< 50ms debounce window); max_wait (250ms) must trigger a reload
+    // while writes are still ongoing.
+    let reloaded_during_writes = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            let cur = tree_json(&rt);
+            if !cur.contains("\"v0\"") {
+                return !writer_done.load(Ordering::Acquire);
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("env watcher should reload under continuous writes");
+
+    assert!(
+        reloaded_during_writes,
+        "expected .env reload to fire within max_wait while writes were still active"
+    );
+
+    writer.await.unwrap();
+    let converged = tokio::time::timeout(Duration::from_secs(4), async {
+        loop {
+            if tree_json(&rt).contains("\"v35\"") {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    assert!(converged, "expected final .env value v35 after writes stop");
+
+    rt.shutdown(None).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_dev_rebuilds_under_continuous_source_writes() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = TempDir::new("run-dev-starve");
+    let cfg_path = dir.path().join("cordis.yml");
+    let src_dir = dir.path().join("plug-src");
+    let src_file = src_dir.join("main.rs");
+    let stub_wasm = dir.path().join("stub.wasm");
+    let out_wasm = dir.path().join("plug.wasm");
+    let build_log = dir.path().join("builds.log");
+
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(&src_file, "// v0\n").unwrap();
+    std::fs::write(&stub_wasm, build_static_plugin_wasm(b"v1", b"ev")).unwrap();
+
+    let build_script = format!(
+        "cp '{}' '{}' && echo built >> '{}'",
+        stub_wasm.display(),
+        out_wasm.display(),
+        build_log.display()
+    );
+    std::fs::write(
+        &cfg_path,
+        format!(
+            "- id: fast-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n",
+            src_dir.display(),
+            build_script,
+        ),
+    )
+    .unwrap();
+
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let hmr_port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let mut cfg = base_worker_config(cfg_path);
+    cfg.allow_unsigned_wasm = true;
+    let dev_opts = DevOptions {
+        config: cfg,
+        build: BuildRunOptions::default(),
+        env: EnvLoadOptions::default(),
+        debounce_ms: 160,
+        hmr_port,
+        no_hmr: false,
+    };
+    let penv = BTreeMap::new();
+    let dev_handle = tokio::spawn(async move {
+        run_dev_with_shutdown(dev_opts, &penv, async {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    let count_builds = || {
+        std::fs::read_to_string(&build_log)
+            .map(|s| s.lines().count())
+            .unwrap_or(0)
+    };
+
+    // Wait for initial build, runtime boot, and HMR server startup (immediately before fs.watch).
+    let ready = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if dev_handle.is_finished() {
+                return false;
+            }
+            if count_builds() >= 1
+                && tokio::net::TcpStream::connect(("127.0.0.1", hmr_port))
+                    .await
+                    .is_ok()
+            {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or(false);
+    if !ready {
+        if dev_handle.is_finished() {
+            panic!("run_dev exited early: {:?}", dev_handle.await);
+        }
+        panic!("expected initial dev build and HMR startup to complete");
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Continuously write source file faster than debounce_ms (160ms) for ~2s.
+    let writer_done = Arc::new(AtomicBool::new(false));
+    let writer_done_c = Arc::clone(&writer_done);
+    let src_file_c = src_file.clone();
+    let writer = tokio::spawn(async move {
+        for i in 1..=28u32 {
+            std::fs::write(&src_file_c, format!("// v{i}\n")).unwrap();
+            tokio::time::sleep(Duration::from_millis(70)).await;
+        }
+        writer_done_c.store(true, Ordering::Release);
+    });
+
+    let rebuilt_during_writes = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if count_builds() >= 2 {
+                return !writer_done.load(Ordering::Acquire);
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("dev rebuild loop should fire within max_wait under continuous writes");
+
+    assert!(
+        rebuilt_during_writes,
+        "expected dev rebuild to fire within max_wait while source writes were still active"
+    );
+
+    writer.await.unwrap();
+    let _ = shutdown_tx.send(());
+    let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
+    assert_eq!(exit_code, 0);
+}
