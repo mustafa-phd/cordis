@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
-use cordis_cli::{CreateArgs, ScaffoldOptions, run_scaffold_with_args, to_valid_cargo_name, validate_template_rel_path};
+use cordis_cli::cli::scaffold::{CreateArgs, to_valid_cargo_name, validate_template_rel_path};
+use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
 use super::harness::{TempDir, run_cli};
 

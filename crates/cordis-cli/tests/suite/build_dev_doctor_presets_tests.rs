@@ -5,16 +5,18 @@ use std::time::Duration;
 #[cfg(all(unix, feature = "hmr"))]
 use crate::common;
 
-#[cfg(all(unix, feature = "hmr"))]
-use cordis_cli::DevOptions;
+use cordis_cli::EnvLoadOptions;
 #[cfg(all(unix, feature = "hmr"))]
 use cordis_cli::WorkerConfig;
+use cordis_cli::build_dependency_graph_with_env_and_overrides;
 #[cfg(all(unix, feature = "hmr"))]
-use cordis_cli::run_dev_with_shutdown;
-use cordis_cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
-use cordis_cli::{BuildRunOptions, EnvLoadOptions, PluginBuildConfig, PluginToolchain};
-use cordis_cli::{CheckStatus, build_dependency_graph_for_config, build_dependency_graph_with_env_and_overrides, run_doctor_with_env_and_overrides};
-use cordis_cli::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+use cordis_cli::builder::run_dev_with_shutdown;
+use cordis_cli::builder::{resolve_plugin_builds, resolve_plugin_toolchain, run_build};
+#[cfg(all(unix, feature = "hmr"))]
+use cordis_cli::cli::DevOptions;
+use cordis_cli::cli::{BuildOptions, KeygenOptions, SignLedgerOptions, SignWasmOptions, VerifyWasmOptions};
+use cordis_cli::runtime::config::{BuildRunOptions, PluginBuildConfig, PluginToolchain};
+use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_for_config, run_doctor_with_env_and_overrides};
 use cordis_cli::{run_keygen, run_sign_ledger, run_sign_wasm, run_verify_wasm};
 use cordis_integrity::{IntegrityLedger, blake3_hash};
 #[cfg(all(unix, feature = "hmr"))]
@@ -182,8 +184,8 @@ async fn run_build_resolves_mode_overlays_and_rejects_malformed_yaml() {
 #[cfg(feature = "hmr")]
 #[test]
 fn format_hmr_reload_event_reports_failures_and_reloads() {
-  use cordis_cli::format_hmr_reload_event;
-  use cordis_cli::{ReloadError, ReloadErrorPhase, ReloadEvent};
+  use cordis_cli::builder::format_hmr_reload_event;
+  use cordis_cli::builder::hmr::{ReloadError, ReloadErrorPhase, ReloadEvent};
 
   let fail_ev = ReloadEvent::Failed {
     path: "/tmp/p.wasm".into(),
@@ -355,7 +357,8 @@ async fn build_command_supports_plugin_filter_validation_and_json_output() {
 
 #[test]
 fn parse_args_dev_supports_repeatable_plugin_filter_and_skip_build() {
-  use cordis_cli::{CliAction, WorkerConfig, parse_args, show_command_help};
+  use cordis_cli::cli::show_command_help;
+  use cordis_cli::{CliAction, WorkerConfig, parse_args};
 
   let to_args = |slice: &[&str]| slice.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
 
@@ -388,7 +391,7 @@ fn parse_args_dev_supports_repeatable_plugin_filter_and_skip_build() {
 async fn build_all_plugins_with_signing_and_env_enforces_jobs_aggregates_failures_forwards_env_and_signs() {
   use std::sync::Arc;
 
-  use cordis_cli::{PluginBuildOutcome, build_all_plugins_with_signing_and_env};
+  use cordis_cli::builder::{PluginBuildOutcome, build_all_plugins_with_signing_and_env};
   use cordis_integrity::MlDsa65Keypair;
   use cordis_package_wasm::{WasmSignatureEnvelope, WasmTrustStore};
 

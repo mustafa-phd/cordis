@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_cli::export_config_json_schema;
-use cordis_cli::load_cli_env_for_config_with_process_env;
-use cordis_cli::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
-use cordis_cli::{EnvLoadOptions, validate_log_rotate_spec};
-use cordis_cli::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
+use cordis_cli::EnvLoadOptions;
+use cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env;
+use cordis_cli::runtime::config::validate_log_rotate_spec;
+use cordis_cli::runtime::diagnostics::export_config_json_schema;
+use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig, lookup_config_key, resolve_config_sync};
+use cordis_cli::runtime::worker::debouncer::{WatchBatch, WatchDebouncer, run_debounced_channel_loop};
 use cordis_core::{Component, Context, EffectOutput};
 use cordis_fs::{Fs, LocalFs};
 use cordis_spec::ConfigValue;
@@ -67,21 +68,21 @@ fn export_config_json_schema_preserves_all_service_schemas() {
 
 #[test]
 fn canonical_module_paths_remain_accessible() {
-  assert!(!cordis_cli::DEFAULT_WIT_VERSION.is_empty());
-  assert!(std::any::type_name::<cordis_cli::IpcMessage>().ends_with("IpcMessage"));
-  const { assert!(cordis_cli::MAX_EXPANSION_DEPTH > 0) };
+  assert!(!cordis_cli::runtime::diagnostics::integrity::DEFAULT_WIT_VERSION.is_empty());
+  assert!(std::any::type_name::<cordis_cli::runtime::worker::supervisor::ipc::IpcMessage>().ends_with("IpcMessage"));
+  const { assert!(cordis_cli::cli::env::parser::MAX_EXPANSION_DEPTH > 0) };
   assert!(std::any::type_name::<cordis_cli::CliEnvResult>().ends_with("CliEnvResult"));
-  assert!(std::any::type_name::<cordis_cli::WatchDebouncer<String>>().contains("WatchDebouncer"));
+  assert!(std::any::type_name::<cordis_cli::runtime::worker::debouncer::WatchDebouncer<String>>().contains("WatchDebouncer"));
 
   let map = ComponentMap::new();
   let logger_svc = cordis_logger::LoggerService::new();
-  cordis_cli::register_builtin_components(
+  cordis_cli::runtime::worker::builtin_registry::register_builtin_components(
     &map,
     Fs::new(),
     logger_svc.logger("test"),
     None,
     None,
-    cordis_cli::ServerRouteRegistry::new(),
+    cordis_cli::wasm_bridges::ServerRouteRegistry::new(),
     false,
     #[cfg(feature = "http")]
     None,
@@ -191,7 +192,7 @@ async fn sync_resolver_and_async_include_reach_parity_on_overlays_env_and_overri
 #[cfg(feature = "hmr")]
 #[ntex::test]
 async fn hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds() {
-  use cordis_cli::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+  use cordis_cli::builder::hmr::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
   use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
   use ntex::util::Bytes;
   use ntex::web::test::TestRequest;

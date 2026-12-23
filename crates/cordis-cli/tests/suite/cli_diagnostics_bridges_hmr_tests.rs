@@ -5,10 +5,10 @@ use std::sync::Arc;
 #[cfg(all(feature = "hmr", feature = "builder"))]
 use std::time::Duration;
 
-use cordis_cli::parse_yaml;
-use cordis_cli::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
+use cordis_cli::runtime::diagnostics::{CheckStatus, build_dependency_graph_from_value, run_check_with_env, run_doctor_with_env};
+use cordis_cli::runtime::include::parse_yaml;
+use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
 use cordis_cli::{EnvLoadOptions, WorkerConfig};
-use cordis_cli::{NativeRuntime, build_logger};
 use cordis_package_wasm::{WasmPluginManifest, WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
 
 use crate::common::{TempDir, build_static_plugin_wasm};
@@ -80,7 +80,8 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   let fail_report = run_doctor_with_env(&cfg_builds, &env_opts, &empty_path_env, &[], &[], true, dir.path());
   assert!(fail_report.has_failures());
 
-  let find_check = |rep: &cordis_cli::DoctorReport, name: &str| rep.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing check {name} in {:?}", rep.checks)).clone();
+  let find_check =
+    |rep: &cordis_cli::runtime::diagnostics::DoctorReport, name: &str| rep.checks.iter().find(|c| c.name == name).unwrap_or_else(|| panic!("missing check {name} in {:?}", rep.checks)).clone();
 
   let rust_fail = find_check(&fail_report, "toolchain:auto-rust");
   assert_eq!(rust_fail.status, CheckStatus::Fail);
@@ -315,7 +316,7 @@ async fn cli_wasm_manifest_name_first_partial_duplicate_unmatched_and_signed() {
 async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() {
   use std::os::unix::fs::symlink;
 
-  use cordis_cli::{WasmFsScope, fs_rpc_service};
+  use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
   use cordis_fs::{Fs, LocalFs};
   use cordis_package_wasm::{FsRemoveRequest, FsRenameRequest};
   use url::Url;
@@ -383,8 +384,8 @@ async fn fs_bridge_remove_and_rename_preserve_leaf_symlinks_and_force_missing() 
 #[cfg(feature = "ssr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
-  use cordis_cli::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
-  use cordis_cli::{SsrBridge, ssr_rpc_service};
+  use cordis_cli::wasm_bridges::ssr::{MAX_COLLECTED_HEAD_BYTES, MAX_COLLECTED_HEAD_ELEMENTS, MAX_GLOBAL_HEAD_HOOKS, MAX_GLOBAL_SLOT_PROVIDERS};
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
   use cordis_package_wasm::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource, SsrHeadElement, WasmPluginHandleSlot, WasmPluginLoader, WasmTrustPolicy};
 
   let bridge = SsrBridge::new();
@@ -479,7 +480,7 @@ async fn ssr_bridge_enforces_global_caps_and_collect_head_caps() {
 #[cfg(all(feature = "hmr", feature = "builder"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
-  use cordis_cli::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
+  use cordis_cli::builder::hmr::{HmrConfig, ReloadErrorPhase, ReloadEvent, WasmHmr};
   use cordis_core::{Context, FiberOptions, FiberSnapshot};
   use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 
@@ -561,9 +562,9 @@ async fn hmr_watches_and_atomically_reloads_sidecar_manifest_with_rollback() {
 #[cfg(all(feature = "hmr", feature = "builder"))]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
-  use cordis_cli::BuildRunOptions;
-  use cordis_cli::DevOptions;
-  use cordis_cli::run_dev_with_shutdown_and_cli_env;
+  use cordis_cli::builder::run_dev_with_shutdown_and_cli_env;
+  use cordis_cli::cli::DevOptions;
+  use cordis_cli::runtime::config::BuildRunOptions;
 
   let dir = TempDir::new("dev-no-hmr");
   let src_dir = dir.path().join("src_plug");
@@ -606,7 +607,7 @@ async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
     hmr_port_explicit: true,
     no_hmr: true,
   };
-  let env_res = cordis_cli::load_cli_env_for_config_with_process_env(&dev_opts.config.path, &dev_opts.config.env, &BTreeMap::new()).unwrap();
+  let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&dev_opts.config.path, &dev_opts.config.env, &BTreeMap::new()).unwrap();
 
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel();
   let (tx, rx) = tokio::sync::oneshot::channel();

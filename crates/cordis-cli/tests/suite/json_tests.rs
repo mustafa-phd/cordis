@@ -1,4 +1,4 @@
-use cordis_cli::{dump_json, dump_json_array};
+use cordis_cli::runtime::diagnostics::{dump_json, dump_json_array};
 use cordis_spec::value::ConfigValue;
 
 #[test]

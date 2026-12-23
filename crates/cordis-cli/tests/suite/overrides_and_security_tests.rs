@@ -4,12 +4,17 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cordis_cli::BuiltinTemplate;
-use cordis_cli::{BuildError, KeygenOptions, run_keygen, validate_rust_plugin_source};
-use cordis_cli::{CheckStatus, ConfigOutput, REDACTED_VALUE, run_check_with_env_and_overrides, run_config_with_process_env, run_doctor_with_env_and_overrides};
-use cordis_cli::{CliAction, CliError, ConfigFormat, ConfigOptions, parse_args};
-use cordis_cli::{DEFAULT_ENV_PREFIX, EnvLoadOptions, WorkerConfig, parse_cli_config_value, validate_secret_key_permissions};
-use cordis_cli::{NativeRuntime, build_logger};
+use cordis_cli::ConfigOutput;
+use cordis_cli::builder::{BuildError, validate_rust_plugin_source};
+use cordis_cli::cli::KeygenOptions;
+use cordis_cli::cli::scaffold::BuiltinTemplate;
+use cordis_cli::cli::{ConfigFormat, ConfigOptions};
+use cordis_cli::run_keygen;
+use cordis_cli::runtime::config::{DEFAULT_ENV_PREFIX, parse_cli_config_value, validate_secret_key_permissions};
+use cordis_cli::runtime::diagnostics::{CheckStatus, REDACTED_VALUE, run_check_with_env_and_overrides, run_config_with_process_env, run_doctor_with_env_and_overrides};
+use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+use cordis_cli::{CliAction, CliError, parse_args};
+use cordis_cli::{EnvLoadOptions, WorkerConfig};
 use cordis_spec::ConfigValue;
 
 use crate::common::TempDir;
@@ -223,7 +228,7 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with prefixed env and --config override");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
   let initial_tree = tree_json(&rt);
   assert!(initial_tree.contains("prefixed-initial"), "expected CORDIS__ prefixed env override at startup: {initial_tree}");
   assert!(initial_tree.contains("\"populate\": true"), "expected --config override applied via PatchOptions: {initial_tree}");
@@ -427,8 +432,8 @@ async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch
 async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
   use std::sync::Arc;
 
-  use cordis_cli::resolve_cli_env_files;
-  use cordis_cli::{EnvConfig, EnvError, try_resolve_env_files};
+  use cordis_cli::cli::env::loader::resolve_cli_env_files;
+  use cordis_cli::cli::env::{EnvConfig, EnvError, try_resolve_env_files};
   use cordis_logger::{Exporter, Message};
   use tokio::sync::Notify;
 

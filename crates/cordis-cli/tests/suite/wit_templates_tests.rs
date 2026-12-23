@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use cordis_cli::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT};
-use cordis_cli::{PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wit_world};
-use cordis_cli::{detect_plugin_toolchain, matches_source_watch_path_with_filters, preset_build_steps};
+use cordis_cli::builder::{detect_plugin_toolchain, matches_source_watch_path_with_filters, preset_build_steps};
+use cordis_cli::cli::scaffold::{BUILTIN_TEMPLATES, BuiltinTemplate, CANONICAL_CORDIS_PLUGIN_WIT};
+use cordis_cli::runtime::config::{PluginToolchain, SUPPORTED_WIT_WORLDS, validate_wit_world};
 
 use crate::common::TempDir;
 

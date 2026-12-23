@@ -1,10 +1,15 @@
-use cordis_cli::{BuiltinTemplate, CreateArgs, ScaffoldOptions, run_scaffold_with_args};
-use cordis_cli::{DEFAULT_MAX_FRAME_SIZE, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, SupervisorPolicy, WorkerExitStatus, decode_frame, encode_frame};
-use cordis_cli::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
-use cordis_cli::{KeygenOptions, load_secret_key, run_keygen};
+use cordis_cli::cli::KeygenOptions;
+use cordis_cli::cli::scaffold::{BuiltinTemplate, CreateArgs};
+use cordis_cli::run_keygen;
+use cordis_cli::runtime::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind};
+use cordis_cli::runtime::diagnostics::integrity::load_secret_key;
+use cordis_cli::runtime::worker::supervisor::ipc::async_io::{read_frame, write_frame};
+use cordis_cli::runtime::worker::supervisor::ipc::{
+  DEFAULT_MAX_FRAME_SIZE, ExitDecision, FRAME_HEADER_LEN, HeartbeatPayload, IpcError, IpcMessage, SupervisorPolicy, WorkerExitStatus, decode_frame, encode_frame,
+};
 #[cfg(unix)]
-use cordis_cli::{bind_unix_listener, create_private_socket_dir};
-use cordis_cli::{read_frame, write_frame};
+use cordis_cli::runtime::worker::supervisor::{bind_unix_listener, create_private_socket_dir};
+use cordis_cli::{ScaffoldOptions, run_scaffold_with_args};
 
 use crate::common::TempDir;
 
@@ -270,7 +275,7 @@ async fn private_socket_dir_and_unix_listener_enforce_restrictive_permissions() 
 #[cfg(feature = "builder")]
 #[test]
 fn atomic_write_wasm_writes_valid_components_cleans_temp_files_and_preserves_existing_on_invalid_header() {
-  use cordis_cli::atomic_write_wasm;
+  use cordis_cli::builder::atomic_write_wasm;
 
   let dir = TempDir::new("atomic-wasm");
   let dest = dir.path().join("plugin.wasm");

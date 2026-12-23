@@ -1,11 +1,13 @@
 use std::collections::BTreeMap;
 
-use cordis_cli::{
-  CheckStatus, CliAction, ConfigFormat, ConfigOptions, ConfigOutput, EnvLoadOptions, REDACTED_VALUE, WorkerConfig, builtin_config_schema, decl_wasm_manifest_schema, export_config_json_schema,
-  export_schema_type_json_schema, parse_args, run_config_with_process_env, run_doctor_with_env,
-};
+use cordis_cli::cli::{ConfigFormat, ConfigOptions};
 #[cfg(feature = "integrity")]
-use cordis_cli::{run_schema, run_schema_file, run_schema_for_type};
+use cordis_cli::runtime::diagnostics::integrity::{run_schema, run_schema_file, run_schema_for_type};
+use cordis_cli::runtime::diagnostics::{
+  CheckStatus, REDACTED_VALUE, builtin_config_schema, export_config_json_schema, export_schema_type_json_schema, run_config_with_process_env, run_doctor_with_env,
+};
+use cordis_cli::runtime::include::decl_wasm_manifest_schema;
+use cordis_cli::{CliAction, ConfigOutput, EnvLoadOptions, WorkerConfig, parse_args};
 use cordis_spec::schema::MAX_SCHEMA_DEPTH;
 use cordis_spec::{ConfigValue, SchemaType};
 
