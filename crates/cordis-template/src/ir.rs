@@ -211,17 +211,25 @@ impl TemplateCompiler {
   }
   pub fn compile_with_props(&self, source: &str, prop_schema: PropSchema) -> Result<CompiledTemplate, TemplateError> {
     let (hash, (fm_src, _, body_offset)) = (compute_template_hash(source, &prop_schema), split_frontmatter_with_offset(source)?);
-    let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, SourceSpan::from_offset(source, fm_off), &self.limits)).transpose()?;
+    let line_starts: Vec<usize> = std::iter::once(0).chain(source.as_bytes().iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))).collect();
+    let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
-    let mut sc = Scanner { src: source, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits };
+    let mut sc = Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits };
     let ops = sc.scan_until(None, &[])?;
     let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
     Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, ops, estimated_size })
   }
 }
 
+fn span_at(line_starts: &[usize], src_len: usize, off: usize) -> SourceSpan {
+  let end = off.min(src_len);
+  let line_idx = line_starts.partition_point(|&start| start <= end).saturating_sub(1);
+  SourceSpan::new(line_idx + 1, end - line_starts[line_idx] + 1, end)
+}
+
 struct Scanner<'a> {
   src: &'a str,
+  line_starts: &'a [usize],
   i: usize,
   end: usize,
   depth: usize,
@@ -233,7 +241,7 @@ impl<'a> Scanner<'a> {
     &self.src[self.i..self.end]
   }
   fn sp(&self, off: usize) -> SourceSpan {
-    SourceSpan::from_offset(self.src, off)
+    span_at(self.line_starts, self.src.len(), off)
   }
   fn push_text(ops: &mut Vec<IrOp>, text: &str) {
     if !text.is_empty() {
@@ -443,7 +451,7 @@ impl<'a> Scanner<'a> {
     Ok(true)
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    let mut sub = Scanner { src: self.src, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits };
+    let mut sub = Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits };
     sub.scan_until_ctx(None, &[], text_ctx)
   }
   fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, strip_slot_attr: bool) -> Result<(&'a str, bool), TemplateError> {

@@ -622,3 +622,80 @@ async fn avoids_double_escaping_static_entities_in_dynamic_url_and_srcset_attrs(
   assert!(sync_html.contains("<a href=\"about:blank\">obf4</a>"), "got: {sync_html}");
   assert!(sync_html.contains("<a href=\"about:blank\">dyn_js</a>"), "got: {sync_html}");
 }
+
+#[test]
+fn compiles_expression_dense_multiline_template_in_linear_time_with_exact_spans() {
+  use std::fmt::Write as _;
+  use std::time::Instant;
+
+  const LINES: usize = 3_000;
+  let mut src = String::from("---\nconst a = 1;\n---\n");
+  for i in 0..LINES {
+    let _ = writeln!(src, "<p data-i=\"{i}\">{{x}}-{i}-{{y}}</p>");
+  }
+  src.push_str("<p>caf\u{00E9} {z}</p>\n");
+
+  let start = Instant::now();
+  let tpl = TemplateCompiler::new().compile(&src).unwrap();
+  let elapsed = start.elapsed();
+  assert!(elapsed.as_secs() < 5, "expression-dense compilation took too long ({elapsed:?}), expected O(N)");
+
+  let spans: Vec<SourceSpan> = tpl
+    .ops
+    .iter()
+    .filter_map(|op| match op {
+      IrOp::TextExpr { span, .. } => Some(*span),
+      _ => None,
+    })
+    .collect();
+  // Two `{x}`/`{y}` expressions per line + trailing `{z}`.
+  assert_eq!(spans.len(), LINES * 2 + 1);
+
+  // Verify exact line and column for every expression across all lines.
+  for i in 0..LINES {
+    let line_num = 4 + i; // 3 frontmatter lines precede body
+    let prefix_len = format!("<p data-i=\"{i}\">").len();
+    let x_sp = spans[i * 2];
+    assert_eq!(x_sp.line, line_num);
+    assert_eq!(x_sp.column, prefix_len + 2); // after `{`
+    let y_sp = spans[i * 2 + 1];
+    assert_eq!(y_sp.line, line_num);
+    assert_eq!(y_sp.column, prefix_len + format!("{{x}}-{i}-").len() + 2);
+  }
+
+  // Cross-check sampled spans (start, middle, end, and multi-byte UTF-8 line) against SourceSpan::from_offset.
+  for &idx in &[0, 1, LINES, LINES * 2 - 1, LINES * 2] {
+    let sp = spans[idx];
+    assert_eq!(sp, SourceSpan::from_offset(&src, sp.offset));
+  }
+  let utf8_sp = *spans.last().unwrap();
+  assert_eq!(utf8_sp.line, 4 + LINES);
+  assert_eq!(utf8_sp.column, "<p>caf\u{00E9} {".len() + 1);
+}
+
+#[test]
+fn serializes_template_value_to_json_string_for_all_variants() {
+  assert_eq!(TemplateValue::Null.to_json_string(), "null");
+  assert_eq!(TemplateValue::Bool(true).to_json_string(), "true");
+  assert_eq!(TemplateValue::Bool(false).to_json_string(), "false");
+  assert_eq!(TemplateValue::Int(0).to_json_string(), "0");
+  assert_eq!(TemplateValue::Int(-42).to_json_string(), "-42");
+  assert_eq!(TemplateValue::Float(3.5).to_json_string(), "3.5");
+  assert_eq!(TemplateValue::Float(f64::NAN).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::Float(f64::NEG_INFINITY).to_json_string(), "null");
+  assert_eq!(TemplateValue::String("a\"b\\c\nd".into()).to_json_string(), r#""a\"b\\c\nd""#);
+
+  let list =
+    TemplateValue::List(vec![TemplateValue::Null, TemplateValue::Bool(true), TemplateValue::Int(7), TemplateValue::Float(1.25), TemplateValue::Float(f64::NAN), TemplateValue::String("hi".into())]);
+  assert_eq!(list.to_json_string(), r#"[null,true,7,1.25,null,"hi"]"#);
+
+  let map =
+    TemplateValue::Map(HashMap::from([("num".into(), TemplateValue::Int(9)), ("nested".into(), TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
+  let parsed: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
+  assert_eq!(parsed, serde_json::json!({ "num": 9, "nested": ["ok", null] }));
+
+  // Verify TemplateValue postcard wire format round-trip remains intact.
+  let roundtrip = TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap();
+  assert_eq!(roundtrip, map);
+}
