@@ -117,19 +117,19 @@ fn ledger_detects_tampering() {
   // 1. Tamper payload_hash via serialized entries
   let mut entries = chain.entries().to_vec();
   entries[1].payload_hash = blake3_hash(b"forged");
-  let wire = postcard::to_allocvec(&entries).unwrap();
+  let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
 
   // 2. Tamper kind
   let mut entries = chain.entries().to_vec();
   entries[0].kind = "evil".to_string();
-  let wire = postcard::to_allocvec(&entries).unwrap();
+  let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::EntryHashMismatch { index: 0, .. })));
 
   // 3. Tamper sequence number
   let mut entries = chain.entries().to_vec();
   entries[2].seq = 99;
-  let wire = postcard::to_allocvec(&entries).unwrap();
+  let wire = postcard::to_allocvec(&(0u64, Blake3Hash::ZERO, &entries)).unwrap();
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 2, expected: 2, actual: 99 })));
 }
 
@@ -482,13 +482,113 @@ fn ledger_decode_limits_rejects_oversized_and_malicious_payloads() {
   ));
 
   // 4. Malicious varint claiming 1_000_000_000 entries in a tiny buffer is rejected without OOM.
-  let forged_huge_len: &[u8] = &[0x80, 0x94, 0xeb, 0xdc, 0x03];
-  assert!(matches!(IntegrityLedger::from_postcard_verified(forged_huge_len), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: 1_000_000_000 })));
+  let mut forged_huge_len = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5);
+  forged_huge_len.push(0x00); // evicted_count = 0
+  forged_huge_len.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  forged_huge_len.extend_from_slice(&[0x80, 0x94, 0xeb, 0xdc, 0x03]); // 1_000_000_000
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_huge_len), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: 1_000_000_000 })));
 
   // 5. Trailing bytes after a valid ledger are rejected.
   let mut with_trailing = wire;
   with_trailing.push(0x42);
   assert!(matches!(IntegrityLedger::from_postcard_verified(&with_trailing), Err(IntegrityError::Serialization(_))));
+}
+
+#[test]
+fn evicted_ledger_postcard_round_trip_checkpoint_tamper_and_limits() {
+  let mut ledger = IntegrityLedger::with_max_entries(4);
+  let mut hashes = Vec::new();
+  for i in 0..10u64 {
+    let entry = ledger.append(format!("evicted.{i}"), blake3_hash(&i.to_le_bytes()));
+    hashes.push(entry.entry_hash);
+  }
+  assert_eq!(ledger.evicted_count(), 6);
+  assert_eq!(ledger.anchor_prev_hash(), hashes[5]);
+  assert_eq!(ledger.total_count(), 10);
+  assert_eq!(ledger.len(), 4);
+  assert_eq!(ledger.head(), hashes[9]);
+
+  // 1. Round-trip through postcard preserves eviction metadata, total count, head, and entries.
+  let wire = ledger.to_postcard().expect("encode evicted ledger");
+  let restored = IntegrityLedger::from_postcard_verified(&wire).expect("decode and verify evicted ledger");
+  assert_eq!(restored, ledger);
+  assert_eq!(restored.evicted_count(), 6);
+  assert_eq!(restored.anchor_prev_hash(), hashes[5]);
+  assert_eq!(restored.total_count(), 10);
+  assert_eq!(restored.head(), hashes[9]);
+  assert_eq!(restored.entries(), ledger.entries());
+  assert!(restored.verify().is_ok());
+  assert!(restored.get(5).is_none());
+  assert_eq!(restored.get(6), ledger.get(6));
+  assert_eq!(restored.get(9), ledger.get(9));
+
+  // Tight limits on evicted ledger succeed and enforce max_entries.
+  let tight = LedgerDecodeLimits { max_bytes: wire.len(), max_entries: 4, max_kind_bytes: 16 };
+  let restored_tight = IntegrityLedger::from_postcard_verified_with_limits(&wire, tight).expect("tight decode");
+  assert_eq!(restored_tight, ledger);
+  assert!(matches!(
+    IntegrityLedger::from_postcard_verified_with_limits(&wire, LedgerDecodeLimits { max_entries: 3, ..tight }),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 3, actual: 4 })
+  ));
+
+  // 2. ML-DSA-65 LedgerCheckpoint verifies on the deserialized evicted ledger.
+  let kp = MlDsa65Keypair::from_seed(&[0x5au8; ML_DSA_65_SEED_LEN]);
+  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign evicted ledger checkpoint");
+  assert_eq!(cp.entry_count, 10);
+  assert_eq!(cp.head_hash, hashes[9]);
+  assert!(restored.verify_checkpoint(&cp, kp.public_key()).is_ok());
+
+  // 3. Tampering with evicted_count is rejected.
+  let bad_evicted_wire = postcard::to_allocvec(&(7u64, hashes[5], ledger.entries())).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_evicted_wire), Err(IntegrityError::SequenceMismatch { index: 0, expected: 7, actual: 6 })));
+
+  // 4. Tampering with anchor_prev_hash is rejected.
+  let bad_anchor = blake3_hash(b"forged-anchor");
+  let bad_anchor_wire = postcard::to_allocvec(&(6u64, bad_anchor, ledger.entries())).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_anchor_wire), Err(IntegrityError::BrokenLink { index: 0, expected, actual }) if expected == bad_anchor && actual == hashes[5]));
+
+  // 5. Forging non-zero anchor_prev_hash with evicted_count == 0 is rejected (empty and non-empty).
+  let forged_empty_anchor = postcard::to_allocvec(&(0u64, bad_anchor, Vec::<LedgerEntry>::new())).unwrap();
+  assert!(matches!(
+    IntegrityLedger::from_postcard_verified(&forged_empty_anchor),
+    Err(IntegrityError::BrokenLink { index: 0, expected, actual }) if expected == Blake3Hash::ZERO && actual == bad_anchor
+  ));
+
+  let forged_entry_payload = blake3_hash(b"forged-entry");
+  let mut forged_entry = ledger.entries()[0].clone();
+  forged_entry.seq = 0;
+  forged_entry.prev_hash = bad_anchor;
+  forged_entry.payload_hash = forged_entry_payload;
+  // Recompute a valid-looking entry_hash via a temporary chain? Even if entry_hash matched,
+  // verify() must reject evicted_count == 0 with non-zero anchor before checking entries.
+  let forged_non_empty_anchor = postcard::to_allocvec(&(0u64, bad_anchor, vec![forged_entry])).unwrap();
+  assert!(matches!(
+    IntegrityLedger::from_postcard_verified(&forged_non_empty_anchor),
+    Err(IntegrityError::BrokenLink { index: 0, expected, actual }) if expected == Blake3Hash::ZERO && actual == bad_anchor
+  ));
+
+  // 6. Non-zero evicted_count with empty retained entries is rejected.
+  let forged_evicted_empty = postcard::to_allocvec(&(6u64, hashes[5], Vec::<LedgerEntry>::new())).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&forged_evicted_empty), Err(IntegrityError::SequenceMismatch { index: 0, expected: 6, actual: 0 })));
+
+  // 7. Tampering with retained entry data in an evicted ledger is rejected.
+  let mut tampered_entries = ledger.entries().to_vec();
+  tampered_entries[2].payload_hash = blake3_hash(b"tampered");
+  let tampered_entry_wire = postcard::to_allocvec(&(6u64, hashes[5], &tampered_entries)).unwrap();
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&tampered_entry_wire), Err(IntegrityError::EntryHashMismatch { index: 2, .. })));
+
+  // 8. Forged huge entry count after a multi-byte evicted_count varint + 32-byte anchor is rejected before allocation.
+  let mut forged_evicted_huge = postcard::to_allocvec(&(100_000u64, hashes[5])).unwrap();
+  forged_evicted_huge.extend_from_slice(&[0x80, 0x94, 0xeb, 0xdc, 0x03]); // 1_000_000_000 entries
+  assert!(matches!(
+    IntegrityLedger::from_postcard_verified(&forged_evicted_huge),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: 1_000_000_000 })
+  ));
+
+  // 9. Trailing bytes after a valid evicted ledger are rejected.
+  let mut trailing = wire;
+  trailing.push(0x99);
+  assert!(matches!(IntegrityLedger::from_postcard_verified(&trailing), Err(IntegrityError::Serialization(_))));
 }
 
 #[test]
