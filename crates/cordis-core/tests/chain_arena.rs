@@ -190,7 +190,7 @@ async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
   let mut disposables = Vec::with_capacity(TOTAL);
   for i in 0..TOTAL {
     let hits = Arc::clone(&hits);
-    let opts = EventOptions { prepend: i.is_multiple_of(3), global: false };
+    let opts = EventOptions { prepend: i.is_multiple_of(3) };
     let d = if i.is_multiple_of(4) {
       emitter
         .once::<ChurnEvent, _>(

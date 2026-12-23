@@ -264,7 +264,7 @@ async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
         svc_notify_c.notify_one();
         Ok(())
       },
-      cordis_core::EventOptions::global(),
+      cordis_core::EventOptions::default(),
     )
     .expect("subscribe to service events");
   std::fs::write(&env_path, "CORDIS__ENV_SVC__MODE=prefixed-reloaded\n").unwrap();

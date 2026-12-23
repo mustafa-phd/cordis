@@ -377,12 +377,12 @@ async fn async_head_hooks_honor_render_timeout_in_document_stream_and_budget_sub
 #[tokio::test]
 async fn server_streaming_routes_honor_async_head_timeouts() {
   use cordis_core::{Component, Context as CordisContext, CoreError, EffectOutput};
-  use cordis_server::{InjectRequest, Server, ServerConfig};
+  use cordis_server::{Server, ServerConfig};
   use cordis_ssr::{PageInfo, RenderHead, h};
   use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService, TemplateStreamRouteBuilder, mount_template_stream_route_with_head};
 
   let root = CordisContext::new();
-  let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+  let server = Server::start(&root, ServerConfig::new(0)).await.expect("server");
 
   let templates = Arc::new(TemplateService::with_config(TemplateConfig {
     render_options: RenderOptions { error_mode: ErrorMode::Fallback, boundary_timeout: Some(Duration::from_millis(25)), render_timeout: Some(Duration::from_millis(50)), ..RenderOptions::default() },
@@ -432,20 +432,20 @@ async fn server_streaming_routes_honor_async_head_timeouts() {
   fiber.await_active().await.expect("plugin active");
 
   // 1. Builder route in Fallback mode isolates stalled head hook and returns 200 with healthy hook.
-  let fb_res = server.inject(InjectRequest::get("/builder-fb")).await;
-  assert_eq!(fb_res.status(), 200);
-  let fb_body = fb_res.text();
+  let (fb_status, _, fb_body) = super::loopback_get(server.port(), "/builder-fb").await;
+  assert_eq!(fb_status, 200);
   assert!(fb_body.contains("<meta name=\"x-ok\" content=\"healthy\">"));
   assert!(fb_body.contains("<main>ok</main>"));
 
   // 2. Builder route in Strict mode returns 500 when async head hook times out.
-  let strict_res = server.inject(InjectRequest::get("/builder-strict")).await;
-  assert_eq!(strict_res.status(), 500);
+  let (strict_status, _, _) = super::loopback_get(server.port(), "/builder-strict").await;
+  assert_eq!(strict_status, 500);
 
   // 3. mount_template_stream_route_with_head honors TemplateService render_context options.
-  let helper_res = server.inject(InjectRequest::get("/helper-head")).await;
-  assert_eq!(helper_res.status(), 200);
-  assert!(helper_res.text().contains("<meta name=\"x-ok\" content=\"healthy\">"));
+  let (helper_status, _, helper_body) = super::loopback_get(server.port(), "/helper-head").await;
+  assert_eq!(helper_status, 200);
+  assert!(helper_body.contains("<meta name=\"x-ok\" content=\"healthy\">"));
 
   fiber.dispose().await.expect("dispose plugin");
+  root.fiber().dispose().await.expect("dispose root");
 }

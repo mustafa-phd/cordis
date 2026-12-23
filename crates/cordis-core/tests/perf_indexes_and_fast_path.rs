@@ -260,18 +260,15 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
   // 1. Unisolated service on isolated root context hits root fast path.
   assert_eq!(iso.service::<AlphaService>().unwrap().id, 1);
   assert_eq!(iso.get_service::<AlphaService>().unwrap().id, 1);
-  assert_eq!(iso.optional_service::<AlphaService>().unwrap().unwrap().id, 1);
 
-  // 2. Self-isolated service before provision returns NotProvided / None / Ok(None).
+  // 2. Self-isolated service before provision returns NotProvided / None.
   assert_eq!(iso.service::<BetaService>().unwrap_err().kind, AccessErrorKind::NotProvided);
   assert!(iso.get_service::<BetaService>().is_none());
-  assert!(iso.optional_service::<BetaService>().unwrap().is_none());
 
   // 3. Self-isolated service after provision hits isolated fast path.
   let _d_beta_iso = iso.provide(Arc::new(BetaService { id: 20 })).unwrap();
   assert_eq!(iso.service::<BetaService>().unwrap().id, 20);
   assert_eq!(iso.get_service::<BetaService>().unwrap().id, 20);
-  assert_eq!(iso.optional_service::<BetaService>().unwrap().unwrap().id, 20);
   // Root still resolves its own BetaService.
   assert_eq!(root.service::<BetaService>().unwrap().id, 10);
 
@@ -280,32 +277,27 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
   let iso_g = root.isolate::<BetaService>(None);
   assert_eq!(iso_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
   assert!(iso_g.get_service::<GuardedService>().is_none());
-  assert!(iso_g.optional_service::<GuardedService>().unwrap().is_none());
 
   let iso_g_allowed = iso_g.extend_with("allow", true);
   assert_eq!(iso_g_allowed.service::<GuardedService>().unwrap().id, 100);
   assert_eq!(iso_g_allowed.get_service::<GuardedService>().unwrap().id, 100);
-  assert_eq!(iso_g_allowed.optional_service::<GuardedService>().unwrap().unwrap().id, 100);
 
   let iso_self_g = root.isolate::<GuardedService>(None);
   let _d_guarded_iso = iso_self_g.provide(Arc::new(GuardedService { id: 200 })).unwrap();
   assert_eq!(iso_self_g.service::<GuardedService>().unwrap_err().kind, AccessErrorKind::NotProvided);
   assert!(iso_self_g.get_service::<GuardedService>().is_none());
-  assert!(iso_self_g.optional_service::<GuardedService>().unwrap().is_none());
   let iso_self_g_allowed = iso_self_g.extend_with("allow", true);
   assert_eq!(iso_self_g_allowed.service::<GuardedService>().unwrap().id, 200);
-  assert_eq!(iso_self_g_allowed.optional_service::<GuardedService>().unwrap().unwrap().id, 200);
+  assert_eq!(iso_self_g_allowed.get_service::<GuardedService>().unwrap().id, 200);
 
   // 5. TypeMismatch on both unisolated service and self-isolated service.
   let _d_mm_root = root.provide_named(MismatchService::NAME, Arc::new(42u32)).unwrap();
   assert_eq!(iso.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
-  assert_eq!(iso.optional_service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
   assert!(iso.get_service::<MismatchService>().is_none());
 
   let iso_mm = root.isolate::<MismatchService>(None);
   let _d_mm_iso = iso_mm.provide_named(MismatchService::NAME, Arc::new(99u32)).unwrap();
   assert_eq!(iso_mm.service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
-  assert_eq!(iso_mm.optional_service::<MismatchService>().unwrap_err().kind, AccessErrorKind::TypeMismatch);
   assert!(iso_mm.get_service::<MismatchService>().is_none());
 
   // 6. Concurrent reads on isolated root contexts.
@@ -317,7 +309,7 @@ async fn isolated_root_service_get_and_optional_fast_paths() {
           assert_eq!(iso.service::<AlphaService>().unwrap().id, 1);
           assert_eq!(iso.service::<BetaService>().unwrap().id, 20);
           assert_eq!(iso.get_service::<AlphaService>().unwrap().id, 1);
-          assert_eq!(iso.optional_service::<BetaService>().unwrap().unwrap().id, 20);
+          assert_eq!(iso.get_service::<BetaService>().unwrap().id, 20);
         }
       })
     })
@@ -414,7 +406,7 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
 }
 
 #[tokio::test]
-async fn unrelated_notify_and_set_named_with_1000_mounted_fibers() {
+async fn unrelated_notify_and_set_service_with_1000_mounted_fibers() {
   let root = Context::new();
   let wake_count = Arc::new(AtomicUsize::new(0));
 
@@ -432,10 +424,10 @@ async fn unrelated_notify_and_set_named_with_1000_mounted_fibers() {
   root.flush().await;
   assert_eq!(root.components().subscriber_bucket_count(), 4);
 
-  let _d_unrel = root.provide_named("unrelated", Arc::new(0u64)).unwrap();
-  for i in 1..=1000u64 {
-    root.services().notify(&["unrelated"]);
-    root.set_named("unrelated", Arc::new(i)).unwrap();
+  let _d_unrel = root.provide(Arc::new(AlphaService { id: 0 })).unwrap();
+  for i in 1..=1000u32 {
+    root.services().notify(&[AlphaService::NAME]);
+    root.set_service(Arc::new(AlphaService { id: i })).unwrap();
   }
   root.flush().await;
   assert_eq!(wake_count.load(Ordering::Relaxed), 0);

@@ -7,33 +7,17 @@ use crate::fast_hash::FastHashMap;
 use crate::fiber::{CachedAdmission, Disposable, EffectOutput, Fiber, FiberState, push_waker_dedup};
 use crate::lock::{lock, read, write};
 use arc_swap::ArcSwap;
-use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::ops::Deref;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 use std::task::{Poll, Waker};
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
-type LazyFactoryFn = Box<dyn FnOnce(&Context) -> AnyArc + Send>;
-type TransientFactoryFn = Arc<dyn Fn(&Context) -> AnyArc + Send + Sync>;
 pub type CheckFn = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
 
 static NEXT_IMPL_ID: AtomicU64 = AtomicU64::new(1);
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ServiceScope {
-  Singleton,
-  Factory,
-  Transient,
-}
-
-enum ServiceStorage {
-  Singleton(RwLock<AnyArc>),
-  Factory { init: OnceLock<AnyArc>, factory: Mutex<Option<LazyFactoryFn>>, override_val: RwLock<Option<AnyArc>> },
-  Transient(TransientFactoryFn),
-}
 
 pub trait Service: Any + Send + Sync + 'static {
   const NAME: &'static str;
@@ -178,50 +162,32 @@ pub struct ServiceImpl {
   pub(crate) ctx: Context,
   pub(crate) isolate: RealmId,
   pub(crate) check: Option<CheckFn>,
-  storage: ServiceStorage,
+  value: RwLock<AnyArc>,
   dependents: Mutex<HashMap<u64, Fiber>>,
   release_waiters: Mutex<Vec<Waker>>,
 }
 
 impl ServiceImpl {
-  fn new(name: String, typed_key: Option<TypeId>, storage: ServiceStorage, ctx: Context, isolate: RealmId, check: Option<CheckFn>) -> Arc<Self> {
-    Arc::new(Self { id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed), name, typed_key, ctx, isolate, check, storage, dependents: Mutex::new(HashMap::new()), release_waiters: Mutex::new(Vec::new()) })
+  fn new(name: String, typed_key: Option<TypeId>, value: AnyArc, ctx: Context, isolate: RealmId, check: Option<CheckFn>) -> Arc<Self> {
+    Arc::new(Self {
+      id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
+      name,
+      typed_key,
+      ctx,
+      isolate,
+      check,
+      value: RwLock::new(value),
+      dependents: Mutex::new(HashMap::new()),
+      release_waiters: Mutex::new(Vec::new()),
+    })
   }
 
-  pub fn scope(&self) -> ServiceScope {
-    match &self.storage {
-      ServiceStorage::Singleton(_) => ServiceScope::Singleton,
-      ServiceStorage::Factory { .. } => ServiceScope::Factory,
-      ServiceStorage::Transient(_) => ServiceScope::Transient,
-    }
+  pub(crate) fn resolve_value(&self) -> AnyArc {
+    Arc::clone(&read(&self.value))
   }
 
-  pub(crate) fn is_transient(&self) -> bool {
-    matches!(self.storage, ServiceStorage::Transient(_))
-  }
-
-  pub(crate) fn resolve_value(&self, consumer: &Context) -> AnyArc {
-    match &self.storage {
-      ServiceStorage::Singleton(v) => Arc::clone(&read(v)),
-      ServiceStorage::Factory { init, factory, override_val } => {
-        read(override_val).as_ref().map(Arc::clone).unwrap_or_else(|| Arc::clone(init.get_or_init(|| lock(factory).take().expect("lazy service factory already consumed")(&self.ctx))))
-      }
-      ServiceStorage::Transient(f) => f(consumer),
-    }
-  }
-
-  pub(crate) fn set_value(&self, val: AnyArc) -> bool {
-    match &self.storage {
-      ServiceStorage::Singleton(v) => {
-        *write(v) = val;
-        true
-      }
-      ServiceStorage::Factory { override_val, .. } => {
-        *write(override_val) = Some(val);
-        true
-      }
-      ServiceStorage::Transient(_) => false,
-    }
+  pub(crate) fn set_value(&self, val: AnyArc) {
+    *write(&self.value) = val;
   }
 
   pub(crate) fn owner_fiber_id(&self) -> u64 {
@@ -322,16 +288,9 @@ pub fn locate(ctx: &Context, name: &str) -> Option<Located> {
 }
 
 #[derive(Clone)]
-enum ServiceEntryKind {
-  Eager(AnyArc),
-  Lazy,
-  Transient,
-}
-
-#[derive(Clone)]
 struct ServiceEntry {
   imp: Arc<ServiceImpl>,
-  kind: ServiceEntryKind,
+  value: AnyArc,
 }
 
 #[derive(Clone, Default)]
@@ -384,11 +343,7 @@ impl ServiceSnapshot {
 
 #[inline]
 fn wrap_entry<T: Any + Send + Sync + 'static>(name: &str, entry: &ServiceEntry, use_site: Context, caller: Option<Context>) -> Result<Scoped<T>, AccessError> {
-  let raw = match &entry.kind {
-    ServiceEntryKind::Eager(v) => Arc::clone(v),
-    ServiceEntryKind::Lazy | ServiceEntryKind::Transient => entry.imp.resolve_value(&use_site),
-  };
-  let service = raw.downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+  let service = Arc::clone(&entry.value).downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
   let def_site = (!entry.imp.ctx.ptr_eq(&use_site)).then(|| entry.imp.ctx.clone());
   let caller = caller.filter(|c| !c.ptr_eq(&use_site));
   Ok(Scoped::from_parts(service, def_site, use_site, caller))
@@ -515,25 +470,6 @@ impl ServiceRegistryInner {
   }
 
   #[inline]
-  pub(crate) fn optional_service_for<S: Service>(&self, ctx: &Context) -> Result<Option<Scoped<S>>, AccessError> {
-    if !ctx.has_shadow() && ctx.fiber().is_root() {
-      let snap = self.snapshot.load();
-      let entry = match ctx.isolated_realm(S::NAME) {
-        None => snap.get_typed_root::<S>(ctx),
-        Some(realm) => snap.get_typed::<S>(realm, ctx),
-      };
-      if let Some(entry) = entry {
-        return wrap_entry::<S>(S::NAME, entry, ctx.clone(), None).map(Some);
-      }
-    }
-    let l = locate(ctx, S::NAME).ok_or_else(|| AccessError::not_injected(S::NAME))?;
-    let Some(realm) = l.def_site.realm_of_typed::<S>() else {
-      return Ok(None);
-    };
-    self.snapshot.load().get_typed::<S>(realm, &l.def_site).map(|e| wrap_entry::<S>(S::NAME, e, l.use_site, Some(l.caller))).transpose()
-  }
-
-  #[inline]
   pub(crate) fn get_for<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
     if !ctx.has_shadow() {
       let snap = self.snapshot.load();
@@ -582,10 +518,6 @@ impl ServiceRegistry {
     self.finish_service::<T>(name, self.inner.resolve_impl(&l.def_site, name), l)
   }
 
-  pub fn optional_service<S: Service>(&self) -> Result<Option<Scoped<S>>, AccessError> {
-    self.inner.optional_service_for::<S>(&self.ctx)
-  }
-
   #[inline]
   pub fn get<S: Service>(&self) -> Option<Scoped<S>> {
     self.inner.get_for::<S>(&self.ctx)
@@ -596,14 +528,8 @@ impl ServiceRegistry {
   }
 
   pub fn set<S: Service>(&self, value: Arc<S>) -> Result<(), AccessError> {
-    self.set_inner(S::NAME, Some(TypeId::of::<S>()), value)
-  }
-
-  pub fn set_named<T: Any + Send + Sync + 'static>(&self, name: &str, value: Arc<T>) -> Result<(), AccessError> {
-    self.set_inner(name, None, value)
-  }
-
-  fn set_inner<T: Any + Send + Sync + 'static>(&self, name: &str, typed_key: Option<TypeId>, value: Arc<T>) -> Result<(), AccessError> {
+    let name = S::NAME;
+    let tid = TypeId::of::<S>();
     let owner = self.ctx.use_site();
     let realm = owner.realm_of(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
     let val: AnyArc = value;
@@ -615,20 +541,16 @@ impl ServiceRegistry {
       if ex.imp.owner_fiber_id() != owner.fiber().id() {
         return Err(AccessError::cannot_set_in_multiple_fibers(name));
       }
-      if ex.imp.is_transient() || !ex.imp.set_value(Arc::clone(&val)) {
-        return Err(AccessError::cannot_set_transient(name));
-      }
-      let updated = ServiceEntry { imp: Arc::clone(&ex.imp), kind: ServiceEntryKind::Eager(val) };
+      ex.imp.set_value(Arc::clone(&val));
+      let updated = ServiceEntry { imp: Arc::clone(&ex.imp), value: val };
       let mut next = (**cur).clone();
       next.by_realm.insert(key, updated.clone());
       if let Some(old_tid) = ex.imp.typed_key
-        && typed_key != Some(old_tid)
+        && tid != old_tid
       {
         next.remove_typed(old_tid, realm, ex.imp.id);
       }
-      if let Some(tid) = typed_key
-        && ex.imp.typed_key == Some(tid)
-      {
+      if ex.imp.typed_key == Some(tid) {
         next.insert_typed(tid, realm, owner.is_root_realm(name, realm), updated);
       }
       self.inner.snapshot.store(Arc::new(next));
@@ -639,41 +561,11 @@ impl ServiceRegistry {
 
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
     let s = Arc::clone(&service);
-    let val: AnyArc = service;
-    self.provide_inner(S::NAME.to_owned(), Some(TypeId::of::<S>()), ServiceStorage::Singleton(RwLock::new(Arc::clone(&val))), ServiceEntryKind::Eager(val), Some(Arc::new(move |c| s.check(c))))
+    self.provide_inner(S::NAME.to_owned(), Some(TypeId::of::<S>()), service, Some(Arc::new(move |c| s.check(c))))
   }
 
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
-    let val: AnyArc = value;
-    self.provide_inner(name.into(), None, ServiceStorage::Singleton(RwLock::new(Arc::clone(&val))), ServiceEntryKind::Eager(val), None)
-  }
-
-  pub fn provide_factory<S: Service, F: FnOnce(&Context) -> Arc<S> + Send + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_inner(
-      S::NAME.to_owned(),
-      Some(TypeId::of::<S>()),
-      ServiceStorage::Factory { init: OnceLock::new(), factory: Mutex::new(Some(Box::new(move |c| factory(c) as AnyArc))), override_val: RwLock::new(None) },
-      ServiceEntryKind::Lazy,
-      None,
-    )
-  }
-
-  pub fn provide_factory_named<T: Any + Send + Sync + 'static, F: FnOnce(&Context) -> Arc<T> + Send + 'static>(&self, name: impl Into<String>, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_inner(
-      name.into(),
-      None,
-      ServiceStorage::Factory { init: OnceLock::new(), factory: Mutex::new(Some(Box::new(move |c| factory(c) as AnyArc))), override_val: RwLock::new(None) },
-      ServiceEntryKind::Lazy,
-      None,
-    )
-  }
-
-  pub fn provide_transient<S: Service, F: Fn(&Context) -> Arc<S> + Send + Sync + 'static>(&self, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_inner(S::NAME.to_owned(), Some(TypeId::of::<S>()), ServiceStorage::Transient(Arc::new(move |c| factory(c) as AnyArc)), ServiceEntryKind::Transient, None)
-  }
-
-  pub fn provide_transient_named<T: Any + Send + Sync + 'static, F: Fn(&Context) -> Arc<T> + Send + Sync + 'static>(&self, name: impl Into<String>, factory: F) -> Result<Disposable, CoreError> {
-    self.provide_inner(name.into(), None, ServiceStorage::Transient(Arc::new(move |c| factory(c) as AnyArc)), ServiceEntryKind::Transient, None)
+    self.provide_inner(name.into(), None, value, None)
   }
 
   pub fn notify(&self, names: &[&str]) {
@@ -685,7 +577,7 @@ impl ServiceRegistry {
   }
 
   fn wrap_scoped<T: Any + Send + Sync + 'static>(name: &str, imp: Arc<ServiceImpl>, use_site: Context, caller: Context) -> Result<Scoped<T>, AccessError> {
-    let typed = imp.resolve_value(&use_site).downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
+    let typed = imp.resolve_value().downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?;
     Ok(Scoped::new(typed, imp.ctx.clone(), use_site, caller))
   }
 
@@ -700,7 +592,7 @@ impl ServiceRegistry {
     Self::wrap_scoped(name, resolved.ok_or_else(|| AccessError::not_provided(name))?, l.use_site, l.caller)
   }
 
-  fn provide_inner(&self, name: String, typed_key: Option<TypeId>, storage: ServiceStorage, kind: ServiceEntryKind, check: Option<CheckFn>) -> Result<Disposable, CoreError> {
+  fn provide_inner(&self, name: String, typed_key: Option<TypeId>, value: AnyArc, check: Option<CheckFn>) -> Result<Disposable, CoreError> {
     let owner = self.ctx.use_site();
     let realm = match typed_key {
       Some(tid) => owner.realm_of_or_init_typed(&name, tid),
@@ -710,8 +602,8 @@ impl ServiceRegistry {
     if !owner.fiber().is_root() {
       owner.root().components().validate_provide(&owner, &name)?;
     }
-    let imp = ServiceImpl::new(name.clone(), typed_key, storage, owner.clone(), realm, check);
-    let entry = ServiceEntry { imp: Arc::clone(&imp), kind };
+    let imp = ServiceImpl::new(name.clone(), typed_key, Arc::clone(&value), owner.clone(), realm, check);
+    let entry = ServiceEntry { imp: Arc::clone(&imp), value };
     let inner = Arc::clone(&self.inner);
     let owner_e = owner.clone();
     let label = format!("provide({name})");

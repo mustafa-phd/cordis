@@ -44,16 +44,11 @@ pub trait EventKey: 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventOptions {
   pub prepend: bool,
-  pub global: bool,
 }
 
 impl EventOptions {
   pub fn prepend() -> Self {
-    Self { prepend: true, global: false }
-  }
-
-  pub fn global() -> Self {
-    Self { prepend: false, global: true }
+    Self { prepend: true }
   }
 }
 
@@ -316,11 +311,6 @@ impl EventEmitter {
 
   #[inline]
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
-    self.bus.emit_sync::<E>(payload)
-  }
-
-  #[inline]
-  pub fn emit_with<E: EventKey<Mode = SyncMode>>(&self, _source: &Context, payload: &E::Payload) -> Result<(), AggregateError> {
     self.bus.emit_sync::<E>(payload)
   }
 

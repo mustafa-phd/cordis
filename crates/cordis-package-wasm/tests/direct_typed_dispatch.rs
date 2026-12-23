@@ -309,12 +309,32 @@ async fn v0_2_0_custom_rpc_service_fallback_and_epoch_cache_invalidation() {
 #[cfg(feature = "ntex")]
 #[tokio::test]
 async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
-  use cordis_server::{InjectRequest, RouteOptions, Server, ServerConfig};
+  use cordis_server::{RouteOptions, Server, ServerConfig};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpStream;
+
+  async fn send_http(port: u16, method: &str, target: &str, body: &[u8]) -> (u16, Vec<(String, String)>, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect");
+    let req = format!("{method} {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n\r\n", body.len());
+    stream.write_all(req.as_bytes()).await.unwrap();
+    if !body.is_empty() {
+      stream.write_all(body).await.unwrap();
+    }
+    stream.flush().await.unwrap();
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.unwrap();
+    let split = buf.windows(4).position(|w| w == b"\r\n\r\n").expect("HTTP headers");
+    let head = std::str::from_utf8(&buf[..split]).expect("UTF-8 headers");
+    let mut lines = head.split("\r\n");
+    let status: u16 = lines.next().expect("status line").split_whitespace().nth(1).expect("status").parse().expect("u16");
+    let headers: Vec<_> = lines.filter_map(|l| l.split_once(':').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_owned()))).collect();
+    (status, headers, buf[split + 4..].to_vec())
+  }
 
   let (v2_path, v1_path) = (compiled_guest_wasm(true), compiled_guest_wasm(false));
 
   let ctx = Context::new();
-  let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+  let server = Server::start(&ctx, ServerConfig::new(0)).await.expect("loopback server");
   let bridge = WasmHttpBridge::new(server.clone());
 
   let loader = WasmPluginLoader::with_defaults().expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_events([
@@ -348,33 +368,34 @@ async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
   // 1. Register v0.2.0 route via `register_route_with_event` (direct typed path, zero postcard)
   let _v2_guard = bridge.register_route_with_event(&ctx, "POST", "/v2/items/:id", "http:v2_item", v2_handle.clone(), RouteOptions::new()).expect("register v2 route");
 
-  let v2_resp = server.inject(InjectRequest::post("/v2/items/42").body(b"hello-v2".to_vec())).await;
-  assert_eq!(v2_resp.status(), 200);
-  assert_eq!(v2_resp.headers().get("x-cordis-abi").as_deref(), Some("0.2.0"));
-  assert_eq!(std::str::from_utf8(v2_resp.body()).unwrap(), "v2:http:v2_item:POST /v2/items/42 id=42 body=hello-v2");
+  let (status, headers, body) = send_http(server.port(), "POST", "/v2/items/42", b"hello-v2").await;
+  assert_eq!(status, 200);
+  assert!(headers.iter().any(|(k, v)| k == "x-cordis-abi" && v == "0.2.0"));
+  assert_eq!(std::str::from_utf8(&body).unwrap(), "v2:http:v2_item:POST /v2/items/42 id=42 body=hello-v2");
 
   // 2. Register hot-swappable slot route via `register_route_from_slot`
   let slot = WasmPluginHandleSlot::new();
   let _slot_guard = bridge.register_route_from_slot(&ctx, "GET", "/slot/items/:id", "http:v2_item", slot.clone(), RouteOptions::new()).expect("register slot route");
 
-  let unloaded_resp = server.inject(InjectRequest::get("/slot/items/9")).await;
-  assert_eq!(unloaded_resp.status(), 503);
+  let (unloaded_status, _, _) = send_http(server.port(), "GET", "/slot/items/9", &[]).await;
+  assert_eq!(unloaded_status, 503);
 
   slot.set(v2_handle.clone());
-  let loaded_resp = server.inject(InjectRequest::get("/slot/items/9")).await;
-  assert_eq!(loaded_resp.status(), 200);
-  assert_eq!(loaded_resp.headers().get("x-cordis-abi").as_deref(), Some("0.2.0"));
-  assert_eq!(std::str::from_utf8(loaded_resp.body()).unwrap(), "v2:http:v2_item:GET /slot/items/9 id=9 body=");
+  let (loaded_status, loaded_headers, loaded_body) = send_http(server.port(), "GET", "/slot/items/9", &[]).await;
+  assert_eq!(loaded_status, 200);
+  assert!(loaded_headers.iter().any(|(k, v)| k == "x-cordis-abi" && v == "0.2.0"));
+  assert_eq!(std::str::from_utf8(&loaded_body).unwrap(), "v2:http:v2_item:GET /slot/items/9 id=9 body=");
 
   // 4. Legacy `WasmHttpBridge::handler` + `server.register_wasm_route` remains functional
   let legacy_handler = bridge.handler("http:v2_item", v2_handle);
   let _legacy_guard = server.register_wasm_route(&ctx, "GET", "/legacy/v2/:id", legacy_handler, RouteOptions::new()).expect("register legacy handler");
 
-  let legacy_resp = server.inject(InjectRequest::get("/legacy/v2/11")).await;
-  assert_eq!(legacy_resp.status(), 200);
-  assert_eq!(legacy_resp.headers().get("x-cordis-abi").as_deref(), Some("0.2.0"));
-  assert_eq!(std::str::from_utf8(legacy_resp.body()).unwrap(), "v2:http:v2_item:GET /legacy/v2/11 id=11 body=");
+  let (legacy_status, legacy_headers, legacy_body) = send_http(server.port(), "GET", "/legacy/v2/11", &[]).await;
+  assert_eq!(legacy_status, 200);
+  assert!(legacy_headers.iter().any(|(k, v)| k == "x-cordis-abi" && v == "0.2.0"));
+  assert_eq!(std::str::from_utf8(&legacy_body).unwrap(), "v2:http:v2_item:GET /legacy/v2/11 id=11 body=");
 
   v1_fiber.dispose().await.unwrap();
   v2_fiber.dispose().await.unwrap();
+  ctx.fiber().dispose().await.unwrap();
 }

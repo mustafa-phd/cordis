@@ -350,10 +350,9 @@ pub mod codec {
 }
 
 pub mod diagnostics {
-  //! Dependency graph snapshots and closest-service name suggestions.
+  //! Dependency graph snapshots.
   use crate::{context::RealmId, fiber::FiberState};
   use serde::{Deserialize, Serialize};
-  use std::collections::HashSet;
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct DependencyGraphNode {
@@ -380,43 +379,6 @@ pub mod diagnostics {
   pub struct DependencyGraphSnapshot {
     pub nodes: Vec<DependencyGraphNode>,
     pub edges: Vec<DependencyGraphEdge>,
-  }
-
-  pub fn find_closest_services<I: IntoIterator<Item = S>, S: AsRef<str>>(missing: &str, candidates: I, max_distance: usize) -> Vec<String> {
-    let target: Vec<char> = missing.chars().collect();
-    let mut seen = HashSet::new();
-    let mut matches = Vec::new();
-    for item in candidates {
-      let c = item.as_ref();
-      if c == missing || max_distance == 0 || !seen.insert(c.to_owned()) {
-        continue;
-      }
-      let b: Vec<char> = c.chars().collect();
-      if target.len().abs_diff(b.len()) > max_distance {
-        continue;
-      }
-      let mut prev: Vec<usize> = (0..=b.len()).collect();
-      let mut curr = vec![0; b.len() + 1];
-      let mut exceeded = false;
-      for (i, ca) in target.iter().enumerate() {
-        curr[0] = i + 1;
-        let mut row_min = curr[0];
-        for (j, cb) in b.iter().enumerate() {
-          curr[j + 1] = (prev[j + 1] + 1).min(curr[j] + 1).min(prev[j] + usize::from(ca != cb));
-          row_min = row_min.min(curr[j + 1]);
-        }
-        if row_min > max_distance {
-          exceeded = true;
-          break;
-        }
-        std::mem::swap(&mut prev, &mut curr);
-      }
-      if !exceeded && prev[b.len()] <= max_distance {
-        matches.push((c.to_owned(), prev[b.len()]));
-      }
-    }
-    matches.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
-    matches.into_iter().map(|(n, _)| n).collect()
   }
 }
 
@@ -568,39 +530,6 @@ pub mod error {
     }
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ValidationIssue {
-    pub message: String,
-    pub path: Vec<String>,
-  }
-
-  impl ValidationIssue {
-    pub fn new(message: impl Into<String>) -> Self {
-      Self { message: message.into(), path: Vec::new() }
-    }
-
-    pub fn with_path(message: impl Into<String>, path: Vec<String>) -> Self {
-      Self { message: message.into(), path }
-    }
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ValidationError {
-    pub issues: Vec<ValidationIssue>,
-    pub message: String,
-  }
-
-  impl ValidationError {
-    pub fn new(issues: Vec<ValidationIssue>) -> Self {
-      Self::with_prefix(issues, "invalid config")
-    }
-
-    pub fn with_prefix(issues: Vec<ValidationIssue>, prefix: &str) -> Self {
-      let lines: Vec<String> = issues.iter().map(|i| if i.path.is_empty() { format!("  - {}", i.message) } else { format!("  - {} (at {})", i.message, i.path.join(".")) }).collect();
-      Self { message: format!("{prefix}:\n{}", lines.join("\n")), issues }
-    }
-  }
-
   #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub enum AccessErrorKind {
     NotInjected,
@@ -608,7 +537,6 @@ pub mod error {
     NotProvided,
     CannotSetWithoutProvide,
     CannotSetInMultipleFibers,
-    CannotSetTransient,
     AlreadyRegistered,
     TypeMismatch,
   }
@@ -636,13 +564,12 @@ pub mod error {
         not_provided => NotProvided, "service \"{}\" is not provided";
         cannot_set_without_provide => CannotSetWithoutProvide, "cannot set property \"{}\" without provide";
         cannot_set_in_multiple_fibers => CannotSetInMultipleFibers, "cannot set property \"{}\" in multiple fibers";
-        cannot_set_transient => CannotSetTransient, "cannot set transient service \"{}\"";
         already_registered(owner: &str) => AlreadyRegistered, "service \"{}\" has been registered at <{}>";
         type_mismatch(expected: &'static str) => TypeMismatch, "service \"{}\" does not match expected type `{}`";
     }
   }
 
-  impl_msg_error!(FiberError, ValidationError, AccessError);
+  impl_msg_error!(FiberError, AccessError);
   impl_box_deref!(AccessError => AccessErrorInner, CoreError => CoreErrorKind);
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -677,7 +604,6 @@ pub mod error {
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub enum CoreErrorKind {
     Fiber(FiberError),
-    Validation(ValidationError),
     Access(AccessError),
     Aggregate(AggregateError),
     Aborted,
@@ -689,7 +615,6 @@ pub mod error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       match self {
         Self::Fiber(e) => e.fmt(f),
-        Self::Validation(e) => e.fmt(f),
         Self::Access(e) => e.fmt(f),
         Self::Aggregate(e) => e.fmt(f),
         Self::Aborted => f.write_str("operation aborted"),
@@ -746,7 +671,6 @@ pub mod error {
 
   impl_core_from!(
       FiberError => Fiber,
-      ValidationError => Validation,
       AccessError => Access,
       AggregateError => Aggregate,
       String => Custom
@@ -767,10 +691,9 @@ pub use codec::{
 pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
-pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode, ValidationError, ValidationIssue};
+pub use error::{AccessError, AccessErrorInner, AccessErrorKind, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 pub use events::{AsyncCascadeMode, CascadeMode, EventEmitter, EventKey, EventMode, EventOptions, SyncMode};
 pub use fiber::{
   AbortController, AbortSignal, AbortSubscription, AbortedFuture, AbortedReasonFuture, Disposable, DisposerFn, EffectOutput, Fiber, FiberOptions, FiberSnapshot, FiberState, FiberUpdateEvent,
-  ScheduledFuture,
 };
-pub use service::{CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, ServiceScope, locate};
+pub use service::{CallableService, CheckFn, Located, Scoped, Service, ServiceChangePayload, ServiceEvent, ServiceImpl, ServiceRegistry, locate};

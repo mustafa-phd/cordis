@@ -1,6 +1,6 @@
 //! Portable `wasm32`-compatible protocol, configuration, error, and route descriptor types.
 
-use cordis_core::{CoreError, ValidationError};
+use cordis_core::CoreError;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fmt};
 
@@ -275,6 +275,47 @@ impl fmt::Display for HttpError {
 }
 impl std::error::Error for HttpError {}
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationIssue {
+  pub message: String,
+  pub path: Vec<String>,
+}
+
+impl ValidationIssue {
+  pub fn new(message: impl Into<String>) -> Self {
+    Self { message: message.into(), path: Vec::new() }
+  }
+
+  pub fn with_path(message: impl Into<String>, path: Vec<String>) -> Self {
+    Self { message: message.into(), path }
+  }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ValidationError {
+  pub issues: Vec<ValidationIssue>,
+  pub message: String,
+}
+
+impl ValidationError {
+  pub fn new(issues: Vec<ValidationIssue>) -> Self {
+    Self::with_prefix(issues, "invalid config")
+  }
+
+  pub fn with_prefix(issues: Vec<ValidationIssue>, prefix: &str) -> Self {
+    let lines: Vec<String> = issues.iter().map(|i| if i.path.is_empty() { format!("  - {}", i.message) } else { format!("  - {} (at {})", i.message, i.path.join(".")) }).collect();
+    Self { message: format!("{prefix}:\n{}", lines.join("\n")), issues }
+  }
+}
+
+impl fmt::Display for ValidationError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.message)
+  }
+}
+
+impl std::error::Error for ValidationError {}
+
 #[derive(Debug, Clone)]
 pub enum ServerError {
   Http(HttpError),
@@ -299,7 +340,6 @@ impl From<postcard::Error> for ServerError {
 impl From<CoreError> for ServerError {
   fn from(v: CoreError) -> Self {
     match v.into_kind() {
-      cordis_core::CoreErrorKind::Validation(e) => Self::Validation(e),
       cordis_core::CoreErrorKind::Panic(m) => Self::Internal(m),
       o => Self::Core(o.into()),
     }
