@@ -1087,3 +1087,71 @@ async fn template_watcher_canonicalizes_symlink_root_and_scopes_overflow_evictio
   }
   overflow_watcher.dispose();
 }
+
+#[test]
+fn eviction_epoch_preserves_hot_transitive_deps_across_sweeps_and_keeps_hits_o1() {
+  use std::fmt::Write as _;
+  use std::sync::Arc;
+  use std::time::Instant;
+
+  // 1. Hot root + multi-hop transitive deps survive repeated second-chance eviction sweeps via epoch-gated touch_resolved.
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { max_artifacts: 4, ..TemplateConfig::default() }));
+  svc.register_template("c/Leaf.cordis", "<i>ok</i>").unwrap();
+  svc.register_template("c/Mid.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<span><Leaf /></span>").unwrap();
+  svc.register_template("p/Cold0.cordis", "<p>cold0</p>").unwrap();
+  svc.register_template("p/Root.cordis", "---\nimport Mid from \"../c/Mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+
+  // Populate ResolvedCache and hit it in steady state.
+  for _ in 0..3 {
+    assert_eq!(svc.render("p/Root.cordis", &HashMap::new()).unwrap().html, "<main><span><i>ok</i></span></main>");
+  }
+
+  // Wave 1: inserting Cold1 clears referenced flags on Leaf/Mid (advancing eviction_epoch) and evicts Cold0.
+  // Do NOT call get_by_path on Leaf/Mid here so only epoch-gated touch_resolved can refresh their referenced flags.
+  svc.register_template("p/Cold1.cordis", "<p>cold1</p>").unwrap();
+  assert!(svc.get_by_path("p/Cold0.cordis").is_none());
+
+  // Concurrent renders on ResolvedCache hit detect epoch mismatch and refresh Root + transitive deps once.
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let svc_c = Arc::clone(&svc);
+    handles.push(std::thread::spawn(move || {
+      for _ in 0..16 {
+        assert_eq!(svc_c.render("p/Root.cordis", &HashMap::new()).unwrap().html, "<main><span><i>ok</i></span></main>");
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // Wave 2: inserting Cold2 must evict Cold1 while keeping Root, Mid, and Leaf alive.
+  svc.register_template("p/Cold2.cordis", "<p>cold2</p>").unwrap();
+  assert!(svc.get_by_path("p/Cold1.cordis").is_none());
+  assert!(svc.get_by_path("c/Leaf.cordis").is_some());
+  assert!(svc.get_by_path("c/Mid.cordis").is_some());
+  assert_eq!(svc.render("p/Root.cordis", &HashMap::new()).unwrap().html, "<main><span><i>ok</i></span></main>");
+
+  // 2. Steady-state ResolvedCache hits stay O(1) even with a wide transitive dependency graph.
+  const DEPS: usize = 128;
+  let wide = TemplateService::new();
+  let mut root_fm = String::from("---\n");
+  for i in 0..DEPS {
+    wide.register_template(format!("w/D{i}.cordis"), &format!("<span>{i}</span>")).unwrap();
+    let _ = writeln!(root_fm, "import D{i} from \"./D{i}.cordis\";");
+  }
+  root_fm.push_str("---\n<div><D0 /><D127 /></div>");
+  wide.register_template("w/Root.cordis", &root_fm).unwrap();
+
+  // Warm the resolved graph and verify steady-state Arc reuse.
+  let rc1 = wide.render_context_for("w/Root.cordis");
+  let rc2 = wide.render_context_for("w/Root.cordis");
+  assert!(Arc::ptr_eq(&rc1.components, &rc2.components));
+
+  let start = Instant::now();
+  for _ in 0..2_000 {
+    assert_eq!(wide.render("w/Root.cordis", &HashMap::new()).unwrap().html, "<div><span>0</span><span>127</span></div>");
+  }
+  let elapsed = start.elapsed();
+  assert!(elapsed.as_secs() < 5, "steady-state cached renders took too long ({elapsed:?}), expected O(1) touch");
+}

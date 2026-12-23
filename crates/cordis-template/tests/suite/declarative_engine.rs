@@ -1577,3 +1577,73 @@ fn scans_repeated_unclosed_close_tags_in_linear_time() {
     assert!(elapsed.as_secs() < 2, "case `{label}` took too long ({elapsed:?}), expected O(N)");
   }
 }
+
+#[test]
+fn reports_exact_deferred_error_spans_for_multiline_expressions_and_compiles_large_expr_linearly() {
+  use std::fmt::Write as _;
+  use std::time::Instant;
+
+  use cordis_template::compile_expression;
+
+  let limits = VmLimits::default();
+  let base = SourceSpan::new(10, 5, 100);
+
+  // 1. Overflowing integer literal reports token start span, not end of scanned digits.
+  let int_src = "[\n  \"café\",\n  999999999999999999999999999999\n]";
+  let int_off = int_src.find("999999").unwrap();
+  let err = compile_expression(int_src, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("invalid int", SourceSpan::new(12, 3, 100 + int_off)));
+
+  // 2. Unexpected token on first line (uses base.column) and subsequent line (resets column).
+  let tok_first = "a + @";
+  let err = compile_expression(tok_first, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("unexpected token at `@`", SourceSpan::new(10, 9, 104)));
+
+  let tok_multi = "a +\n  \"héllo\" +\n    $";
+  let tok_off = tok_multi.find('$').unwrap();
+  let err = compile_expression(tok_multi, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("unexpected token at `$`", SourceSpan::new(12, 5, 100 + tok_off)));
+
+  // 3. Unexpected end of expression reports position after trailing whitespace.
+  let eof_src = "a +\n  ";
+  let err = compile_expression(eof_src, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("unexpected end of expression", SourceSpan::new(11, 3, 100 + eof_src.len())));
+
+  // 4. Unterminated string literal and unterminated escape report opening quote span even with multi-byte UTF-8 and embedded newlines.
+  let unterm_str = "[\n  'café',\n  \"unterminated\n  🚀 text";
+  let str_off = unterm_str.find("\"unterminated").unwrap();
+  let err = compile_expression(unterm_str, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("unterminated string literal", SourceSpan::new(12, 3, 100 + str_off)));
+
+  let unterm_esc = "a +\n  \"café \\";
+  let esc_off = unterm_esc.find("\"café").unwrap();
+  let err = compile_expression(unterm_esc, base, &limits).unwrap_err();
+  assert_eq!(err, TemplateError::parse("unterminated escape", SourceSpan::new(11, 3, 100 + esc_off)));
+
+  // 5. Large expression with 2,000 primary tokens compiles in linear time and preserves exact AST.
+  const ITEMS: usize = 2_000;
+  let mut big = String::from("[\n");
+  for i in 0..ITEMS {
+    if i > 0 {
+      big.push_str(",\n");
+    }
+    if i % 2 == 0 {
+      let _ = write!(big, "  \"item-{i}-café\"");
+    } else {
+      let _ = write!(big, "  {i}");
+    }
+  }
+  big.push_str("\n]");
+
+  let start = Instant::now();
+  let expr = compile_expression(&big, SourceSpan::new(1, 1, 0), &limits).unwrap();
+  let elapsed = start.elapsed();
+  assert!(elapsed.as_secs() < 2, "large expression compilation took too long ({elapsed:?}), expected O(N)");
+  let Expr::List(items) = expr else {
+    panic!("expected Expr::List");
+  };
+  assert_eq!(items.len(), ITEMS);
+  assert_eq!(items[0], Expr::Literal(TemplateValue::from("item-0-café")));
+  assert_eq!(items[1], Expr::Literal(TemplateValue::Int(1)));
+  assert_eq!(items[ITEMS - 1], Expr::Literal(TemplateValue::Int((ITEMS - 1) as i64)));
+}
