@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, SupportedOps};
+use cordis_fs::{BoxFuture as FsBoxFuture, Capabilities, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, SupportedOps};
 use futures_util::stream;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -63,7 +63,7 @@ impl FsProvider for GatedReadFs {
     SupportedOps { read: true, ..SupportedOps::default() }
   }
 
-  fn read(&self, _url: url::Url, _options: ReadOptions) -> FsBoxFuture<'_, FsResult<ReadResult>> {
+  fn read(&self, _url: url::Url, _options: ReadOptions, _ctx: &OpContext) -> FsBoxFuture<'_, FsResult<ReadResult>> {
     let first = self.first.clone();
     let second = self.second.clone();
     let gate = Arc::clone(&self.release_second);

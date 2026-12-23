@@ -75,32 +75,37 @@ async fn memory_root_directory_operations_and_if_match() {
   mem.populate("memory:", &tree).unwrap();
 
   let root_url = Url::parse("memory:///").unwrap();
-  let stats = mem.stat(root_url.clone(), false).await.unwrap();
+  let stats = mem.stat(root_url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(stats.entry_type, EntryType::Directory);
   assert_eq!(stats.size, 0);
   assert_eq!(stats.version, None);
 
-  let entries: Vec<_> = mem.readdir(root_url.clone()).await.unwrap().try_collect().await.unwrap();
+  let entries: Vec<_> = mem.readdir(root_url.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
   let names: Vec<_> = entries.iter().map(|e| (e.name.as_str(), e.entry_type)).collect();
   assert_eq!(names, vec![("dir", EntryType::Directory), ("top.txt", EntryType::File)]);
 
-  assert_eq!(mem.remove(root_url.clone(), true).await.unwrap_err().code, FsErrorCode::PermissionDenied);
-  assert_eq!(mem.rename(root_url.clone(), Url::parse("memory:///moved").unwrap()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
-  assert_eq!(mem.rename(Url::parse("memory:///dir").unwrap(), root_url.clone()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(mem.remove(root_url.clone(), true, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(mem.rename(root_url.clone(), Url::parse("memory:///moved").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(mem.rename(Url::parse("memory:///dir").unwrap(), root_url.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::PermissionDenied);
 
   // Non-trailing-slash root URL exercises check_write_target with names.is_empty().
   let host_root = Url::parse("memory://host").unwrap();
-  let write_if_match_err = mem.write(host_root.clone(), bytes_stream(b"x".to_vec()), TransferOptions { if_match: Some("1".to_owned()), ..Default::default() }).await.unwrap_err();
+  let write_if_match_err =
+    mem.write(host_root.clone(), bytes_stream(b"x".to_vec()), TransferOptions { if_match: Some("1".to_owned()), ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(write_if_match_err.code, FsErrorCode::VersionMismatch);
 
-  let write_root_err = mem.write(host_root, bytes_stream(b"x".to_vec()), TransferOptions::default()).await.unwrap_err();
+  let write_root_err = mem.write(host_root, bytes_stream(b"x".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(write_root_err.code, FsErrorCode::IsADirectory);
 
   let dir_url = Url::parse("memory:///dir").unwrap();
-  let read_if_match_err = mem.read(dir_url.clone(), ReadOptions { if_match: Some("1".to_owned()), ..Default::default() }).await.err().expect("reading directory with if_match should fail");
+  let read_if_match_err = mem
+    .read(dir_url.clone(), ReadOptions { if_match: Some("1".to_owned()), ..Default::default() }, &cordis_fs::OpContext::unconfined())
+    .await
+    .err()
+    .expect("reading directory with if_match should fail");
   assert_eq!(read_if_match_err.code, FsErrorCode::VersionMismatch);
 
-  let read_dir_err = mem.read(dir_url, ReadOptions::default()).await.err().expect("reading directory should fail");
+  let read_dir_err = mem.read(dir_url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.err().expect("reading directory should fail");
   assert_eq!(read_dir_err.code, FsErrorCode::IsADirectory);
 }
 
@@ -169,16 +174,16 @@ async fn memory_directory_ops_on_large_subtree() {
   let tree_a = Url::parse("memory:///tree_a").unwrap();
   let tree_b = Url::parse("memory:///tree_b").unwrap();
 
-  assert_eq!(mem.stat(tree_a.clone(), false).await.unwrap().entry_type, EntryType::Directory);
+  assert_eq!(mem.stat(tree_a.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap().entry_type, EntryType::Directory);
 
-  let direct: Vec<_> = mem.readdir(tree_a.clone()).await.unwrap().try_collect().await.unwrap();
+  let direct: Vec<_> = mem.readdir(tree_a.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
   assert_eq!(direct.len(), 10);
 
-  assert_eq!(mem.remove(tree_a.clone(), false).await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+  assert_eq!(mem.remove(tree_a.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
 
-  mem.rename(tree_a.clone(), tree_b.clone()).await.unwrap();
-  assert_eq!(mem.stat(tree_a, false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(Url::parse("memory:///tree_b/sub_09/file_0199.txt").unwrap(), false).await.unwrap().size, 7);
+  mem.rename(tree_a.clone(), tree_b.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(tree_a, false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(Url::parse("memory:///tree_b/sub_09/file_0199.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 7);
 }
 
 #[tokio::test]
@@ -231,28 +236,28 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_populate() {
   let mem = MemoryFs::new().with_max_entries(4);
 
   // 1. mkdir creates 1 entry (total = 1)
-  mem.mkdir(mem_url("/d1"), false).await.unwrap();
+  mem.mkdir(mem_url("/d1"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 2. write creates 1 entry (total = 2)
-  mem.write(mem_url("/d1/a.txt"), bytes_stream(b"alpha".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(mem_url("/d1/a.txt"), bytes_stream(b"alpha".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 3. write creates 1 entry (total = 3)
-  mem.write(mem_url("/d1/b.txt"), bytes_stream(b"beta".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(mem_url("/d1/b.txt"), bytes_stream(b"beta".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 4. recursive mkdir needing 2 new entries exceeds limit of 4 -> atomic rejection.
-  let err = mem.mkdir(mem_url("/p1/p2"), true).await.unwrap_err();
+  let err = mem.mkdir(mem_url("/p1/p2"), true, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  assert_eq!(mem.stat(mem_url("/p1"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/p1"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // 5. write creating 1 final entry succeeds (total = 4).
-  mem.write(mem_url("/d1/c.txt"), bytes_stream(b"gamma".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(mem_url("/d1/c.txt"), bytes_stream(b"gamma".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 6. At full entry quota: mkdir and write (new) fail with Unknown.
-  assert_eq!(mem.mkdir(mem_url("/d2"), false).await.unwrap_err().code, FsErrorCode::Unknown);
-  assert_eq!(mem.write(mem_url("/d1/d.txt"), bytes_stream(b"delta".to_vec()), TransferOptions::default(),).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.mkdir(mem_url("/d2"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.write(mem_url("/d1/d.txt"), bytes_stream(b"delta".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // 7. Overwriting an existing file at full entry quota still succeeds.
-  mem.write(mem_url("/d1/a.txt"), bytes_stream(b"updated".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(mem_url("/d1/a.txt"), bytes_stream(b"updated".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 8. populate that would exceed max_entries is rejected atomically.
   let mut tree = BTreeMap::new();
@@ -262,7 +267,7 @@ async fn memory_quota_max_entries_enforced_across_mkdir_write_populate() {
   assert_eq!(err.code, FsErrorCode::Unknown);
 
   // 9. Removing an entry reclaims quota so a subsequent populate/write succeeds.
-  mem.remove(mem_url("/d1/c.txt"), false).await.unwrap();
+  mem.remove(mem_url("/d1/c.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   let mut single = BTreeMap::new();
   single.insert("ok.txt".to_string(), MemoryTree::bytes(b"ok".to_vec()));
@@ -294,26 +299,26 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
   mem.populate("memory://test/", &root_map).unwrap();
 
   // At exact 2,111 entry limit, writing 1 more file or creating 1 more dir must be rejected.
-  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default()).await.unwrap_err().code, FsErrorCode::Unknown);
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // Rename entire large subtree -> totals must remain exact (still at 2,111 limit).
-  mem.rename(mem_url("/tree"), mem_url("/moved")).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/tree"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/moved/b-00/s-00/f-00.bin"), false).await.unwrap().size, 128);
-  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default()).await.unwrap_err().code, FsErrorCode::Unknown);
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.rename(mem_url("/tree"), mem_url("/moved"), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/tree"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-00/s-00/f-00.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 128);
+  assert_eq!(mem.write(mem_url("/overflow.bin"), bytes_stream(b"x".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // Move one branch out to top-level -> totals still exact (2,111).
-  mem.rename(mem_url("/moved/b-00"), mem_url("/detached_b00")).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/moved/b-00"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false).await.unwrap().size, 128);
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.rename(mem_url("/moved/b-00"), mem_url("/detached_b00"), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved/b-00"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 128);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
 
   // Remove the detached branch (1 branch dir + 10 leaf dirs + 200 files = 211 entries reclaimed).
-  mem.remove(mem_url("/detached_b00"), true).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/detached_b00"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  mem.remove(mem_url("/detached_b00"), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/detached_b00"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/detached_b00/s-00/f-00.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Verify exact 211 entries reclaimed: 212 new entries fail atomically, 211 succeed to exact limit.
   let probe_tree = |count: usize| -> BTreeMap<String, MemoryTree> {
@@ -325,33 +330,33 @@ async fn memory_remove_and_rename_large_nested_subtree_o1_accounting() {
   };
   assert_eq!(mem.populate("memory://test/", &probe_tree(212)).unwrap_err().code, FsErrorCode::Unknown);
   mem.populate("memory://test/", &probe_tree(211)).unwrap();
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
-  mem.remove(mem_url("/probe"), true).await.unwrap();
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.remove(mem_url("/probe"), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // Rename a file over another existing file -> reclaims 1 additional entry (212 free total).
-  mem.rename(mem_url("/moved/b-01/s-00/f-00.bin"), mem_url("/moved/b-01/s-00/f-01.bin")).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-00.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false).await.unwrap().size, 128);
+  mem.rename(mem_url("/moved/b-01/s-00/f-00.bin"), mem_url("/moved/b-01/s-00/f-01.bin"), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-00.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 128);
   assert_eq!(mem.populate("memory://test/", &probe_tree(213)).unwrap_err().code, FsErrorCode::Unknown);
   mem.populate("memory://test/", &probe_tree(212)).unwrap();
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
-  mem.remove(mem_url("/probe"), true).await.unwrap();
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
+  mem.remove(mem_url("/probe"), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // Remove the remaining large subtree recursively -> reclaims all 2,111 entries.
-  mem.remove(mem_url("/moved"), true).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/moved"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  mem.remove(mem_url("/moved"), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/moved"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/moved/b-01/s-00/f-01.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Full 2,111-entry tree can be populated again, and 1 more entry still hits the exact limit.
   mem.populate("memory://test/", &root_map).unwrap();
-  assert_eq!(mem.mkdir(mem_url("/overflow"), false).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(mem.mkdir(mem_url("/overflow"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::Unknown);
 }
 
 #[tokio::test]
 async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
   let mem = MemoryFs::new();
 
-  mem.write(mem_url("/existing_file"), bytes_stream(b"original".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(mem_url("/existing_file"), bytes_stream(b"original".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // File descendant under an existing file ancestor, preceded by a valid sibling key.
   let mut file_conflict_tree = BTreeMap::new();
@@ -359,7 +364,7 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
   file_conflict_tree.insert("existing_file/child.txt".to_string(), MemoryTree::bytes(b"conflict".to_vec()));
   let err = mem.populate("memory://test/", &file_conflict_tree).unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
-  assert_eq!(mem.stat(mem_url("/00_sibling.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/00_sibling.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Directory entry colliding with an existing file, preceded by a valid sibling key.
   let mut dir_conflict_tree = BTreeMap::new();
@@ -367,7 +372,7 @@ async fn memory_populate_rejects_existing_file_ancestor_conflicts_atomically() {
   dir_conflict_tree.insert("existing_file".to_string(), MemoryTree::Dir(BTreeMap::new()));
   let err = mem.populate("memory://test/", &dir_conflict_tree).unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
-  assert_eq!(mem.stat(mem_url("/00_sibling.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/00_sibling.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 }
 
 #[tokio::test]
@@ -381,7 +386,7 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
   file_then_child.insert("node/child.txt".to_string(), MemoryTree::bytes(b"child".to_vec()));
   let err = mem.populate("memory://test/", &file_then_child).unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
-  assert_eq!(mem.stat(mem_url("/00_before.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/00_before.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Case 2: File followed by a directory at the same path -> NotADirectory.
   let mut file_then_dir = BTreeMap::new();
@@ -400,8 +405,8 @@ async fn memory_populate_rejects_same_tree_file_and_dir_conflicts_atomically() {
   dir_then_file.insert("dir/sub".to_string(), MemoryTree::bytes(b"collides-with-dir".to_vec()));
   let err = mem.populate("memory://test/", &dir_then_file).unwrap_err();
   assert_eq!(err.code, FsErrorCode::IsADirectory);
-  assert_eq!(mem.stat(mem_url("/00_before.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(mem_url("/dir"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/00_before.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/dir"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 }
 
 #[tokio::test]
@@ -411,7 +416,7 @@ async fn memory_populate_rollback_preserves_untouched_files_and_versions() {
   let mem = MemoryFs::new().with_max_entries(5).with_max_file_bytes(1024);
 
   // Seed an untouched file and capture its version.
-  let seeded = mem.write(mem_url("/untouched.bin"), bytes_stream(vec![0xAB; 512]), TransferOptions::default()).await.unwrap();
+  let seeded = mem.write(mem_url("/untouched.bin"), bytes_stream(vec![0xAB; 512]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let orig_ver = seeded.version.unwrap();
 
   // 1. Rollback on max_entries quota exceeded leaves untouched file and version intact.
@@ -422,10 +427,10 @@ async fn memory_populate_rollback_preserves_untouched_files_and_versions() {
   let err = mem.populate("memory://test/", &too_many).unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
 
-  let st = mem.stat(mem_url("/untouched.bin"), false).await.unwrap();
+  let st = mem.stat(mem_url("/untouched.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(st.version.as_deref(), Some(orig_ver.as_str()));
   assert_eq!(st.size, 512);
-  assert_eq!(mem.stat(mem_url("/f0.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/f0.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // 2. Rollback on type error leaves untouched file and earlier sibling untouched.
   let mut conflict = BTreeMap::new();
@@ -433,7 +438,7 @@ async fn memory_populate_rollback_preserves_untouched_files_and_versions() {
   conflict.insert("untouched.bin/sub.txt".to_string(), MemoryTree::bytes(b"bad".to_vec()));
   let err = mem.populate("memory://test/", &conflict).unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
-  assert_eq!(mem.stat(mem_url("/00_ok.txt"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/00_ok.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // 3. Valid overwrite via populate updates byte accounting and preserves untouched file.
   let mut valid = BTreeMap::new();
@@ -444,9 +449,9 @@ async fn memory_populate_rollback_preserves_untouched_files_and_versions() {
   overwrite.insert("a.txt".to_string(), MemoryTree::bytes(b"v2".to_vec()));
   mem.populate("memory://test/", &overwrite).unwrap();
 
-  let rd = mem.read(mem_url("/a.txt"), ReadOptions::default()).await.unwrap();
+  let rd = mem.read(mem_url("/a.txt"), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(collect_stream(rd.stream).await.unwrap(), b"v2");
-  let rd_u = mem.read(mem_url("/untouched.bin"), ReadOptions::default()).await.unwrap();
+  let rd_u = mem.read(mem_url("/untouched.bin"), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(collect_stream(rd_u.stream).await.unwrap(), vec![0xAB; 512]);
 }
 
@@ -457,27 +462,30 @@ async fn memory_write_overwrite_and_append_in_place_semantics() {
   let mem = MemoryFs::new().with_max_file_bytes(16);
 
   // Initial write with custom mode.
-  let w1 = mem.write(mem_url("/doc.txt"), bytes_stream(b"hello".to_vec()), TransferOptions { mode: Some(0o600), ..Default::default() }).await.unwrap();
+  let w1 = mem.write(mem_url("/doc.txt"), bytes_stream(b"hello".to_vec()), TransferOptions { mode: Some(0o600), ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let v1 = w1.version.unwrap();
 
   // Overwrite preserves previous mode when opts.mode is None and checks if_match.
-  let w2 = mem.write(mem_url("/doc.txt"), bytes_stream(b"world!".to_vec()), TransferOptions { if_match: Some(v1), ..Default::default() }).await.unwrap();
+  let w2 = mem.write(mem_url("/doc.txt"), bytes_stream(b"world!".to_vec()), TransferOptions { if_match: Some(v1), ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let v2 = w2.version.unwrap();
-  let st2 = mem.stat(mem_url("/doc.txt"), false).await.unwrap();
+  let st2 = mem.stat(mem_url("/doc.txt"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(st2.mode, Some(0o600));
   assert_eq!(st2.size, 6);
 
   // Append extends existing bytes in place and updates version.
-  let w3 = mem.write(mem_url("/doc.txt"), bytes_stream(b"_appended".to_vec()), TransferOptions { append: true, if_match: Some(v2.clone()), ..Default::default() }).await.unwrap();
+  let w3 = mem
+    .write(mem_url("/doc.txt"), bytes_stream(b"_appended".to_vec()), TransferOptions { append: true, if_match: Some(v2.clone()), ..Default::default() }, &cordis_fs::OpContext::unconfined())
+    .await
+    .unwrap();
   let v3 = w3.version.unwrap();
   assert_ne!(v3, v2);
-  let rd = mem.read(mem_url("/doc.txt"), ReadOptions::default()).await.unwrap();
+  let rd = mem.read(mem_url("/doc.txt"), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(collect_stream(rd.stream).await.unwrap(), b"world!_appended");
 
   // Append exceeding max_file_bytes (15 + 4 > 16) fails atomically without mutating file.
-  let err = mem.write(mem_url("/doc.txt"), bytes_stream(b"1234".to_vec()), TransferOptions { append: true, ..Default::default() }).await.unwrap_err();
+  let err = mem.write(mem_url("/doc.txt"), bytes_stream(b"1234".to_vec()), TransferOptions { append: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  let rd_after = mem.read(mem_url("/doc.txt"), ReadOptions::default()).await.unwrap();
+  let rd_after = mem.read(mem_url("/doc.txt"), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(collect_stream(rd_after.stream).await.unwrap(), b"world!_appended");
 }
 
@@ -488,30 +496,30 @@ async fn missing_root_read_stat_readdir_and_nested_not_found() {
   let root_url = Url::parse("memory://fresh/").unwrap();
   let root_no_slash = Url::parse("memory://fresh").unwrap();
 
-  let s1 = mem.stat(root_url.clone(), false).await.unwrap();
+  let s1 = mem.stat(root_url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(s1.entry_type, EntryType::Directory);
   assert_eq!(s1.size, 0);
 
-  let s2 = mem.stat(root_no_slash.clone(), false).await.unwrap();
+  let s2 = mem.stat(root_no_slash.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(s2.entry_type, EntryType::Directory);
 
-  let entries: Vec<_> = mem.readdir(root_url.clone()).await.unwrap().try_collect().await.unwrap();
+  let entries: Vec<_> = mem.readdir(root_url.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
   assert!(entries.is_empty());
 
-  let read_root_err = mem.read(root_no_slash, ReadOptions::default()).await.err().unwrap();
+  let read_root_err = mem.read(root_no_slash, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.err().unwrap();
   assert_eq!(read_root_err.code, FsErrorCode::IsADirectory);
 
   // Nested and top-level missing paths under missing root return NotFound.
   for missing in ["memory://fresh/file.txt", "memory://fresh/sub/deep.txt"] {
     let url = Url::parse(missing).unwrap();
-    assert_eq!(mem.stat(url.clone(), false).await.unwrap_err().code, FsErrorCode::NotFound);
-    assert_eq!(mem.readdir(url.clone()).await.err().unwrap().code, FsErrorCode::NotFound);
-    assert_eq!(mem.read(url, ReadOptions::default()).await.err().unwrap().code, FsErrorCode::NotFound);
+    assert_eq!(mem.stat(url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+    assert_eq!(mem.readdir(url.clone(), &cordis_fs::OpContext::unconfined()).await.err().unwrap().code, FsErrorCode::NotFound);
+    assert_eq!(mem.read(url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.err().unwrap().code, FsErrorCode::NotFound);
   }
 
   // Writing a top-level file on a fresh root succeeds and materializes the root.
-  mem.write(Url::parse("memory://fresh/hello.txt").unwrap(), bytes_stream(b"hi".to_vec()), TransferOptions::default()).await.unwrap();
-  assert_eq!(mem.stat(Url::parse("memory://fresh/hello.txt").unwrap(), false).await.unwrap().size, 2);
+  mem.write(Url::parse("memory://fresh/hello.txt").unwrap(), bytes_stream(b"hi".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(Url::parse("memory://fresh/hello.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 2);
 }
 
 #[test]
@@ -532,13 +540,13 @@ fn concurrent_memory_fs_reads() {
           for iter in 0..32 {
             let idx = (t + iter) % 16;
             let url = Url::parse(&format!("memory:///dir/file_{idx}.txt")).unwrap();
-            let stats = mem.stat(url.clone(), false).await.unwrap();
+            let stats = mem.stat(url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
             assert_eq!(stats.entry_type, EntryType::File);
-            let read = mem.read(url, ReadOptions::default()).await.unwrap();
+            let read = mem.read(url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
             let bytes = collect_stream(read.stream).await.unwrap();
             assert_eq!(bytes, format!("payload-{idx}").into_bytes());
           }
-          let dir_entries: Vec<_> = mem.readdir(Url::parse("memory:///dir").unwrap()).await.unwrap().try_collect().await.unwrap();
+          let dir_entries: Vec<_> = mem.readdir(Url::parse("memory:///dir").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
           assert_eq!(dir_entries.len(), 16);
         });
       });
@@ -654,16 +662,16 @@ async fn bounded_write_append_and_populate_enforce_max_file_bytes() {
 
   // Multi-chunk stream exceeding max_file_bytes is rejected before committing.
   let multi_chunk: cordis_fs::ByteStream = Box::pin(futures_util::stream::iter(vec![Ok(vec![1u8; 6]), Ok(vec![2u8; 5])]));
-  let err = mem.write(a_url.clone(), multi_chunk, TransferOptions::default()).await.unwrap_err();
+  let err = mem.write(a_url.clone(), multi_chunk, TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  assert_eq!(mem.stat(a_url.clone(), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(a_url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Valid write (8 bytes) + append (2 bytes -> 10 bytes == max_file_bytes).
-  mem.write(a_url.clone(), bytes_stream(b"12345678".to_vec()), TransferOptions::default()).await.unwrap();
-  mem.write(a_url.clone(), bytes_stream(b"90".to_vec()), TransferOptions { append: true, ..Default::default() }).await.unwrap();
+  mem.write(a_url.clone(), bytes_stream(b"12345678".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.write(a_url.clone(), bytes_stream(b"90".to_vec()), TransferOptions { append: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // Appending 1 more byte exceeds max_file_bytes (11 > 10).
-  let err = mem.write(a_url.clone(), bytes_stream(b"x".to_vec()), TransferOptions { append: true, ..Default::default() }).await.unwrap_err();
+  let err = mem.write(a_url.clone(), bytes_stream(b"x".to_vec()), TransferOptions { append: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
 
   // Single file in populate exceeding max_file_bytes is rejected.
@@ -680,7 +688,7 @@ async fn memory_fs_accepts_sync_option_as_noop() {
 
   // Direct provider write with sync: true
   let url = Url::parse("memory:///sync.txt").unwrap();
-  mem.write(url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions { sync: true, ..Default::default() }).await.unwrap();
+  mem.write(url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions { sync: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // Append with sync: true via Fs
   fs.append_file("memory:///sync.txt", "-world", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
@@ -711,7 +719,7 @@ async fn readdir_skips_deep_subtrees_and_handles_sibling_prefixes() {
     let mem = &mem;
     let url = Url::parse(u).unwrap();
     async move {
-      let entries: Vec<_> = mem.readdir(url).await.unwrap().try_collect().await.unwrap();
+      let entries: Vec<_> = mem.readdir(url, &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
       entries.into_iter().map(|e| (e.name, e.entry_type)).collect::<Vec<_>>()
     }
   };
@@ -755,43 +763,46 @@ async fn remove_respects_directory_emptiness_and_sibling_prefix_boundaries() {
   mem.populate("memory:", &tree).unwrap();
 
   // Non-recursive remove on non-empty dir fails and leaves contents intact.
-  let err = mem.remove(Url::parse("memory:///dir").unwrap(), false).await.unwrap_err();
+  let err = mem.remove(Url::parse("memory:///dir").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::DirectoryNotEmpty);
-  assert!(mem.stat(Url::parse("memory:///dir/nested/a.txt").unwrap(), false).await.is_ok());
+  assert!(mem.stat(Url::parse("memory:///dir/nested/a.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.is_ok());
 
   // Non-recursive remove on empty dir and single file succeeds.
-  mem.remove(Url::parse("memory:///empty").unwrap(), false).await.unwrap();
-  assert_eq!(mem.stat(Url::parse("memory:///empty").unwrap(), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  mem.remove(Url::parse("memory:///solo.txt").unwrap(), false).await.unwrap();
-  assert_eq!(mem.stat(Url::parse("memory:///solo.txt").unwrap(), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  mem.remove(Url::parse("memory:///empty").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(Url::parse("memory:///empty").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  mem.remove(Url::parse("memory:///solo.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(Url::parse("memory:///solo.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Recursive remove on /dir and /a must not affect sibling prefixes /dir2 or /a0.
-  mem.remove(Url::parse("memory:///dir").unwrap(), true).await.unwrap();
-  mem.remove(Url::parse("memory:///a/").unwrap(), true).await.unwrap();
+  mem.remove(Url::parse("memory:///dir").unwrap(), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.remove(Url::parse("memory:///a/").unwrap(), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
-  assert_eq!(mem.stat(Url::parse("memory:///dir").unwrap(), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(mem.stat(Url::parse("memory:///a").unwrap(), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  assert_eq!(collect_stream(mem.read(Url::parse("memory:///dir2/b.txt").unwrap(), ReadOptions::default()).await.unwrap().stream).await.unwrap(), b"b");
-  assert_eq!(collect_stream(mem.read(Url::parse("memory:///a0/d.txt").unwrap(), ReadOptions::default()).await.unwrap().stream).await.unwrap(), b"d");
+  assert_eq!(mem.stat(Url::parse("memory:///dir").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(Url::parse("memory:///a").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(collect_stream(mem.read(Url::parse("memory:///dir2/b.txt").unwrap(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream).await.unwrap(), b"b");
+  assert_eq!(collect_stream(mem.read(Url::parse("memory:///a0/d.txt").unwrap(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream).await.unwrap(), b"d");
 }
 
 #[tokio::test]
 async fn rename_preserves_bytes_quotas_and_max_depth_atomicity() {
   // 1. Single-file rename overwriting existing destination reclaims entry quota and preserves bytes.
   let mem = MemoryFs::new().with_max_entries(2);
-  mem.write(Url::parse("memory:///src.bin").unwrap(), bytes_stream(vec![0xAB; 64]), TransferOptions::default()).await.unwrap();
-  mem.write(Url::parse("memory:///dst.bin").unwrap(), bytes_stream(vec![0xCD; 16]), TransferOptions::default()).await.unwrap();
+  mem.write(Url::parse("memory:///src.bin").unwrap(), bytes_stream(vec![0xAB; 64]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.write(Url::parse("memory:///dst.bin").unwrap(), bytes_stream(vec![0xCD; 16]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // At max_entries == 2, creating a third file fails.
-  assert_eq!(mem.write(Url::parse("memory:///extra.bin").unwrap(), bytes_stream(b"x".to_vec()), TransferOptions::default(),).await.unwrap_err().code, FsErrorCode::Unknown);
+  assert_eq!(
+    mem.write(Url::parse("memory:///extra.bin").unwrap(), bytes_stream(b"x".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code,
+    FsErrorCode::Unknown
+  );
 
   // Overwriting rename frees 1 entry so creating extra.bin now succeeds.
-  mem.rename(Url::parse("memory:///src.bin").unwrap(), Url::parse("memory:///dst.bin").unwrap()).await.unwrap();
-  assert_eq!(mem.stat(Url::parse("memory:///src.bin").unwrap(), false).await.unwrap_err().code, FsErrorCode::NotFound);
-  let moved = collect_stream(mem.read(Url::parse("memory:///dst.bin").unwrap(), ReadOptions::default()).await.unwrap().stream).await.unwrap();
+  mem.rename(Url::parse("memory:///src.bin").unwrap(), Url::parse("memory:///dst.bin").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(Url::parse("memory:///src.bin").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
+  let moved = collect_stream(mem.read(Url::parse("memory:///dst.bin").unwrap(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream).await.unwrap();
   assert_eq!(moved, vec![0xAB; 64]);
 
-  mem.write(Url::parse("memory:///extra.bin").unwrap(), bytes_stream(b"ok".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(Url::parse("memory:///extra.bin").unwrap(), bytes_stream(b"ok".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 2. Directory rename exceeding max_depth rejects atomically without mutating src or empty dst.
   let deep_mem = MemoryFs::new();
@@ -809,12 +820,12 @@ async fn rename_preserves_bytes_quotas_and_max_depth_atomicity() {
   deep_tree.insert("a/b/dst".to_owned(), MemoryTree::Dir(BTreeMap::new()));
   deep_mem.populate("memory:", &deep_tree).unwrap();
 
-  let err = deep_mem.rename(Url::parse("memory:///src").unwrap(), Url::parse("memory:///a/b/dst").unwrap()).await.unwrap_err();
+  let err = deep_mem.rename(Url::parse("memory:///src").unwrap(), Url::parse("memory:///a/b/dst").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::InvalidPath);
 
   // Source subtree and empty destination directory must remain completely intact.
-  assert_eq!(collect_stream(deep_mem.read(deep_url, ReadOptions::default()).await.unwrap().stream).await.unwrap(), b"deep-payload");
-  assert_eq!(deep_mem.stat(Url::parse("memory:///a/b/dst").unwrap(), false).await.unwrap().entry_type, EntryType::Directory);
+  assert_eq!(collect_stream(deep_mem.read(deep_url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream).await.unwrap(), b"deep-payload");
+  assert_eq!(deep_mem.stat(Url::parse("memory:///a/b/dst").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap().entry_type, EntryType::Directory);
 }
 
 #[tokio::test]
@@ -831,25 +842,28 @@ async fn large_tree_bounded_readdir_remove_and_rename() {
   mem.populate("memory:", &tree).unwrap();
 
   // Root readdir skips 5,000 nested files and returns exactly 200 directories in sorted order.
-  let root_entries: Vec<_> = mem.readdir(Url::parse("memory:///").unwrap()).await.unwrap().try_collect().await.unwrap();
+  let root_entries: Vec<_> = mem.readdir(Url::parse("memory:///").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
   assert_eq!(root_entries.len(), 200);
   assert_eq!(root_entries[0].name, "dir_000");
   assert_eq!(root_entries[199].name, "dir_199");
 
   // Nested readdir returns exactly 25 files.
-  let sub_entries: Vec<_> = mem.readdir(Url::parse("memory:///dir_100").unwrap()).await.unwrap().try_collect().await.unwrap();
+  let sub_entries: Vec<_> = mem.readdir(Url::parse("memory:///dir_100").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect().await.unwrap();
   assert_eq!(sub_entries.len(), 25);
 
   // Single-file rename and remove preserve neighboring entries.
-  mem.rename(Url::parse("memory:///dir_100/f_00.bin").unwrap(), Url::parse("memory:///dir_100/f_renamed.bin").unwrap()).await.unwrap();
-  assert_eq!(collect_stream(mem.read(Url::parse("memory:///dir_100/f_renamed.bin").unwrap(), ReadOptions::default()).await.unwrap().stream).await.unwrap(), vec![100u8; 64]);
-  mem.remove(Url::parse("memory:///dir_100/f_01.bin").unwrap(), false).await.unwrap();
+  mem.rename(Url::parse("memory:///dir_100/f_00.bin").unwrap(), Url::parse("memory:///dir_100/f_renamed.bin").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(
+    collect_stream(mem.read(Url::parse("memory:///dir_100/f_renamed.bin").unwrap(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream).await.unwrap(),
+    vec![100u8; 64]
+  );
+  mem.remove(Url::parse("memory:///dir_100/f_01.bin").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // Subtree rename and recursive remove operate cleanly on large trees.
-  mem.rename(Url::parse("memory:///dir_050").unwrap(), Url::parse("memory:///moved_050").unwrap()).await.unwrap();
-  assert_eq!(mem.readdir(Url::parse("memory:///moved_050").unwrap()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 25);
-  mem.remove(Url::parse("memory:///moved_050").unwrap(), true).await.unwrap();
-  assert_eq!(mem.readdir(Url::parse("memory:///").unwrap()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 199);
+  mem.rename(Url::parse("memory:///dir_050").unwrap(), Url::parse("memory:///moved_050").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.readdir(Url::parse("memory:///moved_050").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 25);
+  mem.remove(Url::parse("memory:///moved_050").unwrap(), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.readdir(Url::parse("memory:///").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap().try_collect::<Vec<_>>().await.unwrap().len(), 199);
 }
 
 #[tokio::test]
@@ -867,19 +881,19 @@ async fn memory_watcher_emits_typed_events_and_filters_directories_from_on_chang
   let _u2 = w.on_change(move |u| lock(&ch_cb).push(u.to_string()));
 
   // mkdir -> CreateDir (on_event only, not on_change).
-  mem.mkdir(Url::parse("memory:///dir").unwrap(), false).await.unwrap();
+  mem.mkdir(Url::parse("memory:///dir").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   // set_permissions on dir -> skipped entirely.
-  mem.set_permissions(Url::parse("memory:///dir").unwrap(), 0o700).await.unwrap();
+  mem.set_permissions(Url::parse("memory:///dir").unwrap(), 0o700, &cordis_fs::OpContext::unconfined()).await.unwrap();
   // write new file -> Create.
-  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v1".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v1".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   // write existing file -> Modify.
-  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v2".to_vec()), TransferOptions::default()).await.unwrap();
+  mem.write(Url::parse("memory:///dir/a.txt").unwrap(), bytes_stream(b"v2".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   // set_permissions on file -> Modify.
-  mem.set_permissions(Url::parse("memory:///dir/a.txt").unwrap(), 0o600).await.unwrap();
+  mem.set_permissions(Url::parse("memory:///dir/a.txt").unwrap(), 0o600, &cordis_fs::OpContext::unconfined()).await.unwrap();
   // remove file -> Remove.
-  mem.remove(Url::parse("memory:///dir/a.txt").unwrap(), false).await.unwrap();
+  mem.remove(Url::parse("memory:///dir/a.txt").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   // remove empty dir -> RemoveDir (on_event only, not on_change).
-  mem.remove(Url::parse("memory:///dir").unwrap(), false).await.unwrap();
+  mem.remove(Url::parse("memory:///dir").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   let evs: Vec<(String, WatchEventKind)> = lock(&events).iter().map(|e| (e.url.to_string(), e.kind)).collect();
   assert_eq!(
@@ -913,10 +927,10 @@ async fn memory_watcher_applies_directory_aware_filter_rules() {
   let ev_cb = Arc::clone(&events);
   let _u = w.on_event(move |ev| lock(&ev_cb).push((ev.url.to_string(), ev.kind)));
 
-  mem.mkdir(Url::parse("memory:///build").unwrap(), false).await.unwrap();
-  mem.mkdir(Url::parse("memory:///src").unwrap(), false).await.unwrap();
-  mem.write(Url::parse("memory:///src/main.rs").unwrap(), bytes_stream(b"fn main() {}".to_vec()), TransferOptions::default()).await.unwrap();
-  mem.remove(Url::parse("memory:///build").unwrap(), false).await.unwrap();
+  mem.mkdir(Url::parse("memory:///build").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.mkdir(Url::parse("memory:///src").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.write(Url::parse("memory:///src/main.rs").unwrap(), bytes_stream(b"fn main() {}".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.remove(Url::parse("memory:///build").unwrap(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   assert_eq!(*lock(&events), vec![("memory:///src".to_owned(), WatchEventKind::CreateDir), ("memory:///src/main.rs".to_owned(), WatchEventKind::Create),]);
 
@@ -951,15 +965,15 @@ async fn memory_watcher_notifies_source_and_destination_on_file_and_dir_rename()
   let (w_dir_dst, _u4, seen_dir_dst) = attach_events("memory:///dir_dst");
 
   // 1. File rename to new destination -> Remove on source, Create on destination.
-  mem.rename(Url::parse("memory:///from/file.txt").unwrap(), Url::parse("memory:///to/file.txt").unwrap()).await.unwrap();
+  mem.rename(Url::parse("memory:///from/file.txt").unwrap(), Url::parse("memory:///to/file.txt").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   // 2. File rename overwriting existing destination -> Remove on source, Modify on destination.
-  mem.rename(Url::parse("memory:///from/existing.txt").unwrap(), Url::parse("memory:///to/existing.txt").unwrap()).await.unwrap();
+  mem.rename(Url::parse("memory:///from/existing.txt").unwrap(), Url::parse("memory:///to/existing.txt").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   assert_eq!(*lock(&seen_from), vec![("memory:///from/file.txt".to_owned(), WatchEventKind::Remove), ("memory:///from/existing.txt".to_owned(), WatchEventKind::Remove),]);
   assert_eq!(*lock(&seen_to), vec![("memory:///to/file.txt".to_owned(), WatchEventKind::Create), ("memory:///to/existing.txt".to_owned(), WatchEventKind::Modify),]);
 
   // 3. Directory rename -> RemoveDir/Remove on source subtree, CreateDir/Create on destination subtree.
-  mem.rename(Url::parse("memory:///dir_src").unwrap(), Url::parse("memory:///dir_dst").unwrap()).await.unwrap();
+  mem.rename(Url::parse("memory:///dir_src").unwrap(), Url::parse("memory:///dir_dst").unwrap(), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   assert_eq!(
     *lock(&seen_dir_src),
@@ -1209,37 +1223,37 @@ async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
   let mem = MemoryFs::new().with_max_total_bytes(64);
 
   // 1. Direct write exceeding max_total_bytes fails without persisting.
-  let err = mem.write(mem_url("/too_big.bin"), bytes_stream(vec![1u8; 65]), TransferOptions::default()).await.unwrap_err();
+  let err = mem.write(mem_url("/too_big.bin"), bytes_stream(vec![1u8; 65]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  assert_eq!(mem.stat(mem_url("/too_big.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/too_big.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // 2. Cumulative writes up to max_total_bytes succeed; exceeding fails.
-  mem.write(mem_url("/a.bin"), bytes_stream(vec![0xAA; 40]), TransferOptions::default()).await.unwrap();
-  let err = mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 25]), TransferOptions::default()).await.unwrap_err();
+  mem.write(mem_url("/a.bin"), bytes_stream(vec![0xAA; 40]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  let err = mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 25]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 24]), TransferOptions::default()).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/b.bin"), false).await.unwrap().size, 24);
+  mem.write(mem_url("/b.bin"), bytes_stream(vec![0xBB; 24]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/b.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 24);
 
   // Clean up so full 64-byte budget is available for BudgetGuard rollback tests.
-  mem.remove(mem_url("/a.bin"), false).await.unwrap();
-  mem.remove(mem_url("/b.bin"), false).await.unwrap();
+  mem.remove(mem_url("/a.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.remove(mem_url("/b.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 3. BudgetGuard rollback on stream error after reserving 48 bytes.
   let failing_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x11; 48]), Err(FsError::new(FsErrorCode::Unknown, None, "injected stream failure"))]));
-  let err = mem.write(mem_url("/err.bin"), failing_stream, TransferOptions::default()).await.unwrap_err();
+  let err = mem.write(mem_url("/err.bin"), failing_stream, TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  assert_eq!(mem.stat(mem_url("/err.bin"), false).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(mem.stat(mem_url("/err.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::NotFound);
 
   // Full 64 bytes must be available again after rollback.
-  mem.write(mem_url("/full1.bin"), bytes_stream(vec![0x22; 64]), TransferOptions::default()).await.unwrap();
-  mem.remove(mem_url("/full1.bin"), false).await.unwrap();
+  mem.write(mem_url("/full1.bin"), bytes_stream(vec![0x22; 64]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.remove(mem_url("/full1.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 4. BudgetGuard rollback on multi-chunk write exceeding max_total on second chunk (40 + 30 > 64).
   let over_stream: ByteStream = Box::pin(stream::iter(vec![Ok(vec![0x33; 40]), Ok(vec![0x44; 30])]));
-  let err = mem.write(mem_url("/over.bin"), over_stream, TransferOptions::default()).await.unwrap_err();
+  let err = mem.write(mem_url("/over.bin"), over_stream, TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
-  mem.write(mem_url("/full2.bin"), bytes_stream(vec![0x55; 64]), TransferOptions::default()).await.unwrap();
-  mem.remove(mem_url("/full2.bin"), false).await.unwrap();
+  mem.write(mem_url("/full2.bin"), bytes_stream(vec![0x55; 64]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  mem.remove(mem_url("/full2.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   // 5. BudgetGuard rollback when an in-flight write future is dropped mid-stream after reserving 48 bytes.
   let (reserved_tx, reserved_rx) = tokio::sync::oneshot::channel::<()>();
@@ -1260,7 +1274,7 @@ async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
     }
   }));
 
-  let write_fut = mem.write(mem_url("/dropped.bin"), pending_stream, TransferOptions::default());
+  let write_fut = mem.write(mem_url("/dropped.bin"), pending_stream, TransferOptions::default(), &cordis_fs::OpContext::unconfined());
   let mut pinned = Box::pin(write_fut);
   tokio::select! {
     _ = &mut pinned => panic!("pending write should not finish before hold_rx"),
@@ -1270,8 +1284,8 @@ async fn memory_quota_max_total_bytes_enforcement_and_budget_guard_rollback() {
   drop(pinned);
 
   // Full 64-byte write must succeed now that reserved capacity was released.
-  mem.write(mem_url("/full3.bin"), bytes_stream(vec![0x77; 64]), TransferOptions::default()).await.unwrap();
-  assert_eq!(mem.stat(mem_url("/full3.bin"), false).await.unwrap().size, 64);
+  mem.write(mem_url("/full3.bin"), bytes_stream(vec![0x77; 64]), TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
+  assert_eq!(mem.stat(mem_url("/full3.bin"), false, &cordis_fs::OpContext::unconfined()).await.unwrap().size, 64);
 }
 
 #[tokio::test]

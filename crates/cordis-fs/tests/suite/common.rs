@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use cordis_core::lock::lock;
 use cordis_fs::entry::{EntryType, RealpathResult, Stats, TransferOptions, WriteResult};
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
-use cordis_fs::provider::{BoxFuture, ByteStream, Capabilities, FsProvider, SupportedOps};
+use cordis_fs::provider::{BoxFuture, ByteStream, Capabilities, FsProvider, OpContext, SupportedOps};
 use cordis_fs::watcher::{WatchDisposer, Watcher};
 use futures_util::StreamExt;
 use url::Url;
@@ -287,7 +287,7 @@ impl FsProvider for TestProvider {
     self.ops
   }
 
-  fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+  fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
     #[cfg(feature = "memory")]
     {
       self.stat_calls.fetch_add(1, Ordering::SeqCst);
@@ -300,9 +300,10 @@ impl FsProvider for TestProvider {
     #[cfg(feature = "memory")]
     if let Some(ref inner) = self.inner {
       let mapped = Url::parse(&format!("memory://{}", url.path())).unwrap_or(url);
-      let inner = Arc::clone(inner);
-      return Box::pin(async move { inner.stat(mapped, follow).await });
+      let (inner, ctx) = (Arc::clone(inner), ctx.clone());
+      return Box::pin(async move { inner.stat(mapped, follow, &ctx).await });
     }
+    let _ = ctx;
     if self.store_writes {
       let size = lock(&self.files).get(url.path()).map(Vec::len);
       return Box::pin(async move {
@@ -315,7 +316,7 @@ impl FsProvider for TestProvider {
     Box::pin(async { Ok(Stats { entry_type: EntryType::File, size: 0, mtime_ms: 0, mode: Some(0o644), ino: None, dev: None, version: None }) })
   }
 
-  fn write(&self, url: Url, mut body: ByteStream, options: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
+  fn write(&self, url: Url, mut body: ByteStream, options: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
     self.write_calls.fetch_add(1, Ordering::SeqCst);
     lock(&self.recorded_writes).push(options.clone());
     Box::pin(async move {
@@ -333,7 +334,7 @@ impl FsProvider for TestProvider {
     })
   }
 
-  fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
+  fn rename(&self, src: Url, dest: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.rename_calls.fetch_add(1, Ordering::SeqCst);
     if let Some(ref hook) = self.rename_hook {
       let res = hook(src, dest);
@@ -350,7 +351,7 @@ impl FsProvider for TestProvider {
     Box::pin(async { Ok(()) })
   }
 
-  fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+  fn remove(&self, url: Url, recursive: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.remove_calls.fetch_add(1, Ordering::SeqCst);
     if let Some(ref hook) = self.remove_hook {
       let res = hook(url, recursive);
@@ -362,7 +363,7 @@ impl FsProvider for TestProvider {
     Box::pin(async { Ok(()) })
   }
 
-  fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+  fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     #[cfg(feature = "memory")]
     {
       self.realpath_calls.fetch_add(1, Ordering::SeqCst);
@@ -375,7 +376,7 @@ impl FsProvider for TestProvider {
     Box::pin(async move { Err(FsError::not_supported(Some(url), "realpath not configured")) })
   }
 
-  fn set_permissions(&self, url: Url, _mode: u32) -> BoxFuture<'_, FsResult<()>> {
+  fn set_permissions(&self, url: Url, _mode: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     if self.set_permissions_ok { Box::pin(async { Ok(()) }) } else { Box::pin(async move { Err(FsError::not_supported(Some(url), "set_permissions not supported")) }) }
   }
 
@@ -412,7 +413,7 @@ impl FsProvider for ResolveStatProvider {
     SupportedOps { stat: true, ..SupportedOps::default() }
   }
 
-  fn resolve_and_stat(&self, url: Url, _follow: bool) -> BoxFuture<'_, FsResult<cordis_fs::ResolveAndStatResult>> {
+  fn resolve_and_stat(&self, url: Url, _follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<cordis_fs::ResolveAndStatResult>> {
     self.calls.fetch_add(1, Ordering::Relaxed);
     let found = self.entries.get(&url).cloned();
     Box::pin(async move { found.unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, Some(url), "not found"))) })

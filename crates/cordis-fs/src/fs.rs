@@ -1,8 +1,5 @@
 //! Virtual filesystem core types, glob/filter engine, mount table, and staged write pipeline.
 
-#[cfg(not(target_arch = "wasm32"))]
-tokio::task_local! { static LOCAL_CONFINEMENT: LocalConfinement; }
-
 use cordis_core::{
   Scoped, Service,
   lock::{lock, read, write},
@@ -497,7 +494,7 @@ pub mod write {
     entry::{EntryType, Stats},
     error::{FsError, FsErrorCode, FsResult, fserr},
     path::{is_hierarchical, percent_decode_segment},
-    provider::FsProvider,
+    provider::{FsProvider, OpContext},
   };
   use std::{
     collections::hash_map::RandomState,
@@ -528,26 +525,28 @@ pub mod write {
       id = (id + 1) & ((1u64 << 48) - 1);
     }
   }
-  pub(super) async fn stat_opt(url: &Url, prov: &dyn FsProvider, follow: bool) -> FsResult<Option<Stats>> {
+  pub(super) async fn stat_opt(url: &Url, prov: &dyn FsProvider, follow: bool, ctx: &OpContext) -> FsResult<Option<Stats>> {
     if !prov.supported_ops().stat {
       return Ok(None);
     }
-    match prov.stat(url.clone(), follow).await {
+    match prov.stat(url.clone(), follow, ctx).await {
       Ok(s) => Ok(Some(s)),
       Err(e) if e.code == FsErrorCode::NotFound => Ok(None),
       Err(e) => Err(e),
     }
   }
-  pub(super) async fn resolve_write_target(url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool) -> FsResult<(Url, Option<Stats>)> {
+  pub(super) async fn resolve_write_target(
+    url: &Url, prefix: &str, prov: &dyn FsProvider, owns: &(impl Fn(&Url) -> bool + ?Sized), staged: bool, exclusive: bool, ctx: &OpContext,
+  ) -> FsResult<(Url, Option<Stats>)> {
     let chk = |d: &Url| if staged && !is_hierarchical(d) { Err(FsError::not_supported(Some(url.clone()), format!("cannot stage beside {d}"))) } else { Ok(()) };
     if is_hierarchical(url) && url.path().ends_with('/') {
       return Ok((url.clone(), None));
     }
     if !prov.supported_ops().realpath {
       chk(url)?;
-      return Ok((url.clone(), stat_opt(url, prov, false).await?));
+      return Ok((url.clone(), stat_opt(url, prov, false, ctx).await?));
     }
-    let stats = stat_opt(url, prov, false).await?;
+    let stats = stat_opt(url, prov, false, ctx).await?;
     if exclusive && stats.is_some() {
       chk(url)?;
       return Ok((url.clone(), stats));
@@ -557,14 +556,14 @@ pub mod write {
       chk(url)?;
       return Ok((url.clone(), stats));
     }
-    let mut dest = prov.realpath(url.clone()).await?.url;
+    let mut dest = prov.realpath(url.clone(), ctx).await?.url;
     if !owns(&dest)
       && !prefix.is_empty()
       && !prefix.ends_with(':')
       && let Ok(pu) = Url::parse(prefix)
       && pu.path() != "/"
     {
-      let base = prov.realpath(pu).await?.url;
+      let base = prov.realpath(pu, ctx).await?.url;
       let b = base.as_str().trim_end_matches('/');
       if dest.as_str() == b {
         if let Ok(u) = Url::parse(prefix) {
@@ -583,7 +582,7 @@ pub mod write {
       return Ok((dest, None));
     }
     chk(&dest)?;
-    Ok((dest.clone(), stat_opt(&dest, prov, false).await?))
+    Ok((dest.clone(), stat_opt(&dest, prov, false, ctx).await?))
   }
 }
 
@@ -597,8 +596,38 @@ pub mod provider {
   };
   use futures_util::{Stream, StreamExt, future::join_all, stream};
   use serde::{Deserialize, Serialize};
-  use std::{future::Future, pin::Pin, sync::Arc};
+  use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+  };
   use url::Url;
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct OpContext {
+    primary: Option<Arc<Path>>,
+    secondary: Option<Arc<Path>>,
+  }
+  impl OpContext {
+    pub const fn unconfined() -> Self {
+      Self { primary: None, secondary: None }
+    }
+    pub fn confined(root: impl Into<PathBuf>) -> Self {
+      Self { primary: Some(Arc::from(root.into().into_boxed_path())), secondary: None }
+    }
+    pub fn confined_pair(primary: impl Into<Option<PathBuf>>, secondary: impl Into<Option<PathBuf>>) -> Self {
+      Self { primary: primary.into().map(|p| Arc::from(p.into_boxed_path())), secondary: secondary.into().map(|p| Arc::from(p.into_boxed_path())) }
+    }
+    pub fn primary_root(&self) -> Option<&Path> {
+      self.primary.as_deref()
+    }
+    pub fn secondary_root(&self) -> Option<&Path> {
+      self.secondary.as_deref()
+    }
+    pub fn is_confined(&self) -> bool {
+      self.primary.is_some() || self.secondary.is_some()
+    }
+  }
   pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
   pub type ByteStream = Pin<Box<dyn Stream<Item = FsResult<Vec<u8>>> + Send>>;
   pub type DirEntryStream = Pin<Box<dyn Stream<Item = FsResult<DirEntry>> + Send>>;
@@ -645,6 +674,8 @@ pub mod provider {
     pub conditional: ConditionalCapabilities,
     #[serde(default)]
     pub append: bool,
+    #[serde(default)]
+    pub local_confinement: bool,
   }
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
   pub struct SupportedOps {
@@ -694,56 +725,57 @@ pub mod provider {
     fn supported_ops(&self) -> SupportedOps {
       SupportedOps::default()
     }
-    fn read(&self, url: Url, _o: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
+    fn read(&self, url: Url, _o: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
       unsup(url, "read")
     }
-    fn write(&self, url: Url, _b: ByteStream, _o: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
+    fn write(&self, url: Url, _b: ByteStream, _o: TransferOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
       unsup(url, "write")
     }
-    fn rename(&self, src: Url, _d: Url) -> BoxFuture<'_, FsResult<()>> {
+    fn rename(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(src, "rename")
     }
-    fn remove(&self, url: Url, _r: bool) -> BoxFuture<'_, FsResult<()>> {
+    fn remove(&self, url: Url, _r: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(url, "remove")
     }
-    fn stat(&self, url: Url, _f: bool) -> BoxFuture<'_, FsResult<Stats>> {
+    fn stat(&self, url: Url, _f: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       unsup(url, "stat")
     }
-    fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+    fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
       unsup(url, "readdir")
     }
-    fn mkdir(&self, url: Url, _r: bool) -> BoxFuture<'_, FsResult<()>> {
+    fn mkdir(&self, url: Url, _r: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(url, "mkdir")
     }
-    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
       unsup(url, "realpath")
     }
-    fn set_permissions(&self, url: Url, _m: u32) -> BoxFuture<'_, FsResult<()>> {
+    fn set_permissions(&self, url: Url, _m: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(url, "set_permissions")
     }
-    fn copy(&self, src: Url, _d: Url) -> BoxFuture<'_, FsResult<u64>> {
+    fn copy(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       unsup(src, "copy")
     }
-    fn symlink(&self, _t: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
+    fn symlink(&self, _t: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       unsup(link, "symlink")
     }
-    fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
+    fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
       unsup(url, "read_link")
     }
-    fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+    fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      let ctx = ctx.clone();
       Box::pin(async move {
         let fl = follow || is_trailing_dir(&url);
         let canonical = if self.supported_ops().realpath {
-          if !fl && let Some((p, l, tr)) = split_parent_leaf(&url) { append_encoded_segments(&self.realpath(p).await?.url, &[l], tr) } else { self.realpath(url).await?.url }
+          if !fl && let Some((p, l, tr)) = split_parent_leaf(&url) { append_encoded_segments(&self.realpath(p, &ctx).await?.url, &[l], tr) } else { self.realpath(url, &ctx).await?.url }
         } else {
           url
         };
-        Ok(ResolveAndStatResult { stats: self.stat(canonical.clone(), follow).await?, url: canonical })
+        Ok(ResolveAndStatResult { stats: self.stat(canonical.clone(), follow, &ctx).await?, url: canonical })
       })
     }
-    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-      let urls = urls.to_vec();
-      Box::pin(async move { join_all(urls.into_iter().map(|u| self.resolve_and_stat(u, opts.follow))).await })
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      let (urls, ctx) = (urls.to_vec(), ctx.clone());
+      Box::pin(async move { join_all(urls.into_iter().map(|u| self.resolve_and_stat(u, opts.follow, &ctx))).await })
     }
     fn watch(&self, w: Arc<Watcher>) -> FsResult<WatchDisposer> {
       Err(FsError::not_supported(Some(w.url().clone()), "provider does not support watch()"))
@@ -754,13 +786,9 @@ pub mod provider {
     fn resolve_watch_url_with_policy(&self, url: &Url, _policy: Option<&FsPolicy>) -> Option<FsResult<Url>> {
       self.resolve_watch_url(url)
     }
-    fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
+    fn resolve_policy_url(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, Option<FsResult<Url>>> {
       let res = self.resolve_watch_url(&url);
       Box::pin(async move { res })
-    }
-    #[doc(hidden)]
-    fn has_local_confinement(&self) -> bool {
-      false
     }
   }
 }
@@ -1149,19 +1177,29 @@ pub mod intercept {
         g.contains(req)
       })
     }
-    pub fn confinement_root(&self, url: &Url, req: FsPermissionSet) -> Option<Url> {
+    pub(super) fn requires_local_confinement(&self, url: &Url, req: FsPermissionSet) -> bool {
       if self.unrestricted || req.is_empty() || url.scheme() != "file" {
-        return None;
+        return false;
       }
       let mut g = self.catch_all;
       if g.contains(req) {
-        return None;
+        return false;
       }
       if let Some(&perms) = self.schemes.get("file") {
         g |= perms;
         if g.contains(req) {
-          return None;
+          return false;
         }
+      }
+      true
+    }
+    pub fn confinement_root(&self, url: &Url, req: FsPermissionSet) -> Option<Url> {
+      if !self.requires_local_confinement(url, req) {
+        return None;
+      }
+      let mut g = self.catch_all;
+      if let Some(&perms) = self.schemes.get("file") {
+        g |= perms;
       }
       let (root, (_, root_seg, tail)) = (self.prefixes.get("file")?, url_segments(url.as_str())?);
       let mut best: Option<&str> = None;
@@ -1931,7 +1969,7 @@ use error::{FsError, FsErrorCode, FsResult, fserr};
 use glob::GlobMatcher;
 use intercept::{FsIntercept, FsPermissionSet, FsPolicy};
 use path::{PathInput, append_encoded_segments, assert_location, clamp_range, ensure_trailing_slash, is_hierarchical, is_trailing_dir, normalize_prefix, resolve_path, split_parent_leaf};
-use provider::{BoxFuture, ByteStream, FsProvider, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream};
+use provider::{BoxFuture, ByteStream, FsProvider, OpContext, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream};
 use ref_::{FileRef, WriteSource};
 use version::match_version;
 use watcher::{WatchOptions, Watcher};
@@ -1983,20 +2021,8 @@ impl WriteBody {
 fn unsup<T>(u: &Url, m: impl Into<String>) -> FsResult<T> {
   Err(FsError::not_supported(Some(u.clone()), m))
 }
-#[derive(Clone, Debug, Default)]
-pub(crate) struct LocalConfinement {
-  pub(crate) primary: Option<PathBuf>,
-  pub(crate) secondary: Option<PathBuf>,
-}
-fn s_conf(primary: Option<PathBuf>) -> LocalConfinement {
-  LocalConfinement { primary, secondary: None }
-}
-fn d_conf(primary: Option<PathBuf>, secondary: Option<PathBuf>) -> LocalConfinement {
-  LocalConfinement { primary, secondary }
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
-pub(crate) fn current_local_confinement() -> LocalConfinement {
-  LOCAL_CONFINEMENT.try_with(Clone::clone).unwrap_or_default()
+fn op_ctx(root: Option<PathBuf>) -> OpContext {
+  root.map_or_else(OpContext::unconfined, OpContext::confined)
 }
 #[derive(Clone)]
 struct Mount {
@@ -2162,31 +2188,29 @@ fn decode_utf8_strip_bom(bytes: Vec<u8>) -> String {
     }
   }
 }
-async fn with_conf<F: Future>(c: LocalConfinement, fut: F) -> F::Output {
-  #[cfg(not(target_arch = "wasm32"))]
-  if c.primary.is_some() || c.secondary.is_some() {
-    return LOCAL_CONFINEMENT.scope(c, fut).await;
+fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<Option<PathBuf>> {
+  let Some(pol) = policy else {
+    return Ok(None);
+  };
+  if !pol.requires_local_confinement(url, req) {
+    return Ok(None);
   }
-  #[cfg(target_arch = "wasm32")]
-  let _ = (c.primary, c.secondary);
-  fut.await
-}
-fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet) -> Option<PathBuf> {
   #[cfg(not(target_arch = "wasm32"))]
   {
-    policy?.confinement_root(url, req)?.to_file_path().ok()
+    let root = pol.confinement_root(url, req).and_then(|u| u.to_file_path().ok()).ok_or_else(|| FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {url}")))?;
+    Ok(Some(root))
   }
   #[cfg(target_arch = "wasm32")]
   {
-    let _ = (policy, url, req);
-    None
+    let _ = op;
+    Ok(None)
   }
 }
-async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet) -> FsResult<Url> {
+async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet, ctx: &OpContext) -> FsResult<Url> {
   if !p.supported_ops().realpath {
     return Ok(url.clone());
   }
-  if let Some(res) = p.resolve_policy_url(url.clone()).await {
+  if let Some(res) = p.resolve_policy_url(url.clone(), ctx).await {
     return res;
   }
   let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
@@ -2202,7 +2226,7 @@ async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, 
     }
   };
   loop {
-    match p.realpath(cur.clone()).await {
+    match p.realpath(cur.clone(), ctx).await {
       Ok(r) => return Ok(finish(r.url, suf)),
       Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) && e.url.as_deref().is_none_or(|eu| pol.permits(eu, req)) => {
         let Some((par, leaf, _)) = split_parent_leaf(&cur) else {
@@ -2245,23 +2269,23 @@ async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url
     && let Some((par, leaf, tr)) = split_parent_leaf(url)
     && pol.permits(&par, req)
   {
-    let root = conf_root(Some(pol), &par, req);
-    let cp = with_conf(s_conf(root), canonicalize_for_policy(p, &par, pol, req)).await.map_err(map_err)?;
+    let ctx = op_ctx(conf_root(Some(pol), &par, req, op)?);
+    let cp = canonicalize_for_policy(p, &par, pol, req, &ctx).await.map_err(map_err)?;
     append_encoded_segments(&cp, &[leaf], tr)
   } else {
-    let root = conf_root(Some(pol), url, req);
-    with_conf(s_conf(root), canonicalize_for_policy(p, url, pol, req)).await.map_err(map_err)?
+    let ctx = op_ctx(conf_root(Some(pol), url, req, op)?);
+    canonicalize_for_policy(p, url, pol, req, &ctx).await.map_err(map_err)?
   };
   if !pol.permits(&c, req) {
     return Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {c}")));
   }
   Ok(c)
 }
-async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&str>, follow: bool) -> FsResult<()> {
+async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&str>, follow: bool, ctx: &OpContext) -> FsResult<()> {
   let Some(exp) = exp else {
     return Ok(());
   };
-  match_version(dest, stat_opt(dest, prov, follow).await?.as_ref(), exp, pref)
+  match_version(dest, stat_opt(dest, prov, follow, ctx).await?.as_ref(), exp, pref)
 }
 struct WalkDirFrame {
   url: Url,
@@ -2486,18 +2510,18 @@ impl Fs {
   }
   pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> {
     let u = self.resolve(p)?;
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true).await?;
-    with_conf(conf, m.provider.set_permissions(c, mode)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "set_permissions"))
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true).await?;
+    m.provider.set_permissions(c, mode, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "set_permissions"))
   }
   pub async fn mkdir(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
     let u = self.resolve(p)?;
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true).await?;
-    with_conf(conf, m.provider.mkdir(c, opts.recursive)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "mkdir"))
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true).await?;
+    m.provider.mkdir(c, opts.recursive, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "mkdir"))
   }
   pub async fn remove(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
     let u = self.resolve(p)?;
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.remove, "remove", false).await?;
-    match with_conf(conf, m.provider.remove(c, opts.recursive)).await {
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::WRITE, |o| o.remove, "remove", false).await?;
+    match m.provider.remove(c, opts.recursive, &ctx).await {
       Ok(()) => Ok(()),
       Err(e) if opts.force && e.code == FsErrorCode::NotFound => Ok(()),
       Err(e) => Err(self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "remove")),
@@ -2510,8 +2534,11 @@ impl Fs {
     let Ok(canon) = self.resolve_policy_url(m, url, FsPermissionSet::WRITE, op, false).await else {
       return false;
     };
-    let root = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE);
-    matches!(with_conf(s_conf(root), m.provider.stat(canon, false)).await, Err(e) if e.code == FsErrorCode::NotFound)
+    let Ok(root) = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE, op) else {
+      return false;
+    };
+    let ctx = op_ctx(root);
+    matches!(m.provider.stat(canon, false, &ctx).await, Err(e) if e.code == FsErrorCode::NotFound)
   }
   async fn copy_stream(&self, from: &Url, to: &Url) -> FsResult<u64> {
     let rd = self.open_read(from, None, None)?.await?;
@@ -2533,11 +2560,11 @@ impl Fs {
     }
     Ok(total.load(Ordering::Relaxed))
   }
-  async fn prep_pair(&self, src: (&Mount, &Url, FsPermissionSet), dst: (&Mount, &Url, FsPermissionSet), op: &str, fl: bool) -> FsResult<(Url, Url, LocalConfinement)> {
+  async fn prep_pair(&self, src: (&Mount, &Url, FsPermissionSet), dst: (&Mount, &Url, FsPermissionSet), op: &str, fl: bool) -> FsResult<(Url, Url, OpContext)> {
     let cf = self.resolve_policy_url(src.0, src.1, src.2, op, fl).await?;
     let ct = self.resolve_policy_url(dst.0, dst.1, dst.2, op, fl).await?;
-    let conf = d_conf(conf_root(self.policy.as_deref(), &cf, src.2), conf_root(self.policy.as_deref(), &ct, dst.2));
-    Ok((cf, ct, conf))
+    let ctx = OpContext::confined_pair(conf_root(self.policy.as_deref(), &cf, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.2, op)?);
+    Ok((cf, ct, ctx))
   }
   pub async fn copy(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<u64> {
     let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
@@ -2545,8 +2572,8 @@ impl Fs {
     self.check_policy(&to, FsPermissionSet::WRITE, "copy")?;
     let (sm, dm) = (self.route(&from)?, self.route(&to)?);
     if sm.id == dm.id && sm.provider.supported_ops().copy {
-      let (cf, ct, conf) = self.prep_pair((&sm, &from, FsPermissionSet::READ), (&dm, &to, FsPermissionSet::WRITE), "copy", true).await?;
-      return with_conf(conf, sm.provider.copy(cf, ct)).await.map_err(|e| self.redact_policy_err(e, &from, FsPermissionSet::READ, "copy"));
+      let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::READ), (&dm, &to, FsPermissionSet::WRITE), "copy", true).await?;
+      return sm.provider.copy(cf, ct, &ctx).await.map_err(|e| self.redact_policy_err(e, &from, FsPermissionSet::READ, "copy"));
     }
     self.copy_stream(&from, &to).await
   }
@@ -2559,18 +2586,18 @@ impl Fs {
     let m = self.route(&u)?;
     m.require_op(|o| o.symlink, "symlink", &u)?;
     let c = self.resolve_policy_url(&m, &u, FsPermissionSet::WRITE, "symlink", false).await?;
-    let conf = s_conf(conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE));
+    let ctx = op_ctx(conf_root(self.policy.as_deref(), &c, FsPermissionSet::WRITE, "symlink")?);
     if self.policy.is_some() {
       let parent = split_parent_leaf(&c).map_or_else(|| c.clone(), |(p, _, _)| p);
       let resolved = resolve_path(target.as_str(), Some(&parent))?;
       self.check_policy(&resolved, FsPermissionSet::READ, "symlink")?;
     }
-    with_conf(conf, m.provider.symlink(target, c)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "symlink"))
+    m.provider.symlink(target, c, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::WRITE, "symlink"))
   }
   pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> {
     let u = self.resolve(p)?;
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.read_link, "read_link", false).await?;
-    with_conf(conf, m.provider.read_link(c)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "read_link"))
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.read_link, "read_link", false).await?;
+    m.provider.read_link(c, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "read_link"))
   }
   fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount) -> BoxFuture<'a, FsResult<()>> {
     Box::pin(async move {
@@ -2613,13 +2640,13 @@ impl Fs {
       return res;
     }
     sm.require_op(|o| o.rename, "rename", &from)?;
-    let (cf, ct, conf) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", false).await?;
-    with_conf(conf, sm.provider.rename(cf, ct)).await
+    let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", false).await?;
+    sm.provider.rename(cf, ct, &ctx).await
   }
   pub async fn stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
     let u = self.resolve(p)?;
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "stat", opts.follow || is_trailing_dir(&u)).await?;
-    with_conf(conf, m.provider.stat(c, opts.follow)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "stat"))
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "stat", opts.follow || is_trailing_dir(&u)).await?;
+    m.provider.stat(c, opts.follow, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "stat"))
   }
   pub async fn exists(&self, p: impl Into<PathInput>) -> FsResult<bool> {
     match self.stat(p, StatOptions::default()).await {
@@ -2634,8 +2661,8 @@ impl Fs {
       return Err(fserr(FsErrorCode::InvalidPath, &url, format!("non-hierarchical {url}")));
     }
     ensure_trailing_slash(&mut url);
-    let (m, c, conf) = self.prep_confined(&url, FsPermissionSet::READ, |o| o.readdir, "readdir", true).await?;
-    let (mut st, mut out) = (with_conf(conf, m.provider.readdir(c)).await.map_err(|e| self.redact_policy_err(e, &url, FsPermissionSet::READ, "readdir"))?, Vec::new());
+    let (m, c, ctx) = self.prep_confined(&url, FsPermissionSet::READ, |o| o.readdir, "readdir", true).await?;
+    let (mut st, mut out) = (m.provider.readdir(c, &ctx).await.map_err(|e| self.redact_policy_err(e, &url, FsPermissionSet::READ, "readdir"))?, Vec::new());
     while let Some(item) = st.next().await {
       let e = item?;
       out.push(ReaddirEntry { name: e.name, entry_type: e.entry_type });
@@ -2700,15 +2727,15 @@ impl Fs {
     if !m.provider.supported_ops().realpath {
       return Ok(u);
     }
-    let direct_root = if m.provider.has_local_confinement() { conf_root(self.policy.as_deref(), &u, FsPermissionSet::READ) } else { None };
-    let (c, root) = if direct_root.is_some() {
-      (u.clone(), direct_root)
+    let direct_root = if m.provider.capabilities().local_confinement { conf_root(self.policy.as_deref(), &u, FsPermissionSet::READ, "realpath")? } else { None };
+    let (c, ctx) = if direct_root.is_some() {
+      (u.clone(), op_ctx(direct_root))
     } else {
       let c = self.resolve_policy_url(&m, &u, FsPermissionSet::READ, "realpath", true).await?;
-      let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
-      (c, root)
+      let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ, "realpath")?;
+      (c, op_ctx(root))
     };
-    let r = with_conf(s_conf(root), m.provider.realpath(c)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "realpath"))?.url;
+    let r = m.provider.realpath(c, &ctx).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "realpath"))?.url;
     self.check_policy(&r, FsPermissionSet::READ, "realpath")?;
     Ok(r)
   }
@@ -2743,24 +2770,24 @@ impl Fs {
   async fn resolve_policy_url(&self, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
     resolve_policy_url_with(self.policy.as_deref(), m, url, req, op, follow_leaf).await
   }
-  async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, LocalConfinement)> {
+  async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
     self.check_policy(url, req, name)?;
     let m = self.route(url)?;
     m.require_op(chk, name, url)?;
-    if m.provider.has_local_confinement()
-      && let Some(root) = conf_root(self.policy.as_deref(), url, req)
+    if m.provider.capabilities().local_confinement
+      && let Some(root) = conf_root(self.policy.as_deref(), url, req, name)?
     {
-      return Ok((m, url.clone(), s_conf(Some(root))));
+      return Ok((m, url.clone(), OpContext::confined(root)));
     }
     let c = self.resolve_policy_url(&m, url, req, name, fl).await?;
-    let root = conf_root(self.policy.as_deref(), &c, req);
-    Ok((m, c, s_conf(root)))
+    let root = conf_root(self.policy.as_deref(), &c, req, name)?;
+    Ok((m, c, op_ctx(root)))
   }
   pub async fn resolve_and_stat(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<ResolveAndStatResult> {
     let u = self.resolve(p)?;
     let fl = opts.follow || is_trailing_dir(&u);
-    let (m, c, conf) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "resolve_and_stat", fl).await?;
-    let res = with_conf(conf, m.provider.resolve_and_stat(c, fl)).await.map_err(|err| self.redact_policy_err(err, &u, FsPermissionSet::READ, "resolve_and_stat"))?;
+    let (m, c, ctx) = self.prep_confined(&u, FsPermissionSet::READ, |o| o.stat, "resolve_and_stat", fl).await?;
+    let res = m.provider.resolve_and_stat(c, fl, &ctx).await.map_err(|err| self.redact_policy_err(err, &u, FsPermissionSet::READ, "resolve_and_stat"))?;
     self.check_policy(&res.url, FsPermissionSet::READ, "resolve_and_stat")?;
     Ok(res)
   }
@@ -2774,7 +2801,7 @@ impl Fs {
       self.check_policy(u, FsPermissionSet::READ, "resolve_and_stat_batch")?;
       let m = self.route(u)?;
       m.require_op(|o| o.stat, "resolve_and_stat_batch", u)?;
-      routed.push((m, conf_root(self.policy.as_deref(), u, FsPermissionSet::READ)));
+      routed.push((m, conf_root(self.policy.as_deref(), u, FsPermissionSet::READ, "resolve_and_stat_batch")?));
     }
     let check_item = |item: Option<FsResult<ResolveAndStatResult>>, u: &Url| match item {
       Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
@@ -2804,7 +2831,8 @@ impl Fs {
         dispatch.extend_from_slice(slice);
         pre.resize_with(slice.len(), || Ok(()));
       }
-      let mut batch = if dispatch.is_empty() { Vec::new() } else { with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(&dispatch, opts)).await }.into_iter();
+      let ctx = op_ctx(root.clone());
+      let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_stat_batch(&dispatch, opts, &ctx).await }.into_iter();
       for (u, p) in slice.iter().zip(pre) {
         out.push(p.and_then(|()| check_item(batch.next(), u)));
       }
@@ -2824,18 +2852,18 @@ impl Fs {
     let (url, policy) = (url.clone(), self.policy.clone());
     Ok(async move {
       let p = mount.provider.as_ref();
-      let direct_root = if p.has_local_confinement() { conf_root(policy.as_deref(), &url, FsPermissionSet::READ) } else { None };
-      let (req_url, url, root) = if direct_root.is_some() {
-        (url.clone(), url, direct_root)
+      let direct_root = if caps.local_confinement { conf_root(policy.as_deref(), &url, FsPermissionSet::READ, "read")? } else { None };
+      let (req_url, url, ctx) = if direct_root.is_some() {
+        (url.clone(), url, op_ctx(direct_root))
       } else {
         let req_url = url.clone();
         let c = resolve_policy_url_with(policy.as_deref(), &mount, &url, FsPermissionSet::READ, "read", true).await?;
-        let root = conf_root(policy.as_deref(), &c, FsPermissionSet::READ);
-        (req_url, c, root)
+        let root = conf_root(policy.as_deref(), &c, FsPermissionSet::READ, "read")?;
+        (req_url, c, op_ctx(root))
       };
       let mut st = None;
       if if_match.is_some() && !native {
-        let s = with_conf(s_conf(root.clone()), p.stat(url.clone(), true)).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))?;
+        let s = p.stat(url.clone(), true, &ctx).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))?;
         if let Some(ref exp) = if_match {
           match_version(&url, Some(&s), exp, &mount.prefix)?;
         }
@@ -2845,7 +2873,7 @@ impl Fs {
       if caps.range != Some(RangeCapability::Signed) && (start.unwrap_or(0) < 0 || end.unwrap_or(0) < 0) {
         let s = match st {
           Some(s) => Some(s),
-          None if ops.stat => with_conf(s_conf(root.clone()), p.stat(url.clone(), true)).await.ok(),
+          None if ops.stat => p.stat(url.clone(), true, &ctx).await.ok(),
           None => None,
         };
         if let Some(sz) = s.filter(|s| s.entry_type == EntryType::File).map(|s| s.size) {
@@ -2853,9 +2881,7 @@ impl Fs {
           (start, end) = (Some(a.min(i64::MAX as u64) as i64), Some(b.min(i64::MAX as u64) as i64));
         }
       }
-      with_conf(s_conf(root), p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }))
-        .await
-        .map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))
+      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))
     })
   }
   async fn write_source(&self, url: &Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
@@ -2889,7 +2915,7 @@ impl Fs {
       WriteSource::Stream(s) => WriteBody::Stream(Arc::new(Mutex::new(StreamSlot { stream: Some(s), polled: false }))),
     };
     let mut fwd = WriteOptions { atomic: opts.atomic && !staged, if_match: native.then(|| opts.if_match.clone()).flatten(), ..opts.clone() };
-    if !staged && p.has_local_confinement() {
+    if !staged && caps.local_confinement {
       let direct_root = if let Some(pol) = self.policy.as_deref() {
         if opts.atomic {
           if is_hierarchical(url) && url.path().ends_with('/') {
@@ -2899,30 +2925,31 @@ impl Fs {
           if !pol.permits(&cand, FsPermissionSet::WRITE) {
             return Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied write() for {url}")));
           }
-          conf_root(Some(pol), &cand, FsPermissionSet::WRITE)
+          conf_root(Some(pol), &cand, FsPermissionSet::WRITE, "write")?
         } else {
-          conf_root(Some(pol), url, FsPermissionSet::WRITE)
+          conf_root(Some(pol), url, FsPermissionSet::WRITE, "write")?
         }
       } else {
         None
       };
-      if direct_root.is_some() {
-        return with_conf(s_conf(direct_root), p.write(url.clone(), body.take(), fwd)).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
+      if let Some(root) = direct_root {
+        let ctx = OpContext::confined(root);
+        return p.write(url.clone(), body.take(), fwd, &ctx).await.map_err(|e| self.redact_policy_err(e, url, FsPermissionSet::WRITE, "write"));
       }
     }
     let canon = self.resolve_policy_url(&mount, url, FsPermissionSet::WRITE, "write", true).await?;
+    let canon_ctx = op_ctx(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE, "write")?);
     if !staged && !(opts.exclusive && ops.realpath) {
       if opts.if_match.is_some() && !native {
-        check_ver(p, &mount.prefix, &canon, opts.if_match.as_deref(), true).await?;
+        check_ver(p, &mount.prefix, &canon, opts.if_match.as_deref(), true, &canon_ctx).await?;
         if is_hierarchical(&canon) && canon.path().ends_with('/') {
           return Err(fserr(FsErrorCode::IsADirectory, url, "expected file"));
         }
       }
-      return with_conf(s_conf(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE)), p.write(canon, body.take(), fwd)).await;
+      return p.write(canon, body.take(), fwd, &canon_ctx).await;
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
-    let canon_root = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE);
-    let (dest, stats) = match with_conf(s_conf(canon_root), resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive)).await {
+    let (dest, stats) = match resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive, &canon_ctx).await {
       Ok(v) => v,
       Err(err) => {
         if let Some(ref exp) = opts.if_match
@@ -2943,9 +2970,10 @@ impl Fs {
     if opts.exclusive && stats.is_some() {
       return Err(fserr(FsErrorCode::AlreadyExists, &dest, "file exists"));
     }
-    let dest_root = conf_root(self.policy.as_deref(), &dest, FsPermissionSet::WRITE);
+    let dest_root = conf_root(self.policy.as_deref(), &dest, FsPermissionSet::WRITE, "write")?;
+    let dest_ctx = op_ctx(dest_root.clone());
     if !staged {
-      return with_conf(s_conf(dest_root), p.write(dest, body.take(), fwd)).await;
+      return p.write(dest, body.take(), fwd, &dest_ctx).await;
     }
     if let Some(ref s) = stats {
       if s.entry_type != EntryType::File {
@@ -2963,8 +2991,9 @@ impl Fs {
       if !owns(&cand) {
         return unsup(url, "cannot stage in mount");
       }
-      let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE).or_else(|| dest_root.clone());
-      match with_conf(s_conf(tr.clone()), p.write(cand.clone(), body.take(), fwd.clone())).await {
+      let tr = conf_root(self.policy.as_deref(), &cand, FsPermissionSet::WRITE, "write")?;
+      let tr_ctx = op_ctx(tr.clone());
+      match p.write(cand.clone(), body.take(), fwd.clone(), &tr_ctx).await {
         Ok(_) => {
           (temp, temp_root) = (Some(cand), tr);
           break;
@@ -2975,18 +3004,19 @@ impl Fs {
           }
         }
         Err(e) => {
-          let _ = with_conf(s_conf(tr), p.remove(cand, false)).await;
+          let _ = p.remove(cand, false, &tr_ctx).await;
           return Err(e);
         }
       }
     }
     let temp = temp.unwrap();
+    let rename_ctx = OpContext::confined_pair(temp_root.clone(), dest_root);
     let commit: FsResult<WriteResult> = async {
       for r in 0.. {
         if opts.if_match.is_some() {
-          with_conf(s_conf(dest_root.clone()), check_ver(p, &mount.prefix, &dest, opts.if_match.as_deref(), false)).await?;
+          check_ver(p, &mount.prefix, &dest, opts.if_match.as_deref(), false, &dest_ctx).await?;
         }
-        match with_conf(d_conf(temp_root.clone(), dest_root.clone()), p.rename(temp.clone(), dest.clone())).await {
+        match p.rename(temp.clone(), dest.clone(), &rename_ctx).await {
           Ok(()) => return Ok(WriteResult::default()),
           Err(e) if r < RENAME_RETRIES && e.code == FsErrorCode::Busy => sleep_ms(20 * (r as u64 + 1)).await,
           Err(e) => return Err(e),
@@ -2996,7 +3026,8 @@ impl Fs {
     }
     .await;
     if commit.is_err() {
-      let _ = with_conf(s_conf(temp_root), p.remove(temp, false)).await;
+      let temp_ctx = op_ctx(temp_root);
+      let _ = p.remove(temp, false, &temp_ctx).await;
     }
     commit
   }

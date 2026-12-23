@@ -173,7 +173,7 @@ async fn local_readdir_eager_errors_before_polling() {
   if let Some(unreadable_dir) = std::env::var_os("CORDIS_FS_TEST_UNREADABLE_DIR") {
     let path = std::path::PathBuf::from(unreadable_dir);
     let url = Url::from_directory_path(&path).expect("unreadable dir url");
-    let err = provider.readdir(url).await.err().expect("unreadable dir should fail eagerly as unprivileged user");
+    let err = provider.readdir(url, &cordis_fs::OpContext::unconfined()).await.err().expect("unreadable dir should fail eagerly as unprivileged user");
     assert_eq!(err.code, FsErrorCode::PermissionDenied);
     return;
   }
@@ -182,15 +182,15 @@ async fn local_readdir_eager_errors_before_polling() {
   std::fs::write(dir.path().join("file.txt"), "hello").unwrap();
 
   // Missing directory fails eagerly before returning a stream
-  let err = provider.readdir(dir.url("does-not-exist/")).await.err().expect("missing dir should fail eagerly");
+  let err = provider.readdir(dir.url("does-not-exist/"), &cordis_fs::OpContext::unconfined()).await.err().expect("missing dir should fail eagerly");
   assert_eq!(err.code, FsErrorCode::NotFound);
 
   // Regular file fails eagerly with NotADirectory
-  let err = provider.readdir(dir.url("file.txt")).await.err().expect("file path should fail eagerly");
+  let err = provider.readdir(dir.url("file.txt"), &cordis_fs::OpContext::unconfined()).await.err().expect("file path should fail eagerly");
   assert_eq!(err.code, FsErrorCode::NotADirectory);
 
   // Invalid URL scheme fails eagerly with InvalidPath
-  let err = provider.readdir(Url::parse("memory:///tmp/").unwrap()).await.err().expect("non-file URL should fail eagerly");
+  let err = provider.readdir(Url::parse("memory:///tmp/").unwrap(), &cordis_fs::OpContext::unconfined()).await.err().expect("non-file URL should fail eagerly");
   assert_eq!(err.code, FsErrorCode::InvalidPath);
 
   // Unreadable directory fails eagerly with PermissionDenied on Unix (both non-root and root)
@@ -206,7 +206,7 @@ async fn local_readdir_eager_errors_before_polling() {
     std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
     let _restore = crate::common::ModeRestore(secret.clone(), 0o755);
 
-    match provider.readdir(dir.url("no-read/")).await {
+    match provider.readdir(dir.url("no-read/"), &cordis_fs::OpContext::unconfined()).await {
       Err(err) => assert_eq!(err.code, FsErrorCode::PermissionDenied),
       Ok(_) => {
         // Running with DAC bypass (e.g. uid 0 / CAP_DAC_OVERRIDE): re-exec this test
@@ -251,7 +251,7 @@ async fn local_readdir_lazy_batched_streaming_and_early_drop() {
   let provider = LocalFs::new();
 
   // 1. Full batched scan spans multiple 128-entry batches and preserves entry types.
-  let mut stream = provider.readdir(dir.url("")).await.unwrap();
+  let mut stream = provider.readdir(dir.url(""), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let mut seen = HashMap::new();
   while let Some(item) = stream.next().await {
     let entry = item.unwrap();
@@ -269,10 +269,10 @@ async fn local_readdir_lazy_batched_streaming_and_early_drop() {
   assert_eq!(seen.get("link.txt"), Some(&EntryType::Symlink));
 
   // 2. Dropping the stream before polling and after polling 1 entry works cleanly.
-  let unpolled = provider.readdir(dir.url("")).await.unwrap();
+  let unpolled = provider.readdir(dir.url(""), &cordis_fs::OpContext::unconfined()).await.unwrap();
   drop(unpolled);
 
-  let mut early = provider.readdir(dir.url("")).await.unwrap();
+  let mut early = provider.readdir(dir.url(""), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let first = early.next().await.expect("first entry").unwrap();
   assert!(!first.name.is_empty());
   drop(early);
@@ -295,7 +295,7 @@ async fn local_readdir_mid_batch_error_yields_preceding_entries_then_terminates(
   std::fs::write(dir.path().join(bad_name), b"bad").unwrap();
 
   let provider = LocalFs::new();
-  let mut stream = provider.readdir(dir.url("")).await.unwrap();
+  let mut stream = provider.readdir(dir.url(""), &cordis_fs::OpContext::unconfined()).await.unwrap();
 
   let mut saw_error = false;
   while let Some(item) = stream.next().await {
@@ -327,7 +327,7 @@ async fn local_regular_file_persistent_streaming_range_and_early_drop() {
   let url = dir.url("large.bin");
 
   // 1. Full multi-chunk async streaming read
-  let res = provider.read(url.clone(), ReadOptions::default()).await.unwrap();
+  let res = provider.read(url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert!(res.version.is_some());
   let mut stream = res.stream;
   let mut collected = Vec::with_capacity(total_len);
@@ -344,7 +344,7 @@ async fn local_regular_file_persistent_streaming_range_and_early_drop() {
   // 2. Ranged read spanning multiple 256 KiB chunk boundaries
   let range_start = 200_000usize;
   let range_end = 900_000usize;
-  let res = provider.read(url.clone(), ReadOptions { start: Some(range_start as i64), end: Some(range_end as i64), if_match: None }).await.unwrap();
+  let res = provider.read(url.clone(), ReadOptions { start: Some(range_start as i64), end: Some(range_end as i64), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let mut stream = res.stream;
   let mut ranged = Vec::with_capacity(range_end - range_start);
   let mut range_chunks = 0usize;
@@ -357,10 +357,10 @@ async fn local_regular_file_persistent_streaming_range_and_early_drop() {
 
   // 3. Early drop before polling and after first chunk cancels persistent reader cleanly
   for _ in 0..8 {
-    let unpolled = provider.read(url.clone(), ReadOptions::default()).await.unwrap();
+    let unpolled = provider.read(url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
     drop(unpolled);
 
-    let mut early = provider.read(url.clone(), ReadOptions::default()).await.unwrap().stream;
+    let mut early = provider.read(url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream;
     let first = early.next().await.expect("first chunk must be present").unwrap();
     assert_eq!(first, &expected[..first.len()]);
     drop(early);
@@ -381,10 +381,14 @@ async fn local_fifo_rejects_unbounded_reads_without_blocking() {
   let fifo_url = dir.url("stream.fifo");
 
   // Without any writer peer open, LocalFs::read fails immediately with NotSupported.
-  let err = tokio::time::timeout(Duration::from_secs(2), provider.read(fifo_url.clone(), ReadOptions::default())).await.expect("FIFO read must not block").err().expect("FIFO read must fail");
+  let err = tokio::time::timeout(Duration::from_secs(2), provider.read(fifo_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()))
+    .await
+    .expect("FIFO read must not block")
+    .err()
+    .expect("FIFO read must fail");
   assert_eq!(err.code, FsErrorCode::NotSupported);
 
-  let err2 = tokio::time::timeout(Duration::from_secs(2), provider.read(fifo_url, ReadOptions { start: Some(300_000), end: None, if_match: None }))
+  let err2 = tokio::time::timeout(Duration::from_secs(2), provider.read(fifo_url, ReadOptions { start: Some(300_000), end: None, if_match: None }, &cordis_fs::OpContext::unconfined()))
     .await
     .expect("FIFO range read must not block")
     .err()
@@ -405,7 +409,7 @@ async fn read_small_exact_and_multi_chunk_files_with_ranges() {
   std::fs::write(&small_path, &small_data).unwrap();
   let small_url = Url::from_file_path(&small_path).unwrap();
 
-  let res = fs.read(small_url.clone(), ReadOptions::default()).await.unwrap();
+  let res = fs.read(small_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
   assert_eq!(chunks.len(), 1);
   assert_eq!(chunks[0], small_data);
@@ -416,7 +420,7 @@ async fn read_small_exact_and_multi_chunk_files_with_ranges() {
   std::fs::write(&exact_path, &exact_data).unwrap();
   let exact_url = Url::from_file_path(&exact_path).unwrap();
 
-  let res = fs.read(exact_url, ReadOptions::default()).await.unwrap();
+  let res = fs.read(exact_url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
   assert_eq!(chunks.len(), 1);
   assert_eq!(chunks[0].len(), CHUNK_SIZE);
@@ -429,7 +433,7 @@ async fn read_small_exact_and_multi_chunk_files_with_ranges() {
   std::fs::write(&large_path, &large_data).unwrap();
   let large_url = Url::from_file_path(&large_path).unwrap();
 
-  let res = fs.read(large_url.clone(), ReadOptions::default()).await.unwrap();
+  let res = fs.read(large_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
   assert_eq!(chunks.len(), 3);
   assert_eq!(chunks[0].len(), CHUNK_SIZE);
@@ -439,13 +443,13 @@ async fn read_small_exact_and_multi_chunk_files_with_ranges() {
   assert_eq!(combined, large_data);
 
   // 4. Range read fitting in one chunk on a large file yields a single chunk.
-  let res = fs.read(large_url.clone(), ReadOptions { start: Some(100), end: Some(100 + 8192), if_match: None }).await.unwrap();
+  let res = fs.read(large_url.clone(), ReadOptions { start: Some(100), end: Some(100 + 8192), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
   assert_eq!(chunks.len(), 1);
   assert_eq!(chunks[0], large_data[100..8292]);
 
   // 5. Range read spanning multiple chunks on a large file.
-  let res = fs.read(large_url, ReadOptions { start: Some(1000), end: Some((CHUNK_SIZE + 5000) as i64), if_match: None }).await.unwrap();
+  let res = fs.read(large_url, ReadOptions { start: Some(1000), end: Some((CHUNK_SIZE + 5000) as i64), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect::<Vec<_>>().await;
   assert_eq!(chunks.len(), 2);
   assert_eq!(chunks[0].len(), CHUNK_SIZE);
@@ -464,15 +468,15 @@ async fn realpath_existing_file_dir_and_trailing_sep() {
 
   let fs = LocalFs::new();
   let file_url = Url::from_file_path(&file_path).unwrap();
-  let res = fs.realpath(file_url).await.unwrap();
+  let res = fs.realpath(file_url, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(res.url.to_file_path().unwrap(), std::fs::canonicalize(&file_path).unwrap());
 
   let dir_url = Url::from_directory_path(&sub_dir).unwrap();
-  let res = fs.realpath(dir_url).await.unwrap();
+  let res = fs.realpath(dir_url, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(res.url.to_file_path().unwrap(), std::fs::canonicalize(&sub_dir).unwrap());
 
   let file_with_slash = Url::parse(&format!("{}/", Url::from_file_path(&file_path).unwrap())).unwrap();
-  let err = fs.realpath(file_with_slash).await.unwrap_err();
+  let err = fs.realpath(file_with_slash, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
 }
 
@@ -486,7 +490,7 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
 
   let fs = LocalFs::new();
   let file_url = Url::from_file_path(&file_path).unwrap();
-  let res = fs.resolve_and_stat(file_url.clone(), true).await.unwrap();
+  let res = fs.resolve_and_stat(file_url.clone(), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(res.url.to_file_path().unwrap(), std::fs::canonicalize(&file_path).unwrap());
   assert_eq!(res.stats.entry_type, EntryType::File);
   assert_eq!(res.stats.size, 11);
@@ -494,19 +498,19 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
 
   // Directory with trailing slash succeeds
   let dir_url = Url::from_directory_path(&sub_dir).unwrap();
-  let dir_res = fs.resolve_and_stat(dir_url, true).await.unwrap();
+  let dir_res = fs.resolve_and_stat(dir_url, true, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(dir_res.url.to_file_path().unwrap(), std::fs::canonicalize(&sub_dir).unwrap());
   assert_eq!(dir_res.stats.entry_type, EntryType::Directory);
 
   // File with trailing slash fails with NotADirectory
   let file_with_slash = Url::parse(&format!("{file_url}/")).unwrap();
-  let err = fs.resolve_and_stat(file_with_slash, true).await.unwrap_err();
+  let err = fs.resolve_and_stat(file_with_slash, true, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotADirectory);
 
   // Missing file returns NotFound with canonical parent in error URL
   let missing_path = sub_dir.join("missing.txt");
   let missing_url = Url::from_file_path(&missing_path).unwrap();
-  let err = fs.resolve_and_stat(missing_url, true).await.unwrap_err();
+  let err = fs.resolve_and_stat(missing_url, true, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotFound);
   assert_eq!(err.url.unwrap().to_file_path().unwrap(), std::fs::canonicalize(&sub_dir).unwrap().join("missing.txt"));
 
@@ -519,25 +523,25 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
     let link_path = dir.path().join("alias.txt");
     symlink("sub/hello.txt", &link_path).unwrap();
     let link_url = Url::from_file_path(&link_path).unwrap();
-    let link_res = fs.resolve_and_stat(link_url.clone(), true).await.unwrap();
+    let link_res = fs.resolve_and_stat(link_url.clone(), true, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(link_res.url.to_file_path().unwrap(), std::fs::canonicalize(&file_path).unwrap());
     assert_eq!(link_res.stats.size, 11);
 
     // follow: false on symlink to file returns EntryType::Symlink at canonical parent + leaf
-    let link_nofollow = fs.resolve_and_stat(link_url.clone(), false).await.unwrap();
+    let link_nofollow = fs.resolve_and_stat(link_url.clone(), false, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(link_nofollow.url.to_file_path().unwrap(), canon_dir.join("alias.txt"));
     assert_eq!(link_nofollow.stats.entry_type, EntryType::Symlink);
 
     // Trailing slash on symlink to file fails with NotADirectory even when follow is false
     let link_with_slash = Url::parse(&format!("{link_url}/")).unwrap();
-    let err = fs.resolve_and_stat(link_with_slash, false).await.unwrap_err();
+    let err = fs.resolve_and_stat(link_with_slash, false, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotADirectory);
 
     let dir_link = dir.path().join("sub-link");
     symlink("sub", &dir_link).unwrap();
     let dir_link_url = Url::from_file_path(&dir_link).unwrap();
     // follow: false on symlink to directory returns EntryType::Symlink
-    let dir_link_nofollow = fs.resolve_and_stat(dir_link_url, false).await.unwrap();
+    let dir_link_nofollow = fs.resolve_and_stat(dir_link_url, false, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(dir_link_nofollow.url.to_file_path().unwrap(), canon_dir.join("sub-link"));
     assert_eq!(dir_link_nofollow.stats.entry_type, EntryType::Symlink);
 
@@ -545,7 +549,7 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
     let dangling_link = dir.path().join("dangling.txt");
     symlink("sub/does-not-exist.txt", &dangling_link).unwrap();
     let dangling_url = Url::from_file_path(&dangling_link).unwrap();
-    let dangling_nofollow = fs.resolve_and_stat(dangling_url, false).await.unwrap();
+    let dangling_nofollow = fs.resolve_and_stat(dangling_url, false, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(dangling_nofollow.url.to_file_path().unwrap(), canon_dir.join("dangling.txt"));
     assert_eq!(dangling_nofollow.stats.entry_type, EntryType::Symlink);
 
@@ -553,18 +557,18 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
     let nested_link = sub_dir.join("nested-link");
     symlink("hello.txt", &nested_link).unwrap();
     let nested_via_dir_link = Url::from_file_path(dir_link.join("nested-link")).unwrap();
-    let nested_res = fs.resolve_and_stat(nested_via_dir_link, false).await.unwrap();
+    let nested_res = fs.resolve_and_stat(nested_via_dir_link, false, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(nested_res.url.to_file_path().unwrap(), canon_sub.join("nested-link"));
     assert_eq!(nested_res.stats.entry_type, EntryType::Symlink);
 
     let missing_in_link = Url::from_file_path(dir_link.join("nope.txt")).unwrap();
-    let err = fs.resolve_and_stat(missing_in_link.clone(), true).await.unwrap_err();
+    let err = fs.resolve_and_stat(missing_in_link.clone(), true, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotFound);
     assert_eq!(err.url.unwrap().to_file_path().unwrap(), canon_sub.join("nope.txt"));
 
     // follow: false on missing entry under missing parent resolves missing parent only
     let missing_deep = Url::from_file_path(dir_link.join("missing_parent").join("leaf.txt")).unwrap();
-    let err = fs.resolve_and_stat(missing_deep, false).await.unwrap_err();
+    let err = fs.resolve_and_stat(missing_deep, false, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::NotFound);
     assert_eq!(err.url.unwrap().to_file_path().unwrap(), canon_sub.join("missing_parent").join("leaf.txt"));
   }
@@ -614,7 +618,7 @@ async fn local_fs_direct_append_and_atomic_writes_with_sync_flag() {
   // Direct provider call with TransferOptions { sync: true, .. }
   let prov_path = dir.path().join("provider-sync.txt");
   let prov_url = Url::from_file_path(&prov_path).unwrap();
-  local.write(prov_url, bytes_stream(b"provider-synced".to_vec()), TransferOptions { sync: true, ..Default::default() }).await.unwrap();
+  local.write(prov_url, bytes_stream(b"provider-synced".to_vec()), TransferOptions { sync: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(std::fs::read_to_string(&prov_path).unwrap(), "provider-synced");
 
   // Ensure no leftover temporary staging files exist in the directory.
@@ -700,7 +704,7 @@ async fn local_read_bounds_buffer_to_file_len_and_handles_empty_eof_and_if_match
   std::fs::write(&small_path, small_data).unwrap();
   let small_url = Url::from_file_path(&small_path).unwrap();
 
-  let res = fs.read(small_url.clone(), ReadOptions::default()).await.unwrap();
+  let res = fs.read(small_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let ver = res.version.clone().expect("small file version");
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert_eq!(chunks.len(), 1);
@@ -711,30 +715,30 @@ async fn local_read_bounds_buffer_to_file_len_and_handles_empty_eof_and_if_match
   let empty_path = dir.path().join("empty.txt");
   std::fs::write(&empty_path, b"").unwrap();
   let empty_url = Url::from_file_path(&empty_path).unwrap();
-  let res = fs.read(empty_url, ReadOptions::default()).await.unwrap();
+  let res = fs.read(empty_url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert!(res.version.is_some());
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert!(chunks.is_empty());
 
   // 3. Ranged read with end past EOF clamps to meta.len() and allocates exact remaining size.
-  let res = fs.read(small_url.clone(), ReadOptions { start: Some(6), end: Some(10_000), if_match: None }).await.unwrap();
+  let res = fs.read(small_url.clone(), ReadOptions { start: Some(6), end: Some(10_000), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert_eq!(chunks.len(), 1);
   assert_eq!(chunks[0], &small_data[6..]);
   assert_eq!(chunks[0].capacity(), small_data.len() - 6);
 
   // 4. Ranged read with start >= meta.len() returns empty stream with version.
-  let res = fs.read(small_url.clone(), ReadOptions { start: Some(100), end: Some(200), if_match: None }).await.unwrap();
+  let res = fs.read(small_url.clone(), ReadOptions { start: Some(100), end: Some(200), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(res.version.as_deref(), Some(ver.as_str()));
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert!(chunks.is_empty());
 
   // 5. Conditional if_match succeeds on matching version and fails on mismatch.
-  let res = fs.read(small_url.clone(), ReadOptions { start: None, end: None, if_match: Some(ver) }).await.unwrap();
+  let res = fs.read(small_url.clone(), ReadOptions { start: None, end: None, if_match: Some(ver) }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let data = cordis_fs::collect_stream(res.stream).await.unwrap();
   assert_eq!(data, small_data);
 
-  let err = fs.read(small_url, ReadOptions { start: None, end: None, if_match: Some("stale-version".into()) }).await.err().expect("expected VersionMismatch");
+  let err = fs.read(small_url, ReadOptions { start: None, end: None, if_match: Some("stale-version".into()) }, &cordis_fs::OpContext::unconfined()).await.err().expect("expected VersionMismatch");
   assert_eq!(err.code, FsErrorCode::VersionMismatch);
 }
 
@@ -904,14 +908,14 @@ async fn local_fs_unix_eloop_maps_to_invalid_path() {
   let fs = LocalFs::new();
 
   // Following a symlink loop triggers kernel ELOOP -> FsErrorCode::InvalidPath.
-  let stat_err = fs.stat(loop_url.clone(), true).await.unwrap_err();
+  let stat_err = fs.stat(loop_url.clone(), true, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(stat_err.code, FsErrorCode::InvalidPath);
 
-  let read_err = fs.read(loop_url.clone(), ReadOptions::default()).await.err().expect("reading symlink loop must fail");
+  let read_err = fs.read(loop_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.err().expect("reading symlink loop must fail");
   assert_eq!(read_err.code, FsErrorCode::InvalidPath);
 
   // Non-following stat still inspects the symlink entry itself.
-  let nofollow = fs.stat(loop_url, false).await.unwrap();
+  let nofollow = fs.stat(loop_url, false, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(nofollow.entry_type, EntryType::Symlink);
 }
 
@@ -967,7 +971,10 @@ async fn local_fs_advertises_and_executes_native_atomic_writes() {
 
   // Trailing slash and existing directory are rejected with IsADirectory.
   let trailing = Url::parse(&format!("{target_url}/")).unwrap();
-  assert_eq!(local.write(trailing, bytes_stream(b"x".to_vec()), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(
+    local.write(trailing, bytes_stream(b"x".to_vec()), WriteOptions { atomic: true, ..WriteOptions::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap_err().code,
+    FsErrorCode::IsADirectory
+  );
   let dir_url = Url::from_directory_path(&allowed).unwrap();
   assert_eq!(fs.write_file(&dir_url, b"x".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 
@@ -1094,10 +1101,16 @@ async fn local_fs_exclusive_atomic_write_does_not_follow_leaf_symlinks() {
   let live_url = Url::from_file_path(&live_link).unwrap();
   let dir_link_url = Url::from_file_path(&dir_link).unwrap();
 
-  assert_eq!(local.write(dangling_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(
+    local.write(dangling_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code,
+    FsErrorCode::AlreadyExists
+  );
   assert!(!dangling_target.exists(), "direct LocalFs exclusive atomic write must not create dangling symlink target");
-  assert_eq!(local.write(live_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
-  assert_eq!(local.write(dir_link_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(local.write(live_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(
+    local.write(dir_link_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone(), &cordis_fs::OpContext::unconfined()).await.unwrap_err().code,
+    FsErrorCode::AlreadyExists
+  );
 
   assert_eq!(fs.write_file(&dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert!(!dangling_target.exists(), "unconfined exclusive atomic write must not create dangling symlink target");
@@ -1238,23 +1251,33 @@ async fn local_fs_fifo_reads_and_writes_nonblocking_and_version_mismatch() {
   let deadline = Duration::from_secs(2);
 
   // 1. Unconfined direct LocalFs reads and writes without a peer must never block.
-  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions::default())).await.expect("unconfined FIFO read timed out").err().expect("FIFO read must fail");
+  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()))
+    .await
+    .expect("unconfined FIFO read timed out")
+    .err()
+    .expect("FIFO read must fail");
   assert_eq!(err.code, FsErrorCode::NotSupported);
 
-  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions { if_match: Some("v1".into()), ..Default::default() }))
+  let err = tokio::time::timeout(deadline, local.read(fifo_url.clone(), ReadOptions { if_match: Some("v1".into()), ..Default::default() }, &cordis_fs::OpContext::unconfined()))
     .await
     .expect("unconfined FIFO conditional read timed out")
     .err()
     .expect("FIFO conditional read must fail");
   assert_eq!(err.code, FsErrorCode::VersionMismatch);
 
-  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions::default())).await.expect("unconfined FIFO write timed out").unwrap_err();
+  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions::default(), &cordis_fs::OpContext::unconfined()))
+    .await
+    .expect("unconfined FIFO write timed out")
+    .unwrap_err();
   assert_eq!(err.code, FsErrorCode::NotSupported);
 
-  let err = tokio::time::timeout(deadline, local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions { if_match: Some("v1".into()), ..Default::default() }))
-    .await
-    .expect("unconfined FIFO conditional write timed out")
-    .unwrap_err();
+  let err = tokio::time::timeout(
+    deadline,
+    local.write(fifo_url.clone(), bytes_stream(b"abc".to_vec()), TransferOptions { if_match: Some("v1".into()), ..Default::default() }, &cordis_fs::OpContext::unconfined()),
+  )
+  .await
+  .expect("unconfined FIFO conditional write timed out")
+  .unwrap_err();
   assert_eq!(err.code, FsErrorCode::VersionMismatch);
 
   // 2. Confined FIFO reads and writes (direct and via in-root symlink) must not block.
@@ -1384,7 +1407,7 @@ async fn local_fs_read_batched_256k_chunks_and_early_drop() {
   std::fs::write(&file_path, &data).unwrap();
   let file_url = Url::from_file_path(&file_path).unwrap();
 
-  let res = fs.read(file_url.clone(), ReadOptions::default()).await.unwrap();
+  let res = fs.read(file_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert_eq!(chunks.len(), 7);
   for c in &chunks[..6] {
@@ -1397,7 +1420,7 @@ async fn local_fs_read_batched_256k_chunks_and_early_drop() {
   // Ranged read across > 4 chunks preserves 256 KiB chunk contract.
   let start = 500usize;
   let end = start + CHUNK_SIZE * 5 + 1000;
-  let res = fs.read(file_url.clone(), ReadOptions { start: Some(start as i64), end: Some(end as i64), if_match: None }).await.unwrap();
+  let res = fs.read(file_url.clone(), ReadOptions { start: Some(start as i64), end: Some(end as i64), if_match: None }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   let chunks: Vec<Vec<u8>> = res.stream.map(|r| r.unwrap()).collect().await;
   assert_eq!(chunks.len(), 6);
   for c in &chunks[..5] {
@@ -1408,13 +1431,13 @@ async fn local_fs_read_batched_256k_chunks_and_early_drop() {
   assert_eq!(combined, data[start..end]);
 
   // Early drop after 1 chunk and after 2 chunks cancels cleanly.
-  let mut s1 = fs.read(file_url.clone(), ReadOptions::default()).await.unwrap().stream;
+  let mut s1 = fs.read(file_url.clone(), ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream;
   let c0 = s1.next().await.unwrap().unwrap();
   assert_eq!(c0.len(), CHUNK_SIZE);
   assert_eq!(c0, data[..CHUNK_SIZE]);
   drop(s1);
 
-  let mut s2 = fs.read(file_url, ReadOptions::default()).await.unwrap().stream;
+  let mut s2 = fs.read(file_url, ReadOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap().stream;
   assert_eq!(s2.next().await.unwrap().unwrap(), data[..CHUNK_SIZE]);
   assert_eq!(s2.next().await.unwrap().unwrap(), data[CHUNK_SIZE..CHUNK_SIZE * 2]);
   drop(s2);
@@ -1435,7 +1458,7 @@ async fn local_fs_write_batched_multi_chunk_and_exclusive_error_cleanup() {
     let target = dir.path().join(name);
     let url = Url::from_file_path(&target).unwrap();
     let stream: ByteStream = Box::pin(futures_util::stream::iter(small_chunks.clone().into_iter().map(Ok)));
-    local.write(url, stream, TransferOptions { sync, ..Default::default() }).await.unwrap();
+    local.write(url, stream, TransferOptions { sync, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
     assert_eq!(std::fs::read(&target).unwrap(), expected_512k);
   }
 
@@ -1444,7 +1467,7 @@ async fn local_fs_write_batched_multi_chunk_and_exclusive_error_cleanup() {
   let expected_tail: Vec<u8> = tail_chunks.iter().flatten().copied().collect();
   let tail_path = dir.path().join("small-tail.bin");
   let tail_stream: ByteStream = Box::pin(futures_util::stream::iter(tail_chunks.into_iter().map(Ok)));
-  local.write(Url::from_file_path(&tail_path).unwrap(), tail_stream, TransferOptions { sync: true, ..Default::default() }).await.unwrap();
+  local.write(Url::from_file_path(&tail_path).unwrap(), tail_stream, TransferOptions { sync: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(std::fs::read(&tail_path).unwrap(), expected_tail);
 
   // 3. Mixed large (>= CHUNK_SIZE) and small chunks preserve exact byte order.
@@ -1452,14 +1475,14 @@ async fn local_fs_write_batched_multi_chunk_and_exclusive_error_cleanup() {
   let expected_mixed: Vec<u8> = mixed_chunks.iter().flatten().copied().collect();
   let mixed_path = dir.path().join("mixed-chunks.bin");
   let mixed_stream: ByteStream = Box::pin(futures_util::stream::iter(mixed_chunks.into_iter().map(Ok)));
-  local.write(Url::from_file_path(&mixed_path).unwrap(), mixed_stream, TransferOptions::default()).await.unwrap();
+  local.write(Url::from_file_path(&mixed_path).unwrap(), mixed_stream, TransferOptions::default(), &cordis_fs::OpContext::unconfined()).await.unwrap();
   assert_eq!(std::fs::read(&mixed_path).unwrap(), expected_mixed);
 
   // 4. Exclusive multi-chunk write that fails mid-stream cleans up the partial file via unlink_if_inode.
   let excl_path = dir.path().join("exclusive-fail.bin");
   let fail_stream: ByteStream =
     Box::pin(futures_util::stream::iter(vec![Ok(vec![0x11u8; 4096]), Ok(vec![0x22u8; CHUNK_SIZE]), Err(FsError::new(FsErrorCode::Unknown, None, "injected stream failure"))]));
-  let err = local.write(Url::from_file_path(&excl_path).unwrap(), fail_stream, TransferOptions { exclusive: true, ..Default::default() }).await.unwrap_err();
+  let err = local.write(Url::from_file_path(&excl_path).unwrap(), fail_stream, TransferOptions { exclusive: true, ..Default::default() }, &cordis_fs::OpContext::unconfined()).await.unwrap_err();
   assert_eq!(err.code, FsErrorCode::Unknown);
   assert!(!excl_path.exists(), "failed exclusive multi-chunk write must unlink partial file");
 }

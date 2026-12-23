@@ -209,8 +209,8 @@ mod imp {
     watcher::watch_path,
   };
   use crate::{
-    BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, RangeCapability, ReadOptions, ReadResult,
-    RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, error::fserr, fs::current_local_confinement, path::ensure_trailing_slash,
+    BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntry, DirEntryStream, EntryType, FsError, FsErrorCode, FsProvider, FsResult, OpContext, RangeCapability, ReadOptions, ReadResult,
+    RealpathResult, ResolveAndStatResult, Stats, SupportedOps, TransferOptions, WatchDisposer, Watcher, WriteResult, error::fserr, path::ensure_trailing_slash,
   };
   #[cfg(unix)]
   use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -431,7 +431,7 @@ mod imp {
     dev_ino: (u64, u64),
   }
   impl ConfinedDir {
-    pub(super) fn open(root: &Path, url: &Url, op: Op) -> FsResult<Self> {
+    fn open(root: &Path, url: &Url, op: Op) -> FsResult<Self> {
       let dir = open_dir_nofollow(root).map_err(|e| map_conf_err(e, url, op))?;
       let canon_root = std::fs::canonicalize(root).map_err(|e| map_conf_err(e, url, op))?;
       #[cfg(unix)]
@@ -450,7 +450,7 @@ mod imp {
         dev_ino,
       })
     }
-    pub(super) fn is_still_valid(&self) -> bool {
+    fn is_still_valid(&self) -> bool {
       for anc in self.root.ancestors().filter(|a| !a.as_os_str().is_empty()) {
         let Ok(m) = std::fs::symlink_metadata(anc) else {
           return false;
@@ -474,7 +474,7 @@ mod imp {
   #[derive(Debug, Default)]
   pub(super) struct RootCache(RwLock<HashMap<PathBuf, Arc<ConfinedDir>>>);
   impl RootCache {
-    pub(super) fn get_or_open(&self, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
+    fn get_or_open(&self, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
       if let Some(vd) = read(&self.0).get(root).cloned()
         && vd.is_still_valid()
       {
@@ -1368,13 +1368,17 @@ mod imp {
 
   impl FsProvider for LocalFs {
     fn capabilities(&self) -> Capabilities {
-      Capabilities { range: Some(RangeCapability::Unsigned), atomic: true, exclusive: true, conditional: ConditionalCapabilities { stat: true, read: true, write: true }, append: true }
+      Capabilities {
+        range: Some(RangeCapability::Unsigned),
+        atomic: true,
+        exclusive: true,
+        conditional: ConditionalCapabilities { stat: true, read: true, write: true },
+        append: true,
+        local_confinement: true,
+      }
     }
     fn supported_ops(&self) -> SupportedOps {
       SupportedOps::ALL
-    }
-    fn has_local_confinement(&self) -> bool {
-      true
     }
     fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
       let path = to_entry(&to_path(watcher.url())?.0);
@@ -1385,31 +1389,45 @@ mod imp {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
       };
-      let root = policy.and_then(|pol| pol.confinement_root(url, crate::FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok()).or_else(|| current_local_confinement().primary);
+      let root = match policy {
+        Some(pol) => {
+          if !pol.permits(url, crate::FsPermissionSet::WATCH) {
+            return Some(Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied watch() for {url}"))));
+          }
+          match pol.confinement_root(url, crate::FsPermissionSet::WATCH) {
+            Some(ru) => match ru.to_file_path() {
+              Ok(rp) => Some(rp),
+              Err(()) => return Some(Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied watch() for {url}")))),
+            },
+            None => None,
+          }
+        }
+        None => None,
+      };
       Some(resolve_realpath_sync(&p, t, root.as_deref(), Some(&self.roots), url, true))
     }
     fn resolve_watch_url(&self, url: &Url) -> Option<FsResult<Url>> {
       self.resolve_watch_url_with_policy(url, None)
     }
-    fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
-      let roots = Arc::clone(&self.roots);
+    fn resolve_policy_url(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, Option<FsResult<Url>>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let (p, t) = match to_path(&url) {
           Ok(v) => v,
           Err(e) => return Some(Err(e)),
         };
-        let (root, u) = (current_local_confinement().primary, url.clone());
-        Some(spawn_fs(&url, move || resolve_realpath_sync(&p, t, root.as_deref(), Some(&roots), &u, true)).await)
+        let u = url.clone();
+        Some(spawn_fs(&url, move || resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&roots), &u, true)).await)
       })
     }
-    fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
-      let roots = Arc::clone(&self.roots);
+    fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let (p, t) = to_path(&url)?;
         assert_file(t, &url)?;
-        let (start, end, root, u, im) = (opts.start.unwrap_or(0).max(0) as u64, opts.end.map(|e| e.max(0) as u64), current_local_confinement().primary, url.clone(), opts.if_match);
+        let (start, end, u, im) = (opts.start.unwrap_or(0).max(0) as u64, opts.end.map(|e| e.max(0) as u64), url.clone(), opts.if_match);
         let (ver, first, cont) = spawn_fs(&url, move || {
-          let (mut sf, meta) = open_local(&p, root.as_deref(), Some(&roots), &u, Op::Read, SafeOpenOptions::read_only(), im.as_deref())?;
+          let (mut sf, meta) = open_local(&p, ctx.primary_root(), Some(&roots), &u, Op::Read, SafeOpenOptions::read_only(), im.as_deref())?;
           let (ver, rem) = (Some(to_version(&meta)), end.map_or(meta.len(), |e| e.min(meta.len())).saturating_sub(start));
           if rem == 0 {
             return Ok((ver, Vec::new(), None));
@@ -1466,10 +1484,10 @@ mod imp {
         Ok(ReadResult { stream: Box::pin(stream::once(async move { Ok(first) }).chain(rest)), version: ver })
       })
     }
-    fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
-      let roots = Arc::clone(&self.roots);
+    fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
-        let ((p, t), root) = (to_path(&url)?, current_local_confinement().primary);
+        let (p, t) = to_path(&url)?;
         assert_file(t, &url)?;
         if opts.atomic {
           if opts.append {
@@ -1479,17 +1497,17 @@ mod imp {
             return Err(fserr(FsErrorCode::InvalidPath, &url, "cannot combine exclusive and ifMatch"));
           }
           let (data, u) = (crate::collect_stream(body).await?, url.clone());
-          spawn_fs(&url, move || write_atomic_sync(&p, root.as_deref(), Some(&roots), &u, &data, &opts)).await?;
+          spawn_fs(&url, move || write_atomic_sync(&p, ctx.primary_root(), Some(&roots), &u, &data, &opts)).await?;
           return Ok(WriteResult::default());
         }
         if matches!(body.size_hint(), (0, Some(0)) | (1, Some(1))) {
           let data = if body.size_hint().0 == 0 { Vec::new() } else { body.next().await.transpose()?.unwrap_or_default() };
           let u = url.clone();
-          spawn_fs(&url, move || write_direct_sync(&p, root.as_deref(), Some(&roots), &u, &data, &opts)).await?;
+          spawn_fs(&url, move || write_direct_sync(&p, ctx.primary_root(), Some(&roots), &u, &data, &opts)).await?;
           return Ok(WriteResult::default());
         }
-        let (op_p, op_u, o_r, o_rs, o_opts) = (p.clone(), url.clone(), root.clone(), Arc::clone(&roots), opts.clone());
-        let (sf, created) = spawn_fs(&url, move || open_for_write(&op_p, o_r.as_deref(), Some(&o_rs), &op_u, &o_opts)).await?;
+        let (op_p, op_u, o_ctx, o_rs, o_opts) = (p.clone(), url.clone(), ctx.clone(), Arc::clone(&roots), opts.clone());
+        let (sf, created) = spawn_fs(&url, move || open_for_write(&op_p, o_ctx.primary_root(), Some(&o_rs), &op_u, &o_opts)).await?;
         let mut sf_opt = Some(sf);
         let res: FsResult<()> = async {
           let (mut pending, mut wrote_first) = (Vec::new(), false);
@@ -1544,7 +1562,7 @@ mod imp {
           if let Some(di) = created {
             let u = url.clone();
             let _ = spawn_fs(&url, move || {
-              unlink_if_inode(&p, root.as_deref(), Some(&roots), di, &u);
+              unlink_if_inode(&p, ctx.primary_root(), Some(&roots), di, &u);
               Ok(())
             })
             .await;
@@ -1554,79 +1572,79 @@ mod imp {
         Ok(WriteResult::default())
       })
     }
-    fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
+    fn set_permissions(&self, url: Url, mode: u32, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
-      run_entry(url, false, move |e, t, rt, u| set_perms_sync(&e, rt.as_deref(), Some(&r), mode, t, &u))
+      run_entry(url, ctx, false, move |e, t, ctx, u| set_perms_sync(&e, ctx.primary_root(), Some(&r), mode, t, &u))
     }
-    fn copy(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<u64>> {
-      let roots = Arc::clone(&self.roots);
+    fn copy(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
-        let ((fp, ft), (tp, tt), conf) = (to_path(&src)?, to_path(&dest)?, current_local_confinement());
+        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
         assert_file(ft, &src)?;
         assert_file(tt, &dest)?;
         let (su, du) = (src.clone(), dest.clone());
-        spawn_fs(&src, move || copy_sync(&fp, &tp, conf.primary.as_deref(), conf.secondary.as_deref(), Some(&roots), &su, &du)).await
+        spawn_fs(&src, move || copy_sync(&fp, &tp, ctx.primary_root(), ctx.secondary_root(), Some(&roots), &su, &du)).await
       })
     }
-    fn symlink(&self, target: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
+    fn symlink(&self, target: String, link: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
-      run_entry(link, true, move |e, _, rt, u| symlink_sync(&target, &e, rt.as_deref(), Some(&r), &u))
+      run_entry(link, ctx, true, move |e, _, ctx, u| symlink_sync(&target, &e, ctx.primary_root(), Some(&r), &u))
     }
-    fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
+    fn read_link(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
       let r = Arc::clone(&self.roots);
-      run_entry(url, true, move |e, _, rt, u| read_link_sync(&e, rt.as_deref(), Some(&r), &u))
+      run_entry(url, ctx, true, move |e, _, ctx, u| read_link_sync(&e, ctx.primary_root(), Some(&r), &u))
     }
-    fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
-      let roots = Arc::clone(&self.roots);
+    fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
-        let ((fp, ft), (tp, tt), conf) = (to_path(&src)?, to_path(&dest)?, current_local_confinement());
+        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
         let (s, d, su, du) = (to_entry(&fp), to_entry(&tp), src.clone(), dest.clone());
-        spawn_fs(&src, move || rename_sync((&s, conf.primary.as_deref(), &su), (&d, conf.secondary.as_deref(), &du), Some(&roots), ft || tt)).await
+        spawn_fs(&src, move || rename_sync((&s, ctx.primary_root(), &su), (&d, ctx.secondary_root(), &du), Some(&roots), ft || tt)).await
       })
     }
-    fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
+    fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
-      run_entry(url, false, move |e, t, rt, u| remove_sync(&e, rt.as_deref(), Some(&r), recursive, t, &u))
+      run_entry(url, ctx, false, move |e, t, ctx, u| remove_sync(&e, ctx.primary_root(), Some(&r), recursive, t, &u))
     }
-    fn stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<Stats>> {
+    fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
       let r = Arc::clone(&self.roots);
-      run_entry(url, false, move |e, t, rt, u| stat_sync_cached(&e, rt.as_deref(), Some(&r), follow, t, &u))
+      run_entry(url, ctx, false, move |e, t, ctx, u| stat_sync_cached(&e, ctx.primary_root(), Some(&r), follow, t, &u))
     }
-    fn readdir(&self, url: Url) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+    fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
+      let (r, ctx) = (Arc::clone(&self.roots), ctx.clone());
+      Box::pin(async move { Ok(Box::pin(stream::iter(run_entry(url, &ctx, false, move |e, _, ctx, u| readdir_sync(&e, ctx.primary_root(), Some(&r), &u)).await?)) as DirEntryStream) })
+    }
+    fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
-      Box::pin(async move { Ok(Box::pin(stream::iter(run_entry(url, false, move |e, _, rt, u| readdir_sync(&e, rt.as_deref(), Some(&r), &u)).await?)) as DirEntryStream) })
+      run_entry(url, ctx, false, move |e, _, ctx, u| mkdir_sync(&e, ctx.primary_root(), Some(&r), recursive, &u))
     }
-    fn mkdir(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
-      let r = Arc::clone(&self.roots);
-      run_entry(url, false, move |e, _, rt, u| mkdir_sync(&e, rt.as_deref(), Some(&r), recursive, &u))
-    }
-    fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
-      let roots = Arc::clone(&self.roots);
+    fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
-        let ((p, t), root, u) = (to_path(&url)?, current_local_confinement().primary, url.clone());
-        Ok(RealpathResult { url: spawn_fs(&url, move || resolve_realpath_sync(&p, t, root.as_deref(), Some(&roots), &u, false)).await? })
+        let ((p, t), u) = (to_path(&url)?, url.clone());
+        Ok(RealpathResult { url: spawn_fs(&url, move || resolve_realpath_sync(&p, t, ctx.primary_root(), Some(&roots), &u, false)).await? })
       })
     }
-    fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
-      let roots = Arc::clone(&self.roots);
+    fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
-        let (u, root) = (url.clone(), current_local_confinement().primary);
+        let u = url.clone();
         spawn_fs(&url, move || {
-          let opened = root.as_deref().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &u, Op::Other, false)));
+          let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &u, Op::Other, false)));
           resolve_and_stat_with_root(&u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)
         })
         .await
       })
     }
-    fn resolve_and_stat_batch(&self, urls: &[Url], opts: crate::StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-      let (urls, roots) = (urls.to_vec(), Arc::clone(&self.roots));
+    fn resolve_and_stat_batch(&self, urls: &[Url], opts: crate::StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+      let (urls, roots, ctx) = (urls.to_vec(), Arc::clone(&self.roots), ctx.clone());
       Box::pin(async move {
         let Some(first) = urls.first().cloned() else {
           return Vec::new();
         };
-        let (len, root, follow, f_open) = (urls.len(), current_local_confinement().primary, opts.follow, first.clone());
+        let (len, follow, f_open) = (urls.len(), opts.follow, first.clone());
         spawn_fs(&first, move || {
-          let opened = root.as_deref().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &f_open, Op::Other, false)));
+          let opened = ctx.primary_root().map(|rp| (rp, ConfinedRoot::open(rp, Some(&roots), &f_open, Op::Other, false)));
           Ok(urls.iter().map(|u| resolve_and_stat_with_root(u, opened.as_ref().map(|(rp, r)| (*rp, r.as_ref())), follow)).collect())
         })
         .await
@@ -1635,13 +1653,14 @@ mod imp {
     }
   }
 
-  fn run_entry<T: Send + 'static>(url: Url, file_only: bool, f: impl FnOnce(PathBuf, bool, Option<PathBuf>, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'static, FsResult<T>> {
+  fn run_entry<T: Send + 'static>(url: Url, ctx: &OpContext, file_only: bool, f: impl FnOnce(PathBuf, bool, OpContext, Url) -> FsResult<T> + Send + 'static) -> BoxFuture<'static, FsResult<T>> {
+    let ctx = ctx.clone();
     Box::pin(async move {
-      let ((p, t), root, u) = (to_path(&url)?, current_local_confinement().primary, url.clone());
+      let ((p, t), u) = (to_path(&url)?, url.clone());
       if file_only {
         assert_file(t, &url)?;
       }
-      spawn_fs(&url, move || f(to_entry(&p), t, root, u)).await
+      spawn_fs(&url, move || f(to_entry(&p), t, ctx, u)).await
     })
   }
   fn resolve_and_stat_with_root(url: &Url, opened: Option<(&Path, Result<&ConfinedRoot, &FsError>)>, follow: bool) -> FsResult<ResolveAndStatResult> {
