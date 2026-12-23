@@ -1,4 +1,4 @@
-//! Template cache, signed ML-DSA-65 bundles, `std:template` service, and native HMR watcher.
+//! Template cache, `std:template` service, and native HMR watcher.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Component as PathComp, Path, PathBuf};
@@ -7,19 +7,17 @@ use std::sync::{Arc, RwLock};
 use cordis_core::codec::encode_postcard;
 use cordis_core::lock;
 use cordis_core::{CallableService, Component, Context, CoreError, EffectOutput, Scoped, Service};
-use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65PublicKey, MlDsa65Signature, TrustStore, sign_digest};
+use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger};
 use cordis_ssr::{Html, RenderOptions};
 use serde::{Deserialize, Serialize};
 
-use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, from_postcard_bounded, from_postcard_with_limits};
+use crate::codec::{from_postcard_bounded, from_postcard_with_limits};
 use crate::error::TemplateError;
 use crate::ir::{CompiledTemplate, ComponentLibrary, PropSchema, TemplateCompiler, compute_template_hash};
 use crate::render::{RenderContext, TemplateStream, render_stream, render_to_ssr_html, render_to_string, render_to_string_async};
 use crate::value::TemplateValue;
 use crate::vm::{HostRegistry, VmLimits};
 
-pub const TEMPLATE_BUNDLE_VERSION: u16 = 1;
-pub const TEMPLATE_BUNDLE_CONTEXT: &[u8] = b"cordis-template-bundle-v1";
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -58,123 +56,6 @@ impl CacheUpdateOutcome {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SignedTemplateBundle {
-  pub version: u16,
-  pub key_id: Blake3Hash,
-  pub path: String,
-  pub payload: Vec<u8>,
-  pub digest: Blake3Hash,
-  pub signature: MlDsa65Signature,
-}
-impl SignedTemplateBundle {
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn sign(path: impl Into<String>, tpl: &CompiledTemplate, kp: &MlDsa65Keypair) -> Result<Self, TemplateError> {
-    Self::sign_with(path.into(), tpl, kp, false)
-  }
-
-  pub fn compute_digest(ver: u16, key_id: &Blake3Hash, path: &str, payload: &[u8]) -> Blake3Hash {
-    let mut h = Blake3Hasher::new();
-    h.update(TEMPLATE_BUNDLE_CONTEXT).update(&[0]).update(&ver.to_le_bytes()).update(key_id.as_bytes()).update_len_prefixed(path.as_bytes()).update_len_prefixed(payload);
-    h.finalize()
-  }
-  pub fn sign_deterministic(path: impl Into<String>, tpl: &CompiledTemplate, kp: &MlDsa65Keypair) -> Result<Self, TemplateError> {
-    Self::sign_with(path.into(), tpl, kp, true)
-  }
-  fn sign_with(path: String, tpl: &CompiledTemplate, kp: &MlDsa65Keypair, det: bool) -> Result<Self, TemplateError> {
-    let (key_id, payload) = (kp.public_key().key_id(), tpl.to_postcard()?);
-    let digest = Self::compute_digest(TEMPLATE_BUNDLE_VERSION, &key_id, &path, &payload);
-    Ok(Self { version: TEMPLATE_BUNDLE_VERSION, key_id, path, payload, digest, signature: sign_digest(kp.secret_key(), &digest, TEMPLATE_BUNDLE_CONTEXT, det)? })
-  }
-  pub fn verify(&self, pk: &MlDsa65PublicKey) -> Result<CompiledTemplate, TemplateError> {
-    self.verify_with_max_bytes(pk, DEFAULT_MAX_POSTCARD_BYTES)
-  }
-  pub fn verify_with_trust_store(&self, s: &TemplateTrustStore) -> Result<CompiledTemplate, TemplateError> {
-    self.verify_with_trust_store_and_max_bytes(s, DEFAULT_MAX_POSTCARD_BYTES)
-  }
-  pub fn verify_with_trust_store_and_max_bytes(&self, s: &TemplateTrustStore, max_b: usize) -> Result<CompiledTemplate, TemplateError> {
-    self.check_hdr(max_b)?;
-    self.verify_with_max_bytes(s.get(&self.key_id).ok_or(TemplateError::Integrity(IntegrityError::VerificationFailed))?, max_b)
-  }
-  fn check_hdr(&self, max_b: usize) -> Result<(), TemplateError> {
-    if self.payload.len() > max_b {
-      return Err(TemplateError::Codec(format!("signed bundle payload {} exceeds {max_b} bytes", self.payload.len())));
-    } else if self.version != TEMPLATE_BUNDLE_VERSION {
-      return Err(TemplateError::Codec(format!("unsupported bundle version {} (expected {TEMPLATE_BUNDLE_VERSION})", self.version)));
-    }
-    Ok(())
-  }
-  pub fn verify_with_max_bytes(&self, pk: &MlDsa65PublicKey, max_b: usize) -> Result<CompiledTemplate, TemplateError> {
-    self.check_hdr(max_b)?;
-    let actual = Self::compute_digest(self.version, &self.key_id, &self.path, &self.payload);
-    if actual != self.digest {
-      return Err(TemplateError::Integrity(IntegrityError::DigestMismatch { label: self.path.clone(), expected: self.digest, actual }));
-    }
-    if self.key_id != pk.key_id() {
-      return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
-    }
-    pk.verify_strict(actual.as_bytes(), &self.signature, TEMPLATE_BUNDLE_CONTEXT)?;
-    CompiledTemplate::from_postcard_with_limits(&self.payload, max_b, DEFAULT_MAX_POSTCARD_DEPTH)
-  }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub struct TemplateTrustStore {
-  inner: TrustStore,
-}
-impl TemplateTrustStore {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn as_inner(&self) -> &TrustStore {
-    &self.inner
-  }
-  pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> {
-    self.inner.insert(pk).map_err(TemplateError::Integrity)
-  }
-  pub fn with_key(mut self, pk: MlDsa65PublicKey) -> Result<Self, TemplateError> {
-    self.insert(pk)?;
-    Ok(self)
-  }
-  pub fn remove(&mut self, id: &Blake3Hash) -> Option<MlDsa65PublicKey> {
-    self.inner.remove(id)
-  }
-  pub fn revoke(&mut self, id: Blake3Hash) -> bool {
-    self.inner.revoke(id)
-  }
-  pub fn clear_revocation(&mut self, id: &Blake3Hash) -> bool {
-    self.inner.clear_revocation(id)
-  }
-  pub fn clear_revocations(&mut self) {
-    self.inner.clear_revocations();
-  }
-  pub fn extend_from(&mut self, other: Self) {
-    self.inner.extend_from(other.inner);
-  }
-  pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-    self.inner.get(id)
-  }
-  pub fn contains(&self, id: &Blake3Hash) -> bool {
-    self.inner.contains(id)
-  }
-  pub fn is_revoked(&self, id: &Blake3Hash) -> bool {
-    self.inner.is_revoked(id)
-  }
-  pub fn len(&self) -> usize {
-    self.inner.len()
-  }
-  pub fn is_empty(&self) -> bool {
-    self.inner.is_empty()
-  }
-  pub fn revoked_len(&self) -> usize {
-    self.inner.revoked_len()
-  }
-  pub fn digest(&self) -> Blake3Hash {
-    self.inner.digest(b"cordis-template-trust-store-v1\0")
-  }
-}
-
 struct Entry {
   path: PathBuf,
   hash: Option<Blake3Hash>,
@@ -195,8 +76,6 @@ pub struct TemplateCache {
   reverse_deps: HashMap<TemplateId, HashSet<TemplateId>>,
   link: Option<Arc<ComponentRegistryLink>>,
   ledger: IntegrityLedger,
-  trust_store: TemplateTrustStore,
-  max_bundle_bytes: usize,
   compiler: TemplateCompiler,
   next_id: u64,
   compile_count: u64,
@@ -223,8 +102,6 @@ impl TemplateCache {
       reverse_deps: HashMap::new(),
       link: None,
       ledger: IntegrityLedger::new(),
-      trust_store: TemplateTrustStore::new(),
-      max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES,
       compiler: TemplateCompiler::new(),
       next_id: 1,
       compile_count: 0,
@@ -235,18 +112,6 @@ impl TemplateCache {
     self.compiler = c;
     self
   }
-  pub fn with_public_key(mut self, pk: MlDsa65PublicKey) -> Self {
-    let _ = self.add_trusted_key(pk);
-    self
-  }
-  pub fn with_trust_store(mut self, ts: TemplateTrustStore) -> Self {
-    self.set_trust_store(ts);
-    self
-  }
-  pub fn with_max_bundle_bytes(mut self, n: usize) -> Self {
-    self.max_bundle_bytes = n;
-    self
-  }
   pub fn with_max_artifacts(mut self, n: usize) -> Self {
     self.set_max_artifacts(Some(n));
     self
@@ -254,29 +119,6 @@ impl TemplateCache {
   pub(crate) fn with_component_link(mut self, link: Arc<ComponentRegistryLink>) -> Self {
     self.link = Some(link);
     self
-  }
-  pub fn set_public_key(&mut self, pk: MlDsa65PublicKey) {
-    let _ = self.add_trusted_key(pk);
-  }
-  pub fn set_trust_store(&mut self, ts: TemplateTrustStore) {
-    let d = ts.digest();
-    self.trust_store = ts;
-    self.ledger.append("template.trust_store_updated", d);
-  }
-  pub fn add_trusted_key(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> {
-    let id = self.trust_store.insert(pk)?;
-    self.ledger.append("template.key_trusted", id);
-    Ok(id)
-  }
-  pub fn revoke_key(&mut self, id: Blake3Hash) -> bool {
-    let newly = self.trust_store.revoke(id);
-    if newly {
-      self.ledger.append("template.key_revoked", id);
-    }
-    newly
-  }
-  pub fn set_max_bundle_bytes(&mut self, n: usize) {
-    self.max_bundle_bytes = n;
   }
   pub fn set_max_artifacts(&mut self, cap: Option<usize>) {
     self.max_artifacts = cap.map(|c| c.max(1));
@@ -290,12 +132,6 @@ impl TemplateCache {
     } else {
       self.order.clear();
     }
-  }
-  pub fn trust_store(&self) -> &TemplateTrustStore {
-    &self.trust_store
-  }
-  pub fn max_bundle_bytes(&self) -> usize {
-    self.max_bundle_bytes
   }
   pub fn max_artifacts(&self) -> Option<usize> {
     self.max_artifacts
@@ -338,9 +174,6 @@ impl TemplateCache {
   }
   pub fn compile_and_insert(&mut self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
     self.compile_and_insert_with_props(path, source, PropSchema::new())
-  }
-  pub fn load_signed_bundle_postcard(&mut self, bytes: &[u8]) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-    self.load_signed_bundle(&SignedTemplateBundle::from_postcard_with_limits(bytes, self.max_bundle_bytes, DEFAULT_MAX_POSTCARD_DEPTH)?)
   }
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
     self.forward_deps.entry(parent).or_default().insert(dep);
@@ -576,28 +409,6 @@ impl TemplateCache {
     }
     Ok(self.commit_reload(path_ref, new_source, existing_id, template, dedup, staged))
   }
-  fn commit_verified_bundle(&mut self, b: &SignedTemplateBundle, c: CompiledTemplate) -> (TemplateId, Arc<CompiledTemplate>) {
-    let (hash, props, path) = (c.hash, c.prop_schema.clone(), Path::new(&b.path));
-    let id = self.intern_path(path);
-    let tpl = match self.artifacts.get(&hash) {
-      Some(t) => Arc::clone(t),
-      None => {
-        let a = Arc::new(c);
-        self.insert_artifact(hash, Arc::clone(&a));
-        a
-      }
-    };
-    self.bind(id, path, hash, Some(props), Some(None), &tpl);
-    if let Some(link) = &self.link {
-      link.refresh(&[(id, Arc::clone(&tpl))]);
-    }
-    self.ledger.append(format!("template.bundle_verified:{}", b.key_id), b.digest);
-    (id, tpl)
-  }
-  pub fn load_signed_bundle(&mut self, b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-    let c = b.verify_with_trust_store_and_max_bytes(&self.trust_store, self.max_bundle_bytes)?;
-    Ok(self.commit_verified_bundle(b, c))
-  }
 }
 
 fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
@@ -621,18 +432,10 @@ fn resolve_rel(parent: &Path, spec: &str) -> Option<PathBuf> {
   (!out.as_os_str().is_empty()).then_some(out)
 }
 
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct TemplateConfig {
   pub limits: VmLimits,
-  pub public_key: Option<MlDsa65PublicKey>,
-  pub trust_store: TemplateTrustStore,
-  pub max_bundle_bytes: usize,
   pub render_options: RenderOptions,
-}
-impl Default for TemplateConfig {
-  fn default() -> Self {
-    Self { limits: VmLimits::default(), public_key: None, trust_store: TemplateTrustStore::new(), max_bundle_bytes: DEFAULT_MAX_POSTCARD_BYTES, render_options: RenderOptions::default() }
-  }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -650,7 +453,7 @@ pub struct TemplateResponse {
   pub html: String,
 }
 
-postcard_api!(SignedTemplateBundle, TemplateTrustStore, TemplateRequest, TemplateResponse);
+postcard_api!(TemplateRequest, TemplateResponse);
 
 type RegistryState = (Arc<ComponentLibrary>, HashMap<TemplateId, Vec<String>>);
 
@@ -727,11 +530,6 @@ macro_rules! fwd_cache {
 
 impl TemplateService {
   fwd_cache! {
-      write set_trust_store(ts: TemplateTrustStore) -> () => set_trust_store;
-      write add_trusted_key(pk: MlDsa65PublicKey) -> Result<Blake3Hash, TemplateError> => add_trusted_key;
-      write revoke_key(id: Blake3Hash) -> bool => revoke_key;
-      write set_max_bundle_bytes(n: usize) -> () => set_max_bundle_bytes;
-      read  max_bundle_bytes() -> usize => max_bundle_bytes;
       read  get_by_path(p: impl AsRef<Path>) -> Option<Arc<CompiledTemplate>> => get_by_path;
       read  get_by_hash(h: &Blake3Hash) -> Option<Arc<CompiledTemplate>> => get_by_hash;
       read  verify_ledger() -> Result<(), IntegrityError> => verify_ledger;
@@ -739,13 +537,7 @@ impl TemplateService {
 
   pub fn with_config(cfg: TemplateConfig) -> Self {
     let link = Arc::new(ComponentRegistryLink::new());
-    let mut cache = TemplateCache::new().with_compiler(TemplateCompiler::new().with_limits(cfg.limits)).with_component_link(Arc::clone(&link)).with_max_bundle_bytes(cfg.max_bundle_bytes);
-    if !cfg.trust_store.is_empty() || cfg.trust_store.revoked_len() > 0 {
-      cache = cache.with_trust_store(cfg.trust_store);
-    }
-    if let Some(pk) = cfg.public_key {
-      cache = cache.with_public_key(pk);
-    }
+    let cache = TemplateCache::new().with_compiler(TemplateCompiler::new().with_limits(cfg.limits)).with_component_link(Arc::clone(&link));
     Self { cache: Arc::new(RwLock::new(cache)), link, hosts: RwLock::new(Arc::new(HostRegistry::new())), limits: cfg.limits, render_options: cfg.render_options }
   }
   fn compile_and_insert_unlocked(&self, path: &Path, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
@@ -770,34 +562,11 @@ impl TemplateService {
   pub fn register_template(&self, path: impl AsRef<Path>, source: &str) -> Result<CacheUpdateOutcome, TemplateError> {
     self.compile_and_insert_unlocked(path.as_ref(), source, PropSchema::new())
   }
-  pub fn load_signed_bundle(&self, b: &SignedTemplateBundle) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-    let (pk, max_b) = {
-      let g = lock::read(&self.cache);
-      (g.trust_store.get(&b.key_id).cloned(), g.max_bundle_bytes)
-    };
-    b.check_hdr(max_b)?;
-    let pk = pk.ok_or(TemplateError::Integrity(IntegrityError::VerificationFailed))?;
-    let compiled = b.verify_with_max_bytes(&pk, max_b)?;
-    let mut g = lock::write(&self.cache);
-    b.check_hdr(g.max_bundle_bytes)?;
-    if !g.trust_store.contains(&b.key_id) {
-      return Err(TemplateError::Integrity(IntegrityError::VerificationFailed));
-    }
-    Ok(g.commit_verified_bundle(b, compiled))
-  }
-  pub fn load_signed_bundle_postcard(&self, bytes: &[u8]) -> Result<(TemplateId, Arc<CompiledTemplate>), TemplateError> {
-    let bundle = SignedTemplateBundle::from_postcard_with_limits(bytes, self.max_bundle_bytes(), DEFAULT_MAX_POSTCARD_DEPTH)?;
-    self.load_signed_bundle(&bundle)
-  }
   pub fn new() -> Self {
     Self::with_config(TemplateConfig::default())
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
     Arc::clone(&self.cache)
-  }
-  pub fn with_trust_store(self, ts: TemplateTrustStore) -> Self {
-    self.set_trust_store(ts);
-    self
   }
   pub fn register_component(&self, name: impl Into<String>, path: impl AsRef<Path>, source: &str, props: PropSchema) -> Result<CacheUpdateOutcome, TemplateError> {
     let out = self.compile_and_insert_unlocked(path.as_ref(), source, props)?;
@@ -882,54 +651,27 @@ mod watcher_impl {
   }
   pub type InvalidationListener = Arc<dyn Fn(TemplateWatchInvalidation) + Send + Sync>;
 
-  struct WatchInboxState {
+  #[derive(Default)]
+  struct WatchInbox {
     pending: HashMap<PathBuf, WatchEvent>,
     overflowed: bool,
     closed: bool,
   }
-  struct WatchInbox {
-    state: Mutex<WatchInboxState>,
-    notify: Notify,
-    max_pending: usize,
+  enum Batch {
+    Closed,
+    Overflow,
+    Events(Vec<WatchEvent>),
+    Empty,
   }
-  impl WatchInbox {
-    fn new(max_pending: usize) -> Self {
-      let cap = max_pending.max(1);
-      Self { state: Mutex::new(WatchInboxState { pending: HashMap::new(), overflowed: false, closed: false }), notify: Notify::new(), max_pending: cap }
-    }
-    fn push(&self, path: PathBuf, ev: WatchEvent) {
-      let wake = {
-        let mut st = lock::lock(&self.state);
-        if st.closed {
-          false
-        } else if let Some(slot) = st.pending.get_mut(&path) {
-          *slot = ev;
-          true
-        } else if st.pending.len() < self.max_pending {
-          st.pending.insert(path, ev);
-          true
-        } else {
-          st.overflowed = true;
-          true
-        }
-      };
-      if wake {
-        self.notify.notify_one();
-      }
-    }
-    fn close(&self) {
-      {
-        let mut st = lock::lock(&self.state);
-        st.closed = true;
-        st.pending.clear();
-      }
-      self.notify.notify_one();
-    }
-  }
-  struct CloseOnDrop(Arc<WatchInbox>);
+  type SharedInbox = Arc<(Mutex<WatchInbox>, Notify, usize)>;
+  struct CloseOnDrop(SharedInbox);
   impl Drop for CloseOnDrop {
     fn drop(&mut self) {
-      self.0.close();
+      let mut st = lock::lock(&self.0.0);
+      st.closed = true;
+      st.pending.clear();
+      drop(st);
+      self.0.1.notify_one();
     }
   }
 
@@ -990,41 +732,39 @@ mod watcher_impl {
     }
     fn attach_inner(watcher: Arc<Watcher>, fs: Option<Fs>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, max_pending: usize) -> Self {
       let unsub = if let Some(fs) = fs {
-        let inbox = Arc::new(WatchInbox::new(max_pending));
+        let inbox: SharedInbox = Arc::new((Mutex::new(WatchInbox::default()), Notify::new(), max_pending.max(1)));
         let consumer = Arc::clone(&inbox);
         let runner = async move {
           loop {
-            let (overflowed, batch, closed) = {
-              let mut st = lock::lock(&consumer.state);
+            let next = {
+              let mut st = lock::lock(&consumer.0);
               if st.closed {
-                (false, Vec::new(), true)
+                Batch::Closed
               } else if st.overflowed {
                 st.overflowed = false;
                 st.pending.clear();
-                (true, Vec::new(), false)
+                Batch::Overflow
               } else if !st.pending.is_empty() {
-                (false, st.pending.drain().collect(), false)
+                Batch::Events(st.pending.drain().map(|(_, ev)| ev).collect())
               } else {
-                (false, Vec::new(), false)
+                Batch::Empty
               }
             };
-            if closed {
-              break;
-            }
-            if overflowed {
-              let invalidated = lock::write(&cache).invalidate_all();
-              if let Some(ref l) = on_inv {
-                l(TemplateWatchInvalidation { path: PathBuf::new(), kind: WatchEventKind::Any, invalidated, error: None });
+            match next {
+              Batch::Closed => break,
+              Batch::Overflow => {
+                let invalidated = lock::write(&cache).invalidate_all();
+                if let Some(ref l) = on_inv {
+                  l(TemplateWatchInvalidation { path: PathBuf::new(), kind: WatchEventKind::Any, invalidated, error: None });
+                }
               }
-              continue;
-            }
-            if !batch.is_empty() {
-              for (_, ev) in batch {
-                Self::handle_watch_event(ev, Some(fs.clone()), Arc::clone(&cache), on_inv.clone()).await;
+              Batch::Events(evs) => {
+                for ev in evs {
+                  Self::handle_watch_event(ev, Some(fs.clone()), Arc::clone(&cache), on_inv.clone()).await;
+                }
               }
-              continue;
+              Batch::Empty => consumer.1.notified().await,
             }
-            consumer.notify.notified().await;
           }
         };
         if let Ok(h) = tokio::runtime::Handle::try_current() {
@@ -1035,7 +775,17 @@ mod watcher_impl {
         let guard = CloseOnDrop(inbox);
         watcher.on_event(move |ev: WatchEvent| {
           if let Some(path) = extract_path(&ev) {
-            guard.0.push(path, ev);
+            let mut st = lock::lock(&guard.0.0);
+            if st.closed {
+              return;
+            }
+            if st.pending.contains_key(&path) || st.pending.len() < guard.0.2 {
+              st.pending.insert(path, ev);
+            } else {
+              st.overflowed = true;
+            }
+            drop(st);
+            guard.0.1.notify_one();
           }
         })
       } else {

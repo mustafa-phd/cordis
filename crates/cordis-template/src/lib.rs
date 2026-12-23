@@ -28,8 +28,8 @@ pub use render::{
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 pub use render::{TemplateStreamRouteBuilder, mount_template_route, mount_template_stream_route, mount_template_stream_route_with_context, mount_template_stream_route_with_head};
 pub use runtime::{
-  CacheUpdateOutcome, SignedTemplateBundle, TEMPLATE_BUNDLE_CONTEXT, TEMPLATE_BUNDLE_VERSION, TEMPLATE_SERVICE_NAME, TemplateCache, TemplateConfig, TemplateId, TemplateInterceptMeta, TemplateRequest,
-  TemplateResponse, TemplateService, TemplateTrustStore, template_component, template_component_with_config,
+  CacheUpdateOutcome, TEMPLATE_SERVICE_NAME, TemplateCache, TemplateConfig, TemplateId, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService, template_component,
+  template_component_with_config,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use runtime::{DEFAULT_TEMPLATE_DEBOUNCE_MS, DEFAULT_TEMPLATE_MAX_PENDING, InvalidationListener, TemplateWatchInvalidation, TemplateWatcher, is_template_path};
@@ -167,108 +167,32 @@ pub mod error {
       Self::Codec(e.to_string())
     }
   }
+  impl From<cordis_core::codec::PostcardDecodeError> for TemplateError {
+    fn from(e: cordis_core::codec::PostcardDecodeError) -> Self {
+      Self::Codec(e.to_string())
+    }
+  }
 }
 
 pub mod codec {
   use crate::error::TemplateError;
-  use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
-  use std::{cell::Cell, fmt};
+  use serde::de::DeserializeOwned;
 
-  pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
-  pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
+  pub use cordis_core::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH};
 
   pub fn from_postcard_bounded<T: DeserializeOwned>(b: &[u8]) -> Result<T, TemplateError> {
-    from_postcard_with_limits(b, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH)
+    Ok(cordis_core::codec::decode_postcard_bounded(b)?)
   }
   pub fn from_postcard_with_limits<T: DeserializeOwned>(b: &[u8], max_b: usize, max_d: usize) -> Result<T, TemplateError> {
-    if b.len() > max_b {
-      return Err(TemplateError::Codec(format!("postcard payload {} exceeds {max_b} bytes", b.len())));
-    }
-    let (mut inner, st) = (postcard::Deserializer::from_bytes(b), State(Cell::new(0), max_d, Cell::new(false)));
-    let val = T::deserialize(Wrap(&mut inner, &st)).map_err(|e| if st.2.get() { TemplateError::Codec(format!("postcard nesting depth exceeded ({max_d})")) } else { e.into() })?;
-    let rem = inner.finalize()?;
-    if !rem.is_empty() {
-      return Err(TemplateError::Codec(format!("unexpected {} trailing byte(s) in postcard", rem.len())));
-    }
-    Ok(val)
+    Ok(cordis_core::codec::decode_postcard_with_limits(b, max_b, max_d)?)
   }
-
-  struct State(Cell<usize>, usize, Cell<bool>);
-  struct Guard<'a>(&'a State);
-  impl Drop for Guard<'_> {
-    fn drop(&mut self) {
-      self.0.0.set(self.0.0.get().saturating_sub(1));
-    }
-  }
-  impl State {
-    fn enter<E: de::Error>(&self) -> Result<Guard<'_>, E> {
-      let cur = self.0.get();
-      if cur >= self.1 {
-        self.2.set(true);
-        return Err(de::Error::custom("postcard nesting depth exceeded"));
-      }
-      self.0.set(cur + 1);
-      Ok(Guard(self))
-    }
-  }
-  struct Wrap<'a, T>(T, &'a State);
-  macro_rules! impl_wrap {
-        (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
-            impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for Wrap<'a, D> {
-                type Error = D::Error;
-                fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
-                $(fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-                $(fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* Wrap(v, self.1)) })*
-            }
-            impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for Wrap<'a, V> {
-                type Value = V::Value;
-                fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-                $(fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
-                $(fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(Wrap(x, self.1)) })*
-            }
-            impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for Wrap<'a, A> {
-                type Error = A::Error;
-                fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(Wrap(s, self.1)) }
-                fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-            }
-            impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for Wrap<'a, A> {
-                type Error = A::Error;
-                fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(Wrap(s, self.1)) }
-                fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(Wrap(s, self.1)) }
-                fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> { self.0.next_entry_seed(Wrap(k, self.1), Wrap(v, self.1)) }
-                fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
-            }
-            impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for Wrap<'a, A> {
-                type Error = A::Error;
-                type Variant = Wrap<'a, A::Variant>;
-                fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> { let (v, r) = self.0.variant_seed(Wrap(s, self.1))?; Ok((v, Wrap(r, self.1))) }
-            }
-            impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for Wrap<'a, A> {
-                type Error = A::Error;
-                fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
-                fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(Wrap(s, self.1)) }
-                fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, Wrap(v, self.1)) }
-                fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, Wrap(v, self.1)) }
-            }
-            impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for Wrap<'a, T> {
-                type Value = T::Value;
-                fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(Wrap(d, self.1)) }
-            }
-        };
-    }
-  impl_wrap!(
-      dl: deserialize_bool(), deserialize_i8(), deserialize_i16(), deserialize_i32(), deserialize_i64(), deserialize_i128(), deserialize_u8(), deserialize_u16(), deserialize_u32(), deserialize_u64(), deserialize_u128(), deserialize_f32(), deserialize_f64(), deserialize_char(), deserialize_str(), deserialize_string(), deserialize_bytes(), deserialize_byte_buf(), deserialize_unit(), deserialize_unit_struct(n: &'static str), deserialize_identifier();
-      dn: deserialize_any(), deserialize_option(), deserialize_newtype_struct(n: &'static str), deserialize_seq(), deserialize_tuple(l: usize), deserialize_tuple_struct(n: &'static str, l: usize), deserialize_map(), deserialize_struct(n: &'static str, f: &'static [&'static str]), deserialize_enum(n: &'static str, v: &'static [&'static str]), deserialize_ignored_any();
-      vv: visit_bool(v: bool), visit_i8(v: i8), visit_i16(v: i16), visit_i32(v: i32), visit_i64(v: i64), visit_i128(v: i128), visit_u8(v: u8), visit_u16(v: u16), visit_u32(v: u32), visit_u64(v: u64), visit_u128(v: u128), visit_f32(v: f32), visit_f64(v: f64), visit_char(v: char), visit_str(v: &str), visit_borrowed_str(v: &'de str), visit_string(v: String), visit_bytes(v: &[u8]), visit_borrowed_bytes(v: &'de [u8]), visit_byte_buf(v: Vec<u8>), visit_none(), visit_unit();
-      vw: visit_some<Deserializer>, visit_newtype_struct<Deserializer>, visit_seq<SeqAccess>, visit_map<MapAccess>, visit_enum<EnumAccess>
-  );
 }
 
 pub mod value {
   use crate::{codec::from_postcard_bounded, error::TemplateError};
   use cordis_core::codec::encode_postcard;
-  use serde::{Deserialize, Serialize};
-  use serde_json::ser::{CompactFormatter, Formatter as _};
+  use serde::ser::{SerializeMap, SerializeSeq};
+  use serde::{Deserialize, Serialize, Serializer};
   use std::{collections::HashMap, fmt};
 
   #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -314,14 +238,12 @@ pub mod value {
         _ => self.to_json_string(),
       }
     }
-    /// Serializes this value to a compact JSON string iteratively.
+    /// Serializes this value to a compact JSON string via `serde_json`.
     ///
     /// Non-finite floats (`NaN`, `Infinity`, `-Infinity`) serialize as `null`.
     /// `TemplateValue::Map` entries are emitted in `HashMap` iteration order.
     pub fn to_json_string(&self) -> String {
-      let mut s = String::new();
-      self.write_json(&mut s);
-      s
+      serde_json::to_string(&JsonValue(self)).unwrap_or_default()
     }
     pub fn alloc_weight_capped(&self, cap: usize) -> usize {
       self.alloc_weight_bounded(cap).unwrap_or_else(|o| o)
@@ -340,24 +262,19 @@ pub mod value {
         Self::Map(_) => "map",
       }
     }
-    /// Appends a compact JSON representation of this value to `out` iteratively.
+    /// Appends a compact JSON representation of this value to `out` via `serde_json`.
     ///
-    /// Uses an explicit heap stack backed by `serde_json` so deeply nested trees remain
-    /// stack-safe. Non-finite floats (`NaN`, `Infinity`, `-Infinity`) serialize as `null`.
+    /// Non-finite floats (`NaN`, `Infinity`, `-Infinity`) serialize as `null`.
     /// `TemplateValue::Map` entries are emitted in `HashMap` iteration order.
     pub fn write_json(&self, out: &mut String) {
-      write_json_frames(vec![JsonFrame::Val(self)], out);
+      if let Ok(s) = serde_json::to_string(&JsonValue(self)) {
+        out.push_str(&s);
+      }
     }
     pub(crate) fn write_map_json(m: &HashMap<String, Self>, out: &mut String) {
-      let mut st = Vec::with_capacity(m.len() * 2 + 2);
-      st.push(JsonFrame::ObjEnd);
-      let len = m.len();
-      for (i, (k, v)) in m.iter().enumerate() {
-        st.push(JsonFrame::ObjVal(v));
-        st.push(JsonFrame::ObjKey(k, i + 1 == len));
+      if let Ok(s) = serde_json::to_string(&JsonMap(m)) {
+        out.push_str(&s);
       }
-      st.push(JsonFrame::ObjBegin);
-      write_json_frames(st, out);
     }
     pub(crate) fn map_alloc_weight_capped(m: &HashMap<String, Self>, limit: usize) -> usize {
       let mut total = 1usize;
@@ -376,77 +293,36 @@ pub mod value {
     }
   }
 
-  enum JsonFrame<'a> {
-    Val(&'a TemplateValue),
-    ArrVal(&'a TemplateValue, bool),
-    ArrEnd,
-    ObjBegin,
-    ObjKey(&'a str, bool),
-    ObjVal(&'a TemplateValue),
-    ObjEnd,
-  }
-
-  fn write_json_frames(mut st: Vec<JsonFrame<'_>>, out: &mut String) {
-    let (mut fmt, mut buf) = (CompactFormatter, Vec::new());
-    while let Some(fr) = st.pop() {
-      match fr {
-        JsonFrame::ArrEnd => {
-          let _ = fmt.end_array(&mut buf);
-        }
-        JsonFrame::ObjBegin => {
-          let _ = fmt.begin_object(&mut buf);
-        }
-        JsonFrame::ObjEnd => {
-          let _ = fmt.end_object(&mut buf);
-        }
-        JsonFrame::ArrVal(v, first) => {
-          let _ = fmt.begin_array_value(&mut buf, first);
-          st.push(JsonFrame::Val(v));
-        }
-        JsonFrame::ObjKey(k, first) => {
-          let _ = fmt.begin_object_key(&mut buf, first);
-          let _ = serde_json::to_writer(&mut buf, k);
-          let _ = fmt.end_object_key(&mut buf);
-        }
-        JsonFrame::ObjVal(v) => {
-          let _ = fmt.begin_object_value(&mut buf);
-          st.push(JsonFrame::Val(v));
-        }
-        JsonFrame::Val(TemplateValue::Null) => {
-          let _ = fmt.write_null(&mut buf);
-        }
-        JsonFrame::Val(TemplateValue::Bool(b)) => {
-          let _ = fmt.write_bool(&mut buf, *b);
-        }
-        JsonFrame::Val(TemplateValue::Int(n)) => {
-          let _ = fmt.write_i64(&mut buf, *n);
-        }
-        JsonFrame::Val(TemplateValue::Float(f)) => {
-          let _ = serde_json::to_writer(&mut buf, f);
-        }
-        JsonFrame::Val(TemplateValue::String(s)) => {
-          let _ = serde_json::to_writer(&mut buf, s);
-        }
-        JsonFrame::Val(TemplateValue::List(v)) => {
-          let _ = fmt.begin_array(&mut buf);
-          st.push(JsonFrame::ArrEnd);
-          for (i, x) in v.iter().enumerate().rev() {
-            st.push(JsonFrame::ArrVal(x, i == 0));
+  struct JsonValue<'a>(&'a TemplateValue);
+  impl Serialize for JsonValue<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      match self.0 {
+        TemplateValue::Null => s.serialize_unit(),
+        TemplateValue::Bool(b) => s.serialize_bool(*b),
+        TemplateValue::Int(n) => s.serialize_i64(*n),
+        TemplateValue::Float(f) if f.is_finite() => s.serialize_f64(*f),
+        TemplateValue::Float(_) => s.serialize_unit(),
+        TemplateValue::String(v) => s.serialize_str(v),
+        TemplateValue::List(xs) => {
+          let mut seq = s.serialize_seq(Some(xs.len()))?;
+          for x in xs {
+            seq.serialize_element(&JsonValue(x))?;
           }
+          seq.end()
         }
-        JsonFrame::Val(TemplateValue::Map(m)) => {
-          let _ = fmt.begin_object(&mut buf);
-          st.push(JsonFrame::ObjEnd);
-          let len = m.len();
-          for (i, (k, v)) in m.iter().enumerate() {
-            st.push(JsonFrame::ObjVal(v));
-            st.push(JsonFrame::ObjKey(k, i + 1 == len));
-          }
-        }
+        TemplateValue::Map(m) => JsonMap(m).serialize(s),
       }
     }
-    if let Ok(s) = String::from_utf8(buf) {
-      out.push_str(&s);
+  }
+
+  struct JsonMap<'a>(&'a HashMap<String, TemplateValue>);
+  impl Serialize for JsonMap<'_> {
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      let mut map = s.serialize_map(Some(self.0.len()))?;
+      for (k, v) in self.0 {
+        map.serialize_entry(k, &JsonValue(v))?;
+      }
+      map.end()
     }
   }
   fn alloc_weight_stack(mut total: usize, mut st: Vec<&TemplateValue>, limit: usize) -> Result<usize, usize> {

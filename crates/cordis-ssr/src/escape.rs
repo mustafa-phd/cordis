@@ -212,7 +212,9 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
   out.push_str(r);
   Cow::Owned(out)
 }
-fn split_tag(s: &str) -> Option<(&str, &str, bool)> {
+/// Scans an HTML start-tag header starting immediately after `<`.
+/// Returns `(header_before_close, rest_after_gt, self_closing)` while skipping quoted attributes.
+pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
   let (b, mut p) = (s.as_bytes(), 0);
   while p < b.len() {
     match b[p] {
@@ -224,6 +226,82 @@ fn split_tag(s: &str) -> Option<(&str, &str, bool)> {
   }
   None
 }
+
+/// Scans an HTML comment starting at `<!--`, returning its byte length including `-->` if closed.
+pub fn scan_html_comment(src: &str) -> Option<usize> {
+  src.strip_prefix("<!--")?.find("-->").map(|end| end + 7)
+}
+
+/// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
+/// Returns its byte length if properly terminated, or `None` if unclosed.
+pub fn scan_markup_decl(src: &str) -> Option<usize> {
+  let r = src.strip_prefix('<')?;
+  if r.starts_with("!--") {
+    scan_html_comment(src)
+  } else if r.as_bytes().get(..8).is_some_and(|s| s.eq_ignore_ascii_case(b"![cdata[")) {
+    r[8..].find("]]>").map(|i| 12 + i)
+  } else if r.starts_with(['!', '?']) {
+    memchr(b'>', r.as_bytes()).map(|i| i + 2)
+  } else {
+    None
+  }
+}
+
+/// Matches a closing tag `</\s*tag\s*>` at the start of `src` (ASCII case-insensitive), returning its byte length.
+pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
+  let rest = src.strip_prefix("</")?;
+  let lead = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
+  let after_ws = &rest[lead..];
+  if after_ws.len() < tag.len() || !after_ws.as_bytes()[..tag.len()].eq_ignore_ascii_case(tag.as_bytes()) {
+    return None;
+  }
+  let after_name = &after_ws[tag.len()..];
+  let trail = after_name.len() - after_name.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
+  after_name.as_bytes().get(trail).is_some_and(|&c| c == b'>').then_some(2 + lead + tag.len() + trail + 1)
+}
+
+/// Finds the first `</\s*tag\s*>` closing tag in `src`, returning `(start_offset, end_offset)`.
+pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
+  let (b, mut i) = (src.as_bytes(), 0);
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    if let Some(len) = scan_close_tag(&src[pos..], tag) {
+      return Some((pos, pos + len));
+    }
+    i = pos + 1;
+  }
+  None
+}
+
+/// Scans the next HTML attribute from a tag header slice, returning `(name, optional_value, rest)`.
+pub fn scan_html_attr(mut s: &str) -> Option<(&str, Option<&str>, &str)> {
+  loop {
+    s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
+    if s.is_empty() {
+      return None;
+    }
+    let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/')).unwrap_or(s.len());
+    if nn == 0 {
+      s = &s[s.len().min(1)..];
+      continue;
+    }
+    let name = &s[..nn];
+    s = s[nn..].trim_start();
+    let val = s.strip_prefix('=').map(|a| {
+      let a = a.trim_start();
+      let (v, rest) = if let Some(&q @ (b'"' | b'\'')) = a.as_bytes().first() {
+        let e = memchr(q, &a.as_bytes()[1..]).unwrap_or(a.len() - 1);
+        (&a[1..1 + e], &a[(e + 2).min(a.len())..])
+      } else {
+        a.split_at(a.find(|c: char| c.is_ascii_whitespace()).unwrap_or(a.len()))
+      };
+      s = rest;
+      v
+    });
+    return Some((name, val, s));
+  }
+}
+
 fn skip_markup_decl(r: &str) -> &str {
   if let Some(c) = r.strip_prefix("!--") {
     let mut end = c.find("-->").map_or(c.len(), |i| i + 3);
@@ -262,7 +340,7 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
         d -= 1;
       }
     } else if nested && r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-      let Some((h, t, sc)) = split_tag(r) else {
+      let Some((h, t, sc)) = scan_tag_open(r) else {
         return "";
       };
       r = t;
@@ -278,26 +356,8 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
   r
 }
 fn write_attrs(mut s: &str, out: &mut String) {
-  while !s.is_empty() {
-    s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-    let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/')).unwrap_or(s.len());
-    if nn == 0 {
-      s = &s[s.len().min(1)..];
-      continue;
-    }
-    let name = &s[..nn];
-    s = s[nn..].trim_start();
-    let val = s.strip_prefix('=').map(|a| {
-      let a = a.trim_start();
-      let (v, rest) = if let Some(&q @ (b'"' | b'\'')) = a.as_bytes().first() {
-        let e = memchr(q, &a.as_bytes()[1..]).unwrap_or(a.len() - 1);
-        (&a[1..1 + e], &a[(e + 2).min(a.len())..])
-      } else {
-        a.split_at(a.find(|c: char| c.is_ascii_whitespace()).unwrap_or(a.len()))
-      };
-      s = rest;
-      v
-    });
+  while let Some((name, val, rest)) = scan_html_attr(s) {
+    s = rest;
     let ok = has_ascii_prefix(name, b"aria-") || has_ascii_prefix(name, b"data-") || is_allowed_attr(name);
     if valid_name(name) && !is_event_handler_attr(name) && !is_srcdoc_attr(name) && ok {
       out.push(' ');
@@ -331,7 +391,7 @@ pub fn sanitize_html_fragment(html: &str) -> String {
         out.push('>');
       }
     } else if r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-      let Some((h, t, sc)) = split_tag(r) else {
+      let Some((h, t, sc)) = scan_tag_open(r) else {
         return out;
       };
       let (tag, attrs) = h.split_at(name_len(h));

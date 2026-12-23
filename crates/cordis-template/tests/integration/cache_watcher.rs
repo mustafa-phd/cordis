@@ -2,11 +2,8 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
 
-use cordis_integrity::{IntegrityError, MlDsa65Keypair, blake3_hash};
-use cordis_template::{
-  CacheUpdateOutcome, CompiledTemplate, PropSchema, RenderContext, SignedTemplateBundle, TemplateCache, TemplateCompiler, TemplateConfig, TemplateError, TemplateService, TemplateValue,
-  render_to_string,
-};
+use cordis_integrity::blake3_hash;
+use cordis_template::{CacheUpdateOutcome, PropSchema, RenderContext, TemplateCache, TemplateError, TemplateService, TemplateValue, render_to_string};
 
 // ===========================================================================
 // Deliverable 4: O(1) Content-Addressed Cache, HMR Graph & ML-DSA-65 Ledger
@@ -79,73 +76,6 @@ fn cache_deduplication_transitive_invalidation_cycles_unchanged_skip_and_ledger(
   // 6. IntegrityLedger hash chain verifies unbroken from genesis to head
   assert!(!cache.ledger().is_empty());
   cache.verify_ledger().expect("ledger chain must verify");
-}
-
-#[test]
-fn ml_dsa_65_signed_postcard_bundle_verification_and_tamper_rejection() {
-  let keypair = MlDsa65Keypair::from_seed(&[42u8; 32]);
-  let other_keypair = MlDsa65Keypair::from_seed(&[99u8; 32]);
-
-  let compiler = TemplateCompiler::new();
-  let compiled: CompiledTemplate = compiler.compile("---\nconst env = \"prod\";\n---\n<div>{env}</div>").expect("compile");
-
-  let bundle = SignedTemplateBundle::sign("pages/prod.cordis", &compiled, &keypair).expect("sign bundle");
-
-  // Round-trip signed bundle via binary postcard
-  let bundle_bytes = bundle.to_postcard().expect("encode bundle");
-  let decoded = SignedTemplateBundle::from_postcard(&bundle_bytes).expect("decode bundle");
-  assert_eq!(decoded, bundle);
-
-  // 1. Reject when production cache has no public key configured
-  let mut unconfigured_cache = TemplateCache::new();
-  assert!(matches!(unconfigured_cache.load_signed_bundle(&decoded), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-
-  // 2. Accept valid signed bundle with matching ML-DSA-65 public key
-  let mut cache = TemplateCache::new().with_public_key(keypair.public_key().clone());
-  let (id, loaded) = cache.load_signed_bundle(&decoded).expect("valid signed bundle accepted");
-  assert_eq!(loaded.hash, compiled.hash);
-  assert!(cache.get_by_id(id).is_some());
-  assert!(cache.get_by_path(Path::new("pages/prod.cordis")).is_some());
-  cache.verify_ledger().expect("ledger verifies after bundle load");
-
-  // 3. Reject tampered payload (BLAKE3 digest mismatch)
-  let mut tampered_payload = decoded.clone();
-  tampered_payload.payload[0] ^= 0xFF;
-  assert!(matches!(cache.load_signed_bundle(&tampered_payload), Err(TemplateError::Integrity(IntegrityError::DigestMismatch { .. }))));
-
-  // 4. Reject tampered payload with recomputed digest (ML-DSA-65 signature invalid)
-  let mut forged_digest = tampered_payload;
-  forged_digest.digest = SignedTemplateBundle::compute_digest(forged_digest.version, &forged_digest.key_id, &forged_digest.path, &forged_digest.payload);
-  assert!(matches!(cache.load_signed_bundle(&forged_digest), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-
-  // 5. Reject path-substitution attack: mutating `bundle.path` alone triggers DigestMismatch
-  let mut substituted_path = decoded.clone();
-  substituted_path.path = "pages/admin.cordis".to_owned();
-  assert!(matches!(cache.load_signed_bundle(&substituted_path), Err(TemplateError::Integrity(IntegrityError::DigestMismatch { .. }))));
-
-  // 6. Reject path-substitution with recomputed digest: triggers VerificationFailed
-  let mut substituted_forged = substituted_path;
-  substituted_forged.digest = SignedTemplateBundle::compute_digest(substituted_forged.version, &substituted_forged.key_id, &substituted_forged.path, &substituted_forged.payload);
-  assert!(matches!(cache.load_signed_bundle(&substituted_forged), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-
-  // 7. Existing cached target path remains intact after rejected path-substitution on both
-  // TemplateCache and TemplateService
-  let admin_compiled = compiler.compile("<main>ADMIN-ONLY</main>").expect("compile admin");
-  let admin_bundle = SignedTemplateBundle::sign("pages/admin.cordis", &admin_compiled, &keypair).expect("sign admin");
-  cache.load_signed_bundle(&admin_bundle).expect("load valid admin bundle");
-  let before_hash = cache.get_by_path(Path::new("pages/admin.cordis")).expect("admin cached").hash;
-  assert!(cache.load_signed_bundle(&substituted_forged).is_err());
-  assert_eq!(cache.get_by_path(Path::new("pages/admin.cordis")).expect("admin still cached").hash, before_hash);
-
-  let service = TemplateService::with_config(TemplateConfig { public_key: Some(keypair.public_key().clone()), ..TemplateConfig::default() });
-  service.load_signed_bundle(&admin_bundle).expect("service loads admin bundle");
-  assert!(matches!(service.load_signed_bundle(&substituted_forged), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-  let admin_html = service.render(Path::new("pages/admin.cordis"), &HashMap::new()).expect("render intact admin");
-  assert_eq!(admin_html.html, "<main>ADMIN-ONLY</main>");
-
-  // 8. Reject bundle signed by wrong keypair
-  let wrong_sig_bundle = SignedTemplateBundle::sign("pages/prod.cordis", &compiled, &other_keypair).expect("sign with other key");
-  assert!(matches!(cache.load_signed_bundle(&wrong_sig_bundle), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -474,18 +404,6 @@ fn automatic_lexical_import_dependencies_across_compile_reload_and_signed_bundle
   assert!(evicted_after_unlink.contains(&child_id));
   assert!(!evicted_after_unlink.contains(&home_id));
   assert!(cache.get_by_id(home_id).is_some());
-
-  // 3. load_signed_bundle also wires relative imports lexically
-  let keypair = MlDsa65Keypair::from_seed(&[7u8; 32]);
-  let compiler = TemplateCompiler::new();
-  let signed_parent_tpl = compiler.compile("---\nimport Child from \"./Child.cordis\";\n---\n<section><Child /></section>").expect("compile signed parent");
-  let bundle = SignedTemplateBundle::sign("components/SignedParent.cordis", &signed_parent_tpl, &keypair).expect("sign parent");
-  cache.set_public_key(keypair.public_key().clone());
-  let (signed_parent_id, _) = cache.load_signed_bundle(&bundle).expect("load signed parent");
-  let evicted_signed = cache.invalidate(child_id);
-  assert!(evicted_signed.contains(&child_id));
-  assert!(evicted_signed.contains(&signed_parent_id));
-  assert!(cache.get_by_id(signed_parent_id).is_none());
   cache.verify_ledger().expect("ledger intact");
 }
 
@@ -729,53 +647,33 @@ fn concurrent_register_component_and_cache_reload_stay_serialized() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
-fn compile_and_signed_bundle_verify_do_not_hold_cache_write_lock_and_preserve_state_on_error() {
+fn compile_does_not_hold_cache_write_lock_and_preserves_state_on_error() {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-  let keypair = MlDsa65Keypair::from_seed(&[77u8; 32]);
-  let service = Arc::new(TemplateService::with_config(TemplateConfig { public_key: Some(keypair.public_key().clone()), ..TemplateConfig::default() }));
+  let service = Arc::new(TemplateService::new());
 
   let hot_path = "pages/hot.cordis";
   let initial = service.register_template(hot_path, "<p>hot-v1</p>").expect("register hot template");
   let initial_hash = initial.hash();
 
-  let compiled_ok = TemplateCompiler::new().compile("<section>signed-v1</section>").expect("compile signed");
-  let valid_bundle = SignedTemplateBundle::sign(hot_path, &compiled_ok, &keypair).expect("sign valid bundle");
-  let valid_postcard = valid_bundle.to_postcard().expect("encode valid bundle");
-
-  // Tamper signature on a bundle with matching key_id + digest so verify_strict actually runs.
-  let mut bad_sig_bundle = valid_bundle.clone();
-  let mut forged_payload = valid_bundle.payload.clone();
-  forged_payload[0] ^= 0x5A;
-  bad_sig_bundle.payload = forged_payload;
-  bad_sig_bundle.digest = SignedTemplateBundle::compute_digest(bad_sig_bundle.version, &bad_sig_bundle.key_id, &bad_sig_bundle.path, &bad_sig_bundle.payload);
-  let bad_sig_postcard = bad_sig_bundle.to_postcard().expect("encode tampered bundle");
-
   // 1. Deterministic lock-contention proof:
-  // Hold a read guard on `cache` while another thread compiles invalid syntax and verifies
-  // tampered ML-DSA-65 bundles (both struct and postcard). Because CPU-bound compile/decode/verify
-  // runs completely outside `cache.write()`, none of these block on the held read guard.
+  // Hold a read guard on `cache` while another thread compiles invalid syntax.
+  // Because CPU-bound compile runs completely outside `cache.write()`, it does not block on the held read guard.
   {
     let cache_arc = service.cache();
     let _read_guard = cache_arc.read().unwrap();
     let svc = Arc::clone(&service);
-    let bad_b = bad_sig_bundle.clone();
-    let bad_pc = bad_sig_postcard.clone();
     let worker = std::thread::spawn(move || {
       assert!(svc.register_template(hot_path, "---\nconst = ;\n---").is_err());
-      assert!(matches!(svc.load_signed_bundle(&bad_b), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-      assert!(matches!(svc.load_signed_bundle_postcard(&bad_pc), Err(TemplateError::Integrity(IntegrityError::VerificationFailed))));
-      assert!(matches!(svc.load_signed_bundle_postcard(&[0xFF, 0xFF, 0xFF]), Err(TemplateError::Codec(_))));
     });
-    worker.join().expect("compile/verify failures must not block on cache.read()");
+    worker.join().expect("compile failure must not block on cache.read()");
   }
 
-  // Existing cached template must be completely untouched after failed compile & verify.
+  // Existing cached template must be completely untouched after failed compile.
   assert_eq!(service.get_by_path(hot_path).expect("hot cached").hash, initial_hash);
   assert_eq!(service.render(hot_path, &HashMap::new()).unwrap().html, "<p>hot-v1</p>");
 
-  // 2. Concurrent readers (`render` + `get_by_path`) run uninterrupted alongside
-  // template compilations and ML-DSA-65 signed bundle loads.
+  // 2. Concurrent readers (`render` + `get_by_path`) run uninterrupted alongside template compilations.
   let stop = Arc::new(AtomicBool::new(false));
   let reads = Arc::new(AtomicUsize::new(0));
   let mut readers = Vec::new();
@@ -789,7 +687,7 @@ fn compile_and_signed_bundle_verify_do_not_hold_cache_write_lock_and_preserve_st
         let tpl = svc.get_by_path(hot_path).expect("hot template present");
         assert!(!tpl.ops.is_empty());
         let resp = svc.render(hot_path, &empty).expect("render hot template");
-        assert!(resp.html == "<p>hot-v1</p>" || resp.html == "<section>signed-v1</section>");
+        assert_eq!(resp.html, "<p>hot-v1</p>");
         reads.fetch_add(1, Ordering::Relaxed);
       }
     }));
@@ -799,16 +697,16 @@ fn compile_and_signed_bundle_verify_do_not_hold_cache_write_lock_and_preserve_st
     let src = format!("---\nconst n = {i};\n---\n<article>item-{{n}}</article>");
     service.register_template(format!("pages/item_{i}.cordis"), &src).expect("register template");
   }
-  service.load_signed_bundle(&valid_bundle).expect("load valid signed bundle");
-  service.load_signed_bundle_postcard(&valid_postcard).expect("load valid signed postcard");
-  assert!(service.load_signed_bundle(&bad_sig_bundle).is_err());
+  while reads.load(Ordering::Relaxed) == 0 {
+    std::thread::yield_now();
+  }
 
   stop.store(true, Ordering::Relaxed);
   for r in readers {
     r.join().expect("reader thread");
   }
   assert!(reads.load(Ordering::Relaxed) > 0);
-  assert_eq!(service.render(hot_path, &HashMap::new()).unwrap().html, "<section>signed-v1</section>");
+  assert_eq!(service.render(hot_path, &HashMap::new()).unwrap().html, "<p>hot-v1</p>");
   service.verify_ledger().expect("ledger must remain valid");
 }
 

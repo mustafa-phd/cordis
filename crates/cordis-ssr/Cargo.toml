@@ -10,6 +10,7 @@ repository.workspace = true
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
+cordis-core = { path = "../cordis-core" }
 futures-util = { workspace = true }
 memchr = { workspace = true }
 postcard = { workspace = true }
