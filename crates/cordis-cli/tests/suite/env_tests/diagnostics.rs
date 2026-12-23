@@ -1,4 +1,4 @@
-use cordis_cli::env::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, parse_dotenv, parse_dotenv_with_diagnostics};
+use cordis_cli::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, parse_dotenv, parse_dotenv_with_diagnostics};
 
 #[test]
 fn parse_dotenv_with_diagnostics_tracks_lines_and_reports_syntax_issues() {

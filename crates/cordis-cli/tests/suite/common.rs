@@ -71,7 +71,7 @@ pub(crate) async fn wait_notified(notify: &tokio::sync::Notify, timeout: std::ti
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn subscribe_service_notify(rt: &cordis_cli::worker::NativeRuntime) -> (std::sync::Arc<tokio::sync::Notify>, cordis_core::Disposable) {
+pub(crate) fn subscribe_service_notify(rt: &cordis_cli::NativeRuntime) -> (std::sync::Arc<tokio::sync::Notify>, cordis_core::Disposable) {
   let notify = std::sync::Arc::new(tokio::sync::Notify::new());
   let notify_c = std::sync::Arc::clone(&notify);
   let sub = rt

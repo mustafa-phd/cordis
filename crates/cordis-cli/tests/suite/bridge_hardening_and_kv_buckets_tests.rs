@@ -2,10 +2,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cordis_cli::config::{WorkerConfig, normalize_config_keys};
-use cordis_cli::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_decl_wasm_manifest};
-use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
-use cordis_cli::worker::{NativeRuntime, build_logger};
+use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_decl_wasm_manifest};
+use cordis_cli::{KvStore, WasmFsScope, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
+use cordis_cli::{NativeRuntime, build_logger};
+use cordis_cli::{WorkerConfig, normalize_config_keys};
 use cordis_core::Context;
 use cordis_fs::{Fs, FsProvider, LocalFs};
 use cordis_package_wasm::{
@@ -19,7 +19,7 @@ use crate::common::TempDir;
 #[cfg(feature = "server")]
 #[tokio::test]
 async fn server_rpc_route_prefix_isolation_blocks_reserved_traversal_and_unscoped_paths() {
-  use cordis_cli::wasm_bridges::{ServerRouteRegistry, server_rpc_service};
+  use cordis_cli::{ServerRouteRegistry, server_rpc_service};
   use cordis_package_wasm::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest};
 
   let limits = WasmResourceLimits { max_routes_per_plugin: 4, ..WasmResourceLimits::default() };
@@ -85,7 +85,7 @@ async fn server_rpc_route_prefix_isolation_blocks_reserved_traversal_and_unscope
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn http_stream_upload_enforces_cumulative_byte_limit_and_releases_slot() {
   use crate::common::spawn_test_http_server;
-  use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_upload_limit};
+  use cordis_cli::{WasmHttpPolicy, http_client_rpc_service_with_upload_limit};
   use cordis_http::{Http, HttpConfig};
   use cordis_package_wasm::{HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse, OutboundHostMatcher};
   use tokio::io::AsyncReadExt;
@@ -199,7 +199,7 @@ async fn wasm_fs_scope_invalid_url_and_native_runtime_boot_propagates_error() {
 #[cfg(feature = "ssr")]
 #[tokio::test]
 async fn ssr_bridge_indexed_head_and_slot_ordering_quotas_and_fiber_cleanup() {
-  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_cli::{SsrBridge, ssr_rpc_service};
   use cordis_package_wasm::{RegisterHeadHookRequest, RegisterSlotProviderRequest, SlotProviderSource};
 
   let bridge = SsrBridge::new();
@@ -344,7 +344,7 @@ async fn include_accepts_typed_wasm_manifests_and_enforces_signed_sidecar_immuta
 #[cfg(feature = "hmr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
-  use cordis_cli::hmr::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+  use cordis_cli::{HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
   use ntex::http::body::{Body, ResponseBody};
   use ntex::util::Bytes;
   use ntex::web::test::TestRequest;

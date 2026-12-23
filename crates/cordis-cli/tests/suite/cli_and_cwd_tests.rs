@@ -165,8 +165,8 @@ fn keygen_defaults_and_scaffold_flags_help_completions_and_mutual_exclusion() {
 
 #[test]
 fn parse_args_build_supports_repeatable_plugin_filter_and_json_flag() {
-  use cordis_cli::cli::{CliAction, parse_args};
-  use cordis_cli::config::WorkerConfig;
+  use cordis_cli::WorkerConfig;
+  use cordis_cli::{CliAction, parse_args};
 
   let cmd = parse_args(&["build".into(), "app.yml".into(), "-p".into(), "alpha".into(), "--plugin".into(), "beta".into(), "--plugin=gamma".into(), "--json".into()], WorkerConfig::default())
     .expect("parse build flags");
@@ -179,7 +179,7 @@ fn parse_args_build_supports_repeatable_plugin_filter_and_json_flag() {
     other => panic!("expected CliAction::Build, got {other:?}"),
   }
 
-  let help = cordis_cli::cli::show_command_help("build").expect("build help");
+  let help = cordis_cli::show_command_help("build").expect("build help");
   assert!(help.contains("--plugin"), "build help must document --plugin:\n{help}");
   assert!(help.contains("--json"), "build help must document --json:\n{help}");
 }

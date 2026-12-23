@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use cordis_cli::builder::preset_build_steps;
-use cordis_cli::cli::{CliAction, GraphFormat, InfoOptions, ManifestAction, parse_args};
-use cordis_cli::config::{EnvLoadOptions, PluginToolchain, WorkerConfig};
-use cordis_cli::diagnostics::{ConfigOutput, DependencyGraphSnapshot, collect_info, export_config_json_schema, format_dependency_graph, run_check_with_env_and_overrides};
-use cordis_cli::integrity::run_manifest;
+use cordis_cli::preset_build_steps;
+use cordis_cli::run_manifest;
+use cordis_cli::{CliAction, GraphFormat, InfoOptions, ManifestAction, parse_args};
+use cordis_cli::{ConfigOutput, DependencyGraphSnapshot, collect_info, export_config_json_schema, format_dependency_graph, run_check_with_env_and_overrides};
+use cordis_cli::{EnvLoadOptions, PluginToolchain, WorkerConfig};
 
 use crate::common::TempDir;
 

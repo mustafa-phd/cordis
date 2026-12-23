@@ -5,12 +5,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use cordis_cli::builder::run_dev_with_shutdown;
-use cordis_cli::cli::DevOptions;
-use cordis_cli::config::{BuildRunOptions, EnvLoadOptions, WorkerConfig};
+use cordis_cli::DevOptions;
+use cordis_cli::run_dev_with_shutdown;
+use cordis_cli::{BuildRunOptions, EnvLoadOptions, WorkerConfig};
 #[cfg(feature = "hmr")]
-use cordis_cli::hmr::{HMR_CLIENT_ROUTE, WasmHmr};
-use cordis_cli::worker::{NativeRuntime, build_logger};
+use cordis_cli::{HMR_CLIENT_ROUTE, WasmHmr};
+use cordis_cli::{NativeRuntime, build_logger};
 #[cfg(feature = "hmr")]
 use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, OutputFormat};
@@ -103,7 +103,7 @@ async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
   // Remove the signature -> @cordisjs/hmr reload_path must reject unsigned reload under strict policy!
   std::fs::remove_file(&sig_path).unwrap();
   let ev = hmr.reload_path(&wasm_path).await;
-  assert!(matches!(ev, cordis_cli::hmr::ReloadEvent::Failed { .. }), "@cordisjs/hmr must reject unsigned reload under strict policy, got: {ev:?}");
+  assert!(matches!(ev, cordis_cli::ReloadEvent::Failed { .. }), "@cordisjs/hmr must reject unsigned reload under strict policy, got: {ev:?}");
   rt.shutdown(None).await;
 
   // 2. --allow-unsigned-wasm permits unsigned .wasm via runtime loader.
@@ -166,7 +166,7 @@ async fn native_runtime_watch_reloads_config_and_env_files() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("initial-mode"), "expected initial env value in effective tree: {}", tree_json(&rt));
 
   // OS watches are registered synchronously before boot_with_env returns;
@@ -319,9 +319,8 @@ async fn native_runtime_watch_reloads_std_env_with_update_removal_and_rollback()
 
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
 
-  let try_get_std_env = |r: &NativeRuntime| {
-    r.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env")))
-  };
+  let try_get_std_env =
+    |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
   let get_std_env = |r: &NativeRuntime| try_get_std_env(r).expect("@cordisjs/env should provide std:env");
 
   let initial = get_std_env(&rt);
@@ -399,7 +398,7 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
   // NUL bytes in env_files must be rejected at boot and produce no watched paths.
   let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".to_string(), "secrets/custom.env".to_string()], no_env: false, ..EnvLoadOptions::default() };
   let expected_nested = std::fs::canonicalize(&nested_dir).unwrap().join("custom.env");
-  assert!(cordis_cli::worker::resolve_watched_env_paths(&cfg_path, &nul_opts, &BTreeMap::new()).is_empty());
+  assert!(cordis_cli::resolve_watched_env_paths(&cfg_path, &nul_opts, &BTreeMap::new()).is_empty());
 
   let log_path = parent.path().join("confinement.log");
   let mut cfg = base_worker_config(cfg_path);
@@ -427,7 +426,7 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
 fn watch_debouncer_enforces_max_wait_and_max_pending_overflow() {
   use std::time::Instant;
 
-  use cordis_cli::worker::WatchDebouncer;
+  use cordis_cli::WatchDebouncer;
 
   let t0 = Instant::now();
   let mut deb = WatchDebouncer::with_limits(Duration::from_millis(50), Duration::from_millis(150), 2);
@@ -485,7 +484,7 @@ async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
   let penv = BTreeMap::new();
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
 
-  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+  let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
   assert!(tree_json(&rt).contains("v0"));
 
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
@@ -620,7 +619,7 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
 #[cfg(feature = "hmr")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors() {
-  use cordis_cli::hmr::HMR_EVENTS_ROUTE;
+  use cordis_cli::HMR_EVENTS_ROUTE;
 
   const MINIMAL_GUEST_WAT: &str = r#"
 (component
@@ -915,9 +914,8 @@ async fn native_runtime_live_env_reflects_edits_deletions_and_process_env_shadow
   assert_eq!(snap1.get("REMOVABLE_KEY").map(String::as_str), Some("present"));
   assert_eq!(snap1.get("SHADOWED_KEY").map(String::as_str), Some("from-os"));
 
-  let try_get_std_env = |r: &NativeRuntime| {
-    r.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::env::LoadedEnv>("std:env")))
-  };
+  let try_get_std_env =
+    |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
   let (svc_notify, _svc_sub) = subscribe_service_notify(&rt);
 
   std::fs::write(&env_path, "DYNAMIC_KEY=v2\nSHADOWED_KEY=from-dotenv-v2\n").unwrap();

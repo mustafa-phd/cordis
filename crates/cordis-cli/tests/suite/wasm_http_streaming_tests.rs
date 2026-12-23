@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::common::spawn_test_http_server;
-use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+use cordis_cli::{WasmHttpPolicy, http_client_rpc_service_with_policy};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions, FiberSnapshot, Inject};
 use cordis_http::{Http, HttpConfig};
 use cordis_package_wasm::{
@@ -354,7 +354,7 @@ async fn http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal() 
 #[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
-  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_cli::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
   use cordis_package_wasm::{
     HttpStreamChunkResponse, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy,
   };
@@ -609,7 +609,7 @@ async fn http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal() {
 #[cfg(feature = "server")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes() {
-  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_cli::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
   use cordis_package_wasm::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
   use cordis_server::{Server, ServerConfig};
 

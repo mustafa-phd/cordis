@@ -1,4 +1,4 @@
-use cordis_cli::include::decl_wasm_manifest_schema;
+use cordis_cli::decl_wasm_manifest_schema;
 use cordis_spec::SchemaType;
 
 #[test]
@@ -10,7 +10,7 @@ fn decl_wasm_manifest_schema_is_object() {
 mod wasm_host_tests {
   use std::sync::Arc;
 
-  use cordis_cli::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
+  use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
   use cordis_core::Context;
   use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
   use cordis_package_wasm::{
@@ -365,9 +365,9 @@ mod wasm_host_tests {
   async fn declarative_manifest_preserves_allowed_provides_and_max_provided_services_and_rejects_signed_conflicts() {
     use std::collections::BTreeMap;
 
-    use cordis_cli::config::WorkerConfig;
-    use cordis_cli::include::decl_wasm_manifest_schema;
-    use cordis_cli::worker::{NativeRuntime, build_logger};
+    use cordis_cli::WorkerConfig;
+    use cordis_cli::decl_wasm_manifest_schema;
+    use cordis_cli::{NativeRuntime, build_logger};
     use cordis_spec::SchemaType;
 
     // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.

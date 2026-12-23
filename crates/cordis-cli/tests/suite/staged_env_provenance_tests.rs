@@ -1,9 +1,9 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use cordis_cli::config::EnvLoadOptions;
-use cordis_cli::env::loader::load_cli_env_for_config_with_process_env;
-use cordis_cli::include::{
+use cordis_cli::EnvLoadOptions;
+use cordis_cli::load_cli_env_for_config_with_process_env;
+use cordis_cli::{
   ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, resolve_config_sync,
 };
 use cordis_core::{Component, Context, EffectOutput};
