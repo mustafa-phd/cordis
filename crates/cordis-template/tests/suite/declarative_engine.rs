@@ -692,10 +692,178 @@ fn serializes_template_value_to_json_string_for_all_variants() {
 
   let map =
     TemplateValue::Map(HashMap::from([("num".into(), TemplateValue::Int(9)), ("nested".into(), TemplateValue::List(vec![TemplateValue::String("ok".into()), TemplateValue::Float(f64::INFINITY)]))]));
-  let parsed: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
-  assert_eq!(parsed, serde_json::json!({ "num": 9, "nested": ["ok", null] }));
+  #[cfg(feature = "json")]
+  {
+    let parsed: serde_json::Value = serde_json::from_str(&map.to_json_string()).unwrap();
+    assert_eq!(parsed, serde_json::json!({ "num": 9, "nested": ["ok", null] }));
+  }
+  #[cfg(not(feature = "json"))]
+  {
+    let json = map.to_json_string();
+    assert!(json == r#"{"num":9,"nested":["ok",null]}"# || json == r#"{"nested":["ok",null],"num":9}"#, "unexpected json: {json}");
+  }
 
   // Verify TemplateValue postcard wire format round-trip remains intact.
   let roundtrip = TemplateValue::from_postcard(&map.to_postcard().unwrap()).unwrap();
   assert_eq!(roundtrip, map);
+}
+
+#[tokio::test]
+async fn streams_nested_component_slots_directly_with_single_charge_budget() {
+  let compiler = TemplateCompiler::new();
+  let body_16k = "a".repeat(16 * 1024);
+
+  // 1. Nested-call layout: <L1><L2>...<LD>{body}</LD>...</L2></L1> at depth 4 and depth 16.
+  for depth in [4usize, 16usize] {
+    let mut comps = ComponentLibrary::new();
+    for i in 1..=depth {
+      comps.insert(format!("L{i}"), Arc::new(compiler.compile(&format!("<div data-l=\"{i}\"><slot /></div>")).unwrap()));
+    }
+    let mut page_src = String::new();
+    let mut expected_prefix = String::new();
+    let mut expected_suffix = String::new();
+    for i in 1..=depth {
+      page_src.push_str(&format!("<L{i}>"));
+      expected_prefix.push_str(&format!("<div data-l=\"{i}\">"));
+    }
+    page_src.push_str("{body}");
+    for i in (1..=depth).rev() {
+      page_src.push_str(&format!("</L{i}>"));
+      expected_suffix.push_str("</div>");
+    }
+    let expected = format!("{expected_prefix}{body_16k}{expected_suffix}");
+    let page = compiler.compile(&page_src).unwrap();
+    let props = HashMap::from([("body".into(), TemplateValue::String(body_16k.clone()))]);
+
+    // Succeeds within the default 64 KiB VmBudget across buffered, async, and streaming APIs.
+    let mut ctx = RenderContext::new();
+    ctx.components = Arc::new(comps);
+    let sync_html = render_to_string(&page, &props, &ctx).unwrap();
+    let async_html = render_to_string_async(&page, &props, &ctx).await.unwrap();
+    let stream_html = render_stream(&page, &props, &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+    assert_eq!(sync_html, expected);
+    assert_eq!(async_html, expected);
+    assert_eq!(stream_html, expected);
+
+    // Exact single-charge accounting: succeeds at max_allocations == expected.len(), fails at expected.len() - 1.
+    let mut exact_ctx = ctx.clone();
+    exact_ctx.limits.max_allocations = expected.len();
+    assert_eq!(render_to_string(&page, &props, &exact_ctx).unwrap(), expected);
+
+    let mut tight_ctx = ctx;
+    tight_ctx.limits.max_allocations = expected.len() - 1;
+    assert!(matches!(render_to_string(&page, &props, &tight_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+  }
+
+  // 2. Forwarded-slot layout chain: Page -> F16 -> F15 -> ... -> F1, each wrapping <slot />.
+  let mut fwd_comps = ComponentLibrary::new();
+  fwd_comps.insert("F1".into(), Arc::new(compiler.compile("<section data-f=\"1\"><slot /></section>").unwrap()));
+  for i in 2..=16 {
+    let prev = i - 1;
+    fwd_comps.insert(format!("F{i}"), Arc::new(compiler.compile(&format!("<F{prev}><div data-f=\"{i}\"><slot /></div></F{prev}>")).unwrap()));
+  }
+  let fwd_page = compiler.compile("<F16>{body}</F16>").unwrap();
+  let mut fwd_expected = String::from("<section data-f=\"1\">");
+  for i in 2..=16 {
+    fwd_expected.push_str(&format!("<div data-f=\"{i}\">"));
+  }
+  fwd_expected.push_str(&body_16k);
+  for _ in 2..=16 {
+    fwd_expected.push_str("</div>");
+  }
+  fwd_expected.push_str("</section>");
+
+  let props = HashMap::from([("body".into(), TemplateValue::String(body_16k.clone()))]);
+  let mut fwd_ctx = RenderContext::new();
+  fwd_ctx.components = Arc::new(fwd_comps);
+  assert_eq!(render_to_string(&fwd_page, &props, &fwd_ctx).unwrap(), fwd_expected);
+
+  // Single-charge budget verification on the 16-layer forwarded-slot chain.
+  fwd_ctx.limits.max_allocations = fwd_expected.len();
+  assert_eq!(render_to_string(&fwd_page, &props, &fwd_ctx).unwrap(), fwd_expected);
+  fwd_ctx.limits.max_allocations = fwd_expected.len() - 1;
+  assert!(matches!(render_to_string(&fwd_page, &props, &fwd_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+
+  // 3. Zero-copy borrowed prop forwarding across 16 component layers.
+  let mut prop_comps = ComponentLibrary::new();
+  prop_comps.insert("P1".into(), Arc::new(compiler.compile("<p>{payload}</p>").unwrap()));
+  for i in 2..=16 {
+    let prev = i - 1;
+    prop_comps.insert(format!("P{i}"), Arc::new(compiler.compile(&format!("<P{prev} payload={{payload}} tag=\"layer-{i}\" />")).unwrap()));
+  }
+  let prop_page = compiler.compile("<P16 payload={body} />").unwrap();
+  let prop_expected = format!("<p>{body_16k}</p>");
+  let mut prop_ctx = RenderContext::new();
+  prop_ctx.components = Arc::new(prop_comps);
+  prop_ctx.limits.max_allocations = prop_expected.len();
+  assert_eq!(render_to_string(&prop_page, &props, &prop_ctx).unwrap(), prop_expected);
+  prop_ctx.limits.max_allocations = prop_expected.len() - 1;
+  assert!(matches!(render_to_string(&prop_page, &props, &prop_ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+}
+
+#[tokio::test]
+async fn preserves_forwarded_named_fallback_scoped_and_many_prop_semantics() {
+  let compiler = TemplateCompiler::new();
+
+  // Named & default slots forwarded across Outer -> Inner with fallbacks for absent and dynamically empty slots.
+  let inner = Arc::new(
+    compiler.compile("<article><header><slot name=\"hdr\">inner-hdr</slot></header><main><slot>inner-body</slot></main><footer><slot name=\"ftr\">inner-ftr</slot></footer></article>").unwrap(),
+  );
+  let outer = Arc::new(compiler.compile("<Inner><template slot=\"hdr\"><slot name=\"hdr\" /></template><slot /><template slot=\"ftr\"><slot name=\"ftr\" /></template></Inner>").unwrap());
+  let loop_card = Arc::new(compiler.compile("---\nconst local = \"card-local\";\n---\n<li data-l=\"{local}\" data-p=\"{label}\"><slot>empty-item</slot></li>").unwrap());
+  // Component with >16 props to exercise the borrowed HashMap prop path alongside Slice.
+  let many_props = Arc::new(compiler.compile("<span>{p0}-{p9}-{p17}-{dup}</span>").unwrap());
+  // Component combining repeated <slot /> with an async slot fallback referencing <slot />.
+  let async_reuse = Arc::new(compiler.compile("<div><slot />|<slot name=\"feed\"><slot /></slot></div>").unwrap());
+
+  let mut comps = ComponentLibrary::new();
+  comps.insert("Inner".into(), inner);
+  comps.insert("Outer".into(), outer);
+  comps.insert("LoopCard".into(), loop_card);
+  comps.insert("ManyProps".into(), many_props);
+  comps.insert("AsyncReuse".into(), async_reuse);
+
+  let calls = Arc::new(AtomicUsize::new(0));
+  let calls_ref = Arc::clone(&calls);
+  let mut hosts = HostRegistry::new();
+  hosts.insert(
+    "tick".into(),
+    Arc::new(move |_| {
+      let n = calls_ref.fetch_add(1, Ordering::SeqCst) + 1;
+      Ok(TemplateValue::from(format!("t{n}")))
+    }),
+  );
+
+  let mut ctx = RenderContext::new().with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
+  ctx.components = Arc::new(comps);
+  ctx.hosts = Arc::new(hosts);
+
+  // Forwarded named slot populated, default slot dynamically empty -> falls back to inner-body, footer absent -> inner-ftr.
+  let page1 = compiler.compile("<Outer><h1 slot=\"hdr\">{title}</h1>{#if show}<p>hidden</p>{/if}</Outer>").unwrap();
+  let props1 = HashMap::from([("title".into(), TemplateValue::from("Hi")), ("show".into(), TemplateValue::Bool(false))]);
+  assert_eq!(render_to_string(&page1, &props1, &ctx).unwrap(), "<article><header><h1>Hi</h1></header><main>inner-body</main><footer>inner-ftr</footer></article>");
+
+  // Lexical scoping inside slots: caller's frontmatter local & loop frame remain visible and are not shadowed by child's frontmatter.
+  let page2 = compiler.compile("---\nconst local = \"page-local\";\n---\n<ul>{#each items as it, idx}<LoopCard label={it}><b>{local}:{idx}:{it}</b></LoopCard>{/each}</ul>").unwrap();
+  let props2 = HashMap::from([("items".into(), TemplateValue::List(vec![TemplateValue::from("x"), TemplateValue::from("y")]))]);
+  assert_eq!(
+    render_to_string(&page2, &props2, &ctx).unwrap(),
+    "<ul><li data-l=\"card-local\" data-p=\"x\"><b>page-local:0:x</b></li><li data-l=\"card-local\" data-p=\"y\"><b>page-local:1:y</b></li></ul>"
+  );
+
+  // >16 props + duplicate prop key (last-wins).
+  let mut many_tag = String::from("<ManyProps");
+  for i in 0..18 {
+    many_tag.push_str(&format!(" p{i}=\"v{i}\""));
+  }
+  many_tag.push_str(" dup=\"first\" dup={last} />");
+  let page3 = compiler.compile(&many_tag).unwrap();
+  let props3 = HashMap::from([("last".into(), TemplateValue::from("second"))]);
+  assert_eq!(render_to_string(&page3, &props3, &ctx).unwrap(), "<span>v0-v9-v17-second</span>");
+
+  // Repeated <slot /> inside main output and inside an async fallback evaluates the slot expression only once.
+  let page4 = compiler.compile("<AsyncReuse>[{tick()}]</AsyncReuse>").unwrap();
+  let stream_html = render_stream(&page4, &HashMap::new(), &ctx).unwrap().map(Result::unwrap).collect::<Vec<_>>().await.concat();
+  assert!(stream_html.contains("[t1]") && stream_html.contains("LIVE"), "unexpected stream output: {stream_html}");
+  assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
