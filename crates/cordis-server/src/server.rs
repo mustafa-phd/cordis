@@ -36,6 +36,18 @@ type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(Arc<RouteEntry>, 
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
+#[derive(Default)]
+struct RouteTable {
+  index: RouteIndex,
+  routes: HashMap<u64, Arc<RouteEntry>>,
+}
+
+#[derive(Default)]
+struct FallbackTable {
+  index: PrefixIndex,
+  fallbacks: HashMap<u64, Arc<FallbackEntry>>,
+}
+
 struct ServerState {
   ctx: Context,
   config: ServerConfig,
@@ -46,10 +58,8 @@ struct ServerState {
   next_route_id: AtomicU64,
   next_fallback_id: AtomicU64,
   next_req_id: AtomicU64,
-  index: RwLock<RouteIndex>,
-  routes: RwLock<HashMap<u64, Arc<RouteEntry>>>,
-  fallback_index: RwLock<PrefixIndex>,
-  fallbacks: RwLock<HashMap<u64, Arc<FallbackEntry>>>,
+  routes: RwLock<RouteTable>,
+  fallbacks: RwLock<FallbackTable>,
   runtime: Mutex<Option<NtexRuntime>>,
 }
 
@@ -70,8 +80,9 @@ pub struct RouteHandle {
 impl RouteHandle {
   pub fn dispose(&self) {
     if !self.disposed.swap(true, Ordering::AcqRel) {
-      write(&self.state.routes).remove(&self.id);
-      write(&self.state.index).remove(self.id);
+      let mut table = write(&self.state.routes);
+      table.routes.remove(&self.id);
+      table.index.remove(self.id);
     }
   }
 }
@@ -85,8 +96,9 @@ pub struct FallbackHandle {
 impl FallbackHandle {
   pub fn dispose(&self) {
     if !self.disposed.swap(true, Ordering::AcqRel) {
-      write(&self.state.fallbacks).remove(&self.id);
-      write(&self.state.fallback_index).remove(self.id);
+      let mut table = write(&self.state.fallbacks);
+      table.fallbacks.remove(&self.id);
+      table.index.remove(self.id);
     }
   }
 }
@@ -153,8 +165,7 @@ fn run_ntex(
       0 => KeepAlive::Disabled,
       ms => KeepAlive::Timeout(secs(ms)),
     };
-    let mut hcfg =
-      HttpServiceConfig::new().set_request_target_validation(false).set_request_target_normalization(false).set_keepalive(ka).set_client_timeout(secs(st.config.client_request_timeout_ms));
+    let mut hcfg = HttpServiceConfig::new().set_request_target_validation(true).set_request_target_normalization(false).set_keepalive(ka).set_client_timeout(secs(st.config.client_request_timeout_ms));
     if st.config.max_header_bytes > 65_535 {
       hcfg = hcfg.set_max_buf_size(st.config.max_header_bytes.saturating_add(4096));
     }
@@ -197,9 +208,7 @@ impl Server {
       next_route_id: AtomicU64::new(1),
       next_fallback_id: AtomicU64::new(1),
       next_req_id: AtomicU64::new(1),
-      index: RwLock::default(),
       routes: RwLock::default(),
-      fallback_index: RwLock::default(),
       fallbacks: RwLock::default(),
       runtime: Mutex::new(None),
     });
@@ -263,7 +272,7 @@ impl Server {
     self.routes()
   }
   pub fn routes(&self) -> Vec<RouteDescriptor> {
-    let mut v: Vec<_> = read(&self.state.routes).values().map(|e| (*e.0).clone()).collect();
+    let mut v: Vec<_> = read(&self.state.routes).routes.values().map(|e| (*e.0).clone()).collect();
     v.sort_by_key(|d| d.id);
     v
   }
@@ -282,13 +291,14 @@ impl Server {
     let prefix = self.resolve_prefix(ctx);
     let full = join_prefix(&prefix, &pattern);
     let id = self.state.next_route_id.fetch_add(1, Ordering::Relaxed);
-    let desc =
-      Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method: m.to_ascii_lowercase() }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full.clone() } });
+    let method = m.to_ascii_lowercase();
+    let desc = Arc::new(RouteDescriptor { id, kind: RouteKind::Http { method: method.clone() }, options, pattern: RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern: full.clone() } });
     let handle = Arc::new(RouteHandle { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
     let rd = Arc::clone(&handle);
     on_dispose(ctx, "server.http_route", move || rd.dispose())?;
-    write(&self.state.routes).insert(id, Arc::new((desc, h)));
-    write(&self.state.index).insert(id, &full);
+    let mut table = write(&self.state.routes);
+    table.routes.insert(id, Arc::new((desc, h)));
+    table.index.insert(id, &method, &full);
     Ok(handle)
   }
   impl_http_verbs!(server);
@@ -305,8 +315,9 @@ impl Server {
     let handle = Arc::new(FallbackHandle { id, state: Arc::clone(&self.state), disposed: AtomicBool::new(false) });
     let fd = Arc::clone(&handle);
     on_dispose(ctx, "server.fallback", move || fd.dispose())?;
-    write(&self.state.fallbacks).insert(id, Arc::new((desc, h)));
-    write(&self.state.fallback_index).insert(id, &full_prefix);
+    let mut table = write(&self.state.fallbacks);
+    table.fallbacks.insert(id, Arc::new((desc, h)));
+    table.index.insert(id, &full_prefix);
     Ok(handle)
   }
   pub fn fallback_typed_wasm(&self, ctx: &Context, h: WasmHttpHandler) -> Res<Arc<FallbackHandle>> {
@@ -325,6 +336,10 @@ impl Server {
     let p = RoutePath::new(prefix.into());
     let prefix = if p.as_str() == "/" { String::new() } else { p.as_str().to_owned() };
     RouteGroup { server: self.clone(), ctx: ctx.clone(), prefix, options: RouteOptions::new(), hooks: RouteHooks::new() }
+  }
+  pub async fn inject(&self, req: Request) -> HttpResponseData {
+    let hbytes = req.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.len() + v.len() + 4));
+    execute_http_pipeline(Arc::clone(&self.state), req, hbytes).await
   }
   pub async fn close(&self) {
     if self.state.closing.swap(true, Ordering::AcqRel) {
@@ -511,6 +526,9 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
   if state.closing.load(Ordering::Acquire) && state.config.return_503_on_closing {
     return early(503, b"Service Unavailable", true);
   }
+  if !req.has_valid_target() {
+    return early(400, b"Bad Request", true);
+  }
   if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes {
     return early(431, b"Request Header Fields Too Large", false);
   }
@@ -580,8 +598,8 @@ async fn with_timeout<T>(ms: u64, fut: impl std::future::Future<Output = Res<T>>
 
 async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res<bool> {
   let candidates: Vec<_> = {
-    let fbs = read(&state.fallbacks);
-    read(&state.fallback_index).match_longest_first(req.path()).into_iter().filter_map(|id| fbs.get(&id).cloned()).collect()
+    let table = read(&state.fallbacks);
+    table.index.match_longest_first(req.path()).into_iter().filter_map(|id| table.fallbacks.get(&id).cloned()).collect()
   };
   for entry in candidates {
     let check = ServerRouteCheckPayload { req: req.clone(), route: Arc::clone(&entry.0) };
@@ -613,20 +631,13 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
   }
   let method = req.method().to_ascii_lowercase();
   let (matched, other_methods) = {
-    let routes = read(&state.routes);
-    let mut matched = Vec::new();
-    let mut other = Vec::new();
-    for (id, params) in read(&state.index).match_all(req.path()) {
-      let Some(e) = routes.get(&id) else {
-        continue;
-      };
-      let RouteKind::Http { method: ref rm } = e.0.kind;
-      if rm == "all" || rm == &method || (method == "head" && rm == "get") {
-        matched.push((Arc::clone(e), params));
-      } else {
-        other.push((Arc::clone(&e.0), params));
-      }
-    }
+    let table = read(&state.routes);
+    let matched: Vec<_> = table.index.match_for_method(&method, req.path()).into_iter().filter_map(|(id, params)| table.routes.get(&id).map(|e| (Arc::clone(e), params))).collect();
+    let other = if matched.is_empty() {
+      table.index.match_other_methods(&method, req.path()).into_iter().filter_map(|(id, params)| table.routes.get(&id).map(|e| (Arc::clone(&e.0), params))).collect()
+    } else {
+      Vec::new()
+    };
     (matched, other)
   };
   if matched.is_empty() {

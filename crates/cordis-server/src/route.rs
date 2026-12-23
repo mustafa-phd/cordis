@@ -4,7 +4,7 @@
 use crate::http::decode_percent_lenient;
 use std::collections::BTreeMap;
 #[cfg(not(target_arch = "wasm32"))]
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoutePath(String);
@@ -44,8 +44,8 @@ impl RouteParams {
 struct RadixNode {
   stat: HashMap<String, RadixNode>,
   param: Option<Box<RadixNode>>,
-  wc: HashSet<u64>,
-  ids: HashSet<u64>,
+  wc: BTreeSet<u64>,
+  ids: BTreeSet<u64>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RadixNode {
@@ -111,15 +111,17 @@ impl RadixNode {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub(crate) struct RouteIndex {
-  radix: RadixNode,
-  routes: HashMap<u64, (String, Vec<String>, Option<String>)>,
+  by_method: HashMap<String, RadixNode>,
+  routes: HashMap<u64, (String, String, Vec<String>, Option<String>)>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl RouteIndex {
-  fn segs(norm: &str) -> Vec<&str> {
-    norm.split('/').filter(|s| !s.is_empty()).collect()
+  fn segs(raw: &str) -> Vec<&str> {
+    let t = raw.trim().trim_matches('/');
+    if t.is_empty() { Vec::new() } else { t.split('/').filter(|s| !s.is_empty()).collect() }
   }
-  pub fn insert(&mut self, id: u64, pattern: &str) {
+  pub fn insert(&mut self, id: u64, method: &str, pattern: &str) {
+    let method = method.to_ascii_lowercase();
     let norm = RoutePath::new(pattern).0;
     let segs = Self::segs(&norm);
     let (mut params, mut wc) = (Vec::new(), None);
@@ -132,29 +134,66 @@ impl RouteIndex {
         params.push(p.to_owned());
       }
     }
-    self.radix.insert(&segs, id);
-    self.routes.insert(id, (norm, params, wc));
+    self.by_method.entry(method.clone()).or_default().insert(&segs, id);
+    self.routes.insert(id, (method, norm, params, wc));
   }
   pub fn remove(&mut self, id: u64) {
-    if let Some((pat, _, _)) = self.routes.remove(&id) {
-      self.radix.remove(&Self::segs(&pat), id);
+    if let Some((method, pat, _, _)) = self.routes.remove(&id)
+      && let Some(node) = self.by_method.get_mut(&method)
+      && node.remove(&Self::segs(&pat), id)
+    {
+      self.by_method.remove(&method);
     }
   }
-  pub fn match_all(&self, path: &str) -> Vec<(u64, RouteParams)> {
-    let (norm, mut raw, mut cap) = (RoutePath::new(path).0, Vec::new(), Vec::new());
-    self.radix.match_into(&Self::segs(&norm), &mut cap, &mut raw);
-    raw.sort_by_key(|x| x.0);
+  fn collect_matches(&self, mut raw: Vec<(u64, Vec<String>, Option<String>)>) -> Vec<(u64, RouteParams)> {
+    if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
+      raw.sort_by_key(|x| x.0);
+    }
     raw
       .into_iter()
       .filter_map(|(id, vals, wc)| {
-        let (_, pnames, wname) = self.routes.get(&id)?;
-        let mut named: BTreeMap<_, _> = pnames.iter().cloned().zip(vals).collect();
-        if let (Some(wn), Some(wv)) = (wname, &wc) {
-          named.insert(wn.clone(), wv.clone());
-        }
-        Some((id, RouteParams { named, wildcard: wc }))
+        let (_, _, pnames, wname) = self.routes.get(&id)?;
+        let params = if pnames.is_empty() && wname.is_none() {
+          RouteParams { named: BTreeMap::new(), wildcard: wc }
+        } else {
+          let mut named: BTreeMap<_, _> = pnames.iter().cloned().zip(vals).collect();
+          if let (Some(wn), Some(wv)) = (wname, &wc) {
+            named.insert(wn.clone(), wv.clone());
+          }
+          RouteParams { named, wildcard: wc }
+        };
+        Some((id, params))
       })
       .collect()
+  }
+  pub fn match_for_method(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
+    let segs = Self::segs(path);
+    let (mut raw, mut cap) = (Vec::new(), Vec::new());
+    if let Some(node) = self.by_method.get(method) {
+      node.match_into(&segs, &mut cap, &mut raw);
+    }
+    if method != "all"
+      && let Some(node) = self.by_method.get("all")
+    {
+      node.match_into(&segs, &mut cap, &mut raw);
+    }
+    if method == "head"
+      && let Some(node) = self.by_method.get("get")
+    {
+      node.match_into(&segs, &mut cap, &mut raw);
+    }
+    self.collect_matches(raw)
+  }
+  pub fn match_other_methods(&self, method: &str, path: &str) -> Vec<(u64, RouteParams)> {
+    let segs = Self::segs(path);
+    let (mut raw, mut cap) = (Vec::new(), Vec::new());
+    for (m, node) in &self.by_method {
+      if m == "all" || m == method || (method == "head" && m == "get") {
+        continue;
+      }
+      node.match_into(&segs, &mut cap, &mut raw);
+    }
+    self.collect_matches(raw)
   }
 }
 
