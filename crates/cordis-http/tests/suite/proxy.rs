@@ -600,3 +600,44 @@ ZGGyWlGPqq3huRao+GLp4V8oGQncCdXzTaDM7qwFOTwIHfjRm4KtKD+3
     proxy_srv.abort();
   }
 }
+
+#[tokio::test]
+async fn ipv6_http_proxy_url_strips_brackets_and_forwards_requests() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_listener = match TcpListener::bind("[::1]:0").await {
+    Ok(l) => l,
+    Err(_) => return,
+  };
+  let proxy_port = proxy_listener.local_addr().unwrap().port();
+  let proxy_url = format!("http://[::1]:{proxy_port}");
+
+  let resolved = cordis_http::ResolvedProxy::from_url(&proxy_url).expect("IPv6 proxy URL must parse");
+  assert_eq!(resolved.host, "::1", "IPv6 proxy host must strip surrounding brackets");
+  assert_eq!(resolved.port, proxy_port);
+
+  let seen_req_line = Arc::new(Mutex::new(String::new()));
+  let seen_srv = Arc::clone(&seen_req_line);
+  let proxy_srv = tokio::spawn(async move {
+    let Ok((mut sock, _)) = proxy_listener.accept().await else {
+      return;
+    };
+    let Some((req_line, _headers, _body)) = read_http_request(&mut sock).await else {
+      return;
+    };
+    *seen_srv.lock().unwrap() = req_line;
+    let body = b"via-ipv6-proxy";
+    let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+    let _ = sock.write_all(resp.as_bytes()).await;
+    let _ = sock.write_all(body).await;
+    let _ = sock.flush().await;
+  });
+
+  let ctx = Context::new();
+  let http = Http::register(&ctx, HttpConfig::default().with_proxy(ProxyConfig::http(proxy_url))).unwrap();
+  let text = http.get("http://example.invalid/ipv6-check").send().await.expect("IPv6 proxy request must succeed").text().await.unwrap();
+  assert_eq!(text, "via-ipv6-proxy");
+  assert_eq!(*seen_req_line.lock().unwrap(), "GET http://example.invalid/ipv6-check HTTP/1.1");
+
+  ctx.fiber().dispose().await.unwrap();
+  proxy_srv.abort();
+}

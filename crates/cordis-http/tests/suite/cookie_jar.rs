@@ -114,3 +114,41 @@ fn cookie_jar_domain_path_secure_expiry_and_precedence_rules() {
   jar.add_cookie_str("prec=dead; Expires=Wed, 09 Jun 2099 10:18:14 GMT; Max-Age=-1; Path=/", &root_https);
   assert_eq!(jar.cookie_header_for_url(&root_https).as_deref(), Some("shared=2"));
 }
+
+#[test]
+fn cookie_jar_rejects_single_label_tld_domain_and_plaintext_secure_bypass() {
+  let jar = CookieJar::new();
+  let api_https = Url::parse("https://api.example.com/v1").unwrap();
+  let api_http = Url::parse("http://api.example.com/v1").unwrap();
+  let other_com = Url::parse("https://other.com/v1").unwrap();
+
+  // 1. Single-label / TLD Domain= attributes must be rejected.
+  jar.add_cookie_str("tld1=bad; Domain=com; Path=/", &api_https);
+  jar.add_cookie_str("tld2=bad; Domain=.com; Path=/", &api_https);
+  jar.add_cookie_str("tld3=bad; Domain=.com.; Path=/", &api_https);
+  assert!(jar.is_empty(), "single-label TLD cookies must not be stored");
+  assert_eq!(jar.cookie_header_for_url(&other_com), None);
+
+  // 2. Plaintext http:// must NOT be allowed to set a Secure cookie.
+  jar.add_cookie_str("plain_sec=bad; Path=/; Secure", &api_http);
+  assert!(jar.is_empty(), "http:// must not store a Secure cookie");
+
+  // 3. https:// can set Secure cookies (with HttpOnly / SameSite still parsed and ignored cleanly).
+  jar.add_cookie_str("sid=secret1; Path=/; Secure; HttpOnly; SameSite=Strict", &api_https);
+  jar.add_cookie_str("dom=secret2; Domain=.example.com; Path=/; Secure; SameSite=Lax", &api_https);
+  assert_eq!(jar.cookie_header_for_url(&api_https).as_deref(), Some("sid=secret1; dom=secret2"));
+
+  // 4. Plaintext http:// must NOT overwrite or delete existing Secure cookies.
+  jar.add_cookie_str("sid=hijacked; Path=/", &api_http);
+  jar.add_cookie_str("sid=hijacked; Path=/; Secure", &api_http);
+  jar.add_cookie_str("sid=gone; Path=/; Max-Age=0", &api_http);
+  jar.add_cookie_str("sid=gone; Path=/; Expires=Thu, 01 Jan 1970 00:00:00 GMT", &api_http);
+  jar.add_cookie_str("dom=hijacked; Domain=.example.com; Path=/", &api_http);
+  jar.add_cookie_str("dom=gone; Domain=.example.com; Path=/; Max-Age=0", &api_http);
+  assert_eq!(jar.cookie_header_for_url(&api_https).as_deref(), Some("sid=secret1; dom=secret2"));
+
+  // 5. https:// CAN overwrite and delete Secure cookies.
+  jar.add_cookie_str("sid=rotated; Path=/; Secure", &api_https);
+  jar.add_cookie_str("dom=gone; Domain=.example.com; Path=/; Max-Age=0", &api_https);
+  assert_eq!(jar.cookie_header_for_url(&api_https).as_deref(), Some("sid=rotated"));
+}

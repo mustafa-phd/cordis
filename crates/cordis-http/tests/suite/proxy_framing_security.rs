@@ -394,3 +394,102 @@ async fn direct_and_proxy_http_strictly_reject_malformed_headers_and_framing() {
 
   srv.abort();
 }
+
+#[tokio::test]
+async fn proxy_http_interim_100_continue_does_not_corrupt_body_containing_space_slash() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+  let port = listener.local_addr().unwrap().port();
+  let interim_sent = Arc::new(Notify::new());
+  let interim_sent_srv = Arc::clone(&interim_sent);
+  let seen_req_lines = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let seen_req_lines_srv = Arc::clone(&seen_req_lines);
+
+  let chunk1 = b"part1 ";
+  let chunk2 = b"payload /not-a-path HTTP/1.1 /more";
+  let expected_body: Vec<u8> = [chunk1.as_slice(), chunk2.as_slice()].concat();
+  let expected_len = expected_body.len();
+
+  let srv = tokio::spawn(async move {
+    loop {
+      let Ok((mut sock, _)) = listener.accept().await else {
+        break;
+      };
+      let interim_sent_conn = Arc::clone(&interim_sent_srv);
+      let seen_conn = Arc::clone(&seen_req_lines_srv);
+      tokio::spawn(async move {
+        let mut leftover = Vec::new();
+        while let Some((req_line, headers)) = read_head(&mut sock, &mut leftover).await {
+          seen_conn.lock().unwrap().push(req_line.clone());
+          if req_line.starts_with("POST ") {
+            let cl: usize = headers.iter().find(|(k, _)| k == "content-length").and_then(|(_, v)| v.parse().ok()).expect("Content-Length header must be present");
+            assert_eq!(cl, expected_len);
+
+            // Wait for chunk 1, then send interim 100 Continue before notifying producer to send chunk 2.
+            let mut tmp = [0u8; 4096];
+            while leftover.len() < chunk1.len() {
+              let n = sock.read(&mut tmp).await.unwrap();
+              assert!(n > 0, "unexpected EOF before chunk 1");
+              leftover.extend_from_slice(&tmp[..n]);
+            }
+            sock.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            interim_sent_conn.notify_one();
+
+            while leftover.len() < cl {
+              let n = sock.read(&mut tmp).await.unwrap();
+              assert!(n > 0, "unexpected EOF reading fixed body");
+              leftover.extend_from_slice(&tmp[..n]);
+            }
+            let body1: Vec<u8> = leftover.drain(..cl).collect();
+            let resp1 = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body1.len());
+            sock.write_all(resp1.as_bytes()).await.unwrap();
+            sock.write_all(&body1).await.unwrap();
+            sock.flush().await.unwrap();
+          } else {
+            sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\nConnection: close\r\n\r\nnext-ok").await.unwrap();
+            sock.flush().await.unwrap();
+            break;
+          }
+        }
+      });
+    }
+  });
+
+  let (_ctx, http) = single_worker_proxy_http(port);
+  let (tx, rx) = mpsc::unbounded_channel::<Result<Bytes, HttpError>>();
+  let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
+  let http_client = http.clone();
+
+  let send_task = tokio::spawn(async move {
+    http_client
+      .post("http://example.test/upload")
+      .header("content-length", expected_len.to_string())
+      .body(RequestBody::stream(body_stream, Some("text/plain".into())))
+      .send()
+      .await
+      .unwrap()
+      .bytes()
+      .await
+      .unwrap()
+  });
+
+  tx.send(Ok(Bytes::from_static(chunk1))).unwrap();
+  tokio::time::timeout(Duration::from_secs(2), interim_sent.notified()).await.expect("proxy must send 100 Continue");
+  // Yield briefly so ntex worker reads the 100 Continue frame before chunk 2 is written.
+  tokio::time::sleep(Duration::from_millis(25)).await;
+  tx.send(Ok(Bytes::from_static(chunk2))).unwrap();
+  drop(tx);
+
+  let echoed = tokio::time::timeout(Duration::from_secs(2), send_task).await.expect("POST response").unwrap();
+  assert_eq!(echoed.as_ref(), expected_body.as_slice(), "body containing \" /\" must arrive intact without origin injection");
+
+  let next = http.get("http://example.test/after").send().await.unwrap().text().await.unwrap();
+  assert_eq!(next, "next-ok");
+
+  let lines = seen_req_lines.lock().unwrap().clone();
+  assert_eq!(lines[0], "POST http://example.test/upload HTTP/1.1");
+  assert_eq!(lines[1], "GET http://example.test/after HTTP/1.1");
+
+  srv.abort();
+}
