@@ -368,20 +368,22 @@ async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlink
   ctx.fiber().dispose().await.unwrap();
 }
 
+#[cfg(feature = "static-files")]
 #[tokio::test]
-async fn static_files_uses_single_resolve_and_stat_batch_per_request() {
+async fn static_files_staged_resolution_bounds_candidates_and_prunes_spa_fallback() {
   use cordis_fs::{BoxFuture, Capabilities, FsProvider, FsResult, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
   use cordis_server::middleware::static_files::{self, StaticConfig};
+  use std::sync::Mutex;
   use std::sync::atomic::{AtomicUsize, Ordering};
   use url::Url;
 
-  struct BatchCountingLocalFs {
+  struct RecordingLocalFs {
     inner: cordis_fs::LocalFs,
-    batch_calls: Arc<AtomicUsize>,
+    batches: Arc<Mutex<Vec<Vec<String>>>>,
     single_calls: Arc<AtomicUsize>,
   }
 
-  impl FsProvider for BatchCountingLocalFs {
+  impl FsProvider for RecordingLocalFs {
     fn capabilities(&self) -> Capabilities {
       self.inner.capabilities()
     }
@@ -402,7 +404,7 @@ async fn static_files_uses_single_resolve_and_stat_batch_per_request() {
       self.inner.resolve_and_stat(url, follow)
     }
     fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
-      self.batch_calls.fetch_add(1, Ordering::Relaxed);
+      self.batches.lock().unwrap().push(urls.iter().map(|u| u.as_str().to_owned()).collect());
       self.inner.resolve_and_stat_batch(urls, opts)
     }
   }
@@ -425,12 +427,12 @@ async fn static_files_uses_single_resolve_and_stat_batch_per_request() {
   #[cfg(unix)]
   std::os::unix::fs::symlink(&outside_file, root.join("escape.txt")).unwrap();
 
-  let batch_calls = Arc::new(AtomicUsize::new(0));
+  let batches: Arc<Mutex<Vec<Vec<String>>>> = Arc::new(Mutex::new(Vec::new()));
   let single_calls = Arc::new(AtomicUsize::new(0));
 
   let ctx = Context::new();
   let fs = cordis_fs::Fs::new();
-  let _mount = fs.mount("file:///", Arc::new(BatchCountingLocalFs { inner: cordis_fs::LocalFs::new(), batch_calls: Arc::clone(&batch_calls), single_calls: Arc::clone(&single_calls) })).unwrap();
+  let _mount = fs.mount("file:///", Arc::new(RecordingLocalFs { inner: cordis_fs::LocalFs::new(), batches: Arc::clone(&batches), single_calls: Arc::clone(&single_calls) })).unwrap();
   ctx.provide(Arc::new(fs)).unwrap();
 
   let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
@@ -448,34 +450,279 @@ async fn static_files_uses_single_resolve_and_stat_batch_per_request() {
   )
   .unwrap();
 
-  let cases: &[(&str, &str, u16, &[u8])] = &[
-    ("/app.js", "identity", 200, b"console.log('raw');"),
-    ("/app.js", "br, gzip", 200, b"BR_JS"),
-    ("/docs", "br", 301, b""),
-    ("/docs/", "br", 200, b"BR_DOCS"),
-    ("/about", "identity", 200, b"<h1>about</h1>"),
-    ("/dashboard/deep/route", "br", 200, b"BR_SPA"),
-  ];
+  // Direct hit with Accept-Encoding: identity -> 1 batch with 1 URL
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/app.js").header("accept-encoding", "identity")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body(), b"console.log('raw');");
+  let recorded = batches.lock().unwrap().clone();
+  assert_eq!(recorded.len(), 1, "direct identity hit should use 1 batch: {recorded:?}");
+  assert_eq!(recorded[0].len(), 1, "direct identity hit should probe exactly 1 URL: {recorded:?}");
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
 
-  for (path, ae, expected_status, expected_body) in cases {
-    batch_calls.store(0, Ordering::Relaxed);
-    let resp = send(&server, TestRequest::get(*path).header("accept-encoding", *ae)).await;
-    assert_eq!(resp.status, *expected_status, "path {path}");
-    if *expected_status == 200 {
-      assert_eq!(resp.body(), *expected_body, "path {path}");
-    }
-    assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "path {path} must dispatch exactly one resolve_and_stat_batch call");
-    assert_eq!(single_calls.load(Ordering::Relaxed), 0, "path {path} must not fall back to sequential resolve_and_stat");
+  // Direct hit with Accept-Encoding: br, gzip -> 1 batch with at most 3 URLs
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br, gzip")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body(), b"BR_JS");
+  let recorded = batches.lock().unwrap().clone();
+  assert_eq!(recorded.len(), 1, "direct precompressed hit should use 1 batch: {recorded:?}");
+  assert!(recorded[0].len() <= 3, "direct br,gzip hit should probe at most 3 URLs: {recorded:?}");
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+
+  // Directory redirect with redirect: true -> 1 batch without probing index, extensions, or spa_fallback
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/docs").header("accept-encoding", "br")).await;
+  assert_eq!(resp.status, 301);
+  let recorded = batches.lock().unwrap().clone();
+  assert_eq!(recorded.len(), 1, "directory redirect should short-circuit on Phase 1: {recorded:?}");
+  for u in recorded.iter().flatten() {
+    assert!(!u.contains("index.html"), "directory redirect must not probe index or spa_fallback: {u}");
+    assert!(!u.contains(".html"), "directory redirect must not probe extensions: {u}");
   }
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
 
+  // Directory index on /docs/ -> resolves /docs/index.html.br without single fallback
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/docs/").header("accept-encoding", "br")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body(), b"BR_DOCS");
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+
+  // Extension resolution on /about -> resolves /about.html without single fallback
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/about").header("accept-encoding", "identity")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body(), b"<h1>about</h1>");
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+
+  // Deep SPA route -> resolves /index.html.br and NEVER passes /index.html/index.html or /index.html.html
+  batches.lock().unwrap().clear();
+  let resp = send(&server, TestRequest::get("/dashboard/deep/route").header("accept-encoding", "br")).await;
+  assert_eq!(resp.status, 200);
+  assert_eq!(resp.body(), b"BR_SPA");
+  let recorded = batches.lock().unwrap().clone();
+  let all_urls: Vec<&str> = recorded.iter().flatten().map(String::as_str).collect();
+  assert!(all_urls.iter().any(|u| u.ends_with("/index.html.br") || u.ends_with("/index.html")), "expected SPA fallback probe in {all_urls:?}");
+  for u in &all_urls {
+    assert!(!u.contains("/index.html/index.html"), "SPA file fallback must never append index: {u}");
+    assert!(!u.contains("/index.html.html"), "SPA file fallback must never append extensions: {u}");
+  }
+  assert_eq!(single_calls.load(Ordering::Relaxed), 0);
+
+  // Symlink escape -> returns 403 on Phase 1 without probing fallback candidates
   #[cfg(unix)]
   {
-    batch_calls.store(0, Ordering::Relaxed);
+    batches.lock().unwrap().clear();
     let resp = send(&server, TestRequest::get("/escape.txt").header("accept-encoding", "br")).await;
     assert_eq!(resp.status, 403);
-    assert_eq!(batch_calls.load(Ordering::Relaxed), 1, "security rejection must use one batch call");
+    let recorded = batches.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "symlink escape must short-circuit on Phase 1: {recorded:?}");
+    for u in recorded.iter().flatten() {
+      assert!(!u.contains("index.html"), "symlink escape must not probe spa_fallback: {u}");
+      assert!(!u.contains(".html"), "symlink escape must not probe extensions: {u}");
+    }
     assert_eq!(single_calls.load(Ordering::Relaxed), 0);
   }
 
   ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn streaming_compression_roundtrip_errors_drop_and_sync_fallback() {
+  use cordis_server::ServerError;
+  use cordis_server::compression::compress_stream;
+  use futures_util::{Stream, StreamExt, stream};
+
+  // 1. Round-trip decompression across Brotli, gzip, and deflate for empty, 4 KiB delayed,
+  //    4 KiB immediately ready (coalesced), and >= 16 KiB large chunks.
+  let small_chunks: Vec<Bytes> = (0..12).map(|i| Bytes::from(format!("chunk-{i:02}-{}", "a".repeat(4086)))).collect();
+  let small_expected: Vec<u8> = small_chunks.iter().flat_map(|b| b.iter().copied()).collect();
+  let large_chunks: Vec<Bytes> = (0..3).map(|i| Bytes::from(format!("large-{i:02}-{}", "b".repeat(20 * 1024)))).collect();
+  let large_expected: Vec<u8> = large_chunks.iter().flat_map(|b| b.iter().copied()).collect();
+
+  for enc in [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate] {
+    // Empty stream
+    let mut empty_stream = compress_stream(enc, Box::pin(stream::empty::<Result<Bytes, ServerError>>()));
+    let mut empty_out = Vec::new();
+    while let Some(chunk) = empty_stream.next().await {
+      empty_out.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(decompress_all(enc, &empty_out), b"", "empty stream roundtrip failed for {enc:?}");
+
+    // Immediately ready 4 KiB chunks (coalesced up to 16 KiB)
+    let ready_input = Box::pin(stream::iter(small_chunks.clone().into_iter().map(Ok::<_, ServerError>)));
+    let mut ready_stream = compress_stream(enc, ready_input);
+    let mut ready_out = Vec::new();
+    while let Some(chunk) = ready_stream.next().await {
+      ready_out.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(decompress_all(enc, &ready_out), small_expected, "ready 4 KiB stream roundtrip failed for {enc:?}");
+
+    // Paused 4 KiB chunks (yielded asynchronously across Pending boundaries)
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, ServerError>>(1);
+    let producer = tokio::spawn({
+      let chunks = small_chunks.clone();
+      async move {
+        for c in chunks {
+          tx.send(Ok(c)).await.unwrap();
+          tokio::task::yield_now().await;
+        }
+      }
+    });
+    let mut delayed_stream = compress_stream(enc, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+    let mut delayed_out = Vec::new();
+    while let Some(chunk) = delayed_stream.next().await {
+      delayed_out.extend_from_slice(&chunk.unwrap());
+    }
+    producer.await.unwrap();
+    assert_eq!(decompress_all(enc, &delayed_out), small_expected, "delayed 4 KiB stream roundtrip failed for {enc:?}");
+
+    // Large chunks (>= 16 KiB)
+    let large_input = Box::pin(stream::iter(large_chunks.clone().into_iter().map(Ok::<_, ServerError>)));
+    let mut large_stream = compress_stream(enc, large_input);
+    let mut large_out = Vec::new();
+    while let Some(chunk) = large_stream.next().await {
+      large_out.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(decompress_all(enc, &large_out), large_expected, "large chunk stream roundtrip failed for {enc:?}");
+  }
+
+  // 2. Upstream error propagation (immediate and mid-stream)
+  let mut immediate_err = compress_stream(CompressionEncoding::Br, Box::pin(stream::iter([Err::<Bytes, _>(ServerError::internal("boom-immediate"))])));
+  let err = immediate_err.next().await.expect("expected error item").unwrap_err();
+  assert!(err.to_string().contains("boom-immediate"), "unexpected error: {err}");
+
+  let mut mid_err = compress_stream(CompressionEncoding::Gzip, Box::pin(stream::iter([Ok(Bytes::from(vec![b'x'; 4096])), Err(ServerError::internal("boom-mid"))])));
+  let err = mid_err.next().await.expect("expected mid-stream error").unwrap_err();
+  assert!(err.to_string().contains("boom-mid"), "unexpected error: {err}");
+
+  // 3. Mid-stream consumer drop completes cleanly without leaking tasks
+  let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<Bytes, ServerError>>(2);
+  let producer = tokio::spawn(async move {
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut chunk = vec![0u8; 8192];
+    for b in &mut chunk {
+      state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+      *b = (state >> 56) as u8;
+    }
+    let payload = Bytes::from(chunk);
+    while tx.send(Ok(payload.clone())).await.is_ok() {}
+  });
+  let mut drop_stream = compress_stream(CompressionEncoding::Br, Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))));
+  let first = drop_stream.next().await.expect("first chunk").unwrap();
+  assert!(!first.is_empty());
+  drop(drop_stream);
+  tokio::time::timeout(Duration::from_secs(2), producer).await.expect("producer did not observe drop").unwrap();
+
+  // 4. Synchronous fallback outside a Tokio runtime
+  let expected_sync = small_expected.clone();
+  let sync_chunks = small_chunks.clone();
+  let sync_out = std::thread::spawn(move || {
+    let mut s = compress_stream(CompressionEncoding::Gzip, Box::pin(stream::iter(sync_chunks.into_iter().map(Ok::<_, ServerError>))));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    let mut out = Vec::new();
+    loop {
+      match std::pin::Pin::new(&mut s).poll_next(&mut cx) {
+        std::task::Poll::Ready(Some(Ok(b))) => out.extend_from_slice(&b),
+        std::task::Poll::Ready(Some(Err(e))) => panic!("unexpected sync fallback error: {e}"),
+        std::task::Poll::Ready(None) => break,
+        std::task::Poll::Pending => panic!("sync fallback outside Tokio must not return Pending"),
+      }
+    }
+    out
+  })
+  .join()
+  .unwrap();
+  assert_eq!(decompress_all(CompressionEncoding::Gzip, &sync_out), expected_sync);
+}
+
+#[test]
+fn single_thread_runtime_timer_avoids_stalls_during_4kib_streaming_compression() {
+  use cordis_server::ServerError;
+  use cordis_server::compression::compress_stream;
+  use futures_util::{Stream, stream};
+  use std::pin::Pin;
+  use std::sync::atomic::AtomicBool;
+
+  let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+  rt.block_on(async {
+    // Build a 256 KiB payload split into 64 x 4 KiB ready chunks.
+    let chunk_data: Vec<Bytes> = (0..64)
+      .map(|i| {
+        let mut v = Vec::with_capacity(4096);
+        while v.len() < 4096 {
+          v.extend_from_slice(format!("{{\"seq\":{i},\"msg\":\"cordis-stream-offload-check\"}}\n").as_bytes());
+        }
+        v.truncate(4096);
+        Bytes::from(v)
+      })
+      .collect();
+    let expected: Vec<u8> = chunk_data.iter().flat_map(|b| b.iter().copied()).collect();
+
+    let done = Arc::new(AtomicBool::new(false));
+    let done_timer = Arc::clone(&done);
+    let timer_task = tokio::spawn(async move {
+      let mut ticks = 0usize;
+      let mut max_overshoot = Duration::ZERO;
+      while !done_timer.load(Ordering::Relaxed) {
+        let t0 = Instant::now();
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        let overshoot = t0.elapsed().saturating_sub(Duration::from_millis(2));
+        if overshoot > max_overshoot {
+          max_overshoot = overshoot;
+        }
+        ticks += 1;
+      }
+      (ticks, max_overshoot)
+    });
+
+    // Measure synchronous poll_next execution time on the single worker thread across
+    // 4 concurrent 256 KiB streams (2 Brotli + 2 gzip) of 4 KiB chunks.
+    let encodings = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Br, CompressionEncoding::Gzip];
+    let mut stream_tasks = Vec::with_capacity(encodings.len());
+    for enc in encodings {
+      let chunks = chunk_data.clone();
+      let expected = expected.clone();
+      stream_tasks.push(tokio::spawn(async move {
+        let mut s = compress_stream(enc, Box::pin(stream::iter(chunks.into_iter().map(Ok::<_, ServerError>))));
+        let mut out = Vec::new();
+        let mut max_poll = Duration::ZERO;
+        loop {
+          let item = futures_util::future::poll_fn(|cx| {
+            let t0 = Instant::now();
+            let p = Pin::new(&mut s).poll_next(cx);
+            let elapsed = t0.elapsed();
+            if elapsed > max_poll {
+              max_poll = elapsed;
+            }
+            p
+          })
+          .await;
+          match item {
+            Some(Ok(b)) => out.extend_from_slice(&b),
+            Some(Err(e)) => panic!("stream compression failed: {e}"),
+            None => break,
+          }
+        }
+        assert_eq!(decompress_all(enc, &out), expected, "roundtrip mismatch for {enc:?}");
+        max_poll
+      }));
+    }
+
+    let mut worst_poll = Duration::ZERO;
+    for t in stream_tasks {
+      let max_poll = t.await.unwrap();
+      if max_poll > worst_poll {
+        worst_poll = max_poll;
+      }
+    }
+    done.store(true, Ordering::Relaxed);
+    let (ticks, max_overshoot) = timer_task.await.unwrap();
+
+    assert!(ticks >= 1, "timer task should have run concurrently with streaming compression");
+    assert!(worst_poll < Duration::from_millis(5), "single-thread poll_next blocked worker thread for {worst_poll:?} (inline compression regression)");
+    assert!(max_overshoot < Duration::from_millis(50), "concurrent 2ms timer stalled for {max_overshoot:?}");
+  });
 }
