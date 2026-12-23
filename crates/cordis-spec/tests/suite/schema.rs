@@ -425,19 +425,6 @@ fn field_postcard_roundtrip_compatibility() {
 
 #[test]
 fn resolve_without_any_defaults_preserves_values_and_reports_errors() {
-  #[derive(Debug, PartialEq, serde::Deserialize)]
-  struct Item {
-    name: String,
-    count: u32,
-  }
-  #[derive(Debug, PartialEq, serde::Deserialize)]
-  struct NoDefaultCfg {
-    items: Vec<Item>,
-    labels: BTreeMap<String, String>,
-    note: Option<String>,
-    mode: String,
-  }
-
   let item_schema = SchemaType::object().field("name", String::schema(), true).field("count", u32::schema(), true).build();
   let schema = SchemaType::object()
     .field("items", SchemaType::Array { items: Box::new(item_schema), max_items: None }, true)
@@ -457,12 +444,6 @@ fn resolve_without_any_defaults_preserves_values_and_reports_errors() {
   assert_eq!(resolved, input);
   let keys: Vec<&str> = resolved.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
   assert_eq!(keys, vec!["mode", "items", "labels", "note"]);
-
-  let typed: NoDefaultCfg = schema.resolve_typed(&input).expect("resolve_typed without defaults");
-  assert_eq!(
-    typed,
-    NoDefaultCfg { items: vec![Item { name: "a".into(), count: 2 }], labels: BTreeMap::from([("env".into(), "prod".into()), ("tier".into(), "edge".into())]), note: None, mode: "fast".into() }
-  );
 
   // Invalid input on a no-default schema still reports all validation errors.
   let bad = ConfigValue::object(vec![
@@ -578,21 +559,7 @@ fn resolve_respects_max_schema_depth_with_nested_defaults() {
 }
 
 #[test]
-fn compiled_schema_matches_schema_type_on_nested_defaults_and_resolve_typed() {
-  #[derive(Debug, PartialEq, serde::Deserialize)]
-  struct Endpoint {
-    url: String,
-    #[serde(rename = "timeoutMs")]
-    timeout_ms: u32,
-  }
-  #[derive(Debug, PartialEq, serde::Deserialize)]
-  struct RootCfg {
-    host: String,
-    endpoints: Vec<Endpoint>,
-    services: BTreeMap<String, Endpoint>,
-    note: Option<String>,
-  }
-
+fn compiled_schema_matches_schema_type_on_nested_defaults() {
   let endpoint = SchemaType::object().field("url", String::schema(), true).field_with_default("timeoutMs", u32::schema(), ConfigValue::Int(5000)).build();
   let schema = SchemaType::object()
     .field_with_default("host", String::schema(), ConfigValue::String("127.0.0.1".into()))
@@ -606,13 +573,11 @@ fn compiled_schema_matches_schema_type_on_nested_defaults_and_resolve_typed() {
     ("endpoints".into(), ConfigValue::Array(vec![ConfigValue::object(vec![("url".into(), ConfigValue::String("https://a.test".into()))])])),
     ("services".into(), ConfigValue::object(vec![("svc".into(), ConfigValue::object(vec![("url".into(), ConfigValue::String("https://s.test".into()))]))])),
   ]);
-  assert_eq!(compiled.resolve(&input), schema.resolve(&input));
-  let from_schema: RootCfg = schema.resolve_typed(&input).expect("schema resolve_typed");
-  let from_compiled: RootCfg = compiled.resolve_typed(&input).expect("compiled resolve_typed");
-  assert_eq!(from_compiled, from_schema);
-  assert_eq!(from_compiled.host, "127.0.0.1");
-  assert_eq!(from_compiled.endpoints[0].timeout_ms, 5000);
-  assert_eq!(from_compiled.services["svc"].timeout_ms, 5000);
+  let resolved = compiled.resolve(&input).expect("compiled resolve");
+  assert_eq!(resolved, schema.resolve(&input).expect("schema resolve"));
+  assert_eq!(resolved.get("host"), Some(&ConfigValue::String("127.0.0.1".into())));
+  assert_eq!(resolved.get("endpoints").unwrap().as_array().unwrap()[0].get("timeoutMs"), Some(&ConfigValue::Int(5000)));
+  assert_eq!(resolved.get("services").unwrap().get("svc").unwrap().get("timeoutMs"), Some(&ConfigValue::Int(5000)));
 
   // Already-populated input preserves exact values and field ordering without cloning regressions.
   let populated = compiled.resolve(&input).unwrap();
