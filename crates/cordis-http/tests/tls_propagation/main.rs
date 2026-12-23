@@ -9,7 +9,8 @@ use cordis_core::Context;
 use cordis_fs::Fs;
 use cordis_http::{
     ClientIdentity, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, NtexHttpTransport,
-    RedirectMode, RequestConfig, RetryConfig,
+    RedirectMode, RequestConfig, RetryConfig, cached_http_rustls_client_config,
+    validate_http_config, validated_tls_cache_builds,
 };
 
 use server::{
@@ -427,6 +428,66 @@ async fn redirects_and_retries_preserve_resolved_tls_override() {
         retry_body.contains("client=client-a:path=/flaky"),
         "unexpected retry body: {retry_body}"
     );
+
+    ctx.fiber().dispose().await.unwrap();
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn shared_validated_tls_cache_builds_once_across_validation_and_requests() {
+    let (addr, _, server_task) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
+    let port = addr.port();
+    let url = format!("https://localhost:{port}/shared-cache");
+
+    // Use a unique session_cache_capacity so this config is guaranteed cold in the shared cache.
+    let make_unique_mtls = || mtls_config_a().with_session_cache_capacity(777);
+    let tls_initial = make_unique_mtls();
+
+    let builds_before = validated_tls_cache_builds();
+
+    // 1. validate_http_config populates the shared validated TLS cache.
+    validate_http_config(&HttpConfig::default().with_tls(tls_initial.clone())).unwrap();
+    let cached_after_validate = cached_http_rustls_client_config(&tls_initial).unwrap();
+
+    // 2. Repeated Http::request calls with both cloned and freshly constructed identical configs
+    //    reuse the exact cached RustlsClientConfig without rebuilding.
+    let ctx = Context::new();
+    let transport = Arc::new(NtexHttpTransport::with_workers(1));
+    let root = Http::register_with(
+        &ctx,
+        HttpConfig::default(),
+        Arc::new(Fs::new()),
+        Arc::clone(&transport) as Arc<dyn cordis_http::HttpTransport>,
+    )
+    .unwrap();
+
+    let client = root.extend(HttpConfig::default().with_tls(tls_initial.clone()));
+    for _ in 0..3 {
+        let resp = client.request(&url, RequestConfig::new()).await.unwrap();
+        assert_eq!(resp.status, 200);
+    }
+
+    // Freshly constructed identical HttpTlsConfig hits the shared cache too.
+    let fresh_tls = make_unique_mtls();
+    assert_eq!(fresh_tls.digest(), tls_initial.digest());
+    let cached_from_fresh = cached_http_rustls_client_config(&fresh_tls).unwrap();
+    assert!(Arc::ptr_eq(&cached_after_validate, &cached_from_fresh));
+
+    let fresh_resp = root
+        .request(
+            &url,
+            req_with_config(HttpConfig::default().with_tls(fresh_tls)),
+        )
+        .await
+        .unwrap();
+    assert_eq!(fresh_resp.status, 200);
+
+    // At least one build occurred for this unique config, and per-transport telemetry still
+    // reflects 1 per-transport miss + 3 hits.
+    assert!(validated_tls_cache_builds() > builds_before);
+    assert_eq!(transport.tls_cache_len(), 1);
+    assert_eq!(transport.tls_cache_builds(), 1);
+    assert_eq!(transport.tls_cache_hits(), 3);
 
     ctx.fiber().dispose().await.unwrap();
     server_task.abort();

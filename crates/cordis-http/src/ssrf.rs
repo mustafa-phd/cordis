@@ -2,6 +2,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::{Arc, OnceLock};
 
 use serde::{Deserialize, Serialize};
 
@@ -161,14 +162,39 @@ impl ClientIdentity {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct HttpTlsConfig {
-    pub require_pq_kex: bool,
-    pub custom_ca_certs_pem: Vec<Vec<u8>>,
-    pub custom_ca_certs_der: Vec<Vec<u8>>,
-    pub use_webpki_roots: bool,
-    pub session_cache_capacity: usize,
-    pub client_identity: Option<ClientIdentity>,
+    require_pq_kex: bool,
+    custom_ca_certs_pem: Vec<Vec<u8>>,
+    custom_ca_certs_der: Vec<Vec<u8>>,
+    use_webpki_roots: bool,
+    session_cache_capacity: usize,
+    client_identity: Option<ClientIdentity>,
+    #[serde(skip)]
+    digest_cache: Arc<OnceLock<[u8; 32]>>,
+}
+impl PartialEq for HttpTlsConfig {
+    fn eq(&self, other: &Self) -> bool {
+        self.require_pq_kex == other.require_pq_kex
+            && self.custom_ca_certs_pem == other.custom_ca_certs_pem
+            && self.custom_ca_certs_der == other.custom_ca_certs_der
+            && self.use_webpki_roots == other.use_webpki_roots
+            && self.session_cache_capacity == other.session_cache_capacity
+            && self.client_identity == other.client_identity
+    }
+}
+impl Eq for HttpTlsConfig {}
+impl fmt::Debug for HttpTlsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpTlsConfig")
+            .field("require_pq_kex", &self.require_pq_kex)
+            .field("custom_ca_certs_pem", &self.custom_ca_certs_pem)
+            .field("custom_ca_certs_der", &self.custom_ca_certs_der)
+            .field("use_webpki_roots", &self.use_webpki_roots)
+            .field("session_cache_capacity", &self.session_cache_capacity)
+            .field("client_identity", &self.client_identity)
+            .finish()
+    }
 }
 impl Default for HttpTlsConfig {
     fn default() -> Self {
@@ -179,24 +205,45 @@ impl Default for HttpTlsConfig {
             use_webpki_roots: true,
             session_cache_capacity: DEFAULT_TLS_SESSION_CACHE_CAPACITY,
             client_identity: None,
+            digest_cache: Arc::new(OnceLock::new()),
         }
     }
 }
 macro_rules! tls_fns {
     (set: [$($f:ident : $fld:ident : $t:ty),*]; push: [$($pf:ident : $pfld:ident),*]; id: [$($ifn:ident ($($ia:ident : $it:ty),*) => $ib:expr),*]) => {
-        $(pub fn $f(mut self, v: $t) -> Self { self.$fld = v; self })*
-        $(pub fn $pf(mut self, v: impl Into<Vec<u8>>) -> Self { self.$pfld.push(v.into()); self })*
-        $(pub fn $ifn(mut self, $($ia: $it),*) -> Self { self.client_identity = Some($ib); self })*
+        $(pub fn $f(mut self, v: $t) -> Self { self.$fld = v; self.digest_cache = Arc::new(OnceLock::new()); self })*
+        $(pub fn $pf(mut self, v: impl Into<Vec<u8>>) -> Self { self.$pfld.push(v.into()); self.digest_cache = Arc::new(OnceLock::new()); self })*
+        $(pub fn $ifn(mut self, $($ia: $it),*) -> Self { self.client_identity = Some($ib); self.digest_cache = Arc::new(OnceLock::new()); self })*
     };
 }
 impl HttpTlsConfig {
     pub fn new() -> Self {
         Self::default()
     }
+    pub fn require_pq_kex(&self) -> bool {
+        self.require_pq_kex
+    }
+    pub fn custom_ca_certs_pem(&self) -> &[Vec<u8>] {
+        &self.custom_ca_certs_pem
+    }
+    pub fn custom_ca_certs_der(&self) -> &[Vec<u8>] {
+        &self.custom_ca_certs_der
+    }
+    pub fn use_webpki_roots(&self) -> bool {
+        self.use_webpki_roots
+    }
+    pub fn session_cache_capacity(&self) -> usize {
+        self.session_cache_capacity
+    }
+    pub fn client_identity(&self) -> Option<&ClientIdentity> {
+        self.client_identity.as_ref()
+    }
     pub fn digest(&self) -> [u8; 32] {
-        *cordis_core::integrity::blake3_hash_postcard(self)
-            .unwrap_or_else(|_| cordis_core::integrity::blake3_hash(&[]))
-            .as_bytes()
+        *self.digest_cache.get_or_init(|| {
+            *cordis_core::integrity::blake3_hash_postcard(self)
+                .unwrap_or_else(|_| cordis_core::integrity::blake3_hash(&[]))
+                .as_bytes()
+        })
     }
     tls_fns!(
         set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];
@@ -213,6 +260,10 @@ impl HttpTlsConfig {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
+    #[cfg(feature = "tls")]
+    use std::sync::OnceLock;
+    #[cfg(feature = "tls")]
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
@@ -375,33 +426,104 @@ mod native {
     }
 
     #[cfg(feature = "tls")]
-    pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
-        let mut p = rustls::crypto::aws_lc_rs::default_provider();
-        if require_pq_kex {
-            p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
-        }
-        Arc::new(p)
+    pub const DEFAULT_VALIDATED_TLS_CACHE_CAPACITY: usize = 64;
+
+    #[cfg(feature = "tls")]
+    static VALIDATED_TLS_CACHE_BUILDS: AtomicU64 = AtomicU64::new(0);
+
+    #[cfg(feature = "tls")]
+    fn validated_tls_cache() -> &'static Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>> {
+        static CACHE: OnceLock<Mutex<LruCache<[u8; 32], Arc<RustlsClientConfig>>>> =
+            OnceLock::new();
+        CACHE.get_or_init(|| {
+            Mutex::new(LruCache::with_capacity(
+                DEFAULT_VALIDATED_TLS_CACHE_CAPACITY,
+            ))
+        })
     }
+
+    #[cfg(feature = "tls")]
+    pub fn validated_tls_cache_builds() -> u64 {
+        VALIDATED_TLS_CACHE_BUILDS.load(Ordering::Relaxed)
+    }
+
+    #[cfg(feature = "tls")]
+    fn webpki_root_store() -> &'static Arc<RootCertStore> {
+        static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+        ROOTS.get_or_init(|| {
+            let mut roots = RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            Arc::new(roots)
+        })
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn pq_crypto_provider(require_pq_kex: bool) -> Arc<CryptoProvider> {
+        static DEFAULT_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+        static PQ_ONLY_PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
+        if require_pq_kex {
+            Arc::clone(PQ_ONLY_PROVIDER.get_or_init(|| {
+                let mut p = rustls::crypto::aws_lc_rs::default_provider();
+                p.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+                Arc::new(p)
+            }))
+        } else {
+            Arc::clone(
+                DEFAULT_PROVIDER
+                    .get_or_init(|| Arc::new(rustls::crypto::aws_lc_rs::default_provider())),
+            )
+        }
+    }
+
+    #[cfg(feature = "tls")]
+    pub fn cached_http_rustls_client_config(
+        tls: &HttpTlsConfig,
+    ) -> Result<Arc<RustlsClientConfig>, HttpError> {
+        let digest = tls.digest();
+        if let Ok(mut guard) = validated_tls_cache().lock()
+            && let Some(hit) = guard.get(&digest)
+        {
+            return Ok(Arc::clone(hit));
+        }
+        let built = build_rustls_client_config(tls, vec![b"h2".to_vec(), b"http/1.1".to_vec()])?;
+        VALIDATED_TLS_CACHE_BUILDS.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = validated_tls_cache().lock() {
+            if let Some(existing) = guard.get(&digest) {
+                return Ok(Arc::clone(existing));
+            }
+            guard.insert(digest, Arc::clone(&built));
+        }
+        Ok(built)
+    }
+
     #[cfg(feature = "tls")]
     pub fn build_rustls_client_config(
         tls: &HttpTlsConfig,
         alpn: Vec<Vec<u8>>,
     ) -> Result<Arc<RustlsClientConfig>, HttpError> {
         let ce = |m: &str, e: &dyn std::fmt::Display| HttpError::config_error(format!("{m}: {e}"));
-        let mut roots = RootCertStore::empty();
-        if tls.use_webpki_roots {
-            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
-        for pem in &tls.custom_ca_certs_pem {
-            for c in parse_pem_certs(pem)? {
-                roots.add(c).map_err(|e| ce("invalid CA cert", &e))?;
+        let has_custom_ca =
+            !tls.custom_ca_certs_pem.is_empty() || !tls.custom_ca_certs_der.is_empty();
+        let roots: Arc<RootCertStore> = if tls.use_webpki_roots && !has_custom_ca {
+            Arc::clone(webpki_root_store())
+        } else {
+            let mut roots = if tls.use_webpki_roots {
+                (**webpki_root_store()).clone()
+            } else {
+                RootCertStore::empty()
+            };
+            for pem in &tls.custom_ca_certs_pem {
+                for c in parse_pem_certs(pem)? {
+                    roots.add(c).map_err(|e| ce("invalid CA cert", &e))?;
+                }
             }
-        }
-        for der in &tls.custom_ca_certs_der {
-            roots
-                .add(CertificateDer::from(der.clone()))
-                .map_err(|e| ce("invalid CA DER", &e))?;
-        }
+            for der in &tls.custom_ca_certs_der {
+                roots
+                    .add(CertificateDer::from(der.clone()))
+                    .map_err(|e| ce("invalid CA DER", &e))?;
+            }
+            Arc::new(roots)
+        };
         let b = ClientConfig::builder_with_provider(pq_crypto_provider(tls.require_pq_kex))
             .with_safe_default_protocol_versions()
             .map_err(|e| ce("TLS protocol error", &e))?
@@ -470,4 +592,7 @@ pub use native::{
     SsrfDnsCache,
 };
 #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-pub use native::{build_rustls_client_config, pq_crypto_provider};
+pub use native::{
+    DEFAULT_VALIDATED_TLS_CACHE_CAPACITY, build_rustls_client_config,
+    cached_http_rustls_client_config, pq_crypto_provider, validated_tls_cache_builds,
+};

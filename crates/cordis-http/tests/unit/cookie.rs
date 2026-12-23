@@ -268,3 +268,223 @@ fn rfc6265bis_secure_and_host_cookie_prefixes_enforced_case_insensitively() {
         Some("__sEcUrE-ok2=2; __hOsT-ok=3")
     );
 }
+
+#[test]
+fn multi_level_suffix_lookup_and_ip_host_isolation() {
+    let jar = MemoryCookieJar::new();
+    let now = 1_700_000_000;
+
+    let deep = Url::parse("https://a.b.c.example.com/api/v1").unwrap();
+    let mid = Url::parse("https://b.c.example.com/api").unwrap();
+    let apex = Url::parse("https://example.com/").unwrap();
+    let unrelated = Url::parse("https://other.example.org/").unwrap();
+
+    jar.store_response_cookies_at(
+        &deep,
+        &[
+            "host_deep=1; Path=/".to_owned(),
+            "dom_mid=2; Domain=b.c.example.com; Path=/".to_owned(),
+            "dom_apex=3; Domain=example.com; Path=/".to_owned(),
+        ],
+        now,
+    );
+    jar.store_response_cookies_at(&unrelated, &["other=9; Path=/".to_owned()], now);
+
+    assert_eq!(
+        jar.cookie_header_for_url_at(&deep, now).as_deref(),
+        Some("host_deep=1; dom_mid=2; dom_apex=3")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&mid, now).as_deref(),
+        Some("dom_mid=2; dom_apex=3")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&apex, now).as_deref(),
+        Some("dom_apex=3")
+    );
+
+    // IPv4 and bracketed IPv6 hosts must only match their exact host, never parent suffixes.
+    let ipv4 = Url::parse("http://127.0.0.1/").unwrap();
+    let ipv6 = Url::parse("http://[::1]/").unwrap();
+    let ipv4_mapped_v6 = Url::parse("http://[::ffff:127.0.0.1]/").unwrap();
+    jar.store_response_cookies_at(&ipv4, &["v4=1; Path=/".to_owned()], now);
+    jar.store_response_cookies_at(&ipv6, &["v6=1; Path=/".to_owned()], now);
+    jar.store_response_cookies_at(
+        &ipv4_mapped_v6,
+        &[
+            "v6mapped=1; Path=/".to_owned(),
+            "bad_v6_dom=2; Domain=0.0.1; Path=/".to_owned(),
+        ],
+        now,
+    );
+
+    assert_eq!(
+        jar.cookie_header_for_url_at(&ipv4, now).as_deref(),
+        Some("v4=1")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&ipv6, now).as_deref(),
+        Some("v6=1")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&ipv4_mapped_v6, now)
+            .as_deref(),
+        Some("v6mapped=1")
+    );
+}
+
+#[test]
+fn lru_access_refresh_per_domain_and_global_eviction_and_unlimited_caps() {
+    let jar = MemoryCookieJar::with_limits(3, 2);
+    let now = 1_700_000_000;
+    let a = Url::parse("https://a.example.com/").unwrap();
+    let b = Url::parse("https://b.example.com/").unwrap();
+    let c = Url::parse("https://c.example.com/").unwrap();
+
+    // Insert a1, a2 on domain a; reading a refreshes both, then overwriting a1 makes a2 oldest.
+    jar.store_response_cookies_at(&a, &["a1=1".to_owned(), "a2=2".to_owned()], now);
+    jar.store_response_cookies_at(&a, &["a1=1_updated".to_owned()], now);
+    // Inserting a3 exceeds max_per_domain=2 and must evict a2 (oldest last_access_order).
+    jar.store_response_cookies_at(&a, &["a3=3".to_owned()], now);
+    assert_eq!(jar.len(), 2);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&a, now).as_deref(),
+        Some("a1=1_updated; a3=3")
+    );
+
+    // Insert b1 (total=3), then read a to refresh a1 and a3 so b1 becomes globally oldest.
+    jar.store_response_cookies_at(&b, &["b1=1".to_owned()], now);
+    assert_eq!(jar.len(), 3);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&a, now).as_deref(),
+        Some("a1=1_updated; a3=3")
+    );
+
+    // Insert c1 (exceeds max_cookies=3) -> must evict b1 and clean up domain b's empty bucket.
+    jar.store_response_cookies_at(&c, &["c1=1".to_owned()], now);
+    assert_eq!(jar.len(), 3);
+    assert_eq!(jar.cookie_header_for_url_at(&b, now), None);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&a, now).as_deref(),
+        Some("a1=1_updated; a3=3")
+    );
+    assert_eq!(
+        jar.cookie_header_for_url_at(&c, now).as_deref(),
+        Some("c1=1")
+    );
+
+    // Zero limits mean unlimited capacity.
+    let unlimited = MemoryCookieJar::with_limits(0, 0);
+    for i in 0..200 {
+        let u = Url::parse(&format!("https://d{}.example.com/", i % 5)).unwrap();
+        unlimited.store_response_cookies_at(&u, &[format!("k{i}=v{i}")], now);
+    }
+    assert_eq!(unlimited.len(), 200);
+    unlimited.clear();
+    assert!(unlimited.is_empty());
+}
+
+#[test]
+fn lazy_expiration_prunes_bucket_and_avoids_evicting_live_cookie() {
+    let jar = MemoryCookieJar::with_limits(10, 2);
+    let now = 1_700_000_000;
+    let url = Url::parse("https://expire.example.com/").unwrap();
+
+    jar.store_response_cookies_at(
+        &url,
+        &[
+            "short=1; Max-Age=10; Path=/".to_owned(),
+            "long=2; Max-Age=1000; Path=/".to_owned(),
+        ],
+        now,
+    );
+    assert_eq!(jar.len(), 2);
+
+    // At now + 20, `short` is expired. Inserting `fresh` triggers per-domain pruning of `short`
+    // before LRU eviction, so `long` is preserved alongside `fresh`.
+    jar.store_response_cookies_at(
+        &url,
+        &["fresh=3; Max-Age=1000; Path=/".to_owned()],
+        now + 20,
+    );
+    assert_eq!(jar.len(), 2);
+    assert_eq!(
+        jar.cookie_header_for_url_at(&url, now + 20).as_deref(),
+        Some("long=2; fresh=3")
+    );
+
+    // Once all cookies in the domain expire, lookup lazily removes them and decrements len to 0.
+    assert_eq!(jar.cookie_header_for_url_at(&url, now + 2000), None);
+    assert_eq!(jar.len(), 0);
+}
+
+#[test]
+fn postcard_snapshot_resequences_colliding_last_access_order_values() {
+    let future = 4_102_444_800; // year 2100
+    let snap = CookieJarSnapshot {
+        version: 1,
+        cookies: vec![
+            StoredCookie {
+                name: "first".into(),
+                value: "1".into(),
+                domain: "a.example.com".into(),
+                host_only: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                same_site: None,
+                expires_at_unix_secs: Some(future),
+                creation_order: 1,
+                last_access_order: 5,
+            },
+            StoredCookie {
+                name: "second".into(),
+                value: "2".into(),
+                domain: "b.example.com".into(),
+                host_only: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                same_site: None,
+                expires_at_unix_secs: Some(future),
+                creation_order: 2,
+                last_access_order: 5, // collides with `first`
+            },
+            StoredCookie {
+                name: "third".into(),
+                value: "3".into(),
+                domain: "c.example.com".into(),
+                host_only: true,
+                path: "/".into(),
+                secure: true,
+                http_only: false,
+                same_site: None,
+                expires_at_unix_secs: Some(future),
+                creation_order: 3,
+                last_access_order: 6, // equals max + 1 of first if seq wasn't pre-scanned
+            },
+        ],
+    };
+
+    let bytes = cordis_http::to_postcard_bytes(&snap).unwrap();
+    let restored = MemoryCookieJar::from_postcard_bytes(&bytes).unwrap();
+    assert_eq!(restored.len(), 3);
+    assert_eq!(
+        restored
+            .cookie_header_for_url(&Url::parse("https://a.example.com/").unwrap())
+            .as_deref(),
+        Some("first=1")
+    );
+    assert_eq!(
+        restored
+            .cookie_header_for_url(&Url::parse("https://b.example.com/").unwrap())
+            .as_deref(),
+        Some("second=2")
+    );
+    assert_eq!(
+        restored
+            .cookie_header_for_url(&Url::parse("https://c.example.com/").unwrap())
+            .as_deref(),
+        Some("third=3")
+    );
+}
