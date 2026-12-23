@@ -746,3 +746,142 @@ fn in_place_head_local_dedupe_hoisting_and_raw_fallback() {
   let no_head = fragment([h("main").text("m"), Html::Head(vec![h("title").text("T")])]);
   assert_eq!(render_sync(no_head), "<title>T</title><main>m</main>");
 }
+
+#[test]
+fn response_meta_rejects_invalid_header_names_values_and_redirect_locations() {
+  let meta = ResponseMeta::new();
+  assert!(meta.set_status(200));
+  assert!(meta.insert_header("X-Valid", "initial"));
+  assert!(meta.append_header("Set-Cookie", "a=1; Path=/"));
+  let baseline_headers = meta.headers();
+
+  // Invalid header names: empty, whitespace, delimiters, non-ASCII, CR/LF/NUL/control chars.
+  for bad_name in ["", "Bad Name", "X-Test:evil", "X-Test\r\nInjected", "X-Test\n", "X-Test\r", "X-Test\0", "X-Test\t", "X-Test\x1f", "X-Test\x7f", "X-Test(1)", "X-Test/1", "X-Test=1", "X-Tést"] {
+    assert!(!meta.insert_header(bad_name, "value"), "insert_header must reject name {bad_name:?}");
+    assert!(!meta.append_header(bad_name, "value"), "append_header must reject name {bad_name:?}");
+  }
+
+  // Invalid header values & redirect locations: CR, LF, CRLF, NUL, DEL, and other ASCII control chars.
+  for bad_val in ["ok\r\nX-Injected: evil", "line1\nline2", "line1\rline2", "has\0nul", "has\ttab", "has\x01soh", "has\x0bvtab", "has\x0cff", "has\x1fus", "has\x7fdel"] {
+    // Rejecting on both new and existing header names must not mutate existing headers.
+    assert!(!meta.insert_header("X-Valid", bad_val), "insert_header must reject value {bad_val:?}");
+    assert!(!meta.insert_header("X-New", bad_val), "insert_header must reject value {bad_val:?}");
+    assert!(!meta.append_header("Set-Cookie", bad_val), "append_header must reject value {bad_val:?}");
+    assert!(!meta.redirect(302, bad_val), "redirect must reject location {bad_val:?}");
+  }
+
+  // State must remain completely unmutated after all rejected calls.
+  assert_eq!(meta.status(), Some(200));
+  assert_eq!(meta.headers(), baseline_headers);
+
+  // Valid RFC 9110 token punctuation and printable ASCII values are accepted.
+  assert!(meta.insert_header("!#$%&'*+-.^_`|~09azAZ", "valid value; key=1"));
+  assert!(meta.redirect(307, "/target?a=1&b=2#frag"));
+  assert_eq!(meta.status(), Some(307));
+  assert!(meta.headers().iter().any(|(k, v)| k == "location" && v == "/target?a=1&b=2#frag"));
+}
+
+#[test]
+fn response_meta_apply_headers_behavior() {
+  let meta = ResponseMeta::new();
+  assert!(meta.insert_header("Cache-Control", "no-store"));
+  assert!(meta.insert_header("cache-control", "public, max-age=300"));
+  assert!(meta.append_header("Set-Cookie", "sid=abc; HttpOnly"));
+  assert!(meta.append_header("Set-Cookie", "prefs=dark; Path=/"));
+  assert!(meta.redirect(302, "/dashboard"));
+
+  // Rejected operations must not affect subsequent apply_headers output.
+  assert!(!meta.insert_header("Bad Header", "1"));
+  assert!(!meta.insert_header("cache-control", "private\r\nX-Injected: 1"));
+  assert!(!meta.append_header("Set-Cookie", "evil=1\0"));
+  assert!(!meta.redirect(301, "/evil\nSet-Cookie: x=1"));
+
+  let ops = std::cell::RefCell::new(Vec::new());
+  meta.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
+  assert_eq!(
+    ops.into_inner(),
+    vec![
+      ("set", "cache-control".to_owned(), "public, max-age=300".to_owned()),
+      ("append", "Set-Cookie".to_owned(), "sid=abc; HttpOnly".to_owned()),
+      ("append", "Set-Cookie".to_owned(), "prefs=dark; Path=/".to_owned()),
+      ("set", "location".to_owned(), "/dashboard".to_owned()),
+    ]
+  );
+  assert_eq!(meta.status(), Some(302));
+}
+
+#[test]
+fn head_collector_handles_deeply_nested_fragment_and_head_trees() {
+  fn wrap_fragments(depth: usize, leaf: Html) -> Html {
+    let mut node = leaf;
+    for _ in 0..depth {
+      node = Html::Fragment(vec![node]);
+    }
+    node
+  }
+
+  fn wrap_heads(depth: usize, leaf: Html) -> Html {
+    let mut node = leaf;
+    for _ in 0..depth {
+      node = Html::Head(vec![node]);
+    }
+    node
+  }
+
+  fn wrap_alternating(depth: usize, leaf: Html) -> Html {
+    let mut node = leaf;
+    for i in 0..depth {
+      node = if i % 2 == 0 { Html::Fragment(vec![node]) } else { Html::Head(vec![node]) };
+    }
+    node
+  }
+
+  let info = PageInfo::new("/deep", "Deep");
+
+  // Exact depth boundary: MAX_HEAD_COLLECT_DEPTH nested containers collect the leaf.
+  let mut at_limit = RenderHead::new();
+  at_limit.register_fn(|_| {
+    vec![wrap_fragments(MAX_HEAD_COLLECT_DEPTH, h("meta").attr("name", "at-frag").attr("content", "ok")), wrap_heads(MAX_HEAD_COLLECT_DEPTH, h("meta").attr("name", "at-head").attr("content", "ok"))]
+  });
+  let at_limit_html = render_sync(fragment(at_limit.collect(&info)));
+  assert!(at_limit_html.contains("<meta name=\"at-frag\" content=\"ok\">"));
+  assert!(at_limit_html.contains("<meta name=\"at-head\" content=\"ok\">"));
+
+  // One level past MAX_HEAD_COLLECT_DEPTH: over-depth leaf is dropped while siblings remain intact.
+  let mut over_limit = RenderHead::new();
+  over_limit.register_fn(|_| {
+    vec![
+      wrap_fragments(MAX_HEAD_COLLECT_DEPTH + 1, h("meta").attr("name", "over-frag").attr("content", "drop")),
+      wrap_heads(MAX_HEAD_COLLECT_DEPTH + 1, h("meta").attr("name", "over-head").attr("content", "drop")),
+      h("meta").attr("name", "sibling").attr("content", "kept"),
+    ]
+  });
+  let over_limit_html = render_sync(fragment(over_limit.collect(&info)));
+  assert!(!over_limit_html.contains("over-frag"));
+  assert!(!over_limit_html.contains("over-head"));
+  assert!(over_limit_html.contains("<meta name=\"sibling\" content=\"kept\">"));
+
+  // Deeply nested (20,000 levels) Fragment, Head, and alternating trees must not stack overflow.
+  const DEEP: usize = 20_000;
+  let mut deep_head = RenderHead::new();
+  deep_head.register_fn(|_| {
+    vec![
+      wrap_fragments(DEEP, h("meta").attr("name", "deep-frag").attr("content", "drop")),
+      wrap_heads(DEEP, h("meta").attr("name", "deep-head").attr("content", "drop")),
+      wrap_alternating(DEEP, h("meta").attr("name", "deep-alt").attr("content", "drop")),
+      h("meta").attr("name", "survived").attr("content", "yes"),
+    ]
+  });
+  let deep_collected = render_sync(fragment(deep_head.collect(&info)));
+  assert!(!deep_collected.contains("deep-frag") && !deep_collected.contains("deep-head") && !deep_collected.contains("deep-alt"));
+  assert!(deep_collected.contains("<meta name=\"survived\" content=\"yes\">"));
+
+  // Also exercise <head> element and body-hoisted Html::Head paths in document rendering.
+  let doc = document(
+    "en",
+    h("head").children([wrap_fragments(DEEP, h("meta").attr("name", "in-head-deep").attr("content", "drop")), h("title").text("Safe")]),
+    h("body").child(Html::Head(vec![wrap_alternating(DEEP, h("meta").attr("name", "hoisted-deep").attr("content", "drop")), h("meta").attr("name", "hoisted-ok").attr("content", "1")])),
+  );
+  let rendered = render_sync(doc);
+  assert_eq!(rendered, "<!doctype html><html lang=\"en\"><head><title>Safe</title><meta name=\"hoisted-ok\" content=\"1\"></head><body></body></html>");
+}
