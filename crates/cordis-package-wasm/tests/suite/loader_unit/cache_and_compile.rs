@@ -165,6 +165,50 @@ async fn compile_with_manifest_async_verifies_blake3_and_sha256() {
   std::fs::write(&tmp_path, &bytes).unwrap();
   let compiled_file = loader.compile_file_with_manifest_async(&tmp_path, &manifest_both).await.expect("compile_file_with_manifest_async must succeed");
   assert_eq!(compiled_file.digest(), compiled.digest());
+  assert!(compiled.has_computed_sha256(), "expected_sha256 manifest must compute sha256 during prepare");
+  assert!(compiled_file.has_computed_sha256(), "file manifest with expected_sha256 must compute sha256 during prepare");
+}
+
+#[tokio::test]
+async fn sha256_is_lazy_unless_expected_sha256_or_requested() {
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let bytes = minimal_component_bytes(101);
+  let expected_bytes = sha256_bytes(&bytes);
+  let expected_hex = sha256_hex(&bytes);
+
+  // 1. Plain bytes compile (cold + cached) defers SHA-256.
+  let compiled_cold = loader.compile_bytes_async("lazy-cold", bytes.clone()).await.unwrap();
+  assert!(!compiled_cold.has_computed_sha256(), "cold compile without expected_sha256 must not compute sha256");
+
+  let compiled_cached = loader.compile_bytes_async("lazy-cached", bytes.clone()).await.unwrap();
+  assert!(!compiled_cached.has_computed_sha256(), "cached compile without expected_sha256 must not compute sha256");
+
+  // 2. Manifest without expected_sha256 (both compile and into_component_with_manifest) defers SHA-256.
+  let plain_manifest = WasmPluginManifest::new("lazy-plain");
+  let compiled_manifest = loader.compile_bytes_with_manifest_async(&plain_manifest, bytes.clone()).await.unwrap();
+  assert!(!compiled_manifest.has_computed_sha256(), "manifest without expected_sha256 must not compute sha256");
+  let _comp = loader.into_component_with_manifest(compiled_manifest.clone(), &plain_manifest, None).unwrap();
+  assert!(!compiled_manifest.has_computed_sha256(), "into_component_with_manifest without expected_sha256 must not compute sha256");
+
+  // 3. File compile without expected_sha256 defers SHA-256.
+  let tmp_dir = crate::common::TempDir::new("loader-lazy-sha256");
+  let tmp_path = tmp_dir.join("lazy.wasm");
+  std::fs::write(&tmp_path, &bytes).unwrap();
+  let compiled_file = loader.compile_file_async(&tmp_path).await.unwrap();
+  assert!(!compiled_file.has_computed_sha256(), "compile_file_async must not compute sha256 eagerly");
+
+  // 4. Calling .sha256() computes on demand and shares the cached digest across clones.
+  let cold_clone = compiled_cold.clone();
+  assert_eq!(compiled_cold.sha256(), expected_bytes);
+  assert!(compiled_cold.has_computed_sha256());
+  assert!(cold_clone.has_computed_sha256());
+  assert_eq!(cold_clone.sha256(), expected_bytes);
+
+  // 5. into_component_with_manifest with expected_sha256 triggers lazy computation and verifies it.
+  let pinned_manifest = WasmPluginManifest::new("lazy-pinned").with_expected_sha256(expected_hex);
+  let _comp = loader.into_component_with_manifest(compiled_cached.clone(), &pinned_manifest, None).unwrap();
+  assert!(compiled_cached.has_computed_sha256());
+  assert_eq!(compiled_cached.sha256(), expected_bytes);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

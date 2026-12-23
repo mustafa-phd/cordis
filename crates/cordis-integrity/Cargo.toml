@@ -19,6 +19,7 @@ fips203 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
+sha2 = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 fips203 = { workspace = true, features = ["default-rng"], optional = true }
