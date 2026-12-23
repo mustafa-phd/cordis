@@ -977,3 +977,197 @@ fn exact_64bit_integer_and_float_bounds_parity() {
   assert_parity(&frac_bounds, &ConfigValue::Int(-1), false);
   assert_parity(&frac_bounds, &ConfigValue::Int(1), false);
 }
+
+#[test]
+fn resolve_build_on_write_partial_and_full_array_map_and_object_updates() {
+  let item = SchemaType::object().field("id", String::schema(), true).field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).build();
+  let arr_schema = SchemaType::Array { items: Box::new(item.clone()), max_items: None };
+  let arr_compiled = arr_schema.compile();
+
+  let populated = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into())), ("enabled".into(), ConfigValue::Bool(false))]);
+  let omitted = |id: &str| ConfigValue::object(vec![("id".into(), ConfigValue::String(id.into()))]);
+
+  // Array: no-op, first-only, middle-only, last-only, alternating, full.
+  for case in [
+    vec![populated("a"), populated("b"), populated("c")],
+    vec![omitted("a"), populated("b"), populated("c")],
+    vec![populated("a"), omitted("b"), populated("c")],
+    vec![populated("a"), populated("b"), omitted("c")],
+    vec![omitted("a"), populated("b"), omitted("c"), populated("d")],
+    vec![omitted("a"), omitted("b"), omitted("c")],
+  ] {
+    let val = ConfigValue::Array(case);
+    let s_res = arr_schema.resolve(&val).expect("schema array resolve");
+    let c_res = arr_compiled.resolve(&val).expect("compiled array resolve");
+    assert_eq!(c_res, s_res);
+  }
+
+  // Map: no-op, first-only, middle-only, last-only, full; verify key order and hash lookup.
+  let map_schema = SchemaType::Map { values: Box::new(item.clone()) };
+  let map_compiled = map_schema.compile();
+  for case in [
+    vec![("z".into(), populated("z")), ("a".into(), populated("a")), ("m".into(), populated("m"))],
+    vec![("z".into(), omitted("z")), ("a".into(), populated("a")), ("m".into(), populated("m"))],
+    vec![("z".into(), populated("z")), ("a".into(), omitted("a")), ("m".into(), populated("m"))],
+    vec![("z".into(), populated("z")), ("a".into(), populated("a")), ("m".into(), omitted("m"))],
+    vec![("z".into(), omitted("z")), ("a".into(), omitted("a")), ("m".into(), omitted("m"))],
+  ] {
+    let val = ConfigValue::object(case);
+    let s_res = map_schema.resolve(&val).expect("schema map resolve");
+    let c_res = map_compiled.resolve(&val).expect("compiled map resolve");
+    assert_eq!(c_res, s_res);
+    let keys: Vec<&str> = c_res.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, vec!["z", "a", "m"]);
+    for k in ["z", "a", "m"] {
+      assert!(c_res.get(k).unwrap().get("enabled").is_some());
+    }
+  }
+
+  // Object: no-op, in-place-only, append-only, mixed in-place + append; verify exact order & lookups.
+  let obj_schema = SchemaType::object()
+    .field("zebra", item.clone(), true)
+    .field("alpha", item, true)
+    .field_with_default("beta_def", u16::schema(), ConfigValue::Int(80))
+    .field_with_default("gamma_def", String::schema(), ConfigValue::String("ok".into()))
+    .build();
+  let obj_compiled = obj_schema.compile();
+
+  let obj_cases = [
+    (
+      vec![("zebra".into(), populated("z")), ("alpha".into(), populated("a")), ("gamma_def".into(), ConfigValue::String("g".into())), ("beta_def".into(), ConfigValue::Int(90))],
+      vec!["zebra", "alpha", "gamma_def", "beta_def"],
+    ),
+    (
+      vec![("zebra".into(), omitted("z")), ("alpha".into(), populated("a")), ("gamma_def".into(), ConfigValue::String("g".into())), ("beta_def".into(), ConfigValue::Int(90))],
+      vec!["zebra", "alpha", "gamma_def", "beta_def"],
+    ),
+    (vec![("zebra".into(), populated("z")), ("alpha".into(), populated("a"))], vec!["zebra", "alpha", "beta_def", "gamma_def"]),
+    (vec![("zebra".into(), omitted("z")), ("alpha".into(), omitted("a"))], vec!["zebra", "alpha", "beta_def", "gamma_def"]),
+  ];
+  for (entries, expected_keys) in obj_cases {
+    let val = ConfigValue::object(entries);
+    let s_res = obj_schema.resolve(&val).expect("schema obj resolve");
+    let c_res = obj_compiled.resolve(&val).expect("compiled obj resolve");
+    assert_eq!(c_res, s_res);
+    let keys: Vec<&str> = c_res.as_object().unwrap().iter().map(|(k, _)| k.as_str()).collect();
+    assert_eq!(keys, expected_keys);
+    for k in &expected_keys {
+      assert!(c_res.get(k).is_some(), "missing lookup for {k}");
+    }
+  }
+
+  // Failure after partial update reports identical errors.
+  let bad_arr = ConfigValue::Array(vec![omitted("a"), ConfigValue::object(vec![])]);
+  assert_eq!(arr_compiled.resolve(&bad_arr), arr_schema.resolve(&bad_arr));
+  let bad_obj = ConfigValue::object(vec![("zebra".into(), omitted("z")), ("alpha".into(), populated("a")), ("unknown".into(), ConfigValue::Bool(true))]);
+  assert_eq!(obj_compiled.resolve(&bad_obj), obj_schema.resolve(&bad_obj));
+}
+
+#[test]
+fn compiled_schema_pre_resolves_nested_static_defaults() {
+  let retry = SchemaType::object()
+    .field_with_default("maxRetries", u32::schema(), ConfigValue::Int(3))
+    .field_with_default("backoff", SchemaType::Number { min: Some(1.0), max: None, integer: false }, ConfigValue::Float(1.5))
+    .build();
+  let tls = SchemaType::object().field_with_default("enabled", bool::schema(), ConfigValue::Bool(true)).field_with_default("retry", retry.clone(), ConfigValue::object(vec![])).build();
+  let root = SchemaType::object()
+    .field("name", String::schema(), true)
+    .field_with_default("tls", tls, ConfigValue::object(vec![]))
+    .field("opt_retry", SchemaType::Optional { inner: Box::new(retry.clone()) }, false)
+    .with_default(ConfigValue::object(vec![]))
+    .field_with_default("mode", SchemaType::Union { variants: vec![String::schema(), retry] }, ConfigValue::object(vec![]))
+    .build();
+  let compiled = root.compile();
+
+  let input = ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into()))]);
+  let expected = root.resolve(&input).expect("schema resolve nested defaults");
+  for _ in 0..3 {
+    let actual = compiled.resolve(&input).expect("compiled resolve nested defaults");
+    assert_eq!(actual, expected);
+    assert_eq!(actual.get("tls").unwrap().get("enabled"), Some(&ConfigValue::Bool(true)));
+    assert_eq!(actual.get("tls").unwrap().get("retry").unwrap().get("maxRetries"), Some(&ConfigValue::Int(3)));
+    assert_eq!(actual.get("tls").unwrap().get("retry").unwrap().get("backoff"), Some(&ConfigValue::Float(1.5)));
+    assert_eq!(actual.get("opt_retry").unwrap().get("maxRetries"), Some(&ConfigValue::Int(3)));
+    assert_eq!(actual.get("mode").unwrap().get("backoff"), Some(&ConfigValue::Float(1.5)));
+  }
+
+  // Explicit null on optional field still preserves null rather than inserting pre-resolved default.
+  let with_null = ConfigValue::object(vec![("name".into(), ConfigValue::String("svc".into())), ("opt_retry".into(), ConfigValue::Null)]);
+  assert_eq!(compiled.resolve(&with_null), root.resolve(&with_null));
+  assert_eq!(compiled.resolve(&with_null).unwrap().get("opt_retry"), Some(&ConfigValue::Null));
+}
+
+#[test]
+fn compiled_schema_handles_invalid_static_defaults_when_supplied_or_omitted() {
+  let inner_bad = SchemaType::object().field_with_default("port", u16::schema(), ConfigValue::Int(-1)).build();
+  let schema = SchemaType::object()
+    .field_with_default("ok_field", String::schema(), ConfigValue::String("good".into()))
+    .field_with_default("bad_scalar", u16::schema(), ConfigValue::Int(-42))
+    .field_with_default("bad_nested", inner_bad, ConfigValue::object(vec![]))
+    .build();
+
+  // compile() must remain infallible even with invalid static defaults.
+  let compiled = schema.compile();
+
+  // Supplying the invalid-default fields allows valid inputs to pass while still applying ok_field.
+  let supplied = ConfigValue::object(vec![("bad_scalar".into(), ConfigValue::Int(8080)), ("bad_nested".into(), ConfigValue::object(vec![("port".into(), ConfigValue::Int(443))]))]);
+  let s_ok = schema.resolve(&supplied).expect("schema resolve with supplied fields");
+  let c_ok = compiled.resolve(&supplied).expect("compiled resolve with supplied fields");
+  assert_eq!(c_ok, s_ok);
+  assert_eq!(c_ok.get("ok_field"), Some(&ConfigValue::String("good".into())));
+
+  // Omitting invalid-default fields reports exact runtime error paths and messages.
+  let omitted = ConfigValue::object(vec![]);
+  let s_err = schema.resolve(&omitted).unwrap_err();
+  let c_err = compiled.resolve(&omitted).unwrap_err();
+  assert_eq!(c_err, s_err);
+  assert!(c_err.iter().any(|e| e.path == "$.bad_scalar" && e.message.contains("below the minimum")));
+  assert!(c_err.iter().any(|e| e.path == "$.bad_nested.port" && e.message.contains("below the minimum")));
+}
+
+#[test]
+fn compiled_schema_enforces_max_schema_depth_on_pre_resolved_defaults() {
+  let wrap_arrays = |mut s: SchemaType, mut v: ConfigValue, levels: usize| {
+    for _ in 0..levels {
+      s = SchemaType::Array { items: Box::new(s), max_items: None };
+      v = ConfigValue::Array(vec![v]);
+    }
+    (s, v)
+  };
+
+  // Nested static default (depth = 1): outer omits `inner` -> `{ leaf: 42 }`.
+  let inner = SchemaType::object().field_with_default("leaf", u32::schema(), ConfigValue::Int(42)).build();
+  let outer = SchemaType::object().field_with_default("inner", inner.clone(), ConfigValue::object(vec![])).build();
+
+  // At MAX_SCHEMA_DEPTH - 3 arrays: outer at d=125, inner at 126, leaf at 127 (< 128) -> OK.
+  let (ok_s, ok_v) = wrap_arrays(outer.clone(), ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 3);
+  let ok_c = ok_s.compile();
+  assert_eq!(ok_c.resolve(&ok_v), ok_s.resolve(&ok_v));
+  assert!(ok_c.resolve(&ok_v).is_ok());
+
+  // At MAX_SCHEMA_DEPTH - 2 arrays: outer at d=126, inner at 127, leaf at 128 (>= 128) -> Err parity.
+  let (edge_s, edge_v) = wrap_arrays(outer.clone(), ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 2);
+  let edge_c = edge_s.compile();
+  let edge_s_err = edge_s.resolve(&edge_v).unwrap_err();
+  let edge_c_err = edge_c.resolve(&edge_v).unwrap_err();
+  assert_eq!(edge_c_err, edge_s_err);
+  assert!(edge_c_err[0].path.ends_with(".inner.leaf"), "unexpected path: {:?}", edge_c_err);
+  assert!(edge_c_err[0].message.contains("nesting depth exceeded"));
+
+  // At MAX_SCHEMA_DEPTH - 1 arrays: outer at d=127, inner at 128 (>= 128) -> Err parity.
+  let (deep_s, deep_v) = wrap_arrays(outer, ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 1);
+  let deep_c = deep_s.compile();
+  assert_eq!(deep_c.resolve(&deep_v), deep_s.resolve(&deep_v));
+  assert!(deep_c.resolve(&deep_v).is_err());
+
+  // Union-wrapped nested static default (depth = 2): outer omits `choice` -> Union -> inner -> leaf.
+  let union_outer = SchemaType::object().field_with_default("choice", SchemaType::Union { variants: vec![String::schema(), inner] }, ConfigValue::object(vec![])).build();
+  let (u_ok_s, u_ok_v) = wrap_arrays(union_outer.clone(), ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 4);
+  assert_eq!(u_ok_s.compile().resolve(&u_ok_v), u_ok_s.resolve(&u_ok_v));
+  assert!(u_ok_s.compile().resolve(&u_ok_v).is_ok());
+
+  let (u_err_s, u_err_v) = wrap_arrays(union_outer, ConfigValue::object(vec![]), MAX_SCHEMA_DEPTH - 3);
+  let u_err_c = u_err_s.compile();
+  assert_eq!(u_err_c.resolve(&u_err_v), u_err_s.resolve(&u_err_v));
+  assert!(u_err_c.resolve(&u_err_v).is_err());
+}
