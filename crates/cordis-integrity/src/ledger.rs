@@ -1,12 +1,14 @@
 //! Tamper-evident BLAKE3 hash-chained audit ledger with an indexed RFC 6962
 //! binary BLAKE3 Merkle tree and ML-DSA-65 checkpoints.
 
+use std::cell::Cell;
 use std::collections::VecDeque;
 use std::fmt;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::codec::{decode_postcard, encode_postcard};
+use serde::de::DeserializeSeed;
 use serde::{Deserialize, Serialize};
 
 use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, blake3_hash_postcard, ser_err};
@@ -412,11 +414,160 @@ impl Default for LedgerDecodeLimits {
   }
 }
 
-#[derive(Deserialize)]
 struct LedgerWire {
   evicted_count: u64,
   anchor_prev_hash: Blake3Hash,
   entries: VecDeque<LedgerEntry>,
+}
+
+struct BoundedStringSeed<'a> {
+  max_bytes: usize,
+  limit_err: &'a Cell<Option<IntegrityError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedStringSeed<'_> {
+  type Value = String;
+
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    struct Visitor<'a> {
+      max_bytes: usize,
+      limit_err: &'a Cell<Option<IntegrityError>>,
+    }
+
+    impl serde::de::Visitor<'_> for Visitor<'_> {
+      type Value = String;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a string of at most {} bytes", self.max_bytes)
+      }
+
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        if v.len() > self.max_bytes {
+          self.limit_err.set(Some(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.max_bytes, actual: v.len() }));
+          return Err(E::custom("ledger entry kind bytes limit exceeded"));
+        }
+        Ok(v.to_owned())
+      }
+
+      fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+        if v.len() > self.max_bytes {
+          self.limit_err.set(Some(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.max_bytes, actual: v.len() }));
+          return Err(E::custom("ledger entry kind bytes limit exceeded"));
+        }
+        Ok(v)
+      }
+    }
+
+    d.deserialize_str(Visitor { max_bytes: self.max_bytes, limit_err: self.limit_err })
+  }
+}
+
+struct BoundedEntrySeed<'a> {
+  max_kind_bytes: usize,
+  limit_err: &'a Cell<Option<IntegrityError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedEntrySeed<'_> {
+  type Value = LedgerEntry;
+
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    struct Visitor<'a> {
+      max_kind_bytes: usize,
+      limit_err: &'a Cell<Option<IntegrityError>>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+      type Value = LedgerEntry;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a LedgerEntry")
+      }
+
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let seq_num: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        let payload_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+        let kind: String = seq.next_element_seed(BoundedStringSeed { max_bytes: self.max_kind_bytes, limit_err: self.limit_err })?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+        let entry_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+        Ok(LedgerEntry { seq: seq_num, prev_hash, payload_hash, kind, entry_hash })
+      }
+    }
+
+    d.deserialize_tuple(5, Visitor { max_kind_bytes: self.max_kind_bytes, limit_err: self.limit_err })
+  }
+}
+
+struct BoundedEntriesSeed<'a> {
+  limits: LedgerDecodeLimits,
+  limit_err: &'a Cell<Option<IntegrityError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for BoundedEntriesSeed<'_> {
+  type Value = VecDeque<LedgerEntry>;
+
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    struct Visitor<'a> {
+      limits: LedgerDecodeLimits,
+      limit_err: &'a Cell<Option<IntegrityError>>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+      type Value = VecDeque<LedgerEntry>;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "a sequence of at most {} ledger entries", self.limits.max_entries)
+      }
+
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let cap = seq.size_hint().unwrap_or(0).min(self.limits.max_entries).min(64);
+        let mut entries = VecDeque::with_capacity(cap);
+        while let Some(entry) = seq.next_element_seed(BoundedEntrySeed { max_kind_bytes: self.limits.max_kind_bytes, limit_err: self.limit_err })? {
+          if entries.len() >= self.limits.max_entries {
+            let actual = entries.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+            self.limit_err.set(Some(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual }));
+            return Err(serde::de::Error::custom("ledger entries limit exceeded"));
+          }
+          entries.push_back(entry);
+        }
+        Ok(entries)
+      }
+    }
+
+    d.deserialize_seq(Visitor { limits: self.limits, limit_err: self.limit_err })
+  }
+}
+
+struct LedgerWireSeed<'a> {
+  limits: LedgerDecodeLimits,
+  limit_err: &'a Cell<Option<IntegrityError>>,
+}
+
+impl<'de> DeserializeSeed<'de> for LedgerWireSeed<'_> {
+  type Value = LedgerWire;
+
+  fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+    struct Visitor<'a> {
+      limits: LedgerDecodeLimits,
+      limit_err: &'a Cell<Option<IntegrityError>>,
+    }
+
+    impl<'de> serde::de::Visitor<'de> for Visitor<'_> {
+      type Value = LedgerWire;
+
+      fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a LedgerWire")
+      }
+
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let evicted_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
+        let anchor_prev_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+        let entries: VecDeque<LedgerEntry> = seq.next_element_seed(BoundedEntriesSeed { limits: self.limits, limit_err: self.limit_err })?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+        Ok(LedgerWire { evicted_count, anchor_prev_hash, entries })
+      }
+    }
+
+    d.deserialize_tuple(3, Visitor { limits: self.limits, limit_err: self.limit_err })
+  }
 }
 
 #[derive(Serialize)]
@@ -484,11 +635,9 @@ impl Serialize for IntegrityLedger {
 
 impl<'de> Deserialize<'de> for IntegrityLedger {
   fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    let w = LedgerWire::deserialize(d)?;
     let limits = LedgerDecodeLimits::default();
-    if w.entries.len() > limits.max_entries || w.entries.iter().any(|e| e.kind.len() > limits.max_kind_bytes) {
-      return Err(serde::de::Error::custom("ledger decode limits exceeded"));
-    }
+    let limit_err = Cell::new(None);
+    let w = LedgerWireSeed { limits, limit_err: &limit_err }.deserialize(d)?;
     Ok(Self::from_wire(w, limits.max_entries, None))
   }
 }
@@ -635,10 +784,19 @@ impl IntegrityLedger {
     if bytes.len() > limits.max_bytes {
       return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: limits.max_bytes, actual: bytes.len() });
     }
-    let (w, rem): (LedgerWire, &[u8]) = postcard::take_from_bytes(bytes).map_err(|e| match e {
-      postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()),
-      other => ser_err(other),
+    let limit_err = Cell::new(None);
+    let mut de = postcard::Deserializer::from_bytes(bytes);
+    let w = LedgerWireSeed { limits, limit_err: &limit_err }.deserialize(&mut de).map_err(|e| {
+      if let Some(err) = limit_err.take() {
+        err
+      } else {
+        match e {
+          postcard::Error::DeserializeBadEncoding => IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()),
+          other => ser_err(other),
+        }
+      }
     })?;
+    let rem = de.finalize().map_err(ser_err)?;
     let evicted_peaks = if rem.is_empty() {
       None
     } else if w.evicted_count > 0 {
@@ -654,12 +812,6 @@ impl IntegrityLedger {
     } else {
       return Err(IntegrityError::Serialization("unexpected trailing or malformed bytes after ledger".into()));
     };
-    if w.entries.len() > limits.max_entries {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: limits.max_entries, actual: w.entries.len() });
-    }
-    if let Some(bad) = w.entries.iter().find(|e| e.kind.len() > limits.max_kind_bytes) {
-      return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: limits.max_kind_bytes, actual: bad.kind.len() });
-    }
     let l = Self::from_wire(w, limits.max_entries, evicted_peaks);
     l.verify()?;
     Ok(l)
@@ -740,7 +892,7 @@ impl IntegrityLedger {
 #[cfg(feature = "pqc")]
 mod pqc_ledger {
   use super::*;
-  use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, TrustStore, sign_digest};
+  use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, decode_versioned_postcard};
   use crate::sidecar_path_for;
   use std::path::{Path, PathBuf};
 
@@ -761,14 +913,34 @@ mod pqc_ledger {
     signature: &'a MlDsa65Signature,
   }
 
-  #[derive(Serialize)]
-  struct LedgerCheckpointV2WireRef<'a> {
+  #[derive(Deserialize)]
+  struct LedgerCheckpointV1Wire {
     version: u16,
     entry_count: u64,
-    head_hash: &'a Blake3Hash,
+    head_hash: Blake3Hash,
+    key_id: Blake3Hash,
+    signature: MlDsa65Signature,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct CheckpointBodyV1 {
+    entry_count: u64,
+    head_hash: Blake3Hash,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct CheckpointBodyV2 {
+    entry_count: u64,
+    head_hash: Blake3Hash,
     merkle_root: Blake3Hash,
-    key_id: &'a Blake3Hash,
-    signature: &'a MlDsa65Signature,
+  }
+
+  fn checkpoint_digest_v1(v: u16, key_id: &Blake3Hash, body: &CheckpointBodyV1) -> Blake3Hash {
+    LedgerCheckpoint::signing_payload(v, body.entry_count, &body.head_hash, key_id)
+  }
+
+  fn checkpoint_digest_v2(v: u16, key_id: &Blake3Hash, body: &CheckpointBodyV2) -> Blake3Hash {
+    LedgerCheckpoint::signing_payload_v2(v, body.entry_count, &body.head_hash, &body.merkle_root, key_id)
   }
 
   #[derive(Debug, Clone, PartialEq, Eq)]
@@ -786,15 +958,7 @@ mod pqc_ledger {
       if self.version == LEDGER_CHECKPOINT_VERSION_V1 {
         LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature }.serialize(s)
       } else {
-        LedgerCheckpointV2WireRef {
-          version: self.version,
-          entry_count: self.entry_count,
-          head_hash: &self.head_hash,
-          merkle_root: self.merkle_root.unwrap_or(Blake3Hash::ZERO),
-          key_id: &self.key_id,
-          signature: &self.signature,
-        }
-        .serialize(s)
+        self.to_envelope_v2_unchecked().serialize(s)
       }
     }
   }
@@ -811,12 +975,20 @@ mod pqc_ledger {
 
         fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
           let version: u16 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(0, &self))?;
-          let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
-          let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
-          let merkle_root = if version == LEDGER_CHECKPOINT_VERSION_V1 { None } else { Some(seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?) };
-          let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
-          let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
-          Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root, key_id, signature })
+          if version == LEDGER_CHECKPOINT_VERSION_V1 {
+            let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+            let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+            let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+            let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: None, key_id, signature })
+          } else {
+            let key_id: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(1, &self))?;
+            let entry_count: u64 = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(2, &self))?;
+            let head_hash: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(3, &self))?;
+            let merkle_root: Blake3Hash = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(4, &self))?;
+            let signature: MlDsa65Signature = seq.next_element()?.ok_or_else(|| serde::de::Error::invalid_length(5, &self))?;
+            Ok(LedgerCheckpoint { version, entry_count, head_hash, merkle_root: Some(merkle_root), key_id, signature })
+          }
         }
       }
       d.deserialize_tuple(6, Visitor)
@@ -824,6 +996,23 @@ mod pqc_ledger {
   }
 
   impl LedgerCheckpoint {
+    fn from_envelope_v2(env: SignedEnvelope<CheckpointBodyV2>) -> Self {
+      Self { version: env.version, entry_count: env.body.entry_count, head_hash: env.body.head_hash, merkle_root: Some(env.body.merkle_root), key_id: env.key_id, signature: env.signature }
+    }
+
+    fn to_envelope_v1(&self) -> SignedEnvelope<CheckpointBodyV1> {
+      SignedEnvelope { version: self.version, key_id: self.key_id, body: CheckpointBodyV1 { entry_count: self.entry_count, head_hash: self.head_hash }, signature: self.signature.clone() }
+    }
+
+    fn to_envelope_v2_unchecked(&self) -> SignedEnvelope<CheckpointBodyV2> {
+      SignedEnvelope {
+        version: self.version,
+        key_id: self.key_id,
+        body: CheckpointBodyV2 { entry_count: self.entry_count, head_hash: self.head_hash, merkle_root: self.merkle_root.unwrap_or(Blake3Hash::ZERO) },
+        signature: self.signature.clone(),
+      }
+    }
+
     pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
       let mut h = Blake3Hasher::new();
       h.update(LEDGER_CHECKPOINT_DOMAIN_V1).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
@@ -837,7 +1026,12 @@ mod pqc_ledger {
     }
 
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-      encode_postcard(self).map_err(ser_err)
+      if self.version == LEDGER_CHECKPOINT_VERSION_V1 {
+        encode_postcard(&LedgerCheckpointV1WireRef { version: self.version, entry_count: self.entry_count, head_hash: &self.head_hash, key_id: &self.key_id, signature: &self.signature })
+          .map_err(ser_err)
+      } else {
+        self.to_envelope_v2_unchecked().to_postcard()
+      }
     }
 
     pub fn sidecar_path_for(p: &Path) -> PathBuf {
@@ -845,41 +1039,40 @@ mod pqc_ledger {
     }
 
     pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-      let cp: Self = decode_postcard(bytes).map_err(|e| {
-        if matches!(e, postcard::Error::DeserializeBadEncoding) {
-          IntegrityError::Serialization(format!("failed to decode ledger checkpoint (invalid encoding or unexpected trailing byte): {e}"))
-        } else {
-          IntegrityError::Serialization(format!("failed to decode ledger checkpoint: {e}"))
-        }
-      })?;
-      if cp.version != LEDGER_CHECKPOINT_VERSION_V1 && cp.version != LEDGER_CHECKPOINT_VERSION_V2 {
-        return Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {}", cp.version)));
+      if matches!(postcard::take_from_bytes::<u16>(bytes), Ok((LEDGER_CHECKPOINT_VERSION_V1, _))) {
+        let w: LedgerCheckpointV1Wire = decode_versioned_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V1, |w: &LedgerCheckpointV1Wire| w.version, "ledger checkpoint")?;
+        return Ok(Self { version: w.version, entry_count: w.entry_count, head_hash: w.head_hash, merkle_root: None, key_id: w.key_id, signature: w.signature });
       }
-      Ok(cp)
+      let env = SignedEnvelope::<CheckpointBodyV2>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION_V2, "ledger checkpoint")?;
+      Ok(Self::from_envelope_v2(env))
+    }
+
+    fn to_envelope_v2(&self) -> Result<SignedEnvelope<CheckpointBodyV2>, IntegrityError> {
+      let Some(merkle_root) = self.merkle_root else {
+        return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
+      };
+      Ok(SignedEnvelope {
+        version: self.version,
+        key_id: self.key_id,
+        body: CheckpointBodyV2 { entry_count: self.entry_count, head_hash: self.head_hash, merkle_root },
+        signature: self.signature.clone(),
+      })
     }
 
     pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-      if self.key_id != pk.key_id() {
-        return Err(IntegrityError::VerificationFailed);
-      }
       match self.version {
-        LEDGER_CHECKPOINT_VERSION_V1 => {
-          let payload = Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id);
-          pk.verify_strict(payload.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT_V1)
-        }
-        LEDGER_CHECKPOINT_VERSION_V2 => {
-          let Some(root) = self.merkle_root else {
-            return Err(IntegrityError::Serialization("version 2 ledger checkpoint missing merkle_root".into()));
-          };
-          let payload = Self::signing_payload_v2(self.version, self.entry_count, &self.head_hash, &root, &self.key_id);
-          pk.verify_strict(payload.as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT_V2)
-        }
+        LEDGER_CHECKPOINT_VERSION_V1 => self.to_envelope_v1().verify_with_key(pk, LEDGER_CHECKPOINT_VERSION_V1, LEDGER_CHECKPOINT_CONTEXT_V1, checkpoint_digest_v1),
+        LEDGER_CHECKPOINT_VERSION_V2 => self.to_envelope_v2()?.verify_with_key(pk, LEDGER_CHECKPOINT_VERSION_V2, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2),
         v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
       }
     }
 
     pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
-      self.verify_signature(store.resolve_key(&self.key_id)?)
+      match self.version {
+        LEDGER_CHECKPOINT_VERSION_V1 => self.to_envelope_v1().verify_with_trust_store(store, LEDGER_CHECKPOINT_VERSION_V1, LEDGER_CHECKPOINT_CONTEXT_V1, checkpoint_digest_v1),
+        LEDGER_CHECKPOINT_VERSION_V2 => self.to_envelope_v2()?.verify_with_trust_store(store, LEDGER_CHECKPOINT_VERSION_V2, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2),
+        v => Err(IntegrityError::Serialization(format!("unsupported ledger checkpoint version {v}"))),
+      }
     }
   }
 
@@ -898,10 +1091,20 @@ mod pqc_ledger {
       if self.evicted_count > 0 && !self.merkle.has_evicted_prefix() {
         return Err(IntegrityError::MerkleProofUnavailable("cannot sign v2 checkpoint without evicted prefix roots".into()));
       }
-      let (entry_count, head_hash, merkle_root, key_id) = (self.total_count(), self.head(), self.merkle_root(), sk.key_id());
-      let payload = LedgerCheckpoint::signing_payload_v2(LEDGER_CHECKPOINT_VERSION_V2, entry_count, &head_hash, &merkle_root, &key_id);
-      let signature = sign_digest(sk, &payload, LEDGER_CHECKPOINT_CONTEXT_V2, deterministic)?;
-      Ok(LedgerCheckpoint { version: LEDGER_CHECKPOINT_VERSION_V2, entry_count, head_hash, merkle_root: Some(merkle_root), key_id, signature })
+      let body = CheckpointBodyV2 { entry_count: self.total_count(), head_hash: self.head(), merkle_root: self.merkle_root() };
+      let env = if deterministic {
+        SignedEnvelope::sign_deterministic(sk, LEDGER_CHECKPOINT_VERSION_V2, body, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2)?
+      } else {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          SignedEnvelope::sign(sk, LEDGER_CHECKPOINT_VERSION_V2, body, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2)?
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          SignedEnvelope::sign_deterministic(sk, LEDGER_CHECKPOINT_VERSION_V2, body, LEDGER_CHECKPOINT_CONTEXT_V2, checkpoint_digest_v2)?
+        }
+      };
+      Ok(LedgerCheckpoint::from_envelope_v2(env))
     }
 
     pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {

@@ -1013,3 +1013,218 @@ fn bounded_postcard_enforces_byte_depth_and_trailing_byte_limits() {
   trailing.extend_from_slice(&[0xAA, 0xBB]);
   assert_eq!(decode_postcard_bounded::<Nested>(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 2 }));
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn pqc_fixed_length_deserialization_rejects_oversized_and_undersized_before_allocation() {
+  use serde::Deserialize;
+  use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
+
+  // 1. Postcard visit_bytes path rejects undersized, oversized, and forged huge varint payloads.
+  for bad_len in [0usize, 1, ML_DSA_65_PUBLIC_KEY_LEN - 1, ML_DSA_65_PUBLIC_KEY_LEN + 1, ML_DSA_65_PUBLIC_KEY_LEN + 4096] {
+    let encoded = cordis_integrity::codec::encode_postcard(&vec![0xabu8; bad_len]).unwrap();
+    assert!(cordis_integrity::codec::decode_postcard::<MlDsa65PublicKey>(&encoded).is_err(), "public key len {bad_len} should fail");
+  }
+  for bad_len in [0usize, 1, ML_DSA_65_SIGNATURE_LEN - 1, ML_DSA_65_SIGNATURE_LEN + 1, ML_DSA_65_SIGNATURE_LEN + 4096] {
+    let encoded = cordis_integrity::codec::encode_postcard(&vec![0xcdu8; bad_len]).unwrap();
+    assert!(cordis_integrity::codec::decode_postcard::<MlDsa65Signature>(&encoded).is_err(), "signature len {bad_len} should fail");
+  }
+  let forged_huge_varint = [0x80u8, 0x94, 0xeb, 0xdc, 0x03]; // 1_000_000_000 bytes claimed
+  assert!(cordis_integrity::codec::decode_postcard::<MlDsa65PublicKey>(&forged_huge_varint).is_err());
+  assert!(cordis_integrity::codec::decode_postcard::<MlDsa65Signature>(&forged_huge_varint).is_err());
+
+  // 2. SeqAccess path with oversized size_hint rejects immediately before reading any element.
+  #[derive(Debug)]
+  struct DummyErr(String);
+  impl std::fmt::Display for DummyErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for DummyErr {}
+  impl de::Error for DummyErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+
+  struct OversizedHintSeq(usize);
+  impl<'de> SeqAccess<'de> for OversizedHintSeq {
+    type Error = DummyErr;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error> {
+      panic!("visitor must reject oversized size_hint before reading elements");
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.0)
+    }
+  }
+
+  struct OversizedHintDeserializer(usize);
+  impl<'de> Deserializer<'de> for OversizedHintDeserializer {
+    type Error = DummyErr;
+
+    fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> Result<V::Value, Self::Error> {
+      unreachable!()
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_seq(OversizedHintSeq(self.0))
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string byte_buf option unit
+      unit_struct newtype_struct seq tuple tuple_struct map struct enum identifier ignored_any
+    }
+  }
+
+  assert!(MlDsa65PublicKey::deserialize(OversizedHintDeserializer(ML_DSA_65_PUBLIC_KEY_LEN + 1)).is_err());
+  assert!(MlDsa65PublicKey::deserialize(OversizedHintDeserializer(usize::MAX)).is_err());
+  assert!(MlDsa65Signature::deserialize(OversizedHintDeserializer(ML_DSA_65_SIGNATURE_LEN + 1)).is_err());
+  assert!(MlDsa65Signature::deserialize(OversizedHintDeserializer(usize::MAX)).is_err());
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_streaming_decode_rejects_excess_entries_and_kind_mid_stream() {
+  // Build a truncated stream claiming 100 entries but only containing 5 entries.
+  // Streaming decode with max_entries = 4 must stop at entry 5 and return LimitExceeded
+  // (rather than trying to decode all 100 entries and hitting EOF / Serialization error).
+  let mut sample = IntegrityLedger::new();
+  for i in 0..5u64 {
+    sample.append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes()));
+  }
+  let mut stream = Vec::new();
+  stream.push(0x00); // evicted_count = 0
+  stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  stream.push(100u8); // varint claiming 100 entries
+  for entry in sample.iter() {
+    stream.extend_from_slice(&postcard::to_allocvec(entry).unwrap());
+  }
+  let limits = LedgerDecodeLimits { max_bytes: usize::MAX, max_entries: 4, max_kind_bytes: 64 };
+  assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&stream, limits), Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 4, actual: 5 }));
+
+  // Oversized kind in the first entry of a truncated stream is rejected mid-stream before EOF.
+  let mut bad_kind_ledger = IntegrityLedger::new();
+  bad_kind_ledger.append("a".repeat(20), blake3_hash(b"payload"));
+  let mut kind_stream = Vec::new();
+  kind_stream.push(0x00);
+  kind_stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  kind_stream.push(10u8); // varint claiming 10 entries, only 1 present
+  kind_stream.extend_from_slice(&postcard::to_allocvec(bad_kind_ledger.get(0).unwrap()).unwrap());
+  let kind_limits = LedgerDecodeLimits { max_bytes: usize::MAX, max_entries: 16, max_kind_bytes: 8 };
+  assert_eq!(IntegrityLedger::from_postcard_verified_with_limits(&kind_stream, kind_limits), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 8, actual: 20 }));
+
+  // Stream claiming DEFAULT_LEDGER_MAX_ENTRIES + 1 entries stops right after DEFAULT_LEDGER_MAX_ENTRIES.
+  let entry_bytes = postcard::to_allocvec(sample.get(0).unwrap()).unwrap();
+  let count = DEFAULT_LEDGER_MAX_ENTRIES + 1;
+  let mut max_stream = Vec::with_capacity(1 + BLAKE3_HASH_LEN + 5 + entry_bytes.len() * count);
+  max_stream.push(0x00);
+  max_stream.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+  max_stream.extend_from_slice(&postcard::to_allocvec(&count).unwrap());
+  for _ in 0..count {
+    max_stream.extend_from_slice(&entry_bytes);
+  }
+  assert_eq!(
+    IntegrityLedger::from_postcard_verified_with_limits(&max_stream, LedgerDecodeLimits { max_bytes: usize::MAX, ..LedgerDecodeLimits::default() }),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: DEFAULT_LEDGER_MAX_ENTRIES, actual: count })
+  );
+  assert!(postcard::from_bytes::<IntegrityLedger>(&max_stream).is_err());
+}
+
+#[test]
+fn blake3_hash_postcard_with_domain_matches_domain_separated_output() {
+  #[derive(Serialize)]
+  struct Payload {
+    tag: String,
+    count: u64,
+    bytes: Vec<u8>,
+  }
+
+  let payload = Payload { tag: "cordis-envelope".to_owned(), count: 42, bytes: vec![1, 2, 3, 4, 5] };
+  let domain_a = b"cordis:domain:a:v1\0";
+  let domain_b = b"cordis:domain:b:v1\0";
+
+  let hashed_a = blake3_hash_postcard_with_domain(domain_a, &payload).unwrap();
+  let hashed_b = blake3_hash_postcard_with_domain(domain_b, &payload).unwrap();
+
+  let mut expected = Blake3Hasher::new();
+  expected.update(domain_a).update(&postcard::to_allocvec(&payload).unwrap());
+  assert_eq!(hashed_a, expected.finalize());
+  assert_ne!(hashed_a, hashed_b);
+  assert_eq!(blake3_hash_postcard_with_domain(b"", &payload).unwrap(), blake3_hash_postcard(&payload).unwrap());
+}
+
+#[cfg(all(feature = "pqc", feature = "ledger"))]
+#[test]
+fn ledger_checkpoint_roundtrips_and_verifies_via_signed_envelope() {
+  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  struct CheckpointBodyWire {
+    entry_count: u64,
+    head_hash: Blake3Hash,
+    merkle_root: Blake3Hash,
+  }
+
+  let kp = MlDsa65Keypair::from_seed(&[0x99u8; ML_DSA_65_SEED_LEN]);
+  let mut store = TrustStore::new();
+  let kid = store.insert(kp.public_key().clone()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("init", blake3_hash(b"entry-0"));
+  ledger.append("commit", blake3_hash(b"entry-1"));
+
+  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint");
+  let wire = cp.to_postcard().expect("encode checkpoint");
+  let decoded = LedgerCheckpoint::from_postcard(&wire).expect("decode checkpoint");
+  assert_eq!(decoded, cp);
+  assert!(decoded.verify_signature(kp.public_key()).is_ok());
+  assert!(decoded.verify_signature_with_trust_store(&store).is_ok());
+
+  // V2 checkpoint wire format decodes directly as SignedEnvelope and verifies via SignedEnvelope APIs.
+  let env: SignedEnvelope<CheckpointBodyWire> = SignedEnvelope::from_postcard(&wire, LEDGER_CHECKPOINT_VERSION_V2, "ledger checkpoint").expect("decode as SignedEnvelope");
+  assert_eq!(env.version, cp.version);
+  assert_eq!(env.key_id, cp.key_id);
+  assert_eq!(env.body.entry_count, cp.entry_count);
+  assert_eq!(env.body.head_hash, cp.head_hash);
+  assert_eq!(Some(env.body.merkle_root), cp.merkle_root);
+  assert_eq!(env.signature, cp.signature);
+
+  let ctx = b"cordis:integrity:ledger-checkpoint:v2";
+  let digest_fn = |v: u16, key_id: &Blake3Hash, body: &CheckpointBodyWire| LedgerCheckpoint::signing_payload_v2(v, body.entry_count, &body.head_hash, &body.merkle_root, key_id);
+  assert!(env.verify_with_key(kp.public_key(), LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn).is_ok());
+  assert!(env.verify_with_trust_store(&store, LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn).is_ok());
+
+  store.revoke(kid);
+  assert_eq!(env.verify_with_trust_store(&store, LEDGER_CHECKPOINT_VERSION_V2, ctx, digest_fn), Err(IntegrityError::RevokedKey(kid)));
+  assert_eq!(decoded.verify_signature_with_trust_store(&store), Err(IntegrityError::RevokedKey(kid)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_resolve_key_public_api_handles_trusted_untrusted_and_revoked() {
+  let kp_trusted = MlDsa65Keypair::from_seed(&[0xa1u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0xa2u8; ML_DSA_65_SEED_LEN]);
+
+  let mut store = TrustStore::new();
+  let trusted_id = store.insert(kp_trusted.public_key().clone()).unwrap();
+  let unknown_id = kp_unknown.public_key().key_id();
+
+  assert_eq!(store.resolve_key(&trusted_id), Ok(kp_trusted.public_key()));
+  assert_eq!(store.resolve_key(&unknown_id), Err(IntegrityError::UntrustedKey(unknown_id)));
+
+  store.revoke(trusted_id);
+  assert_eq!(store.resolve_key(&trusted_id), Err(IntegrityError::RevokedKey(trusted_id)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_dsa_65_secret_key_needs_drop_and_clone_survives_drop() {
+  assert!(std::mem::needs_drop::<MlDsa65SecretKey>());
+  let kp = MlDsa65Keypair::from_seed(&[0xb1u8; ML_DSA_65_SEED_LEN]);
+  let sk_clone = kp.secret_key().clone();
+  let pk = kp.public_key().clone();
+  drop(kp);
+  let sig = sk_clone.sign_deterministic(b"post-drop-signing", b"cordis.drop.v1").expect("cloned secret key signs after original dropped");
+  assert!(pk.verify_strict(b"post-drop-signing", &sig, b"cordis.drop.v1").is_ok());
+}
