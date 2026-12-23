@@ -554,3 +554,220 @@ async fn deferred_suspense_slot_streams_large_unclosed_raw_html_in_linear_time()
   assert!(start.elapsed() < std::time::Duration::from_secs(2), "deferred suspense slot took {:?} on 96KB+ unclosed tag openers", start.elapsed());
   assert_eq!(chunk, format!("<template id=\"cordis-c-0\" data-cordis-c=\"0\">{expected_inner}</template><script>$cordisRC(0)</script></body></html>"));
 }
+
+#[tokio::test]
+async fn head_injection_buffered_and_streaming_equivalence_across_cases_and_large_body() {
+  async fn collect_all(make_tree: impl Fn() -> Html, expected: &str) {
+    let buffered = render_to_string_with_options(make_tree(), &RenderOptions::default()).await.expect("buffered ok");
+    assert_eq!(buffered, expected);
+
+    for mode in [StreamingMode::OutOfOrder, StreamingMode::InOrder] {
+      let mut o = RenderOptions::new();
+      o.streaming_mode = mode;
+      let mut s = render_stream_with_options(make_tree(), o.clone());
+      let mut chunks = Vec::new();
+      while let Some(item) = s.next().await {
+        let c = item.expect("stream chunk ok");
+        assert!(!c.is_empty());
+        chunks.push(c);
+      }
+      assert_eq!(chunks.concat(), expected);
+
+      let mut bs = into_box_byte_stream(make_tree(), o, |e| e);
+      let mut bytes = Vec::new();
+      while let Some(item) = bs.next().await {
+        let b = item.expect("byte chunk ok");
+        assert!(!b.is_empty());
+        bytes.extend_from_slice(&b);
+      }
+      assert_eq!(String::from_utf8(bytes).expect("utf8"), expected);
+    }
+  }
+
+  // Case-insensitive raw </HEAD>
+  collect_all(
+    || fragment([raw("<!doctype html><html><HEAD><title>Raw</title></HEAD><body>"), Html::Head(vec![h("meta").attr("name", "k").attr("content", "v")]), h("p").text("hi"), raw("</body></html>")]),
+    "<!doctype html><html><HEAD><title>Raw</title><meta name=\"k\" content=\"v\"></HEAD><body><p>hi</p></body></html>",
+  )
+  .await;
+
+  // Missing </head>
+  collect_all(
+    || fragment([h("section").text("no-head"), Html::Head(vec![h("link").attr("rel", "stylesheet").attr("href", "/a.css")])]),
+    "<link rel=\"stylesheet\" href=\"/a.css\"><section>no-head</section>",
+  )
+  .await;
+
+  // Empty head
+  collect_all(
+    || document("en", h("head"), h("body").child(Html::Head(vec![])).child(h("p").text("empty-head"))),
+    "<!doctype html><html lang=\"en\"><head></head><body><p>empty-head</p></body></html>",
+  )
+  .await;
+
+  // Large 256KB body with hoisted head
+  let payload = "a".repeat(256 * 1024);
+  let expected_large = format!("<!doctype html><html lang=\"en\"><head><title>L</title><meta name=\"m\" content=\"1\"></head><body><main>{payload}</main></body></html>");
+  collect_all(
+    || document("en", h("head").child(h("title").text("L")), h("body").child(h("main").text(payload.clone())).child(Html::Head(vec![h("meta").attr("name", "m").attr("content", "1")]))),
+    &expected_large,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn sync_and_async_suspense_rendering_equivalence_across_all_apis() {
+  let make_sync = || {
+    document(
+      "en",
+      h("head").child(h("title").text("Init")).child(h("link").attr("rel", "stylesheet").attr("href", "/base.css")),
+      h("body")
+        .child(Html::Head(vec![
+          h("title").text("Final & <Escaped>"),
+          h("meta").attr("name", "description").attr("content", "a\"b"),
+          h("link").attr("rel", "stylesheet").attr("href", "/base.css"),
+          h("link").attr("rel", "stylesheet").attr("href", "/extra.css"),
+        ]))
+        .child(h("a").attr("href", "javascript:alert(1)").attr("onclick", "bad()").attr("class", "ok").text("x < y & z"))
+        .child(Html::Island("Counter".into(), vec![1, 2, 3], Some(ClientDirective::Load), Box::new(h("span").text("0"))))
+        .child(raw("<!-- raw -->")),
+    )
+  };
+
+  let make_async = || {
+    document(
+      "en",
+      h("head").child(h("title").text("Init")).child(h("link").attr("rel", "stylesheet").attr("href", "/base.css")),
+      h("body")
+        .child(suspense("loading...", async {
+          fragment([
+            Html::Head(vec![
+              h("title").text("Final & <Escaped>"),
+              h("meta").attr("name", "description").attr("content", "a\"b"),
+              h("link").attr("rel", "stylesheet").attr("href", "/base.css"),
+              h("link").attr("rel", "stylesheet").attr("href", "/extra.css"),
+            ]),
+            h("a").attr("href", "javascript:alert(1)").attr("onclick", "bad()").attr("class", "ok").text("x < y & z"),
+          ])
+        }))
+        .child(suspense("loading island...", async { Html::Island("Counter".into(), vec![1, 2, 3], Some(ClientDirective::Load), Box::new(h("span").text("0"))) }))
+        .child(raw("<!-- raw -->")),
+    )
+  };
+
+  let strict_opts = RenderOptions::new().with_error_mode(ErrorMode::Strict);
+  let sync_str = render_to_string_with_options(make_sync(), &strict_opts).await.expect("sync buffered ok");
+  let async_str = render_to_string_with_options(make_async(), &strict_opts).await.expect("async buffered ok");
+  assert_eq!(sync_str, async_str);
+
+  // Sync InOrder stream, Sync OutOfOrder stream, and Sync ByteStream all match sync_str.
+  for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+    let mut o = strict_opts.clone();
+    o.streaming_mode = mode;
+
+    let mut s = render_stream_with_options(make_sync(), o.clone());
+    let mut parts = Vec::new();
+    while let Some(item) = s.next().await {
+      parts.push(item.expect("sync stream chunk ok"));
+    }
+    assert_eq!(parts.concat(), sync_str);
+
+    let mut bs = into_box_byte_stream(make_sync(), o, |e| e);
+    let mut bytes = Vec::new();
+    while let Some(item) = bs.next().await {
+      bytes.extend_from_slice(&item.expect("sync byte chunk ok"));
+    }
+    assert_eq!(String::from_utf8(bytes).expect("utf8"), sync_str);
+  }
+
+  // Async InOrder stream and Async InOrder ByteStream match async_str (and sync_str) when head is hoisted before flush.
+  let make_async_in_order = || {
+    document(
+      "en",
+      h("head")
+        .child(h("title").text("Final & <Escaped>"))
+        .child(h("link").attr("rel", "stylesheet").attr("href", "/base.css"))
+        .child(h("meta").attr("name", "description").attr("content", "a\"b"))
+        .child(h("link").attr("rel", "stylesheet").attr("href", "/extra.css")),
+      h("body")
+        .child(suspense("loading...", async { h("a").attr("href", "javascript:alert(1)").attr("onclick", "bad()").attr("class", "ok").text("x < y & z") }))
+        .child(suspense("loading island...", async { Html::Island("Counter".into(), vec![1, 2, 3], Some(ClientDirective::Load), Box::new(h("span").text("0"))) }))
+        .child(raw("<!-- raw -->")),
+    )
+  };
+  let mut io_opts = strict_opts.clone();
+  io_opts.streaming_mode = StreamingMode::InOrder;
+
+  let mut io_stream = render_stream_with_options(make_async_in_order(), io_opts.clone());
+  let mut io_parts = Vec::new();
+  while let Some(item) = io_stream.next().await {
+    io_parts.push(item.expect("async in-order chunk ok"));
+  }
+  assert_eq!(io_parts.concat(), sync_str);
+
+  let mut io_bytes = into_box_byte_stream(make_async_in_order(), io_opts, |e| e);
+  let mut buf = Vec::new();
+  while let Some(item) = io_bytes.next().await {
+    buf.extend_from_slice(&item.expect("async in-order byte chunk ok"));
+  }
+  assert_eq!(String::from_utf8(buf).expect("utf8"), sync_str);
+}
+
+#[tokio::test]
+async fn deferred_slots_filter_emit_once_preserves_order_and_dedupes_across_waves() {
+  let second_gate = Gate::new();
+  let wait_second = second_gate.wait();
+
+  let page = document(
+    "en",
+    h("head").child(h("title").text("Shell")).child(h("link").attr("rel", "stylesheet").attr("href", "/shell.css")).child(h("link").attr("rel", "modulepreload").attr("href", "/shell.js")),
+    h("body")
+      .child(suspense("fb-0", async {
+        fragment([
+          Html::Head(vec![
+            h("title").text("Slot 0 Title"),
+            h("link").attr("rel", "stylesheet").attr("href", "/shell.css"),
+            h("link").attr("rel", "stylesheet").attr("href", "/shared.css"),
+            h("link").attr("rel", "preload").attr("as", "font").attr("href", "/f.woff2"),
+            style("p{color:green}"),
+            h("script").attr("src", "/slot0.js"),
+            raw("<!-- slot0-raw -->"),
+          ]),
+          h("p").text("slot-0"),
+        ])
+      }))
+      .child(suspense("fb-1", async move {
+        wait_second.await;
+        fragment([
+          Html::Head(vec![
+            h("title").text("Slot 1 Title"),
+            h("link").attr("rel", "stylesheet").attr("href", "/shared.css"),
+            h("link").attr("rel", "modulepreload").attr("href", "/shell.js"),
+            h("link").attr("rel", "preload").attr("as", "font").attr("href", "/f.woff2"),
+            h("link").attr("rel", "stylesheet").attr("href", "/slot1.css"),
+            style("p{color:blue}"),
+          ]),
+          h("p").text("slot-1"),
+        ])
+      })),
+  );
+
+  let mut stream = render_stream(page);
+  let shell = stream.next().await.expect("shell").expect("shell ok");
+  assert!(shell.contains("/shell.css"));
+  assert!(shell.contains("/shell.js"));
+
+  let chunk0 = stream.next().await.expect("slot 0").expect("slot 0 ok");
+  assert!(chunk0.contains(
+    "<template id=\"cordis-head-0\"><title>Slot 0 Title</title><link rel=\"stylesheet\" href=\"/shared.css\"><link rel=\"preload\" as=\"font\" href=\"/f.woff2\"><style>p{color:green}</style><script src=\"/slot0.js\"></script><!-- slot0-raw --></template>"
+  ));
+  assert!(!chunk0.contains("/shell.css"));
+
+  second_gate.open();
+  let chunk1 = stream.next().await.expect("slot 1").expect("slot 1 ok");
+  assert!(chunk1.contains("<template id=\"cordis-head-1\"><title>Slot 1 Title</title><link rel=\"stylesheet\" href=\"/slot1.css\"><style>p{color:blue}</style></template>"));
+  assert!(!chunk1.contains("/shared.css"));
+  assert!(!chunk1.contains("/shell.js"));
+  assert!(!chunk1.contains("/f.woff2"));
+  assert!(stream.next().await.is_none());
+}
