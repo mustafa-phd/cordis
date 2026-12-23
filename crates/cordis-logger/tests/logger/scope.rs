@@ -201,7 +201,7 @@ fn redact_config_censors_and_removes_ambient_scope_fields() {
   assert_eq!(records[1].bindings.get("request_id"), Some(&LogValue::from("r-2")));
 
   // Remove mode
-  svc.set_redact_config(RedactConfig::new(["token", "*.secret"]).with_remove(true));
+  svc.set_redact_config(RedactConfig::new(["token", "api.*"]).with_remove(true));
   with_log_scope([("token", "tok-123"), ("api.secret", "s-999"), ("tenant", "acme")], || {
     logger.info(vec!["remove-sync".into()]);
   });

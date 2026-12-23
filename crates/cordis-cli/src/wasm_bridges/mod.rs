@@ -1308,17 +1308,21 @@ pub mod timer {
   use cordis_core::Context;
   use cordis_core::lock::lock;
   use cordis_package_wasm::{
-    CancelTimerRequest, CancelTimerResponse, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse,
-    SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
+    CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
+    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
   };
-  use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerInfo as CoreNamedInfo, TimerHandle, TimerService};
-  use std::collections::HashMap;
-  use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+  use cordis_timer::{CronSchedule, TimerHandle, TimerService};
+  use std::collections::BTreeMap;
+  use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
-  use std::time::{Duration, Instant};
+  use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
   const ANON_CRON_PREFIX: &str = "__anon_cron_";
   const MAX_TIMER_DELAY_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+
+  fn now_utc_ms() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
+  }
 
   fn validate_delay_ms(delay_ms: u64, min_ms: u64) -> Result<Duration, String> {
     if delay_ms < min_ms {
@@ -1331,6 +1335,40 @@ pub mod timer {
     Ok(delay)
   }
 
+  #[derive(Default)]
+  struct NamedMetrics {
+    next_run_utc_ms: Option<i64>,
+    last_run_utc_ms: Option<i64>,
+    run_count: u64,
+    skipped_count: u64,
+    running: bool,
+  }
+
+  struct NamedEntry {
+    timer_id: u64,
+    owner: Option<u64>,
+    kind: NamedTimerKind,
+    paused: Arc<AtomicBool>,
+    metrics: Arc<Mutex<NamedMetrics>>,
+  }
+
+  impl NamedEntry {
+    fn to_info(&self, name: &str) -> NamedTimerInfo {
+      let m = lock(&self.metrics);
+      NamedTimerInfo {
+        name: name.to_owned(),
+        timer_id: self.timer_id,
+        kind: self.kind.clone(),
+        next_run_utc_ms: m.next_run_utc_ms,
+        paused: self.paused.load(Ordering::Acquire),
+        last_run_utc_ms: m.last_run_utc_ms,
+        run_count: m.run_count,
+        skipped_count: m.skipped_count,
+        running: m.running,
+      }
+    }
+  }
+
   struct TimerEntry {
     name: Option<String>,
     handle: TimerHandle,
@@ -1340,7 +1378,7 @@ pub mod timer {
   #[derive(Default)]
   struct TimerBridgeState {
     handles: super::OwnedBridgeTable<TimerEntry>,
-    named_ids: HashMap<String, (Option<u64>, u64)>,
+    named: BTreeMap<String, NamedEntry>,
   }
 
   impl TimerBridgeState {
@@ -1351,25 +1389,11 @@ pub mod timer {
     fn remove_handle(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<TimerEntry>> {
       let entry = self.handles.remove(id)?;
       if let Some(ref name) = entry.value.name
-        && self.named_ids.get(name).is_some_and(|(_, nid)| *nid == id)
+        && self.named.get(name).is_some_and(|n| n.timer_id == id)
       {
-        self.named_ids.remove(name);
+        self.named.remove(name);
       }
       Some(entry)
-    }
-  }
-
-  fn map_info(i: CoreNamedInfo, timer_id: u64) -> NamedTimerInfo {
-    NamedTimerInfo {
-      name: i.name,
-      timer_id,
-      kind: i.kind,
-      next_run_utc_ms: i.next_run_utc_ms,
-      paused: i.paused,
-      last_run_utc_ms: i.last_run_utc_ms,
-      run_count: i.run_count,
-      skipped_count: i.skipped_count,
-      running: i.running,
     }
   }
 
@@ -1399,6 +1423,10 @@ pub mod timer {
     super::register_bridge_cleanup(ctx, state, id, "timer:handle", "timer", |g| &mut g.handles, TimerBridgeState::remove_handle, |e| e.handle.dispose())
   }
 
+  fn emit_wasm_event(root: &Context, ev: &str, data: &Arc<[u8]>) {
+    let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.to_owned(), payload: Arc::clone(data), hops: 1 });
+  }
+
   pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
     let svc = TimerService::for_context(&root_ctx);
     let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
@@ -1418,16 +1446,17 @@ pub mod timer {
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
         let (h, timeout_phase) = if req.repeat {
-          let h = svc.interval_cb(delay, move || {
-            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
+          let h = svc.every(delay, move || {
+            let (root, ev, data) = (root.clone(), ev.clone(), Arc::clone(&data));
+            async move { emit_wasm_event(&root, &ev, &data) }
           });
           (h, None)
         } else {
           let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
           let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
-          let h = svc.timeout_cb(delay, move || {
+          let h = svc.after(delay, async move {
             drop(cleanup);
-            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev, payload: data, hops: 1 });
+            emit_wasm_event(&root, &ev, &data);
           });
           (h, Some(phase))
         };
@@ -1468,11 +1497,10 @@ pub mod timer {
         let root = root_ctx.root();
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
-        let h = svc
-          .named_cron_cb(format!("{ANON_CRON_PREFIX}{id}"), sched, ConflictPolicy::Replace, move || {
-            let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
-          })
-          .map_err(|e| e.to_string())?;
+        let h = svc.cron(sched, move || {
+          let (root, ev, data) = (root.clone(), ev.clone(), Arc::clone(&data));
+          async move { emit_wasm_event(&root, &ev, &data) }
+        });
         g.insert_handle(id, caller.owner_id(), None, h, None);
         drop(g);
         register_timer_cleanup(caller.ctx(), &state, id)?;
@@ -1481,80 +1509,124 @@ pub mod timer {
       "schedule_named" => {
         let req: ScheduleNamedTimerRequest = decode_rpc(&payload)?;
         caller.check_event_capability(&req.event_name)?;
+        if req.name.is_empty() {
+          return Err("timer name must not be empty".to_owned());
+        }
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return Err(format!("access denied: timer name {:?} is reserved", req.name));
         }
         let policy = req.policy;
-        let validated_kind = match req.kind {
-          NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(delay_ms, caller.min_timer_interval_ms())?), None, false),
-          NamedTimerKind::Interval { delay_ms } => (Some(validate_delay_ms(delay_ms, caller.min_timer_interval_ms())?), None, true),
-          NamedTimerKind::Cron { expression, utc_offset_secs } => (None, Some(CronSchedule::parse_with_offset(&expression, utc_offset_secs).map_err(|e| e.to_string())?), false),
+        let validated_kind = match &req.kind {
+          NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, false),
+          NamedTimerKind::Interval { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, true),
+          NamedTimerKind::Cron { expression, utc_offset_secs } => (None, Some(CronSchedule::parse_with_offset(expression, *utc_offset_secs).map_err(|e| e.to_string())?), false),
         };
         let mut g = lock(&state);
-        let existing = g.named_ids.get(&req.name).copied();
+        let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));
         if let Some((existing_owner, _)) = existing {
           if !caller.is_host() && existing_owner != caller.owner_id() {
             return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
           }
-        } else if !caller.is_host() && svc.get_named_timer(&req.name).is_some() {
-          return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
+          if matches!(policy, ConflictPolicy::Reject) {
+            return Err(format!("named timer '{}' already exists", req.name));
+          }
         }
         let replacing_own = existing.is_some_and(|(o, _)| o == caller.owner_id());
         if !replacing_own && g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
           return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
+        }
+        if let Some((_, old_id)) = existing
+          && let Some(p) = g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())
+        {
+          p.store(PHASE_SUPPRESSED, Ordering::Release);
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
         let name = req.name;
-        let suppressed_phase = if matches!(policy, ConflictPolicy::Replace) { existing.and_then(|(_, old_id)| g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())) } else { None };
-        if let Some(ref p) = suppressed_phase {
-          p.store(PHASE_SUPPRESSED, Ordering::Release);
-        }
-        let (res, timeout_phase) = match validated_kind {
+        let paused = Arc::new(AtomicBool::new(false));
+        let next_run = match &validated_kind {
+          (Some(delay), None, _) => now_utc_ms().checked_add(delay.as_millis() as i64),
+          (None, Some(sched), _) => sched.next_utc_millis_after(now_utc_ms()),
+          _ => None,
+        };
+        let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
+        let (handle, timeout_phase) = match validated_kind {
           (Some(delay), None, false) => {
             let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
             let cleanup = TimeoutCleanupGuard { state: Arc::clone(&state), id, phase: Arc::clone(&phase) };
-            let r = svc.named_timeout_cb(name.clone(), delay, policy, move || {
+            let paused_c = Arc::clone(&paused);
+            let h = svc.after(delay, async move {
               drop(cleanup);
-              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev, payload: data, hops: 1 });
+              if !paused_c.load(Ordering::Acquire) {
+                emit_wasm_event(&root, &ev, &data);
+              }
             });
-            (r, Some(phase))
+            (h, Some(phase))
           }
-          (Some(delay), None, true) => (
-            svc.named_interval_cb(name.clone(), delay, policy, move || {
-              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
-            }),
-            None,
-          ),
-          (None, Some(sched), _) => (
-            svc.named_cron_cb(name.clone(), sched, policy, move || {
-              let _ = root.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: ev.clone(), payload: Arc::clone(&data), hops: 1 });
-            }),
-            None,
-          ),
+          (Some(delay), None, true) => {
+            let paused_c = Arc::clone(&paused);
+            let metrics_c = Arc::clone(&metrics);
+            let delay_ms = delay.as_millis() as i64;
+            let h = svc.every(delay, move || {
+              let (root, ev, data, paused_c, metrics_c) = (root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c));
+              async move {
+                let now = now_utc_ms();
+                if paused_c.load(Ordering::Acquire) {
+                  let mut m = lock(&metrics_c);
+                  m.skipped_count = m.skipped_count.saturating_add(1);
+                  m.next_run_utc_ms = now.checked_add(delay_ms);
+                  return;
+                }
+                lock(&metrics_c).running = true;
+                emit_wasm_event(&root, &ev, &data);
+                let mut m = lock(&metrics_c);
+                m.running = false;
+                m.run_count = m.run_count.saturating_add(1);
+                m.last_run_utc_ms = Some(now);
+                m.next_run_utc_ms = now_utc_ms().checked_add(delay_ms);
+              }
+            });
+            (h, None)
+          }
+          (None, Some(sched), _) => {
+            let paused_c = Arc::clone(&paused);
+            let metrics_c = Arc::clone(&metrics);
+            let sched_c = sched.clone();
+            let h = svc.cron(sched, move || {
+              let (root, ev, data, paused_c, metrics_c, sched_c) = (root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), sched_c.clone());
+              async move {
+                let now = now_utc_ms();
+                if paused_c.load(Ordering::Acquire) {
+                  let mut m = lock(&metrics_c);
+                  m.skipped_count = m.skipped_count.saturating_add(1);
+                  m.next_run_utc_ms = sched_c.next_utc_millis_after(now);
+                  return;
+                }
+                lock(&metrics_c).running = true;
+                emit_wasm_event(&root, &ev, &data);
+                let mut m = lock(&metrics_c);
+                m.running = false;
+                m.run_count = m.run_count.saturating_add(1);
+                m.last_run_utc_ms = Some(now);
+                m.next_run_utc_ms = sched_c.next_utc_millis_after(now_utc_ms());
+              }
+            });
+            (h, None)
+          }
           _ => unreachable!(),
-        };
-        let handle = match res {
-          Ok(h) => h,
-          Err(e) => {
-            if let Some(ref p) = suppressed_phase {
-              let _ = p.compare_exchange(PHASE_SUPPRESSED, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire);
-            }
-            return Err(e.to_string());
-          }
         };
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
         let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
           g.insert_handle(id, caller.owner_id(), Some(name.clone()), handle, timeout_phase);
-          g.named_ids.insert(name, (caller.owner_id(), id));
+          g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
         }
         drop(g);
         if let Some(old) = old_removed {
           let val = old.into_value_and_detach();
-          drop(val.handle);
+          val.handle.dispose();
         }
         if inserted {
           register_timer_cleanup(caller.ctx(), &state, id)?;
@@ -1566,19 +1638,20 @@ pub mod timer {
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return encode_rpc(&CancelTimerResponse { cancelled: false });
         }
-        let (can_delete, removed) = {
+        let removed = {
           let mut g = lock(&state);
-          match g.named_ids.get(&req.name).copied() {
-            Some((owner, id)) if caller.is_host() || owner == caller.owner_id() => (true, g.remove_handle(id)),
-            None if caller.is_host() => (true, None),
-            _ => (false, None),
+          match g.named.get(&req.name).map(|e| (e.owner, e.timer_id)) {
+            Some((owner, id)) if caller.is_host() || owner == caller.owner_id() => g.remove_handle(id),
+            _ => None,
           }
         };
-        if let Some(old) = removed {
+        let cancelled = if let Some(old) = removed {
           let val = old.into_value_and_detach();
-          drop(val.handle);
-        }
-        let cancelled = can_delete && svc.delete_named_timer(&req.name);
+          val.handle.dispose();
+          true
+        } else {
+          false
+        };
         encode_rpc(&CancelTimerResponse { cancelled })
       }
       "pause_named" => {
@@ -1586,22 +1659,18 @@ pub mod timer {
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return encode_rpc(&PauseNamedTimerResponse { paused: false });
         }
-        let allowed = {
-          let g = lock(&state);
-          caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id())
-        };
-        encode_rpc(&PauseNamedTimerResponse { paused: allowed && svc.pause_named_timer(&req.name) })
+        let g = lock(&state);
+        let paused = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel));
+        encode_rpc(&PauseNamedTimerResponse { paused })
       }
       "resume_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
         if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
           return encode_rpc(&ResumeNamedTimerResponse { resumed: false });
         }
-        let allowed = {
-          let g = lock(&state);
-          caller.is_host() || g.named_ids.get(&req.name).is_some_and(|(o, _)| *o == caller.owner_id())
-        };
-        encode_rpc(&ResumeNamedTimerResponse { resumed: allowed && svc.resume_named_timer(&req.name) })
+        let g = lock(&state);
+        let resumed = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel));
+        encode_rpc(&ResumeNamedTimerResponse { resumed })
       }
       "get_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
@@ -1609,31 +1678,12 @@ pub mod timer {
           return encode_rpc(&GetNamedTimerResponse { info: None });
         }
         let g = lock(&state);
-        let entry = g.named_ids.get(&req.name).copied();
-        let allowed = caller.is_host() || entry.is_some_and(|(o, _)| o == caller.owner_id());
-        let info = if allowed {
-          let id = entry.map_or(0, |(_, id)| id);
-          svc.get_named_timer(&req.name).map(|i| map_info(i, id))
-        } else {
-          None
-        };
+        let info = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).map(|e| e.to_info(&req.name));
         encode_rpc(&GetNamedTimerResponse { info })
       }
       "list_named" => {
         let g = lock(&state);
-        let timers = svc
-          .list_named_timers()
-          .into_iter()
-          .filter(|i| !i.name.starts_with(ANON_CRON_PREFIX))
-          .filter_map(|i| {
-            let entry = g.named_ids.get(&i.name).copied();
-            if !caller.is_host() && !entry.is_some_and(|(o, _)| o == caller.owner_id()) {
-              return None;
-            }
-            let id = entry.map_or(0, |(_, id)| id);
-            Some(map_info(i, id))
-          })
-          .collect();
+        let timers = g.named.iter().filter(|(_, e)| caller.is_host() || e.owner == caller.owner_id()).map(|(name, e)| e.to_info(name)).collect();
         encode_rpc(&ListNamedTimersResponse { timers })
       }
       other => Err(format!("unknown timer method \"{other}\"")),

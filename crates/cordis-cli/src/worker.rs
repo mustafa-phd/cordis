@@ -628,7 +628,7 @@ mod runtime {
   use cordis_core::Context;
   use cordis_fs::{Fs, LocalFs, MountGuard, WatchFilter, WatchOptions, Watcher};
   use cordis_integrity::{IntegrityLedger, MlDsa65PublicKey};
-  use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService, RotationPolicy};
+  use cordis_logger::{ConsoleExporter, ExporterConfig, FileExporter, FileExporterConfig, Logger, LoggerService};
   use cordis_package_wasm::{WasmPluginLoader, WasmPluginManifest, WasmResourceLimits, WasmTrustPolicy, WasmTrustStore};
   use cordis_spec::ConfigValue;
   use tokio::net::UnixStream;
@@ -666,15 +666,11 @@ mod runtime {
       }
       svc.register_exporter(Arc::new(ConsoleExporter::with_config(exp_cfg.clone())));
     }
-    let rotation = match config.log_rotate.as_deref() {
-      Some(spec) => RotationPolicy::parse(spec).map_err(StartupError::boot)?,
-      None => RotationPolicy::None,
-    };
+    if let Some(spec) = config.log_rotate.as_deref() {
+      crate::config::validate_log_rotate_spec(spec).map_err(StartupError::boot)?;
+    }
     if let Some(ref path) = config.log_file {
-      let mut fcfg = FileExporterConfig::new(path).with_rotation(rotation).with_exporter_config(exp_cfg);
-      if let Some(max_files) = config.log_max_files {
-        fcfg = fcfg.with_max_files(max_files);
-      }
+      let fcfg = FileExporterConfig::new(path).with_exporter_config(exp_cfg);
       let exp = FileExporter::new(fcfg).map_err(|e| StartupError::boot(format!("failed to open log file `{path}`: {e}")))?;
       svc.register_exporter(Arc::new(exp));
     }
