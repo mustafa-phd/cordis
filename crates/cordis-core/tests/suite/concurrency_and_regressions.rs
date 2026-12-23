@@ -1594,3 +1594,114 @@ async fn active_apply_multi_root_isolation_for_root_fibers() {
   assert_eq!(fiber_a.state(), FiberState::Active);
   assert_eq!(root_b.fiber().state(), FiberState::Active);
 }
+
+#[tokio::test]
+async fn optional_service_lookup_never_returns_ok_after_concurrent_fiber_disposal() {
+  let root = Context::new();
+  root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide(Arc::new(AlphaService(7)))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("alpha-provider"),
+    )
+    .unwrap()
+    .await_active()
+    .await
+    .unwrap();
+
+  for iter in 0..40usize {
+    let with_provision = iter % 2 == 1;
+    let comp = Component::new(move |ctx| {
+      if with_provision {
+        ctx.provide(Arc::new(BetaService(iter as u32)))?;
+      }
+      Ok(EffectOutput::None)
+    })
+    .with_name("optional-reader")
+    .with_inject(Inject::empty().optional::<AlphaService>());
+
+    let fiber = root.use_component(comp).unwrap();
+    fiber.await_active().await.unwrap();
+    let ctx = fiber.ctx();
+    assert_eq!(ctx.service::<AlphaService>().unwrap().0, 7);
+
+    let barrier = Arc::new(Barrier::new(3));
+    let done = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for _ in 0..2 {
+      let (ctx_r, barrier_r, done_r) = (ctx.clone(), Arc::clone(&barrier), Arc::clone(&done));
+      readers.push(thread::spawn(move || {
+        barrier_r.wait();
+        while !done_r.load(Ordering::Acquire) {
+          let _ = ctx_r.service::<AlphaService>();
+        }
+      }));
+    }
+
+    barrier.wait();
+    fiber.dispose().await.unwrap();
+    done.store(true, Ordering::Release);
+    for h in readers {
+      h.join().unwrap();
+    }
+
+    for _ in 0..8 {
+      let err = ctx.service::<AlphaService>().unwrap_err();
+      assert_eq!(err.kind, AccessErrorKind::NotInjected, "disposed fiber must never serve cached optional service (iter {iter})");
+    }
+  }
+}
+
+#[tokio::test]
+async fn fiber_task_dropped_unpolled_does_not_hang_disposal() {
+  let root = Context::new();
+  let fiber = root.use_component(noop_component("unpolled-task-fiber")).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let unpolled = fiber.task(async { 42usize }).unwrap();
+  drop(unpolled);
+
+  tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("fiber disposal should not hang after dropping an unpolled task").unwrap();
+  assert_eq!(fiber.state(), FiberState::Disposed);
+
+  let err = fiber.task(async { 1usize }).err().expect("expected Disposed error");
+  assert_eq!(err.code, FiberErrorCode::Disposed);
+}
+
+#[tokio::test]
+async fn fiber_task_rejects_work_during_active_disposal() {
+  let root = Context::new();
+  let entered = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let (entered_c, release_c) = (Arc::clone(&entered), Arc::clone(&release));
+
+  let comp = Component::new(move |_ctx| {
+    let (entered_d, release_d) = (Arc::clone(&entered_c), Arc::clone(&release_c));
+    Ok(EffectOutput::async_disposer(move || {
+      Box::pin(async move {
+        entered_d.notify_one();
+        release_d.notified().await;
+        Ok(())
+      })
+    }))
+  })
+  .with_name("disposing-task-fiber");
+
+  let fiber = root.use_component(comp).unwrap();
+  fiber.await_active().await.unwrap();
+
+  let dispose_handle = tokio::spawn({
+    let f = fiber.clone();
+    async move { f.dispose().await }
+  });
+  entered.notified().await;
+
+  let err = fiber.task(async { 99usize }).err().expect("expected Disposed error");
+  assert_eq!(err.code, FiberErrorCode::Disposed);
+
+  release.notify_one();
+  dispose_handle.await.unwrap().unwrap();
+  assert_eq!(fiber.state(), FiberState::Disposed);
+}
