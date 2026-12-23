@@ -628,3 +628,152 @@ async fn fiber_disposal_stops_every_and_cron_immediately_including_pre_registrat
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn unpaused_real_time_timer_smoke() {
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+  let h = Arc::clone(&hits);
+  let handle = root.after(Duration::from_millis(5), async move {
+    h.fetch_add(1, Ordering::SeqCst);
+    let _ = tx.send(());
+  });
+
+  tokio::time::timeout(Duration::from_secs(2), rx).await.expect("real-time timer must fire promptly").expect("timer sender must not drop");
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+  assert!(!handle.is_cancelled());
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn every_zero_duration_clamps_fires_and_cancels_cleanly() {
+  let root = Context::new();
+  let ticks = Arc::new(AtomicUsize::new(0));
+
+  let t = Arc::clone(&ticks);
+  let handle = root.every(Duration::ZERO, move || {
+    let t = Arc::clone(&t);
+    async move {
+      t.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+
+  yield_rounds(4).await;
+  assert_eq!(ticks.load(Ordering::SeqCst), 0, "clamped zero-duration interval must not spin before time advances");
+
+  tokio::time::advance(Duration::from_millis(1)).await;
+  yield_rounds(2).await;
+  let fired = ticks.load(Ordering::SeqCst);
+  assert!(fired >= 1, "clamped zero-duration interval must fire once time advances");
+
+  handle.cancel();
+  assert!(handle.is_cancelled());
+  yield_rounds(4).await;
+  let after_cancel = ticks.load(Ordering::SeqCst);
+  tokio::time::advance(Duration::from_millis(10)).await;
+  yield_rounds(4).await;
+  assert_eq!(ticks.load(Ordering::SeqCst), after_cancel, "cancelled zero-duration interval must not fire again");
+
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cron_skips_missed_ticks_instead_of_firing_backlog_burst() {
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let first_started = Arc::new(Notify::new());
+  let release_first = Arc::new(Notify::new());
+
+  let (h, started, release) = (Arc::clone(&hits), Arc::clone(&first_started), Arc::clone(&release_first));
+  let handle = root.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+    let (h, started, release) = (Arc::clone(&h), Arc::clone(&started), Arc::clone(&release));
+    async move {
+      if h.fetch_add(1, Ordering::SeqCst) == 0 {
+        started.notify_one();
+        release.notified().await;
+      }
+    }
+  });
+
+  let wait_started = first_started.notified();
+  tokio::pin!(wait_started);
+  wait_started.as_mut().enable();
+
+  tokio::time::advance(Duration::from_secs(1)).await;
+  tokio::time::timeout(Duration::from_secs(2), wait_started).await.expect("first cron tick must start");
+  assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+  // Jump past 5 scheduled 1-second occurrences while the first callback is still running.
+  tokio::time::advance(Duration::from_secs(5)).await;
+  release_first.notify_one();
+  yield_rounds(8).await;
+  assert_eq!(hits.load(Ordering::SeqCst), 1, "missed cron ticks must be skipped rather than firing a backlog burst");
+
+  // Exactly one tick should fire over the following second once normal cadence resumes.
+  tokio::time::advance(Duration::from_secs(1)).await;
+  yield_rounds(8).await;
+  assert_eq!(hits.load(Ordering::SeqCst), 2, "normal cron cadence must resume without queued backlog");
+
+  handle.cancel();
+  root.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn timer_service_after_and_every_fire_repeat_and_cancel() {
+  let root = Context::new();
+  let svc = TimerService::for_context(&root);
+  assert_eq!(TimerService::NAME, "std:timer");
+
+  let after_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&after_hits);
+  let h_after = svc.after(Duration::from_millis(50), async move {
+    ah.fetch_add(1, Ordering::SeqCst);
+  });
+
+  let cancelled_hits = Arc::new(AtomicUsize::new(0));
+  let ch = Arc::clone(&cancelled_hits);
+  let h_cancelled = svc.after(Duration::from_millis(50), async move {
+    ch.fetch_add(1, Ordering::SeqCst);
+  });
+  h_cancelled.cancel();
+  assert!(h_cancelled.is_cancelled());
+
+  let every_hits = Arc::new(AtomicUsize::new(0));
+  let eh = Arc::clone(&every_hits);
+  let h_every = svc.every(Duration::from_millis(100), move || {
+    let eh = Arc::clone(&eh);
+    async move {
+      eh.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+
+  let fiber_every_hits = Arc::new(AtomicUsize::new(0));
+  let feh = Arc::clone(&fiber_every_hits);
+  let h_fiber_every = svc.every(Duration::from_millis(100), move || {
+    let feh = Arc::clone(&feh);
+    async move {
+      feh.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+
+  tokio::time::sleep(Duration::from_millis(350)).await;
+  assert_eq!(after_hits.load(Ordering::SeqCst), 1);
+  assert!(!h_after.is_cancelled());
+  assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0);
+  assert_eq!(every_hits.load(Ordering::SeqCst), 3);
+  assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 3);
+
+  h_every.dispose();
+  assert!(h_every.is_cancelled());
+  tokio::time::sleep(Duration::from_millis(200)).await;
+  assert_eq!(every_hits.load(Ordering::SeqCst), 3, "disposed TimerService::every must stop firing");
+  assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5);
+
+  root.fiber().dispose().await.unwrap();
+  assert!(h_fiber_every.is_cancelled());
+  tokio::time::sleep(Duration::from_millis(300)).await;
+  assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5, "fiber disposal must stop TimerService::every");
+}
