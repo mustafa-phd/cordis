@@ -134,9 +134,112 @@ def_esc!(
     escape_text, write_escaped_text, |s: &str, i: usize| memchr3(b'&', b'<', b'>', &s.as_bytes()[i..]).map(|r| i + r), esc_byte;
     escape_attr, write_escaped_attr, |s: &str, i: usize| { let sl = &s.as_bytes()[i..]; let a = memchr3(b'&', b'<', b'>', sl); memchr2(b'"', b'\'', &sl[..a.unwrap_or(sl.len())]).or(a).map(|r| i + r) }, esc_byte;
     escape_style, write_escaped_style, |s: &str, mut i: usize| { let b = s.as_bytes(); while let Some(r) = memchr(b'<', &b[i..]) { if b.get(i + r + 1) == Some(&b'/') { return Some(i + r); } i += r + 1; } None }, |_, _, o| { o.push_str("<\\/"); 2 };
-    escape_template, write_escaped_template, |s: &str, mut i: usize| { let b = s.as_bytes(); while i + 10 <= b.len() { let p = i + memchr(b'<', &b[i..=b.len() - 10])?; if b[p..p + 10].eq_ignore_ascii_case(b"</template") { return Some(p); } i = p + 1; } None }, |_, _, o| { o.push_str("&lt;"); 1 };
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );
+
+fn is_template_raw_text_tag(tag: &str) -> bool {
+  let mut buf = [0u8; 8];
+  let Some(low) = lower_ascii_stack(tag, &mut buf) else {
+    return false;
+  };
+  matches!(low, b"script" | b"style" | b"textarea" | b"title")
+}
+
+fn scan_template_escapes(s: &str, depth: &mut usize, mut emit_escape: impl FnMut(usize)) {
+  let b = s.as_bytes();
+  let mut i = 0;
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    let rest = &s[pos..];
+    let after_lt = &s[pos + 1..];
+    if after_lt.starts_with(['!', '?']) {
+      if let Some(len) = scan_markup_decl(rest) {
+        i = pos + len;
+      } else if rest.starts_with("<!-->") {
+        i = pos + 5;
+      } else if rest.starts_with("<!--->") {
+        i = pos + 6;
+      } else {
+        break;
+      }
+    } else if let Some(after_slash) = after_lt.strip_prefix('/') {
+      if after_slash.len() >= 8 && after_slash.as_bytes()[..8].eq_ignore_ascii_case(b"template") && after_slash.as_bytes().get(8).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')) {
+        if *depth > 0 {
+          *depth -= 1;
+        } else {
+          emit_escape(pos);
+        }
+        i = pos + 10;
+      } else {
+        i = pos + 2;
+      }
+    } else if after_lt.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+      let Some((header, tail, _)) = scan_tag_open(after_lt) else {
+        i = pos + 1;
+        continue;
+      };
+      let next_i = s.len() - tail.len();
+      let n = name_len(header);
+      let tag = &header[..n];
+      let boundary = header.as_bytes().get(n).is_none_or(|c| c.is_ascii_whitespace() || *c == b'/');
+      if boundary && tag.eq_ignore_ascii_case("template") {
+        *depth += 1;
+        i = next_i;
+      } else if boundary && is_template_raw_text_tag(tag) {
+        if let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) {
+          i = next_i + end;
+        } else {
+          break;
+        }
+      } else {
+        i = next_i;
+      }
+    } else {
+      i = pos + 1;
+    }
+  }
+}
+
+pub(crate) fn write_escaped_template_with_depth(s: &str, out: &mut String, depth: &mut usize) {
+  if memchr(b'<', s.as_bytes()).is_none() {
+    out.push_str(s);
+    return;
+  }
+  let mut last = 0;
+  scan_template_escapes(s, depth, |pos| {
+    out.push_str(&s[last..pos]);
+    out.push_str("&lt;");
+    last = pos + 1;
+  });
+  out.push_str(&s[last..]);
+}
+
+pub fn write_escaped_template(s: &str, o: &mut String) {
+  let mut depth = 0;
+  write_escaped_template_with_depth(s, o, &mut depth);
+}
+
+pub fn escape_template(s: &str) -> Cow<'_, str> {
+  if memchr(b'<', s.as_bytes()).is_none() {
+    return Cow::Borrowed(s);
+  }
+  let mut depth = 0;
+  let mut out: Option<String> = None;
+  let mut last = 0;
+  scan_template_escapes(s, &mut depth, |pos| {
+    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
+    buf.push_str(&s[last..pos]);
+    buf.push_str("&lt;");
+    last = pos + 1;
+  });
+  match out {
+    Some(mut buf) => {
+      buf.push_str(&s[last..]);
+      Cow::Owned(buf)
+    }
+    None => Cow::Borrowed(s),
+  }
+}
 
 fn is_protocol_relative(t: &str) -> bool {
   let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));

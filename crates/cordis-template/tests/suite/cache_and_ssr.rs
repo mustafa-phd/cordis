@@ -138,17 +138,73 @@ fn watcher_identifies_template_paths() {
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 #[tokio::test]
 async fn server_route_helpers_mount_buffered_and_streaming_routes() {
-  use cordis_server::{Server, ServerConfig};
-  use cordis_template::{mount_template_route, mount_template_stream_route};
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use cordis_template::{mount_template_route, mount_template_stream_route, template_component_with_config};
+  use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  let cfg = TemplateConfig { render_options: RenderOptions::new().with_nonce("srv-nonce"), ..TemplateConfig::default() };
+  cfg.render_options.response.set_status(418);
+  cfg.render_options.response.insert_header("x-leaked", "from-config");
 
   let ctx = cordis_core::Context::new();
-  let _server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
-  let fiber = ctx.use_component(template_component()).unwrap();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let fiber = ctx.use_component(template_component_with_config(cfg)).unwrap();
   fiber.await_active().await.unwrap();
 
   let svc = ctx.get_service::<TemplateService>().unwrap();
   svc.register_template("home.cordis", "<h1>{title}</h1>").unwrap();
 
+  let counter = Arc::new(AtomicUsize::new(0));
+  let counter_stream = Arc::clone(&counter);
   let _r1 = mount_template_route(&ctx, "/home", "home.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Buffered"))])).unwrap();
-  let _r2 = mount_template_stream_route(&ctx, "/stream", "home.cordis", |_| HashMap::from([("title".into(), TemplateValue::from("Streamed"))])).unwrap();
+  let _r2 = mount_template_stream_route(&ctx, "/stream", "home.cordis", move |_| {
+    let n = counter_stream.fetch_add(1, Ordering::SeqCst) + 1;
+    HashMap::from([("title".into(), TemplateValue::from(format!("Streamed-{n}")))])
+  })
+  .unwrap();
+
+  // Dispatch buffered route via Server::inject.
+  let buffered_resp = server.inject(Request::new("GET", "/home", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(buffered_resp.status, 200);
+  assert_eq!(buffered_resp.headers.get("x-leaked"), None);
+  let FinalizedBody::Bytes(buffered_bytes) = buffered_resp.body else {
+    panic!("expected buffered bytes body");
+  };
+  assert_eq!(std::str::from_utf8(&buffered_bytes).unwrap(), "<h1>Buffered</h1>");
+
+  // Dispatch multiple streaming requests and verify ResponseMeta neither leaks nor seals across requests.
+  for expected in ["<h1>Streamed-1</h1>", "<h1>Streamed-2</h1>"] {
+    let resp = server.inject(Request::new("GET", "/stream", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(resp.status, 200);
+    assert_eq!(resp.headers.get("x-leaked"), None);
+    let FinalizedBody::Stream { stream, .. } = resp.body else {
+      panic!("expected streaming body");
+    };
+    let mut s = stream.into_inner().unwrap();
+    let mut body = Vec::new();
+    while let Some(chunk) = s.next().await {
+      body.extend_from_slice(&chunk.expect("stream chunk ok"));
+    }
+    assert_eq!(std::str::from_utf8(&body).unwrap(), expected);
+
+    // Subsequent render_context() must still have a fresh, unsealed ResponseMeta while preserving config nonce.
+    let rc = svc.render_context();
+    assert_eq!(rc.options.nonce.as_deref(), Some("srv-nonce"));
+    assert!(!rc.options.response.is_sealed());
+    assert_eq!(rc.options.response.status(), None);
+    assert!(rc.options.response.headers().is_empty());
+    assert!(rc.options.response.set_status(201));
+    assert!(rc.options.response.insert_header("x-req-only", "isolated"));
+    rc.options.response.seal();
+  }
+
+  let next_rc = svc.render_context();
+  assert!(!next_rc.options.response.is_sealed());
+  assert_eq!(next_rc.options.response.status(), None);
+  assert!(next_rc.options.response.headers().is_empty());
+
+  ctx.fiber().dispose().await.unwrap();
 }

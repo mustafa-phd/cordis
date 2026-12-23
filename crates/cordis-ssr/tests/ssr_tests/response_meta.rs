@@ -86,3 +86,50 @@ async fn page_info_response_meta_works_in_async_head_hooks() {
   assert_eq!(meta.status(), Some(302));
   assert_eq!(meta.headers(), vec![("location".into(), "/signin".into()), ("set-cookie".into(), "flash=login; Path=/".into()),]);
 }
+
+#[test]
+fn render_options_for_request_copies_config_and_isolates_response_meta() {
+  use cordis_ssr::{ErrorMode, StreamingMode};
+  use std::time::Duration;
+
+  let mut base = RenderOptions::new().with_nonce("req-nonce").with_error_mode(ErrorMode::Strict).with_error_fallback(|e| format!("<p>{e}</p>"));
+  base.streaming_mode = StreamingMode::InOrder;
+  base.boundary_timeout = Some(Duration::from_secs(7));
+  base.render_timeout = Some(Duration::from_secs(21));
+  assert!(base.response.set_status(418));
+  assert!(base.response.insert_header("x-base", "1"));
+  base.response.seal();
+  assert!(base.response.is_sealed());
+
+  let req_a = base.for_request();
+  let req_b = base.for_request();
+
+  // Immutable config fields are preserved.
+  assert_eq!(req_a.nonce.as_deref(), Some("req-nonce"));
+  assert_eq!(req_a.error_mode, ErrorMode::Strict);
+  assert_eq!(req_a.streaming_mode, StreamingMode::InOrder);
+  assert_eq!(req_a.boundary_timeout, Some(Duration::from_secs(7)));
+  assert_eq!(req_a.render_timeout, Some(Duration::from_secs(21)));
+  assert!(req_a.error_fallback.is_some());
+
+  // ResponseMeta is fresh, unsealed, and isolated from base and other requests.
+  assert!(!req_a.response.is_sealed());
+  assert_eq!(req_a.response.status(), None);
+  assert!(req_a.response.headers().is_empty());
+
+  assert!(req_a.response.set_status(201));
+  assert!(req_a.response.insert_header("x-req", "a"));
+  req_a.response.seal();
+
+  assert!(!req_b.response.is_sealed());
+  assert_eq!(req_b.response.status(), None);
+  assert!(req_b.response.headers().is_empty());
+  assert!(req_b.response.set_status(202));
+  assert_eq!(req_a.response.status(), Some(201));
+  assert_eq!(req_b.response.status(), Some(202));
+
+  // Existing Clone continues to share ResponseMeta within a single request.
+  let intra_request = req_b.clone();
+  assert!(intra_request.response.insert_header("x-shared", "yes"));
+  assert_eq!(req_b.response.headers(), vec![("x-shared".into(), "yes".into())]);
+}

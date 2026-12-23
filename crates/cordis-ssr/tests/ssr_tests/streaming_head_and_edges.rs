@@ -347,3 +347,119 @@ async fn render_stream_sanitizes_dangerous_attrs_in_shell_and_deferred_chunks() 
   assert!(full.contains(r#"<iframe src="https://example.com/ok"></iframe>"#));
   assert!(full.contains(r#"<a href="/safe-deferred">ok</a>"#));
 }
+
+#[tokio::test]
+async fn out_of_order_slots_preserve_nested_templates_custom_elements_and_balance_unclosed_templates() {
+  let collect_slot = |node: Html| async move {
+    let page = document("en", h("head"), h("body").child(suspense("loading", async move { node })));
+    let mut stream = render_stream(page);
+    let _shell = stream.next().await.unwrap().unwrap();
+    let chunk = stream.next().await.unwrap().unwrap();
+    assert!(stream.next().await.is_none());
+    chunk
+  };
+
+  // 1. Balanced nested <template> inside Html::Raw stays intact and does not swallow $cordisRC(0).
+  let balanced = collect_slot(raw("<template id=\"card\"><div>hi</div></template>")).await;
+  assert_eq!(balanced, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template id=\"card\"><div>hi</div></template></template><script>$cordisRC(0)</script></body></html>");
+
+  // 2. Deeply nested <template> stays intact.
+  let deep = collect_slot(raw("<template><a><template><b><template>c</template></b></template></a></template>")).await;
+  assert_eq!(
+    deep,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template><a><template><b><template>c</template></b></template></a></template></template><script>$cordisRC(0)</script></body></html>"
+  );
+
+  // 3. Custom element <template-box> is neither escaped nor counted.
+  let custom = collect_slot(raw("<template-box>ok</template-box>")).await;
+  assert_eq!(custom, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template-box>ok</template-box></template><script>$cordisRC(0)</script></body></html>");
+
+  // 4. Unmatched </template> at depth 0 is escaped.
+  let unmatched = collect_slot(raw("<p>hi</p></template><script>xss()</script>")).await;
+  assert_eq!(unmatched, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>hi</p>&lt;/template><script>xss()</script></template><script>$cordisRC(0)</script></body></html>");
+
+  // 5. Unclosed inner <template> in Html::Raw is auto-closed before closing cordis-c-0.
+  let unclosed = collect_slot(raw("<template id=\"open\"><div>unclosed")).await;
+  assert_eq!(unclosed, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template id=\"open\"><div>unclosed</template></template><script>$cordisRC(0)</script></body></html>");
+
+  // 6. Html::Element("template", ...) cooperates with raw depth tracking (including early raw </template>).
+  let elem_balanced = collect_slot(h("template").attr("id", "el").child(h("span").text("inside"))).await;
+  assert_eq!(elem_balanced, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template id=\"el\"><span>inside</span></template></template><script>$cordisRC(0)</script></body></html>");
+
+  let elem_early_close = collect_slot(h("template").child(raw("a</template>b"))).await;
+  assert_eq!(elem_early_close, "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template>a</template>b&lt;/template></template><script>$cordisRC(0)</script></body></html>");
+
+  // 7. </template> inside HTML comments, <script>, and <style> does not corrupt depth tracking.
+  let ignored = collect_slot(raw("<template><!-- </template> --><script>const s = \"</template>\";</script><style>/* </template> */</style>ok</template>")).await;
+  assert_eq!(
+    ignored,
+    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><template><!-- </template> --><script>const s = \"</template>\";</script><style>/* </template> */</style>ok</template></template><script>$cordisRC(0)</script></body></html>"
+  );
+}
+
+#[tokio::test]
+async fn in_order_stream_and_render_to_string_resolve_head_suspense_and_errors() {
+  use std::time::Duration;
+
+  let make_head_suspense_doc = || {
+    document(
+      "en",
+      h("head").child(h("meta").attr("charset", "utf-8")).child(suspense(h("title").text("Loading..."), async { h("title").text("Resolved Head Title") })),
+      h("body")
+        .child(Html::Head(vec![suspense(h("meta").attr("name", "description").attr("content", "loading-desc"), async { h("meta").attr("name", "description").attr("content", "resolved-desc") })]))
+        .child(h("main").text("Body")),
+    )
+  };
+
+  let expected = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>Resolved Head Title</title><meta name=\"description\" content=\"resolved-desc\"></head><body><main>Body</main></body></html>";
+
+  // 1. render_to_string_with_options resolves <head> and Html::Head suspense.
+  let buffered = render_to_string_with_options(make_head_suspense_doc(), &RenderOptions::default()).await.expect("buffered head suspense ok");
+  assert_eq!(buffered, expected);
+  assert!(!buffered.contains("Loading..."));
+  assert!(!buffered.contains("loading-desc"));
+
+  // 2. InOrder streaming resolves <head> and Html::Head suspense without JS swap scripts.
+  let mut io_opts = RenderOptions::new();
+  io_opts.streaming_mode = StreamingMode::InOrder;
+  let mut io_stream = render_stream_with_options(make_head_suspense_doc(), io_opts);
+  let mut io_chunks = Vec::new();
+  while let Some(item) = io_stream.next().await {
+    io_chunks.push(item.expect("in-order head chunk ok"));
+  }
+  assert_eq!(io_chunks.concat(), expected);
+
+  // 3. ErrorMode::Fallback (default + per-boundary) and ErrorMode::Strict for head suspense.
+  let make_failing_head = || {
+    document(
+      "en",
+      h("head").child(try_suspense_with_fallback(h("title").text("wait"), Some(h("title").text("Fallback Title")), async { Err::<Html, _>("head-boom") })),
+      h("body").child(h("p").text("ok")),
+    )
+  };
+
+  let fb_buffered = render_to_string_with_options(make_failing_head(), &RenderOptions::new().with_error_mode(ErrorMode::Fallback)).await.expect("head fallback buffered ok");
+  assert_eq!(fb_buffered, "<!doctype html><html lang=\"en\"><head><title>Fallback Title</title></head><body><p>ok</p></body></html>");
+
+  let mut strict_opts = RenderOptions::new().with_error_mode(ErrorMode::Strict);
+  strict_opts.streaming_mode = StreamingMode::InOrder;
+  let strict_buffered_err = render_to_string_with_options(make_failing_head(), &strict_opts).await.unwrap_err();
+  assert_eq!(strict_buffered_err, SsrError::Deferred("head-boom".to_owned()));
+
+  let mut strict_stream = render_stream_with_options(make_failing_head(), strict_opts);
+  assert_eq!(strict_stream.next().await.unwrap().unwrap_err(), SsrError::Deferred("head-boom".to_owned()));
+  assert!(strict_stream.next().await.is_none());
+
+  // 4. Timeout enforcement on head suspense in both InOrder streaming and render_to_string_with_options.
+  let make_stalled_head = || document("en", h("head").child(suspense(h("title").text("wait"), async { std::future::pending::<Html>().await })), h("body").child(h("p").text("body")));
+  let mut to_opts = RenderOptions::new().with_error_mode(ErrorMode::Strict);
+  to_opts.streaming_mode = StreamingMode::InOrder;
+  to_opts.boundary_timeout = Some(Duration::from_millis(20));
+
+  let to_buf_err = render_to_string_with_options(make_stalled_head(), &to_opts).await.unwrap_err();
+  assert!(matches!(to_buf_err, SsrError::Timeout(_)));
+
+  let mut to_stream = render_stream_with_options(make_stalled_head(), to_opts);
+  assert!(matches!(to_stream.next().await.unwrap().unwrap_err(), SsrError::Timeout(_)));
+  assert!(to_stream.next().await.is_none());
+}
