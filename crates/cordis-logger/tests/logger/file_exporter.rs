@@ -1,8 +1,57 @@
 use std::sync::Arc;
 
-use cordis_logger::{Exporter, ExporterConfig, FileExporter, FileExporterConfig, LoggerType, OutputFormat};
+use cordis_logger::{Exporter, ExporterConfig, FileExporter, FileExporterConfig, LoggerLevel, LoggerType, OutputFormat};
 
 use crate::common::{TempDirGuard, decode_postcard_frames, make_message};
+
+#[test]
+fn file_exporter_writes_all_levels_immediately_before_flush_or_drop() {
+  let dir = TempDirGuard::new("file-immediate");
+
+  // Pretty format: every single record across all 5 levels is readable immediately before flush/drop.
+  let pretty_path = dir.join("immediate.log");
+  let pretty_exp =
+    FileExporter::new(FileExporterConfig::new(&pretty_path).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Pretty)))
+      .expect("create pretty file exporter");
+
+  let cases = [
+    (1, LoggerType::Error, "file-err-immediate"),
+    (2, LoggerType::Warn, "file-warn-immediate"),
+    (3, LoggerType::Info, "file-info-immediate"),
+    (4, LoggerType::Debug, "file-debug-immediate"),
+    (5, LoggerType::Trace, "file-trace-immediate"),
+  ];
+  for (sn, kind, token) in cases {
+    pretty_exp.export(&make_message(sn, 1_700_000_000_000 + sn, "app", kind, token)).expect("export record");
+    let content = std::fs::read_to_string(&pretty_path).expect("read log file before flush/drop");
+    assert!(content.contains(token), "{kind:?} record {token} must be immediately visible in log file before flush or drop");
+  }
+  drop(pretty_exp);
+
+  // JSON format (when enabled): Info/Debug/Trace records are immediately readable before flush/drop.
+  #[cfg(feature = "json")]
+  {
+    let json_path = dir.join("immediate.jsonl");
+    let json_exp = FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Json)))
+      .expect("create json file exporter");
+    for (sn, kind, token) in cases {
+      json_exp.export(&make_message(sn, 1_700_000_000_000 + sn, "app", kind, token)).expect("export json record");
+      let content = std::fs::read_to_string(&json_path).expect("read json log before flush/drop");
+      assert!(content.contains(token), "json {kind:?} record {token} must be immediately visible before flush or drop");
+    }
+    drop(json_exp);
+  }
+
+  // Postcard format: single Info record is immediately readable as a complete frame before flush/drop.
+  let pc_path = dir.join("immediate.bin");
+  let pc_exp = FileExporter::new(FileExporterConfig::new(&pc_path).with_exporter_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()).with_format(OutputFormat::Postcard)))
+    .expect("create postcard file exporter");
+  let info_msg = make_message(42, 1_700_000_000_042, "app", LoggerType::Info, "postcard-immediate");
+  pc_exp.export(&info_msg).expect("export postcard record");
+  let frames = decode_postcard_frames(&std::fs::read(&pc_path).expect("read postcard log before flush/drop"));
+  assert_eq!(frames, vec![info_msg]);
+  drop(pc_exp);
+}
 
 #[test]
 fn file_exporter_writes_pretty_json_and_postcard_synchronously() {

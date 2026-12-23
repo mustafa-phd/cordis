@@ -43,12 +43,15 @@ mod native {
   use crate::common::{SharedBuf, TempDirGuard};
 
   #[test]
-  fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
-    let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
-    struct VecWriter(Arc<Mutex<Vec<u8>>>);
-    impl std::io::Write for VecWriter {
+  fn console_exporter_writes_all_levels_immediately_and_flushes_custom_buffered_writer() {
+    struct CountingWriter {
+      buf: Arc<Mutex<Vec<u8>>>,
+      writes: Arc<AtomicUsize>,
+    }
+    impl std::io::Write for CountingWriter {
       fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
+        self.writes.fetch_add(1, Ordering::Relaxed);
+        self.buf.lock().unwrap().extend_from_slice(buf);
         Ok(buf.len())
       }
       fn flush(&mut self) -> std::io::Result<()> {
@@ -57,50 +60,151 @@ mod native {
     }
 
     let make = |sn: u64, kind: LoggerType, text: &str| make_message(sn, 1_700_000_000_000 + sn, "app", kind, text);
-    let exporter = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Debug.as_u8()), VecWriter(Arc::clone(&sink)));
 
-    // Debug and Info stay buffered.
-    exporter.export(&make(1, LoggerType::Debug, "d1")).unwrap();
-    exporter.export(&make(2, LoggerType::Info, "i1")).unwrap();
-    assert!(sink.lock().unwrap().is_empty(), "Debug/Info should remain buffered");
+    // Every log level is immediately visible in a single write call before flush() or Drop.
+    let sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writes = Arc::new(AtomicUsize::new(0));
+    let exporter = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()), CountingWriter { buf: Arc::clone(&sink), writes: Arc::clone(&writes) });
 
-    // Warn flushes immediately (including prior buffered records).
-    exporter.export(&make(3, LoggerType::Warn, "w1")).unwrap();
-    let after_warn = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
-    assert!(after_warn.contains("d1") && after_warn.contains("i1") && after_warn.contains("w1"));
-    let len_after_warn = after_warn.len();
-
-    // Subsequent Info stays buffered until Error flushes immediately.
-    exporter.export(&make(4, LoggerType::Info, "i2")).unwrap();
-    assert_eq!(sink.lock().unwrap().len(), len_after_warn);
-    exporter.export(&make(5, LoggerType::Error, "e1")).unwrap();
-    let after_err = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
-    assert!(after_err.contains("i2") && after_err.contains("e1"));
-    let len_after_err = after_err.len();
-
-    // Explicit flush() drains buffered Info synchronously.
-    exporter.export(&make(6, LoggerType::Info, "i3")).unwrap();
-    assert_eq!(sink.lock().unwrap().len(), len_after_err);
-    exporter.flush();
-    let after_flush = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
-    assert!(after_flush.contains("i3"));
-    let len_after_flush = after_flush.len();
-
-    // Exceeding 8 KiB triggers automatic BufWriter flush even for Info.
-    let big_payload = "x".repeat(1024);
-    for sn in 7..16 {
-      exporter.export(&make(sn, LoggerType::Info, &big_payload)).unwrap();
+    let cases =
+      [(1, LoggerType::Error, "level-error"), (2, LoggerType::Warn, "level-warn"), (3, LoggerType::Info, "level-info"), (4, LoggerType::Debug, "level-debug"), (5, LoggerType::Trace, "level-trace")];
+    for (idx, (sn, kind, token)) in cases.into_iter().enumerate() {
+      exporter.export(&make(sn, kind, token)).unwrap();
+      assert_eq!(writes.load(Ordering::Relaxed), idx + 1, "each record must issue a single write_all");
+      let content = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
+      assert!(content.contains(token), "{kind:?} record {token} must be immediately visible before flush or drop");
     }
-    assert!(sink.lock().unwrap().len() > len_after_flush, "exceeding 8 KiB should flush buffered Info writes");
-    exporter.flush();
-    let len_before_drop = sink.lock().unwrap().len();
-
-    // Drop drains any remaining buffered Info synchronously.
-    exporter.export(&make(100, LoggerType::Info, "final-on-drop")).unwrap();
-    assert_eq!(sink.lock().unwrap().len(), len_before_drop);
     drop(exporter);
-    let after_drop = String::from_utf8(sink.lock().unwrap().clone()).unwrap();
-    assert!(after_drop.contains("final-on-drop"));
+
+    // A caller-supplied buffered writer is still flushed cleanly on flush() and Drop.
+    let buffered_sink = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let buffered_writes = Arc::new(AtomicUsize::new(0));
+    let buffered_writer = std::io::BufWriter::new(CountingWriter { buf: Arc::clone(&buffered_sink), writes: Arc::clone(&buffered_writes) });
+    let buffered_exporter = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()), buffered_writer);
+
+    buffered_exporter.export(&make(10, LoggerType::Info, "explicit-flush-token")).unwrap();
+    assert!(buffered_sink.lock().unwrap().is_empty(), "caller BufWriter holds bytes until flush");
+    buffered_exporter.flush();
+    assert!(String::from_utf8(buffered_sink.lock().unwrap().clone()).unwrap().contains("explicit-flush-token"));
+
+    buffered_exporter.export(&make(11, LoggerType::Trace, "drop-flush-token")).unwrap();
+    drop(buffered_exporter);
+    assert!(String::from_utf8(buffered_sink.lock().unwrap().clone()).unwrap().contains("drop-flush-token"));
+  }
+
+  #[test]
+  fn console_exporter_piped_stdio_immediate_visibility_and_routing() {
+    use std::io::{BufRead, BufReader, Read};
+    use std::process::{Command, Stdio};
+    use std::time::Duration;
+
+    const CHILD_ENV: &str = "CORDIS_LOGGER_STDIO_CHILD";
+
+    if std::env::var_os(CHILD_ENV).is_some() {
+      let exporter = ConsoleExporter::with_config(ExporterConfig::new().with_default_level(LoggerLevel::Trace.as_u8()));
+      let cases = [
+        (1, LoggerType::Error, "stdio-err-token"),
+        (2, LoggerType::Warn, "stdio-warn-token"),
+        (3, LoggerType::Info, "stdio-info-token"),
+        (4, LoggerType::Debug, "stdio-debug-token"),
+        (5, LoggerType::Trace, "stdio-trace-token"),
+      ];
+      for (sn, kind, token) in cases {
+        exporter.export(&make_message(sn, 1_700_000_000_000 + sn, "pipe", kind, token)).unwrap();
+      }
+      // Hold exporter alive (neither flushed nor dropped) until parent closes stdin.
+      let mut scratch = Vec::new();
+      let _ = std::io::stdin().read_to_end(&mut scratch);
+      std::mem::forget(exporter);
+      std::process::exit(0);
+    }
+
+    let exe = std::env::current_exe().expect("current test binary path");
+    let mut child = Command::new(exe)
+      .args(["--exact", "console_and_suppression::native::console_exporter_piped_stdio_immediate_visibility_and_routing", "--nocapture"])
+      .env(CHILD_ENV, "1")
+      .stdin(Stdio::piped())
+      .stdout(Stdio::piped())
+      .stderr(Stdio::piped())
+      .spawn()
+      .expect("spawn piped stdio child");
+
+    let child_stdin = child.stdin.take().expect("child stdin");
+    let child_stdout = child.stdout.take().expect("child stdout");
+    let child_stderr = child.stderr.take().expect("child stderr");
+
+    let (stdout_tx, stdout_rx) = mpsc::channel();
+    let stdout_handle = std::thread::spawn(move || {
+      let mut reader = BufReader::new(child_stdout);
+      let mut line = String::new();
+      while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if stdout_tx.send(std::mem::take(&mut line)).is_err() {
+          break;
+        }
+      }
+    });
+
+    let (stderr_tx, stderr_rx) = mpsc::channel();
+    let stderr_handle = std::thread::spawn(move || {
+      let mut reader = BufReader::new(child_stderr);
+      let mut line = String::new();
+      while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if stderr_tx.send(std::mem::take(&mut line)).is_err() {
+          break;
+        }
+      }
+    });
+
+    let timeout = Duration::from_secs(5);
+    let mut stdout_collected = String::new();
+    let expected_stdout = ["stdio-info-token", "stdio-debug-token", "stdio-trace-token"];
+    while !expected_stdout.iter().all(|t| stdout_collected.contains(t)) {
+      match stdout_rx.recv_timeout(timeout) {
+        Ok(line) => stdout_collected.push_str(&line),
+        Err(err) => {
+          let _ = child.kill();
+          let _ = child.wait();
+          panic!("timed out waiting for immediate stdout records before flush/drop ({err}); got: {stdout_collected:?}");
+        }
+      }
+    }
+
+    let mut stderr_collected = String::new();
+    let expected_stderr = ["stdio-err-token", "stdio-warn-token"];
+    while !expected_stderr.iter().all(|t| stderr_collected.contains(t)) {
+      match stderr_rx.recv_timeout(timeout) {
+        Ok(line) => stderr_collected.push_str(&line),
+        Err(err) => {
+          let _ = child.kill();
+          let _ = child.wait();
+          panic!("timed out waiting for immediate stderr records before flush/drop ({err}); got: {stderr_collected:?}");
+        }
+      }
+    }
+
+    // Release child after verifying immediate visibility while exporter is still live.
+    drop(child_stdin);
+    let status = child.wait().expect("wait for piped stdio child");
+    assert!(status.success(), "child process failed with {status}");
+    stdout_handle.join().unwrap();
+    stderr_handle.join().unwrap();
+
+    // Drain any remaining lines after exit to verify no cross-stream routing occurred.
+    while let Ok(line) = stdout_rx.try_recv() {
+      stdout_collected.push_str(&line);
+    }
+    while let Ok(line) = stderr_rx.try_recv() {
+      stderr_collected.push_str(&line);
+    }
+
+    for token in expected_stdout {
+      assert!(stdout_collected.contains(token), "stdout missing {token}");
+      assert!(!stderr_collected.contains(token), "stderr must not contain stdout token {token}");
+    }
+    for token in expected_stderr {
+      assert!(stderr_collected.contains(token), "stderr missing {token}");
+      assert!(!stdout_collected.contains(token), "stdout must not contain stderr token {token}");
+    }
   }
 
   #[cfg(feature = "json")]

@@ -1208,13 +1208,11 @@ fn encode_record_into(format: OutputFormat, redact: Option<&RedactConfig>, msg: 
 #[cfg(not(target_arch = "wasm32"))]
 mod native_exporters {
   use std::fs::{self, File, OpenOptions};
-  use std::io::{self, BufWriter, Write};
+  use std::io::{self, Write};
   use std::path::{Path, PathBuf};
   use std::sync::Mutex;
 
-  use crate::{Exporter, ExporterConfig, LoggerType, Message, encode_record_into, lock};
-
-  const BUF_CAP: usize = 8 * 1024;
+  use crate::{Exporter, ExporterConfig, Message, encode_record_into, lock};
 
   #[cfg(unix)]
   const O_NOFOLLOW: i32 = {
@@ -1233,23 +1231,23 @@ mod native_exporters {
   };
 
   pub(super) enum ConsoleSink {
-    Stdio { stdout: BufWriter<io::Stdout>, stderr: BufWriter<io::Stderr> },
-    Custom(BufWriter<Box<dyn Write + Send>>),
+    Stdio { stdout: io::Stdout, stderr: io::Stderr },
+    Custom(Box<dyn Write + Send>),
   }
   impl ConsoleSink {
     pub(super) fn stdio() -> Self {
-      Self::Stdio { stdout: BufWriter::with_capacity(BUF_CAP, io::stdout()), stderr: BufWriter::with_capacity(BUF_CAP, io::stderr()) }
+      Self::Stdio { stdout: io::stdout(), stderr: io::stderr() }
     }
     pub(super) fn custom<W: Write + Send + 'static>(w: W) -> Self {
-      Self::Custom(BufWriter::with_capacity(BUF_CAP, Box::new(w)))
+      Self::Custom(Box::new(w))
     }
-    pub(super) fn write_bytes(&mut self, bytes: &[u8], immediate: bool) -> Result<(), String> {
+    pub(super) fn write_bytes(&mut self, bytes: &[u8], to_stderr: bool) -> Result<(), String> {
       let w: &mut dyn Write = match self {
-        Self::Stdio { stderr, .. } if immediate => stderr,
+        Self::Stdio { stderr, .. } if to_stderr => stderr,
         Self::Stdio { stdout, .. } => stdout,
         Self::Custom(w) => w,
       };
-      w.write_all(bytes).and_then(|()| if immediate { w.flush() } else { Ok(()) }).map_err(|e| e.to_string())
+      w.write_all(bytes).map_err(|e| e.to_string())
     }
     pub(super) fn flush(&mut self) -> Result<(), String> {
       match self {
@@ -1315,13 +1313,13 @@ mod native_exporters {
 
   pub struct FileExporter {
     config: ExporterConfig,
-    writer: Mutex<(BufWriter<File>, Vec<u8>)>,
+    writer: Mutex<(File, Vec<u8>)>,
     last_error: Mutex<Option<String>>,
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
       let file = open_log_file_nofollow(&config.path)?;
-      Ok(Self { config: config.exporter, writer: Mutex::new((BufWriter::with_capacity(BUF_CAP, file), Vec::new())), last_error: Mutex::new(None) })
+      Ok(Self { config: config.exporter, writer: Mutex::new((file, Vec::new())), last_error: Mutex::new(None) })
     }
     pub fn last_error(&self) -> Option<String> {
       lock(&self.last_error).clone()
@@ -1334,10 +1332,7 @@ mod native_exporters {
     fn export(&self, msg: &Message) -> Result<(), String> {
       let mut g = lock(&self.writer);
       let (w, scratch) = &mut *g;
-      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, scratch).and_then(|()| {
-        let immediate = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
-        w.write_all(scratch).and_then(|()| if immediate { w.flush() } else { Ok(()) }).map_err(|e| e.to_string())
-      });
+      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, scratch).and_then(|()| w.write_all(scratch).map_err(|e| e.to_string()));
       *lock(&self.last_error) = res.as_ref().err().cloned();
       res
     }
