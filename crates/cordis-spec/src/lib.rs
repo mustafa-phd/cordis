@@ -32,9 +32,37 @@ impl ConfigObject {
     self.entries
   }
   #[inline]
-  fn pos(&self, key: &str) -> Option<usize> {
+  pub(crate) fn pos(&self, key: &str) -> Option<usize> {
     let hash = hash_key(&self.hasher, key);
     self.index.find(hash, |&idx| self.entries[idx].0 == key).copied()
+  }
+  #[inline]
+  pub(crate) fn with_entries_like(&self, entries: Vec<(String, ConfigValue)>) -> Self {
+    debug_assert_eq!(entries.len(), self.entries.len());
+    Self { entries, index: self.index.clone(), hasher: self.hasher.clone() }
+  }
+  pub(crate) fn with_updates_and_appends(&self, updates: Option<Vec<Option<ConfigValue>>>, appends: Vec<(String, ConfigValue)>) -> Self {
+    let mut entries = Vec::with_capacity(self.entries.len() + appends.len());
+    match updates {
+      Some(slots) => {
+        for ((k, v), upd) in self.entries.iter().zip(slots) {
+          entries.push((k.clone(), upd.unwrap_or_else(|| v.clone())));
+        }
+      }
+      None => entries.extend_from_slice(&self.entries),
+    }
+    let hasher = self.hasher.clone();
+    let mut index = self.index.clone();
+    if !appends.is_empty() {
+      index.reserve(appends.len(), |&idx| hash_key(&hasher, &entries[idx].0));
+      for (k, v) in appends {
+        let hash = hash_key(&hasher, &k);
+        let pos = entries.len();
+        entries.push((k, v));
+        index.insert_unique(hash, pos, |&idx| hash_key(&hasher, &entries[idx].0));
+      }
+    }
+    Self { entries, index, hasher }
   }
   pub fn get(&self, key: &str) -> Option<&ConfigValue> {
     self.pos(key).map(|p| &self.entries[p].1)

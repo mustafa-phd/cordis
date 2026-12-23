@@ -158,13 +158,14 @@ struct Ctx<'a> {
   stop: bool,
   probe: bool,
   failed: bool,
+  max_depth: usize,
 }
 impl<'a> Ctx<'a> {
   fn new(root: &'a str, stop: bool) -> Self {
-    Self { root, segs: Vec::new(), errs: Vec::new(), stop, probe: false, failed: false }
+    Self { root, segs: Vec::new(), errs: Vec::new(), stop, probe: false, failed: false, max_depth: 0 }
   }
   fn probe() -> Self {
-    Self { root: "", segs: Vec::new(), errs: Vec::new(), stop: true, probe: true, failed: false }
+    Self { root: "", segs: Vec::new(), errs: Vec::new(), stop: true, probe: true, failed: false, max_depth: 0 }
   }
   fn done(&self) -> bool {
     self.stop && self.failed
@@ -359,11 +360,16 @@ impl<N: EvalNode> NodeView<'_, N> {
   }
 }
 
+enum DefaultView<'a> {
+  Resolved { value: &'a ConfigValue, depth: usize },
+  Raw(&'a ConfigValue),
+}
+
 trait FieldView {
   type Node: EvalNode;
   fn schema(&self) -> &Self::Node;
   fn required(&self) -> bool;
-  fn default(&self) -> Option<&ConfigValue>;
+  fn default(&self) -> Option<DefaultView<'_>>;
 }
 trait EvalNode: Sized {
   type Field: FieldView<Node = Self>;
@@ -424,6 +430,7 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, val: &'a ConfigValue,
     c.fail(|| format!("schema validation nesting depth exceeded (limit: {MAX_SCHEMA_DEPTH})"));
     return Cow::Borrowed(val);
   }
+  c.max_depth = c.max_depth.max(d);
   let view = node.view();
   match (&view, val) {
     (NodeView::Any, _) | (NodeView::Null, V::Null) | (NodeView::Boolean, V::Bool(_)) | (NodeView::Optional { .. }, V::Null) => Cow::Borrowed(val),
@@ -460,42 +467,62 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, val: &'a ConfigValue,
         if c.at_index(i, |c| eval_at::<N, RESOLVE>(items, v, c, d, &mut updated)) {
           return Cow::Borrowed(val);
         }
-        if RESOLVE && let Some(u) = updated {
-          out.get_or_insert_with(|| arr.clone())[i] = u;
+        if RESOLVE && !c.failed {
+          if let Some(vec) = &mut out {
+            vec.push(updated.unwrap_or_else(|| v.clone()));
+          } else if let Some(u) = updated {
+            let mut vec = Vec::with_capacity(arr.len());
+            vec.extend_from_slice(&arr[..i]);
+            vec.push(u);
+            out = Some(vec);
+          }
         }
       }
       if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |a| Cow::Owned(V::Array(a))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Object { fields, strict }, V::Object(entries)) => {
-      let (mut matched, mut out) = (0usize, Option::<ConfigObject>::None);
+      let mut matched = 0usize;
+      let mut updates: Option<Vec<Option<ConfigValue>>> = None;
+      let mut appends: Vec<(String, ConfigValue)> = Vec::new();
       for (k, f) in fields.iter() {
-        match entries.get(k) {
-          Some(v) => {
+        match entries.pos(k) {
+          Some(pos) => {
             matched += 1;
+            let v = &entries[pos].1;
             let mut updated = None;
             if c.at_field(k, |c| eval_at::<N, RESOLVE>(f.schema(), v, c, d, &mut updated)) {
               return Cow::Borrowed(val);
             }
             if RESOLVE
+              && !c.failed
               && let Some(u) = updated
-              && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k)
             {
-              *slot = u;
+              updates.get_or_insert_with(|| vec![None; entries.len()])[pos] = Some(u);
             }
           }
           None => {
             if RESOLVE && let Some(def) = f.default() {
-              let mut inserted = None;
-              if c.at_field(k, |c| {
-                let res = eval::<N, true>(f.schema(), def, c, d + 1);
-                if !c.failed {
-                  inserted = Some(res.into_owned());
+              match def {
+                DefaultView::Resolved { value, depth } if d + 1 + depth < MAX_SCHEMA_DEPTH => {
+                  c.max_depth = c.max_depth.max(d + 1 + depth);
+                  if !c.failed {
+                    appends.push((k.to_owned(), value.clone()));
+                  }
                 }
-              }) {
-                return Cow::Borrowed(val);
-              }
-              if let Some(u) = inserted {
-                out.get_or_insert_with(|| entries.clone()).insert(k.to_owned(), u);
+                DefaultView::Resolved { value: def, .. } | DefaultView::Raw(def) => {
+                  let mut inserted = None;
+                  if c.at_field(k, |c| {
+                    let res = eval::<N, true>(f.schema(), def, c, d + 1);
+                    if !c.failed {
+                      inserted = Some(res.into_owned());
+                    }
+                  }) {
+                    return Cow::Borrowed(val);
+                  }
+                  if let Some(u) = inserted {
+                    appends.push((k.to_owned(), u));
+                  }
+                }
               }
             } else if f.required() && c.fail(|| format!("missing required field \"{k}\"")) {
               return Cow::Borrowed(val);
@@ -510,23 +537,28 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, val: &'a ConfigValue,
           }
         }
       }
-      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+      if RESOLVE && !c.failed && (updates.is_some() || !appends.is_empty()) { Cow::Owned(V::Object(entries.with_updates_and_appends(updates, appends))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Map { values }, V::Object(entries)) => {
-      let mut out: Option<ConfigObject> = None;
-      for (k, v) in entries {
+      let slice = entries.as_slice();
+      let mut out: Option<Vec<(String, ConfigValue)>> = None;
+      for (i, (k, v)) in slice.iter().enumerate() {
         let mut updated = None;
         if c.at_field(k.as_str(), |c| eval_at::<N, RESOLVE>(values, v, c, d, &mut updated)) {
           return Cow::Borrowed(val);
         }
-        if RESOLVE
-          && let Some(u) = updated
-          && let Some(slot) = out.get_or_insert_with(|| entries.clone()).get_mut(k.as_str())
-        {
-          *slot = u;
+        if RESOLVE && !c.failed {
+          if let Some(vec) = &mut out {
+            vec.push((k.clone(), updated.unwrap_or_else(|| v.clone())));
+          } else if let Some(u) = updated {
+            let mut vec = Vec::with_capacity(slice.len());
+            vec.extend_from_slice(&slice[..i]);
+            vec.push((k.clone(), u));
+            out = Some(vec);
+          }
         }
       }
-      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |o| Cow::Owned(V::Object(o))) } else { Cow::Borrowed(val) }
+      if RESOLVE && !c.failed { out.map_or(Cow::Borrowed(val), |e| Cow::Owned(V::Object(entries.with_entries_like(e)))) } else { Cow::Borrowed(val) }
     }
     (NodeView::Optional { inner }, v) => eval::<N, RESOLVE>(inner, v, c, d + 1),
     (NodeView::Union { variants, by_kind, discriminator }, v) => {
@@ -536,22 +568,25 @@ fn eval<'a, N: EvalNode, const RESOLVE: bool>(node: &'a N, val: &'a ConfigValue,
         }
         let mut vc = Ctx::probe();
         let cand = eval::<N, RESOLVE>(var, v, &mut vc, d + 1);
-        (!vc.failed).then_some(cand)
+        (!vc.failed).then_some((cand, vc.max_depth))
       };
       if let (Some(disc), V::Object(entries)) = (discriminator, v) {
         let (tagged, fallback) = disc.candidates(entries);
-        if let Some(cand) = try_merged(tagged, fallback, |idx| try_var(&variants[idx])) {
+        if let Some((cand, max_d)) = try_merged(tagged, fallback, |idx| try_var(&variants[idx])) {
+          c.max_depth = c.max_depth.max(max_d);
           return cand;
         }
       } else if let Some(by_kind) = by_kind {
         for &idx in &by_kind[value_kind_idx(v)] {
-          if let Some(cand) = try_var(&variants[idx]) {
+          if let Some((cand, max_d)) = try_var(&variants[idx]) {
+            c.max_depth = c.max_depth.max(max_d);
             return cand;
           }
         }
       } else {
         for var in *variants {
-          if let Some(cand) = try_var(var) {
+          if let Some((cand, max_d)) = try_var(var) {
+            c.max_depth = c.max_depth.max(max_d);
             return cand;
           }
         }
@@ -607,8 +642,8 @@ impl FieldView for Field {
   fn required(&self) -> bool {
     self.required
   }
-  fn default(&self) -> Option<&ConfigValue> {
-    self.default.as_ref()
+  fn default(&self) -> Option<DefaultView<'_>> {
+    self.default.as_ref().map(DefaultView::Raw)
   }
 }
 impl EvalNode for SchemaType {
@@ -692,10 +727,15 @@ struct CompiledNode {
   kind_mask: u8,
 }
 #[derive(Debug, Clone)]
+enum CompiledDefault {
+  Resolved { value: ConfigValue, depth: usize },
+  Raw(ConfigValue),
+}
+#[derive(Debug, Clone)]
 struct CompiledField {
   schema: CompiledNode,
   required: bool,
-  default: Option<ConfigValue>,
+  default: Option<CompiledDefault>,
 }
 #[derive(Debug, Clone)]
 struct UnionDiscriminator {
@@ -747,8 +787,11 @@ impl FieldView for CompiledField {
   fn required(&self) -> bool {
     self.required
   }
-  fn default(&self) -> Option<&ConfigValue> {
-    self.default.as_ref()
+  fn default(&self) -> Option<DefaultView<'_>> {
+    self.default.as_ref().map(|d| match d {
+      CompiledDefault::Resolved { value, depth } => DefaultView::Resolved { value, depth: *depth },
+      CompiledDefault::Raw(v) => DefaultView::Raw(v),
+    })
   }
 }
 impl EvalNode for CompiledNode {
@@ -885,7 +928,12 @@ impl CompiledNode {
           if f.required && f.default.is_none() {
             required_no_default.push(k.clone());
           }
-          compiled_fields.push((k.clone(), CompiledField { schema: cs, required: f.required, default: f.default.clone() }));
+          let default = f.default.as_ref().map(|def| {
+            let mut c = Ctx::probe();
+            let res = eval::<CompiledNode, true>(&cs, def, &mut c, 0);
+            if !c.failed { CompiledDefault::Resolved { value: res.into_owned(), depth: c.max_depth } } else { CompiledDefault::Raw(def.clone()) }
+          });
+          compiled_fields.push((k.clone(), CompiledField { schema: cs, required: f.required, default }));
         }
         let field_index = (*strict && compiled_fields.len() > OBJECT_INDEX_THRESHOLD).then(|| compiled_fields.iter().map(|(k, _)| k.clone()).collect());
         Self { kind: CompiledKind::Object { fields: compiled_fields, field_index, required_no_default, strict: *strict }, has_defaults, kind_mask: 1 << 5 }
