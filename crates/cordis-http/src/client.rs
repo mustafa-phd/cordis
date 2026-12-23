@@ -86,11 +86,53 @@ mod native {
     NtexError::from(ConnectError::Io(e))
   }
 
+  struct ActiveGuard<K: Eq + std::hash::Hash, V>(Rc<RefCell<HashMap<K, (V, usize)>>>, K);
+  impl<K: Eq + std::hash::Hash, V> Drop for ActiveGuard<K, V> {
+    fn drop(&mut self) {
+      let mut m = self.0.borrow_mut();
+      if let Some(e) = m.get_mut(&self.1) {
+        e.1 = e.1.saturating_sub(1);
+        if e.1 == 0 {
+          m.remove(&self.1);
+        }
+      }
+    }
+  }
+  struct ActiveTable<K, V>(Rc<RefCell<HashMap<K, (V, usize)>>>);
+  impl<K, V> Clone for ActiveTable<K, V> {
+    fn clone(&self) -> Self {
+      Self(Rc::clone(&self.0))
+    }
+  }
+  impl<K: Eq + std::hash::Hash + Clone, V> ActiveTable<K, V> {
+    fn new() -> Self {
+      Self(Rc::new(RefCell::new(HashMap::new())))
+    }
+    fn acquire(&self, key: K, val: V, eq: impl FnOnce(&V, &V) -> bool) -> Option<ActiveGuard<K, V>> {
+      let mut m = self.0.borrow_mut();
+      if let Some((cur, active)) = m.get_mut(&key) {
+        if !eq(cur, &val) {
+          return None;
+        }
+        *active += 1;
+      } else {
+        m.insert(key.clone(), (val, 1));
+      }
+      Some(ActiveGuard(Rc::clone(&self.0), key))
+    }
+    fn get_map<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
+      self.0.borrow().get(key).map(|(v, _)| f(v))
+    }
+    fn clear(&self) {
+      self.0.borrow_mut().clear();
+    }
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   struct PinKey(String, u16, bool, bool, bool);
   impl PinKey {
     fn new(host: &str, port: u16, bp: bool, lb: bool, is_proxy: bool) -> Self {
-      Self(host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(), port, bp, bp && lb, is_proxy)
+      Self(crate::normalize_hostname(host), port, bp, bp && lb, is_proxy)
     }
   }
   #[derive(Clone, PartialEq, Eq)]
@@ -98,34 +140,18 @@ mod native {
     Unpinned,
     Pinned(Vec<SocketAddr>),
   }
-  struct PinEntry {
-    addrs: Option<Vec<SocketAddr>>,
-    binding: PinBinding,
-    active: usize,
-  }
+  type PinGuard = ActiveGuard<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>;
   #[derive(Clone)]
   struct WorkerPinTable {
-    active: Rc<RefCell<HashMap<PinKey, PinEntry>>>,
+    active: ActiveTable<PinKey, (Option<Vec<SocketAddr>>, PinBinding)>,
     bound: Rc<RefCell<LruCache<PinKey, PinBinding>>>,
-  }
-  struct PinGuard(Rc<RefCell<HashMap<PinKey, PinEntry>>>, PinKey);
-  impl Drop for PinGuard {
-    fn drop(&mut self) {
-      let mut m = self.0.borrow_mut();
-      if let Some(e) = m.get_mut(&self.1) {
-        e.active = e.active.saturating_sub(1);
-        if e.active == 0 {
-          m.remove(&self.1);
-        }
-      }
-    }
   }
   impl WorkerPinTable {
     fn new() -> Self {
-      Self { active: Rc::new(RefCell::new(HashMap::new())), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))) }
+      Self { active: ActiveTable::new(), bound: Rc::new(RefCell::new(LruCache::with_capacity(4096))) }
     }
     fn acquire_binding(&self, key: PinKey, binding: PinBinding, addrs: Option<Vec<SocketAddr>>, track_ka: bool) -> Option<PinGuard> {
-      if self.active.borrow().get(&key).is_some_and(|e| e.binding != binding) {
+      if self.active.get_map(&key, |(_, b)| *b != binding).unwrap_or(false) {
         return None;
       }
       if track_ka {
@@ -134,18 +160,11 @@ mod native {
           if *prev != binding {
             return None;
           }
-        } else {
-          let record = match &binding {
-            PinBinding::Unpinned => true,
-            PinBinding::Pinned(norm) => !norm.is_empty(),
-          };
-          if record {
-            b.insert(key.clone(), binding.clone());
-          }
+        } else if matches!(&binding, PinBinding::Unpinned) || matches!(&binding, PinBinding::Pinned(norm) if !norm.is_empty()) {
+          b.insert(key.clone(), binding.clone());
         }
       }
-      self.active.borrow_mut().entry(key.clone()).and_modify(|e| e.active += 1).or_insert(PinEntry { addrs, binding, active: 1 });
-      Some(PinGuard(Rc::clone(&self.active), key))
+      self.active.acquire(key, (addrs, binding), |a, b| a.1 == b.1)
     }
     fn acquire(&self, key: PinKey, addrs: Vec<SocketAddr>, track_ka: bool) -> Option<PinGuard> {
       let mut norm = addrs.clone();
@@ -157,10 +176,10 @@ mod native {
       self.acquire_binding(key, PinBinding::Unpinned, None, track_ka)
     }
     fn lookup(&self, host: &str, port: u16, bp: bool, lb: bool, is_proxy: bool) -> Option<Vec<SocketAddr>> {
-      self.active.borrow().get(&PinKey::new(host, port, bp, lb, is_proxy)).and_then(|e| e.addrs.clone())
+      self.active.get_map(&PinKey::new(host, port, bp, lb, is_proxy), |(a, _)| a.clone()).flatten()
     }
     fn clear(&self) {
-      self.active.borrow_mut().clear();
+      self.active.clear();
       self.bound.borrow_mut().drain_all();
     }
   }
@@ -169,46 +188,10 @@ mod native {
   struct TimeoutKey(String, u16);
   impl TimeoutKey {
     fn new(host: &str, port: u16) -> Self {
-      Self(host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.').to_ascii_lowercase(), port)
+      Self(crate::normalize_hostname(host), port)
     }
   }
-  struct TimeoutEntry {
-    ms: Option<u64>,
-    active: usize,
-  }
-  #[derive(Clone)]
-  struct WorkerTimeoutTable(Rc<RefCell<HashMap<TimeoutKey, TimeoutEntry>>>);
-  struct TimeoutGuard(Rc<RefCell<HashMap<TimeoutKey, TimeoutEntry>>>, TimeoutKey);
-  impl Drop for TimeoutGuard {
-    fn drop(&mut self) {
-      let mut m = self.0.borrow_mut();
-      if let Some(e) = m.get_mut(&self.1) {
-        e.active = e.active.saturating_sub(1);
-        if e.active == 0 {
-          m.remove(&self.1);
-        }
-      }
-    }
-  }
-  impl WorkerTimeoutTable {
-    fn new() -> Self {
-      Self(Rc::new(RefCell::new(HashMap::new())))
-    }
-    fn acquire(&self, key: TimeoutKey, ms: Option<u64>) -> Option<TimeoutGuard> {
-      let mut m = self.0.borrow_mut();
-      if m.get(&key).is_some_and(|e| e.ms != ms) {
-        return None;
-      }
-      m.entry(key.clone()).and_modify(|e| e.active += 1).or_insert(TimeoutEntry { ms, active: 1 });
-      Some(TimeoutGuard(Rc::clone(&self.0), key))
-    }
-    fn lookup(&self, host: &str, port: u16) -> Option<u64> {
-      self.0.borrow().get(&TimeoutKey::new(host, port)).and_then(|e| e.ms)
-    }
-    fn clear(&self) {
-      self.0.borrow_mut().clear();
-    }
-  }
+  type WorkerTimeoutTable = ActiveTable<TimeoutKey, Option<u64>>;
 
   #[derive(Clone)]
   struct TimeoutConnector<S> {
@@ -224,7 +207,7 @@ mod native {
     type Error = NtexError<ConnectError>;
 
     async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
-      let to_ms = self.fixed_ms.or_else(|| self.timeouts.as_ref().and_then(|t| t.lookup(req.host(), req.port())));
+      let to_ms = self.fixed_ms.or_else(|| self.timeouts.as_ref().and_then(|t| t.get_map(&TimeoutKey::new(req.host(), req.port()), |&ms| ms).flatten()));
       let fut = ctx.call(&self.inner, req);
       match to_ms {
         Some(ms) if ms > 0 => timeout(Duration::from_millis(ms), fut).await.map_err(|_| io_err(io::Error::new(io::ErrorKind::TimedOut, format!("connect timeout after {ms}ms"))))?,
@@ -265,12 +248,11 @@ mod native {
   }
 
   async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
-    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
+    let host = crate::normalize_hostname(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
       return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let h = host.to_owned();
-    ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
+    ntex::rt::spawn_blocking(move || (host.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
   }
   async fn connect_any(addrs: Vec<SocketAddr>, cfg: SharedCfg) -> io::Result<Io<Base>> {
     let mut last = None;
@@ -866,7 +848,7 @@ mod native {
     };
     let connect_timeout = init.connect_timeout.filter(|&ms| ms > 0).or_else(|| init.headers_timeout.filter(|&ms| ms > 0));
     let (timeout_guard, timeout_conflict) =
-      if let Some(host) = url.host_str() { timeouts.acquire(TimeoutKey::new(host, target_port), connect_timeout).map_or((None, true), |g| (Some(g), false)) } else { (None, false) };
+      if let Some(host) = url.host_str() { timeouts.acquire(TimeoutKey::new(host, target_port), connect_timeout, PartialEq::eq).map_or((None, true), |g| (Some(g), false)) } else { (None, false) };
     let (client, pool_key) = select_client(
       &direct,
       &pool,
@@ -959,9 +941,9 @@ mod native {
       && matches!(status, 301 | 302 | 303 | 307 | 308)
       && let Some(loc) = resp_headers.get("location")
       && let Ok(next_url) = url.join(loc)
-      && !matches!(next_url.scheme(), "http" | "https")
+      && let Err(e) = crate::check_redirect_scheme(&init.method, &url_str, &next_url)
     {
-      let _ = reply.send(Err(HttpError::redirect_error(&init.method, &url_str, format!("unsupported redirect scheme '{}'", next_url.scheme()))));
+      let _ = reply.send(Err(e));
       return;
     }
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
