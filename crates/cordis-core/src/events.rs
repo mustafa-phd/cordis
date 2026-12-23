@@ -89,16 +89,6 @@ impl EventOptions {
   pub fn global() -> Self {
     Self { prepend: false, global: true }
   }
-
-  pub fn with_prepend(mut self, prepend: bool) -> Self {
-    self.prepend = prepend;
-    self
-  }
-
-  pub fn with_global(mut self, global: bool) -> Self {
-    self.global = global;
-    self
-  }
 }
 
 type BoxAny = Box<dyn Any + Send>;
@@ -515,7 +505,8 @@ impl EventBus {
     if self.is_empty() {
       return 0;
     }
-    self.snapshot.load().by_type.get(&TypeId::of::<E>()).map_or(0, |b| b.len())
+    let snap = self.snapshot.load();
+    snap.by_type.get(&TypeId::of::<E>()).or_else(|| snap.by_name.get(E::NAME)).map_or(0, |b| b.len())
   }
 
   #[cold]
@@ -910,15 +901,30 @@ impl EventEmitter {
     let mut errors = Vec::new();
     let mut dec = None;
     for h in entries.iter() {
-      if !h.claim(&self.bus, scope) {
-        continue;
-      }
       let res = match &h.handler {
-        Handler::Raw(f) => f(Arc::clone(&payload)),
-        Handler::Sync(f) => match EventBus::cached(&mut dec, || self.bus.codecs.load().get(name).map(|c| (c.decode)(&payload))) {
-          Some(r) => r.and_then(|v| f(v.as_ref()).map(|_| ())),
-          None => continue,
-        },
+        Handler::Raw(f) => {
+          if !h.claim(&self.bus, scope) {
+            continue;
+          }
+          f(Arc::clone(&payload))
+        }
+        Handler::Sync(f) => {
+          if !h.matches(scope) || !h.alive.load(Ordering::Acquire) {
+            continue;
+          }
+          let Some(decoded) = EventBus::cached(&mut dec, || self.bus.codecs.load().get(name).map(|c| (c.decode)(&payload))) else {
+            continue;
+          };
+          match decoded {
+            Ok(v) => {
+              if !h.claim(&self.bus, scope) {
+                continue;
+              }
+              f(v.as_ref()).map(|_| ())
+            }
+            Err(e) => Err(e),
+          }
+        }
         _ => continue,
       };
       if let Err(e) = res {

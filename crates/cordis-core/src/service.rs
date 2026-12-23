@@ -10,6 +10,7 @@ use crate::events::{EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberInner};
 use crate::lock::{lock, read, write};
+use serde::{Deserialize, Serialize};
 use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::ops::Deref;
@@ -154,7 +155,7 @@ impl EventKey for ServiceEvent {
   type Output = ();
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ServiceChangePayload {
   pub name: String,
   pub realm: RealmId,
@@ -290,8 +291,8 @@ fn check_admission_on(ctx: &Context, name: &str) -> Option<(Option<Fiber>, bool)
     if let Some((f, opt)) = fiber.inherited_admission(name, iso_ver, realm) {
       return Some((Some(f), opt));
     }
-    if let Some(rf) = fiber.root_has_provision_in_realm(name, realm, iso_ver) {
-      return Some((Some(rf), false));
+    if let Some((f, opt)) = fiber.live_ancestor_admission(name, iso_ver, realm) {
+      return Some((Some(f), opt));
     }
   }
   None

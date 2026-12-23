@@ -3,6 +3,7 @@ mod chain_arena;
 mod circular_dependencies;
 mod codec;
 mod concurrency_and_indexing;
+mod core_bug_regressions;
 mod dependency_graph;
 mod diagnostics;
 mod disposal_and_errors;

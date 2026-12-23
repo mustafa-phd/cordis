@@ -191,11 +191,6 @@ pub mod codec {
   }
 
   #[inline]
-  pub fn decode_postcard_lenient<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
-    postcard::from_bytes(bytes)
-  }
-
-  #[inline]
   pub fn decode_postcard<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
     let (v, rem) = postcard::take_from_bytes(bytes)?;
     if rem.is_empty() { Ok(v) } else { Err(postcard::Error::DeserializeBadEncoding) }
@@ -687,9 +682,7 @@ pub mod error {
   impl std::error::Error for CoreError {}
 }
 
-pub use codec::{
-  HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_lenient, decode_postcard_with_seed, encode_hex_lower, encode_postcard, hex_nibble,
-};
+pub use codec::{HexDecodeError, PostcardCodec, decode_hex_array, decode_hex_bytes, decode_postcard, decode_postcard_with_seed, encode_hex_lower, encode_postcard, hex_nibble};
 pub use component::{Component, ComponentRegistry, ErrorEvent, FiberErrorReport, Inject, ReplaceEvent};
 pub use context::{Context, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, RealmId};
 pub use diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};

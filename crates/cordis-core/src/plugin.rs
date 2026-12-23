@@ -172,11 +172,6 @@ impl<P: Plugin> PluginFiber<P> {
   }
 
   #[inline]
-  pub fn into_fiber(self) -> Fiber {
-    self.fiber
-  }
-
-  #[inline]
   pub fn plugin(&self) -> &P {
     &self.plugin
   }
