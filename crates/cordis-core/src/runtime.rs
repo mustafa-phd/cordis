@@ -3,7 +3,7 @@
 use crate::chain::{Chain, Key};
 use crate::error::{AccessError, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 use crate::events::{AsyncCascadeMode, AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
-use crate::fast_hash::FastHashMap;
+use crate::fast_hash::{FastHashMap, ShardedMap};
 use crate::lock::{lock, read, write};
 use crate::{catch_async_res, catch_sync};
 use arc_swap::ArcSwap;
@@ -70,44 +70,13 @@ impl WorkCounter {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
-  use super::{DropGuard, Fiber};
-  use crate::{fast_hash::FastHashMap, lock::lock};
   use futures_util::future::BoxFuture;
-  use std::{
-    cell::RefCell,
-    future::Future,
-    sync::{Arc, Mutex},
-    time::Duration,
-  };
-  thread_local! { static LOCAL_APPLY_STACK: RefCell<Vec<Fiber>> = const { RefCell::new(Vec::new()) }; }
+  use std::{future::Future, time::Duration};
   fwd_methods! {
     pub async fn sleep_ms(ms: u64) { tokio::time::sleep(Duration::from_millis(ms)).await }
     pub(super) fn try_spawn(fut: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> { if let Ok(h) = tokio::runtime::Handle::try_current() { h.spawn(fut); Ok(()) } else { Err(fut) } }
     pub(super) fn has_tokio_runtime() -> bool { tokio::runtime::Handle::try_current().is_ok() }
     pub(super) async fn yield_tokio() { tokio::task::yield_now().await }
-  }
-  pub(super) struct ActiveApplyTracker(Mutex<FastHashMap<tokio::task::Id, Fiber>>);
-  impl ActiveApplyTracker {
-    fwd_methods! {
-      pub(super) fn new() -> Self { Self(Mutex::new(FastHashMap::default())) }
-      pub(super) fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
-        tokio::task::try_id().map_or_else(|| LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|c| fiber.is_ancestor_of(c.clone()))), |tid| lock(&self.0).get(&tid).cloned().is_some_and(|c| fiber.is_ancestor_of(c)))
-      }
-      pub(super) async fn scope[F: Future](self: &Arc<Self>, fiber: &Fiber, fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        futures_util::future::poll_fn(|cx| {
-          if let Some(id) = tokio::task::try_id() {
-            let (prev, t) = (lock(&self.0).insert(id, fiber.clone()), Arc::clone(self));
-            let _g = DropGuard(Some(move || { let mut m = lock(&t.0); if let Some(p) = prev { m.insert(id, p); } else { m.remove(&id); } }));
-            fut.as_mut().poll(cx)
-          } else {
-            LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(fiber.clone()));
-            let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
-            fut.as_mut().poll(cx)
-          }
-        }).await
-      }
-    }
   }
   #[derive(Clone, Copy)]
   pub(super) struct SharedDeadline {
@@ -124,30 +93,13 @@ mod platform {
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-  use super::{DropGuard, Fiber};
-  use crate::lock::lock;
   use futures_util::future::BoxFuture;
-  use std::{
-    future::Future,
-    sync::{Arc, Mutex},
-    time::Duration,
-  };
+  use std::{future::Future, time::Duration};
   fwd_methods! {
     pub async fn sleep_ms(_ms: u64) {}
     pub(super) fn try_spawn(fut: BoxFuture<'static, ()>) -> Result<(), BoxFuture<'static, ()>> { Err(fut) }
     pub(super) fn has_tokio_runtime() -> bool { false }
     pub(super) async fn yield_tokio() {}
-  }
-  pub(super) struct ActiveApplyTracker(Mutex<Vec<Fiber>>);
-  impl ActiveApplyTracker {
-    fwd_methods! {
-      pub(super) fn new() -> Self { Self(Mutex::new(Vec::new())) }
-      pub(super) fn contains_descendant_of(&self, fiber: &Fiber) -> bool { lock(&self.0).clone().into_iter().any(|c| fiber.is_ancestor_of(c)) }
-      pub(super) async fn scope[F: Future](self: &Arc<Self>, fiber: &Fiber, fut: F) -> F::Output {
-        let mut fut = std::pin::pin!(fut);
-        futures_util::future::poll_fn(|cx| { lock(&self.0).push(fiber.clone()); let t = Arc::clone(self); let _g = DropGuard(Some(move || drop(lock(&t.0).pop()))); fut.as_mut().poll(cx) }).await
-      }
-    }
   }
   #[derive(Clone, Copy)]
   pub(super) struct SharedDeadline;
@@ -159,8 +111,29 @@ mod platform {
   }
 }
 
+use platform::SharedDeadline;
 pub use platform::sleep_ms;
-use platform::{ActiveApplyTracker, SharedDeadline};
+
+thread_local! { static LOCAL_APPLY_STACK: std::cell::RefCell<Vec<Fiber>> = const { std::cell::RefCell::new(Vec::new()) }; }
+
+#[derive(Clone, Copy, Default)]
+struct ActiveApplyTracker;
+impl ActiveApplyTracker {
+  fwd_methods! {
+    const fn new() -> Self { Self }
+    fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
+      LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|cur| Arc::ptr_eq(&cur.inner.root, &fiber.inner.root) && fiber.is_ancestor_of(cur.clone())))
+    }
+    async fn scope[F: Future](&self, fiber: &Fiber, fut: F) -> F::Output {
+      let mut fut = std::pin::pin!(fut);
+      futures_util::future::poll_fn(|cx| {
+        LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(fiber.clone()));
+        let _g = DropGuard(Some(|| LOCAL_APPLY_STACK.with(|s| drop(s.borrow_mut().pop()))));
+        fut.as_mut().poll(cx)
+      }).await
+    }
+  }
+}
 
 struct RuntimeObservers {
   count: AtomicUsize,
@@ -480,7 +453,7 @@ items! {
   }
   struct TimeoutConfig { apply_timeout: Option<Duration>, dispose_timeout: Option<Duration> }
   impl Default for TimeoutConfig { fn default() -> Self { Self { apply_timeout: Some(DEFAULT_APPLY_TIMEOUT), dispose_timeout: Some(DEFAULT_DISPOSE_TIMEOUT) } } }
-  struct RootState { runtime: Arc<RuntimeTracker>, services: Arc<ServiceRegistryInner>, components: Arc<ComponentRegistryInner>, events: Arc<EventBus>, observers: Arc<RuntimeObservers>, timeouts: RwLock<TimeoutConfig>, root_fiber: OnceLock<Fiber>, admission_epoch: AtomicU64, active_apply: Arc<ActiveApplyTracker> }
+  struct RootState { runtime: Arc<RuntimeTracker>, services: Arc<ServiceRegistryInner>, components: Arc<ComponentRegistryInner>, events: Arc<EventBus>, observers: Arc<RuntimeObservers>, timeouts: RwLock<TimeoutConfig>, root_fiber: OnceLock<Fiber>, admission_epoch: AtomicU64, active_apply: ActiveApplyTracker }
   #[derive(Clone)] struct ContextInner { root: Arc<RootState>, fiber: Fiber, generation: u64, scope: Scope, isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>, intercept: Arc<FastHashMap<String, Vec<AnyArc>>>, meta: Arc<FastHashMap<String, AnyArc>> }
   #[derive(Clone)] pub struct Context { inner: Arc<ContextInner> }
   impl fmt::Debug for Context { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Context").field("fiber_id", &self.inner.fiber.id()).field("generation", &self.inner.generation).finish() } }
@@ -490,7 +463,7 @@ impl_default_new!(RealmId, Context);
 impl Context {
   fwd_methods! {
     pub fn new() -> Self {
-      let root = Arc::new(RootState { runtime: Arc::new(RuntimeTracker::new()), services: Arc::new(ServiceRegistryInner::new()), components: Arc::new(ComponentRegistryInner::new()), events: Arc::new(EventBus::new()), observers: Arc::new(RuntimeObservers::new()), timeouts: RwLock::new(TimeoutConfig::default()), root_fiber: OnceLock::new(), admission_epoch: AtomicU64::new(0), active_apply: Arc::new(ActiveApplyTracker::new()) });
+      let root = Arc::new(RootState { runtime: Arc::new(RuntimeTracker::new()), services: Arc::new(ServiceRegistryInner::new()), components: Arc::new(ComponentRegistryInner::new()), events: Arc::new(EventBus::new()), observers: Arc::new(RuntimeObservers::new()), timeouts: RwLock::new(TimeoutConfig::default()), root_fiber: OnceLock::new(), admission_epoch: AtomicU64::new(0), active_apply: ActiveApplyTracker::new() });
       let rf = Fiber::new_root(Arc::clone(&root));
       let _ = root.root_fiber.set(rf.clone());
       Self::root_with_fiber(root, rf)
@@ -585,8 +558,8 @@ fwd_methods! {
   fn typed_check[S: Service](value: &(dyn Any + Send + Sync), ctx: &Context) -> bool { value.downcast_ref::<S>().is_some_and(|s| s.check(ctx)) }
   pub fn locate(ctx: &Context, name: &str) -> Option<Located> { let (fiber, optional) = check_admission_on(ctx, name)?; Some(Located { fiber, def_site: ctx.clone(), use_site: ctx.clone(), caller: ctx.clone(), optional }) }
   #[inline] fn wrap_value[T: Any + Send + Sync + 'static](name: &str, value: &AnyArc, def: &Context, use_site: Context) -> Result<Scoped<T>, AccessError> { Ok(Scoped::from_def(Arc::clone(value).downcast::<T>().map_err(|_| AccessError::type_mismatch(name, std::any::type_name::<T>()))?, def, use_site)) }
-  #[inline] fn wrap_slot_typed[S: Service](slot: &ServiceSlot, use_site: Context) -> Option<Result<Scoped<S>, AccessError>> {
-    match Arc::clone(&slot.value).downcast::<S>() {
+  #[inline] fn wrap_slot_typed[S: Service](slot: ServiceSlot, use_site: Context) -> Option<Result<Scoped<S>, AccessError>> {
+    match slot.value.downcast::<S>() {
       Ok(service) => (!(slot.check.is_some() && !service.check(&use_site))).then(|| Ok(Scoped::from_def(service, &slot.imp.ctx, use_site))),
       Err(val) => (!slot.check.is_some_and(|c| !c(val.as_ref(), &use_site))).then(|| Err(AccessError::type_mismatch(S::NAME, std::any::type_name::<S>()))),
     }
@@ -668,47 +641,69 @@ items! {
   #[derive(Clone, Debug)] pub struct Located { pub fiber: Option<Fiber>, pub def_site: Context, pub use_site: Context, pub caller: Context, pub optional: bool }
   #[derive(Clone)] struct ServiceSlot { imp: Arc<ServiceImpl>, value: AnyArc, check: Option<ValueCheckFn> }
   impl ServiceSlot { #[inline] fn allows(&self, ctx: &Context) -> bool { self.check.is_none_or(|c| c(self.value.as_ref(), ctx)) } }
-  #[derive(Clone, Default)] struct ServiceSlots { shared_typed: FastHashMap<TypeId, ServiceSlot>, isolated_typed: FastHashMap<(TypeId, RealmId), ServiceSlot>, named: FastHashMap<(u64, RealmId), ServiceSlot> }
+  #[derive(Default)] struct ServiceSlots { shared_typed: ShardedMap<TypeId, ServiceSlot>, isolated_typed: ShardedMap<(TypeId, RealmId), ServiceSlot>, named: ShardedMap<(u64, RealmId), ServiceSlot> }
   impl ServiceSlots {
-    fn insert_typed(&mut self, tid: TypeId, realm: RealmId, slot: ServiceSlot) { if realm.is_shared() { self.shared_typed.insert(tid, slot); } else { self.isolated_typed.insert((tid, realm), slot); } }
-    fn remove_typed_if_id(&mut self, tid: TypeId, realm: RealmId, imp_id: u64) {
-      if realm.is_shared() { if self.shared_typed.get(&tid).is_some_and(|s| s.imp.id == imp_id) { self.shared_typed.remove(&tid); } }
-      else if self.isolated_typed.get(&(tid, realm)).is_some_and(|s| s.imp.id == imp_id) { self.isolated_typed.remove(&(tid, realm)); }
+    fn insert_typed(&self, tid: TypeId, realm: RealmId, slot: ServiceSlot) -> Option<ServiceSlot> {
+      if realm.is_shared() { self.shared_typed.write_shard(&tid).insert(tid, slot) } else { self.isolated_typed.write_shard(&(tid, realm)).insert((tid, realm), slot) }
+    }
+    fn remove_typed_if_id(&self, tid: TypeId, realm: RealmId, imp_id: u64) -> Option<ServiceSlot> {
+      if realm.is_shared() {
+        let mut shard = self.shared_typed.write_shard(&tid);
+        shard.get(&tid).is_some_and(|s| s.imp.id == imp_id).then(|| shard.remove(&tid)).flatten()
+      } else {
+        let key = (tid, realm);
+        let mut shard = self.isolated_typed.write_shard(&key);
+        shard.get(&key).is_some_and(|s| s.imp.id == imp_id).then(|| shard.remove(&key)).flatten()
+      }
     }
   }
-  struct NameInterner { next_id: AtomicU64, to_id: ArcSwap<FastHashMap<Cow<'static, str>, u64>>, write_lock: Mutex<()> }
+  struct NameInterner { next_id: AtomicU64, count: AtomicUsize, to_id: ShardedMap<Cow<'static, str>, u64> }
   impl NameInterner {
-    fn new() -> Self { Self { next_id: AtomicU64::new(1), to_id: ArcSwap::from_pointee(FastHashMap::default()), write_lock: Mutex::new(()) } }
-    #[inline] fn lookup(&self, name: &str) -> Option<u64> { self.to_id.load().get(name).copied() }
+    fn new() -> Self { Self { next_id: AtomicU64::new(1), count: AtomicUsize::new(0), to_id: ShardedMap::default() } }
+    #[inline] fn len(&self) -> usize { self.count.load(Ordering::Acquire) }
+    #[inline] fn lookup(&self, name: &str) -> Option<u64> { self.to_id.read_shard(name).get(name).copied() }
     fn intern(&self, name: Cow<'static, str>) -> u64 {
-      if let Some(id) = self.lookup(&name) { return id; }
-      let _g = lock(&self.write_lock);
-      let cur = self.to_id.load();
-      if let Some(&id) = cur.get(name.as_ref()) { return id; }
+      if let Some(id) = self.lookup(name.as_ref()) { return id; }
+      let mut shard = self.to_id.write_shard(name.as_ref());
+      if let Some(&id) = shard.get(name.as_ref()) { return id; }
       let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-      let mut next = (**cur).clone();
-      next.insert(name, id);
-      self.to_id.store(Arc::new(next));
+      shard.insert(name, id);
+      self.count.fetch_add(1, Ordering::Release);
       id
     }
   }
   #[derive(Clone)] struct CachedServiceEntry { optional: bool, ancestor: Option<Arc<FiberLiveness>> }
-  #[derive(Clone, Default)] struct FiberServiceCache { service_epoch: u64, admission_epoch: u64, entries: FastHashMap<(TypeId, u64), CachedServiceEntry> }
+  #[derive(Default)] struct FiberServiceCache { admission_epoch: u64, entries: FastHashMap<(TypeId, u64), CachedServiceEntry> }
   type RealmWatchers = FastHashMap<RealmId, FastHashMap<u64, Weak<FiberInner>>>;
   type ContenderBucket = FastHashMap<u64, (Fiber, u64)>;
-  struct ServiceRegistryInner { interner: NameInterner, slots: ArcSwap<ServiceSlots>, slots_write: Mutex<()>, service_epoch: AtomicU64, contenders: Mutex<FastHashMap<(u64, RealmId), ContenderBucket>>, watchers: RwLock<FastHashMap<u64, RealmWatchers>> }
+  struct ServiceRegistryInner { interner: NameInterner, slots: ServiceSlots, slots_write: Mutex<()>, contenders: Mutex<FastHashMap<(u64, RealmId), ContenderBucket>>, watchers: RwLock<FastHashMap<u64, RealmWatchers>> }
 }
 impl ServiceRegistryInner {
   fwd_methods! {
-    fn new() -> Self { Self { interner: NameInterner::new(), slots: ArcSwap::from_pointee(ServiceSlots::default()), slots_write: Mutex::new(()), service_epoch: AtomicU64::new(1), contenders: Mutex::new(FastHashMap::default()), watchers: RwLock::new(FastHashMap::default()) } }
-    #[inline] fn bump_epoch(&self) { self.service_epoch.fetch_add(1, Ordering::Release); }
+    fn new() -> Self { Self { interner: NameInterner::new(), slots: ServiceSlots::default(), slots_write: Mutex::new(()), contenders: Mutex::new(FastHashMap::default()), watchers: RwLock::new(FastHashMap::default()) } }
     #[inline] fn lookup_name_id(&self, name: &str) -> Option<u64> { self.interner.lookup(name) }
     fn watcher_bucket_count(&self) -> usize { read(&self.watchers).len() }
     fn register_watchers(&self, fiber: &Fiber, ctx: &Context, inject: &Inject) { self.update_watchers(fiber, ctx, &Inject::empty(), inject) }
-    #[inline] fn find_slot_typed['a, S: Service](table: &'a ServiceSlots, interner: &NameInterner, realm: RealmId) -> Option<&'a ServiceSlot> { (if realm.is_shared() { table.shared_typed.get(&TypeId::of::<S>()) } else { table.isolated_typed.get(&(TypeId::of::<S>(), realm)) }).or_else(|| table.named.get(&(interner.lookup(S::NAME)?, realm))) }
-    #[inline] fn get_slot_named(&self, name: &str, realm: RealmId, check_ctx: &Context) -> Option<ServiceSlot> { self.slots.load().named.get(&(self.interner.lookup(name)?, realm)).filter(|s| s.allows(check_ctx)).cloned() }
+    #[inline] fn find_slot_typed[S: Service](&self, realm: RealmId) -> Option<ServiceSlot> {
+      let typed = if realm.is_shared() {
+        let tid = TypeId::of::<S>();
+        self.slots.shared_typed.read_shard(&tid).get(&tid).cloned()
+      } else {
+        let key = (TypeId::of::<S>(), realm);
+        self.slots.isolated_typed.read_shard(&key).get(&key).cloned()
+      };
+      typed.or_else(|| {
+        let key = (self.interner.lookup(S::NAME)?, realm);
+        self.slots.named.read_shard(&key).get(&key).cloned()
+      })
+    }
+    #[inline] fn get_slot_named(&self, name: &str, realm: RealmId, check_ctx: &Context) -> Option<ServiceSlot> {
+      let key = (self.interner.lookup(name)?, realm);
+      let slot = self.slots.named.read_shard(&key).get(&key).cloned()?;
+      slot.allows(check_ctx).then_some(slot)
+    }
     fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> { self.get_slot_named(name, ctx.realm_id(name), ctx).map(|s| s.imp) }
-    #[inline] fn get_for[S: Service](&self, ctx: &Context) -> Option<Scoped<S>> { wrap_slot_typed::<S>(Self::find_slot_typed::<S>(&self.slots.load(), &self.interner, ctx.realm_id(S::NAME))?, ctx.clone())?.ok() }
+    #[inline] fn get_for[S: Service](&self, ctx: &Context) -> Option<Scoped<S>> { wrap_slot_typed::<S>(self.find_slot_typed::<S>(ctx.realm_id(S::NAME))?, ctx.clone())?.ok() }
     fn prune_watchers_locked(watchers: &mut FastHashMap<u64, RealmWatchers>, nid: u64, realm: RealmId, mut keep: impl FnMut(u64, &Weak<FiberInner>) -> bool) {
       if let Some(by_realm) = watchers.get_mut(&nid) {
         if let Some(b) = by_realm.get_mut(&realm) { b.retain(|&fid, w| keep(fid, w)); if b.is_empty() { by_realm.remove(&realm); } }
@@ -733,7 +728,9 @@ impl ServiceRegistryInner {
       for name in inject.keys() { if let Some(nid) = self.interner.lookup(name) { Self::prune_watchers_locked(&mut watchers, nid, ctx.realm_id(name), |id, _| id != fiber_id); } }
     }
     fn wake_contenders_if_vacant(&self, name_id: u64, realm: RealmId) {
-      if !self.slots.load().named.contains_key(&(name_id, realm)) && let Some(cs) = lock(&self.contenders).remove(&(name_id, realm)) {
+      let key = (name_id, realm);
+      let vacant = !self.slots.named.read_shard(&key).contains_key(&key);
+      if vacant && let Some(cs) = lock(&self.contenders).remove(&key) {
         for (fiber, generation) in cs.into_values() { fiber.wake_as_contender(generation); }
       }
     }
@@ -752,24 +749,24 @@ impl ServiceRegistryInner {
       }
       if has_dead { Self::prune_watchers_locked(&mut write(&self.watchers), name_id, realm, |_, w| w.strong_count() > 0); }
       if !candidates.is_empty() {
-        let slot = self.slots.load().named.get(&(name_id, realm)).cloned();
+        let key = (name_id, realm);
+        let slot = self.slots.named.read_shard(&key).get(&key).cloned();
         for fiber in candidates { fiber.on_slot_changed(name, slot.as_ref().is_some_and(|s| s.allows(&fiber.ctx())), force_reeval); }
       }
       if ctx.has_hooks_of::<ServiceEvent>() { let _ = ctx.events().emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm }); }
     }
     fn unregister_impl(&self, imp: &Arc<ServiceImpl>) -> bool {
       let named_key = (imp.name_id, imp.isolate);
-      let (removed, _old) = {
+      let (removed, _old_named, _old_typed) = {
         let _g = lock(&self.slots_write);
-        let cur = self.slots.load();
-        if cur.named.get(&named_key).is_some_and(|s| s.imp.id == imp.id) {
-          let mut next = (**cur).clone();
-          next.named.remove(&named_key);
-          if let Some(tid) = imp.state.load().typed_key { next.remove_typed_if_id(tid, imp.isolate, imp.id); }
-          let old = self.slots.swap(Arc::new(next));
-          self.bump_epoch();
-          (true, Some(old))
-        } else { (false, None) }
+        let old_named = {
+          let mut shard = self.slots.named.write_shard(&named_key);
+          shard.get(&named_key).is_some_and(|s| s.imp.id == imp.id).then(|| shard.remove(&named_key)).flatten()
+        };
+        if old_named.is_some() {
+          let old_typed = imp.state.load().typed_key.and_then(|tid| self.slots.remove_typed_if_id(tid, imp.isolate, imp.id));
+          (true, old_named, old_typed)
+        } else { (false, None, None) }
       };
       imp.ctx.fiber().remove_provision(imp.id);
       if removed {
@@ -782,23 +779,20 @@ impl ServiceRegistryInner {
     #[inline] fn service_for[S: Service](&self, ctx: &Context) -> Result<Scoped<S>, AccessError> {
       let fiber = ctx.fiber();
       if fiber.is_root() {
-        let table = self.slots.load();
-        let slot = Self::find_slot_typed::<S>(&table, &self.interner, ctx.realm_id(S::NAME)).ok_or_else(|| AccessError::not_provided(S::NAME))?;
+        let slot = self.find_slot_typed::<S>(ctx.realm_id(S::NAME)).ok_or_else(|| AccessError::not_provided(S::NAME))?;
         return wrap_slot_typed::<S>(slot, ctx.clone()).unwrap_or_else(|| Err(AccessError::not_provided(S::NAME)));
       }
-      let ((realm, iso_ver), svc_epoch, adm_epoch) = (ctx.realm_and_version(S::NAME), self.service_epoch.load(Ordering::Acquire), ctx.root_admission_epoch());
+      let ((realm, iso_ver), adm_epoch) = (ctx.realm_and_version(S::NAME), ctx.root_admission_epoch());
       let cache_key = (TypeId::of::<S>(), iso_ver);
-      let cache = fiber.service_cache_load();
-      if cache.service_epoch == svc_epoch && cache.admission_epoch == adm_epoch && let Some(entry) = cache.entries.get(&cache_key) {
-        let active = entry.optional || entry.ancestor.as_ref().map_or_else(|| fiber.is_running_or_unloading(), |a| a.is_running_or_unloading());
-        drop(cache);
-        if active && let Some(slot) = Self::find_slot_typed::<S>(&self.slots.load(), &self.interner, realm) && let Some(res) = wrap_slot_typed::<S>(slot, ctx.clone()) { return res; }
-      } else { drop(cache); }
-      let slot = Self::find_slot_typed::<S>(&self.slots.load(), &self.interner, realm).filter(|s| s.allows(ctx)).cloned();
+      if fiber.cached_service_active(adm_epoch, cache_key) == Some(true)
+        && let Some(slot) = self.find_slot_typed::<S>(realm)
+        && let Some(res) = wrap_slot_typed::<S>(slot, ctx.clone())
+      { return res; }
+      let slot = self.find_slot_typed::<S>(realm).filter(|s| s.allows(ctx));
       let (scoped, cacheable) = self.resolve_non_root::<S>(ctx, S::NAME, realm, slot)?;
-      if let Some((adm_fiber, optional)) = cacheable && self.service_epoch.load(Ordering::Acquire) == svc_epoch && ctx.root_admission_epoch() == adm_epoch {
+      if let Some((adm_fiber, optional)) = cacheable && ctx.root_admission_epoch() == adm_epoch {
         let ancestor = adm_fiber.filter(|f| f.id() != fiber.id()).map(|f| f.liveness_handle());
-        fiber.store_service_cache(svc_epoch, adm_epoch, cache_key, CachedServiceEntry { optional, ancestor });
+        fiber.store_service_cache(adm_epoch, cache_key, CachedServiceEntry { optional, ancestor });
       }
       Ok(scoped)
     }
@@ -813,7 +807,7 @@ pub struct ServiceRegistry {
 impl ServiceRegistry {
   fwd_methods! {
     pub fn events(&self) -> EventEmitter { self.ctx.events() }
-    #[doc(hidden)] pub fn interned_name_count(&self) -> usize { self.inner.interner.to_id.load().len() }
+    #[doc(hidden)] pub fn interned_name_count(&self) -> usize { self.inner.interner.len() }
     pub fn on_service[F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static](&self, l: F) -> Result<Disposable, CoreError> { self.ctx.events().on::<ServiceEvent, _>(l, EventOptions::default()) }
     #[inline] pub fn service[S: Service](&self) -> Result<Scoped<S>, AccessError> { self.inner.service_for::<S>(&self.ctx) }
     #[inline] pub fn get[S: Service](&self) -> Option<Scoped<S>> { self.inner.get_for::<S>(&self.ctx) }
@@ -827,29 +821,28 @@ impl ServiceRegistry {
       self.inner.resolve_non_root::<T>(&self.ctx, name, realm, slot).map(|(s, _)| s)
     }
     pub fn notify(&self, names: &[&str]) {
-      if !names.is_empty() { self.inner.bump_epoch(); }
       for &n in names { if let Some(nid) = self.inner.interner.lookup(n) { self.inner.notify_service_change(&self.ctx, n, nid, self.ctx.realm_id(n), true); } }
     }
     pub fn set[S: Service](&self, value: Arc<S>) -> Result<(), AccessError> {
       let (name, tid, realm) = (S::NAME, TypeId::of::<S>(), self.ctx.realm_id(S::NAME));
       let name_id = self.inner.interner.lookup(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
       let val: AnyArc = value;
-      let (_old_val, _old_table) = {
+      let (_old_val, _old_named, _old_typed, _prev_typed) = {
         let _g = lock(&self.inner.slots_write);
-        let cur = self.inner.slots.load();
         let named_key = (name_id, realm);
-        let ex = cur.named.get(&named_key).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
-        if ex.imp.ctx.fiber().id() != self.ctx.fiber().id() { return Err(AccessError::cannot_set_in_multiple_fibers(name)); }
-        let imp = Arc::clone(&ex.imp);
-        let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key: Some(tid) }));
-        let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check: Some(typed_check::<S>) };
-        let mut next = (**cur).clone();
-        next.named.insert(named_key, updated.clone());
-        if let Some(old_tid) = old.typed_key && old_tid != tid { next.remove_typed_if_id(old_tid, realm, imp.id); }
-        next.insert_typed(tid, realm, updated);
-        let old_table = self.inner.slots.swap(Arc::new(next));
-        self.inner.bump_epoch();
-        (old, old_table)
+        let (imp, old, updated, old_named) = {
+          let mut shard = self.inner.slots.named.write_shard(&named_key);
+          let ex = shard.get(&named_key).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
+          if ex.imp.ctx.fiber().id() != self.ctx.fiber().id() { return Err(AccessError::cannot_set_in_multiple_fibers(name)); }
+          let imp = Arc::clone(&ex.imp);
+          let old = imp.state.swap(Arc::new(ServiceImplState { value: Arc::clone(&val), typed_key: Some(tid) }));
+          let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check: Some(typed_check::<S>) };
+          let old_named = shard.insert(named_key, updated.clone());
+          (imp, old, updated, old_named)
+        };
+        let old_typed = old.typed_key.filter(|&old_tid| old_tid != tid).and_then(|old_tid| self.inner.slots.remove_typed_if_id(old_tid, realm, imp.id));
+        let prev_typed = self.inner.slots.insert_typed(tid, realm, updated);
+        (old, old_named, old_typed, prev_typed)
       };
       self.inner.notify_service_change(&self.ctx, name, name_id, realm, true);
       Ok(())
@@ -860,23 +853,23 @@ impl ServiceRegistry {
       let imp = ServiceImpl::new(name.clone(), name_id, typed_key, Arc::clone(&value), owner.clone(), realm);
       let (slot, inner, owner_e, label) = (ServiceSlot { imp: Arc::clone(&imp), value, check }, Arc::clone(&self.inner), owner.clone(), name.clone());
       owner.fiber().effect_in_context(&owner, move || {
-        {
+        let _old_typed = {
           let _g = lock(&inner.slots_write);
-          let cur = inner.slots.load();
           let named_key = (name_id, realm);
-          if let Some(ex) = cur.named.get(&named_key) {
-            if ex.imp.ctx.fiber().id() != owner_e.fiber().id() && !owner_e.fiber().is_root() {
+          let existing = {
+            let mut shard = inner.slots.named.write_shard(&named_key);
+            if let Some(ex) = shard.get(&named_key) { Some(Arc::clone(&ex.imp)) }
+            else { shard.insert(named_key, slot.clone()); None }
+          };
+          if let Some(ex_imp) = existing {
+            if ex_imp.ctx.fiber().id() != owner_e.fiber().id() && !owner_e.fiber().is_root() {
               let f = owner_e.fiber().clone();
               lock(&inner.contenders).entry(named_key).or_default().insert(f.id(), (f, owner_e.generation()));
             }
-            return Err(AccessError::already_registered(name.as_ref(), &ex.imp.ctx.fiber().name()).into());
+            return Err(AccessError::already_registered(name.as_ref(), &ex_imp.ctx.fiber().name()).into());
           }
-          let mut next = (**cur).clone();
-          next.named.insert(named_key, slot.clone());
-          if let Some(tid) = typed_key { next.insert_typed(tid, realm, slot); }
-          inner.slots.store(Arc::new(next));
-          inner.bump_epoch();
-        }
+          typed_key.and_then(|tid| inner.slots.insert_typed(tid, realm, slot))
+        };
         owner_e.fiber().add_provision(Arc::clone(&imp));
         inner.notify_service_change(&owner_e, &name, name_id, realm, false);
         let (inner_d, imp_d) = (Arc::clone(&inner), Arc::clone(&imp));
@@ -1235,7 +1228,7 @@ items! {
     #[inline] fn set_state(&self, state: FiberState) { let _ = self.0.try_update(Ordering::Release, Ordering::Relaxed, |cur| Some((cur & Self::DISPOSED_BIT) | (state as u8))); }
     #[inline] fn is_running_or_unloading(&self) -> bool { let raw = self.0.load(Ordering::Acquire); let state = FiberState::from_u8(raw & Self::STATE_MASK); ((raw & Self::DISPOSED_BIT) == 0 && matches!(state, FiberState::Loading | FiberState::Active | FiberState::Updating)) || state == FiberState::Unloading }
   }
-  struct FiberInner { id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, events: OnceLock<Arc<EventBus>>, tasks: TaskTracker, liveness: Arc<FiberLiveness>, wake: Waiters, settle_waiters: Waiters, active_update: Mutex<Option<Arc<Mutex<AnyArc>>>>, service_cache: ArcSwap<FiberServiceCache>, service_cache_write: Mutex<()>, data: RwLock<FiberData> }
+  struct FiberInner { id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, events: OnceLock<Arc<EventBus>>, tasks: TaskTracker, liveness: Arc<FiberLiveness>, wake: Waiters, settle_waiters: Waiters, active_update: Mutex<Option<Arc<Mutex<AnyArc>>>>, service_cache: RwLock<FiberServiceCache>, data: RwLock<FiberData> }
   impl FiberInner { fn remove_disposable(&self, key: Key, id: u64) { let mut d = write(&self.data); if d.disposables.get(key).is_some_and(|e| e.id == id) { d.disposables.remove(key); } } }
   #[derive(Clone)] pub struct Fiber { inner: Arc<FiberInner> }
   impl fmt::Debug for Fiber { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("Fiber").field("id", &self.id()).field("name", &self.name()).field("state", &self.state()).finish() } }
@@ -1245,10 +1238,13 @@ items! {
 
 impl Fiber {
   fwd_methods! {
-    fn build(id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, data: FiberData) -> Self { let st = data.state as u8; Self { inner: Arc::new(FiberInner { id, is_root, root, options, events: OnceLock::new(), tasks: TaskTracker::new(), liveness: Arc::new(FiberLiveness(AtomicU8::new(st))), wake: Waiters::new(), settle_waiters: Waiters::new(), active_update: Mutex::new(None), service_cache: ArcSwap::from_pointee(FiberServiceCache::default()), service_cache_write: Mutex::new(()), data: RwLock::new(data) }) } }
+    fn build(id: u64, is_root: bool, root: Arc<RootState>, options: FiberOptions, data: FiberData) -> Self { let st = data.state as u8; Self { inner: Arc::new(FiberInner { id, is_root, root, options, events: OnceLock::new(), tasks: TaskTracker::new(), liveness: Arc::new(FiberLiveness(AtomicU8::new(st))), wake: Waiters::new(), settle_waiters: Waiters::new(), active_update: Mutex::new(None), service_cache: RwLock::new(FiberServiceCache::default()), data: RwLock::new(data) }) } }
     #[inline] fn liveness_handle(&self) -> Arc<FiberLiveness> { Arc::clone(&self.inner.liveness) }
-    #[inline] fn service_cache_load(&self) -> arc_swap::Guard<Arc<FiberServiceCache>> { self.inner.service_cache.load() }
-    fn invalidate_service_cache(&self) { if !self.inner.service_cache.load().entries.is_empty() { let _g = lock(&self.inner.service_cache_write); self.inner.service_cache.store(Arc::new(FiberServiceCache::default())); } }
+    #[inline] fn cached_service_active(&self, admission_epoch: u64, key: (TypeId, u64)) -> Option<bool> {
+      let cache = read(&self.inner.service_cache);
+      (cache.admission_epoch == admission_epoch).then(|| cache.entries.get(&key).map(|entry| entry.optional || entry.ancestor.as_ref().map_or_else(|| self.is_running_or_unloading(), |a| a.is_running_or_unloading()))).flatten()
+    }
+    fn invalidate_service_cache(&self) { if !read(&self.inner.service_cache).entries.is_empty() { write(&self.inner.service_cache).entries.clear(); } }
     fn new_root(root: Arc<RootState>) -> Self { Self::build(0, true, root, FiberOptions::default(), FiberData { state: FiberState::Active, generation: 1, config: Some(Arc::new(())), ..FiberData::default() }) }
     #[inline] pub fn id(&self) -> u64 { self.inner.id }
     #[inline] pub fn is_root(&self) -> bool { self.inner.is_root }
@@ -1284,12 +1280,10 @@ impl Fiber {
     fn attach_disposable_locked(&self, d: &mut FiberData, gen_id: u64, entry: &Arc<EffectEntry>) -> bool { if d.is_running() && (self.is_root() || d.generation == gen_id) { entry.set_owner_key(d.disposables.push_back(Arc::clone(entry))); true } else { false } }
     async fn unload_and_cleanup(&self) -> Result<(), CoreError> { self.set_state(FiberState::Unloading); self.cleanup_effects_and_deps().await }
     fn post_update_outcome(&self) -> Result<(), CoreError> { let d = read(&self.inner.data); if d.disposed { Err(FiberError::new(FiberErrorCode::Disposed).into()) } else if let Some(err) = &d.failure { Err(err.clone()) } else { Ok(()) } }
-    fn store_service_cache(&self, service_epoch: u64, admission_epoch: u64, key: (TypeId, u64), entry: CachedServiceEntry) {
-      let _g = lock(&self.inner.service_cache_write);
-      let cur = self.inner.service_cache.load();
-      let mut next = if cur.service_epoch == service_epoch && cur.admission_epoch == admission_epoch { (**cur).clone() } else { FiberServiceCache { service_epoch, admission_epoch, entries: FastHashMap::default() } };
-      next.entries.insert(key, entry);
-      self.inner.service_cache.store(Arc::new(next));
+    fn store_service_cache(&self, admission_epoch: u64, key: (TypeId, u64), entry: CachedServiceEntry) {
+      let mut cache = write(&self.inner.service_cache);
+      if cache.admission_epoch != admission_epoch { cache.admission_epoch = admission_epoch; cache.entries.clear(); }
+      cache.entries.insert(key, entry);
     }
     fn new_child(parent: Context, runtime: Arc<ComponentRuntime>, config: AnyArc, inject: Inject, options: FiberOptions) -> Self {
       let f = Self::build(NEXT_FIBER_ID.fetch_add(1, Ordering::Relaxed), false, parent.root_state_arc(), options, FiberData { state: FiberState::Pending, config: Some(config), inject, runtime: Some(runtime), parent: Some(parent.clone()), ..FiberData::default() });

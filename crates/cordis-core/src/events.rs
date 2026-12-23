@@ -2,11 +2,11 @@
 
 use crate::chain::{Chain, Key};
 use crate::error::{AggregateError, CoreError};
-use crate::fast_hash::FastHashMap;
+use crate::fast_hash::{FastHashMap, ShardedMap};
 use crate::lock::lock;
 use crate::runtime::{Context, Disposable, EffectOutput, WeakDisposable};
 use crate::{catch_async_res, catch_sync};
-use arc_swap::{ArcSwap, ArcSwapOption};
+use arc_swap::ArcSwapOption;
 use futures_util::future::{BoxFuture, join_all, ready};
 use std::any::{Any, TypeId, type_name};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -149,31 +149,29 @@ items! {
   #[derive(Default)] struct BucketSnapshot { entries: Arc<[Arc<HookEntry>]>, typed: Option<ArcAny>, mixed: bool }
   #[derive(Default)] struct BucketCellInner { count: AtomicUsize, snapshot: ArcSwapOption<BucketSnapshot> }
   type BucketCell = Arc<BucketCellInner>;
-  #[derive(Clone, Default)] struct TopicIndex { by_type: FastHashMap<TypeId, BucketCell>, by_name: FastHashMap<Arc<str>, BucketCell> }
+  #[derive(Default)] struct TopicIndex { by_type: ShardedMap<TypeId, BucketCell>, by_name: ShardedMap<Arc<str>, BucketCell> }
   struct EventBucket { name: Arc<str>, cell: BucketCell, entries: Chain<Arc<HookEntry>>, cached: Option<Arc<BucketSnapshot>>, types: Vec<TypeId> }
   impl EventBucket { fn invalidate(&mut self) { if self.cached.take().is_some() { self.cell.snapshot.store(None); } } }
   enum TypedLookup<F> { Empty, Typed(Arc<Vec<TypedSlot<F>>>), Mixed(Arc<[Arc<HookEntry>]>) }
   #[derive(Default)] struct BusState { buckets: Chain<EventBucket>, by_type: FastHashMap<TypeId, Key>, by_name: FastHashMap<Arc<str>, Key> }
-  #[derive(Default)] pub(crate) struct EventBus { total_hooks: AtomicUsize, index: ArcSwap<TopicIndex>, state: Mutex<BusState> }
+  #[derive(Default)] pub(crate) struct EventBus { total_hooks: AtomicUsize, index: TopicIndex, state: Mutex<BusState> }
 }
 impl EventBus {
   fwd_methods! {
     pub(crate) fn new() -> Self { Self::default() }
     #[inline] fn is_empty(&self) -> bool { self.total_hooks.load(Ordering::Acquire) == 0 }
     fn index_bucket_locked(&self, bucket: &EventBucket, is_new: bool, new_tid: Option<TypeId>) {
-      if !is_new && new_tid.is_none() { return; }
-      let mut next = (**self.index.load()).clone();
-      if is_new { next.by_name.insert(Arc::clone(&bucket.name), Arc::clone(&bucket.cell)); }
-      if let Some(tid) = new_tid { next.by_type.insert(tid, Arc::clone(&bucket.cell)); }
-      self.index.store(Arc::new(next));
+      if is_new { self.index.by_name.write_shard(bucket.name.as_ref()).insert(Arc::clone(&bucket.name), Arc::clone(&bucket.cell)); }
+      if let Some(tid) = new_tid { self.index.by_type.write_shard(&tid).insert(tid, Arc::clone(&bucket.cell)); }
     }
     fn bind_type(st: &mut BusState, tid: TypeId, k: Key) -> Option<TypeId> {
       st.by_type.insert(tid, k).is_none().then(|| { if let Some(b) = st.buckets.get_mut(k) { b.types.push(tid); } tid })
     }
     #[inline] pub(crate) fn listener_count_of[E: EventKey](&self) -> usize {
       if self.is_empty() { return 0; }
-      let idx = self.index.load();
-      idx.by_type.get(&TypeId::of::<E>()).or_else(|| idx.by_name.get(E::NAME)).map_or(0, |c| c.count.load(Ordering::Acquire))
+      let tid = TypeId::of::<E>();
+      if let Some(count) = self.index.by_type.read_shard(&tid).get(&tid).map(|c| c.count.load(Ordering::Acquire)) { return count; }
+      self.index.by_name.read_shard(E::NAME).get(E::NAME).map_or(0, |c| c.count.load(Ordering::Acquire))
     }
     fn insert(&self, tid: TypeId, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Key, Key) {
       let mut st = lock(&self.state);
@@ -214,21 +212,19 @@ impl EventBus {
           if let Some(b) = st.buckets.remove(bkey) { b.cell.count.fetch_sub(count, Ordering::Release); st.by_name.remove(&b.name); b.types.iter().for_each(|tid| _ = st.by_type.remove(tid)); emptied.push(b); }
         } else if let Some(b) = st.buckets.get_mut(bkey) { b.cell.count.fetch_sub(count, Ordering::Release); b.invalidate(); }
       }
-      if !emptied.is_empty() {
-        let mut next = (**self.index.load()).clone();
-        for b in emptied { b.cell.snapshot.store(None); next.by_name.remove(&b.name); b.types.into_iter().for_each(|tid| _ = next.by_type.remove(&tid)); }
-        self.index.store(Arc::new(next));
+      for b in emptied {
+        b.cell.snapshot.store(None);
+        self.index.by_name.write_shard(b.name.as_ref()).remove(b.name.as_ref());
+        b.types.into_iter().for_each(|tid| _ = self.index.by_type.write_shard(&tid).remove(&tid));
       }
       self.total_hooks.fetch_sub(removed, Ordering::Release);
     }
     #[inline] fn typed_snapshot[E: EventKey, F: Clone + Send + Sync + 'static](&self) -> TypedLookup<F> {
       if self.is_empty() { return TypedLookup::Empty; }
       let tid = TypeId::of::<E>();
-      {
-        let idx = self.index.load();
-        if let Some(cell) = idx.by_type.get(&tid) { if let Some(s) = cell.snapshot.load().as_deref() && let Some(hit) = try_cached::<F>(s) { return hit; } }
-        else if !idx.by_name.contains_key(E::NAME) { return TypedLookup::Empty; }
-      }
+      let fast_cell = self.index.by_type.read_shard(&tid).get(&tid).cloned();
+      if let Some(cell) = fast_cell { if let Some(s) = cell.snapshot.load().as_deref() && let Some(hit) = try_cached::<F>(s) { return hit; } }
+      else if !self.index.by_name.read_shard(E::NAME).contains_key(E::NAME) { return TypedLookup::Empty; }
       let mut st = lock(&self.state);
       let mut new_tid = None;
       let Some(bkey) = st.by_type.get(&tid).copied().or_else(|| { let k = *st.by_name.get(E::NAME)?; new_tid = Self::bind_type(&mut st, tid, k); Some(k) }) else { return TypedLookup::Empty; };
@@ -279,7 +275,7 @@ impl EventEmitter {
     pub(crate) fn new(ctx: Context, bus: Arc<EventBus>) -> Self { Self { ctx, bus } }
     pub fn for_context(&self, ctx: &Context) -> Self { Self { ctx: ctx.clone(), bus: Arc::clone(&self.bus) } }
     pub fn has_hooks(&self, name: &str) -> bool { self.listener_count(name) > 0 }
-    pub fn listener_count(&self, name: &str) -> usize { if self.bus.is_empty() { 0 } else { self.bus.index.load().by_name.get(name).map_or(0, |c| c.count.load(Ordering::Acquire)) } }
+    pub fn listener_count(&self, name: &str) -> usize { if self.bus.is_empty() { 0 } else { self.bus.index.by_name.read_shard(name).get(name).map_or(0, |c| c.count.load(Ordering::Acquire)) } }
     #[inline] pub fn has_hooks_of[E: EventKey](&self) -> bool { self.bus.listener_count_of::<E>() > 0 }
     #[inline] pub fn listener_count_of[E: EventKey](&self) -> usize { self.bus.listener_count_of::<E>() }
     pub fn on[E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static](&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> { self.reg_sync::<E, F>(l, o, false) }

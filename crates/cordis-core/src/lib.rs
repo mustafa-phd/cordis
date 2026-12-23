@@ -156,8 +156,10 @@ pub mod chain {
 }
 
 pub(crate) mod fast_hash {
+  use crate::lock::{read, write};
   use std::collections::HashMap;
-  use std::hash::{BuildHasherDefault, Hasher};
+  use std::hash::{BuildHasherDefault, Hash, Hasher};
+  use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
   #[derive(Default)]
   pub(crate) struct FastHasher(u64);
@@ -175,6 +177,26 @@ pub(crate) mod fast_hash {
     }
   }
   pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+  pub(crate) struct ShardedMap<K, V, const N: usize = 16>([RwLock<FastHashMap<K, V>>; N]);
+  impl<K, V, const N: usize> Default for ShardedMap<K, V, N> {
+    fn default() -> Self {
+      const { assert!(N.is_power_of_two()) };
+      Self(std::array::from_fn(|_| RwLock::new(FastHashMap::default())))
+    }
+  }
+  impl<K, V, const N: usize> ShardedMap<K, V, N> {
+    fwd_methods! {
+      #[inline] fn shard_of[Q: Hash + ?Sized](&self, key: &Q) -> &RwLock<FastHashMap<K, V>> {
+        let mut h = FastHasher::default();
+        key.hash(&mut h);
+        let h = h.finish();
+        &self.0[((h ^ (h >> 32)) as usize) & (N - 1)]
+      }
+      #[inline] pub(crate) fn read_shard[Q: Hash + ?Sized](&self, key: &Q) -> RwLockReadGuard<'_, FastHashMap<K, V>> { read(self.shard_of(key)) }
+      #[inline] pub(crate) fn write_shard[Q: Hash + ?Sized](&self, key: &Q) -> RwLockWriteGuard<'_, FastHashMap<K, V>> { write(self.shard_of(key)) }
+    }
+  }
 }
 
 fwd_methods! {

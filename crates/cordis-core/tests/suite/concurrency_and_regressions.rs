@@ -1272,3 +1272,325 @@ fn multi_topic_insert_remove_once_and_concurrent_mutations() {
   assert!(!root.has_hooks_of::<TopicGamma>());
   d_re.dispose_sync().unwrap();
 }
+
+// ============================================================================
+// Sharded maps, admission cache preservation, and thread-local ActiveApplyTracker
+// ============================================================================
+
+#[tokio::test]
+async fn unrelated_set_and_notify_preserve_cached_admission_and_semantics() {
+  let root = Context::new();
+  let d_alpha = root.provide(Arc::new(AlphaService(1))).unwrap();
+  let _d_beta = root.provide(Arc::new(BetaService(10))).unwrap();
+  let _d_gate = root.provide(Arc::new(GateSvc { allow: true, tag: "open" })).unwrap();
+
+  let iso_root = root.isolate::<AlphaService>(Some(RealmId::new()));
+  let _d_iso_alpha = iso_root.provide(Arc::new(AlphaService(100))).unwrap();
+
+  let f_alpha = root.use_component(noop_component("cached-alpha").with_inject([AlphaService::NAME, GateSvc::NAME])).unwrap();
+  let f_iso = iso_root.use_component(noop_component("cached-iso-alpha").with_inject([AlphaService::NAME])).unwrap();
+  f_alpha.await_active().await.unwrap();
+  f_iso.await_active().await.unwrap();
+
+  // Warm per-fiber admission caches.
+  let alpha_ctx = f_alpha.ctx();
+  let iso_ctx = f_iso.ctx();
+  assert_eq!(alpha_ctx.service::<AlphaService>().unwrap().0, 1);
+  assert_eq!(alpha_ctx.service::<GateSvc>().unwrap().tag, "open");
+  assert_eq!(iso_ctx.service::<AlphaService>().unwrap().0, 100);
+
+  // Concurrent reads of cached AlphaService while unrelated BetaService is repeatedly set() and notify()d.
+  let stop = Arc::new(AtomicBool::new(false));
+  let stop_r = Arc::clone(&stop);
+  let reader_ctx = alpha_ctx.clone();
+  let reader_iso = iso_ctx.clone();
+  let reader = thread::spawn(move || {
+    let mut reads = 0usize;
+    while !stop_r.load(Ordering::Relaxed) || reads < 500 {
+      assert_eq!(reader_ctx.service::<AlphaService>().unwrap().0, 1);
+      assert_eq!(reader_iso.service::<AlphaService>().unwrap().0, 100);
+      reads += 1;
+    }
+    reads
+  });
+
+  for i in 11..111u32 {
+    root.set_service(Arc::new(BetaService(i))).unwrap();
+    root.services().notify(&[BetaService::NAME]);
+  }
+  stop.store(true, Ordering::Relaxed);
+  assert!(reader.join().unwrap() >= 500);
+
+  // Live slot reload on cache hit: set() on AlphaService updates visible value without breaking isolation.
+  root.set_service(Arc::new(AlphaService(2))).unwrap();
+  assert_eq!(alpha_ctx.service::<AlphaService>().unwrap().0, 2);
+  assert_eq!(iso_ctx.service::<AlphaService>().unwrap().0, 100);
+
+  // Live check() predicate runs on cache hit: flipping GateSvc.allow to false rejects root lookup
+  // immediately and transitions dependent fiber to Pending after settle.
+  root.set_service(Arc::new(GateSvc { allow: false, tag: "closed" })).unwrap();
+  assert_eq!(root.service::<GateSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  assert_eq!(f_alpha.settle().await, FiberSnapshot::Pending { missing: vec![GateSvc::NAME.to_owned()] });
+  assert_eq!(alpha_ctx.service::<GateSvc>().unwrap_err().kind, AccessErrorKind::InactiveContext);
+  root.set_service(Arc::new(GateSvc { allow: true, tag: "reopened" })).unwrap();
+  f_alpha.await_active().await.unwrap();
+  assert_eq!(f_alpha.ctx().service::<GateSvc>().unwrap().tag, "reopened");
+
+  // Unregistering AlphaService reflects immediately and re-providing restores access.
+  d_alpha.dispose().await.unwrap();
+  assert_eq!(root.service::<AlphaService>().unwrap_err().kind, AccessErrorKind::NotProvided);
+  let _d_alpha2 = root.provide(Arc::new(AlphaService(3))).unwrap();
+  f_alpha.await_active().await.unwrap();
+  assert_eq!(f_alpha.ctx().service::<AlphaService>().unwrap().0, 3);
+  assert_eq!(iso_ctx.service::<AlphaService>().unwrap().0, 100);
+
+  // Many named services exercise sharded NameInterner and preserve exact interned_name_count.
+  let before_names = root.services().interned_name_count();
+  let mut disps = Vec::with_capacity(256);
+  for i in 0..256u32 {
+    disps.push(root.provide_named(format!("sharded-svc-{i}"), Arc::new(i)).unwrap());
+  }
+  assert_eq!(root.services().interned_name_count(), before_names + 256);
+  for (i, d) in disps.into_iter().enumerate() {
+    assert_eq!(*root.get_named::<u32>(&format!("sharded-svc-{i}")).unwrap(), i as u32);
+    d.dispose().await.unwrap();
+  }
+  assert_eq!(root.services().interned_name_count(), before_names + 256);
+}
+
+#[test]
+fn active_apply_self_and_ancestor_disposal_across_threads_and_migration() {
+  // 1. Explicit cross-thread migration of the same async apply future between polls:
+  //    poll 1 runs on thread 1 (pushes/pops thread 1's LOCAL_APPLY_STACK),
+  //    poll 2 runs on thread 2 (pushes/pops thread 2's LOCAL_APPLY_STACK and self-disposes).
+  {
+    let root = Context::new();
+    let (tx_polled, rx_polled) = std::sync::mpsc::channel();
+    let allow_resume = Arc::new(AtomicBool::new(false));
+    let allow_resume_c = Arc::clone(&allow_resume);
+    let parent_comp = Component::from_executor(Arc::new(move |ctx, _| {
+      let parent_fiber = ctx.fiber().clone();
+      let tx_polled = tx_polled.clone();
+      let allow_resume_c = Arc::clone(&allow_resume_c);
+      Box::pin(async move {
+        futures_util::future::poll_fn(|_cx| {
+          let _ = tx_polled.send(thread::current().id());
+          if allow_resume_c.load(Ordering::Acquire) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        parent_fiber.dispose().await?;
+        Ok(EffectOutput::None)
+      })
+    }))
+    .with_name("migrated-self-dispose");
+
+    fn block_on_noop<F: std::future::Future>(fut: F) -> F::Output {
+      let mut fut = std::pin::pin!(fut);
+      let waker = std::task::Waker::noop();
+      let mut cx = std::task::Context::from_waker(waker);
+      loop {
+        if let std::task::Poll::Ready(out) = fut.as_mut().poll(&mut cx) {
+          return out;
+        }
+        thread::yield_now();
+      }
+    }
+
+    let fiber = root.use_component(parent_comp).unwrap();
+    let root_t1 = root.clone();
+    let t1 = thread::spawn(move || {
+      block_on_noop(root_t1.tick());
+      thread::current().id()
+    });
+    let t1_id = t1.join().unwrap();
+    let poll1_tid = rx_polled.recv().unwrap();
+    assert_eq!(poll1_tid, t1_id);
+    while rx_polled.try_recv().is_ok() {}
+
+    allow_resume.store(true, Ordering::Release);
+    let fiber_t2 = fiber.clone();
+    let t2 = thread::spawn(move || {
+      let snap = block_on_noop(fiber_t2.settle());
+      (thread::current().id(), snap)
+    });
+    let (t2_id, snap) = t2.join().unwrap();
+    let poll2_tid = rx_polled.recv().unwrap();
+    assert_ne!(t1_id, t2_id);
+    assert_eq!(poll2_tid, t2_id);
+    assert_eq!(snap, FiberSnapshot::Disposed);
+  }
+
+  // 2. Concurrent multi-threaded Tokio runtimes sharing one root doing self- and ancestor-disposal.
+  let root = Context::new();
+  let barrier = Arc::new(Barrier::new(4));
+  let handles: Vec<_> = (0..4)
+    .map(|worker| {
+      let root = root.clone();
+      let barrier = Arc::clone(&barrier);
+      thread::spawn(move || {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        barrier.wait();
+        rt.block_on(async move {
+          let mut self_fibers = Vec::new();
+          let mut ancestor_pairs = Vec::new();
+          for i in 0..8 {
+            let comp = Component::from_executor(Arc::new(|ctx, _| {
+              Box::pin(async move {
+                for _ in 0..4 {
+                  tokio::task::yield_now().await;
+                }
+                ctx.fiber().dispose().await?;
+                Ok(EffectOutput::None)
+              })
+            }))
+            .with_name(format!("self-dispose-w{worker}-{i}"));
+            self_fibers.push(root.use_component(comp).unwrap());
+
+            let parent_comp = Component::from_executor(Arc::new(move |ctx, _| {
+              Box::pin(async move {
+                let parent_fiber = ctx.fiber().clone();
+                let child_comp = Component::from_executor(Arc::new(move |_child_ctx, _| {
+                  let pf = parent_fiber.clone();
+                  Box::pin(async move {
+                    for _ in 0..4 {
+                      tokio::task::yield_now().await;
+                    }
+                    pf.dispose().await?;
+                    Ok(EffectOutput::None)
+                  })
+                }))
+                .with_name(format!("child-disposes-parent-w{worker}-{i}"));
+                let _child = ctx.use_component(child_comp)?;
+                Ok(EffectOutput::None)
+              })
+            }))
+            .with_name(format!("parent-disposed-by-child-w{worker}-{i}"));
+            ancestor_pairs.push(root.use_component(parent_comp).unwrap());
+          }
+          for f in self_fibers {
+            assert_eq!(f.settle().await, FiberSnapshot::Disposed);
+          }
+          for pf in ancestor_pairs {
+            assert_eq!(pf.settle().await, FiberSnapshot::Disposed);
+          }
+        });
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_apply_nested_polling_and_panic_unwind_cleanup() {
+  let root = Context::new();
+
+  // 1. Nested apply polling via futures_util::future::select on a single thread.
+  let nested_done = Arc::new(AtomicBool::new(false));
+  let nested_done_c = Arc::clone(&nested_done);
+  let outer = Component::from_executor(Arc::new(move |ctx, _| {
+    let nested_done_c = Arc::clone(&nested_done_c);
+    Box::pin(async move {
+      let outer_fiber = ctx.fiber().clone();
+      let inner = Component::from_executor(Arc::new(move |_inner_ctx, _| {
+        let outer_fiber = outer_fiber.clone();
+        Box::pin(async move {
+          tokio::task::yield_now().await;
+          outer_fiber.dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      }))
+      .with_name("nested-inner-dispose");
+      let child = ctx.use_component(inner)?;
+      let wait_child = std::pin::pin!(child.settle());
+      let timer = std::pin::pin!(cordis_core::sleep_ms(200));
+      let _ = futures_util::future::select(wait_child, timer).await;
+      nested_done_c.store(true, Ordering::SeqCst);
+      Ok(EffectOutput::None)
+    })
+  }))
+  .with_name("nested-outer");
+  let outer_fiber = root.use_component(outer).unwrap();
+  assert_eq!(outer_fiber.settle().await, FiberSnapshot::Disposed);
+  assert!(nested_done.load(Ordering::SeqCst));
+
+  // 2. Panic inside async apply must pop LOCAL_APPLY_STACK via DropGuard on unwind.
+  let disposer_finished = Arc::new(AtomicBool::new(false));
+  let disposer_finished_c = Arc::clone(&disposer_finished);
+  let parent_comp = Component::from_executor(Arc::new(move |ctx, _| {
+    let disposer_finished_c = Arc::clone(&disposer_finished_c);
+    Box::pin(async move {
+      let panicker = Component::from_executor(Arc::new(|_c, _| {
+        Box::pin(async move {
+          tokio::task::yield_now().await;
+          panic!("boom during apply poll");
+        })
+      }))
+      .with_name("panicking-child");
+      let child = ctx.use_component(panicker)?;
+      let snap = child.settle().await;
+      assert_eq!(snap.state(), FiberState::Failed);
+      Ok(EffectOutput::async_disposer(move || {
+        Box::pin(async move {
+          cordis_core::sleep_ms(25).await;
+          disposer_finished_c.store(true, Ordering::SeqCst);
+          Ok(())
+        })
+      }))
+    })
+  }))
+  .with_name("parent-of-panicker");
+
+  let parent_fiber = root.use_component(parent_comp).unwrap();
+  parent_fiber.await_active().await.unwrap();
+
+  // If LOCAL_APPLY_STACK leaked the panicked child fiber, parent_fiber.dispose() on the same
+  // thread would mistakenly skip wait_disposed() and return before disposer_finished becomes true.
+  parent_fiber.dispose().await.unwrap();
+  assert!(disposer_finished.load(Ordering::SeqCst));
+  assert_eq!(parent_fiber.state(), FiberState::Disposed);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn active_apply_multi_root_isolation_for_root_fibers() {
+  let root_a = Context::new();
+  let root_b = Context::new();
+  assert_eq!(root_a.fiber().id(), 0);
+  assert_eq!(root_b.fiber().id(), 0);
+
+  let root_b_disposer_done = Arc::new(AtomicBool::new(false));
+  let done_b = Arc::clone(&root_b_disposer_done);
+  let _eff_b = root_b
+    .effect(
+      move || {
+        Ok(EffectOutput::async_disposer(move || {
+          Box::pin(async move {
+            cordis_core::sleep_ms(20).await;
+            done_b.store(true, Ordering::SeqCst);
+            Ok(())
+          })
+        }))
+      },
+      Some("root-b-async-effect"),
+    )
+    .unwrap();
+
+  let root_b_for_apply = root_b.clone();
+  let comp_a = Component::from_executor(Arc::new(move |_ctx_a, _| {
+    let root_b_for_apply = root_b_for_apply.clone();
+    Box::pin(async move {
+      // Polled on the same thread while root_a's child fiber is on LOCAL_APPLY_STACK.
+      // root_b's root fiber also has id == 0, but must not match root_a's active apply stack.
+      root_b_for_apply.fiber().dispose().await?;
+      Ok(EffectOutput::None)
+    })
+  }))
+  .with_name("root-a-disposes-root-b");
+
+  let fiber_a = root_a.use_component(comp_a).unwrap();
+  fiber_a.await_active().await.unwrap();
+  assert!(root_b_disposer_done.load(Ordering::SeqCst));
+  assert_eq!(fiber_a.state(), FiberState::Active);
+  assert_eq!(root_b.fiber().state(), FiberState::Active);
+}
