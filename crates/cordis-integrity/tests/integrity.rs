@@ -1458,3 +1458,75 @@ fn pqc_secret_types_implement_drop_zeroization() {
   drop(receiver_key);
   drop(receiver);
 }
+
+#[test]
+fn decode_postcard_and_postcard_codec_enforce_default_bounds_and_limits() {
+  use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardCodec, PostcardDecodeError, decode_postcard, encode_postcard};
+
+  #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+  enum Nested {
+    Leaf(u32),
+    Wrap(Box<Nested>),
+  }
+
+  // 1. Valid round-trips across decode_postcard and all PostcardCodec methods.
+  let shallow = Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(42)))));
+  let encoded = shallow.to_postcard().expect("encode shallow");
+  assert_eq!(decode_postcard::<Nested>(&encoded), Ok(Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(42)))))));
+  assert_eq!(Nested::from_postcard(&encoded), Ok(Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(42)))))));
+  assert_eq!(Nested::from_postcard_bounded(&encoded), Ok(Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(42)))))));
+  assert_eq!(Nested::from_postcard_with_limits(&encoded, encoded.len(), DEFAULT_MAX_POSTCARD_DEPTH), Ok(Nested::Wrap(Box::new(Nested::Wrap(Box::new(Nested::Leaf(42)))))));
+
+  // 2. Real oversized payload (> DEFAULT_MAX_POSTCARD_BYTES = 4 MiB) is rejected by default.
+  let oversized_vec = vec![0xABu8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+  let oversized_wire = encode_postcard(&oversized_vec).expect("encode oversized vec");
+  assert!(oversized_wire.len() > DEFAULT_MAX_POSTCARD_BYTES);
+  assert_eq!(decode_postcard::<Vec<u8>>(&oversized_wire), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(<Vec<u8> as PostcardCodec>::from_postcard(&oversized_wire), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(<Vec<u8> as PostcardCodec>::from_postcard_bounded(&oversized_wire), Err(PostcardDecodeError::PayloadTooLarge { actual: oversized_wire.len(), max: DEFAULT_MAX_POSTCARD_BYTES }));
+
+  // 3. Deeply nested payload (> DEFAULT_MAX_POSTCARD_DEPTH = 128) is rejected by default.
+  let mut deep = vec![1u8; DEFAULT_MAX_POSTCARD_DEPTH + 32];
+  deep.extend_from_slice(&[0, 7]);
+  assert_eq!(decode_postcard::<Nested>(&deep), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Nested::from_postcard(&deep), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Nested::from_postcard_bounded(&deep), Err(PostcardDecodeError::DepthExceeded { max: DEFAULT_MAX_POSTCARD_DEPTH }));
+
+  // 4. Trailing bytes are rejected by all entrypoints.
+  let mut trailing = encoded.clone();
+  trailing.extend_from_slice(&[0xDE, 0xAD]);
+  assert_eq!(decode_postcard::<Nested>(&trailing), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Nested::from_postcard(&trailing), Err(postcard::Error::DeserializeBadEncoding));
+  assert_eq!(Nested::from_postcard_bounded(&trailing), Err(PostcardDecodeError::TrailingBytes { count: 2 }));
+  assert_eq!(Nested::from_postcard_with_limits(&trailing, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::TrailingBytes { count: 2 }));
+
+  // 5. Custom limits via PostcardCodec::from_postcard_with_limits.
+  assert_eq!(Nested::from_postcard_with_limits(&encoded, encoded.len() - 1, DEFAULT_MAX_POSTCARD_DEPTH), Err(PostcardDecodeError::PayloadTooLarge { actual: encoded.len(), max: encoded.len() - 1 }));
+  assert_eq!(Nested::from_postcard_with_limits(&encoded, DEFAULT_MAX_POSTCARD_BYTES, 2), Err(PostcardDecodeError::DepthExceeded { max: 2 }));
+
+  // 6. Underlying postcard error (truncated buffer) is preserved through decode_postcard.
+  assert_eq!(decode_postcard::<Nested>(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
+  assert_eq!(Nested::from_postcard(&[]), Err(postcard::Error::DeserializeUnexpectedEnd));
+  assert_eq!(Nested::from_postcard_bounded(&[]), Err(PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_proofs_and_evicted_peaks_surface_structured_postcard_limit_errors() {
+  let oversized = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+  assert_eq!(MerkleInclusionProof::from_postcard(&oversized), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() }));
+  assert_eq!(MerkleConsistencyProof::from_postcard(&oversized), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() }));
+
+  // Evicted ledger whose trailing peaks slice exceeds DEFAULT_MAX_POSTCARD_BYTES surfaces LimitExceeded.
+  let mut ledger = IntegrityLedger::with_max_entries(2);
+  for i in 0..4u64 {
+    ledger.append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes()));
+  }
+  let mut wire = postcard::to_allocvec(&(ledger.evicted_count(), ledger.anchor_prev_hash(), ledger.entries())).expect("encode wire");
+  wire.extend_from_slice(&oversized);
+  let limits = LedgerDecodeLimits { max_bytes: usize::MAX, ..LedgerDecodeLimits::default() };
+  assert_eq!(
+    IntegrityLedger::from_postcard_verified_with_limits(&wire, limits),
+    Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: oversized.len() })
+  );
+}
