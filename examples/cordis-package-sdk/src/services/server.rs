@@ -1,15 +1,8 @@
-//! Typed `postcard` client for the `server` host service.
+//! Shared `postcard` wire DTO types for the `server` host service.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
-
-#[cfg(feature = "runtime")]
-use super::SERVICE_SERVER;
-#[cfg(feature = "runtime")]
-use crate::codec::GuestError;
-#[cfg(feature = "runtime")]
-use crate::runtime::call_service;
 
 /// Request to register an HTTP route routed to a guest event name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,7 +25,7 @@ pub struct RegisterRouteResponse {
 /// Request to unregister a previously registered HTTP route.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UnregisterRouteRequest {
-    /// Route ID returned by [`register_route`].
+    /// Route ID returned by `v2::server::register_route`.
     pub route_id: u64,
 }
 
@@ -168,39 +161,4 @@ impl HttpResponseEnvelope {
         }
         Ok(value)
     }
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-#[derive(Serialize)]
-pub struct RegisterRouteRequestRef<'a> {
-    pub method: &'a str,
-    pub path: &'a str,
-    pub event_name: &'a str,
-}
-
-/// Registers an HTTP route on the host `server` service.
-#[cfg(feature = "runtime")]
-pub fn register_route(method: &str, path: &str, event_name: &str) -> Result<u64, GuestError> {
-    let resp: RegisterRouteResponse = call_service(
-        SERVICE_SERVER,
-        "register_route",
-        &RegisterRouteRequestRef {
-            method,
-            path,
-            event_name,
-        },
-    )?;
-    Ok(resp.route_id)
-}
-
-/// Unregisters a previously registered HTTP route by ID.
-#[cfg(feature = "runtime")]
-pub fn unregister_route(route_id: u64) -> Result<bool, GuestError> {
-    let resp: UnregisterRouteResponse = call_service(
-        SERVICE_SERVER,
-        "unregister_route",
-        &UnregisterRouteRequest { route_id },
-    )?;
-    Ok(resp.removed)
 }

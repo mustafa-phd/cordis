@@ -1,8 +1,13 @@
+use std::collections::BTreeMap;
+
 use cordis_package_sdk::codec::{
-    GuestError, INITIAL_ENCODE_CAPACITY, encode, encode_bounded, encode_into_bounded,
+    GuestError, INITIAL_ENCODE_CAPACITY, decode, decode_bounded, encode, encode_bounded,
+    encode_into_bounded,
 };
 use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
-use cordis_package_sdk::services::server::POSTCARD_CONTENT_TYPE;
+use cordis_package_sdk::services::server::{HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+use cordis_package_sdk::services::ssr::TemplateValue;
+use cordis_package_sdk::{ConfigFieldType, ConfigSchema};
 use serde::{Deserialize, Serialize};
 
 #[test]
@@ -182,58 +187,58 @@ fn http_response_status_header_text_and_postcard_helpers() {
     ));
 }
 
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[test]
-fn http_request_send_round_trips_through_test_harness() {
-    use cordis_package_sdk::codec::decode;
-    use cordis_package_sdk::services::SERVICE_HTTP;
-    use cordis_package_sdk::testing::TestHarness;
-
-    let harness = TestHarness::new();
-    let outgoing = SamplePayload {
-        id: 9,
-        name: "ping".to_string(),
+fn strict_and_bounded_postcard_codec_rejects_trailing_and_oversized_payloads() {
+    let payload = SamplePayload {
+        id: 1,
+        name: String::from("strict"),
     };
-
-    harness.mock_service_typed::<HttpRequest, HttpResponse, _>(SERVICE_HTTP, "request", |req| {
-        assert_eq!(req.method, "POST");
-        assert_eq!(req.url, "https://api.example.com/echo");
-        assert_eq!(req.timeout_ms, Some(1500));
-        assert!(
-            req.headers
-                .iter()
-                .any(|(k, v)| k == "authorization" && v == "Bearer tok")
-        );
-        let decoded: SamplePayload = decode(&req.body).unwrap();
-        Ok(HttpResponse {
-            status: 200,
-            headers: vec![(
-                "Content-Type".to_string(),
-                POSTCARD_CONTENT_TYPE.to_string(),
-            )],
-            body: encode(&SamplePayload {
-                id: decoded.id + 1,
-                name: "pong".to_string(),
-            })
-            .unwrap(),
-        })
-    });
-
-    let resp = HttpRequest::post("https://api.example.com/echo")
-        .header("authorization", "Bearer tok")
-        .body_postcard(&outgoing)
-        .unwrap()
-        .timeout_ms(1500)
-        .send()
-        .unwrap();
-
-    assert!(resp.is_success());
-    assert_eq!(resp.header("content-type"), Some(POSTCARD_CONTENT_TYPE));
+    let mut bytes = encode(&payload).unwrap();
+    bytes.push(0x42);
     assert_eq!(
-        resp.postcard::<SamplePayload>().unwrap(),
-        SamplePayload {
-            id: 10,
-            name: "pong".to_string(),
+        decode::<SamplePayload>(&bytes).unwrap_err(),
+        GuestError::TrailingBytes { remaining: 1 }
+    );
+
+    let oversized = vec![0u8; 65];
+    assert_eq!(
+        decode_bounded::<Vec<u8>>(&oversized, 64).unwrap_err(),
+        GuestError::PayloadTooLarge {
+            size: 65,
+            limit: 64,
         }
     );
+}
+
+#[test]
+fn server_response_envelope_constructors_and_wire_types_round_trip() {
+    let ok = HttpResponseEnvelope::text("hello");
+    assert_eq!(ok.status, 200);
+    assert_eq!(ok.body, b"hello");
+
+    let postcard = HttpResponseEnvelope::ok_postcard(&42u32).unwrap();
+    assert_eq!(postcard.status, 200);
+    assert_eq!(decode::<u32>(&postcard.body).unwrap(), 42);
+    assert!(
+        postcard
+            .headers
+            .iter()
+            .any(|(k, v)| k.eq_ignore_ascii_case("content-type") && v == POSTCARD_CONTENT_TYPE)
+    );
+
+    let schema = ConfigSchema::new()
+        .with_field("name", ConfigFieldType::String, true)
+        .with_strict(true);
+    let schema_bytes = encode(&schema).unwrap();
+    assert_eq!(decode::<ConfigSchema>(&schema_bytes).unwrap(), schema);
+
+    let val = TemplateValue::Map(BTreeMap::from([
+        (String::from("ok"), TemplateValue::from(true)),
+        (
+            String::from("items"),
+            TemplateValue::List(vec![TemplateValue::from(1i64), TemplateValue::from("a")]),
+        ),
+    ]));
+    let val_bytes = encode(&val).unwrap();
+    assert_eq!(decode::<TemplateValue>(&val_bytes).unwrap(), val);
 }

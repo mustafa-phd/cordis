@@ -1,3 +1,5 @@
+#![cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+
 use std::cell::RefCell;
 use std::sync::{Arc, Barrier};
 use std::thread;
@@ -26,16 +28,6 @@ struct V2PluginState {
 struct CustomEventPayload {
     action: String,
     count: u32,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct CustomServiceReq {
-    input: String,
-}
-
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
-struct CustomServiceRes {
-    output: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -569,30 +561,9 @@ fn v2_all_remaining_capability_modules_round_trip() {
     assert!(ssr::unregister_slot_provider(slot_id).unwrap());
     assert!(harness.ssr_slot_providers().is_empty());
 
-    // 9. service (postcard binary framing via TestHarness)
+    // 9. service (native stub returns unavailable after v0.1.0 mock removal)
     assert!(!service::has_service("custom_svc"));
-    harness.mock_service_typed::<CustomServiceReq, CustomServiceRes, _>(
-        "custom_svc",
-        "upper",
-        |req| {
-            Ok(CustomServiceRes {
-                output: req.input.to_uppercase(),
-            })
-        },
-    );
-    assert!(service::has_service("custom_svc"));
-    let req_bytes = encode(&CustomServiceReq {
-        input: String::from("cordis"),
-    })
-    .unwrap();
-    let res_bytes = service::call("custom_svc", "upper", &req_bytes).unwrap();
-    let res: CustomServiceRes = decode(&res_bytes).unwrap();
-    assert_eq!(
-        res,
-        CustomServiceRes {
-            output: String::from("CORDIS"),
-        }
-    );
+    assert!(service::call("custom_svc", "upper", b"payload").is_err());
 
     // 11. events
     let sub_id = events::subscribe("custom:topic").unwrap();

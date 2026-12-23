@@ -1,10 +1,11 @@
-//! `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for Cordis (`cordis:plugin@0.1.0`).
+//! `#![no_std]` + `alloc` WebAssembly Component Model guest SDK for Cordis (`cordis:plugin@0.2.0`).
 //!
-//! Write a typed Cordis WASM plugin in under 40 lines using [`plugin!`] or [`CordisPlugin`] +
-//! [`export_plugin!`], with strict bounded `postcard` binary framing (zero JSON, minimal dependencies),
-//! O(1) event subscription and dispatch, typed host service clients (`http`, `timer`, `logger`,
-//! `env`, `server`, `ssr`, and `fs_ext` filesystem mutations), and native host
-//! test stubs (`testing::TestHarness`) for running unit tests with `cargo test`.
+//! Write a typed Cordis WASM plugin using [`plugin_v2!`] or [`CordisPluginV2`] +
+//! [`export_plugin_v2!`], with typed `cordis:plugin@0.2.0` WIT host interfaces (`v2::http`,
+//! `v2::timer`, `v2::logger`, `v2::env`, `v2::server`, `v2::ssr`, `v2::fs`, `v2::kv`,
+//! `v2::variables`, `v2::events`), bounded `postcard` binary framing (zero JSON, minimal
+//! dependencies), O(1) event subscription and HTTP route dispatch, and native host test stubs
+//! (`testing::TestHarness`) for running unit tests with `cargo test`.
 //!
 //! # Quick Example
 //!
@@ -12,19 +13,43 @@
 //! use cordis_package_sdk::prelude::*;
 //! use cordis_package_sdk::testing::TestHarness;
 //!
+//! struct DemoPlugin;
+//!
+//! impl CordisPluginV2 for DemoPlugin {
+//!     type Config = ();
+//!
+//!     fn init(_config: ()) -> Result<Vec<u8>, String> {
+//!         v2::kv::set("default", "greeting", b"hello from cordis-package-sdk")?;
+//!         v2::get("/hello", |_req| {
+//!             let body = v2::kv::get("default", "greeting")?.unwrap_or_default();
+//!             Ok(v2::types::HttpResponseEnvelope::text(
+//!                 String::from_utf8_lossy(&body).into_owned(),
+//!             ))
+//!         })
+//!         .map_err(String::from)?;
+//!         Ok(Vec::new())
+//!     }
+//! }
+//!
 //! let harness = TestHarness::new();
-//! let resp = HttpResponseEnvelope::text("hello from cordis-package-sdk")
-//!     .with_status_text("OK");
+//! harness.init_v2::<DemoPlugin>(Vec::new()).unwrap();
+//! let resp = harness
+//!     .on_http_request_v2::<DemoPlugin>(
+//!         &v2::route_event_name("GET", "/hello"),
+//!         v2::types::HttpRequestEnvelope {
+//!             method: String::from("GET"),
+//!             url: String::from("/hello"),
+//!             path: String::from("/hello"),
+//!             query: Vec::new(),
+//!             headers: Vec::new(),
+//!             params: Vec::new(),
+//!             body: Vec::new(),
+//!         },
+//!     )
+//!     .unwrap();
 //! assert_eq!(resp.status, 200);
 //! assert_eq!(resp.body, b"hello from cordis-package-sdk");
-//!
-//! harness.mock_service_typed::<timer::ScheduleTimerRequest, timer::ScheduleTimerResponse, _>(
-//!     SERVICE_TIMER,
-//!     "schedule",
-//!     |_req| Ok(timer::ScheduleTimerResponse { timer_id: 7 }),
-//! );
-//! let timer_id = timer::set_timeout(100, "job:run", &"payload").unwrap();
-//! assert_eq!(timer_id, 7);
+//! harness.dispose_v2::<DemoPlugin>().unwrap();
 //! ```
 #![no_std]
 #![deny(unsafe_code)]
@@ -59,7 +84,7 @@ pub use codec::{
     encode, encode_bounded,
 };
 #[cfg(feature = "runtime")]
-pub use runtime::{call_service, emit, has_service, on, on_dispose, on_reply, unsubscribe};
+pub use runtime::{emit, on, on_dispose, on_reply, unsubscribe};
 pub use serde::{Deserialize, Serialize};
 pub use services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 pub use services::{
@@ -124,7 +149,7 @@ impl ConfigFieldSchema {
     }
 }
 
-/// Declarative typed configuration schema returned by [`CordisPlugin::schema`].
+/// Declarative typed configuration schema returned by [`CordisPluginV2::schema`].
 ///
 /// Backed by `BTreeMap` for deterministic `#![no_std]` serialization and wire-compatible via
 /// `postcard` with `cordis_package_wasm::WasmConfigSchema`.
@@ -172,190 +197,13 @@ impl ConfigSchema {
 #[cfg(feature = "runtime")]
 pub mod prelude {
     pub use crate::{
-        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, CordisPluginV2,
+        ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPluginV2,
         DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HttpRequestEnvelope,
         HttpResponseEnvelope, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV, SERVICE_FS_EXT, SERVICE_HTTP,
         SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES,
-        Serialize, String, ToString, Vec, call_service, decode, decode_bounded, emit, encode,
-        encode_bounded, env, export_plugin, export_plugin_v2, format, fs, has_service, http, kv,
-        logger, on, on_dispose, on_reply, plugin, plugin_v2, server, ssr, timer, unsubscribe, v2,
-        variables, vec,
-    };
-}
-
-/// Trait-based lifecycle interface for Cordis WASM plugins exported via [`export_plugin!`].
-#[cfg(feature = "runtime")]
-pub trait CordisPlugin {
-    /// Plugin configuration decoded from `postcard` bytes during `lifecycle.init`.
-    type Config: serde::de::DeserializeOwned;
-
-    /// Optionally declares a typed configuration schema validated by the host before `init`.
-    fn schema() -> Option<ConfigSchema> {
-        None
-    }
-
-    /// Initializes the plugin with its decoded configuration.
-    ///
-    /// Returns optional `postcard`-encoded initialization metadata bytes.
-    fn init(config: Self::Config) -> Result<Vec<u8>, String>;
-
-    /// Handles an incoming host event. Defaults to dispatching O(1) handlers registered via [`on`]
-    /// or [`on_reply`].
-    fn on_event(event_name: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-        runtime::dispatch_event(event_name, payload)
-    }
-
-    /// Cleans up plugin state before the Wasmtime store is dropped.
-    /// Defaults to running all [`on_dispose`] callbacks in LIFO order.
-    fn dispose() -> Result<(), String> {
-        runtime::run_disposers()
-    }
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-pub fn __init_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let config: P::Config = codec::decode(config_bytes).map_err(String::from)?;
-    P::init(config)
-}
-
-#[cfg(feature = "runtime")]
-#[doc(hidden)]
-pub fn __schema_trait_plugin<P: CordisPlugin>() -> Result<Vec<u8>, String> {
-    match P::schema() {
-        Some(schema) => codec::encode(&schema).map_err(String::from),
-        None => Ok(Vec::new()),
-    }
-}
-
-/// Exports a function-based Cordis WASM plugin for `cordis:plugin@0.1.0`.
-///
-/// `$config` is the `DeserializeOwned` configuration type and `$apply` is
-/// `fn(Config) -> Result<(), String>`.
-#[cfg(feature = "runtime")]
-#[macro_export]
-macro_rules! plugin {
-    ($config:ty, $apply:expr) => {
-        #[cfg(target_arch = "wasm32")]
-        mod __cordis_plugin_export {
-            use super::*;
-
-            struct __CordisPluginGuest;
-
-            impl $crate::wit::exports::cordis::plugin::lifecycle::Guest for __CordisPluginGuest {
-                fn init(config: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> {
-                    $crate::runtime::init_with_config::<$config, _>(&config, $apply)
-                }
-
-                fn on_event(
-                    event_name: $crate::String,
-                    payload: $crate::Vec<u8>,
-                ) -> Result<$crate::Vec<u8>, $crate::String> {
-                    $crate::runtime::dispatch_event(&event_name, &payload)
-                }
-
-                fn dispose() -> Result<(), $crate::String> {
-                    $crate::runtime::run_disposers()
-                }
-            }
-
-            impl $crate::wit::exports::cordis::plugin::config_schema::Guest for __CordisPluginGuest {
-                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                    Ok($crate::Vec::new())
-                }
-            }
-
-            $crate::wit::export_wit_plugin!(__CordisPluginGuest with_types_in $crate::wit);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[allow(dead_code)]
-        pub mod __cordis_plugin_native {
-            use super::*;
-
-            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                Ok($crate::Vec::new())
-            }
-
-            pub fn init(config: &[$crate::u8_alias]) -> Result<$crate::Vec<u8>, $crate::String> {
-                $crate::runtime::init_with_config::<$config, _>(config, $apply)
-            }
-
-            pub fn on_event(
-                event_name: &str,
-                payload: &[u8],
-            ) -> Result<$crate::Vec<u8>, $crate::String> {
-                $crate::runtime::dispatch_event(event_name, payload)
-            }
-
-            pub fn dispose() -> Result<(), $crate::String> {
-                $crate::runtime::run_disposers()
-            }
-        }
-    };
-}
-
-/// Exports a [`CordisPlugin`] trait implementation for `cordis:plugin@0.1.0`.
-#[cfg(feature = "runtime")]
-#[macro_export]
-macro_rules! export_plugin {
-    ($plugin:ty) => {
-        #[cfg(target_arch = "wasm32")]
-        mod __cordis_plugin_export {
-            use super::*;
-
-            struct __CordisTraitGuest;
-
-            impl $crate::wit::exports::cordis::plugin::lifecycle::Guest for __CordisTraitGuest {
-                fn init(config: $crate::Vec<u8>) -> Result<$crate::Vec<u8>, $crate::String> {
-                    $crate::__init_trait_plugin::<$plugin>(&config)
-                }
-
-                fn on_event(
-                    event_name: $crate::String,
-                    payload: $crate::Vec<u8>,
-                ) -> Result<$crate::Vec<u8>, $crate::String> {
-                    <$plugin as $crate::CordisPlugin>::on_event(&event_name, &payload)
-                }
-
-                fn dispose() -> Result<(), $crate::String> {
-                    <$plugin as $crate::CordisPlugin>::dispose()
-                }
-            }
-
-            impl $crate::wit::exports::cordis::plugin::config_schema::Guest for __CordisTraitGuest {
-                fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                    $crate::__schema_trait_plugin::<$plugin>()
-                }
-            }
-
-            $crate::wit::export_wit_plugin!(__CordisTraitGuest with_types_in $crate::wit);
-        }
-
-        #[cfg(not(target_arch = "wasm32"))]
-        #[allow(dead_code)]
-        pub mod __cordis_plugin_native {
-            use super::*;
-
-            pub fn schema() -> Result<$crate::Vec<u8>, $crate::String> {
-                $crate::__schema_trait_plugin::<$plugin>()
-            }
-
-            pub fn init(config: &[u8]) -> Result<$crate::Vec<u8>, $crate::String> {
-                $crate::__init_trait_plugin::<$plugin>(config)
-            }
-
-            pub fn on_event(
-                event_name: &str,
-                payload: &[u8],
-            ) -> Result<$crate::Vec<u8>, $crate::String> {
-                <$plugin as $crate::CordisPlugin>::on_event(event_name, payload)
-            }
-
-            pub fn dispose() -> Result<(), $crate::String> {
-                <$plugin as $crate::CordisPlugin>::dispose()
-            }
-        }
+        Serialize, String, ToString, Vec, decode, decode_bounded, emit, encode, encode_bounded,
+        env, export_plugin_v2, format, fs, http, kv, logger, on, on_dispose, on_reply, plugin_v2,
+        server, ssr, timer, unsubscribe, v2, variables, vec,
     };
 }
 
@@ -627,7 +475,3 @@ macro_rules! export_plugin_v2 {
         }
     };
 }
-
-#[doc(hidden)]
-#[allow(non_camel_case_types)]
-pub type u8_alias = u8;

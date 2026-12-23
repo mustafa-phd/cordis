@@ -440,47 +440,11 @@ pub(crate) fn unregister_http_route_v2(route_id: u64) -> Result<bool, GuestError
     crate::v2::server::unregister_route(route_id).map_err(GuestError::Host)
 }
 
-/// Invokes a host RPC service method declared in `Inject` with `postcard` framing.
-pub fn call_service<Req, Res>(
-    service_name: &str,
-    method: &str,
-    request: &Req,
-) -> Result<Res, GuestError>
-where
-    Req: Serialize + ?Sized,
-    Res: DeserializeOwned,
-{
-    let response = {
-        let mut scratch = EncodeScratchGuard::take();
-        let buf = scratch.as_mut();
-        encode_into_bounded(request, buf, DEFAULT_MAX_WIRE_PAYLOAD_BYTES)?;
-        host::service_call(service_name, method, buf).map_err(GuestError::Host)?
-    };
-    decode(&response)
-}
-
-/// Queries whether a host service is declared in `Inject` and currently available.
-pub fn has_service(service_name: &str) -> bool {
-    host::has_service(service_name)
-}
-
 /// Registers a cleanup callback executed in LIFO order during `lifecycle::dispose`.
 pub fn on_dispose<F: FnOnce() + Send + 'static>(cleanup: F) {
     state_cell::with_state(|state| {
         state.disposers.push(Box::new(cleanup));
     });
-}
-
-/// Decodes `config_bytes` with strict trailing-byte checking and invokes `apply`.
-#[doc(hidden)]
-pub fn init_with_config<C, F>(config_bytes: &[u8], apply: F) -> Result<Vec<u8>, String>
-where
-    C: DeserializeOwned,
-    F: FnOnce(C) -> Result<(), String>,
-{
-    let config: C = decode(config_bytes).map_err(String::from)?;
-    apply(config)?;
-    Ok(Vec::new())
 }
 
 /// Dispatches an incoming host event to all handlers registered for `event_name` in O(1) lookup time.
@@ -587,13 +551,6 @@ where
         cleanup();
     }
     Ok(())
-}
-
-/// Unsubscribes all active host subscriptions, clears local event tables, and executes
-/// `on_dispose` callbacks in LIFO order.
-#[doc(hidden)]
-pub fn run_disposers() -> Result<(), String> {
-    run_disposers_with(host::event_unsubscribe)
 }
 
 /// Unsubscribes all active `0.2.0` host subscriptions via `cordis:plugin/events@0.2.0`,

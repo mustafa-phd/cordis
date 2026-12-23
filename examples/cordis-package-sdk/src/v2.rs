@@ -89,27 +89,23 @@ mod native_stubs {
         use super::{String, Vec};
 
         pub fn call(service_name: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
+            let _ = payload;
             #[cfg(feature = "runtime")]
             {
-                crate::host::service_call(service_name, method, payload)
+                Err(alloc::format!(
+                    "host service \"{service_name}.{method}\" is only available on wasm32 targets"
+                ))
             }
             #[cfg(not(feature = "runtime"))]
             {
-                let _ = (service_name, method, payload);
+                let _ = (service_name, method);
                 Err(String::from(super::NO_RUNTIME_ERR))
             }
         }
 
         pub fn has_service(service_name: &str) -> bool {
-            #[cfg(feature = "runtime")]
-            {
-                crate::host::has_service(service_name)
-            }
-            #[cfg(not(feature = "runtime"))]
-            {
-                let _ = service_name;
-                false
-            }
+            let _ = service_name;
+            false
         }
     }
 

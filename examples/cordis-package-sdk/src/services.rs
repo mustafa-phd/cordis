@@ -1,7 +1,8 @@
-//! Typed `postcard` client wrappers for built-in Cordis host RPC services.
+//! Shared `postcard` wire DTO types and `SERVICE_*` constants for built-in Cordis host services.
 //!
 //! Every request and response type matches the binary `postcard` wire envelopes
 //! implemented in `crates/cordis-package-wasm/src/abi.rs` and `bridges.rs`.
+//! For typed runtime host calls on `cordis:plugin@0.2.0`, use [`crate::v2`].
 
 /// Canonical host RPC service name for outbound HTTP requests.
 pub const SERVICE_HTTP: &str = "http";

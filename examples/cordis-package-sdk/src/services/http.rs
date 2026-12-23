@@ -1,16 +1,12 @@
-//! Typed `postcard` client for the `http` host service.
+//! Shared `postcard` wire DTO types for the `http` host service.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::str::Utf8Error;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-#[cfg(feature = "runtime")]
-use super::SERVICE_HTTP;
 use super::server::POSTCARD_CONTENT_TYPE;
 use crate::codec::GuestError;
-#[cfg(feature = "runtime")]
-use crate::runtime::call_service;
 
 /// Outbound HTTP request envelope sent over `cordis:plugin/service` (`http::request`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -121,12 +117,6 @@ impl HttpRequest {
         self.timeout_ms = Some(timeout_ms);
         self
     }
-
-    /// Sends this request through the host `http` RPC bridge.
-    #[cfg(feature = "runtime")]
-    pub fn send(&self) -> Result<HttpResponse, GuestError> {
-        request(self)
-    }
 }
 
 /// Outbound HTTP response envelope returned by `http::request`.
@@ -173,34 +163,4 @@ impl HttpResponse {
     pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
         crate::codec::decode(&self.body)
     }
-}
-
-/// Sends an outbound HTTP request through the host `http` RPC bridge.
-#[cfg(feature = "runtime")]
-pub fn request(req: &HttpRequest) -> Result<HttpResponse, GuestError> {
-    call_service(SERVICE_HTTP, "request", req)
-}
-
-/// Convenience helper for sending an HTTP `GET` request.
-#[cfg(feature = "runtime")]
-pub fn get(url: &str) -> Result<HttpResponse, GuestError> {
-    request(&HttpRequest {
-        method: "GET".to_string(),
-        url: url.to_string(),
-        headers: Vec::new(),
-        body: Vec::new(),
-        timeout_ms: None,
-    })
-}
-
-/// Convenience helper for sending an HTTP `POST` request with raw body bytes.
-#[cfg(feature = "runtime")]
-pub fn post(url: &str, body: Vec<u8>) -> Result<HttpResponse, GuestError> {
-    request(&HttpRequest {
-        method: "POST".to_string(),
-        url: url.to_string(),
-        headers: Vec::new(),
-        body,
-        timeout_ms: None,
-    })
 }
