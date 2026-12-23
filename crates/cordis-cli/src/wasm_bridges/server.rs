@@ -4,8 +4,8 @@ use crate::wasm_bridges::{decode_rpc, encode_rpc};
 use cordis_core::Context;
 use cordis_core::lock::lock;
 use cordis_package_wasm::{
-  DEFAULT_MAX_GLOBAL_ROUTES, HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse,
-  HttpStreamRouteResponse, RegisterRouteRequest, RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService,
+  HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse, RegisterRouteRequest,
+  RegisterRouteResponse, SERVICE_SERVER, UnregisterRouteRequest, UnregisterRouteResponse, WasmPluginHandle, WasmPluginHandleSlot, WasmRpcService,
 };
 use cordis_server::{BodyLimit, BoxByteStream, HttpError, HttpMiddleware, HttpRoute, RouteOptions, Server, ServerError};
 use futures_util::stream;
@@ -13,6 +13,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
 const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
 const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
 
