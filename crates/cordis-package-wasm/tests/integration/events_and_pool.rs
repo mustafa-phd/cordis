@@ -459,7 +459,10 @@ async fn bidirectional_native_and_wasm_typed_events_bridge_via_register_codec() 
     };
     let emit_manifest =
         WasmPluginManifest::new("wasm-typed-emitter").with_allowed_events(["bridge:to-native"]);
-    let emit_wasm = common::build_event_emit_plugin_wasm("bridge:to-native");
+    let emit_wasm = common::build_event_emit_plugin_wasm_with_payload(
+        "bridge:to-native",
+        &encode_postcard(&inbound).unwrap(),
+    );
     let emit_comp = loader
         .into_component_with_manifest(
             loader

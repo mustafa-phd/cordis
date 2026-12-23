@@ -46,7 +46,14 @@ async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
     // 2. Live `SsrBridge` + `ssr_rpc_service`.
     let ssr_bridge = SsrBridge::new().with_fragment("greeting-card", |req| {
         Box::pin(async move {
-            let label: String = decode_postcard(&req.props).map_err(|e| e.to_string())?;
+            let props: std::collections::BTreeMap<
+                String,
+                cordis_package_sdk::services::ssr::TemplateValue,
+            > = decode_postcard(&req.props).map_err(|e| e.to_string())?;
+            let label = match props.get("title") {
+                Some(cordis_package_sdk::services::ssr::TemplateValue::String(s)) => s.clone(),
+                _ => return Err("missing title prop".to_owned()),
+            };
             Ok(RenderFragmentResponse {
                 head: vec![SsrHeadElement::Style(".card{color:blue}".to_owned())],
                 body: SsrFragmentBody::Markup(format!(
@@ -80,12 +87,10 @@ async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&E2eConfig {
-        mount_init_route: false,
-        init_route_path: String::new(),
-        register_ssr_hook: true,
-    })
-    .unwrap();
+    let cfg = WasmPluginConfig::from_entries(vec![cordis_package_wasm::WasmConfigEntry::scalar(
+        "register_ssr_hook",
+        cordis_package_wasm::WasmConfigValue::Bool(true),
+    )]);
     let fiber = ctx
         .components()
         .use_component_with(component, Arc::new(cfg), FiberOptions::default())
@@ -168,12 +173,11 @@ async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
         ]),
         Some(observer_second.clone()),
     );
-    let cfg_second = WasmPluginConfig::from_value(&E2eConfig {
-        mount_init_route: false,
-        init_route_path: String::new(),
-        register_ssr_hook: true,
-    })
-    .unwrap();
+    let cfg_second =
+        WasmPluginConfig::from_entries(vec![cordis_package_wasm::WasmConfigEntry::scalar(
+            "register_ssr_hook",
+            cordis_package_wasm::WasmConfigValue::Bool(true),
+        )]);
     let fiber_second = ctx
         .components()
         .use_component_with(
@@ -221,14 +225,12 @@ async fn e2e_wasm32_wasip2_ssr_multi_plugin_head_collection_and_dedupe() {
     let loader = shared_e2e_loader();
     let compiled = loader.compile_file_async(&wasm_path).await.unwrap();
 
-    let cfg: Arc<dyn std::any::Any + Send + Sync> = Arc::new(
-        WasmPluginConfig::from_value(&E2eConfig {
-            mount_init_route: false,
-            init_route_path: String::new(),
-            register_ssr_hook: true,
-        })
-        .unwrap(),
-    );
+    let cfg: Arc<dyn std::any::Any + Send + Sync> = Arc::new(WasmPluginConfig::from_entries(vec![
+        cordis_package_wasm::WasmConfigEntry::scalar(
+            "register_ssr_hook",
+            cordis_package_wasm::WasmConfigValue::Bool(true),
+        ),
+    ]));
 
     let observer_a = WasmPluginObserver::new();
     let component_a = loader.into_component_with_observer(

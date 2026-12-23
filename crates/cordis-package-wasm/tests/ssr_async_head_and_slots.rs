@@ -11,14 +11,6 @@ use cordis_package_wasm::{
 };
 use cordis_ssr::{PageInfo, RenderHead, h, render_stream};
 use futures_util::StreamExt;
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct E2eConfig {
-    mount_init_route: bool,
-    init_route_path: String,
-    register_ssr_hook: bool,
-}
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();
@@ -133,12 +125,10 @@ async fn wasm_guest_head_hook_renders_in_streamed_html5_document_via_render_head
         Some(observer.clone()),
     );
 
-    let cfg = WasmPluginConfig::from_value(&E2eConfig {
-        mount_init_route: false,
-        init_route_path: String::new(),
-        register_ssr_hook: true,
-    })
-    .expect("encode config");
+    let cfg = WasmPluginConfig::from_entries(vec![cordis_package_wasm::WasmConfigEntry::scalar(
+        "register_ssr_hook",
+        cordis_package_wasm::WasmConfigValue::Bool(true),
+    )]);
     let fiber = ctx
         .components()
         .use_component_with(component, Arc::new(cfg), FiberOptions::default())

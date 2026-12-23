@@ -86,101 +86,10 @@ async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes()
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    fn escape_wat_bytes(bytes: &[u8]) -> String {
-        let mut out = String::with_capacity(bytes.len() * 3);
-        for &b in bytes {
-            use std::fmt::Write as _;
-            let _ = write!(&mut out, "\\{b:02x}");
-        }
-        out
-    }
-
-    /// Builds a WASM plugin whose `on-event` delegates to `service#call(svc, event_name, payload)`.
-    fn head_hook_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
-        let svc_hex = escape_wat_bytes(service_name.as_bytes());
-        let svc_len = service_name.len();
-        let wat = format!(
-            r#"
-(component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-(export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-
-  (core module $mem_mod
-(memory (export "memory") 2)
-(global $bump (mut i32) (i32.const 4096))
-(func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-  (local $ptr i32)
-  (local $mask i32)
-  (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-  (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-  (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-  (local.get $ptr)
-)
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $svc "call" (func $svc_call))
-  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-(import "env" "memory" (memory 2))
-(import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-(data (i32.const 64) "{svc_hex}")
-
-(func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-
-(func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-  (call $svc_call
-    (i32.const 64) (i32.const {svc_len})
-    (local.get $ev_ptr) (local.get $ev_len)
-    (local.get $payload_ptr) (local.get $payload_len)
-    (i32.const 256)
-  )
-  (i32.const 256)
-)
-
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-(with "env" (instance
-  (export "memory" (memory $memory))
-  (export "svc_call" (func $core_svc_call))
-))
-  ))
-
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-(export "init" (func $lifted_init))
-(export "on-event" (func $lifted_on_event))
-(export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
-)
-"#
-        );
-        crate::common::parse_v2_component_wat(&wat)
-    }
+    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
@@ -241,7 +150,6 @@ async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes()
     let loader = WasmPluginLoader::with_defaults()
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-    let wasm_bytes = head_hook_rpc_plugin_wasm("head_backend");
     let compiled_a = loader
         .compile_bytes_async("plugin-a", wasm_bytes.clone())
         .await
@@ -294,10 +202,10 @@ async fn ssr_bridge_caches_sorted_snapshot_dispatches_concurrently_and_dedupes()
 
     // Register higher priority (20) BEFORE lower priority (5) to verify snapshot sorting.
     let id_high = bridge
-        .register_head_hook_for_caller(&caller_b, "head:high".to_owned(), 20)
+        .register_head_hook_for_caller(&caller_b, "rpc:head_backend:head:high".to_owned(), 20)
         .unwrap();
     let id_low = bridge
-        .register_head_hook_for_caller(&caller_a, "head:low".to_owned(), 5)
+        .register_head_hook_for_caller(&caller_a, "rpc:head_backend:head:low".to_owned(), 5)
         .unwrap();
 
     // Populate handles AFTER hook registration (deferred handle resolution).
@@ -425,85 +333,10 @@ async fn collect_head_elements_sanitizes_malicious_hrefs_before_dedupe() {
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    let wat = r#"
-(component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-(export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-
-  (core module $mem_mod
-(memory (export "memory") 2)
-(global $bump (mut i32) (i32.const 4096))
-(func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-  (local $ptr i32)
-  (local $mask i32)
-  (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-  (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-  (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-  (local.get $ptr)
-)
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $svc "call" (func $svc_call))
-  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-(import "env" "memory" (memory 2))
-(import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-(data (i32.const 64) "head_xss")
-
-(func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-
-(func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-  (call $svc_call
-    (i32.const 64) (i32.const 8)
-    (local.get $ev_ptr) (local.get $ev_len)
-    (local.get $payload_ptr) (local.get $payload_len)
-    (i32.const 256)
-  )
-  (i32.const 256)
-)
-
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-(with "env" (instance
-  (export "memory" (memory $memory))
-  (export "svc_call" (func $core_svc_call))
-))
-  ))
-
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-(export "init" (func $lifted_init))
-(export "on-event" (func $lifted_on_event))
-(export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
-)
-"#;
-    let wasm_bytes = crate::common::parse_v2_component_wat(wat);
+    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();
     ctx.provide_named(
@@ -571,7 +404,7 @@ async fn collect_head_elements_sanitizes_malicious_hrefs_before_dedupe() {
     )
     .with_plugin_handle(slot);
     bridge
-        .register_head_hook_for_caller(&caller, "head:xss".to_owned(), 1)
+        .register_head_hook_for_caller(&caller, "rpc:head_xss:head:xss".to_owned(), 1)
         .unwrap();
 
     let collected = bridge
@@ -687,85 +520,10 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
     use cordis_package_wasm::loader::{WasmPluginLoader, WasmPluginObserver};
     use cordis_package_wasm::signature::WasmTrustPolicy;
 
-    let wat = r#"
-(component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-(export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-
-  (core module $mem_mod
-(memory (export "memory") 2)
-(global $bump (mut i32) (i32.const 4096))
-(func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-  (local $ptr i32)
-  (local $mask i32)
-  (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-  (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-  (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-  (local.get $ptr)
-)
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $svc "call" (func $svc_call))
-  (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-(import "env" "memory" (memory 2))
-(import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-(data (i32.const 64) "head_cap")
-
-(func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-
-(func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-  (call $svc_call
-    (i32.const 64) (i32.const 8)
-    (local.get $ev_ptr) (local.get $ev_len)
-    (local.get $payload_ptr) (local.get $payload_len)
-    (i32.const 256)
-  )
-  (i32.const 256)
-)
-
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-(with "env" (instance
-  (export "memory" (memory $memory))
-  (export "svc_call" (func $core_svc_call))
-))
-  ))
-
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
-  )
-  (func $lifted_dispose (result (result (error string)))
-(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
-  )
-
-  (instance $lifecycle_inst
-(export "init" (func $lifted_init))
-(export "on-event" (func $lifted_on_event))
-(export "dispose" (func $lifted_dispose))
-  )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
-)
-"#;
-    let wasm_bytes = crate::common::parse_v2_component_wat(wat);
+    let Some(wasm_path) = crate::common::compiled_e2e_guest_v2_wasm() else {
+        return;
+    };
+    let wasm_bytes = std::fs::read(&wasm_path).expect("read e2e_guest v2 wasm");
 
     let ctx = Context::new();
     ctx.provide_named(
@@ -847,13 +605,13 @@ async fn collect_head_elements_enforces_pre_decode_wire_cap_and_element_byte_quo
     .with_plugin_handle(slot);
 
     bridge
-        .register_head_hook_for_caller(&caller, "head:p3".to_owned(), 30)
+        .register_head_hook_for_caller(&caller, "rpc:head_cap:head:p3".to_owned(), 30)
         .unwrap();
     bridge
-        .register_head_hook_for_caller(&caller, "head:oversized".to_owned(), 20)
+        .register_head_hook_for_caller(&caller, "rpc:head_cap:head:oversized".to_owned(), 20)
         .unwrap();
     bridge
-        .register_head_hook_for_caller(&caller, "head:p1".to_owned(), 10)
+        .register_head_hook_for_caller(&caller, "rpc:head_cap:head:p1".to_owned(), 10)
         .unwrap();
 
     let collected = bridge

@@ -28,8 +28,7 @@ pub(super) struct FsEscapeRequest {
     pub(super) target: String,
 }
 
-#[path = "../common/mod.rs"]
-mod common;
+use crate::common;
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static E2E_WASM_PATH: OnceLock<PathBuf> = OnceLock::new();

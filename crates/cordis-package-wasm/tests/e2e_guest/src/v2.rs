@@ -1,10 +1,25 @@
 use std::cell::RefCell;
 
+use cordis_package_sdk::http::HttpResponse as HttpRpcResponse;
+use cordis_package_sdk::ssr::{
+    FragmentBody as SsrFragmentBody, HeadElement as SsrHeadElement, RenderFragmentResponse,
+};
 use cordis_package_sdk::v2::types::{
     ConfigEntry, ConfigField, ConfigValue, Header, HttpRequestEnvelope, HttpResponseEnvelope,
 };
 use cordis_package_sdk::v2::{self, CordisPluginV2};
-use cordis_package_sdk::{ConfigFieldType, ConfigSchema, export_plugin_v2};
+use cordis_package_sdk::{
+    ConfigFieldType, ConfigSchema, decode as decode_postcard, encode as encode_postcard,
+    export_plugin_v2,
+};
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+struct FsEscapeRequest {
+    op: String,
+    path: String,
+    target: String,
+}
 
 thread_local! {
     static WATCH_EVENTS: RefCell<Vec<(String, String, &'static str)>> =
@@ -84,19 +99,32 @@ impl CordisPluginV2 for E2ePluginV2 {
     fn init(config: v2::RawConfig) -> Result<Vec<u8>, String> {
         let mut summary_parts = Vec::with_capacity(config.len());
         let mut mount_route: Option<String> = None;
+        let mut mount_init_route = false;
+        let mut init_route_path: Option<String> = None;
+        let mut register_ssr_hook = false;
 
         for entry in config.entries() {
             let formatted = format_config_value(&entry.value, &entry.nodes);
-            if entry.key == "mount_route"
-                && let ConfigValue::StringVal(path) = &entry.value
-            {
-                mount_route = Some(path.clone());
+            match (entry.key.as_str(), &entry.value) {
+                ("mount_route", ConfigValue::StringVal(path)) => mount_route = Some(path.clone()),
+                ("mount_init_route", ConfigValue::BoolVal(b)) => mount_init_route = *b,
+                ("init_route_path", ConfigValue::StringVal(path)) => {
+                    init_route_path = Some(path.clone())
+                }
+                ("register_ssr_hook", ConfigValue::BoolVal(b)) => register_ssr_hook = *b,
+                _ => {}
             }
             summary_parts.push(format!("{}={formatted}", entry.key));
         }
 
         if let Some(path) = mount_route {
             let _ = v2::server::register_route("GET", &path, "http:v2_item")?;
+        }
+        if mount_init_route && let Some(path) = init_route_path {
+            let _ = v2::server::register_route("GET", &path, "http:init_item")?;
+        }
+        if register_ssr_hook {
+            let _ = v2::ssr::register_head_hook("ssr:head", 10)?;
         }
 
         Ok(summary_parts.join(";").into_bytes())
@@ -112,21 +140,43 @@ impl CordisPluginV2 for E2ePluginV2 {
             .find(|kv| kv.key == "id")
             .map(|kv| kv.value.as_str())
             .unwrap_or("none");
-        let body = format!(
-            "v2:{event_name}:{} {} id={id} body={}",
-            request.method,
-            request.path,
-            String::from_utf8_lossy(&request.body)
-        );
-        Ok(HttpResponseEnvelope {
-            status: 200,
-            status_text: "OK".to_owned(),
-            headers: vec![Header {
-                name: "x-cordis-abi".to_owned(),
-                value: "0.2.0".to_owned(),
-            }],
-            body: body.into_bytes(),
-        })
+        match event_name {
+            "http:init_item" => Ok(HttpResponseEnvelope {
+                status: 200,
+                status_text: "OK".to_owned(),
+                headers: vec![Header {
+                    name: "x-wasm-e2e".to_owned(),
+                    value: "init-route".to_owned(),
+                }],
+                body: format!("item:{id}").into_bytes(),
+            }),
+            "http:dynamic_post" => Ok(HttpResponseEnvelope {
+                status: 201,
+                status_text: "Created".to_owned(),
+                headers: vec![Header {
+                    name: "x-wasm-e2e".to_owned(),
+                    value: "dynamic-route".to_owned(),
+                }],
+                body: request.body,
+            }),
+            _ => {
+                let body = format!(
+                    "v2:{event_name}:{} {} id={id} body={}",
+                    request.method,
+                    request.path,
+                    String::from_utf8_lossy(&request.body)
+                );
+                Ok(HttpResponseEnvelope {
+                    status: 200,
+                    status_text: "OK".to_owned(),
+                    headers: vec![Header {
+                        name: "x-cordis-abi".to_owned(),
+                        value: "0.2.0".to_owned(),
+                    }],
+                    body: body.into_bytes(),
+                })
+            }
+        }
     }
 
     fn on_fs_watch(event_name: &str, event: v2::fs::WatchEvent) -> Result<(), String> {
@@ -145,6 +195,10 @@ impl CordisPluginV2 for E2ePluginV2 {
         page: v2::ssr::PageInfo,
     ) -> Result<Vec<v2::ssr::HeadElement>, String> {
         match event_name {
+            "ssr:head" => Ok(vec![v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
+                name: "x-guest-path".to_owned(),
+                content: page.path,
+            })]),
             "ssr:v2_head_empty" => Ok(Vec::new()),
             "ssr:v2_head_exact" => Ok(vec![
                 v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
@@ -172,6 +226,28 @@ impl CordisPluginV2 for E2ePluginV2 {
                 name: "p3".to_owned(),
                 content: "ok3".to_owned(),
             })]),
+            ev if ev.starts_with("rpc:") => {
+                let rest = &ev["rpc:".len()..];
+                let (svc, method) = rest
+                    .split_once(':')
+                    .ok_or_else(|| format!("malformed rpc head event: {ev}"))?;
+                let req = encode_postcard(&(page.path, page.title)).map_err(|e| e.to_string())?;
+                let resp = v2::service::call(svc, method, &req)?;
+                let elems: Vec<SsrHeadElement> =
+                    decode_postcard(&resp).map_err(|e| e.to_string())?;
+                Ok(elems
+                    .into_iter()
+                    .map(|e| match e {
+                        SsrHeadElement::Meta { name, content } => {
+                            v2::ssr::HeadElement::Meta(v2::ssr::MetaElement { name, content })
+                        }
+                        SsrHeadElement::Link { rel, href } => {
+                            v2::ssr::HeadElement::Link(v2::ssr::LinkElement { rel, href })
+                        }
+                        SsrHeadElement::Style(css) => v2::ssr::HeadElement::Style(css),
+                    })
+                    .collect())
+            }
             _ => Ok(vec![
                 v2::ssr::HeadElement::Meta(v2::ssr::MetaElement {
                     name: "x-v2-hook".to_owned(),
@@ -609,6 +685,72 @@ impl CordisPluginV2 for E2ePluginV2 {
                     .map(|(ev, body)| format!("{ev}:{body}"))
                     .collect();
                 Ok(lines.join("\n").into_bytes())
+            }
+            "cmd:http_get" => {
+                let url: String = decode_postcard(payload).map_err(|e| e.to_string())?;
+                let resp = v2::http::request(&v2::http::HttpRequest {
+                    method: "GET".to_owned(),
+                    url,
+                    headers: Vec::new(),
+                    body: Vec::new(),
+                    timeout_ms: Some(2_000),
+                })?;
+                let out = HttpRpcResponse {
+                    status: resp.status,
+                    headers: resp
+                        .headers
+                        .into_iter()
+                        .map(|h| (h.name, h.value))
+                        .collect(),
+                    body: resp.body,
+                };
+                encode_postcard(&out).map_err(|e| e.to_string())
+            }
+            "cmd:ssr_render" => {
+                let (fragment, path, title): (String, String, String) =
+                    decode_postcard(payload).map_err(|e| e.to_string())?;
+                let resp = v2::ssr::render_fragment(&v2::ssr::RenderFragmentRequest {
+                    fragment,
+                    path,
+                    props: vec![ConfigEntry {
+                        key: "title".to_owned(),
+                        value: ConfigValue::StringVal(title),
+                        nodes: Vec::new(),
+                    }],
+                })?;
+                let out = RenderFragmentResponse {
+                    body: match resp.body {
+                        v2::ssr::FragmentBody::Text(t) => SsrFragmentBody::Text(t),
+                        v2::ssr::FragmentBody::Markup(m) => SsrFragmentBody::Markup(m),
+                        v2::ssr::FragmentBody::Error(e) => SsrFragmentBody::Error(e),
+                    },
+                    head: Vec::new(),
+                };
+                encode_postcard(&out).map_err(|e| e.to_string())
+            }
+            "cmd:mount_dynamic" => {
+                let (method, path, ev): (String, String, String) =
+                    decode_postcard(payload).map_err(|e| e.to_string())?;
+                let id = v2::server::register_route(&method, &path, &ev)?;
+                encode_postcard(&id).map_err(|e| e.to_string())
+            }
+            "cmd:unmount_route" => {
+                let id: u64 = decode_postcard(payload).map_err(|e| e.to_string())?;
+                let removed = v2::server::unregister_route(id)?;
+                encode_postcard(&removed).map_err(|e| e.to_string())
+            }
+            "cmd:fs_escape" => {
+                let req: FsEscapeRequest = decode_postcard(payload).map_err(|e| e.to_string())?;
+                match req.op.as_str() {
+                    "mkdir" => v2::fs::mkdir(&req.path, true)?,
+                    "remove" => v2::fs::remove(&req.path, true, false)?,
+                    "rename" => v2::fs::rename(&req.path, &req.target)?,
+                    "watch" => {
+                        let _ = v2::fs::watch(&req.path, "fs:watch")?;
+                    }
+                    other => return Err(format!("unknown fs_escape op: {other}")),
+                }
+                Ok(Vec::new())
             }
             other => Err(format!("unknown v2 command: {other}")),
         }

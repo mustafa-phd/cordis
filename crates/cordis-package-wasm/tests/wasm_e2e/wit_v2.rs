@@ -574,9 +574,32 @@ async fn v0_2_0_positive_http_bridge_loopback_request() {
             let Ok((mut stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = vec![0u8; 4096];
-            let n = stream.read(&mut buf).await.unwrap_or(0);
-            let raw = String::from_utf8_lossy(&buf[..n]);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            loop {
+                let n = stream.read(&mut tmp).await.unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let body_start = hdr_end + 4;
+                    let hdrs = String::from_utf8_lossy(&buf[..hdr_end]);
+                    let content_len = hdrs
+                        .lines()
+                        .find_map(|l| {
+                            let (k, v) = l.split_once(':')?;
+                            k.eq_ignore_ascii_case("content-length")
+                                .then(|| v.trim().parse::<usize>().ok())
+                                .flatten()
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= body_start + content_len {
+                        break;
+                    }
+                }
+            }
+            let raw = String::from_utf8_lossy(&buf);
             let first_line = raw.lines().next().unwrap_or("");
             let (status_line, extra_hdr, body) = if first_line.starts_with("POST /echo") {
                 let body_part = raw.split("\r\n\r\n").nth(1).unwrap_or("");

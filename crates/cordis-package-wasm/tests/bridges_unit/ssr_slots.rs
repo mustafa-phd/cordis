@@ -294,28 +294,31 @@ fn escape_wat_bytes(bytes: &[u8]) -> String {
     out
 }
 
-/// Builds a WASM plugin whose `on-event` delegates to `service#call(svc, event_name, payload)`.
+/// Builds a v0.2.0 WASM plugin whose `on-ssr-slot` delegates to
+/// `service#call(svc, event_name, slot_name)` and returns the UTF-8 string directly.
 fn slot_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
     let svc_hex = escape_wat_bytes(service_name.as_bytes());
     let svc_len = service_name.len();
+    let v2_types = crate::common::V2_TYPES_WAT;
     let wat = format!(
         r#"
 (component
-  (import "cordis:plugin/service@0.1.0" (instance $svc
-(export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+{v2_types}
+  (import "cordis:plugin/service@0.2.0" (instance $svc
+    (export "call" (func (param "service-name" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
   ))
 
   (core module $mem_mod
-(memory (export "memory") 2)
-(global $bump (mut i32) (i32.const 4096))
-(func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-  (local $ptr i32)
-  (local $mask i32)
-  (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-  (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-  (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-  (local.get $ptr)
-)
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
+      (local.get $ptr)
+    )
   )
   (core instance $mem_inst (instantiate $mem_mod))
   (alias core export $mem_inst "memory" (core memory $memory))
@@ -325,60 +328,101 @@ fn slot_rpc_plugin_wasm(service_name: &str) -> Vec<u8> {
   (core func $core_svc_call (canon lower (func $svc_call) (memory $memory) (realloc $realloc)))
 
   (core module $impl_mod
-(import "env" "memory" (memory 2))
-(import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
-(data (i32.const 64) "{svc_hex}")
+    (import "env" "memory" (memory 2))
+    (import "env" "svc_call" (func $svc_call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 64) "{svc_hex}")
 
-(func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.store (i32.const 260) (i32.const 0))
-  (i32.store (i32.const 264) (i32.const 0))
-  (i32.const 256)
-)
-
-(func (export "on-event") (param $ev_ptr i32) (param $ev_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-  (call $svc_call
-    (i32.const 64) (i32.const {svc_len})
-    (local.get $ev_ptr) (local.get $ev_len)
-    (local.get $payload_ptr) (local.get $payload_len)
-    (i32.const 256)
-  )
-  (i32.const 256)
-)
-
-(func (export "dispose") (result i32)
-  (i32.store (i32.const 256) (i32.const 0))
-  (i32.const 256)
-)
+    (func (export "init") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-http-request") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store16 (i32.const 260) (i32.const 200))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.store (i32.const 268) (i32.const 0))
+      (i32.store (i32.const 272) (i32.const 0))
+      (i32.store (i32.const 276) (i32.const 0))
+      (i32.store (i32.const 280) (i32.const 0))
+      (i32.store (i32.const 284) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-fs-watch") (param i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-ssr-head") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-ssr-slot") (param $ev_ptr i32) (param $ev_len i32) (param $slot_ptr i32) (param $slot_len i32) (param $props_ptr i32) (param $props_len i32) (result i32)
+      (call $svc_call
+        (i32.const 64) (i32.const {svc_len})
+        (local.get $ev_ptr) (local.get $ev_len)
+        (local.get $slot_ptr) (local.get $slot_len)
+        (i32.const 256)
+      )
+      (i32.const 256)
+    )
+    (func (export "dispose") (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
   )
 
   (core instance $impl_inst (instantiate $impl_mod
-(with "env" (instance
-  (export "memory" (memory $memory))
-  (export "svc_call" (func $core_svc_call))
-))
+    (with "env" (instance
+      (export "memory" (memory $memory))
+      (export "svc_call" (func $core_svc_call))
+    ))
   ))
 
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
+  (func $lifted_init (param "config" (list $config-entry)) (result (result (list u8) (error string)))
+    (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
   )
   (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-(canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string)))
+    (canon lift (core func $impl_inst "on-http-request") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_fs_watch (param "event-name" string) (param "event" $watch-event) (result (result (error string)))
+    (canon lift (core func $impl_inst "on-fs-watch") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_head (param "event-name" string) (param "page" $page-info) (result (result (list $head-element) (error string)))
+    (canon lift (core func $impl_inst "on-ssr-head") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_slot (param "event-name" string) (param "slot-name" string) (param "props" (list $config-entry)) (result (result string (error string)))
+    (canon lift (core func $impl_inst "on-ssr-slot") (memory $memory) (realloc $realloc))
   )
   (func $lifted_dispose (result (result (error string)))
-(canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
   )
 
   (instance $lifecycle_inst
-(export "init" (func $lifted_init))
-(export "on-event" (func $lifted_on_event))
-(export "dispose" (func $lifted_dispose))
+    (export "init" (func $lifted_init))
+    (export "on-event" (func $lifted_on_event))
+    (export "on-http-request" (func $lifted_on_http_request))
+    (export "on-fs-watch" (func $lifted_on_fs_watch))
+    (export "on-ssr-head" (func $lifted_on_ssr_head))
+    (export "on-ssr-slot" (func $lifted_on_ssr_slot))
+    (export "dispose" (func $lifted_dispose))
   )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
 "#
     );
-    crate::common::parse_v2_component_wat(&wat)
+    wat::parse_str(&wat).expect("valid v0.2.0 slot_rpc_plugin_wasm")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -409,7 +453,7 @@ async fn ssr_slot_caches_sorted_pre_escaped_snapshots_dispatches_concurrently_an
                             "slot:late" => format!("<late:{tag}>"),
                             other => return Err(format!("unexpected slot event {other}")),
                         };
-                        encode_postcard(&text).map_err(|e| e.to_string())
+                        Ok(text.into_bytes())
                     })
                 },
             )),
@@ -541,7 +585,10 @@ async fn ssr_slot_caches_sorted_pre_escaped_snapshots_dispatches_concurrently_an
     .await
     .expect("dynamic slot providers must execute concurrently to pass 2-party barrier")
     .unwrap();
-    assert_eq!(rendered, "&lt;early:req&gt;&lt;mid&gt;&lt;late:req&gt;");
+    assert_eq!(
+        rendered,
+        "&lt;early:sidebar&gt;&lt;mid&gt;&lt;late:sidebar&gt;"
+    );
 
     // Unregistering a single provider rebuilds only the affected slot's snapshot.
     assert!(
@@ -627,12 +674,8 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
                                 late_failed.notified().await;
                                 Err("early-priority-failure".to_owned())
                             }
-                            "cap:oversized" => {
-                                encode_postcard(&"x".repeat(40)).map_err(|e| e.to_string())
-                            }
-                            "cap:chunk" => {
-                                encode_postcard(&"a".repeat(20)).map_err(|e| e.to_string())
-                            }
+                            "cap:oversized" => Ok("x".repeat(40).into_bytes()),
+                            "cap:chunk" => Ok("a".repeat(20).into_bytes()),
                             other => Err(format!("unexpected event {other}")),
                         }
                     })
@@ -793,10 +836,13 @@ async fn ssr_slot_returns_first_error_in_deterministic_order_and_enforces_output
     assert!(obs_b.drop_tracker().all_dropped());
 }
 
-/// Builds a WASM plugin whose `on-event` traps immediately via `unreachable`.
+/// Builds a v0.2.0 WASM plugin whose `on-ssr-slot` traps immediately via `unreachable`.
 fn trapping_slot_plugin_wasm() -> Vec<u8> {
-    let wat = r#"
+    let v2_types = crate::common::V2_TYPES_WAT;
+    let wat = format!(
+        r#"
 (component
+{v2_types}
   (core module $mem_mod
     (memory (export "memory") 1)
     (global $bump (mut i32) (i32.const 1024))
@@ -817,6 +863,33 @@ fn trapping_slot_plugin_wasm() -> Vec<u8> {
       (i32.const 256)
     )
     (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-http-request") (param i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store16 (i32.const 260) (i32.const 200))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.store (i32.const 268) (i32.const 0))
+      (i32.store (i32.const 272) (i32.const 0))
+      (i32.store (i32.const 276) (i32.const 0))
+      (i32.store (i32.const 280) (i32.const 0))
+      (i32.store (i32.const 284) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-fs-watch") (param i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-ssr-head") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-ssr-slot") (param i32 i32 i32 i32 i32 i32) (result i32)
       (unreachable)
     )
     (func (export "dispose") (result i32)
@@ -828,11 +901,23 @@ fn trapping_slot_plugin_wasm() -> Vec<u8> {
     (with "env" (instance (export "memory" (memory $memory))))
   ))
 
-  (func $lifted_init (param "config" (list u8)) (result (result (list u8) (error string)))
+  (func $lifted_init (param "config" (list $config-entry)) (result (result (list u8) (error string)))
     (canon lift (core func $impl_inst "init") (memory $memory) (realloc $realloc))
   )
   (func $lifted_on_event (param "event-name" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
     (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_http_request (param "event-name" string) (param "request" $http-request-envelope) (result (result $http-response-envelope (error string)))
+    (canon lift (core func $impl_inst "on-http-request") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_fs_watch (param "event-name" string) (param "event" $watch-event) (result (result (error string)))
+    (canon lift (core func $impl_inst "on-fs-watch") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_head (param "event-name" string) (param "page" $page-info) (result (result (list $head-element) (error string)))
+    (canon lift (core func $impl_inst "on-ssr-head") (memory $memory) (realloc $realloc))
+  )
+  (func $lifted_on_ssr_slot (param "event-name" string) (param "slot-name" string) (param "props" (list $config-entry)) (result (result string (error string)))
+    (canon lift (core func $impl_inst "on-ssr-slot") (memory $memory) (realloc $realloc))
   )
   (func $lifted_dispose (result (result (error string)))
     (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
@@ -840,12 +925,17 @@ fn trapping_slot_plugin_wasm() -> Vec<u8> {
   (instance $lifecycle_inst
     (export "init" (func $lifted_init))
     (export "on-event" (func $lifted_on_event))
+    (export "on-http-request" (func $lifted_on_http_request))
+    (export "on-fs-watch" (func $lifted_on_fs_watch))
+    (export "on-ssr-head" (func $lifted_on_ssr_head))
+    (export "on-ssr-slot" (func $lifted_on_ssr_slot))
     (export "dispose" (func $lifted_dispose))
   )
-  (export "cordis:plugin/lifecycle@0.1.0" (instance $lifecycle_inst))
+  (export "cordis:plugin/lifecycle@0.2.0" (instance $lifecycle_inst))
 )
-"#;
-    crate::common::parse_v2_component_wat(wat)
+"#
+    );
+    wat::parse_str(&wat).expect("valid v0.2.0 trapping_slot_plugin_wasm")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -865,10 +955,8 @@ async fn ssr_slot_isolates_trapping_malformed_and_oversized_dynamic_providers_in
                 Box::pin(async move {
                     match method.as_str() {
                         "slot:malformed" => Ok(vec![0xFF, 0xFF, 0xFF, 0xFF]),
-                        "slot:oversized" => {
-                            encode_postcard(&"Z".repeat(256)).map_err(|e| e.to_string())
-                        }
-                        "slot:healthy" => encode_postcard(&"<b>dyn</b>").map_err(|e| e.to_string()),
+                        "slot:oversized" => Ok("Z".repeat(256).into_bytes()),
+                        "slot:healthy" => Ok(b"<b>dyn</b>".to_vec()),
                         other => Err(format!("unexpected event {other}")),
                     }
                 })

@@ -39,7 +39,17 @@ async fn loads_wasm_plugin_passes_postcard_config_calls_host_service_and_returns
     ctx.provide_named("echo", echo_svc).unwrap();
 
     // Write a real .wasm component artifact to disk and load it via WasmPluginLoader::compile_file.
-    let wasm_bytes = common::build_service_calling_plugin_wasm("echo", "greet", None);
+    let init_payload = encode_postcard(&PluginConfig {
+        greeting: "cordis-rust".to_owned(),
+        repeat: 21,
+    })
+    .unwrap();
+    let wasm_bytes = common::build_service_calling_plugin_wasm_with_payload(
+        "echo",
+        "greet",
+        &init_payload,
+        None,
+    );
     let tmp_dir =
         std::env::temp_dir().join(format!("cordis-wasm-integration-{}", std::process::id()));
     std::fs::create_dir_all(&tmp_dir).unwrap();
@@ -225,7 +235,6 @@ async fn mediates_virtual_fs_through_cordis_fs_and_blocks_escapes() {
 #[tokio::test]
 async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_sandbox_paths() {
     use cordis_fs::local::LocalFs;
-    use cordis_fs::{DirEntry, Stats};
     use std::os::unix::fs::symlink;
 
     let base_dir = std::env::temp_dir().join(format!(
@@ -451,7 +460,7 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
         let bytes = run_plugin(&loader, name, &common::build_fs_stat_plugin_wasm(path))
             .await
             .unwrap_or_else(|e| panic!("stat({path:?}) must succeed, got: {e}"));
-        let _stats: Stats = decode_postcard(&bytes).expect("valid postcard Stats");
+        assert_eq!(bytes, b"ok");
     }
 
     // 3b. stat: outside symlinks are denied.
@@ -477,11 +486,8 @@ async fn local_fs_blocks_symlink_escapes_across_all_fs_operations_and_allows_in_
         let bytes = run_plugin(&loader, name, &common::build_fs_readdir_plugin_wasm(path))
             .await
             .unwrap_or_else(|e| panic!("read-dir({path:?}) must succeed, got: {e}"));
-        let entries: Vec<DirEntry> = decode_postcard(&bytes).expect("valid postcard DirEntry list");
-        assert!(
-            !entries.is_empty(),
-            "expected non-empty directory for {name}"
-        );
+        let count = u32::from_le_bytes(bytes.try_into().expect("4-byte entry count"));
+        assert!(count > 0, "expected non-empty directory for {name}");
     }
 
     // 4b. read-dir: outside symlinks are denied.
