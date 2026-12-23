@@ -96,10 +96,14 @@ mod runtime {
       if task_cancelled.load(Ordering::Acquire) {
         return;
       }
+      let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
+      let _abort_sub = signal.on_abort_scoped(move || {
+        let _ = abort_tx.send(());
+      });
       tokio::select! {
         biased;
         () = notified => {}
-        () = signal.aborted() => {
+        _ = &mut abort_rx => {
           task_cancelled.store(true, Ordering::Release);
         }
         () = body => {}
@@ -162,13 +166,15 @@ mod runtime {
       let base_instant = Instant::now();
       spawn_scoped(self, |signal, cancelled| async move {
         let mut cursor_ms = base_wall_ms;
+        let mut sleep = std::pin::pin!(tokio::time::sleep_until(base_instant));
         loop {
           let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) else {
             return;
           };
           let offset_ms = next_ms.saturating_sub(base_wall_ms).max(0) as u64;
           let deadline = base_instant + Duration::from_millis(offset_ms);
-          tokio::time::sleep_until(deadline).await;
+          sleep.as_mut().reset(deadline);
+          sleep.as_mut().await;
           if signal.is_aborted() {
             cancelled.store(true, Ordering::Release);
             return;
