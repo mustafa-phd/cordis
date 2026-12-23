@@ -610,7 +610,11 @@ mod imp {
                     while let Some(c) = body.next().await {
                         f.write_all(&c?).await.map_err(me)?;
                     }
-                    f.flush().await.map_err(me)
+                    f.flush().await.map_err(me)?;
+                    if opts.sync {
+                        f.sync_all().await.map_err(me)?;
+                    }
+                    Ok(())
                 }
                 .await;
                 drop(f);

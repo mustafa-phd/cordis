@@ -285,3 +285,150 @@ async fn resolve_and_stat_fuses_canonicalize_and_metadata() {
         );
     }
 }
+
+#[tokio::test]
+async fn local_fs_direct_append_and_atomic_writes_with_sync_flag() {
+    use std::sync::Arc;
+
+    use cordis_fs::{Fs, TransferOptions, WriteOptions, bytes_stream, is_temporary_file};
+
+    let dir = UnitTempDir::new("sync-writes");
+    let local = Arc::new(LocalFs::new());
+    let fs = Fs::new();
+    let _g = fs
+        .mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>)
+        .unwrap();
+
+    // Direct write via Fs with sync: true and sync: false
+    let direct_sync = dir.0.join("direct-sync.txt");
+    let direct_sync_url = Url::from_file_path(&direct_sync).unwrap();
+    fs.write_file(
+        direct_sync_url.clone(),
+        "durable-direct",
+        WriteOptions {
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&direct_sync).unwrap(),
+        "durable-direct"
+    );
+
+    let direct_nosync = dir.0.join("direct-nosync.txt");
+    let direct_nosync_url = Url::from_file_path(&direct_nosync).unwrap();
+    fs.write_file(
+        direct_nosync_url.clone(),
+        "fast-direct",
+        WriteOptions {
+            sync: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&direct_nosync).unwrap(),
+        "fast-direct"
+    );
+
+    // Append with sync: true and sync: false
+    fs.append_file(
+        direct_sync_url.clone(),
+        "+synced-tail",
+        WriteOptions {
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&direct_sync).unwrap(),
+        "durable-direct+synced-tail"
+    );
+
+    fs.append_file(
+        direct_nosync_url.clone(),
+        "+fast-tail",
+        WriteOptions {
+            sync: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&direct_nosync).unwrap(),
+        "fast-direct+fast-tail"
+    );
+
+    // Staged atomic write (create + overwrite) with sync: true and sync: false
+    let atomic_path = dir.0.join("manifest.json");
+    let atomic_url = Url::from_file_path(&atomic_path).unwrap();
+    fs.write_file(
+        atomic_url.clone(),
+        "{\"v\":1}",
+        WriteOptions {
+            atomic: true,
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&atomic_path).unwrap(), "{\"v\":1}");
+
+    fs.write_file(
+        atomic_url.clone(),
+        "{\"v\":2}",
+        WriteOptions {
+            atomic: true,
+            sync: true,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&atomic_path).unwrap(), "{\"v\":2}");
+
+    fs.write_file(
+        atomic_url,
+        "{\"v\":3}",
+        WriteOptions {
+            atomic: true,
+            sync: false,
+            ..Default::default()
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(std::fs::read_to_string(&atomic_path).unwrap(), "{\"v\":3}");
+
+    // Direct provider call with TransferOptions { sync: true, .. }
+    let prov_path = dir.0.join("provider-sync.txt");
+    let prov_url = Url::from_file_path(&prov_path).unwrap();
+    local
+        .write(
+            prov_url,
+            bytes_stream(b"provider-synced".to_vec()),
+            TransferOptions {
+                sync: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&prov_path).unwrap(),
+        "provider-synced"
+    );
+
+    // Ensure no leftover temporary staging files exist in the directory.
+    for entry in std::fs::read_dir(&dir.0).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(!is_temporary_file(&name), "unexpected temp file: {name}");
+    }
+}

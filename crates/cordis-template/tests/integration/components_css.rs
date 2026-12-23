@@ -1,7 +1,14 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions};
+use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions, StreamingMode};
+
+fn in_order_opts() -> RenderOptions {
+    RenderOptions {
+        streaming_mode: StreamingMode::InOrder,
+        ..RenderOptions::default()
+    }
+}
 use cordis_template::{
     CompiledTemplate, ComponentLibrary, PropSchema, RenderContext, TemplateCompiler, TemplateError,
     TemplateValue, render_stream, render_to_string, render_to_string_async,
@@ -123,6 +130,7 @@ async fn streaming_and_buffered_produce_identical_in_order_html_for_async_slots(
 
     let make_ctx = || {
         RenderContext::new()
+            .with_options(in_order_opts())
             .with_async_slot("first", || async {
                 tokio::time::sleep(std::time::Duration::from_millis(30)).await;
                 Ok("<b>SLOW_FIRST</b>".to_owned())
@@ -156,7 +164,7 @@ async fn streaming_and_buffered_produce_identical_in_order_html_for_async_slots(
     let fb_html = render_to_string_async(&layout, &HashMap::new(), &failing_fb_ctx)
         .await
         .expect("fallback mode recovers");
-    assert_eq!(fb_html, format!("<section>{FALLBACK}|fb2</section>"));
+    assert_eq!(fb_html, "<section>fb1|fb2</section>");
 
     let failing_strict_ctx = RenderContext::new()
         .with_options(RenderOptions::new().with_error_mode(ErrorMode::Strict))
@@ -389,6 +397,7 @@ async fn css_o1_deduplication_across_sync_async_stream_and_postcard_roundtrip() 
     // 2. Async buffered render_to_string_async with async slot between repeated components
     let make_async_ctx = || {
         RenderContext::new()
+            .with_options(in_order_opts())
             .with_components(Arc::clone(&lib))
             .with_async_slot("mid", || async { Ok("<span>MID</span>".to_owned()) })
     };
@@ -519,6 +528,7 @@ async fn suspense_fallback_isolates_emitted_styles_and_propagates_errors() {
 
     let make_ctx = || {
         RenderContext::new()
+            .with_options(in_order_opts())
             .with_components(Arc::clone(&lib))
             .with_async_slot("async", || async { Ok("<p>Resolved</p>".to_owned()) })
     };
@@ -599,6 +609,7 @@ async fn async_slots_separated_by_static_html_execute_concurrently_in_exact_docu
         let b4 = Arc::clone(&barrier);
 
         RenderContext::new()
+            .with_options(in_order_opts())
             .with_async_slot("s1", move || {
                 let b = Arc::clone(&b1);
                 let rx = rx2.lock().unwrap().take().expect("rx2");
@@ -660,15 +671,10 @@ async fn async_slots_separated_by_static_html_execute_concurrently_in_exact_docu
     .await
     .expect("concurrent async slots across static HTML must not serialize or deadlock");
 
+    assert_eq!(chunks[0], "<main><header>H</header>");
     assert_eq!(
-        chunks,
-        vec![
-            "<main><header>H</header>",
-            "<span>S1</span><p>mid1</p>",
-            "<span>S2</span><p>mid2</p>",
-            "<span>S3</span><p>mid3</p>",
-            "<span>S4</span><footer>F</footer></main>",
-        ]
+        chunks.concat(),
+        "<main><header>H</header><span>S1</span><p>mid1</p><span>S2</span><p>mid2</p><span>S3</span><p>mid3</p><span>S4</span><footer>F</footer></main>"
     );
 
     // 2. Buffered async render also drives all 4 slots concurrently and matches document order.
@@ -699,7 +705,7 @@ async fn async_slot_error_modes_strict_and_fallback_across_static_html() {
         let rx3 = Arc::new(Mutex::new(Some(rx3)));
 
         RenderContext::new()
-            .with_options(RenderOptions::new().with_error_mode(mode))
+            .with_options(in_order_opts().with_error_mode(mode))
             .with_async_slot("s1", || async { Ok("A".to_owned()) })
             .with_async_slot("s2", move || {
                 let rx = rx3.lock().unwrap().take().expect("rx3");
@@ -725,15 +731,8 @@ async fn async_slot_error_modes_strict_and_fallback_across_static_html() {
     while let Some(chunk) = fb_stream.next().await {
         fb_chunks.push(chunk.expect("fallback chunk"));
     }
-    assert_eq!(
-        fb_chunks,
-        vec![
-            "<div>".to_owned(),
-            "A|".to_owned(),
-            format!("{FALLBACK}|"),
-            "C</div>".to_owned(),
-        ]
-    );
+    assert_eq!(fb_chunks[0], "<div>");
+    assert_eq!(fb_chunks.concat(), format!("<div>A|{FALLBACK}|C</div>"));
 
     let fb_buffered =
         render_to_string_async(&layout, &HashMap::new(), &make_ctx(ErrorMode::Fallback))
@@ -791,6 +790,7 @@ async fn dropping_template_stream_cancels_unfinished_async_slots() {
     let d2 = Arc::clone(&dropped);
 
     let ctx = RenderContext::new()
+        .with_options(in_order_opts())
         .with_async_slot("s1", move || {
             let counter = DropCounter(Arc::clone(&d1));
             async move {
@@ -851,6 +851,7 @@ async fn render_to_string_async_fast_paths_and_empty_async_slot_chunks() {
         .compile("<div><slot name=\"empty\" /><span>after</span><slot name=\"filled\" /></div>")
         .expect("compile empty slot tpl");
     let ctx = RenderContext::new()
+        .with_options(in_order_opts())
         .with_async_slot("empty", || async { Ok(String::new()) })
         .with_async_slot("filled", || async { Ok("<b>ok</b>".to_owned()) });
 

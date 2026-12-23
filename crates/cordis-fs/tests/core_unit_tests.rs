@@ -270,3 +270,53 @@ fn invalid_prefix_rejected_on_compile() {
     let err = FsPolicy::compile(bad).unwrap_err();
     assert_eq!(err.code, FsErrorCode::InvalidPath);
 }
+
+#[test]
+fn write_and_transfer_options_sync_defaults_and_roundtrip() {
+    assert!(!WriteOptions::default().sync);
+    assert!(!TransferOptions::default().sync);
+
+    for sync in [false, true] {
+        let wo = WriteOptions {
+            exclusive: true,
+            mode: Some(0o600),
+            atomic: true,
+            if_match: Some("v1".to_owned()),
+            append: false,
+            sync,
+        };
+        let decoded_wo: WriteOptions =
+            postcard::from_bytes(&postcard::to_allocvec(&wo).unwrap()).unwrap();
+        assert_eq!(decoded_wo, wo);
+
+        let to = TransferOptions {
+            exclusive: false,
+            atomic: true,
+            mode: Some(0o644),
+            if_match: Some("v2".to_owned()),
+            append: true,
+            sync,
+        };
+        let decoded_to: TransferOptions =
+            postcard::from_bytes(&postcard::to_allocvec(&to).unwrap()).unwrap();
+        assert_eq!(decoded_to, to);
+    }
+
+    // Legacy payloads omitting `sync` deserialize cleanly via `#[serde(default)]`.
+    use serde::Deserialize;
+    use serde::de::value::{Error as ValueError, MapDeserializer};
+
+    let legacy_wo =
+        MapDeserializer::<_, ValueError>::new([("exclusive", false), ("atomic", true)].into_iter());
+    let decoded_legacy_wo = WriteOptions::deserialize(legacy_wo).unwrap();
+    assert!(decoded_legacy_wo.atomic);
+    assert!(!decoded_legacy_wo.append);
+    assert!(!decoded_legacy_wo.sync);
+
+    let legacy_to =
+        MapDeserializer::<_, ValueError>::new([("exclusive", true), ("atomic", false)].into_iter());
+    let decoded_legacy_to = TransferOptions::deserialize(legacy_to).unwrap();
+    assert!(decoded_legacy_to.exclusive);
+    assert!(!decoded_legacy_to.append);
+    assert!(!decoded_legacy_to.sync);
+}

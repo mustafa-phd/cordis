@@ -34,15 +34,15 @@ jobs:
       - name: Cache Cargo
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
-      - name: Build CLI release binaries
-        run: cargo build --locked --release -p create-cordis --bin create-cordis -p cordis-cli --bin cordis
+      - name: Build CLI release binary
+        run: cargo build --locked --release -p cordis-cli --bin cordis
 
       - name: Package CLI archives
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p release-assets
-          for bin in create-cordis cordis; do
+          for bin in cordis; do
             cp "target/release/${bin}" "release-assets/${bin}"
             archive="${bin}-x86_64-unknown-linux-gnu.tar.gz"
             tar -czf "release-assets/${archive}" -C release-assets "${bin}"

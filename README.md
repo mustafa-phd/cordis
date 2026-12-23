@@ -18,36 +18,36 @@ This workspace targets **Rust `1.100.1`** (pinned in [`rust-toolchain.toml`](./r
 rustc --version
 rustup target list --installed
 
-# Format check, lint, and test the scaffolder crate
+# Format check, lint, and test the CLI and scaffolder crate
 cargo fmt --all -- --check
-cargo clippy --locked -p create-cordis --all-targets -- -D warnings
-cargo test --locked -p create-cordis --all-targets
+cargo clippy --locked -p cordis-cli --all-targets -- -D warnings
+cargo test --locked -p cordis-cli --all-targets
 ```
 
-## Quick Start with `create-cordis`
+## Quick Start with `cordis-cli`
 
-Scaffold a new Rust application or WASM plugin offline using [`crates/create-cordis`](./crates/create-cordis):
+Scaffold a new Rust application or WASM plugin offline using `cordis create` from [`crates/cordis-cli`](./crates/cordis-cli):
 
 ```bash
 # Scaffold the default Rust application (`rust-app`) offline
-cargo run -p create-cordis -- my-app --yes
+cargo run -p cordis-cli -- create my-app --yes
 cd my-app
 cargo check
 cargo test
 cargo run
 
 # Scaffold a WASM-only plugin (`wasm-plugin`) offline
-cargo run -p create-cordis -- my-plugin --template wasm-plugin --yes
+cargo run -p cordis-cli -- create my-plugin --template wasm-plugin --yes
 cd my-plugin
 cargo test
 cargo build --target wasm32-wasip2 --release
 ```
 
-Run `cargo run -p create-cordis -- --help` for all options (`--template`, `--dry-run`, `--forced`, `--git`, `--yes`).
+Run `cargo run -p cordis-cli -- create --help` for all options (`--template`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`).
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
-[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.1.0`) Cordis plugin using `cordis-package-sdk`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
+[`examples/wasm-plugin`](./examples/wasm-plugin) demonstrates a minimal WebAssembly Component Model (`cordis:plugin@0.2.0`) Cordis plugin using `cordis-package-sdk`, `serde`, and binary `postcard` with zero JSON wire serialization and zero `regex`:
 
 ```bash
 # Run native unit tests

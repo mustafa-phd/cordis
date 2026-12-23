@@ -1109,3 +1109,148 @@ async fn strict_mode_aborts_without_invoking_error_fallback() {
 
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+#[tokio::test]
+async fn per_boundary_error_fallback_precedence_escaping_and_strict_mode() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    let make_page = || {
+        h("div")
+            .child(try_suspense_with_fallback(
+                "loading-local",
+                Some(raw("<p>local-err</template></p>")),
+                async { Err::<Html, _>("local-fail") },
+            ))
+            .child(try_suspense_with_fallback(
+                "loading-timeout",
+                Some(h("em").text("local-timeout")),
+                async { std::future::pending::<Result<Html, SsrError>>().await },
+            ))
+            .child(try_suspense("loading-global", async {
+                Err::<Html, _>("global-fail")
+            }))
+    };
+
+    // 1. OutOfOrder with global error_fallback: per-boundary wins (with </template> escaped),
+    //    while boundary without per-boundary fallback falls through to global error_fallback.
+    let global_calls = Arc::new(AtomicUsize::new(0));
+    let gc = Arc::clone(&global_calls);
+    let ooo_opts = opts(
+        StreamingMode::OutOfOrder,
+        ErrorMode::Fallback,
+        Some(Duration::from_millis(25)),
+        Some(Duration::from_secs(5)),
+    )
+    .with_error_fallback(move |_| {
+        gc.fetch_add(1, Ordering::SeqCst);
+        "<span>global-fb</span>".to_owned()
+    });
+    let mut ooo = render_stream_with_options(make_page(), ooo_opts);
+    let mut ooo_chunks = Vec::new();
+    while let Some(item) = ooo.next().await {
+        ooo_chunks.push(item.expect("ooo chunk"));
+    }
+    let ooo_html = ooo_chunks.concat();
+    assert!(ooo_html.contains("loading-local"));
+    assert!(ooo_html.contains("<p>local-err&lt;/template></p>"));
+    assert!(ooo_html.contains("<em>local-timeout</em>"));
+    assert!(ooo_html.contains("<span>global-fb</span>"));
+    assert!(!ooo_html.contains(FALLBACK));
+    assert_eq!(global_calls.load(Ordering::SeqCst), 1);
+
+    // 2. InOrder with global error_fallback: per-boundary wins, no swap scripts.
+    let io_calls = Arc::new(AtomicUsize::new(0));
+    let ic = Arc::clone(&io_calls);
+    let io_opts = opts(
+        StreamingMode::InOrder,
+        ErrorMode::Fallback,
+        Some(Duration::from_millis(25)),
+        Some(Duration::from_secs(5)),
+    )
+    .with_error_fallback(move |_| {
+        ic.fetch_add(1, Ordering::SeqCst);
+        "<span>global-fb</span>".to_owned()
+    });
+    let mut io = render_stream_with_options(make_page(), io_opts.clone());
+    let mut io_chunks = Vec::new();
+    while let Some(item) = io.next().await {
+        io_chunks.push(item.expect("io chunk"));
+    }
+    let io_html = io_chunks.concat();
+    assert_eq!(
+        io_html,
+        "<div><p>local-err</template></p><em>local-timeout</em><span>global-fb</span></div>"
+    );
+    assert_js_free_in_order_html(&io_html);
+    assert_eq!(io_calls.load(Ordering::SeqCst), 1);
+
+    // 3. Buffered render_to_string_with_options without global error_fallback:
+    //    per-boundary wins for boundaries with one, FALLBACK for boundary without.
+    let buf_opts = opts(
+        StreamingMode::OutOfOrder,
+        ErrorMode::Fallback,
+        Some(Duration::from_millis(25)),
+        Some(Duration::from_secs(5)),
+    );
+    let buf_html = render_to_string_with_options(make_page(), &buf_opts)
+        .await
+        .expect("buffered ok");
+    assert_eq!(
+        buf_html,
+        format!("<div><p>local-err</template></p><em>local-timeout</em>{FALLBACK}</div>")
+    );
+
+    // 4. ErrorMode::Strict ignores per-boundary error fallback and propagates error.
+    let strict_page = h("div").child(try_suspense_with_fallback(
+        "loading",
+        Some(h("p").text("must-not-use")),
+        async { Err::<Html, _>("strict-fail") },
+    ));
+    let strict_err = render_to_string_with_options(
+        strict_page,
+        &opts(StreamingMode::InOrder, ErrorMode::Strict, None, None),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(strict_err, SsrError::Deferred("strict-fail".to_owned()));
+}
+
+#[test]
+fn cordis_ssr_streams_work_outside_tokio_runtime_with_timeouts_configured() {
+    use futures_util::Stream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+        let page = h("div").child(suspense("loading", async { h("b").text("ok") }));
+        let mut stream = render_stream_with_options(
+            page,
+            opts(
+                mode,
+                ErrorMode::Fallback,
+                Some(Duration::from_millis(25)),
+                Some(Duration::from_millis(50)),
+            ),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut out = String::new();
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(chunk))) => out.push_str(&chunk),
+                Poll::Ready(Some(Err(e))) => panic!("unexpected error: {e:?}"),
+                Poll::Ready(None) => break,
+                Poll::Pending => panic!("ready future should not return Pending"),
+            }
+        }
+        assert!(out.contains("<b>ok</b>"));
+        if mode == StreamingMode::InOrder {
+            assert_eq!(out, "<div><b>ok</b></div>");
+        } else {
+            assert!(out.contains("<template id=\"cordis-s-0\""));
+            assert!(out.contains("$cordisRC(0)"));
+        }
+    }
+}

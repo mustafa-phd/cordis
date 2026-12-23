@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
-use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions};
+use cordis_ssr::{ErrorMode, FALLBACK, RenderOptions, StreamingMode};
 use cordis_template::{
     ComponentLibrary, RenderContext, TemplateCompiler, TemplateError, render_stream,
     render_to_string, render_to_string_async,
@@ -41,25 +41,44 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         )
         .expect("compile template");
 
-    // 1. ErrorMode::Fallback emits authored fallback HTML in exact document order
-    let mut fallback_opts = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
-    fallback_opts.boundary_timeout = Some(Duration::from_millis(25));
-    let ctx_fb = RenderContext::new()
-        .with_options(fallback_opts)
+    // 1. ErrorMode::Fallback emits authored fallback HTML in exact document order in InOrder mode
+    let mut fallback_in_order = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    fallback_in_order.streaming_mode = StreamingMode::InOrder;
+    fallback_in_order.boundary_timeout = Some(Duration::from_millis(25));
+    let ctx_fb_io = RenderContext::new()
+        .with_options(fallback_in_order)
         .with_async_slot("feed", std::future::pending);
 
-    let stream = render_stream(&tpl, &HashMap::new(), &ctx_fb).expect("render_stream");
+    let stream = render_stream(&tpl, &HashMap::new(), &ctx_fb_io).expect("render_stream");
     let streamed = collect_stream(stream)
         .await
         .expect("fallback stream succeeds");
     assert_eq!(
         streamed,
-        format!("<main>{FALLBACK}<footer>End</footer></main>")
+        "<main><p>Loading failed</p><footer>End</footer></main>"
     );
     assert!(!streamed.contains("<template"));
     assert!(!streamed.contains("$cordisRC"));
 
-    let buffered = render_to_string_async(&tpl, &HashMap::new(), &ctx_fb)
+    // 1b. Default OutOfOrder mode honors StreamingMode::OutOfOrder with <template> + $cordisRC swap
+    let mut fallback_ooo = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    fallback_ooo.boundary_timeout = Some(Duration::from_millis(25));
+    let ctx_fb_ooo = RenderContext::new()
+        .with_options(fallback_ooo)
+        .with_async_slot("feed", std::future::pending);
+
+    let ooo_stream = render_stream(&tpl, &HashMap::new(), &ctx_fb_ooo).expect("ooo render_stream");
+    let ooo_streamed = collect_stream(ooo_stream)
+        .await
+        .expect("ooo fallback stream succeeds");
+    assert!(ooo_streamed.contains("<template id=\"cordis-s-0\""));
+    assert!(ooo_streamed.contains("$cordisRC(0)"));
+    assert!(ooo_streamed.contains(
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>Loading failed</p></template>"
+    ));
+
+    // render_to_string_async always emits plain in-order HTML without swap scripts even with OutOfOrder options
+    let buffered = render_to_string_async(&tpl, &HashMap::new(), &ctx_fb_ooo)
         .await
         .expect("fallback render_to_string_async succeeds");
     assert_eq!(buffered, streamed);
@@ -105,6 +124,7 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
     let dropped_b_clone = Arc::clone(&dropped_b);
 
     let mut fallback_opts = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    fallback_opts.streaming_mode = StreamingMode::InOrder;
     fallback_opts.render_timeout = Some(Duration::from_millis(30));
     let ctx_fb = RenderContext::new()
         .with_options(fallback_opts)
@@ -135,7 +155,7 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         .expect("fallback stream drains after render_timeout");
     assert_eq!(
         streamed,
-        format!("<section>{FALLBACK}<p>mid</p>{FALLBACK}</section>")
+        "<section><em>fb-a</em><p>mid</p><em>fb-b</em></section>"
     );
     assert!(dropped_a.load(Ordering::SeqCst), "slot a future dropped");
     assert!(dropped_b.load(Ordering::SeqCst), "slot b future dropped");
@@ -191,7 +211,7 @@ async fn failing_async_slot_emits_authored_fallback_or_generic_fallback() {
     let authored_out = render_to_string_async(&authored_tpl, &HashMap::new(), &ctx)
         .await
         .expect("authored fallback succeeds");
-    assert_eq!(authored_out, format!("<div>{FALLBACK}</div>"));
+    assert_eq!(authored_out, "<div><span>Custom Fallback</span></div>");
 
     let generic_out = render_to_string_async(&no_fallback_tpl, &HashMap::new(), &ctx)
         .await
@@ -206,28 +226,38 @@ fn non_tokio_executor_degrades_gracefully_without_panicking() {
         .compile("<div><slot name=\"item\"><p>fb</p></slot></div>")
         .expect("compile template");
 
-    let opts = RenderOptions {
-        boundary_timeout: Some(Duration::from_millis(20)),
-        render_timeout: Some(Duration::from_millis(50)),
-        ..RenderOptions::default()
-    };
-    let ctx = RenderContext::new()
-        .with_options(opts)
-        .with_async_slot("item", || async { Ok("<b>ok</b>".to_owned()) });
+    for mode in [StreamingMode::InOrder, StreamingMode::OutOfOrder] {
+        let opts = RenderOptions {
+            streaming_mode: mode,
+            boundary_timeout: Some(Duration::from_millis(20)),
+            render_timeout: Some(Duration::from_millis(50)),
+            ..RenderOptions::default()
+        };
+        let ctx = RenderContext::new()
+            .with_options(opts)
+            .with_async_slot("item", || async { Ok("<b>ok</b>".to_owned()) });
 
-    let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).expect("render_stream");
-    let waker = Waker::noop();
-    let mut cx = Context::from_waker(waker);
-    let mut out = String::new();
-    loop {
-        match Pin::new(&mut stream).poll_next(&mut cx) {
-            Poll::Ready(Some(Ok(chunk))) => out.push_str(&chunk),
-            Poll::Ready(Some(Err(err))) => panic!("unexpected error: {err:?}"),
-            Poll::Ready(None) => break,
-            Poll::Pending => panic!("ready future should not return Pending"),
+        let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).expect("render_stream");
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut out = String::new();
+        loop {
+            match Pin::new(&mut stream).poll_next(&mut cx) {
+                Poll::Ready(Some(Ok(chunk))) => out.push_str(&chunk),
+                Poll::Ready(Some(Err(err))) => panic!("unexpected error: {err:?}"),
+                Poll::Ready(None) => break,
+                Poll::Pending => panic!("ready future should not return Pending"),
+            }
+        }
+        if mode == StreamingMode::InOrder {
+            assert_eq!(out, "<div><b>ok</b></div>");
+        } else {
+            assert!(out.contains("<template id=\"cordis-s-0\""));
+            assert!(out.contains("<p>fb</p>"));
+            assert!(out.contains("<b>ok</b>"));
+            assert!(out.contains("$cordisRC(0)"));
         }
     }
-    assert_eq!(out, "<div><b>ok</b></div>");
 }
 
 #[tokio::test]
@@ -345,4 +375,285 @@ async fn async_slot_fallback_deduplicates_emitted_styles_without_suppressing_lat
         1,
         "StyledB style unique to unused fallback must still render later in document, got: {ok_out}"
     );
+}
+
+#[tokio::test]
+async fn render_stream_honors_out_of_order_and_in_order_modes_with_concurrent_slots() {
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile(
+            "<main><slot name=\"slow\"><span>slow-loading</span></slot><slot name=\"fast\"><span>fast-loading</span></slot></main>",
+        )
+        .expect("compile multi-slot template");
+
+    let make_ctx = |mode: StreamingMode| {
+        RenderContext::new()
+            .with_options(RenderOptions {
+                streaming_mode: mode,
+                ..RenderOptions::default()
+            })
+            .with_async_slot("slow", || async {
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                Ok("<p>SLOW</p>".to_owned())
+            })
+            .with_async_slot("fast", || async { Ok("<p>FAST</p>".to_owned()) })
+    };
+
+    // OutOfOrder flushes shell + placeholders first, then fast slot before slow slot.
+    let mut ooo = render_stream(&tpl, &HashMap::new(), &make_ctx(StreamingMode::OutOfOrder))
+        .expect("ooo stream");
+    let mut ooo_chunks = Vec::new();
+    while let Some(c) = ooo.next().await {
+        ooo_chunks.push(c.expect("ooo chunk"));
+    }
+    assert_eq!(ooo_chunks.len(), 3);
+    assert!(ooo_chunks[0].contains("<template id=\"cordis-s-0\""));
+    assert!(ooo_chunks[0].contains("<span>slow-loading</span>"));
+    assert!(ooo_chunks[0].contains("<span>fast-loading</span>"));
+    assert!(ooo_chunks[0].contains("window.$cordisRC"));
+    assert!(ooo_chunks[1].contains("<p>FAST</p>"));
+    assert!(ooo_chunks[2].contains("<p>SLOW</p>"));
+
+    // InOrder streams plain HTML in document order without swap scripts.
+    let io = render_stream(&tpl, &HashMap::new(), &make_ctx(StreamingMode::InOrder))
+        .expect("in-order stream");
+    let io_html = collect_stream(io).await.expect("in-order html");
+    assert_eq!(io_html, "<main><p>SLOW</p><p>FAST</p></main>");
+    assert!(!io_html.contains("<template"));
+    assert!(!io_html.contains("$cordisRC"));
+
+    // render_to_string_async always emits plain HTML even when OutOfOrder is configured.
+    let buf = render_to_string_async(&tpl, &HashMap::new(), &make_ctx(StreamingMode::OutOfOrder))
+        .await
+        .expect("buffered html");
+    assert_eq!(buf, "<main><p>SLOW</p><p>FAST</p></main>");
+}
+
+#[tokio::test]
+async fn async_head_hooks_honor_render_timeout_in_document_stream_and_budget_subtraction() {
+    use cordis_ssr::{PageInfo, RenderHead, h};
+    use cordis_template::render_via_ssr_document_stream_async;
+
+    let compiler = TemplateCompiler::new();
+    let tpl = compiler
+        .compile("<main><slot name=\"feed\"><em>slot-fb</em></slot></main>")
+        .expect("compile tpl");
+
+    let mut stalled_head = RenderHead::new();
+    stalled_head
+        .register_async_fn(|_| async { std::future::pending::<Vec<cordis_ssr::Html>>().await })
+        .register_async_fn(|_| async {
+            vec![h("meta").attr("name", "x-ok").attr("content", "yes")]
+        });
+
+    let page = PageInfo::new("/budget", "Budget");
+
+    // 1. ErrorMode::Fallback drops stalled head hook and still streams body.
+    let fb_ctx = RenderContext::new()
+        .with_options(RenderOptions {
+            error_mode: ErrorMode::Fallback,
+            boundary_timeout: Some(Duration::from_millis(25)),
+            render_timeout: Some(Duration::from_secs(5)),
+            ..RenderOptions::default()
+        })
+        .with_async_slot("feed", || async { Ok("<p>ok</p>".to_owned()) });
+    let mut stream = render_via_ssr_document_stream_async(
+        &tpl,
+        &HashMap::new(),
+        &fb_ctx,
+        "en",
+        &page,
+        &stalled_head,
+    )
+    .await
+    .expect("fallback document stream");
+    let mut out = String::new();
+    while let Some(c) = stream.next().await {
+        out.push_str(&c.expect("chunk"));
+    }
+    assert!(out.contains("<meta name=\"x-ok\" content=\"yes\">"));
+    assert!(out.contains("<p>ok</p>"));
+
+    // 2. ErrorMode::Strict fails with TemplateError::Render timeout error.
+    let strict_ctx = RenderContext::new().with_options(RenderOptions {
+        error_mode: ErrorMode::Strict,
+        boundary_timeout: Some(Duration::from_secs(5)),
+        render_timeout: Some(Duration::from_millis(25)),
+        ..RenderOptions::default()
+    });
+    let err = render_via_ssr_document_stream_async(
+        &tpl,
+        &HashMap::new(),
+        &strict_ctx,
+        "en",
+        &page,
+        &stalled_head,
+    )
+    .await
+    .err()
+    .expect("strict document stream must time out");
+    assert!(
+        matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
+        "expected timeout error, got {err:?}"
+    );
+
+    // 3. Elapsed head time is subtracted from render_timeout before starting body stream.
+    let mut slow_head = RenderHead::new();
+    slow_head.register_async_fn(|_| async {
+        tokio::time::sleep(Duration::from_millis(45)).await;
+        vec![h("meta").attr("name", "x-slow").attr("content", "done")]
+    });
+    let budget_ctx = RenderContext::new()
+        .with_options(RenderOptions {
+            error_mode: ErrorMode::Fallback,
+            streaming_mode: StreamingMode::InOrder,
+            boundary_timeout: Some(Duration::from_secs(5)),
+            render_timeout: Some(Duration::from_millis(65)),
+            ..RenderOptions::default()
+        })
+        .with_async_slot("feed", || async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok("<p>too-late</p>".to_owned())
+        });
+    let start = std::time::Instant::now();
+    let mut budget_stream = render_via_ssr_document_stream_async(
+        &tpl,
+        &HashMap::new(),
+        &budget_ctx,
+        "en",
+        &page,
+        &slow_head,
+    )
+    .await
+    .expect("budget document stream");
+    let mut budget_html = String::new();
+    while let Some(c) = budget_stream.next().await {
+        budget_html.push_str(&c.expect("budget chunk"));
+    }
+    assert!(budget_html.contains("<meta name=\"x-slow\" content=\"done\">"));
+    assert!(budget_html.contains("<em>slot-fb</em>"));
+    assert!(!budget_html.contains("too-late"));
+    assert!(
+        start.elapsed() < Duration::from_millis(120),
+        "head elapsed time should be subtracted from render_timeout"
+    );
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn server_streaming_routes_honor_async_head_timeouts() {
+    use cordis_core::{Component, Context as CordisContext, CoreError, EffectOutput};
+    use cordis_server::{InjectRequest, Server, ServerConfig};
+    use cordis_ssr::{PageInfo, RenderHead, h};
+    use cordis_template::{
+        TEMPLATE_SERVICE_NAME, TemplateConfig, TemplateService, TemplateStreamRouteBuilder,
+        mount_template_stream_route_with_head,
+    };
+
+    let root = CordisContext::new();
+    let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+
+    let templates = Arc::new(TemplateService::with_config(TemplateConfig {
+        render_options: RenderOptions {
+            error_mode: ErrorMode::Fallback,
+            boundary_timeout: Some(Duration::from_millis(25)),
+            render_timeout: Some(Duration::from_millis(50)),
+            ..RenderOptions::default()
+        },
+        ..TemplateConfig::default()
+    }));
+    templates
+        .register_template("pages/head.astro", "<main>ok</main>")
+        .expect("register template");
+    let _tpl_disp = root
+        .provide(Arc::clone(&templates))
+        .expect("provide template service");
+
+    let mut head = RenderHead::new();
+    head.register_async_fn(|_| async { std::future::pending::<Vec<cordis_ssr::Html>>().await })
+        .register_async_fn(|_| async {
+            vec![h("meta").attr("name", "x-ok").attr("content", "healthy")]
+        });
+    let head = Arc::new(head);
+
+    let h1 = Arc::clone(&head);
+    let h2 = Arc::clone(&head);
+    let h3 = Arc::clone(&head);
+    let plugin = Component::new(
+        move |ctx: CordisContext| -> Result<EffectOutput, CoreError> {
+            TemplateStreamRouteBuilder::new("/builder-fb", "pages/head.astro")
+                .with_head("en", Arc::clone(&h1), |req| {
+                    PageInfo::new(req.path().to_owned(), "FB")
+                })
+                .with_context(|_, rc| {
+                    rc.with_options(RenderOptions {
+                        error_mode: ErrorMode::Fallback,
+                        boundary_timeout: Some(Duration::from_millis(25)),
+                        render_timeout: Some(Duration::from_millis(50)),
+                        ..RenderOptions::default()
+                    })
+                })
+                .mount(&ctx)
+                .map_err(|e| CoreError::custom(e.to_string()))?;
+
+            TemplateStreamRouteBuilder::new("/builder-strict", "pages/head.astro")
+                .with_head("en", Arc::clone(&h2), |req| {
+                    PageInfo::new(req.path().to_owned(), "Strict")
+                })
+                .with_context(|_, rc| {
+                    rc.with_options(RenderOptions {
+                        error_mode: ErrorMode::Strict,
+                        boundary_timeout: Some(Duration::from_millis(25)),
+                        render_timeout: Some(Duration::from_millis(50)),
+                        ..RenderOptions::default()
+                    })
+                })
+                .mount(&ctx)
+                .map_err(|e| CoreError::custom(e.to_string()))?;
+
+            mount_template_stream_route_with_head(
+                &ctx,
+                "/helper-head",
+                "pages/head.astro",
+                "en",
+                Arc::clone(&h3),
+                |req| {
+                    (
+                        PageInfo::new(req.path().to_owned(), "Helper"),
+                        HashMap::new(),
+                    )
+                },
+            )
+            .map_err(|e| CoreError::custom(e.to_string()))?;
+
+            Ok(EffectOutput::None)
+        },
+    )
+    .with_name("head-timeout-routes")
+    .with_inject(["std:server", TEMPLATE_SERVICE_NAME]);
+
+    let fiber = root.use_component(plugin).expect("mount plugin");
+    fiber.await_active().await.expect("plugin active");
+
+    // 1. Builder route in Fallback mode isolates stalled head hook and returns 200 with healthy hook.
+    let fb_res = server.inject(InjectRequest::get("/builder-fb")).await;
+    assert_eq!(fb_res.status(), 200);
+    let fb_body = fb_res.text();
+    assert!(fb_body.contains("<meta name=\"x-ok\" content=\"healthy\">"));
+    assert!(fb_body.contains("<main>ok</main>"));
+
+    // 2. Builder route in Strict mode returns 500 when async head hook times out.
+    let strict_res = server.inject(InjectRequest::get("/builder-strict")).await;
+    assert_eq!(strict_res.status(), 500);
+
+    // 3. mount_template_stream_route_with_head honors TemplateService render_context options.
+    let helper_res = server.inject(InjectRequest::get("/helper-head")).await;
+    assert_eq!(helper_res.status(), 200);
+    assert!(
+        helper_res
+            .text()
+            .contains("<meta name=\"x-ok\" content=\"healthy\">")
+    );
+
+    fiber.dispose().await.expect("dispose plugin");
 }

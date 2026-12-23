@@ -45,3 +45,38 @@ fn postcard_roundtrip_path_segments() {
     let decoded: Vec<PathSegment> = decode_wire(&bytes).expect("decode PathSegment");
     assert_eq!(path, decoded);
 }
+
+#[test]
+fn decode_wire_rejects_trailing_bytes() {
+    let val = ConfigValue::object(vec![
+        ("host".into(), ConfigValue::String("localhost".into())),
+        ("port".into(), ConfigValue::Int(8080)),
+    ]);
+    let valid = encode_wire(&val).expect("encode ConfigValue");
+    let decoded: ConfigValue = decode_wire(&valid).expect("decode valid frame");
+    assert_eq!(val, decoded);
+
+    // Single trailing byte
+    let mut one_extra = valid.clone();
+    one_extra.push(0x00);
+    assert_eq!(
+        decode_wire::<ConfigValue>(&one_extra),
+        Err(postcard::Error::DeserializeBadEncoding)
+    );
+
+    // Multiple trailing bytes
+    let mut multi_extra = valid.clone();
+    multi_extra.extend_from_slice(&[0xde, 0xad, 0xbe, 0xef]);
+    assert_eq!(
+        decode_wire::<ConfigValue>(&multi_extra),
+        Err(postcard::Error::DeserializeBadEncoding)
+    );
+
+    // Two concatenated valid frames
+    let mut concatenated = valid.clone();
+    concatenated.extend_from_slice(&valid);
+    assert_eq!(
+        decode_wire::<ConfigValue>(&concatenated),
+        Err(postcard::Error::DeserializeBadEncoding)
+    );
+}

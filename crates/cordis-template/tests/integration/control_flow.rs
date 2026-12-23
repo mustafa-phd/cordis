@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use cordis_ssr::{RenderOptions, StreamingMode};
 use cordis_template::{
     CompiledTemplate, ComponentLibrary, PropSchema, RenderContext, TemplateCompiler, TemplateError,
     TemplateValue, VmErrorKind, VmLimits, parse_template_body, render_stream, render_to_string,
@@ -100,6 +101,10 @@ const tpl = props.tpl;
     let mut lib = ComponentLibrary::new();
     lib.register("Badge", badge);
     let ctx = RenderContext::new()
+        .with_options(RenderOptions {
+            streaming_mode: StreamingMode::InOrder,
+            ..RenderOptions::default()
+        })
         .with_components(Arc::new(lib))
         .with_async_slot("async", || async {
             Ok("<strong>ASYNC</strong>".to_owned())

@@ -471,6 +471,7 @@ fn console_exporter_buffers_info_debug_and_flushes_on_warn_error_flush_drop() {
             LoggerType::Warn => LoggerLevel::Warn.as_u8(),
             LoggerType::Info => LoggerLevel::Info.as_u8(),
             LoggerType::Debug => LoggerLevel::Debug.as_u8(),
+            LoggerType::Trace => LoggerLevel::Trace.as_u8(),
         },
         args: vec![text.into()],
         fiber: None,
@@ -610,4 +611,162 @@ fn concurrent_file_exporter_rotation_respects_max_files() {
         assert_eq!(parsed["name"], "worker");
     }
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn trace_level_silent_alias_and_formatting() {
+    assert_eq!(LoggerLevel::parse("silent"), Some(LoggerLevel::Off));
+    assert_eq!(LoggerLevel::parse("SILENT"), Some(LoggerLevel::Off));
+    assert_eq!(LoggerLevel::parse(" silent "), Some(LoggerLevel::Off));
+    assert_eq!(LoggerLevel::parse("trace"), Some(LoggerLevel::Trace));
+    assert_eq!(LoggerLevel::parse("TRACE"), Some(LoggerLevel::Trace));
+    assert_eq!(LoggerLevel::Trace.as_u8(), 4);
+    assert_eq!(LoggerType::Trace.badge(), 'T');
+
+    let filter = LogLevelFilter::parse_strict("silent,http=trace,db::pool=silent")
+        .expect("valid trace/silent filter");
+    assert_eq!(filter.default_level(), Some(LoggerLevel::Off.as_u8()));
+    assert_eq!(filter.effective_level("http:req"), Some(4));
+    assert_eq!(
+        filter.effective_level("db::pool::conn"),
+        Some(LoggerLevel::Off.as_u8())
+    );
+    assert_eq!(
+        filter.effective_level("other"),
+        Some(LoggerLevel::Off.as_u8())
+    );
+
+    let msg = Message {
+        sn: 9,
+        ts: 5678,
+        name: Arc::from("net"),
+        kind: LoggerType::Trace,
+        level: LoggerLevel::Trace.as_u8(),
+        args: vec!["packet".into()],
+        fiber: None,
+        bindings: BTreeMap::new(),
+    };
+    assert_eq!(render_pretty(&msg), "[T] net packet");
+    let parsed: serde_json::Value =
+        serde_json::from_str(&render_json(&msg)).expect("valid trace JSON");
+    assert_eq!(parsed["type"], "trace");
+    assert_eq!(parsed["level"], 4);
+    let encoded = msg.to_postcard().expect("encode trace postcard");
+    assert_eq!(
+        Message::from_postcard(&encoded).expect("decode trace postcard"),
+        msg
+    );
+}
+
+#[test]
+fn rust_log_fallback_and_env_precedence() {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+
+    // Only RUST_LOG set -> used as fallback.
+    svc.refresh_env_log_filter_from(|k| match k {
+        "RUST_LOG" => Some("error,net=trace".to_owned()),
+        _ => None,
+    });
+    svc.logger("net:wire").trace(vec!["rust-log-trace".into()]);
+    svc.logger("other").info(vec!["suppressed".into()]);
+    let snap = svc.buffer_snapshot();
+    assert_eq!(snap.len(), 1);
+    assert_eq!(snap[0].kind, LoggerType::Trace);
+    assert_eq!(snap[0].level, LoggerLevel::Trace.as_u8());
+    assert_eq!(snap[0].name.as_ref(), "net:wire");
+
+    // LOG_LEVEL takes precedence over RUST_LOG.
+    svc.refresh_env_log_filter_from(|k| match k {
+        "LOG_LEVEL" => Some("warn".to_owned()),
+        "RUST_LOG" => Some("trace".to_owned()),
+        _ => None,
+    });
+    assert!(svc.logger("app").is_enabled(LoggerLevel::Warn.as_u8()));
+    assert!(!svc.logger("app").is_enabled(LoggerLevel::Info.as_u8()));
+    assert!(!svc.logger("app").is_enabled(LoggerLevel::Trace.as_u8()));
+
+    // CORDIS_LOG_LEVEL takes precedence over both LOG_LEVEL and RUST_LOG.
+    svc.refresh_env_log_filter_from(|k| match k {
+        "CORDIS_LOG_LEVEL" => Some("silent".to_owned()),
+        "LOG_LEVEL" => Some("debug".to_owned()),
+        "RUST_LOG" => Some("trace".to_owned()),
+        _ => None,
+    });
+    assert!(!svc.logger("app").is_enabled(LoggerLevel::Error.as_u8()));
+}
+
+#[test]
+fn trace_emission_filtering_and_is_enabled() {
+    let svc = LoggerService::new();
+    if let Some(cid) = svc.console_exporter_id() {
+        svc.remove_exporter(cid);
+    }
+    let rec = Arc::new(RecordingExporter::new(ExporterConfig::new()));
+    svc.register_exporter(rec.clone());
+
+    // Default filter is Info: Error/Warn/Info enabled; Debug/Trace/Off disabled.
+    svc.refresh_env_log_filter_from(|_| None);
+    let app = svc.logger("app");
+    let before_sn = svc.sequence_number();
+    assert!(app.is_enabled(LoggerLevel::Error.as_u8()));
+    assert!(app.is_enabled(LoggerLevel::Warn.as_u8()));
+    assert!(app.is_enabled(LoggerLevel::Info.as_u8()));
+    assert!(!app.is_enabled(LoggerLevel::Debug.as_u8()));
+    assert!(!app.is_enabled(LoggerLevel::Trace.as_u8()));
+    assert!(!app.is_enabled(LoggerLevel::Off.as_u8()));
+    // is_enabled must not emit records or advance sequence_number.
+    assert_eq!(svc.sequence_number(), before_sn);
+    assert!(rec.records.lock().unwrap().is_empty());
+
+    // Trace is suppressed at Info and Debug, emitted at Trace.
+    app.trace(vec!["suppressed-at-info".into()]);
+    assert!(rec.records.lock().unwrap().is_empty());
+
+    svc.refresh_env_log_filter_from(|k| (k == "CORDIS_LOG_LEVEL").then(|| "debug".to_owned()));
+    assert!(app.is_enabled(LoggerLevel::Debug.as_u8()));
+    assert!(!app.is_enabled(LoggerLevel::Trace.as_u8()));
+    app.trace(vec!["suppressed-at-debug".into()]);
+    assert!(rec.records.lock().unwrap().is_empty());
+
+    // Per-target filter with trace and silent.
+    svc.refresh_env_log_filter_from(|k| {
+        (k == "RUST_LOG").then(|| "error,http=trace,http:health=silent".to_owned())
+    });
+    let http_api = svc.logger("http:api");
+    let http_health = svc.logger("http:health");
+    assert!(http_api.is_enabled(LoggerLevel::Trace.as_u8()));
+    assert!(!http_health.is_enabled(LoggerLevel::Error.as_u8()));
+    assert!(!app.is_enabled(LoggerLevel::Warn.as_u8()));
+    assert!(app.is_enabled(LoggerLevel::Error.as_u8()));
+
+    http_api.trace(vec!["req-start".into()]);
+    http_health.error(vec!["silenced".into()]);
+    let records = rec.records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].kind, LoggerType::Trace);
+    assert_eq!(records[0].level, LoggerLevel::Trace.as_u8());
+    assert_eq!(records[0].name.as_ref(), "http:api");
+    assert_eq!(records[0].args, vec![LogValue::String("req-start".into())]);
+    drop(records);
+
+    // Logger-level override applies when no env filter matches.
+    svc.refresh_env_log_filter_from(|_| None);
+    let mut trace_logger = svc.logger("custom");
+    trace_logger.level = Some(LoggerLevel::Trace.as_u8());
+    assert!(trace_logger.is_enabled(LoggerLevel::Trace.as_u8()));
+    trace_logger.level = Some(LoggerLevel::Off.as_u8());
+    assert!(!trace_logger.is_enabled(LoggerLevel::Error.as_u8()));
+
+    // With no exporters registered: mirrors dispatch buffer behavior.
+    let no_exp = LoggerService::new();
+    if let Some(cid) = no_exp.console_exporter_id() {
+        no_exp.remove_exporter(cid);
+    }
+    no_exp.refresh_env_log_filter_from(|k| (k == "RUST_LOG").then(|| "trace".to_owned()));
+    assert!(no_exp.logger("buf").is_enabled(LoggerLevel::Trace.as_u8()));
+    no_exp.set_buffer_size(0);
+    assert!(!no_exp.logger("buf").is_enabled(LoggerLevel::Error.as_u8()));
 }

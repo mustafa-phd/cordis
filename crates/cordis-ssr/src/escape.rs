@@ -66,14 +66,23 @@ def_esc!(
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );
 
+fn is_protocol_relative(t: &str) -> bool {
+    let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
+    matches!(
+        (b.next(), b.next()),
+        (Some(b'/' | b'\\'), Some(b'/' | b'\\'))
+    )
+}
 pub fn sanitize_url_attr(url: &str) -> Cow<'_, str> {
     let t = url.trim_start_matches(|c: char| (c as u32) <= 0x20);
     let bad = |i| t.as_bytes()[i] == b':' && !in_list(&t[..i], "http https mailto tel");
-    Cow::Borrowed(if t.find([':', '/', '?', '#']).is_some_and(bad) {
-        "about:blank"
-    } else {
-        t
-    })
+    Cow::Borrowed(
+        if is_protocol_relative(t) || t.find([':', '/', '?', '#']).is_some_and(bad) {
+            "about:blank"
+        } else {
+            t
+        },
+    )
 }
 pub fn sanitize_srcset_attr(srcset: &str) -> Cow<'_, str> {
     let (mut out, mut r, mut chg) = (String::new(), srcset, false);
@@ -164,6 +173,25 @@ fn split_tag(s: &str) -> Option<(&str, &str, bool)> {
     }
     None
 }
+fn skip_markup_decl(r: &str) -> &str {
+    if let Some(c) = r.strip_prefix("!--") {
+        let mut end = c.find("-->").map_or(c.len(), |i| i + 3);
+        if let Some(i) = c[..end].find("--!>") {
+            end = i + 4;
+        }
+        c.strip_prefix('>')
+            .or_else(|| c.strip_prefix("->"))
+            .unwrap_or(&c[end..])
+    } else if r
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|s| s.eq_ignore_ascii_case(b"![cdata["))
+    {
+        r[8..].find("]]>").map_or("", |i| &r[11 + i..])
+    } else {
+        memchr(b'>', r.as_bytes()).map_or("", |i| &r[i + 1..])
+    }
+}
 fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
     if tag.eq_ignore_ascii_case("plaintext") {
         return "";
@@ -174,27 +202,37 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
             return "";
         };
         r = &r[lt + 1..];
-        let closing = r.starts_with('/');
-        let a = r.strip_prefix('/').unwrap_or(r);
-        let n = name_len(a);
-        let ok = a
-            .as_bytes()
-            .get(n)
-            .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'));
-        let raw = !closing && nested && ok && in_list(&a[..n], RAW_DROP);
-        if raw || ((closing || nested) && ok && a[..n].eq_ignore_ascii_case(tag)) {
-            let Some(gt) = memchr(b'>', &a.as_bytes()[n..]) else {
+        if nested && r.starts_with(['!', '?']) {
+            r = skip_markup_decl(r);
+            continue;
+        }
+        if let Some(a) = r.strip_prefix('/') {
+            let n = name_len(a);
+            let ok = a
+                .as_bytes()
+                .get(n)
+                .is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'));
+            if ok && a[..n].eq_ignore_ascii_case(tag) {
+                let Some(gt) = memchr(b'>', &a.as_bytes()[n..]) else {
+                    return "";
+                };
+                r = &a[n + gt + 1..];
+                d -= 1;
+            }
+        } else if nested && r.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+            let Some((h, t, sc)) = split_tag(r) else {
                 return "";
             };
-            r = &a[n + gt + 1..];
-            if raw {
-                r = skip_drop(r, &a[..n], false);
-            } else {
-                d = if closing {
-                    d - 1
-                } else {
-                    d + usize::from(!a[..n + gt].ends_with('/'))
-                };
+            r = t;
+            let n = name_len(h);
+            let ok = h
+                .as_bytes()
+                .get(n)
+                .is_none_or(|c| c.is_ascii_whitespace() || *c == b'/');
+            if ok && in_list(&h[..n], RAW_DROP) {
+                r = skip_drop(r, &h[..n], false);
+            } else if ok && h[..n].eq_ignore_ascii_case(tag) && !sc {
+                d += 1;
             }
         }
     }
@@ -240,21 +278,7 @@ pub fn sanitize_html_fragment(html: &str) -> String {
         write_escaped_text(&decode_entities(&r[..lt]), &mut out);
         r = &r[lt + 1..];
         if r.starts_with(['!', '?']) {
-            r = if let Some(c) = r.strip_prefix("!--") {
-                let e = [c.find("-->").map(|i| i + 3), c.find("--!>").map(|i| i + 4)];
-                let end = e.into_iter().flatten().min().unwrap_or(c.len());
-                c.strip_prefix('>')
-                    .or_else(|| c.strip_prefix("->"))
-                    .unwrap_or(&c[end..])
-            } else if r
-                .as_bytes()
-                .get(..8)
-                .is_some_and(|s| s.eq_ignore_ascii_case(b"![cdata["))
-            {
-                r[8..].find("]]>").map_or("", |i| &r[11 + i..])
-            } else {
-                memchr(b'>', r.as_bytes()).map_or("", |i| &r[i + 1..])
-            };
+            r = skip_markup_decl(r);
         } else if let Some(a) = r.strip_prefix('/') {
             let Some(gt) = memchr(b'>', a.as_bytes()) else {
                 return out;

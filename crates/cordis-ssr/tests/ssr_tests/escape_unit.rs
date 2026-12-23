@@ -132,6 +132,42 @@ fn sanitize_url_attr_blocks_disallowed_and_obfuscated_schemes() {
 }
 
 #[test]
+fn sanitize_url_attr_and_srcset_block_protocol_relative_urls() {
+    for protocol_relative in [
+        "//evil.com/x",
+        "///evil.com/x",
+        "//",
+        "  \t\n\x00//evil.com/x",
+        r"\\evil.com/x",
+        r"/\evil.com/x",
+        r"\/evil.com/x",
+        "/\t/evil.com/x",
+        "/\n/evil.com/x",
+        "/\r/evil.com/x",
+    ] {
+        let res = sanitize_url_attr(protocol_relative);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(
+            res.as_ref(),
+            "about:blank",
+            "expected about:blank for protocol-relative URL {protocol_relative:?}"
+        );
+    }
+
+    // Single-slash root-relative paths and query/fragment values containing `//` remain allowed.
+    for safe in ["/", "/path/to/page", "?next=//evil.com", "#//section"] {
+        let res = sanitize_url_attr(safe);
+        assert!(matches!(res, Cow::Borrowed(_)));
+        assert_eq!(res.as_ref(), safe);
+    }
+
+    assert_eq!(
+        sanitize_srcset_attr("//evil.com/a.png 1x, /ok.png 2x, /\\evil.com/b.png 3x").as_ref(),
+        "about:blank 1x, /ok.png 2x, about:blank 3x"
+    );
+}
+
+#[test]
 fn sanitize_srcset_attr_allows_safe_candidates_zero_alloc_and_preserves_descriptors() {
     for safe in [
         "",

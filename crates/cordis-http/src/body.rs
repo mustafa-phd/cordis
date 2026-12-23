@@ -446,52 +446,186 @@ fns! {
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 
 #[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Copy)]
+struct DecBudget {
+    remaining: Option<usize>,
+    reason: &'static str,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl DecBudget {
+    fn compute(
+        max_body: Option<usize>,
+        max_ratio: Option<usize>,
+        comp_in: usize,
+        dec_out: usize,
+    ) -> Result<Self, HttpError> {
+        let ratio_cap = max_ratio.map(|r| comp_in.max(1).saturating_mul(r).max(64 * 1024));
+        let (cap, reason) = match (max_body, ratio_cap) {
+            (Some(m), Some(rc)) if m <= rc => {
+                (Some(m), "decompressed body exceeded max_body_bytes")
+            }
+            (Some(_), Some(rc)) => (Some(rc), "decompressed body exceeded safety ratio"),
+            (Some(m), None) => (Some(m), "decompressed body exceeded max_body_bytes"),
+            (None, Some(rc)) => (Some(rc), "decompressed body exceeded safety ratio"),
+            (None, None) => (None, ""),
+        };
+        let remaining = match cap {
+            Some(c) if dec_out > c => return Err(HttpError::decode_error(reason)),
+            Some(c) => Some(c - dec_out),
+            None => None,
+        };
+        Ok(Self { remaining, reason })
+    }
+
+    fn consume(self, n: usize) -> Result<Self, HttpError> {
+        match self.remaining {
+            Some(rem) if n > rem => Err(HttpError::decode_error(self.reason)),
+            Some(rem) => Ok(Self {
+                remaining: Some(rem - n),
+                reason: self.reason,
+            }),
+            None => Ok(self),
+        }
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Default)]
+struct LimitedVecWriter {
+    buf: Vec<u8>,
+    remaining: Option<usize>,
+    reason: &'static str,
+    exceeded_reason: Option<&'static str>,
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl LimitedVecWriter {
+    fn with_budget(budget: DecBudget) -> Self {
+        let mut w = Self::default();
+        w.set_budget(budget);
+        w
+    }
+
+    fn set_budget(&mut self, budget: DecBudget) {
+        self.remaining = budget.remaining;
+        self.reason = budget.reason;
+        self.exceeded_reason = None;
+    }
+
+    fn take_buf(&mut self) -> Vec<u8> {
+        std::mem::take(&mut self.buf)
+    }
+
+    fn into_buf(self) -> Vec<u8> {
+        self.buf
+    }
+
+    fn map_err(&self, e: std::io::Error) -> HttpError {
+        if let Some(reason) = self.exceeded_reason {
+            HttpError::decode_error(reason)
+        } else {
+            LayerDec::map_e(e)
+        }
+    }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for LimitedVecWriter {
+    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+        if let Some(rem) = self.remaining {
+            if data.len() > rem {
+                self.exceeded_reason = Some(self.reason);
+                return Err(std::io::Error::other(self.reason));
+            }
+            self.remaining = Some(rem - data.len());
+        }
+        self.buf.extend_from_slice(data);
+        Ok(data.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 enum LayerDec {
-    Gz(flate2::write::GzDecoder<Vec<u8>>),
+    Gz(flate2::write::GzDecoder<LimitedVecWriter>),
     DeflateInit,
-    Zlib(flate2::write::ZlibDecoder<Vec<u8>>),
-    DeflateRaw(flate2::write::DeflateDecoder<Vec<u8>>),
-    Br(Box<brotli::DecompressorWriter<Vec<u8>>>),
+    Zlib(flate2::write::ZlibDecoder<LimitedVecWriter>),
+    DeflateRaw(flate2::write::DeflateDecoder<LimitedVecWriter>),
+    Br(Box<brotli::DecompressorWriter<LimitedVecWriter>>),
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl LayerDec {
     fns! {
-        fn new(enc: &str) -> Self { match enc { "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(Vec::new())), "deflate" => Self::DeflateInit, "br" => Self::Br(Box::new(brotli::DecompressorWriter::new(Vec::new(), 4096))), _ => unreachable!() } }
+        fn new(enc: &str) -> Self { match enc { "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimitedVecWriter::default())), "deflate" => Self::DeflateInit, "br" => Self::Br(Box::new(brotli::DecompressorWriter::new(LimitedVecWriter::default(), 4096))), _ => unreachable!() } }
         fn map_e(e: std::io::Error) -> HttpError { HttpError::decode_error(format!("decompress: {e}")) }
-        fn write_flush<W: std::io::Write>(w: &mut W, input: &[u8], get_mut: fn(&mut W) -> &mut Vec<u8>) -> Result<Vec<u8>, HttpError> { w.write_all(input).map_err(Self::map_e)?; w.flush().map_err(Self::map_e)?; Ok(std::mem::take(get_mut(w))) }
-        fn push(&mut self, mut input: &[u8]) -> Result<Vec<u8>, HttpError> {
+        fn map_finish_e(e: std::io::Error, budget: DecBudget) -> HttpError {
+            if e.kind() == std::io::ErrorKind::Other && !budget.reason.is_empty() && e.to_string() == budget.reason {
+                HttpError::decode_error(budget.reason)
+            } else {
+                Self::map_e(e)
+            }
+        }
+        fn write_flush<W: std::io::Write>(w: &mut W, input: &[u8], budget: DecBudget, get_mut: fn(&mut W) -> &mut LimitedVecWriter) -> Result<Vec<u8>, HttpError> {
+            get_mut(w).set_budget(budget);
+            if let Err(e) = w.write_all(input) { return Err(get_mut(w).map_err(e)); }
+            if let Err(e) = w.flush() { return Err(get_mut(w).map_err(e)); }
+            Ok(get_mut(w).take_buf())
+        }
+        fn push(&mut self, mut input: &[u8], budget: DecBudget) -> Result<Vec<u8>, HttpError> {
             use std::io::Write as _;
             if input.is_empty() { return Ok(Vec::new()); }
             match self {
                 Self::Gz(d) => {
+                    d.get_mut().set_budget(budget);
                     while !input.is_empty() {
-                        let n = d.write(input).map_err(Self::map_e)?;
+                        let n = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
                         if n == 0 {
-                            let buf = std::mem::replace(d, flate2::write::GzDecoder::new(Vec::new())).finish().map_err(Self::map_e)?;
-                            *d = flate2::write::GzDecoder::new(buf);
-                            let n2 = d.write(input).map_err(Self::map_e)?;
+                            let w = std::mem::replace(d, flate2::write::GzDecoder::new(LimitedVecWriter::default())).finish().map_err(|e| Self::map_finish_e(e, budget))?;
+                            *d = flate2::write::GzDecoder::new(w);
+                            let n2 = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
                             if n2 == 0 { return Err(HttpError::decode_error("decompress: stalled gzip stream")); }
                             input = &input[n2..];
                         } else { input = &input[n..]; }
                     }
-                    d.flush().map_err(Self::map_e)?;
-                    Ok(std::mem::take(d.get_mut()))
+                    d.flush().map_err(|e| d.get_ref().map_err(e))?;
+                    Ok(d.get_mut().take_buf())
                 }
                 Self::DeflateInit => {
-                    let mut z = flate2::write::ZlibDecoder::new(Vec::new());
-                    if z.write_all(input).is_ok() && z.flush().is_ok() { let out = std::mem::take(z.get_mut()); *self = Self::Zlib(z); Ok(out) } else {
-                        let mut r = flate2::write::DeflateDecoder::new(Vec::new());
-                        let out = Self::write_flush(&mut r, input, flate2::write::DeflateDecoder::get_mut)?;
+                    let mut z = flate2::write::ZlibDecoder::new(LimitedVecWriter::with_budget(budget));
+                    if z.write_all(input).is_ok() && z.flush().is_ok() {
+                        let out = z.get_mut().take_buf();
+                        *self = Self::Zlib(z);
+                        Ok(out)
+                    } else if let Some(reason) = z.get_ref().exceeded_reason {
+                        Err(HttpError::decode_error(reason))
+                    } else {
+                        let mut r = flate2::write::DeflateDecoder::new(LimitedVecWriter::default());
+                        let out = Self::write_flush(&mut r, input, budget, flate2::write::DeflateDecoder::get_mut)?;
                         *self = Self::DeflateRaw(r);
                         Ok(out)
                     }
                 }
-                Self::Zlib(d) => Self::write_flush(d, input, flate2::write::ZlibDecoder::get_mut),
-                Self::DeflateRaw(d) => Self::write_flush(d, input, flate2::write::DeflateDecoder::get_mut),
-                Self::Br(d) => Self::write_flush(d.as_mut(), input, brotli::DecompressorWriter::get_mut),
+                Self::Zlib(d) => Self::write_flush(d, input, budget, flate2::write::ZlibDecoder::get_mut),
+                Self::DeflateRaw(d) => Self::write_flush(d, input, budget, flate2::write::DeflateDecoder::get_mut),
+                Self::Br(d) => Self::write_flush(d.as_mut(), input, budget, brotli::DecompressorWriter::get_mut),
             }
         }
-        fn finish(self) -> Result<Vec<u8>, HttpError> { match self { Self::Gz(d) => d.finish().map_err(Self::map_e), Self::DeflateInit => Ok(Vec::new()), Self::Zlib(d) => d.finish().map_err(Self::map_e), Self::DeflateRaw(d) => d.finish().map_err(Self::map_e), Self::Br(d) => d.into_inner().map_err(|_| HttpError::decode_error("decompress: brotli truncated")) } }
+        fn finish(self, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+            match self {
+                Self::Gz(mut d) => { d.get_mut().set_budget(budget); d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget)) }
+                Self::DeflateInit => Ok(Vec::new()),
+                Self::Zlib(mut d) => { d.get_mut().set_budget(budget); d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget)) }
+                Self::DeflateRaw(mut d) => { d.get_mut().set_budget(budget); d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget)) }
+                Self::Br(mut d) => {
+                    d.get_mut().set_budget(budget);
+                    match d.into_inner() {
+                        Ok(w) => Ok(w.into_buf()),
+                        Err(w) => Err(HttpError::decode_error(w.exceeded_reason.unwrap_or("decompress: brotli truncated"))),
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -520,16 +654,23 @@ fns! {
                             seen_any = true;
                             comp_in = comp_in.saturating_add(chunk.len());
                             if max_body.is_some_and(|m| comp_in > m) { return Err(HttpError::decode_error("compressed body exceeded max_body_bytes")); }
+                            let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
                             let mut cur = chunk.to_vec();
-                            for dec in layers_opt.as_mut().expect("present") { cur = dec.push(&cur)?; }
+                            for dec in layers_opt.as_mut().expect("present") { cur = dec.push(&cur, budget)?; }
                             if !cur.is_empty() { dec_out = dec_out.saturating_add(cur.len()); check(comp_in, dec_out)?; return Ok(Some(Bytes::from(cur))); }
                         }
                         Some(Err(e)) => return Err(e),
                         None => {
                             let finished = layers_opt.take().unwrap_or_default();
                             if !seen_any { return Ok(None); }
+                            let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
                             let mut cur = Vec::new();
-                            for mut dec in finished { let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur)? }; next.extend_from_slice(&dec.finish()?); cur = next; }
+                            for mut dec in finished {
+                                let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, budget)? };
+                                let rem_budget = budget.consume(next.len())?;
+                                next.extend_from_slice(&dec.finish(rem_budget)?);
+                                cur = next;
+                            }
                             if cur.is_empty() { return Ok(None); }
                             dec_out = dec_out.saturating_add(cur.len());
                             check(comp_in, dec_out)?;

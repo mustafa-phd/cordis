@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::body::{HttpResponse, RequestBody};
 use crate::config::{HttpConfig, HttpHeaders, RedirectMode, decode_percent_strict, sanitize_url};
-use crate::ssrf::HttpTlsConfig;
+use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 
 macro_rules! fns { ($($it:item)*) => { $($it)* }; }
 
@@ -79,7 +79,15 @@ impl HttpError {
             meta(&self) -> &HttpErrorMeta : &self.meta,
             message(&self) -> &str : &self.message,
             response(&self) -> Option<&HttpResponse> : self.response.as_deref(),
-            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref()
+            cause(&self) -> Option<&(dyn std::error::Error + Send + Sync + 'static)> : self.cause.as_deref(),
+            is_timeout(&self) -> bool : self.meta.code == Some(HttpErrorCode::Timeout),
+            is_status(&self) -> bool : self.meta.code == Some(HttpErrorCode::StatusError),
+            is_redirect(&self) -> bool : self.meta.code == Some(HttpErrorCode::RedirectError),
+            is_decode(&self) -> bool : self.meta.code == Some(HttpErrorCode::DecodeError),
+            is_network(&self) -> bool : self.meta.code == Some(HttpErrorCode::NetworkError),
+            is_config(&self) -> bool : self.meta.code == Some(HttpErrorCode::ConfigError),
+            is_aborted(&self) -> bool : self.meta.code == Some(HttpErrorCode::Aborted),
+            is_retryable(&self) -> bool : self.meta.code.is_some_and(HttpErrorCode::is_retryable)
         ]
     );
     fns! {
@@ -168,6 +176,9 @@ impl EventKey for HttpFetchEvent {
 }
 
 fns! { pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "data" { return Ok(None); }
+if init.block_private_ips { return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'data'"))); }
 if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(url.as_str()), )); } let (meta, data) = url .as_str() .strip_prefix("data:") .unwrap_or("") .split_once(',') .ok_or_else(|| HttpError::invalid_url("invalid data: URL (missing comma)"))?; let (mut b64, mut media) = (false, Vec::new()); for p in meta.split(';') { if p.eq_ignore_ascii_case("base64") { b64 = true; } else if !p.is_empty() { media.push(p); } } let ct = match media.first() { None => "text/plain;charset=US-ASCII".into(), Some(f) if f.contains('=') => format!("text/plain;{}", media.join(";")), _ => media.join(";"), }; let bytes = if b64 { let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect(); BASE64_STANDARD .decode(cleaned.as_bytes()) .map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))? } else { decode_percent_strict(data) .map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))? .into_bytes() }; let body = if init.method.eq_ignore_ascii_case("HEAD") { Bytes::new() } else { Bytes::from(bytes) }; Ok(Some( HttpResponse::new(200, "OK", body) .with_url(url.as_str()) .with_header("content-type", ct), )) } }
 
-fns! { pub async fn handle_file_url( url: &Url, init: &FetchInit, fs: &Fs, ) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "file" { return Ok(None); } let href = url.as_str(); if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(href), )); } let Ok(file) = fs.file(href) else { return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href))); }; let mut stream = match file.stream(None) { Ok(s) => s, Err(err) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } }; let ct = match url.path().rsplit('.').next().map(str::to_ascii_lowercase).as_deref() { Some("txt" | "md" | "csv" | "log") => "text/plain; charset=utf-8", Some("html" | "htm") => "text/html; charset=utf-8", Some("json") => "application/json", Some("xml") => "application/xml", Some("js" | "mjs") => "text/javascript", Some("css") => "text/css", _ => "application/octet-stream", }; use futures_util::StreamExt as _; let first = match stream.next().await { Some(Ok(b)) => Some(Bytes::from(b)), Some(Err(err)) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } None => None, }; if init.method == "HEAD" { return Ok(Some( HttpResponse::empty(200, "OK") .with_url(href) .with_header("content-type", ct), )); } let (m_o, u_o) = (init.method.clone(), href.to_owned()); let rest = stream.map(move |c| { c.map(Bytes::from) .map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)) }); let byte_stream = futures_util::stream::iter(first.into_iter().map(Ok)).chain(rest); Ok(Some( HttpResponse::streaming(200, "OK", byte_stream) .with_url(href) .with_header("content-type", ct), )) } }
+fns! { pub async fn handle_file_url( url: &Url, init: &FetchInit, fs: &Fs, ) -> Result<Option<HttpResponse>, HttpError> { if url.scheme() != "file" { return Ok(None); }
+if init.block_private_ips { return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme 'file'"))); }
+let href = url.as_str(); if !matches!(init.method.as_str(), "GET" | "HEAD") { return Ok(Some( HttpResponse::empty(405, "Method Not Allowed").with_url(href), )); } let Ok(file) = fs.file(href) else { return Ok(Some(HttpResponse::empty(400, "Bad Request").with_url(href))); }; let mut stream = match file.stream(None) { Ok(s) => s, Err(err) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } }; let ct = match url.path().rsplit('.').next().map(str::to_ascii_lowercase).as_deref() { Some("txt" | "md" | "csv" | "log") => "text/plain; charset=utf-8", Some("html" | "htm") => "text/html; charset=utf-8", Some("json") => "application/json", Some("xml") => "application/xml", Some("js" | "mjs") => "text/javascript", Some("css") => "text/css", _ => "application/octet-stream", }; use futures_util::StreamExt as _; let first = match stream.next().await { Some(Ok(b)) => Some(Bytes::from(b)), Some(Err(err)) => { let msg = err.to_string(); let status = if msg.contains("NotFound") || msg.contains("not found") { 404 } else { 500 }; return Ok(Some(HttpResponse::empty(status, msg).with_url(href))); } None => None, }; if init.method == "HEAD" { return Ok(Some( HttpResponse::empty(200, "OK") .with_url(href) .with_header("content-type", ct), )); } let (m_o, u_o) = (init.method.clone(), href.to_owned()); let rest = stream.map(move |c| { c.map(Bytes::from) .map_err(|e| HttpError::network(&m_o, &u_o, e.to_string(), None)) }); let byte_stream = futures_util::stream::iter(first.into_iter().map(Ok)).chain(rest); Ok(Some( HttpResponse::streaming(200, "OK", byte_stream) .with_url(href) .with_header("content-type", ct), )) } }
