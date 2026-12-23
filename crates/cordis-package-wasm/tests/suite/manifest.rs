@@ -1,12 +1,8 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-mod common;
+use crate::common::{self, TempDir};
 
 use std::collections::HashSet;
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState};
 use cordis_package_wasm::{
@@ -16,29 +12,6 @@ use cordis_package_wasm::{
 };
 use cordis_spec::ConfigValue;
 use serde::{Deserialize, Serialize};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-  path: PathBuf,
-}
-
-impl TempDir {
-  fn new(prefix: &str) -> Self {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("cordis-wasm-manifest-{prefix}-{pid}-{id}"));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    Self { path }
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.path);
-  }
-}
 
 fn make_sig_verifier(expected_algo: &'static str, calls: Arc<AtomicUsize>, accept: bool) -> WasmSignatureVerifier {
   Arc::new(move |_wasm_bytes: &[u8], _manifest: &WasmPluginManifest, signature: &WasmManifestSignature| {
@@ -440,13 +413,13 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
 #[test]
 fn shared_sidecar_manifest_discovery_precedence_and_error_handling() {
   let temp = TempDir::new("sidecar-helper");
-  let wasm_path = temp.path.join("demo.wasm");
+  let wasm_path = temp.path().join("demo.wasm");
   std::fs::write(&wasm_path, b"\0asm\x0d\x00\x01\x00").unwrap();
 
   assert!(find_wasm_sidecar_manifest(&wasm_path).is_none());
   assert!(load_wasm_sidecar_manifest(&wasm_path).unwrap().is_none());
 
-  let alt_path = temp.path.join("demo.manifest.postcard");
+  let alt_path = temp.path().join("demo.manifest.postcard");
   let alt_manifest = WasmPluginManifest::new("from-alt").with_allowed_events(["evt.alt"]);
   std::fs::write(&alt_path, encode_postcard(&alt_manifest).unwrap()).unwrap();
   assert_eq!(find_wasm_sidecar_manifest(&wasm_path), Some(alt_path.clone()));
@@ -454,7 +427,7 @@ fn shared_sidecar_manifest_discovery_precedence_and_error_handling() {
   assert_eq!(loaded_path, alt_path);
   assert_eq!(loaded.name, "from-alt");
 
-  let direct_path = temp.path.join("demo.wasm.postcard");
+  let direct_path = temp.path().join("demo.wasm.postcard");
   let direct_manifest = WasmPluginManifest::new("from-direct").with_allowed_events(["evt.direct"]);
   std::fs::write(&direct_path, encode_postcard(&direct_manifest).unwrap()).unwrap();
   assert_eq!(find_wasm_sidecar_manifest(&wasm_path), Some(direct_path.clone()));

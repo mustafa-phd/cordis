@@ -1,4 +1,4 @@
-use super::common;
+use crate::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrustPolicy, encode_postcard};
 use std::sync::Arc;
@@ -294,6 +294,23 @@ async fn default_epoch_ticker_interrupts_runaway_plugin_without_manual_configura
   }
 }
 
+/// Yields once via the executor's normal run queue (unlike `tokio::task::yield_now`,
+/// which parks on Tokio's deferred queue and is only flushed after `event_interval`
+/// polls when another task self-wakes).
+async fn yield_to_run_queue() {
+  let mut yielded = false;
+  std::future::poll_fn(|cx| {
+    if yielded {
+      std::task::Poll::Ready(())
+    } else {
+      yielded = true;
+      cx.waker().wake_by_ref();
+      std::task::Poll::Pending
+    }
+  })
+  .await;
+}
+
 #[tokio::test(flavor = "current_thread")]
 async fn cooperative_yields_allow_sibling_progress_under_epoch_ticking() {
   use std::sync::atomic::AtomicBool;
@@ -321,7 +338,7 @@ async fn cooperative_yields_allow_sibling_progress_under_epoch_ticking() {
   let sibling = tokio::spawn(async move {
     while !done_for_sibling.load(Ordering::Acquire) {
       ticks_for_sibling.fetch_add(1, Ordering::Relaxed);
-      tokio::task::yield_now().await;
+      yield_to_run_queue().await;
     }
   });
 
@@ -357,7 +374,7 @@ async fn cooperative_yields_allow_sibling_progress_in_fuel_only_mode() {
     let sibling = tokio::spawn(async move {
       while !done_for_sibling.load(Ordering::Acquire) {
         ticks_for_sibling.fetch_add(1, Ordering::Relaxed);
-        tokio::task::yield_now().await;
+        yield_to_run_queue().await;
       }
     });
 

@@ -1,4 +1,4 @@
-use super::common;
+use crate::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 use cordis_package_wasm::{WasmHostError, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmRpcService, WasmTrustPolicy, decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};

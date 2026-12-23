@@ -1,4 +1,4 @@
-use super::common;
+use crate::common;
 use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmTrustPolicy};
 use std::sync::Arc;
 

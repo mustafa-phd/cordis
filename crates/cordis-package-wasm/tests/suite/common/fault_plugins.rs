@@ -417,49 +417,6 @@ pub fn build_heavy_compile_plugin_wasm(fn_count: usize) -> Vec<u8> {
   wat::parse_str(&wat).expect("build_heavy_compile_plugin_wasm WAT")
 }
 
-/// Builds a `cordis:plugin@1.0.0` component whose `guest.dispose()` loops infinitely.
-pub fn build_infinite_dispose_plugin_wasm() -> Vec<u8> {
-  let wat = format!(
-    r#"
-(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32) (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "dispose")
-      (loop $spin (br $spin))
-    )
-  )
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)
-"#
-  );
-  wat::parse_str(&wat).expect("build_infinite_dispose_plugin_wasm WAT")
-}
-
 /// Builds a `cordis:plugin@1.0.0` component that initializes cleanly and traps in `on-event` and `on-call`.
 pub fn build_trapping_event_plugin_wasm() -> Vec<u8> {
   let wat = format!(

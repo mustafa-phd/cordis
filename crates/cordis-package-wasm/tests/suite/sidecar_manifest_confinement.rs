@@ -1,38 +1,14 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::common::TempDir;
 
 use cordis_package_wasm::manifest::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, load_wasm_sidecar_manifest_confined};
 use cordis_package_wasm::{WasmHostError, WasmPluginManifest, encode_postcard, load_wasm_sidecar_manifest};
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir {
-  path: PathBuf,
-}
-
-impl TempDir {
-  fn new(prefix: &str) -> Self {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("cordis-wasm-sidecar-{prefix}-{pid}-{id}"));
-    let _ = std::fs::remove_dir_all(&path);
-    std::fs::create_dir_all(&path).expect("create temp dir");
-    Self { path }
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.path);
-  }
-}
-
 #[test]
 fn valid_confined_sidecar_loads_and_returns_none_when_absent() {
   let temp = TempDir::new("confined-valid");
-  let base_dir = temp.path.join("workspace");
+  let base_dir = temp.path().join("workspace");
   let nested_dir = base_dir.join("plugins");
   std::fs::create_dir_all(&nested_dir).unwrap();
 
@@ -73,8 +49,8 @@ fn confined_sidecar_allows_in_root_symlink_and_rejects_escape_and_dangling_symli
   use std::os::unix::fs::symlink;
 
   let temp = TempDir::new("confined-symlinks");
-  let base_dir = temp.path.join("workspace");
-  let outside_dir = temp.path.join("outside");
+  let base_dir = temp.path().join("workspace");
+  let outside_dir = temp.path().join("outside");
   std::fs::create_dir_all(&base_dir).unwrap();
   std::fs::create_dir_all(&outside_dir).unwrap();
 
@@ -123,7 +99,7 @@ fn confined_sidecar_allows_in_root_symlink_and_rejects_escape_and_dangling_symli
 #[test]
 fn oversized_sidecar_is_rejected_for_confined_and_unconfined_loaders() {
   let temp = TempDir::new("oversized");
-  let base_dir = temp.path.join("workspace");
+  let base_dir = temp.path().join("workspace");
   std::fs::create_dir_all(&base_dir).unwrap();
 
   let wasm_path = base_dir.join("big.wasm");
@@ -170,7 +146,7 @@ fn oversized_sidecar_is_rejected_for_confined_and_unconfined_loaders() {
 #[test]
 fn non_regular_file_directory_at_sidecar_path_is_rejected() {
   let temp = TempDir::new("non-regular");
-  let base_dir = temp.path.join("workspace");
+  let base_dir = temp.path().join("workspace");
   std::fs::create_dir_all(&base_dir).unwrap();
 
   // Directory at `.wasm.postcard`.

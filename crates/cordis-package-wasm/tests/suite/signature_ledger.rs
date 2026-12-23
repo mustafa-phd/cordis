@@ -1,11 +1,6 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
+use crate::common::{self, TempDir};
 
-mod common;
-
-use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cordis_core::{Context, FiberOptions, FiberState, Inject};
 use cordis_integrity::{MlDsa65Keypair, blake3_hash};
@@ -14,29 +9,6 @@ use cordis_package_wasm::{
   ml_dsa_65_signature_verifier, sign_manifest_ml_dsa_65_signature,
 };
 use serde::{Deserialize, Serialize};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-  fn new(tag: &str) -> Self {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-sig-test-{tag}-{}-{id}", std::process::id()));
-    std::fs::create_dir_all(&dir).unwrap();
-    Self(dir)
-  }
-
-  fn path(&self) -> &std::path::Path {
-    &self.0
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RevTag {

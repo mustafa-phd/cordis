@@ -1,10 +1,6 @@
-#![forbid(unsafe_code)]
-#![cfg(not(target_arch = "wasm32"))]
-
-mod common;
+use crate::common::{self, TempDir};
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -12,65 +8,6 @@ use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::limits::{DEFAULT_DISK_CACHE_CLEANUP_INTERVAL, DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT, WasmDiskCacheConfig};
 use cordis_package_wasm::{WasmHostError, WasmLogLevel, WasmLogSink, WasmPluginLoader, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, encode_postcard};
 use serde::{Deserialize, Serialize};
-
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
-struct TempDir(PathBuf);
-
-impl TempDir {
-  fn new(tag: &str) -> Self {
-    let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-disk-cache-test-{tag}-{}-{id}", std::process::id()));
-    let mut builder = std::fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::DirBuilderExt;
-      builder.mode(0o700);
-    }
-    builder.create(&dir).unwrap();
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    Self(dir)
-  }
-
-  fn path(&self) -> &Path {
-    &self.0
-  }
-}
-
-#[cfg(unix)]
-fn restore_writable_permissions_recursively(root: &Path) {
-  use std::os::unix::fs::PermissionsExt;
-  let mut stack = vec![root.to_path_buf()];
-  while let Some(path) = stack.pop() {
-    let Ok(meta) = std::fs::symlink_metadata(&path) else {
-      continue;
-    };
-    if meta.file_type().is_symlink() {
-      continue;
-    }
-    if meta.is_dir() {
-      let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700));
-      if let Ok(entries) = std::fs::read_dir(&path) {
-        for entry in entries.flatten() {
-          stack.push(entry.path());
-        }
-      }
-    }
-  }
-}
-
-impl Drop for TempDir {
-  fn drop(&mut self) {
-    #[cfg(unix)]
-    restore_writable_permissions_recursively(&self.0);
-    let _ = std::fs::remove_dir_all(&self.0);
-  }
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct RevTag {

@@ -1162,6 +1162,10 @@ impl WasmPluginLoader {
     self.tick_epoch.load(Ordering::Acquire)
   }
   #[doc(hidden)]
+  pub fn tick_epoch_weak(&self) -> std::sync::Weak<AtomicU64> {
+    Arc::downgrade(&self.tick_epoch)
+  }
+  #[doc(hidden)]
   pub fn shared_epoch_ticker_entry_count() -> usize {
     SHARED_EPOCH_TICKER.get().map_or(0, |t| lock(&t.registry).entries.len())
   }

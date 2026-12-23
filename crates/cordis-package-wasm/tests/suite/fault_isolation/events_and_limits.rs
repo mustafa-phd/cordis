@@ -1,4 +1,4 @@
-use super::common;
+use crate::common;
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceLimits, WasmTrustPolicy};
 use std::sync::Arc;
