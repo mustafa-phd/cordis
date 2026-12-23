@@ -1158,6 +1158,18 @@ async fn confined_watcher_reuses_root_across_burst_and_fails_closed_if_root_repl
   // Burst of file writes + newly created subdir + in-root symlink.
   let nested = allowed.join("sub/nested");
   std::fs::create_dir_all(&nested).unwrap();
+  // Wait for the watcher to observe `sub/nested` so the OS backend (e.g. Linux inotify)
+  // has installed a watch on `nested` before the burst writes begin.
+  tokio::time::timeout(Duration::from_secs(5), async {
+    loop {
+      let ev = ev_rx.recv().await.expect("watch event channel closed");
+      if ev.url.as_str().ends_with("/sub/nested/") || ev.url.as_str().ends_with("/sub/nested") {
+        return;
+      }
+    }
+  })
+  .await
+  .expect("timed out waiting for `sub/nested` directory creation event");
   symlink("sub/nested", allowed.join("in_root_link")).unwrap();
   let mut expected = HashSet::new();
   for i in 0..20usize {
