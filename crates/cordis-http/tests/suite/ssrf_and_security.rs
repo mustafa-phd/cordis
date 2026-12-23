@@ -822,3 +822,41 @@ mod tls_downgrade {
     ctx.fiber().dispose().await.unwrap();
   }
 }
+
+#[tokio::test]
+async fn direct_ssrf_pins_validated_socket_addr_without_second_dns_lookup() {
+  use crate::common::{read_http_request, spawn_raw_server};
+  use std::sync::atomic::{AtomicUsize, Ordering};
+  use tokio::io::AsyncWriteExt;
+
+  let srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    if let Some((_req_line, headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      let host = headers.iter().find(|(k, _)| k == "host").map(|(_, v)| v.as_str()).unwrap_or("");
+      assert!(host.starts_with("pinned-direct.nonexistent.invalid:"), "Host header must preserve original hostname, got: {host}");
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 16\r\nConnection: close\r\n\r\ndirect-pinned-ok").await;
+    }
+  })
+  .await;
+
+  let lookups = Arc::new(AtomicUsize::new(0));
+  let lookups_dns = Arc::clone(&lookups);
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), move |host, _| {
+    assert_eq!(host, "pinned-direct.nonexistent.invalid");
+    lookups_dns.fetch_add(1, Ordering::SeqCst);
+    Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
+  let ctx = Context::new();
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), ..HttpConfig::default() };
+  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+
+  let url = format!("http://pinned-direct.nonexistent.invalid:{}/ok", srv.port());
+  let body = http.get(url).send().await.unwrap().text().await.unwrap();
+  assert_eq!(body, "direct-pinned-ok");
+  assert_eq!(srv.accepted_conns(), 1);
+  assert_eq!(lookups.load(Ordering::SeqCst), 1, "direct SSRF request must resolve once via SsrfDnsCache and dial the pinned SocketAddr");
+
+  ctx.fiber().dispose().await.unwrap();
+}

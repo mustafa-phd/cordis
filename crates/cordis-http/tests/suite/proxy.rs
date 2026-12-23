@@ -491,7 +491,7 @@ async fn proxy_ssrf_pins_http_absolute_form_and_https_connect_and_blocks_rebindi
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
   let fs = Arc::new(Fs::new());
-  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), proxy: Some(ProxyConfig::all(proxy_srv.url())), ..HttpConfig::default() };
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), proxy: Some(ProxyConfig::all(proxy_srv.url())), ..HttpConfig::default() };
   let http = Http::register_with(&ctx, http_cfg, fs, transport).unwrap();
 
   let body = http.request("http://rebind.example/secret", RequestConfig::new().block_private_ips(true)).await.unwrap().text().await.unwrap();
@@ -1342,7 +1342,7 @@ async fn proxy_ssrf_reuses_keep_alive_across_128_hosts_beyond_pool_limit() {
 
   let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pool_limit(4).dns_cache(dns_cache)).unwrap());
   let ctx = Context::new();
-  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), keep_alive: Some(true), proxy: Some(ProxyConfig::http(proxy_srv.url())), ..HttpConfig::default() };
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), keep_alive: Some(true), proxy: Some(ProxyConfig::http(proxy_srv.url())), ..HttpConfig::default() };
   let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
 
   const HOST_COUNT: usize = 128;
@@ -1454,6 +1454,87 @@ async fn proxy_pool_lru_eviction_closes_idle_socket_deterministically() {
 
   assert_eq!(http.request("http://evict.test/a2", RequestConfig::new().proxy(pa)).await.unwrap().text().await.unwrap(), "proxy-a");
   assert_eq!(proxy_a.accepted_conns(), 2);
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_ssrf_blocks_loopback_private_and_blocked_proxy_hosts() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    if read_http_request(&mut sock, &mut leftover).await.is_some() {
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").await;
+    }
+  })
+  .await;
+
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), |host, _| match host {
+    "target.example" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+    "private-proxy.example" => Ok(vec![IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))]),
+    _ => Err(format!("unexpected host: {host}")),
+  });
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
+  let ctx = Context::new();
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(false), ..HttpConfig::default() };
+  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+
+  for proxy_url in [proxy_srv.url(), "http://10.0.0.1:8080".to_owned(), "http://localhost:8080".to_owned(), "http://private-proxy.example:8080".to_owned()] {
+    let err = http
+      .request("http://target.example/check", RequestConfig::new().block_private_ips(true).proxy(ProxyConfig::all(proxy_url.clone())))
+      .await
+      .expect_err(&format!("HTTP request via blocked proxy {proxy_url} must fail"));
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "proxy {proxy_url} error: {err}");
+    assert!(err.to_string().contains(SSRF_BLOCKED_PREFIX), "proxy {proxy_url} error: {err}");
+  }
+
+  #[cfg(feature = "tls")]
+  {
+    let err = http
+      .request("https://target.example/check", RequestConfig::new().block_private_ips(true).proxy(ProxyConfig::all(proxy_srv.url())))
+      .await
+      .expect_err("HTTPS CONNECT request via loopback proxy must fail when allow_loopback is false");
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "HTTPS proxy error: {err}");
+    assert!(err.to_string().contains(SSRF_BLOCKED_PREFIX), "HTTPS proxy error: {err}");
+  }
+
+  assert_eq!(proxy_srv.accepted_conns(), 0, "blocked proxy must never be dialed");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn proxy_ssrf_pins_proxy_hostname_via_dns_cache_without_second_lookup() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let proxy_srv = spawn_raw_server(|mut sock| async move {
+    let mut leftover = Vec::new();
+    if let Some((req_line, _headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+      assert!(req_line.contains("http://93.184.216.34/hello"), "unexpected proxy request line: {req_line}");
+      let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 15\r\nConnection: close\r\n\r\nproxy-pinned-ok").await;
+    }
+  })
+  .await;
+
+  let proxy_lookups = Arc::new(AtomicUsize::new(0));
+  let proxy_lookups_dns = Arc::clone(&proxy_lookups);
+  let dns_cache = SsrfDnsCache::with_config_and_resolver(DnsCacheConfig::default(), move |host, _| match host {
+    "corp-proxy.nonexistent.invalid" => {
+      proxy_lookups_dns.fetch_add(1, Ordering::SeqCst);
+      Ok(vec![IpAddr::V4(Ipv4Addr::LOCALHOST)])
+    }
+    "target.nonexistent.invalid" => Ok(vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]),
+    _ => Err(format!("unexpected host: {host}")),
+  });
+
+  let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).dns_cache(dns_cache)).unwrap());
+  let ctx = Context::new();
+  let proxy_url = format!("http://corp-proxy.nonexistent.invalid:{}", proxy_srv.port());
+  let http_cfg = HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), proxy: Some(ProxyConfig::all(proxy_url)), ..HttpConfig::default() };
+  let http = Http::register_with(&ctx, http_cfg, Arc::new(Fs::new()), transport).unwrap();
+
+  let body = http.get("http://target.nonexistent.invalid/hello").send().await.unwrap().text().await.unwrap();
+  assert_eq!(body, "proxy-pinned-ok");
+  assert_eq!(proxy_srv.accepted_conns(), 1);
+  assert_eq!(proxy_lookups.load(Ordering::SeqCst), 1, "proxy hostname must be resolved once via SsrfDnsCache and dialed via pinned SocketAddr");
 
   ctx.fiber().dispose().await.unwrap();
 }
