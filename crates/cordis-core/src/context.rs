@@ -4,7 +4,7 @@ use crate::component::{Component, ComponentRegistry, ComponentRegistryInner, Inj
 use crate::diagnostics::DependencyGraphSnapshot;
 use crate::effect::{Disposable, EffectOutput, RuntimeTracker};
 use crate::error::{AccessError, AggregateError, CoreError};
-use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
+use crate::events::{AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberOptions};
 use crate::lock::lock;
@@ -78,6 +78,7 @@ struct ContextInner {
   root: Arc<RootState>,
   fiber: Fiber,
   generation: u64,
+  scope: Scope,
   shadow: Option<Arc<ContextInner>>,
   isolate_named: Arc<FastHashMap<String, (RealmId, u64)>>,
   intercept: Arc<HashMap<String, Vec<Arc<dyn Any + Send + Sync>>>>,
@@ -119,7 +120,16 @@ impl Context {
 
   pub(crate) fn root_with_fiber(root: Arc<RootState>, fiber: Fiber) -> Self {
     Self {
-      inner: Arc::new(ContextInner { root, fiber, generation: 1, shadow: None, isolate_named: Arc::new(FastHashMap::default()), intercept: Arc::new(HashMap::new()), meta: Arc::new(HashMap::new()) }),
+      inner: Arc::new(ContextInner {
+        root,
+        fiber,
+        generation: 1,
+        scope: Scope::root(),
+        shadow: None,
+        isolate_named: Arc::new(FastHashMap::default()),
+        intercept: Arc::new(HashMap::new()),
+        meta: Arc::new(HashMap::new()),
+      }),
     }
   }
 
@@ -139,6 +149,16 @@ impl Context {
   #[inline]
   pub(crate) fn root_state_arc(&self) -> Arc<RootState> {
     Arc::clone(&self.inner.root)
+  }
+
+  #[inline]
+  pub(crate) fn same_root(&self, other: &Context) -> bool {
+    Arc::ptr_eq(&self.inner.root, &other.inner.root)
+  }
+
+  #[inline]
+  pub(crate) fn scope_ref(&self) -> &Scope {
+    &self.inner.scope
   }
 
   #[inline]
@@ -228,6 +248,15 @@ impl Context {
   #[inline]
   pub fn generation(&self) -> u64 {
     self.inner.generation
+  }
+
+  #[inline]
+  pub fn scope(&self) -> Scope {
+    self.inner.scope.clone()
+  }
+
+  pub fn with_child_scope(&self) -> Context {
+    self.map_inner(|i| i.scope = i.scope.child())
   }
 
   pub fn services(&self) -> ServiceRegistry {
@@ -417,8 +446,56 @@ impl Context {
     self.events().once::<E, F>(listener, options)
   }
 
+  pub fn on_async<E, F, Fut>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
+  where
+    E: EventKey<Mode = AsyncMode>,
+    F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  {
+    self.events().on_async::<E, F, Fut>(listener, options)
+  }
+
+  pub fn once_async<E, F, Fut>(&self, listener: F, options: EventOptions) -> Result<Disposable, CoreError>
+  where
+    E: EventKey<Mode = AsyncMode>,
+    F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  {
+    self.events().once_async::<E, F, Fut>(listener, options)
+  }
+
   #[inline]
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
-    self.inner.root.events.emit_sync::<E>(payload)
+    self.inner.root.events.emit_sync::<E>(self.scope_ref(), payload)
+  }
+
+  #[inline]
+  pub fn emit_with<E: EventKey<Mode = SyncMode>>(&self, source: &Context, payload: &E::Payload) -> Result<(), CoreError> {
+    if !self.same_root(source) {
+      return Err(CoreError::custom("cannot emit event with source context from a different root"));
+    }
+    self.inner.root.events.emit_sync::<E>(source.scope_ref(), payload).map_err(CoreError::from)
+  }
+
+  pub async fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    self.inner.root.events.emit_async::<E>(self.scope_ref(), payload).await
+  }
+
+  pub async fn emit_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    self.inner.root.events.emit_parallel::<E>(self.scope_ref(), payload).await
+  }
+
+  pub async fn bail_async<E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> {
+    self.inner.root.events.bail_async::<E, R>(self.scope_ref(), payload).await
+  }
+
+  #[inline]
+  pub fn has_hooks_of<E: EventKey>(&self) -> bool {
+    self.inner.root.events.listener_count_of::<E>() > 0
+  }
+
+  #[inline]
+  pub fn listener_count_of<E: EventKey>(&self) -> usize {
+    self.inner.root.events.listener_count_of::<E>()
   }
 }

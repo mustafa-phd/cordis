@@ -1,4 +1,4 @@
-//! Typed, scoped event bus supporting sync, bail, cascade, and raw modes.
+//! Typed, scoped event bus supporting sync, async, bail, cascade, and raw modes.
 
 use crate::catch_async_res;
 use crate::chain::{Chain, Key};
@@ -7,13 +7,45 @@ use crate::effect::{Disposable, EffectEntry, EffectOutput};
 use crate::error::{AggregateError, CoreError};
 use crate::fast_hash::FastHashMap;
 use crate::lock::{lock, read, write};
-use futures_util::future::BoxFuture;
+use futures_util::future::{BoxFuture, join_all};
 #[cfg(feature = "raw-events")]
 use serde::{Serialize, de::DeserializeOwned};
 use std::any::{Any, TypeId};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
+
+static NEXT_SCOPE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct Scope {
+  path: Arc<[u64]>,
+}
+
+impl Default for Scope {
+  fn default() -> Self {
+    Self::root()
+  }
+}
+
+impl Scope {
+  pub fn root() -> Self {
+    Self { path: Arc::from([]) }
+  }
+
+  pub fn child(&self) -> Self {
+    let mut next = Vec::with_capacity(self.path.len() + 1);
+    next.extend_from_slice(&self.path);
+    next.push(NEXT_SCOPE_ID.fetch_add(1, Ordering::Relaxed));
+    Self { path: next.into() }
+  }
+
+  #[inline]
+  pub fn hears(&self, target: &Self) -> bool {
+    let d = self.path.len();
+    d == 0 || (d <= target.path.len() && target.path[d - 1] == self.path[d - 1])
+  }
+}
 
 mod sealed {
   pub trait Sealed {}
@@ -21,13 +53,19 @@ mod sealed {
 
 pub trait EventMode: sealed::Sealed + 'static {}
 pub struct SyncMode;
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum AsyncMode {
+  #[default]
+  Serial,
+  Parallel,
+}
 pub struct CascadeMode;
 pub struct AsyncCascadeMode;
 
 macro_rules! impl_modes {
   ($($m:ty),+) => { $(impl sealed::Sealed for $m {} impl EventMode for $m {})+ };
 }
-impl_modes!(SyncMode, CascadeMode, AsyncCascadeMode);
+impl_modes!(SyncMode, AsyncMode, CascadeMode, AsyncCascadeMode);
 
 pub trait EventKey: 'static {
   const NAME: &'static str;
@@ -39,11 +77,26 @@ pub trait EventKey: 'static {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct EventOptions {
   pub prepend: bool,
+  pub global: bool,
 }
 
 impl EventOptions {
   pub fn prepend() -> Self {
-    Self { prepend: true }
+    Self { prepend: true, global: false }
+  }
+
+  pub fn global() -> Self {
+    Self { prepend: false, global: true }
+  }
+
+  pub fn with_prepend(mut self, prepend: bool) -> Self {
+    self.prepend = prepend;
+    self
+  }
+
+  pub fn with_global(mut self, global: bool) -> Self {
+    self.global = global;
+    self
   }
 }
 
@@ -52,9 +105,11 @@ type ArcAny = Arc<dyn Any + Send + Sync>;
 type AsyncNext<O> = Arc<dyn Fn() -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type SyncNext<'a, O> = &'a mut dyn FnMut() -> Result<O, CoreError>;
 type TypedSync<P, O> = Arc<dyn Fn(&P) -> Result<O, CoreError> + Send + Sync>;
+type TypedAsync<P, O> = Arc<dyn Fn(Arc<P>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type TypedCascade<P, O> = Arc<dyn Fn(&P, SyncNext<'_, O>) -> Result<O, CoreError> + Send + Sync>;
 type TypedAsyncCascade<P, O> = Arc<dyn Fn(Arc<P>, AsyncNext<O>) -> BoxFuture<'static, Result<O, CoreError>> + Send + Sync>;
 type SyncFn = Arc<dyn Fn(&dyn Any) -> Result<BoxAny, CoreError> + Send + Sync>;
+type AsyncFn = Arc<dyn Fn(ArcAny) -> BoxFuture<'static, Result<BoxAny, CoreError>> + Send + Sync>;
 type SyncCascadeFn = Arc<dyn Fn(&dyn Any, SyncNext<'_, BoxAny>) -> Result<BoxAny, CoreError> + Send + Sync>;
 type AsyncCascadeFn = Arc<dyn Fn(ArcAny, AsyncNext<BoxAny>) -> BoxFuture<'static, Result<BoxAny, CoreError>> + Send + Sync>;
 #[cfg(feature = "raw-events")]
@@ -64,8 +119,8 @@ type RawEncodeFn = Arc<dyn Fn(&dyn Any) -> Result<Arc<[u8]>, CoreError> + Send +
 #[cfg(feature = "raw-events")]
 type RawDecodeFn = Arc<dyn Fn(&[u8]) -> Result<ArcAny, CoreError> + Send + Sync>;
 type TypedSlot<F> = (Arc<HookEntry>, F);
-type SyncLayerCall<L, P, O> = fn(&L, &P, SyncNext<'_, O>) -> Option<Result<O, CoreError>>;
-type AsyncLayerCall<L, P, O> = fn(&L, Arc<P>, AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>>;
+type SyncLayerCall<L, P, O> = fn(&L, &Scope, &P, SyncNext<'_, O>) -> Option<Result<O, CoreError>>;
+type AsyncLayerCall<L, P, O> = fn(&L, &Scope, Arc<P>, AsyncNext<O>) -> Option<BoxFuture<'static, Result<O, CoreError>>>;
 
 fn catch_sync<T>(name: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> {
   std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, name)))
@@ -78,6 +133,7 @@ fn type_mismatch<T>(ev: &str, role: &str) -> CoreError {
 fn incompatible(ev: &str, h: &Handler) -> CoreError {
   let kind = match h {
     Handler::Sync(_) => "sync",
+    Handler::Async(_) => "async",
     Handler::SyncCascade(_) | Handler::AsyncCascade(_) => "cascade",
     #[cfg(feature = "raw-events")]
     Handler::Raw(_) => "raw",
@@ -89,11 +145,13 @@ fn downcast_box<T: 'static>(b: BoxAny, ev: &str, role: &str) -> Result<T, CoreEr
   b.downcast::<T>().map(|v| *v).map_err(|_| type_mismatch::<T>(ev, role))
 }
 
-fn collect_erased<T>(entries: &[Arc<HookEntry>], name: &str, extract: fn(&Handler) -> Option<T>) -> Result<Vec<T>, CoreError> {
-  entries.iter().filter(|h| h.alive.load(Ordering::Acquire)).map(|h| extract(&h.handler).ok_or_else(|| incompatible(name, &h.handler))).collect()
+fn collect_erased<T>(entries: &[Arc<HookEntry>], scope: &Scope, name: &str, extract: fn(&Handler) -> Option<T>) -> Result<Vec<T>, CoreError> {
+  entries.iter().filter(|h| h.matches(scope) && h.alive.load(Ordering::Acquire)).map(|h| extract(&h.handler).ok_or_else(|| incompatible(name, &h.handler))).collect()
 }
 
-fn run_sync_cascade<L, P: ?Sized, O>(idx: usize, layers: &[L], name: &str, call: SyncLayerCall<L, P, O>, p: &P, inner: &mut Option<impl FnOnce() -> Result<O, CoreError>>) -> Result<O, CoreError> {
+fn run_sync_cascade<L, P: ?Sized, O>(
+  idx: usize, layers: &[L], scope: &Scope, name: &str, call: SyncLayerCall<L, P, O>, p: &P, inner: &mut Option<impl FnOnce() -> Result<O, CoreError>>,
+) -> Result<O, CoreError> {
   let mut i = idx;
   while let Some(layer) = layers.get(i) {
     i += 1;
@@ -103,16 +161,16 @@ fn run_sync_cascade<L, P: ?Sized, O>(idx: usize, layers: &[L], name: &str, call:
         return Err(CoreError::custom("cascade next() called multiple times"));
       }
       called = true;
-      run_sync_cascade(i, layers, name, call, p, inner)
+      run_sync_cascade(i, layers, scope, name, call, p, inner)
     };
-    if let Some(res) = call(layer, p, &mut next) {
+    if let Some(res) = call(layer, scope, p, &mut next) {
       return res;
     }
   }
   catch_sync(name, inner.take().ok_or_else(|| CoreError::custom("cascade inner already consumed"))?)
 }
 
-fn build_async_cascade<L, P, O, F>(idx: usize, layers: Arc<Vec<L>>, name: &'static str, call: AsyncLayerCall<L, P, O>, p: Arc<P>, inner: Arc<Mutex<Option<F>>>) -> AsyncNext<O>
+fn build_async_cascade<L, P, O, F>(idx: usize, layers: Arc<Vec<L>>, scope: Scope, name: &'static str, call: AsyncLayerCall<L, P, O>, p: Arc<P>, inner: Arc<Mutex<Option<F>>>) -> AsyncNext<O>
 where
   L: Send + Sync + 'static,
   P: Send + Sync + ?Sized + 'static,
@@ -121,7 +179,7 @@ where
 {
   let called = Arc::new(AtomicBool::new(false));
   Arc::new(move || {
-    let (layers, p, inner, called) = (Arc::clone(&layers), Arc::clone(&p), Arc::clone(&inner), Arc::clone(&called));
+    let (layers, scope, p, inner, called) = (Arc::clone(&layers), scope.clone(), Arc::clone(&p), Arc::clone(&inner), Arc::clone(&called));
     Box::pin(async move {
       if called.swap(true, Ordering::AcqRel) {
         return Err(CoreError::custom("cascade next() called multiple times"));
@@ -129,7 +187,7 @@ where
       let mut i = idx;
       while let Some(layer) = layers.get(i) {
         i += 1;
-        if let Some(fut) = call(layer, Arc::clone(&p), build_async_cascade(i, Arc::clone(&layers), name, call, Arc::clone(&p), Arc::clone(&inner))) {
+        if let Some(fut) = call(layer, &scope, Arc::clone(&p), build_async_cascade(i, Arc::clone(&layers), scope.clone(), name, call, Arc::clone(&p), Arc::clone(&inner))) {
           return fut.await;
         }
       }
@@ -141,6 +199,7 @@ where
 
 enum Handler {
   Sync(SyncFn),
+  Async(AsyncFn),
   SyncCascade(SyncCascadeFn),
   AsyncCascade(AsyncCascadeFn),
   #[cfg(feature = "raw-events")]
@@ -150,6 +209,8 @@ enum Handler {
 struct HookEntry {
   slot: OnceLock<(Key, Key)>,
   disposable: OnceLock<Weak<EffectEntry>>,
+  scope: Scope,
+  global: bool,
   once: bool,
   alive: AtomicBool,
   typed: Option<ArcAny>,
@@ -158,7 +219,15 @@ struct HookEntry {
 
 impl HookEntry {
   #[inline]
-  fn claim(&self, bus: &EventBus) -> bool {
+  fn matches(&self, dispatch_scope: &Scope) -> bool {
+    self.global || self.scope.hears(dispatch_scope)
+  }
+
+  #[inline]
+  fn claim(&self, bus: &EventBus, dispatch_scope: &Scope) -> bool {
+    if !self.matches(dispatch_scope) {
+      return false;
+    }
     if !self.once {
       return self.alive.load(Ordering::Acquire);
     }
@@ -365,13 +434,22 @@ impl EventBus {
     if let Some(v) = cache { Some(Ok(v.clone())) } else { Some(f()?.inspect(|v| *cache = Some(v.clone()))) }
   }
 
+  #[inline]
+  pub(crate) fn listener_count_of<E: EventKey>(&self) -> usize {
+    if self.is_empty() {
+      return 0;
+    }
+    let state = read(&self.state);
+    state.by_type.get(&TypeId::of::<E>()).and_then(|&k| state.buckets.get(k)).map_or(0, |b| b.entries.len())
+  }
+
   #[cold]
-  fn emit_erased<E: EventKey<Mode = SyncMode>>(&self, entries: &[Arc<HookEntry>], payload: &E::Payload) -> Result<(), AggregateError> {
+  fn emit_erased<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, entries: &[Arc<HookEntry>], payload: &E::Payload) -> Result<(), AggregateError> {
     let mut errors = Vec::new();
     #[cfg(feature = "raw-events")]
     let mut enc = None;
     for h in entries {
-      if !h.claim(self) {
+      if !h.claim(self, scope) {
         continue;
       }
       let res: Result<(), CoreError> = match &h.handler {
@@ -391,13 +469,13 @@ impl EventBus {
   }
 
   #[inline]
-  pub(crate) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
+  pub(crate) fn emit_sync<E: EventKey<Mode = SyncMode>>(&self, scope: &Scope, payload: &E::Payload) -> Result<(), AggregateError> {
     match self.typed_snapshot::<E, TypedSync<E::Payload, E::Output>>() {
       TypedLookup::Empty => Ok(()),
       TypedLookup::Typed(entries) => {
         let mut errors = Vec::new();
         for (entry, f) in entries.iter() {
-          if entry.claim(self)
+          if entry.claim(self, scope)
             && let Err(e) = f(payload)
           {
             errors.push(e.to_string());
@@ -405,7 +483,128 @@ impl EventBus {
         }
         EventEmitter::finish(E::NAME, errors)
       }
-      TypedLookup::Fallback(entries) => self.emit_erased::<E>(&entries, payload),
+      TypedLookup::Fallback(entries) => self.emit_erased::<E>(scope, &entries, payload),
+    }
+  }
+
+  #[cold]
+  async fn emit_async_erased<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, entries: &[Arc<HookEntry>], payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    let mut errors = Vec::new();
+    #[cfg(feature = "raw-events")]
+    let mut enc = None;
+    for h in entries {
+      if !h.claim(self, scope) {
+        continue;
+      }
+      let res: Result<(), CoreError> = match &h.handler {
+        Handler::Async(f) => f(Arc::clone(&payload) as ArcAny).await.map(|_| ()),
+        #[cfg(feature = "raw-events")]
+        Handler::Raw(f) => match Self::cached(&mut enc, || read(&self.codecs).get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
+          Some(r) => r.and_then(|b| f(b)),
+          None => continue,
+        },
+        other => Err(incompatible(E::NAME, other)),
+      };
+      if let Err(e) = res {
+        errors.push(e.to_string());
+      }
+    }
+    EventEmitter::finish(E::NAME, errors)
+  }
+
+  pub(crate) async fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    match self.typed_snapshot::<E, TypedAsync<E::Payload, E::Output>>() {
+      TypedLookup::Empty => Ok(()),
+      TypedLookup::Typed(entries) => {
+        let mut errors = Vec::new();
+        for (entry, f) in entries.iter() {
+          if entry.claim(self, scope)
+            && let Err(e) = f(Arc::clone(&payload)).await
+          {
+            errors.push(e.to_string());
+          }
+        }
+        EventEmitter::finish(E::NAME, errors)
+      }
+      TypedLookup::Fallback(entries) => self.emit_async_erased::<E>(scope, &entries, payload).await,
+    }
+  }
+
+  #[cold]
+  async fn emit_parallel_erased<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, entries: &[Arc<HookEntry>], payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    let mut futs: Vec<BoxFuture<'static, Result<(), CoreError>>> = Vec::new();
+    #[cfg(feature = "raw-events")]
+    let mut enc = None;
+    for h in entries {
+      if !h.claim(self, scope) {
+        continue;
+      }
+      match &h.handler {
+        Handler::Async(f) => {
+          let fut = f(Arc::clone(&payload) as ArcAny);
+          futs.push(Box::pin(async move { fut.await.map(|_| ()) }));
+        }
+        #[cfg(feature = "raw-events")]
+        Handler::Raw(f) => match Self::cached(&mut enc, || read(&self.codecs).get(E::NAME).map(|c| (c.encode)(payload.as_ref()))) {
+          Some(Ok(b)) => {
+            let f = Arc::clone(f);
+            futs.push(Box::pin(async move { f(b) }));
+          }
+          Some(Err(e)) => futs.push(Box::pin(async move { Err(e) })),
+          None => continue,
+        },
+        other => {
+          let err = incompatible(E::NAME, other);
+          futs.push(Box::pin(async move { Err(err) }));
+        }
+      }
+    }
+    let errors = join_all(futs).await.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
+    EventEmitter::finish(E::NAME, errors)
+  }
+
+  pub(crate) async fn emit_parallel<E: EventKey<Mode = AsyncMode>>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    match self.typed_snapshot::<E, TypedAsync<E::Payload, E::Output>>() {
+      TypedLookup::Empty => Ok(()),
+      TypedLookup::Typed(entries) => {
+        let futs: Vec<_> = entries.iter().filter(|(entry, _)| entry.claim(self, scope)).map(|(_, f)| f(Arc::clone(&payload))).collect();
+        let errors = join_all(futs).await.into_iter().filter_map(|r| r.err().map(|e| e.to_string())).collect();
+        EventEmitter::finish(E::NAME, errors)
+      }
+      TypedLookup::Fallback(entries) => self.emit_parallel_erased::<E>(scope, &entries, payload).await,
+    }
+  }
+
+  pub(crate) async fn bail_async<E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, scope: &Scope, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> {
+    match self.typed_snapshot::<E, TypedAsync<E::Payload, Option<R>>>() {
+      TypedLookup::Empty => Ok(None),
+      TypedLookup::Typed(entries) => {
+        for (entry, f) in entries.iter() {
+          if entry.claim(self, scope)
+            && let Some(val) = f(Arc::clone(&payload)).await?
+          {
+            return Ok(Some(val));
+          }
+        }
+        Ok(None)
+      }
+      TypedLookup::Fallback(entries) => {
+        for h in entries.iter() {
+          if !h.claim(self, scope) {
+            continue;
+          }
+          match &h.handler {
+            Handler::Async(f) => {
+              let opt = downcast_box::<Option<R>>(f(Arc::clone(&payload) as ArcAny).await?, E::NAME, "bail output")?;
+              if opt.is_some() {
+                return Ok(opt);
+              }
+            }
+            other => return Err(incompatible(E::NAME, other)),
+          }
+        }
+        Ok(None)
+      }
     }
   }
 }
@@ -437,12 +636,40 @@ impl EventEmitter {
     state.by_name.get(name).and_then(|&k| state.buckets.get(k)).map_or(0, |b| b.entries.len())
   }
 
+  #[inline]
+  pub fn has_hooks_of<E: EventKey>(&self) -> bool {
+    self.bus.listener_count_of::<E>() > 0
+  }
+
+  #[inline]
+  pub fn listener_count_of<E: EventKey>(&self) -> usize {
+    self.bus.listener_count_of::<E>()
+  }
+
   pub fn on<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
     self.reg_sync::<E, F>(l, o, false)
   }
 
   pub fn once<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
     self.reg_sync::<E, F>(l, o, true)
+  }
+
+  pub fn on_async<E, F, Fut>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError>
+  where
+    E: EventKey<Mode = AsyncMode>,
+    F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  {
+    self.reg_async::<E, F, Fut>(l, o, false)
+  }
+
+  pub fn once_async<E, F, Fut>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError>
+  where
+    E: EventKey<Mode = AsyncMode>,
+    F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  {
+    self.reg_async::<E, F, Fut>(l, o, true)
   }
 
   #[cfg(feature = "raw-events")]
@@ -453,7 +680,27 @@ impl EventEmitter {
 
   #[inline]
   pub fn emit<E: EventKey<Mode = SyncMode>>(&self, payload: &E::Payload) -> Result<(), AggregateError> {
-    self.bus.emit_sync::<E>(payload)
+    self.bus.emit_sync::<E>(self.ctx.scope_ref(), payload)
+  }
+
+  #[inline]
+  pub fn emit_with<E: EventKey<Mode = SyncMode>>(&self, source: &Context, payload: &E::Payload) -> Result<(), CoreError> {
+    if !self.ctx.same_root(source) {
+      return Err(CoreError::custom("cannot emit event with source context from a different root"));
+    }
+    self.bus.emit_sync::<E>(source.scope_ref(), payload).map_err(CoreError::from)
+  }
+
+  pub async fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    self.bus.emit_async::<E>(self.ctx.scope_ref(), payload).await
+  }
+
+  pub async fn emit_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
+    self.bus.emit_parallel::<E>(self.ctx.scope_ref(), payload).await
+  }
+
+  pub async fn bail_async<E: EventKey<Mode = AsyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: Arc<E::Payload>) -> Result<Option<R>, CoreError> {
+    self.bus.bail_async::<E, R>(self.ctx.scope_ref(), payload).await
   }
 
   fn finish(name: &str, errors: Vec<String>) -> Result<(), AggregateError> {
@@ -468,6 +715,28 @@ impl EventEmitter {
     let handler = Handler::Sync(Arc::new(move |p| {
       let p = p.downcast_ref::<E::Payload>().ok_or_else(|| type_mismatch::<E::Payload>(E::NAME, "payload"))?;
       t(p).map(|v| Box::new(v) as BoxAny)
+    }));
+    self.register(Some(TypeId::of::<E>()), E::NAME, handler, Some(Arc::new(typed)), options, once)
+  }
+
+  fn reg_async<E, F, Fut>(&self, listener: F, options: EventOptions, once: bool) -> Result<Disposable, CoreError>
+  where
+    E: EventKey<Mode = AsyncMode>,
+    F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+  {
+    let l = Arc::new(listener);
+    let typed: TypedAsync<E::Payload, E::Output> = Arc::new(move |p| {
+      let l = Arc::clone(&l);
+      Box::pin(async move { catch_async_res(E::NAME, || Box::pin(l(p)) as BoxFuture<'static, Result<E::Output, CoreError>>).await })
+    });
+    let t = Arc::clone(&typed);
+    let handler = Handler::Async(Arc::new(move |p| {
+      let t = Arc::clone(&t);
+      Box::pin(async move {
+        let p = p.downcast::<E::Payload>().map_err(|_| type_mismatch::<E::Payload>(E::NAME, "payload"))?;
+        t(p).await.map(|v| Box::new(v) as BoxAny)
+      })
     }));
     self.register(Some(TypeId::of::<E>()), E::NAME, handler, Some(Arc::new(typed)), options, once)
   }
@@ -511,7 +780,7 @@ impl EventEmitter {
   fn register(&self, tid: Option<TypeId>, name: &str, handler: Handler, typed: Option<ArcAny>, options: EventOptions, once: bool) -> Result<Disposable, CoreError> {
     let owner = self.ctx.use_site();
     let bus = Arc::clone(&self.bus);
-    let entry = Arc::new(HookEntry { slot: OnceLock::new(), disposable: OnceLock::new(), once, alive: AtomicBool::new(true), typed, handler });
+    let entry = Arc::new(HookEntry { slot: OnceLock::new(), disposable: OnceLock::new(), scope: owner.scope(), global: options.global, once, alive: AtomicBool::new(true), typed, handler });
     let entry_reg = Arc::clone(&entry);
     let name_owned = name.to_owned();
     let label = format!("on({name})");
@@ -560,10 +829,11 @@ impl EventEmitter {
     let Some(entries) = self.bus.snapshot_by_name(name) else {
       return Ok(());
     };
+    let scope = self.ctx.scope_ref();
     let mut errors = Vec::new();
     let mut dec = None;
     for h in entries.iter() {
-      if !h.claim(&self.bus) {
+      if !h.claim(&self.bus, scope) {
         continue;
       }
       let res = match &h.handler {
@@ -582,11 +852,12 @@ impl EventEmitter {
   }
 
   pub fn bail<E: EventKey<Mode = SyncMode, Output = Option<R>>, R: Send + Sync + 'static>(&self, payload: &E::Payload) -> Result<Option<R>, CoreError> {
+    let scope = self.ctx.scope_ref();
     match self.bus.typed_snapshot::<E, TypedSync<E::Payload, Option<R>>>() {
       TypedLookup::Empty => Ok(None),
       TypedLookup::Typed(entries) => {
         for (entry, f) in entries.iter() {
-          if entry.claim(&self.bus)
+          if entry.claim(&self.bus, scope)
             && let Some(val) = f(payload)?
           {
             return Ok(Some(val));
@@ -596,7 +867,7 @@ impl EventEmitter {
       }
       TypedLookup::Fallback(entries) => {
         for h in entries.iter() {
-          if !h.claim(&self.bus) {
+          if !h.claim(&self.bus, scope) {
             continue;
           }
           match &h.handler {
@@ -615,15 +886,16 @@ impl EventEmitter {
   }
 
   pub fn cascade<E: EventKey<Mode = CascadeMode>, F: FnOnce() -> Result<E::Output, CoreError>>(&self, payload: &E::Payload, inner: F) -> Result<E::Output, CoreError> {
+    let scope = self.ctx.scope_ref();
     match self.bus.typed_snapshot::<E, TypedCascade<E::Payload, E::Output>>() {
       TypedLookup::Empty => catch_sync(E::NAME, inner),
-      TypedLookup::Typed(layers) => run_sync_cascade(0, &layers, E::NAME, |(e, f), p, next| e.alive.load(Ordering::Acquire).then(|| f(p, next)), payload, &mut Some(inner)),
+      TypedLookup::Typed(layers) => run_sync_cascade(0, &layers, scope, E::NAME, |(e, f), s, p, next| (e.matches(s) && e.alive.load(Ordering::Acquire)).then(|| f(p, next)), payload, &mut Some(inner)),
       TypedLookup::Fallback(entries) => {
-        let layers = collect_erased(&entries, E::NAME, |h| match h {
+        let layers = collect_erased(&entries, scope, E::NAME, |h| match h {
           Handler::SyncCascade(f) => Some(Arc::clone(f)),
           _ => None,
         })?;
-        let out = run_sync_cascade(0, &layers, E::NAME, |f: &SyncCascadeFn, p: &dyn Any, next| Some(f(p, next)), payload as &dyn Any, &mut Some(|| inner().map(|v| Box::new(v) as BoxAny)))?;
+        let out = run_sync_cascade(0, &layers, scope, E::NAME, |f: &SyncCascadeFn, _, p: &dyn Any, next| Some(f(p, next)), payload as &dyn Any, &mut Some(|| inner().map(|v| Box::new(v) as BoxAny)))?;
         downcast_box::<E::Output>(out, E::NAME, "cascade output")
       }
     }
@@ -632,19 +904,20 @@ impl EventEmitter {
   pub async fn cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: FnOnce() -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + 'static>(
     &self, payload: Arc<E::Payload>, inner: F,
   ) -> Result<E::Output, CoreError> {
+    let scope = self.ctx.scope();
     match self.bus.typed_snapshot::<E, TypedAsyncCascade<E::Payload, E::Output>>() {
       TypedLookup::Empty => catch_async_res(E::NAME, inner).await,
       TypedLookup::Typed(layers) => {
         let inner_cell = Arc::new(Mutex::new(Some(inner)));
-        build_async_cascade(0, layers, E::NAME, |(e, f), p, next| e.alive.load(Ordering::Acquire).then(|| f(p, next)), payload, inner_cell)().await
+        build_async_cascade(0, layers, scope, E::NAME, |(e, f), s, p, next| (e.matches(s) && e.alive.load(Ordering::Acquire)).then(|| f(p, next)), payload, inner_cell)().await
       }
       TypedLookup::Fallback(entries) => {
-        let layers = Arc::new(collect_erased(&entries, E::NAME, |h| match h {
+        let layers = Arc::new(collect_erased(&entries, &scope, E::NAME, |h| match h {
           Handler::AsyncCascade(f) => Some(Arc::clone(f)),
           _ => None,
         })?);
         let inner_cell = Arc::new(Mutex::new(Some(move || Box::pin(async move { inner().await.map(|v| Box::new(v) as BoxAny) }) as BoxFuture<'static, Result<BoxAny, CoreError>>)));
-        let out = build_async_cascade(0, layers, E::NAME, |f: &AsyncCascadeFn, p: ArcAny, next| Some(f(p, next)), payload as ArcAny, inner_cell)().await?;
+        let out = build_async_cascade(0, layers, scope, E::NAME, |f: &AsyncCascadeFn, _, p: ArcAny, next| Some(f(p, next)), payload as ArcAny, inner_cell)().await?;
         downcast_box::<E::Output>(out, E::NAME, "cascade output")
       }
     }

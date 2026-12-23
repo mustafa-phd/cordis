@@ -16,7 +16,7 @@ async fn on_prepend_once_and_bucket_cleanup() {
           o.lock().unwrap().push(name);
           Ok(())
         },
-        EventOptions { prepend },
+        EventOptions { prepend, global: false },
       )
       .unwrap()
   };
