@@ -21,8 +21,9 @@ use cordis_core::{
 };
 use futures_util::{Stream, StreamExt, stream};
 use std::{
-  collections::HashMap,
+  collections::{BTreeMap, HashMap},
   future::Future,
+  ops::Bound,
   path::PathBuf,
   pin::Pin,
   sync::{Arc, Mutex, RwLock, Weak},
@@ -101,28 +102,102 @@ impl Mount {
   }
 }
 #[derive(Default)]
-struct MountTable(Vec<Mount>);
+struct MountTable {
+  catch_all: Option<Mount>,
+  schemes: HashMap<String, Mount>,
+  prefixes: HashMap<String, BTreeMap<String, Mount>>,
+}
 impl MountTable {
-  fn insert(&mut self, m: Mount) -> Result<(), String> {
-    if let Some(o) = self.0.iter().find(|x| x.prefix.is_empty() || m.prefix.is_empty() || x.prefix.starts_with(&m.prefix) || m.prefix.starts_with(&x.prefix)) {
-      return Err(o.prefix.clone());
+  fn any_existing_prefix(&self) -> Option<String> {
+    if let Some(m) = &self.catch_all {
+      return Some(m.prefix.clone());
     }
-    self.0.push(m);
+    if let Some(m) = self.schemes.values().next() {
+      return Some(m.prefix.clone());
+    }
+    self.prefixes.values().find_map(|map| map.keys().next().cloned())
+  }
+  fn insert(&mut self, m: Mount) -> Result<(), String> {
+    let p = m.prefix.as_str();
+    if p.is_empty() {
+      if let Some(existing) = self.any_existing_prefix() {
+        return Err(existing);
+      }
+      self.catch_all = Some(m);
+      return Ok(());
+    }
+    if let Some(existing) = &self.catch_all {
+      return Err(existing.prefix.clone());
+    }
+    if let Some(sc) = p.strip_suffix(':') {
+      if let Some(existing) = self.schemes.get(sc) {
+        return Err(existing.prefix.clone());
+      }
+      if let Some(existing) = self.prefixes.get(sc).and_then(|map| map.keys().next()) {
+        return Err(existing.clone());
+      }
+      let sc = sc.to_owned();
+      self.schemes.insert(sc, m);
+      return Ok(());
+    }
+    let (sc, _) = p.split_once(':').unwrap_or(("", p));
+    if let Some(existing) = self.schemes.get(sc) {
+      return Err(existing.prefix.clone());
+    }
+    if let Some(map) = self.prefixes.get_mut(sc) {
+      if let Some((k, _)) = map.range::<str, _>((Bound::Unbounded, Bound::Included(p))).next_back()
+        && p.starts_with(k.as_str())
+      {
+        return Err(k.clone());
+      }
+      if let Some((k, _)) = map.range::<str, _>((Bound::Included(p), Bound::Unbounded)).next()
+        && k.starts_with(p)
+      {
+        return Err(k.clone());
+      }
+      map.insert(m.prefix.clone(), m);
+    } else {
+      let sc = sc.to_owned();
+      let mut map = BTreeMap::new();
+      map.insert(m.prefix.clone(), m);
+      self.prefixes.insert(sc, map);
+    }
     Ok(())
   }
   fn remove(&mut self, prefix: &str) {
-    self.0.retain(|m| m.prefix != prefix);
+    if prefix.is_empty() {
+      self.catch_all = None;
+    } else if let Some(sc) = prefix.strip_suffix(':') {
+      self.schemes.remove(sc);
+    } else {
+      let (sc, _) = prefix.split_once(':').unwrap_or(("", prefix));
+      if let Some(map) = self.prefixes.get_mut(sc) {
+        map.remove(prefix);
+        if map.is_empty() {
+          self.prefixes.remove(sc);
+        }
+      }
+    }
   }
   fn match_url(&self, url: &Url) -> Option<Mount> {
+    if let Some(m) = &self.catch_all {
+      return Some(m.clone());
+    }
+    let sc = url.scheme();
+    if let Some(m) = self.schemes.get(sc) {
+      return Some(m.clone());
+    }
+    let map = self.prefixes.get(sc)?;
     let s = url.as_str();
-    self
-      .0
-      .iter()
-      .find(|m| {
-        let p = m.prefix.as_str();
-        p.is_empty() || p.strip_suffix(':').is_some_and(|sc| url.scheme() == sc) || s.starts_with(p) || p.strip_suffix('/').is_some_and(|b| s == b)
-      })
-      .cloned()
+    if let Some((k, m)) = map.range::<str, _>((Bound::Unbounded, Bound::Included(s))).next_back()
+      && s.starts_with(k.as_str())
+    {
+      return Some(m.clone());
+    }
+    let mut with_slash = String::with_capacity(s.len() + 1);
+    with_slash.push_str(s);
+    with_slash.push('/');
+    map.get(&with_slash).cloned()
   }
 }
 pub struct MountGuard {
