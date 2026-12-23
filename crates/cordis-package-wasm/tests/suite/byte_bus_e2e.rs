@@ -61,16 +61,14 @@ fn guest_wasm_bytes() -> &'static [u8] {
   let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_guest");
   let target_dir = guest_dir.join("target");
   let wasm_path: PathBuf = target_dir.join("wasm32-wasip2/debug/cordis_wasm_e2e_guest.wasm");
-  if !wasm_path.exists() {
-    let status = Command::new("cargo")
-      .args(["build", "--manifest-path"])
-      .arg(guest_dir.join("Cargo.toml"))
-      .args(["--target", "wasm32-wasip2", "--target-dir"])
-      .arg(&target_dir)
-      .status()
-      .expect("spawn cargo build for e2e_guest");
-    assert!(status.success(), "failed to build e2e_guest: {status}");
-  }
+  let status = Command::new("cargo")
+    .args(["build", "--manifest-path"])
+    .arg(guest_dir.join("Cargo.toml"))
+    .args(["--target", "wasm32-wasip2", "--target-dir"])
+    .arg(&target_dir)
+    .status()
+    .expect("spawn cargo build for e2e_guest");
+  assert!(status.success(), "failed to build e2e_guest: {status}");
   let bytes = std::fs::read(&wasm_path).expect("read compiled e2e_guest wasm");
   let _ = GUEST_WASM.set(bytes);
   GUEST_WASM.get().expect("cached guest wasm")
@@ -242,11 +240,14 @@ async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
 
   // Infinite spin must trap on out-of-fuel.
   let fuel_err = handle.call_service_bytes("trap", "spin_forever", &[]).await.unwrap_err();
-  assert!(fuel_err.to_string().contains("out of fuel"), "expected out of fuel trap, got: {fuel_err}");
+  assert!(matches!(fuel_err.trap_kind(), Some(cordis_package_wasm::WasmTrapKind::OutOfFuel { .. })), "expected OutOfFuel trap kind, got: {fuel_err:?}");
 
-  // 64 MiB allocation under 8 MiB StoreLimits must fail/trap cleanly without panicking host.
+  // 64 MiB allocation under 8 MiB StoreLimits must trap specifically on MemoryLimitExceeded.
   let mem_err = handle.call_service_bytes("trap", "alloc_huge", &[]).await.unwrap_err();
-  assert!(mem_err.to_string().contains("memory") || mem_err.to_string().contains("unreachable") || mem_err.to_string().contains("trap"), "expected memory/trap error, got: {mem_err}");
+  assert!(
+    matches!(mem_err.trap_kind(), Some(cordis_package_wasm::WasmTrapKind::MemoryLimitExceeded { max_memory_bytes }) if *max_memory_bytes == 8 * 1024 * 1024),
+    "expected MemoryLimitExceeded(8 MiB) trap kind, got: {mem_err:?}"
+  );
 
   fiber.dispose().await.unwrap();
 }
@@ -916,4 +917,513 @@ async fn host_emit_fails_closed_for_capability_and_hop_limit_and_returns_ok_zero
   assert!(hop_err.to_string().contains("hop limit"), "expected hop limit error, got: {hop_err}");
   assert!(hop_logs.lock().unwrap().iter().any(|(lvl, msg)| *lvl == WasmLogLevel::Warn && msg.contains("hop limit")), "expected Warn log sink entry for hop limit exhaustion");
   hop_fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
+  use cordis_core::EventOptions;
+  use cordis_package_wasm::WasmEvent;
+  use cordis_package_wasm::wire::fs::{
+    DirEntry, EntryType, MkdirRequest, ReadDirRequest, ReadDirResponse, ReadFileRequest, ReadFileResponse, RemoveRequest, RenameRequest, StatRequest, Stats, WriteFileRequest,
+  };
+  use cordis_package_wasm::wire::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+  use cordis_package_wasm::wire::services::http::{
+    HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest, HttpStreamReadResponse,
+    HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+  };
+  use cordis_package_wasm::wire::services::kv::{
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+  };
+  use cordis_package_wasm::wire::services::logger::{LogEntry, LogLevel};
+  use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
+  use cordis_package_wasm::wire::services::ssr::{
+    FragmentBody, HeadElement, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
+    RenderTemplateRequest, RenderTemplateResponse, SlotProviderSource, UnregisterHeadHookRequest, UnregisterHeadHookResponse, UnregisterSlotProviderRequest, UnregisterSlotProviderResponse,
+  };
+  use cordis_package_wasm::wire::services::timer::{
+    CancelTimerRequest, CancelTimerResponse, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerRequest, PauseNamedTimerResponse, ResumeNamedTimerResponse, ScheduleCronRequest,
+    ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse,
+  };
+  use cordis_package_wasm::wire::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
+  use cordis_package_wasm::wire::services::{SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES};
+
+  let ctx = Context::new();
+  let calls_log: Arc<Mutex<Vec<(String, String)>>> = Arc::new(Mutex::new(Vec::new()));
+
+  // 1. fs service
+  let fs_files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let fs_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_FS,
+      Arc::new(WasmRpcService::new_sync(SERVICE_FS, move |method, payload| {
+        fs_log.lock().unwrap().push((SERVICE_FS.to_owned(), method.to_owned()));
+        let mut files = fs_files.lock().unwrap();
+        match method {
+          "mkdir" => {
+            let req: MkdirRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert!(req.recursive && req.path == "/data/sub");
+            Ok(Vec::new())
+          }
+          "write_file" => {
+            let req: WriteFileRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            files.insert(req.path, req.data);
+            Ok(Vec::new())
+          }
+          "read_file" => {
+            let req: ReadFileRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let data = files.get(&req.path).cloned().ok_or_else(|| format!("missing {}", req.path))?;
+            encode_postcard(&ReadFileResponse { data }).map_err(|e| e.to_string())
+          }
+          "stat" => {
+            let req: StatRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let len = files.get(&req.path).map_or(0, Vec::len) as u64;
+            encode_postcard(&Stats { entry_type: EntryType::File, size: len, mtime_ms: 1, mode: Some(0o644), ino: None, dev: None, version: None }).map_err(|e| e.to_string())
+          }
+          "read_dir" => {
+            let req: ReadDirRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.path, "/data/sub");
+            let entries = files.keys().filter_map(|k| k.strip_prefix("/data/sub/")).map(|name| DirEntry { name: name.to_owned(), entry_type: EntryType::File }).collect();
+            encode_postcard(&ReadDirResponse { entries }).map_err(|e| e.to_string())
+          }
+          "rename" => {
+            let req: RenameRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let v = files.remove(&req.from).ok_or_else(|| format!("missing {}", req.from))?;
+            files.insert(req.to, v);
+            Ok(Vec::new())
+          }
+          "remove" => {
+            let req: RemoveRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            files.remove(&req.path);
+            Ok(Vec::new())
+          }
+          other => Err(format!("unknown fs method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 2. http service
+  let http_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_HTTP,
+      Arc::new(WasmRpcService::new_sync(SERVICE_HTTP, move |method, payload| {
+        http_log.lock().unwrap().push((SERVICE_HTTP.to_owned(), method.to_owned()));
+        match method {
+          "request" => {
+            let req: HttpRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let body = if req.body.is_empty() { b"pong".to_vec() } else { req.body };
+            encode_postcard(&HttpResponse { status: 200, headers: vec![("x-ok".into(), "1".into())], body }).map_err(|e| e.to_string())
+          }
+          "stream_open" => {
+            let req: HttpStreamOpenRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.url, "https://api.example.test/stream");
+            encode_postcard(&HttpStreamOpenResponse { stream_id: 101, status: 200, headers: Vec::new() }).map_err(|e| e.to_string())
+          }
+          "stream_read" => {
+            let req: HttpStreamReadRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.stream_id, 101);
+            encode_postcard(&HttpStreamReadResponse { chunk: b"chunk-1".to_vec(), eof: true }).map_err(|e| e.to_string())
+          }
+          "stream_close" => {
+            let req: HttpStreamCloseRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&HttpStreamCloseResponse { closed: req.stream_id == 101 }).map_err(|e| e.to_string())
+          }
+          "stream_request_open" => {
+            let req: HttpStreamRequestOpenRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.method, "POST");
+            encode_postcard(&HttpStreamRequestOpenResponse { stream_id: 202 }).map_err(|e| e.to_string())
+          }
+          "stream_write" => {
+            let req: HttpStreamWriteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.stream_id, 202);
+            encode_postcard(&HttpStreamWriteResponse { written: req.chunk.len() }).map_err(|e| e.to_string())
+          }
+          "stream_finish" => {
+            let req: HttpStreamFinishRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&HttpStreamOpenResponse { stream_id: req.stream_id, status: 201, headers: Vec::new() }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown http method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 3. timer service
+  let timer_named: Arc<Mutex<BTreeMap<String, NamedTimerInfo>>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let timer_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_TIMER,
+      Arc::new(WasmRpcService::new_sync(SERVICE_TIMER, move |method, payload| {
+        timer_log.lock().unwrap().push((SERVICE_TIMER.to_owned(), method.to_owned()));
+        let mut named = timer_named.lock().unwrap();
+        match method {
+          "schedule" => {
+            let req: ScheduleTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.event_name, "t:one");
+            encode_postcard(&ScheduleTimerResponse { timer_id: 1 }).map_err(|e| e.to_string())
+          }
+          "cancel" => {
+            let req: CancelTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&CancelTimerResponse { cancelled: req.timer_id == 1 }).map_err(|e| e.to_string())
+          }
+          "schedule_cron" => {
+            let req: ScheduleCronRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.expression, "0 * * * *");
+            encode_postcard(&ScheduleTimerResponse { timer_id: 2 }).map_err(|e| e.to_string())
+          }
+          "schedule_named" => {
+            let req: ScheduleNamedTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let info = NamedTimerInfo {
+              name: req.name.clone(),
+              timer_id: 3,
+              kind: req.kind,
+              next_run_utc_ms: Some(1_000),
+              paused: false,
+              last_run_utc_ms: None,
+              run_count: 0,
+              skipped_count: 0,
+              running: false,
+            };
+            named.insert(req.name, info);
+            encode_postcard(&ScheduleTimerResponse { timer_id: 3 }).map_err(|e| e.to_string())
+          }
+          "pause_named" => {
+            let req: NamedTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let paused = named
+              .get_mut(&req.name)
+              .map(|i| {
+                i.paused = true;
+                true
+              })
+              .unwrap_or(false);
+            encode_postcard(&PauseNamedTimerResponse { paused }).map_err(|e| e.to_string())
+          }
+          "resume_named" => {
+            let req: NamedTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let resumed = named
+              .get_mut(&req.name)
+              .map(|i| {
+                i.paused = false;
+                true
+              })
+              .unwrap_or(false);
+            encode_postcard(&ResumeNamedTimerResponse { resumed }).map_err(|e| e.to_string())
+          }
+          "get_named" => {
+            let req: NamedTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&GetNamedTimerResponse { info: named.get(&req.name).cloned() }).map_err(|e| e.to_string())
+          }
+          "list_named" => {
+            let (): () = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&ListNamedTimersResponse { timers: named.values().cloned().collect() }).map_err(|e| e.to_string())
+          }
+          "cancel_named" => {
+            let req: NamedTimerRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&CancelTimerResponse { cancelled: named.remove(&req.name).is_some() }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown timer method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 4. logger service
+  let logger_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_LOGGER,
+      Arc::new(WasmRpcService::new_sync(SERVICE_LOGGER, move |method, payload| {
+        logger_log.lock().unwrap().push((SERVICE_LOGGER.to_owned(), method.to_owned()));
+        assert_eq!(method, "log");
+        let entry: LogEntry = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        assert_eq!(entry.level, LogLevel::Info);
+        assert_eq!(entry.message, "sdk-rpc");
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  // 5. env service
+  let env_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_ENV,
+      Arc::new(WasmRpcService::new_sync(SERVICE_ENV, move |method, payload| {
+        env_log.lock().unwrap().push((SERVICE_ENV.to_owned(), method.to_owned()));
+        match method {
+          "get" => {
+            let req: EnvGetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let value = (req.key == "APP_ENV").then(|| "test".to_owned());
+            encode_postcard(&EnvGetResponse { value }).map_err(|e| e.to_string())
+          }
+          "list_keys" => {
+            let (): () = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&EnvListResponse { keys: vec!["APP_ENV".to_owned()] }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown env method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 6. kv service
+  type KvTable = BTreeMap<(String, String), Vec<u8>>;
+  let kv_data: Arc<Mutex<KvTable>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let kv_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_KV,
+      Arc::new(WasmRpcService::new_sync(SERVICE_KV, move |method, payload| {
+        kv_log.lock().unwrap().push((SERVICE_KV.to_owned(), method.to_owned()));
+        let mut map = kv_data.lock().unwrap();
+        match method {
+          "set" => {
+            let req: KvSetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            map.insert((req.store, req.key), req.value);
+            Ok(Vec::new())
+          }
+          "set_with_ttl" => {
+            let req: KvSetWithTtlRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!(req.ttl_ms, 5_000);
+            map.insert((req.store, req.key), req.value);
+            Ok(Vec::new())
+          }
+          "get" => {
+            let req: KvGetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&KvGetResponse { value: map.get(&(req.store, req.key)).cloned() }).map_err(|e| e.to_string())
+          }
+          "exists" => {
+            let req: KvExistsRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&KvExistsResponse { exists: map.contains_key(&(req.store, req.key)) }).map_err(|e| e.to_string())
+          }
+          "list_keys" => {
+            let req: KvListKeysRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let keys = map.keys().filter(|(s, _)| s == &req.store).map(|(_, k)| k.clone()).collect();
+            encode_postcard(&KvListKeysResponse { keys }).map_err(|e| e.to_string())
+          }
+          "list_keys_prefix" => {
+            let req: KvListKeysPrefixRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let keys = map.keys().filter(|(s, k)| s == &req.store && k.starts_with(&req.prefix)).map(|(_, k)| k.clone()).collect();
+            encode_postcard(&KvListKeysResponse { keys }).map_err(|e| e.to_string())
+          }
+          "increment" => {
+            let req: KvIncrementRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&KvIncrementResponse { value: req.delta }).map_err(|e| e.to_string())
+          }
+          "delete" => {
+            let req: KvDeleteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&KvDeleteResponse { deleted: map.remove(&(req.store, req.key)).is_some() }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown kv method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 7. variables service
+  let var_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_VARIABLES,
+      Arc::new(WasmRpcService::new_sync(SERVICE_VARIABLES, move |method, payload| {
+        var_log.lock().unwrap().push((SERVICE_VARIABLES.to_owned(), method.to_owned()));
+        match method {
+          "get" => {
+            let req: VariableGetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let value = (req.key == "REGION").then(|| "us-west".to_owned());
+            encode_postcard(&VariableGetResponse { value }).map_err(|e| e.to_string())
+          }
+          "list_keys" => {
+            let (): () = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&VariableListKeysResponse { keys: vec!["REGION".to_owned()] }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown variables method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 8. server service
+  let srv_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_SERVER,
+      Arc::new(WasmRpcService::new_sync(SERVICE_SERVER, move |method, payload| {
+        srv_log.lock().unwrap().push((SERVICE_SERVER.to_owned(), method.to_owned()));
+        match method {
+          "register_route" => {
+            let req: RegisterRouteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!((req.method.as_str(), req.path.as_str(), req.event_name.as_str()), ("GET", "/hello", "ev.hello"));
+            encode_postcard(&RegisterRouteResponse { route_id: 11 }).map_err(|e| e.to_string())
+          }
+          "register_streaming_route" => {
+            let req: RegisterRouteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!((req.method.as_str(), req.path.as_str(), req.event_name.as_str()), ("GET", "/stream", "ev.stream"));
+            encode_postcard(&RegisterRouteResponse { route_id: 12 }).map_err(|e| e.to_string())
+          }
+          "unregister_route" => {
+            let req: UnregisterRouteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&UnregisterRouteResponse { removed: req.route_id == 11 }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown server method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  // 9. ssr service
+  let ssr_log = Arc::clone(&calls_log);
+  ctx
+    .provide_named(
+      SERVICE_SSR,
+      Arc::new(WasmRpcService::new_sync(SERVICE_SSR, move |method, payload| {
+        ssr_log.lock().unwrap().push((SERVICE_SSR.to_owned(), method.to_owned()));
+        match method {
+          "register_head_hook" => {
+            let req: RegisterHeadHookRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            assert_eq!((req.event_name.as_str(), req.priority), ("head.ev", 10));
+            encode_postcard(&RegisterHeadHookResponse { hook_id: 21 }).map_err(|e| e.to_string())
+          }
+          "unregister_head_hook" => {
+            let req: UnregisterHeadHookRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&UnregisterHeadHookResponse { removed: req.hook_id == 21 }).map_err(|e| e.to_string())
+          }
+          "register_slot_provider" => {
+            let req: RegisterSlotProviderRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            let slot_id = match req.source {
+              SlotProviderSource::Text(ref t) if req.slot_name == "nav" && t == "<nav/>" => 31,
+              SlotProviderSource::Event(ref e) if req.slot_name == "hero" && e == "ev.hero" => 32,
+              other => return Err(format!("unexpected slot provider: {other:?}")),
+            };
+            encode_postcard(&RegisterSlotProviderResponse { slot_id }).map_err(|e| e.to_string())
+          }
+          "unregister_slot_provider" => {
+            let req: UnregisterSlotProviderRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&UnregisterSlotProviderResponse { removed: req.slot_id == 31 }).map_err(|e| e.to_string())
+          }
+          "render_fragment" => {
+            let req: RenderFragmentRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&RenderFragmentResponse { head: vec![HeadElement::Style("body{}".into())], body: FragmentBody::Text(format!("{}:{}", req.fragment, req.path)) }).map_err(|e| e.to_string())
+          }
+          "render_template" => {
+            let req: RenderTemplateRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+            encode_postcard(&RenderTemplateResponse { html: format!("<h1>{}</h1>", req.template_id) }).map_err(|e| e.to_string())
+          }
+          other => Err(format!("unknown ssr method {other}")),
+        }
+      })),
+    )
+    .unwrap();
+
+  let disposed_events: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let disp_sink = Arc::clone(&disposed_events);
+  let _ev_disp = ctx
+    .events()
+    .on::<WasmEvent, _>(
+      move |ev| {
+        if ev.event_name == "e2e:disposed" {
+          let val: String = decode_postcard(&ev.payload).unwrap();
+          disp_sink.lock().unwrap().push(val);
+        }
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let wasm = guest_wasm_bytes();
+  let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Standard)
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_provides(["sdk_rpc"])
+    .with_allowed_events(["raw:topic", "e2e:disposed"]);
+  let compiled = loader.compile_bytes_async("sdk-rpc-e2e", wasm.to_vec()).await.unwrap();
+  let obs = WasmPluginObserver::new();
+  let inject = Inject::from_names([SERVICE_FS, SERVICE_HTTP, SERVICE_TIMER, SERVICE_LOGGER, SERVICE_ENV, SERVICE_KV, SERVICE_VARIABLES, SERVICE_SERVER, SERVICE_SSR]);
+  let comp = loader.into_component_with_observer(compiled, inject, Some(obs.clone()));
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "sdk_rpc".into(), subscribe_topic: String::new(), greeting: "sdk".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  // Execute all 45 typed SDK RPC wrappers across all 9 services over Wasmtime.
+  let verified_count: u32 = handle.call_service_typed("sdk_rpc", "exercise_all_sdk_rpc", &()).await.unwrap();
+  assert_eq!(verified_count, 45);
+  let recorded = calls_log.lock().unwrap().clone();
+  for expected in [
+    (SERVICE_FS, "mkdir"),
+    (SERVICE_FS, "write_file"),
+    (SERVICE_FS, "read_file"),
+    (SERVICE_FS, "stat"),
+    (SERVICE_FS, "read_dir"),
+    (SERVICE_FS, "rename"),
+    (SERVICE_FS, "remove"),
+    (SERVICE_HTTP, "request"),
+    (SERVICE_HTTP, "stream_open"),
+    (SERVICE_HTTP, "stream_read"),
+    (SERVICE_HTTP, "stream_close"),
+    (SERVICE_HTTP, "stream_request_open"),
+    (SERVICE_HTTP, "stream_write"),
+    (SERVICE_HTTP, "stream_finish"),
+    (SERVICE_TIMER, "schedule"),
+    (SERVICE_TIMER, "cancel"),
+    (SERVICE_TIMER, "schedule_cron"),
+    (SERVICE_TIMER, "schedule_named"),
+    (SERVICE_TIMER, "pause_named"),
+    (SERVICE_TIMER, "resume_named"),
+    (SERVICE_TIMER, "get_named"),
+    (SERVICE_TIMER, "list_named"),
+    (SERVICE_TIMER, "cancel_named"),
+    (SERVICE_LOGGER, "log"),
+    (SERVICE_ENV, "get"),
+    (SERVICE_ENV, "list_keys"),
+    (SERVICE_KV, "set"),
+    (SERVICE_KV, "set_with_ttl"),
+    (SERVICE_KV, "get"),
+    (SERVICE_KV, "exists"),
+    (SERVICE_KV, "list_keys"),
+    (SERVICE_KV, "list_keys_prefix"),
+    (SERVICE_KV, "increment"),
+    (SERVICE_KV, "delete"),
+    (SERVICE_VARIABLES, "get"),
+    (SERVICE_VARIABLES, "list_keys"),
+    (SERVICE_SERVER, "register_route"),
+    (SERVICE_SERVER, "register_streaming_route"),
+    (SERVICE_SERVER, "unregister_route"),
+    (SERVICE_SSR, "register_head_hook"),
+    (SERVICE_SSR, "unregister_head_hook"),
+    (SERVICE_SSR, "register_slot_provider"),
+    (SERVICE_SSR, "unregister_slot_provider"),
+    (SERVICE_SSR, "render_fragment"),
+    (SERVICE_SSR, "render_template"),
+  ] {
+    assert!(recorded.iter().any(|(s, m)| s == expected.0 && m == expected.1), "missing host RPC call {expected:?}");
+  }
+
+  // Verify on_raw + typed emit round-trip.
+  handle.call_service_bytes("sdk_rpc", "subscribe_raw", &encode_postcard("raw:topic").unwrap()).await.unwrap();
+  let delivered: u32 = handle.call_service_typed("sdk_rpc", "emit_typed", &EmitRequest { topic: "raw:topic".into(), payload: b"raw-hello".to_vec() }).await.unwrap();
+  assert_eq!(delivered, 1);
+  let received: Vec<(String, Vec<u8>)> = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    loop {
+      let batch: Vec<(String, Vec<u8>)> = handle.call_service_typed("sdk_rpc", "take_events", &()).await.unwrap();
+      if !batch.is_empty() {
+        break batch;
+      }
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("timed out waiting for raw:topic delivery");
+  assert_eq!(received.len(), 1);
+  assert_eq!(received[0].0, "raw:topic");
+  assert_eq!(decode_postcard::<Vec<u8>>(&received[0].1).unwrap(), b"raw-hello");
+
+  // Verify on_dispose emits "e2e:disposed" -> "ok" on fiber disposal.
+  fiber.dispose().await.unwrap();
+  assert_eq!(*disposed_events.lock().unwrap(), vec!["ok".to_owned()]);
 }

@@ -413,12 +413,18 @@ fn split_host_and_port<'a>(auth: &'a str, raw: &str) -> Result<(&'a str, Option<
   let parse_port = |s: &str| s.parse::<u16>().map_err(|_| WasmHostError::InvalidManifest(format!("invalid port {s:?} in allowed_outbound_hosts pattern {raw:?}")));
   if let Some(after) = auth.strip_prefix('[') {
     let (ipv6, rest) = after.split_once(']').ok_or_else(|| WasmHostError::InvalidManifest(format!("invalid IPv6 host in allowed_outbound_hosts pattern {raw:?}")))?;
+    if ipv6.is_empty() || ipv6.contains('[') {
+      return Err(WasmHostError::InvalidManifest(format!("invalid IPv6 host in allowed_outbound_hosts pattern {raw:?}")));
+    }
     let host = &auth[..ipv6.len() + 2];
     if rest.is_empty() {
       return Ok((host, None));
     }
     let port = rest.strip_prefix(':').ok_or_else(|| WasmHostError::InvalidManifest(format!("invalid port syntax in allowed_outbound_hosts pattern {raw:?}")))?;
     return Ok((host, Some(parse_port(port)?)));
+  }
+  if auth.contains(['[', ']']) {
+    return Err(WasmHostError::InvalidManifest(format!("invalid IPv6 host in allowed_outbound_hosts pattern {raw:?}")));
   }
   match auth.rsplit_once(':') {
     Some((h, p)) => Ok((h, Some(parse_port(p)?))),

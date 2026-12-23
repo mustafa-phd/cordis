@@ -6,7 +6,7 @@
 
 use std::cell::RefCell;
 
-use cordis_package_sdk::{CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, provide};
+use cordis_package_sdk::{CordisPlugin, HostLogLevel, call, call_raw, decode, emit, emit_raw, encode, export_plugin, log, on, on_dispose, on_raw, provide, rpc};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -118,6 +118,24 @@ impl CordisPlugin for E2eGuestPlugin {
         buf.resize(64 * 1024 * 1024, 0xAB);
         Ok(vec![buf[0]])
       }
+      "subscribe_raw" => {
+        let topic: String = decode(payload).map_err(|e| e.to_string())?;
+        let rec_topic = topic.clone();
+        on_raw(&topic, move |raw| {
+          RECEIVED_EVENTS.with(|slot| slot.borrow_mut().push((rec_topic.clone(), raw.to_vec())));
+          Ok(())
+        })?;
+        Ok(Vec::new())
+      }
+      "emit_typed" => {
+        let req: EmitRequest = decode(payload).map_err(|e| e.to_string())?;
+        let delivered = emit(&req.topic, &req.payload).map_err(|e| e.to_string())?;
+        encode(&delivered).map_err(|e| e.to_string())
+      }
+      "exercise_all_sdk_rpc" => {
+        let count = exercise_all_sdk_rpc()?;
+        encode(&count).map_err(|e| e.to_string())
+      }
       other => Err(format!("unknown method: {other}")),
     })?;
 
@@ -126,6 +144,164 @@ impl CordisPlugin for E2eGuestPlugin {
     });
     Ok(())
   }
+}
+
+fn ensure(cond: bool, msg: &str) -> Result<(), String> {
+  if cond { Ok(()) } else { Err(msg.to_owned()) }
+}
+
+fn exercise_all_sdk_rpc() -> Result<u32, String> {
+  use cordis_package_sdk::fs::EntryType;
+  use cordis_package_sdk::http::{HttpRequest, HttpStreamOpenRequest, HttpStreamRequestOpenRequest};
+  use cordis_package_sdk::logger::{LogEntry, LogLevel};
+  use cordis_package_sdk::ssr::{FragmentBody, HeadElement, RenderFragmentRequest, RenderTemplateRequest, SlotProviderSource};
+  use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest};
+
+  let mut calls = 0u32;
+
+  // 1. fs (7)
+  rpc::fs::mkdir("/data/sub", true)?;
+  calls += 1;
+  rpc::fs::write_file("/data/sub/a.txt", b"hello-fs")?;
+  calls += 1;
+  let data = rpc::fs::read_file("/data/sub/a.txt")?;
+  ensure(data == b"hello-fs", "fs.read_file mismatch")?;
+  calls += 1;
+  let st = rpc::fs::stat("/data/sub/a.txt")?;
+  ensure(st.entry_type == EntryType::File && st.size == 8, "fs.stat mismatch")?;
+  calls += 1;
+  let entries = rpc::fs::read_dir("/data/sub")?;
+  ensure(entries.len() == 1 && entries[0].name == "a.txt", "fs.read_dir mismatch")?;
+  calls += 1;
+  rpc::fs::rename("/data/sub/a.txt", "/data/sub/b.txt")?;
+  calls += 1;
+  rpc::fs::remove("/data/sub/b.txt", false, true)?;
+  calls += 1;
+
+  // 2. http (7 core + 3 shortcuts)
+  let http_resp = rpc::http::request(&HttpRequest::get("https://api.example.test/ping").header("x-sdk", "1"))?;
+  ensure(http_resp.status == 200 && http_resp.body == b"pong", "http.request mismatch")?;
+  calls += 1;
+  let get_resp = rpc::http::get("https://api.example.test/get")?;
+  ensure(get_resp.status == 200 && get_resp.body == b"pong", "http.get mismatch")?;
+  let post_b = rpc::http::post_bytes("https://api.example.test/bytes", b"raw".to_vec())?;
+  ensure(post_b.status == 200 && post_b.body == b"raw", "http.post_bytes mismatch")?;
+  let post_p = rpc::http::post_postcard("https://api.example.test/pc", &42u32)?;
+  ensure(post_p.status == 200 && decode::<u32>(&post_p.body).map_err(|e| e.to_string())? == 42, "http.post_postcard mismatch")?;
+  let s_open = rpc::http::stream_open(&HttpStreamOpenRequest::get("https://api.example.test/stream"))?;
+  ensure(s_open.stream_id == 101 && s_open.status == 200, "http.stream_open mismatch")?;
+  calls += 1;
+  let s_read = rpc::http::stream_read(s_open.stream_id, Some(64))?;
+  ensure(s_read.chunk == b"chunk-1" && s_read.eof, "http.stream_read mismatch")?;
+  calls += 1;
+  ensure(rpc::http::stream_close(s_open.stream_id)?, "http.stream_close mismatch")?;
+  calls += 1;
+  let req_sid = rpc::http::stream_request_open(&HttpStreamRequestOpenRequest { method: "POST".into(), url: "https://api.example.test/up".into(), headers: Vec::new(), timeout_ms: Some(1_000) })?;
+  ensure(req_sid == 202, "http.stream_request_open mismatch")?;
+  calls += 1;
+  let written = rpc::http::stream_write(req_sid, b"part1")?;
+  ensure(written == 5, "http.stream_write mismatch")?;
+  calls += 1;
+  let fin = rpc::http::stream_finish(req_sid)?;
+  ensure(fin.stream_id == 202 && fin.status == 201, "http.stream_finish mismatch")?;
+  calls += 1;
+
+  // 3. timer (9)
+  let tid = rpc::timer::schedule(&ScheduleTimerRequest { delay_ms: 50, event_name: "t:one".into(), payload: b"p".to_vec(), repeat: false })?;
+  ensure(tid == 1, "timer.schedule mismatch")?;
+  calls += 1;
+  ensure(rpc::timer::cancel(tid)?, "timer.cancel mismatch")?;
+  calls += 1;
+  let cid = rpc::timer::schedule_cron(&ScheduleCronRequest { expression: "0 * * * *".into(), utc_offset_secs: 0, event_name: "t:cron".into(), payload: Vec::new() })?;
+  ensure(cid == 2, "timer.schedule_cron mismatch")?;
+  calls += 1;
+  let nid = rpc::timer::schedule_named(&ScheduleNamedTimerRequest {
+    name: "nightly".into(),
+    kind: NamedTimerKind::Interval { delay_ms: 1_000 },
+    policy: ConflictPolicy::Replace,
+    event_name: "t:named".into(),
+    payload: b"n".to_vec(),
+  })?;
+  ensure(nid == 3, "timer.schedule_named mismatch")?;
+  calls += 1;
+  ensure(rpc::timer::pause_named("nightly")?, "timer.pause_named mismatch")?;
+  calls += 1;
+  ensure(rpc::timer::resume_named("nightly")?, "timer.resume_named mismatch")?;
+  calls += 1;
+  let info = rpc::timer::get_named("nightly")?.ok_or_else(|| "timer.get_named missing".to_owned())?;
+  ensure(info.name == "nightly" && info.timer_id == 3 && !info.paused, "timer.get_named mismatch")?;
+  calls += 1;
+  let list = rpc::timer::list_named()?;
+  ensure(list.len() == 1 && list[0].name == "nightly", "timer.list_named mismatch")?;
+  calls += 1;
+  ensure(rpc::timer::cancel_named("nightly")?, "timer.cancel_named mismatch")?;
+  calls += 1;
+
+  // 4. logger (1)
+  rpc::logger::log(&LogEntry { level: LogLevel::Info, target: "e2e".into(), message: "sdk-rpc".into(), fields: vec![("k".into(), "v".into())] })?;
+  calls += 1;
+
+  // 5. env (2)
+  ensure(rpc::env::get("APP_ENV")?.as_deref() == Some("test"), "env.get mismatch")?;
+  calls += 1;
+  ensure(rpc::env::list()? == vec!["APP_ENV".to_owned()], "env.list mismatch")?;
+  calls += 1;
+
+  // 6. kv (8)
+  rpc::kv::set("s1", "a", b"va")?;
+  calls += 1;
+  rpc::kv::set_with_ttl("s1", "p:b", b"vb", 5_000)?;
+  calls += 1;
+  ensure(rpc::kv::get("s1", "a")?.as_deref() == Some(b"va".as_slice()), "kv.get mismatch")?;
+  calls += 1;
+  ensure(rpc::kv::exists("s1", "a")?, "kv.exists mismatch")?;
+  calls += 1;
+  ensure(rpc::kv::list_keys("s1")? == vec!["a".to_owned(), "p:b".to_owned()], "kv.list_keys mismatch")?;
+  calls += 1;
+  ensure(rpc::kv::list_keys_prefix("s1", "p:")? == vec!["p:b".to_owned()], "kv.list_keys_prefix mismatch")?;
+  calls += 1;
+  ensure(rpc::kv::increment("s1", "cnt", 5, Some(1_000))? == 5, "kv.increment mismatch")?;
+  calls += 1;
+  ensure(rpc::kv::delete("s1", "a")?, "kv.delete mismatch")?;
+  calls += 1;
+
+  // 7. variables (2)
+  ensure(rpc::variables::get("REGION")?.as_deref() == Some("us-west"), "variables.get mismatch")?;
+  calls += 1;
+  ensure(rpc::variables::list()? == vec!["REGION".to_owned()], "variables.list mismatch")?;
+  calls += 1;
+
+  // 8. server (3)
+  let r1 = rpc::server::register_route("GET", "/hello", "ev.hello")?;
+  ensure(r1 == 11, "server.register_route mismatch")?;
+  calls += 1;
+  let r2 = rpc::server::register_streaming_route("GET", "/stream", "ev.stream")?;
+  ensure(r2 == 12, "server.register_streaming_route mismatch")?;
+  calls += 1;
+  ensure(rpc::server::unregister_route(r1)?, "server.unregister_route mismatch")?;
+  calls += 1;
+
+  // 9. ssr (6)
+  let hid = rpc::ssr::register_head_hook("head.ev", 10)?;
+  ensure(hid == 21, "ssr.register_head_hook mismatch")?;
+  calls += 1;
+  ensure(rpc::ssr::unregister_head_hook(hid)?, "ssr.unregister_head_hook mismatch")?;
+  calls += 1;
+  let sid1 = rpc::ssr::register_slot_provider("nav", SlotProviderSource::Text("<nav/>".into()), 1)?;
+  ensure(sid1 == 31, "ssr.register_slot_provider(Text) mismatch")?;
+  let sid2 = rpc::ssr::register_slot_provider("hero", SlotProviderSource::Event("ev.hero".into()), 2)?;
+  ensure(sid2 == 32, "ssr.register_slot_provider(Event) mismatch")?;
+  calls += 1;
+  ensure(rpc::ssr::unregister_slot_provider(sid1)?, "ssr.unregister_slot_provider mismatch")?;
+  calls += 1;
+  let frag = rpc::ssr::render_fragment(&RenderFragmentRequest { fragment: "card".into(), path: "/p".into(), props: b"pr".to_vec() })?;
+  ensure(frag.head == vec![HeadElement::Style("body{}".into())] && frag.body == FragmentBody::Text("card:/p".into()), "ssr.render_fragment mismatch")?;
+  calls += 1;
+  let tpl = rpc::ssr::render_template(&RenderTemplateRequest { template_id: "welcome".into(), props: b"tp".to_vec() })?;
+  ensure(tpl.html == "<h1>welcome</h1>", "ssr.render_template mismatch")?;
+  calls += 1;
+
+  Ok(calls)
 }
 
 export_plugin!(E2eGuestPlugin);
