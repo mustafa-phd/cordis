@@ -33,7 +33,7 @@ pub mod wasm {
   pub type WasmHttpHandler = Arc<dyn Fn(HttpRequestEnvelope) -> BoxFuture<'static, Result<HttpResponseEnvelope, ServerError>> + Send + Sync + 'static>;
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
 pub mod tls {
   use crate::{ServerError, ServerTlsConfig};
   use ntex::tls::{
@@ -83,7 +83,7 @@ pub mod tls {
 }
 
 pub use events::*;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
 pub use http::compression;
 pub use http::{accept, body, body::*, cookie, sse};
 #[cfg(feature = "acl")]

@@ -520,6 +520,7 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "libc",
  "postcard",
  "serde",

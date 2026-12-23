@@ -363,222 +363,268 @@ pub(crate) const AUTO_ACCEPT_ENCODING: &str = "gzip, deflate, br";
 pub(crate) const AUTO_ACCEPT_ENCODING: &str = "identity";
 
 #[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-#[derive(Clone, Copy)]
-struct DecBudget {
-  remaining: Option<usize>,
-  reason: &'static str,
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl DecBudget {
-  fn compute(max_body: Option<usize>, max_ratio: Option<usize>, comp_in: usize, dec_out: usize) -> Result<Self, HttpError> {
-    let ratio_cap = max_ratio.map(|r| comp_in.max(1).saturating_mul(r).max(64 * 1024));
-    let (cap, reason) = match (max_body, ratio_cap) {
-      (Some(m), Some(rc)) if m <= rc => (Some(m), "decompressed body exceeded max_body_bytes"),
-      (Some(_), Some(rc)) => (Some(rc), "decompressed body exceeded safety ratio"),
-      (Some(m), None) => (Some(m), "decompressed body exceeded max_body_bytes"),
-      (None, Some(rc)) => (Some(rc), "decompressed body exceeded safety ratio"),
-      (None, None) => (None, ""),
-    };
-    let remaining = match cap {
-      Some(c) if dec_out > c => return Err(HttpError::decode_error(reason)),
-      Some(c) => Some(c - dec_out),
-      None => None,
-    };
-    Ok(Self { remaining, reason })
-  }
+mod decompress {
+  use std::io::{self, Write};
 
-  fn consume(self, n: usize) -> Result<Self, HttpError> {
-    match self.remaining {
-      Some(rem) if n > rem => Err(HttpError::decode_error(self.reason)),
-      Some(rem) => Ok(Self { remaining: Some(rem - n), reason: self.reason }),
-      None => Ok(self),
+  use bytes::Bytes;
+  use futures_util::stream::{self, StreamExt};
+
+  use super::{HttpResponse, ResponseBody};
+  use crate::types::HttpError;
+
+  const INLINE_THRESHOLD: usize = 8 * 1024;
+
+  #[derive(Clone, Copy)]
+  struct DecBudget {
+    remaining: Option<usize>,
+    reason: &'static str,
+  }
+  impl DecBudget {
+    fn compute(max_body: Option<usize>, max_ratio: Option<usize>, comp_in: usize, dec_out: usize) -> Result<Self, HttpError> {
+      let ratio_cap = max_ratio.map(|r| comp_in.max(1).saturating_mul(r).max(64 * 1024));
+      let (cap, reason) = match (max_body, ratio_cap) {
+        (Some(m), Some(rc)) if m <= rc => (Some(m), "decompressed body exceeded max_body_bytes"),
+        (Some(_), Some(rc)) | (None, Some(rc)) => (Some(rc), "decompressed body exceeded safety ratio"),
+        (Some(m), None) => (Some(m), "decompressed body exceeded max_body_bytes"),
+        (None, None) => (None, ""),
+      };
+      let remaining = match cap {
+        Some(c) if dec_out > c => return Err(HttpError::decode_error(reason)),
+        Some(c) => Some(c - dec_out),
+        None => None,
+      };
+      Ok(Self { remaining, reason })
     }
-  }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-#[derive(Default)]
-struct LimitedVecWriter {
-  buf: Vec<u8>,
-  remaining: Option<usize>,
-  reason: &'static str,
-  exceeded_reason: Option<&'static str>,
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl LimitedVecWriter {
-  fn with_budget(budget: DecBudget) -> Self {
-    let mut w = Self::default();
-    w.set_budget(budget);
-    w
-  }
-
-  fn set_budget(&mut self, budget: DecBudget) {
-    self.remaining = budget.remaining;
-    self.reason = budget.reason;
-    self.exceeded_reason = None;
-  }
-
-  fn take_buf(&mut self) -> Vec<u8> {
-    std::mem::take(&mut self.buf)
-  }
-
-  fn into_buf(self) -> Vec<u8> {
-    self.buf
-  }
-
-  fn map_err(&self, e: std::io::Error) -> HttpError {
-    if let Some(reason) = self.exceeded_reason { HttpError::decode_error(reason) } else { LayerDec::map_e(e) }
-  }
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl std::io::Write for LimitedVecWriter {
-  fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-    if let Some(rem) = self.remaining {
-      if data.len() > rem {
-        self.exceeded_reason = Some(self.reason);
-        return Err(std::io::Error::other(self.reason));
+    fn consume(self, n: usize) -> Result<Self, HttpError> {
+      match self.remaining {
+        Some(rem) if n > rem => Err(HttpError::decode_error(self.reason)),
+        Some(rem) => Ok(Self { remaining: Some(rem - n), reason: self.reason }),
+        None => Ok(self),
       }
-      self.remaining = Some(rem - data.len());
     }
-    self.buf.extend_from_slice(data);
-    Ok(data.len())
   }
 
-  fn flush(&mut self) -> std::io::Result<()> {
-    Ok(())
+  #[derive(Default)]
+  struct LimitedVecWriter {
+    buf: Vec<u8>,
+    remaining: Option<usize>,
+    reason: &'static str,
+    exceeded: Option<&'static str>,
   }
-}
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-enum LayerDec {
-  Gz(flate2::write::GzDecoder<LimitedVecWriter>),
-  DeflateInit,
-  Zlib(flate2::write::ZlibDecoder<LimitedVecWriter>),
-  DeflateRaw(flate2::write::DeflateDecoder<LimitedVecWriter>),
-  Br(Box<brotli::DecompressorWriter<LimitedVecWriter>>),
-}
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl LayerDec {
-  fn new(enc: &str) -> Self {
-    match enc {
-      "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimitedVecWriter::default())),
-      "deflate" => Self::DeflateInit,
-      "br" => Self::Br(Box::new(brotli::DecompressorWriter::new(LimitedVecWriter::default(), 4096))),
-      _ => unreachable!(),
+  impl LimitedVecWriter {
+    fn set_budget(&mut self, b: DecBudget) {
+      (self.remaining, self.reason, self.exceeded) = (b.remaining, b.reason, None);
+    }
+    fn map_err(&self, e: io::Error) -> HttpError {
+      self.exceeded.map_or_else(|| HttpError::decode_error(format!("decompress: {e}")), HttpError::decode_error)
     }
   }
-  fn map_e(e: std::io::Error) -> HttpError {
-    HttpError::decode_error(format!("decompress: {e}"))
-  }
-  fn map_finish_e(e: std::io::Error, budget: DecBudget) -> HttpError {
-    if e.kind() == std::io::ErrorKind::Other && !budget.reason.is_empty() && e.to_string() == budget.reason { HttpError::decode_error(budget.reason) } else { Self::map_e(e) }
-  }
-  fn write_flush<W: std::io::Write>(w: &mut W, input: &[u8], budget: DecBudget, get_mut: fn(&mut W) -> &mut LimitedVecWriter) -> Result<Vec<u8>, HttpError> {
-    get_mut(w).set_budget(budget);
-    if let Err(e) = w.write_all(input) {
-      return Err(get_mut(w).map_err(e));
-    }
-    if let Err(e) = w.flush() {
-      return Err(get_mut(w).map_err(e));
-    }
-    Ok(get_mut(w).take_buf())
-  }
-  fn push(&mut self, mut input: &[u8], budget: DecBudget) -> Result<Vec<u8>, HttpError> {
-    use std::io::Write as _;
-    if input.is_empty() {
-      return Ok(Vec::new());
-    }
-    match self {
-      Self::Gz(d) => {
-        d.get_mut().set_budget(budget);
-        while !input.is_empty() {
-          let n = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
-          if n == 0 {
-            let w = std::mem::replace(d, flate2::write::GzDecoder::new(LimitedVecWriter::default())).finish().map_err(|e| Self::map_finish_e(e, budget))?;
-            *d = flate2::write::GzDecoder::new(w);
-            let n2 = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
-            if n2 == 0 {
-              return Err(HttpError::decode_error("decompress: stalled gzip stream"));
-            }
-            input = &input[n2..];
-          } else {
-            input = &input[n..];
-          }
+  impl Write for LimitedVecWriter {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+      if let Some(rem) = self.remaining {
+        if data.len() > rem {
+          self.exceeded = Some(self.reason);
+          return Err(io::Error::other(self.reason));
         }
-        d.flush().map_err(|e| d.get_ref().map_err(e))?;
-        Ok(d.get_mut().take_buf())
+        self.remaining = Some(rem - data.len());
       }
-      Self::DeflateInit => {
-        let mut z = flate2::write::ZlibDecoder::new(LimitedVecWriter::with_budget(budget));
-        if z.write_all(input).is_ok() && z.flush().is_ok() {
-          let out = z.get_mut().take_buf();
-          *self = Self::Zlib(z);
-          Ok(out)
-        } else if let Some(reason) = z.get_ref().exceeded_reason {
-          Err(HttpError::decode_error(reason))
-        } else {
+      self.buf.extend_from_slice(data);
+      Ok(data.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+      Ok(())
+    }
+  }
+
+  enum LayerDec {
+    Gz(flate2::write::GzDecoder<LimitedVecWriter>),
+    DeflateInit,
+    Zlib(flate2::write::ZlibDecoder<LimitedVecWriter>),
+    DeflateRaw(flate2::write::DeflateDecoder<LimitedVecWriter>),
+    Br(Box<brotli::DecompressorWriter<LimitedVecWriter>>),
+  }
+  impl LayerDec {
+    fn new(enc: &str) -> Self {
+      match enc {
+        "gzip" | "x-gzip" => Self::Gz(flate2::write::GzDecoder::new(LimitedVecWriter::default())),
+        "deflate" => Self::DeflateInit,
+        "br" => Self::Br(Box::new(brotli::DecompressorWriter::new(LimitedVecWriter::default(), 4096))),
+        _ => unreachable!(),
+      }
+    }
+    fn map_finish(e: io::Error, budget: DecBudget) -> HttpError {
+      if e.kind() == io::ErrorKind::Other && !budget.reason.is_empty() && e.to_string() == budget.reason {
+        HttpError::decode_error(budget.reason)
+      } else {
+        HttpError::decode_error(format!("decompress: {e}"))
+      }
+    }
+    fn write_flush<W: Write>(w: &mut W, input: &[u8], budget: DecBudget, inner: fn(&mut W) -> &mut LimitedVecWriter) -> Result<Vec<u8>, HttpError> {
+      inner(w).set_budget(budget);
+      if let Err(e) = w.write_all(input).and_then(|()| w.flush()) {
+        return Err(inner(w).map_err(e));
+      }
+      Ok(std::mem::take(&mut inner(w).buf))
+    }
+    fn push(&mut self, mut input: &[u8], budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+      if input.is_empty() {
+        return Ok(Vec::new());
+      }
+      match self {
+        Self::Gz(d) => {
+          d.get_mut().set_budget(budget);
+          while !input.is_empty() {
+            let n = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
+            if n == 0 {
+              let w = std::mem::replace(d, flate2::write::GzDecoder::new(LimitedVecWriter::default())).finish().map_err(|e| Self::map_finish(e, budget))?;
+              *d = flate2::write::GzDecoder::new(w);
+              let n2 = d.write(input).map_err(|e| d.get_ref().map_err(e))?;
+              if n2 == 0 {
+                return Err(HttpError::decode_error("decompress: stalled gzip stream"));
+              }
+              input = &input[n2..];
+            } else {
+              input = &input[n..];
+            }
+          }
+          d.flush().map_err(|e| d.get_ref().map_err(e))?;
+          Ok(std::mem::take(&mut d.get_mut().buf))
+        }
+        Self::DeflateInit => {
+          let mut z = flate2::write::ZlibDecoder::new(LimitedVecWriter::default());
+          if let Ok(out) = Self::write_flush(&mut z, input, budget, flate2::write::ZlibDecoder::get_mut) {
+            *self = Self::Zlib(z);
+            return Ok(out);
+          }
+          if let Some(reason) = z.get_ref().exceeded {
+            return Err(HttpError::decode_error(reason));
+          }
           let mut r = flate2::write::DeflateDecoder::new(LimitedVecWriter::default());
           let out = Self::write_flush(&mut r, input, budget, flate2::write::DeflateDecoder::get_mut)?;
           *self = Self::DeflateRaw(r);
           Ok(out)
         }
+        Self::Zlib(d) => Self::write_flush(d, input, budget, flate2::write::ZlibDecoder::get_mut),
+        Self::DeflateRaw(d) => Self::write_flush(d, input, budget, flate2::write::DeflateDecoder::get_mut),
+        Self::Br(d) => Self::write_flush(d.as_mut(), input, budget, brotli::DecompressorWriter::get_mut),
       }
-      Self::Zlib(d) => Self::write_flush(d, input, budget, flate2::write::ZlibDecoder::get_mut),
-      Self::DeflateRaw(d) => Self::write_flush(d, input, budget, flate2::write::DeflateDecoder::get_mut),
-      Self::Br(d) => Self::write_flush(d.as_mut(), input, budget, brotli::DecompressorWriter::get_mut),
     }
-  }
-  fn finish(self, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
-    match self {
-      Self::Gz(mut d) => {
-        d.get_mut().set_budget(budget);
-        d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget))
-      }
-      Self::DeflateInit => Ok(Vec::new()),
-      Self::Zlib(mut d) => {
-        d.get_mut().set_budget(budget);
-        d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget))
-      }
-      Self::DeflateRaw(mut d) => {
-        d.get_mut().set_budget(budget);
-        d.finish().map(LimitedVecWriter::into_buf).map_err(|e| Self::map_finish_e(e, budget))
-      }
-      Self::Br(mut d) => {
-        d.get_mut().set_budget(budget);
-        match d.into_inner() {
-          Ok(w) => Ok(w.into_buf()),
-          Err(w) => Err(HttpError::decode_error(w.exceeded_reason.unwrap_or("decompress: brotli truncated"))),
+    fn finish(self, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+      match self {
+        Self::DeflateInit => Ok(Vec::new()),
+        Self::Gz(mut d) => {
+          d.get_mut().set_budget(budget);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_finish(e, budget))
+        }
+        Self::Zlib(mut d) => {
+          d.get_mut().set_budget(budget);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_finish(e, budget))
+        }
+        Self::DeflateRaw(mut d) => {
+          d.get_mut().set_budget(budget);
+          d.finish().map(|w| w.buf).map_err(|e| Self::map_finish(e, budget))
+        }
+        Self::Br(mut d) => {
+          d.get_mut().set_budget(budget);
+          d.into_inner().map(|w| w.buf).map_err(|w| HttpError::decode_error(w.exceeded.unwrap_or("decompress: brotli truncated")))
         }
       }
     }
   }
-}
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-const DECOMPRESS_INLINE_THRESHOLD: usize = 8 * 1024;
-
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn decompress_chunk(layers: &mut [LayerDec], input: &[u8], budget: DecBudget) -> Result<Vec<u8>, HttpError> {
-  let Some((first, rest)) = layers.split_first_mut() else {
-    return Ok(input.to_vec());
-  };
-  let mut cur = first.push(input, budget)?;
-  for dec in rest {
-    cur = dec.push(&cur, budget)?;
+  fn push_all(layers: &mut [LayerDec], input: &[u8], budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+    let mut cur = input.to_vec();
+    for dec in layers {
+      cur = dec.push(&cur, budget)?;
+    }
+    Ok(cur)
   }
-  Ok(cur)
-}
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn finish_layers(finished: Vec<LayerDec>, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
-  let mut cur = Vec::new();
-  for mut dec in finished {
-    let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, budget)? };
-    let rem_budget = budget.consume(next.len())?;
-    next.extend_from_slice(&dec.finish(rem_budget)?);
-    cur = next;
+  fn finish_all(layers: Vec<LayerDec>, budget: DecBudget) -> Result<Vec<u8>, HttpError> {
+    let mut cur = Vec::new();
+    for mut dec in layers {
+      let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, budget)? };
+      next.extend_from_slice(&dec.finish(budget.consume(next.len())?)?);
+      cur = next;
+    }
+    Ok(cur)
   }
-  Ok(cur)
+
+  pub(super) fn wrap(mut resp: HttpResponse, encs: &[String], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
+    if encs.len() > 4 {
+      return Err(HttpError::decode_error("too many stacked content-encoding layers"));
+    }
+    let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
+    let layers: Vec<LayerDec> = encs.iter().rev().map(|e| LayerDec::new(e)).collect();
+    let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut layers_opt, mut comp_in, mut dec_out, mut seen_any)| async move {
+      layers_opt.as_ref()?;
+      let step: Result<Option<Bytes>, HttpError> = async {
+        loop {
+          match raw.next().await {
+            Some(Ok(chunk)) if chunk.is_empty() => continue,
+            Some(Ok(chunk)) => {
+              seen_any = true;
+              comp_in = comp_in.saturating_add(chunk.len());
+              if max_body.is_some_and(|m| comp_in > m) {
+                return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
+              }
+              let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              let cur = if chunk.len() > INLINE_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
+                let mut ls = layers_opt.take().expect("present");
+                let (ls, res) = tokio::task::spawn_blocking(move || {
+                  let r = push_all(&mut ls, &chunk, budget);
+                  (ls, r)
+                })
+                .await
+                .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))?;
+                layers_opt = Some(ls);
+                res?
+              } else {
+                push_all(layers_opt.as_mut().expect("present"), &chunk, budget)?
+              };
+              if !cur.is_empty() {
+                dec_out = dec_out.saturating_add(cur.len());
+                DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
+                return Ok(Some(Bytes::from(cur)));
+              }
+            }
+            Some(Err(e)) => return Err(e),
+            None => {
+              let finished = layers_opt.take().unwrap_or_default();
+              if !seen_any {
+                return Ok(None);
+              }
+              let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              let cur = if comp_in > INLINE_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
+                tokio::task::spawn_blocking(move || finish_all(finished, budget)).await.map_err(|e| HttpError::decode_error(format!("decompress finish task failed: {e}")))??
+              } else {
+                finish_all(finished, budget)?
+              };
+              if cur.is_empty() {
+                return Ok(None);
+              }
+              dec_out = dec_out.saturating_add(cur.len());
+              DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
+              return Ok(Some(Bytes::from(cur)));
+            }
+          }
+        }
+      }
+      .await;
+      match step {
+        Ok(Some(b)) => Some((Ok(b), (raw, layers_opt, comp_in, dec_out, seen_any))),
+        Ok(None) => None,
+        Err(e) => Some((Err(e), (raw, None, comp_in, dec_out, seen_any))),
+      }
+    });
+    resp.headers.remove("content-encoding");
+    resp.headers.remove("content-length");
+    resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
+    if let Some(g) = guard {
+      resp.body.set_abort_guard(g);
+    }
+    Ok(resp)
+  }
 }
 
 pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
@@ -608,80 +654,6 @@ pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpRespo
       Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
     }
     #[cfg(feature = "compression")]
-    {
-      if encs.len() > 4 {
-        return Err(HttpError::decode_error("too many stacked content-encoding layers"));
-      }
-      let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
-      let layers: Vec<LayerDec> = encs.iter().rev().map(|e| LayerDec::new(e)).collect();
-      let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut layers_opt, mut comp_in, mut dec_out, mut seen_any)| async move {
-        layers_opt.as_ref()?;
-        let step: Result<Option<Bytes>, HttpError> = async {
-          loop {
-            match raw.next().await {
-              Some(Ok(chunk)) if chunk.is_empty() => continue,
-              Some(Ok(chunk)) => {
-                seen_any = true;
-                comp_in = comp_in.saturating_add(chunk.len());
-                if max_body.is_some_and(|m| comp_in > m) {
-                  return Err(HttpError::decode_error("compressed body exceeded max_body_bytes"));
-                }
-                let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                let cur = if chunk.len() > DECOMPRESS_INLINE_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
-                  let mut layers = layers_opt.take().expect("present");
-                  let (layers_back, res) = tokio::task::spawn_blocking(move || {
-                    let res = decompress_chunk(&mut layers, &chunk[..], budget);
-                    (layers, res)
-                  })
-                  .await
-                  .map_err(|e| HttpError::decode_error(format!("decompress task failed: {e}")))?;
-                  layers_opt = Some(layers_back);
-                  res?
-                } else {
-                  decompress_chunk(layers_opt.as_mut().expect("present"), &chunk[..], budget)?
-                };
-                if !cur.is_empty() {
-                  dec_out = dec_out.saturating_add(cur.len());
-                  DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                  return Ok(Some(Bytes::from(cur)));
-                }
-              }
-              Some(Err(e)) => return Err(e),
-              None => {
-                let finished = layers_opt.take().unwrap_or_default();
-                if !seen_any {
-                  return Ok(None);
-                }
-                let budget = DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                let cur = if comp_in > DECOMPRESS_INLINE_THRESHOLD && tokio::runtime::Handle::try_current().is_ok() {
-                  tokio::task::spawn_blocking(move || finish_layers(finished, budget)).await.map_err(|e| HttpError::decode_error(format!("decompress finish task failed: {e}")))??
-                } else {
-                  finish_layers(finished, budget)?
-                };
-                if cur.is_empty() {
-                  return Ok(None);
-                }
-                dec_out = dec_out.saturating_add(cur.len());
-                DecBudget::compute(max_body, max_ratio, comp_in, dec_out)?;
-                return Ok(Some(Bytes::from(cur)));
-              }
-            }
-          }
-        }
-        .await;
-        match step {
-          Ok(Some(b)) => Some((Ok(b), (raw, layers_opt, comp_in, dec_out, seen_any))),
-          Ok(None) => None,
-          Err(e) => Some((Err(e), (raw, None, comp_in, dec_out, seen_any))),
-        }
-      });
-      resp.headers.remove("content-encoding");
-      resp.headers.remove("content-length");
-      resp.body = ResponseBody::from_stream(decoded).with_max_body_bytes(max_body);
-      if let Some(g) = guard {
-        resp.body.set_abort_guard(g);
-      }
-      Ok(resp)
-    }
+    decompress::wrap(resp, &encs, max_body, max_ratio)
   }
 }

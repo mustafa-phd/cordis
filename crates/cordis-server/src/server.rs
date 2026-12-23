@@ -2,20 +2,23 @@
 
 use crate::body::{FinalizedBody, Headers, HttpResponseData, IncomingBody, Request, Response};
 use crate::events::*;
+#[cfg(feature = "compression")]
 use crate::http::compression::{apply_compression_headers, compress_bytes_native_async, compress_stream_to_native, select_compression};
 use crate::http::to_json_vec;
 use crate::protocol::*;
 use crate::route::{PrefixIndex, RouteIndex, RouteParams, RoutePath};
+#[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
 use crate::wasm::*;
 use bytes::Bytes;
 use cordis_core::lock::{into_inner, lock, read, write};
 use cordis_core::{Context, EffectOutput, Service};
-use futures_util::{FutureExt, StreamExt, future::BoxFuture};
-use ntex::http::header::CONNECTION;
+use futures_util::{FutureExt, Stream, StreamExt, future::BoxFuture};
+use ntex::http::header::{CONNECTION, CONTENT_LENGTH};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive, StatusCode};
 use ntex::web::{self, App, HttpRequest, HttpResponse, types::Payload};
 use ntex::{SharedCfg, time::Seconds};
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -203,7 +206,7 @@ fn on_dispose(ctx: &Context, name: &'static str, f: impl Fn() + Send + Sync + 's
 }
 
 fn run_ntex(
-  st: Arc<ServerState>, listener: std::net::TcpListener, tls: Option<ntex::tls::server::TlsServerConfig>, workers: usize,
+  st: Arc<ServerState>, listener: std::net::TcpListener, #[cfg(feature = "tls")] tls: Option<ntex::tls::server::TlsServerConfig>, workers: usize,
   rtx: oneshot::Sender<Result<(ntex::server::Server, ntex::rt::System), String>>,
 ) {
   ntex::rt::System::new("cordis-server", ntex::rt::DefaultRuntime).block_on(async move {
@@ -226,10 +229,13 @@ fn run_ntex(
     if st.config.max_connections > 0 {
       b = b.max_connections(st.config.max_connections);
     }
+    #[cfg(feature = "tls")]
     let res = match tls.as_ref() {
       Some(t) => b.listen_tls(listener, t, ntex::tls::Rustls, scfg),
       None => b.listen(listener, scfg),
     };
+    #[cfg(not(feature = "tls"))]
+    let res = b.listen(listener, scfg);
     match res {
       Ok(b) => {
         let srv = b.run();
@@ -282,7 +288,12 @@ impl Server {
     Self::create(ctx, cfg, p)
   }
   pub async fn start(ctx: &Context, cfg: ServerConfig) -> Res<Self> {
+    #[cfg(feature = "tls")]
     let tls = cfg.tls.as_ref().map(build_ntex_tls_server_config).transpose()?;
+    #[cfg(not(feature = "tls"))]
+    if cfg.tls.is_some() {
+      return Err(ServerError::internal("TLS support requires the `tls` feature"));
+    }
     let end = cfg.max_port.unwrap_or(cfg.port);
     let (port, listener) = (cfg.port..=end)
       .find_map(|p| {
@@ -295,7 +306,12 @@ impl Server {
     let (st, (rtx, rrx)) = (Arc::clone(&server.state), oneshot::channel());
     let th = std::thread::Builder::new()
       .name(format!("cordis-server-{port}"))
-      .spawn(move || run_ntex(st, listener, tls, workers, rtx))
+      .spawn(move || {
+        #[cfg(feature = "tls")]
+        run_ntex(st, listener, tls, workers, rtx);
+        #[cfg(not(feature = "tls"))]
+        run_ntex(st, listener, workers, rtx);
+      })
       .map_err(|e| ServerError::internal(format!("spawn server thread: {e}")))?;
     let (srv, sys) = rrx.await.map_err(|_| ServerError::internal("server thread stopped"))?.map_err(ServerError::internal)?;
     *lock(&server.state.runtime) = Some((srv, sys, Some(th)));
@@ -628,7 +644,9 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
     return early(431, b"Request Header Fields Too Large", false);
   }
   let req_id = state.config.request_id_header.as_ref().map(|h| req.header(h).unwrap_or_else(|| format!("req-{:016x}", state.next_req_id.fetch_add(1, Ordering::Relaxed))));
-  let (ae, is_head, res) = (req.header("accept-encoding"), req.method().eq_ignore_ascii_case("HEAD"), Response::new());
+  #[cfg(feature = "compression")]
+  let ae = req.header("accept-encoding");
+  let (is_head, res) = (req.method().eq_ignore_ascii_case("HEAD"), Response::new());
   let err = match AssertUnwindSafe(dispatch_http_request(&state, &req, &res)).catch_unwind().await {
     Ok(Ok(())) => None,
     Ok(Err(e)) => Some(e),
@@ -652,7 +670,7 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
       }
     }
   }
-  let hdr_cl = data.headers.get("content-length").and_then(|s| s.parse().ok());
+  let hdr_cl = data.headers.inner.get(CONTENT_LENGTH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok());
   if is_head {
     let content_length = match &data.body {
       FinalizedBody::Bytes(b) => Some(b.len() as u64),
@@ -662,22 +680,34 @@ async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: us
     };
     data.body = FinalizedBody::Head { content_length };
   } else {
-    let comp = &state.config.compression;
-    data.body = match data.body {
-      FinalizedBody::Bytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::Bytes).await,
-      FinalizedBody::NativeBytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::NativeBytes).await,
-      FinalizedBody::Stream { stream, content_length } => {
-        maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::Stream { stream, content_length })
-      }
-      FinalizedBody::NativeStream { stream, content_length } => {
-        maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::NativeStream { stream, content_length })
-      }
-      other => other,
-    };
+    #[cfg(feature = "compression")]
+    {
+      let comp = &state.config.compression;
+      data.body = match data.body {
+        FinalizedBody::Bytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::Bytes).await,
+        FinalizedBody::NativeBytes(b) => maybe_compress_bytes(comp, data.status, ae.as_deref(), &mut data.headers, b, FinalizedBody::NativeBytes).await,
+        FinalizedBody::Stream { stream, content_length } => {
+          maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::Stream { stream, content_length })
+        }
+        FinalizedBody::NativeStream { stream, content_length } => {
+          maybe_compress_stream(comp, data.status, ae.as_deref(), &mut data.headers, stream, content_length, hdr_cl, |stream, content_length| FinalizedBody::NativeStream { stream, content_length })
+        }
+        other => other,
+      };
+    }
+    #[cfg(not(feature = "compression"))]
+    {
+      data.body = match data.body {
+        FinalizedBody::Stream { stream, content_length } => FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) },
+        FinalizedBody::NativeStream { stream, content_length } => FinalizedBody::NativeStream { stream, content_length: content_length.or(hdr_cl) },
+        other => other,
+      };
+    }
   }
   data
 }
 
+#[cfg(feature = "compression")]
 async fn maybe_compress_bytes<B: AsRef<[u8]> + Clone + Send + 'static>(
   comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, body: B, wrap: fn(B) -> FinalizedBody,
 ) -> FinalizedBody {
@@ -691,6 +721,7 @@ async fn maybe_compress_bytes<B: AsRef<[u8]> + Clone + Send + 'static>(
   }
 }
 
+#[cfg(feature = "compression")]
 #[allow(clippy::too_many_arguments)]
 fn maybe_compress_stream<B, S>(
   comp: &CompressionConfig, status: u16, ae: Option<&str>, headers: &mut Headers, stream: Mutex<S>, content_length: Option<u64>, hdr_cl: Option<u64>, wrap: fn(Mutex<S>, Option<u64>) -> FinalizedBody,
@@ -738,6 +769,19 @@ async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) 
   Ok(false)
 }
 
+fn lowercase_method(m: &str) -> Cow<'static, str> {
+  match m {
+    "GET" | "get" => Cow::Borrowed("get"),
+    "POST" | "post" => Cow::Borrowed("post"),
+    "PUT" | "put" => Cow::Borrowed("put"),
+    "PATCH" | "patch" => Cow::Borrowed("patch"),
+    "DELETE" | "delete" => Cow::Borrowed("delete"),
+    "HEAD" | "head" => Cow::Borrowed("head"),
+    "OPTIONS" | "options" => Cow::Borrowed("options"),
+    _ => Cow::Owned(m.to_ascii_lowercase()),
+  }
+}
+
 async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res {
   let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
   with_timeout(state.config.request_timeout_ms, async { state.ctx.events().cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? })
@@ -745,7 +789,7 @@ async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Re
   if res.is_finalized() {
     return Ok(());
   }
-  let method = req.method().to_ascii_lowercase();
+  let method = lowercase_method(req.method());
   let (matched, other_methods) = {
     let table = read(&state.routes);
     let matched: Vec<_> = table.index.match_for_method(&method, req.path()).into_iter().filter_map(|(id, params)| table.routes.get(&id).map(|e| (Arc::clone(e), params))).collect();
@@ -796,7 +840,7 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
       return Ok(None);
     };
     let (state, res) = (&ctx.0, &ctx.2);
-    let req = ctx.1.with_params(params.clone());
+    let req = if params.named.is_empty() && params.wildcard.is_none() { ctx.1.clone() } else { ctx.1.with_params(params.clone()) };
     req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
     let check = ServerRouteCheckPayload { req: req.clone(), route: Arc::clone(&entry.0) };
     if state.ctx.events().bail::<ServerRouteCheckEvent, bool>(&check).ok() == Some(Some(true)) {
@@ -848,23 +892,51 @@ async fn handle_error(state: &Arc<ServerState>, req: &Request, res: &Response, e
   res.set_header("content-type", ct).native_bytes(ntex::util::Bytes::from(to_json_vec(&obj).unwrap_or_default()));
 }
 
-async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, mut payload: Payload) -> HttpResponse {
-  let hbytes = nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4));
-  let headers = Headers { inner: nreq.headers().clone() };
-  let inc = if matches!(payload.0, ntex::http::Payload::None) {
-    IncomingBody::Empty
-  } else {
-    let (tx, mut rx) = mpsc::channel::<Res<ntex::util::Bytes>>(4);
-    ntex::rt::spawn(async move {
-      while let Some(c) = payload.next().await {
-        let it = c.map_err(|e| ServerError::internal(format!("payload read: {e}")));
-        if tx.send(it).await.is_err() {
-          break;
-        }
+fn extract_ntex_body(mut payload: Payload) -> IncomingBody {
+  if matches!(payload.0, ntex::http::Payload::None) {
+    return IncomingBody::Empty;
+  }
+  let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+  let first = match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
+    std::task::Poll::Ready(None) => return IncomingBody::Empty,
+    std::task::Poll::Ready(Some(Err(e))) => {
+      let err = ServerError::internal(format!("payload read: {e}"));
+      return IncomingBody::NativeStream(Box::pin(futures_util::stream::once(async move { Err(err) })));
+    }
+    std::task::Poll::Ready(Some(Ok(chunk))) => match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
+      std::task::Poll::Ready(None) => {
+        return if chunk.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(Bytes::from_owner(chunk)) };
       }
-    });
-    IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
+      std::task::Poll::Ready(Some(second)) => Some((chunk, Some(second))),
+      std::task::Poll::Pending => Some((chunk, None)),
+    },
+    std::task::Poll::Pending => None,
   };
+  let (tx, mut rx) = mpsc::channel::<Res<ntex::util::Bytes>>(4);
+  ntex::rt::spawn(async move {
+    if let Some((c1, maybe_c2)) = first {
+      if tx.send(Ok(c1)).await.is_err() {
+        return;
+      }
+      if let Some(c2) = maybe_c2
+        && tx.send(c2.map_err(|e| ServerError::internal(format!("payload read: {e}")))).await.is_err()
+      {
+        return;
+      }
+    }
+    while let Some(c) = payload.next().await {
+      if tx.send(c.map_err(|e| ServerError::internal(format!("payload read: {e}")))).await.is_err() {
+        break;
+      }
+    }
+  });
+  IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
+}
+
+async fn handle_ntex_request(state: Arc<ServerState>, nreq: HttpRequest, payload: Payload) -> HttpResponse {
+  let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
+  let headers = Headers { inner: nreq.headers().clone() };
+  let inc = extract_ntex_body(payload);
   let uri = nreq.uri().path_and_query().as_str().to_owned();
   let mut req = Request::from_incoming(nreq.method().as_str(), uri, headers, inc, state.config.body_limit);
   if let Some(a) = nreq.peer_addr() {

@@ -28,8 +28,7 @@ impl HttpTransport for WasmStubTransport {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-  use std::cell::RefCell;
-  use std::collections::VecDeque;
+  use std::cell::{Cell, RefCell};
   use std::future::Future;
   use std::io;
   use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -46,13 +45,13 @@ mod native {
   use futures_util::{StreamExt, future};
   use ntex::client::{Client, ClientConfig, error::ClientError};
   use ntex::connect::{Connect, ConnectError};
-  use ntex::http::Method;
-  use ntex::io::{Base, Io, IoConfig};
+  use ntex::http::{Method, header::TRANSFER_ENCODING};
+  use ntex::io::{Base, FilterBuf, FilterLayer, Io, IoBoxed, IoConfig, Layer};
   use ntex::service::{Ctx, Service};
-  use ntex::time::{Millis, timeout};
+  use ntex::time::{Millis, Seconds, timeout};
   #[cfg(feature = "tls")]
   use ntex::tls::rustls::TlsConnector;
-  use ntex::util::{Bytes as NtexBytes, BytesMut as NtexBytesMut};
+  use ntex::util::Bytes as NtexBytes;
   use ntex::{Error as NtexError, SharedCfg};
   #[cfg(feature = "tls")]
   use rustls::ClientConfig as RustlsClientConfig;
@@ -62,7 +61,7 @@ mod native {
   use super::{FetchFuture, HttpTransport};
   use crate::LruCache;
   use crate::body::{HttpResponse, RequestBody, ntex_bytes_to_bytes};
-  use crate::config::{HttpHeaders, RedirectMode, ResolvedProxy, is_valid_http_field_value, is_valid_http_token, sanitize_parsed_url};
+  use crate::config::{HttpHeaders, RedirectMode, is_valid_http_field_value, is_valid_http_token, sanitize_parsed_url};
   use crate::ssrf::{HttpTlsConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, is_blocked_ip};
   #[cfg(feature = "tls")]
   use crate::ssrf::{cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits, validated_tls_cache_len};
@@ -70,13 +69,7 @@ mod native {
 
   const DEFAULT_CLIENT_POOL_LIMIT: usize = 64;
   const DEFAULT_WORKERS: usize = 2;
-  const PROXY_POOL_MAX_IDLE_PER_KEY: usize = 8;
-  const PROXY_POOL_IDLE_TTL: Duration = Duration::from_secs(60);
-  const STREAM_SLICE_BYTES: usize = 64 * 1024;
-  const MAX_INFO_RESPONSES: usize = 8;
-  const MAX_INFO_HEAD_BYTES: usize = 64 * 1024;
-  const MAX_CHUNK_TRAILER_LINES: usize = 64;
-  const MAX_CHUNK_TRAILER_BYTES: usize = 16 * 1024;
+  const MAX_CONNECT_HEAD_BYTES: usize = 16 * 1024;
 
   #[cfg(feature = "tls")]
   type TlsArg = Arc<RustlsClientConfig>;
@@ -99,25 +92,58 @@ mod native {
     ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(Iterator::collect)).await.map_err(|e| io::Error::other(e.to_string()))?
   }
 
+  fn client_shared_cfg(tag: &'static str) -> SharedCfg {
+    SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO).set_h1_keepalive(Seconds(60))).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build()
+  }
+
   fn build_ntex_client<C: Service<SharedCfg, Connect<ntex::url::Url>, Res = Io<Base>, Error = NtexError<ConnectError>> + Clone + 'static>(conn: C, tls: &TlsArg, tag: &'static str) -> Client {
-    let cfg = SharedCfg::new(tag).add(ClientConfig::new().set_response_timeout(Millis::ZERO)).add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
     let builder = Client::builder().connector(conn.clone());
     #[cfg(feature = "tls")]
     let builder = builder.tls_connector(TlsConnector::from(Arc::clone(tls)).connector(conn));
     #[cfg(not(feature = "tls"))]
     let _ = tls;
-    builder.build(cfg)
+    builder.build(client_shared_cfg(tag))
+  }
+
+  fn build_plain_ntex_client<C>(conn: C, tag: &'static str) -> Client
+  where
+    C: Service<SharedCfg, Connect<ntex::url::Url>, Error = NtexError<ConnectError>> + 'static,
+    IoBoxed: From<C::Res>,
+  {
+    Client::builder().connector(conn).build(client_shared_cfg(tag))
   }
 
   fn validate_request_headers(headers: &HttpHeaders) -> Result<Vec<(String, String)>, HttpError> {
-    headers
-      .iter()
-      .map(|(k, v)| {
-        (is_valid_http_token(k) && is_valid_http_field_value(v) && (!k.eq_ignore_ascii_case("host") || (!v.is_empty() && !v.bytes().any(|b| b <= 0x20 || b"/?#@".contains(&b)))))
-          .then(|| (k.to_owned(), v.to_owned()))
-          .ok_or_else(|| HttpError::config_error(format!("invalid HTTP header '{k}'")))
-      })
-      .collect()
+    let mut out = Vec::new();
+    let (mut saw_te, mut saw_cl) = (false, false);
+    for (k, v) in headers.iter() {
+      let ok = is_valid_http_token(k) && is_valid_http_field_value(v) && (!k.eq_ignore_ascii_case("host") || (!v.is_empty() && !v.bytes().any(|b| b <= 0x20 || b"/?#@".contains(&b))));
+      if !ok {
+        return Err(HttpError::config_error(format!("invalid HTTP header '{k}'")));
+      }
+      if k.eq_ignore_ascii_case("transfer-encoding") {
+        let mut saw_chunked = false;
+        for part in v.split(',') {
+          let tok = part.trim();
+          if tok.eq_ignore_ascii_case("chunked") && !saw_chunked && !saw_te {
+            saw_chunked = true;
+          } else {
+            return Err(HttpError::config_error("unsupported Transfer-Encoding request header"));
+          }
+        }
+        if !saw_chunked {
+          return Err(HttpError::config_error("invalid Transfer-Encoding request header"));
+        }
+        saw_te = true;
+      } else if k.eq_ignore_ascii_case("content-length") {
+        saw_cl = true;
+      }
+      out.push((k.to_owned(), v.to_owned()));
+    }
+    if saw_te && saw_cl {
+      return Err(HttpError::config_error("conflicting Transfer-Encoding and Content-Length request headers"));
+    }
+    Ok(out)
   }
 
   fn collect_ntex_headers(map: &ntex::http::HeaderMap) -> HttpHeaders {
@@ -157,6 +183,73 @@ mod native {
     }
   }
 
+  /// Rewrites ntex's origin-form HTTP/1.1 request line (`METHOD /path HTTP/1.1`)
+  /// into absolute-form (`METHOD http://origin/path HTTP/1.1`) for forward HTTP proxies.
+  #[derive(Debug)]
+  struct ProxyRequestLineFilter {
+    origin: String,
+    rewrite_next: Cell<bool>,
+  }
+  impl FilterLayer for ProxyRequestLineFilter {
+    fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+      buf.with_read_buffers(|src, dst| {
+        if let Some(b) = src.take()
+          && !b.is_empty()
+        {
+          self.rewrite_next.set(true);
+          dst.extend_from_slice(&b);
+        }
+      });
+      Ok(())
+    }
+    fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
+      buf.with_write_buffers(|src, dst| {
+        if src.is_empty() {
+          return;
+        }
+        if self.rewrite_next.get() {
+          let bytes = src.freeze();
+          if let Some(sp) = memchr::memchr(b' ', &bytes)
+            && bytes.get(sp + 1) == Some(&b'/')
+          {
+            self.rewrite_next.set(false);
+            dst.put_slices(&[&bytes[..=sp], self.origin.as_bytes(), &bytes[sp + 1..]]);
+            return;
+          }
+          dst.extend_from_slice(&bytes);
+        } else {
+          src.move_to(dst);
+        }
+      });
+      Ok(())
+    }
+  }
+
+  #[derive(Clone)]
+  struct HttpProxyConnector {
+    proxy_host: String,
+    proxy_port: u16,
+    pinned: Option<Vec<SocketAddr>>,
+    block_private: bool,
+  }
+  impl Service<SharedCfg, Connect<ntex::url::Url>> for HttpProxyConnector {
+    type Res = Io<Layer<ProxyRequestLineFilter, Base>>;
+    type Error = NtexError<ConnectError>;
+    async fn call(&self, req: Connect<ntex::url::Url>, ctx: Ctx<'_, Self, SharedCfg>) -> Result<Self::Res, Self::Error> {
+      let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
+      let origin = if self.block_private {
+        let Some(addr) = self.pinned.as_deref().and_then(|addrs| addrs.first().copied()) else {
+          return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied request"))));
+        };
+        format_http_origin(&addr.ip().to_string(), addr.port())
+      } else {
+        format_http_origin(req.host(), req.port())
+      };
+      let io = connect_tcp_addrs(&self.proxy_host, self.proxy_port, ctx.st().clone()).await.map_err(io_e)?;
+      Ok(io.add_filter(ProxyRequestLineFilter { origin, rewrite_next: Cell::new(true) }))
+    }
+  }
+
   #[derive(Clone)]
   struct ProxyConnectConnector {
     proxy_host: String,
@@ -173,8 +266,7 @@ mod native {
       let io_e = |e: io::Error| NtexError::from(ConnectError::Io(e));
       let authority = if self.block_private {
         let Some(addr) = self.pinned.as_deref().and_then(|addrs| addrs.first().copied()) else {
-          let msg = format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied CONNECT");
-          return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, msg)));
+          return Err(io_e(io::Error::new(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied CONNECT"))));
         };
         format_authority(&addr.ip().to_string(), addr.port())
       } else {
@@ -190,16 +282,60 @@ mod native {
       wire.push_str("\r\n");
       io.encode_slice(wire.as_bytes()).map_err(io_e)?;
       io.flush(true).await.map_err(io_e)?;
-      let head = read_http_head(&io, 16 * 1024).await.map_err(io_e)?;
-      let head_str = std::str::from_utf8(&head).map_err(|_| io_e(io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in proxy CONNECT response")))?;
-      let status_line = head_str.split("\r\n").next().unwrap_or("");
-      let (_, status, reason) = parse_status_line(status_line).map_err(io_e)?;
+      let (status, reason) = read_connect_status(&io).await.map_err(io_e)?;
       if status != 200 {
-        let msg = format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized_proxy);
-        return Err(io_e(io::Error::other(msg)));
+        return Err(io_e(io::Error::other(format!("proxy CONNECT to {authority} via {} failed with HTTP {status} {reason}", self.sanitized_proxy))));
       }
       Ok(io)
     }
+  }
+
+  /// Reads and strictly validates the HTTP/1.x status line and headers of a `CONNECT` tunnel response.
+  async fn read_connect_status(io: &Io<Base>) -> io::Result<(u16, String)> {
+    let head = loop {
+      let found = io.with_read_dst(|src| {
+        if let Some(pos) = src.windows(4).position(|w| w == b"\r\n\r\n") {
+          let end = pos + 4;
+          if end > MAX_CONNECT_HEAD_BYTES {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy CONNECT response header too large"));
+          }
+          let out = src[..pos].to_vec();
+          src.advance_to(end);
+          return Ok(Some(out));
+        }
+        if src.len() > MAX_CONNECT_HEAD_BYTES {
+          return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy CONNECT response header too large"));
+        }
+        Ok(None)
+      })?;
+      if let Some(out) = found {
+        break out;
+      }
+      if io.read_more().await?.is_none() {
+        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF reading proxy CONNECT response"));
+      }
+    };
+    let text = std::str::from_utf8(&head).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in proxy CONNECT response"))?;
+    let mut lines = text.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let (ver, rest) = status_line.split_once(' ').ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed proxy CONNECT status line"))?;
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP version in proxy CONNECT response"));
+    }
+    let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, ""));
+    if code_str.len() != 3 || !code_str.bytes().all(|b| b.is_ascii_digit()) {
+      return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code in proxy CONNECT response"));
+    }
+    let code = code_str.parse::<u16>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code in proxy CONNECT response"))?;
+    for line in lines {
+      let Some((name, val)) = line.split_once(':') else {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed header line in proxy CONNECT response"));
+      };
+      if !is_valid_http_token(name) || !is_valid_http_field_value(val) {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid header in proxy CONNECT response"));
+      }
+    }
+    Ok((code, reason.trim().to_owned()))
   }
 
   async fn connect_any(addrs: Vec<SocketAddr>, cfg: SharedCfg) -> io::Result<Io<Base>> {
@@ -221,194 +357,9 @@ mod native {
     if host.contains(':') && !host.starts_with('[') { format!("[{host}]:{port}") } else { format!("{host}:{port}") }
   }
 
-  async fn read_until_delim(io: &Io<Base>, delim: &[u8], max_bytes: usize, include_delim: bool, too_large: &'static str, eof_msg: &'static str) -> io::Result<Vec<u8>> {
-    let mut scanned = 0usize;
-    let dlen = delim.len();
-    loop {
-      let found = io.with_read_dst(|src| {
-        let mut pos = scanned.saturating_sub(dlen - 1);
-        while let Some(rel) = memchr::memchr(delim[0], &src[pos..]) {
-          let idx = pos + rel;
-          if idx + dlen <= src.len() && &src[idx..idx + dlen] == delim {
-            let end = idx + dlen;
-            let check_len = if include_delim { end } else { idx };
-            if check_len > max_bytes {
-              return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
-            }
-            let out = src[..check_len].to_vec();
-            src.advance_to(end);
-            return Ok(Some(out));
-          }
-          pos = idx + 1;
-        }
-        scanned = src.len();
-        if src.len() > max_bytes {
-          return Err(io::Error::new(io::ErrorKind::InvalidData, too_large));
-        }
-        Ok(None)
-      })?;
-      if let Some(out) = found {
-        return Ok(out);
-      }
-      if io.read_more().await?.is_none() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, eof_msg));
-      }
-    }
-  }
-
-  async fn read_http_head(io: &Io<Base>, max_bytes: usize) -> io::Result<Vec<u8>> {
-    read_until_delim(io, b"\r\n\r\n", max_bytes, true, "HTTP response header too large", "unexpected EOF while reading HTTP response headers").await
-  }
-
-  async fn read_io_chunk(io: &Io<Base>, max_bytes: usize) -> io::Result<Option<NtexBytes>> {
-    loop {
-      let chunk = io.with_read_dst(|src| (!src.is_empty()).then(|| src.split_to(src.len().min(max_bytes))));
-      if let Some(c) = chunk {
-        return Ok(Some(c));
-      }
-      if io.read_more().await?.is_none() {
-        return Ok(None);
-      }
-    }
-  }
-
-  async fn read_io_line(io: &Io<Base>, max_bytes: usize) -> io::Result<String> {
-    let raw = read_until_delim(io, b"\r\n", max_bytes, false, "chunk header line too large", "unexpected EOF in chunked body").await?;
-    if raw.iter().any(|&b| b == b'\r' || b == b'\n') {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid bare CR/LF in chunked framing"));
-    }
-    String::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in chunked framing"))
-  }
-
-  async fn read_io_exact(io: &Io<Base>, len: usize) -> io::Result<NtexBytes> {
-    if len == 0 {
-      return Ok(NtexBytes::new());
-    }
-    if let Some(exact) = io.with_read_dst(|src| (src.len() >= len).then(|| src.split_to(len))) {
-      return Ok(exact);
-    }
-    let mut out = NtexBytesMut::with_capacity(len.min(STREAM_SLICE_BYTES));
-    let mut rem = len;
-    while rem > 0 {
-      let took = io.with_read_dst(|src| {
-        if src.is_empty() {
-          return 0;
-        }
-        let n = src.len().min(rem);
-        out.extend_from_slice(&src[..n]);
-        src.advance_to(n);
-        n
-      });
-      if took > 0 {
-        rem -= took;
-        continue;
-      }
-      if io.read_more().await?.is_none() {
-        return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in response body"));
-      }
-    }
-    Ok(out.freeze())
-  }
-
-  fn parse_status_line(line: &str) -> io::Result<(bool, u16, String)> {
-    let Some((ver, rest)) = line.split_once(' ') else {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "malformed HTTP status line"));
-    };
-    if !ver.starts_with("HTTP/") {
-      return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP version in status line"));
-    }
-    let is_http_11 = ver == "HTTP/1.1";
-    let rest = rest.trim_start();
-    let (code_str, reason) = rest.split_once(' ').unwrap_or((rest, ""));
-    let code = code_str.parse::<u16>().map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP status code"))?;
-    Ok((is_http_11, code, reason.trim().to_owned()))
-  }
-
-  fn parse_http_head(raw: &[u8]) -> io::Result<(bool, u16, String, HttpHeaders)> {
-    let text = std::str::from_utf8(raw).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid UTF-8 in HTTP response headers"))?;
-    let mut lines = text.split("\r\n");
-    let status_line = lines.next().unwrap_or("");
-    let (is_http_11, status, reason) = parse_status_line(status_line)?;
-    let mut headers = HttpHeaders::new();
-    for line in lines {
-      if line.is_empty() {
-        break;
-      }
-      if let Some((k, v)) = line.split_once(':') {
-        headers.append(k.trim().to_owned(), v.trim().to_owned());
-      }
-    }
-    Ok((is_http_11, status, reason, headers))
-  }
-
-  fn header_has_token(headers: &HttpHeaders, name: &str, token: &str) -> bool {
-    headers.get_all(name).iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
-  }
-
-  fn parse_transfer_encoding<'a>(values: impl IntoIterator<Item = &'a str>) -> Result<bool, &'static str> {
-    let mut saw_header = false;
-    let mut saw_chunked = false;
-    for raw in values {
-      saw_header = true;
-      for part in raw.split(',') {
-        let token = part.trim();
-        if token.is_empty() {
-          return Err("invalid Transfer-Encoding header");
-        }
-        if token.eq_ignore_ascii_case("chunked") {
-          if saw_chunked {
-            return Err("duplicate chunked Transfer-Encoding header");
-          }
-          saw_chunked = true;
-        } else {
-          return Err("unsupported Transfer-Encoding header");
-        }
-      }
-    }
-    if saw_header && !saw_chunked {
-      return Err("Transfer-Encoding must end with chunked");
-    }
-    Ok(saw_chunked)
-  }
-
-  fn parse_content_length(headers: &HttpHeaders) -> Result<Option<u64>, &'static str> {
-    let mut resolved: Option<u64> = None;
-    for raw in headers.get_all("content-length") {
-      for part in raw.split(',') {
-        let trimmed = part.trim();
-        if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-          return Err("invalid Content-Length header");
-        }
-        let n = trimmed.parse::<u64>().map_err(|_| "invalid Content-Length header")?;
-        if let Some(prev) = resolved
-          && prev != n
-        {
-          return Err("conflicting Content-Length headers");
-        }
-        resolved = Some(n);
-      }
-    }
-    Ok(resolved)
-  }
-
-  fn absolute_form_target(url: &Url, pinned: Option<SocketAddr>) -> Result<String, HttpError> {
-    let mut clean = url.clone();
-    let _ = (clean.set_username(""), clean.set_password(None));
-    clean.set_fragment(None);
-    if let Some(addr) = pinned {
-      clean.set_ip_host(addr.ip()).map_err(|()| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} failed to pin proxy target IP")))?;
-      let port_opt = (Some(addr.port()) != crate::config::default_port(clean.scheme())).then_some(addr.port());
-      clean.set_port(port_opt).map_err(|()| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} failed to pin proxy target port")))?;
-    }
-    Ok(clean.into())
-  }
-
-  fn default_host_header(url: &Url) -> String {
-    let host = url.host_str().unwrap_or("");
-    match url.port() {
-      Some(p) if Some(p) != crate::config::default_port(url.scheme()) => format!("{host}:{p}"),
-      _ => host.to_owned(),
-    }
+  fn format_http_origin(host: &str, port: u16) -> String {
+    let host_part = if host.contains(':') && !host.starts_with('[') { format!("[{host}]") } else { host.to_owned() };
+    if port == 80 { format!("http://{host_part}") } else { format!("http://{host_part}:{port}") }
   }
 
   enum WorkerCmd {
@@ -628,6 +579,7 @@ mod native {
       tls_digest: Option<[u8; 32]>,
     },
     Proxy {
+      is_https: bool,
       proxy_host: String,
       proxy_port: u16,
       auth_digest: Option<[u8; 32]>,
@@ -640,78 +592,20 @@ mod native {
     },
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-  struct HttpProxyPoolKey {
-    proxy_host: String,
-    proxy_port: u16,
-    auth_digest: Option<[u8; 32]>,
-  }
-
-  struct IdleProxyConn {
-    io: Io<Base>,
-    last_used: Instant,
-  }
-
-  type HttpProxyPool = Rc<RefCell<LruCache<HttpProxyPoolKey, VecDeque<IdleProxyConn>>>>;
-
-  fn checkout_proxy_conn(pool: &HttpProxyPool, key: &HttpProxyPoolKey) -> Option<Io<Base>> {
-    let mut p = pool.borrow_mut();
-    let queue = p.get_mut(key)?;
-    let now = Instant::now();
-    while let Some(conn) = queue.pop_back() {
-      if !conn.io.is_closed() && now.saturating_duration_since(conn.last_used) <= PROXY_POOL_IDLE_TTL {
-        return Some(conn.io);
-      }
-      conn.io.close();
-    }
-    None
-  }
-
-  fn checkin_proxy_conn(pool: &HttpProxyPool, key: HttpProxyPoolKey, io: Io<Base>) {
-    if io.is_closed() || !io.with_read_dst(|src| src.is_empty()) {
-      io.close();
-      return;
-    }
-    let mut p = pool.borrow_mut();
-    if let Some(queue) = p.get_mut(&key) {
-      while queue.len() >= PROXY_POOL_MAX_IDLE_PER_KEY {
-        if let Some(old) = queue.pop_front() {
-          old.io.close();
-        }
-      }
-      queue.push_back(IdleProxyConn { io, last_used: Instant::now() });
-    } else {
-      let mut queue = VecDeque::with_capacity(PROXY_POOL_MAX_IDLE_PER_KEY);
-      queue.push_back(IdleProxyConn { io, last_used: Instant::now() });
-      if let Some(mut evicted) = p.insert(key, queue) {
-        while let Some(old) = evicted.pop_front() {
-          old.io.close();
-        }
-      }
-    }
-  }
-
   fn run_worker(mut rx: mpsc::UnboundedReceiver<WorkerCmd>, max_pool: usize, default_tls: TlsArg, dns: SsrfDnsCache) {
     ntex::rt::System::new("cordis-http", ntex::rt::DefaultRuntime).block_on(async move {
       let direct = build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned: None, block_private: false, allow_loopback: false }, &default_tls, "cordis-http-direct");
       let pool = Rc::new(RefCell::new(LruCache::<ClientPoolKey, Client>::with_capacity(max_pool.max(1))));
-      let proxy_pool: HttpProxyPool = Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1))));
-      let proxy_io_cfg = SharedCfg::new("cordis-http-proxy").add(IoConfig::new().set_connect_timeout(Millis::ZERO)).build();
       while let Some(cmd) = rx.recv().await {
         match cmd {
           WorkerCmd::Fetch { url, init, tls, tls_digest, reply } => {
-            let (d, p, pp, pcfg, dns) = (direct.clone(), Rc::clone(&pool), Rc::clone(&proxy_pool), proxy_io_cfg.clone(), dns.clone());
+            let (d, p, dns) = (direct.clone(), Rc::clone(&pool), dns.clone());
             ntex::rt::spawn(async move {
-              let _ = reply.send(execute_fetch(d, p, pp, pcfg, dns, url, *init, tls, tls_digest).await);
+              let _ = reply.send(execute_fetch(d, p, dns, url, *init, tls, tls_digest).await);
             });
           }
           WorkerCmd::Shutdown => {
             pool.borrow_mut().drain_all();
-            for mut q in proxy_pool.borrow_mut().drain_all() {
-              while let Some(conn) = q.pop_front() {
-                conn.io.close();
-              }
-            }
             break;
           }
         }
@@ -779,10 +673,38 @@ mod native {
     entry
   }
 
-  #[allow(clippy::too_many_arguments)]
+  fn map_client_err(e: &ClientError, init: &FetchInit, url_str: &str, req_timeout: Option<u64>) -> HttpError {
+    match e {
+      ClientError::Timeout => HttpError::timeout(&init.method, url_str, req_timeout.unwrap_or(0)),
+      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_err)) | ntex::client::error::ConnectError::Resolver(io_err)) => {
+        if io_err.kind() == io::ErrorKind::TimedOut {
+          HttpError::timeout(&init.method, url_str, init.connect_timeout.unwrap_or(0))
+        } else {
+          let msg = io_err.to_string();
+          if msg.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(msg) } else { net_err(&init.method, url_str, msg) }
+        }
+      }
+      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, url_str, init.connect_timeout.unwrap_or(0)),
+      other => net_err(&init.method, url_str, other.to_string()),
+    }
+  }
+
+  fn has_connection_token(headers: &[(String, String)], token: &str) -> bool {
+    headers.iter().any(|(k, v)| k.eq_ignore_ascii_case("connection") && v.split(',').any(|t| t.trim().eq_ignore_ascii_case(token)))
+  }
+
+  fn is_stale_disconnect(e: &ClientError) -> bool {
+    match e {
+      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(None)) => true,
+      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_e))) => {
+        matches!(io_e.kind(), io::ErrorKind::UnexpectedEof | io::ErrorKind::ConnectionReset | io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionAborted)
+      }
+      _ => false,
+    }
+  }
+
   async fn execute_fetch(
-    direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, proxy_pool: HttpProxyPool, proxy_io_cfg: SharedCfg, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg,
-    tls_digest: Option<[u8; 32]>,
+    direct: Client, pool: Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: SsrfDnsCache, url: Url, init: FetchInit, tls: TlsArg, tls_digest: Option<[u8; 32]>,
   ) -> Result<HttpResponse, HttpError> {
     let url_str = sanitize_parsed_url(&url);
     if let Some(sig) = &init.signal
@@ -792,22 +714,28 @@ mod native {
     }
     let resolved_pinned = validate_ssrf_target(&dns, &url, init.pinned_addrs.as_deref(), init.block_private_ips, init.allow_loopback).await?;
     let validated = validate_request_headers(&init.headers)?;
+    let wants_close = init.keep_alive == Some(false) || has_connection_token(&validated, "close");
     let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
-    if let Some(proxy) = &init.proxy
-      && url.scheme().eq_ignore_ascii_case("http")
-    {
-      return execute_http_proxy_fetch(proxy_pool, proxy_io_cfg, &url, &url_str, &init, &validated, proxy, resolved_pinned.as_deref()).await;
-    }
-    let client = select_client(&direct, &pool, &dns, &url, &init, resolved_pinned.as_deref(), &tls, tls_digest);
-    let mut req = client.request(method, url.as_str());
-    for (k, v) in &validated {
-      req = req.header(k.as_str(), v.as_str());
-    }
-    if init.keep_alive == Some(false) && !validated.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) {
-      req = req.header("connection", "close");
-    }
+    let (client, pool_key) = select_client(&direct, &pool, &dns, &url, &init, wants_close, resolved_pinned.as_deref(), &tls, tls_digest);
+    let proxy_auth = init
+      .proxy
+      .as_ref()
+      .filter(|_| url.scheme().eq_ignore_ascii_case("http") && !validated.iter().any(|(k, _)| k.eq_ignore_ascii_case("proxy-authorization")))
+      .and_then(|p| p.authorization.as_deref());
     let req_timeout = init.headers_timeout.or(init.connect_timeout).filter(|&ms| ms > 0);
-    let send_fut = async {
+    let can_retry_stale = init.body.is_replayable() && !wants_close && !url.scheme().eq_ignore_ascii_case("https");
+
+    let send_once = async || {
+      let mut req = client.request(method.clone(), url.as_str());
+      for (k, v) in &validated {
+        req = req.header(k.as_str(), v.as_str());
+      }
+      if let Some(auth) = proxy_auth {
+        req = req.header("proxy-authorization", auth);
+      }
+      if init.keep_alive == Some(false) && !validated.iter().any(|(k, _)| k.eq_ignore_ascii_case("connection")) {
+        req = req.header("connection", "close");
+      }
       match &init.body {
         RequestBody::Empty => req.send().await,
         RequestBody::Bytes { data, .. } => req.send_body(bytes_to_ntex(data)).await,
@@ -817,20 +745,29 @@ mod native {
         }
       }
     };
-    let mut resp = run_with_timeout_and_abort(send_fut, req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, &url_str).await?.map_err(|e| match &*e {
-      ClientError::Timeout => HttpError::timeout(&init.method, &url_str, req_timeout.unwrap_or(0)),
-      ClientError::Connect(ntex::client::error::ConnectError::Disconnected(Some(io_err)) | ntex::client::error::ConnectError::Resolver(io_err)) => {
-        if io_err.kind() == io::ErrorKind::TimedOut {
-          HttpError::timeout(&init.method, &url_str, init.connect_timeout.unwrap_or(0))
-        } else {
-          let msg = io_err.to_string();
-          if msg.starts_with(SSRF_BLOCKED_PREFIX) { HttpError::config_error(msg) } else { net_err(&init.method, &url_str, msg) }
-        }
+
+    let mut resp = match run_with_timeout_and_abort(send_once(), req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, &url_str).await? {
+      Ok(r) => r,
+      Err(e) if can_retry_stale && is_stale_disconnect(&e) => {
+        run_with_timeout_and_abort(send_once(), req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, &url_str)
+          .await?
+          .map_err(|e2| map_client_err(&e2, &init, &url_str, req_timeout))?
       }
-      other if format!("{other:?}").contains("TimedOut") => HttpError::timeout(&init.method, &url_str, init.connect_timeout.unwrap_or(0)),
-      other => net_err(&init.method, &url_str, other.to_string()),
-    })?;
+      Err(e) => return Err(map_client_err(&e, &init, &url_str, req_timeout)),
+    };
+
+    // Strict RFC 9112 §6.1: reject unsupported non-chunked Transfer-Encoding on responses.
+    if resp.headers().get_all(TRANSFER_ENCODING).any(|v| !v.to_str().is_ok_and(|s| s.trim().eq_ignore_ascii_case("chunked"))) {
+      drop(resp);
+      return Err(net_err(&init.method, &url_str, "unsupported Transfer-Encoding header"));
+    }
+
     let (status, status_text, resp_headers) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned(), collect_ntex_headers(resp.headers()));
+    if (status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
+      && let Some(key) = pool_key
+    {
+      pool.borrow_mut().remove(&key);
+    }
     check_redirect_scheme(&init, &url, &url_str, status, &resp_headers)?;
     let decl_len = resp_headers.get("content-length").and_then(|v| v.trim().parse::<u64>().ok());
     let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.clone());
@@ -872,368 +809,45 @@ mod native {
     Ok(response_from_rx(status, status_text, url_str, resp_headers, decl_len, rx))
   }
 
-  enum ProxyReadErr {
-    Io(io::Error),
-    Http(HttpError),
-  }
-  impl From<io::Error> for ProxyReadErr {
-    fn from(e: io::Error) -> Self {
-      Self::Io(e)
-    }
-  }
-
-  #[allow(clippy::too_many_arguments)]
-  async fn execute_http_proxy_fetch(
-    proxy_pool: HttpProxyPool, proxy_io_cfg: SharedCfg, url: &Url, url_str: &str, init: &FetchInit, validated: &[(String, String)], proxy: &ResolvedProxy, resolved_pinned: Option<&[SocketAddr]>,
-  ) -> Result<HttpResponse, HttpError> {
-    let pinned_target = if init.block_private_ips {
-      let Some(addr) = resolved_pinned.and_then(|addrs| addrs.first().copied()) else {
-        return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} missing pinned address for proxied request")));
-      };
-      Some(addr)
-    } else {
-      None
-    };
-    let abs_target = absolute_form_target(url, pinned_target)?;
-    let has_hdr = |name: &str| validated.iter().any(|(k, _)| k.eq_ignore_ascii_case(name));
-    let req_close = init.keep_alive == Some(false)
-      || validated.iter().any(|(k, v)| (k.eq_ignore_ascii_case("connection") || k.eq_ignore_ascii_case("proxy-connection")) && v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
-    let want_keep_alive = !req_close;
-
-    let mut head = format!("{} {abs_target} HTTP/1.1\r\n", init.method);
-    if !has_hdr("host") {
-      head.push_str("host: ");
-      head.push_str(&default_host_header(url));
-      head.push_str("\r\n");
-    }
-    if let Some(auth) = &proxy.authorization
-      && !has_hdr("proxy-authorization")
-    {
-      head.push_str("proxy-authorization: ");
-      head.push_str(auth);
-      head.push_str("\r\n");
-    }
-    for (k, v) in validated {
-      head.push_str(k);
-      head.push_str(": ");
-      head.push_str(v);
-      head.push_str("\r\n");
-    }
-    if !has_hdr("connection") && init.keep_alive == Some(false) {
-      head.push_str("connection: close\r\n");
-    }
-    let caller_chunked = parse_transfer_encoding(validated.iter().filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding")).map(|(_, v)| v.as_str())).map_err(HttpError::config_error)?;
-    if caller_chunked && has_hdr("content-length") {
-      return Err(HttpError::config_error("conflicting Transfer-Encoding and Content-Length request headers"));
-    }
-    let send_chunked = if caller_chunked {
-      true
-    } else {
-      match &init.body {
-        RequestBody::Empty => {
-          if matches!(init.method.as_str(), "POST" | "PUT" | "PATCH") && !has_hdr("content-length") {
-            head.push_str("content-length: 0\r\n");
-          }
-          false
-        }
-        RequestBody::Bytes { data, .. } => {
-          if !has_hdr("content-length") {
-            head.push_str(&format!("content-length: {}\r\n", data.len()));
-          }
-          false
-        }
-        RequestBody::Stream { .. } => {
-          if !has_hdr("content-length") {
-            head.push_str("transfer-encoding: chunked\r\n");
-            true
-          } else {
-            false
-          }
-        }
-      }
-    };
-    head.push_str("\r\n");
-
-    let pool_key = HttpProxyPoolKey { proxy_host: proxy.host.to_ascii_lowercase(), proxy_port: proxy.port, auth_digest: proxy.auth_digest() };
-    let req_timeout = init.headers_timeout.or(init.connect_timeout).filter(|&ms| ms > 0);
-    let can_checkout = want_keep_alive && init.body.is_replayable();
-    let connect_and_head = async {
-      let mut attempt = 0u8;
-      let write_err = |op: &str, e: io::Error| net_err(&init.method, url_str, format!("proxy {} {op} failed: {e}", proxy.sanitized_url));
-      let encode_chunk = |io: &Io<Base>, data: &[u8]| -> Result<(), HttpError> {
-        io.encode_slice(format!("{:x}\r\n", data.len()).as_bytes()).map_err(|e| write_err("write", e))?;
-        io.encode_slice(data).map_err(|e| write_err("write body", e))?;
-        io.encode_slice(b"\r\n").map_err(|e| write_err("write", e))
-      };
-      loop {
-        let (io, reused) = if let Some(pooled_io) = (attempt == 0 && can_checkout).then(|| checkout_proxy_conn(&proxy_pool, &pool_key)).flatten() {
-          (pooled_io, true)
-        } else {
-          let io = connect_tcp_addrs(&proxy.host, proxy.port, proxy_io_cfg.clone()).await.map_err(|e| write_err("connect", e))?;
-          (io, false)
-        };
-        let send_and_read = async {
-          io.encode_slice(head.as_bytes()).map_err(|e| write_err("write", e))?;
-          match &init.body {
-            RequestBody::Empty => {
-              if send_chunked {
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
-              }
-              io.flush(true).await.map_err(|e| write_err("flush", e))?;
-            }
-            RequestBody::Bytes { data, .. } => {
-              if send_chunked {
-                if !data.is_empty() {
-                  encode_chunk(&io, data)?;
-                }
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
-              } else if !data.is_empty() {
-                io.encode_slice(data).map_err(|e| write_err("write body", e))?;
-              }
-              io.flush(true).await.map_err(|e| write_err("flush", e))?;
-            }
-            RequestBody::Stream { .. } => {
-              io.flush(true).await.map_err(|e| write_err("flush", e))?;
-              let mut s = init.body.take_stream().ok_or_else(|| net_err(&init.method, url_str, "request body stream already consumed"))?;
-              while let Some(item) = s.next().await {
-                let chunk = item?;
-                if chunk.is_empty() {
-                  continue;
-                }
-                if send_chunked {
-                  encode_chunk(&io, &chunk)?;
-                } else {
-                  io.encode_slice(&chunk).map_err(|e| write_err("write body", e))?;
-                }
-                io.flush(true).await.map_err(|e| write_err("flush", e))?;
-              }
-              if send_chunked {
-                io.encode_slice(b"0\r\n\r\n").map_err(|e| write_err("write", e))?;
-                io.flush(true).await.map_err(|e| write_err("flush", e))?;
-              }
-            }
-          }
-          let (mut info_count, mut info_bytes) = (0usize, 0usize);
-          loop {
-            let raw_head = read_http_head(&io, 64 * 1024).await.map_err(|e| write_err("read", e))?;
-            let (is_http_11, status, status_text, resp_headers) = parse_http_head(&raw_head).map_err(|e| net_err(&init.method, url_str, e.to_string()))?;
-            if (100..200).contains(&status) && status != 101 {
-              info_count += 1;
-              info_bytes = info_bytes.saturating_add(raw_head.len());
-              if info_count > MAX_INFO_RESPONSES || info_bytes > MAX_INFO_HEAD_BYTES {
-                return Err(net_err(&init.method, url_str, "too many informational HTTP responses"));
-              }
-              continue;
-            }
-            return Ok((is_http_11, status, status_text, resp_headers));
-          }
-        };
-        match send_and_read.await {
-          Ok((is_http_11, status, status_text, resp_headers)) => return Ok((io, is_http_11, status, status_text, resp_headers)),
-          Err(err) => {
-            io.close();
-            if reused && attempt == 0 && init.body.is_replayable() {
-              attempt = 1;
-              continue;
-            }
-            return Err(err);
-          }
-        }
-      }
-    };
-    let (io, is_http_11, status, status_text, resp_headers) =
-      run_with_timeout_and_abort(connect_and_head, req_timeout.map(|ms| (Duration::from_millis(ms), ms)), init.signal.as_ref(), &init.method, url_str).await??;
-    if let Err(err) = check_redirect_scheme(init, url, url_str, status, &resp_headers) {
-      io.close();
-      return Err(err);
-    }
-    let is_chunked = match parse_transfer_encoding(resp_headers.get_all("transfer-encoding").iter().map(String::as_str)) {
-      Ok(chunked) => chunked,
-      Err(msg) => {
-        io.close();
-        return Err(net_err(&init.method, url_str, msg));
-      }
-    };
-    let parsed_cl = match parse_content_length(&resp_headers) {
-      Ok(len) => len,
-      Err(msg) => {
-        io.close();
-        return Err(net_err(&init.method, url_str, msg));
-      }
-    };
-    if is_chunked && parsed_cl.is_some() {
-      io.close();
-      return Err(net_err(&init.method, url_str, "conflicting Transfer-Encoding and Content-Length headers"));
-    }
-    let decl_len = if is_chunked { None } else { parsed_cl };
-    let no_body = init.method.eq_ignore_ascii_case("HEAD") || matches!(status, 100..=199 | 204 | 304) || decl_len == Some(0);
-    let resp_close = header_has_token(&resp_headers, "connection", "close") || header_has_token(&resp_headers, "proxy-connection", "close");
-    let resp_upgrade = status == 101 || header_has_token(&resp_headers, "connection", "upgrade") || header_has_token(&resp_headers, "proxy-connection", "upgrade");
-    let resp_keep_alive = is_http_11 || header_has_token(&resp_headers, "connection", "keep-alive") || header_has_token(&resp_headers, "proxy-connection", "keep-alive");
-    let can_reuse = want_keep_alive && !resp_close && !resp_upgrade && resp_keep_alive && (no_body || is_chunked || decl_len.is_some());
-    let ((tx, rx), bt, sig, m_o, u_o) = (mpsc::channel::<Result<NtexBytes, HttpError>>(32), init.body_timeout.filter(|&ms| ms > 0), init.signal.clone(), init.method.clone(), url_str.to_owned());
-    let body_deadline = bt.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
-    let max_body_bytes = init.max_body_bytes;
-    if !no_body {
-      ntex::rt::spawn(async move {
-        let mut remaining = decl_len;
-        let mut chunk_remaining = 0usize;
-        let mut body_bytes_read = 0usize;
-        let mut clean_eof = false;
-        if let (Some(limit), Some(decl)) = (max_body_bytes, decl_len)
-          && decl > limit as u64
-        {
-          let _ = tx.send(Err(HttpError::decode_error("response body exceeded max_body_bytes"))).await;
-          io.close();
-          return;
-        }
-        loop {
-          let timeout_spec = match remaining_deadline(body_deadline, bt, &m_o, &u_o) {
-            Ok(spec) => spec,
-            Err(err) => {
-              let _ = tx.send(Err(err)).await;
-              break;
-            }
-          };
-          let rem_snapshot = remaining;
-          let step = async {
-            if is_chunked {
-              if chunk_remaining == 0 {
-                let line = read_io_line(&io, 4096).await?;
-                let hex_part = line.split_once(';').map_or(line.as_str(), |(sz, _)| sz.trim_end_matches([' ', '\t']));
-                if hex_part.is_empty() || !hex_part.bytes().all(|b| b.is_ascii_hexdigit()) {
-                  return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size")));
-                }
-                let size = usize::from_str_radix(hex_part, 16).map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid chunk size"))?;
-                if size == 0 {
-                  let (mut trailer_lines, mut trailer_bytes) = (0usize, 0usize);
-                  loop {
-                    let trailer = read_io_line(&io, 4096).await?;
-                    if trailer.is_empty() {
-                      break;
-                    }
-                    trailer_lines += 1;
-                    trailer_bytes = trailer_bytes.saturating_add(trailer.len() + 2);
-                    if trailer_lines > MAX_CHUNK_TRAILER_LINES || trailer_bytes > MAX_CHUNK_TRAILER_BYTES {
-                      return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "chunked trailers exceeded limit")));
-                    }
-                  }
-                  return Ok::<_, ProxyReadErr>(None);
-                }
-                if max_body_bytes.is_some_and(|limit| body_bytes_read.saturating_add(size) > limit) {
-                  return Err(ProxyReadErr::Http(HttpError::decode_error("response body exceeded max_body_bytes")));
-                }
-                chunk_remaining = size;
-              }
-              let Some(slice) = read_io_chunk(&io, chunk_remaining.min(STREAM_SLICE_BYTES)).await? else {
-                return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "unexpected EOF in chunked body")));
-              };
-              chunk_remaining -= slice.len();
-              body_bytes_read = body_bytes_read.saturating_add(slice.len());
-              if chunk_remaining == 0 && &read_io_exact(&io, 2).await?[..] != b"\r\n" {
-                return Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::InvalidData, "missing CRLF after chunk data")));
-              }
-              Ok(Some(slice))
-            } else {
-              let cap = match rem_snapshot {
-                Some(0) => return Ok(None),
-                Some(rem) => (rem as usize).min(STREAM_SLICE_BYTES),
-                None => STREAM_SLICE_BYTES,
-              };
-              let Some(c) = read_io_chunk(&io, cap).await? else {
-                return if rem_snapshot.is_some() { Err(ProxyReadErr::Io(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated response body"))) } else { Ok(None) };
-              };
-              body_bytes_read = body_bytes_read.saturating_add(c.len());
-              if max_body_bytes.is_some_and(|limit| body_bytes_read > limit) {
-                return Err(ProxyReadErr::Http(HttpError::decode_error("response body exceeded max_body_bytes")));
-              }
-              Ok(Some(c))
-            }
-          };
-          let next_chunk = run_with_timeout_and_abort(step, timeout_spec, sig.as_ref(), &m_o, &u_o);
-          let closed = tx.closed();
-          futures_util::pin_mut!(next_chunk, closed);
-          let chunk_res = match future::select(next_chunk, closed).await {
-            future::Either::Left((res, _)) => res,
-            future::Either::Right(_) => break,
-          };
-          match chunk_res {
-            Ok(Ok(Some(b))) => {
-              if let Some(rem) = remaining.as_mut() {
-                *rem = rem.saturating_sub(b.len() as u64);
-              }
-              if !b.is_empty() && tx.send(Ok(b)).await.is_err() {
-                break;
-              }
-            }
-            Ok(Ok(None)) => {
-              clean_eof = true;
-              break;
-            }
-            Ok(Err(ProxyReadErr::Io(e))) => {
-              let _ = tx.send(Err(net_err(&m_o, &u_o, e.to_string()))).await;
-              break;
-            }
-            Ok(Err(ProxyReadErr::Http(e))) => {
-              let _ = tx.send(Err(e)).await;
-              break;
-            }
-            Err(e) => {
-              let _ = tx.send(Err(e)).await;
-              break;
-            }
-          }
-        }
-        if clean_eof && can_reuse {
-          checkin_proxy_conn(&proxy_pool, pool_key, io);
-        } else {
-          io.close();
-        }
-      });
-    } else {
-      if can_reuse {
-        checkin_proxy_conn(&proxy_pool, pool_key, io);
-      } else {
-        io.close();
-      }
-      drop(tx);
-    }
-    Ok(response_from_rx(status, status_text, url_str.to_owned(), resp_headers, decl_len, rx))
-  }
-
   #[allow(clippy::too_many_arguments)]
   fn select_client(
-    direct: &Client, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg,
+    direct: &Client, pool: &Rc<RefCell<LruCache<ClientPoolKey, Client>>>, dns: &SsrfDnsCache, url: &Url, init: &FetchInit, wants_close: bool, resolved_pinned: Option<&[SocketAddr]>, tls: &TlsArg,
     tls_digest: Option<[u8; 32]>,
-  ) -> Client {
+  ) -> (Client, Option<ClientPoolKey>) {
     if let Some(proxy) = &init.proxy {
+      let is_https = url.scheme().eq_ignore_ascii_case("https");
       let pinned_vec = if init.block_private_ips { resolved_pinned.map(<[SocketAddr]>::to_vec) } else { None };
       let mk_proxy = |pinned: Option<Vec<SocketAddr>>, tag: &'static str| {
-        build_ntex_client(
-          ProxyConnectConnector {
-            proxy_host: proxy.host.clone(),
-            proxy_port: proxy.port,
-            proxy_auth: proxy.authorization.clone(),
-            sanitized_proxy: proxy.sanitized_url.clone(),
-            pinned,
-            block_private: init.block_private_ips,
-          },
-          tls,
-          tag,
-        )
+        if is_https {
+          build_ntex_client(
+            ProxyConnectConnector {
+              proxy_host: proxy.host.clone(),
+              proxy_port: proxy.port,
+              proxy_auth: proxy.authorization.clone(),
+              sanitized_proxy: proxy.sanitized_url.clone(),
+              pinned,
+              block_private: init.block_private_ips,
+            },
+            tls,
+            tag,
+          )
+        } else {
+          build_plain_ntex_client(HttpProxyConnector { proxy_host: proxy.host.clone(), proxy_port: proxy.port, pinned, block_private: init.block_private_ips }, tag)
+        }
       };
-      if init.keep_alive == Some(false) {
-        return mk_proxy(pinned_vec, "cordis-http-proxy-once");
+      if wants_close || (!is_https && !init.body.is_replayable()) {
+        return (mk_proxy(pinned_vec, "cordis-http-proxy-once"), None);
       }
       let (target_host, target_port, norm_addrs) = if init.block_private_ips {
         let mut addrs = pinned_vec.clone().unwrap_or_default();
         addrs.sort_unstable();
         addrs.dedup();
-        (Some(url.host_str().unwrap_or("").to_ascii_lowercase()), Some(url.port_or_known_default().unwrap_or(443)), addrs)
+        (Some(url.host_str().unwrap_or("").to_ascii_lowercase()), Some(url.port_or_known_default().unwrap_or(if is_https { 443 } else { 80 })), addrs)
       } else {
         (None, None, Vec::new())
       };
       let key = ClientPoolKey::Proxy {
+        is_https,
         proxy_host: proxy.host.to_ascii_lowercase(),
         proxy_port: proxy.port,
         auth_digest: proxy.auth_digest(),
@@ -1242,22 +856,27 @@ mod native {
         addrs: norm_addrs,
         block_private: init.block_private_ips,
         allow_loopback: init.allow_loopback,
-        tls_digest,
+        tls_digest: is_https.then_some(tls_digest).flatten(),
       };
-      return pool_get_or_insert(pool, key, || mk_proxy(pinned_vec, "cordis-http-proxy-connect"));
+      let c = pool_get_or_insert(pool, key.clone(), || mk_proxy(pinned_vec, if is_https { "cordis-http-proxy-connect" } else { "cordis-http-proxy-http" }));
+      return (c, Some(key));
     }
     let mk_direct = |pinned: Option<Vec<SocketAddr>>, block_private: bool, tag: &'static str| {
       build_ntex_client(DirectConnector { dns_cache: dns.clone(), pinned, block_private, allow_loopback: init.allow_loopback }, tls, tag)
     };
     if resolved_pinned.is_none() && !init.block_private_ips {
+      if wants_close {
+        return (mk_direct(None, false, "cordis-http-direct-once"), None);
+      }
       let Some(digest) = tls_digest else {
-        return direct.clone();
+        return (direct.clone(), None);
       };
-      return pool_get_or_insert(pool, ClientPoolKey::TlsOnly(digest), || mk_direct(None, false, "cordis-http-direct-tls"));
+      let key = ClientPoolKey::TlsOnly(digest);
+      return (pool_get_or_insert(pool, key.clone(), || mk_direct(None, false, "cordis-http-direct-tls")), Some(key));
     }
     let pinned_vec = resolved_pinned.map(<[SocketAddr]>::to_vec);
-    if init.keep_alive == Some(false) {
-      return mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-once");
+    if wants_close {
+      return (mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-once"), None);
     }
     let mut norm_addrs = pinned_vec.clone().unwrap_or_default();
     norm_addrs.sort_unstable();
@@ -1270,7 +889,7 @@ mod native {
       allow_loopback: init.allow_loopback,
       tls_digest,
     };
-    pool_get_or_insert(pool, key, || mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned"))
+    (pool_get_or_insert(pool, key.clone(), || mk_direct(pinned_vec, init.block_private_ips, "cordis-http-direct-pinned")), Some(key))
   }
 
   async fn run_with_timeout_and_abort<F: Future<Output = T>, T>(fut: F, timeout_spec: Option<(Duration, u64)>, sig: Option<&crate::types::AbortSignal>, m: &str, u: &str) -> Result<T, HttpError> {
