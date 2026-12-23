@@ -394,3 +394,211 @@ fn circular_dependency_and_aborted_errors_round_trip_through_postcard() {
         postcard::from_bytes(&aborted_bytes).expect("deserialize Aborted");
     assert_eq!(decoded_aborted, CoreError::aborted());
 }
+
+#[tokio::test]
+async fn try_replace_and_batch_preserve_live_provisions_for_dynamic_providers() {
+    let root = Context::new();
+    let a_unloads = Arc::new(AtomicUsize::new(0));
+    let b_unloads = Arc::new(AtomicUsize::new(0));
+
+    let a_unloads_cb = Arc::clone(&a_unloads);
+    let comp_a_v1 = Component::new(move |ctx| {
+        ctx.provide_named("dyn_a", Arc::new("a_v1"))?;
+        let counter = Arc::clone(&a_unloads_cb);
+        Ok(EffectOutput::sync(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }))
+    })
+    .with_name("DynA");
+
+    let b_unloads_cb = Arc::clone(&b_unloads);
+    let comp_b_v1 = Component::new(move |ctx| {
+        ctx.provide_named("dyn_b", Arc::new("b_v1"))?;
+        let counter = Arc::clone(&b_unloads_cb);
+        Ok(EffectOutput::sync(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }))
+    })
+    .with_name("DynB")
+    .with_inject(["dyn_a"]);
+
+    let fiber_a = root.use_component(comp_a_v1.clone()).unwrap();
+    let fiber_b = root.use_component(comp_b_v1.clone()).unwrap();
+    fiber_a.await_active().await.unwrap();
+    fiber_b.await_active().await.unwrap();
+
+    // 1. Single `try_replace`: making dynamic DynA inject "dyn_b" closes DynA -> DynB -> DynA.
+    let comp_a_bad = Component::new(|ctx| {
+        ctx.provide_named("dyn_a", Arc::new("a_bad"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DynA")
+    .with_inject(["dyn_b"]);
+
+    let err = root
+        .components()
+        .try_replace(&comp_a_v1, comp_a_bad.clone())
+        .expect_err("expected try_replace circular dependency error for dynamic provider");
+    match err.kind() {
+        CoreErrorKind::Fiber(fe) => {
+            assert_eq!(fe.code, FiberErrorCode::CircularDependency);
+            assert_eq!(
+                fe.cycle,
+                Some(vec![
+                    "DynA".to_owned(),
+                    "DynB".to_owned(),
+                    "DynA".to_owned(),
+                ])
+            );
+        }
+        other => panic!("expected CircularDependency, got {other:?}"),
+    }
+    assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
+    assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fiber_a.state(), FiberState::Active);
+    assert_eq!(fiber_b.state(), FiberState::Active);
+    assert_eq!(
+        *root.service_named::<&'static str>("dyn_a").unwrap(),
+        "a_v1"
+    );
+
+    // 2. Mutual `try_replace_batch`: circular pair of dynamic providers is rejected atomically.
+    let comp_b_bad = Component::new(|ctx| {
+        ctx.provide_named("dyn_b", Arc::new("b_bad"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DynB")
+    .with_inject(["dyn_a"]);
+
+    let batch_err = root
+        .components()
+        .try_replace_batch([
+            (comp_a_v1.clone(), comp_a_bad),
+            (comp_b_v1.clone(), comp_b_bad),
+        ])
+        .expect_err("expected try_replace_batch circular dependency error for dynamic providers");
+    assert!(matches!(
+        batch_err.kind(),
+        CoreErrorKind::Fiber(fe) if fe.code == FiberErrorCode::CircularDependency
+    ));
+    assert_eq!(a_unloads.load(Ordering::SeqCst), 0);
+    assert_eq!(b_unloads.load(Ordering::SeqCst), 0);
+    assert_eq!(fiber_a.state(), FiberState::Active);
+    assert_eq!(fiber_b.state(), FiberState::Active);
+
+    // 3. Acyclic `try_replace_batch`: flipping dependency direction (DynA -> dyn_b, DynB has no inject) succeeds.
+    let comp_a_v2 = Component::new(|ctx| {
+        ctx.provide_named("dyn_a", Arc::new("a_v2"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DynA")
+    .with_inject(["dyn_b"]);
+
+    let comp_b_v2 = Component::new(|ctx| {
+        ctx.provide_named("dyn_b", Arc::new("b_v2"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("DynB");
+
+    let replaced = root
+        .components()
+        .try_replace_batch([(comp_a_v1, comp_a_v2), (comp_b_v1, comp_b_v2)])
+        .unwrap();
+    assert_eq!(replaced.len(), 2);
+
+    fiber_b.await_active().await.unwrap();
+    fiber_a.await_active().await.unwrap();
+    assert_eq!(
+        *root.service_named::<&'static str>("dyn_a").unwrap(),
+        "a_v2"
+    );
+    assert_eq!(
+        *root.service_named::<&'static str>("dyn_b").unwrap(),
+        "b_v2"
+    );
+}
+
+#[tokio::test]
+async fn try_replace_static_provider_clearing_provide_does_not_inherit_stale_live_provisions() {
+    let root = Context::new();
+
+    let comp_a_v1 = Component::new(|ctx| {
+        ctx.provide_named("svc_a", Arc::new("a_v1"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("StaticA")
+    .with_provide(["svc_a"]);
+
+    let comp_b = Component::new(|ctx| {
+        ctx.provide_named("svc_b", Arc::new("b_v1"))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("StaticB")
+    .with_provide(["svc_b"])
+    .with_inject(["svc_a"]);
+
+    let fiber_a = root.use_component(comp_a_v1.clone()).unwrap();
+    let fiber_b = root.use_component(comp_b).unwrap();
+    fiber_a.await_active().await.unwrap();
+    fiber_b.await_active().await.unwrap();
+
+    // Replacing StaticA (which statically declared `svc_a`) with a new component that clears
+    // `with_provide` (no longer provides `svc_a`) and injects `svc_b` must NOT inherit stale
+    // live `svc_a` as a false-positive cycle.
+    let comp_a_v2 = Component::new(|_| Ok(EffectOutput::None))
+        .with_name("StaticA")
+        .with_inject(["svc_b"]);
+
+    let replaced = root
+        .components()
+        .try_replace(&comp_a_v1, comp_a_v2)
+        .expect("clearing static with_provide must not inherit stale live provisions");
+    assert_eq!(replaced.len(), 1);
+}
+
+#[tokio::test]
+async fn try_replace_dynamic_providers_in_isolated_realms_do_not_false_positive() {
+    let root = Context::new();
+    let realm1 = root
+        .isolate_named("iso_a", None)
+        .isolate_named("iso_b", None);
+    let realm2 = root
+        .isolate_named("iso_a", None)
+        .isolate_named("iso_b", None);
+
+    let comp_a_v1 = Component::new(|ctx| {
+        ctx.provide_named("iso_a", Arc::new(1u32))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("IsoDynA");
+
+    let comp_b = Component::new(|ctx| {
+        ctx.provide_named("iso_b", Arc::new(2u32))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("IsoDynB")
+    .with_inject(["iso_a"]);
+
+    // Put IsoDynA in realm1 and IsoDynB in realm2 (with its own iso_a provider in realm2).
+    realm2.provide_named("iso_a", Arc::new(10u32)).unwrap();
+    let fa = realm1.use_component(comp_a_v1.clone()).unwrap();
+    let fb = realm2.use_component(comp_b).unwrap();
+    fa.await_active().await.unwrap();
+    fb.await_active().await.unwrap();
+
+    // Replacing IsoDynA in realm1 to inject iso_b does not cycle with IsoDynB in realm2.
+    let comp_a_v2 = Component::new(|ctx| {
+        ctx.provide_named("iso_a", Arc::new(3u32))?;
+        Ok(EffectOutput::None)
+    })
+    .with_name("IsoDynA")
+    .with_inject(["iso_b"]);
+
+    let replaced = root
+        .components()
+        .try_replace(&comp_a_v1, comp_a_v2)
+        .expect("isolated realms must not trigger false-positive dynamic cycles");
+    assert_eq!(replaced.len(), 1);
+}
