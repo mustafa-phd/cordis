@@ -626,7 +626,6 @@ pub(crate) fn run_frontmatter(
                             .ok_or_else(|| ib("for-loop iterator stack underflow", sp))?;
                         if let Some(val) = cur.pop() {
                             b.charge_loop_iteration(sp)?;
-                            b.charge_alloc(val.alloc_weight_capped(b.remaining_allocations()), sp)?;
                             if env.scopes.len() - base_scopes >= b.limits().max_depth {
                                 return Err(TemplateError::vm(
                                     VmErrorKind::DepthExceeded {
@@ -679,6 +678,47 @@ pub(crate) fn eval_script_truthy(
 ) -> Result<bool, TemplateError> {
     Ok(eval_script_val(s, env, frames, h, b)?.is_truthy())
 }
+fn bounded_ref_map_keys(
+    m: &HashMap<String, TemplateValue>,
+    b: &mut VmBudget,
+    sp: SourceSpan,
+) -> Result<Vec<TemplateValue>, TemplateError> {
+    if m.is_empty() {
+        return Ok(Vec::new());
+    }
+    b.charge_alloc(m.len(), sp)?;
+    let cap = b.limits().max_loop_iterations.saturating_add(1);
+    let mut ks: Vec<&str> = m.keys().map(String::as_str).collect();
+    if ks.len() > cap {
+        ks.select_nth_unstable(cap - 1);
+        ks.truncate(cap);
+    }
+    ks.sort_unstable();
+    let mut out = Vec::with_capacity(ks.len().min(b.remaining_allocations()));
+    for k in ks {
+        b.charge_alloc(k.len().max(1), sp)?;
+        out.push(TemplateValue::String(k.to_owned()));
+    }
+    Ok(out)
+}
+fn bounded_owned_map_keys(
+    m: HashMap<String, TemplateValue>,
+    b: &mut VmBudget,
+    sp: SourceSpan,
+) -> Result<Vec<TemplateValue>, TemplateError> {
+    if m.is_empty() {
+        return Ok(Vec::new());
+    }
+    b.charge_alloc(m.len(), sp)?;
+    let cap = b.limits().max_loop_iterations.saturating_add(1);
+    let mut ks: Vec<String> = m.into_keys().collect();
+    if ks.len() > cap {
+        ks.select_nth_unstable(cap - 1);
+        ks.truncate(cap);
+    }
+    ks.sort_unstable();
+    Ok(ks.into_iter().map(TemplateValue::String).collect())
+}
 pub(crate) fn eval_script_iterable<'a>(
     s: &'a CompiledScript,
     env: &'a EvalEnv<'a>,
@@ -691,21 +731,9 @@ pub(crate) fn eval_script_iterable<'a>(
         Val::Ref(TemplateValue::List(xs)) => Ok(IterSlice::Ref(xs.as_slice())),
         Val::Own(TemplateValue::List(xs)) => Ok(IterSlice::Own(xs)),
         Val::Ref(TemplateValue::Map(m)) | Val::MapRef(m) => {
-            let mut ks: Vec<_> = m.keys().cloned().collect();
-            ks.sort_unstable();
-            b.charge_alloc(ks.len(), span)?;
-            Ok(IterSlice::Own(
-                ks.into_iter().map(TemplateValue::String).collect(),
-            ))
+            Ok(IterSlice::Own(bounded_ref_map_keys(m, b, span)?))
         }
-        Val::Own(TemplateValue::Map(m)) => {
-            let mut ks: Vec<_> = m.into_keys().collect();
-            ks.sort_unstable();
-            b.charge_alloc(ks.len(), span)?;
-            Ok(IterSlice::Own(
-                ks.into_iter().map(TemplateValue::String).collect(),
-            ))
-        }
+        Val::Own(TemplateValue::Map(m)) => Ok(IterSlice::Own(bounded_owned_map_keys(m, b, span)?)),
         other => Err(tm(
             format!("cannot iterate over {}", other.type_name()),
             span,
@@ -766,6 +794,16 @@ impl<'a> Lex<'a> {
         }
         ch
     }
+    fn bump_char(&mut self) -> Option<char> {
+        let ch = self.s[self.i..].chars().next()?;
+        self.i += ch.len_utf8();
+        if ch == '\n' {
+            (self.l, self.c) = (self.l + 1, 1);
+        } else {
+            self.c += 1;
+        }
+        Some(ch)
+    }
     fn take(&mut self, p: fn(u8) -> bool) -> &'a str {
         let st = self.i;
         while self.i < self.b.len() && p(self.b[self.i]) {
@@ -806,37 +844,36 @@ impl<'a> Lex<'a> {
             let k = match ch {
                 b'"' | b'\'' => {
                     let (q, mut s, mut ok) = (self.bump(), String::new(), false);
+                    let mut seg = self.i;
                     while self.i < self.b.len() {
-                        let x = self.bump();
+                        let x = self.b[self.i];
                         if x == q {
+                            s.push_str(&self.s[seg..self.i]);
+                            self.bump();
                             ok = true;
                             break;
                         }
                         if x == b'\\' {
-                            if self.i >= self.b.len() {
+                            s.push_str(&self.s[seg..self.i]);
+                            self.bump();
+                            let Some(esc) = self.bump_char() else {
                                 return Err(pe("unterminated string escape", cur_sp));
-                            }
-                            s.push(match self.bump() {
-                                b'n' => '\n',
-                                b'r' => '\r',
-                                b't' => '\t',
-                                b'\\' => '\\',
-                                b'"' => '"',
-                                b'\'' => '\'',
-                                b'0' => '\0',
-                                o => o as char,
+                            };
+                            s.push(match esc {
+                                'n' => '\n',
+                                'r' => '\r',
+                                't' => '\t',
+                                '\\' => '\\',
+                                '"' => '"',
+                                '\'' => '\'',
+                                '0' => '\0',
+                                o => o,
                             });
+                            seg = self.i;
                         } else if x < 0x80 {
-                            s.push(x as char);
-                        } else {
-                            let u = self.s[self.i - 1..]
-                                .chars()
-                                .next()
-                                .ok_or_else(|| pe("invalid utf-8", cur_sp))?;
-                            for _ in 1..u.len_utf8() {
-                                self.bump();
-                            }
-                            s.push(u);
+                            self.bump();
+                        } else if self.bump_char().is_none() {
+                            return Err(pe("invalid utf-8", cur_sp));
                         }
                     }
                     if !ok {
@@ -1612,20 +1649,26 @@ fn run_segment<'a>(
                 }
                 let cap = b.limits().max_loop_iterations.saturating_add(1);
                 let items = match iter_v {
-                    Val::Ref(TemplateValue::List(xs)) => xs.iter().take(cap).cloned().collect(),
-                    Val::Own(TemplateValue::List(xs)) => xs.into_iter().take(cap).collect(),
+                    Val::Ref(TemplateValue::List(xs)) => {
+                        let n = xs.len().min(cap);
+                        let mut out = Vec::with_capacity(n.min(b.remaining_allocations()));
+                        for item in xs.iter().take(n) {
+                            b.charge_alloc(
+                                item.alloc_weight_capped(b.remaining_allocations()),
+                                sp,
+                            )?;
+                            out.push(item.clone());
+                        }
+                        out
+                    }
+                    Val::Own(TemplateValue::List(mut xs)) => {
+                        xs.truncate(cap);
+                        xs
+                    }
                     Val::Ref(TemplateValue::Map(m)) | Val::MapRef(m) => {
-                        let mut ks: Vec<_> = m.keys().cloned().collect();
-                        ks.sort_unstable();
-                        b.charge_alloc(ks.len().max(1), sp)?;
-                        ks.into_iter().map(TemplateValue::String).collect()
+                        bounded_ref_map_keys(m, b, sp)?
                     }
-                    Val::Own(TemplateValue::Map(m)) => {
-                        let mut ks: Vec<_> = m.into_keys().collect();
-                        ks.sort_unstable();
-                        b.charge_alloc(ks.len().max(1), sp)?;
-                        ks.into_iter().map(TemplateValue::String).collect()
-                    }
+                    Val::Own(TemplateValue::Map(m)) => bounded_owned_map_keys(m, b, sp)?,
                     other => {
                         return Err(tm(format!("cannot iterate over {}", other.type_name()), sp));
                     }

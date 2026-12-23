@@ -797,3 +797,183 @@ fn deserialized_malformed_bytecode_is_rejected_with_invalid_bytecode() {
         "expected mutated bytecode payload to trigger VmErrorKind::InvalidBytecode"
     );
 }
+
+#[test]
+fn lex_string_literals_handle_utf8_and_escaped_multibyte_chars_without_panicking() {
+    let env = HashMap::new();
+    let hosts = HostRegistry::new();
+    let limits = VmLimits::default();
+
+    let eval = |expr: &str| eval_expression(expr, &env, &hosts, &limits);
+
+    assert_eq!(eval("\"a\\éb\"").unwrap(), TemplateValue::from("aéb"));
+    assert_eq!(eval("\"\\中\\🦀\"").unwrap(), TemplateValue::from("中🦀"));
+    assert_eq!(
+        eval("'caf\\é\\n\\🦀'").unwrap(),
+        TemplateValue::from("café\n🦀")
+    );
+    assert_eq!(
+        eval("\"日本語🦀café\"").unwrap(),
+        TemplateValue::from("日本語🦀café")
+    );
+    assert_eq!(
+        eval("\"\\n\\r\\t\\\\\\\"\\'\\0\"").unwrap(),
+        TemplateValue::from("\n\r\t\\\"'\0")
+    );
+
+    // Unterminated escape must return a parse error without panicking
+    assert!(compile_expression("\"abc\\", SourceSpan::new(1, 1, 0), &limits).is_err());
+
+    // Frontmatter string literals with escaped multi-byte UTF-8 characters
+    let tpl = "---\nconst a = \"héllo \\🦀 \\中\";\nconst b = 'caf\\é';\n---\n<p>{a}|{b}</p>";
+    let compiled = TemplateCompiler::new().compile(tpl).expect("compile");
+    let html = render_to_string(&compiled, &env, &RenderContext::new()).expect("render");
+    assert_eq!(html, "<p>héllo 🦀 中|café</p>");
+}
+
+#[test]
+fn for_init_and_for_next_enforce_pre_clone_alloc_bounds_without_double_charging() {
+    let compiler = TemplateCompiler::new();
+    let tpl = "---\nlet n = 0;\nfor item in items {\n  n = n + 1;\n}\n---\n<p>{n}</p>";
+    let compiled = compiler
+        .compile_with_props(tpl, PropSchema::new().with_prop("items"))
+        .expect("compile");
+
+    // Borrowed list: 2 strings of 50 bytes each (total weight = 100)
+    let items = vec![
+        TemplateValue::from("a".repeat(50)),
+        TemplateValue::from("b".repeat(50)),
+    ];
+    let props = HashMap::from([("items".to_owned(), TemplateValue::List(items))]);
+
+    // Budget smaller than borrowed list byte weight must fail with AllocationLimitExceeded
+    let tight_ctx = RenderContext::new().with_limits(VmLimits {
+        max_allocations: 80,
+        ..VmLimits::default()
+    });
+    let err = render_to_string(&compiled, &props, &tight_ctx).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            TemplateError::Vm {
+                kind: VmErrorKind::AllocationLimitExceeded { limit: 80 },
+                ..
+            }
+        ),
+        "expected AllocationLimitExceeded(80), got {err:?}"
+    );
+
+    // Single-charge budget (110, well below 200 double-charge) must succeed without double-charging in ForNext
+    let exact_ctx = RenderContext::new().with_limits(VmLimits {
+        max_allocations: 110,
+        ..VmLimits::default()
+    });
+    let html = render_to_string(&compiled, &props, &exact_ctx)
+        .expect("single-charge allocation budget should not be double-charged in ForNext");
+    assert_eq!(html, "<p>2</p>");
+
+    // Owned list literal moves without cloning and enforces max_loop_iterations
+    let owned_tpl = "---\nlet n = 0;\nfor x in [1, 2, 3, 4] {\n  n = n + x;\n}\n---\n<p>{n}</p>";
+    let owned_compiled = compiler.compile(owned_tpl).expect("compile owned list");
+    let loop_ctx = RenderContext::new().with_limits(VmLimits {
+        max_loop_iterations: 3,
+        ..VmLimits::default()
+    });
+    let loop_err = render_to_string(&owned_compiled, &HashMap::new(), &loop_ctx).unwrap_err();
+    assert!(
+        matches!(
+            loop_err,
+            TemplateError::Vm {
+                kind: VmErrorKind::LoopLimitExceeded { limit: 3 },
+                ..
+            }
+        ),
+        "expected LoopLimitExceeded(3), got {loop_err:?}"
+    );
+}
+
+#[test]
+fn map_iteration_in_for_init_and_each_enforces_alloc_and_bounded_loop_limits() {
+    let compiler = TemplateCompiler::new();
+    let fm_tpl = "---\nlet out = \"\";\nfor k in data {\n  out = out + k;\n}\n---\n<p>{out}</p>";
+    let fm_compiled = compiler
+        .compile_with_props(fm_tpl, PropSchema::new().with_prop("data"))
+        .expect("compile frontmatter map loop");
+
+    let each_tpl = "<p>{#each data as k}{k}{/each}</p>";
+    let each_compiled = compiler
+        .compile_with_props(each_tpl, PropSchema::new().with_prop("data"))
+        .expect("compile each map loop");
+
+    // 40 keys of 50 bytes each => total key bytes = 2,000
+    let mut big_map = HashMap::new();
+    for i in 0..40 {
+        let key = format!("k{i:02}_{}", "x".repeat(46));
+        assert_eq!(key.len(), 50);
+        big_map.insert(key, TemplateValue::Int(i));
+    }
+    let props = HashMap::from([("data".to_owned(), TemplateValue::Map(big_map))]);
+
+    // 1. Tight byte budget (100) must trip AllocationLimitExceeded in both ForInit and {#each}
+    let alloc_ctx = RenderContext::new().with_limits(VmLimits {
+        max_loop_iterations: 100,
+        max_allocations: 100,
+        ..VmLimits::default()
+    });
+    for (label, tpl) in [("ForInit", &fm_compiled), ("Each", &each_compiled)] {
+        let err = render_to_string(tpl, &props, &alloc_ctx).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TemplateError::Vm {
+                    kind: VmErrorKind::AllocationLimitExceeded { limit: 100 },
+                    ..
+                }
+            ),
+            "{label}: expected AllocationLimitExceeded(100), got {err:?}"
+        );
+    }
+
+    // 2. With max_loop_iterations = 2, only cap = 3 keys are cloned (40 index + 3*50 = 190 bytes),
+    //    well under max_allocations = 400 (whereas cloning all 40 keys would need 2,040 bytes).
+    //    Both ForInit and {#each} must therefore hit LoopLimitExceeded(2), proving bounded selection.
+    let bounded_ctx = RenderContext::new().with_limits(VmLimits {
+        max_loop_iterations: 2,
+        max_allocations: 400,
+        ..VmLimits::default()
+    });
+    for (label, tpl) in [("ForInit", &fm_compiled), ("Each", &each_compiled)] {
+        let err = render_to_string(tpl, &props, &bounded_ctx).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                TemplateError::Vm {
+                    kind: VmErrorKind::LoopLimitExceeded { limit: 2 },
+                    ..
+                }
+            ),
+            "{label}: expected LoopLimitExceeded(2) with bounded key cloning, got {err:?}"
+        );
+    }
+
+    // 3. Owned map literal in both frontmatter `for` and `{#each}` iterates in sorted order
+    //    and enforces max_loop_iterations.
+    let owned_each = compiler
+        .compile("<p>{#each { c: 3, a: 1, b: 2 } as k}{k},{/each}</p>")
+        .expect("compile owned map each");
+    let ok_html = render_to_string(&owned_each, &HashMap::new(), &RenderContext::new())
+        .expect("render owned map each");
+    assert_eq!(ok_html, "<p>a,b,c,</p>");
+
+    let owned_loop_err = render_to_string(&owned_each, &HashMap::new(), &bounded_ctx).unwrap_err();
+    assert!(
+        matches!(
+            owned_loop_err,
+            TemplateError::Vm {
+                kind: VmErrorKind::LoopLimitExceeded { limit: 2 },
+                ..
+            }
+        ),
+        "expected LoopLimitExceeded(2) for owned map each, got {owned_loop_err:?}"
+    );
+}

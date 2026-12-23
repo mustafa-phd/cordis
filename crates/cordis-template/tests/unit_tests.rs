@@ -6,7 +6,9 @@ use cordis_core::integrity::blake3_hash;
 use cordis_ssr::decode_island_props;
 use cordis_template::TemplateCache;
 use cordis_template::error::SourceSpan;
-use cordis_template::ir::{CompiledTemplate, ComponentLibrary, IrOp, PropSchema, TemplateCompiler};
+use cordis_template::ir::{
+    AttrSanitizer, CompiledTemplate, ComponentLibrary, IrOp, PropSchema, TemplateCompiler,
+};
 use cordis_template::parser::{derive_scope_attr, scope_css};
 use cordis_template::render::{RenderContext, render_to_string, render_to_string_async};
 use cordis_template::value::TemplateValue;
@@ -811,4 +813,91 @@ fn parser_incremental_span_cursor_matches_from_offset_across_frontmatter_utf8_cr
         big_loops[0],
         SourceSpan::from_offset(&big, big.find("#each items").unwrap())
     );
+}
+
+#[test]
+fn raw_tag_handles_multibyte_utf8_in_style_and_script_without_panicking() {
+    let compiler = TemplateCompiler::new();
+    let style_body = "/* 日本語コメント café 🦀 </stylex> */\n.card::after { content: \"🚀\"; }";
+    let script_body = "const msg = \"こんにちは café 🦀 < 2\"; console.log(msg);";
+    let tpl = format!("<style is:inline>{style_body}</STYLE \t\n ><script>{script_body}</SCRIPT >");
+
+    let compiled = compiler.compile(&tpl).expect("compile utf-8 raw tags");
+    let html = render_to_string(&compiled, &HashMap::new(), &RenderContext::new()).expect("render");
+    assert!(
+        html.contains(cordis_template::escape_style(style_body).as_ref()),
+        "expected exact style body in `{html}`"
+    );
+    assert!(
+        html.contains("/* 日本語コメント café 🦀 "),
+        "expected exact utf-8 comment in `{html}`"
+    );
+    assert!(
+        html.contains(".card::after { content: \"🚀\"; }"),
+        "expected exact utf-8 css rule in `{html}`"
+    );
+    assert!(
+        html.contains(script_body),
+        "expected exact script body in `{html}`"
+    );
+
+    let unclosed = "<style>/* 日本語 🦀 */ body { color: red; }";
+    assert!(
+        compiler.compile(unclosed).is_err(),
+        "unclosed utf-8 style tag should return Err without panicking"
+    );
+}
+
+#[test]
+fn interpolated_srcset_sanitizes_unsafe_static_prefixes_and_cross_boundary_schemes() {
+    assert!(AttrSanitizer::Url.requires_full_value());
+    assert!(AttrSanitizer::Srcset.requires_full_value());
+    assert!(!AttrSanitizer::Plain.requires_full_value());
+
+    let compiler = TemplateCompiler::new();
+    let schema = PropSchema::new()
+        .with_prop("payload")
+        .with_prop("img")
+        .with_prop("tail")
+        .with_prop("cls");
+
+    let tpl = concat!(
+        "<img srcset=\"javascript:{payload} 1x, https://cdn.example.com/{img} 2x\">",
+        "<img srcset=\"//evil.com/{img} 1x, /local/{img} 2x\">",
+        "<img srcset=\"java{tail} 1x, https://safe.example.com/{img} 2x\">",
+        "<div class=\"prefix-{cls}\"></div>"
+    );
+    let compiled = compiler
+        .compile_with_props(tpl, schema)
+        .expect("compile interpolated srcset");
+
+    // Plain interpolated attribute should still stream part-by-part (static prefix in StaticHtml)
+    let has_plain_static_prefix = compiled
+        .ops
+        .iter()
+        .any(|op| matches!(op, IrOp::StaticHtml(s) if s.contains("class=\"prefix-")));
+    assert!(
+        has_plain_static_prefix,
+        "expected Plain interpolated attribute to stream static prefix without coalescing"
+    );
+
+    let props = HashMap::from([
+        ("payload".to_owned(), TemplateValue::from("alert(1)")),
+        ("img".to_owned(), TemplateValue::from("hero.png")),
+        ("tail".to_owned(), TemplateValue::from("script:alert(2)")),
+        ("cls".to_owned(), TemplateValue::from("active")),
+    ]);
+    let html = render_to_string(&compiled, &props, &RenderContext::new()).expect("render");
+    assert!(
+        !html.contains("javascript:"),
+        "javascript: scheme must be stripped from interpolated srcset: {html}"
+    );
+    assert!(
+        !html.contains("//evil.com/"),
+        "protocol-relative URL must be stripped from interpolated srcset: {html}"
+    );
+    assert!(html.contains("https://cdn.example.com/hero.png 2x"));
+    assert!(html.contains("/local/hero.png 2x"));
+    assert!(html.contains("https://safe.example.com/hero.png 2x"));
+    assert!(html.contains("class=\"prefix-active\""));
 }

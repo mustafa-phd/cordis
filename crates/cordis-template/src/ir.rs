@@ -474,6 +474,11 @@ pub enum AttrSanitizer {
     Url,
     Srcset,
 }
+impl AttrSanitizer {
+    pub const fn requires_full_value(self) -> bool {
+        matches!(self, Self::Url | Self::Srcset)
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct PropSchema {
@@ -1154,7 +1159,7 @@ impl<'a> Parser<'a> {
                         return Err(ce(format!("disallowed unsafe HTML attribute `{n}`"), sp));
                     }
                     Self::push(ops, &format!(" {n}=\""));
-                    if san == AttrSanitizer::Url {
+                    if san.requires_full_value() {
                         ops.push(IrOp::AttrExpr {
                             name: n,
                             expr: self.interp_expr(parts, sp)?,
@@ -1584,11 +1589,22 @@ impl<'a> Parser<'a> {
         let body = if self_close {
             String::new()
         } else {
-            let (bst, close, mut j, mut found) = (self.i, format!("</{tag}"), self.i, None);
-            while j + close.len() < self.b.len() {
-                if self.src[j..j + close.len()].eq_ignore_ascii_case(&close) {
-                    let k = j + close.len() + self.src[j + close.len()..].len()
-                        - self.src[j + close.len()..].trim_start().len();
+            let (bst, tag_b, mut j, mut found) = (self.i, tag.as_bytes(), self.i, None);
+            let close_len = 2 + tag_b.len();
+            while j + close_len < self.b.len() {
+                let Some(rel) = self.b[j..].iter().position(|&c| c == b'<') else {
+                    break;
+                };
+                j += rel;
+                if j + close_len >= self.b.len() {
+                    break;
+                }
+                if self.b[j + 1] == b'/' && self.b[j + 2..j + close_len].eq_ignore_ascii_case(tag_b)
+                {
+                    let mut k = j + close_len;
+                    while k < self.b.len() && self.b[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
                     if self.b.get(k) == Some(&b'>') {
                         found = Some((j, k + 1));
                         break;
