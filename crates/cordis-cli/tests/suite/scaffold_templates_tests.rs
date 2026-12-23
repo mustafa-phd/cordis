@@ -143,7 +143,9 @@ fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin(
     assert!(yml.contains(&format!("profile: {expected_profile}")), "{} cordis.yml must set profile: {expected_profile}", tpl.name());
 
     for file in tpl.files() {
-      for forbidden in ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen", "cordis:plugin@0.1.0", "decode_plugin_config", "decodePluginConfig"] {
+      for forbidden in
+        ["wasm-bindgen", "wasm_bindgen", "js-sys", "serde-wasm-bindgen", "cordis:plugin@0.1.0", "decode_plugin_config", "decodePluginConfig", "TestHarness", "cordis_package_sdk::testing"]
+      {
         assert!(!file.contents.contains(forbidden), "{} file {} must not reference {forbidden}", tpl.name(), file.path);
       }
     }
