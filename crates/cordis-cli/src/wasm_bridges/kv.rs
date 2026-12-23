@@ -103,6 +103,26 @@ impl KvStore {
     keys.sort();
     keys
   }
+
+  pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
+    let now = Instant::now();
+    let mut g = lock(&self.inner);
+    g.purge_expired(now);
+    let Some(bucket) = g.stores.get(store) else {
+      return Ok(Vec::new());
+    };
+    let mut used = 0usize;
+    let mut keys = Vec::new();
+    for k in bucket.keys().filter(|k| prefix.is_none_or(|p| k.starts_with(p))) {
+      used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({max_bytes} bytes)"))?;
+      if used > max_bytes {
+        return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
+      }
+      keys.push(k.clone());
+    }
+    keys.sort();
+    Ok(keys)
+  }
 }
 
 pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
@@ -143,12 +163,12 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
     "list_keys" => {
       let req: KvListKeysRequest = decode_rpc(&payload)?;
       caller.check_kv_store(&req.store)?;
-      encode_rpc(&KvListKeysResponse { keys: store.list_keys(&req.store, None) })
+      encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, caller.max_payload_bytes())? })
     }
     "list_keys_prefix" => {
       let req: KvListKeysPrefixRequest = decode_rpc(&payload)?;
       caller.check_kv_store(&req.store)?;
-      encode_rpc(&KvListKeysResponse { keys: store.list_keys(&req.store, Some(req.prefix.as_str())) })
+      encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), caller.max_payload_bytes())? })
     }
     other => Err(format!("unknown kv method \"{other}\"")),
   })

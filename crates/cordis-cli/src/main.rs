@@ -85,7 +85,10 @@ mod app {
       }
       Ok(CliAction::Info(o)) => match o.graph {
         Some(gf) => emit_graph("info", &o.config_path, gf),
-        None => emit_report("info", o.json, &collect_info(&o), format_info, false),
+        None => {
+          let report = try_collect_info(&o).unwrap_or_else(|e| die("info", e));
+          emit_report("info", o.json, &report, format_info, false);
+        }
       },
       Ok(CliAction::Check(o)) => {
         let r = run_check(&o);

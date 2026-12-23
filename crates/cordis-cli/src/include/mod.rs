@@ -23,12 +23,13 @@ pub use cordis_spec::GROUP_NAME;
 pub use cordis_spec::value::{ConfigObject, ConfigValue, PathSegment};
 pub use parse::{
   DECL_RESERVED_FIELDS, DEFAULT_ENV_SEPARATOR, DiffLeaf, EnvLookup, InterpolateEnvResponse, InterpolationIssue, InvalidModeError, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH,
-  PRECEDENCE_BASE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE, PRECEDENCE_PATCH, ParsedDocument, PatchOptions, PatchResult, ProvenanceSnapshot, ProvenanceSource,
-  ValueProvenance, YamlError, apply_patches, bind_prefixed_env, coerce_env_scalar, collect_diff_leaves, dump_yaml, format_yaml_errors, interpolate_env, interpolate_env_with, lookup_config_key,
-  lookup_config_key_with_paths, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_core_scalar, resolve_overlay_paths, validate_mode_name,
+  PRECEDENCE_BASE, PRECEDENCE_CLI_OVERRIDE, PRECEDENCE_ENV_INTERPOLATION, PRECEDENCE_ENV_PREFIXED, PRECEDENCE_OVERLAY_BASE, PRECEDENCE_PATCH, ParsedDocument, PatchOptions, PatchResult,
+  ProvenanceSnapshot, ProvenanceSource, ValueProvenance, YamlError, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, collect_diff_leaves, dump_yaml, format_yaml_errors,
+  interpolate_env, interpolate_env_with, lookup_config_key, lookup_config_key_with_paths, overlay_layers_to_patches, parse_overlay_yaml, parse_yaml, resolve_core_scalar, resolve_overlay_paths,
+  validate_mode_name,
 };
 #[cfg(not(target_arch = "wasm32"))]
-pub use parse::{ResolvedConfig, build_cli_config_override_patches, env_origins_for_path, lookup_winning_file, resolve_config_sync};
+pub use parse::{ResolvedConfig, env_origins_for_path, lookup_winning_file, resolve_config_sync};
 pub use wasm::decl_wasm_manifest_schema;
 #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
 pub use wasm::{ActiveWasmPlugin, WasmPluginTable, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
@@ -806,11 +807,12 @@ pub struct IncludeConfig {
   pub env: Option<Arc<HashMap<String, String>>>,
   pub env_prefix: Option<String>,
   pub env_separator: String,
+  pub cli_overrides: Vec<(String, String)>,
 }
 
 impl Default for IncludeConfig {
   fn default() -> Self {
-    Self { path: String::new(), mode: None, initial: None, patches: Vec::new(), watch: false, env: None, env_prefix: None, env_separator: DEFAULT_ENV_SEPARATOR.to_owned() }
+    Self { path: String::new(), mode: None, initial: None, patches: Vec::new(), watch: false, env: None, env_prefix: None, env_separator: DEFAULT_ENV_SEPARATOR.to_owned(), cli_overrides: Vec::new() }
   }
 }
 
@@ -830,6 +832,11 @@ impl IncludeConfig {
     self.env_separator = separator.into();
     self
   }
+  #[must_use]
+  pub fn with_cli_overrides(mut self, cli_overrides: Vec<(String, String)>) -> Self {
+    self.cli_overrides = cli_overrides;
+    self
+  }
 }
 
 struct StagedReconcile {
@@ -846,6 +853,7 @@ struct StageInput<'a> {
   env: &'a HashMap<String, String>,
   env_prefix: Option<&'a str>,
   env_separator: &'a str,
+  cli_overrides: &'a [(String, String)],
   prev_effective_tree: &'a [ConfigValue],
   components: &'a ComponentMap,
 }
@@ -891,6 +899,12 @@ fn stage_reconcile(input: StageInput<'_>) -> Result<StagedReconcile, IncludeErro
   if let Some(prefix) = input.env_prefix.filter(|p| !p.is_empty()) {
     for (path, var) in bind_prefixed_env(&mut interpolated, input.env, prefix, input.env_separator) {
       provenance.insert(path, ValueProvenance::new(ProvenanceSource::EnvPrefixed { var }, PRECEDENCE_ENV_PREFIXED));
+    }
+  }
+
+  if !input.cli_overrides.is_empty() {
+    for (path, key) in bind_cli_overrides(&mut interpolated, input.cli_overrides) {
+      provenance.insert(path, ValueProvenance::new(ProvenanceSource::CliOverride { key }, PRECEDENCE_CLI_OVERRIDE));
     }
   }
 
@@ -951,6 +965,7 @@ struct IncludeInner {
   env: Arc<HashMap<String, String>>,
   env_prefix: Option<String>,
   env_separator: String,
+  cli_overrides: Vec<(String, String)>,
   env_dirty: bool,
   revision: u64,
   cached_digest: Option<Blake3Hash>,
@@ -977,6 +992,7 @@ impl IncludeInner {
       env: self.env.as_ref(),
       env_prefix: self.env_prefix.as_deref(),
       env_separator: &self.env_separator,
+      cli_overrides: &self.cli_overrides,
       prev_effective_tree: &self.effective_tree,
       components: &self.components,
     })?;
@@ -1082,6 +1098,7 @@ impl Include {
           env,
           env_prefix: config.env_prefix,
           env_separator,
+          cli_overrides: config.cli_overrides,
           env_dirty: false,
           revision: 0,
           cached_digest: None,
@@ -1182,6 +1199,7 @@ impl Include {
       env: Arc<HashMap<String, String>>,
       env_prefix: Option<String>,
       env_separator: String,
+      cli_overrides: Vec<(String, String)>,
       components: ComponentMap,
       #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
       wasm_base_dir: Option<std::path::PathBuf>,
@@ -1201,6 +1219,7 @@ impl Include {
         env: Arc::clone(&inner.env),
         env_prefix: inner.env_prefix.clone(),
         env_separator: inner.env_separator.clone(),
+        cli_overrides: inner.cli_overrides.clone(),
         components: inner.components.clone(),
         #[cfg(all(feature = "wasm-host", not(target_arch = "wasm32")))]
         wasm_base_dir: inner.wasm.base_dir.clone(),
@@ -1217,6 +1236,7 @@ impl Include {
       env: snap.env.as_ref(),
       env_prefix: snap.env_prefix.as_deref(),
       env_separator: &snap.env_separator,
+      cli_overrides: &snap.cli_overrides,
       prev_effective_tree: &snap.prev_tree,
       components: &snap.components,
     })?;

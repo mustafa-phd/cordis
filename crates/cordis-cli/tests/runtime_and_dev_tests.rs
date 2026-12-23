@@ -406,7 +406,7 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
   std::fs::write(&sym_outside, "SYM=1\n").unwrap();
   std::fs::write(&valid_nested, "NESTED=1\n").unwrap();
 
-  let mut env_files = vec![abs_outside.to_string_lossy().into_owned(), "../outside/parent.env".to_string(), "bad\0.env".to_string(), "secrets/custom.env".to_string()];
+  let mut env_files = vec![abs_outside.to_string_lossy().into_owned(), "../outside/parent.env".to_string(), "secrets/custom.env".to_string()];
 
   #[cfg(unix)]
   {
@@ -415,17 +415,23 @@ async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
     env_files.push("escape_link/sym.env".to_string());
   }
 
+  // NUL bytes in env_files must be rejected at boot and produce no watched paths.
+  let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".to_string(), "secrets/custom.env".to_string()], no_env: false, ..EnvLoadOptions::default() };
+  let expected_nested = std::fs::canonicalize(&nested_dir).unwrap().join("custom.env");
+  assert!(cordis_cli::worker::resolve_watched_env_paths(&cfg_path, &nul_opts, &BTreeMap::new()).is_empty());
+
   let log_path = parent.path().join("confinement.log");
   let mut cfg = base_worker_config(cfg_path);
   cfg.watch = true;
   cfg.log_file = Some(log_path.to_string_lossy().into_owned());
-  cfg.env = EnvLoadOptions { mode: None, env_files, no_env: false, ..EnvLoadOptions::default() };
-
+  cfg.env = nul_opts;
   let svc = build_logger(&cfg).unwrap();
   let penv = BTreeMap::new();
+  assert!(NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.is_err(), "boot_with_env must reject NUL bytes in env_files");
+
+  cfg.env = EnvLoadOptions { mode: None, env_files, no_env: false, ..EnvLoadOptions::default() };
   let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime with mixed env candidates");
 
-  let expected_nested = std::fs::canonicalize(&nested_dir).unwrap().join("custom.env");
   assert_eq!(rt.watched_env_paths(), std::slice::from_ref(&expected_nested), "only confined relative .env paths inside config_dir may be watched");
   assert_eq!(rt.env_watch_count(), 1, "only one OS watcher (for config_dir/secrets) should be registered");
 
