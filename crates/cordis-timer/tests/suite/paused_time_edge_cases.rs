@@ -18,11 +18,7 @@ mod native {
   use cordis_core::{Context, Scoped};
   use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerKind, TimerService};
 
-  async fn yield_rounds(n: usize) {
-    for _ in 0..n {
-      tokio::task::yield_now().await;
-    }
-  }
+  use crate::common::yield_rounds;
 
   fn assert_all_named_apis_return_disposed(timer: &TimerService, policy: ConflictPolicy) {
     let sched = CronSchedule::parse("* * * * * *").unwrap();

@@ -1,0 +1,10 @@
+#![forbid(unsafe_code)]
+
+#[cfg(not(target_arch = "wasm32"))]
+mod common;
+mod cron;
+#[cfg(not(target_arch = "wasm32"))]
+mod paused_time_cron;
+mod paused_time_edge_cases;
+#[cfg(not(target_arch = "wasm32"))]
+mod service_and_registry;

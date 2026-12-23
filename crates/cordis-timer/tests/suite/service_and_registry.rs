@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -8,12 +6,7 @@ use cordis_core::{Context, Scoped};
 use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerError, NamedTimerKind, TimerService};
 use tokio::sync::Notify;
 
-async fn advance_ticks(count: usize, period: Duration) {
-  for _ in 0..count {
-    tokio::time::advance(period).await;
-    tokio::task::yield_now().await;
-  }
-}
+use crate::common::{DropCounter, advance_ticks, yield_rounds};
 
 #[tokio::test(start_paused = true)]
 async fn timeout_cb_interval_cb_and_cron_cb_respect_dispose() {
@@ -285,13 +278,6 @@ async fn timeout_cb_wakeup_panic_isolation_reentrancy_and_drop() {
 
 #[tokio::test(start_paused = true)]
 async fn timeout_cb_scoped_caller_and_provider_disposal_drops_callbacks() {
-  struct DropCounter(Arc<AtomicUsize>);
-  impl Drop for DropCounter {
-    fn drop(&mut self) {
-      self.0.fetch_add(1, Ordering::SeqCst);
-    }
-  }
-
   let provider = Context::new();
   let caller_a = Context::new();
   let caller_b = Context::new();
@@ -333,13 +319,6 @@ async fn timeout_cb_scoped_caller_and_provider_disposal_drops_callbacks() {
 
 #[tokio::test]
 async fn concurrent_multithreaded_timeout_cb_under_load() {
-  struct DropCounter(Arc<AtomicUsize>);
-  impl Drop for DropCounter {
-    fn drop(&mut self) {
-      self.0.fetch_add(1, Ordering::SeqCst);
-    }
-  }
-
   let provider = Context::new();
   let caller_b = Context::new();
   let base = Arc::new(TimerService::for_context(&provider));
@@ -636,9 +615,7 @@ async fn interval_cb_uses_delay_missed_tick_behavior_without_bursting() {
   // With MissedTickBehavior::Delay, only a single tick fires (no burst of catch-up ticks)
   // and the next deadline is scheduled for now + period (95ms + 20ms = 115ms).
   tokio::time::advance(Duration::from_millis(95)).await;
-  for _ in 0..4 {
-    tokio::task::yield_now().await;
-  }
+  yield_rounds(4).await;
   assert_eq!(hits.load(Ordering::SeqCst), 1, "expected exactly 1 tick after 95ms jump (no burst)");
 
   // Advancing 19ms to t = 114ms crosses the 100ms grid boundary (where Skip would fire),

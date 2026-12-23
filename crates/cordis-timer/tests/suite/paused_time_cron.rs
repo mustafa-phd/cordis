@@ -1,5 +1,3 @@
-#![cfg(not(target_arch = "wasm32"))]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
@@ -7,11 +5,7 @@ use std::time::Duration;
 use cordis_core::Context;
 use cordis_timer::{ConflictPolicy, CronSchedule, NamedTimerKind, TimerService};
 
-async fn yield_rounds(n: usize) {
-  for _ in 0..n {
-    tokio::task::yield_now().await;
-  }
-}
+use crate::common::yield_rounds;
 
 #[tokio::test(start_paused = true)]
 async fn cron_cb_executes_deterministically_and_stops_on_dispose() {
