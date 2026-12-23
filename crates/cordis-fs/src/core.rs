@@ -263,7 +263,7 @@ pub mod path {
     ensure_trailing_slash(&mut u);
     u
   }
-  pub(crate) fn is_root_path(url: &Url) -> bool {
+  fn is_root_path(url: &Url) -> bool {
     let (p, b) = (url.path(), url.path().as_bytes());
     p.is_empty() || p == "/" || (url.scheme() == "file" && b.len() >= 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && (b.len() == 3 || (b.len() == 4 && b[3] == b'/')))
   }
@@ -309,7 +309,7 @@ pub mod path {
     let h = url.as_str();
     Ok(if (!check_hier || is_hierarchical(&url)) && !h.ends_with('/') { format!("{h}/") } else { h.to_owned() })
   }
-  pub(crate) fn path_prefix_match(pre: &str, path: &str) -> bool {
+  pub(super) fn path_prefix_match(pre: &str, path: &str) -> bool {
     pre.is_empty() || path == pre || (path.len() > pre.len() && path.starts_with(pre) && path.as_bytes()[pre.len()] == b'/')
   }
   pub(crate) fn clamp_range(start: Option<i64>, end: Option<i64>, len: u64) -> (u64, u64) {
@@ -438,7 +438,7 @@ pub mod write {
     let b = name.as_bytes();
     b.len() == 24 && name[..8].eq_ignore_ascii_case(".cordis-") && name[20..].eq_ignore_ascii_case(".tmp") && b[8..20].iter().all(u8::is_ascii_hexdigit)
   }
-  pub(crate) fn random_u48() -> u64 {
+  fn random_u48() -> u64 {
     let mut h = RandomState::new().build_hasher();
     h.write_u64(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));
     h.finish() & ((1u64 << 48) - 1)
@@ -729,9 +729,9 @@ pub mod ref_ {
   }
   #[derive(Clone)]
   pub struct FileRef {
-    pub(crate) fs: Fs,
-    pub(crate) url: Url,
-    pub(crate) range: Option<(Option<i64>, Option<i64>)>,
+    fs: Fs,
+    url: Url,
+    range: Option<(Option<i64>, Option<i64>)>,
   }
   impl FileRef {
     pub(crate) fn new(fs: Fs, url: Url) -> Self {
@@ -942,6 +942,31 @@ pub mod intercept {
       rules.push(FsInterceptRule::new(prefix, perms));
     }
   }
+  fn prefix_root_end(s: &str) -> Option<usize> {
+    let colon = s.find(':')?;
+    let after_colon = colon + 1;
+    if s[after_colon..].starts_with("//") {
+      let auth_start = after_colon + 2;
+      s[auth_start..].find('/').map(|rel| auth_start + rel + 1)
+    } else if s[after_colon..].starts_with('/') {
+      Some(after_colon + 1)
+    } else {
+      None
+    }
+  }
+  fn trim_prefix_key(s: &str) -> &str {
+    let min_len = prefix_root_end(s).unwrap_or_else(|| {
+      s.find(':').map_or(0, |colon| {
+        let after_colon = colon + 1;
+        if s[after_colon..].starts_with("//") { s.len() } else { after_colon }
+      })
+    });
+    let mut end = s.len();
+    while end > min_len && s.as_bytes()[end - 1] == b'/' {
+      end -= 1;
+    }
+    &s[..end]
+  }
   fn prefix_contains(outer: &str, inner: &str) -> bool {
     if outer.is_empty() {
       return true;
@@ -952,7 +977,11 @@ pub mod intercept {
     if let Some(os) = outer.strip_suffix(':') {
       return inner.strip_suffix(':').map_or_else(|| inner.split(':').next() == Some(os), |s| s == os);
     }
-    !inner.ends_with(':') && path_prefix_match(outer.trim_end_matches('/'), inner.trim_end_matches('/'))
+    if inner.ends_with(':') {
+      return false;
+    }
+    let (o, i) = (trim_prefix_key(outer), trim_prefix_key(inner));
+    if o.ends_with('/') { i.starts_with(o) } else { path_prefix_match(o, i) }
   }
   #[derive(Debug, Clone)]
   pub struct FsPolicy {
@@ -985,7 +1014,7 @@ pub mod intercept {
           } else if let Some(sc) = r.prefix.strip_suffix(':') {
             *schemes.entry(sc.to_owned()).or_insert(FsPermissionSet::NONE) |= r.permissions;
           } else if let Some((sc, _)) = r.prefix.split_once(':') {
-            let key = r.prefix.trim_end_matches('/').to_owned();
+            let key = trim_prefix_key(&r.prefix).to_owned();
             *prefixes.entry(sc.to_owned()).or_default().entry(key).or_insert(FsPermissionSet::NONE) |= r.permissions;
           }
         }
@@ -995,16 +1024,43 @@ pub mod intercept {
     pub fn intercept(&self) -> &FsIntercept {
       &self.intercept
     }
-    fn visit_prefixes<'a>(map: &HashMap<String, FsPermissionSet>, target: &'a str, mut f: impl FnMut(&'a str, FsPermissionSet) -> bool) -> bool {
-      for (i, &b) in target.as_bytes().iter().enumerate() {
+    fn visit_prefixes<'m>(map: &'m HashMap<String, FsPermissionSet>, target: &str, mut f: impl FnMut(&'m str, FsPermissionSet) -> bool) -> bool {
+      let target = trim_prefix_key(target);
+      let root_end = prefix_root_end(target);
+      let scan_start = if let Some(re) = root_end {
+        if re < target.len()
+          && let Some((k, &perms)) = map.get_key_value(&target[..re])
+          && f(k.as_str(), perms)
+        {
+          return true;
+        }
+        re
+      } else if let Some(colon) = target.find(':') {
+        if target[colon + 1..].starts_with("//") { target.len() } else { colon + 1 }
+      } else {
+        0
+      };
+      for (i, &b) in target.as_bytes()[scan_start..].iter().enumerate() {
+        let idx = scan_start + i;
         if b == b'/'
-          && let Some(&perms) = map.get(&target[..i])
-          && f(&target[..i], perms)
+          && let Some((k, &perms)) = map.get_key_value(&target[..idx])
+          && f(k.as_str(), perms)
         {
           return true;
         }
       }
-      map.get(target).is_some_and(|&perms| f(target, perms))
+      if let Some((k, &perms)) = map.get_key_value(target)
+        && f(k.as_str(), perms)
+      {
+        return true;
+      }
+      if root_end.is_none()
+        && target.contains("://")
+        && let Some((k, &perms)) = map.get_key_value(&format!("{target}/"))
+      {
+        return f(k.as_str(), perms);
+      }
+      false
     }
     pub fn permits(&self, url: &Url, req: FsPermissionSet) -> bool {
       if self.unrestricted || req.is_empty() {
@@ -1024,13 +1080,12 @@ pub mod intercept {
       let Some(map) = self.prefixes.get(sc) else {
         return false;
       };
-      Self::visit_prefixes(map, url.as_str().trim_end_matches('/'), |_, perms| {
+      Self::visit_prefixes(map, url.as_str(), |_, perms| {
         g |= perms;
         g.contains(req)
       })
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn confinement_root(&self, url: &Url, req: FsPermissionSet) -> Option<Url> {
+    pub fn confinement_root(&self, url: &Url, req: FsPermissionSet) -> Option<Url> {
       if self.unrestricted || req.is_empty() || url.scheme() != "file" {
         return None;
       }
@@ -1046,7 +1101,7 @@ pub mod intercept {
       }
       let map = self.prefixes.get("file")?;
       let mut best: Option<&str> = None;
-      Self::visit_prefixes(map, url.as_str().trim_end_matches('/'), |prefix, perms| {
+      Self::visit_prefixes(map, url.as_str(), |prefix, perms| {
         let prev = g;
         g |= perms;
         if g.contains(req) && (best.is_none() || perms.intersects(req) || g != prev) {

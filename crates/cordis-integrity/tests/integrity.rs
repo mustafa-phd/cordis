@@ -659,7 +659,7 @@ fn ml_kem_768_key_agreement_and_mac_verification() {
   // Fresh randomized key agreement on native targets
   #[cfg(not(target_arch = "wasm32"))]
   {
-    let receiver = Receiver::generate().expect("generate ML-KEM-768 receiver");
+    let receiver = MlKem768Receiver::generate().expect("generate ML-KEM-768 receiver");
     assert_eq!(receiver.public().len(), ML_KEM_768_EK_LEN);
     let (ct, sender) = offer(receiver.public()).expect("encapsulate");
     let received = receiver.accept(&ct).expect("decapsulate");

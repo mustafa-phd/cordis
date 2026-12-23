@@ -8,8 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = ["json"]
-json = ["dep:serde_json"]
 server = ["dep:cordis-server", "cordis-server?/ssr"]
 
 [dependencies]
@@ -19,7 +17,7 @@ cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }

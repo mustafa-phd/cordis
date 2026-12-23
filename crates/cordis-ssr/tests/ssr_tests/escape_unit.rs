@@ -487,3 +487,104 @@ fn escape_template_stays_linear_on_adversarial_unclosed_constructs() {
   #[cfg(not(target_arch = "wasm32"))]
   assert!(start.elapsed() < std::time::Duration::from_secs(2), "adversarial 96KB+ template escaping took {:?} (expected linear time)", start.elapsed());
 }
+
+#[test]
+fn escape_template_blocks_five_html5_parser_differentials() {
+  use cordis_ssr::{find_raw_tag_close, sanitize_html_fragment, scan_close_tag, scan_markup_decl, scan_tag_open};
+
+  // 1. Whitespace after `</` is an HTML5 bogus comment, NOT a closing tag.
+  assert_eq!(scan_close_tag("</ style>", "style"), None);
+  assert_eq!(scan_close_tag("</\tstyle>", "style"), None);
+  assert_eq!(scan_close_tag("</\nscript>", "script"), None);
+  assert_eq!(scan_close_tag("</style >", "style"), Some(9));
+  assert_eq!(find_raw_tag_close("a </ style> b </style>after", "style"), Some((14, 22)));
+  assert_eq!(find_raw_tag_close("a </ style> b", "style"), None);
+  for payload in [
+    "<style></ style><template></style></template><script>alert(1)</script>", "<script></ script><template></script></template><script>alert(1)</script>",
+    "<textarea></ textarea><template></textarea></template>", "<title></\ttitle><template></title></template>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(esc.ends_with("&lt;/template><script>alert(1)</script>") || esc.ends_with("&lt;/template>"), "failed for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+  let valid_style = "<style>body { color: red; } /* </ style> */</style>";
+  assert!(matches!(escape_template(valid_style), Cow::Borrowed(_)));
+
+  // 2. Leading or repeated `=` must NOT enter quoted attribute scanning.
+  assert_eq!(scan_tag_open("div =\"></template>\">"), Some(("div =\"", "</template>\">", false)));
+  assert_eq!(scan_tag_open("div a==\"></template>\">"), Some(("div a==\"", "</template>\">", false)));
+  assert_eq!(scan_tag_open("div = \"></template>\">"), Some(("div = \"", "</template>\">", false)));
+  assert_eq!(scan_tag_open("div=\"></template>\">"), Some(("div=\"", "</template>\">", false)));
+  assert_eq!(scan_tag_open("div a = \"x>y\" b = 'p>q'>rest"), Some(("div a = \"x>y\" b = 'p>q'", "rest", false)));
+  for payload in [
+    "<div =\"></template>\">", "<div =\"></template><script>alert(1)</script>\">", "<div a==\"></template>\">", "<div a==\"></template><script>alert(1)</script>\">", "<div = \"></template>\">",
+    "<div=\"></template>\">", "<div a='1' =\"></template>\">", "<div a=\"1\"= \"></template>\">",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+  let valid_spaced_attr = "<div a = \"></template>\" b = '></template>'>ok</div>";
+  assert!(matches!(escape_template(valid_spaced_attr), Cow::Borrowed(_)));
+
+  // 3. HTML5 `<script>` escaped (`<!--`) and double-escaped (`<!--<script`) comment states.
+  for payload in [
+    "<script><!--<script></script><template>--></script></template>", "<script><!--<SCRIPT></SCRIPT><template>--></script></template>",
+    "<script><!--<script ></script ><template>--></script></template>", "<script><!--<script/></script/><template>--></script></template>", "<script><!--<script></script></template>",
+    "<script><!--<script></template>", "<script><!--<script></script>--></template>", "<script><!--><script></script></template>", "<script><!---><script></script></template>",
+    "<script><!--<script>--></script></template>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(esc.ends_with("&lt;/template>"), "expected trailing </template> to be escaped for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+  for preserved_script in ["<script><!--<script></script></template>--></script>", "<script><!-- </template> --></script>"] {
+    let esc = escape_template(preserved_script);
+    assert!(matches!(esc, Cow::Borrowed(_)), "must preserve {preserved_script:?}");
+    assert_eq!(esc.as_ref(), preserved_script);
+  }
+  assert_eq!(sanitize_html_fragment("<p>a</p><script><!--<script></script><img src=x onerror=alert(1)>--></script><p>b</p>"), "<p>a</p><p>b</p>");
+
+  // 4. Unmatched end tags inside foreign integration points must NOT re-enable CDATA.
+  for payload in [
+    "<svg><foreignObject><p></div></div><![CDATA[></template><script>alert(1)</script>]]></p></foreignObject></svg>",
+    "<svg><foreignObject><div></span></span><![CDATA[></template>]]></div></foreignObject></svg>", "<svg><foreignObject><div></foreignObject><![CDATA[></template>]]></svg>",
+    "<math><mtext><div></span><![CDATA[></template>]]></div></mtext></math>", "<math><annotation-xml encoding=\"text/html\"><p></div><![CDATA[></template>]]></p></annotation-xml></math>",
+  ] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+  // Properly closed HTML element inside foreignObject returns to SVG namespace where CDATA is valid,
+  // while trailing unmatched </template> is still escaped.
+  assert_eq!(
+    escape_template("<svg><foreignObject><div>ok</div><![CDATA[</svg><template>]]></foreignObject></svg></template>").as_ref(),
+    "<svg><foreignObject><div>ok</div><![CDATA[</svg><template>]]></foreignObject></svg>&lt;/template>"
+  );
+  // Bounded stack growth & linear time on deeply nested foreign integration elements + unmatched end tags.
+  let deep_foreign = format!("<svg><foreignObject>{}{}<![CDATA[></template>]]></foreignObject></svg>", "<div>".repeat(5_000), "</span>".repeat(5_000));
+  let deep_esc = escape_template(&deep_foreign);
+  assert!(!deep_esc.to_ascii_lowercase().contains("</template"));
+
+  // 5. Lowercase/mixed-case `<![cdata[` is NOT a CDATA section even inside foreign content.
+  assert_eq!(scan_markup_decl("<![CDATA[a>b]]>rest"), Some(15));
+  assert_eq!(scan_markup_decl("<![cdata[a>b]]>rest"), Some(11));
+  assert_eq!(scan_markup_decl("<![CData[a>b]]>rest"), Some(11));
+  for payload in ["<svg><![cdata[></template><script>alert(1)</script>]]></svg>", "<svg><![CData[></template>]]></svg>", "<math><![cdata[></template>]]></math>"] {
+    let esc = escape_template(payload);
+    assert!(!esc.to_ascii_lowercase().contains("</template"), "escaped output still contained </template for {payload:?}: {esc:?}");
+    let mut buf = String::new();
+    write_escaped_template(payload, &mut buf);
+    assert_eq!(buf, esc.as_ref());
+  }
+  let valid_upper_cdata = "<svg><![CDATA[</template>]]></svg>";
+  assert!(matches!(escape_template(valid_upper_cdata), Cow::Borrowed(_)));
+}

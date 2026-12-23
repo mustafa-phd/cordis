@@ -1488,7 +1488,7 @@ fn decode_html_entities(s: &str) -> Cow<'_, str> {
       } else {
         out.push('&');
       }
-    } else if let Some(e) = r[..r.len().min(8)].find(';')
+    } else if let Some(e) = r.as_bytes()[..r.len().min(8)].iter().position(|&b| b == b';')
       && let Some(c) = NAMED.iter().find_map(|&(k, v)| r[..e].eq_ignore_ascii_case(k).then_some(v))
     {
       out.push(c);

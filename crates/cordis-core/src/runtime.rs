@@ -1,12 +1,12 @@
 //! Core runtime: scoped contexts, services, components, lifecycle fibers, effects, and typed plugins.
 
-use crate::catch_async_res;
 use crate::chain::{Chain, Key};
 use crate::diagnostics::{DependencyGraphEdge, DependencyGraphNode, DependencyGraphSnapshot};
 use crate::error::{AccessError, AggregateError, CoreError, CoreErrorKind, FiberError, FiberErrorCode};
 use crate::events::{AsyncCascadeMode, AsyncMode, EventBus, EventEmitter, EventKey, EventOptions, Scope, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::lock::{lock, read, write};
+use crate::{catch_async_res, catch_sync};
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -128,13 +128,18 @@ impl WorkCounter {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod platform {
-  use super::Fiber;
+  use super::{DropGuard, Fiber};
   use crate::fast_hash::FastHashMap;
   use crate::lock::lock;
   use futures_util::future::BoxFuture;
+  use std::cell::RefCell;
   use std::future::Future;
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
+
+  thread_local! {
+    static LOCAL_APPLY_STACK: RefCell<Vec<Fiber>> = const { RefCell::new(Vec::new()) };
+  }
 
   pub async fn sleep_ms(ms: u64) {
     tokio::time::sleep(Duration::from_millis(ms)).await;
@@ -165,28 +170,39 @@ mod platform {
       Self(Mutex::new(FastHashMap::default()))
     }
 
-    pub(super) fn enter(self: &Arc<Self>, fiber: &Fiber) -> ApplyScopeGuard {
-      let task_id = tokio::task::try_id();
-      if let Some(id) = task_id {
-        lock(&self.0).insert(id, fiber.clone());
-      }
-      ApplyScopeGuard { tracker: Arc::clone(self), task_id }
+    pub(super) async fn scope<F: Future>(self: &Arc<Self>, fiber: &Fiber, fut: F) -> F::Output {
+      let mut fut = std::pin::pin!(fut);
+      futures_util::future::poll_fn(|cx| {
+        if let Some(id) = tokio::task::try_id() {
+          let prev = lock(&self.0).insert(id, fiber.clone());
+          let tracker = Arc::clone(self);
+          let _guard = DropGuard::new(move || {
+            let mut map = lock(&tracker.0);
+            if let Some(prev) = prev {
+              map.insert(id, prev);
+            } else {
+              map.remove(&id);
+            }
+          });
+          fut.as_mut().poll(cx)
+        } else {
+          LOCAL_APPLY_STACK.with(|s| s.borrow_mut().push(fiber.clone()));
+          let _guard = DropGuard::new(|| {
+            LOCAL_APPLY_STACK.with(|s| {
+              let _ = s.borrow_mut().pop();
+            });
+          });
+          fut.as_mut().poll(cx)
+        }
+      })
+      .await
     }
 
     pub(super) fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
-      tokio::task::try_id().and_then(|tid| lock(&self.0).get(&tid).cloned()).is_some_and(|cur| fiber.is_ancestor_of(cur))
-    }
-  }
-
-  pub(super) struct ApplyScopeGuard {
-    tracker: Arc<ActiveApplyTracker>,
-    task_id: Option<tokio::task::Id>,
-  }
-
-  impl Drop for ApplyScopeGuard {
-    fn drop(&mut self) {
-      if let Some(id) = self.task_id {
-        lock(&self.tracker.0).remove(&id);
+      if let Some(tid) = tokio::task::try_id() {
+        lock(&self.0).get(&tid).cloned().is_some_and(|cur| fiber.is_ancestor_of(cur))
+      } else {
+        LOCAL_APPLY_STACK.with(|s| s.borrow().iter().any(|cur| fiber.is_ancestor_of(cur.clone())))
       }
     }
   }
@@ -215,7 +231,7 @@ mod platform {
 
 #[cfg(target_arch = "wasm32")]
 mod platform {
-  use super::Fiber;
+  use super::{DropGuard, Fiber};
   use crate::lock::lock;
   use futures_util::future::BoxFuture;
   use std::future::Future;
@@ -241,27 +257,21 @@ mod platform {
       Self(Mutex::new(Vec::new()))
     }
 
-    pub(super) fn enter(self: &Arc<Self>, fiber: &Fiber) -> ApplyScopeGuard {
-      lock(&self.0).push(fiber.clone());
-      ApplyScopeGuard { tracker: Arc::clone(self), fiber_id: fiber.id() }
+    pub(super) async fn scope<F: Future>(self: &Arc<Self>, fiber: &Fiber, fut: F) -> F::Output {
+      let mut fut = std::pin::pin!(fut);
+      futures_util::future::poll_fn(|cx| {
+        lock(&self.0).push(fiber.clone());
+        let tracker = Arc::clone(self);
+        let _guard = DropGuard::new(move || {
+          let _ = lock(&tracker.0).pop();
+        });
+        fut.as_mut().poll(cx)
+      })
+      .await
     }
 
     pub(super) fn contains_descendant_of(&self, fiber: &Fiber) -> bool {
       lock(&self.0).clone().into_iter().any(|cur| fiber.is_ancestor_of(cur))
-    }
-  }
-
-  pub(super) struct ApplyScopeGuard {
-    tracker: Arc<ActiveApplyTracker>,
-    fiber_id: u64,
-  }
-
-  impl Drop for ApplyScopeGuard {
-    fn drop(&mut self) {
-      let mut stack = lock(&self.tracker.0);
-      if let Some(pos) = stack.iter().rposition(|f| f.id() == self.fiber_id) {
-        stack.remove(pos);
-      }
     }
   }
 
@@ -319,10 +329,6 @@ impl RuntimeObservers {
       let _ = std::panic::catch_unwind(AssertUnwindSafe(|| cb(&event)));
     }
   }
-}
-
-fn catch_sync_disposer(f: Box<dyn FnOnce() -> Result<(), CoreError> + Send>) -> Result<(), CoreError> {
-  std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, "sync disposer")))
 }
 
 struct AbortInner {
@@ -459,10 +465,6 @@ impl AbortSignal {
 
   pub fn on_abort<F: FnOnce() + Send + 'static>(&self, l: F) {
     self.on_abort_scoped(l).detach();
-  }
-
-  pub fn on_abort_with_reason<F: FnOnce(&str) + Send + 'static>(&self, l: F) {
-    self.on_abort_with_reason_scoped(l).detach();
   }
 
   pub fn aborted(&self) -> AbortedFuture {
@@ -745,7 +747,7 @@ impl EffectEntry {
     let mut err: Option<CoreError> = None;
     for (id, disposer, owner, owner_key) in self.collect_dispose_steps() {
       if let Some(DisposerFn::Sync(f)) = disposer
-        && let Err(e) = catch_sync_disposer(f)
+        && let Err(e) = catch_sync("sync disposer", f)
       {
         err.get_or_insert(e);
       }
@@ -759,7 +761,7 @@ impl EffectEntry {
     for (id, disposer, owner, owner_key) in self.collect_dispose_steps() {
       if let Some(d) = disposer {
         let res = match d {
-          DisposerFn::Sync(f) => catch_sync_disposer(f),
+          DisposerFn::Sync(f) => catch_sync("sync disposer", f),
           DisposerFn::Async(f) => catch_async_res("async disposer", f).await,
         };
         if let Err(e) = res {
@@ -2458,7 +2460,6 @@ pub struct Component {
 }
 
 impl Component {
-  #[allow(clippy::type_complexity)]
   pub fn from_executor(executor: ExecutorFn) -> Self {
     Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor, config_contract: None }
   }
@@ -3929,7 +3930,7 @@ impl Fiber {
 
   pub(crate) fn effect_in_context<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, ctx: &Context, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     self.assert_running_generation(ctx.generation())?;
-    let output = std::panic::catch_unwind(AssertUnwindSafe(setup)).map_err(|p| CoreError::from_panic(p, label.unwrap_or("effect")))??;
+    let output = catch_sync(label.unwrap_or("effect"), setup)?;
     let entry = EffectEntry::from_output(output, label, Some(Arc::downgrade(&self.inner)));
     let stale_gen = {
       let mut d = write(&self.inner.data);
@@ -4175,6 +4176,23 @@ impl Fiber {
     }
   }
 
+  async fn dispose_effect_entry(&self, entry: Arc<EffectEntry>, get_deadline: impl FnOnce() -> SharedDeadline) -> Option<CoreError> {
+    if !entry.has_async_disposer() {
+      if let Err(e) = entry.dispose_sync_only() {
+        self.report_error(e);
+      }
+      return None;
+    }
+    match get_deadline().run(entry.dispose_async()).await {
+      Ok(Ok(())) => None,
+      Ok(Err(e)) => {
+        self.report_error(e);
+        None
+      }
+      Err(d) => Some(self.timeout_err("dispose", d)),
+    }
+  }
+
   async fn cleanup_effects_and_deps(&self) -> Result<(), CoreError> {
     let (signal, tasks_cancel, mut disposables, provisions) = {
       let mut d = write(&self.inner.data);
@@ -4213,18 +4231,8 @@ impl Fiber {
       }
     }
     while let Some(entry) = disposables.pop_back() {
-      if !entry.has_async_disposer() {
-        if let Err(e) = entry.dispose_sync_only() {
-          self.report_error(e);
-        }
-      } else {
-        match get_deadline().run(entry.dispose_async()).await {
-          Ok(Ok(())) => {}
-          Ok(Err(e)) => self.report_error(e),
-          Err(d) => {
-            timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
-          }
-        }
+      if let Some(err) = self.dispose_effect_entry(entry, &mut get_deadline).await {
+        timeout_err.get_or_insert(err);
       }
     }
     let deps = {
@@ -4263,7 +4271,7 @@ impl Fiber {
   }
 
   async fn mark_disposed_and_cleanup(&self) {
-    let spawn = {
+    let (spawn, signal) = {
       let mut d = write(&self.inner.data);
       if d.state == FiberState::Disposed {
         return;
@@ -4271,11 +4279,14 @@ impl Fiber {
       if !d.disposed {
         d.disposed = true;
         self.inner.disposed.store(true, Ordering::Release);
-        Some(self.poke_locked(&mut d))
+        (Some(self.poke_locked(&mut d)), d.signal.take())
       } else {
-        None
+        (None, None)
       }
     };
+    if let Some(sig) = signal {
+      sig.trigger();
+    }
     if let Some(spawn) = spawn {
       self.notify_driver(spawn);
     }
@@ -4595,27 +4606,21 @@ impl Fiber {
     };
     let exec = rt.executor();
     let exec_ctx = run_ctx.clone();
-    let res = {
-      let _apply_guard = self.inner.root.active_apply.enter(self);
-      run_with_deadline(self.resolved_timeout(true), catch_async_res("component apply", || exec(exec_ctx, config))).await.unwrap_or_else(|d| Err(self.timeout_err("apply", d)))
-    };
+    let res = self
+      .inner
+      .root
+      .active_apply
+      .scope(self, run_with_deadline(self.resolved_timeout(true), catch_async_res("component apply", || exec(exec_ctx, config))))
+      .await
+      .unwrap_or_else(|d| Err(self.timeout_err("apply", d)));
     match res {
       Ok(output) => {
         if !matches!(output, EffectOutput::None) {
           let entry = EffectEntry::from_output(output, Some("component"), Some(Arc::downgrade(&self.inner)));
           let attached = self.attach_disposable_locked(&mut write(&self.inner.data), run_ctx.generation(), &entry);
           if !attached {
-            if !entry.has_async_disposer() {
-              if let Err(e) = entry.dispose_sync_only() {
-                self.report_error(e);
-              }
-            } else {
-              let deadline = SharedDeadline::start(self.resolved_timeout(false));
-              match deadline.run(entry.dispose_async()).await {
-                Ok(Ok(())) => {}
-                Ok(Err(e)) => self.report_error(e),
-                Err(d) => self.report_error(self.timeout_err("dispose", d)),
-              }
+            if let Some(err) = self.dispose_effect_entry(entry, || SharedDeadline::start(self.resolved_timeout(false))).await {
+              self.report_error(err);
             }
             return;
           }

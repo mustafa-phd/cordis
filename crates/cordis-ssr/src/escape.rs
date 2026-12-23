@@ -3,8 +3,6 @@
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
 
-pub const VOID_TAGS: [&str; 13] = ["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "source", "track", "wbr"];
-
 fn lower_ascii<'a>(s: &str, buf: &'a mut [u8; 16]) -> Option<&'a [u8]> {
   let b = s.as_bytes();
   (b.len() <= 16).then(|| {
@@ -132,10 +130,13 @@ enum Integration {
   MathText,
 }
 
+const MAX_HTML_IN_FOREIGN: usize = 64;
+
 #[derive(Clone, Copy)]
 enum ScanScope {
   Template,
-  Foreign { svg: bool, integration: Integration, tag_hash: u64, html_depth: u32 },
+  Foreign { svg: bool, integration: Integration, tag_hash: u64, html_overflow: bool },
+  HtmlInForeign(u64),
 }
 
 #[derive(Default)]
@@ -147,10 +148,21 @@ pub(crate) struct TemplateScanState {
 impl TemplateScanState {
   fn in_foreign_for_start_tag(&self, tag: &str) -> bool {
     match self.stack.last() {
-      Some(ScanScope::Foreign { html_depth: 0, integration: Integration::None, .. }) => true,
-      Some(ScanScope::Foreign { html_depth: 0, integration: Integration::MathText, .. }) => tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark"),
+      Some(ScanScope::Foreign { html_overflow: false, integration: Integration::None, .. }) => true,
+      Some(ScanScope::Foreign { html_overflow: false, integration: Integration::MathText, .. }) => tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark"),
       _ => false,
     }
+  }
+  fn in_foreign_html_depth(&self) -> Option<usize> {
+    let mut count = 0;
+    for scope in self.stack.iter().rev() {
+      match scope {
+        ScanScope::HtmlInForeign(_) => count += 1,
+        ScanScope::Foreign { .. } => return Some(count),
+        ScanScope::Template => return None,
+      }
+    }
+    None
   }
   fn pop_foreign_until_html_or_integration(&mut self) {
     while matches!(self.stack.last(), Some(ScanScope::Foreign { integration: Integration::None, .. })) {
@@ -171,14 +183,14 @@ impl TemplateScanState {
         self.pop_foreign_until_html_or_integration();
       } else {
         if !self_closing && let Some(&ScanScope::Foreign { svg, .. }) = self.stack.last() {
-          self.stack.push(ScanScope::Foreign { svg, integration: Self::foreign_integration(svg, tag, html_encoding), tag_hash: hash_tag_ascii_lower(tag), html_depth: 0 });
+          self.stack.push(ScanScope::Foreign { svg, integration: Self::foreign_integration(svg, tag, html_encoding), tag_hash: hash_tag_ascii_lower(tag), html_overflow: false });
         }
         return false;
       }
     }
     if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
       if !self_closing {
-        self.stack.push(ScanScope::Foreign { svg: tag.len() == 3, integration: Integration::None, tag_hash: hash_tag_ascii_lower(tag), html_depth: 0 });
+        self.stack.push(ScanScope::Foreign { svg: tag.len() == 3, integration: Integration::None, tag_hash: hash_tag_ascii_lower(tag), html_overflow: false });
       }
       return false;
     }
@@ -189,9 +201,16 @@ impl TemplateScanState {
     }
     if !raw_text_self_contained
       && !is_void_tag(tag)
-      && let Some(ScanScope::Foreign { html_depth, .. }) = self.stack.last_mut()
+      && let Some(depth) = self.in_foreign_html_depth()
     {
-      *html_depth = html_depth.saturating_add(1);
+      if depth < MAX_HTML_IN_FOREIGN {
+        self.stack.push(ScanScope::HtmlInForeign(hash_tag_ascii_lower(tag)));
+      } else {
+        let foreign_idx = self.stack.len() - 1 - depth;
+        if let ScanScope::Foreign { html_overflow, .. } = &mut self.stack[foreign_idx] {
+          *html_overflow = true;
+        }
+      }
     }
     true
   }
@@ -221,13 +240,16 @@ impl TemplateScanState {
     ok
   }
   fn on_end_tag(&mut self, tag: &str) {
-    match self.stack.last_mut() {
-      None | Some(ScanScope::Template) => {}
-      Some(ScanScope::Foreign { tag_hash, html_depth, .. }) if *html_depth > 0 => {
-        if *tag_hash == hash_tag_ascii_lower(tag) {
-          self.stack.pop();
-        } else {
-          *html_depth -= 1;
+    match self.stack.last() {
+      None | Some(ScanScope::Template | ScanScope::Foreign { html_overflow: true, .. }) => {}
+      Some(ScanScope::HtmlInForeign(_)) => {
+        let target = hash_tag_ascii_lower(tag);
+        for idx in (0..self.stack.len()).rev() {
+          match self.stack[idx] {
+            ScanScope::HtmlInForeign(h) if h == target => return self.stack.truncate(idx),
+            ScanScope::HtmlInForeign(_) => {}
+            ScanScope::Foreign { .. } | ScanScope::Template => break,
+          }
         }
       }
       Some(ScanScope::Foreign { integration, .. }) => {
@@ -239,7 +261,7 @@ impl TemplateScanState {
         let mut hit_cap = start > 0;
         for idx in (start..len).rev() {
           match self.stack[idx] {
-            ScanScope::Template => {
+            ScanScope::Template | ScanScope::HtmlInForeign(_) => {
               hit_cap = false;
               break;
             }
@@ -286,7 +308,7 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let (pos, rest, after_lt) = (i + rel, &s[i + rel..], &s[i + rel + 1..]);
     if after_lt.starts_with(['!', '?']) {
-      let allow_cdata = matches!(state.stack.last(), Some(ScanScope::Foreign { html_depth: 0, .. }));
+      let allow_cdata = matches!(state.stack.last(), Some(ScanScope::Foreign { html_overflow: false, .. }));
       let (end, fail_off) = scan_markup_decl_inner(rest, allow_cdata);
       let Some(len) = end else { return escape_template_closes_in(s, pos + fail_off, &mut emit_escape) };
       i = pos + len;
@@ -316,6 +338,11 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
         } else if tag.eq_ignore_ascii_case("noscript") {
           i = find_raw_tag_close(&s[next_i..], tag).map_or(s.len(), |(_, e)| next_i + e);
           escape_template_closes_in(&s[..i], next_i, &mut emit_escape);
+        } else if tag.eq_ignore_ascii_case("script") {
+          let Some((_, end)) = find_script_tag_close(&s[next_i..]) else {
+            return escape_template_closes_in(s, next_i, &mut emit_escape);
+          };
+          i = next_i + end;
         } else if classify_tag(tag) == TagKind::RawDrop {
           let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) else {
             return escape_template_closes_in(s, next_i, &mut emit_escape);
@@ -440,18 +467,56 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 
+#[derive(Clone, Copy)]
+enum TagState {
+  TagName,
+  BeforeAttrName,
+  AttrName,
+  AfterAttrName,
+  BeforeAttrVal,
+  UnquotedAttrVal,
+}
+
 /// Scans an HTML start-tag header starting immediately after `<`.
 /// Returns `(header_before_close, rest_after_gt, self_closing)` while skipping quoted attribute values.
 pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
-  let (b, mut p, mut after_eq) = (s.as_bytes(), 0, false);
+  let (b, mut p, mut state) = (s.as_bytes(), 0, TagState::TagName);
   while p < b.len() {
-    match b[p] {
-      b'=' => (after_eq, p) = (true, p + 1),
-      c if c.is_ascii_whitespace() => p += 1,
-      b'"' | b'\'' if after_eq => (after_eq, p) = (false, p + memchr(b[p], &b[p + 1..])? + 2),
-      b'/' if b.get(p + 1) == Some(&b'>') => return Some((&s[..p], &s[p + 2..], true)),
-      b'>' => return Some((&s[..p], &s[p + 1..], false)),
-      _ => (after_eq, p) = (false, p + 1),
+    match (state, b[p]) {
+      (_, b'>') => return Some((&s[..p], &s[p + 1..], false)),
+      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') if b.get(p + 1) == Some(&b'>') => {
+        return Some((&s[..p], &s[p + 2..], true));
+      }
+      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') => {
+        state = TagState::BeforeAttrName;
+        p += 1;
+      }
+      (TagState::TagName | TagState::UnquotedAttrVal, c) if c.is_ascii_whitespace() => {
+        state = TagState::BeforeAttrName;
+        p += 1;
+      }
+      (TagState::BeforeAttrName | TagState::AfterAttrName | TagState::BeforeAttrVal, c) if c.is_ascii_whitespace() => p += 1,
+      (TagState::AttrName, c) if c.is_ascii_whitespace() => {
+        state = TagState::AfterAttrName;
+        p += 1;
+      }
+      (TagState::AttrName | TagState::AfterAttrName, b'=') => {
+        state = TagState::BeforeAttrVal;
+        p += 1;
+      }
+      (TagState::BeforeAttrName | TagState::AfterAttrName, _) => {
+        state = TagState::AttrName;
+        p += 1;
+      }
+      (TagState::BeforeAttrVal, b'"' | b'\'') => {
+        p += memchr(b[p], &b[p + 1..])? + 2;
+        state = TagState::BeforeAttrName;
+      }
+      (TagState::BeforeAttrVal, _) => {
+        state = TagState::UnquotedAttrVal;
+        p += 1;
+      }
+      (TagState::TagName | TagState::AttrName | TagState::UnquotedAttrVal, _) => p += 1,
     }
   }
   None
@@ -484,7 +549,7 @@ fn scan_markup_decl_inner(src: &str, allow_cdata: bool) -> (Option<usize>, usize
   };
   if r.starts_with("!--") {
     (scan_html_comment(src), 4)
-  } else if allow_cdata && has_ascii_prefix(r, b"![cdata[") {
+  } else if allow_cdata && r.starts_with("![CDATA[") {
     (r[8..].find("]]>").map(|i| 12 + i), 9)
   } else if r.starts_with(['!', '?']) {
     (memchr(b'>', r.as_bytes()).map(|i| i + 2), 2)
@@ -509,12 +574,11 @@ fn scan_close_tag_inner(src: &str, tag: &str) -> CloseTagScan {
   let Some(rest) = src.strip_prefix("</") else {
     return CloseTagScan::NoMatch;
   };
-  let after_ws = rest.trim_start_matches(|c: char| c.is_ascii_whitespace());
-  if !has_ascii_prefix(after_ws, tag.as_bytes()) {
+  if !has_ascii_prefix(rest, tag.as_bytes()) {
     return CloseTagScan::NoMatch;
   }
-  let prefix = 2 + (rest.len() - after_ws.len()) + tag.len();
-  let after_name = &after_ws[tag.len()..];
+  let prefix = 2 + tag.len();
+  let after_name = &rest[tag.len()..];
   match after_name.as_bytes().first() {
     Some(b'>') => CloseTagScan::Matched(prefix + 1),
     Some(b) if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map_or(CloseTagScan::NoGt, |gt| CloseTagScan::Matched(prefix + gt + 1)),
@@ -522,7 +586,7 @@ fn scan_close_tag_inner(src: &str, tag: &str) -> CloseTagScan {
   }
 }
 
-/// Matches a closing tag `</\s*tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
+/// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
 /// returning its byte length.
 pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
   match scan_close_tag_inner(src, tag) {
@@ -531,7 +595,7 @@ pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
   }
 }
 
-/// Finds the first `</\s*tag\s*>` closing tag in `src`, returning `(start_offset, end_offset)`.
+/// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`.
 pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
   let (b, mut i) = (src.as_bytes(), 0);
   while let Some(rel) = memchr(b'<', &b[i..]) {
@@ -540,6 +604,82 @@ pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
       CloseTagScan::Matched(len) => return Some((pos, pos + len)),
       CloseTagScan::NoGt => return None,
       CloseTagScan::NoMatch => i = pos + 1,
+    }
+  }
+  None
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ScriptState {
+  Data,
+  Escaped,
+  DoubleEscaped,
+}
+
+fn is_script_boundary(b: &[u8], idx: usize) -> bool {
+  b.get(idx).is_some_and(|&c| c.is_ascii_whitespace() || c == b'/' || c == b'>')
+}
+
+fn find_script_tag_close(src: &str) -> Option<(usize, usize)> {
+  let (b, mut i, mut state, mut esc_start) = (src.as_bytes(), 0, ScriptState::Data, 0);
+  while i < b.len() {
+    let rel = if state == ScriptState::Data { memchr(b'<', &b[i..]) } else { memchr2(b'<', b'>', &b[i..]) }?;
+    let pos = i + rel;
+    match state {
+      ScriptState::Data => {
+        if src[pos..].starts_with("<!--") {
+          let after = &src[pos + 4..];
+          if after.starts_with('>') {
+            i = pos + 5;
+          } else if after.starts_with("->") {
+            i = pos + 6;
+          } else {
+            state = ScriptState::Escaped;
+            esc_start = pos + 4;
+            i = pos + 4;
+          }
+        } else {
+          match scan_close_tag_inner(&src[pos..], "script") {
+            CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+            CloseTagScan::NoGt => return None,
+            CloseTagScan::NoMatch => i = pos + 1,
+          }
+        }
+      }
+      ScriptState::Escaped if b[pos] == b'>' => {
+        if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
+          state = ScriptState::Data;
+        }
+        i = pos + 1;
+      }
+      ScriptState::Escaped => match scan_close_tag_inner(&src[pos..], "script") {
+        CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch => {
+          if has_ascii_prefix(&src[pos + 1..], b"script") && is_script_boundary(b, pos + 7) {
+            state = ScriptState::DoubleEscaped;
+            esc_start = pos + 8;
+            i = pos + 8;
+          } else {
+            i = pos + 1;
+          }
+        }
+      },
+      ScriptState::DoubleEscaped if b[pos] == b'>' => {
+        if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
+          state = ScriptState::Data;
+        }
+        i = pos + 1;
+      }
+      ScriptState::DoubleEscaped => {
+        if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script")) && is_script_boundary(b, pos + 8) {
+          state = ScriptState::Escaped;
+          esc_start = pos + 9;
+          i = pos + 9;
+        } else {
+          i = pos + 1;
+        }
+      }
     }
   }
   None
@@ -579,7 +719,7 @@ fn skip_drop<'a>(mut r: &'a str, tag: &str, nested: bool) -> &'a str {
     return "";
   }
   if !nested {
-    return find_raw_tag_close(r, tag).map_or("", |(_, e)| &r[e..]);
+    return if tag.eq_ignore_ascii_case("script") { find_script_tag_close(r) } else { find_raw_tag_close(r, tag) }.map_or("", |(_, e)| &r[e..]);
   }
   let mut d = 1usize;
   while d > 0 {
