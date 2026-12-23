@@ -18,31 +18,94 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_SSE_EVENT_BYTES: usize = 4 * 1024 * 1024;
 pub const DEFAULT_MAX_DECOMPRESSION_RATIO: usize = 100;
 
-macro_rules! pub_fns { ($($it:item)*) => { $($it)* }; }
-
-pub_fns! {
-    pub(crate) fn is_valid_http_token(s: &str) -> bool { !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)) }
-    pub(crate) fn is_valid_http_field_value(s: &str) -> bool { s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80) }
-    pub(crate) fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-        let b = input.as_bytes();
-        if b.iter().enumerate().any(|(i, &c)| c == b'%' && (i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit())) { return Err("malformed percent-encoding"); }
-        percent_encoding::percent_decode_str(input).decode_utf8().map(|c| c.into_owned()).map_err(|_| "invalid UTF-8")
+pub(crate) fn is_valid_http_token(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b))
+}
+pub(crate) fn is_valid_http_field_value(s: &str) -> bool {
+    s.bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
+pub(crate) fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
+    let b = input.as_bytes();
+    if b.iter().enumerate().any(|(i, &c)| {
+        c == b'%'
+            && (i + 2 >= b.len() || !b[i + 1].is_ascii_hexdigit() || !b[i + 2].is_ascii_hexdigit())
+    }) {
+        return Err("malformed percent-encoding");
     }
-    pub fn normalize_method(method: &str) -> Result<String, HttpError> { let m = method.trim().to_ascii_uppercase(); is_valid_http_token(&m).then_some(m).ok_or_else(|| HttpError::config_error(format!("invalid HTTP method: {method:?}"))) }
-    pub fn default_port(scheme: &str) -> Option<u16> { match scheme.to_ascii_lowercase().as_str() { "http" => Some(80), "https" => Some(443), _ => None } }
-    pub fn sanitize_url(raw: &str) -> String { Url::parse(raw).map_or_else(|_| { if let Some(s) = raw.find("://") { let rest = &raw[s + 3..]; let end = rest.find(['/', '?', '#']).unwrap_or(rest.len()); if let Some(at) = rest[..end].rfind('@') { return format!("{}{}", &raw[..s + 3], &rest[at + 1..]); } } raw.to_owned() }, |u| sanitize_parsed_url(&u)) }
-    pub fn sanitize_parsed_url(url: &Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.as_str().to_owned(); } let mut c = url.clone(); let _ = (c.set_username(""), c.set_password(None)); c.into() }
-    pub(crate) fn redirect_changes_host_or_port(a: &Url, b: &Url) -> bool { a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase) || a.port_or_known_default() != b.port_or_known_default() || !a.scheme().eq_ignore_ascii_case(b.scheme()) }
-    pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> { cordis_core::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}"))) }
-    pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> { cordis_core::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}"))) }
-    pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
-        let mut url = Url::parse(raw).or_else(|e1| match base_url {
-            Some(base) => Url::parse(base).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}"))),
-            None => Err(HttpError::invalid_url(format!("invalid URL '{raw}': {e1}"))),
-        })?;
-        if !params.is_empty() { url.query_pairs_mut().extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str()))); }
-        Ok(url)
+    percent_encoding::percent_decode_str(input)
+        .decode_utf8()
+        .map(|c| c.into_owned())
+        .map_err(|_| "invalid UTF-8")
+}
+pub fn normalize_method(method: &str) -> Result<String, HttpError> {
+    let m = method.trim().to_ascii_uppercase();
+    is_valid_http_token(&m)
+        .then_some(m)
+        .ok_or_else(|| HttpError::config_error(format!("invalid HTTP method: {method:?}")))
+}
+pub fn default_port(scheme: &str) -> Option<u16> {
+    match scheme.to_ascii_lowercase().as_str() {
+        "http" => Some(80),
+        "https" => Some(443),
+        _ => None,
     }
+}
+pub fn sanitize_url(raw: &str) -> String {
+    Url::parse(raw).map_or_else(
+        |_| {
+            if let Some(s) = raw.find("://") {
+                let rest = &raw[s + 3..];
+                let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+                if let Some(at) = rest[..end].rfind('@') {
+                    return format!("{}{}", &raw[..s + 3], &rest[at + 1..]);
+                }
+            }
+            raw.to_owned()
+        },
+        |u| sanitize_parsed_url(&u),
+    )
+}
+pub fn sanitize_parsed_url(url: &Url) -> String {
+    if url.username().is_empty() && url.password().is_none() {
+        return url.as_str().to_owned();
+    }
+    let mut c = url.clone();
+    let _ = (c.set_username(""), c.set_password(None));
+    c.into()
+}
+pub(crate) fn redirect_changes_host_or_port(a: &Url, b: &Url) -> bool {
+    a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase)
+        || a.port_or_known_default() != b.port_or_known_default()
+        || !a.scheme().eq_ignore_ascii_case(b.scheme())
+}
+pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> {
+    cordis_core::codec::encode_postcard(v)
+        .map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}")))
+}
+pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> {
+    cordis_core::codec::decode_postcard(b)
+        .map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}")))
+}
+pub fn resolve_url(
+    raw: &str,
+    base_url: Option<&str>,
+    params: &[(String, String)],
+) -> Result<Url, HttpError> {
+    let mut url = Url::parse(raw).or_else(|e1| match base_url {
+        Some(base) => Url::parse(base)
+            .map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?
+            .join(raw)
+            .map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}"))),
+        None => Err(HttpError::invalid_url(format!("invalid URL '{raw}': {e1}"))),
+    })?;
+    if !params.is_empty() {
+        url.query_pairs_mut()
+            .extend_pairs(params.iter().map(|(k, v)| (k.as_str(), v.as_str())));
+    }
+    Ok(url)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -50,18 +113,50 @@ pub struct HttpHeaders {
     entries: HashMap<String, Vec<String>>,
 }
 impl HttpHeaders {
-    pub_fns! {
-        pub fn new() -> Self { Self::default() }
-        pub fn is_empty(&self) -> bool { self.entries.is_empty() }
-        pub fn len(&self) -> usize { self.entries.len() }
-        pub fn set(&mut self, k: impl Into<String>, v: impl Into<String>) { self.entries.insert(k.into().to_ascii_lowercase(), vec![v.into()]); }
-        pub fn with(mut self, k: impl Into<String>, v: impl Into<String>) -> Self { self.set(k, v); self }
-        pub fn append(&mut self, k: impl Into<String>, v: impl Into<String>) { self.entries.entry(k.into().to_ascii_lowercase()).or_default().push(v.into()); }
-        pub fn remove(&mut self, k: &str) -> Option<Vec<String>> { self.entries.remove(&k.to_ascii_lowercase()) }
-        pub fn contains(&self, k: &str) -> bool { self.entries.contains_key(&k.to_ascii_lowercase()) }
-        pub fn get(&self, k: &str) -> Option<&str> { self.entries.get(&k.to_ascii_lowercase()).and_then(|v| v.first()).map(String::as_str) }
-        pub fn get_all(&self, k: &str) -> &[String] { self.entries.get(&k.to_ascii_lowercase()).map_or(&[], Vec::as_slice) }
-        pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> { self.entries.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str()))) }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+    pub fn set(&mut self, k: impl Into<String>, v: impl Into<String>) {
+        self.entries
+            .insert(k.into().to_ascii_lowercase(), vec![v.into()]);
+    }
+    pub fn with(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+        self.set(k, v);
+        self
+    }
+    pub fn append(&mut self, k: impl Into<String>, v: impl Into<String>) {
+        self.entries
+            .entry(k.into().to_ascii_lowercase())
+            .or_default()
+            .push(v.into());
+    }
+    pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
+        self.entries.remove(&k.to_ascii_lowercase())
+    }
+    pub fn contains(&self, k: &str) -> bool {
+        self.entries.contains_key(&k.to_ascii_lowercase())
+    }
+    pub fn get(&self, k: &str) -> Option<&str> {
+        self.entries
+            .get(&k.to_ascii_lowercase())
+            .and_then(|v| v.first())
+            .map(String::as_str)
+    }
+    pub fn get_all(&self, k: &str) -> &[String] {
+        self.entries
+            .get(&k.to_ascii_lowercase())
+            .map_or(&[], Vec::as_slice)
+    }
+    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+        self.entries
+            .iter()
+            .flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
     }
 }
 
@@ -84,13 +179,35 @@ macro_rules! patch_ops {
     };
 }
 impl HeaderPatch {
-    pub_fns! {
-        pub fn new() -> Self { Self::default() }
-        pub fn is_empty(&self) -> bool { self.ops.is_empty() }
-        pub fn entries(&self) -> &[(String, HeaderPatchOp)] { &self.ops }
-        pub fn extend_from(&mut self, other: &Self) { self.ops.extend(other.ops.iter().cloned()); }
-        pub fn insert(&mut self, k: impl Into<String>, v: Option<String>) { if let Some(v) = v { self.push_set(k, v); } else { self.push_omit(k); } }
-        pub fn apply_to(&self, target: &mut HttpHeaders) { for (k, op) in &self.ops { match op { HeaderPatchOp::Set(v) => target.set(k.clone(), v.clone()), HeaderPatchOp::Append(v) => target.append(k.clone(), v.clone()), HeaderPatchOp::Omit => { target.remove(k); } } } }
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.ops.is_empty()
+    }
+    pub fn entries(&self) -> &[(String, HeaderPatchOp)] {
+        &self.ops
+    }
+    pub fn extend_from(&mut self, other: &Self) {
+        self.ops.extend(other.ops.iter().cloned());
+    }
+    pub fn insert(&mut self, k: impl Into<String>, v: Option<String>) {
+        if let Some(v) = v {
+            self.push_set(k, v);
+        } else {
+            self.push_omit(k);
+        }
+    }
+    pub fn apply_to(&self, target: &mut HttpHeaders) {
+        for (k, op) in &self.ops {
+            match op {
+                HeaderPatchOp::Set(v) => target.set(k.clone(), v.clone()),
+                HeaderPatchOp::Append(v) => target.append(k.clone(), v.clone()),
+                HeaderPatchOp::Omit => {
+                    target.remove(k);
+                }
+            }
+        }
     }
     patch_ops!(set / push_set (v) => HeaderPatchOp::Set(v.into()), append / push_append (v) => HeaderPatchOp::Append(v.into()), omit / push_omit () => HeaderPatchOp::Omit);
 }
@@ -132,8 +249,19 @@ pub struct RetryConfig {
     pub status_codes: Option<Vec<u16>>,
 }
 impl RetryConfig {
-    pub_fns! {
-        pub fn merge(&self, ov: &Self) -> Self { Self { max_retries: ov.max_retries.or(self.max_retries), delay: ov.delay.or(self.delay), max_delay: ov.max_delay.or(self.max_delay), backoff_factor: ov.backoff_factor.or(self.backoff_factor), jitter: ov.jitter.or(self.jitter), methods: ov.methods.clone().or_else(|| self.methods.clone()), status_codes: ov.status_codes.clone().or_else(|| self.status_codes.clone()) } }
+    pub fn merge(&self, ov: &Self) -> Self {
+        Self {
+            max_retries: ov.max_retries.or(self.max_retries),
+            delay: ov.delay.or(self.delay),
+            max_delay: ov.max_delay.or(self.max_delay),
+            backoff_factor: ov.backoff_factor.or(self.backoff_factor),
+            jitter: ov.jitter.or(self.jitter),
+            methods: ov.methods.clone().or_else(|| self.methods.clone()),
+            status_codes: ov
+                .status_codes
+                .clone()
+                .or_else(|| self.status_codes.clone()),
+        }
     }
 }
 #[derive(Debug, Clone)]
@@ -147,28 +275,70 @@ pub struct ResolvedRetryPolicy {
     pub status_codes: HashSet<u16>,
 }
 impl ResolvedRetryPolicy {
-    pub_fns! {
-        pub fn allows_method(&self, m: &str) -> bool { self.methods.contains(&m.to_ascii_uppercase()) }
-        pub fn allows_status(&self, s: u16) -> bool { self.status_codes.contains(&s) }
+    pub fn allows_method(&self, m: &str) -> bool {
+        self.methods.contains(&m.to_ascii_uppercase())
+    }
+    pub fn allows_status(&self, s: u16) -> bool {
+        self.status_codes.contains(&s)
     }
 }
-pub_fns! {
-    pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
-        ResolvedRetryPolicy {
-            max_retries: cfg.max_retries.unwrap_or(0),
-            delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
-            max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
-            backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
-            jitter: cfg.jitter.unwrap_or(true),
-            methods: cfg.methods.as_ref().map_or_else(|| ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"].into_iter().map(str::to_owned).collect(), |m| m.iter().map(|s| s.to_ascii_uppercase()).collect()),
-            status_codes: cfg.status_codes.as_ref().map_or_else(|| [408, 429, 500, 502, 503, 504].into_iter().collect(), |s| s.iter().copied().collect()),
-        }
+pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
+    ResolvedRetryPolicy {
+        max_retries: cfg.max_retries.unwrap_or(0),
+        delay: Duration::from_millis(cfg.delay.unwrap_or(500)),
+        max_delay: Duration::from_millis(cfg.max_delay.unwrap_or(30_000)),
+        backoff_factor: cfg.backoff_factor.unwrap_or(2.0).max(1.0),
+        jitter: cfg.jitter.unwrap_or(true),
+        methods: cfg.methods.as_ref().map_or_else(
+            || {
+                ["GET", "HEAD", "OPTIONS", "PUT", "DELETE"]
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect()
+            },
+            |m| m.iter().map(|s| s.to_ascii_uppercase()).collect(),
+        ),
+        status_codes: cfg.status_codes.as_ref().map_or_else(
+            || [408, 429, 500, 502, 503, 504].into_iter().collect(),
+            |s| s.iter().copied().collect(),
+        ),
     }
-    pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> { let t = value.trim(); t.parse::<u64>().ok().map(Duration::from_secs).or_else(|| Some(httpdate::parse_http_date(t).ok()?.duration_since(now).unwrap_or(Duration::ZERO))) }
-    pub fn parse_retry_after(value: &str) -> Option<Duration> { parse_retry_after_at(value, SystemTime::now()) }
-    pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration { let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64); let ms = if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }; Duration::from_millis(ms.max(0.0) as u64) }
-    pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration { let r = crate::next_entropy_bytes(); let bits = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]); compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64)) }
-    pub fn default_validate_status(status: u16) -> bool { (200..300).contains(&status) }
+}
+pub fn parse_retry_after_at(value: &str, now: SystemTime) -> Option<Duration> {
+    let t = value.trim();
+    t.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+        Some(
+            httpdate::parse_http_date(t)
+                .ok()?
+                .duration_since(now)
+                .unwrap_or(Duration::ZERO),
+        )
+    })
+}
+pub fn parse_retry_after(value: &str) -> Option<Duration> {
+    parse_retry_after_at(value, SystemTime::now())
+}
+pub fn compute_backoff_delay_with_random(
+    p: &ResolvedRetryPolicy,
+    attempt: u32,
+    rand: f64,
+) -> Duration {
+    let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32))
+        .min(p.max_delay.as_millis() as f64);
+    let ms = if p.jitter {
+        raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0))
+    } else {
+        raw
+    };
+    Duration::from_millis(ms.max(0.0) as u64)
+}
+pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
+    let r = crate::next_entropy_bytes();
+    let bits = u64::from_le_bytes([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]]);
+    compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
+}
+pub fn default_validate_status(status: u16) -> bool {
+    (200..300).contains(&status)
 }
 
 pub type StatusValidator = Arc<dyn Fn(u16) -> bool + Send + Sync>;
@@ -231,14 +401,26 @@ cfg_eq_merge!(
         effective_max_decompression_ratio(&self) -> Option<usize> : opt_limit(self.max_decompression_ratio, DEFAULT_MAX_DECOMPRESSION_RATIO)
     ]
 );
-pub_fns! {
-    impl fmt::Debug for HttpConfig { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.debug_struct("HttpConfig").field("base_url", &self.base_url).field("timeout", &self.timeout).field("tls", &self.tls).finish() } }
+impl fmt::Debug for HttpConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpConfig")
+            .field("base_url", &self.base_url)
+            .field("timeout", &self.timeout)
+            .field("tls", &self.tls)
+            .finish()
+    }
 }
 impl HttpConfig {
-    pub_fns! {
-        pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self { configs.into_iter().fold(Self::default(), |a, c| a.merge(c)) }
-        pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self { self.tls = Some(tls); self }
-        pub fn with_cookie_store(mut self, s: Arc<dyn CookieStore>) -> Self { self.cookie_store = Some(s); self }
+    pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
+        configs.into_iter().fold(Self::default(), |a, c| a.merge(c))
+    }
+    pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
+        self.tls = Some(tls);
+        self
+    }
+    pub fn with_cookie_store(mut self, s: Arc<dyn CookieStore>) -> Self {
+        self.cookie_store = Some(s);
+        self
     }
 }
 
@@ -300,13 +482,41 @@ impl RequestConfig {
             multipart(f: MultipartForm) => |self| self.body = f.into_body()
         ]
     );
-    pub_fns! {
-        pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, ps: I) -> Self { self.params.extend(ps.into_iter().map(|(k, v)| (k.into(), v.into()))); self }
-        pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { let qs = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("query encode: {e}")))?; self.params.extend(url::form_urlencoded::parse(qs.as_bytes()).map(|(k, v)| (k.into_owned(), v.into_owned()))); Ok(self) }
-        pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::json(v)?; Ok(self) }
-        pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> { self.body = RequestBody::form(v)?; Ok(self) }
-        pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.body = RequestBody::form_pairs(p); self }
-        pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self { self.validate_status = Some(Arc::new(f)); self }
+    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(
+        mut self,
+        ps: I,
+    ) -> Self {
+        self.params
+            .extend(ps.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+    }
+    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+        let qs = serde_urlencoded::to_string(v)
+            .map_err(|e| HttpError::config_error(format!("query encode: {e}")))?;
+        self.params.extend(
+            url::form_urlencoded::parse(qs.as_bytes())
+                .map(|(k, v)| (k.into_owned(), v.into_owned())),
+        );
+        Ok(self)
+    }
+    pub fn json<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+        self.body = RequestBody::json(v)?;
+        Ok(self)
+    }
+    pub fn form<T: Serialize + ?Sized>(mut self, v: &T) -> Result<Self, HttpError> {
+        self.body = RequestBody::form(v)?;
+        Ok(self)
+    }
+    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(
+        mut self,
+        p: I,
+    ) -> Self {
+        self.body = RequestBody::form_pairs(p);
+        self
+    }
+    pub fn validate_status<F: Fn(u16) -> bool + Send + Sync + 'static>(mut self, f: F) -> Self {
+        self.validate_status = Some(Arc::new(f));
+        self
     }
 }
 
@@ -315,36 +525,79 @@ pub struct ConfigValidationError {
     pub path: String,
     pub message: String,
 }
-pub_fns! {
-    impl fmt::Display for ConfigValidationError { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { write!(f, "{}: {}", self.path, self.message) } }
-    impl std::error::Error for ConfigValidationError {}
-    pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
-        let err = |p: &str, m: &str| Err(ConfigValidationError { path: p.into(), message: m.into() });
-        if let Some(base) = &config.base_url && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https")) { return err("base_url", "must be a valid http/https URL"); }
-        for (name, op) in config.headers.entries() {
-            if !is_valid_http_token(name) { return err(&format!("headers.{name}"), "invalid HTTP header name"); }
-            if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op && !is_valid_http_field_value(v) { return err(&format!("headers.{name}"), "invalid HTTP header value"); }
-        }
-        if let Some(r) = &config.retry {
-            if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) { return err("retry.backoff_factor", "must be finite and >= 1.0"); }
-            if let (Some(d), Some(m)) = (r.delay, r.max_delay) && m < d { return err("retry.max_delay", "must be >= retry.delay"); }
-        }
-        if let Some(tls) = &config.tls {
-            if let Some(id) = &tls.client_identity {
-                let empty = match id {
-                    crate::ssrf::ClientIdentity::Pem { cert_chain_pem, private_key_pem } => cert_chain_pem.is_empty() || private_key_pem.is_empty(),
-                    crate::ssrf::ClientIdentity::PemBundle(b) => b.is_empty(),
-                    crate::ssrf::ClientIdentity::Der { cert_chain_der, private_key_der } => cert_chain_der.is_empty() || cert_chain_der.iter().any(Vec::is_empty) || private_key_der.is_empty(),
-                };
-                if empty { return err("tls.clientIdentity", "client identity buffers must not be empty"); }
-            }
-            #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
-            crate::ssrf::build_rustls_client_config(tls, vec![b"http/1.1".to_vec()]).map_err(|e| ConfigValidationError { path: "tls".into(), message: e.message().to_owned() })?;
-            #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
-            return err("tls", "TLS configuration requires the `tls` feature");
-        }
-        Ok(())
+impl fmt::Display for ConfigValidationError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}: {}", self.path, self.message)
     }
+}
+impl std::error::Error for ConfigValidationError {}
+pub fn validate_http_config(config: &HttpConfig) -> Result<(), ConfigValidationError> {
+    let err = |p: &str, m: &str| {
+        Err(ConfigValidationError {
+            path: p.into(),
+            message: m.into(),
+        })
+    };
+    if let Some(base) = &config.base_url
+        && !Url::parse(base).is_ok_and(|u| matches!(u.scheme(), "http" | "https"))
+    {
+        return err("base_url", "must be a valid http/https URL");
+    }
+    for (name, op) in config.headers.entries() {
+        if !is_valid_http_token(name) {
+            return err(&format!("headers.{name}"), "invalid HTTP header name");
+        }
+        if let HeaderPatchOp::Set(v) | HeaderPatchOp::Append(v) = op
+            && !is_valid_http_field_value(v)
+        {
+            return err(&format!("headers.{name}"), "invalid HTTP header value");
+        }
+    }
+    if let Some(r) = &config.retry {
+        if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
+            return err("retry.backoff_factor", "must be finite and >= 1.0");
+        }
+        if let (Some(d), Some(m)) = (r.delay, r.max_delay)
+            && m < d
+        {
+            return err("retry.max_delay", "must be >= retry.delay");
+        }
+    }
+    if let Some(tls) = &config.tls {
+        if let Some(id) = &tls.client_identity {
+            let empty = match id {
+                crate::ssrf::ClientIdentity::Pem {
+                    cert_chain_pem,
+                    private_key_pem,
+                } => cert_chain_pem.is_empty() || private_key_pem.is_empty(),
+                crate::ssrf::ClientIdentity::PemBundle(b) => b.is_empty(),
+                crate::ssrf::ClientIdentity::Der {
+                    cert_chain_der,
+                    private_key_der,
+                } => {
+                    cert_chain_der.is_empty()
+                        || cert_chain_der.iter().any(Vec::is_empty)
+                        || private_key_der.is_empty()
+                }
+            };
+            if empty {
+                return err(
+                    "tls.clientIdentity",
+                    "client identity buffers must not be empty",
+                );
+            }
+        }
+        #[cfg(all(not(target_arch = "wasm32"), feature = "tls"))]
+        crate::ssrf::build_rustls_client_config(tls, vec![b"http/1.1".to_vec()]).map_err(|e| {
+            ConfigValidationError {
+                path: "tls".into(),
+                message: e.message().to_owned(),
+            }
+        })?;
+        #[cfg(all(not(target_arch = "wasm32"), not(feature = "tls")))]
+        return err("tls", "TLS configuration requires the `tls` feature");
+    }
+    Ok(())
 }
 
 pub mod cookie {
@@ -387,12 +640,20 @@ pub mod cookie {
         pub last_access_order: u64,
     }
     impl StoredCookie {
-        pub_fns! {
-            fn is_expired(&self, now: i64) -> bool { self.expires_at_unix_secs.is_some_and(|e| e <= now) }
-            fn matches(&self, host: &str, path: &str, https: bool) -> bool {
-                (!self.secure || https) && if self.host_only { host == self.domain } else { domain_matches(host, &self.domain) }
-                    && (path == self.path || path.strip_prefix(&self.path).is_some_and(|r| self.path.ends_with('/') || r.starts_with('/')))
-            }
+        fn is_expired(&self, now: i64) -> bool {
+            self.expires_at_unix_secs.is_some_and(|e| e <= now)
+        }
+        fn matches(&self, host: &str, path: &str, https: bool) -> bool {
+            (!self.secure || https)
+                && if self.host_only {
+                    host == self.domain
+                } else {
+                    domain_matches(host, &self.domain)
+                }
+                && (path == self.path
+                    || path
+                        .strip_prefix(&self.path)
+                        .is_some_and(|r| self.path.ends_with('/') || r.starts_with('/')))
         }
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -401,38 +662,117 @@ pub mod cookie {
         pub version: u32,
         pub cookies: Vec<StoredCookie>,
     }
-    pub_fns! {
-        fn snap_v1() -> u32 { 1 }
-        fn now_secs() -> i64 { SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) }
-        fn default_path(p: &str) -> String { if !p.starts_with('/') { return "/".into(); } match p.rfind('/') { Some(0) | None => "/".into(), Some(i) => p[..i].to_owned() } }
-        fn domain_matches(host: &str, dom: &str) -> bool { host == dom || (host.parse::<IpAddr>().is_err() && host.len() > dom.len() && host.ends_with(dom) && host.as_bytes()[host.len() - dom.len() - 1] == b'.') }
-        pub fn parse_set_cookie(header: &str, url: &Url, now: i64) -> Option<StoredCookie> {
-            let scheme = url.scheme().to_ascii_lowercase();
-            if !matches!(scheme.as_str(), "http" | "https") { return None; }
-            let (host, https) = (url.host_str()?.trim_end_matches('.').to_ascii_lowercase(), scheme == "https");
-            let mut parts = header.split(';');
-            let (rn, rv) = parts.next()?.split_once('=')?;
-            let name = rn.trim();
-            if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7F) { return None; }
-            let (mut domain, mut host_only, mut path) = (host.clone(), true, default_path(url.path()));
-            let (mut secure, mut http_only, mut same_site, mut max_age, mut expires) = (false, false, None, None, None);
-            for attr in parts.map(str::trim).filter(|a| !a.is_empty()) {
-                let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
-                match k.to_ascii_lowercase().as_str() {
-                    "domain" => { let d = v.trim_start_matches('.').to_ascii_lowercase(); if d.is_empty() || !d.contains('.') || !domain_matches(&host, &d) { return None; } (domain, host_only) = (d, false); }
-                    "path" => path = if v.starts_with('/') { v.to_owned() } else { default_path(url.path()) },
-                    "secure" => secure = true,
-                    "httponly" => http_only = true,
-                    "samesite" => same_site = match v.to_ascii_lowercase().as_str() { "strict" => Some(SameSite::Strict), "lax" => Some(SameSite::Lax), "none" => Some(SameSite::None), _ => None },
-                    "max-age" => if let Ok(s) = v.parse::<i64>() { max_age = Some(if s <= 0 { i64::MIN / 2 } else { now.saturating_add(s) }); },
-                    "expires" => if let Ok(st) = httpdate::parse_http_date(v) { expires = Some(st.duration_since(UNIX_EPOCH).map_or_else(|e| -(e.duration().as_secs() as i64), |d| d.as_secs() as i64)); },
-                    _ => {}
-                }
-            }
-            let nl = name.to_ascii_lowercase();
-            if (secure && !https) || (nl.starts_with("__secure-") && (!secure || !https)) || (nl.starts_with("__host-") && (!secure || !https || !host_only || path != "/")) { return None; }
-            Some(StoredCookie { name: name.to_owned(), value: rv.trim().to_owned(), domain, host_only, path, secure, http_only, same_site, expires_at_unix_secs: max_age.or(expires), creation_order: 0, last_access_order: 0 })
+    fn snap_v1() -> u32 {
+        1
+    }
+    fn now_secs() -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as i64)
+    }
+    fn default_path(p: &str) -> String {
+        if !p.starts_with('/') {
+            return "/".into();
         }
+        match p.rfind('/') {
+            Some(0) | None => "/".into(),
+            Some(i) => p[..i].to_owned(),
+        }
+    }
+    fn domain_matches(host: &str, dom: &str) -> bool {
+        host == dom
+            || (host.parse::<IpAddr>().is_err()
+                && host.len() > dom.len()
+                && host.ends_with(dom)
+                && host.as_bytes()[host.len() - dom.len() - 1] == b'.')
+    }
+    pub fn parse_set_cookie(header: &str, url: &Url, now: i64) -> Option<StoredCookie> {
+        let scheme = url.scheme().to_ascii_lowercase();
+        if !matches!(scheme.as_str(), "http" | "https") {
+            return None;
+        }
+        let (host, https) = (
+            url.host_str()?.trim_end_matches('.').to_ascii_lowercase(),
+            scheme == "https",
+        );
+        let mut parts = header.split(';');
+        let (rn, rv) = parts.next()?.split_once('=')?;
+        let name = rn.trim();
+        if name.is_empty() || name.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+            return None;
+        }
+        let (mut domain, mut host_only, mut path) = (host.clone(), true, default_path(url.path()));
+        let (mut secure, mut http_only, mut same_site, mut max_age, mut expires) =
+            (false, false, None, None, None);
+        for attr in parts.map(str::trim).filter(|a| !a.is_empty()) {
+            let (k, v) = attr
+                .split_once('=')
+                .map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
+            match k.to_ascii_lowercase().as_str() {
+                "domain" => {
+                    let d = v.trim_start_matches('.').to_ascii_lowercase();
+                    if d.is_empty() || !d.contains('.') || !domain_matches(&host, &d) {
+                        return None;
+                    }
+                    (domain, host_only) = (d, false);
+                }
+                "path" => {
+                    path = if v.starts_with('/') {
+                        v.to_owned()
+                    } else {
+                        default_path(url.path())
+                    }
+                }
+                "secure" => secure = true,
+                "httponly" => http_only = true,
+                "samesite" => {
+                    same_site = match v.to_ascii_lowercase().as_str() {
+                        "strict" => Some(SameSite::Strict),
+                        "lax" => Some(SameSite::Lax),
+                        "none" => Some(SameSite::None),
+                        _ => None,
+                    }
+                }
+                "max-age" => {
+                    if let Ok(s) = v.parse::<i64>() {
+                        max_age = Some(if s <= 0 {
+                            i64::MIN / 2
+                        } else {
+                            now.saturating_add(s)
+                        });
+                    }
+                }
+                "expires" => {
+                    if let Ok(st) = httpdate::parse_http_date(v) {
+                        expires = Some(st.duration_since(UNIX_EPOCH).map_or_else(
+                            |e| -(e.duration().as_secs() as i64),
+                            |d| d.as_secs() as i64,
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let nl = name.to_ascii_lowercase();
+        if (secure && !https)
+            || (nl.starts_with("__secure-") && (!secure || !https))
+            || (nl.starts_with("__host-") && (!secure || !https || !host_only || path != "/"))
+        {
+            return None;
+        }
+        Some(StoredCookie {
+            name: name.to_owned(),
+            value: rv.trim().to_owned(),
+            domain,
+            host_only,
+            path,
+            secure,
+            http_only,
+            same_site,
+            expires_at_unix_secs: max_age.or(expires),
+            creation_order: 0,
+            last_access_order: 0,
+        })
     }
 
     type CookieKey = (String, String, String);
@@ -443,43 +783,76 @@ pub mod cookie {
         max_per_domain: usize,
     }
     impl JarInner {
-        pub_fns! {
-            fn next_seq(&mut self) -> u64 { self.seq = self.seq.wrapping_add(1); self.seq }
-            fn evict(&mut self, mut keys: Vec<(u64, CookieKey)>, limit: usize) { if limit == 0 || keys.len() <= limit { return; } let excess = keys.len() - limit; keys.sort_by_key(|(o, _)| *o); for (_, k) in keys.into_iter().take(excess) { self.cookies.remove(&k); } }
-            fn insert(&mut self, mut c: StoredCookie, now: i64, secure_origin: bool) {
-                let key = (c.domain.clone(), c.path.clone(), c.name.clone());
-                if !secure_origin && self.cookies.get(&key).is_some_and(|e| e.secure) { return; }
-                if c.is_expired(now) { self.cookies.remove(&key); return; }
+        fn next_seq(&mut self) -> u64 {
+            self.seq = self.seq.wrapping_add(1);
+            self.seq
+        }
+        fn evict(&mut self, mut keys: Vec<(u64, CookieKey)>, limit: usize) {
+            if limit == 0 || keys.len() <= limit {
+                return;
+            }
+            let excess = keys.len() - limit;
+            keys.sort_by_key(|(o, _)| *o);
+            for (_, k) in keys.into_iter().take(excess) {
+                self.cookies.remove(&k);
+            }
+        }
+        fn insert(&mut self, mut c: StoredCookie, now: i64, secure_origin: bool) {
+            let key = (c.domain.clone(), c.path.clone(), c.name.clone());
+            if !secure_origin && self.cookies.get(&key).is_some_and(|e| e.secure) {
+                return;
+            }
+            if c.is_expired(now) {
+                self.cookies.remove(&key);
+                return;
+            }
+            let seq = self.next_seq();
+            c.last_access_order = seq;
+            c.creation_order = self.cookies.get(&key).map_or(seq, |e| e.creation_order);
+            let dom = c.domain.clone();
+            self.cookies.insert(key, c);
+            self.cookies.retain(|_, v| !v.is_expired(now));
+            let dk = self
+                .cookies
+                .iter()
+                .filter(|(_, v)| v.domain == dom)
+                .map(|(k, v)| (v.last_access_order, k.clone()))
+                .collect();
+            self.evict(dk, self.max_per_domain);
+            let all = self
+                .cookies
+                .iter()
+                .map(|(k, v)| (v.last_access_order, k.clone()))
+                .collect();
+            self.evict(all, self.max_cookies);
+        }
+        fn cookie_header(&mut self, url: &Url, now: i64) -> Option<String> {
+            let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
+            let (path, https) = (url.path(), url.scheme().eq_ignore_ascii_case("https"));
+            let mut matched: Vec<_> = self
+                .cookies
+                .iter()
+                .filter(|(_, c)| !c.is_expired(now) && c.matches(&host, path, https))
+                .map(|(k, c)| (c.path.len(), c.creation_order, k.clone()))
+                .collect();
+            if matched.is_empty() {
+                return None;
+            }
+            matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+            let mut out = String::new();
+            for (_, _, key) in matched {
                 let seq = self.next_seq();
-                c.last_access_order = seq;
-                c.creation_order = self.cookies.get(&key).map_or(seq, |e| e.creation_order);
-                let dom = c.domain.clone();
-                self.cookies.insert(key, c);
-                self.cookies.retain(|_, v| !v.is_expired(now));
-                let dk = self.cookies.iter().filter(|(_, v)| v.domain == dom).map(|(k, v)| (v.last_access_order, k.clone())).collect();
-                self.evict(dk, self.max_per_domain);
-                let all = self.cookies.iter().map(|(k, v)| (v.last_access_order, k.clone())).collect();
-                self.evict(all, self.max_cookies);
-            }
-            fn cookie_header(&mut self, url: &Url, now: i64) -> Option<String> {
-                let host = url.host_str()?.trim_end_matches('.').to_ascii_lowercase();
-                let (path, https) = (url.path(), url.scheme().eq_ignore_ascii_case("https"));
-                let mut matched: Vec<_> = self.cookies.iter().filter(|(_, c)| !c.is_expired(now) && c.matches(&host, path, https)).map(|(k, c)| (c.path.len(), c.creation_order, k.clone())).collect();
-                if matched.is_empty() { return None; }
-                matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-                let mut out = String::new();
-                for (_, _, key) in matched {
-                    let seq = self.next_seq();
-                    if let Some(c) = self.cookies.get_mut(&key) {
-                        c.last_access_order = seq;
-                        if !out.is_empty() { out.push_str("; "); }
-                        out.push_str(&c.name);
-                        out.push('=');
-                        out.push_str(&c.value);
+                if let Some(c) = self.cookies.get_mut(&key) {
+                    c.last_access_order = seq;
+                    if !out.is_empty() {
+                        out.push_str("; ");
                     }
+                    out.push_str(&c.name);
+                    out.push('=');
+                    out.push_str(&c.value);
                 }
-                Some(out)
             }
+            Some(out)
         }
     }
 
@@ -492,33 +865,83 @@ pub mod cookie {
         }
     }
     impl MemoryCookieJar {
-        pub_fns! {
-            pub fn new() -> Self { Self::with_limits(DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN) }
-            pub fn with_limits(max_cookies: usize, max_per_domain: usize) -> Self { Self { inner: Mutex::new(JarInner { cookies: HashMap::new(), seq: 0, max_cookies, max_per_domain }) } }
-            pub fn len(&self) -> usize { self.inner.lock().map_or(0, |g| g.cookies.len()) }
-            pub fn is_empty(&self) -> bool { self.len() == 0 }
-            pub fn clear(&self) { if let Ok(mut g) = self.inner.lock() { g.cookies.clear(); } }
-            pub fn store_response_cookies_at(&self, url: &Url, headers: &[String], now: i64) { let sec = url.scheme().eq_ignore_ascii_case("https"); if let Ok(mut g) = self.inner.lock() { for h in headers { if let Some(c) = parse_set_cookie(h, url, now) { g.insert(c, now, sec); } } } }
-            pub fn cookie_header_for_url_at(&self, url: &Url, now: i64) -> Option<String> { self.inner.lock().ok().and_then(|mut g| g.cookie_header(url, now)) }
-            pub fn snapshot(&self) -> CookieJarSnapshot { let now = now_secs(); let mut cookies: Vec<_> = self.inner.lock().map_or_default(|g| g.cookies.values().filter(|c| c.expires_at_unix_secs.is_some() && !c.is_expired(now)).cloned().collect()); cookies.sort_by_key(|c| c.creation_order); CookieJarSnapshot { version: 1, cookies } }
-            pub fn to_postcard_bytes(&self) -> Result<Vec<u8>, HttpError> { super::to_postcard_bytes(&self.snapshot()) }
-            pub fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, HttpError> {
-                let snap: CookieJarSnapshot = super::from_postcard_bytes(bytes)?;
-                let (jar, now) = (Self::new(), now_secs());
-                if let Ok(mut g) = jar.inner.lock() {
-                    for c in snap.cookies.into_iter().filter(|c| !c.is_expired(now)) {
-                        g.seq = g.seq.max(c.creation_order).max(c.last_access_order);
-                        g.cookies.insert((c.domain.clone(), c.path.clone(), c.name.clone()), c);
-                    }
-                }
-                Ok(jar)
+        pub fn new() -> Self {
+            Self::with_limits(DEFAULT_MAX_COOKIES, DEFAULT_MAX_COOKIES_PER_DOMAIN)
+        }
+        pub fn with_limits(max_cookies: usize, max_per_domain: usize) -> Self {
+            Self {
+                inner: Mutex::new(JarInner {
+                    cookies: HashMap::new(),
+                    seq: 0,
+                    max_cookies,
+                    max_per_domain,
+                }),
             }
         }
+        pub fn len(&self) -> usize {
+            self.inner.lock().map_or(0, |g| g.cookies.len())
+        }
+        pub fn is_empty(&self) -> bool {
+            self.len() == 0
+        }
+        pub fn clear(&self) {
+            if let Ok(mut g) = self.inner.lock() {
+                g.cookies.clear();
+            }
+        }
+        pub fn store_response_cookies_at(&self, url: &Url, headers: &[String], now: i64) {
+            let sec = url.scheme().eq_ignore_ascii_case("https");
+            if let Ok(mut g) = self.inner.lock() {
+                for h in headers {
+                    if let Some(c) = parse_set_cookie(h, url, now) {
+                        g.insert(c, now, sec);
+                    }
+                }
+            }
+        }
+        pub fn cookie_header_for_url_at(&self, url: &Url, now: i64) -> Option<String> {
+            self.inner
+                .lock()
+                .ok()
+                .and_then(|mut g| g.cookie_header(url, now))
+        }
+        pub fn snapshot(&self) -> CookieJarSnapshot {
+            let now = now_secs();
+            let mut cookies: Vec<_> = self.inner.lock().map_or_default(|g| {
+                g.cookies
+                    .values()
+                    .filter(|c| c.expires_at_unix_secs.is_some() && !c.is_expired(now))
+                    .cloned()
+                    .collect()
+            });
+            cookies.sort_by_key(|c| c.creation_order);
+            CookieJarSnapshot {
+                version: 1,
+                cookies,
+            }
+        }
+        pub fn to_postcard_bytes(&self) -> Result<Vec<u8>, HttpError> {
+            super::to_postcard_bytes(&self.snapshot())
+        }
+        pub fn from_postcard_bytes(bytes: &[u8]) -> Result<Self, HttpError> {
+            let snap: CookieJarSnapshot = super::from_postcard_bytes(bytes)?;
+            let (jar, now) = (Self::new(), now_secs());
+            if let Ok(mut g) = jar.inner.lock() {
+                for c in snap.cookies.into_iter().filter(|c| !c.is_expired(now)) {
+                    g.seq = g.seq.max(c.creation_order).max(c.last_access_order);
+                    g.cookies
+                        .insert((c.domain.clone(), c.path.clone(), c.name.clone()), c);
+                }
+            }
+            Ok(jar)
+        }
     }
-    pub_fns! {
-        impl CookieStore for MemoryCookieJar {
-            fn store_response_cookies(&self, url: &Url, hdrs: &[String]) { self.store_response_cookies_at(url, hdrs, now_secs()); }
-            fn cookie_header_for_url(&self, url: &Url) -> Option<String> { self.cookie_header_for_url_at(url, now_secs()) }
+    impl CookieStore for MemoryCookieJar {
+        fn store_response_cookies(&self, url: &Url, hdrs: &[String]) {
+            self.store_response_cookies_at(url, hdrs, now_secs());
+        }
+        fn cookie_header_for_url(&self, url: &Url) -> Option<String> {
+            self.cookie_header_for_url_at(url, now_secs())
         }
     }
 }

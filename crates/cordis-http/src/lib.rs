@@ -63,9 +63,6 @@ pub(crate) fn next_entropy_bytes() -> [u8; 16] {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-macro_rules! lru_fns { ($($it:item)*) => { $($it)* }; }
-
-#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct LruCache<K, V> {
     cap: usize,
     map: HashMap<K, V>,
@@ -73,20 +70,55 @@ pub(crate) struct LruCache<K, V> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
-    lru_fns! {
-        pub(crate) fn with_capacity(cap: usize) -> Self { let c = cap.min(64); Self { cap, map: HashMap::with_capacity(c), order: VecDeque::with_capacity(c) } }
-        pub(crate) fn len(&self) -> usize { self.map.len() }
-        pub(crate) fn get(&mut self, k: &K) -> Option<&V> { if self.map.contains_key(k) { self.touch(k); self.map.get(k) } else { None } }
-        pub(crate) fn drain_all(&mut self) -> Vec<V> { self.order.clear(); self.map.drain().map(|(_, v)| v).collect() }
-        pub(crate) fn clear(&mut self) { self.map.clear(); self.order.clear(); }
-        fn touch(&mut self, key: &K) { if let Some(p) = self.order.iter().position(|k| k == key) && let Some(k) = self.order.remove(p) { self.order.push_back(k); } }
-        pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
-            if self.cap == 0 { return None; }
-            if let Some(prev) = self.map.insert(k.clone(), v) { self.touch(&k); return Some(prev); }
-            self.order.push_back(k);
-            let mut ev = None;
-            while self.map.len() > self.cap { if let Some(old) = self.order.pop_front() { ev = self.map.remove(&old); } }
-            ev
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        let c = cap.min(64);
+        Self {
+            cap,
+            map: HashMap::with_capacity(c),
+            order: VecDeque::with_capacity(c),
         }
+    }
+    pub(crate) fn len(&self) -> usize {
+        self.map.len()
+    }
+    pub(crate) fn get(&mut self, k: &K) -> Option<&V> {
+        if self.map.contains_key(k) {
+            self.touch(k);
+            self.map.get(k)
+        } else {
+            None
+        }
+    }
+    pub(crate) fn drain_all(&mut self) -> Vec<V> {
+        self.order.clear();
+        self.map.drain().map(|(_, v)| v).collect()
+    }
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.order.clear();
+    }
+    fn touch(&mut self, key: &K) {
+        if let Some(p) = self.order.iter().position(|k| k == key)
+            && let Some(k) = self.order.remove(p)
+        {
+            self.order.push_back(k);
+        }
+    }
+    pub(crate) fn insert(&mut self, k: K, v: V) -> Option<V> {
+        if self.cap == 0 {
+            return None;
+        }
+        if let Some(prev) = self.map.insert(k.clone(), v) {
+            self.touch(&k);
+            return Some(prev);
+        }
+        self.order.push_back(k);
+        let mut ev = None;
+        while self.map.len() > self.cap {
+            if let Some(old) = self.order.pop_front() {
+                ev = self.map.remove(&old);
+            }
+        }
+        ev
     }
 }
