@@ -2,6 +2,7 @@
 
 //! Structured logging service for Cordis.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -224,7 +225,6 @@ pub struct Message {
   pub kind: LoggerType,
   pub level: u8,
   pub args: Vec<LogValue>,
-  pub fiber: Option<String>,
   #[serde(default, serialize_with = "ser_arc", deserialize_with = "de_arc")]
   pub bindings: Arc<BTreeMap<String, LogValue>>,
 }
@@ -326,10 +326,6 @@ impl RedactConfig {
   }
   pub fn with_path(mut self, path: impl Into<String>) -> Self {
     self.paths.push(path.into());
-    self
-  }
-  pub fn with_paths(mut self, paths: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.paths.extend(paths.into_iter().map(Into::into));
     self
   }
   pub fn with_censor(mut self, censor: impl Into<String>) -> Self {
@@ -505,44 +501,45 @@ impl LoggerService {
     self.inner.seq.0.load(Ordering::Acquire)
   }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
-    let mut next_id = lock(&self.inner.write_lock);
-    *next_id += 1;
-    let (id, cfg) = (*next_id, exp.config());
-    let mut snap = (**self.inner.snapshot.load()).clone();
-    snap.exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
-    self.inner.snapshot.store(Arc::new(snap));
-    self.inner.generation.fetch_add(1, Ordering::Release);
-    id
+    let cfg = exp.config();
+    self.update_snapshot(true, |snap, next_id| {
+      *next_id += 1;
+      let id = *next_id;
+      snap.to_mut().exporters.push(Arc::new(Entry { id, exp, cfg, ok: AtomicU64::new(0), err: AtomicU64::new(0) }));
+      id
+    })
   }
   pub fn remove_exporter(&self, id: u64) -> bool {
-    let _guard = lock(&self.inner.write_lock);
-    let cur = self.inner.snapshot.load();
-    if !cur.exporters.iter().any(|e| e.id == id) {
-      return false;
-    }
-    let mut snap = (**cur).clone();
-    snap.exporters.retain(|e| e.id != id);
-    if snap.console_id == Some(id) {
-      snap.console_id = None;
-    }
-    self.inner.snapshot.store(Arc::new(snap));
-    self.inner.generation.fetch_add(1, Ordering::Release);
-    true
+    self.update_snapshot(true, |snap, _| {
+      if !snap.exporters.iter().any(|e| e.id == id) {
+        return false;
+      }
+      let snap = snap.to_mut();
+      snap.exporters.retain(|e| e.id != id);
+      if snap.console_id == Some(id) {
+        snap.console_id = None;
+      }
+      true
+    })
   }
-  fn update_snapshot(&self, bump_gen: bool, f: impl FnOnce(&mut RegistrySnapshot)) {
-    let _guard = lock(&self.inner.write_lock);
-    let mut snap = (**self.inner.snapshot.load()).clone();
-    f(&mut snap);
-    self.inner.snapshot.store(Arc::new(snap));
-    if bump_gen {
-      self.inner.generation.fetch_add(1, Ordering::Release);
+  fn update_snapshot<R>(&self, bump_gen: bool, f: impl FnOnce(&mut Cow<'_, RegistrySnapshot>, &mut u64) -> R) -> R {
+    let mut next_id = lock(&self.inner.write_lock);
+    let cur = self.inner.snapshot.load();
+    let mut snap = Cow::Borrowed(&**cur);
+    let out = f(&mut snap, &mut next_id);
+    if let Cow::Owned(next) = snap {
+      self.inner.snapshot.store(Arc::new(next));
+      if bump_gen {
+        self.inner.generation.fetch_add(1, Ordering::Release);
+      }
     }
+    out
   }
   pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
-    self.update_snapshot(true, |snap| snap.env_filter = env_filter(get_var));
+    self.update_snapshot(true, |snap, _| snap.to_mut().env_filter = env_filter(get_var));
   }
   pub fn set_redact_config(&self, config: RedactConfig) {
-    self.update_snapshot(false, |snap| snap.redact = (!config.is_empty()).then(|| Arc::new(config)));
+    self.update_snapshot(false, |snap, _| snap.to_mut().redact = (!config.is_empty()).then(|| Arc::new(config)));
   }
   pub fn redact_config(&self) -> RedactConfig {
     self.inner.snapshot.load().redact.as_deref().cloned().unwrap_or_default()
@@ -614,32 +611,8 @@ impl LoggerService {
     max != LoggerLevel::Off.as_u8() && level <= max
   }
   #[allow(clippy::too_many_arguments)]
-  pub fn log_with_bindings(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, bindings: &BTreeMap<String, LogValue>) {
-    self.dispatch(
-      kind,
-      level,
-      args,
-      name,
-      fiber,
-      level_override,
-      &mut || Arc::from(name),
-      &mut |redact| {
-        if bindings.is_empty() {
-          Arc::clone(&self.inner.empty_bindings)
-        } else {
-          let mut map = bindings.clone();
-          if let Some(r) = redact {
-            r.apply_to_map(&mut map);
-          }
-          Arc::new(map)
-        }
-      },
-      false,
-    );
-  }
-  #[allow(clippy::too_many_arguments)]
   fn dispatch(
-    &self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, fiber: Option<&str>, level_override: Option<u8>, make_name: &mut dyn FnMut() -> Arc<str>,
+    &self, kind: LoggerType, level: u8, args: Vec<LogValue>, name: &str, level_override: Option<u8>, make_name: &mut dyn FnMut() -> Arc<str>,
     make_bindings: &mut dyn FnMut(Option<&RedactConfig>) -> BindingsArc, is_report: bool,
   ) {
     let snap = self.inner.snapshot.load();
@@ -656,7 +629,6 @@ impl LoggerService {
         kind,
         level,
         args: args.take().unwrap_or_default(),
-        fiber: fiber.map(str::to_owned),
         bindings: make_bindings(redact),
       })
     };
@@ -723,7 +695,6 @@ impl LoggerService {
         0,
         vec![LogValue::String(err)],
         &self.inner.logger_name,
-        None,
         None,
         &mut || Arc::clone(&self.inner.logger_name),
         &mut |_| Arc::clone(&self.inner.empty_bindings),
@@ -844,7 +815,6 @@ impl Logger {
       level,
       args,
       &self.name,
-      None,
       self.level,
       &mut || {
         if self.name.as_str() == self.shared_name.as_ref() { Arc::clone(&self.shared_name) } else { Arc::from(self.name.as_str()) }
