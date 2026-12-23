@@ -6,7 +6,7 @@ use crate::health::{
     HealthIndicatorFn, HealthRegistry, HealthReport, HealthStatus, encode_health_report,
 };
 use crate::http::compression::{
-    apply_compression_headers, compress_bytes, compress_stream, select_compression,
+    apply_compression_headers, compress_bytes_async, compress_stream, select_compression,
 };
 use crate::http::to_json_vec;
 use crate::inject::{InjectRequest, InjectResponse};
@@ -840,20 +840,18 @@ async fn execute_http_pipeline(
         let comp = &state.config.compression;
         data.body = match data.body {
             FinalizedBody::Bytes(b) => {
-                match select_compression(
+                if let Some(e) = select_compression(
                     comp,
                     data.status,
                     ae.as_deref(),
                     &data.headers,
                     Some(b.len() as u64),
-                )
-                .and_then(|e| compress_bytes(e, &b).ok().map(|c| (e, c)))
+                ) && let Ok(c) = compress_bytes_async(e, b.clone()).await
                 {
-                    Some((e, c)) => {
-                        apply_compression_headers(&mut data.headers, e);
-                        FinalizedBody::Bytes(Bytes::from(c))
-                    }
-                    None => FinalizedBody::Bytes(b),
+                    apply_compression_headers(&mut data.headers, e);
+                    FinalizedBody::Bytes(c)
+                } else {
+                    FinalizedBody::Bytes(b)
                 }
             }
             FinalizedBody::Stream {
