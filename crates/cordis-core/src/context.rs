@@ -8,6 +8,7 @@ use crate::events::{EventBus, EventEmitter, EventKey, EventOptions, SyncMode};
 use crate::fast_hash::FastHashMap;
 use crate::fiber::{Fiber, FiberOptions};
 use crate::lock::lock;
+use crate::plugin::{Plugin, PluginError, PluginFiber};
 use crate::service::{Scoped, Service, ServiceRegistry, ServiceRegistryInner};
 use arc_swap::ArcSwap;
 use futures_util::future::BoxFuture;
@@ -377,6 +378,14 @@ impl Context {
 
   pub fn use_component_with(&self, component: Component, config: Arc<dyn Any + Send + Sync>, options: FiberOptions) -> Result<Fiber, CoreError> {
     self.components().use_component_with(component, config, options)
+  }
+
+  pub fn use_plugin<P: Plugin>(&self, plugin: P, config: P::Config, options: FiberOptions) -> Result<PluginFiber<P>, PluginError<P::PrepareError>> {
+    crate::plugin::admit_plugin(self, plugin, config, options)
+  }
+
+  pub fn use_plugin_default<P: Plugin>(&self, plugin: P, config: P::Config) -> Result<PluginFiber<P>, PluginError<P::PrepareError>> {
+    self.use_plugin(plugin, config, FiberOptions::default())
   }
 
   pub fn inject<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(&self, deps: impl Into<Inject>, cb: F) -> Result<Fiber, CoreError> {

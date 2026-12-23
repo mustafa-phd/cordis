@@ -963,6 +963,12 @@ impl Fiber {
       if d.disposed {
         return Box::pin(async { Err(FiberError::new(FiberErrorCode::Disposed).into()) });
       }
+      if let Some(rt) = &d.runtime {
+        let fiber_name = rt.name().map(str::to_owned).unwrap_or_else(|| format!("fiber#{}", self.inner.id));
+        if let Err(err) = rt.validate_config(&fiber_name, &config) {
+          return Box::pin(async move { Err(err) });
+        }
+      }
       let superseded = d.pending_update.replace(PendingUpdate { config, reply });
       (self.poke_locked(&mut d), superseded)
     };
