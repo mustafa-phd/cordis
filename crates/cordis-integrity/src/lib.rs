@@ -48,6 +48,10 @@ pub enum IntegrityError {
   EntryHashMismatch { index: usize, expected: Blake3Hash, actual: Blake3Hash },
   DigestMismatch { label: String, expected: Blake3Hash, actual: Blake3Hash },
   LimitExceeded { kind: &'static str, limit: usize, actual: usize },
+  MerkleEntryEvicted { seq: u64, evicted_count: u64 },
+  MerkleSequenceOutOfRange { seq: u64, tree_size: u64 },
+  MerkleProofUnavailable(String),
+  InvalidMerkleProof(String),
 }
 
 impl fmt::Display for IntegrityError {
@@ -68,6 +72,10 @@ impl fmt::Display for IntegrityError {
       Self::EntryHashMismatch { index, expected, actual } => write!(f, "ledger entry hash mismatch at entry {index}: expected {expected}, got {actual}"),
       Self::DigestMismatch { label, expected, actual } => write!(f, "BLAKE3 digest mismatch for {label}: expected {expected}, got {actual}"),
       Self::LimitExceeded { kind, limit, actual } => write!(f, "{kind} limit exceeded: max {limit}, got {actual}"),
+      Self::MerkleEntryEvicted { seq, evicted_count } => write!(f, "ledger entry {seq} was evicted (evicted_count={evicted_count})"),
+      Self::MerkleSequenceOutOfRange { seq, tree_size } => write!(f, "ledger sequence {seq} out of range for tree size {tree_size}"),
+      Self::MerkleProofUnavailable(m) => write!(f, "merkle proof unavailable: {m}"),
+      Self::InvalidMerkleProof(m) => write!(f, "invalid merkle proof: {m}"),
     }
   }
 }

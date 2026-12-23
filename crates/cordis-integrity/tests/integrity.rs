@@ -212,7 +212,8 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
   // Empty ledger checkpoint works cleanly.
   let empty = IntegrityLedger::new();
   let empty_cp = empty.sign_checkpoint_deterministic(kp.secret_key()).expect("sign empty ledger checkpoint");
-  assert_eq!(empty_cp.version, 1);
+  assert_eq!(empty_cp.version, LEDGER_CHECKPOINT_VERSION_V2);
+  assert_eq!(empty_cp.merkle_root, Some(merkle_empty_hash()));
   assert_eq!(empty_cp.entry_count, 0);
   assert_eq!(empty_cp.head_hash, Blake3Hash::ZERO);
   assert_eq!(empty_cp.key_id, kp.public_key().key_id());
@@ -270,7 +271,7 @@ fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
 
   // 6. Reject unsupported checkpoint version (both decode and verify).
   let mut future_cp = decoded.clone();
-  future_cp.version = 2;
+  future_cp.version = 3;
   let future_wire = future_cp.to_postcard().unwrap();
   assert!(matches!(
       LedgerCheckpoint::from_postcard(&future_wire),
