@@ -1,10 +1,8 @@
 //! Portable `wasm32`-compatible protocol, configuration, error, and route descriptor types.
 
-use std::collections::BTreeMap;
-use std::fmt;
-
 use cordis_core::{CoreError, ValidationError};
 use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fmt};
 
 pub use cordis_package_sdk::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE,
@@ -47,14 +45,11 @@ pub struct CompressionConfig {
 }
 impl Default for CompressionConfig {
     fn default() -> Self {
+        use CompressionEncoding::*;
         Self {
             enabled: true,
             threshold: 1024,
-            encodings: vec![
-                CompressionEncoding::Br,
-                CompressionEncoding::Gzip,
-                CompressionEncoding::Deflate,
-            ],
+            encodings: vec![Br, Gzip, Deflate],
             mime_types: None,
         }
     }
@@ -127,7 +122,6 @@ impl Default for HealthProbeConfig {
         }
     }
 }
-
 cfg_disabled!(CompressionConfig, SecurityHeadersConfig, HealthProbeConfig);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,7 +139,6 @@ pub struct IndicatorReport {
     pub message: Option<String>,
     pub duration_ms: u64,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HealthReport {
     pub status: HealthStatus,
@@ -166,13 +159,10 @@ pub struct ServerTlsConfig {
     pub require_pq_kex: bool,
 }
 impl ServerTlsConfig {
-    pub fn from_pem(
-        cert_chain_pem: impl Into<Vec<u8>>,
-        private_key_pem: impl Into<Vec<u8>>,
-    ) -> Self {
+    pub fn from_pem(c: impl Into<Vec<u8>>, k: impl Into<Vec<u8>>) -> Self {
         Self {
-            cert_chain_pem: Some(cert_chain_pem.into()),
-            private_key_pem: Some(private_key_pem.into()),
+            cert_chain_pem: Some(c.into()),
+            private_key_pem: Some(k.into()),
             ..Self::default()
         }
     }
@@ -209,21 +199,21 @@ impl Default for ServerConfig {
             port: 0,
             max_port: None,
             public_url: None,
-            body_limit: BodyLimit::default(),
-            force_close_connections: ForceCloseConnections::Idle,
+            body_limit: Default::default(),
+            force_close_connections: Default::default(),
             return_503_on_closing: true,
             close_timeout_ms: Some(10_000),
             workers: None,
-            compression: CompressionConfig::default(),
+            compression: Default::default(),
             request_id_header: Some("x-request-id".into()),
             keep_alive_ms: 15_000,
             client_request_timeout_ms: 10_000,
             request_timeout_ms: 30_000,
             max_connections: 1024,
             max_header_bytes: 16_384,
-            security_headers: SecurityHeadersConfig::default(),
-            health: HealthProbeConfig::default(),
-            error_format: ErrorFormat::Legacy,
+            security_headers: Default::default(),
+            health: Default::default(),
+            error_format: Default::default(),
             tls: None,
         }
     }
@@ -271,23 +261,19 @@ impl RouteOptions {
     pub fn new() -> Self {
         Self::default()
     }
-    pub fn with_body_limit(mut self, limit: BodyLimit) -> Self {
-        self.body_limit = Some(limit);
+    pub fn with_body_limit(mut self, l: BodyLimit) -> Self {
+        self.body_limit = Some(l);
         self
     }
-    pub fn with_meta(mut self, key: impl Into<String>, value: impl Into<RouteOptionValue>) -> Self {
-        self.metadata.insert(key.into(), value.into());
+    pub fn with_meta(mut self, k: impl Into<String>, v: impl Into<RouteOptionValue>) -> Self {
+        self.metadata.insert(k.into(), v.into());
         self
     }
-    pub fn merge_overrides(&mut self, overrides: &Self) {
-        if overrides.body_limit.is_some() {
-            self.body_limit = overrides.body_limit;
-        }
-        for (k, v) in &overrides.metadata {
-            self.metadata.insert(k.clone(), v.clone());
-        }
-        if overrides.schema.is_some() {
-            self.schema = overrides.schema.clone();
+    pub fn merge_overrides(&mut self, o: &Self) {
+        self.body_limit = o.body_limit.or(self.body_limit);
+        self.metadata.extend(o.metadata.clone());
+        if o.schema.is_some() {
+            self.schema = o.schema.clone();
         }
     }
 }
@@ -296,7 +282,6 @@ impl RouteOptions {
 pub struct ServerIntercept {
     pub path: Option<String>,
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RoutePatternDescriptor {
     Pattern {
@@ -305,12 +290,10 @@ pub enum RoutePatternDescriptor {
         full_pattern: String,
     },
 }
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum RouteKind {
     Http { method: String },
 }
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RouteDescriptor {
     pub id: u64,
@@ -320,28 +303,19 @@ pub struct RouteDescriptor {
 }
 
 pub fn default_status_message(status: u16) -> &'static str {
-    match status {
-        200 => "OK",
-        201 => "Created",
-        204 => "No Content",
-        304 => "Not Modified",
-        400 => "Bad Request",
-        401 => "Unauthorized",
-        403 => "Forbidden",
-        404 => "Not Found",
-        405 => "Method Not Allowed",
-        408 => "Request Timeout",
-        409 => "Conflict",
-        413 => "Payload Too Large",
-        415 => "Unsupported Media Type",
-        416 => "Range Not Satisfiable",
-        429 => "Too Many Requests",
-        431 => "Request Header Fields Too Large",
-        500 => "Internal Server Error",
-        502 => "Bad Gateway",
-        503 => "Service Unavailable",
-        504 => "Gateway Timeout",
-        _ => "HTTP Error",
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        ntex::http::StatusCode::from_u16(status)
+            .ok()
+            .and_then(|s| s.canonical_reason())
+            .unwrap_or("HTTP Error")
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        const M: &str = "200OK|201Created|204No Content|304Not Modified|400Bad Request|401Unauthorized|403Forbidden|404Not Found|405Method Not Allowed|408Request Timeout|409Conflict|413Payload Too Large|415Unsupported Media Type|416Range Not Satisfiable|429Too Many Requests|431Request Header Fields Too Large|500Internal Server Error|502Bad Gateway|503Service Unavailable|504Gateway Timeout";
+        M.split('|')
+            .find_map(|s| (s[..3].parse() == Ok(status)).then_some(&s[3..]))
+            .unwrap_or("HTTP Error")
     }
 }
 
@@ -353,12 +327,13 @@ pub struct HttpError {
     pub headers: Vec<(String, String)>,
 }
 impl HttpError {
-    pub fn new(status: u16, message: Option<impl Into<String>>) -> Self {
+    pub fn new(status: u16, msg: Option<impl Into<String>>) -> Self {
+        let message = msg
+            .map(Into::into)
+            .unwrap_or_else(|| default_status_message(status).to_owned());
         Self {
             status,
-            message: message
-                .map(Into::into)
-                .unwrap_or_else(|| default_status_message(status).to_owned()),
+            message,
             code: None,
             headers: Vec::new(),
         }
@@ -383,8 +358,8 @@ pub enum ServerError {
     Core(CoreError),
 }
 impl ServerError {
-    pub fn internal(message: impl Into<String>) -> Self {
-        Self::Internal(message.into())
+    pub fn internal(m: impl Into<String>) -> Self {
+        Self::Internal(m.into())
     }
 }
 macro_rules! from_err {
