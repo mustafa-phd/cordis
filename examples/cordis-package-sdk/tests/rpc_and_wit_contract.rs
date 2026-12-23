@@ -39,6 +39,139 @@ fn rpc_env_get_and_variables_list_contract() {
 }
 
 #[test]
+fn rpc_kv_increment_and_list_keys_prefix_contract() {
+  let harness = TestHarness::new();
+  harness.register_service(SERVICE_KV, |method, payload| match method {
+    "increment" => {
+      let req: kv::KvIncrementRequest = decode(payload).map_err(|e| e.to_string())?;
+      assert_eq!(req.store, "counters");
+      assert_eq!(req.key, "hits");
+      assert_eq!(req.delta, 5);
+      assert_eq!(req.ttl_ms, Some(60_000));
+      encode(&kv::KvIncrementResponse { value: 42 }).map_err(|e| e.to_string())
+    }
+    "list_keys_prefix" => {
+      let req: kv::KvListKeysPrefixRequest = decode(payload).map_err(|e| e.to_string())?;
+      assert_eq!(req.store, "cache");
+      assert_eq!(req.prefix, "user:");
+      encode(&kv::KvListKeysResponse { keys: vec![String::from("user:1"), String::from("user:2")] }).map_err(|e| e.to_string())
+    }
+    other => Err(format!("unknown kv method \"{other}\"")),
+  });
+
+  assert_eq!(rpc::kv::increment("counters", "hits", 5, Some(60_000)).unwrap(), 42);
+  assert_eq!(rpc::kv::list_keys_prefix("cache", "user:").unwrap(), vec![String::from("user:1"), String::from("user:2")]);
+}
+
+#[test]
+fn rpc_ssr_slot_provider_register_and_unregister_contract() {
+  let harness = TestHarness::new();
+  harness.register_service(SERVICE_SSR, |method, payload| match method {
+    "register_slot_provider" => {
+      let req: ssr::RegisterSlotProviderRequest = decode(payload).map_err(|e| e.to_string())?;
+      let slot_id = match (&req.slot_name[..], &req.source, req.priority) {
+        ("sidebar", ssr::SlotProviderSource::Text(text), 10) if text == "hello" => 7,
+        ("footer", ssr::SlotProviderSource::Event(cb), -1) if cb == "render_footer" => 8,
+        _ => return Err(format!("unexpected slot provider request: {req:?}")),
+      };
+      encode(&ssr::RegisterSlotProviderResponse { slot_id }).map_err(|e| e.to_string())
+    }
+    "unregister_slot_provider" => {
+      let req: ssr::UnregisterSlotProviderRequest = decode(payload).map_err(|e| e.to_string())?;
+      encode(&ssr::UnregisterSlotProviderResponse { removed: req.slot_id == 7 }).map_err(|e| e.to_string())
+    }
+    other => Err(format!("unknown ssr method \"{other}\"")),
+  });
+
+  assert_eq!(rpc::ssr::register_slot_provider("sidebar", ssr::SlotProviderSource::Text(String::from("hello")), 10).unwrap(), 7);
+  assert_eq!(rpc::ssr::register_slot_provider("footer", ssr::SlotProviderSource::Event(String::from("render_footer")), -1).unwrap(), 8);
+  assert!(rpc::ssr::unregister_slot_provider(7).unwrap());
+  assert!(!rpc::ssr::unregister_slot_provider(99).unwrap());
+}
+
+#[test]
+fn rpc_timer_cron_and_named_methods_contract() {
+  let harness = TestHarness::new();
+  let sample_info = timer::NamedTimerInfo {
+    name: String::from("nightly"),
+    timer_id: 12,
+    kind: timer::NamedTimerKind::Cron { expression: String::from("0 0 * * *"), utc_offset_secs: 3600 },
+    next_run_utc_ms: Some(1_700_000_000_000),
+    paused: false,
+    last_run_utc_ms: Some(1_699_913_600_000),
+    run_count: 3,
+    skipped_count: 1,
+    running: false,
+  };
+  let info_for_mock = sample_info.clone();
+
+  harness.register_service(SERVICE_TIMER, move |method, payload| match method {
+    "schedule_cron" => {
+      let req: timer::ScheduleCronRequest = decode(payload).map_err(|e| e.to_string())?;
+      assert_eq!(req.expression, "*/5 * * * *");
+      assert_eq!(req.utc_offset_secs, 0);
+      assert_eq!(req.event_name, "tick:cron");
+      assert_eq!(req.payload, vec![1, 2, 3]);
+      encode(&timer::ScheduleTimerResponse { timer_id: 11 }).map_err(|e| e.to_string())
+    }
+    "schedule_named" => {
+      let req: timer::ScheduleNamedTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+      assert_eq!(req.name, "nightly");
+      assert_eq!(req.kind, timer::NamedTimerKind::Cron { expression: String::from("0 0 * * *"), utc_offset_secs: 3600 });
+      assert_eq!(req.policy, timer::ConflictPolicy::Replace);
+      assert_eq!(req.event_name, "job:nightly");
+      assert_eq!(req.payload, vec![9]);
+      encode(&timer::ScheduleTimerResponse { timer_id: 12 }).map_err(|e| e.to_string())
+    }
+    "cancel_named" => {
+      let req: timer::NamedTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+      encode(&timer::CancelTimerResponse { cancelled: req.name == "nightly" }).map_err(|e| e.to_string())
+    }
+    "pause_named" => {
+      let req: timer::NamedTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+      encode(&timer::PauseNamedTimerResponse { paused: req.name == "nightly" }).map_err(|e| e.to_string())
+    }
+    "resume_named" => {
+      let req: timer::NamedTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+      encode(&timer::ResumeNamedTimerResponse { resumed: req.name == "nightly" }).map_err(|e| e.to_string())
+    }
+    "get_named" => {
+      let req: timer::NamedTimerRequest = decode(payload).map_err(|e| e.to_string())?;
+      encode(&timer::GetNamedTimerResponse { info: (req.name == "nightly").then(|| info_for_mock.clone()) }).map_err(|e| e.to_string())
+    }
+    "list_named" => {
+      let (): () = decode(payload).map_err(|e| e.to_string())?;
+      encode(&timer::ListNamedTimersResponse { timers: vec![info_for_mock.clone()] }).map_err(|e| e.to_string())
+    }
+    other => Err(format!("unknown timer method \"{other}\"")),
+  });
+
+  assert_eq!(
+    rpc::timer::schedule_cron(&timer::ScheduleCronRequest { expression: String::from("*/5 * * * *"), utc_offset_secs: 0, event_name: String::from("tick:cron"), payload: vec![1, 2, 3] }).unwrap(),
+    11
+  );
+  assert_eq!(
+    rpc::timer::schedule_named(&timer::ScheduleNamedTimerRequest {
+      name: String::from("nightly"),
+      kind: timer::NamedTimerKind::Cron { expression: String::from("0 0 * * *"), utc_offset_secs: 3600 },
+      policy: timer::ConflictPolicy::Replace,
+      event_name: String::from("job:nightly"),
+      payload: vec![9],
+    })
+    .unwrap(),
+    12
+  );
+  assert!(rpc::timer::pause_named("nightly").unwrap());
+  assert!(!rpc::timer::pause_named("unknown").unwrap());
+  assert!(rpc::timer::resume_named("nightly").unwrap());
+  assert_eq!(rpc::timer::get_named("nightly").unwrap(), Some(sample_info.clone()));
+  assert_eq!(rpc::timer::get_named("unknown").unwrap(), None);
+  assert_eq!(rpc::timer::list_named().unwrap(), vec![sample_info]);
+  assert!(rpc::timer::cancel_named("nightly").unwrap());
+  assert!(!rpc::timer::cancel_named("unknown").unwrap());
+}
+
+#[test]
 fn polyglot_examples_match_canonical_wit_byte_for_byte() {
   let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
   let examples_dir = manifest_dir.parent().expect("examples directory");
