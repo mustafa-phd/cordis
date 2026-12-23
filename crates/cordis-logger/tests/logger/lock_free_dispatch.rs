@@ -1,7 +1,3 @@
-#![forbid(unsafe_code)]
-
-mod common;
-
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 

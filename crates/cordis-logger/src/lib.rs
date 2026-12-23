@@ -247,6 +247,76 @@ impl OutputFormat {
   }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum RotationPolicy {
+  #[default]
+  None,
+  Daily,
+  Size(u64),
+  DailyOrSize(u64),
+}
+impl RotationPolicy {
+  const KB: u64 = 1024;
+  const MB: u64 = 1024 * 1024;
+  const GB: u64 = 1024 * 1024 * 1024;
+
+  pub fn parse(raw: &str) -> Result<Self, String> {
+    let err = || format!("invalid log rotation policy \"{raw}\"");
+    let t = raw.trim().to_ascii_lowercase();
+    match t.as_str() {
+      "none" => Ok(Self::None),
+      "daily" => Ok(Self::Daily),
+      _ => {
+        let (pfx, rest) = t.split_once(':').ok_or_else(err)?;
+        let s = rest.trim();
+        let split = s.bytes().position(|b| !b.is_ascii_digit()).unwrap_or(s.len());
+        let (num, unit) = (&s[..split], s[split..].trim());
+        let n: u64 = num.parse().map_err(|_| err())?;
+        let mult = match unit {
+          "" | "b" => 1,
+          "kb" => Self::KB,
+          "mb" => Self::MB,
+          "gb" => Self::GB,
+          _ => return Err(err()),
+        };
+        let bytes = n.checked_mul(mult).filter(|&b| b > 0).ok_or_else(err)?;
+        match pfx {
+          "size" => Ok(Self::Size(bytes)),
+          "daily-or-size" => Ok(Self::DailyOrSize(bytes)),
+          _ => Err(err()),
+        }
+      }
+    }
+  }
+}
+impl std::str::FromStr for RotationPolicy {
+  type Err = String;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    Self::parse(s)
+  }
+}
+impl fmt::Display for RotationPolicy {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    let fmt_bytes = |f: &mut fmt::Formatter<'_>, pfx: &str, n: u64| {
+      if n > 0 && n.is_multiple_of(Self::GB) {
+        write!(f, "{pfx}:{}gb", n / Self::GB)
+      } else if n > 0 && n.is_multiple_of(Self::MB) {
+        write!(f, "{pfx}:{}mb", n / Self::MB)
+      } else if n > 0 && n.is_multiple_of(Self::KB) {
+        write!(f, "{pfx}:{}kb", n / Self::KB)
+      } else {
+        write!(f, "{pfx}:{n}b")
+      }
+    };
+    match *self {
+      Self::None => f.write_str("none"),
+      Self::Daily => f.write_str("daily"),
+      Self::Size(n) => fmt_bytes(f, "size", n),
+      Self::DailyOrSize(n) => fmt_bytes(f, "daily-or-size", n),
+    }
+  }
+}
+
 #[derive(Deserialize)]
 #[serde(default)]
 struct RedactConfigRaw {
@@ -1212,7 +1282,9 @@ mod native_exporters {
   use std::path::{Path, PathBuf};
   use std::sync::Mutex;
 
-  use crate::{Exporter, ExporterConfig, Message, encode_record_into, lock};
+  use crate::{Exporter, ExporterConfig, Message, RotationPolicy, encode_record_into, lock};
+
+  const DAY_MS: u64 = 86_400_000;
 
   #[cfg(unix)]
   const O_NOFOLLOW: i32 = {
@@ -1275,7 +1347,7 @@ mod native_exporters {
     Ok(())
   }
 
-  fn open_log_file_nofollow(path: &Path) -> io::Result<File> {
+  fn open_log_file_nofollow(path: &Path) -> io::Result<(File, u64)> {
     ensure_parent_nofollow(path)?;
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
@@ -1290,36 +1362,175 @@ mod native_exporters {
       opts.custom_flags(0x0020_0000);
     }
     let file = opts.open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
       return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", path.display())));
     }
-    Ok(file)
+    Ok((file, meta.len()))
+  }
+
+  fn utc_ymd(days: u64) -> (i64, u32, u32) {
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + i64::from(m <= 2), m as u32, d as u32)
+  }
+
+  fn parse_archive_key<'a>(name: &'a str, prefix: &str) -> Option<(&'a str, u64)> {
+    let suf = name.strip_prefix(prefix)?;
+    let b = suf.as_bytes();
+    if b.len() < 12 || b[4] != b'-' || b[7] != b'-' || b[10] != b'.' {
+      return None;
+    }
+    if !b[0..4].iter().chain(&b[5..7]).chain(&b[8..10]).chain(&b[11..]).all(u8::is_ascii_digit) {
+      return None;
+    }
+    let seq = suf[11..].parse::<u64>().ok()?;
+    Some((&suf[..10], seq))
+  }
+
+  fn archive_dir_and_name(path: &Path) -> io::Result<(&Path, &str)> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().and_then(|n| n.to_str()).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("invalid log file name {}", path.display())))?;
+    Ok((dir, name))
+  }
+
+  fn prune_archives(path: &Path, max_files: usize) -> io::Result<()> {
+    let (dir, base) = archive_dir_and_name(path)?;
+    let prefix = format!("{base}.");
+    let mut archives = Vec::new();
+    for entry in fs::read_dir(dir)? {
+      let entry = entry?;
+      let name = entry.file_name();
+      if let Some(s) = name.to_str()
+        && let Some((date, seq)) = parse_archive_key(s, &prefix)
+      {
+        archives.push((date.to_owned(), seq, entry.path()));
+      }
+    }
+    if archives.len() <= max_files {
+      return Ok(());
+    }
+    archives.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    let excess = archives.len() - max_files;
+    for (_, _, old_path) in archives.into_iter().take(excess) {
+      if let Err(e) = fs::remove_file(&old_path)
+        && e.kind() != io::ErrorKind::NotFound
+      {
+        return Err(e);
+      }
+    }
+    Ok(())
   }
 
   #[derive(Clone, Default)]
   pub struct FileExporterConfig {
     pub path: PathBuf,
     pub exporter: ExporterConfig,
+    pub rotation: RotationPolicy,
+    pub max_files: Option<usize>,
   }
   impl FileExporterConfig {
     pub fn new(path: impl Into<PathBuf>) -> Self {
-      Self { path: path.into(), exporter: ExporterConfig::default() }
+      Self { path: path.into(), exporter: ExporterConfig::default(), rotation: RotationPolicy::None, max_files: None }
     }
     pub fn with_exporter_config(mut self, exporter: ExporterConfig) -> Self {
       self.exporter = exporter;
       self
     }
+    pub fn with_rotation(mut self, rotation: RotationPolicy) -> Self {
+      self.rotation = rotation;
+      self
+    }
+    pub fn with_max_files(mut self, max_files: Option<usize>) -> Self {
+      self.max_files = max_files;
+      self
+    }
+  }
+
+  struct FileState {
+    file: Option<File>,
+    size: u64,
+    day: Option<u64>,
+    last_archive_day: Option<u64>,
+    seq: u64,
+    scratch: Vec<u8>,
+  }
+  impl FileState {
+    fn next_archive_path(&mut self, path: &Path, archive_day: u64) -> io::Result<PathBuf> {
+      let (dir, base) = archive_dir_and_name(path)?;
+      let (y, m, d) = utc_ymd(archive_day);
+      let mut seq = if self.last_archive_day == Some(archive_day) { self.seq + 1 } else { 1 };
+      loop {
+        let candidate = dir.join(format!("{base}.{y:04}-{m:02}-{d:02}.{seq:06}"));
+        match fs::symlink_metadata(&candidate) {
+          Ok(_) => seq = seq.saturating_add(1),
+          Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            self.last_archive_day = Some(archive_day);
+            self.seq = seq;
+            return Ok(candidate);
+          }
+          Err(e) => return Err(e),
+        }
+      }
+    }
+    fn rotate(&mut self, path: &Path, max_files: Option<usize>, archive_day: u64, next_day: u64) -> io::Result<()> {
+      if let Some(f) = self.file.as_mut() {
+        f.flush()?;
+      }
+      self.file = None;
+      ensure_parent_nofollow(path)?;
+      match fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("symlinked log file {}", path.display()))),
+        Ok(_) => {
+          let archive_path = self.next_archive_path(path, archive_day)?;
+          fs::rename(path, &archive_path)?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+      }
+      let (file, size) = open_log_file_nofollow(path)?;
+      self.file = Some(file);
+      self.size = size;
+      self.day = Some(next_day);
+      if let Some(limit) = max_files {
+        prune_archives(path, limit)?;
+      }
+      Ok(())
+    }
   }
 
   pub struct FileExporter {
+    path: PathBuf,
     config: ExporterConfig,
-    writer: Mutex<(File, Vec<u8>)>,
+    rotation: RotationPolicy,
+    max_files: Option<usize>,
+    state: Mutex<FileState>,
     last_error: Mutex<Option<String>>,
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
-      let file = open_log_file_nofollow(&config.path)?;
-      Ok(Self { config: config.exporter, writer: Mutex::new((file, Vec::new())), last_error: Mutex::new(None) })
+      if matches!(config.rotation, RotationPolicy::Size(0) | RotationPolicy::DailyOrSize(0)) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "rotation size must be greater than 0"));
+      }
+      if config.max_files == Some(0) {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "max_files must be greater than 0"));
+      }
+      let (file, size) = open_log_file_nofollow(&config.path)?;
+      Ok(Self {
+        path: config.path,
+        config: config.exporter,
+        rotation: config.rotation,
+        max_files: config.max_files,
+        state: Mutex::new(FileState { file: Some(file), size, day: None, last_archive_day: None, seq: 0, scratch: Vec::new() }),
+        last_error: Mutex::new(None),
+      })
     }
     pub fn last_error(&self) -> Option<String> {
       lock(&self.last_error).clone()
@@ -1330,16 +1541,70 @@ mod native_exporters {
       self.config.clone()
     }
     fn export(&self, msg: &Message) -> Result<(), String> {
-      let mut g = lock(&self.writer);
-      let (w, scratch) = &mut *g;
-      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, scratch).and_then(|()| w.write_all(scratch).map_err(|e| e.to_string()));
+      let mut g = lock(&self.state);
+      let res = encode_record_into(self.config.format, self.config.redact.as_ref(), msg, &mut g.scratch).and_then(|()| {
+        let rec_len = g.scratch.len() as u64;
+        let msg_day = msg.ts / DAY_MS;
+        let rotate = match self.rotation {
+          RotationPolicy::None => false,
+          RotationPolicy::Daily => match g.day {
+            Some(cur) if msg_day > cur => {
+              if g.size == 0 {
+                g.day = Some(msg_day);
+                false
+              } else {
+                true
+              }
+            }
+            Some(_) => false,
+            None => {
+              g.day = Some(msg_day);
+              false
+            }
+          },
+          RotationPolicy::Size(limit) => g.size > 0 && g.size.saturating_add(rec_len) > limit,
+          RotationPolicy::DailyOrSize(limit) => {
+            let day_crossed = match g.day {
+              Some(cur) if msg_day > cur => {
+                if g.size == 0 {
+                  g.day = Some(msg_day);
+                  false
+                } else {
+                  true
+                }
+              }
+              Some(_) => false,
+              None => {
+                g.day = Some(msg_day);
+                false
+              }
+            };
+            day_crossed || (g.size > 0 && g.size.saturating_add(rec_len) > limit)
+          }
+        };
+        if rotate {
+          let archive_day = g.day.unwrap_or(msg_day);
+          g.rotate(&self.path, self.max_files, archive_day, msg_day).map_err(|e| e.to_string())?;
+        }
+        if g.file.is_none() {
+          let (file, size) = open_log_file_nofollow(&self.path).map_err(|e| e.to_string())?;
+          g.file = Some(file);
+          g.size = size;
+        }
+        let state = &mut *g;
+        let file = state.file.as_mut().ok_or_else(|| "log file unavailable".to_owned())?;
+        file.write_all(&state.scratch).map_err(|e| e.to_string())?;
+        state.size = state.size.saturating_add(rec_len);
+        Ok(())
+      });
       *lock(&self.last_error) = res.as_ref().err().cloned();
       res
     }
     fn flush(&self) {
-      let res = lock(&self.writer).0.flush().map_err(|e| e.to_string());
-      if let Err(err) = res {
-        *lock(&self.last_error) = Some(err);
+      if let Some(f) = lock(&self.state).file.as_mut()
+        && let Err(err) = f.flush()
+      {
+        *lock(&self.last_error) = Some(err.to_string());
       }
     }
   }
