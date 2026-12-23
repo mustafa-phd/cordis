@@ -1,10 +1,10 @@
 use std::collections::BTreeMap;
 
 use cordis_package_sdk::codec::{GuestError, INITIAL_ENCODE_CAPACITY, decode, decode_bounded, encode, encode_bounded, encode_into_bounded};
-use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
-use cordis_package_sdk::services::server::{HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
+use cordis_package_sdk::services::http::{HttpRequest, HttpResponse, HttpStreamOpenResponse};
+use cordis_package_sdk::services::server::{HttpRequestEnvelope, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE};
 use cordis_package_sdk::services::ssr::TemplateValue;
-use cordis_package_sdk::{ConfigFieldType, ConfigSchema};
+use cordis_package_sdk::{ConfigFieldType, ConfigSchema, HttpRequestStream, HttpResponseStream, KvStore};
 use serde::{Deserialize, Serialize};
 
 #[test]
@@ -157,4 +157,114 @@ fn server_response_envelope_constructors_and_wire_types_round_trip() {
     TemplateValue::Map(BTreeMap::from([(String::from("ok"), TemplateValue::from(true)), (String::from("items"), TemplateValue::List(vec![TemplateValue::from(1i64), TemplateValue::from("a")]))]));
   let val_bytes = encode(&val).unwrap();
   assert_eq!(decode::<TemplateValue>(&val_bytes).unwrap(), val);
+}
+
+#[test]
+fn http_request_envelope_headers_query_params_text_and_postcard_helpers() {
+  let payload = SamplePayload { id: 9, name: String::from("envelope") };
+  let encoded = encode(&payload).unwrap();
+
+  let req = HttpRequestEnvelope {
+    method: String::from("POST"),
+    url: String::from("/items/42?filter=active&page=2"),
+    path: String::from("/items/42"),
+    query: vec![(String::from("filter"), String::from("active")), (String::from("page"), String::from("2"))],
+    headers: vec![(String::from("X-Trace-Id"), String::from("trace-99")), (String::from("Content-Type"), POSTCARD_CONTENT_TYPE.to_string())],
+    params: BTreeMap::from([(String::from("id"), String::from("42"))]),
+    body: encoded.clone(),
+  };
+
+  assert_eq!(req.header("x-trace-id"), Some("trace-99"));
+  assert_eq!(req.header("X-TRACE-ID"), Some("trace-99"));
+  assert_eq!(req.header("content-type"), Some(POSTCARD_CONTENT_TYPE));
+  assert_eq!(req.header("x-missing"), None);
+
+  assert_eq!(req.query_param("filter"), Some("active"));
+  assert_eq!(req.query_param("page"), Some("2"));
+  assert_eq!(req.query_param("missing"), None);
+
+  assert_eq!(req.param("id"), Some("42"));
+  assert_eq!(req.param("other"), None);
+
+  assert_eq!(req.postcard::<SamplePayload>().unwrap(), payload);
+
+  let mut trailing = encoded;
+  trailing.push(0xAB);
+  let bad_postcard = HttpRequestEnvelope { body: trailing, ..req.clone() };
+  assert!(matches!(bad_postcard.postcard::<SamplePayload>(), Err(GuestError::TrailingBytes { remaining: 1 })));
+
+  let text_req = HttpRequestEnvelope { body: b"hello utf8".to_vec(), ..req.clone() };
+  assert_eq!(text_req.text().unwrap(), "hello utf8");
+
+  let invalid_utf8 = HttpRequestEnvelope { body: vec![0xFF, 0xFE], ..req };
+  assert!(invalid_utf8.text().is_err());
+}
+
+#[test]
+fn http_response_envelope_status_constructors_and_fluent_header_builders() {
+  let ok = HttpResponseEnvelope::ok(b"ok-bytes".to_vec()).header("x-one", "1").header("x-two", "2");
+  assert_eq!(ok.status, 200);
+  assert_eq!(ok.body, b"ok-bytes");
+  assert!(ok.headers.iter().any(|(k, v)| k == "x-one" && v == "1"));
+  assert!(ok.headers.iter().any(|(k, v)| k == "x-two" && v == "2"));
+
+  let created = HttpResponseEnvelope::created(b"new".to_vec());
+  assert_eq!(created.status, 201);
+  assert_eq!(created.body, b"new");
+
+  let no_content = HttpResponseEnvelope::no_content();
+  assert_eq!(no_content.status, 204);
+  assert!(no_content.body.is_empty());
+  assert!(no_content.headers.is_empty());
+
+  let bad = HttpResponseEnvelope::bad_request("invalid input");
+  assert_eq!(bad.status, 400);
+  assert_eq!(bad.body, b"invalid input");
+
+  let missing = HttpResponseEnvelope::not_found("missing item");
+  assert_eq!(missing.status, 404);
+  assert_eq!(missing.body, b"missing item");
+
+  let err = HttpResponseEnvelope::internal_error("boom");
+  assert_eq!(err.status, 500);
+  assert_eq!(err.body, b"boom");
+
+  let custom = HttpResponseEnvelope::text("accepted").status(202).header("x-job", "42");
+  assert_eq!(custom.status, 202);
+  assert_eq!(custom.body, b"accepted");
+  assert!(custom.headers.iter().any(|(k, v)| k == "x-job" && v == "42"));
+}
+
+#[test]
+fn raii_http_streams_close_idempotently_and_kv_store_preserves_name() {
+  let kv = KvStore::open("sessions");
+  assert_eq!(kv.name(), "sessions");
+
+  let open_resp = HttpStreamOpenResponse { stream_id: 77, status: 200, headers: vec![(String::from("content-type"), String::from("text/plain"))] };
+  let mut resp_stream = HttpResponseStream::from(open_resp);
+  assert_eq!(resp_stream.stream_id(), 77);
+  assert_eq!(resp_stream.status(), 200);
+  assert_eq!(resp_stream.headers().len(), 1);
+  assert!(!resp_stream.is_closed());
+
+  // On native host targets, stream_close returns an unsupported-host error on first call,
+  // marks the guard closed, and subsequent close()/Drop are idempotent no-ops.
+  assert!(resp_stream.close().is_err());
+  assert!(resp_stream.is_closed());
+  assert!(!resp_stream.close().unwrap());
+  assert!(resp_stream.read(Some(16)).unwrap_err().contains("already closed"));
+  drop(resp_stream);
+
+  let mut req_stream = HttpRequestStream::from_stream_id(88);
+  assert_eq!(req_stream.stream_id(), 88);
+  assert!(!req_stream.is_closed());
+  assert!(req_stream.close().is_err());
+  assert!(req_stream.is_closed());
+  assert!(!req_stream.close().unwrap());
+  assert!(req_stream.write(b"chunk").unwrap_err().contains("already closed"));
+  assert!(req_stream.finish().unwrap_err().contains("already closed"));
+
+  // Explicit finish() marks the stream closed before drop so Drop does not double-close.
+  let req_stream_for_finish = HttpRequestStream::from_stream_id(89);
+  assert!(req_stream_for_finish.finish().is_err());
 }

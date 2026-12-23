@@ -504,6 +504,10 @@ pub mod limits {
     pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
     pub const DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
     pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
+    pub const DEFAULT_MINIMAL_MAX_HOST_CALLS: u32 = 256;
+    pub const DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
+    pub const DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096;
+    pub const DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000;
     pub const DEFAULT_DISK_CACHE_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
     pub const DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT: u64 = 512 * 1024 * 1024;
 
@@ -599,6 +603,8 @@ pub mod limits {
       pub epoch_tick_interval: Option<Duration>,
       pub max_call_duration: Option<Duration>,
       pub fuel_async_yield_interval: Option<u64>,
+      pub max_host_calls: Option<u32>,
+      pub host_call_fuel_cost: Option<u64>,
       pub disk_cache: Option<WasmDiskCacheConfig>,
     }
     impl Default for WasmResourceLimits {
@@ -608,10 +614,12 @@ pub mod limits {
     }
     impl WasmResourceLimits {
       pub fn from_profile(profile: WasmResourceProfile) -> Self {
-        let (mem, stack, module, elems, inst, tbls, mems, init_f, run_f) = match profile {
-          WasmResourceProfile::Minimal => (16 << 20, DEFAULT_MAX_WASM_STACK_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, 10_000, 10, 10, 2, Some(10_000_000), Some(10_000_000)),
-          WasmResourceProfile::Standard => (64 << 20, 1 << 20, DEFAULT_MAX_WASM_MODULE_BYTES, 50_000, 32, 32, 4, Some(100_000_000), Some(10_000_000)),
-          WasmResourceProfile::Polyglot => (256 << 20, 2 << 20, POLYGLOT_MAX_WASM_MODULE_BYTES, 200_000, 64, 64, 8, Some(500_000_000), Some(25_000_000)),
+        let (mem, stack, module, elems, inst, tbls, mems, init_f, run_f, host_calls) = match profile {
+          WasmResourceProfile::Minimal => {
+            (16 << 20, DEFAULT_MAX_WASM_STACK_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, 10_000, 10, 10, 2, Some(10_000_000), Some(10_000_000), Some(DEFAULT_MINIMAL_MAX_HOST_CALLS))
+          }
+          WasmResourceProfile::Standard => (64 << 20, 1 << 20, DEFAULT_MAX_WASM_MODULE_BYTES, 50_000, 32, 32, 4, Some(100_000_000), Some(10_000_000), Some(DEFAULT_STANDARD_MAX_HOST_CALLS)),
+          WasmResourceProfile::Polyglot => (256 << 20, 2 << 20, POLYGLOT_MAX_WASM_MODULE_BYTES, 200_000, 64, 64, 8, Some(500_000_000), Some(25_000_000), Some(DEFAULT_POLYGLOT_MAX_HOST_CALLS)),
         };
         Self {
           max_memory_bytes: mem,
@@ -657,6 +665,8 @@ pub mod limits {
           epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
           max_call_duration: Some(DEFAULT_MAX_CALL_DURATION),
           fuel_async_yield_interval: None,
+          max_host_calls: host_calls,
+          host_call_fuel_cost: Some(DEFAULT_HOST_CALL_FUEL_COST),
           disk_cache: None,
         }
       }
@@ -708,6 +718,8 @@ pub mod limits {
         o.epoch_deadline = clamp_opt(self.epoch_deadline, c.epoch_deadline);
         o.max_call_duration = clamp_opt_duration(self.max_call_duration, c.max_call_duration);
         o.fuel_async_yield_interval = clamp_opt(self.fuel_async_yield_interval, c.fuel_async_yield_interval);
+        o.max_host_calls = clamp_opt_u32(self.max_host_calls, c.max_host_calls);
+        o.host_call_fuel_cost = clamp_opt_max(self.host_call_fuel_cost, c.host_call_fuel_cost);
         o
       }
       pub fn apply_manifest_limits(&self, o: &crate::manifest::WasmManifestLimits) -> Result<Self, WasmHostError> {
@@ -737,6 +749,18 @@ pub mod limits {
     fn clamp_opt(r: Option<u64>, m: Option<u64>) -> Option<u64> {
       match (r, m) {
         (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+      }
+    }
+    fn clamp_opt_u32(r: Option<u32>, m: Option<u32>) -> Option<u32> {
+      match (r, m) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+      }
+    }
+    fn clamp_opt_max(r: Option<u64>, m: Option<u64>) -> Option<u64> {
+      match (r, m) {
+        (Some(a), Some(b)) => Some(a.max(b)),
         (a, b) => a.or(b),
       }
     }

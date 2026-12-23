@@ -1596,3 +1596,46 @@ async fn compile_file_async_offloads_jit_without_stalling_current_thread_timer()
   let observed_ticks = ticks.load(Ordering::Relaxed);
   assert!(observed_ticks >= 3, "expected 1ms current_thread timer to keep ticking during compile_file_async, observed only {observed_ticks} ticks");
 }
+
+#[tokio::test]
+async fn loader_metrics_snapshot_reports_cache_compile_ledger_and_allocator_metrics() {
+  // 1. Disk cache disabled + pooling allocator enabled (default).
+  let loader_mem = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let initial = loader_mem.metrics_snapshot();
+  assert_eq!(initial.cached_component_count, 0);
+  assert_eq!(initial.compile_count, 0);
+  assert_eq!(initial.in_flight_compiles, 0);
+  assert_eq!(initial.disk_cache_hits, 0);
+  assert_eq!(initial.disk_cache_misses, 0);
+  assert_eq!(initial.ledger_len, 0);
+  assert!(initial.allocator.is_some());
+
+  let wasm = minimal_component_bytes(91);
+  let _ = loader_mem.compile_bytes_async("snap-mem", wasm.clone()).await.unwrap();
+  let after_mem = loader_mem.metrics_snapshot();
+  assert_eq!(after_mem.cached_component_count, 1);
+  assert_eq!(after_mem.compile_count, 1);
+  assert_eq!(after_mem.in_flight_compiles, 0);
+  assert_eq!(after_mem.disk_cache_hits, 0);
+  assert_eq!(after_mem.disk_cache_misses, 0);
+  assert!(after_mem.allocator.is_some());
+
+  // 2. Pooling allocator disabled -> allocator is None.
+  let no_pool_limits = WasmResourceLimits { enable_pooling_allocator: false, ..WasmResourceLimits::default() };
+  let loader_no_pool = WasmPluginLoader::new(no_pool_limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  assert!(loader_no_pool.metrics_snapshot().allocator.is_none());
+
+  // 3. Disk cache enabled -> disk_cache_misses / disk_cache_hits tracked in snapshot.
+  let cache_dir = TempDir::new("loader-snap-disk-cache");
+  let loader_disk_1 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let _ = loader_disk_1.compile_bytes_async("snap-disk-1", wasm.clone()).await.unwrap();
+  let snap_miss = loader_disk_1.metrics_snapshot();
+  assert_eq!(snap_miss.compile_count, 1);
+  assert!(snap_miss.disk_cache_misses >= 1);
+
+  let loader_disk_2 = WasmPluginLoader::with_defaults().unwrap().with_disk_cache_dir(cache_dir.path()).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let _ = loader_disk_2.compile_bytes_async("snap-disk-2", wasm).await.unwrap();
+  let snap_hit = loader_disk_2.metrics_snapshot();
+  assert_eq!(snap_hit.compile_count, 1);
+  assert!(snap_hit.disk_cache_hits >= 1);
+}

@@ -629,10 +629,12 @@ pub mod services {
   }
 
   pub mod server {
+    use crate::wire::codec::GuestError;
     use alloc::collections::BTreeMap;
     use alloc::string::{String, ToString};
     use alloc::vec::Vec;
-    use serde::{Deserialize, Serialize};
+    use core::str::Utf8Error;
+    use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
     pub const POSTCARD_CONTENT_TYPE: &str = "application/x-postcard";
 
@@ -670,6 +672,26 @@ pub mod services {
     }
 
     impl HttpRequestEnvelope {
+      pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
+
+      pub fn query_param(&self, name: &str) -> Option<&str> {
+        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+      }
+
+      pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name).map(String::as_str)
+      }
+
+      pub fn text(&self) -> Result<&str, Utf8Error> {
+        core::str::from_utf8(&self.body)
+      }
+
+      pub fn postcard<T: DeserializeOwned>(&self) -> Result<T, GuestError> {
+        crate::wire::codec::decode(&self.body)
+      }
+
       pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
         postcard::to_allocvec(self)
       }
@@ -694,6 +716,40 @@ pub mod services {
     impl HttpResponseEnvelope {
       pub fn new(status: u16, body: Vec<u8>) -> Self {
         Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
+      }
+
+      pub fn ok(body: impl Into<Vec<u8>>) -> Self {
+        Self::new(200, body.into())
+      }
+
+      pub fn created(body: impl Into<Vec<u8>>) -> Self {
+        Self::new(201, body.into())
+      }
+
+      pub fn no_content() -> Self {
+        Self { status: 204, status_text: String::new(), headers: Vec::new(), body: Vec::new() }
+      }
+
+      pub fn bad_request(message: impl Into<String>) -> Self {
+        Self::text(message).status(400)
+      }
+
+      pub fn not_found(message: impl Into<String>) -> Self {
+        Self::text(message).status(404)
+      }
+
+      pub fn internal_error(message: impl Into<String>) -> Self {
+        Self::text(message).status(500)
+      }
+
+      pub fn status(mut self, status: u16) -> Self {
+        self.status = status;
+        self
+      }
+
+      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.headers.push((name.into(), value.into()));
+        self
       }
 
       pub fn ok_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Self, postcard::Error> {
