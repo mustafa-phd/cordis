@@ -40,11 +40,12 @@ pub enum SsrError {
 }
 impl fmt::Display for SsrError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    match self {
-      Self::Deferred(m) => write!(f, "deferred: {m}"),
-      Self::Timeout(m) => write!(f, "timeout: {m}"),
-      Self::Codec(m) => write!(f, "codec: {m}"),
-    }
+    let (k, m) = match self {
+      Self::Deferred(m) => ("deferred", m),
+      Self::Timeout(m) => ("timeout", m),
+      Self::Codec(m) => ("codec", m),
+    };
+    write!(f, "{k}: {m}")
   }
 }
 impl std::error::Error for SsrError {}
@@ -143,17 +144,15 @@ impl Html {
 type HeadKey = (bool, String);
 type HeadIdx = HashMap<HeadKey, usize>;
 fn link_head_key(rel: &str, href: Option<&str>, as_attr: Option<&str>) -> Option<HeadKey> {
-  if rel.eq_ignore_ascii_case("canonical") {
-    Some((false, "lc".into()))
-  } else if rel.eq_ignore_ascii_case("stylesheet") {
-    Some((true, format!("s:{}", href?)))
-  } else if rel.eq_ignore_ascii_case("modulepreload") {
-    Some((true, format!("m:{}", href?)))
-  } else if rel.eq_ignore_ascii_case("preload") {
-    let t = as_attr.map_or_else(|| "0".into(), |v| format!("1{}", v.to_ascii_lowercase()));
-    Some((true, format!("p:{t}\0{}", href?)))
-  } else {
-    None
+  match lower_ascii(rel, &mut [0; 16])? {
+    b"canonical" => Some((false, "lc".into())),
+    b"stylesheet" => Some((true, format!("s:{}", href?))),
+    b"modulepreload" => Some((true, format!("m:{}", href?))),
+    b"preload" => {
+      let t = as_attr.map_or_else(|| "0".into(), |v| format!("1{}", v.to_ascii_lowercase()));
+      Some((true, format!("p:{t}\0{}", href?)))
+    }
+    _ => None,
   }
 }
 fn head_key(node: &Html) -> Option<HeadKey> {
@@ -161,33 +160,18 @@ fn head_key(node: &Html) -> Option<HeadKey> {
     return None;
   };
   let a = |t| attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()));
-  if tag.eq_ignore_ascii_case("title") {
-    Some((false, "t".into()))
-  } else if tag.eq_ignore_ascii_case("meta") {
-    if a("charset").is_some() {
-      Some((false, "mc".into()))
-    } else {
-      a("name").map(|n| (false, format!("mn:{}", n.to_ascii_lowercase()))).or_else(|| a("property").map(|p| (false, format!("mp:{}", p.to_ascii_lowercase()))))
-    }
-  } else if tag.eq_ignore_ascii_case("link") {
-    link_head_key(a("rel")?, a("href"), a("as"))
-  } else {
-    None
+  match lower_ascii(tag, &mut [0; 16])? {
+    b"title" => Some((false, "t".into())),
+    b"meta" if a("charset").is_some() => Some((false, "mc".into())),
+    b"meta" => a("name").map(|n| (false, format!("mn:{}", n.to_ascii_lowercase()))).or_else(|| a("property").map(|p| (false, format!("mp:{}", p.to_ascii_lowercase())))),
+    b"link" => link_head_key(a("rel")?, a("href"), a("as")),
+    _ => None,
   }
 }
 fn head_element_key(el: &HeadElement) -> Option<HeadKey> {
   match el {
     HeadElement::Meta { name, .. } => Some((false, format!("mn:{}", name.to_ascii_lowercase()))),
-    HeadElement::Link { rel, href } => {
-      if rel.eq_ignore_ascii_case("canonical") {
-        Some((false, "lc".into()))
-      } else if rel.eq_ignore_ascii_case("stylesheet") || rel.eq_ignore_ascii_case("modulepreload") || rel.eq_ignore_ascii_case("preload") {
-        let clean = sanitize_url_attr(href);
-        link_head_key(rel, Some(clean.as_ref()), None)
-      } else {
-        None
-      }
-    }
+    HeadElement::Link { rel, href } => link_head_key(rel, Some(sanitize_url_attr(href).as_ref()), None),
     HeadElement::Style(_) => None,
   }
 }
@@ -251,12 +235,8 @@ impl HeadCollector {
       }
     }
     if let Some(drop_idx) = drop_idx {
-      let mut i = 0;
-      self.0.retain(|_| {
-        let keep = !drop_idx[i];
-        i += 1;
-        keep
-      });
+      let mut it = drop_idx.into_iter();
+      self.0.retain(|_| !it.next().unwrap_or(false));
     }
     self.0
   }
@@ -408,30 +388,24 @@ impl IntoHtml for HeadElement {
   }
 }
 
-fn html_node_to_html(node: HtmlNode) -> Html {
-  match node {
-    HtmlNode::Text(s) => Html::Text(s.into()),
-    HtmlNode::Element { tag, attrs, children } => {
-      let Some(canonical_tag) = allowlisted_fragment_tag(&tag) else {
-        return Html::Empty;
-      };
-      let mut clean_attrs = Vec::with_capacity(attrs.len());
-      for (k, v) in attrs {
-        if valid_name(&k) && (is_allowed_fragment_attr(&k) || has_ascii_prefix(&k, b"aria-") || has_ascii_prefix(&k, b"data-")) {
-          let name = if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k };
-          clean_attrs.push((Cow::Owned(name), Cow::Owned(v)));
-        }
-      }
-      let clean_children = if is_void_tag(canonical_tag) { Vec::new() } else { children.into_iter().map(html_node_to_html).collect() };
-      Html::Element(canonical_tag, clean_attrs, clean_children)
-    }
-  }
-}
-
 impl IntoHtml for HtmlNode {
   type Output = Html;
   fn into_html(self) -> Html {
-    html_node_to_html(self)
+    match self {
+      HtmlNode::Text(s) => Html::Text(s.into()),
+      HtmlNode::Element { tag, attrs, children } => {
+        let Some(canonical_tag) = allowlisted_fragment_tag(&tag) else {
+          return Html::Empty;
+        };
+        let clean_attrs = attrs
+          .into_iter()
+          .filter(|(k, _)| valid_name(k) && (is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"aria-") || has_ascii_prefix(k, b"data-")))
+          .map(|(k, v)| (Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Owned(v)))
+          .collect();
+        let clean_children = if is_void_tag(canonical_tag) { Vec::new() } else { children.into_iter().map(IntoHtml::into_html).collect() };
+        Html::Element(canonical_tag, clean_attrs, clean_children)
+      }
+    }
   }
 }
 
@@ -512,30 +486,26 @@ impl ResponseMeta {
   pub fn new() -> Self {
     Self::default()
   }
-  pub fn set_status(&self, status: u16) -> bool {
-    if !(100..=599).contains(&status) {
-      return false;
-    }
+  fn mutate(&self, f: impl FnOnce(&mut ResponseMetaState)) -> bool {
     let mut g = lock(&self.0);
     if g.sealed {
       return false;
     }
-    g.status = Some(status);
+    f(&mut g);
     true
   }
+  pub fn set_status(&self, status: u16) -> bool {
+    (100..=599).contains(&status) && self.mutate(|g| g.status = Some(status))
+  }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
-    if !is_valid_http_token(&name) || !is_valid_header_value(&value) {
-      return false;
-    }
-    let mut g = lock(&self.0);
-    if g.sealed {
-      return false;
-    }
-    if replace {
-      g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
-    }
-    g.headers.push((replace, name, value));
-    true
+    is_valid_http_token(&name)
+      && is_valid_header_value(&value)
+      && self.mutate(|g| {
+        if replace {
+          g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
+        }
+        g.headers.push((replace, name, value));
+      })
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), true)
@@ -545,17 +515,13 @@ impl ResponseMeta {
   }
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let location = location.into();
-    if !(300..=399).contains(&status) || !is_valid_header_value(&location) {
-      return false;
-    }
-    let mut g = lock(&self.0);
-    if g.sealed {
-      return false;
-    }
-    g.status = Some(status);
-    g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case("location"));
-    g.headers.push((true, "location".into(), location));
-    true
+    (300..=399).contains(&status)
+      && is_valid_header_value(&location)
+      && self.mutate(|g| {
+        g.status = Some(status);
+        g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case("location"));
+        g.headers.push((true, "location".into(), location));
+      })
   }
   pub fn seal(&self) {
     lock(&self.0).sealed = true;
@@ -570,13 +536,7 @@ impl ResponseMeta {
     lock(&self.0).headers.iter().map(|(_, k, v)| (k.clone(), v.clone())).collect()
   }
   pub fn apply_headers(&self, mut set: impl FnMut(&str, &str), mut append: impl FnMut(&str, &str)) {
-    let ops = {
-      let g = lock(&self.0);
-      if g.headers.is_empty() {
-        return;
-      }
-      g.headers.clone()
-    };
+    let ops = lock(&self.0).headers.clone();
     for (replace, k, v) in ops {
       if replace { set(&k, &v) } else { append(&k, &v) }
     }
@@ -667,21 +627,11 @@ impl RenderOptions {
   pub fn for_request(&self) -> Self {
     let mut copy = self.clone();
     copy.response = ResponseMeta::new();
-    match self.nonce_policy {
-      NoncePolicy::PerRequest => {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-          copy.nonce = Some(generate_csp_nonce());
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-          copy.nonce = None;
-        }
-      }
-      NoncePolicy::Disabled => {
-        copy.nonce = None;
-      }
-    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let nonce = (self.nonce_policy == NoncePolicy::PerRequest).then(generate_csp_nonce);
+    #[cfg(target_arch = "wasm32")]
+    let nonce = None;
+    copy.nonce = nonce;
     copy
   }
 }
@@ -956,9 +906,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
 }
 fn patch_head(mut html: String, span: Option<HeadSpan>, mut replacements: Vec<(usize, usize, String)>, mut appends: String, extra_cap: usize) -> String {
   if replacements.is_empty() && appends.is_empty() {
-    if extra_cap > 0 {
-      html.reserve(extra_cap);
-    }
+    html.reserve(extra_cap);
     return html;
   }
   if let Some((head_start, head_end)) = span {
@@ -971,31 +919,19 @@ fn patch_head(mut html: String, span: Option<HeadSpan>, mut replacements: Vec<(u
     let mut new_head = String::with_capacity((head_end - head_start) + appends.len());
     let mut cursor = head_start;
     for (s, e, rep) in replacements {
-      new_head.push_str(&html[cursor..s]);
-      new_head.push_str(&rep);
+      new_head.extend([&html[cursor..s], &rep]);
       cursor = e;
     }
-    new_head.push_str(&html[cursor..head_end]);
-    new_head.push_str(&appends);
-    let grow = new_head.len().saturating_sub(head_end - head_start);
-    if grow + extra_cap > 0 {
-      html.reserve(grow + extra_cap);
-    }
+    new_head.extend([&html[cursor..head_end], &appends]);
+    html.reserve(new_head.len().saturating_sub(head_end - head_start) + extra_cap);
     html.replace_range(head_start..head_end, &new_head);
     return html;
   }
   if html.is_empty() {
-    if extra_cap > 0 {
-      appends.reserve(extra_cap);
-    }
+    appends.reserve(extra_cap);
     return appends;
   }
   let pos = find_raw_tag_close(&html, "head").map_or(0, |(p, _)| p);
-  if pos == html.len() {
-    html.reserve(appends.len() + extra_cap);
-    html.push_str(&appends);
-    return html;
-  }
   if pos == 0 {
     appends.reserve(html.len() + extra_cap);
     appends.push_str(&html);
@@ -1026,7 +962,11 @@ fn resolve_hoist_target(emitted: &mut HashMap<HeadKey, HeadSpan>, node: &Html) -
 fn script_open(nonce: Option<&str>) -> String {
   nonce.map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)))
 }
-fn append_island_runtime(html: &mut String, open: &str) {
+fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Option<&str>) {
+  if !has_island {
+    return;
+  }
+  let open = script_open(nonce);
   let has_tail = html.ends_with(CLOSING_TAIL);
   if has_tail {
     html.truncate(html.len() - CLOSING_TAIL.len());
@@ -1115,10 +1055,7 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (pending, nid) = pend;
   if pending.is_empty() {
     let mut init = patch_head(shell, hs.span, replacements, appends, 0);
-    if has_island {
-      let open = script_open(opts.nonce.as_deref());
-      append_island_runtime(&mut init, &open);
-    }
+    maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref());
     return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
   let em: HashSet<HeadKey> = hs.emitted.into_keys().filter(|k| k.0).collect();
@@ -1134,44 +1071,48 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mut act, mut err_fbs, mut inf) = (BTreeSet::new(), HashMap::new(), InFlight::new());
   spawn_all(pending, Some(&mut act), &mut err_fbs, &mut inf, to);
   let i = (!init.is_empty()).then_some(init);
-  let st = (i, None::<SsrError>, tail, open, nid, act, em, inf, err_fbs, has_island);
-  Box::pin(unfold(st, move |mut s| {
-    let fb = fb.clone();
-    async move {
-      if let Some(r) = s.0.take().map(Ok).or_else(|| s.1.take().map(Err)) {
-        return Some((r, s));
-      }
-      let Some((id, res)) = s.7.next().await else {
-        return s.2.take().map(|t| (Ok(t), s));
-      };
-      let slot_fb = s.8.remove(&id);
-      let node = match res {
-        Err(e) if mode == ErrorMode::Strict => {
-          s.7 = InFlight::new();
-          s.8.clear();
-          let mut c = String::new();
-          for rid in std::mem::take(&mut s.5) {
-            write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None, &mut s.9);
-          }
-          c.push_str(s.2.take().as_deref().unwrap_or(""));
-          s.1 = Some(e);
-          return Some((Ok(c), s));
-        }
-        r => {
-          s.5.remove(&id);
-          r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(fallback_html(fb.as_ref(), &e))))
-        }
-      };
-      let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.4));
-      write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend), &mut s.9);
-      s.4 = pend.1;
-      spawn_all(pend.0, Some(&mut s.5), &mut s.8, &mut s.7, to);
-      if s.7.is_empty() {
-        chunk.push_str(s.2.take().as_deref().unwrap_or(""));
-      }
-      Some((Ok(chunk), s))
+  let st = (i, None::<SsrError>, tail, open, nid, act, em, inf, err_fbs, has_island, fb);
+  Box::pin(unfold(st, move |mut s| async move {
+    if let Some(r) = s.0.take().map(Ok).or_else(|| s.1.take().map(Err)) {
+      return Some((r, s));
     }
+    let Some((id, res)) = s.7.next().await else {
+      return s.2.take().map(|t| (Ok(t), s));
+    };
+    let slot_fb = s.8.remove(&id);
+    let node = match res {
+      Err(e) if mode == ErrorMode::Strict => {
+        s.7 = InFlight::new();
+        s.8.clear();
+        let mut c = String::new();
+        for rid in std::mem::take(&mut s.5) {
+          write_slot(rid, raw(FALLBACK), &s.3, &mut s.6, &mut c, None, &mut s.9);
+        }
+        c.push_str(s.2.take().as_deref().unwrap_or(""));
+        s.1 = Some(e);
+        return Some((Ok(c), s));
+      }
+      r => {
+        s.5.remove(&id);
+        r.unwrap_or_else(|e| slot_fb.unwrap_or_else(|| raw(fallback_html(s.10.as_ref(), &e))))
+      }
+    };
+    let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.4));
+    write_slot(id, node, &s.3, &mut s.6, &mut chunk, Some(&mut pend), &mut s.9);
+    s.4 = pend.1;
+    spawn_all(pend.0, Some(&mut s.5), &mut s.8, &mut s.7, to);
+    if s.7.is_empty() {
+      chunk.push_str(s.2.take().as_deref().unwrap_or(""));
+    }
+    Some((Ok(chunk), s))
   }))
+}
+fn walk_in_order(st: &mut Vec<Frame>, segs: &mut Vec<Seg>, pend: &mut Pend, has_island: &mut bool) {
+  let mut tail_out = String::new();
+  walk(st, &mut tail_out, None, None, Mode::InOrder(segs, pend), has_island);
+  if !tail_out.is_empty() {
+    segs.push(Seg::Html(tail_out));
+  }
 }
 fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &mut Pend, has_island: &mut bool) -> Vec<Seg> {
   let mut segs = Vec::new();
@@ -1179,18 +1120,20 @@ fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &
     segs.push(Seg::Html(prefix));
   }
   segs.push(Seg::Slot(slot_id));
-  let mut tail_out = String::new();
-  walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, pend), has_island);
-  if !tail_out.is_empty() {
-    segs.push(Seg::Html(tail_out));
-  }
+  walk_in_order(&mut st, &mut segs, pend, has_island);
   segs
 }
-fn walk_or_in_order(html: Html, to: To, nonce: Option<String>) -> WalkOutcome {
+fn init_async_state(segs: Vec<Seg>, hs: HeadState, pend: Pend, has_island: bool, opts: &RenderOptions, to: To) -> WalkOutcome {
+  let mut state =
+    InOrderState { q: VecDeque::from(segs), hs, has_island, nonce: opts.nonce.clone(), to, mode: opts.error_mode, fb: opts.error_fallback.clone(), nid: pend.1, ..InOrderState::default() };
+  spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
+  WalkOutcome::Async(Box::new(state))
+}
+fn walk_or_in_order(html: Html, opts: &RenderOptions) -> WalkOutcome {
+  let to = make_to(opts);
   let (mut out, mut hs, mut st, mut suspended, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), vec![Frame::Node(html)], None, false);
   walk(&mut st, &mut out, Some(&mut hs), None, Mode::Sync(&mut suspended), &mut has_island);
   if let Some(susp) = suspended {
-    let mut state = InOrderState { nonce, ..InOrderState::default() };
     let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
     let mut segs = Vec::new();
     if !out.is_empty() {
@@ -1201,17 +1144,8 @@ fn walk_or_in_order(html: Html, to: To, nonce: Option<String>) -> WalkOutcome {
     } else {
       segs.push(Seg::Slot(0));
     }
-    let mut tail_out = String::new();
-    walk(&mut st, &mut tail_out, None, None, Mode::InOrder(&mut segs, &mut pend), &mut has_island);
-    if !tail_out.is_empty() {
-      segs.push(Seg::Html(tail_out));
-    }
-    state.nid = pend.1;
-    state.has_island = has_island;
-    spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
-    state.q = VecDeque::from(segs);
-    state.hs = hs;
-    return WalkOutcome::Async(Box::new(state));
+    walk_in_order(&mut st, &mut segs, &mut pend, &mut has_island);
+    return init_async_state(segs, hs, pend, has_island, opts, to);
   }
   if hs.hoisted.0.is_empty() {
     return WalkOutcome::Sync(out, has_island);
@@ -1224,27 +1158,18 @@ fn walk_or_in_order(html: Html, to: To, nonce: Option<String>) -> WalkOutcome {
       HoistTarget::Replace(span) => Some(span),
       HoistTarget::Append => None,
     };
-    let mut sub_st = vec![Frame::Node(node)];
-    let mut buf = String::new();
+    let (mut sub_st, mut buf) = (vec![Frame::Node(node)], String::new());
     walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended), &mut has_island);
     if let Some(susp) = suspended {
-      for (s, e, rep) in replacements {
-        hs.pending_ops.push((Some((s, e)), vec![Seg::Html(rep)]));
-      }
+      hs.pending_ops.extend(replacements.into_iter().map(|(s, e, rep)| (Some((s, e)), vec![Seg::Html(rep)])));
       if !appends.is_empty() {
         hs.pending_ops.push((None, vec![Seg::Html(appends)]));
       }
       let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
       hs.pending_ops.push((target, build_suspense_segs(buf, 0, sub_st, &mut pend, &mut has_island)));
       hs.hoisted.extend(iter);
-      let mut state = InOrderState { nonce, has_island, ..InOrderState::default() };
-      if !out.is_empty() {
-        state.q.push_back(Seg::Html(out));
-      }
-      state.nid = pend.1;
-      spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
-      state.hs = hs;
-      return WalkOutcome::Async(Box::new(state));
+      let segs = (!out.is_empty()).then_some(Seg::Html(out)).into_iter().collect();
+      return init_async_state(segs, hs, pend, has_island, opts, to);
     }
     if let Some((s, e)) = target {
       replacements.push((s, e, buf));
@@ -1263,44 +1188,33 @@ struct InOrderState {
   has_island: bool,
   island_emitted: bool,
   nonce: Option<String>,
+  to: To,
+  mode: ErrorMode,
+  fb: Option<ErrorFallback>,
   nid: u64,
   inf: InFlight,
   ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
   err_fbs: HashMap<u64, Html>,
 }
 impl InOrderState {
-  fn walk(&mut self, html: Html, to: To) -> Vec<Seg> {
-    let (mut st, mut out, mut segs, mut pend) = (vec![Frame::Node(html)], String::new(), Vec::new(), (Vec::new(), self.nid));
-    walk(&mut st, &mut out, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island);
-    if !out.is_empty() {
-      segs.push(Seg::Html(out));
-    }
+  fn walk(&mut self, html: Html) -> Vec<Seg> {
+    let (mut st, mut segs, mut pend) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.nid));
+    walk_in_order(&mut st, &mut segs, &mut pend, &mut self.has_island);
     self.nid = pend.1;
-    spawn_all(pend.0, None, &mut self.err_fbs, &mut self.inf, to);
+    spawn_all(pend.0, None, &mut self.err_fbs, &mut self.inf, self.to);
     segs
   }
-  fn expand_head_tag(&mut self, q: &mut VecDeque<Seg>, tag: &'static str, ch: Vec<Html>, to: To) {
-    let mut segs = self.walk(Html::Fragment(ch), to);
-    segs.push(Seg::Html(format!("</{tag}>")));
-    prepend(q, segs);
+  fn drain_self(&mut self) -> DrainStop {
+    let (mut q, mut out) = (std::mem::take(&mut self.q), std::mem::take(&mut self.out));
+    let stop = self.drain_queue(&mut q, &mut out, true);
+    (self.q, self.out) = (q, out);
+    stop
   }
-  fn push_fallback(err_fbs: &mut HashMap<u64, Html>, id: u64, err: &SsrError, out: &mut String, fb: Option<&ErrorFallback>, has_island: &mut bool) {
-    if let Some(node) = err_fbs.remove(&id) {
-      walk_v(vec![node], out, None, None, None, has_island);
-    } else {
-      out.push_str(&fallback_html(fb, err));
-    }
-  }
-  fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> DrainStop {
+  fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> DrainStop {
     while let Some(seg) = q.pop_front() {
       match seg {
-        Seg::Html(h) => {
-          if out.is_empty() {
-            *out = h;
-          } else {
-            out.push_str(&h);
-          }
-        }
+        Seg::Html(h) if out.is_empty() => *out = h,
+        Seg::Html(h) => out.push_str(&h),
         Seg::Head(v) if hoist_head => {
           if !self.flushed {
             self.hs.hoisted.extend(v);
@@ -1309,7 +1223,7 @@ impl InOrderState {
         Seg::Head(v) => {
           let mut hc = HeadCollector::default();
           hc.extend(v);
-          let segs = self.walk(Html::Fragment(hc.0), to);
+          let segs = self.walk(Html::Fragment(hc.0));
           prepend(q, segs);
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
@@ -1317,10 +1231,20 @@ impl InOrderState {
           self.hs.span.get_or_insert((out.len(), out.len()));
           out.extend(["</", tag, ">"]);
         }
-        Seg::HeadTag(tag, ch) => self.expand_head_tag(q, tag, ch, to),
+        Seg::HeadTag(tag, ch) => {
+          let mut segs = self.walk(Html::Fragment(ch));
+          segs.push(Seg::Html(format!("</{tag}>")));
+          prepend(q, segs);
+        }
         Seg::Slot(id) => match self.ready.remove(&id) {
-          Some(Err(e)) if mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
-          Some(Err(e)) => Self::push_fallback(&mut self.err_fbs, id, &e, out, fb, &mut self.has_island),
+          Some(Err(e)) if self.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
+          Some(Err(e)) => {
+            if let Some(node) = self.err_fbs.remove(&id) {
+              walk_v(vec![node], out, None, None, None, &mut self.has_island);
+            } else {
+              out.push_str(&fallback_html(self.fb.as_ref(), &e));
+            }
+          }
           Some(Ok(segs)) => {
             self.err_fbs.remove(&id);
             prepend(q, segs);
@@ -1334,39 +1258,40 @@ impl InOrderState {
     }
     DrainStop::Done
   }
-  async fn poll_next(&mut self, to: To) -> bool {
+  async fn poll_next(&mut self) -> bool {
     let Some((id, res)) = self.inf.next().await else {
       return false;
     };
-    let entry = res.map(|node| self.walk(node, to));
+    let entry = res.map(|node| self.walk(node));
     self.ready.insert(id, entry);
     true
   }
-  async fn drain_segs(&mut self, segs: Vec<Seg>, out: &mut String, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<(), SsrError> {
+  async fn drain_segs(&mut self, segs: Vec<Seg>, out: &mut String) -> Result<(), SsrError> {
     let mut hq = VecDeque::from(segs);
     loop {
-      match self.drain_queue(&mut hq, out, false, to, mode, fb) {
+      match self.drain_queue(&mut hq, out, false) {
         DrainStop::Done => return Ok(()),
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !self.poll_next(to).await => return Ok(()),
+        DrainStop::Blocked if !self.poll_next().await => return Ok(()),
         DrainStop::Blocked => {}
       }
     }
   }
-  async fn flush_head(&mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<Option<String>, SsrError> {
-    let pending_ops = std::mem::take(&mut self.hs.pending_ops);
-    let nodes = std::mem::take(&mut self.hs.hoisted).0;
-    let span = self.hs.span.take();
-    let mut emitted = std::mem::take(&mut self.hs.emitted);
+  async fn drain_target(&mut self, target: Option<HeadSpan>, segs: Vec<Seg>, replacements: &mut Vec<(usize, usize, String)>, appends: &mut String) -> Result<(), SsrError> {
+    if let Some((s, e)) = target {
+      let mut buf = String::new();
+      self.drain_segs(segs, &mut buf).await?;
+      replacements.push((s, e, buf));
+    } else {
+      self.drain_segs(segs, appends).await?;
+    }
+    Ok(())
+  }
+  async fn flush_head(&mut self) -> Result<Option<String>, SsrError> {
+    let (pending_ops, nodes, span, mut emitted) = (std::mem::take(&mut self.hs.pending_ops), std::mem::take(&mut self.hs.hoisted).0, self.hs.span.take(), std::mem::take(&mut self.hs.emitted));
     let (mut replacements, mut appends) = (Vec::new(), String::new());
     for (target, segs) in pending_ops {
-      if let Some((s, e)) = target {
-        let mut buf = String::new();
-        self.drain_segs(segs, &mut buf, to, mode, fb).await?;
-        replacements.push((s, e, buf));
-      } else {
-        self.drain_segs(segs, &mut appends, to, mode, fb).await?;
-      }
+      self.drain_target(target, segs, &mut replacements, &mut appends).await?;
     }
     for node in nodes {
       let target = match resolve_hoist_target(&mut emitted, &node) {
@@ -1374,14 +1299,8 @@ impl InOrderState {
         HoistTarget::Replace(span) => Some(span),
         HoistTarget::Append => None,
       };
-      let segs = self.walk(node, to);
-      if let Some((s, e)) = target {
-        let mut buf = String::new();
-        self.drain_segs(segs, &mut buf, to, mode, fb).await?;
-        replacements.push((s, e, buf));
-      } else {
-        self.drain_segs(segs, &mut appends, to, mode, fb).await?;
-      }
+      let segs = self.walk(node);
+      self.drain_target(target, segs, &mut replacements, &mut appends).await?;
     }
     let mut chunk = (!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0));
     if let Some(ref mut html) = chunk
@@ -1389,20 +1308,16 @@ impl InOrderState {
       && !self.island_emitted
     {
       self.island_emitted = true;
-      let open = script_open(self.nonce.as_deref());
-      append_island_runtime(html, &open);
+      maybe_append_island_runtime(html, true, self.nonce.as_deref());
     }
     Ok(chunk)
   }
-  async fn render_buffered(mut self, to: To, mode: ErrorMode, fb: Option<&ErrorFallback>) -> Result<String, SsrError> {
+  async fn render_buffered(mut self) -> Result<String, SsrError> {
     loop {
-      let (mut q, mut out) = (std::mem::take(&mut self.q), std::mem::take(&mut self.out));
-      let stop = self.drain_queue(&mut q, &mut out, true, to, mode, fb);
-      (self.q, self.out) = (q, out);
-      match stop {
-        DrainStop::Done => return Ok(self.flush_head(to, mode, fb).await?.unwrap_or_default()),
+      match self.drain_self() {
+        DrainStop::Done => return Ok(self.flush_head().await?.unwrap_or_default()),
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !self.poll_next(to).await => return Ok(self.flush_head(to, mode, fb).await?.unwrap_or_default()),
+        DrainStop::Blocked if !self.poll_next().await => return Ok(self.flush_head().await?.unwrap_or_default()),
         DrainStop::Blocked => {}
       }
     }
@@ -1416,44 +1331,35 @@ fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Optio
   }
 }
 fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  let (to, mode, fb, nonce) = (make_to(&opts), opts.error_mode, opts.error_fallback, opts.nonce);
-  let st = match walk_or_in_order(html, to, nonce.clone()) {
+  let st = match walk_or_in_order(html, &opts) {
     WalkOutcome::Sync(mut out, has_island) => {
-      if has_island {
-        let open = script_open(nonce.as_deref());
-        append_island_runtime(&mut out, &open);
-      }
+      maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref());
       return Box::pin(iter((!out.is_empty()).then_some(Ok(out))));
     }
     WalkOutcome::Async(st) => *st,
   };
-  Box::pin(unfold(st, move |mut s| {
-    let fb = fb.clone();
-    async move {
-      loop {
-        let (mut q, mut out) = (std::mem::take(&mut s.q), std::mem::take(&mut s.out));
-        let stop = s.drain_queue(&mut q, &mut out, true, to, mode, fb.as_ref());
-        (s.q, s.out) = (q, out);
-        if !matches!(stop, DrainStop::Done) {
-          match s.flush_head(to, mode, fb.as_ref()).await {
-            Ok(Some(b)) => {
-              s.flushed = true;
-              if let DrainStop::StrictErr(id, e) = stop {
-                s.ready.insert(id, Err(e));
-                s.q.push_front(Seg::Slot(id));
-              }
-              return Some((Ok(b), s));
+  Box::pin(unfold(st, |mut s| async move {
+    loop {
+      let stop = s.drain_self();
+      if !matches!(stop, DrainStop::Done) {
+        match s.flush_head().await {
+          Ok(Some(b)) => {
+            s.flushed = true;
+            if let DrainStop::StrictErr(id, e) = stop {
+              s.ready.insert(id, Err(e));
+              s.q.push_front(Seg::Slot(id));
             }
-            Ok(None) => {}
-            Err(he) => return Some((Err(he), InOrderState::default())),
+            return Some((Ok(b), s));
           }
+          Ok(None) => {}
+          Err(he) => return Some((Err(he), InOrderState::default())),
         }
-        match stop {
-          DrainStop::Done => return finish_flush(s.flush_head(to, mode, fb.as_ref()).await, s),
-          DrainStop::StrictErr(_, e) => return Some((Err(e), InOrderState::default())),
-          DrainStop::Blocked if !s.poll_next(to).await => return finish_flush(s.flush_head(to, mode, fb.as_ref()).await, s),
-          DrainStop::Blocked => {}
-        }
+      }
+      match stop {
+        DrainStop::Done => return finish_flush(s.flush_head().await, s),
+        DrainStop::StrictErr(_, e) => return Some((Err(e), InOrderState::default())),
+        DrainStop::Blocked if !s.poll_next().await => return finish_flush(s.flush_head().await, s),
+        DrainStop::Blocked => {}
       }
     }
   }))
@@ -1465,16 +1371,12 @@ pub async fn render_to_string(html: Html) -> String {
   render_to_string_with_options(html, &RenderOptions::default()).await.expect("Fallback")
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  let to = make_to(opts);
-  match walk_or_in_order(html, to, opts.nonce.clone()) {
+  match walk_or_in_order(html, opts) {
     WalkOutcome::Sync(mut out, has_island) => {
-      if has_island {
-        let open = script_open(opts.nonce.as_deref());
-        append_island_runtime(&mut out, &open);
-      }
+      maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref());
       Ok(out)
     }
-    WalkOutcome::Async(state) => state.render_buffered(to, opts.error_mode, opts.error_fallback.as_ref()).await,
+    WalkOutcome::Async(state) => state.render_buffered().await,
   }
 }
 pub fn render_stream(html: Html) -> HtmlStream {
@@ -1830,15 +1732,12 @@ impl TemplateScanState {
   }
   fn on_element_close(&mut self, tag: &str) -> bool {
     match self.mode {
+      LexMode::Data if tag.eq_ignore_ascii_case("template") => self.on_template_close(),
       LexMode::Data => {
-        if tag.eq_ignore_ascii_case("template") {
-          self.on_template_close()
-        } else {
-          self.on_end_tag(tag);
-          true
-        }
+        self.on_end_tag(tag);
+        true
       }
-      LexMode::RawText(raw_tag) if tag.eq_ignore_ascii_case(raw_tag) => {
+      LexMode::RawText(t) if tag.eq_ignore_ascii_case(t) => {
         self.mode = LexMode::Data;
         true
       }
@@ -1914,35 +1813,19 @@ fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape
       let Some(next) = scan_raw_mode(s, 0, state.mode, state, &mut emit_escape) else { return };
       i = next;
     }
-    LexMode::Comment => match scan_comment_end(s) {
-      Some(end) => {
-        state.mode = LexMode::Data;
-        i = end;
-      }
-      None => {
-        state.mode = comment_unclosed_mode(s);
+    LexMode::Comment | LexMode::Cdata | LexMode::BogusComment => {
+      let (end, unclosed) = match state.mode {
+        LexMode::Comment => (scan_comment_end(s), comment_unclosed_mode(s)),
+        LexMode::Cdata => (scan_cdata_end(s), if s.ends_with(']') { LexMode::FailClosed } else { LexMode::Cdata }),
+        _ => (memchr(b'>', b).map(|gt| gt + 1), LexMode::BogusComment),
+      };
+      let Some(end) = end else {
+        state.mode = unclosed;
         return escape_template_closes_in(s, 0, &mut emit_escape);
-      }
-    },
-    LexMode::Cdata => match scan_cdata_end(s) {
-      Some(end) => {
-        state.mode = LexMode::Data;
-        i = end;
-      }
-      None => {
-        if s.ends_with(']') {
-          state.mode = LexMode::FailClosed;
-        }
-        return escape_template_closes_in(s, 0, &mut emit_escape);
-      }
-    },
-    LexMode::BogusComment => match memchr(b'>', b) {
-      Some(gt) => {
-        state.mode = LexMode::Data;
-        i = gt + 1;
-      }
-      None => return escape_template_closes_in(s, 0, &mut emit_escape),
-    },
+      };
+      state.mode = LexMode::Data;
+      i = end;
+    }
   }
   while let Some(rel) = memchr(b'<', &b[i..]) {
     let (pos, rest, after_lt) = (i + rel, &s[i + rel..], &s[i + rel + 1..]);
@@ -2102,56 +1985,42 @@ enum TagState {
 pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
   let (b, mut p, mut state) = (s.as_bytes(), 0, TagState::TagName);
   while p < b.len() {
-    match (state, b[p]) {
+    state = match (state, b[p]) {
       (_, b'>') => return Some((&s[..p], &s[p + 1..], false)),
-      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') if b.get(p + 1) == Some(&b'>') => {
-        return Some((&s[..p], &s[p + 2..], true));
-      }
-      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') => {
-        state = TagState::BeforeAttrName;
-        p += 1;
-      }
-      (TagState::TagName | TagState::UnquotedAttrVal, c) if c.is_ascii_whitespace() => {
-        state = TagState::BeforeAttrName;
-        p += 1;
-      }
-      (TagState::BeforeAttrName | TagState::AfterAttrName | TagState::BeforeAttrVal, c) if c.is_ascii_whitespace() => p += 1,
-      (TagState::AttrName, c) if c.is_ascii_whitespace() => {
-        state = TagState::AfterAttrName;
-        p += 1;
-      }
-      (TagState::AttrName | TagState::AfterAttrName, b'=') => {
-        state = TagState::BeforeAttrVal;
-        p += 1;
-      }
-      (TagState::BeforeAttrName | TagState::AfterAttrName, _) => {
-        state = TagState::AttrName;
-        p += 1;
-      }
+      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') if b.get(p + 1) == Some(&b'>') => return Some((&s[..p], &s[p + 2..], true)),
       (TagState::BeforeAttrVal, b'"' | b'\'') => {
         p += memchr(b[p], &b[p + 1..])? + 2;
         state = TagState::BeforeAttrName;
+        continue;
       }
-      (TagState::BeforeAttrVal, _) => {
-        state = TagState::UnquotedAttrVal;
-        p += 1;
-      }
-      (TagState::TagName | TagState::AttrName | TagState::UnquotedAttrVal, _) => p += 1,
-    }
+      (TagState::TagName | TagState::BeforeAttrName | TagState::AttrName | TagState::AfterAttrName, b'/') => TagState::BeforeAttrName,
+      (TagState::TagName | TagState::UnquotedAttrVal, c) if c.is_ascii_whitespace() => TagState::BeforeAttrName,
+      (TagState::BeforeAttrName | TagState::AfterAttrName | TagState::BeforeAttrVal, c) if c.is_ascii_whitespace() => state,
+      (TagState::AttrName, c) if c.is_ascii_whitespace() => TagState::AfterAttrName,
+      (TagState::AttrName | TagState::AfterAttrName, b'=') => TagState::BeforeAttrVal,
+      (TagState::BeforeAttrName | TagState::AfterAttrName, _) => TagState::AttrName,
+      (TagState::BeforeAttrVal, _) => TagState::UnquotedAttrVal,
+      (TagState::TagName | TagState::AttrName | TagState::UnquotedAttrVal, _) => state,
+    };
+    p += 1;
   }
   None
 }
 
-fn scan_comment_end(src: &str) -> Option<usize> {
+fn scan_gt_ending_with(src: &str, pred: impl Fn(&[u8]) -> bool) -> Option<usize> {
   let (b, mut i) = (src.as_bytes(), 0);
   while let Some(rel) = memchr(b'>', &b[i..]) {
     let gt = i + rel;
-    if b[..gt].ends_with(b"--") || b[..gt].ends_with(b"--!") {
+    if pred(&b[..gt]) {
       return Some(gt + 1);
     }
     i = gt + 1;
   }
   None
+}
+
+fn scan_comment_end(src: &str) -> Option<usize> {
+  scan_gt_ending_with(src, |p| p.ends_with(b"--") || p.ends_with(b"--!"))
 }
 
 fn comment_unclosed_mode(src: &str) -> LexMode {
@@ -2160,15 +2029,7 @@ fn comment_unclosed_mode(src: &str) -> LexMode {
 }
 
 fn scan_cdata_end(src: &str) -> Option<usize> {
-  let (b, mut i) = (src.as_bytes(), 0);
-  while let Some(rel) = memchr(b'>', &b[i..]) {
-    let gt = i + rel;
-    if b[..gt].ends_with(b"]]") {
-      return Some(gt + 1);
-    }
-    i = gt + 1;
-  }
-  None
+  scan_gt_ending_with(src, |p| p.ends_with(b"]]"))
 }
 
 /// Scans an HTML comment starting at `<!--`, returning its byte length including `-->`, `--!>`,
@@ -2388,7 +2249,7 @@ fn find_script_tag_close_with_state(src: &str, state: &mut ScriptState) -> RawCl
           }
         }
       }
-      ScriptState::Escaped if b[pos] == b'>' => {
+      ScriptState::Escaped | ScriptState::DoubleEscaped if b[pos] == b'>' => {
         if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
           *state = ScriptState::Data;
         }
@@ -2407,12 +2268,6 @@ fn find_script_tag_close_with_state(src: &str, state: &mut ScriptState) -> RawCl
           }
         }
       },
-      ScriptState::DoubleEscaped if b[pos] == b'>' => {
-        if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
-          *state = ScriptState::Data;
-        }
-        i = pos + 1;
-      }
       ScriptState::DoubleEscaped => {
         if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script")) && is_script_boundary(b, pos + 8) {
           *state = ScriptState::Escaped;
