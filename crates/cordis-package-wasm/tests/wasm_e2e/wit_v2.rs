@@ -20,9 +20,7 @@ use super::harness::compiled_e2e_guest_v2_wasm;
 
 #[tokio::test]
 async fn v0_2_0_end_to_end_with_typed_config_fs_logger_env_http_and_watch() {
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let fs_service = Fs::new();
     let _mem_guard = fs_service
@@ -287,9 +285,7 @@ async fn v0_2_0_end_to_end_with_typed_config_fs_logger_env_http_and_watch() {
 
 #[tokio::test]
 async fn v0_2_0_enforces_capability_denial_and_payload_limits_on_every_interface() {
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     // 1. Capability denial with empty Inject / empty allowed_events / no fs_scope.
     let deny_loader = WasmPluginLoader::with_defaults()
@@ -504,9 +500,7 @@ async fn v0_2_0_live_http_bridge_routes_to_typed_on_http_request() {
     use cordis_package_wasm::{WasmHttpBridge, server_rpc_service_with_bridge};
     use cordis_server::{Server, ServerConfig};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -563,9 +557,7 @@ async fn v0_2_0_positive_http_bridge_loopback_request() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -701,9 +693,16 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
     use cordis_core::EventOptions;
     use cordis_package_wasm::timer_rpc_service;
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
+    let loader = WasmPluginLoader::with_defaults()
+        .expect("loader")
+        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+        .with_allowed_events(["timer:tick", "timer:cancelled", "custom:event"]);
+    let compiled = loader.compile_file(&v2_path).expect("compile v2");
+
+    // Pause Tokio time after compiling the guest so timer/event assertions run deterministically
+    // on virtual time without wall-clock sleeps.
+    tokio::time::pause();
 
     let ctx = Context::new();
     ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(ctx.clone())))
@@ -735,11 +734,6 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
         )
         .unwrap();
 
-    let loader = WasmPluginLoader::with_defaults()
-        .expect("loader")
-        .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-        .with_allowed_events(["timer:tick", "timer:cancelled", "custom:event"]);
-    let compiled = loader.compile_file(&v2_path).expect("compile v2");
     let observer = WasmPluginObserver::new();
     let comp = loader.into_component_with_observer(
         compiled,
@@ -792,7 +786,9 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
     );
 
     let mut timer_delivered = String::new();
-    for _ in 0..40 {
+    for _ in 0..20 {
+        tokio::time::advance(Duration::from_millis(20)).await;
+        tokio::task::yield_now().await;
         let out = String::from_utf8(
             handle
                 .call_event("cmd:take_timer_events", Vec::new())
@@ -804,10 +800,10 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
             timer_delivered = out;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert_eq!(timer_delivered, "timer:tick:fired-tick");
-    tokio::time::sleep(Duration::from_millis(150)).await;
+    tokio::time::advance(Duration::from_millis(150)).await;
+    tokio::task::yield_now().await;
     let after_cancel_window = String::from_utf8(
         handle
             .call_event("cmd:take_timer_events", Vec::new())
@@ -846,7 +842,8 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
         .emit_raw("custom:event", Arc::from(b"from-host".to_vec()))
         .unwrap();
     let mut custom_delivered = String::new();
-    for _ in 0..40 {
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
         let out = String::from_utf8(
             handle
                 .call_event("cmd:take_custom_events", Vec::new())
@@ -858,7 +855,6 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
             custom_delivered = out;
             break;
         }
-        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     assert!(
         custom_delivered.contains("custom:event:from-host"),
@@ -872,7 +868,9 @@ async fn v0_2_0_positive_timer_service_and_events_bridges() {
     ctx.events()
         .emit_raw("custom:event", Arc::from(b"after-unsub".to_vec()))
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     let after_unsub = String::from_utf8(
         handle
             .call_event("cmd:take_custom_events", Vec::new())
@@ -922,9 +920,7 @@ async fn v0_2_0_positive_ssr_bridge_all_six_methods() {
         }
     }
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let ctx = Context::new();
     let ssr_bridge = {

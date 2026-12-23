@@ -136,9 +136,7 @@ async fn subscribed_event_delivery_reports_errors_and_disposes_cleanly_while_in_
 
 #[tokio::test]
 async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_compile() {
-    let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("cordis-wasm-module-root-{pid}"));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = crate::common::TempDir::new("module-root");
     let root_dir = base.join("workspace");
     let nested_dir = root_dir.join("plugins");
     let outside_dir = base.join("outside");
@@ -250,8 +248,6 @@ async fn loader_module_root_enforces_canonical_containment_in_sync_and_async_com
             "symlink inside module_root pointing to .so must be rejected as NativeAddonForbidden"
         );
     }
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -259,9 +255,7 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
     use cordis_core::integrity::MlDsa65Keypair;
     use cordis_package_wasm::signature::WasmSignatureEnvelope;
 
-    let pid = std::process::id();
-    let base = std::env::temp_dir().join(format!("cordis-wasm-sidecar-root-{pid}"));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = crate::common::TempDir::new("sidecar-root");
     let root_dir = base.join("workspace");
     let outside_dir = base.join("outside");
     std::fs::create_dir_all(&root_dir).unwrap();
@@ -410,8 +404,6 @@ async fn loader_module_root_confines_sidecar_sig_and_preserves_missing_signature
             Err(WasmHostError::CapabilityDenied(_))
         ));
     }
-
-    let _ = std::fs::remove_dir_all(&base);
 }
 
 #[tokio::test]
@@ -452,12 +444,7 @@ async fn single_pass_manifest_verification_propagates_signer_key_id_and_rejects_
     assert_eq!(compiled_async.signer_key_id(), Some(expected_key_id));
 
     // 3. Sync & async file paths propagate digest and signer_key_id.
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-single-pass-manifest-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = crate::common::TempDir::new("single-pass-manifest");
     let wasm_path = dir.join("plugin.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).unwrap();
 
@@ -501,18 +488,12 @@ async fn single_pass_manifest_verification_propagates_signer_key_id_and_rejects_
     ));
     assert_eq!(untrusted_loader.ledger_len(), 1);
     assert!(untrusted_loader.verify_ledger().is_ok());
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
 async fn lazy_module_root_cache_shares_across_clones_does_not_cache_missing_root_and_blocks_escapes()
  {
-    let base = std::env::temp_dir().join(format!(
-        "cordis-lazy-module-root-test-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&base);
+    let base = crate::common::TempDir::new("lazy-module-root");
     let missing_root = base.join("delayed-root");
     let other_root = base.join("other-root");
     let outside_dir = base.join("outside");
@@ -609,6 +590,4 @@ async fn lazy_module_root_cache_shares_across_clones_does_not_cache_missing_root
             Err(WasmHostError::CapabilityDenied(_))
         ));
     }
-
-    let _ = std::fs::remove_dir_all(&base);
 }

@@ -374,17 +374,14 @@ async fn compile_with_manifest_async_verifies_blake3_and_sha256() {
     assert!(matches!(err, WasmHostError::IntegrityMismatch { .. }));
 
     // File-based async manifest verification
-    let tmp_path = std::env::temp_dir().join(format!(
-        "cordis-loader-async-manifest-{}.wasm",
-        std::process::id()
-    ));
+    let tmp_dir = crate::common::TempDir::new("loader-async-manifest");
+    let tmp_path = tmp_dir.join("plugin.wasm");
     std::fs::write(&tmp_path, &bytes).unwrap();
     let compiled_file = loader
         .compile_file_with_manifest_async(&tmp_path, &manifest_both)
         .await
         .expect("compile_file_with_manifest_async must succeed");
     assert_eq!(compiled_file.digest(), compiled.digest());
-    let _ = std::fs::remove_file(&tmp_path);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -540,7 +537,7 @@ async fn subscribed_event_delivery_is_strictly_serial_when_max_instances_is_one(
                 Box::pin(async move {
                     let cur = active.fetch_add(1, Ordering::AcqRel) + 1;
                     peak.fetch_max(cur, Ordering::AcqRel);
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::task::yield_now().await;
                     let len = {
                         let mut guard = order.lock().unwrap();
                         guard.push(payload[0]);

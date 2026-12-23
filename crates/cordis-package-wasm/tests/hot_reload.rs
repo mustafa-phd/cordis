@@ -446,10 +446,7 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
         sign_manifest_ml_dsa_65_signature,
     };
 
-    let pid = std::process::id();
-    let dir = std::env::temp_dir().join(format!("cordis-wasm-precheck-{pid}"));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let dir = common::TempDir::new("precheck");
 
     let wasm_path = dir.join("precheck.wasm");
     let sig_path = WasmSignatureEnvelope::sidecar_path_for(&wasm_path);
@@ -628,8 +625,6 @@ async fn compile_file_with_manifest_if_changed_async_reverifies_trust_before_ski
         .expect("changed .wasm with valid v2 signature must succeed")
         .expect("changed .wasm must return Some(CompiledWasmPlugin)");
     assert_eq!(compiled_v2.digest(), v2_digest);
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[tokio::test]
@@ -639,9 +634,7 @@ async fn v0_2_0_hot_reload_replaces_component_drops_store_and_preserves_typed_di
         WasmPluginAbiVersion, server_rpc_service,
     };
 
-    let Some(v2_path) = common::compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = common::compiled_e2e_guest_v2_wasm();
 
     let ctx = Context::new();
     let replace_events = Arc::new(AtomicUsize::new(0));

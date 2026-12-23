@@ -698,9 +698,7 @@ async fn inline_manifest_signature_rejects_cross_manifest_replay_sync_and_async(
 async fn v0_2_0_strict_ml_dsa_65_signature_blake3_pin_and_ledger_verification() {
     use cordis_package_wasm::WasmPluginAbiVersion;
 
-    let Some(v2_src_path) = common::compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_src_path = common::compiled_e2e_guest_v2_wasm();
     let wasm_bytes = std::fs::read(&v2_src_path).expect("read compiled v2 component");
     let digest = blake3_hash(&wasm_bytes);
 

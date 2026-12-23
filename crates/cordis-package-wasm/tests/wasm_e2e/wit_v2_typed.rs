@@ -11,9 +11,7 @@ use super::harness::{compiled_e2e_guest_v2_strict_schema_wasm, compiled_e2e_gues
 
 #[tokio::test]
 async fn v0_2_0_typed_config_schema_export_and_strict_validation() {
-    let Some(v2_strict_path) = compiled_e2e_guest_v2_strict_schema_wasm() else {
-        return;
-    };
+    let v2_strict_path = compiled_e2e_guest_v2_strict_schema_wasm();
 
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
@@ -115,9 +113,7 @@ async fn v0_2_0_typed_config_schema_export_and_strict_validation() {
 
 #[tokio::test]
 async fn v0_2_0_typed_timer_cron_named_pause_resume_cancel_and_quota() {
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
@@ -217,9 +213,7 @@ async fn v0_2_0_typed_ssr_head_slot_and_nested_template_props() {
     use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
     use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
@@ -323,9 +317,7 @@ async fn v0_2_0_typed_ssr_head_slot_and_nested_template_props() {
 async fn v0_2_0_direct_embedder_into_component_with_manifest_enforces_manifest_config_schema() {
     use cordis_package_wasm::{WasmConfigSchema, WasmPluginManifest};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
@@ -622,9 +614,7 @@ const ZERO_CAP_V2_WAT: &str = r#"
 async fn v0_2_0_ssr_head_enforces_max_bytes_bounds() {
     use cordis_package_wasm::{SsrHeadElement, WasmHostError, WasmLifecycleStage};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let ctx = Context::new();
 
@@ -817,9 +807,7 @@ async fn v0_2_0_ssr_bridge_collect_head_elements_mixed_valid_and_oversized() {
     use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
     use cordis_ssr::{HeadElement as SsrNativeHeadElement, PageInfo};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let loader = WasmPluginLoader::with_defaults()
         .expect("loader")
@@ -878,9 +866,7 @@ async fn v0_2_0_ssr_bridge_collect_head_elements_mixed_valid_and_oversized() {
 async fn v0_2_0_ssr_slot_enforces_max_payload_bytes_bounds() {
     use cordis_package_wasm::{WasmHostError, WasmLifecycleStage};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let ctx = Context::new();
 
@@ -1066,9 +1052,7 @@ async fn v0_2_0_ssr_slot_enforces_max_payload_bytes_bounds() {
 async fn v0_2_0_ssr_bridge_render_slot_enforces_max_payload_bytes() {
     use cordis_package_wasm::{SERVICE_SSR, SsrBridge, ssr_rpc_service};
 
-    let Some(v2_path) = compiled_e2e_guest_v2_wasm() else {
-        return;
-    };
+    let v2_path = compiled_e2e_guest_v2_wasm();
 
     let loader = WasmPluginLoader::new(WasmResourceLimits {
         max_payload_bytes: 48,

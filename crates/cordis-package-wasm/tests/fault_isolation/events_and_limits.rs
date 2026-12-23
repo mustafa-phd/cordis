@@ -14,12 +14,16 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
     let ctx = Context::new();
     let bounces = Arc::new(AtomicUsize::new(0));
     let bounces_clone = Arc::clone(&bounces);
+    let bounce_notify = Arc::new(tokio::sync::Notify::new());
+    let bounce_notify_clone = Arc::clone(&bounce_notify);
     ctx.provide_named(
         "recorder",
         Arc::new(WasmRpcService::new_sync(
             "recorder",
             move |_method, _payload| {
-                bounces_clone.fetch_add(1, Ordering::SeqCst);
+                if bounces_clone.fetch_add(1, Ordering::SeqCst) + 1 >= 4 {
+                    bounce_notify_clone.notify_waiters();
+                }
                 Ok(Vec::new())
             },
         )),
@@ -63,12 +67,17 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
         })
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while bounces.load(Ordering::SeqCst) < 4 && tokio::time::Instant::now() < deadline {
-        tokio::time::sleep(Duration::from_millis(10)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while bounces.load(Ordering::SeqCst) < 4 {
+            bounce_notify.notified().await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 4 bounce deliveries");
+    // Yield to ensure no additional bounces are scheduled past the cap.
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
     }
-    // Wait briefly to confirm no additional bounces occur past the cap.
-    tokio::time::sleep(Duration::from_millis(80)).await;
     assert_eq!(
         bounces.load(Ordering::SeqCst),
         4,
@@ -513,6 +522,8 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
     let ok_deliveries = Arc::new(AtomicUsize::new(0));
     let ok_deliveries_clone = Arc::clone(&ok_deliveries);
 
+    let delivery_notify = Arc::new(tokio::sync::Notify::new());
+    let delivery_notify_rec = Arc::clone(&delivery_notify);
     ctx.provide_named(
         "delivery_rec",
         Arc::new(WasmRpcService::new_sync(
@@ -522,6 +533,7 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
                     return Err("guest-app-error".to_owned());
                 }
                 ok_deliveries_clone.fetch_add(1, Ordering::SeqCst);
+                delivery_notify_rec.notify_waiters();
                 Ok(payload)
             },
         )),
@@ -544,11 +556,13 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
     type ObservedErrors = Arc<Mutex<Vec<(String, Option<WasmTrapKind>)>>>;
     let observer_errors: ObservedErrors = Arc::new(Mutex::new(Vec::new()));
     let observer_errors_clone = Arc::clone(&observer_errors);
+    let delivery_notify_obs = Arc::clone(&delivery_notify);
     let observer = WasmPluginObserver::new().with_on_error(move |err| {
         observer_errors_clone
             .lock()
             .unwrap()
             .push((err.to_string(), err.trap_kind().cloned()));
+        delivery_notify_obs.notify_waiters();
     });
 
     let limits = WasmResourceLimits {
@@ -609,12 +623,17 @@ async fn surfaces_async_delivery_traps_and_guest_errors_while_keeping_plugin_res
         })
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-    while (observer.error_count() < 3 || ok_deliveries.load(Ordering::SeqCst) < 1)
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let notified = delivery_notify.notified();
+            if observer.error_count() >= 3 && ok_deliveries.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for 3 error deliveries and 1 ok delivery");
 
     assert_eq!(observer.error_count(), 3);
     assert_eq!(
@@ -659,12 +678,22 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
     let ctx = Context::new();
     let recorded: Arc<Mutex<Vec<Vec<u8>>>> = Arc::new(Mutex::new(Vec::new()));
     let recorded_clone = Arc::clone(&recorded);
+    let recorded_notify = Arc::new(tokio::sync::Notify::new());
+    let recorded_notify_clone = Arc::clone(&recorded_notify);
+    let pool_barrier = Arc::new(tokio::sync::Barrier::new(2));
+    let pool_barrier_clone = Arc::clone(&pool_barrier);
     let recorder = Arc::new(WasmRpcService::new("recorder", move |_method, payload| {
         let recorded = Arc::clone(&recorded_clone);
+        let recorded_notify = Arc::clone(&recorded_notify_clone);
+        let pool_barrier = Arc::clone(&pool_barrier_clone);
         Box::pin(async move {
-            // Brief yield so concurrent calls force pool slot #2 to instantiate.
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            // Deterministically synchronize the two concurrent step-3 calls so pool slot #2
+            // must instantiate rather than reusing slot #1.
+            if payload.as_slice() == [9, 1] || payload.as_slice() == [9, 2] {
+                pool_barrier.wait().await;
+            }
             recorded.lock().unwrap().push(payload);
+            recorded_notify.notify_waiters();
             Ok(Vec::new())
         })
     }));
@@ -719,17 +748,17 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
         })
         .unwrap();
 
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    loop {
-        if !recorded.lock().unwrap().is_empty() {
-            break;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = recorded_notify.notified();
+            if !recorded.lock().unwrap().is_empty() {
+                break;
+            }
+            notified.await;
         }
-        assert!(
-            tokio::time::Instant::now() < deadline,
-            "subscription did not survive single-slot trap"
-        );
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    })
+    .await
+    .expect("subscription did not survive single-slot trap");
     assert_eq!(*recorded.lock().unwrap(), vec![vec![9, 42]]);
 
     // 3. Force a second pool slot to instantiate concurrently so both slots run `init`
@@ -750,7 +779,20 @@ async fn pooled_plugin_subscriptions_survive_single_slot_trap_and_deduplicate_ac
             hops: 1,
         })
         .unwrap();
-    tokio::time::sleep(Duration::from_millis(80)).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = recorded_notify.notified();
+            if !recorded.lock().unwrap().is_empty() {
+                break;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .expect("timed out waiting for deduplicated event delivery");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
     assert_eq!(
         *recorded.lock().unwrap(),
         vec![vec![9, 99]],

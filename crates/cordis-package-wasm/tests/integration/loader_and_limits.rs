@@ -33,15 +33,7 @@ async fn compile_bytes_async_and_compile_file_async_cache_and_validate_inputs() 
     assert_eq!(compiled_a2.name(), "plugin-a-2");
     assert_eq!(loader.cached_component_count(), 1);
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cordis-wasm-async-cache-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_dir = common::TempDir::new("async-cache");
     let wasm_path = tmp_dir.join("cached_plugin.wasm");
     std::fs::write(&wasm_path, &wasm_a).unwrap();
 
@@ -113,8 +105,6 @@ async fn compile_bytes_async_and_compile_file_async_cache_and_validate_inputs() 
         bad_magic_err,
         WasmHostError::InvalidArtifact { .. }
     ));
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -122,15 +112,7 @@ async fn compile_file_async_offloads_jit_without_stalling_current_thread_timer()
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cordis-wasm-jit-offload-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let tmp_dir = common::TempDir::new("jit-offload");
 
     // Generate a multi-function component large enough that Cranelift compilation takes
     // many milliseconds, so a 1ms interval on a single-threaded Tokio runtime can only
@@ -175,8 +157,6 @@ async fn compile_file_async_offloads_jit_without_stalling_current_thread_timer()
         observed_ticks >= 3,
         "expected 1ms current_thread timer to keep ticking during compile_file_async, observed only {observed_ticks} ticks"
     );
-
-    let _ = std::fs::remove_dir_all(&tmp_dir);
 }
 
 #[tokio::test]

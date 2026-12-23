@@ -31,19 +31,18 @@ fn has_wasm32_wasip2_target() -> bool {
     false
 }
 
-fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        eprintln!(
-            "[ssr_async_head_and_slots] skipping WASM guest test: target `wasm32-wasip2` is not installed"
-        );
-        return None;
-    }
+fn compiled_e2e_guest_wasm() -> PathBuf {
+    assert!(
+        has_wasm32_wasip2_target(),
+        "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. \
+         Install it with: `rustup target add wasm32-wasip2`"
+    );
     if let Some(path) = E2E_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = E2E_WASM_PATH.get() {
-        return Some(path.clone());
+        return path.clone();
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -82,14 +81,12 @@ fn compiled_e2e_guest_wasm() -> Option<PathBuf> {
         wasm_path.display()
     );
     let _ = E2E_WASM_PATH.set(wasm_path.clone());
-    Some(wasm_path)
+    wasm_path
 }
 
 #[tokio::test]
 async fn wasm_guest_head_hook_renders_in_streamed_html5_document_via_render_head() {
-    let Some(wasm_path) = compiled_e2e_guest_wasm() else {
-        return;
-    };
+    let wasm_path = compiled_e2e_guest_wasm();
 
     let ctx = Context::new();
     let ssr_bridge = SsrBridge::new();

@@ -8,22 +8,7 @@ use cordis_package_wasm::{
     WasmPluginManifest, WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore,
     read_regular_file_bounded_io,
 };
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
-
-static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-
-fn unique_temp_dir(label: &str) -> PathBuf {
-    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "cordis-wasm-hardening-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).expect("create temp dir");
-    dir
-}
 
 fn minimal_component_bytes() -> Vec<u8> {
     let wat = r#"
@@ -184,7 +169,7 @@ async fn in_memory_compile_methods_reject_oversized_bytes_before_hashing_or_comp
 
 #[test]
 fn trust_store_load_from_path_enforces_file_size_symlink_and_dir_entry_bounds() {
-    let dir = unique_temp_dir("trust-bounds");
+    let dir = common::TempDir::new("hardening-trust-bounds");
 
     // 1. Oversized single key file fails fast with FileTooLarge.
     let oversized_single = dir.join("oversized.pk");
@@ -279,8 +264,6 @@ fn trust_store_load_from_path_enforces_file_size_symlink_and_dir_entry_bounds() 
             ..
         }
     ));
-
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[cfg(target_os = "linux")]
@@ -294,8 +277,8 @@ fn current_process_thread_count() -> Option<usize> {
     None
 }
 
-#[test]
-fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_threads_and_prunes_dropped_engines()
+#[tokio::test]
+async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_threads_and_prunes_dropped_engines()
  {
     // Prime the shared ticker once so thread-count comparison excludes initial lazy startup.
     let primer = WasmPluginLoader::new(WasmResourceLimits {
@@ -340,7 +323,7 @@ fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_thr
             "timed out waiting for all {loader_count} loaders to advance epochs: {:?}",
             loaders.iter().map(|l| l.tick_epoch()).collect::<Vec<_>>()
         );
-        std::thread::sleep(Duration::from_millis(5));
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 
     assert!(
@@ -362,12 +345,12 @@ fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_thr
             "timed out waiting for dropped engines to be pruned; remaining entries = {}",
             WasmPluginLoader::shared_epoch_ticker_entry_count()
         );
-        std::thread::sleep(Duration::from_millis(5));
+        tokio::time::sleep(Duration::from_millis(5)).await;
     }
 }
 
-#[test]
-fn kv_bucket_sublinear_ttl_expiry_under_quota_pressure_with_stale_versions() {
+#[tokio::test]
+async fn kv_bucket_sublinear_ttl_expiry_under_quota_pressure_with_stale_versions() {
     let live_count = 3_500usize;
     let short_ttl_count = 500usize;
     let total_quota = live_count + short_ttl_count;
@@ -410,7 +393,7 @@ fn kv_bucket_sublinear_ttl_expiry_under_quota_pressure_with_stale_versions() {
     );
 
     // Wait for the 499 unrefreshed short-TTL keys to expire.
-    std::thread::sleep(Duration::from_millis(60));
+    tokio::time::sleep(Duration::from_millis(60)).await;
 
     // Inserting 499 new keys under quota pressure must trigger expiry of the 499 expired keys
     // and succeed without touching any of the 3,500 live keys or the refreshed key.

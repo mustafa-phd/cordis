@@ -45,21 +45,23 @@ fn has_wasm32_wasip2_target() -> bool {
     })
 }
 
-fn compiled_guest_wasm(v2: bool) -> Option<PathBuf> {
-    if !has_wasm32_wasip2_target() {
-        return None;
-    }
+fn compiled_guest_wasm(v2: bool) -> PathBuf {
+    assert!(
+        has_wasm32_wasip2_target(),
+        "Rust target `wasm32-wasip2` is required to run cordis-package-wasm E2E guest tests. \
+         Install it with: `rustup target add wasm32-wasip2`"
+    );
     let cache = if v2 {
         &E2E_V2_WASM_PATH
     } else {
         &E2E_V1_WASM_PATH
     };
     if let Some(path) = cache.get() {
-        return Some(path.clone());
+        return path.clone();
     }
     let _guard = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(path) = cache.get() {
-        return Some(path.clone());
+        return path.clone();
     }
 
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -102,14 +104,12 @@ fn compiled_guest_wasm(v2: bool) -> Option<PathBuf> {
 
     assert!(wasm_path.exists());
     let _ = cache.set(wasm_path.clone());
-    Some(wasm_path)
+    wasm_path
 }
 
 #[tokio::test]
 async fn v0_2_0_direct_typed_bridges_and_capability_enforcement() {
-    let Some(v2_path) = compiled_guest_wasm(true) else {
-        return;
-    };
+    let v2_path = compiled_guest_wasm(true);
 
     let ctx = Context::new();
 
@@ -373,9 +373,7 @@ async fn v0_2_0_direct_typed_bridges_and_capability_enforcement() {
 
 #[tokio::test]
 async fn v0_2_0_custom_rpc_service_fallback_and_epoch_cache_invalidation() {
-    let Some(v2_path) = compiled_guest_wasm(true) else {
-        return;
-    };
+    let v2_path = compiled_guest_wasm(true);
 
     let ctx = Context::new();
 
@@ -526,10 +524,7 @@ async fn v0_2_0_custom_rpc_service_fallback_and_epoch_cache_invalidation() {
 async fn wasm_http_bridge_typed_route_dispatch_for_v2_and_v1_and_slot() {
     use cordis_server::{InjectRequest, RouteOptions, Server, ServerConfig};
 
-    let (Some(v2_path), Some(v1_path)) = (compiled_guest_wasm(true), compiled_guest_wasm(false))
-    else {
-        return;
-    };
+    let (v2_path, v1_path) = (compiled_guest_wasm(true), compiled_guest_wasm(false));
 
     let ctx = Context::new();
     let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
