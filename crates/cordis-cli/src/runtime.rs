@@ -47,22 +47,14 @@ pub mod config {
 
   pub(super) struct ConfigValueJson<'a> {
     target: ConfigValueTarget<'a>,
-    normalize_keys: bool,
-    skip_null_fields: bool,
   }
 
   impl<'a> ConfigValueJson<'a> {
     pub(super) fn val(v: &'a ConfigValue) -> Self {
-      Self { target: ConfigValueTarget::Val(v), normalize_keys: false, skip_null_fields: false }
+      Self { target: ConfigValueTarget::Val(v) }
     }
     pub(super) fn arr(items: &'a [ConfigValue]) -> Self {
-      Self { target: ConfigValueTarget::Arr(items), normalize_keys: false, skip_null_fields: false }
-    }
-    fn with_options(v: &'a ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Self {
-      Self { target: ConfigValueTarget::Val(v), normalize_keys, skip_null_fields }
-    }
-    fn child(&self, v: &'a ConfigValue) -> Self {
-      Self { target: ConfigValueTarget::Val(v), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }
+      Self { target: ConfigValueTarget::Arr(items) }
     }
   }
 
@@ -72,7 +64,7 @@ pub mod config {
       match self.target {
         ConfigValueTarget::Arr(items) => {
           let mut seq = s.serialize_seq(Some(items.len()))?;
-          items.iter().try_for_each(|x| seq.serialize_element(&self.child(x)))?;
+          items.iter().try_for_each(|x| seq.serialize_element(&Self::val(x)))?;
           seq.end()
         }
         ConfigValueTarget::Val(v) => match v {
@@ -82,15 +74,11 @@ pub mod config {
           V::Float(f) if f.is_finite() => s.serialize_f64(*f),
           V::Float(_) => s.serialize_unit(),
           V::String(st) => s.serialize_str(st),
-          V::Array(items) => Self { target: ConfigValueTarget::Arr(items), ..*self }.serialize(s),
+          V::Array(items) => Self::arr(items).serialize(s),
           V::Object(obj) => {
             let mut m = s.serialize_map(Some(obj.len()))?;
             for (k, v) in obj {
-              if self.skip_null_fields && matches!(v, V::Null) {
-                continue;
-              }
-              let key = if self.normalize_keys { normalize_key(k) } else { std::borrow::Cow::Borrowed(k.as_str()) };
-              m.serialize_entry(&key, &self.child(v))?;
+              m.serialize_entry(k.as_str(), &Self::val(v))?;
             }
             m.end()
           }
@@ -99,15 +87,142 @@ pub mod config {
     }
   }
 
-  pub(super) fn config_value_to_json(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> serde_json::Value {
-    serde_json::to_value(ConfigValueJson::with_options(v, normalize_keys, skip_null_fields)).unwrap_or(serde_json::Value::Null)
+  struct ConfigValueDeserializer<'a> {
+    val: &'a ConfigValue,
+    normalize_keys: bool,
+    skip_null_fields: bool,
   }
 
-  pub(super) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
-    serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields))
+  impl<'a> ConfigValueDeserializer<'a> {
+    fn new(val: &'a ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Self {
+      Self { val, normalize_keys, skip_null_fields }
+    }
   }
 
-  pub(super) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {
+  struct ConfigSeqAccess<'a> {
+    iter: std::slice::Iter<'a, ConfigValue>,
+    normalize_keys: bool,
+    skip_null_fields: bool,
+  }
+
+  impl<'de> serde::de::SeqAccess<'de> for ConfigSeqAccess<'_> {
+    type Error = serde::de::value::Error;
+
+    fn next_element_seed<T: serde::de::DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+      self.iter.next().map(|v| seed.deserialize(ConfigValueDeserializer::new(v, self.normalize_keys, self.skip_null_fields))).transpose()
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct ConfigMapAccess<'a, I> {
+    iter: I,
+    pending_val: Option<&'a ConfigValue>,
+    normalize_keys: bool,
+    skip_null_fields: bool,
+  }
+
+  impl<'a, 'de, I> serde::de::MapAccess<'de> for ConfigMapAccess<'a, I>
+  where
+    I: Iterator<Item = &'a (String, ConfigValue)>,
+  {
+    type Error = serde::de::value::Error;
+
+    fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
+      use serde::de::IntoDeserializer;
+      for (k, v) in &mut self.iter {
+        if self.skip_null_fields && matches!(v, ConfigValue::Null) {
+          continue;
+        }
+        self.pending_val = Some(v);
+        return if self.normalize_keys {
+          match normalize_key(k) {
+            std::borrow::Cow::Borrowed(s) => seed.deserialize(s.into_deserializer()).map(Some),
+            std::borrow::Cow::Owned(s) => seed.deserialize(s.into_deserializer()).map(Some),
+          }
+        } else {
+          seed.deserialize(k.as_str().into_deserializer()).map(Some)
+        };
+      }
+      Ok(None)
+    }
+
+    fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
+      let val = self.pending_val.take().ok_or_else(|| serde::de::Error::custom("value requested before key"))?;
+      seed.deserialize(ConfigValueDeserializer::new(val, self.normalize_keys, self.skip_null_fields))
+    }
+  }
+
+  impl<'de> serde::Deserializer<'de> for ConfigValueDeserializer<'_> {
+    type Error = serde::de::value::Error;
+
+    fn deserialize_any<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self.val {
+        ConfigValue::Null => visitor.visit_unit(),
+        ConfigValue::Bool(b) => visitor.visit_bool(*b),
+        ConfigValue::Int(i) => visitor.visit_i64(*i),
+        ConfigValue::Float(f) if f.is_finite() => visitor.visit_f64(*f),
+        ConfigValue::Float(_) => visitor.visit_unit(),
+        ConfigValue::String(s) => visitor.visit_str(s),
+        ConfigValue::Array(items) => visitor.visit_seq(ConfigSeqAccess { iter: items.iter(), normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+        ConfigValue::Object(obj) => visitor.visit_map(ConfigMapAccess { iter: obj.iter(), pending_val: None, normalize_keys: self.normalize_keys, skip_null_fields: self.skip_null_fields }),
+      }
+    }
+
+    fn deserialize_option<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self.val {
+        ConfigValue::Null => visitor.visit_none(),
+        ConfigValue::Float(f) if !f.is_finite() => visitor.visit_none(),
+        _ => visitor.visit_some(self),
+      }
+    }
+
+    fn deserialize_u8<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      self.deserialize_u64(visitor)
+    }
+    fn deserialize_u16<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      self.deserialize_u64(visitor)
+    }
+    fn deserialize_u32<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      self.deserialize_u64(visitor)
+    }
+    fn deserialize_u64<V: serde::de::Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+      match self.val {
+        ConfigValue::Int(i) if *i >= 0 => visitor.visit_u64(*i as u64),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, Self::Error> {
+      visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: serde::de::Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, Self::Error> {
+      use serde::de::IntoDeserializer;
+      match self.val {
+        ConfigValue::String(s) => visitor.visit_enum(s.as_str().into_deserializer()),
+        ConfigValue::Object(obj) => visitor.visit_enum(serde::de::value::MapAccessDeserializer::new(ConfigMapAccess {
+          iter: obj.iter(),
+          pending_val: None,
+          normalize_keys: self.normalize_keys,
+          skip_null_fields: self.skip_null_fields,
+        })),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 f32 f64 char str string bytes byte_buf unit unit_struct seq tuple tuple_struct map struct identifier ignored_any
+    }
+  }
+
+  pub(super) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde::de::value::Error> {
+    T::deserialize(ConfigValueDeserializer::new(v, normalize_keys, skip_null_fields))
+  }
+
+  pub(super) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde::de::value::Error> {
     deserialize_config_value(v, true, false)
   }
 
@@ -1147,24 +1262,26 @@ pub mod include {
       patches
     }
 
-    fn vec_upsert<T>(list: &mut Vec<(String, T)>, k: String, val: T) {
-      if let Some(slot) = list.iter_mut().find(|(ek, _)| ek == &k) {
-        slot.1 = val;
-      } else {
-        list.push((k, val));
+    fn index_entry_paths(list: &[ConfigValue], prefix: &mut Vec<usize>, start_offset: usize, index: &mut std::collections::HashMap<String, Vec<usize>>) {
+      for (i, item) in list.iter().enumerate() {
+        prefix.push(start_offset + i);
+        if let Some(id) = item.spec_id() {
+          index.entry(id.to_owned()).or_insert_with(|| prefix.clone());
+        }
+        if let Some(members) = super::group_members(item) {
+          index_entry_paths(members, prefix, 0, index);
+        }
+        prefix.pop();
       }
     }
 
-    fn find_entry_mut<'a>(list: &'a mut [ConfigValue], id: &str) -> Option<&'a mut ConfigValue> {
-      for item in list {
-        if item.spec_id() == Some(id) {
-          return Some(item);
-        }
-        if let Some(found) = super::group_members_mut(item).and_then(|m| find_entry_mut(m, id)) {
-          return Some(found);
-        }
+    fn entry_by_path_mut<'a>(list: &'a mut [ConfigValue], path: &[usize]) -> Option<&'a mut ConfigValue> {
+      let (&first, rest) = path.split_first()?;
+      let mut cur = list.get_mut(first)?;
+      for &idx in rest {
+        cur = super::group_members_mut(cur)?.get_mut(idx)?;
       }
-      None
+      Some(cur)
     }
 
     #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1177,7 +1294,11 @@ pub mod include {
 
     impl PatchOptions {
       pub fn set_override(&mut self, key: String, value: ConfigValue) {
-        vec_upsert(&mut self.overrides, key, value);
+        if let Some(slot) = self.overrides.iter_mut().find(|(ek, _)| ek == &key) {
+          slot.1 = value;
+        } else {
+          self.overrides.push((key, value));
+        }
       }
     }
 
@@ -1193,13 +1314,25 @@ pub mod include {
       }
       let mut out = data.to_vec();
       let mut warnings = Vec::new();
+      let mut id_index = std::collections::HashMap::with_capacity(out.len());
+      let mut prefix = Vec::new();
+      index_entry_paths(&out, &mut prefix, 0, &mut id_index);
       let mut warn = |fmt: &str, args| warnings.push(DiagnosticWarning::new(fmt, args));
       for p in patches {
         if let Some(ref ins) = p.insert {
           match p.id.as_deref() {
-            None => out.extend(ins.iter().cloned()),
+            None => {
+              let start = out.len();
+              out.extend(ins.iter().cloned());
+              prefix.clear();
+              index_entry_paths(&out[start..], &mut prefix, start, &mut id_index);
+            }
             Some(gid) => {
-              let Some(entry) = find_entry_mut(&mut out, gid) else {
+              let Some(path) = id_index.get(gid).cloned() else {
+                warn("cannot insert into group %C: not found", vec![gid.to_owned()]);
+                continue;
+              };
+              let Some(entry) = entry_by_path_mut(&mut out, &path) else {
                 warn("cannot insert into group %C: not found", vec![gid.to_owned()]);
                 continue;
               };
@@ -1210,7 +1343,13 @@ pub mod include {
                 continue;
               }
               match super::group_members_mut(entry) {
-                Some(m) => m.extend(ins.iter().cloned()),
+                Some(m) => {
+                  let start = m.len();
+                  m.extend(ins.iter().cloned());
+                  prefix.clear();
+                  prefix.extend_from_slice(&path);
+                  index_entry_paths(&m[start..], &mut prefix, start, &mut id_index);
+                }
                 None => warn("cannot insert into group %C: not a group", vec![gid.to_owned()]),
               }
             }
@@ -1218,7 +1357,11 @@ pub mod include {
           continue;
         }
         let Some(ref id) = p.id else { continue };
-        let Some(entry) = find_entry_mut(&mut out, id) else {
+        let Some(path) = id_index.get(id).cloned() else {
+          warn("cannot patch entry %C: not found", vec![id.clone()]);
+          continue;
+        };
+        let Some(entry) = entry_by_path_mut(&mut out, &path) else {
           warn("cannot patch entry %C: not found", vec![id.clone()]);
           continue;
         };
@@ -1228,8 +1371,17 @@ pub mod include {
           warn("patch name mismatch for %C: expected %C", vec![id.clone(), exp.clone()]);
           continue;
         }
+        let mut reindex_tree = false;
         for (k, v) in &p.overrides {
+          if k == "id" || k == "config" {
+            reindex_tree = true;
+          }
           entry.set_field(k.clone(), v.clone());
+        }
+        if reindex_tree {
+          id_index.clear();
+          prefix.clear();
+          index_entry_paths(&out, &mut prefix, 0, &mut id_index);
         }
       }
       PatchResult { data: out, warnings }
@@ -3568,10 +3720,6 @@ pub mod include {
         fs_root: Option<String>,
         #[serde(default)]
         profile: Option<String>,
-        #[serde(default)]
-        limits: Option<serde_json::Value>,
-        #[serde(default)]
-        wasi: Option<serde_json::Value>,
         #[serde(default, alias = "configSchema")]
         config_schema: Option<HashMap<String, serde_json::Value>>,
         #[serde(default)]
@@ -3619,14 +3767,8 @@ pub mod include {
             max_provided_services: raw.max_provided_services,
             fs_root: raw.fs_root,
             profile: raw.profile.map(|s| WasmResourceProfile::parse(&s).ok_or_else(|| format!("unknown profile `{s}`"))).transpose()?,
-            limits: raw
-              .limits
-              .map(|v| serde_json::from_value(crate::runtime::config::config_value_to_json(&crate::runtime::config::json_to_config_value(v), true, true)).map_err(|e| e.to_string()))
-              .transpose()?,
-            wasi: raw
-              .wasi
-              .map(|v| serde_json::from_value(crate::runtime::config::config_value_to_json(&crate::runtime::config::json_to_config_value(v), false, true)).map_err(|e| e.to_string()))
-              .transpose()?,
+            limits: decl.get("limits").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::runtime::config::deserialize_config_value(v, true, true).map_err(|e| e.to_string())).transpose()?,
+            wasi: decl.get("wasi").filter(|v| !matches!(v, ConfigValue::Null)).map(|v| crate::runtime::config::deserialize_config_value(v, false, true).map_err(|e| e.to_string())).transpose()?,
             config_schema: raw.config_schema.map(parse_config_schema).transpose()?,
             signature: raw.signature,
             blake3: raw.blake3,
@@ -5618,8 +5760,8 @@ pub mod worker {
         ConfigBootstrap, DEFAULT_MAX_FRAME_SIZE, ExitDecision, ExitPayload, IpcError, IpcMessage, SharedState, SupervisorPolicy, WorkerExitStatus,
         async_io::{read_frame, write_frame},
       };
-      use crate::cli::internal::now_epoch_ms;
       use crate::runtime::config::{SignalKind, WorkerConfig};
+      use cordis_core::now_epoch_ms;
 
       pub const WORKER_IPC_FLAG: &str = "--worker-ipc";
 
@@ -6074,7 +6216,7 @@ pub mod worker {
       #[cfg(feature = "http")]
       use cordis_core::lock::write;
       use cordis_core::lock::{lock, read};
-      use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, FiberState};
+      use cordis_core::{Component, Context, CoreError, EffectOutput, FiberState};
       use cordis_fs::Fs;
       use cordis_logger::{LogValue, Logger};
       use cordis_package_wasm as wasm;
@@ -6096,7 +6238,6 @@ pub mod worker {
         config: EnvConfig,
         reader_dir: PathBuf,
         process_env: BTreeMap<String, String>,
-        disposable: Option<Disposable>,
       }
 
       /// Tracks active `@cordisjs/env` fibers so watch-mode `.env` hot reloads can refresh `std:env`.
@@ -6111,10 +6252,10 @@ pub mod worker {
           Self { entries: Arc::new(Mutex::new(HashMap::new())), next_id: Arc::new(AtomicU64::new(1)) }
         }
 
-        pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>, disposable: Disposable) -> u64 {
+        pub fn register(&self, ctx: Context, config: EnvConfig, reader_dir: PathBuf, process_env: BTreeMap<String, String>) -> u64 {
           let id = self.next_id.fetch_add(1, Ordering::Relaxed);
           let mut entries = lock(&self.entries);
-          entries.insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env, disposable: Some(disposable) });
+          entries.insert(id, EnvReloadEntry { ctx, config, reader_dir, process_env });
           id
         }
 
@@ -6123,7 +6264,7 @@ pub mod worker {
           entries.remove(&id);
         }
 
-        /// Reloads all active `@cordisjs/env` fibers, replacing each fiber's `std:env` registration.
+        /// Reloads all active `@cordisjs/env` fibers, atomically replacing each fiber's `std:env` registration.
         pub async fn reload_all(&self) {
           struct ReloadSnapshot {
             id: u64,
@@ -6148,30 +6289,10 @@ pub mod worker {
             let Ok(loaded) = load_env_with_config(&reader, &process_env, &config) else {
               continue;
             };
-            let prior = {
-              let mut entries = lock(&self.entries);
-              let Some(entry) = entries.get_mut(&id) else {
-                continue;
-              };
-              entry.disposable.take()
-            };
-            if let Some(old) = prior {
-              let _ = old.dispose().await;
+            if !lock(&self.entries).contains_key(&id) {
+              continue;
             }
-            if let Ok(new_disp) = ctx.provide_named("std:env", Arc::new(loaded)) {
-              let orphaned = {
-                let mut entries = lock(&self.entries);
-                if let Some(entry) = entries.get_mut(&id) {
-                  entry.disposable = Some(new_disp);
-                  None
-                } else {
-                  Some(new_disp)
-                }
-              };
-              if let Some(d) = orphaned {
-                let _ = d.dispose().await;
-              }
-            }
+            let _ = ctx.set_named("std:env", Arc::new(loaded));
           }
         }
       }
@@ -6418,9 +6539,9 @@ pub mod worker {
           let reader = FsFileReader::new(reader_dir.clone());
           let penv = em.as_ref().map_or_else(|| std::env::vars().collect(), |m| (**m).clone());
           let loaded = load_env_with_config(&reader, &penv, &cfg).map_err(|e| ce("@cordisjs/env", e))?;
-          let disp = ctx.provide_named("std:env", Arc::new(loaded))?;
+          let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
           if let Some(ref reg) = env_reload {
-            let id = reg.register(ctx.clone(), cfg, reader_dir, penv, disp);
+            let id = reg.register(ctx.clone(), cfg, reader_dir, penv);
             let reg_c = reg.clone();
             return Ok(EffectOutput::sync(move || {
               reg_c.unregister(id);
@@ -6562,7 +6683,7 @@ pub mod worker {
         async_io::{read_frame, write_frame},
       };
 
-      pub use crate::cli::internal::now_epoch_ms;
+      pub use cordis_core::now_epoch_ms;
 
       pub fn build_logger(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
         let svc = LoggerService::new();

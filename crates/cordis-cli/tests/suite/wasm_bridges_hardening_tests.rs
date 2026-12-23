@@ -1063,14 +1063,7 @@ async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
   assert_eq!(registry.route_count(), 0);
 
   // 2. End-to-end inbound body size cap (413 Payload Too Large) and no stale re-mount after disposal.
-  fn wat_bytes(bytes: &[u8]) -> String {
-    let mut s = String::with_capacity(bytes.len() * 3);
-    for b in bytes {
-      use std::fmt::Write;
-      let _ = write!(s, "\\{b:02x}");
-    }
-    s
-  }
+  use crate::common::wasm_helpers::escape_wat_bytes as wat_bytes;
   let reg_payload = encode_postcard(&RegisterRouteRequest { method: "POST".into(), path: "/echo".into(), event_name: "on_echo".into() }).unwrap();
   let ok_resp = encode_postcard(&HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: b"ok".to_vec() }).unwrap();
   let wat = format!(
@@ -1713,4 +1706,329 @@ async fn ssr_render_template_enforces_template_namespace_bounds() {
   assert!(!leak_err.contains("tenant-b-secret"), "leak error must not contain secret: {leak_err}");
 
   root_ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(feature = "ssr")]
+#[tokio::test]
+async fn ssr_bridge_rejects_recursive_render_fragment_chain_beyond_max_depth() {
+  use cordis_cli::wasm_bridges::ssr::MAX_SSR_RENDER_DEPTH;
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
+  use cordis_package_wasm::{
+    RegisterSlotProviderRequest, RenderFragmentRequest, RenderFragmentResponse, SERVICE_SSR, SlotProviderSource, SsrFragmentBody, SsrHtmlNode, WasmPluginConfig, WasmPluginLoader, WasmResourceLimits,
+    WasmTrustPolicy,
+  };
+
+  fn build_chain_plugin_wasm(slot_name: &str, next_slot: Option<&str>) -> Vec<u8> {
+    let reg_payload = encode_postcard(&RegisterSlotProviderRequest { slot_name: slot_name.into(), priority: 0, source: SlotProviderSource::Event("render".into()) }).unwrap();
+    let ok_leaf = encode_postcard(&"LEAF".to_owned()).unwrap();
+    let ok_pass = encode_postcard(&"OK".to_owned()).unwrap();
+    let ok_rejected = encode_postcard(&"DEPTH_REJECTED".to_owned()).unwrap();
+    let (next_req, on_call_body) = match next_slot {
+      Some(next) => {
+        let req = encode_postcard(&RenderFragmentRequest { path: "/chain".into(), fragment: next.into(), props: Vec::new() }).unwrap();
+        let body = format!(
+          r#"
+      (call $call (i32.const 512) (i32.const 3) (i32.const 560) (i32.const 15) (i32.const 1536) (i32.const {}) (i32.const 128))
+      (i32.store (i32.const 256) (i32.const 0))
+      (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+        (then
+          (i32.store (i32.const 260) (i32.const 2560))
+          (i32.store (i32.const 264) (i32.const {}))
+        )
+        (else
+          (i32.store (i32.const 260) (i32.const 3072))
+          (i32.store (i32.const 264) (i32.const {}))
+        )
+      )
+      (i32.const 256)"#,
+          req.len(),
+          ok_pass.len(),
+          ok_rejected.len(),
+        );
+        (req, body)
+      }
+      None => {
+        let body = format!(
+          r#"
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 2048))
+      (i32.store (i32.const 264) (i32.const {}))
+      (i32.const 256)"#,
+          ok_leaf.len(),
+        );
+        (Vec::new(), body)
+      }
+    };
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "ssr")
+    (data (i32.const 520) "register_slot_provider")
+    (data (i32.const 560) "render_fragment")
+    (data (i32.const 1024) "{reg_hex}")
+    (data (i32.const 1536) "{next_hex}")
+    (data (i32.const 2048) "{leaf_hex}")
+    (data (i32.const 2560) "{pass_hex}")
+    (data (i32.const 3072) "{rej_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 22) (i32.const 1024) (i32.const {reg_len}) (i32.const 128))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      {on_call_body}
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#,
+      reg_hex = crate::common::wasm_helpers::escape_wat_bytes(&reg_payload),
+      reg_len = reg_payload.len(),
+      next_hex = crate::common::wasm_helpers::escape_wat_bytes(&next_req),
+      leaf_hex = crate::common::wasm_helpers::escape_wat_bytes(&ok_leaf),
+      pass_hex = crate::common::wasm_helpers::escape_wat_bytes(&ok_pass),
+      rej_hex = crate::common::wasm_helpers::escape_wat_bytes(&ok_rejected),
+      on_call_body = on_call_body,
+    );
+    wat::parse_str(&wat).expect("valid ssr chain WAT")
+  }
+
+  let ctx = Context::new();
+  let bridge = SsrBridge::new();
+  let rpc = ssr_rpc_service(bridge.clone());
+  let _prov = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).expect("provide ssr rpc");
+
+  let loader = WasmPluginLoader::new(WasmResourceLimits::default()).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let mut fibers = Vec::new();
+  let leaf_obs = cordis_package_wasm::WasmPluginObserver::new();
+  let total_plugins = MAX_SSR_RENDER_DEPTH + 1;
+  for i in 0..total_plugins {
+    let slot = format!("slot_{i}");
+    let next = (i + 1 < total_plugins).then(|| format!("slot_{}", i + 1));
+    let wasm = build_chain_plugin_wasm(&slot, next.as_deref());
+    let compiled = loader.compile_bytes_async(format!("ssr-chain-{i}"), wasm).await.expect("compile chain plugin");
+    let comp: Component = if i + 1 == total_plugins {
+      loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_SSR]), Some(leaf_obs.clone()))
+    } else {
+      loader.into_component(compiled, Inject::from_names([SERVICE_SSR]))
+    };
+    let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount chain plugin");
+    assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+    fibers.push(fiber);
+  }
+  assert_eq!(bridge.slot_provider_count(), total_plugins);
+
+  // Starting at slot_0 reaches depth MAX_SSR_RENDER_DEPTH at plugin 7 -> render_fragment("slot_8") is rejected, so leaf plugin is never invoked.
+  let deep_req = encode_postcard(&RenderFragmentRequest { path: "/deep".into(), fragment: "slot_0".into(), props: Vec::new() }).unwrap();
+  let deep_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", deep_req).await.expect("outer render_fragment")).unwrap();
+  assert!(matches!(deep_resp.body, SsrFragmentBody::Nodes(ref nodes) if !nodes.is_empty()));
+  assert_eq!(leaf_obs.snapshot().invocation_count, 0, "leaf plugin beyond MAX_SSR_RENDER_DEPTH must not be invoked");
+
+  // Starting at slot_1 (depth MAX_SSR_RENDER_DEPTH - 1 hops) stays within limit and invokes the leaf plugin.
+  let ok_req = encode_postcard(&RenderFragmentRequest { path: "/ok".into(), fragment: "slot_1".into(), props: Vec::new() }).unwrap();
+  let ok_resp: RenderFragmentResponse = decode_postcard(&rpc.call_with_context(&WasmRpcCallerContext::host(), "render_fragment", ok_req).await.expect("bounded render_fragment")).unwrap();
+  assert_eq!(ok_resp.body, SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text("OK".into())]));
+  assert_eq!(leaf_obs.snapshot().invocation_count, 1, "leaf plugin within MAX_SSR_RENDER_DEPTH must be invoked");
+
+  for f in fibers.into_iter().rev() {
+    f.dispose().await.unwrap();
+  }
+  assert_eq!(bridge.slot_provider_count(), 0);
+}
+
+#[cfg(all(feature = "ssr", feature = "server", feature = "timer"))]
+#[tokio::test]
+async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations() {
+  use cordis_cli::wasm_bridges::{ServerRouteRegistry, SsrBridge, VariablesStore, server_rpc_service, ssr_rpc_service, timer_rpc_service};
+  use cordis_core::{Component, Context, FiberOptions, FiberSnapshot};
+  use cordis_package_wasm::{
+    RegisterHeadHookRequest, RegisterRouteRequest, RegisterSlotProviderRequest, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, ScheduleTimerRequest, SlotProviderSource, WasmPluginConfig,
+    WasmPluginLoader, WasmResourceLimits, WasmTrustPolicy,
+  };
+
+  let head_req = encode_postcard(&RegisterHeadHookRequest { priority: 5, event_name: "on_head".into() }).unwrap();
+  let slot_req = encode_postcard(&RegisterSlotProviderRequest { slot_name: "banner".into(), priority: 1, source: SlotProviderSource::Text("hello".into()) }).unwrap();
+  let route_req = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/dedup".into(), event_name: "on_route".into() }).unwrap();
+  let timer_req = encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: true, event_name: "tick".into(), payload: Vec::new() }).unwrap();
+
+  let wat = format!(
+    r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "{svc_ssr}")
+    (data (i32.const 528) "{svc_server}")
+    (data (i32.const 544) "{svc_timer}")
+    (data (i32.const 560) "register_head_hook")
+    (data (i32.const 584) "register_slot_provider")
+    (data (i32.const 616) "register_route")
+    (data (i32.const 640) "schedule")
+    (data (i32.const 1024) "{head_hex}")
+    (data (i32.const 1536) "{slot_hex}")
+    (data (i32.const 2048) "{route_hex}")
+    (data (i32.const 2560) "{timer_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const {svc_ssr_len}) (i32.const 560) (i32.const 18) (i32.const 1024) (i32.const {head_len}) (i32.const 128))
+      (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then
+        (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.load (i32.const 132))) (i32.store (i32.const 264) (i32.load (i32.const 136))) (return (i32.const 256))
+      ))
+      (call $call (i32.const 512) (i32.const {svc_ssr_len}) (i32.const 584) (i32.const 22) (i32.const 1536) (i32.const {slot_len}) (i32.const 128))
+      (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then
+        (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.load (i32.const 132))) (i32.store (i32.const 264) (i32.load (i32.const 136))) (return (i32.const 256))
+      ))
+      (call $call (i32.const 528) (i32.const {svc_server_len}) (i32.const 616) (i32.const 14) (i32.const 2048) (i32.const {route_len}) (i32.const 128))
+      (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then
+        (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.load (i32.const 132))) (i32.store (i32.const 264) (i32.load (i32.const 136))) (return (i32.const 256))
+      ))
+      (call $call (i32.const 544) (i32.const {svc_timer_len}) (i32.const 640) (i32.const 8) (i32.const 2560) (i32.const {timer_len}) (i32.const 128))
+      (if (i32.ne (i32.load8_u (i32.const 128)) (i32.const 0)) (then
+        (i32.store (i32.const 256) (i32.const 1)) (i32.store (i32.const 260) (i32.load (i32.const 132))) (i32.store (i32.const 264) (i32.load (i32.const 136))) (return (i32.const 256))
+      ))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#,
+    svc_ssr = SERVICE_SSR,
+    svc_ssr_len = SERVICE_SSR.len(),
+    svc_server = SERVICE_SERVER,
+    svc_server_len = SERVICE_SERVER.len(),
+    svc_timer = SERVICE_TIMER,
+    svc_timer_len = SERVICE_TIMER.len(),
+    head_hex = crate::common::wasm_helpers::escape_wat_bytes(&head_req),
+    head_len = head_req.len(),
+    slot_hex = crate::common::wasm_helpers::escape_wat_bytes(&slot_req),
+    slot_len = slot_req.len(),
+    route_hex = crate::common::wasm_helpers::escape_wat_bytes(&route_req),
+    route_len = route_req.len(),
+    timer_hex = crate::common::wasm_helpers::escape_wat_bytes(&timer_req),
+    timer_len = timer_req.len(),
+  );
+  let wasm = wat::parse_str(&wat).expect("valid prewarm dedup WAT");
+
+  let ctx = Context::new();
+  let ssr_bridge = SsrBridge::new();
+  let route_registry = ServerRouteRegistry::new();
+  let _p1 = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(ssr_bridge.clone()))).unwrap();
+  let _p2 = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(route_registry.clone()))).unwrap();
+  let _p3 = ctx.provide_named(SERVICE_TIMER, Arc::new(timer_rpc_service(ctx.clone()))).unwrap();
+
+  // Quota = 1 per resource, while prewarm_instances = 2 forces a secondary apply().
+  // Without is_secondary_apply() gating + O(1) dedup, the secondary apply() would fail quota.
+  let limits = WasmResourceLimits {
+    max_concurrent_instances: 2,
+    prewarm_instances: 2,
+    min_idle_instances: 2,
+    max_head_hooks_per_plugin: 1,
+    max_routes_per_plugin: 1,
+    max_active_timers: 1,
+    ..WasmResourceLimits::default()
+  };
+  let mut man = cordis_package_wasm::WasmPluginManifest::new("prewarm-dedup");
+  man.inject = [SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER].into_iter().map(str::to_owned).collect();
+  man.allowed_events.insert("tick".into());
+  let loader =
+    WasmPluginLoader::new(limits).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SSR, SERVICE_SERVER, SERVICE_TIMER]).with_allowed_events(["tick"]);
+  let compiled = loader.compile_bytes_async("prewarm-dedup", wasm).await.expect("compile");
+  let comp: Component = loader.into_component_with_manifest(compiled, &man, None).expect("component");
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).expect("mount");
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active, "secondary prewarm apply must deduplicate instead of hitting per-plugin quotas");
+
+  assert_eq!(ssr_bridge.head_hook_count(), 1, "head hook must not be duplicated by secondary apply");
+  assert_eq!(ssr_bridge.slot_provider_count(), 1, "slot provider must not be duplicated by secondary apply");
+  assert_eq!(route_registry.route_count(), 1, "route must not be duplicated by secondary apply");
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(ssr_bridge.head_hook_count(), 0);
+  assert_eq!(ssr_bridge.slot_provider_count(), 0);
+  assert_eq!(route_registry.route_count(), 0);
+
+  // Also verify VariablesStore::list_keys deduplicates overlapping static & provider keys in sorted order.
+  let vars = VariablesStore::new().with_provider(|_, k| k.starts_with("dyn_").then(|| format!("val:{k}")));
+  vars.set("dyn_a", "override_a");
+  vars.set("static_b", "b");
+  let allowed_vars: HashSet<String> = ["dyn_a", "dyn_c", "static_b", "missing_d"].into_iter().map(str::to_owned).collect();
+  let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_variables(Arc::new(allowed_vars));
+  assert_eq!(vars.list_keys(&caller), vec!["dyn_a".to_owned(), "dyn_c".to_owned(), "static_b".to_owned()]);
 }

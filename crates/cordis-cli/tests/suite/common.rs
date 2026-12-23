@@ -136,7 +136,7 @@ pub(crate) mod wasm_helpers {
   #[cfg(feature = "hmr")]
   use serde::{Deserialize, Serialize};
 
-  fn escape_wat_bytes(bytes: &[u8]) -> String {
+  pub(crate) fn escape_wat_bytes(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len() * 3);
     for &b in bytes {
       use std::fmt::Write;

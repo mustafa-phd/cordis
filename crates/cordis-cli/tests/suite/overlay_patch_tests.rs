@@ -95,3 +95,60 @@ fn insert_patch_validates_target_group_name_and_kind() {
   assert!(non_group.warnings[0].format.contains("not a group"), "unexpected warning: {:?}", non_group.warnings[0]);
   assert_eq!(non_group.data, base);
 }
+
+#[test]
+fn apply_patches_handles_large_indexed_trees_nested_inserts_and_chained_overrides() {
+  let mut base: Vec<ConfigValue> =
+    (0..200).map(|i| obj([("id", ConfigValue::String(format!("svc-{i}"))), ("name", ConfigValue::String("demo".into())), ("config", obj([("port", ConfigValue::Int(5000 + i))]))])).collect();
+  base.push(obj([
+    ("id", ConfigValue::String("grp-root".into())),
+    ("name", ConfigValue::String("@cordisjs/group".into())),
+    (
+      "config",
+      ConfigValue::Array(vec![obj([
+        ("id", ConfigValue::String("grp-nested".into())),
+        ("name", ConfigValue::String("@cordisjs/group".into())),
+        ("config", ConfigValue::Array(vec![obj([("id", ConfigValue::String("deep-0".into())), ("name", ConfigValue::String("leaf".into()))])])),
+      ])]),
+    ),
+  ]));
+
+  let mut patches = Vec::new();
+  // Patch every 10th top-level entry + insert into nested group + patch newly inserted member + insert top-level and patch it.
+  for i in (0..200).step_by(10) {
+    let mut p = PatchOptions { id: Some(format!("svc-{i}")), ..PatchOptions::default() };
+    p.set_override("disabled".into(), ConfigValue::Bool(true));
+    patches.push(p);
+  }
+  patches.push(PatchOptions {
+    id: Some("grp-nested".into()),
+    name: Some("@cordisjs/group".into()),
+    insert: Some(vec![obj([("id", ConfigValue::String("deep-inserted".into())), ("name", ConfigValue::String("leaf".into()))])]),
+    overrides: Vec::new(),
+  });
+  let mut patch_inserted = PatchOptions { id: Some("deep-inserted".into()), name: Some("leaf".into()), ..PatchOptions::default() };
+  patch_inserted.set_override("disabled".into(), ConfigValue::Bool(true));
+  patches.push(patch_inserted);
+  patches.push(PatchOptions {
+    id: None,
+    name: None,
+    insert: Some(vec![obj([("id", ConfigValue::String("top-inserted".into())), ("name", ConfigValue::String("extra".into()))])]),
+    overrides: Vec::new(),
+  });
+  let mut patch_top = PatchOptions { id: Some("top-inserted".into()), ..PatchOptions::default() };
+  patch_top.set_override("disabled".into(), ConfigValue::Bool(false));
+  patches.push(patch_top);
+
+  let res = apply_patches(&base, &patches);
+  assert!(res.warnings.is_empty(), "expected zero warnings, got: {:?}", res.warnings);
+  assert_eq!(res.data.len(), 202);
+  for i in (0..200).step_by(10) {
+    assert_eq!(res.data[i].get("disabled"), Some(&ConfigValue::Bool(true)));
+  }
+  assert_eq!(res.data[201].get("disabled"), Some(&ConfigValue::Bool(false)));
+  let root_members = cordis_cli::runtime::include::group_members(&res.data[200]).expect("grp-root members");
+  let nested_members = cordis_cli::runtime::include::group_members(&root_members[0]).expect("grp-nested members");
+  assert_eq!(nested_members.len(), 2);
+  assert_eq!(nested_members[1].get("id"), Some(&ConfigValue::String("deep-inserted".into())));
+  assert_eq!(nested_members[1].get("disabled"), Some(&ConfigValue::Bool(true)));
+}
