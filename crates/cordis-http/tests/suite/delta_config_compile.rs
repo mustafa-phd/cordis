@@ -254,3 +254,50 @@ async fn inherited_headers_proxy_retry_and_intercepts_are_preserved_under_overri
   origin_task.abort();
   proxy_task.abort();
 }
+
+#[tokio::test]
+async fn cookie_store_partial_eq_and_late_bound_context_intercepts() {
+  let _tls_guard = crate::common::tls_cache_read_guard().await;
+  let jar_a: Arc<dyn cordis_http::CookieStore> = Arc::new(cordis_http::CookieJar::new());
+  let jar_b: Arc<dyn cordis_http::CookieStore> = Arc::new(cordis_http::CookieJar::new());
+
+  // 1. HttpConfig::PartialEq must compare cookie_store identity.
+  let cfg_none = HttpConfig::default();
+  let cfg_a1 = HttpConfig { cookie_store: Some(Arc::clone(&jar_a)), ..HttpConfig::default() };
+  let cfg_a2 = HttpConfig { cookie_store: Some(Arc::clone(&jar_a)), ..HttpConfig::default() };
+  let cfg_b = HttpConfig { cookie_store: Some(Arc::clone(&jar_b)), ..HttpConfig::default() };
+  assert_ne!(cfg_none, cfg_a1);
+  assert_eq!(cfg_a1, cfg_a2);
+  assert_ne!(cfg_a1, cfg_b);
+
+  let (base, srv) = spawn_http_server(|_method, path, headers, _body| async move {
+    let cookie = headers.get("cookie").cloned().unwrap_or_default();
+    let late = headers.get("x-late").cloned().unwrap_or_default();
+    if path == "/set" {
+      (200, vec![("Set-Cookie".into(), "tok=v1; Path=/".into())], b"ok".to_vec())
+    } else {
+      (200, vec![("Content-Type".into(), "text/plain".into())], format!("cookie={cookie}|late={late}").into_bytes())
+    }
+  })
+  .await;
+
+  // 2. Intercept-only cookie store present at registration time must take effect.
+  let ctx_with_jar = Context::new().intercept::<Http>(HttpConfig { cookie_store: Some(Arc::clone(&jar_a)), ..HttpConfig::default() });
+  let http_reg = Http::register(&ctx_with_jar, HttpConfig { base_url: Some(base.clone()), ..HttpConfig::default() }).unwrap();
+  assert_eq!(http_reg.get("/set").send().await.unwrap().status, 200);
+  let body_reg = http_reg.get("/check").send().await.unwrap().text().await.unwrap();
+  assert_eq!(body_reg, "cookie=tok=v1|late=");
+  ctx_with_jar.fiber().dispose().await.unwrap();
+
+  // 3. Intercepts added after Http registration (both cookie store and header override) take effect.
+  let root_ctx = Context::new();
+  let root_http = Http::register(&root_ctx, HttpConfig { base_url: Some(base), ..HttpConfig::default() }).unwrap();
+  let late_ctx = root_ctx.extend().intercept::<Http>(HttpConfig { cookie_store: Some(Arc::clone(&jar_b)), headers: HeaderPatch::new().set("x-late", "from-late-intercept"), ..HttpConfig::default() });
+  let late_http = root_http.for_context(&late_ctx);
+  assert_eq!(late_http.get("/set").send().await.unwrap().status, 200);
+  let body_late = late_http.get("/check").send().await.unwrap().text().await.unwrap();
+  assert_eq!(body_late, "cookie=tok=v1|late=from-late-intercept");
+
+  root_ctx.fiber().dispose().await.unwrap();
+  srv.abort();
+}

@@ -28,7 +28,7 @@ impl HttpTransport for WasmStubTransport {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
-  use std::cell::{Cell, RefCell};
+  use std::cell::RefCell;
   use std::future::Future;
   use std::io;
   use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -89,6 +89,7 @@ mod native {
   }
 
   async fn resolve_addrs(host: &str, port: u16) -> io::Result<Vec<SocketAddr>> {
+    let host = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(host);
     if let Ok(ip) = host.parse::<IpAddr>() {
       return Ok(vec![SocketAddr::new(ip, port)]);
     }
@@ -187,12 +188,33 @@ mod native {
     }
   }
 
+  fn trim_crlf(line: &[u8]) -> &[u8] {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    line.strip_suffix(b"\r").unwrap_or(line)
+  }
+
+  #[derive(Debug)]
+  enum ProxyWriteState {
+    RequestLine { buf: Vec<u8> },
+    Headers { line: Vec<u8>, content_length: Option<u64>, chunked: bool },
+    FixedBody { remaining: u64 },
+    ChunkSize { line: Vec<u8> },
+    ChunkData { remaining: u64 },
+    ChunkDataCrlf { remaining: u8 },
+    ChunkTrailers { line: Vec<u8> },
+  }
+
   /// Rewrites ntex's origin-form HTTP/1.1 request line (`METHOD /path HTTP/1.1`)
   /// into absolute-form (`METHOD http://origin/path HTTP/1.1`) for forward HTTP proxies.
   #[derive(Debug)]
   struct ProxyRequestLineFilter {
     origin: String,
-    rewrite_next: Cell<bool>,
+    state: RefCell<ProxyWriteState>,
+  }
+  impl ProxyRequestLineFilter {
+    fn new(origin: String) -> Self {
+      Self { origin, state: RefCell::new(ProxyWriteState::RequestLine { buf: Vec::new() }) }
+    }
   }
   impl FilterLayer for ProxyRequestLineFilter {
     fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
@@ -200,7 +222,6 @@ mod native {
         if let Some(b) = src.take()
           && !b.is_empty()
         {
-          self.rewrite_next.set(true);
           dst.extend_from_slice(&b);
         }
       });
@@ -211,18 +232,120 @@ mod native {
         if src.is_empty() {
           return;
         }
-        if self.rewrite_next.get() {
-          let bytes = src.freeze();
-          if let Some(sp) = memchr::memchr(b' ', &bytes)
-            && bytes.get(sp + 1) == Some(&b'/')
-          {
-            self.rewrite_next.set(false);
-            dst.put_slices(&[&bytes[..=sp], self.origin.as_bytes(), &bytes[sp + 1..]]);
-            return;
+        let bytes = src.freeze();
+        let mut data = bytes.as_ref();
+        let mut state = self.state.borrow_mut();
+        while !data.is_empty() {
+          match &mut *state {
+            ProxyWriteState::RequestLine { buf: line } => {
+              let Some(pos) = memchr::memchr(b'\n', data) else {
+                line.extend_from_slice(data);
+                break;
+              };
+              line.extend_from_slice(&data[..=pos]);
+              data = &data[pos + 1..];
+              let rewrite_sp = memchr::memchr(b' ', line).filter(|&sp| {
+                line.get(sp + 1) == Some(&b'/') && std::str::from_utf8(&line[..sp]).is_ok_and(is_valid_http_token) && (line.ends_with(b" HTTP/1.1\r\n") || line.ends_with(b" HTTP/1.0\r\n"))
+              });
+              if let Some(sp) = rewrite_sp {
+                dst.put_slices(&[&line[..=sp], self.origin.as_bytes(), &line[sp + 1..]]);
+              } else {
+                dst.extend_from_slice(line);
+              }
+              *state = ProxyWriteState::Headers { line: Vec::new(), content_length: None, chunked: false };
+            }
+            ProxyWriteState::Headers { line, content_length, chunked } => {
+              let Some(pos) = memchr::memchr(b'\n', data) else {
+                dst.extend_from_slice(data);
+                line.extend_from_slice(data);
+                break;
+              };
+              let seg = &data[..=pos];
+              dst.extend_from_slice(seg);
+              line.extend_from_slice(seg);
+              data = &data[pos + 1..];
+              let trimmed = trim_crlf(line);
+              if trimmed.is_empty() {
+                *state = if *chunked {
+                  ProxyWriteState::ChunkSize { line: Vec::new() }
+                } else if let Some(len) = (*content_length).filter(|&n| n > 0) {
+                  ProxyWriteState::FixedBody { remaining: len }
+                } else {
+                  ProxyWriteState::RequestLine { buf: Vec::new() }
+                };
+              } else {
+                if let Ok(text) = std::str::from_utf8(trimmed)
+                  && let Some((name, val)) = text.split_once(':')
+                {
+                  let name = name.trim();
+                  if name.eq_ignore_ascii_case("transfer-encoding") && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")) {
+                    *chunked = true;
+                  } else if name.eq_ignore_ascii_case("content-length")
+                    && let Ok(n) = val.trim().parse::<u64>()
+                  {
+                    *content_length = Some(n);
+                  }
+                }
+                line.clear();
+              }
+            }
+            ProxyWriteState::FixedBody { remaining } => {
+              let take = (data.len() as u64).min(*remaining) as usize;
+              dst.extend_from_slice(&data[..take]);
+              data = &data[take..];
+              *remaining -= take as u64;
+              if *remaining == 0 {
+                *state = ProxyWriteState::RequestLine { buf: Vec::new() };
+              }
+            }
+            ProxyWriteState::ChunkSize { line } => {
+              let Some(pos) = memchr::memchr(b'\n', data) else {
+                dst.extend_from_slice(data);
+                line.extend_from_slice(data);
+                break;
+              };
+              let seg = &data[..=pos];
+              dst.extend_from_slice(seg);
+              line.extend_from_slice(seg);
+              data = &data[pos + 1..];
+              let size = std::str::from_utf8(trim_crlf(line)).ok().and_then(|s| s.split(';').next()).and_then(|s| u64::from_str_radix(s.trim(), 16).ok()).unwrap_or(0);
+              *state = if size == 0 { ProxyWriteState::ChunkTrailers { line: Vec::new() } } else { ProxyWriteState::ChunkData { remaining: size } };
+            }
+            ProxyWriteState::ChunkData { remaining } => {
+              let take = (data.len() as u64).min(*remaining) as usize;
+              dst.extend_from_slice(&data[..take]);
+              data = &data[take..];
+              *remaining -= take as u64;
+              if *remaining == 0 {
+                *state = ProxyWriteState::ChunkDataCrlf { remaining: 2 };
+              }
+            }
+            ProxyWriteState::ChunkDataCrlf { remaining } => {
+              let take = data.len().min(*remaining as usize);
+              dst.extend_from_slice(&data[..take]);
+              data = &data[take..];
+              *remaining -= take as u8;
+              if *remaining == 0 {
+                *state = ProxyWriteState::ChunkSize { line: Vec::new() };
+              }
+            }
+            ProxyWriteState::ChunkTrailers { line } => {
+              let Some(pos) = memchr::memchr(b'\n', data) else {
+                dst.extend_from_slice(data);
+                line.extend_from_slice(data);
+                break;
+              };
+              let seg = &data[..=pos];
+              dst.extend_from_slice(seg);
+              line.extend_from_slice(seg);
+              data = &data[pos + 1..];
+              if trim_crlf(line).is_empty() {
+                *state = ProxyWriteState::RequestLine { buf: Vec::new() };
+              } else {
+                line.clear();
+              }
+            }
           }
-          dst.extend_from_slice(&bytes);
-        } else {
-          src.move_to(dst);
         }
       });
       Ok(())
@@ -250,7 +373,7 @@ mod native {
         format_http_origin(req.host(), req.port())
       };
       let io = connect_tcp_addrs(&self.proxy_host, self.proxy_port, ctx.st().clone()).await.map_err(io_e)?;
-      Ok(io.add_filter(ProxyRequestLineFilter { origin, rewrite_next: Cell::new(true) }))
+      Ok(io.add_filter(ProxyRequestLineFilter::new(origin)))
     }
   }
 

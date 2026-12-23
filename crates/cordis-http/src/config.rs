@@ -38,17 +38,6 @@ pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
   }
   cordis_fs::decode_percent_strict(input).ok_or("invalid UTF-8")
 }
-pub fn normalize_method(method: &str) -> Result<String, HttpError> {
-  let m = method.trim().to_ascii_uppercase();
-  is_valid_http_token(&m).then_some(m).ok_or_else(|| HttpError::config_error(format!("invalid HTTP method: {method:?}")))
-}
-pub fn default_port(scheme: &str) -> Option<u16> {
-  match scheme.to_ascii_lowercase().as_str() {
-    "http" => Some(80),
-    "https" => Some(443),
-    _ => None,
-  }
-}
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(
     |_| {
@@ -561,7 +550,8 @@ impl ResolvedProxy {
     if !parsed.scheme().eq_ignore_ascii_case("http") {
       return Err(HttpError::config_error(format!("unsupported proxy scheme '{}' (only http is supported)", parsed.scheme())));
     }
-    let host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?.to_owned();
+    let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| HttpError::config_error("proxy URL missing host"))?;
+    let host = raw_host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).unwrap_or(raw_host).to_owned();
     let port = parsed.port_or_known_default().unwrap_or(80);
     let authorization = if !parsed.username().is_empty() || parsed.password().is_some() {
       let user = decode_percent_strict(parsed.username()).map_err(|e| HttpError::config_error(format!("invalid proxy username encoding: {e}")))?;
@@ -701,7 +691,16 @@ pub type HttpIntercept = HttpConfig;
 macro_rules! cfg_eq_merge {
     (copy: [$($c:ident),*]; clone: [$($l:ident),*]; eff: [$($ef:ident(&$es:ident) -> $et:ty : $eb:expr),*]) => {
         impl PartialEq for HttpConfig {
-            fn eq(&self, o: &Self) -> bool { self.headers == o.headers $(&& self.$c == o.$c)* $(&& self.$l == o.$l)* }
+            fn eq(&self, o: &Self) -> bool {
+                self.headers == o.headers
+                    $(&& self.$c == o.$c)*
+                    $(&& self.$l == o.$l)*
+                    && match (&self.cookie_store, &o.cookie_store) {
+                        (Some(a), Some(b)) => std::ptr::addr_eq(Arc::as_ptr(a), Arc::as_ptr(b)),
+                        (None, None) => true,
+                        _ => false,
+                    }
+            }
         }
         impl HttpConfig {
             pub fn is_empty(&self) -> bool {
@@ -1033,13 +1032,6 @@ pub mod cookie {
     fn cookie_header_for_url(&self, url: &Url) -> Option<String>;
   }
 
-  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-  enum SameSite {
-    Strict,
-    Lax,
-    None,
-  }
-
   #[derive(Debug, Clone)]
   struct StoredCookie {
     name: String,
@@ -1049,10 +1041,6 @@ pub mod cookie {
     path: String,
     expires: Option<SystemTime>,
     secure: bool,
-    #[allow(dead_code)]
-    http_only: bool,
-    #[allow(dead_code)]
-    same_site: Option<SameSite>,
     created_seq: u64,
   }
 
@@ -1152,6 +1140,7 @@ pub mod cookie {
 
   fn parse_set_cookie(raw: &str, url: &Url, now: Option<SystemTime>) -> Option<(StoredCookie, bool)> {
     let req_host = url.host_str()?.to_ascii_lowercase();
+    let is_https = url.scheme().eq_ignore_ascii_case("https");
     let mut parts = raw.split(';');
     let (name_raw, val_raw) = parts.next()?.split_once('=')?;
     let name = name_raw.trim();
@@ -1165,8 +1154,6 @@ pub mod cookie {
     let mut max_age: Option<i64> = None;
     let mut expires_at: Option<SystemTime> = None;
     let mut secure = false;
-    let mut http_only = false;
-    let mut same_site = None;
 
     for attr in parts {
       let attr = attr.trim();
@@ -1175,7 +1162,7 @@ pub mod cookie {
       }
       let (k, v) = attr.split_once('=').map_or((attr, ""), |(k, v)| (k.trim(), v.trim()));
       if k.eq_ignore_ascii_case("domain") {
-        let norm = v.trim_start_matches('.').to_ascii_lowercase();
+        let norm = v.trim_start_matches('.').trim_end_matches('.').to_ascii_lowercase();
         if !norm.is_empty() {
           attr_domain = Some(norm);
         }
@@ -1193,23 +1180,15 @@ pub mod cookie {
         }
       } else if k.eq_ignore_ascii_case("secure") {
         secure = true;
-      } else if k.eq_ignore_ascii_case("httponly") {
-        http_only = true;
-      } else if k.eq_ignore_ascii_case("samesite") {
-        same_site = if v.eq_ignore_ascii_case("strict") {
-          Some(SameSite::Strict)
-        } else if v.eq_ignore_ascii_case("lax") {
-          Some(SameSite::Lax)
-        } else if v.eq_ignore_ascii_case("none") {
-          Some(SameSite::None)
-        } else {
-          None
-        };
       }
     }
 
+    if secure && !is_https {
+      return None;
+    }
+
     let (domain, host_only) = if let Some(d) = attr_domain {
-      if is_ip_host(&req_host) || is_ip_host(&d) || !domain_matches(&req_host, &d) {
+      if is_ip_host(&req_host) || is_ip_host(&d) || !d.contains('.') || d.split('.').any(str::is_empty) || !domain_matches(&req_host, &d) {
         return None;
       }
       (d, false)
@@ -1230,11 +1209,12 @@ pub mod cookie {
       }
     };
 
-    Some((StoredCookie { name: name.to_owned(), value, domain, host_only, path, expires, secure, http_only, same_site, created_seq: 0 }, expired_now))
+    Some((StoredCookie { name: name.to_owned(), value, domain, host_only, path, expires, secure, created_seq: 0 }, expired_now))
   }
 
   impl CookieStore for CookieJar {
     fn store_response_cookies(&self, url: &Url, set_cookie_headers: &[String]) {
+      let is_https = url.scheme().eq_ignore_ascii_case("https");
       let now = current_time();
       let Ok(mut guard) = self.inner.write() else {
         return;
@@ -1244,6 +1224,12 @@ pub mod cookie {
           continue;
         };
         let existing_idx = guard.cookies.iter().position(|c| c.name == cookie.name && c.domain == cookie.domain && c.path == cookie.path);
+        if let Some(idx) = existing_idx
+          && guard.cookies[idx].secure
+          && !is_https
+        {
+          continue;
+        }
         if expired_now {
           if let Some(idx) = existing_idx {
             guard.cookies.swap_remove(idx);

@@ -811,7 +811,7 @@ mod decompress {
   }
 }
 
-pub(crate) fn maybe_decompress_response(#[allow(unused_mut)] mut resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
+pub(crate) fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
   #[cfg(target_arch = "wasm32")]
   {
     let _ = (max_body, max_ratio);

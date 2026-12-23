@@ -16,16 +16,7 @@ pub mod sse {
 }
 
 pub mod types {
-  pub use crate::service::{
-    AbortController, AbortFuture, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url,
-  };
-}
-
-pub mod wire {
-  pub use crate::config::{default_port, normalize_method, resolve_url, sanitize_parsed_url, sanitize_url};
-  pub fn is_scheme_only(input: &str) -> bool {
-    input.split_once(':').is_some_and(|(s, r)| !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"+-.".contains(&b)) && (r.is_empty() || r == "//"))
-  }
+  pub use crate::service::{AbortController, AbortSignal, AbortSubscription, FetchInit, HttpError, HttpErrorCode, HttpErrorMeta, HttpFetchEvent, HttpFetchPayload, handle_data_url, handle_file_url};
 }
 
 pub use body::*;

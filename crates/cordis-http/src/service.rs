@@ -11,7 +11,7 @@ use std::time::Duration;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use bytes::Bytes;
 pub use cordis_core::{AbortController, AbortSignal, AbortSubscription};
-use cordis_core::{AbortedReasonFuture, AsyncCascadeMode, Context, CoreError, Disposable, EffectOutput, EventKey};
+use cordis_core::{AsyncCascadeMode, Context, CoreError, Disposable, EffectOutput, EventKey};
 use cordis_fs::Fs;
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -148,8 +148,6 @@ impl HttpError {
     self
   }
 }
-
-pub type AbortFuture = AbortedReasonFuture;
 
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
@@ -425,13 +423,19 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let compiled = if req_cfg.config.is_empty() {
-      self.compiled.clone().map_err(|e| HttpError::config_error(e.to_string()))?
-    } else if let Ok(base) = &self.compiled {
-      base.with_override(&req_cfg.config).map_err(|e| HttpError::config_error(e.to_string()))?
-    } else {
-      let resolved_cfg = self.resolve_config(Some(&req_cfg.config));
-      CompiledHttpConfig::compile(resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?
+    let resolved_base = cordis_core::Service::resolve_intercept(self, &self.ctx);
+    let compiled = match &self.compiled {
+      Ok(cached) if cached.config == resolved_base => {
+        if req_cfg.config.is_empty() {
+          Arc::clone(cached)
+        } else {
+          cached.with_override(&req_cfg.config).map_err(|e| HttpError::config_error(e.to_string()))?
+        }
+      }
+      _ => {
+        let resolved_cfg = if req_cfg.config.is_empty() { resolved_base } else { resolved_base.merge(&req_cfg.config) };
+        CompiledHttpConfig::compile(resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?
+      }
     };
     let resolved_cfg = &compiled.config;
     let target = resolve_url(url, resolved_cfg.base_url.as_deref(), &req_cfg.params)?;
