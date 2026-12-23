@@ -47,31 +47,23 @@ struct EmitRequest {
   payload: Vec<u8>,
 }
 
-static BUILD_LOCK: Mutex<()> = Mutex::new(());
 static GUEST_WASM: OnceLock<Vec<u8>> = OnceLock::new();
 
 fn guest_wasm_bytes() -> &'static [u8] {
-  if let Some(bytes) = GUEST_WASM.get() {
-    return bytes;
-  }
-  let _g = BUILD_LOCK.lock().unwrap_or_else(|p| p.into_inner());
-  if let Some(bytes) = GUEST_WASM.get() {
-    return bytes;
-  }
-  let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_guest");
-  let target_dir = guest_dir.join("target");
-  let wasm_path: PathBuf = target_dir.join("wasm32-wasip2/debug/cordis_wasm_e2e_guest.wasm");
-  let status = Command::new("cargo")
-    .args(["build", "--manifest-path"])
-    .arg(guest_dir.join("Cargo.toml"))
-    .args(["--target", "wasm32-wasip2", "--target-dir"])
-    .arg(&target_dir)
-    .status()
-    .expect("spawn cargo build for e2e_guest");
-  assert!(status.success(), "failed to build e2e_guest: {status}");
-  let bytes = std::fs::read(&wasm_path).expect("read compiled e2e_guest wasm");
-  let _ = GUEST_WASM.set(bytes);
-  GUEST_WASM.get().expect("cached guest wasm")
+  GUEST_WASM.get_or_init(|| {
+    let guest_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/e2e_guest");
+    let target_dir = guest_dir.join("target");
+    let wasm_path: PathBuf = target_dir.join("wasm32-wasip2/debug/cordis_wasm_e2e_guest.wasm");
+    let status = Command::new("cargo")
+      .args(["build", "--manifest-path"])
+      .arg(guest_dir.join("Cargo.toml"))
+      .args(["--target", "wasm32-wasip2", "--target-dir"])
+      .arg(&target_dir)
+      .status()
+      .expect("spawn cargo build for e2e_guest");
+    assert!(status.success(), "failed to build e2e_guest: {status}");
+    std::fs::read(&wasm_path).expect("read compiled e2e_guest wasm")
+  })
 }
 
 #[tokio::test]
@@ -252,73 +244,58 @@ async fn traps_on_fuel_exhaustion_and_memory_limit_exceeded() {
   fiber.dispose().await.unwrap();
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct KvListPageRequest {
-  prefix: Option<String>,
-  cursor: Option<String>,
-  limit: usize,
-}
+type KvStoreMap = BTreeMap<(String, String), Vec<u8>>;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-struct KvListPageResponse {
-  keys: Vec<String>,
-  next_cursor: Option<String>,
-}
+fn build_kv_rpc_service(store: Arc<Mutex<KvStoreMap>>, call_counter: Option<Arc<AtomicUsize>>) -> Arc<WasmRpcService> {
+  use cordis_package_wasm::wire::services::kv::{
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+  };
 
-fn build_kv_rpc_service(store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>, call_counter: Option<Arc<AtomicUsize>>) -> Arc<WasmRpcService> {
-  Arc::new(WasmRpcService::new_sync_with_context("kv", move |_caller, method, payload| {
+  Arc::new(WasmRpcService::new_sync_with_context(SERVICE_KV, move |_caller, method, payload| {
     if let Some(counter) = &call_counter {
       counter.fetch_add(1, Ordering::Release);
     }
+    let mut map = store.lock().unwrap();
     match method {
-      "set_many" => {
-        let entries: Vec<(String, Vec<u8>)> = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        let mut map = store.lock().unwrap();
-        let count = entries.len() as u32;
-        for (k, v) in entries {
-          map.insert(k, v);
-        }
-        encode_postcard(&count).map_err(|e| e.to_string())
+      "set" => {
+        let req: KvSetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        map.insert((req.store, req.key), req.value);
+        Ok(Vec::new())
       }
-      "get_many" => {
-        let keys: Vec<String> = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        let map = store.lock().unwrap();
-        let values: Vec<(String, Option<Vec<u8>>)> = keys
-          .into_iter()
-          .map(|k| {
-            let v = map.get(&k).cloned();
-            (k, v)
-          })
-          .collect();
-        encode_postcard(&values).map_err(|e| e.to_string())
+      "set_with_ttl" => {
+        let req: KvSetWithTtlRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        map.insert((req.store, req.key), req.value);
+        Ok(Vec::new())
       }
-      "delete_many" => {
-        let keys: Vec<String> = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        let mut map = store.lock().unwrap();
-        let mut deleted = 0u32;
-        for k in keys {
-          if map.remove(&k).is_some() {
-            deleted += 1;
-          }
-        }
-        encode_postcard(&deleted).map_err(|e| e.to_string())
+      "get" => {
+        let req: KvGetRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        encode_postcard(&KvGetResponse { value: map.get(&(req.store, req.key)).cloned() }).map_err(|e| e.to_string())
       }
-      "list_keys_page" => {
-        let req: KvListPageRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        let limit = req.limit.max(1);
-        let map = store.lock().unwrap();
-        let mut matched: Vec<String> =
-          map.keys().filter(|k| req.prefix.as_deref().is_none_or(|p| k.starts_with(p))).filter(|k| req.cursor.as_deref().is_none_or(|c| k.as_str() > c)).take(limit + 1).cloned().collect();
-        let has_more = matched.len() > limit;
-        if has_more {
-          matched.truncate(limit);
-        }
-        let next_cursor = if has_more { matched.last().cloned() } else { None };
-        encode_postcard(&KvListPageResponse { keys: matched, next_cursor }).map_err(|e| e.to_string())
+      "exists" => {
+        let req: KvExistsRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        encode_postcard(&KvExistsResponse { exists: map.contains_key(&(req.store, req.key)) }).map_err(|e| e.to_string())
       }
-      "oversized_response" => {
-        let size: usize = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        Ok(vec![0xABu8; size])
+      "delete" => {
+        let req: KvDeleteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        encode_postcard(&KvDeleteResponse { deleted: map.remove(&(req.store, req.key)).is_some() }).map_err(|e| e.to_string())
+      }
+      "list_keys" => {
+        let req: KvListKeysRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        let keys = map.keys().filter(|(s, _)| s == &req.store).map(|(_, k)| k.clone()).collect();
+        encode_postcard(&KvListKeysResponse { keys }).map_err(|e| e.to_string())
+      }
+      "list_keys_prefix" => {
+        let req: KvListKeysPrefixRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        let keys = map.keys().filter(|(s, k)| s == &req.store && k.starts_with(&req.prefix)).map(|(_, k)| k.clone()).collect();
+        encode_postcard(&KvListKeysResponse { keys }).map_err(|e| e.to_string())
+      }
+      "increment" => {
+        let req: KvIncrementRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
+        let current = map.get(&(req.store.clone(), req.key.clone())).and_then(|b| b.as_slice().try_into().ok()).map_or(0i64, i64::from_le_bytes);
+        let next = current.saturating_add(req.delta);
+        map.insert((req.store, req.key), next.to_le_bytes().to_vec());
+        encode_postcard(&KvIncrementResponse { value: next }).map_err(|e| e.to_string())
       }
       other => Err(format!("unknown kv method: {other}")),
     }
@@ -326,16 +303,21 @@ fn build_kv_rpc_service(store: Arc<Mutex<BTreeMap<String, Vec<u8>>>>, call_count
 }
 
 async fn guest_kv_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(handle: &cordis_package_wasm::WasmPluginHandle, svc_name: &str, method: &str, req: &Req) -> Res {
-  let proxy_req = ProxyCallRequest { service: "kv".into(), method: method.into(), payload: encode_postcard(req).unwrap() };
+  let proxy_req = ProxyCallRequest { service: SERVICE_KV.into(), method: method.into(), payload: encode_postcard(req).unwrap() };
   let raw = handle.call_service_bytes(svc_name, "proxy_call", &encode_postcard(&proxy_req).unwrap()).await.unwrap();
   decode_postcard(&raw).unwrap()
 }
 
 #[tokio::test]
-async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
+async fn byte_bus_kv_rpc_and_concurrent_pool() {
+  use cordis_package_wasm::wire::services::kv::{
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+    KvListKeysResponse, KvSetRequest,
+  };
+
   let ctx = Context::new();
-  let kv_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
-  ctx.provide_named("kv", build_kv_rpc_service(Arc::clone(&kv_store), None)).unwrap();
+  let kv_store: Arc<Mutex<KvStoreMap>> = Arc::new(Mutex::new(BTreeMap::new()));
+  ctx.provide_named(SERVICE_KV, build_kv_rpc_service(Arc::clone(&kv_store), None)).unwrap();
 
   let kp = MlDsa65Keypair::generate().unwrap();
   let wasm = guest_wasm_bytes();
@@ -345,7 +327,7 @@ async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
   limits.max_concurrent_instances = 4;
 
   let loader = WasmPluginLoader::new(limits).unwrap().with_trusted_key(kp.public_key().clone()).with_allowed_provides(["kv_client"]);
-  let manifest_base = WasmPluginManifest::new("kv-guest").with_inject(["kv"]).with_allowed_provides(["kv_client"]);
+  let manifest_base = WasmPluginManifest::new("kv-guest").with_inject([SERVICE_KV]).with_allowed_provides(["kv_client"]);
   let manifest = manifest_base.clone().with_signature(sign_manifest_ml_dsa_65_signature(kp.secret_key(), wasm, &manifest_base).unwrap());
   let compiled = loader.compile_signed_bytes_async("kv-guest", wasm.to_vec(), sig).await.unwrap();
   let obs = WasmPluginObserver::new();
@@ -355,73 +337,63 @@ async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = obs.latest_handle().unwrap();
 
-  // 1. Batch set_many + get_many roundtrip over real postcard byte-bus.
-  let seed_entries: Vec<(String, Vec<u8>)> = vec![
-    ("item:01".into(), b"v1".to_vec()),
-    ("item:02".into(), b"v2".to_vec()),
-    ("item:03".into(), b"v3".to_vec()),
-    ("item:04".into(), b"v4".to_vec()),
-    ("item:05".into(), b"v5".to_vec()),
-    ("other:01".into(), b"o1".to_vec()),
-    ("other:02".into(), b"o2".to_vec()),
-  ];
-  let inserted: u32 = guest_kv_call(&handle, "kv_client", "set_many", &seed_entries).await;
-  assert_eq!(inserted, 7);
-
-  let got: Vec<(String, Option<Vec<u8>>)> = guest_kv_call(&handle, "kv_client", "get_many", &vec!["item:01".to_owned(), "item:05".to_owned(), "missing".to_owned()]).await;
-  assert_eq!(got, vec![("item:01".into(), Some(b"v1".to_vec())), ("item:05".into(), Some(b"v5".to_vec())), ("missing".into(), None)]);
-
-  // 2. Cursor pagination (`list_keys_page`) iterating multiple pages until cursor is exhausted.
-  let mut cursor: Option<String> = None;
-  let mut pages: Vec<Vec<String>> = Vec::new();
-  loop {
-    let page: KvListPageResponse = guest_kv_call(&handle, "kv_client", "list_keys_page", &KvListPageRequest { prefix: Some("item:".into()), cursor: cursor.clone(), limit: 2 }).await;
-    pages.push(page.keys);
-    cursor = page.next_cursor;
-    if cursor.is_none() {
-      break;
-    }
+  // 1. Canonical set/get/exists/increment roundtrip over real postcard byte-bus.
+  let store = "default";
+  for (key, val) in [("item:01", b"v1".as_slice()), ("item:02", b"v2".as_slice()), ("item:03", b"v3".as_slice()), ("other:01", b"o1".as_slice())] {
+    let (): () = guest_kv_call(&handle, "kv_client", "set", &KvSetRequest { store: store.into(), key: key.into(), value: val.to_vec() }).await;
   }
-  assert_eq!(pages, vec![vec!["item:01".to_owned(), "item:02".to_owned()], vec!["item:03".to_owned(), "item:04".to_owned()], vec!["item:05".to_owned()]]);
 
-  // 3. Batch delete_many + verify deletion.
-  let deleted: u32 = guest_kv_call(&handle, "kv_client", "delete_many", &vec!["item:02".to_owned(), "item:04".to_owned(), "nonexistent".to_owned()]).await;
-  assert_eq!(deleted, 2);
-  let after_del: Vec<(String, Option<Vec<u8>>)> = guest_kv_call(&handle, "kv_client", "get_many", &vec!["item:01".to_owned(), "item:02".to_owned(), "item:04".to_owned()]).await;
-  assert_eq!(after_del, vec![("item:01".into(), Some(b"v1".to_vec())), ("item:02".into(), None), ("item:04".into(), None)]);
+  let got: KvGetResponse = guest_kv_call(&handle, "kv_client", "get", &KvGetRequest { store: store.into(), key: "item:01".into() }).await;
+  assert_eq!(got, KvGetResponse { value: Some(b"v1".to_vec()) });
+  let missing: KvGetResponse = guest_kv_call(&handle, "kv_client", "get", &KvGetRequest { store: store.into(), key: "missing".into() }).await;
+  assert_eq!(missing, KvGetResponse { value: None });
 
-  // 4. Concurrent batch RPC calls across the pooled guest (`max_concurrent_instances = 4`).
+  let exists: KvExistsResponse = guest_kv_call(&handle, "kv_client", "exists", &KvExistsRequest { store: store.into(), key: "item:02".into() }).await;
+  assert_eq!(exists, KvExistsResponse { exists: true });
+
+  let inc1: KvIncrementResponse = guest_kv_call(&handle, "kv_client", "increment", &KvIncrementRequest { store: store.into(), key: "counter".into(), delta: 5, ttl_ms: None }).await;
+  let inc2: KvIncrementResponse = guest_kv_call(&handle, "kv_client", "increment", &KvIncrementRequest { store: store.into(), key: "counter".into(), delta: 3, ttl_ms: None }).await;
+  assert_eq!((inc1.value, inc2.value), (5, 8));
+
+  // 2. Canonical list_keys and list_keys_prefix queries.
+  let all_keys: KvListKeysResponse = guest_kv_call(&handle, "kv_client", "list_keys", &KvListKeysRequest { store: store.into() }).await;
+  assert_eq!(all_keys.keys, vec!["counter", "item:01", "item:02", "item:03", "other:01"]);
+
+  let prefixed: KvListKeysResponse = guest_kv_call(&handle, "kv_client", "list_keys_prefix", &KvListKeysPrefixRequest { store: store.into(), prefix: "item:".into() }).await;
+  assert_eq!(prefixed.keys, vec!["item:01", "item:02", "item:03"]);
+
+  // 3. Canonical delete + verify deletion.
+  let del_ok: KvDeleteResponse = guest_kv_call(&handle, "kv_client", "delete", &KvDeleteRequest { store: store.into(), key: "item:02".into() }).await;
+  let del_miss: KvDeleteResponse = guest_kv_call(&handle, "kv_client", "delete", &KvDeleteRequest { store: store.into(), key: "nonexistent".into() }).await;
+  assert_eq!((del_ok.deleted, del_miss.deleted), (true, false));
+  let after_del: KvGetResponse = guest_kv_call(&handle, "kv_client", "get", &KvGetRequest { store: store.into(), key: "item:02".into() }).await;
+  assert_eq!(after_del, KvGetResponse { value: None });
+
+  // 4. Concurrent canonical SERVICE_KV RPC calls across the pooled guest (`max_concurrent_instances = 4`).
   let mut tasks = Vec::new();
   for worker in 0..8usize {
     let h = handle.clone();
     tasks.push(tokio::spawn(async move {
+      let worker_store = format!("worker-{worker:02}");
       let prefix = format!("w{worker:02}:");
       let entries: Vec<(String, Vec<u8>)> = (0..4).map(|i| (format!("{prefix}{i:02}"), format!("val-{worker}-{i}").into_bytes())).collect();
-      let set_n: u32 = guest_kv_call(&h, "kv_client", "set_many", &entries).await;
-      assert_eq!(set_n, 4);
-
-      let keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
-      let read_back: Vec<(String, Option<Vec<u8>>)> = guest_kv_call(&h, "kv_client", "get_many", &keys).await;
-      assert_eq!(read_back.len(), 4);
-      for ((ek, ev), (rk, rv)) in entries.iter().zip(read_back.iter()) {
-        assert_eq!(ek, rk);
-        assert_eq!(rv.as_deref(), Some(ev.as_slice()));
+      for (key, value) in &entries {
+        let (): () = guest_kv_call(&h, "kv_client", "set", &KvSetRequest { store: worker_store.clone(), key: key.clone(), value: value.clone() }).await;
       }
 
-      let mut collected = Vec::new();
-      let mut cur: Option<String> = None;
-      loop {
-        let p: KvListPageResponse = guest_kv_call(&h, "kv_client", "list_keys_page", &KvListPageRequest { prefix: Some(prefix.clone()), cursor: cur, limit: 2 }).await;
-        collected.extend(p.keys);
-        cur = p.next_cursor;
-        if cur.is_none() {
-          break;
-        }
+      for (key, expected) in &entries {
+        let resp: KvGetResponse = guest_kv_call(&h, "kv_client", "get", &KvGetRequest { store: worker_store.clone(), key: key.clone() }).await;
+        assert_eq!(resp.value.as_deref(), Some(expected.as_slice()));
       }
-      assert_eq!(collected, keys);
 
-      let del_n: u32 = guest_kv_call(&h, "kv_client", "delete_many", &keys).await;
-      assert_eq!(del_n, 4);
+      let listed: KvListKeysResponse = guest_kv_call(&h, "kv_client", "list_keys_prefix", &KvListKeysPrefixRequest { store: worker_store.clone(), prefix: prefix.clone() }).await;
+      let expected_keys: Vec<String> = entries.iter().map(|(k, _)| k.clone()).collect();
+      assert_eq!(listed.keys, expected_keys);
+
+      for (key, _) in &entries {
+        let del: KvDeleteResponse = guest_kv_call(&h, "kv_client", "delete", &KvDeleteRequest { store: worker_store.clone(), key: key.clone() }).await;
+        assert!(del.deleted);
+      }
     }));
   }
   for task in tasks {
@@ -433,12 +405,16 @@ async fn byte_bus_kv_pagination_batch_rpc_and_concurrent_pool() {
 
 #[tokio::test]
 async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
+  use cordis_package_wasm::wire::services::kv::KvGetRequest;
+
   let ctx = Context::new();
-  let kv_store: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let kv_store: Arc<Mutex<KvStoreMap>> = Arc::new(Mutex::new(BTreeMap::new()));
   let kv_calls = Arc::new(AtomicUsize::new(0));
-  ctx.provide_named("kv", build_kv_rpc_service(Arc::clone(&kv_store), Some(Arc::clone(&kv_calls)))).unwrap();
+  ctx.provide_named(SERVICE_KV, build_kv_rpc_service(Arc::clone(&kv_store), Some(Arc::clone(&kv_calls)))).unwrap();
 
   let max_payload = 512usize;
+  kv_store.lock().unwrap().insert(("default".into(), "oversized".into()), vec![0xABu8; max_payload + 1]);
+
   let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
   limits.max_payload_bytes = max_payload;
 
@@ -446,14 +422,14 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
   let wasm = guest_wasm_bytes();
   let compiled = loader.compile_bytes_async("overflow-test", wasm.to_vec()).await.unwrap();
   let obs = WasmPluginObserver::new();
-  let comp = loader.into_component_with_observer(compiled, Inject::from_names(["kv"]), Some(obs.clone()));
+  let comp = loader.into_component_with_observer(compiled, Inject::from_names([SERVICE_KV]), Some(obs.clone()));
   let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "overflow".into(), subscribe_topic: String::new(), greeting: "ovf".into() }).unwrap();
   let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = obs.latest_handle().unwrap();
 
   // 1. Oversized request payload is rejected before invoking the guest or host service.
-  let oversized_req = ProxyCallRequest { service: "kv".into(), method: "set_many".into(), payload: vec![0xCCu8; max_payload + 1] };
+  let oversized_req = ProxyCallRequest { service: SERVICE_KV.into(), method: "set".into(), payload: vec![0xCCu8; max_payload + 1] };
   let req_err = handle.call_service_bytes("overflow", "proxy_call", &encode_postcard(&oversized_req).unwrap()).await.unwrap_err();
   assert!(
     matches!(
@@ -466,7 +442,7 @@ async fn byte_bus_enforces_payload_overflow_on_host_call_and_service_return() {
   assert_eq!(kv_calls.load(Ordering::Acquire), 0, "oversized host::call request must never reach the host RPC service");
 
   // 2. Oversized response payload from host RPC service is rejected by `host::call`.
-  let oversized_resp_req = ProxyCallRequest { service: "kv".into(), method: "oversized_response".into(), payload: encode_postcard(&(max_payload + 1)).unwrap() };
+  let oversized_resp_req = ProxyCallRequest { service: SERVICE_KV.into(), method: "get".into(), payload: encode_postcard(&KvGetRequest { store: "default".into(), key: "oversized".into() }).unwrap() };
   let resp_err = handle.call_service_bytes("overflow", "proxy_call", &encode_postcard(&oversized_resp_req).unwrap()).await.unwrap_err();
   assert!(resp_err.to_string().contains("payload size") && resp_err.to_string().contains("exceeds maximum"), "expected host::call response payload overflow error, got: {resp_err}");
   assert_eq!(kv_calls.load(Ordering::Acquire), 1);
