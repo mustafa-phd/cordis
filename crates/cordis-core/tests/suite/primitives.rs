@@ -566,3 +566,233 @@ async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
   assert!(rt.fibers().is_empty());
   assert!(!root.components().has(&comp));
 }
+
+// ---------------------------------------------------------------------------
+// LruCache<K, V>
+// ---------------------------------------------------------------------------
+
+#[cfg(not(target_arch = "wasm32"))]
+mod lru_cache {
+  use cordis_core::LruCache;
+
+  #[test]
+  fn insert_get_mru_promotion_and_eviction_order() {
+    let mut cache = LruCache::with_capacity(3);
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.slab_len(), 0);
+    assert_eq!(cache.get(&"missing"), None);
+
+    assert_eq!(cache.insert("a", 1), None);
+    assert_eq!(cache.insert("b", 2), None);
+    assert_eq!(cache.insert("c", 3), None);
+    assert!(!cache.is_empty());
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.slab_len(), 3);
+
+    // Misses must not disturb LRU order (a -> b -> c).
+    assert_eq!(cache.get(&"absent"), None);
+
+    // Accessing "a" promotes it to MRU; order becomes b -> c -> a.
+    assert_eq!(cache.get(&"a"), Some(&1));
+
+    // Inserting "d" evicts LRU ("b"); order becomes c -> a -> d.
+    assert_eq!(cache.insert("d", 4), Some(2));
+    assert_eq!(cache.len(), 3);
+    assert_eq!(cache.slab_len(), 3);
+    assert_eq!(cache.get(&"b"), None);
+
+    // Accessing "c" via get_mut mutates in place and promotes to MRU; order becomes a -> d -> c.
+    let c_val = cache.get_mut(&"c").expect("c should be present");
+    *c_val = 30;
+    assert_eq!(cache.get_mut(&"missing"), None);
+
+    // Inserting "e" evicts "a"; order becomes d -> c -> e.
+    assert_eq!(cache.insert("e", 5), Some(1));
+    assert_eq!(cache.get(&"a"), None);
+    assert_eq!(cache.get(&"c"), Some(&30));
+    assert_eq!(cache.get(&"d"), Some(&4));
+    assert_eq!(cache.get(&"e"), Some(&5));
+    assert_eq!(cache.len(), 3);
+  }
+
+  #[test]
+  fn update_in_place_promotes_to_mru_and_returns_previous_value() {
+    let mut cache = LruCache::with_capacity(2);
+    assert_eq!(cache.insert("a", 10), None);
+    assert_eq!(cache.insert("b", 20), None);
+
+    // Updating "a" replaces its value and promotes it ahead of "b" without eviction.
+    assert_eq!(cache.insert("a", 11), Some(10));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.slab_len(), 2);
+
+    // Updating current MRU ("a") again stays valid and keeps "b" as LRU.
+    assert_eq!(cache.insert("a", 12), Some(11));
+    assert_eq!(cache.len(), 2);
+
+    // Inserting "c" must evict "b", not "a".
+    assert_eq!(cache.insert("c", 30), Some(20));
+    assert_eq!(cache.get(&"b"), None);
+    assert_eq!(cache.get(&"a"), Some(&12));
+    assert_eq!(cache.get(&"c"), Some(&30));
+    assert_eq!(cache.len(), 2);
+    assert_eq!(cache.slab_len(), 2);
+  }
+
+  #[test]
+  fn borrowed_key_lookups_work_for_get_get_mut_and_remove() {
+    let mut cache: LruCache<String, i32> = LruCache::with_capacity(2);
+    assert_eq!(cache.insert(String::from("alpha"), 1), None);
+    assert_eq!(cache.insert(String::from("beta"), 2), None);
+
+    assert_eq!(cache.get("alpha"), Some(&1));
+    *cache.get_mut("alpha").expect("alpha present") = 10;
+    assert_eq!(cache.get("alpha"), Some(&10));
+    assert_eq!(cache.remove("beta"), Some(2));
+    assert_eq!(cache.remove("beta"), None);
+    assert_eq!(cache.len(), 1);
+  }
+
+  #[test]
+  fn capacity_zero_and_one_edge_cases() {
+    let mut zero = LruCache::with_capacity(0);
+    assert!(zero.is_empty());
+    assert_eq!(zero.len(), 0);
+    assert_eq!(zero.slab_len(), 0);
+    assert_eq!(zero.insert("a", 1), None);
+    assert_eq!(zero.insert("b", 2), None);
+    assert_eq!(zero.get(&"a"), None);
+    assert_eq!(zero.get_mut(&"a"), None);
+    assert_eq!(zero.remove(&"a"), None);
+    assert!(zero.is_empty());
+    assert_eq!(zero.len(), 0);
+    assert_eq!(zero.slab_len(), 0);
+    assert!(zero.drain_all().is_empty());
+    zero.clear();
+    assert!(zero.is_empty());
+
+    let mut one = LruCache::with_capacity(1);
+    assert_eq!(one.insert("a", 1), None);
+    assert_eq!(one.len(), 1);
+    assert!(!one.is_empty());
+    assert_eq!(one.get(&"a"), Some(&1));
+
+    // Update-in-place at capacity 1 replaces without evicting anything else.
+    assert_eq!(one.insert("a", 2), Some(1));
+    assert_eq!(one.get(&"a"), Some(&2));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.slab_len(), 1);
+
+    // Distinct key evicts the sole entry.
+    assert_eq!(one.insert("b", 3), Some(2));
+    assert_eq!(one.get(&"a"), None);
+    assert_eq!(one.get(&"b"), Some(&3));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.slab_len(), 1);
+
+    // Removing leaves cache empty and reusable without growing slab.
+    assert_eq!(one.remove(&"b"), Some(3));
+    assert!(one.is_empty());
+    assert_eq!(one.insert("c", 4), None);
+    assert_eq!(one.get(&"c"), Some(&4));
+    assert_eq!(one.len(), 1);
+    assert_eq!(one.slab_len(), 1);
+  }
+
+  #[test]
+  fn remove_head_middle_tail_and_clear_drain_all_preserve_invariants() {
+    let mut cache = LruCache::with_capacity(4);
+    for (k, v) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
+      assert_eq!(cache.insert(k, v), None);
+    }
+
+    // Remove middle ("b"), head/LRU ("a"), tail/MRU ("d"), and missing key.
+    assert_eq!(cache.remove(&"b"), Some(2));
+    assert_eq!(cache.remove(&"missing"), None);
+    assert_eq!(cache.remove(&"a"), Some(1));
+    assert_eq!(cache.remove(&"d"), Some(4));
+    assert_eq!(cache.len(), 1);
+    assert_eq!(cache.get(&"c"), Some(&3));
+
+    // Refill to capacity; "c" must now be LRU and evicted first.
+    assert_eq!(cache.insert("e", 5), None);
+    assert_eq!(cache.insert("f", 6), None);
+    assert_eq!(cache.insert("g", 7), None);
+    assert_eq!(cache.len(), 4);
+    assert_eq!(cache.slab_len(), 4);
+    assert_eq!(cache.insert("h", 8), Some(3));
+    assert_eq!(cache.get(&"c"), None);
+
+    // clear() resets all state and allows reuse.
+    cache.clear();
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.slab_len(), 0);
+    assert_eq!(cache.get(&"e"), None);
+    assert_eq!(cache.get(&"h"), None);
+
+    assert_eq!(cache.insert("x", 10), None);
+    assert_eq!(cache.insert("y", 20), None);
+    assert_eq!(cache.insert("z", 30), None);
+    let mut drained = cache.drain_all();
+    drained.sort_unstable();
+    assert_eq!(drained, vec![10, 20, 30]);
+    assert!(cache.is_empty());
+    assert_eq!(cache.len(), 0);
+    assert_eq!(cache.slab_len(), 0);
+
+    assert_eq!(cache.insert("after", 99), None);
+    assert_eq!(cache.get(&"after"), Some(&99));
+    assert_eq!(cache.len(), 1);
+  }
+
+  #[test]
+  fn large_scale_eviction_stability_and_slot_reuse() {
+    const CAP: usize = 64;
+    const TOTAL: usize = 10_000;
+    let mut cache = LruCache::with_capacity(CAP);
+
+    // Phase 1: Pure sequential churn verifies exact FIFO eviction order and O(1) slot reuse.
+    for i in 0..TOTAL {
+      let evicted = cache.insert(i, i * 3);
+      if i < CAP {
+        assert_eq!(evicted, None);
+      } else {
+        assert_eq!(evicted, Some((i - CAP) * 3));
+      }
+      assert_eq!(cache.len(), (i + 1).min(CAP));
+      assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
+    }
+    assert_eq!(cache.len(), CAP);
+    assert_eq!(cache.slab_len(), CAP);
+    for i in (TOTAL - CAP)..TOTAL {
+      assert_eq!(cache.get(&i), Some(&(i * 3)));
+    }
+    for i in 0..(TOTAL - CAP) {
+      assert_eq!(cache.get(&i), None);
+    }
+
+    // Phase 2: Mixed hot-key pinning, updates-in-place, removals, and evictions.
+    cache.clear();
+    assert_eq!(cache.insert(usize::MAX, 777), None);
+    for i in 0..TOTAL {
+      // Periodically touch the hot key so it is never evicted.
+      if i % (CAP / 2) == 0 {
+        assert_eq!(cache.get(&usize::MAX), Some(&777));
+      }
+      let _ = cache.insert(i, i);
+      if i % 17 == 0 {
+        assert_eq!(cache.insert(i, i + 1), Some(i));
+      }
+      if i % 29 == 0 {
+        let _ = cache.remove(&i);
+      }
+      assert!(cache.len() <= CAP);
+      assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
+    }
+    assert_eq!(cache.get(&usize::MAX), Some(&777));
+    assert!(cache.len() <= CAP);
+    assert!(cache.slab_len() <= CAP);
+  }
+}
