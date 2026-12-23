@@ -942,18 +942,23 @@ async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and
   let ctx = RenderContext::new();
   let p = props([("msg", TemplateValue::from("ok")), ("bad", TemplateValue::from("javascript:alert(1)")), ("doc", TemplateValue::from("<script>alert(1)</script>"))]);
 
-  // 1. Self-closing raw-text tags cannot close early in HTML5: without a closing tag they fail with Parse error.
-  for bad in ["line1\n<script src=\"app.js\" />", "line1\n<style/>", "line1\n<textarea />", "line1\n<title/>", "line1\n<xmp />", "line1\n<noembed />", "line1\n<noframes />"] {
+  // 1. Self-closing raw-text tags are rejected at compile time because HTML5 forbids self-closing raw-text elements.
+  for bad in ["line1\n<script src=\"app.js\" />", "line1\n<style/>", "line1\n<textarea />", "line1\n<title/>", "line1\n<xmp />", "line1\n<noembed />", "line1\n<noframes />", "line1\n<plaintext />"] {
     let err = TemplateCompiler::new().compile(bad).unwrap_err();
     assert!(
-      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("unclosed") && message.contains("raw-text element")),
-      "expected unclosed raw-text Parse error for `{bad}`, got {err:?}",
+      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("HTML5 forbids self-closing") && message.contains("closing tag")),
+      "expected self-closing raw-text Parse error for `{bad}`, got {err:?}",
     );
   }
 
-  // 2. Self-closing raw-text start tag followed by raw body and real close tag compiles verbatim without evaluating `{msg}`.
+  // 2. Self-closing raw-text start tag is rejected even when a matching close tag appears later; paired tags scan verbatim.
   let self_close_body = "<script/>const x = { msg };</script><p>{msg}</p>";
-  assert_eq!(render_all_modes(&compile(self_close_body), &p, &ctx).await, "<script/>const x = { msg };</script><p>ok</p>");
+  assert!(matches!(
+    TemplateCompiler::new().compile(self_close_body),
+    Err(TemplateError::Parse { ref message, span }) if span.line == 1 && span.column == 1 && message.contains("HTML5 forbids self-closing `<script>`")
+  ));
+  let paired_script = "<script src=\"app.js\"></script><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(paired_script), &p, &ctx).await, "<script src=\"app.js\"></script><p>ok</p>");
 
   // 3. `xmp`, `noembed`, and `noframes` scan verbatim (case-insensitive) until matching close tags.
   let legacy_raw = "<xmp><div {bad}>raw</div></XMP><noembed>{missing()} <!--</noembed><NoFrames><a {bad}></NOFRAMES><p>{msg}</p>";
@@ -970,6 +975,47 @@ async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and
   // 5. `iframe` and `noscript` stay on normal start-tag attribute scanning so `src`/`srcdoc`/`href` are sanitized.
   let safe_html = render_all_modes(&compile("<iframe src={bad} srcdoc={doc}></iframe><noscript><a href={bad}>x</a></noscript>"), &p, &ctx).await;
   assert_eq!(safe_html, "<iframe src=\"about:blank\"></iframe><noscript><a href=\"about:blank\">x</a></noscript>");
+}
+
+#[tokio::test]
+async fn rejects_self_closing_raw_text_tags_with_accurate_spans() {
+  let cases = [
+    ("<script />", "script", 1, 1),
+    ("<script/>", "script", 1, 1),
+    ("<script src=\"https://example.com/app.js\" />", "script", 1, 1),
+    ("<SCRIPT/>", "SCRIPT", 1, 1),
+    ("<style />", "style", 1, 1),
+    ("<STYLE media=\"screen\" />", "STYLE", 1, 1),
+    ("<textarea rows=\"2\" />", "textarea", 1, 1),
+    ("<TextArea disabled/>", "TextArea", 1, 1),
+    ("<title />", "title", 1, 1),
+    ("<Title />", "Title", 1, 1),
+    ("<div>\n  <script src=\"app.js\" />\n</div>", "script", 2, 3),
+    ("line1\nline2\n    <STYLE />", "STYLE", 3, 5),
+    ("<p>ok</p>\n\t<textarea rows=\"2\"\n\t  cols=\"10\" />", "textarea", 2, 2),
+    ("<!DOCTYPE html>\n<html>\n  <head><Title /></head>\n</html>", "Title", 3, 9),
+  ];
+  for (src, tag, expected_line, expected_col) in cases {
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    assert!(
+      matches!(
+        err,
+        TemplateError::Parse { ref message, span }
+          if span.line == expected_line
+            && span.column == expected_col
+            && message.contains("HTML5 forbids self-closing")
+            && message.contains(&format!("<{tag}>"))
+            && message.contains(&format!("</{tag}>"))
+      ),
+      "expected self-closing Parse error at {expected_line}:{expected_col} for `{src}`, got {err:?}",
+    );
+  }
+
+  // Paired raw-text elements (including `/` inside quoted attribute values) compile and keep following text escaped.
+  let ctx = RenderContext::new();
+  let p = props([("msg", TemplateValue::from("<img src=x onerror=alert(1)>"))]);
+  let paired = "<script src=\"https://example.com/app.js\"></script><textarea>{not_expr}</textarea><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(paired), &p, &ctx).await, "<script src=\"https://example.com/app.js\"></script><textarea>{not_expr}</textarea><p>&lt;img src=x onerror=alert(1)&gt;</p>");
 }
 
 #[tokio::test]
