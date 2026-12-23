@@ -22,16 +22,25 @@ use futures_util::StreamExt;
 use url::Url;
 
 #[cfg(feature = "memory")]
+type CallLog = Arc<Mutex<Vec<String>>>;
+
+#[cfg(feature = "memory")]
 struct CountingProvider {
   inner: Arc<dyn FsProvider>,
-  readdir_urls: Arc<Mutex<Vec<String>>>,
+  readdir_urls: CallLog,
+  realpath_urls: CallLog,
 }
 
 #[cfg(feature = "memory")]
 impl CountingProvider {
-  fn new(inner: Arc<dyn FsProvider>) -> (Arc<Self>, Arc<Mutex<Vec<String>>>) {
+  fn new(inner: Arc<dyn FsProvider>) -> (Arc<Self>, CallLog) {
+    let (prov, readdir_urls, _) = Self::with_realpath(inner);
+    (prov, readdir_urls)
+  }
+  fn with_realpath(inner: Arc<dyn FsProvider>) -> (Arc<Self>, CallLog, CallLog) {
     let readdir_urls = Arc::new(Mutex::new(Vec::new()));
-    (Arc::new(Self { inner, readdir_urls: Arc::clone(&readdir_urls) }), readdir_urls)
+    let realpath_urls = Arc::new(Mutex::new(Vec::new()));
+    (Arc::new(Self { inner, readdir_urls: Arc::clone(&readdir_urls), realpath_urls: Arc::clone(&realpath_urls) }), readdir_urls, realpath_urls)
   }
 }
 
@@ -54,6 +63,7 @@ impl FsProvider for CountingProvider {
     self.inner.readdir(url, ctx)
   }
   fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+    lock(&self.realpath_urls).push(url.as_str().to_owned());
     self.inner.realpath(url, ctx)
   }
   fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -302,4 +312,224 @@ async fn local_fs_symlink_cycle_and_policy_pruning() {
   let entries = collect_walk(confined.walk(&root, WalkOptions { follow_symlinks: true, include_dirs: false, ..WalkOptions::default() })).await;
   let paths: Vec<&str> = entries.iter().map(|e| e.relative_path.as_str()).collect();
   assert_eq!(paths, vec!["sub/ok.txt"]);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn glob_static_prefix_rooting_and_missing_or_excluded_prefix() {
+  let tree = BTreeMap::from([
+    ("README.md".into(), MemoryTree::text("readme")),
+    (
+      "target_dir".into(),
+      MemoryTree::dir([
+        (
+          "sub_0",
+          MemoryTree::dir([
+            ("a.rs", MemoryTree::text("fn a() {}")),
+            ("b.rs", MemoryTree::text("fn b() {}")),
+            ("note.txt", MemoryTree::text("n")),
+            ("deep", MemoryTree::dir([("c.rs", MemoryTree::text("fn c() {}"))])),
+          ]),
+        ),
+        ("sub_1", MemoryTree::dir([("other.rs", MemoryTree::text("fn o() {}"))])),
+      ]),
+    ),
+    ("unrelated".into(), MemoryTree::dir([("x", MemoryTree::dir([("y.rs", MemoryTree::text("fn y() {}"))]))])),
+  ]);
+  let fs = Fs::new();
+  let (prov, calls) = CountingProvider::new(mem_from_tree(tree));
+  let _guard = fs.mount("mem:", prov).unwrap();
+
+  // Narrow static-prefix glob executes exactly 1 readdir call on target_dir/sub_0/
+  let matched = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions::default())).await;
+  let paths: Vec<(&str, usize)> = matched.iter().map(|e| (e.relative_path.as_str(), e.depth)).collect();
+  assert_eq!(paths, vec![("target_dir/sub_0/a.rs", 3), ("target_dir/sub_0/b.rs", 3)]);
+  assert_eq!(lock(&calls).as_slice(), &["mem:///target_dir/sub_0/"]);
+
+  // Missing static prefix returns empty stream with no error and 0 readdir calls
+  lock(&calls).clear();
+  let missing = collect_walk(fs.glob("mem:///", &["missing/sub/*.rs".into()], WalkOptions::default())).await;
+  assert!(missing.is_empty());
+  assert!(lock(&calls).is_empty());
+
+  // Non-directory static prefix returns empty stream with no error
+  lock(&calls).clear();
+  let not_dir = collect_walk(fs.glob("mem:///", &["README.md/*.rs".into()], WalkOptions::default())).await;
+  assert!(not_dir.is_empty());
+  assert!(lock(&calls).is_empty());
+
+  // Excluded static prefix (with and without trailing slash) returns empty stream and 0 readdir calls
+  for ex in ["target_dir", "target_dir/", "target_dir/sub_0/"] {
+    lock(&calls).clear();
+    let excluded = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions { exclude: vec![ex.into()], ..WalkOptions::default() })).await;
+    assert!(excluded.is_empty(), "expected empty for exclude={ex:?}");
+    assert!(lock(&calls).is_empty(), "expected 0 readdir calls for exclude={ex:?}");
+  }
+
+  // Matching static prefix directory is emitted when include_dirs is true (and omitted when false)
+  lock(&calls).clear();
+  let with_dir = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: true, max_depth: Some(2), ..WalkOptions::default() })).await;
+  let with_dir_paths: Vec<(&str, EntryType, usize)> = with_dir.iter().map(|e| (e.relative_path.as_str(), e.entry_type, e.depth)).collect();
+  assert_eq!(with_dir_paths, vec![("target_dir/sub_0", EntryType::Directory, 2)]);
+  assert!(lock(&calls).is_empty(), "max_depth=2 should not descend into depth 3");
+
+  lock(&calls).clear();
+  let no_dir = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: false, ..WalkOptions::default() })).await;
+  let no_dir_paths: Vec<&str> = no_dir.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(no_dir_paths, vec!["target_dir/sub_0/a.rs", "target_dir/sub_0/b.rs", "target_dir/sub_0/note.txt", "target_dir/sub_0/deep/c.rs"]);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn glob_max_depth_and_can_match_under_prune_subtrees() {
+  let tree = BTreeMap::from([
+    (
+      "crates".into(),
+      MemoryTree::dir([
+        ("alpha", MemoryTree::dir([("src", MemoryTree::dir([("lib.rs", MemoryTree::text("pub fn a() {}"))]))])),
+        ("beta", MemoryTree::dir([("src", MemoryTree::dir([("lib.rs", MemoryTree::text("pub fn b() {}"))]))])),
+      ]),
+    ),
+    ("src".into(), MemoryTree::dir([("main.rs", MemoryTree::text("fn main() {}"))])),
+    ("lib".into(), MemoryTree::dir([("mod.rs", MemoryTree::text("pub mod m;"))])),
+    ("docs".into(), MemoryTree::dir([("guide.md", MemoryTree::text("# guide"))])),
+    ("target".into(), MemoryTree::dir([("debug", MemoryTree::dir([("gen.rs", MemoryTree::text("// gen"))]))])),
+    (
+      "a".into(),
+      MemoryTree::dir([(
+        "x",
+        MemoryTree::dir([
+          ("keep", MemoryTree::dir([("ok.rs", MemoryTree::text("ok")), ("deep", MemoryTree::dir([("no.rs", MemoryTree::text("no"))]))])),
+          ("skip", MemoryTree::dir([("no.rs", MemoryTree::text("no"))])),
+        ]),
+      )]),
+    ),
+  ]);
+  let fs = Fs::new();
+  let (prov, calls) = CountingProvider::new(mem_from_tree(tree));
+  let _guard = fs.mount("mem:", prov).unwrap();
+
+  // crates/* roots at crates/ and caps depth at 2 without descending into crates/alpha or crates/beta
+  let members = collect_walk(fs.glob("mem:///", &["crates/*".into()], WalkOptions::default())).await;
+  let member_paths: Vec<&str> = members.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(member_paths, vec!["crates/alpha", "crates/beta"]);
+  assert_eq!(lock(&calls).as_slice(), &["mem:///crates/"]);
+
+  // {src,lib}/**/*.rs prunes docs, target, crates, and a via can_match_under
+  lock(&calls).clear();
+  let brace = collect_walk(fs.glob("mem:///", &["{src,lib}/**/*.rs".into()], WalkOptions::default())).await;
+  let brace_paths: Vec<&str> = brace.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(brace_paths, vec!["lib/mod.rs", "src/main.rs"]);
+  let read_dirs = lock(&calls).clone();
+  assert_eq!(read_dirs, vec!["mem:///", "mem:///lib/", "mem:///src/"]);
+
+  // a/*/keep/*.rs prunes a/x/skip and a/x/keep/deep
+  lock(&calls).clear();
+  let nested = collect_walk(fs.glob("mem:///", &["a/*/keep/*.rs".into()], WalkOptions::default())).await;
+  let nested_paths: Vec<&str> = nested.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(nested_paths, vec!["a/x/keep/ok.rs"]);
+  let read_dirs = lock(&calls).clone();
+  assert_eq!(read_dirs, vec!["mem:///a/", "mem:///a/x/", "mem:///a/x/keep/"]);
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn follow_symlinks_skips_realpath_on_regular_dirs_and_detects_cycles() {
+  let fs = Fs::new();
+  let (prov, readdir_calls, realpath_calls) = CountingProvider::with_realpath(Arc::new(MemoryFs::new()));
+  let _guard = fs.mount("mem:", prov).unwrap();
+
+  fs.mkdir("mem:///tree/a/b/c", MkdirOptions { recursive: true }).await.unwrap();
+  fs.mkdir("mem:///tree/d/e", MkdirOptions { recursive: true }).await.unwrap();
+  fs.write_file("mem:///tree/a/b/c/one.rs", "1", WriteOptions::default()).await.unwrap();
+  fs.write_file("mem:///tree/d/e/two.rs", "2", WriteOptions::default()).await.unwrap();
+
+  // Symlink-free tree: exactly 1 root realpath call and 0 per-directory realpath calls
+  let all = collect_walk(fs.glob("mem:///tree", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
+  let paths: Vec<&str> = all.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(paths, vec!["a/b/c/one.rs", "d/e/two.rs"]);
+  assert_eq!(lock(&realpath_calls).as_slice(), &["mem:///tree/"]);
+
+  // Static-prefix glob with follow_symlinks: 1 realpath on prefix root, 0 on child dirs
+  lock(&readdir_calls).clear();
+  lock(&realpath_calls).clear();
+  let scoped = collect_walk(fs.glob("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
+  let scoped_paths: Vec<&str> = scoped.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(scoped_paths, vec!["a/b/c/one.rs"]);
+  assert_eq!(lock(&realpath_calls).as_slice(), &["mem:///tree/a/b/"]);
+  assert_eq!(lock(&readdir_calls).as_slice(), &["mem:///tree/a/b/", "mem:///tree/a/b/c/"]);
+
+  // Add symlink cycle under static prefix: terminates cleanly and calls realpath only on prefix + symlinks
+  fs.symlink("..", "mem:///tree/a/b/back").await.unwrap();
+  fs.symlink(".", "mem:///tree/a/b/c/self_loop").await.unwrap();
+  lock(&realpath_calls).clear();
+  let cyc = collect_walk(fs.glob("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
+  let cyc_paths: Vec<&str> = cyc.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(cyc_paths, vec!["a/b/c/one.rs"]);
+  assert!(!lock(&realpath_calls).iter().any(|u| u == "mem:///tree/a/b/c"), "regular subdir must not call realpath: {:?}", lock(&realpath_calls));
+}
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn static_prefix_respects_policy_confinement_and_nofollow_symlinks() {
+  let base = Fs::new();
+  let (prov, calls) = CountingProvider::new(Arc::new(MemoryFs::new()));
+  let _guard = base.mount("mem:", prov).unwrap();
+
+  base.mkdir("mem:///public/ok", MkdirOptions { recursive: true }).await.unwrap();
+  base.mkdir("mem:///public/denied", MkdirOptions { recursive: true }).await.unwrap();
+  base.mkdir("mem:///real_target", MkdirOptions { recursive: true }).await.unwrap();
+  base.write_file("mem:///public/ok/a.rs", "a", WriteOptions::default()).await.unwrap();
+  base.write_file("mem:///public/denied/secret.rs", "s", WriteOptions::default()).await.unwrap();
+  base.write_file("mem:///real_target/link.rs", "l", WriteOptions::default()).await.unwrap();
+  base.symlink("../real_target", "mem:///public/sym_dir").await.unwrap();
+
+  let restricted = base.with_intercept(FsIntercept::allow("mem:///public/", FsPermissionSet::READ)).unwrap();
+
+  // Denied root with static prefix fails with InterceptDenied and 0 readdir calls
+  let mut denied_root = restricted.glob("mem:///real_target/", &["sub/*.rs".into()], WalkOptions::default());
+  let err = denied_root.next().await.unwrap().unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  assert!(lock(&calls).is_empty());
+
+  // Allowed static prefix reads only the prefix directory
+  let ok_sub = collect_walk(restricted.glob("mem:///public/", &["ok/*.rs".into()], WalkOptions::default())).await;
+  let ok_paths: Vec<&str> = ok_sub.iter().map(|e| e.relative_path.as_str()).collect();
+  assert_eq!(ok_paths, vec!["ok/a.rs"]);
+  assert_eq!(lock(&calls).as_slice(), &["mem:///public/ok/"]);
+
+  // Symlink prefix is NOT traversed when follow_symlinks is false
+  lock(&calls).clear();
+  let nofollow = collect_walk(base.glob("mem:///public/", &["sym_dir/*.rs".into()], WalkOptions { follow_symlinks: false, ..WalkOptions::default() })).await;
+  assert!(nofollow.is_empty());
+  assert!(lock(&calls).is_empty());
+
+  // Symlink escaping policy via static prefix is blocked when follow_symlinks is true
+  lock(&calls).clear();
+  let escaped = collect_walk(restricted.glob("mem:///public/", &["sym_dir/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
+  assert!(escaped.is_empty());
+  assert!(lock(&calls).is_empty());
+}
+
+#[cfg(feature = "local")]
+#[tokio::test]
+async fn local_fs_batched_readdir_and_static_prefix_glob() {
+  let dir = crate::common::TempDir::new("walk-batched");
+  let sub = dir.path().join("pkg/sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  // Create > 256 files to exercise multi-batch streaming in LocalFs::readdir
+  for i in 0..300 {
+    std::fs::write(sub.join(format!("f_{i:03}.rs")), format!("// {i}")).unwrap();
+  }
+  std::fs::create_dir_all(dir.path().join("other/deep")).unwrap();
+  std::fs::write(dir.path().join("other/deep/skip.rs"), "// skip").unwrap();
+
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+
+  let matched = collect_walk(fs.glob(dir.url(""), &["pkg/sub/*.rs".into()], WalkOptions::default())).await;
+  assert_eq!(matched.len(), 300);
+  assert_eq!(matched.first().unwrap().relative_path, "pkg/sub/f_000.rs");
+  assert_eq!(matched.last().unwrap().relative_path, "pkg/sub/f_299.rs");
+  assert!(matched.windows(2).all(|w| w[0].relative_path < w[1].relative_path));
 }

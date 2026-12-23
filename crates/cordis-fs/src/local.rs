@@ -1013,23 +1013,52 @@ mod imp {
       LocalTarget::Ambient(p) => decode_os(std::fs::read_link(p).map_err(|e| io_err(e, url, Op::Read))?.as_os_str(), url),
     }
   }
-  fn collect_dir<E>(iter: impl Iterator<Item = io::Result<E>>, map: impl Fn(io::Error) -> FsError, url: &Url, extract: impl Fn(E) -> io::Result<(OsString, EntryType)>) -> Vec<FsResult<DirEntry>> {
-    let mut out = Vec::new();
-    for ent in iter {
-      let item = ent.and_then(&extract).map_err(&map).and_then(|(n, entry_type)| Ok(DirEntry { name: decode_os(&n, url)?, entry_type }));
+  const READDIR_BATCH: usize = 256;
+  enum DirIter {
+    Confined(cap_std::fs::ReadDir),
+    Ambient(std::fs::ReadDir),
+  }
+  fn read_dir_batch(iter: &mut DirIter, url: &Url, limit: usize) -> (VecDeque<FsResult<DirEntry>>, bool) {
+    let mut out = VecDeque::new();
+    let mut done = false;
+    for _ in 0..limit {
+      let next = match iter {
+        DirIter::Confined(rd) => rd.next().map(|ent| {
+          ent
+            .and_then(|e| {
+              let ft = e.file_type()?;
+              Ok((e.file_name(), entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink())))
+            })
+            .map_err(|e| map_conf_err(e, url, Op::Other))
+        }),
+        DirIter::Ambient(rd) => rd.next().map(|ent| {
+          ent
+            .and_then(|e| {
+              let ft = e.file_type()?;
+              Ok((e.file_name(), entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink())))
+            })
+            .map_err(|e| io_err(e, url, Op::Other))
+        }),
+      };
+      let Some(res) = next else {
+        done = true;
+        break;
+      };
+      let item = res.and_then(|(n, entry_type)| Ok(DirEntry { name: decode_os(&n, url)?, entry_type }));
       let stop = item.is_err();
-      out.push(item);
+      out.push_back(item);
       if stop {
+        done = true;
         break;
       }
     }
-    out
+    (out, done)
   }
-  fn readdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<Vec<FsResult<DirEntry>>> {
+  fn open_readdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url) -> FsResult<(VecDeque<FsResult<DirEntry>>, Option<DirIter>)> {
     let mut target = LocalTarget::open(path, root, cache, url, Op::Other, false, false)?;
     let is_conf = target.is_confined();
     let me = |e| if is_conf { map_conf_err(e, url, Op::Other) } else { io_err(e, url, Op::Other) };
-    if is_conf {
+    let mut iter = if is_conf {
       let rd = target
         .retry_io(true, true, url, false, |t| match t {
           LocalTarget::Confined { handle, rel, is_root } => {
@@ -1042,17 +1071,13 @@ mod imp {
           _ => unreachable!(),
         })?
         .map_err(me)?;
-      Ok(collect_dir(rd, me, url, |e| {
-        let ft = e.file_type()?;
-        Ok((e.file_name(), entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink())))
-      }))
+      DirIter::Confined(rd)
     } else {
       let LocalTarget::Ambient(p) = target else { unreachable!() };
-      Ok(collect_dir(std::fs::read_dir(p).map_err(me)?, me, url, |e| {
-        let ft = e.file_type()?;
-        Ok((e.file_name(), entry_type_of(ft.is_file(), ft.is_dir(), ft.is_symlink())))
-      }))
-    }
+      DirIter::Ambient(std::fs::read_dir(p).map_err(me)?)
+    };
+    let (batch, done) = read_dir_batch(&mut iter, url, READDIR_BATCH);
+    Ok((batch, (!done).then_some(iter)))
   }
   fn push_target_front(queue: &mut VecDeque<OsString>, target: &Path, url: &Url) -> FsResult<()> {
     let mut comps = Vec::new();
@@ -1680,7 +1705,28 @@ mod imp {
     }
     fn readdir(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
       let (r, ctx) = (Arc::clone(&self.roots), ctx.clone());
-      Box::pin(async move { Ok(Box::pin(stream::iter(run_entry(url, &ctx, false, move |e, _, ctx, u| readdir_sync(&e, ctx.primary_root(), Some(&r), &u)).await?)) as DirEntryStream) })
+      Box::pin(async move {
+        let (first, cont) = run_entry(url.clone(), &ctx, false, move |e, _, ctx, u| open_readdir_sync(&e, ctx.primary_root(), Some(&r), &u)).await?;
+        let Some(iter) = cont else {
+          return Ok(Box::pin(stream::iter(first)) as DirEntryStream);
+        };
+        let st = stream::unfold((Some(iter), first, url), |(iter_opt, mut q, u)| async move {
+          if let Some(item) = q.pop_front() {
+            return Some((item, (iter_opt, q, u)));
+          }
+          let (mut iter, u_t) = (iter_opt?, u.clone());
+          match spawn_fs(&u, move || {
+            let (batch, done) = read_dir_batch(&mut iter, &u_t, READDIR_BATCH);
+            Ok((batch, (!done).then_some(iter)))
+          })
+          .await
+          {
+            Ok((mut batch, next_iter)) => Some((batch.pop_front()?, (next_iter, batch, u))),
+            Err(e) => Some((Err(e), (None, VecDeque::new(), u))),
+          }
+        });
+        Ok(Box::pin(st) as DirEntryStream)
+      })
     }
     fn mkdir(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let r = Arc::clone(&self.roots);
