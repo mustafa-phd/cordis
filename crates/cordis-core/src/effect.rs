@@ -518,6 +518,8 @@ impl TaskTracker {
     {
       loop {
         let notified = self.idle.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.active.load(Ordering::Acquire) == 0 {
           return;
         }
@@ -678,6 +680,8 @@ impl RuntimeTracker {
     if tokio::runtime::Handle::try_current().is_ok() {
       loop {
         let notified = self.idle.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.active_work.load(Ordering::Acquire) == 0 {
           return;
         }

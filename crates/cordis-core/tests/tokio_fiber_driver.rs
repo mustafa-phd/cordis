@@ -105,3 +105,42 @@ async fn high_fanout_dependencies_and_provisions_activate_and_validate_cleanly()
   guards.pop().unwrap().dispose().await.unwrap();
   assert_eq!(fiber.settle().await.state(), FiberState::Pending);
 }
+
+#[tokio::test]
+async fn notify_waiters_loops_drain_tasks_flush_and_release_dependents_without_hanging() {
+  let root = Context::new();
+
+  for iter in 0..32u32 {
+    let svc_name = format!("notify_svc_{iter}");
+    let prov = root.provide_named(svc_name.clone(), Arc::new(iter)).unwrap();
+
+    let task_done = Arc::new(AtomicUsize::new(0));
+    let task_done_cb = Arc::clone(&task_done);
+    let comp = Component::new(move |ctx| {
+      let _ = ctx.service_named::<u32>(&svc_name)?;
+      let done = Arc::clone(&task_done_cb);
+      let fut = ctx.fiber().task(async move {
+        tokio::task::yield_now().await;
+        done.fetch_add(1, Ordering::SeqCst);
+      })?;
+      tokio::spawn(fut);
+      Ok(EffectOutput::None)
+    })
+    .with_name("NotifyWaitersConsumer")
+    .with_inject(vec![format!("notify_svc_{iter}")]);
+
+    let fiber = root.use_component(comp).unwrap();
+
+    // Exercises RuntimeTracker::flush
+    tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("RuntimeTracker::flush must not hang");
+    assert_eq!(fiber.state(), FiberState::Active);
+
+    // Exercises ServiceImpl::wait_until_released and TaskTracker::wait_idle during dependent unload
+    tokio::time::timeout(Duration::from_secs(2), prov.dispose()).await.expect("ServiceImpl::wait_until_released must not hang").unwrap();
+    assert_eq!(task_done.load(Ordering::SeqCst), 1);
+
+    // Exercises TaskTracker::wait_idle and RuntimeTracker::flush on fiber disposal
+    tokio::time::timeout(Duration::from_secs(2), fiber.dispose()).await.expect("fiber.dispose() must not hang").unwrap();
+    tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("post-dispose RuntimeTracker::flush must not hang");
+  }
+}
