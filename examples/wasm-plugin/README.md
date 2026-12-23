@@ -29,12 +29,6 @@ cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targ
 cargo clippy --locked --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasip2 -- -D warnings
 ```
 
-Run the example smoke script (runs `cargo test` and builds the WASM artifact):
-
-```bash
-node examples/wasm-plugin/smoke.mjs
-```
-
 Validate or run with the Cordis CLI using `examples/wasm-plugin/cordis.yml`:
 
 ```bash

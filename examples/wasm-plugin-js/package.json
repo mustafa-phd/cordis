@@ -4,7 +4,7 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build": "mkdir -p build && npx jco componentize src/plugin.js --wit wit --world-name plugin -o build/cordis_example_wasm_plugin_js.wasm"
+    "build": "mkdir -p build && npx jco componentize src/plugin.js --wit ../wit --world-name plugin -o build/cordis_example_wasm_plugin_js.wasm"
   },
   "devDependencies": {
     "@bytecodealliance/componentize-js": "^0.18.0",
