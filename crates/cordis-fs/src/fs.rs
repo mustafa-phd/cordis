@@ -291,7 +291,7 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, req: FsPermissionSet) -> Opti
     None
   }
 }
-pub(crate) async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url) -> FsResult<Url> {
+pub(crate) async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet) -> FsResult<Url> {
   if !p.supported_ops().realpath {
     return Ok(url.clone());
   }
@@ -312,7 +312,7 @@ pub(crate) async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url) -> Fs
         suf.reverse();
         return Ok(append_encoded_segments(&r.url, &suf, tr));
       }
-      Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
+      Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) && e.url.as_deref().is_none_or(|eu| pol.permits(eu, req)) => {
         let Some((par, leaf, _)) = split_parent_leaf(&cur) else {
           if suf.is_empty() {
             return Ok(cur);
@@ -366,6 +366,15 @@ impl Fs {
   }
   pub(crate) fn check_policy(&self, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<()> {
     if self.policy.as_ref().is_none_or(|p| p.permits(url, req)) { Ok(()) } else { Err(FsError::intercept_denied(Some(url.clone()), format!("policy denied {op}() for {url}"))) }
+  }
+  fn redact_policy_err(&self, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
+    if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
+      && !pol.permits(eu, req)
+    {
+      FsError::intercept_denied(Some(requested.clone()), format!("policy denied {op}()"))
+    } else {
+      err
+    }
   }
   pub fn resolve(&self, p: impl Into<PathInput>) -> FsResult<Url> {
     self.resolve_from(p, self.base_url())
@@ -474,7 +483,8 @@ impl Fs {
       return Ok(u);
     }
     let c = self.resolve_policy_url(&m, &u, FsPermissionSet::READ, "realpath", true).await?;
-    let r = m.provider.realpath(c).await?.url;
+    let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
+    let r = with_conf(s_conf(root), m.provider.realpath(c)).await.map_err(|e| self.redact_policy_err(e, &u, FsPermissionSet::READ, "realpath"))?.url;
     self.check_policy(&r, FsPermissionSet::READ, "realpath")?;
     Ok(r)
   }
@@ -507,14 +517,30 @@ impl Fs {
     Ok(MountGuard { fs: Some(self.clone()), prefix: key })
   }
   pub(crate) async fn resolve_policy_url(&self, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
-    if self.policy.is_none() || !m.provider.supported_ops().realpath {
+    let Some(pol) = self.policy.as_deref() else {
+      return Ok(url.clone());
+    };
+    if !m.provider.supported_ops().realpath {
       return Ok(url.clone());
     }
     let p = m.provider.as_ref();
-    let c = if !follow_leaf && let Some((par, leaf, tr)) = split_parent_leaf(url) {
-      append_encoded_segments(&canonicalize_for_policy(p, &par).await?, &[leaf], tr)
+    let map_err = |e: FsError| {
+      let mut e = self.redact_policy_err(e, url, req, op);
+      if e.code == FsErrorCode::InterceptDenied {
+        e.url = Some(Box::new(url.clone()));
+      }
+      e
+    };
+    let c = if !follow_leaf
+      && let Some((par, leaf, tr)) = split_parent_leaf(url)
+      && pol.permits(&par, req)
+    {
+      let root = conf_root(Some(pol), &par, req);
+      let cp = with_conf(s_conf(root), canonicalize_for_policy(p, &par, pol, req)).await.map_err(map_err)?;
+      append_encoded_segments(&cp, &[leaf], tr)
     } else {
-      canonicalize_for_policy(p, url).await?
+      let root = conf_root(Some(pol), url, req);
+      with_conf(s_conf(root), canonicalize_for_policy(p, url, pol, req)).await.map_err(map_err)?
     };
     self.check_policy(&c, req, op)?;
     Ok(c)
@@ -530,15 +556,7 @@ impl Fs {
     let fl = opts.follow || is_trailing_dir(&u);
     let (m, c) = self.prep(&u, FsPermissionSet::READ, |o| o.stat, "resolve_and_stat", fl).await?;
     let root = conf_root(self.policy.as_deref(), &c, FsPermissionSet::READ);
-    let res = with_conf(s_conf(root), m.provider.resolve_and_stat(c, fl)).await.map_err(|err| {
-      if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
-        && !pol.permits(eu, FsPermissionSet::READ)
-      {
-        FsError::intercept_denied(Some(u.clone()), "policy denied resolve_and_stat()")
-      } else {
-        err
-      }
-    })?;
+    let res = with_conf(s_conf(root), m.provider.resolve_and_stat(c, fl)).await.map_err(|err| self.redact_policy_err(err, &u, FsPermissionSet::READ, "resolve_and_stat"))?;
     self.check_policy(&res.url, FsPermissionSet::READ, "resolve_and_stat")?;
     Ok(res)
   }
@@ -564,22 +582,41 @@ impl Fs {
         end += 1;
       }
       let slice = &urls[start..end];
-      let mut batch = with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(slice, opts)).await.into_iter();
-      for u in slice {
-        let checked = match batch.next() {
-          Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
-          Some(Err(err)) => {
-            if let (Some(pol), Some(eu)) = (&self.policy, &err.url)
-              && !pol.permits(eu, FsPermissionSet::READ)
-            {
-              Err(FsError::intercept_denied(Some(u.clone()), "policy denied resolve_and_stat_batch()"))
-            } else {
-              Err(err)
+      if self.policy.is_some() && m.provider.supported_ops().realpath && root.is_none() {
+        let mut pre = Vec::with_capacity(slice.len());
+        let mut dispatch = Vec::with_capacity(slice.len());
+        for u in slice {
+          let fl = opts.follow || is_trailing_dir(u);
+          match self.resolve_policy_url(m, u, FsPermissionSet::READ, "resolve_and_stat_batch", fl).await {
+            Ok(c) => {
+              dispatch.push(c);
+              pre.push(Ok(()));
             }
+            Err(e) => pre.push(Err(e)),
           }
-          None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
-        };
-        out.push(checked);
+        }
+        let mut batch = if dispatch.is_empty() { Vec::new() } else { m.provider.resolve_and_stat_batch(&dispatch, opts).await }.into_iter();
+        for (u, p) in slice.iter().zip(pre) {
+          let checked = match p {
+            Err(e) => Err(e),
+            Ok(()) => match batch.next() {
+              Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
+              Some(Err(err)) => Err(self.redact_policy_err(err, u, FsPermissionSet::READ, "resolve_and_stat_batch")),
+              None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
+            },
+          };
+          out.push(checked);
+        }
+      } else {
+        let mut batch = with_conf(s_conf(root.clone()), m.provider.resolve_and_stat_batch(slice, opts)).await.into_iter();
+        for u in slice {
+          let checked = match batch.next() {
+            Some(Ok(r)) => self.check_policy(&r.url, FsPermissionSet::READ, "resolve_and_stat_batch").map(|()| r),
+            Some(Err(err)) => Err(self.redact_policy_err(err, u, FsPermissionSet::READ, "resolve_and_stat_batch")),
+            None => Err(fserr(FsErrorCode::Unknown, u, "provider returned short batch")),
+          };
+          out.push(checked);
+        }
       }
       start = end;
     }
@@ -600,9 +637,18 @@ impl Fs {
       let url = if let Some(ref pol) = policy
         && ops.realpath
       {
-        let c = canonicalize_for_policy(p, &url).await?;
+        let root = conf_root(Some(pol), &url, FsPermissionSet::READ);
+        let c = with_conf(s_conf(root), canonicalize_for_policy(p, &url, pol, FsPermissionSet::READ)).await.map_err(|err| {
+          if let Some(eu) = &err.url
+            && !pol.permits(eu, FsPermissionSet::READ)
+          {
+            FsError::intercept_denied(Some(url.clone()), "policy denied read()")
+          } else {
+            err
+          }
+        })?;
         if !pol.permits(&c, FsPermissionSet::READ) {
-          return Err(FsError::intercept_denied(Some(c), "policy denied read()"));
+          return Err(FsError::intercept_denied(Some(url), "policy denied read()"));
         }
         c
       } else {
@@ -676,7 +722,8 @@ impl Fs {
       return with_conf(s_conf(conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE)), p.write(canon, body.take(), fwd)).await;
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
-    let (dest, stats) = match resolve_write_target(&canon, &mount.prefix, p, &owns, staged).await {
+    let canon_root = conf_root(self.policy.as_deref(), &canon, FsPermissionSet::WRITE);
+    let (dest, stats) = match with_conf(s_conf(canon_root), resolve_write_target(&canon, &mount.prefix, p, &owns, staged)).await {
       Ok(v) => v,
       Err(err) => {
         if let Some(ref exp) = opts.if_match

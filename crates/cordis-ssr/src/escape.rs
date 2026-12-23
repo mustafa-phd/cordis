@@ -138,11 +138,31 @@ def_esc!(
 );
 
 fn is_template_raw_text_tag(tag: &str) -> bool {
-  let mut buf = [0u8; 8];
+  let mut buf = [0u8; 10];
   let Some(low) = lower_ascii_stack(tag, &mut buf) else {
     return false;
   };
-  matches!(low, b"script" | b"style" | b"textarea" | b"title")
+  matches!(low, b"iframe" | b"noembed" | b"noframes" | b"script" | b"style" | b"textarea" | b"title" | b"xmp")
+}
+
+fn is_template_close_at(rest: &str) -> bool {
+  let Some(after_slash) = rest.strip_prefix("</") else {
+    return false;
+  };
+  after_slash.len() >= 8 && after_slash.as_bytes()[..8].eq_ignore_ascii_case(b"template") && after_slash.as_bytes().get(8).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>'))
+}
+
+fn escape_template_closes_in(s: &str, mut i: usize, emit_escape: &mut impl FnMut(usize)) {
+  let b = s.as_bytes();
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    if is_template_close_at(&s[pos..]) {
+      emit_escape(pos);
+      i = pos + 10;
+    } else {
+      i = pos + 1;
+    }
+  }
 }
 
 fn scan_template_escapes(s: &str, depth: &mut usize, mut emit_escape: impl FnMut(usize)) {
@@ -153,17 +173,23 @@ fn scan_template_escapes(s: &str, depth: &mut usize, mut emit_escape: impl FnMut
     let rest = &s[pos..];
     let after_lt = &s[pos + 1..];
     if after_lt.starts_with(['!', '?']) {
-      if let Some(len) = scan_markup_decl(rest) {
-        i = pos + len;
-      } else if rest.starts_with("<!-->") {
-        i = pos + 5;
-      } else if rest.starts_with("<!--->") {
-        i = pos + 6;
+      if rest.starts_with("<!--") {
+        if let Some(len) = scan_html_comment(rest) {
+          i = pos + len;
+        } else {
+          escape_template_closes_in(s, pos + 4, &mut emit_escape);
+          return;
+        }
+      } else if let Some(gt) = memchr(b'>', after_lt.as_bytes()) {
+        // Outside foreign content, HTML5 treats `<!...` (including `<![CDATA[...`) and `<?...`
+        // as bogus comments/declarations terminated by the first `>`.
+        i = pos + 1 + gt + 1;
       } else {
-        break;
+        escape_template_closes_in(s, pos + 2, &mut emit_escape);
+        return;
       }
-    } else if let Some(after_slash) = after_lt.strip_prefix('/') {
-      if after_slash.len() >= 8 && after_slash.as_bytes()[..8].eq_ignore_ascii_case(b"template") && after_slash.as_bytes().get(8).is_none_or(|c| c.is_ascii_whitespace() || matches!(c, b'/' | b'>')) {
+    } else if after_lt.starts_with('/') {
+      if is_template_close_at(rest) {
         if *depth > 0 {
           *depth -= 1;
         } else {
@@ -185,11 +211,19 @@ fn scan_template_escapes(s: &str, depth: &mut usize, mut emit_escape: impl FnMut
       if boundary && tag.eq_ignore_ascii_case("template") {
         *depth += 1;
         i = next_i;
+      } else if boundary && tag.eq_ignore_ascii_case("plaintext") {
+        escape_template_closes_in(s, next_i, &mut emit_escape);
+        return;
+      } else if boundary && tag.eq_ignore_ascii_case("noscript") {
+        let end = find_raw_tag_close(&s[next_i..], tag).map_or(s.len(), |(_, e)| next_i + e);
+        escape_template_closes_in(&s[..end], next_i, &mut emit_escape);
+        i = end;
       } else if boundary && is_template_raw_text_tag(tag) {
         if let Some((_, end)) = find_raw_tag_close(&s[next_i..], tag) {
           i = next_i + end;
         } else {
-          break;
+          escape_template_closes_in(s, next_i, &mut emit_escape);
+          return;
         }
       } else {
         i = next_i;
@@ -331,23 +365,44 @@ fn decode_entities(s: &str) -> Cow<'_, str> {
   Cow::Owned(out)
 }
 /// Scans an HTML start-tag header starting immediately after `<`.
-/// Returns `(header_before_close, rest_after_gt, self_closing)` while skipping quoted attributes.
+/// Returns `(header_before_close, rest_after_gt, self_closing)` while skipping quoted attribute values.
 pub fn scan_tag_open(s: &str) -> Option<(&str, &str, bool)> {
-  let (b, mut p) = (s.as_bytes(), 0);
+  let (b, mut p, mut after_eq) = (s.as_bytes(), 0, false);
   while p < b.len() {
     match b[p] {
-      b'"' | b'\'' => p += memchr(b[p], &b[p + 1..])? + 2,
+      b'=' => {
+        after_eq = true;
+        p += 1;
+      }
+      c if c.is_ascii_whitespace() => p += 1,
+      b'"' | b'\'' if after_eq => {
+        p += memchr(b[p], &b[p + 1..])? + 2;
+        after_eq = false;
+      }
       b'/' if b.get(p + 1) == Some(&b'>') => return Some((&s[..p], &s[p + 2..], true)),
       b'>' => return Some((&s[..p], &s[p + 1..], false)),
-      _ => p += 1,
+      _ => {
+        after_eq = false;
+        p += 1;
+      }
     }
   }
   None
 }
 
-/// Scans an HTML comment starting at `<!--`, returning its byte length including `-->` if closed.
+/// Scans an HTML comment starting at `<!--`, returning its byte length including `-->`, `--!>`,
+/// or abruptly-closed `<!-->` / `<!--->` per HTML5.
 pub fn scan_html_comment(src: &str) -> Option<usize> {
-  src.strip_prefix("<!--")?.find("-->").map(|end| end + 7)
+  let c = src.strip_prefix("<!--")?;
+  if c.starts_with('>') {
+    return Some(5);
+  }
+  if c.starts_with("->") {
+    return Some(6);
+  }
+  let normal = c.find("-->").map(|i| i + 3);
+  let bang = c[..normal.unwrap_or(c.len())].find("--!>").map(|i| i + 4);
+  bang.or(normal).map(|end| 4 + end)
 }
 
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
@@ -365,7 +420,8 @@ pub fn scan_markup_decl(src: &str) -> Option<usize> {
   }
 }
 
-/// Matches a closing tag `</\s*tag\s*>` at the start of `src` (ASCII case-insensitive), returning its byte length.
+/// Matches a closing tag `</\s*tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
+/// returning its byte length.
 pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
   let rest = src.strip_prefix("</")?;
   let lead = rest.len() - rest.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
@@ -374,8 +430,11 @@ pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
     return None;
   }
   let after_name = &after_ws[tag.len()..];
-  let trail = after_name.len() - after_name.trim_start_matches(|c: char| c.is_ascii_whitespace()).len();
-  after_name.as_bytes().get(trail).is_some_and(|&c| c == b'>').then_some(2 + lead + tag.len() + trail + 1)
+  match after_name.as_bytes().first()? {
+    b'>' => Some(2 + lead + tag.len() + 1),
+    b if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after_name.as_bytes()).map(|gt| 2 + lead + tag.len() + gt + 1),
+    _ => None,
+  }
 }
 
 /// Finds the first `</\s*tag\s*>` closing tag in `src`, returning `(start_offset, end_offset)`.

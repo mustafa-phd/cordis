@@ -37,6 +37,7 @@ mod imp {
   #[cfg(unix)]
   use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
   use std::{
+    collections::VecDeque,
     ffi::{OsStr, OsString},
     fs::{FileType, Metadata},
     io::{self, ErrorKind, SeekFrom},
@@ -593,7 +594,178 @@ mod imp {
     Ok(out)
   }
 
-  fn resolve_realpath_sync(path: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<Url> {
+  enum WalkComp {
+    Normal(OsString),
+    Parent,
+  }
+
+  fn push_target_front(queue: &mut VecDeque<WalkComp>, target: &Path, url: &Url) -> FsResult<()> {
+    let mut comps = Vec::new();
+    for c in target.components() {
+      match c {
+        Component::Normal(s) => comps.push(WalkComp::Normal(s.to_os_string())),
+        Component::ParentDir => comps.push(WalkComp::Parent),
+        Component::CurDir => {}
+        Component::RootDir | Component::Prefix(_) => return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement")),
+      }
+    }
+    for c in comps.into_iter().rev() {
+      queue.push_front(c);
+    }
+    Ok(())
+  }
+
+  fn resolve_realpath_confined(root: &Path, path: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<Url> {
+    let entry = to_entry(path);
+    let rel = clean_rel(root, &entry, url)?;
+    let root_dir = match open_root_strict(root, url, Op::Other) {
+      Ok(d) => d,
+      Err(e) if e.code == FsErrorCode::InterceptDenied => return Err(e),
+      Err(e) if e.code == FsErrorCode::NotADirectory => {
+        if rel.as_os_str().is_empty()
+          && !trailing
+          && let (Some(par), Some(name)) = (root.parent(), root.file_name())
+        {
+          let pdir = CapDir::open_ambient_dir(par, ambient_authority()).map_err(|err| map_conf_err(err, url, Op::Other))?;
+          let lmeta = pdir.symlink_metadata(name).map_err(|err| map_conf_err(err, url, Op::Other))?;
+          if lmeta.file_type().is_symlink() {
+            return Err(fserr(FsErrorCode::InterceptDenied, url, "confinement root is symlink"));
+          }
+          let mut c = std::fs::canonicalize(par).map_err(|err| map_conf_err(err, url, Op::Other))?;
+          c.push(decode_os(name, url)?);
+          return path_to_url(&c, false, url);
+        }
+        return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+      }
+      Err(e) if e.code == FsErrorCode::NotFound => {
+        let mut cur = root;
+        let mut root_missing = Vec::new();
+        while let Err(err) = std::fs::symlink_metadata(cur) {
+          if err.kind() == ErrorKind::NotFound {
+            let Some(name) = cur.file_name() else {
+              return Err(fserr(FsErrorCode::NotFound, url, "no existing ancestor"));
+            };
+            root_missing.push(name);
+            cur = cur.parent().ok_or_else(|| fserr(FsErrorCode::NotFound, url, "no existing ancestor"))?;
+          } else {
+            return Err(map_conf_err(err, url, Op::Other));
+          }
+        }
+        if root_missing.is_empty() {
+          return Err(e);
+        }
+        let rel_count = rel.components().count();
+        if !deep_missing && root_missing.len() + rel_count > 1 {
+          return Err(fserr(FsErrorCode::NotFound, url, "not found"));
+        }
+        let meta = std::fs::metadata(cur).map_err(|err| map_conf_err(err, url, Op::Other))?;
+        if !meta.is_dir() {
+          return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+        }
+        let mut c = std::fs::canonicalize(cur).map_err(|err| map_conf_err(err, url, Op::Other))?;
+        for seg in root_missing.into_iter().rev() {
+          c.push(decode_os(seg, url)?);
+        }
+        for seg in rel.components() {
+          if let Component::Normal(s) = seg {
+            c.push(decode_os(s, url)?);
+          }
+        }
+        return path_to_url(&c, trailing, url);
+      }
+      Err(e) => return Err(e),
+    };
+
+    let canon_root = std::fs::canonicalize(root).map_err(|e| map_conf_err(e, url, Op::Other))?;
+    #[cfg(unix)]
+    {
+      let dmeta = root_dir.dir_metadata().map_err(|e| map_conf_err(e, url, Op::Other))?;
+      let cmeta = std::fs::symlink_metadata(&canon_root).map_err(|e| map_conf_err(e, url, Op::Other))?;
+      if dmeta.dev() != cmeta.dev() || dmeta.ino() != cmeta.ino() {
+        return Err(fserr(FsErrorCode::InterceptDenied, url, "confinement root changed"));
+      }
+    }
+
+    let mut queue: VecDeque<WalkComp> = rel
+      .components()
+      .filter_map(|c| match c {
+        Component::Normal(s) => Some(WalkComp::Normal(s.to_os_string())),
+        _ => None,
+      })
+      .collect();
+    let (mut cur_rel, mut dir_flag, mut links) = (PathBuf::new(), trailing, 0usize);
+
+    while let Some(comp) = queue.pop_front() {
+      match comp {
+        WalkComp::Parent => {
+          if !cur_rel.pop() {
+            return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
+          }
+        }
+        WalkComp::Normal(seg) => {
+          cur_rel.push(&seg);
+          match root_dir.symlink_metadata(&cur_rel) {
+            Ok(m) if m.file_type().is_symlink() => {
+              if links >= MAX_LINKS {
+                return Err(fserr(FsErrorCode::InvalidPath, url, "too many symlinks"));
+              }
+              links += 1;
+              let target = root_dir.read_link_contents(&cur_rel).map_err(|e| map_conf_err(e, url, Op::Other))?;
+              let t_str = decode_os(target.as_os_str(), url)?;
+              if queue.is_empty() && (t_str.ends_with('/') || (cfg!(windows) && t_str.ends_with('\\'))) {
+                dir_flag = true;
+              }
+              cur_rel.pop();
+              if target.is_absolute() {
+                let stripped = target.strip_prefix(&canon_root).or_else(|_| target.strip_prefix(root)).map_err(|_| fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"))?;
+                cur_rel.clear();
+                push_target_front(&mut queue, stripped, url)?;
+              } else {
+                push_target_front(&mut queue, &target, url)?;
+              }
+            }
+            Ok(m) => {
+              if queue.is_empty() {
+                if dir_flag && !m.is_dir() {
+                  return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+                }
+                return path_to_url(&canon_root.join(&cur_rel), false, url);
+              }
+              if !m.is_dir() {
+                return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+              }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+              if !deep_missing {
+                if !queue.is_empty() {
+                  return Err(map_conf_err(e, url, Op::Other));
+                }
+                return path_to_url(&canon_root.join(&cur_rel), dir_flag, url);
+              }
+              for rem in queue {
+                match rem {
+                  WalkComp::Normal(s) => cur_rel.push(decode_os(&s, url)?),
+                  WalkComp::Parent => {
+                    if !cur_rel.pop() {
+                      return Err(fserr(FsErrorCode::InterceptDenied, url, "escapes confinement"));
+                    }
+                  }
+                }
+              }
+              return path_to_url(&canon_root.join(&cur_rel), dir_flag, url);
+            }
+            Err(e) => return Err(map_conf_err(e, url, Op::Other)),
+          }
+        }
+      }
+    }
+    path_to_url(&canon_root.join(&cur_rel), false, url)
+  }
+
+  fn resolve_realpath_sync(path: &Path, trailing: bool, root: Option<&Path>, url: &Url, deep_missing: bool) -> FsResult<Url> {
+    if let Some(rp) = root {
+      return resolve_realpath_confined(rp, path, trailing, url, deep_missing);
+    }
     let me = |e| io_err(e, url, Op::Other);
     if let Ok(c) = std::fs::canonicalize(path) {
       if trailing && !std::fs::metadata(&c).map_err(me)?.is_dir() {
@@ -665,7 +837,8 @@ mod imp {
         Ok(v) => v,
         Err(e) => return Some(Err(e)),
       };
-      Some(resolve_realpath_sync(&p, t, url, true))
+      let root = current_local_confinement().primary;
+      Some(resolve_realpath_sync(&p, t, root.as_deref(), url, true))
     }
     fn resolve_policy_url(&self, url: Url) -> BoxFuture<'_, Option<FsResult<Url>>> {
       Box::pin(async move {
@@ -673,8 +846,8 @@ mod imp {
           Ok(v) => v,
           Err(e) => return Some(Err(e)),
         };
-        let u = url.clone();
-        Some(spawn_fs(&url, move || resolve_realpath_sync(&p, t, &u, true)).await)
+        let (root, u) = (current_local_confinement().primary, url.clone());
+        Some(spawn_fs(&url, move || resolve_realpath_sync(&p, t, root.as_deref(), &u, true)).await)
       })
     }
     fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
@@ -830,8 +1003,8 @@ mod imp {
     }
     fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
       Box::pin(async move {
-        let ((p, t), u) = (to_path(&url)?, url.clone());
-        Ok(RealpathResult { url: spawn_fs(&url, move || resolve_realpath_sync(&p, t, &u, false)).await? })
+        let ((p, t), root, u) = (to_path(&url)?, current_local_confinement().primary, url.clone());
+        Ok(RealpathResult { url: spawn_fs(&url, move || resolve_realpath_sync(&p, t, root.as_deref(), &u, false)).await? })
       })
     }
     fn resolve_and_stat(&self, url: Url, follow: bool) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
@@ -859,15 +1032,17 @@ mod imp {
     let (p, t) = to_path(url)?;
     let fl = follow || t;
     let canonical = if fl {
-      resolve_realpath_sync(&p, t, url, false)?
+      resolve_realpath_sync(&p, t, root, url, false)?
     } else {
       let e = to_entry(&p);
-      if let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
-        let (mut c, _) = to_path(&resolve_realpath_sync(par, false, url, true)?)?;
+      if root.is_some_and(|rp| rp == e) {
+        resolve_realpath_sync(&p, false, root, url, false)?
+      } else if let (Some(par), Some(leaf)) = (e.parent(), e.file_name()) {
+        let (mut c, _) = to_path(&resolve_realpath_sync(par, false, root, url, true)?)?;
         c.push(decode_os(leaf, url)?);
         path_to_url(&c, false, url)?
       } else {
-        resolve_realpath_sync(&p, false, url, false)?
+        resolve_realpath_sync(&p, false, root, url, false)?
       }
     };
     let (cp, _) = to_path(&canonical)?;

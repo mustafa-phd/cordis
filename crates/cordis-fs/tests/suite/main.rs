@@ -21,6 +21,8 @@ mod local_conformance;
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
 mod local_ops_tests;
 #[cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
+mod local_realpath_confinement_tests;
+#[cfg(all(feature = "local", unix, not(target_arch = "wasm32")))]
 mod local_security_tests;
 #[cfg(all(feature = "local", not(target_arch = "wasm32")))]
 mod local_watcher_tests;

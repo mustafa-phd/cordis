@@ -30,6 +30,8 @@ mod pinned_direct_pool;
 #[cfg(not(target_arch = "wasm32"))]
 mod proxy;
 #[cfg(not(target_arch = "wasm32"))]
+mod proxy_framing_security;
+#[cfg(not(target_arch = "wasm32"))]
 mod proxy_security_perf;
 #[cfg(not(target_arch = "wasm32"))]
 mod request_builder;
