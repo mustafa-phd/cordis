@@ -20,6 +20,7 @@ fn pinned_fetch_init(pinned_addrs: Vec<SocketAddr>, block_private_ips: bool, kee
     connect_timeout: Some(2_000),
     headers_timeout: Some(2_000),
     body_timeout: None,
+    max_body_bytes: None,
     signal: None,
     pinned_addrs: Some(pinned_addrs),
     block_private_ips,

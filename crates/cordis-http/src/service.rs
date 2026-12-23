@@ -17,8 +17,9 @@ use url::Url;
 use crate::body::{AUTO_ACCEPT_ENCODING, DecodedValue, HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
 use crate::config::cookie::CookieStore;
 use crate::config::{
-  HeaderPatch, HttpConfig, HttpIntercept, ProxyConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResponseType, RetryConfig, compute_backoff_delay, default_validate_status,
-  merge_headers, parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url, validate_http_config,
+  CompiledProxy, ConfigValidationError, HeaderPatch, HttpConfig, HttpIntercept, ProxyConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, ResolvedRetryPolicy, ResponseType, RetryConfig,
+  compute_backoff_delay, default_validate_status, merge_headers, parse_retry_after, redirect_changes_host_or_port, resolve_retry_policy, resolve_url, sanitize_parsed_url, sanitize_url,
+  validate_and_compile_proxy,
 };
 use crate::ssrf::SSRF_BLOCKED_PREFIX;
 use crate::transport::HttpTransport;
@@ -37,6 +38,19 @@ pub fn default_transport() -> Arc<dyn HttpTransport> {
   return Arc::new(crate::transport::WasmStubTransport);
 }
 
+struct CompiledHttpConfig {
+  config: HttpConfig,
+  proxy: Option<CompiledProxy>,
+  retry: Option<ResolvedRetryPolicy>,
+}
+impl CompiledHttpConfig {
+  fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
+    let proxy = validate_and_compile_proxy(&config)?;
+    let retry = config.retry.as_ref().map(resolve_retry_policy);
+    Ok(Arc::new(Self { config, proxy, retry }))
+  }
+}
+
 struct HttpShared {
   transport: Arc<dyn HttpTransport>,
   fs: Option<Fs>,
@@ -47,6 +61,7 @@ struct HttpShared {
 pub struct Http {
   ctx: Context,
   config: HttpConfig,
+  compiled: Result<Arc<CompiledHttpConfig>, ConfigValidationError>,
   shared: Arc<HttpShared>,
 }
 impl fmt::Debug for Http {
@@ -78,10 +93,16 @@ impl Http {
     &self.config
   }
   pub fn for_context(&self, ctx: &Context) -> Self {
-    Self { ctx: ctx.use_site(), config: self.config.clone(), shared: Arc::clone(&self.shared) }
+    let mut out = Self { ctx: ctx.use_site(), config: self.config.clone(), compiled: self.compiled.clone(), shared: Arc::clone(&self.shared) };
+    let resolved = cordis_core::Service::resolve_intercept(&out, &out.ctx);
+    out.compiled = CompiledHttpConfig::compile(resolved);
+    out
   }
   pub fn extend(&self, config: HttpConfig) -> Self {
-    Self { ctx: self.ctx.clone(), config: self.config.merge(&config), shared: Arc::clone(&self.shared) }
+    let mut out = Self { ctx: self.ctx.clone(), config: self.config.merge(&config), compiled: self.compiled.clone(), shared: Arc::clone(&self.shared) };
+    let resolved = cordis_core::Service::resolve_intercept(&out, &out.ctx);
+    out.compiled = CompiledHttpConfig::compile(resolved);
+    out
   }
   pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig {
     let merged = cordis_core::Service::resolve_intercept(self, &self.ctx);
@@ -91,8 +112,12 @@ impl Http {
     RequestBuilder { http: self, method: method.into(), url: url.into(), req: RequestConfig::default(), build_err: None }
   }
   fn register_inner(ctx: &Context, config: HttpConfig, fs: Option<Fs>, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    validate_http_config(&config).map_err(|e| CoreError::custom(e.to_string()))?;
-    let svc = Self { ctx: ctx.clone(), config, shared: Arc::new(HttpShared { transport, fs, decoders: RwLock::new(HashMap::new()) }) };
+    let compiled = CompiledHttpConfig::compile(config.clone()).map_err(|e| CoreError::custom(e.to_string()))?;
+    let mut svc = Self { ctx: ctx.clone(), config, compiled: Ok(compiled), shared: Arc::new(HttpShared { transport, fs, decoders: RwLock::new(HashMap::new()) }) };
+    let resolved = cordis_core::Service::resolve_intercept(&svc, &svc.ctx);
+    if resolved != svc.config {
+      svc.compiled = CompiledHttpConfig::compile(resolved);
+    }
     ctx.services().provide(Arc::new(svc.clone()))?;
     let tr = Arc::clone(&svc.shared.transport);
     let _ = ctx.fiber().effect(
@@ -142,13 +167,18 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let resolved_cfg = self.resolve_config(Some(&req_cfg.config));
-    validate_http_config(&resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?;
+    let compiled = if req_cfg.config.is_empty() {
+      self.compiled.clone().map_err(|e| HttpError::config_error(e.to_string()))?
+    } else {
+      let resolved_cfg = self.resolve_config(Some(&req_cfg.config));
+      CompiledHttpConfig::compile(resolved_cfg).map_err(|e| HttpError::config_error(e.to_string()))?
+    };
+    let resolved_cfg = &compiled.config;
     let target = resolve_url(url, resolved_cfg.base_url.as_deref(), &req_cfg.params)?;
     check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
     let (overall_sig, mut overall_guard) = compose_signal(resolved_cfg.timeout, req_cfg.signal.as_ref());
-    let policy = resolved_cfg.retry.as_ref().map(resolve_retry_policy);
-    let max_retries = policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let policy = compiled.retry.as_ref();
+    let max_retries = policy.filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let mut attempt = 0u32;
     loop {
       check_abort(overall_sig.as_ref(), &method, target.as_str())?;
@@ -157,8 +187,8 @@ impl Http {
       } else {
         body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))?
       };
-      let res = self.fetch_single_attempt(&method, &target, attempt_body, &resolved_cfg, &req_cfg, overall_sig.as_ref()).await;
-      let Some(p) = policy.as_ref().filter(|_| attempt < max_retries) else {
+      let res = self.fetch_single_attempt(&method, &target, attempt_body, &compiled, &req_cfg, overall_sig.as_ref()).await;
+      let Some(p) = policy.filter(|_| attempt < max_retries) else {
         return attach_guard(res, overall_guard.take());
       };
       let wait = match &res {
@@ -176,8 +206,9 @@ impl Http {
     }
   }
   async fn fetch_single_attempt(
-    &self, method: &str, initial_url: &Url, initial_body: RequestBody, cfg: &HttpConfig, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
+    &self, method: &str, initial_url: &Url, initial_body: RequestBody, compiled: &Arc<CompiledHttpConfig>, req_cfg: &RequestConfig, overall_sig: Option<&AbortSignal>,
   ) -> Result<HttpResponse, HttpError> {
+    let cfg = &compiled.config;
     let mut cur_headers = merge_headers([&cfg.headers]);
     if let Some(ct) = initial_body.default_content_type()
       && !cur_headers.contains("content-type")
@@ -200,6 +231,7 @@ impl Http {
       connect_timeout: cfg.connect_timeout.or(cfg.timeout),
       headers_timeout: cfg.headers_timeout.or(cfg.timeout),
       body_timeout: cfg.body_timeout.or(cfg.timeout),
+      max_body_bytes: max_body,
       signal: overall_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.clone(),
       block_private_ips: cfg.block_private_ips.unwrap_or(false),
@@ -208,14 +240,14 @@ impl Http {
       proxy: None,
     };
     let payload = Arc::new(HttpFetchPayload { url: initial_url.clone(), init: Mutex::new(base_init), config: cfg.clone() });
-    let (p_in, http, cfg_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), cfg.clone(), overall_sig.cloned(), req_cfg.on_redirect.clone());
+    let (p_in, http, compiled_c, req_sig, on_redirect) = (Arc::clone(&payload), self.clone(), Arc::clone(compiled), overall_sig.cloned(), req_cfg.on_redirect.clone());
     self
       .ctx
       .events()
       .cascade_async::<HttpFetchEvent, _>(payload, move || {
         Box::pin(async move {
           let mut init = p_in.init();
-          let (mut cur_url, mut cur_headers, mut hops, cookies) = (p_in.url.clone(), init.headers.clone(), 0usize, cfg_c.cookie_store.as_deref());
+          let (mut cur_url, mut cur_headers, mut hops, cookies) = (p_in.url.clone(), init.headers.clone(), 0usize, compiled_c.config.cookie_store.as_deref());
           let res: Result<HttpResponse, HttpError> = async {
             loop {
               check_abort(req_sig.as_ref(), &init.method, cur_url.as_str())?;
@@ -228,10 +260,7 @@ impl Http {
                 hop_headers.set("cookie", h);
               }
               (init.headers, init.signal) = (hop_headers, req_sig.clone());
-              init.proxy = match cfg_c.proxy.as_ref() {
-                Some(proxy_cfg) => proxy_cfg.resolve_for(&cur_url)?,
-                None => None,
-              };
+              init.proxy = compiled_c.proxy.as_ref().and_then(|p| p.resolve_for(&cur_url));
               if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
                 return Err(HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} disallowed scheme '{}'", cur_url.scheme())));
               }

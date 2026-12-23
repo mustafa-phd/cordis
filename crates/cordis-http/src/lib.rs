@@ -94,6 +94,12 @@ impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
     self.entries[idx].as_ref().map(|e| &e.val)
   }
 
+  pub fn get_mut(&mut self, k: &K) -> Option<&mut V> {
+    let idx = *self.map.get(k)?;
+    self.move_to_tail(idx);
+    self.entries[idx].as_mut().map(|e| &mut e.val)
+  }
+
   pub fn drain_all(&mut self) -> Vec<V> {
     self.map.clear();
     self.free.clear();

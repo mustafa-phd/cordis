@@ -19,6 +19,7 @@ mod allow_loopback {
       connect_timeout: Some(2_000),
       headers_timeout: Some(2_000),
       body_timeout: None,
+      max_body_bytes: None,
       signal: None,
       pinned_addrs,
       block_private_ips,
