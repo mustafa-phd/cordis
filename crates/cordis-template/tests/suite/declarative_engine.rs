@@ -5,8 +5,8 @@ use std::sync::{
 };
 
 use cordis_template::{
-  BinOp, CompiledTemplate, ComponentLibrary, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler, TemplateError, TemplateValue,
-  VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
+  BinOp, CompiledTemplate, ComponentLibrary, DEFAULT_MAX_JSON_DEPTH, EscapeContext, Expr, HostRegistry, IrOp, PropSchema, RenderContext, SourceSpan, TEMPLATE_HASH_DOMAIN, TemplateCompiler,
+  TemplateError, TemplateValue, VmBudget, VmErrorKind, VmLimits, eval_expression, render_stream, render_to_string, render_to_string_async, split_frontmatter,
 };
 
 use crate::common::{collect_stream, compile, ctx_with_components, props, render, render_all_modes};
@@ -647,6 +647,254 @@ fn to_json_string_handles_numbers_nesting_and_deterministic_key_order() {
   let expected = r#"{"alpha":[1,[null,2.5]],"mid":{"a":"one","b":"two"},"zeta":false}"#;
   assert_eq!(nested.to_json_string(), expected);
   assert_eq!(nested.to_string(), expected);
+}
+
+fn drop_template_value_iteratively(root: TemplateValue) {
+  let mut stack = vec![root];
+  while let Some(node) = stack.pop() {
+    match node {
+      TemplateValue::List(xs) => stack.extend(xs),
+      TemplateValue::Map(m) => stack.extend(m.into_values()),
+      _ => {}
+    }
+  }
+}
+
+fn assert_valid_json(input: &str) -> usize {
+  let bytes = input.as_bytes();
+  let mut pos = 0usize;
+  let parse_string = |p: &mut usize| {
+    assert_eq!(bytes.get(*p), Some(&b'"'), "expected '\"' at {p}");
+    *p += 1;
+    while let Some(&b) = bytes.get(*p) {
+      *p += 1;
+      match b {
+        b'"' => return,
+        b'\\' => {
+          let esc = *bytes.get(*p).expect("unterminated escape");
+          *p += 1;
+          match esc {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+            b'u' => {
+              let hex = bytes.get(*p..*p + 4).expect("short \\u escape");
+              assert!(hex.iter().all(u8::is_ascii_hexdigit), "invalid \\u escape");
+              *p += 4;
+            }
+            other => panic!("invalid escape byte 0x{other:02x}"),
+          }
+        }
+        0x00..=0x1F => panic!("unescaped control byte 0x{b:02x}"),
+        _ => {}
+      }
+    }
+    panic!("unterminated JSON string");
+  };
+
+  let mut containers: Vec<u8> = Vec::new();
+  let mut max_depth = 0usize;
+  loop {
+    let b = *bytes.get(pos).unwrap_or_else(|| panic!("unexpected EOF at {pos}"));
+    match b {
+      b'[' => {
+        pos += 1;
+        containers.push(b']');
+        max_depth = max_depth.max(containers.len());
+        if bytes.get(pos) == Some(&b']') {
+          pos += 1;
+          containers.pop();
+        } else {
+          continue;
+        }
+      }
+      b'{' => {
+        pos += 1;
+        containers.push(b'}');
+        max_depth = max_depth.max(containers.len());
+        if bytes.get(pos) == Some(&b'}') {
+          pos += 1;
+          containers.pop();
+        } else {
+          parse_string(&mut pos);
+          assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' at {pos}");
+          pos += 1;
+          continue;
+        }
+      }
+      b'"' => parse_string(&mut pos),
+      b't' => {
+        assert_eq!(bytes.get(pos..pos + 4), Some(b"true".as_slice()), "invalid literal at {pos}");
+        pos += 4;
+      }
+      b'f' => {
+        assert_eq!(bytes.get(pos..pos + 5), Some(b"false".as_slice()), "invalid literal at {pos}");
+        pos += 5;
+      }
+      b'n' => {
+        assert_eq!(bytes.get(pos..pos + 4), Some(b"null".as_slice()), "invalid literal at {pos}");
+        pos += 4;
+      }
+      b'-' | b'0'..=b'9' => {
+        if bytes.get(pos) == Some(&b'-') {
+          pos += 1;
+        }
+        match bytes.get(pos) {
+          Some(&b'0') => pos += 1,
+          Some(b'1'..=b'9') => {
+            pos += 1;
+            while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+              pos += 1;
+            }
+          }
+          _ => panic!("invalid number at {pos}"),
+        }
+        if bytes.get(pos) == Some(&b'.') {
+          pos += 1;
+          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid fraction at {pos}");
+          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+        }
+        if matches!(bytes.get(pos), Some(b'e' | b'E')) {
+          pos += 1;
+          if matches!(bytes.get(pos), Some(b'+' | b'-')) {
+            pos += 1;
+          }
+          assert!(matches!(bytes.get(pos), Some(b'0'..=b'9')), "invalid exponent at {pos}");
+          while matches!(bytes.get(pos), Some(b'0'..=b'9')) {
+            pos += 1;
+          }
+        }
+      }
+      other => panic!("unexpected JSON byte 0x{other:02x} at {pos}"),
+    }
+
+    loop {
+      let Some(&close) = containers.last() else {
+        assert_eq!(pos, bytes.len(), "trailing JSON bytes at {pos}");
+        return max_depth;
+      };
+      match bytes.get(pos) {
+        Some(&c) if c == close => {
+          pos += 1;
+          containers.pop();
+        }
+        Some(&b',') => {
+          pos += 1;
+          if close == b'}' {
+            parse_string(&mut pos);
+            assert_eq!(bytes.get(pos), Some(&b':'), "expected ':' after key at {pos}");
+            pos += 1;
+          }
+          break;
+        }
+        other => panic!("expected ',' or '{}' at {pos}, got {other:?}", char::from(close)),
+      }
+    }
+  }
+}
+
+fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
+  let mut cur = leaf;
+  for _ in 0..depth {
+    cur = TemplateValue::List(vec![cur]);
+  }
+  cur
+}
+
+fn build_nested_map(depth: usize, leaf: TemplateValue) -> TemplateValue {
+  let mut cur = leaf;
+  for _ in 0..depth {
+    let mut m = HashMap::with_capacity(1);
+    m.insert("k".to_owned(), cur);
+    cur = TemplateValue::Map(m);
+  }
+  cur
+}
+
+#[test]
+fn to_json_string_respects_exact_depth_limit_for_lists_and_maps() {
+  let exact_list = build_nested_list(DEFAULT_MAX_JSON_DEPTH, TemplateValue::Int(42));
+  let exact_list_json = exact_list.to_json_string();
+  assert_eq!(exact_list_json, format!("{}42{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&exact_list_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(exact_list);
+
+  let over_list = build_nested_list(DEFAULT_MAX_JSON_DEPTH + 1, TemplateValue::Int(42));
+  let over_list_json = over_list.to_json_string();
+  assert_eq!(over_list_json, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&over_list_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(over_list);
+
+  let exact_map = build_nested_map(DEFAULT_MAX_JSON_DEPTH, TemplateValue::String("ok".into()));
+  let exact_map_json = exact_map.to_json_string();
+  assert_eq!(exact_map_json, format!(r#"{}"ok"{}"#, r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&exact_map_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(exact_map);
+
+  let over_map = build_nested_map(DEFAULT_MAX_JSON_DEPTH + 1, TemplateValue::String("ok".into()));
+  let over_map_json = over_map.to_json_string();
+  assert_eq!(over_map_json, format!("{}null{}", r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+  assert_eq!(assert_valid_json(&over_map_json), DEFAULT_MAX_JSON_DEPTH);
+  drop_template_value_iteratively(over_map);
+}
+
+#[test]
+fn to_json_string_handles_deeply_nested_dos_trees_without_stack_overflow() {
+  let handle = std::thread::Builder::new()
+    .name("json-depth-guard-test".to_owned())
+    .stack_size(256 * 1024)
+    .spawn(|| {
+      const DOS_DEPTH: usize = 10_000;
+
+      // 1. Deeply nested List chain.
+      let deep_list = build_nested_list(DOS_DEPTH, TemplateValue::Int(1));
+      let list_json = deep_list.to_json_string();
+      assert_eq!(list_json, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&list_json), DEFAULT_MAX_JSON_DEPTH);
+      drop_template_value_iteratively(deep_list);
+
+      // 2. Deeply nested Map chain.
+      let deep_map = build_nested_map(DOS_DEPTH, TemplateValue::Bool(true));
+      let map_json = deep_map.to_json_string();
+      assert_eq!(map_json, format!("{}null{}", r#"{"k":"#.repeat(DEFAULT_MAX_JSON_DEPTH), "}".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&map_json), DEFAULT_MAX_JSON_DEPTH);
+      drop_template_value_iteratively(deep_map);
+
+      // 3. Alternating Map/List chain with sibling entries before and after the deep child.
+      let mut mixed = TemplateValue::String("leaf".into());
+      for level in 0..5_000usize {
+        mixed = if level % 2 == 0 {
+          TemplateValue::List(vec![TemplateValue::Int(0), mixed, TemplateValue::Bool(true)])
+        } else {
+          let mut m = HashMap::with_capacity(3);
+          m.insert("a".to_owned(), TemplateValue::Int(1));
+          m.insert("b".to_owned(), mixed);
+          m.insert("c".to_owned(), TemplateValue::String("x".into()));
+          TemplateValue::Map(m)
+        };
+      }
+      let mixed_json = mixed.to_json_string();
+      assert_eq!(mixed_json, mixed.to_string());
+      assert_eq!(assert_valid_json(&mixed_json), DEFAULT_MAX_JSON_DEPTH);
+      assert!(mixed_json.contains("null"), "expected depth truncation to emit null");
+      drop_template_value_iteratively(mixed);
+
+      // 4. End-to-end template rendering path with deeply nested prop.
+      let tpl = compile("{@html data}");
+      let mut ctx = RenderContext::new();
+      ctx.limits.max_allocations = 1_000_000;
+      let mut p = HashMap::with_capacity(1);
+      p.insert("data".to_owned(), build_nested_list(DOS_DEPTH, TemplateValue::Int(7)));
+      let rendered = render_to_string(&tpl, &p, &ctx).unwrap();
+      assert_eq!(rendered, format!("{}null{}", "[".repeat(DEFAULT_MAX_JSON_DEPTH), "]".repeat(DEFAULT_MAX_JSON_DEPTH)));
+      assert_eq!(assert_valid_json(&rendered), DEFAULT_MAX_JSON_DEPTH);
+      for v in p.into_values() {
+        drop_template_value_iteratively(v);
+      }
+    })
+    .expect("spawn bounded-stack thread");
+
+  handle.join().expect("deep-nesting JSON test thread panicked");
 }
 
 #[tokio::test]
