@@ -39,13 +39,6 @@ mod state_cell {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn reset() {
-  state_cell::with_state(|state| {
-    *state = RuntimeState::new();
-  });
-}
-
 /// Logs a message to the host log sink.
 pub fn log(level: HostLogLevel, message: &str) {
   host::log(level, message);

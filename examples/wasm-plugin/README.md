@@ -10,7 +10,7 @@ Cordis enforces a **WASM-only plugin policy**: plugins compile to WebAssembly Co
 
 ## Build and Test
 
-Run native Rust unit tests (including `cordis_package_sdk::testing::TestHarness` lifecycle round-trip tests):
+Run native Rust unit tests:
 
 ```bash
 cargo test --locked --manifest-path examples/wasm-plugin/Cargo.toml --all-targets
