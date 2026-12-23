@@ -165,11 +165,11 @@ async fn sanitizes_url_srcset_unquoted_and_forbidden_attributes_across_render_mo
 fn skips_html_comments_declarations_and_raw_text_elements() {
   let src = concat!(
     "<!DOCTYPE html>", "<!-- {missing()} <MissingComp /> -->", "<![CDATA[{raw}]]>", "<?xml version=\"1.0\"?>", "<style>body { color: red; }</STYLE>", "<script>const x = { a: 1 };</SCRIPT>",
-    "<script src=\"app.js\" />", "<textarea>{not_expr}</textarea>", "<title>{not_expr}</title>", "<p>{msg}</p>",
+    "<script src=\"app.js\"></script>", "<textarea>{not_expr}</textarea>", "<title>{not_expr}</title>", "<p>{msg}</p>",
   );
   let html = render(src, &props([("msg", TemplateValue::from("ok"))]), &RenderContext::new()).unwrap();
   for expected in [
-    "<!-- {missing()} <MissingComp /> -->", "<style>body { color: red; }</STYLE>", "<script>const x = { a: 1 };</SCRIPT>", "<script src=\"app.js\" />", "<textarea>{not_expr}</textarea>",
+    "<!-- {missing()} <MissingComp /> -->", "<style>body { color: red; }</STYLE>", "<script>const x = { a: 1 };</SCRIPT>", "<script src=\"app.js\"></script>", "<textarea>{not_expr}</textarea>",
     "<title>{not_expr}</title>",
   ] {
     assert!(html.contains(expected));
@@ -935,4 +935,39 @@ async fn scans_script_raw_text_across_html5_escaped_and_double_escaped_comments(
       "expected unclosed raw-text Parse error on line 2 for `{unclosed}`, got {err:?}",
     );
   }
+}
+
+#[tokio::test]
+async fn enforces_html5_raw_text_self_closing_xmp_noembed_noframes_plaintext_and_preserves_iframe_noscript_sanitization() {
+  let ctx = RenderContext::new();
+  let p = props([("msg", TemplateValue::from("ok")), ("bad", TemplateValue::from("javascript:alert(1)")), ("doc", TemplateValue::from("<script>alert(1)</script>"))]);
+
+  // 1. Self-closing raw-text tags cannot close early in HTML5: without a closing tag they fail with Parse error.
+  for bad in ["line1\n<script src=\"app.js\" />", "line1\n<style/>", "line1\n<textarea />", "line1\n<title/>", "line1\n<xmp />", "line1\n<noembed />", "line1\n<noframes />"] {
+    let err = TemplateCompiler::new().compile(bad).unwrap_err();
+    assert!(
+      matches!(err, TemplateError::Parse { ref message, span } if span.line == 2 && message.contains("unclosed") && message.contains("raw-text element")),
+      "expected unclosed raw-text Parse error for `{bad}`, got {err:?}",
+    );
+  }
+
+  // 2. Self-closing raw-text start tag followed by raw body and real close tag compiles verbatim without evaluating `{msg}`.
+  let self_close_body = "<script/>const x = { msg };</script><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(self_close_body), &p, &ctx).await, "<script/>const x = { msg };</script><p>ok</p>");
+
+  // 3. `xmp`, `noembed`, and `noframes` scan verbatim (case-insensitive) until matching close tags.
+  let legacy_raw = "<xmp><div {bad}>raw</div></XMP><noembed>{missing()} <!--</noembed><NoFrames><a {bad}></NOFRAMES><p>{msg}</p>";
+  assert_eq!(render_all_modes(&compile(legacy_raw), &p, &ctx).await, "<xmp><div {bad}>raw</div></XMP><noembed>{missing()} <!--</noembed><NoFrames><a {bad}></NOFRAMES><p>ok</p>");
+
+  // 4. `plaintext` consumes everything to EOF verbatim without requiring a closing tag.
+  let pt = "<p>{msg}</p><PLAINTEXT>{not_expr}</plaintext><div>unclosed";
+  assert_eq!(render_all_modes(&compile(pt), &p, &ctx).await, "<p>ok</p><PLAINTEXT>{not_expr}</plaintext><div>unclosed");
+
+  // Outer block opened before `<plaintext>` fails as unclosed because `<plaintext>` consumes to EOF.
+  let pt_in_block = "{#if true}<plaintext>{/if}";
+  assert!(matches!(TemplateCompiler::new().compile(pt_in_block), Err(TemplateError::Parse { ref message, .. }) if message.contains("unclosed")));
+
+  // 5. `iframe` and `noscript` stay on normal start-tag attribute scanning so `src`/`srcdoc`/`href` are sanitized.
+  let safe_html = render_all_modes(&compile("<iframe src={bad} srcdoc={doc}></iframe><noscript><a href={bad}>x</a></noscript>"), &p, &ctx).await;
+  assert_eq!(safe_html, "<iframe src=\"about:blank\"></iframe><noscript><a href=\"about:blank\">x</a></noscript>");
 }
