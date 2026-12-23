@@ -422,3 +422,79 @@ async fn server_routes_render_templates_with_nested_child_components() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn cached_component_graph_reuses_arc_in_steady_state_and_invalidates_on_mutations() {
+  use std::sync::Arc;
+
+  let svc = TemplateService::new();
+  svc.register_template("components/Chip.cordis", "<i>{label}</i>").unwrap();
+  svc.register_template("components/Panel.cordis", "---\nimport Chip from \"./Chip.cordis\";\n---\n<div><Chip label={tag} /><slot /></div>").unwrap();
+  svc.register_template("pages/App.cordis", "---\nimport Panel from \"../components/Panel.cordis\";\n---\n<main><Panel tag={tag}>{body}</Panel></main>").unwrap();
+  svc.register_template("pages/Standalone.cordis", "<p>{body}</p>").unwrap();
+
+  let p = props([("tag", TemplateValue::from("v1")), ("body", TemplateValue::from("hi"))]);
+
+  // Steady-state cached graph reuse across repeated buffered, streaming, and render_context calls.
+  let rc1 = svc.render_context_for("pages/App.cordis");
+  let rc2 = svc.render_context_for("pages/App.cordis");
+  assert!(Arc::ptr_eq(&rc1.components, &rc2.components), "steady-state render_context_for should reuse cached Arc<ComponentLibrary>");
+
+  let all1 = svc.render_context();
+  let all2 = svc.render_context();
+  assert!(Arc::ptr_eq(&all1.components, &all2.components), "steady-state render_context should reuse cached Arc<ComponentLibrary>");
+
+  let standalone_rc1 = svc.render_context_for("pages/Standalone.cordis");
+  for _ in 0..5 {
+    assert_eq!(svc.render("pages/App.cordis", &p).unwrap().html, "<main><div><i>v1</i>hi</div></main>");
+    assert_eq!(collect_stream(svc.render_stream("pages/App.cordis", &p).unwrap()).await, "<main><div><i>v1</i>hi</div></main>");
+  }
+
+  // Updating a transitive component via register_template invalidates App's graph but preserves unrelated Standalone.
+  svc.register_template("components/Chip.cordis", "<b>{label}</b>").unwrap();
+  let rc3 = svc.render_context_for("pages/App.cordis");
+  assert!(!Arc::ptr_eq(&rc1.components, &rc3.components), "modifying transitive component must invalidate cached graph");
+  let standalone_rc2 = svc.render_context_for("pages/Standalone.cordis");
+  assert!(Arc::ptr_eq(&standalone_rc1.components, &standalone_rc2.components), "unrelated template graph should remain cached");
+  assert_eq!(svc.render("pages/App.cordis", &p).unwrap().html, "<main><div><b>v1</b>hi</div></main>");
+  assert_eq!(collect_stream(svc.render_stream("pages/App.cordis", &p).unwrap()).await, "<main><div><b>v1</b>hi</div></main>");
+
+  // Adding a previously missing imported component invalidates its importer's cached graph.
+  svc.register_template("pages/Late.cordis", "---\nimport LateChild from \"../components/LateChild.cordis\";\n---\n<LateChild />").unwrap();
+  assert!(matches!(svc.render("pages/Late.cordis", &HashMap::new()), Err(TemplateError::Render(_))));
+  svc.register_template("components/LateChild.cordis", "<span>arrived</span>").unwrap();
+  assert_eq!(svc.render("pages/Late.cordis", &HashMap::new()).unwrap().html, "<span>arrived</span>");
+  assert_eq!(collect_stream(svc.render_stream("pages/Late.cordis", &HashMap::new()).unwrap()).await, "<span>arrived</span>");
+
+  // Reloading a transitive component invalidates dependents; re-registering renders updated markup.
+  {
+    let cache_lock = svc.cache();
+    let mut cache = cache_lock.write().unwrap();
+    let (_, affected) = cache.reload_source("components/Chip.cordis", "<em>{label}</em>").unwrap();
+    assert!(affected.len() >= 3);
+  }
+  assert!(matches!(svc.render("pages/App.cordis", &p), Err(TemplateError::Cache(_))));
+  svc.register_template("components/Panel.cordis", "---\nimport Chip from \"./Chip.cordis\";\n---\n<div><Chip label={tag} /><slot /></div>").unwrap();
+  svc.register_template("pages/App.cordis", "---\nimport Panel from \"../components/Panel.cordis\";\n---\n<main><Panel tag={tag}>{body}</Panel></main>").unwrap();
+  assert_eq!(svc.render("pages/App.cordis", &p).unwrap().html, "<main><div><em>v1</em>hi</div></main>");
+
+  // Removing a transitive component invalidates its dependents so stale markup is never rendered.
+  {
+    let cache_lock = svc.cache();
+    let mut cache = cache_lock.write().unwrap();
+    assert!(!cache.remove_path("components/Chip.cordis").is_empty());
+  }
+  assert!(matches!(svc.render("pages/App.cordis", &p), Err(TemplateError::Cache(_))));
+
+  // FIFO eviction of a transitive component invalidates dependent cached graphs.
+  let bounded = TemplateService::with_config(TemplateConfig { max_artifacts: 3, ..TemplateConfig::default() });
+  bounded.register_template("c/Leaf.cordis", "<span>leaf</span>").unwrap();
+  bounded.register_template("c/Mid.cordis", "---\nimport Leaf from \"./Leaf.cordis\";\n---\n<div><Leaf /></div>").unwrap();
+  bounded.register_template("p/Root.cordis", "---\nimport Mid from \"../c/Mid.cordis\";\n---\n<main><Mid /></main>").unwrap();
+  assert_eq!(bounded.render("p/Root.cordis", &HashMap::new()).unwrap().html, "<main><div><span>leaf</span></div></main>");
+
+  // Inserting a 4th artifact evicts c/Leaf.cordis (oldest). Root's cached graph must be invalidated.
+  bounded.register_template("p/Other.cordis", "<p>other</p>").unwrap();
+  assert!(bounded.get_by_path("c/Leaf.cordis").is_none());
+  assert!(matches!(bounded.render("p/Root.cordis", &HashMap::new()), Err(TemplateError::Render(_))));
+}
