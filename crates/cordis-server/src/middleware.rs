@@ -265,13 +265,21 @@ pub mod forwarded {
     pub fn parse(cidr: &str) -> Option<Self> {
       let t = cidr.trim();
       let (s, pfx) = t.split_once('/').map_or((t, None), |(i, p)| (i, Some(p)));
-      let ip = normalize_ip(s.parse::<IpAddr>().ok()?);
+      let ip = s.parse::<IpAddr>().ok()?;
       let max = if ip.is_ipv4() { 32 } else { 128 };
       let p = match pfx {
         Some(v) => v.parse::<u8>().ok()?,
         None => max,
       };
-      (p <= max).then_some(Self(ip, p))
+      if p > max {
+        return None;
+      }
+      if let IpAddr::V6(v6) = ip
+        && let Some(v4) = v6.to_ipv4_mapped()
+      {
+        return if p >= 96 { Some(Self(IpAddr::V4(v4), p - 96)) } else { Some(Self(IpAddr::V6(Ipv6Addr::from(u128::from(v6) & v6_mask(p))), p)) };
+      }
+      Some(Self(ip, p))
     }
     pub fn contains(self, ip: IpAddr) -> bool {
       match (self.0, normalize_ip(ip)) {
@@ -330,7 +338,7 @@ pub mod forwarded {
       let mut v4_map: BTreeMap<u8, HashSet<u32>> = BTreeMap::new();
       let mut v6_map: BTreeMap<u8, HashSet<u128>> = BTreeMap::new();
       for range in ranges {
-        match normalize_ip(range.0) {
+        match range.0 {
           IpAddr::V4(v4) => {
             if range.1 == 0 {
               v4_any = true;
