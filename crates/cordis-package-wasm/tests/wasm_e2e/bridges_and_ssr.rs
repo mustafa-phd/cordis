@@ -28,7 +28,7 @@ async fn e2e_wasm32_wasip2_builtin_http_and_ssr_bridges() {
           }
         })
       },
-      EventOptions { prepend: true, ..EventOptions::default() },
+      EventOptions::prepend(),
     )
     .unwrap();
   ctx.provide_named("http", Arc::new(http_client_rpc_service(http_client))).unwrap();

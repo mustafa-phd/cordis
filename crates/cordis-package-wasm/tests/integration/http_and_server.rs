@@ -178,7 +178,7 @@ async fn ntex_bridge_sanitizes_http_500_and_reports_full_error_to_host_hook() {
 async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_acl_body_limit_and_disposal() {
   use cordis_core::EventOptions;
   use cordis_package_wasm::{HttpResponseEnvelope, WasmHttpBridge};
-  use cordis_server::{BodyLimit, InjectRequest, RouteOptions, Server, ServerConfig, ServerRouteCheckEvent};
+  use cordis_server::{BodyLimit, RouteOptions, Server, ServerConfig, ServerRouteCheckEvent};
 
   let ctx = Context::new();
   let server = Server::start(&ctx, ServerConfig::new(0)).await.unwrap();
@@ -222,9 +222,6 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
   assert_eq!(status, 201);
   assert!(headers.iter().any(|(k, v)| k == "x-wasm-plugin" && v == "active"));
   assert_eq!(String::from_utf8(body).unwrap(), "user:42:role:admin:client:integration:body:hello-wasm");
-  let injected = server.inject(InjectRequest::post("/users/42?role=admin&tag=v1").header("x-acl", "allow").header("x-client", "integration").body(b"hello-wasm".to_vec())).await;
-  assert_eq!(injected.status(), 201);
-  assert_eq!(injected.status_text, "Plugin Created");
 
   // 2. Missing ACL header is rejected by `server/route-check` (route skipped -> 404).
   let (acl_status, _, _) = send_raw_http_request(server.port(), "POST", "/users/42?role=admin", &[("x-client", "integration")], b"hello").await;
@@ -248,7 +245,7 @@ async fn wasm_plugin_route_on_cordis_server_honors_params_headers_status_text_ac
 #[tokio::test]
 async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_statuses() {
   use cordis_package_wasm::{HttpResponseEnvelope, WasmHttpBridge, WasmPluginHandleSlot, WasmTrapKind};
-  use cordis_server::{InjectRequest, RouteOptions, Server, ServerConfig};
+  use cordis_server::{RouteOptions, Server, ServerConfig};
   use std::sync::Mutex;
 
   fn build_http_body_wat(on_http_body: &str) -> Vec<u8> {
@@ -328,8 +325,8 @@ async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_status
   bridge.register_route_from_slot(&ctx, "GET", "/unloaded-typed", "http:unloaded", empty_slot.clone(), RouteOptions::new()).unwrap();
   let bytes_handler = bridge.handler_from_slot("http:unloaded", empty_slot);
   server.register_wasm_route(&ctx, "GET", "/unloaded-bytes", bytes_handler, RouteOptions::new()).unwrap();
-  assert_eq!(server.inject(InjectRequest::get("/unloaded-typed")).await.status(), 503);
-  assert_eq!(server.inject(InjectRequest::get("/unloaded-bytes")).await.status(), 503);
+  assert_eq!(send_raw_http_request(server.port(), "GET", "/unloaded-typed", &[], &[]).await.0, 503);
+  assert_eq!(send_raw_http_request(server.port(), "GET", "/unloaded-bytes", &[], &[]).await.0, 503);
 
   // 2. PayloadTooLarge -> HTTP 413.
   let lim_413 = WasmResourceLimits { max_payload_bytes: 32, ..WasmResourceLimits::default() };
@@ -346,9 +343,9 @@ async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_status
     .unwrap();
   assert_eq!(f_413.settle().await, FiberSnapshot::Active);
   bridge.register_route(&ctx, "GET", "/too-large", obs_413.latest_handle().unwrap(), RouteOptions::new()).unwrap();
-  let r_413 = server.inject(InjectRequest::get("/too-large")).await;
-  assert_eq!(r_413.status(), 413);
-  let body_413 = String::from_utf8_lossy(r_413.body());
+  let (status_413, _, body_413_bytes) = send_raw_http_request(server.port(), "GET", "/too-large", &[], &[]).await;
+  assert_eq!(status_413, 413);
+  let body_413 = String::from_utf8_lossy(&body_413_bytes);
   assert!(body_413.contains("correlation_id:"), "{body_413}");
 
   // 3. OutOfFuel -> HTTP 503.
@@ -366,8 +363,8 @@ async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_status
     .unwrap();
   assert_eq!(f_fuel.settle().await, FiberSnapshot::Active);
   bridge.register_route(&ctx, "GET", "/out-of-fuel", obs_fuel.latest_handle().unwrap(), RouteOptions::new()).unwrap();
-  let r_fuel = server.inject(InjectRequest::get("/out-of-fuel")).await;
-  assert_eq!(r_fuel.status(), 503);
+  let (status_fuel, _, _) = send_raw_http_request(server.port(), "GET", "/out-of-fuel", &[], &[]).await;
+  assert_eq!(status_fuel, 503);
 
   // 4. EpochInterrupted -> HTTP 504.
   let lim_epoch = WasmResourceLimits { initial_fuel: None, epoch_deadline: Some(2), epoch_tick_interval: Some(std::time::Duration::from_millis(5)), ..WasmResourceLimits::default() };
@@ -383,8 +380,8 @@ async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_status
     .unwrap();
   assert_eq!(f_epoch.settle().await, FiberSnapshot::Active);
   bridge.register_route(&ctx, "GET", "/timeout", obs_epoch.latest_handle().unwrap(), RouteOptions::new()).unwrap();
-  let r_epoch = server.inject(InjectRequest::get("/timeout")).await;
-  assert_eq!(r_epoch.status(), 504);
+  let (status_epoch, _, _) = send_raw_http_request(server.port(), "GET", "/timeout", &[], &[]).await;
+  assert_eq!(status_epoch, 504);
 
   // 5. MemoryLimitExceeded -> HTTP 503.
   let mem_wasm = build_http_body_wat("(drop (memory.grow (i32.const 512)))");
@@ -401,8 +398,8 @@ async fn ntex_bridge_maps_wasm_errors_and_unloaded_slots_to_semantic_http_status
     .unwrap();
   assert_eq!(f_mem.settle().await, FiberSnapshot::Active);
   bridge.register_route(&ctx, "GET", "/oom", obs_mem.latest_handle().unwrap(), RouteOptions::new()).unwrap();
-  let r_mem = server.inject(InjectRequest::get("/oom")).await;
-  assert_eq!(r_mem.status(), 503);
+  let (status_mem, _, _) = send_raw_http_request(server.port(), "GET", "/oom", &[], &[]).await;
+  assert_eq!(status_mem, 503);
 
   {
     let hooks = hook_records.lock().unwrap();

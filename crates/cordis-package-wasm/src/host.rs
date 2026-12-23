@@ -500,7 +500,7 @@ impl WasmEventRouter {
             }
             Ok(())
           },
-          EventOptions::global(),
+          EventOptions::default(),
         )
         .map_err(|e| e.to_string())?;
       let extra = {

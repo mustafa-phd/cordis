@@ -119,7 +119,7 @@ async fn typed_bail_returns_non_zst_output_with_order_and_once() {
         o2.lock().unwrap().push("prepend-hit");
         Ok((*v == 7).then(|| format!("hit-{v}")))
       },
-      EventOptions { prepend: true, ..Default::default() },
+      EventOptions::prepend(),
     )
     .unwrap();
 

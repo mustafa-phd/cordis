@@ -71,7 +71,7 @@ async fn optional_dependency_activates_immediately_when_absent() {
   let seen_clone = Arc::clone(&seen);
 
   let comp = Component::new(move |ctx| {
-    let opt = ctx.optional_service::<TelemetrySvc>()?;
+    let opt = ctx.get_service::<TelemetrySvc>();
     assert!(opt.is_none());
 
     // Calling strict `service()` on an absent optional dependency returns NotProvided.
@@ -107,7 +107,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
 
   let consumer = Component::new(move |ctx| {
     runs_clone.fetch_add(1, Ordering::SeqCst);
-    let entry = match ctx.optional_service::<TelemetrySvc>()? {
+    let entry = match ctx.get_service::<TelemetrySvc>() {
       Some(scoped) => {
         let meta = scoped.resolve_intercept_with_caller(&ctx, Some(&ctx));
         Some((scoped.label.clone(), meta))
@@ -166,7 +166,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
 }
 
 #[tokio::test]
-async fn optional_service_enforces_undeclared_and_type_mismatch_errors() {
+async fn undeclared_service_is_rejected_while_optional_inject_resolves_when_present() {
   let root = Context::new();
   let provider = Component::new(|ctx| {
     ctx.provide(Arc::new(TelemetrySvc { label: "live".to_owned() }))?;
@@ -179,12 +179,12 @@ async fn optional_service_enforces_undeclared_and_type_mismatch_errors() {
   provider_fiber.await_active().await.unwrap();
 
   let comp = Component::new(|ctx| {
-    // Undeclared typed optional service (even though provided by a sibling) -> Err(NotInjected)
-    let err_typed = ctx.optional_service::<UndeclaredSvc>().expect_err("undeclared optional_service must fail");
+    // Undeclared typed service (even though provided by a sibling) -> Err(NotInjected)
+    let err_typed = ctx.service::<UndeclaredSvc>().expect_err("undeclared service must fail");
     assert_eq!(err_typed.kind, AccessErrorKind::NotInjected);
 
-    // Declared optional service with matching type -> Ok(Some(...))
-    let ok_svc = ctx.optional_service::<TelemetrySvc>()?.expect("present optional service must resolve");
+    // Declared optional service with matching type -> resolves
+    let ok_svc = ctx.service::<TelemetrySvc>()?;
     assert_eq!(ok_svc.label, "live");
 
     Ok(EffectOutput::None)
@@ -198,17 +198,6 @@ async fn optional_service_enforces_undeclared_and_type_mismatch_errors() {
 }
 
 #[tokio::test]
-async fn root_context_optional_service_returns_none_then_some() {
-  let root = Context::new();
-  assert!(root.optional_service::<TelemetrySvc>().unwrap().is_none());
-
-  root.provide(Arc::new(TelemetrySvc { label: "root-svc".to_owned() })).unwrap();
-
-  let svc = root.optional_service::<TelemetrySvc>().unwrap().expect("root should resolve present service");
-  assert_eq!(svc.label, "root-svc");
-}
-
-#[tokio::test]
 async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes_from_pending_blockers() {
   let root = Context::new();
 
@@ -216,7 +205,7 @@ async fn dependency_graph_records_optional_edges_postcard_roundtrip_and_excludes
   let comp = Component::new(|ctx| {
     let core = ctx.service::<CoreSvc>()?;
     assert_eq!(core.id, "c1");
-    let _opt = ctx.optional_service::<TelemetrySvc>()?;
+    let _opt = ctx.get_service::<TelemetrySvc>();
     Ok(EffectOutput::None)
   })
   .with_name("mixed-consumer")

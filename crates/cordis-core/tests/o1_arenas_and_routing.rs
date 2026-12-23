@@ -109,7 +109,7 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
           log.lock().unwrap().push(tag);
           Ok(())
         },
-        EventOptions { prepend, ..Default::default() },
+        EventOptions { prepend },
       )
       .unwrap()
   };
@@ -205,7 +205,7 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
         s2.lock().unwrap().push(format!("alias:{msg}"));
         Ok(())
       },
-      EventOptions { prepend: true, ..Default::default() },
+      EventOptions::prepend(),
     )
     .unwrap();
 
@@ -299,7 +299,7 @@ fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
               h.fetch_add(1, Ordering::Relaxed);
               Ok(())
             },
-            EventOptions { prepend: (worker + iter as usize).is_multiple_of(2), ..Default::default() },
+            EventOptions { prepend: (worker + iter as usize).is_multiple_of(2) },
           )
           .unwrap();
         emitter.emit::<OrderEvent>(&iter).unwrap();

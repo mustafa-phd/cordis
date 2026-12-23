@@ -56,7 +56,7 @@ fn subscribe_service_notify(rt: &NativeRuntime) -> (Arc<Notify>, cordis_core::Di
         notify_c.notify_one();
         Ok(())
       },
-      cordis_core::EventOptions::global(),
+      cordis_core::EventOptions::default(),
     )
     .expect("subscribe to service events");
   (notify, sub)

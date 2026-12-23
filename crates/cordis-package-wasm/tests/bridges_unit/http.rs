@@ -287,7 +287,7 @@ async fn http_client_rpc_service_blocks_loopback_and_private_targets() {
 
   let ctx = Context::new();
   let fs = Arc::new(cordis_fs::Fs::new());
-  let transport = Arc::new(NtexHttpTransport::with_workers(1));
+  let transport = Arc::new(NtexHttpTransport::with_config(cordis_http::NtexTransportConfig::new().workers(1)).unwrap());
   let transport_dyn: Arc<dyn cordis_http::HttpTransport> = transport.clone();
   let http = Arc::new(Http::register_with(&ctx, HttpConfig::default(), fs, transport_dyn).unwrap());
 

@@ -368,12 +368,12 @@ async fn render_to_ssr_document_invokes_render_head_and_streams_out_of_order_sus
 #[tokio::test]
 async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose() {
   use cordis_core::{Component, Context, CoreError, EffectOutput};
-  use cordis_server::{InjectRequest, Server, ServerConfig};
+  use cordis_server::{Server, ServerConfig};
   use cordis_ssr::{PageInfo, RenderHead, h};
   use cordis_template::{mount_template_route, mount_template_stream_route, mount_template_stream_route_with_head};
 
   let root = Context::new();
-  let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+  let server = Server::start(&root, ServerConfig::new(0)).await.expect("server");
 
   let templates = Arc::new(TemplateService::new());
   templates.register_template("pages/hello.astro", "<h1>Hello {props.name}!</h1>").expect("register hello template");
@@ -419,21 +419,20 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
   fiber.await_active().await.expect("route plugin active");
 
   // 1. Buffered mount_template_route serves escaped HTML with text/html; charset=utf-8
-  let res = server.inject(InjectRequest::get("/hello/Cordis%3C1%3E")).await;
-  assert_eq!(res.status(), 200);
-  assert_eq!(res.headers().get("content-type").as_deref(), Some("text/html; charset=utf-8"));
-  assert_eq!(res.text(), "<h1>Hello Cordis&lt;1&gt;!</h1>");
+  let (status, headers, body) = super::loopback_get(server.port(), "/hello/Cordis%3C1%3E").await;
+  assert_eq!(status, 200);
+  assert!(headers.iter().any(|(k, v)| k == "content-type" && v == "text/html; charset=utf-8"));
+  assert_eq!(body, "<h1>Hello Cordis&lt;1&gt;!</h1>");
 
   // 2. Streaming mount_template_stream_route streams compiled template HTML
-  let stream_res = server.inject(InjectRequest::get("/stream/42")).await;
-  assert_eq!(stream_res.status(), 200);
-  assert_eq!(stream_res.headers().get("content-type").as_deref(), Some("text/html; charset=utf-8"));
-  assert_eq!(stream_res.text(), "<article>Stream 42</article>");
+  let (stream_status, stream_headers, stream_body) = super::loopback_get(server.port(), "/stream/42").await;
+  assert_eq!(stream_status, 200);
+  assert!(stream_headers.iter().any(|(k, v)| k == "content-type" && v == "text/html; charset=utf-8"));
+  assert_eq!(stream_body, "<article>Stream 42</article>");
 
   // 3. Document streaming route invokes RenderHead hooks
-  let doc_res = server.inject(InjectRequest::get("/doc/99")).await;
-  assert_eq!(doc_res.status(), 200);
-  let doc_html = doc_res.text();
+  let (doc_status, _, doc_html) = super::loopback_get(server.port(), "/doc/99").await;
+  assert_eq!(doc_status, 200);
   assert!(doc_html.starts_with("<!doctype html><html lang=\"en\"><head>"));
   assert!(doc_html.contains("<title>Doc 99</title>"));
   assert!(doc_html.contains("<meta name=\"x-route\" content=\"/doc/99\">"));
@@ -441,12 +440,10 @@ async fn mount_template_route_serves_html_streams_head_and_unmounts_on_dispose()
 
   // 4. Disposing the owning plugin fiber unmounts all template routes automatically
   fiber.dispose().await.expect("dispose route plugin");
-  let after_dispose = server.inject(InjectRequest::get("/hello/Cordis")).await;
-  assert_eq!(after_dispose.status(), 404);
-  let after_dispose_stream = server.inject(InjectRequest::get("/stream/42")).await;
-  assert_eq!(after_dispose_stream.status(), 404);
-  let after_dispose_doc = server.inject(InjectRequest::get("/doc/99")).await;
-  assert_eq!(after_dispose_doc.status(), 404);
+  assert_eq!(super::loopback_get(server.port(), "/hello/Cordis").await.0, 404);
+  assert_eq!(super::loopback_get(server.port(), "/stream/42").await.0, 404);
+  assert_eq!(super::loopback_get(server.port(), "/doc/99").await.0, 404);
+  root.fiber().dispose().await.expect("dispose root");
 }
 
 #[tokio::test]
@@ -503,12 +500,12 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
   use std::sync::atomic::{AtomicU64, Ordering};
 
   use cordis_core::{Component, Context, CoreError, EffectOutput};
-  use cordis_server::{InjectRequest, Server, ServerConfig};
+  use cordis_server::{Server, ServerConfig};
   use cordis_ssr::{PageInfo, RenderHead, h};
   use cordis_template::{TemplateStreamRouteBuilder, mount_template_stream_route_with_context, mount_template_stream_route_with_head};
 
   let root = Context::new();
-  let server = Server::new_in_memory(&root, ServerConfig::default()).expect("server");
+  let server = Server::start(&root, ServerConfig::new(0)).await.expect("server");
 
   let templates = Arc::new(TemplateService::new());
   templates.register_template("pages/dashboard.astro", "<main><h1>{props.title}</h1><slot name=\"feed\"><span>Loading...</span></slot></main>").expect("register dashboard template");
@@ -599,35 +596,32 @@ async fn streaming_route_builder_injects_per_request_csp_nonce_async_slots_and_a
 
   // 1. Two consecutive requests to /app/:section get distinct CSP nonces on swap <script> tags,
   //    async <head> metadata, and streamed per-request async slot content.
-  let res1 = server.inject(InjectRequest::get("/app/billing")).await;
-  assert_eq!(res1.status(), 200);
-  let html1 = res1.text();
+  let (s1, _, html1) = super::loopback_get(server.port(), "/app/billing").await;
+  assert_eq!(s1, 200);
   assert!(html1.starts_with("<!doctype html><html lang=\"en\"><head>"));
   assert!(html1.contains("<meta name=\"x-async-head\" content=\"async:/app/billing\">"));
   assert!(html1.contains("<script nonce=\"req-nonce-1\">"));
   assert!(html1.contains("<section>Feed for billing</section>"));
 
-  let res2 = server.inject(InjectRequest::get("/app/metrics")).await;
-  assert_eq!(res2.status(), 200);
-  let html2 = res2.text();
+  let (s2, _, html2) = super::loopback_get(server.port(), "/app/metrics").await;
+  assert_eq!(s2, 200);
   assert!(html2.contains("<meta name=\"x-async-head\" content=\"async:/app/metrics\">"));
   assert!(html2.contains("<script nonce=\"req-nonce-2\">"));
   assert!(!html2.contains("req-nonce-1"));
   assert!(html2.contains("<section>Feed for metrics</section>"));
 
   // 2. mount_template_stream_route_with_context injects per-request nonce and async slot.
-  let frag_res = server.inject(InjectRequest::get("/frag/profile")).await;
-  assert_eq!(frag_res.status(), 200);
-  let frag_html = frag_res.text();
+  let (frag_status, _, frag_html) = super::loopback_get(server.port(), "/frag/profile").await;
+  assert_eq!(frag_status, 200);
   assert!(frag_html.contains("<script nonce=\"frag-nonce-3\">"));
   assert!(frag_html.contains("<aside>Frag profile</aside>"));
 
   // 3. mount_template_stream_route_with_head now awaits async head hooks.
-  let legacy_res = server.inject(InjectRequest::get("/legacy-head/docs")).await;
-  assert_eq!(legacy_res.status(), 200);
-  let legacy_html = legacy_res.text();
+  let (legacy_status, _, legacy_html) = super::loopback_get(server.port(), "/legacy-head/docs").await;
+  assert_eq!(legacy_status, 200);
   assert!(legacy_html.contains("<meta name=\"x-async-head\" content=\"async:/legacy-head/docs\">"));
 
   fiber.dispose().await.expect("dispose plugin");
-  assert_eq!(server.inject(InjectRequest::get("/app/billing")).await.status(), 404);
+  assert_eq!(super::loopback_get(server.port(), "/app/billing").await.0, 404);
+  root.fiber().dispose().await.expect("dispose root");
 }

@@ -1,14 +1,6 @@
-use cordis_core::diagnostics::find_closest_services;
 use cordis_core::{Component, Context, CoreErrorKind, EffectOutput, FiberError, FiberErrorCode, FiberState};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-#[test]
-fn finds_closest_services_sorted_by_distance_then_lexicographically() {
-  // Excludes exact self-matches, deduplicates, and sorts by distance then lexicographically.
-  let candidates = ["cat", "car", "bat", "bar", "cart", "cats", "carts", "cat", "zzzzzz"];
-  assert_eq!(find_closest_services("cat", candidates, 2), vec!["bat", "car", "cart", "cats", "bar", "carts"]);
-}
 
 #[test]
 fn fiber_error_pending_remains_backward_compatible() {

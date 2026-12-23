@@ -19,13 +19,13 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock, Weak};
 use std::task::{Context as TaskContext, Poll, Waker};
 use std::time::Duration;
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
-type DisposeStackItem = (Arc<EffectEntry>, Option<DisposerFn>, Option<Weak<FiberInner>>, Option<Key>, bool);
+type DisposeStep = (u64, Option<DisposerFn>, Option<Weak<FiberInner>>, Option<Key>);
 type UpdateSlot = Arc<Mutex<(Option<Result<(), CoreError>>, Option<Waker>)>>;
 type AbortListener = Box<dyn FnOnce(&str) + Send>;
 
@@ -41,26 +41,38 @@ fn is_fiber_applying(fiber_id: u64) -> bool {
   ACTIVE_APPLY_FIBERS.try_with(|s| s.borrow().contains(&fiber_id)).unwrap_or(false)
 }
 
+fn current_apply_fibers() -> Vec<u64> {
+  ACTIVE_APPLY_FIBERS.try_with(|s| s.borrow().clone()).unwrap_or_default()
+}
+
 struct ActiveApplyGuard {
+  count: usize,
   _not_send: PhantomData<*const ()>,
 }
 
 impl Drop for ActiveApplyGuard {
   fn drop(&mut self) {
+    let count = self.count;
     let _ = ACTIVE_APPLY_FIBERS.try_with(|s| {
-      s.borrow_mut().pop();
+      let mut stack = s.borrow_mut();
+      let new_len = stack.len().saturating_sub(count);
+      stack.truncate(new_len);
     });
   }
 }
 
 struct WithActiveApply<Fut> {
-  fiber_id: u64,
+  fiber_ids: Vec<u64>,
   inner: Pin<Box<Fut>>,
 }
 
 impl<Fut> WithActiveApply<Fut> {
   fn new(fiber_id: u64, fut: Fut) -> Self {
-    Self { fiber_id, inner: Box::pin(fut) }
+    Self { fiber_ids: vec![fiber_id], inner: Box::pin(fut) }
+  }
+
+  fn with_stack(fiber_ids: Vec<u64>, fut: Fut) -> Self {
+    Self { fiber_ids, inner: Box::pin(fut) }
   }
 }
 
@@ -69,8 +81,9 @@ impl<Fut: Future> Future for WithActiveApply<Fut> {
 
   fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
     let this = self.get_mut();
-    let _ = ACTIVE_APPLY_FIBERS.try_with(|s| s.borrow_mut().push(this.fiber_id));
-    let _guard = ActiveApplyGuard { _not_send: PhantomData };
+    let count = this.fiber_ids.len();
+    let _ = ACTIVE_APPLY_FIBERS.try_with(|s| s.borrow_mut().extend_from_slice(&this.fiber_ids));
+    let _guard = ActiveApplyGuard { count, _not_send: PhantomData };
     this.inner.as_mut().poll(cx)
   }
 }
@@ -301,81 +314,6 @@ impl Future for AbortedReasonFuture {
   }
 }
 
-pub struct ScheduledFuture<T> {
-  fut: BoxFuture<'static, T>,
-  root: Arc<RootState>,
-}
-
-impl<T> Future for ScheduledFuture<T> {
-  type Output = T;
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<T> {
-    self.root.scheduler.poll_pending(cx);
-    let res = self.fut.as_mut().poll(cx);
-    self.root.scheduler.poll_pending(cx);
-    res
-  }
-}
-
-pub struct TickFuture {
-  scheduler: Scheduler,
-  yielded: bool,
-}
-
-impl Future for TickFuture {
-  type Output = ();
-
-  fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-    self.scheduler.poll_pending(cx);
-    if !self.yielded {
-      self.yielded = true;
-      cx.waker().wake_by_ref();
-      Poll::Pending
-    } else {
-      Poll::Ready(())
-    }
-  }
-}
-
-pub struct FlushFuture {
-  scheduler: Scheduler,
-}
-
-impl Future for FlushFuture {
-  type Output = ();
-
-  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<()> {
-    self.scheduler.poll_pending(cx);
-    let mut i = lock(&self.scheduler.inner);
-    if i.tasks.is_empty() {
-      Poll::Ready(())
-    } else {
-      push_waker_dedup(&mut i.waiters, cx.waker());
-      Poll::Pending
-    }
-  }
-}
-
-pub struct SettleFuture {
-  fiber: Fiber,
-}
-
-impl Future for SettleFuture {
-  type Output = FiberSnapshot;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<FiberSnapshot> {
-    self.fiber.inner.root.scheduler.poll_pending(cx);
-    let mut d = write(&self.fiber.inner.data);
-    if !d.inertia {
-      drop(d);
-      Poll::Ready(self.fiber.snapshot())
-    } else {
-      push_waker_dedup(&mut d.settle_waiters, cx.waker());
-      Poll::Pending
-    }
-  }
-}
-
 pub enum DisposerFn {
   Sync(Box<dyn FnOnce() -> Result<(), CoreError> + Send>),
   Async(Box<dyn FnOnce() -> BoxFuture<'static, Result<(), CoreError>> + Send>),
@@ -484,11 +422,31 @@ impl EffectEntry {
     }
   }
 
-  fn finish_dispose(&self, owner: Option<Weak<FiberInner>>, owner_key: Option<Key>, err: Option<CoreError>) -> Result<(), CoreError> {
-    if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
-      inner.remove_disposable(key, self.id);
+  fn collect_dispose_steps(self: &Arc<Self>) -> Vec<DisposeStep> {
+    struct DisposeFrame {
+      node: Arc<EffectEntry>,
+      disposer: Option<DisposerFn>,
+      owner: Option<Weak<FiberInner>>,
+      owner_key: Option<Key>,
+      expanded: bool,
     }
-    err.map_or(Ok(()), Err)
+    let mut stack = vec![DisposeFrame { node: Arc::clone(self), disposer: None, owner: None, owner_key: None, expanded: false }];
+    let mut steps = Vec::new();
+    while let Some(frame) = stack.pop() {
+      if frame.expanded {
+        steps.push((frame.node.id, frame.disposer, frame.owner, frame.owner_key));
+        continue;
+      }
+      if frame.node.disposed.swap(true, Ordering::SeqCst) {
+        continue;
+      }
+      let parts = frame.node.take_parts();
+      stack.push(DisposeFrame { node: frame.node, disposer: parts.disposer, owner: parts.owner_fiber, owner_key: parts.owner_key, expanded: true });
+      for c in parts.children {
+        stack.push(DisposeFrame { node: c, disposer: None, owner: None, owner_key: None, expanded: false });
+      }
+    }
+    steps
   }
 
   fn dispose_sync_only(self: &Arc<Self>) -> Result<(), CoreError> {
@@ -498,45 +456,24 @@ impl EffectEntry {
     if self.has_async_disposer() {
       return Err(FiberError::new(FiberErrorCode::AsyncDisposalRequired).into());
     }
-    let mut stack: Vec<DisposeStackItem> = vec![(Arc::clone(self), None, None, None, false)];
     let mut err: Option<CoreError> = None;
-    while let Some((node, disposer, owner, owner_key, expanded)) = stack.pop() {
-      if expanded {
-        if let Some(DisposerFn::Sync(f)) = disposer
-          && let Err(e) = catch_sync_disposer(f)
-        {
-          err.get_or_insert(e);
-        }
-        if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
-          inner.remove_disposable(key, node.id);
-        }
-        continue;
+    for (id, disposer, owner, owner_key) in self.collect_dispose_steps() {
+      if let Some(DisposerFn::Sync(f)) = disposer
+        && let Err(e) = catch_sync_disposer(f)
+      {
+        err.get_or_insert(e);
       }
-      if node.disposed.swap(true, Ordering::SeqCst) {
-        continue;
-      }
-      let parts = node.take_parts();
-      stack.push((node, parts.disposer, parts.owner_fiber, parts.owner_key, true));
-      for c in parts.children {
-        stack.push((c, None, None, None, false));
+      if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
+        inner.remove_disposable(key, id);
       }
     }
     err.map_or(Ok(()), Err)
   }
 
-  fn dispose_async(self: Arc<Self>) -> BoxFuture<'static, Result<(), CoreError>> {
-    Box::pin(async move {
-      if self.disposed.swap(true, Ordering::SeqCst) {
-        return Ok(());
-      }
-      let parts = self.take_parts();
-      let mut err = None;
-      for c in parts.children.into_iter().rev() {
-        if let Err(e) = c.dispose_async().await {
-          err.get_or_insert(e);
-        }
-      }
-      if let Some(d) = parts.disposer {
+  async fn dispose_async(self: Arc<Self>) -> Result<(), CoreError> {
+    let mut err: Option<CoreError> = None;
+    for (id, disposer, owner, owner_key) in self.collect_dispose_steps() {
+      if let Some(d) = disposer {
         let res = match d {
           DisposerFn::Sync(f) => catch_sync_disposer(f),
           DisposerFn::Async(f) => catch_async_res("async disposer", f).await,
@@ -545,15 +482,17 @@ impl EffectEntry {
           err.get_or_insert(e);
         }
       }
-      self.finish_dispose(parts.owner_fiber, parts.owner_key, err)
-    })
+      if let (Some(inner), Some(key)) = (owner.and_then(|w| w.upgrade()), owner_key) {
+        inner.remove_disposable(key, id);
+      }
+    }
+    err.map_or(Ok(()), Err)
   }
 }
 
 #[derive(Clone)]
 pub struct Disposable {
   entry: Arc<EffectEntry>,
-  root: Arc<RootState>,
 }
 
 impl Disposable {
@@ -565,8 +504,8 @@ impl Disposable {
     self.entry.dispose_sync_only()
   }
 
-  pub fn dispose(&self) -> ScheduledFuture<Result<(), CoreError>> {
-    ScheduledFuture { fut: Arc::clone(&self.entry).dispose_async(), root: Arc::clone(&self.root) }
+  pub async fn dispose(&self) -> Result<(), CoreError> {
+    Arc::clone(&self.entry).dispose_async().await
   }
 }
 
@@ -578,79 +517,179 @@ impl std::fmt::Debug for Disposable {
 
 #[derive(Default)]
 struct SchedulerInner {
-  tasks: Vec<BoxFuture<'static, ()>>,
-  waiters: Vec<Waker>,
+  in_flight: AtomicUsize,
+  deferred: Mutex<Vec<BoxFuture<'static, ()>>>,
+  waiters: Mutex<Vec<Waker>>,
+}
+
+struct TaskGuard(Arc<SchedulerInner>);
+
+impl Drop for TaskGuard {
+  fn drop(&mut self) {
+    if self.0.in_flight.fetch_sub(1, Ordering::AcqRel) == 1 {
+      for w in std::mem::take(&mut *lock(&self.0.waiters)) {
+        w.wake();
+      }
+    }
+  }
 }
 
 #[derive(Clone)]
 pub(crate) struct Scheduler {
-  inner: Arc<Mutex<SchedulerInner>>,
+  inner: Arc<SchedulerInner>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+struct CoopYieldWaker {
+  state: AtomicU8, // 0 = polling, 1 = woken_during_poll, 2 = parked
+  real: Mutex<Option<Waker>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::task::Wake for CoopYieldWaker {
+  fn wake(self: Arc<Self>) {
+    self.wake_by_ref();
+  }
+
+  fn wake_by_ref(self: &Arc<Self>) {
+    if self.state.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_err()
+      && let Some(w) = lock(&self.real).as_ref()
+    {
+      w.wake_by_ref();
+    }
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn run_spawned_task(mut fut: BoxFuture<'static, ()>) {
+  let waker_state = Arc::new(CoopYieldWaker { state: AtomicU8::new(2), real: Mutex::new(None) });
+  let waker = Waker::from(Arc::clone(&waker_state));
+  loop {
+    let yielded = futures_util::future::poll_fn(|cx| {
+      *lock(&waker_state.real) = Some(cx.waker().clone());
+      waker_state.state.store(0, Ordering::Release);
+      let mut sub_cx = TaskContext::from_waker(&waker);
+      match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(&mut sub_cx))) {
+        Ok(Poll::Pending) => {
+          if waker_state.state.swap(2, Ordering::AcqRel) == 1 {
+            Poll::Ready(true)
+          } else {
+            Poll::Pending
+          }
+        }
+        _ => Poll::Ready(false),
+      }
+    })
+    .await;
+    if !yielded {
+      break;
+    }
+    tokio::task::yield_now().await;
+  }
 }
 
 impl Scheduler {
   pub(crate) fn new() -> Self {
-    Self { inner: Arc::new(Mutex::new(SchedulerInner::default())) }
-  }
-
-  pub(crate) fn wake_all(&self) {
-    for w in std::mem::take(&mut lock(&self.inner).waiters) {
-      w.wake();
-    }
-  }
-
-  pub(crate) fn tick(&self) -> TickFuture {
-    TickFuture { scheduler: self.clone(), yielded: false }
-  }
-
-  pub(crate) fn flush(&self) -> FlushFuture {
-    FlushFuture { scheduler: self.clone() }
+    Self { inner: Arc::new(SchedulerInner::default()) }
   }
 
   pub(crate) fn spawn(&self, fut: BoxFuture<'static, ()>) {
-    let waiters = {
-      let mut i = lock(&self.inner);
-      i.tasks.push(fut);
-      std::mem::take(&mut i.waiters)
-    };
-    for w in waiters {
+    let inherited = current_apply_fibers();
+    let fut: BoxFuture<'static, ()> = if inherited.is_empty() { fut } else { Box::pin(WithActiveApply::with_stack(inherited, fut)) };
+    self.inner.in_flight.fetch_add(1, Ordering::AcqRel);
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      let inner = Arc::clone(&self.inner);
+      handle.spawn(async move {
+        let _guard = TaskGuard(inner);
+        run_spawned_task(fut).await;
+      });
+      return;
+    }
+    lock(&self.inner.deferred).push(fut);
+    for w in std::mem::take(&mut *lock(&self.inner.waiters)) {
       w.wake();
     }
   }
 
-  pub(crate) fn poll_pending(&self, cx: &mut TaskContext<'_>) -> bool {
-    let mut made = false;
+  pub(crate) fn drain_deferred(&self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+      let batch = std::mem::take(&mut *lock(&self.inner.deferred));
+      for fut in batch {
+        let inner = Arc::clone(&self.inner);
+        handle.spawn(async move {
+          let _guard = TaskGuard(inner);
+          run_spawned_task(fut).await;
+        });
+      }
+    }
+  }
+
+  fn poll_deferred(&self, cx: &mut TaskContext<'_>) {
+    self.drain_deferred();
     loop {
-      let batch = {
-        let mut i = lock(&self.inner);
-        if i.tasks.is_empty() {
-          break;
-        }
-        std::mem::take(&mut i.tasks)
-      };
+      let batch = std::mem::take(&mut *lock(&self.inner.deferred));
+      if batch.is_empty() {
+        break;
+      }
       let mut pending = Vec::new();
-      let mut prog = false;
+      let mut made_progress = false;
       for mut task in batch {
         match std::panic::catch_unwind(AssertUnwindSafe(|| task.as_mut().poll(cx))) {
           Ok(Poll::Pending) => pending.push(task),
           _ => {
-            prog = true;
-            made = true;
+            made_progress = true;
+            drop(TaskGuard(Arc::clone(&self.inner)));
           }
         }
       }
       let has_new = {
-        let mut i = lock(&self.inner);
-        let newly = std::mem::take(&mut i.tasks);
+        let mut q = lock(&self.inner.deferred);
+        let newly = std::mem::take(&mut *q);
         let h = !newly.is_empty();
-        i.tasks = pending;
-        i.tasks.extend(newly);
+        *q = pending;
+        q.extend(newly);
         h
       };
-      if !prog && !has_new {
+      if !made_progress && !has_new {
         break;
       }
     }
-    made
+  }
+
+  pub(crate) async fn tick(&self) {
+    self.drain_deferred();
+    #[cfg(not(target_arch = "wasm32"))]
+    if tokio::runtime::Handle::try_current().is_ok() {
+      tokio::task::yield_now().await;
+      return;
+    }
+    let mut yielded = false;
+    futures_util::future::poll_fn(|cx| {
+      self.poll_deferred(cx);
+      if !yielded {
+        yielded = true;
+        cx.waker().wake_by_ref();
+        Poll::Pending
+      } else {
+        Poll::Ready(())
+      }
+    })
+    .await;
+  }
+
+  pub(crate) async fn flush(&self) {
+    self.drain_deferred();
+    futures_util::future::poll_fn(|cx| {
+      self.poll_deferred(cx);
+      if self.inner.in_flight.load(Ordering::Acquire) == 0 {
+        return Poll::Ready(());
+      }
+      push_waker_dedup(&mut lock(&self.inner.waiters), cx.waker());
+      if self.inner.in_flight.load(Ordering::Acquire) == 0 { Poll::Ready(()) } else { Poll::Pending }
+    })
+    .await;
   }
 }
 
@@ -1027,8 +1066,20 @@ impl Fiber {
     EventEmitter::new(self.ctx(), Arc::clone(&self.inner.events))
   }
 
-  pub fn settle(&self) -> SettleFuture {
-    SettleFuture { fiber: self.clone() }
+  pub async fn settle(&self) -> FiberSnapshot {
+    self.inner.root.scheduler.drain_deferred();
+    futures_util::future::poll_fn(|cx| {
+      self.inner.root.scheduler.poll_deferred(cx);
+      let mut d = write(&self.inner.data);
+      if !d.inertia {
+        drop(d);
+        Poll::Ready(self.snapshot())
+      } else {
+        push_waker_dedup(&mut d.settle_waiters, cx.waker());
+        Poll::Pending
+      }
+    })
+    .await
   }
 
   pub fn signal(&self) -> AbortSignal {
@@ -1137,7 +1188,6 @@ impl Fiber {
     for w in std::mem::take(&mut write(&self.inner.data).settle_waiters) {
       w.wake();
     }
-    self.inner.root.scheduler.wake_all();
   }
 
   fn annotate_err(&self, err: CoreError) -> CoreError {
@@ -1281,7 +1331,7 @@ impl Fiber {
         return Err(FiberError::stale_context(cur, ctx.generation()).into());
       }
     }
-    Ok(Disposable { entry, root: Arc::clone(&self.inner.root) })
+    Ok(Disposable { entry })
   }
 
   pub fn dispose(&self) -> BoxFuture<'static, Result<(), CoreError>> {
@@ -1327,7 +1377,7 @@ impl Fiber {
     Ok(())
   }
 
-  pub fn update(&self, config: AnyArc) -> ScheduledFuture<Result<(), CoreError>> {
+  pub fn update(&self, config: AnyArc) -> BoxFuture<'static, Result<(), CoreError>> {
     let fiber = self.clone();
     let entry_id = {
       let mut d = write(&fiber.inner.data);
@@ -1338,22 +1388,23 @@ impl Fiber {
         Some(d.next_update_id)
       }
     };
+    let Some(id) = entry_id else {
+      return Box::pin(async { Err(FiberError::new(FiberErrorCode::Disposed).into()) });
+    };
     let slot: UpdateSlot = Arc::new(Mutex::new((None, None)));
-    if let Some(id) = entry_id {
-      let f_bg = fiber.clone();
-      let s_bg = Arc::clone(&slot);
-      self.inner.root.scheduler.spawn(Box::pin(async move {
-        let res = f_bg.run_update(id, config).await;
-        let mut g = lock(&s_bg);
-        g.0 = Some(res);
-        if let Some(w) = g.1.take() {
-          w.wake();
-        }
-      }));
-    } else {
-      lock(&slot).0 = Some(Err(FiberError::new(FiberErrorCode::Disposed).into()));
-    }
-    let fut = Box::pin(futures_util::future::poll_fn(move |cx| {
+    let f_bg = fiber.clone();
+    let s_bg = Arc::clone(&slot);
+    self.inner.root.scheduler.spawn(Box::pin(async move {
+      let res = f_bg.run_update(id, config).await;
+      let mut g = lock(&s_bg);
+      g.0 = Some(res);
+      if let Some(w) = g.1.take() {
+        w.wake();
+      }
+    }));
+    let root = Arc::clone(&self.inner.root);
+    Box::pin(futures_util::future::poll_fn(move |cx| {
+      root.scheduler.poll_deferred(cx);
       let mut g = lock(&slot);
       if let Some(res) = g.0.take() {
         Poll::Ready(res)
@@ -1361,8 +1412,7 @@ impl Fiber {
         g.1 = Some(cx.waker().clone());
         Poll::Pending
       }
-    }));
-    ScheduledFuture { fut, root: Arc::clone(&self.inner.root) }
+    }))
   }
 
   pub fn task<T: Send + 'static, Fut: Future<Output = T> + Send + 'static>(&self, fut: Fut) -> Result<BoxFuture<'static, T>, FiberError> {
@@ -1389,7 +1439,6 @@ impl Fiber {
           for w in ws {
             w.wake();
           }
-          self.0.inner.root.scheduler.wake_all();
         }
       }
       let _g = Guard(fiber);

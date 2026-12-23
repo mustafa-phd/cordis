@@ -350,44 +350,29 @@ impl Service for TypedTargetSvc {
 async fn named_service_registrations_do_not_hijack_typed_lookups() {
   let root = Context::new();
 
-  // 1. provide_named("other", ...), provide_factory_named("other-factory", ...),
-  //    provide_transient_named("other-transient", ...), and set_named("other", ...)
-  //    must NEVER hijack typed lookups when canonical Service::NAME is absent.
+  // 1. provide_named("other", ...) must NEVER hijack typed lookups when canonical Service::NAME is absent.
   let other_disp = root.provide_named("other", Arc::new(TypedTargetSvc { label: "other-v1" })).unwrap();
-  let other_factory_disp = root.provide_factory_named("other-factory", |_| Arc::new(TypedTargetSvc { label: "other-factory" })).unwrap();
-  let other_transient_disp = root.provide_transient_named("other-transient", |_| Arc::new(TypedTargetSvc { label: "other-transient" })).unwrap();
 
   assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
-  assert!(root.optional_service::<TypedTargetSvc>().unwrap().is_none());
   assert!(root.get_service::<TypedTargetSvc>().is_none());
-
-  // Updating the named registration via set_named must also not pollute typed caches.
-  root.set_named("other", Arc::new(TypedTargetSvc { label: "other-v2" })).unwrap();
-  assert_eq!(root.service::<TypedTargetSvc>().unwrap_err().kind, AccessErrorKind::NotProvided);
-  assert!(root.optional_service::<TypedTargetSvc>().unwrap().is_none());
-  assert!(root.get_service::<TypedTargetSvc>().is_none());
-  assert_eq!(root.service_named::<TypedTargetSvc>("other").unwrap().label, "other-v2");
+  assert_eq!(root.service_named::<TypedTargetSvc>("other").unwrap().label, "other-v1");
 
   // 2. Registering canonical Service::NAME works alongside named registrations,
   //    and subsequent named mutations/disposals never overwrite or evict it.
   let canonical_disp = root.provide(Arc::new(TypedTargetSvc { label: "canonical-v1" })).unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "canonical-v1");
-  assert_eq!(root.optional_service::<TypedTargetSvc>().unwrap().unwrap().label, "canonical-v1");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "canonical-v1");
 
-  root.set_named("other", Arc::new(TypedTargetSvc { label: "other-v3" })).unwrap();
   let other_extra_disp = root.provide_named("other-after", Arc::new(TypedTargetSvc { label: "after" })).unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "canonical-v1");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "canonical-v1");
 
   other_disp.dispose().await.unwrap();
-  other_factory_disp.dispose().await.unwrap();
-  other_transient_disp.dispose().await.unwrap();
   other_extra_disp.dispose().await.unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "canonical-v1");
 
-  // Updating canonical service via set_named(S::NAME, ...) must be visible to typed lookups.
-  root.set_named(TypedTargetSvc::NAME, Arc::new(TypedTargetSvc { label: "canonical-v2" })).unwrap();
+  // Updating canonical service via set_service must be visible to typed lookups.
+  root.set_service(Arc::new(TypedTargetSvc { label: "canonical-v2" })).unwrap();
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "canonical-v2");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "canonical-v2");
 
@@ -402,7 +387,6 @@ async fn provide_named_with_canonical_service_name_remains_reachable_by_typed_lo
 
   // Root typed lookups resolve via by_realm fallback.
   assert_eq!(root.service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
-  assert_eq!(root.optional_service::<TypedTargetSvc>().unwrap().unwrap().label, "named-canonical-v1");
   assert_eq!(root.get_service::<TypedTargetSvc>().unwrap().label, "named-canonical-v1");
 
   // Child consumer with inject also resolves cleanly across repeated lookups.
