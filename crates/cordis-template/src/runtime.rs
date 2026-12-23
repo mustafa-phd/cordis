@@ -12,11 +12,10 @@ use cordis_integrity::{Blake3Hash, IntegrityLedger};
 use cordis_ssr::RenderOptions;
 use serde::{Deserialize, Serialize};
 
-use crate::engine::{
-  CompiledTemplate, ComponentLibrary, HostRegistry, PropSchema, RenderContext, ScopedByPath, ScopedComponents, TemplateCompiler, TemplateStream, VmLimits, compute_template_hash, render_stream,
-  render_to_string_borrowed,
+use crate::{
+  CompiledTemplate, ComponentLibrary, HostRegistry, PropSchema, RenderContext, ScopedByPath, ScopedComponents, TemplateCompiler, TemplateError, TemplateStream, TemplateValue, VmLimits,
+  compute_template_hash, render_stream, render_to_string_borrowed,
 };
-use crate::{TemplateError, TemplateValue};
 
 struct ResolvedGraph {
   components: Arc<ComponentLibrary>,
@@ -33,6 +32,14 @@ struct ResolvedSnapshot {
   unscoped: HashMap<PathBuf, SnapshotEntry>,
   scoped: HashMap<PathBuf, HashMap<PathBuf, SnapshotEntry>>,
   all: Option<Arc<ResolvedGraph>>,
+}
+impl ResolvedSnapshot {
+  fn get(&self, path: &Path, namespace: Option<&Path>) -> Option<&SnapshotEntry> {
+    match namespace {
+      None => self.unscoped.get(path),
+      Some(ns) => self.scoped.get(ns).and_then(|m| m.get(path)),
+    }
+  }
 }
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -495,11 +502,7 @@ impl TemplateCache {
     };
     let root = self.entries.get(&id).map_or_else(|| normalize_path(path), |e| e.path.clone());
     let snap = self.resolved.load();
-    let cached = match namespace {
-      None => snap.unscoped.get(root.as_path()),
-      Some(ns) => snap.scoped.get(ns).and_then(|m| m.get(root.as_path())),
-    };
-    if let Some((hit_id, hit)) = cached
+    if let Some((hit_id, hit)) = snap.get(root.as_path(), namespace)
       && *hit_id == id
     {
       self.touch_resolved(id, &hit.1);
@@ -702,34 +705,27 @@ impl TemplateService {
   }
   fn resolve_entry(&self, path: &Path, namespace: Option<&Path>) -> Result<ResolvedEntry, TemplateError> {
     let snap = self.resolved.load();
-    let hit = match namespace {
-      None => snap.unscoped.get(path),
-      Some(ns) => snap.scoped.get(ns).and_then(|m| m.get(path)),
-    };
-    if let Some((_, entry)) = hit
+    if let Some((_, entry)) = snap.get(path, namespace)
       && entry.1.touched_epoch.load(Ordering::Relaxed) == self.eviction_epoch.load(Ordering::Relaxed)
     {
       return Ok(entry.clone());
     }
     lock::read(&self.cache).resolve_for_render_cached(path, namespace)
   }
+  fn render_with_graph(&self, tpl: &CompiledTemplate, graph: &ResolvedGraph, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
+    let hosts = self.hosts.load();
+    let html = render_to_string_borrowed(tpl, props, &graph.components, &hosts, self.limits, Some(&graph.scoped))?;
+    Ok(TemplateResponse { digest: tpl.hash, html })
+  }
   fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     let snap = self.resolved.load();
-    let hit = match namespace {
-      None => snap.unscoped.get(path),
-      Some(ns) => snap.scoped.get(ns).and_then(|m| m.get(path)),
-    };
-    if let Some((_, (tpl, graph))) = hit
+    if let Some((_, (tpl, graph))) = snap.get(path, namespace)
       && graph.touched_epoch.load(Ordering::Relaxed) == self.eviction_epoch.load(Ordering::Relaxed)
     {
-      let hosts = self.hosts.load();
-      let html = render_to_string_borrowed(tpl, props, &graph.components, &hosts, self.limits, Some(&graph.scoped))?;
-      return Ok(TemplateResponse { digest: tpl.hash, html });
+      return self.render_with_graph(tpl, graph, props);
     }
     let (tpl, graph) = lock::read(&self.cache).resolve_for_render_cached(path, namespace)?;
-    let hosts = self.hosts.load();
-    let html = render_to_string_borrowed(&tpl, props, &graph.components, &hosts, self.limits, Some(&graph.scoped))?;
-    Ok(TemplateResponse { digest: tpl.hash, html })
+    self.render_with_graph(&tpl, &graph, props)
   }
   pub fn render_context(&self) -> RenderContext {
     if let Some(resolved) = self.resolved.load().all.as_ref() {
@@ -749,14 +745,11 @@ impl TemplateService {
     let (tpl, resolved) = self.resolve_entry(path, namespace)?;
     Ok((tpl, self.build_render_context(&resolved)))
   }
-  fn resolve_for_render(&self, path: impl AsRef<Path>) -> Result<(Arc<CompiledTemplate>, RenderContext), TemplateError> {
-    self.resolve_for_render_in(path.as_ref(), None)
-  }
   pub fn render(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     self.render_buffered(path.as_ref(), None, props)
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
-    let (tpl, rc) = self.resolve_for_render(path.as_ref())?;
+    let (tpl, rc) = self.resolve_for_render_in(path.as_ref(), None)?;
     render_stream(&tpl, props, &rc)
   }
 }
@@ -909,30 +902,19 @@ mod watcher_impl {
       self.dispose();
     }
   }
-  fn evict_dir(cache: &mut TemplateCache, prefixes: &[Option<&Path>], include_relative: bool, op: impl Fn(&mut TemplateCache, &Path) -> Vec<TemplateId>) -> Vec<TemplateId> {
-    let paths: Vec<_> = cache.path_to_id.keys().filter(|p| (include_relative && p.is_relative()) || prefixes.iter().flatten().any(|pre| p.starts_with(pre))).cloned().collect();
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for p in &paths {
-      for id in op(cache, p) {
-        if seen.insert(id) {
-          out.push(id);
-        }
-      }
+  fn collect_invalidations<'a>(cache: &mut TemplateCache, paths: impl IntoIterator<Item = &'a Path>, op: impl Fn(&mut TemplateCache, &Path) -> Vec<TemplateId>) -> Vec<TemplateId> {
+    let (mut seen, mut out) = (HashSet::new(), Vec::new());
+    for p in paths {
+      out.extend(op(cache, p).into_iter().filter(|id| seen.insert(*id)));
     }
     out
   }
+  fn evict_dir(cache: &mut TemplateCache, prefixes: &[Option<&Path>], include_relative: bool, op: impl Fn(&mut TemplateCache, &Path) -> Vec<TemplateId>) -> Vec<TemplateId> {
+    let paths: Vec<_> = cache.path_to_id.keys().filter(|p| (include_relative && p.is_relative()) || prefixes.iter().flatten().any(|pre| p.starts_with(pre))).cloned().collect();
+    collect_invalidations(cache, paths.iter().map(PathBuf::as_path), op)
+  }
   fn apply_paths(cache: &mut TemplateCache, path: &Path, alt_path: Option<&Path>, rel_path: Option<&Path>, op: impl Fn(&mut TemplateCache, &Path) -> Vec<TemplateId>) -> Vec<TemplateId> {
-    let mut seen = HashSet::new();
-    let mut out = Vec::new();
-    for p in [Some(path), alt_path, rel_path].into_iter().flatten() {
-      for id in op(cache, p) {
-        if seen.insert(id) {
-          out.push(id);
-        }
-      }
-    }
-    out
+    collect_invalidations(cache, [Some(path), alt_path, rel_path].into_iter().flatten(), op)
   }
   pub fn is_template_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro"))
@@ -950,8 +932,7 @@ mod server_impl {
   use cordis_server::{HttpError, HttpMiddleware, HttpRoute, Request, RouteOptions, RoutePath, Server, ServerError};
 
   use super::{TemplateService, resolve_scoped_entry};
-  use crate::engine::{render_to_ssr_html, render_to_string};
-  use crate::{TemplateError, TemplateValue};
+  use crate::{TemplateError, TemplateValue, render_to_ssr_html, render_to_string};
 
   fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
     ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
