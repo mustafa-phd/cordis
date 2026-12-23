@@ -26,7 +26,9 @@ use std::{
 type Res<T> = Result<T, ServerError>;
 pub type BoxByteStream = Pin<Box<dyn Stream<Item = Res<Bytes>> + Send>>;
 #[cfg(not(target_arch = "wasm32"))]
-pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<ntex::util::Bytes>> + Send>>;
+pub use ntex::util::Bytes as NativeBytes;
+#[cfg(not(target_arch = "wasm32"))]
+pub type BoxNativeByteStream = Pin<Box<dyn Stream<Item = Res<NativeBytes>> + Send>>;
 
 fn herr(s: u16, m: &str) -> ServerError {
   HttpError::new(s, Some(m)).into()
@@ -612,11 +614,11 @@ impl Response {
     self.finish(FinalizedBody::from_bytes(d.into()))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  fn native_bytes(&self, d: ntex::util::Bytes) -> &Self {
-    self.finish(FinalizedBody::from_native_bytes(d))
+  pub fn native_bytes(&self, d: impl Into<NativeBytes>) -> &Self {
+    self.finish(FinalizedBody::from_native_bytes(d.into()))
   }
   #[cfg(not(target_arch = "wasm32"))]
-  pub(crate) fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
+  pub fn native_stream(&self, s: BoxNativeByteStream) -> &Self {
     self.finish(FinalizedBody::NativeStream { stream: Mutex::new(s), content_length: None })
   }
   fn finish_vec(&self, b: Vec<u8>) -> &Self {
@@ -670,7 +672,7 @@ impl Response {
     if loc.is_empty() || loc.bytes().any(|b| b < 0x20 || b == 0x7f) {
       return Err(ServerError::internal("invalid redirect location"));
     }
-    Ok(self.status(status).set_header_str("location", loc).bytes(Vec::new()))
+    Ok(self.status(status).set_header_str("location", loc).finish(FinalizedBody::Empty))
   }
   pub fn stream(&self, s: BoxByteStream) -> &Self {
     self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None })
@@ -1048,15 +1050,17 @@ pub mod route {
 }
 
 pub mod http {
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use super::BoxNativeByteStream;
   pub use super::{
     BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response, decode_percent_lenient, format_http_date, from_json_slice, is_fresh, sanitize_header_value, to_json_vec,
   };
+  #[cfg(not(target_arch = "wasm32"))]
+  pub use super::{BoxNativeByteStream, NativeBytes};
   use super::{Res, is_valid_http_token};
 
   pub mod body {
     pub use super::{BoxByteStream, FinalizedBody, Headers, HttpResponseData, Request, Response};
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use super::{BoxNativeByteStream, NativeBytes};
   }
 
   pub mod accept {
@@ -1441,10 +1445,10 @@ pub mod http {
       O: Send + 'static,
       S: Stream<Item = Result<B, ServerError>> + Unpin + Send + 'static,
     {
-      stream::unfold(Some((inp, None::<Enc>)), move |st| async move {
-        let (mut inp, mut enc_state) = st?;
+      stream::unfold(Some((inp, None::<Enc>, Vec::<u8>::new())), move |st| async move {
+        let (mut inp, mut enc_state, mut buf) = st?;
         loop {
-          let mut buf = Vec::new();
+          buf.clear();
           let mut eof = false;
           loop {
             match inp.next().await {
@@ -1477,20 +1481,39 @@ pub mod http {
               None => break,
             }
           }
-          let (next_state, res) = match Handle::try_current() {
-            Ok(handle) => match handle.spawn_blocking(move || compress_batch(enc, enc_state, &buf, eof)).await {
-              Ok(pair) => pair,
-              Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
-            },
-            Err(_) => compress_batch(enc, enc_state, &buf, eof),
+          let (next_state, res) = if buf.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+            compress_batch(enc, enc_state, &buf, eof)
+          } else {
+            match Handle::try_current() {
+              Ok(handle) => match handle
+                .spawn_blocking(move || {
+                  let pair = compress_batch(enc, enc_state, &buf, eof);
+                  (buf, pair)
+                })
+                .await
+              {
+                Ok((returned_buf, pair)) => {
+                  buf = returned_buf;
+                  pair
+                }
+                Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
+              },
+              Err(_) => compress_batch(enc, enc_state, &buf, eof),
+            }
           };
           enc_state = next_state;
+          if !eof {
+            buf.clear();
+            if buf.capacity() > BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 4 {
+              buf.shrink_to(BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 2);
+            }
+          }
           match res {
             Ok(v) if eof => {
               return if v.is_empty() { None } else { Some((Ok(wrap(v)), None)) };
             }
             Ok(v) if !v.is_empty() => {
-              return Some((Ok(wrap(v)), Some((inp, enc_state))));
+              return Some((Ok(wrap(v)), Some((inp, enc_state, buf))));
             }
             Ok(_) => {}
             Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
@@ -2535,7 +2558,7 @@ pub mod server {
       FinalizedBody::NativeBytes(d) => b.body(d),
       FinalizedBody::Bytes(d) => b.body(NB::copy_from_slice(&d)),
       FinalizedBody::NativeStream { stream, content_length } => finish_stream(b, stream, content_length, std::convert::identity),
-      FinalizedBody::Stream { stream, content_length } => finish_stream(b, stream, content_length, |d| NB::copy_from_slice(&d)),
+      FinalizedBody::Stream { stream, content_length } => finish_stream(b, stream, content_length, |d| if d.is_empty() { NB::new() } else { NB::copy_from_slice(&d) }),
     };
     *r.headers_mut() = resp.headers.inner;
     if close {
