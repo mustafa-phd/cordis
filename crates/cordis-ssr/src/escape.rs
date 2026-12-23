@@ -359,62 +359,29 @@ fn escape_template_closes_in(s: &str, mut i: usize, emit: &mut impl FnMut(usize)
 
 fn scan_raw_mode(s: &str, start: usize, mode: LexMode, state: &mut TemplateScanState, emit_escape: &mut impl FnMut(usize)) -> Option<usize> {
   let tail = &s[start..];
-  match mode {
-    LexMode::Plaintext => {
-      state.mode = LexMode::Plaintext;
+  let (res, unclosed_mode, escape_closed) = match mode {
+    LexMode::Plaintext => (RawClose::Unclosed, LexMode::Plaintext, false),
+    LexMode::Noscript => (find_non_script_raw_close(tail, "noscript"), LexMode::Noscript, true),
+    LexMode::RawText(tag) => (find_non_script_raw_close(tail, tag), LexMode::RawText(tag), false),
+    LexMode::Script(mut script_state) => {
+      let res = find_script_tag_close_with_state(tail, &mut script_state);
+      (res, LexMode::Script(script_state), false)
+    }
+    _ => return Some(start),
+  };
+  match res {
+    RawClose::Closed(_, end) => {
+      if escape_closed {
+        escape_template_closes_in(&s[..start + end], start, emit_escape);
+      }
+      state.mode = LexMode::Data;
+      Some(start + end)
+    }
+    RawClose::Unclosed | RawClose::SplitUnclosed => {
+      state.mode = if matches!(res, RawClose::SplitUnclosed) { LexMode::FailClosed } else { unclosed_mode };
       escape_template_closes_in(s, start, emit_escape);
       None
     }
-    LexMode::Noscript => match find_non_script_raw_close(tail, "noscript") {
-      RawClose::Closed(_, end) => {
-        escape_template_closes_in(&s[..start + end], start, emit_escape);
-        state.mode = LexMode::Data;
-        Some(start + end)
-      }
-      RawClose::Unclosed => {
-        state.mode = LexMode::Noscript;
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-      RawClose::SplitUnclosed => {
-        state.mode = LexMode::FailClosed;
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-    },
-    LexMode::RawText(tag) => match find_non_script_raw_close(tail, tag) {
-      RawClose::Closed(_, end) => {
-        state.mode = LexMode::Data;
-        Some(start + end)
-      }
-      RawClose::Unclosed => {
-        state.mode = LexMode::RawText(tag);
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-      RawClose::SplitUnclosed => {
-        state.mode = LexMode::FailClosed;
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-    },
-    LexMode::Script(mut script_state) => match find_script_tag_close_with_state(tail, &mut script_state) {
-      RawClose::Closed(_, end) => {
-        state.mode = LexMode::Data;
-        Some(start + end)
-      }
-      RawClose::Unclosed => {
-        state.mode = LexMode::Script(script_state);
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-      RawClose::SplitUnclosed => {
-        state.mode = LexMode::FailClosed;
-        escape_template_closes_in(s, start, emit_escape);
-        None
-      }
-    },
-    _ => Some(start),
   }
 }
 
@@ -767,6 +734,15 @@ pub enum CloseTagScan {
   NoGt,
 }
 
+impl CloseTagScan {
+  const fn matched(self) -> Option<usize> {
+    match self {
+      Self::Matched(len) => Some(len),
+      Self::NoMatch | Self::NoGt => None,
+    }
+  }
+}
+
 fn scan_close_tag_inner(src: &str, tag: &str, case_sensitive: bool) -> CloseTagScan {
   let Some(rest) = src.strip_prefix("</") else {
     return CloseTagScan::NoMatch;
@@ -798,19 +774,13 @@ pub fn scan_close_tag_exact_status(src: &str, tag: &str) -> CloseTagScan {
 /// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` (ASCII case-insensitive),
 /// returning its byte length.
 pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
-  match scan_close_tag_inner(src, tag, false) {
-    CloseTagScan::Matched(len) => Some(len),
-    CloseTagScan::NoMatch | CloseTagScan::NoGt => None,
-  }
+  scan_close_tag_status(src, tag).matched()
 }
 
 /// Matches a closing tag `</tag([ \t\r\n\f/][^>]*)?>` at the start of `src` with exact case,
 /// returning its byte length.
 pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
-  match scan_close_tag_inner(src, tag, true) {
-    CloseTagScan::Matched(len) => Some(len),
-    CloseTagScan::NoMatch | CloseTagScan::NoGt => None,
-  }
+  scan_close_tag_exact_status(src, tag).matched()
 }
 
 enum RawClose {
