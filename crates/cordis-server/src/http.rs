@@ -1071,11 +1071,30 @@ pub mod compression {
         }
     }
 
+    pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
+
     pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
         let mut e = Enc::new(enc);
         let mut out = e.push(input)?;
         out.extend_from_slice(&e.finish()?);
         Ok(out)
+    }
+
+    pub async fn compress_bytes_async(
+        enc: CompressionEncoding,
+        input: Bytes,
+    ) -> std::io::Result<Bytes> {
+        if input.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
+            return compress_bytes(enc, &input).map(Bytes::from);
+        }
+        match Handle::try_current() {
+            Ok(handle) => handle
+                .spawn_blocking(move || compress_bytes(enc, &input))
+                .await
+                .map_err(std::io::Error::other)?
+                .map(Bytes::from),
+            Err(_) => compress_bytes(enc, &input).map(Bytes::from),
+        }
     }
 
     pub fn compress_stream(enc: CompressionEncoding, mut inp: BoxByteStream) -> BoxByteStream {

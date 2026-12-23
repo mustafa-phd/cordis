@@ -463,11 +463,12 @@ pub mod static_files {
         bytes::Bytes,
         cordis_core::Context,
         cordis_fs::{
-            EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, StatOptions, Stats,
-            glob::GlobMatcher,
+            EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet,
+            ResolveAndStatResult, StatOptions, Stats, glob::GlobMatcher,
         },
         futures_util::StreamExt,
         std::sync::Arc,
+        tokio::sync::OnceCell,
         url::Url,
     };
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -572,9 +573,15 @@ pub mod static_files {
     #[cfg(not(target_arch = "wasm32"))]
     pub type StaticHandle = Arc<HttpRoute>;
     #[cfg(not(target_arch = "wasm32"))]
+    struct CachedRoot {
+        root: Url,
+        confined_fs: Fs,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     struct State {
         fs: Fs,
         root: Url,
+        cached_root: OnceCell<CachedRoot>,
         prefix: String,
         cfg: StaticConfig,
         excludes: GlobMatcher,
@@ -619,6 +626,7 @@ pub mod static_files {
         let st = Arc::new(State {
             fs,
             root,
+            cached_root: OnceCell::new(),
             prefix,
             excludes: GlobMatcher::new(&cfg.exclude),
             cfg,
@@ -664,15 +672,32 @@ pub mod static_files {
         Some(u)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    async fn verify_confined(fs: &Fs, pfx: &str, url: &Url) -> bool {
-        fs.realpath(url.clone())
+    async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> {
+        st.cached_root
+            .get_or_try_init(|| async {
+                let croot = st.fs.realpath(st.root.clone()).await?;
+                let croot_trimmed = croot.as_str().trim_end_matches('/');
+                let pfx = format!("{croot_trimmed}/");
+                let root = Url::parse(&pfx)
+                    .map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
+                let confined_fs = st
+                    .fs
+                    .with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?;
+                Ok(CachedRoot { root, confined_fs })
+            })
             .await
-            .is_ok_and(|c| c.as_str().starts_with(pfx))
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    struct ResolvedFile {
+        logical: Url,
+        canonical: Url,
+        stats: Stats,
+        precompressed: Option<&'static str>,
     }
     #[cfg(not(target_arch = "wasm32"))]
     enum ResolveOutcome {
-        File(Url, Stats),
-        RedirectDir(Url),
+        File(Box<ResolvedFile>),
+        RedirectDir,
     }
     #[cfg(not(target_arch = "wasm32"))]
     async fn serve(
@@ -724,17 +749,39 @@ pub mod static_files {
         if st.excludes.is_match(rel) {
             return reject(404, next).await;
         }
-        let Ok(croot) = st.fs.realpath(st.root.clone()).await else {
+        let Ok(cached) = cached_root(st).await else {
             return empty(500);
         };
-        let croot_trimmed = croot.as_str().trim_end_matches('/');
-        let pfx = format!("{croot_trimmed}/");
+        let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
+            && let Some(ae) = req.header("accept-encoding")
+        {
+            let low = ae.to_ascii_lowercase();
+            match (low.contains("br"), low.contains("gzip")) {
+                (true, true) => &[("br", ".br"), ("gzip", ".gz")],
+                (true, false) => &[("br", ".br")],
+                (false, true) => &[("gzip", ".gz")],
+                (false, false) => &[],
+            }
+        } else {
+            &[]
+        };
         let segs: Vec<&str> = rel
             .split('/')
             .filter(|s| !s.is_empty() && *s != ".")
             .collect();
-        let mut target = resolve(&st.fs, &st.root, &segs, &st.cfg, raw_path.ends_with('/')).await;
-        if target.is_err()
+        let mut target = resolve(
+            &cached.confined_fs,
+            &cached.root,
+            &segs,
+            &st.cfg,
+            raw_path.ends_with('/'),
+            st.cfg.redirect && !raw_path.ends_with('/'),
+            pre_encs,
+        )
+        .await;
+        if target
+            .as_ref()
+            .is_err_and(|e| e.code == FsErrorCode::NotFound)
             && let Some(ref spa) = st.cfg.spa_fallback
         {
             let spa_segs: Vec<&str> = spa
@@ -742,18 +789,19 @@ pub mod static_files {
                 .split('/')
                 .filter(|s| !s.is_empty() && *s != ".")
                 .collect();
-            target = resolve(&st.fs, &st.root, &spa_segs, &st.cfg, true).await;
+            target = resolve(
+                &cached.confined_fs,
+                &cached.root,
+                &spa_segs,
+                &st.cfg,
+                spa.ends_with('/'),
+                false,
+                pre_encs,
+            )
+            .await;
         }
-        let (furl, stats) = match target {
-            Ok(ResolveOutcome::RedirectDir(dir_url)) => {
-                let confined = st
-                    .fs
-                    .realpath(dir_url)
-                    .await
-                    .is_ok_and(|c| c.as_str() == croot_trimmed || c.as_str().starts_with(&pfx));
-                if !confined {
-                    return empty(403);
-                }
+        let (logical, url, s, pre) = match target {
+            Ok(ResolveOutcome::RedirectDir) => {
                 let trimmed = raw_path.trim_start_matches('/');
                 let mut loc = format!("/{trimmed}/");
                 if let Some((_, q)) = req.url().split_once('?') {
@@ -765,35 +813,18 @@ pub mod static_files {
                     .bytes(Vec::new());
                 return Ok(None);
             }
-            Ok(ResolveOutcome::File(u, s)) => (u, s),
+            Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
             Err(e) => {
                 return match e.code {
                     FsErrorCode::NotFound => reject(404, next).await,
-                    FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied => empty(403),
+                    FsErrorCode::PermissionDenied
+                    | FsErrorCode::InterceptDenied
+                    | FsErrorCode::NotSupported => empty(403),
                     FsErrorCode::InvalidPath => empty(400),
                     _ => empty(500),
                 };
             }
         };
-        if !verify_confined(&st.fs, &pfx, &furl).await {
-            return empty(403);
-        }
-        let (mut url, mut s, mut pre) = (furl.clone(), stats, None);
-        if st.cfg.precompressed
-            && let Some(ae) = req.header("accept-encoding")
-        {
-            let low = ae.to_ascii_lowercase();
-            for (enc, ext) in [("br", ".br"), ("gzip", ".gz")] {
-                if low.contains(enc)
-                    && let Some(u) = append_ext(&furl, ext)
-                    && let Some(fs) = stat_file(&st.fs, &u).await
-                    && verify_confined(&st.fs, &pfx, &u).await
-                {
-                    (url, s, pre) = (u, fs, Some(enc));
-                    break;
-                }
-            }
-        }
         let etag = st
             .cfg
             .etag
@@ -814,7 +845,7 @@ pub mod static_files {
                 format!("public, max-age={}{imm}", st.cfg.max_age),
             );
         }
-        res.set_header("content-type", mime_type_for_path(furl.path()));
+        res.set_header("content-type", mime_type_for_path(logical.path()));
         if let Some(enc) = pre {
             res.set_header("content-encoding", enc)
                 .append_header("vary", "Accept-Encoding");
@@ -842,11 +873,8 @@ pub mod static_files {
             },
             _ => None,
         };
-        let confined_fs = st
-            .fs
-            .with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))
-            .map_err(|e| ServerError::internal(e.to_string()))?;
-        let mut file = confined_fs
+        let mut file = cached
+            .confined_fs
             .file(url)
             .map_err(|e| ServerError::internal(e.to_string()))?;
         if let Some((a, b)) = range {
@@ -869,11 +897,65 @@ pub mod static_files {
         Ok(None)
     }
     #[cfg(not(target_arch = "wasm32"))]
-    async fn stat_file(fs: &Fs, url: &Url) -> Option<Stats> {
-        fs.stat(url.clone(), StatOptions::default())
+    async fn resolve_stat_file(fs: &Fs, url: &Url) -> Option<ResolveAndStatResult> {
+        fs.resolve_and_stat(url.clone(), StatOptions::default())
             .await
             .ok()
-            .filter(|s| s.entry_type == EntryType::File)
+            .filter(|r| r.stats.entry_type == EntryType::File)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn probe_precompressed(
+        fs: &Fs,
+        logical: &Url,
+        pre_encs: &[(&'static str, &'static str)],
+    ) -> Option<ResolveOutcome> {
+        for &(enc, ext) in pre_encs {
+            if let Some(u) = append_ext(logical, ext)
+                && let Some(r) = resolve_stat_file(fs, &u).await
+            {
+                return Some(ResolveOutcome::File(Box::new(ResolvedFile {
+                    logical: logical.clone(),
+                    canonical: r.url,
+                    stats: r.stats,
+                    precompressed: Some(enc),
+                })));
+            }
+        }
+        None
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    async fn resolve_file_candidate(
+        fs: &Fs,
+        logical: Url,
+        pre_encs: &[(&'static str, &'static str)],
+    ) -> Result<Option<ResolveOutcome>, FsError> {
+        if let Some(found) = probe_precompressed(fs, &logical, pre_encs).await {
+            return Ok(Some(found));
+        }
+        match fs
+            .resolve_and_stat(logical.clone(), StatOptions::default())
+            .await
+        {
+            Ok(r) if r.stats.entry_type == EntryType::File => {
+                Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile {
+                    logical,
+                    canonical: r.url,
+                    stats: r.stats,
+                    precompressed: None,
+                }))))
+            }
+            Err(e)
+                if matches!(
+                    e.code,
+                    FsErrorCode::PermissionDenied
+                        | FsErrorCode::InterceptDenied
+                        | FsErrorCode::NotSupported
+                ) =>
+            {
+                Err(e)
+            }
+            _ => Ok(None),
+        }
     }
     #[cfg(not(target_arch = "wasm32"))]
     async fn resolve(
@@ -882,34 +964,51 @@ pub mod static_files {
         segs: &[&str],
         cfg: &StaticConfig,
         ends_with_slash: bool,
+        allow_redirect: bool,
+        pre_encs: &[(&'static str, &'static str)],
     ) -> Result<ResolveOutcome, FsError> {
         let t = push_segments(root, segs)?;
-        match fs.stat(t.clone(), StatOptions::default()).await {
-            Ok(st) if st.entry_type == EntryType::File => Ok(ResolveOutcome::File(t, st)),
-            Ok(st) if st.entry_type == EntryType::Directory => {
-                if cfg.redirect && !ends_with_slash {
-                    return Ok(ResolveOutcome::RedirectDir(t));
+        if !segs.is_empty()
+            && !ends_with_slash
+            && let Some(found) = probe_precompressed(fs, &t, pre_encs).await
+        {
+            return Ok(found);
+        }
+        match fs.resolve_and_stat(t.clone(), StatOptions::default()).await {
+            Ok(r) if r.stats.entry_type == EntryType::File => {
+                Ok(ResolveOutcome::File(Box::new(ResolvedFile {
+                    logical: t,
+                    canonical: r.url,
+                    stats: r.stats,
+                    precompressed: None,
+                })))
+            }
+            Ok(r) if r.stats.entry_type == EntryType::Directory => {
+                if allow_redirect {
+                    return Ok(ResolveOutcome::RedirectDir);
                 }
                 for i in &cfg.index {
                     let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
                     if let Ok(u) = push_segments(&t, &idx_segs)
-                        && let Some(s) = stat_file(fs, &u).await
+                        && let Some(found) = resolve_file_candidate(fs, u, pre_encs).await?
                     {
-                        return Ok(ResolveOutcome::File(u, s));
+                        return Ok(found);
                     }
                 }
                 Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
             }
             Err(e) => {
-                if let Some((last, init)) = segs.split_last() {
+                if e.code == FsErrorCode::NotFound
+                    && let Some((last, init)) = segs.split_last()
+                {
                     for x in &cfg.extensions {
                         let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
                         let mut ext_segs = init.to_vec();
                         ext_segs.push(&with_ext);
                         if let Ok(u) = push_segments(root, &ext_segs)
-                            && let Some(s) = stat_file(fs, &u).await
+                            && let Some(found) = resolve_file_candidate(fs, u, pre_encs).await?
                         {
-                            return Ok(ResolveOutcome::File(u, s));
+                            return Ok(found);
                         }
                     }
                 }
