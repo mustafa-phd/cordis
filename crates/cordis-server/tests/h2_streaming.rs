@@ -391,7 +391,7 @@ async fn h2_rst_stream_cancellation_cleans_up_without_breaking_siblings() {
           let guard = StreamDropGuard { dropped, notify };
           let s = stream::unfold((0u64, guard), |(seq, guard)| async move {
             if seq > 0 {
-              tokio::time::sleep(Duration::from_millis(15)).await;
+              futures_util::future::pending::<()>().await;
             }
             let chunk = Bytes::from(format!("chunk-{seq}\n"));
             Some((Ok::<Bytes, ServerError>(chunk), (seq + 1, guard)))

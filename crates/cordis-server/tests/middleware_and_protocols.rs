@@ -518,33 +518,34 @@ async fn acl_blocks_disallowed_hosts_on_fallbacks_and_health_routes_and_route_ch
 #[tokio::test]
 async fn rate_limit_store_prunes_expired_front_keys_before_eviction() {
   use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
-  use std::time::Duration;
+  use std::time::{Duration, Instant};
 
   // 64 max_keys across 16 shards -> capacity 4 per shard
+  let t0 = Instant::now();
   let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 40, max_keys: 64, ..RateLimitConfig::default() });
 
-  // Fill every shard with keys expiring at t=40ms
+  // Fill every shard with keys expiring at t0 + 40ms
   for i in 0..128 {
-    assert!(store.check(&format!("old-{i}")).allowed);
+    assert!(store.check_at(&format!("old-{i}"), t0).allowed);
   }
 
-  // At t=25ms, insert an active client that exhausts its quota (expires at t=65ms)
-  tokio::time::sleep(Duration::from_millis(25)).await;
-  assert!(store.check("active-client").allowed);
-  assert!(!store.check("active-client").allowed);
+  // At t0 + 25ms, insert an active client that exhausts its quota (expires at t0 + 65ms)
+  let t1 = t0 + Duration::from_millis(25);
+  assert!(store.check_at("active-client", t1).allowed);
+  assert!(!store.check_at("active-client", t1).allowed);
 
-  // At t=50ms, all old-* entries are expired while active-client is still active
-  tokio::time::sleep(Duration::from_millis(25)).await;
+  // At t0 + 50ms, all old-* entries are expired while active-client is still active
+  let t2 = t0 + Duration::from_millis(50);
   for i in 0..16 {
-    assert!(store.check(&format!("new-{i}")).allowed);
+    assert!(store.check_at(&format!("new-{i}"), t2).allowed);
   }
 
   // Expired front entries were pruned instead of evicting active-client
-  assert!(!store.check("active-client").allowed);
+  assert!(!store.check_at("active-client", t2).allowed);
 
-  // After active-client's own window expires, it is allowed again
-  tokio::time::sleep(Duration::from_millis(30)).await;
-  assert!(store.check("active-client").allowed);
+  // After active-client's own window expires (t0 + 65ms), it is allowed again
+  let t3 = t0 + Duration::from_millis(65);
+  assert!(store.check_at("active-client", t3).allowed);
 }
 
 #[cfg(all(feature = "acl", feature = "cors", feature = "forwarded"))]
