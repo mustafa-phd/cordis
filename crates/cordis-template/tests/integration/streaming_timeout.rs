@@ -67,15 +67,20 @@ async fn never_resolving_slot_times_out_under_boundary_timeout_in_stream_and_str
         .with_options(fallback_ooo)
         .with_async_slot("feed", std::future::pending);
 
-    let ooo_stream = render_stream(&tpl, &HashMap::new(), &ctx_fb_ooo).expect("ooo render_stream");
-    let ooo_streamed = collect_stream(ooo_stream)
-        .await
-        .expect("ooo fallback stream succeeds");
-    assert!(ooo_streamed.contains("<template id=\"cordis-s-0\""));
-    assert!(ooo_streamed.contains("$cordisRC(0)"));
-    assert!(ooo_streamed.contains(
-        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>Loading failed</p></template>"
+    let mut ooo_stream =
+        render_stream(&tpl, &HashMap::new(), &ctx_fb_ooo).expect("ooo render_stream");
+    let mut ooo_chunks = Vec::new();
+    while let Some(chunk) = ooo_stream.next().await {
+        ooo_chunks.push(chunk.expect("ooo fallback chunk succeeds"));
+    }
+    assert_eq!(ooo_chunks.len(), 2, "ooo_chunks: {ooo_chunks:?}");
+    assert!(ooo_chunks[0].starts_with(
+        "<main><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><p>Loading failed</p><!--/cordis-s-0--><footer>End</footer></main><script>window.$cordisRC="
     ));
+    assert_eq!(
+        ooo_chunks[1],
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>Loading failed</p></template><script>$cordisRC(0)</script>"
+    );
 
     // render_to_string_async always emits plain in-order HTML without swap scripts even with OutOfOrder options
     let buffered = render_to_string_async(&tpl, &HashMap::new(), &ctx_fb_ooo)
@@ -148,8 +153,6 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         });
 
     let stream = render_stream(&tpl, &HashMap::new(), &ctx_fb).expect("render_stream");
-    // Wait past render_timeout before polling to verify overall_sleep deadline triggers immediately
-    tokio::time::sleep(Duration::from_millis(45)).await;
     let streamed = collect_stream(stream)
         .await
         .expect("fallback stream drains after render_timeout");
@@ -160,12 +163,26 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
     assert!(dropped_a.load(Ordering::SeqCst), "slot a future dropped");
     assert!(dropped_b.load(Ordering::SeqCst), "slot b future dropped");
 
+    // 1b. Zero render_timeout triggers immediately on first poll without waiting
+    let mut zero_fb_opts = RenderOptions::default().with_error_mode(ErrorMode::Fallback);
+    zero_fb_opts.streaming_mode = StreamingMode::InOrder;
+    zero_fb_opts.render_timeout = Some(Duration::ZERO);
+    let ctx_zero_fb = RenderContext::new()
+        .with_options(zero_fb_opts)
+        .with_async_slot("a", std::future::pending)
+        .with_async_slot("b", std::future::pending);
+    let zero_stream = render_stream(&tpl, &HashMap::new(), &ctx_zero_fb).expect("zero stream");
+    let zero_streamed = collect_stream(zero_stream)
+        .await
+        .expect("zero render_timeout fallback drains immediately");
+    assert_eq!(zero_streamed, streamed);
+
     let buffered = render_to_string_async(&tpl, &HashMap::new(), &ctx_fb)
         .await
         .expect("fallback render_to_string_async succeeds");
     assert_eq!(buffered, streamed);
 
-    // 2. ErrorMode::Strict returns TemplateError::Render on overall render_timeout
+    // 2. ErrorMode::Strict returns TemplateError::Render on overall render_timeout (and zero deadline)
     let mut strict_opts = RenderOptions::default().with_error_mode(ErrorMode::Strict);
     strict_opts.render_timeout = Some(Duration::from_millis(25));
     let ctx_strict = RenderContext::new()
@@ -174,13 +191,28 @@ async fn never_resolving_slot_times_out_under_render_timeout_in_stream_and_strin
         .with_async_slot("b", std::future::pending);
 
     let stream = render_stream(&tpl, &HashMap::new(), &ctx_strict).expect("render_stream");
-    tokio::time::sleep(Duration::from_millis(40)).await;
     let err = collect_stream(stream)
         .await
         .expect_err("strict stream must fail on render_timeout");
     assert!(
         matches!(&err, TemplateError::Render(msg) if msg.contains("timeout")),
         "expected overall render timeout error, got {err:?}"
+    );
+
+    let mut zero_strict_opts = RenderOptions::default().with_error_mode(ErrorMode::Strict);
+    zero_strict_opts.render_timeout = Some(Duration::ZERO);
+    let ctx_zero_strict = RenderContext::new()
+        .with_options(zero_strict_opts)
+        .with_async_slot("a", std::future::pending)
+        .with_async_slot("b", std::future::pending);
+    let zero_err = collect_stream(
+        render_stream(&tpl, &HashMap::new(), &ctx_zero_strict).expect("zero strict stream"),
+    )
+    .await
+    .expect_err("zero render_timeout strict stream must fail immediately");
+    assert!(
+        matches!(&zero_err, TemplateError::Render(msg) if msg.contains("timeout")),
+        "expected immediate render timeout error, got {zero_err:?}"
     );
 
     let err = render_to_string_async(&tpl, &HashMap::new(), &ctx_strict)
@@ -387,32 +419,49 @@ async fn render_stream_honors_out_of_order_and_in_order_modes_with_concurrent_sl
         .expect("compile multi-slot template");
 
     let make_ctx = |mode: StreamingMode| {
+        let fast_done = Arc::new(tokio::sync::Notify::new());
+        let wait_fast = Arc::clone(&fast_done);
         RenderContext::new()
             .with_options(RenderOptions {
                 streaming_mode: mode,
                 ..RenderOptions::default()
             })
-            .with_async_slot("slow", || async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
-                Ok("<p>SLOW</p>".to_owned())
+            .with_async_slot("slow", move || {
+                let notify = Arc::clone(&wait_fast);
+                async move {
+                    notify.notified().await;
+                    Ok("<p>SLOW</p>".to_owned())
+                }
             })
-            .with_async_slot("fast", || async { Ok("<p>FAST</p>".to_owned()) })
+            .with_async_slot("fast", move || {
+                let notify = Arc::clone(&fast_done);
+                async move {
+                    notify.notify_one();
+                    Ok("<p>FAST</p>".to_owned())
+                }
+            })
     };
 
-    // OutOfOrder flushes shell + placeholders first, then fast slot before slow slot.
+    // OutOfOrder flushes shell + placeholders + swap runtime first, then fast slot before slow slot.
     let mut ooo = render_stream(&tpl, &HashMap::new(), &make_ctx(StreamingMode::OutOfOrder))
         .expect("ooo stream");
     let mut ooo_chunks = Vec::new();
     while let Some(c) = ooo.next().await {
         ooo_chunks.push(c.expect("ooo chunk"));
     }
-    assert_eq!(ooo_chunks.len(), 3);
-    assert!(ooo_chunks[0].contains("<template id=\"cordis-s-0\""));
-    assert!(ooo_chunks[0].contains("<span>slow-loading</span>"));
-    assert!(ooo_chunks[0].contains("<span>fast-loading</span>"));
-    assert!(ooo_chunks[0].contains("window.$cordisRC"));
-    assert!(ooo_chunks[1].contains("<p>FAST</p>"));
-    assert!(ooo_chunks[2].contains("<p>SLOW</p>"));
+    assert_eq!(ooo_chunks.len(), 3, "ooo_chunks: {ooo_chunks:?}");
+    assert!(ooo_chunks[0].starts_with(
+        "<main><template id=\"cordis-s-0\" data-cordis-s=\"0\"></template><span>slow-loading</span><!--/cordis-s-0--><template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>fast-loading</span><!--/cordis-s-1--></main><script>window.$cordisRC="
+    ));
+    assert!(ooo_chunks[0].ends_with("</script>"));
+    assert_eq!(
+        ooo_chunks[1],
+        "<template id=\"cordis-c-1\" data-cordis-c=\"1\"><p>FAST</p></template><script>$cordisRC(1)</script>"
+    );
+    assert_eq!(
+        ooo_chunks[2],
+        "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>SLOW</p></template><script>$cordisRC(0)</script>"
+    );
 
     // InOrder streams plain HTML in document order without swap scripts.
     let io = render_stream(&tpl, &HashMap::new(), &make_ctx(StreamingMode::InOrder))
@@ -497,24 +546,24 @@ async fn async_head_hooks_honor_render_timeout_in_document_stream_and_budget_sub
         "expected timeout error, got {err:?}"
     );
 
-    // 3. Elapsed head time is subtracted from render_timeout before starting body stream.
+    // 3. Elapsed head time is subtracted from render_timeout before starting body stream:
+    //    head stalls until boundary_timeout (40ms), leaving ~5ms of the 45ms render_timeout for
+    //    the body slot (so total time stays well below 40ms + 40ms = 80ms).
     let mut slow_head = RenderHead::new();
-    slow_head.register_async_fn(|_| async {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        vec![h("meta").attr("name", "x-slow").attr("content", "done")]
-    });
+    slow_head
+        .register_async_fn(|_| async { std::future::pending::<Vec<cordis_ssr::Html>>().await })
+        .register_async_fn(|_| async {
+            vec![h("meta").attr("name", "x-slow").attr("content", "done")]
+        });
     let budget_ctx = RenderContext::new()
         .with_options(RenderOptions {
             error_mode: ErrorMode::Fallback,
             streaming_mode: StreamingMode::InOrder,
-            boundary_timeout: Some(Duration::from_secs(5)),
-            render_timeout: Some(Duration::from_millis(65)),
+            boundary_timeout: Some(Duration::from_millis(40)),
+            render_timeout: Some(Duration::from_millis(45)),
             ..RenderOptions::default()
         })
-        .with_async_slot("feed", || async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            Ok("<p>too-late</p>".to_owned())
-        });
+        .with_async_slot("feed", std::future::pending);
     let start = std::time::Instant::now();
     let mut budget_stream = render_via_ssr_document_stream_async(
         &tpl,
@@ -530,12 +579,14 @@ async fn async_head_hooks_honor_render_timeout_in_document_stream_and_budget_sub
     while let Some(c) = budget_stream.next().await {
         budget_html.push_str(&c.expect("budget chunk"));
     }
-    assert!(budget_html.contains("<meta name=\"x-slow\" content=\"done\">"));
-    assert!(budget_html.contains("<em>slot-fb</em>"));
-    assert!(!budget_html.contains("too-late"));
+    assert_eq!(
+        budget_html,
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><title>Budget</title><meta name=\"x-slow\" content=\"done\"></head><body><main><em>slot-fb</em></main></body></html>"
+    );
     assert!(
-        start.elapsed() < Duration::from_millis(120),
-        "head elapsed time should be subtracted from render_timeout"
+        start.elapsed() < Duration::from_millis(75),
+        "head elapsed time (40ms) must be subtracted from render_timeout (45ms), got {:?}",
+        start.elapsed()
     );
 }
 

@@ -129,13 +129,24 @@ async fn streaming_and_buffered_produce_identical_in_order_html_for_async_slots(
         .expect("compile layout");
 
     let make_ctx = || {
+        let second_done = Arc::new(tokio::sync::Notify::new());
+        let wait_second = Arc::clone(&second_done);
         RenderContext::new()
             .with_options(in_order_opts())
-            .with_async_slot("first", || async {
-                tokio::time::sleep(std::time::Duration::from_millis(30)).await;
-                Ok("<b>SLOW_FIRST</b>".to_owned())
+            .with_async_slot("first", move || {
+                let notify = Arc::clone(&wait_second);
+                async move {
+                    notify.notified().await;
+                    Ok("<b>SLOW_FIRST</b>".to_owned())
+                }
             })
-            .with_async_slot("second", || async { Ok("<i>FAST_SECOND</i>".to_owned()) })
+            .with_async_slot("second", move || {
+                let notify = Arc::clone(&second_done);
+                async move {
+                    notify.notify_one();
+                    Ok("<i>FAST_SECOND</i>".to_owned())
+                }
+            })
     };
 
     // Buffered async render
@@ -143,12 +154,20 @@ async fn streaming_and_buffered_produce_identical_in_order_html_for_async_slots(
         .await
         .expect("buffered async");
 
-    // Streaming render via FuturesOrdered (must preserve document order: first before second!)
+    // Streaming render via InOrder mode (must preserve document order: first before second,
+    // flushing the leading shell first and coalescing the remaining resolved segments).
     let mut stream = render_stream(&layout, &HashMap::new(), &make_ctx()).expect("stream");
     let mut chunks = Vec::new();
     while let Some(chunk) = stream.next().await {
         chunks.push(chunk.expect("stream chunk"));
     }
+    assert_eq!(
+        chunks,
+        vec![
+            "<section>",
+            "<b>SLOW_FIRST</b>|<i>FAST_SECOND</i></section>"
+        ]
+    );
     let streamed = chunks.concat();
 
     let expected = "<section><b>SLOW_FIRST</b>|<i>FAST_SECOND</i></section>";
