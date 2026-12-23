@@ -1046,3 +1046,100 @@ async fn local_fs_root_cache_invalidates_when_confinement_root_is_replaced() {
   assert_eq!(confined.write_file(&file_url, b"pwned".as_slice(), WriteOptions { atomic: true, ..WriteOptions::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read(outside.join("a.txt")).unwrap(), b"secret-outside");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_fs_exclusive_atomic_write_does_not_follow_leaf_symlinks() {
+  use std::os::unix::fs::symlink;
+
+  use cordis_fs::is_temporary_file;
+
+  let dir = TempDir::new("ops-unit-exclusive-atomic-symlinks");
+  let allowed = dir.path().join("allowed");
+  let outside = dir.path().join("outside");
+  let sub = allowed.join("sub");
+  std::fs::create_dir_all(&sub).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+
+  let existing = allowed.join("existing.txt");
+  std::fs::write(&existing, b"keep-existing").unwrap();
+
+  let dangling_target = allowed.join("missing_target.txt");
+  let dangling_link = allowed.join("dangling_link");
+  symlink("missing_target.txt", &dangling_link).unwrap();
+
+  let live_link = allowed.join("live_link");
+  symlink("existing.txt", &live_link).unwrap();
+
+  let dir_link = allowed.join("dir_link");
+  symlink("sub", &dir_link).unwrap();
+
+  let nested_dangling_target = sub.join("nested_missing.txt");
+  let nested_dangling_link = sub.join("nested_dangling");
+  symlink("nested_missing.txt", &nested_dangling_link).unwrap();
+
+  let dir_escape = allowed.join("dir_escape");
+  symlink(&outside, &dir_escape).unwrap();
+
+  let local = Arc::new(LocalFs::new());
+  let fs = Fs::new();
+  let _guard = fs.mount("file:", Arc::clone(&local) as Arc<dyn FsProvider>).unwrap();
+  let allowed_url = Url::from_directory_path(&allowed).unwrap();
+  let confined = fs.with_intercept(FsIntercept::allow(allowed_url.as_str(), FsPermissionSet::ALL)).unwrap();
+
+  let excl_atomic = WriteOptions { atomic: true, exclusive: true, ..WriteOptions::default() };
+
+  // 1. Unconfined (both direct LocalFs::write and Fs::write_file): dangling leaf symlink, live file symlink, and dir symlink fail with AlreadyExists.
+  let dangling_url = Url::from_file_path(&dangling_link).unwrap();
+  let live_url = Url::from_file_path(&live_link).unwrap();
+  let dir_link_url = Url::from_file_path(&dir_link).unwrap();
+
+  assert_eq!(local.write(dangling_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "direct LocalFs exclusive atomic write must not create dangling symlink target");
+  assert_eq!(local.write(live_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(local.write(dir_link_url.clone(), cordis_fs::bytes_stream(b"nope".to_vec()), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  assert_eq!(fs.write_file(&dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "unconfined exclusive atomic write must not create dangling symlink target");
+
+  assert_eq!(fs.write_file(&live_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+
+  assert_eq!(fs.write_file(&dir_link_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  // Unconfined parent directory symlink resolves cleanly for a new leaf.
+  let unconf_via_parent = Url::from_file_path(dir_link.join("unconfined_new.txt")).unwrap();
+  fs.write_file(&unconf_via_parent, b"unconfined-ok".as_slice(), excl_atomic.clone()).await.unwrap();
+  assert_eq!(std::fs::read(sub.join("unconfined_new.txt")).unwrap(), b"unconfined-ok");
+
+  // 2. Confined: dangling leaf symlink, live file symlink, dir symlink, and nested dangling symlink fail with AlreadyExists.
+  assert_eq!(confined.write_file(&dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!dangling_target.exists(), "confined exclusive atomic write must not create dangling symlink target");
+
+  assert_eq!(confined.write_file(&live_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(std::fs::read(&existing).unwrap(), b"keep-existing");
+
+  assert_eq!(confined.write_file(&dir_link_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  let nested_dangling_url = Url::from_file_path(dir_link.join("nested_dangling")).unwrap();
+  assert_eq!(confined.write_file(&nested_dangling_url, b"nope".as_slice(), excl_atomic.clone()).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert!(!nested_dangling_target.exists(), "confined exclusive atomic write via parent symlink must not create dangling leaf target");
+
+  // Confined in-root parent directory symlink resolves cleanly for a new leaf.
+  let conf_via_parent = Url::from_file_path(dir_link.join("confined_new.txt")).unwrap();
+  confined.write_file(&conf_via_parent, b"confined-ok".as_slice(), excl_atomic.clone()).await.unwrap();
+  assert_eq!(std::fs::read(sub.join("confined_new.txt")).unwrap(), b"confined-ok");
+
+  // Confined escaping parent directory symlink fails closed with InterceptDenied.
+  let escape_via_parent = Url::from_file_path(dir_escape.join("escaped.txt")).unwrap();
+  assert_eq!(confined.write_file(&escape_via_parent, b"nope".as_slice(), excl_atomic).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert!(!outside.join("escaped.txt").exists());
+
+  // No leftover temporary files remain in allowed or sub.
+  for check_dir in [&allowed, &sub] {
+    for entry in std::fs::read_dir(check_dir).unwrap() {
+      let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+      assert!(!is_temporary_file(&name), "unexpected leftover temp file: {name}");
+    }
+  }
+}
