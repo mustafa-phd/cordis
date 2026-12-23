@@ -4,16 +4,15 @@
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
-use std::fs::{self, File, OpenOptions};
-#[cfg(not(target_arch = "wasm32"))]
-use std::io::{self, BufWriter, Write};
-#[cfg(not(target_arch = "wasm32"))]
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use serde::{Deserialize, Serialize};
+
+mod exporters;
+pub use exporters::{ConsoleExporter, DEFAULT_QUEUE_CAPACITY};
+#[cfg(not(target_arch = "wasm32"))]
+pub use exporters::{FileExporter, FileExporterConfig, RotationPolicy};
 
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 
@@ -315,7 +314,7 @@ impl OutputFormat {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExporterConfig {
-  pub levels: Option<BTreeMap<String, u8>>,
+  pub levels: Option<HashMap<String, u8>>,
   pub format: OutputFormat,
 }
 impl ExporterConfig {
@@ -348,6 +347,9 @@ pub trait Exporter: Send + Sync {
     ExporterConfig::default()
   }
   fn export(&self, message: &Message) -> Result<(), String>;
+  fn export_shared(&self, message: &Arc<Message>) -> Result<(), String> {
+    self.export(message)
+  }
   fn flush(&self) {}
 }
 
@@ -526,7 +528,7 @@ impl LoggerService {
         continue;
       }
       let m = msg.get_or_insert_with(&mut make_msg);
-      match e.exp.export(m) {
+      match e.exp.export_shared(m) {
         Ok(()) if !is_report => {
           e.ok.fetch_max(m.sn, Ordering::AcqRel);
         }
@@ -689,33 +691,49 @@ pub fn render_json(msg: &Message) -> String {
       }
     }
   }
-  #[derive(Serialize)]
-  struct Rec<'a> {
-    sn: u64,
-    ts: u64,
-    #[serde(rename = "type")]
-    kind: LoggerType,
-    level: u8,
-    name: &'a str,
-    msg: String,
-    #[serde(flatten)]
-    bindings: BTreeMap<&'a str, JsonLogValue<'a>>,
-  }
-  let mut body = String::new();
-  for (i, arg) in msg.args.iter().enumerate() {
-    if i > 0 {
-      body.push(' ');
+  struct JoinedArgs<'a>(&'a [LogValue]);
+  impl fmt::Display for JoinedArgs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      for (i, arg) in self.0.iter().enumerate() {
+        if i > 0 {
+          f.write_str(" ")?;
+        }
+        match arg {
+          LogValue::String(s) => f.write_str(s)?,
+          scalar => fmt::Display::fmt(scalar, f)?,
+        }
+      }
+      Ok(())
     }
-    match arg {
-      LogValue::String(s) => body.push_str(s),
-      scalar => {
-        let _ = fmt::Write::write_fmt(&mut body, format_args!("{scalar}"));
+  }
+  impl Serialize for JoinedArgs<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self.0 {
+        [] => serializer.serialize_str(""),
+        [LogValue::String(s)] => serializer.serialize_str(s),
+        _ => serializer.collect_str(self),
       }
     }
   }
-  let bindings = msg.bindings.iter().map(|(k, v)| (k.as_str(), JsonLogValue(v))).collect();
-  let rec = Rec { sn: msg.sn, ts: msg.ts, kind: msg.kind, level: msg.level, name: &msg.name, msg: body, bindings };
-  serde_json::to_string(&rec).unwrap_or_else(|_| "{}".into())
+  struct JsonRecord<'a>(&'a Message);
+  impl Serialize for JsonRecord<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      use serde::ser::SerializeMap as _;
+      let m = self.0;
+      let mut map = serializer.serialize_map(Some(6 + m.bindings.len()))?;
+      map.serialize_entry("sn", &m.sn)?;
+      map.serialize_entry("ts", &m.ts)?;
+      map.serialize_entry("type", &m.kind)?;
+      map.serialize_entry("level", &m.level)?;
+      map.serialize_entry("name", m.name.as_ref())?;
+      map.serialize_entry("msg", &JoinedArgs(&m.args))?;
+      for (k, v) in &m.bindings {
+        map.serialize_entry(k.as_str(), &JsonLogValue(v))?;
+      }
+      map.end()
+    }
+  }
+  serde_json::to_string(&JsonRecord(msg)).unwrap_or_else(|_| "{}".into())
 }
 
 fn encode_record(format: OutputFormat, msg: &Message) -> Result<Vec<u8>, String> {
@@ -735,366 +753,5 @@ fn encode_record(format: OutputFormat, msg: &Message) -> Result<Vec<u8>, String>
       let len = u32::try_from(body.len()).map_err(|_| "postcard frame > u32".to_owned())?;
       Ok([&len.to_be_bytes()[..], &body].concat())
     }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const CONSOLE_BUF_CAPACITY: usize = 8 * 1024;
-
-#[cfg(not(target_arch = "wasm32"))]
-enum ConsoleSink {
-  Stdio { stdout: Mutex<BufWriter<io::Stdout>>, stderr: Mutex<BufWriter<io::Stderr>> },
-  Custom(Mutex<BufWriter<Box<dyn Write + Send>>>),
-}
-
-pub struct ConsoleExporter {
-  config: ExporterConfig,
-  #[cfg(not(target_arch = "wasm32"))]
-  sink: ConsoleSink,
-}
-impl Default for ConsoleExporter {
-  fn default() -> Self {
-    Self::with_config(ExporterConfig::default())
-  }
-}
-impl ConsoleExporter {
-  pub fn new() -> Self {
-    Self::default()
-  }
-  pub fn with_config(config: ExporterConfig) -> Self {
-    Self {
-      config,
-      #[cfg(not(target_arch = "wasm32"))]
-      sink: ConsoleSink::Stdio { stdout: Mutex::new(BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, io::stdout())), stderr: Mutex::new(BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, io::stderr())) },
-    }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn with_writer<W: Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
-    Self { config, sink: ConsoleSink::Custom(Mutex::new(BufWriter::with_capacity(CONSOLE_BUF_CAPACITY, Box::new(writer)))) }
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl Drop for ConsoleExporter {
-  fn drop(&mut self) {
-    self.flush();
-  }
-}
-impl Exporter for ConsoleExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    let bytes = encode_record(self.config.format, msg)?;
-    #[cfg(not(target_arch = "wasm32"))]
-    {
-      let immediate = matches!(msg.kind, LoggerType::Error | LoggerType::Warn);
-      let wr = |w: &mut dyn Write| -> io::Result<()> {
-        w.write_all(&bytes)?;
-        if immediate {
-          w.flush()?;
-        }
-        Ok(())
-      };
-      let r = match &self.sink {
-        ConsoleSink::Stdio { stdout, stderr } => {
-          if immediate {
-            wr(&mut *lock(stderr))
-          } else {
-            wr(&mut *lock(stdout))
-          }
-        }
-        ConsoleSink::Custom(writer) => wr(&mut *lock(writer)),
-      };
-      r.map_err(|e| e.to_string())
-    }
-    #[cfg(target_arch = "wasm32")]
-    {
-      let _ = bytes;
-      Ok(())
-    }
-  }
-  fn flush(&self) {
-    #[cfg(not(target_arch = "wasm32"))]
-    match &self.sink {
-      ConsoleSink::Stdio { stdout, stderr } => {
-        let _ = lock(stdout).flush();
-        let _ = lock(stderr).flush();
-      }
-      ConsoleSink::Custom(writer) => {
-        let _ = lock(writer).flush();
-      }
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RotationPolicy {
-  #[default]
-  None,
-  Daily,
-  Size(u64),
-  DailyOrSize(u64),
-}
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_byte_size(input: &str) -> Option<u64> {
-  let trimmed = input.trim();
-  let bytes = trimmed.as_bytes();
-  if bytes.is_empty() || bytes[0] == b'-' {
-    return None;
-  }
-  let (mut i, mut count) = (0usize, 0u64);
-  while i < bytes.len() && bytes[i].is_ascii_digit() {
-    count = count.checked_mul(10)?.checked_add(u64::from(bytes[i] - b'0'))?;
-    i += 1;
-  }
-  if i == 0 {
-    return None;
-  }
-  while i < bytes.len() && bytes[i].is_ascii_whitespace() {
-    i += 1;
-  }
-  let mult: u64 = match trimmed[i..].to_ascii_lowercase().as_str() {
-    "" | "b" => 1,
-    "kb" | "kib" => 1 << 10,
-    "mb" | "mib" => 1 << 20,
-    "gb" | "gib" => 1 << 30,
-    "tb" | "tib" => 1 << 40,
-    _ => return None,
-  };
-  count.checked_mul(mult)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl RotationPolicy {
-  pub fn parse(raw: &str) -> Result<Self, String> {
-    let err = || format!("invalid log rotation policy \"{raw}\"");
-    match raw.trim().to_ascii_lowercase().as_str() {
-      "none" => Ok(Self::None),
-      "daily" => Ok(Self::Daily),
-      t => {
-        let (p, s) = t.split_once(':').map(|(a, b)| (a, b.trim())).ok_or_else(err)?;
-        let b = parse_byte_size(s).ok_or_else(err)?;
-        let u = s.trim_start_matches(|c: char| c.is_ascii_digit()).trim();
-        let ok = b > 0 && matches!(u, "" | "b" | "kb" | "mb" | "gb");
-        match p {
-          "size" if ok => Ok(Self::Size(b)),
-          "daily-or-size" if ok => Ok(Self::DailyOrSize(b)),
-          _ => Err(err()),
-        }
-      }
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Clone, Default)]
-pub struct FileExporterConfig {
-  pub path: PathBuf,
-  pub rotation: RotationPolicy,
-  pub max_files: Option<usize>,
-  pub exporter: ExporterConfig,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl FileExporterConfig {
-  pub fn new(path: impl Into<PathBuf>) -> Self {
-    Self { path: path.into(), ..Self::default() }
-  }
-  pub fn with_rotation(mut self, rotation: RotationPolicy) -> Self {
-    self.rotation = rotation;
-    self
-  }
-  pub fn with_max_files(mut self, max_files: usize) -> Self {
-    self.max_files = Some(max_files);
-    self
-  }
-  pub fn with_exporter_config(mut self, exporter: ExporterConfig) -> Self {
-    self.exporter = exporter;
-    self
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn open_log_file_nofollow(path: &Path) -> io::Result<(File, fs::Metadata)> {
-  let mut opts = OpenOptions::new();
-  opts.create(true).append(true);
-  #[cfg(unix)]
-  {
-    use std::os::unix::fs::OpenOptionsExt as _;
-    #[cfg(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm")))]
-    const FLAGS: i32 = 0x10000 | 0x800;
-    #[cfg(all(
-      target_os = "linux",
-      not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "mips64",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-      ))
-    ))]
-    const FLAGS: i32 = 0x20000 | 0x800;
-    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "netbsd", target_os = "openbsd", target_os = "dragonfly"))]
-    const FLAGS: i32 = 0x0100 | 0x0004;
-    #[cfg(not(any(
-      all(target_os = "linux", not(any(target_arch = "mips", target_arch = "mips64", target_arch = "powerpc", target_arch = "powerpc64", target_arch = "sparc", target_arch = "sparc64"))),
-      target_os = "macos",
-      target_os = "ios",
-      target_os = "freebsd",
-      target_os = "netbsd",
-      target_os = "openbsd",
-      target_os = "dragonfly"
-    )))]
-    const FLAGS: i32 = 0;
-    if FLAGS != 0 {
-      opts.custom_flags(FLAGS);
-    }
-  }
-  let file = opts.open(path)?;
-  let meta = file.metadata()?;
-  if !meta.is_file() {
-    return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", path.display())));
-  }
-  Ok((file, meta))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn parse_rotated_archive(base_name: &str, file_name: &str) -> Option<(u64, u64)> {
-  let rest = file_name.strip_prefix(base_name)?.strip_prefix('.')?;
-  let (day_s, seq_s) = rest.split_once('.')?;
-  if day_s.is_empty() || seq_s.is_empty() || !day_s.bytes().all(|b| b.is_ascii_digit()) || !seq_s.bytes().all(|b| b.is_ascii_digit()) {
-    return None;
-  }
-  let day = day_s.parse::<u64>().ok()?;
-  let seq = seq_s.parse::<u64>().ok()?;
-  Some((day, seq))
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn max_rotated_seq_for_day(path: &Path, target_day: u64) -> u64 {
-  let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
-  let Ok(entries) = fs::read_dir(dir) else {
-    return 0;
-  };
-  let name = path.file_name().unwrap_or_default().to_string_lossy();
-  entries.flatten().filter_map(|e| e.file_name().to_str().and_then(|f| parse_rotated_archive(&name, f))).filter(|&(day, _)| day == target_day).map(|(_, seq)| seq).max().unwrap_or(0)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-type Sink = (BufWriter<File>, u64, u64, u64);
-
-#[cfg(not(target_arch = "wasm32"))]
-pub struct FileExporter {
-  config: FileExporterConfig,
-  state: Mutex<Sink>,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl FileExporter {
-  pub fn new(config: FileExporterConfig) -> io::Result<Self> {
-    if let Some(p) = config.path.parent().filter(|p| !p.as_os_str().is_empty()) {
-      fs::create_dir_all(p)?;
-    }
-    let (f, meta) = open_log_file_nofollow(&config.path)?;
-    let active_day = now_ms() / 86_400_000;
-    let initial_seq = max_rotated_seq_for_day(&config.path, active_day);
-    Ok(Self { config, state: Mutex::new((BufWriter::new(f), meta.len(), active_day, initial_seq)) })
-  }
-  fn maybe_rotate(&self, s: &mut Sink, ts: u64, n: usize) -> io::Result<bool> {
-    let day = ts / 86_400_000;
-    let over = |lim| s.1.saturating_add(n as u64) > lim;
-    let due = s.1 > 0
-      && match self.config.rotation {
-        RotationPolicy::None => false,
-        RotationPolicy::Daily => day > s.2,
-        RotationPolicy::Size(lim) => over(lim),
-        RotationPolicy::DailyOrSize(lim) => day > s.2 || over(lim),
-      };
-    if !due {
-      if s.1 == 0 && day > s.2 {
-        s.2 = day;
-        s.3 = max_rotated_seq_for_day(&self.config.path, day);
-      }
-      return Ok(false);
-    }
-    s.0.flush()?;
-    let p = &self.config.path;
-    let archive_day = s.2;
-    let mut next_seq = s.3.checked_add(1).ok_or_else(|| io::Error::other("rotation sequence overflow"))?;
-    match fs::symlink_metadata(p) {
-      Ok(meta) if !meta.is_file() => {
-        return Err(io::Error::new(io::ErrorKind::InvalidInput, format!("log path {} is not a regular file", p.display())));
-      }
-      Ok(_) => {
-        let name = p.file_name().unwrap_or_default().to_string_lossy();
-        let target = loop {
-          let candidate = p.with_file_name(format!("{name}.{archive_day}.{next_seq}"));
-          match fs::symlink_metadata(&candidate) {
-            Ok(meta) if !meta.is_dir() => {
-              next_seq = next_seq.checked_add(1).ok_or_else(|| io::Error::other("rotation sequence overflow"))?;
-            }
-            Ok(_) => break candidate,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => break candidate,
-            Err(e) => return Err(e),
-          }
-        };
-        match fs::rename(p, &target) {
-          Ok(()) => {}
-          Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-          Err(e) => return Err(e),
-        }
-      }
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-      Err(e) => return Err(e),
-    }
-    let (new_day, new_seq) = if day > s.2 { (day, max_rotated_seq_for_day(p, day)) } else { (s.2, next_seq) };
-    let (f, meta) = open_log_file_nofollow(p)?;
-    *s = (BufWriter::new(f), meta.len(), new_day, new_seq);
-    Ok(true)
-  }
-  fn prune_rotated(&self, max: usize) {
-    let p = &self.config.path;
-    let Some(dir) = p.parent() else { return };
-    let dir = if dir.as_os_str().is_empty() { std::path::Path::new(".") } else { dir };
-    let Ok(entries) = fs::read_dir(dir) else {
-      return;
-    };
-    let name = p.file_name().unwrap_or_default().to_string_lossy();
-    let mut rot: Vec<((u64, u64), PathBuf)> = entries
-      .flatten()
-      .filter_map(|e| {
-        let key = e.file_name().to_str().and_then(|f| parse_rotated_archive(&name, f))?;
-        Some((key, e.path()))
-      })
-      .collect();
-    rot.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-    for (_, old) in rot.into_iter().rev().skip(max) {
-      let _ = fs::remove_file(old);
-    }
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl Exporter for FileExporter {
-  fn config(&self) -> ExporterConfig {
-    self.config.exporter.clone()
-  }
-  fn export(&self, msg: &Message) -> Result<(), String> {
-    let bytes = encode_record(self.config.exporter.format, msg)?;
-    let rotated = {
-      let mut s = lock(&self.state);
-      let rotated = self.maybe_rotate(&mut s, msg.ts, bytes.len()).map_err(|e| e.to_string())?;
-      s.0.write_all(&bytes).map_err(|e| e.to_string())?;
-      s.1 = s.1.saturating_add(bytes.len() as u64);
-      rotated
-    };
-    if rotated && let Some(max) = self.config.max_files {
-      self.prune_rotated(max);
-    }
-    Ok(())
-  }
-  fn flush(&self) {
-    let _ = lock(&self.state).0.flush();
   }
 }
