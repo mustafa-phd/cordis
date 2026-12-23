@@ -1627,3 +1627,25 @@ async fn local_watch_dispose_during_background_scan_emits_zero_events_and_drains
   let leaked = tokio::time::timeout(Duration::from_millis(220), ev_rx.recv()).await;
   assert!(leaked.is_err(), "expected zero events after disposal, got {leaked:?}");
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_watch_rejects_ancestor_symlink_above_confinement_parent() {
+  let tmp = TempDir::new("watch-ancestor-symlink");
+  let base = std::fs::canonicalize(tmp.path()).unwrap();
+  let real_anc = base.join("real_anc");
+  let real_root = real_anc.join("mid").join("root");
+  std::fs::create_dir_all(&real_root).unwrap();
+
+  let link_anc = base.join("link_anc");
+  std::os::unix::fs::symlink(&real_anc, &link_anc).unwrap();
+  let sym_root = link_anc.join("mid").join("root");
+  let sym_root_url = Url::from_directory_path(&sym_root).unwrap();
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = base_fs.with_intercept(FsIntercept::allow(sym_root_url.as_str(), FsPermissionSet::WATCH)).unwrap();
+
+  let err = confined.watch(sym_root_url, WatchOptions::default()).err().expect("watcher must reject symlink ancestor");
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+}

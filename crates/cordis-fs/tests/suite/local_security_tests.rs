@@ -1621,3 +1621,62 @@ async fn local_overlapping_dir_plus_file_and_nested_dir_symlink_confinement() {
   // READ through /sandbox/sub/escape_link -> outside_secret still fails with InterceptDenied.
   assert_eq!(nested_fs.read_bytes(escape_link_url, None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn ancestor_symlink_above_confinement_parent_is_rejected_for_ops() {
+  let tmp = TempDir::new("ancestor-symlink-ops");
+  let base = std::fs::canonicalize(tmp.path()).unwrap();
+  let real_anc = base.join("real_anc");
+  let real_root = real_anc.join("mid").join("root");
+  std::fs::create_dir_all(&real_root).unwrap();
+  std::fs::write(real_root.join("file.txt"), b"hello").unwrap();
+
+  let link_anc = base.join("link_anc");
+  std::os::unix::fs::symlink(&real_anc, &link_anc).unwrap();
+  let sym_root = link_anc.join("mid").join("root");
+  let sym_file = sym_root.join("file.txt");
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = base_fs.with_intercept(FsIntercept::allow(dir_url(&sym_root).as_str(), FsPermissionSet::ALL)).unwrap();
+
+  assert_eq!(confined.stat(file_url(&sym_file), StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.read_bytes(file_url(&sym_file), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.write_file(file_url(&sym_root.join("new.txt")), b"x".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.mkdir(dir_url(&sym_root.join("sub")), cordis_fs::MkdirOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.readdir(dir_url(&sym_root)).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.realpath(file_url(&sym_file)).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.resolve_and_stat(file_url(&sym_file), StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn post_cache_ancestor_symlink_swap_is_rejected() {
+  let tmp = TempDir::new("ancestor-swap-cache");
+  let base = std::fs::canonicalize(tmp.path()).unwrap();
+  let anc = base.join("anc");
+  let root = anc.join("mid").join("root");
+  std::fs::create_dir_all(&root).unwrap();
+  std::fs::write(root.join("file.txt"), b"orig").unwrap();
+
+  let other_anc = base.join("other_anc");
+  let other_root = other_anc.join("mid").join("root");
+  std::fs::create_dir_all(&other_root).unwrap();
+  std::fs::write(other_root.join("file.txt"), b"swapped").unwrap();
+
+  let base_fs = Fs::new();
+  let _guard = base_fs.mount("file:", Arc::new(LocalFs::new())).unwrap();
+  let confined = base_fs.with_intercept(FsIntercept::allow(dir_url(&root).as_str(), FsPermissionSet::ALL)).unwrap();
+
+  // Populate RootCache with legitimate non-symlink ancestors.
+  assert_eq!(confined.read_bytes(file_url(&root.join("file.txt")), None).await.unwrap(), b"orig");
+
+  // Swap ancestor directory above root's parent with a symlink to other_anc.
+  std::fs::rename(&anc, base.join("anc_old")).unwrap();
+  std::os::unix::fs::symlink(&other_anc, &anc).unwrap();
+
+  assert_eq!(confined.read_bytes(file_url(&root.join("file.txt")), None).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.stat(file_url(&root.join("file.txt")), StatOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(confined.write_file(file_url(&root.join("pwn.txt")), b"x".to_vec(), WriteOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+}

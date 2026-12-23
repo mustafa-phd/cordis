@@ -5,7 +5,7 @@ use crate::{
   ReadResult, RealpathResult, Stats, SupportedOps, TransferOptions, WatchDisposer, WatchEvent, WatchEventKind, Watcher, WriteResult, bytes_stream,
   error::fserr,
   now_millis,
-  path::{clamp_range, ensure_trailing_slash, with_trailing_slash},
+  path::{clamp_range, ensure_trailing_slash},
   percent_decode_segment, resolve_path,
 };
 use cordis_core::lock::{read, write};
@@ -22,6 +22,13 @@ use std::{
 use url::Url;
 
 const MAX_LINKS: usize = 40;
+// Resolution mode flags: (follow_leaf, allow_missing_leaf, deep_missing)
+const FOLLOW: (bool, bool, bool) = (true, false, false);
+const NO_FOLLOW: (bool, bool, bool) = (false, false, false);
+const FOLLOW_MISS: (bool, bool, bool) = (true, true, false);
+const NO_FOLLOW_MISS: (bool, bool, bool) = (false, true, false);
+const DEEP: (bool, bool, bool) = (true, true, true);
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MemoryTree {
   File(Vec<u8>),
@@ -38,50 +45,44 @@ impl MemoryTree {
     Self::Dir(e.into_iter().map(|(k, v)| (k.into(), v)).collect())
   }
 }
+
+fn ensure(ok: bool, err: impl FnOnce() -> FsError) -> FsResult<()> {
+  if ok { Ok(()) } else { Err(err()) }
+}
+fn err_c(c: FsErrorCode, u: &Url, m: &str) -> FsError {
+  fserr(c, u, m)
+}
 fn nf(u: &Url) -> FsError {
-  fserr(FsErrorCode::NotFound, u, "not found")
+  err_c(FsErrorCode::NotFound, u, "not found")
 }
 fn not_dir(u: &Url) -> FsError {
-  fserr(FsErrorCode::NotADirectory, u, "not a directory")
+  err_c(FsErrorCode::NotADirectory, u, "not a directory")
 }
 fn is_dir(u: &Url) -> FsError {
-  fserr(FsErrorCode::IsADirectory, u, "is a directory")
+  err_c(FsErrorCode::IsADirectory, u, "is a directory")
 }
 fn exists(u: &Url) -> FsError {
-  fserr(FsErrorCode::AlreadyExists, u, "already exists")
+  err_c(FsErrorCode::AlreadyExists, u, "already exists")
 }
 fn ver_err(u: &Url) -> FsError {
-  fserr(FsErrorCode::VersionMismatch, u, "version mismatch")
+  err_c(FsErrorCode::VersionMismatch, u, "version mismatch")
 }
-fn in_subtree(k: &[String], pre: &[String]) -> bool {
-  k.len() >= pre.len() && k.starts_with(pre)
+fn with_slash(url: &Url) -> Url {
+  let mut u = url.clone();
+  ensure_trailing_slash(&mut u);
+  u
 }
-fn has_children(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> bool {
-  tree.range::<[String], _>((Bound::Excluded(prefix), Bound::Unbounded)).next().is_some_and(|(k, _)| k.starts_with(prefix))
+fn has_children(t: &BTreeMap<Vec<String>, Node>, p: &[String]) -> bool {
+  t.range::<[String], _>((Bound::Excluded(p), Bound::Unbounded)).next().is_some_and(|(k, _)| k.starts_with(p))
 }
-fn subtree_keys(tree: &BTreeMap<Vec<String>, Node>, prefix: &[String]) -> Vec<Vec<String>> {
-  tree.range::<[String], _>((Bound::Included(prefix), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(prefix)).map(|(k, _)| k.clone()).collect()
+fn subtree_keys(t: &BTreeMap<Vec<String>, Node>, p: &[String]) -> Vec<Vec<String>> {
+  t.range::<[String], _>((Bound::Included(p), Bound::Unbounded)).take_while(|(k, _)| k.starts_with(p)).map(|(k, _)| k.clone()).collect()
 }
 type Notes = Vec<(Arc<Watcher>, WatchEvent)>;
-#[derive(Clone, Copy)]
-enum Mode {
-  Follow,
-  NoFollow,
-  FollowMiss,
-  NoFollowMiss,
-  Deep,
+fn emit(notes: Notes) {
+  notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
 }
-impl Mode {
-  fn flags(self) -> (bool, bool, bool) {
-    match self {
-      Self::Follow => (true, false, false),
-      Self::NoFollow => (false, false, false),
-      Self::FollowMiss => (true, true, false),
-      Self::NoFollowMiss => (false, true, false),
-      Self::Deep => (true, true, true),
-    }
-  }
-}
+
 #[derive(Clone)]
 enum NodeKind {
   Dir,
@@ -96,14 +97,14 @@ struct Node {
   version: String,
 }
 impl Node {
-  fn dir(now: i64) -> Self {
-    Self { kind: NodeKind::Dir, mtime: now, mode: 0o755, version: String::new() }
+  fn dir(mtime: i64) -> Self {
+    Self { kind: NodeKind::Dir, mtime, mode: 0o755, version: String::new() }
   }
-  fn file(data: Vec<u8>, now: i64, mode: u32, version: String) -> Self {
-    Self { kind: NodeKind::File(data), mtime: now, mode, version }
+  fn file(d: Vec<u8>, mtime: i64, mode: u32, version: String) -> Self {
+    Self { kind: NodeKind::File(d), mtime, mode, version }
   }
-  fn symlink(target: String, now: i64) -> Self {
-    Self { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() }
+  fn symlink(t: String, mtime: i64) -> Self {
+    Self { kind: NodeKind::Symlink(t), mtime, mode: 0o777, version: String::new() }
   }
   fn is_dir(&self) -> bool {
     matches!(self.kind, NodeKind::Dir)
@@ -119,16 +120,10 @@ impl Node {
     }
   }
   fn file_bytes(&self) -> Option<&[u8]> {
-    match &self.kind {
-      NodeKind::File(d) => Some(d),
-      _ => None,
-    }
+    if let NodeKind::File(d) = &self.kind { Some(d) } else { None }
   }
   fn link_target(&self) -> Option<&str> {
-    match &self.kind {
-      NodeKind::Symlink(t) => Some(t),
-      _ => None,
-    }
+    if let NodeKind::Symlink(t) = &self.kind { Some(t) } else { None }
   }
   fn entry_type(&self) -> EntryType {
     match &self.kind {
@@ -142,6 +137,7 @@ impl Node {
     Stats { entry_type: self.entry_type(), size, mtime_ms: self.mtime, mode: Some(self.mode), version: self.is_file().then(|| self.version.clone()), dev: None, ino: None }
   }
 }
+
 #[derive(Clone, Copy)]
 struct Quotas {
   max_file: usize,
@@ -152,8 +148,6 @@ struct Quotas {
 }
 struct Sub {
   id: u64,
-  root: String,
-  prefix: Vec<String>,
   watcher: Weak<Watcher>,
   filter: Option<CompiledWatchFilter>,
 }
@@ -164,6 +158,7 @@ struct Loc {
   trail: bool,
   url: Url,
 }
+
 #[derive(Default)]
 struct State {
   roots: HashMap<String, BTreeMap<Vec<String>, Node>>,
@@ -171,7 +166,7 @@ struct State {
   total_entries: usize,
   next_ver: u64,
   next_sub: u64,
-  subs: Vec<Sub>,
+  subs: HashMap<String, HashMap<Vec<String>, Vec<Sub>>>,
 }
 impl State {
   fn next_version(&mut self) -> String {
@@ -184,27 +179,24 @@ impl State {
   fn get(&self, root: &str, segs: &[String]) -> Option<&Node> {
     self.roots.get(root).and_then(|t| t.get(segs))
   }
-  fn resolve_segs(&self, loc: &Loc, mode: Mode, q: Quotas) -> FsResult<Vec<String>> {
-    let (follow_leaf, allow_missing_leaf, deep_missing) = mode.flags();
+  fn resolve_segs(&self, loc: &Loc, (follow_leaf, allow_missing, deep_missing): (bool, bool, bool), q: Quotas) -> FsResult<Vec<String>> {
     let (root, segs, url) = (loc.root.as_str(), loc.segs.as_slice(), &loc.url);
     if segs.is_empty() {
       return Ok(Vec::new());
     }
     let Some(tree) = self.roots.get(root) else {
-      return if deep_missing || (allow_missing_leaf && segs.len() == 1) { Ok(segs.to_vec()) } else { Err(nf(url)) };
+      return if deep_missing || (allow_missing && segs.len() == 1) { Ok(segs.to_vec()) } else { Err(nf(url)) };
     };
     let push_seg = |cur: &mut Vec<String>, s: String| -> FsResult<()> {
       if s == ".." {
         cur.pop();
         return Ok(());
       }
-      if s.len() > q.max_seg {
-        return Err(FsError::invalid_path(Some(url.clone()), "segment too long"));
-      }
+      ensure(s.len() <= q.max_seg, || FsError::invalid_path(Some(url.clone()), "segment too long"))?;
       cur.push(s);
-      if cur.len() > q.max_depth { Err(FsError::invalid_path(Some(url.clone()), "path too deep")) } else { Ok(()) }
+      ensure(cur.len() <= q.max_depth, || FsError::invalid_path(Some(url.clone()), "path too deep"))
     };
-    let (mut queue, mut cur, mut links) = (segs.iter().cloned().collect::<VecDeque<_>>(), Vec::<String>::new(), 0usize);
+    let (mut queue, mut cur, mut links) = (segs.iter().cloned().collect::<VecDeque<_>>(), Vec::new(), 0usize);
     while let Some(seg) = queue.pop_front() {
       let is_parent = seg == "..";
       push_seg(&mut cur, seg)?;
@@ -213,9 +205,7 @@ impl State {
       }
       match tree.get(&cur) {
         Some(n) if n.link_target().is_some() && (!queue.is_empty() || follow_leaf) => {
-          if links >= MAX_LINKS {
-            return Err(FsError::invalid_path(Some(url.clone()), "too many symlinks"));
-          }
+          ensure(links < MAX_LINKS, || FsError::invalid_path(Some(url.clone()), "too many symlinks"))?;
           links += 1;
           let target = n.link_target().unwrap();
           cur.pop();
@@ -228,7 +218,7 @@ impl State {
         }
         Some(n) if !queue.is_empty() && !n.is_dir() => return Err(not_dir(url)),
         Some(_) => {}
-        None if queue.is_empty() && allow_missing_leaf => return Ok(cur),
+        None if queue.is_empty() && allow_missing => return Ok(cur),
         None if deep_missing => {
           for rem in queue {
             push_seg(&mut cur, rem)?;
@@ -241,6 +231,7 @@ impl State {
     Ok(cur)
   }
 }
+
 fn segs_to_url(root: &str, segs: &[String], trail: bool) -> FsResult<Url> {
   let root_u = Url::parse(root).map_err(|e| FsError::invalid_path(None, e.to_string()))?;
   let mut u = if segs.is_empty() { root_u } else { resolve_path(segs.to_vec(), Some(&root_u))? };
@@ -249,19 +240,17 @@ fn segs_to_url(root: &str, segs: &[String], trail: bool) -> FsResult<Url> {
   }
   Ok(u)
 }
-struct BudgetGuard {
-  budget: Arc<AtomicUsize>,
-  amount: usize,
-}
+
+struct BudgetGuard(Arc<AtomicUsize>, usize);
 impl BudgetGuard {
-  fn reserve(budget: &Arc<AtomicUsize>, amount: usize, max_total: usize, url: &Url) -> FsResult<Self> {
-    budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| fserr(FsErrorCode::Unknown, url, "exceeds max_total_bytes"))?;
-    Ok(Self { budget: Arc::clone(budget), amount })
+  fn reserve(b: &Arc<AtomicUsize>, amount: usize, max_total: usize, url: &Url) -> FsResult<Self> {
+    b.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| err_c(FsErrorCode::Unknown, url, "exceeds max_total_bytes"))?;
+    Ok(Self(Arc::clone(b), amount))
   }
   fn release(&mut self) {
-    if self.amount > 0 {
-      self.budget.fetch_sub(self.amount, Ordering::AcqRel);
-      self.amount = 0;
+    if self.1 > 0 {
+      self.0.fetch_sub(self.1, Ordering::AcqRel);
+      self.1 = 0;
     }
   }
 }
@@ -270,36 +259,25 @@ impl Drop for BudgetGuard {
     self.release();
   }
 }
-fn emit(notes: Notes) {
-  notes.into_iter().for_each(|(w, ev)| w.emit_event(ev));
-}
+
 fn locate(url: &Url, q: Quotas) -> FsResult<Loc> {
   let (root, path) = (format!("{}://{}/", url.scheme(), url.host_str().unwrap_or("")), url.path());
   let (trail, mut segs) = (path.len() > 1 && path.ends_with('/'), Vec::new());
   for raw in path.split('/').filter(|s| !s.is_empty()) {
     let dec = percent_decode_segment(raw, url)?;
-    if dec.len() > q.max_seg {
-      return Err(FsError::invalid_path(Some(url.clone()), "segment too long"));
-    }
+    ensure(dec.len() <= q.max_seg, || FsError::invalid_path(Some(url.clone()), "segment too long"))?;
     segs.push(dec);
   }
-  if segs.len() > q.max_depth {
-    return Err(FsError::invalid_path(Some(url.clone()), "path too deep"));
-  }
+  ensure(segs.len() <= q.max_depth, || FsError::invalid_path(Some(url.clone()), "path too deep"))?;
   Ok(Loc { root, segs, trail, url: url.clone() })
 }
+
 fn check_quotas(st: &State, q: Quotas, bd: isize, ed: isize, flen: Option<usize>, url: &Url) -> FsResult<()> {
-  if flen.is_some_and(|n| n > q.max_file) {
-    return Err(fserr(FsErrorCode::Unknown, url, "exceeds max_file_bytes"));
-  }
-  if bd > 0 && st.total_bytes.saturating_add(bd as usize) > q.max_total {
-    return Err(fserr(FsErrorCode::Unknown, url, "exceeds max_total_bytes"));
-  }
-  if ed > 0 && st.total_entries.saturating_add(ed as usize) > q.max_entries {
-    return Err(fserr(FsErrorCode::Unknown, url, "exceeds max_entries"));
-  }
-  Ok(())
+  ensure(!flen.is_some_and(|n| n > q.max_file), || err_c(FsErrorCode::Unknown, url, "exceeds max_file_bytes"))?;
+  ensure(!(bd > 0 && st.total_bytes.saturating_add(bd as usize) > q.max_total), || err_c(FsErrorCode::Unknown, url, "exceeds max_total_bytes"))?;
+  ensure(!(ed > 0 && st.total_entries.saturating_add(ed as usize) > q.max_entries), || err_c(FsErrorCode::Unknown, url, "exceeds max_entries"))
 }
+
 fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
   st.total_bytes = st.total_bytes.saturating_add_signed(bd);
   st.total_entries = st.total_entries.saturating_add_signed(ed);
@@ -309,6 +287,7 @@ fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
     budget.fetch_sub((-bd) as usize, Ordering::AcqRel);
   }
 }
+
 fn touch_parent(tree: &mut BTreeMap<Vec<String>, Node>, segs: &[String], now: i64) {
   if !segs.is_empty()
     && let Some(p) = tree.get_mut(&segs[..segs.len() - 1])
@@ -316,33 +295,51 @@ fn touch_parent(tree: &mut BTreeMap<Vec<String>, Node>, segs: &[String], now: i6
     p.mtime = now;
   }
 }
-fn notify_subtree(
-  st: &mut State, root: &str, items: impl IntoIterator<Item = (Vec<String>, bool)>, root_segs: &[String], root_url: &Url, file_kind: WatchEventKind, dir_kind: WatchEventKind,
-) -> Notes {
-  let root_u = Url::parse(root).unwrap();
-  let mut n = Vec::new();
+
+fn notify_subtree(st: &mut State, root: &str, items: impl IntoIterator<Item = (Vec<String>, bool)>, root_segs: &[String], root_url: &Url, fk: WatchEventKind, dk: WatchEventKind) -> Notes {
+  if !st.subs.contains_key(root) {
+    return Vec::new();
+  }
+  let (root_u, mut n) = (Url::parse(root).unwrap(), Vec::new());
   for (segs, is_dir) in items {
     let u = if segs == root_segs { Ok(root_url.clone()) } else { resolve_path(segs.clone(), Some(&root_u)) };
     if let Ok(u) = u {
-      n.extend(notify(st, root, &segs, &u, if is_dir { dir_kind } else { file_kind }));
+      n.extend(notify(st, root, &segs, &u, if is_dir { dk } else { fk }));
     }
   }
   n
 }
+
 fn notify(st: &mut State, root: &str, segs: &[String], url: &Url, kind: WatchEventKind) -> Notes {
-  let mut out = Vec::new();
-  st.subs.retain(|sub| {
-    let Some(w) = sub.watcher.upgrade().filter(|w| !w.is_closed()) else {
-      return false;
+  let Some(by_prefix) = st.subs.get_mut(root) else {
+    return Vec::new();
+  };
+  let (mut out, mut empty_depths) = (Vec::new(), Vec::new());
+  for depth in 0..=segs.len() {
+    let Some(bucket) = by_prefix.get_mut(&segs[..depth]) else {
+      continue;
     };
-    if sub.root != root || !in_subtree(segs, &sub.prefix) {
-      return true;
+    let mut rel_cache: Option<String> = None;
+    bucket.retain(|sub| {
+      let Some(w) = sub.watcher.upgrade().filter(|w| !w.is_closed()) else {
+        return false;
+      };
+      let matched = depth == segs.len() || sub.filter.as_ref().is_none_or(|f| f.matches(rel_cache.get_or_insert_with(|| segs[depth..].join("/")), kind.is_dir()));
+      if matched {
+        out.push((w, WatchEvent { url: url.clone(), kind }));
+      }
+      true
+    });
+    if bucket.is_empty() {
+      empty_depths.push(depth);
     }
-    if segs.len() == sub.prefix.len() || sub.filter.as_ref().is_none_or(|f| f.matches(&segs[sub.prefix.len()..].join("/"), kind.is_dir())) {
-      out.push((w, WatchEvent { url: url.clone(), kind }));
-    }
-    true
-  });
+  }
+  for depth in empty_depths {
+    by_prefix.remove(&segs[..depth]);
+  }
+  if by_prefix.is_empty() {
+    st.subs.remove(root);
+  }
   out
 }
 
@@ -365,17 +362,14 @@ impl MemoryFs {
   pub const FULL_CAPABILITIES: Capabilities =
     Capabilities { range: Some(RangeCapability::Signed), atomic: true, exclusive: true, conditional: ConditionalCapabilities { stat: true, read: true, write: true }, append: true };
   pub fn new() -> Self {
-    Self {
-      quotas: Quotas {
-        max_file: Self::DEFAULT_MAX_FILE_BYTES,
-        max_total: Self::DEFAULT_MAX_TOTAL_BYTES,
-        max_entries: Self::DEFAULT_MAX_ENTRIES,
-        max_seg: Self::DEFAULT_MAX_SEGMENT_BYTES,
-        max_depth: Self::DEFAULT_MAX_PATH_DEPTH,
-      },
-      budget: Arc::new(AtomicUsize::new(0)),
-      state: Arc::new(RwLock::new(State { next_sub: 1, ..Default::default() })),
-    }
+    let quotas = Quotas {
+      max_file: Self::DEFAULT_MAX_FILE_BYTES,
+      max_total: Self::DEFAULT_MAX_TOTAL_BYTES,
+      max_entries: Self::DEFAULT_MAX_ENTRIES,
+      max_seg: Self::DEFAULT_MAX_SEGMENT_BYTES,
+      max_depth: Self::DEFAULT_MAX_PATH_DEPTH,
+    };
+    Self { quotas, budget: Arc::new(AtomicUsize::new(0)), state: Arc::new(RwLock::new(State { next_sub: 1, ..Default::default() })) }
   }
   pub fn with_max_file_bytes(mut self, n: usize) -> Self {
     self.quotas.max_file = n;
@@ -389,6 +383,7 @@ impl MemoryFs {
     self.quotas.max_entries = n;
     self
   }
+
   pub fn populate(&self, mount_prefix: &str, tree: &BTreeMap<String, MemoryTree>) -> FsResult<()> {
     let base = if mount_prefix.is_empty() {
       Url::parse("memory:///").unwrap()
@@ -397,9 +392,8 @@ impl MemoryFs {
     } else {
       let u = Url::parse(mount_prefix).map_err(|e| FsError::invalid_path(None, e.to_string()))?;
       crate::assert_location(&u)?;
-      with_trailing_slash(&u)
+      with_slash(&u)
     };
-    let mut ops = Vec::new();
     fn collect(tree: &BTreeMap<String, MemoryTree>, base: &Url, q: Quotas, out: &mut Vec<(Loc, Option<Vec<u8>>)>) -> FsResult<()> {
       for (k, v) in tree {
         let url = if crate::is_url(k) {
@@ -412,31 +406,27 @@ impl MemoryFs {
         let loc = locate(&url, q)?;
         match v {
           MemoryTree::File(data) => {
-            if loc.trail || loc.segs.is_empty() {
-              return Err(is_dir(&url));
-            }
-            if data.len() > q.max_file {
-              return Err(fserr(FsErrorCode::Unknown, &url, "exceeds max_file_bytes"));
-            }
+            ensure(!loc.trail && !loc.segs.is_empty(), || is_dir(&url))?;
+            ensure(data.len() <= q.max_file, || err_c(FsErrorCode::Unknown, &url, "exceeds max_file_bytes"))?;
             out.push((loc, Some(data.clone())));
           }
           MemoryTree::Dir(children) => {
             out.push((loc, None));
-            collect(children, &with_trailing_slash(&url), q, out)?;
+            collect(children, &with_slash(&url), q, out)?;
           }
         }
       }
       Ok(())
     }
+    let mut ops = Vec::new();
     collect(tree, &base, self.quotas, &mut ops)?;
     let (now, mut st) = (now_millis(), write(&self.state));
     let (mut pending, mut bd, mut ed) = (HashMap::<(&str, &[String]), Option<usize>>::new(), 0isize, 0isize);
-    let lookup = |pending: &HashMap<(&str, &[String]), Option<usize>>, st: &State, root: &str, segs: &[String]| -> Option<Option<usize>> {
-      pending.get(&(root, segs)).copied().or_else(|| st.get(root, segs).map(|n| (!n.is_dir()).then_some(n.bytes()))).or_else(|| segs.is_empty().then_some(None))
+    let lookup = |p: &HashMap<(&str, &[String]), Option<usize>>, st: &State, r: &str, s: &[String]| {
+      p.get(&(r, s)).copied().or_else(|| st.get(r, s).map(|n| (!n.is_dir()).then_some(n.bytes()))).or_else(|| s.is_empty().then_some(None))
     };
     for (loc, data) in &ops {
-      let dir_end = if data.is_some() { loc.segs.len() } else { loc.segs.len() + 1 };
-      for i in 1..dir_end {
+      for i in 1..loc.segs.len() + usize::from(data.is_none()) {
         let p = &loc.segs[..i];
         match lookup(&pending, &st, &loc.root, p) {
           Some(None) => {}
@@ -450,7 +440,7 @@ impl MemoryFs {
       if let Some(bytes) = data {
         match lookup(&pending, &st, &loc.root, &loc.segs) {
           Some(None) => return Err(is_dir(&loc.url)),
-          Some(Some(prev_len)) => bd += bytes.len() as isize - prev_len as isize,
+          Some(Some(prev)) => bd += bytes.len() as isize - prev as isize,
           None => {
             bd += bytes.len() as isize;
             ed += 1;
@@ -480,12 +470,12 @@ impl MemoryFs {
     apply_delta(&mut st, &self.budget, bd, ed);
     Ok(())
   }
-  fn commit_file(&self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, spec: (u32, bool, Option<usize>), urls: (&Url, &Url)) -> FsResult<(String, Notes)> {
-    let (mode, append, prev) = spec;
-    let (created, pb, now) = (prev.is_none(), prev.unwrap_or(0), now_millis());
+
+  fn commit_file(&self, st: &mut State, root: &str, segs: &[String], data: Vec<u8>, (mode, append, prev): (u32, bool, Option<usize>), (u, ev_u): (&Url, &Url)) -> FsResult<(String, Notes)> {
+    let (now, created, pb) = (now_millis(), prev.is_none(), prev.unwrap_or(0));
     let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
     let (bd, ed) = (new_len as isize - pb as isize, isize::from(created));
-    check_quotas(st, self.quotas, bd, ed, Some(new_len), urls.0)?;
+    check_quotas(st, self.quotas, bd, ed, Some(new_len), u)?;
     let ver = st.next_version();
     let tree = st.root_mut(root, now);
     if created {
@@ -503,7 +493,7 @@ impl MemoryFs {
       tree.insert(segs.to_vec(), Node::file(data, now, mode, ver.clone()));
     }
     apply_delta(st, &self.budget, bd, ed);
-    Ok((ver, notify(st, root, segs, urls.1, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
+    Ok((ver, notify(st, root, segs, ev_u, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
   }
 }
 
@@ -519,57 +509,52 @@ impl FsProvider for MemoryFs {
       Ok(v) => v,
       Err(e) => return Some(Err(e)),
     };
-    let st = read(&self.state);
-    Some(st.resolve_segs(&loc, Mode::Deep, self.quotas).and_then(|segs| segs_to_url(&loc.root, &segs, loc.trail)))
+    Some(read(&self.state).resolve_segs(&loc, DEEP, self.quotas).and_then(|s| segs_to_url(&loc.root, &s, loc.trail)))
   }
   fn realpath(&self, url: Url) -> BoxFuture<'_, FsResult<RealpathResult>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
-      let segs = st.resolve_segs(&loc, Mode::FollowMiss, self.quotas)?;
-      if loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir()) {
-        return Err(not_dir(&url));
-      }
+      let segs = st.resolve_segs(&loc, FOLLOW_MISS, self.quotas)?;
+      ensure(!(loc.trail && !segs.is_empty() && st.get(&loc.root, &segs).is_some_and(|n| !n.is_dir())), || not_dir(&url))?;
       Ok(RealpathResult { url: segs_to_url(&loc.root, &segs, loc.trail)? })
     })
   }
   fn watch(&self, watcher: Arc<Watcher>) -> FsResult<WatchDisposer> {
-    let loc = locate(watcher.url(), self.quotas)?;
-    let filter = watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?;
+    let (loc, filter) = (locate(watcher.url(), self.quotas)?, watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?);
+    let (root, prefix) = (loc.root, loc.segs);
     let id = {
       let mut st = write(&self.state);
       let id = st.next_sub;
       st.next_sub += 1;
-      st.subs.push(Sub { id, root: loc.root, prefix: loc.segs, watcher: Arc::downgrade(&watcher), filter });
+      st.subs.entry(root.clone()).or_default().entry(prefix.clone()).or_default().push(Sub { id, watcher: Arc::downgrade(&watcher), filter });
       id
     };
     watcher.emit_ready();
     let state = Arc::clone(&self.state);
-    Ok(Box::new(move || write(&state).subs.retain(|s| s.id != id)))
+    Ok(Box::new(move || {
+      let mut st = write(&state);
+      if let Some(by_p) = st.subs.get_mut(&root) {
+        if let Some(v) = by_p.get_mut(&prefix) {
+          v.retain(|s| s.id != id);
+          if v.is_empty() {
+            by_p.remove(&prefix);
+          }
+        }
+        if by_p.is_empty() {
+          st.subs.remove(&root);
+        }
+      }
+    }))
   }
   fn read(&self, url: Url, opts: ReadOptions) -> BoxFuture<'_, FsResult<ReadResult>> {
     Box::pin(async move {
-      let loc = locate(&url, self.quotas)?;
-      if loc.trail || loc.segs.is_empty() {
-        return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
-      }
+      let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
+      ensure(!loc.trail && !loc.segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
       let st = read(&self.state);
-      let resolved = match st.resolve_segs(&loc, Mode::Follow, self.quotas) {
-        Ok(s) => s,
-        Err(e) if e.code == FsErrorCode::NotFound && opts.if_match.is_some() => return Err(ver_err(&url)),
-        Err(e) => return Err(e),
-      };
-      let node = match st.get(&loc.root, &resolved) {
-        Some(n) => n,
-        None => return Err(if opts.if_match.is_some() { ver_err(&url) } else { nf(&url) }),
-      };
-      if !node.is_file() {
-        return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
-      }
-      if let Some(ref exp) = opts.if_match
-        && node.version != *exp
-      {
-        return Err(ver_err(&url));
-      }
+      let segs = st.resolve_segs(&loc, FOLLOW, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&url) } else { e })?;
+      let node = st.get(&loc.root, &segs).ok_or_else(|| if has_im { ver_err(&url) } else { nf(&url) })?;
+      ensure(node.is_file(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
+      ensure(opts.if_match.as_ref().is_none_or(|exp| node.version == *exp), || ver_err(&url))?;
       let data = node.file_bytes().unwrap_or(&[]);
       let (from, to) = clamp_range(opts.start, opts.end, data.len() as u64);
       Ok(ReadResult { stream: bytes_stream(data[from as usize..to as usize].to_vec()), version: Some(node.version.clone()) })
@@ -577,16 +562,14 @@ impl FsProvider for MemoryFs {
   }
   fn write(&self, url: Url, mut body: ByteStream, opts: TransferOptions) -> BoxFuture<'_, FsResult<WriteResult>> {
     Box::pin(async move {
-      let loc = locate(&url, self.quotas)?;
-      if loc.trail || loc.segs.is_empty() {
-        return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
-      }
-      let wmode = if opts.exclusive { Mode::NoFollowMiss } else { Mode::FollowMiss };
+      let (loc, has_im) = (locate(&url, self.quotas)?, opts.if_match.is_some());
+      ensure(!loc.trail && !loc.segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
+      let wmode = if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS };
       let mut credit = if opts.append {
         0
       } else {
         let st = read(&self.state);
-        st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|segs| st.get(&loc.root, &segs).filter(|n| n.is_file()).map(Node::bytes)).unwrap_or(0)
+        st.resolve_segs(&loc, wmode, self.quotas).ok().and_then(|s| st.get(&loc.root, &s).filter(|n| n.is_file()).map(Node::bytes)).unwrap_or(0)
       };
       let (mut incoming, mut guards) = (Vec::new(), Vec::new());
       while let Some(c) = body.next().await {
@@ -594,9 +577,7 @@ impl FsProvider for MemoryFs {
         if c.is_empty() {
           continue;
         }
-        if incoming.len().saturating_add(c.len()) > self.quotas.max_file {
-          return Err(fserr(FsErrorCode::Unknown, &url, "exceeds max_file_bytes"));
-        }
+        ensure(incoming.len().saturating_add(c.len()) <= self.quotas.max_file, || err_c(FsErrorCode::Unknown, &url, "exceeds max_file_bytes"))?;
         let need = c.len().saturating_sub(credit);
         credit = credit.saturating_sub(c.len());
         if need > 0 {
@@ -604,31 +585,16 @@ impl FsProvider for MemoryFs {
         }
         incoming.extend_from_slice(&c);
       }
-      let now = now_millis();
       let (ver, notes) = {
         let mut st = write(&self.state);
-        st.root_mut(&loc.root, now);
-        let segs = match st.resolve_segs(&loc, wmode, self.quotas) {
-          Ok(s) => s,
-          Err(e) if e.code == FsErrorCode::NotFound && opts.if_match.is_some() => return Err(ver_err(&url)),
-          Err(e) => return Err(e),
-        };
-        if segs.is_empty() {
-          return Err(if opts.if_match.is_some() { ver_err(&url) } else { is_dir(&url) });
-        }
+        st.root_mut(&loc.root, now_millis());
+        let segs = st.resolve_segs(&loc, wmode, self.quotas).map_err(|e| if e.code == FsErrorCode::NotFound && has_im { ver_err(&url) } else { e })?;
+        ensure(!segs.is_empty(), || if has_im { ver_err(&url) } else { is_dir(&url) })?;
         let (prev_bytes, prev_mode) = {
           let prev = st.get(&loc.root, &segs);
-          if let Some(ref exp) = opts.if_match
-            && !matches!(prev, Some(n) if n.is_file() && n.version == *exp)
-          {
-            return Err(ver_err(&url));
-          }
-          if opts.exclusive && prev.is_some() {
-            return Err(exists(&url));
-          }
-          if prev.is_some_and(Node::is_dir) {
-            return Err(is_dir(&url));
-          }
+          ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(prev, Some(n) if n.is_file() && n.version == *exp)), || ver_err(&url))?;
+          ensure(!(opts.exclusive && prev.is_some()), || exists(&url))?;
+          ensure(!prev.is_some_and(Node::is_dir), || is_dir(&url))?;
           (prev.map(Node::bytes), prev.map(|p| p.mode))
         };
         guards.iter_mut().for_each(BudgetGuard::release);
@@ -643,33 +609,25 @@ impl FsProvider for MemoryFs {
   fn copy(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<u64>> {
     Box::pin(async move {
       let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
-      if sl.trail || sl.segs.is_empty() {
-        return Err(is_dir(&src));
-      }
-      if dl.trail || dl.segs.is_empty() {
-        return Err(is_dir(&dest));
-      }
-      let now = now_millis();
+      ensure(!sl.trail && !sl.segs.is_empty(), || is_dir(&src))?;
+      ensure(!dl.trail && !dl.segs.is_empty(), || is_dir(&dest))?;
       let (len, notes) = {
         let mut st = write(&self.state);
-        let s_segs = st.resolve_segs(&sl, Mode::Follow, self.quotas)?;
+        let s_segs = st.resolve_segs(&sl, FOLLOW, self.quotas)?;
         let (data, mode) = {
           let sn = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?;
           (sn.file_bytes().ok_or_else(|| is_dir(&src))?.to_vec(), sn.mode)
         };
-        st.root_mut(&dl.root, now);
-        let d_segs = st.resolve_segs(&dl, Mode::FollowMiss, self.quotas)?;
-        if d_segs.is_empty() {
-          return Err(is_dir(&dest));
-        }
+        st.root_mut(&dl.root, now_millis());
+        let d_segs = st.resolve_segs(&dl, FOLLOW_MISS, self.quotas)?;
+        ensure(!d_segs.is_empty(), || is_dir(&dest))?;
         let prev_bytes = match st.get(&dl.root, &d_segs) {
           Some(n) if n.is_dir() => return Err(is_dir(&dest)),
           Some(n) => Some(n.bytes()),
           None => None,
         };
         let len = data.len() as u64;
-        let (_, notes) = self.commit_file(&mut st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?;
-        (len, notes)
+        (len, self.commit_file(&mut st, &dl.root, &d_segs, data, (mode, false, prev_bytes), (&dest, &dest))?.1)
       };
       emit(notes);
       Ok(len)
@@ -678,23 +636,15 @@ impl FsProvider for MemoryFs {
   fn symlink(&self, target: String, link: Url) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let loc = locate(&link, self.quotas)?;
-      if loc.trail || loc.segs.is_empty() {
-        return Err(is_dir(&link));
-      }
-      if target.is_empty() {
-        return Err(FsError::invalid_path(Some(link), "empty symlink target"));
-      }
-      let now = now_millis();
-      let notes = {
+      ensure(!loc.trail && !loc.segs.is_empty(), || is_dir(&link))?;
+      ensure(!target.is_empty(), || FsError::invalid_path(Some(link.clone()), "empty symlink target"))?;
+      let (now, notes) = (now_millis(), {
         let mut st = write(&self.state);
+        let now = now_millis();
         st.root_mut(&loc.root, now);
-        let segs = st.resolve_segs(&loc, Mode::NoFollowMiss, self.quotas)?;
-        if segs.is_empty() {
-          return Err(is_dir(&link));
-        }
-        if st.get(&loc.root, &segs).is_some() {
-          return Err(exists(&link));
-        }
+        let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
+        ensure(!segs.is_empty(), || is_dir(&link))?;
+        ensure(st.get(&loc.root, &segs).is_none(), || exists(&link))?;
         let bd = target.len() as isize;
         check_quotas(&st, self.quotas, bd, 1, Some(target.len()), &link)?;
         let tree = st.root_mut(&loc.root, now);
@@ -702,7 +652,8 @@ impl FsProvider for MemoryFs {
         tree.insert(segs.clone(), Node::symlink(target, now));
         apply_delta(&mut st, &self.budget, bd, 1);
         notify(&mut st, &loc.root, &segs, &link, WatchEventKind::Create)
-      };
+      });
+      let _ = now;
       emit(notes);
       Ok(())
     })
@@ -710,21 +661,18 @@ impl FsProvider for MemoryFs {
   fn read_link(&self, url: Url) -> BoxFuture<'_, FsResult<String>> {
     Box::pin(async move {
       let (loc, st) = (locate(&url, self.quotas)?, read(&self.state));
-      if loc.trail {
-        return Err(not_dir(&url));
-      }
-      let segs = st.resolve_segs(&loc, Mode::NoFollow, self.quotas)?;
-      let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?;
-      node.link_target().map(str::to_owned).ok_or_else(|| FsError::invalid_path(Some(url), "not a symlink"))
+      ensure(!loc.trail, || not_dir(&url))?;
+      let segs = st.resolve_segs(&loc, NO_FOLLOW, self.quotas)?;
+      st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.link_target().map(str::to_owned).ok_or_else(|| FsError::invalid_path(Some(url), "not a symlink"))
     })
   }
   fn set_permissions(&self, url: Url, mode: u32) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (loc, mut st) = (locate(&url, self.quotas)?, write(&self.state));
-      let segs = st.resolve_segs(&loc, Mode::Follow, self.quotas)?;
+      let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
       let mut node = st.roots.get_mut(&loc.root).and_then(|t| t.remove(&segs)).ok_or_else(|| nf(&url))?;
-      let is_dir = node.is_dir();
-      let res = if loc.trail && !is_dir {
+      let is_d = node.is_dir();
+      let res = if loc.trail && !is_d {
         Err(not_dir(&url))
       } else {
         node.mode = mode & 0o7777;
@@ -735,7 +683,7 @@ impl FsProvider for MemoryFs {
       };
       st.roots.get_mut(&loc.root).unwrap().insert(segs.clone(), node);
       res?;
-      let notes = if is_dir { Vec::new() } else { notify(&mut st, &loc.root, &segs, &url, WatchEventKind::Modify) };
+      let notes = if is_d { Vec::new() } else { notify(&mut st, &loc.root, &segs, &url, WatchEventKind::Modify) };
       drop(st);
       emit(notes);
       Ok(())
@@ -744,54 +692,32 @@ impl FsProvider for MemoryFs {
   fn rename(&self, src: Url, dest: Url) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let (sl, dl) = (locate(&src, self.quotas)?, locate(&dest, self.quotas)?);
-      if sl.root != dl.root {
-        return Err(fserr(FsErrorCode::CrossesDevices, &src, "cross-root rename"));
-      }
-      if sl.segs.is_empty() || dl.segs.is_empty() {
-        return Err(fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"));
-      }
-      let now = now_millis();
+      ensure(sl.root == dl.root, || err_c(FsErrorCode::CrossesDevices, &src, "cross-root rename"))?;
+      ensure(!sl.segs.is_empty() && !dl.segs.is_empty(), || err_c(FsErrorCode::PermissionDenied, &src, "cannot rename root"))?;
       let notes = {
-        let mut st = write(&self.state);
-        let s_segs = st.resolve_segs(&sl, Mode::NoFollow, self.quotas)?;
-        let d_segs = st.resolve_segs(&dl, Mode::NoFollowMiss, self.quotas)?;
-        if s_segs.is_empty() || d_segs.is_empty() {
-          return Err(fserr(FsErrorCode::PermissionDenied, &src, "cannot rename root"));
-        }
+        let (mut st, now) = (write(&self.state), now_millis());
+        let (s_segs, d_segs) = (st.resolve_segs(&sl, NO_FOLLOW, self.quotas)?, st.resolve_segs(&dl, NO_FOLLOW_MISS, self.quotas)?);
+        ensure(!s_segs.is_empty() && !d_segs.is_empty(), || err_c(FsErrorCode::PermissionDenied, &src, "cannot rename root"))?;
         let src_dir = st.get(&sl.root, &s_segs).ok_or_else(|| nf(&src))?.is_dir();
-        if sl.trail && !src_dir {
-          return Err(not_dir(&src));
-        }
-        if dl.trail && !src_dir {
-          return Err(not_dir(&dest));
-        }
+        ensure(!((sl.trail || dl.trail) && !src_dir), || not_dir(if sl.trail { &src } else { &dest }))?;
         if s_segs == d_segs {
           return Ok(());
         }
-        if d_segs.starts_with(&s_segs) {
-          return Err(FsError::invalid_path(Some(dest), "cannot rename into self"));
-        }
-        let mut has_dst = false;
-        if let Some(tree) = st.roots.get(&dl.root)
+        ensure(!d_segs.starts_with(&s_segs), || FsError::invalid_path(Some(dest.clone()), "cannot rename into self"))?;
+        let has_dst = if let Some(tree) = st.roots.get(&dl.root)
           && let Some(dn) = tree.get(&d_segs)
         {
-          if dn.is_dir() != src_dir {
-            return Err(if dn.is_dir() { is_dir(&dest) } else { not_dir(&dest) });
-          }
-          if dn.is_dir() && has_children(tree, &d_segs) {
-            return Err(fserr(FsErrorCode::DirectoryNotEmpty, &dest, "dir not empty"));
-          }
-          has_dst = true;
-        }
-        let (mut bd, mut ed, mut moved) = (0isize, 0isize, Vec::new());
-        let tree = st.roots.get_mut(&sl.root).unwrap();
+          ensure(dn.is_dir() == src_dir, || if dn.is_dir() { is_dir(&dest) } else { not_dir(&dest) })?;
+          ensure(!(dn.is_dir() && has_children(tree, &d_segs)), || err_c(FsErrorCode::DirectoryNotEmpty, &dest, "dir not empty"))?;
+          true
+        } else {
+          false
+        };
+        let (mut bd, mut ed, mut moved, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&sl.root).unwrap());
         let keys = if src_dir { subtree_keys(tree, &s_segs) } else { Vec::new() };
-        if keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth) {
-          return Err(FsError::invalid_path(Some(dest), "depth exceeds max_path_depth"));
-        }
+        ensure(!keys.iter().any(|k| d_segs.len() + k.len() - s_segs.len() > self.quotas.max_depth), || FsError::invalid_path(Some(dest.clone()), "depth exceeds max_path_depth"))?;
         if has_dst && let Some(old) = tree.remove(&d_segs) {
-          bd -= old.bytes() as isize;
-          ed -= 1;
+          (bd, ed) = (bd - old.bytes() as isize, ed - 1);
         }
         if !src_dir {
           if let Some(node) = tree.remove(&s_segs) {
@@ -800,9 +726,7 @@ impl FsProvider for MemoryFs {
         } else {
           for k in keys {
             if let Some(node) = tree.remove(&k) {
-              let mut nk = Vec::with_capacity(d_segs.len() + k.len() - s_segs.len());
-              nk.extend_from_slice(&d_segs);
-              nk.extend_from_slice(&k[s_segs.len()..]);
+              let nk = [d_segs.as_slice(), &k[s_segs.len()..]].concat();
               moved.push((k, nk.clone(), node.is_dir()));
               tree.insert(nk, node);
             }
@@ -828,35 +752,23 @@ impl FsProvider for MemoryFs {
   fn remove(&self, url: Url, recursive: bool) -> BoxFuture<'_, FsResult<()>> {
     Box::pin(async move {
       let loc = locate(&url, self.quotas)?;
-      if loc.segs.is_empty() {
-        return Err(fserr(FsErrorCode::PermissionDenied, &url, "cannot remove root"));
-      }
-      let now = now_millis();
+      ensure(!loc.segs.is_empty(), || err_c(FsErrorCode::PermissionDenied, &url, "cannot remove root"))?;
       let notes = {
-        let mut st = write(&self.state);
-        let segs = st.resolve_segs(&loc, Mode::NoFollow, self.quotas)?;
-        if segs.is_empty() {
-          return Err(fserr(FsErrorCode::PermissionDenied, &url, "cannot remove root"));
-        }
+        let (mut st, now) = (write(&self.state), now_millis());
+        let segs = st.resolve_segs(&loc, NO_FOLLOW, self.quotas)?;
+        ensure(!segs.is_empty(), || err_c(FsErrorCode::PermissionDenied, &url, "cannot remove root"))?;
         let dir = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir();
-        if loc.trail && !dir {
-          return Err(not_dir(&url));
-        }
-        let (mut bd, mut ed, mut removed) = (0isize, 0isize, Vec::new());
-        let tree = st.roots.get_mut(&loc.root).unwrap();
+        ensure(!(loc.trail && !dir), || not_dir(&url))?;
+        let (mut bd, mut ed, mut removed, tree) = (0isize, 0isize, Vec::new(), st.roots.get_mut(&loc.root).unwrap());
         if !dir || !recursive {
-          if dir && has_children(tree, &segs) {
-            return Err(fserr(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"));
-          }
+          ensure(!(dir && has_children(tree, &segs)), || err_c(FsErrorCode::DirectoryNotEmpty, &url, "dir not empty"))?;
           if let Some(old) = tree.remove(&segs) {
-            bd -= old.bytes() as isize;
-            ed -= 1;
+            (bd, ed) = (bd - old.bytes() as isize, ed - 1);
           }
         } else {
           for k in subtree_keys(tree, &segs) {
             if let Some(old) = tree.remove(&k) {
-              bd -= old.bytes() as isize;
-              ed -= 1;
+              (bd, ed) = (bd - old.bytes() as isize, ed - 1);
               removed.push((k, old.is_dir()));
             }
           }
@@ -879,11 +791,9 @@ impl FsProvider for MemoryFs {
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
         return Ok(Node::dir(now_millis()).stats());
       }
-      let segs = st.resolve_segs(&loc, if follow || loc.trail { Mode::Follow } else { Mode::NoFollow }, self.quotas)?;
+      let segs = st.resolve_segs(&loc, if follow || loc.trail { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
       let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?;
-      if loc.trail && !node.is_dir() {
-        return Err(not_dir(&url));
-      }
+      ensure(!(loc.trail && !node.is_dir()), || not_dir(&url))?;
       Ok(node.stats())
     })
   }
@@ -893,10 +803,8 @@ impl FsProvider for MemoryFs {
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
         return Ok(Box::pin(stream::empty()) as DirEntryStream);
       }
-      let segs = st.resolve_segs(&loc, Mode::Follow, self.quotas)?;
-      if !st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir() {
-        return Err(not_dir(&url));
-      }
+      let segs = st.resolve_segs(&loc, FOLLOW, self.quotas)?;
+      ensure(st.get(&loc.root, &segs).ok_or_else(|| nf(&url))?.is_dir(), || not_dir(&url))?;
       let (tree, depth, mut entries, mut next_bound) = (st.roots.get(&loc.root).unwrap(), segs.len(), Vec::new(), None::<Vec<String>>);
       'scan: loop {
         let start = next_bound.as_deref().map_or(Bound::Excluded(segs.as_slice()), Bound::Included);
@@ -909,10 +817,7 @@ impl FsProvider for MemoryFs {
             entries.push(Ok(DirEntry { name: k[depth].clone(), entry_type: n.entry_type() }));
           }
           if !is_child || n.is_dir() {
-            let mut skip = Vec::with_capacity(depth + 1);
-            skip.extend_from_slice(&segs);
-            skip.push(format!("{}\0", k[depth]));
-            next_bound = Some(skip);
+            next_bound = Some([segs.as_slice(), &[format!("{}\0", k[depth])]].concat());
             continue 'scan;
           }
         }
@@ -931,34 +836,29 @@ impl FsProvider for MemoryFs {
           return if recursive { Ok(()) } else { Err(exists(&url)) };
         }
         let (segs, to_add) = if !recursive {
-          let segs = st.resolve_segs(&loc, Mode::NoFollowMiss, self.quotas)?;
-          if st.get(&loc.root, &segs).is_some() {
-            return Err(exists(&url));
-          }
+          let segs = st.resolve_segs(&loc, NO_FOLLOW_MISS, self.quotas)?;
+          ensure(st.get(&loc.root, &segs).is_none(), || exists(&url))?;
           (segs.clone(), vec![segs])
         } else {
-          let mut cur = Vec::new();
-          let mut to_add = Vec::new();
+          let (mut cur, mut to_add) = (Vec::new(), Vec::new());
           for (idx, seg) in loc.segs.iter().enumerate() {
             let is_last = idx + 1 == loc.segs.len();
             cur.push(seg.clone());
-            if cur.len() > self.quotas.max_depth {
-              return Err(FsError::invalid_path(Some(url.clone()), "path too deep"));
-            }
+            ensure(cur.len() <= self.quotas.max_depth, || FsError::invalid_path(Some(url.clone()), "path too deep"))?;
             if !to_add.is_empty() {
               to_add.push(cur.clone());
               continue;
             }
             match st.get(&loc.root, &cur) {
               Some(n) if n.link_target().is_some() => {
-                let prefix_loc = Loc { root: loc.root.clone(), segs: cur, trail: false, url: url.clone() };
-                match st.resolve_segs(&prefix_loc, Mode::Follow, self.quotas) {
-                  Ok(resolved) => match st.get(&loc.root, &resolved) {
-                    Some(target) if target.is_dir() => {
+                let p_loc = Loc { root: loc.root.clone(), segs: cur, trail: false, url: url.clone() };
+                match st.resolve_segs(&p_loc, FOLLOW, self.quotas) {
+                  Ok(res) => match st.get(&loc.root, &res) {
+                    Some(t) if t.is_dir() => {
                       if is_last {
                         return Ok(());
                       }
-                      cur = resolved;
+                      cur = res;
                     }
                     Some(_) => return Err(if is_last { exists(&url) } else { not_dir(&url) }),
                     None => return Err(exists(&url)),
@@ -976,9 +876,9 @@ impl FsProvider for MemoryFs {
           (cur, to_add)
         };
         check_quotas(&st, self.quotas, 0, to_add.len() as isize, None, &url)?;
-        let (ed, first_par) = (to_add.len() as isize, to_add.first().map(|p| p[..p.len() - 1].to_vec()));
+        let (ed, fp) = (to_add.len() as isize, to_add.first().map(|p| p[..p.len() - 1].to_vec()));
         let tree = st.root_mut(&loc.root, now);
-        if let Some(fp) = first_par
+        if let Some(fp) = fp
           && let Some(p) = tree.get_mut(&fp)
         {
           p.mtime = now;
