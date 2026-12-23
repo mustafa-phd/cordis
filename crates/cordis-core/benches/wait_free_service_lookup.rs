@@ -118,6 +118,37 @@ fn main() {
   let st_iso_child = t_iso_child.elapsed();
   let st_iso_child_ns = st_iso_child.as_nanos() as f64 / ST_ITERS as f64;
 
+  let t_b_root = Instant::now();
+  for _ in 0..ST_ITERS {
+    let v = root.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+    black_box(v);
+  }
+  let st_b_root_ns = t_b_root.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+  let st_b_root_mops = 1e3 / st_b_root_ns;
+
+  let t_b_iso64 = Instant::now();
+  for _ in 0..ST_ITERS {
+    let v = iso64.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+    black_box(v);
+  }
+  let st_b_iso64_ns = t_b_iso64.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+  let st_b_iso64_mops = 1e3 / st_b_iso64_ns;
+
+  let t_b_child = Instant::now();
+  for _ in 0..ST_ITERS {
+    let v = leaf.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+    black_box(v);
+  }
+  let st_b_child_ns = t_b_child.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+  let st_b_child_mops = 1e3 / st_b_child_ns;
+
+  let t_b_iso_child = Instant::now();
+  for _ in 0..ST_ITERS {
+    let v = iso_leaf.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+    black_box(v);
+  }
+  let st_b_iso_child_ns = t_b_iso_child.elapsed().as_nanos() as f64 / ST_ITERS as f64;
+
   let bar = Arc::new(Barrier::new(MT_THREADS));
   let t2 = Instant::now();
   let mut handles = Vec::with_capacity(MT_THREADS);
@@ -161,6 +192,69 @@ fn main() {
   let mt_child_mops = mt_root_total / mt_child.as_secs_f64() / 1e6;
   let mt_child_ns = (mt_child.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
 
+  let bar_b_root = Arc::new(Barrier::new(MT_THREADS));
+  let t_b_mt_root = Instant::now();
+  let mut handles_b_root = Vec::with_capacity(MT_THREADS);
+  for _ in 0..MT_THREADS {
+    let r = root.clone();
+    let b = Arc::clone(&bar_b_root);
+    handles_b_root.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..MT_ITERS_PER_THREAD {
+        let v = r.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+        black_box(v);
+      }
+    }));
+  }
+  for h in handles_b_root {
+    h.join().unwrap();
+  }
+  let mt_b_root = t_b_mt_root.elapsed();
+  let mt_b_root_mops = mt_root_total / mt_b_root.as_secs_f64() / 1e6;
+  let mt_b_root_ns = (mt_b_root.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
+
+  let bar_b_iso64 = Arc::new(Barrier::new(MT_THREADS));
+  let t_b_mt_iso64 = Instant::now();
+  let mut handles_b_iso64 = Vec::with_capacity(MT_THREADS);
+  for _ in 0..MT_THREADS {
+    let iso = iso64.clone();
+    let b = Arc::clone(&bar_b_iso64);
+    handles_b_iso64.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..MT_ITERS_PER_THREAD {
+        let v = iso.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+        black_box(v);
+      }
+    }));
+  }
+  for h in handles_b_iso64 {
+    h.join().unwrap();
+  }
+  let mt_b_iso64 = t_b_mt_iso64.elapsed();
+  let mt_b_iso64_mops = mt_root_total / mt_b_iso64.as_secs_f64() / 1e6;
+  let mt_b_iso64_ns = (mt_b_iso64.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
+
+  let bar_b_child = Arc::new(Barrier::new(MT_THREADS));
+  let t_b_mt_child = Instant::now();
+  let mut handles_b_child = Vec::with_capacity(MT_THREADS);
+  for _ in 0..MT_THREADS {
+    let l = leaf.clone();
+    let b = Arc::clone(&bar_b_child);
+    handles_b_child.push(thread::spawn(move || {
+      b.wait();
+      for _ in 0..MT_ITERS_PER_THREAD {
+        let v = l.with_service::<BenchService, _>(|svc| svc.version).unwrap();
+        black_box(v);
+      }
+    }));
+  }
+  for h in handles_b_child {
+    h.join().unwrap();
+  }
+  let mt_b_child = t_b_mt_child.elapsed();
+  let mt_b_child_mops = mt_root_total / mt_b_child.as_secs_f64() / 1e6;
+  let mt_b_child_ns = (mt_b_child.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
+
   let _d_ev = root
     .on::<BenchEvent, _>(
       |v| {
@@ -199,11 +293,15 @@ fn main() {
   let mt_emit_ns = (mt_emit.as_nanos() as f64 * MT_THREADS as f64) / mt_root_total;
 
   eprintln!(
-    "wait-free lookup benchmark:\n  1T root:              {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 isolated: {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T non-root cached:   {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso non-root:      {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root:              {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child:             {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T emit (1-listener): {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s)\n  8T emit (1-listener): {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]",
+    "wait-free lookup benchmark:\n  1T root (owned):         {st_root_ns:.2} ns/call ({:.2} Mops/s)\n  1T depth-64 iso (owned): {st_iso64_ns:.2} ns/call ({:.2} Mops/s) [100k: {st_iso64_100k_ms:.3} ms]\n  1T child (owned):        {st_child_ns:.2} ns/call ({:.2} Mops/s)\n  1T iso child (owned):    {st_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (owned):         {mt_root_ns:.2} ns/call ({mt_root_mops:.2} Mops/s)\n  8T child (owned):        {mt_child_ns:.2} ns/call ({mt_child_mops:.2} Mops/s)\n  1T root (borrowed):      {st_b_root_ns:.2} ns/call ({st_b_root_mops:.2} Mops/s)\n  1T depth-64 iso (borr):  {st_b_iso64_ns:.2} ns/call ({st_b_iso64_mops:.2} Mops/s)\n  1T child (borrowed):     {st_b_child_ns:.2} ns/call ({st_b_child_mops:.2} Mops/s)\n  1T iso child (borrowed): {st_b_iso_child_ns:.2} ns/call ({:.2} Mops/s)\n  8T root (borrowed):      {mt_b_root_ns:.2} ns/call ({mt_b_root_mops:.2} Mops/s) [{:.2}x]\n  8T depth-64 iso (borr):  {mt_b_iso64_ns:.2} ns/call ({mt_b_iso64_mops:.2} Mops/s) [{:.2}x]\n  8T child (borrowed):     {mt_b_child_ns:.2} ns/call ({mt_b_child_mops:.2} Mops/s) [{:.2}x]\n  1T emit (1-listener):    {st_emit_ns:.2} ns/call ({st_emit_mops:.2} Mops/s)\n  8T emit (1-listener):    {mt_emit_ns:.2} ns/call ({mt_emit_mops:.2} Mops/s) [{:.2}x]",
     1e3 / st_root_ns,
     1e3 / st_iso64_ns,
     1e3 / st_child_ns,
     1e3 / st_iso_child_ns,
+    1e3 / st_b_iso_child_ns,
+    mt_b_root_mops / st_b_root_mops,
+    mt_b_iso64_mops / st_b_iso64_mops,
+    mt_b_child_mops / st_b_child_mops,
     mt_emit_mops / st_emit_mops,
   );
 }

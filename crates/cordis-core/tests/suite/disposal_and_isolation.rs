@@ -916,3 +916,204 @@ async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reloa
   assert_eq!(DEFAULT_APPLY_TIMEOUT, Duration::from_millis(10_000));
   assert_eq!(DEFAULT_DISPOSE_TIMEOUT, Duration::from_millis(10_000));
 }
+
+// ============================================================================
+// Inline idle fiber disposal & ephemeral on-demand fiber drivers
+// ============================================================================
+
+#[tokio::test]
+async fn inline_idle_disposal_runs_on_caller_thread_and_cleans_parent_chain() {
+  let root = Context::new();
+  let cleaned = Arc::new(AtomicUsize::new(0));
+  let mut fibers = Vec::with_capacity(64);
+  for i in 0..64usize {
+    let cleaned_c = Arc::clone(&cleaned);
+    let comp = Component::new(move |ctx| {
+      ctx.on::<PingEvent, _>(|_| Ok(()), EventOptions::default())?;
+      let c = Arc::clone(&cleaned_c);
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+          }))
+        },
+        Some("cleanup"),
+      )?;
+      Ok(EffectOutput::None)
+    })
+    .with_name(format!("idle-fiber-{i}"));
+    fibers.push(root.use_component(comp).unwrap());
+  }
+  root.flush().await;
+  assert_eq!(root.listener_count_of::<PingEvent>(), 64);
+
+  for f in &fibers {
+    assert_eq!(f.state(), FiberState::Active);
+    f.dispose().await.unwrap();
+    assert_eq!(f.state(), FiberState::Disposed);
+  }
+  assert_eq!(cleaned.load(Ordering::SeqCst), 64);
+  assert_eq!(root.listener_count_of::<PingEvent>(), 0);
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn concurrent_disposal_races_on_idle_and_active_fibers_converge_to_disposed() {
+  let root = Context::new();
+  let cleanups = Arc::new(AtomicUsize::new(0));
+  for _ in 0..16 {
+    let c = Arc::clone(&cleanups);
+    let fiber = root
+      .use_component(
+        Component::new(move |ctx| {
+          let c2 = Arc::clone(&c);
+          ctx.effect(
+            move || {
+              Ok(EffectOutput::async_disposer(move || {
+                Box::pin(async move {
+                  tokio::task::yield_now().await;
+                  c2.fetch_add(1, Ordering::SeqCst);
+                  Ok(())
+                })
+              }))
+            },
+            Some("async-cleanup"),
+          )?;
+          Ok(EffectOutput::None)
+        })
+        .with_name("race-idle"),
+      )
+      .unwrap();
+    fiber.await_active().await.unwrap();
+    let f1 = fiber.clone();
+    let f2 = fiber.clone();
+    let (r1, r2) = tokio::join!(f1.dispose(), f2.dispose());
+    r1.unwrap();
+    r2.unwrap();
+    assert_eq!(fiber.state(), FiberState::Disposed);
+  }
+  assert_eq!(cleanups.load(Ordering::SeqCst), 16);
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn self_dispose_inside_apply_and_parent_dispose_from_child_apply_never_deadlock() {
+  let root = Context::new();
+  let self_fiber = root
+    .use_component(
+      Component::with_config_async::<(), _>(|ctx, _| {
+        Box::pin(async move {
+          ctx.fiber().dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("self-dispose-apply"),
+    )
+    .unwrap();
+  root.flush().await;
+  assert_eq!(self_fiber.state(), FiberState::Disposed);
+
+  let parent = root.use_component(noop_component("parent-target")).unwrap();
+  parent.await_active().await.unwrap();
+  let parent_to_dispose = parent.clone();
+  let child = parent
+    .ctx()
+    .use_component(
+      Component::with_config_async::<(), _>(move |_ctx, _| {
+        let p = parent_to_dispose.clone();
+        Box::pin(async move {
+          p.dispose().await?;
+          Ok(EffectOutput::None)
+        })
+      })
+      .with_name("child-disposes-parent"),
+    )
+    .unwrap();
+  root.flush().await;
+  assert_eq!(parent.state(), FiberState::Disposed);
+  assert_eq!(child.state(), FiberState::Disposed);
+}
+
+#[tokio::test]
+async fn ephemeral_driver_respawns_on_post_rest_update_and_restart() {
+  let root = Context::new();
+  let applies = Arc::new(AtomicUsize::new(0));
+  let updates = Arc::new(AtomicUsize::new(0));
+  let a = Arc::clone(&applies);
+  let u = Arc::clone(&updates);
+
+  let comp = Component::with_config::<u32, _>(move |ctx, _cfg| {
+    a.fetch_add(1, Ordering::SeqCst);
+    let u2 = Arc::clone(&u);
+    ctx.on_update_sync::<u32, _>(move |cfg| {
+      u2.store(*cfg as usize, Ordering::SeqCst);
+      Ok(None)
+    })?;
+    Ok(EffectOutput::None)
+  })
+  .with_name("ephemeral-respawn");
+
+  let fiber = root.use_component_with(comp, Arc::new(1u32), FiberOptions::default()).unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(applies.load(Ordering::SeqCst), 1);
+
+  // Driver has exited on Step::Rest; update must spawn a fresh ephemeral driver.
+  fiber.update(Arc::new(42u32)).await.unwrap();
+  assert_eq!(updates.load(Ordering::SeqCst), 42);
+  assert_eq!(fiber.state(), FiberState::Active);
+
+  // Driver has exited again; restart must spawn a fresh ephemeral driver.
+  fiber.restart().unwrap();
+  fiber.await_active().await.unwrap();
+  assert_eq!(applies.load(Ordering::SeqCst), 2);
+
+  fiber.dispose().await.unwrap();
+  assert_eq!(fiber.state(), FiberState::Disposed);
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn dropping_inline_dispose_future_mid_async_cleanup_hands_off_to_driver_and_flushes() {
+  let root = Context::new();
+  let started = Arc::new(tokio::sync::Notify::new());
+  let release = Arc::new(tokio::sync::Notify::new());
+  let started_c = Arc::clone(&started);
+  let release_c = Arc::clone(&release);
+
+  let fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        let s = Arc::clone(&started_c);
+        let r = Arc::clone(&release_c);
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_disposer(move || {
+              Box::pin(async move {
+                s.notify_one();
+                r.notified().await;
+                Ok(())
+              })
+            }))
+          },
+          Some("gated-disposer"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("cancel-inline-dispose"),
+    )
+    .unwrap();
+  fiber.await_active().await.unwrap();
+
+  let mut dispose_fut = fiber.dispose();
+  // Poll until the async disposer starts and suspends, then drop the future early.
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("dispose should have suspended on gated disposer"),
+    _ = started.notified() => {}
+  }
+  drop(dispose_fut);
+
+  // DropGuard must hand off to Fiber::drive so disposal finishes and flush() never hangs.
+  tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not hang after cancelled inline dispose");
+  assert_eq!(fiber.state(), FiberState::Disposed);
+}
