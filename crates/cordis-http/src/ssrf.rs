@@ -156,7 +156,7 @@ pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
 pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
   !classify_ipv6(ip).is_public()
 }
-pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
+fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
   let trimmed = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
   if trimmed.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(trimmed.to_ascii_lowercase()) } else { Cow::Borrowed(trimmed) }
 }

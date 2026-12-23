@@ -326,15 +326,15 @@ async fn headers_timeout_and_connect_timeout_enforce_independently() {
   assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
   assert_eq!(err.timeout_ms(), Some(80));
 
-  // 2. connect_timeout (20ms) does NOT prematurely abort headers held past connect_timeout (< 2000ms headers_timeout)
+  // 2. connect_timeout (50ms) does NOT prematurely abort headers held past connect_timeout (< 5000ms headers_timeout)
   let slow_headers_url = format!("{base}/slow-headers");
-  let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(20).headers_timeout(2000));
+  let req_fut = http.request(&slow_headers_url, RequestConfig::new().connect_timeout(50).headers_timeout(5000));
   tokio::pin!(req_fut);
   tokio::select! {
     res = &mut req_fut => panic!("request finished before server released headers: {res:?}"),
     () = slow_headers_received.notified() => {}
   }
-  assert!(tokio::time::timeout(Duration::from_millis(50), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
+  assert!(tokio::time::timeout(Duration::from_millis(120), &mut req_fut).await.is_err(), "connect_timeout should not prematurely abort pending response headers");
   slow_headers_release.notify_one();
   let resp = req_fut.await.unwrap();
   assert_eq!(resp.status, 200);
