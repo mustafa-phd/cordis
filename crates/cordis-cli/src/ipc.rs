@@ -3,6 +3,7 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 
+use cordis_core::codec::{decode_postcard, encode_postcard};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DaemonConfig, EXIT_CODE_FATAL, EXIT_CODE_RELOAD, SignalKind, WorkerConfig};
@@ -75,7 +76,7 @@ fn check_len(len: usize, max: usize) -> Result<(), IpcError> {
 }
 
 pub fn encode_frame(message: &IpcMessage, max: usize) -> Result<Vec<u8>, IpcError> {
-    let payload = postcard::to_allocvec(message).map_err(IpcError::Encode)?;
+    let payload = encode_postcard(message).map_err(IpcError::Encode)?;
     check_len(payload.len(), max)?;
     let n = u32::try_from(payload.len()).map_err(|_| IpcError::FrameTooLarge {
         len: payload.len(),
@@ -104,13 +105,14 @@ pub fn decode_frame(bytes: &[u8], max: usize) -> Result<(IpcMessage, usize), Ipc
         });
     }
     Ok((
-        postcard::from_bytes(&bytes[FRAME_HEADER_LEN..total]).map_err(IpcError::Decode)?,
+        decode_postcard(&bytes[FRAME_HEADER_LEN..total]).map_err(IpcError::Decode)?,
         total,
     ))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod async_io {
+    use cordis_core::codec::decode_postcard;
     use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
     use super::{FRAME_HEADER_LEN, IpcError, IpcMessage, check_len, encode_frame};
@@ -157,9 +159,7 @@ pub mod async_io {
                 IpcError::Io(e)
             }
         })?;
-        Ok(Some(
-            postcard::from_bytes(&payload).map_err(IpcError::Decode)?,
-        ))
+        Ok(Some(decode_postcard(&payload).map_err(IpcError::Decode)?))
     }
 }
 
