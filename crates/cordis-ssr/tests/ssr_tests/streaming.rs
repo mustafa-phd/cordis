@@ -3,6 +3,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use futures_util::StreamExt;
 
+use super::Gate;
 use cordis_ssr::*;
 
 fn opts(
@@ -22,8 +23,10 @@ fn opts(
 
 #[tokio::test]
 async fn out_of_order_suspense_streams_fast_before_slow() {
-    let slow = suspense(h("span").text("loading slow..."), async {
-        tokio::time::sleep(Duration::from_millis(60)).await;
+    let slow_gate = Gate::new();
+    let wait_slow = slow_gate.wait();
+    let slow = suspense(h("span").text("loading slow..."), async move {
+        wait_slow.await;
         h("p").text("SLOW_CONTENT")
     });
     let fast = suspense(h("span").text("loading fast..."), async {
@@ -31,11 +34,25 @@ async fn out_of_order_suspense_streams_fast_before_slow() {
     });
     let page = document("en", h("head"), h("body").child(slow).child(fast));
 
-    let mut chunks = Vec::new();
     let mut stream = render_stream(page);
-    while let Some(item) = stream.next().await {
-        chunks.push(item.expect("stream chunk"));
-    }
+    let chunk0 = stream
+        .next()
+        .await
+        .expect("shell chunk")
+        .expect("stream chunk");
+    let chunk1 = stream
+        .next()
+        .await
+        .expect("fast chunk")
+        .expect("stream chunk");
+    slow_gate.open();
+    let chunk2 = stream
+        .next()
+        .await
+        .expect("slow chunk")
+        .expect("stream chunk");
+    assert!(stream.next().await.is_none());
+    let chunks = [chunk0, chunk1, chunk2];
 
     assert_eq!(chunks.len(), 3);
     // Chunk 0: shell + inline O(1) swap runtime, with deferred </body></html>.
@@ -72,22 +89,36 @@ async fn out_of_order_suspense_streams_fast_before_slow() {
 
 #[tokio::test]
 async fn nested_suspense_resolves_completely_in_stream_and_string() {
-    let make_tree = || {
-        h("main").child(suspense("outer-fallback", async {
-            h("section")
-                .child("outer-ready:")
-                .child(suspense("inner-fallback", async {
-                    tokio::time::sleep(Duration::from_millis(15)).await;
-                    h("b").text("inner-ready")
-                }))
-        }))
-    };
+    let inner_gate = Gate::new();
+    let wait_inner = inner_gate.wait();
+    let stream_tree = h("main").child(suspense("outer-fallback", async move {
+        h("section")
+            .child("outer-ready:")
+            .child(suspense("inner-fallback", async move {
+                wait_inner.await;
+                h("b").text("inner-ready")
+            }))
+    }));
 
-    let mut chunks = Vec::new();
-    let mut stream = render_stream(make_tree());
-    while let Some(item) = stream.next().await {
-        chunks.push(item.expect("nested chunk"));
-    }
+    let mut stream = render_stream(stream_tree);
+    let chunk0 = stream
+        .next()
+        .await
+        .expect("shell chunk")
+        .expect("nested chunk");
+    let chunk1 = stream
+        .next()
+        .await
+        .expect("outer chunk")
+        .expect("nested chunk");
+    inner_gate.open();
+    let chunk2 = stream
+        .next()
+        .await
+        .expect("inner chunk")
+        .expect("nested chunk");
+    assert!(stream.next().await.is_none());
+    let chunks = [chunk0, chunk1, chunk2];
     assert_eq!(chunks.len(), 3);
     assert!(chunks[0].contains(
         "<template id=\"cordis-s-0\" data-cordis-s=\"0\"></template>outer-fallback<!--/cordis-s-0-->"
@@ -103,7 +134,15 @@ async fn nested_suspense_resolves_completely_in_stream_and_string() {
         )
     );
 
-    let full = render_to_string(make_tree()).await;
+    let string_tree = h("main").child(suspense("outer-fallback", async {
+        h("section")
+            .child("outer-ready:")
+            .child(suspense("inner-fallback", async {
+                tokio::task::yield_now().await;
+                h("b").text("inner-ready")
+            }))
+    }));
+    let full = render_to_string(string_tree).await;
     assert_eq!(
         full,
         "<main><section>outer-ready:<b>inner-ready</b></section></main>"
@@ -113,16 +152,21 @@ async fn nested_suspense_resolves_completely_in_stream_and_string() {
 
 #[tokio::test]
 async fn sibling_and_nested_suspense_and_strict_order() {
+    let f1_gate = Gate::new();
+    let wait_f1 = f1_gate.wait();
     let tree = h("div")
-        .child(suspense("f1", async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        .child(suspense("f1", async move {
+            wait_f1.await;
             h("span").text("first")
         }))
         .child("-")
-        .child(suspense("f2", async {
+        .child(suspense("f2", async move {
             h("span")
                 .child("second:")
-                .child(suspense("f2b", async { h("em").text("nested") }))
+                .child(suspense("f2b", async move {
+                    f1_gate.open();
+                    h("em").text("nested")
+                }))
         }));
     let rendered = render_to_string(tree).await;
     assert_eq!(
@@ -130,12 +174,15 @@ async fn sibling_and_nested_suspense_and_strict_order() {
         "<div><span>first</span>-<span>second:<em>nested</em></span></div>"
     );
 
+    let first_err_gate = Gate::new();
+    let wait_first_err = first_err_gate.wait();
     let ordered_strict = h("div")
-        .child(try_suspense("a", async {
-            tokio::time::sleep(Duration::from_millis(25)).await;
+        .child(try_suspense("a", async move {
+            wait_first_err.await;
             Err::<Html, _>("first-in-tree")
         }))
-        .child(try_suspense("b", async {
+        .child(try_suspense("b", async move {
+            first_err_gate.open();
             Err::<Html, _>("second-in-tree")
         }));
     let err = render_to_string_with_options(
@@ -185,8 +232,7 @@ async fn error_boundary_fallback_and_strict_modes() {
         h("body")
             .child(try_suspense("wait-fail", async { Err::<Html, _>("boom") }))
             .child(suspense("wait-slow", async {
-                tokio::time::sleep(Duration::from_secs(10)).await;
-                h("p").text("never")
+                std::future::pending::<Html>().await
             })),
     );
     let mut strict_stream = render_stream_with_options(
@@ -374,28 +420,9 @@ fn make_gate() -> (
     impl FnOnce() + Send + 'static,
     impl std::future::Future<Output = ()> + Send + 'static,
 ) {
-    use std::sync::{Arc, Mutex};
-    use std::task::{Poll, Waker};
-
-    let state: Arc<Mutex<(bool, Option<Waker>)>> = Arc::new(Mutex::new((false, None)));
-    let trigger_state = Arc::clone(&state);
-    let open = move || {
-        let mut guard = trigger_state.lock().expect("gate lock");
-        guard.0 = true;
-        if let Some(waker) = guard.1.take() {
-            waker.wake();
-        }
-    };
-    let wait = std::future::poll_fn(move |cx| {
-        let mut guard = state.lock().expect("gate lock");
-        if guard.0 {
-            Poll::Ready(())
-        } else {
-            guard.1 = Some(cx.waker().clone());
-            Poll::Pending
-        }
-    });
-    (open, wait)
+    let gate = Gate::new();
+    let wait = gate.wait();
+    (move || gate.open(), wait)
 }
 
 fn assert_js_free_in_order_html(html: &str) {
@@ -508,21 +535,36 @@ async fn in_order_preserves_document_order_when_later_sibling_finishes_first() {
 #[tokio::test]
 async fn in_order_nested_suspense_and_byte_stream_apis() {
     let make_nested = || {
-        h("main").child(suspense("outer-fb", async {
+        let inner_gate = Gate::new();
+        let wait_inner = inner_gate.wait();
+        let tree = h("main").child(suspense("outer-fb", async move {
             h("section")
                 .child("outer:")
-                .child(suspense("inner-fb", async {
-                    tokio::time::sleep(Duration::from_millis(10)).await;
+                .child(suspense("inner-fb", async move {
+                    wait_inner.await;
                     h("strong").text("inner")
                 }))
-        }))
+        }));
+        (inner_gate, tree)
     };
     let expected = "<main><section>outer:<strong>inner</strong></section></main>";
     let mut o = RenderOptions::new();
     o.streaming_mode = StreamingMode::InOrder;
 
-    let mut str_chunks = Vec::new();
-    let mut str_stream = render_stream_with_options(make_nested(), o.clone());
+    let (str_gate, str_tree) = make_nested();
+    let mut str_stream = render_stream_with_options(str_tree, o.clone());
+    let str_c0 = str_stream
+        .next()
+        .await
+        .expect("str chunk 0")
+        .expect("str chunk");
+    let str_c1 = str_stream
+        .next()
+        .await
+        .expect("str chunk 1")
+        .expect("str chunk");
+    str_gate.open();
+    let mut str_chunks = vec![str_c0, str_c1];
     while let Some(item) = str_stream.next().await {
         let chunk = item.expect("str chunk");
         assert!(!chunk.is_empty());
@@ -540,9 +582,24 @@ async fn in_order_nested_suspense_and_byte_stream_apis() {
     assert_eq!(str_full, expected);
     assert_js_free_in_order_html(&str_full);
 
-    let mut boxed: BoxByteStream<String> =
-        into_box_byte_stream(make_nested(), o, |e| e.to_string());
+    let (boxed_gate, boxed_tree) = make_nested();
+    let mut boxed: BoxByteStream<String> = into_box_byte_stream(boxed_tree, o, |e| e.to_string());
     let mut boxed_bytes = Vec::new();
+    boxed_bytes.extend_from_slice(
+        &boxed
+            .next()
+            .await
+            .expect("boxed chunk 0")
+            .expect("boxed bytes"),
+    );
+    boxed_bytes.extend_from_slice(
+        &boxed
+            .next()
+            .await
+            .expect("boxed chunk 1")
+            .expect("boxed bytes"),
+    );
+    boxed_gate.open();
     while let Some(item) = boxed.next().await {
         boxed_bytes.extend_from_slice(&item.expect("boxed bytes"));
     }
@@ -643,54 +700,45 @@ async fn in_order_boundary_timeout_and_cumulative_render_timeout() {
             "en",
             h("head"),
             h("body").child(suspense("f1", async {
-                tokio::time::sleep(Duration::from_millis(40)).await;
                 fragment([
                     h("p").text("b1"),
-                    suspense("f2", async {
-                        tokio::time::sleep(Duration::from_millis(40)).await;
-                        fragment([
-                            h("p").text("b2"),
-                            suspense("f3", async {
-                                tokio::time::sleep(Duration::from_millis(40)).await;
-                                h("p").text("b3")
-                            }),
-                        ])
-                    }),
+                    suspense("f2", async { std::future::pending::<Html>().await }),
                 ])
             })),
         )
     };
 
-    let start = tokio::time::Instant::now();
     let mut seq_strict = render_stream_with_options(
         make_sequential(),
         opts(
             StreamingMode::InOrder,
             ErrorMode::Strict,
-            Some(Duration::from_millis(500)),
-            Some(Duration::from_millis(60)),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(15)),
         ),
     );
+    let mut strict_out = String::new();
     let mut got_timeout = false;
     while let Some(item) = seq_strict.next().await {
-        if let Err(SsrError::Timeout(_)) = item {
-            got_timeout = true;
-            break;
+        match item {
+            Ok(chunk) => strict_out.push_str(&chunk),
+            Err(SsrError::Timeout(_)) => {
+                got_timeout = true;
+                break;
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
         }
     }
+    assert!(strict_out.contains("<p>b1</p>"));
     assert!(got_timeout, "expected overall render_timeout error");
-    assert!(
-        start.elapsed() < Duration::from_millis(250),
-        "overall render_timeout should bound cumulative latency"
-    );
 
     let mut seq_fb = render_stream_with_options(
         make_sequential(),
         opts(
             StreamingMode::InOrder,
             ErrorMode::Fallback,
-            Some(Duration::from_millis(500)),
-            Some(Duration::from_millis(60)),
+            Some(Duration::from_secs(10)),
+            Some(Duration::from_millis(15)),
         ),
     );
     let mut fb_out = Vec::new();
@@ -843,6 +891,7 @@ async fn in_order_out_of_order_sibling_completion_emits_document_order() {
 async fn in_order_nested_suspense_inside_concurrent_siblings_preserves_document_order() {
     let (mark_s2_polled, wait_s2_polled) = make_gate();
     let (mark_s1_inner_polled, wait_s1_inner_polled) = make_gate();
+    let (mark_s2_inner_done, wait_s2_inner_done) = make_gate();
 
     let page = h("main")
         .child(suspense("fb-s1", async move {
@@ -851,7 +900,7 @@ async fn in_order_nested_suspense_inside_concurrent_siblings_preserves_document_
                 .child("s1:")
                 .child(suspense("fb-s1-inner", async move {
                     mark_s1_inner_polled();
-                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    wait_s2_inner_done.await;
                     h("b").text("s1-inner")
                 }))
         }))
@@ -861,6 +910,7 @@ async fn in_order_nested_suspense_inside_concurrent_siblings_preserves_document_
                 .child("s2:")
                 .child(suspense("fb-s2-inner", async move {
                     wait_s1_inner_polled.await;
+                    mark_s2_inner_done();
                     h("i").text("s2-inner")
                 }))
         }));
@@ -889,13 +939,15 @@ async fn in_order_nested_suspense_inside_concurrent_siblings_preserves_document_
 
 #[tokio::test]
 async fn in_order_strict_mode_propagates_errors_in_document_order() {
+    let (open_first, wait_first) = make_gate();
     let page = h("div")
         .child(h("p").text("lead"))
-        .child(try_suspense("fb-1", async {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        .child(try_suspense("fb-1", async move {
+            wait_first.await;
             Err::<Html, _>("first-error")
         }))
-        .child(try_suspense("fb-2", async {
+        .child(try_suspense("fb-2", async move {
+            open_first();
             Err::<Html, _>("second-error")
         }));
 

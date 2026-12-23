@@ -555,7 +555,15 @@ async fn render_head_async_preserves_mixed_registration_order_and_deduplicates_i
 
 #[tokio::test]
 async fn render_head_async_with_options_runs_concurrently_and_preserves_order() {
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    let hook3_started = super::Gate::new();
+    let hook2_done = super::Gate::new();
+
+    let h1_wait = hook2_done.clone();
+    let h2_wait = hook3_started.clone();
+    let h2_done = hook2_done.clone();
+    let h3_start = hook3_started.clone();
 
     let mut head = RenderHead::new();
     head.register_fn(|_| {
@@ -566,56 +574,61 @@ async fn render_head_async_with_options_runs_concurrently_and_preserves_order() 
                 .attr("content", "from-sync"),
         ]
     })
-    .register_async_fn(|_| async {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        vec![
-            h("meta")
-                .attr("name", "x-order-1")
-                .attr("content", "slow-async-1"),
-            h("meta")
-                .attr("name", "description")
-                .attr("content", "from-async-1"),
-        ]
+    .register_async_fn(move |_| {
+        let wait = h1_wait.wait();
+        async move {
+            // Finishes strictly AFTER hook 2 and hook 3; would deadlock if hooks ran sequentially.
+            wait.await;
+            vec![
+                h("meta")
+                    .attr("name", "x-order-1")
+                    .attr("content", "slow-async-1"),
+                h("meta")
+                    .attr("name", "description")
+                    .attr("content", "from-async-1"),
+            ]
+        }
     })
-    .register_async_fn(|_| async {
-        // Finishes before hook 1, but must merge AFTER hook 1 in registration order.
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        vec![
-            h("meta")
-                .attr("name", "x-order-2")
-                .attr("content", "fast-async-2"),
-            h("meta")
-                .attr("name", "description")
-                .attr("content", "from-async-2"),
-        ]
+    .register_async_fn(move |_| {
+        let wait = h2_wait.wait();
+        let done = h2_done.clone();
+        async move {
+            // Finishes before hook 1, but must merge AFTER hook 1 in registration order.
+            wait.await;
+            done.open();
+            vec![
+                h("meta")
+                    .attr("name", "x-order-2")
+                    .attr("content", "fast-async-2"),
+                h("meta")
+                    .attr("name", "description")
+                    .attr("content", "from-async-2"),
+            ]
+        }
     })
-    .register_async_fn(|_| async {
-        tokio::time::sleep(Duration::from_millis(45)).await;
-        vec![
-            h("meta")
-                .attr("name", "x-order-3")
-                .attr("content", "slow-async-3"),
-        ]
+    .register_async_fn(move |_| {
+        let started = h3_start.clone();
+        async move {
+            started.open();
+            vec![
+                h("meta")
+                    .attr("name", "x-order-3")
+                    .attr("content", "slow-async-3"),
+            ]
+        }
     });
 
     let info = PageInfo::new("/concurrent", "Concurrent");
     let opts = RenderOptions {
-        boundary_timeout: None,
-        render_timeout: None,
+        boundary_timeout: Some(Duration::from_secs(2)),
+        render_timeout: Some(Duration::from_secs(2)),
         ..RenderOptions::default()
     };
 
-    let start = Instant::now();
     let nodes = head
         .collect_async_with_options(&info, &opts)
         .await
         .expect("concurrent collect_async_with_options ok");
-    let elapsed = start.elapsed();
-    // 45ms + 10ms + 45ms = 100ms sequentially; concurrently should finish well under 90ms.
-    assert!(
-        elapsed < Duration::from_millis(90),
-        "expected concurrent head hook execution, took {elapsed:?}"
-    );
 
     let html = render_sync(fragment(nodes));
     assert!(html.contains("<meta name=\"description\" content=\"from-async-2\">"));
