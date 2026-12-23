@@ -34,7 +34,7 @@ fn bytes_to_native(b: Bytes) -> ntex::util::Bytes {
   if b.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::from(Vec::from(b)) }
 }
 
-fn herr(s: u16, m: &str) -> ServerError {
+fn herr(s: u16, m: impl Into<String>) -> ServerError {
   HttpError::new(s, Some(m)).into()
 }
 
@@ -490,7 +490,7 @@ impl Request {
     }
   }
   pub async fn text(&self) -> Res<String> {
-    String::from_utf8(self.bytes().await?).map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
+    String::from_utf8(self.bytes().await?).map_err(|e| herr(400, format!("invalid UTF-8: {e}")))
   }
   pub async fn json<T: DeserializeOwned>(&self) -> Res<T> {
     http::from_json_slice(&self.bytes().await?).map_err(|e| herr_code(400, e, "INVALID_JSON"))
@@ -913,7 +913,7 @@ impl MultipartField<'_> {
   }
   pub async fn text(self) -> Res<String> {
     let b = self.bytes().await?;
-    String::from_utf8(b.to_vec()).map_err(|e| herr(400, &format!("invalid UTF-8: {e}")))
+    String::from_utf8(b.to_vec()).map_err(|e| herr(400, format!("invalid UTF-8: {e}")))
   }
 }
 
@@ -1094,35 +1094,6 @@ impl Response {
 }
 
 use std::collections::BTreeMap;
-#[cfg(not(target_arch = "wasm32"))]
-use std::collections::BTreeSet;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn next_seg(s: &str) -> Option<(&str, &str)> {
-  let s = s.trim_start_matches('/');
-  if s.is_empty() {
-    return None;
-  }
-  match s.split_once('/') {
-    Some((head, rest)) => Some((head, rest.trim_start_matches('/'))),
-    None => Some((s, "")),
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn decode_wildcard(remaining: &str) -> Cow<'_, str> {
-  if !remaining.contains("//") {
-    return http::decode_percent_lenient(remaining);
-  }
-  let mut joined = String::with_capacity(remaining.len());
-  for seg in remaining.split('/').filter(|s| !s.is_empty()) {
-    if !joined.is_empty() {
-      joined.push('/');
-    }
-    joined.push_str(seg);
-  }
-  Cow::Owned(http::decode_percent_lenient(&joined).into_owned())
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct RoutePath(String);
@@ -1157,358 +1128,14 @@ impl RouteParams {
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-const M_GET: u16 = 1 << 0;
-#[cfg(not(target_arch = "wasm32"))]
-const M_HEAD: u16 = 1 << 1;
-#[cfg(not(target_arch = "wasm32"))]
-const M_POST: u16 = 1 << 2;
-#[cfg(not(target_arch = "wasm32"))]
-const M_PUT: u16 = 1 << 3;
-#[cfg(not(target_arch = "wasm32"))]
-const M_PATCH: u16 = 1 << 4;
-#[cfg(not(target_arch = "wasm32"))]
-const M_DELETE: u16 = 1 << 5;
-#[cfg(not(target_arch = "wasm32"))]
-const M_OPTIONS: u16 = 1 << 6;
-#[cfg(not(target_arch = "wasm32"))]
-const M_TRACE: u16 = 1 << 7;
-#[cfg(not(target_arch = "wasm32"))]
-const M_CONNECT: u16 = 1 << 8;
-#[cfg(not(target_arch = "wasm32"))]
-const M_ALL: u16 = 1 << 9;
-#[cfg(not(target_arch = "wasm32"))]
-const M_CUSTOM: u16 = 1 << 10;
-
-#[cfg(not(target_arch = "wasm32"))]
-fn method_bit(m: &str) -> u16 {
-  match m {
-    "get" => M_GET,
-    "head" => M_HEAD,
-    "post" => M_POST,
-    "put" => M_PUT,
-    "patch" => M_PATCH,
-    "delete" => M_DELETE,
-    "options" => M_OPTIONS,
-    "trace" => M_TRACE,
-    "connect" => M_CONNECT,
-    "all" => M_ALL,
-    _ => M_CUSTOM,
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn request_match_mask(m: &str) -> u16 {
-  match m {
-    "head" => M_HEAD | M_GET | M_ALL,
-    "all" => M_ALL,
-    other => method_bit(other) | M_ALL,
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn method_matches(entry_mask: u16, entry_method: &str, req_mask: u16, req_method: &str) -> bool {
-  (entry_mask & req_mask) != 0 && (entry_mask != M_CUSTOM || entry_method == req_method)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn format_allow_header_from_mask(mut mask: u16) -> String {
-  if (mask & M_GET) != 0 {
-    mask |= M_HEAD;
-  }
-  const ORDERED: [(u16, &str); 9] =
-    [(M_CONNECT, "CONNECT"), (M_DELETE, "DELETE"), (M_GET, "GET"), (M_HEAD, "HEAD"), (M_OPTIONS, "OPTIONS"), (M_PATCH, "PATCH"), (M_POST, "POST"), (M_PUT, "PUT"), (M_TRACE, "TRACE")];
-  let mut out = String::new();
-  for (bit, name) in ORDERED {
-    if (mask & bit) != 0 {
-      if !out.is_empty() {
-        out.push_str(", ");
-      }
-      out.push_str(name);
-    }
-  }
-  out
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn path_segs(raw: &str) -> Vec<&str> {
-  let t = raw.trim().trim_matches('/');
-  if t.is_empty() { Vec::new() } else { t.split('/').filter(|s| !s.is_empty()).collect() }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn build_route_params(pnames: &[String], wname: Option<&str>, vals: &[&str], wc: Option<Cow<'_, str>>) -> RouteParams {
-  let wc = wc.map(Cow::into_owned);
-  if pnames.is_empty() && wname.is_none() {
-    return RouteParams { named: BTreeMap::new(), wildcard: wc };
-  }
-  let mut named: BTreeMap<_, _> = pnames.iter().zip(vals.iter()).map(|(k, v)| (k.clone(), http::decode_percent_lenient(v).into_owned())).collect();
-  if let (Some(wn), Some(wv)) = (wname, &wc) {
-    named.insert(wn.to_owned(), wv.clone());
-  }
-  RouteParams { named, wildcard: wc }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct CompiledRoute<E> {
-  id: u64,
-  method_mask: u16,
-  method: String,
-  params: Vec<String>,
-  wildcard: Option<String>,
-  entry: E,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct ExactPathEntry<E> {
-  method_mask: u16,
-  routes: Vec<CompiledRoute<E>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct DynamicRadixNode<E> {
-  subtree_mask: u16,
-  stat: hashbrown::HashMap<String, DynamicRadixNode<E>>,
-  param: Option<Box<DynamicRadixNode<E>>>,
-  wc: Vec<CompiledRoute<E>>,
-  ids: Vec<CompiledRoute<E>>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<E> Default for DynamicRadixNode<E> {
-  fn default() -> Self {
-    Self { subtree_mask: 0, stat: hashbrown::HashMap::new(), param: None, wc: Vec::new(), ids: Vec::new() }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<E: Clone> DynamicRadixNode<E> {
-  fn insert(&mut self, segs: &[&str], route: CompiledRoute<E>) {
-    self.subtree_mask |= route.method_mask;
-    let Some((&h, rest)) = segs.split_first() else {
-      self.ids.push(route);
-      return;
-    };
-    if h.starts_with('*') {
-      self.wc.push(route);
-    } else if h.starts_with(':') {
-      self.param.get_or_insert_with(Box::default).insert(rest, route);
-    } else {
-      self.stat.entry(h.to_owned()).or_default().insert(rest, route);
-    }
-  }
-
-  fn visit<'a>(&self, path: &'a str, mask_filter: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
-    if (self.subtree_mask & mask_filter) == 0 {
-      return;
-    }
-    let Some((h, rest)) = next_seg(path) else {
-      for r in &self.ids {
-        on_route(r, cap, None);
-      }
-      for r in &self.wc {
-        on_route(r, cap, Some(""));
-      }
-      return;
-    };
-    if let Some(c) = self.stat.get(h) {
-      c.visit(rest, mask_filter, cap, on_route);
-    }
-    if let Some(ref c) = self.param {
-      cap.push(h);
-      c.visit(rest, mask_filter, cap, on_route);
-      cap.pop();
-    }
-    for r in &self.wc {
-      on_route(r, cap, Some(path));
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-enum RouteLookup<E> {
-  Matched(Vec<(E, RouteParams)>),
-  MethodNotAllowed(String),
-  OtherMethods(Vec<(E, RouteParams)>),
-  NotFound,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-struct RouteSnapshot<E> {
-  exact: hashbrown::HashMap<String, ExactPathEntry<E>>,
-  dynamic_root: DynamicRadixNode<E>,
-  has_dynamic: bool,
-  descriptors: Vec<crate::protocol::RouteDescriptor>,
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<E> Default for RouteSnapshot<E> {
-  fn default() -> Self {
-    Self { exact: hashbrown::HashMap::new(), dynamic_root: DynamicRadixNode::default(), has_dynamic: false, descriptors: Vec::new() }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl<E: Clone> RouteSnapshot<E> {
-  fn build(mut items: Vec<(u64, String, String, crate::protocol::RouteDescriptor, E)>) -> Self {
-    items.sort_by_key(|(id, _, _, _, _)| *id);
-    let mut exact: hashbrown::HashMap<String, ExactPathEntry<E>> = hashbrown::HashMap::new();
-    let mut dynamic_root = DynamicRadixNode::default();
-    let mut has_dynamic = false;
-    let mut descriptors = Vec::with_capacity(items.len());
-    for (id, method, pattern, desc, entry) in items {
-      descriptors.push(desc);
-      let norm = RoutePath::new(&pattern).0;
-      let segs = path_segs(&norm);
-      let method_mask = method_bit(&method);
-      let mut params = Vec::new();
-      let mut wildcard = None;
-      let mut is_dynamic = false;
-      for &s in &segs {
-        if let Some(w) = s.strip_prefix('*') {
-          is_dynamic = true;
-          wildcard = (!w.is_empty()).then(|| w.to_owned());
-          break;
-        }
-        if let Some(p) = s.strip_prefix(':') {
-          is_dynamic = true;
-          params.push(p.to_owned());
-        }
-      }
-      let compiled = CompiledRoute { id, method_mask, method, params, wildcard, entry };
-      if is_dynamic {
-        has_dynamic = true;
-        dynamic_root.insert(&segs, compiled);
-      } else {
-        let key = segs.join("/");
-        let slot = exact.entry(key).or_insert_with(|| ExactPathEntry { method_mask: 0, routes: Vec::new() });
-        slot.method_mask |= method_mask;
-        slot.routes.push(compiled);
-      }
-    }
-    Self { exact, dynamic_root, has_dynamic, descriptors }
-  }
-
-  fn lookup(&self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<E> {
-    let trimmed = path.trim().trim_matches('/');
-    let exact_key: Cow<'_, str> = if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) };
-    let req_mask = request_match_mask(method);
-    let exact_hit = self.exact.get(exact_key.as_ref());
-    if !self.has_dynamic && exact_hit.is_none() {
-      return RouteLookup::NotFound;
-    }
-
-    let mut raw: Vec<(u64, E, RouteParams)> = Vec::new();
-    if let Some(ex) = exact_hit
-      && (ex.method_mask & req_mask) != 0
-    {
-      for r in &ex.routes {
-        if method_matches(r.method_mask, &r.method, req_mask, method) {
-          raw.push((r.id, r.entry.clone(), RouteParams::default()));
-        }
-      }
-    }
-    let mut cap = Vec::new();
-    if self.has_dynamic {
-      self.dynamic_root.visit(trimmed, req_mask, &mut cap, &mut |r, cap, wc| {
-        if method_matches(r.method_mask, &r.method, req_mask, method) {
-          raw.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
-        }
-      });
-    }
-    if !raw.is_empty() {
-      if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
-        raw.sort_by_key(|x| x.0);
-      }
-      return RouteLookup::Matched(raw.into_iter().map(|(_, e, p)| (e, p)).collect());
-    }
-
-    let mut other_mask = exact_hit.map_or(0, |ex| ex.method_mask & !M_ALL);
-    if self.has_dynamic {
-      cap.clear();
-      self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
-    }
-    if other_mask == 0 {
-      return RouteLookup::NotFound;
-    }
-    if !has_route_check && (other_mask & M_CUSTOM) == 0 {
-      return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
-    }
-    let mut others = Vec::new();
-    if let Some(ex) = exact_hit {
-      for r in &ex.routes {
-        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method) {
-          others.push((r.entry.clone(), RouteParams::default()));
-        }
-      }
-    }
-    if self.has_dynamic {
-      cap.clear();
-      self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, cap, wc| {
-        if r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method) {
-          others.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
-        }
-      });
-    }
-    if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Default)]
-struct PrefixIndex {
-  by_prefix: HashMap<String, BTreeSet<u64>>,
-  entries: HashMap<u64, String>,
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl PrefixIndex {
-  fn insert(&mut self, id: u64, prefix: &str) {
-    let key = path_segs(&RoutePath::new(prefix).0).join("/");
-    self.by_prefix.entry(key.clone()).or_default().insert(id);
-    self.entries.insert(id, key);
-  }
-  fn remove(&mut self, id: u64) {
-    if let Some(key) = self.entries.remove(&id)
-      && let Some(ids) = self.by_prefix.get_mut(&key)
-    {
-      ids.remove(&id);
-      if ids.is_empty() {
-        self.by_prefix.remove(&key);
-      }
-    }
-  }
-  fn match_longest_first(&self, path: &str) -> Vec<u64> {
-    let trimmed = path.trim().trim_matches('/');
-    let norm: Cow<'_, str> = if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) };
-    let mut out = Vec::new();
-    let mut cur: &str = &norm;
-    loop {
-      if let Some(ids) = self.by_prefix.get(cur) {
-        out.extend(ids.iter().rev().copied());
-      }
-      if cur.is_empty() {
-        break;
-      }
-      cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
-    }
-    out
-  }
-}
-
 fn parse_qvalue(s: &str) -> Option<f32> {
-  if s == "0" {
-    return Some(0.0);
+  match s {
+    "0" => Some(0.0),
+    "1" => Some(1.0),
+    _ if let Some(f) = s.strip_prefix("0.") => (f.len() <= 3 && f.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten(),
+    _ if let Some(f) = s.strip_prefix("1.") => (f.len() <= 3 && f.bytes().all(|b| b == b'0')).then_some(1.0),
+    _ => None,
   }
-  if s == "1" {
-    return Some(1.0);
-  }
-  if let Some(frac) = s.strip_prefix("0.") {
-    return (frac.len() <= 3 && frac.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse::<f32>().ok()).flatten();
-  }
-  if let Some(frac) = s.strip_prefix("1.") {
-    return (frac.len() <= 3 && frac.bytes().all(|b| b == b'0')).then_some(1.0);
-  }
-  None
 }
 
 fn parse_encoding_items(h: &str) -> impl Iterator<Item = (&str, f32)> {
@@ -1529,214 +1156,521 @@ fn parse_encoding_items(h: &str) -> impl Iterator<Item = (&str, f32)> {
   })
 }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "static-files"))]
-fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] {
-  let (mut br, mut gzip, mut wc) = (None::<f32>, None::<f32>, 0.0f32);
-  for (k, q) in parse_encoding_items(header) {
-    if k == "*" {
-      wc = wc.max(q);
-    } else if k.eq_ignore_ascii_case("br") {
-      br = Some(br.map_or(q, |prev| prev.max(q)));
-    } else if k.eq_ignore_ascii_case("gzip") || k.eq_ignore_ascii_case("x-gzip") {
-      gzip = Some(gzip.map_or(q, |prev| prev.max(q)));
-    }
-  }
-  let (qb, qg) = (br.unwrap_or(wc), gzip.unwrap_or(wc));
-  match (qb > 0.0, qg > 0.0) {
-    (true, true) => {
-      if qg > qb {
-        &[("gzip", ".gz"), ("br", ".br")]
-      } else {
-        &[("br", ".br"), ("gzip", ".gz")]
-      }
-    }
-    (true, false) => &[("br", ".br")],
-    (false, true) => &[("gzip", ".gz")],
-    (false, false) => &[],
-  }
-}
-
 #[cfg(not(target_arch = "wasm32"))]
-fn prefix_from_path(raw: impl AsRef<str>) -> String {
-  let rp = RoutePath::new(raw);
-  if rp.as_str() == "/" { String::new() } else { rp.as_str().to_owned() }
-}
+mod native_rt {
+  use super::{BoxByteStream, RouteParams, RoutePath, ServerError, http, parse_encoding_items, protocol};
+  use bytes::Bytes;
+  use futures_util::{Stream, StreamExt, stream};
+  use std::borrow::Cow;
+  use std::collections::{BTreeMap, BTreeSet, HashMap};
+  use std::pin::Pin;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-enum CompressionEnc {
-  Gzip(flate2::write::GzEncoder<Vec<u8>>),
-  Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
-  Br(Box<brotli::CompressorWriter<Vec<u8>>>),
-}
+  const M_GET: u16 = 1 << 0;
+  const M_HEAD: u16 = 1 << 1;
+  const M_POST: u16 = 1 << 2;
+  const M_PUT: u16 = 1 << 3;
+  const M_PATCH: u16 = 1 << 4;
+  const M_DELETE: u16 = 1 << 5;
+  const M_OPTIONS: u16 = 1 << 6;
+  const M_TRACE: u16 = 1 << 7;
+  const M_CONNECT: u16 = 1 << 8;
+  const M_ALL: u16 = 1 << 9;
+  const M_CUSTOM: u16 = 1 << 10;
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-impl CompressionEnc {
-  fn new(e: protocol::CompressionEncoding) -> Self {
-    match e {
-      protocol::CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(vec![], Default::default())),
-      protocol::CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(vec![], Default::default())),
-      protocol::CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
+  fn next_seg(s: &str) -> Option<(&str, &str)> {
+    let s = s.trim_start_matches('/');
+    if s.is_empty() {
+      return None;
     }
+    Some(s.split_once('/').map_or((s, ""), |(h, r)| (h, r.trim_start_matches('/'))))
   }
-  fn write_all(&mut self, d: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-    match self {
-      Self::Gzip(x) => x.write_all(d),
-      Self::Deflate(x) => x.write_all(d),
-      Self::Br(x) => x.write_all(d),
-    }
-  }
-  fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
-    const MAX_RETAINED_OUT_CAP: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 2;
-    self.write_all(d)?;
-    let inner = match self {
-      Self::Gzip(x) => x.get_mut(),
-      Self::Deflate(x) => x.get_mut(),
-      Self::Br(x) => x.get_mut(),
-    };
-    if inner.is_empty() {
-      return Ok(Vec::new());
-    }
-    let out = inner.to_vec();
-    inner.clear();
-    if inner.capacity() > MAX_RETAINED_OUT_CAP {
-      inner.shrink_to(MAX_RETAINED_OUT_CAP);
-    }
-    Ok(out)
-  }
-  fn finish(self) -> std::io::Result<Vec<u8>> {
-    match self {
-      Self::Gzip(x) => x.finish(),
-      Self::Deflate(x) => x.finish(),
-      Self::Br(x) => Ok(x.into_inner()),
-    }
-  }
-}
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn compress_bytes_impl(enc: protocol::CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
-  let mut e = CompressionEnc::new(enc);
-  if !input.is_empty() {
-    e.write_all(input)?;
+  fn path_segs(raw: &str) -> Vec<&str> {
+    let t = raw.trim().trim_matches('/');
+    if t.is_empty() { Vec::new() } else { t.split('/').filter(|s| !s.is_empty()).collect() }
   }
-  e.finish()
-}
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-async fn compress_bytes_inner(enc: protocol::CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
-  let out = if input.len() < http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD {
-    compress_bytes_impl(enc, &input)
-  } else {
-    match tokio::runtime::Handle::try_current() {
-      Ok(handle) => handle.spawn_blocking(move || compress_bytes_impl(enc, &input)).await.map_err(std::io::Error::other)?,
-      Err(_) => compress_bytes_impl(enc, &input),
+  fn normalize_rel_path(path: &str) -> Cow<'_, str> {
+    let trimmed = path.trim().trim_matches('/');
+    if trimmed.contains("//") { Cow::Owned(path_segs(trimmed).join("/")) } else { Cow::Borrowed(trimmed) }
+  }
+
+  fn decode_wildcard(remaining: &str) -> Cow<'_, str> {
+    match normalize_rel_path(remaining) {
+      Cow::Borrowed(s) => http::decode_percent_lenient(s),
+      Cow::Owned(s) => Cow::Owned(http::decode_percent_lenient(&s).into_owned()),
     }
-  };
-  out.map(Bytes::from)
-}
+  }
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn compress_batch(enc: protocol::CompressionEncoding, state: Option<CompressionEnc>, buf: &[u8], finish: bool) -> (Option<CompressionEnc>, std::io::Result<Vec<u8>>) {
-  let mut e = state.unwrap_or_else(|| CompressionEnc::new(enc));
-  if finish {
-    if !buf.is_empty()
-      && let Err(err) = e.write_all(buf)
-    {
-      return (None, Err(err));
+  fn method_bit(m: &str) -> u16 {
+    match m {
+      "get" => M_GET,
+      "head" => M_HEAD,
+      "post" => M_POST,
+      "put" => M_PUT,
+      "patch" => M_PATCH,
+      "delete" => M_DELETE,
+      "options" => M_OPTIONS,
+      "trace" => M_TRACE,
+      "connect" => M_CONNECT,
+      "all" => M_ALL,
+      _ => M_CUSTOM,
     }
-    return (None, e.finish());
   }
-  if buf.is_empty() {
-    return (Some(e), Ok(Vec::new()));
-  }
-  match e.push(buf) {
-    Ok(v) => (Some(e), Ok(v)),
-    Err(err) => (None, Err(err)),
-  }
-}
 
-#[cfg(all(not(target_arch = "wasm32"), feature = "compression"))]
-fn compress_stream_inner(enc: protocol::CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
-  use futures_util::future::poll_fn;
-  use std::task::Poll;
-  const THRESHOLD: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
-  Box::pin(stream::unfold(Some((inp, None::<CompressionEnc>, Vec::<u8>::new(), 0usize)), move |st| async move {
-    let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
-    loop {
-      buf.clear();
-      let mut eof = false;
-      loop {
-        match inp.next().await {
-          Some(Ok(c)) if c.is_empty() => continue,
-          Some(Ok(c)) => {
-            buf.extend_from_slice(&c);
-            break;
-          }
-          Some(Err(err)) => return Some((Err(err), None)),
-          None => {
-            eof = true;
-            break;
-          }
-        }
-      }
-      while !eof && buf.len() < THRESHOLD {
-        let ready = poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
-          Poll::Ready(item) => Poll::Ready(Some(item)),
-          Poll::Pending => Poll::Ready(None),
-        })
-        .await;
-        match ready {
-          Some(Some(Ok(c))) => {
-            if !c.is_empty() {
-              buf.extend_from_slice(&c);
-            }
-          }
-          Some(Some(Err(err))) => return Some((Err(err), None)),
-          Some(None) => eof = true,
-          None => break,
-        }
-      }
-      total_in = total_in.saturating_add(buf.len());
-      let offload = total_in >= THRESHOLD;
-      let (next_state, res) = if !offload {
-        compress_batch(enc, enc_state, &buf, eof)
-      } else {
-        match tokio::runtime::Handle::try_current() {
-          Ok(handle) => match handle
-            .spawn_blocking(move || {
-              let pair = compress_batch(enc, enc_state, &buf, eof);
-              (buf, pair)
-            })
-            .await
-          {
-            Ok((returned_buf, pair)) => {
-              buf = returned_buf;
-              pair
-            }
-            Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
-          },
-          Err(_) => compress_batch(enc, enc_state, &buf, eof),
-        }
+  fn request_match_mask(m: &str) -> u16 {
+    match m {
+      "head" => M_HEAD | M_GET | M_ALL,
+      "all" => M_ALL,
+      other => method_bit(other) | M_ALL,
+    }
+  }
+
+  fn method_matches(entry_mask: u16, entry_method: &str, req_mask: u16, req_method: &str) -> bool {
+    (entry_mask & req_mask) != 0 && (entry_mask != M_CUSTOM || entry_method == req_method)
+  }
+
+  fn format_allow_header_from_mask(mut mask: u16) -> String {
+    if (mask & M_GET) != 0 {
+      mask |= M_HEAD;
+    }
+    const ORDERED: [(u16, &str); 9] =
+      [(M_CONNECT, "CONNECT"), (M_DELETE, "DELETE"), (M_GET, "GET"), (M_HEAD, "HEAD"), (M_OPTIONS, "OPTIONS"), (M_PATCH, "PATCH"), (M_POST, "POST"), (M_PUT, "PUT"), (M_TRACE, "TRACE")];
+    ORDERED.into_iter().filter_map(|(bit, name)| ((mask & bit) != 0).then_some(name)).collect::<Vec<_>>().join(", ")
+  }
+
+  fn build_route_params(pnames: &[String], wname: Option<&str>, vals: &[&str], wc: Option<Cow<'_, str>>) -> RouteParams {
+    let wc = wc.map(Cow::into_owned);
+    if pnames.is_empty() && wname.is_none() {
+      return RouteParams { named: BTreeMap::new(), wildcard: wc };
+    }
+    let mut named: BTreeMap<_, _> = pnames.iter().zip(vals.iter()).map(|(k, v)| (k.clone(), http::decode_percent_lenient(v).into_owned())).collect();
+    if let (Some(wn), Some(wv)) = (wname, &wc) {
+      named.insert(wn.to_owned(), wv.clone());
+    }
+    RouteParams { named, wildcard: wc }
+  }
+
+  struct CompiledRoute<E> {
+    id: u64,
+    method_mask: u16,
+    method: String,
+    params: Vec<String>,
+    wildcard: Option<String>,
+    entry: E,
+  }
+
+  struct ExactPathEntry<E> {
+    method_mask: u16,
+    routes: Vec<CompiledRoute<E>>,
+  }
+
+  struct DynamicRadixNode<E> {
+    subtree_mask: u16,
+    stat: hashbrown::HashMap<String, DynamicRadixNode<E>>,
+    param: Option<Box<DynamicRadixNode<E>>>,
+    wc: Vec<CompiledRoute<E>>,
+    ids: Vec<CompiledRoute<E>>,
+  }
+
+  impl<E> Default for DynamicRadixNode<E> {
+    fn default() -> Self {
+      Self { subtree_mask: 0, stat: hashbrown::HashMap::new(), param: None, wc: Vec::new(), ids: Vec::new() }
+    }
+  }
+
+  impl<E: Clone> DynamicRadixNode<E> {
+    fn insert(&mut self, segs: &[&str], route: CompiledRoute<E>) {
+      self.subtree_mask |= route.method_mask;
+      let Some((&h, rest)) = segs.split_first() else {
+        self.ids.push(route);
+        return;
       };
-      enc_state = next_state;
-      if !eof {
-        buf.clear();
-        if buf.capacity() > THRESHOLD * 4 {
-          buf.shrink_to(THRESHOLD * 2);
-        }
-      }
-      match res {
-        Ok(v) if eof => {
-          return if v.is_empty() { None } else { Some((Ok(Bytes::from(v)), None)) };
-        }
-        Ok(v) if !v.is_empty() => {
-          return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in))));
-        }
-        Ok(_) => {}
-        Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
+      if h.starts_with('*') {
+        self.wc.push(route);
+      } else if h.starts_with(':') {
+        self.param.get_or_insert_with(Box::default).insert(rest, route);
+      } else {
+        self.stat.entry(h.to_owned()).or_default().insert(rest, route);
       }
     }
-  }))
+
+    fn visit<'a>(&self, path: &'a str, mask_filter: u16, cap: &mut Vec<&'a str>, on_route: &mut impl FnMut(&CompiledRoute<E>, &[&'a str], Option<&'a str>)) {
+      if (self.subtree_mask & mask_filter) == 0 {
+        return;
+      }
+      let Some((h, rest)) = next_seg(path) else {
+        for r in &self.ids {
+          on_route(r, cap, None);
+        }
+        for r in &self.wc {
+          on_route(r, cap, Some(""));
+        }
+        return;
+      };
+      if let Some(c) = self.stat.get(h) {
+        c.visit(rest, mask_filter, cap, on_route);
+      }
+      if let Some(ref c) = self.param {
+        cap.push(h);
+        c.visit(rest, mask_filter, cap, on_route);
+        cap.pop();
+      }
+      for r in &self.wc {
+        on_route(r, cap, Some(path));
+      }
+    }
+  }
+
+  pub enum RouteLookup<E> {
+    Matched(Vec<(E, RouteParams)>),
+    MethodNotAllowed(String),
+    OtherMethods(Vec<(E, RouteParams)>),
+    NotFound,
+  }
+
+  pub struct RouteSnapshot<E> {
+    exact: hashbrown::HashMap<String, ExactPathEntry<E>>,
+    dynamic_root: DynamicRadixNode<E>,
+    has_dynamic: bool,
+    pub descriptors: Vec<protocol::RouteDescriptor>,
+  }
+
+  impl<E> Default for RouteSnapshot<E> {
+    fn default() -> Self {
+      Self { exact: hashbrown::HashMap::new(), dynamic_root: DynamicRadixNode::default(), has_dynamic: false, descriptors: Vec::new() }
+    }
+  }
+
+  impl<E: Clone> RouteSnapshot<E> {
+    pub fn build(mut items: Vec<(u64, String, String, protocol::RouteDescriptor, E)>) -> Self {
+      items.sort_by_key(|(id, _, _, _, _)| *id);
+      let mut exact: hashbrown::HashMap<String, ExactPathEntry<E>> = hashbrown::HashMap::new();
+      let mut dynamic_root = DynamicRadixNode::default();
+      let mut has_dynamic = false;
+      let mut descriptors = Vec::with_capacity(items.len());
+      for (id, method, pattern, desc, entry) in items {
+        descriptors.push(desc);
+        let norm = RoutePath::new(&pattern).0;
+        let segs = path_segs(&norm);
+        let method_mask = method_bit(&method);
+        let (mut params, mut wildcard, mut is_dynamic) = (Vec::new(), None, false);
+        for &s in &segs {
+          if let Some(w) = s.strip_prefix('*') {
+            is_dynamic = true;
+            wildcard = (!w.is_empty()).then(|| w.to_owned());
+            break;
+          }
+          if let Some(p) = s.strip_prefix(':') {
+            is_dynamic = true;
+            params.push(p.to_owned());
+          }
+        }
+        let compiled = CompiledRoute { id, method_mask, method, params, wildcard, entry };
+        if is_dynamic {
+          has_dynamic = true;
+          dynamic_root.insert(&segs, compiled);
+        } else {
+          let slot = exact.entry(segs.join("/")).or_insert_with(|| ExactPathEntry { method_mask: 0, routes: Vec::new() });
+          slot.method_mask |= method_mask;
+          slot.routes.push(compiled);
+        }
+      }
+      Self { exact, dynamic_root, has_dynamic, descriptors }
+    }
+
+    pub fn lookup(&self, method: &str, path: &str, has_route_check: bool) -> RouteLookup<E> {
+      let trimmed = path.trim().trim_matches('/');
+      let exact_key = normalize_rel_path(trimmed);
+      let req_mask = request_match_mask(method);
+      let exact_hit = self.exact.get(exact_key.as_ref());
+      if !self.has_dynamic && exact_hit.is_none() {
+        return RouteLookup::NotFound;
+      }
+
+      let mut raw: Vec<(u64, E, RouteParams)> = Vec::new();
+      if let Some(ex) = exact_hit
+        && (ex.method_mask & req_mask) != 0
+      {
+        for r in &ex.routes {
+          if method_matches(r.method_mask, &r.method, req_mask, method) {
+            raw.push((r.id, r.entry.clone(), RouteParams::default()));
+          }
+        }
+      }
+      let mut cap = Vec::new();
+      if self.has_dynamic {
+        self.dynamic_root.visit(trimmed, req_mask, &mut cap, &mut |r, cap, wc| {
+          if method_matches(r.method_mask, &r.method, req_mask, method) {
+            raw.push((r.id, r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
+          }
+        });
+      }
+      if !raw.is_empty() {
+        if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
+          raw.sort_by_key(|x| x.0);
+        }
+        return RouteLookup::Matched(raw.into_iter().map(|(_, e, p)| (e, p)).collect());
+      }
+
+      let mut other_mask = exact_hit.map_or(0, |ex| ex.method_mask & !M_ALL);
+      if self.has_dynamic {
+        cap.clear();
+        self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
+      }
+      if other_mask == 0 {
+        return RouteLookup::NotFound;
+      }
+      if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+        return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
+      }
+      let mut others = Vec::new();
+      let is_other = |r: &CompiledRoute<E>| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method);
+      if let Some(ex) = exact_hit {
+        others.extend(ex.routes.iter().filter(|r| is_other(r)).map(|r| (r.entry.clone(), RouteParams::default())));
+      }
+      if self.has_dynamic {
+        cap.clear();
+        self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, cap, wc| {
+          if is_other(r) {
+            others.push((r.entry.clone(), build_route_params(&r.params, r.wildcard.as_deref(), cap, wc.map(decode_wildcard))));
+          }
+        });
+      }
+      if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) }
+    }
+  }
+
+  #[derive(Default)]
+  pub struct PrefixIndex {
+    by_prefix: HashMap<String, BTreeSet<u64>>,
+    entries: HashMap<u64, String>,
+  }
+  impl PrefixIndex {
+    pub fn insert(&mut self, id: u64, prefix: &str) {
+      let key = path_segs(&RoutePath::new(prefix).0).join("/");
+      self.by_prefix.entry(key.clone()).or_default().insert(id);
+      self.entries.insert(id, key);
+    }
+    pub fn remove(&mut self, id: u64) {
+      if let Some(key) = self.entries.remove(&id)
+        && let Some(ids) = self.by_prefix.get_mut(&key)
+      {
+        ids.remove(&id);
+        if ids.is_empty() {
+          self.by_prefix.remove(&key);
+        }
+      }
+    }
+    pub fn match_longest_first(&self, path: &str) -> Vec<u64> {
+      let norm = normalize_rel_path(path);
+      let mut out = Vec::new();
+      let mut cur: &str = &norm;
+      loop {
+        if let Some(ids) = self.by_prefix.get(cur) {
+          out.extend(ids.iter().rev().copied());
+        }
+        if cur.is_empty() {
+          break;
+        }
+        cur = cur.rsplit_once('/').map_or("", |(parent, _)| parent);
+      }
+      out
+    }
+  }
+
+  #[cfg(feature = "static-files")]
+  pub fn negotiate_precompressed(header: &str) -> &'static [(&'static str, &'static str)] {
+    let (mut br, mut gzip, mut wc) = (None::<f32>, None::<f32>, 0.0f32);
+    for (k, q) in parse_encoding_items(header) {
+      if k == "*" {
+        wc = wc.max(q);
+      } else if k.eq_ignore_ascii_case("br") {
+        br = Some(br.map_or(q, |p| p.max(q)));
+      } else if k.eq_ignore_ascii_case("gzip") || k.eq_ignore_ascii_case("x-gzip") {
+        gzip = Some(gzip.map_or(q, |p| p.max(q)));
+      }
+    }
+    match (br.unwrap_or(wc), gzip.unwrap_or(wc)) {
+      (qb, qg) if qb > 0.0 && qg > 0.0 => {
+        if qg > qb {
+          &[("gzip", ".gz"), ("br", ".br")]
+        } else {
+          &[("br", ".br"), ("gzip", ".gz")]
+        }
+      }
+      (qb, _) if qb > 0.0 => &[("br", ".br")],
+      (_, qg) if qg > 0.0 => &[("gzip", ".gz")],
+      _ => &[],
+    }
+  }
+
+  pub fn prefix_from_path(raw: impl AsRef<str>) -> String {
+    let rp = RoutePath::new(raw);
+    if rp.as_str() == "/" { String::new() } else { rp.as_str().to_owned() }
+  }
+
+  #[cfg(feature = "compression")]
+  enum CompressionEnc {
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Deflate(flate2::write::ZlibEncoder<Vec<u8>>),
+    Br(Box<brotli::CompressorWriter<Vec<u8>>>),
+  }
+
+  #[cfg(feature = "compression")]
+  impl CompressionEnc {
+    fn new(e: protocol::CompressionEncoding) -> Self {
+      match e {
+        protocol::CompressionEncoding::Gzip => Self::Gzip(flate2::write::GzEncoder::new(vec![], Default::default())),
+        protocol::CompressionEncoding::Deflate => Self::Deflate(flate2::write::ZlibEncoder::new(vec![], Default::default())),
+        protocol::CompressionEncoding::Br => Self::Br(Box::new(brotli::CompressorWriter::new(vec![], 4096, 4, 18))),
+      }
+    }
+    fn write_all(&mut self, d: &[u8]) -> std::io::Result<()> {
+      use std::io::Write;
+      match self {
+        Self::Gzip(x) => x.write_all(d),
+        Self::Deflate(x) => x.write_all(d),
+        Self::Br(x) => x.write_all(d),
+      }
+    }
+    fn push(&mut self, d: &[u8]) -> std::io::Result<Vec<u8>> {
+      const MAX_RETAINED_OUT_CAP: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD * 2;
+      self.write_all(d)?;
+      let inner = match self {
+        Self::Gzip(x) => x.get_mut(),
+        Self::Deflate(x) => x.get_mut(),
+        Self::Br(x) => x.get_mut(),
+      };
+      if inner.is_empty() {
+        return Ok(Vec::new());
+      }
+      let out = inner.to_vec();
+      inner.clear();
+      if inner.capacity() > MAX_RETAINED_OUT_CAP {
+        inner.shrink_to(MAX_RETAINED_OUT_CAP);
+      }
+      Ok(out)
+    }
+    fn finish(self) -> std::io::Result<Vec<u8>> {
+      match self {
+        Self::Gzip(x) => x.finish(),
+        Self::Deflate(x) => x.finish(),
+        Self::Br(x) => Ok(x.into_inner()),
+      }
+    }
+  }
+
+  #[cfg(feature = "compression")]
+  async fn maybe_offload<T: Send + 'static>(offload: bool, f: impl FnOnce() -> T + Send + 'static) -> std::io::Result<T> {
+    if offload && let Ok(handle) = tokio::runtime::Handle::try_current() {
+      return handle.spawn_blocking(f).await.map_err(std::io::Error::other);
+    }
+    Ok(f())
+  }
+
+  #[cfg(feature = "compression")]
+  pub fn compress_bytes_impl(enc: protocol::CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut e = CompressionEnc::new(enc);
+    if !input.is_empty() {
+      e.write_all(input)?;
+    }
+    e.finish()
+  }
+
+  #[cfg(feature = "compression")]
+  pub async fn compress_bytes_inner(enc: protocol::CompressionEncoding, input: Bytes) -> std::io::Result<Bytes> {
+    let offload = input.len() >= http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
+    maybe_offload(offload, move || compress_bytes_impl(enc, &input)).await?.map(Bytes::from)
+  }
+
+  #[cfg(feature = "compression")]
+  fn compress_batch(enc: protocol::CompressionEncoding, state: Option<CompressionEnc>, buf: &[u8], finish: bool) -> (Option<CompressionEnc>, std::io::Result<Vec<u8>>) {
+    let mut e = state.unwrap_or_else(|| CompressionEnc::new(enc));
+    if finish {
+      if !buf.is_empty()
+        && let Err(err) = e.write_all(buf)
+      {
+        return (None, Err(err));
+      }
+      return (None, e.finish());
+    }
+    if buf.is_empty() {
+      return (Some(e), Ok(Vec::new()));
+    }
+    match e.push(buf) {
+      Ok(v) => (Some(e), Ok(v)),
+      Err(err) => (None, Err(err)),
+    }
+  }
+
+  #[cfg(feature = "compression")]
+  pub fn compress_stream_inner(enc: protocol::CompressionEncoding, inp: BoxByteStream) -> BoxByteStream {
+    use futures_util::future::poll_fn;
+    use std::task::Poll;
+    const THRESHOLD: usize = http::compression::BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD;
+    Box::pin(stream::unfold(Some((inp, None::<CompressionEnc>, Vec::<u8>::new(), 0usize)), move |st| async move {
+      let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
+      loop {
+        buf.clear();
+        let mut eof = false;
+        loop {
+          match inp.next().await {
+            Some(Ok(c)) if c.is_empty() => continue,
+            Some(Ok(c)) => {
+              buf.extend_from_slice(&c);
+              break;
+            }
+            Some(Err(err)) => return Some((Err(err), None)),
+            None => {
+              eof = true;
+              break;
+            }
+          }
+        }
+        while !eof && buf.len() < THRESHOLD {
+          match poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
+            Poll::Ready(item) => Poll::Ready(Some(item)),
+            Poll::Pending => Poll::Ready(None),
+          })
+          .await
+          {
+            Some(Some(Ok(c))) if !c.is_empty() => buf.extend_from_slice(&c),
+            Some(Some(Ok(_))) => {}
+            Some(Some(Err(err))) => return Some((Err(err), None)),
+            Some(None) => eof = true,
+            None => break,
+          }
+        }
+        total_in = total_in.saturating_add(buf.len());
+        let res = match maybe_offload(total_in >= THRESHOLD, move || {
+          let pair = compress_batch(enc, enc_state, &buf, eof);
+          (buf, pair)
+        })
+        .await
+        {
+          Ok((returned_buf, (next_state, r))) => {
+            buf = returned_buf;
+            enc_state = next_state;
+            r
+          }
+          Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
+        };
+        if !eof {
+          buf.clear();
+          if buf.capacity() > THRESHOLD * 4 {
+            buf.shrink_to(THRESHOLD * 2);
+          }
+        }
+        match res {
+          Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
+          Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in)))),
+          Ok(_) => {}
+          Err(err) => return Some((Err(ServerError::internal(err.to_string())), None)),
+        }
+      }
+    }))
+  }
 }
 
 pub mod route {
@@ -2183,16 +2117,17 @@ pub mod http {
     }
 
     pub fn compress_bytes(enc: CompressionEncoding, input: &[u8]) -> std::io::Result<Vec<u8>> {
-      super::super::compress_bytes_impl(enc, input)
+      super::super::native_rt::compress_bytes_impl(enc, input)
     }
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod server {
-  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, PrefixIndex, Request, Response, RouteLookup, RouteParams, RoutePath, RouteSnapshot, bytes_to_native, prefix_from_path};
+  use super::native_rt::{PrefixIndex, RouteLookup, RouteSnapshot, prefix_from_path};
   #[cfg(feature = "compression")]
-  use super::{compress_bytes_inner, compress_stream_inner};
+  use super::native_rt::{compress_bytes_inner, compress_stream_inner};
+  use super::{FinalizedBody, Headers, HttpResponseData, IncomingBody, Request, Response, RouteParams, RoutePath, bytes_to_native};
   use crate::events::*;
   #[cfg(feature = "compression")]
   use crate::http::compression::{apply_compression_headers, select_compression};
@@ -4178,18 +4113,6 @@ pub mod middleware {
     pub use cordis_http::mime_type_for_path;
     use serde::{Deserialize, Serialize};
     use std::collections::BTreeMap;
-    #[cfg(not(target_arch = "wasm32"))]
-    use {
-      crate::http::{format_http_date, is_fresh},
-      crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError, negotiate_precompressed, prefix_from_path},
-      bytes::Bytes,
-      cordis_core::Context,
-      cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, ResolveAndStatResult, StatOptions, Stats, glob::GlobMatcher},
-      futures_util::StreamExt,
-      std::sync::Arc,
-      tokio::sync::OnceCell,
-      url::Url,
-    };
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
     #[serde(rename_all = "lowercase")]
     pub enum DotfilesPolicy {
@@ -4261,426 +4184,427 @@ pub mod middleware {
       (a < total && b >= a).then_some(Some((a, b))).ok_or("range")
     }
     #[cfg(not(target_arch = "wasm32"))]
-    struct CachedRoot {
-      root: Url,
-      confined_fs: Fs,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    struct State {
-      fs: Fs,
-      root: Url,
-      cached_root: OnceCell<CachedRoot>,
-      prefix: String,
-      cfg: StaticConfig,
-      excludes: GlobMatcher,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
-      let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
-      let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
-      let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
-      let raw = if cfg.root.contains("://") {
-        Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
-      } else {
-        let p = std::path::PathBuf::from(&cfg.root);
-        let abs = if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) };
-        Url::from_directory_path(&abs).map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
-      };
-      let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))?;
-      let prefix = srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default();
-      let st = Arc::new(State { fs, root, cached_root: OnceCell::new(), prefix, excludes: GlobMatcher::new(&cfg.exclude), cfg });
-      srv.all(
-        ctx,
-        "/*path",
-        Arc::new(move |req, res, next| {
-          let st = Arc::clone(&st);
-          Box::pin(async move { serve(&st, req, res, next).await })
-        }),
-        RouteOptions::new(),
-      )
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
-      let mut u = base.clone();
-      if !segs.is_empty() {
-        let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?;
-        ps.pop_if_empty();
-        for &seg in segs {
-          if !seg.is_empty() {
-            ps.push(seg);
-          }
-        }
+    mod native {
+      use super::{DotfilesPolicy, StaticConfig, mime_type_for_path, parse_single_byte_range};
+      use crate::http::{format_http_date, is_fresh};
+      use crate::native_rt::{negotiate_precompressed, prefix_from_path};
+      use crate::{HttpResponseData, HttpRoute, Request, Response, RouteNext, RouteOptions, Server, ServerError};
+      use bytes::Bytes;
+      use cordis_core::Context;
+      use cordis_fs::{EntryType, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, ResolveAndStatResult, StatOptions, Stats, glob::GlobMatcher};
+      use futures_util::StreamExt;
+      use std::sync::Arc;
+      use tokio::sync::OnceCell;
+      use url::Url;
+
+      struct CachedRoot {
+        root: Url,
+        confined_fs: Fs,
       }
-      Ok(u)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn append_ext(url: &Url, ext: &str) -> Option<Url> {
-      let mut u = url.clone();
-      let last = u.path_segments()?.next_back()?.to_owned();
-      if last.is_empty() {
-        return None;
+      struct State {
+        fs: Fs,
+        root: Url,
+        cached_root: OnceCell<CachedRoot>,
+        prefix: String,
+        cfg: StaticConfig,
+        excludes: GlobMatcher,
       }
-      let dec = cordis_fs::decode_percent_strict(&last)?;
-      let mut ps = u.path_segments_mut().ok()?;
-      ps.pop();
-      ps.push(&format!("{dec}{ext}"));
-      drop(ps);
-      Some(u)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> {
-      st.cached_root
-        .get_or_try_init(|| async {
-          let croot = st.fs.realpath(st.root.clone()).await?;
-          let pfx = format!("{}/", croot.as_str().trim_end_matches('/'));
-          let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
-          let confined_fs = st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?;
-          Ok(CachedRoot { root, confined_fs })
-        })
-        .await
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    struct ResolvedFile {
-      logical: Url,
-      canonical: Url,
-      stats: Stats,
-      precompressed: Option<&'static str>,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    enum ResolveOutcome {
-      File(Box<ResolvedFile>),
-      RedirectDir,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn apply_common_headers(res: &Response, cfg: &StaticConfig, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) {
-      if let Some(e) = etag {
-        res.set_header_str("etag", e);
-      }
-      if let Some(d) = last_mod {
-        res.set_header_str("last-modified", d);
-      }
-      if cfg.cache_control {
-        let imm = if cfg.immutable { ", immutable" } else { "" };
-        res.set_header("cache-control", format!("public, max-age={}{imm}", cfg.max_age));
-      }
-      for (k, v) in &cfg.headers {
-        res.set_header_str(k, v);
-      }
-      if let Some(enc) = pre {
-        res.set_header_str("content-encoding", enc);
-      }
-      if cfg.precompressed {
-        res.append_vary_accept_encoding();
-      }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
-      match code {
-        FsErrorCode::NotFound if fallthrough => next().await,
-        FsErrorCode::NotFound => Ok(Some(HttpResponseData::new(404, Bytes::new()))),
-        FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => Ok(Some(HttpResponseData::new(403, Bytes::new()))),
-        FsErrorCode::InvalidPath => Ok(Some(HttpResponseData::new(400, Bytes::new()))),
-        _ => Ok(Some(HttpResponseData::new(500, Bytes::new()))),
-      }
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    async fn serve(st: &State, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
-      if !matches!(req.method(), "GET" | "HEAD") {
-        return next().await;
-      }
-      let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
-      let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next().await } else { empty(s) } };
-      let raw_path = req.path();
-      let sub_path = if st.prefix.is_empty() {
-        raw_path
-      } else if raw_path == st.prefix {
-        ""
-      } else if let Some(rest) = raw_path.strip_prefix(&st.prefix)
-        && rest.starts_with('/')
-      {
-        rest
-      } else {
-        return next().await;
-      };
-      let Some(dec) = cordis_fs::decode_percent_strict(sub_path) else {
-        return reject(400, next).await;
-      };
-      let rel = dec.trim_start_matches('/');
-      if rel.split('/').any(|s| s == ".." || s.contains('\\') || s.contains('\0')) {
-        return reject(400, next).await;
-      }
-      let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-      if let Err(e) = check_segments_access(&segs, &st.excludes, st.cfg.dotfiles) {
-        return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
-      }
-      let Ok(cached) = cached_root(st).await else {
-        return empty(500);
-      };
-      let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
-        && let Some(ae) = req.headers().get_cow("accept-encoding")
-      {
-        negotiate_precompressed(&ae)
-      } else {
-        &[]
-      };
-      let rctx = ResolveCtx { st, cached, pre_encs };
-      let mut attempt = 0u8;
-      let (logical, s, pre, etag, last_mod, range, opened) = loop {
-        let target = rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await;
-        let (logical, url, s, pre) = match target {
-          Ok(ResolveOutcome::RedirectDir) => {
-            let mut loc = format!("/{}/", raw_path.trim_start_matches('/'));
-            if let Some((_, q)) = req.url().split_once('?') {
-              loc.push('?');
-              loc.push_str(q);
-            }
-            res.status(301).set_header("location", loc).bytes(Vec::new());
-            return Ok(None);
-          }
-          Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
-          Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
-            attempt += 1;
-            continue;
-          }
-          Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
+      pub fn register(ctx: &Context, cfg: StaticConfig) -> Result<Arc<HttpRoute>, ServerError> {
+        let srv = ctx.get_named::<Server>("std:server").ok_or_else(|| ServerError::internal("std:server not registered"))?;
+        let fs = ctx.get_named::<Fs>("std:fs").ok_or_else(|| ServerError::internal("std:fs not registered"))?;
+        let fs = fs.with_intercept(fs.resolve_intercept()).map_err(|e| ServerError::internal(e.to_string()))?;
+        let raw = if cfg.root.contains("://") {
+          Url::parse(&cfg.root).map_err(|e| ServerError::internal(e.to_string()))?
+        } else {
+          let p = std::path::PathBuf::from(&cfg.root);
+          let abs = if p.is_absolute() { p } else { std::env::current_dir().unwrap_or_default().join(p) };
+          Url::from_directory_path(&abs).map_err(|_| ServerError::internal(format!("invalid root: {}", cfg.root)))?
         };
-        let etag = st.cfg.etag.then(|| match pre {
-          Some(enc) => format!("W/\"{:x}-{:x}-{enc}\"", s.size, s.mtime_ms.max(0) as u64),
-          None => format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64),
-        });
-        let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
-        if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
-          apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
-          res.status(304).bytes(Vec::new());
-          return Ok(None);
+        let root = Url::parse(&format!("{}/", raw.as_str().trim_end_matches('/'))).map_err(|e| ServerError::internal(e.to_string()))?;
+        let prefix = srv.resolve_intercept().path.map(prefix_from_path).unwrap_or_default();
+        let st = Arc::new(State { fs, root, cached_root: OnceCell::new(), prefix, excludes: GlobMatcher::new(&cfg.exclude), cfg });
+        srv.all(
+          ctx,
+          "/*path",
+          Arc::new(move |req, res, next| {
+            let st = Arc::clone(&st);
+            Box::pin(async move { serve(&st, req, res, next).await })
+          }),
+          RouteOptions::new(),
+        )
+      }
+      fn push_segments(base: &Url, segs: &[&str]) -> Result<Url, FsError> {
+        let mut u = base.clone();
+        if !segs.is_empty() {
+          let mut ps = u.path_segments_mut().map_err(|()| FsError::new(FsErrorCode::InvalidPath, None, "cannot modify URL path"))?;
+          ps.pop_if_empty();
+          for &seg in segs {
+            if !seg.is_empty() {
+              ps.push(seg);
+            }
+          }
         }
-        let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
-          (true, Some(rh)) => match parse_single_byte_range(&rh, s.size) {
-            Ok(r) => r,
-            Err(_) => {
-              res.status(416).set_header("content-range", format!("bytes */{}", s.size)).bytes(Vec::new());
+        Ok(u)
+      }
+      fn append_ext(url: &Url, ext: &str) -> Option<Url> {
+        let mut u = url.clone();
+        let last = u.path_segments()?.next_back()?.to_owned();
+        if last.is_empty() {
+          return None;
+        }
+        let dec = cordis_fs::decode_percent_strict(&last)?;
+        let mut ps = u.path_segments_mut().ok()?;
+        ps.pop();
+        ps.push(&format!("{dec}{ext}"));
+        drop(ps);
+        Some(u)
+      }
+      async fn cached_root(st: &State) -> Result<&CachedRoot, FsError> {
+        st.cached_root
+          .get_or_try_init(|| async {
+            let croot = st.fs.realpath(st.root.clone()).await?;
+            let pfx = format!("{}/", croot.as_str().trim_end_matches('/'));
+            let root = Url::parse(&pfx).map_err(|e| FsError::new(FsErrorCode::InvalidPath, None, e.to_string()))?;
+            let confined_fs = st.fs.with_intercept(FsIntercept::allow(pfx.as_str(), FsPermissionSet::READ))?;
+            Ok(CachedRoot { root, confined_fs })
+          })
+          .await
+      }
+      struct ResolvedFile {
+        logical: Url,
+        canonical: Url,
+        stats: Stats,
+        precompressed: Option<&'static str>,
+      }
+      enum ResolveOutcome {
+        File(Box<ResolvedFile>),
+        RedirectDir,
+      }
+      fn apply_common_headers(res: &Response, cfg: &StaticConfig, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) {
+        if let Some(e) = etag {
+          res.set_header_str("etag", e);
+        }
+        if let Some(d) = last_mod {
+          res.set_header_str("last-modified", d);
+        }
+        if cfg.cache_control {
+          let imm = if cfg.immutable { ", immutable" } else { "" };
+          res.set_header("cache-control", format!("public, max-age={}{imm}", cfg.max_age));
+        }
+        for (k, v) in &cfg.headers {
+          res.set_header_str(k, v);
+        }
+        if let Some(enc) = pre {
+          res.set_header_str("content-encoding", enc);
+        }
+        if cfg.precompressed {
+          res.append_vary_accept_encoding();
+        }
+      }
+      async fn map_fs_error(code: FsErrorCode, fallthrough: bool, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
+        match code {
+          FsErrorCode::NotFound if fallthrough => next().await,
+          FsErrorCode::NotFound => Ok(Some(HttpResponseData::new(404, Bytes::new()))),
+          FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported | FsErrorCode::CrossesDevices => Ok(Some(HttpResponseData::new(403, Bytes::new()))),
+          FsErrorCode::InvalidPath => Ok(Some(HttpResponseData::new(400, Bytes::new()))),
+          _ => Ok(Some(HttpResponseData::new(500, Bytes::new()))),
+        }
+      }
+      async fn serve(st: &State, req: Request, res: Response, next: RouteNext) -> Result<Option<HttpResponseData>, ServerError> {
+        if !matches!(req.method(), "GET" | "HEAD") {
+          return next().await;
+        }
+        let empty = |s| Ok(Some(HttpResponseData::new(s, Bytes::new())));
+        let reject = |s, next: RouteNext| async move { if st.cfg.fallthrough { next().await } else { empty(s) } };
+        let raw_path = req.path();
+        let sub_path = if st.prefix.is_empty() {
+          raw_path
+        } else if raw_path == st.prefix {
+          ""
+        } else if let Some(rest) = raw_path.strip_prefix(&st.prefix)
+          && rest.starts_with('/')
+        {
+          rest
+        } else {
+          return next().await;
+        };
+        let Some(dec) = cordis_fs::decode_percent_strict(sub_path) else {
+          return reject(400, next).await;
+        };
+        let rel = dec.trim_start_matches('/');
+        if rel.split('/').any(|s| s == ".." || s.contains('\\') || s.contains('\0')) {
+          return reject(400, next).await;
+        }
+        let segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+        if let Err(e) = check_segments_access(&segs, &st.excludes, st.cfg.dotfiles) {
+          return if e.code == FsErrorCode::PermissionDenied { empty(403) } else { reject(404, next).await };
+        }
+        let Ok(cached) = cached_root(st).await else {
+          return empty(500);
+        };
+        let pre_encs: &[(&'static str, &'static str)] = if st.cfg.precompressed
+          && let Some(ae) = req.headers().get_cow("accept-encoding")
+        {
+          negotiate_precompressed(&ae)
+        } else {
+          &[]
+        };
+        let rctx = ResolveCtx { st, cached, pre_encs };
+        let mut attempt = 0u8;
+        let (logical, s, pre, etag, last_mod, range, opened) = loop {
+          let target = rctx.resolve(&segs, raw_path.ends_with('/'), st.cfg.redirect && !raw_path.ends_with('/')).await;
+          let (logical, url, s, pre) = match target {
+            Ok(ResolveOutcome::RedirectDir) => {
+              let mut loc = format!("/{}/", raw_path.trim_start_matches('/'));
+              if let Some((_, q)) = req.url().split_once('?') {
+                loc.push('?');
+                loc.push_str(q);
+              }
+              res.status(301).set_header("location", loc).bytes(Vec::new());
               return Ok(None);
             }
-          },
-          _ => None,
-        };
-        let open_res = if req.method() == "HEAD" {
-          Ok(None)
-        } else {
-          match cached.confined_fs.file(url).and_then(|mut file| {
-            if let Some((a, b)) = range {
-              file = file.slice(Some(a as i64), Some((b + 1) as i64));
+            Ok(ResolveOutcome::File(f)) => (f.logical, f.canonical, f.stats, f.precompressed),
+            Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+              attempt += 1;
+              continue;
             }
-            file.stream(None)
-          }) {
-            Ok(mut strm) => match strm.next().await {
-              Some(Ok(first)) => Ok(Some((Bytes::from(first), strm))),
-              Some(Err(e)) => Err(e),
-              None => Ok(None),
-            },
-            Err(e) => Err(e),
-          }
-        };
-        match open_res {
-          Ok(opened) => break (logical, s, pre, etag, last_mod, range, opened),
-          Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
-            attempt += 1;
-            continue;
-          }
-          Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
-        }
-      };
-      apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
-      res.set_header_str("content-type", mime_type_for_path(logical.path()));
-      if st.cfg.accept_ranges {
-        res.set_header_str("accept-ranges", "bytes");
-      }
-      if let Some((a, b)) = range {
-        res.status(206).set_header("content-range", format!("bytes {a}-{b}/{}", s.size)).set_header("content-length", (b - a + 1).to_string());
-      } else {
-        res.set_header("content-length", s.size.to_string());
-      }
-      if let Some((first, rest)) = opened {
-        let rest = rest.map(|r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())));
-        res.stream(Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(rest)));
-      } else {
-        res.bytes(Vec::new());
-      }
-      Ok(None)
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    struct FileCandidate {
-      url: Url,
-      logical: Url,
-      precompressed: Option<&'static str>,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
-      for &(enc, ext) in pre_encs {
-        if let Some(url) = append_ext(&logical, ext) {
-          out.push(FileCandidate { url, logical: logical.clone(), precompressed: Some(enc) });
-        }
-      }
-      out.push(FileCandidate { url: logical.clone(), logical, precompressed: None });
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    fn check_segments_access<S: AsRef<str>>(segs: &[S], excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
-      if segs.iter().any(|s| s.as_ref().starts_with('.')) {
-        match dotfiles {
-          DotfilesPolicy::Deny => return Err(FsError::new(FsErrorCode::PermissionDenied, None, "dotfile denied")),
-          DotfilesPolicy::Ignore => return Err(FsError::new(FsErrorCode::NotFound, None, "dotfile ignored")),
-          DotfilesPolicy::Allow => {}
-        }
-      }
-      let joined: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
-      if excludes.is_match(&joined.join("/")) {
-        return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
-      }
-      Ok(())
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    struct ResolveCtx<'a> {
-      st: &'a State,
-      cached: &'a CachedRoot,
-      pre_encs: &'a [(&'static str, &'static str)],
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    impl ResolveCtx<'_> {
-      fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
-        let root_str = self.cached.root.as_str();
-        let check_one = |url: &Url| {
-          let url_str = url.as_str();
-          let segs: Vec<String> = if let Some(encoded_rel) = url_str.strip_prefix(root_str) {
-            let decoded = cordis_fs::decode_percent_strict(encoded_rel).ok_or_else(|| FsError::new(FsErrorCode::NotFound, None, "excluded"))?;
-            decoded.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect()
-          } else if url_str == root_str.trim_end_matches('/') {
-            Vec::new()
-          } else {
-            return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+            Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
           };
-          check_segments_access(&segs, &self.st.excludes, self.st.cfg.dotfiles)
-        };
-        check_one(logical)?;
-        check_one(canonical)
-      }
-      async fn eval_candidates(&self, list: &[FileCandidate], results: &[Result<ResolveAndStatResult, FsError>]) -> Result<Option<ResolveOutcome>, FsError> {
-        let mut extra: Option<(usize, Vec<Result<ResolveAndStatResult, FsError>>)> = None;
-        for (pos, cand) in list.iter().enumerate() {
-          let res = if pos < results.len() {
-            results.get(pos)
-          } else {
-            if extra.is_none() {
-              let rem: Vec<Url> = list[pos..].iter().map(|c| c.url.clone()).collect();
-              extra = Some((pos, self.cached.confined_fs.resolve_and_stat_batch(&rem, StatOptions::default()).await?));
-            }
-            let (base, fb) = extra.as_ref().unwrap();
-            fb.get(pos - base)
-          };
-          match res {
-            Some(Ok(r)) if r.stats.entry_type == EntryType::File => match self.check_url_access(&cand.logical, &r.url) {
-              Ok(()) => {
-                return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical: cand.logical.clone(), canonical: r.url.clone(), stats: r.stats.clone(), precompressed: cand.precompressed }))));
+          let etag = st.cfg.etag.then(|| match pre {
+            Some(enc) => format!("W/\"{:x}-{:x}-{enc}\"", s.size, s.mtime_ms.max(0) as u64),
+            None => format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64),
+          });
+          let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
+          if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
+            apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
+            res.status(304).bytes(Vec::new());
+            return Ok(None);
+          }
+          let range = match (st.cfg.accept_ranges, req.headers().get_cow("range")) {
+            (true, Some(rh)) => match parse_single_byte_range(&rh, s.size) {
+              Ok(r) => r,
+              Err(_) => {
+                res.status(416).set_header("content-range", format!("bytes */{}", s.size)).bytes(Vec::new());
+                return Ok(None);
               }
-              Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
-              Err(_) => continue,
             },
-            Some(Err(e)) if cand.precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => return Err(e.clone()),
-            _ => {}
+            _ => None,
+          };
+          let open_res = if req.method() == "HEAD" {
+            Ok(None)
+          } else {
+            match cached.confined_fs.file(url).and_then(|mut file| {
+              if let Some((a, b)) = range {
+                file = file.slice(Some(a as i64), Some((b + 1) as i64));
+              }
+              file.stream(None)
+            }) {
+              Ok(mut strm) => match strm.next().await {
+                Some(Ok(first)) => Ok(Some((Bytes::from(first), strm))),
+                Some(Err(e)) => Err(e),
+                None => Ok(None),
+              },
+              Err(e) => Err(e),
+            }
+          };
+          match open_res {
+            Ok(opened) => break (logical, s, pre, etag, last_mod, range, opened),
+            Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+              attempt += 1;
+              continue;
+            }
+            Err(e) => return map_fs_error(e.code, st.cfg.fallthrough, next).await,
           }
+        };
+        apply_common_headers(&res, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre);
+        res.set_header_str("content-type", mime_type_for_path(logical.path()));
+        if st.cfg.accept_ranges {
+          res.set_header_str("accept-ranges", "bytes");
+        }
+        if let Some((a, b)) = range {
+          res.status(206).set_header("content-range", format!("bytes {a}-{b}/{}", s.size)).set_header("content-length", (b - a + 1).to_string());
+        } else {
+          res.set_header("content-length", s.size.to_string());
+        }
+        if let Some((first, rest)) = opened {
+          let rest = rest.map(|r| r.map(Bytes::from).map_err(|e| ServerError::internal(e.to_string())));
+          res.stream(Box::pin(futures_util::stream::once(async move { Ok(first) }).chain(rest)));
+        } else {
+          res.bytes(Vec::new());
         }
         Ok(None)
       }
-      async fn probe_candidates(&self, list: &[FileCandidate]) -> Result<Option<ResolveOutcome>, FsError> {
-        if list.is_empty() {
-          return Ok(None);
-        }
-        let urls: Vec<Url> = list.iter().map(|c| c.url.clone()).collect();
-        let results = self.cached.confined_fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
-        self.eval_candidates(list, &results).await
+      struct FileCandidate {
+        url: Url,
+        logical: Url,
+        precompressed: Option<&'static str>,
       }
-      async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
-        let (fs, root, cfg) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg);
-        let t = push_segments(root, segs)?;
-        let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
-        if !segs.is_empty() && !ends_with_slash {
-          push_file_variants(&mut cands, t.clone(), self.pre_encs);
-        } else {
-          cands.push(FileCandidate { url: t.clone(), logical: t.clone(), precompressed: None });
+      fn push_file_variants(out: &mut Vec<FileCandidate>, logical: Url, pre_encs: &[(&'static str, &'static str)]) {
+        for &(enc, ext) in pre_encs {
+          if let Some(url) = append_ext(&logical, ext) {
+            out.push(FileCandidate { url, logical: logical.clone(), precompressed: Some(enc) });
+          }
         }
-        let urls: Vec<Url> = cands.iter().map(|c| c.url.clone()).collect();
-        let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
-        let direct_idx = cands.len() - 1;
-        if let Some(found) = self.eval_candidates(&cands[..direct_idx], &results).await? {
-          return Ok(found);
-        }
-        let direct_res = match results.get(direct_idx) {
-          Some(r) => r.clone(),
-          None => {
-            fs.resolve_and_stat_batch(std::slice::from_ref(&urls[direct_idx]), StatOptions::default()).await?.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found")))
-          }
-        };
-        match direct_res {
-          Ok(r) if r.stats.entry_type == EntryType::File => {
-            self.check_url_access(&t, &r.url)?;
-            Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, precompressed: None })))
-          }
-          Ok(r) if r.stats.entry_type == EntryType::Directory => {
-            self.check_url_access(&t, &r.url)?;
-            if allow_redirect {
-              return Ok(ResolveOutcome::RedirectDir);
-            }
-            if probe_index && !cfg.index.is_empty() {
-              let mut idx_cands = Vec::new();
-              for i in &cfg.index {
-                let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
-                if let Ok(u) = push_segments(&t, &idx_segs) {
-                  push_file_variants(&mut idx_cands, u, self.pre_encs);
-                }
-              }
-              if let Some(found) = self.probe_candidates(&idx_cands).await? {
-                return Ok(found);
-              }
-            }
-            Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
-          }
-          Err(e) => {
-            if e.code == FsErrorCode::NotFound
-              && probe_extensions
-              && !cfg.extensions.is_empty()
-              && let Some((last, init)) = segs.split_last()
-            {
-              let mut ext_cands = Vec::new();
-              for x in &cfg.extensions {
-                let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
-                let mut ext_segs = init.to_vec();
-                ext_segs.push(&with_ext);
-                if let Ok(u) = push_segments(root, &ext_segs) {
-                  push_file_variants(&mut ext_cands, u, self.pre_encs);
-                }
-              }
-              if let Some(found) = self.probe_candidates(&ext_cands).await? {
-                return Ok(found);
-              }
-            }
-            Err(e)
-          }
-          Ok(_) => Err(FsError::new(FsErrorCode::NotFound, None, "not a file")),
-        }
+        out.push(FileCandidate { url: logical.clone(), logical, precompressed: None });
       }
-      async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> {
-        match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
-          Err(e) if e.code == FsErrorCode::NotFound => {
-            if let Some(ref fallback) = self.st.cfg.spa_fallback {
-              let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
-              self.resolve_phase(&spa_segs, fallback.ends_with('/'), false, true, false).await
+      fn check_segments_access<S: AsRef<str>>(segs: &[S], excludes: &GlobMatcher, dotfiles: DotfilesPolicy) -> Result<(), FsError> {
+        if segs.iter().any(|s| s.as_ref().starts_with('.')) {
+          match dotfiles {
+            DotfilesPolicy::Deny => return Err(FsError::new(FsErrorCode::PermissionDenied, None, "dotfile denied")),
+            DotfilesPolicy::Ignore => return Err(FsError::new(FsErrorCode::NotFound, None, "dotfile ignored")),
+            DotfilesPolicy::Allow => {}
+          }
+        }
+        let joined: Vec<&str> = segs.iter().map(AsRef::as_ref).collect();
+        if excludes.is_match(&joined.join("/")) {
+          return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+        }
+        Ok(())
+      }
+      struct ResolveCtx<'a> {
+        st: &'a State,
+        cached: &'a CachedRoot,
+        pre_encs: &'a [(&'static str, &'static str)],
+      }
+      impl ResolveCtx<'_> {
+        fn check_url_access(&self, logical: &Url, canonical: &Url) -> Result<(), FsError> {
+          let root_str = self.cached.root.as_str();
+          let check_one = |url: &Url| {
+            let url_str = url.as_str();
+            let segs: Vec<String> = if let Some(encoded_rel) = url_str.strip_prefix(root_str) {
+              let decoded = cordis_fs::decode_percent_strict(encoded_rel).ok_or_else(|| FsError::new(FsErrorCode::NotFound, None, "excluded"))?;
+              decoded.split('/').filter(|s| !s.is_empty() && *s != ".").map(str::to_owned).collect()
+            } else if url_str == root_str.trim_end_matches('/') {
+              Vec::new()
             } else {
+              return Err(FsError::new(FsErrorCode::NotFound, None, "excluded"));
+            };
+            check_segments_access(&segs, &self.st.excludes, self.st.cfg.dotfiles)
+          };
+          check_one(logical)?;
+          check_one(canonical)
+        }
+        async fn eval_candidates(&self, list: &[FileCandidate], results: &[Result<ResolveAndStatResult, FsError>]) -> Result<Option<ResolveOutcome>, FsError> {
+          let mut extra: Option<(usize, Vec<Result<ResolveAndStatResult, FsError>>)> = None;
+          for (pos, cand) in list.iter().enumerate() {
+            let res = if pos < results.len() {
+              results.get(pos)
+            } else {
+              if extra.is_none() {
+                let rem: Vec<Url> = list[pos..].iter().map(|c| c.url.clone()).collect();
+                extra = Some((pos, self.cached.confined_fs.resolve_and_stat_batch(&rem, StatOptions::default()).await?));
+              }
+              let (base, fb) = extra.as_ref().unwrap();
+              fb.get(pos - base)
+            };
+            match res {
+              Some(Ok(r)) if r.stats.entry_type == EntryType::File => match self.check_url_access(&cand.logical, &r.url) {
+                Ok(()) => {
+                  return Ok(Some(ResolveOutcome::File(Box::new(ResolvedFile { logical: cand.logical.clone(), canonical: r.url.clone(), stats: r.stats.clone(), precompressed: cand.precompressed }))));
+                }
+                Err(e) if e.code == FsErrorCode::PermissionDenied => return Err(e),
+                Err(_) => continue,
+              },
+              Some(Err(e)) if cand.precompressed.is_none() && matches!(e.code, FsErrorCode::PermissionDenied | FsErrorCode::InterceptDenied | FsErrorCode::NotSupported) => return Err(e.clone()),
+              _ => {}
+            }
+          }
+          Ok(None)
+        }
+        async fn probe_candidates(&self, list: &[FileCandidate]) -> Result<Option<ResolveOutcome>, FsError> {
+          if list.is_empty() {
+            return Ok(None);
+          }
+          let urls: Vec<Url> = list.iter().map(|c| c.url.clone()).collect();
+          let results = self.cached.confined_fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
+          self.eval_candidates(list, &results).await
+        }
+        async fn resolve_phase(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool, probe_index: bool, probe_extensions: bool) -> Result<ResolveOutcome, FsError> {
+          let (fs, root, cfg) = (&self.cached.confined_fs, &self.cached.root, &self.st.cfg);
+          let t = push_segments(root, segs)?;
+          let mut cands = Vec::with_capacity(self.pre_encs.len() + 1);
+          if !segs.is_empty() && !ends_with_slash {
+            push_file_variants(&mut cands, t.clone(), self.pre_encs);
+          } else {
+            cands.push(FileCandidate { url: t.clone(), logical: t.clone(), precompressed: None });
+          }
+          let urls: Vec<Url> = cands.iter().map(|c| c.url.clone()).collect();
+          let results = fs.resolve_and_stat_batch(&urls, StatOptions::default()).await?;
+          let direct_idx = cands.len() - 1;
+          if let Some(found) = self.eval_candidates(&cands[..direct_idx], &results).await? {
+            return Ok(found);
+          }
+          let direct_res = match results.get(direct_idx) {
+            Some(r) => r.clone(),
+            None => {
+              fs.resolve_and_stat_batch(std::slice::from_ref(&urls[direct_idx]), StatOptions::default()).await?.pop().unwrap_or_else(|| Err(FsError::new(FsErrorCode::NotFound, None, "not found")))
+            }
+          };
+          match direct_res {
+            Ok(r) if r.stats.entry_type == EntryType::File => {
+              self.check_url_access(&t, &r.url)?;
+              Ok(ResolveOutcome::File(Box::new(ResolvedFile { logical: t, canonical: r.url, stats: r.stats, precompressed: None })))
+            }
+            Ok(r) if r.stats.entry_type == EntryType::Directory => {
+              self.check_url_access(&t, &r.url)?;
+              if allow_redirect {
+                return Ok(ResolveOutcome::RedirectDir);
+              }
+              if probe_index && !cfg.index.is_empty() {
+                let mut idx_cands = Vec::new();
+                for i in &cfg.index {
+                  let idx_segs: Vec<&str> = i.split('/').filter(|s| !s.is_empty()).collect();
+                  if let Ok(u) = push_segments(&t, &idx_segs) {
+                    push_file_variants(&mut idx_cands, u, self.pre_encs);
+                  }
+                }
+                if let Some(found) = self.probe_candidates(&idx_cands).await? {
+                  return Ok(found);
+                }
+              }
+              Err(FsError::new(FsErrorCode::NotFound, None, "index not found"))
+            }
+            Err(e) => {
+              if e.code == FsErrorCode::NotFound
+                && probe_extensions
+                && !cfg.extensions.is_empty()
+                && let Some((last, init)) = segs.split_last()
+              {
+                let mut ext_cands = Vec::new();
+                for x in &cfg.extensions {
+                  let with_ext = format!("{last}.{}", x.trim_start_matches('.'));
+                  let mut ext_segs = init.to_vec();
+                  ext_segs.push(&with_ext);
+                  if let Ok(u) = push_segments(root, &ext_segs) {
+                    push_file_variants(&mut ext_cands, u, self.pre_encs);
+                  }
+                }
+                if let Some(found) = self.probe_candidates(&ext_cands).await? {
+                  return Ok(found);
+                }
+              }
               Err(e)
             }
+            Ok(_) => Err(FsError::new(FsErrorCode::NotFound, None, "not a file")),
           }
-          other => other,
+        }
+        async fn resolve(&self, segs: &[&str], ends_with_slash: bool, allow_redirect: bool) -> Result<ResolveOutcome, FsError> {
+          match self.resolve_phase(segs, ends_with_slash, allow_redirect, !allow_redirect, true).await {
+            Err(e) if e.code == FsErrorCode::NotFound => {
+              if let Some(ref fallback) = self.st.cfg.spa_fallback {
+                let spa_segs: Vec<&str> = fallback.trim_start_matches('/').split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+                self.resolve_phase(&spa_segs, fallback.ends_with('/'), false, true, false).await
+              } else {
+                Err(e)
+              }
+            }
+            other => other,
+          }
         }
       }
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub use native::register;
   }
 }
 

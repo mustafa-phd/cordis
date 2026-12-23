@@ -2,11 +2,18 @@
 
 use cordis_core::Context;
 use cordis_fs::{
-  BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
+  BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
 };
+#[cfg(feature = "tls")]
+use cordis_http::{HttpTlsConfig, build_rustls_client_config};
 #[cfg(feature = "compression")]
 use cordis_server::CompressionEncoding;
-use cordis_server::{Headers, Server, ServerConfig};
+#[cfg(feature = "static-files")]
+use cordis_server::static_files::{self, StaticConfig};
+use cordis_server::{BodyLimit, BoxByteStream, FinalizedBody, Headers, Request, Server, ServerConfig};
+use futures_util::StreamExt;
+#[cfg(feature = "tls")]
+use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
 #[cfg(feature = "compression")]
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -202,8 +209,20 @@ impl TestRequest {
   pub fn get(url: impl Into<String>) -> Self {
     Self::new("GET", url)
   }
+  pub fn head(url: impl Into<String>) -> Self {
+    Self::new("HEAD", url)
+  }
   pub fn post(url: impl Into<String>) -> Self {
     Self::new("POST", url)
+  }
+  pub fn put(url: impl Into<String>) -> Self {
+    Self::new("PUT", url)
+  }
+  pub fn delete(url: impl Into<String>) -> Self {
+    Self::new("DELETE", url)
+  }
+  pub fn options(url: impl Into<String>) -> Self {
+    Self::new("OPTIONS", url)
   }
   pub fn header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.headers.push((k.as_ref().to_owned(), v.into()));
@@ -236,6 +255,111 @@ impl TestResponse {
   pub fn headers(&self) -> &Headers {
     &self.headers
   }
+  pub fn header(&self, name: &str) -> Option<String> {
+    self.headers.get(name)
+  }
+  pub fn json<T: serde::de::DeserializeOwned>(&self) -> T {
+    serde_json::from_slice(&self.body).expect("valid JSON response body")
+  }
+}
+
+async fn body_bytes(body: FinalizedBody) -> Vec<u8> {
+  match body {
+    FinalizedBody::Empty | FinalizedBody::Head { .. } => Vec::new(),
+    FinalizedBody::Bytes(b) => b.to_vec(),
+    FinalizedBody::Stream { stream, .. } => collect_stream(stream.into_inner().unwrap()).await,
+  }
+}
+
+pub async fn inject_req(server: &Server, method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> (u16, Headers, Vec<u8>) {
+  let mut hdrs = Headers::new();
+  for &(k, v) in headers {
+    hdrs.append(k, v);
+  }
+  let req = Request::new(method, url, hdrs, (!body.is_empty()).then(|| body.to_vec()), BodyLimit::default());
+  let res = server.inject(req).await;
+  let bytes = body_bytes(res.body).await;
+  (res.status, res.headers, bytes)
+}
+
+pub async fn inject_get(server: &Server, url: &str) -> (u16, Headers, Vec<u8>) {
+  inject_req(server, "GET", url, &[], b"").await
+}
+
+pub async fn collect_stream(mut stream: BoxByteStream) -> Vec<u8> {
+  let mut out = Vec::new();
+  while let Some(item) = stream.next().await {
+    out.extend_from_slice(&item.expect("stream chunk"));
+  }
+  out
+}
+
+pub fn write_files(root: &Path, files: &[(&str, &[u8])]) {
+  for &(rel, data) in files {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+      std::fs::create_dir_all(parent).expect("create parent dir");
+    }
+    std::fs::write(&p, data).expect("write fixture file");
+  }
+}
+
+#[cfg(feature = "static-files")]
+pub struct StaticApp {
+  pub dir: TempDirGuard,
+  pub ctx: Context,
+  pub server: Server,
+  _mount: cordis_fs::MountGuard,
+}
+
+#[cfg(feature = "static-files")]
+pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
+  let ctx = Context::new();
+  let fs = Fs::new();
+  let mount = fs.mount("file:///", provider).unwrap();
+  ctx.provide(Arc::new(fs)).unwrap();
+  let server = start_server(&ctx, srv_cfg).await;
+  let mut cfg = StaticConfig::new(root.to_string_lossy().into_owned());
+  cfg_fn(&mut cfg);
+  static_files::register(&ctx, cfg).unwrap();
+  (ctx, server, mount)
+}
+
+#[cfg(feature = "static-files")]
+impl StaticApp {
+  pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
+  }
+
+  pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    let dir = TempDirGuard::new(prefix);
+    write_files(dir.path(), files);
+    let (ctx, server, _mount) = mount_static(dir.path(), provider, srv_cfg, cfg_fn).await;
+    Self { dir, ctx, server, _mount }
+  }
+
+  pub async fn dispose(self) {
+    self.ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[cfg(feature = "tls")]
+pub async fn run_tls_client<F, Fut, T>(tls_cfg: HttpTlsConfig, alpn: Vec<Vec<u8>>, name: &'static str, f: F) -> Result<T, String>
+where
+  F: FnOnce(Client) -> Fut + Send + 'static,
+  Fut: std::future::Future<Output = T>,
+  T: Send + 'static,
+{
+  let rustls_cfg = build_rustls_client_config(&tls_cfg, alpn).map_err(|e| e.to_string())?;
+  tokio::task::spawn_blocking(move || {
+    let sys = ntex::rt::System::new(name, ntex::rt::DefaultRuntime);
+    sys.block_on(async move {
+      let client = Client::builder().tls_connector(TlsConnector::from(rustls_cfg)).build(SharedCfg::new(name));
+      f(client).await
+    })
+  })
+  .await
+  .map_err(|e| e.to_string())
 }
 
 pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {

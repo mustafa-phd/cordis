@@ -1,29 +1,34 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(feature = "tls")]
+use crate::common::run_tls_client;
 #[cfg(feature = "cors")]
 use crate::common::send_raw;
-use crate::common::{TestRequest, open_raw, open_raw_get, send, start_server};
+use crate::common::{TestRequest, inject_req, open_raw, open_raw_get, send, start_server};
 use cordis_core::Context;
 #[cfg(feature = "tls")]
-use cordis_http::{HttpTlsConfig, build_rustls_client_config};
+use cordis_http::HttpTlsConfig;
 #[cfg(feature = "tls")]
 use cordis_server::ServerTlsConfig;
 #[cfg(feature = "tls")]
 use cordis_server::tls::build_ntex_tls_server_config;
-use cordis_server::{BodyLimit, FinalizedBody, Headers, HttpError, HttpResponseData, Request, RouteHooks, RouteOptions, Server, ServerConfig, async_handler, async_middleware};
-#[cfg(feature = "tls")]
-use ntex::SharedCfg;
-#[cfg(feature = "tls")]
-use ntex::client::Client;
+use cordis_server::{HttpError, HttpResponseData, RouteHooks, RouteOptions, Server, ServerConfig, async_handler, async_middleware};
 #[cfg(feature = "tls")]
 use ntex::http::Method;
-#[cfg(feature = "tls")]
-use ntex::tls::rustls::TlsConnector;
 #[cfg(feature = "tls")]
 use rcgen::{BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose};
 use tokio::io::AsyncReadExt;
 use tokio::sync::Notify;
+
+fn ok_route(server: &Server, ctx: &Context, path: &str) {
+  server
+    .get_async(ctx, path, |_, res| async move {
+      res.text("ok");
+      Ok(())
+    })
+    .unwrap();
+}
 
 // ---------------------------------------------------------------------------
 // CORS, ACL, Forwarded / TrustProxy, Rate-Limit
@@ -43,74 +48,63 @@ async fn cors_preflight_and_origin_policies() {
     CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, exposed_headers: vec!["x-custom".into()], max_age: Some(600), ..CorsConfig::default() },
   )
   .unwrap();
-  server.get(&ctx, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/api");
 
-  let pre = send(
-    &server,
-    TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization"),
-  )
-  .await;
-  assert_eq!(pre.status, 204);
-  assert_eq!(pre.headers().get("access-control-allow-origin").as_deref(), Some("https://app.example"));
-  assert_eq!(pre.headers().get("access-control-allow-credentials").as_deref(), Some("true"));
-  assert_eq!(pre.headers().get("access-control-allow-headers").as_deref(), Some("authorization"));
-  assert_eq!(pre.headers().get("access-control-max-age").as_deref(), Some("600"));
+  let pre =
+    send(&server, TestRequest::options("/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "authorization")).await;
+  assert_eq!(
+    (
+      pre.status,
+      pre.header("access-control-allow-origin").as_deref(),
+      pre.header("access-control-allow-credentials").as_deref(),
+      pre.header("access-control-allow-headers").as_deref(),
+      pre.header("access-control-max-age").as_deref()
+    ),
+    (204, Some("https://app.example"), Some("true"), Some("authorization"), Some("600"))
+  );
   let pre_vary = pre.headers().get_all("vary");
-  assert_eq!(pre_vary.iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1, "Vary: Origin must appear once: {pre_vary:?}");
-  assert!(pre_vary.iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")), "reflected preflight must include Vary: Access-Control-Request-Headers: {pre_vary:?}");
+  assert_eq!(pre_vary.iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
+  assert!(pre_vary.iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
 
-  // Reflected preflight without Access-Control-Request-Headers still emits Vary: Access-Control-Request-Headers
-  let pre_no_hdr = send(&server, TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST")).await;
-  assert_eq!(pre_no_hdr.status, 204);
-  assert!(pre_no_hdr.headers().get("access-control-allow-headers").is_none());
+  let pre_no_hdr = send(&server, TestRequest::options("/api").header("origin", "https://app.example").header("access-control-request-method", "POST")).await;
+  assert_eq!((pre_no_hdr.status, pre_no_hdr.header("access-control-allow-headers")), (204, None));
   assert!(pre_no_hdr.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
 
-  // Missing Origin and disallowed Origin under non-wildcard policy must still emit Vary: Origin
-  let no_origin = send(&server, TestRequest::get("/api")).await;
-  assert_eq!(no_origin.status, 200);
-  assert!(no_origin.headers().get("access-control-allow-origin").is_none());
-  assert_eq!(no_origin.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
+  for origin in [None, Some("https://evil.example")] {
+    let req = match origin {
+      Some(o) => TestRequest::get("/api").header("origin", o),
+      None => TestRequest::get("/api"),
+    };
+    let r = send(&server, req).await;
+    assert_eq!((r.status, r.header("access-control-allow-origin")), (200, None));
+    assert_eq!(r.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
+  }
 
-  let other = send(&server, TestRequest::get("/api").header("origin", "https://evil.example")).await;
-  assert_eq!(other.status, 200);
-  assert!(other.headers().get("access-control-allow-origin").is_none());
-  assert_eq!(other.headers().get_all("vary").iter().filter(|v| v.eq_ignore_ascii_case("origin")).count(), 1);
-
-  // Control characters / CRLF in Access-Control-Request-Headers are rejected cleanly
-  let bad_tab = send(
-    &server,
-    TestRequest::new("OPTIONS", "/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-good\tx-bad"),
-  )
-  .await;
-  assert_eq!(bad_tab.status, 400);
-  assert!(bad_tab.headers().get("access-control-allow-headers").is_none());
+  let bad_tab =
+    send(&server, TestRequest::options("/api").header("origin", "https://app.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-good\tx-bad")).await;
+  assert_eq!((bad_tab.status, bad_tab.header("access-control-allow-headers")), (400, None));
 
   for bad_val in ["x-foo\x00bar", "x-foo\x0bbar", "x-foo\x7fbar", "x-foo\rbar", "x-foo\nbar", "x-foo\r\nX-Injected: evil"] {
     let raw_req = format!(
       "OPTIONS /api HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\nOrigin: https://app.example\r\nAccess-Control-Request-Method: POST\r\nAccess-Control-Request-Headers: {bad_val}\r\n\r\n",
       server.port()
     );
-    let buf = send_raw(&server, raw_req.as_bytes()).await;
-    let raw_resp = String::from_utf8_lossy(&buf);
-    assert!(!raw_resp.to_ascii_lowercase().contains("x-injected"), "CRLF injection leaked into response: {raw_resp:?}");
+    let raw_resp = String::from_utf8_lossy(&send_raw(&server, raw_req.as_bytes()).await).into_owned();
+    assert!(!raw_resp.to_ascii_lowercase().contains("x-injected"), "CRLF injection leaked: {raw_resp:?}");
     if !bad_val.contains("\r\n") {
-      assert!(raw_resp.starts_with("HTTP/1.1 400"), "control-char preflight {bad_val:?} must be rejected with 400, got: {raw_resp:?}");
+      assert!(raw_resp.starts_with("HTTP/1.1 400"), "control-char preflight {bad_val:?} got: {raw_resp:?}");
     }
   }
-
   ctx.fiber().dispose().await.unwrap();
 
   // Static allowed_headers must NOT emit Vary: Access-Control-Request-Headers
   let ctx_static = Context::new();
   let srv_static = start_server(&ctx_static, ServerConfig::default()).await;
   cors::register(&ctx_static, CorsConfig { origin: OriginPolicy::List(vec!["https://a.example".into()]), allowed_headers: Some(vec!["content-type".into()]), ..CorsConfig::default() }).unwrap();
-  srv_static.get(&ctx_static, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
+  ok_route(&srv_static, &ctx_static, "/api");
   let pre_static =
-    send(&srv_static, TestRequest::new("OPTIONS", "/api").header("origin", "https://a.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-custom"))
-      .await;
-  assert_eq!(pre_static.status, 204);
-  assert_eq!(pre_static.headers().get("access-control-allow-headers").as_deref(), Some("content-type"));
+    send(&srv_static, TestRequest::options("/api").header("origin", "https://a.example").header("access-control-request-method", "POST").header("access-control-request-headers", "x-custom")).await;
+  assert_eq!((pre_static.status, pre_static.header("access-control-allow-headers").as_deref()), (204, Some("content-type")));
   assert!(pre_static.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
   assert!(!pre_static.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("access-control-request-headers")));
   ctx_static.fiber().dispose().await.unwrap();
@@ -119,11 +113,9 @@ async fn cors_preflight_and_origin_policies() {
   let ctx_any = Context::new();
   let srv_any = start_server(&ctx_any, ServerConfig::default()).await;
   cors::register(&ctx_any, CorsConfig { origin: OriginPolicy::Any, ..CorsConfig::default() }).unwrap();
-  srv_any.get(&ctx_any, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
+  ok_route(&srv_any, &ctx_any, "/api");
   let any_resp = send(&srv_any, TestRequest::get("/api").header("origin", "https://any.example")).await;
-  assert_eq!(any_resp.status, 200);
-  assert_eq!(any_resp.headers().get("access-control-allow-origin").as_deref(), Some("*"));
+  assert_eq!((any_resp.status, any_resp.header("access-control-allow-origin").as_deref()), (200, Some("*")));
   assert!(!any_resp.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
   ctx_any.fiber().dispose().await.unwrap();
 }
@@ -136,39 +128,29 @@ async fn acl_host_allow_and_deny() {
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["*.example.com".into()])), deny_hosts: vec!["blocked.example.com".into()] }).unwrap();
-  server.get(&ctx, "/secret", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/secret");
 
-  let ok = send(&server, TestRequest::get("/secret").header("host", "api.example.com:8080")).await;
-  assert_eq!(ok.status, 200);
-
-  let denied = send(&server, TestRequest::get("/secret").header("host", "blocked.example.com")).await;
-  assert_eq!(denied.status, 404);
-
-  let unlisted = send(&server, TestRequest::get("/secret").header("host", "other.org")).await;
-  assert_eq!(unlisted.status, 404);
+  for (host, expected) in [("api.example.com:8080", 200), ("blocked.example.com", 404), ("other.org", 404)] {
+    assert_eq!(send(&server, TestRequest::get("/secret").header("host", host)).await.status, expected);
+  }
 
   let ctx2 = Context::new();
   let server2 = start_server(&ctx2, ServerConfig::default()).await;
   let deny_cfg = AclConfig { allowed_hosts: None, deny_hosts: vec!["admin.internal".into(), "*.restricted.internal".into(), "::1".into()] };
   acl::register(&ctx2, deny_cfg.clone()).unwrap();
-  server2.get(&ctx2, "/internal-status", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server2, &ctx2, "/internal-status");
 
   for bypass in ["admin.internal", "admin.internal.", "admin.internal..", "admin.internal.:8080", "api.restricted.internal.", "[::1]", "[::1]:8080", "::1", "", ".", "[::1"] {
-    assert!(!deny_cfg.allows_host(bypass), "AclConfig::allows_host({bypass:?}) must be false");
+    assert!(!deny_cfg.allows_host(bypass), "bypass={bypass:?}");
     let resp = send(&server2, TestRequest::get("/internal-status").header("host", bypass)).await;
-    assert!(matches!(resp.status, 400 | 404), "host {bypass:?} must be denied, got {}", resp.status);
+    assert!(matches!(resp.status, 400 | 404), "host {bypass:?} got {}", resp.status);
   }
-
-  let ok2 = send(&server2, TestRequest::get("/internal-status").header("host", "public.example.com.")).await;
-  assert_eq!(ok2.status, 200);
+  assert_eq!(send(&server2, TestRequest::get("/internal-status").header("host", "public.example.com.")).await.status, 200);
 
   let allow_cfg = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["*.example.com.".into(), "[::1]".into()])), deny_hosts: vec![] };
-  assert!(allow_cfg.allows_host("api.example.com."));
-  assert!(allow_cfg.allows_host("api.example.com.:8443"));
-  assert!(allow_cfg.allows_host("[::1]:8080"));
-  assert!(!allow_cfg.allows_host("example.com."));
-  assert!(!allow_cfg.allows_host(""));
-  assert!(!allow_cfg.allows_host("."));
+  for (h, ok) in [("api.example.com.", true), ("api.example.com.:8443", true), ("[::1]:8080", true), ("example.com.", false), ("", false), (".", false)] {
+    assert_eq!(allow_cfg.allows_host(h), ok, "host={h:?}");
+  }
 
   ctx2.fiber().dispose().await.unwrap();
   ctx.fiber().dispose().await.unwrap();
@@ -183,59 +165,56 @@ async fn acl_allows_host_ipv6_ports_wildcards_and_malformed() {
     allowed_hosts: Some(AllowedHosts::List(vec!["[::1]:9000".into(), "2001:0db8::1".into(), "*.example.com".into(), "127.0.0.1:8080".into()])),
     deny_hosts: vec!["[2001:db8::bad]:443".into(), "blocked.example.com:8443".into()],
   };
-
-  assert!(cfg.allows_host("[::1]:8080"));
-  assert!(cfg.allows_host("[::1]"));
-  assert!(cfg.allows_host("::1"));
-  assert!(cfg.allows_host("[0:0:0:0:0:0:0:1]:8080"));
-  assert!(cfg.allows_host("[2001:db8::1]:443"));
-  assert!(cfg.allows_host("[2001:0DB8::1]:443"));
-  assert!(cfg.allows_host("2001:db8::1"));
-  assert!(!cfg.allows_host("[2001:db8::2]:443"));
-
-  assert!(cfg.allows_host("api.example.com:8080"));
-  assert!(cfg.allows_host("a.b.example.com"));
-  assert!(!cfg.allows_host("example.com"));
-  assert!(!cfg.allows_host("evil-example.com"));
-  assert!(!cfg.allows_host("blocked.example.com"));
-  assert!(!cfg.allows_host("blocked.example.com:443"));
-  assert!(cfg.allows_host("127.0.0.1"));
-  assert!(cfg.allows_host("127.0.0.1:3000"));
-
-  assert!(!cfg.allows_host("[::1"));
-  assert!(!cfg.allows_host("[::1]evil"));
-  assert!(!cfg.allows_host("[not-an-ip]:8080"));
+  for (host, expected) in [
+    ("[::1]:8080", true),
+    ("[::1]", true),
+    ("::1", true),
+    ("[0:0:0:0:0:0:0:1]:8080", true),
+    ("[2001:db8::1]:443", true),
+    ("[2001:0DB8::1]:443", true),
+    ("2001:db8::1", true),
+    ("[2001:db8::2]:443", false),
+    ("api.example.com:8080", true),
+    ("a.b.example.com", true),
+    ("example.com", false),
+    ("evil-example.com", false),
+    ("blocked.example.com", false),
+    ("blocked.example.com:443", false),
+    ("127.0.0.1", true),
+    ("127.0.0.1:3000", true),
+    ("[::1", false),
+    ("[::1]evil", false),
+    ("[not-an-ip]:8080", false),
+    ("api.example.com:notaport", false),
+  ] {
+    assert_eq!(cfg.allows_host(host), expected, "host={host:?}");
+  }
 
   let mut many_wildcards: Vec<String> = (0..256).map(|i| format!("*.tenant-{i}.service.internal")).collect();
   many_wildcards.push("*.sub.example.org".into());
   let large_matcher = AclConfig { allowed_hosts: Some(AllowedHosts::List(many_wildcards)), deny_hosts: vec!["*.blocked.tenant-42.service.internal".into()] }.compile();
-  assert!(large_matcher.allows_host("api.tenant-42.service.internal"));
-  assert!(large_matcher.allows_host("a.b.c.tenant-255.service.internal:8443"));
-  assert!(large_matcher.allows_host("deep.sub.example.org."));
-  assert!(!large_matcher.allows_host("tenant-42.service.internal"));
-  assert!(!large_matcher.allows_host("evil-tenant-42.service.internal"));
-  assert!(!large_matcher.allows_host("x.blocked.tenant-42.service.internal"));
-  assert!(!cfg.allows_host("api.example.com:notaport"));
+  for (host, expected) in [
+    ("api.tenant-42.service.internal", true),
+    ("a.b.c.tenant-255.service.internal:8443", true),
+    ("deep.sub.example.org.", true),
+    ("tenant-42.service.internal", false),
+    ("evil-tenant-42.service.internal", false),
+    ("x.blocked.tenant-42.service.internal", false),
+  ] {
+    assert_eq!(large_matcher.allows_host(host), expected, "large host={host:?}");
+  }
 
   let deny_v6 = AclConfig { allowed_hosts: Some(AllowedHosts::Any), deny_hosts: vec!["[::1]".into(), "[2001:db8::1]:443".into()] };
-  assert!(!deny_v6.allows_host("[::1]:8080"));
-  assert!(!deny_v6.allows_host("::1"));
-  assert!(!deny_v6.allows_host("[2001:db8::1]:443"));
-  assert!(!deny_v6.allows_host("2001:db8::1"));
-  assert!(deny_v6.allows_host("[2001:db8::2]:443"));
-  assert!(!deny_v6.allows_host("[::1"));
+  for (host, expected) in [("[::1]:8080", false), ("::1", false), ("[2001:db8::1]:443", false), ("2001:db8::1", false), ("[2001:db8::2]:443", true), ("[::1", false)] {
+    assert_eq!(deny_v6.allows_host(host), expected, "deny_v6 host={host:?}");
+  }
 
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["[::1]".into()])), deny_hosts: vec![] }).unwrap();
-  server.get(&ctx, "/v6", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
-  let ok = send(&server, TestRequest::get("/v6").header("host", "[::1]:8080")).await;
-  assert_eq!(ok.status, 200);
-
-  let denied = send(&server, TestRequest::get("/v6").header("host", "[2001:db8::1]:443")).await;
-  assert_eq!(denied.status, 404);
-
+  ok_route(&server, &ctx, "/v6");
+  assert_eq!(send(&server, TestRequest::get("/v6").header("host", "[::1]:8080")).await.status, 200);
+  assert_eq!(send(&server, TestRequest::get("/v6").header("host", "[2001:db8::1]:443")).await.status, 404);
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -249,81 +228,50 @@ async fn acl_normalizes_ipv4_mapped_ipv6_hosts() {
     "[0:0:0:0:0:ffff:127.0.0.1]:8080", "0:0:0:0:0:ffff:7f00:1",
   ];
 
-  // IPv4 deny_hosts blocks all IPv4-mapped IPv6 representations while preserving pure IPv6 and other IPv4 hosts
   let deny_v4 = AclConfig { allowed_hosts: None, deny_hosts: vec!["127.0.0.1".into()] };
   for host in mapped_loopback_forms {
-    assert!(!deny_v4.allows_host(host), "IPv4 deny_hosts must block mapped IPv6 host {host:?}");
+    assert!(!deny_v4.allows_host(host), "deny_v4 host={host:?}");
   }
-  assert!(deny_v4.allows_host("[::ffff:10.0.0.1]:8080"));
-  assert!(deny_v4.allows_host("[::1]:8080"));
-  assert!(deny_v4.allows_host("::1"));
-  assert!(deny_v4.allows_host("[2001:db8::1]:443"));
-  assert!(deny_v4.allows_host("2001:db8::1"));
+  for host in ["[::ffff:10.0.0.1]:8080", "[::1]:8080", "::1", "[2001:db8::1]:443", "2001:db8::1"] {
+    assert!(deny_v4.allows_host(host), "deny_v4 allow={host:?}");
+  }
   for malformed in ["[::ffff:127.0.0.1", "[::ffff:127.0.0.1]:bad", "[::ffff:127.0.0.1]evil"] {
-    assert!(!deny_v4.allows_host(malformed), "malformed mapped IPv6 literal {malformed:?} must be denied");
+    assert!(!deny_v4.allows_host(malformed), "malformed={malformed:?}");
   }
 
-  // IPv4 allowed_hosts accepts all IPv4-mapped IPv6 representations of the allowed IPv4 address
   let allow_v4 = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["127.0.0.1:8080".into()])), deny_hosts: vec![] };
   for host in mapped_loopback_forms {
-    assert!(allow_v4.allows_host(host), "IPv4 allowed_hosts must allow mapped IPv6 host {host:?}");
+    assert!(allow_v4.allows_host(host), "allow_v4 host={host:?}");
   }
-  assert!(!allow_v4.allows_host("[::ffff:10.0.0.1]"));
-  assert!(!allow_v4.allows_host("[::1]:8080"));
-  assert!(!allow_v4.allows_host("[2001:db8::1]:443"));
+  for host in ["[::ffff:10.0.0.1]", "[::1]:8080", "[2001:db8::1]:443"] {
+    assert!(!allow_v4.allows_host(host), "allow_v4 deny={host:?}");
+  }
 
-  // Symmetric: mapped-IPv6 rules in deny_hosts and allowed_hosts match IPv4 requests
   let deny_mapped = AclConfig { allowed_hosts: None, deny_hosts: vec!["[::ffff:127.0.0.1]:8080".into()] };
-  assert!(!deny_mapped.allows_host("127.0.0.1"));
-  assert!(!deny_mapped.allows_host("127.0.0.1:8080"));
-  assert!(!deny_mapped.allows_host("[::ffff:7f00:1]:443"));
-  assert!(deny_mapped.allows_host("10.0.0.1"));
-  assert!(deny_mapped.allows_host("[::1]"));
+  for (host, ok) in [("127.0.0.1", false), ("127.0.0.1:8080", false), ("[::ffff:7f00:1]:443", false), ("10.0.0.1", true), ("[::1]", true)] {
+    assert_eq!(deny_mapped.allows_host(host), ok, "deny_mapped={host:?}");
+  }
 
   let allow_mapped = AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["::ffff:7f00:1".into()])), deny_hosts: vec![] };
-  assert!(allow_mapped.allows_host("127.0.0.1"));
-  assert!(allow_mapped.allows_host("127.0.0.1:3000"));
-  assert!(allow_mapped.allows_host("[::ffff:127.0.0.1]:8080"));
-  assert!(!allow_mapped.allows_host("10.0.0.1"));
-  assert!(!allow_mapped.allows_host("::1"));
-
-  // Live HTTP integration through acl::register: IPv4 deny_hosts rejects mapped IPv6 Host headers
-  let ctx_deny = Context::new();
-  let srv_deny = start_server(&ctx_deny, ServerConfig::default()).await;
-  acl::register(&ctx_deny, deny_v4).unwrap();
-  srv_deny.get(&ctx_deny, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
-  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
-    let resp = send(&srv_deny, TestRequest::get("/check").header("host", host)).await;
-    assert_eq!(resp.status, 404, "live HTTP request with Host {host:?} must be denied by IPv4 deny_hosts");
+  for (host, ok) in [("127.0.0.1", true), ("127.0.0.1:3000", true), ("[::ffff:127.0.0.1]:8080", true), ("10.0.0.1", false), ("::1", false)] {
+    assert_eq!(allow_mapped.allows_host(host), ok, "allow_mapped={host:?}");
   }
-  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 200);
-  assert_eq!(send(&srv_deny, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
-  ctx_deny.fiber().dispose().await.unwrap();
 
-  // Live HTTP integration through acl::register: IPv4 allowed_hosts accepts mapped IPv6 Host headers
-  let ctx_allow = Context::new();
-  let srv_allow = start_server(&ctx_allow, ServerConfig::default()).await;
-  acl::register(&ctx_allow, allow_v4).unwrap();
-  srv_allow.get(&ctx_allow, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
-  for host in ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"] {
-    let resp = send(&srv_allow, TestRequest::get("/check").header("host", host)).await;
-    assert_eq!(resp.status, 200, "live HTTP request with Host {host:?} must be allowed by IPv4 allowed_hosts");
+  let live_mapped = ["[::ffff:127.0.0.1]", "[::ffff:127.0.0.1]:8080", "[::ffff:7f00:1]:8080", "[0:0:0:0:0:ffff:7f00:1]"];
+  for (cfg, checks) in [
+    (deny_v4, vec![(live_mapped[0], 404), (live_mapped[1], 404), (live_mapped[2], 404), (live_mapped[3], 404), ("[::1]:8080", 200), ("10.0.0.1:8080", 200)]),
+    (allow_v4, vec![(live_mapped[0], 200), (live_mapped[1], 200), (live_mapped[2], 200), (live_mapped[3], 200), ("[::ffff:10.0.0.1]:8080", 404), ("[::1]:8080", 404)]),
+    (deny_mapped, vec![("127.0.0.1:8080", 404), ("10.0.0.1:8080", 200)]),
+  ] {
+    let ctx = Context::new();
+    let srv = start_server(&ctx, ServerConfig::default()).await;
+    acl::register(&ctx, cfg).unwrap();
+    ok_route(&srv, &ctx, "/check");
+    for (host, expected) in checks {
+      assert_eq!(send(&srv, TestRequest::get("/check").header("host", host)).await.status, expected, "host={host:?}");
+    }
+    ctx.fiber().dispose().await.unwrap();
   }
-  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::ffff:10.0.0.1]:8080")).await.status, 404);
-  assert_eq!(send(&srv_allow, TestRequest::get("/check").header("host", "[::1]:8080")).await.status, 404);
-  ctx_allow.fiber().dispose().await.unwrap();
-
-  // Live HTTP integration through acl::register: mapped IPv6 deny_hosts rejects IPv4 Host headers
-  let ctx_sym = Context::new();
-  let srv_sym = start_server(&ctx_sym, ServerConfig::default()).await;
-  acl::register(&ctx_sym, deny_mapped).unwrap();
-  srv_sym.get(&ctx_sym, "/check", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
-
-  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "127.0.0.1:8080")).await.status, 404);
-  assert_eq!(send(&srv_sym, TestRequest::get("/check").header("host", "10.0.0.1:8080")).await.status, 200);
-  ctx_sym.fiber().dispose().await.unwrap();
 }
 
 #[cfg(feature = "acl")]
@@ -335,28 +283,26 @@ async fn acl_blocks_disallowed_hosts_on_fallbacks_and_health_routes_and_route_ch
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   acl::register(&ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec![] }).unwrap();
-  server.get(&ctx, "/explicit", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "explicit-ok"))) })), RouteOptions::new()).unwrap();
-  server.get(&ctx, "/healthz", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "health-ok"))) })), RouteOptions::new()).unwrap();
-  server.get(&ctx, "/readyz", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "internal-db-canary"))) })), RouteOptions::new()).unwrap();
+  for (path, body) in [("/explicit", "explicit-ok"), ("/healthz", "health-ok"), ("/readyz", "internal-db-canary")] {
+    server
+      .get_async(&ctx, path, move |_, res| async move {
+        res.text(body);
+        Ok(())
+      })
+      .unwrap();
+  }
   server.prefix_fallback(&ctx, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "API_FALLBACK_CANARY"))) })), RouteOptions::new()).unwrap();
   server.fallback(&ctx, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "FALLBACK_CANARY"))) }))).unwrap();
 
   for (method, path) in [("GET", "/explicit"), ("POST", "/explicit"), ("GET", "/unmatched"), ("GET", "/api/unmatched"), ("GET", "/healthz"), ("GET", "/readyz")] {
     let resp = send(&server, TestRequest::new(method, path).header("host", "evil.example")).await;
-    assert_eq!(resp.status, 404, "{method} {path} with disallowed host must return 404");
-    assert!(resp.headers().get("allow").is_none(), "{method} {path} must not leak Allow header");
+    assert_eq!((resp.status, resp.header("allow")), (404, None), "{method} {path}");
     let body = resp.text();
-    assert!(!body.contains("FALLBACK_CANARY"));
-    assert!(!body.contains("API_FALLBACK_CANARY"));
-    assert!(!body.contains("internal-db-canary"));
+    assert!(!body.contains("FALLBACK_CANARY") && !body.contains("API_FALLBACK_CANARY") && !body.contains("internal-db-canary"));
   }
-
-  assert_eq!(send(&server, TestRequest::get("/explicit").header("host", "app.example")).await.text(), "explicit-ok");
-  assert_eq!(send(&server, TestRequest::get("/healthz").header("host", "app.example")).await.text(), "health-ok");
-  assert_eq!(send(&server, TestRequest::get("/readyz").header("host", "app.example")).await.text(), "internal-db-canary");
-  assert_eq!(send(&server, TestRequest::get("/api/unmatched").header("host", "app.example")).await.text(), "API_FALLBACK_CANARY");
-  assert_eq!(send(&server, TestRequest::get("/unmatched").header("host", "app.example")).await.text(), "FALLBACK_CANARY");
-
+  for (path, expected) in [("/explicit", "explicit-ok"), ("/healthz", "health-ok"), ("/readyz", "internal-db-canary"), ("/api/unmatched", "API_FALLBACK_CANARY"), ("/unmatched", "FALLBACK_CANARY")] {
+    assert_eq!(send(&server, TestRequest::get(path).header("host", "app.example")).await.text(), expected);
+  }
   ctx.fiber().dispose().await.unwrap();
 
   let ctx2 = Context::new();
@@ -378,17 +324,12 @@ async fn acl_blocks_disallowed_hosts_on_fallbacks_and_health_routes_and_route_ch
   server2.fallback(&ctx2, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "root-fb"))) }))).unwrap();
 
   let normal = send(&server2, TestRequest::get("/api/miss")).await;
-  assert_eq!(normal.status, 200);
-  assert_eq!(normal.text(), "api-fb");
-
+  assert_eq!((normal.status, normal.text().as_str()), (200, "api-fb"));
   let skipped_api = send(&server2, TestRequest::get("/api/miss").header("x-skip-api", "1")).await;
-  assert_eq!(skipped_api.status, 200);
-  assert_eq!(skipped_api.text(), "root-fb");
-
+  assert_eq!((skipped_api.status, skipped_api.text().as_str()), (200, "root-fb"));
   let skipped_all = send(&server2, TestRequest::get("/api/miss").header("x-skip-all", "1")).await;
   assert_eq!(skipped_all.status, 404);
   assert!(!skipped_all.text().contains("fb"));
-
   ctx2.fiber().dispose().await.unwrap();
 }
 
@@ -398,17 +339,13 @@ fn forwarded_ip_range_and_trust_proxy() {
   use cordis_server::forwarded::{IpRange, TrustProxyConfig};
   use std::net::IpAddr;
 
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
   let r = IpRange::parse("10.0.0.0/8").unwrap();
-  assert!(r.contains("10.1.2.3".parse::<IpAddr>().unwrap()));
-  assert!(!r.contains("192.168.1.1".parse::<IpAddr>().unwrap()));
-  assert!(r.contains("::ffff:10.0.0.5".parse::<IpAddr>().unwrap()));
+  assert!(r.contains(ip("10.1.2.3")) && !r.contains(ip("192.168.1.1")) && r.contains(ip("::ffff:10.0.0.5")));
 
   let cfg = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]);
-  let resolved = cfg.resolve_client_ip("127.0.0.1".parse().unwrap(), Some("203.0.113.9, 10.0.0.2"));
-  assert_eq!(resolved, "203.0.113.9".parse::<IpAddr>().unwrap());
-
-  let untrusted = TrustProxyConfig::None.resolve_client_ip("127.0.0.1".parse().unwrap(), Some("203.0.113.9"));
-  assert_eq!(untrusted, "127.0.0.1".parse::<IpAddr>().unwrap());
+  assert_eq!(cfg.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, 10.0.0.2")), ip("203.0.113.9"));
+  assert_eq!(TrustProxyConfig::None.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9")), ip("127.0.0.1"));
 }
 
 #[cfg(feature = "forwarded")]
@@ -418,84 +355,75 @@ fn trust_proxy_matcher_cidr_edge_prefixes_and_ipv4_mapped_v6() {
   use std::net::IpAddr;
 
   let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+  let check_cases = |ranges: &[&str], cases: &[(&str, &str, &str)]| {
+    let m = TrustProxyConfig::Ranges(ranges.iter().map(|&s| s.into()).collect()).compile();
+    for &(peer, xff, expected) in cases {
+      assert_eq!(m.resolve_client_ip(ip(peer), Some(xff)), ip(expected), "ranges={ranges:?} peer={peer} xff={xff}");
+    }
+  };
 
-  let exact_v4 = TrustProxyConfig::Ranges(vec!["198.51.100.42/32".into(), "203.0.113.7".into(), "10.9.8.7/24".into()]).compile();
-  assert_eq!(exact_v4.resolve_client_ip(ip("198.51.100.42"), Some("1.2.3.4")), ip("1.2.3.4"));
-  assert_eq!(exact_v4.resolve_client_ip(ip("198.51.100.43"), Some("1.2.3.4")), ip("198.51.100.43"));
-  assert_eq!(exact_v4.resolve_client_ip(ip("203.0.113.7"), Some("1.2.3.4")), ip("1.2.3.4"));
-  assert_eq!(exact_v4.resolve_client_ip(ip("10.9.8.250"), Some("1.2.3.4")), ip("1.2.3.4"));
-  assert_eq!(exact_v4.resolve_client_ip(ip("10.9.9.1"), Some("1.2.3.4")), ip("10.9.9.1"));
-  assert_eq!(exact_v4.resolve_client_ip(ip("::ffff:198.51.100.42"), Some("1.2.3.4")), ip("1.2.3.4"));
+  check_cases(
+    &["198.51.100.42/32", "203.0.113.7", "10.9.8.7/24"],
+    &[
+      ("198.51.100.42", "1.2.3.4", "1.2.3.4"),
+      ("198.51.100.43", "1.2.3.4", "198.51.100.43"),
+      ("203.0.113.7", "1.2.3.4", "1.2.3.4"),
+      ("10.9.8.250", "1.2.3.4", "1.2.3.4"),
+      ("10.9.9.1", "1.2.3.4", "10.9.9.1"),
+      ("::ffff:198.51.100.42", "1.2.3.4", "1.2.3.4"),
+    ],
+  );
+  check_cases(
+    &["2001:db8::1/128", "2001:db8::2", "2001:db8:abcd::ffff/48"],
+    &[
+      ("2001:db8::1", "198.51.100.9", "198.51.100.9"),
+      ("2001:db8::3", "198.51.100.9", "2001:db8::3"),
+      ("2001:db8::2", "198.51.100.9", "198.51.100.9"),
+      ("2001:db8:abcd:9999::1", "198.51.100.9", "198.51.100.9"),
+      ("2001:db8:abce::1", "198.51.100.9", "2001:db8:abce::1"),
+    ],
+  );
+  check_cases(&["0.0.0.0/0"], &[("198.51.100.1", "2001:db8::99, 10.0.0.1", "2001:db8::99"), ("::ffff:198.51.100.1", "2001:db8::99", "2001:db8::99"), ("2001:db8::1", "198.51.100.9", "2001:db8::1")]);
+  check_cases(&["::/0"], &[("2001:db8::1", "198.51.100.9, 2001:db8::2", "198.51.100.9"), ("198.51.100.1", "1.2.3.4", "198.51.100.1"), ("::ffff:198.51.100.1", "1.2.3.4", "198.51.100.1")]);
 
-  let exact_v6 = TrustProxyConfig::Ranges(vec!["2001:db8::1/128".into(), "2001:db8::2".into(), "2001:db8:abcd::ffff/48".into()]).compile();
-  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("198.51.100.9"));
-  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::3"), Some("198.51.100.9")), ip("2001:db8::3"));
-  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8::2"), Some("198.51.100.9")), ip("198.51.100.9"));
-  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8:abcd:9999::1"), Some("198.51.100.9")), ip("198.51.100.9"));
-  assert_eq!(exact_v6.resolve_client_ip(ip("2001:db8:abce::1"), Some("198.51.100.9")), ip("2001:db8:abce::1"));
-
-  let all_v4 = TrustProxyConfig::Ranges(vec!["0.0.0.0/0".into()]).compile();
-  assert_eq!(all_v4.resolve_client_ip(ip("198.51.100.1"), Some("2001:db8::99, 10.0.0.1")), ip("2001:db8::99"));
-  assert_eq!(all_v4.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
-  assert_eq!(all_v4.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("2001:db8::1"));
-
-  let all_v6 = TrustProxyConfig::Ranges(vec!["::/0".into()]).compile();
-  assert_eq!(all_v6.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9, 2001:db8::2")), ip("198.51.100.9"));
-  assert_eq!(all_v6.resolve_client_ip(ip("198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
-  assert_eq!(all_v6.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("1.2.3.4")), ip("198.51.100.1"));
-
-  let mapped_104 = IpRange::parse("::ffff:10.0.0.0/104").expect("valid /104 mapped CIDR");
+  let mapped_104 = IpRange::parse("::ffff:10.0.0.0/104").unwrap();
   assert_eq!(mapped_104, IpRange::parse("10.0.0.0/8").unwrap());
-  assert!(mapped_104.contains(ip("10.1.2.3")));
-  assert!(mapped_104.contains(ip("::ffff:10.1.2.3")));
-  assert!(!mapped_104.contains(ip("11.0.0.1")));
-  assert!(!mapped_104.contains(ip("2001:db8::1")));
-  let mapped_104_matcher = TrustProxyConfig::Ranges(vec!["::ffff:10.0.0.0/104".into()]).compile();
-  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("10.1.2.3"), Some("1.2.3.4")), ip("1.2.3.4"));
-  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("::ffff:10.1.2.3"), Some("1.2.3.4")), ip("1.2.3.4"));
-  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("11.0.0.1"), Some("1.2.3.4")), ip("11.0.0.1"));
-  assert_eq!(mapped_104_matcher.resolve_client_ip(ip("2001:db8::1"), Some("1.2.3.4")), ip("2001:db8::1"));
+  assert!(mapped_104.contains(ip("10.1.2.3")) && mapped_104.contains(ip("::ffff:10.1.2.3")) && !mapped_104.contains(ip("11.0.0.1")) && !mapped_104.contains(ip("2001:db8::1")));
+  check_cases(
+    &["::ffff:10.0.0.0/104"],
+    &[("10.1.2.3", "1.2.3.4", "1.2.3.4"), ("::ffff:10.1.2.3", "1.2.3.4", "1.2.3.4"), ("11.0.0.1", "1.2.3.4", "11.0.0.1"), ("2001:db8::1", "1.2.3.4", "2001:db8::1")],
+  );
 
-  let mapped_128 = IpRange::parse("::ffff:127.0.0.1/128").expect("valid /128 mapped CIDR");
-  let mapped_bare = IpRange::parse("::ffff:127.0.0.1").expect("valid bare mapped IP");
+  let mapped_128 = IpRange::parse("::ffff:127.0.0.1/128").unwrap();
   assert_eq!(mapped_128, IpRange::parse("127.0.0.1/32").unwrap());
-  assert_eq!(mapped_bare, mapped_128);
+  assert_eq!(IpRange::parse("::ffff:127.0.0.1").unwrap(), mapped_128);
   for range_str in ["::ffff:127.0.0.1/128", "::ffff:127.0.0.1"] {
-    let matcher = TrustProxyConfig::Ranges(vec![range_str.into()]).compile();
-    assert_eq!(matcher.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4")), ip("1.2.3.4"));
-    assert_eq!(matcher.resolve_client_ip(ip("::ffff:127.0.0.1"), Some("1.2.3.4")), ip("1.2.3.4"));
-    assert_eq!(matcher.resolve_client_ip(ip("127.0.0.2"), Some("1.2.3.4")), ip("127.0.0.2"));
+    check_cases(&[range_str], &[("127.0.0.1", "1.2.3.4", "1.2.3.4"), ("::ffff:127.0.0.1", "1.2.3.4", "1.2.3.4"), ("127.0.0.2", "1.2.3.4", "127.0.0.2")]);
   }
 
-  let mapped_96 = IpRange::parse("::ffff:0.0.0.0/96").expect("valid /96 mapped CIDR");
+  let mapped_96 = IpRange::parse("::ffff:0.0.0.0/96").unwrap();
   assert_eq!(mapped_96, IpRange::parse("0.0.0.0/0").unwrap());
-  assert!(mapped_96.contains(ip("198.51.100.1")));
-  assert!(mapped_96.contains(ip("::ffff:198.51.100.1")));
-  assert!(!mapped_96.contains(ip("2001:db8::1")));
-  let mapped_96_matcher = TrustProxyConfig::Ranges(vec!["::ffff:0.0.0.0/96".into()]).compile();
-  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
-  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("::ffff:198.51.100.1"), Some("2001:db8::99")), ip("2001:db8::99"));
-  assert_eq!(mapped_96_matcher.resolve_client_ip(ip("2001:db8::1"), Some("198.51.100.9")), ip("2001:db8::1"));
+  assert!(mapped_96.contains(ip("198.51.100.1")) && mapped_96.contains(ip("::ffff:198.51.100.1")) && !mapped_96.contains(ip("2001:db8::1")));
+  check_cases(&["::ffff:0.0.0.0/96"], &[("198.51.100.1", "2001:db8::99", "2001:db8::99"), ("::ffff:198.51.100.1", "2001:db8::99", "2001:db8::99"), ("2001:db8::1", "198.51.100.9", "2001:db8::1")]);
 
-  let mapped_8 = IpRange::parse("::ffff:10.0.0.0/8").expect("valid /8 mapped CIDR");
+  let mapped_8 = IpRange::parse("::ffff:10.0.0.0/8").unwrap();
   assert_eq!(mapped_8, IpRange::parse("::/8").unwrap());
-  assert!(!mapped_8.contains(ip("10.0.0.1")));
-  assert!(!mapped_8.contains(ip("1.2.3.4")));
-  assert!(!mapped_8.contains(ip("::ffff:10.0.0.1")));
-  assert!(mapped_8.contains(ip("::1")));
-  assert!(mapped_8.contains(ip("00ff::1")));
-  assert!(!mapped_8.contains(ip("0100::1")));
-  let mapped_8_matcher = TrustProxyConfig::Ranges(vec!["::ffff:10.0.0.0/8".into()]).compile();
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("10.0.0.1"), Some("198.51.100.9")), ip("10.0.0.1"));
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("1.2.3.4"), Some("198.51.100.9")), ip("1.2.3.4"));
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("::ffff:10.0.0.1"), Some("198.51.100.9")), ip("10.0.0.1"));
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("::1"), Some("198.51.100.9")), ip("198.51.100.9"));
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("00ff::1"), Some("198.51.100.9")), ip("198.51.100.9"));
-  assert_eq!(mapped_8_matcher.resolve_client_ip(ip("0100::1"), Some("198.51.100.9")), ip("0100::1"));
+  assert!(!mapped_8.contains(ip("10.0.0.1")) && !mapped_8.contains(ip("1.2.3.4")) && !mapped_8.contains(ip("::ffff:10.0.0.1")));
+  assert!(mapped_8.contains(ip("::1")) && mapped_8.contains(ip("00ff::1")) && !mapped_8.contains(ip("0100::1")));
+  check_cases(
+    &["::ffff:10.0.0.0/8"],
+    &[
+      ("10.0.0.1", "198.51.100.9", "10.0.0.1"),
+      ("1.2.3.4", "198.51.100.9", "1.2.3.4"),
+      ("::ffff:10.0.0.1", "198.51.100.9", "10.0.0.1"),
+      ("::1", "198.51.100.9", "198.51.100.9"),
+      ("00ff::1", "198.51.100.9", "198.51.100.9"),
+      ("0100::1", "198.51.100.9", "0100::1"),
+    ],
+  );
 
   assert_eq!(IpRange::parse("::ffff:10.0.0.0/129"), None);
-  let invalid = TrustProxyConfig::Ranges(vec!["not-an-ip".into(), "10.0.0.0/33".into(), "::1/129".into(), "::ffff:10.0.0.0/129".into()]).compile();
-  assert_eq!(invalid.resolve_client_ip(ip("10.0.0.1"), Some("1.2.3.4")), ip("10.0.0.1"));
+  check_cases(&["not-an-ip", "10.0.0.0/33", "::1/129", "::ffff:10.0.0.0/129"], &[("10.0.0.1", "1.2.3.4", "10.0.0.1")]);
 }
 
 #[cfg(feature = "forwarded")]
@@ -505,32 +433,33 @@ fn trust_proxy_matcher_presets_loopback_linklocal_and_uniquelocal() {
   use std::net::IpAddr;
 
   let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-
-  let loopback = TrustProxyConfig::Ranges(vec!["LoopBack".into()]).compile();
-  assert_eq!(loopback.resolve_client_ip(ip("127.0.0.1"), Some("198.51.100.5")), ip("198.51.100.5"));
-  assert_eq!(loopback.resolve_client_ip(ip("127.255.255.254"), Some("198.51.100.5")), ip("198.51.100.5"));
-  assert_eq!(loopback.resolve_client_ip(ip("::1"), Some("198.51.100.5")), ip("198.51.100.5"));
-  assert_eq!(loopback.resolve_client_ip(ip("128.0.0.1"), Some("198.51.100.5")), ip("128.0.0.1"));
-  assert_eq!(loopback.resolve_client_ip(ip("::2"), Some("198.51.100.5")), ip("::2"));
-
-  let linklocal = TrustProxyConfig::Ranges(vec!["LINKLOCAL".into()]).compile();
-  assert_eq!(linklocal.resolve_client_ip(ip("169.254.0.1"), Some("198.51.100.6")), ip("198.51.100.6"));
-  assert_eq!(linklocal.resolve_client_ip(ip("169.254.255.254"), Some("198.51.100.6")), ip("198.51.100.6"));
-  assert_eq!(linklocal.resolve_client_ip(ip("169.255.0.1"), Some("198.51.100.6")), ip("169.255.0.1"));
-  assert_eq!(linklocal.resolve_client_ip(ip("fe80::1"), Some("198.51.100.6")), ip("198.51.100.6"));
-  assert_eq!(linklocal.resolve_client_ip(ip("febf:ffff::1"), Some("198.51.100.6")), ip("198.51.100.6"));
-  assert_eq!(linklocal.resolve_client_ip(ip("fec0::1"), Some("198.51.100.6")), ip("fec0::1"));
-
-  let uniquelocal = TrustProxyConfig::Ranges(vec!["UniqueLocal".into()]).compile();
-  assert_eq!(uniquelocal.resolve_client_ip(ip("10.0.0.1"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("172.16.0.1"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("172.31.255.254"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("172.32.0.1"), Some("198.51.100.7")), ip("172.32.0.1"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("192.168.1.1"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("192.169.1.1"), Some("198.51.100.7")), ip("192.169.1.1"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("fc00::1"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("fdff::1"), Some("198.51.100.7")), ip("198.51.100.7"));
-  assert_eq!(uniquelocal.resolve_client_ip(ip("fe00::1"), Some("198.51.100.7")), ip("fe00::1"));
+  type PresetCase<'a> = (&'a str, &'a str, &'a [(&'a str, bool)]);
+  let presets: &[PresetCase<'_>] = &[
+    ("LoopBack", "198.51.100.5", &[("127.0.0.1", true), ("127.255.255.254", true), ("::1", true), ("128.0.0.1", false), ("::2", false)]),
+    ("LINKLOCAL", "198.51.100.6", &[("169.254.0.1", true), ("169.254.255.254", true), ("169.255.0.1", false), ("fe80::1", true), ("febf:ffff::1", true), ("fec0::1", false)]),
+    (
+      "UniqueLocal",
+      "198.51.100.7",
+      &[
+        ("10.0.0.1", true),
+        ("172.16.0.1", true),
+        ("172.31.255.254", true),
+        ("172.32.0.1", false),
+        ("192.168.1.1", true),
+        ("192.169.1.1", false),
+        ("fc00::1", true),
+        ("fdff::1", true),
+        ("fe00::1", false),
+      ],
+    ),
+  ];
+  for &(preset, client, cases) in presets {
+    let m = TrustProxyConfig::Ranges(vec![preset.into()]).compile();
+    for &(peer, trusted) in cases {
+      let expected = if trusted { client } else { peer };
+      assert_eq!(m.resolve_client_ip(ip(peer), Some(client)), ip(expected), "preset={preset} peer={peer}");
+    }
+  }
 }
 
 #[cfg(feature = "forwarded")]
@@ -546,9 +475,7 @@ fn trust_proxy_matcher_large_rule_set_o1_lookup() {
     }
   }
   for i in 0..1_000u32 {
-    let c = (i / 250) as u8;
-    let d = (i % 250) as u8;
-    rules.push(format!("198.18.{c}.{d}/32"));
+    rules.push(format!("198.18.{}.{}/32", (i / 250) as u8, (i % 250) as u8));
   }
   for i in 0..1_000u16 {
     rules.push(format!("2001:db8:{i:x}::/48"));
@@ -559,23 +486,19 @@ fn trust_proxy_matcher_large_rule_set_o1_lookup() {
 
   for b in [0u8, 7, 15] {
     for c in [0u8, 128, 255] {
-      let peer = IpAddr::V4(Ipv4Addr::new(100, b, c, 42));
-      assert_eq!(matcher.resolve_client_ip(peer, Some("203.0.113.200")), client_ip);
+      assert_eq!(matcher.resolve_client_ip(IpAddr::V4(Ipv4Addr::new(100, b, c, 42)), Some("203.0.113.200")), client_ip);
     }
   }
   let miss_v4 = IpAddr::V4(Ipv4Addr::new(100, 16, 0, 1));
   assert_eq!(matcher.resolve_client_ip(miss_v4, Some("203.0.113.200")), miss_v4);
-
-  let exact_hit = IpAddr::V4(Ipv4Addr::new(198, 18, 3, 249));
+  assert_eq!(matcher.resolve_client_ip(IpAddr::V4(Ipv4Addr::new(198, 18, 3, 249)), Some("203.0.113.200")), client_ip);
   let exact_miss = IpAddr::V4(Ipv4Addr::new(198, 18, 3, 250));
-  assert_eq!(matcher.resolve_client_ip(exact_hit, Some("203.0.113.200")), client_ip);
   assert_eq!(matcher.resolve_client_ip(exact_miss, Some("203.0.113.200")), exact_miss);
 
   let v6_hit = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 999, 0x1234, 0, 0, 0, 1));
   let v6_miss = IpAddr::V6(Ipv6Addr::new(0x2001, 0x0db8, 1000, 0, 0, 0, 0, 1));
   assert_eq!(matcher.resolve_client_ip(v6_hit, Some("203.0.113.200")), client_ip);
   assert_eq!(matcher.resolve_client_ip(v6_miss, Some("203.0.113.200")), v6_miss);
-
   assert_eq!(matcher.resolve_client_ip(v6_hit, Some("203.0.113.200, 198.18.0.1, 100.15.255.9")), client_ip);
 }
 
@@ -590,32 +513,37 @@ fn precompiled_acl_and_trust_proxy_matchers_and_serde_schemas() {
     allowed_hosts: Some(AllowedHosts::List(vec!["api.example.com".into(), "*.svc.example.com.".into(), "[2001:0db8::1]:8443".into(), "127.0.0.1:3000".into()])),
     deny_hosts: vec!["admin.svc.example.com".into(), "*.blocked.svc.example.com".into()],
   };
-  let acl_json = serde_json::to_string(&acl_cfg).unwrap();
-  let acl_roundtrip: AclConfig = serde_json::from_str(&acl_json).unwrap();
-  assert_eq!(acl_roundtrip, acl_cfg);
+  assert_eq!(serde_json::from_str::<AclConfig>(&serde_json::to_string(&acl_cfg).unwrap()).unwrap(), acl_cfg);
 
   let acl_matcher = acl_cfg.compile();
-  assert!(acl_matcher.allows_host("API.EXAMPLE.COM:443"));
-  assert!(acl_matcher.allows_host("api.example.com."));
-  assert!(acl_matcher.allows_host("v1.svc.example.com"));
-  assert!(acl_matcher.allows_host("[2001:db8::1]:443"));
-  assert!(acl_matcher.allows_host("2001:db8::1"));
-  assert!(acl_matcher.allows_host("127.0.0.1:8080"));
-  assert!(!acl_matcher.allows_host("svc.example.com"));
-  assert!(!acl_matcher.allows_host("admin.svc.example.com"));
-  assert!(!acl_matcher.allows_host("x.blocked.svc.example.com"));
-  assert!(!acl_matcher.allows_host("unlisted.example.com"));
+  for (host, ok) in [
+    ("API.EXAMPLE.COM:443", true),
+    ("api.example.com.", true),
+    ("v1.svc.example.com", true),
+    ("[2001:db8::1]:443", true),
+    ("2001:db8::1", true),
+    ("127.0.0.1:8080", true),
+    ("svc.example.com", false),
+    ("admin.svc.example.com", false),
+    ("x.blocked.svc.example.com", false),
+    ("unlisted.example.com", false),
+  ] {
+    assert_eq!(acl_matcher.allows_host(host), ok, "host={host:?}");
+  }
 
   let tp_cfg = TrustProxyConfig::Ranges(vec!["LoopBack".into(), "linklocal".into(), "uniquelocal".into(), "2001:db8:abcd::/48".into()]);
-  let tp_json = serde_json::to_string(&tp_cfg).unwrap();
-  let tp_roundtrip: TrustProxyConfig = serde_json::from_str(&tp_json).unwrap();
-  assert_eq!(tp_roundtrip, tp_cfg);
+  assert_eq!(serde_json::from_str::<TrustProxyConfig>(&serde_json::to_string(&tp_cfg).unwrap()).unwrap(), tp_cfg);
 
+  let ip = |s: &str| s.parse::<IpAddr>().unwrap();
   let tp_matcher = tp_cfg.compile();
-  assert_eq!(tp_matcher.resolve_client_ip("127.0.0.1".parse().unwrap(), Some("198.51.100.7, 10.2.3.4, 172.16.0.9, 192.168.1.5")), "198.51.100.7".parse::<IpAddr>().unwrap());
-  assert_eq!(tp_matcher.resolve_client_ip("::1".parse().unwrap(), Some("2606:2800:220:1::1, 2001:db8:abcd::5, fd12:3456::1, fe80::1")), "2606:2800:220:1::1".parse::<IpAddr>().unwrap());
-  assert_eq!(tp_matcher.resolve_client_ip("169.254.10.20".parse().unwrap(), Some("203.0.113.42")), "203.0.113.42".parse::<IpAddr>().unwrap());
-  assert_eq!(tp_matcher.resolve_client_ip("203.0.113.5".parse().unwrap(), Some("198.51.100.99")), "203.0.113.5".parse::<IpAddr>().unwrap());
+  for (peer, xff, expected) in [
+    ("127.0.0.1", "198.51.100.7, 10.2.3.4, 172.16.0.9, 192.168.1.5", "198.51.100.7"),
+    ("::1", "2606:2800:220:1::1, 2001:db8:abcd::5, fd12:3456::1, fe80::1", "2606:2800:220:1::1"),
+    ("169.254.10.20", "203.0.113.42", "203.0.113.42"),
+    ("203.0.113.5", "198.51.100.99", "203.0.113.5"),
+  ] {
+    assert_eq!(tp_matcher.resolve_client_ip(ip(peer), Some(xff)), ip(expected));
+  }
 }
 
 #[cfg(all(feature = "acl", feature = "cors", feature = "forwarded"))]
@@ -625,17 +553,9 @@ async fn tagged_serde_roundtrips_json_and_postcard_for_acl_cors_and_trust_proxy(
   use cordis_server::cors::{self, CorsConfig, OriginPolicy};
   use cordis_server::forwarded::TrustProxyConfig;
 
-  fn assert_roundtrip<T>(val: &T)
-  where
-    T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug,
-  {
-    let json = serde_json::to_string(val).unwrap();
-    let from_json: T = serde_json::from_str(&json).unwrap();
-    assert_eq!(&from_json, val, "JSON round-trip mismatch for {json}");
-
-    let bin = postcard::to_allocvec(val).unwrap();
-    let from_bin: T = postcard::from_bytes(&bin).unwrap();
-    assert_eq!(&from_bin, val, "postcard round-trip mismatch");
+  fn assert_roundtrip<T: serde::Serialize + serde::de::DeserializeOwned + PartialEq + std::fmt::Debug>(val: &T) {
+    assert_eq!(&serde_json::from_str::<T>(&serde_json::to_string(val).unwrap()).unwrap(), val);
+    assert_eq!(&postcard::from_bytes::<T>(&postcard::to_allocvec(val).unwrap()).unwrap(), val);
   }
 
   let acl_none = AclConfig { allowed_hosts: None, deny_hosts: vec![] };
@@ -649,29 +569,21 @@ async fn tagged_serde_roundtrips_json_and_postcard_for_acl_cors_and_trust_proxy(
   for origin in [OriginPolicy::Any, OriginPolicy::Reflect, OriginPolicy::Exact("https://app.example".into()), OriginPolicy::List(vec!["https://a.example".into(), "https://b.example".into()])] {
     assert_roundtrip(&origin);
   }
-
   for tp in [TrustProxyConfig::None, TrustProxyConfig::All(true), TrustProxyConfig::All(false), TrustProxyConfig::Hops(2), TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()])] {
     assert_roundtrip(&tp);
   }
 
   let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
-  let cors_json = serde_json::to_string(&cors_cfg).unwrap();
-  let cors_from_json: CorsConfig = serde_json::from_str(&cors_json).unwrap();
-  assert_eq!(cors_from_json, cors_cfg);
-  let cors_bin = postcard::to_allocvec(&cors_cfg).unwrap();
-  let cors_from_bin: CorsConfig = postcard::from_bytes(&cors_bin).unwrap();
-  assert_eq!(cors_from_bin, cors_cfg);
+  assert_roundtrip(&cors_cfg);
+  let cors_from_bin: CorsConfig = postcard::from_bytes(&postcard::to_allocvec(&cors_cfg).unwrap()).unwrap();
 
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   cors::register(&ctx, cors_from_bin).unwrap();
-  server.get(&ctx, "/reflect", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/reflect");
 
   let resp = send(&server, TestRequest::get("/reflect").header("origin", "https://browser.example")).await;
-  assert_eq!(resp.status, 200);
-  assert_eq!(resp.headers().get("access-control-allow-origin").as_deref(), Some("https://browser.example"));
-  assert_eq!(resp.headers().get("access-control-allow-credentials").as_deref(), Some("true"));
-
+  assert_eq!((resp.status, resp.header("access-control-allow-origin").as_deref(), resp.header("access-control-allow-credentials").as_deref()), (200, Some("https://browser.example"), Some("true")));
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -683,19 +595,14 @@ async fn rate_limit_enforces_quota_and_headers() {
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, ..RateLimitConfig::default() }).unwrap();
-  server.get(&ctx, "/rl", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/rl");
 
   let r1 = send(&server, TestRequest::get("/rl")).await;
-  assert_eq!(r1.status, 200);
-  assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
-
+  assert_eq!((r1.status, r1.header("x-ratelimit-remaining").as_deref()), (200, Some("1")));
   let r2 = send(&server, TestRequest::get("/rl")).await;
-  assert_eq!(r2.status, 200);
-  assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
-
+  assert_eq!((r2.status, r2.header("x-ratelimit-remaining").as_deref()), (200, Some("0")));
   let r3 = send(&server, TestRequest::get("/rl")).await;
-  assert_eq!(r3.status, 429);
-  assert!(r3.headers().has("retry-after"));
+  assert_eq!((r3.status, r3.headers().has("retry-after")), (429, true));
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -708,11 +615,9 @@ async fn rate_limit_store_prunes_expired_front_keys_before_eviction() {
 
   let t0 = Instant::now();
   let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 40, max_keys: 64, ..RateLimitConfig::default() });
-
   for i in 0..128 {
     assert!(store.check_at(&format!("old-{i}"), t0).allowed);
   }
-
   let t1 = t0 + Duration::from_millis(25);
   assert!(store.check_at("active-client", t1).allowed);
   assert!(!store.check_at("active-client", t1).allowed);
@@ -721,11 +626,8 @@ async fn rate_limit_store_prunes_expired_front_keys_before_eviction() {
   for i in 0..16 {
     assert!(store.check_at(&format!("new-{i}"), t2).allowed);
   }
-
   assert!(!store.check_at("active-client", t2).allowed);
-
-  let t3 = t0 + Duration::from_millis(65);
-  assert!(store.check_at("active-client", t3).allowed);
+  assert!(store.check_at("active-client", t0 + Duration::from_millis(65)).allowed);
 }
 
 #[cfg(feature = "rate-limit")]
@@ -734,44 +636,26 @@ async fn rate_limit_store_saturation_eviction_and_expiry_reset() {
   use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
 
   let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() });
-
   let r1 = store.check("hot-client");
-  assert!(r1.allowed);
-  assert_eq!(r1.limit, 2);
-  assert_eq!(r1.remaining, 1);
-  assert!(r1.reset_secs >= 1);
-
+  assert!(r1.allowed && r1.limit == 2 && r1.remaining == 1 && r1.reset_secs >= 1);
   let r2 = store.check("hot-client");
-  assert!(r2.allowed);
-  assert_eq!(r2.remaining, 0);
-
+  assert!(r2.allowed && r2.remaining == 0);
   let r3 = store.check("hot-client");
-  assert!(!r3.allowed);
-  assert_eq!(r3.remaining, 0);
+  assert!(!r3.allowed && r3.remaining == 0);
 
   for i in 0..512 {
     let key = format!("flood-client-{i}");
-    let first = store.check(&key);
-    assert!(first.allowed);
-    assert_eq!(first.remaining, 1);
-    let second = store.check(&key);
-    assert!(second.allowed);
-    assert_eq!(second.remaining, 0);
-    let third = store.check(&key);
-    assert!(!third.allowed);
+    let (a, b, c) = (store.check(&key), store.check(&key), store.check(&key));
+    assert!(a.allowed && a.remaining == 1 && b.allowed && b.remaining == 0 && !c.allowed);
   }
-
   let readmitted = store.check("hot-client");
-  assert!(readmitted.allowed);
-  assert_eq!(readmitted.remaining, 1);
+  assert!(readmitted.allowed && readmitted.remaining == 1);
 
   let t0 = std::time::Instant::now();
   let short_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 25, max_keys: 16, ..RateLimitConfig::default() });
-  assert!(short_store.check_at("ephemeral", t0).allowed);
-  assert!(!short_store.check_at("ephemeral", t0).allowed);
+  assert!(short_store.check_at("ephemeral", t0).allowed && !short_store.check_at("ephemeral", t0).allowed);
   let reset = short_store.check_at("ephemeral", t0 + Duration::from_millis(25));
-  assert!(reset.allowed);
-  assert_eq!(reset.remaining, 0);
+  assert!(reset.allowed && reset.remaining == 0);
 }
 
 #[cfg(feature = "rate-limit")]
@@ -787,11 +671,9 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
 
   let store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: BURST, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() }));
   let barrier = Arc::new(Barrier::new(THREADS));
-
   let handles: Vec<_> = (0..THREADS)
     .map(|_| {
-      let store = Arc::clone(&store);
-      let barrier = Arc::clone(&barrier);
+      let (store, barrier) = (Arc::clone(&store), Arc::clone(&barrier));
       std::thread::spawn(move || {
         barrier.wait();
         store.check("burst-hot-key")
@@ -800,92 +682,70 @@ async fn rate_limit_concurrent_burst_and_eviction_under_contention() {
     .collect();
 
   let mut allowed_remaining = BTreeSet::new();
-  let mut allowed_count = 0u64;
-  let mut rejected_count = 0u64;
+  let (mut allowed_count, mut rejected_count) = (0u64, 0u64);
   for h in handles {
-    let res = h.join().expect("burst worker thread");
-    assert_eq!(res.limit, BURST);
-    assert!(res.reset_secs >= 1);
+    let res = h.join().unwrap();
+    assert!(res.limit == BURST && res.reset_secs >= 1);
     if res.allowed {
       allowed_count += 1;
-      assert!(allowed_remaining.insert(res.remaining), "duplicate remaining value {} indicates race condition", res.remaining);
+      assert!(allowed_remaining.insert(res.remaining));
     } else {
       rejected_count += 1;
       assert_eq!(res.remaining, 0);
     }
   }
-  assert_eq!(allowed_count, BURST);
-  assert_eq!(rejected_count, THREADS as u64 - BURST);
-  assert_eq!(allowed_remaining, (0..BURST).collect::<BTreeSet<u64>>(), "allowed calls must observe exact remaining sequence 0..BURST");
+  assert_eq!((allowed_count, rejected_count), (BURST, THREADS as u64 - BURST));
+  assert_eq!(allowed_remaining, (0..BURST).collect::<BTreeSet<u64>>());
 
   let evict_store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() }));
-
   let canaries: Vec<String> = (0..8).map(|i| format!("canary-{i}")).collect();
   for key in &canaries {
-    assert!(evict_store.check(key).allowed);
-    assert!(evict_store.check(key).allowed);
-    assert!(!evict_store.check(key).allowed);
+    assert!(evict_store.check(key).allowed && evict_store.check(key).allowed && !evict_store.check(key).allowed);
   }
 
-  const FLOOD_THREADS: usize = 16;
-  const KEYS_PER_THREAD: usize = 64;
-  let flood_barrier = Arc::new(Barrier::new(FLOOD_THREADS));
-  let flood_handles: Vec<_> = (0..FLOOD_THREADS)
+  let flood_barrier = Arc::new(Barrier::new(16));
+  let flood_handles: Vec<_> = (0..16)
     .map(|tid| {
-      let store = Arc::clone(&evict_store);
-      let barrier = Arc::clone(&flood_barrier);
+      let (store, barrier) = (Arc::clone(&evict_store), Arc::clone(&flood_barrier));
       std::thread::spawn(move || {
         barrier.wait();
-        for k in 0..KEYS_PER_THREAD {
+        for k in 0..64 {
           let key = format!("flood-{tid}-{k}");
           for _ in 0..3 {
             let r = store.check(&key);
-            assert_eq!(r.limit, 2);
-            assert!(r.remaining <= 2);
-            assert!(r.reset_secs >= 1);
-            if !r.allowed {
-              assert_eq!(r.remaining, 0);
-            }
+            assert!(r.limit == 2 && r.remaining <= 2 && r.reset_secs >= 1 && (r.allowed || r.remaining == 0));
           }
         }
       })
     })
     .collect();
   for h in flood_handles {
-    h.join().expect("flood eviction thread");
+    h.join().unwrap();
   }
-
   for key in &canaries {
-    let readmitted = evict_store.check(key);
-    assert!(readmitted.allowed, "canary {key} should have been evicted by concurrent flood");
-    assert_eq!(readmitted.remaining, 1);
+    let r = evict_store.check(key);
+    assert!(r.allowed && r.remaining == 1, "canary {key} should be evicted");
   }
 
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 8, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() }).unwrap();
-  server.get(&ctx, "/burst", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/burst");
 
   let responses = join_all((0..24).map(|_| {
     let srv = server.clone();
     async move { send(&srv, TestRequest::get("/burst")).await }
   }))
   .await;
-
-  let ok_count = responses.iter().filter(|r| r.status == 200).count();
-  let limited_count = responses.iter().filter(|r| r.status == 429).count();
-  assert_eq!(ok_count, 8, "exactly 8 concurrent HTTP requests allowed");
-  assert_eq!(limited_count, 16, "remaining 16 concurrent HTTP requests must receive 429");
+  assert_eq!(responses.iter().filter(|r| r.status == 200).count(), 8);
+  assert_eq!(responses.iter().filter(|r| r.status == 429).count(), 16);
   for r in responses.iter().filter(|r| r.status == 429) {
-    assert!(r.headers().has("retry-after"));
-    assert_eq!(r.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
+    assert!(r.headers().has("retry-after") && r.header("x-ratelimit-remaining").as_deref() == Some("0"));
   }
 
   let t0 = std::time::Instant::now();
   let expiry_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 30, max_keys: 16, ..RateLimitConfig::default() });
-  assert!(expiry_store.check_at("win-key", t0).allowed);
-  assert!(!expiry_store.check_at("win-key", t0).allowed);
-  assert!(expiry_store.check_at("win-key", t0 + Duration::from_millis(30)).allowed);
+  assert!(expiry_store.check_at("win-key", t0).allowed && !expiry_store.check_at("win-key", t0).allowed && expiry_store.check_at("win-key", t0 + Duration::from_millis(30)).allowed);
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -898,19 +758,16 @@ async fn forwarded_malformed_xff_tokens_stop_traversal_and_prevent_rate_limit_by
   use std::net::IpAddr;
 
   let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-
   let hops2 = TrustProxyConfig::Hops(2).compile();
-  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, not-an-ip")), ip("127.0.0.1"));
-  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, ")), ip("127.0.0.1"));
-  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, not-an-ip, 10.0.0.2")), ip("10.0.0.2"));
-  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, , 10.0.0.2")), ip("10.0.0.2"));
-  assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some("not-an-ip")), ip("127.0.0.1"));
-
+  for (xff, expected) in
+    [("1.2.3.4, not-an-ip", "127.0.0.1"), ("1.2.3.4, ", "127.0.0.1"), ("1.2.3.4, not-an-ip, 10.0.0.2", "10.0.0.2"), ("1.2.3.4, , 10.0.0.2", "10.0.0.2"), ("not-an-ip", "127.0.0.1")]
+  {
+    assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(xff)), ip(expected));
+  }
   let ranges = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile();
-  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus")), ip("127.0.0.1"));
-  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus, 10.0.0.2")), ip("10.0.0.2"));
-  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("bogus, 198.51.100.7, 10.0.0.2")), ip("198.51.100.7"));
-
+  for (xff, expected) in [("1.2.3.4, bogus", "127.0.0.1"), ("1.2.3.4, bogus, 10.0.0.2", "10.0.0.2"), ("bogus, 198.51.100.7, 10.0.0.2", "198.51.100.7")] {
+    assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(xff)), ip(expected));
+  }
   let all = TrustProxyConfig::All(true).compile();
   assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus, 10.0.0.2")), ip("10.0.0.2"));
   assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some("1.2.3.4, bogus")), ip("127.0.0.1"));
@@ -918,25 +775,19 @@ async fn forwarded_malformed_xff_tokens_stop_traversal_and_prevent_rate_limit_by
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::Hops(2), ..RateLimitConfig::default() }).unwrap();
-  server.get(&ctx, "/limited", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/limited");
 
-  let r1 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.1, bogus")).await;
-  assert_eq!(r1.status, 200);
-  assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
-
-  let r2 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.2, invalid-token")).await;
-  assert_eq!(r2.status, 200);
-  assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
-
-  let r3 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "203.0.113.3, ")).await;
-  assert_eq!(r3.status, 429, "malformed XFF token must not allow spoofing a fresh IP to bypass rate_limit");
-
-  let t1 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.1, bogus, 10.0.0.2")).await;
-  assert_eq!(t1.status, 200);
-  let t2 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.2, bad-ip, 10.0.0.2")).await;
-  assert_eq!(t2.status, 200);
-  let t3 = send(&server, TestRequest::get("/limited").header("x-forwarded-for", "198.51.100.3, , 10.0.0.2")).await;
-  assert_eq!(t3.status, 429, "malformed XFF token before trusted hop must not allow spoofing a fresh IP");
+  for (xff, status, rem) in [
+    ("203.0.113.1, bogus", 200, Some("1")),
+    ("203.0.113.2, invalid-token", 200, Some("0")),
+    ("203.0.113.3, ", 429, Some("0")),
+    ("198.51.100.1, bogus, 10.0.0.2", 200, Some("1")),
+    ("198.51.100.2, bad-ip, 10.0.0.2", 200, Some("0")),
+    ("198.51.100.3, , 10.0.0.2", 429, Some("0")),
+  ] {
+    let r = send(&server, TestRequest::get("/limited").header("x-forwarded-for", xff)).await;
+    assert_eq!((r.status, r.header("x-ratelimit-remaining").as_deref()), (status, rem), "xff={xff}");
+  }
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -949,51 +800,31 @@ async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_t
   use std::net::IpAddr;
 
   let ip = |s: &str| s.parse::<IpAddr>().unwrap();
-
-  assert_eq!(parse_ip("[::1]"), Some(ip("::1")));
-  assert_eq!(parse_ip("[::1]:8080"), Some(ip("::1")));
-  assert_eq!(parse_ip("\"[::1]:443\""), Some(ip("::1")));
-  assert_eq!(parse_ip("[::ffff:10.0.0.2]:8080"), Some(ip("10.0.0.2")));
-
-  let malformed_tokens = ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80", "[::1][::2]", "[::1", "[]", "\"[::1]garbage\""];
-  for token in malformed_tokens {
-    assert_eq!(parse_ip(token), None, "expected malformed bracketed IPv6 token {token:?} to be rejected");
+  for (tok, expected) in [("[::1]", "::1"), ("[::1]:8080", "::1"), ("\"[::1]:443\"", "::1"), ("[::ffff:10.0.0.2]:8080", "10.0.0.2")] {
+    assert_eq!(parse_ip(tok), Some(ip(expected)));
+  }
+  for tok in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80", "[::1][::2]", "[::1", "[]", "\"[::1]garbage\""] {
+    assert_eq!(parse_ip(tok), None, "tok={tok:?}");
   }
 
-  let ranges = TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile();
-  let hops2 = TrustProxyConfig::Hops(2).compile();
-  let all = TrustProxyConfig::All(true).compile();
-
-  assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [::1]:8080")), ip("203.0.113.9"));
-
-  for token in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80"] {
-    let direct_xff = format!("203.0.113.99, {token}");
-    assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "ranges must stop at peer for {token:?}");
-    assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "hops must stop at peer for {token:?}");
-    assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some(&direct_xff)), ip("127.0.0.1"), "all must stop at peer for {token:?}");
-
-    let behind_trusted_xff = format!("203.0.113.99, {token}, 10.0.0.2");
-    assert_eq!(ranges.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "ranges must stop at right-side trusted hop for {token:?}");
-    assert_eq!(hops2.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "hops must stop at right-side trusted hop for {token:?}");
-    assert_eq!(all.resolve_client_ip(ip("127.0.0.1"), Some(&behind_trusted_xff)), ip("10.0.0.2"), "all must stop at right-side trusted hop for {token:?}");
+  let matchers = [TrustProxyConfig::Ranges(vec!["loopback".into(), "10.0.0.0/8".into()]).compile(), TrustProxyConfig::Hops(2).compile(), TrustProxyConfig::All(true).compile()];
+  assert_eq!(matchers[0].resolve_client_ip(ip("127.0.0.1"), Some("203.0.113.9, [::1]:8080")), ip("203.0.113.9"));
+  for tok in ["[::1]garbage", "[::1]:notaport", "[::1]:8080garbage", "[::1]:", "[::1]:70000", "[::1]:99999", "[::1]:+80"] {
+    for m in &matchers {
+      assert_eq!(m.resolve_client_ip(ip("127.0.0.1"), Some(&format!("203.0.113.99, {tok}"))), ip("127.0.0.1"));
+      assert_eq!(m.resolve_client_ip(ip("127.0.0.1"), Some(&format!("203.0.113.99, {tok}, 10.0.0.2"))), ip("10.0.0.2"));
+    }
   }
 
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
   rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::Ranges(vec!["loopback".into()]), ..RateLimitConfig::default() }).unwrap();
-  server.get(&ctx, "/v6-limited", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/v6-limited");
 
-  let r1 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.10, [::1]garbage")).await;
-  assert_eq!(r1.status, 200);
-  assert_eq!(r1.headers().get("x-ratelimit-remaining").as_deref(), Some("1"));
-
-  let r2 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.11, [::1]:notaport")).await;
-  assert_eq!(r2.status, 200);
-  assert_eq!(r2.headers().get("x-ratelimit-remaining").as_deref(), Some("0"));
-
-  let r3 = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", "203.0.113.12, [::1]:8080garbage")).await;
-  assert_eq!(r3.status, 429, "malformed bracketed IPv6 XFF token must not allow spoofing leftward IPs to bypass rate_limit");
-
+  for (xff, status, rem) in [("203.0.113.10, [::1]garbage", 200, Some("1")), ("203.0.113.11, [::1]:notaport", 200, Some("0")), ("203.0.113.12, [::1]:8080garbage", 429, Some("0"))] {
+    let r = send(&server, TestRequest::get("/v6-limited").header("x-forwarded-for", xff)).await;
+    assert_eq!((r.status, r.header("x-ratelimit-remaining").as_deref()), (status, rem), "xff={xff}");
+  }
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -1005,16 +836,13 @@ async fn forwarded_malformed_bracketed_ipv6_tokens_are_rejected_and_stop_proxy_t
 async fn slowloris_incomplete_headers_triggers_client_request_timeout() {
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig { workers: Some(1), client_request_timeout_ms: 1000, ..ServerConfig::default() }).await;
-  server.get(&ctx, "/slow", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "ok"))) })), RouteOptions::new()).unwrap();
+  ok_route(&server, &ctx, "/slow");
 
-  // Send incomplete HTTP/1.1 headers without terminating CRLFCRLF
   let mut stream = open_raw(&server, b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ").await;
-
   let mut raw = Vec::new();
-  tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await.expect("server must close slowloris connection before timeout").unwrap();
+  tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await.expect("slowloris timeout").unwrap();
   let text = String::from_utf8_lossy(&raw);
-  assert!(!text.contains("200 OK"), "incomplete slowloris request must not succeed: {text:?}");
-  assert!(text.is_empty() || text.starts_with("HTTP/1.1 408"), "expected EOF or 408 Request Timeout, got: {text:?}");
+  assert!(!text.contains("200 OK") && (text.is_empty() || text.starts_with("HTTP/1.1 408")), "got: {text:?}");
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -1024,49 +852,42 @@ async fn http1_max_connections_enforces_connection_limit() {
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig { workers: Some(1), max_connections: 1, ..ServerConfig::default() }).await;
 
-  let entered = Arc::new(Notify::new());
-  let release = Arc::new(Notify::new());
-  let entered_h = Arc::clone(&entered);
-  let release_h = Arc::clone(&release);
-
+  let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+  let (entered_h, release_h) = (Arc::clone(&entered), Arc::clone(&release));
   server
-    .get(
-      &ctx,
-      "/hold",
-      Arc::new(move |_, _, _| {
-        let entered = Arc::clone(&entered_h);
-        let release = Arc::clone(&release_h);
-        Box::pin(async move {
-          entered.notify_one();
-          release.notified().await;
-          Ok(Some(HttpResponseData::text(200, "held-ok")))
-        })
-      }),
-      RouteOptions::new(),
-    )
+    .get_async(&ctx, "/hold", move |_, res| {
+      let (entered, release) = (Arc::clone(&entered_h), Arc::clone(&release_h));
+      async move {
+        entered.notify_one();
+        release.notified().await;
+        res.text("held-ok");
+        Ok(())
+      }
+    })
     .unwrap();
-  server.get(&ctx, "/fast", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "fast-ok"))) })), RouteOptions::new()).unwrap();
+  server
+    .get_async(&ctx, "/fast", |_, res| async move {
+      res.text("fast-ok");
+      Ok(())
+    })
+    .unwrap();
 
   let hold_srv = server.clone();
   let hold_task = tokio::spawn(async move { send(&hold_srv, TestRequest::get("/hold")).await });
-  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("first connection did not enter handler");
+  tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("first connection entered");
 
-  // Second HTTP/1.1 connection cannot be served while the single connection slot is held
   let mut second = open_raw_get(&server, "/fast").await;
   let mut probe = [0u8; 64];
-  let blocked = tokio::time::timeout(Duration::from_millis(250), second.read(&mut probe)).await;
-  assert!(blocked.is_err(), "second connection must be blocked while max_connections=1 slot is occupied");
+  assert!(tokio::time::timeout(Duration::from_millis(250), second.read(&mut probe)).await.is_err());
 
-  // Releasing the first connection frees the slot so the second connection completes
   release.notify_one();
   let hold_resp = hold_task.await.unwrap();
-  assert_eq!(hold_resp.status, 200);
-  assert_eq!(hold_resp.text(), "held-ok");
+  assert_eq!((hold_resp.status, hold_resp.text().as_str()), (200, "held-ok"));
 
   let mut rest = Vec::new();
-  tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut rest)).await.expect("second connection should complete once slot frees").unwrap();
+  tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut rest)).await.expect("second completes").unwrap();
   let second_text = String::from_utf8_lossy(&rest);
-  assert!(second_text.starts_with("HTTP/1.1 200") && second_text.ends_with("fast-ok"), "unexpected second response: {second_text:?}");
+  assert!(second_text.starts_with("HTTP/1.1 200") && second_text.ends_with("fast-ok"), "got: {second_text:?}");
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -1082,18 +903,16 @@ fn tls_config_validation() {
   let cfg = ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), cert.signing_key.serialize_pem().into_bytes());
   assert!(build_ntex_tls_server_config(&cfg).is_ok());
 
-  // Mismatched certificate and private key (PEM and DER) must be rejected
   let other_cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
-  let mismatched_pem = ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other_cert.signing_key.serialize_pem().into_bytes());
-  assert!(build_ntex_tls_server_config(&mismatched_pem).is_err(), "mismatched PEM cert/key must be rejected");
-
-  let mismatched_der = ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other_cert.signing_key.serialize_der()), ..ServerTlsConfig::default() };
-  assert!(build_ntex_tls_server_config(&mismatched_der).is_err(), "mismatched DER cert/key must be rejected");
+  assert!(build_ntex_tls_server_config(&ServerTlsConfig::from_pem(cert.cert.pem().into_bytes(), other_cert.signing_key.serialize_pem().into_bytes())).is_err());
+  assert!(
+    build_ntex_tls_server_config(&ServerTlsConfig { cert_chain_der: vec![cert.cert.der().to_vec()], private_key_der: Some(other_cert.signing_key.serialize_der()), ..ServerTlsConfig::default() })
+      .is_err()
+  );
 
   let mut bad_mtls = cfg.clone();
   bad_mtls.require_client_cert = true;
   assert!(build_ntex_tls_server_config(&bad_mtls).is_err());
-
   assert!(build_ntex_tls_server_config(&ServerTlsConfig::default()).is_err());
 }
 
@@ -1106,118 +925,82 @@ struct CertBundle {
 }
 
 #[cfg(feature = "tls")]
-struct MtlsFixture {
-  ca: CertBundle,
-  server: CertBundle,
-  trusted_client: CertBundle,
-  untrusted_client: CertBundle,
-}
-
-#[cfg(feature = "tls")]
-fn generate_ca(common_name: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
-  let key = KeyPair::generate().expect("generate CA key");
-  let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
+fn generate_ca(cn: &str) -> (CertBundle, Issuer<'static, KeyPair>) {
+  let key = KeyPair::generate().unwrap();
+  let mut params = CertificateParams::new(Vec::<String>::new()).unwrap();
   let mut dn = DistinguishedName::new();
-  dn.push(DnType::CommonName, common_name);
+  dn.push(DnType::CommonName, cn);
   params.distinguished_name = dn;
   params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
   params.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
-  let cert = params.self_signed(&key).expect("self-sign CA");
+  let cert = params.self_signed(&key).unwrap();
   let bundle = CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() };
-  let issuer = Issuer::new(params, key);
-  (bundle, issuer)
+  (bundle, Issuer::new(params, key))
 }
 
 #[cfg(feature = "tls")]
-fn generate_leaf(sans: Vec<String>, common_name: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
-  let key = KeyPair::generate().expect("generate leaf key");
-  let mut params = CertificateParams::new(sans).expect("leaf params");
+fn generate_leaf(sans: Vec<String>, cn: &str, eku: ExtendedKeyUsagePurpose, issuer: &Issuer<'static, KeyPair>) -> CertBundle {
+  let key = KeyPair::generate().unwrap();
+  let mut params = CertificateParams::new(sans).unwrap();
   let mut dn = DistinguishedName::new();
-  dn.push(DnType::CommonName, common_name);
+  dn.push(DnType::CommonName, cn);
   params.distinguished_name = dn;
   params.extended_key_usages = vec![eku];
-  let cert = params.signed_by(&key, issuer).expect("sign leaf cert");
+  let cert = params.signed_by(&key, issuer).unwrap();
   CertBundle { cert_pem: cert.pem().into_bytes(), cert_der: cert.der().to_vec(), key_pem: key.serialize_pem().into_bytes(), key_der: key.serialize_der() }
 }
 
 #[cfg(feature = "tls")]
-fn build_mtls_fixture() -> MtlsFixture {
-  let (ca, trusted_issuer) = generate_ca("Cordis Trusted Test CA");
-  let (_rogue_ca, rogue_issuer) = generate_ca("Cordis Untrusted Rogue CA");
-  let server = generate_leaf(vec!["localhost".into(), "127.0.0.1".into()], "localhost", ExtendedKeyUsagePurpose::ServerAuth, &trusted_issuer);
-  let trusted_client = generate_leaf(vec!["client.cordis.test".into()], "trusted-client", ExtendedKeyUsagePurpose::ClientAuth, &trusted_issuer);
-  let untrusted_client = generate_leaf(vec!["rogue.cordis.test".into()], "untrusted-client", ExtendedKeyUsagePurpose::ClientAuth, &rogue_issuer);
-  MtlsFixture { ca, server, trusted_client, untrusted_client }
-}
-
-#[cfg(feature = "tls")]
 async fn send_tls_get(port: u16, tls_cfg: HttpTlsConfig) -> Result<(u16, String), String> {
-  let rustls_cfg = build_rustls_client_config(&tls_cfg, vec![b"h2".to_vec(), b"http/1.1".to_vec()]).map_err(|e| e.to_string())?;
-  tokio::task::spawn_blocking(move || {
-    let sys = ntex::rt::System::new("mtls-test-client", ntex::rt::DefaultRuntime);
-    sys.block_on(async move {
-      let client = Client::builder().tls_connector(TlsConnector::from(rustls_cfg)).build(SharedCfg::new("mtls-test-client"));
-      let resp = client.request(Method::GET, format!("https://localhost:{port}/whoami")).send().await.map_err(|e| e.to_string())?;
-      let status = resp.status().as_u16();
-      let body = resp.body().await.map_err(|e| e.to_string())?;
-      Ok((status, String::from_utf8_lossy(&body).into_owned()))
-    })
+  run_tls_client(tls_cfg, vec![b"h2".to_vec(), b"http/1.1".to_vec()], "mtls-test-client", move |client| async move {
+    let resp = client.request(Method::GET, format!("https://localhost:{port}/whoami")).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status().as_u16();
+    let body = resp.body().await.map_err(|e| e.to_string())?;
+    Ok((status, String::from_utf8_lossy(&body).into_owned()))
   })
-  .await
-  .map_err(|e| e.to_string())?
+  .await?
 }
 
 #[cfg(feature = "tls")]
 async fn run_mtls_matrix(use_der_ca: bool, require_client_cert: bool) {
-  let fixture = build_mtls_fixture();
-  let ctx = Context::new();
+  let (ca, trusted_issuer) = generate_ca("Cordis Trusted Test CA");
+  let (_, rogue_issuer) = generate_ca("Cordis Untrusted Rogue CA");
+  let server_cert = generate_leaf(vec!["localhost".into(), "127.0.0.1".into()], "localhost", ExtendedKeyUsagePurpose::ServerAuth, &trusted_issuer);
+  let trusted_client = generate_leaf(vec!["client.cordis.test".into()], "trusted-client", ExtendedKeyUsagePurpose::ClientAuth, &trusted_issuer);
+  let untrusted_client = generate_leaf(vec!["rogue.cordis.test".into()], "untrusted-client", ExtendedKeyUsagePurpose::ClientAuth, &rogue_issuer);
 
-  let mut tls_cfg = ServerTlsConfig::from_pem(fixture.server.cert_pem.clone(), fixture.server.key_pem.clone());
+  let ctx = Context::new();
+  let mut tls_cfg = ServerTlsConfig::from_pem(server_cert.cert_pem, server_cert.key_pem);
   if use_der_ca {
-    tls_cfg.client_ca_der = vec![fixture.ca.cert_der.clone()];
+    tls_cfg.client_ca_der = vec![ca.cert_der];
   } else {
-    tls_cfg.client_ca_pem = vec![fixture.ca.cert_pem.clone()];
+    tls_cfg.client_ca_pem = vec![ca.cert_pem.clone()];
   }
   tls_cfg.require_client_cert = require_client_cert;
 
   let server = Server::start(&ctx, ServerConfig::new(0).with_tls(tls_cfg)).await.expect("start mTLS server");
   let port = server.port();
-
   server
-    .get(
-      &ctx,
-      "/whoami",
-      Arc::new(|req, _res, _next| {
-        Box::pin(async move {
-          let remote = req.remote_addr().unwrap_or("none").to_owned();
-          Ok(Some(HttpResponseData::text(200, format!("peer={remote}"))))
-        })
-      }),
-      RouteOptions::new(),
-    )
+    .get_async(&ctx, "/whoami", |req, res| async move {
+      res.text(format!("peer={}", req.remote_addr().unwrap_or("none")));
+      Ok(())
+    })
     .unwrap();
 
-  let base_client_tls = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(fixture.ca.cert_pem.clone());
+  let base = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca.cert_pem.clone());
 
-  let valid_pem_res = send_tls_get(port, base_client_tls().with_client_identity_pem(fixture.trusted_client.cert_pem.clone(), fixture.trusted_client.key_pem.clone())).await;
-  let (status, body) = valid_pem_res.expect("valid PEM client cert must succeed");
-  assert_eq!(status, 200);
-  assert!(body == "peer=127.0.0.1" || body == "peer=::1", "unexpected peer identity body: {body}");
-
-  let valid_der_res = send_tls_get(port, base_client_tls().with_client_identity_der(vec![fixture.trusted_client.cert_der.clone()], fixture.trusted_client.key_der.clone())).await;
-  let (der_status, _) = valid_der_res.expect("valid DER client cert must succeed");
+  let (status, body) = send_tls_get(port, base().with_client_identity_pem(trusted_client.cert_pem, trusted_client.key_pem)).await.expect("valid PEM client");
+  assert!(status == 200 && (body == "peer=127.0.0.1" || body == "peer=::1"), "body={body}");
+  let (der_status, _) = send_tls_get(port, base().with_client_identity_der(vec![trusted_client.cert_der], trusted_client.key_der)).await.expect("valid DER client");
   assert_eq!(der_status, 200);
 
-  let no_cert_res = send_tls_get(port, base_client_tls()).await;
+  let no_cert = send_tls_get(port, base()).await;
   if require_client_cert {
-    assert!(no_cert_res.is_err(), "missing client cert must be rejected when ClientAuth::Required (der_ca={use_der_ca})");
+    assert!(no_cert.is_err());
   } else {
-    let (opt_status, _) = no_cert_res.expect("missing client cert must be allowed when ClientAuth::Optional");
-    assert_eq!(opt_status, 200);
+    assert_eq!(no_cert.expect("optional client cert").0, 200);
   }
-
-  let untrusted_res = send_tls_get(port, base_client_tls().with_client_identity_pem(fixture.untrusted_client.cert_pem.clone(), fixture.untrusted_client.key_pem.clone())).await;
-  assert!(untrusted_res.is_err(), "untrusted client cert must be rejected (require={require_client_cert}, der_ca={use_der_ca})");
+  assert!(send_tls_get(port, base().with_client_identity_pem(untrusted_client.cert_pem, untrusted_client.key_pem)).await.is_err());
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -1236,6 +1019,10 @@ async fn live_server_mtls_optional_pem_and_der_ca_bundles() {
   run_mtls_matrix(true, false).await;
 }
 
+// ---------------------------------------------------------------------------
+// RouteGroup, RouteHooks & RouteChain
+// ---------------------------------------------------------------------------
+
 #[tokio::test]
 async fn route_group_and_hooks_wrapping_middleware() {
   use std::sync::Mutex;
@@ -1243,24 +1030,20 @@ async fn route_group_and_hooks_wrapping_middleware() {
 
   let ctx = Context::new();
   let server = start_server(&ctx, ServerConfig::default()).await;
-
-  let trace: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+  let trace = Arc::new(Mutex::new(Vec::<String>::new()));
   let inner_hits = Arc::new(AtomicUsize::new(0));
 
-  // Route outside the group must remain isolated from group middlewares.
   server
-    .get_async(&ctx, "/public", |_req, res| async move {
+    .get_async(&ctx, "/public", |_, res| async move {
       res.text("public");
       Ok(())
     })
     .unwrap();
 
-  let t_pre = Arc::clone(&trace);
-  let t_outer = Arc::clone(&trace);
-  let t_onsend = Arc::clone(&trace);
+  let (t_pre, t_outer, t_onsend) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace));
   let api = server
     .group(&ctx, "/api")
-    .pre_handler(move |_req, _res| {
+    .pre_handler(move |_, _| {
       let t = Arc::clone(&t_pre);
       Box::pin(async move {
         t.lock().unwrap().push("pre".into());
@@ -1290,7 +1073,7 @@ async fn route_group_and_hooks_wrapping_middleware() {
         Ok(out)
       }
     })
-    .on_send(move |_req, res| {
+    .on_send(move |_, res| {
       let t = Arc::clone(&t_onsend);
       Box::pin(async move {
         res.set_header("x-on-send", "ran");
@@ -1299,8 +1082,8 @@ async fn route_group_and_hooks_wrapping_middleware() {
       })
     });
 
-  let t_child = Arc::clone(&trace);
-  let child_mw = async_middleware(move |_req, res, next| {
+  let (t_child, t_route_mw, t_handler, hits) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&inner_hits));
+  let v1 = api.group("/v1").middleware(async_middleware(move |_, res, next| {
     let t = Arc::clone(&t_child);
     async move {
       t.lock().unwrap().push("child:before".into());
@@ -1309,13 +1092,8 @@ async fn route_group_and_hooks_wrapping_middleware() {
       t.lock().unwrap().push("child:after".into());
       Ok(out)
     }
-  });
-  let v1 = api.group("/v1").middleware(child_mw);
-
-  let t_route_mw = Arc::clone(&trace);
-  let t_handler = Arc::clone(&trace);
-  let hits = Arc::clone(&inner_hits);
-  let route_hooks = RouteHooks::new().wrap(move |_req, res, next| {
+  }));
+  let route_hooks = RouteHooks::new().wrap(move |_, res, next| {
     let t = Arc::clone(&t_route_mw);
     async move {
       t.lock().unwrap().push("route:before".into());
@@ -1325,13 +1103,11 @@ async fn route_group_and_hooks_wrapping_middleware() {
       Ok(out)
     }
   });
-
   v1.register_http_with_hooks(
     "GET",
     "/items",
     async_handler(move |req, res| {
-      let t = Arc::clone(&t_handler);
-      let hits = Arc::clone(&hits);
+      let (t, hits) = (Arc::clone(&t_handler), Arc::clone(&hits));
       async move {
         hits.fetch_add(1, Ordering::SeqCst);
         t.lock().unwrap().push("handler".into());
@@ -1346,58 +1122,39 @@ async fn route_group_and_hooks_wrapping_middleware() {
     route_hooks,
   )
   .unwrap();
-
   v1.fallback_async(|req, res| async move {
     res.status(404).text(format!("v1-fb:{}", req.path()));
     Ok(())
   })
   .unwrap();
 
-  // 1. Full nested ordering: pre -> outer -> child -> route -> handler -> route -> child -> outer -> on_send
   let ok = send(&server, TestRequest::get("/api/v1/items")).await;
-  assert_eq!(ok.status(), 200);
-  assert_eq!(ok.text(), "items-ok");
-  assert_eq!(ok.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
-  assert_eq!(ok.headers().get("x-child-mw").as_deref(), Some("1"));
-  assert_eq!(ok.headers().get("x-route-mw").as_deref(), Some("1"));
-  assert_eq!(ok.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(
+    (ok.status(), ok.text().as_str(), ok.header("x-outer-tag").as_deref(), ok.header("x-child-mw").as_deref(), ok.header("x-route-mw").as_deref(), ok.header("x-on-send").as_deref()),
+    (200, "items-ok", Some("outer:/api/v1/items"), Some("1"), Some("1"), Some("ran"))
+  );
   assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "route:after", "child:after", "outer:after", "on_send"]);
   assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
 
-  // 2. Short-circuiting skips inner middlewares and handler, while on_send still runs.
   trace.lock().unwrap().clear();
   let short = send(&server, TestRequest::get("/api/v1/items").header("x-short-circuit", "1")).await;
-  assert_eq!(short.status(), 401);
-  assert_eq!(short.text(), "short-circuited");
-  assert_eq!(short.headers().get("x-on-send").as_deref(), Some("ran"));
-  assert!(short.headers().get("x-child-mw").is_none());
+  assert_eq!((short.status(), short.text().as_str(), short.header("x-on-send").as_deref(), short.header("x-child-mw")), (401, "short-circuited", Some("ran"), None));
   assert_eq!(inner_hits.load(Ordering::SeqCst), 1);
   assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "outer:short", "on_send"]);
 
-  // 3. Error interception and recovery in outer wrapping middleware.
   trace.lock().unwrap().clear();
   let rec = send(&server, TestRequest::get("/api/v1/items").header("x-fail", "1").header("x-recover", "1")).await;
-  assert_eq!(rec.status(), 200);
-  assert_eq!(rec.text(), "recovered:boom");
-  assert_eq!(rec.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/items"));
-  assert_eq!(rec.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!((rec.status(), rec.text().as_str(), rec.header("x-outer-tag").as_deref(), rec.header("x-on-send").as_deref()), (200, "recovered:boom", Some("outer:/api/v1/items"), Some("ran")));
   assert_eq!(*trace.lock().unwrap(), vec!["pre", "outer:before", "child:before", "route:before", "handler", "outer:recovered", "outer:after", "on_send"]);
 
-  // 4. Fallback inherits group wrapping middlewares.
   let fb = send(&server, TestRequest::get("/api/v1/nope")).await;
-  assert_eq!(fb.status(), 404);
-  assert_eq!(fb.text(), "v1-fb:/api/v1/nope");
-  assert_eq!(fb.headers().get("x-outer-tag").as_deref(), Some("outer:/api/v1/nope"));
-  assert_eq!(fb.headers().get("x-child-mw").as_deref(), Some("1"));
-  assert_eq!(fb.headers().get("x-on-send").as_deref(), Some("ran"));
+  assert_eq!(
+    (fb.status(), fb.text().as_str(), fb.header("x-outer-tag").as_deref(), fb.header("x-child-mw").as_deref(), fb.header("x-on-send").as_deref()),
+    (404, "v1-fb:/api/v1/nope", Some("outer:/api/v1/nope"), Some("1"), Some("ran"))
+  );
 
-  // 5. Isolation: route outside group does not run group middlewares.
   let pub_res = send(&server, TestRequest::get("/public")).await;
-  assert_eq!(pub_res.status(), 200);
-  assert_eq!(pub_res.text(), "public");
-  assert!(pub_res.headers().get("x-outer-tag").is_none());
-  assert!(pub_res.headers().get("x-child-mw").is_none());
-  assert!(pub_res.headers().get("x-on-send").is_none());
+  assert_eq!((pub_res.status(), pub_res.text().as_str(), pub_res.header("x-outer-tag"), pub_res.header("x-child-mw"), pub_res.header("x-on-send")), (200, "public", None, None, None));
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -1410,24 +1167,6 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
   let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
   let trace = Arc::new(Mutex::new(Vec::<String>::new()));
 
-  let inject_get = |srv: &Server, path: &str, hdrs: &[(&str, &str)]| {
-    let mut headers = Headers::new();
-    for (k, v) in hdrs {
-      headers.set(*k, *v);
-    }
-    let req = Request::new("GET", path, headers, None, BodyLimit::default());
-    let srv = srv.clone();
-    async move { srv.inject(req).await }
-  };
-  let body_text = |resp: &HttpResponseData| -> String {
-    match &resp.body {
-      FinalizedBody::Bytes(b) => String::from_utf8_lossy(b).into_owned(),
-      FinalizedBody::Empty => String::new(),
-      other => panic!("unexpected body variant: {}", std::any::type_name_of_val(other)),
-    }
-  };
-
-  // 1. Middleware-only fast path (no pre_handler, no on_send) with stacked middlewares and repeated next() support.
   let mut mw_group = server.group(&ctx, "/mw-only");
   for idx in 0..4usize {
     let t = Arc::clone(&trace);
@@ -1447,40 +1186,28 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
   }
   let t_leaf = Arc::clone(&trace);
   mw_group
-    .get(
-      "/hit",
-      async_handler(move |_req, res| {
-        let t = Arc::clone(&t_leaf);
-        async move {
-          t.lock().unwrap().push("leaf".into());
-          res.text("mw-only-ok");
-          Ok(())
-        }
-      }),
-      RouteOptions::new(),
-    )
+    .get_async("/hit", move |_, res| {
+      let t = Arc::clone(&t_leaf);
+      async move {
+        t.lock().unwrap().push("leaf".into());
+        res.text("mw-only-ok");
+        Ok(())
+      }
+    })
     .unwrap();
 
-  let r1 = inject_get(&server, "/mw-only/hit", &[]).await;
-  assert_eq!(r1.status, 200);
-  assert_eq!(body_text(&r1), "mw-only-ok");
+  let (status, hdrs, body) = inject_req(&server, "GET", "/mw-only/hit", &[], b"").await;
+  assert_eq!((status, String::from_utf8_lossy(&body).as_ref()), (200, "mw-only-ok"));
   for idx in 0..4 {
-    assert_eq!(r1.headers.get(&format!("x-m{idx}")).as_deref(), Some("1"));
+    assert_eq!(hdrs.get(&format!("x-m{idx}")).as_deref(), Some("1"));
   }
   assert_eq!(*trace.lock().unwrap(), vec!["m0:in", "m1:in", "m2:in", "m3:in", "leaf", "m3:out", "m2:out", "m1:out", "m0:out"]);
 
-  // Repeated next() call re-enters downstream middlewares cleanly.
   trace.lock().unwrap().clear();
-  let r1_dup = inject_get(&server, "/mw-only/hit", &[("x-double-next", "1")]).await;
-  assert_eq!(r1_dup.status, 200);
+  assert_eq!(inject_req(&server, "GET", "/mw-only/hit", &[("x-double-next", "1")], b"").await.0, 200);
   assert_eq!(trace.lock().unwrap().iter().filter(|s| s.as_str() == "leaf").count(), 2);
 
-  // 2. Full RouteChain with multiple pre_handlers, middlewares, on_send hooks, and fallback.
-  let t_p1 = Arc::clone(&trace);
-  let t_p2 = Arc::clone(&trace);
-  let t_m = Arc::clone(&trace);
-  let t_s1 = Arc::clone(&trace);
-  let t_s2 = Arc::clone(&trace);
+  let (t_p1, t_p2, t_m, t_s1, t_s2, t_h, t_fb) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace));
   let hooked = server
     .group(&ctx, "/hooked")
     .pre_handler(move |req, res| {
@@ -1500,14 +1227,14 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
         Ok(None)
       })
     })
-    .pre_handler(move |_req, _res| {
+    .pre_handler(move |_, _| {
       let t = Arc::clone(&t_p2);
       Box::pin(async move {
         t.lock().unwrap().push("pre2".into());
         Ok(None)
       })
     })
-    .wrap(move |req, _res, next| {
+    .wrap(move |req, _, next| {
       let t = Arc::clone(&t_m);
       async move {
         t.lock().unwrap().push("mw".into());
@@ -1517,7 +1244,7 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
         next().await
       }
     })
-    .on_send(move |_req, res| {
+    .on_send(move |_, res| {
       let t = Arc::clone(&t_s1);
       Box::pin(async move {
         res.set_header("x-s1", "1");
@@ -1525,7 +1252,7 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
         Ok(())
       })
     })
-    .on_send(move |_req, res| {
+    .on_send(move |_, res| {
       let t = Arc::clone(&t_s2);
       Box::pin(async move {
         res.set_header("x-s2", "1");
@@ -1533,76 +1260,48 @@ async fn route_chain_indexed_dispatch_via_inject_covers_fast_paths_hooks_errors_
         Ok(())
       })
     });
-
-  let t_h = Arc::clone(&trace);
   hooked
-    .get(
-      "/ok",
-      async_handler(move |_req, res| {
-        let t = Arc::clone(&t_h);
-        async move {
-          t.lock().unwrap().push("handler".into());
-          res.text("hooked-ok");
-          Ok(())
-        }
-      }),
-      RouteOptions::new(),
-    )
+    .get_async("/ok", move |_, res| {
+      let t = Arc::clone(&t_h);
+      async move {
+        t.lock().unwrap().push("handler".into());
+        res.text("hooked-ok");
+        Ok(())
+      }
+    })
     .unwrap();
-
-  let t_fb = Arc::clone(&trace);
   hooked
-    .fallback(async_handler(move |_req, res| {
+    .fallback_async(move |_, res| {
       let t = Arc::clone(&t_fb);
       async move {
         t.lock().unwrap().push("fallback".into());
         res.status(404).text("hooked-fb");
         Ok(())
       }
-    }))
+    })
     .unwrap();
 
-  // Normal path runs all hooks in order.
-  trace.lock().unwrap().clear();
-  let ok = inject_get(&server, "/hooked/ok", &[]).await;
-  assert_eq!(ok.status, 200);
-  assert_eq!(body_text(&ok), "hooked-ok");
-  assert_eq!(ok.headers.get("x-s1").as_deref(), Some("1"));
-  assert_eq!(ok.headers.get("x-s2").as_deref(), Some("1"));
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw", "handler", "send1", "send2"]);
-
-  // pre_handler returning Some(data) skips pre2/mw/handler, still runs on_send.
-  trace.lock().unwrap().clear();
-  let pre_data = inject_get(&server, "/hooked/ok", &[("x-pre-data", "1")]).await;
-  assert_eq!(pre_data.status, 403);
-  assert_eq!(body_text(&pre_data), "pre-data");
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "send1", "send2"]);
-
-  // pre_handler finalizing res skips pre2/mw/handler, still runs on_send.
-  trace.lock().unwrap().clear();
-  let pre_final = inject_get(&server, "/hooked/ok", &[("x-pre-final", "1")]).await;
-  assert_eq!(pre_final.status, 401);
-  assert_eq!(body_text(&pre_final), "pre-final");
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "send1", "send2"]);
-
-  // pre_handler error skips remaining hooks including on_send.
-  trace.lock().unwrap().clear();
-  let pre_err = inject_get(&server, "/hooked/ok", &[("x-pre-err", "1")]).await;
-  assert_eq!(pre_err.status, 400);
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1"]);
-
-  // middleware error skips handler and on_send.
-  trace.lock().unwrap().clear();
-  let mw_err = inject_get(&server, "/hooked/ok", &[("x-mw-err", "1")]).await;
-  assert_eq!(mw_err.status, 502);
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw"]);
-
-  // Group fallback inherits RouteChain hooks and middlewares.
-  trace.lock().unwrap().clear();
-  let fb = inject_get(&server, "/hooked/missing", &[]).await;
-  assert_eq!(fb.status, 404);
-  assert_eq!(body_text(&fb), "hooked-fb");
-  assert_eq!(*trace.lock().unwrap(), vec!["pre1", "pre2", "mw", "fallback", "send1", "send2"]);
+  type HookCase<'a> = (&'a str, &'a [(&'a str, &'a str)], u16, Option<&'a str>, &'a [&'a str]);
+  let cases: &[HookCase<'_>] = &[
+    ("/hooked/ok", &[], 200, Some("hooked-ok"), &["pre1", "pre2", "mw", "handler", "send1", "send2"]),
+    ("/hooked/ok", &[("x-pre-data", "1")], 403, Some("pre-data"), &["pre1", "send1", "send2"]),
+    ("/hooked/ok", &[("x-pre-final", "1")], 401, Some("pre-final"), &["pre1", "send1", "send2"]),
+    ("/hooked/ok", &[("x-pre-err", "1")], 400, None, &["pre1"]),
+    ("/hooked/ok", &[("x-mw-err", "1")], 502, None, &["pre1", "pre2", "mw"]),
+    ("/hooked/missing", &[], 404, Some("hooked-fb"), &["pre1", "pre2", "mw", "fallback", "send1", "send2"]),
+  ];
+  for &(path, hdrs, expected_status, expected_body, expected_trace) in cases {
+    trace.lock().unwrap().clear();
+    let (status, resp_hdrs, body) = inject_req(&server, "GET", path, hdrs, b"").await;
+    assert_eq!(status, expected_status, "path={path} hdrs={hdrs:?}");
+    if let Some(exp) = expected_body {
+      assert_eq!(String::from_utf8_lossy(&body), exp);
+    }
+    if expected_trace.contains(&"send1") {
+      assert_eq!((resp_hdrs.get("x-s1").as_deref(), resp_hdrs.get("x-s2").as_deref()), (Some("1"), Some("1")));
+    }
+    assert_eq!(*trace.lock().unwrap(), expected_trace);
+  }
 
   ctx.fiber().dispose().await.unwrap();
 }
