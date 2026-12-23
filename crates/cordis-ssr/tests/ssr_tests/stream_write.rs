@@ -53,6 +53,31 @@ fn splice_head_handles_present_raw_and_missing_closing_head_tags() {
   // 4. Empty head content leaves HTML untouched.
   let empty_head = fragment([Html::Head(vec![]), h("p").text("plain")]);
   assert_eq!(render_sync(empty_head), "<p>plain</p>");
+
+  // 5. Case-insensitive raw </HEAD> and </HeAd > closing tags (and not </header>).
+  let raw_upper_head = fragment([
+    raw("<!doctype html><html><HEAD><title>Upper</title></HEAD><body><header>H</header>"),
+    Html::Head(vec![h("meta").attr("name", "theme-color").attr("content", "#fff")]),
+    raw("</body></html>"),
+  ]);
+  assert_eq!(render_sync(raw_upper_head), "<!doctype html><html><HEAD><title>Upper</title><meta name=\"theme-color\" content=\"#fff\"></HEAD><body><header>H</header></body></html>");
+
+  let raw_mixed_head = fragment([raw("<html><header>not-head</header><head></HeAd ><body>ok</body></html>"), Html::Head(vec![h("link").attr("rel", "stylesheet").attr("href", "/m.css")])]);
+  assert_eq!(render_sync(raw_mixed_head), "<html><header>not-head</header><head><link rel=\"stylesheet\" href=\"/m.css\"></HeAd ><body>ok</body></html>");
+
+  // 6. Uppercase h("HEAD") element tracks offset directly.
+  let elem_upper_head = document("en", h("HEAD").child(h("title").text("ElemUpper")), h("body").child(Html::Head(vec![h("meta").attr("name", "x").attr("content", "1")])));
+  assert_eq!(render_sync(elem_upper_head), "<!doctype html><html lang=\"en\"><HEAD><title>ElemUpper</title><meta name=\"x\" content=\"1\"></HEAD><body></body></html>");
+
+  // 7. Large body with hoisted head tags injects before </head> without corruption.
+  let large_text = "x".repeat(256 * 1024);
+  let large_doc =
+    document("en", h("head").child(h("title").text("Large")), h("body").child(h("div").text(large_text.clone())).child(Html::Head(vec![h("meta").attr("name", "size").attr("content", "256k")])));
+  let rendered_large = render_sync(large_doc);
+  let expected_prefix = "<!doctype html><html lang=\"en\"><head><title>Large</title><meta name=\"size\" content=\"256k\"></head><body><div>";
+  assert!(rendered_large.starts_with(expected_prefix));
+  assert!(rendered_large.ends_with("</div></body></html>"));
+  assert_eq!(rendered_large.len(), expected_prefix.len() + large_text.len() + "</div></body></html>".len());
 }
 
 #[test]

@@ -446,3 +446,89 @@ fn render_head_async_with_options_works_outside_tokio_runtime() {
   let html = render_sync(fragment(nodes));
   assert!(html.contains("<meta name=\"x-no-rt\" content=\"ok\">"));
 }
+
+#[test]
+fn dedupe_head_elements_and_head_collector_cover_all_keyed_and_unkeyed_variants() {
+  // 1. dedupe_head_elements: last-wins for meta/canonical, first-wins for stylesheet/modulepreload/preload,
+  //    sanitized URL matching for emit-once links, and unkeyed preservation for style and other link rels.
+  let deduped = dedupe_head_elements([
+    HeadElement::Meta { name: "viewport".to_owned(), content: "v1".to_owned() },
+    HeadElement::Link { rel: "STYLESHEET".to_owned(), href: "/a.css".to_owned() },
+    HeadElement::Link { rel: "modulepreload".to_owned(), href: "/entry.js".to_owned() },
+    HeadElement::Link { rel: "preload".to_owned(), href: "/font.woff2".to_owned() },
+    HeadElement::Link { rel: "canonical".to_owned(), href: "https://example.com/1".to_owned() },
+    HeadElement::Style("body{margin:0}".to_owned()),
+    HeadElement::Link { rel: "icon".to_owned(), href: "/icon-1.png".to_owned() },
+    HeadElement::Link { rel: "stylesheet".to_owned(), href: "javascript:alert(1)".to_owned() },
+    // Duplicates / overrides:
+    HeadElement::Meta { name: "VIEWPORT".to_owned(), content: "v2".to_owned() },
+    HeadElement::Link { rel: "stylesheet".to_owned(), href: "  /a.css".to_owned() },
+    HeadElement::Link { rel: "MODULEPRELOAD".to_owned(), href: "/entry.js".to_owned() },
+    HeadElement::Link { rel: "PRELOAD".to_owned(), href: "/font.woff2".to_owned() },
+    HeadElement::Link { rel: "CANONICAL".to_owned(), href: "https://example.com/2".to_owned() },
+    HeadElement::Style("body{margin:0}".to_owned()),
+    HeadElement::Link { rel: "icon".to_owned(), href: "/icon-2.png".to_owned() },
+    HeadElement::Link { rel: "stylesheet".to_owned(), href: "data:text/css,evil".to_owned() },
+  ]);
+
+  assert_eq!(
+    deduped,
+    vec![
+      HeadElement::Meta { name: "VIEWPORT".to_owned(), content: "v2".to_owned() },
+      HeadElement::Link { rel: "STYLESHEET".to_owned(), href: "/a.css".to_owned() },
+      HeadElement::Link { rel: "modulepreload".to_owned(), href: "/entry.js".to_owned() },
+      HeadElement::Link { rel: "preload".to_owned(), href: "/font.woff2".to_owned() },
+      HeadElement::Link { rel: "CANONICAL".to_owned(), href: "https://example.com/2".to_owned() },
+      HeadElement::Style("body{margin:0}".to_owned()),
+      HeadElement::Link { rel: "icon".to_owned(), href: "/icon-1.png".to_owned() },
+      HeadElement::Link { rel: "stylesheet".to_owned(), href: "javascript:alert(1)".to_owned() },
+      HeadElement::Style("body{margin:0}".to_owned()),
+      HeadElement::Link { rel: "icon".to_owned(), href: "/icon-2.png".to_owned() },
+    ]
+  );
+
+  // 2. HeadCollector via <head> + Html::Head across title, meta (charset/name/property), link
+  //    (canonical/stylesheet/modulepreload/preload with & without `as`/icon), style, script, and raw.
+  let doc = document(
+    "en",
+    h("head").children([
+      h("TITLE").text("Title 1"),
+      h("META").attr("CHARSET", "latin1"),
+      h("meta").attr("name", "description").attr("content", "desc-1"),
+      h("meta").attr("property", "og:type").attr("content", "website"),
+      h("link").attr("rel", "canonical").attr("href", "/v1"),
+      h("link").attr("rel", "stylesheet").attr("href", "/main.css"),
+      h("link").attr("rel", "modulepreload").attr("href", "/app.js"),
+      h("link").attr("rel", "preload").attr("as", "font").attr("href", "/f.woff2"),
+      h("link").attr("rel", "preload").attr("href", "/f.woff2"),
+      style("a{color:red}"),
+      h("script").attr("src", "/s1.js"),
+      raw("<!-- raw-1 -->"),
+    ]),
+    h("body").child(Html::Head(vec![
+      h("title").text("Title 2"),
+      h("meta").attr("charset", "utf-8"),
+      h("meta").attr("NAME", "DESCRIPTION").attr("content", "desc-2"),
+      h("meta").attr("PROPERTY", "OG:TYPE").attr("content", "article"),
+      h("LINK").attr("REL", "CANONICAL").attr("href", "/v2"),
+      h("link").attr("rel", "STYLESHEET").attr("href", "/main.css"),
+      h("link").attr("rel", "MODULEPRELOAD").attr("href", "/app.js"),
+      h("link").attr("rel", "PRELOAD").attr("AS", "FONT").attr("href", "/f.woff2"),
+      h("link").attr("rel", "preload").attr("as", "script").attr("href", "/f.woff2"),
+      style("b{color:blue}"),
+      h("script").attr("src", "/s2.js"),
+      raw("<!-- raw-2 -->"),
+    ])),
+  );
+
+  let rendered = render_sync(doc);
+  assert_eq!(
+    rendered,
+    concat!(
+      "<!doctype html><html lang=\"en\"><head>", "<title>Title 2</title>", "<meta charset=\"utf-8\">", "<meta NAME=\"DESCRIPTION\" content=\"desc-2\">",
+      "<meta PROPERTY=\"OG:TYPE\" content=\"article\">", "<LINK REL=\"CANONICAL\" href=\"/v2\">", "<link rel=\"stylesheet\" href=\"/main.css\">", "<link rel=\"modulepreload\" href=\"/app.js\">",
+      "<link rel=\"preload\" as=\"font\" href=\"/f.woff2\">", "<link rel=\"preload\" href=\"/f.woff2\">", "<style>a{color:red}</style>", "<script src=\"/s1.js\"></script>", "<!-- raw-1 -->",
+      "<link rel=\"preload\" as=\"script\" href=\"/f.woff2\">", "<style>b{color:blue}</style>", "<script src=\"/s2.js\"></script>", "<!-- raw-2 -->", "</head><body></body></html>"
+    )
+  );
+}

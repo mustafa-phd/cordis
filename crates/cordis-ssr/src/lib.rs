@@ -14,7 +14,7 @@ pub use escape::*;
 use futures_util::{
   FutureExt,
   future::BoxFuture,
-  stream::{FuturesUnordered, Stream, StreamExt, TryStreamExt, unfold},
+  stream::{FuturesUnordered, Stream, StreamExt, iter, unfold},
 };
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
@@ -140,27 +140,54 @@ impl Html {
 
 type HeadKey = (bool, String);
 type HeadIdx = HashMap<HeadKey, usize>;
+fn link_head_key(rel: &str, href: Option<&str>, as_attr: Option<&str>) -> Option<HeadKey> {
+  if rel.eq_ignore_ascii_case("canonical") {
+    Some((false, "lc".into()))
+  } else if rel.eq_ignore_ascii_case("stylesheet") {
+    Some((true, format!("s:{}", href?)))
+  } else if rel.eq_ignore_ascii_case("modulepreload") {
+    Some((true, format!("m:{}", href?)))
+  } else if rel.eq_ignore_ascii_case("preload") {
+    let t = as_attr.map_or_else(|| "0".into(), |v| format!("1{}", v.to_ascii_lowercase()));
+    Some((true, format!("p:{t}\0{}", href?)))
+  } else {
+    None
+  }
+}
 fn head_key(node: &Html) -> Option<HeadKey> {
   let Html::Element(tag, attrs, _) = node else {
     return None;
   };
   let a = |t| attrs.iter().find_map(|(k, v)| k.eq_ignore_ascii_case(t).then_some(v.as_ref()));
-  Some(match tag.to_ascii_lowercase().as_str() {
-    "title" => (false, "t".into()),
-    "meta" if a("charset").is_some() => (false, "mc".into()),
-    "meta" => a("name").map(|n| (false, format!("mn:{}", n.to_ascii_lowercase()))).or_else(|| a("property").map(|p| (false, format!("mp:{}", p.to_ascii_lowercase()))))?,
-    "link" => match a("rel")?.to_ascii_lowercase().as_str() {
-      "canonical" => (false, "lc".into()),
-      "stylesheet" => (true, format!("s:{}", a("href")?)),
-      "modulepreload" => (true, format!("m:{}", a("href")?)),
-      "preload" => {
-        let t = a("as").map_or_else(|| "0".into(), |v| format!("1{}", v.to_ascii_lowercase()));
-        (true, format!("p:{t}\0{}", a("href")?))
+  if tag.eq_ignore_ascii_case("title") {
+    Some((false, "t".into()))
+  } else if tag.eq_ignore_ascii_case("meta") {
+    if a("charset").is_some() {
+      Some((false, "mc".into()))
+    } else {
+      a("name").map(|n| (false, format!("mn:{}", n.to_ascii_lowercase()))).or_else(|| a("property").map(|p| (false, format!("mp:{}", p.to_ascii_lowercase()))))
+    }
+  } else if tag.eq_ignore_ascii_case("link") {
+    link_head_key(a("rel")?, a("href"), a("as"))
+  } else {
+    None
+  }
+}
+fn head_element_key(el: &HeadElement) -> Option<HeadKey> {
+  match el {
+    HeadElement::Meta { name, .. } => Some((false, format!("mn:{}", name.to_ascii_lowercase()))),
+    HeadElement::Link { rel, href } => {
+      if rel.eq_ignore_ascii_case("canonical") {
+        Some((false, "lc".into()))
+      } else if rel.eq_ignore_ascii_case("stylesheet") || rel.eq_ignore_ascii_case("modulepreload") || rel.eq_ignore_ascii_case("preload") {
+        let clean = sanitize_url_attr(href);
+        link_head_key(rel, Some(clean.as_ref()), None)
+      } else {
+        None
       }
-      _ => return None,
-    },
-    _ => return None,
-  })
+    }
+    HeadElement::Style(_) => None,
+  }
 }
 fn dedupe_push<T>(out: &mut Vec<T>, idx: &mut HeadIdx, k: Option<HeadKey>, x: T) {
   let Some(k) = k else { return out.push(x) };
@@ -185,15 +212,28 @@ impl HeadCollector {
       }
     }
   }
-  fn filter_emit_once(self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
-    let keep = |n: &Html| head_key(n).is_none_or(|k| !k.0 || em.insert(k));
-    self.0.into_iter().filter(keep).collect()
+  fn filter_emit_once(mut self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+    let mut drop_idx: Option<Vec<bool>> = None;
+    for (k, i) in self.1 {
+      if k.0 && !em.insert(k) {
+        drop_idx.get_or_insert_with(|| vec![false; self.0.len()])[i] = true;
+      }
+    }
+    if let Some(drop_idx) = drop_idx {
+      let mut i = 0;
+      self.0.retain(|_| {
+        let keep = !drop_idx[i];
+        i += 1;
+        keep
+      });
+    }
+    self.0
   }
 }
 pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
   let (mut out, mut idx) = (Vec::new(), HeadIdx::new());
   for el in items {
-    dedupe_push(&mut out, &mut idx, head_key(&el.clone().into_html()), el);
+    dedupe_push(&mut out, &mut idx, head_element_key(&el), el);
   }
   out
 }
@@ -684,7 +724,9 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
           if let Some((h, _)) = head.as_deref_mut() {
             h.extend(v);
           } else {
-            push_rev(st, v);
+            let mut hc = HeadCollector::default();
+            hc.extend(v);
+            push_rev(st, hc.0);
           }
         }
       },
@@ -746,13 +788,66 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
     }
   }
 }
-fn splice_head(mut html: String, head: &str, off: Option<usize>) -> String {
+fn has_suspense(root: &Html) -> bool {
+  match root {
+    Html::Suspense(..) => return true,
+    Html::Text(_) | Html::Raw(_) | Html::Empty => return false,
+    _ => {}
+  }
+  let mut st = vec![root];
+  while let Some(node) = st.pop() {
+    match node {
+      Html::Suspense(..) => return true,
+      Html::Element(_, _, ch) | Html::Fragment(ch) | Html::Head(ch) => st.extend(ch.iter()),
+      Html::Island(_, _, _, ch) => st.push(ch),
+      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
+    }
+  }
+  false
+}
+fn find_head_close(html: &str, off: Option<usize>) -> usize {
+  off.filter(|&p| p <= html.len() && html.is_char_boundary(p)).or_else(|| find_raw_tag_close(html, "head").map(|(p, _)| p)).unwrap_or(0)
+}
+fn splice_head(mut html: String, mut head: String, off: Option<usize>, extra_cap: usize) -> String {
   if head.is_empty() {
+    if extra_cap > 0 {
+      html.reserve(extra_cap);
+    }
     return html;
   }
-  let pos = off.filter(|&p| p <= html.len() && html.is_char_boundary(p)).or_else(|| html.find("</head>")).unwrap_or(0);
-  html.insert_str(pos, head);
-  html
+  if html.is_empty() {
+    if extra_cap > 0 {
+      head.reserve(extra_cap);
+    }
+    return head;
+  }
+  let pos = find_head_close(&html, off);
+  if pos == html.len() {
+    html.reserve(head.len() + extra_cap);
+    html.push_str(&head);
+    return html;
+  }
+  if pos == 0 {
+    head.reserve(html.len() + extra_cap);
+    head.push_str(&html);
+    return head;
+  }
+  let (prefix, suffix) = html.split_at(pos);
+  let mut out = String::with_capacity(html.len() + head.len() + extra_cap);
+  out.push_str(prefix);
+  out.push_str(&head);
+  out.push_str(suffix);
+  out
+}
+fn render_sync_buffered(html: Html) -> String {
+  let (mut out, mut hs) = (String::new(), HeadState::default());
+  walk_v(vec![html], &mut out, Some(&mut hs), None, None);
+  if hs.0.0.is_empty() {
+    return out;
+  }
+  let mut hbuf = String::new();
+  walk_v(hs.0.0, &mut hbuf, None, None, None);
+  splice_head(out, hbuf, hs.1, 0)
 }
 fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>) {
   let _ = write!(out, "<template {id_attr}>");
@@ -799,16 +894,19 @@ fn make_to(opts: &RenderOptions) -> To {
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mut shell, mut hs, mut pend) = (String::new(), HeadState::default(), (Vec::new(), 0u64));
   walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend));
-  let em: HashSet<HeadKey> = hs.0.1.keys().filter(|k| k.0).cloned().collect();
+  let (HeadCollector(head_nodes, head_idx), head_off) = hs;
   let mut hbuf = String::new();
-  walk_v(hs.0.0, &mut hbuf, None, None, Some(&mut pend));
+  walk_v(head_nodes, &mut hbuf, None, None, Some(&mut pend));
   let (pending, nid) = pend;
-  let open = opts.nonce.as_deref().map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)));
-  let tail = (!pending.is_empty() && shell.ends_with(CLOSING_TAIL)).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
-  let mut init = splice_head(shell, &hbuf, hs.1);
-  if !pending.is_empty() {
-    let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
+  if pending.is_empty() {
+    let init = splice_head(shell, hbuf, head_off, 0);
+    return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
+  let em: HashSet<HeadKey> = head_idx.into_keys().filter(|k| k.0).collect();
+  let open = opts.nonce.as_deref().map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)));
+  let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
+  let mut init = splice_head(shell, hbuf, head_off, open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len());
+  let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
   let (mut act, mut err_fbs, mut inf) = (BTreeSet::new(), HashMap::new(), InFlight::new());
   spawn_all(pending, Some(&mut act), &mut err_fbs, &mut inf, to);
@@ -946,7 +1044,23 @@ impl InOrderState {
         }
       }
     }
-    Ok((!self.out.is_empty() || !head.is_empty()).then(|| splice_head(std::mem::take(&mut self.out), &head, off)))
+    Ok((!self.out.is_empty() || !head.is_empty()).then(|| splice_head(std::mem::take(&mut self.out), head, off, 0)))
+  }
+  async fn render_buffered(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
+    let (to, mode, fb) = (make_to(opts), opts.error_mode, opts.error_fallback.as_ref());
+    let mut s = Self::default();
+    s.q = VecDeque::from(s.walk(html, to));
+    loop {
+      let (mut q, mut out) = (std::mem::take(&mut s.q), std::mem::take(&mut s.out));
+      let stop = s.drain_queue(&mut q, &mut out, true, to, mode, fb);
+      (s.q, s.out) = (q, out);
+      match stop {
+        DrainStop::Done => return Ok(s.flush_head(to, mode, fb).await?.unwrap_or_default()),
+        DrainStop::StrictErr(_, e) => return Err(e),
+        DrainStop::Blocked if !s.poll_next(to).await => return Ok(s.flush_head(to, mode, fb).await?.unwrap_or_default()),
+        DrainStop::Blocked => {}
+      }
+    }
   }
 }
 fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Option<(Result<String, SsrError>, InOrderState)> {
@@ -956,7 +1070,11 @@ fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Optio
     Err(e) => Some((Err(e), InOrderState::default())),
   }
 }
-fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream {
+fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
+  if !has_suspense(&html) {
+    let out = render_sync_buffered(html);
+    return Box::pin(iter((!out.is_empty()).then_some(Ok(out))));
+  }
   let (to, mode, fb) = (make_to(&opts), opts.error_mode, opts.error_fallback);
   let mut st = InOrderState::default();
   st.q = VecDeque::from(st.walk(html, to));
@@ -967,7 +1085,7 @@ fn in_order_stream(html: Html, opts: RenderOptions, buf_all: bool) -> HtmlStream
         let (mut q, mut out) = (std::mem::take(&mut s.q), std::mem::take(&mut s.out));
         let stop = s.drain_queue(&mut q, &mut out, true, to, mode, fb.as_ref());
         (s.q, s.out) = (q, out);
-        if !buf_all && !matches!(stop, DrainStop::Done) {
+        if !matches!(stop, DrainStop::Done) {
           match s.flush_head(to, mode, fb.as_ref()).await {
             Ok(Some(b)) => {
               s.flushed = true;
@@ -998,7 +1116,10 @@ pub async fn render_to_string(html: Html) -> String {
   render_to_string_with_options(html, &RenderOptions::default()).await.expect("Fallback")
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  in_order_stream(html, opts.clone(), true).try_collect().await
+  if !has_suspense(&html) {
+    return Ok(render_sync_buffered(html));
+  }
+  InOrderState::render_buffered(html, opts).await
 }
 pub fn render_stream(html: Html) -> HtmlStream {
   render_stream_with_options(html, RenderOptions::default())
@@ -1006,7 +1127,7 @@ pub fn render_stream(html: Html) -> HtmlStream {
 pub fn render_stream_with_options(html: Html, opts: RenderOptions) -> HtmlStream {
   match opts.streaming_mode {
     StreamingMode::OutOfOrder => out_of_order_stream(html, opts),
-    StreamingMode::InOrder => in_order_stream(html, opts, false),
+    StreamingMode::InOrder => in_order_stream(html, opts),
   }
 }
 pub fn into_box_byte_stream<E: 'static, F: Fn(SsrError) -> E + Send + 'static>(html: Html, options: RenderOptions, map_err: F) -> BoxByteStream<E> {
