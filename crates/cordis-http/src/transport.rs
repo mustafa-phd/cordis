@@ -171,7 +171,10 @@ mod native {
         );
         fns! {
             pub fn with_workers_pool_limit_and_tls(w: usize, max: usize, tls: HttpTlsConfig) -> Result<Self, HttpError> {
-                let (default_tls_digest, default_tls, dns_cache, count) = (tls.digest(), build_http_tls(&tls)?, SsrfDnsCache::new(), w.max(1));
+                Self::with_workers_pool_limit_tls_and_dns(w, max, tls, SsrfDnsCache::new())
+            }
+            pub fn with_workers_pool_limit_tls_and_dns(w: usize, max: usize, tls: HttpTlsConfig, dns_cache: SsrfDnsCache) -> Result<Self, HttpError> {
+                let (default_tls_digest, default_tls, count) = (tls.digest(), build_http_tls(&tls)?, w.max(1));
                 let (mut workers, mut handles) = (Vec::with_capacity(count), Vec::with_capacity(count));
                 for i in 0..count {
                     let (tx, rx) = mpsc::unbounded_channel();

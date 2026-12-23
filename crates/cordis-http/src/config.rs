@@ -33,8 +33,8 @@ pub_fns! {
     pub fn sanitize_url(raw: &str) -> String { Url::parse(raw).map_or_else(|_| { if let Some(s) = raw.find("://") { let rest = &raw[s + 3..]; let end = rest.find(['/', '?', '#']).unwrap_or(rest.len()); if let Some(at) = rest[..end].rfind('@') { return format!("{}{}", &raw[..s + 3], &rest[at + 1..]); } } raw.to_owned() }, |u| sanitize_parsed_url(&u)) }
     pub fn sanitize_parsed_url(url: &Url) -> String { if url.username().is_empty() && url.password().is_none() { return url.as_str().to_owned(); } let mut c = url.clone(); let _ = (c.set_username(""), c.set_password(None)); c.into() }
     pub(crate) fn redirect_changes_host_or_port(a: &Url, b: &Url) -> bool { a.host_str().map(str::to_ascii_lowercase) != b.host_str().map(str::to_ascii_lowercase) || a.port_or_known_default() != b.port_or_known_default() || !a.scheme().eq_ignore_ascii_case(b.scheme()) }
-    pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> { postcard::to_allocvec(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}"))) }
-    pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> { let (v, rest) = postcard::take_from_bytes(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}")))?; if !rest.is_empty() { return Err(HttpError::decode_error("postcard trailing bytes")); } Ok(v) }
+    pub fn to_postcard_bytes<T: Serialize + ?Sized>(v: &T) -> Result<Vec<u8>, HttpError> { cordis_core::codec::encode_postcard(v).map_err(|e| HttpError::decode_error(format!("postcard serialize: {e}"))) }
+    pub fn from_postcard_bytes<T: DeserializeOwned>(b: &[u8]) -> Result<T, HttpError> { cordis_core::codec::decode_postcard(b).map_err(|e| HttpError::decode_error(format!("postcard deserialize: {e}"))) }
     pub fn resolve_url(raw: &str, base_url: Option<&str>, params: &[(String, String)]) -> Result<Url, HttpError> {
         let mut url = Url::parse(raw).or_else(|e1| match base_url {
             Some(base) => Url::parse(base).map_err(|e| HttpError::invalid_url(format!("invalid base_url: {e}")))?.join(raw).map_err(|e| HttpError::invalid_url(format!("invalid relative URL: {e}"))),

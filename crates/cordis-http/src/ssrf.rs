@@ -125,7 +125,7 @@ macro_rules! tls_fns {
 impl HttpTlsConfig {
     ssrf_fns! {
         pub fn new() -> Self { Self::default() }
-        pub fn digest(&self) -> [u8; 32] { *blake3::hash(&postcard::to_allocvec(self).unwrap_or_default()).as_bytes() }
+        pub fn digest(&self) -> [u8; 32] { *blake3::hash(&cordis_core::codec::encode_postcard(self).unwrap_or_default()).as_bytes() }
     }
     tls_fns!(
         set: [with_require_pq_kex: require_pq_kex: bool, with_webpki_roots: use_webpki_roots: bool, with_session_cache_capacity: session_cache_capacity: usize];
@@ -175,10 +175,12 @@ mod native {
     }
 
     type DnsCacheMap = LruCache<String, (Vec<IpAddr>, Instant)>;
+    pub type DnsResolverFn = Arc<dyn Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync>;
     #[derive(Clone)]
     pub struct SsrfDnsCache {
         inner: Arc<Mutex<DnsCacheMap>>,
         ttl: Duration,
+        resolver: Option<DnsResolverFn>,
     }
     impl Default for SsrfDnsCache {
         fn default() -> Self {
@@ -188,7 +190,8 @@ mod native {
     impl SsrfDnsCache {
         ssrf_fns! {
             pub fn new() -> Self { Self::with_config(DnsCacheConfig::default()) }
-            pub fn with_config(cfg: DnsCacheConfig) -> Self { Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl } }
+            pub fn with_config(cfg: DnsCacheConfig) -> Self { Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl, resolver: None } }
+            pub fn with_config_and_resolver<F>(cfg: DnsCacheConfig, resolver: F) -> Self where F: Fn(&str, u16) -> Result<Vec<IpAddr>, String> + Send + Sync + 'static { Self { inner: Arc::new(Mutex::new(LruCache::with_capacity(cfg.capacity))), ttl: cfg.ttl, resolver: Some(Arc::new(resolver)) } }
             pub fn len(&self) -> usize { self.inner.lock().map_or(0, |g| g.len()) }
             pub fn is_empty(&self) -> bool { self.len() == 0 }
             pub fn clear(&self) { if let Ok(mut g) = self.inner.lock() { g.clear(); } }
@@ -204,8 +207,11 @@ mod native {
                 if let Ok(ip) = norm.parse::<IpAddr>() { return check(&[ip]); }
                 if !lb && is_blocked_hostname(&norm) { return Err(SsrfError::BlockedHostname { host: norm }); }
                 if let Ok(mut g) = self.inner.lock() && let Some((addrs, exp)) = g.get(&norm) && *exp > Instant::now() { return check(&addrs.clone()); }
-                let (h, dns_err) = (norm.clone(), |reason: String| SsrfError::DnsResolutionFailed { host: norm.clone(), reason });
-                let resolved = ntex::rt::spawn_blocking(move || (h.as_str(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string())).await.map_err(|e| dns_err(e.to_string()))?.map_err(&dns_err)?;
+                let (h, dns_err, custom) = (norm.clone(), |reason: String| SsrfError::DnsResolutionFailed { host: norm.clone(), reason }, self.resolver.clone());
+                let resolved = ntex::rt::spawn_blocking(move || match custom {
+                    Some(res) => res(h.as_str(), port),
+                    None => (h.as_str(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
+                }).await.map_err(|e| dns_err(e.to_string()))?.map_err(&dns_err)?;
                 if resolved.is_empty() { return Err(dns_err("no addresses returned".into())); }
                 let out = check(&resolved)?;
                 if let Ok(mut g) = self.inner.lock() { g.insert(norm, (resolved, Instant::now() + self.ttl)); }
@@ -256,6 +262,6 @@ mod native {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{
-    DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, SsrfDnsCache,
-    build_rustls_client_config, pq_crypto_provider,
+    DEFAULT_DNS_CACHE_CAPACITY, DEFAULT_DNS_CACHE_TTL_MS, DnsCacheConfig, DnsResolverFn,
+    SsrfDnsCache, build_rustls_client_config, pq_crypto_provider,
 };
