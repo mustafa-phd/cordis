@@ -870,7 +870,7 @@ impl TemplateCompiler {
     let line_starts: Vec<usize> = std::iter::once(0).chain(source.as_bytes().iter().enumerate().filter_map(|(i, &b)| (b == b'\n').then_some(i + 1))).collect();
     let frontmatter = fm_src.filter(|(fm, _)| !fm.trim().is_empty()).map(|(fm, fm_off)| compile_frontmatter_with_base(fm, span_at(&line_starts, source.len(), fm_off), &self.limits)).transpose()?;
     let imports = frontmatter.as_ref().map_or_else(Vec::new, |fm| fm.imports.clone());
-    let mut sc = Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits };
+    let mut sc = Scanner { src: source, line_starts: &line_starts, i: body_offset, end: source.len(), depth: 0, max_depth: self.limits.max_depth, limits: &self.limits, eof_no_gt: false };
     let ops = sc.scan_until(None, &[])?;
     let estimated_size = ops.iter().map(|o| if let IrOp::StaticHtml(s) = o { s.len() } else { 32 }).sum::<usize>().max(64);
     Ok(CompiledTemplate { hash, frontmatter, prop_schema, imports, ops, estimated_size })
@@ -899,6 +899,7 @@ struct Scanner<'a> {
   depth: usize,
   max_depth: usize,
   limits: &'a VmLimits,
+  eof_no_gt: bool,
 }
 impl<'a> Scanner<'a> {
   fn rest(&self) -> &'a str {
@@ -947,9 +948,9 @@ impl<'a> Scanner<'a> {
   fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
     match mode {
       BlockMode::Content(ctx) => self.scan_until_ctx(None, stop_kws, ctx),
-      BlockMode::HtmlAttrs { strip_slot_attr } => {
+      BlockMode::HtmlAttrs => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
-        let _ = self.scan_html_attrs(&mut ops, &mut lit, strip_slot_attr, stop_kws)?;
+        let _ = self.scan_html_attrs(&mut ops, &mut lit, false, stop_kws)?;
         Self::push_text(&mut ops, &lit);
         Ok(ops)
       }
@@ -1095,7 +1096,9 @@ impl<'a> Scanner<'a> {
   }
   fn scan_markup_or_comment(&mut self, lit: &mut String) -> Result<(), TemplateError> {
     let rest = self.rest();
-    if let Some(len) = scan_markup_decl(rest) {
+    if !self.eof_no_gt
+      && let Some(len) = scan_markup_decl(rest)
+    {
       lit.push_str(&rest[..len]);
       self.i += len;
       Ok(())
@@ -1104,6 +1107,7 @@ impl<'a> Scanner<'a> {
     } else if rest.as_bytes().get(..9).is_some_and(|s| s.eq_ignore_ascii_case(b"<![cdata[")) {
       Err(TemplateError::parse("unclosed CDATA section `<![CDATA[`", self.sp(self.i)))
     } else {
+      self.eof_no_gt = true;
       lit.push('<');
       self.i += 1;
       Ok(())
@@ -1137,7 +1141,7 @@ impl<'a> Scanner<'a> {
     Ok(true)
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
-    let mut sub = Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits };
+    let mut sub = Scanner { src: self.src, line_starts: self.line_starts, i: start, end, depth: self.depth, max_depth: self.max_depth, limits: self.limits, eof_no_gt: false };
     sub.scan_until_ctx(None, &[], text_ctx)
   }
   fn scan_html_start_tag(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, strip_slot_attr: bool) -> Result<(&'a str, bool), TemplateError> {
@@ -1185,7 +1189,7 @@ impl<'a> Scanner<'a> {
           self.i += 2;
         } else {
           Self::push_text(ops, &std::mem::take(lit));
-          let op = self.scan_html_attr_brace(strip_slot_attr)?;
+          let op = self.scan_html_attr_brace()?;
           ops.push(op);
           if self.i < self.end {
             let nb = self.src.as_bytes()[self.i];
@@ -1331,11 +1335,11 @@ impl<'a> Scanner<'a> {
     }
     Ok(false)
   }
-  fn scan_html_attr_brace(&mut self, strip_slot_attr: bool) -> Result<IrOp, TemplateError> {
+  fn scan_html_attr_brace(&mut self) -> Result<IrOp, TemplateError> {
     let open = self.i;
     let (raw, sp) = self.read_braced()?;
     let t = raw.trim();
-    let mode = BlockMode::HtmlAttrs { strip_slot_attr };
+    let mode = BlockMode::HtmlAttrs;
     if let Some(c) = strip_kw(t, "#if") {
       self.dive(open, |s| s.scan_if(c, sp, open, mode))
     } else if let Some(e) = strip_kw(t, "#each") {
@@ -1372,7 +1376,7 @@ impl<'a> Scanner<'a> {
     }
     let iterable = compile_expression(iter_src.trim(), sp, self.limits)?;
     let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
-    if matches!(mode, BlockMode::HtmlAttrs { .. }) && !body.is_empty() {
+    if matches!(mode, BlockMode::HtmlAttrs) && !body.is_empty() {
       let has_lead_ws = matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()));
       let has_trail_ws = matches!(body.last(), Some(IrOp::StaticHtml(s)) if s.ends_with(|c: char| c.is_ascii_whitespace()));
       if !has_lead_ws && !has_trail_ws {
@@ -1483,7 +1487,7 @@ impl<'a> Scanner<'a> {
 #[derive(Clone, Copy)]
 enum BlockMode {
   Content(EscapeContext),
-  HtmlAttrs { strip_slot_attr: bool },
+  HtmlAttrs,
 }
 
 fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
@@ -1615,6 +1619,7 @@ fn peek_static_slot_attr(rest: &str) -> Option<String> {
     }
     return None;
   }
+  let mut block_depth = 0usize;
   while !s.is_empty() {
     s = s.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
     if s.is_empty() {
@@ -1625,7 +1630,14 @@ fn peek_static_slot_attr(rest: &str) -> Option<String> {
       continue;
     }
     if s.starts_with('{') {
-      s = &s[find_closing_brace(&s[1..])? + 2..];
+      let rel = find_closing_brace(&s[1..])?;
+      let inner = s[1..1 + rel].trim();
+      if strip_kw(inner, "#if").is_some() || strip_kw(inner, "#each").is_some() {
+        block_depth += 1;
+      } else if matches!(inner, "/if" | "/each") {
+        block_depth = block_depth.saturating_sub(1);
+      }
+      s = &s[rel + 2..];
       continue;
     }
     let nn = s.find(|c: char| c.is_ascii_whitespace() || matches!(c, '=' | '/' | '"' | '\'' | '{' | '}')).unwrap_or(s.len());
@@ -1645,7 +1657,7 @@ fn peek_static_slot_attr(rest: &str) -> Option<String> {
         (&a[..end_u], &a[end_u..])
       };
       s = next;
-      if name.eq_ignore_ascii_case("slot") && !val.is_empty() && !val.contains('{') && !val.contains('}') {
+      if block_depth == 0 && name.eq_ignore_ascii_case("slot") && !val.is_empty() && !val.contains('{') && !val.contains('}') {
         return Some(val.to_owned());
       }
     }
@@ -1890,11 +1902,23 @@ fn out_buf(segs: &mut Vec<Seg>) -> &mut String {
     _ => unreachable!(),
   }
 }
-fn push_pending(segs: &mut Vec<Seg>, allow_async: bool, fb: Option<String>, producer: AsyncSlotProducer) -> Result<(), TemplateError> {
+fn pending_cost(fb: Option<&str>) -> usize {
+  1usize.saturating_add(fb.map_or(0, str::len))
+}
+fn push_pending(segs: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool, fb: Option<String>, producer: AsyncSlotProducer) -> Result<(), TemplateError> {
   if !allow_async {
     return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
   }
+  budget.charge_alloc(pending_cost(fb.as_deref()), SourceSpan::default())?;
   segs.push(Seg::Pending(fb, producer));
+  Ok(())
+}
+fn push_pending_ref(segs: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool, fb: Option<&str>, producer: &AsyncSlotProducer) -> Result<(), TemplateError> {
+  if !allow_async {
+    return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
+  }
+  budget.charge_alloc(pending_cost(fb), SourceSpan::default())?;
+  segs.push(Seg::Pending(fb.map(str::to_owned), Arc::clone(producer)));
   Ok(())
 }
 
@@ -2006,20 +2030,24 @@ impl OutputBuf<'_> {
   }
 }
 
-fn snapshot_seg_range(src: &[Seg], start: SegPos, end: SegPos) -> Vec<Seg> {
+fn snapshot_seg_range(src: &[Seg], start: SegPos, end: SegPos, budget: &mut VmBudget) -> Result<Vec<Seg>, TemplateError> {
   let mut out = Vec::new();
   for (idx, seg) in src.iter().enumerate().take(seg_last_idx(end) + 1).skip(start.seg_idx) {
     match seg {
       Seg::Ready(s) => {
         let (lo, hi) = seg_slice_bounds(idx, s.len(), start, end);
         if hi > lo {
+          budget.charge_alloc(hi - lo, SourceSpan::default())?;
           out_buf(&mut out).push_str(&s[lo..hi]);
         }
       }
-      Seg::Pending(fb, prod) => out.push(Seg::Pending(fb.clone(), Arc::clone(prod))),
+      Seg::Pending(fb, prod) => {
+        budget.charge_alloc(pending_cost(fb.as_deref()), SourceSpan::default())?;
+        out.push(Seg::Pending(fb.clone(), Arc::clone(prod)));
+      }
     }
   }
-  out
+  Ok(out)
 }
 
 fn replay_seg_range_disjoint(src: &[Seg], start: SegPos, end: SegPos, dst: &mut Vec<Seg>, budget: &mut VmBudget, allow_async: bool) -> Result<(), TemplateError> {
@@ -2032,7 +2060,7 @@ fn replay_seg_range_disjoint(src: &[Seg], start: SegPos, end: SegPos, dst: &mut 
           out_buf(dst).push_str(&s[lo..hi]);
         }
       }
-      Seg::Pending(fb, prod) => push_pending(dst, allow_async, fb.clone(), Arc::clone(prod))?,
+      Seg::Pending(fb, prod) => push_pending_ref(dst, budget, allow_async, fb.as_deref(), prod)?,
     }
   }
   Ok(())
@@ -2050,8 +2078,12 @@ fn replay_seg_range_in_place(segs: &mut Vec<Seg>, start: SegPos, end: SegPos, bu
         }
       }
       Seg::Pending(fb, prod) => {
+        if !allow_async {
+          return Err(TemplateError::Render("template contains async slots; use render_to_string_async or render_stream".into()));
+        }
+        budget.charge_alloc(pending_cost(fb.as_deref()), SourceSpan::default())?;
         let (fb, prod) = (fb.clone(), Arc::clone(prod));
-        push_pending(segs, allow_async, fb, prod)?;
+        segs.push(Seg::Pending(fb, prod));
       }
     }
   }
@@ -2066,7 +2098,7 @@ fn replay_buffered_segs(buf: &[Seg], dst: &mut Vec<Seg>, budget: &mut VmBudget, 
         out_buf(dst).push_str(t);
       }
       Seg::Ready(_) => {}
-      Seg::Pending(fb, prod) => push_pending(dst, allow_async, fb.clone(), Arc::clone(prod))?,
+      Seg::Pending(fb, prod) => push_pending_ref(dst, budget, allow_async, fb.as_deref(), prod)?,
     }
   }
   Ok(())
@@ -2246,7 +2278,7 @@ impl Eval<'_> {
                   *state_cell.borrow_mut() = SlotState::Empty;
                 } else {
                   handled = true;
-                  *state_cell.borrow_mut() = if out.is_main() { SlotState::InMain { start, end } } else { SlotState::Buffered(snapshot_seg_range(out.segs, start, end)) };
+                  *state_cell.borrow_mut() = if out.is_main() { SlotState::InMain { start, end } } else { SlotState::Buffered(snapshot_seg_range(out.segs, start, end, self.budget)?) };
                 }
               }
               SlotAction::Empty => {}
@@ -2283,7 +2315,7 @@ impl Eval<'_> {
               } else {
                 None
               };
-              push_pending(out.segs, self.allow_async, fb, Arc::clone(prod))?;
+              push_pending(out.segs, self.budget, self.allow_async, fb, Arc::clone(prod))?;
             } else if !fallback.is_empty() {
               self.depth += 1;
               let r = self.with_op_depth(SourceSpan::default(), |e| e.ops(fallback, cur_path, env, frames, slots, out));
@@ -2361,9 +2393,12 @@ pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateVal
   Ok(TemplateStream { inner: render_stream_with_options(render_to_ssr_html(tpl, props, ctx)?, ctx.options.clone()) })
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  render_to_string_with_options(render_to_ssr_html(tpl, props, ctx)?, &ctx.options).await.map_err(map_ssr_err)
+  render_to_string_with_options(render_to_ssr_html_inner(tpl, props, ctx, false)?, &ctx.options).await.map_err(map_ssr_err)
 }
 pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
+  render_to_ssr_html_inner(tpl, props, ctx, true)
+}
+fn render_to_ssr_html_inner(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool) -> Result<Html, TemplateError> {
   let mut nodes: Vec<Html> = eval_root(tpl, props, ctx, true)?
     .into_iter()
     .filter_map(|seg| match seg {
@@ -2372,7 +2407,7 @@ pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, Templa
       Seg::Pending(fb, prod) => {
         let fut = prod();
         let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move { fut.await.map(raw).map_err(|e| SsrError::Deferred(e.to_string())) });
-        let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (raw(s.clone()), Some(raw(s))));
+        let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| if include_loading { (raw(s.clone()), Some(raw(s))) } else { (Html::Empty, Some(raw(s))) });
         Some(try_suspense_with_fallback(loading, err_fb, mapped))
       }
     })

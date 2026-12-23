@@ -422,9 +422,9 @@ async fn rejects_bare_start_tag_braces_and_sanitizes_start_tag_blocks() {
   let false_props = props([("active", TemplateValue::Bool(false)), ("alt", TemplateValue::Bool(false)), ("items", TemplateValue::List(vec![]))]);
   assert!(render_to_string(&tpl, &false_props, &ctx).unwrap().contains("<a hidden>link</a>"));
 
-  // strip_slot_attr propagates through start-tag control blocks.
+  // Top-level static named slot is stripped while nested conditional `slot` attributes remain intact.
   let slot_ctx = ctx_with_components([("Card", "<section><slot name=\"hdr\" /></section>")]);
-  assert_eq!(render("<Card><div slot=\"hdr\" {#if active}slot=\"dup\" class=\"ok\"{/if}>Hi</div></Card>", &p, &slot_ctx).unwrap(), "<section><div  class=\"ok\">Hi</div></section>");
+  assert_eq!(render("<Card><div slot=\"hdr\" {#if active}slot=\"dup\" class=\"ok\"{/if}>Hi</div></Card>", &p, &slot_ctx).unwrap(), "<section><div slot=\"dup\" class=\"ok\">Hi</div></section>");
 }
 
 #[tokio::test]
@@ -765,4 +765,72 @@ fn bulk_scans_large_static_html_and_multibyte_utf8_accurately() {
   ctx.limits.max_allocations = expected.len() + 1024;
   let rendered = render_to_string(&tpl, &props([("ok", TemplateValue::Bool(true)), ("name", TemplateValue::from("Ada"))]), &ctx).unwrap();
   assert_eq!(rendered, expected);
+}
+
+#[test]
+fn scans_unterminated_markup_decls_in_linear_time_and_preserves_conditional_slot_attrs() {
+  use std::time::Instant;
+
+  for prefix in ["<!", "<?"] {
+    let src = prefix.repeat(16_384);
+    let start = Instant::now();
+    let tpl = compile(&src);
+    assert!(start.elapsed().as_secs() < 2, "unterminated `{prefix}` scan took too long");
+    let mut ctx = RenderContext::new();
+    ctx.limits.max_allocations = src.len() + 64;
+    assert_eq!(render_to_string(&tpl, &HashMap::new(), &ctx).unwrap(), src);
+  }
+
+  // Unclosed comments and CDATA still return Parse errors even after `<!` sets `eof_no_gt`.
+  for bad in ["<!foo<!-- unclosed", "<?pi<![CDATA[unclosed", "<!-- unclosed", "<![CDATA[unclosed"] {
+    assert!(matches!(TemplateCompiler::new().compile(bad), Err(TemplateError::Parse { .. })), "expected Parse error for `{bad}`");
+  }
+
+  // Conditional `slot="header"` inside `{#if}` / `{#each}` is not statically routed or stripped.
+  let slot_ctx = ctx_with_components([("Card", "<article><header><slot name=\"header\">no-hdr</slot></header><main><slot>no-body</slot></main></article>")]);
+  let cond_src = "<Card><div {#if ok}slot=\"header\"{/if}>IfBody</div></Card>";
+  assert_eq!(render(cond_src, &props([("ok", TemplateValue::Bool(true))]), &slot_ctx).unwrap(), "<article><header>no-hdr</header><main><div slot=\"header\">IfBody</div></main></article>");
+  assert_eq!(render(cond_src, &props([("ok", TemplateValue::Bool(false))]), &slot_ctx).unwrap(), "<article><header>no-hdr</header><main><div >IfBody</div></main></article>");
+
+  let each_src = "<Card><div {#each xs as x}slot=\"header\"{/each}>EachBody</div></Card>";
+  assert_eq!(
+    render(each_src, &props([("xs", TemplateValue::List(vec![TemplateValue::Int(1)]))]), &slot_ctx).unwrap(),
+    "<article><header>no-hdr</header><main><div  slot=\"header\">EachBody</div></main></article>"
+  );
+
+  // Top-level static `slot="header"` after a control block still routes to the named slot and strips `slot`.
+  let top_src = "<Card><div {#if ok}class=\"on\"{/if} slot=\"header\">TopHdr</div></Card>";
+  assert_eq!(render(top_src, &props([("ok", TemplateValue::Bool(true))]), &slot_ctx).unwrap(), "<article><header><div class=\"on\">TopHdr</div></header><main>no-body</main></article>");
+}
+
+#[tokio::test]
+async fn enforces_vm_budget_on_async_pending_segments_and_buffered_slot_snapshots() {
+  // 1. Repeated async slots charge VmBudget per pending segment.
+  let loop_tpl = compile("{#each xs as x}<slot name=\"feed\" />{/each}");
+  let xs = props([("xs", TemplateValue::List(vec![TemplateValue::Int(1); 10]))]);
+  let mut ctx = RenderContext::new().with_async_slot("feed", || async { Ok("ok".to_owned()) });
+  ctx.limits.max_allocations = 5;
+  assert!(matches!(render_to_string_async(&loop_tpl, &xs, &ctx).await, Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 5 }, .. })));
+  assert!(matches!(render_stream(&loop_tpl, &xs, &ctx), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 5 }, .. })));
+
+  // 2. Async slot fallback charges `1 + fallback.len()` when pushing Seg::Pending.
+  let fb_tpl = compile("<slot name=\"feed\">0123456789</slot>");
+  let mut fb_ctx = RenderContext::new().with_async_slot("feed", || async { Ok("live".to_owned()) });
+  fb_ctx.limits.max_allocations = 15;
+  assert!(matches!(render_to_string_async(&fb_tpl, &HashMap::new(), &fb_ctx).await, Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 15 }, .. })));
+
+  // 3. Buffered slot snapshot inside an async fallback buffer charges VmBudget.
+  let mut snap_ctx = ctx_with_components([("Wrap", "<slot name=\"feed\"><slot /></slot>")]).with_async_slot("feed", || async { Ok("live".to_owned()) });
+  snap_ctx.limits.max_allocations = 15;
+  assert!(matches!(
+    render_to_string_async(&compile("<Wrap>0123456789</Wrap>"), &HashMap::new(), &snap_ctx).await,
+    Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { limit: 15 }, .. })
+  ));
+
+  // 4. render_to_string_async skips loading fallback while preserving error fallback; render_stream emits loading fallback.
+  let err_ctx = RenderContext::new().with_async_slot("feed", || async { Err(TemplateError::Render("boom".into())) });
+  assert_eq!(render_to_string_async(&fb_tpl, &HashMap::new(), &err_ctx).await.unwrap(), "0123456789");
+  let ok_ctx = RenderContext::new().with_async_slot("feed", || async { Ok("LIVE".to_owned()) });
+  let streamed = collect_stream(render_stream(&fb_tpl, &HashMap::new(), &ok_ctx).unwrap()).await;
+  assert!(streamed.contains("0123456789") && streamed.contains("LIVE"));
 }

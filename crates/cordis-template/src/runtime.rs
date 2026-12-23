@@ -239,16 +239,20 @@ impl TemplateCache {
     id
   }
   pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
-    for d in self.entries.get_mut(&parent).map(|e| std::mem::replace(&mut e.deps, deps.clone())).unwrap_or_default() {
-      if self.entries.get_mut(&d).is_some_and(|e| e.rdeps.remove(&parent) && e.rdeps.is_empty() && !deps.contains(&d) && e.hash.is_none())
-        && let Some(e) = self.entries.remove(&d)
-      {
-        self.path_to_id.remove(&e.path);
-      }
-    }
-    for d in deps {
+    let old_deps = self.entries.get_mut(&parent).map(|e| std::mem::replace(&mut e.deps, deps.clone())).unwrap_or_default();
+    for &d in &deps {
       if let Some(e) = self.entries.get_mut(&d) {
         e.rdeps.insert(parent);
+      }
+    }
+    let mut stack: Vec<_> = old_deps.into_iter().filter(|d| !deps.contains(d)).map(|d| (parent, d)).collect();
+    while let Some((from, child)) = stack.pop() {
+      let prune = self.entries.get_mut(&child).is_some_and(|e| e.rdeps.remove(&from) && child != parent && e.rdeps.is_empty() && e.hash.is_none());
+      if prune && let Some(e) = self.entries.remove(&child) {
+        self.path_to_id.remove(&e.path);
+        for next in e.deps {
+          stack.push((child, next));
+        }
       }
     }
     let affected = self.reverse_dependents(parent);
@@ -304,11 +308,16 @@ impl TemplateCache {
       Some(a) => (Arc::clone(&a.tpl), true),
       None => (Arc::new(self.compiler.compile_with_props(source, props.clone())?), false),
     };
-    let id = self.intern_path(&norm);
+    if let Some(&existing_id) = self.path_to_id.get(&norm)
+      && let Some(prev_hash) = self.entries.get_mut(&existing_id).and_then(|e| (e.hash != Some(hash)).then(|| e.hash.take()).flatten())
+    {
+      self.release_ref(existing_id, prev_hash);
+    }
     if !dedup {
       self.insert_artifact(hash, Arc::clone(&template));
       self.compile_count += 1;
     }
+    let id = self.intern_path(&norm);
     self.bind(id, &norm, hash, props, &template);
     self.ledger.append(if dedup { "template.deduplicate" } else { "template.compile" }, hash);
     Ok(CacheUpdateOutcome { status: if dedup { CacheStatus::Deduplicated } else { CacheStatus::Compiled }, id, hash, template })
@@ -586,13 +595,17 @@ mod watcher_impl {
   pub struct TemplateWatcher {
     watcher: Arc<Watcher>,
     unsub: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    owns_watcher: bool,
   }
   impl TemplateWatcher {
     pub fn watch(fs: &Fs, root: impl Into<PathInput>, cache: Arc<RwLock<TemplateCache>>, debounce_ms: Option<u64>, on_inv: Option<InvalidationListener>) -> FsResult<Self> {
       let w = fs.watch(root, WatchOptions { filter: None, debounce_ms: debounce_ms.or(Some(DEFAULT_TEMPLATE_DEBOUNCE_MS)) })?;
-      Ok(Self::attach(w, cache, on_inv))
+      Ok(Self::attach_inner(w, cache, on_inv, true))
     }
     pub fn attach(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>) -> Self {
+      Self::attach_inner(watcher, cache, on_inv, false)
+    }
+    fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
       let root = normalize_path(&watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path())));
       let unsub = watcher.on_event(move |ev: WatchEvent| {
         let raw_path = ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path()));
@@ -601,7 +614,7 @@ mod watcher_impl {
         let inv = match ev.kind {
           WatchEventKind::RemoveDir => {
             let mut c = lock::write(&cache);
-            let paths: Vec<_> = c.path_to_id.keys().filter(|p| p.starts_with(&path) || rel_path.as_ref().is_some_and(|rp| p.starts_with(rp))).cloned().collect();
+            let paths: Vec<_> = c.path_to_id.keys().filter(|p| p.starts_with(&path) || rel_path.as_ref().is_some_and(|rp| p.starts_with(rp)) || (path == root && p.is_relative())).cloned().collect();
             let mut seen = HashSet::new();
             let mut out = Vec::new();
             for p in &paths {
@@ -628,13 +641,15 @@ mod watcher_impl {
           l(TemplateWatchInvalidation { path, kind: ev.kind, invalidated });
         }
       });
-      Self { watcher, unsub: Mutex::new(Some(unsub)) }
+      Self { watcher, unsub: Mutex::new(Some(unsub)), owns_watcher }
     }
     pub fn dispose(&self) {
       if let Some(u) = lock::lock(&self.unsub).take() {
         u();
       }
-      self.watcher.dispose();
+      if self.owns_watcher {
+        self.watcher.dispose();
+      }
     }
   }
   impl Drop for TemplateWatcher {
