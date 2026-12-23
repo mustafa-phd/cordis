@@ -1327,6 +1327,9 @@ impl Fiber {
       if d.needs_restart {
         return Step::Stop;
       }
+      if d.pending_update.is_some() {
+        return Step::Consider;
+      }
       self.finish_quiescent_locked(&mut d);
       return Step::Rest;
     }
@@ -1592,6 +1595,20 @@ impl Fiber {
   }
 
   async fn drain_after_update(&self) {
+    if self.is_root() {
+      loop {
+        let needs_restart = {
+          let mut d = write(&self.inner.data);
+          d.needs_reeval = false;
+          d.needs_restart
+        };
+        if needs_restart {
+          self.step_stop().await;
+        } else {
+          return;
+        }
+      }
+    }
     loop {
       let step = {
         let d = read(&self.inner.data);
@@ -1628,6 +1645,10 @@ impl Fiber {
   }
 
   async fn execute_update_restart(&self) -> Result<(), CoreError> {
+    if self.is_root() {
+      self.set_state(FiberState::Active);
+      return Ok(());
+    }
     {
       let mut d = write(&self.inner.data);
       d.failure = None;

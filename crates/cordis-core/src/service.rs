@@ -21,6 +21,11 @@ use std::task::{Poll, Waker};
 
 type AnyArc = Arc<dyn Any + Send + Sync>;
 pub type CheckFn = Arc<dyn Fn(&Context) -> bool + Send + Sync>;
+type ValueCheckFn = fn(&(dyn Any + Send + Sync), &Context) -> bool;
+
+fn typed_check<S: Service>(value: &(dyn Any + Send + Sync), ctx: &Context) -> bool {
+  value.downcast_ref::<S>().is_some_and(|s| s.check(ctx))
+}
 
 static NEXT_IMPL_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -161,15 +166,19 @@ pub struct ServiceChangePayload {
   pub realm: RealmId,
 }
 
+struct ServiceImplState {
+  value: AnyArc,
+  typed_key: Option<TypeId>,
+  check: Option<ValueCheckFn>,
+}
+
 pub struct ServiceImpl {
   pub(crate) id: u64,
   pub(crate) name: Cow<'static, str>,
   pub(crate) name_id: u64,
-  pub(crate) typed_key: Option<TypeId>,
   pub(crate) ctx: Context,
   pub(crate) isolate: RealmId,
-  pub(crate) check: Option<CheckFn>,
-  value: RwLock<AnyArc>,
+  state: RwLock<ServiceImplState>,
   dependents: Mutex<FastHashMap<u64, Fiber>>,
   #[cfg(not(target_arch = "wasm32"))]
   release_notify: tokio::sync::Notify,
@@ -178,16 +187,14 @@ pub struct ServiceImpl {
 }
 
 impl ServiceImpl {
-  fn new(name: Cow<'static, str>, name_id: u64, typed_key: Option<TypeId>, value: AnyArc, ctx: Context, isolate: RealmId, check: Option<CheckFn>) -> Arc<Self> {
+  fn new(name: Cow<'static, str>, name_id: u64, typed_key: Option<TypeId>, value: AnyArc, ctx: Context, isolate: RealmId, check: Option<ValueCheckFn>) -> Arc<Self> {
     Arc::new(Self {
       id: NEXT_IMPL_ID.fetch_add(1, Ordering::Relaxed),
       name,
       name_id,
-      typed_key,
       ctx,
       isolate,
-      check,
-      value: RwLock::new(value),
+      state: RwLock::new(ServiceImplState { value, typed_key, check }),
       dependents: Mutex::new(FastHashMap::default()),
       #[cfg(not(target_arch = "wasm32"))]
       release_notify: tokio::sync::Notify::new(),
@@ -197,11 +204,24 @@ impl ServiceImpl {
   }
 
   pub(crate) fn resolve_value(&self) -> AnyArc {
-    Arc::clone(&read(&self.value))
+    Arc::clone(&read(&self.state).value)
   }
 
-  pub(crate) fn set_value(&self, val: AnyArc) {
-    *write(&self.value) = val;
+  pub(crate) fn typed_key(&self) -> Option<TypeId> {
+    read(&self.state).typed_key
+  }
+
+  fn to_slot(self: &Arc<Self>) -> ServiceSlot {
+    let st = read(&self.state);
+    ServiceSlot { imp: Arc::clone(self), value: Arc::clone(&st.value), check: st.check }
+  }
+
+  fn replace_state(&self, value: AnyArc, typed_key: Option<TypeId>, check: Option<ValueCheckFn>) -> (Option<TypeId>, AnyArc) {
+    let mut st = write(&self.state);
+    let old_val = std::mem::replace(&mut st.value, value);
+    let old_tid = std::mem::replace(&mut st.typed_key, typed_key);
+    st.check = check;
+    (old_tid, old_val)
   }
 
   pub(crate) fn owner_fiber_id(&self) -> u64 {
@@ -355,6 +375,14 @@ impl NameInterner {
 struct ServiceSlot {
   imp: Arc<ServiceImpl>,
   value: AnyArc,
+  check: Option<ValueCheckFn>,
+}
+
+impl ServiceSlot {
+  #[inline]
+  fn allows(&self, ctx: &Context) -> bool {
+    self.check.is_none_or(|c| c(self.value.as_ref(), ctx))
+  }
 }
 
 #[inline]
@@ -471,14 +499,14 @@ impl ServiceRegistryInner {
       let nid = self.interner.lookup(S::NAME)?;
       read(&self.slots).get(&(SlotId::Named(nid), realm)).cloned()
     })?;
-    slot.imp.check.as_ref().is_none_or(|c| c(check_ctx)).then_some(slot)
+    slot.allows(check_ctx).then_some(slot)
   }
 
   #[inline]
   fn get_slot_named(&self, name: &str, realm: RealmId, check_ctx: &Context) -> Option<ServiceSlot> {
     let nid = self.interner.lookup(name)?;
     let slot = read(&self.slots).get(&(SlotId::Named(nid), realm)).cloned()?;
-    slot.imp.check.as_ref().is_none_or(|c| c(check_ctx)).then_some(slot)
+    slot.allows(check_ctx).then_some(slot)
   }
 
   pub(crate) fn resolve_impl(&self, ctx: &Context, name: &str) -> Option<Arc<ServiceImpl>> {
@@ -521,7 +549,7 @@ impl ServiceRegistryInner {
     if !candidates.is_empty() {
       let slot = read(&self.slots).get(&(SlotId::Named(name_id), realm)).cloned();
       for fiber in candidates {
-        let available = slot.as_ref().is_some_and(|s| s.imp.check.as_ref().is_none_or(|c| c(&fiber.ctx())));
+        let available = slot.as_ref().is_some_and(|s| s.allows(&fiber.ctx()));
         fiber.on_slot_changed(name, available, force_reeval);
       }
     }
@@ -536,7 +564,7 @@ impl ServiceRegistryInner {
       let mut table = write(&self.slots);
       if table.get(&named_key).is_some_and(|s| s.imp.id == imp.id) {
         table.remove(&named_key);
-        if let Some(tid) = imp.typed_key {
+        if let Some(tid) = imp.typed_key() {
           let typed_key = (SlotId::Typed(tid), imp.isolate);
           if table.get(&typed_key).is_some_and(|s| s.imp.id == imp.id) {
             table.remove(&typed_key);
@@ -657,36 +685,35 @@ impl ServiceRegistry {
     let realm = self.ctx.realm_id(name);
     let name_id = self.inner.interner.lookup(name).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
     let val: AnyArc = value;
-    {
+    let check: Option<ValueCheckFn> = Some(typed_check::<S>);
+    let (_old_val, _old_named, _old_typed, _old_superseded) = {
       let mut table = write(&self.inner.slots);
       let named_key = (SlotId::Named(name_id), realm);
       let ex = table.get(&named_key).ok_or_else(|| AccessError::cannot_set_without_provide(name))?;
       if ex.imp.owner_fiber_id() != self.ctx.fiber().id() {
         return Err(AccessError::cannot_set_in_multiple_fibers(name));
       }
-      ex.imp.set_value(Arc::clone(&val));
       let imp = Arc::clone(&ex.imp);
-      let updated = ServiceSlot { imp: Arc::clone(&imp), value: val };
-      table.insert(named_key, updated.clone());
-      if let Some(old_tid) = imp.typed_key
+      let (old_tid, old_val) = imp.replace_state(Arc::clone(&val), Some(tid), check);
+      let updated = ServiceSlot { imp: Arc::clone(&imp), value: val, check };
+      let old_named = table.insert(named_key, updated.clone());
+      let old_superseded = if let Some(old_tid) = old_tid
         && tid != old_tid
       {
         let old_key = (SlotId::Typed(old_tid), realm);
-        if table.get(&old_key).is_some_and(|s| s.imp.id == imp.id) {
-          table.remove(&old_key);
-        }
-      }
-      if imp.typed_key == Some(tid) {
-        table.insert((SlotId::Typed(tid), realm), updated);
-      }
-    }
+        if table.get(&old_key).is_some_and(|s| s.imp.id == imp.id) { table.remove(&old_key) } else { None }
+      } else {
+        None
+      };
+      let old_typed = table.insert((SlotId::Typed(tid), realm), updated);
+      (old_val, old_named, old_typed, old_superseded)
+    };
     self.inner.notify_service_change(&self.ctx, name, name_id, realm, true);
     Ok(())
   }
 
   pub fn provide<S: Service>(&self, service: Arc<S>) -> Result<Disposable, CoreError> {
-    let s = Arc::clone(&service);
-    self.provide_inner(Cow::Borrowed(S::NAME), Some(TypeId::of::<S>()), service, Some(Arc::new(move |c| s.check(c))))
+    self.provide_inner(Cow::Borrowed(S::NAME), Some(TypeId::of::<S>()), service, Some(typed_check::<S>))
   }
 
   pub fn provide_named<T: Any + Send + Sync + 'static>(&self, name: impl Into<String>, value: Arc<T>) -> Result<Disposable, CoreError> {
@@ -720,15 +747,15 @@ impl ServiceRegistry {
     Self::wrap_scoped(name, bound.ok_or_else(|| AccessError::not_provided(name))?, l.use_site, l.caller)
   }
 
-  fn provide_inner(&self, name: Cow<'static, str>, typed_key: Option<TypeId>, value: AnyArc, check: Option<CheckFn>) -> Result<Disposable, CoreError> {
+  fn provide_inner(&self, name: Cow<'static, str>, typed_key: Option<TypeId>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
     let owner = self.ctx.clone();
     let realm = owner.realm_id(&name);
     let name_id = self.inner.interner.intern(name.clone());
     if !owner.fiber().is_root() {
       owner.root().components().validate_provide(&owner, &name)?;
     }
-    let imp = ServiceImpl::new(name.clone(), name_id, typed_key, Arc::clone(&value), owner.clone(), realm, check);
-    let slot = ServiceSlot { imp: Arc::clone(&imp), value };
+    let imp = ServiceImpl::new(name.clone(), name_id, typed_key, value, owner.clone(), realm, check);
+    let slot = imp.to_slot();
     let inner = Arc::clone(&self.inner);
     let owner_e = owner.clone();
     let label = name.clone();
