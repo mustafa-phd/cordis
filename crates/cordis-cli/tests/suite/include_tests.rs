@@ -1,42 +1,14 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use crate::common::{TempDir, obj};
 use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, is_native_dynamic_library, parse_fs_intercept};
 use cordis_core::{Component, Context, EffectOutput};
-use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
-use url::Url;
-
-fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
-  ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
-}
-
-struct TempWorkspace(crate::common::TempDir);
-
-impl TempWorkspace {
-  fn new(prefix: &str) -> Self {
-    Self(crate::common::TempDir::new(&format!("include-{prefix}")))
-  }
-
-  fn write(&self, rel: &str, content: &str) {
-    let p = self.0.path().join(rel);
-    if let Some(parent) = p.parent() {
-      std::fs::create_dir_all(parent).expect("create parent");
-    }
-    std::fs::write(p, content).expect("write file");
-  }
-
-  fn fs(&self) -> (Fs, MountGuard) {
-    let url = Url::from_directory_path(self.0.path()).expect("dir url");
-    let fs = Fs::with_base_url(url).expect("fs with base");
-    let guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount local fs");
-    (fs, guard)
-  }
-}
 
 #[tokio::test]
 async fn loads_yaml_overlays_env_and_refreshes() {
-  let ws = TempWorkspace::new("yaml-ov");
-  ws.write(
+  let ws = TempDir::new("yaml-ov");
+  ws.write_file(
     "cordis.yml", r#"
 - id: app
   name: echo
@@ -45,7 +17,7 @@ async fn loads_yaml_overlays_env_and_refreshes() {
     port: 8080
 "#,
   );
-  ws.write(
+  ws.write_file(
     "cordis.dev.yml", r#"
 - id: app
   config:
@@ -85,7 +57,7 @@ async fn loads_yaml_overlays_env_and_refreshes() {
 
   let mut env1 = HashMap::new();
   env1.insert("WHO".into(), "world".into());
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), ..Default::default() }.with_env(Arc::new(env1)), comps).await.expect("start include");
   inc.settle().await.expect("settle");
   inc.verify_ledger().expect("ledger valid");
@@ -103,7 +75,7 @@ async fn loads_yaml_overlays_env_and_refreshes() {
 
 #[tokio::test]
 async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
-  let ws = TempWorkspace::new("json-reload");
+  let ws = TempDir::new("json-reload");
   let ctx = Context::new();
   let seen = Arc::new(Mutex::new(Vec::<i64>::new()));
   let seen_c = Arc::clone(&seen);
@@ -133,13 +105,13 @@ async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
 
   let initial = vec![obj([("id", ConfigValue::String("n1".into())), ("name", ConfigValue::String("counter".into())), ("config", obj([("count", ConfigValue::Int(1))]))])];
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.json".into(), initial: Some(initial), ..Default::default() }, comps).await.expect("start with initial json fallback");
   inc.settle().await.expect("settle");
-  assert!(!ws.0.path().join("cordis.json").exists());
+  assert!(!ws.path().join("cordis.json").exists());
   assert_eq!(*seen.lock().unwrap(), vec![1]);
 
-  ws.write("cordis.json", "[{\"id\":\"n1\",\"name\":\"counter\",\"config\":{\"count\":2}}]\n");
+  ws.write_file("cordis.json", "[{\"id\":\"n1\",\"name\":\"counter\",\"config\":{\"count\":2}}]\n");
   inc.refresh().await.expect("refresh after json created");
   inc.settle().await.expect("settle after refresh");
   inc.verify_ledger().expect("ledger after read");
@@ -151,10 +123,10 @@ async fn loads_json_reloads_on_file_edit_and_supports_initial_fallback() {
 
 #[tokio::test]
 async fn errors_on_missing_file_and_rejects_native_dylib() {
-  let ws = TempWorkspace::new("err-event");
+  let ws = TempDir::new("err-event");
   let ctx = Context::new();
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let err = Include::start(ctx, fs, IncludeConfig { path: "missing.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("missing file must error");
   assert!(matches!(err, IncludeError::NotFound(_)), "got: {err:?}");
 
@@ -166,8 +138,8 @@ async fn errors_on_missing_file_and_rejects_native_dylib() {
 
 #[tokio::test]
 async fn supports_isolate_realms_and_fs_intercept_parsing() {
-  let ws = TempWorkspace::new("isolate");
-  ws.write(
+  let ws = TempDir::new("isolate");
+  ws.write_file(
     "cordis.yml", r#"
 - id: iso1
   name: probe
@@ -196,7 +168,7 @@ async fn supports_isolate_realms_and_fs_intercept_parsing() {
     }),
   );
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.expect("start isolate");
   inc.settle().await.expect("settle");
 
@@ -216,8 +188,8 @@ async fn supports_isolate_realms_and_fs_intercept_parsing() {
 
 #[tokio::test]
 async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() {
-  let ws = TempWorkspace::new("children-order");
-  ws.write(
+  let ws = TempDir::new("children-order");
+  ws.write_file(
     "cordis.yml", r#"
 - id: a
   name: item
@@ -232,7 +204,7 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps).await.expect("start include");
   inc.settle().await.expect("settle");
 
@@ -242,7 +214,7 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
   let fiber_ids: HashMap<String, _> = initial.iter().map(|(id, f)| (id.clone(), f.id())).collect();
 
   // 1. Pure sibling reorder (zero GroupActions) updates children() order without recreating fibers.
-  ws.write(
+  ws.write_file(
     "cordis.yml", r#"
 - id: c
   name: item
@@ -263,7 +235,7 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
   }
 
   // 2. Mid-list insertion places the new sibling at its declared position instead of appending at the end.
-  ws.write(
+  ws.write_file(
     "cordis.yml", r#"
 - id: c
   name: item
@@ -290,18 +262,18 @@ async fn include_rejects_oversized_primary_and_overlay_config_files() {
   let oversized = "#".repeat(4 * 1024 * 1024 + 1);
 
   // 1. Oversized primary config file is rejected cleanly.
-  let ws_primary = TempWorkspace::new("oversized-primary");
-  ws_primary.write("cordis.yml", &oversized);
-  let (fs1, _m1) = ws_primary.fs();
+  let ws_primary = TempDir::new("oversized-primary");
+  ws_primary.write_file("cordis.yml", &oversized);
+  let (fs1, _m1) = ws_primary.local_fs();
   let err1 = Include::start(Context::new(), fs1, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized primary config must fail");
   assert!(matches!(err1, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err1}");
   assert!(err1.to_string().contains("exceeding maximum allowed size"), "got: {err1}");
 
   // 2. Oversized overlay config file is rejected cleanly.
-  let ws_overlay = TempWorkspace::new("oversized-overlay");
-  ws_overlay.write("cordis.yml", "[]\n");
-  ws_overlay.write("cordis.local.yml", &oversized);
-  let (fs2, _m2) = ws_overlay.fs();
+  let ws_overlay = TempDir::new("oversized-overlay");
+  ws_overlay.write_file("cordis.yml", "[]\n");
+  ws_overlay.write_file("cordis.local.yml", &oversized);
+  let (fs2, _m2) = ws_overlay.local_fs();
   let err2 = Include::start(Context::new(), fs2, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized overlay config must fail");
   assert!(matches!(err2, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err2}");
   assert!(err2.to_string().contains("exceeding maximum allowed size"), "got: {err2}");
@@ -311,8 +283,8 @@ async fn include_rejects_oversized_primary_and_overlay_config_files() {
 async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   use std::time::Duration;
 
-  let ws = TempWorkspace::new("watch-mid-write");
-  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 1\n");
+  let ws = TempDir::new("watch-mid-write");
+  ws.write_file("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 1\n");
 
   let ctx = Context::new();
   let latest = Arc::new(Mutex::new(0i64));
@@ -345,13 +317,13 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
     }),
   );
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
   inc.settle().await.expect("settle");
   assert_eq!(*latest.lock().unwrap(), 1);
 
   // Write truncated YAML and genuinely observe the YAML parse error while existing state stays intact.
-  ws.write("cordis.yml", "- id: app\n  name: [unterminated");
+  ws.write_file("cordis.yml", "- id: app\n  name: [unterminated");
   let err = inc.refresh().await.expect_err("truncated YAML must fail refresh with a parse error");
   assert!(matches!(err, cordis_cli::runtime::include::IncludeError::LoadReconcile(cordis_cli::runtime::include::LoadReconcileError::Yaml(_))), "expected YAML parse error, got: {err}");
   assert_eq!(*latest.lock().unwrap(), 1, "active component state must remain intact after YAML parse error");
@@ -360,7 +332,7 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   let notified = updated.notified();
   tokio::pin!(notified);
   notified.as_mut().enable();
-  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
+  ws.write_file("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
 
   tokio::time::timeout(Duration::from_secs(4), async {
     let mut retry = tokio::time::interval(Duration::from_millis(80));
@@ -376,7 +348,7 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
           notified.as_mut().enable();
         }
         _ = retry.tick() => {
-          ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
+          ws.write_file("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
         }
       }
     }
@@ -391,8 +363,8 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
 async fn include_watch_reconciles_atomic_temp_file_rename() {
   use std::time::Duration;
 
-  let ws = TempWorkspace::new("watch-atomic-rename");
-  ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 10\n");
+  let ws = TempDir::new("watch-atomic-rename");
+  ws.write_file("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 10\n");
 
   let ctx = Context::new();
   let latest = Arc::new(Mutex::new(0i64));
@@ -425,7 +397,7 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
     }),
   );
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
   inc.settle().await.expect("settle");
   assert_eq!(*latest.lock().unwrap(), 10);
@@ -433,8 +405,8 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
   let notified = updated.notified();
   tokio::pin!(notified);
   notified.as_mut().enable();
-  let tmp_path = ws.0.path().join("cordis.yml.tmp");
-  let dst_path = ws.0.path().join("cordis.yml");
+  let tmp_path = ws.path().join("cordis.yml.tmp");
+  let dst_path = ws.path().join("cordis.yml");
   std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();
   std::fs::rename(&tmp_path, &dst_path).unwrap();
 
@@ -468,19 +440,19 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
 async fn include_watch_dispose_during_confirmation_window_exits_promptly() {
   use std::time::Duration;
 
-  let ws = TempWorkspace::new("watch-dispose-confirm");
-  ws.write("cordis.yml", "- id: app\n  name: item\n");
+  let ws = TempDir::new("watch-dispose-confirm");
+  ws.write_file("cordis.yml", "- id: app\n  name: item\n");
 
   let ctx = Context::new();
   let comps = ComponentMap::new();
   comps.register("item", Component::new(|_| Ok(EffectOutput::None)));
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
   inc.settle().await.expect("settle");
 
   // Trigger a watch event that enters the retry/confirmation window, then immediately dispose.
-  ws.write("cordis.yml", "- id: app\n  name: [broken");
+  ws.write_file("cordis.yml", "- id: app\n  name: [broken");
   tokio::task::yield_now().await;
 
   tokio::time::timeout(Duration::from_millis(500), inc.dispose()).await.expect("dispose must exit promptly during active retry/confirmation window").expect("dispose ok");
@@ -494,9 +466,9 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
   use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
   use url::Url;
 
-  let ws = TempWorkspace::new("opt-fs-inject");
-  let allowed_dir = ws.0.path().join("sandbox");
-  let outside_dir = ws.0.path().join("outside");
+  let ws = TempDir::new("opt-fs-inject");
+  let allowed_dir = ws.path().join("sandbox");
+  let outside_dir = ws.path().join("outside");
   std::fs::create_dir_all(&allowed_dir).unwrap();
   std::fs::create_dir_all(&outside_dir).unwrap();
   std::fs::write(allowed_dir.join("ok.txt"), "inside-sandbox").unwrap();
@@ -506,7 +478,7 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
   let ok_file_url = Url::from_file_path(allowed_dir.join("ok.txt")).unwrap();
   let secret_file_url = Url::from_file_path(outside_dir.join("secret.txt")).unwrap();
 
-  ws.write("cordis.yml", &format!("- id: reader\n  name: fs-probe\n  inject:\n    std:fs:\n      required: false\n      root: \"{}\"\n", allowed_url));
+  ws.write_file("cordis.yml", format!("- id: reader\n  name: fs-probe\n  inject:\n    std:fs:\n      required: false\n      root: \"{}\"\n", allowed_url));
 
   // 1. When `std:fs` is NOT provided on the Context, component still starts cleanly and gets None.
   let observed_absent: Arc<Mutex<Option<bool>>> = Arc::new(Mutex::new(None));
@@ -521,7 +493,7 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
   );
 
   let ctx_absent = Context::new();
-  let (cfg_fs_absent, _m1) = ws.fs();
+  let (cfg_fs_absent, _m1) = ws.local_fs();
   let inc_absent = Include::start(ctx_absent.clone(), cfg_fs_absent, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps_absent).await.expect("start without std:fs");
   inc_absent.settle().await.expect("settle without std:fs");
   assert_eq!(*observed_absent.lock().unwrap(), Some(false), "optional std:fs component must start when std:fs is absent");
@@ -557,7 +529,7 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
   let _host_mount = host_fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
   let _prov_fs = ctx_present.provide(Arc::clone(&host_fs)).unwrap();
 
-  let (cfg_fs_present, _m2) = ws.fs();
+  let (cfg_fs_present, _m2) = ws.local_fs();
   let inc_present = Include::start(ctx_present.clone(), cfg_fs_present, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps_present).await.expect("start with std:fs");
   inc_present.settle().await.expect("settle with std:fs");
 
@@ -586,8 +558,8 @@ async fn optional_fs_inject_starts_when_absent_confines_when_present_and_fails_c
       }),
     );
     let yml_name = format!("{case}.yml");
-    ws.write(&yml_name, bad_yml);
-    let (cfg_fs, _m) = ws.fs();
+    ws.write_file(&yml_name, bad_yml);
+    let (cfg_fs, _m) = ws.local_fs();
     let ctx = Context::new();
     let failed = match Include::start(ctx.clone(), cfg_fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await {
       Ok(inc) => {
@@ -610,12 +582,12 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
   use cordis_fs::{Fs, FsProvider, LocalFs, PathInput};
   use url::Url;
 
-  let ws = TempWorkspace::new("bare-opt-inject");
-  let fpath = ws.0.path().join("hello.txt");
+  let ws = TempDir::new("bare-opt-inject");
+  let fpath = ws.path().join("hello.txt");
   std::fs::write(&fpath, "hello-bare").unwrap();
   let furl = Url::from_file_path(&fpath).unwrap();
 
-  ws.write(
+  ws.write_file(
     "cordis.yml", r#"
 - id: c1
   name: bare-probe
@@ -641,7 +613,7 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
     }),
   );
   let ctx1 = Context::new();
-  let (cfg_fs1, _m1) = ws.fs();
+  let (cfg_fs1, _m1) = ws.local_fs();
   let inc1 = Include::start(ctx1.clone(), cfg_fs1, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps1).await.expect("start bare optional absent");
   inc1.settle().await.expect("settle bare optional absent");
   assert_eq!(*seen_absent.lock().unwrap(), Some((false, false)));
@@ -675,7 +647,7 @@ async fn bare_optional_inject_objects_remain_valid_via_optional_name() {
   let _pfs = ctx2.provide(Arc::clone(&host_fs)).unwrap();
   let _pc = ctx2.provide_named("custom:svc", Arc::new(99u32)).unwrap();
 
-  let (cfg_fs2, _m2) = ws.fs();
+  let (cfg_fs2, _m2) = ws.local_fs();
   let inc2 = Include::start(ctx2.clone(), cfg_fs2, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, comps2).await.expect("start bare optional present");
   inc2.settle().await.expect("settle bare optional present");
   assert_eq!(*seen_present.lock().unwrap(), Some(("hello-bare".into(), 99)));

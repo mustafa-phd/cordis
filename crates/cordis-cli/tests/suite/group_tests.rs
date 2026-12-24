@@ -3,9 +3,7 @@ use std::sync::{Arc, Mutex};
 use cordis_cli::runtime::include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
 use cordis_core::{Component, Context, EffectOutput, FiberOptions};
 
-fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
-  ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
-}
+use crate::common::obj;
 
 #[tokio::test]
 async fn group_reconciles_create_update_remove_and_preserves_order() {

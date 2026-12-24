@@ -8,87 +8,15 @@ fn decl_wasm_manifest_schema_is_object() {
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod wasm_host_tests {
-  use std::sync::Arc;
-
   use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, lower_config_value_to_entries, parse_decl_wasm_manifest, validate_decl_wasm_config};
   use cordis_core::Context;
-  use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
   use cordis_package_wasm::{
     WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
     sign_wasm_artifact,
   };
-  use url::Url;
 
-  struct TempDir(crate::common::TempDir);
-
-  impl TempDir {
-    fn new(prefix: &str) -> Self {
-      Self(crate::common::TempDir::new(prefix))
-    }
-    fn fs(&self) -> (Fs, MountGuard) {
-      let url = Url::from_directory_path(self.0.path()).expect("dir url");
-      let fs = Fs::with_base_url(url).expect("fs with base");
-      let guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount local fs");
-      (fs, guard)
-    }
-  }
-
-  fn minimal_component_wasm() -> Vec<u8> {
-    let wat = r#"
-(component
-  (core module $m
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
-      (local.get $ptr)
-    )
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $i (instantiate $m))
-  (alias core export $i "memory" (core memory $mem))
-  (alias core export $i "realloc" (core func $realloc))
-  (func $apply (param "config" (list u8)) (result (result (error string)))
-    (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
-    (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-  (func $dispose
-    (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
-  (instance $g
-    (export "apply" (func $apply))
-    (export "on-event" (func $on_event))
-    (export "on-call" (func $on_call))
-    (export "dispose" (func $dispose))
-  )
-  (export "cordis:plugin/guest@1.0.0" (instance $g))
-)
-"#;
-    wat::parse_str(wat).expect("valid minimal component WAT")
-  }
-
-  fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
-    ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
-  }
+  use crate::common::wasm_helpers::{HostImports, build_guest_component_wasm, build_minimal_plugin_wasm as minimal_component_wasm};
+  use crate::common::{TempDir, obj};
 
   #[test]
   fn parses_manifest_and_validates_config_schema() {
@@ -117,18 +45,18 @@ mod wasm_host_tests {
   #[tokio::test]
   async fn loads_executes_and_unloads_real_wasm_plugin_with_ledger() {
     let ws = TempDir::new("exec");
-    std::fs::write(ws.0.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
-    std::fs::write(ws.0.path().join("cordis.yml"), "- id: w1\n  name: ./plugin.wasm\n  config:\n    greeting: hi\n").expect("write yml");
+    std::fs::write(ws.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
+    std::fs::write(ws.path().join("cordis.yml"), "- id: w1\n  name: ./plugin.wasm\n  config:\n    greeting: hi\n").expect("write yml");
 
     let ctx = Context::new();
-    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(ws.0.path());
-    let (fs, _mount) = ws.fs();
+    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(ws.path());
+    let (fs, _mount) = ws.local_fs();
     let inc = Include::start_with_wasm_loader(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader).await.expect("start with wasm");
     inc.settle().await.expect("settle wasm");
 
     let table = inc.wasm_plugins();
     assert_eq!(table.all().len(), 1);
-    assert!(table.get(&ws.0.path().join("plugin.wasm")).is_some());
+    assert!(table.get(&ws.path().join("plugin.wasm")).is_some());
     table.verify_ledger().expect("wasm ledger valid");
 
     inc.dispose().await.expect("dispose");
@@ -140,22 +68,22 @@ mod wasm_host_tests {
   async fn rejects_wasm_path_traversal_absolute_file_url_and_symlink_escape() {
     let ws = TempDir::new("confine");
     let outside = TempDir::new("outside");
-    let outside_wasm = outside.0.path().join("escape.wasm");
+    let outside_wasm = outside.path().join("escape.wasm");
     std::fs::write(&outside_wasm, minimal_component_wasm()).expect("write outside wasm");
 
     for bad_spec in ["../outside/escape.wasm", outside_wasm.to_string_lossy().as_ref(), &format!("file://{}", outside_wasm.display())] {
-      std::fs::write(ws.0.path().join("cordis.yml"), format!("- id: bad\n  name: {bad_spec:?}\n")).expect("write yml");
-      let (fs, _mount) = ws.fs();
+      std::fs::write(ws.path().join("cordis.yml"), format!("- id: bad\n  name: {bad_spec:?}\n")).expect("write yml");
+      let (fs, _mount) = ws.local_fs();
       let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("must reject escaped wasm path");
       assert!(matches!(err, IncludeError::Host(ref h) if h.code == "WASM_PATH_OUTSIDE_BASE_DIR"), "for {bad_spec}, got: {err:?}");
     }
 
     #[cfg(unix)]
     {
-      let link_path = ws.0.path().join("link.wasm");
+      let link_path = ws.path().join("link.wasm");
       std::os::unix::fs::symlink(&outside_wasm, &link_path).expect("create symlink");
-      std::fs::write(ws.0.path().join("cordis.yml"), "- id: bad-sym\n  name: ./link.wasm\n").expect("write yml");
-      let (fs, _mount) = ws.fs();
+      std::fs::write(ws.path().join("cordis.yml"), "- id: bad-sym\n  name: ./link.wasm\n").expect("write yml");
+      let (fs, _mount) = ws.local_fs();
       let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("must reject symlink escape");
       assert!(matches!(err, IncludeError::Host(ref h) if h.code == "WASM_PATH_OUTSIDE_BASE_DIR"), "got: {err:?}");
     }
@@ -165,16 +93,16 @@ mod wasm_host_tests {
   async fn rejects_inline_override_of_signed_sidecar_manifest() {
     let ws = TempDir::new("signed-sidecar");
     let wasm_bytes = minimal_component_wasm();
-    std::fs::write(ws.0.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+    std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
     let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
     let mut sidecar = WasmPluginManifest::new("signed-plugin");
     sidecar.allowed_events.insert("safe/event".into());
     sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
     let bytes = postcard::to_allocvec(&sidecar).expect("encode sidecar");
-    std::fs::write(ws.0.path().join("signed.wasm.postcard"), bytes).expect("write sidecar");
-    std::fs::write(ws.0.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  events:\n    - evil/event\n").expect("write yml");
+    std::fs::write(ws.path().join("signed.wasm.postcard"), bytes).expect("write sidecar");
+    std::fs::write(ws.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  events:\n    - evil/event\n").expect("write yml");
 
-    let (fs, _mount) = ws.fs();
+    let (fs, _mount) = ws.local_fs();
     let err =
       Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("must reject inline override of signed sidecar");
     assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "got: {err:?}");
@@ -316,7 +244,7 @@ mod wasm_host_tests {
   async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
     let ws = TempDir::new("signed-fill");
     let wasm_bytes = minimal_component_wasm();
-    std::fs::write(ws.0.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+    std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
 
     let mut schema = WasmConfigSchema::new().with_strict(true);
     schema.fields.insert("retries".into(), WasmConfigFieldSchema::required(WasmConfigFieldType::Int).with_secret(true).with_default(ConfigValue::Int(5)));
@@ -336,11 +264,11 @@ mod wasm_host_tests {
     let decoded: WasmPluginManifest = postcard::from_bytes(&bytes).expect("decode sidecar");
     assert_eq!(decoded, sidecar);
 
-    std::fs::write(ws.0.path().join("signed.wasm.postcard"), &bytes).expect("write sidecar");
+    std::fs::write(ws.path().join("signed.wasm.postcard"), &bytes).expect("write sidecar");
 
     // Inline override of `limits` on a signed sidecar must be rejected.
-    std::fs::write(ws.0.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_memory_bytes: 4194304\n").expect("write yml");
-    let (fs, _mount) = ws.fs();
+    std::fs::write(ws.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_memory_bytes: 4194304\n").expect("write yml");
+    let (fs, _mount) = ws.local_fs();
     let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new())
       .await
       .err()
@@ -349,9 +277,9 @@ mod wasm_host_tests {
 
     // Inline `blake3` filling `None` on a signed sidecar is permitted and loads cleanly.
     let digest = cordis_integrity::blake3_hash(&wasm_bytes).to_hex();
-    std::fs::write(ws.0.path().join("cordis.yml"), format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n")).expect("write yml");
-    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trusted_key(kp.public_key().clone()).with_module_root(ws.0.path());
-    let (fs, _mount) = ws.fs();
+    std::fs::write(ws.path().join("cordis.yml"), format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n")).expect("write yml");
+    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trusted_key(kp.public_key().clone()).with_module_root(ws.path());
+    let (fs, _mount) = ws.local_fs();
     let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader)
       .await
       .expect("inline blake3 fill on signed sidecar should succeed");
@@ -414,19 +342,19 @@ mod wasm_host_tests {
     // 3. Conflicting inline allowed_provides and max_provided_services against signed sidecar are rejected.
     let ws = TempDir::new("signed-provides");
     let wasm_bytes = minimal_component_wasm();
-    std::fs::write(ws.0.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+    std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
     let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
     let mut sidecar = WasmPluginManifest::new("signed-prov").with_limits(WasmManifestLimits { max_provided_services: Some(2), ..WasmManifestLimits::default() });
     sidecar.allowed_provides.insert("custom:safe".into());
     sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
-    std::fs::write(ws.0.path().join("signed.wasm.postcard"), postcard::to_allocvec(&sidecar).unwrap()).expect("write sidecar");
+    std::fs::write(ws.path().join("signed.wasm.postcard"), postcard::to_allocvec(&sidecar).unwrap()).expect("write sidecar");
 
     for bad_yml in [
       "- id: s1\n  name: ./signed.wasm\n  allowed_provides:\n    - custom:evil\n", "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_provided_services: 9\n",
       "- id: s1\n  name: ./signed.wasm\n  max_provided_services: 9\n",
     ] {
-      std::fs::write(ws.0.path().join("cordis.yml"), bad_yml).expect("write yml");
-      let (fs, _mount) = ws.fs();
+      std::fs::write(ws.path().join("cordis.yml"), bad_yml).expect("write yml");
+      let (fs, _mount) = ws.local_fs();
       let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new())
         .await
         .err()
@@ -436,17 +364,17 @@ mod wasm_host_tests {
 
     // 4. Declarative YAML and CLI --wasm-manifest both preserve allowed_provides and max_provided_services.
     let cli_ws = TempDir::new("cli-manifest-provides");
-    std::fs::write(cli_ws.0.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
-    let cfg_path = cli_ws.0.path().join("cordis.yml");
+    std::fs::write(cli_ws.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
+    let cfg_path = cli_ws.path().join("cordis.yml");
     std::fs::write(&cfg_path, "[]\n").expect("write empty cordis.yml");
 
     let mut cli_manifest = WasmPluginManifest::new("cli-prov").with_limits(WasmManifestLimits { max_provided_services: Some(5), ..WasmManifestLimits::default() });
     cli_manifest.allowed_provides.insert("custom:svc".into());
-    let manifest_path = cli_ws.0.path().join("plugin.manifest.json");
+    let manifest_path = cli_ws.path().join("plugin.manifest.json");
     std::fs::write(&manifest_path, serde_json::to_vec(&cli_manifest).unwrap()).expect("write json manifest");
 
     let mut wcfg = WorkerConfig {
-      base_url: Some(cli_ws.0.path().to_string_lossy().into_owned()),
+      base_url: Some(cli_ws.path().to_string_lossy().into_owned()),
       path: cfg_path.to_string_lossy().into_owned(),
       wasm_plugins: vec!["./plugin.wasm".into()],
       wasm_manifests: vec![manifest_path.to_string_lossy().into_owned()],
@@ -474,15 +402,15 @@ mod wasm_host_tests {
 
     let ws = TempDir::new("sidecar-trust-boundary");
     let wasm_bytes = minimal_component_wasm();
-    let wasm_path = ws.0.path().join("plug.wasm");
+    let wasm_path = ws.path().join("plug.wasm");
     std::fs::write(&wasm_path, &wasm_bytes).expect("write wasm");
-    let cfg_path = ws.0.path().join("cordis.yml");
+    let cfg_path = ws.path().join("cordis.yml");
     std::fs::write(&cfg_path, "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
-    let sidecar_path = ws.0.path().join("plug.wasm.postcard");
+    let sidecar_path = ws.path().join("plug.wasm.postcard");
 
     let mk_cfg = |allow_unsigned: bool| {
       let mut cfg =
-        WorkerConfig { base_url: Some(ws.0.path().to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: allow_unsigned, ..WorkerConfig::default() };
+        WorkerConfig { base_url: Some(ws.path().to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: allow_unsigned, ..WorkerConfig::default() };
       cfg.env.no_env = true;
       cfg
     };
@@ -557,19 +485,19 @@ mod wasm_host_tests {
 
     let ws = TempDir::new("sidecar-symlink-reject");
     let outside = TempDir::new("sidecar-symlink-outside");
-    let wasm_path = ws.0.path().join("plug.wasm");
+    let wasm_path = ws.path().join("plug.wasm");
     std::fs::write(&wasm_path, minimal_component_wasm()).expect("write wasm");
-    std::fs::write(ws.0.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
+    std::fs::write(ws.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
 
-    let outside_sidecar = outside.0.path().join("outside.postcard");
+    let outside_sidecar = outside.path().join("outside.postcard");
     let m = WasmPluginManifest::new("escaped");
     std::fs::write(&outside_sidecar, postcard::to_allocvec(&m).unwrap()).expect("write outside sidecar");
 
-    let symlink_sidecar = ws.0.path().join("plug.wasm.postcard");
+    let symlink_sidecar = ws.path().join("plug.wasm.postcard");
     std::os::unix::fs::symlink(&outside_sidecar, &symlink_sidecar).expect("create symlinked sidecar");
 
     // 1. Direct unified loader rejects symlinked sidecar with explicit base_dir.
-    let err_with_base = load_confined_sidecar_manifest(&wasm_path, Some(ws.0.path())).expect_err("symlinked sidecar with base_dir must be rejected");
+    let err_with_base = load_confined_sidecar_manifest(&wasm_path, Some(ws.path())).expect_err("symlinked sidecar with base_dir must be rejected");
     assert!(err_with_base.contains("symlink"), "expected symlink rejection, got: {err_with_base}");
 
     // 2. Direct unified loader rejects symlinked sidecar even when base_dir is None.
@@ -577,12 +505,12 @@ mod wasm_host_tests {
     assert!(err_no_base.contains("symlink"), "expected symlink rejection, got: {err_no_base}");
 
     // 3. Nonexistent/uncanonicalizable base_dir fails closed (never falls back to unconfined load).
-    let missing_base = ws.0.path().join("does-not-exist");
+    let missing_base = ws.path().join("does-not-exist");
     let err_missing = load_confined_sidecar_manifest(&wasm_path, Some(&missing_base)).expect_err("uncanonicalizable base_dir must fail closed");
     assert!(err_missing.contains("canonicalize"), "expected canonicalization failure, got: {err_missing}");
 
     // 4. Include::start rejects the symlinked sidecar fail-closed.
-    let (fs, _mount) = ws.fs();
+    let (fs, _mount) = ws.local_fs();
     let err_inc =
       Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("Include::start must reject symlinked sidecar");
     assert!(matches!(err_inc, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("symlink")), "got: {err_inc:?}");
@@ -604,41 +532,8 @@ mod wasm_host_tests {
     let build_probe_wasm = |probe_svc: &str| -> Vec<u8> {
       let probe_hex = crate::common::wasm_helpers::escape_wat_bytes(probe_svc.as_bytes());
       let probe_len = probe_svc.len();
-      let wat = format!(
-        r#"
-(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "emit" (func $emit (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
-    (export "provide" (func $provide (param "service" string) (result (result (error string)))))
-    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $mem))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "emit" (func $host_emit))
-  (alias export $host "provide" (func $host_provide))
-  (alias export $host "call" (func $host_call))
-  (core func $host_emit_lower (canon lower (func $host_emit) (memory $mem) (realloc $realloc)))
-  (core func $host_provide_lower (canon lower (func $host_provide) (memory $mem) (realloc $realloc)))
-  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (import "host" "emit" (func $emit (param i32 i32 i32 i32 i32)))
-    (import "host" "provide" (func $provide (param i32 i32 i32)))
-    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
-    (data (i32.const 512) "alpha:evt")
+      let impl_body = format!(
+        r#"    (data (i32.const 512) "alpha:evt")
     (data (i32.const 528) "hi")
     (data (i32.const 544) "kv")
     (data (i32.const 560) "get")
@@ -698,38 +593,16 @@ mod wasm_host_tests {
       )
       (i32.const 256)
     )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $mem))))
-    (with "host" (instance
-      (export "emit" (func $host_emit_lower))
-      (export "provide" (func $host_provide_lower))
-      (export "call" (func $host_call_lower))
-    ))
-  ))
-  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
-  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
-  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
-  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
-  (instance $g
-    (export "apply" (func $apply))
-    (export "on-event" (func $on_event))
-    (export "on-call" (func $on_call))
-    (export "dispose" (func $dispose))
-  )
-  (export "cordis:plugin/guest@1.0.0" (instance $g))
-)
-"#
+    (func (export "dispose"))"#
       );
-      wat::parse_str(&wat).expect("valid multi-plugin isolation component WAT")
+      build_guest_component_wasm(HostImports { call: true, provide: true, emit: true, log: false }, 1, 4096, &impl_body)
     };
     let wasm_a = build_probe_wasm("probe_a");
     let wasm_b = build_probe_wasm("probe_b");
 
     // 1. Declarative isolation: Plugin A's allowed_inject / allowed_events / allowed_provides MUST NOT leak to Plugin B.
     let ws = TempDir::new("per-plugin-isolation");
-    let dir = ws.0.path();
+    let dir = ws.path();
     std::fs::write(dir.join("plug_a.wasm"), &wasm_a).unwrap();
     std::fs::write(dir.join("plug_b.wasm"), &wasm_b).unwrap();
 
@@ -793,7 +666,7 @@ mod wasm_host_tests {
 
     // 2. Signed sidecar isolation: verified signed capabilities for plugin-a do NOT leak to plugin-b.
     let ws_signed = TempDir::new("per-plugin-signed-isolation");
-    let sdir = ws_signed.0.path();
+    let sdir = ws_signed.path();
     std::fs::write(sdir.join("signed_a.wasm"), &wasm_a).unwrap();
     std::fs::write(sdir.join("signed_b.wasm"), &wasm_b).unwrap();
 

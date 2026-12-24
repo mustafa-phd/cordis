@@ -1764,11 +1764,10 @@ async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_inval
   // 4. env::FsFileReader negative security checks
   let reader = FsFileReader::new(base.path());
   assert_eq!(reader.read_to_string(".env").unwrap(), "APP_MODE=safe\n");
-  for bad in ["../secret.env", "nested/../../secret.env", "/etc/hosts", "bad\0path", "escape_leaf.env", "escape_dir/secret.env"] {
+  for bad in ["../secret.env", "nested/../../secret.env", "/etc/hosts", "bad\0path", "escape_leaf.env", "escape_dir/secret.env", "dangling.env"] {
     assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
   }
   assert!(matches!(reader.read_to_string("missing.env"), Err(EnvError::NotFound(_))));
-  assert!(matches!(reader.read_to_string("dangling.env"), Err(EnvError::NotFound(_))));
   assert!(matches!(reader.read_to_string("oversized.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
   assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
   assert!(matches!(read_bounded_regular_file(&oversized, &oversized, 16), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));

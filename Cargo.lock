@@ -522,11 +522,14 @@ dependencies = [
 name = "cordis-logger"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cordis-core",
  "cordis-integrity",
+ "libc",
  "postcard",
  "serde",
  "serde_json",
+ "tokio",
 ]
 
 [[package]]

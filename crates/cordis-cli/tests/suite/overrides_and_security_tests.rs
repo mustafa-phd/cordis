@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::path::Path;
 #[cfg(feature = "builder")]
 use std::process::Command;
 use std::sync::Arc;
@@ -9,7 +8,6 @@ use cordis_cli::ConfigOutput;
 #[cfg(feature = "builder")]
 use cordis_cli::builder::{BuildError, validate_rust_plugin_source};
 use cordis_cli::cli::KeygenOptions;
-use cordis_cli::cli::{ConfigFormat, ConfigOptions};
 use cordis_cli::run_keygen;
 use cordis_cli::runtime::config::{DEFAULT_ENV_PREFIX, parse_cli_config_value, validate_secret_key_permissions};
 use cordis_cli::runtime::diagnostics::{CheckStatus, REDACTED_VALUE, run_check_with_env_and_overrides, run_config_with_process_env, run_doctor_with_env_and_overrides};
@@ -18,24 +16,7 @@ use cordis_cli::{CliAction, CliError, parse_args};
 use cordis_cli::{EnvLoadOptions, WorkerConfig};
 use cordis_spec::ConfigValue;
 
-use crate::common::TempDir;
-
-fn sv(xs: &[&str]) -> Vec<String> {
-  xs.iter().map(|s| (*s).to_string()).collect()
-}
-
-fn base_config_opts(cfg_path: &Path) -> ConfigOptions {
-  ConfigOptions {
-    path: cfg_path.to_string_lossy().into_owned(),
-    format: ConfigFormat::Json,
-    key: None,
-    origins: false,
-    diff: None,
-    reveal: false,
-    env: EnvLoadOptions::default(),
-    config_overrides: Vec::new(),
-  }
-}
+use crate::common::{TempDir, base_config_opts, sv};
 
 #[test]
 fn cli_parses_env_prefix_and_rejects_conflicts() {

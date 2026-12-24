@@ -1,49 +1,13 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use crate::common::{TempDir, obj};
 use cordis_cli::EnvLoadOptions;
 use cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env;
 use cordis_cli::runtime::include::{
   ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, resolve_config_sync,
 };
 use cordis_core::{Component, Context, EffectOutput};
-use cordis_fs::{Fs, FsProvider, LocalFs, MountGuard};
-use url::Url;
-
-use crate::common::TempDir;
-
-struct TempWorkspace {
-  dir: TempDir,
-}
-
-impl TempWorkspace {
-  fn new(prefix: &str) -> Self {
-    Self { dir: TempDir::new(&format!("include-prov-{prefix}")) }
-  }
-
-  fn write(&self, rel: &str, content: &str) {
-    let p = self.dir.join(rel);
-    if let Some(parent) = p.parent() {
-      std::fs::create_dir_all(parent).expect("create parent");
-    }
-    std::fs::write(p, content).expect("write file");
-  }
-
-  fn remove(&self, rel: &str) {
-    let _ = std::fs::remove_file(self.dir.join(rel));
-  }
-
-  fn fs(&self) -> (Fs, MountGuard) {
-    let url = Url::from_directory_path(self.dir.path()).expect("dir url");
-    let fs = Fs::with_base_url(url).expect("fs with base");
-    let guard = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).expect("mount local fs");
-    (fs, guard)
-  }
-}
-
-fn obj(entries: impl IntoIterator<Item = (&'static str, ConfigValue)>) -> ConfigValue {
-  ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
-}
 
 #[test]
 fn empty_patches_fast_path_preserves_data_and_has_no_warnings() {
@@ -119,8 +83,8 @@ fn bind_prefixed_env_handles_nesting_shorthand_custom_sep_and_malformed_paths() 
 
 #[tokio::test]
 async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction() {
-  let ws = TempWorkspace::new("prec-prov");
-  ws.write(
+  let ws = TempDir::new("prec-prov");
+  ws.write_file(
     "cordis.yml",
     r#"
 - id: app
@@ -137,7 +101,7 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
     secretKey: "placeholder"
 "#,
   );
-  ws.write(
+  ws.write_file(
     "cordis.local.yml", r#"
 - id: app
   config:
@@ -146,7 +110,7 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
     modeLocalKey: "from-local"
 "#,
   );
-  ws.write(
+  ws.write_file(
     "cordis.dev.yml", r#"
 - id: app
   config:
@@ -154,7 +118,7 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
     modeLocalKey: "from-dev"
 "#,
   );
-  ws.write(
+  ws.write_file(
     "cordis.dev.local.yml", r#"
 - id: app
   config:
@@ -178,7 +142,7 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
   let mut patch = PatchOptions { id: Some("app".into()), ..Default::default() };
   patch.set_override("disabled".into(), ConfigValue::Bool(false));
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let config = IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), patches: vec![patch], ..Default::default() }.with_env(Arc::new(env)).with_env_prefix("CORDIS");
 
   let inc = Include::start(ctx, fs, config, comps).await.expect("start include");
@@ -199,7 +163,7 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
   assert_eq!(app_cfg.get("secretKey"), Some(&ConfigValue::String(secret_prefixed.into())));
 
   // Reload invalidation: remove cordis.dev.local.yml and remove prefixed env override
-  ws.remove("cordis.dev.local.yml");
+  ws.remove_file("cordis.dev.local.yml");
   let mut env2 = HashMap::new();
   env2.insert("SECRET_TOKEN".into(), secret_interp.into());
   inc.refresh_with_env(Arc::new(env2)).await.expect("refresh after overlay removal and env change");
@@ -217,8 +181,8 @@ async fn precedence_provenance_postcard_reload_invalidation_and_secret_redaction
 
 #[tokio::test]
 async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
-  let ws = TempWorkspace::new("concurrent-rev");
-  ws.write(
+  let ws = TempDir::new("concurrent-rev");
+  ws.write_file(
     "cordis.yml", r#"
 - id: app
   name: echo
@@ -258,7 +222,7 @@ async fn concurrent_env_and_patch_mutations_during_reload_never_lose_updates() {
     }),
   );
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_env(Arc::new(HashMap::new())).with_env_prefix("CORDIS"), comps).await.expect("start");
   inc.settle().await.expect("settle initial");
   let rev0 = inc.revision();
@@ -311,8 +275,8 @@ async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
   assert_eq!(items[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(8080)));
 
   // Full Include CLI overrides + watch-mode sibling key preservation.
-  let ws = TempWorkspace::new("cli-ovr-prov");
-  ws.write(
+  let ws = TempDir::new("cli-ovr-prov");
+  ws.write_file(
     "cordis.yml", r#"
 - id: app
   name: echo
@@ -325,7 +289,7 @@ async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
   );
 
   // Sync resolver must also block mutating declaration `id` (both by id and by numeric index).
-  let cfg_path = ws.dir.join("cordis.yml");
+  let cfg_path = ws.join("cordis.yml");
   let env_res = load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), &BTreeMap::new()).expect("load cli env");
   let sync_res = resolve_config_sync(&cfg_path, &env_res, Some("CORDIS"), &[("app.id".into(), "hijacked".into()), ("0.ID".into(), "hijacked2".into()), ("app.mode".into(), "from-sync-cli".into())])
     .expect("resolve_config_sync");
@@ -341,7 +305,7 @@ async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
   let mut env = HashMap::new();
   env.insert("CORDIS__APP__MODE".into(), "from-prefixed-env".into());
 
-  let (fs, _mount) = ws.fs();
+  let (fs, _mount) = ws.local_fs();
   let config = IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_env(Arc::new(env)).with_env_prefix("CORDIS").with_cli_overrides(vec![
     ("app.mode".into(), "from-cli".into()),
     ("app.pattern".into(), "${UNSET_VAR}".into()),
@@ -358,7 +322,7 @@ async fn cli_override_stage_beats_prefixed_env_and_blocks_id_mutation() {
   assert_eq!(cfg.get("sibling"), Some(&ConfigValue::String("v1".into())));
 
   // Sibling key edit in cordis.yml survives refresh while CLI override remains pinned.
-  ws.write(
+  ws.write_file(
     "cordis.yml", r#"
 - id: app
   name: echo

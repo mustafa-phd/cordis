@@ -6,7 +6,7 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 
 #[cfg(not(target_arch = "wasm32"))]
-use crate::{ConfineError, canonicalize_confined, has_traversal_or_abs, read_bounded_string_display};
+use crate::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
 pub use parser::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedDotenv, ParsedEnvEntry, expand_env, parse_dotenv, parse_dotenv_with_diagnostics};
 
 /// Default maximum `.env` file size read by [`FsFileReader`] (1 MiB).
@@ -72,6 +72,29 @@ fn find_matching_brace(bytes: &[u8], open: usize, respect_backslash: bool) -> Op
   None
 }
 
+fn build_brace_matches(bytes: &[u8], start: usize, respect_backslash: bool) -> HashMap<usize, usize> {
+  let mut stack: Vec<usize> = Vec::new();
+  let mut matches = HashMap::new();
+  let mut j = start;
+  while j < bytes.len() {
+    match bytes[j] {
+      b'\\' if respect_backslash && j + 1 < bytes.len() => j += 2,
+      b'$' if bytes.get(j + 1) == Some(&b'{') => {
+        stack.push(j);
+        j += 2;
+      }
+      b'}' => {
+        if let Some(open) = stack.pop() {
+          matches.insert(open, j);
+        }
+        j += 1;
+      }
+      _ => j += 1,
+    }
+  }
+  matches
+}
+
 pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut impl ExpandHooks) -> bool {
   if depth >= hooks.max_depth() {
     hooks.on_depth_exceeded();
@@ -80,6 +103,7 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   let (bytes, len, cap) = (input.as_bytes(), input.len(), hooks.max_bytes());
   let (esc_bs, esc_dd, unbraced) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced());
   let has_close = bytes.contains(&b'}');
+  let mut brace_matches: Option<HashMap<usize, usize>> = None;
   let (mut i, mut lit_start) = (0, 0);
   let flush = |out: &mut String, from: usize, to: usize| from < to && push_str_capped(out, &input[from..to], cap);
 
@@ -96,23 +120,37 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
         return true;
       }
       (i, lit_start) = (i + 3, i + 3);
-    } else if has_close
-      && bytes.get(i + 1) == Some(&b'{')
-      && let Some(close) = find_matching_brace(bytes, i, esc_bs)
-    {
-      if flush(out, lit_start, i) {
-        return true;
-      }
-      if let Some(capped) = hooks.resolve_braced(&input[i + 2..close], out, depth) {
-        if capped {
+    } else if has_close && bytes.get(i + 1) == Some(&b'{') {
+      let close = match &brace_matches {
+        Some(map) => map.get(&i).copied(),
+        None => match find_matching_brace(bytes, i, esc_bs) {
+          Some(c) => Some(c),
+          None => {
+            brace_matches = Some(build_brace_matches(bytes, i, esc_bs));
+            None
+          }
+        },
+      };
+      if let Some(close) = close {
+        if flush(out, lit_start, i) {
           return true;
         }
-        (i, lit_start) = (close + 1, close + 1);
+        if let Some(capped) = hooks.resolve_braced(&input[i + 2..close], out, depth) {
+          if capped {
+            return true;
+          }
+          (i, lit_start) = (close + 1, close + 1);
+        } else {
+          if brace_matches.is_none() {
+            brace_matches = Some(build_brace_matches(bytes, i + 1, esc_bs));
+          }
+          if push_str_capped(out, "$", cap) {
+            return true;
+          }
+          (i, lit_start) = (i + 1, i + 1);
+        }
       } else {
-        if push_str_capped(out, "$", cap) {
-          return true;
-        }
-        (i, lit_start) = (i + 1, i + 1);
+        i += 1;
       }
     } else if unbraced && bytes.get(i + 1).is_some_and(|&b| b.is_ascii_alphabetic() || b == b'_') {
       if flush(out, lit_start, i) {
@@ -183,11 +221,14 @@ pub trait FileReader {
 #[derive(Debug, Clone)]
 pub struct FsFileReader {
   base_dir: std::path::PathBuf,
+  anchor: Option<std::sync::Arc<CapDir>>,
 }
 #[cfg(not(target_arch = "wasm32"))]
 impl FsFileReader {
   pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self {
-    Self { base_dir: base_dir.into() }
+    let base_dir = base_dir.into();
+    let anchor = open_dir_leaf_nofollow(&base_dir).ok().map(std::sync::Arc::new);
+    Self { base_dir, anchor }
   }
 }
 #[cfg(not(target_arch = "wasm32"))]
@@ -217,11 +258,16 @@ impl FileReader for FsFileReader {
       return Err(EnvError::PermissionDenied(format!("{path}: path escapes base directory")));
     }
     let full = self.base_dir.join(rel);
-    let canon_target = canonicalize_confined(&self.base_dir, &full, true).map_err(|e| match e {
-      ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => map_env_io(err, &full),
-      ConfineError::Escapes => EnvError::PermissionDenied(format!("{}: path escapes base directory", full.display())),
-    })?;
-    read_bounded_regular_file(&canon_target, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+    let owned_anchor;
+    let anchor = match &self.anchor {
+      Some(dir) => dir.as_ref(),
+      None => {
+        owned_anchor = open_dir_leaf_nofollow(&self.base_dir).map_err(|e| map_env_io(e, &full))?;
+        &owned_anchor
+      }
+    };
+    read_bounded_string_in_dir(anchor, rel, &full, DEFAULT_MAX_ENV_FILE_BYTES)
+      .map_err(|e| if is_symlink_io_error(&e, anchor, rel) { EnvError::PermissionDenied(format!("{}: symlink rejected", full.display())) } else { map_env_io(e, &full) })
   }
 }
 
@@ -387,6 +433,8 @@ pub mod parser {
   use super::{ExpandHooks, expand_template, push_str_capped};
 
   pub const MAX_EXPANDED_VALUE_BYTES: usize = 1024 * 1024;
+  pub const MAX_TOTAL_EXPANDED_BYTES: usize = 16 * 1024 * 1024;
+  pub const MAX_EXPANDED_ENTRIES: usize = 4_096;
   pub const MAX_EXPANSION_DEPTH: usize = 64;
   const MAX_EXPANSION_STEPS: usize = 4_096;
 
@@ -549,6 +597,26 @@ pub mod parser {
     memo: HashMap<&'a str, String>,
     active: HashSet<&'a str>,
     remaining_steps: usize,
+    total_bytes: usize,
+  }
+  impl<'a> ExpandCtx<'a> {
+    fn remaining_bytes(&self) -> usize {
+      MAX_TOTAL_EXPANDED_BYTES.saturating_sub(self.total_bytes)
+    }
+    fn value_cap(&self) -> usize {
+      MAX_EXPANDED_VALUE_BYTES.min(self.remaining_bytes())
+    }
+    fn memoize(&mut self, key: &'a str, mut val: String) {
+      if self.memo.len() >= MAX_EXPANDED_ENTRIES {
+        return;
+      }
+      let rem = self.remaining_bytes();
+      if val.len() > rem {
+        val.truncate(val.floor_char_boundary(rem));
+      }
+      self.total_bytes = self.total_bytes.saturating_add(val.len());
+      self.memo.insert(key, val);
+    }
   }
   struct EnvExpandDriver<'a, 'b> {
     ctx: &'b mut ExpandCtx<'a>,
@@ -561,18 +629,22 @@ pub mod parser {
       return process_env.clone();
     }
     let raw: HashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-    let mut ctx = ExpandCtx { process_env, raw, memo: HashMap::with_capacity(parsed.len()), active: HashSet::new(), remaining_steps: MAX_EXPANSION_STEPS };
+    let mut ctx = ExpandCtx { process_env, raw, memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)), active: HashSet::new(), remaining_steps: MAX_EXPANSION_STEPS, total_bytes: 0 };
     for (key, _) in parsed {
+      if ctx.memo.len() >= MAX_EXPANDED_ENTRIES || ctx.remaining_bytes() == 0 {
+        break;
+      }
       let k = key.as_str();
       if process_env.get(k).is_some_and(|v| !v.is_empty()) || ctx.memo.contains_key(k) {
         continue;
       }
       let val = ctx.raw[k];
+      let cap = ctx.value_cap();
       (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS, ctx.active.insert(k));
-      let (mut out, mut tainted) = (String::with_capacity(val.len().min(MAX_EXPANDED_VALUE_BYTES)), false);
+      let (mut out, mut tainted) = (String::with_capacity(val.len().min(cap)), false);
       expand_template(val, &mut out, 0, &mut EnvExpandDriver { ctx: &mut ctx, tainted: &mut tainted });
       ctx.active.remove(k);
-      ctx.memo.insert(k, out);
+      ctx.memoize(k, out);
     }
     let mut env = process_env.clone();
     for (k, v) in ctx.memo {
@@ -588,7 +660,7 @@ pub mod parser {
       MAX_EXPANSION_DEPTH
     }
     fn max_bytes(&self) -> Option<usize> {
-      Some(MAX_EXPANDED_VALUE_BYTES)
+      Some(self.ctx.value_cap())
     }
     fn escape_backslash_dollar(&self) -> bool {
       true
@@ -611,8 +683,8 @@ pub mod parser {
       Some(if let Some((pos, op)) = op {
         let use_fallback = match lookup_var(&expr[..pos], self.ctx, self.tainted, depth) {
           Some(v) => match op {
-            ":-" if !v.is_empty() => return Some(push_str_capped(out, &v, Some(MAX_EXPANDED_VALUE_BYTES))),
-            "-" => return Some(push_str_capped(out, &v, Some(MAX_EXPANDED_VALUE_BYTES))),
+            ":-" if !v.is_empty() => return Some(push_str_capped(out, &v, self.max_bytes())),
+            "-" => return Some(push_str_capped(out, &v, self.max_bytes())),
             ":+" => !v.is_empty(),
             ":-" | "+" => true,
             _ => false,
@@ -621,11 +693,11 @@ pub mod parser {
         };
         use_fallback && expand_template(&expr[pos + op.len()..], out, depth + 1, self)
       } else {
-        lookup_var(expr, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, Some(MAX_EXPANDED_VALUE_BYTES)))
+        lookup_var(expr, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
       })
     }
     fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool {
-      lookup_var(name, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, Some(MAX_EXPANDED_VALUE_BYTES)))
+      lookup_var(name, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
     }
   }
 
@@ -641,19 +713,20 @@ pub mod parser {
       return Some(Cow::Borrowed(val.as_str()));
     }
     let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
-    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 {
+    let cap = ctx.value_cap();
+    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || cap == 0 {
       *tainted = true;
       return Some(Cow::Borrowed(""));
     }
     ctx.remaining_steps -= 1;
     ctx.active.insert(key_ref);
-    let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(MAX_EXPANDED_VALUE_BYTES)), false);
+    let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(cap)), false);
     expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx, tainted: &mut child_tainted });
     ctx.active.remove(key_ref);
     if child_tainted {
       *tainted = true;
     } else {
-      ctx.memo.insert(key_ref, out.clone());
+      ctx.memoize(key_ref, out.clone());
     }
     Some(Cow::Owned(out))
   }

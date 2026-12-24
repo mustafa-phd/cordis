@@ -668,6 +668,9 @@ pub mod ledger {
     pub fn is_empty(&self) -> bool {
       self.entries.is_empty()
     }
+    pub fn is_verified(&self) -> bool {
+      self.verified.load(Ordering::Acquire)
+    }
 
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
       if self.entries.len() > self.limits.max_entries {
@@ -736,7 +739,6 @@ pub mod ledger {
       })?;
       let prev_hash = self.head();
       let entry_hash = LedgerEntry::compute_entry_hash(seq, &prev_hash, &payload_hash, &kind);
-      *self.verified.get_mut() = false;
       if self.entries.len() >= self.limits.max_entries
         && let Some(evicted) = self.entries.pop_front()
       {
@@ -901,7 +903,7 @@ pub mod pqc {
   use std::marker::PhantomData;
   use std::sync::Arc;
 
-  use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard, decode_postcard_seed_with_limits, decode_postcard_with_limits, encode_postcard};
+  use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard, decode_postcard_seed_with_limits, decode_postcard_with_limits, encode_postcard};
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, map_decode_err, ser_err, to_arr};
   use fips204::ml_dsa_65;
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
@@ -1081,15 +1083,27 @@ pub mod pqc {
       self.inner.as_deref().ok_or_else(|| IntegrityError::InvalidKey("ML-DSA-65 secret key has been zeroized".into()))
     }
     pub fn try_from_slice(s: &[u8]) -> Result<Self, IntegrityError> {
-      let mut raw = to_arr::<ML_DSA_65_SECRET_KEY_LEN>(s, "ML-DSA-65 secret key")?;
-      let res = ml_dsa_65::PrivateKey::try_from_bytes(raw);
+      if s.len() != ML_DSA_65_SECRET_KEY_LEN {
+        return Err(IntegrityError::InvalidLength { kind: "ML-DSA-65 secret key", expected: ML_DSA_65_SECRET_KEY_LEN, actual: s.len() });
+      }
+      let mut raw = Zeroizing::new([0u8; ML_DSA_65_SECRET_KEY_LEN]);
+      raw.copy_from_slice(s);
+      let res = ml_dsa_65::PrivateKey::try_from_bytes(*raw);
       raw.zeroize();
       let inner = res.map_err(|e| IntegrityError::InvalidKey(e.to_string()))?;
       let public = MlDsa65PublicKey::from_parsed(inner.get_public_key());
       Ok(Self { inner: Some(Box::new(inner)), public })
     }
     pub fn try_to_bytes(&self) -> Result<Zeroizing<[u8; ML_DSA_65_SECRET_KEY_LEN]>, IntegrityError> {
-      Ok(Zeroizing::new(self.inner()?.clone().into_bytes()))
+      const fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+      assert_zeroize_on_drop::<ml_dsa_65::PrivateKey>();
+
+      let mut raw = self.inner()?.clone().into_bytes();
+      let mut out = Zeroizing::new([0u8; ML_DSA_65_SECRET_KEY_LEN]);
+      out.copy_from_slice(&raw);
+      raw.zeroize();
+      core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+      Ok(out)
     }
     pub fn key_id(&self) -> Blake3Hash {
       self.public.key_id()
@@ -1263,12 +1277,18 @@ pub mod pqc {
       let err = Cell::new(None);
       match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed(&err)) {
         Ok(store) => Ok(store),
-        Err(_) => {
-          if let Some(pk) = decode_postcard::<MlDsa65PublicKey>(bytes).ok().or_else(|| MlDsa65PublicKey::try_from_slice(bytes).ok()) {
+        Err(decode_err) => {
+          if matches!(decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
+            return Err(map_decode_err(decode_err, "trust store bytes", "trust store"));
+          }
+          if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
             return Ok(Self::new().with_key(pk));
           }
           if let Some(limit_err) = err.take() {
             return Err(limit_err);
+          }
+          if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
+            return Ok(Self::new().with_key(pk));
           }
           Err(IntegrityError::Serialization("failed to decode ML-DSA-65 public key or trust bundle".into()))
         }
@@ -1295,13 +1315,25 @@ pub mod pqc {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, IntegrityError> {
       let io_err = |p: &std::path::Path, msg: &dyn fmt::Display| IntegrityError::Io { path: p.display().to_string(), message: msg.to_string() };
+      let decode_loaded = |p: &std::path::Path, bytes: &[u8]| -> Result<Self, IntegrityError> {
+        let is_raw_key_ext = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+          let l = n.to_ascii_lowercase();
+          l.ends_with(".pk") || l.ends_with(".pub")
+        });
+        if is_raw_key_ext && bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN {
+          return Ok(Self::new().with_key(MlDsa65PublicKey::try_from_slice(bytes)?));
+        }
+        Self::from_postcard(bytes)
+      };
       let normalized: std::path::PathBuf = path.components().collect();
+      reject_symlink_components(&normalized, path)?;
       let meta = std::fs::symlink_metadata(&normalized).map_err(|e| io_err(path, &e))?;
       if meta.file_type().is_symlink() {
         return Err(io_err(path, &format!("trust key path {} must not be a symlink", path.display())));
       }
       if meta.is_file() {
-        return Self::from_postcard(&read_bounded_regular_file(path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?);
+        let bytes = read_bounded_regular_file(path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
+        return decode_loaded(&normalized, &bytes);
       }
       if !meta.is_dir() {
         return Err(IntegrityError::Serialization(format!("trust key path {} is neither a regular file nor a directory", path.display())));
@@ -1337,10 +1369,26 @@ pub mod pqc {
       for name in names {
         let p = normalized.join(&name);
         let bytes = read_bounded_regular_file(&p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
-        store.try_extend_from(Self::from_postcard(&bytes)?)?;
+        store.try_extend_from(decode_loaded(&p, &bytes)?)?;
       }
       Ok(store)
     }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn reject_symlink_components(normalized: &std::path::Path, original: &std::path::Path) -> Result<(), IntegrityError> {
+    let mut prefix = std::path::PathBuf::new();
+    for comp in normalized.components() {
+      prefix.push(comp.as_os_str());
+      if matches!(comp, std::path::Component::Prefix(_) | std::path::Component::RootDir | std::path::Component::CurDir) {
+        continue;
+      }
+      let meta = std::fs::symlink_metadata(&prefix).map_err(|e| IntegrityError::Io { path: original.display().to_string(), message: e.to_string() })?;
+      if meta.file_type().is_symlink() {
+        return Err(IntegrityError::Io { path: original.display().to_string(), message: format!("trust key path {} must not traverse symlink {}", original.display(), prefix.display()) });
+      }
+    }
+    Ok(())
   }
 
   #[cfg(all(not(target_arch = "wasm32"), unix))]
@@ -1384,7 +1432,7 @@ pub mod pqc {
       )
     )))]
     {
-      0
+      compile_error!("unsupported Unix target: O_NOFOLLOW | O_NONBLOCK flags must be explicitly defined")
     }
   }
 
@@ -1393,15 +1441,14 @@ pub mod pqc {
     use std::io::Read as _;
 
     let io_err = |msg: &dyn fmt::Display| IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() };
+    let normalized: std::path::PathBuf = path.components().collect();
+    reject_symlink_components(&normalized, path)?;
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]
     {
       use std::os::unix::fs::OpenOptionsExt as _;
-      let flags = unix_open_nofollow_nonblock_flags();
-      if flags != 0 {
-        opts.custom_flags(flags);
-      }
+      opts.custom_flags(unix_open_nofollow_nonblock_flags());
     }
     #[cfg(windows)]
     {

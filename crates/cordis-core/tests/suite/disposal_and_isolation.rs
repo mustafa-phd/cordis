@@ -40,13 +40,13 @@ fn push_async_effect<T: Send + Sync + Clone + 'static>(root: &Context, log: &Eve
 async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
   let root = Context::new();
   let handle = root.provide(Arc::new(DummyService)).unwrap();
-  assert!(root.services().get::<DummyService>().is_some());
+  assert!(root.get_service::<DummyService>().is_some());
 
   assert_eq!(handle.dispose_sync().expect_err("service handle must reject dispose_sync"), CoreError::AsyncDisposalRequired);
-  assert!(root.services().get::<DummyService>().is_some());
+  assert!(root.get_service::<DummyService>().is_some());
 
   handle.dispose().await.unwrap();
-  assert!(root.services().get::<DummyService>().is_none());
+  assert!(root.get_service::<DummyService>().is_none());
 }
 
 #[tokio::test]
@@ -165,7 +165,6 @@ async fn report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_af
   let captured_cb = captured.clone();
 
   let err_disp = root
-    .components()
     .on_error(move |report| {
       captured_cb.push(format!("{}: {}", report.fiber.name(), report.error));
       Ok(())
@@ -197,7 +196,7 @@ async fn report_error_writes_original_and_listener_failure_to_stderr_when_listen
   }
 
   let root = Context::new();
-  let _err_disp = root.components().on_error(|_report| Err(CoreError::custom("listener crashed"))).unwrap();
+  let _err_disp = root.on_error(|_report| Err(CoreError::custom("listener crashed"))).unwrap();
   let fiber = root.use_component(failing_component("broken-listener-plugin", "original failure")).unwrap();
   root.flush().await;
   assert_eq!(fiber.state(), FiberState::Failed);
@@ -210,12 +209,9 @@ async fn component_config_downcast_errors_include_component_name_and_expected_ty
   let root = Context::new();
   let captured = record_errors(&root);
 
-  let sync_fiber = root
-    .components()
-    .use_component_with(Component::with_config::<ExpectedConfig, _>(|_ctx, _cfg| Ok(EffectOutput::None)).with_name("sync-cfg-plugin"), Arc::new(42u32), FiberOptions::default())
-    .unwrap();
+  let sync_fiber =
+    root.use_component_with(Component::with_config::<ExpectedConfig, _>(|_ctx, _cfg| Ok(EffectOutput::None)).with_name("sync-cfg-plugin"), Arc::new(42u32), FiberOptions::default()).unwrap();
   let async_fiber = root
-    .components()
     .use_component_with(
       Component::with_config_async::<ExpectedConfig, _>(|_ctx, _cfg| Box::pin(async { Ok(EffectOutput::None) })).with_name("async-cfg-plugin"),
       Arc::new("wrong-config".to_owned()),
@@ -513,7 +509,6 @@ async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_fai
   let reported = EventLog::<CoreError>::new();
   let reported_cb = reported.clone();
   root
-    .components()
     .on_error(move |report| {
       reported_cb.push(report.error.clone());
       Ok(())
@@ -683,10 +678,10 @@ async fn panicking_bail_and_cascade_listeners_isolate_panics() {
   let root = Context::new();
 
   root.on::<SyncBail, _>(|_| panic!("bail boom"), EventOptions::default()).unwrap();
-  assert!(matches!(root.events().bail::<SyncBail, _>(&1).unwrap_err(), CoreError::Panic(m) if m.contains("bail boom")));
+  assert!(matches!(root.bail::<SyncBail, _>(&1).unwrap_err(), CoreError::Panic(m) if m.contains("bail boom")));
 
-  root.events().on_cascade_async::<AsyncCascade, _>(|_, _| Box::pin(async { panic!("async cascade boom") }), EventOptions::default()).unwrap();
-  assert!(matches!(root.events().cascade_async::<AsyncCascade, _>(Arc::new(1), || Box::pin(async { Ok(1) })).await.unwrap_err(), CoreError::Panic(m) if m.contains("async cascade boom")));
+  root.on_cascade_async::<AsyncCascade, _>(|_, _| Box::pin(async { panic!("async cascade boom") }), EventOptions::default()).unwrap();
+  assert!(matches!(root.cascade_async::<AsyncCascade, _>(Arc::new(1), || Box::pin(async { Ok(1) })).await.unwrap_err(), CoreError::Panic(m) if m.contains("async cascade boom")));
 }
 
 #[tokio::test]
@@ -1247,7 +1242,7 @@ async fn try_replace_during_unloading_async_disposer_does_not_leak_provider_or_w
   .with_provide(["orig_prov"]);
 
   let fiber = mount(&root, old_comp.clone()).await;
-  assert_eq!((root.components().provider_bucket_count(), root.components().subscriber_bucket_count()), (1, 1));
+  assert_eq!((root.provider_bucket_count(), root.subscriber_bucket_count()), (1, 1));
 
   let mut dispose_fut = fiber.dispose();
   tokio::select! {
@@ -1257,13 +1252,13 @@ async fn try_replace_during_unloading_async_disposer_does_not_leak_provider_or_w
   assert_eq!(fiber.state(), FiberState::Unloading);
 
   let new_comp = provide_named_component("ReplaceDuringUnloadV2", "replacement_prov", "v2").with_inject(["replacement_dep"]).with_provide(["replacement_prov"]);
-  root.components().try_replace(&old_comp, new_comp).unwrap();
+  root.try_replace(&old_comp, new_comp).unwrap();
 
   gate.release_all();
   dispose_fut.await.unwrap();
   root.flush().await;
 
   assert_eq!(fiber.state(), FiberState::Disposed);
-  assert_eq!(root.components().provider_bucket_count(), 0, "provider buckets must be empty after unloading fiber finishes");
-  assert_eq!(root.components().subscriber_bucket_count(), 0, "watcher buckets must be empty after unloading fiber finishes");
+  assert_eq!(root.provider_bucket_count(), 0, "provider buckets must be empty after unloading fiber finishes");
+  assert_eq!(root.subscriber_bucket_count(), 0, "watcher buckets must be empty after unloading fiber finishes");
 }

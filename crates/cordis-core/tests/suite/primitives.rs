@@ -2,9 +2,9 @@ use crate::common::{Counter, EventLog, Slot, mount, noop_component, push_sync_ef
 use crate::{define_event, define_service};
 use cordis_core::chain::{Chain, Key};
 use cordis_core::lock::*;
-use cordis_core::{AbortController, AbortedFuture, AbortedReasonFuture, Component, Context, EffectOutput, EventKey, EventOptions, SyncMode};
+use cordis_core::{AbortController, Component, Context, EffectOutput, EventKey, EventOptions, SyncMode};
 use std::future::Future;
-use std::pin::Pin;
+use std::pin::pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex, RwLock};
 use std::task::{Context as TaskContext, Poll, Wake, Waker};
@@ -97,12 +97,13 @@ impl Wake for CountingWake {
   }
 }
 
-fn assert_send_sync_unpin<T: Send + Sync + Unpin>() {}
+fn assert_send_static<T: Send + 'static>(_v: T) {}
 
 #[test]
-fn aborted_futures_preserve_send_sync_unpin() {
-  assert_send_sync_unpin::<AbortedFuture>();
-  assert_send_sync_unpin::<AbortedReasonFuture>();
+fn aborted_futures_preserve_send_static() {
+  let sig = AbortController::new().signal();
+  assert_send_static(sig.aborted());
+  assert_send_static(sig.aborted_with_reason());
 }
 
 #[test]
@@ -116,15 +117,13 @@ fn poll_drop_20k_cycles_retains_zero_wakers_and_triggers_zero_spurious_wakes() {
 
   for i in 0..20_000usize {
     if i % 2 == 0 {
-      let mut fut = signal.aborted();
-      assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+      let mut fut = pin!(signal.aborted());
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
       assert_eq!(signal.waker_count(), 1);
-      drop(fut);
     } else {
-      let mut fut = signal.aborted_with_reason();
-      assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+      let mut fut = pin!(signal.aborted_with_reason());
+      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
       assert_eq!(signal.waker_count(), 1);
-      drop(fut);
     }
     assert_eq!(signal.waker_count(), 0);
   }
@@ -143,25 +142,26 @@ fn repoll_replaces_waker_in_place_without_leaking_or_spurious_wakes() {
   let (wake_a, wake_b) = (CountingWake::new(), CountingWake::new());
   let (waker_a, waker_b) = (Waker::from(Arc::clone(&wake_a)), Waker::from(Arc::clone(&wake_b)));
 
-  let mut fut1 = signal.aborted();
-  let mut fut2 = signal.aborted_with_reason();
+  {
+    let mut fut1 = pin!(signal.aborted());
+    let mut fut2 = pin!(signal.aborted_with_reason());
 
-  for waker in [&waker_a, &waker_a, &waker_b] {
-    let mut cx = TaskContext::from_waker(waker);
-    assert!(matches!(Pin::new(&mut fut1).poll(&mut cx), Poll::Pending));
-    assert!(matches!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending));
-    assert_eq!(signal.waker_count(), 2);
+    for waker in [&waker_a, &waker_a, &waker_b] {
+      let mut cx = TaskContext::from_waker(waker);
+      assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
+      assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+      assert_eq!(signal.waker_count(), 2);
+    }
+
+    controller.abort_with_reason("replaced");
+    assert_eq!(wake_a.count(), 0);
+    assert_eq!(wake_b.count(), 2);
+    assert_eq!(signal.waker_count(), 0);
+
+    let mut cx_b = TaskContext::from_waker(&waker_b);
+    assert!(matches!(fut1.as_mut().poll(&mut cx_b), Poll::Ready(())));
+    assert!(matches!(fut2.as_mut().poll(&mut cx_b), Poll::Ready(r) if r == "replaced"));
   }
-
-  controller.abort_with_reason("replaced");
-  assert_eq!(wake_a.count(), 0);
-  assert_eq!(wake_b.count(), 2);
-  assert_eq!(signal.waker_count(), 0);
-
-  let mut cx_b = TaskContext::from_waker(&waker_b);
-  assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_b), Poll::Ready(())));
-  assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_b), Poll::Ready(r) if r == "replaced"));
-  drop((fut1, fut2));
   assert_eq!(signal.waker_count(), 0);
 }
 
@@ -182,22 +182,22 @@ fn concurrent_poll_drop_and_abort_race_safety() {
 
         for iter in 0..200usize {
           if (tid + iter) % 2 == 0 {
-            let mut f = sig.aborted();
-            if Pin::new(&mut f).poll(&mut cx).is_ready() {
+            let mut f = pin!(sig.aborted());
+            if f.as_mut().poll(&mut cx).is_ready() {
               break;
             }
           } else {
-            let mut f = sig.aborted_with_reason();
-            if let Poll::Ready(reason) = Pin::new(&mut f).poll(&mut cx) {
+            let mut f = pin!(sig.aborted_with_reason());
+            if let Poll::Ready(reason) = f.as_mut().poll(&mut cx) {
               assert_eq!(reason, format!("race-{round}"));
               break;
             }
           }
         }
 
-        let mut live = sig.aborted_with_reason();
+        let mut live = pin!(sig.aborted_with_reason());
         loop {
-          match Pin::new(&mut live).poll(&mut cx) {
+          match live.as_mut().poll(&mut cx) {
             Poll::Ready(reason) => {
               assert_eq!(reason, format!("race-{round}"));
               break;
@@ -362,7 +362,7 @@ fn chain_high_churn_reuses_slots_without_unbounded_growth() {
 #[tokio::test]
 async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
   let log = EventLog::<String>::new();
 
   let l1 = log.clone();
@@ -404,7 +404,7 @@ async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe
 #[tokio::test]
 async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
   let hits = Counter::new();
 
   const TOTAL: usize = 4_000;
@@ -559,25 +559,25 @@ async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
   let f3 = mount(&root, comp.clone()).await;
   let f4 = mount(&root, comp.clone()).await;
 
-  let rt = root.components().get(&comp).expect("runtime present");
-  let ids = |rt: &cordis_core::ComponentRuntime| -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
-  assert_eq!(ids(&rt), vec![f1.id(), f2.id(), f3.id(), f4.id()]);
+  let rt = root.get(&comp).expect("runtime present");
+  let ids = || -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
+  assert_eq!(ids(), vec![f1.id(), f2.id(), f3.id(), f4.id()]);
 
   f2.dispose().await.unwrap();
-  assert_eq!(ids(&rt), vec![f1.id(), f3.id(), f4.id()]);
+  assert_eq!(ids(), vec![f1.id(), f3.id(), f4.id()]);
 
   f1.dispose().await.unwrap();
-  assert_eq!(ids(&rt), vec![f3.id(), f4.id()]);
+  assert_eq!(ids(), vec![f3.id(), f4.id()]);
 
   let f5 = mount(&root, comp.clone()).await;
-  assert_eq!(ids(&rt), vec![f3.id(), f4.id(), f5.id()]);
+  assert_eq!(ids(), vec![f3.id(), f4.id(), f5.id()]);
 
   f4.dispose().await.unwrap();
-  assert_eq!(ids(&rt), vec![f3.id(), f5.id()]);
+  assert_eq!(ids(), vec![f3.id(), f5.id()]);
   f3.dispose().await.unwrap();
   f5.dispose().await.unwrap();
   assert!(rt.fibers().is_empty());
-  assert!(!root.components().has(&comp));
+  assert!(!root.has_component(&comp));
 }
 
 // ---------------------------------------------------------------------------

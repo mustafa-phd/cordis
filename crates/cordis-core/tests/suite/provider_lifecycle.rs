@@ -109,7 +109,7 @@ async fn replacement_with_different_type_clears_stale_typed_store_entry() {
   assert_eq!(primary_fiber.state(), FiberState::Unloading);
 
   let _rep_fiber = mount(&root, sync_component("ReplacementTyped", |ctx| ctx.provide(Arc::new(SvcB("v2"))).map(|_| ()))).await;
-  assert!(root.services().get::<SvcA>().is_none());
+  assert!(root.get_service::<SvcA>().is_none());
   assert_eq!(root.service::<SvcB>().unwrap().0, "v2");
 
   gate.release_one();
@@ -616,7 +616,7 @@ async fn disposing_child_with_inject_services_drops_config_and_runtime() {
   let fiber = root.use_component_with(comp.clone(), cfg as Arc<dyn Any + Send + Sync>, FiberOptions::default()).unwrap();
   fiber.await_active().await.unwrap();
 
-  let runtime = root.components().get(&comp).expect("active child fiber should have a ComponentRuntime");
+  let runtime = root.get(&comp).expect("active child fiber should have a ComponentRuntime");
   let weak_runtime = Arc::downgrade(&runtime);
   drop(runtime);
 
@@ -865,9 +865,9 @@ async fn fired_once_listeners_detach_from_fiber_disposables_and_drop_payloads() 
     );
   }
 
-  assert_eq!(root.events().listener_count(OnceEvent::NAME), 16);
+  assert_eq!(root.listener_count(OnceEvent::NAME), 16);
   root.emit::<OnceEvent>(&()).unwrap();
-  assert_eq!(root.events().listener_count(OnceEvent::NAME), 0);
+  assert_eq!(root.listener_count(OnceEvent::NAME), 0);
   assert_eq!(weak_probes.iter().filter(|w| w.upgrade().is_some()).count(), 0, "fired once listeners must detach EffectEntry and drop captured payloads immediately");
 
   for d in disposables {

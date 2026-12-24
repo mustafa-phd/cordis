@@ -159,7 +159,7 @@ async fn fiber_disposal_cleans_slots_watchers_and_wakes_contenders() {
   assert_eq!(p2.state(), FiberState::Failed);
 
   let watcher = mount(&root, noop_component("Watcher").with_inject([SlotSvcA::NAME])).await;
-  assert_eq!(root.components().subscriber_bucket_count(), 1);
+  assert_eq!(root.subscriber_bucket_count(), 1);
 
   p1.dispose().await.unwrap();
   p2.await_active().await.unwrap();
@@ -168,7 +168,7 @@ async fn fiber_disposal_cleans_slots_watchers_and_wakes_contenders() {
   assert_eq!(watcher.state(), FiberState::Active);
 
   watcher.dispose().await.unwrap();
-  assert_eq!(root.components().subscriber_bucket_count(), 0);
+  assert_eq!(root.subscriber_bucket_count(), 0);
 
   p2.dispose().await.unwrap();
   assert!(matches!(root.service::<SlotSvcA>().unwrap_err(), CoreError::NotProvided(_)));
@@ -557,7 +557,7 @@ async fn direct_service_lookup_respects_isolation_boundaries() {
   let isolated = root.isolate::<SiblingService>(None);
   assert_eq!(root.service::<SiblingService>().unwrap().0, 42);
   assert!(isolated.service::<SiblingService>().is_err());
-  assert!(isolated.services().get::<SiblingService>().is_none());
+  assert!(isolated.get_service::<SiblingService>().is_none());
 }
 
 #[tokio::test]
@@ -589,7 +589,6 @@ async fn typed_bail_returns_non_zst_output_with_order_and_once() {
 
   let o3 = order.clone();
   root
-    .events()
     .once::<RichBailEvent, _>(
       move |v| {
         o3.push("once-fallback");
@@ -599,13 +598,13 @@ async fn typed_bail_returns_non_zst_output_with_order_and_once() {
     )
     .unwrap();
 
-  assert_eq!(root.events().bail::<RichBailEvent, _>(&7).unwrap().as_deref(), Some("hit-7"));
+  assert_eq!(root.bail::<RichBailEvent, _>(&7).unwrap().as_deref(), Some("hit-7"));
   assert_eq!(order.take(), vec!["prepend-hit"]);
 
-  assert_eq!(root.events().bail::<RichBailEvent, _>(&1).unwrap().as_deref(), Some("once-1"));
+  assert_eq!(root.bail::<RichBailEvent, _>(&1).unwrap().as_deref(), Some("once-1"));
   assert_eq!(order.take(), vec!["prepend-hit", "append-none", "once-fallback"]);
 
-  assert_eq!(root.events().bail::<RichBailEvent, _>(&1).unwrap(), None);
+  assert_eq!(root.bail::<RichBailEvent, _>(&1).unwrap(), None);
   assert_eq!(order.take(), vec!["prepend-hit", "append-none"]);
 }
 
@@ -659,7 +658,7 @@ fn empty_emitter_short_circuit_and_total_hooks_accuracy_across_dispose_and_once(
   ctx.emit::<SyncPingEvent>(&4).unwrap();
   assert_eq!(count.get(), 2);
 
-  ctx.events().once::<SyncPingEvent, _>(add_cb(count.clone()), EventOptions::default()).unwrap();
+  ctx.once::<SyncPingEvent, _>(add_cb(count.clone()), EventOptions::default()).unwrap();
   ctx.emit::<SyncPingEvent>(&10).unwrap();
   assert_eq!(count.get(), 12);
   ctx.emit::<SyncPingEvent>(&10).unwrap();
@@ -844,7 +843,7 @@ async fn optional_provider_register_swap_and_unload_trigger_reactive_reload_with
   assert_eq!(runs.get(), 2);
   assert_eq!(observed.snapshot().last().cloned().unwrap(), Some(("v1".to_owned(), TelemetryMeta { tag: "outer".to_owned(), priority: 2 })));
 
-  root.components().replace(&provider_v1, make_provider("telemetry-v2", "v2"));
+  root.replace(&provider_v1, make_provider("telemetry-v2", "v2"));
   root.flush().await;
   p1_fiber.await_active().await.unwrap();
   consumer_fiber.await_active().await.unwrap();
@@ -1173,7 +1172,7 @@ async fn set_named_inserts_when_absent_emits_service_event_and_cleans_up_on_disp
   assert_eq!(*root.get_named::<u64>("fresh-named").unwrap(), 10);
   assert_eq!(events.snapshot(), vec![ServiceChangePayload { name: "fresh-named".into(), realm: RealmId::SHARED }]);
 
-  root.services().set_named("fresh-named", Arc::new(20u64)).unwrap();
+  root.set_named("fresh-named", Arc::new(20u64)).unwrap();
   assert_eq!(v1_weak.strong_count(), 0, "replaced named Arc must drop immediately");
   assert_eq!(*root.service_named::<u64>("fresh-named").unwrap(), 20);
   assert_eq!(events.len(), 2);
@@ -1403,7 +1402,7 @@ async fn borrowed_with_service_and_with_service_named_cover_realms_injection_and
       .unwrap(),
     100
   );
-  assert_eq!(root.services().with_service::<SlotSvcA, _>(|s| s.0).unwrap(), 100);
+  assert_eq!(root.with_service::<SlotSvcA, _>(|s| s.0).unwrap(), 100);
 
   let named_before = Arc::strong_count(&named_arc);
   assert_eq!(
@@ -1415,7 +1414,7 @@ async fn borrowed_with_service_and_with_service_named_cover_realms_injection_and
       .unwrap(),
     200
   );
-  assert_eq!(root.services().with_service_named::<u64, _>("borrowed-named", |v| *v).unwrap(), 200);
+  assert_eq!(root.with_service_named::<u64, _>("borrowed-named", |v| *v).unwrap(), 200);
 
   // TypeMismatch on wrong downcast type.
   assert!(matches!(root.with_service_named::<String, _>("borrowed-named", |s| s.len()), Err(CoreError::TypeMismatch { .. })));

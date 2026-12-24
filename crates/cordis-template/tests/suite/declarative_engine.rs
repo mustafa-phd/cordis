@@ -2583,6 +2583,7 @@ async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
   let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
   let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("initial chunk must not hang").expect("expected initial chunk").unwrap();
   assert!(first.contains("<main>") && first.contains("loading"), "expected initial shell + loading fallback, got `{first}`");
+  assert!(futures_util::poll!(stream.next()).is_pending(), "second poll must start deferred slot future and pend");
   drop(stream);
   tokio::time::timeout(Duration::from_secs(2), async {
     while !slot_dropped.load(Ordering::Acquire) {
@@ -2762,6 +2763,7 @@ async fn mid_stream_cancel_flag_aborts_render_stream_and_render_to_string_async(
     let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
     let first_chunk = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("initial shell chunk timed out").expect("expected initial shell chunk").unwrap();
     assert!(first_chunk.contains("<main>") && first_chunk.contains("loading-1") && first_chunk.contains("loading-2"), "expected initial shell chunk with fallbacks, got `{first_chunk}`");
+    assert!(futures_util::poll!(stream.next()).is_pending(), "second poll must start deferred slot futures and pend");
 
     // Flip cancel flag mid-stream, then resolve both slots; neither live chunk may be emitted.
     cancel.store(true, Ordering::Release);
@@ -2890,4 +2892,193 @@ async fn mid_stream_cancel_flag_aborts_render_stream_and_render_to_string_async(
     assert_eq!(second_completed.load(Ordering::Relaxed), 0, "cancelled slot `second` must not complete");
     assert!(first_dropped.load(Ordering::Acquire) && second_dropped.load(Ordering::Acquire), "mid-render cancel must drop all pending async slot futures");
   }
+}
+
+#[test]
+fn stripped_html_attrs_preserve_space_separator_without_trailing_space() {
+  // Static slot attribute stripped before adjacent attribute with no space.
+  let ctx = ctx_with_components([("Card", "<section><slot name=\"header\" /></section>")]);
+  assert_eq!(render("<Card><div slot=\"header\"id=\"bar\">hi</div></Card>", &HashMap::new(), &ctx).unwrap(), "<section><div id=\"bar\">hi</div></section>");
+  assert_eq!(render("<Card><div slot=\"header\">hi</div></Card>", &HashMap::new(), &ctx).unwrap(), "<section><div>hi</div></section>");
+  assert_eq!(render("<Card><img slot=\"header\"src=\"/a.png\"/></Card>", &HashMap::new(), &ctx).unwrap(), "<section><img src=\"/a.png\"/></section>");
+
+  // Dynamic forbidden on* / srcdoc attributes stripped before adjacent attributes with no space.
+  let p = props([("evil", TemplateValue::from("alert(1)")), ("v", TemplateValue::from("ok"))]);
+  let empty = RenderContext::new();
+  assert_eq!(render("<button onclick=\"{evil}\"type=\"submit\">go</button>", &p, &empty).unwrap(), "<button type=\"submit\">go</button>");
+  assert_eq!(render("<a href=foo onclick=\"{evil}\"title=\"y\">x</a>", &p, &empty).unwrap(), "<a href=foo title=\"y\">x</a>");
+  assert_eq!(render("<div onclick=\"{evil}\"srcdoc=\"{evil}\"id=\"c\">x</div>", &p, &empty).unwrap(), "<div id=\"c\">x</div>");
+  assert_eq!(render("<div onclick=\"{evil}\"data-x=\"{v}\">x</div>", &p, &empty).unwrap(), "<div data-x=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"a\" onclick=\"{evil}\">x</div>", &p, &empty).unwrap(), "<div id=\"a\">x</div>");
+  assert_eq!(render("<br onclick=\"{evil}\"/>", &p, &empty).unwrap(), "<br/>");
+}
+
+#[tokio::test]
+async fn async_streaming_cancellation_deferred_producers_and_structured_errors() {
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+  use cordis_ssr::{ErrorMode, PageInfo, RenderHead, RenderOptions};
+  use cordis_template::{SourceSpan, render_via_ssr_document_stream_async};
+  use futures_util::StreamExt;
+
+  let tpl = compile("<main><slot name=\"feed\"><p>fallback</p></slot></main>");
+
+  // 1. Deferred producer must NOT be invoked eagerly before polling, and never runs when pre-cancelled.
+  {
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let invoked_cb = Arc::clone(&invoked);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let ctx = RenderContext::new().with_cancel_flag(Arc::clone(&cancel)).with_async_slot("feed", move || {
+      invoked_cb.fetch_add(1, Ordering::Relaxed);
+      async { Ok("<p>live</p>".to_owned()) }
+    });
+    let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
+    assert_eq!(invoked.load(Ordering::Relaxed), 0, "producer must not run eagerly in render_stream");
+    cancel.store(true, Ordering::Release);
+    let err = stream.next().await.expect("expected cancel error").expect_err("expected Cancelled error");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
+    assert_eq!(invoked.load(Ordering::Relaxed), 0, "cancelled render must never invoke deferred producer");
+  }
+
+  // 2. Cancelled slot under default ErrorMode::Fallback must abort with Cancelled (not swallow into fallback HTML).
+  {
+    let ctx = RenderContext::new()
+      .with_options(RenderOptions { error_mode: ErrorMode::Fallback, ..RenderOptions::default() })
+      .with_async_slot("feed", || async { Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::new(2, 4, 10))) });
+
+    let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
+    let _shell = stream.next().await.expect("shell chunk").unwrap();
+    let err = stream.next().await.expect("cancel item").expect_err("ErrorMode::Fallback must not swallow Cancelled");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, span } if span == SourceSpan::new(2, 4, 10)), "got {err:?}");
+
+    let async_err = render_to_string_async(&tpl, &HashMap::new(), &ctx).await.expect_err("render_to_string_async must not swallow Cancelled");
+    assert!(matches!(async_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "got {async_err:?}");
+  }
+
+  // 3. Structured TemplateError variants are preserved across cordis-ssr in ErrorMode::Strict.
+  {
+    let strict_opts = RenderOptions { error_mode: ErrorMode::Strict, ..RenderOptions::default() };
+    let fuel_ctx =
+      RenderContext::new().with_options(strict_opts.clone()).with_async_slot("feed", || async { Err(TemplateError::vm(VmErrorKind::FuelExhausted { limit: 42 }, SourceSpan::new(3, 5, 12))) });
+    let err = render_to_string_async(&tpl, &HashMap::new(), &fuel_ctx).await.unwrap_err();
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 42 }, span } if span == SourceSpan::new(3, 5, 12)), "expected preserved FuelExhausted variant, got {err:?}");
+    assert_eq!(err.redacted_message(), "template eval error: fuel exhausted");
+
+    let cache_ctx = RenderContext::new().with_options(strict_opts).with_async_slot("feed", || async { Err(TemplateError::Cache("/secret/path.cordis".into())) });
+    let mut stream = render_stream(&tpl, &HashMap::new(), &cache_ctx).unwrap();
+    let mut got_err = None;
+    while let Some(item) = stream.next().await {
+      if let Err(e) = item {
+        got_err = Some(e);
+        break;
+      }
+    }
+    let err = got_err.expect("expected strict stream error");
+    assert!(matches!(err, TemplateError::Cache(_)), "expected preserved Cache variant, got {err:?}");
+    assert_eq!(err.redacted_message(), "TEMPLATE_NOT_FOUND");
+  }
+
+  // 4. render_via_ssr_document_stream_async respects cancel flag before head assembly and mid-stream.
+  {
+    let page = PageInfo::new("/", "Home");
+    let head = RenderHead::new();
+
+    let pre_cancel = Arc::new(AtomicBool::new(true));
+    let pre_ctx = RenderContext::new().with_cancel_flag(pre_cancel);
+    let err = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &pre_ctx, "en", &page, &head).await.err().expect("pre-cancelled document stream must fail");
+    assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
+
+    let mid_cancel = Arc::new(AtomicBool::new(false));
+    let mid_ctx = RenderContext::new().with_cancel_flag(Arc::clone(&mid_cancel)).with_async_slot("feed", || async { Ok("<p>delayed</p>".to_owned()) });
+    let mut doc_stream = render_via_ssr_document_stream_async(&tpl, &HashMap::new(), &mid_ctx, "en", &page, &head).await.unwrap();
+    let head_chunk = doc_stream.next().await.expect("initial document chunk").unwrap();
+    assert!(head_chunk.to_ascii_lowercase().contains("<!doctype html>"));
+    mid_cancel.store(true, Ordering::Release);
+    let cancel_err = doc_stream.next().await.expect("cancel item").expect_err("mid-stream cancel must abort document stream");
+    assert!(matches!(cancel_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
+  }
+}
+
+#[test]
+fn data_cordis_and_dom_clobbering_attrs_are_stripped_without_fusing() {
+  let empty = RenderContext::new();
+
+  // 1. Static and dynamic `data-cordis-*` / `data-cordis` attributes (case-insensitive, boolean, escaped braces).
+  let p = props([("v", TemplateValue::from("0")), ("cls", TemplateValue::from("ok"))]);
+  assert_eq!(render("<div data-cordis-s=\"0\" class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div DATA-CORDIS-ISLAND=\"Counter\"data-cordis-c=\"1\"data-cordis=\"x\"data-cordis-s>x</div>", &p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"{v}\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div data-cordis-island=\"{v}\"data-cordis-client=\"{cls}\"type=\"button\">x</div>", &p, &empty).unwrap(), "<div type=\"button\">x</div>");
+  assert_eq!(render("<div DaTa-CoRdIs-PrOpS=\"{v}\">x</div>", &p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"{{0}}\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<br data-cordis-s=\"{v}\"/>", &p, &empty).unwrap(), "<br/>");
+  assert_eq!(render("<div data-other=\"ok\" data-cordis-s=\"{v}\" data-cls=\"{cls}\">x</div>", &p, &empty).unwrap(), "<div data-other=\"ok\" data-cls=\"ok\">x</div>");
+  assert!(matches!(TemplateCompiler::new().compile("<div data-cordis-s=\"{@html v}\"></div>"), Err(TemplateError::Parse { .. })));
+
+  // 2. Static `id` and `name` DOM-clobbering & reserved streaming/runtime IDs (case-insensitive, trimmed, entity-decoded).
+  for blocked in [
+    "cordis-s-0", "CORDIS-S-9", "cordis-c-1", "cordis-head-0", "  cordis-live  ", "$cordisRC", "  $CORDISRC  ", "$cordisIslands", "cordis", "CORDIS", "document", "WINDOW", "location",
+    "currentScript", "customElements", "__proto__", "constructor", "toString", "", "   ",
+  ] {
+    let tpl_id = format!("<div id=\"{blocked}\"class=\"ok\">x</div>");
+    assert_eq!(render(&tpl_id, &p, &empty).unwrap(), "<div class=\"ok\">x</div>", "static id `{blocked}` should be stripped");
+    let tpl_name = format!("<form name=\"{blocked}\"action=\"/submit\"></form>");
+    assert_eq!(render(&tpl_name, &p, &empty).unwrap(), "<form action=\"/submit\"></form>", "static name `{blocked}` should be stripped");
+  }
+  // Entity-encoded and boolean static `id`/`name`.
+  assert_eq!(render("<div id=\"&#36;cordisRC\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"&#99;ordis-s-0\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<input name type=\"text\"/>", &p, &empty).unwrap(), "<input type=\"text\"/>");
+
+  // 3. Dynamic `id` and `name` attributes (quoted, single-quoted, unquoted, mixed static+dynamic, entity-decoded, conditional).
+  for blocked in ["cordis-s-0", "CORDIS-C-2", "cordis-head-3", "  $cordisRC  ", "$cordisIslands", "cordis", "window", "Document", "activeElement", "__proto__", "", "  \t "] {
+    let bp = props([("x", TemplateValue::from(blocked)), ("n", TemplateValue::from("0"))]);
+    assert_eq!(render("<div id=\"{x}\"class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<div id='{x}'class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "single-quoted dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<div id={x} class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "unquoted dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<form name=\"{x}\"action=\"/post\"></form>", &bp, &empty).unwrap(), "<form action=\"/post\"></form>", "dynamic name `{blocked}` should be stripped");
+    assert_eq!(render("<div id=\"{x}\">x</div>", &bp, &empty).unwrap(), "<div>x</div>", "trailing dynamic id `{blocked}` should not leave space");
+    assert_eq!(render("<br id=\"{x}\"/>", &bp, &empty).unwrap(), "<br/>", "self-closing dynamic id `{blocked}` should not leave space");
+  }
+  // Mixed static + dynamic prefixes and entity-encoded static prefix.
+  let mix_p = props([("n", TemplateValue::from("0")), ("rc", TemplateValue::from("RC")), ("bad", TemplateValue::from("cordis-s-1")), ("bad2", TemplateValue::from("$cordisRC"))]);
+  assert_eq!(render("<div id=\"cordis-s-{n}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"cordis-head-{n}\">x</div>", &mix_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div id=\"&#36;cordis{rc}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{bad2}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{bad2}\">x</div>", &mix_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div id=\"{missing}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"cordis-s-{{0}}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert!(matches!(TemplateCompiler::new().compile("<div id=\"{@html n}\"></div>"), Err(TemplateError::Parse { .. })));
+
+  // 4. Safe static and dynamic `id` and `name` values continue to render properly with space preservation and escaping.
+  let safe_p = props([
+    ("id", TemplateValue::from("item-42")),
+    ("nm", TemplateValue::from("username")),
+    ("quoted", TemplateValue::from("a\"b'c&d")),
+    ("bad", TemplateValue::from("$cordisRC")),
+    ("flag", TemplateValue::from(true)),
+  ]);
+  assert_eq!(render("<div id=\"section-1\" name=\"card\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"section-1\" name=\"card\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id={id} class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{nm}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div name=\"username\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"name=\"{bad}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"name=\"{nm}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" name=\"username\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{quoted}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"a&quot;b&#39;c&amp;d\">x</div>");
+  assert_eq!(render("<div id=\"{#if flag}safe-branch{:else}cordis-s-0{/if}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"safe-branch\">x</div>");
+  assert_eq!(render("<div id=\"safe-{{1}}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"safe-{1}\">x</div>");
+  assert_eq!(render("<div data-id=\"cordis-s-0\">x</div>", &safe_p, &empty).unwrap(), "<div data-id=\"cordis-s-0\">x</div>");
+
+  // 5. Postcard round-trip and VM budget enforcement for GuardedAttr.
+  let guarded_tpl = compile("<div id=\"{id}\" class=\"ok\">x</div>");
+  let roundtripped = CompiledTemplate::from_postcard(&guarded_tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(roundtripped, guarded_tpl);
+  assert_eq!(render_to_string(&roundtripped, &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  let huge = props([("id", TemplateValue::from("a".repeat(8192)))]);
+  let mut tight_alloc = RenderContext::new();
+  tight_alloc.limits.max_allocations = 1024;
+  assert!(matches!(render_to_string(&guarded_tpl, &huge, &tight_alloc), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
 }

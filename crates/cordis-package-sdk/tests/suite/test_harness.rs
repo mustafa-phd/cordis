@@ -405,3 +405,162 @@ fn http_request_stream_finish_ownership_transfer_and_boundary_paths() {
   assert_eq!(*finishes.borrow(), vec![500, 501, 502]);
   assert_eq!(*closes.borrow(), vec![500]);
 }
+
+#[test]
+fn test_harness_builtin_env_variables_and_kv_fakes() {
+  let harness = TestHarness::new();
+
+  // Seed env and variables via chainable helpers and verify isolation + sorted list_keys.
+  harness.set_env("Z_KEY", "z-env").set_env("A_KEY", "a-env").set_variable("Z_VAR", "z-var").set_variable("A_VAR", "a-var").set_variable("A_KEY", "a-from-vars");
+
+  assert_eq!(rpc::env::get("A_KEY").unwrap(), Some(String::from("a-env")));
+  assert_eq!(rpc::env::get("Z_VAR").unwrap(), None);
+  assert_eq!(rpc::env::list().unwrap(), vec!["A_KEY", "Z_KEY"]);
+
+  assert_eq!(rpc::variables::get("A_KEY").unwrap(), Some(String::from("a-from-vars")));
+  assert_eq!(rpc::variables::get("Z_KEY").unwrap(), None);
+  assert_eq!(rpc::variables::list().unwrap(), vec!["A_KEY", "A_VAR", "Z_VAR"]);
+
+  // Seed KV via harness helper and exercise all 8 SERVICE_KV operations across two isolated stores.
+  harness.kv_set("cache", "beta", b"two").kv_set("cache", "alpha", b"one").kv_set("other", "alpha", b"other-one");
+  assert_eq!(harness.kv_get("cache", "alpha"), Some(b"one".to_vec()));
+  assert_eq!(harness.kv_get("cache", "missing"), None);
+
+  let cache = KvStore::open("cache");
+  let other = KvStore::open("other");
+  assert_eq!(cache.get("alpha").unwrap(), Some(b"one".to_vec()));
+  assert_eq!(cache.get("missing").unwrap(), None);
+  assert!(cache.exists("alpha").unwrap());
+  assert!(!cache.exists("missing").unwrap());
+
+  cache.set("user:2", b"bob").unwrap();
+  cache.set_with_ttl("user:1", b"alice", 5_000).unwrap();
+  assert_eq!(harness.kv_get("cache", "user:1"), Some(b"alice".to_vec()));
+  assert_eq!(cache.list_keys().unwrap(), vec!["alpha", "beta", "user:1", "user:2"]);
+  assert_eq!(cache.list_keys_prefix("user:").unwrap(), vec!["user:1", "user:2"]);
+  assert_eq!(other.list_keys().unwrap(), vec!["alpha"]);
+  assert!(KvStore::open("empty").list_keys().unwrap().is_empty());
+
+  // set_with_ttl(..., 0) removes the entry.
+  cache.set_with_ttl("user:2", b"gone", 0).unwrap();
+  assert!(!cache.exists("user:2").unwrap());
+  assert!(cache.delete("user:1").unwrap());
+  assert!(!cache.delete("user:1").unwrap());
+  assert_eq!(harness.kv_get("cache", "user:1"), None);
+}
+
+#[test]
+fn test_harness_builtin_kv_increment_edge_cases() {
+  let harness = TestHarness::new();
+  let counters = KvStore::open("counters");
+
+  // Missing key starts at 0; negative deltas and whitespace-padded integers work.
+  assert_eq!(counters.increment("hits", 5, None).unwrap(), 5);
+  assert_eq!(harness.kv_get("counters", "hits"), Some(b"5".to_vec()));
+  assert_eq!(counters.increment("hits", -8, None).unwrap(), -3);
+  assert_eq!(harness.kv_get("counters", "hits"), Some(b"-3".to_vec()));
+
+  harness.kv_set("counters", "padded", b" 41 ");
+  assert_eq!(counters.increment("padded", 1, None).unwrap(), 42);
+
+  // Non-integer and invalid UTF-8 bytes fail without mutating stored bytes.
+  harness.kv_set("counters", "bad_str", b"not-a-number");
+  assert!(counters.increment("bad_str", 1, None).is_err());
+  assert_eq!(harness.kv_get("counters", "bad_str"), Some(b"not-a-number".to_vec()));
+
+  harness.kv_set("counters", "bad_utf8", vec![0xff, 0xfe]);
+  assert!(counters.increment("bad_utf8", 1, None).is_err());
+  assert_eq!(harness.kv_get("counters", "bad_utf8"), Some(vec![0xff, 0xfe]));
+
+  // i64 positive and negative overflow fail without mutating stored bytes.
+  harness.kv_set("counters", "max", i64::MAX.to_string().into_bytes());
+  assert!(counters.increment("max", 1, None).is_err());
+  assert_eq!(harness.kv_get("counters", "max"), Some(i64::MAX.to_string().into_bytes()));
+
+  harness.kv_set("counters", "min", i64::MIN.to_string().into_bytes());
+  assert!(counters.increment("min", -1, None).is_err());
+  assert_eq!(harness.kv_get("counters", "min"), Some(i64::MIN.to_string().into_bytes()));
+
+  // ttl_ms == Some(0) computes the incremented result and removes the key.
+  assert_eq!(counters.increment("ephemeral", 7, Some(0)).unwrap(), 7);
+  assert_eq!(harness.kv_get("counters", "ephemeral"), None);
+}
+
+#[test]
+fn test_harness_manual_mocks_override_builtin_fakes() {
+  let harness = TestHarness::new();
+  harness.set_env("MODE", "builtin").set_variable("FLAG", "builtin").kv_set("s", "k", b"builtin");
+
+  // Method mock overrides only the targeted method; other methods on the same service use the built-in fake.
+  harness.mock_method::<kv::KvGetRequest, kv::KvGetResponse, _>(SERVICE_KV, "get", |_| Ok(kv::KvGetResponse { value: Some(b"overridden".to_vec()) }));
+  assert_eq!(KvStore::open("s").get("k").unwrap(), Some(b"overridden".to_vec()));
+  assert!(KvStore::open("s").exists("k").unwrap());
+
+  // Service mock overrides the entire service over built-in fakes.
+  harness.mock_service_raw(SERVICE_ENV, |method, _| {
+    assert_eq!(method, "get");
+    encode(&env::EnvGetResponse { value: Some(String::from("from-service-mock")) }).map_err(|e| e.to_string())
+  });
+  assert_eq!(rpc::env::get("MODE").unwrap(), Some(String::from("from-service-mock")));
+
+  // Unknown methods on a built-in service still fall through to mock_call_fallback.
+  harness.mock_call_fallback(|svc, method, _| Ok(format!("fallback:{svc}.{method}").into_bytes()));
+  assert_eq!(call_raw(SERVICE_VARIABLES, "unknown_op", b"").unwrap(), b"fallback:variables.unknown_op");
+  assert_eq!(rpc::variables::get("FLAG").unwrap(), Some(String::from("builtin")));
+}
+
+#[test]
+fn http_router_head_options_any_and_wildcard_dispatch_precedence() {
+  let harness = TestHarness::new();
+
+  // Register wildcard and ALL routes BEFORE exact and :param routes to verify precedence is order-independent.
+  HttpRouter::new()
+    .any("/items/*rest", |req| Ok(HttpResponseEnvelope::text(format!("all-wc:{}:{}", req.method, req.param("rest").unwrap_or("<missing>")))))
+    .any("/items/:id", |req| Ok(HttpResponseEnvelope::text(format!("all-param:{}:{}", req.method, req.param("id").unwrap_or("<missing>")))))
+    .any("/items/special", |req| Ok(HttpResponseEnvelope::text(format!("all-exact:{}", req.method))))
+    .get("/items/*rest/ignored-suffix", |req| Ok(HttpResponseEnvelope::text(format!("get-wc:{}", req.param("rest").unwrap_or("<missing>")))))
+    .get("/items/:id", |req| Ok(HttpResponseEnvelope::text(format!("get-param:{}", req.param("id").unwrap_or("<missing>")))))
+    .get("/items/special", |_| Ok(HttpResponseEnvelope::text("get-exact")))
+    .get("/anon/*", |req| Ok(HttpResponseEnvelope::text(format!("anon:{}", req.params.len()))))
+    .head("/ping", |_| Ok(HttpResponseEnvelope::text("")))
+    .options("/ping", |_| Ok(HttpResponseEnvelope::text("ALLOW")))
+    .stream_head("/s/head", |_| Ok(HttpStreamBody::ok().from_chunks(vec![b"sh".to_vec()])))
+    .stream_options("/s/opt", |_| Ok(HttpStreamBody::ok().from_chunks(vec![b"so".to_vec()])))
+    .stream_any("/s/any/*tail", |req| Ok(HttpStreamBody::ok().from_chunks(vec![format!("{}:{}", req.method, req.param("tail").unwrap_or("")).into_bytes()])))
+    .register()
+    .expect("register router");
+
+  // Verify registered method names for head, options, and any helpers.
+  let routes = harness.routes();
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Buffered && r.method == "HEAD" && r.path == "/ping"));
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Buffered && r.method == "OPTIONS" && r.path == "/ping"));
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Buffered && r.method == "ALL" && r.path == "/items/*rest"));
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Streaming && r.method == "HEAD" && r.path == "/s/head"));
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Streaming && r.method == "OPTIONS" && r.path == "/s/opt"));
+  assert!(routes.iter().any(|r| r.kind == HttpRouteKind::Streaming && r.method == "ALL" && r.path == "/s/any/*tail"));
+
+  // Exact HTTP method precedence: exact path > :param > * wildcard.
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/items/special")).unwrap().body, b"get-exact");
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/items/42")).unwrap().body, b"get-param:42");
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/items/a/b/c")).unwrap().body, b"get-wc:a/b/c");
+  // Empty wildcard tail at path end captures "" (and ignores trailing pattern segments after *rest).
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/items")).unwrap().body, b"get-wc:");
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/items/")).unwrap().body, b"get-wc:");
+  // Unnamed * wildcard matches without inserting a param.
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/anon")).unwrap().body, b"anon:0");
+  assert_eq!(harness.dispatch_http(&http_request("GET", "/anon/x/y")).unwrap().body, b"anon:0");
+
+  // ALL method fallback preserves exact > :param > * precedence when no exact method matches.
+  assert_eq!(harness.dispatch_http(&http_request("POST", "/items/special")).unwrap().body, b"all-exact:POST");
+  assert_eq!(harness.dispatch_http(&http_request("DELETE", "/items/99")).unwrap().body, b"all-param:DELETE:99");
+  assert_eq!(harness.dispatch_http(&http_request("PUT", "/items/x/y")).unwrap().body, b"all-wc:PUT:x/y");
+  assert_eq!(harness.dispatch_http(&http_request("PATCH", "/items")).unwrap().body, b"all-wc:PATCH:");
+
+  // Buffered HEAD / OPTIONS and streaming HEAD / OPTIONS / ANY dispatch.
+  assert_eq!(harness.dispatch_http(&http_request("HEAD", "/ping")).unwrap().status, 200);
+  assert_eq!(harness.dispatch_http(&http_request("OPTIONS", "/ping")).unwrap().body, b"ALLOW");
+  assert_eq!(harness.dispatch_http_stream(&http_request("HEAD", "/s/head"), None).unwrap().body, b"sh");
+  assert_eq!(harness.dispatch_http_stream(&http_request("OPTIONS", "/s/opt"), None).unwrap().body, b"so");
+  assert_eq!(harness.dispatch_http_stream(&http_request("DELETE", "/s/any/a/b"), None).unwrap().body, b"DELETE:a/b");
+  assert_eq!(harness.dispatch_http_stream(&http_request("POST", "/s/any"), None).unwrap().body, b"POST:");
+}

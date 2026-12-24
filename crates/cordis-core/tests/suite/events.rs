@@ -1,7 +1,7 @@
 use crate::common::{Counter, EventLog, Flag, Gate, async_disposer, dispose_timeout_opts, mount, mount_with, noop_component, postcard_roundtrip, provide_typed_component, strings, sync_component};
 use crate::define_event;
 use cordis_core::{
-  AbortController, AggregateError, AsyncCascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Scope, Service, SyncMode,
+  AbortController, AggregateError, AsyncCascadeMode, Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberState, Inject, Service, SyncMode,
 };
 use std::sync::{Arc, Barrier as StdBarrier, Mutex};
 use std::thread;
@@ -41,9 +41,9 @@ async fn on_prepend_once_and_bucket_cleanup() {
 
   d_a.dispose_sync().unwrap();
   d_c.dispose_sync().unwrap();
-  assert!(root.events().has_hooks(NumEvent::NAME));
+  assert!(root.has_hooks(NumEvent::NAME));
   d_d.dispose_sync().unwrap();
-  assert!(!root.events().has_hooks(NumEvent::NAME));
+  assert!(!root.has_hooks(NumEvent::NAME));
 }
 
 #[tokio::test]
@@ -164,7 +164,7 @@ async fn name_collision_with_incompatible_modes_returns_error() {
 
   let ctx = Context::new();
   ctx.on::<SyncShared, _>(|_| Ok(()), EventOptions::default()).unwrap();
-  let err = ctx.events().cascade_async::<AsyncCascadeShared, _>(Arc::new(()), || Box::pin(async { Ok(()) })).await.unwrap_err();
+  let err = ctx.cascade_async::<AsyncCascadeShared, _>(Arc::new(()), || Box::pin(async { Ok(()) })).await.unwrap_err();
   assert!(err.to_string().contains("incompatible"));
 }
 
@@ -209,18 +209,18 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
   assert_diag(&ctx.emit::<SyncStrPayload>(&"bad".into()).unwrap_err().to_string(), SyncIntPayload::NAME, "payload", std::any::type_name::<i32>());
 
   let ctx = Context::new();
-  ctx.events().on_cascade_async::<AsyncCascadeIntPayload, _>(|_, next| next(), EventOptions::default()).unwrap();
+  ctx.on_cascade_async::<AsyncCascadeIntPayload, _>(|_, next| next(), EventOptions::default()).unwrap();
   assert_diag(
-    &ctx.events().cascade_async::<AsyncCascadeStrPayload, _>(Arc::new("bad".into()), || Box::pin(async { Ok(()) })).await.unwrap_err().to_string(),
+    &ctx.cascade_async::<AsyncCascadeStrPayload, _>(Arc::new("bad".into()), || Box::pin(async { Ok(()) })).await.unwrap_err().to_string(),
     AsyncCascadeIntPayload::NAME,
     "payload",
     std::any::type_name::<i32>(),
   );
 
   let ctx = Context::new();
-  ctx.events().on_cascade_async::<AsyncCascadeIntOut, _>(|_, next| next(), EventOptions::default()).unwrap();
+  ctx.on_cascade_async::<AsyncCascadeIntOut, _>(|_, next| next(), EventOptions::default()).unwrap();
   assert_diag(
-    &ctx.events().cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("wrong".into()) })).await.unwrap_err().to_string(),
+    &ctx.cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("wrong".into()) })).await.unwrap_err().to_string(),
     AsyncCascadeIntOut::NAME,
     "cascade output",
     std::any::type_name::<i32>(),
@@ -228,12 +228,12 @@ async fn event_downcast_failures_include_event_name_role_and_expected_type() {
 
   let ctx = Context::new();
   ctx.on::<SyncBailIntOut, _>(|_| Ok(Some(7)), EventOptions::default()).unwrap();
-  assert_diag(&ctx.events().bail::<SyncBailStrOut, String>(&()).unwrap_err().to_string(), SyncBailStrOut::NAME, "bail output", std::any::type_name::<Option<String>>());
+  assert_diag(&ctx.bail::<SyncBailStrOut, String>(&()).unwrap_err().to_string(), SyncBailStrOut::NAME, "bail output", std::any::type_name::<Option<String>>());
 
   let ctx = Context::new();
-  ctx.events().on_cascade_async::<AsyncCascadeIntOut, _>(|_, _next| Box::pin(async { Ok(42) }), EventOptions::default()).unwrap();
+  ctx.on_cascade_async::<AsyncCascadeIntOut, _>(|_, _next| Box::pin(async { Ok(42) }), EventOptions::default()).unwrap();
   assert_diag(
-    &ctx.events().cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("unused".into()) })).await.unwrap_err().to_string(),
+    &ctx.cascade_async::<AsyncCascadeStrOut, _>(Arc::new(()), || Box::pin(async { Ok("unused".into()) })).await.unwrap_err().to_string(),
     AsyncCascadeStrOut::NAME,
     "cascade output",
     std::any::type_name::<String>(),
@@ -251,7 +251,7 @@ define_event!(FastAsyncCascadeEvent, "fast-path/cascade-async", AsyncCascadeMode
 #[test]
 fn typed_emit_prepend_once_disposal_and_panic_capture() {
   let ctx = Context::new();
-  let emitter = ctx.events();
+  let emitter = ctx.clone();
 
   emitter.emit::<FastEmitEvent>(&0).unwrap();
   assert!(!emitter.has_hooks(FastEmitEvent::NAME));
@@ -301,7 +301,7 @@ fn typed_emit_prepend_once_disposal_and_panic_capture() {
 #[test]
 fn typed_bail_and_non_void_emit_fast_path_with_prepend_and_once() {
   let ctx = Context::new();
-  let emitter = ctx.events();
+  let emitter = ctx.clone();
   assert_eq!(emitter.bail::<FastBailEvent, _>(&1).unwrap(), None);
 
   let calls = EventLog::new();
@@ -342,7 +342,7 @@ fn typed_bail_and_non_void_emit_fast_path_with_prepend_and_once() {
 #[tokio::test]
 async fn typed_cascade_async_waterfall_prepend_disposal_and_errors() {
   let ctx = Context::new();
-  let emitter = ctx.events();
+  let emitter = ctx.clone();
 
   assert_eq!(emitter.cascade_async::<FastAsyncCascadeEvent, _>(Arc::new(1), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["inner"]);
 
@@ -442,7 +442,7 @@ impl Service for TraceService {
 #[tokio::test]
 async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
   let log = EventLog::new();
 
   let reg = |tag: &'static str, prepend: bool| {
@@ -503,7 +503,7 @@ async fn hook_bucket_prepend_append_remove_order_and_aba_safe_disposal() {
 #[tokio::test]
 async fn type_id_and_name_bucket_parity_with_shared_event_names() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
   let seen = EventLog::new();
 
   let s1 = seen.clone();
@@ -556,7 +556,7 @@ async fn type_id_and_name_bucket_parity_with_shared_event_names() {
 #[tokio::test]
 async fn type_id_routing_covers_cascade_async_mode() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
 
   let d_ca1 = emitter
     .on_cascade_async::<TypedCascadeAsyncEvent, _>(
@@ -579,7 +579,7 @@ async fn type_id_routing_covers_cascade_async_mode() {
 #[test]
 fn concurrent_event_register_dispose_and_emit_keeps_buckets_consistent() {
   let root = Context::new();
-  let emitter = root.events();
+  let emitter = root.clone();
   let hits = Counter::new();
 
   let handles: Vec<_> = (0..8usize)
@@ -650,7 +650,7 @@ async fn wait_for_resolves_on_emitter_and_context() {
   assert_eq!(sync_fut.await.unwrap(), "hello-ctx");
   assert_eq!(root.listener_count_of::<WaitSyncEvent>(), 0);
 
-  let emitter = root.events();
+  let emitter = root.clone();
   let emitter_sync_fut = emitter.wait_for::<WaitSyncEvent>(EventOptions::default(), None);
   assert_eq!(emitter.listener_count_of::<WaitSyncEvent>(), 1);
   emitter.emit::<WaitSyncEvent>(&"hello-emitter".to_owned()).unwrap();
@@ -731,32 +731,53 @@ define_event!(AsyncCascade, "scoped/async-cascade", AsyncCascadeMode, (), Vec<St
 
 #[test]
 fn scope_hears_hierarchy_and_context_propagation() {
-  let root = Scope::root();
-  let (a, b) = (root.child(), root.child());
-  let (a1, b1) = (a.child(), b.child());
-  let a1_deep = a1.child();
-
-  for s in [&root, &a, &b, &a1, &a1_deep, &b1] {
-    assert!(root.hears(s), "root must hear {s:?}");
-  }
-  for (listener, emitter) in [(&a, &a), (&a, &a1), (&a, &a1_deep), (&a1, &a1), (&a1, &a1_deep)] {
-    assert!(listener.hears(emitter));
-  }
-  for (listener, emitter) in [(&a, &root), (&a1, &a), (&a1, &root), (&a1_deep, &a1), (&a1_deep, &a), (&a, &b), (&b, &a), (&a, &b1), (&b, &a1), (&a1, &b1), (&b1, &a1_deep)] {
-    assert!(!listener.hears(emitter));
-  }
-
   let ctx_root = Context::new();
-  assert_eq!(ctx_root.scope(), Scope::root());
-  assert_eq!(ctx_root.extend().scope(), ctx_root.scope());
-
   let (ctx_a, ctx_b) = (ctx_root.with_child_scope(), ctx_root.with_child_scope());
-  let ctx_a1 = ctx_a.with_child_scope();
-  assert_eq!(ctx_a1.scope(), ctx_a1.extend().scope());
-  assert!(ctx_root.scope().hears(&ctx_a1.scope()));
-  assert!(ctx_a.scope().hears(&ctx_a1.scope()));
-  assert!(!ctx_a.scope().hears(&ctx_b.scope()));
-  assert!(!ctx_a1.scope().hears(&ctx_a.scope()));
+  let (ctx_a1, ctx_b1) = (ctx_a.with_child_scope(), ctx_b.with_child_scope());
+  let ctx_a1_deep = ctx_a1.with_child_scope();
+  let ctx_root_ext = ctx_root.extend();
+  let ctx_a1_ext = ctx_a1.extend();
+
+  let log = EventLog::new();
+  let listen = |label: &'static str, ctx: &Context| {
+    let log = log.clone();
+    ctx
+      .on::<SyncPing, _>(
+        move |msg| {
+          log.push(format!("{label}:{msg}"));
+          Ok(())
+        },
+        EventOptions::default(),
+      )
+      .unwrap()
+  };
+
+  let _d = [
+    listen("root", &ctx_root),
+    listen("root_ext", &ctx_root_ext),
+    listen("a", &ctx_a),
+    listen("a1", &ctx_a1),
+    listen("a1_ext", &ctx_a1_ext),
+    listen("a1_deep", &ctx_a1_deep),
+    listen("b", &ctx_b),
+    listen("b1", &ctx_b1),
+  ];
+
+  // Root emit is heard only by root (and its extend()), not by child scopes.
+  ctx_root.emit::<SyncPing>(&"from-root".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-root", "root_ext:from-root"]);
+
+  // Deep child a1_deep emit is heard by root, a, a1 (and extend()), and a1_deep, never by b or b1.
+  ctx_a1_deep.emit::<SyncPing>(&"from-a1-deep".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-a1-deep", "root_ext:from-a1-deep", "a:from-a1-deep", "a1:from-a1-deep", "a1_ext:from-a1-deep", "a1_deep:from-a1-deep"]);
+
+  // Mid-level a emit is heard by root and a, not by deeper a1/a1_deep or sibling b/b1.
+  ctx_a.emit::<SyncPing>(&"from-a".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-a", "root_ext:from-a", "a:from-a"]);
+
+  // Sibling b1 emit is heard by root, b, and b1, never by a/a1/a1_deep.
+  ctx_b1.emit::<SyncPing>(&"from-b1".into()).unwrap();
+  assert_eq!(log.take(), vec!["root:from-b1", "root_ext:from-b1", "b:from-b1", "b1:from-b1"]);
 }
 
 #[test]
@@ -840,12 +861,12 @@ fn emit_with_routes_using_source_scope_and_rejects_foreign_root() {
   root.emit_with::<SyncPing>(&child_a, &"via-ctx".into()).unwrap();
   assert_eq!(seen.take(), vec!["a", "b-global"]);
 
-  child_b.events().emit_with::<SyncPing>(&child_a, &"via-emitter".into()).unwrap();
+  child_b.emit_with::<SyncPing>(&child_a, &"via-emitter".into()).unwrap();
   assert_eq!(seen.take(), vec!["a", "b-global"]);
 
   let foreign = Context::new();
   assert!(root.emit_with::<SyncPing>(&foreign, &"bad".into()).unwrap_err().to_string().contains("different root"));
-  assert!(child_a.events().emit_with::<SyncPing>(&foreign.with_child_scope(), &"bad".into()).unwrap_err().to_string().contains("different root"));
+  assert!(child_a.emit_with::<SyncPing>(&foreign.with_child_scope(), &"bad".into()).unwrap_err().to_string().contains("different root"));
   assert!(seen.is_empty());
 }
 
@@ -857,14 +878,13 @@ async fn scoped_bail_and_cascade_sync_and_async() {
   let _b_a = child_a.once::<SyncBail, _>(|_| Ok(Some("a".into())), EventOptions::default()).unwrap();
   let _b_b = child_b.on::<SyncBail, _>(|_| Ok(Some("b".into())), EventOptions::default()).unwrap();
 
-  assert_eq!(child_b.events().bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("b"));
+  assert_eq!(child_b.bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("b"));
   assert_eq!(root.listener_count_of::<SyncBail>(), 2);
-  assert_eq!(child_a.events().bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("a"));
+  assert_eq!(child_a.bail::<SyncBail, _>(&1).unwrap().as_deref(), Some("a"));
   assert_eq!(root.listener_count_of::<SyncBail>(), 1);
 
   let add_layer = |tag: &'static str, opts: EventOptions| {
     child_a
-      .events()
       .on_cascade_async::<AsyncCascade, _>(
         move |_, next| {
           Box::pin(async move {
@@ -880,8 +900,8 @@ async fn scoped_bail_and_cascade_sync_and_async() {
   let _ca_a = add_layer("async-a", EventOptions::default());
   let _ca_g = add_layer("async-global", EventOptions::global());
 
-  assert_eq!(child_b.events().cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-global", "inner"]);
-  assert_eq!(child_a.events().cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-a", "async-global", "inner"]);
+  assert_eq!(child_b.cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-global", "inner"]);
+  assert_eq!(child_a.cascade_async::<AsyncCascade, _>(Arc::new(()), || Box::pin(async { Ok(vec!["inner".into()]) })).await.unwrap(), vec!["async-a", "async-global", "inner"]);
 }
 
 // ---------------------------------------------------------------------------
@@ -919,9 +939,9 @@ fn multithreaded_emit_bail_once_and_listener_count_under_disposable_churn() {
       let mut iters = 0u64;
       loop {
         ctx.emit::<ConcurrentSyncEvent>(&iters).unwrap();
-        assert!(ctx.events().bail::<ConcurrentBailEvent, _>(&iters).unwrap().is_some(), "baseline bail listener must always respond");
+        assert!(ctx.bail::<ConcurrentBailEvent, _>(&iters).unwrap().is_some(), "baseline bail listener must always respond");
         assert!(ctx.listener_count_of::<ConcurrentSyncEvent>() >= 1);
-        assert!(ctx.events().listener_count(ConcurrentSyncEvent::NAME) >= 1);
+        assert!(ctx.listener_count(ConcurrentSyncEvent::NAME) >= 1);
         if tid == 0 {
           assert!(ctx.has_hooks_of::<ConcurrentBailEvent>());
         }
@@ -1010,9 +1030,9 @@ fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
     );
     if i == 0 || i == 499 || i == 999 {
       assert_eq!(root.listener_count_of::<BatchSyncEvent>(), i + 1);
-      assert_eq!(root.events().listener_count(BatchSyncEvent::NAME), i + 1);
+      assert_eq!(root.listener_count(BatchSyncEvent::NAME), i + 1);
       assert!(root.has_hooks_of::<BatchSyncEvent>());
-      assert!(root.events().has_hooks(BatchSyncEvent::NAME));
+      assert!(root.has_hooks(BatchSyncEvent::NAME));
     }
   }
 
@@ -1025,7 +1045,7 @@ fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
   for d in disposables.drain(..500) {
     d.dispose_sync().unwrap();
   }
-  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (500, 500));
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.listener_count(BatchSyncEvent::NAME)), (500, 500));
 
   root.emit::<BatchSyncEvent>(&3).unwrap();
   assert_eq!(fired.get(), 2_500);
@@ -1033,8 +1053,8 @@ fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
   for d in disposables {
     d.dispose_sync().unwrap();
   }
-  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (0, 0));
-  assert!(!root.has_hooks_of::<BatchSyncEvent>() && !root.events().has_hooks(BatchSyncEvent::NAME));
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.listener_count(BatchSyncEvent::NAME)), (0, 0));
+  assert!(!root.has_hooks_of::<BatchSyncEvent>() && !root.has_hooks(BatchSyncEvent::NAME));
 
   let order = EventLog::new();
   let reg = |tag: &'static str, opts: EventOptions, once: bool| {
@@ -1050,11 +1070,11 @@ fn lazy_event_snapshots_1000_listeners_counts_prepend_and_once() {
   let _d_once = reg("once-prepend", EventOptions::prepend(), true);
   let d3 = reg("prepend-2", EventOptions::prepend(), false);
 
-  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (3, 3));
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.listener_count(BatchSyncEvent::NAME)), (3, 3));
 
   root.emit::<BatchSyncEvent>(&10).unwrap();
   assert_eq!(order.take(), vec!["prepend-2", "once-prepend", "append-1"]);
-  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.events().listener_count(BatchSyncEvent::NAME)), (2, 2));
+  assert_eq!((root.listener_count_of::<BatchSyncEvent>(), root.listener_count(BatchSyncEvent::NAME)), (2, 2));
 
   root.emit::<BatchSyncEvent>(&11).unwrap();
   assert_eq!(order.take(), vec!["prepend-2", "append-1"]);
@@ -1145,7 +1165,6 @@ async fn sync_disposers_bypass_timeout_while_async_disposers_and_tasks_enforce_i
   let reported = EventLog::<CoreError>::new();
   let rep_cb = reported.clone();
   let _err_sub = root
-    .components()
     .on_error(move |report| {
       rep_cb.push(report.error.clone());
       Ok(())
@@ -1258,7 +1277,7 @@ async fn replace_component_from_non_empty_inject_to_empty_inject_clears_deps_cle
   let fiber = root.use_component(v1.clone()).unwrap();
   assert_eq!(fiber.settle().await.state(), FiberState::Pending);
 
-  assert_eq!(root.components().replace(&v1, v2).len(), 1);
+  assert_eq!(root.replace(&v1, v2).len(), 1);
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.state(), FiberState::Active);
 
@@ -1273,7 +1292,7 @@ async fn replace_component_from_non_empty_inject_to_empty_inject_clears_deps_cle
   let dep_b = root.provide_named("dep_b", Arc::new(2u32)).unwrap();
   let v3 = noop_component("ActiveWithDep").with_inject(["dep_b"]);
   let fiber2 = mount(&root, v3.clone()).await;
-  root.components().replace(&v3, noop_component("ActiveNoDeps"));
+  root.replace(&v3, noop_component("ActiveNoDeps"));
   fiber2.await_active().await.unwrap();
 
   let gen2 = fiber2.generation();

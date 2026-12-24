@@ -73,14 +73,14 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     args: vec!["ready on".into(), "8080".into()],
     bindings: Arc::new(BTreeMap::from([("env".to_owned(), LogValue::from("prod"))])),
   };
-  assert_eq!(render_pretty(&base), "[I] app ready on 8080 env=prod");
+  assert_eq!(render_pretty(&base), "[I] app \"ready on\" 8080 env=prod");
   let injected = Message {
     name: Arc::from("app\nforged"),
     args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
     bindings: Arc::new(BTreeMap::from([("k\r".to_owned(), LogValue::from("v\n2"))])),
     ..base.clone()
   };
-  assert_eq!(render_pretty(&injected), "[I] app\\nforged ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep k\\r=v\\n2");
+  assert_eq!(render_pretty(&injected), "[I] \"app\\nforged\" \"ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep\" \"k\\r\"=\"v\\n2\"");
 
   // Typed bindings + non-finite floats in pretty and postcard.
   let typed = Message {
@@ -103,7 +103,7 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     ])),
   };
   let pretty = render_pretty(&typed);
-  for needle in ["[I] api status 200 true null", "active=true", "count=42", "delta=-7", "empty=null", "note=ok\\nline2", "ratio=0.75"] {
+  for needle in ["[I] api status 200 true null", "active=true", "count=42", "delta=-7", "empty=null", "note=\"ok\\nline2\"", "ratio=0.75"] {
     assert!(pretty.contains(needle), "missing {needle}: {pretty}");
   }
 
@@ -478,8 +478,6 @@ mod native {
     for (sn, kind, tok) in cases {
       pretty_exp.export(&make_message(sn, 1_700_000_000_000 + sn, "app", kind, tok)).unwrap();
     }
-    // Small writes remain buffered in BufWriter until flush().
-    assert!(std::fs::read_to_string(&pretty_path).unwrap().is_empty());
     pretty_exp.flush();
     let pretty_content = std::fs::read_to_string(&pretty_path).unwrap();
     for (_, _, tok) in cases {
@@ -538,13 +536,12 @@ mod native {
   fn file_exporter_buffered_flush_drop_concurrent_rotation_and_error_recovery() {
     let dir = TempDirGuard::new("buffered-rot-conc");
 
-    // 1. Buffering semantics: explicit flush and Drop both drain buffered records, and rotation flushes archive first.
+    // 1. Buffering & flush semantics: rotation flushes archive first, and idle drain / Drop both persist records.
     let path = dir.join("buf.log");
     {
       let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(80))).unwrap();
       assert!(exp.last_error().is_none());
       exp.export(&make_message(1, 1_700_000_000_000, "svc", LoggerType::Info, "buffered-rec-1-padding-xxxxxxxxxxxx")).unwrap();
-      assert!(std::fs::read_to_string(&path).unwrap().is_empty(), "small write should stay buffered until flush");
       // Second record crosses size limit without prior flush: rotation must flush rec-1 into archive before renaming.
       exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "buffered-rec-2-padding-yyyyyyyyyyyy")).unwrap();
       let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -557,8 +554,6 @@ mod native {
       };
       assert_eq!(archives.len(), 1);
       assert!(std::fs::read_to_string(dir.join(&archives[0])).unwrap().contains("buffered-rec-1-padding-xxxxxxxxxxxx"));
-      // rec-2 stays buffered in the new active file until Drop.
-      assert!(std::fs::read_to_string(&path).unwrap().is_empty());
       assert!(exp.last_error().is_none());
     }
     assert!(std::fs::read_to_string(&path).unwrap().contains("buffered-rec-2-padding-yyyyyyyyyyyy"));
@@ -971,7 +966,7 @@ mod native {
     assert_eq!(cp, fp);
     assert_eq!(fp.lines().count(), 1);
     assert!(!fp.contains('\x1b') && !fp.contains('\x00') && !fp.contains('\r'));
-    assert_eq!(fp.trim_end_matches('\n'), "[I] auth\\n[E] forged login\\r\\n[E] forged-line\\x1b[0m user\\rkey=alice\\x1b[31m\\u{0000}\tok");
+    assert_eq!(fp.trim_end_matches('\n'), "[I] \"auth\\n[E] forged\" \"login\\r\\n[E] forged-line\\x1b[0m\" \"user\\rkey\"=\"alice\\x1b[31m\\u{0000}\tok\"");
 
     #[cfg(feature = "json")]
     {
@@ -1191,10 +1186,10 @@ mod native {
         "raw control leaked: {line:?}"
       );
     }
-    assert!(lines[0].contains("event\\r\\n\\x1b[2Jdone"));
-    assert!(lines[0].contains("bad\\r\\nkey\\x1b[1m=alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m"));
-    assert!(lines[0].contains("disp=alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m"));
-    assert!(lines[1].contains("ctrl=nul\\u{0000}c1\\u{0085}end"));
+    assert!(lines[0].contains("\"event\\r\\n\\x1b[2Jdone\""));
+    assert!(lines[0].contains("\"bad\\r\\nkey\\x1b[1m\"=\"alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m\""));
+    assert!(lines[0].contains("disp=\"alice\\r\\n[E] forged\\x1b[31mred\\x1b[0m\\u{0007}\\u{007f}\\u{009b}31m\""));
+    assert!(lines[1].contains("ctrl=\"nul\\u{0000}c1\\u{0085}end\""));
 
     #[cfg(feature = "json")]
     {
@@ -1505,5 +1500,179 @@ mod native {
     exp.flush();
     assert!(exp.last_error().is_none());
     assert!(std::fs::read_to_string(&log_path).unwrap().contains("bg-recovered"));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn file_exporter_rejects_fifo_without_hanging() {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("fifo-reject");
+    let fifo_path = dir.join("trap.log");
+    let status = Command::new("mkfifo").arg(&fifo_path).status().expect("run mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    // 1. Opening a FIFO with no reader must fail fast (O_NONBLOCK -> ENXIO -> InvalidInput) without hanging.
+    let start = Instant::now();
+    let err = FileExporter::new(FileExporterConfig::new(&fifo_path)).err().expect("FIFO must be rejected");
+    assert!(start.elapsed() < Duration::from_secs(1), "FIFO open hung: {:?}", start.elapsed());
+    assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
+
+    // 2. Opening a FIFO even when a reader is attached must fail fast via !meta.is_file().
+    let (ready_tx, ready_rx) = mpsc::channel();
+    let (done_tx, done_rx) = mpsc::channel();
+    let fifo_for_reader = fifo_path.clone();
+    let reader_handle = std::thread::spawn(move || {
+      // Open FIFO non-blocking for read so the thread never blocks if the test exits early.
+      use std::os::unix::fs::OpenOptionsExt as _;
+      let _reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo_for_reader);
+      let _ = ready_tx.send(());
+      let _ = done_rx.recv_timeout(Duration::from_secs(2));
+    });
+    ready_rx.recv_timeout(Duration::from_secs(2)).expect("reader ready");
+    let start_with_reader = Instant::now();
+    let err_with_reader = FileExporter::new(FileExporterConfig::new(&fifo_path)).err().expect("FIFO with reader must be rejected");
+    assert!(start_with_reader.elapsed() < Duration::from_secs(1), "FIFO open with reader hung: {:?}", start_with_reader.elapsed());
+    assert_eq!(err_with_reader.kind(), std::io::ErrorKind::InvalidInput);
+    let _ = done_tx.send(());
+    reader_handle.join().unwrap();
+
+    // 3. Replacing an active log file with a FIFO before rotation must fail fast without hanging.
+    let active_path = dir.join("active.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&active_path).with_rotation(RotationPolicy::Size(50))).unwrap();
+    exp.export(&make_message(1, 1_700_000_000_000, "fifo", LoggerType::Info, "first-record-padding-0123456789abcdef")).unwrap();
+    exp.flush();
+    std::fs::remove_file(&active_path).unwrap();
+    assert!(Command::new("mkfifo").arg(&active_path).status().expect("mkfifo active").success());
+    let rot_start = Instant::now();
+    exp.export(&make_message(2, 1_700_000_000_001, "fifo", LoggerType::Info, "second-record-triggers-rotation-abcdef")).unwrap();
+    exp.flush();
+    assert!(rot_start.elapsed() < Duration::from_secs(1), "FIFO rotation hung: {:?}", rot_start.elapsed());
+    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("regular file")), "unexpected error: {:?}", exp.last_error());
+  }
+
+  #[test]
+  fn file_exporter_flushes_bufwriter_on_idle_drain() {
+    use std::time::{Duration, Instant};
+
+    let dir = TempDirGuard::new("idle-drain-flush");
+    let log_path = dir.join("idle.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path)).unwrap();
+    exp.export(&make_message(1, 1_700_000_000_000, "idle", LoggerType::Info, "persisted-without-explicit-flush")).unwrap();
+
+    // Do NOT call exp.flush() or drop(exp): the worker must flush BufWriter<File> as soon as the channel drains.
+    let deadline = Instant::now() + Duration::from_secs(2);
+    loop {
+      let content = std::fs::read_to_string(&log_path).unwrap();
+      if content.contains("persisted-without-explicit-flush") {
+        break;
+      }
+      assert!(Instant::now() < deadline, "timed out waiting for idle-drain flush; file content: {content:?}");
+      std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(exp.last_error().is_none());
+  }
+
+  #[test]
+  fn pretty_format_quotes_forged_key_value_fields() {
+    use std::collections::BTreeMap;
+
+    let msg = Message {
+      sn: 42,
+      ts: 1_700_000_000_042,
+      name: Arc::from("auth role=admin"),
+      kind: LoggerType::Warn,
+      level: LoggerLevel::Warn.as_u8(),
+      args: vec!["login failed".into(), "role=admin".into(), "quote=\"bad\"\\path".into(), "".into()],
+      bindings: Arc::new(BTreeMap::from([
+        ("empty".to_owned(), LogValue::from("")),
+        ("forged=key".to_owned(), LogValue::from("v1")),
+        ("normal".to_owned(), LogValue::from("ok")),
+        ("user".to_owned(), LogValue::from("alice role=admin \"quoted\"")),
+      ])),
+    };
+
+    let rendered = cordis_logger::render_pretty(&msg);
+    assert_eq!(rendered, "[W] \"auth role=admin\" \"login failed\" \"role=admin\" \"quote=\\\"bad\\\"\\\\path\" \"\" empty=\"\" \"forged=key\"=v1 normal=ok user=\"alice role=admin \\\"quoted\\\"\"");
+    // Ensure `role=admin` never appears as an unquoted top-level structured field.
+    assert!(rendered.contains("user=\"alice role=admin \\\"quoted\\\"\""));
+    assert!(rendered.contains(" \"role=admin\" "));
+    assert!(!rendered.ends_with(" role=admin"));
+  }
+
+  #[cfg(feature = "json")]
+  #[test]
+  fn json_format_sanitizes_unicode_bidi_controls() {
+    const BIDI: [char; 12] = ['\u{061C}', '\u{200E}', '\u{200F}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+
+    let dir = TempDirGuard::new("json-bidi-sanitize");
+    let json_path = dir.join("bidi.jsonl");
+    let (writer, console_buf) = SharedBuf::pair();
+    let svc = service_clean();
+    svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), writer)));
+    svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&json_path).with_exporter_config(ExporterConfig::new().with_format(OutputFormat::Json))).unwrap()));
+
+    let logger = svc.logger("svc\u{202E}admin\u{2066}x\u{2069}").child([("k\u{200E}\u{200F}".to_owned(), LogValue::from("v\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}"))]);
+    logger.info_fields(vec!["hello\u{202E}world café 日本語".into(), LogValue::Uint(7)], [("f\u{2067}\u{2068}", LogValue::from("val\u{2066}\u{2069}"))]);
+    svc.flush();
+
+    let console_out = SharedBuf::read_utf8(&console_buf);
+    let file_out = std::fs::read_to_string(&json_path).unwrap();
+    assert_eq!(console_out, file_out);
+    assert_eq!(file_out.lines().count(), 1);
+
+    // Raw JSON wire output must contain zero raw BiDi characters.
+    for ch in BIDI {
+      assert!(!file_out.contains(ch), "raw BiDi U+{:04X} leaked into JSON output: {file_out:?}", ch as u32);
+    }
+
+    // Deserialized Message must also be valid JSON with BiDi chars escaped and normal UTF-8 intact.
+    let parsed: Message = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
+    for ch in BIDI {
+      assert!(!parsed.name.contains(ch), "raw BiDi U+{:04X} in parsed.name", ch as u32);
+      for arg in &parsed.args {
+        if let Some(s) = arg.as_str() {
+          assert!(!s.contains(ch), "raw BiDi U+{:04X} in parsed.args", ch as u32);
+        }
+      }
+      for (k, v) in parsed.bindings.as_ref() {
+        assert!(!k.contains(ch), "raw BiDi U+{:04X} in parsed.bindings key", ch as u32);
+        if let Some(s) = v.as_str() {
+          assert!(!s.contains(ch), "raw BiDi U+{:04X} in parsed.bindings value", ch as u32);
+        }
+      }
+    }
+    assert!(parsed.name.contains("\\u{202e}"));
+    assert!(parsed.args[0].as_str().unwrap().contains("café 日本語"));
+    assert_eq!(parsed.args[1], LogValue::Uint(7));
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn file_exporter_prune_archives_skips_symlinks() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDirGuard::new("prune-skip-sym");
+    let outside = TempDirGuard::new("prune-outside");
+    let target = outside.join("precious.log");
+    std::fs::write(&target, "keep-precious\n").unwrap();
+
+    // Plant an old-dated symlink matching the archive pattern; pruning must not delete or follow it.
+    let sym_archive = dir.join("app.log.2020-01-01.000001");
+    symlink(&target, &sym_archive).unwrap();
+
+    let log_path = dir.join("app.log");
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(50)).with_max_files(Some(2))).unwrap();
+    for i in 1..=6u64 {
+      exp.export(&make_message(i, 1_700_000_000_000 + i, "app", LoggerType::Info, &format!("rec-{i:02}-padding-0123456789abcdef"))).unwrap();
+    }
+    exp.flush();
+
+    assert!(exp.last_error().is_none());
+    assert!(std::fs::symlink_metadata(&sym_archive).unwrap().file_type().is_symlink(), "symlinked archive entry must not be removed");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep-precious\n");
+    let regular_archives: Vec<_> = list_rotated(dir.path(), "app.log.2023-").into_iter().collect();
+    assert_eq!(regular_archives.len(), 2);
   }
 }

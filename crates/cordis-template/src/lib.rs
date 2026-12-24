@@ -1131,6 +1131,7 @@ pub enum IrOp {
   TextExpr { expr: Expr, span: SourceSpan, context: EscapeContext },
   RawExpr { expr: Expr, span: SourceSpan },
   SanitizedAttr { kind: SanitizedAttrKind, parts: Vec<IrOp>, span: SourceSpan },
+  GuardedAttr { prefix: String, quote: char, parts: Vec<IrOp>, span: SourceSpan },
   Conditional { branches: Vec<(Expr, SourceSpan, Vec<IrOp>)>, else_ops: Vec<IrOp> },
   Loop { iterable: Expr, item: String, index: Option<String>, span: SourceSpan, body: Vec<IrOp>, else_ops: Vec<IrOp> },
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
@@ -1495,9 +1496,11 @@ impl<'a> Scanner<'a> {
   }
   fn scan_html_attrs(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str]) -> Result<bool, TemplateError> {
     let bytes = self.src.as_bytes();
+    let mut stripped = false;
     while self.i < self.end {
       let ws_start = self.i;
       skip_ws(bytes, &mut self.i, self.end);
+      let attr_start = self.i;
       if self.i >= self.end {
         lit.push_str(&self.src[ws_start..self.i]);
         return Ok(false);
@@ -1527,12 +1530,14 @@ impl<'a> Scanner<'a> {
             return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
           }
         }
+        stripped = false;
         continue;
       }
       let Some(attr) = scan_html_attr_item(self.src, self.i, self.end, stop_kws, |off| self.sp(off))? else {
         if b == b'/' {
           lit.push_str(&self.src[ws_start..=self.i]);
           self.i += 1;
+          stripped = false;
           continue;
         }
         return Err(TemplateError::parse(
@@ -1555,18 +1560,26 @@ impl<'a> Scanner<'a> {
         && !self.src[rs..re].contains(['{', '}'])
       {
         slot_target.get_or_insert_with(|| self.src[rs..re].to_owned());
+        stripped = true;
         continue;
       }
+      let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
       if attr.val.is_some_and(|(_, _, rs, re)| self.src[rs..re].contains(['{', '}'])) {
-        self.emit_dynamic_attr(ops, lit, ws_start, &attr)?;
+        stripped = self.emit_dynamic_attr(ops, lit, ws_start, need_space, &attr)?;
+      } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_dom_id(&decode_entities(&self.src[rs..re])))) {
+        stripped = true;
       } else {
+        if need_space {
+          lit.push(' ');
+        }
         lit.push_str(&self.src[ws_start..self.i]);
+        stripped = false;
       }
     }
     Ok(false)
   }
-  fn emit_dynamic_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, attr: &HtmlAttrItem<'_>) -> Result<(), TemplateError> {
-    let Some((val_start, quoted, raw_start, raw_end)) = attr.val else { return Ok(()) };
+  fn emit_dynamic_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttrItem<'_>) -> Result<bool, TemplateError> {
+    let Some((val_start, quoted, raw_start, raw_end)) = attr.val else { return Ok(false) };
     let url_kind = is_url_attr(attr.name).then_some(SanitizedAttrKind::Url).or_else(|| is_srcset_attr(attr.name).then_some(SanitizedAttrKind::Srcset));
     let push_static = |lit: &mut String, parts: Vec<IrOp>| {
       parts.into_iter().for_each(|p| {
@@ -1581,21 +1594,67 @@ impl<'a> Scanner<'a> {
         _ => unreachable!(),
       })
     };
-    if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
+    if is_reserved_cordis_attr(attr.name) {
+      let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
+      if !parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+        Self::flush_lit(ops, lit);
+        collect_forbidden_exprs(parts, ops);
+      }
+      Ok(true)
+    } else if is_dom_id_attr(attr.name) {
+      let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
+      visit_static_ops(&mut parts, |s| {
+        if let Cow::Owned(d) = decode_entities(s) {
+          *s = d;
+        }
+      });
+      if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+        let mut combined = String::new();
+        push_static(&mut combined, parts);
+        if is_blocked_dom_id(&combined) {
+          return Ok(true);
+        }
+        if need_space {
+          lit.push(' ');
+        }
+        lit.push_str(&self.src[ws_start..val_start]);
+        lit.push(q);
+        write_escaped_attr(&combined, lit);
+        lit.push(q);
+        Ok(false)
+      } else {
+        Self::flush_lit(ops, lit);
+        let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
+        if need_space {
+          prefix.push(' ');
+        }
+        prefix.push_str(&self.src[ws_start..val_start]);
+        ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(raw_start) });
+        Ok(true)
+      }
+    } else if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
       let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
       if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+        if need_space {
+          lit.push(' ');
+        }
         lit.push_str(&self.src[ws_start..raw_start]);
         push_static(lit, parts);
         if let Some(q) = quoted {
           lit.push(q);
         }
+        Ok(false)
       } else {
         Self::flush_lit(ops, lit);
         collect_forbidden_exprs(parts, ops);
+        Ok(true)
       }
     } else if let Some(kind) = url_kind {
       let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
       let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, ctx)?, quoted.unwrap_or('"'));
+      if need_space {
+        lit.push(' ');
+      }
       lit.push_str(&self.src[ws_start..val_start]);
       lit.push(q);
       if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
@@ -1617,8 +1676,12 @@ impl<'a> Scanner<'a> {
         }
       }
       lit.push(q);
+      Ok(false)
     } else {
       let mut parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
+      if need_space {
+        lit.push(' ');
+      }
       if let Some(q) = quoted {
         lit.push_str(&self.src[ws_start..raw_start]);
         Self::flush_lit(ops, lit);
@@ -1636,8 +1699,8 @@ impl<'a> Scanner<'a> {
         Self::push_ops(ops, parts);
         lit.push('"');
       }
+      Ok(false)
     }
-    Ok(())
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {
     let mut branches = vec![(compile_expression(cond_src, sp, self.limits)?, sp, self.scan_block_body(mode, &[":else if", ":else", "/if"])?)];
@@ -1801,6 +1864,39 @@ fn escape_dquotes(s: &mut String) {
     *s = s.replace('"', "&quot;");
   }
 }
+fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
+  s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_reserved_cordis_attr(name: &str) -> bool {
+  has_ascii_prefix(name, b"data-cordis-") || name.eq_ignore_ascii_case("data-cordis")
+}
+
+fn is_dom_id_attr(name: &str) -> bool {
+  name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
+}
+
+fn is_blocked_dom_id(val: &str) -> bool {
+  const BLOCKED_DOM_GLOBALS: &[&str] = &[
+    "__proto__", "activeelement", "array", "body", "boolean", "caches", "constructor", "cookie", "crypto", "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch",
+    "forms", "frames", "function", "hasownproperty", "head", "history", "images", "implementation", "indexeddb", "links", "localstorage", "location", "map", "navigator", "number", "object", "opener",
+    "parent", "promise", "prototype", "proxy", "referrer", "reflect", "screen", "scripts", "self", "sessionstorage", "set", "string", "stylesheets", "symbol", "title", "top", "tostring", "url",
+    "valueof", "window",
+  ];
+  let t = val.trim();
+  if t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") {
+    return true;
+  }
+  if t.len() > 16 || !t.is_ascii() {
+    return false;
+  }
+  let mut buf = [0u8; 16];
+  for (dst, &b) in buf.iter_mut().zip(t.as_bytes()) {
+    *dst = b.to_ascii_lowercase();
+  }
+  BLOCKED_DOM_GLOBALS.binary_search_by(|cand| cand.as_bytes().cmp(&buf[..t.len()])).is_ok()
+}
+
 fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   for op in parts {
     match op {
@@ -2415,6 +2511,22 @@ impl Eval<'_> {
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
           write_str_mode(&combined, self.budget, *span, out.segs, WriteMode::Escaped(ctx), 0)?;
         }
+        IrOp::GuardedAttr { prefix, quote, parts, span } => {
+          let combined = match self.eval_buffered(parts, frame, out, *span, true, false)?.pop() {
+            Some(Seg::Ready(s)) => s,
+            _ => String::new(),
+          };
+          self.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
+          if !is_blocked_dom_id(&combined) {
+            let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
+            write_charged(min_len, 0, false, self.budget, *span, out.segs, |buf| {
+              buf.push_str(prefix);
+              buf.push(*quote);
+              write_escaped_attr(&combined, buf);
+              buf.push(*quote);
+            })?;
+          }
+        }
         IrOp::Conditional { branches, else_ops } => {
           let mut target = (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice());
           for (cond, sp, bops) in branches {
@@ -2535,9 +2647,53 @@ fn is_cancelled(cancel: Option<&Arc<AtomicBool>>) -> bool {
   cancel.is_some_and(|f| f.load(AtomicOrdering::Acquire))
 }
 
+const MAX_RECORDED_SLOT_ERRORS: usize = 64;
+
+#[derive(Clone, Default)]
+struct SlotErrorStore {
+  errors: Arc<std::sync::Mutex<Vec<TemplateError>>>,
+  cancelled: Arc<AtomicBool>,
+}
+impl SlotErrorStore {
+  fn record(&self, err: TemplateError) {
+    let is_cancel = matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. });
+    if is_cancel {
+      self.cancelled.store(true, AtomicOrdering::Release);
+    }
+    let mut g = lock::lock(&self.errors);
+    if is_cancel || g.len() < MAX_RECORDED_SLOT_ERRORS {
+      g.push(err);
+    }
+  }
+  fn take_matching(&self, msg: &str) -> Option<TemplateError> {
+    let mut g = lock::lock(&self.errors);
+    let idx = g.iter().position(|e| e.to_string() == msg)?;
+    Some(g.remove(idx))
+  }
+  fn take_cancelled(&self) -> Option<TemplateError> {
+    if !self.cancelled.load(AtomicOrdering::Acquire) {
+      return None;
+    }
+    let mut g = lock::lock(&self.errors);
+    if let Some(idx) = g.iter().position(|e| matches!(e, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })) {
+      Some(g.remove(idx))
+    } else {
+      Some(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))
+    }
+  }
+}
+
+fn take_cancel_error(cancel: Option<&Arc<AtomicBool>>, slot_errors: Option<&SlotErrorStore>) -> Option<TemplateError> {
+  if let Some(err) = slot_errors.and_then(SlotErrorStore::take_cancelled) {
+    return Some(err);
+  }
+  is_cancelled(cancel).then(|| TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))
+}
+
 pub struct TemplateStream {
   inner: Option<HtmlStream>,
   cancel: Option<Arc<AtomicBool>>,
+  slot_errors: Option<SlotErrorStore>,
 }
 impl Stream for TemplateStream {
   type Item = Result<String, TemplateError>;
@@ -2546,17 +2702,17 @@ impl Stream for TemplateStream {
     let Some(inner) = this.inner.as_mut() else {
       return Poll::Ready(None);
     };
-    if is_cancelled(this.cancel.as_ref()) {
+    if let Some(err) = take_cancel_error(this.cancel.as_ref(), this.slot_errors.as_ref()) {
       this.inner = None;
-      return Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))));
+      return Poll::Ready(Some(Err(err)));
     }
     let poll = Pin::new(inner).poll_next(cx);
-    if is_cancelled(this.cancel.as_ref()) {
+    if let Some(err) = take_cancel_error(this.cancel.as_ref(), this.slot_errors.as_ref()) {
       this.inner = None;
-      return Poll::Ready(Some(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()))));
+      return Poll::Ready(Some(Err(err)));
     }
     match poll {
-      Poll::Ready(Some(r)) => Poll::Ready(Some(r.map_err(map_ssr_err))),
+      Poll::Ready(Some(r)) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
       Poll::Ready(None) => {
         this.inner = None;
         Poll::Ready(None)
@@ -2566,9 +2722,10 @@ impl Stream for TemplateStream {
   }
 }
 
-fn map_ssr_err(e: SsrError) -> TemplateError {
+fn map_ssr_err_with_slot(e: SsrError, slot_errors: Option<&SlotErrorStore>) -> TemplateError {
   match e {
-    SsrError::Deferred(m) | SsrError::Timeout(m) => TemplateError::Render(m),
+    SsrError::Deferred(m) => slot_errors.and_then(|s| s.take_matching(&m)).unwrap_or(TemplateError::Render(m)),
+    SsrError::Timeout(m) => TemplateError::Render(m),
     o => TemplateError::Render(o.to_string()),
   }
 }
@@ -2590,48 +2747,69 @@ pub fn render_to_string(tpl: &CompiledTemplate, props: &HashMap<String, Template
   eval_to_string(tpl, props, EvalCtx::from_render_context(ctx))
 }
 pub fn render_stream(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<TemplateStream, TemplateError> {
-  Ok(TemplateStream { inner: Some(render_stream_with_options(render_to_ssr_html(tpl, props, ctx)?, ctx.options.clone())), cancel: ctx.cancel.clone() })
+  let slot_errors = SlotErrorStore::default();
+  let html = render_to_ssr_html_inner(tpl, props, ctx, true, Some(&slot_errors))?;
+  Ok(TemplateStream { inner: Some(render_stream_with_options(html, ctx.options.clone())), cancel: ctx.cancel.clone(), slot_errors: Some(slot_errors) })
 }
 pub async fn render_to_string_async(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<String, TemplateError> {
-  let html = render_to_ssr_html_inner(tpl, props, ctx, false)?;
+  let slot_errors = SlotErrorStore::default();
+  let html = render_to_ssr_html_inner(tpl, props, ctx, false, Some(&slot_errors))?;
   let cancel = ctx.cancel.clone();
   let mut fut = Box::pin(render_to_string_with_options(html, &ctx.options));
   std::future::poll_fn(|cx| {
-    if is_cancelled(cancel.as_ref()) {
-      return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
+    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+      return Poll::Ready(Err(err));
     }
     let poll = fut.as_mut().poll(cx);
-    if is_cancelled(cancel.as_ref()) {
-      return Poll::Ready(Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default())));
+    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+      return Poll::Ready(Err(err));
     }
     match poll {
-      Poll::Ready(res) => Poll::Ready(res.map_err(map_ssr_err)),
+      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))),
       Poll::Pending => Poll::Pending,
     }
   })
   .await
 }
 pub fn render_to_ssr_html(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> Result<Html, TemplateError> {
-  render_to_ssr_html_inner(tpl, props, ctx, true)
+  render_to_ssr_html_inner(tpl, props, ctx, true, None)
 }
-fn render_to_ssr_html_inner(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool) -> Result<Html, TemplateError> {
+fn render_to_ssr_html_inner(
+  tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: &RenderContext, include_loading: bool, slot_errors: Option<&SlotErrorStore>,
+) -> Result<Html, TemplateError> {
   let mut nodes: Vec<Html> = eval_root(tpl, props, EvalCtx::from_render_context(ctx), true)?
     .into_iter()
     .filter_map(|seg| match seg {
       Seg::Ready(s) if s.is_empty() => None,
       Seg::Ready(s) => Some(raw(s)),
       Seg::Pending(fb, prod) => {
-        let fut = prod();
         let cancel = ctx.cancel.clone();
+        let slot_errors = slot_errors.cloned();
         let mapped: BoxFuture<'static, Result<Html, SsrError>> = Box::pin(async move {
           if is_cancelled(cancel.as_ref()) {
-            return Err(SsrError::Deferred("evaluation cancelled".into()));
+            let err = TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default());
+            let msg = err.to_string();
+            if let Some(store) = &slot_errors {
+              store.record(err);
+            }
+            return Err(SsrError::Deferred(msg));
           }
-          let res = fut.await;
+          let res = prod().await;
           if is_cancelled(cancel.as_ref()) {
-            return Err(SsrError::Deferred("evaluation cancelled".into()));
+            let err = TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default());
+            let msg = err.to_string();
+            if let Some(store) = &slot_errors {
+              store.record(err);
+            }
+            return Err(SsrError::Deferred(msg));
           }
-          res.map(raw).map_err(|e| SsrError::Deferred(e.to_string()))
+          res.map(raw).map_err(|e| {
+            let msg = e.to_string();
+            if let Some(store) = &slot_errors {
+              store.record(e);
+            }
+            SsrError::Deferred(msg)
+          })
         });
         let (loading, err_fb) = fb.filter(|f| !f.is_empty()).map_or((Html::Empty, None), |s| (if include_loading { raw(s.to_string()) } else { Html::Empty }, Some(raw(s.to_string()))));
         Some(try_suspense_with_fallback(loading, err_fb, mapped))
@@ -2646,9 +2824,29 @@ fn render_to_ssr_html_inner(tpl: &CompiledTemplate, props: &HashMap<String, Temp
 }
 pub async fn render_via_ssr_document_stream_async(
   t: &CompiledTemplate, p: &HashMap<String, TemplateValue>, c: &RenderContext, lang: &'static str, page: &PageInfo, head: &RenderHead,
-) -> Result<HtmlStream, TemplateError> {
-  let doc = head.document_async_with_options(lang, page, h("body").child(render_to_ssr_html(t, p, c)?), &c.options).await.map_err(map_ssr_err)?;
-  Ok(render_stream_with_options(doc, c.options.clone()))
+) -> Result<TemplateStream, TemplateError> {
+  if is_cancelled(c.cancel.as_ref()) {
+    return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
+  }
+  let slot_errors = SlotErrorStore::default();
+  let body = render_to_ssr_html_inner(t, p, c, true, Some(&slot_errors))?;
+  let cancel = c.cancel.clone();
+  let mut doc_fut = Box::pin(head.document_async_with_options(lang, page, h("body").child(body), &c.options));
+  let doc = std::future::poll_fn(|cx| {
+    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+      return Poll::Ready(Err(err));
+    }
+    let poll = doc_fut.as_mut().poll(cx);
+    if let Some(err) = take_cancel_error(cancel.as_ref(), Some(&slot_errors)) {
+      return Poll::Ready(Err(err));
+    }
+    match poll {
+      Poll::Ready(res) => Poll::Ready(res.map_err(|e| map_ssr_err_with_slot(e, Some(&slot_errors)))),
+      Poll::Pending => Poll::Pending,
+    }
+  })
+  .await?;
+  Ok(TemplateStream { inner: Some(render_stream_with_options(doc, c.options.clone())), cancel, slot_errors: Some(slot_errors) })
 }
 
 pub const TEMPLATE_SERVICE_NAME: &str = "std:template";
@@ -2838,6 +3036,7 @@ pub struct TemplateCache {
   artifacts: HashMap<Blake3Hash, Artifact>,
   evict_queue: VecDeque<(TemplateId, u64)>,
   unbound_queue: VecDeque<(TemplateId, u64)>,
+  parents_with_pruned_unbound: HashSet<TemplateId>,
   bound_paths: usize,
   max_artifacts: usize,
   path_to_id: HashMap<Arc<Path>, TemplateId>,
@@ -2864,6 +3063,7 @@ impl TemplateCache {
       artifacts: HashMap::new(),
       evict_queue: VecDeque::new(),
       unbound_queue: VecDeque::new(),
+      parents_with_pruned_unbound: HashSet::new(),
       bound_paths: 0,
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       path_to_id: HashMap::new(),
@@ -2927,9 +3127,16 @@ impl TemplateCache {
     let Some(rdeps) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| std::mem::take(&mut e.rdeps)) else {
       return;
     };
+    if !rdeps.is_empty() {
+      let affected = self.reverse_dependents_many(rdeps.iter().copied());
+      self.invalidate_resolved(&affected);
+    }
     for parent in rdeps {
       if let Some(p) = self.entries.get_mut(&parent) {
         p.deps.remove(&tid);
+        if p.hash.is_some() {
+          self.parents_with_pruned_unbound.insert(parent);
+        }
       }
     }
     self.set_dependencies_inner(tid, HashSet::new());
@@ -3026,6 +3233,10 @@ impl TemplateCache {
     self.evict_root_ids(ids)
   }
   #[cfg(not(target_arch = "wasm32"))]
+  fn has_dir_prefixes(&self, prefixes: &[Option<&Path>]) -> bool {
+    prefixes.iter().flatten().any(|p| self.dir_index.get(*p).is_some_and(|s| !s.is_empty()))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   fn evict_dir_prefixes(&mut self, prefixes: &[Option<&Path>], include_relative: bool) -> Vec<TemplateId> {
     let mut seen = HashSet::new();
     let ids = include_relative
@@ -3042,6 +3253,7 @@ impl TemplateCache {
   }
   fn remove_entry(&mut self, id: TemplateId) -> Option<Entry> {
     let e = self.entries.remove(&id)?;
+    self.parents_with_pruned_unbound.remove(&id);
     self.path_to_id.remove(&e.path);
     self.update_path_index(id, &e.path, false);
     Some(e)
@@ -3063,6 +3275,7 @@ impl TemplateCache {
       }
       if let Some((h, path)) = self.entries.get_mut(&tid).and_then(|e| e.hash.take().map(|h| (h, Arc::clone(&e.path)))) {
         self.bound_paths -= 1;
+        self.parents_with_pruned_unbound.remove(&tid);
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
         queued_unbound |= self.finish_unbound(tid);
@@ -3106,8 +3319,66 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    let deps: HashSet<TemplateId> = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_bounded(p)).collect();
+    let mut deps = HashSet::new();
+    for imp in &tpl.imports {
+      if let Some(p) = resolve_rel(path, &imp.path) {
+        let dep_id = self.intern_path_bounded(p);
+        if dep_id != id {
+          deps.insert(dep_id);
+        }
+      }
+    }
+    let has_pruned_dep = deps.iter().any(|d| !self.entries.contains_key(d));
     self.set_dependencies_inner(id, deps);
+    if has_pruned_dep {
+      self.parents_with_pruned_unbound.insert(id);
+    } else {
+      self.parents_with_pruned_unbound.remove(&id);
+    }
+    if !self.parents_with_pruned_unbound.is_empty() {
+      let mut reattached = Vec::new();
+      let mut to_remove = Vec::new();
+      for &parent_id in &self.parents_with_pruned_unbound {
+        if parent_id == id {
+          continue;
+        }
+        let Some(parent_entry) = self.entries.get(&parent_id) else {
+          to_remove.push(parent_id);
+          continue;
+        };
+        let Some(parent_tpl) = parent_entry.hash.and_then(|h| self.artifacts.get(&h)).map(|a| &a.tpl) else {
+          to_remove.push(parent_id);
+          continue;
+        };
+        let (mut matched, mut all_present) = (false, true);
+        for imp in &parent_tpl.imports {
+          if let Some(dep_pb) = resolve_rel(&parent_entry.path, &imp.path) {
+            if dep_pb.as_path() == path {
+              matched = true;
+            } else if !self.path_to_id.get(dep_pb.as_path()).is_some_and(|dep_id| *dep_id == parent_id || parent_entry.deps.contains(dep_id)) {
+              all_present = false;
+            }
+          }
+        }
+        if matched {
+          reattached.push(parent_id);
+        }
+        if all_present {
+          to_remove.push(parent_id);
+        }
+      }
+      for parent_id in to_remove {
+        self.parents_with_pruned_unbound.remove(&parent_id);
+      }
+      for parent_id in reattached {
+        if let Some(p) = self.entries.get_mut(&parent_id) {
+          p.deps.insert(id);
+        }
+        if let Some(d) = self.entries.get_mut(&id) {
+          d.rdeps.insert(parent_id);
+        }
+      }
+    }
     let affected = self.reverse_dependents_many([id]);
     self.invalidate_resolved(&affected);
   }
@@ -3189,6 +3460,7 @@ impl TemplateCache {
       let prev = self.entries.get_mut(&id).and_then(|e| e.hash.take());
       if let Some(h) = prev {
         self.bound_paths -= 1;
+        self.parents_with_pruned_unbound.remove(&id);
         to_release.push((id, h));
       }
       self.ledger.append("template.invalidate", prev.unwrap_or(Blake3Hash::ZERO));
@@ -3678,9 +3950,18 @@ mod watcher_impl {
             let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
             Some(lock::write(&cache).evict_paths(&paths))
           }
-          WatchEventKind::RemoveDir | WatchEventKind::CreateDir | WatchEventKind::Any => {
+          WatchEventKind::RemoveDir | WatchEventKind::CreateDir => {
             let prefixes = if is_root { [Some(raw_root.as_path()), canon_root.as_deref(), None] } else { [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()] };
             Some(lock::write(&cache).evict_dir_prefixes(&prefixes, is_root))
+          }
+          WatchEventKind::Any => {
+            let prefixes = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
+            if lock::read(&cache).has_dir_prefixes(&prefixes) {
+              let evicted = lock::write(&cache).evict_dir_prefixes(&prefixes, false);
+              (!evicted.is_empty()).then_some(evicted)
+            } else {
+              None
+            }
           }
           _ => None,
         };
@@ -3717,11 +3998,87 @@ pub use watcher_impl::{InvalidationListener, TemplateWatchInvalidation, Template
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod server_impl {
-  use super::{TemplateError, TemplateService, TemplateValue, render_to_ssr_html, render_to_string, resolve_scoped_entry};
+  use super::{SlotErrorStore, TemplateError, TemplateService, TemplateStream, TemplateValue, VmErrorKind, render_to_ssr_html_inner, render_to_string, resolve_scoped_entry};
   use cordis_core::Context as CordisContext;
-  use cordis_server::{HttpError, HttpMiddleware, HttpRoute, Request, RouteOptions, RoutePath, Server, ServerError};
+  use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError};
+  use cordis_ssr::{RenderOptions, render_stream_with_options};
+  use futures_util::stream::Stream;
   use std::collections::HashMap;
+  use std::pin::Pin;
   use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+  use std::task::{Context, Poll};
+  use std::time::Duration;
+  use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+
+  const MAX_CONCURRENT_TEMPLATE_RENDERS: usize = 32;
+  const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
+
+  struct CancelOnDrop {
+    flag: Arc<AtomicBool>,
+    armed: bool,
+  }
+  impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+      Self { flag, armed: true }
+    }
+    fn disarm(&mut self) {
+      self.armed = false;
+    }
+  }
+  impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+      if self.armed {
+        self.flag.store(true, AtomicOrdering::Release);
+      }
+    }
+  }
+
+  struct GuardedTemplateStream {
+    stream: TemplateStream,
+    guard: CancelOnDrop,
+    _permit: OwnedSemaphorePermit,
+  }
+  impl Stream for GuardedTemplateStream {
+    type Item = Result<NativeBytes, ServerError>;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      let this = self.get_mut();
+      match Pin::new(&mut this.stream).poll_next(cx) {
+        Poll::Ready(Some(Ok(chunk))) => Poll::Ready(Some(Ok(NativeBytes::from(chunk.into_bytes())))),
+        Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(ServerError::internal(err.redacted_message())))),
+        Poll::Ready(None) => {
+          this.guard.disarm();
+          Poll::Ready(None)
+        }
+        Poll::Pending => Poll::Pending,
+      }
+    }
+  }
+
+  fn apply_ssr_options(res: &Response, opts: &RenderOptions) {
+    if let Some(status) = opts.response.status() {
+      res.status(status);
+    }
+    opts.response.apply_headers(
+      |k, v| {
+        res.set_header(k, v);
+      },
+      |k, v| {
+        res.append_header(k, v);
+      },
+    );
+    opts.response.seal();
+    if let Some(nonce) = opts.nonce.as_deref().filter(|n| !n.is_empty() && n.bytes().all(|b| !b.is_ascii_control() && !b.is_ascii_whitespace() && b != b'\'' && b != b';'))
+      && !res.has_header("content-security-policy")
+    {
+      res.set_header("content-security-policy", format!("script-src 'nonce-{nonce}'"));
+    }
+    for (k, v) in [("content-type", "text/html; charset=utf-8"), ("x-content-type-options", "nosniff"), ("cache-control", "no-store")] {
+      if !res.has_header(k) {
+        res.set_header(k, v);
+      }
+    }
+  }
 
   fn mount<F: Fn(&Request) -> HashMap<String, TemplateValue> + Send + Sync + 'static>(
     ctx: &CordisContext, path: impl Into<RoutePath>, template_id: impl Into<String>, props_fn: F, stream: bool,
@@ -3730,19 +4087,58 @@ mod server_impl {
     let templates = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered".into()))?;
     let resolved = Arc::new(resolve_scoped_entry(&templates, &template_id.into())?);
     let pfn = Arc::new(props_fn);
+    let render_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TEMPLATE_RENDERS));
     let h: HttpMiddleware = Arc::new(move |req, res, _| {
-      let (t, resolved, f) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn));
+      let (t, resolved, f, permits) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn), Arc::clone(&render_permits));
       Box::pin(async move {
         let map_e = |e: TemplateError| match e {
           TemplateError::Cache(_) => HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into(),
-          o => ServerError::internal(o.to_string()),
+          o => ServerError::internal(o.redacted_message()),
         };
+        let permit = permits.acquire_owned().await.map_err(|_| ServerError::internal("template renderer unavailable"))?;
         let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref()).map_err(map_e)?;
-        let rc = t.build_render_context(&entry.graph);
+        let props = f(&req);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut guard = CancelOnDrop::new(Arc::clone(&cancel));
+        let rc = t.build_render_context(&entry.graph).with_cancel_flag(Arc::clone(&cancel));
         if stream {
-          res.set_html_stream_with_options(render_to_ssr_html(&entry.tpl, &f(&req), &rc).map_err(map_e)?, rc.options);
+          let slot_errors = SlotErrorStore::default();
+          let slot_errors_bg = slot_errors.clone();
+          let task = tokio::task::spawn_blocking(move || {
+            let html = render_to_ssr_html_inner(&entry.tpl, &props, &rc, true, Some(&slot_errors_bg))?;
+            Ok::<_, TemplateError>((html, rc.options, permit))
+          });
+          let (html, opts, permit) = match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
+            Ok(Ok(Ok(v))) => v,
+            Ok(Ok(Err(e))) => return Err(map_e(e)),
+            Ok(Err(_)) => return Err(ServerError::internal("template render task failed")),
+            Err(_) => {
+              cancel.store(true, AtomicOrdering::Release);
+              return Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()));
+            }
+          };
+          apply_ssr_options(&res, &opts);
+          let tpl_stream = TemplateStream { inner: Some(render_stream_with_options(html, opts)), cancel: Some(cancel), slot_errors: Some(slot_errors) };
+          res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, _permit: permit }));
         } else {
-          res.set_html_with_options(render_to_string(&entry.tpl, &f(&req), &rc).map_err(map_e)?, &rc.options);
+          let task = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let html = render_to_string(&entry.tpl, &props, &rc)?;
+            Ok::<_, TemplateError>((html, rc.options))
+          });
+          let (html, opts) = match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
+            Ok(Ok(Ok(v))) => {
+              guard.disarm();
+              v
+            }
+            Ok(Ok(Err(e))) => return Err(map_e(e)),
+            Ok(Err(_)) => return Err(ServerError::internal("template render task failed")),
+            Err(_) => {
+              cancel.store(true, AtomicOrdering::Release);
+              return Err(ServerError::internal(VmErrorKind::Cancelled.redacted_label()));
+            }
+          };
+          res.set_html_with_options(html, &opts);
         }
         Ok(None)
       })

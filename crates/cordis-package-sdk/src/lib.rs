@@ -866,7 +866,16 @@ pub mod runtime {
       self.routes.push(HttpRouteEntry { kind: HttpRouteKind::Streaming, method: method.into(), path: path.into(), handler: Box::new(move |req| handler(req).map(HttpRouteOutput::Streaming)) });
       self
     }
-    http_verb_methods! { get / stream_get => "GET"; post / stream_post => "POST"; put / stream_put => "PUT"; patch / stream_patch => "PATCH"; delete / stream_delete => "DELETE"; }
+    http_verb_methods! {
+      get / stream_get => "GET";
+      head / stream_head => "HEAD";
+      post / stream_post => "POST";
+      put / stream_put => "PUT";
+      patch / stream_patch => "PATCH";
+      delete / stream_delete => "DELETE";
+      options / stream_options => "OPTIONS";
+      any / stream_any => "ALL";
+    }
     pub fn wrap<M: Fn(HttpRequestEnvelope, HttpNext<'_>) -> Result<HttpResponseEnvelope, String> + Send + Sync + 'static>(mut self, middleware: M) -> Self {
       self.middlewares.push(Arc::new(middleware));
       self
@@ -1486,11 +1495,16 @@ pub mod testing {
   use crate::codec::{GuestError, decode, encode};
   use crate::host::{CALL, CallHandler, EMIT, EmitHandler, LOG, LogHandler, PROVIDE, ProvideHandler, SUBSCRIBE, SlotGuard, SubscribeHandler, install_slot};
   use crate::runtime::{self, HttpRouteKind, RuntimeStateGuard};
-  use crate::services::SERVICE_SERVER;
+  use crate::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse};
+  use crate::services::kv::{
+    KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
+    KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
+  };
   use crate::services::server::{
     HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
     RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse,
   };
+  use crate::services::{SERVICE_ENV, SERVICE_KV, SERVICE_SERVER, SERVICE_VARIABLES};
   use crate::{BTreeMap, CordisPlugin, HostLogLevel, String, ToString, Vec, decode_str, encode_str, format};
 
   /// A host log entry captured by [`TestHarness`].
@@ -1557,6 +1571,9 @@ pub mod testing {
     provided_services: Vec<String>,
     routes: Vec<RegisteredRoute>,
     next_route_id: u64,
+    kv: HashMap<String, HashMap<String, Vec<u8>>>,
+    env: HashMap<String, String>,
+    variables: HashMap<String, String>,
     method_mocks: HashMap<(String, String), MethodMock>,
     service_mocks: HashMap<String, ServiceMock>,
     call_fallback: Option<FallbackMock>,
@@ -1628,6 +1645,126 @@ pub mod testing {
     }
   }
 
+  fn handle_builtin_str_map_call(map: &HashMap<String, String>, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    match method {
+      "get" => {
+        let req: EnvGetRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        Some(encode_str(&EnvGetResponse { value: map.get(&req.key).cloned() }))
+      }
+      "list_keys" => {
+        let mut keys: Vec<String> = map.keys().cloned().collect();
+        keys.sort();
+        Some(encode_str(&EnvListResponse { keys }))
+      }
+      _ => None,
+    }
+  }
+
+  fn handle_builtin_kv_call(state: &Rc<RefCell<HarnessState>>, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    match method {
+      "get" => {
+        let req: KvGetRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let value = state.borrow().kv.get(&req.store).and_then(|bucket| bucket.get(&req.key)).cloned();
+        Some(encode_str(&KvGetResponse { value }))
+      }
+      "set" => {
+        let req: KvSetRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        state.borrow_mut().kv.entry(req.store).or_default().insert(req.key, req.value);
+        Some(encode_str(&()))
+      }
+      "set_with_ttl" => {
+        let req: KvSetWithTtlRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut st = state.borrow_mut();
+        if req.ttl_ms == 0 {
+          if let Some(bucket) = st.kv.get_mut(&req.store) {
+            bucket.remove(&req.key);
+          }
+        } else {
+          st.kv.entry(req.store).or_default().insert(req.key, req.value);
+        }
+        Some(encode_str(&()))
+      }
+      "delete" => {
+        let req: KvDeleteRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let deleted = state.borrow_mut().kv.get_mut(&req.store).and_then(|bucket| bucket.remove(&req.key)).is_some();
+        Some(encode_str(&KvDeleteResponse { deleted }))
+      }
+      "exists" => {
+        let req: KvExistsRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let exists = state.borrow().kv.get(&req.store).is_some_and(|bucket| bucket.contains_key(&req.key));
+        Some(encode_str(&KvExistsResponse { exists }))
+      }
+      "list_keys" => {
+        let req: KvListKeysRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.keys().cloned().collect()).unwrap_or_default();
+        keys.sort();
+        Some(encode_str(&KvListKeysResponse { keys }))
+      }
+      "list_keys_prefix" => {
+        let req: KvListKeysPrefixRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut keys: Vec<String> = state.borrow().kv.get(&req.store).map(|bucket| bucket.keys().filter(|k| k.starts_with(req.prefix.as_str())).cloned().collect()).unwrap_or_default();
+        keys.sort();
+        Some(encode_str(&KvListKeysResponse { keys }))
+      }
+      "increment" => {
+        let req: KvIncrementRequest = match decode_str(payload) {
+          Ok(r) => r,
+          Err(e) => return Some(Err(e)),
+        };
+        let mut st = state.borrow_mut();
+        let current = match st.kv.get(&req.store).and_then(|bucket| bucket.get(&req.key)) {
+          Some(bytes) => {
+            let s = match core::str::from_utf8(bytes) {
+              Ok(s) => s,
+              Err(_) => return Some(Err(String::from("kv value is not a valid UTF-8 integer"))),
+            };
+            match s.trim().parse::<i64>() {
+              Ok(val) => val,
+              Err(_) => return Some(Err(String::from("kv value is not a valid i64 integer"))),
+            }
+          }
+          None => 0,
+        };
+        let Some(next) = current.checked_add(req.delta) else {
+          return Some(Err(String::from("kv increment overflow")));
+        };
+        if req.ttl_ms == Some(0) {
+          if let Some(bucket) = st.kv.get_mut(&req.store) {
+            bucket.remove(&req.key);
+          }
+        } else {
+          st.kv.entry(req.store).or_default().insert(req.key, next.to_string().into_bytes());
+        }
+        Some(encode_str(&KvIncrementResponse { value: next }))
+      }
+      _ => None,
+    }
+  }
+
   fn dispatch_mock_call(state: &Rc<RefCell<HarnessState>>, service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
     let key = (service.to_string(), method.to_string());
     let method_entry = state.borrow_mut().method_mocks.remove_entry(&key);
@@ -1640,9 +1777,13 @@ pub mod testing {
       let mut guard = RestoreMapEntry { state: Rc::clone(state), select: |s| &mut s.service_mocks, key: Some(k), val: Some(handler) };
       return (guard.val.as_mut().expect("present"))(method, payload);
     }
-    if service == SERVICE_SERVER
-      && let Some(res) = handle_builtin_server_call(state, method, payload)
-    {
+    if let Some(res) = match service {
+      SERVICE_SERVER => handle_builtin_server_call(state, method, payload),
+      SERVICE_KV => handle_builtin_kv_call(state, method, payload),
+      SERVICE_ENV => handle_builtin_str_map_call(&state.borrow().env, method, payload),
+      SERVICE_VARIABLES => handle_builtin_str_map_call(&state.borrow().variables, method, payload),
+      _ => None,
+    } {
       return res;
     }
     let fallback = state.borrow_mut().call_fallback.take();
@@ -1653,14 +1794,23 @@ pub mod testing {
     Err(format!("no mock handler registered for service \"{service}\" method \"{method}\""))
   }
 
+  fn pattern_has_wildcard(pattern: &str) -> bool {
+    pattern.split('/').any(|s| s.starts_with('*'))
+  }
+
   fn match_path_pattern(pattern: &str, path: &str) -> Option<Vec<(String, String)>> {
-    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
-    let path_segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-    if pat_segs.len() != path_segs.len() {
-      return None;
-    }
+    let mut pat_iter = pattern.split('/').filter(|s| !s.is_empty());
+    let mut path_iter = path.split('/').filter(|s| !s.is_empty());
     let mut params = Vec::new();
-    for (pat, actual) in pat_segs.into_iter().zip(path_segs) {
+    for pat in &mut pat_iter {
+      if let Some(name) = pat.strip_prefix('*') {
+        if !name.is_empty() {
+          let tail = path_iter.collect::<Vec<_>>().join("/");
+          params.push((name.to_string(), tail));
+        }
+        return Some(params);
+      }
+      let actual = path_iter.next()?;
       if let Some(name) = pat.strip_prefix(':') {
         if name.is_empty() {
           return None;
@@ -1670,7 +1820,7 @@ pub mod testing {
         return None;
       }
     }
-    Some(params)
+    path_iter.next().is_none().then_some(params)
   }
 
   /// Thread-local RAII test harness for running Cordis guest plugins natively under `cargo test`.
@@ -1780,6 +1930,29 @@ pub mod testing {
       );
 
       Self { state, _runtime_guard: runtime_guard, _call_guard: call_guard, _log_guard: log_guard, _subscribe_guard: subscribe_guard, _emit_guard: emit_guard, _provide_guard: provide_guard }
+    }
+
+    /// Seeds an environment variable in the built-in `SERVICE_ENV` fake.
+    pub fn set_env(&self, key: impl Into<String>, value: impl Into<String>) -> &Self {
+      self.state.borrow_mut().env.insert(key.into(), value.into());
+      self
+    }
+
+    /// Seeds a runtime variable in the built-in `SERVICE_VARIABLES` fake.
+    pub fn set_variable(&self, key: impl Into<String>, value: impl Into<String>) -> &Self {
+      self.state.borrow_mut().variables.insert(key.into(), value.into());
+      self
+    }
+
+    /// Seeds a raw byte value in the built-in `SERVICE_KV` fake.
+    pub fn kv_set(&self, store: impl Into<String>, key: impl Into<String>, value: impl Into<Vec<u8>>) -> &Self {
+      self.state.borrow_mut().kv.entry(store.into()).or_default().insert(key.into(), value.into());
+      self
+    }
+
+    /// Reads a raw byte value from the built-in `SERVICE_KV` fake.
+    pub fn kv_get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
+      self.state.borrow().kv.get(store).and_then(|bucket| bucket.get(key)).cloned()
     }
 
     /// Registers a typed `postcard` mock handler for a specific `(service, method)` host call.
@@ -1945,20 +2118,33 @@ pub mod testing {
       decode_str(&resp)
     }
 
+    fn resolve_route_for_method(
+      routes: &[RegisteredRoute], kind: HttpRouteKind, target_path: &str, req: &HttpRequestEnvelope, match_method: impl Fn(&str) -> bool,
+    ) -> Option<(String, HttpRequestEnvelope)> {
+      if let Some(route) = routes.iter().find(|r| r.kind == kind && match_method(&r.method) && r.path == target_path) {
+        return Some((route.event_name.clone(), req.clone()));
+      }
+      for want_wildcard in [false, true] {
+        for route in routes.iter().filter(|r| r.kind == kind && match_method(&r.method) && pattern_has_wildcard(&r.path) == want_wildcard) {
+          if let Some(matched_params) = match_path_pattern(&route.path, target_path) {
+            let mut cloned = req.clone();
+            for (k, v) in matched_params {
+              cloned.params.entry(k).or_insert(v);
+            }
+            return Some((route.event_name.clone(), cloned));
+          }
+        }
+      }
+      None
+    }
+
     fn resolve_route(&self, kind: HttpRouteKind, req: &HttpRequestEnvelope) -> Result<(String, HttpRequestEnvelope), String> {
       let target_path = if req.path.is_empty() { req.url.split('?').next().unwrap_or("") } else { req.path.as_str() };
       let routes = self.state.borrow();
-      if let Some(route) = routes.routes.iter().find(|r| r.kind == kind && r.method.eq_ignore_ascii_case(&req.method) && r.path == target_path) {
-        return Ok((route.event_name.clone(), req.clone()));
-      }
-      for route in routes.routes.iter().filter(|r| r.kind == kind && r.method.eq_ignore_ascii_case(&req.method)) {
-        if let Some(matched_params) = match_path_pattern(&route.path, target_path) {
-          let mut cloned = req.clone();
-          for (k, v) in matched_params {
-            cloned.params.entry(k).or_insert(v);
-          }
-          return Ok((route.event_name.clone(), cloned));
-        }
+      if let Some(matched) = Self::resolve_route_for_method(&routes.routes, kind, target_path, req, |m| m.eq_ignore_ascii_case(&req.method))
+        .or_else(|| Self::resolve_route_for_method(&routes.routes, kind, target_path, req, |m| m.eq_ignore_ascii_case("ALL")))
+      {
+        return Ok(matched);
       }
       let kind_label = match kind {
         HttpRouteKind::Buffered => "buffered",

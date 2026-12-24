@@ -770,7 +770,8 @@ async fn mounted_template_routes_redact_errors_rotate_csp_nonces_and_preserve_cu
     assert!(!body_500.contains("secret-host-stack-trace"), "leaked host error in {format:?}: {body_500}");
 
     let seen = observed.lock().unwrap().clone();
-    assert!(seen.iter().any(|m| m.contains("secret-host-stack-trace")), "ServerErrorEvent missing full host diagnostic: {seen:?}");
+    assert!(seen.iter().any(|m| m == "template eval error: host call failed"), "ServerErrorEvent missing redacted host diagnostic: {seen:?}");
+    assert!(seen.iter().all(|m| !m.contains("secret-host-stack-trace")), "ServerErrorEvent must not leak raw host stack trace: {seen:?}");
 
     ctx.fiber().dispose().await.unwrap();
   }
@@ -1468,7 +1469,8 @@ async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors(
   }
 
   let seen = observed.lock().unwrap().clone();
-  assert!(seen.iter().filter(|m| m.contains("secret-live-tcp-stack-trace")).count() >= 2, "ServerErrorEvent should receive full diagnostics for both 500 routes: {seen:?}");
+  assert!(seen.iter().filter(|m| m.as_str() == "template eval error: host call failed").count() >= 2, "ServerErrorEvent should receive redacted diagnostics for both 500 routes: {seen:?}");
+  assert!(seen.iter().all(|m| !m.contains("secret-live-tcp-stack-trace")), "ServerErrorEvent must not leak raw host stack trace: {seen:?}");
 
   ctx.fiber().dispose().await.unwrap();
 }
@@ -2639,4 +2641,161 @@ fn cache_and_value_boundary_error_paths_preserve_invariants() {
   let expected_prefix = "[".repeat(DEFAULT_MAX_JSON_DEPTH);
   let expected_suffix = "]".repeat(DEFAULT_MAX_JSON_DEPTH);
   assert_eq!(json, format!("{expected_prefix}null{expected_suffix}"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn template_watcher_unrelated_any_events_avoid_write_lock_and_empty_callbacks() {
+  use std::sync::{Arc, Mutex, RwLock};
+
+  use cordis_fs::{WatchEvent, WatchEventKind, WatchOptions, Watcher};
+  use cordis_template::TemplateWatcher;
+
+  let root_url = url::Url::parse("mem:///site/templates").unwrap();
+  let watcher = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let mut cache = TemplateCache::new();
+  let blog_id = cache.compile_and_insert("/site/templates/blog/post.cordis", "<article>hi</article>").unwrap().id;
+  let cache = Arc::new(RwLock::new(cache));
+  let events = Arc::new(Mutex::new(Vec::new()));
+  let events_cb = Arc::clone(&events);
+  let tpl_watcher = TemplateWatcher::attach(
+    Arc::clone(&watcher),
+    Arc::clone(&cache),
+    Some(Arc::new(move |inv| {
+      events_cb.lock().unwrap().push(inv);
+    })),
+  );
+
+  // Hold a shared read lock while emitting unrelated non-template Any events.
+  // If attach_inner tried to acquire a write lock on the same thread, this would deadlock.
+  {
+    let _read_guard = cache.read().unwrap();
+    watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/assets/app.js").unwrap(), kind: WatchEventKind::Any });
+    watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/unrelated_dir").unwrap(), kind: WatchEventKind::Any });
+  }
+  assert!(events.lock().unwrap().is_empty(), "unrelated Any events must not invoke on_inv with empty invalidated lists");
+  assert!(cache.read().unwrap().get_by_path("/site/templates/blog/post.cordis").is_some());
+
+  // A matching directory Any event still evicts templates under that directory and invokes on_inv.
+  watcher.emit_event(WatchEvent { url: url::Url::parse("mem:///site/templates/blog").unwrap(), kind: WatchEventKind::Any });
+  assert!(cache.read().unwrap().get_by_path("/site/templates/blog/post.cordis").is_none());
+  let evs = events.lock().unwrap();
+  assert_eq!(evs.len(), 1);
+  assert_eq!(evs[0].invalidated, vec![blog_id]);
+
+  tpl_watcher.dispose();
+  watcher.dispose();
+}
+
+#[test]
+fn unbound_placeholder_pruning_invalidates_resolved_and_reattaches_on_compile() {
+  // 1. Grandparent -> Parent -> Missing child: prune Missing via unbound churn, then compile Missing later.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 4, ..TemplateConfig::default() });
+  svc.register_template("app/parent.cordis", "---\nimport Missing from \"./missing.cordis\";\n---\n<section><Missing /></section>").unwrap();
+  svc.register_template("app/grandparent.cordis", "---\nimport Parent from \"./parent.cordis\";\n---\n<main><Parent /></main>").unwrap();
+
+  // Populate `resolved` cache for both parent and grandparent before `missing.cordis` exists.
+  let _ = svc.render("app/parent.cordis", &HashMap::new());
+  let _ = svc.render("app/grandparent.cordis", &HashMap::new());
+
+  // Churn unbound placeholders past `max_unbound` (4 * 2 = 8) so `app/missing.cordis` is pruned.
+  {
+    let cache = svc.cache();
+    let mut c = cache.write().unwrap();
+    for i in 0..20 {
+      c.intern_path(format!("churn/u{i}.cordis"));
+    }
+  }
+
+  // Re-populate `resolved` cache AFTER pruning, while `missing.cordis` is still missing.
+  let _ = svc.render("app/parent.cordis", &HashMap::new());
+  let _ = svc.render("app/grandparent.cordis", &HashMap::new());
+
+  // Now compile `app/missing.cordis`: both parent and grandparent must be invalidated and render the new child!
+  svc.register_template("app/missing.cordis", "<span>fresh</span>").unwrap();
+  assert_eq!(svc.render("app/parent.cordis", &HashMap::new()).unwrap().html, "<section><span>fresh</span></section>");
+  assert_eq!(svc.render("app/grandparent.cordis", &HashMap::new()).unwrap().html, "<main><section><span>fresh</span></section></main>");
+
+  // Reloading `app/missing.cordis` again must still have restored reverse edges to parent & grandparent.
+  let (_, affected) = svc.cache().write().unwrap().reload_source("app/missing.cordis", "<span>v2</span>").unwrap();
+  assert!(affected.len() >= 3, "expected missing + parent + grandparent in reload affected set, got {affected:?}");
+
+  // 2. Single template with more missing imports than `max_unbound` (max_artifacts=2 => max_unbound=4).
+  let svc2 = TemplateService::with_config(TemplateConfig { max_artifacts: 2, ..TemplateConfig::default() });
+  svc2
+    .register_template(
+      "many/page.cordis",
+      "---\nimport A from \"./a.cordis\";\nimport B from \"./b.cordis\";\nimport C from \"./c.cordis\";\nimport D from \"./d.cordis\";\nimport E from \"./e.cordis\";\n---\n<div><A /></div>",
+    )
+    .unwrap();
+  let _ = svc2.render("many/page.cordis", &HashMap::new());
+  svc2.register_template("many/a.cordis", "<b>reattached-a</b>").unwrap();
+  assert_eq!(svc2.render("many/page.cordis", &HashMap::new()).unwrap().html, "<div><b>reattached-a</b></div>");
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_template_routes_cancel_on_disconnect_and_bound_concurrency() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::time::Duration;
+
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::{mount_template_route, mount_template_stream_route, template_component};
+
+  use crate::{inject_bytes, inject_stream};
+
+  let ctx = cordis_core::Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).unwrap();
+  let fiber = ctx.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+
+  let started = Arc::new(AtomicBool::new(false));
+  let ticks = Arc::new(AtomicUsize::new(0));
+  let started_fn = Arc::clone(&started);
+  let ticks_fn = Arc::clone(&ticks);
+  svc.register_host_fn("slow_tick", move |_| {
+    started_fn.store(true, Ordering::Release);
+    ticks_fn.fetch_add(1, Ordering::Relaxed);
+    std::thread::sleep(Duration::from_millis(15));
+    Ok(TemplateValue::Int(1))
+  });
+  svc.register_template("slow.cordis", "{#each xs as x}{slow_tick(x)}{/each}").unwrap();
+  svc.register_template("ok.cordis", "<p>{n}</p>").unwrap();
+
+  let _r_slow = mount_template_route(&ctx, "/slow", "slow.cordis", |_| props([("xs", TemplateValue::List((0..200).map(TemplateValue::Int).collect()))])).unwrap();
+  let _r_ok = mount_template_route(&ctx, "/ok", "ok.cordis", |_| props([("n", TemplateValue::Int(7))])).unwrap();
+  let _r_stream = mount_template_stream_route(&ctx, "/ok-stream", "ok.cordis", |_| props([("n", TemplateValue::Int(9))])).unwrap();
+
+  // Dropping an in-flight request triggers CancelOnDrop and aborts VM evaluation well before 200 iterations.
+  let req_task = tokio::spawn({
+    let server = server.clone();
+    async move {
+      let _ = inject_bytes(&server, "/slow").await;
+    }
+  });
+  tokio::time::timeout(Duration::from_secs(2), async {
+    while !started.load(Ordering::Acquire) {
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .expect("slow_tick host function should start");
+  req_task.abort();
+  let _ = req_task.await;
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  let after_abort = ticks.load(Ordering::Relaxed);
+  tokio::time::sleep(Duration::from_millis(80)).await;
+  let later = ticks.load(Ordering::Relaxed);
+  assert_eq!(after_abort, later, "aborted mounted route must stop VM evaluation via CancelOnDrop");
+  assert!(later < 100, "VM evaluation should have aborted early, got {later} ticks");
+
+  // Normal concurrent buffered and streaming requests succeed cleanly.
+  let (s_buf, _, b_buf) = inject_bytes(&server, "/ok").await;
+  assert_eq!((s_buf, b_buf.as_str()), (200, "<p>7</p>"));
+  let (s_st, _, b_st) = inject_stream(&server, "/ok-stream").await;
+  assert_eq!((s_st, b_st.as_str()), (200, "<p>9</p>"));
+
+  ctx.fiber().dispose().await.unwrap();
 }
