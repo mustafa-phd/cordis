@@ -2064,3 +2064,272 @@ fn wildcard_introspection_event_names_listeners_count_has_hooks_and_priority() {
   assert!(!root.has_hooks_of::<UserCreated>());
   assert!(!root.has_any_hooks());
 }
+
+cordis_core::event_key!(PingWrongMode => "test/ping", AsyncMode, i32);
+cordis_core::event_key!(AsyncMismatch => "test/async", AsyncMode, String);
+cordis_core::event_key!(AsyncWrongMode => "test/async", SyncMode, i32);
+cordis_core::event_key!(BailWrongOutput => "test/bail", SyncMode, i32, Option<i32>);
+cordis_core::event_key!(BailWrongPayload => "test/bail", SyncMode, String, Option<String>);
+cordis_core::event_key!(BailWrongMode => "test/bail", AsyncMode, i32, Option<String>);
+cordis_core::event_key!(AsyncBailWrongOutput => "test/async-bail", AsyncMode, i32, Option<String>);
+cordis_core::event_key!(AsyncBailWrongPayload => "test/async-bail", AsyncMode, String, Option<i32>);
+cordis_core::event_key!(AsyncBailWrongMode => "test/async-bail", SyncMode, i32, Option<i32>);
+
+#[tokio::test]
+async fn mismatched_emits_and_bails_preserve_once_listeners_across_all_dispatchers() {
+  use cordis_core::prelude::SkipReason;
+
+  // 1. Sync `once`: payload mismatch and mode mismatch preserve the listener.
+  let root = Context::new();
+  let sync_hits = Arc::new(AtomicUsize::new(0));
+  let sh = Arc::clone(&sync_hits);
+  let _d_sync = root
+    .once_default::<Ping, _>(move |v| {
+      sh.fetch_add(*v as usize, Ordering::SeqCst);
+      Ok(())
+    })
+    .unwrap();
+  let mm = root.emit::<PingMismatch>(&"bad".to_owned()).unwrap_err();
+  assert!(mm.errors.iter().any(|e| e.contains("payload type mismatch")));
+  let wm = root.emit_async::<PingWrongMode>(Arc::new(1)).await.unwrap_err();
+  assert!(wm.errors.iter().any(|e| e.contains("incompatible sync listener")));
+  assert_eq!(root.listener_count_of::<Ping>(), 1);
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 0);
+  root.emit::<Ping>(&7).unwrap();
+  assert_eq!(sync_hits.load(Ordering::SeqCst), 7);
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+
+  // 2. MutSync `once_mut`: payload mismatch and mode mismatch preserve the listener.
+  let mut_hits = Arc::new(AtomicUsize::new(0));
+  let mh = Arc::clone(&mut_hits);
+  let _d_mut = root
+    .once_mut_default::<MutSyncEv, _>(move |p, _| {
+      mh.fetch_add(1, Ordering::SeqCst);
+      p.push("mut-once".into());
+      Ok(())
+    })
+    .unwrap();
+  let mm = root.emit_mut::<MutSyncMismatch>(&mut 0).unwrap_err();
+  assert!(mm.errors.iter().any(|e| e.contains("payload type mismatch")));
+  let wm = root.emit::<MutSyncWrongMode>(&Vec::new()).unwrap_err();
+  assert!(wm.errors.iter().any(|e| e.contains("incompatible mut-sync listener")));
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 1);
+  let mut mv = Vec::new();
+  root.emit_mut::<MutSyncEv>(&mut mv).unwrap();
+  assert_eq!(mv, vec!["mut-once"]);
+  assert_eq!(mut_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 0);
+
+  // 3. Async `once_async`: payload/mode mismatches on both sequential and parallel emit preserve the listener.
+  let async_hits = Arc::new(AtomicUsize::new(0));
+  let ah = Arc::clone(&async_hits);
+  let _d_async = root
+    .once_async_default::<AsyncEv, _, _>(move |v| {
+      let ah = Arc::clone(&ah);
+      async move {
+        ah.fetch_add(*v as usize, Ordering::SeqCst);
+        Ok(())
+      }
+    })
+    .unwrap();
+  let am = root.emit_async::<AsyncMismatch>(Arc::new("bad".into())).await.unwrap_err();
+  assert!(am.errors.iter().any(|e| e.contains("payload type mismatch")));
+  let apm = root.emit_async_parallel::<AsyncMismatch>(Arc::new("bad".into()), 2).await.unwrap_err();
+  assert!(apm.errors.iter().any(|e| e.contains("payload type mismatch")));
+  let awm = root.emit::<AsyncWrongMode>(&1).unwrap_err();
+  assert!(awm.errors.iter().any(|e| e.contains("incompatible async listener")));
+  assert_eq!(root.listener_count_of::<AsyncEv>(), 1);
+  root.emit_async_parallel::<AsyncEv>(Arc::new(5), 2).await.unwrap();
+  assert_eq!(async_hits.load(Ordering::SeqCst), 5);
+  assert_eq!(root.listener_count_of::<AsyncEv>(), 0);
+
+  // 4. MutAsync `once_mut_async`: payload mismatch and mode mismatch preserve the listener.
+  let mut_async_hits = Arc::new(AtomicUsize::new(0));
+  let mah = Arc::clone(&mut_async_hits);
+  let _d_mut_async = root
+    .once_mut_async_default::<MutAsyncEv, _, _>(move |mut p, c| {
+      let mah = Arc::clone(&mah);
+      async move {
+        mah.fetch_add(1, Ordering::SeqCst);
+        p.push("mut-async-once".into());
+        Ok((p, c))
+      }
+    })
+    .unwrap();
+  assert!(matches!(root.emit_mut_async::<MutAsyncMismatch>(0).await, Err(CoreError::Custom(m)) if m.contains("payload type mismatch")));
+  let mawm = root.emit_async::<MutAsyncWrongMode>(Arc::new(Vec::new())).await.unwrap_err();
+  assert!(mawm.errors.iter().any(|e| e.contains("incompatible mut-async listener")));
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 1);
+  let (out, stopped) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(!stopped);
+  assert_eq!(out, vec!["mut-async-once"]);
+  assert_eq!(mut_async_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 0);
+
+  // 5. Traced dispatchers preserve `once` listeners on mismatch while reporting the error.
+  let traced_hits = Arc::new(AtomicUsize::new(0));
+  let th = Arc::clone(&traced_hits);
+  let _dt_sync = root
+    .once::<Ping, _>(
+      move |_| {
+        th.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      },
+      EventOptions::default().with_label("t-sync-once"),
+    )
+    .unwrap();
+  let rep_mm = root.emit_traced::<PingMismatch>(&"bad".to_owned());
+  assert!(rep_mm.has_errors());
+  assert_eq!(rep_mm.called.len(), 1);
+  assert_eq!(rep_mm.called[0].label.as_deref(), Some("t-sync-once"));
+  assert!(rep_mm.called[0].error.as_deref().is_some_and(|e| e.contains("payload type mismatch")));
+  assert_eq!(root.listener_count_of::<Ping>(), 1);
+  let rep_ok = root.emit_traced::<Ping>(&1);
+  assert!(!rep_ok.has_errors());
+  assert_eq!(traced_hits.load(Ordering::SeqCst), 1);
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+
+  let _dt_mut = root
+    .once_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("t-mut".into());
+        Ok(())
+      },
+      EventOptions::default().with_label("t-mut-once"),
+    )
+    .unwrap();
+  let mrep_mm = root.emit_mut_traced::<MutSyncMismatch>(&mut 0);
+  assert!(mrep_mm.has_errors());
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 1);
+  let mut tmv = Vec::new();
+  let mrep_ok = root.emit_mut_traced::<MutSyncEv>(&mut tmv);
+  assert!(!mrep_ok.has_errors());
+  assert_eq!(tmv, vec!["t-mut"]);
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 0);
+
+  let _dt_async = root.once_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default().with_label("t-async-once")).unwrap();
+  let arep_mm = root.emit_async_traced::<AsyncMismatch>(Arc::new("bad".into())).await;
+  assert!(arep_mm.has_errors());
+  assert_eq!(root.listener_count_of::<AsyncEv>(), 1);
+  let arep_ok = root.emit_async_traced::<AsyncEv>(Arc::new(1)).await;
+  assert!(!arep_ok.has_errors());
+  assert_eq!(arep_ok.called.len(), 1);
+  assert_eq!(root.listener_count_of::<AsyncEv>(), 0);
+
+  let _dt_mut_async = root
+    .once_mut_async::<MutAsyncEv, _, _>(
+      |mut p, c| async move {
+        p.push("t-mut-async".into());
+        Ok((p, c))
+      },
+      EventOptions::default().with_label("t-mut-async-once"),
+    )
+    .unwrap();
+  let (tma_bad_out, tma_rep_mm) = root.emit_mut_async_traced::<MutAsyncMismatch>(9).await;
+  assert_eq!(tma_bad_out, Some(9));
+  assert!(tma_rep_mm.has_errors());
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 1);
+  let (tma_ok_out, tma_rep_ok) = root.emit_mut_async_traced::<MutAsyncEv>(Vec::new()).await;
+  assert!(!tma_rep_ok.has_errors());
+  assert_eq!(tma_ok_out, Some(vec!["t-mut-async".to_string()]));
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 0);
+
+  // 6. Sync `bail` and async `bail_async` preserve `once` listeners on output, payload, and mode mismatches.
+  let _db_sync = root.once_default::<BailEv, _>(|v| Ok(Some(format!("bail:{v}")))).unwrap();
+  assert!(matches!(root.bail::<BailWrongOutput, _>(&1), Err(CoreError::Custom(m)) if m.contains("bail output type mismatch")));
+  assert!(matches!(root.bail::<BailWrongPayload, _>(&"bad".to_owned()), Err(CoreError::Custom(m)) if m.contains("payload type mismatch")));
+  assert!(matches!(root.bail_async::<BailWrongMode, _>(Arc::new(1)).await, Err(CoreError::Custom(m)) if m.contains("incompatible sync listener")));
+  assert_eq!(root.listener_count_of::<BailEv>(), 1);
+  assert_eq!(root.bail::<BailEv, _>(&9).unwrap(), Some("bail:9".into()));
+  assert_eq!(root.listener_count_of::<BailEv>(), 0);
+
+  let _db_async = root.once_async_default::<AsyncBailEv, _, _>(|v| async move { Ok(Some(*v + 1)) }).unwrap();
+  assert!(matches!(root.bail_async::<AsyncBailWrongOutput, _>(Arc::new(1)).await, Err(CoreError::Custom(m)) if m.contains("bail output type mismatch")));
+  assert!(matches!(root.bail_async::<AsyncBailWrongPayload, _>(Arc::new("bad".into())).await, Err(CoreError::Custom(m)) if m.contains("payload type mismatch")));
+  assert!(matches!(root.bail::<AsyncBailWrongMode, _>(&1), Err(CoreError::Custom(m)) if m.contains("incompatible async listener")));
+  assert_eq!(root.listener_count_of::<AsyncBailEv>(), 1);
+  assert_eq!(root.bail_async::<AsyncBailEv, _>(Arc::new(41)).await.unwrap(), Some(42));
+  assert_eq!(root.listener_count_of::<AsyncBailEv>(), 0);
+
+  // 7. Out-of-scope and already-disposed mismatched `once` listeners are ignored without false mismatch errors.
+  let child = root.with_child_scope();
+  let _oos_sync = child.once::<Ping, _>(|_| Ok(()), EventOptions::default().with_label("oos-sync")).unwrap();
+  let _oos_mut = child.once_mut::<MutSyncEv, _>(|_, _| Ok(()), EventOptions::default().with_label("oos-mut")).unwrap();
+  let _oos_async = child.once_async::<AsyncEv, _, _>(|_| async { Ok(()) }, EventOptions::default().with_label("oos-async")).unwrap();
+  let _oos_mut_async = child.once_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::default().with_label("oos-mut-async")).unwrap();
+  let _oos_bail = child.once_default::<BailEv, _>(|_| Ok(Some("child".into()))).unwrap();
+  let _oos_async_bail = child.once_async_default::<AsyncBailEv, _, _>(|_| async { Ok(Some(1)) }).unwrap();
+
+  root.emit::<PingMismatch>(&"ignored".to_owned()).unwrap();
+  assert!(!root.emit_mut::<MutSyncMismatch>(&mut 0).unwrap());
+  root.emit_async::<AsyncMismatch>(Arc::new("ignored".into())).await.unwrap();
+  root.emit_async_parallel::<AsyncMismatch>(Arc::new("ignored".into()), 2).await.unwrap();
+  assert_eq!(root.emit_mut_async::<MutAsyncMismatch>(3).await.unwrap(), (3, false));
+  assert_eq!(root.bail::<BailWrongOutput, _>(&1).unwrap(), None);
+  assert_eq!(root.bail_async::<AsyncBailWrongOutput, _>(Arc::new(1)).await.unwrap(), None);
+
+  let oos_rep = root.emit_traced::<PingMismatch>(&"ignored".to_owned());
+  assert!(!oos_rep.has_errors());
+  assert!(oos_rep.called.is_empty());
+  assert_eq!(oos_rep.skipped.len(), 1);
+  assert_eq!(oos_rep.skipped[0].reason, SkipReason::OutOfScope);
+
+  // Disposed listener mid-emit is skipped as AlreadyFiredOrDisposed without false mismatch error.
+  let disp_root = Context::new();
+  let target_disp: Arc<Mutex<Option<cordis_core::Disposable>>> = Arc::new(Mutex::new(None));
+  let td = Arc::clone(&target_disp);
+  let _d_first = disp_root
+    .on::<PingMismatch, _>(
+      move |_| {
+        if let Some(d) = td.lock().unwrap().take() {
+          d.dispose_sync().unwrap();
+        }
+        Ok(())
+      },
+      EventOptions::priority(-10).with_label("disposer"),
+    )
+    .unwrap();
+  let d_victim = disp_root.once::<Ping, _>(|_| Ok(()), EventOptions::priority(10).with_label("disposed-mismatch")).unwrap();
+  *target_disp.lock().unwrap() = Some(d_victim);
+  let disp_rep = disp_root.emit_traced::<PingMismatch>(&"ok".to_owned());
+  assert!(!disp_rep.has_errors());
+  assert_eq!(disp_rep.called.len(), 1);
+  assert_eq!(disp_rep.skipped.len(), 1);
+  assert_eq!(disp_rep.skipped[0].label.as_deref(), Some("disposed-mismatch"));
+  assert_eq!(disp_rep.skipped[0].reason, SkipReason::AlreadyFiredOrDisposed);
+}
+
+#[test]
+fn concurrent_valid_and_mismatched_emits_fire_once_listener_exactly_once() {
+  let root = Context::new();
+  for _ in 0..32 {
+    let hits = Arc::new(AtomicUsize::new(0));
+    let h = Arc::clone(&hits);
+    let _d = root
+      .once_default::<Ping, _>(move |_| {
+        h.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      })
+      .unwrap();
+
+    let barrier = Arc::new(std::sync::Barrier::new(8));
+    let mut handles = Vec::with_capacity(8);
+    for i in 0..8 {
+      let ctx = root.clone();
+      let b = Arc::clone(&barrier);
+      handles.push(std::thread::spawn(move || {
+        b.wait();
+        if i % 2 == 0 {
+          let _ = ctx.emit::<Ping>(&1);
+        } else {
+          let _ = ctx.emit::<PingMismatch>(&"bad".to_owned());
+        }
+      }));
+    }
+    for jh in handles {
+      jh.join().unwrap();
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "once listener must execute exactly once under concurrent valid + mismatched emits");
+    assert_eq!(root.listener_count_of::<Ping>(), 0);
+  }
+}
