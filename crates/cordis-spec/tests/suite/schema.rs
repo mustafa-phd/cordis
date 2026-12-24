@@ -340,3 +340,126 @@ fn path_stack_depths_16_and_17_formatting_and_union_truncation() {
     assert!(uerr.message.contains(&format!("{expected_path}: 1 is below the minimum 100")), "missing second branch path: {uerr}");
   }
 }
+
+#[test]
+fn union_default_resolution_and_tag_default_exclusion() {
+  // Union branch containing a required field with a default must resolve accurately (not fail probe or emit empty reasons).
+  let v_defaulted_req = SchemaType::object().required_field("port", SchemaType::integer_range(Some(1), Some(65535))).with_default(ConfigValue::Int(8080)).required_field("host", s_str()).build();
+  let v_alt = SchemaType::object().required_field("socket", s_str()).build();
+  let u = SchemaType::union([v_defaulted_req, v_alt]);
+
+  let input = obj([("host", s("localhost"))]);
+  // validate() has RESOLVE=false so missing required "port" fails, while resolve() fills the default.
+  assert!(u.validate(&input).is_err());
+  let resolved = u.resolve(&input).unwrap();
+  assert_eq!(resolved.get("host"), Some(&s("localhost")));
+  assert_eq!(resolved.get("port"), Some(&ConfigValue::Int(8080)));
+
+  // Failing resolve() on union must still emit non-empty diagnostic reasons.
+  let bad = u.resolve(&obj([("host", ConfigValue::Int(99))])).unwrap_err();
+  assert!(bad.message.contains("expected string, got number"), "missing diagnostic reason: {bad}");
+  assert!(bad.message.contains("missing required field \"socket\""), "missing alt reason: {bad}");
+
+  // Defaulted discriminator-like field MUST NOT be misclassified as a tag field.
+  let tag_a = SchemaType::object().required_field("kind", SchemaType::one_of(["a"])).with_default(s("a")).optional_field("x", SchemaType::integer()).build();
+  let tag_b = SchemaType::object().required_field("kind", SchemaType::one_of(["b"])).required_field("y", SchemaType::integer()).build();
+  let u_tag_default = SchemaType::union([tag_a, tag_b]);
+
+  // Input omits "kind": must still match tag_a via default injection instead of being rejected by tag dispatch.
+  let resolved_default_tag = u_tag_default.resolve(&obj([("x", ConfigValue::Int(7))])).unwrap();
+  assert_eq!(resolved_default_tag.get("kind"), Some(&s("a")));
+  assert_eq!(resolved_default_tag.get("x"), Some(&ConfigValue::Int(7)));
+
+  // Explicit "kind": "b" still matches tag_b.
+  let resolved_b = u_tag_default.resolve(&obj([("kind", s("b")), ("y", ConfigValue::Int(9))])).unwrap();
+  assert_eq!(resolved_b.get("kind"), Some(&s("b")));
+  assert_eq!(resolved_b.get("y"), Some(&ConfigValue::Int(9)));
+
+  // Nested union containing defaulted required object field resolves in single pass without corruption.
+  let nested = SchemaType::union([SchemaType::Boolean, u]);
+  let resolved_nested = nested.resolve(&input).unwrap();
+  assert_eq!(resolved_nested.get("port"), Some(&ConfigValue::Int(8080)));
+
+  // Invalid default inside a union branch fails cleanly with diagnostic reason.
+  let bad_def = SchemaType::union([SchemaType::object().required_field("n", SchemaType::integer_range(Some(10), None)).with_default(ConfigValue::Int(1)).build(), SchemaType::Boolean]);
+  let bad_def_err = bad_def.resolve(&obj([])).unwrap_err();
+  assert!(bad_def_err.message.contains("below the minimum 10"), "unexpected error: {bad_def_err}");
+}
+
+#[test]
+fn union_kind_mask_and_tag_dispatch_cache_across_array_items() {
+  // 64-variant discriminated union evaluated across 200 array items exercises cached UnionPlan + O(1) tag dispatch.
+  let variants: Vec<SchemaType> =
+    (0..64).map(|i| SchemaType::object().required_field("kind", SchemaType::one_of([format!("v{i}")])).field_with_default("val", SchemaType::integer(), ConfigValue::Int(i)).build()).collect();
+  let arr_schema = SchemaType::array(SchemaType::union(variants)).build();
+
+  let items: Vec<ConfigValue> = (0..200).map(|i| obj([("kind", s(&format!("v{}", i % 64)))])).collect();
+  let resolved = arr_schema.resolve(&ConfigValue::Array(items)).unwrap();
+  let out = resolved.as_array().unwrap();
+  assert_eq!(out.len(), 200);
+  for (i, item) in out.iter().enumerate() {
+    assert_eq!(item.get("val"), Some(&ConfigValue::Int((i % 64) as i64)));
+  }
+
+  // Wrong kind in array element is rejected immediately via cached all_mask.
+  let err = arr_schema.validate(&ConfigValue::Array(vec![obj([("kind", s("v0"))]), s("not-an-object")])).unwrap_err();
+  assert_eq!(err.path, "$[1]");
+  assert!(err.message.contains("no union variant matched a string"), "unexpected error: {err}");
+
+  // Missing tag in discriminated union fails with clear diagnostic.
+  let err_missing = arr_schema.validate(&ConfigValue::Array(vec![obj([])])).unwrap_err();
+  assert_eq!(err_missing.path, "$[0]");
+  assert!(err_missing.message.contains("missing required field \"kind\""), "unexpected error: {err_missing}");
+
+  // Unknown tag value in discriminated union fails with clear diagnostic.
+  let err_unknown = arr_schema.validate(&ConfigValue::Array(vec![obj([("kind", s("nope"))])])).unwrap_err();
+  assert_eq!(err_unknown.path, "$[0]");
+  assert!(err_unknown.message.contains("value must be one of"), "unexpected error: {err_unknown}");
+}
+
+#[test]
+fn object_composition_helpers_extend_merge_pick_omit_partial_required() {
+  let base =
+    SchemaType::object().required_field("host", s_str()).optional_field("port", SchemaType::integer()).with_default(ConfigValue::Int(8080)).optional_field("debug", SchemaType::Boolean).build();
+
+  // extend adds new fields and overrides existing ones while preserving strictness.
+  let extended = base.clone().extend([("tls", Field::new(SchemaType::Boolean, true)), ("port", Field::new(SchemaType::integer_range(Some(1), Some(65535)), true))]);
+  assert!(extended.validate(&obj([("host", s("a")), ("port", ConfigValue::Int(443)), ("tls", ConfigValue::Bool(true))])).is_ok());
+  assert_err_contains(extended.validate(&obj([("host", s("a")), ("port", ConfigValue::Int(443))])), "missing required field \"tls\"");
+  assert_err_contains(extended.validate(&obj([("host", s("a")), ("port", ConfigValue::Int(0)), ("tls", ConfigValue::Bool(true))])), "below the minimum 1");
+
+  // merge combines two object schemas, right-hand overrides fields and strictness.
+  let rhs = SchemaType::object().required_field("region", s_str()).lenient().build();
+  let merged = base.clone().merge(rhs);
+  assert!(merged.validate(&obj([("host", s("a")), ("region", s("us")), ("extra", ConfigValue::Bool(false))])).is_ok());
+  assert_err_contains(merged.validate(&obj([("host", s("a"))])), "missing required field \"region\"");
+
+  // pick retains only specified fields.
+  let picked = base.clone().pick(["host", "port"]);
+  assert!(picked.validate(&obj([("host", s("a"))])).is_ok());
+  assert_err_contains(picked.validate(&obj([("host", s("a")), ("debug", ConfigValue::Bool(true))])), "unknown field \"debug\"");
+
+  // omit removes specified fields.
+  let omitted = base.clone().omit(["host"]);
+  assert!(omitted.validate(&obj([])).is_ok());
+  assert_err_contains(omitted.validate(&obj([("host", s("a"))])), "unknown field \"host\"");
+
+  // partial makes all fields optional while preserving defaults.
+  let partial = base.clone().partial();
+  assert!(partial.validate(&obj([])).is_ok());
+  let resolved_partial = partial.resolve(&obj([])).unwrap();
+  assert_eq!(resolved_partial.get("port"), Some(&ConfigValue::Int(8080)));
+
+  // required makes all fields required.
+  let all_req = base.required();
+  assert_err_contains(all_req.validate(&obj([("host", s("a"))])), "missing required field");
+  assert!(all_req.validate(&obj([("host", s("a")), ("port", ConfigValue::Int(80)), ("debug", ConfigValue::Bool(false))])).is_ok());
+
+  // Non-object schemas are unchanged (no-op).
+  assert_eq!(SchemaType::Boolean.extend([("k", Field::new(s_str(), true))]), SchemaType::Boolean);
+  assert_eq!(SchemaType::Boolean.merge(SchemaType::object().build()), SchemaType::Boolean);
+  assert_eq!(SchemaType::Boolean.pick(["k"]), SchemaType::Boolean);
+  assert_eq!(SchemaType::Boolean.omit(["k"]), SchemaType::Boolean);
+  assert_eq!(SchemaType::Boolean.partial(), SchemaType::Boolean);
+  assert_eq!(SchemaType::Boolean.required(), SchemaType::Boolean);
+}

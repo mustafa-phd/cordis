@@ -2,8 +2,10 @@ use crate::schema::MAX_SCHEMA_DEPTH;
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
 use std::fmt;
+use std::hash::BuildHasher;
+use std::num::NonZeroUsize;
 use std::ops::Deref;
 use std::slice;
 
@@ -63,22 +65,96 @@ fn de_seq_with<'de, T: Deserialize<'de>, Out, D: serde::Deserializer<'de>>(kind:
   d.deserialize_seq(V(init, push, std::marker::PhantomData))
 }
 
+#[derive(Debug, Clone)]
+struct KeyIndex {
+  hasher: RandomState,
+  slots: Vec<Option<NonZeroUsize>>,
+}
+impl KeyIndex {
+  fn with_capacity(cap: usize) -> Self {
+    Self { hasher: RandomState::new(), slots: vec![None; (cap.saturating_mul(2)).next_power_of_two().max(32)] }
+  }
+  fn build(entries: &[(String, ConfigValue)]) -> Self {
+    let mut ix = Self::with_capacity(entries.len());
+    for i in 0..entries.len() {
+      ix.place(entries, i);
+    }
+    ix
+  }
+  fn hash(&self, key: &str) -> usize {
+    self.hasher.hash_one(key) as usize
+  }
+  fn place(&mut self, entries: &[(String, ConfigValue)], idx: usize) {
+    let mask = self.slots.len() - 1;
+    let mut s = self.hash(&entries[idx].0) & mask;
+    while self.slots[s].is_some() {
+      s = (s + 1) & mask;
+    }
+    self.slots[s] = NonZeroUsize::new(idx + 1);
+  }
+  fn get(&self, entries: &[(String, ConfigValue)], key: &str) -> Option<usize> {
+    let mask = self.slots.len() - 1;
+    let mut s = self.hash(key) & mask;
+    while let Some(nz) = self.slots[s] {
+      let idx = nz.get() - 1;
+      if entries[idx].0 == key {
+        return Some(idx);
+      }
+      s = (s + 1) & mask;
+    }
+    None
+  }
+  fn insert(&mut self, entries: &[(String, ConfigValue)], idx: usize) {
+    if entries.len().saturating_mul(2) > self.slots.len() {
+      *self = Self::build(entries);
+    } else {
+      self.place(entries, idx);
+    }
+  }
+  fn remove(&mut self, entries: &[(String, ConfigValue)], key: &str, idx: usize) {
+    let mask = self.slots.len() - 1;
+    let target = NonZeroUsize::new(idx + 1);
+    let mut hole = self.hash(key) & mask;
+    while self.slots[hole] != target {
+      hole = (hole + 1) & mask;
+    }
+    let mut cur = (hole + 1) & mask;
+    while let Some(nz) = self.slots[cur] {
+      let home = self.hash(&entries[nz.get() - 1].0) & mask;
+      if (cur.wrapping_sub(home) & mask) > (hole.wrapping_sub(home) & mask) {
+        self.slots[hole] = Some(nz);
+        hole = cur;
+      }
+      cur = (cur + 1) & mask;
+    }
+    self.slots[hole] = None;
+    let last = entries.len() - 1;
+    if idx < last {
+      let old = NonZeroUsize::new(last + 1);
+      let mut s = self.hash(&entries[last].0) & mask;
+      while self.slots[s] != old {
+        s = (s + 1) & mask;
+      }
+      self.slots[s] = target;
+    }
+  }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ConfigObject {
   entries: Vec<(String, ConfigValue)>,
-  index: Option<HashMap<String, usize>>,
+  index: Option<KeyIndex>,
 }
 impl ConfigObject {
   fns! {
     pub fn new() -> Self { Self::default() }
-    pub fn with_capacity(cap: usize) -> Self { Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| HashMap::with_capacity(cap)) } }
+    pub fn with_capacity(cap: usize) -> Self { Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) } }
     pub fn as_slice(&self) -> &[(String, ConfigValue)] { &self.entries }
-    pub(super) fn pos(&self, key: &str) -> Option<usize> { match &self.index { None => self.entries.iter().position(|(k, _)| k == key), Some(ix) => ix.get(key).copied() } }
+    pub(super) fn pos(&self, key: &str) -> Option<usize> { match &self.index { None => self.entries.iter().position(|(k, _)| k == key), Some(ix) => ix.get(&self.entries, key) } }
     pub fn get(&self, key: &str) -> Option<&ConfigValue> { self.pos(key).map(|i| &self.entries[i].1) }
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> { self.pos(key).map(|i| &mut self.entries[i].1) }
     pub fn contains_key(&self, key: &str) -> bool { self.pos(key).is_some() }
-    fn build_index(entries: &[(String, ConfigValue)]) -> HashMap<String, usize> { entries.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect() }
-    pub(super) fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self { Self { index: (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| Self::build_index(&entries)), entries } }
+    pub(super) fn from_unique_entries(entries: Vec<(String, ConfigValue)>) -> Self { Self { index: (entries.len() > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::build(&entries)), entries } }
     pub fn from_entries(entries: Vec<(String, ConfigValue)>) -> Self { let mut m = Self::with_capacity(entries.len()); entries.into_iter().for_each(|(k, v)| m.insert(k, v)); if m.entries.len() <= OBJECT_INDEX_THRESHOLD { m.index = None; } m }
   }
   pub fn insert(&mut self, key: impl Into<String>, value: ConfigValue) {
@@ -88,26 +164,21 @@ impl ConfigObject {
       return;
     }
     let idx = self.entries.len();
-    if let Some(ix) = &mut self.index {
-      ix.insert(key.clone(), idx);
-    }
     self.entries.push((key, value));
-    if self.index.is_none() && self.entries.len() > OBJECT_INDEX_THRESHOLD {
-      self.index = Some(Self::build_index(&self.entries));
+    if let Some(ix) = &mut self.index {
+      ix.insert(&self.entries, idx);
+    } else if self.entries.len() > OBJECT_INDEX_THRESHOLD {
+      self.index = Some(KeyIndex::build(&self.entries));
     }
   }
   pub fn remove(&mut self, key: &str) -> Option<ConfigValue> {
     let idx = self.pos(key)?;
-    let removed = self.entries.swap_remove(idx).1;
-    if self.entries.len() <= OBJECT_INDEX_THRESHOLD {
+    if self.entries.len() - 1 <= OBJECT_INDEX_THRESHOLD {
       self.index = None;
     } else if let Some(ix) = &mut self.index {
-      ix.remove(key);
-      if idx < self.entries.len() {
-        ix.insert(self.entries[idx].0.clone(), idx);
-      }
+      ix.remove(&self.entries, key, idx);
     }
-    Some(removed)
+    Some(self.entries.swap_remove(idx).1)
   }
 }
 fns! {
