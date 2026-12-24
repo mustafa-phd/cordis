@@ -3,9 +3,11 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Debug;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cordis_template::{
-  CompiledTemplate, ComponentLibrary, RenderContext, TemplateCompiler, TemplateError, TemplateService, TemplateValue, render_stream, render_to_string, render_to_string_async, template_component,
+  CompiledTemplate, ComponentLibrary, RenderContext, TemplateCache, TemplateCompiler, TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateResponse, TemplateService, TemplateValue,
+  render_stream, render_to_string, render_to_string_async, template_component,
 };
 use futures_util::{Stream, StreamExt};
 
@@ -21,6 +23,22 @@ pub fn render(src: &str, props: &HashMap<String, TemplateValue>, ctx: &RenderCon
   render_to_string(&tpl, props, ctx)
 }
 
+pub fn render_ok(src: &str, props: &HashMap<String, TemplateValue>, ctx: &RenderContext) -> String {
+  render(src, props, ctx).unwrap()
+}
+
+pub fn render_empty(src: &str) -> String {
+  render_ok(src, &HashMap::new(), &RenderContext::new())
+}
+
+pub fn assert_parse_err(src: &str, expected_sub: &str) {
+  let err = TemplateCompiler::new().compile(src).expect_err(&format!("expected parse error for `{src}`"));
+  match err {
+    TemplateError::Parse { message, .. } => assert!(message.contains(expected_sub), "expected `{expected_sub}` in `{message}` for `{src}`"),
+    other => panic!("expected Parse error containing `{expected_sub}`, got {other:?}"),
+  }
+}
+
 pub fn props<const N: usize>(entries: [(&str, TemplateValue); N]) -> HashMap<String, TemplateValue> {
   entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect()
 }
@@ -34,6 +52,13 @@ pub fn ctx_with_components<const N: usize>(entries: [(&str, &str); N]) -> Render
   let mut ctx = RenderContext::new();
   ctx.components = Arc::new(comps);
   ctx
+}
+
+pub struct DropSignal(pub Arc<AtomicBool>);
+impl Drop for DropSignal {
+  fn drop(&mut self) {
+    self.0.store(true, Ordering::Release);
+  }
 }
 
 pub async fn collect_stream<S, E>(stream: S) -> String
@@ -53,6 +78,28 @@ pub async fn render_all_modes(tpl: &CompiledTemplate, props: &HashMap<String, Te
   sync_html
 }
 
+pub fn register_templates(svc: &TemplateService, entries: &[(&str, &str)]) {
+  for &(path, src) in entries {
+    svc.register_template(path, src).unwrap();
+  }
+}
+
+pub fn insert_templates(cache: &mut TemplateCache, entries: &[(&str, &str)]) {
+  for &(path, src) in entries {
+    cache.compile_and_insert(path, src).unwrap();
+  }
+}
+
+pub fn scoped_service(parent: &cordis_core::Context, ns: &str) -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
+  let child = parent.extend().intercept::<TemplateService>(TemplateInterceptMeta { namespace: Some(ns.to_owned()) });
+  let svc = child.get_service::<TemplateService>().unwrap();
+  (child, svc)
+}
+
+pub fn call_path(svc: &cordis_core::Scoped<TemplateService>, path: &str) -> Result<TemplateResponse, TemplateError> {
+  svc.call(TemplateRequest { path: path.to_owned(), props: HashMap::new() })
+}
+
 pub async fn start_template_service() -> (cordis_core::Context, cordis_core::Scoped<TemplateService>) {
   let app = cordis_core::Context::new();
   let fiber = app.use_component(template_component()).unwrap();
@@ -67,7 +114,7 @@ pub struct TempDirGuard(std::path::PathBuf);
 #[cfg(not(target_arch = "wasm32"))]
 impl TempDirGuard {
   pub fn new(prefix: &str) -> Self {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::AtomicU64;
     use std::time::{SystemTime, UNIX_EPOCH};
     static NEXT_DIR: AtomicU64 = AtomicU64::new(1);
     let nonce = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
@@ -89,8 +136,40 @@ impl Drop for TempDirGuard {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+pub struct MemWatcherHarness {
+  pub fs_watcher: Arc<cordis_fs::Watcher>,
+  pub _tpl_watcher: cordis_template::TemplateWatcher,
+  pub events: Arc<std::sync::Mutex<Vec<cordis_template::TemplateWatchInvalidation>>>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl MemWatcherHarness {
+  pub fn new(root_url: &str, cache: Arc<std::sync::RwLock<TemplateCache>>) -> Self {
+    let fs_watcher = Arc::new(cordis_fs::Watcher::new(url::Url::parse(root_url).unwrap(), cordis_fs::WatchOptions { filter: None, debounce_ms: None }));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ev_ref = Arc::clone(&events);
+    let _tpl_watcher = cordis_template::TemplateWatcher::attach(
+      Arc::clone(&fs_watcher),
+      cache,
+      Some(Arc::new(move |inv| {
+        ev_ref.lock().unwrap().push(inv);
+      })),
+    );
+    Self { fs_watcher, _tpl_watcher, events }
+  }
+
+  pub fn emit(&self, event_url: &str, kind: cordis_fs::WatchEventKind) {
+    self.fs_watcher.emit_event(cordis_fs::WatchEvent { kind, url: url::Url::parse(event_url).unwrap() });
+  }
+
+  pub fn take_events(&self) -> Vec<cordis_template::TemplateWatchInvalidation> {
+    std::mem::take(&mut *self.events.lock().unwrap())
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn attach_ready_watcher(
-  fs: &cordis_fs::Fs, watch_url: url::Url, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>, on_inv: cordis_template::InvalidationListener, label: &str,
+  fs: &cordis_fs::Fs, watch_url: url::Url, cache: Arc<std::sync::RwLock<TemplateCache>>, on_inv: cordis_template::InvalidationListener, label: &str,
 ) -> cordis_template::TemplateWatcher {
   use std::sync::Mutex;
   use std::time::Duration;
@@ -191,4 +270,25 @@ pub async fn inject_stream(server: &cordis_server::Server, path: &str) -> (u16, 
     body.extend_from_slice(&chunk.expect("stream chunk ok"));
   }
   (resp.status, resp.headers, String::from_utf8(body).unwrap())
+}
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub fn decode_chunked_strict(mut raw: &[u8]) -> Result<Vec<u8>, String> {
+  let mut out = Vec::new();
+  loop {
+    let Some(pos) = raw.windows(2).position(|w| w == b"\r\n") else {
+      return Err("missing chunk size CRLF".into());
+    };
+    let size_line = std::str::from_utf8(&raw[..pos]).map_err(|_| "non-utf8 chunk size")?;
+    let size = usize::from_str_radix(size_line.split(';').next().unwrap_or("").trim(), 16).map_err(|_| format!("invalid chunk size `{size_line}`"))?;
+    raw = &raw[pos + 2..];
+    if size == 0 {
+      return if raw == b"\r\n" { Ok(out) } else { Err("missing final CRLF after zero chunk".into()) };
+    }
+    if raw.len() < size + 2 || &raw[size..size + 2] != b"\r\n" {
+      return Err("truncated chunk payload or missing trailing CRLF".into());
+    }
+    out.extend_from_slice(&raw[..size]);
+    raw = &raw[size + 2..];
+  }
 }
