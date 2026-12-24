@@ -22,11 +22,12 @@ pub enum LoggerType {
   Trace,
 }
 impl LoggerType {
-  const fn badge(self) -> char {
-    ['E', 'W', 'I', 'D', 'T'][self as usize]
-  }
-  const fn ansi_color(self) -> &'static str {
-    ["\x1b[1;31m", "\x1b[33m", "\x1b[32m", "\x1b[36m", "\x1b[90m"][self as usize]
+  const fn pretty_badge(self, ansi: bool) -> &'static str {
+    if ansi {
+      ["\x1b[1;31m[E]\x1b[0m ", "\x1b[33m[W]\x1b[0m ", "\x1b[32m[I]\x1b[0m ", "\x1b[36m[D]\x1b[0m ", "\x1b[90m[T]\x1b[0m "][self as usize]
+    } else {
+      ["[E] ", "[W] ", "[I] ", "[D] ", "[T] "][self as usize]
+    }
   }
 }
 
@@ -112,6 +113,9 @@ impl LogLevelFilter {
     self.targets.remove(target)
   }
   pub fn effective_level(&self, name: &str) -> Option<u8> {
+    if self.targets.is_empty() {
+      return self.default_level;
+    }
     lookup_prefix(&self.targets, name).or(self.default_level)
   }
 }
@@ -408,7 +412,12 @@ impl ExporterConfig {
     self
   }
   pub fn set_level_filter(&mut self, filter: &LogLevelFilter) {
-    self.levels = Self::default().with_level_filter(filter).levels.filter(|m| !m.is_empty());
+    let mut map = HashMap::with_capacity(filter.targets.len() + usize::from(filter.default_level.is_some()));
+    if let Some(d) = filter.default_level {
+      map.insert("default".into(), d);
+    }
+    map.extend(filter.targets().map(|(t, l)| (t.to_owned(), l)));
+    self.levels = (!map.is_empty()).then_some(map);
   }
   pub fn with_format(mut self, format: OutputFormat) -> Self {
     self.format = format;
@@ -423,7 +432,14 @@ impl ExporterConfig {
     self
   }
   pub fn effective_level(&self, name: &str, fallback: Option<u8>) -> u8 {
-    let lvl = self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| m.get("default").filter(|_| m.len() == 1).copied().or_else(|| lookup_prefix(m, name)).or_else(|| m.get("default").copied()));
+    let lvl = self.levels.as_ref().filter(|m| !m.is_empty()).and_then(|m| {
+      if m.len() == 1
+        && let Some(&d) = m.get("default")
+      {
+        return Some(d);
+      }
+      lookup_prefix(m, name).or_else(|| m.get("default").copied())
+    });
     lvl.or(fallback).unwrap_or(LoggerLevel::Info.as_u8())
   }
 }
@@ -457,7 +473,21 @@ impl ErrorSlot {
   }
 }
 
-type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, Arc<(AtomicU64, AtomicU64)>);
+#[derive(Clone, Copy)]
+enum LevelRule {
+  Fallback,
+  Static(u8),
+  Dynamic,
+}
+fn classify_levels(cfg: &ExporterConfig) -> LevelRule {
+  match cfg.levels.as_ref().filter(|m| !m.is_empty()) {
+    None => LevelRule::Fallback,
+    Some(m) if m.len() == 1 => m.get("default").copied().map_or(LevelRule::Dynamic, LevelRule::Static),
+    Some(_) => LevelRule::Dynamic,
+  }
+}
+
+type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, LevelRule, Arc<(AtomicU64, AtomicU64)>);
 type RegistryMeta = (u64, Option<u64>);
 const FAST_DYNAMIC: u16 = u16::MAX;
 
@@ -470,6 +500,17 @@ impl DispatchSnapshot {
   fn fallback(&self, name: &str, level_override: Option<u8>) -> Option<u8> {
     self.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override)
   }
+  fn entry_allows(&self, entry: &Entry, name: &str, level: u8, level_override: Option<u8>, fb_cache: &mut Option<Option<u8>>) -> bool {
+    let limit = match entry.3 {
+      LevelRule::Static(l) => l,
+      LevelRule::Fallback => fb_cache.get_or_insert_with(|| self.fallback(name, level_override)).unwrap_or(LoggerLevel::Info.as_u8()),
+      LevelRule::Dynamic => {
+        let fb = *fb_cache.get_or_insert_with(|| self.fallback(name, level_override));
+        entry.2.effective_level(name, fb)
+      }
+    };
+    level_allows(limit, level)
+  }
 }
 fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
   let info = LoggerLevel::Info.as_u8();
@@ -477,11 +518,11 @@ fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
   if snap.exporters.is_empty() {
     return u16::from(u8::MAX);
   }
-  let res = snap.exporters.iter().try_fold(None::<u8>, |acc, (_, _, cfg, _)| {
-    let t = match cfg.levels.as_ref().filter(|m| !m.is_empty()) {
-      None => env_u?,
-      Some(m) if m.len() == 1 => *m.get("default")?,
-      Some(_) => return None,
+  let res = snap.exporters.iter().try_fold(None::<u8>, |acc, (_, _, _, rule, _)| {
+    let t = match *rule {
+      LevelRule::Fallback => env_u?,
+      LevelRule::Static(l) => l,
+      LevelRule::Dynamic => return None,
     };
     Some(if t == u8::MAX { acc } else { Some(acc.map_or(t, |c| c.max(t))) })
   });
@@ -511,7 +552,7 @@ impl LoggerService {
     let env_filter = env_filter(|k| std::env::var(k).ok());
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
-    let snap = Arc::new(DispatchSnapshot { exporters: vec![(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default(), Arc::default())], env_filter });
+    let snap = Arc::new(DispatchSnapshot { exporters: vec![(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default(), LevelRule::Fallback, Arc::default())], env_filter });
     let fast = compute_fast_level(&snap);
     let inner = ServiceInner {
       fast_level: AtomicU16::new(fast),
@@ -546,10 +587,11 @@ impl LoggerService {
   }
   pub fn register_exporter(&self, exp: Arc<dyn Exporter>) -> u64 {
     let cfg = exp.config();
+    let rule = classify_levels(&cfg);
     self
       .update_snapshot(|reg, next| {
         reg.0 += 1;
-        next.exporters.push((reg.0, exp, cfg, Arc::default()));
+        next.exporters.push((reg.0, exp, cfg, rule, Arc::default()));
         Some(reg.0)
       })
       .unwrap_or(0)
@@ -590,8 +632,8 @@ impl LoggerService {
       return enabled;
     }
     let snap = self.snapshot();
-    let fb = snap.fallback(name, level_override);
-    snap.exporters.iter().any(|(_, _, cfg, _)| level_allows(cfg.effective_level(name, fb), level))
+    let mut fb_cache = None;
+    snap.exporters.iter().any(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache))
   }
   fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> Bindings) {
     let (kind, level, is_report) = meta;
@@ -602,14 +644,14 @@ impl LoggerService {
     if snap.exporters.is_empty() {
       return;
     }
-    let fb = snap.fallback(name, level_override);
-    let (mut args, mut msg, mut failures) = (Some(args), None::<Arc<Message>>, Vec::new());
+    let (mut fb_cache, mut args, mut msg, mut failures) = (None, Some(args), None::<Arc<Message>>, Vec::new());
     let mut mk = || {
       let msg_name = if shared_name.as_ref() == name { Arc::clone(shared_name) } else { Arc::from(name) };
       let sn = self.inner.seq.fetch_add(1, Ordering::Relaxed) + 1;
       Arc::new(Message { sn, ts: cordis_core::now_epoch_ms(), name: msg_name, kind, level, args: args.take().unwrap_or_default(), bindings: make_bindings() })
     };
-    for (_, exp, cfg, st) in snap.exporters.iter().filter(|(_, _, cfg, _)| level_allows(cfg.effective_level(name, fb), level)) {
+    for entry in snap.exporters.iter().filter(|e| snap.entry_allows(e, name, level, level_override, &mut fb_cache)) {
+      let (_, exp, cfg, _, st) = entry;
       let m = msg.get_or_insert_with(&mut mk);
       match exp.export_with_config(m, cfg) {
         Ok(()) if !is_report => {
@@ -669,7 +711,7 @@ macro_rules! impl_logger_levels {
 }
 impl Logger {
   pub fn child<K: Into<String>>(&self, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
-    Self { bindings: merge_bindings(&self.bindings, extra), ..self.clone() }
+    Self { name: self.name.clone(), level: self.level, bindings: merge_bindings(&self.bindings, extra), shared_name: Arc::clone(&self.shared_name), service: self.service.clone() }
   }
   pub fn is_enabled(&self, level: u8) -> bool {
     self.service.is_enabled(level, &self.name, self.level)
@@ -684,6 +726,23 @@ impl Logger {
   impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
 }
 
+const ASCII_CLASS: [u8; 256] = {
+  let mut t = [0u8; 256];
+  let mut i = 0usize;
+  while i < 256 {
+    t[i] = if i >= 0x80 {
+      3
+    } else if i == b'"' as usize || i == b'\\' as usize || i == 0x7F || (i < 0x20 && i != b'\t' as usize) {
+      2
+    } else if i == b' ' as usize || i == b'\t' as usize || i == b'=' as usize {
+      1
+    } else {
+      0
+    };
+    i += 1;
+  }
+  t
+};
 fn is_bidi_char(c: char) -> bool {
   matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
 }
@@ -693,12 +752,40 @@ fn is_pretty_unsafe_char(c: char) -> bool {
 fn is_pretty_quote_trigger(c: char) -> bool {
   c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c)
 }
+fn write_escaped_char(out: &mut impl fmt::Write, ch: char) {
+  let _ = match ch {
+    '"' => out.write_str("\\\""),
+    '\\' => out.write_str("\\\\"),
+    '\n' => out.write_str("\\n"),
+    '\r' => out.write_str("\\r"),
+    '\x1b' => out.write_str("\\x1b"),
+    c => write!(out, "\\u{{{:04x}}}", c as u32),
+  };
+}
+fn find_quote_trigger(input: &str) -> Option<usize> {
+  let bytes = input.as_bytes();
+  let mut i = 0;
+  while i < bytes.len() {
+    match ASCII_CLASS[bytes[i] as usize] {
+      0 => i += 1,
+      1 | 2 => return Some(i),
+      _ => {
+        let ch = input[i..].chars().next()?;
+        if is_pretty_quote_trigger(ch) {
+          return Some(i);
+        }
+        i += ch.len_utf8();
+      }
+    }
+  }
+  None
+}
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
   if input.is_empty() {
     let _ = out.write_str("\"\"");
     return;
   }
-  let Some(first) = input.char_indices().find_map(|(idx, c)| is_pretty_quote_trigger(c).then_some(idx)) else {
+  let Some(first) = find_quote_trigger(input) else {
     let _ = out.write_str(input);
     return;
   };
@@ -707,20 +794,32 @@ fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
     let _ = out.write_str(&input[..first]);
   }
   let tail = &input[first..];
-  let mut start = 0;
-  for (idx, ch) in tail.char_indices().filter(|&(_, c)| matches!(c, '"' | '\\') || is_pretty_unsafe_char(c)) {
-    if idx > start {
-      let _ = out.write_str(&tail[start..idx]);
+  let tbytes = tail.as_bytes();
+  let (mut start, mut i) = (0, 0);
+  while i < tbytes.len() {
+    match ASCII_CLASS[tbytes[i] as usize] {
+      0 | 1 => i += 1,
+      2 => {
+        if i > start {
+          let _ = out.write_str(&tail[start..i]);
+        }
+        write_escaped_char(out, tbytes[i] as char);
+        i += 1;
+        start = i;
+      }
+      _ => {
+        let ch = tail[i..].chars().next().unwrap_or('\u{FFFD}');
+        let next = i + ch.len_utf8();
+        if is_pretty_unsafe_char(ch) {
+          if i > start {
+            let _ = out.write_str(&tail[start..i]);
+          }
+          write_escaped_char(out, ch);
+          start = next;
+        }
+        i = next;
+      }
     }
-    let _ = match ch {
-      '"' => out.write_str("\\\""),
-      '\\' => out.write_str("\\\\"),
-      '\n' => out.write_str("\\n"),
-      '\r' => out.write_str("\\r"),
-      '\x1b' => out.write_str("\\x1b"),
-      c => write!(out, "\\u{{{:04x}}}", c as u32),
-    };
-    start = idx + ch.len_utf8();
   }
   if start < tail.len() {
     let _ = out.write_str(&tail[start..]);
@@ -813,31 +912,74 @@ mod json_wire {
     }
   }
 }
+fn write_u64(out: &mut impl fmt::Write, mut n: u64) {
+  let mut buf = [0u8; 20];
+  let mut i = 20;
+  loop {
+    i -= 1;
+    buf[i] = b'0' + (n % 10) as u8;
+    n /= 10;
+    if n == 0 {
+      break;
+    }
+  }
+  let _ = out.write_str(std::str::from_utf8(&buf[i..]).unwrap_or_default());
+}
 fn write_val(out: &mut impl fmt::Write, v: &LogValue) {
-  if let LogValue::String(s) = v {
-    push_sanitized(out, s);
-  } else {
-    let _ = write!(out, "{v}");
+  match v {
+    LogValue::String(s) => push_sanitized(out, s),
+    LogValue::Int(n) => {
+      if *n < 0 {
+        let _ = out.write_char('-');
+      }
+      write_u64(out, n.unsigned_abs());
+    }
+    LogValue::Uint(n) => write_u64(out, *n),
+    LogValue::Float(n) => {
+      let _ = write!(out, "{n}");
+    }
+    LogValue::Bool(b) => {
+      let _ = out.write_str(if *b { "true" } else { "false" });
+    }
+    LogValue::Null => {
+      let _ = out.write_str("null");
+    }
   }
 }
 fn write_pretty(out: &mut impl fmt::Write, msg: &Message, timestamps: bool, ansi: bool) {
   if timestamps {
-    let day_ms = msg.ts % 86_400_000;
-    let h = day_ms / 3_600_000;
-    let m = (day_ms / 60_000) % 60;
-    let s = (day_ms / 1_000) % 60;
+    let day_ms = (msg.ts % 86_400_000) as u32;
+    let secs = day_ms / 1_000;
     let ms = day_ms % 1_000;
+    let h = secs / 3_600;
+    let rem = secs % 3_600;
+    let m = rem / 60;
+    let s = rem % 60;
+    let ts_buf = [
+      b'0' + (h / 10) as u8,
+      b'0' + (h % 10) as u8,
+      b':',
+      b'0' + (m / 10) as u8,
+      b'0' + (m % 10) as u8,
+      b':',
+      b'0' + (s / 10) as u8,
+      b'0' + (s % 10) as u8,
+      b'.',
+      b'0' + (ms / 100) as u8,
+      b'0' + ((ms / 10) % 10) as u8,
+      b'0' + (ms % 10) as u8,
+      b' ',
+    ];
+    let ts = std::str::from_utf8(&ts_buf).unwrap_or_default();
     if ansi {
-      let _ = write!(out, "\x1b[2m{h:02}:{m:02}:{s:02}.{ms:03}\x1b[0m ");
+      let _ = out.write_str("\x1b[2m");
+      let _ = out.write_str(&ts[..12]);
+      let _ = out.write_str("\x1b[0m ");
     } else {
-      let _ = write!(out, "{h:02}:{m:02}:{s:02}.{ms:03} ");
+      let _ = out.write_str(ts);
     }
   }
-  if ansi {
-    let _ = write!(out, "{}[{}]\x1b[0m ", msg.kind.ansi_color(), msg.kind.badge());
-  } else {
-    let _ = write!(out, "[{}] ", msg.kind.badge());
-  }
+  let _ = out.write_str(msg.kind.pretty_badge(ansi));
   push_sanitized(out, &msg.name);
   let _ = out.write_char(' ');
   for (i, arg) in msg.args.iter().enumerate() {
@@ -857,7 +999,7 @@ pub fn render_pretty(msg: &Message) -> String {
   render_pretty_with(msg, true, false)
 }
 pub fn render_pretty_with(msg: &Message, timestamps: bool, ansi: bool) -> String {
-  let mut line = String::new();
+  let mut line = String::with_capacity(64 + msg.name.len() + msg.args.len() * 16);
   write_pretty(&mut line, msg, timestamps, ansi);
   line
 }
@@ -960,6 +1102,9 @@ macro_rules! impl_sink_exporter {
       fn export(&self, msg: &Message) -> Result<(), String> {
         self.write_record(&Arc::new(msg.clone()), FormatOptions::from_config(&self.config))
       }
+      fn export_shared(&self, msg: &Arc<Message>) -> Result<(), String> {
+        self.write_record(msg, FormatOptions::from_config(&self.config))
+      }
       fn export_with_config(&self, msg: &Arc<Message>, config: &ExporterConfig) -> Result<(), String> {
         self.write_record(msg, FormatOptions::from_config(config))
       }
@@ -1050,7 +1195,6 @@ mod native {
             }
             on_flush(&mut state, false);
           }
-          on_flush(&mut state, false);
         })
         .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { tx, join: Mutex::new(Some(handle)) })
@@ -1165,7 +1309,9 @@ mod native {
       }
       match &self.0 {
         ConsoleBackendInner::Stdio { wrote } => {
-          wrote.store(true, Ordering::Release);
+          if !wrote.load(Ordering::Relaxed) {
+            wrote.store(true, Ordering::Release);
+          }
           send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
         }
         ConsoleBackendInner::Custom { state, init } => {
@@ -1398,13 +1544,22 @@ mod native {
           (state, false),
           move |(state, dirty), msg, opts, (), scratch| {
             let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| {
-              let (bytes, msg_day) = (&scratch.buf, msg.ts / DAY_MS);
+              let bytes = &scratch.buf;
               let rec_len = bytes.len() as u64;
-              let rotate = match rotation {
-                RotationPolicy::None => false,
-                RotationPolicy::Daily => state.day_crossed(msg_day),
-                RotationPolicy::Size(l) => state.size > 0 && state.size.saturating_add(rec_len) > l,
-                RotationPolicy::DailyOrSize(l) => state.day_crossed(msg_day) || (state.size > 0 && state.size.saturating_add(rec_len) > l),
+              let (rotate, msg_day) = match rotation {
+                RotationPolicy::None => (false, 0),
+                RotationPolicy::Daily => {
+                  let d = msg.ts / DAY_MS;
+                  (state.day_crossed(d), d)
+                }
+                RotationPolicy::Size(l) => {
+                  let r = state.size > 0 && state.size.saturating_add(rec_len) > l;
+                  (r, if r { msg.ts / DAY_MS } else { 0 })
+                }
+                RotationPolicy::DailyOrSize(l) => {
+                  let d = msg.ts / DAY_MS;
+                  (state.day_crossed(d) || (state.size > 0 && state.size.saturating_add(rec_len) > l), d)
+                }
               };
               let prune_limit = if rotate {
                 let archive_day = state.day.unwrap_or(msg_day);
