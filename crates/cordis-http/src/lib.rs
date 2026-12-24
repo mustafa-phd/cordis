@@ -40,10 +40,7 @@ const AUTO_ACCEPT_ENCODING: &str = "identity";
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
 
-pub use cordis_package_wasm::wire::services::http::is_valid_http_token;
-pub fn is_valid_http_field_value(s: &str) -> bool {
-  s.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
-}
+pub use cordis_package_wasm::wire::services::http::{is_valid_http_field_value, is_valid_http_token};
 pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
   if is_valid_http_field_value(v) {
     return Cow::Borrowed(v);
