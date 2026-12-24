@@ -935,27 +935,29 @@ async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
   }
   write_wasm_atomic(&wasm_path, &build_static_plugin_wasm(&v2, b"e2"));
 
-  let (saw_full_reload, saw_plugin_reloaded) = tokio::time::timeout(Duration::from_secs(5), async {
-    let mut full = false;
-    let mut reloaded = false;
-    while !(full && reloaded) {
+  let events = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut seen = Vec::new();
+    loop {
       match rx.recv().await {
-        Ok(env) => match env.event {
-          ReloadEvent::FullReload { .. } => full = true,
-          ReloadEvent::Reloaded { .. } => reloaded = true,
-          _ => {}
-        },
+        Ok(env) => {
+          let is_full = matches!(env.event, ReloadEvent::FullReload { .. });
+          seen.push(env.event);
+          if is_full {
+            break;
+          }
+        }
         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
         Err(_) => break,
       }
     }
-    (full, reloaded)
+    seen
   })
   .await
   .expect("overflow recovery should complete within timeout");
 
-  assert!(saw_full_reload, "expected ReloadEvent::FullReload on watch queue overflow");
-  assert!(saw_plugin_reloaded, "expected registered .wasm plugin to reload during overflow recovery sweep");
+  let reloaded_idx = events.iter().position(|e| matches!(e, ReloadEvent::Reloaded { .. })).unwrap_or_else(|| panic!("expected ReloadEvent::Reloaded before FullReload, got: {events:?}"));
+  let full_reload_idx = events.iter().position(|e| matches!(e, ReloadEvent::FullReload { .. })).unwrap_or_else(|| panic!("expected ReloadEvent::FullReload on watch queue overflow, got: {events:?}"));
+  assert!(reloaded_idx < full_reload_idx, "expected plugin Reloaded (idx {reloaded_idx}) strictly before FullReload (idx {full_reload_idx}), got: {events:?}");
 
   hmr.dispose();
 }

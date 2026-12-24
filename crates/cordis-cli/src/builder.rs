@@ -767,13 +767,13 @@ pub mod hmr {
           let h = WasmHmr { inner };
           let _g = h.inner.reload_lock.lock().await;
           if batch.overflowed {
-            h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
             let mut keys: Vec<PathBuf> = lock(&h.inner.plugins).keys().cloned().collect();
             keys.sort();
             for p in keys {
               let ev = h.reload_one(&p, false).await;
               h.publish_event(ev);
             }
+            h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
           } else {
             #[cfg(feature = "template")]
             let mut template_paths: Vec<PathBuf> = Vec::new();
@@ -1873,6 +1873,12 @@ mod build_impl {
   }
 
   #[cfg(feature = "hmr")]
+  async fn sync_hmr_wasm_plugins_async(hmr: &WasmHmr, plugins: &crate::runtime::include::WasmPluginTable) {
+    let (hmr, plugins) = (hmr.clone(), plugins.clone());
+    let _ = tokio::task::spawn_blocking(move || sync_hmr_wasm_plugins(&hmr, &plugins)).await;
+  }
+
+  #[cfg(feature = "hmr")]
   pub fn format_hmr_reload_event(event: &ReloadEvent) -> Option<(bool, String)> {
     match event {
       ReloadEvent::Reloaded { path, plugin_name, replaced_fibers } => Some((false, format!("HMR reloaded {plugin_name} ({path}, {replaced_fibers} fiber(s))"))),
@@ -2055,7 +2061,8 @@ mod build_impl {
       == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
   }
 
-  fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
+  #[doc(hidden)]
+  pub fn diff_plugin_specs(prev: &[ResolvedPluginBuild], next: &[ResolvedPluginBuild]) -> (bool, Vec<ResolvedPluginBuild>) {
     let changed: Vec<ResolvedPluginBuild> = next.iter().filter(|ns| !prev.iter().any(|ps| plugin_build_eq(ps, ns))).cloned().collect();
     (prev.len() != next.len() || !changed.is_empty(), changed)
   }
@@ -2176,7 +2183,8 @@ mod build_impl {
     run_dev_with_shutdown_and_cli_env_and_output(opts, env, CliOutputOptions::default(), shutdown).await
   }
 
-  async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
+  #[doc(hidden)]
+  pub async fn run_dev_with_shutdown_and_cli_env_and_output(mut opts: DevOptions, env: &CliEnvResult, output: CliOutputOptions, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
       return Err(bmsg(format!("`--hmr-port {}` requires the `hmr` feature, which is not enabled in this build; rebuild with `--features hmr` or `--features full-services`", opts.hmr_port)));
@@ -2283,13 +2291,15 @@ mod build_impl {
     let svc = build_logger(&opts.config).map_err(bmsg)?;
     let rt = NativeRuntime::boot_with_preloaded_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, Some(env), &extra_trust_keys).await.map_err(bmsg)?;
     #[cfg(feature = "hmr")]
-    let hmr = (!opts.no_hmr).then(|| {
+    let hmr = if !opts.no_hmr {
       let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
       #[cfg(feature = "template")]
       hmr.bind_template_registry(rt.template_services());
-      sync_hmr_wasm_plugins(&hmr, &rt.include().wasm_plugins());
-      hmr
-    });
+      sync_hmr_wasm_plugins_async(&hmr, &rt.include().wasm_plugins()).await;
+      Some(hmr)
+    } else {
+      None
+    };
     #[cfg(feature = "hmr")]
     let hmr_server = if let Some(ref hmr) = hmr {
       let raw_dirs: Vec<PathBuf> = std::iter::once(parent_dir_or_dot(Path::new(&opts.config.path)).to_path_buf())
@@ -2432,7 +2442,7 @@ mod build_impl {
                 }
               }
               if !rebuilt.is_empty() {
-                sync_hmr_wasm_plugins(hmr_bg, &include_bg.wasm_plugins());
+                sync_hmr_wasm_plugins_async(hmr_bg, &include_bg.wasm_plugins()).await;
                 log_hmr_reload_events(&hmr_bg.reload_paths(&rebuilt).await, output);
               }
             }

@@ -13,7 +13,6 @@ runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
   "cordis-fs/local",
-  "cordis-fs/memory",
   "dep:cordis-logger",
   "dep:cordis-spec",
   "dep:cordis-package-wasm",
@@ -34,7 +33,7 @@ http = ["runtime", "dep:cordis-http", "cordis-package-wasm/bridge-http"]
 timer = ["runtime", "dep:cordis-timer", "cordis-package-wasm/bridge-timer"]
 ssr = ["runtime", "dep:cordis-ssr", "cordis-package-wasm/bridge-ssr"]
 template = ["runtime", "dep:cordis-template", "ssr", "cordis-package-wasm/bridge-template"]
-hmr = ["runtime", "dep:cordis-server", "dep:ntex", "cordis-package-wasm/bridge-server"]
+hmr = ["runtime", "dep:cordis-server", "cordis-package-wasm/bridge-server"]
 
 [[bin]]
 name = "cordis"
@@ -57,7 +56,6 @@ cordis-template = { path = "../cordis-template", optional = true }
 cordis-timer = { path = "../cordis-timer", optional = true }
 futures-util = { workspace = true, optional = true }
 getrandom = { workspace = true, optional = true }
-ntex = { workspace = true, features = ["tokio"], optional = true }
 postcard = { workspace = true, optional = true }
 saphyr-parser = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
@@ -76,12 +74,12 @@ toml = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
+cordis-fs = { path = "../cordis-fs", features = ["memory"] }
 postcard = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 cordis-package-sdk = { path = "../cordis-package-sdk", default-features = false }
-ntex = { workspace = true, features = ["tokio"] }
 tokio = { workspace = true, features = ["test-util"] }
 wat = "1"
 
