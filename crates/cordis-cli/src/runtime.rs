@@ -633,63 +633,10 @@ pub mod config {
       .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from))
   }
 
-  pub(super) struct UntaggedConfigValue(pub(super) ConfigValue);
-
-  impl<'de> serde::Deserialize<'de> for UntaggedConfigValue {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-      struct Visitor;
-      impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = UntaggedConfigValue;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-          f.write_str("any config value")
-        }
-        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Null))
-        }
-        fn visit_none<E: serde::de::Error>(self) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Null))
-        }
-        fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Bool(v)))
-        }
-        fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Int(v)))
-        }
-        fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Int(i64::try_from(v).unwrap_or(i64::MAX))))
-        }
-        fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::Float(v)))
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::String(v.to_owned())))
-        }
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-          Ok(UntaggedConfigValue(ConfigValue::String(v)))
-        }
-        fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-          let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0));
-          while let Some(v) = seq.next_element::<UntaggedConfigValue>()? {
-            items.push(v.0);
-          }
-          Ok(UntaggedConfigValue(ConfigValue::Array(items)))
-        }
-        fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-          let mut entries = Vec::with_capacity(map.size_hint().unwrap_or(0));
-          while let Some((k, v)) = map.next_entry::<String, UntaggedConfigValue>()? {
-            entries.push((k, v.0));
-          }
-          Ok(UntaggedConfigValue(ConfigValue::object(entries)))
-        }
-      }
-      deserializer.deserialize_any(Visitor)
-    }
-  }
-
   /// Parses a CLI `--config key=value` value using `serde_json::from_str` with fallback to
   /// [`crate::runtime::include::coerce_env_scalar`].
   pub fn parse_cli_config_value(raw: &str) -> ConfigValue {
-    serde_json::from_str::<UntaggedConfigValue>(raw).map(|v| v.0).unwrap_or_else(|_| crate::runtime::include::coerce_env_scalar(raw))
+    serde_json::from_str::<cordis_spec::UntaggedConfigValue>(raw).map(|v| v.0).unwrap_or_else(|_| crate::runtime::include::coerce_env_scalar(raw))
   }
 
   /// Rejects group/world-readable (`0o077`) secret key file permissions on Unix.
@@ -3930,7 +3877,7 @@ pub mod include {
         #[serde(default)]
         secret: bool,
         #[serde(default)]
-        default: Option<crate::runtime::config::UntaggedConfigValue>,
+        default: Option<cordis_spec::UntaggedConfigValue>,
       }
 
       #[derive(serde::Deserialize)]
@@ -4179,7 +4126,6 @@ pub mod include {
       #[derive(Clone)]
       pub struct ActiveWasmPlugin {
         pub path: PathBuf,
-        pub specifier: String,
         pub component: Component,
         pub manifest: Arc<WasmPluginManifest>,
         pub observer: WasmPluginObserver,
@@ -4397,11 +4343,11 @@ pub mod include {
         let manifest = Arc::new(manifest);
         let preloaded_manifest = decl.spec_id().and_then(|id| wasm.preloaded_manifests.get(id)).cloned();
         let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject.clone());
-        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone()));
+        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), inject.clone(), preloaded_manifest, decl_inject, wasm.base_dir.clone()));
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_cfg| {
           let shared = Arc::clone(&shared);
           Box::pin(async move {
-            let (path, manifest, loader, table, spec, child_inject, preloaded_manifest, decl_inject, base_dir) = &*shared;
+            let (path, manifest, loader, table, child_inject, preloaded_manifest, decl_inject, base_dir) = &*shared;
             let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
             if is_decl_disabled(&cur) {
               return Ok(EffectOutput::None);
@@ -4418,7 +4364,7 @@ pub mod include {
             child.await_active().await?;
             let fid = ctx.fiber().id();
             let reload_context = Some(WasmDeclReloadContext { decl: (*cur).clone(), preloaded_manifest: preloaded_manifest.clone(), decl_inject: decl_inject.clone(), base_dir: base_dir.clone() });
-            table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), specifier: spec.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id, reload_context });
+            table.record_for_fiber(fid, ActiveWasmPlugin { path: path.clone(), component, manifest: Arc::clone(manifest), observer, digest, signer_key_id, reload_context });
             let tbl = table.clone();
             Ok(EffectOutput::async_disposer(move || {
               Box::pin(async move {
@@ -5467,7 +5413,7 @@ pub mod diagnostics {
       use std::path::{Path, PathBuf};
 
       use cordis_integrity::codec::PostcardCodec;
-      use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey};
+      use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, Zeroizing};
       use cordis_package_wasm::{WasmSignatureEnvelope, decode_postcard, encode_postcard, validate_wasm_component_header};
       use serde::{Deserialize, Serialize};
 
@@ -5482,46 +5428,10 @@ pub mod diagnostics {
 
       const SECRET_KEY_FILE_VERSION: u16 = 1;
 
-      fn wipe_bytes(buf: &mut [u8]) {
-        buf.fill(0);
-        std::hint::black_box(buf);
-        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
-      }
-
-      struct SecretBytes(Vec<u8>);
-
-      impl SecretBytes {
-        fn new(bytes: Vec<u8>) -> Self {
-          Self(bytes)
-        }
-      }
-
-      impl std::ops::Deref for SecretBytes {
-        type Target = [u8];
-
-        fn deref(&self) -> &Self::Target {
-          &self.0
-        }
-      }
-
-      impl Drop for SecretBytes {
-        fn drop(&mut self) {
-          wipe_bytes(&mut self.0);
-        }
-      }
-
       #[derive(Serialize, Deserialize)]
       struct SecretKeyFileEnvelope {
         version: u16,
-        secret_key_bytes: Vec<u8>,
-      }
-
-      impl Drop for SecretKeyFileEnvelope {
-        fn drop(&mut self) {
-          self.version = 0;
-          std::hint::black_box(&mut self.version);
-          wipe_bytes(&mut self.secret_key_bytes);
-        }
+        secret_key_bytes: Zeroizing<Vec<u8>>,
       }
 
       macro_rules! impl_disp {
@@ -5617,7 +5527,7 @@ pub mod diagnostics {
         Ok(b)
       }
 
-      fn decode_secret_key(b: &SecretBytes, p: &Path) -> Result<MlDsa65SecretKey, String> {
+      fn decode_secret_key(b: &Zeroizing<Vec<u8>>, p: &Path) -> Result<MlDsa65SecretKey, String> {
         if b.len() == ML_DSA_65_SECRET_KEY_LEN {
           return MlDsa65SecretKey::try_from_slice(b).map_err(|e| em("invalid raw secret key", e));
         }
@@ -5629,20 +5539,20 @@ pub mod diagnostics {
       }
 
       pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
-        decode_secret_key(&SecretBytes::new(read_bounded_bytes(p, MAX_KEY_FILE_BYTES).map_err(|e| em("read secret key", e))?), p)
+        decode_secret_key(&Zeroizing::new(read_bounded_bytes(p, MAX_KEY_FILE_BYTES).map_err(|e| em("read secret key", e))?), p)
       }
 
       pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
         let raw = read_bounded_bytes_async(p, MAX_KEY_FILE_BYTES).await.map_err(|e| em("read secret key", e))?;
-        decode_secret_key(&SecretBytes::new(raw), p)
+        decode_secret_key(&Zeroizing::new(raw), p)
       }
 
       pub fn run_keygen(o: &KeygenOptions) -> Result<KeygenOutput, String> {
         let (sk_p, pk_p) = (PathBuf::from(&o.out_secret), PathBuf::from(&o.out_public));
         let kp = MlDsa65Keypair::generate().map_err(|e| em("keygen failed", e))?;
         let key_id = kp.public_key().key_id();
-        let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: kp.secret_key().try_to_bytes().map_err(|e| em("encode secret key", e))?.to_vec() };
-        let sk_b = SecretBytes::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
+        let env = SecretKeyFileEnvelope { version: SECRET_KEY_FILE_VERSION, secret_key_bytes: Zeroizing::new(kp.secret_key().try_to_bytes().map_err(|e| em("encode secret key", e))?.to_vec()) };
+        let sk_b = Zeroizing::new(encode_postcard(&env).map_err(|e| em("encode secret key", e))?);
         let pk_b = kp.public_key().to_postcard().map_err(|e| em("encode public key", e))?;
         write_file_atomic_with_mode(&sk_p, &sk_b, 0o600, "secret key", o.force)?;
         if let Err(err) = write_file_atomic_with_mode(&pk_p, &pk_b, 0o644, "public key", o.force) {
@@ -6423,17 +6333,18 @@ pub mod worker {
         }
       }
 
-      /// Shared debounced `tokio::select!` watch loop used by `builder`, `worker`, and `hmr`.
+      /// Pulls the next debounced [`WatchBatch`] from `rx`, returning `None` when `rx` closes.
       ///
-      /// Invokes `on_batch` for each debounced [`WatchBatch`]. Returning `false` from `on_batch`
-      /// or closing `rx` exits the loop cleanly.
-      pub async fn run_debounced_channel_loop<T, F, Fut>(mut rx: tokio::sync::mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F)
+      /// Cancellation-safe: if dropped while awaiting inside `tokio::select!`, any items already
+      /// received remain buffered inside `deb` for subsequent polls.
+      pub async fn next_debounced_batch<T>(rx: &mut tokio::sync::mpsc::Receiver<T>, overflow: &AtomicBool, deb: &mut WatchDebouncer<T>) -> Option<WatchBatch<T>>
       where
         T: Eq + Hash,
-        F: FnMut(WatchBatch<T>) -> Fut,
-        Fut: Future<Output = bool>,
       {
         loop {
+          if overflow.swap(false, Ordering::AcqRel) {
+            deb.mark_overflow(Instant::now());
+          }
           tokio::select! {
             biased;
             _ = async {
@@ -6451,9 +6362,7 @@ pub mod worker {
                 if overflow.swap(false, Ordering::AcqRel) {
                   batch.overflowed = true;
                 }
-                if !on_batch(batch).await {
-                  break;
-                }
+                return Some(batch);
               }
             }
             maybe_item = rx.recv() => {
@@ -6465,9 +6374,26 @@ pub mod worker {
                     deb.mark_overflow(now);
                   }
                 }
-                None => break,
+                None => return None,
               }
             }
+          }
+        }
+      }
+
+      /// Shared debounced `tokio::select!` watch loop used by `builder`, `worker`, and `hmr`.
+      ///
+      /// Invokes `on_batch` for each debounced [`WatchBatch`]. Returning `false` from `on_batch`
+      /// or closing `rx` exits the loop cleanly.
+      pub async fn run_debounced_channel_loop<T, F, Fut>(mut rx: tokio::sync::mpsc::Receiver<T>, overflow: Arc<AtomicBool>, mut deb: WatchDebouncer<T>, mut on_batch: F)
+      where
+        T: Eq + Hash,
+        F: FnMut(WatchBatch<T>) -> Fut,
+        Fut: Future<Output = bool>,
+      {
+        while let Some(batch) = next_debounced_batch(&mut rx, &overflow, &mut deb).await {
+          if !on_batch(batch).await {
+            break;
           }
         }
       }
@@ -6816,8 +6742,6 @@ pub mod worker {
 
       pub struct RegisteredWasmBridges {
         pub live_env: LiveEnvMap,
-        pub kv: wasm_bridges::KvStore,
-        pub variables: wasm_bridges::VariablesStore,
         pub route_registry: wasm_bridges::ServerRouteRegistry,
         #[cfg(feature = "http")]
         pub http_bridge: LateBindingHttpBridge,
@@ -6862,8 +6786,8 @@ pub mod worker {
         let er = Arc::clone(&live_env);
         let env_svc = wasm_bridges::env_rpc_service_with_keys(allow, move |k| read(&er).get(k).cloned());
         pn(ctx, wasm::SERVICE_ENV, env_svc)?;
-        pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv.clone()))?;
-        pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables.clone()))?;
+        pn(ctx, wasm::SERVICE_KV, wasm_bridges::kv_rpc_service(kv))?;
+        pn(ctx, wasm::SERVICE_VARIABLES, wasm_bridges::variables_rpc_service(variables))?;
         #[cfg(feature = "server")]
         pn(ctx, wasm::SERVICE_SERVER, wasm_bridges::server_rpc_service(route_registry.clone()))?;
         #[cfg(feature = "timer")]
@@ -6883,8 +6807,6 @@ pub mod worker {
 
         Ok(RegisteredWasmBridges {
           live_env,
-          kv,
-          variables,
           route_registry,
           #[cfg(feature = "http")]
           http_bridge,
@@ -6915,18 +6837,6 @@ pub mod worker {
             })
           }))
           .with_name(name),
-        );
-      }
-
-      #[allow(clippy::too_many_arguments)]
-      pub fn register_builtin_components(
-        map: &ComponentMap, fs: Fs, logger: Logger, base_dir: Option<PathBuf>, env_map: Option<Arc<BTreeMap<String, String>>>, route_registry: wasm_bridges::ServerRouteRegistry,
-        allow_loopback_http: bool, #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
-      ) {
-        register_builtin_components_with_wasm_loader(
-          map, fs, logger, base_dir, env_map, route_registry, allow_loopback_http, None, None, #[cfg(feature = "template")]
-          None, #[cfg(feature = "http")]
-          http_bridge,
         );
       }
 

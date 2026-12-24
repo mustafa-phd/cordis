@@ -2318,8 +2318,6 @@ pub mod env {
   #[cfg(feature = "runtime")]
   pub mod loader {
     #[cfg(not(target_arch = "wasm32"))]
-    use std::cell::RefCell;
-    #[cfg(not(target_arch = "wasm32"))]
     use std::collections::BTreeMap;
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2333,21 +2331,6 @@ pub mod env {
       pub loaded: LoadedEnv,
       pub disabled: bool,
       pub mode: String,
-      pub loaded_files: Vec<String>,
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    struct TrackingReader<'a> {
-      inner: &'a dyn FileReader,
-      files: RefCell<Vec<String>>,
-    }
-    #[cfg(not(target_arch = "wasm32"))]
-    impl FileReader for TrackingReader<'_> {
-      fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
-        let content = self.inner.read_to_string(path)?;
-        self.files.borrow_mut().push(path.to_string());
-        Ok(content)
-      }
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -2385,14 +2368,13 @@ pub mod env {
       if opts.no_env {
         let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
         let loaded = LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources };
-        return Ok(CliEnvResult { loaded, disabled: true, mode, loaded_files: Vec::new() });
+        return Ok(CliEnvResult { loaded, disabled: true, mode });
       }
       let explicit = !opts.env_files.is_empty();
       let files = resolve_cli_env_files(opts, penv)?;
       let cfg = build_env_config(opts);
-      let tracker = TrackingReader { inner: reader, files: RefCell::new(Vec::new()) };
-      let loaded = load_env_from_files(&tracker, penv, &files, explicit, &cfg)?;
-      Ok(CliEnvResult { loaded, disabled: false, mode, loaded_files: tracker.files.into_inner() })
+      let loaded = load_env_from_files(reader, penv, &files, explicit, &cfg)?;
+      Ok(CliEnvResult { loaded, disabled: false, mode })
     }
 
     #[cfg(not(target_arch = "wasm32"))]
