@@ -3747,4 +3747,259 @@ mod hardening_and_perf {
 
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn pinned_direct_distinct_ips_never_share_sockets() {
+    use cordis_http::{FetchInit, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+    use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+    use tokio::net::TcpListener;
+    use url::Url;
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let spawn_on_ip = |ip: Ipv4Addr, body: &'static [u8]| async move {
+      let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(ip), 0)).await.unwrap();
+      let addr = listener.local_addr().unwrap();
+      let conns = Arc::new(AtomicUsize::new(0));
+      let reqs = Arc::new(AtomicUsize::new(0));
+      let (conns_c, reqs_c) = (Arc::clone(&conns), Arc::clone(&reqs));
+      let handle = tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+          conns_c.fetch_add(1, Ordering::SeqCst);
+          let reqs_h = Arc::clone(&reqs_c);
+          tokio::spawn(async move {
+            let mut leftover = Vec::new();
+            while read_http_request(&mut sock, &mut leftover).await.is_some() {
+              reqs_h.fetch_add(1, Ordering::SeqCst);
+              if crate::common::write_http_ok(&mut sock, body, true).await.is_err() {
+                break;
+              }
+            }
+          });
+        }
+      });
+      (addr, conns, reqs, handle)
+    };
+
+    let (addr_a, conns_a, reqs_a, h_a) = spawn_on_ip(Ipv4Addr::new(127, 0, 0, 1), b"ip-a").await;
+    let (addr_b, conns_b, reqs_b, h_b) = spawn_on_ip(Ipv4Addr::new(127, 0, 0, 2), b"ip-b").await;
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let url = Url::parse(&format!("http://pinned-ip.cordis.invalid:{}/probe", addr_a.port())).unwrap();
+
+    for (addr, expected) in [(addr_a, "ip-a"), (addr_b, "ip-b"), (addr_a, "ip-a"), (addr_b, "ip-b")] {
+      let resp = transport.fetch(url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), pinned_addrs: Some(vec![addr]), ..FetchInit::default() }).await.unwrap();
+      assert_eq!(resp.text().await.unwrap(), expected);
+    }
+
+    assert_eq!((conns_a.load(Ordering::SeqCst), reqs_a.load(Ordering::SeqCst)), (1, 2));
+    assert_eq!((conns_b.load(Ordering::SeqCst), reqs_b.load(Ordering::SeqCst)), (1, 2));
+    transport.close();
+    h_a.abort();
+    h_b.abort();
+  }
+
+  #[tokio::test]
+  async fn external_ntex_worker_local_pools_evict_on_close_and_drop() {
+    use cordis_http::{FetchInit, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+    use url::Url;
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let server = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      while read_http_request(&mut sock, &mut leftover).await.is_some() {
+        if crate::common::write_http_ok(&mut sock, b"ok", true).await.is_err() {
+          break;
+        }
+      }
+    })
+    .await;
+    let url = Url::parse(&server.url_for("/pool")).unwrap();
+
+    tokio::task::spawn_blocking(move || {
+      ntex::rt::System::new("ext-worker-evict", ntex::rt::DefaultRuntime).block_on(async move {
+        assert_eq!(NtexHttpTransport::local_pool_count(), 0);
+
+        let t1 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+        let resp = t1.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
+        t1.close();
+        assert_eq!(NtexHttpTransport::local_pool_count(), 0, "close() must evict external ntex worker pool immediately");
+
+        let t2 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+        let resp = t2.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
+        drop(t2);
+        assert_eq!(NtexHttpTransport::local_pool_count(), 0, "drop() on external ntex worker must evict local pool immediately");
+
+        let t3 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+        let resp = t3.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
+        std::thread::spawn(move || drop(t3)).join().unwrap();
+
+        let t4 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+        let resp = t4.fetch(url, FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
+        assert_eq!(resp.text().await.unwrap(), "ok");
+        assert_eq!(NtexHttpTransport::local_pool_count(), 1, "cross-thread dropped transport must be evicted on next local_worker_env lookup");
+        drop(t4);
+        assert_eq!(NtexHttpTransport::local_pool_count(), 0);
+      });
+    })
+    .await
+    .unwrap();
+  }
+
+  #[tokio::test]
+  async fn shared_headers_timeout_bounds_multi_addr_and_stale_disconnect_retry() {
+    use cordis_http::{FetchInit, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+    use std::time::Instant;
+    use url::Url;
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let req_idx_srv = Arc::clone(&req_idx);
+    let srv_stale_then_stall = spawn_raw_server(move |mut sock| {
+      let idx = Arc::clone(&req_idx_srv);
+      async move {
+        let mut leftover = Vec::new();
+        while read_http_request(&mut sock, &mut leftover).await.is_some() {
+          match idx.fetch_add(1, Ordering::SeqCst) {
+            0 => {
+              let _ = crate::common::write_http_ok(&mut sock, b"warm", true).await;
+            }
+            1 => {
+              // Close idle/in-flight keep-alive socket abruptly to trigger stale-disconnect retry.
+              return;
+            }
+            _ => {
+              std::future::pending::<()>().await;
+            }
+          }
+        }
+      }
+    })
+    .await;
+
+    let srv_stall = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      let _ = read_http_request(&mut sock, &mut leftover).await;
+      std::future::pending::<()>().await;
+    })
+    .await;
+
+    let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
+    let url = Url::parse(&srv_stale_then_stall.url_for("/budget")).unwrap();
+
+    // Warm keep-alive socket on srv_stale_then_stall.
+    let warm = transport.fetch(url.clone(), FetchInit { method: "GET".into(), keep_alive: Some(true), pinned_addrs: Some(vec![srv_stale_then_stall.addr()]), ..FetchInit::default() }).await.unwrap();
+    assert_eq!(warm.text().await.unwrap(), "warm");
+
+    // Second request hits stale disconnect -> retries -> stalls, with a second pinned addr also stalling.
+    // Shared headers_timeout (150ms) must fire within one budget, not 3 * 150ms.
+    let started = Instant::now();
+    let err = transport
+      .fetch(
+        url,
+        FetchInit {
+          method: "GET".into(),
+          keep_alive: Some(true),
+          headers_timeout: Some(150),
+          connect_timeout: Some(150),
+          pinned_addrs: Some(vec![srv_stale_then_stall.addr(), srv_stall.addr()]),
+          ..FetchInit::default()
+        },
+      )
+      .await
+      .expect_err("stalled retry must time out");
+    let elapsed = started.elapsed();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+    assert!(elapsed < Duration::from_millis(400), "shared headers_timeout must not reset per retry/address (elapsed={elapsed:?})");
+    transport.close();
+  }
+
+  #[cfg(feature = "compression")]
+  #[tokio::test]
+  async fn chunked_compressed_response_with_zero_content_length_decompresses() {
+    use crate::common::compression::gzip_bytes;
+    use cordis_core::Context;
+    use cordis_http::{FetchFuture, FetchInit, Http, HttpConfig, HttpHeaders, HttpResponse, HttpTransport};
+    use url::Url;
+
+    struct ChunkedZeroClTransport(Vec<u8>);
+    impl HttpTransport for ChunkedZeroClTransport {
+      fn fetch(&self, url: Url, _init: FetchInit) -> FetchFuture {
+        let gz = self.0.clone();
+        Box::pin(async move {
+          let mut headers = HttpHeaders::new();
+          headers.set("content-encoding", "gzip");
+          headers.set("content-length", "0");
+          headers.set("transfer-encoding", "chunked");
+          Ok(HttpResponse::new(200, "OK", gz).with_url(url.to_string()).with_headers(headers))
+        })
+      }
+    }
+
+    let payload = b"chunked-despite-zero-content-length";
+    let ctx = Context::new();
+    let http = Http::register_with_transport(&ctx, HttpConfig::default(), Arc::new(ChunkedZeroClTransport(gzip_bytes(payload)))).unwrap();
+    let text = http.get("http://example.invalid/cl0-chunked").send().await.unwrap().text().await.unwrap();
+    assert_eq!(text, "chunked-despite-zero-content-length");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn duration_timeout_helpers_and_aligned_auth_builders() {
+    use cordis_http::{HttpConfig, RequestConfig, RetryConfig};
+
+    let _tls_guard = tls_cache_read_guard().await;
+    let retry = RetryConfig::new().delay_duration(Duration::from_millis(25)).max_delay_duration(Duration::from_secs(2));
+    assert_eq!((retry.delay, retry.max_delay), (Some(25), Some(2000)));
+
+    let hcfg = HttpConfig::new()
+      .timeout_duration(Duration::from_secs(3))
+      .connect_timeout_duration(Duration::from_millis(250))
+      .headers_timeout_duration(Duration::from_secs(1))
+      .body_timeout_duration(Duration::from_secs(2))
+      .basic_auth("user", Some("pass"));
+    assert_eq!((hcfg.timeout, hcfg.connect_timeout, hcfg.headers_timeout, hcfg.body_timeout), (Some(3000), Some(250), Some(1000), Some(2000)));
+
+    let rcfg = RequestConfig::new()
+      .timeout_duration(Duration::from_secs(4))
+      .connect_timeout_duration(Duration::from_millis(300))
+      .headers_timeout_duration(Duration::from_millis(900))
+      .body_timeout_duration(Duration::from_secs(5))
+      .user_agent("req-cfg-ua")
+      .bearer_auth("tok-123");
+    assert_eq!((rcfg.config.timeout, rcfg.config.connect_timeout, rcfg.config.headers_timeout, rcfg.config.body_timeout), (Some(4000), Some(300), Some(900), Some(5000)));
+
+    let server = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      if let Some((_, headers, _)) = read_http_request(&mut sock, &mut leftover).await {
+        let ua = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("user-agent")).map(|(_, v)| v.as_str()).unwrap_or("");
+        let auth = headers.iter().find(|(k, _)| k.eq_ignore_ascii_case("authorization")).map(|(_, v)| v.as_str()).unwrap_or("");
+        let body = format!("{ua}|{auth}");
+        let _ = crate::common::write_http_ok(&mut sock, body.as_bytes(), false).await;
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_default();
+    let out = http
+      .get(server.url_for("/echo-auth"))
+      .user_agent("builder-ua")
+      .basic_auth("alice", Some("secret"))
+      .timeout_duration(Duration::from_secs(5))
+      .connect_timeout_duration(Duration::from_secs(2))
+      .headers_timeout_duration(Duration::from_secs(3))
+      .body_timeout_duration(Duration::from_secs(4))
+      .send()
+      .await
+      .unwrap()
+      .text()
+      .await
+      .unwrap();
+    assert_eq!(out, "builder-ua|Basic YWxpY2U6c2VjcmV0");
+    ctx.fiber().dispose().await.unwrap();
+  }
 }

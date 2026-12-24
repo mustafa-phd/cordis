@@ -626,6 +626,44 @@ mod hmr_integration {
     assert!(ended, "SSE stream must terminate when WasmHmr is dropped");
   }
 
+  #[tokio::test]
+  async fn sse_subscriber_cap_rejects_excess_and_restores_capacity_on_disconnect() {
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::with_defaults(ctx, loader);
+    let ctrl = HmrHttpControl::new(hmr.clone()).with_max_sse_subscribers(2);
+    let bearer = format!("Bearer {}", ctrl.auth_token());
+    let client = HmrTestClient::new(&ctrl);
+    let hdrs = [("host", "127.0.0.1:3000"), ("authorization", bearer.as_str())];
+
+    let mut r1 = client.send("GET", HMR_EVENTS_ROUTE, &hdrs, &[]).await;
+    assert_eq!(r1.status, 200);
+    let mut sse1 = SseBodyStream::from_response(&mut r1);
+    assert!(sse1.next_chunk().await.contains("event: connected\n"));
+
+    let mut r2 = client.send("GET", HMR_EVENTS_ROUTE, &hdrs, &[]).await;
+    assert_eq!(r2.status, 200);
+    let mut sse2 = SseBodyStream::from_response(&mut r2);
+    assert!(sse2.next_chunk().await.contains("event: connected\n"));
+
+    // 3rd concurrent subscriber exceeds cap -> HTTP 429 fast-fail.
+    let r3 = client.send("GET", HMR_EVENTS_ROUTE, &hdrs, &[]).await;
+    assert_eq!(r3.status, 429);
+
+    // Dropping an active stream immediately restores capacity.
+    drop(sse1);
+    drop(r1);
+    let mut r4 = client.send("GET", HMR_EVENTS_ROUTE, &hdrs, &[]).await;
+    assert_eq!(r4.status, 200);
+    let mut sse4 = SseBodyStream::from_response(&mut r4);
+    assert!(sse4.next_chunk().await.contains("event: connected\n"));
+
+    drop(sse2);
+    drop(r2);
+    drop(sse4);
+    drop(r4);
+  }
+
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce() {
     use cordis_fs::{Fs, FsProvider, MemoryFs};

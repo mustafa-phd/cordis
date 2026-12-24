@@ -588,8 +588,8 @@ pub fn assert_location(url: &Url) -> FsResult<()> {
         None => break,
       }
     }
-    let dec = percent_decode_str(seg).decode_utf8().map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
-    ensure(!matches!(dec.as_ref(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
+    let decoded = percent_decode_str(seg).decode_utf8().map_err(|_| inv_path(url, format!("invalid percent-encoding in {url}")))?;
+    ensure(!matches!(decoded.as_ref(), "." | ".."), || inv_path(url, format!("encoded dot segment disallowed: {href}")))?;
   }
   Ok(())
 }
@@ -791,6 +791,11 @@ pub mod provider {
   fn unsup<T: Send + 'static>(url: Url, op: &'static str) -> BoxFuture<'static, FsResult<T>> {
     Box::pin(async move { Err(FsError::not_supported(Some(url), format!("provider does not support {op}()"))) })
   }
+  macro_rules! unsup_methods {
+    ($(fn $name:ident(&self, $($arg:ident: $ty:ty),*) -> $ret:ty => $url:ident;)*) => {
+      $(fn $name(&self, $($arg: $ty),*) -> BoxFuture<'_, FsResult<$ret>> { unsup($url, stringify!($name)) })*
+    };
+  }
   pub trait FsProvider: Send + Sync {
     fn capabilities(&self) -> Capabilities {
       Capabilities::default()
@@ -798,53 +803,25 @@ pub mod provider {
     fn supported_ops(&self) -> SupportedOps {
       SupportedOps::default()
     }
-    fn read(&self, url: Url, _o: ReadOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
-      unsup(url, "read")
-    }
-    fn write(&self, url: Url, _b: ByteStream, _o: WriteOptions, _ctx: &OpContext) -> BoxFuture<'_, FsResult<WriteResult>> {
-      unsup(url, "write")
-    }
-    fn rename(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(src, "rename")
-    }
-    fn remove(&self, url: Url, _r: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(url, "remove")
-    }
-    fn stat(&self, url: Url, _f: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      unsup(url, "stat")
-    }
-    fn readdir(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<DirEntryStream>> {
-      unsup(url, "readdir")
-    }
-    fn mkdir(&self, url: Url, _r: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(url, "mkdir")
-    }
-    fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
-      unsup(url, "realpath")
-    }
-    fn set_permissions(&self, url: Url, _m: u32, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(url, "set_permissions")
-    }
-    fn copy(&self, src: Url, _d: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
-      unsup(src, "copy")
+    unsup_methods! {
+      fn read(&self, url: Url, _o: ReadOptions, _ctx: &OpContext) -> ReadResult => url;
+      fn write(&self, url: Url, _b: ByteStream, _o: WriteOptions, _ctx: &OpContext) -> WriteResult => url;
+      fn rename(&self, src: Url, _d: Url, _ctx: &OpContext) -> () => src;
+      fn remove(&self, url: Url, _r: bool, _ctx: &OpContext) -> () => url;
+      fn stat(&self, url: Url, _f: bool, _ctx: &OpContext) -> Stats => url;
+      fn readdir(&self, url: Url, _ctx: &OpContext) -> DirEntryStream => url;
+      fn mkdir(&self, url: Url, _r: bool, _ctx: &OpContext) -> () => url;
+      fn realpath(&self, url: Url, _ctx: &OpContext) -> RealpathResult => url;
+      fn set_permissions(&self, url: Url, _m: u32, _ctx: &OpContext) -> () => url;
+      fn copy(&self, src: Url, _d: Url, _ctx: &OpContext) -> u64 => src;
+      fn symlink(&self, _t: String, link: Url, _ctx: &OpContext) -> () => link;
+      fn read_link(&self, url: Url, _ctx: &OpContext) -> String => url;
+      fn hard_link(&self, src: Url, _dst: Url, _ctx: &OpContext) -> () => src;
+      fn truncate(&self, url: Url, _len: u64, _ctx: &OpContext) -> () => url;
+      fn set_times(&self, url: Url, _times: FileTimes, _ctx: &OpContext) -> () => url;
     }
     fn copy_with(&self, src: Url, dest: Url, opts: CopyOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<u64>> {
       if opts.force { self.copy(src, dest, ctx) } else { unsup(src, "copy_with") }
-    }
-    fn symlink(&self, _t: String, link: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(link, "symlink")
-    }
-    fn read_link(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
-      unsup(url, "read_link")
-    }
-    fn hard_link(&self, src: Url, _dst: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(src, "hard_link")
-    }
-    fn truncate(&self, url: Url, _len: u64, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(url, "truncate")
-    }
-    fn set_times(&self, url: Url, _times: FileTimes, _ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
-      unsup(url, "set_times")
     }
     fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       let ctx = ctx.clone();
@@ -934,42 +911,11 @@ impl FileRef {
   pub async fn append(&self, data: impl Into<WriteSource>) -> FsResult<WriteResult> {
     self.write_with(data, WriteOptions { append: true, ..Default::default() }).await
   }
-  pub async fn set_permissions(&self, mode: u32) -> FsResult<()> {
-    self.fs.set_permissions(self.url.clone(), mode).await
-  }
-  pub async fn truncate(&self, len: u64) -> FsResult<()> {
-    self.reject_slice("truncate")?;
-    self.fs.truncate(self.url.clone(), len).await
-  }
-  pub async fn set_times(&self, times: FileTimes) -> FsResult<()> {
-    self.fs.set_times(self.url.clone(), times).await
-  }
-  pub async fn stat(&self) -> FsResult<Stats> {
-    self.fs.stat(self.url.clone()).await
-  }
-  pub async fn lstat(&self) -> FsResult<Stats> {
-    self.fs.lstat(self.url.clone()).await
-  }
-  pub async fn exists(&self) -> FsResult<bool> {
-    self.fs.exists(self.url.clone()).await
-  }
   pub async fn remove(&self) -> FsResult<()> {
     self.remove_with(RemoveOptions::default()).await
   }
-  pub async fn remove_with(&self, opts: RemoveOptions) -> FsResult<()> {
-    self.reject_slice("remove")?;
-    self.fs.remove_with(self.url.clone(), opts).await
-  }
   pub async fn copy(&self, dest: impl Into<PathInput>) -> FsResult<u64> {
     self.copy_with(dest, CopyOptions::default()).await
-  }
-  pub async fn copy_with(&self, dest: impl Into<PathInput>, opts: CopyOptions) -> FsResult<u64> {
-    self.reject_slice("copy")?;
-    self.fs.copy_with(self.url.clone(), dest, opts).await
-  }
-  pub async fn hard_link(&self, dest: impl Into<PathInput>) -> FsResult<()> {
-    self.reject_slice("hard_link")?;
-    self.fs.hard_link(self.url.clone(), dest).await
   }
   pub async fn rename(&self, dest: impl Into<PathInput>) -> FsResult<FileRef> {
     self.reject_slice("rename")?;
@@ -977,6 +923,27 @@ impl FileRef {
     self.fs.rename(self.url.clone(), to.clone()).await?;
     Ok(FileRef { fs: self.fs.clone(), url: to, range: None })
   }
+}
+macro_rules! fileref_fwd {
+  ($(fn $name:ident(&self $(, $arg:ident: $ty:ty)*) -> $ret:ty $(=> reject $act:literal)?;)*) => {
+    impl FileRef {
+      $(pub async fn $name(&self $(, $arg: $ty)*) -> FsResult<$ret> {
+        $(self.reject_slice($act)?;)?
+        self.fs.$name(self.url.clone() $(, $arg)*).await
+      })*
+    }
+  };
+}
+fileref_fwd! {
+  fn set_permissions(&self, mode: u32) -> ();
+  fn truncate(&self, len: u64) -> () => reject "truncate";
+  fn set_times(&self, times: FileTimes) -> ();
+  fn stat(&self) -> Stats;
+  fn lstat(&self) -> Stats;
+  fn exists(&self) -> bool;
+  fn remove_with(&self, opts: RemoveOptions) -> () => reject "remove";
+  fn copy_with(&self, dest: impl Into<PathInput>, opts: CopyOptions) -> u64 => reject "copy";
+  fn hard_link(&self, dest: impl Into<PathInput>) -> () => reject "hard_link";
 }
 impl fmt::Debug for FileRef {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1376,10 +1343,7 @@ pub mod watcher {
         }
         return Poll::Ready(());
       }
-      let id = *self.waker_id.get_or_insert_with(|| {
-        st.next_id += 1;
-        st.next_id
-      });
+      let id = *self.waker_id.get_or_insert_with(|| st.alloc_id());
       st.ready_wakers.insert(id, cx.waker().clone());
       Poll::Pending
     }
@@ -1407,6 +1371,12 @@ pub mod watcher {
     closed: bool,
     disposer: Option<WatchDisposer>,
     unregister: Option<WatchDisposer>,
+  }
+  impl State {
+    fn alloc_id(&mut self) -> u64 {
+      self.next_id += 1;
+      self.next_id
+    }
   }
   pub struct Watcher {
     url: Url,
@@ -1437,13 +1407,15 @@ pub mod watcher {
     pub fn is_closed(&self) -> bool {
       read(&self.state).closed
     }
-    pub(super) fn set_disposer(&self, d: Option<WatchDisposer>) -> Option<WatchDisposer> {
+    fn replace_slot(&self, d: Option<WatchDisposer>, slot: impl FnOnce(&mut State) -> &mut Option<WatchDisposer>) -> Option<WatchDisposer> {
       let mut s = write(&self.state);
-      if s.closed { d } else { std::mem::replace(&mut s.disposer, d) }
+      if s.closed { d } else { std::mem::replace(slot(&mut s), d) }
+    }
+    pub(super) fn set_disposer(&self, d: Option<WatchDisposer>) -> Option<WatchDisposer> {
+      self.replace_slot(d, |s| &mut s.disposer)
     }
     pub(super) fn set_unregister(&self, u: Option<WatchDisposer>) -> Option<WatchDisposer> {
-      let mut s = write(&self.state);
-      if s.closed { u } else { std::mem::replace(&mut s.unregister, u) }
+      self.replace_slot(u, |s| &mut s.unregister)
     }
     pub fn on_change(self: &Arc<Self>, l: impl Fn(Url) + Send + Sync + 'static) -> Box<dyn FnOnce() + Send> {
       self.add_hook(Hook::Change(Arc::new(l))).0
@@ -1466,8 +1438,7 @@ pub mod watcher {
       let id = if s.closed {
         0
       } else {
-        s.next_id += 1;
-        let id = s.next_id;
+        let id = s.alloc_id();
         s.hooks.insert(id, Hook::Stream(Arc::clone(&state)));
         id
       };
@@ -1489,8 +1460,7 @@ pub mod watcher {
         if s.closed {
           return (Box::new(|| {}), false);
         }
-        s.next_id += 1;
-        let id = s.next_id;
+        let id = s.alloc_id();
         s.hooks.insert(id, hook);
         (id, s.ready)
       };
@@ -1913,14 +1883,16 @@ pub mod glob {
     }
     t.to_owned()
   }
+  fn brace_alts(s: &str) -> Option<Vec<&str>> {
+    s.starts_with('{').then(|| find_brace(s)).flatten().filter(|(a, l)| *l == s.len() && !a.is_empty()).map(|(a, _)| a)
+  }
   fn extract_ext(t: &str) -> Option<(bool, Vec<String>)> {
     let (any, rest) = if let Some(r) = t.strip_prefix("**/*.") { (true, r) } else { (false, t.strip_prefix("*.")?) };
     let ok = |s: &str| as_literal(s, true).filter(|e| !e.is_empty() && !e.contains('/') && !e.contains('.'));
     if let Some(ext) = ok(rest) {
       return Some((any, vec![ext]));
     }
-    let (alts, len) = rest.starts_with('{').then(|| find_brace(rest)).flatten()?;
-    (len == rest.len() && !alts.is_empty()).then(|| alts.into_iter().map(ok).collect::<Option<Vec<_>>>()).flatten().map(|e| (any, e))
+    brace_alts(rest)?.into_iter().map(ok).collect::<Option<Vec<_>>>().map(|e| (any, e))
   }
   fn split_prefix(dir: &str) -> Vec<String> {
     dir.split('/').take_while(|s| !matches!(*s, "" | "." | "..")).map(str::to_owned).collect()
@@ -2004,8 +1976,7 @@ pub mod glob {
     if let Some(lit) = as_literal(first, true).filter(|l| !l.is_empty()) {
       return Some(vec![lit]);
     }
-    let (alts, _) = first.starts_with('{').then(|| find_brace(first)).flatten().filter(|(a, l)| *l == first.len() && !a.is_empty())?;
-    alts.into_iter().map(|a| as_literal(a, true).filter(|s| !s.is_empty() && !s.contains('/'))).collect()
+    brace_alts(first)?.into_iter().map(|a| as_literal(a, true).filter(|s| !s.is_empty() && !s.contains('/'))).collect()
   }
   pub(super) fn as_literal(s: &str, braces: bool) -> Option<String> {
     if !s.as_bytes().contains(&b'\\') {
@@ -2645,6 +2616,17 @@ impl Fs {
   fn check_policy(&self, url: &Url, req: FsPermissionSet, op: &str) -> FsResult<()> {
     ensure(self.policy.as_ref().is_none_or(|p| p.permits(url, req)), || denied(url, format!("policy denied {op}() for {url}")))
   }
+  fn route_op(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str) -> FsResult<Mount> {
+    self.check_policy(url, req, op)?;
+    let mount = self.route(url)?;
+    mount.require_op(chk, op, url)?;
+    Ok(mount)
+  }
+  fn route_pair(&self, from: &Url, sp: FsPermissionSet, to: &Url, dp: FsPermissionSet, op: &str) -> FsResult<(Mount, Mount)> {
+    self.check_policy(from, sp, op)?;
+    self.check_policy(to, dp, op)?;
+    Ok((self.route(from)?, self.route(to)?))
+  }
   fn redact_err(&self, err: FsError, req: &Url, perm: FsPermissionSet, op: &str) -> FsError {
     redact_err_any(self.policy.as_deref(), err, &[(req, perm)], op)
   }
@@ -2678,17 +2660,9 @@ impl Fs {
     })))
   }
   async fn prep_confined(&self, url: &Url, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, name: &str, fl: bool) -> FsResult<(Mount, Url, OpContext)> {
-    self.check_policy(url, req, name)?;
-    let m = self.route(url)?;
-    m.require_op(chk, name, url)?;
+    let m = self.route_op(url, req, chk, name)?;
     let (c, ctx) = resolve_target_with(self.policy.as_deref(), &m, url, req, name, fl).await?;
     Ok((m, c, ctx))
-  }
-  fn resolve_pair(&self, src: impl Into<PathInput>, dst: impl Into<PathInput>, sp: FsPermissionSet, dp: FsPermissionSet, op: &str) -> FsResult<(Url, Url, Mount, Mount)> {
-    let (from, to) = (self.resolve(src)?, self.resolve(dst)?);
-    self.check_policy(&from, sp, op)?;
-    self.check_policy(&to, dp, op)?;
-    Ok((from.clone(), to.clone(), self.route(&from)?, self.route(&to)?))
   }
   async fn run_op<T>(
     &self, p: impl Into<PathInput>, req: FsPermissionSet, chk: fn(SupportedOps) -> bool, op: &str, fl: bool,
@@ -2855,7 +2829,8 @@ impl Fs {
     self.copy_with(src, dest, CopyOptions::default()).await
   }
   pub async fn copy_with(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>, opts: CopyOptions) -> FsResult<u64> {
-    let (from, to, sm, dm) = self.resolve_pair(src, dest, FsPermissionSet::READ, FsPermissionSet::WRITE, "copy")?;
+    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
+    let (sm, dm) = self.route_pair(&from, FsPermissionSet::READ, &to, FsPermissionSet::WRITE, "copy")?;
     if opts.recursive {
       if sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory {
         ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
@@ -2869,8 +2844,9 @@ impl Fs {
     self.copy_single(&from, &to, &sm, &dm, opts).await
   }
   pub async fn hard_link(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
+    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
     let src_perms = FsPermissionSet::READ | FsPermissionSet::WRITE;
-    let (from, to, sm, dm) = self.resolve_pair(src, dest, src_perms, FsPermissionSet::WRITE, "hard_link")?;
+    let (sm, dm) = self.route_pair(&from, src_perms, &to, FsPermissionSet::WRITE, "hard_link")?;
     ensure(sm.id == dm.id, || fserr(FsErrorCode::CrossesDevices, &from, format!("cross-mount hard_link {from} -> {to}")))?;
     sm.require_op(|o| o.hard_link, "hard_link", &from)?;
     let (cf, ct, ctx) = self.prep_pair((&sm, &from, src_perms), (&dm, &to, FsPermissionSet::WRITE), "hard_link", (false, false)).await?;
@@ -2879,9 +2855,7 @@ impl Fs {
   pub async fn symlink(&self, target: impl Into<String>, link: impl Into<PathInput>) -> FsResult<()> {
     let (target, u) = (target.into(), self.resolve(link)?);
     ensure(!target.is_empty(), || inv_path(&u, "empty symlink target"))?;
-    self.check_policy(&u, FsPermissionSet::WRITE, "symlink")?;
-    let m = self.route(&u)?;
-    m.require_op(|o| o.symlink, "symlink", &u)?;
+    let m = self.route_op(&u, FsPermissionSet::WRITE, |o| o.symlink, "symlink")?;
     let c = resolve_policy_url_with(self.policy.as_deref(), &m, &u, FsPermissionSet::WRITE, "symlink", false).await?;
     let ctx = op_ctx(conf_root(self.policy.as_deref(), &c, &u, FsPermissionSet::WRITE, "symlink")?);
     if self.policy.is_some() {
@@ -2897,9 +2871,7 @@ impl Fs {
     let (mut stack, mut total) = (vec![(from, to, 0usize)], 0u64);
     while let Some((src, dst, depth)) = stack.pop() {
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
-      self.check_policy(&src, FsPermissionSet::READ, "copy")?;
-      self.check_policy(&dst, FsPermissionSet::WRITE, "copy")?;
-      let (sm, dm) = (self.route(&src)?, self.route(&dst)?);
+      let (sm, dm) = self.route_pair(&src, FsPermissionSet::READ, &dst, FsPermissionSet::WRITE, "copy")?;
       let et = if sm.provider.supported_ops().stat { self.lstat(&src).await?.entry_type } else { EntryType::File };
       match et {
         EntryType::Directory => {
@@ -2953,7 +2925,8 @@ impl Fs {
     Ok(total)
   }
   pub async fn rename(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
-    let (from, to, sm, dm) = self.resolve_pair(src, dest, FsPermissionSet::WRITE, FsPermissionSet::WRITE, "rename")?;
+    let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
+    let (sm, dm) = self.route_pair(&from, FsPermissionSet::WRITE, &to, FsPermissionSet::WRITE, "rename")?;
     if sm.id != dm.id {
       self.check_policy(&from, FsPermissionSet::READ, "rename")?;
       let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
@@ -3144,9 +3117,7 @@ impl Fs {
     Ok(out)
   }
   fn open_read(&self, url: &Url, range: Option<(Option<i64>, Option<i64>)>, if_match: Option<String>) -> FsResult<impl Future<Output = FsResult<ReadResult>> + Send + 'static> {
-    self.check_policy(url, FsPermissionSet::READ, "read")?;
-    let mount = self.route(url)?;
-    mount.require_op(|o| o.read, "read", url)?;
+    let mount = self.route_op(url, FsPermissionSet::READ, |o| o.read, "read")?;
     let (ops, caps) = (mount.provider.supported_ops(), mount.provider.capabilities());
     let native = if_match.is_some() && caps.conditional.read;
     ensure(if_match.is_none() || native || has_ver_stat(mount.provider.as_ref()), || not_sup(url, "conditional read not supported"))?;
@@ -3185,6 +3156,7 @@ impl Fs {
     validate_write_opts(&opts, url)?;
     let mount = self.route(url)?;
     mount.require_op(|o| o.write, "write", url)?;
+    let redact = |e| self.redact_err(e, url, FsPermissionSet::WRITE, "write");
     let (p, caps, ops) = (mount.provider.as_ref(), mount.provider.capabilities(), mount.provider.supported_ops());
     ensure(!opts.append || caps.append, || not_sup(url, "append not supported"))?;
     ensure(!opts.exclusive || caps.exclusive, || not_sup(url, "exclusive write not supported"))?;
@@ -3209,26 +3181,22 @@ impl Fs {
         url.clone()
       };
       if let Some(root) = conf_root(Some(pol), &target, url, FsPermissionSet::WRITE, "write")? {
-        return p.write(url.clone(), into_stream(source), fwd, &OpContext::from_arcs(Some(root), None)).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, "write"));
+        return p.write(url.clone(), into_stream(source), fwd, &OpContext::from_arcs(Some(root), None)).await.map_err(redact);
       }
     }
     let canon = resolve_policy_url_with(self.policy.as_deref(), &mount, url, FsPermissionSet::WRITE, "write", !opts.exclusive).await?;
     let canon_ctx = op_ctx(conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, "write")?);
     if !staged && !(opts.exclusive && ops.realpath) {
       if if_match.is_some() && !native {
-        check_ver(p, &mount.prefix, &canon, if_match.as_deref(), true, &canon_ctx).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, "write"))?;
+        check_ver(p, &mount.prefix, &canon, if_match.as_deref(), true, &canon_ctx).await.map_err(redact)?;
         ensure(!is_dir_url(&canon), || fserr(FsErrorCode::IsADirectory, url, "expected file"))?;
       }
-      return p.write(canon, into_stream(source), fwd, &canon_ctx).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, "write"));
+      return p.write(canon, into_stream(source), fwd, &canon_ctx).await.map_err(redact);
     }
     let owns = |loc: &Url| self.match_mount(loc).is_some_and(|m| m.id == mount.id);
-    let (dest, stats) = resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive, &canon_ctx).await.map_err(|err| {
-      if err.code == FsErrorCode::NotFound && if_match.is_some() {
-        fserr(FsErrorCode::VersionMismatch, url, format!("missing {url}"))
-      } else {
-        self.redact_err(err, url, FsPermissionSet::WRITE, "write")
-      }
-    })?;
+    let (dest, stats) = resolve_write_target(&canon, &mount.prefix, p, &owns, staged, opts.exclusive, &canon_ctx)
+      .await
+      .map_err(|err| if err.code == FsErrorCode::NotFound && if_match.is_some() { fserr(FsErrorCode::VersionMismatch, url, format!("missing {url}")) } else { redact(err) })?;
     let dest_root = conf_root(self.policy.as_deref(), &dest, url, FsPermissionSet::WRITE, "write")?;
     if let Some(ref exp) = if_match {
       match_version(&dest, stats.as_ref(), exp, &mount.prefix)?;
@@ -3237,7 +3205,7 @@ impl Fs {
     ensure(!(opts.exclusive && stats.is_some()), || fserr(FsErrorCode::AlreadyExists, &dest, "file exists"))?;
     let dest_ctx = op_ctx(dest_root.clone());
     if !staged {
-      return p.write(dest, into_stream(source), fwd, &dest_ctx).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, "write"));
+      return p.write(dest, into_stream(source), fwd, &dest_ctx).await.map_err(redact);
     }
     validate_atomic_target(stats.as_ref(), url, &dest, opts.exclusive)?;
     (fwd.exclusive, fwd.mode) = (true, opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)));
@@ -3266,7 +3234,7 @@ impl Fs {
           if e.code != FsErrorCode::AlreadyExists {
             let _ = p.remove(cand, false, &tr_ctx).await;
           }
-          return Err(self.redact_err(e, url, FsPermissionSet::WRITE, "write"));
+          return Err(redact(e));
         }
       }
     }
@@ -3287,7 +3255,7 @@ impl Fs {
     if commit.is_err() {
       let _ = p.remove(temp, false, &op_ctx(temp_root)).await;
     }
-    commit.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, "write"))
+    commit.map_err(redact)
   }
   fn reroute_watchers(&self) {
     let (mut disp, mut conn) = (Vec::new(), Vec::new());
@@ -3316,9 +3284,7 @@ impl Fs {
   }
   fn prep_watch(&self, p: impl Into<PathInput>) -> FsResult<(Url, Mount)> {
     let url = self.resolve(p)?;
-    self.check_policy(&url, FsPermissionSet::WATCH, "watch")?;
-    let mount = self.route(&url)?;
-    mount.require_op(|o| o.watch, "watch", &url)?;
+    let mount = self.route_op(&url, FsPermissionSet::WATCH, |o| o.watch, "watch")?;
     Ok((url, mount))
   }
   fn start_watcher(&self, mount: &Mount, mut url: Url, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
@@ -3630,16 +3596,27 @@ pub mod memory {
     fn apply_delta(&mut self, bd: isize, ed: isize) {
       (self.total_bytes, self.total_entries) = (self.total_bytes.saturating_add_signed(bd), self.total_entries.saturating_add_signed(ed));
     }
+    fn normalize_missing<'a>(segs: &'a [String], start_idx: usize) -> Cow<'a, [String]> {
+      if !segs[start_idx..].iter().any(|s| s == "..") {
+        return Cow::Borrowed(segs);
+      }
+      let mut out = segs[..start_idx].to_vec();
+      for s in &segs[start_idx..] {
+        if s == ".." {
+          out.pop();
+        } else {
+          out.push(s.clone());
+        }
+      }
+      Cow::Owned(out)
+    }
     fn resolve<'a>(&self, root: &str, segs: &'a [String], url: &Url, flags: (bool, bool, bool), q: Quotas) -> FsResult<Cow<'a, [String]>> {
       let (follow_leaf, allow_miss, deep_miss) = flags;
       if segs.is_empty() {
         return Ok(Cow::Borrowed(&[]));
       }
       let Some(tree) = self.roots.get(root) else {
-        if segs.iter().any(|s| s == "..") {
-          return self.resolve_slow(&Node::dir(0), segs, url, flags, q, 0).map(Cow::Owned);
-        }
-        return if deep_miss || (allow_miss && segs.len() == 1) { Ok(Cow::Borrowed(segs)) } else { Err(fserr(FsErrorCode::NotFound, url, "not found")) };
+        return if deep_miss || (allow_miss && segs.len() == 1) { Ok(Self::normalize_missing(segs, 0)) } else { Err(not_found(url)) };
       };
       let mut cur_node = tree;
       for (idx, seg) in segs.iter().enumerate() {
@@ -3652,15 +3629,12 @@ pub mod memory {
             Some(Node { kind: NodeKind::Symlink(_), .. }) if !is_last || follow_leaf => {
               return self.resolve_slow(tree, segs, url, flags, q, idx).map(Cow::Owned);
             }
-            Some(n) if !is_last && !n.is_dir() => return Err(fserr(FsErrorCode::NotADirectory, url, "not a directory")),
+            Some(n) if !is_last && !n.is_dir() => return Err(not_dir_err(url)),
             Some(n) => cur_node = n,
-            None if is_last && allow_miss => return Ok(Cow::Borrowed(segs)),
-            None if deep_miss => {
-              return if segs[idx + 1..].iter().any(|s| s == "..") { self.resolve_slow(tree, segs, url, flags, q, idx).map(Cow::Owned) } else { Ok(Cow::Borrowed(segs)) };
-            }
-            None => return Err(fserr(FsErrorCode::NotFound, url, "not found")),
+            None if (is_last && allow_miss) || deep_miss => return Ok(Self::normalize_missing(segs, idx + 1)),
+            None => return Err(not_found(url)),
           },
-          _ => return Err(fserr(FsErrorCode::NotADirectory, url, "not a directory")),
+          _ => return Err(not_dir_err(url)),
         }
       }
       Ok(Cow::Borrowed(segs))
@@ -3700,14 +3674,14 @@ pub mod memory {
               queue.push_front(p.to_owned());
             }
           }
-          Some(n) if !is_last && !n.is_dir() => return Err(fserr(FsErrorCode::NotADirectory, url, "not a directory")),
+          Some(n) if !is_last && !n.is_dir() => return Err(not_dir_err(url)),
           Some(_) => {}
           None if is_last && allow_miss => return Ok(cur),
           None if deep_miss => {
             queue.into_iter().try_for_each(|r| push(&mut cur, r))?;
             return Ok(cur);
           }
-          None => return Err(fserr(FsErrorCode::NotFound, url, "not found")),
+          None => return Err(not_found(url)),
         }
       }
       Ok(cur)
@@ -4243,7 +4217,7 @@ pub mod memory {
         ensure(!s_segs.is_empty() && !d_segs.is_empty(), || fserr(FsErrorCode::PermissionDenied, &sl.url, "cannot rename root"))?;
         let src_node = st.get(&sl.root, &s_segs).ok_or_else(|| not_found(&sl.url))?;
         let src_dir = src_node.is_dir();
-        ensure(!((sl.trail || dl.trail) && !src_dir), || fserr(FsErrorCode::NotADirectory, if sl.trail { &sl.url } else { &dl.url }, "not a directory"))?;
+        ensure(!((sl.trail || dl.trail) && !src_dir), || not_dir_err(if sl.trail { &sl.url } else { &dl.url }))?;
         if s_segs == d_segs {
           return Ok(((), Vec::new()));
         }

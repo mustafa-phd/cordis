@@ -4721,5 +4721,47 @@ mod wasm_bridges_hardening {
       let pref_resp: KvListKeysResponse = decode_postcard(&pref_raw).unwrap();
       assert_eq!(pref_resp.keys, vec!["b1", "b2"]);
     }
+
+    #[tokio::test]
+    async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
+      use crate::common::build_static_plugin_wasm;
+      use cordis_cli::runtime::decl_support::decl::WasmSpawnerState;
+      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+      use cordis_cli::{EnvLoadOptions, WorkerConfig};
+      use cordis_integrity::MlDsa65Keypair;
+      use cordis_package_wasm::{WasmPluginManifest, WasmResourceProfile, sign_wasm_artifact};
+      use std::collections::BTreeMap;
+
+      // 1. WasmSpawnerState initializes loader off-thread via OnceCell without holding std::sync::Mutex.
+      let spawner = WasmSpawnerState::new(None, None, Arc::new(HashMap::new()));
+      let (l1, l2) = tokio::join!(spawner.ensure_loader_async(), spawner.ensure_loader_async());
+      let (l1, l2) = (l1.expect("async loader init 1"), l2.expect("async loader init 2"));
+      assert_eq!(l1.limits(), l2.limits());
+      assert_eq!(spawner.loader().expect("cached sync loader").limits(), l1.limits());
+
+      // 2. Signed WASM plugin with signed sidecar manifest boots cleanly via single-pass verified bytes & prevalidated manifest.
+      let dir = TempDir::new("signed-single-pass-boot");
+      let kp = MlDsa65Keypair::generate().expect("generate ML-DSA-65 keypair");
+      let wasm_bytes = build_static_plugin_wasm(&[], &[]);
+      let wasm_path = dir.path().join("signed_plug.wasm");
+      std::fs::write(&wasm_path, &wasm_bytes).unwrap();
+
+      let mut manifest = WasmPluginManifest::new("signed-boot-plug").with_profile(WasmResourceProfile::Standard);
+      let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("signed-boot-plug".into()), Some(&manifest)).expect("sign wasm");
+      manifest = manifest.with_signature(env);
+      std::fs::write(dir.path().join("signed_plug.wasm.postcard"), encode_postcard(&manifest).unwrap()).unwrap();
+
+      let cfg_path = dir.path().join("cordis.yml");
+      std::fs::write(&cfg_path, "- id: signed-boot-plug\n  name: ./signed_plug.wasm\n").unwrap();
+
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: EnvLoadOptions { no_env: true, ..Default::default() }, ..WorkerConfig::default() };
+      let log_svc = build_logger(&cfg).expect("build logger");
+      let rt = NativeRuntime::boot_with_env_and_trust_keys(&cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("signed plugin must boot cleanly");
+      let active = rt.include().wasm_plugins().all();
+      assert_eq!(active.len(), 1);
+      assert_eq!(active[0].manifest.name, "signed-boot-plug");
+      assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+      rt.shutdown().await;
+    }
   }
 }

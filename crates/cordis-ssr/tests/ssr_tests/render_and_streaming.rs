@@ -1566,7 +1566,8 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
     ("<svg><foreignObject><template>hi</template></foreignObject></svg>", "<svg><foreignObject><template>hi</template></foreignObject></svg>"),
     ("<svg><foreignObject><template>hi</template></template></foreignObject></svg>", "<svg><foreignObject><template>hi</template>&lt;/template></foreignObject></svg>"),
     ("<math><mtext><textarea>", "<math><mtext><textarea></textarea>"),
-    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi</template></annotation-xml></math>"),
+    ("<math><annotation-xml encoding=\"text/html\"><template>hi</template></annotation-xml></math>", "<math><annotation-xml encoding=\"text/html\"><template>hi</template></annotation-xml></math>"),
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi&lt;/template></annotation-xml></math>"),
     ("<svg></br><plaintext>", "<svg></br>&lt;plaintext>"),
     ("<math></p><textarea>draft", "<math></p><textarea>draft</textarea>"),
     ("<svg><desc><textarea>unclosed", "<svg><desc><textarea>unclosed</textarea>"),
@@ -2654,4 +2655,146 @@ fn ergonomic_island_head_attr_and_render_options_builders_and_response_headers()
     |k, v| hdrs2.borrow_mut().push((k.to_ascii_lowercase(), v.to_owned())),
   );
   assert!(hdrs2.into_inner().contains(&("content-security-policy".into(), "default-src 'self'".into())));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn foreign_content_font_annotation_xml_and_math_text_ip_reentry() {
+  let opts = RenderOptions::new().with_nonce_policy(NoncePolicy::Disabled);
+  let collect_slot = |body: Html| {
+    let opts = opts.clone();
+    async move {
+      let html = Html::Element("html", vec![], vec![Html::Element("body", vec![], vec![suspense("fb", async move { body })])]);
+      render_stream_with_options(html, opts).collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect::<String>()
+    }
+  };
+  fn slot_body(s: &str) -> &str {
+    let a = s.find("<template id=\"cordis-c-0\" data-cordis-c=\"0\">").unwrap() + "<template id=\"cordis-c-0\" data-cordis-c=\"0\">".len();
+    let b = s.rfind("</template><script>$cordisRC(0)</script>").unwrap();
+    &s[a..b]
+  }
+
+  for (payload, expected) in [
+    // <font> without color/face/size stays in foreign content -> </template> escaped
+    ("<svg><font><template>hi</template></font></svg>", "<svg><font><template>hi&lt;/template></font></svg>"),
+    ("<svg><font id=\"color\"><template>hi</template></font></svg>", "<svg><font id=\"color\"><template>hi&lt;/template></font></svg>"),
+    ("<math><font><template/>x</template></font></math>", "<math><font><template/>x&lt;/template></font></math>"),
+    // <font> with color/face/size breaks out of foreign content -> inner <template> balanced, extra </template> escaped
+    ("<svg><font color=\"red\"><template>hi</template></template>", "<svg><font color=\"red\"><template>hi</template>&lt;/template>"),
+    ("<svg><font face='Arial'><template>hi</template></template>", "<svg><font face='Arial'><template>hi</template>&lt;/template>"),
+    ("<svg><font SIZE=3><template>hi</template></template>", "<svg><font SIZE=3><template>hi</template>&lt;/template>"),
+    ("<math><font color><template>hi</template></template>", "<math><font color><template>hi</template>&lt;/template>"),
+    // <annotation-xml> only enters HTML integration point for text/html or application/xhtml+xml (first encoding attr)
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi&lt;/template></annotation-xml></math>"),
+    (
+      "<math><annotation-xml encoding=\"application/mathml+xml\"><template>hi</template></annotation-xml></math>",
+      "<math><annotation-xml encoding=\"application/mathml+xml\"><template>hi&lt;/template></annotation-xml></math>",
+    ),
+    (
+      "<math><annotation-xml encoding=\"application/mathml+xml\" encoding=\"text/html\"><template>hi</template></annotation-xml></math>",
+      "<math><annotation-xml encoding=\"application/mathml+xml\" encoding=\"text/html\"><template>hi&lt;/template></annotation-xml></math>",
+    ),
+    (
+      "<math><annotation-xml encoding=\"text/html\"><template>hi</template></annotation-xml></math></template>",
+      "<math><annotation-xml encoding=\"text/html\"><template>hi</template></annotation-xml></math>&lt;/template>",
+    ),
+    (
+      "<math><annotation-xml encoding='APPLICATION/XHTML+XML'><template>hi</template></annotation-xml></math></template>",
+      "<math><annotation-xml encoding='APPLICATION/XHTML+XML'><template>hi</template></annotation-xml></math>&lt;/template>",
+    ),
+    (
+      "<math><annotation-xml encoding=text/html><template>hi</template></annotation-xml></math></template>",
+      "<math><annotation-xml encoding=text/html><template>hi</template></annotation-xml></math>&lt;/template>",
+    ),
+    ("<math><annotation-xml encoding=\"text/html\"/><template>hi</template></math>", "<math><annotation-xml encoding=\"text/html\"/><template>hi&lt;/template></math>"),
+    // MathML text integration point re-entry via <mglyph> and <malignmark>
+    ("<math><mtext><mglyph><template>hi</template></mglyph></mtext></math>", "<math><mtext><mglyph><template>hi&lt;/template></mglyph></mtext></math>"),
+    ("<math><mi><malignmark><template/>x</template></malignmark></mi></math>", "<math><mi><malignmark><template/>x&lt;/template></malignmark></mi></math>"),
+    ("<math><mtext><mglyph/><template>hi</template></mtext></math></template>", "<math><mtext><mglyph/><template>hi</template></mtext></math>&lt;/template>"),
+    ("<math><mtext><mglyph></mglyph><template>hi</template></mtext></math></template>", "<math><mtext><mglyph></mglyph><template>hi</template></mtext></math>&lt;/template>"),
+    // Cross-namespace <math><svg><desc> and <svg><math><mtext> stay in outer foreign namespace
+    ("<math><svg><desc><template>hi</template></desc></svg></math>", "<math><svg><desc><template>hi&lt;/template></desc></svg></math>"),
+    ("<svg><math><mtext><template>hi</template></mtext></math></svg>", "<svg><math><mtext><template>hi&lt;/template></mtext></math></svg>"),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(slot_body(&chunk), expected, "foreign breakout mismatch for {payload:?}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+
+  // Split-chunk attribute inspection across chunk boundaries
+  let split_font = collect_slot(fragment([raw("<svg><fo"), raw("nt co"), raw("lor=\"r"), raw("ed\"><template>ok</template></template>")])).await;
+  assert_eq!(slot_body(&split_font), "<svg><font color=\"red\"><template>ok</template>&lt;/template>");
+  let split_ann = collect_slot(fragment([raw("<math><annotation-"), raw("xml enco"), raw("ding=\"text/"), raw("html\"><template>ok</template></annotation-xml></math></template>")])).await;
+  assert_eq!(slot_body(&split_ann), "<math><annotation-xml encoding=\"text/html\"><template>ok</template></annotation-xml></math>&lt;/template>");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn late_hoisted_head_suspense_in_order_and_ooo_dedup() {
+  // 1. InOrder: late-hoisted head block containing nested Suspense resolves rather than dropping the future,
+  //    escapes </template> inside the late head template, and deduplicates against initial head keys.
+  let (tx_body, rx_body) = tokio::sync::oneshot::channel::<()>();
+  let (tx_head, rx_head) = tokio::sync::oneshot::channel::<()>();
+  let io_doc = Html::Element(
+    "html",
+    vec![],
+    vec![
+      Html::Element("head", vec![], vec![title("Initial Title"), meta("description", "initial")]),
+      Html::Element(
+        "body",
+        vec![],
+        vec![suspense("loading-body", async move {
+          let _ = rx_body.await;
+          fragment([
+            head([suspense("dropped-fb", async move {
+              let _ = rx_head.await;
+              fragment([meta("description", "duplicate-desc"), meta("author", "async-author"), raw("<!--</template>-->")])
+            })]),
+            h("p").text("body-done"),
+          ])
+        })],
+      ),
+    ],
+  );
+  let io_opts = RenderOptions::new().with_streaming_mode(StreamingMode::InOrder).with_nonce("ioNonce1");
+  let mut io_stream = render_stream_with_options(io_doc, io_opts);
+  let first = io_stream.next().await.expect("initial shell chunk").unwrap();
+  assert!(first.contains("<title>Initial Title</title>") && first.contains("content=\"initial\""));
+  tx_body.send(()).unwrap();
+  tx_head.send(()).unwrap();
+  let mut rest = String::new();
+  while let Some(c) = io_stream.next().await {
+    rest.push_str(&c.unwrap());
+  }
+  assert!(rest.contains("name=\"author\" content=\"async-author\""), "nested late-hoisted head Suspense must resolve: {rest}");
+  assert!(!rest.contains("dropped-fb"), "nested late-hoisted head Suspense must not fall back/drop future: {rest}");
+  assert!(!rest.contains("duplicate-desc"), "nested late-hoisted head Suspense must dedupe head keys: {rest}");
+  assert!(rest.contains("<!--&lt;/template>-->"), "late-hoisted head template must escape </template>: {rest}");
+  assert!(rest.contains("$cordisRC(0)</script>"));
+  assert!(rest.contains("<p>body-done</p>"));
+
+  // 2. OutOfOrder: nested head Suspense spawned inside an OOO slot is registered in head_slots for deduplication.
+  let ooo_doc = Html::Element(
+    "html",
+    vec![],
+    vec![
+      Html::Element("head", vec![], vec![title("Shell Title"), meta("description", "shell-desc")]),
+      Html::Element(
+        "body",
+        vec![],
+        vec![suspense("fb-outer", async move {
+          fragment([
+            head([suspense("fb-inner-head", async move { fragment([title("Duplicate OOO Title"), meta("description", "duplicate-ooo-desc"), meta("keywords", "unique-ooo")]) })]),
+            h("div").text("outer-done"),
+          ])
+        })],
+      ),
+    ],
+  );
+  let ooo_opts = RenderOptions::new().with_streaming_mode(StreamingMode::OutOfOrder).with_nonce("oooNonce1");
+  let ooo_out = render_stream_with_options(ooo_doc, ooo_opts).collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect::<String>();
+  assert!(ooo_out.contains("<title>Shell Title</title>"));
+  assert!(!ooo_out.contains("Duplicate OOO Title"), "nested OOO head slot must dedupe title: {ooo_out}");
+  assert!(!ooo_out.contains("duplicate-ooo-desc"), "nested OOO head slot must dedupe meta description: {ooo_out}");
+  assert!(ooo_out.contains("name=\"keywords\" content=\"unique-ooo\""), "unique nested OOO head tag must be preserved: {ooo_out}");
 }

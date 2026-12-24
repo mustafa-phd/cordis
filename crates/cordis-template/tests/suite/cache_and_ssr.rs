@@ -470,3 +470,63 @@ async fn template_service_fallible_render_context_nonce_policies() {
   assert_eq!(svc_disabled.render_context_for("missing.cordis").unwrap().options.nonce, None);
   assert_eq!(collect_stream(svc_disabled.render_stream("p.cordis", &HashMap::new()).unwrap()).await, "<p>no-nonce</p>");
 }
+
+#[test]
+fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
+  // 1. O(1) dependency reattachment with many waiting parents and unrelated inserts
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(128);
+  // Create 100 parents importing distinct missing deps + 1 shared missing dep, exceeding unbound cap (256)
+  for i in 0..100 {
+    let src = format!("---\nimport Shared from './shared.cordis'\nimport M0 from './m_{i}_0.cordis'\nimport M1 from './m_{i}_1.cordis'\nimport M2 from './m_{i}_2.cordis'\n---\n<Shared />");
+    cache.compile_and_insert(format!("p_{i}.cordis"), &src).unwrap();
+  }
+  // Insert unrelated templates; O(1) reverse index skips all 100 waiting parents
+  for i in 0..20 {
+    cache.compile_and_insert(format!("u_{i}.cordis"), "<p>unrelated</p>").unwrap();
+  }
+  // Now insert shared.cordis: all live waiting parents referencing ./shared.cordis must reattach
+  cache.compile_and_insert("shared.cordis", "<span>v1</span>").unwrap();
+  let (_, affected) = cache.reload_source("shared.cordis", "<span>v2</span>").unwrap();
+  assert!(affected.len() > 50, "expected waiting parents to reattach to shared.cordis, got {}", affected.len());
+
+  // 2. Consistent RwLock read snapshots: concurrent writer atomically updates root + child under one write lock;
+  //    readers must NEVER observe a torn (root vK, child vJ) pair with K != J.
+  let svc = Arc::new(TemplateService::with_config(TemplateConfig { render_options: RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled), ..Default::default() }));
+  svc.register_template("child.cordis", "<span>v0</span>").unwrap();
+  svc.register_template("root.cordis", "---\nimport Child from './child.cordis'\n---\n<div data-v=\"v0\"><Child /></div>").unwrap();
+
+  let start = Arc::new(std::sync::Barrier::new(5));
+  let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  let mut readers = Vec::new();
+  for _ in 0..4 {
+    let s = Arc::clone(&svc);
+    let b = Arc::clone(&start);
+    let d = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      let props = HashMap::new();
+      b.wait();
+      while !d.load(std::sync::atomic::Ordering::Acquire) {
+        let html = s.render("root.cordis", &props).unwrap().html;
+        let a = html.find("data-v=\"").unwrap() + "data-v=\"".len();
+        let root_v = &html[a..a + html[a..].find('"').unwrap()];
+        let c = html.find("<span>").unwrap() + "<span>".len();
+        let child_v = &html[c..c + html[c..].find('<').unwrap()];
+        assert_eq!(root_v, child_v, "torn snapshot observed: {html}");
+      }
+    }));
+  }
+  let cache_arc = svc.cache();
+  start.wait();
+  for v in 1..=200 {
+    let mut g = cache_arc.write().unwrap();
+    g.compile_and_insert("child.cordis", &format!("<span>v{v}</span>")).unwrap();
+    g.compile_and_insert("root.cordis", &format!("---\nimport Child from './child.cordis'\n---\n<div data-v=\"v{v}\"><Child /></div>")).unwrap();
+    drop(g);
+    std::thread::yield_now();
+  }
+  done.store(true, std::sync::atomic::Ordering::Release);
+  for r in readers {
+    r.join().unwrap();
+  }
+}

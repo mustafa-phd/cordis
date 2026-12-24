@@ -281,6 +281,8 @@ mod build_dev_doctor_presets {
       config_overrides: vec![],
       plugins: vec![],
       json: false,
+      watch: false,
+      run: false,
     };
     assert_eq!(run_build(&opts, &BTreeMap::new()).await.unwrap(), 0);
     assert!(dir.path().join("prod_out.wasm").is_file());
@@ -289,7 +291,16 @@ mod build_dev_doctor_presets {
     std::fs::write(&bad_cfg, "plugins: [unclosed\n").unwrap();
     assert!(
       run_build(
-        &BuildOptions { path: bad_cfg.to_string_lossy().into(), build: BuildRunOptions::default(), env: EnvLoadOptions::default(), config_overrides: vec![], plugins: vec![], json: false },
+        &BuildOptions {
+          path: bad_cfg.to_string_lossy().into(),
+          build: BuildRunOptions::default(),
+          env: EnvLoadOptions::default(),
+          config_overrides: vec![],
+          plugins: vec![],
+          json: false,
+          watch: false,
+          run: false,
+        },
         &BTreeMap::new()
       )
       .await
@@ -318,7 +329,9 @@ mod build_dev_doctor_presets {
           env: EnvLoadOptions { no_env: true, ..Default::default() },
           config_overrides: vec![("builds.0.output".into(), "./overridden.wasm".into())],
           plugins: vec![],
-          json: false
+          json: false,
+          watch: false,
+          run: false,
         },
         &BTreeMap::new()
       )
@@ -1318,5 +1331,150 @@ print("OK")
       let py_body = std::fs::read_to_string(root.join("examples/wasm-plugin-python/app.py")).unwrap_or_else(|e| panic!("read examples/wasm-plugin-python/app.py: {e}"));
       assert_py_dispose_guards_emit("examples/wasm-plugin-python/app.py", &py_body);
     }
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn custom_build_filters_dangerous_env_keys_and_preserves_safe_vars() {
+    use cordis_cli::builder::{build_single_plugin_with_signing_and_env, resolve_plugin_builds};
+    use cordis_cli::runtime::decl_support::build_types::{BuildRunOptions, PluginBuildConfig};
+    use std::collections::BTreeMap;
+
+    let dir = TempDir::new("custom-build-env-filter");
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let stub = dir.path().join("stub.wasm");
+    std::fs::write(&stub, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
+    let dump = dir.path().join("env_dump.txt");
+    let out = dir.path().join("out.wasm");
+
+    let cfg = PluginBuildConfig {
+      id: Some("env-filter-plug".into()),
+      source: src_dir.to_string_lossy().into(),
+      output: out.to_string_lossy().into(),
+      build: vec![
+        "sh".into(),
+        "-c".into(),
+        format!(
+          "printf 'LD_PRELOAD=%s\\nDYLD_INSERT_LIBRARIES=%s\\nRUSTFLAGS=%s\\nPATH=%s\\nSAFE_CUSTOM_VAR=%s\\n' \
+           \"$LD_PRELOAD\" \"$DYLD_INSERT_LIBRARIES\" \"$RUSTFLAGS\" \"$PATH\" \"$SAFE_CUSTOM_VAR\" > '{}' && cp '{}' '{}'",
+          dump.display(),
+          stub.display(),
+          out.display()
+        ),
+      ],
+      toolchain: None,
+      world: None,
+      sign_key: None,
+      watch: vec![],
+      watch_ignore: vec![],
+      ignore_dirs: vec![],
+      watch_extensions: vec![],
+      artifact: None,
+    };
+    let specs = resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions::default()).unwrap();
+    let mut env_map = BTreeMap::new();
+    env_map.insert("LD_PRELOAD".into(), "/evil/preload.so".into());
+    env_map.insert("DYLD_INSERT_LIBRARIES".into(), "/evil/insert.dylib".into());
+    env_map.insert("RUSTFLAGS".into(), "--evil-flag".into());
+    env_map.insert("PATH".into(), "/evil/bin".into());
+    env_map.insert("SAFE_CUSTOM_VAR".into(), "safe-value-123".into());
+
+    build_single_plugin_with_signing_and_env(&specs[0], None, Some(&env_map)).await.expect("custom build must succeed");
+    let dumped = std::fs::read_to_string(&dump).unwrap();
+    assert!(dumped.contains("LD_PRELOAD=\n"), "LD_PRELOAD must not be injected: {dumped}");
+    assert!(dumped.contains("DYLD_INSERT_LIBRARIES=\n"), "DYLD_INSERT_LIBRARIES must not be injected: {dumped}");
+    assert!(dumped.contains("RUSTFLAGS=\n"), "RUSTFLAGS must not be injected: {dumped}");
+    assert!(!dumped.contains("PATH=/evil/bin\n"), "PATH from .env must not override host PATH: {dumped}");
+    assert!(dumped.contains("SAFE_CUSTOM_VAR=safe-value-123\n"), "safe custom var must be preserved: {dumped}");
+  }
+
+  #[cfg(unix)]
+  #[test]
+  fn default_rust_plugin_build_invokes_cargo_metadata_once() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    let dir = TempDir::new("cargo-metadata-once");
+    let plugin_dir = dir.path().join("plug");
+    std::fs::create_dir_all(plugin_dir.join("src")).unwrap();
+    std::fs::write(plugin_dir.join("Cargo.toml"), "[package]\nname = \"meta-once-plug\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[lib]\ncrate-type = [\"cdylib\"]\n").unwrap();
+    std::fs::write(plugin_dir.join("src/lib.rs"), "pub fn noop() {}\n").unwrap();
+
+    let count_file = dir.path().join("metadata_count.log");
+    let bin_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    let real_cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let fake_cargo = bin_dir.join("cargo");
+    std::fs::write(
+      &fake_cargo,
+      format!(
+        "#!/bin/sh\nset -eu\nif [ \"${{1:-}}\" = \"metadata\" ]; then\n  printf '1\\n' >> '{}'\n  exec '{}' \"$@\"\nfi\nif [ \"${{1:-}}\" = \"build\" ]; then\n  out_dir=\"$CARGO_TARGET_DIR/wasm32-wasip2/debug\"\n  mkdir -p \"$out_dir\"\n  printf '\\000asm\\015\\000\\001\\000' > \"$out_dir/meta_once_plug.wasm\"\n  exit 0\nfi\nexec '{}' \"$@\"\n",
+        count_file.display(),
+        real_cargo,
+        real_cargo
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fake_cargo, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(&cfg_path, "builds:\n  - id: meta-once\n    source: ./plug\n    output: ./dist/meta-once.wasm\n").unwrap();
+
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let out = Command::new(env!("CARGO_BIN_EXE_cordis"))
+      .args(["build", &cfg_path.to_string_lossy(), "--no-env"])
+      .env("CARGO", &fake_cargo)
+      .env("PATH", format!("{}:{orig_path}", bin_dir.display()))
+      .output()
+      .expect("run cordis build");
+    assert!(out.status.success(), "cordis build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+    assert!(dir.path().join("dist/meta-once.wasm").is_file());
+    let invocations = std::fs::read_to_string(&count_file).unwrap_or_default().lines().count();
+    assert_eq!(invocations, 1, "expected exactly 1 cargo metadata invocation per default Rust plugin build, got {invocations}");
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn build_watch_builds_initially_and_exits_cleanly_on_shutdown() {
+    use cordis_cli::builder::run_build_with_shutdown_and_cli_env_and_output;
+    use cordis_cli::cli::env::loader::load_cli_env_for_config;
+    use cordis_cli::cli::{BuildOptions, CliOutputOptions};
+    use cordis_cli::runtime::config::EnvLoadOptions;
+    use cordis_cli::runtime::decl_support::build_types::BuildRunOptions;
+
+    let dir = TempDir::new("build-watch-shutdown");
+    let src_dir = dir.path().join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let stub = dir.path().join("stub.wasm");
+    std::fs::write(&stub, [0x00, 0x61, 0x73, 0x6d, 0x0d, 0x00, 0x01, 0x00]).unwrap();
+    let out_wasm = dir.path().join("out.wasm");
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(
+      &cfg_path,
+      format!(
+        "builds:\n  - id: watch-plug\n    source: \"{}\"\n    output: \"{}\"\n    build: [sh, -c, \"cp '{}' '{}'\"]\n",
+        src_dir.display(),
+        out_wasm.display(),
+        stub.display(),
+        out_wasm.display()
+      ),
+    )
+    .unwrap();
+
+    let opts = BuildOptions {
+      path: cfg_path.to_string_lossy().into(),
+      build: BuildRunOptions::default(),
+      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      config_overrides: vec![],
+      plugins: vec![],
+      json: false,
+      watch: true,
+      run: false,
+    };
+    let env = load_cli_env_for_config(&opts.path, &opts.env).unwrap();
+    let code = run_build_with_shutdown_and_cli_env_and_output(&opts, &env, None, &[], CliOutputOptions::default(), std::future::ready(())).await.expect("build --watch must exit cleanly on shutdown");
+    assert_eq!(code, 0);
+    assert!(out_wasm.is_file());
   }
 }
