@@ -2702,4 +2702,118 @@ mod proxy {
       assert_eq!(verr.path, "proxy.no_proxy", "wrong path for '{bad}': {verr}");
     }
   }
+
+  #[tokio::test]
+  async fn ssrf_direct_pool_isolates_policies_and_expires_after_pin_ttl() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let srv_reqs = Arc::new(AtomicUsize::new(0));
+    let srv_reqs_c = Arc::clone(&srv_reqs);
+    let srv = crate::common::spawn_raw_server(move |mut sock| {
+      let reqs = Arc::clone(&srv_reqs_c);
+      async move {
+        let mut leftover = Vec::new();
+        while read_http_request(&mut sock, &mut leftover).await.is_some() {
+          reqs.fetch_add(1, Ordering::SeqCst);
+          if crate::common::write_http_ok(&mut sock, b"ok", true).await.is_err() || sock.flush().await.is_err() {
+            break;
+          }
+        }
+      }
+    })
+    .await;
+
+    let pin_ttl = Duration::from_millis(90);
+    let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(pin_ttl)).unwrap());
+    let ctx = Context::new();
+    let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
+    let url = srv.url_for("/pool-iso");
+
+    // 1. Permissive request opens connection #1.
+    assert_eq!(http.get(&url).block_private_ips(false).allow_loopback(false).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 1);
+
+    // 2. SSRF-enforced request (block_private_ips=true, allow_loopback=true) MUST NOT reuse permissive connection #1.
+    assert_eq!(http.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 2, "block_private_ips=true must not reuse permissive keep-alive socket");
+
+    // 3. Second SSRF-enforced request within pin_ttl reuses connection #2.
+    assert_eq!(http.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 2, "pinned SSRF connection should be reused before pin_ttl elapses");
+
+    // 4. After pin_ttl elapses, pinned pool entry expires in O(1) and dials a fresh socket (#3).
+    tokio::time::sleep(pin_ttl + Duration::from_millis(40)).await;
+    assert_eq!(http.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 3, "expired pinned pool entry must not reuse stale keep-alive socket");
+
+    // 5. block_private_ips=true with allow_loopback=false is blocked and never touches the socket.
+    let err = http.get(&url).block_private_ips(true).allow_loopback(false).send().await.unwrap_err();
+    assert_ssrf_blocked(&err);
+    assert_eq!(srv.accepted_conns(), 3);
+    assert_eq!(srv_reqs.load(Ordering::SeqCst), 4);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_rejects_duplicate_and_invalid_content_length_before_network() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let srv = crate::common::spawn_ok_server(b"should-not-connect").await;
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::default());
+    let url = srv.url_for("/cl-check");
+
+    // Duplicate Content-Length headers must fail closed with ConfigError.
+    let dup_err = http.post(&url).append_header("Content-Length", "4").append_header("Content-Length", "4").body("test").send().await.unwrap_err();
+    assert_eq!(dup_err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(dup_err.message().contains("duplicate Content-Length"), "unexpected error: {dup_err}");
+
+    // Empty, non-ASCII-digit, whitespace-padded, signed, comma-separated, and overflowing Content-Length values must fail closed.
+    for bad in ["", "abc", "12a", "+5", "-5", " 5", "5 ", "4, 4", "99999999999999999999999999999"] {
+      let err = http.post(&url).header("Content-Length", bad).body("test").send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for Content-Length={bad:?}, got: {err}");
+      assert!(err.message().contains("Content-Length"), "unexpected error for {bad:?}: {err}");
+    }
+
+    assert_eq!(srv.accepted_conns(), 0, "invalid Content-Length must be rejected before any network call");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn redirect_proxy_resolution_failure_fails_closed_without_direct_fallback() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let origin_hits = Arc::new(AtomicUsize::new(0));
+    let origin_hits_c = Arc::clone(&origin_hits);
+    let origin = crate::common::spawn_raw_server(move |mut sock| {
+      let hits = Arc::clone(&origin_hits_c);
+      async move {
+        let mut leftover = Vec::new();
+        if read_http_request(&mut sock, &mut leftover).await.is_some() {
+          hits.fetch_add(1, Ordering::SeqCst);
+          let _ = crate::common::write_http_ok(&mut sock, b"direct-leak", false).await;
+        }
+      }
+    })
+    .await;
+
+    let origin_https_url = format!("https://127.0.0.1:{}/secret", origin.port());
+    let redirector = crate::common::spawn_raw_server(move |mut sock| {
+      let loc = origin_https_url.clone();
+      async move {
+        let mut leftover = Vec::new();
+        if read_http_request(&mut sock, &mut leftover).await.is_some() {
+          let resp = format!("HTTP/1.1 302 Found\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          let _ = sock.write_all(resp.as_bytes()).await;
+        }
+      }
+    })
+    .await;
+
+    // Invalid https_proxy scheme must fail closed with ConfigError (never falling back to direct).
+    let bad_proxy = ProxyConfig { http_proxy: Some(redirector.url()), https_proxy: Some("socks5://127.0.0.1:1080".into()), ..ProxyConfig::default() };
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::default());
+    let err = http.get(redirector.url_for("/start")).proxy(bad_proxy).redirect(RedirectMode::Follow).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+    assert_eq!(origin_hits.load(Ordering::SeqCst), 0, "must never silently fall back to direct connection on proxy resolution error");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
