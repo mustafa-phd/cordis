@@ -193,6 +193,8 @@ pub struct WasmStoreState {
   pub(super) wasi_table: wasmtime_wasi::ResourceTable,
   #[cfg(feature = "wasi-http")]
   pub(super) wasi_http: wasi_http::WasiHttpHostState,
+  #[cfg(feature = "wasi-http")]
+  pub(super) wasi_http_tasks: wasi_http::WasiHttpTaskTracker,
   pub(super) stdout_stream: BoundedStdioStream,
   pub(super) stderr_stream: BoundedStdioStream,
   pub(super) max_stdio_line_bytes: usize,
@@ -271,6 +273,9 @@ impl WasmStoreState {
     }
     let store_limits = TrackingStoreLimits::new(limits.build_store_limits());
     let invocation_fuel_budget = limits.effective_init_fuel();
+    let max_wasi_resources = limits.max_wasi_resources.max(1);
+    let mut wasi_table = wasmtime_wasi::ResourceTable::new();
+    wasi_table.set_max_capacity(max_wasi_resources);
     let caller_context = Arc::new(WasmRpcCallerContext {
       owner_id: Some(ctx.fiber().id()),
       plugin_name: Some(plugin_name),
@@ -289,9 +294,11 @@ impl WasmStoreState {
     Ok(Self {
       limits: store_limits,
       wasi_ctx: wb.build(),
-      wasi_table: wasmtime_wasi::ResourceTable::new(),
+      wasi_table,
       #[cfg(feature = "wasi-http")]
       wasi_http,
+      #[cfg(feature = "wasi-http")]
+      wasi_http_tasks: wasi_http::WasiHttpTaskTracker::default(),
       stdout_stream,
       stderr_stream,
       max_stdio_line_bytes: max_line,
@@ -324,6 +331,14 @@ impl WasmStoreState {
   pub(super) fn reset_host_call_budget(&mut self, fuel_budget: Option<u64>) {
     self.host_calls_used = 0;
     self.invocation_fuel_budget = fuel_budget;
+  }
+
+  #[cfg(feature = "wasi-http")]
+  pub(super) fn reset_wasi_http_state(&mut self) {
+    self.wasi_http_tasks.abort_all();
+    let mut fresh = wasmtime_wasi::ResourceTable::new();
+    fresh.set_max_capacity(self.caller_context.limits.max_wasi_resources.max(1));
+    self.wasi_table = fresh;
   }
 
   pub fn ctx(&self) -> &Context {

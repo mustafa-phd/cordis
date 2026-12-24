@@ -100,11 +100,22 @@ fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_
 #[derive(Clone)]
 pub struct WasmHttpBridge {
   server: Server,
+  #[cfg(feature = "wasi-http")]
+  trust_forwarded_proto: bool,
 }
 
 impl WasmHttpBridge {
   pub fn new(server: Server) -> Self {
-    Self { server }
+    Self {
+      server,
+      #[cfg(feature = "wasi-http")]
+      trust_forwarded_proto: false,
+    }
+  }
+  #[cfg(feature = "wasi-http")]
+  pub fn with_trust_forwarded_proto(mut self, trust: bool) -> Self {
+    self.trust_forwarded_proto = trust;
+    self
   }
   pub fn server(&self) -> &Server {
     &self.server
@@ -112,10 +123,11 @@ impl WasmHttpBridge {
 
   #[cfg(feature = "wasi-http")]
   pub fn mount_wasi_http_route(&self, ctx: &Context, method: &str, path: impl Into<String>, handle: WasmPluginHandle, max_body_bytes: usize) -> Result<Arc<HttpRoute>, ServerError> {
+    let trust_forwarded_proto = self.trust_forwarded_proto;
     let middleware: HttpMiddleware = Arc::new(move |req, res, _next| {
       let handle = handle.clone();
       Box::pin(async move {
-        handle_wasi_http_server_request(&handle, &req, &res, max_body_bytes).await?;
+        handle_wasi_http_server_request_inner(&handle, &req, &res, max_body_bytes, trust_forwarded_proto).await?;
         Ok(None)
       })
     });
@@ -125,16 +137,39 @@ impl WasmHttpBridge {
 }
 
 #[cfg(feature = "wasi-http")]
+fn resolve_wasi_incoming_scheme(req: &cordis_server::Request, trust_forwarded_proto: bool) -> Option<String> {
+  if trust_forwarded_proto
+    && let Some(raw) = req.header_first("x-forwarded-proto")
+    && let Some(first) = raw.split(',').next().map(str::trim)
+  {
+    if first.eq_ignore_ascii_case("https") {
+      return Some("https".to_owned());
+    }
+    if first.eq_ignore_ascii_case("http") {
+      return Some("http".to_owned());
+    }
+  }
+  Some("http".to_owned())
+}
+
+#[cfg(feature = "wasi-http")]
 pub async fn handle_wasi_http_server_request(handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize) -> Result<(), ServerError> {
+  handle_wasi_http_server_request_inner(handle, req, res, max_body_bytes, false).await
+}
+
+#[cfg(feature = "wasi-http")]
+async fn handle_wasi_http_server_request_inner(
+  handle: &WasmPluginHandle, req: &cordis_server::Request, res: &cordis_server::Response, max_body_bytes: usize, trust_forwarded_proto: bool,
+) -> Result<(), ServerError> {
   let body = req.bytes().await?;
   if max_body_bytes > 0 && body.len() > max_body_bytes {
     return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
   }
-  let scheme = req.header_first("x-forwarded-proto").map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned).or_else(|| Some("http".to_owned()));
+  let scheme = resolve_wasi_incoming_scheme(req, trust_forwarded_proto);
   let authority = req.header_first("host").map(str::to_owned);
   let headers: Vec<(String, Vec<u8>)> = req.headers().iter().map(|(k, v)| (k.to_owned(), v.as_bytes().to_vec())).collect();
   let incoming = crate::WasiHttpIncomingRequestData { method: req.method().to_owned(), scheme, authority, path_with_query: Some(req.url().to_owned()), headers, body: body.to_vec() };
-  let resp = handle.handle_wasi_http_request(incoming).await.map_err(|err| HttpError::new(502, Some(err.to_string())).with_code("WASI_HTTP_BAD_GATEWAY"))?;
+  let resp = handle.handle_wasi_http_request(incoming).await.map_err(|_| HttpError::new(502, Some("Bad Gateway")).with_code("WASI_HTTP_BAD_GATEWAY"))?;
   res.status(resp.status);
   for (k, v) in resp.headers {
     res.append_header(k, String::from_utf8_lossy(&v).into_owned());

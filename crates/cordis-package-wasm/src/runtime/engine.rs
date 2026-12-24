@@ -104,7 +104,7 @@ pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &s
       h.update(&[0u8]);
     }
   }
-  lock(ledger).append(kind, h.finalize());
+  let _ = lock(ledger).append(kind, h.finalize());
 }
 
 pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
@@ -495,39 +495,43 @@ impl InstanceFactory {
       }
     };
     store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
-    if let LiveBindings::CordisPlugin(ref plugin_bindings) = bindings {
-      let apply_outcome = match (spec.limits.max_call_duration, init_started) {
-        (Some(total), Some(started)) => {
-          let remaining = total.saturating_sub(started.elapsed());
-          if remaining.is_zero() {
-            Err(total)
-          } else {
-            run_with_timeout(Some(remaining), with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes)))
-              .await
-              .map_err(|_| total)
+    match bindings {
+      LiveBindings::CordisPlugin(ref plugin_bindings) => {
+        let apply_outcome = match (spec.limits.max_call_duration, init_started) {
+          (Some(total), Some(started)) => {
+            let remaining = total.saturating_sub(started.elapsed());
+            if remaining.is_zero() {
+              Err(total)
+            } else {
+              run_with_timeout(Some(remaining), with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes)))
+                .await
+                .map_err(|_| total)
+            }
+          }
+          _ => run_with_timeout(None, with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await,
+        };
+        match apply_outcome {
+          Ok(Ok(Ok(()))) => {
+            store.data_mut().flush_stdio();
+          }
+          Ok(Ok(Err(msg))) => {
+            store.data_mut().flush_stdio();
+            return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
+          }
+          Ok(Err(e)) => {
+            let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+            return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
+          }
+          Err(timeout) => {
+            drop(store);
+            return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
           }
         }
-        _ => run_with_timeout(None, with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await,
-      };
-      match apply_outcome {
-        Ok(Ok(Ok(()))) => {
-          store.data_mut().flush_stdio();
-        }
-        Ok(Ok(Err(msg))) => {
-          store.data_mut().flush_stdio();
-          return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
-        }
-        Ok(Err(e)) => {
-          let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
-          return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
-        }
-        Err(timeout) => {
-          drop(store);
-          return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
-        }
       }
-    } else {
-      store.data_mut().flush_stdio();
+      #[cfg(feature = "wasi-http")]
+      LiveBindings::WasiHttpProxy(_) => {
+        store.data_mut().flush_stdio();
+      }
     }
     Ok(LivePluginInstance {
       store,
@@ -543,7 +547,9 @@ impl InstanceFactory {
 }
 
 pub(super) struct PluginInstanceHost {
-  pub(super) slot: tokio::sync::Mutex<Option<LivePluginInstance>>,
+  pub(super) permits: tokio::sync::Semaphore,
+  pub(super) max_concurrent: usize,
+  pub(super) idle: Mutex<Vec<LivePluginInstance>>,
   pub(super) disposing: AtomicBool,
   pub(super) disposed: AtomicBool,
   pub(super) dispose_tx: watch::Sender<bool>,
