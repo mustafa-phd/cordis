@@ -70,22 +70,22 @@ Allowlisted environment variable access (subject to per-plugin `allowed_env` cap
 
 Isolated per-store key-value storage (subject to per-plugin `allowed_kv_stores` capability). Values, `list_keys*`, and `get_many` responses are bounded by `max_payload_bytes` (default `1 MiB`); TTLs are capped at 100 years (`3_153_600_000_000` ms); batch operations are bounded by `max_batch_items` (default `1_024` items).
 
-| Method             | Request Struct                                                                                              | Response Struct                                                      |
-| ------------------ | ----------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------- |
-| `get`              | `KvGetRequest { store: String, key: String }`                                                               | `KvGetResponse { value: Option<Vec<u8>> }`                           |
-| `set`              | `KvSetRequest { store: String, key: String, value: Vec<u8> }`                                               | `()` (0 bytes)                                                       |
-| `set_with_ttl`     | `KvSetWithTtlRequest { store: String, key: String, value: Vec<u8>, ttl_ms: u64 }`                           | `()` (0 bytes)                                                       |
-| `delete`           | `KvDeleteRequest { store: String, key: String }`                                                            | `KvDeleteResponse { deleted: bool }`                                 |
-| `exists`           | `KvExistsRequest { store: String, key: String }`                                                            | `KvExistsResponse { exists: bool }`                                  |
-| `list_keys`        | `KvListKeysRequest { store: String }`                                                                       | `KvListKeysResponse { keys: Vec<String> }`                           |
-| `list_keys_prefix` | `KvListKeysPrefixRequest { store: String, prefix: String }`                                                 | `KvListKeysResponse { keys: Vec<String> }`                           |
-| `list_keys_page`   | `KvListKeysPageRequest { store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32> }` | `KvListKeysPageResponse { keys: Vec<String>, next_cursor: Option<String> }` |
-| `increment`        | `KvIncrementRequest { store: String, key: String, delta: i64, ttl_ms: Option<u64> }`                        | `KvIncrementResponse { value: i64 }`                                 |
-| `get_versioned`    | `KvGetVersionedRequest { store: String, key: String }`                                                      | `KvGetVersionedResponse { entry: Option<KvVersionedValue> }`         |
-| `compare_and_swap` | `KvCompareAndSwapRequest { store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64> }` | `KvCompareAndSwapResponse { result: KvCasResult }` |
-| `get_many`         | `KvGetManyRequest { store: String, keys: Vec<String> }`                                                     | `KvGetManyResponse { values: Vec<Option<Vec<u8>>> }`                 |
-| `set_many`         | `KvSetManyRequest { store: String, entries: Vec<KvSetEntry> }`                                              | `()` (0 bytes)                                                       |
-| `delete_many`      | `KvDeleteManyRequest { store: String, keys: Vec<String> }`                                                  | `KvDeleteManyResponse { deleted: u32 }`                              |
+| Method             | Request Struct                                                                                                               | Response Struct                                                             |
+| ------------------ | ---------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------- |
+| `get`              | `KvGetRequest { store: String, key: String }`                                                                                | `KvGetResponse { value: Option<Vec<u8>> }`                                  |
+| `set`              | `KvSetRequest { store: String, key: String, value: Vec<u8> }`                                                                | `()` (0 bytes)                                                              |
+| `set_with_ttl`     | `KvSetWithTtlRequest { store: String, key: String, value: Vec<u8>, ttl_ms: u64 }`                                            | `()` (0 bytes)                                                              |
+| `delete`           | `KvDeleteRequest { store: String, key: String }`                                                                             | `KvDeleteResponse { deleted: bool }`                                        |
+| `exists`           | `KvExistsRequest { store: String, key: String }`                                                                             | `KvExistsResponse { exists: bool }`                                         |
+| `list_keys`        | `KvListKeysRequest { store: String }`                                                                                        | `KvListKeysResponse { keys: Vec<String> }`                                  |
+| `list_keys_prefix` | `KvListKeysPrefixRequest { store: String, prefix: String }`                                                                  | `KvListKeysResponse { keys: Vec<String> }`                                  |
+| `list_keys_page`   | `KvListKeysPageRequest { store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32> }`                | `KvListKeysPageResponse { keys: Vec<String>, next_cursor: Option<String> }` |
+| `increment`        | `KvIncrementRequest { store: String, key: String, delta: i64, ttl_ms: Option<u64> }`                                         | `KvIncrementResponse { value: i64 }`                                        |
+| `get_versioned`    | `KvGetVersionedRequest { store: String, key: String }`                                                                       | `KvGetVersionedResponse { entry: Option<KvVersionedValue> }`                |
+| `compare_and_swap` | `KvCompareAndSwapRequest { store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64> }` | `KvCompareAndSwapResponse { result: KvCasResult }`                          |
+| `get_many`         | `KvGetManyRequest { store: String, keys: Vec<String> }`                                                                      | `KvGetManyResponse { values: Vec<Option<Vec<u8>>> }`                        |
+| `set_many`         | `KvSetManyRequest { store: String, entries: Vec<KvSetEntry> }`                                                               | `()` (0 bytes)                                                              |
+| `delete_many`      | `KvDeleteManyRequest { store: String, keys: Vec<String> }`                                                                   | `KvDeleteManyResponse { deleted: u32 }`                                     |
 
 Supporting types:
 
@@ -97,7 +97,7 @@ Supporting types:
 
 ### 3.3 `http` (`SERVICE_HTTP = "http"`)
 
-Outbound HTTP client with SSRF protection, redirect validation, and bounded streaming for bodies exceeding `max_payload_bytes` (default `1 MiB`). Subject to `allowed_hosts`, `max_outbound_http_timeout_ms` (default `60_000` ms), and `max_open_http_streams` (default `16`).
+Outbound HTTP client with SSRF protection, redirect validation, and bounded streaming for bodies exceeding `max_payload_bytes` (default `1 MiB`). Subject to `allowed_outbound_hosts`, `max_outbound_http_timeout_ms` (default `60_000` ms), and `max_open_http_streams` (default `16`).
 
 | Method                | Request Struct                                                                                                                  | Response Struct                                                                          |
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |

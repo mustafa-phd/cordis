@@ -1,0 +1,183 @@
+import fs from 'node:fs'
+import path from 'node:path'
+
+const collectRsFiles = (dir, out) => {
+  if (!fs.existsSync(dir)) return
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name)
+    if (entry.isDirectory()) {
+      collectRsFiles(fullPath, out)
+    } else if (entry.isFile() && entry.name.endsWith('.rs')) {
+      out.push(fullPath.split(path.sep).join('/'))
+    }
+  }
+}
+
+const collectDefaultTestFiles = () => {
+  const cratesDir = 'crates'
+  if (!fs.existsSync(cratesDir)) return []
+  const files = []
+  for (const entry of fs.readdirSync(cratesDir, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue
+    collectRsFiles(path.join(cratesDir, entry.name, 'tests'), files)
+  }
+  return [...new Set(files)].sort()
+}
+
+const rawArgs = process.argv.slice(2)
+const cliArgs = rawArgs[0] === '--' ? rawArgs.slice(1) : rawArgs
+const files = cliArgs.length ? cliArgs.filter((f) => fs.existsSync(f)) : collectDefaultTestFiles()
+
+const Q = "'"
+const stripRust = (src) => {
+  let out = ''
+  let i = 0
+  while (i < src.length) {
+    const c = src[i]
+    const n = src[i + 1]
+    if (c === '/' && n === '/') {
+      while (i < src.length && src[i] !== '\n') {
+        out += ' '
+        i++
+      }
+    } else if (c === '/' && n === '*') {
+      let depth = 1
+      out += '  '
+      i += 2
+      while (i < src.length && depth > 0) {
+        if (src[i] === '/' && src[i + 1] === '*') {
+          depth++
+          out += '  '
+          i += 2
+        } else if (src[i] === '*' && src[i + 1] === '/') {
+          depth--
+          out += '  '
+          i += 2
+        } else {
+          out += src[i] === '\n' ? '\n' : ' '
+          i++
+        }
+      }
+    } else if (
+      (c === 'r' || c === 'b' || c === 'c') &&
+      (i === 0 || !/\w/.test(src[i - 1])) &&
+      /^(?:b|c)?r(#*)"/.test(src.slice(i, i + 16))
+    ) {
+      const m = src.slice(i, i + 16).match(/^(?:b|c)?r(#*)"/)
+      const end = '"' + m[1]
+      out += ' '.repeat(m[0].length)
+      i += m[0].length
+      while (i < src.length && !src.startsWith(end, i)) {
+        out += src[i] === '\n' ? '\n' : ' '
+        i++
+      }
+      if (i < src.length) {
+        out += ' '.repeat(end.length)
+        i += end.length
+      }
+    } else if (c === '"') {
+      out += ' '
+      i++
+      while (i < src.length && src[i] !== '"') {
+        if (src[i] === '\\' && i + 1 < src.length) {
+          out += src[i + 1] === '\n' ? ' \n' : '  '
+          i += 2
+        } else {
+          out += src[i] === '\n' ? '\n' : ' '
+          i++
+        }
+      }
+      if (i < src.length) {
+        out += ' '
+        i++
+      }
+    } else if (c === Q) {
+      if (n === '\\') {
+        const end = src.indexOf(Q, i + 2)
+        const nl = src.indexOf('\n', i)
+        if (end !== -1 && (nl === -1 || end < nl)) {
+          out += ' '.repeat(end - i + 1)
+          i = end + 1
+          continue
+        }
+      } else if (n && n !== '\n' && src[i + 2] === Q) {
+        out += '   '
+        i += 3
+        continue
+      }
+      out += c
+      i++
+    } else {
+      out += c
+      i++
+    }
+  }
+  return out
+}
+
+const bad = []
+for (const file of files) {
+  const raw = fs.readFileSync(file, 'utf8')
+  const rawLines = raw.split(/\r?\n/)
+  const codeLines = stripRust(raw).split(/\r?\n/)
+  let braceDepth = 0
+  let pendingPaused = false
+  let pendingDepth = -1
+  let pausedDepth = -1
+  let attr = ''
+  let attrDepth = 0
+  for (let idx = 0; idx < codeLines.length; idx++) {
+    const line = codeLines[idx]
+    let pausedOnLine = pausedDepth !== -1
+    for (let j = 0; j < line.length; j++) {
+      const ch = line[j]
+      if (attrDepth > 0) {
+        attr += ch
+        if (ch === '[') {
+          attrDepth++
+        } else if (ch === ']') {
+          attrDepth--
+          if (attrDepth === 0) {
+            if (/^#\[\s*(?:::)?tokio::test\b/.test(attr)) {
+              pendingPaused = /\bstart_paused\s*=\s*true\b/.test(attr)
+              pendingDepth = braceDepth
+            } else if (/^#\[\s*(?:core::prelude::v1::)?test\b/.test(attr)) {
+              pendingPaused = false
+            }
+            attr = ''
+          }
+        }
+        continue
+      }
+      if (ch === '#' && line[j + 1] === '[') {
+        attr = '#['
+        attrDepth = 1
+        j++
+      } else if (ch === '{') {
+        if (pendingPaused && braceDepth === pendingDepth) {
+          pausedDepth = braceDepth
+          pausedOnLine = true
+          pendingPaused = false
+        }
+        braceDepth++
+      } else if (ch === '}') {
+        braceDepth = Math.max(0, braceDepth - 1)
+        if (pausedDepth !== -1 && braceDepth <= pausedDepth) pausedDepth = -1
+      }
+    }
+    if (/(?<![\w.])sleep\s*\(/.test(line) && !/\bfn\s+sleep\s*\(/.test(line)) {
+      const isThreadSleep = /\bthread::sleep\s*\(/.test(line)
+      if (isThreadSleep || !pausedOnLine) {
+        bad.push(`${file}:${idx + 1}: ${rawLines[idx].trim()}`)
+      }
+    }
+  }
+}
+
+if (bad.length) {
+  console.error(
+    'Wall-clock sleep() found in Rust tests (use #[tokio::test(start_paused = true)] or synchronization primitives instead):',
+  )
+  for (const hit of bad) console.error(`  ${hit}`)
+  process.exit(1)
+}

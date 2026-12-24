@@ -212,10 +212,10 @@ cargo build --manifest-path examples/wasm-plugin/Cargo.toml --target wasm32-wasi
 
 ### C (`wit-bindgen` + `wasi-sdk`)
 
-Generate C bindings from `wit/cordis-plugin.wit` and compile with `wasi-sdk` targeting `wasm32-wasip2`:
+Generate C bindings from `../wit/cordis-plugin.wit` and compile with `wasi-sdk` targeting `wasm32-wasip2`:
 
 ```bash
-wit-bindgen c wit --world plugin --out-dir gen
+wit-bindgen c ../wit --world plugin --out-dir gen
 "${WASI_SDK_PATH}/bin/clang" --target=wasm32-wasip2 -O2 -mexec-model=reactor \
   -Igen src/plugin.c gen/plugin.c gen/plugin_component_type.o \
   -o build/cordis_example_wasm_plugin_c.wasm
@@ -225,10 +225,10 @@ See [`examples/wasm-plugin-c`](https://github.com/cordiverse/cordis/tree/main/ex
 
 ### C++ (`wit-bindgen` + `wasi-sdk` `clang++`)
 
-Generate C ABI bindings from `wit/cordis-plugin.wit` and compile C++20 sources with `wasi-sdk` `clang++`:
+Generate C ABI bindings from `../wit/cordis-plugin.wit` and compile C++20 sources with `wasi-sdk` `clang++`:
 
 ```bash
-wit-bindgen c wit --world plugin --out-dir gen
+wit-bindgen c ../wit --world plugin --out-dir gen
 "${WASI_SDK_PATH}/bin/clang" --target=wasm32-wasip2 -O2 -c -Igen gen/plugin.c -o build/plugin_wit.o
 "${WASI_SDK_PATH}/bin/clang++" --target=wasm32-wasip2 -std=c++20 -O2 -fno-exceptions \
   -mexec-model=reactor -Igen src/plugin.cpp build/plugin_wit.o gen/plugin_component_type.o \
@@ -242,8 +242,8 @@ See [`examples/wasm-plugin-cpp`](https://github.com/cordiverse/cordis/tree/main/
 Generate Go Component Model bindings into `internal/gen` (matching your `go.mod` module path) and compile with TinyGo `>=0.34`:
 
 ```bash
-wit-bindgen-go generate --world plugin --out internal/gen ./wit
-tinygo build -target=wasip2 --wit-package ./wit --wit-world plugin \
+wit-bindgen-go generate --world plugin --out internal/gen ../wit
+tinygo build -target=wasip2 --wit-package ../wit --wit-world plugin \
   -o build/cordis_example_wasm_plugin_go.wasm .
 ```
 
@@ -254,8 +254,8 @@ See [`examples/wasm-plugin-go`](https://github.com/cordiverse/cordis/tree/main/e
 Package a Python `Guest` implementation into a WASI Preview 2 component (`profile: polyglot`):
 
 ```bash
-componentize-py -d wit -w plugin bindings .
-componentize-py -d wit -w plugin componentize app \
+componentize-py -d ../wit -w plugin bindings .
+componentize-py -d ../wit -w plugin componentize app \
   -o build/cordis_example_wasm_plugin_python.wasm
 ```
 
@@ -281,7 +281,7 @@ Start from [`examples/wasm-plugin-js`](https://github.com/cordiverse/cordis/tree
 Manual build command:
 
 ```bash
-jco componentize src/plugin.js --wit wit --world-name plugin \
+jco componentize src/plugin.js --wit ../wit --world-name plugin \
   -o build/cordis_example_wasm_plugin_js.wasm
 ```
 
@@ -308,7 +308,7 @@ Manual build commands:
 
 ```bash
 tsc
-jco componentize dist/plugin.js --wit wit --world-name plugin \
+jco componentize dist/plugin.js --wit ../wit --world-name plugin \
   -o build/cordis_example_wasm_plugin_ts.wasm
 ```
 
