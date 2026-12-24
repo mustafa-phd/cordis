@@ -245,89 +245,13 @@ async fn b1_guest_return_paths_enforce_max_payload_bytes() {
 // ---------------------------------------------------------------------------
 
 fn build_subscribe_in_dispose_plugin_wasm(init_topic: &str, dispose_topic: &str) -> Vec<u8> {
-  fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("\\{b:02x}")).collect()
-  }
-  let init_hex = hex(init_topic.as_bytes());
-  let init_len = init_topic.len();
-  let disp_hex = hex(dispose_topic.as_bytes());
-  let disp_len = dispose_topic.len();
-
-  let wat = format!(
-    r#"
-(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "subscribe" (func (param "topic" string) (result (result (error string)))))
-  ))
-
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32) (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-
-  (alias export $host "subscribe" (func $host_sub))
-  (core func $core_host_sub (canon lower (func $host_sub) (memory $memory) (realloc $realloc)))
-
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (import "env" "host_sub" (func $host_sub (param i32 i32 i32)))
-
-    (data (i32.const 64) "{init_hex}")
-    (data (i32.const 128) "{disp_hex}")
-
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_sub (i32.const 64) (i32.const {init_len}) (i32.const 256))
-      (if (i32.ne (i32.load8_u (i32.const 256)) (i32.const 0))
-        (then (unreachable))
-      )
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-
-    ;; dispose: attempts to subscribe to dispose_topic; expects Err (tag != 0).
-    (func (export "dispose")
-      (call $host_sub (i32.const 128) (i32.const {disp_len}) (i32.const 256))
-      (if (i32.eq (i32.load8_u (i32.const 256)) (i32.const 0))
-        (then (unreachable))
-      )
-    )
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance
-      (export "memory" (memory $memory))
-      (export "host_sub" (func $core_host_sub))
-    ))
-  ))
-
-  {}
-)
-"#,
-    common::GUEST_LIFTS_AND_EXPORT_WAT
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}")"#, common::escape_wat_bytes(init_topic.as_bytes()), common::escape_wat_bytes(dispose_topic.as_bytes()));
+  let apply = format!(
+    "(call $host_sub (i32.const 64) (i32.const {}) (i32.const 256)) (if (i32.ne (i32.load8_u (i32.const 256)) (i32.const 0)) (then (unreachable))) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)",
+    init_topic.len()
   );
-  wat::parse_str(&wat).expect("build_subscribe_in_dispose_plugin_wasm WAT")
+  let dispose = format!("(call $host_sub (i32.const 128) (i32.const {}) (i32.const 256)) (if (i32.eq (i32.load8_u (i32.const 256)) (i32.const 0)) (then (unreachable)))", dispose_topic.len());
+  common::compile_plugin("subscribe-in-dispose", common::PluginSpec { host_sub: true, defs: &defs, apply: &apply, dispose: &dispose, ..Default::default() })
 }
 
 #[tokio::test]
@@ -860,100 +784,17 @@ fn trust_store_load_from_path_allows_symlinked_ancestors_and_rejects_symlinked_k
 // ---------------------------------------------------------------------------
 
 fn build_provide_plugin_wasm(service: &str) -> Vec<u8> {
-  let svc_hex = common::escape_wat_bytes(service.as_bytes());
-  let svc_len = service.len();
-  let bump = (2048 + svc_len + 64).max(4096);
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "provide" (func (param "service" string) (result (result (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const {bump}))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "provide" (func $host_provide))
-  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
-    (data (i32.const 1024) "{svc_hex}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
-  ))
-  {lifts}
-)"#,
-    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
-  );
-  wat::parse_str(&wat).expect("provide plugin WAT")
+  let defs = format!(r#"(data (i32.const 1024) "{}")"#, common::escape_wat_bytes(service.as_bytes()));
+  let apply = format!("(call $host_provide (i32.const 1024) (i32.const {}) (i32.const 256)) (i32.const 256)", service.len());
+  let bump_start = (2048 + service.len() + 64).max(4096);
+  common::compile_plugin("provide plugin", common::PluginSpec { pages: 2, bump_start, host_provide: true, defs: &defs, apply: &apply, ..Default::default() })
 }
 
 fn build_log_plugin_wasm(message: &str) -> Vec<u8> {
-  let msg_hex = common::escape_wat_bytes(message.as_bytes());
-  let msg_len = message.len();
-  let bump = (2048 + msg_len + 64).max(4096);
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (type $level' (enum "trace" "debug" "info" "warn" "error"))
-    (export "level" (type $level (eq $level')))
-    (export "log" (func (param "level" $level) (param "message" string)))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const {bump}))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "log" (func $host_log))
-  (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_log" (func $host_log (param i32 i32 i32)))
-    (data (i32.const 1024) "{msg_hex}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_log (i32.const 2) (i32.const 1024) (i32.const {msg_len}))
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256))
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_log" (func $core_host_log))))
-  ))
-  {lifts}
-)"#,
-    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
-  );
-  wat::parse_str(&wat).expect("log plugin WAT")
+  let defs = format!(r#"(data (i32.const 1024) "{}")"#, common::escape_wat_bytes(message.as_bytes()));
+  let apply = format!("(call $host_log (i32.const 2) (i32.const 1024) (i32.const {})) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256)", message.len());
+  let bump_start = (2048 + message.len() + 64).max(4096);
+  common::compile_plugin("log plugin", common::PluginSpec { pages: 2, bump_start, host_log: true, defs: &defs, apply: &apply, ..Default::default() })
 }
 
 #[tokio::test]
@@ -1250,55 +1091,17 @@ async fn config_schema_validates_once_at_activation_and_scales_pooled_instances(
     .unwrap();
 
   // Plugin that calls pool_probe::init in apply and pool_probe::work in on-call.
-  let wasm = {
-    let svc_hex = common::escape_wat_bytes(b"pool_probe");
-    let wat = format!(
-      r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (data (i32.const 64) "{svc_hex}")
-    (data (i32.const 128) "init")
-    (data (i32.const 192) "work")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_call (i32.const 64) (i32.const 10) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (call $host_call (i32.const 64) (i32.const 10) (i32.const 192) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
-  ))
-  {lifts}
-)"#,
-      lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
-    );
-    wat::parse_str(&wat).expect("pooled schema plugin WAT")
-  };
+  let wasm = common::compile_plugin(
+    "pooled schema plugin",
+    common::PluginSpec {
+      pages: 2,
+      host_call: true,
+      defs: r#"(data (i32.const 64) "pool_probe") (data (i32.const 128) "init") (data (i32.const 192) "work")"#,
+      apply: "(call $host_call (i32.const 64) (i32.const 10) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.const 256)",
+      on_call: "(call $host_call (i32.const 64) (i32.const 10) (i32.const 192) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.const 256)",
+      ..Default::default()
+    },
+  );
 
   let compiled = loader
     .compile(
@@ -1767,48 +1570,16 @@ async fn disposal_health_reports_aborted_during_async_dispose_and_disposed_after
     .unwrap();
 
   // Guest whose `dispose` export invokes `host.call("dispose_gate", "wait", [])`.
-  let svc_hex = common::escape_wat_bytes(b"dispose_gate");
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (data (i32.const 64) "{svc_hex}")
-    (data (i32.const 128) "wait")
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "dispose")
-      (call $host_call (i32.const 64) (i32.const 12) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
-    )
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
-  ))
-  {lifts}
-)"#,
-    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  let wasm = common::compile_plugin(
+    "dispose-gate plugin",
+    common::PluginSpec {
+      pages: 2,
+      host_call: true,
+      defs: r#"(data (i32.const 64) "dispose_gate") (data (i32.const 128) "wait")"#,
+      dispose: "(call $host_call (i32.const 64) (i32.const 12) (i32.const 128) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))",
+      ..Default::default()
+    },
   );
-  let wasm = wat::parse_str(&wat).expect("dispose-gate plugin WAT");
 
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
   let compiled =
@@ -2149,49 +1920,10 @@ fn build_oversized_return_plugin_wasm(return_err: bool, byte_len: usize) -> Vec<
   let pages = ((4096 + byte_len) / 65536) + 2;
   let tag = if return_err { 1 } else { 0 };
   let fill_byte = if return_err { b'e' } else { b'a' };
-  let wat = format!(
-    r#"(component
-  (core module $mem_mod
-    (memory (export "memory") {pages})
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (core module $impl_mod
-    (import "env" "memory" (memory {pages}))
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (memory.fill (i32.const 4096) (i32.const {fill_byte}) (i32.const {byte_len}))
-      (i32.store (i32.const 256) (i32.const {tag}))
-      (i32.store (i32.const 260) (i32.const 4096))
-      (i32.store (i32.const 264) (i32.const {byte_len}))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory))))
-  ))
-  {lifts}
-)"#,
-    lifts = common::GUEST_LIFTS_AND_EXPORT_WAT,
+  let on_call = format!(
+    "(memory.fill (i32.const 4096) (i32.const {fill_byte}) (i32.const {byte_len})) (i32.store (i32.const 256) (i32.const {tag})) (i32.store (i32.const 260) (i32.const 4096)) (i32.store (i32.const 264) (i32.const {byte_len})) (i32.const 256)"
   );
-  wat::parse_str(&wat).expect("oversized return plugin WAT")
+  common::compile_plugin("oversized return plugin", common::PluginSpec { pages, on_call: &on_call, ..Default::default() })
 }
 
 #[tokio::test]

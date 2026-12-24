@@ -1,4 +1,4 @@
-use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, TempDir, build_plugin, escape_wat_bytes};
+use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, PluginSpec, TempDir, build_plugin, compile_plugin, escape_wat_bytes};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::MlDsa65Keypair;
 use cordis_package_wasm::wire::services::ssr::TemplateValue;
@@ -10,58 +10,13 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 fn build_rpc_caller_plugin_wasm(service: &str, method: &str) -> Vec<u8> {
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (data (i32.const 64) "{svc_bytes}")
-    (data (i32.const 192) "{meth_bytes}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-      (call $host_call (i32.const 64) (i32.const {svc_len}) (i32.const 192) (i32.const {meth_len}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 512))
-      (i32.const 512)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
-    (export "memory" (memory $memory))
-    (export "host_call" (func $core_host_call))
-  ))))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#,
-    svc_bytes = escape_wat_bytes(service.as_bytes()),
-    svc_len = service.len(),
-    meth_bytes = escape_wat_bytes(method.as_bytes()),
-    meth_len = method.len(),
+  let defs = format!(r#"(data (i32.const 64) "{}") (data (i32.const 192) "{}")"#, escape_wat_bytes(service.as_bytes()), escape_wat_bytes(method.as_bytes()));
+  let on_call = format!(
+    "(call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const {}) (local.get $payload_ptr) (local.get $payload_len) (i32.const 512)) (i32.const 512)",
+    service.len(),
+    method.len()
   );
-  wat::parse_str(&wat).expect("parse rpc caller wat")
+  compile_plugin("rpc caller", PluginSpec { host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
 
 // ---------------------------------------------------------------------------
@@ -138,64 +93,19 @@ async fn detached_and_sidecar_signed_manifests_preserve_trust_gated_passthrough_
 }
 
 fn build_event_emitter_plugin_wasm(topic: &str) -> Vec<u8> {
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "emit" (func $host_emit))
-  (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
-    (data (i32.const 64) "{topic_bytes}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      ;; call host_emit(topic, []) -> ret at 512: [tag @ 512, u32 or (err_ptr, err_len)]
-      (call $host_emit (i32.const 64) (i32.const {topic_len}) (i32.const 0) (i32.const 0) (i32.const 512))
+  let defs = format!(r#"(data (i32.const 64) "{}")"#, escape_wat_bytes(topic.as_bytes()));
+  let on_call = format!(
+    r#"(call $host_emit (i32.const 64) (i32.const {len}) (i32.const 0) (i32.const 0) (i32.const 512))
       (if (i32.eq (i32.load8_u (i32.const 512)) (i32.const 0)) (then
-        ;; Return Ok([])
         (i32.store (i32.const 600) (i32.const 0))
         (i32.store (i32.const 604) (i32.const 0))
         (i32.store (i32.const 608) (i32.const 0))
         (return (i32.const 600))
       ))
-      ;; Propagate Err(string) from 512..524
-      (i32.const 512)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod (with "env" (instance
-    (export "memory" (memory $memory))
-    (export "host_emit" (func $core_host_emit))
-  ))))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#,
-    topic_bytes = escape_wat_bytes(topic.as_bytes()),
-    topic_len = topic.len(),
+      (i32.const 512)"#,
+    len = topic.len(),
   );
-  wat::parse_str(&wat).expect("parse event emitter wat")
+  compile_plugin("event emitter", PluginSpec { host_emit: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
 
 #[tokio::test]
@@ -1288,7 +1198,6 @@ async fn kv_rpc_service_with_backend_matches_kv_store_across_all_14_methods() {
 async fn file_kv_backend_persists_cas_monotonicity_ttl_compacts_and_rejects_traversal() {
   use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
   use cordis_package_wasm::wire::services::kv::{KvCasResult, KvSetEntry};
-  use std::time::Duration;
 
   let dir = std::env::temp_dir().join(format!("cordis-file-kv-test-{}", std::process::id()));
   let _ = std::fs::remove_dir_all(&dir);
@@ -1303,10 +1212,9 @@ async fn file_kv_backend_persists_cas_monotonicity_ttl_compacts_and_rejects_trav
       assert!(backend.set(bad_store.into(), "k".into(), b"v".to_vec(), None).await.is_err(), "store name `{bad_store}` must be rejected");
     }
 
-    // Write normal key, long-TTL key, short-TTL key, and CAS key.
+    // Write normal key, long-TTL key, and CAS key.
     backend.set("state".into(), "persist".into(), b"hello".to_vec(), None).await.unwrap();
     backend.set("state".into(), "long_ttl".into(), b"survives".to_vec(), Some(60_000)).await.unwrap();
-    backend.set("state".into(), "short_ttl".into(), b"expires".to_vec(), Some(40)).await.unwrap();
     let cas1 = backend.compare_and_swap("state".into(), "ver".into(), None, b"v1".to_vec(), None).await.unwrap();
     let v1 = match cas1 {
       KvCasResult::Swapped { version } => version,
@@ -1334,8 +1242,19 @@ async fn file_kv_backend_persists_cas_monotonicity_ttl_compacts_and_rejects_trav
     assert!(backend.delete("state".into(), "tmp".into()).await.unwrap());
   }
 
-  // Wait for short_ttl (40ms) to expire while backend is dropped.
-  tokio::time::sleep(Duration::from_millis(80)).await;
+  // Deterministically append an already-expired Set record (`expires_at_unix_ms = Some(1)`)
+  // to verify replay drops expired TTL entries without any wall-clock sleep.
+  {
+    use std::io::Write;
+    #[derive(serde::Serialize)]
+    enum ReplaySetRecord<'a> {
+      Set { key: &'a str, value: &'a [u8], expires_at_unix_ms: Option<u64>, version: u64 },
+    }
+    let rec = cordis_package_wasm::encode_postcard(&ReplaySetRecord::Set { key: "short_ttl", value: b"expires", expires_at_unix_ms: Some(1), version: 1 }).unwrap();
+    let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("state.kvlog")).unwrap();
+    f.write_all(&(rec.len() as u32).to_le_bytes()).unwrap();
+    f.write_all(&rec).unwrap();
+  }
 
   // Re-open from disk and verify persistence, TTL expiry, and CAS version monotonicity.
   {

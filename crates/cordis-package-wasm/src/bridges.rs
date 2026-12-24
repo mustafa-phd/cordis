@@ -34,6 +34,13 @@ mod net {
   //! Network WASM RPC adapters: HTTP server route registration (`cordis-server`)
   //! and outbound HTTP client / streaming (`cordis-http`).
 
+  const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
+
+  fn compute_stream_chunk_limit(max_bytes: usize, requested: Option<u32>) -> usize {
+    let max_chunk = max_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
+    requested.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk)
+  }
+
   #[derive(serde::Serialize)]
   struct BorrowedHttpStreamReadResponse<'a> {
     chunk: &'a [u8],
@@ -59,7 +66,6 @@ mod net {
     use std::time::Duration;
 
     pub use crate::{DEFAULT_MAX_GLOBAL_ROUTES, DEFAULT_MAX_INBOUND_STREAM_BYTES};
-    const STREAM_CHUNK_ENVELOPE_OVERHEAD: usize = 16;
     const MAX_CONSECUTIVE_EMPTY_CHUNKS: usize = 8;
     const DEFAULT_INBOUND_STREAM_TIMEOUT_MS: u64 = 30_000;
     const DEFAULT_RESERVED_ROUTE_PREFIXES: &[&str] = &["/hmr"];
@@ -299,7 +305,7 @@ mod net {
         if st.terminated {
           return None;
         }
-        let chunk_budget = st.max_payload_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
+        let chunk_budget = st.max_payload_bytes.saturating_sub(super::STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
         let mut empty_pulls = 0usize;
         loop {
           match st
@@ -406,14 +412,32 @@ mod net {
       }
 
       fn get_owned_inbound_stream(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<InboundRequestStreamHandle>, String> {
-        let Some(entry) = self.inbound_streams.get_entry(id) else {
-          return Err(format!("HTTP request body stream {id} not found or already closed"));
-        };
-        if !caller.is_host() && entry.owner != caller.owner_id() {
-          return Err(format!("HTTP request body stream {id} does not belong to caller"));
-        }
-        Ok(Arc::clone(&entry.value))
+        self.inbound_streams.get_owned(id, caller, "HTTP request body stream")
       }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch_route_envelope<Req: serde::Serialize + Sync>(
+      handle: WasmPluginHandle, res: &cordis_server::Response, ev: &str, envelope: &Req, outbound_streaming: bool, max_payload_bytes: usize, mut guard: Option<InboundRequestGuard>,
+      map_err: impl Fn(crate::WasmHostError) -> ServerError,
+    ) -> Result<(), ServerError> {
+      if outbound_streaming {
+        let (resp, affinity) = handle.call_service_typed_with_affinity::<Req, HttpStreamRouteResponse>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
+        if resp.initial_chunk.len() > max_payload_bytes {
+          return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
+        }
+        apply_response_head(res, resp.status, resp.status_text, resp.headers);
+        if resp.eof {
+          res.bytes(resp.initial_chunk);
+        } else {
+          res.stream(build_streaming_body(handle, affinity, resp.stream_id, resp.initial_chunk, max_payload_bytes, guard.take()));
+        }
+      } else {
+        let resp = handle.call_service_typed::<Req, HttpResponseEnvelope>(SERVICE_SERVER, ev, envelope).await.map_err(map_err)?;
+        apply_response_head(res, resp.status, resp.status_text, resp.headers);
+        res.bytes(resp.body);
+      }
+      Ok(())
     }
 
     #[derive(Clone)]
@@ -512,7 +536,7 @@ mod net {
                 id
               };
               let stream_handle = lock(&reg).inbound_streams.get_entry(stream_id).map(|e| Arc::clone(&e.value));
-              let mut guard = Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id });
+              let guard = Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id });
               let envelope = HttpStreamingRequestEnvelope { method, url, path, query, headers, params, body_stream_id: stream_id };
               let map_call_err = |e: crate::WasmHostError| {
                 if stream_handle.as_ref().is_some_and(|h| h.overflowed.load(Ordering::Acquire)) {
@@ -521,22 +545,7 @@ mod net {
                   ServerError::internal(e.to_string())
                 }
               };
-              if mode.is_outbound_streaming() {
-                let (resp, affinity) = handle.call_service_typed_with_affinity::<HttpStreamingRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await.map_err(map_call_err)?;
-                if resp.initial_chunk.len() > max_payload_bytes {
-                  return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
-                }
-                apply_response_head(&res, resp.status, resp.status_text, resp.headers);
-                if resp.eof {
-                  res.bytes(resp.initial_chunk);
-                } else {
-                  res.stream(build_streaming_body(handle, affinity, resp.stream_id, resp.initial_chunk, max_payload_bytes, guard.take()));
-                }
-              } else {
-                let resp = handle.call_service_typed::<HttpStreamingRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await.map_err(map_call_err)?;
-                apply_response_head(&res, resp.status, resp.status_text, resp.headers);
-                res.bytes(resp.body);
-              }
+              dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, guard, map_call_err).await?;
               return Ok(None);
             }
             let envelope = HttpRequestEnvelope {
@@ -554,23 +563,7 @@ mod net {
                 b
               },
             };
-            if mode.is_outbound_streaming() {
-              let (resp, affinity) =
-                handle.call_service_typed_with_affinity::<HttpRequestEnvelope, HttpStreamRouteResponse>(SERVICE_SERVER, &ev, &envelope).await.map_err(|e| ServerError::internal(e.to_string()))?;
-              if resp.initial_chunk.len() > max_payload_bytes {
-                return Err(ServerError::internal(format!("streaming response initial chunk ({} bytes) exceeds maximum allowed ({max_payload_bytes} bytes)", resp.initial_chunk.len())));
-              }
-              apply_response_head(&res, resp.status, resp.status_text, resp.headers);
-              if resp.eof {
-                res.bytes(resp.initial_chunk);
-              } else {
-                res.stream(build_streaming_body(handle, affinity, resp.stream_id, resp.initial_chunk, max_payload_bytes, None));
-              }
-            } else {
-              let resp = handle.call_service_typed::<HttpRequestEnvelope, HttpResponseEnvelope>(SERVICE_SERVER, &ev, &envelope).await.map_err(|e| ServerError::internal(e.to_string()))?;
-              apply_response_head(&res, resp.status, resp.status_text, resp.headers);
-              res.bytes(resp.body);
-            }
+            dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, None, |e| ServerError::internal(e.to_string())).await?;
             Ok(None)
           })
         });
@@ -739,8 +732,7 @@ mod net {
             },
             "request_body_read" (req: HttpRequestBodyReadRequest) => {
               let handle = lock(&registry.inner).get_owned_inbound_stream(req.stream_id, &caller)?;
-              let max_chunk = max_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
-              let limit = req.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk);
+              let limit = super::compute_stream_chunk_limit(max_bytes, req.max_bytes);
               let mut state = handle.state.lock().await;
               if state.closed {
                 return Err(format!("HTTP request body stream {} is already closed", req.stream_id));
@@ -820,7 +812,6 @@ mod net {
     use tokio::time::Instant;
     use url::Url;
 
-    const STREAM_READ_ENVELOPE_OVERHEAD: usize = 16;
     const UPLOAD_CHANNEL_CAPACITY: usize = 4;
     pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
@@ -953,13 +944,7 @@ mod net {
 
     impl HttpStreamRegistry {
       fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext) -> Result<Arc<HttpStreamHandle>, String> {
-        let Some(entry) = self.streams.get_entry(id) else {
-          return Err(format!("HTTP stream {id} not found or already closed"));
-        };
-        if !caller.is_host() && entry.owner != caller.owner_id() {
-          return Err(format!("HTTP stream {id} does not belong to caller"));
-        }
-        Ok(Arc::clone(&entry.value))
+        self.streams.get_owned(id, caller, "HTTP stream")
       }
     }
 
@@ -1112,8 +1097,7 @@ mod net {
             },
             "stream_read" (req: HttpStreamReadRequest) => {
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
-              let max_chunk = caller_max_bytes.saturating_sub(STREAM_READ_ENVELOPE_OVERHEAD).max(1);
-              let limit = req.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk);
+              let limit = super::compute_stream_chunk_limit(caller_max_bytes, req.max_bytes);
               let mut state = handle.state.lock().await;
               let StreamState::Download { stream, pending, bytes_read, max_download_bytes } = &mut *state else {
                 return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
@@ -1272,7 +1256,7 @@ use crate::wire::services::env::{EnvGetRequest, EnvGetResponse, EnvListResponse}
 use crate::wire::services::logger::LogEntry as LogRpcRequest;
 use crate::wire::services::variables::{VariableGetRequest, VariableGetResponse, VariableListKeysResponse};
 use crate::wire::services::{SERVICE_ENV, SERVICE_LOGGER, SERVICE_VARIABLES};
-use crate::{WasmRpcCallerContext, WasmRpcService, decode_postcard, encode_postcard};
+use crate::{WasmRpcCallerContext, WasmRpcService};
 use cordis_core::lock::{read, write};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, RwLock};
@@ -1283,14 +1267,6 @@ pub fn encode_rpc_bounded<T: serde::Serialize + ?Sized>(val: &T, max_bytes: usiz
 
 pub fn decode_rpc_bounded<T: serde::de::DeserializeOwned>(bytes: &[u8], max_bytes: usize) -> Result<T, String> {
   crate::wire::codec::decode_bounded(bytes, max_bytes).map_err(|e| e.to_string())
-}
-
-pub fn encode_rpc<T: serde::Serialize + ?Sized>(val: &T) -> Result<Vec<u8>, String> {
-  encode_postcard(val).map_err(|e| e.to_string())
-}
-
-pub fn decode_rpc<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T, String> {
-  decode_postcard(bytes).map_err(|e| e.to_string())
 }
 
 #[cfg(any(feature = "bridge-server", feature = "bridge-http", feature = "bridge-timer", feature = "bridge-ssr"))]
@@ -1407,6 +1383,20 @@ impl<T> OwnedBridgeTable<T> {
   #[cfg(any(feature = "bridge-server", feature = "bridge-http"))]
   fn get_entry(&self, id: u64) -> Option<&OwnedBridgeEntry<T>> {
     self.entries.get(&id)
+  }
+
+  #[cfg(any(feature = "bridge-server", feature = "bridge-http"))]
+  fn get_owned(&self, id: u64, caller: &WasmRpcCallerContext, label: &str) -> Result<T, String>
+  where
+    T: Clone,
+  {
+    let Some(entry) = self.entries.get(&id) else {
+      return Err(format!("{label} {id} not found or already closed"));
+    };
+    if !caller.is_host() && entry.owner != caller.owner_id() {
+      return Err(format!("{label} {id} does not belong to caller"));
+    }
+    Ok(entry.value.clone())
   }
 
   #[cfg(feature = "bridge-server")]
@@ -2595,45 +2585,30 @@ pub mod kv {
     fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>>;
   }
 
+  macro_rules! kv_store_ready {
+    ($self:ident; $($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty => $body:expr;)*) => {
+      $(fn $name(&$self, $($arg: $ty),*) -> BoxFuture<'static, Result<$ret, String>> { Box::pin(std::future::ready($body)) })*
+    };
+  }
+
   impl KvBackend for KvStore {
     fn max_batch_items(&self) -> usize {
       self.inner.max_batch_items.load(Ordering::Acquire)
     }
-    fn get(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<Vec<u8>>, String>> {
-      Box::pin(std::future::ready(Ok(self.get(&store, &key))))
-    }
-    fn exists(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      Box::pin(std::future::ready(Ok(self.exists(&store, &key))))
-    }
-    fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>> {
-      Box::pin(std::future::ready(self.set(store, key, value, ttl_ms)))
-    }
-    fn delete(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      Box::pin(std::future::ready(Ok(self.delete(&store, &key))))
-    }
-    fn list_keys(&self, store: String, prefix: Option<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<String>, String>> {
-      Box::pin(std::future::ready(self.list_keys_bounded(&store, prefix.as_deref(), max_bytes)))
-    }
-    fn list_keys_page(&self, store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> BoxFuture<'static, Result<KvListKeysPageResponse, String>> {
-      Box::pin(std::future::ready(self.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes)))
-    }
-    fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>> {
-      Box::pin(std::future::ready(self.increment(store, key, delta, ttl_ms)))
-    }
-    fn get_versioned(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<KvVersionedValue>, String>> {
-      Box::pin(std::future::ready(Ok(self.get_versioned(&store, &key))))
-    }
-    fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>> {
-      Box::pin(std::future::ready(self.compare_and_swap(store, key, expected_version, value, ttl_ms)))
-    }
-    fn get_many(&self, store: String, keys: Vec<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<Option<Vec<u8>>>, String>> {
-      Box::pin(std::future::ready(self.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect())))
-    }
-    fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>> {
-      Box::pin(std::future::ready(self.set_many(store, entries, max_value_bytes)))
-    }
-    fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>> {
-      Box::pin(std::future::ready(self.delete_many(&store, &keys)))
+    kv_store_ready! {
+      self;
+      get(store: String, key: String) -> Option<Vec<u8>> => Ok(self.get(&store, &key));
+      exists(store: String, key: String) -> bool => Ok(self.exists(&store, &key));
+      set(store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> () => self.set(store, key, value, ttl_ms);
+      delete(store: String, key: String) -> bool => Ok(self.delete(&store, &key));
+      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String> => self.list_keys_bounded(&store, prefix.as_deref(), max_bytes);
+      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse => self.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes);
+      increment(store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> i64 => self.increment(store, key, delta, ttl_ms);
+      get_versioned(store: String, key: String) -> Option<KvVersionedValue> => Ok(self.get_versioned(&store, &key));
+      compare_and_swap(store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> KvCasResult => self.compare_and_swap(store, key, expected_version, value, ttl_ms);
+      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>> => self.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect());
+      set_many(store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> () => self.set_many(store, entries, max_value_bytes);
+      delete_many(store: String, keys: Vec<String>) -> u32 => self.delete_many(&store, &keys);
     }
   }
 
@@ -2664,81 +2639,36 @@ pub mod kv {
     }
   }
 
+  macro_rules! kv_router_forward {
+    ($($name:ident(store: String $(, $arg:ident: $ty:ty)*) -> $ret:ty;)*) => {
+      $(
+        fn $name(&self, store: String $(, $arg: $ty)*) -> BoxFuture<'static, Result<$ret, String>> {
+          match self.resolve(&store) {
+            Ok(b) => b.$name(store $(, $arg)*),
+            Err(e) => Box::pin(std::future::ready(Err(e))),
+          }
+        }
+      )*
+    };
+  }
+
   impl KvBackend for KvRouter {
     fn max_batch_items(&self) -> usize {
       self.default_backend.as_ref().map_or(DEFAULT_MAX_BATCH_ITEMS, |b| b.max_batch_items())
     }
-    fn get(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<Vec<u8>>, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.get(store, key),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn exists(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.exists(store, key),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.set(store, key, value, ttl_ms),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn delete(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.delete(store, key),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn list_keys(&self, store: String, prefix: Option<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<String>, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.list_keys(store, prefix, max_bytes),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn list_keys_page(&self, store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> BoxFuture<'static, Result<KvListKeysPageResponse, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.list_keys_page(store, prefix, cursor, limit, max_bytes),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.increment(store, key, delta, ttl_ms),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn get_versioned(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<KvVersionedValue>, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.get_versioned(store, key),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.compare_and_swap(store, key, expected_version, value, ttl_ms),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn get_many(&self, store: String, keys: Vec<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<Option<Vec<u8>>>, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.get_many(store, keys, max_bytes),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.set_many(store, entries, max_value_bytes),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
-    }
-    fn delete_many(&self, store: String, keys: Vec<String>) -> BoxFuture<'static, Result<u32, String>> {
-      match self.resolve(&store) {
-        Ok(b) => b.delete_many(store, keys),
-        Err(e) => Box::pin(std::future::ready(Err(e))),
-      }
+    kv_router_forward! {
+      get(store: String, key: String) -> Option<Vec<u8>>;
+      exists(store: String, key: String) -> bool;
+      set(store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> ();
+      delete(store: String, key: String) -> bool;
+      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String>;
+      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse;
+      increment(store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> i64;
+      get_versioned(store: String, key: String) -> Option<KvVersionedValue>;
+      compare_and_swap(store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> KvCasResult;
+      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>>;
+      set_many(store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> ();
+      delete_many(store: String, keys: Vec<String>) -> u32;
     }
   }
 
@@ -2979,23 +2909,37 @@ pub mod kv {
     }
   }
 
+  fn wall_expiry_from_ttl(now_ms: u64, ttl_ms: Option<u64>) -> Result<Option<u64>, String> {
+    match ttl_ms {
+      Some(ms) if ms > 0 => Ok(Some(now_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))?)),
+      _ => Ok(None),
+    }
+  }
+
+  fn set_wall_expiry(expiries: &mut HashMap<String, u64>, key: &str, expires_at_unix_ms: Option<u64>) {
+    match expires_at_unix_ms {
+      Some(exp) => {
+        expiries.insert(key.to_owned(), exp);
+      }
+      None => {
+        expiries.remove(key);
+      }
+    }
+  }
+
   impl KvBackend for FileKvBackend {
     fn max_batch_items(&self) -> usize {
       self.inner.store.max_batch_items()
     }
 
-    fn get(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<Vec<u8>>, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(Ok(self.inner.store.get(&store, &key))))
-    }
-
-    fn exists(&self, store: String, key: String) -> BoxFuture<'static, Result<bool, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(Ok(self.inner.store.exists(&store, &key))))
+    kv_store_ready! {
+      self;
+      get(store: String, key: String) -> Option<Vec<u8>> => validate_store_name(&store).map(|()| self.inner.store.get(&store, &key));
+      exists(store: String, key: String) -> bool => validate_store_name(&store).map(|()| self.inner.store.exists(&store, &key));
+      list_keys(store: String, prefix: Option<String>, max_bytes: usize) -> Vec<String> => validate_store_name(&store).and_then(|()| self.inner.store.list_keys_bounded(&store, prefix.as_deref(), max_bytes));
+      list_keys_page(store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> KvListKeysPageResponse => validate_store_name(&store).and_then(|()| self.inner.store.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes));
+      get_versioned(store: String, key: String) -> Option<KvVersionedValue> => validate_store_name(&store).map(|()| self.inner.store.get_versioned(&store, &key));
+      get_many(store: String, keys: Vec<String>, max_bytes: usize) -> Vec<Option<Vec<u8>>> => validate_store_name(&store).and_then(|()| self.inner.store.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect()));
     }
 
     fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<(), String>> {
@@ -3012,17 +2956,10 @@ pub mod kv {
           }
           return Ok(());
         }
-        let expires_at_unix_ms = ttl_ms.map(|ms| now_unix_ms().checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))).transpose()?;
+        let expires_at_unix_ms = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
         inner.store.set(store.clone(), key.clone(), value.clone(), ttl_ms)?;
         let version = inner.store.get_versioned_shared(&store, &key).map_or_else(|| inner.store.bucket_next_version(&store), |(_, v)| v);
-        match expires_at_unix_ms {
-          Some(exp) => {
-            log.wall_expiries.insert(key.clone(), exp);
-          }
-          None => {
-            log.wall_expiries.remove(&key);
-          }
-        }
+        set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
         inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Set { key, value, expires_at_unix_ms, version }])
       })
     }
@@ -3043,30 +2980,13 @@ pub mod kv {
       })
     }
 
-    fn list_keys(&self, store: String, prefix: Option<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<String>, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(self.inner.store.list_keys_bounded(&store, prefix.as_deref(), max_bytes)))
-    }
-
-    fn list_keys_page(&self, store: String, prefix: Option<String>, cursor: Option<String>, limit: Option<u32>, max_bytes: usize) -> BoxFuture<'static, Result<KvListKeysPageResponse, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(self.inner.store.list_keys_page(&store, prefix.as_deref(), cursor.as_deref(), limit, max_bytes)))
-    }
-
     fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<i64, String>> {
       let inner = Arc::clone(&self.inner);
       run_blocking(move || {
         validate_store_name(&store)?;
         let log_arc = inner.store_log(&store);
         let mut log = lock(&log_arc);
-        let wall_exp = match ttl_ms {
-          Some(ms) if ms > 0 => Some(now_unix_ms().checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))?),
-          _ => None,
-        };
+        let wall_exp = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
         let next = inner.store.increment(store.clone(), key.clone(), delta, ttl_ms)?;
         if ttl_ms == Some(0) {
           log.wall_expiries.remove(&key);
@@ -3087,23 +3007,13 @@ pub mod kv {
       })
     }
 
-    fn get_versioned(&self, store: String, key: String) -> BoxFuture<'static, Result<Option<KvVersionedValue>, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(Ok(self.inner.store.get_versioned(&store, &key))))
-    }
-
     fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> BoxFuture<'static, Result<KvCasResult, String>> {
       let inner = Arc::clone(&self.inner);
       run_blocking(move || {
         validate_store_name(&store)?;
         let log_arc = inner.store_log(&store);
         let mut log = lock(&log_arc);
-        let wall_exp = match ttl_ms {
-          Some(ms) if ms > 0 => Some(now_unix_ms().checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))?),
-          _ => None,
-        };
+        let wall_exp = wall_expiry_from_ttl(now_unix_ms(), ttl_ms)?;
         let res = inner.store.compare_and_swap(store.clone(), key.clone(), expected_version, value.clone(), ttl_ms)?;
         if let KvCasResult::Swapped { version } = res {
           if ttl_ms == Some(0) {
@@ -3111,26 +3021,12 @@ pub mod kv {
             inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Delete { key, version }])?;
           } else {
             let expires_at_unix_ms = wall_exp;
-            match expires_at_unix_ms {
-              Some(exp) => {
-                log.wall_expiries.insert(key.clone(), exp);
-              }
-              None => {
-                log.wall_expiries.remove(&key);
-              }
-            }
+            set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
             inner.append_and_maybe_compact(&store, &mut log, &[FileKvRecord::Set { key, value, expires_at_unix_ms, version }])?;
           }
         }
         Ok(res)
       })
-    }
-
-    fn get_many(&self, store: String, keys: Vec<String>, max_bytes: usize) -> BoxFuture<'static, Result<Vec<Option<Vec<u8>>>, String>> {
-      if let Err(e) = validate_store_name(&store) {
-        return Box::pin(std::future::ready(Err(e)));
-      }
-      Box::pin(std::future::ready(self.inner.store.get_many_bounded(&store, &keys, max_bytes).map(|vals| vals.into_iter().map(|v| v.map(|a| a.to_vec())).collect())))
     }
 
     fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> BoxFuture<'static, Result<(), String>> {
@@ -3140,16 +3036,7 @@ pub mod kv {
         let log_arc = inner.store_log(&store);
         let mut log = lock(&log_arc);
         let now_ms = now_unix_ms();
-        let meta: Vec<(String, Option<u64>, Option<u64>)> = entries
-          .iter()
-          .map(|e| {
-            let wall_exp = match e.ttl_ms {
-              Some(ms) if ms > 0 => Some(now_ms.checked_add(ms).ok_or_else(|| format!("kv ttl_ms overflow: {ms}"))?),
-              _ => None,
-            };
-            Ok((e.key.clone(), e.ttl_ms, wall_exp))
-          })
-          .collect::<Result<_, String>>()?;
+        let meta: Vec<(String, Option<u64>, Option<u64>)> = entries.iter().map(|e| Ok((e.key.clone(), e.ttl_ms, wall_expiry_from_ttl(now_ms, e.ttl_ms)?))).collect::<Result<_, String>>()?;
         inner.store.set_many(store.clone(), entries, max_value_bytes)?;
         let mut records = Vec::with_capacity(meta.len());
         let fallback_ver = inner.store.bucket_next_version(&store);
@@ -3158,14 +3045,7 @@ pub mod kv {
             log.wall_expiries.remove(&key);
             records.push(FileKvRecord::Delete { key, version: fallback_ver });
           } else if let Some((val, version)) = inner.store.get_versioned_shared(&store, &key) {
-            match expires_at_unix_ms {
-              Some(exp) => {
-                log.wall_expiries.insert(key.clone(), exp);
-              }
-              None => {
-                log.wall_expiries.remove(&key);
-              }
-            }
+            set_wall_expiry(&mut log.wall_expiries, &key, expires_at_unix_ms);
             records.push(FileKvRecord::Set { key, value: val.to_vec(), expires_at_unix_ms, version });
           }
         }
@@ -3201,81 +3081,70 @@ pub mod kv {
     Ok(encoded)
   }
 
+  macro_rules! kv_rpc_dispatch {
+    ($caller:expr, $method:expr, $payload:expr, $max_bytes:expr; $( $name:literal ($req:ident : $req_ty:ty) => $body:expr ),+ $(,)?) => {
+      rpc_dispatch! {
+        "kv", $method, $payload, $max_bytes;
+        $( $name ($req : $req_ty) => { $caller.check_kv_store(&$req.store)?; $body } ),+
+      }
+    };
+  }
+
   pub fn kv_rpc_service_with_backend(backend: Arc<dyn KvBackend>) -> WasmRpcService {
     WasmRpcService::new_with_context(SERVICE_KV, move |caller, method, payload| {
       let (backend, caller, method) = (Arc::clone(&backend), caller.clone(), method.to_owned());
       Box::pin(async move {
         let max_bytes = caller.max_payload_bytes();
         let max_batch = backend.max_batch_items();
-        rpc_dispatch! {
-          "kv", method.as_str(), payload, max_bytes;
-          "get" (req: KvGetRequest) => {
-            caller.check_kv_store(&req.store)?;
-            let value = backend.get(req.store, req.key).await?;
-            encode_rpc_bounded(&BorrowedKvGetResponse { value: value.as_deref() }, max_bytes)
-          },
-          "exists" (req: KvExistsRequest) => {
-            caller.check_kv_store(&req.store)?;
-            encode_rpc_bounded(&KvExistsResponse { exists: backend.exists(req.store, req.key).await? }, max_bytes)
-          },
+        kv_rpc_dispatch! {
+          caller, method.as_str(), payload, max_bytes;
+          "get" (req: KvGetRequest) => encode_rpc_bounded(&BorrowedKvGetResponse { value: backend.get(req.store, req.key).await?.as_deref() }, max_bytes),
+          "exists" (req: KvExistsRequest) => encode_rpc_bounded(&KvExistsResponse { exists: backend.exists(req.store, req.key).await? }, max_bytes),
           "set" (req: KvSetRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_kv_val_len(req.value.len(), max_bytes)?;
             backend.set(req.store, req.key, req.value, None).await?;
             encode_rpc_bounded(&(), max_bytes)
           },
           "set_with_ttl" (req: KvSetWithTtlRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_kv_val_len(req.value.len(), max_bytes)?;
             validate_ttl_ms(Some(req.ttl_ms))?;
             backend.set(req.store, req.key, req.value, Some(req.ttl_ms)).await?;
             encode_rpc_bounded(&(), max_bytes)
           },
-          "delete" (req: KvDeleteRequest) => {
-            caller.check_kv_store(&req.store)?;
-            encode_rpc_bounded(&KvDeleteResponse { deleted: backend.delete(req.store, req.key).await? }, max_bytes)
-          },
+          "delete" (req: KvDeleteRequest) => encode_rpc_bounded(&KvDeleteResponse { deleted: backend.delete(req.store, req.key).await? }, max_bytes),
           "list_keys" (req: KvListKeysRequest) => {
-            caller.check_kv_store(&req.store)?;
             let keys = backend.list_keys(req.store, None, max_bytes).await?;
             check_encoded_payload_cap("list_keys", encode_rpc_bounded(&KvListKeysResponse { keys }, max_bytes)?, max_bytes)
           },
           "list_keys_prefix" (req: KvListKeysPrefixRequest) => {
-            caller.check_kv_store(&req.store)?;
             let keys = backend.list_keys(req.store, Some(req.prefix), max_bytes).await?;
             check_encoded_payload_cap("list_keys_prefix", encode_rpc_bounded(&KvListKeysResponse { keys }, max_bytes)?, max_bytes)
           },
           "list_keys_page" (req: KvListKeysPageRequest) => {
-            caller.check_kv_store(&req.store)?;
             let page = backend.list_keys_page(req.store, req.prefix, req.cursor, req.limit, max_bytes).await?;
             check_encoded_payload_cap("list_keys_page", encode_rpc_bounded(&page, max_bytes)?, max_bytes)
           },
           "increment" (req: KvIncrementRequest) => {
-            caller.check_kv_store(&req.store)?;
             validate_ttl_ms(req.ttl_ms)?;
             encode_rpc_bounded(&KvIncrementResponse { value: backend.increment(req.store, req.key, req.delta, req.ttl_ms).await? }, max_bytes)
           },
           "get_versioned" (req: KvGetVersionedRequest) => {
-            caller.check_kv_store(&req.store)?;
             let entry = backend.get_versioned(req.store, req.key).await?;
             let borrowed = entry.as_ref().map(|e| BorrowedKvVersionedValue { value: e.value.as_slice(), version: e.version });
             encode_rpc_bounded(&BorrowedKvGetVersionedResponse { entry: borrowed }, max_bytes)
           },
           "compare_and_swap" (req: KvCompareAndSwapRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_kv_val_len(req.value.len(), max_bytes)?;
             validate_ttl_ms(req.ttl_ms)?;
             encode_rpc_bounded(&KvCompareAndSwapResponse { result: backend.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms).await? }, max_bytes)
           },
           "get_many" (req: KvGetManyRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_batch_len_limit("get_many", req.keys.len(), max_batch)?;
             let vals = backend.get_many(req.store, req.keys, max_bytes).await?;
             let borrowed: Vec<Option<&[u8]>> = vals.iter().map(|v| v.as_deref()).collect();
             check_encoded_payload_cap("get_many", encode_rpc_bounded(&BorrowedKvGetManyResponse { values: borrowed }, max_bytes)?, max_bytes)
           },
           "set_many" (req: KvSetManyRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_batch_len_limit("set_many", req.entries.len(), max_batch)?;
             for entry in &req.entries {
               check_kv_val_len(entry.value.len(), max_bytes)?;
@@ -3285,7 +3154,6 @@ pub mod kv {
             encode_rpc_bounded(&(), max_bytes)
           },
           "delete_many" (req: KvDeleteManyRequest) => {
-            caller.check_kv_store(&req.store)?;
             check_batch_len_limit("delete_many", req.keys.len(), max_batch)?;
             encode_rpc_bounded(&KvDeleteManyResponse { deleted: backend.delete_many(req.store, req.keys).await? }, max_bytes)
           },
@@ -3297,75 +3165,43 @@ pub mod kv {
   pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
     WasmRpcService::new_sync_borrowed_with_context(SERVICE_KV, move |caller, method, payload| {
       let max_bytes = caller.max_payload_bytes();
-      rpc_dispatch! {
-        "kv", method, payload, max_bytes;
-        "get" (req: KvGetRequest) => {
-          caller.check_kv_store(&req.store)?;
-          let value = store.get_shared(&req.store, &req.key);
-          encode_rpc_bounded(&BorrowedKvGetResponse { value: value.as_deref() }, max_bytes)
-        },
-        "exists" (req: KvExistsRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvExistsResponse { exists: store.exists(&req.store, &req.key) }, max_bytes)
-        },
+      kv_rpc_dispatch! {
+        caller, method, payload, max_bytes;
+        "get" (req: KvGetRequest) => encode_rpc_bounded(&BorrowedKvGetResponse { value: store.get_shared(&req.store, &req.key).as_deref() }, max_bytes),
+        "exists" (req: KvExistsRequest) => encode_rpc_bounded(&KvExistsResponse { exists: store.exists(&req.store, &req.key) }, max_bytes),
         "set" (req: KvSetRequest) => {
-          caller.check_kv_store(&req.store)?;
           check_kv_val_len(req.value.len(), max_bytes)?;
           store.set(req.store, req.key, req.value, None)?;
           encode_rpc_bounded(&(), max_bytes)
         },
         "set_with_ttl" (req: KvSetWithTtlRequest) => {
-          caller.check_kv_store(&req.store)?;
           check_kv_val_len(req.value.len(), max_bytes)?;
           store.set(req.store, req.key, req.value, Some(req.ttl_ms))?;
           encode_rpc_bounded(&(), max_bytes)
         },
-        "delete" (req: KvDeleteRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(&req.store, &req.key) }, max_bytes)
-        },
-        "list_keys" (req: KvListKeysRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, max_bytes)? }, max_bytes)
-        },
-        "list_keys_prefix" (req: KvListKeysPrefixRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), max_bytes)? }, max_bytes)
-        },
-        "list_keys_page" (req: KvListKeysPageRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, max_bytes)?, max_bytes)
-        },
-        "increment" (req: KvIncrementRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? }, max_bytes)
-        },
+        "delete" (req: KvDeleteRequest) => encode_rpc_bounded(&KvDeleteResponse { deleted: store.delete(&req.store, &req.key) }, max_bytes),
+        "list_keys" (req: KvListKeysRequest) => encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, max_bytes)? }, max_bytes),
+        "list_keys_prefix" (req: KvListKeysPrefixRequest) => encode_rpc_bounded(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), max_bytes)? }, max_bytes),
+        "list_keys_page" (req: KvListKeysPageRequest) => encode_rpc_bounded(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, max_bytes)?, max_bytes),
+        "increment" (req: KvIncrementRequest) => encode_rpc_bounded(&KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? }, max_bytes),
         "get_versioned" (req: KvGetVersionedRequest) => {
-          caller.check_kv_store(&req.store)?;
           let entry = store.get_versioned_shared(&req.store, &req.key);
           let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
           encode_rpc_bounded(&BorrowedKvGetVersionedResponse { entry: borrowed }, max_bytes)
         },
         "compare_and_swap" (req: KvCompareAndSwapRequest) => {
-          caller.check_kv_store(&req.store)?;
           check_kv_val_len(req.value.len(), max_bytes)?;
           encode_rpc_bounded(&KvCompareAndSwapResponse { result: store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? }, max_bytes)
         },
         "get_many" (req: KvGetManyRequest) => {
-          caller.check_kv_store(&req.store)?;
           let shared = store.get_many_bounded(&req.store, &req.keys, max_bytes)?;
-          let values = shared.iter().map(|v| v.as_deref()).collect();
-          encode_rpc_bounded(&BorrowedKvGetManyResponse { values }, max_bytes)
+          encode_rpc_bounded(&BorrowedKvGetManyResponse { values: shared.iter().map(|v| v.as_deref()).collect() }, max_bytes)
         },
         "set_many" (req: KvSetManyRequest) => {
-          caller.check_kv_store(&req.store)?;
           store.set_many(req.store, req.entries, Some(max_bytes))?;
           encode_rpc_bounded(&(), max_bytes)
         },
-        "delete_many" (req: KvDeleteManyRequest) => {
-          caller.check_kv_store(&req.store)?;
-          encode_rpc_bounded(&KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }, max_bytes)
-        },
+        "delete_many" (req: KvDeleteManyRequest) => encode_rpc_bounded(&KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }, max_bytes),
       }
     })
   }
@@ -3805,6 +3641,7 @@ pub mod fs {
 
 #[cfg(feature = "bridge-timer")]
 pub mod timer {
+  use super::encode_rpc_bounded;
   use crate::wire::services::SERVICE_TIMER;
   use crate::wire::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
@@ -4017,6 +3854,29 @@ pub mod timer {
     Ok(())
   }
 
+  #[allow(clippy::too_many_arguments)]
+  fn commit_timer_handle(
+    mut g: std::sync::MutexGuard<'_, TimerBridgeState>, state: &Arc<Mutex<TimerBridgeState>>, caller: &WasmRpcCallerContext, id: u64, dedup_key: Option<TimerDedupKey>,
+    named: Option<(String, NamedEntry)>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>, old_removed: Option<super::OwnedBridgeEntry<TimerEntry>>, max_bytes: usize,
+  ) -> Result<Vec<u8>, String> {
+    let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
+    if inserted {
+      let name = named.as_ref().map(|(n, _)| n.clone());
+      g.insert_handle(id, caller.owner_id(), name, dedup_key, handle, timeout_phase);
+      if let Some((n, entry)) = named {
+        g.named.insert(n, entry);
+      }
+    }
+    drop(g);
+    if let Some(old) = old_removed {
+      old.into_value_and_detach().handle.dispose();
+    }
+    if inserted {
+      register_timer_cleanup(caller.ctx(), state, id)?;
+    }
+    encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)
+  }
+
   pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
     let svc = TimerService;
     let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
@@ -4030,10 +3890,10 @@ pub mod timer {
           caller.check_event_capability(&req.event_name)?;
           let dedup_key = TimerDedupKey::Schedule { owner: caller.owner_id(), delay_ms: req.delay_ms, repeat: req.repeat, event_name: req.event_name.clone() };
           if caller.is_secondary_apply() {
-            return crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
+            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
           }
           let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
-          let mut g = lock(&state);
+          let g = lock(&state);
           check_timer_quota(&g, caller)?;
           let (id, root, owner_ctx, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<[u8]>::from(req.payload));
           let (h, timeout_phase) = if req.repeat {
@@ -4046,38 +3906,27 @@ pub mod timer {
           } else {
             schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data }, None)
           };
-          let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
-          if inserted {
-            g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, timeout_phase);
-          }
-          drop(g);
-          if inserted {
-            register_timer_cleanup(caller.ctx(), &state, id)?;
-          }
-          crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)
+          commit_timer_handle(g, &state, caller, id, Some(dedup_key), None, h, timeout_phase, None, max_bytes)
         },
         "cancel" (req: CancelTimerRequest) => {
           let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
-          crate::bridges::encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
+          encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
         },
         "schedule_cron" (req: ScheduleCronRequest) => {
           caller.check_event_capability(&req.event_name)?;
           let dedup_key = TimerDedupKey::Cron { owner: caller.owner_id(), expression: req.expression.clone(), utc_offset_secs: req.utc_offset_secs, event_name: req.event_name.clone() };
           if caller.is_secondary_apply() {
-            return crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
+            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) }, max_bytes);
           }
           let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
-          let mut g = lock(&state);
+          let g = lock(&state);
           check_timer_quota(&g, caller)?;
           let (id, root, owner_ctx, ev, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<str>::from(req.event_name), Arc::<[u8]>::from(req.payload));
           let h = svc.cron_in(owner_ctx, sched, move || {
             let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
             async move { emit_wasm_event(&root, &ev, &data) }
           });
-          g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, None);
-          drop(g);
-          register_timer_cleanup(caller.ctx(), &state, id)?;
-          crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)
+          commit_timer_handle(g, &state, caller, id, Some(dedup_key), None, h, None, None, max_bytes)
         },
         "schedule_named" (req: ScheduleNamedTimerRequest) => {
           caller.check_event_capability(&req.event_name)?;
@@ -4087,7 +3936,7 @@ pub mod timer {
           }
           if caller.is_secondary_apply() {
             let existing = lock(&state).named.get(&req.name).filter(|e| e.owner == caller.owner_id()).map_or(0, |e| e.timer_id);
-            return crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing }, max_bytes);
+            return encode_rpc_bounded(&ScheduleTimerResponse { timer_id: existing }, max_bytes);
           }
           let validated_kind = match &req.kind {
             NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, false),
@@ -4139,19 +3988,8 @@ pub mod timer {
             _ => unreachable!(),
           };
           let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
-          let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
-          if inserted {
-            g.insert_handle(id, caller.owner_id(), Some(name.clone()), None, handle, timeout_phase);
-            g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
-          }
-          drop(g);
-          if let Some(old) = old_removed {
-            old.into_value_and_detach().handle.dispose();
-          }
-          if inserted {
-            register_timer_cleanup(caller.ctx(), &state, id)?;
-          }
-          crate::bridges::encode_rpc_bounded(&ScheduleTimerResponse { timer_id: id }, max_bytes)
+          let named = Some((name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics }));
+          commit_timer_handle(g, &state, caller, id, None, named, handle, timeout_phase, old_removed, max_bytes)
         },
         "cancel_named" | "pause_named" | "resume_named" | "get_named" (req: NamedTimerRequest) => {
           validate_timer_name(&req.name)?;
@@ -4168,17 +4006,17 @@ pub mod timer {
                 old.into_value_and_detach().handle.dispose();
                 true
               });
-              crate::bridges::encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
+              encode_rpc_bounded(&CancelTimerResponse { cancelled }, max_bytes)
             }
-            "pause_named" => crate::bridges::encode_rpc_bounded(&PauseNamedTimerResponse { paused: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel)) }, max_bytes),
-            "resume_named" => crate::bridges::encode_rpc_bounded(&ResumeNamedTimerResponse { resumed: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel)) }, max_bytes),
-            _ => crate::bridges::encode_rpc_bounded(&GetNamedTimerResponse { info: (!reserved).then(|| lock(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten() }, max_bytes),
+            "pause_named" => encode_rpc_bounded(&PauseNamedTimerResponse { paused: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel)) }, max_bytes),
+            "resume_named" => encode_rpc_bounded(&ResumeNamedTimerResponse { resumed: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel)) }, max_bytes),
+            _ => encode_rpc_bounded(&GetNamedTimerResponse { info: (!reserved).then(|| lock(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten() }, max_bytes),
           }
         },
         "list_named" (_req: ()) => {
           let g = lock(&state);
           let timers = g.named.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner)).map(|(name, e)| e.to_info(name)).collect();
-          crate::bridges::encode_rpc_bounded(&ListNamedTimersResponse { timers }, max_bytes)
+          encode_rpc_bounded(&ListNamedTimersResponse { timers }, max_bytes)
         },
       }
     })

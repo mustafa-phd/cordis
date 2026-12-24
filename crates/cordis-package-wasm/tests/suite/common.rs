@@ -140,30 +140,45 @@ const REALLOC_WAT: &str = r#"
       (local.get $ptr)
     )"#;
 
-const OK_UNIT_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.const 256)";
-const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
+pub const OK_UNIT_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.const 256)";
+pub const OK_EMPTY_BYTES_WAT: &str = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (i32.const 0)) (i32.store (i32.const 264) (i32.const 0)) (i32.const 256)";
 
-struct PluginSpec<'a> {
-  pages: usize,
-  bump_start: usize,
-  host_call: bool,
-  host_emit: bool,
-  host_sub: bool,
-  defs: &'a str,
-  apply: &'a str,
-  on_event: &'a str,
-  on_call: &'a str,
-  dispose: &'a str,
+pub struct PluginSpec<'a> {
+  pub pages: usize,
+  pub bump_start: usize,
+  pub host_call: bool,
+  pub host_emit: bool,
+  pub host_sub: bool,
+  pub host_provide: bool,
+  pub host_log: bool,
+  pub defs: &'a str,
+  pub apply: &'a str,
+  pub on_event: &'a str,
+  pub on_call: &'a str,
+  pub dispose: &'a str,
 }
 
 impl Default for PluginSpec<'_> {
   fn default() -> Self {
-    Self { pages: 1, bump_start: 4096, host_call: false, host_emit: false, host_sub: false, defs: "", apply: OK_UNIT_WAT, on_event: OK_UNIT_WAT, on_call: OK_EMPTY_BYTES_WAT, dispose: "" }
+    Self {
+      pages: 1,
+      bump_start: 4096,
+      host_call: false,
+      host_emit: false,
+      host_sub: false,
+      host_provide: false,
+      host_log: false,
+      defs: "",
+      apply: OK_UNIT_WAT,
+      on_event: OK_UNIT_WAT,
+      on_call: OK_EMPTY_BYTES_WAT,
+      dispose: "",
+    }
   }
 }
 
-fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
-  let has_host = s.host_call || s.host_emit || s.host_sub;
+pub fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
+  let has_host = s.host_call || s.host_emit || s.host_sub || s.host_provide || s.host_log;
   let pages = s.pages;
   let bump = s.bump_start;
   let funcs = format!(
@@ -217,6 +232,18 @@ fn compile_plugin(label: &str, s: PluginSpec<'_>) -> Vec<u8> {
       lowers.push_str("\n  (alias export $host \"subscribe\" (func $host_sub))\n  (core func $core_host_sub (canon lower (func $host_sub) (memory $memory) (realloc $realloc)))");
       core_imports.push_str("\n    (import \"env\" \"host_sub\" (func $host_sub (param i32 i32 i32)))");
       env_exports.push_str("\n      (export \"host_sub\" (func $core_host_sub))");
+    }
+    if s.host_provide {
+      host_exports.push_str("\n    (export \"provide\" (func (param \"service\" string) (result (result (error string)))))");
+      lowers.push_str("\n  (alias export $host \"provide\" (func $host_provide))\n  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))");
+      core_imports.push_str("\n    (import \"env\" \"host_provide\" (func $host_provide (param i32 i32 i32)))");
+      env_exports.push_str("\n      (export \"host_provide\" (func $core_host_provide))");
+    }
+    if s.host_log {
+      host_exports.push_str("\n    (type $level' (enum \"trace\" \"debug\" \"info\" \"warn\" \"error\"))\n    (export \"level\" (type $level (eq $level')))\n    (export \"log\" (func (param \"level\" $level) (param \"message\" string)))");
+      lowers.push_str("\n  (alias export $host \"log\" (func $host_log))\n  (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))");
+      core_imports.push_str("\n    (import \"env\" \"host_log\" (func $host_log (param i32 i32 i32)))");
+      env_exports.push_str("\n      (export \"host_log\" (func $core_host_log))");
     }
     format!(
       r#"(component

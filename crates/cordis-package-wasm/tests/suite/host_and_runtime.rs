@@ -1732,58 +1732,15 @@ async fn host_emit_rejects_oversized_payload_from_guest_with_error_and_warn_log(
 
   // Component whose apply() calls host.emit("allowed:topic", 16 bytes) and returns host.emit's
   // error string (tag=1, ptr, len at retptr 256) directly as apply()'s result<_, string>.
-  let wat = r#"(component
-    (import "cordis:plugin/host@1.0.0" (instance $host
-      (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
-    ))
-    (core module $mem_mod
-      (memory (export "memory") 1)
-      (global $bump (mut i32) (i32.const 4096))
-      (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
-        (local $p i32)
-        (local.set $p (global.get $bump))
-        (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
-        (local.get $p))
-    )
-    (core instance $mem_inst (instantiate $mem_mod))
-    (alias core export $mem_inst "memory" (core memory $memory))
-    (alias core export $mem_inst "realloc" (core func $realloc))
-    (alias export $host "emit" (func $host_emit))
-    (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
-    (core module $impl_mod
-      (import "env" "memory" (memory 1))
-      (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
-      (data (i32.const 512) "ev:ok")
-      (data (i32.const 600) "0123456789abcdef")
-      (func (export "apply") (param i32 i32) (result i32)
-        (call $host_emit (i32.const 512) (i32.const 5) (i32.const 600) (i32.const 16) (i32.const 256))
-        (i32.const 256))
-      (func (export "on_event") (param i32 i32 i32 i32) (result i32) (i32.const 0))
-      (func (export "on_call") (param i32 i32 i32 i32 i32 i32) (result i32) (i32.const 0))
-      (func (export "dispose"))
-    )
-    (core instance $impl_inst (instantiate $impl_mod
-      (with "env" (instance
-        (export "memory" (memory $memory))
-        (export "host_emit" (func $core_host_emit))
-      ))
-    ))
-    (func $f_apply (param "config" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
-    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
-    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
-    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
-    (instance $guest_inst
-      (export "apply" (func $f_apply))
-      (export "on-event" (func $f_on_event))
-      (export "on-call" (func $f_on_call))
-      (export "dispose" (func $f_dispose))
-    )
-    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
-  )"#;
-  let wasm = wat::parse_str(wat).expect("oversized-emit WAT must parse");
+  let wasm = common::compile_plugin(
+    "oversized-emit",
+    common::PluginSpec {
+      host_emit: true,
+      defs: r#"(data (i32.const 512) "ev:ok") (data (i32.const 600) "0123456789abcdef")"#,
+      apply: "(call $host_emit (i32.const 512) (i32.const 5) (i32.const 600) (i32.const 16) (i32.const 256)) (i32.const 256)",
+      ..Default::default()
+    },
+  );
 
   let ctx = Context::new();
   let logs = Arc::new(Mutex::new(Vec::<(WasmLogLevel, String)>::new()));
@@ -1960,52 +1917,17 @@ async fn host_call_cap_and_fuel_charging_enforce_budgets_and_reset_across_pooled
   // 'l' => calls host.log 5 times (returns Ok([]))
   // 'e' => calls host.emit 3 times, returning the 3rd emit's result
   // 'c' => calls host.call("echo", "ping", []) 3 times, returning the 3rd call's result
-  let wat = r#"(component
-    (import "cordis:plugin/host@1.0.0" (instance $host
-      (type $level' (enum "trace" "debug" "info" "warn" "error"))
-      (export "level" (type $level (eq $level')))
-      (export "log" (func (param "level" $level) (param "message" string)))
-      (export "emit" (func (param "topic" string) (param "payload" (list u8)) (result (result u32 (error string)))))
-      (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-    ))
-    (core module $mem_mod
-      (memory (export "memory") 1)
-      (global $bump (mut i32) (i32.const 4096))
-      (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
-        (local $p i32)
-        (local.set $p (global.get $bump))
-        (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
-        (local.get $p))
-    )
-    (core instance $mem_inst (instantiate $mem_mod))
-    (alias core export $mem_inst "memory" (core memory $memory))
-    (alias core export $mem_inst "realloc" (core func $realloc))
-    (alias export $host "log" (func $host_log))
-    (alias export $host "emit" (func $host_emit))
-    (alias export $host "call" (func $host_call))
-    (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
-    (core func $core_host_emit (canon lower (func $host_emit) (memory $memory) (realloc $realloc)))
-    (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-    (core module $impl_mod
-      (import "env" "memory" (memory 1))
-      (import "env" "host_log" (func $host_log (param i32 i32 i32)))
-      (import "env" "host_emit" (func $host_emit (param i32 i32 i32 i32 i32)))
-      (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-      (data (i32.const 512) "msg")
-      (data (i32.const 520) "ev:cap")
-      (data (i32.const 536) "echo")
-      (data (i32.const 544) "ping")
-      (func (export "apply") (param i32 i32) (result i32)
-        (i32.store (i32.const 256) (i32.const 0))
-        (i32.const 256))
-      (func (export "on_event") (param i32 i32 i32 i32) (result i32)
-        (i32.store (i32.const 256) (i32.const 0))
-        (i32.const 256))
-      (func (export "on_call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
-        (local $tag i32)
+  let wasm = common::compile_plugin(
+    "host-call-cap",
+    common::PluginSpec {
+      host_log: true,
+      host_emit: true,
+      host_call: true,
+      defs: r#"(data (i32.const 512) "msg") (data (i32.const 520) "ev:cap") (data (i32.const 536) "echo") (data (i32.const 544) "ping")"#,
+      on_call: r#"(local $tag i32)
         (local $i i32)
         (local.set $tag (i32.load8_u (local.get $meth_ptr)))
-        (if (i32.eq (local.get $tag) (i32.const 108)) ;; 'l'
+        (if (i32.eq (local.get $tag) (i32.const 108))
           (then
             (local.set $i (i32.const 0))
             (loop $l_loop
@@ -2016,7 +1938,7 @@ async fn host_call_cap_and_fuel_charging_enforce_budgets_and_reset_across_pooled
             (i32.store (i32.const 260) (i32.const 0))
             (i32.store (i32.const 264) (i32.const 0))
             (return (i32.const 256))))
-        (if (i32.eq (local.get $tag) (i32.const 101)) ;; 'e'
+        (if (i32.eq (local.get $tag) (i32.const 101))
           (then
             (local.set $i (i32.const 0))
             (loop $e_loop
@@ -2033,33 +1955,10 @@ async fn host_call_cap_and_fuel_charging_enforce_budgets_and_reset_across_pooled
           (call $host_call (i32.const 536) (i32.const 4) (i32.const 544) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $c_loop (i32.lt_u (local.get $i) (i32.const 3))))
-        (i32.const 256))
-      (func (export "dispose"))
-    )
-    (core instance $impl_inst (instantiate $impl_mod
-      (with "env" (instance
-        (export "memory" (memory $memory))
-        (export "host_log" (func $core_host_log))
-        (export "host_emit" (func $core_host_emit))
-        (export "host_call" (func $core_host_call))
-      ))
-    ))
-    (func $f_apply (param "config" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
-    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
-    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
-    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
-    (instance $guest_inst
-      (export "apply" (func $f_apply))
-      (export "on-event" (func $f_on_event))
-      (export "on-call" (func $f_on_call))
-      (export "dispose" (func $f_dispose))
-    )
-    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
-  )"#;
-  let wasm = wat::parse_str(wat).expect("host-call-cap WAT must parse");
+        (i32.const 256)"#,
+      ..Default::default()
+    },
+  );
 
   let ctx = Context::new();
   let rpc_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -2120,47 +2019,17 @@ async fn host_call_fuel_enforces_unified_store_budget_and_timeout_accounting() {
   // - "burn" ('b'): burns ~60_000 instruction fuel (7_500 iters * 8 instrs), then invokes `host.log` 3 times.
   // - "once" ('o'): invokes `host.log` once (used to test host_call_fuel_cost > remaining store fuel).
   // - "slow" ('s'): burns ~8_000 instruction fuel, then invokes `host.call("slow", "hang", b"")`.
-  let wat = r#"(component
-    (import "cordis:plugin/host@1.0.0" (instance $host
-      (type $level' (enum "trace" "debug" "info" "warn" "error"))
-      (export "level" (type $level (eq $level')))
-      (export "log" (func (param "level" $level) (param "message" string)))
-      (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-    ))
-    (core module $mem_mod
-      (memory (export "memory") 1)
-      (global $bump (mut i32) (i32.const 1024))
-      (func (export "cabi_realloc") (param i32 i32 i32 i32) (result i32)
-        (local $p i32)
-        (local.set $p (global.get $bump))
-        (global.set $bump (i32.add (local.get $p) (local.get 3)))
-        (local.get $p))
-    )
-    (core instance $mem_inst (instantiate $mem_mod))
-    (alias core export $mem_inst "memory" (core memory $memory))
-    (alias core export $mem_inst "cabi_realloc" (core func $realloc))
-    (alias export $host "log" (func $host_log))
-    (alias export $host "call" (func $host_call))
-    (core func $core_host_log (canon lower (func $host_log) (memory $memory) (realloc $realloc)))
-    (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-    (core module $impl_mod
-      (import "env" "memory" (memory 1))
-      (import "env" "host_log" (func $host_log (param i32 i32 i32)))
-      (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-      (data (i32.const 512) "msg")
-      (data (i32.const 520) "slow")
-      (data (i32.const 528) "hang")
-      (func (export "apply") (param i32 i32) (result i32)
-        (i32.store (i32.const 256) (i32.const 0))
-        (i32.const 256))
-      (func (export "on_event") (param i32 i32 i32 i32) (result i32)
-        (i32.store (i32.const 256) (i32.const 0))
-        (i32.const 256))
-      (func (export "on_call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
-        (local $tag i32)
+  let wasm = common::compile_plugin(
+    "unified-fuel",
+    common::PluginSpec {
+      bump_start: 1024,
+      host_log: true,
+      host_call: true,
+      defs: r#"(data (i32.const 512) "msg") (data (i32.const 520) "slow") (data (i32.const 528) "hang")"#,
+      on_call: r#"(local $tag i32)
         (local $i i32)
         (local.set $tag (i32.load8_u (local.get $meth_ptr)))
-        (if (i32.eq (local.get $tag) (i32.const 98)) ;; 'b' -> burn ~60k instrs + 3 host logs
+        (if (i32.eq (local.get $tag) (i32.const 98))
           (then
             (local.set $i (i32.const 0))
             (loop $burn
@@ -2175,45 +2044,22 @@ async fn host_call_fuel_enforces_unified_store_budget_and_timeout_accounting() {
             (i32.store (i32.const 260) (i32.const 0))
             (i32.store (i32.const 264) (i32.const 0))
             (return (i32.const 256))))
-        (if (i32.eq (local.get $tag) (i32.const 111)) ;; 'o' -> single host log
+        (if (i32.eq (local.get $tag) (i32.const 111))
           (then
             (call $host_log (i32.const 2) (i32.const 512) (i32.const 3))
             (i32.store (i32.const 256) (i32.const 0))
             (i32.store (i32.const 260) (i32.const 0))
             (i32.store (i32.const 264) (i32.const 0))
             (return (i32.const 256))))
-        ;; 's' -> burn ~8k instrs + call slow RPC
         (local.set $i (i32.const 0))
         (loop $burn_slow
           (local.set $i (i32.add (local.get $i) (i32.const 1)))
           (br_if $burn_slow (i32.lt_u (local.get $i) (i32.const 1000))))
         (call $host_call (i32.const 520) (i32.const 4) (i32.const 528) (i32.const 4) (i32.const 0) (i32.const 0) (i32.const 256))
-        (i32.const 256))
-      (func (export "dispose"))
-    )
-    (core instance $impl_inst (instantiate $impl_mod
-      (with "env" (instance
-        (export "memory" (memory $memory))
-        (export "host_log" (func $core_host_log))
-        (export "host_call" (func $core_host_call))
-      ))
-    ))
-    (func $f_apply (param "config" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc)))
-    (func $f_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
-      (canon lift (core func $impl_inst "on_event") (memory $memory) (realloc $realloc)))
-    (func $f_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-      (canon lift (core func $impl_inst "on_call") (memory $memory) (realloc $realloc)))
-    (func $f_dispose (canon lift (core func $impl_inst "dispose")))
-    (instance $guest_inst
-      (export "apply" (func $f_apply))
-      (export "on-event" (func $f_on_event))
-      (export "on-call" (func $f_on_call))
-      (export "dispose" (func $f_dispose))
-    )
-    (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
-  )"#;
-  let wasm = wat::parse_str(wat).expect("unified-fuel WAT must parse");
+        (i32.const 256)"#,
+      ..Default::default()
+    },
+  );
 
   // 1. Unified budget (~60% instruction fuel + ~60% host-call fuel = ~120% > 100%): must trap OutOfFuel.
   {
@@ -3087,60 +2933,20 @@ async fn prewarm_runs_primary_apply_before_secondary_and_failed_primary_does_not
   fiber2.dispose().await.unwrap();
 }
 
+fn build_echo_provide_plugin_wasm(svc_name: &str) -> Vec<u8> {
+  let defs = format!(r#"(data (i32.const 1024) "{}")"#, common::escape_wat_bytes(svc_name.as_bytes()));
+  let apply = format!("(call $host_provide (i32.const 1024) (i32.const {}) (i32.const 256)) (i32.const 256)", svc_name.len());
+  let on_call = "(i32.store (i32.const 256) (i32.const 0)) (i32.store (i32.const 260) (local.get $payload_ptr)) (i32.store (i32.const 264) (local.get $payload_len)) (i32.const 256)";
+  common::compile_plugin("echo provide plugin", common::PluginSpec { pages: 2, host_provide: true, defs: &defs, apply: &apply, on_call, ..Default::default() })
+}
+
 #[tokio::test]
 async fn service_providing_plugin_prewarm_4_succeeds_without_duplicate_service_errors() {
-  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
   use cordis_core::{FiberOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 
   let svc_name = "prewarm-shared-svc";
-  let svc_hex = escape_wat_bytes(svc_name.as_bytes());
-  let svc_len = svc_name.len();
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "provide" (func (param "service" string) (result (result (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "provide" (func $host_provide))
-  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
-    (data (i32.const 1024) "{svc_hex}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (local.get 4))
-      (i32.store (i32.const 264) (local.get 5))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
-  ))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#
-  );
-  let wasm = wat::parse_str(&wat).expect("valid provide plugin WAT");
+  let wasm = build_echo_provide_plugin_wasm(svc_name);
 
   let ctx = Context::new();
   let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 4, min_idle_instances: 4, ..WasmResourceLimits::default() };
@@ -3220,58 +3026,11 @@ async fn startup_replenishment_warms_pool_to_min_idle_instances_without_faults()
 
 #[tokio::test]
 async fn prewarm_4_host_provide_succeeds_across_repeated_runs_and_rejects_second_fiber() {
-  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
   use cordis_core::{FiberOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
 
   let svc_name = "prewarm-repeat-svc";
-  let svc_hex = escape_wat_bytes(svc_name.as_bytes());
-  let svc_len = svc_name.len();
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "provide" (func (param "service" string) (result (result (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "provide" (func $host_provide))
-  (core func $core_host_provide (canon lower (func $host_provide) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_provide" (func $host_provide (param i32 i32 i32)))
-    (data (i32.const 1024) "{svc_hex}")
-    (func (export "apply") (param i32 i32) (result i32)
-      (call $host_provide (i32.const 1024) (i32.const {svc_len}) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (local.get 4))
-      (i32.store (i32.const 264) (local.get 5))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_provide" (func $core_host_provide))))
-  ))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#
-  );
-  let wasm = wat::parse_str(&wat).expect("valid provide plugin WAT");
+  let wasm = build_echo_provide_plugin_wasm(svc_name);
 
   let limits = WasmResourceLimits { max_concurrent_instances: 4, prewarm_instances: 4, min_idle_instances: 4, ..WasmResourceLimits::default() };
   let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides([svc_name]);
@@ -3306,7 +3065,6 @@ async fn prewarm_4_host_provide_succeeds_across_repeated_runs_and_rejects_second
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted() {
-  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
   use cordis_core::{FiberOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{WasmPluginConfig, WasmPluginHealth, WasmPluginLoader, WasmPluginObserver, WasmTrustPolicy};
   use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3314,63 +3072,21 @@ async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted(
 
   let gate_svc = "partial-drain-gate";
   let tracker_svc = "partial-drain-dispose";
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (data (i32.const 64) "{gate_hex}")
-    (data (i32.const 128) "{tracker_hex}")
-    (data (i32.const 192) "block")
-    (data (i32.const 208) "start")
-    (data (i32.const 224) "finish")
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 192) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 256))
-      (i32.const 256)
-    )
-    (func (export "dispose")
-      (local $i i32)
-      (call $host_call (i32.const 128) (i32.const {tracker_len}) (i32.const 208) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 320))
-      (local.set $i (i32.const 128))
-      (loop $spin
-        (local.set $i (i32.sub (local.get $i) (i32.const 1)))
-        (br_if $spin (i32.gt_u (local.get $i) (i32.const 0)))
-      )
-      (call $host_call (i32.const 128) (i32.const {tracker_len}) (i32.const 224) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 320))
-    )
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $memory)) (export "host_call" (func $core_host_call))))
-  ))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#,
-    gate_hex = escape_wat_bytes(gate_svc.as_bytes()),
-    tracker_hex = escape_wat_bytes(tracker_svc.as_bytes()),
-    gate_len = gate_svc.len(),
-    tracker_len = tracker_svc.len(),
+  let defs = format!(
+    r#"(data (i32.const 64) "{}") (data (i32.const 128) "{}") (data (i32.const 192) "block") (data (i32.const 208) "start") (data (i32.const 224) "finish")"#,
+    common::escape_wat_bytes(gate_svc.as_bytes()),
+    common::escape_wat_bytes(tracker_svc.as_bytes()),
   );
-  let wasm = wat::parse_str(&wat).expect("valid partial-drain WAT");
+  let on_call = format!("(call $host_call (i32.const 64) (i32.const {}) (i32.const 192) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 256)) (i32.const 256)", gate_svc.len());
+  let dispose = format!(
+    r#"(local $i i32)
+      (call $host_call (i32.const 128) (i32.const {tlen}) (i32.const 208) (i32.const 5) (i32.const 0) (i32.const 0) (i32.const 320))
+      (local.set $i (i32.const 128))
+      (loop $spin (local.set $i (i32.sub (local.get $i) (i32.const 1))) (br_if $spin (i32.gt_u (local.get $i) (i32.const 0))))
+      (call $host_call (i32.const 128) (i32.const {tlen}) (i32.const 224) (i32.const 6) (i32.const 0) (i32.const 0) (i32.const 320))"#,
+    tlen = tracker_svc.len(),
+  );
+  let wasm = common::compile_plugin("partial-drain", common::PluginSpec { pages: 2, host_call: true, defs: &defs, on_call: &on_call, dispose: &dispose, ..Default::default() });
 
   let (entered_tx, entered_rx) = std::sync::mpsc::sync_channel::<()>(1);
   let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
@@ -3455,40 +3171,11 @@ async fn partial_drain_disposal_runs_idle_dispose_while_hung_call_stays_aborted(
 
 #[tokio::test]
 async fn idle_dispose_still_enforces_dispose_fuel_and_epoch_deadline() {
-  use crate::common::GUEST_LIFTS_AND_EXPORT_WAT;
   use cordis_core::{FiberOptions, FiberSnapshot, Inject};
   use cordis_package_wasm::{WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
   use std::time::Duration;
 
-  let wat = format!(
-    r#"(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "dispose") (loop $spin (br $spin)))
-  )
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#
-  );
-  let wasm = wat::parse_str(&wat).expect("valid infinite-dispose WAT");
+  let wasm = common::compile_plugin("infinite-dispose", common::PluginSpec { dispose: "(loop $spin (br $spin))", ..Default::default() });
 
   // 1. Per-store dispose_fuel still traps cleanly.
   {
@@ -3557,85 +3244,37 @@ async fn idle_dispose_still_enforces_dispose_fuel_and_epoch_deadline() {
 }
 
 fn build_stateful_affinity_plugin_wasm(gate_service: &str) -> Vec<u8> {
-  use crate::common::{GUEST_LIFTS_AND_EXPORT_WAT, escape_wat_bytes};
-  let wat = format!(
-    r#"(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (export "call" (func (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 2)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $o i32) (param $os i32) (param $a i32) (param $n i32) (result i32)
-      (local $p i32) (local $m i32)
-      (local.set $m (i32.sub (local.get $a) (i32.const 1)))
-      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $m)) (i32.xor (local.get $m) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $p) (local.get $n)))
-      (local.get $p)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $memory))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "call" (func $host_call))
-  (core func $core_host_call (canon lower (func $host_call) (memory $memory) (realloc $realloc)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 2))
-    (import "env" "host_call" (func $host_call (param i32 i32 i32 i32 i32 i32 i32)))
-    (global $state (mut i32) (i32.const 0))
-    (global $calls (mut i32) (i32.const 0))
-    (data (i32.const 64) "{gate_svc}")
-    (data (i32.const 128) "wait")
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 256) (i32.const 0)) (i32.const 256))
-    (func (export "on-call") (param $svc_ptr i32) (param $svc_len i32) (param $meth_ptr i32) (param $meth_len i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-      (local $m0 i32)
+  let defs = format!(
+    r#"(global $state (mut i32) (i32.const 0)) (global $calls (mut i32) (i32.const 0)) (data (i32.const 64) "{}") (data (i32.const 128) "wait")"#,
+    common::escape_wat_bytes(gate_service.as_bytes())
+  );
+  let on_call = format!(
+    r#"(local $m0 i32)
       (if (i32.gt_u (local.get $meth_len) (i32.const 0)) (then
         (local.set $m0 (i32.load8_u (local.get $meth_ptr)))
-        ;; 't' (116) = trap immediately
         (if (i32.eq (local.get $m0) (i32.const 116)) (then (unreachable)))
-        ;; 'x' (120) = wait on host gate then trap
         (if (i32.eq (local.get $m0) (i32.const 120)) (then
-          (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
+          (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
           (unreachable)
         ))
-        ;; 'h' (104) = wait on host gate then set state
         (if (i32.eq (local.get $m0) (i32.const 104)) (then
-          (call $host_call (i32.const 64) (i32.const {gate_len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
-          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
-            (global.set $state (i32.load8_u (local.get $payload_ptr)))
-          ))
+          (call $host_call (i32.const 64) (i32.const {len}) (i32.const 128) (i32.const 4) (local.get $payload_ptr) (local.get $payload_len) (i32.const 320))
+          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr)))))
         ))
-        ;; 's' (115) = set state
         (if (i32.eq (local.get $m0) (i32.const 115)) (then
-          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then
-            (global.set $state (i32.load8_u (local.get $payload_ptr)))
-          ))
+          (if (i32.gt_u (local.get $payload_len) (i32.const 0)) (then (global.set $state (i32.load8_u (local.get $payload_ptr)))))
         ))
       ))
       (global.set $calls (i32.add (global.get $calls) (i32.const 1)))
-      ;; Postcard-encode (u8, u8) = (state, calls) as 2 bytes at offset 512.
       (i32.store8 (i32.const 512) (global.get $state))
       (i32.store8 (i32.const 513) (global.get $calls))
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 512))
       (i32.store (i32.const 264) (i32.const 2))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance
-      (export "memory" (memory $memory))
-      (export "host_call" (func $core_host_call))
-    ))
-  ))
-  {GUEST_LIFTS_AND_EXPORT_WAT}
-)"#,
-    gate_svc = escape_wat_bytes(gate_service.as_bytes()),
-    gate_len = gate_service.len(),
+      (i32.const 256)"#,
+    len = gate_service.len(),
   );
-  wat::parse_str(&wat).expect("valid stateful affinity WAT")
+  common::compile_plugin("stateful affinity", common::PluginSpec { pages: 2, host_call: true, defs: &defs, on_call: &on_call, ..Default::default() })
 }
 
 #[tokio::test]
@@ -3878,4 +3517,44 @@ async fn sync_host_calls_and_inline_event_delivery_when_concurrency_is_one() {
   assert_eq!(received, vec![vec![0], vec![1], vec![2], vec![3], vec![4]]);
 
   fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn shared_epoch_ticker_advances_multiple_loaders_without_spawning_per_loader_threads_and_prunes_dropped_engines() {
+  use std::time::Duration;
+  let primer = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_millis(5)), ..WasmResourceLimits::default() }).expect("create primer loader");
+  drop(primer);
+
+  let loader_count = 16usize;
+  let loaders: Vec<WasmPluginLoader> = (0..loader_count)
+    .map(|i| {
+      let interval_ms = if i % 2 == 0 { 5 } else { 8 };
+      WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_millis(interval_ms)), ..WasmResourceLimits::default() }).expect("create loader")
+    })
+    .collect();
+
+  let tick_handles: Vec<_> = loaders.iter().map(WasmPluginLoader::tick_epoch_weak).collect();
+
+  assert!(
+    common::poll_until(Duration::from_secs(3), Duration::from_millis(5), || loaders.iter().all(|l| l.tick_epoch() >= 2)).await,
+    "timed out waiting for all {loader_count} loaders to advance epochs"
+  );
+
+  assert!(tick_handles.iter().all(|w| w.strong_count() >= 2), "expected each active loader to remain registered with the shared epoch ticker");
+  drop(loaders);
+
+  assert!(
+    common::poll_until(Duration::from_secs(3), Duration::from_millis(5), || tick_handles.iter().all(|w| w.upgrade().is_none())).await,
+    "timed out waiting for dropped engines to be pruned; remaining entries = {}",
+    tick_handles.iter().filter(|w| w.upgrade().is_some()).count()
+  );
+}
+
+#[tokio::test]
+async fn sub_millisecond_epoch_tick_interval_clamps_to_one_millisecond_without_spinning() {
+  use std::time::Duration;
+  let loader = WasmPluginLoader::new(WasmResourceLimits { epoch_tick_interval: Some(Duration::from_nanos(1)), ..WasmResourceLimits::default() }).expect("create loader with 1ns interval");
+
+  assert_eq!(loader.effective_epoch_tick_interval(), Some(Duration::from_millis(1)), "expected 1ns epoch_tick_interval to clamp deterministically to 1ms");
+  assert!(common::poll_until(Duration::from_secs(2), Duration::from_millis(2), || loader.tick_epoch() >= 1).await, "timed out waiting for clamped 1ms epoch ticker to advance");
 }

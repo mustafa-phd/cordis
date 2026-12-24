@@ -880,49 +880,17 @@ fn read_regular_file_bounded_io_allows_parent_symlinks_and_rejects_leaf_symlinks
 }
 
 fn build_heavy_init_and_looping_event_wasm(init_iters: u32) -> Vec<u8> {
-  let wat = format!(
-    r#"
-(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $ptr i32)
-      (local.set $ptr (global.get $bump))
-      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
-      (local.get $ptr)
-    )
-    (func (export "apply") (param i32 i32) (result i32)
-      (local $i i32)
+  let apply = format!(
+    r#"(local $i i32)
       (local.set $i (i32.const {init_iters}))
       (loop $work
         (local.set $i (i32.sub (local.get $i) (i32.const 1)))
         (br_if $work (i32.gt_u (local.get $i) (i32.const 0)))
       )
       (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (loop $spin (br $spin))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.store (i32.const 260) (i32.const 0))
-      (i32.store (i32.const 264) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-  {}
-)
-"#,
-    common::GUEST_LIFTS_AND_EXPORT_WAT
+      (i32.const 256)"#
   );
-  wat::parse_str(&wat).expect("heavy init WAT")
+  common::compile_plugin("heavy init", common::PluginSpec { apply: &apply, on_event: "(loop $spin (br $spin)) (i32.const 256)", ..Default::default() })
 }
 
 #[test]
@@ -1153,23 +1121,7 @@ async fn heavy_init_component_traps_on_clamped_host_fallback_init_fuel() {
 }
 
 fn build_table_grow_plugin_wasm() -> Vec<u8> {
-  let wat = format!(
-    r#"
-(component
-  (core module $impl
-    (memory (export "memory") 1)
-    (table $tbl 1 funcref)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 4096))
-    (func (export "apply") (param i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 256) (i32.const 0))
-      (i32.const 256)
-    )
-    (func (export "on-call") (param i32 i32 i32 i32) (param $payload_ptr i32) (param $payload_len i32) (result i32)
-      (local $delta i32)
+  let on_call = r#"(local $delta i32)
       (local $prev i32)
       (local.set $delta (i32.load (local.get $payload_ptr)))
       (local.set $prev (table.grow $tbl (ref.null func) (local.get $delta)))
@@ -1177,19 +1129,8 @@ fn build_table_grow_plugin_wasm() -> Vec<u8> {
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 512))
       (i32.store (i32.const 264) (i32.const 4))
-      (i32.const 256)
-    )
-    (func (export "dispose"))
-  )
-  (core instance $impl_inst (instantiate $impl))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-  {}
-)
-"#,
-    common::GUEST_LIFTS_AND_EXPORT_WAT
-  );
-  wat::parse_str(&wat).expect("table grow WAT")
+      (i32.const 256)"#;
+  common::compile_plugin("table grow", common::PluginSpec { defs: "(table $tbl 1 funcref)", on_call, ..Default::default() })
 }
 
 fn build_multi_core_instance_plugin_wasm() -> Vec<u8> {
