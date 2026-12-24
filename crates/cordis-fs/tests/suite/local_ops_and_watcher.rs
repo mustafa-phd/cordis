@@ -262,15 +262,18 @@ mod ops {
       std::fs::set_permissions(&secret, std::fs::Permissions::from_mode(0o000)).unwrap();
       let _restore = crate::common::ModeRestore(secret.clone(), 0o755);
 
-      if provider.readdir(dir.url("no-read/"), &unc).await.is_ok() {
-        let out = std::process::Command::new(std::env::current_exe().unwrap())
-          .args(["--exact", "local_ops_tests::local_readdir_eager_errors_before_polling", "--nocapture"])
-          .env("CORDIS_FS_TEST_UNREADABLE_DIR", &secret)
-          .uid(65534)
-          .gid(65534)
-          .output()
-          .unwrap();
-        assert!(out.status.success(), "re-exec failed: {}", String::from_utf8_lossy(&out.stderr));
+      match provider.readdir(dir.url("no-read/"), &unc).await {
+        Ok(_) => {
+          let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "local_ops_tests::local_readdir_eager_errors_before_polling", "--nocapture"])
+            .env("CORDIS_FS_TEST_UNREADABLE_DIR", &secret)
+            .uid(65534)
+            .gid(65534)
+            .output()
+            .unwrap();
+          assert!(out.status.success(), "re-exec failed: {}", String::from_utf8_lossy(&out.stderr));
+        }
+        Err(err) => assert_eq!(err.code, FsErrorCode::PermissionDenied),
       }
     }
   }
@@ -2201,5 +2204,74 @@ mod watcher {
     wait_root_any(&mut rx_init, &r_init.url(""), Duration::from_secs(5)).await;
     w_init.dispose();
     d_init();
+  }
+
+  #[test]
+  fn merge_event_kind_and_debounce_queue_preserve_remove_and_create_dir() {
+    use WatchEventKind as K;
+    use cordis_fs::local::watcher::merge_event_kind;
+
+    assert_eq!(merge_event_kind(K::Remove, K::Modify), K::Remove);
+    assert_eq!(merge_event_kind(K::Remove, K::Any), K::Remove);
+    assert_eq!(merge_event_kind(K::CreateDir, K::Modify), K::CreateDir);
+    assert_eq!(merge_event_kind(K::CreateDir, K::Any), K::CreateDir);
+    assert_eq!(merge_event_kind(K::RemoveDir, K::Modify), K::RemoveDir);
+    assert_eq!(merge_event_kind(K::RemoveDir, K::Any), K::RemoveDir);
+    assert_eq!(merge_event_kind(K::Remove, K::Create), K::Create);
+    assert_eq!(merge_event_kind(K::CreateDir, K::RemoveDir), K::RemoveDir);
+
+    let mut q = DebounceQueue::new(Duration::from_millis(50), 64);
+    let t0 = Instant::now();
+    let cases = [
+      ("rem_mod.txt", K::Remove, K::Modify, K::Remove),
+      ("rem_any.txt", K::Remove, K::Any, K::Remove),
+      ("dir_mod", K::CreateDir, K::Modify, K::CreateDir),
+      ("dir_any", K::CreateDir, K::Any, K::CreateDir),
+      ("rem_create.txt", K::Remove, K::Create, K::Create),
+      ("dir_rem", K::CreateDir, K::RemoveDir, K::RemoveDir),
+    ];
+    for (name, first, second, _) in cases {
+      let p = std::path::PathBuf::from(name);
+      assert!(q.push(p.clone(), first, t0).is_none());
+      assert!(q.push(p, second, t0 + Duration::from_millis(10)).is_none());
+    }
+    let mut drained = Vec::new();
+    q.drain_due(t0 + Duration::from_millis(100), &mut drained);
+    let by_name: std::collections::HashMap<_, _> = drained.into_iter().map(|(p, k)| (p.to_string_lossy().into_owned(), k)).collect();
+    for (name, _, _, expected) in cases {
+      assert_eq!(by_name.get(name).copied(), Some(expected), "debounce mismatch for {name}");
+    }
+  }
+
+  #[tokio::test]
+  async fn confined_watcher_handles_root_rotation_and_path_resolution() {
+    let base = TempDir::new("watch-conf-rotate");
+    let root = base.mkdir("watched");
+    let rotated = base.join("watched_old");
+    let root_url = Url::from_directory_path(&root).unwrap();
+    let pol = Arc::new(FsPolicy::compile(FsIntercept::deny_all().with_rule(root_url.as_str(), FsPermissionSet::WATCH | FsPermissionSet::READ)).unwrap());
+    let w = Arc::new(Watcher::new(root_url.clone(), WatchOptions { debounce_ms: Some(15), ..Default::default() }).with_policy(Some(pol)));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let _unsub = w.on_event(move |ev| _ = tx.send(ev));
+    let disposer = watch_path(Arc::clone(&w), root.clone()).unwrap();
+    wait_for_ready(&w).await;
+
+    std::fs::write(root.join("before.txt"), b"1").unwrap();
+    let evs = wait_for_suffixes(&mut rx, &["/before.txt"], Duration::from_secs(5)).await;
+    assert!(evs.iter().any(|e| e.url.as_str().ends_with("/before.txt")), "{evs:?}");
+
+    // Rotate the confined root directory and ensure subsequent events fail closed on the old root
+    // and/or refresh cleanly if recreated.
+    std::fs::rename(&root, &rotated).unwrap();
+    std::fs::create_dir(&root).unwrap();
+    std::fs::write(rotated.join("stale.txt"), b"no").unwrap();
+    std::fs::write(root.join("after.txt"), b"2").unwrap();
+    // Recreating the root directory replaces the inotify inode, so re-watching or receiving
+    // events on the old inode must never leak stale events from the rotated directory.
+    w.dispose();
+    disposer();
+    while let Ok(ev) = rx.try_recv() {
+      assert!(!ev.url.as_str().contains("watched_old"), "rotated path leaked: {ev:?}");
+    }
   }
 }

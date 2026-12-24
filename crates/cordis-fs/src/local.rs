@@ -723,16 +723,15 @@ mod imp {
         Self::File { root, dir, name, canon_path } => (p == root || p == canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
       }
     }
-    pub(super) fn resolve_path(&mut self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<Url> {
-      if let Some(vd) = self.refresh_dir(url)? {
-        let entry = to_entry(p);
-        let rel = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url))?;
-        let (cur_rel, trail_u, _) = vd.resolve_rel(&rel, false, url, deep_missing)?;
-        path_to_url(&vd.canon_root.join(&cur_rel), trail_u, url)
-      } else if let Self::File { root, .. } = self {
-        resolve_realpath_sync(p, false, Some(root), None, url, deep_missing)
-      } else {
-        Err(denied(url, "confinement root unavailable"))
+    pub(super) fn resolve_path_buf(&self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<PathBuf> {
+      match self {
+        Self::Dir(vd) => {
+          let entry = to_entry(p);
+          let rel = clean_rel(&vd.canon_root, &entry, url).or_else(|_| clean_rel(&vd.root, &entry, url))?;
+          let (cur_rel, _, _) = vd.resolve_rel(&rel, false, url, deep_missing)?;
+          Ok(vd.canon_root.join(&cur_rel))
+        }
+        Self::File { root, .. } => resolve_realpath_sync(p, false, Some(root), None, url, deep_missing).and_then(|u| u.to_file_path().map_err(|()| inv(url, "invalid path"))),
       }
     }
   }
@@ -2237,7 +2236,7 @@ pub mod watcher {
       (_, K::Remove) => K::Remove,
       (_, K::RemoveDir) => K::RemoveDir,
       (_, K::CreateDir) => K::CreateDir,
-      (K::RemoveDir, K::Modify | K::Any) => K::RemoveDir,
+      (K::Remove | K::RemoveDir | K::CreateDir, K::Modify | K::Any) => prev,
       (K::Create, K::Create | K::Modify | K::Any) => K::Create,
       (K::Any, o) => o,
       (_, K::Create) => K::Create,
@@ -2347,9 +2346,7 @@ pub mod watcher {
       if map_event_kind(&ev.kind).is_none() {
         return true;
       }
-      if let Some(ref mut cs) = self.conf_state {
-        let _ = cs.refresh_dir(w.url());
-      }
+      let conf_dir = self.conf_state.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok().flatten());
       let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
       let both_dst_is_dir = !self.is_file
         && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)))
@@ -2386,9 +2383,9 @@ pub mod watcher {
         }
         let classified = classify_event_kind(&if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind }, meta.is_some(), is_dir, was_dir);
         let is_rem_dir = classified == Some(WatchEventKind::RemoveDir);
-        let (cp, conf_dir_scan) = if let Some(ref mut cs) = self.conf_state {
-          let cp = Url::from_file_path(&p).ok().and_then(|u| cs.resolve_path(&p, &u, true).ok()).and_then(|u| u.to_file_path().ok());
-          let cd = (!self.is_file && cp.is_some()).then(|| cs.refresh_dir(w.url()).ok().flatten()).flatten();
+        let (cp, conf_dir_scan) = if let Some(ref cs) = self.conf_state {
+          let cp = cs.resolve_path_buf(&p, w.url(), true).ok();
+          let cd = (!self.is_file && cp.is_some()).then_some(conf_dir.as_deref()).flatten();
           (cp, cd)
         } else {
           ((pol.is_some() || (!self.is_file && (is_sym || !self.aliases.by_target.is_empty()))).then(|| canonicalize_event_path(&p)), None)
@@ -2405,7 +2402,7 @@ pub mod watcher {
           if !is_rem && is_rdir {
             insert_known_dir(&mut self.known_dirs, p.clone(), MAX_KNOWN_DIRS);
             if matches!(ev.kind, EventKind::Create(_) | EventKind::Modify(MK::Name(RM::To | RM::Any | RM::Both))) {
-              let (links, truncated) = scan_subdirs(&self.root, &p, pol, conf_dir_scan.as_deref(), &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)), Some(&self.stop));
+              let (links, truncated) = scan_subdirs(&self.root, &p, pol, conf_dir_scan, &mut self.known_dirs, Some((&mut scanned_files, MAX_DEBOUNCE_PENDING)), Some(&self.stop));
               scan_truncated = truncated;
               if !links.is_empty() {
                 let mut g = lock(&self.nw);
@@ -2516,7 +2513,7 @@ pub mod watcher {
     let conf_root = watcher.policy().and_then(|p| p.confinement_root(u, FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok());
     let mut conf_state = conf_root.as_ref().map(|rp| ConfinedRoot::open(rp, None, u, Op::Other, false)).transpose()?;
     let resolved = match conf_state {
-      Some(ref mut cs) => cs.resolve_path(&filename, u, false)?.to_file_path().map_err(|()| FsError::invalid_path(Some(u.clone()), "invalid path"))?,
+      Some(ref cs) => cs.resolve_path_buf(&filename, u, false)?,
       None => filename,
     };
     let st = stat_sync(&resolved, conf_root.as_deref(), true, false, u)?;

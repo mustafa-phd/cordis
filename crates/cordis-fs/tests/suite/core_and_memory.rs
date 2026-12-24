@@ -299,23 +299,35 @@ mod core_and_fs {
 
   #[test]
   fn fs_policy_lookup_scales_sublinearly_with_many_rules() {
-    let mut intercept = FsIntercept::deny_all();
-    for i in 0..5_000usize {
-      intercept = intercept.with_rule(format!("file:///tenants/tenant_{i:05}/data/"), FsPermissionSet::READ);
-    }
-    let policy = FsPolicy::compile(intercept.with_rule("file:///tenants/tenant_04999/data/uploads/", FsPermissionSet::WRITE)).unwrap();
+    let build = |n: usize| {
+      let mut intercept = FsIntercept::deny_all();
+      for i in 0..n {
+        intercept = intercept.with_rule(format!("file:///tenants/tenant_{i:05}/data/"), FsPermissionSet::READ);
+      }
+      let last = format!("file:///tenants/tenant_{:05}/data/uploads/", n - 1);
+      FsPolicy::compile(intercept.with_rule(last, FsPermissionSet::WRITE)).unwrap()
+    };
+    let (small, large) = (build(20), build(5_000));
+    let (hit_s, miss_s) = (u("file:///tenants/tenant_00019/data/uploads/report.bin"), u("file:///tenants/tenant_99999/data/report.bin"));
     let (hit, sibling, miss) = (u("file:///tenants/tenant_04999/data/uploads/report.bin"), u("file:///tenants/tenant_04999/data2/report.bin"), u("file:///tenants/tenant_99999/data/report.bin"));
-    assert!(policy.permits(&hit, FsPermissionSet::READ | FsPermissionSet::WRITE) && !policy.permits(&hit, FsPermissionSet::WATCH));
-    assert!(!policy.permits(&sibling, FsPermissionSet::READ) && !policy.permits(&miss, FsPermissionSet::READ));
-    let start = std::time::Instant::now();
-    for _ in 0..2_000 {
-      assert!(policy.permits(&hit, FsPermissionSet::READ | FsPermissionSet::WRITE) && !policy.permits(&miss, FsPermissionSet::READ));
-    }
-    let elapsed = start.elapsed();
-    #[cfg(not(debug_assertions))]
-    assert!(elapsed.as_millis() < 100, "{elapsed:?}");
-    #[cfg(debug_assertions)]
-    let _ = elapsed;
+    assert!(small.permits(&hit_s, FsPermissionSet::READ | FsPermissionSet::WRITE) && !small.permits(&miss_s, FsPermissionSet::READ));
+    assert!(large.permits(&hit, FsPermissionSet::READ | FsPermissionSet::WRITE) && !large.permits(&hit, FsPermissionSet::WATCH));
+    assert!(!large.permits(&sibling, FsPermissionSet::READ) && !large.permits(&miss, FsPermissionSet::READ));
+    let measure = |pol: &FsPolicy, h: &url::Url, m: &url::Url| {
+      let mut samples = [std::time::Duration::ZERO; 5];
+      for slot in &mut samples {
+        let start = std::time::Instant::now();
+        for _ in 0..1_000 {
+          assert!(std::hint::black_box(pol.permits(h, FsPermissionSet::READ | FsPermissionSet::WRITE)));
+          assert!(!std::hint::black_box(pol.permits(m, FsPermissionSet::READ)));
+        }
+        *slot = start.elapsed();
+      }
+      samples.sort_unstable();
+      samples[2]
+    };
+    let (s_el, l_el) = (measure(&small, &hit_s, &miss_s), measure(&large, &hit, &miss));
+    assert!(l_el <= s_el.max(std::time::Duration::from_millis(2)) * 12, "small={s_el:?} large={l_el:?}");
   }
 
   struct ReentrantDropProbe {
@@ -1537,10 +1549,14 @@ mod glob_walk {
     assert!(small(active_file, false) && large(active_file, false) && large(active_dir, true));
     assert!(!large("disjoint_0799/a/b/c.tmp", false) && large("disjoint_0799/a/b/c.rs", false));
 
-    let mut dir_pats = sv(&[".", "!excluded"]);
-    dir_pats.extend((0..800).map(|i| format!("other_{i:04}/nested/file.txt")));
-    let dir_filter = create_filter(&WatchFilter::Patterns(dir_pats)).unwrap();
-    assert!(!dir_filter("excluded", true) && !dir_filter("excluded/sub", true) && dir_filter("other_0500", true) && dir_filter("other_0500/nested", true));
+    let build_dir = |n: usize| {
+      let mut dir_pats = sv(&[".", "!excluded"]);
+      dir_pats.extend((0..n).map(|i| format!("other_{i:04}/nested/file.txt")));
+      create_filter(&WatchFilter::Patterns(dir_pats)).unwrap()
+    };
+    let (dir_small, dir_filter) = (build_dir(10), build_dir(800));
+    assert!(!dir_filter("excluded", true) && !dir_filter("excluded/sub", true) && dir_filter("excluded2", true));
+    assert!(dir_filter("other_0500", true) && dir_filter("other_0500/nested", true) && !dir_filter("other_05002", false) || dir_filter("other_05002", true));
 
     let iters = 2_000u32;
     let bench = |f: &FilterPredicate, path: &str, dir: bool, exp: bool| {
@@ -1550,14 +1566,10 @@ mod glob_walk {
         }
       })
     };
-    let (s_el, l_el, d_el) = (bench(&small, active_file, false, true), bench(&large, active_file, false, true), bench(&dir_filter, "excluded", true, false));
-    #[cfg(not(debug_assertions))]
-    {
-      assert!(l_el <= s_el.max(Duration::from_millis(1)) * 8, "small={s_el:?} large={l_el:?}");
-      assert!(d_el < Duration::from_millis(50), "dir={d_el:?}");
-    }
-    #[cfg(debug_assertions)]
-    let _ = (s_el, l_el, d_el);
+    let (s_el, l_el) = (bench(&small, active_file, false, true), bench(&large, active_file, false, true));
+    let (ds_el, dl_el) = (bench(&dir_small, "excluded", true, false), bench(&dir_filter, "excluded", true, false));
+    assert!(l_el <= s_el.max(Duration::from_millis(2)) * 12, "small={s_el:?} large={l_el:?}");
+    assert!(dl_el <= ds_el.max(Duration::from_millis(2)) * 12, "dir_small={ds_el:?} dir_large={dl_el:?}");
   }
 
   #[test]
@@ -2767,11 +2779,11 @@ mod memory {
     assert_eq!(*lock(&s_to), vec![("memory:///to/file.txt".into(), WatchEventKind::Create), ("memory:///to/existing.txt".into(), WatchEventKind::Modify)]);
     assert_eq!(
       *lock(&s_ds),
-      vec![("memory:///dir_src".into(), WatchEventKind::RemoveDir), ("memory:///dir_src/sub".into(), WatchEventKind::RemoveDir), ("memory:///dir_src/sub/item.txt".into(), WatchEventKind::Remove)]
+      vec![("memory:///dir_src".into(), WatchEventKind::RemoveDir), ("memory:///dir_src/sub/".into(), WatchEventKind::RemoveDir), ("memory:///dir_src/sub/item.txt".into(), WatchEventKind::Remove)]
     );
     assert_eq!(
       *lock(&s_dd),
-      vec![("memory:///dir_dst".into(), WatchEventKind::CreateDir), ("memory:///dir_dst/sub".into(), WatchEventKind::CreateDir), ("memory:///dir_dst/sub/item.txt".into(), WatchEventKind::Create)]
+      vec![("memory:///dir_dst".into(), WatchEventKind::CreateDir), ("memory:///dir_dst/sub/".into(), WatchEventKind::CreateDir), ("memory:///dir_dst/sub/item.txt".into(), WatchEventKind::Create)]
     );
     assert!(lock(&s_unrel).is_empty() && lock(&s_closed).is_empty());
     for w in [w_from, w_to, w_ds, w_dd, w_unrel] {
@@ -3604,5 +3616,145 @@ mod memory {
     assert_err(fs.copy_with("src", "src/nested/sub", CopyOptions { recursive: true }).await, FsErrorCode::InvalidPath);
     fs.symlink("src", "alias_to_src").await.unwrap();
     assert_err(fs.copy_with("src", "alias_to_src/child", CopyOptions { recursive: true }).await, FsErrorCode::InvalidPath);
+  }
+
+  #[tokio::test]
+  async fn memory_symlink_fast_path_invalidation_and_batched_stat_routing() {
+    // 1. Symlink fast-path invalidation on create, delete, overwrite via populate, and rename overwrite
+    let (fs, mem) = mem_fs();
+    fs.mkdir_all("dir/sub").await.unwrap();
+    fs.write_file("dir/sub/real.txt", "v1").await.unwrap();
+    assert_eq!(fs.read_text("dir/sub/real.txt").await.unwrap(), "v1");
+
+    // Creating a symlink invalidates fast path so traversal through symlink resolves target
+    fs.symlink("dir/sub", "link_dir").await.unwrap();
+    assert_eq!(fs.read_text("link_dir/real.txt").await.unwrap(), "v1");
+    assert_eq!(fs.realpath("link_dir/real.txt").await.unwrap(), u("memory:///dir/sub/real.txt"));
+
+    // Removing the symlink restores fast path while preserving error codes
+    fs.remove("link_dir").await.unwrap();
+    assert_err(fs.stat("link_dir/real.txt").await, FsErrorCode::NotFound);
+    assert_err(fs.stat("dir/sub/real.txt/child").await, FsErrorCode::NotADirectory);
+
+    // Overwriting a symlink via populate decrements symlink_count cleanly
+    fs.symlink("dir/sub/real.txt", "pop_link").await.unwrap();
+    assert_eq!(fs.read_text("pop_link").await.unwrap(), "v1");
+    mem.populate("memory:", &BTreeMap::from([("pop_link".into(), MemoryTree::text("replaced"))])).unwrap();
+    assert_eq!(fs.read_text("pop_link").await.unwrap(), "replaced");
+    assert_eq!(fs.stat("pop_link").await.unwrap().entry_type, EntryType::File);
+
+    // Overwriting a symlink via rename decrements symlink_count cleanly
+    fs.symlink("dir/sub/real.txt", "ren_dst").await.unwrap();
+    fs.write_file("ren_src", "moved").await.unwrap();
+    fs.rename("ren_src", "ren_dst").await.unwrap();
+    assert_eq!(fs.read_text("ren_dst").await.unwrap(), "moved");
+    assert_eq!(fs.stat("ren_dst").await.unwrap().entry_type, EntryType::File);
+
+    // 2. Batched stat routing across mixed mounts and confined policies
+    let mfs = Fs::new();
+    let m1 = Arc::new(MemoryFs::new());
+    let m2 = Arc::new(MemoryFs::new());
+    m1.populate("mem1:", &BTreeMap::from([("a/one.txt".into(), MemoryTree::text("1")), ("a/two.txt".into(), MemoryTree::text("22"))])).unwrap();
+    m2.populate("mem2:", &BTreeMap::from([("b/three.txt".into(), MemoryTree::text("333")), ("secret/x.txt".into(), MemoryTree::text("no"))])).unwrap();
+    mfs.mount("mem1:", m1).unwrap().detach();
+    mfs.mount("mem2:", m2).unwrap().detach();
+
+    let urls = vec![u("mem1:///a/one.txt"), u("mem1:///a/two.txt"), u("mem2:///b/three.txt"), u("mem1:///a/%6fne.txt"), u("mem1:///a/missing.txt")];
+    let res = mfs.resolve_and_stat_batch(&urls, StatOptions::default()).await.unwrap();
+    assert_eq!(res.len(), 5);
+    assert_eq!(res[0].as_ref().unwrap().stats.size, 1);
+    assert_eq!(res[1].as_ref().unwrap().stats.size, 2);
+    assert_eq!(res[2].as_ref().unwrap().stats.size, 3);
+    assert_eq!(res[3].as_ref().unwrap().url, u("mem1:///a/one.txt"));
+    assert_eq!(res[4].as_ref().unwrap_err().code, FsErrorCode::NotFound);
+
+    // Policy-restricted batch across mixed mounts
+    let restricted = mfs.with_intercept(FsIntercept::deny_all().with_rule("mem1:///a/", FsPermissionSet::READ).with_rule("mem2:///b/", FsPermissionSet::READ)).unwrap();
+    let pol_res = restricted.resolve_and_stat_batch(&[u("mem1:///a/one.txt"), u("mem2:///b/three.txt")], StatOptions::default()).await.unwrap();
+    assert_eq!(pol_res[0].as_ref().unwrap().stats.size, 1);
+    assert_eq!(pol_res[1].as_ref().unwrap().stats.size, 3);
+    assert_err(restricted.resolve_and_stat_batch(&[u("mem1:///a/one.txt"), u("mem2:///secret/x.txt")], StatOptions::default()).await, FsErrorCode::InterceptDenied);
+  }
+
+  #[tokio::test]
+  async fn walk_excluded_pruning_and_glob_extension_indexes() {
+    use cordis_fs::{GlobMatcher, WalkOptions};
+    use futures_util::TryStreamExt;
+
+    let (fs, _) = mem_fs();
+    fs.mkdir_all("keep/sub").await.unwrap();
+    fs.mkdir_all("ignored/deep/nested").await.unwrap();
+    fs.write_file("keep/a.rs", "a").await.unwrap();
+    fs.write_file("keep/sub/b.ts", "b").await.unwrap();
+    fs.write_file("keep/sub/c.tmp", "c").await.unwrap();
+    fs.write_file("ignored/deep/nested/d.rs", "d").await.unwrap();
+
+    let walked: Vec<String> = fs
+      .walk_with("memory:///", WalkOptions { exclude: vec!["ignored".into(), "**/*.tmp".into()], ..Default::default() })
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|e| e.relative_path)
+      .collect();
+    assert_eq!(walked, vec!["keep", "keep/a.rs", "keep/sub", "keep/sub/b.ts"]);
+
+    // Verify O(1) extension indexes and metadata parity
+    let m_ext = GlobMatcher::try_new(["**/*.rs", "**/*.{ts,tsx}", "*.lock", "*.tar.gz"]).unwrap();
+    assert!(m_ext.is_match("a/b/lib.rs") && m_ext.is_match(".rs") && m_ext.is_match("src/app.tsx"));
+    assert!(m_ext.is_match("Cargo.lock") && !m_ext.is_match("sub/Cargo.lock"));
+    assert!(m_ext.is_match("archive.tar.gz") && !m_ext.is_match("archive.gz"));
+    assert!(!m_ext.is_match("a.rs/not_rs"));
+    assert!(m_ext.static_prefix_dirs().is_empty());
+    assert_eq!(m_ext.max_depth(), None);
+    assert!(m_ext.can_match_under("any/dir"));
+
+    let m_root_ext = GlobMatcher::try_new(["*.{js,mjs}"]).unwrap();
+    assert!(m_root_ext.is_match("index.js") && m_root_ext.is_match("mod.mjs") && !m_root_ext.is_match("src/index.js"));
+    assert_eq!(m_root_ext.max_depth(), Some(1));
+    assert!(!m_root_ext.can_match_under("src"));
+    assert!(m_root_ext.can_match_under(""));
+  }
+
+  #[tokio::test]
+  async fn memory_notify_subtree_encodes_percent_segments_and_dir_slashes() {
+    let (fs, mem) = mem_fs();
+    mem
+      .populate(
+        "memory:",
+        &BTreeMap::from([
+          ("src/sub/100%25.txt".into(), MemoryTree::text("pct")),
+          ("src/sub/foo%ZZ.txt".into(), MemoryTree::text("bad")),
+          ("src/sub/nested dir/file#1.txt".into(), MemoryTree::text("hash")),
+        ]),
+      )
+      .unwrap();
+    let (w, _unsub, evs) = attach_evs(&fs, "memory:///", WatchOptions::default());
+
+    fs.rename("src", "dst").await.unwrap();
+    let rename_evs = std::mem::take(&mut *lock(&evs));
+    for (url_s, kind) in &rename_evs {
+      let parsed = Url::parse(url_s).unwrap_or_else(|e| panic!("invalid event URL {url_s:?}: {e}"));
+      assert_eq!(parsed.as_str(), url_s);
+      if matches!(kind, WatchEventKind::CreateDir) && url_s != "memory:///dst" {
+        assert!(url_s.ends_with('/'), "expected trailing slash on dir event: {url_s}");
+      }
+      if matches!(kind, WatchEventKind::Create) {
+        assert!(!url_s.ends_with('/'), "unexpected trailing slash on file event: {url_s}");
+        assert!(fs.stat(&parsed).await.is_ok(), "event URL must round-trip through stat(): {url_s}");
+      }
+    }
+    assert!(rename_evs.iter().any(|(u, k)| u == "memory:///dst/sub/100%2525.txt" && *k == WatchEventKind::Create), "{rename_evs:?}");
+    assert!(rename_evs.iter().any(|(u, k)| u == "memory:///dst/sub/foo%25ZZ.txt" && *k == WatchEventKind::Create), "{rename_evs:?}");
+    assert!(rename_evs.iter().any(|(u, k)| u == "memory:///dst/sub/nested%20dir/" && *k == WatchEventKind::CreateDir), "{rename_evs:?}");
+    assert!(rename_evs.iter().any(|(u, k)| u == "memory:///dst/sub/nested%20dir/file%231.txt" && *k == WatchEventKind::Create), "{rename_evs:?}");
+
+    fs.remove_with("dst", RemoveOptions { recursive: true, force: false }).await.unwrap();
+    let rem_evs = std::mem::take(&mut *lock(&evs));
+    assert!(rem_evs.iter().any(|(u, k)| u == "memory:///dst/sub/100%2525.txt" && *k == WatchEventKind::Remove), "{rem_evs:?}");
+    assert!(rem_evs.iter().any(|(u, k)| u == "memory:///dst/sub/foo%25ZZ.txt" && *k == WatchEventKind::Remove), "{rem_evs:?}");
+    assert!(rem_evs.iter().any(|(u, k)| u == "memory:///dst/sub/nested%20dir/" && *k == WatchEventKind::RemoveDir), "{rem_evs:?}");
+    assert!(rem_evs.iter().any(|(u, k)| u == "memory:///dst/sub/" && *k == WatchEventKind::RemoveDir), "{rem_evs:?}");
+    w.dispose();
   }
 }

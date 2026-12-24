@@ -648,7 +648,7 @@ pub mod parser {
         break;
       }
       let k = key.as_str();
-      if process_env.get(k).is_some_and(|v| !v.is_empty()) || ctx.memo.contains_key(k) {
+      if process_env.contains_key(k) || ctx.memo.contains_key(k) {
         continue;
       }
       let cap = ctx.value_cap();
@@ -719,15 +719,15 @@ pub mod parser {
   }
 
   fn lookup_var<'a>(name: &str, ctx: &mut ExpandCtx<'a>, tainted: &mut bool, depth: usize) -> Option<Cow<'a, str>> {
+    if let Some(val) = ctx.process_env.get(name) {
+      return Some(Cow::Borrowed(val.as_str()));
+    }
     if let Some(val) = ctx.memo.get(name) {
       return Some(Cow::Owned(val.clone()));
     }
     if ctx.active.contains(name) {
       *tainted = true;
       return Some(Cow::Borrowed(""));
-    }
-    if let Some(val) = ctx.process_env.get(name) {
-      return Some(Cow::Borrowed(val.as_str()));
     }
     let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
     let cap = ctx.value_cap();
