@@ -1,7 +1,8 @@
 //! Lean binary-first structured logging service for Cordis.
 #![forbid(unsafe_code)]
 
-use cordis_core::lock::{lock, read, write};
+use arc_swap::{ArcSwap, Guard};
+use cordis_core::lock::lock;
 pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -9,7 +10,7 @@ use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex};
 pub const DEFAULT_BUFFER_SIZE: usize = 1_000;
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
 
@@ -299,7 +300,7 @@ pub trait Exporter: Send + Sync {
 
 type BindingsArc = Arc<BTreeMap<String, LogValue>>;
 type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, Arc<(AtomicU64, AtomicU64)>);
-type Registry = (u64, Option<u64>, Arc<DispatchSnapshot>);
+type RegistryMeta = (u64, Option<u64>);
 const FAST_DYNAMIC: u16 = u16::MAX;
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -396,7 +397,8 @@ fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
 
 struct ServiceInner {
   fast_level: AtomicU16,
-  reg: RwLock<Registry>,
+  snapshot: ArcSwap<DispatchSnapshot>,
+  reg: Mutex<RegistryMeta>,
   empty_bindings: BindingsArc,
   logger_name: Arc<str>,
   seq: AtomicU64,
@@ -422,18 +424,26 @@ impl LoggerService {
       ring: Some(Arc::new(RingBuffer::new(DEFAULT_BUFFER_SIZE))),
     });
     let fast = compute_fast_level(&snap);
-    let inner = ServiceInner { fast_level: AtomicU16::new(fast), reg: RwLock::new((1, Some(1), snap)), empty_bindings: Arc::default(), logger_name: Arc::from("logger"), seq: AtomicU64::new(0) };
+    let inner = ServiceInner {
+      fast_level: AtomicU16::new(fast),
+      snapshot: ArcSwap::new(snap),
+      reg: Mutex::new((1, Some(1))),
+      empty_bindings: Arc::default(),
+      logger_name: Arc::from("logger"),
+      seq: AtomicU64::new(0),
+    };
     Self { inner: Arc::new(inner) }
   }
-  fn snapshot(&self) -> Arc<DispatchSnapshot> {
-    Arc::clone(&read(&self.inner.reg).2)
+  fn snapshot(&self) -> Guard<Arc<DispatchSnapshot>> {
+    self.inner.snapshot.load()
   }
-  fn update_snapshot<R>(&self, f: impl FnOnce(&mut Registry, &mut DispatchSnapshot) -> Option<R>) -> Option<R> {
-    let mut reg = write(&self.inner.reg);
-    let mut next = (*reg.2).clone();
+  fn update_snapshot<R>(&self, f: impl FnOnce(&mut RegistryMeta, &mut DispatchSnapshot) -> Option<R>) -> Option<R> {
+    let mut reg = lock(&self.inner.reg);
+    let mut next = (**self.inner.snapshot.load()).clone();
     let out = f(&mut reg, &mut next)?;
-    self.inner.fast_level.store(compute_fast_level(&next), Ordering::Release);
-    reg.2 = Arc::new(next);
+    let fast = compute_fast_level(&next);
+    self.inner.snapshot.store(Arc::new(next));
+    self.inner.fast_level.store(fast, Ordering::Release);
     Some(out)
   }
   fn fast_check(&self, level: u8, level_override: Option<u8>) -> Option<bool> {
@@ -443,7 +453,7 @@ impl LoggerService {
     level_override.is_none().then(|| self.inner.fast_level.load(Ordering::Acquire)).filter(|&f| f != FAST_DYNAMIC).map(|f| level_allows(f as u8, level))
   }
   pub fn console_exporter_id(&self) -> Option<u64> {
-    read(&self.inner.reg).1
+    lock(&self.inner.reg).1
   }
   pub fn has_external_exporter(&self) -> bool {
     !self.snapshot().exporters.is_empty()
@@ -525,7 +535,7 @@ impl LoggerService {
     self.snapshot().ring.as_ref().map_or_else(Vec::new, |r| r.sorted().into_iter().map(Arc::unwrap_or_clone).collect())
   }
   pub fn flush(&self) {
-    self.snapshot().exporters.iter().for_each(|e| e.1.flush());
+    self.inner.snapshot.load_full().exporters.iter().for_each(|e| e.1.flush());
   }
   pub fn logger(&self, name: impl Into<String>) -> Logger {
     let name = name.into();
@@ -583,6 +593,7 @@ impl LoggerService {
     if let (Some(m), Some(ring)) = (msg, &snap.ring) {
       ring.push(m);
     }
+    drop(snap);
     for err in failures {
       self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || Arc::clone(&self.inner.empty_bindings));
     }
@@ -723,18 +734,30 @@ macro_rules! log_trace {
   ($logger:expr, $($rest:tt)+) => { $crate::log_event!($logger, Trace, $($rest)+) };
 }
 
+fn is_bidi_char(c: char) -> bool {
+  matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+fn is_pretty_unsafe_char(c: char) -> bool {
+  (c.is_control() && c != '\t') || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') || is_bidi_char(c)
+}
+fn needs_pretty_quoting(input: &str) -> bool {
+  input.is_empty() || input.chars().any(|c| c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c))
+}
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
-  if input.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t') {
+  if !needs_pretty_quoting(input) {
     let _ = out.write_str(input);
     return;
   }
+  let _ = out.write_char('"');
   let mut start = 0;
-  let bad = |&(_, c): &(usize, char)| (c.is_control() && c != '\t') || matches!(c, '\u{0085}' | '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
-  for (idx, ch) in input.char_indices().filter(bad) {
+  let escape = |&(_, c): &(usize, char)| matches!(c, '"' | '\\') || is_pretty_unsafe_char(c);
+  for (idx, ch) in input.char_indices().filter(escape) {
     if idx > start {
       let _ = out.write_str(&input[start..idx]);
     }
     let _ = match ch {
+      '"' => out.write_str("\\\""),
+      '\\' => out.write_str("\\\\"),
       '\n' => out.write_str("\\n"),
       '\r' => out.write_str("\\r"),
       '\x1b' => out.write_str("\\x1b"),
@@ -744,6 +767,87 @@ fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
   }
   if start < input.len() {
     let _ = out.write_str(&input[start..]);
+  }
+  let _ = out.write_char('"');
+}
+#[cfg(feature = "json")]
+mod json_sanitize {
+  use super::*;
+  use serde::Serializer;
+  use serde::ser::{SerializeMap, SerializeSeq};
+  use std::fmt::Write;
+
+  fn has_bidi(s: &str) -> bool {
+    !s.is_ascii() && s.chars().any(is_bidi_char)
+  }
+  pub(super) fn message_has_bidi(msg: &Message) -> bool {
+    has_bidi(&msg.name) || msg.args.iter().any(|v| v.as_str().is_some_and(has_bidi)) || msg.bindings.iter().any(|(k, v)| has_bidi(k) || v.as_str().is_some_and(has_bidi))
+  }
+  struct SanitizedStr<'a>(&'a str);
+  impl Serialize for SanitizedStr<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      if !has_bidi(self.0) {
+        return serializer.serialize_str(self.0);
+      }
+      let mut cleaned = String::with_capacity(self.0.len() + 16);
+      let mut start = 0;
+      for (idx, ch) in self.0.char_indices().filter(|&(_, c)| is_bidi_char(c)) {
+        if idx > start {
+          cleaned.push_str(&self.0[start..idx]);
+        }
+        let _ = write!(cleaned, "\\u{{{:04x}}}", ch as u32);
+        start = idx + ch.len_utf8();
+      }
+      if start < self.0.len() {
+        cleaned.push_str(&self.0[start..]);
+      }
+      serializer.serialize_str(&cleaned)
+    }
+  }
+  struct SanitizedValue<'a>(&'a LogValue);
+  impl Serialize for SanitizedValue<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      match self.0 {
+        LogValue::String(s) if has_bidi(s) => serializer.serialize_newtype_variant("LogValue", 0, "String", &SanitizedStr(s)),
+        other => other.serialize(serializer),
+      }
+    }
+  }
+  struct SanitizedArgs<'a>(&'a [LogValue]);
+  impl Serialize for SanitizedArgs<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
+      for v in self.0 {
+        seq.serialize_element(&SanitizedValue(v))?;
+      }
+      seq.end()
+    }
+  }
+  struct SanitizedBindings<'a>(&'a BTreeMap<String, LogValue>);
+  impl Serialize for SanitizedBindings<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+      let mut map = serializer.serialize_map(Some(self.0.len()))?;
+      for (k, v) in self.0 {
+        map.serialize_entry(&SanitizedStr(k), &SanitizedValue(v))?;
+      }
+      map.end()
+    }
+  }
+  #[derive(Serialize)]
+  pub(super) struct SanitizedMessage<'a> {
+    sn: u64,
+    ts: u64,
+    name: SanitizedStr<'a>,
+    #[serde(rename = "type")]
+    kind: LoggerType,
+    level: u8,
+    args: SanitizedArgs<'a>,
+    bindings: SanitizedBindings<'a>,
+  }
+  impl<'a> From<&'a Message> for SanitizedMessage<'a> {
+    fn from(msg: &'a Message) -> Self {
+      Self { sn: msg.sn, ts: msg.ts, name: SanitizedStr(&msg.name), kind: msg.kind, level: msg.level, args: SanitizedArgs(&msg.args), bindings: SanitizedBindings(msg.bindings.as_ref()) }
+    }
   }
 }
 fn write_val(out: &mut impl fmt::Write, v: &LogValue) {
@@ -794,7 +898,8 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
       if msg.args.iter().chain(msg.bindings.values()).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
         return Err("cannot serialize non-finite float to JSON".into());
       }
-      serde_json::to_writer(&mut *buf, msg).map_err(|e| {
+      let res = if json_sanitize::message_has_bidi(msg) { serde_json::to_writer(&mut *buf, &json_sanitize::SanitizedMessage::from(msg)) } else { serde_json::to_writer(&mut *buf, msg) };
+      res.map_err(|e| {
         buf.clear();
         e.to_string()
       })?;
@@ -864,18 +969,15 @@ mod native {
   use std::fs::{self, File, OpenOptions};
   use std::io::{self, BufWriter, Write};
   use std::path::{Path, PathBuf};
-  use std::sync::{OnceLock, mpsc};
+  use std::sync::{OnceLock, mpsc as std_mpsc};
   use std::thread;
+  use std::time::Duration;
+  use tokio::sync::mpsc as async_mpsc;
   const DAY_SECS: u64 = 86_400;
   const DAY_MS: u64 = DAY_SECS * 1_000;
+  const MAX_SCAN_DIR_ENTRIES: usize = 16_384;
   #[cfg(unix)]
-  const O_NOFOLLOW: i32 = if cfg!(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")) {
-    0x0100
-  } else if cfg!(all(target_os = "linux", any(target_arch = "aarch64", target_arch = "arm"))) {
-    0o0100000
-  } else {
-    0o0400000
-  };
+  const OPEN_NOFOLLOW_NONBLOCK: i32 = libc::O_NOFOLLOW | libc::O_NONBLOCK;
   fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
   }
@@ -883,25 +985,25 @@ mod native {
     matches!(fs::symlink_metadata(p), Ok(m) if m.file_type().is_symlink())
   }
   struct WorkerHandle<T> {
-    tx: Mutex<mpsc::SyncSender<T>>,
+    tx: async_mpsc::Sender<T>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
   impl<T: Send + 'static> WorkerHandle<T> {
-    fn spawn(name: &str, cap: usize, run: impl FnOnce(mpsc::Receiver<T>) + Send + 'static) -> Result<Self, String> {
-      let (tx, rx) = mpsc::sync_channel(cap);
+    fn spawn(name: &str, cap: usize, run: impl FnOnce(async_mpsc::Receiver<T>) + Send + 'static) -> Result<Self, String> {
+      let (tx, rx) = async_mpsc::channel(cap);
       let handle = thread::Builder::new().name(name.to_owned()).spawn(move || run(rx)).map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
-      Ok(Self { tx: Mutex::new(tx), join: Mutex::new(Some(handle)) })
+      Ok(Self { tx, join: Mutex::new(Some(handle)) })
     }
     fn try_send(&self, cmd: T, dropped: &AtomicU64, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
-      match lock(&self.tx).try_send(cmd) {
+      match self.tx.try_send(cmd) {
         Ok(()) => Ok(()),
-        Err(mpsc::TrySendError::Full(_)) => {
+        Err(async_mpsc::error::TrySendError::Full(_)) => {
           dropped.fetch_add(1, Ordering::Relaxed);
           let err = format!("{label} queue full; record dropped");
           last_error.set(Some(err.clone()));
           Err(err)
         }
-        Err(mpsc::TrySendError::Disconnected(_)) => {
+        Err(async_mpsc::error::TrySendError::Closed(_)) => {
           dropped.fetch_add(1, Ordering::Relaxed);
           let err = format!("{label} worker disconnected");
           last_error.set(Some(err.clone()));
@@ -909,9 +1011,23 @@ mod native {
         }
       }
     }
-    fn send_blocking(&self, cmd: T) -> bool {
-      let tx = lock(&self.tx).clone();
-      tx.send(cmd).is_ok()
+    fn send_blocking(&self, mut cmd: T) -> bool {
+      let mut spins = 0u32;
+      loop {
+        match self.tx.try_send(cmd) {
+          Ok(()) => return true,
+          Err(async_mpsc::error::TrySendError::Closed(_)) => return false,
+          Err(async_mpsc::error::TrySendError::Full(returned)) => {
+            cmd = returned;
+            if spins < 8 {
+              spins += 1;
+              thread::yield_now();
+            } else {
+              thread::sleep(Duration::from_micros(50));
+            }
+          }
+        }
+      }
     }
     fn shutdown(&self, cmd: T) {
       let _ = self.send_blocking(cmd);
@@ -922,11 +1038,11 @@ mod native {
   }
   enum StdioCmd {
     Write { bytes: Vec<u8>, stderr: bool, err_slot: Arc<ErrorSlot> },
-    Flush(mpsc::SyncSender<()>),
+    Flush(std_mpsc::SyncSender<()>),
   }
   enum CustomCmd {
     Write(Vec<u8>),
-    Flush(mpsc::SyncSender<()>),
+    Flush(std_mpsc::SyncSender<()>),
     Shutdown,
   }
   struct ConsoleSink {
@@ -971,9 +1087,9 @@ mod native {
   static STDIO_WORKER: OnceLock<Result<WorkerHandle<StdioCmd>, String>> = OnceLock::new();
   fn stdio_worker() -> &'static Result<WorkerHandle<StdioCmd>, String> {
     STDIO_WORKER.get_or_init(|| {
-      WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, |rx| {
+      WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, |mut rx| {
         let mut sink = ConsoleSink::stdio();
-        while let Ok(first) = rx.recv() {
+        while let Some(first) = rx.blocking_recv() {
           sink.handle(first);
           while let Ok(cmd) = rx.try_recv() {
             sink.handle(cmd);
@@ -1020,8 +1136,8 @@ mod native {
           let worker = state.get_or_init(|| {
             let mut writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
             let slot = Arc::clone(last_error);
-            WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |rx| {
-              while let Ok(cmd) = rx.recv() {
+            WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |mut rx| {
+              while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
                   CustomCmd::Write(bytes) => slot.set(writer.write_all(&bytes).err().map(|e| e.to_string())),
                   CustomCmd::Flush(ack) => {
@@ -1057,7 +1173,7 @@ mod native {
           if wrote.load(Ordering::Acquire)
             && let Some(Ok(w)) = STDIO_WORKER.get()
           {
-            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
             if w.send_blocking(StdioCmd::Flush(ack_tx)) {
               let _ = ack_rx.recv();
             }
@@ -1065,7 +1181,7 @@ mod native {
         }
         ConsoleBackendInner::Custom { state, .. } => {
           if let Some(Ok(w)) = state.get() {
-            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
             if w.send_blocking(CustomCmd::Flush(ack_tx)) {
               let _ = ack_rx.recv();
             }
@@ -1140,10 +1256,18 @@ mod native {
     let mut opts = OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, O_NOFOLLOW);
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut opts, OPEN_NOFOLLOW_NONBLOCK);
     #[cfg(windows)]
     std::os::windows::fs::OpenOptionsExt::custom_flags(&mut opts, 0x0020_0000);
-    let file = opts.open(resolved).map_err(|e| if is_symlink(resolved) { invalid("symlinked log file") } else { e })?;
+    let file = opts.open(resolved).map_err(|e| {
+      if is_symlink(resolved) {
+        invalid("symlinked log file")
+      } else if fs::symlink_metadata(resolved).is_ok_and(|m| !m.is_file()) {
+        invalid("log path is not a regular file")
+      } else {
+        e
+      }
+    })?;
     let meta = file.metadata()?;
     if !meta.is_file() {
       return Err(invalid("log path is not a regular file"));
@@ -1171,22 +1295,35 @@ mod native {
     let ok = b.len() >= 12 && b[4] == b'-' && b[7] == b'-' && b[10] == b'.' && b.iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10) || c.is_ascii_digit());
     ok.then(|| Some((b[..10].try_into().ok()?, suf[11..].parse().ok()?)))?
   }
-  fn scan_archives(dir: &Path, base: &str) -> io::Result<Vec<([u8; 10], u64, PathBuf)>> {
+  type ArchiveEntry = ([u8; 10], u64, PathBuf, bool);
+  fn scan_archives(dir: &Path, base: &str) -> io::Result<Vec<ArchiveEntry>> {
+    check_dir_nofollow(dir)?;
     let mut out = Vec::new();
-    for entry in fs::read_dir(dir)? {
+    for entry in fs::read_dir(dir)?.take(MAX_SCAN_DIR_ENTRIES) {
       let entry = entry?;
       if let Some((date, seq)) = entry.file_name().to_str().and_then(|n| parse_archive_name(base, n)) {
-        out.push((date, seq, entry.path()));
+        let is_regular = entry.file_type().is_ok_and(|ft| ft.is_file());
+        out.push((date, seq, entry.path(), is_regular));
       }
     }
     Ok(out)
   }
   fn prune_archives(path: &Path, max_files: usize) -> io::Result<()> {
     let (dir, base) = archive_dir_and_name(path)?;
-    let mut archives = scan_archives(dir, base)?;
+    check_dir_nofollow(dir)?;
+    let mut archives: Vec<_> = scan_archives(dir, base)?.into_iter().filter(|(_, _, _, is_regular)| *is_regular).collect();
     if archives.len() > max_files {
       archives.sort_unstable_by_key(|a| (a.0, a.1));
-      for (_, _, old) in archives.drain(..archives.len() - max_files) {
+      for (_, _, old, _) in archives.drain(..archives.len() - max_files) {
+        if old.parent() != Some(dir) {
+          return Err(invalid("archive target escapes log directory"));
+        }
+        match fs::symlink_metadata(&old) {
+          Ok(m) if !m.is_file() => continue,
+          Ok(_) => {}
+          Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+          Err(e) => return Err(e),
+        }
         if let Err(e) = fs::remove_file(&old)
           && e.kind() != io::ErrorKind::NotFound
         {
@@ -1246,11 +1383,15 @@ mod native {
     }
     fn next_archive_path(&mut self, resolved: &Path, archive_day: u64) -> io::Result<PathBuf> {
       let (dir, base) = archive_dir_and_name(resolved)?;
+      check_dir_nofollow(dir)?;
       let date = utc_date(archive_day);
       let next_seq = |s: u64| s.checked_add(1).ok_or_else(|| invalid("archive sequence overflow"));
       let (mut seq, mut scanned) = (if self.last_archive_day == Some(archive_day) { next_seq(self.seq)? } else { 1 }, false);
       loop {
         let cand = dir.join(format!("{base}.{date}.{seq:06}"));
+        if cand.parent() != Some(dir) {
+          return Err(invalid("archive target escapes log directory"));
+        }
         match fs::symlink_metadata(&cand) {
           Err(e) if e.kind() == io::ErrorKind::NotFound => {
             (self.last_archive_day, self.seq) = (Some(archive_day), seq);
@@ -1258,7 +1399,7 @@ mod native {
           }
           Ok(_) if !scanned => {
             scanned = true;
-            let max_seq = scan_archives(dir, base)?.into_iter().filter(|(d, _, _)| d.as_slice() == date.as_bytes()).map(|(_, s, _)| s).max().unwrap_or(seq);
+            let max_seq = scan_archives(dir, base)?.into_iter().filter(|(d, _, _, _)| d.as_slice() == date.as_bytes()).map(|(_, s, _, _)| s).max().unwrap_or(seq);
             seq = next_seq(max_seq.max(seq))?;
           }
           Ok(_) => seq = next_seq(seq)?,
@@ -1273,7 +1414,17 @@ mod native {
       let resolved = ensure_parent_nofollow(path)?;
       match fs::symlink_metadata(&resolved) {
         Ok(m) if m.file_type().is_symlink() => return Err(invalid("symlinked log file")),
-        Ok(_) => fs::rename(&resolved, self.next_archive_path(&resolved, archive_day)?)?,
+        Ok(m) if !m.is_file() => return Err(invalid("log path is not a regular file")),
+        Ok(_) => {
+          let target = self.next_archive_path(&resolved, archive_day)?;
+          if target.parent() != resolved.parent() {
+            return Err(invalid("archive target escapes log directory"));
+          }
+          if is_symlink(&target) {
+            return Err(invalid("symlinked archive target"));
+          }
+          fs::rename(&resolved, &target)?;
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
       }
@@ -1283,7 +1434,7 @@ mod native {
   }
   enum FileCmd {
     Write { bytes: Vec<u8>, msg_day: u64 },
-    Flush(mpsc::SyncSender<()>),
+    Flush(std_mpsc::SyncSender<()>),
     Shutdown,
   }
   pub struct FileExporter {
@@ -1324,8 +1475,8 @@ mod native {
       self.worker.get_or_init(|| {
         let mut state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
         let (path, rotation, max_files, slot) = (self.path.clone(), self.rotation, self.max_files, Arc::clone(&self.last_error));
-        WorkerHandle::spawn("cordis-file", DEFAULT_QUEUE_CAPACITY, move |rx| {
-          let process_write = |state: &mut FileState, bytes: &[u8], msg_day: u64| -> Result<(), String> {
+        WorkerHandle::spawn("cordis-file", DEFAULT_QUEUE_CAPACITY, move |mut rx| {
+          let process_write = |state: &mut FileState, dirty: &mut bool, bytes: &[u8], msg_day: u64| -> Result<(), String> {
             let rec_len = bytes.len() as u64;
             let rotate = match rotation {
               RotationPolicy::None => false,
@@ -1336,6 +1487,7 @@ mod native {
             let prune_target = if rotate {
               let archive_day = state.day.unwrap_or(msg_day);
               let resolved = state.rotate(&path, archive_day, msg_day).map_err(|e| e.to_string())?;
+              *dirty = false;
               max_files.map(|limit| (resolved, limit))
             } else {
               None
@@ -1349,16 +1501,28 @@ mod native {
                 e.to_string()
               })?;
               state.size = state.size.saturating_add(rec_len);
+              *dirty = true;
             }
             if let Some((resolved, limit)) = prune_target {
               prune_archives(&resolved, limit).map_err(|e| e.to_string())?;
             }
             Ok(())
           };
-          while let Ok(cmd) = rx.recv() {
+          let flush_if_dirty = |state: &mut FileState, dirty: &mut bool| {
+            if *dirty {
+              *dirty = false;
+              if let Some(f) = state.file.as_mut()
+                && let Err(e) = f.flush()
+              {
+                slot.set(Some(e.to_string()));
+              }
+            }
+          };
+          let handle_cmd = |cmd: FileCmd, state: &mut FileState, dirty: &mut bool| -> bool {
             match cmd {
-              FileCmd::Write { bytes, msg_day } => slot.set(process_write(&mut state, &bytes, msg_day).err()),
+              FileCmd::Write { bytes, msg_day } => slot.set(process_write(state, dirty, &bytes, msg_day).err()),
               FileCmd::Flush(ack) => {
+                *dirty = false;
                 if let Some(f) = state.file.as_mut()
                   && let Err(e) = f.flush()
                 {
@@ -1367,15 +1531,30 @@ mod native {
                 let _ = ack.send(());
               }
               FileCmd::Shutdown => {
+                *dirty = false;
                 if let Some(f) = state.file.as_mut()
                   && let Err(e) = f.flush()
                 {
                   slot.set(Some(e.to_string()));
                 }
-                break;
+                return true;
               }
             }
+            false
+          };
+          let mut dirty = false;
+          'worker: while let Some(first) = rx.blocking_recv() {
+            if handle_cmd(first, &mut state, &mut dirty) {
+              break 'worker;
+            }
+            while let Ok(cmd) = rx.try_recv() {
+              if handle_cmd(cmd, &mut state, &mut dirty) {
+                break 'worker;
+              }
+            }
+            flush_if_dirty(&mut state, &mut dirty);
           }
+          flush_if_dirty(&mut state, &mut dirty);
         })
       })
     }
@@ -1398,7 +1577,7 @@ mod native {
     }
     fn flush_sink(&self) {
       if let Some(Ok(w)) = self.worker.get() {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
         if w.send_blocking(FileCmd::Flush(ack_tx)) {
           let _ = ack_rx.recv();
         }

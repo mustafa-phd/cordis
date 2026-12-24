@@ -12,11 +12,18 @@ default = []
 json = ["dep:serde_json"]
 
 [dependencies]
+arc-swap = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity", default-features = false }
 postcard = { workspace = true }
 serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, optional = true }
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+tokio = { workspace = true, default-features = false, features = ["sync"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
 
 [lints]
 workspace = true
