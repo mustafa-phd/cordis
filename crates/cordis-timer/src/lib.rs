@@ -95,6 +95,18 @@ pub mod cron {
   }
   impl FusedIterator for CronUpcoming<'_> {}
 
+  #[derive(Debug, Clone)]
+  pub struct CronPrevious<'a>(&'a CronSchedule, Option<i64>, bool);
+  impl Iterator for CronPrevious<'_> {
+    type Item = i64;
+    fn next(&mut self) -> Option<Self::Item> {
+      let before = self.1?;
+      self.1 = if self.2 { self.0.prev_utc_millis_before(before) } else { self.0.prev_utc_secs_before(before) };
+      self.1
+    }
+  }
+  impl FusedIterator for CronPrevious<'_> {}
+
   impl CronSchedule {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
       if expr.len() > MAX_CRON_EXPR_BYTES {
@@ -188,6 +200,51 @@ pub mod cron {
     }
     pub fn upcoming_utc_millis_after(&self, after_unix_millis: i64) -> CronUpcoming<'_> {
       CronUpcoming(self, Some(after_unix_millis), true)
+    }
+    pub fn prev_utc_secs_before(&self, before_unix_secs: i64) -> Option<i64> {
+      let off = i64::from(self.utc_offset_secs);
+      let (days, h, m, s) = split_local(before_unix_secs.checked_sub(1)?.checked_add(off)?);
+      let (ls, lm, lh) = (prev_bit(self.second, 59)?, prev_bit(self.minute, 59)?, prev_bit(self.hour.into(), 23)?);
+      let (y0, mon, dom) = civil_from_days(days);
+      let mut search = days;
+      if (self.month & (1 << mon)) != 0 && (self.day_mask(y0, mon) & (1 << dom)) != 0 {
+        let h_ok = (self.hour & (1 << h)) != 0;
+        if let Some((ph, pm, ps)) = (h_ok && (self.minute & (1 << m)) != 0)
+          .then(|| prev_bit(self.second, s).map(|ps| (h, m, ps)))
+          .flatten()
+          .or_else(|| (h_ok && m > 0).then(|| prev_bit(self.minute, m - 1).map(|pm| (h, pm, ls))).flatten())
+          .or_else(|| (h > 0).then(|| prev_bit(self.hour.into(), h - 1).map(|ph| (ph, lm, ls))).flatten())
+        {
+          return compose_secs(days, ph, pm, ps)?.checked_sub(off);
+        }
+        search = days.checked_sub(1)?;
+      }
+      let (sy, sm, sd) = civil_from_days(search);
+      for y in (sy.saturating_sub(40)..=sy).rev() {
+        let mut mc = if y == sy { sm } else { 12 };
+        while mc > 0
+          && let Some(mo) = prev_bit(self.month.into(), mc)
+        {
+          let max_d = if y == sy && mo == sm { sd } else { days_in_month(y, mo) };
+          if max_d > 0
+            && let Some(d) = prev_bit(self.day_mask(y, mo).into(), max_d)
+          {
+            return compose_secs(days_from_civil(y, mo, d), lh, lm, ls)?.checked_sub(off);
+          }
+          mc = mo - 1;
+        }
+      }
+      None
+    }
+    pub fn prev_utc_millis_before(&self, before_unix_millis: i64) -> Option<i64> {
+      let before_secs = before_unix_millis.checked_sub(1)?.div_euclid(1_000).checked_add(1)?;
+      self.prev_utc_secs_before(before_secs)?.checked_mul(1_000)
+    }
+    pub fn previous_utc_secs_before(&self, before_unix_secs: i64) -> CronPrevious<'_> {
+      CronPrevious(self, Some(before_unix_secs), false)
+    }
+    pub fn previous_utc_millis_before(&self, before_unix_millis: i64) -> CronPrevious<'_> {
+      CronPrevious(self, Some(before_unix_millis), true)
     }
     fn day_mask(&self, y: i64, m: u8) -> u32 {
       let dim = days_in_month(y, m);
@@ -373,6 +430,10 @@ pub mod cron {
     let s = if from < 64 { mask >> from } else { 0 };
     (s != 0).then(|| from + s.trailing_zeros() as u8)
   }
+  fn prev_bit(mask: u64, to: u8) -> Option<u8> {
+    let s = mask & (u64::MAX >> (63 - to.min(63)));
+    (s != 0).then(|| (63 - s.leading_zeros()) as u8)
+  }
   fn compose_secs(days: i64, h: u8, m: u8, s: u8) -> Option<i64> {
     days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s))
   }
@@ -404,7 +465,7 @@ pub mod cron {
   }
 }
 
-pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+pub use cron::{CronError, CronPrevious, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
