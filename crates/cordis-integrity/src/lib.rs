@@ -82,12 +82,11 @@ pub mod safe_open {
     err.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())
   }
 
-  enum PathStep<'a> {
-    Normal(&'a OsStr),
-    Parent,
+  fn ensure_supported() -> io::Result<()> {
+    if cfg!(any(unix, windows)) { Ok(()) } else { Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported")) }
   }
 
-  fn split_base_and_steps(path: &Path, allow_temp_prefix: bool) -> (PathBuf, Vec<PathStep<'_>>) {
+  fn split_base_and_steps(path: &Path, allow_temp_prefix: bool) -> (PathBuf, Vec<Option<&OsStr>>) {
     let (mut base, mut rest) = (PathBuf::new(), path);
     if allow_temp_prefix {
       let temp_dir = std::env::temp_dir();
@@ -106,8 +105,8 @@ pub mod safe_open {
         Component::Prefix(p) => base.push(p.as_os_str()),
         Component::RootDir => base.push(c.as_os_str()),
         Component::CurDir => {}
-        Component::Normal(s) => steps.push(PathStep::Normal(s)),
-        Component::ParentDir => steps.push(PathStep::Parent),
+        Component::Normal(s) => steps.push(Some(s)),
+        Component::ParentDir => steps.push(None),
       }
     }
     if base.as_os_str().is_empty() {
@@ -117,21 +116,16 @@ pub mod safe_open {
   }
 
   fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
+    ensure_supported()?;
+    let mut opts = CapOpenOptions::new();
+    opts.read(true);
     #[cfg(unix)]
-    {
-      let mut opts = CapOpenOptions::new();
-      opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
-      match dir.open_with(name, &opts) {
-        Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
-        Err(e) if is_symlink_open_err(dir, name, &e) => Err(symlink_err(name)),
-        Err(e) => Err(e),
-      }
-    }
+    opts.custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY);
+    #[cfg(windows)]
+    opts.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let f = dir.open_with(name, &opts).map_err(|e| if is_symlink_open_err(dir, name, &e) { symlink_err(name) } else { e })?.into_std();
     #[cfg(windows)]
     {
-      let mut opts = CapOpenOptions::new();
-      opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
-      let f = dir.open_with(name, &opts)?;
       let m = f.metadata()?;
       if m.file_type().is_symlink() {
         return Err(symlink_err(name));
@@ -139,21 +133,13 @@ pub mod safe_open {
       if !m.is_dir() {
         return Err(invalid(format!("not a directory: {}", Path::new(name).display())));
       }
-      Ok(CapDir::from_std_file(f.into_std()))
     }
-    #[cfg(not(any(unix, windows)))]
-    {
-      let _ = (dir, name);
-      Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
-    }
+    Ok(CapDir::from_std_file(f))
   }
 
-  fn walk_dirs(mut cur: CapDir, steps: &[PathStep<'_>], path: &Path, create: bool) -> io::Result<CapDir> {
-    for step in steps {
-      let comp = match step {
-        PathStep::Normal(s) => *s,
-        PathStep::Parent => return Err(invalid(format!("parent traversal ('..') disallowed: {}", path.display()))),
-      };
+  fn walk_dirs(mut cur: CapDir, steps: &[Option<&OsStr>], path: &Path, create: bool) -> io::Result<CapDir> {
+    for &step in steps {
+      let comp = step.ok_or_else(|| invalid(format!("parent traversal ('..') disallowed: {}", path.display())))?;
       cur = match open_dir_step(&cur, comp) {
         Ok(next) => next,
         Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
@@ -182,9 +168,7 @@ pub mod safe_open {
   /// Opens a regular file inside a pinned [`CapDir`] with `O_NOFOLLOW | O_NONBLOCK` (Unix)
   /// or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
   pub fn open_regular_file_in_dir(dir: &CapDir, name: &OsStr, append_create: bool) -> io::Result<File> {
-    if !cfg!(any(unix, windows)) {
-      return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
-    }
+    ensure_supported()?;
     let mut opts = CapOpenOptions::new();
     if append_create {
       opts.create(true).append(true);
@@ -219,35 +203,23 @@ pub mod safe_open {
 
   pub fn has_trailing_separator(path: &Path) -> bool {
     let raw = path.as_os_str().as_encoded_bytes();
-    #[cfg(windows)]
-    {
-      raw.ends_with(b"/") || raw.ends_with(b"\\")
-    }
-    #[cfg(not(windows))]
-    {
-      raw.ends_with(b"/")
-    }
+    raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\"))
   }
 
   /// Atomically opens a regular file or directory without following symlinks in any component.
   pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
-    if !cfg!(any(unix, windows)) {
-      return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
-    }
+    ensure_supported()?;
     if path.as_os_str().is_empty() {
       return Err(invalid("path cannot be empty"));
     }
     let trailing_sep = has_trailing_separator(path);
     let (base, steps) = split_base_and_steps(path, true);
     let anchor = CapDir::open_ambient_dir(&base, ambient_authority())?;
-    let Some((last, parents)) = steps.split_last() else {
+    let Some((&last, parents)) = steps.split_last() else {
       return Ok(PathTarget::Dir(anchor));
     };
     let parent_dir = walk_dirs(anchor, parents, path, false)?;
-    let leaf = match last {
-      PathStep::Normal(s) => *s,
-      PathStep::Parent => return Err(invalid(format!("parent traversal ('..') disallowed: {}", path.display()))),
-    };
+    let leaf = last.ok_or_else(|| invalid(format!("parent traversal ('..') disallowed: {}", path.display())))?;
     if trailing_sep {
       return Ok(PathTarget::Dir(open_dir_step(&parent_dir, leaf)?));
     }
@@ -339,6 +311,56 @@ mod hash_core {
   #[inline]
   pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     blake3::Hash::from(*a) == blake3::Hash::from(*b)
+  }
+
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  pub(super) struct BoundedSeqSeed<'a, T> {
+    pub max: usize,
+    pub kind: &'static str,
+    pub err: &'a core::cell::Cell<Option<IntegrityError>>,
+    pub _m: core::marker::PhantomData<T>,
+  }
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  impl<'a, T> BoundedSeqSeed<'a, T> {
+    pub fn new(max: usize, kind: &'static str, err: &'a core::cell::Cell<Option<IntegrityError>>) -> Self {
+      Self { max, kind, err, _m: core::marker::PhantomData }
+    }
+    fn fail<E: serde::de::Error>(&self, actual: usize) -> E {
+      let err = IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual };
+      let msg = err.to_string();
+      self.err.set(Some(err));
+      E::custom(msg)
+    }
+  }
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  impl<'de, T: serde::Deserialize<'de>> serde::de::DeserializeSeed<'de> for BoundedSeqSeed<'_, T> {
+    type Value = alloc::vec::Vec<T>;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_seq(self)
+    }
+  }
+  #[cfg(any(feature = "ledger", feature = "pqc"))]
+  impl<'de, T: serde::Deserialize<'de>> serde::de::Visitor<'de> for BoundedSeqSeed<'_, T> {
+    type Value = alloc::vec::Vec<T>;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      write!(f, "a sequence of at most {} {}", self.max, self.kind)
+    }
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      if let Some(hint) = seq.size_hint()
+        && hint > self.max
+      {
+        return Err(self.fail(hint));
+      }
+      let mut out = alloc::vec::Vec::new();
+      while let Some(item) = seq.next_element()? {
+        if out.len() >= self.max {
+          let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
+          return Err(self.fail(actual));
+        }
+        out.push(item);
+      }
+      Ok(out)
+    }
   }
 
   #[cfg(any(feature = "ledger", feature = "pqc"))]
@@ -666,7 +688,7 @@ pub mod ledger {
   use std::sync::atomic::{AtomicBool, Ordering};
 
   use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_seed_with_limits, encode_postcard};
-  use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, map_decode_err, ser_err};
+  use crate::{Blake3Hash, Blake3Hasher, BoundedSeqSeed, IntegrityError, blake3_hash, map_decode_err, ser_err};
   #[cfg(feature = "pqc")]
   pub use checkpoint::*;
   use serde::de::{self, DeserializeSeed, SeqAccess, Visitor};
@@ -754,37 +776,6 @@ pub mod ledger {
     }
   }
 
-  struct EntriesSeed<'a> {
-    max_entries: usize,
-    err: &'a Cell<Option<IntegrityError>>,
-  }
-  impl<'de> DeserializeSeed<'de> for EntriesSeed<'_> {
-    type Value = VecDeque<LedgerEntry>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_seq(self)
-    }
-  }
-  impl<'de> Visitor<'de> for EntriesSeed<'_> {
-    type Value = VecDeque<LedgerEntry>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "a sequence of at most {} ledger entries", self.max_entries)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let mut entries = VecDeque::new();
-      while let Some(entry) = seq.next_element::<LedgerEntry>()? {
-        if entries.len() >= self.max_entries {
-          let actual = entries.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-          let err = IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.max_entries, actual };
-          let msg = err.to_string();
-          self.err.set(Some(err));
-          return Err(de::Error::custom(msg));
-        }
-        entries.push_back(entry);
-      }
-      Ok(entries)
-    }
-  }
-
   struct WireSeed<'a> {
     max_entries: usize,
     err: &'a Cell<Option<IntegrityError>>,
@@ -801,11 +792,10 @@ pub mod ledger {
       f.write_str("IntegrityLedger wire tuple (evicted_count, anchor_prev_hash, entries)")
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      Ok((
-        seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?,
-        seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?,
-        seq.next_element_seed(EntriesSeed { max_entries: self.max_entries, err: self.err })?.ok_or_else(|| de::Error::invalid_length(2, &self))?,
-      ))
+      let evicted = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let anchor = seq.next_element()?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let entries = seq.next_element_seed(BoundedSeqSeed::<LedgerEntry>::new(self.max_entries, "ledger entries", self.err))?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+      Ok((evicted, anchor, VecDeque::from(entries)))
     }
   }
 
@@ -914,14 +904,19 @@ pub mod ledger {
       self.verified.load(Ordering::Acquire)
     }
 
+    fn check_kind(&self, kind: &str) -> Result<(), IntegrityError> {
+      if kind.len() > self.limits.max_kind_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
+      }
+      Ok(())
+    }
+
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
       if self.entries.len() > self.limits.max_entries {
         return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual: self.entries.len() });
       }
       for entry in &self.entries {
-        if entry.kind.len() > self.limits.max_kind_bytes {
-          return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: entry.kind.len() });
-        }
+        self.check_kind(&entry.kind)?;
       }
       let bytes = encode_postcard(self).map_err(ser_err)?;
       if bytes.len() > self.limits.max_bytes {
@@ -932,9 +927,7 @@ pub mod ledger {
 
     pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
       let kind = kind.into();
-      if kind.len() > self.limits.max_kind_bytes {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
-      }
+      self.check_kind(&kind)?;
       let payload_hash = blake3_hash(&encode_postcard(payload).map_err(ser_err)?);
       self.try_push_entry(kind, payload_hash)
     }
@@ -957,9 +950,7 @@ pub mod ledger {
 
     pub fn try_append(&mut self, kind: impl Into<String>, payload_hash: Blake3Hash) -> Result<&LedgerEntry, IntegrityError> {
       let kind = kind.into();
-      if kind.len() > self.limits.max_kind_bytes {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: self.limits.max_kind_bytes, actual: kind.len() });
-      }
+      self.check_kind(&kind)?;
       self.try_push_entry(kind, payload_hash)
     }
 
@@ -1089,12 +1080,16 @@ pub mod ledger {
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
         SignedEnvelope::<(u64, Blake3Hash)>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL).map(Self::from_envelope)
       }
+      fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+      }
       pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
         check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
         if self.key_id != pk.key_id() {
           return Err(IntegrityError::VerificationFailed);
         }
-        pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+        self.verify_with_resolved(pk)
       }
       #[cfg(not(target_arch = "wasm32"))]
       fn current_unix_secs() -> u64 {
@@ -1108,15 +1103,13 @@ pub mod ledger {
         #[cfg(target_arch = "wasm32")]
         {
           check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-          let pk = store.resolve_key(&self.key_id)?;
-          pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+          self.verify_with_resolved(store.resolve_key(&self.key_id)?)
         }
       }
       /// Verifies the checkpoint signature against `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
         check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-        let pk = store.resolve_key_at(&self.key_id, now_unix_secs)?;
-        pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+        self.verify_with_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?)
       }
     }
 
@@ -1188,7 +1181,7 @@ pub mod pqc {
   use std::sync::Arc;
 
   use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard, decode_postcard_seed_with_limits, encode_postcard};
-  use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, map_decode_err, ser_err, to_arr};
+  use crate::{Blake3Hash, Blake3Hasher, BoundedSeqSeed, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, map_decode_err, ser_err, to_arr};
   use fips204::ml_dsa_65;
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
   use serde::de::{self, DeserializeOwned, DeserializeSeed, SeqAccess, Visitor};
@@ -1458,6 +1451,21 @@ pub mod pqc {
     Ok((not_before, expires_at))
   }
 
+  fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry) -> Result<(), IntegrityError> {
+    if let Some(existing) = keys.get_mut(&id) {
+      let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+      (existing.not_before, existing.expires_at) = (nb, exp);
+    } else {
+      keys.insert(id, entry);
+    }
+    Ok(())
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn has_ext_ci(name: &str, exts: &[&str]) -> bool {
+    exts.iter().any(|ext| name.len() >= ext.len() && name.as_bytes()[name.len() - ext.len()..].eq_ignore_ascii_case(ext.as_bytes()))
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq)]
   struct TrustStoreEntry {
     key: MlDsa65PublicKey,
@@ -1589,13 +1597,7 @@ pub mod pqc {
       }
       for (id, entry) in other.keys {
         if !self.revoked.contains(&id) {
-          if let Some(existing) = self.keys.get_mut(&id) {
-            let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-            existing.not_before = nb;
-            existing.expires_at = exp;
-          } else {
-            self.keys.insert(id, entry);
-          }
+          upsert_entry(&mut self.keys, id, entry)?;
         }
       }
       Ok(())
@@ -1627,13 +1629,7 @@ pub mod pqc {
         let id = key.key_id();
         validate_window(&id, not_before, expires_at)?;
         if !revoked.contains(&id) {
-          if let Some(existing) = keys.get_mut(&id) {
-            let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (not_before, expires_at))?;
-            existing.not_before = nb;
-            existing.expires_at = exp;
-          } else {
-            keys.insert(id, TrustStoreEntry { key, not_before, expires_at });
-          }
+          upsert_entry(&mut keys, id, TrustStoreEntry { key, not_before, expires_at })?;
         }
       }
       Ok(Self { keys, revoked })
@@ -1661,7 +1657,7 @@ pub mod pqc {
         return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
       }
       let err = Cell::new(None);
-      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &err }) {
+      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &err, legacy: false }) {
         Ok(store) => Ok(store),
         Err(decode_err) => {
           if matches!(decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
@@ -1670,7 +1666,7 @@ pub mod pqc {
           let seed_err = err.take();
           if seed_err.is_none() && matches!(decode_err, PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)) {
             let legacy_err = Cell::new(None);
-            match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, LegacyTrustStoreWireSeed { err: &legacy_err }) {
+            match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &legacy_err, legacy: true }) {
               Ok(store) => return Ok(store),
               Err(_) => {
                 if let Some(err) = legacy_err.take() {
@@ -1730,11 +1726,7 @@ pub mod pqc {
 
       let io_err = |p: &std::path::Path, msg: &dyn fmt::Display| IntegrityError::Io { path: p.display().to_string(), message: msg.to_string() };
       let decode_loaded = |p: &std::path::Path, bytes: &[u8]| -> Result<Self, IntegrityError> {
-        let is_raw_key_ext = p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-          let l = n.to_ascii_lowercase();
-          l.ends_with(".pk") || l.ends_with(".pub")
-        });
-        if is_raw_key_ext && bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN {
+        if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| has_ext_ci(n, &[".pk", ".pub"])) && bytes.len() == ML_DSA_65_PUBLIC_KEY_LEN {
           return Ok(Self::new().with_key(MlDsa65PublicKey::try_from_slice(bytes)?));
         }
         Self::from_postcard(bytes)
@@ -1752,10 +1744,7 @@ pub mod pqc {
             }
             let entry = entry.map_err(|e| io_err(path, &e))?;
             let name = entry.file_name();
-            if !name.to_str().is_some_and(|n| {
-              let l = n.to_ascii_lowercase();
-              l.ends_with(".pk") || l.ends_with(".pub") || l.ends_with(".trust.postcard")
-            }) {
+            if !name.to_str().is_some_and(|n| has_ext_ci(n, &[".pk", ".pub", ".trust.postcard"])) {
               continue;
             }
             let p = path.join(&name);
@@ -1803,104 +1792,41 @@ pub mod pqc {
     Ok(buf)
   }
 
-  struct BoundedSeqSeed<'a, T> {
-    max: usize,
-    kind: &'static str,
-    err: &'a Cell<Option<IntegrityError>>,
-    _m: PhantomData<T>,
-  }
-  impl<T> BoundedSeqSeed<'_, T> {
-    fn fail<E: de::Error>(&self, actual: usize) -> E {
-      let err = IntegrityError::LimitExceeded { kind: self.kind, limit: self.max, actual };
-      let msg = err.to_string();
-      self.err.set(Some(err));
-      E::custom(msg)
-    }
-  }
-  impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for BoundedSeqSeed<'_, T> {
-    type Value = Vec<T>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_seq(self)
-    }
-  }
-  impl<'de, T: Deserialize<'de>> Visitor<'de> for BoundedSeqSeed<'_, T> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      write!(f, "a sequence of at most {} {}", self.max, self.kind)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      if let Some(hint) = seq.size_hint()
-        && hint > self.max
-      {
-        return Err(self.fail(hint));
-      }
-      let mut out = Vec::new();
-      while let Some(item) = seq.next_element()? {
-        if out.len() >= self.max {
-          let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
-          return Err(self.fail(actual));
-        }
-        out.push(item);
-      }
-      Ok(out)
-    }
-  }
-
-  fn finish_trust_store_wire<E: de::Error>(
-    err: &Cell<Option<IntegrityError>>, wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>,
-  ) -> Result<TrustStore, E> {
-    TrustStore::from_wire(wire_keys, wire_revoked, wire_windows).map_err(|e| {
-      let msg = e.to_string();
-      err.set(Some(e));
-      E::custom(msg)
-    })
-  }
-
   struct TrustStoreWireSeed<'a> {
     err: &'a Cell<Option<IntegrityError>>,
+    legacy: bool,
   }
   impl<'de> DeserializeSeed<'de> for TrustStoreWireSeed<'_> {
     type Value = TrustStore;
     fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_tuple(3, self)
+      d.deserialize_tuple(if self.legacy { 2 } else { 3 }, self)
     }
   }
   impl<'de> Visitor<'de> for TrustStoreWireSeed<'_> {
     type Value = TrustStore;
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("TrustStore wire tuple (keys, revoked, windows)")
+      f.write_str(if self.legacy { "legacy TrustStore wire tuple (keys, revoked)" } else { "TrustStore wire tuple (keys, revoked, windows)" })
     }
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
-      let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.err, _m: PhantomData };
-      let windows_seed = BoundedSeqSeed::<(Option<u64>, Option<u64>)> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
-      let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-      let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-      let wire_windows = seq.next_element_seed(windows_seed)?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
-      finish_trust_store_wire(self.err, wire_keys, wire_revoked, Some(wire_windows))
-    }
-  }
-
-  struct LegacyTrustStoreWireSeed<'a> {
-    err: &'a Cell<Option<IntegrityError>>,
-  }
-  impl<'de> DeserializeSeed<'de> for LegacyTrustStoreWireSeed<'_> {
-    type Value = TrustStore;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_tuple(2, self)
-    }
-  }
-  impl<'de> Visitor<'de> for LegacyTrustStoreWireSeed<'_> {
-    type Value = TrustStore;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      f.write_str("legacy TrustStore wire tuple (keys, revoked)")
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-      let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
-      let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.err, _m: PhantomData };
-      let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
-      let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-      finish_trust_store_wire(self.err, wire_keys, wire_revoked, None)
+      let wire_keys =
+        seq.next_element_seed(BoundedSeqSeed::<MlDsa65PublicKey>::new(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", self.err))?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let wire_revoked = seq
+        .next_element_seed(BoundedSeqSeed::<Blake3Hash>::new(TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, "trust store revocations", self.err))?
+        .ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      let wire_windows = if self.legacy {
+        None
+      } else {
+        Some(
+          seq
+            .next_element_seed(BoundedSeqSeed::<(Option<u64>, Option<u64>)>::new(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, "trust store keys", self.err))?
+            .ok_or_else(|| de::Error::invalid_length(2, &self))?,
+        )
+      };
+      TrustStore::from_wire(wire_keys, wire_revoked, wire_windows).map_err(|e| {
+        let msg = e.to_string();
+        self.err.set(Some(e));
+        de::Error::custom(msg)
+      })
     }
   }
 
@@ -1918,7 +1844,7 @@ pub mod pqc {
   impl<'de> Deserialize<'de> for TrustStore {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       let err = Cell::new(None);
-      TrustStoreWireSeed { err: &err }.deserialize(d)
+      TrustStoreWireSeed { err: &err, legacy: false }.deserialize(d)
     }
   }
 
