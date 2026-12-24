@@ -1715,11 +1715,10 @@ async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() 
 
 #[tokio::test]
 async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_invalid_utf8() {
-  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, EnvLoadOptions, FileReader, FsFileReader, loader, read_bounded_regular_file};
+  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, FileReader, FsFileReader, read_bounded_regular_file};
   use cordis_fs::{
     ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow,
   };
-  use std::collections::BTreeMap;
   use std::io::ErrorKind;
 
   let (base, outside) = (TempDir::new("env-confine-base"), TempDir::new("env-confine-out"));
@@ -1771,20 +1770,6 @@ async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_inval
   assert!(matches!(reader.read_to_string("oversized.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
   assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
   assert!(matches!(read_bounded_regular_file(&oversized, &oversized, 16), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
-
-  // 5. env::loader explicit & default cascade with NUL / oversized / symlink escape
-  let cfg_path = base.join("cordis.toml");
-  let cfg_str = cfg_path.to_string_lossy();
-  let empty_penv = BTreeMap::new();
-  let ok_res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &empty_penv).unwrap();
-  assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
-
-  let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
-  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &nul_opts, &empty_penv), Err(EnvError::Config(_))));
-  let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
-  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &big_opts, &empty_penv), Err(EnvError::Io(_))));
-  let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
-  assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &empty_penv).is_err());
 }
 
 #[tokio::test]

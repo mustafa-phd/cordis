@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use cordis_fs::env::{
-  EnvConfig, EnvError, EnvLoadOptions, EnvMap, EnvParseDiagnosticKind, expand_env, is_sensitive_key, loader, parse_dotenv, parse_dotenv_with_diagnostics,
-  parser::{MAX_EXPANDED_ENTRIES, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, MAX_TOTAL_EXPANDED_BYTES},
+  EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, expand_env, is_sensitive_key, parse_dotenv, parse_dotenv_with_diagnostics,
+  parser::{MAX_EXPANDED_ENTRIES, MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, MAX_TOTAL_EXPANDED_BYTES, MAX_TOTAL_EXPANSION_STEPS},
   push_str_capped, try_resolve_env_files,
 };
 
@@ -46,31 +46,10 @@ fn env_path_validation_rejects_traversal_nul_windows_unc_drive_and_mode_injectio
     let files = try_resolve_env_files(&cfg, &empty_penv).unwrap();
     assert_eq!(files, vec!["./.env", "./.env.local", "./.env.development", "./.env.development.local"]);
   }
-
-  // CLI explicit env_files rejects NUL and empty/whitespace entries
-  #[cfg(not(target_arch = "wasm32"))]
-  for bad in ["", "   ", "\0", "a\0b.env"] {
-    let opts = EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() };
-    assert!(matches!(loader::resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
-  }
 }
 
 #[test]
 fn env_dangerous_keys_sensitive_redaction_and_boundary_parsing() {
-  // Every dangerous prefix (case-insensitive & whitespace-padded) and exact key must be blocked
-  let dangerous_keys = [
-    "", "   ", "\t", "A=B", "=VALUE", "KEY\0NAME", "\0", "LD_PRELOAD", "ld_library_path", " LD_AUDIT ", "DYLD_INSERT_LIBRARIES", "dyld_framework_path", "RUSTC", "rustc_wrapper", "RUSTDOC",
-    "rustdocflags", "CARGO_BUILD_RUSTC", "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER", "CARGO_ENV_FOO", "CARGO_REGISTRIES_CRATES_IO_TOKEN", "CARGO_HTTP_PROXY", "CARGO_NET_OFFLINE", "PATH", "path",
-    " PATH ", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
-    "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "cc", "CXX",
-  ];
-  for key in dangerous_keys {
-    assert!(loader::is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
-  }
-  for safe in ["CORDIS_PORT", "APP_NAME", "MY_PATH", "CUSTOM_CC_FLAG", "CARGO_PKG_NAME"] {
-    assert!(!loader::is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
-  }
-
   // Every sensitive marker must be detected and redacted in EnvMap::Debug
   let sensitive_keys =
     ["app_secret", "AUTH_TOKEN", "db_password", "user_passwd", "rsa_private_key", "gcp_credential", "basic_auth", "stripe_api_key", "aws_access_key", "jwt_signing_key", "kms_encryption_key"];
@@ -152,6 +131,25 @@ fn env_unmatched_open_brace_linear_time_and_total_budgets() {
   let many: Vec<(String, String)> = (0..(MAX_EXPANDED_ENTRIES + 500)).map(|i| (format!("E{i}"), "v".into())).collect();
   let capped = expand_env(&many, &BTreeMap::new());
   assert!(capped.len() <= MAX_EXPANDED_ENTRIES, "expanded entry count {} exceeded cap {MAX_EXPANDED_ENTRIES}", capped.len());
+
+  // 4. Shared global expansion step budget across keys prevents per-key reset amplification.
+  // Build many small cyclic diamonds (each key burns ~500 steps without memoizing, well under
+  // per-key MAX_EXPANSION_STEPS, so only the shared global MAX_TOTAL_EXPANSION_STEPS cap stops later keys).
+  let num_groups = (MAX_TOTAL_EXPANSION_STEPS / 500) + 32;
+  let mut stepped = Vec::with_capacity(num_groups * 12);
+  for g in 0..num_groups {
+    // Each K{g} triggers a 9-level binary diamond ending in a cycle back to K{g} (2^9 - 1 = 511 steps, unmemoized)
+    // plus a tail leaf `${LEAF{g}}` that only resolves while global steps remain.
+    stepped.push((format!("K{g}"), format!("${{G{g}_0}}${{LEAF{g}}}")));
+    for d in 0..8 {
+      stepped.push((format!("G{g}_{d}"), format!("${{G{g}_{n}}}${{G{g}_{n}}}", n = d + 1)));
+    }
+    stepped.push((format!("G{g}_8"), format!("${{K{g}}}")));
+    stepped.push((format!("LEAF{g}"), "resolved".into()));
+  }
+  let stepped_out = expand_env(&stepped, &BTreeMap::new());
+  let resolved_count = (0..num_groups).filter(|g| stepped_out.get(&format!("K{g}")).is_some_and(|v| v == "resolved")).count();
+  assert!(resolved_count > 0 && resolved_count < num_groups, "expected shared global step budget to cap resolutions across keys, got {resolved_count}/{num_groups}");
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -160,9 +158,7 @@ mod native_security {
   use std::io::{ErrorKind, Read as _, Write as _};
   use std::path::Path;
 
-  use cordis_fs::env::{
-    DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvLoadOptions, EnvValueSource, FileReader, FsFileReader, load_env_from_files, load_env_with_config, loader, read_bounded_regular_file,
-  };
+  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvValueSource, FileReader, FsFileReader, load_env_from_files, load_env_with_config, read_bounded_regular_file};
   use cordis_fs::{
     ConfineError, SafeOpenOptions, canonicalize_confined, canonicalize_under_canon_root, create_dir_all_leaf_nofollow, create_dir_all_nofollow, ensure_parent, has_traversal_or_abs,
     is_symlink_io_error, non_empty_parent, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir, parent_dir_or_dot,
@@ -215,9 +211,6 @@ mod native_security {
     assert_eq!(loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
     assert_eq!(loaded.sources.get("CORDIS_OVERRIDE"), Some(&EnvValueSource::ProcessEnv));
     assert_eq!(loaded.env.get("CORDIS_SAFE"), Some("from_file"));
-    let extra = loader::extra_env_pairs(&loaded);
-    assert!(extra.iter().any(|(k, v)| k == "CORDIS_SAFE" && v == "from_file"));
-    assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
 
     // Prefix allowlist denies non-matching keys from both file and process_env
     let pref_cfg = EnvConfig { env_prefix: vec!["CORDIS_".into()], ..Default::default() };
@@ -237,15 +230,6 @@ mod native_security {
 
     // Explicit empty files list fails with Config error
     assert!(matches!(load_env_from_files(&reader, &penv, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
-
-    // no_env: true skips disk reads entirely and preserves process_env
-    let cfg_path = base.join("cordis.toml");
-    let cfg_str = cfg_path.to_string_lossy();
-    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions { no_env: true, ..Default::default() }, &penv).unwrap();
-    assert!(disabled.disabled);
-    assert!(disabled.loaded.file_keys.is_empty());
-    assert_eq!(disabled.loaded.env.get("CORDIS_SAFE"), None);
-    assert_eq!(disabled.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
 
     // Oversized file exceeding DEFAULT_MAX_ENV_FILE_BYTES rejected
     let _oversized = base.write("huge.env", vec![b'X'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
@@ -398,18 +382,7 @@ mod native_security {
       tokio::time::timeout(Duration::from_secs(2), tokio::task::spawn_blocking(move || reader_for_fifo.read_to_string("pipe.env"))).await.expect("FsFileReader hung on FIFO").unwrap().unwrap_err();
     assert!(matches!(fifo_err, EnvError::Io(_)), "expected Io error for FIFO, got {fifo_err:?}");
 
-    // 2. Default CLI cascade fails closed when .env is an escaping symlink
-    let cascade_dir = TempDir::new("unix-cascade-escape");
-    cascade_dir.symlink(&outside_secret, ".env");
-    let cfg_str = cascade_dir.join("cordis.toml").to_string_lossy().to_string();
-    let res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &BTreeMap::new());
-    assert!(matches!(res, Err(EnvError::PermissionDenied(_))), "cascade must fail closed on escaping .env symlink, got {res:?}");
-
-    // Explicit CLI env file also rejects leaf symlinks (even in-root)
-    let explicit_sym = EnvLoadOptions { env_files: vec!["in_file_link.env".into()], ..Default::default() };
-    assert!(loader::load_cli_env_for_config_with_process_env(&base.join("cordis.toml").to_string_lossy(), &explicit_sym, &BTreeMap::new()).is_err());
-
-    // 3. confine & safe_open symlink escape and nofollow enforcement
+    // 2. confine & safe_open symlink escape and nofollow enforcement
     assert!(matches!(canonicalize_confined(base.path(), &base.join("chained_escape.env"), true), Err(ConfineError::Escapes)));
     assert!(read_bounded_bytes_nofollow(&in_dir_link.join("ok.env"), 64).is_err());
     assert!(read_bounded_string_nofollow(&base.join("in_file_link.env"), 64).is_err());

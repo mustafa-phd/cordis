@@ -1826,7 +1826,7 @@ mod glob_walk {
   #[test]
   fn env_parser_loader_and_security_invariants() {
     use cordis_fs::env::{
-      EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, FileReader, expand_env, is_sensitive_key, load_env_from_files, load_env_with_config, loader, parse_dotenv_with_diagnostics,
+      EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, FileReader, expand_env, is_sensitive_key, load_env_from_files, load_env_with_config, parse_dotenv_with_diagnostics,
       parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH},
       try_resolve_env_files,
     };
@@ -1870,17 +1870,9 @@ mod glob_walk {
     );
     assert!(parsed.diagnostics[0].to_string().contains(".env:1"));
 
-    // 3. Dangerous env keys rejected by extra_env_pairs; sensitive keys redacted in EnvMap Debug
-    for dangerous in ["", "   ", "A=B", "A\0B", "LD_PRELOAD", "ld_library_path", "DYLD_INSERT_LIBRARIES", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC", "PATH", "path", "NODE_OPTIONS", "PYTHONPATH", "CC"] {
-      assert!(loader::is_dangerous_env_key(dangerous), "expected dangerous: {dangerous:?}");
-    }
-    assert!(!loader::is_dangerous_env_key("CORDIS_APP_NAME"));
-
+    // 3. Sensitive keys redacted in EnvMap Debug
     let reader = MapReader(BTreeMap::from([("./.env".into(), "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\nCORDIS_API_KEY=super-secret-value\n".into())]));
     let loaded = load_env_with_config(&reader, &penv, &EnvConfig::default()).unwrap();
-    let extra = loader::extra_env_pairs(&loaded);
-    assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1"));
-    assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
     let dbg_str = format!("{:?}", loaded.env);
     assert!(!dbg_str.contains("super-secret-value") && dbg_str.contains("[REDACTED]"));
     assert!(is_sensitive_key("db_password") && is_sensitive_key("API_KEY") && !is_sensitive_key("APP_PORT"));

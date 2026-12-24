@@ -900,7 +900,25 @@ impl fmt::Write for Utf8Buf<'_> {
     Ok(())
   }
 }
+fn validate_record_format(format: OutputFormat, msg: &Message) -> Result<(), String> {
+  match format {
+    OutputFormat::Pretty | OutputFormat::Postcard => Ok(()),
+    #[cfg(feature = "json")]
+    OutputFormat::Json => {
+      if msg.args.iter().chain(msg.bindings.values()).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
+        return Err("cannot serialize non-finite float to JSON".into());
+      }
+      Ok(())
+    }
+    #[cfg(not(feature = "json"))]
+    OutputFormat::Json => {
+      let _ = msg;
+      Err("json output format requires the `json` feature".into())
+    }
+  }
+}
 fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) -> Result<(), String> {
+  validate_record_format(format, msg)?;
   buf.clear();
   match format {
     OutputFormat::Pretty => {
@@ -909,9 +927,6 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if msg.args.iter().chain(msg.bindings.values()).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
-        return Err("cannot serialize non-finite float to JSON".into());
-      }
       let res = if json_sanitize::message_has_bidi(msg) { serde_json::to_writer(&mut *buf, &json_sanitize::SanitizedMessage::from(msg)) } else { serde_json::to_writer(&mut *buf, msg) };
       res.map_err(|e| {
         buf.clear();
@@ -920,7 +935,7 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
       buf.push(b'\n');
     }
     #[cfg(not(feature = "json"))]
-    OutputFormat::Json => return Err("json output format requires the `json` feature".into()),
+    OutputFormat::Json => unreachable!("validate_record_format rejects json without feature"),
     OutputFormat::Postcard => {
       buf.extend_from_slice(&[0u8; 4]);
       *buf = postcard::to_extend(msg, std::mem::take(buf)).map_err(|e| e.to_string())?;
@@ -930,11 +945,6 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
   }
   Ok(())
 }
-fn encode_record(format: OutputFormat, msg: &Message) -> Result<Vec<u8>, String> {
-  let mut buf = Vec::with_capacity(128);
-  encode_record_into(format, msg, &mut buf)?;
-  Ok(buf)
-}
 macro_rules! impl_sink_exporter {
   ($ty:ty) => {
     impl Exporter for $ty {
@@ -942,7 +952,7 @@ macro_rules! impl_sink_exporter {
         self.config.clone()
       }
       fn export(&self, msg: &Message) -> Result<(), String> {
-        self.write_record(msg, self.config.format)
+        self.write_record(&Arc::new(msg.clone()), self.config.format)
       }
       fn export_with_config(&self, msg: &Arc<Message>, config: &ExporterConfig) -> Result<(), String> {
         self.write_record(msg, config.format)
@@ -967,8 +977,9 @@ mod native {
     pub(super) fn stdio() -> Self {
       Self
     }
-    pub(super) fn write_record(&self, msg: &Message, format: OutputFormat, last_error: &ErrorSlot) -> Result<(), String> {
-      let res = encode_record(format, msg).map(|_| ());
+    pub(super) fn write_record(&self, msg: &Arc<Message>, format: OutputFormat, last_error: &ErrorSlot) -> Result<(), String> {
+      let mut buf = Vec::with_capacity(128);
+      let res = encode_record_into(format, msg, &mut buf);
       last_error.set(res.as_ref().err().cloned());
       res
     }
@@ -1050,12 +1061,20 @@ mod native {
       }
     }
   }
+  const WORKER_BUF_INIT_CAP: usize = 256;
+  const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
+  fn maybe_shrink_worker_buf(buf: &mut Vec<u8>) {
+    if buf.capacity() > WORKER_BUF_MAX_RETAIN {
+      buf.clear();
+      buf.shrink_to(4096);
+    }
+  }
   enum StdioCmd {
-    Write { bytes: Vec<u8>, stderr: bool, err_slot: Arc<ErrorSlot> },
+    Write { msg: Arc<Message>, format: OutputFormat, err_slot: Arc<ErrorSlot> },
     Flush(std_mpsc::SyncSender<()>),
   }
   enum CustomCmd {
-    Write(Vec<u8>),
+    Write { msg: Arc<Message>, format: OutputFormat },
     Flush(std_mpsc::SyncSender<()>),
     Shutdown,
   }
@@ -1064,13 +1083,14 @@ mod native {
     err: BufWriter<io::Stderr>,
     out_slot: Option<Arc<ErrorSlot>>,
     err_slot: Option<Arc<ErrorSlot>>,
+    buf: Vec<u8>,
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slot: None, err_slot: None }
+      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slot: None, err_slot: None, buf: Vec::with_capacity(WORKER_BUF_INIT_CAP) }
     }
-    fn write_bytes(&mut self, bytes: &[u8], stderr: bool, slot: Arc<ErrorSlot>) {
-      let (res, pending) = if stderr { (self.err.write_all(bytes), &mut self.err_slot) } else { (self.out.write_all(bytes), &mut self.out_slot) };
+    fn write_buf(&mut self, stderr: bool, slot: Arc<ErrorSlot>) {
+      let (res, pending) = if stderr { (self.err.write_all(&self.buf), &mut self.err_slot) } else { (self.out.write_all(&self.buf), &mut self.out_slot) };
       match res {
         Ok(()) => {
           if let Some(prev) = pending.replace(slot) {
@@ -1090,7 +1110,13 @@ mod native {
     }
     fn handle(&mut self, cmd: StdioCmd) {
       match cmd {
-        StdioCmd::Write { bytes, stderr, err_slot } => self.write_bytes(&bytes, stderr, err_slot),
+        StdioCmd::Write { msg, format, err_slot } => {
+          match encode_record_into(format, &msg, &mut self.buf) {
+            Ok(()) => self.write_buf(matches!(msg.kind, LoggerType::Error | LoggerType::Warn), err_slot),
+            Err(e) => err_slot.set(Some(e)),
+          }
+          maybe_shrink_worker_buf(&mut self.buf);
+        }
         StdioCmd::Flush(ack) => {
           self.flush_dirty();
           let _ = ack.send(());
@@ -1126,19 +1152,16 @@ mod native {
     pub(super) fn custom(writer: Box<dyn Write + Send>) -> Self {
       Self(ConsoleBackendInner::Custom { state: OnceLock::new(), init: Mutex::new(Some(writer)) })
     }
-    pub(super) fn write_record(&self, msg: &Message, format: OutputFormat, last_error: &Arc<ErrorSlot>, dropped: &AtomicU64) -> Result<(), String> {
-      let bytes = match encode_record(format, msg) {
-        Ok(b) => b,
-        Err(err) => {
-          last_error.set(Some(err.clone()));
-          return Err(err);
-        }
-      };
+    pub(super) fn write_record(&self, msg: &Arc<Message>, format: OutputFormat, last_error: &Arc<ErrorSlot>, dropped: &AtomicU64) -> Result<(), String> {
+      if let Err(err) = validate_record_format(format, msg) {
+        last_error.set(Some(err.clone()));
+        return Err(err);
+      }
       match &self.0 {
         ConsoleBackendInner::Stdio { wrote } => {
           wrote.store(true, Ordering::Release);
           match stdio_worker() {
-            Ok(w) => w.try_send(StdioCmd::Write { bytes, stderr: matches!(msg.kind, LoggerType::Error | LoggerType::Warn), err_slot: Arc::clone(last_error) }, dropped, last_error, "console exporter"),
+            Ok(w) => w.try_send(StdioCmd::Write { msg: Arc::clone(msg), format, err_slot: Arc::clone(last_error) }, dropped, last_error, "console exporter"),
             Err(err) => {
               dropped.fetch_add(1, Ordering::Relaxed);
               last_error.set(Some(err.clone()));
@@ -1151,9 +1174,14 @@ mod native {
             let mut writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
             let slot = Arc::clone(last_error);
             WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |mut rx| {
+              let mut buf = Vec::with_capacity(WORKER_BUF_INIT_CAP);
               while let Some(cmd) = rx.blocking_recv() {
                 match cmd {
-                  CustomCmd::Write(bytes) => slot.set(writer.write_all(&bytes).err().map(|e| e.to_string())),
+                  CustomCmd::Write { msg, format } => {
+                    let res = encode_record_into(format, &msg, &mut buf).and_then(|()| writer.write_all(&buf).map_err(|e| e.to_string()));
+                    slot.set(res.err());
+                    maybe_shrink_worker_buf(&mut buf);
+                  }
                   CustomCmd::Flush(ack) => {
                     if let Err(e) = writer.flush() {
                       slot.set(Some(e.to_string()));
@@ -1171,7 +1199,7 @@ mod native {
             })
           });
           match worker {
-            Ok(w) => w.try_send(CustomCmd::Write(bytes), dropped, last_error, "console exporter"),
+            Ok(w) => w.try_send(CustomCmd::Write { msg: Arc::clone(msg), format }, dropped, last_error, "console exporter"),
             Err(err) => {
               dropped.fetch_add(1, Ordering::Relaxed);
               last_error.set(Some(err.clone()));
@@ -1447,7 +1475,7 @@ mod native {
     }
   }
   enum FileCmd {
-    Write { bytes: Vec<u8>, msg_day: u64 },
+    Write { msg: Arc<Message>, format: OutputFormat },
     Flush(std_mpsc::SyncSender<()>),
     Shutdown,
   }
@@ -1532,9 +1560,13 @@ mod native {
               }
             }
           };
-          let handle_cmd = |cmd: FileCmd, state: &mut FileState, dirty: &mut bool| -> bool {
+          let handle_cmd = |cmd: FileCmd, state: &mut FileState, dirty: &mut bool, buf: &mut Vec<u8>| -> bool {
             match cmd {
-              FileCmd::Write { bytes, msg_day } => slot.set(process_write(state, dirty, &bytes, msg_day).err()),
+              FileCmd::Write { msg, format } => {
+                let res = encode_record_into(format, &msg, buf).and_then(|()| process_write(state, dirty, buf, msg.ts / DAY_MS));
+                slot.set(res.err());
+                maybe_shrink_worker_buf(buf);
+              }
               FileCmd::Flush(ack) => {
                 *dirty = false;
                 if let Some(f) = state.file.as_mut()
@@ -1557,12 +1589,13 @@ mod native {
             false
           };
           let mut dirty = false;
+          let mut buf = Vec::with_capacity(WORKER_BUF_INIT_CAP);
           'worker: while let Some(first) = rx.blocking_recv() {
-            if handle_cmd(first, &mut state, &mut dirty) {
+            if handle_cmd(first, &mut state, &mut dirty, &mut buf) {
               break 'worker;
             }
             while let Ok(cmd) = rx.try_recv() {
-              if handle_cmd(cmd, &mut state, &mut dirty) {
+              if handle_cmd(cmd, &mut state, &mut dirty, &mut buf) {
                 break 'worker;
               }
             }
@@ -1572,16 +1605,13 @@ mod native {
         })
       })
     }
-    fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
-      let bytes = match encode_record(format, msg) {
-        Ok(b) => b,
-        Err(err) => {
-          self.last_error.set(Some(err.clone()));
-          return Err(err);
-        }
-      };
+    fn write_record(&self, msg: &Arc<Message>, format: OutputFormat) -> Result<(), String> {
+      if let Err(err) = validate_record_format(format, msg) {
+        self.last_error.set(Some(err.clone()));
+        return Err(err);
+      }
       match self.worker() {
-        Ok(w) => w.try_send(FileCmd::Write { bytes, msg_day: msg.ts / DAY_MS }, &self.dropped, &self.last_error, "file exporter"),
+        Ok(w) => w.try_send(FileCmd::Write { msg: Arc::clone(msg), format }, &self.dropped, &self.last_error, "file exporter"),
         Err(err) => {
           self.dropped.fetch_add(1, Ordering::Relaxed);
           self.last_error.set(Some(err.clone()));
@@ -1648,7 +1678,7 @@ impl ConsoleExporter {
   pub fn dropped_count(&self) -> u64 {
     self.dropped.load(Ordering::Relaxed)
   }
-  fn write_record(&self, msg: &Message, format: OutputFormat) -> Result<(), String> {
+  fn write_record(&self, msg: &Arc<Message>, format: OutputFormat) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
       self.backend.write_record(msg, format, &self.last_error, &self.dropped)
