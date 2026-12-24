@@ -1,0 +1,953 @@
+use crate::include::merge_component_inject;
+#[cfg(feature = "template")]
+use crate::runtime::{TemplateServiceEvent, TemplateServiceRegistry};
+use crate::runtime::{WatchDebouncer, run_debounced_channel_loop};
+use crate::wasm_host::{WasmDeclReloadContext, load_confined_sidecar_manifest, resolve_wasm_manifest_for_path};
+use crate::{
+  DEFAULT_CHANNEL_CAPACITY, DEFAULT_MAX_PENDING, HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, JS_CONTENT_TYPE, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS,
+  MAX_HMR_SSE_SUBSCRIBERS, MAX_MANIFEST_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, POSTCARD_CONTENT_TYPE, decode_postcard, ensure, now_epoch_ms,
+};
+use cordis_core::lock::lock;
+use cordis_core::{Component as CoreComponent, Context, FiberSnapshot};
+use cordis_fs::{Fs, FsError, PathInput, WatchFilter, WatchOptions, Watcher, non_empty_parent};
+use cordis_integrity::{Blake3Hash, blake3_hash, encode_hex_lower};
+use cordis_package_wasm::{
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver, WasmSource, is_forbidden_native_extension, is_wasm_path, wasm_signature_sidecar_path,
+};
+use cordis_server::cookie::{CookieOptions, SameSite, parse_cookie_header_into};
+use cordis_server::sse::SseEvent;
+use cordis_server::{CompressionConfig, Request, Response, Server, ServerConfig, ServerError, async_middleware};
+use futures_util::future::join_all;
+use futures_util::stream;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::{Mutex as AsyncMutex, broadcast, mpsc};
+use tokio::task::JoinHandle;
+use url::{Host, Url};
+
+pub const DEFAULT_DEBOUNCE: Duration = Duration::from_millis(50);
+pub const DEFAULT_MAX_WAIT: Duration = Duration::from_millis(250);
+pub fn is_css_path(path: &str) -> bool {
+  let clean = path.split(['#', '?']).next().unwrap_or(path).trim();
+  let name = clean.rsplit(['/', '\\']).next().unwrap_or(clean).as_bytes();
+  !clean.ends_with(['/', '\\']) && name.len() > 4 && name[name.len() - 4..].eq_ignore_ascii_case(b".css")
+}
+pub_structs! {
+  #[derive(Debug, Clone)] pub struct HmrConfig { debounce: Duration, max_wait: Duration, max_pending: usize, channel_capacity: usize }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct ReloadError { phase: ReloadErrorPhase, plugin_name: String, path: String, message: String, #[serde(default)] fiber_ids: Vec<u64> }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrEventEnvelope { seq: u64, timestamp_ms: u64, event: ReloadEvent }
+  #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadRequest { paths: Vec<String> }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)] pub struct HmrReloadResponse { results: Vec<ReloadEvent> }
+}
+impl Default for HmrConfig {
+  fn default() -> Self {
+    Self { debounce: DEFAULT_DEBOUNCE, max_wait: DEFAULT_MAX_WAIT, max_pending: DEFAULT_MAX_PENDING, channel_capacity: DEFAULT_CHANNEL_CAPACITY }
+  }
+}
+#[derive(Debug)]
+pub enum HmrError {
+  ForbiddenNativeExtension(PathBuf),
+  Fs(FsError),
+  WasmHost(WasmHostError),
+  Invalid(String),
+}
+impl_err!(HmrError, s => {
+  Self::ForbiddenNativeExtension(p) => |f: &mut fmt::Formatter<'_>| write!(f, "forbidden native ext: {}", p.display()),
+  Self::Fs(e) => |f: &mut fmt::Formatter<'_>| write!(f, "fs error: {e}"),
+  Self::WasmHost(e) => |f: &mut fmt::Formatter<'_>| write!(f, "wasm host error: {e}"),
+  Self::Invalid(msg) => |f: &mut fmt::Formatter<'_>| f.write_str(msg),
+});
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReloadErrorPhase {
+  Compile,
+  SettleRollback,
+}
+impl_disp! { ReloadError => |self, f| write!(f, "[{:?}:{}] {}", self.phase, self.plugin_name, self.message); }
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ReloadEvent {
+  Connected { latest_seq: u64 },
+  FullReload { reason: String },
+  Reloaded { path: String, plugin_name: String, replaced_fibers: usize },
+  Failed { path: String, error: ReloadError },
+  Skipped { path: String, reason: String },
+  Custom { event: String, payload: String },
+  CssUpdated { path: String, href: String, timestamp_ms: u64 },
+}
+impl ReloadEvent {
+  pub const fn event_type(&self) -> &'static str {
+    match self {
+      Self::Connected { .. } => "connected",
+      Self::FullReload { .. } => "full-reload",
+      Self::Reloaded { .. } => "reloaded",
+      Self::Failed { .. } => "failed",
+      Self::Skipped { .. } => "skipped",
+      Self::Custom { .. } => "custom",
+      Self::CssUpdated { .. } => "css-update",
+    }
+  }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum Change {
+  Wasm(PathBuf),
+  WasmSig(PathBuf),
+  WasmManifest(PathBuf),
+  Css(PathBuf, String),
+  #[cfg(feature = "template")]
+  Template(PathBuf),
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "hmr", feature = "template"))]
+struct TrackedTemplateCache {
+  cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>,
+  registry_refs: usize,
+  watchers: HashMap<usize, cordis_template::TemplateWatcher>,
+}
+impl Drop for Inner {
+  fn drop(&mut self) {
+    self.dispose();
+  }
+}
+impl Inner {
+  fn dispose(&self) {
+    #[cfg(feature = "template")]
+    {
+      let reg_unsubs = std::mem::take(&mut *lock(&self.template_registry_unsubs));
+      for (_, unsub) in reg_unsubs {
+        unsub();
+      }
+      let drained = std::mem::take(&mut *lock(&self.template_caches));
+      for (_, entry) in drained {
+        for (_, tw) in entry.watchers {
+          tw.dispose();
+        }
+      }
+    }
+    let watches = std::mem::take(&mut *lock(&self.watches));
+    for (w, _, unsub) in watches {
+      unsub();
+      w.dispose();
+    }
+    if let Some((_, _, t)) = lock(&self.debounce).take() {
+      t.abort();
+    }
+  }
+}
+impl WasmHmr {
+  #[cfg(feature = "template")]
+  fn watcher_roots(watcher: &Watcher, cached_canon: Option<&Path>) -> (PathBuf, PathBuf) {
+    match watcher.url().to_file_path() {
+      Ok(p) => {
+        let raw = WasmHmr::normalize_watch_path(&p);
+        let canonical = cached_canon.map(Self::normalize_watch_path).unwrap_or_else(|| raw.clone());
+        (raw, canonical)
+      }
+      Err(()) => {
+        let raw = WasmHmr::normalize_watch_path(&PathBuf::from(watcher.url().path()));
+        (raw.clone(), raw)
+      }
+    }
+  }
+  #[cfg(feature = "template")]
+  fn normalize_watch_path(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+      if !matches!(comp, std::path::Component::CurDir) {
+        out.push(comp);
+      }
+    }
+    out
+  }
+  pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
+    let (events_tx, _) = broadcast::channel(config.channel_capacity.max(1));
+    Self {
+      inner: Arc::new(Inner {
+        ctx,
+        loader,
+        config,
+        plugins: Mutex::new(HashMap::new()),
+        reload_lock: AsyncMutex::new(()),
+        events_tx,
+        next_seq: AtomicU64::new(0),
+        watches: Mutex::new(Vec::new()),
+        #[cfg(feature = "template")]
+        template_caches: Mutex::new(HashMap::new()),
+        #[cfg(feature = "template")]
+        template_registry_unsubs: Mutex::new(HashMap::new()),
+        debounce: Mutex::new(None),
+      }),
+    }
+  }
+  pub fn with_defaults(ctx: Context, loader: WasmPluginLoader) -> Self {
+    Self::new(ctx, loader, HmrConfig::default())
+  }
+  pub fn dispose(&self) {
+    self.inner.dispose();
+  }
+  pub fn subscribe(&self) -> broadcast::Receiver<HmrEventEnvelope> {
+    self.inner.events_tx.subscribe()
+  }
+  pub fn latest_seq(&self) -> u64 {
+    self.inner.next_seq.load(Ordering::Relaxed)
+  }
+  pub fn register(&self, path: impl AsRef<Path>, component: CoreComponent, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>) -> Result<PathBuf, HmrError> {
+    self.register_with_reload_context(path, component, manifest, observer, None)
+  }
+  pub fn register_with_reload_context(
+    &self, path: impl AsRef<Path>, component: CoreComponent, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>, reload_context: Option<WasmDeclReloadContext>,
+  ) -> Result<PathBuf, HmrError> {
+    let p = path.as_ref();
+    let s = p.to_string_lossy();
+    ensure(!(is_forbidden_native_extension(&s)), || HmrError::ForbiddenNativeExtension(p.to_path_buf()))?;
+    ensure(is_wasm_path(&s), || HmrError::Invalid(format!("only .wasm: {}", p.display())))?;
+    let l = &self.inner.loader;
+    manifest.validate().map_err(HmrError::WasmHost)?;
+    let limits = l.resolve_manifest_limits(&manifest).map_err(HmrError::WasmHost)?;
+    l.resolve_manifest_wasi_policy(&manifest).map_err(HmrError::WasmHost)?;
+    l.resolve_manifest_fs_root(&manifest).map_err(HmrError::WasmHost)?;
+    let existing_key = lock(&self.inner.plugins).get_key_value(p).map(|(k, _)| k.clone());
+    let key = existing_key.unwrap_or_else(|| Self::canon(p));
+    let digest = Self::hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
+    let sig_digest = Self::hash_sidecar(&key);
+    let manifest_digest = Self::hash_manifest_sidecar(&key);
+    lock(&self.inner.plugins).insert(key.clone(), Entry { component, generation: 1, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
+    Ok(key)
+  }
+  pub fn unregister(&self, path: impl AsRef<Path>) -> bool {
+    let p = path.as_ref();
+    if lock(&self.inner.plugins).remove(p).is_some() {
+      return true;
+    }
+    let c = Self::canon(p);
+    c != p && lock(&self.inner.plugins).remove(&c).is_some()
+  }
+  pub fn get_component(&self, path: impl AsRef<Path>) -> Option<CoreComponent> {
+    self.find(path.as_ref()).map(|(_, e)| e.component)
+  }
+  pub fn component_generation(&self, path: impl AsRef<Path>) -> Option<u64> {
+    self.find(path.as_ref()).map(|(_, e)| e.generation)
+  }
+  pub fn latest_observer(&self, path: impl AsRef<Path>) -> Option<WasmPluginObserver> {
+    self.find(path.as_ref()).and_then(|(_, e)| e.observer)
+  }
+  pub fn manifest(&self, path: impl AsRef<Path>) -> Option<Arc<WasmPluginManifest>> {
+    self.find(path.as_ref()).map(|(_, e)| e.manifest)
+  }
+  fn find(&self, p: &Path) -> Option<(PathBuf, Entry)> {
+    if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {
+      return Some((k.clone(), v.clone()));
+    }
+    let c = Self::canon(p);
+    lock(&self.inner.plugins).get_key_value(&c).map(|(k, v)| (k.clone(), v.clone()))
+  }
+  async fn find_async(&self, p: &Path) -> Option<(PathBuf, Entry)> {
+    if let Some((k, v)) = lock(&self.inner.plugins).get_key_value(p) {
+      return Some((k.clone(), v.clone()));
+    }
+    let owned = p.to_path_buf();
+    let c = tokio::task::spawn_blocking(move || Self::canon(&owned)).await.unwrap_or_else(|_| p.to_path_buf());
+    lock(&self.inner.plugins).get_key_value(&c).map(|(k, v)| (k.clone(), v.clone()))
+  }
+  pub fn publish_event(&self, event: ReloadEvent) -> HmrEventEnvelope {
+    let seq = self.inner.next_seq.fetch_add(1, Ordering::Relaxed) + 1;
+    let env = HmrEventEnvelope { seq, timestamp_ms: now_epoch_ms(), event };
+    let _ = self.inner.events_tx.send(env.clone());
+    env
+  }
+  pub fn publish_custom_event(&self, event: impl Into<String>, payload: impl Into<String>) -> Result<HmrEventEnvelope, HmrError> {
+    let (event, payload) = (event.into(), payload.into());
+    let ok = !event.is_empty() && event.len() <= 128 && event.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'));
+    if !ok || payload.len() > 64 * 1024 {
+      return Err(HmrError::Invalid(format!("invalid custom event: {event:?}")));
+    }
+    Ok(self.publish_event(ReloadEvent::Custom { event, payload }))
+  }
+  fn ensure_debounce_sender(&self) -> (mpsc::Sender<Change>, Arc<AtomicBool>) {
+    let mut slot = lock(&self.inner.debounce);
+    match slot.as_ref() {
+      Some((tx, ov, t)) if !t.is_finished() && !tx.is_closed() => (tx.clone(), Arc::clone(ov)),
+      _ => {
+        let cap = self.inner.config.channel_capacity.max(1);
+        let (tx, rx) = mpsc::channel(cap);
+        let ov = Arc::new(AtomicBool::new(false));
+        let t = tokio::spawn(Self::debounce_loop(Arc::downgrade(&self.inner), rx, Arc::clone(&ov), self.inner.config.clone()));
+        *slot = Some((tx.clone(), Arc::clone(&ov), t));
+        (tx, ov)
+      }
+    }
+  }
+  fn watch_dir_options(&self) -> WatchOptions {
+    let filter = WatchFilter::Predicate(Arc::new(|rel: &str, is_dir: bool| {
+      let norm = rel.replace('\\', "/");
+      let t = norm.trim_start_matches("./").trim_start_matches('/');
+      if t.split('/').any(crate::runtime::is_default_ignored_watch_dir) {
+        return false;
+      }
+      if is_dir {
+        return true;
+      }
+      if t.is_empty() {
+        return false;
+      }
+      #[cfg(feature = "template")]
+      if cordis_template::is_template_path(Path::new(t)) {
+        return true;
+      }
+      is_css_path(t)
+        || is_wasm_path(t)
+        || t.strip_suffix(".sig").or_else(|| t.strip_suffix(".SIG")).is_some_and(is_wasm_path)
+        || t.rsplit('/').next().and_then(Self::sidecar_manifest_wasm_name).is_some()
+    }));
+    let debounce_ms = u64::try_from(self.inner.config.debounce.as_millis()).unwrap_or(u64::MAX);
+    let fs_debounce_ms = (debounce_ms / 4).clamp(10, 40).min(debounce_ms.max(1));
+    WatchOptions { filter: Some(filter), debounce_ms: Some(fs_debounce_ms) }
+  }
+  fn finish_watch_dir(&self, watcher: Arc<Watcher>, root: Option<PathBuf>) -> Arc<Watcher> {
+    let (tx, overflow) = self.ensure_debounce_sender();
+    let weak = Arc::downgrade(&self.inner);
+    let closure_root = root.clone();
+    let unsub = watcher.on_change(move |url| {
+      let Some(inner) = weak.upgrade() else { return };
+      if url.scheme() != "file" {
+        WasmHmr { inner }.publish_event(ReloadEvent::Skipped { path: url.to_string(), reason: "non-file:// URL".into() });
+        return;
+      }
+      let Ok(mut p) = url.to_file_path() else {
+        return;
+      };
+      let mut is_sig = false;
+      let mut is_manifest = false;
+      if let Some(fname) = p.file_name().and_then(|n| n.to_str()) {
+        if let Some(stem) = fname.strip_suffix(".sig").or_else(|| fname.strip_suffix(".SIG")).filter(|s| is_wasm_path(s)) {
+          p = p.with_file_name(stem);
+          is_sig = true;
+        } else if let Some(wasm_name) = Self::sidecar_manifest_wasm_name(fname) {
+          p = p.with_file_name(wasm_name);
+          is_manifest = true;
+        }
+      }
+      let c = Self::canon(&p);
+      let ch = if is_css_path(&c.to_string_lossy()) {
+        let rel = closure_root.as_deref().and_then(|r| c.strip_prefix(r).ok()).unwrap_or_else(|| c.file_name().map(Path::new).unwrap_or(&c));
+        let href = format!("/{}", rel.to_string_lossy().replace('\\', "/"));
+        Change::Css(c, href)
+      } else if is_sig {
+        Change::WasmSig(c)
+      } else if is_manifest {
+        Change::WasmManifest(c)
+      } else if is_wasm_path(&c.to_string_lossy()) {
+        Change::Wasm(c)
+      } else {
+        return;
+      };
+      if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(ch) {
+        overflow.store(true, Ordering::Release);
+      }
+    });
+    lock(&self.inner.watches).push((Arc::clone(&watcher), root, unsub));
+    #[cfg(feature = "template")]
+    {
+      if let Some(tpl_svc) = self.inner.ctx.get_service::<cordis_template::TemplateService>() {
+        self.attach_template_watcher(Arc::clone(&watcher), tpl_svc.cache());
+      }
+      self.attach_existing_template_caches_to_watcher(&watcher);
+    }
+    watcher
+  }
+  pub fn watch_dir(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    let input = dir.into();
+    let root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| Self::canon(&p));
+    let watcher = fs.watch_with(input, self.watch_dir_options()).map_err(HmrError::Fs)?;
+    Ok(self.finish_watch_dir(watcher, root))
+  }
+  pub async fn watch_dir_async(&self, fs: &Fs, dir: impl Into<PathInput>) -> Result<Arc<Watcher>, HmrError> {
+    let input = dir.into();
+    let raw_root = fs.resolve(input.clone()).ok().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok());
+    let root = match raw_root {
+      Some(p) => tokio::task::spawn_blocking(move || Self::canon(&p)).await.ok(),
+      None => None,
+    };
+    let watcher = fs.watch_async_with(input, self.watch_dir_options()).await.map_err(HmrError::Fs)?;
+    Ok(self.finish_watch_dir(watcher, root))
+  }
+  #[cfg(feature = "template")]
+  fn template_invalidation_listener(&self, watcher: &Watcher) -> cordis_template::InvalidationListener {
+    let (tx, overflow) = self.ensure_debounce_sender();
+    let wptr = std::ptr::from_ref(watcher) as usize;
+    let cached = lock(&self.inner.watches).iter().find(|(w, _, _)| Arc::as_ptr(w) as usize == wptr).and_then(|(_, r, _)| r.clone());
+    let (raw_root, canonical_root) = WasmHmr::watcher_roots(watcher, cached.as_deref());
+    Arc::new(move |inv| {
+      let norm_path = WasmHmr::normalize_watch_path(&inv.path);
+      let rel = norm_path.strip_prefix(&canonical_root).or_else(|_| norm_path.strip_prefix(&raw_root)).unwrap_or(&norm_path);
+      if rel.components().any(|c| c.as_os_str().to_str().is_some_and(crate::runtime::is_default_ignored_watch_dir)) {
+        return;
+      }
+      if inv.invalidated.is_empty() && !cordis_template::is_template_path(&inv.path) {
+        return;
+      }
+      if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(Change::Template(inv.path)) {
+        overflow.store(true, Ordering::Release);
+      }
+    })
+  }
+  #[cfg(feature = "template")]
+  fn attach_template_watchers(&self, items: impl IntoIterator<Item = (usize, Arc<Watcher>, Arc<std::sync::RwLock<cordis_template::TemplateCache>>)>) {
+    let mut stale = Vec::new();
+    for (cache_key, watcher, cache) in items {
+      let watcher_key = Arc::as_ptr(&watcher) as usize;
+      let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), cache, Some(self.template_invalidation_listener(&watcher)));
+      let mut map = lock(&self.inner.template_caches);
+      if let Some(entry) = map.get_mut(&cache_key) {
+        if let Some(prev) = entry.watchers.insert(watcher_key, tw) {
+          stale.push(prev);
+        }
+      } else {
+        stale.push(tw);
+      }
+    }
+    stale.iter().for_each(cordis_template::TemplateWatcher::dispose);
+  }
+  #[cfg(feature = "template")]
+  fn attach_existing_template_caches_to_watcher(&self, watcher: &Arc<Watcher>) {
+    let wkey = Arc::as_ptr(watcher) as usize;
+    let caches: Vec<_> = lock(&self.inner.template_caches).iter().filter(|(_, e)| !e.watchers.contains_key(&wkey)).map(|(&k, e)| (k, Arc::clone(&e.cache))).collect();
+    self.attach_template_watchers(caches.into_iter().map(|(k, c)| (k, Arc::clone(watcher), c)));
+  }
+  #[cfg(feature = "template")]
+  fn on_template_cache_added(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
+    let ckey = Arc::as_ptr(&cache) as usize;
+    let needs_attach = {
+      let mut map = lock(&self.inner.template_caches);
+      match map.get_mut(&ckey) {
+        Some(e) => {
+          let z = e.registry_refs == 0;
+          e.registry_refs = e.registry_refs.saturating_add(1);
+          z
+        }
+        None => {
+          map.insert(ckey, TrackedTemplateCache { cache: Arc::clone(&cache), registry_refs: 1, watchers: HashMap::new() });
+          true
+        }
+      }
+    };
+    if !needs_attach {
+      return;
+    }
+    let existing: HashSet<usize> = lock(&self.inner.template_caches).get(&ckey).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
+    let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _, _)| !existing.contains(&(Arc::as_ptr(w) as usize))).map(|(w, _, _)| Arc::clone(w)).collect();
+    self.attach_template_watchers(watchers.into_iter().map(|w| (ckey, w, Arc::clone(&cache))));
+  }
+  #[cfg(feature = "template")]
+  fn on_template_cache_removed(&self, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
+    let ckey = Arc::as_ptr(&cache) as usize;
+    let to_dispose = {
+      let mut map = lock(&self.inner.template_caches);
+      match map.get_mut(&ckey) {
+        Some(e) if e.registry_refs > 1 => {
+          e.registry_refs -= 1;
+          Vec::new()
+        }
+        Some(e) if e.registry_refs == 1 => map.remove(&ckey).map(|e| e.watchers.into_values().collect()).unwrap_or_default(),
+        _ => Vec::new(),
+      }
+    };
+    to_dispose.iter().for_each(cordis_template::TemplateWatcher::dispose);
+  }
+  #[cfg(feature = "template")]
+  pub fn bind_template_registry(&self, registry: &TemplateServiceRegistry) {
+    let reg_key = registry.identity_key();
+    if lock(&self.inner.template_registry_unsubs).contains_key(&reg_key) {
+      return;
+    }
+    let weak = Arc::downgrade(&self.inner);
+    let (initial, unsub) = registry.subscribe(move |ev| {
+      let Some(inner) = weak.upgrade() else { return };
+      let hmr = WasmHmr { inner };
+      match ev {
+        TemplateServiceEvent::Added(svc) => hmr.on_template_cache_added(svc.cache()),
+        TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
+      }
+    });
+    let dup = {
+      let mut unsubs = lock(&self.inner.template_registry_unsubs);
+      if let std::collections::hash_map::Entry::Vacant(v) = unsubs.entry(reg_key) {
+        v.insert(unsub);
+        None
+      } else {
+        Some(unsub)
+      }
+    };
+    if let Some(unsub) = dup {
+      return unsub();
+    }
+    initial.into_iter().for_each(|svc| self.on_template_cache_added(svc.cache()));
+  }
+  #[cfg(feature = "template")]
+  pub fn attach_template_watcher(&self, watcher: Arc<Watcher>, cache: Arc<std::sync::RwLock<cordis_template::TemplateCache>>) {
+    let (ckey, wkey) = (Arc::as_ptr(&cache) as usize, Arc::as_ptr(&watcher) as usize);
+    if lock(&self.inner.template_caches).get(&ckey).is_some_and(|e| e.watchers.contains_key(&wkey)) {
+      return;
+    }
+    let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&cache), Some(self.template_invalidation_listener(&watcher)));
+    let prev = lock(&self.inner.template_caches).entry(ckey).or_insert_with(|| TrackedTemplateCache { cache, registry_refs: 0, watchers: HashMap::new() }).watchers.insert(wkey, tw);
+    if let Some(old) = prev {
+      old.dispose();
+    }
+  }
+  #[cfg(feature = "template")]
+  pub fn attach_child_template_watchers<I: IntoIterator<Item = cordis_core::Fiber>>(&self, watcher: &Arc<Watcher>, children: I) -> usize {
+    let root_key = self.inner.ctx.get_service::<cordis_template::TemplateService>().map(|svc| Arc::as_ptr(&svc.cache()) as usize);
+    let (wkey, mut seen) = (Arc::as_ptr(watcher) as usize, HashSet::<usize>::new());
+    for fiber in children {
+      if let Some(svc) = fiber.ctx().get_service::<cordis_template::TemplateService>() {
+        let cache = svc.cache();
+        let ckey = Arc::as_ptr(&cache) as usize;
+        let attached = lock(&self.inner.template_caches).get(&ckey).is_some_and(|e| e.watchers.contains_key(&wkey));
+        if !attached && root_key != Some(ckey) && seen.insert(ckey) {
+          self.attach_template_watcher(Arc::clone(watcher), cache);
+        }
+      }
+    }
+    seen.len()
+  }
+  pub async fn reload_path(&self, path: impl AsRef<Path>) -> ReloadEvent {
+    let _g = self.inner.reload_lock.lock().await;
+    let ev = self.reload_one(path.as_ref(), false).await;
+    self.publish_event(ev).event
+  }
+  pub async fn reload_paths(&self, paths: &[String]) -> Vec<ReloadEvent> {
+    let _g = self.inner.reload_lock.lock().await;
+    let targets = if paths.is_empty() {
+      let mut ks: Vec<_> = lock(&self.inner.plugins).keys().cloned().collect();
+      ks.sort();
+      ks
+    } else {
+      paths.iter().map(PathBuf::from).collect()
+    };
+    let canonicalized = tokio::task::spawn_blocking(move || targets.into_iter().map(|raw| (Self::canon(&raw), raw)).collect::<Vec<_>>()).await.unwrap_or_default();
+    let (mut seen, mut out) = (HashSet::new(), Vec::with_capacity(canonicalized.len()));
+    for (c, raw) in canonicalized {
+      let ev = if !seen.insert(c) { ReloadEvent::Skipped { path: raw.to_string_lossy().into_owned(), reason: "duplicate".into() } } else { self.reload_one(&raw, false).await };
+      out.push(self.publish_event(ev).event);
+    }
+    out
+  }
+  async fn reload_one(&self, raw: &Path, skip_unchanged: bool) -> ReloadEvent {
+    let s = raw.to_string_lossy().into_owned();
+    if is_forbidden_native_extension(&s) || !is_wasm_path(&s) {
+      return ReloadEvent::Skipped { path: s, reason: "non-.wasm or forbidden ext".into() };
+    }
+    let Some((key, e)) = self.find_async(raw).await else { return ReloadEvent::Skipped { path: s, reason: "not registered".into() } };
+    let pstr = key.to_string_lossy().into_owned();
+    let (loader, comps) = (&self.inner.loader, self.inner.ctx.components());
+    let fallback_name = Some(e.manifest.name.trim()).filter(|n| !n.is_empty()).unwrap_or("wasm-plugin").to_owned();
+    let mk_err = |name: &str, phase, message, fiber_ids| ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase, plugin_name: name.to_owned(), path: pstr.clone(), message, fiber_ids } };
+    let (prep_key, prep_loader, prep_fallback, prep_rc, prep_manifest) = (key.clone(), loader.clone(), fallback_name.clone(), e.reload_context.clone(), Arc::clone(&e.manifest));
+    let prep_res = tokio::task::spawn_blocking(move || {
+      let (cur_sig, cur_man, sidecar_base) = (Self::hash_sidecar(&prep_key), Self::hash_manifest_sidecar(&prep_key), non_empty_parent(&prep_key));
+      let resolved = if let Some(ref rc) = prep_rc {
+        resolve_wasm_manifest_for_path(&prep_key, &prep_fallback, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(&prep_loader), rc.preloaded_manifest.as_ref())
+          .map(Arc::new)
+          .map_err(|er| format!("{}: {}", er.0, er.1))
+      } else {
+        match load_confined_sidecar_manifest(&prep_key, sidecar_base) {
+          Ok(Some((_, loaded))) => prep_loader
+            .resolve_manifest_limits(&loaded)
+            .and_then(|_| prep_loader.resolve_manifest_wasi_policy(&loaded))
+            .and_then(|_| prep_loader.resolve_manifest_fs_root(&loaded))
+            .map(|_| Arc::new(loaded))
+            .map_err(|er| er.to_string()),
+          Ok(None) => Ok(prep_manifest),
+          Err(er) => Err(er),
+        }
+      };
+      (cur_sig, cur_man, resolved)
+    })
+    .await;
+    let Ok((cur_sig_digest, cur_manifest_digest, resolved_manifest)) = prep_res else {
+      return mk_err(&fallback_name, ReloadErrorPhase::Compile, format!("reload preparation task failed: {}", prep_res.unwrap_err()), vec![]);
+    };
+    let (sig_unchanged, manifest_unchanged) = (cur_sig_digest == e.sig_digest, cur_manifest_digest == e.manifest_digest);
+    let effective_manifest = match resolved_manifest {
+      Ok(m) => m,
+      Err(message) => {
+        if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+          slot.manifest_digest = Some(Blake3Hash::ZERO);
+        }
+        return mk_err(&fallback_name, ReloadErrorPhase::Compile, message, vec![]);
+      }
+    };
+    let name = Some(effective_manifest.name.trim()).filter(|n| !n.is_empty()).map_or(fallback_name, str::to_owned);
+    let skip = (skip_unchanged && sig_unchanged && manifest_unchanged && e.digest != Blake3Hash::ZERO).then_some(e.digest);
+    let comp = match loader.compile(WasmSource::File(key.clone()), CompileOptions { manifest: Some((*effective_manifest).clone()), skip_if_digest: skip, ..CompileOptions::default() }).await {
+      Ok(Some(c)) => c,
+      Ok(None) => return ReloadEvent::Skipped { path: pstr, reason: "artifact digest unchanged".into() },
+      Err(er) => {
+        if (!sig_unchanged || !manifest_unchanged)
+          && let Some(slot) = lock(&self.inner.plugins).get_mut(&key)
+        {
+          if !sig_unchanged {
+            slot.sig_digest = Some(Blake3Hash::ZERO);
+          }
+          if !manifest_unchanged {
+            slot.manifest_digest = Some(Blake3Hash::ZERO);
+          }
+        }
+        return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]);
+      }
+    };
+    let (digest, obs) = (comp.digest(), e.observer.as_ref().map(|_| WasmPluginObserver::new()));
+    let nc = match loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }) {
+      Ok(nc) => nc,
+      Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),
+    };
+    let new_inject = match &e.reload_context {
+      Some(rc) => merge_component_inject(&loader.resolve_manifest_inject(&effective_manifest), rc.decl_inject.clone()),
+      None => merge_component_inject(nc.inject_deps(), e.component.inject_deps().clone()),
+    };
+    let new_comp = nc.with_inject(new_inject);
+    let fibers = match comps.try_replace(&e.component, new_comp.clone()) {
+      Ok(fibers) => fibers,
+      Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),
+    };
+    let snaps = join_all(fibers.iter().map(|f| f.settle())).await;
+    let (mut ids, mut msgs) = (Vec::new(), Vec::new());
+    for (f, s) in fibers.iter().zip(snaps) {
+      if !matches!(s, FiberSnapshot::Active) {
+        ids.push(f.id());
+        msgs.push(format!("fiber #{}: {s:?}", f.id()));
+      }
+    }
+    if !ids.is_empty() {
+      let rest = comps.replace(&new_comp, e.component);
+      let _ = join_all(rest.iter().map(|f| f.settle())).await;
+      return mk_err(&name, ReloadErrorPhase::SettleRollback, msgs.join("; "), ids);
+    }
+    if let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+      (slot.component, slot.generation, slot.manifest, slot.observer, slot.digest, slot.sig_digest, slot.manifest_digest) =
+        (new_comp, slot.generation + 1, effective_manifest, obs, digest, cur_sig_digest, cur_manifest_digest);
+    }
+    ReloadEvent::Reloaded { path: pstr, plugin_name: name, replaced_fibers: fibers.len() }
+  }
+  async fn debounce_loop(hmr: Weak<Inner>, rx: mpsc::Receiver<Change>, overflow: Arc<AtomicBool>, cfg: HmrConfig) {
+    let deb = WatchDebouncer::with_limits(cfg.debounce, cfg.max_wait, cfg.max_pending);
+    run_debounced_channel_loop(rx, overflow, deb, move |batch| {
+      let hmr = hmr.clone();
+      async move {
+        let Some(inner) = hmr.upgrade() else { return false };
+        let h = WasmHmr { inner };
+        let _g = h.inner.reload_lock.lock().await;
+        if batch.overflowed {
+          let mut keys: Vec<PathBuf> = lock(&h.inner.plugins).keys().cloned().collect();
+          keys.sort();
+          for p in keys {
+            let ev = h.reload_one(&p, false).await;
+            h.publish_event(ev);
+          }
+          h.publish_event(ReloadEvent::FullReload { reason: "watch queue overflow".into() });
+        } else {
+          #[cfg(feature = "template")]
+          let mut template_paths: Vec<PathBuf> = Vec::new();
+          for ch in batch.items {
+            match ch {
+              Change::Wasm(p) | Change::WasmSig(p) | Change::WasmManifest(p) => {
+                let ev = h.reload_one(&p, true).await;
+                h.publish_event(ev);
+              }
+              Change::Css(p, href) => {
+                h.publish_event(ReloadEvent::CssUpdated { path: p.to_string_lossy().into_owned(), href, timestamp_ms: now_epoch_ms() });
+              }
+              #[cfg(feature = "template")]
+              Change::Template(p) => template_paths.push(p),
+            }
+          }
+          #[cfg(feature = "template")]
+          if !template_paths.is_empty() {
+            let reason = if template_paths.len() == 1 {
+              format!("template invalidated: {}", template_paths[0].display())
+            } else {
+              format!("{} templates invalidated (including {})", template_paths.len(), template_paths[0].display())
+            };
+            h.publish_event(ReloadEvent::FullReload { reason });
+          }
+        }
+        true
+      }
+    })
+    .await;
+  }
+  fn hash_bounded_file(path: &Path, max_bytes: usize) -> Option<Blake3Hash> {
+    cordis_fs::read_bounded_bytes(path, max_bytes).ok().map(|b| blake3_hash(&b))
+  }
+  fn hash_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
+    Self::hash_bounded_file(&wasm_signature_sidecar_path(wasm_path), MAX_SIGNATURE_FILE_BYTES)
+  }
+  fn hash_manifest_sidecar(wasm_path: &Path) -> Option<Blake3Hash> {
+    Self::hash_bounded_file(&cordis_package_wasm::find_wasm_sidecar_manifest(wasm_path)?, MAX_MANIFEST_FILE_BYTES)
+  }
+  fn sidecar_manifest_wasm_name(file_name: &str) -> Option<String> {
+    let stem = file_name.len().checked_sub(9).filter(|&i| file_name[i..].eq_ignore_ascii_case(".postcard")).map(|i| &file_name[..i])?;
+    if is_wasm_path(stem) {
+      return Some(stem.to_owned());
+    }
+    stem.len().checked_sub(9).filter(|&i| i > 0 && stem[i..].eq_ignore_ascii_case(".manifest")).map(|i| format!("{}.wasm", &stem[..i]))
+  }
+  fn canon(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+  }
+}
+pub const fn loopback_bind_addr(port: u16) -> SocketAddr {
+  SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), port)
+}
+priv_structs! {
+  #[derive(Clone)] struct Entry { component: CoreComponent, generation: u64, manifest: Arc<WasmPluginManifest>, observer: Option<WasmPluginObserver>, digest: Blake3Hash, sig_digest: Option<Blake3Hash>, manifest_digest: Option<Blake3Hash>, reload_context: Option<WasmDeclReloadContext> }
+  struct Inner { ctx: Context, loader: WasmPluginLoader, config: HmrConfig, plugins: Mutex<HashMap<PathBuf, Entry>>, reload_lock: AsyncMutex<()>, events_tx: broadcast::Sender<HmrEventEnvelope>, next_seq: AtomicU64, watches: Mutex<Vec<(Arc<Watcher>, Option<PathBuf>, Box<dyn FnOnce() + Send>)>>, #[cfg(feature = "template")] template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>, #[cfg(feature = "template")] template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>, debounce: Mutex<Option<(mpsc::Sender<Change>, Arc<AtomicBool>, JoinHandle<()>)>> }
+  #[derive(Clone)] pub struct WasmHmr { inner: Arc<Inner> }
+  #[derive(Clone)] pub struct HmrHttpControl { hmr: WasmHmr, auth_token: Arc<str>, auth_digest: Blake3Hash, events_cookie_token: Arc<str>, events_cookie_digest: Blake3Hash, sse_permits: Arc<tokio::sync::Semaphore> }
+  pub struct HmrServerHandle { addr: SocketAddr, ctx: Context, server: Server }
+}
+impl HmrHttpControl {
+  const CLIENT_JS: &str = include_str!("../assets/hmr_client.js");
+  fn random_hex_token_32() -> Result<String, HmrError> {
+    let mut bytes = [0u8; 32];
+    getrandom::fill(&mut bytes).map_err(|e| HmrError::Invalid(format!("OS CSPRNG unavailable for HMR token generation: {e}")))?;
+    Ok(encode_hex_lower(&bytes))
+  }
+  pub fn try_new(hmr: WasmHmr) -> Result<Self, HmrError> {
+    Self::try_with_token(hmr, Self::random_hex_token_32()?)
+  }
+  pub fn try_with_token(hmr: WasmHmr, token: impl Into<String>) -> Result<Self, HmrError> {
+    let token = token.into();
+    let auth_digest = blake3_hash(token.as_bytes());
+    let events_cookie_token = if token.is_empty() { String::new() } else { Self::random_hex_token_32()? };
+    let events_cookie_digest = blake3_hash(events_cookie_token.as_bytes());
+    Ok(Self {
+      hmr,
+      auth_token: Arc::from(token),
+      auth_digest,
+      events_cookie_token: Arc::from(events_cookie_token),
+      events_cookie_digest,
+      sse_permits: Arc::new(tokio::sync::Semaphore::new(MAX_HMR_SSE_SUBSCRIBERS)),
+    })
+  }
+  pub fn with_max_sse_subscribers(mut self, max: usize) -> Self {
+    self.sse_permits = Arc::new(tokio::sync::Semaphore::new(max));
+    self
+  }
+  pub fn new(hmr: WasmHmr) -> Self {
+    Self::try_new(hmr).expect("OS CSPRNG unavailable for HMR token generation")
+  }
+  pub fn with_token(hmr: WasmHmr, token: impl Into<String>) -> Self {
+    Self::try_with_token(hmr, token).expect("OS CSPRNG unavailable for HMR session cookie token generation")
+  }
+  pub fn auth_token(&self) -> &str {
+    &self.auth_token
+  }
+  pub fn mount(&self, ctx: &Context, server: &Server) -> Result<Arc<cordis_server::FallbackHandle>, ServerError> {
+    let ctrl = self.clone();
+    server.fallback(
+      ctx,
+      async_middleware(move |req, res, _next| {
+        let ctrl = ctrl.clone();
+        async move {
+          ctrl.handle_request(&req, &res).await?;
+          Ok(None)
+        }
+      }),
+    )
+  }
+  pub async fn handle_request(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
+    res.status(200);
+    if !Self::is_valid_loopback_request(req) {
+      res.status(403).text("forbidden");
+      return Ok(());
+    }
+    match (req.method(), req.path()) {
+      ("GET" | "HEAD", HMR_CLIENT_ROUTE) => return self.handle_client_js(req, res, req.method() == "HEAD"),
+      ("GET", HMR_EVENTS_ROUTE) if self.has_bearer(req) || self.has_cookie(req) => self.handle_events(req, res),
+      ("POST", HMR_RELOAD_ROUTE) if self.has_bearer(req) => return self.handle_reload(req, res).await,
+      _ if !self.has_bearer(req) => {
+        res.status(401).text("unauthorized");
+      }
+      _ => {
+        res.status(404).text("not found");
+      }
+    }
+    Ok(())
+  }
+  fn verify_digest(expected_non_empty: bool, expected_digest: Blake3Hash, tok: &str) -> bool {
+    expected_non_empty && !tok.is_empty() && expected_digest == blake3_hash(tok.as_bytes())
+  }
+  fn has_bearer(&self, req: &Request) -> bool {
+    Self::single_hdr(req, "authorization", 4096).is_some_and(|raw| {
+      let s = raw.trim();
+      s.len() >= 7 && s.is_char_boundary(7) && s[..7].eq_ignore_ascii_case("bearer ") && Self::verify_digest(!self.auth_token.is_empty(), self.auth_digest, s[7..].trim_start())
+    })
+  }
+  fn has_cookie(&self, req: &Request) -> bool {
+    let (mut bytes, mut pairs, mut cookies) = (0usize, 0usize, HashMap::new());
+    for raw in req.headers().get_all("cookie") {
+      bytes += raw.len();
+      pairs += raw.split(';').filter(|s| s.contains('=')).count();
+      if bytes > 4096 || pairs > 64 {
+        return false;
+      }
+      parse_cookie_header_into(raw, &mut cookies);
+    }
+    cookies.get(HMR_SESSION_COOKIE_NAME).is_some_and(|tok| Self::verify_digest(!self.events_cookie_token.is_empty(), self.events_cookie_digest, tok))
+  }
+  fn handle_client_js(&self, req: &Request, res: &Response, head: bool) -> Result<(), ServerError> {
+    if self.auth_token.is_empty() || self.events_cookie_token.is_empty() {
+      res.status(401).text("unauthorized");
+      return Ok(());
+    }
+    let opts = CookieOptions::new().with_path(HMR_EVENTS_ROUTE).with_same_site(SameSite::Strict);
+    res.set_header("cache-control", "no-store");
+    if res.set_cookie(HMR_SESSION_COOKIE_NAME, &self.events_cookie_token, &opts).is_err() {
+      res.status(500).text("invalid cookie");
+      return Ok(());
+    }
+    if head {
+      Self::apply_cors(res, req);
+      res.no_content();
+    } else {
+      res.set_header("content-type", JS_CONTENT_TYPE).bytes(Self::CLIENT_JS.as_bytes());
+    }
+    Ok(())
+  }
+  async fn handle_reload(&self, req: &Request, res: &Response) -> Result<(), ServerError> {
+    let fail = |code: u16, msg: String| {
+      res.status(code).text(msg);
+      Ok(())
+    };
+    if !Self::single_hdr(req, "content-type", 256).and_then(|r| r.split(';').next()).is_some_and(|m| m.trim().eq_ignore_ascii_case(POSTCARD_CONTENT_TYPE)) {
+      return fail(415, "requires application/x-postcard".into());
+    }
+    let body = match req.bytes().await {
+      Ok(b) => b,
+      Err(e) => return fail(400, e.to_string()),
+    };
+    let parsed = if body.is_empty() {
+      HmrReloadRequest::default()
+    } else {
+      match decode_postcard::<HmrReloadRequest>(&body) {
+        Ok(v) => v,
+        Err(e) => return fail(400, e.to_string()),
+      }
+    };
+    if parsed.paths.len() > MAX_HMR_RELOAD_PATHS {
+      return fail(400, format!("too many reload paths (max {MAX_HMR_RELOAD_PATHS})"));
+    }
+    if parsed.paths.iter().any(|p| p.len() > MAX_HMR_RELOAD_PATH_LEN) {
+      return fail(400, format!("reload path exceeds maximum length of {MAX_HMR_RELOAD_PATH_LEN} bytes"));
+    }
+    res.postcard(&HmrReloadResponse { results: self.hmr.reload_paths(&parsed.paths).await })?;
+    Ok(())
+  }
+  fn handle_events(&self, req: &Request, res: &Response) {
+    let Ok(permit) = Arc::clone(&self.sse_permits).try_acquire_owned() else {
+      Self::apply_cors(res, req);
+      res.status(429).text("too many HMR event subscribers");
+      return;
+    };
+    let (rx, seq) = (self.hmr.subscribe(), self.hmr.latest_seq());
+    let body = stream::unfold((true, rx, seq, permit), |(first, mut rx, mut s, permit)| async move {
+      let mk = |seq, event| HmrEventEnvelope { seq, timestamp_ms: now_epoch_ms(), event };
+      let env = if first {
+        mk(s, ReloadEvent::Connected { latest_seq: s })
+      } else {
+        match rx.recv().await {
+          Ok(env) => {
+            s = env.seq;
+            env
+          }
+          Err(RecvError::Lagged(n)) => mk(s, ReloadEvent::FullReload { reason: format!("lagged {n}") }),
+          Err(RecvError::Closed) => return None,
+        }
+      };
+      Some((Self::encode_sse(&env), (false, rx, s, permit)))
+    });
+    Self::apply_cors(res, req);
+    res.sse(body);
+  }
+  fn apply_cors(res: &Response, req: &Request) {
+    if let Some(o) = Self::single_hdr(req, "origin", 128).map(str::trim).filter(|o| Self::is_loopback(o, false)) {
+      res.set_header("access-control-allow-origin", o).set_header("access-control-allow-credentials", "true").set_header("vary", "Origin");
+    }
+  }
+  fn is_valid_loopback_request(req: &Request) -> bool {
+    if !Self::single_hdr(req, "host", 128).is_some_and(|h| {
+      let h = h.trim();
+      !h.is_empty() && !h.contains(['/', '?', '#', '@', '\\']) && Self::is_loopback(&format!("http://{h}"), false)
+    }) {
+      return false;
+    }
+    let allow_ss = matches!((req.method(), req.path()), ("GET" | "HEAD", HMR_CLIENT_ROUTE) | ("GET", HMR_EVENTS_ROUTE));
+    let (mut saw_ss, mut sfs_count) = (false, 0usize);
+    for t in req.headers().get_all("sec-fetch-site") {
+      sfs_count += 1;
+      if sfs_count > 1 || t.len() > 32 {
+        return false;
+      }
+      match t.trim().to_ascii_lowercase().as_str() {
+        "same-origin" | "none" => {}
+        "same-site" if allow_ss => saw_ss = true,
+        _ => return false,
+      }
+    }
+    [("origin", 128, false), ("referer", 2048, true)].into_iter().all(|(n, max, ap)| req.headers().get_all(n).into_iter().all(|s| s.len() <= max && Self::is_loopback(s.trim(), ap)))
+      && (!saw_ss || req.headers().has("origin") || req.headers().has("referer"))
+  }
+  fn is_loopback(raw: &str, allow_path: bool) -> bool {
+    let Some(url) = (!raw.contains('\\')).then(|| Url::parse(raw).ok()).flatten() else { return false };
+    if !matches!(url.scheme(), "http" | "https") || !url.username().is_empty() || url.password().is_some() || url.port() == Some(0) {
+      return false;
+    }
+    let after = raw.get(url.scheme().len() + 3..).unwrap_or("");
+    if after.split(['/', '?', '#']).next().unwrap_or("").contains('@') {
+      return false;
+    }
+    let ok = match url.host() {
+      Some(Host::Domain(h)) => h.eq_ignore_ascii_case("localhost"),
+      Some(Host::Ipv4(Ipv4Addr::LOCALHOST)) => after.starts_with("127.0.0.1"),
+      Some(Host::Ipv6(std::net::Ipv6Addr::LOCALHOST)) => after.starts_with("[::1]"),
+      _ => false,
+    };
+    ok && (allow_path || (url.path() == "/" && url.query().is_none() && url.fragment().is_none() && !raw.ends_with(['/', ':', '?', '#'])))
+  }
+  fn single_hdr<'a>(req: &'a Request, name: &str, max: usize) -> Option<&'a str> {
+    let vals = req.headers().get_all(name);
+    (vals.len() == 1 && vals[0].len() <= max).then(|| vals[0])
+  }
+  fn encode_sse(env: &HmrEventEnvelope) -> Result<SseEvent, ServerError> {
+    let event = serde_json::to_value(&env.event).ok().and_then(|v| v.as_object().and_then(|m| m.values().next().cloned())).unwrap_or(serde_json::Value::Null);
+    let data = serde_json::json!({ "seq": env.seq, "timestamp_ms": env.timestamp_ms, "type": env.event.event_type(), "event": event }).to_string();
+    Ok(SseEvent::new().id(env.seq.to_string())?.event(env.event.event_type())?.data(data))
+  }
+}
+impl HmrServerHandle {
+  pub fn addr(&self) -> SocketAddr {
+    self.addr
+  }
+  pub async fn start(port: u16, ctrl: HmrHttpControl) -> Result<Self, String> {
+    let ctx = Context::new();
+    let cfg = ServerConfig { host: "127.0.0.1".into(), port, compression: CompressionConfig::disabled(), workers: Some(1), ..ServerConfig::default() };
+    let server = Server::start(&ctx, cfg).await.map_err(|e| format!("bind HMR server on {}: {e}", loopback_bind_addr(port)))?;
+    if let Err(e) = ctrl.mount(&ctx, &server) {
+      server.close().await;
+      let _ = ctx.fiber().dispose().await;
+      return Err(format!("mount HMR routes: {e}"));
+    }
+    Ok(Self { addr: loopback_bind_addr(server.port()), ctx, server })
+  }
+  pub async fn shutdown(self) {
+    self.server.close().await;
+    let _ = self.ctx.fiber().dispose().await;
+  }
+}

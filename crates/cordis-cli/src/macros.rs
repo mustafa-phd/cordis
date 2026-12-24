@@ -1,0 +1,62 @@
+macro_rules! pub_structs {
+  ($($(#[$m:meta])* pub struct $name:ident { $($(#[$fm:meta])* $f:ident : $t:ty),* $(,)? })*) => {
+    $($(#[$m])* pub struct $name { $($(#[$fm])* pub $f: $t),* })*
+  };
+}
+#[cfg(all(any(feature = "runtime", feature = "builder", feature = "hmr"), not(target_arch = "wasm32")))]
+macro_rules! priv_structs {
+  ($($(#[$m:meta])* $vis:vis struct $name:ident { $($(#[$fm:meta])* $fvis:vis $f:ident : $t:ty),* $(,)? })*) => {
+    $($(#[$m])* $vis struct $name { $($(#[$fm])* $fvis $f: $t),* })*
+  };
+}
+macro_rules! impl_err {
+  ($ty:ty, |$s:ident, $f:ident| $body:expr) => {
+    impl std::fmt::Display for $ty {
+      fn fmt(&self, $f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let $s = self;
+        $body
+      }
+    }
+    impl std::error::Error for $ty {}
+  };
+  ($ty:ty, $s:ident => { $($pat:pat => $fmt:expr),* $(,)? }) => {
+    impl std::fmt::Display for $ty {
+      fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let $s = self;
+        match $s { $($pat => $fmt(f)),* }
+      }
+    }
+    impl std::error::Error for $ty {}
+  };
+}
+macro_rules! impl_disp {
+    ($($ty:ty => |$s:ident, $f:ident| $b:expr;)*) => {
+      $(impl std::fmt::Display for $ty { fn fmt(&$s, $f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { $b } })*
+    };
+  }
+macro_rules! impl_from_err {
+  ($dst:ty; $($ty:ty => $var:ident),* $(,)?) => {
+    $(impl From<$ty> for $dst { fn from(err: $ty) -> Self { Self::$var(err) } })*
+  };
+}
+macro_rules! str_enum {
+  ($(#[$a:meta])* pub enum $n:ident { $($(#[$va:meta])* $v:ident => $s:literal $(| $al:literal)*),* $(,)? } err: $em:literal) => {
+    $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
+    impl $n {
+      pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() { $($s $(| $al)* => Ok(Self::$v),)* o => Err(format!("{} \"{o}\"", $em)) }
+      }
+      pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
+    }
+    impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+  };
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+macro_rules! ref_getters {
+  ($($(#[$m:meta])* $fn:ident -> $ty:ty : |$s:ident| $body:expr);* $(;)?) => {
+    $($(#[$m])* pub fn $fn(&self) -> $ty { let $s = self; $body })*
+  };
+}
+pub(crate) fn ensure<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
+  ok.then_some(()).ok_or_else(err)
+}
