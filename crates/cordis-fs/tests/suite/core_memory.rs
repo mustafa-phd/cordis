@@ -388,3 +388,43 @@ async fn fileref_lifecycle_and_slice_guards_on_memory_fs() {
   assert_eq!(ro_b.copy("memory:///work/x.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
   assert_eq!(ro_b.rename("memory:///work/x.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
+
+#[tokio::test]
+async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
+  // Percent-encoding edge cases in assert_location.
+  assert!(assert_location(&Url::parse("memory:///ok/file%20name.txt").unwrap()).is_ok());
+  assert!(assert_location(&Url::parse("memory:///bad%2Fslash").unwrap()).is_err());
+  assert!(assert_location(&Url::parse("memory:///bad%FFutf8").unwrap()).is_err());
+  assert!(assert_location(&Url::parse("memory:///bad%2").unwrap()).is_err());
+
+  // MountTable prefix matching with and without trailing slash.
+  let fs = Fs::new();
+  let _m = fs.mount("memory:///app", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir_all("memory:///app/sub").await.unwrap();
+  assert!(fs.stat("memory:///app").await.is_ok());
+  assert!(fs.stat("memory:///app/").await.is_ok());
+  assert_eq!(fs.stat("memory:///app2/x").await.unwrap_err().code, FsErrorCode::NoProvider);
+
+  // WatchFilter bucket vs global precedence.
+  let f = CompiledWatchFilter::compile(&WatchFilter::Patterns(vec!["**/*.ts".into(), "!src/gen/**".into(), "src/gen/keep.ts".into()])).unwrap();
+  assert!(f.matches("src/index.ts", false));
+  assert!(!f.matches("src/gen/skip.ts", false));
+  assert!(f.matches("src/gen/keep.ts", false));
+
+  // Nested directory rename with active watcher emits remove + create subtree events.
+  fs.write_file("memory:///app/sub/a.txt", "hello").await.unwrap();
+  fs.mkdir_all("memory:///app/sub/inner").await.unwrap();
+  fs.write_file("memory:///app/sub/inner/b.txt", "world").await.unwrap();
+  let watcher = fs.watch("memory:///app/").unwrap();
+  let mut stream = watcher.stream(32);
+  fs.rename("memory:///app/sub", "memory:///app/moved").await.unwrap();
+  assert_eq!(fs.read_text("memory:///app/moved/inner/b.txt").await.unwrap(), "world");
+  assert!(!fs.exists("memory:///app/sub").await.unwrap());
+  let mut events = Vec::new();
+  for _ in 0..8 {
+    events.push(stream.next().await.unwrap());
+  }
+  assert!(events.iter().any(|e| e.kind == WatchEventKind::Remove && e.url.as_str().ends_with("/sub/inner/b.txt")));
+  assert!(events.iter().any(|e| e.kind == WatchEventKind::Create && e.url.as_str().ends_with("/moved/inner/b.txt")));
+  watcher.dispose();
+}
