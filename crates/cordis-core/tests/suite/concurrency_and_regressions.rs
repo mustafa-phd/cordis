@@ -156,7 +156,6 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
   let bail_hits = EventLog::<&'static str>::new();
   let (bh1, bh2) = (bail_hits.clone(), bail_hits.clone());
   let _b1 = root
-    .events()
     .on::<BailOrderEvent, _>(
       move |_| {
         bh1.push("append");
@@ -166,7 +165,6 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
     )
     .unwrap();
   let _b2 = root
-    .events()
     .on::<BailOrderEvent, _>(
       move |_| {
         bh2.push("prepend");
@@ -175,14 +173,14 @@ fn strict_prepend_and_append_order_across_interleaved_updates() {
       EventOptions::prepend(),
     )
     .unwrap();
-  assert_eq!(root.events().bail::<BailOrderEvent, _>(&0).unwrap(), Some(2));
+  assert_eq!(root.bail::<BailOrderEvent, _>(&0).unwrap(), Some(2));
   assert_eq!(bail_hits.snapshot(), vec!["prepend"]);
 
   for (_, d) in disposables {
     d.dispose_sync().unwrap();
   }
-  assert_eq!(root.events().listener_count(OrderEvent::NAME), 0);
-  assert!(!root.events().has_hooks(OrderEvent::NAME));
+  assert_eq!(root.listener_count(OrderEvent::NAME), 0);
+  assert!(!root.has_hooks(OrderEvent::NAME));
 }
 
 #[test]
@@ -270,9 +268,9 @@ async fn duplicate_dependent_fiber_suppression_and_multi_service_notify() {
   let fibers: Vec<_> = (0..8).map(|_| root.use_component(comp.clone()).unwrap()).collect();
   root.flush().await;
   assert_eq!(exec_count.get(), 8);
-  assert_eq!(root.components().get(&comp).unwrap().fibers().len(), 8);
+  assert_eq!(root.get(&comp).unwrap().fibers().len(), 8);
 
-  root.services().notify(&["svc_a", "svc_b"]);
+  root.notify(&["svc_a", "svc_b"]);
   root.flush().await;
   assert_eq!(exec_count.get(), 8);
 
@@ -283,7 +281,7 @@ async fn duplicate_dependent_fiber_suppression_and_multi_service_notify() {
   for fiber in fibers {
     fiber.dispose().await.unwrap();
   }
-  assert!(root.components().get(&comp).is_none());
+  assert!(root.get(&comp).is_none());
 }
 
 #[test]
@@ -304,8 +302,8 @@ fn concurrent_read_emit_and_service_resolution_safety() {
       barrier.wait();
       for i in 0..500 {
         assert!(ctx.service::<SharedSvc>().unwrap().0 >= 1);
-        assert!(ctx.components().has(&comp));
-        assert!(!ctx.components().is_empty());
+        assert!(ctx.has_component(&comp));
+        assert!(ctx.component_count() > 0);
         ctx.emit::<OrderEvent>(&(t * 1000 + i)).unwrap();
       }
     }));
@@ -387,7 +385,7 @@ async fn admission_snapshot_invalidates_across_provide_dispose_isolate_replace_a
   .with_name("parent_holder")
   .with_inject(["beta"]);
 
-  assert_eq!(root.components().replace(&comp_v1, comp_v2).len(), 1);
+  assert_eq!(root.replace(&comp_v1, comp_v2).len(), 1);
   parent_fiber.await_active().await.unwrap();
   root.flush().await;
 
@@ -584,7 +582,7 @@ async fn deep_linear_chain_mount_cycle_detection_replace_and_live_provide() {
   assert!(matches!(err, CoreError::CircularDependency { ref cycle, .. } if *cycle == expected), "got: {err:?}");
 
   let bad_last = noop_component("P79Bad").with_inject(vec![format!("p_{}", depth - 2)]).with_provide(["loop_end"]);
-  match root.components().try_replace(&pending_comps[depth - 1], bad_last).expect_err("expected try_replace cycle rejection") {
+  match root.try_replace(&pending_comps[depth - 1], bad_last).expect_err("expected try_replace cycle rejection") {
     CoreError::CircularDependency { ref cycle, .. } => {
       assert_eq!(cycle.first().map(String::as_str), Some("P79Bad"));
       assert_eq!(cycle.last().map(String::as_str), Some("P79Bad"));
@@ -604,7 +602,7 @@ async fn deep_linear_chain_mount_cycle_detection_replace_and_live_provide() {
     f.dispose().await.unwrap();
   }
   root.flush().await;
-  assert_eq!((root.components().provider_bucket_count(), root.components().subscriber_bucket_count()), (0, 0));
+  assert_eq!((root.provider_bucket_count(), root.subscriber_bucket_count()), (0, 0));
 }
 
 #[tokio::test]
@@ -613,7 +611,7 @@ async fn independent_mounts_and_lifo_teardown_after_mid_removals() {
   let fibers: Vec<_> = (0..500).map(|i| root.use_component(noop_component(&format!("Indep{i}"))).unwrap()).collect();
   root.flush().await;
   assert!(fibers.iter().all(|f| f.state() == FiberState::Active));
-  assert_eq!((root.components().provider_bucket_count(), root.components().subscriber_bucket_count()), (0, 0));
+  assert_eq!((root.provider_bucket_count(), root.subscriber_bucket_count()), (0, 0));
 
   let order = EventLog::<usize>::new();
   let order_c = order.clone();
@@ -725,7 +723,7 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
   root.flush().await;
   assert_eq!(root.realm_of("deferred_svc"), Some(RealmId::SHARED));
   assert_eq!(f1.state(), FiberState::Pending);
-  assert_eq!(root.components().subscriber_bucket_count(), 1);
+  assert_eq!(root.subscriber_bucket_count(), 1);
 
   let iso = root.isolate_named("deferred_svc", None);
   let f2 = iso.use_component(counting("DeferredF2", &f2_runs, "deferred_svc")).unwrap();
@@ -741,11 +739,11 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
   assert_eq!((f2.state(), f2_runs.get(), f1_runs.get()), (FiberState::Active, 1, 1));
 
   let f1_new_runs = Counter::new();
-  root.components().try_replace(&comp1, counting("DeferredF1V2", &f1_new_runs, "new_dep")).unwrap();
+  root.try_replace(&comp1, counting("DeferredF1V2", &f1_new_runs, "new_dep")).unwrap();
   root.flush().await;
-  assert_eq!((f1.state(), root.components().subscriber_bucket_count()), (FiberState::Pending, 2));
+  assert_eq!((f1.state(), root.subscriber_bucket_count()), (FiberState::Pending, 2));
 
-  root.services().notify(&["deferred_svc"]);
+  root.notify(&["deferred_svc"]);
   root.flush().await;
   assert_eq!((f1.state(), f1_new_runs.get()), (FiberState::Pending, 0));
 
@@ -756,7 +754,7 @@ async fn deferred_provision_realm_filtering_replace_and_cleanup() {
   f1.dispose().await.unwrap();
   f2.dispose().await.unwrap();
   root.flush().await;
-  assert_eq!(root.components().subscriber_bucket_count(), 0);
+  assert_eq!(root.subscriber_bucket_count(), 0);
 }
 
 #[tokio::test]
@@ -778,11 +776,11 @@ async fn unrelated_notify_and_set_service_with_1000_mounted_fibers() {
     })
     .collect();
   root.flush().await;
-  assert_eq!(root.components().subscriber_bucket_count(), 4);
+  assert_eq!(root.subscriber_bucket_count(), 4);
 
   let _d_unrel = root.provide(Arc::new(AlphaService(0))).unwrap();
   for i in 1..=1000u32 {
-    root.services().notify(&[AlphaService::NAME]);
+    root.notify(&[AlphaService::NAME]);
     root.set_service(Arc::new(AlphaService(i))).unwrap();
   }
   root.flush().await;
@@ -792,7 +790,7 @@ async fn unrelated_notify_and_set_service_with_1000_mounted_fibers() {
     f.dispose().await.unwrap();
   }
   root.flush().await;
-  assert_eq!(root.components().subscriber_bucket_count(), 0);
+  assert_eq!(root.subscriber_bucket_count(), 0);
 }
 
 // ============================================================================
@@ -834,7 +832,7 @@ async fn service_check_reading_fiber_state_does_not_deadlock_on_startup() {
   assert_eq!(gated_observed.get(), 0);
 
   timed(gated.update(Arc::new(7u32)), "update must not deadlock when Service::check reads fiber state").await.unwrap();
-  root.services().notify(&[CheckReadsFiberSvc::NAME]);
+  root.notify(&[CheckReadsFiberSvc::NAME]);
   timed(gated.await_active(), "re-evaluation after notify must not deadlock").await.unwrap();
   assert_eq!((gated.state(), gated_observed.get()), (FiberState::Active, 7));
 }
@@ -967,13 +965,11 @@ async fn root_fiber_update_completes_with_and_without_hooks_and_preserves_state(
     .unwrap();
 
   let gen_before = root.fiber().generation();
-  let scope_before = root.fiber().ctx().scope();
 
   let assert_root_preserved = |expected: u32| {
     assert_eq!(root.fiber().state(), FiberState::Active);
     assert_eq!(*root.fiber().config().downcast::<u32>().unwrap(), expected);
     assert_eq!(root.fiber().generation(), gen_before);
-    assert_eq!(root.fiber().ctx().scope(), scope_before);
     assert_eq!(root.get_service::<RootKeepAliveSvc>().unwrap().0, 9);
     assert_eq!(effect_disposed.get(), 0);
   };
@@ -1156,7 +1152,7 @@ async fn unrelated_set_and_notify_preserve_cached_admission_and_semantics() {
 
   for i in 11..111u32 {
     root.set_service(Arc::new(BetaService(i))).unwrap();
-    root.services().notify(&[BetaService::NAME]);
+    root.notify(&[BetaService::NAME]);
   }
   stop.set();
   assert!(reader.join().unwrap() >= 500);
@@ -1536,12 +1532,12 @@ fn nested_context_and_fiber_wrappers_are_send_sync_and_once_disposes_cleanly() {
   // Verify `once` listener disposal still detaches cleanly via WeakDisposable::dispose_sync.
   let calls = Counter::new();
   let disp = once_count::<OrderEvent>(&root, &calls);
-  assert_eq!(root.events().listener_count(OrderEvent::NAME), 1);
-  assert!(root.events().has_hooks(OrderEvent::NAME));
+  assert_eq!(root.listener_count(OrderEvent::NAME), 1);
+  assert!(root.has_hooks(OrderEvent::NAME));
 
   root.emit::<OrderEvent>(&1).unwrap();
-  assert_eq!((calls.get(), root.events().listener_count(OrderEvent::NAME)), (1, 0));
-  assert!(!root.events().has_hooks(OrderEvent::NAME));
+  assert_eq!((calls.get(), root.listener_count(OrderEvent::NAME)), (1, 0));
+  assert!(!root.has_hooks(OrderEvent::NAME));
 
   root.emit::<OrderEvent>(&2).unwrap();
   assert_eq!(calls.get(), 1);
@@ -1550,10 +1546,10 @@ fn nested_context_and_fiber_wrappers_are_send_sync_and_once_disposes_cleanly() {
   // Verify dropping the Disposable before firing still allows `once` cleanup to detach cleanly.
   let calls2 = Counter::new();
   drop(once_count::<OrderEvent>(&root, &calls2));
-  assert_eq!(root.events().listener_count(OrderEvent::NAME), 1);
+  assert_eq!(root.listener_count(OrderEvent::NAME), 1);
   root.emit::<OrderEvent>(&3).unwrap();
-  assert_eq!((calls2.get(), root.events().listener_count(OrderEvent::NAME)), (1, 0));
-  assert!(!root.events().has_hooks(OrderEvent::NAME));
+  assert_eq!((calls2.get(), root.listener_count(OrderEvent::NAME)), (1, 0));
+  assert!(!root.has_hooks(OrderEvent::NAME));
 }
 
 #[tokio::test]
@@ -1608,7 +1604,7 @@ async fn bucket_map_dynamic_service_and_fiber_cache_scaling_stays_linear() {
     assert!(base.service::<SharedSvc>().is_err());
     assert!(iso_ctxs[count - 1].service::<SharedSvc>().is_err());
     fiber.dispose().await.unwrap();
-    assert_eq!((root.components().subscriber_bucket_count(), root.components().provider_bucket_count()), (0, 0));
+    assert_eq!((root.subscriber_bucket_count(), root.provider_bucket_count()), (0, 0));
     for d in disposables {
       d.dispose().await.unwrap();
     }
@@ -1914,40 +1910,40 @@ async fn same_id_try_replace_swaps_runtime_updates_providers_and_cleans_drained_
   let fiber = mount(&root, comp_v1.clone()).await;
   assert_eq!(fiber.name(), "RepV1");
   assert_eq!(*root.service_named::<u32>("rep_out_a").unwrap(), 10);
-  assert_eq!((root.components().len(), root.components().provider_bucket_count()), (1, 1));
+  assert_eq!((root.component_count(), root.provider_bucket_count()), (1, 1));
 
   // Same-ID replacement with cloned variant: must swap runtime in place without self-alias.
   let comp_v1_same_id = comp_v1.clone().with_name("RepV2").with_inject(["rep_dep_b"]).with_provide(["rep_out_b"]);
   assert_eq!(comp_v1.id(), comp_v1_same_id.id());
-  assert_eq!(root.components().try_replace(&comp_v1, comp_v1_same_id.clone()).unwrap().len(), 1);
+  assert_eq!(root.try_replace(&comp_v1, comp_v1_same_id.clone()).unwrap().len(), 1);
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.name(), "RepV2");
   assert!(root.get_named::<u32>("rep_out_a").is_none());
   assert_eq!(*root.service_named::<u32>("rep_out_b").unwrap(), 20);
-  assert_eq!((root.components().len(), root.components().provider_bucket_count()), (1, 1));
+  assert_eq!((root.component_count(), root.provider_bucket_count()), (1, 1));
 
   // Different-ID replacement must remove the drained old runtime from the registry map.
   let comp_v3 = provide_named_component("RepV3", "rep_out_c", 30u32).with_provide(["rep_out_c"]);
-  assert_eq!(root.components().try_replace(&comp_v1_same_id, comp_v3.clone()).unwrap().len(), 1);
+  assert_eq!(root.try_replace(&comp_v1_same_id, comp_v3.clone()).unwrap().len(), 1);
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.name(), "RepV3");
   assert_eq!(*root.service_named::<u32>("rep_out_c").unwrap(), 30);
-  assert!(root.components().has(&comp_v1_same_id), "old component must resolve through alias to active runtime");
-  assert!(root.components().has(&comp_v3));
-  assert!(Arc::ptr_eq(&root.components().get(&comp_v1_same_id).unwrap(), &root.components().get(&comp_v3).unwrap()));
-  assert_eq!(root.components().len(), 1);
+  assert!(root.has_component(&comp_v1_same_id), "old component must resolve through alias to active runtime");
+  assert!(root.has_component(&comp_v3));
+  assert!(Arc::ptr_eq(&root.get(&comp_v1_same_id).unwrap(), &root.get(&comp_v3).unwrap()));
+  assert_eq!(root.component_count(), 1);
 
   // Rollback (A -> B followed by B -> A) must break alias cycle cleanly.
   let comp_rollback = comp_v1.clone().with_name("RepV1").with_inject(["rep_dep_a"]).with_provide(["rep_out_a"]);
-  root.components().try_replace(&comp_v3, comp_rollback.clone()).unwrap();
+  root.try_replace(&comp_v3, comp_rollback.clone()).unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.name(), "RepV1");
-  assert!(root.components().has(&comp_v3) && root.components().has(&comp_rollback));
-  assert!(Arc::ptr_eq(&root.components().get(&comp_v3).unwrap(), &root.components().get(&comp_rollback).unwrap()));
-  assert_eq!(root.components().len(), 1);
+  assert!(root.has_component(&comp_v3) && root.has_component(&comp_rollback));
+  assert!(Arc::ptr_eq(&root.get(&comp_v3).unwrap(), &root.get(&comp_rollback).unwrap()));
+  assert_eq!(root.component_count(), 1);
 
   fiber.dispose().await.unwrap();
-  assert_eq!(root.components().len(), 0);
+  assert_eq!(root.component_count(), 0);
 }
 
 #[tokio::test]
@@ -1964,43 +1960,43 @@ async fn try_replace_round_trip_swap_breaks_cycles_and_migrates_fibers() {
   let (comp_a, comp_b) = (make("CompA", "A"), make("CompB", "B"));
 
   let f1 = mount(&root, comp_a.clone()).await;
-  assert_eq!((f1.name(), root.components().len()), ("CompA".to_owned(), 1));
+  assert_eq!((f1.name(), root.component_count()), ("CompA".to_owned(), 1));
 
   // Round-trip via try_replace(A, B) then try_replace(B, A).
-  assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
+  assert_eq!(root.try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
   f1.await_active().await.unwrap();
-  assert_eq!((f1.name(), root.components().len()), ("CompB".to_owned(), 1));
-  assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &root.components().get(&comp_b).unwrap()));
+  assert_eq!((f1.name(), root.component_count()), ("CompB".to_owned(), 1));
+  assert!(Arc::ptr_eq(&root.get(&comp_a).unwrap(), &root.get(&comp_b).unwrap()));
 
-  assert_eq!(root.components().try_replace(&comp_b, comp_a.clone()).unwrap().len(), 1);
+  assert_eq!(root.try_replace(&comp_b, comp_a.clone()).unwrap().len(), 1);
   f1.await_active().await.unwrap();
-  assert_eq!((f1.name(), root.components().len()), ("CompA".to_owned(), 1));
-  assert!(root.components().has(&comp_a) && root.components().has(&comp_b));
-  assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &root.components().get(&comp_b).unwrap()));
+  assert_eq!((f1.name(), root.component_count()), ("CompA".to_owned(), 1));
+  assert!(root.has_component(&comp_a) && root.has_component(&comp_b));
+  assert!(Arc::ptr_eq(&root.get(&comp_a).unwrap(), &root.get(&comp_b).unwrap()));
 
   // Subsequent use_component on both A and B must resolve to A without looping.
   let f2 = mount(&root, comp_a.clone()).await;
   let f3 = mount(&root, comp_b.clone()).await;
-  assert_eq!((f2.name(), f3.name(), root.components().len(), root.components().get(&comp_a).unwrap().fibers().len()), ("CompA".to_owned(), "CompA".to_owned(), 1, 3));
+  assert_eq!((f2.name(), f3.name(), root.component_count(), root.get(&comp_a).unwrap().fibers().len()), ("CompA".to_owned(), "CompA".to_owned(), 1, 3));
 
   // Round-trip via try_replace(A, B) then try_replace(A, A) (resolving old A -> B).
-  assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 3);
+  assert_eq!(root.try_replace(&comp_a, comp_b.clone()).unwrap().len(), 3);
   for f in [&f1, &f2, &f3] {
     f.await_active().await.unwrap();
     assert_eq!(f.name(), "CompB");
   }
-  assert_eq!(root.components().try_replace(&comp_a, comp_a.clone()).unwrap().len(), 3);
+  assert_eq!(root.try_replace(&comp_a, comp_a.clone()).unwrap().len(), 3);
   for f in [&f1, &f2, &f3] {
     f.await_active().await.unwrap();
     assert_eq!(f.name(), "CompA");
   }
-  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.component_count(), 1);
   assert_eq!(log.snapshot(), vec!["A", "B", "A", "A", "A", "B", "B", "B", "A", "A", "A"]);
 
   for f in [f1, f2, f3] {
     f.dispose().await.unwrap();
   }
-  assert_eq!(root.components().len(), 0);
+  assert_eq!(root.component_count(), 0);
 }
 
 #[tokio::test]
@@ -2011,21 +2007,21 @@ async fn try_replace_chained_replacements_migrate_all_fibers_without_zombie_runt
     let (comp_a, comp_b, comp_c) = (noop_component("ChainA"), noop_component("ChainB"), noop_component("ChainC"));
 
     let f1 = mount(&root, comp_a.clone()).await;
-    assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
+    assert_eq!(root.try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
     f1.await_active().await.unwrap();
-    assert_eq!((f1.name(), root.components().len()), ("ChainB".to_owned(), 1));
+    assert_eq!((f1.name(), root.component_count()), ("ChainB".to_owned(), 1));
 
     let f2 = mount(&root, comp_a.clone()).await;
     assert_eq!(f2.name(), "ChainB");
 
-    assert_eq!(root.components().try_replace(&comp_a, comp_c.clone()).unwrap().len(), 2, "chained try_replace(A, C) must migrate all live fibers from B to C");
+    assert_eq!(root.try_replace(&comp_a, comp_c.clone()).unwrap().len(), 2, "chained try_replace(A, C) must migrate all live fibers from B to C");
     f1.await_active().await.unwrap();
     f2.await_active().await.unwrap();
     assert_eq!((f1.name(), f2.name()), ("ChainC".to_owned(), "ChainC".to_owned()));
-    assert_eq!(root.components().len(), 1, "no zombie runtimes should remain");
-    assert!(root.components().has(&comp_a) && root.components().has(&comp_b) && root.components().has(&comp_c));
-    let rt_c = root.components().get(&comp_c).unwrap();
-    assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &rt_c) && Arc::ptr_eq(&root.components().get(&comp_b).unwrap(), &rt_c));
+    assert_eq!(root.component_count(), 1, "no zombie runtimes should remain");
+    assert!(root.has_component(&comp_a) && root.has_component(&comp_b) && root.has_component(&comp_c));
+    let rt_c = root.get(&comp_c).unwrap();
+    assert!(Arc::ptr_eq(&root.get(&comp_a).unwrap(), &rt_c) && Arc::ptr_eq(&root.get(&comp_b).unwrap(), &rt_c));
     assert_eq!(rt_c.fibers().len(), 2);
 
     let f3 = mount(&root, comp_a.clone()).await;
@@ -2034,7 +2030,7 @@ async fn try_replace_chained_replacements_migrate_all_fibers_without_zombie_runt
     for f in [f1, f2, f3] {
       f.dispose().await.unwrap();
     }
-    assert_eq!(root.components().len(), 0);
+    assert_eq!(root.component_count(), 0);
   }
 
   // Case 2: try_replace(A, B) then try_replace(B, C) (re-replacing via intermediate handle B).
@@ -2043,21 +2039,21 @@ async fn try_replace_chained_replacements_migrate_all_fibers_without_zombie_runt
     let (comp_a, comp_b, comp_c) = (noop_component("StepA"), noop_component("StepB"), noop_component("StepC"));
 
     let f1 = mount(&root, comp_a.clone()).await;
-    assert_eq!(root.components().try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
+    assert_eq!(root.try_replace(&comp_a, comp_b.clone()).unwrap().len(), 1);
     f1.await_active().await.unwrap();
-    assert_eq!(root.components().try_replace(&comp_b, comp_c.clone()).unwrap().len(), 1);
+    assert_eq!(root.try_replace(&comp_b, comp_c.clone()).unwrap().len(), 1);
     f1.await_active().await.unwrap();
-    assert_eq!((f1.name(), root.components().len()), ("StepC".to_owned(), 1));
+    assert_eq!((f1.name(), root.component_count()), ("StepC".to_owned(), 1));
 
-    let rt_c = root.components().get(&comp_c).unwrap();
-    assert!(Arc::ptr_eq(&root.components().get(&comp_a).unwrap(), &rt_c) && Arc::ptr_eq(&root.components().get(&comp_b).unwrap(), &rt_c));
+    let rt_c = root.get(&comp_c).unwrap();
+    assert!(Arc::ptr_eq(&root.get(&comp_a).unwrap(), &rt_c) && Arc::ptr_eq(&root.get(&comp_b).unwrap(), &rt_c));
 
     let f2 = mount(&root, comp_a.clone()).await;
-    assert_eq!((f2.name(), root.components().len()), ("StepC".to_owned(), 1));
+    assert_eq!((f2.name(), root.component_count()), ("StepC".to_owned(), 1));
 
     f1.dispose().await.unwrap();
     f2.dispose().await.unwrap();
-    assert_eq!(root.components().len(), 0);
+    assert_eq!(root.component_count(), 0);
   }
 }
 
@@ -2066,25 +2062,25 @@ async fn repeated_component_replacements_do_not_leak_drained_runtimes() {
   let root = Context::new();
   let initial = noop_component("Gen0");
   let fiber = mount(&root, initial.clone()).await;
-  assert_eq!(root.components().len(), 1);
+  assert_eq!(root.component_count(), 1);
 
   let mut prev = initial.clone();
   for i in 1..=40usize {
     let next = noop_component(&format!("Gen{i}"));
-    assert_eq!(root.components().try_replace(&prev, next.clone()).unwrap().len(), 1);
+    assert_eq!(root.try_replace(&prev, next.clone()).unwrap().len(), 1);
     fiber.await_active().await.unwrap();
     assert_eq!(fiber.name(), format!("Gen{i}"));
-    assert_eq!(root.components().len(), 1, "runtimes.len() must not grow monotonically at generation {i}");
+    assert_eq!(root.component_count(), 1, "runtimes.len() must not grow monotonically at generation {i}");
     prev = next;
   }
 
-  assert!(Arc::ptr_eq(&root.components().get(&initial).unwrap(), &root.components().get(&prev).unwrap()));
+  assert!(Arc::ptr_eq(&root.get(&initial).unwrap(), &root.get(&prev).unwrap()));
   let f2 = mount(&root, initial.clone()).await;
-  assert_eq!((f2.name(), root.components().len()), ("Gen40".to_owned(), 1));
+  assert_eq!((f2.name(), root.component_count()), ("Gen40".to_owned(), 1));
 
   fiber.dispose().await.unwrap();
   f2.dispose().await.unwrap();
-  assert_eq!(root.components().len(), 0);
+  assert_eq!(root.component_count(), 0);
 }
 
 #[test]
@@ -2302,17 +2298,20 @@ async fn typed_provide_service_and_unboxed_async_ergonomics() {
   let spawned_done = Flag::new();
   let sd = spawned_done.clone();
   let consumer = root
-    .inject_async(Inject::empty().require::<AlphaService>(), move |ctx| {
-      let sd = sd.clone();
-      async move {
-        assert_eq!(ctx.with_service::<AlphaService, _>(|s| s.0)?, 99);
-        ctx.spawn_async(async move {
-          tokio::task::yield_now().await;
-          sd.set();
-        });
-        Ok(EffectOutput::None)
-      }
-    })
+    .use_component(
+      Component::new_async(move |ctx| {
+        let sd = sd.clone();
+        async move {
+          assert_eq!(ctx.with_service::<AlphaService, _>(|s| s.0)?, 99);
+          ctx.spawn(Box::pin(async move {
+            tokio::task::yield_now().await;
+            sd.set();
+          }));
+          Ok(EffectOutput::None)
+        }
+      })
+      .with_inject(Inject::empty().require::<AlphaService>()),
+    )
     .unwrap();
   consumer.await_active().await.unwrap();
   root.flush().await;
@@ -2354,7 +2353,7 @@ async fn synchronous_fiber_disposal_fast_path_completes_inline_and_scales() {
   }
   eprintln!("500 sync fiber lifecycles: {:.3} ms", t0.elapsed().as_secs_f64() * 1e3);
   assert_eq!(sync_disposed.get(), 501);
-  assert_eq!((root.components().len(), root.components().subscriber_bucket_count(), root.components().provider_bucket_count()), (0, 0, 0));
+  assert_eq!((root.component_count(), root.subscriber_bucket_count(), root.provider_bucket_count()), (0, 0, 0));
 }
 
 #[test]
@@ -2506,12 +2505,12 @@ fn event_bus_stripe_cache_stays_bounded_above_512_distinct_active_topics() {
   root.emit::<MissingTopic>(&()).unwrap();
 
   assert_eq!(hits.get(), 1200);
-  let max_entries = root.events().max_stripe_cache_len();
+  let max_entries = root.max_stripe_cache_len();
   assert!(max_entries <= 512, "EventStripe cache must stay bounded at <= 512 entries, got {max_entries}");
   assert!(max_entries > 0, "EventStripe cache should remain active after bounded rollover");
 
   for d in disps {
     d.dispose_sync().unwrap();
   }
-  assert_eq!(root.events().max_stripe_cache_len(), 0);
+  assert_eq!(root.max_stripe_cache_len(), 0);
 }
