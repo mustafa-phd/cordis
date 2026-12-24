@@ -43,6 +43,7 @@ pub enum TimerKind {
   Cron,
 }
 
+#[derive(Clone)]
 enum TimerMeta {
   After,
   Every(Duration),
@@ -315,7 +316,9 @@ struct SchedulerInner {
   jobs: BTreeMap<u64, JobRecord>,
   heap: BinaryHeap<Reverse<HeapEntry>>,
   immediate_triggers: VecDeque<u64>,
-  driver_running: bool,
+  active_driver: Option<u64>,
+  next_driver_gen: u64,
+  removed: bool,
 }
 
 struct Scheduler {
@@ -333,22 +336,21 @@ fn current_scheduler() -> Option<Arc<Scheduler>> {
   map.get(&id).cloned()
 }
 
-fn get_or_create_scheduler() -> Option<Arc<Scheduler>> {
-  let handle = RuntimeHandle::try_current().ok()?;
+fn get_or_create_scheduler_for(handle: &RuntimeHandle) -> Arc<Scheduler> {
   let id = handle.id();
   let mut map = lock(schedulers_map());
   if let Some(existing) = map.get(&id) {
-    return Some(Arc::clone(existing));
+    return Arc::clone(existing);
   }
   let sched = Arc::new(Scheduler {
     runtime_id: id,
-    runtime: handle,
+    runtime: handle.clone(),
     notify: Notify::new(),
     clock: VirtualClock::new(),
-    inner: Mutex::new(SchedulerInner { jobs: BTreeMap::new(), heap: BinaryHeap::new(), immediate_triggers: VecDeque::new(), driver_running: false }),
+    inner: Mutex::new(SchedulerInner { jobs: BTreeMap::new(), heap: BinaryHeap::new(), immediate_triggers: VecDeque::new(), active_driver: None, next_driver_gen: 0, removed: false }),
   });
   map.insert(id, Arc::clone(&sched));
-  Some(sched)
+  sched
 }
 
 fn compute_next_ms_from_delay(clock: &VirtualClock, delay: Duration) -> Option<i64> {
@@ -423,30 +425,27 @@ impl Drop for CallbackExitGuard {
   }
 }
 
-impl Scheduler {
-  fn ensure_driver(self: &Arc<Self>, inner: &mut SchedulerInner) -> bool {
-    if !inner.driver_running {
-      inner.driver_running = true;
-      true
-    } else {
-      false
-    }
+enum InsertOutcome {
+  Retry(JobPayload, AbortSubscription),
+  Cancelled(AbortSubscription),
+  Inserted(Option<u64>, Option<AbortSubscription>),
+}
+
+fn schedule_job(ctx: &Context, meta: TimerMeta, mut payload: JobPayload, initial_delay: Option<Duration>, use_cron_clock: bool) -> TimerHandle {
+  let signal = ctx.fiber().signal();
+  if signal.is_aborted() || !is_context_live(ctx) {
+    return TimerHandle(None);
   }
+  let Ok(handle) = RuntimeHandle::try_current() else {
+    return TimerHandle(None);
+  };
+  let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
 
-  fn spawn_driver(self: &Arc<Self>) {
-    let sched = Arc::clone(self);
-    self.runtime.spawn(driver_loop(sched));
-  }
+  loop {
+    let sched = get_or_create_scheduler_for(&handle);
+    let state = Arc::new(JobState::new(id, ctx.fiber().id(), meta.clone(), signal.clone(), &sched));
 
-  fn insert_job(self: &Arc<Self>, ctx: &Context, meta: TimerMeta, payload: JobPayload, initial_delay: Option<Duration>, cron_cursor_ms: Option<i64>) -> TimerHandle {
-    let signal = ctx.fiber().signal();
-    if signal.is_aborted() || !is_context_live(ctx) {
-      return TimerHandle(None);
-    }
-    let id = NEXT_JOB_ID.fetch_add(1, Ordering::Relaxed);
-    let state = Arc::new(JobState::new(id, ctx.fiber().id(), meta, signal.clone(), self));
-
-    let abort_sched = Arc::downgrade(self);
+    let abort_sched = Arc::downgrade(&sched);
     let abort_state = Arc::clone(&state);
     let abort_sub = signal.on_abort_scoped(move || {
       let changed = abort_state.mark_cancelled();
@@ -461,39 +460,78 @@ impl Scheduler {
       return TimerHandle(None);
     }
 
-    let _enter = self.runtime.enter();
+    let _enter = sched.runtime.enter();
     let now = Instant::now();
-    let (spawn_driver, drop_sub) = {
-      let mut inner = lock(&self.inner);
-      let record =
-        JobRecord { state: Arc::clone(&state), ctx: ctx.clone(), generation: 0, chunk_deadline: None, extra_remaining: Duration::ZERO, paused_remaining: None, payload, abort_sub: Some(abort_sub) };
-      inner.jobs.insert(id, record);
-      let scheduled = if let Some(cursor_ms) = cron_cursor_ms {
-        schedule_cron_into_heap(&mut inner, &self.clock, id, now, cursor_ms)
-      } else if let Some(delay) = initial_delay {
-        state.set_next_run_ms(compute_next_ms_from_delay(&self.clock, delay));
-        schedule_chunk_into_heap(&mut inner, id, now, delay);
-        true
+    let cron_cursor_ms = use_cron_clock.then(|| sched.clock.now_ms());
+
+    let outcome = {
+      let mut inner = lock(&sched.inner);
+      if inner.removed {
+        InsertOutcome::Retry(payload, abort_sub)
+      } else if state.is_cancelled() || !is_context_live(ctx) {
+        state.mark_cancelled();
+        InsertOutcome::Cancelled(abort_sub)
       } else {
-        false
-      };
-      if !scheduled {
-        let removed = inner.jobs.remove(&id);
-        state.mark_finished();
-        (false, removed.and_then(|r| r.abort_sub))
-      } else {
-        let spawn = self.ensure_driver(&mut inner);
-        (spawn, None)
+        let record =
+          JobRecord { state: Arc::clone(&state), ctx: ctx.clone(), generation: 0, chunk_deadline: None, extra_remaining: Duration::ZERO, paused_remaining: None, payload, abort_sub: Some(abort_sub) };
+        inner.jobs.insert(id, record);
+        let scheduled = if let Some(cursor_ms) = cron_cursor_ms {
+          schedule_cron_into_heap(&mut inner, &sched.clock, id, now, cursor_ms)
+        } else if let Some(delay) = initial_delay {
+          state.set_next_run_ms(compute_next_ms_from_delay(&sched.clock, delay));
+          schedule_chunk_into_heap(&mut inner, id, now, delay);
+          true
+        } else {
+          false
+        };
+        if !scheduled {
+          let removed = inner.jobs.remove(&id);
+          state.mark_finished();
+          InsertOutcome::Inserted(None, removed.and_then(|r| r.abort_sub))
+        } else {
+          let driver_gen = Scheduler::ensure_driver(&mut inner);
+          InsertOutcome::Inserted(driver_gen, None)
+        }
       }
     };
-    drop(drop_sub);
 
-    if spawn_driver {
-      self.spawn_driver();
-    } else {
-      self.notify.notify_one();
+    match outcome {
+      InsertOutcome::Retry(returned_payload, old_sub) => {
+        drop(old_sub);
+        payload = returned_payload;
+      }
+      InsertOutcome::Cancelled(old_sub) => {
+        drop(old_sub);
+        return TimerHandle(None);
+      }
+      InsertOutcome::Inserted(driver_gen, drop_sub) => {
+        drop(drop_sub);
+        if let Some(driver_gen) = driver_gen {
+          sched.spawn_driver(driver_gen);
+        } else {
+          sched.notify.notify_one();
+        }
+        return TimerHandle(Some(state));
+      }
     }
-    TimerHandle(Some(state))
+  }
+}
+
+impl Scheduler {
+  fn ensure_driver(inner: &mut SchedulerInner) -> Option<u64> {
+    if inner.active_driver.is_none() {
+      inner.next_driver_gen = inner.next_driver_gen.wrapping_add(1);
+      let driver_gen = inner.next_driver_gen;
+      inner.active_driver = Some(driver_gen);
+      Some(driver_gen)
+    } else {
+      None
+    }
+  }
+
+  fn spawn_driver(self: &Arc<Self>, driver_gen: u64) {
+    let guard = DriverDropGuard { sched: Arc::clone(self), driver_gen, disarmed: false };
+    self.runtime.spawn(driver_loop(guard));
   }
 
   fn remove_job(self: &Arc<Self>, job_id: u64, notify_driver: bool) {
@@ -574,16 +612,16 @@ impl Scheduler {
         if let Some(r) = &removed {
           r.state.mark_finished();
         }
-        (true, false, removed.and_then(|r| r.abort_sub))
+        (true, None, removed.and_then(|r| r.abort_sub))
       } else {
-        let spawn = self.ensure_driver(&mut inner);
-        (true, spawn, None)
+        let driver_gen = Self::ensure_driver(&mut inner);
+        (true, driver_gen, None)
       }
     };
     drop(drop_sub);
     if resumed {
-      if spawn_driver {
-        self.spawn_driver();
+      if let Some(driver_gen) = spawn_driver {
+        self.spawn_driver(driver_gen);
       } else {
         self.notify.notify_one();
       }
@@ -608,12 +646,12 @@ impl Scheduler {
         return false;
       }
       inner.immediate_triggers.push_back(job_id);
-      let spawn = self.ensure_driver(&mut inner);
-      (true, spawn)
+      let driver_gen = Self::ensure_driver(&mut inner);
+      (true, driver_gen)
     };
     if accepted {
-      if spawn_driver {
-        self.spawn_driver();
+      if let Some(driver_gen) = spawn_driver {
+        self.spawn_driver(driver_gen);
       } else {
         self.notify.notify_one();
       }
@@ -633,7 +671,7 @@ impl Scheduler {
         job.state.mark_cancelled();
         job.state.mark_finished();
         let removed = inner.jobs.remove(&job_id);
-        (false, true, removed.and_then(|r| r.abort_sub))
+        (None, true, removed.and_then(|r| r.abort_sub))
       } else {
         match &mut job.payload {
           JobPayload::Every { period, callback: slot } => {
@@ -642,58 +680,78 @@ impl Scheduler {
             if job.state.is_paused() {
               job.paused_remaining = Some(period);
               job.state.set_next_run_ms(None);
-              (false, false, None)
+              (None, false, None)
             } else {
               let base = due_deadline.filter(|&d| d.checked_add(period).is_some_and(|n| n > now)).unwrap_or(now);
               let delay = base.checked_add(period).map_or(period, |target| target.saturating_duration_since(now));
               job.state.set_next_run_ms(compute_next_ms_from_delay(&self.clock, delay));
               schedule_chunk_into_heap(&mut inner, job_id, now, delay);
-              let spawn = self.ensure_driver(&mut inner);
-              (spawn, true, None)
+              let driver_gen = Self::ensure_driver(&mut inner);
+              (driver_gen, true, None)
             }
           }
           JobPayload::Cron { callback: slot, .. } => {
             *slot = Some(callback);
             if job.state.is_paused() {
               job.state.set_next_run_ms(None);
-              (false, false, None)
+              (None, false, None)
             } else {
               let now_ms = self.clock.now_ms();
               let cursor = cron_target_ms.map_or(now_ms, |t| t.max(now_ms));
               if schedule_cron_into_heap(&mut inner, &self.clock, job_id, now, cursor) {
-                let spawn = self.ensure_driver(&mut inner);
-                (spawn, true, None)
+                let driver_gen = Self::ensure_driver(&mut inner);
+                (driver_gen, true, None)
               } else {
                 let removed = inner.jobs.remove(&job_id);
                 if let Some(r) = &removed {
                   r.state.mark_finished();
                 }
-                (false, true, removed.and_then(|r| r.abort_sub))
+                (None, true, removed.and_then(|r| r.abort_sub))
               }
             }
           }
-          JobPayload::After(_) => (false, false, None),
+          JobPayload::After(_) => (None, false, None),
         }
       }
     };
     drop(drop_sub);
-    if spawn_driver {
-      self.spawn_driver();
+    if let Some(driver_gen) = spawn_driver {
+      self.spawn_driver(driver_gen);
     } else if notify_driver {
       self.notify.notify_one();
     }
   }
 }
 
-struct DriverDropGuard(Arc<Scheduler>);
+struct DriverDropGuard {
+  sched: Arc<Scheduler>,
+  driver_gen: u64,
+  disarmed: bool,
+}
+impl DriverDropGuard {
+  fn release_locked(sched: &Arc<Scheduler>, driver_gen: u64, map: &mut HashMap<RuntimeId, Arc<Scheduler>>, inner: &mut SchedulerInner) {
+    if inner.active_driver == Some(driver_gen) {
+      inner.active_driver = None;
+      if inner.jobs.is_empty() {
+        inner.heap.clear();
+        inner.immediate_triggers.clear();
+        if map.get(&sched.runtime_id).is_some_and(|s| Arc::ptr_eq(s, sched)) {
+          map.remove(&sched.runtime_id);
+          inner.removed = true;
+        }
+      }
+    }
+  }
+}
 impl Drop for DriverDropGuard {
   fn drop(&mut self) {
-    let mut map = lock(schedulers_map());
-    let mut inner = lock(&self.0.inner);
-    inner.driver_running = false;
-    if inner.jobs.is_empty() && map.get(&self.0.runtime_id).is_some_and(|s| Arc::ptr_eq(s, &self.0)) {
-      map.remove(&self.0.runtime_id);
+    if self.disarmed {
+      return;
     }
+    let mut map = lock(schedulers_map());
+    let mut inner = lock(&self.sched.inner);
+    Self::release_locked(&self.sched, self.driver_gen, &mut map, &mut inner);
+    self.disarmed = true;
   }
 }
 
@@ -815,8 +873,8 @@ fn spawn_dispatch(sched: &Arc<Scheduler>, dispatch: Dispatch) {
   sched.runtime.spawn(tracked);
 }
 
-async fn driver_loop(sched: Arc<Scheduler>) {
-  let _guard = DriverDropGuard(Arc::clone(&sched));
+async fn driver_loop(mut guard: DriverDropGuard) {
+  let sched = Arc::clone(&guard.sched);
   let mut sleep = pin!(tokio::time::sleep_until(Instant::now()));
 
   loop {
@@ -885,9 +943,11 @@ async fn driver_loop(sched: Arc<Scheduler>) {
       }
       None => {
         let should_exit = {
+          let mut map = lock(schedulers_map());
           let mut inner = lock(&sched.inner);
-          if inner.jobs.is_empty() && inner.heap.is_empty() && inner.immediate_triggers.is_empty() {
-            inner.driver_running = false;
+          if inner.jobs.is_empty() {
+            DriverDropGuard::release_locked(&sched, guard.driver_gen, &mut map, &mut inner);
+            guard.disarmed = true;
             true
           } else {
             false
@@ -935,33 +995,20 @@ pub struct TimerService;
 impl TimerService {
   /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
   pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
-    let Some(sched) = get_or_create_scheduler() else {
-      return TimerHandle(None);
-    };
-    sched.insert_job(ctx, TimerMeta::After, JobPayload::After(Some(Box::pin(task))), Some(delay), None)
+    schedule_job(ctx, TimerMeta::After, JobPayload::After(Some(Box::pin(task))), Some(delay), false)
   }
 
   /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
   pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, mut task: F) -> TimerHandle {
-    let Some(sched) = get_or_create_scheduler() else {
-      return TimerHandle(None);
-    };
     let period = period.max(MIN_INTERVAL);
     let callback: RepeatCallback = Box::new(move || Box::pin(task()));
-    sched.insert_job(ctx, TimerMeta::Every(period), JobPayload::Every { period, callback: Some(callback) }, Some(period), None)
+    schedule_job(ctx, TimerMeta::Every(period), JobPayload::Every { period, callback: Some(callback) }, Some(period), false)
   }
 
   /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
   pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, mut task: F) -> TimerHandle {
-    if !is_context_live(ctx) {
-      return TimerHandle(None);
-    }
-    let Some(sched) = get_or_create_scheduler() else {
-      return TimerHandle(None);
-    };
-    let cursor_ms = sched.clock.now_ms();
     let callback: RepeatCallback = Box::new(move || Box::pin(task()));
-    sched.insert_job(ctx, TimerMeta::Cron(schedule.clone()), JobPayload::Cron { schedule, callback: Some(callback), next_target_ms: None }, None, Some(cursor_ms))
+    schedule_job(ctx, TimerMeta::Cron(schedule.clone()), JobPayload::Cron { schedule, callback: Some(callback), next_target_ms: None }, None, true)
   }
 
   /// Looks up an active timer job by its [`TimerHandle::id`] on the current Tokio runtime.
