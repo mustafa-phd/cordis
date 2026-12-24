@@ -1732,9 +1732,9 @@ pub mod env {
   }
 
   pub fn is_sensitive_key(key: &str) -> bool {
-    const MARKERS: &[&str] = &["SECRET", "TOKEN", "PASSWORD", "PASSWD", "PRIVATE", "CREDENTIAL", "AUTH", "API_KEY", "ACCESS_KEY", "SIGNING_KEY", "ENCRYPTION_KEY"];
-    let u = key.to_ascii_uppercase();
-    MARKERS.iter().any(|m| u.contains(m))
+    const MARKERS: &[&[u8]] = &[b"SECRET", b"TOKEN", b"PASSWORD", b"PASSWD", b"PRIVATE", b"CREDENTIAL", b"AUTH", b"API_KEY", b"ACCESS_KEY", b"SIGNING_KEY", b"ENCRYPTION_KEY"];
+    let bytes = key.as_bytes();
+    MARKERS.iter().any(|m| bytes.windows(m.len()).any(|w| w.eq_ignore_ascii_case(m)))
   }
 
   fn effective_mode_str<'a>(mode: Option<&'a str>, process_env: &'a BTreeMap<String, String>) -> &'a str {
@@ -2199,13 +2199,22 @@ pub mod env {
       "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
       "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
     ];
+    static DANGEROUS_ENV_EXACT_SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DANGEROUS_ENV_EXACT.iter().copied().collect());
     /// Returns `true` if `key` is an invalid or security-sensitive environment variable name.
     pub fn is_dangerous_env_key(key: &str) -> bool {
       let t = key.trim();
-      key.bytes().any(|b| b == b'=' || b == 0)
-        || t.is_empty()
-        || DANGEROUS_ENV_PREFIXES.iter().any(|p| t.len() >= p.len() && t.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes()))
-        || DANGEROUS_ENV_EXACT.iter().any(|e| t.eq_ignore_ascii_case(e))
+      if key.bytes().any(|b| b == b'=' || b == 0) || t.is_empty() || DANGEROUS_ENV_PREFIXES.iter().any(|p| t.len() >= p.len() && t.as_bytes()[..p.len()].eq_ignore_ascii_case(p.as_bytes())) {
+        return true;
+      }
+      if t.len() <= 32 && t.is_ascii() {
+        let mut buf = [0u8; 32];
+        for (dst, &src) in buf.iter_mut().zip(t.as_bytes()) {
+          *dst = src.to_ascii_uppercase();
+        }
+        std::str::from_utf8(&buf[..t.len()]).is_ok_and(|u| DANGEROUS_ENV_EXACT_SET.contains(u))
+      } else {
+        false
+      }
     }
     pub fn extra_env_pairs(loaded: &LoadedEnv) -> Vec<(String, String)> {
       loaded

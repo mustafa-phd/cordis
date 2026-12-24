@@ -1643,7 +1643,20 @@ mod wasm_bridges_hardening {
   use cordis_package_sdk::services::kv::KvListKeysPrefixRequest;
   use cordis_package_sdk::services::kv::KvListKeysRequest;
   use cordis_package_sdk::services::kv::KvListKeysResponse;
-  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, WasmRpcService, decode_postcard, encode_postcard};
+
+  async fn rpc_ok<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> Resp {
+    let raw = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
+    decode_postcard(&raw).unwrap_or_else(|e| panic!("decode {method}: {e}"))
+  }
+
+  async fn rpc_unit<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) {
+    svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
+  }
+
+  async fn rpc_err<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> String {
+    svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_err()
+  }
 
   #[tokio::test]
   async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
@@ -1920,110 +1933,43 @@ mod wasm_bridges_hardening {
     let host = WasmRpcCallerContext::host();
 
     // Delay bounds: u64::MAX rejected on schedule and schedule_named (Timeout & Interval), min_timer_interval_ms preserved.
-    let bad_sched = encode_postcard(&ScheduleTimerRequest { delay_ms: u64::MAX, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap();
-    assert!(svc.call_with_context(&plugin_a, "schedule", bad_sched).await.is_err());
-
-    let bad_named_to = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "bad-to".into(),
-      kind: NamedTimerKind::Timeout { delay_ms: u64::MAX },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    assert!(svc.call_with_context(&plugin_a, "schedule_named", bad_named_to).await.is_err());
-
-    let bad_named_iv = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "bad-iv".into(),
-      kind: NamedTimerKind::Interval { delay_ms: u64::MAX },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    assert!(svc.call_with_context(&plugin_a, "schedule_named", bad_named_iv).await.is_err());
-
-    // __anon_cron_ prefix rejected for non-host callers.
-    let reserved_req = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "__anon_cron_99".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 1_000 },
-      policy: ConflictPolicy::Replace,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    assert!(svc.call_with_context(&plugin_a, "schedule_named", reserved_req).await.is_err());
+    let named_req = |name: &str, kind: NamedTimerKind, policy: ConflictPolicy| ScheduleNamedTimerRequest { name: name.into(), kind, policy, event_name: "app/tick".into(), payload: vec![] };
+    assert!(
+      svc
+        .call_with_context(&plugin_a, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: u64::MAX, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
+        .await
+        .is_err()
+    );
+    for req in [
+      named_req("bad-to", NamedTimerKind::Timeout { delay_ms: u64::MAX }, ConflictPolicy::Reject),
+      named_req("bad-iv", NamedTimerKind::Interval { delay_ms: u64::MAX }, ConflictPolicy::Reject),
+      named_req("__anon_cron_99", NamedTimerKind::Interval { delay_ms: 1_000 }, ConflictPolicy::Replace),
+    ] {
+      assert!(svc.call_with_context(&plugin_a, "schedule_named", encode_postcard(&req).unwrap()).await.is_err());
+    }
 
     // Host anonymous cron should NOT appear in list_named for either plugin or host.
-    let cron_req = encode_postcard(&ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] }).unwrap();
-    let cron_raw = svc.call_with_context(&host, "schedule_cron", cron_req).await.expect("host schedule_cron");
-    let cron_resp: ScheduleTimerResponse = decode_postcard(&cron_raw).unwrap();
+    let cron_resp: ScheduleTimerResponse =
+      rpc_ok(&svc, &host, "schedule_cron", &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] }).await;
     assert!(cron_resp.timer_id > 0);
 
-    // Plugin A schedules its named timer (hits quota = 1).
-    let req_a = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "plugin-a-job".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 5_000 },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    let raw_a = svc.call_with_context(&plugin_a, "schedule_named", req_a).await.expect("plugin A schedules named timer");
-    let resp_a: ScheduleTimerResponse = decode_postcard(&raw_a).unwrap();
+    // Plugin A schedules its named timer (hits quota = 1), cannot add a 2nd, CAN replace its own.
+    let resp_a: ScheduleTimerResponse = rpc_ok(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
     assert!(resp_a.timer_id > 0);
-
-    // Plugin A cannot schedule a second distinct timer (quota = 1).
-    let req_a2 = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "plugin-a-job-2".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 5_000 },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    assert!(svc.call_with_context(&plugin_a, "schedule_named", req_a2).await.is_err());
-
-    // Plugin A CAN replace its own timer while at quota = 1.
-    let req_a_replace = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "plugin-a-job".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 6_000 },
-      policy: ConflictPolicy::Replace,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    let raw_a_rep = svc.call_with_context(&plugin_a, "schedule_named", req_a_replace).await.expect("self-replace at quota limit must succeed");
-    let resp_a_rep: ScheduleTimerResponse = decode_postcard(&raw_a_rep).unwrap();
+    let _ = rpc_err(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job-2", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
+    let resp_a_rep: ScheduleTimerResponse = rpc_ok(&svc, &plugin_a, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 6_000 }, ConflictPolicy::Replace)).await;
     assert_ne!(resp_a_rep.timer_id, resp_a.timer_id);
 
     // Plugin B cannot see, get, pause, resume, replace, or cancel Plugin A's timer.
-    let list_b_raw = svc.call_with_context(&plugin_b, "list_named", vec![]).await.unwrap();
-    let list_b: ListNamedTimersResponse = decode_postcard(&list_b_raw).unwrap();
+    let list_b: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&plugin_b, "list_named", vec![]).await.unwrap()).unwrap();
     assert!(list_b.timers.is_empty(), "plugin B must not see plugin A's timer: {:?}", list_b.timers);
 
-    let lookup_a = encode_postcard(&NamedTimerRequest { name: "plugin-a-job".into() }).unwrap();
-    let get_b: GetNamedTimerResponse = decode_postcard(&svc.call_with_context(&plugin_b, "get_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(get_b.info.is_none());
-
-    let pause_b: PauseNamedTimerResponse = decode_postcard(&svc.call_with_context(&plugin_b, "pause_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(!pause_b.paused);
-
-    let resume_b: ResumeNamedTimerResponse = decode_postcard(&svc.call_with_context(&plugin_b, "resume_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(!resume_b.resumed);
-
-    let steal_req = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "plugin-a-job".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 5_000 },
-      policy: ConflictPolicy::Replace,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    assert!(svc.call_with_context(&plugin_b, "schedule_named", steal_req).await.is_err());
-
-    let cancel_b: CancelTimerResponse = decode_postcard(&svc.call_with_context(&plugin_b, "cancel_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(!cancel_b.cancelled);
+    let lookup_a = NamedTimerRequest { name: "plugin-a-job".into() };
+    assert!(rpc_ok::<_, GetNamedTimerResponse>(&svc, &plugin_b, "get_named", &lookup_a).await.info.is_none());
+    assert!(!rpc_ok::<_, PauseNamedTimerResponse>(&svc, &plugin_b, "pause_named", &lookup_a).await.paused);
+    assert!(!rpc_ok::<_, ResumeNamedTimerResponse>(&svc, &plugin_b, "resume_named", &lookup_a).await.resumed);
+    let _ = rpc_err(&svc, &plugin_b, "schedule_named", &named_req("plugin-a-job", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Replace)).await;
+    assert!(!rpc_ok::<_, CancelTimerResponse>(&svc, &plugin_b, "cancel_named", &lookup_a).await.cancelled);
 
     // Host sees plugin-a-job (and NOT __anon_cron_*).
     let list_host: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&host, "list_named", vec![]).await.unwrap()).unwrap();
@@ -2031,26 +1977,15 @@ mod wasm_bridges_hardening {
     assert_eq!(list_host.timers[0].name, "plugin-a-job");
 
     // Plugin A pauses, resumes, and cancels its own timer, recovering quota.
-    let pause_a: PauseNamedTimerResponse = decode_postcard(&svc.call_with_context(&plugin_a, "pause_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(pause_a.paused);
-    let resume_a: ResumeNamedTimerResponse = decode_postcard(&svc.call_with_context(&plugin_a, "resume_named", lookup_a.clone()).await.unwrap()).unwrap();
-    assert!(resume_a.resumed);
-    let cancel_a: CancelTimerResponse = decode_postcard(&svc.call_with_context(&plugin_a, "cancel_named", lookup_a).await.unwrap()).unwrap();
-    assert!(cancel_a.cancelled);
+    assert!(rpc_ok::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &lookup_a).await.paused);
+    assert!(rpc_ok::<_, ResumeNamedTimerResponse>(&svc, &plugin_a, "resume_named", &lookup_a).await.resumed);
+    assert!(rpc_ok::<_, CancelTimerResponse>(&svc, &plugin_a, "cancel_named", &lookup_a).await.cancelled);
 
     // One-shot NamedTimerKind::Timeout at min_timer_interval_ms fires and releases quota.
-    let oneshot_req = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "oneshot".into(),
-      kind: NamedTimerKind::Timeout { delay_ms: 10 },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
     let tick_fired = tick_notify.notified();
     tokio::pin!(tick_fired);
     tick_fired.as_mut().enable();
-    svc.call_with_context(&plugin_a, "schedule_named", oneshot_req).await.expect("schedule oneshot after cancel");
+    rpc_unit(&svc, &plugin_a, "schedule_named", &named_req("oneshot", NamedTimerKind::Timeout { delay_ms: 10 }, ConflictPolicy::Reject)).await;
     tokio::time::advance(Duration::from_millis(10)).await;
     tokio::time::timeout(Duration::from_secs(2), tick_fired).await.expect("oneshot timer must emit WasmEvent");
     let drained = tokio::time::timeout(Duration::from_secs(2), async {
@@ -2067,16 +2002,7 @@ mod wasm_bridges_hardening {
     assert!(drained, "oneshot timer must fire and release quota within timeout");
 
     // Quota recovered after oneshot fired: scheduling a new timer succeeds.
-    let after_oneshot = encode_postcard(&ScheduleNamedTimerRequest {
-      name: "after-oneshot".into(),
-      kind: NamedTimerKind::Interval { delay_ms: 5_000 },
-      policy: ConflictPolicy::Reject,
-      event_name: "app/tick".into(),
-      payload: vec![],
-    })
-    .unwrap();
-    svc.call_with_context(&plugin_a, "schedule_named", after_oneshot).await.expect("quota must recover after oneshot completion");
-
+    rpc_unit(&svc, &plugin_a, "schedule_named", &named_req("after-oneshot", NamedTimerKind::Interval { delay_ms: 5_000 }, ConflictPolicy::Reject)).await;
     ctx.fiber().dispose().await.unwrap();
   }
 
@@ -2924,42 +2850,17 @@ mod wasm_bridges_hardening {
     //    preventing zombie events and allowing immediate name reclaim on reload.
     let fiber1 = Context::new();
     let plugin1 = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &limits).with_context(fiber1.clone());
-    svc
-      .call_with_context(&plugin1, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 25, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("anon timeout");
-    svc
-      .call_with_context(
-        &plugin1,
-        "schedule_cron",
-        encode_postcard(&ScheduleCronRequest { expression: "* * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] }).unwrap(),
-      )
-      .await
-      .expect("anon cron");
-    svc
-      .call_with_context(
-        &plugin1,
-        "schedule_named",
-        encode_postcard(&ScheduleNamedTimerRequest {
-          name: "reload-job".into(),
-          kind: NamedTimerKind::Interval { delay_ms: 25 },
-          policy: ConflictPolicy::Reject,
-          event_name: "app/tick".into(),
-          payload: vec![],
-        })
-        .unwrap(),
-      )
-      .await
-      .expect("named interval");
+    let mk_sched = |delay_ms, repeat, ev: &str| ScheduleTimerRequest { delay_ms, repeat, event_name: ev.into(), payload: vec![] };
+    let mk_named = |name: &str, kind| ScheduleNamedTimerRequest { name: name.into(), kind, policy: ConflictPolicy::Reject, event_name: "app/tick".into(), payload: vec![] };
+    rpc_unit(&svc, &plugin1, "schedule", &mk_sched(25, false, "app/tick")).await;
+    rpc_unit(&svc, &plugin1, "schedule_cron", &ScheduleCronRequest { expression: "* * * * * *".into(), utc_offset_secs: 0, event_name: "app/tick".into(), payload: vec![] }).await;
+    rpc_unit(&svc, &plugin1, "schedule_named", &mk_named("reload-job", NamedTimerKind::Interval { delay_ms: 25 })).await;
 
     fiber1.fiber().dispose().await.expect("dispose fiber1");
     let sentinel1 = sentinel_notify.notified();
     tokio::pin!(sentinel1);
     sentinel1.as_mut().enable();
-    svc
-      .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 45, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("schedule sentinel timer");
+    rpc_unit(&svc, &WasmRpcCallerContext::host(), "schedule", &mk_sched(45, false, "app/sentinel")).await;
     tokio::time::advance(Duration::from_millis(45)).await;
     tokio::time::timeout(Duration::from_secs(2), sentinel1).await.expect("sentinel timer must fire");
     assert_eq!(fired.load(Ordering::SeqCst), 0, "disposed plugin timers must not emit zombie events");
@@ -2969,61 +2870,21 @@ mod wasm_bridges_hardening {
     // Reloaded fiber immediately reclaims the same timer name with ConflictPolicy::Reject.
     let fiber2 = Context::new();
     let plugin2 = WasmRpcCallerContext::for_plugin(10, Arc::clone(&allowed), &limits).with_context(fiber2.clone());
-    svc
-      .call_with_context(
-        &plugin2,
-        "schedule_named",
-        encode_postcard(&ScheduleNamedTimerRequest {
-          name: "reload-job".into(),
-          kind: NamedTimerKind::Interval { delay_ms: 5_000 },
-          policy: ConflictPolicy::Reject,
-          event_name: "app/tick".into(),
-          payload: vec![],
-        })
-        .unwrap(),
-      )
-      .await
-      .expect("reloaded fiber must immediately reclaim named timer");
+    rpc_unit(&svc, &plugin2, "schedule_named", &mk_named("reload-job", NamedTimerKind::Interval { delay_ms: 5_000 })).await;
     fiber2.fiber().dispose().await.expect("dispose fiber2");
 
     // 2. Paused named timeout reaching its deadline frees bridge handle, active quota slot, and name ownership.
     let tight_limits = WasmResourceLimits { max_active_timers: 1, min_timer_interval_ms: 10, ..WasmResourceLimits::default() };
     let plugin_a = WasmRpcCallerContext::for_plugin(20, Arc::clone(&allowed), &tight_limits);
     let plugin_b = WasmRpcCallerContext::for_plugin(21, Arc::clone(&allowed), &tight_limits);
+    rpc_unit(&svc, &plugin_a, "schedule_named", &mk_named("paused-oneshot", NamedTimerKind::Timeout { delay_ms: 40 })).await;
+    assert!(rpc_ok::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "paused-oneshot".into() }).await.paused);
+    let _ = rpc_err(&svc, &plugin_a, "schedule", &mk_sched(1_000, false, "app/tick")).await;
 
-    svc
-      .call_with_context(
-        &plugin_a,
-        "schedule_named",
-        encode_postcard(&ScheduleNamedTimerRequest {
-          name: "paused-oneshot".into(),
-          kind: NamedTimerKind::Timeout { delay_ms: 40 },
-          policy: ConflictPolicy::Reject,
-          event_name: "app/tick".into(),
-          payload: vec![],
-        })
-        .unwrap(),
-      )
-      .await
-      .expect("schedule paused-oneshot");
-
-    let pause_resp: PauseNamedTimerResponse =
-      decode_postcard(&svc.call_with_context(&plugin_a, "pause_named", encode_postcard(&NamedTimerRequest { name: "paused-oneshot".into() }).unwrap()).await.unwrap()).unwrap();
-    assert!(pause_resp.paused);
-
-    // While pending, plugin_a is at quota = 1 and cannot schedule another timer.
-    assert!(
-      svc.call_with_context(&plugin_a, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 1_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap()).await.is_err()
-    );
-
-    // Wait deterministically for the paused timeout deadline to pass and release bridge state.
     let sentinel2 = sentinel_notify.notified();
     tokio::pin!(sentinel2);
     sentinel2.as_mut().enable();
-    svc
-      .call_with_context(&WasmRpcCallerContext::host(), "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 55, repeat: false, event_name: "app/sentinel".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("schedule paused-timeout sentinel");
+    rpc_unit(&svc, &WasmRpcCallerContext::host(), "schedule", &mk_sched(55, false, "app/sentinel")).await;
     tokio::time::advance(Duration::from_millis(55)).await;
     tokio::time::timeout(Duration::from_secs(2), sentinel2).await.expect("paused-timeout sentinel must fire");
     let removed = tokio::time::timeout(Duration::from_secs(2), async {
@@ -3038,33 +2899,9 @@ mod wasm_bridges_hardening {
     .await
     .unwrap_or(false);
     assert!(removed, "paused named timeout must be removed after deadline");
-
-    // Callback was skipped (zero events), and handle/quota/name ownership are all released.
     assert_eq!(fired.load(Ordering::SeqCst), 0, "paused timeout must not emit event");
-
-    // Plugin A's quota slot is freed.
-    svc
-      .call_with_context(&plugin_a, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("plugin A quota must be freed after paused timeout deadline");
-
-    // Plugin B can now claim the released name.
-    svc
-      .call_with_context(
-        &plugin_b,
-        "schedule_named",
-        encode_postcard(&ScheduleNamedTimerRequest {
-          name: "paused-oneshot".into(),
-          kind: NamedTimerKind::Timeout { delay_ms: 5_000 },
-          policy: ConflictPolicy::Reject,
-          event_name: "app/tick".into(),
-          payload: vec![],
-        })
-        .unwrap(),
-      )
-      .await
-      .expect("plugin B must be able to claim released timer name");
-
+    rpc_unit(&svc, &plugin_a, "schedule", &mk_sched(5_000, false, "app/tick")).await;
+    rpc_unit(&svc, &plugin_b, "schedule_named", &mk_named("paused-oneshot", NamedTimerKind::Timeout { delay_ms: 5_000 })).await;
     root.fiber().dispose().await.unwrap();
   }
 
@@ -3150,69 +2987,35 @@ mod wasm_bridges_hardening {
 
     // 1. Repeated anonymous schedule + cancel cycles.
     for _ in 0..30 {
-      let sched: ScheduleTimerResponse = decode_postcard(
-        &svc
-          .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
-          .await
-          .expect("schedule"),
-      )
-      .unwrap();
-      let cancelled: CancelTimerResponse =
-        decode_postcard(&svc.call_with_context(&plugin, "cancel", encode_postcard(&CancelTimerRequest { timer_id: sched.timer_id }).unwrap()).await.expect("cancel")).unwrap();
-      assert!(cancelled.cancelled);
+      let sched: ScheduleTimerResponse = rpc_ok(&svc, &plugin, "schedule", &ScheduleTimerRequest { delay_ms: 60_000, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
+      assert!(rpc_ok::<_, CancelTimerResponse>(&svc, &plugin, "cancel", &CancelTimerRequest { timer_id: sched.timer_id }).await.cancelled);
     }
 
     // 2. Repeated ConflictPolicy::Replace cycles on the same named timer, then cancel_named.
+    let hot_req =
+      ScheduleNamedTimerRequest { name: "hot-job".into(), kind: NamedTimerKind::Timeout { delay_ms: 60_000 }, policy: ConflictPolicy::Replace, event_name: "app/tick".into(), payload: vec![] };
     for _ in 0..30 {
-      svc
-        .call_with_context(
-          &plugin,
-          "schedule_named",
-          encode_postcard(&ScheduleNamedTimerRequest {
-            name: "hot-job".into(),
-            kind: NamedTimerKind::Timeout { delay_ms: 60_000 },
-            policy: ConflictPolicy::Replace,
-            event_name: "app/tick".into(),
-            payload: vec![],
-          })
-          .unwrap(),
-        )
-        .await
-        .expect("replace named timer");
+      rpc_unit(&svc, &plugin, "schedule_named", &hot_req).await;
     }
-    svc.call_with_context(&plugin, "cancel_named", encode_postcard(&NamedTimerRequest { name: "hot-job".into() }).unwrap()).await.expect("cancel_named");
+    rpc_unit(&svc, &plugin, "cancel_named", &NamedTimerRequest { name: "hot-job".into() }).await;
 
     // 3. Short one-shot timeout firing naturally cleans up its handle and quota.
     let fired = fired_notify.notified();
     tokio::pin!(fired);
     fired.as_mut().enable();
-    svc
-      .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 5, repeat: false, event_name: "app/tick".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("short timeout");
+    rpc_unit(&svc, &plugin, "schedule", &ScheduleTimerRequest { delay_ms: 5, repeat: false, event_name: "app/tick".into(), payload: vec![] }).await;
     tokio::time::advance(Duration::from_millis(5)).await;
     tokio::time::timeout(Duration::from_secs(2), fired).await.expect("short timeout must fire");
 
     // Quota = 2 is completely free: schedule two active timers, then dispose fiber.
-    svc
-      .call_with_context(&plugin, "schedule", encode_postcard(&ScheduleTimerRequest { delay_ms: 60_000, repeat: true, event_name: "app/tick".into(), payload: vec![] }).unwrap())
-      .await
-      .expect("active anon");
-    svc
-      .call_with_context(
-        &plugin,
-        "schedule_named",
-        encode_postcard(&ScheduleNamedTimerRequest {
-          name: "final-job".into(),
-          kind: NamedTimerKind::Interval { delay_ms: 60_000 },
-          policy: ConflictPolicy::Reject,
-          event_name: "app/tick".into(),
-          payload: vec![],
-        })
-        .unwrap(),
-      )
-      .await
-      .expect("active named");
+    rpc_unit(&svc, &plugin, "schedule", &ScheduleTimerRequest { delay_ms: 60_000, repeat: true, event_name: "app/tick".into(), payload: vec![] }).await;
+    rpc_unit(
+      &svc,
+      &plugin,
+      "schedule_named",
+      &ScheduleNamedTimerRequest { name: "final-job".into(), kind: NamedTimerKind::Interval { delay_ms: 60_000 }, policy: ConflictPolicy::Reject, event_name: "app/tick".into(), payload: vec![] },
+    )
+    .await;
 
     fiber.fiber().dispose().await.expect("dispose fiber cleanly");
     let list: ListNamedTimersResponse = decode_postcard(&svc.call_with_context(&WasmRpcCallerContext::host(), "list_named", vec![]).await.unwrap()).unwrap();
@@ -3285,52 +3088,19 @@ mod wasm_bridges_hardening {
 
     // 1. Repeated register + unregister cycles must dispose fiber cleanup effects without leaking or hitting quota.
     for i in 0..40u32 {
-      let hook: RegisterHeadHookResponse = decode_postcard(
-        &rpc
-          .call_with_context(&plugin, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i as i32, event_name: format!("ssr:head:{i}") }).unwrap())
-          .await
-          .expect("register_head_hook"),
-      )
-      .unwrap();
-      let unreg_hook: UnregisterHeadHookResponse =
-        decode_postcard(&rpc.call_with_context(&plugin, "unregister_head_hook", encode_postcard(&UnregisterHeadHookRequest { hook_id: hook.hook_id }).unwrap()).await.expect("unregister_head_hook"))
-          .unwrap();
-      assert!(unreg_hook.removed);
-
-      let slot: RegisterSlotProviderResponse = decode_postcard(
-        &rpc
-          .call_with_context(
-            &plugin,
-            "register_slot_provider",
-            encode_postcard(&RegisterSlotProviderRequest { priority: i as i32, slot_name: "banner".into(), source: SlotProviderSource::Text(format!("v{i}")) }).unwrap(),
-          )
-          .await
-          .expect("register_slot_provider"),
-      )
-      .unwrap();
-      let unreg_slot: UnregisterSlotProviderResponse = decode_postcard(
-        &rpc.call_with_context(&plugin, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: slot.slot_id }).unwrap()).await.expect("unregister_slot_provider"),
-      )
-      .unwrap();
-      assert!(unreg_slot.removed);
+      let hook: RegisterHeadHookResponse = rpc_ok(&rpc, &plugin, "register_head_hook", &RegisterHeadHookRequest { priority: i as i32, event_name: format!("ssr:head:{i}") }).await;
+      assert!(rpc_ok::<_, UnregisterHeadHookResponse>(&rpc, &plugin, "unregister_head_hook", &UnregisterHeadHookRequest { hook_id: hook.hook_id }).await.removed);
+      let slot: RegisterSlotProviderResponse =
+        rpc_ok(&rpc, &plugin, "register_slot_provider", &RegisterSlotProviderRequest { priority: i as i32, slot_name: "banner".into(), source: SlotProviderSource::Text(format!("v{i}")) }).await;
+      assert!(rpc_ok::<_, UnregisterSlotProviderResponse>(&rpc, &plugin, "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id: slot.slot_id }).await.removed);
     }
     assert_eq!(bridge.head_hook_count(), 0);
     assert_eq!(bridge.slot_provider_count(), 0);
 
     // 2. Register active entries up to quota, then verify fiber disposal cleans them up cleanly without re-entrant panics.
     for i in 0..2 {
-      rpc
-        .call_with_context(&plugin, "register_head_hook", encode_postcard(&RegisterHeadHookRequest { priority: i, event_name: format!("live:head:{i}") }).unwrap())
-        .await
-        .expect("register active head hook");
-      rpc
-        .call_with_context(
-          &plugin,
-          "register_slot_provider",
-          encode_postcard(&RegisterSlotProviderRequest { priority: i, slot_name: "footer".into(), source: SlotProviderSource::Text(format!("live-{i}")) }).unwrap(),
-        )
-        .await
-        .expect("register active slot provider");
+      rpc_unit(&rpc, &plugin, "register_head_hook", &RegisterHeadHookRequest { priority: i, event_name: format!("live:head:{i}") }).await;
+      rpc_unit(&rpc, &plugin, "register_slot_provider", &RegisterSlotProviderRequest { priority: i, slot_name: "footer".into(), source: SlotProviderSource::Text(format!("live-{i}")) }).await;
     }
     assert_eq!(bridge.head_hook_count(), 2);
     assert_eq!(bridge.slot_provider_count(), 2);

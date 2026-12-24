@@ -48,6 +48,31 @@ mod hmr_integration {
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   }
 
+  fn v_bytes(version: &str, build: u32, ev: &[u8]) -> Vec<u8> {
+    build_static_plugin_wasm(&encode_postcard(&PluginVersion { version: version.into(), build }).unwrap(), ev)
+  }
+
+  async fn watch_ready(hmr: &WasmHmr, dir: &Path) -> (cordis_fs::Fs, Arc<cordis_fs::Watcher>) {
+    let fs = setup_local_fs();
+    let watcher = hmr.watch_dir(&fs, url::Url::from_directory_path(dir).expect("dir file:// URL")).expect("watch_dir");
+    wait_watcher_ready(&watcher).await;
+    (fs, watcher)
+  }
+
+  async fn setup_hmr_plugin(tag: &str, file: &str, name: &str, cfg: HmrConfig, bytes: &[u8], obs: Option<WasmPluginObserver>) -> (TempDir, std::path::PathBuf, Context, WasmPluginLoader, WasmHmr) {
+    let dir = TempDir::new(tag);
+    let wasm_path = dir.path().join(file);
+    std::fs::write(&wasm_path, bytes).unwrap();
+    let ctx = Context::new();
+    let loader = test_loader();
+    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), cfg);
+    let man = WasmPluginManifest::new(name);
+    let comp = load_comp(&loader, &wasm_path, &man, obs.clone()).await;
+    hmr.register(&wasm_path, comp.clone(), man, obs).unwrap();
+    mount_comp(&ctx, comp).await;
+    (dir, wasm_path, ctx, loader, hmr)
+  }
+
   #[test]
   fn path_helpers_and_protocol_roundtrip() {
     assert!(is_css_path("app.css"));
@@ -182,89 +207,50 @@ mod hmr_integration {
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn watch_dir_debounces_wasm_digest_skip_and_css_updates() {
-    let dir = TempDir::new("watch");
+    let wasm_v1 = v_bytes("v1", 1, b"e1");
+    let wasm_v2 = v_bytes("v2", 2, b"e2");
+    let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("watch", "mod.wasm", "watched", HmrConfig { debounce: Duration::from_millis(30), ..Default::default() }, &wasm_v1, None).await;
+    let initial_gen = hmr.component_generation(&wasm_path).unwrap();
     let styles_dir = dir.path().join("styles");
     std::fs::create_dir_all(&styles_dir).unwrap();
-    let wasm_path = dir.path().join("mod.wasm");
     let css_path = styles_dir.join("app.css");
-
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    let v2 = encode_postcard(&PluginVersion { version: "v2".into(), build: 2 }).unwrap();
-    let wasm_v1 = build_static_plugin_wasm(&v1, b"e1");
-    let wasm_v2 = build_static_plugin_wasm(&v2, b"e2");
-    std::fs::write(&wasm_path, &wasm_v1).unwrap();
     std::fs::write(&css_path, "body { color: black; }").unwrap();
 
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
-    let man = WasmPluginManifest::new("watched");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
-
-    let fs = setup_local_fs();
     let mut rx = hmr.subscribe();
-    let dir_url = url::Url::from_directory_path(dir.path()).expect("dir file:// URL");
-    let watcher = hmr.watch_dir(&fs, dir_url).expect("watch_dir");
-    wait_watcher_ready(&watcher).await;
+    let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
+
+    // Re-writing identical bytes immediately after register must skip without recompiling.
+    write_wasm_atomic(&wasm_path, &wasm_v1);
+    let ev0 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
+    assert!(matches!(ev0, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "expected digest-unchanged skip after register, got: {ev0:?}");
+    assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
 
     // Modify wasm -> debounced Reloaded event.
     write_wasm_atomic(&wasm_path, &wasm_v2);
     let ev1 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await;
-    assert!(matches!(
-        ev1,
-        ReloadEvent::Reloaded {
-            ref plugin_name,
-            ..
-        } if plugin_name == "watched"
-    ));
+    assert!(matches!(ev1, ReloadEvent::Reloaded { ref plugin_name, .. } if plugin_name == "watched"));
 
     // Re-write identical bytes -> digest-unchanged Skipped event.
     write_wasm_atomic(&wasm_path, &wasm_v2);
     let ev2 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. })).await;
-    assert!(matches!(
-        ev2,
-        ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")
-    ));
+    assert!(matches!(ev2, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")));
 
     // Modify CSS -> CssUpdated event with normalized href.
     std::fs::write(&css_path, "body { color: green; }").unwrap();
     let ev3 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::CssUpdated { .. })).await;
-    assert!(matches!(
-        ev3,
-        ReloadEvent::CssUpdated { ref href, .. } if href == "/styles/app.css"
-    ));
+    assert!(matches!(ev3, ReloadEvent::CssUpdated { ref href, .. } if href == "/styles/app.css"));
 
     // Custom event validation and broadcast.
     assert!(hmr.publish_custom_event("", "x").is_err());
     assert!(hmr.publish_custom_event("bad event!", "x").is_err());
     let custom = hmr.publish_custom_event("app:ready", "ok").unwrap();
-    assert!(matches!(
-        custom.event,
-        ReloadEvent::Custom {
-            ref event,
-            ref payload
-        } if event == "app:ready" && payload == "ok"
-    ));
-
+    assert!(matches!(custom.event, ReloadEvent::Custom { ref event, ref payload } if event == "app:ready" && payload == "ok"));
     hmr.dispose();
   }
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn http_control_security_auth_client_js_reload_and_sse() {
-    let dir = TempDir::new("http");
-    let wasm_path = dir.path().join("svc.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
-    let man = WasmPluginManifest::new("svc");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
+    let (_dir, _wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("http", "svc.wasm", "svc", HmrConfig::default(), &v_bytes("v1", 1, b"e1"), None).await;
 
     let ctrl = HmrHttpControl::new(hmr.clone());
     let token = ctrl.auth_token().to_owned();
@@ -440,65 +426,25 @@ mod hmr_integration {
     let v: serde_json::Value = serde_json::from_str(data).unwrap();
     assert_eq!(v.get("type").and_then(|x| x.as_str()), Some("failed"));
     assert_eq!(v.get("event").and_then(|e| e.get("error")).and_then(|e| e.get("phase")).and_then(|x| x.as_str()), Some("compile"));
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn configure_cordis_server_mounts_routes_in_real_app() {
-    let dir = TempDir::new("cordis-server-app");
-    let wasm_path = dir.path().join("app.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
-    let man = WasmPluginManifest::new("app");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
-
-    let ctrl = HmrHttpControl::new(hmr.clone());
-    let token = ctrl.auth_token().to_owned();
-    let bearer = format!("Bearer {token}");
-    let client = HmrTestClient::new(&ctrl);
-
-    // GET /hmr/client.js
-    let resp_js = client.send("GET", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
-    assert_eq!(resp_js.status, 200);
-    assert_eq!(resp_js.headers.get("content-type").unwrap(), JS_CONTENT_TYPE);
-
-    // HEAD /hmr/client.js
-    let resp_head = client.send("HEAD", HMR_CLIENT_ROUTE, &[("host", "127.0.0.1:3000")], &[]).await;
-    assert_eq!(resp_head.status, 204);
-
-    // GET /hmr/events
-    let resp_events = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
-    assert_eq!(resp_events.status, 200);
-    assert_eq!(resp_events.headers.get("content-type").unwrap(), SSE_CONTENT_TYPE);
-
-    // POST /hmr/reload
-    let resp_reload = client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &bearer), ("content-type", POSTCARD_CONTENT_TYPE)], &[]).await;
-    assert_eq!(resp_reload.status, 200);
-
-    // Unknown route -> 404
-    let resp_unknown = client.send("GET", "/hmr/does-not-exist", &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await;
-    assert_eq!(resp_unknown.status, 404);
+    // 6. Unknown route -> 404, obfuscated IPs, Referer fallback, duplicate/overlong Sec-Fetch-Site.
+    assert_eq!(client.send("GET", "/hmr/does-not-exist", &[("host", "127.0.0.1:3000"), ("authorization", &bearer)], &[]).await.status, 404);
+    for bad_host in ["2130706433", "0x7f000001", "[::ffff:127.0.0.1]", "[0:0:0:0:0:0:0:1]", "localhost:0", "localhost\\evil", "user@localhost:3000", "@localhost:3000"] {
+      assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", bad_host)], &[]).await.status, 403, "host {bad_host:?} must be rejected");
+    }
+    for bad_origin in [
+      "http://2130706433:3000", "http://0x7f000001:3000", "http://[::ffff:127.0.0.1]:3000", "http://[0:0:0:0:0:0:0:1]:3000", "http://localhost:0", "http://localhost\\evil.com",
+      "http://user:pass@localhost:3000", "http://@localhost:3000", "http://localhost:3000/", "http://localhost:", "http://localhost?", "http://localhost#",
+    ] {
+      assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("origin", bad_origin)], &[]).await.status, 403, "origin {bad_origin:?} must be rejected");
+    }
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site"), ("referer", "http://localhost:5173/app/index.html?x=1")], &[]).await.status, 200);
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-origin")], &[]).await.status, 403);
+    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", &"a".repeat(33))], &[]).await.status, 403);
   }
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn http_auth_headers_cookies_and_reload_status_codes() {
-    let dir = TempDir::new("http-auth");
-    let wasm_path = dir.path().join("auth.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx.clone(), loader.clone());
-    let man = WasmPluginManifest::new("auth");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
+    let (_dir, _wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin("http-auth", "auth.wasm", "auth", HmrConfig::default(), &v_bytes("v1", 1, b"e1"), None).await;
 
     // 1. Empty token control rejects client.js (GET/HEAD), events, and reload with 401.
     let empty_ctrl = HmrHttpControl::with_token(hmr.clone(), "");
@@ -565,36 +511,6 @@ mod hmr_integration {
   }
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn loopback_security_obfuscated_ips_referer_and_sec_fetch_site() {
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::with_defaults(ctx, loader);
-    let ctrl = HmrHttpControl::new(hmr);
-    let client = HmrTestClient::new(&ctrl);
-
-    // Obfuscated IPs, port 0, backslashes, userinfo prefixes in Host.
-    for bad_host in ["2130706433", "0x7f000001", "[::ffff:127.0.0.1]", "[0:0:0:0:0:0:0:1]", "localhost:0", "localhost\\evil", "user@localhost:3000", "@localhost:3000"] {
-      assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", bad_host)], &[]).await.status, 403, "host {bad_host:?} must be rejected");
-    }
-
-    // Obfuscated IPs, port 0, backslashes, userinfo, and trailing delimiters in Origin.
-    for bad_origin in [
-      "http://2130706433:3000", "http://0x7f000001:3000", "http://[::ffff:127.0.0.1]:3000", "http://[0:0:0:0:0:0:0:1]:3000", "http://localhost:0", "http://localhost\\evil.com",
-      "http://user:pass@localhost:3000", "http://@localhost:3000", "http://localhost:3000/", "http://localhost:", "http://localhost?", "http://localhost#",
-    ] {
-      assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("origin", bad_origin)], &[]).await.status, 403, "origin {bad_origin:?} must be rejected");
-    }
-
-    // Referer fallback accepted for sec-fetch-site: same-site when Origin is absent.
-    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-site"), ("referer", "http://localhost:5173/app/index.html?x=1")], &[]).await.status, 200);
-
-    // Duplicate or overlong sec-fetch-site headers rejected.
-    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", "same-origin"), ("sec-fetch-site", "same-origin")], &[]).await.status, 403);
-    let overlong_sfs = "a".repeat(33);
-    assert_eq!(client.send("GET", HMR_CLIENT_ROUTE, &[("host", "localhost:3000"), ("sec-fetch-site", &overlong_sfs)], &[]).await.status, 403);
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn signed_ml_dsa_65_reload_strict_and_tamper_rejection() {
     use cordis_integrity::MlDsa65Keypair;
     use cordis_integrity::TrustStore;
@@ -653,29 +569,15 @@ mod hmr_integration {
     assert_eq!(hmr.component_generation(&wasm_path).unwrap(), gen2);
 
     // 3. Uppercase .wasm.SIG sidecar change triggers watch_dir reload cleanly.
-    let fs = setup_local_fs();
     let mut rx = hmr.subscribe();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
-    wait_watcher_ready(&watcher).await;
+    let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
 
     // Update .wasm.sig for v3 AND touch an uppercase .wasm.SIG trigger file.
     sign_to(&wasm_v3, &sig_path);
-    let upper_sig = dir.path().join("signed.wasm.SIG");
-    sign_to(&wasm_v3, &upper_sig);
-    let ev_sig = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::Reloaded { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("receive signed watch_dir reload");
+    sign_to(&wasm_v3, &dir.path().join("signed.wasm.SIG"));
+    let ev_sig = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await;
     assert!(matches!(ev_sig, ReloadEvent::Reloaded { .. }));
-    let gen3 = hmr.component_generation(&wasm_path).unwrap();
-    assert_ne!(gen3, gen2);
+    assert_ne!(hmr.component_generation(&wasm_path).unwrap(), gen2);
     hmr.dispose();
   }
 
@@ -728,19 +630,9 @@ mod hmr_integration {
   async fn watcher_non_file_skip_custom_event_limits_concurrency_and_burst_debounce() {
     use cordis_fs::{Fs, FsProvider, MemoryFs};
 
-    let dir = TempDir::new("concurrency");
-    let wasm_path = dir.path().join("conc.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
+    let (dir, wasm_path, _ctx, _loader, hmr) =
+      setup_hmr_plugin("concurrency", "conc.wasm", "conc", HmrConfig { debounce: Duration::from_millis(80), ..Default::default() }, &v_bytes("v1", 1, b"e1"), None).await;
     let v2 = encode_postcard(&PluginVersion { version: "v2".into(), build: 2 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(80), ..Default::default() });
-    let man = WasmPluginManifest::new("conc");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
 
     // 1. publish_custom_event 128-byte name and 64 KiB payload limits.
     let max_name = "a".repeat(128);
@@ -788,25 +680,12 @@ mod hmr_integration {
     }
 
     // 4. Burst-write debounce coalescing.
-    let local_fs = setup_local_fs();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let local_watcher = hmr.watch_dir(&local_fs, dir_url).unwrap();
-    wait_watcher_ready(&local_watcher).await;
+    let (_local_fs, _local_watcher) = watch_ready(&hmr, dir.path()).await;
     let mut burst_rx = hmr.subscribe();
     for build in 10..15u32 {
-      let bytes = encode_postcard(&PluginVersion { version: format!("v{build}"), build }).unwrap();
-      write_wasm_atomic(&wasm_path, &build_static_plugin_wasm(&bytes, b"eb"));
+      write_wasm_atomic(&wasm_path, &v_bytes(&format!("v{build}"), build, b"eb"));
     }
-    let first_reload = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = burst_rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::Reloaded { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("coalesced reload");
+    let first_reload = next_hmr_event(&mut burst_rx, |e| matches!(e, ReloadEvent::Reloaded { .. })).await;
     assert!(matches!(first_reload, ReloadEvent::Reloaded { .. }));
     // No 5 separate reloads should fire; at most a single coalesced reload for the burst.
     let mut extra_reloads = 0usize;
@@ -824,23 +703,16 @@ mod hmr_integration {
   async fn wasm_hmr_continuous_writes_reload_within_max_wait() {
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    let dir = TempDir::new("hmr-max-wait");
-    let wasm_path = dir.path().join("plugin.wasm");
-    let v0 = encode_postcard(&PluginVersion { version: "v0".into(), build: 0 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v0, b"e0")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(160), max_wait: Duration::from_millis(320), ..Default::default() });
-    let man = WasmPluginManifest::new("starve-test");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
-
-    let fs = setup_local_fs();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
-    wait_watcher_ready(&watcher).await;
+    let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin(
+      "hmr-max-wait",
+      "plugin.wasm",
+      "starve-test",
+      HmrConfig { debounce: Duration::from_millis(160), max_wait: Duration::from_millis(320), ..Default::default() },
+      &v_bytes("v0", 0, b"e0"),
+      None,
+    )
+    .await;
+    let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
     let mut rx = hmr.subscribe();
 
     let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
@@ -889,31 +761,23 @@ mod hmr_integration {
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
   async fn wasm_hmr_burst_overflow_recovers_with_full_reload_and_plugin_sweep() {
-    let dir = TempDir::new("hmr-overflow");
-    let wasm_path = dir.path().join("plugin.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    let v2 = encode_postcard(&PluginVersion { version: "v2".into(), build: 2 }).unwrap();
-    std::fs::write(&wasm_path, build_static_plugin_wasm(&v1, b"e1")).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(80), max_wait: Duration::from_millis(250), max_pending: 2, channel_capacity: 4 });
-    let man = WasmPluginManifest::new("overflow-test");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    mount_comp(&ctx, comp).await;
-
-    let fs = setup_local_fs();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
-    wait_watcher_ready(&watcher).await;
+    let (dir, wasm_path, _ctx, _loader, hmr) = setup_hmr_plugin(
+      "hmr-overflow",
+      "plugin.wasm",
+      "overflow-test",
+      HmrConfig { debounce: Duration::from_millis(80), max_wait: Duration::from_millis(250), max_pending: 2, channel_capacity: 4 },
+      &v_bytes("v1", 1, b"e1"),
+      None,
+    )
+    .await;
+    let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
     let mut rx = hmr.subscribe();
 
     // Burst more distinct watched files than max_pending/channel_capacity and update plugin.wasm.
     for i in 0..10u32 {
       std::fs::write(dir.path().join(format!("style_{i}.css")), format!("body {{ z-index: {i}; }}")).unwrap();
     }
-    write_wasm_atomic(&wasm_path, &build_static_plugin_wasm(&v2, b"e2"));
+    write_wasm_atomic(&wasm_path, &v_bytes("v2", 2, b"e2"));
 
     let events = tokio::time::timeout(Duration::from_secs(5), async {
       let mut seen = Vec::new();
@@ -981,11 +845,8 @@ mod hmr_integration {
     let seeded = hmr.reload_path(&wasm_path).await;
     assert!(matches!(seeded, ReloadEvent::Reloaded { .. }));
 
-    let fs = setup_local_fs();
     let mut rx = hmr.subscribe();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
-    wait_watcher_ready(&watcher).await;
+    let (_fs, _watcher) = watch_ready(&hmr, dir.path()).await;
 
     // 1. Corrupting .wasm.sig while .wasm bytes remain identical must force re-verification and fail.
     let mut bad_sig = valid_sig.clone();
@@ -993,47 +854,17 @@ mod hmr_integration {
       *last ^= 0xff;
     }
     std::fs::write(&sig_path, &bad_sig).unwrap();
-    let ev_corrupt = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        match env.event {
-          ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. } => return env.event,
-          _ => {}
-        }
-      }
-    })
-    .await
-    .expect("receive event after .wasm.sig corruption");
+    let ev_corrupt = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. })).await;
     assert!(matches!(ev_corrupt, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "corrupted .wasm.sig must trigger Compile failure, got: {ev_corrupt:?}");
 
     // 2. Removing .wasm.sig while .wasm bytes remain identical must force re-verification and fail.
     std::fs::remove_file(&sig_path).unwrap();
-    let ev_removed = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        match env.event {
-          ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. } => return env.event,
-          _ => {}
-        }
-      }
-    })
-    .await
-    .expect("receive event after .wasm.sig removal");
+    let ev_removed = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Failed { .. } | ReloadEvent::Reloaded { .. })).await;
     assert!(matches!(ev_removed, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "removed .wasm.sig must trigger Compile failure, got: {ev_removed:?}");
 
     // 3. Restoring valid .wasm.sig while .wasm bytes remain identical must bypass digest skip and reload.
     std::fs::write(&sig_path, &valid_sig).unwrap();
-    let ev_restored = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        match env.event {
-          ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. } => return env.event,
-          _ => {}
-        }
-      }
-    })
-    .await
-    .expect("receive event after restoring valid .wasm.sig");
+    let ev_restored = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
     assert!(matches!(ev_restored, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "restoring valid .wasm.sig must force reload even with unchanged .wasm, got: {ev_restored:?}");
 
     hmr.dispose();
@@ -1127,39 +958,6 @@ mod hmr_integration {
     assert!(matches!(blake3_ev, ReloadEvent::Failed { error: ReloadError { phase: ReloadErrorPhase::Compile, .. }, .. }), "strict HMR must reject expected_blake3 mismatch, got: {blake3_ev:?}");
     assert_eq!(hmr.component_generation(&blake3_path).unwrap(), blake3_gen);
 
-    hmr.dispose();
-  }
-
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn register_seeds_initial_digest_and_skips_unchanged_watch_event() {
-    let dir = TempDir::new("initial-digest-skip");
-    let wasm_path = dir.path().join("seeded.wasm");
-    let v1 = encode_postcard(&PluginVersion { version: "v1".into(), build: 1 }).unwrap();
-    let wasm_v1 = build_static_plugin_wasm(&v1, b"ev1");
-    std::fs::write(&wasm_path, &wasm_v1).unwrap();
-
-    let ctx = Context::new();
-    let loader = test_loader();
-    let hmr = WasmHmr::new(ctx.clone(), loader.clone(), HmrConfig { debounce: Duration::from_millis(30), ..Default::default() });
-    let man = WasmPluginManifest::new("seeded");
-    let comp = load_comp(&loader, &wasm_path, &man, None).await;
-    hmr.register(&wasm_path, comp.clone(), man, None).unwrap();
-    let initial_gen = hmr.component_generation(&wasm_path).unwrap();
-    mount_comp(&ctx, comp).await;
-
-    let fs = setup_local_fs();
-    let mut rx = hmr.subscribe();
-    let dir_url = url::Url::from_directory_path(dir.path()).unwrap();
-    let watcher = hmr.watch_dir(&fs, dir_url).unwrap();
-    wait_watcher_ready(&watcher).await;
-
-    // Re-writing identical bytes immediately after register must skip without recompiling.
-    write_wasm_atomic(&wasm_path, &wasm_v1);
-    let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Skipped { .. } | ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
-    assert!(matches!(ev, ReloadEvent::Skipped { ref reason, .. } if reason.contains("digest unchanged")), "expected digest-unchanged skip on first watch event after register, got: {ev:?}");
-    assert_eq!(hmr.component_generation(&wasm_path).unwrap(), initial_gen);
-
-    watcher.dispose();
     hmr.dispose();
   }
 
@@ -1358,16 +1156,7 @@ mod hmr_integration {
     std::fs::write(&page_b, "<p>b2</p>").unwrap();
     std::fs::write(&page_c, "<p>c2</p>").unwrap();
 
-    let first_ev = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("receive coalesced FullReload");
+    let first_ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(matches!(first_ev, ReloadEvent::FullReload { .. }));
 
     // Coalescing check: all 3 rapid template edits across 3 attached caches must NOT emit 9 reloads;
@@ -1445,16 +1234,7 @@ mod hmr_integration {
     let mut rx = hmr.subscribe();
     std::fs::write(&page, "<p>v2</p>").unwrap();
 
-    let ev = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("receive FullReload for isolated & grouped templates");
+    let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(matches!(ev, ReloadEvent::FullReload { .. }));
     for svc in &initial_svcs {
       assert!(svc.get_by_path("page.cordis").is_none(), "expected isolated/grouped cache invalidation");
@@ -1498,16 +1278,7 @@ mod hmr_integration {
     while rx.try_recv().is_ok() {}
 
     std::fs::write(&page, "<p>v3</p>").unwrap();
-    let ev2 = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("receive FullReload for newly hot-reloaded TemplateService");
+    let ev2 = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(matches!(ev2, ReloadEvent::FullReload { .. }));
     assert!(new_svc.get_by_path("page.cordis").is_none(), "new TemplateService cache must invalidate");
     for old in &old_svcs {
@@ -1583,16 +1354,7 @@ mod hmr_integration {
 
     // 2. Editing pages/home.cordis under ancestor build/out/my-site MUST emit FullReload.
     std::fs::write(&home_tpl, "<p>home2</p>").unwrap();
-    let home_ev = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("template edit under ancestor build/out directories must emit FullReload");
+    let home_ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(matches!(home_ev, ReloadEvent::FullReload { .. }));
     assert!(svc.get_by_path("pages/home.cordis").is_none());
 
@@ -1874,16 +1636,7 @@ mod hmr_integration {
     decl_svc.register_template("page.cordis", "<p>v1</p>").unwrap();
 
     std::fs::write(&page, "<p>v2</p>").unwrap();
-    let ev = tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("declarative @cordisjs/hmr must invalidate @cordisjs/template cache on file change");
+    let ev = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(matches!(ev, ReloadEvent::FullReload { .. }));
     assert!(decl_svc.get_by_path("page.cordis").is_none());
 
@@ -1902,16 +1655,7 @@ mod hmr_integration {
     decl_svc.register_template("page.cordis", "<p>v2</p>").unwrap();
     while rx.try_recv().is_ok() {}
     std::fs::write(&page, "<p>v3</p>").unwrap();
-    tokio::time::timeout(Duration::from_secs(4), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::FullReload { .. }) {
-          return;
-        }
-      }
-    })
-    .await
-    .expect("active declarative template service still invalidates");
+    let _ = next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::FullReload { .. })).await;
     assert!(decl_svc.get_by_path("page.cordis").is_none());
     assert!(manual_svc.get_by_path("page.cordis").is_some(), "0 -> 1 -> 0 transition must remove and dispose template watcher");
 
@@ -2304,35 +2048,19 @@ mod cli_diagnostics_bridges_hmr {
     assert!(beta_p.manifest.allowed_events.contains("ev:beta"));
     rt_partial.shutdown().await;
 
-    // 3. Unmatched partial manifest fails closed at startup.
-    let man_other = dir.path().join("gamma.manifest.json");
-    std::fs::write(&man_other, r#"{"name":"gamma","allowed_events":["ev:gamma"]}"#).unwrap();
-    let cfg_unmatched = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_other.to_string_lossy().into_owned()]);
-    let err = match NativeRuntime::boot_with_env(&cfg_unmatched, &svc.logger("cordis"), Some(&penv)).await {
-      Ok(_) => panic!("unmatched manifest must fail"),
-      Err(e) => e,
-    };
-    assert!(err.to_string().contains("unmatched"), "got: {err}");
-
-    // 3b. Ambiguous positional unnamed manifest count fails closed at startup.
-    let man_unnamed = dir.path().join("unnamed.manifest.json");
-    std::fs::write(&man_unnamed, r#"{"name":"","allowed_events":["ev:anon"]}"#).unwrap();
-    let cfg_ambiguous = mk_cfg(vec![wasm_a.to_string_lossy().into_owned(), wasm_b.to_string_lossy().into_owned()], vec![man_unnamed.to_string_lossy().into_owned()]);
-    let err_amb = match NativeRuntime::boot_with_env(&cfg_ambiguous, &svc.logger("cordis"), Some(&penv)).await {
-      Ok(_) => panic!("ambiguous positional unnamed manifest must fail"),
-      Err(e) => e,
-    };
-    assert!(err_amb.to_string().contains("unmatched"), "got: {err_amb}");
-
-    // 4. Duplicate manifest names fail closed at startup.
-    let man_dup = dir.path().join("alpha_dup.manifest.json");
-    std::fs::write(&man_dup, r#"{"name":"alpha","allowed_events":["ev:alpha2"]}"#).unwrap();
-    let cfg_dup = mk_cfg(vec![wasm_a.to_string_lossy().into_owned()], vec![man_a.to_string_lossy().into_owned(), man_dup.to_string_lossy().into_owned()]);
-    let dup_err = match NativeRuntime::boot_with_env(&cfg_dup, &svc.logger("cordis"), Some(&penv)).await {
-      Ok(_) => panic!("duplicate manifest names must fail"),
-      Err(e) => e,
-    };
-    assert!(dup_err.to_string().contains("duplicate"), "got: {dup_err}");
+    // 3-4. Unmatched, ambiguous unnamed, and duplicate manifests fail closed at startup.
+    for (file, json, plugins, expected) in [
+      ("gamma.manifest.json", r#"{"name":"gamma","allowed_events":["ev:gamma"]}"#, vec![&wasm_a, &wasm_b], "unmatched"),
+      ("unnamed.manifest.json", r#"{"name":"","allowed_events":["ev:anon"]}"#, vec![&wasm_a, &wasm_b], "unmatched"),
+      ("alpha_dup.manifest.json", r#"{"name":"alpha","allowed_events":["ev:alpha2"]}"#, vec![&wasm_a], "duplicate"),
+    ] {
+      let mp = dir.path().join(file);
+      std::fs::write(&mp, json).unwrap();
+      let mans = if expected == "duplicate" { vec![man_a.to_string_lossy().into_owned(), mp.to_string_lossy().into_owned()] } else { vec![mp.to_string_lossy().into_owned()] };
+      let cfg = mk_cfg(plugins.into_iter().map(|p| p.to_string_lossy().into_owned()).collect(), mans);
+      let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.err().unwrap_or_else(|| panic!("{file} must fail"));
+      assert!(err.to_string().contains(expected), "expected {expected} for {file}, got: {err}");
+    }
 
     // 5. Same-stem plugins cannot reuse one manifest.
     let sub = dir.path().join("sub");
@@ -2721,16 +2449,7 @@ mod cli_diagnostics_bridges_hmr {
     m1_updated.limits = Some(cordis_package_wasm::WasmManifestLimits { max_payload_bytes: Some(256 * 1024), ..Default::default() });
     std::fs::write(&sidecar_path, encode_postcard(&m1_updated).unwrap()).unwrap();
 
-    let ev1 = tokio::time::timeout(Duration::from_secs(5), async {
-      loop {
-        let env = rx.recv().await.unwrap();
-        if matches!(env.event, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. }) {
-          return env.event;
-        }
-      }
-    })
-    .await
-    .expect("sidecar manifest update should trigger HMR reload");
+    let ev1 = crate::common::next_hmr_event(&mut rx, |e| matches!(e, ReloadEvent::Reloaded { .. } | ReloadEvent::Failed { .. })).await;
     assert!(matches!(ev1, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "got: {ev1:?}");
     assert_eq!(hmr.manifest(&wasm_path).unwrap().limits.as_ref().and_then(|l| l.max_payload_bytes), Some(256 * 1024));
 

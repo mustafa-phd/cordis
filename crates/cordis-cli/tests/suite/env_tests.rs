@@ -96,167 +96,82 @@ mod fs_reader {
   use crate::common::TempDir;
 
   #[test]
-  fn fs_file_reader_io_error_includes_resolved_path() {
-    let dir = TempDir::new("io-test");
-    let env_path = dir.join(".env");
-    // Invalid UTF-8 triggers an Io error on std::fs::read_to_string across all platforms.
-    std::fs::write(&env_path, [0xff, 0xfe]).unwrap();
-
-    let reader = FsFileReader::new(&dir);
-    let direct_err = reader.read_to_string("./.env").unwrap_err();
-    let cascade_err = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
-
-    let expected_path = dir.join("./.env").display().to_string();
-    assert!(matches!(direct_err, EnvError::Io(_)), "got: {direct_err:?}");
-    assert!(direct_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {direct_err}");
-    assert!(matches!(cascade_err, EnvError::Io(_)), "got: {cascade_err:?}");
-    assert!(cascade_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {cascade_err}");
-  }
-
-  #[cfg(unix)]
-  #[test]
-  fn fs_file_reader_permission_denied_includes_resolved_path() {
-    use std::os::unix::fs::symlink;
-
-    let root = TempDir::new("perm-test");
-    let base_dir = root.join("base");
-    std::fs::create_dir_all(&base_dir).unwrap();
-    let outside = root.join("outside.env");
-    std::fs::write(&outside, "SECRET=1\n").unwrap();
-    let env_local = base_dir.join(".env.local");
-    symlink(&outside, &env_local).unwrap();
-
-    let reader = FsFileReader::new(&base_dir);
-    let direct_err = reader.read_to_string("./.env.local").unwrap_err();
-    let cascade_err = load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err();
-
-    let expected_path = base_dir.join("./.env.local").display().to_string();
-    assert!(matches!(direct_err, EnvError::PermissionDenied(_)), "got: {direct_err:?}");
-    assert!(direct_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {direct_err}");
-    assert!(matches!(cascade_err, EnvError::PermissionDenied(_)), "got: {cascade_err:?}");
-    assert!(cascade_err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {cascade_err}");
-  }
-
-  #[test]
-  fn fs_file_reader_missing_explicit_env_file_returns_not_found_with_path() {
-    let dir = TempDir::new("missing-explicit");
-
-    let reader = FsFileReader::new(&dir);
-    let cfg = EnvConfig { env_file_path: vec![".env.does-not-exist".into()], ..Default::default() };
-    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-
-    let expected_path = dir.join(".env.does-not-exist").display().to_string();
-    assert_eq!(err, EnvError::NotFound(expected_path));
-  }
-
-  #[test]
-  fn fs_file_reader_rejects_parent_traversal_absolute_paths_and_nul_bytes() {
-    let root = TempDir::new("confinement");
-    let base_dir = root.join("base");
-    std::fs::create_dir_all(&base_dir).unwrap();
+  fn fs_file_reader_errors_bounds_and_confinement() {
+    let root = TempDir::new("fs-reader");
+    let base = root.join("base");
+    let nested = base.join("nested");
+    std::fs::create_dir_all(&nested).unwrap();
     let outside = root.join("outside.env");
     std::fs::write(&outside, "SECRET=outside\n").unwrap();
+    std::fs::write(nested.join("real.env"), "INSIDE=ok\n").unwrap();
 
-    let reader = FsFileReader::new(&base_dir);
-
-    for bad_path in ["../outside.env", "sub/../../outside.env", outside.to_str().unwrap(), ".env\0"] {
-      let err = reader.read_to_string(bad_path).unwrap_err();
-      assert!(matches!(err, EnvError::PermissionDenied(_)), "expected PermissionDenied for {bad_path:?}, got: {err:?}");
+    // Invalid UTF-8 triggers Io error containing resolved path (both direct and cascade).
+    std::fs::write(base.join(".env"), [0xff, 0xfe]).unwrap();
+    let reader = FsFileReader::new(&base);
+    let expected_env = base.join("./.env").display().to_string();
+    for err in [reader.read_to_string("./.env").unwrap_err(), load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err()] {
+      assert!(matches!(err, EnvError::Io(_)) && err.to_string().contains(&expected_env), "got: {err:?}");
     }
-  }
+    let _ = std::fs::remove_file(base.join(".env"));
 
-  #[cfg(unix)]
-  #[test]
-  fn fs_file_reader_rejects_escaping_and_in_tree_symlinks_fail_closed() {
-    use std::os::unix::fs::symlink;
+    // Missing explicit file returns NotFound with resolved path.
+    let missing_cfg = EnvConfig { env_file_path: vec![".env.does-not-exist".into()], ..Default::default() };
+    assert_eq!(load_env_with_config(&reader, &BTreeMap::new(), &missing_cfg).unwrap_err(), EnvError::NotFound(base.join(".env.does-not-exist").display().to_string()));
 
-    let root = TempDir::new("symlinks");
-    let base_dir = root.join("base");
-    let nested_dir = base_dir.join("nested");
-    std::fs::create_dir_all(&nested_dir).unwrap();
+    // Traversal, absolute path, and NUL byte fail closed with PermissionDenied.
+    for bad in ["../outside.env", "sub/../../outside.env", outside.to_str().unwrap(), ".env\0"] {
+      assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+    }
 
-    let outside_file = root.join("outside.env");
-    std::fs::write(&outside_file, "OUTSIDE=1\n").unwrap();
-    let escaping_link = base_dir.join(".env.escape");
-    symlink(&outside_file, &escaping_link).unwrap();
-
-    let inside_target = nested_dir.join("real.env");
-    std::fs::write(&inside_target, "INSIDE=ok\n").unwrap();
-    let inside_link = base_dir.join(".env.inside");
-    symlink(&inside_target, &inside_link).unwrap();
-
-    let reader = FsFileReader::new(&base_dir);
-
-    let escape_err = reader.read_to_string(".env.escape").unwrap_err();
-    assert!(matches!(escape_err, EnvError::PermissionDenied(_)), "expected PermissionDenied for escaping symlink, got: {escape_err:?}");
-    let expected_escape_path = base_dir.join(".env.escape").display().to_string();
-    assert!(escape_err.to_string().contains(&expected_escape_path), "expected path {expected_escape_path:?} in: {escape_err}");
-
-    let inside_err = reader.read_to_string(".env.inside").unwrap_err();
-    assert!(matches!(inside_err, EnvError::PermissionDenied(_)), "expected PermissionDenied for in-tree symlink (fail-closed O_NOFOLLOW), got: {inside_err:?}");
-    let expected_inside_path = base_dir.join(".env.inside").display().to_string();
-    assert!(inside_err.to_string().contains(&expected_inside_path), "expected path {expected_inside_path:?} in: {inside_err}");
-
-    let nested_content = reader.read_to_string("nested/real.env").expect("regular nested file should be allowed");
-    assert_eq!(nested_content, "INSIDE=ok\n");
-  }
-
-  #[test]
-  fn fs_file_reader_enforces_max_bytes_limit() {
-    let dir = TempDir::new("max-bytes");
-    let exact = dir.join(".env.exact");
-    let oversized = dir.join(".env.oversized");
+    // Max-bytes boundary: exact succeeds, +1 fails with Io error containing resolved path.
     let exact_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 2));
-    let oversized_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1));
-    std::fs::write(&exact, &exact_body).unwrap();
-    std::fs::write(&oversized, &oversized_body).unwrap();
-
-    let reader = FsFileReader::new(&dir);
-
+    let over_body = format!("A={}", "x".repeat(DEFAULT_MAX_ENV_FILE_BYTES - 1));
+    std::fs::write(base.join(".env.exact"), &exact_body).unwrap();
+    std::fs::write(base.join(".env.oversized"), &over_body).unwrap();
     assert_eq!(reader.read_to_string(".env.exact").unwrap(), exact_body);
+    let over_err = reader.read_to_string(".env.oversized").unwrap_err();
+    assert!(matches!(over_err, EnvError::Io(_)) && over_err.to_string().contains(&base.join(".env.oversized").display().to_string()));
 
-    let err = reader.read_to_string(".env.oversized").unwrap_err();
-    assert!(matches!(err, EnvError::Io(_)), "expected Io error for oversized file, got: {err:?}");
-    let expected_path = dir.join(".env.oversized").display().to_string();
-    assert!(err.to_string().contains(&expected_path), "expected path {expected_path:?} in: {err}");
-  }
+    // Directory target fails with Io; regular nested file succeeds.
+    assert!(matches!(reader.read_to_string("nested"), Err(EnvError::Io(_))));
+    assert_eq!(reader.read_to_string("nested/real.env").unwrap(), "INSIDE=ok\n");
 
-  #[test]
-  fn fs_file_reader_rejects_directory_target() {
-    let dir = TempDir::new("dir-target");
-    let subdir = dir.join("subdir");
-    std::fs::create_dir_all(&subdir).unwrap();
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::symlink;
+      // Escaping symlink (both direct and via cascade) and in-tree symlink fail closed with PermissionDenied.
+      symlink(&outside, base.join(".env.local")).unwrap();
+      let exp_local = base.join("./.env.local").display().to_string();
+      for err in [reader.read_to_string("./.env.local").unwrap_err(), load_env_with_config(&reader, &BTreeMap::new(), &EnvConfig::default()).unwrap_err()] {
+        assert!(matches!(err, EnvError::PermissionDenied(_)) && err.to_string().contains(&exp_local), "got: {err:?}");
+      }
+      symlink(nested.join("real.env"), base.join(".env.inside")).unwrap();
+      let inside_err = reader.read_to_string(".env.inside").unwrap_err();
+      assert!(matches!(inside_err, EnvError::PermissionDenied(_)) && inside_err.to_string().contains(&base.join(".env.inside").display().to_string()));
 
-    let reader = FsFileReader::new(&dir);
-    let err = reader.read_to_string("subdir").unwrap_err();
-    assert!(matches!(err, EnvError::Io(_)), "expected Io error for directory target, got: {err:?}");
-  }
-
-  #[cfg(unix)]
-  #[test]
-  fn fs_file_reader_rejects_fifo_target_without_blocking() {
-    let dir = TempDir::new("fifo-target");
-    let fifo_path = dir.join(".env.fifo");
-    let status = std::process::Command::new("mkfifo").arg(&fifo_path).status().expect("mkfifo should be available on unix");
-    assert!(status.success(), "mkfifo failed with status: {status}");
-
-    let reader = FsFileReader::new(&dir);
-    let err = reader.read_to_string(".env.fifo").unwrap_err();
-    assert!(matches!(err, EnvError::Io(_)), "expected Io error for FIFO target, got: {err:?}");
+      // FIFO target is rejected without blocking.
+      let fifo = base.join(".env.fifo");
+      assert!(std::process::Command::new("mkfifo").arg(&fifo).status().expect("mkfifo").success());
+      assert!(matches!(reader.read_to_string(".env.fifo"), Err(EnvError::Io(_))));
+    }
   }
 }
 
 mod loading {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_with_config, try_resolve_env_files};
+  use cordis_cli::cli::env::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_from_files, load_env_with_config, try_resolve_env_files};
 
   #[derive(Default)]
   struct MemReader(BTreeMap<String, String>);
 
   impl MemReader {
-    fn new() -> Self {
-      Self::default()
+    fn from_files(files: &[(&str, &str)]) -> Self {
+      let mut r = Self::default();
+      for (p, c) in files {
+        r.insert(*p, *c);
+      }
+      r
     }
 
     fn insert(&mut self, path: impl Into<String>, content: impl Into<String>) -> &mut Self {
@@ -273,156 +188,62 @@ mod loading {
     }
   }
 
+  fn bmap(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
+    pairs.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect()
+  }
+
   fn load_default(reader: &dyn FileReader, process_env: &BTreeMap<String, String>) -> Result<LoadedEnv, EnvError> {
     load_env_with_config(reader, process_env, &EnvConfig::default())
   }
 
   #[test]
-  fn loads_files_in_priority_order() {
-    let mut reader = MemReader::new();
-    reader
-      .insert(".env", "CORDIS_ENV_A=env\nCORDIS_ENV_B=env\nCORDIS_ENV_C=env\n")
-      .insert(".env.local", "CORDIS_ENV_B=local\nCORDIS_ENV_C=local\n")
-      .insert(".env.development.local", "CORDIS_ENV_C=mode-local\n");
+  fn cascade_priority_mode_process_precedence_and_sources() {
+    let empty = BTreeMap::new();
+    // Priority order: .env < .env.local < .env.<mode> < .env.<mode>.local.
+    let r = MemReader::from_files(&[
+      (".env", "A=1\nB=1\nC=1\nD=1\n"),
+      (".env.local", "B=2\nC=2\nD=2\n"),
+      (".env.development.local", "C=dev-local\n"),
+      (".env.production", "C=3\nD=3\n"),
+      (".env.production.local", "D=4\n"),
+    ]);
+    let dev = load_default(&r, &empty).unwrap();
+    assert_eq!((dev.env.get("A"), dev.env.get("B"), dev.env.get("C")), (Some("1"), Some("2"), Some("dev-local")));
+    let prod = load_default(&r, &bmap(&[("CORDIS_ENV", "production")])).unwrap();
+    assert_eq!((prod.env.get("A"), prod.env.get("B"), prod.env.get("C"), prod.env.get("D")), (Some("1"), Some("2"), Some("3"), Some("4")));
 
-    let process_env = BTreeMap::new();
-    let loaded = load_default(&reader, &process_env).expect("should load env");
-    assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some("env"));
-    assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("local"));
-    assert_eq!(loaded.env.get("CORDIS_ENV_C"), Some("mode-local"));
-  }
+    // NODE_ENV ignored; blank CORDIS_ENV falls back to development.
+    let blank = load_default(&r, &bmap(&[("NODE_ENV", "production"), ("CORDIS_ENV", "   ")])).unwrap();
+    assert_eq!((blank.env.get("C"), blank.env.get("D")), (Some("dev-local"), Some("2")));
 
-  #[test]
-  fn loads_mode_specific_env_between_local_and_mode_local() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "A=1\nB=1\nC=1\nD=1\n").insert(".env.local", "B=2\nC=2\nD=2\n").insert(".env.production", "C=3\nD=3\n").insert(".env.production.local", "D=4\n");
+    // Process env (including empty values) beats files, tracks sources independently, and never mutates std::env.
+    let mut r2 = MemReader::from_files(&[(".env", "CORDIS_RUST_ENV_A=env\nCORDIS_RUST_ENV_B=env\nCORDIS_RUST_ENV_EMPTY=from-dotenv\nURL=http://${HOST}/\n")]);
+    let penv = bmap(&[("CORDIS_RUST_ENV_B", "process"), ("CORDIS_RUST_ENV_EMPTY", ""), ("HOST", "localhost")]);
+    let loaded = load_default(&r2, &penv).unwrap();
+    assert_eq!(loaded.env.get("CORDIS_RUST_ENV_A"), Some("env"));
+    assert_eq!(loaded.env.get("CORDIS_RUST_ENV_B"), Some("process"));
+    assert_eq!(loaded.env.get("CORDIS_RUST_ENV_EMPTY"), Some(""));
+    assert_eq!(loaded.env.get("URL"), Some("http://localhost/"));
+    assert_eq!(loaded.sources.get("CORDIS_RUST_ENV_B"), Some(&EnvValueSource::ProcessEnv));
+    assert!(matches!(loaded.sources.get("CORDIS_RUST_ENV_A"), Some(EnvValueSource::File { .. })));
+    assert!(std::env::var("CORDIS_RUST_ENV_A").is_err());
 
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_ENV".into(), "production".into());
+    // Reloading updated files drops removed keys and reflects edits.
+    r2.insert(".env", "CORDIS_RUST_ENV_A=new\nZ_HOST=localhost\nA_URL=http://${Z_HOST}/\n");
+    let reloaded = load_default(&r2, &empty).unwrap();
+    assert_eq!((reloaded.env.get("CORDIS_RUST_ENV_A"), reloaded.env.get("CORDIS_RUST_ENV_B"), reloaded.env.get("A_URL")), (Some("new"), None, Some("http://localhost/")));
 
-    let loaded = load_default(&reader, &process_env).unwrap();
-    assert_eq!(loaded.env.get("A"), Some("1"));
-    assert_eq!(loaded.env.get("B"), Some("2"));
-    assert_eq!(loaded.env.get("C"), Some("3"));
-    assert_eq!(loaded.env.get("D"), Some("4"));
+    // Missing default cascade files succeed cleanly; non-NotFound errors propagate.
+    let missing = load_default(&MemReader::default(), &bmap(&[("CORDIS_ENV", "production"), ("APP_PORT", "8080")])).unwrap();
+    assert_eq!((missing.env.get("APP_PORT"), missing.file_keys.is_empty(), missing.diagnostics.is_empty()), (Some("8080"), true, true));
 
-    // NODE_ENV must not trigger mode-specific .env files; blank CORDIS_ENV falls back to development.
-    let mut node_only_env = BTreeMap::new();
-    node_only_env.insert("NODE_ENV".into(), "production".into());
-    node_only_env.insert("CORDIS_ENV".into(), "   ".into());
-    let loaded_dev = load_default(&reader, &node_only_env).unwrap();
-    assert_eq!(loaded_dev.env.get("A"), Some("1"));
-    assert_eq!(loaded_dev.env.get("B"), Some("2"));
-    assert_eq!(loaded_dev.env.get("C"), Some("2"));
-    assert_eq!(loaded_dev.env.get("D"), Some("2"));
-  }
-
-  #[test]
-  fn process_env_takes_precedence_over_files() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_ENV_A=env\nCORDIS_ENV_B=env\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_ENV_A".into(), "process".into());
-
-    let loaded = load_default(&reader, &process_env).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some("process"));
-    assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("env"));
-  }
-
-  #[test]
-  fn empty_process_env_takes_precedence_over_files() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_ENV_A=env\nCORDIS_ENV_B=env\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_ENV_A".into(), String::new());
-
-    let loaded = load_default(&reader, &process_env).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_ENV_A"), Some(""));
-    assert_eq!(loaded.env.get("CORDIS_ENV_B"), Some("env"));
-  }
-
-  #[test]
-  fn expands_reference_to_variable_declared_before() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_ENV_Z_HOST=localhost\nCORDIS_ENV_A_URL=http://${CORDIS_ENV_Z_HOST}/\n");
-
-    let loaded = load_default(&reader, &BTreeMap::new()).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_ENV_A_URL"), Some("http://localhost/"));
-  }
-
-  #[test]
-  fn expands_reference_to_process_env_variable() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_ENV_URL=http://${CORDIS_ENV_HOST}/\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_ENV_HOST".into(), "localhost".into());
-
-    let loaded = load_default(&reader, &process_env).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_ENV_URL"), Some("http://localhost/"));
-  }
-
-  #[test]
-  fn reloads_updated_files_on_restart() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_ENV_A=old\nCORDIS_ENV_B=old\n");
-
-    let first = load_default(&reader, &BTreeMap::new()).unwrap();
-    assert_eq!(first.env.get("CORDIS_ENV_A"), Some("old"));
-    assert_eq!(first.env.get("CORDIS_ENV_B"), Some("old"));
-
-    reader.insert(".env", "CORDIS_ENV_A=new\n");
-    let second = load_default(&reader, &BTreeMap::new()).unwrap();
-    assert_eq!(second.env.get("CORDIS_ENV_A"), Some("new"));
-    assert_eq!(second.env.get("CORDIS_ENV_B"), None);
-  }
-
-  #[test]
-  fn fails_on_error_other_than_not_found() {
     struct DeniedReader;
     impl FileReader for DeniedReader {
       fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
         if path == "./.env.local" { Err(EnvError::PermissionDenied(format!("cannot read {path}"))) } else { Err(EnvError::NotFound(path.to_string())) }
       }
     }
-
-    let err = load_default(&DeniedReader, &BTreeMap::new()).unwrap_err();
-    assert!(matches!(err, EnvError::PermissionDenied(_)));
-  }
-
-  #[test]
-  fn explicit_env_map_merges_dotenv_and_process_precedence_without_global_mutation() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_RUST_ENV_A=env\nCORDIS_RUST_ENV_B=env\nCORDIS_RUST_ENV_EMPTY=from-dotenv\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_RUST_ENV_B".into(), "process".into());
-    process_env.insert("CORDIS_RUST_ENV_EMPTY".into(), String::new());
-
-    let loaded = load_default(&reader, &process_env).unwrap();
-    let map = loaded.env.as_map();
-    assert_eq!(map.get("CORDIS_RUST_ENV_A").map(String::as_str), Some("env"));
-    assert_eq!(map.get("CORDIS_RUST_ENV_B").map(String::as_str), Some("process"));
-    assert_eq!(map.get("CORDIS_RUST_ENV_EMPTY").map(String::as_str), Some(""));
-    // Loading into an explicit EnvMap never mutates process-wide std::env.
-    assert!(std::env::var("CORDIS_RUST_ENV_A").is_err());
-  }
-
-  #[test]
-  fn explicit_env_map_tracks_file_and_process_sources_independently() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "CORDIS_RUST_ENV_OTHER=env\nCORDIS_RUST_ENV_PROC=env\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_RUST_ENV_PROC".into(), "override".into());
-
-    let loaded = load_default(&reader, &process_env).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_RUST_ENV_OTHER"), Some("env"));
-    assert_eq!(loaded.env.get("CORDIS_RUST_ENV_PROC"), Some("override"));
-    assert_eq!(loaded.sources.get("CORDIS_RUST_ENV_PROC"), Some(&EnvValueSource::ProcessEnv));
-    assert!(matches!(loaded.sources.get("CORDIS_RUST_ENV_OTHER"), Some(EnvValueSource::File { .. })));
+    assert!(matches!(load_default(&DeniedReader, &empty), Err(EnvError::PermissionDenied(_))));
   }
 
   #[test]
@@ -435,11 +256,9 @@ mod loading {
       process_env: BTreeMap<String, String>,
       expected: BTreeMap<String, String>,
     }
-
-    let raw = include_str!("../fixtures/env_expansion_parity.json");
-    let cases: Vec<FixtureCase> = serde_json::from_str(raw).unwrap();
+    let cases: Vec<FixtureCase> = serde_json::from_str(include_str!("../fixtures/env_expansion_parity.json")).unwrap();
     for case in cases {
-      let mut reader = MemReader::new();
+      let mut reader = MemReader::default();
       for (path, content) in case.files {
         reader.insert(path, content);
       }
@@ -449,195 +268,69 @@ mod loading {
   }
 
   #[test]
-  fn mode_and_env_dir_override_default_cascade() {
-    let mut reader = MemReader::new();
-    reader.insert("deploy/.env", "A=base\nB=base\n").insert("deploy/.env.staging", "B=staging\n").insert("deploy/.env.staging.local", "C=local\n");
+  fn env_dir_explicit_files_prefix_filtering_and_validation() {
+    let empty = BTreeMap::new();
+    let r = MemReader::from_files(&[
+      ("deploy/.env", "A=base\nB=base\n"),
+      ("deploy/.env.staging", "B=staging\n"),
+      ("deploy/.env.staging.local", "C=local\n"),
+      (".env", "INTERNAL_HOST=api.internal\nDATABASE_SECRET=super-secret\nPUBLIC_API_URL=https://${INTERNAL_HOST}/v1\nPUB_TAG=beta\nVITE_APP_NAME=cordis\nMALFORMED_LINE\n"),
+      ("config/base.env", "HOST=localhost\nPORT=3000\n"),
+      ("config/override.env", "PORT=8080\n"),
+    ]);
 
-    let cfg = EnvConfig { mode: Some("staging".into()), env_dir: Some("./deploy".into()), ..Default::default() };
+    // mode + env_dir override default cascade.
+    let dir_cfg = EnvConfig { mode: Some("staging".into()), env_dir: Some("./deploy".into()), ..Default::default() };
+    assert_eq!(try_resolve_env_files(&dir_cfg, &empty).unwrap(), vec!["./deploy/.env", "./deploy/.env.local", "./deploy/.env.staging", "./deploy/.env.staging.local"]);
+    let loaded = load_env_with_config(&r, &empty, &dir_cfg).unwrap();
+    assert_eq!((loaded.env.get("A"), loaded.env.get("B"), loaded.env.get("C")), (Some("base"), Some("staging"), Some("local")));
 
-    let files = try_resolve_env_files(&cfg, &BTreeMap::new()).unwrap();
-    assert_eq!(files, vec!["./deploy/.env", "./deploy/.env.local", "./deploy/.env.staging", "./deploy/.env.staging.local",]);
+    // explicit env_file_path replaces default cascade; missing or whitespace-only fails.
+    let exp_cfg = EnvConfig { env_file_path: vec!["config/base.env".into(), "config/override.env".into()], ..Default::default() };
+    let exp_loaded = load_env_with_config(&r, &empty, &exp_cfg).unwrap();
+    assert_eq!((exp_loaded.env.get("INTERNAL_HOST"), exp_loaded.env.get("HOST"), exp_loaded.env.get("PORT")), (None, Some("localhost"), Some("8080")));
 
-    let loaded = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap();
-    assert_eq!(loaded.env.get("A"), Some("base"));
-    assert_eq!(loaded.env.get("B"), Some("staging"));
-    assert_eq!(loaded.env.get("C"), Some("local"));
-  }
-
-  #[test]
-  fn explicit_env_file_path_replaces_default_cascade() {
-    let mut reader = MemReader::new();
-    reader.insert(".env", "IGNORED=1\n").insert("config/base.env", "HOST=localhost\nPORT=3000\n").insert("config/override.env", "PORT=8080\n");
-
-    let cfg = EnvConfig { env_file_path: vec!["config/base.env".into(), "config/override.env".into()], ..Default::default() };
-
-    let loaded = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap();
-    assert_eq!(loaded.env.get("IGNORED"), None);
-    assert_eq!(loaded.env.get("HOST"), Some("localhost"));
-    assert_eq!(loaded.env.get("PORT"), Some("8080"));
-  }
-
-  #[test]
-  fn env_prefix_filters_secrets_after_expansion_and_ignores_empty_prefixes() {
-    let mut reader = MemReader::new();
-    reader.insert(
-      ".env", "\
-INTERNAL_HOST=api.internal
-DATABASE_SECRET=super-secret-db-password
-PUBLIC_API_URL=https://${INTERNAL_HOST}/v1
-PUB_TAG=beta
-VITE_APP_NAME=cordis
-MALFORMED_LINE_WITHOUT_EQUALS
-",
+    assert_eq!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: vec![".env.staging".into()], ..Default::default() }).unwrap_err(), EnvError::NotFound(".env.staging".into()));
+    assert_eq!(
+      load_env_with_config(&r, &empty, &EnvConfig { env_dir: Some("./deploy".into()), env_file_path: vec!["missing.env".into()], ..Default::default() }).unwrap_err(),
+      EnvError::NotFound("./deploy/missing.env".into())
     );
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("AWS_SECRET_ACCESS_KEY".into(), "aws-secret".into());
-    process_env.insert("VITE_MODE".into(), "sandbox".into());
-
-    // Empty prefix in list must be ignored so it cannot bypass filtering.
-    let cfg = EnvConfig { env_prefix: vec!["".into(), "PUBLIC_".into(), "PUB_".into(), "VITE_".into()], ..Default::default() };
-
-    let loaded = load_env_with_config(&reader, &process_env, &cfg).unwrap();
-
-    // Prefixed keys are exposed, including values expanded from unprefixed internal keys.
-    assert_eq!(loaded.env.get("PUBLIC_API_URL"), Some("https://api.internal/v1"));
-    assert_eq!(loaded.env.get("PUB_TAG"), Some("beta"));
-    assert_eq!(loaded.env.get("VITE_APP_NAME"), Some("cordis"));
-    assert_eq!(loaded.env.get("VITE_MODE"), Some("sandbox"));
-
-    // Unprefixed secrets from both files and process_env are blocked.
-    assert_eq!(loaded.env.get("INTERNAL_HOST"), None);
-    assert_eq!(loaded.env.get("DATABASE_SECRET"), None);
-    assert_eq!(loaded.env.get("AWS_SECRET_ACCESS_KEY"), None);
-
-    // file_keys is also filtered to matching prefixes.
-    assert_eq!(loaded.file_keys, vec!["PUBLIC_API_URL".to_string(), "PUB_TAG".to_string(), "VITE_APP_NAME".to_string(),]);
-
-    // Parse diagnostics are still collected from the loaded file.
-    assert_eq!(loaded.diagnostics.len(), 1);
-    assert_eq!(loaded.diagnostics[0].line, 6);
-    assert_eq!(loaded.diagnostics[0].kind, EnvParseDiagnosticKind::MissingSeparator);
-
-    // A non-empty env_prefix list containing only "" must expose nothing (no bypass).
-    let empty_only_cfg = EnvConfig { env_prefix: vec!["".into()], ..Default::default() };
-    let empty_only_loaded = load_env_with_config(&reader, &process_env, &empty_only_cfg).unwrap();
-    assert!(empty_only_loaded.env.is_empty());
-    assert!(empty_only_loaded.file_keys.is_empty());
-  }
-
-  #[test]
-  fn missing_explicit_env_file_path_returns_not_found() {
-    let reader = MemReader::new();
-    let cfg = EnvConfig { env_file_path: vec![".env.staging".into()], ..Default::default() };
-
-    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-    assert_eq!(err, EnvError::NotFound(".env.staging".into()));
-    assert!(err.to_string().contains(".env.staging"));
-
-    let dir_cfg = EnvConfig { env_dir: Some("./deploy".into()), env_file_path: vec!["missing.env".into()], ..Default::default() };
-    let dir_err = load_env_with_config(&reader, &BTreeMap::new(), &dir_cfg).unwrap_err();
-    assert_eq!(dir_err, EnvError::NotFound("./deploy/missing.env".into()));
-  }
-
-  #[test]
-  fn multiple_explicit_env_file_paths_fail_when_any_is_missing() {
-    let mut reader = MemReader::new();
-    reader.insert("config/base.env", "HOST=localhost\n");
-
-    let cfg_second_missing = EnvConfig { env_file_path: vec!["config/base.env".into(), "config/missing.env".into()], ..Default::default() };
-    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg_second_missing).unwrap_err();
-    assert_eq!(err, EnvError::NotFound("config/missing.env".into()));
-
-    let cfg_first_missing = EnvConfig { env_file_path: vec!["config/missing.env".into(), "config/base.env".into()], ..Default::default() };
-    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg_first_missing).unwrap_err();
-    assert_eq!(err, EnvError::NotFound("config/missing.env".into()));
-  }
-
-  #[test]
-  fn whitespace_only_explicit_env_file_path_returns_config_error() {
-    let reader = MemReader::new();
-    let cfg = EnvConfig { env_file_path: vec!["".into(), "   ".into(), "\t\n".into()], ..Default::default() };
-
-    let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-    assert!(matches!(err, EnvError::Config(ref msg) if !msg.is_empty()), "expected EnvError::Config, got: {err:?}");
-  }
-
-  #[test]
-  fn missing_default_cascade_files_succeed_cleanly() {
-    let reader = MemReader::new();
-    let mut process_env = BTreeMap::new();
-    process_env.insert("CORDIS_ENV".into(), "production".into());
-    process_env.insert("APP_PORT".into(), "8080".into());
-
-    let loaded = load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap();
-    assert_eq!(loaded.env.get("CORDIS_ENV"), Some("production"));
-    assert_eq!(loaded.env.get("APP_PORT"), Some("8080"));
-    assert!(loaded.file_keys.is_empty());
-    assert!(loaded.diagnostics.is_empty());
-  }
-
-  #[test]
-  fn load_env_with_config_rejects_unsafe_env_dir_paths() {
-    let reader = MemReader::new();
-    for bad_dir in ["../outside", "deploy/../../outside", "/etc", "deploy\\sub", "deploy\0bad"] {
-      let cfg = EnvConfig { env_dir: Some(bad_dir.into()), ..Default::default() };
-      let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-      assert!(matches!(err, EnvError::Config(_)), "expected EnvError::Config for env_dir={bad_dir:?}, got: {err:?}");
-      assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
+    for paths in [vec!["config/base.env".into(), "config/missing.env".into()], vec!["config/missing.env".into(), "config/base.env".into()]] {
+      assert_eq!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: paths, ..Default::default() }).unwrap_err(), EnvError::NotFound("config/missing.env".into()));
     }
-  }
+    assert!(matches!(load_env_with_config(&r, &empty, &EnvConfig { env_file_path: vec!["".into(), "   ".into(), "\t\n".into()], ..Default::default() }), Err(EnvError::Config(m)) if !m.is_empty()));
 
-  #[test]
-  fn load_env_with_config_rejects_unsafe_env_file_path() {
-    let reader = MemReader::new();
-    for bad_path in ["../secret.env", "config/../../secret.env", "/etc/passwd", "config\\secret.env", ".env\0bad"] {
-      let cfg = EnvConfig { env_file_path: vec![bad_path.into()], ..Default::default() };
-      let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-      assert!(matches!(err, EnvError::Config(_)), "expected EnvError::Config for env_file_path={bad_path:?}, got: {err:?}");
-      assert!(try_resolve_env_files(&cfg, &BTreeMap::new()).is_err());
+    // env_prefix filters after expansion, ignores empty prefixes, and preserves diagnostics.
+    let penv = bmap(&[("AWS_SECRET_ACCESS_KEY", "aws-secret"), ("VITE_MODE", "sandbox")]);
+    let pref = load_env_with_config(&r, &penv, &EnvConfig { env_prefix: vec!["".into(), "PUBLIC_".into(), "PUB_".into(), "VITE_".into()], ..Default::default() }).unwrap();
+    assert_eq!(pref.env.get("PUBLIC_API_URL"), Some("https://api.internal/v1"));
+    assert_eq!((pref.env.get("PUB_TAG"), pref.env.get("VITE_APP_NAME"), pref.env.get("VITE_MODE")), (Some("beta"), Some("cordis"), Some("sandbox")));
+    assert_eq!((pref.env.get("INTERNAL_HOST"), pref.env.get("DATABASE_SECRET"), pref.env.get("AWS_SECRET_ACCESS_KEY")), (None, None, None));
+    assert_eq!(pref.file_keys, vec!["PUBLIC_API_URL", "PUB_TAG", "VITE_APP_NAME"]);
+    assert_eq!((pref.diagnostics.len(), pref.diagnostics[0].line, pref.diagnostics[0].kind), (1, 6, EnvParseDiagnosticKind::MissingSeparator));
+    let empty_pref = load_env_with_config(&r, &penv, &EnvConfig { env_prefix: vec!["".into()], ..Default::default() }).unwrap();
+    assert!(empty_pref.env.is_empty() && empty_pref.file_keys.is_empty());
+
+    // Unsafe env_dir, env_file_path, and mode (config or CORDIS_ENV) all rejected with EnvError::Config.
+    for bad in ["../outside", "deploy/../../outside", "/etc", "deploy\\sub", "deploy\0bad"] {
+      let c1 = EnvConfig { env_dir: Some(bad.into()), ..Default::default() };
+      let c2 = EnvConfig { env_file_path: vec![bad.into()], ..Default::default() };
+      assert!(matches!(load_env_with_config(&r, &empty, &c1), Err(EnvError::Config(_))) && try_resolve_env_files(&c1, &empty).is_err());
+      assert!(matches!(load_env_with_config(&r, &empty, &c2), Err(EnvError::Config(_))) && try_resolve_env_files(&c2, &empty).is_err());
     }
-  }
-
-  #[test]
-  fn load_env_with_config_rejects_unsafe_mode_in_config_and_process_env() {
-    let reader = MemReader::new();
     for bad_mode in ["../evil", "prod/../../etc", "prod\\evil", "a..b", "prod\0evil"] {
-      let cfg = EnvConfig { mode: Some(bad_mode.into()), ..Default::default() };
-      let err = load_env_with_config(&reader, &BTreeMap::new(), &cfg).unwrap_err();
-      assert!(matches!(err, EnvError::Config(_)), "expected EnvError::Config for config.mode={bad_mode:?}, got: {err:?}");
-
-      let mut process_env = BTreeMap::new();
-      process_env.insert("CORDIS_ENV".into(), bad_mode.into());
-      let env_err = load_env_with_config(&reader, &process_env, &EnvConfig::default()).unwrap_err();
-      assert!(matches!(env_err, EnvError::Config(_)), "expected EnvError::Config for CORDIS_ENV={bad_mode:?}, got: {env_err:?}");
+      assert!(matches!(load_env_with_config(&r, &empty, &EnvConfig { mode: Some(bad_mode.into()), ..Default::default() }), Err(EnvError::Config(_))));
+      assert!(matches!(load_env_with_config(&r, &bmap(&[("CORDIS_ENV", bad_mode)]), &EnvConfig::default()), Err(EnvError::Config(_))));
     }
-  }
 
-  #[test]
-  fn load_env_from_files_supports_pre_resolved_paths_and_enforces_explicit_flag() {
-    let mut reader = MemReader::new();
-    reader.insert("/etc/cordis/base.env", "A=1\nB=base\n").insert("/run/secrets/override.env", "B=secret\nC=${A}-${B}\n");
-
-    let mut process_env = BTreeMap::new();
-    process_env.insert("PROC".into(), "yes".into());
-
-    let files = vec!["/etc/cordis/base.env".to_string(), "/run/secrets/override.env".to_string()];
-    let loaded = cordis_cli::cli::env::load_env_from_files(&reader, &process_env, &files, true, &EnvConfig::default()).expect("pre-resolved absolute paths should load via load_env_from_files");
-    assert_eq!(loaded.env.get("A"), Some("1"));
-    assert_eq!(loaded.env.get("B"), Some("secret"));
-    assert_eq!(loaded.env.get("C"), Some("1-secret"));
-    assert_eq!(loaded.env.get("PROC"), Some("yes"));
-    assert_eq!(loaded.sources.get("B"), Some(&EnvValueSource::File { file: "/run/secrets/override.env".into(), line: 1 }));
-
-    // Explicit mode rejects empty file list and missing files.
-    assert!(matches!(cordis_cli::cli::env::load_env_from_files(&reader, &process_env, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
-    assert!(matches!(cordis_cli::cli::env::load_env_from_files(&reader, &process_env, &["/missing.env".to_string()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
-
-    // Non-explicit mode skips missing files cleanly.
-    let cascade = cordis_cli::cli::env::load_env_from_files(&reader, &process_env, &["/missing.env".to_string(), "/etc/cordis/base.env".to_string()], false, &EnvConfig::default())
-      .expect("non-explicit mode should skip missing files");
-    assert_eq!(cascade.env.get("A"), Some("1"));
+    // load_env_from_files supports pre-resolved absolute paths and enforces explicit flag.
+    let r_abs = MemReader::from_files(&[("/etc/cordis/base.env", "A=1\nB=base\n"), ("/run/secrets/override.env", "B=secret\nC=${A}-${B}\n")]);
+    let abs_loaded = load_env_from_files(&r_abs, &bmap(&[("PROC", "yes")]), &["/etc/cordis/base.env".into(), "/run/secrets/override.env".into()], true, &EnvConfig::default()).unwrap();
+    assert_eq!((abs_loaded.env.get("A"), abs_loaded.env.get("B"), abs_loaded.env.get("C"), abs_loaded.env.get("PROC")), (Some("1"), Some("secret"), Some("1-secret"), Some("yes")));
+    assert_eq!(abs_loaded.sources.get("B"), Some(&EnvValueSource::File { file: "/run/secrets/override.env".into(), line: 1 }));
+    assert!(matches!(load_env_from_files(&r_abs, &empty, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
+    assert!(matches!(load_env_from_files(&r_abs, &empty, &["/missing.env".into()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
+    assert_eq!(load_env_from_files(&r_abs, &empty, &["/missing.env".into(), "/etc/cordis/base.env".into()], false, &EnvConfig::default()).unwrap().env.get("A"), Some("1"));
   }
 }
 
@@ -650,457 +343,298 @@ mod parser {
     items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
   }
 
-  #[test]
-  fn expand_env_linear_forward_chain_500_vars() {
-    let mut entries = Vec::with_capacity(500);
-    for i in 0..499 {
-      entries.push((format!("V{i}"), format!("${{V{}}}", i + 1)));
-    }
-    entries.push(("V499".to_string(), "leaf-value".to_string()));
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.len(), 500);
-
-    let tail_start = 499 - (MAX_EXPANSION_DEPTH - 1);
-    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("V250").map(String::as_str), Some(""));
-    assert_eq!(expanded.get(&format!("V{}", tail_start - 1)).map(String::as_str), Some(""));
-    assert_eq!(expanded.get(&format!("V{tail_start}")).map(String::as_str), Some("leaf-value"));
-    assert_eq!(expanded.get("V499").map(String::as_str), Some("leaf-value"));
-  }
-
-  #[test]
-  fn expand_env_fallback_diamond_22_levels() {
-    // Non-empty leaf.
-    let mut non_empty = Vec::with_capacity(23);
-    for i in 0..22 {
-      non_empty.push((format!("V{i}"), format!("${{V{}:-${{V{}}}}}", i + 1, i + 1)));
-    }
-    non_empty.push(("V22".to_string(), "ok".to_string()));
-
-    let expanded = expand_env(&non_empty, &BTreeMap::new());
-    assert_eq!(expanded.get("V0").map(String::as_str), Some("ok"));
-
-    // Empty leaf forces both branches of `:-` at every level (2^22 paths without memoization).
-    let mut empty_leaf = Vec::with_capacity(24);
-    empty_leaf.push(("ROOT".to_string(), "${V0:-resolved}".to_string()));
-    for i in 0..22 {
-      empty_leaf.push((format!("V{i}"), format!("${{V{}:-${{V{}}}}}", i + 1, i + 1)));
-    }
-    empty_leaf.push(("V22".to_string(), String::new()));
-
-    let expanded = expand_env(&empty_leaf, &BTreeMap::new());
-    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("ROOT").map(String::as_str), Some("resolved"));
-  }
-
-  #[test]
-  fn expand_env_concatenation_bomb_is_capped_and_utf8_safe() {
-    // 30-level doubling chain would produce 4 * 2^30 = 4 GiB without the cap.
-    let mut entries = Vec::with_capacity(31);
-    for i in 0..30 {
-      entries.push((format!("V{i}"), format!("${{V{}}}${{V{}}}", i + 1, i + 1)));
-    }
-    entries.push(("V30".to_string(), "abcd".to_string()));
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    let v0 = expanded.get("V0").expect("V0 should exist");
-    assert_eq!(v0.len(), MAX_EXPANDED_VALUE_BYTES);
-    assert!(v0.starts_with("abcdabcd"));
-
-    // Multi-byte UTF-8 seed (7 bytes: 4 + 2 + 1) ensures truncation stays on a char boundary.
-    let mut utf8_entries = Vec::with_capacity(21);
-    for i in 0..20 {
-      utf8_entries.push((format!("U{i}"), format!("${{U{}}}${{U{}}}", i + 1, i + 1)));
-    }
-    utf8_entries.push(("U20".to_string(), "🦀éa".to_string()));
-
-    let expanded_utf8 = expand_env(&utf8_entries, &BTreeMap::new());
-    let u0 = expanded_utf8.get("U0").expect("U0 should exist");
-    assert!(u0.len() <= MAX_EXPANDED_VALUE_BYTES);
-    assert!(u0.len() >= MAX_EXPANDED_VALUE_BYTES - 3);
-    assert!(u0.starts_with("🦀éa🦀éa"));
-  }
-
-  #[test]
-  fn expand_env_cyclic_references_and_cycle_tainting() {
-    // Self-cycle.
-    let self_cycle = expand_env(&pairs(&[("SELF", "s:${SELF}")]), &BTreeMap::new());
-    assert_eq!(self_cycle.get("SELF").map(String::as_str), Some("s:"));
-
-    // Direct 2-node cycle: B must not cache its cycle-tainted value "b:" from A's DFS.
-    let two_cycle = expand_env(&pairs(&[("A", "a:${B}"), ("B", "b:${A}")]), &BTreeMap::new());
-    assert_eq!(two_cycle.get("A").map(String::as_str), Some("a:b:"));
-    assert_eq!(two_cycle.get("B").map(String::as_str), Some("b:a:b:"));
-
-    // Tail leading into a cycle.
-    let tail_cycle = expand_env(&pairs(&[("X", "x:${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &BTreeMap::new());
-    assert_eq!(tail_cycle.get("X").map(String::as_str), Some("x:a:b:"));
-    assert_eq!(tail_cycle.get("A").map(String::as_str), Some("a:b:"));
-    assert_eq!(tail_cycle.get("B").map(String::as_str), Some("b:a:b:"));
-
-    // Entry point referencing both nodes of a cycle in one expression.
-    let multi_entry = expand_env(&pairs(&[("C", "${A}|${B}"), ("A", "a:${B}"), ("B", "b:${A}")]), &BTreeMap::new());
-    assert_eq!(multi_entry.get("C").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(multi_entry.get("A").map(String::as_str), Some("a:b:"));
-    assert_eq!(multi_entry.get("B").map(String::as_str), Some("b:a:b:"));
-  }
-
-  #[test]
-  fn expand_env_escaped_dollar_and_utf8_literals() {
-    let entries = pairs(&[
-      ("FOO", "bar"),
-      ("ESC_VAR", r"\$FOO"),
-      ("ESC_BRACED", r"\${FOO}"),
-      ("MIXED", r"pre_\$FOO_${FOO}_$FOO-post"),
-      ("ESC_IN_FALLBACK", r"${UNSET:-\$literal}"),
-      ("LITERAL_DOLLAR", "cost=$1 end=$ unclosed=${FOO"),
-      ("UTF8", "héllo_${FOO}_🦀_$FOO"),
-    ]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("ESC_VAR").map(String::as_str), Some("$FOO"));
-    assert_eq!(expanded.get("ESC_BRACED").map(String::as_str), Some("${FOO}"));
-    assert_eq!(expanded.get("MIXED").map(String::as_str), Some("pre_$FOO_bar_bar-post"));
-    assert_eq!(expanded.get("ESC_IN_FALLBACK").map(String::as_str), Some("$literal"));
-    assert_eq!(expanded.get("LITERAL_DOLLAR").map(String::as_str), Some("cost=$1 end=$ unclosed=${FOO"));
-    assert_eq!(expanded.get("UTF8").map(String::as_str), Some("héllo_bar_🦀_bar"));
-  }
-
-  #[test]
-  fn expand_env_braced_operators_all_four() {
-    let entries = pairs(&[
-      ("SET", "val"),
-      ("EMPTY", ""),
-      // `:-` default when unset or empty
-      ("COLON_DASH_SET", "${SET:-def}"),
-      ("COLON_DASH_EMPTY", "${EMPTY:-def}"),
-      ("COLON_DASH_UNSET", "${UNSET:-def}"),
-      // `-` default only when unset
-      ("DASH_SET", "${SET-def}"),
-      ("DASH_EMPTY", "${EMPTY-def}"),
-      ("DASH_UNSET", "${UNSET-def}"),
-      // `:+` alternate when set and non-empty
-      ("COLON_PLUS_SET", "${SET:+alt}"),
-      ("COLON_PLUS_EMPTY", "${EMPTY:+alt}"),
-      ("COLON_PLUS_UNSET", "${UNSET:+alt}"),
-      // `+` alternate when set (even if empty)
-      ("PLUS_SET", "${SET+alt}"),
-      ("PLUS_EMPTY", "${EMPTY+alt}"),
-      ("PLUS_UNSET", "${UNSET+alt}"),
-      // Nested fallback
-      ("NESTED", "${UNSET:-${EMPTY:-nested_default}}"),
-    ]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("COLON_DASH_SET").map(String::as_str), Some("val"));
-    assert_eq!(expanded.get("COLON_DASH_EMPTY").map(String::as_str), Some("def"));
-    assert_eq!(expanded.get("COLON_DASH_UNSET").map(String::as_str), Some("def"));
-    assert_eq!(expanded.get("DASH_SET").map(String::as_str), Some("val"));
-    assert_eq!(expanded.get("DASH_EMPTY").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("DASH_UNSET").map(String::as_str), Some("def"));
-    assert_eq!(expanded.get("COLON_PLUS_SET").map(String::as_str), Some("alt"));
-    assert_eq!(expanded.get("COLON_PLUS_EMPTY").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("COLON_PLUS_UNSET").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("PLUS_SET").map(String::as_str), Some("alt"));
-    assert_eq!(expanded.get("PLUS_EMPTY").map(String::as_str), Some("alt"));
-    assert_eq!(expanded.get("PLUS_UNSET").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("NESTED").map(String::as_str), Some("nested_default"));
-  }
-
-  #[test]
-  fn expand_env_process_env_precedence_empty_and_non_empty() {
-    let mut process_env = BTreeMap::new();
-    process_env.insert("P_NONEMPTY".to_string(), "from_proc".to_string());
-    process_env.insert("P_EMPTY".to_string(), String::new());
-    process_env.insert("ONLY_PROC_EMPTY".to_string(), String::new());
-
-    let entries = pairs(&[
-      ("REF_NONEMPTY_BEFORE", "${P_NONEMPTY}"),
-      ("REF_EMPTY_BEFORE", "${P_EMPTY:-fallback}"),
-      ("P_NONEMPTY", "from_file"),
-      ("P_EMPTY", "from_file"),
-      ("REF_NONEMPTY_AFTER", "${P_NONEMPTY}"),
-      ("REF_EMPTY_AFTER", "${P_EMPTY:-fallback}"),
-      ("PROC_EMPTY_COLON_DASH", "${ONLY_PROC_EMPTY:-def}"),
-      ("PROC_EMPTY_DASH", "${ONLY_PROC_EMPTY-def}"),
-      ("PROC_EMPTY_COLON_PLUS", "${ONLY_PROC_EMPTY:+alt}"),
-      ("PROC_EMPTY_PLUS", "${ONLY_PROC_EMPTY+alt}"),
-    ]);
-
-    let expanded = expand_env(&entries, &process_env);
-    assert_eq!(expanded.get("P_NONEMPTY").map(String::as_str), Some("from_proc"));
-    assert_eq!(expanded.get("P_EMPTY").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("REF_NONEMPTY_BEFORE").map(String::as_str), Some("from_proc"));
-    assert_eq!(expanded.get("REF_NONEMPTY_AFTER").map(String::as_str), Some("from_proc"));
-    assert_eq!(expanded.get("REF_EMPTY_BEFORE").map(String::as_str), Some("fallback"));
-    assert_eq!(expanded.get("REF_EMPTY_AFTER").map(String::as_str), Some("from_file"));
-    assert_eq!(expanded.get("PROC_EMPTY_COLON_DASH").map(String::as_str), Some("def"));
-    assert_eq!(expanded.get("PROC_EMPTY_DASH").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("PROC_EMPTY_COLON_PLUS").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("PROC_EMPTY_PLUS").map(String::as_str), Some("alt"));
-  }
-
-  #[test]
-  fn expand_env_unmatched_open_brace_burst() {
-    let burst = "${A".repeat(8_000);
-    let burst_with_tail = format!("{}${{A}}", "${A".repeat(4_000));
-    let entries = pairs(&[("A", "x"), ("BURST", &burst), ("BURST_TAIL", &burst_with_tail)]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("BURST").map(String::as_str), Some(burst.as_str()));
-    assert_eq!(expanded.get("BURST_TAIL").map(String::as_str), Some(format!("{}x", "${A".repeat(4_000)).as_str()));
-  }
-
-  #[test]
-  fn expand_env_mixed_unmatched_outer_and_matched_inner_braces() {
-    let entries = pairs(&[
-      ("SET", "top"),
-      ("B", "ok"),
-      ("C", "yes"),
-      ("UNMATCHED_OUTER", "${A${B}"),
-      ("SANDWICH", "${A${B}${C"),
-      ("UNMATCHED_DEFAULT_HEADER", "${A:-${B}${C}"),
-      ("UNTAKEN_FALLBACK_THEN_NEXT", "${SET:-${B}}${C}"),
-      ("NESTED_UNTAKEN_THEN_NEXT", "${SET:-${U1:-${U2:-deep}}}${C}"),
-    ]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("UNMATCHED_OUTER").map(String::as_str), Some("${Aok"));
-    assert_eq!(expanded.get("SANDWICH").map(String::as_str), Some("${Aok${C"));
-    assert_eq!(expanded.get("UNMATCHED_DEFAULT_HEADER").map(String::as_str), Some("${A:-okyes"));
-    assert_eq!(expanded.get("UNTAKEN_FALLBACK_THEN_NEXT").map(String::as_str), Some("topyes"));
-    assert_eq!(expanded.get("NESTED_UNTAKEN_THEN_NEXT").map(String::as_str), Some("topyes"));
-  }
-
-  #[test]
-  fn expand_env_escaped_braces_and_backslashes() {
-    let entries = pairs(&[
-      ("FOO", "bar"),
-      ("DOUBLE_BS_BRACE", r"\\${FOO}"),
-      ("TRIPLE_BS_BRACE", r"\\\${FOO}"),
-      ("ESCAPED_CLOSE_MATCHED", r"${UNSET:-a\}}"),
-      ("ESCAPED_CLOSE_UNMATCHED", r"${UNSET:-a\}"),
-      ("ESCAPED_BS_BEFORE_CLOSE", r"${UNSET:-\\}"),
-      ("ESCAPED_DOLLAR_IN_FALLBACK", r"${UNSET:-\${FOO}}"),
-      ("DOUBLE_BS_IN_FALLBACK", r"${UNSET:-\\${FOO}}"),
-      ("ESCAPED_THEN_MATCHED", r"\${A}${FOO}"),
-      ("DOUBLE_BS_THEN_MATCHED", r"\\${A}${FOO}"),
-    ]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("DOUBLE_BS_BRACE").map(String::as_str), Some(r"\${FOO}"));
-    assert_eq!(expanded.get("TRIPLE_BS_BRACE").map(String::as_str), Some(r"\\${FOO}"));
-    assert_eq!(expanded.get("ESCAPED_CLOSE_MATCHED").map(String::as_str), Some(r"a\}"));
-    assert_eq!(expanded.get("ESCAPED_CLOSE_UNMATCHED").map(String::as_str), Some(r"${UNSET:-a\}"));
-    assert_eq!(expanded.get("ESCAPED_BS_BEFORE_CLOSE").map(String::as_str), Some(r"\\"));
-    assert_eq!(expanded.get("ESCAPED_DOLLAR_IN_FALLBACK").map(String::as_str), Some("${FOO}"));
-    assert_eq!(expanded.get("DOUBLE_BS_IN_FALLBACK").map(String::as_str), Some(r"\${FOO}"));
-    assert_eq!(expanded.get("ESCAPED_THEN_MATCHED").map(String::as_str), Some("${A}bar"));
-    assert_eq!(expanded.get("DOUBLE_BS_THEN_MATCHED").map(String::as_str), Some(r"\${A}bar"));
-  }
-
-  #[test]
-  fn expand_env_deeply_nested_fallbacks() {
-    const DEPTH: usize = 1_000;
-
-    let nested = build_nested_fallbacks("U", DEPTH, "leaf");
-    let untaken_with_tail = format!("${{SET:-{nested}}}${{TAIL}}");
-    let entries = pairs(&[("SET", "short_circuit"), ("TAIL", "_done"), ("DEEP", &nested), ("UNTAKEN_DEEP", &untaken_with_tail)]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("DEEP").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("UNTAKEN_DEEP").map(String::as_str), Some("short_circuit_done"));
-  }
-
-  #[test]
-  fn expand_env_linear_time_large_unmatched_and_nested_inputs() {
-    // Runs on the default thread stack now that recursion is bounded by MAX_EXPANSION_DEPTH.
-    let unmatched = "${A".repeat(16_000);
-    let nested = build_nested_fallbacks("N", 3_200, "resolved");
-
-    let entries = pairs(&[("UNMATCHED", &unmatched), ("NESTED", &nested)]);
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("UNMATCHED").map(String::as_str), Some(unmatched.as_str()));
-    assert_eq!(expanded.get("NESTED").map(String::as_str), Some(""));
+  fn get<'a>(m: &'a BTreeMap<String, String>, k: &str) -> Option<&'a str> {
+    m.get(k).map(String::as_str)
   }
 
   fn build_nested_fallbacks(prefix: &str, depth: usize, leaf: &str) -> String {
-    let mut nested = String::with_capacity(depth * (prefix.len() + 6) + leaf.len());
+    let mut s = String::with_capacity(depth * (prefix.len() + 6) + leaf.len());
     for i in 0..depth {
-      nested.push_str(&format!("${{{prefix}{i}:-"));
+      s.push_str(&format!("${{{prefix}{i}:-"));
     }
-    nested.push_str(leaf);
-    for _ in 0..depth {
-      nested.push('}');
-    }
-    nested
+    s.push_str(leaf);
+    s.extend(std::iter::repeat_n('}', depth));
+    s
   }
 
   #[test]
-  fn expand_env_nested_fallbacks_at_and_above_max_depth() {
-    assert_eq!(cordis_cli::cli::env::parser::MAX_EXPANSION_DEPTH, 64);
-    assert_eq!(cordis_cli::cli::env::parser::MAX_EXPANSION_DEPTH, 64);
+  fn expand_env_operators_escaping_and_process_env_precedence() {
+    let empty = BTreeMap::new();
+    // Escaped dollars, UTF-8 literals, and all four braced operators (:-, -, :+, +).
+    let ops = expand_env(
+      &pairs(&[
+        ("FOO", "bar"),
+        ("SET", "val"),
+        ("EMPTY", ""),
+        ("ESC_VAR", r"\$FOO"),
+        ("ESC_BRACED", r"\${FOO}"),
+        ("MIXED", r"pre_\$FOO_${FOO}_$FOO-post"),
+        ("ESC_IN_FALLBACK", r"${UNSET:-\$literal}"),
+        ("LITERAL_DOLLAR", "cost=$1 end=$ unclosed=${FOO"),
+        ("UTF8", "héllo_${FOO}_🦀_$FOO"),
+        ("CD_SET", "${SET:-def}"),
+        ("CD_EMPTY", "${EMPTY:-def}"),
+        ("CD_UNSET", "${UNSET:-def}"),
+        ("D_SET", "${SET-def}"),
+        ("D_EMPTY", "${EMPTY-def}"),
+        ("D_UNSET", "${UNSET-def}"),
+        ("CP_SET", "${SET:+alt}"),
+        ("CP_EMPTY", "${EMPTY:+alt}"),
+        ("CP_UNSET", "${UNSET:+alt}"),
+        ("P_SET", "${SET+alt}"),
+        ("P_EMPTY", "${EMPTY+alt}"),
+        ("P_UNSET", "${UNSET+alt}"),
+        ("NESTED", "${UNSET:-${EMPTY:-nested_default}}"),
+      ]),
+      &empty,
+    );
+    for (k, exp) in [
+      ("ESC_VAR", "$FOO"),
+      ("ESC_BRACED", "${FOO}"),
+      ("MIXED", "pre_$FOO_bar_bar-post"),
+      ("ESC_IN_FALLBACK", "$literal"),
+      ("LITERAL_DOLLAR", "cost=$1 end=$ unclosed=${FOO"),
+      ("UTF8", "héllo_bar_🦀_bar"),
+      ("CD_SET", "val"),
+      ("CD_EMPTY", "def"),
+      ("CD_UNSET", "def"),
+      ("D_SET", "val"),
+      ("D_EMPTY", ""),
+      ("D_UNSET", "def"),
+      ("CP_SET", "alt"),
+      ("CP_EMPTY", ""),
+      ("CP_UNSET", ""),
+      ("P_SET", "alt"),
+      ("P_EMPTY", "alt"),
+      ("P_UNSET", ""),
+      ("NESTED", "nested_default"),
+    ] {
+      assert_eq!(get(&ops, k), Some(exp), "key={k}");
+    }
 
-    let within_limit = build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf");
-    let at_limit = build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf");
-    let above_limit = build_nested_fallbacks("B", MAX_EXPANSION_DEPTH + 10, "leaf");
-    // References TAIL_VAR at depth == MAX_EXPANSION_DEPTH so TAIL_VAR hits the cutoff
-    // during DEEP_REF_TAIL expansion, verifying memoization is not poisoned for TAIL_VAR.
-    let deep_ref_tail = build_nested_fallbacks("T", MAX_EXPANSION_DEPTH - 1, "${TAIL_VAR}");
+    // Escaped braces/backslashes and mixed unmatched outer + matched inner braces.
+    let esc = expand_env(
+      &pairs(&[
+        ("FOO", "bar"),
+        ("SET", "top"),
+        ("B", "ok"),
+        ("C", "yes"),
+        ("DOUBLE_BS_BRACE", r"\\${FOO}"),
+        ("TRIPLE_BS_BRACE", r"\\\${FOO}"),
+        ("ESCAPED_CLOSE_MATCHED", r"${UNSET:-a\}}"),
+        ("ESCAPED_CLOSE_UNMATCHED", r"${UNSET:-a\}"),
+        ("ESCAPED_BS_BEFORE_CLOSE", r"${UNSET:-\\}"),
+        ("ESCAPED_DOLLAR_IN_FALLBACK", r"${UNSET:-\${FOO}}"),
+        ("DOUBLE_BS_IN_FALLBACK", r"${UNSET:-\\${FOO}}"),
+        ("ESCAPED_THEN_MATCHED", r"\${A}${FOO}"),
+        ("DOUBLE_BS_THEN_MATCHED", r"\\${A}${FOO}"),
+        ("UNMATCHED_OUTER", "${A${B}"),
+        ("SANDWICH", "${A${B}${C"),
+        ("UNMATCHED_DEFAULT_HEADER", "${A:-${B}${C}"),
+        ("UNTAKEN_FALLBACK_THEN_NEXT", "${SET:-${B}}${C}"),
+        ("NESTED_UNTAKEN_THEN_NEXT", "${SET:-${U1:-${U2:-deep}}}${C}"),
+      ]),
+      &empty,
+    );
+    for (k, exp) in [
+      ("DOUBLE_BS_BRACE", r"\${FOO}"),
+      ("TRIPLE_BS_BRACE", r"\\${FOO}"),
+      ("ESCAPED_CLOSE_MATCHED", r"a\}"),
+      ("ESCAPED_CLOSE_UNMATCHED", r"${UNSET:-a\}"),
+      ("ESCAPED_BS_BEFORE_CLOSE", r"\\"),
+      ("ESCAPED_DOLLAR_IN_FALLBACK", "${FOO}"),
+      ("DOUBLE_BS_IN_FALLBACK", r"\${FOO}"),
+      ("ESCAPED_THEN_MATCHED", "${A}bar"),
+      ("DOUBLE_BS_THEN_MATCHED", r"\${A}bar"),
+      ("UNMATCHED_OUTER", "${Aok"),
+      ("SANDWICH", "${Aok${C"),
+      ("UNMATCHED_DEFAULT_HEADER", "${A:-okyes"),
+      ("UNTAKEN_FALLBACK_THEN_NEXT", "topyes"),
+      ("NESTED_UNTAKEN_THEN_NEXT", "topyes"),
+    ] {
+      assert_eq!(get(&esc, k), Some(exp), "key={k}");
+    }
 
-    let entries = pairs(&[("WITHIN", &within_limit), ("AT_LIMIT", &at_limit), ("ABOVE_LIMIT", &above_limit), ("DEEP_REF_TAIL", &deep_ref_tail), ("TAIL_VAR", "tail_ok")]);
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("WITHIN").map(String::as_str), Some("leaf"));
-    assert_eq!(expanded.get("AT_LIMIT").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("ABOVE_LIMIT").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("DEEP_REF_TAIL").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("TAIL_VAR").map(String::as_str), Some("tail_ok"));
+    // Process env precedence for empty and non-empty values.
+    let penv = BTreeMap::from([("P_NONEMPTY".into(), "from_proc".into()), ("P_EMPTY".into(), String::new()), ("ONLY_PROC_EMPTY".into(), String::new())]);
+    let proc = expand_env(
+      &pairs(&[
+        ("REF_NONEMPTY_BEFORE", "${P_NONEMPTY}"),
+        ("REF_EMPTY_BEFORE", "${P_EMPTY:-fallback}"),
+        ("P_NONEMPTY", "from_file"),
+        ("P_EMPTY", "from_file"),
+        ("REF_NONEMPTY_AFTER", "${P_NONEMPTY}"),
+        ("REF_EMPTY_AFTER", "${P_EMPTY:-fallback}"),
+        ("PROC_EMPTY_CD", "${ONLY_PROC_EMPTY:-def}"),
+        ("PROC_EMPTY_D", "${ONLY_PROC_EMPTY-def}"),
+        ("PROC_EMPTY_CP", "${ONLY_PROC_EMPTY:+alt}"),
+        ("PROC_EMPTY_P", "${ONLY_PROC_EMPTY+alt}"),
+      ]),
+      &penv,
+    );
+    for (k, exp) in [
+      ("P_NONEMPTY", "from_proc"),
+      ("P_EMPTY", ""),
+      ("REF_NONEMPTY_BEFORE", "from_proc"),
+      ("REF_NONEMPTY_AFTER", "from_proc"),
+      ("REF_EMPTY_BEFORE", "fallback"),
+      ("REF_EMPTY_AFTER", "from_file"),
+      ("PROC_EMPTY_CD", "def"),
+      ("PROC_EMPTY_D", ""),
+      ("PROC_EMPTY_CP", ""),
+      ("PROC_EMPTY_P", "alt"),
+    ] {
+      assert_eq!(get(&proc, k), Some(exp), "key={k}");
+    }
   }
 
   #[test]
-  fn expand_env_acyclic_var_chain_at_and_above_max_depth() {
+  fn expand_env_depth_byte_caps_and_linear_complexity_bounds() {
+    let empty = BTreeMap::new();
+    assert_eq!(MAX_EXPANSION_DEPTH, 64);
+
+    // 500-var forward chain & MAX_EXPANSION_DEPTH + 11 unbraced chain.
+    let mut chain: Vec<_> = (0..499).map(|i| (format!("V{i}"), format!("${{V{}}}", i + 1))).collect();
+    chain.push(("V499".into(), "leaf-value".into()));
+    let exp = expand_env(&chain, &empty);
+    let tail = 499 - (MAX_EXPANSION_DEPTH - 1);
+    assert_eq!(
+      (exp.len(), get(&exp, "V0"), get(&exp, &format!("V{}", tail - 1)), get(&exp, &format!("V{tail}")), get(&exp, "V499")),
+      (500, Some(""), Some(""), Some("leaf-value"), Some("leaf-value"))
+    );
+
     let total = MAX_EXPANSION_DEPTH + 11;
-    let mut entries = Vec::with_capacity(total);
-    for i in 0..total - 1 {
-      entries.push((format!("V{i}"), format!("$V{}", i + 1)));
+    let mut uchain: Vec<_> = (0..total - 1).map(|i| (format!("V{i}"), format!("$V{}", i + 1))).collect();
+    uchain.push((format!("V{}", total - 1), "leaf".into()));
+    let uexp = expand_env(&uchain, &empty);
+    let utail = (total - 1) - (MAX_EXPANSION_DEPTH - 1);
+    assert_eq!((get(&uexp, "V0"), get(&uexp, &format!("V{}", utail - 1)), get(&uexp, &format!("V{utail}"))), (Some(""), Some(""), Some("leaf")));
+
+    // 22-level fallback diamond (non-empty and empty leaf).
+    let mut d_ok: Vec<_> = (0..22).map(|i| (format!("V{i}"), format!("${{V{}:-${{V{}}}}}", i + 1, i + 1))).collect();
+    d_ok.push(("V22".into(), "ok".into()));
+    assert_eq!(get(&expand_env(&d_ok, &empty), "V0"), Some("ok"));
+    let mut d_empty = vec![("ROOT".into(), "${V0:-resolved}".into())];
+    d_empty.extend((0..22).map(|i| (format!("V{i}"), format!("${{V{}:-${{V{}}}}}", i + 1, i + 1))));
+    d_empty.push(("V22".into(), String::new()));
+    let de = expand_env(&d_empty, &empty);
+    assert_eq!((get(&de, "V0"), get(&de, "ROOT")), (Some(""), Some("resolved")));
+
+    // Concatenation bomb (ASCII + multi-byte UTF-8) and 65-level acyclic diamond.
+    let mut bomb: Vec<_> = (0..30).map(|i| (format!("V{i}"), format!("${{V{}}}${{V{}}}", i + 1, i + 1))).collect();
+    bomb.push(("V30".into(), "abcd".into()));
+    let v0 = expand_env(&bomb, &empty).remove("V0").unwrap();
+    assert_eq!(v0.len(), MAX_EXPANDED_VALUE_BYTES);
+    assert!(v0.starts_with("abcdabcd"));
+
+    let mut ubomb: Vec<_> = (0..20).map(|i| (format!("U{i}"), format!("${{U{}}}${{U{}}}", i + 1, i + 1))).collect();
+    ubomb.push(("U20".into(), "🦀éa".into()));
+    let u0 = expand_env(&ubomb, &empty).remove("U0").unwrap();
+    assert!(u0.len() <= MAX_EXPANDED_VALUE_BYTES && u0.len() >= MAX_EXPANDED_VALUE_BYTES - 3 && u0.starts_with("🦀éa🦀éa"));
+
+    let mut d65: Vec<_> = (0..64).map(|i| (format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1))).collect();
+    d65.push(("V64".into(), "leaf".into()));
+    let d65_exp = expand_env(&d65, &empty);
+    assert_eq!((get(&d65_exp, "V0"), get(&d65_exp, "V64")), (Some(""), Some("leaf")));
+    assert_eq!(d65_exp.get("V1").unwrap().len(), MAX_EXPANDED_VALUE_BYTES);
+
+    // Large unmatched open-brace bursts and deeply nested fallbacks at/above MAX_EXPANSION_DEPTH.
+    let burst = "${A".repeat(16_000);
+    let burst_tail = format!("{}${{A}}", "${A".repeat(4_000));
+    let nested_1000 = build_nested_fallbacks("U", 1_000, "leaf");
+    let untaken_1000 = format!("${{SET:-{nested_1000}}}${{TAIL}}");
+    let nested_3200 = build_nested_fallbacks("N", 3_200, "resolved");
+    let within = build_nested_fallbacks("W", MAX_EXPANSION_DEPTH - 1, "leaf");
+    let at_lim = build_nested_fallbacks("A", MAX_EXPANSION_DEPTH, "leaf");
+    let above = build_nested_fallbacks("B", MAX_EXPANSION_DEPTH + 10, "leaf");
+    let deep_ref = build_nested_fallbacks("T", MAX_EXPANSION_DEPTH - 1, "${TAIL_VAR}");
+    let deep_sfx = format!("{}_suffix", build_nested_fallbacks("S", MAX_EXPANSION_DEPTH, "leaf"));
+    let deep_var_tail = format!("{}${{TAIL}}", build_nested_fallbacks("Q", MAX_EXPANSION_DEPTH + 5, "leaf"));
+    let mut big_entries = pairs(&[
+      ("A", "x"),
+      ("SET", "short_circuit"),
+      ("TAIL", "_done"),
+      ("BURST", &burst),
+      ("BURST_TAIL", &burst_tail),
+      ("DEEP", &nested_1000),
+      ("UNTAKEN_DEEP", &untaken_1000),
+      ("NESTED_3200", &nested_3200),
+      ("WITHIN", &within),
+      ("AT_LIMIT", &at_lim),
+      ("ABOVE_LIMIT", &above),
+      ("DEEP_REF_TAIL", &deep_ref),
+      ("TAIL_VAR", "tail_ok"),
+      ("DEEP_SFX", &deep_sfx),
+      ("DEEP_VAR_TAIL", &deep_var_tail),
+      ("BRACED_REF", "${DEEP_0}_suffix"),
+      ("UNBRACED_REF", "$DEEP_0-suffix"),
+    ]);
+    big_entries.extend((0..MAX_EXPANSION_DEPTH).map(|i| (format!("DEEP_{i}"), format!("$DEEP_{}", i + 1))));
+    big_entries.push((format!("DEEP_{MAX_EXPANSION_DEPTH}"), "leaf".into()));
+    let big = expand_env(&big_entries, &empty);
+    assert_eq!(get(&big, "BURST"), Some(burst.as_str()));
+    assert_eq!(get(&big, "BURST_TAIL"), Some(format!("{}x", "${A".repeat(4_000)).as_str()));
+    for (k, exp) in [
+      ("DEEP", ""),
+      ("UNTAKEN_DEEP", "short_circuit_done"),
+      ("NESTED_3200", ""),
+      ("WITHIN", "leaf"),
+      ("AT_LIMIT", ""),
+      ("ABOVE_LIMIT", ""),
+      ("DEEP_REF_TAIL", ""),
+      ("TAIL_VAR", "tail_ok"),
+      ("DEEP_SFX", "_suffix"),
+      ("DEEP_VAR_TAIL", "_done"),
+      ("BRACED_REF", "_suffix"),
+      ("UNBRACED_REF", "-suffix"),
+    ] {
+      assert_eq!(get(&big, k), Some(exp), "key={k}");
     }
-    entries.push((format!("V{}", total - 1), "leaf".to_string()));
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.len(), total);
-
-    // V{tail_start} is MAX_EXPANSION_DEPTH - 1 hops from the leaf (reaches leaf at depth 63).
-    let tail_start = (total - 1) - (MAX_EXPANSION_DEPTH - 1);
-    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
-    assert_eq!(expanded.get(&format!("V{}", tail_start - 1)).map(String::as_str), Some(""));
-    assert_eq!(expanded.get(&format!("V{tail_start}")).map(String::as_str), Some("leaf"));
-    assert_eq!(expanded.get(&format!("V{}", total - 1)).map(String::as_str), Some("leaf"));
   }
 
   #[test]
-  fn expand_env_acyclic_diamond_65_levels_bounded() {
-    let mut entries = Vec::with_capacity(65);
-    for i in 0..64 {
-      entries.push((format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1)));
-    }
-    entries.push(("V64".to_string(), "leaf".to_string()));
+  fn expand_env_cycles_tainting_and_inline_fallback_draining() {
+    let empty = BTreeMap::new();
+    assert_eq!(get(&expand_env(&pairs(&[("SELF", "s:${SELF}")]), &empty), "SELF"), Some("s:"));
 
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.len(), 65);
-    // V0 reaches V64 at depth 64 == MAX_EXPANSION_DEPTH, so V0 is depth-capped to empty.
-    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
-    // V1 reaches V64 at depth 63 < MAX_EXPANSION_DEPTH, doubling "leaf" up to the byte cap.
-    let v1 = expanded.get("V1").expect("V1 should exist");
-    assert_eq!(v1.len(), MAX_EXPANDED_VALUE_BYTES);
-    assert!(v1.starts_with("leafleaf"));
-    assert_eq!(expanded.get("V64").map(String::as_str), Some("leaf"));
-  }
+    let two = expand_env(&pairs(&[("A", "a:${B}"), ("B", "b:${A}")]), &empty);
+    assert_eq!((get(&two, "A"), get(&two, "B")), (Some("a:b:"), Some("b:a:b:")));
 
-  #[test]
-  fn expand_env_cyclic_diamond_36_levels_bounded() {
-    let mut entries = Vec::with_capacity(36);
-    for i in 0..35 {
-      entries.push((format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1)));
-    }
-    entries.push(("V35".to_string(), "$V0".to_string()));
+    let tail = expand_env(&pairs(&[("X", "x:${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
+    assert_eq!((get(&tail, "X"), get(&tail, "A"), get(&tail, "B")), (Some("x:a:b:"), Some("a:b:"), Some("b:a:b:")));
 
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.len(), 36);
-    assert_eq!(expanded.get("V0").map(String::as_str), Some(""));
-    assert_eq!(expanded.get("V35").map(String::as_str), Some(""));
-  }
+    let multi = expand_env(&pairs(&[("C", "${A}|${B}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
+    assert_eq!((get(&multi, "C"), get(&multi, "A"), get(&multi, "B")), (Some("a:b:|b:a:"), Some("a:b:"), Some("b:a:b:")));
 
-  #[test]
-  fn expand_env_multi_cycle_branching_graph_bounded_and_sound() {
-    // 24-node multi-cycle branching graph with overlapping forward and back edges.
-    const N: usize = 24;
-    let mut entries = Vec::with_capacity(N);
-    for i in 0..N {
-      let next1 = (i + 1) % N;
-      let next2 = (i + 2) % N;
-      let back = i / 2;
-      entries.push((format!("C{i}"), format!("$C{next1}$C{next2}$C{back}")));
+    let indirect = expand_env(&pairs(&[("ROOT", "${C}|${B}"), ("C", "${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &empty);
+    assert_eq!((get(&indirect, "ROOT"), get(&indirect, "C"), get(&indirect, "A"), get(&indirect, "B")), (Some("a:b:|b:a:"), Some("a:b:"), Some("a:b:"), Some("b:a:b:")));
+
+    // 36-level cyclic diamond and 24-node multi-cycle branching graph.
+    let mut cd36: Vec<_> = (0..35).map(|i| (format!("V{i}"), format!("$V{}$V{}", i + 1, i + 1))).collect();
+    cd36.push(("V35".into(), "$V0".into()));
+    let cd36_exp = expand_env(&cd36, &empty);
+    assert_eq!((cd36_exp.len(), get(&cd36_exp, "V0"), get(&cd36_exp, "V35")), (36, Some(""), Some("")));
+
+    let mc: Vec<_> = (0..24).map(|i| (format!("C{i}"), format!("$C{}$C{}$C{}", (i + 1) % 24, (i + 2) % 24, i / 2))).collect();
+    let mc_exp = expand_env(&mc, &empty);
+    assert!(mc_exp.len() == 24 && mc_exp.values().all(|v| v.len() <= MAX_EXPANDED_VALUE_BYTES));
+
+    // Inline fallback operators (`:-`, nested `:-`, `:+`, `+`, `-`) drain tainted buckets.
+    for case in [
+      vec![("ROOT", "${X:-${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")],
+      vec![("ROOT", "${X:-${Y:-${A}}}|${Z:-${B}}"), ("B", "b:${A}"), ("A", "a:${B}")],
+      vec![("SET", "1"), ("ROOT", "${SET:+${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")],
+      vec![("EMPTY", ""), ("ROOT", "${EMPTY+${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")],
+      vec![("ROOT", "${UNSET-${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")],
+    ] {
+      let m = expand_env(&pairs(&case), &empty);
+      assert_eq!((get(&m, "ROOT"), get(&m, "B"), get(&m, "A")), (Some("a:b:|b:a:"), Some("b:a:"), Some("a:b:a:")));
     }
 
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.len(), N);
-    for i in 0..N {
-      let val = expanded.get(&format!("C{i}")).expect("cycle node should exist");
-      assert!(val.len() <= MAX_EXPANDED_VALUE_BYTES);
-    }
-
-    // Indirect sibling cycle entry: ROOT references C -> A <-> B, then B directly.
-    // A's cached result under C must be invalidated when C unwinds so B does not read stale A.
-    let indirect = expand_env(&pairs(&[("ROOT", "${C}|${B}"), ("C", "${A}"), ("A", "a:${B}"), ("B", "b:${A}")]), &BTreeMap::new());
-    assert_eq!(indirect.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(indirect.get("C").map(String::as_str), Some("a:b:"));
-    assert_eq!(indirect.get("A").map(String::as_str), Some("a:b:"));
-    assert_eq!(indirect.get("B").map(String::as_str), Some("b:a:b:"));
-  }
-
-  #[test]
-  fn expand_env_preserves_trailing_suffix_after_deep_inline_fallback_and_refs() {
-    let deep_fallback = format!("{}_suffix", build_nested_fallbacks("U", MAX_EXPANSION_DEPTH, "leaf"));
-    let deep_fallback_var_tail = format!("{}${{TAIL}}", build_nested_fallbacks("W", MAX_EXPANSION_DEPTH + 5, "leaf"));
-
-    let mut entries = Vec::with_capacity(MAX_EXPANSION_DEPTH + 6);
-    entries.push(("TAIL".to_string(), "_tail".to_string()));
-    entries.push(("DEEP_FALLBACK".to_string(), deep_fallback));
-    entries.push(("DEEP_FALLBACK_TAIL".to_string(), deep_fallback_var_tail));
-    entries.push(("BRACED_REF".to_string(), "${DEEP_0}_suffix".to_string()));
-    entries.push(("UNBRACED_REF".to_string(), "$DEEP_0-suffix".to_string()));
-    for i in 0..MAX_EXPANSION_DEPTH {
-      entries.push((format!("DEEP_{i}"), format!("$DEEP_{}", i + 1)));
-    }
-    entries.push((format!("DEEP_{MAX_EXPANSION_DEPTH}"), "leaf".to_string()));
-
-    let expanded = expand_env(&entries, &BTreeMap::new());
-    assert_eq!(expanded.get("DEEP_FALLBACK").map(String::as_str), Some("_suffix"));
-    assert_eq!(expanded.get("DEEP_FALLBACK_TAIL").map(String::as_str), Some("_tail"));
-    assert_eq!(expanded.get("BRACED_REF").map(String::as_str), Some("_suffix"));
-    assert_eq!(expanded.get("UNBRACED_REF").map(String::as_str), Some("-suffix"));
-  }
-
-  #[test]
-  fn expand_env_inline_fallback_drains_tainted_bucket() {
-    // Inline fallback `:-` referencing cycle entry A must drain tainted_buckets[depth + 1]
-    // before sibling B is expanded so B does not read stale (A, 2) or poison ctx.memo.
-    let direct = expand_env(&pairs(&[("ROOT", "${X:-${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(direct.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(direct.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(direct.get("A").map(String::as_str), Some("a:b:a:"));
-
-    // Nested inline fallbacks with the same cycle.
-    let nested = expand_env(&pairs(&[("ROOT", "${X:-${Y:-${A}}}|${Z:-${B}}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(nested.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(nested.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(nested.get("A").map(String::as_str), Some("a:b:a:"));
-
-    // Alternate operators (`:+`, `+`, `-`) with the same cycle.
-    let colon_plus = expand_env(&pairs(&[("SET", "1"), ("ROOT", "${SET:+${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(colon_plus.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(colon_plus.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(colon_plus.get("A").map(String::as_str), Some("a:b:a:"));
-
-    let plus = expand_env(&pairs(&[("EMPTY", ""), ("ROOT", "${EMPTY+${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(plus.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(plus.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(plus.get("A").map(String::as_str), Some("a:b:a:"));
-
-    let dash = expand_env(&pairs(&[("ROOT", "${UNSET-${A}}|${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(dash.get("ROOT").map(String::as_str), Some("a:b:|b:a:"));
-    assert_eq!(dash.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(dash.get("A").map(String::as_str), Some("a:b:a:"));
-
-    // Byte-capped fallback exit must still drain tainted entries before returning.
+    // Byte-capped fallback exit still drains tainted entries.
     let big = "x".repeat(MAX_EXPANDED_VALUE_BYTES);
-    let byte_capped = expand_env(&pairs(&[("BIG", &big), ("ROOT", "${M:+ok}|${C}"), ("M", "${X:-${A}${BIG}}"), ("C", "${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &BTreeMap::new());
-    assert_eq!(byte_capped.get("ROOT").map(String::as_str), Some("ok|b:a:"));
-    assert_eq!(byte_capped.get("C").map(String::as_str), Some("b:a:"));
-    assert_eq!(byte_capped.get("B").map(String::as_str), Some("b:a:"));
-    assert_eq!(byte_capped.get("A").map(String::as_str), Some("a:b:a:"));
+    let capped = expand_env(&pairs(&[("BIG", &big), ("ROOT", "${M:+ok}|${C}"), ("M", "${X:-${A}${BIG}}"), ("C", "${B}"), ("B", "b:${A}"), ("A", "a:${B}")]), &empty);
+    assert_eq!((get(&capped, "ROOT"), get(&capped, "C"), get(&capped, "B"), get(&capped, "A")), (Some("ok|b:a:"), Some("b:a:"), Some("b:a:"), Some("a:b:a:")));
   }
 }
 
@@ -1110,40 +644,26 @@ mod redaction {
   use cordis_cli::cli::env::{EnvMap, is_sensitive_key};
 
   #[test]
-  fn is_sensitive_key_detects_known_secret_markers() {
+  fn sensitive_key_detection_debug_redaction_and_postcard_roundtrip() {
     for key in ["API_TOKEN", "DB_PASSWORD", "APP_SECRET", "PRIVATE_KEY", "AWS_ACCESS_KEY_ID", "OAUTH_CREDENTIAL", "AUTH_HEADER", "stripe_api_key", "jwt_signing_key", "ENCRYPTION_KEY", "user_passwd"] {
-      assert!(is_sensitive_key(key), "expected {key} to be sensitive");
+      assert!(is_sensitive_key(key), "expected sensitive: {key}");
     }
-
     for key in ["HOST", "PORT", "NODE_ENV", "LOG_LEVEL", "PUBLIC_URL"] {
-      assert!(!is_sensitive_key(key), "expected {key} not to be sensitive");
+      assert!(!is_sensitive_key(key), "expected non-sensitive: {key}");
     }
-  }
 
-  #[test]
-  fn env_map_debug_redacts_sensitive_keys_and_preserves_postcard_round_trip() {
-    let raw =
-      BTreeMap::from([("HOST".into(), "127.0.0.1".into()), ("PORT".into(), "8080".into()), ("API_TOKEN".into(), "tok-super-secret-123".into()), ("DB_PASSWORD".into(), "pw-top-secret-456".into())]);
-    let env_map = EnvMap::new(raw);
-
-    let dbg = format!("{env_map:?}");
-    assert!(dbg.contains("\"HOST\": \"127.0.0.1\""), "unexpected debug: {dbg}");
-    assert!(dbg.contains("\"PORT\": \"8080\""), "unexpected debug: {dbg}");
-    assert!(dbg.contains("\"API_TOKEN\": \"[REDACTED]\""), "unexpected debug: {dbg}");
-    assert!(dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""), "unexpected debug: {dbg}");
-    assert!(!dbg.contains("tok-super-secret-123"), "secret leaked: {dbg}");
-    assert!(!dbg.contains("pw-top-secret-456"), "secret leaked: {dbg}");
-
-    let bytes = postcard::to_allocvec(&env_map).expect("encode EnvMap");
-    let decoded: EnvMap = postcard::from_bytes(&bytes).expect("decode EnvMap");
+    let env_map = EnvMap::new(BTreeMap::from([
+      ("HOST".into(), "127.0.0.1".into()),
+      ("PORT".into(), "8080".into()),
+      ("API_TOKEN".into(), "tok-super-secret-123".into()),
+      ("DB_PASSWORD".into(), "pw-top-secret-456".into()),
+    ]));
+    let decoded: EnvMap = postcard::from_bytes(&postcard::to_allocvec(&env_map).unwrap()).unwrap();
     assert_eq!(decoded, env_map);
-
-    let decoded_dbg = format!("{decoded:?}");
-    assert!(decoded_dbg.contains("\"HOST\": \"127.0.0.1\""));
-    assert!(decoded_dbg.contains("\"API_TOKEN\": \"[REDACTED]\""));
-    assert!(decoded_dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""));
-    assert!(!decoded_dbg.contains("tok-super-secret-123"));
-    assert!(!decoded_dbg.contains("pw-top-secret-456"));
+    for dbg in [format!("{env_map:?}"), format!("{decoded:?}")] {
+      assert!(dbg.contains("\"HOST\": \"127.0.0.1\"") && dbg.contains("\"API_TOKEN\": \"[REDACTED]\"") && dbg.contains("\"DB_PASSWORD\": \"[REDACTED]\""));
+      assert!(!dbg.contains("tok-super-secret-123") && !dbg.contains("pw-top-secret-456"));
+    }
   }
 }
 
