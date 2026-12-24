@@ -1001,3 +1001,296 @@ async fn mounted_routes_honor_configured_render_timeout() {
   assert_eq!((st_ok, body_ok.as_str()), (200, "<p>ok</p>"));
   uctx.fiber().dispose().await.unwrap();
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn tcp_client_disconnect_mid_stream_cancels_and_releases_permit() {
+  use cordis_server::{Server, ServerConfig};
+  use cordis_template::mount_template_stream_route;
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  use crate::decode_chunked_strict;
+
+  async fn tcp_get_chunked(addr: &str, path: &str) -> (u16, String) {
+    let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+    let req = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.unwrap();
+    let split = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = std::str::from_utf8(&raw[..split]).unwrap();
+    let status = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse::<u16>().unwrap();
+    let body = if head.to_ascii_lowercase().contains("transfer-encoding: chunked") { decode_chunked_strict(&raw[split + 4..]).unwrap() } else { raw[split + 4..].to_vec() };
+    (status, String::from_utf8(body).unwrap())
+  }
+
+  let ctx = cordis_core::Context::new();
+  let srv = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..Default::default() }).await.unwrap();
+  let cfg = TemplateConfig {
+    limits: cordis_template::VmLimits { max_allocations: 16 * 1024 * 1024, max_fuel: 250_000, max_loop_iterations: 4096, ..Default::default() },
+    render_options: RenderOptions::default().with_max_output_bytes(Some(16 * 1024 * 1024)).with_render_timeout(Some(Duration::from_secs(5))),
+    max_concurrent_renders: 1,
+    render_permit_timeout: Duration::from_secs(2),
+    ..TemplateConfig::default()
+  };
+  ctx.use_component(template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+
+  let render_entered = Arc::new(tokio::sync::Notify::new());
+  let render_entered_cb = Arc::clone(&render_entered);
+  let render_steps = Arc::new(AtomicUsize::new(0));
+  let render_steps_cb = Arc::clone(&render_steps);
+  let render_release = Arc::new(std::sync::Barrier::new(2));
+  let render_release_cb = Arc::clone(&render_release);
+  svc.register_host_fn("stream_step", move |args| {
+    let idx = match args.first() {
+      Some(TemplateValue::Int(n)) => *n,
+      _ => 0,
+    };
+    render_steps_cb.fetch_add(1, Ordering::AcqRel);
+    if idx == 0 {
+      render_entered_cb.notify_one();
+      render_release_cb.wait();
+    }
+    Ok(TemplateValue::String("s".into()))
+  });
+
+  svc.register_template("ok.cordis", "<p>tcp-ok</p>").unwrap();
+  svc.register_template("large.cordis", "{#each xs as x}<p>{pad}</p>{/each}").unwrap();
+  svc.register_template("inflight.cordis", "{#each xs as x}{stream_step(x)}{/each}").unwrap();
+
+  mount_template_stream_route(&ctx, "/tcp-ok", "ok.cordis", |_| HashMap::new()).unwrap();
+  let pad = "a".repeat(4096);
+  mount_template_stream_route(&ctx, "/tcp-large", "large.cordis", move |_| {
+    props([("xs", TemplateValue::List((0..2048).map(TemplateValue::Int).collect())), ("pad", TemplateValue::from(pad.as_str()))])
+  })
+  .unwrap();
+  mount_template_stream_route(&ctx, "/tcp-inflight", "inflight.cordis", |_| props([("xs", TemplateValue::List((0..2048).map(TemplateValue::Int).collect()))])).unwrap();
+
+  let addr = format!("127.0.0.1:{}", srv.port());
+
+  // 1. Mid-stream TCP disconnect after HTTP 200 headers while GuardedTemplateStream is backpressured
+  let mut mid_stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+  mid_stream.write_all(b"GET /tcp-large HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+  mid_stream.flush().await.unwrap();
+  let mut head_buf = [0u8; 64];
+  let n = tokio::time::timeout(Duration::from_secs(2), mid_stream.read(&mut head_buf)).await.expect("initial stream bytes timed out").unwrap();
+  assert!(n > 0 && std::str::from_utf8(&head_buf[..n]).unwrap_or("").starts_with("HTTP/1.1 200"));
+
+  // While the client pauses mid-stream, GuardedTemplateStream holds the single render permit
+  assert_eq!(svc.try_acquire_render_permit().unwrap_err(), TemplateError::Overloaded);
+
+  // Dropping the real TCP socket forces write failure -> GuardedTemplateStream drops -> CancelOnDrop & permit release
+  drop(mid_stream);
+  let (st_after, body_after) = tokio::time::timeout(Duration::from_secs(2), tcp_get_chunked(&addr, "/tcp-ok")).await.expect("subsequent TCP request must succeed after mid-stream disconnect");
+  assert_eq!((st_after, body_after.as_str()), (200, "<p>tcp-ok</p>"));
+  assert!(svc.try_acquire_render_permit().is_ok(), "permit must not leak after mid-stream TCP disconnect");
+
+  // 2. Real TCP disconnect during in-flight render_mounted releases permit cleanly without deadlock
+  let mut inflight = tokio::net::TcpStream::connect(&addr).await.unwrap();
+  inflight.write_all(b"GET /tcp-inflight HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n").await.unwrap();
+  inflight.flush().await.unwrap();
+  tokio::time::timeout(Duration::from_secs(2), render_entered.notified()).await.expect("in-flight render did not start");
+  assert_eq!(svc.try_acquire_render_permit().unwrap_err(), TemplateError::Overloaded);
+  drop(inflight);
+  render_release.wait();
+
+  let (st_after2, body_after2) = tokio::time::timeout(Duration::from_secs(2), tcp_get_chunked(&addr, "/tcp-ok")).await.expect("subsequent TCP request must succeed after in-flight disconnect");
+  assert_eq!((st_after2, body_after2.as_str()), (200, "<p>tcp-ok</p>"));
+  assert!(render_steps.load(Ordering::Acquire) >= 1);
+  assert!(svc.try_acquire_render_permit().is_ok(), "permit must not leak after in-flight TCP disconnect");
+
+  tokio::time::timeout(Duration::from_secs(5), srv.close()).await.expect("server close must drain cleanly");
+  ctx.fiber().dispose().await.unwrap();
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn max_concurrent_renders_zero_clamps_to_single_permit_contention() {
+  use futures_util::StreamExt;
+
+  let cfg = TemplateConfig { max_concurrent_renders: 0, render_permit_timeout: Duration::ZERO, ..Default::default() };
+  let svc = TemplateService::with_config(cfg.clone());
+  assert_eq!(svc.max_concurrent_renders(), 1);
+  svc.register_template("p.cordis", "<p>clamped</p>").unwrap();
+
+  // Direct permit contention on clamped semaphore (capacity 1)
+  let p1 = svc.acquire_render_permit().await.expect("first permit must succeed on clamped capacity 1");
+  assert_eq!(svc.try_acquire_render_permit().unwrap_err(), TemplateError::Overloaded);
+  assert_eq!(svc.acquire_render_permit().await.unwrap_err(), TemplateError::Overloaded);
+  assert_eq!(svc.render("p.cordis", &HashMap::new()), Err(TemplateError::Overloaded));
+  assert!(matches!(svc.render_stream("p.cordis", &HashMap::new()), Err(TemplateError::Overloaded)));
+  drop(p1);
+
+  let mut stream = svc.render_stream("p.cordis", &HashMap::new()).expect("stream must acquire permit once released");
+  assert_eq!(svc.render("p.cordis", &HashMap::new()), Err(TemplateError::Overloaded));
+  let mut html = String::new();
+  while let Some(chunk) = stream.next().await {
+    html.push_str(&chunk.unwrap());
+  }
+  assert_eq!(html, "<p>clamped</p>");
+  assert_eq!(svc.render("p.cordis", &HashMap::new()).unwrap().html, "<p>clamped</p>");
+
+  #[cfg(feature = "server")]
+  {
+    use cordis_template::mount_template_route;
+
+    use crate::{inject_bytes, start_server_with_templates};
+
+    let (ctx, server, ssvc) = start_server_with_templates(Some(cfg)).await;
+    assert_eq!(ssvc.max_concurrent_renders(), 1);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(std::sync::Barrier::new(2));
+    let (e_cl, r_cl) = (Arc::clone(&entered), Arc::clone(&release));
+    ssvc.register_host_fn("hold_zero", move |_| {
+      e_cl.notify_one();
+      r_cl.wait();
+      Ok(TemplateValue::String("ok".into()))
+    });
+    ssvc.register_template("hold.cordis", "<p>{hold_zero()}</p>").unwrap();
+    mount_template_route(&ctx, "/hold-zero", "hold.cordis", |_| HashMap::new()).unwrap();
+
+    let in_flight = tokio::spawn({
+      let srv = server.clone();
+      async move { inject_bytes(&srv, "/hold-zero").await }
+    });
+    entered.notified().await;
+    let (st503, hdr503, _) = inject_bytes(&server, "/hold-zero").await;
+    assert_eq!(st503, 503);
+    assert_eq!(hdr503.get("retry-after"), Some("1"));
+    release.wait();
+    let (st200, _, body200) = in_flight.await.unwrap();
+    assert_eq!((st200, body200.as_str()), (200, "<p>ok</p>"));
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
+
+#[tokio::test]
+async fn resolved_cache_insert_if_version_discards_stale_entries_on_reload_and_invalidation() {
+  let cfg = TemplateConfig { render_options: RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled), ..Default::default() };
+  let app = cordis_core::Context::new();
+  app.use_component(template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+  let (_child, scoped) = scoped_service(&app, "tenant");
+
+  // 1. Concurrent reload waves (unscoped + scoped): stale in-flight resolutions must never poison ResolvedCache
+  svc.register_template("tenant/leaf.cordis", "<em>v0</em>").unwrap();
+  svc.register_template("tenant/page.cordis", "---\nimport Leaf from './leaf.cordis';\n---\n<div data-v=\"v0\"><Leaf /></div>").unwrap();
+
+  let cache_arc = svc.cache();
+  for wave in 1..=20 {
+    let start = Arc::new(std::sync::Barrier::new(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for tid in 0..4 {
+      let s = svc.clone();
+      let sc = scoped.clone();
+      let b = Arc::clone(&start);
+      let st = Arc::clone(&stop);
+      readers.push(std::thread::spawn(move || {
+        let empty = HashMap::new();
+        b.wait();
+        while !st.load(Ordering::Acquire) {
+          if tid % 2 == 0 {
+            let _ = s.render("tenant/page.cordis", &empty);
+          } else {
+            let _ = call_path(&sc, "page.cordis");
+          }
+        }
+      }));
+    }
+    start.wait();
+    for step in 0..10 {
+      let tag = format!("w{wave}-s{step}");
+      let mut g = cache_arc.write().unwrap();
+      g.compile_and_insert("tenant/leaf.cordis", &format!("<em>{tag}</em>")).unwrap();
+      g.compile_and_insert("tenant/page.cordis", &format!("---\nimport Leaf from './leaf.cordis';\n---\n<div data-v=\"{tag}\"><Leaf /></div>")).unwrap();
+      drop(g);
+      std::thread::yield_now();
+    }
+    stop.store(true, Ordering::Release);
+    for r in readers {
+      r.join().unwrap();
+    }
+    let expected = format!("<div data-v=\"w{wave}-s9\"><em>w{wave}-s9</em></div>");
+    assert_eq!(svc.render("tenant/page.cordis", &HashMap::new()).unwrap().html, expected);
+    assert_eq!(call_path(&scoped, "page.cordis").unwrap().html, expected);
+  }
+
+  // 2. Concurrent removal/invalidation: stale in-flight resolutions must never resurrect removed entries
+  for round in 0..15 {
+    let path = format!("tenant/ephemeral_{round}.cordis");
+    let rel = format!("ephemeral_{round}.cordis");
+    svc.register_template(&path, &format!("<p>r{round}</p>")).unwrap();
+    let start = Arc::new(std::sync::Barrier::new(5));
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut readers = Vec::new();
+    for tid in 0..4 {
+      let s = svc.clone();
+      let sc = scoped.clone();
+      let p = path.clone();
+      let r_path = rel.clone();
+      let b = Arc::clone(&start);
+      let st = Arc::clone(&stop);
+      readers.push(std::thread::spawn(move || {
+        let empty = HashMap::new();
+        b.wait();
+        while !st.load(Ordering::Acquire) {
+          if tid % 2 == 0 {
+            let _ = s.render(&p, &empty);
+          } else {
+            let _ = call_path(&sc, &r_path);
+          }
+        }
+      }));
+    }
+    start.wait();
+    std::thread::yield_now();
+    cache_arc.write().unwrap().remove_path(&path);
+    stop.store(true, Ordering::Release);
+    for r in readers {
+      r.join().unwrap();
+    }
+    assert!(matches!(svc.render(&path, &HashMap::new()), Err(TemplateError::Cache(_))), "unscoped stale insert resurrected removed template `{path}`");
+    assert!(matches!(call_path(&scoped, &rel), Err(TemplateError::Cache(_))), "scoped stale insert resurrected removed template `{rel}`");
+  }
+
+  assert!(cache_arc.read().unwrap().ledger().verify().is_ok());
+  app.fiber().dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn set_max_scoped_shrink_evicts_excess_and_preserves_invariants() {
+  let cfg = TemplateConfig { max_artifacts: 64, max_scoped_per_shard: 16, ..Default::default() };
+  let app = cordis_core::Context::new();
+  app.use_component(template_component_with_config(cfg)).unwrap().await_active().await.unwrap();
+  let svc = app.get_service::<TemplateService>().unwrap();
+
+  // Register a deeply nested template so multiple nested namespaces resolve to the exact same normalized path (same shard)
+  svc.register_template("a/b/c/d/e/f/page.cordis", "<p>nested-ok</p>").unwrap();
+  let scopes =
+    [("a", "b/c/d/e/f/page.cordis"), ("a/b", "c/d/e/f/page.cordis"), ("a/b/c", "d/e/f/page.cordis"), ("a/b/c/d", "e/f/page.cordis"), ("a/b/c/d/e", "f/page.cordis"), ("a/b/c/d/e/f", "page.cordis")];
+  for &(ns, rel) in &scopes {
+    let (_, scoped) = scoped_service(&app, ns);
+    assert_eq!(call_path(&scoped, rel).unwrap().html, "<p>nested-ok</p>");
+  }
+
+  let cache_arc = svc.cache();
+  assert_eq!(cache_arc.read().unwrap().scoped_resolved_max_shard_len(), 6);
+
+  // Shrink scoped capacity to 2 and verify immediate eviction across shards
+  cache_arc.write().unwrap().set_max_scoped(2);
+  assert_eq!(cache_arc.read().unwrap().scoped_resolved_max_shard_len(), 2);
+
+  // Shrink scoped capacity to 0 (clamped to 1) and verify eviction + cap enforcement on subsequent renders
+  cache_arc.write().unwrap().set_max_scoped(0);
+  assert_eq!(cache_arc.read().unwrap().scoped_resolved_max_shard_len(), 1);
+
+  for &(ns, rel) in &scopes {
+    let (_, scoped) = scoped_service(&app, ns);
+    assert_eq!(call_path(&scoped, rel).unwrap().html, "<p>nested-ok</p>");
+    assert!(cache_arc.read().unwrap().scoped_resolved_max_shard_len() <= 1);
+  }
+  assert!(cache_arc.read().unwrap().ledger().verify().is_ok());
+  app.fiber().dispose().await.unwrap();
+}
