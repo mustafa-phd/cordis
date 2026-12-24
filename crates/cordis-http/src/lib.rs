@@ -334,7 +334,34 @@ impl HttpHeaders {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.map.get_all(k).filter_map(|v| v.to_str().ok()).collect()
+    self.get_all_iter(k).collect()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> {
+    self.map.get_all(k).filter_map(|v| v.to_str().ok())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn set_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) {
+    Arc::make_mut(&mut self.map).insert(name, value);
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn set_ntex_if_absent(&mut self, name: &ntex::http::header::HeaderName, value: &ntex::http::header::HeaderValue) {
+    if !self.map.contains_key(name) {
+      Arc::make_mut(&mut self.map).insert(name.clone(), value.clone());
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn get_ntex_joined(&self, name: &ntex::http::header::HeaderName) -> Option<Cow<'_, str>> {
+    let mut it = self.map.get_all(name).filter_map(|v| v.to_str().ok());
+    let first = it.next()?;
+    let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
+    let mut joined = String::with_capacity(first.len() + 2 + second.len());
+    joined.push_str(first);
+    for v in std::iter::once(second).chain(it) {
+      joined.push_str(", ");
+      joined.push_str(v);
+    }
+    Some(Cow::Owned(joined))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -380,7 +407,14 @@ impl HttpHeaders {
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self {
-    if map.is_empty() { Self::new() } else { Self { map: Arc::new(map.clone()) } }
+    if map.is_empty() {
+      return Self::new();
+    }
+    let mut out = ntex::http::HeaderMap::with_capacity(map.len());
+    for (k, v) in map.iter() {
+      out.append(k.clone(), v.clone());
+    }
+    Self { map: Arc::new(out) }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self {
@@ -428,7 +462,11 @@ impl HttpHeaders {
   }
   #[cfg(target_arch = "wasm32")]
   pub fn get_all(&self, k: &str) -> Vec<&str> {
-    self.map.get(lower_key(k).as_ref()).map_or_else(Vec::new, |v| v.iter().map(String::as_str).collect())
+    self.get_all_iter(k).collect()
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn get_all_iter<'a>(&'a self, k: &str) -> impl Iterator<Item = &'a str> {
+    self.map.get(lower_key(k).as_ref()).into_iter().flat_map(|v| v.iter().map(String::as_str))
   }
   #[cfg(target_arch = "wasm32")]
   pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
@@ -1650,7 +1688,7 @@ impl MultipartForm {
     self.parts.push((name.into(), part));
     self
   }
-  pub fn encode(&self) -> Result<(String, Bytes), HttpError> {
+  fn encode_vec(&self) -> Result<(String, Vec<u8>), HttpError> {
     if !is_valid_multipart_boundary(&self.boundary) {
       return Err(HttpError::config_error("invalid multipart boundary"));
     }
@@ -1674,7 +1712,11 @@ impl MultipartForm {
     buf.extend_from_slice(b"--");
     buf.extend_from_slice(boundary);
     buf.extend_from_slice(b"--\r\n");
-    Ok((format!("multipart/form-data; boundary={}", self.boundary), Bytes::from(buf)))
+    Ok((format!("multipart/form-data; boundary={}", self.boundary), buf))
+  }
+  pub fn encode(&self) -> Result<(String, Bytes), HttpError> {
+    let (ct, buf) = self.encode_vec()?;
+    Ok((ct, Bytes::from(buf)))
   }
   pub fn into_stream(self) -> Result<(String, Option<u64>, BoxByteStream), HttpError> {
     if !is_valid_multipart_boundary(&self.boundary) {
@@ -1777,6 +1819,11 @@ pub enum RequestBody {
     data: Bytes,
     content_type: Option<String>,
   },
+  #[cfg(not(target_arch = "wasm32"))]
+  NativeBytes {
+    data: ntex::util::Bytes,
+    content_type: Option<String>,
+  },
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
     content_type: Option<String>,
@@ -1788,6 +1835,8 @@ impl fmt::Debug for RequestBody {
     match self {
       Self::Empty => f.write_str("RequestBody::Empty"),
       Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, content_type } => write!(f, "RequestBody::NativeBytes({}B, ct={content_type:?})", data.len()),
       Self::Stream { content_type, content_length, .. } => write!(f, "RequestBody::Stream(ct={content_type:?}, len={content_length:?})"),
     }
   }
@@ -1796,12 +1845,36 @@ macro_rules! req_body_from {
   ($($t:ty => $f:ident),*) => { $(impl From<$t> for RequestBody { fn from(v: $t) -> Self { Self::$f(v) } })* };
 }
 req_body_from!(&str => text, String => text, Bytes => bytes, Vec<u8> => bytes);
+#[cfg(not(target_arch = "wasm32"))]
+impl From<ntex::util::Bytes> for RequestBody {
+  fn from(v: ntex::util::Bytes) -> Self {
+    Self::native_bytes(v)
+  }
+}
 impl RequestBody {
   pub fn empty() -> Self {
     Self::Empty
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self {
+    Self::NativeBytes { data: data.into(), content_type: None }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self {
+    Self::NativeBytes { data: data.into(), content_type: Some(ct.into()) }
+  }
+  fn from_vec_with_ct(data: Vec<u8>, ct: impl Into<String>) -> Self {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      Self::native_bytes_with_content_type(ntex::util::Bytes::from(data), ct)
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Self::bytes_with_content_type(Bytes::from(data), ct)
+    }
+  }
   pub fn text(s: impl Into<String>) -> Self {
-    Self::bytes_with_content_type(Bytes::from(s.into()), "text/plain; charset=utf-8")
+    Self::from_vec_with_ct(s.into().into_bytes(), "text/plain; charset=utf-8")
   }
   pub fn bytes(data: impl Into<Bytes>) -> Self {
     Self::Bytes { data: data.into(), content_type: None }
@@ -1810,7 +1883,7 @@ impl RequestBody {
     Self::Bytes { data: data.into(), content_type: Some(ct.into()) }
   }
   fn encoded(res: Result<Vec<u8>, HttpError>, ct: &'static str) -> Result<Self, HttpError> {
-    Ok(Self::bytes_with_content_type(Bytes::from(res.map_err(|e| HttpError::config_error(e.message()))?), ct))
+    Ok(Self::from_vec_with_ct(res.map_err(|e| HttpError::config_error(e.message()))?, ct))
   }
   pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
     Self::encoded(json_to_vec(v), "application/json")
@@ -1820,25 +1893,34 @@ impl RequestBody {
   }
   pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
     let s = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?;
-    Ok(Self::bytes_with_content_type(Bytes::from(s), "application/x-www-form-urlencoded"))
+    Ok(Self::from_vec_with_ct(s.into_bytes(), "application/x-www-form-urlencoded"))
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
       ser.append_pair(k.as_ref(), v.as_ref());
     }
-    Self::bytes_with_content_type(Bytes::from(ser.finish()), "application/x-www-form-urlencoded")
+    Self::from_vec_with_ct(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
   }
   pub fn multipart(form: MultipartForm) -> Result<Self, HttpError> {
     if form.has_streaming_parts() {
       return Self::multipart_stream(form);
     }
-    let (ct, data) = form.encode()?;
-    Ok(Self::bytes_with_content_type(data, ct))
+    let (ct, data) = form.encode_vec()?;
+    Ok(Self::from_vec_with_ct(data, ct))
   }
   pub fn multipart_stream(form: MultipartForm) -> Result<Self, HttpError> {
     let (ct, len, stream) = form.into_stream()?;
     Ok(Self::stream_with_length(stream, Some(ct), len))
+  }
+  pub fn as_bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Empty => Some(&[]),
+      Self::Bytes { data, .. } => Some(data.as_ref()),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, .. } => Some(data.as_ref()),
+      Self::Stream { .. } => None,
+    }
   }
   pub fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
@@ -1853,12 +1935,16 @@ impl RequestBody {
     match self {
       Self::Empty => None,
       Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { content_type, .. } => content_type.as_deref(),
     }
   }
   pub fn content_length(&self) -> Option<u64> {
     match self {
       Self::Empty => Some(0),
       Self::Bytes { data, .. } => Some(data.len() as u64),
+      #[cfg(not(target_arch = "wasm32"))]
+      Self::NativeBytes { data, .. } => Some(data.len() as u64),
       Self::Stream { content_length, .. } => *content_length,
     }
   }
@@ -2514,7 +2600,7 @@ pub mod codec {
 
   enum StreamDecoder {
     Gz(flate2::write::GzDecoder<LimWriter>),
-    DeflateInit,
+    DeflateInit(Option<u8>),
     Zlib(flate2::write::ZlibDecoder<LimWriter>),
     Raw(flate2::write::DeflateDecoder<LimWriter>),
     Br(Box<brotli::DecompressorWriter<LimWriter>>),
@@ -2523,7 +2609,7 @@ pub mod codec {
     fn new(enc: CompressionEncoding) -> Self {
       match enc {
         CompressionEncoding::Gzip => Self::Gz(flate2::write::GzDecoder::new(LimWriter::default())),
-        CompressionEncoding::Deflate => Self::DeflateInit,
+        CompressionEncoding::Deflate => Self::DeflateInit(None),
         CompressionEncoding::Br => Self::Br(Box::new(brotli::DecompressorWriter::new(LimWriter::default(), 4096))),
       }
     }
@@ -2533,6 +2619,20 @@ pub mod codec {
     fn wf<W: Write>(w: &mut W, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter, flush: bool) -> Result<Vec<u8>, HttpError> {
       inner(w).set(b);
       let res = if flush { w.write_all(input).and_then(|()| w.flush()) } else { w.write_all(input) };
+      if let Err(e) = res {
+        return Err(inner(w).map_err(e));
+      }
+      Ok(std::mem::take(&mut inner(w).buf))
+    }
+    fn wf_pair<W: Write>(w: &mut W, first: Option<u8>, input: &[u8], b: Budget, inner: fn(&mut W) -> &mut LimWriter, flush: bool) -> Result<Vec<u8>, HttpError> {
+      inner(w).set(b);
+      let mut res = Ok(());
+      if let Some(byte) = first {
+        res = w.write_all(&[byte]);
+      }
+      if res.is_ok() {
+        res = if flush { w.write_all(input).and_then(|()| w.flush()) } else { w.write_all(input) };
+      }
       if let Err(e) = res {
         return Err(inner(w).map_err(e));
       }
@@ -2564,9 +2664,14 @@ pub mod codec {
           }
           Ok(std::mem::take(&mut d.get_mut().buf))
         }
-        Self::DeflateInit => {
+        Self::DeflateInit(first) => {
+          if first.is_none() && input.len() == 1 {
+            *first = Some(input[0]);
+            return Ok(Vec::new());
+          }
+          let prev = *first;
           let mut z = flate2::write::ZlibDecoder::new(LimWriter::default());
-          if let Ok(out) = Self::wf(&mut z, input, b, flate2::write::ZlibDecoder::get_mut, flush) {
+          if let Ok(out) = Self::wf_pair(&mut z, prev, input, b, flate2::write::ZlibDecoder::get_mut, flush) {
             *self = Self::Zlib(z);
             return Ok(out);
           }
@@ -2574,7 +2679,7 @@ pub mod codec {
             return Err(HttpError::decode_error(reason));
           }
           let mut r = flate2::write::DeflateDecoder::new(LimWriter::default());
-          let out = Self::wf(&mut r, input, b, flate2::write::DeflateDecoder::get_mut, flush)?;
+          let out = Self::wf_pair(&mut r, prev, input, b, flate2::write::DeflateDecoder::get_mut, flush)?;
           *self = Self::Raw(r);
           Ok(out)
         }
@@ -2591,7 +2696,20 @@ pub mod codec {
         }};
       }
       match self {
-        Self::DeflateInit => Ok(Vec::new()),
+        Self::DeflateInit(None) => Ok(Vec::new()),
+        Self::DeflateInit(Some(byte)) => {
+          let mut z = flate2::write::ZlibDecoder::new(LimWriter::default());
+          z.get_mut().set(b);
+          if z.write_all(&[byte]).is_ok()
+            && let Ok(w) = z.finish()
+          {
+            return Ok(w.buf);
+          }
+          let mut r = flate2::write::DeflateDecoder::new(LimWriter::default());
+          r.get_mut().set(b);
+          r.write_all(&[byte]).map_err(|e| r.get_ref().map_err(e))?;
+          r.finish().map(|w| w.buf).map_err(|e| Self::map_fin(e, b))
+        }
         Self::Gz(mut d) => fin!(d),
         Self::Zlib(mut d) => fin!(d),
         Self::Raw(mut d) => fin!(d),
@@ -3506,7 +3624,8 @@ impl Http {
     loop {
       check_abort(req_sig, &init.method, cur_url.as_str())?;
       let follow = p.redirect_mode == RedirectMode::Follow;
-      let body_backup = if follow { init.body.try_clone_replayable() } else { None };
+      let can_follow = follow && hops < p.max_redirects;
+      let body_backup = if can_follow { init.body.try_clone_replayable() } else { None };
       init.signal = req_sig.cloned();
       init.proxy = hop_ctx.proxy.as_deref().and_then(|pr| pr.resolve_for(&cur_url));
       if init.block_private_ips && !matches!(cur_url.scheme(), "http" | "https") {
@@ -3533,8 +3652,8 @@ impl Http {
         #[cfg(not(feature = "file-url"))]
         return Err(HttpError::config_error("file: URLs require the `file-url` feature"));
       }
-      let saved_method = if follow { String::new() } else { init.method.clone() };
-      let hop_init = if follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
+      let saved_method = if can_follow { String::new() } else { init.method.clone() };
+      let hop_init = if can_follow { FetchInit { body: std::mem::take(&mut init.body), ..init.clone() } } else { std::mem::take(&mut init) };
       let resp = self.shared.transport.fetch(cur_url.clone(), hop_init).await?;
       if matches!(resp.status, 301 | 302 | 303 | 307 | 308) && resp.headers.contains("location") {
         if p.redirect_mode == RedirectMode::Error {
@@ -3543,7 +3662,8 @@ impl Http {
           return Err(HttpError::redirect_error(&saved_method, cur_url.as_str(), format!("redirect blocked (status {st}, location {loc})")));
         }
         if follow {
-          let rerr = |m: String| HttpError::redirect_error(&init.method, cur_url.as_str(), m);
+          let method_ref = if can_follow { init.method.as_str() } else { saved_method.as_str() };
+          let rerr = |m: String| HttpError::redirect_error(method_ref, cur_url.as_str(), m);
           if hops >= p.max_redirects {
             resp.cancel();
             return Err(rerr(format!("exceeded maximum redirects ({})", p.max_redirects)));
@@ -3596,7 +3716,7 @@ impl Http {
           continue;
         }
       }
-      let mut resp = resp.with_meta(HttpRequestMeta { method: if follow { init.method } else { saved_method }, url: sanitize_parsed_url(&cur_url) });
+      let mut resp = resp.with_meta(HttpRequestMeta { method: if can_follow { init.method } else { saved_method }, url: sanitize_parsed_url(&cur_url) });
       resp.body.set_max_body_bytes(p.max_body);
       return if p.auto_dec { maybe_decompress_response(resp, p.max_body, p.max_ratio) } else { Ok(resp) };
     }
@@ -4075,7 +4195,8 @@ pub mod security {
 
   #[cfg(not(target_arch = "wasm32"))]
   mod native {
-    use std::collections::HashMap;
+    use std::collections::{HashMap, hash_map::RandomState};
+    use std::hash::BuildHasher;
     use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Mutex};
@@ -4088,6 +4209,7 @@ pub mod security {
 
     pub const DEFAULT_DNS_CACHE_CAPACITY: usize = 512;
     pub const DEFAULT_DNS_CACHE_TTL_MS: u64 = 30_000;
+    const DNS_SHARDS: usize = 16;
 
     #[derive(Debug, Clone, Copy)]
     pub struct DnsCacheConfig {
@@ -4106,20 +4228,21 @@ pub mod security {
       cache: LruCache<String, (Arc<[IpAddr]>, Instant)>,
       in_flight: HashMap<String, watch::Receiver<Option<DnsResult>>>,
     }
-    struct CleanupGuard(Arc<Mutex<DnsState>>, Arc<str>, bool);
+    struct CleanupGuard(Arc<[Mutex<DnsState>; DNS_SHARDS]>, usize, Arc<str>, bool);
     impl Drop for CleanupGuard {
       fn drop(&mut self) {
-        if self.2
-          && let Ok(mut g) = self.0.lock()
+        if self.3
+          && let Ok(mut g) = self.0[self.1].lock()
         {
-          g.in_flight.remove(self.1.as_ref());
+          g.in_flight.remove(self.2.as_ref());
         }
       }
     }
 
     #[derive(Clone)]
     pub struct SsrfDnsCache {
-      state: Arc<Mutex<DnsState>>,
+      shards: Arc<[Mutex<DnsState>; DNS_SHARDS]>,
+      hasher: RandomState,
       generation: Arc<AtomicU64>,
       ttl: Duration,
       resolver: Option<DnsResolverFn>,
@@ -4131,7 +4254,15 @@ pub mod security {
     }
     impl SsrfDnsCache {
       fn build(cfg: DnsCacheConfig, resolver: Option<DnsResolverFn>) -> Self {
-        Self { state: Arc::new(Mutex::new(DnsState { cache: LruCache::with_capacity(cfg.capacity), in_flight: HashMap::new() })), generation: Arc::new(AtomicU64::new(0)), ttl: cfg.ttl, resolver }
+        let cap = cfg.capacity.max(1);
+        let shards = Arc::new(std::array::from_fn(|i| {
+          let shard_cap = (cap / DNS_SHARDS + usize::from(i < cap % DNS_SHARDS)).max(1);
+          Mutex::new(DnsState { cache: LruCache::with_capacity(shard_cap), in_flight: HashMap::new() })
+        }));
+        Self { shards, hasher: RandomState::new(), generation: Arc::new(AtomicU64::new(0)), ttl: cfg.ttl, resolver }
+      }
+      fn shard_idx(&self, host: &str) -> usize {
+        (self.hasher.hash_one(host) as usize) & (DNS_SHARDS - 1)
       }
       pub fn new() -> Self {
         Self::with_config(DnsCacheConfig::default())
@@ -4149,16 +4280,18 @@ pub mod security {
         self.generation.load(Ordering::Acquire)
       }
       pub fn len(&self) -> usize {
-        self.state.lock().map_or(0, |g| g.cache.len())
+        self.shards.iter().map(|s| s.lock().map_or(0, |g| g.cache.len())).sum()
       }
       pub fn is_empty(&self) -> bool {
         self.len() == 0
       }
       pub fn clear(&self) {
-        if let Ok(mut g) = self.state.lock() {
-          g.cache.clear();
-          self.generation.fetch_add(1, Ordering::AcqRel);
+        for s in self.shards.iter() {
+          if let Ok(mut g) = s.lock() {
+            g.cache.clear();
+          }
         }
+        self.generation.fetch_add(1, Ordering::AcqRel);
       }
       pub async fn resolve_url(&self, url: &url::Url) -> Result<Vec<SocketAddr>, SsrfError> {
         self.resolve_url_with_loopback(url, false).await
@@ -4183,8 +4316,9 @@ pub mod security {
         if is_blocked_hostname_norm(&norm, lb) {
           return Err(SsrfError::BlockedHostname { host: norm.into_owned() });
         }
+        let sidx = self.shard_idx(norm.as_ref());
         let (mut rx, lead_tx) = {
-          let mut g = self.state.lock().map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS cache lock poisoned".into() })?;
+          let mut g = self.shards[sidx].lock().map_err(|_| SsrfError::DnsResolutionFailed { host: norm.as_ref().to_owned(), reason: "DNS cache lock poisoned".into() })?;
           if let Some((addrs, exp)) = g.cache.get(norm.as_ref())
             && *exp > Instant::now()
           {
@@ -4199,17 +4333,17 @@ pub mod security {
           }
         };
         if let Some(tx) = lead_tx {
-          let (key, state, custom, ttl): (Arc<str>, _, _, _) = (Arc::from(norm.as_ref()), Arc::clone(&self.state), self.resolver.as_ref().map(Arc::clone), self.ttl);
+          let (key, shards, custom, ttl): (Arc<str>, _, _, _) = (Arc::from(norm.as_ref()), Arc::clone(&self.shards), self.resolver.as_ref().map(Arc::clone), self.ttl);
           drop(tokio::task::spawn_blocking(move || {
-            let mut guard = CleanupGuard(Arc::clone(&state), Arc::clone(&key), true);
+            let mut guard = CleanupGuard(Arc::clone(&shards), sidx, Arc::clone(&key), true);
             let raw = match custom {
               Some(res) => res(&key, port),
               None => (key.as_ref(), port).to_socket_addrs().map(|it| it.map(|sa| sa.ip()).collect::<Vec<_>>()).map_err(|e| e.to_string()),
             };
             let result: DnsResult = raw.and_then(|ips| if ips.is_empty() { Err("no addresses returned".into()) } else { Ok(Arc::<[IpAddr]>::from(ips)) });
-            if let Ok(mut g) = state.lock() {
+            if let Ok(mut g) = shards[sidx].lock() {
               g.in_flight.remove(key.as_ref());
-              guard.2 = false;
+              guard.3 = false;
               if let Ok(addrs) = &result
                 && !addrs.iter().any(|&ip| is_blocked_ip(ip, lb))
               {
@@ -4533,12 +4667,15 @@ mod transport_native {
     b.build(client_shared_cfg(tag, no_ka, lifetime_secs))
   }
 
+  const MAX_PROXY_LINE_BYTES: usize = 8 * 1024;
+
   #[derive(Debug)]
   enum ProxyWritePhase {
     RequestLine,
     Headers { content_length: Option<u64>, chunked: bool },
     Body { rem: u64, next_chunked: bool },
     ChunkSize,
+    ChunkCrLf,
     ChunkTrailers,
     Failed,
   }
@@ -4600,18 +4737,20 @@ mod transport_native {
             *phase = ProxyWritePhase::Failed;
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size in proxy request"));
           };
-          let next = match chunk_size {
-            0 => ProxyWritePhase::ChunkTrailers,
-            n => match n.checked_add(2) {
-              Some(rem) => ProxyWritePhase::Body { rem, next_chunked: true },
-              None => {
-                *phase = ProxyWritePhase::Failed;
-                return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk size overflow in proxy request"));
-              }
-            },
-          };
+          if chunk_size > u64::MAX - 2 {
+            *phase = ProxyWritePhase::Failed;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk size overflow in proxy request"));
+          }
           dst.extend_from_slice(line);
-          *phase = next;
+          *phase = if chunk_size == 0 { ProxyWritePhase::ChunkTrailers } else { ProxyWritePhase::Body { rem: chunk_size, next_chunked: true } };
+        }
+        ProxyWritePhase::ChunkCrLf => {
+          if line != b"\r\n" {
+            *phase = ProxyWritePhase::Failed;
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk terminator in proxy request"));
+          }
+          dst.extend_from_slice(line);
+          *phase = ProxyWritePhase::ChunkSize;
         }
         ProxyWritePhase::ChunkTrailers => {
           dst.extend_from_slice(line);
@@ -4643,10 +4782,37 @@ mod transport_native {
             }
             *rem -= take as u64;
             if *rem == 0 {
-              *phase = if *next_chunked { ProxyWritePhase::ChunkSize } else { ProxyWritePhase::RequestLine };
+              *phase = if *next_chunked { ProxyWritePhase::ChunkCrLf } else { ProxyWritePhase::RequestLine };
             }
           }
           _ => {
+            let single_page_res = if line_buf.is_empty() {
+              src.iter().next().and_then(|first| {
+                memchr::memchr(b'\n', first).map(|r| {
+                  let line_len = r + 1;
+                  if line_len > MAX_PROXY_LINE_BYTES {
+                    *phase = ProxyWritePhase::Failed;
+                    Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"))
+                  } else {
+                    self.handle_line(phase, &first[..line_len], dst).map(|()| line_len)
+                  }
+                })
+              })
+            } else {
+              None
+            };
+            if let Some(res) = single_page_res {
+              match res {
+                Ok(line_len) => {
+                  let _ = src.split_to(line_len);
+                  continue;
+                }
+                Err(e) => {
+                  src.clear();
+                  return Err(e);
+                }
+              }
+            }
             let mut offset = 0usize;
             let lf = src.iter().find_map(|s| {
               let found = memchr::memchr(b'\n', s).map(|r| offset + r);
@@ -4654,16 +4820,29 @@ mod transport_native {
               found
             });
             if let Some(lf) = lf {
-              let mut line = std::mem::take(line_buf);
-              for slice in src.split_to(lf + 1).iter() {
-                line.extend_from_slice(slice);
-              }
-              if let Err(e) = self.handle_line(phase, &line, dst) {
+              let take = lf + 1;
+              if line_buf.len().saturating_add(take) > MAX_PROXY_LINE_BYTES {
+                *phase = ProxyWritePhase::Failed;
                 src.clear();
                 line_buf.clear();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"));
+              }
+              for slice in src.split_to(take).iter() {
+                line_buf.extend_from_slice(slice);
+              }
+              let res = self.handle_line(phase, line_buf, dst);
+              line_buf.clear();
+              if let Err(e) = res {
+                src.clear();
                 return Err(e);
               }
             } else {
+              if line_buf.len().saturating_add(src.len()) > MAX_PROXY_LINE_BYTES {
+                *phase = ProxyWritePhase::Failed;
+                src.clear();
+                line_buf.clear();
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request line too large"));
+              }
               for slice in src.iter() {
                 line_buf.extend_from_slice(slice);
               }
@@ -4840,11 +5019,36 @@ mod transport_native {
     ntex_cfg_setters!(val: [workers: usize, pool_limit: usize, pin_ttl: Duration]; opt: [tls: HttpTlsConfig, dns_cache: SsrfDnsCache]);
   }
 
+  type ClientPool = Rc<RefCell<LruCache<ClientPoolKey, Client>>>;
+
+  static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+  thread_local! {
+    static LOCAL_CLIENT_POOLS: RefCell<LruCache<u64, ClientPool>> = RefCell::new(LruCache::with_capacity(16));
+  }
+
+  fn local_worker_env(id: u64, max_pool: usize, dns: SsrfDnsCache, pin_ttl: Duration) -> WorkerEnv {
+    let pool = LOCAL_CLIENT_POOLS.with(|cell| {
+      let mut map = cell.borrow_mut();
+      if let Some(p) = map.get(&id) {
+        return Rc::clone(p);
+      }
+      let p = Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1))));
+      map.insert(id, Rc::clone(&p));
+      p
+    });
+    WorkerEnv { pool, dns, pin_ttl }
+  }
+
   pub struct NtexHttpTransport {
+    id: u64,
     workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     next_worker: AtomicUsize,
     closed: AtomicBool,
+    dns: SsrfDnsCache,
+    pin_ttl: Duration,
+    pool_limit: usize,
     #[cfg(feature = "tls")]
     default_tls: Option<Arc<RustlsClientConfig>>,
   }
@@ -4866,10 +5070,14 @@ mod transport_native {
   impl NtexHttpTransport {
     pub fn new() -> Self {
       Self::with_config(NtexTransportConfig::default()).unwrap_or_else(|_| Self {
+        id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
         workers: Vec::new(),
         handles: Mutex::new(Vec::new()),
         next_worker: AtomicUsize::new(0),
         closed: AtomicBool::new(true),
+        dns: SsrfDnsCache::new(),
+        pin_ttl: Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS),
+        pool_limit: 64,
         #[cfg(feature = "tls")]
         default_tls: None,
       })
@@ -4913,10 +5121,14 @@ mod transport_native {
         workers.push(tx);
       }
       Ok(Self {
+        id: NEXT_TRANSPORT_ID.fetch_add(1, Ordering::Relaxed),
         workers,
         handles: Mutex::new(handles),
         next_worker: AtomicUsize::new(0),
         closed: AtomicBool::new(false),
+        dns,
+        pin_ttl,
+        pool_limit: max_pool,
         #[cfg(feature = "tls")]
         default_tls,
       })
@@ -4995,8 +5207,13 @@ mod transport_native {
         }
         ((), None)
       };
-      let slot = self.worker_slot_for(&url, &init);
       let (tx, rx) = oneshot::channel();
+      if ntex::rt::System::try_current().is_some() {
+        let env = local_worker_env(self.id, self.pool_limit, self.dns.clone(), self.pin_ttl);
+        ntex::rt::spawn(async move { execute_fetch(env, url, init, tls, tls_digest, tx).await });
+        return Box::pin(async move { rx.await.unwrap_or_else(|_| Err(net_err("GET", "", "worker dropped reply"))) });
+      }
+      let slot = self.worker_slot_for(&url, &init);
       if let Err(mpsc::error::SendError(WorkerCmd::Fetch { url, init, .. })) = self.workers[slot].send(WorkerCmd::Fetch { url, init: Box::new(init), tls, tls_digest, reply: tx }) {
         return Box::pin(async move { Err(net_err(&init.method, url.as_str(), "worker unavailable")) });
       }
@@ -5195,7 +5412,7 @@ mod transport_native {
       };
       validate_request_headers(&init.headers)?;
       let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
-      let wants_close = init.keep_alive == Some(false) || init.headers.get_all("connection").into_iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
+      let wants_close = init.keep_alive == Some(false) || init.headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
       let is_https = url.scheme().eq_ignore_ascii_case("https");
       let zero_pin_ttl = init.block_private_ips && env.pin_ttl.is_zero();
       let no_ka = wants_close || zero_pin_ttl || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
@@ -5236,6 +5453,7 @@ mod transport_native {
           match body {
             RequestBody::Empty => req.send().await,
             RequestBody::Bytes { data, .. } => req.send_body(super::bytes_to_native(data)).await,
+            RequestBody::NativeBytes { data, .. } => req.send_body(data).await,
             RequestBody::Stream { .. } => {
               let s = body.take_stream().ok_or(ClientError::Timeout)?;
               req.send_stream(s.map(|r| r.map(super::bytes_to_native).map_err(|e| io::Error::other(e.to_string())))).await
@@ -5277,7 +5495,7 @@ mod transport_native {
       }
       let resp_headers = HttpHeaders::from_ntex(resp.headers());
       let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
-      if (status == 101 || resp_headers.get_all("connection").into_iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
+      if (status == 101 || resp_headers.get_all_iter("connection").any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
         && let Some(ref pk) = used_pool_key
       {
         env.pool.borrow_mut().remove(pk);

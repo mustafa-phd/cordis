@@ -2469,10 +2469,7 @@ mod client_and_requests {
     fn request_body_form_encodes_structs_maps_and_pairs() {
       let body = RequestBody::form(&LoginForm { username: "alice smith".into(), count: 42, remember: true, optional_none: None, optional_some: Some("a&b=c".into()) }).unwrap();
       assert_eq!(body.default_content_type(), Some("application/x-www-form-urlencoded"));
-      let extract_form = |b: RequestBody| match b {
-        RequestBody::Bytes { data, .. } => String::from_utf8(data.to_vec()).unwrap(),
-        other => panic!("expected RequestBody::Bytes, got {other:?}"),
-      };
+      let extract_form = |b: RequestBody| String::from_utf8(b.as_bytes().expect("expected buffered RequestBody").to_vec()).unwrap();
 
       assert_eq!(extract_form(body), "username=alice+smith&count=42&remember=true&optional_some=a%26b%3Dc");
 
@@ -2655,19 +2652,15 @@ mod client_and_requests {
       let form = MultipartForm::with_boundary("esc-bound").part(r#"field"a\b"#, MultipartPart::text("val").file_name(r#"dir\sub"file".txt"#));
       let body = RequestBody::multipart(form).unwrap();
       assert_eq!(body.default_content_type(), Some("multipart/form-data; boundary=esc-bound"));
-      let RequestBody::Bytes { data, .. } = body else {
-        panic!("expected RequestBody::Bytes");
-      };
+      let data = body.as_bytes().expect("expected buffered RequestBody");
       let expected = concat!("--esc-bound\r\n", "Content-Disposition: form-data; name=\"field\\\"a\\\\b\"; filename=\"dir\\\\sub\\\"file\\\".txt\"\r\n\r\n", "val\r\n", "--esc-bound--\r\n",);
-      assert_eq!(data.as_ref(), expected.as_bytes());
+      assert_eq!(data, expected.as_bytes());
 
       let empty = MultipartForm::with_boundary("empty-bound");
       let empty_body = RequestBody::multipart(empty).unwrap();
       assert_eq!(empty_body.default_content_type(), Some("multipart/form-data; boundary=empty-bound"));
-      let RequestBody::Bytes { data: empty_data, .. } = empty_body else {
-        panic!("expected RequestBody::Bytes");
-      };
-      assert_eq!(empty_data.as_ref(), b"--empty-bound--\r\n");
+      let empty_data = empty_body.as_bytes().expect("expected buffered RequestBody");
+      assert_eq!(empty_data, b"--empty-bound--\r\n");
     }
 
     #[tokio::test]
@@ -2765,9 +2758,7 @@ mod client_and_requests {
       let ctx = Context::new();
       let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
 
-      let RequestBody::Bytes { data: expected_bytes, .. } = body else {
-        panic!("expected RequestBody::Bytes");
-      };
+      let expected_bytes = Bytes::copy_from_slice(body.as_bytes().expect("expected buffered RequestBody"));
 
       // 1. 307 redirect preserves method, Content-Type, and full multipart body
       let redirected: serde_json::Value = http.post("/redirect").redirect(RedirectMode::Follow).multipart(form.clone()).send().await.unwrap().json().await.unwrap();

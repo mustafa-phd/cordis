@@ -91,10 +91,17 @@ impl Headers {
     fn append_str(&mut self, k: &str, v: &str) => self.0.append_sanitized(k, v);
     pub fn retain_keys(&mut self, keep: impl FnMut(&str) -> bool) => self.0.retain_keys(keep);
     pub fn get_all(&self, k: &str) -> Vec<&str> => self.0.get_all(k);
+    pub fn get_all_iter['a](&'a self, k: &str) -> impl Iterator<Item = &'a str> => self.0.get_all_iter(k);
     pub fn has(&self, k: &str) -> bool => self.0.contains(k);
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> => self.0.iter();
     pub fn get_first(&self, k: &str) -> Option<&str> => self.0.get(k);
     fn get_cow(&self, k: &str) -> Option<Cow<'_, str>> => self.0.get_joined(k);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_ntex_header(&mut self, name: ntex::http::header::HeaderName, value: ntex::http::header::HeaderValue) => self.0.set_ntex_header(name, value);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn set_ntex_if_absent(&mut self, name: &ntex::http::header::HeaderName, value: &ntex::http::header::HeaderValue) => self.0.set_ntex_if_absent(name, value);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn get_ntex_joined(&self, name: &ntex::http::header::HeaderName) -> Option<Cow<'_, str>> => self.0.get_ntex_joined(name);
     #[cfg(not(target_arch = "wasm32"))]
     fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(HttpHeaders::from_ntex_owned(map));
     #[cfg(not(target_arch = "wasm32"))]
@@ -104,7 +111,7 @@ impl Headers {
   }
   #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
   fn append_vary_accept_encoding(&mut self) {
-    if !self.0.get_all("vary").into_iter().any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))) {
+    if !self.0.get_all_iter("vary").any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))) {
       self.append_str("vary", "Accept-Encoding");
     }
   }
@@ -332,7 +339,7 @@ impl Request {
   pub fn cookies(&self) -> &HashMap<String, String> {
     self.inner.cookies.get_or_init(|| {
       let mut m = HashMap::new();
-      for v in self.inner.headers.get_all("cookie") {
+      for v in self.inner.headers.get_all_iter("cookie") {
         http::cookie::parse_cookie_header_into(v, &mut m);
       }
       m
@@ -597,11 +604,20 @@ impl Response {
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_with_options(&self, html: impl Into<String>, opts: &cordis_ssr::RenderOptions) -> &Self {
-    let b = Bytes::from(html.into().into_bytes());
-    self.with_data(|d, fin| {
-      Self::apply_ssr_options_inner(d, opts);
-      (d.body, *fin) = (FinalizedBody::from_bytes(b), true);
-    })
+    let b = html.into().into_bytes();
+    let mut g = lock(&self.inner);
+    Self::apply_ssr_options_inner(&mut g.data, opts);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      g.data.body = FinalizedBody::Empty;
+      g.native = (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b)));
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      g.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+    }
+    g.finalized = true;
+    self
   }
   #[cfg(feature = "ssr")]
   pub fn set_html_stream_with_options(&self, html: cordis_ssr::Html, opts: cordis_ssr::RenderOptions) -> &Self {
@@ -869,9 +885,10 @@ mod native_rt {
     Dynamic(String),
   }
   pub enum RouteLookup<E> {
-    Matched(Vec<(E, Option<Arc<RouteParams>>)>),
+    Single(E, Option<Arc<RouteParams>>),
+    Matched(Vec<(u64, E, Option<Arc<RouteParams>>)>),
     MethodNotAllowed(String),
-    OtherMethods(Vec<(E, Option<Arc<RouteParams>>)>),
+    OtherMethods(Vec<(u64, E, Option<Arc<RouteParams>>)>),
     NotFound,
   }
   pub struct RouteTable<E> {
@@ -966,33 +983,53 @@ mod native_rt {
       let exact_key = normalize_rel_path(trimmed);
       let req_mask = request_match_mask(method);
       let exact_hit = self.exact.get(exact_key.as_ref());
-      if self.dynamic_count == 0 && exact_hit.is_none() {
-        return RouteLookup::NotFound;
+      if self.dynamic_count == 0 {
+        let Some(ex) = exact_hit else { return RouteLookup::NotFound };
+        if (ex.bits.mask & req_mask) != 0 {
+          let mut it = ex.routes.values().filter(|r| method_matches(r.method_mask, &r.method, req_mask, method));
+          if let Some(first) = it.next() {
+            if let Some(second) = it.next() {
+              let mut out = Vec::with_capacity(ex.routes.len());
+              out.push((first.id, first.entry.clone(), None));
+              out.push((second.id, second.entry.clone(), None));
+              out.extend(it.map(|r| (r.id, r.entry.clone(), None)));
+              return RouteLookup::Matched(out);
+            }
+            return RouteLookup::Single(first.entry.clone(), None);
+          }
+        }
+        let other_mask = ex.bits.mask & !M_ALL;
+        if other_mask == 0 {
+          return RouteLookup::NotFound;
+        }
+        if !has_route_check && (other_mask & M_CUSTOM) == 0 {
+          return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
+        }
+        let others: Vec<_> = ex.routes.values().filter(|r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method)).map(|r| (r.id, r.entry.clone(), None)).collect();
+        return if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) };
       }
       let mut cap = Vec::new();
       let mut raw = self.collect_matching(exact_hit, trimmed, req_mask, &mut cap, |r| method_matches(r.method_mask, &r.method, req_mask, method));
       if !raw.is_empty() {
-        if raw.len() > 1 && !raw.is_sorted_by_key(|x| x.0) {
+        if raw.len() == 1 {
+          let (_, e, p) = raw.pop().unwrap_or_else(|| unreachable!());
+          return RouteLookup::Single(e, p);
+        }
+        if !raw.is_sorted_by_key(|x| x.0) {
           raw.sort_by_key(|x| x.0);
         }
-        return RouteLookup::Matched(raw.into_iter().map(|(_, e, p)| (e, p)).collect());
+        return RouteLookup::Matched(raw);
       }
       let mut other_mask = exact_hit.map_or(0, |ex| ex.bits.mask & !M_ALL);
-      if self.dynamic_count > 0 {
-        cap.clear();
-        self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
-      }
+      cap.clear();
+      self.dynamic_root.visit(trimmed, !M_ALL, &mut cap, &mut |r, _, _| other_mask |= r.method_mask & !M_ALL);
       if other_mask == 0 {
         return RouteLookup::NotFound;
       }
       if !has_route_check && (other_mask & M_CUSTOM) == 0 {
         return RouteLookup::MethodNotAllowed(format_allow_header_from_mask(other_mask));
       }
-      let others: Vec<_> = self
-        .collect_matching(exact_hit, trimmed, !M_ALL, &mut cap, |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method))
-        .into_iter()
-        .map(|(_, e, p)| (e, p))
-        .collect();
+      let others = self.collect_matching(exact_hit, trimmed, !M_ALL, &mut cap, |r| r.method_mask != M_ALL && !method_matches(r.method_mask, &r.method, req_mask, method));
       if others.is_empty() { RouteLookup::NotFound } else { RouteLookup::OtherMethods(others) }
     }
   }
@@ -1195,6 +1232,9 @@ pub mod http {
       params: Vec<(&'a str, Cow<'a, str>)>,
       q: f32,
     }
+    const MAX_ACCEPT_RANGES: usize = 64;
+    const MAX_MEDIA_PARAMS: usize = 16;
+
     fn parse_media_type(item: &str, allow_wc: bool) -> Option<MediaRange<'_>> {
       let mut parts = split_unquoted(item, b';');
       let (ty, sub) = parts.next()?.trim().split_once('/')?;
@@ -1215,8 +1255,10 @@ pub mod http {
         let val = unquote_param(pv)?;
         if let Some((_, existing)) = params.iter_mut().find(|(k, _)| k.eq_ignore_ascii_case(pk)) {
           *existing = val;
-        } else {
+        } else if params.len() < MAX_MEDIA_PARAMS {
           params.push((pk, val));
+        } else {
+          return None;
         }
       }
       Some(MediaRange { ty, sub, params, q })
@@ -1231,7 +1273,9 @@ pub mod http {
         let t = item.trim();
         if !t.is_empty() {
           saw_non_empty = true;
-          if let Some(r) = parse_media_type(t, true) {
+          if ranges.len() < MAX_ACCEPT_RANGES
+            && let Some(r) = parse_media_type(t, true)
+          {
             ranges.push(r);
           }
         }
@@ -1253,7 +1297,7 @@ pub mod http {
             (false, false) if r.ty.eq_ignore_ascii_case(c.ty) && r.sub.eq_ignore_ascii_case(c.sub) => 2,
             _ => continue,
           };
-          if !r.params.iter().all(|(rk, rv)| c.params.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(rk) && cv == rv)) {
+          if !r.params.is_empty() && !r.params.iter().all(|(rk, rv)| c.params.iter().any(|(ck, cv)| ck.eq_ignore_ascii_case(rk) && cv == rv)) {
             continue;
           }
           let spec = (base, r.params.len());
@@ -1275,7 +1319,15 @@ pub mod http {
       if encodings.is_empty() {
         return None;
       }
-      let (mut matched, mut wc) = (vec![None::<f32>; encodings.len()], 0.0f32);
+      let mut stack = [None::<f32>; 8];
+      let mut heap = Vec::new();
+      let matched: &mut [Option<f32>] = if encodings.len() <= stack.len() {
+        &mut stack[..encodings.len()]
+      } else {
+        heap.resize(encodings.len(), None);
+        &mut heap
+      };
+      let mut wc = 0.0f32;
       parse_encoding_items(raw, |k, q| {
         if k == "*" {
           wc = wc.max(q);
@@ -1290,7 +1342,7 @@ pub mod http {
       encodings
         .iter()
         .copied()
-        .zip(matched)
+        .zip(matched.iter().copied())
         .filter_map(|(c, m)| {
           let q = m.unwrap_or(wc);
           (q > 0.0).then_some((c, q))
@@ -1454,16 +1506,40 @@ pub mod http {
 
     pub const BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD: usize = 16 * 1024;
 
+    fn contains_ascii_ci(haystack: &str, needle: &[u8]) -> bool {
+      haystack.as_bytes().windows(needle.len()).any(|w| w.eq_ignore_ascii_case(needle))
+    }
+    fn starts_with_ascii_ci(s: &str, prefix: &[u8]) -> bool {
+      s.as_bytes().get(..prefix.len()).is_some_and(|p| p.eq_ignore_ascii_case(prefix))
+    }
+    fn ends_with_ascii_ci(s: &str, suffix: &[u8]) -> bool {
+      s.len().checked_sub(suffix.len()).is_some_and(|i| s.as_bytes()[i..].eq_ignore_ascii_case(suffix))
+    }
+
     pub fn select_compression(cfg: &CompressionConfig, status: u16, ae: Option<&str>, h: &Headers, len: Option<u64>) -> Option<CompressionEncoding> {
-      let ce = h.get_all("content-encoding").into_iter().any(|s| !s.trim().is_empty());
-      let nt = h.get_all("cache-control").into_iter().any(|c| c.to_ascii_lowercase().contains("no-transform"));
-      if !cfg.enabled || cfg.encodings.is_empty() || status < 200 || matches!(status, 204 | 206 | 304) || ce || nt || len.is_some_and(|l| l < cfg.threshold as u64) {
+      if !cfg.enabled || cfg.encodings.is_empty() || status < 200 || matches!(status, 204 | 206 | 304) || len.is_some_and(|l| l < cfg.threshold as u64) {
         return None;
       }
-      let m = h.get_first("content-type")?.split(';').next()?.trim().to_ascii_lowercase();
-      let def_ok =
-        m.starts_with("text/") || m.ends_with("+json") || m.ends_with("+xml") || matches!(m.as_str(), "application/json" | "application/javascript" | "application/xml" | "application/wasm");
-      if m.is_empty() || m == "text/event-stream" || !cfg.mime_types.as_ref().map_or(def_ok, |r| r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x))) {
+      if h.get_all_iter("content-encoding").any(|s| !s.trim().is_empty()) || h.get_all_iter("cache-control").any(|c| contains_ascii_ci(c, b"no-transform")) {
+        return None;
+      }
+      let m = h.get_first("content-type")?.split(';').next()?.trim();
+      if m.is_empty() || m.eq_ignore_ascii_case("text/event-stream") {
+        return None;
+      }
+      let ok = match cfg.mime_types.as_ref() {
+        Some(r) => r.iter().any(|x| x == "*" || x == "*/*" || m.eq_ignore_ascii_case(x)),
+        None => {
+          starts_with_ascii_ci(m, b"text/")
+            || ends_with_ascii_ci(m, b"+json")
+            || ends_with_ascii_ci(m, b"+xml")
+            || m.eq_ignore_ascii_case("application/json")
+            || m.eq_ignore_ascii_case("application/javascript")
+            || m.eq_ignore_ascii_case("application/xml")
+            || m.eq_ignore_ascii_case("application/wasm")
+        }
+      };
+      if !ok {
         return None;
       }
       let mut names = [""; 3];
@@ -1523,7 +1599,7 @@ pub mod server {
   type NtexRuntime = (ntex::server::Server, ntex::rt::System, Option<std::thread::JoinHandle<()>>);
   type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
   type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
-  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(Arc<RouteEntry>, Option<Arc<RouteParams>>)>)>;
+  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<RouteParams>>)>)>;
   pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
   pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
@@ -1565,6 +1641,8 @@ pub mod server {
   struct ServerState {
     ctx: Context,
     config: ServerConfig,
+    request_id_header: Option<ntex::http::header::HeaderName>,
+    security_headers: Vec<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)>,
     bound_port: u16,
     closing: AtomicBool,
     active: AtomicUsize,
@@ -1731,9 +1809,25 @@ pub mod server {
 
   impl Server {
     fn create(ctx: &Context, config: ServerConfig, bound_port: u16) -> Res<Self> {
+      let request_id_header = config.request_id_header.as_deref().filter(|k| crate::is_valid_http_token(k)).and_then(|k| ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok());
+      let mut security_headers = Vec::new();
+      if config.security_headers.enabled {
+        let sh = &config.security_headers;
+        let defs = [("x-content-type-options", sh.x_content_type_options.as_deref()), ("x-frame-options", sh.x_frame_options.as_deref()), ("referrer-policy", sh.referrer_policy.as_deref())];
+        for (k, v) in defs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).chain(sh.custom.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
+          if crate::is_valid_http_token(k)
+            && let Ok(name) = ntex::http::header::HeaderName::from_bytes(k.as_bytes())
+            && let Ok(val) = ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(v).as_bytes())
+          {
+            security_headers.push((name, val));
+          }
+        }
+      }
       let state = Arc::new(ServerState {
         ctx: ctx.clone(),
         config,
+        request_id_header,
+        security_headers,
         bound_port,
         closing: AtomicBool::new(false),
         active: AtomicUsize::new(0),
@@ -2042,16 +2136,29 @@ pub mod server {
   }
 
   fn single_content_length(headers: &Headers) -> Option<u64> {
-    match headers.get_all("content-length").as_slice() {
-      [only] => only.parse::<u64>().ok(),
-      _ => None,
+    let mut it = headers.get_all_iter("content-length");
+    let only = it.next()?;
+    if it.next().is_some() {
+      return None;
     }
+    only.parse::<u64>().ok()
+  }
+
+  fn format_req_id(id: u64) -> [u8; 20] {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut buf = [0u8; 20];
+    buf[..4].copy_from_slice(b"req-");
+    for i in 0..16 {
+      let shift = (15 - i) * 4;
+      buf[4 + i] = HEX[((id >> shift) & 0xf) as usize];
+    }
+    buf
   }
 
   async fn execute_http_pipeline(state: Arc<ServerState>, req: Request, hbytes: usize) -> HttpResponseData {
     let (mut data, native) = execute_http_pipeline_native(state, req, hbytes).await;
     if let Some(nb) = native {
-      let cl = single_content_length(&data.headers);
+      let cl = matches!(nb, NativeBody::Stream(_)).then(|| single_content_length(&data.headers)).flatten();
       data.body = nb.into_finalized(cl);
     }
     data
@@ -2063,10 +2170,16 @@ pub mod server {
     if let Some(early) = check_early_reject_native(&state, hbytes) {
       return early;
     }
-    let req_id: Option<Cow<'_, str>> =
-      state.config.request_id_header.as_deref().map(|h| req.headers().get_cow(h).unwrap_or_else(|| Cow::Owned(format!("req-{:016x}", state.next_req_id.fetch_add(1, Ordering::Relaxed)))));
+    let req_id_val: Option<ntex::http::header::HeaderValue> = state.request_id_header.as_ref().and_then(|h| {
+      if let Some(existing) = req.headers().get_ntex_joined(h) {
+        ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(&existing).as_bytes()).ok()
+      } else {
+        let buf = format_req_id(state.next_req_id.fetch_add(1, Ordering::Relaxed));
+        ntex::http::header::HeaderValue::from_bytes(&buf).ok()
+      }
+    });
     #[cfg(feature = "compression")]
-    let ae = req.headers().get_cow("accept-encoding");
+    let ae = if state.config.compression.enabled { req.headers().get_cow("accept-encoding") } else { None };
     let (is_head, res) = (req.method().eq_ignore_ascii_case("HEAD"), Response::new());
     let err = match AssertUnwindSafe(dispatch_http_request(&state, &req, &res)).catch_unwind().await {
       Ok(Ok(())) => None,
@@ -2080,29 +2193,20 @@ pub mod server {
       handle_error(&state, &req, &res, e).await;
     }
     let (mut data, mut native) = res.finalize_native();
-    if let (Some(h), Some(id)) = (state.config.request_id_header.as_deref(), req_id.as_deref())
-      && !data.headers.has(h)
-    {
-      data.headers.set_str(h, id);
+    if let (Some(h), Some(id)) = (state.request_id_header.as_ref(), req_id_val.as_ref()) {
+      data.headers.set_ntex_if_absent(h, id);
     }
-    if state.config.security_headers.enabled {
-      let sh = &state.config.security_headers;
-      let defs = [("x-content-type-options", sh.x_content_type_options.as_deref()), ("x-frame-options", sh.x_frame_options.as_deref()), ("referrer-policy", sh.referrer_policy.as_deref())];
-      for (k, v) in defs.into_iter().filter_map(|(k, v)| v.map(|v| (k, v))).chain(sh.custom.iter().map(|(k, v)| (k.as_str(), v.as_str()))) {
-        if !data.headers.has(k) {
-          data.headers.set_str(k, v);
-        }
-      }
+    for (k, v) in &state.security_headers {
+      data.headers.set_ntex_if_absent(k, v);
     }
-    let hdr_cl = single_content_length(&data.headers);
     if is_head {
       let content_length = match native.take() {
         Some(NativeBody::Bytes(b)) => Some(b.len() as u64),
-        Some(NativeBody::Stream(_)) => hdr_cl,
+        Some(NativeBody::Stream(_)) => single_content_length(&data.headers),
         None => match &data.body {
           FinalizedBody::Bytes(b) => Some(b.len() as u64),
-          FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or(hdr_cl),
-          FinalizedBody::Empty => hdr_cl,
+          FinalizedBody::Stream { content_length, .. } | FinalizedBody::Head { content_length } => content_length.or_else(|| single_content_length(&data.headers)),
+          FinalizedBody::Empty => single_content_length(&data.headers),
         },
       };
       data.body = FinalizedBody::Head { content_length };
@@ -2122,6 +2226,7 @@ pub mod server {
             }
           }
           Some(NativeBody::Stream(ns)) => {
+            let hdr_cl = single_content_length(&data.headers);
             if let Some(e) = select_compression(comp, data.status, ae.as_deref(), &data.headers, hdr_cl) {
               apply_compression_headers(&mut data.headers, e);
               data.body = FinalizedBody::Stream { stream: Mutex::new(compress_stream_inner(e, Box::pin(ns.map(|r| r.map(Bytes::from_owner))))), content_length: None };
@@ -2142,7 +2247,7 @@ pub mod server {
                 }
               }
               FinalizedBody::Stream { stream, content_length } => {
-                let len = content_length.or(hdr_cl);
+                let len = content_length.or_else(|| single_content_length(&data.headers));
                 match select_compression(comp, data.status, ae.as_deref(), &data.headers, len) {
                   Some(e) => {
                     apply_compression_headers(&mut data.headers, e);
@@ -2160,7 +2265,8 @@ pub mod server {
       if native.is_none()
         && let FinalizedBody::Stream { stream, content_length } = data.body
       {
-        data.body = FinalizedBody::Stream { stream, content_length: content_length.or(hdr_cl) };
+        let len = content_length.or_else(|| single_content_length(&data.headers));
+        data.body = FinalizedBody::Stream { stream, content_length: len };
       }
     }
     (data, native)
@@ -2240,12 +2346,18 @@ pub mod server {
     }
     let method = lowercase_method(req.method());
     let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
-    let matched = match read(&state.routes).lookup(&method, req.path(), has_route_check) {
-      RouteLookup::Matched(m) => Some(m),
+    let lookup = read(&state.routes).lookup(&method, req.path(), has_route_check);
+    let out = match lookup {
+      RouteLookup::Single(entry, params) => {
+        let req = params.map_or_else(|| req.clone(), |p| req.with_params_arc(p));
+        req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
+        if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, &entry, req, res, noop_next()).await? }
+      }
+      RouteLookup::Matched(matched) => run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched)), 0).await?,
       RouteLookup::MethodNotAllowed(allow_hdr) => return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()),
       RouteLookup::OtherMethods(other_methods) => {
         let mut allowed = BTreeSet::new();
-        for (entry, params) in other_methods {
+        for (_, entry, params) in other_methods {
           if has_route_check && route_bailed(state, params.map_or_else(|| req.clone(), |p| req.with_params_arc(p)), &entry.0) {
             continue;
           }
@@ -2263,19 +2375,9 @@ pub mod server {
       }
       RouteLookup::NotFound => None,
     };
-    if let Some(mut matched) = matched {
-      let out = if matched.len() == 1 {
-        let (entry, params) = matched.pop().unwrap_or_else(|| unreachable!());
-        let req = params.map_or_else(|| req.clone(), |p| req.with_params_arc(p));
-        req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
-        if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, &entry, req, res, noop_next()).await? }
-      } else {
-        run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched)), 0).await?
-      };
-      if let Some(data) = out {
-        res.apply_data(data);
-        return Ok(());
-      }
+    if let Some(data) = out {
+      res.apply_data(data);
+      return Ok(());
     }
     if !res.is_finalized() && !run_fallbacks(state, req, res).await? {
       return Err(HttpError::new(404, Some("Not Found")).into());
@@ -2285,7 +2387,7 @@ pub mod server {
 
   fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
     Box::pin(async move {
-      let Some((entry, params)) = ctx.3.get(idx) else { return Ok(None) };
+      let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
       let (state, res) = (&ctx.0, &ctx.2);
       let req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_params_arc(Arc::clone(p)));
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
@@ -2341,43 +2443,46 @@ pub mod server {
       ),
       ErrorFormat::Legacy => ("application/json", serde_json::to_vec(&LegacyErrorBody { status, message: &msg, code: code.as_deref() }).unwrap_or_default()),
     };
-    res.with_data(|d, fin| {
-      d.set_status(status);
-      for (k, v) in extra {
-        d.headers.append(k, v);
-      }
-      d.headers.set_str("content-type", ct);
-      (d.body, *fin) = (FinalizedBody::from_bytes(Bytes::from(body)), true);
-    });
+    let mut g = lock(&res.inner);
+    g.data.set_status(status);
+    for (k, v) in extra {
+      g.data.headers.append(k, v);
+    }
+    g.data.headers.set_str("content-type", ct);
+    g.data.body = FinalizedBody::Empty;
+    g.native = (!body.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(body)));
+    g.finalized = true;
   }
 
-  fn extract_ntex_body(mut payload: ntex::http::Payload) -> IncomingBody {
+  fn poll_ntex_body_eager(mut payload: ntex::http::Payload) -> Result<IncomingBody, (Option<NativeBytes>, ntex::http::Payload)> {
     const EAGER_BODY_CAP: usize = 64 * 1024;
     if matches!(payload, ntex::http::Payload::None) {
-      return IncomingBody::Empty;
+      return Ok(IncomingBody::Empty);
     }
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
     let mut acc = NativeChunkAcc::default();
     loop {
       match std::pin::Pin::new(&mut payload).poll_next(&mut cx) {
-        std::task::Poll::Ready(None) => return acc.finish().map_or(IncomingBody::Empty, IncomingBody::Buffered),
+        std::task::Poll::Ready(None) => return Ok(acc.finish().map_or(IncomingBody::Empty, IncomingBody::Buffered)),
         std::task::Poll::Ready(Some(Err(e))) => {
           let err = ServerError::internal(format!("payload read: {e}"));
-          return match acc.finish() {
+          return Ok(match acc.finish() {
             Some(c) => IncomingBody::NativeStream(Box::pin(futures_util::stream::iter([Ok(c), Err(err)]))),
             None => IncomingBody::NativeStream(Box::pin(futures_util::stream::once(async move { Err(err) }))),
-          };
+          });
         }
         std::task::Poll::Ready(Some(Ok(chunk))) => {
           acc.push(chunk);
           if acc.total >= EAGER_BODY_CAP {
-            break;
+            return Err((acc.finish(), payload));
           }
         }
-        std::task::Poll::Pending => break,
+        std::task::Poll::Pending => return Err((acc.finish(), payload)),
       }
     }
-    let pre = acc.finish();
+  }
+
+  fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Payload) -> IncomingBody {
     let (tx, mut rx) = mpsc::channel::<Res<ntex::util::Bytes>>(4);
     ntex::rt::spawn(async move {
       if let Some(c) = pre
@@ -2400,28 +2505,28 @@ pub mod server {
       return encode_ntex_response(early, native);
     }
     let peer_ip = nreq.peer_addr().map(|a| a.ip());
-    let payload = nreq.take_payload();
-    let (inc, lazy_payload) = if matches!(payload, ntex::http::Payload::None) {
-      (IncomingBody::Empty, None)
-    } else {
-      let (trig_tx, trig_rx) = oneshot::channel::<oneshot::Sender<IncomingBody>>();
-      (IncomingBody::LazyNtex(trig_tx), Some((payload, trig_rx)))
+    let (inc, lazy_payload) = match poll_ntex_body_eager(nreq.take_payload()) {
+      Ok(ready) => (ready, None),
+      Err((pre, payload)) => {
+        let (trig_tx, trig_rx) = oneshot::channel::<oneshot::Sender<IncomingBody>>();
+        (IncomingBody::LazyNtex(trig_tx), Some((pre, payload, trig_rx)))
+      }
     };
     let uri = nreq.uri().path_and_query().as_str().to_owned();
     let headers = Headers::from_ntex(std::mem::take(nreq.headers_mut()));
     let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
-    let (resp, native) = if let Some((payload, trig_rx)) = lazy_payload {
+    let (resp, native) = if let Some((pre, payload, trig_rx)) = lazy_payload {
       let mut pipe = std::pin::pin!(execute_http_pipeline_native(state, req, hbytes));
       let mut trig_rx = std::pin::pin!(trig_rx);
-      let mut payload = Some(payload);
+      let mut pending = Some((pre, payload));
       std::future::poll_fn(|cx| {
         let mut feed = |cx: &mut std::task::Context<'_>| -> bool {
-          if payload.is_some()
+          if pending.is_some()
             && let std::task::Poll::Ready(res) = trig_rx.as_mut().poll(cx)
-            && let Some(p) = payload.take()
+            && let Some((pre, p)) = pending.take()
           {
             if let Ok(reply_tx) = res {
-              let _ = reply_tx.send(extract_ntex_body(p));
+              let _ = reply_tx.send(spawn_ntex_body_stream(pre, p));
             }
             return true;
           }
@@ -2477,8 +2582,8 @@ pub mod server {
     {
       b.reason(reason);
     }
-    let close = resp.force_close || resp.headers.get_all("connection").into_iter().any(|v| v.eq_ignore_ascii_case("close"));
-    let hdr_cl = single_content_length(&resp.headers);
+    let close = resp.force_close || resp.headers.get_all_iter("connection").any(|v| v.eq_ignore_ascii_case("close"));
+    let native_stream_cl = matches!(native, Some(NativeBody::Stream(_))).then(|| single_content_length(&resp.headers)).flatten();
     let mut hdrs = resp.headers.into_ntex();
     let mut r = match native {
       Some(NativeBody::Bytes(nb)) => {
@@ -2487,7 +2592,7 @@ pub mod server {
       }
       Some(NativeBody::Stream(ns)) => {
         hdrs.remove(ntex::http::header::CONTENT_LENGTH);
-        encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), hdr_cl)
+        encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), native_stream_cl)
       }
       None => match resp.body {
         FinalizedBody::Empty => {
@@ -3431,27 +3536,43 @@ pub mod middleware {
     use std::collections::{HashMap, VecDeque, hash_map::RandomState};
     use std::{
       hash::BuildHasher,
-      sync::Mutex,
+      sync::{Arc, Mutex},
       time::{Duration, Instant},
     };
 
     const SHARDS: usize = 16;
+    struct Entry {
+      key: Arc<str>,
+      cnt: u64,
+      exp: Instant,
+      seq: u64,
+    }
     struct Shard {
       cap: usize,
       seq: u64,
-      map: HashMap<String, (u64, Instant, u64)>,
-      active: VecDeque<(String, u64)>,
-      throttled: VecDeque<(String, u64)>,
+      index: HashMap<Arc<str>, usize>,
+      entries: Vec<Option<Entry>>,
+      free: Vec<usize>,
+      active: VecDeque<(usize, u64)>,
+      throttled: VecDeque<(usize, u64)>,
     }
     impl Shard {
-      fn pop_expired(queue: &mut VecDeque<(String, u64)>, map: &mut HashMap<String, (u64, Instant, u64)>, now: Instant) {
-        while let Some((old, g)) = queue.front() {
-          match map.get(old) {
-            Some(x) if x.2 == *g && now < x.1 => break,
-            Some(x) if x.2 == *g => {
-              if let Some((old, _)) = queue.pop_front() {
-                map.remove(&old);
-              }
+      fn new(cap: usize) -> Self {
+        Self { cap, seq: 0, index: HashMap::new(), entries: Vec::new(), free: Vec::new(), active: VecDeque::new(), throttled: VecDeque::new() }
+      }
+      fn remove_slot(slot: usize, entries: &mut [Option<Entry>], index: &mut HashMap<Arc<str>, usize>, free: &mut Vec<usize>) {
+        if let Some(entry) = entries[slot].take() {
+          index.remove(&entry.key);
+          free.push(slot);
+        }
+      }
+      fn pop_expired(queue: &mut VecDeque<(usize, u64)>, entries: &mut [Option<Entry>], index: &mut HashMap<Arc<str>, usize>, free: &mut Vec<usize>, now: Instant) {
+        while let Some(&(slot, g)) = queue.front() {
+          match entries.get(slot).and_then(Option::as_ref) {
+            Some(e) if e.seq == g && now < e.exp => break,
+            Some(e) if e.seq == g => {
+              queue.pop_front();
+              Self::remove_slot(slot, entries, index, free);
             }
             _ => {
               queue.pop_front();
@@ -3459,46 +3580,72 @@ pub mod middleware {
           }
         }
       }
-      fn evict_one(queue: &mut VecDeque<(String, u64)>, map: &mut HashMap<String, (u64, Instant, u64)>) -> bool {
-        while let Some((old, g)) = queue.pop_front() {
-          if map.get(&old).is_some_and(|x| x.2 == g) {
-            map.remove(&old);
+      fn evict_one(queue: &mut VecDeque<(usize, u64)>, entries: &mut [Option<Entry>], index: &mut HashMap<Arc<str>, usize>, free: &mut Vec<usize>) -> bool {
+        while let Some((slot, g)) = queue.pop_front() {
+          if entries.get(slot).and_then(Option::as_ref).is_some_and(|e| e.seq == g) {
+            Self::remove_slot(slot, entries, index, free);
             return true;
           }
         }
         false
       }
       fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-        Self::pop_expired(&mut self.active, &mut self.map, now);
-        Self::pop_expired(&mut self.throttled, &mut self.map, now);
-        let (cnt, exp, promoted) = if let Some((cnt, exp, seq)) = self.map.get_mut(key).filter(|e| now < e.1) {
-          let allowed = *cnt < max;
-          *cnt += u64::from(allowed);
-          let promoted = allowed && *cnt == max;
-          if promoted {
-            self.seq += 1;
-            *seq = self.seq;
-            self.throttled.push_back((key.to_owned(), self.seq));
+        Self::pop_expired(&mut self.active, &mut self.entries, &mut self.index, &mut self.free, now);
+        Self::pop_expired(&mut self.throttled, &mut self.entries, &mut self.index, &mut self.free, now);
+        if let Some(&slot) = self.index.get(key) {
+          if let Some(e) = self.entries[slot].as_mut()
+            && now < e.exp
+          {
+            let allowed = e.cnt < max;
+            e.cnt += u64::from(allowed);
+            if allowed && e.cnt == max {
+              self.seq += 1;
+              e.seq = self.seq;
+              self.throttled.push_back((slot, self.seq));
+            }
+            return RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.cnt), reset_secs: e.exp.saturating_duration_since(now).as_secs().max(1) };
           }
-          return RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(*cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) };
-        } else {
-          if !self.map.contains_key(key) && self.map.len() >= self.cap && !Self::evict_one(&mut self.active, &mut self.map) {
-            Self::evict_one(&mut self.throttled, &mut self.map);
-          }
+          // Existing key expired: reuse its slot in place with 0 new allocations.
           self.seq += 1;
           let exp = now + win;
-          let owned = key.to_owned();
           let allowed = max > 0;
           let init_cnt = u64::from(allowed);
-          if init_cnt >= max {
-            self.throttled.push_back((owned.clone(), self.seq));
-          } else {
-            self.active.push_back((owned.clone(), self.seq));
+          if let Some(e) = self.entries[slot].as_mut() {
+            e.cnt = init_cnt;
+            e.exp = exp;
+            e.seq = self.seq;
           }
-          self.map.insert(owned, (init_cnt, exp, self.seq));
-          (init_cnt, exp, allowed)
+          if init_cnt >= max {
+            self.throttled.push_back((slot, self.seq));
+          } else {
+            self.active.push_back((slot, self.seq));
+          }
+          return RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(init_cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) };
+        }
+        if self.index.len() >= self.cap && !Self::evict_one(&mut self.active, &mut self.entries, &mut self.index, &mut self.free) {
+          Self::evict_one(&mut self.throttled, &mut self.entries, &mut self.index, &mut self.free);
+        }
+        self.seq += 1;
+        let exp = now + win;
+        let allowed = max > 0;
+        let init_cnt = u64::from(allowed);
+        let owned: Arc<str> = Arc::from(key);
+        let entry = Entry { key: Arc::clone(&owned), cnt: init_cnt, exp, seq: self.seq };
+        let slot = if let Some(s) = self.free.pop() {
+          self.entries[s] = Some(entry);
+          s
+        } else {
+          let s = self.entries.len();
+          self.entries.push(Some(entry));
+          s
         };
-        RateLimitResult { allowed: promoted, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
+        self.index.insert(owned, slot);
+        if init_cnt >= max {
+          self.throttled.push_back((slot, self.seq));
+        } else {
+          self.active.push_back((slot, self.seq));
+        }
+        RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(init_cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
       }
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3532,8 +3679,7 @@ pub mod middleware {
     impl RateLimitStore {
       pub fn new(cfg: &RateLimitConfig) -> Self {
         let t = cfg.max_keys.max(1);
-        let shards =
-          std::array::from_fn(|i| Mutex::new(Shard { cap: (t / SHARDS + usize::from(i < t % SHARDS)).max(1), seq: 0, map: HashMap::new(), active: VecDeque::new(), throttled: VecDeque::new() }));
+        let shards = std::array::from_fn(|i| Mutex::new(Shard::new((t / SHARDS + usize::from(i < t % SHARDS)).max(1))));
         Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
       }
       pub fn check_at(&self, key: &str, now: Instant) -> RateLimitResult {
@@ -3545,34 +3691,84 @@ pub mod middleware {
       }
     }
     #[cfg(not(target_arch = "wasm32"))]
+    fn fmt_u64_stack(mut n: u64, buf: &mut [u8; 20]) -> &[u8] {
+      if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+      }
+      let mut i = 20;
+      while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+      }
+      &buf[i..]
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn fmt_ip_stack(ip: std::net::IpAddr, buf: &mut [u8; 45]) -> &str {
+      use std::io::Write;
+      let mut cur = std::io::Cursor::new(&mut buf[..]);
+      let _ = write!(cur, "{ip}");
+      let len = cur.position() as usize;
+      std::str::from_utf8(&buf[..len]).unwrap_or("unknown")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn register(ctx: &cordis_core::Context, cfg: RateLimitConfig) -> Result<cordis_core::Disposable, crate::ServerError> {
+      use ntex::http::header::{HeaderName, HeaderValue};
+      struct RateLimitState {
+        store: RateLimitStore,
+        trust_proxy: super::forwarded::TrustProxyMatcher,
+        cfg: RateLimitConfig,
+        h_limit: HeaderName,
+        h_remaining: HeaderName,
+        h_reset: HeaderName,
+        limit_val: HeaderValue,
+      }
       let trust_proxy = cfg.trust_proxy.compile();
-      let st = std::sync::Arc::new((RateLimitStore::new(&cfg), trust_proxy, cfg));
+      let mut lbuf = [0u8; 20];
+      let limit_val = HeaderValue::from_bytes(fmt_u64_stack(cfg.max, &mut lbuf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+      let st = Arc::new(RateLimitState {
+        store: RateLimitStore::new(&cfg),
+        trust_proxy,
+        cfg,
+        h_limit: HeaderName::from_static("x-ratelimit-limit"),
+        h_remaining: HeaderName::from_static("x-ratelimit-remaining"),
+        h_reset: HeaderName::from_static("x-ratelimit-reset"),
+        limit_val,
+      });
       on_request!(ctx, move |p, next| {
-        let st = std::sync::Arc::clone(&st);
-        Box::pin(async move {
-          if st.2.max == 0 {
-            return next().await;
+        if st.cfg.max == 0 {
+          return next();
+        }
+        let mut ip_buf = [0u8; 45];
+        let key = match p.req.remote_ip() {
+          Some(ip) => {
+            let xff = p.req.headers().get_cow("x-forwarded-for");
+            let resolved = st.trust_proxy.resolve_client_ip(ip, xff.as_deref());
+            fmt_ip_stack(resolved, &mut ip_buf)
           }
-          let xff = p.req.headers().get_cow("x-forwarded-for");
-          let key = p.req.remote_ip().map_or_else(|| "unknown".into(), |ip| st.1.resolve_client_ip(ip, xff.as_deref()).to_string());
-          let r = st.0.check(&key);
-          if r.allowed {
-            if st.2.add_headers {
-              p.res.with_headers(|h| {
-                h.set("x-ratelimit-limit", r.limit.to_string());
-                h.set("x-ratelimit-remaining", r.remaining.to_string());
-                h.set("x-ratelimit-reset", r.reset_secs.to_string());
-              });
-            }
-            return next().await;
+          None => "unknown",
+        };
+        let r = st.store.check(key);
+        if r.allowed {
+          if st.cfg.add_headers {
+            let mut rem_buf = [0u8; 20];
+            let mut rst_buf = [0u8; 20];
+            let rem_val = HeaderValue::from_bytes(fmt_u64_stack(r.remaining, &mut rem_buf)).unwrap_or_else(|_| HeaderValue::from_static("0"));
+            let rst_val = HeaderValue::from_bytes(fmt_u64_stack(r.reset_secs, &mut rst_buf)).unwrap_or_else(|_| HeaderValue::from_static("1"));
+            p.res.with_headers(|h| {
+              h.set_ntex_header(st.h_limit.clone(), st.limit_val.clone());
+              h.set_ntex_header(st.h_remaining.clone(), rem_val);
+              h.set_ntex_header(st.h_reset.clone(), rst_val);
+            });
           }
-          let mut err = crate::HttpError::new(429, Some(st.2.error_message.clone())).with_code("RATE_LIMITED");
-          if st.2.add_headers {
-            err.headers.extend([("x-ratelimit-limit".into(), r.limit.to_string()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]);
-          }
-          Ok(Err(err.into()))
-        })
+          return next();
+        }
+        let mut err = crate::HttpError::new(429, Some(st.cfg.error_message.clone())).with_code("RATE_LIMITED");
+        if st.cfg.add_headers {
+          err.headers.extend([("x-ratelimit-limit".into(), r.limit.to_string()), ("x-ratelimit-remaining".into(), "0".into()), ("retry-after".into(), r.reset_secs.to_string())]);
+        }
+        Box::pin(std::future::ready(Ok(Err(err.into()))))
       })
       .map_err(Into::into)
     }
@@ -3933,7 +4129,7 @@ pub mod middleware {
             None => format!("W/\"{:x}-{:x}\"", s.size, s.mtime_ms.max(0) as u64),
           });
           let last_mod = (st.cfg.last_modified && s.mtime_ms >= 0).then(|| format_http_date((s.mtime_ms / 1000) as u64)).flatten();
-          if is_fresh(req.headers(), etag.as_deref(), Some(s.mtime_ms)) {
+          if is_fresh(req.headers(), etag.as_deref(), if st.cfg.last_modified { Some(s.mtime_ms) } else { None }) {
             res.finish_empty(304, |h| apply_common_headers(h, &st.cfg, etag.as_deref(), last_mod.as_deref(), pre));
             return Ok(None);
           }

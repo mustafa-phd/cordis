@@ -3241,7 +3241,9 @@ mod middleware_and_security {
 
     // Under concurrent non-throttled key flooding, actively throttled canaries remain protected
     // while every new client is admitted in O(1) without fail-closed 429 DoS.
-    let evict_store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 128, ..RateLimitConfig::default() }));
+    // 160 keys across 16 shards gives per-shard cap = 10, so even in the worst-case hash
+    // distribution where all 8 canaries land in one shard, >= 2 active slots remain for flood keys.
+    let evict_store = Arc::new(RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 160, ..RateLimitConfig::default() }));
     let canaries: Vec<String> = (0..8).map(|i| format!("canary-{i}")).collect();
     for key in &canaries {
       assert!(evict_store.check(key).allowed && evict_store.check(key).allowed && !evict_store.check(key).allowed);
@@ -3284,6 +3286,33 @@ mod middleware_and_security {
     let expiry_store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 30, max_keys: 16, ..RateLimitConfig::default() });
     assert!(expiry_store.check_at("win-key", t0).allowed && !expiry_store.check_at("win-key", t0).allowed && expiry_store.check_at("win-key", t0 + Duration::from_millis(30)).allowed);
     ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "rate-limit")]
+  #[test]
+  fn rate_limit_o1_slab_saturation_flood_regression() {
+    use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
+    use std::time::Instant;
+
+    let t0 = Instant::now();
+    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() });
+    // Saturate and churn 20_000 distinct keys across the bounded slab; must remain fast O(1)
+    // and reuse freed slab slots without unbounded growth.
+    for i in 0..20_000usize {
+      let key = format!("flood-key-{i}");
+      let r1 = store.check_at(&key, t0);
+      assert!(r1.allowed && r1.remaining == 1);
+      let r2 = store.check_at(&key, t0);
+      assert!(r2.allowed && r2.remaining == 0);
+      let r3 = store.check_at(&key, t0);
+      assert!(!r3.allowed && r3.remaining == 0);
+    }
+    // After window expiry, expired slots are pruned from the front in O(1) and reused cleanly.
+    let t1 = t0 + Duration::from_millis(60_000);
+    for i in 0..128usize {
+      let r = store.check_at(&format!("post-expiry-{i}"), t1);
+      assert!(r.allowed && r.remaining == 1);
+    }
   }
 
   #[cfg(all(feature = "forwarded", feature = "rate-limit"))]
