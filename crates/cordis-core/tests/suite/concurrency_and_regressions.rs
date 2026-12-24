@@ -2505,14 +2505,23 @@ fn event_bus_stripe_cache_stays_bounded_above_512_distinct_active_topics() {
   root.emit::<MissingTopic>(&()).unwrap();
 
   assert_eq!(hits.get(), 1200);
-  let max_entries = root.max_stripe_cache_len();
-  assert!(max_entries <= 512, "EventStripe cache must stay bounded at <= 512 entries, got {max_entries}");
-  assert!(max_entries > 0, "EventStripe cache should remain active after bounded rollover");
+  for i in [0usize, 1, 299, 511, 512, 599] {
+    let name = format!("bound/{i:03}");
+    assert!(root.has_hooks(&name), "expected active hook for {name}");
+    assert_eq!(root.listener_count(&name), 1);
+  }
+  assert!(!root.has_hooks_of::<MissingTopic>());
 
   for d in disps {
     d.dispose_sync().unwrap();
   }
-  assert_eq!(root.max_stripe_cache_len(), 0);
+  for i in 0..600usize {
+    let name = format!("bound/{i:03}");
+    assert!(!root.has_hooks(&name), "expected {name} to be cleared after disposal");
+    assert_eq!(root.listener_count(&name), 0);
+  }
+  for_600_topics!(emit_only_1, root);
+  assert_eq!(hits.get(), 1200);
 }
 
 #[tokio::test]

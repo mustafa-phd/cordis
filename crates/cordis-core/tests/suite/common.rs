@@ -202,6 +202,7 @@ impl<T: Clone> Slot<T> {
 pub(crate) struct Gate {
   entered: Arc<Notify>,
   release: Arc<Notify>,
+  released_all: Arc<AtomicBool>,
 }
 
 impl Gate {
@@ -222,11 +223,18 @@ impl Gate {
   }
 
   pub(crate) fn release_all(&self) {
+    self.released_all.store(true, Ordering::Release);
     self.release.notify_waiters();
   }
 
   pub(crate) async fn wait_release(&self) {
-    self.release.notified().await;
+    let notified = self.release.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if self.released_all.load(Ordering::Acquire) {
+      return;
+    }
+    notified.await;
   }
 }
 

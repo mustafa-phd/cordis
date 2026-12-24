@@ -1,4 +1,6 @@
-use crate::common::{Counter, EventLog, Flag, Gate, async_disposer, gated_dependent, mount, mount_with, noop_component, provide_named_component, record_errors, silence_errors, sync_component};
+use crate::common::{
+  Counter, EventLog, Flag, Gate, async_disposer, gated_dependent, mount, mount_with, noop_component, provide_named_component, provide_typed_component, record_errors, silence_errors, sync_component,
+};
 use crate::{define_event, define_service};
 use cordis_core::{Component, Context, CoreError, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, Inject, Service, ServiceEvent, SyncMode};
 use std::any::Any;
@@ -1179,4 +1181,101 @@ async fn updating_provider_keeps_service_visible_without_spurious_restarts() {
   assert_eq!((provider.state(), provider.is_ready(), dep.state()), (FiberState::Active, true, FiberState::Active));
   assert_eq!(dep_runs.get(), 1, "Active <-> Updating transitions must not restart dependents");
   assert_eq!(service_events.get(), 0, "Active <-> Updating transitions must not emit spurious ServiceEvents");
+}
+
+#[tokio::test]
+async fn sync_provider_disposal_dependent_fallback_recursive_children_and_alias_pruning() {
+  #[derive(Clone)]
+  struct SyncProvSvc(u32);
+  impl Service for SyncProvSvc {
+    const NAME: &'static str = "sync-prov-svc";
+    type Metadata = ();
+  }
+
+  // 1. Provider with zero dependents disposes cleanly and removes service & provider buckets.
+  let root = Context::new();
+  let prov_fiber = mount(&root, provide_typed_component("ZeroDepProv", SyncProvSvc(10)).with_provide([SyncProvSvc::NAME])).await;
+  assert_eq!(root.service::<SyncProvSvc>().unwrap().0, 10);
+  prov_fiber.dispose().await.unwrap();
+  assert_eq!(prov_fiber.state(), FiberState::Disposed);
+  assert!(root.get_service::<SyncProvSvc>().is_none());
+  assert_eq!(root.provider_bucket_count(), 0);
+
+  // 2. Provider with an active slow dependent falls back to async disposal and waits for release.
+  let gate = Gate::new();
+  let prov_fiber2 = mount(&root, provide_typed_component("WithDepProv", SyncProvSvc(20)).with_provide([SyncProvSvc::NAME])).await;
+  let dep_fiber = mount(&root, gated_dependent(SyncProvSvc::NAME, &gate)).await;
+  assert_eq!(dep_fiber.state(), FiberState::Active);
+
+  let dispose_fut = prov_fiber2.dispose();
+  tokio::pin!(dispose_fut);
+  tokio::select! {
+    _ = &mut dispose_fut => panic!("provider with active dependent must wait for dependent teardown"),
+    () = gate.wait_entered() => {}
+  }
+  assert_eq!(prov_fiber2.state(), FiberState::Unloading);
+  gate.release_all();
+  dispose_fut.await.unwrap();
+  root.flush().await;
+  assert_eq!(prov_fiber2.state(), FiberState::Disposed);
+  assert!(root.get_service::<SyncProvSvc>().is_none());
+  dep_fiber.dispose().await.unwrap();
+
+  // 3. Recursive sync parent-child disposal preserves LIFO order and falls back when a child is async.
+  let order = EventLog::<&'static str>::new();
+  let ord_p = order.clone();
+  let parent = mount(
+    &root,
+    Component::new(move |ctx| {
+      let ord_c1 = ord_p.clone();
+      let c1 = ctx.use_component(
+        Component::new(move |_| {
+          let ord = ord_c1.clone();
+          Ok(EffectOutput::sync(move || {
+            ord.push("child1");
+            Ok(())
+          }))
+        })
+        .with_name("SyncChild1"),
+      )?;
+      let ord_c2 = ord_p.clone();
+      let c2 = ctx.use_component(
+        Component::new(move |_| {
+          let ord = ord_c2.clone();
+          Ok(EffectOutput::sync(move || {
+            ord.push("child2");
+            Ok(())
+          }))
+        })
+        .with_name("SyncChild2"),
+      )?;
+      let _ = (c1, c2);
+      Ok(EffectOutput::None)
+    })
+    .with_name("SyncParent"),
+  )
+  .await;
+  root.flush().await;
+  parent.dispose().await.unwrap();
+  assert_eq!(parent.state(), FiberState::Disposed);
+  assert_eq!(order.take(), vec!["child2", "child1"]);
+
+  // 4. Reverse alias pruning cleans up chains of replaced aliases without leaking unrelated components.
+  let mut comp = noop_component("AliasChain0");
+  let first = comp.clone();
+  let alias_fiber = mount(&root, comp.clone()).await;
+  for i in 1..=64usize {
+    let next = noop_component(&format!("AliasChain{i}"));
+    let updated = root.try_replace(&comp, next.clone()).unwrap();
+    assert_eq!(updated.len(), 1);
+    comp = next;
+  }
+  root.flush().await;
+  assert!(root.has_component(&first));
+  let unrelated = mount(&root, noop_component("Unrelated")).await;
+  unrelated.dispose().await.unwrap();
+  assert!(root.has_component(&first), "pruning unrelated component must not affect active aliases");
+  alias_fiber.dispose().await.unwrap();
+  assert!(!root.has_component(&first), "pruning target runtime must clear all reverse aliases");
+  assert_eq!(root.component_count(), 0);
 }

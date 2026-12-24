@@ -1468,3 +1468,52 @@ async fn borrowed_with_service_and_with_service_named_cover_realms_injection_and
 
   root.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn isolated_lookup_ancestor_admission_inactive_context_and_mt_child_with_service() {
+  define_service!(AdmSvc(u64), "adm-test-svc");
+
+  let root = Context::new();
+  let _d_root = root.provide(Arc::new(AdmSvc(1))).unwrap();
+  let realm = RealmId::new();
+  let iso = root.isolate::<AdmSvc>(Some(realm));
+  let _d_iso = iso.provide(Arc::new(AdmSvc(99))).unwrap();
+
+  // 1. Isolated lookup resolves realm-specific binding.
+  assert_eq!(root.with_service::<AdmSvc, _>(|s| s.0).unwrap(), 1);
+  assert_eq!(iso.with_service::<AdmSvc, _>(|s| s.0).unwrap(), 99);
+
+  // 2. Ancestor-delegated admission: parent injects AdmSvc, child does not inject it directly.
+  let parent = mount(&iso, noop_component("AdmParent").with_inject([AdmSvc::NAME])).await;
+  let child = mount(&parent.ctx(), noop_component("AdmChild")).await;
+  let child_ctx = child.ctx();
+  assert_eq!(child_ctx.with_service::<AdmSvc, _>(|s| s.0).unwrap(), 99);
+
+  // 3. Multi-thread concurrent child with_service() hits zero-refcount admission path safely.
+  let barrier = Arc::new(std::sync::Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..4 {
+    let (ctx, b) = (child_ctx.clone(), Arc::clone(&barrier));
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      for _ in 0..10_000 {
+        assert_eq!(ctx.with_service::<AdmSvc, _>(|s| s.0).unwrap(), 99);
+      }
+    }));
+  }
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // 4. Pending (inactive) fiber returns CoreError::InactiveContext for required injected service.
+  define_service!(MissingDepSvc, "missing-dep-svc");
+  let pending = root.use_component(noop_component("PendingFiber").with_inject([MissingDepSvc::NAME, AdmSvc::NAME])).unwrap();
+  root.flush().await;
+  assert_eq!(pending.state(), FiberState::Pending);
+  assert!(matches!(pending.ctx().with_service::<AdmSvc, _>(|s| s.0), Err(CoreError::InactiveContext(_))));
+
+  pending.dispose().await.unwrap();
+  child.dispose().await.unwrap();
+  parent.dispose().await.unwrap();
+  root.fiber().dispose().await.unwrap();
+}
