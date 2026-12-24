@@ -1121,14 +1121,15 @@ struct ServiceRegistryInner {
 }
 impl ServiceRegistryInner {
   fwd! {
-    fn lookup_slot(&self, name: &str, typed: Option<TypeId>, realm: RealmId, check_ctx: &Context) -> Option<Arc<ServiceBinding>> => { let t = read(&self.slots); let b = typed.and_then(|tid| t.typed.get(&(tid, realm))).or_else(|| t.named.get(&(name.to_owned(), realm)))?; b.allows(check_ctx).then(|| Arc::clone(b)) };
+    fn lookup_slot(&self, name: &str, typed: Option<TypeId>, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> => { let t = read(&self.slots); let b = typed.and_then(|tid| t.typed.get(&(tid, realm))).or_else(|| t.named.get(&(name.to_owned(), realm)))?; ((b.ctx.fiber().is_ready() || (!strict && b.ctx.fiber().is_ancestor_of(check_ctx.fiber()))) && b.allows(check_ctx)).then(|| Arc::clone(b)) };
     fn downcast_scoped[T: Any + Send + Sync + 'static](b: &ServiceBinding, use_site: &Context, name: &str) -> Result<Scoped<T>, CoreError> => Arc::clone(&read(&b.val).value).downcast::<T>().map(|v| Scoped::from_def(v, &b.ctx, use_site.clone())).map_err(|_| CoreError::TypeMismatch { service: name.to_owned(), expected: type_name::<T>().to_owned() });
-    fn try_get[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Option<Scoped<T>> => { let b = self.lookup_slot(name, typed, ctx.realm_id(name), ctx)?; Arc::clone(&read(&b.val).value).downcast::<T>().ok().map(|v| Scoped::from_def(v, &b.ctx, ctx.clone())) };
+    fn try_get[T: Any + Send + Sync + 'static](&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Option<Scoped<T>> => { let b = self.lookup_slot(name, typed, ctx.realm_id(name), ctx, false)?; Arc::clone(&read(&b.val).value).downcast::<T>().ok().map(|v| Scoped::from_def(v, &b.ctx, ctx.clone())) };
+    fn notify_if_ready(&self, ctx: &Context, name: &str, realm: RealmId) => if ctx.fiber().is_ready() { self.notify_service_change(ctx, name, realm); };
   }
   fn resolve<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
     let realm = ctx.realm_id(name);
     if ctx.fiber().is_root() {
-      let b = self.lookup_slot(name, typed, realm, ctx).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
+      let b = self.lookup_slot(name, typed, realm, ctx, false).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
       return Self::downcast_scoped::<T>(&b, ctx, name);
     }
     let (adm_fiber, optional) = check_admission(ctx, name).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
@@ -1141,7 +1142,7 @@ impl ServiceRegistryInner {
     {
       return Err(CoreError::InactiveContext(name.to_owned()));
     }
-    if let Some(b) = self.lookup_slot(name, typed, realm, ctx) {
+    if let Some(b) = self.lookup_slot(name, typed, realm, ctx, false) {
       return Self::downcast_scoped::<T>(&b, ctx, name);
     }
     let bound = adm_fiber.as_ref().and_then(|f| read(&f.inner.data).dependencies.get(&(name.to_owned(), realm)).cloned()).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
@@ -1191,7 +1192,7 @@ impl ServiceRegistryInner {
       let _ = ctx.emit::<ServiceEvent>(&ServiceChangePayload { name: name.to_owned(), realm });
     }
   }
-  fn unregister_binding(&self, binding: &Arc<ServiceBinding>) -> bool {
+  fn unregister_binding(&self, binding: &Arc<ServiceBinding>, notify: bool) -> bool {
     let removed = {
       let mut table = write(&self.slots);
       let key = (binding.name.as_ref().to_owned(), binding.realm);
@@ -1208,7 +1209,7 @@ impl ServiceRegistryInner {
       }
     };
     binding.ctx.fiber().remove_provision(binding);
-    if removed {
+    if removed && notify {
       self.notify_service_change(&binding.ctx, &binding.name, binding.realm);
       let deps: Vec<_> = lock(&binding.dependents).values().cloned().collect();
       deps.into_iter().for_each(|dep| dep.trigger_reevaluate());
@@ -1281,7 +1282,7 @@ impl ServiceRegistry {
         table.typed.insert((tid, realm), binding);
       }
     }
-    inner.notify_service_change(&self.0, name, realm);
+    inner.notify_if_ready(&self.0, name, realm);
     Ok(())
   }
   fn provide_inner(&self, name: Cow<'static, str>, typed_key: Option<TypeId>, value: AnyArc, check: Option<ValueCheckFn>) -> Result<Disposable, CoreError> {
@@ -1317,11 +1318,11 @@ impl ServiceRegistry {
           }
         }
         owner_e.fiber().add_provision(Arc::clone(&binding));
-        inner.notify_service_change(&owner_e, &name, realm);
+        inner.notify_if_ready(&owner_e, &name, realm);
         let (inner_d, bind_d) = (Arc::clone(&inner), Arc::clone(&binding));
         Ok(EffectOutput::async_disposer(move || {
           Box::pin(async move {
-            if inner_d.unregister_binding(&bind_d) {
+            if inner_d.unregister_binding(&bind_d, bind_d.ctx.fiber().is_ready()) {
               let _wake = DropGuard(Some(|| inner_d.wake_contenders(&bind_d.name, bind_d.realm)));
               if !lock(&bind_d.dependents).is_empty() {
                 bind_d.ctx.inner.root.runtime.wait_until(&bind_d.release_notify, || lock(&bind_d.dependents).is_empty()).await;
@@ -1707,6 +1708,9 @@ pub enum FiberState {
   Unloading,
   Updating,
 }
+impl FiberState {
+  fwd! { fn is_ready(self) -> bool => matches!(self, Self::Active | Self::Updating); }
+}
 
 pub struct UpdateNext<T: Send + Sync + 'static> {
   cell: Arc<Mutex<AnyArc>>,
@@ -1802,6 +1806,7 @@ struct FiberInner {
   parent: Option<Context>,
   ancestor_ids: Arc<[u64]>,
   options: FiberOptions,
+  ready: AtomicBool,
   active_tasks: AtomicUsize,
   tasks_notify: Notify,
   settle_notify: Notify,
@@ -1828,6 +1833,7 @@ impl Eq for Fiber {}
 impl Fiber {
   fn build(id: u64, is_root: bool, root: Arc<RootState>, parent: Option<Context>, options: FiberOptions, data: FiberData) -> Self {
     let ancestor_ids = parent.as_ref().map_or_else(|| Arc::from([id]), |p| append_u64(&p.fiber().inner.ancestor_ids, id));
+    let ready = AtomicBool::new(data.state.is_ready());
     Self {
       inner: Arc::new(FiberInner {
         id,
@@ -1836,6 +1842,7 @@ impl Fiber {
         parent,
         ancestor_ids,
         options,
+        ready,
         active_tasks: AtomicUsize::new(0),
         tasks_notify: Notify::new(),
         settle_notify: Notify::new(),
@@ -1853,7 +1860,11 @@ impl Fiber {
     pub fn inject(&self) -> Inject => read(&self.inner.data).inject.clone();
     pub fn state(&self) -> FiberState => read(&self.inner.data).state;
     pub fn generation(&self) -> u64 => read(&self.inner.data).generation;
-    pub fn is_ready(&self) -> bool => self.state() == FiberState::Active;
+    pub fn is_ready(&self) -> bool => self.inner.ready.load(Ordering::Acquire);
+    fn set_state_locked(&self, d: &mut FiberData, s: FiberState) -> bool => { let (was, now) = (d.state.is_ready(), s.is_ready()); d.state = s; self.inner.ready.store(now, Ordering::Release); was != now };
+    fn set_state(&self, s: FiberState) -> bool => self.set_state_locked(&mut write(&self.inner.data), s);
+    fn report_if_err(&self, r: Result<(), CoreError>) => if let Err(e) = r { self.report_error(e); };
+    fn notify_provisions_if(&self, notify: bool) => if notify { let provs: Vec<_> = read(&self.inner.data).provisions.values().cloned().collect(); let svcs = &self.inner.root.services; for b in provs { if read(&svcs.slots).named.get(&(b.name.as_ref().to_owned(), b.realm)).is_some_and(|c| c.id == b.id) { svcs.notify_service_change(&b.ctx, &b.name, b.realm); } } };
     pub fn ctx(&self) -> Context => { let d = read(&self.inner.data); d.ctx.clone().unwrap_or_else(|| self.make_ctx(d.generation)) };
     pub fn signal(&self) -> AbortSignal => { let mut d = write(&self.inner.data); if !d.is_running() { AbortSignal { inner: AbortInner::new(true) } } else { d.signal.get_or_insert_with(|| AbortSignal { inner: AbortInner::new(false) }).clone() } };
     pub fn effect[F: FnOnce() -> Result<EffectOutput, CoreError>](&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> => self.effect_in_context(&self.ctx(), setup, label);
@@ -1974,7 +1985,7 @@ impl Fiber {
       FiberState::Pending => {
         let base = self.ctx();
         let mut missing: Vec<String> =
-          read(&self.inner.data).inject.required_names().into_iter().filter(|d| self.inner.root.services.lookup_slot(d, None, base.realm_id(d), &base).is_none()).collect();
+          read(&self.inner.data).inject.required_names().into_iter().filter(|d| self.inner.root.services.lookup_slot(d, None, base.realm_id(d), &base, true).is_none()).collect();
         missing.sort();
         FiberSnapshot::Pending { missing }
       }
@@ -2157,7 +2168,8 @@ impl Fiber {
       (d.failure, d.needs_reeval) = (None, true);
       return;
     }
-    (d.failure, d.state) = (Some(err.clone()), FiberState::Failed);
+    d.failure = Some(err.clone());
+    self.set_state_locked(&mut d, FiberState::Failed);
     drop(d);
     self.report_error(err);
   }
@@ -2165,7 +2177,8 @@ impl Fiber {
     let (base, declared) = (self.ctx(), read(&self.inner.data).runtime.as_ref().map(|r| r.provide.clone()).unwrap_or_default());
     let (rt_id, old_inject, pending_update) = {
       let mut d = write(&self.inner.data);
-      (d.state, d.live, d.needs_reeval, d.needs_restart, d.observed) = (FiberState::Disposed, false, false, false, d.requested);
+      self.set_state_locked(&mut d, FiberState::Disposed);
+      (d.live, d.needs_reeval, d.needs_restart, d.observed) = (false, false, false, d.requested);
       let pu = d.pending_update.take();
       let (rt_id, old_inject) = if !self.is_root() {
         (d.config, d.ctx, d.failure) = (None, None, None);
@@ -2200,21 +2213,18 @@ impl Fiber {
   }
   async fn dispose_effect_entry(&self, entry: Arc<EffectEntry>, get_deadline: impl FnOnce() -> Deadline) -> Option<CoreError> {
     if !entry.has_async_disposer() {
-      if let Err(e) = entry.dispose_sync_only() {
-        self.report_error(e);
-      }
+      self.report_if_err(entry.dispose_sync_only());
       return None;
     }
     match run_before(get_deadline(), entry.dispose_async()).await {
-      Ok(Ok(())) => None,
-      Ok(Err(e)) => {
-        self.report_error(e);
+      Ok(r) => {
+        self.report_if_err(r);
         None
       }
       Err(d) => Some(self.timeout_err("dispose", d)),
     }
   }
-  async fn cleanup_effects_and_deps(&self) -> Result<(), CoreError> {
+  async fn cleanup_effects_and_deps(&self, notify: bool) -> Result<(), CoreError> {
     let (signal, tasks_cancel, mut disposables, provisions) = {
       let mut d = write(&self.inner.data);
       (d.signal.take(), d.tasks_cancel.take(), std::mem::take(&mut d.disposables), std::mem::take(&mut d.provisions))
@@ -2223,20 +2233,16 @@ impl Fiber {
       let mut idx = write(&self.inner.root.components.providers);
       provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
     }
-    if let Some(sig) = signal {
-      sig.trigger(None);
-    }
+    signal.into_iter().for_each(|s| s.trigger(None));
     let (mut deadline, mut timeout_err): (Option<Deadline>, Option<CoreError>) = (None, None);
     let mut get_deadline = || *deadline.get_or_insert_with(|| start_deadline(self.inner.options.dispose_timeout.or(Some(DEFAULT_DISPOSE_TIMEOUT))));
     if self.inner.active_tasks.load(Ordering::Acquire) > 0
       && let Err(d) = run_before(get_deadline(), self.inner.root.runtime.wait_until(&self.inner.tasks_notify, || self.inner.active_tasks.load(Ordering::Acquire) == 0)).await
     {
-      if let Some(cancel) = tasks_cancel {
-        cancel.trigger(None);
-      }
+      tasks_cancel.into_iter().for_each(|c| c.trigger(None));
       timeout_err.get_or_insert_with(|| self.timeout_err("dispose", d));
     }
-    provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b));
+    provisions.values().for_each(|b| _ = self.inner.root.services.unregister_binding(b, notify));
     for b in provisions.values() {
       if !lock(&b.dependents).is_empty()
         && let Err(d) = run_before(get_deadline(), b.ctx.inner.root.runtime.wait_until(&b.release_notify, || lock(&b.dependents).is_empty())).await
@@ -2279,9 +2285,7 @@ impl Fiber {
       signal = d.signal.take();
       true
     });
-    if let Some(sig) = signal {
-      sig.trigger(None);
-    }
+    signal.into_iter().for_each(|s| s.trigger(None));
     if !in_apply {
       self.inner.root.runtime.wait_until(&self.inner.settle_notify, || self.state() == FiberState::Disposed).await;
     }
@@ -2356,35 +2360,30 @@ impl Fiber {
   async fn step_stop(&self) {
     if self.is_root() {
       write(&self.inner.data).needs_restart = false;
-      if let Err(e) = self.cleanup_effects_and_deps().await {
-        self.report_error(e);
-      }
+      self.report_if_err(self.cleanup_effects_and_deps(true).await);
       write(&self.inner.data).generation += 1;
       return;
     }
-    let (disposed, was_restart) = {
+    let (disposed, was_restart, was_ready) = {
       let mut d = write(&self.inner.data);
       let w = std::mem::replace(&mut d.needs_restart, false);
       d.needs_reeval = false;
-      (d.disposed, w)
+      (d.disposed, w, self.set_state_locked(&mut d, FiberState::Unloading))
     };
-    write(&self.inner.data).state = FiberState::Unloading;
-    let res = self.cleanup_effects_and_deps().await;
+    let res = self.cleanup_effects_and_deps(was_ready).await;
     if disposed || read(&self.inner.data).disposed {
-      if let Err(e) = res {
-        self.report_error(e);
-      }
+      self.report_if_err(res);
       self.complete_disposed();
     } else if let Err(e) = res {
       if was_restart {
         self.record_failure(e);
       } else {
         self.report_error(e);
-        write(&self.inner.data).state = FiberState::Pending;
+        self.set_state(FiberState::Pending);
       }
     } else {
       let mut d = write(&self.inner.data);
-      d.state = FiberState::Pending;
+      self.set_state_locked(&mut d, FiberState::Pending);
       if was_restart {
         d.needs_reeval = true;
       }
@@ -2397,17 +2396,14 @@ impl Fiber {
       d.needs_reeval = false;
       (d.inject.required_names(), d.inject.optional_names())
     };
-    let resolve = |dep: &str| self.inner.root.services.lookup_slot(dep, None, base.realm_id(dep), &base);
+    let resolve = |dep: &str| self.inner.root.services.lookup_slot(dep, None, base.realm_id(dep), &base, true);
     let Some(res) = reqs.iter().map(|dep| resolve(dep)).collect::<Option<Vec<_>>>() else {
-      if is_live {
-        write(&self.inner.data).state = FiberState::Unloading;
-        if let Err(e) = self.cleanup_effects_and_deps().await {
-          self.report_error(e);
-        }
+      if is_live && let Err(e) = self.unload_cleanup().await {
+        self.report_error(e);
       }
       let mut d = write(&self.inner.data);
       if !d.disposed {
-        d.state = FiberState::Pending;
+        self.set_state_locked(&mut d, FiberState::Pending);
       }
       return;
     };
@@ -2422,34 +2418,35 @@ impl Fiber {
       res.iter().any(|r| d.dependencies.get(&(r.name.as_ref().to_owned(), r.realm)).is_none_or(|cur| cur.id != r.id)) || d.optional_ids != opt_ids
     };
     if changed {
-      write(&self.inner.data).state = FiberState::Unloading;
-      if let Err(e) = self.cleanup_effects_and_deps().await {
+      if let Err(e) = self.unload_cleanup().await {
         self.record_failure(e);
       } else {
         let mut d = write(&self.inner.data);
         if !d.disposed {
-          (d.state, d.needs_reeval) = (FiberState::Pending, true);
+          self.set_state_locked(&mut d, FiberState::Pending);
+          d.needs_reeval = true;
         }
       }
     } else {
       let keep: HashSet<u64> = res.iter().map(|i| i.id).chain(opt_resolved.iter().filter_map(|(_, o)| o.as_ref().map(|i| i.id))).collect();
       let mut dropped = Vec::new();
-      {
+      let notify = {
         let mut d = write(&self.inner.data);
         d.dependencies.retain(|_, b| {
-          if keep.contains(&b.id) {
-            true
-          } else {
+          keep.contains(&b.id) || {
             dropped.push(Arc::clone(b));
             false
           }
         });
-        if d.state == FiberState::Loading && !d.disposed {
-          d.state = FiberState::Active;
-        }
-      }
+        d.state == FiberState::Loading && !d.disposed && self.set_state_locked(&mut d, FiberState::Active)
+      };
       dropped.into_iter().for_each(|dep| dep.remove_dependent(self.id()));
+      self.notify_provisions_if(notify);
     }
+  }
+  async fn unload_cleanup(&self) -> Result<(), CoreError> {
+    let was_ready = self.set_state(FiberState::Unloading);
+    self.cleanup_effects_and_deps(was_ready).await
   }
   async fn step_consider(&self) {
     let Some(upd) = write(&self.inner.data).pending_update.take() else {
@@ -2470,7 +2467,8 @@ impl Fiber {
       }
       (d.generation, d.live) = (d.generation + 1, true);
       let run_ctx = self.make_ctx(d.generation);
-      (d.ctx, d.signal, d.failure, d.state) = (Some(run_ctx.clone()), None, None, FiberState::Loading);
+      (d.ctx, d.signal, d.failure) = (Some(run_ctx.clone()), None, None);
+      self.set_state_locked(&mut d, FiberState::Loading);
       d.optional_ids = opt_resolved.iter().map(|(n, o)| (n.clone(), o.as_ref().map(|i| i.id))).collect();
       resolved.extend(opt_resolved.into_iter().filter_map(|(_, o)| o));
       d.dependencies.clear();
@@ -2481,7 +2479,7 @@ impl Fiber {
       (run_ctx, d.config.clone().unwrap_or_else(|| Arc::new(())), d.runtime.clone())
     };
     let Some(rt) = runtime else {
-      write(&self.inner.data).state = FiberState::Active;
+      self.notify_provisions_if(self.set_state(FiberState::Active));
       return;
     };
     let exec = Arc::clone(&rt.executor);
@@ -2510,18 +2508,22 @@ impl Fiber {
           rt.provide.iter().filter(|p| !d.provisions.keys().any(|(k, _)| k == *p)).cloned().collect()
         };
         if !missing_provs.is_empty() {
-          let _ = self.cleanup_effects_and_deps().await;
+          let _ = self.cleanup_effects_and_deps(false).await;
           self.record_failure(CoreError::custom(format!("component `{}` did not provide declared service(s): {}", self.name(), missing_provs.join(", "))));
           return;
         }
-        let mut d = write(&self.inner.data);
-        if !d.disposed && !d.needs_restart {
-          (d.state, d.contender_retry) = (FiberState::Active, false);
-        }
+        let notify = {
+          let mut d = write(&self.inner.data);
+          !d.disposed && !d.needs_restart && {
+            d.contender_retry = false;
+            self.set_state_locked(&mut d, FiberState::Active)
+          }
+        };
+        self.notify_provisions_if(notify);
       }
       Err(err) => {
         if !read(&self.inner.data).disposed {
-          let _ = self.cleanup_effects_and_deps().await;
+          let _ = self.cleanup_effects_and_deps(false).await;
           self.record_failure(err);
         }
       }
@@ -2536,7 +2538,7 @@ impl Fiber {
       if d.state == FiberState::Active { d.update_hooks.iter().map(|(_, e)| Arc::clone(e)).collect() } else { Vec::new() }
     };
     if !hooks.is_empty() {
-      write(&self.inner.data).state = FiberState::Updating;
+      self.set_state(FiberState::Updating);
       let payload_cell = Arc::new(Mutex::new(to_commit));
       let (f_in, cell_in, restarted) = (self.clone(), Arc::clone(&payload_cell), Arc::new(AtomicBool::new(false)));
       let r_in = Arc::clone(&restarted);
@@ -2568,7 +2570,7 @@ impl Fiber {
           d.config = Some(committed);
         }
         if !d.disposed && d.state == FiberState::Updating {
-          d.state = FiberState::Active;
+          self.set_state_locked(&mut d, FiberState::Active);
         }
       }
       res?;
@@ -2580,7 +2582,7 @@ impl Fiber {
   }
   async fn execute_update_restart(&self) -> Result<(), CoreError> {
     if self.is_root() {
-      write(&self.inner.data).state = FiberState::Active;
+      self.set_state(FiberState::Active);
       return Ok(());
     }
     {
