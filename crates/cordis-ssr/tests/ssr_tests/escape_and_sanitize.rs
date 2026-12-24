@@ -754,12 +754,12 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     assert_eq!(slot_template_body(&chunk), format!("<{tag}><template></{tag}>&lt;/template><script>alert(1)</script>"));
   }
   for (node, expected) in [
-    (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi</template></textarea>&lt;/template>"),
+    (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi&lt;/template></textarea>&lt;/template>"),
     (fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")]), "&lt;plaintext><template><template>x</template></template>"),
     (fragment([h("script").child(raw("<!-- <script>")), raw("<template></script></template>")]), "<script><!-- <script></script><template></script>&lt;/template>"),
     (h("svg").child(h("style").child(raw("</template><script>alert(1)</script>"))), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (h("svg").child(h("style").child(raw("<template>")).child(raw("</template>"))), "<svg><style><template>&lt;/template></style></svg>"),
-    (fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")]), "<svg><title><template>&lt;/template></title></svg>&lt;/template>"),
+    (fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")]), "<svg><title><template></template></title></svg>&lt;/template>"),
   ] {
     assert_eq!(slot_template_body(&collect_slot(node).await), expected);
   }
@@ -1178,21 +1178,40 @@ fn head_element_style_meta_property_and_link_security_hardening() {
     "div { background: image-set(\"https://evil.test/a.png\" 1x); }", "div { background: -webkit-image-set(\"https://evil.test/a.png\" 1x); }", "div { background: javascript:alert(1); }",
     "div { background: java/**/script:alert(1); }", "div { background: vbscript:msgbox(1); }", "div { background: data:text/html,<script>1</script>; }", "div { -moz-binding: url('x.xml#xss'); }",
     "div { -moz-/**/binding: none; }", "div { behavior: url(xss.htc); }", "div { *behavior: none; }", "div { _behavior : none; }", "div { color: red\0; }", "div { /* unclosed comment",
+    // Quoted comment bypasses (double quotes, single quotes, escaped quotes/backslashes, quotes inside comments, bad strings)
+    r#"input[value^="a"] { content: "/*"; background: url(https://evil.example/a); content: "*/"; }"#, r#"div { content: '/*'; background: url(https://evil.example/a); content: '*/'; }"#,
+    r#"div { content: "/*"; background: image-set("https://evil.example/a.png" 1x); content: "*/"; }"#,
+    r#"div { content: "/*"; background: -webkit-image-set("https://evil.example/a.png" 1x); content: "*/"; }"#, r#"div { content: "/*"; @import "https://evil.example/x.css"; content: "*/"; }"#,
+    r#"div { content: "/*"; @charset "utf-7"; content: "*/"; }"#, r#"div { content: "/*"; width: expression(alert(1)); content: "*/"; }"#,
+    r#"div { content: "/*"; background: javascript:alert(1); content: "*/"; }"#, r#"div { content: "/*"; background: vbscript:msgbox(1); content: "*/"; }"#,
+    r#"div { content: "/*"; background: data:text/html,xss; content: "*/"; }"#, r#"div { content: "/*"; -moz-binding: none; content: "*/"; }"#,
+    r#"div { content: "/*"; behavior: none; content: "*/"; }"#, r#"div { content: "\"/*"; background: url(https://evil.example/a); content: "*/"; }"#,
+    r#"div { content: '\'/*'; background: url(https://evil.example/a); content: '*/'; }"#, r#"div { content: "\\"; background: url(https://evil.example/a); /*"; */ }"#,
+    r#"div { /* " */ background: url(https://evil.example/a); /* " */ }"#, r#"div { /* ' */ background: url(https://evil.example/a); /* ' */ }"#, "div { content: \"line1\nline2\"; }",
+    "div { content: 'line1\rline2'; }", "div { content: \"line1\x0Cline2\"; }", r#"div { content: "unclosed"#, r#"div { content: 'unclosed"#, "div { content: \"trailing-escape\\",
   ];
   for css in dangerous_styles {
     let el = HeadElement::Style(css.to_owned());
     assert!(!is_safe_head_element(&el), "CSS must be rejected: {css:?}");
     assert_eq!(render_head_elements(std::slice::from_ref(&el)), "", "CSS must not render: {css:?}");
-    assert_eq!(render_sync(el.into_html()), "", "CSS must not convert to Html: {css:?}");
+    assert_eq!(render_sync(el.clone().into_html()), "", "CSS must not convert to Html: {css:?}");
+    let frag = FragmentResponse { slot_id: 0, head: vec![el], body: FragmentBody::Text("ok".into()) };
+    assert_eq!(render_sync(frag.into_html().expect("frag html")), "ok", "FragmentResponse must drop unsafe style: {css:?}");
   }
 
-  // Benign CSS including scroll-behavior / overscroll-behavior is preserved
-  for safe_css in ["html { scroll-behavior: smooth; overscroll-behavior: contain; }", "body { color: #111; /* safe comment */ margin: 0; }", ".card { display: grid; gap: 1rem; }"] {
+  // Benign CSS including scroll-behavior / overscroll-behavior, quoted strings, escaped newlines, and comments is preserved
+  for safe_css in [
+    "html { scroll-behavior: smooth; overscroll-behavior: contain; }", "body { color: #111; /* safe comment */ margin: 0; }",
+    "body { font-family: \"Inter\", 'Helvetica Neue', sans-serif; /* \"theme\" */ content: \"ok\"; }", "div { content: \"hello \\\nworld\"; }", "div { content: \"hello \\\r\nworld\"; }",
+    ".card { display: grid; gap: 1rem; }",
+  ] {
     let el = HeadElement::Style(safe_css.to_owned());
     assert!(is_safe_head_element(&el), "safe CSS must be allowed: {safe_css:?}");
     let rendered = render_head_elements(std::slice::from_ref(&el));
     assert_eq!(rendered, format!("<style>{safe_css}</style>"));
-    assert_eq!(render_sync(el.into_html()), rendered);
+    assert_eq!(render_sync(el.clone().into_html()), rendered);
+    let frag = FragmentResponse { slot_id: 0, head: vec![el], body: FragmentBody::Text("ok".into()) };
+    assert_eq!(render_sync(frag.into_html().expect("frag html")), format!("{rendered}ok"));
   }
 
   // 2. HeadElement::Meta & PropertyMeta allowlist enforcement
@@ -1276,8 +1295,9 @@ fn write_elem_attrs_blocks_dom_clobbering_id_name_and_data_cordis() {
 #[test]
 fn dom_clobbering_blocks_long_and_runtime_globals() {
   let newly_blocked = [
-    "getElementById", "GETELEMENTBYID", "createElement", "readyState", "addEventListener", "requestIdleCallback", "REQUESTIDLECALLBACK", "  IntersectionObserver  ", "intersectionobserver",
-    "matchMedia", "atob", "setTimeout", "clearTimeout", "cancelIdleCallback", "CANCELIDLECALLBACK",
+    "getElementById", "GETELEMENTBYID", "  getElementById  ", "createElement", "CREATEELEMENT", "readyState", "READYSTATE", "addEventListener", "ADDEVENTLISTENER", "querySelector", "QUERYSELECTOR",
+    "  querySelector  ", "querySelectorAll", "QUERYSELECTORALL", "  querySelectorAll  ", "documentElement", "DOCUMENTELEMENT", "  documentElement  ", "requestIdleCallback", "REQUESTIDLECALLBACK",
+    "  IntersectionObserver  ", "intersectionobserver", "matchMedia", "atob", "setTimeout", "clearTimeout", "cancelIdleCallback", "CANCELIDLECALLBACK",
   ];
   for name in newly_blocked {
     assert!(is_blocked_fragment_id(name), "{name:?} must be blocked");
@@ -1286,6 +1306,14 @@ fn dom_clobbering_blocks_long_and_runtime_globals() {
     let frag = HtmlNode::element("div").attr("id", name).attr("class", "ok").child("x");
     assert_eq!(render_sync(frag.into_html()), r#"<div class="ok">x</div>"#, "{name:?} must be stripped from HtmlNode");
   }
+  // Untrusted HtmlNode elements (including <img>) must never carry `name` attributes
+  for name_val in ["getElementById", "createElement", "querySelector", "safeLogo", "banner"] {
+    let img = HtmlNode::element("img").attr("src", "/logo.png").attr("alt", "Logo").attr("name", name_val).attr("NAME", name_val);
+    assert_eq!(render_sync(img.into_html()), r#"<img src="/logo.png" alt="Logo">"#, "untrusted HtmlNode img must strip name={name_val:?}");
+  }
+  // Trusted Html::Element form controls still keep safe `name` attributes
+  assert_eq!(render_sync(h("input").attr("name", "email").attr("id", "user-email")), r#"<input name="email" id="user-email">"#);
+
   for safe in ["my-very-long-safe-section-identifier", "hero_banner_2026", "article-content"] {
     assert!(!is_blocked_fragment_id(safe), "{safe:?} must remain allowed");
     assert_eq!(render_sync(h("div").attr("id", safe).text("x")), format!(r#"<div id="{safe}">x</div>"#));

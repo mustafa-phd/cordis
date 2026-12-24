@@ -415,8 +415,8 @@ mod runtime {
   pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
   pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
   const CLOSING_TAIL: &str = "</body></html>";
-  const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
-  const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var q=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected)enq(n,e);}});})();}document.currentScript&&document.currentScript.remove();";
+  const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var dp=typeof Document==='function'&&Document.prototype,ge=dp&&dp.getElementById,ce=dp&&dp.createElement;function pg(p){var d=dp&&Object.getOwnPropertyDescriptor(dp,p);return d&&d.get?function(){return d.get.call(document);}:function(){return document[p];};}var gH=pg('head'),gB=pg('body'),gA=pg('activeElement'),gCS=pg('currentScript');function byId(id){return ge?ge.call(document,id):document.getElementById(id);}function mkEl(t){return ce?ce.call(document,t):document.createElement(t);}var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){var hd=gH();if(!hd)return;if(!hk){hk=Object.create(null);for(var c=hd.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}hd.appendChild(n);}h.remove();}var s0=gCS();if(s0)s0.remove();return function(i){var h=byId('cordis-head-'+i);if(h)mh(h);var t=byId('cordis-c-'+i),s=byId('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=gA(),f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}var bd=gB();if(!al&&bd){var lr=byId('cordis-live');if(!lr){lr=mkEl('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';bd.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}var cs=gCS();if(cs)cs.remove();};})();";
+  const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var dp=typeof Document==='function'&&Document.prototype,ep=typeof EventTarget==='function'&&EventTarget.prototype,rsd=dp&&Object.getOwnPropertyDescriptor(dp,'readyState'),rs=rsd&&rsd.get?rsd.get.call(document):document.readyState,ael=ep&&ep.addEventListener,q=Object.create(null);function ev(e,t,d){try{e.dispatchEvent(new CustomEvent(t,{bubbles:true,detail:d}));}catch(_){}}function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(rs==='loading')(ael||document.addEventListener).call(document,'DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var e=this,n=e.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(e);if(!e.isConnected)return;e._h=1;try{var p=e.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);var res=fn(e,b,{client:e.getAttribute('data-cordis-client'),media:e.getAttribute('data-cordis-media'),only:e.getAttribute('data-cordis-only'),margin:e.getAttribute('data-cordis-margin')});if(res&&typeof res.then==='function')res.then(function(){ev(e,'cordis:hydrate',{name:n});},function(err){ev(e,'cordis:hydrate-error',{name:n,error:err});});else ev(e,'cordis:hydrate',{name:n});}catch(err){ev(e,'cordis:hydrate-error',{name:n,error:err});}}else if(n&&e.isConnected)enq(n,e);}});})();}(function(){var dp=typeof Document==='function'&&Document.prototype,d=dp&&Object.getOwnPropertyDescriptor(dp,'currentScript'),cs=d&&d.get?d.get.call(document):document.currentScript;if(cs)cs.remove();})();";
 
   fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -681,6 +681,27 @@ mod runtime {
         self.0.retain(|_| !it.next().unwrap_or(false));
       }
       self.0
+    }
+    fn filter_resolved(node: Html, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Html {
+      let mut hc = Self::default();
+      hc.extend([node]);
+      let mut drop_idx: Option<Vec<bool>> = None;
+      for (k, i) in hc.1 {
+        if !seen.insert(k.clone()) {
+          drop_idx.get_or_insert_with(|| vec![false; hc.0.len()])[i] = true;
+        } else if k.emit_once() {
+          em.insert(k);
+        }
+      }
+      if let Some(drop_idx) = drop_idx {
+        let mut it = drop_idx.into_iter();
+        hc.0.retain(|_| !it.next().unwrap_or(false));
+      }
+      match hc.0.len() {
+        0 => Html::Empty,
+        1 => hc.0.pop().unwrap_or(Html::Empty),
+        _ => Html::Fragment(hc.0),
+      }
     }
   }
 
@@ -1397,11 +1418,6 @@ mod runtime {
   fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
     st.extend(v.into_iter().rev().map(Frame::Node));
   }
-  fn flush_tmpl(t: &mut Option<&mut TemplateScanState>, out: &mut String) {
-    if let Some(s) = t.as_deref_mut() {
-      s.flush(out);
-    }
-  }
   fn walk_v<I>(v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
   where
     I: IntoIterator<Item = Html>,
@@ -1441,6 +1457,7 @@ mod runtime {
   }
   fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
     let mut rawtext_depth = 0usize;
+    let mut scratch = String::new();
     while let Some(f) = st.pop() {
       if !budget.check_bytes(out.len()) {
         break;
@@ -1452,20 +1469,34 @@ mod runtime {
           }
           if let Some(s) = tmpl.as_deref_mut() {
             s.flush(out);
-            s.on_element_close(t, out);
+            scratch.clear();
+            scratch.extend(["</", t, ">"]);
+            s.push_raw(&scratch, out);
           } else {
             out.extend(["</", t, ">"]);
           }
         }
         Frame::EndSlot(id) => {
-          flush_tmpl(&mut tmpl, out);
-          let _ = write!(out, "<!--/cordis-s-{id}-->");
+          if let Some(s) = tmpl.as_deref_mut() {
+            s.flush(out);
+            scratch.clear();
+            let _ = write!(scratch, "<!--/cordis-s-{id}-->");
+            s.push_raw(&scratch, out);
+          } else {
+            let _ = write!(out, "<!--/cordis-s-{id}-->");
+          }
         }
         Frame::Node(mut node) => match &mut node {
           Html::Empty => {}
           Html::Text(t) => {
-            flush_tmpl(&mut tmpl, out);
-            write_escaped_text(t, out);
+            if let Some(s) = tmpl.as_deref_mut() {
+              s.flush(out);
+              scratch.clear();
+              write_escaped_text(t, &mut scratch);
+              s.push_raw(&scratch, out);
+            } else {
+              write_escaped_text(t, out);
+            }
           }
           Html::Raw(r) => {
             if let Some(s) = tmpl.as_deref_mut() {
@@ -1493,20 +1524,20 @@ mod runtime {
           Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(st, std::mem::take(ch)),
           Html::Element(tag, attrs, ch) => {
             let tag = *tag;
-            flush_tmpl(&mut tmpl, out);
-            if let Some(s) = tmpl.as_deref_mut()
-              && s.raw_tag.is_none()
-              && tag.eq_ignore_ascii_case("plaintext")
-            {
-              out.extend(["&lt;", tag]);
+            let mut skip_close = false;
+            if let Some(s) = tmpl.as_deref_mut() {
+              s.flush(out);
+              skip_close = tag.eq_ignore_ascii_case("plaintext") && s.mode == ScanMode::Data && s.raw_tag.is_none() && !s.in_foreign();
+              scratch.clear();
+              scratch.extend(["<", tag]);
+              write_elem_attrs(attrs, &mut scratch);
+              scratch.push('>');
+              s.push_raw(&scratch, out);
+            } else {
+              out.extend(["<", tag]);
               write_elem_attrs(attrs, out);
               out.push('>');
-              push_rev(st, std::mem::take(ch));
-              continue;
             }
-            out.extend(["<", tag]);
-            write_elem_attrs(attrs, out);
-            out.push('>');
             if !is_void_tag(tag) {
               let ch = std::mem::take(ch);
               if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
@@ -1524,24 +1555,32 @@ mod runtime {
                   push_rev(st, ch);
                 }
               } else {
-                if let Some(s) = tmpl.as_deref_mut() {
-                  s.on_element_open(tag);
+                if !skip_close {
+                  if is_rawtext_or_rcdata_tag(tag) {
+                    rawtext_depth += 1;
+                  }
+                  st.push(Frame::Close(tag));
                 }
-                if is_rawtext_or_rcdata_tag(tag) {
-                  rawtext_depth += 1;
-                }
-                st.push(Frame::Close(tag));
                 push_rev(st, ch);
               }
             }
           }
           Html::Island(name, props, dir, ch) => {
-            flush_tmpl(&mut tmpl, out);
             *has_island = true;
-            write_island_open_prefix(name, dir.as_ref(), out);
-            out.push_str(" data-cordis-props=\"");
-            STANDARD.encode_string(props, out);
-            out.push_str("\">");
+            if let Some(s) = tmpl.as_deref_mut() {
+              s.flush(out);
+              scratch.clear();
+              write_island_open_prefix(name, dir.as_ref(), &mut scratch);
+              scratch.push_str(" data-cordis-props=\"");
+              STANDARD.encode_string(props, &mut scratch);
+              scratch.push_str("\">");
+              s.push_raw(&scratch, out);
+            } else {
+              write_island_open_prefix(name, dir.as_ref(), out);
+              out.push_str(" data-cordis-props=\"");
+              STANDARD.encode_string(props, out);
+              out.push_str("\">");
+            }
             let child = std::mem::replace(ch.as_mut(), Html::Empty);
             st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
           }
@@ -1564,10 +1603,16 @@ mod runtime {
                 if !budget.check_suspense(*nid) {
                   break;
                 }
-                flush_tmpl(&mut tmpl, out);
                 let id = *nid;
                 *nid += 1;
-                let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+                if let Some(s) = tmpl.as_deref_mut() {
+                  s.flush(out);
+                  scratch.clear();
+                  let _ = write!(scratch, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+                  s.push_raw(&scratch, out);
+                } else {
+                  let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+                }
                 let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
                 let fut = std::mem::replace(content, Box::pin(std::future::pending()));
                 v.push((id, efb, fut));
@@ -1665,6 +1710,8 @@ mod runtime {
     inf: InFlight,
     err_fbs: HashMap<u64, Html>,
     em: HashSet<HeadKey>,
+    head_keys: HashSet<HeadKey>,
+    head_slots: HashSet<u64>,
     emitted_links: HashSet<String>,
     island_emitted: bool,
     swap_emitted: bool,
@@ -1739,11 +1786,21 @@ mod runtime {
     core: StreamCore,
   }
   impl OooState {
-    fn write_slot(&mut self, id: u64, body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+    fn write_slot(&mut self, id: u64, mut body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+      let is_head_slot = self.core.head_slots.remove(&id);
+      if is_head_slot {
+        body = HeadCollector::filter_resolved(body, &mut self.core.head_keys, &mut self.core.em);
+      }
+      let pend_start = p.as_deref().map_or(0, |(v, _)| v.len());
       let (mut hs, mut has_island) = (HeadState::default(), false);
       write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), [body], Some(&mut hs), out, p.as_deref_mut(), &mut has_island, budget);
       if budget.err.is_some() {
         return;
+      }
+      if is_head_slot && let Some((v, _)) = p.as_deref() {
+        for &(child_id, _, _) in &v[pend_start..] {
+          self.core.head_slots.insert(child_id);
+        }
       }
       let nodes = hs.hoisted.filter_emit_once(&mut self.core.em);
       if !nodes.is_empty() {
@@ -1761,6 +1818,7 @@ mod runtime {
     fn abort(mut self, e: SsrError) -> Option<(Result<String, SsrError>, Self)> {
       self.core.inf = InFlight::new();
       self.core.err_fbs.clear();
+      self.core.head_slots.clear();
       self.act.clear();
       self.tail = None;
       self.queued = None;
@@ -1776,12 +1834,17 @@ mod runtime {
     }
     let mut core = StreamCore::new(&opts, 0, has_island);
     hs.hoisted.record_emit_once(&mut core.em);
+    core.head_keys.extend(hs.hoisted.1.keys().cloned());
     core.synthesize_links(&hs.hoisted.0);
     let mut head_html = String::new();
     budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
+    let head_pend_start = pend.0.len();
     walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
     if let Some(e) = budget.err.take() {
       return Box::pin(iter(Some(Err(e))));
+    }
+    for &(id, _, _) in &pend.0[head_pend_start..] {
+      core.head_slots.insert(id);
     }
     let (pending, nid) = pend;
     core.nid = nid;
@@ -1895,6 +1958,9 @@ mod runtime {
       state
     }
     fn walk(&mut self, html: Html, extra_base: usize) -> Result<Vec<Seg>, SsrError> {
+      self.walk_node(html, extra_base, false)
+    }
+    fn walk_node(&mut self, html: Html, extra_base: usize, is_head: bool) -> Result<Vec<Seg>, SsrError> {
       let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.core.nid), String::new());
       let mut budget = self.core.budget(extra_base);
       walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island, &mut budget);
@@ -1903,6 +1969,11 @@ mod runtime {
       }
       if !tail.is_empty() {
         segs.push(Seg::Html(tail));
+      }
+      if is_head {
+        for &(id, _, _) in &pend.0 {
+          self.core.head_slots.insert(id);
+        }
       }
       self.core.nid = pend.1;
       self.core.spawn(pend.0, None);
@@ -1976,7 +2047,11 @@ mod runtime {
             Some(Err(e @ SsrError::Limit(_))) => return DrainStop::FatalErr(e),
             Some(Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
             Some(Err(e)) => {
-              if let Some(node) = self.core.err_fbs.remove(&id) {
+              let is_head_slot = self.core.head_slots.remove(&id);
+              if let Some(mut node) = self.core.err_fbs.remove(&id) {
+                if is_head_slot {
+                  node = HeadCollector::filter_resolved(node, &mut self.core.head_keys, &mut self.core.em);
+                }
                 let mut budget = self.core.budget(self.hs.pre.as_ref().map_or(0, String::len));
                 walk_v([node], out, None, None, None, &mut self.has_island, &mut budget);
                 if let Some(le) = budget.err.take() {
@@ -2005,11 +2080,17 @@ mod runtime {
     async fn poll_next(&mut self) -> Result<bool, SsrError> {
       let Some((id, res)) = self.core.inf.next().await else { return Ok(false) };
       let entry = match res {
-        Ok(node) => match self.walk(node, self.out.len()) {
-          Ok(segs) => Ok(segs),
-          Err(e @ SsrError::Limit(_)) => return Err(e),
-          Err(e) => Err(e),
-        },
+        Ok(mut node) => {
+          let is_head_slot = self.core.head_slots.remove(&id);
+          if is_head_slot {
+            node = HeadCollector::filter_resolved(node, &mut self.core.head_keys, &mut self.core.em);
+          }
+          match self.walk_node(node, self.out.len(), is_head_slot) {
+            Ok(segs) => Ok(segs),
+            Err(e @ SsrError::Limit(_)) => return Err(e),
+            Err(e) => Err(e),
+          }
+        }
         Err(e) => Err(e),
       };
       self.ready.insert(id, entry);
@@ -2027,12 +2108,13 @@ mod runtime {
     }
     async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
       self.hs.hoisted.record_emit_once(&mut self.core.em);
+      self.core.head_keys.extend(self.hs.hoisted.1.keys().cloned());
       let (nodes, pre) = (std::mem::take(&mut self.hs.hoisted).0, self.hs.pre.take());
       self.core.synthesize_links(&nodes);
       let mut head_html = String::new();
       if !nodes.is_empty() {
         let extra = pre.as_ref().map_or(0, String::len).saturating_add(self.out.len());
-        let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes), extra)?);
+        let mut hq = VecDeque::from(self.walk_node(Html::Fragment(nodes), extra, true)?);
         self.drain_to_completion(&mut hq, &mut head_html, false).await?;
       }
       let mut chunk = (pre.is_some() || !self.out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, head_html, std::mem::take(&mut self.out), 0));
@@ -2251,72 +2333,74 @@ mod runtime {
     false
   }
   fn is_safe_head_style(css: &str) -> bool {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum CssState {
+      Normal,
+      Comment,
+      String(u8),
+    }
     let b = css.as_bytes();
     if memchr(0, b).is_some() {
       return false;
     }
     let mut norm = Vec::with_capacity(b.len());
+    let mut state = CssState::Normal;
     let mut i = 0;
     while i < b.len() {
-      if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
-        i += 2;
-        let mut closed = false;
-        while i + 1 < b.len() {
-          if b[i] == b'*' && b[i + 1] == b'/' {
+      match state {
+        CssState::Comment => {
+          if b[i] == b'*' && b.get(i + 1) == Some(&b'/') {
             i += 2;
-            closed = true;
-            break;
-          }
-          i += 1;
-        }
-        if !closed {
-          return false;
-        }
-        continue;
-      }
-      if b[i] == b'\\' {
-        i += 1;
-        if i >= b.len() {
-          break;
-        }
-        if b[i] == b'\r' && b.get(i + 1) == Some(&b'\n') {
-          i += 2;
-          continue;
-        }
-        if matches!(b[i], b'\n' | b'\r' | b'\x0C') {
-          i += 1;
-          continue;
-        }
-        if b[i].is_ascii_hexdigit() {
-          let mut val = 0u32;
-          let mut count = 0usize;
-          while count < 6 && i < b.len() && b[i].is_ascii_hexdigit() {
-            let d = match b[i] {
-              c @ b'0'..=b'9' => (c - b'0') as u32,
-              c @ b'a'..=b'f' => (c - b'a' + 10) as u32,
-              c => (c - b'A' + 10) as u32,
-            };
-            val = (val << 4) | d;
-            i += 1;
-            count += 1;
-          }
-          if b.get(i) == Some(&b'\r') && b.get(i + 1) == Some(&b'\n') {
-            i += 2;
-          } else if b.get(i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+            state = CssState::Normal;
+          } else {
             i += 1;
           }
-          if val == 0 {
+        }
+        CssState::Normal => {
+          if b[i] == b'/' && b.get(i + 1) == Some(&b'*') {
+            i += 2;
+            state = CssState::Comment;
+          } else if matches!(b[i], b'"' | b'\'') {
+            norm.push(b[i]);
+            state = CssState::String(b[i]);
+            i += 1;
+          } else if b[i] == b'\\' {
+            i += 1;
+            if i >= b.len() {
+              break;
+            }
+            if !decode_css_escape(b, &mut i, &mut norm) {
+              return false;
+            }
+          } else {
+            norm.push(b[i].to_ascii_lowercase());
+            i += 1;
+          }
+        }
+        CssState::String(quote) => {
+          if b[i] == quote {
+            norm.push(quote);
+            state = CssState::Normal;
+            i += 1;
+          } else if matches!(b[i], b'\n' | b'\r' | b'\x0C') {
             return false;
+          } else if b[i] == b'\\' {
+            i += 1;
+            if i >= b.len() {
+              return false;
+            }
+            if !decode_css_escape(b, &mut i, &mut norm) {
+              return false;
+            }
+          } else {
+            norm.push(b[i].to_ascii_lowercase());
+            i += 1;
           }
-          norm.push(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF });
-        } else {
-          norm.push(b[i].to_ascii_lowercase());
-          i += 1;
         }
-        continue;
       }
-      norm.push(b[i].to_ascii_lowercase());
-      i += 1;
+    }
+    if state != CssState::Normal {
+      return false;
     }
     const FORBIDDEN: &[(&[u8], bool, Option<u8>)] = &[
       (b"@import", false, None),
@@ -2333,6 +2417,43 @@ mod runtime {
     ];
     !FORBIDDEN.iter().any(|&(needle, boundary, trailing)| contains_css_token(&norm, needle, boundary, trailing))
   }
+  fn decode_css_escape(b: &[u8], i: &mut usize, norm: &mut Vec<u8>) -> bool {
+    if b[*i] == b'\r' && b.get(*i + 1) == Some(&b'\n') {
+      *i += 2;
+      return true;
+    }
+    if matches!(b[*i], b'\n' | b'\r' | b'\x0C') {
+      *i += 1;
+      return true;
+    }
+    if b[*i].is_ascii_hexdigit() {
+      let mut val = 0u32;
+      let mut count = 0usize;
+      while count < 6 && *i < b.len() && b[*i].is_ascii_hexdigit() {
+        let d = match b[*i] {
+          c @ b'0'..=b'9' => (c - b'0') as u32,
+          c @ b'a'..=b'f' => (c - b'a' + 10) as u32,
+          c => (c - b'A' + 10) as u32,
+        };
+        val = (val << 4) | d;
+        *i += 1;
+        count += 1;
+      }
+      if b.get(*i) == Some(&b'\r') && b.get(*i + 1) == Some(&b'\n') {
+        *i += 2;
+      } else if b.get(*i).is_some_and(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r' | b'\x0C')) {
+        *i += 1;
+      }
+      if val == 0 {
+        return false;
+      }
+      norm.push(if val < 0x80 { (val as u8).to_ascii_lowercase() } else { 0xFF });
+    } else {
+      norm.push(b[*i].to_ascii_lowercase());
+      *i += 1;
+    }
+    true
+  }
   fn allowlisted_charset(charset: &str) -> Option<&'static str> {
     const ALLOWED: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
     lookup_sorted(charset, ALLOWED)
@@ -2344,10 +2465,10 @@ mod runtime {
   pub fn is_blocked_fragment_id(val: &str) -> bool {
     const BLOCKED_DOM_GLOBALS: &[&str] = &[
       "__proto__", "activeelement", "addeventlistener", "array", "atob", "body", "boolean", "caches", "cancelidlecallback", "cleartimeout", "constructor", "cookie", "createelement", "crypto",
-      "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch", "forms", "frames", "function", "getelementbyid", "hasownproperty", "head", "history", "images",
-      "implementation", "indexeddb", "intersectionobserver", "links", "localstorage", "location", "map", "matchmedia", "navigator", "number", "object", "opener", "parent", "promise", "prototype",
-      "proxy", "readystate", "referrer", "reflect", "requestidlecallback", "screen", "scripts", "self", "sessionstorage", "set", "settimeout", "string", "stylesheets", "symbol", "title", "top",
-      "tostring", "url", "valueof", "window",
+      "currentscript", "customelements", "defaultview", "document", "documentelement", "domain", "eval", "fetch", "forms", "frames", "function", "getelementbyid", "hasownproperty", "head", "history",
+      "images", "implementation", "indexeddb", "intersectionobserver", "links", "localstorage", "location", "map", "matchmedia", "navigator", "number", "object", "opener", "parent", "promise",
+      "prototype", "proxy", "queryselector", "queryselectorall", "readystate", "referrer", "reflect", "requestidlecallback", "screen", "scripts", "self", "sessionstorage", "set", "settimeout",
+      "string", "stylesheets", "symbol", "title", "top", "tostring", "url", "valueof", "window",
     ];
     let t = val.trim();
     t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") || lookup_sorted(t, BLOCKED_DOM_GLOBALS).is_some()
@@ -2359,7 +2480,7 @@ mod runtime {
     if !valid_name(k) || is_reserved_cordis_attr(k) {
       return false;
     }
-    if k.eq_ignore_ascii_case("id") || k.eq_ignore_ascii_case("name") {
+    if k.eq_ignore_ascii_case("id") {
       return !is_blocked_fragment_id(v);
     }
     is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"data-") || has_ascii_prefix(k, b"aria-")
@@ -2538,12 +2659,59 @@ mod runtime {
     }
   }
 
+  #[derive(Default, Clone, Copy, PartialEq, Eq)]
+  enum NsFrame {
+    #[default]
+    Svg,
+    Math,
+    SvgForeignObject,
+    SvgDesc,
+    SvgTitle,
+    MathAnnotationXml,
+    MathMi,
+    MathMo,
+    MathMn,
+    MathMs,
+    MathMtext,
+  }
+  impl NsFrame {
+    const fn is_foreign(self) -> bool {
+      matches!(self, Self::Svg | Self::Math)
+    }
+    const fn tag_bytes(self) -> &'static [u8] {
+      match self {
+        Self::Svg => b"svg",
+        Self::Math => b"math",
+        Self::SvgForeignObject => b"foreignobject",
+        Self::SvgDesc => b"desc",
+        Self::SvgTitle => b"title",
+        Self::MathAnnotationXml => b"annotation-xml",
+        Self::MathMi => b"mi",
+        Self::MathMo => b"mo",
+        Self::MathMn => b"mn",
+        Self::MathMs => b"ms",
+        Self::MathMtext => b"mtext",
+      }
+    }
+  }
+  const FOREIGN_BREAKOUT_TAGS: &[&[u8]] = &[
+    b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"font", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img",
+    b"li", b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
+  ];
+  const SVG_INTEGRATION_POINTS: &[(NsFrame, &[u8])] = &[(NsFrame::SvgForeignObject, b"foreignobject"), (NsFrame::SvgDesc, b"desc"), (NsFrame::SvgTitle, b"title")];
+  const MATH_INTEGRATION_POINTS: &[(NsFrame, &[u8])] =
+    &[(NsFrame::MathAnnotationXml, b"annotation-xml"), (NsFrame::MathMi, b"mi"), (NsFrame::MathMo, b"mo"), (NsFrame::MathMn, b"mn"), (NsFrame::MathMs, b"ms"), (NsFrame::MathMtext, b"mtext")];
+  const SCAN_BUF_CAP: usize = 16;
+  const SCAN_LOOKAHEAD: usize = SCAN_BUF_CAP + 1;
+  const NS_STACK_CAP: usize = 64;
+
   #[derive(Clone, Copy, PartialEq, Eq)]
   enum TagPending {
     None,
     OpenTemplate,
-    OpenForeign,
-    CloseForeign,
+    OpenNs(NsFrame),
+    CloseNs(NsFrame),
+    BreakoutForeign,
     OpenRaw(&'static str),
     CloseRaw,
   }
@@ -2623,9 +2791,6 @@ mod runtime {
     let n = cand.len().min(target.len());
     (cand[..n] == target[..n]).then_some(cand.len() >= target.len())
   }
-  fn is_foreign_tag(tag: &str) -> bool {
-    tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math")
-  }
   fn advance(s: &str, i: usize, delim: u8, out: &mut String) -> Option<(usize, bool)> {
     let b = s.as_bytes();
     let Some(rel) = memchr2(b'<', delim, &b[i..]) else {
@@ -2637,56 +2802,54 @@ mod runtime {
     Some((pos, b[pos] == delim))
   }
 
-  #[derive(Default)]
   struct TemplateScanState {
     depth: usize,
-    foreign_depth: usize,
+    ns_stack: [NsFrame; NS_STACK_CAP],
+    ns_len: u8,
+    ns_overflow: usize,
     raw_tag: Option<&'static str>,
     script_esc: ScriptEsc,
     mode: ScanMode,
-    buf: [u8; 10],
+    buf: [u8; SCAN_BUF_CAP],
     buf_len: u8,
   }
-  impl TemplateScanState {
-    fn on_element_open(&mut self, tag: &str) {
-      if self.raw_tag.is_some() {
-        return;
-      }
-      let pending = if self.foreign_depth == 0 && tag.eq_ignore_ascii_case("template") {
-        TagPending::OpenTemplate
-      } else if is_foreign_tag(tag) {
-        TagPending::OpenForeign
-      } else if self.foreign_depth == 0
-        && let Some(&rt) = RAW_TAGS.iter().find(|&&t| tag.eq_ignore_ascii_case(t))
-      {
-        TagPending::OpenRaw(rt)
-      } else {
-        return;
-      };
-      self.finish_tag(pending, false);
+  impl Default for TemplateScanState {
+    fn default() -> Self {
+      Self { depth: 0, ns_stack: [NsFrame::Svg; NS_STACK_CAP], ns_len: 0, ns_overflow: 0, raw_tag: None, script_esc: ScriptEsc::NONE, mode: ScanMode::Data, buf: [0; SCAN_BUF_CAP], buf_len: 0 }
     }
-    fn on_element_close(&mut self, tag: &str, out: &mut String) {
-      if tag.eq_ignore_ascii_case("template") && self.raw_tag.is_none() && self.foreign_depth == 0 {
-        if self.depth > 0 {
-          self.depth -= 1;
-          out.extend(["</", tag, ">"]);
-        } else {
-          out.extend(["&lt;/", tag, ">"]);
+  }
+  impl TemplateScanState {
+    fn top_ns(&self) -> Option<NsFrame> {
+      self.ns_len.checked_sub(1).map(|i| self.ns_stack[i as usize])
+    }
+    fn in_foreign(&self) -> bool {
+      self.ns_overflow > 0 || self.top_ns().is_some_and(NsFrame::is_foreign)
+    }
+    fn push_ns(&mut self, frame: NsFrame) {
+      let len = self.ns_len as usize;
+      if self.ns_overflow == 0 && len < NS_STACK_CAP {
+        self.ns_stack[len] = frame;
+        self.ns_len += 1;
+      } else if frame.is_foreign() {
+        self.ns_overflow = self.ns_overflow.saturating_add(1);
+      }
+    }
+    fn pop_ns(&mut self, frame: NsFrame) {
+      if self.ns_overflow > 0 {
+        if frame.is_foreign() {
+          self.ns_overflow -= 1;
         }
         return;
       }
-      if self.raw_tag == Some("script") && tag.eq_ignore_ascii_case("script") {
-        if self.script_esc.is_double() {
-          self.script_esc = ScriptEsc::ESCAPED;
-        } else {
-          (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE);
-        }
-      } else if self.raw_tag.is_some_and(|rt| rt != "plaintext" && tag.eq_ignore_ascii_case(rt)) {
-        self.raw_tag = None;
-      } else if self.raw_tag.is_none() && is_foreign_tag(tag) {
-        self.foreign_depth = self.foreign_depth.saturating_sub(1);
+      if self.top_ns() == Some(frame) {
+        self.ns_len -= 1;
       }
-      out.extend(["</", tag, ">"]);
+    }
+    fn pop_foreign(&mut self) {
+      self.ns_overflow = 0;
+      while self.top_ns().is_some_and(NsFrame::is_foreign) {
+        self.ns_len -= 1;
+      }
     }
     fn flush(&mut self, out: &mut String) {
       let n = self.buf_len as usize;
@@ -2769,20 +2932,52 @@ mod runtime {
         };
         return m.unwrap_or(if partial { Classify::Partial } else { Classify::None });
       }
+      let foreign = self.in_foreign();
       if let Some(m) = check(b"<!--", b"", true, TokKind::Comment)
-        .or_else(|| (self.foreign_depth > 0).then(|| check(b"<![CDATA[", b"", true, TokKind::Cdata)).flatten())
-        .or_else(|| (self.foreign_depth == 0).then(|| check(b"<", b"template", false, TokKind::Tag(TagPending::OpenTemplate))).flatten())
-        .or_else(|| check(b"<", b"svg", false, TokKind::Tag(TagPending::OpenForeign)))
-        .or_else(|| check(b"<", b"math", false, TokKind::Tag(TagPending::OpenForeign)))
-        .or_else(|| {
-          (self.foreign_depth > 0)
-            .then(|| check(b"</", b"svg", false, TokKind::Tag(TagPending::CloseForeign)).or_else(|| check(b"</", b"math", false, TokKind::Tag(TagPending::CloseForeign))))
-            .flatten()
-        })
+        .or_else(|| foreign.then(|| check(b"<![CDATA[", b"", true, TokKind::Cdata)).flatten())
+        .or_else(|| (!foreign).then(|| check(b"<", b"template", false, TokKind::Tag(TagPending::OpenTemplate))).flatten())
+        .or_else(|| check(b"<", b"svg", false, TokKind::Tag(TagPending::OpenNs(NsFrame::Svg))))
+        .or_else(|| check(b"<", b"math", false, TokKind::Tag(TagPending::OpenNs(NsFrame::Math))))
       {
         return m;
       }
-      if self.foreign_depth == 0 {
+      if foreign {
+        if let Some(m) = check(b"</", b"svg", false, TokKind::Tag(TagPending::CloseNs(NsFrame::Svg)))
+          .or_else(|| check(b"</", b"math", false, TokKind::Tag(TagPending::CloseNs(NsFrame::Math))))
+          .or_else(|| check(b"</", b"br", false, TokKind::Tag(TagPending::BreakoutForeign)))
+          .or_else(|| check(b"</", b"p", false, TokKind::Tag(TagPending::BreakoutForeign)))
+        {
+          return m;
+        }
+        if self.ns_overflow == 0 {
+          let ips = match self.top_ns() {
+            Some(NsFrame::Svg) => SVG_INTEGRATION_POINTS,
+            Some(NsFrame::Math) => MATH_INTEGRATION_POINTS,
+            _ => &[],
+          };
+          for &(frame, name) in ips {
+            if let Some(m) = check(b"<", name, false, TokKind::Tag(TagPending::OpenNs(frame))) {
+              return m;
+            }
+          }
+        }
+        if let Some(&b1) = cand.get(1) {
+          let low = b1.to_ascii_lowercase();
+          for &tag in FOREIGN_BREAKOUT_TAGS {
+            if tag[0] == low
+              && let Some(m) = check(b"<", tag, false, TokKind::Tag(TagPending::BreakoutForeign))
+            {
+              return m;
+            }
+          }
+        }
+      } else {
+        if let Some(top) = self.top_ns()
+          && !top.is_foreign()
+          && let Some(m) = check(b"</", top.tag_bytes(), false, TokKind::Tag(TagPending::CloseNs(top)))
+        {
+          return m;
+        }
         for &rt in RAW_TAGS {
           if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
             return m;
@@ -2800,7 +2995,7 @@ mod runtime {
     }
     fn apply_match(&mut self, kind: TokKind, tok: &str, out: &mut String) {
       if let TokKind::CloseTemplate = kind {
-        if self.mode == ScanMode::Data && self.raw_tag.is_none() && self.foreign_depth == 0 && self.depth > 0 {
+        if self.mode == ScanMode::Data && self.raw_tag.is_none() && !self.in_foreign() && self.depth > 0 {
           self.depth -= 1;
           out.push_str(tok);
           self.mode = ScanMode::Tag(1, 0, TagPending::None);
@@ -2830,15 +3025,16 @@ mod runtime {
       match pending {
         TagPending::None => {}
         TagPending::OpenTemplate => self.depth += 1,
-        TagPending::OpenForeign if !self_closing => self.foreign_depth += 1,
-        TagPending::OpenForeign => {}
-        TagPending::CloseForeign => self.foreign_depth = self.foreign_depth.saturating_sub(1),
+        TagPending::OpenNs(frame) if !self_closing => self.push_ns(frame),
+        TagPending::OpenNs(_) => {}
+        TagPending::CloseNs(frame) => self.pop_ns(frame),
+        TagPending::BreakoutForeign => self.pop_foreign(),
         TagPending::OpenRaw(rt) => (self.raw_tag, self.script_esc) = (Some(rt), ScriptEsc::NONE),
         TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, ScriptEsc::NONE),
       }
     }
     fn scan_lt(&mut self, s: &str, pos: usize, out: &mut String) -> Option<usize> {
-      let cand = &s.as_bytes()[pos..s.len().min(pos + 11)];
+      let cand = &s.as_bytes()[pos..s.len().min(pos + SCAN_LOOKAHEAD)];
       match self.classify(cand) {
         Classify::Partial => {
           self.buf[..cand.len()].copy_from_slice(cand);
@@ -2896,8 +3092,8 @@ mod runtime {
       let mut i = 0usize;
       if self.buf_len > 0 {
         let old = self.buf_len as usize;
-        let take = (11 - old).min(b.len());
-        let mut tmp = [0u8; 11];
+        let take = (SCAN_LOOKAHEAD - old).min(b.len());
+        let mut tmp = [0u8; SCAN_LOOKAHEAD];
         tmp[..old].copy_from_slice(&self.buf[..old]);
         tmp[old..old + take].copy_from_slice(&b[..take]);
         match self.classify(&tmp[..old + take]) {
