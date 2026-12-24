@@ -128,7 +128,7 @@ mod native {
   #[cfg(feature = "local")]
   mod local_helpers {
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::Arc;
     use std::time::Duration;
 
     use cordis_fs::{Fs, LocalFs, WatchEvent, Watcher};
@@ -180,14 +180,7 @@ mod native {
     }
 
     pub async fn wait_for_ready(watcher: &Arc<Watcher>) {
-      let (tx, rx) = tokio::sync::oneshot::channel::<()>();
-      let tx_cell = Arc::new(Mutex::new(Some(tx)));
-      let _unsub = watcher.on_ready(move || {
-        if let Some(tx) = tx_cell.lock().unwrap().take() {
-          let _ = tx.send(());
-        }
-      });
-      tokio::time::timeout(Duration::from_secs(5), rx).await.expect("timed out waiting for watcher on_ready").expect("watcher on_ready channel");
+      tokio::time::timeout(Duration::from_secs(5), watcher.ready()).await.expect("timed out waiting for watcher ready");
     }
 
     pub async fn wait_for_event_suffix(rx: &mut tokio::sync::mpsc::UnboundedReceiver<WatchEvent>, suffix: &str, timeout: Duration) -> WatchEvent {

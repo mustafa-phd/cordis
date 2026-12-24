@@ -5,8 +5,8 @@ pub mod env;
 pub mod local;
 
 pub use entry::{
-  DirEntry, EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText, WalkEntry,
-  WalkOptions, WriteOptions, WriteResult, now_millis,
+  CopyOptions, DirEntry, EntryType, FileTimes, MkdirOptions, ReadOptions, ReaddirEntry, RealpathResult, RemoveOptions, ResolveAndStatResult, StatOptions, Stats, TransferOptions, VersionedText,
+  WalkEntry, WalkOptions, WriteOptions, WriteResult, now_millis,
 };
 pub use error::{FsError, FsErrorCode, FsResult};
 pub use filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
@@ -30,7 +30,7 @@ pub use memory::{MemoryFs, MemoryTree};
 pub use provider::{
   BoxFuture, ByteStream, Capabilities, ConditionalCapabilities, DirEntryStream, FsProvider, OpContext, RangeCapability, ReadResult, SupportedOps, bytes_stream, collect_stream, empty_stream,
 };
-pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, Watcher};
+pub use watcher::{ChangeListener, ErrorListener, EventListener, ReadyListener, WatchDisposer, WatchEvent, WatchEventKind, WatchOptions, WatchReady, WatchStream, Watcher};
 
 use cordis_core::{
   Scoped, Service,
@@ -53,7 +53,7 @@ use std::sync::{
 use std::{
   future::Future,
   ops::Bound,
-  path::PathBuf,
+  path::{Path, PathBuf},
   pin::Pin,
   task::{Context, Poll},
 };
@@ -265,6 +265,10 @@ pub mod entry {
     pub recursive: bool,
     pub force: bool,
   }
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct CopyOptions {
+    pub recursive: bool,
+  }
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   pub struct WriteOptions {
     pub exclusive: bool,
@@ -361,6 +365,9 @@ impl_from!(PathInput =>
   &Url: |u| Self::Url(u.clone()),
   String: |p| Self::Path(p),
   &str: |p| Self::Path(p.to_owned()),
+  &Path: |p| Self::Path(p.to_string_lossy().into_owned()),
+  PathBuf: |p| Self::Path(p.to_string_lossy().into_owned()),
+  &PathBuf: |p| Self::Path(p.to_string_lossy().into_owned()),
   Vec<String>: |s| Self::Segments(s),
   &[&str]: |s| Self::Segments(s.iter().map(|v| (*v).to_owned()).collect()),
 );
@@ -1160,11 +1167,15 @@ pub mod intercept {
 
 pub mod watcher {
   use super::{FsError, FsPermissionSet, FsPolicy, WatchFilter, is_temporary_file};
-  use cordis_core::lock::{read, write};
+  use cordis_core::lock::{lock, read, write};
+  use futures_util::Stream;
   use serde::{Deserialize, Serialize};
   use std::{
-    collections::HashMap,
-    sync::{Arc, RwLock},
+    collections::{HashMap, VecDeque},
+    future::Future,
+    pin::Pin,
+    sync::{Arc, Mutex, RwLock, Weak},
+    task::{Context, Poll, Waker},
   };
   use url::Url;
   pub type ChangeListener = Arc<dyn Fn(Url) + Send + Sync>;
@@ -1207,16 +1218,102 @@ pub mod watcher {
       self.kind.is_file()
     }
   }
+  struct StreamState {
+    queue: VecDeque<WatchEvent>,
+    capacity: usize,
+    overflow: bool,
+    closed: bool,
+    waker: Option<Waker>,
+  }
+  enum StreamOwner {
+    Borrowed(Weak<Watcher>),
+    Owned(Arc<Watcher>),
+  }
+  pub struct WatchStream {
+    id: u64,
+    owner: StreamOwner,
+    state: Arc<Mutex<StreamState>>,
+  }
+  impl WatchStream {
+    pub fn take_overflow(&self) -> bool {
+      std::mem::replace(&mut lock(&self.state).overflow, false)
+    }
+  }
+  impl Stream for WatchStream {
+    type Item = WatchEvent;
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+      let mut st = lock(&self.state);
+      if let Some(ev) = st.queue.pop_front() {
+        return Poll::Ready(Some(ev));
+      }
+      if st.closed {
+        return Poll::Ready(None);
+      }
+      st.waker = Some(cx.waker().clone());
+      Poll::Pending
+    }
+  }
+  impl Drop for WatchStream {
+    fn drop(&mut self) {
+      match &self.owner {
+        StreamOwner::Borrowed(weak) => {
+          if let Some(w) = weak.upgrade() {
+            drop(write(&w.state).hooks.remove(&self.id));
+          }
+        }
+        StreamOwner::Owned(w) => {
+          drop(write(&w.state).hooks.remove(&self.id));
+          w.dispose();
+        }
+      }
+    }
+  }
+  pub struct WatchReady<'a> {
+    watcher: &'a Watcher,
+    waker_id: Option<u64>,
+  }
+  impl Future for WatchReady<'_> {
+    type Output = ();
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+      let mut st = write(&self.watcher.state);
+      if st.ready || st.closed {
+        if let Some(id) = self.waker_id.take() {
+          st.ready_wakers.remove(&id);
+        }
+        return Poll::Ready(());
+      }
+      let id = match self.waker_id {
+        Some(id) => id,
+        None => {
+          st.next_id += 1;
+          let id = st.next_id;
+          self.waker_id = Some(id);
+          id
+        }
+      };
+      st.ready_wakers.insert(id, cx.waker().clone());
+      Poll::Pending
+    }
+  }
+  impl Drop for WatchReady<'_> {
+    fn drop(&mut self) {
+      if let Some(id) = self.waker_id.take() {
+        write(&self.watcher.state).ready_wakers.remove(&id);
+      }
+    }
+  }
   enum Hook {
     Change(ChangeListener),
     Event(EventListener),
     Ready(ReadyListener),
     Error(ErrorListener),
+    Stream(Arc<Mutex<StreamState>>),
   }
   #[derive(Default)]
   struct State {
     next_id: u64,
     hooks: HashMap<u64, Hook>,
+    ready_wakers: HashMap<u64, Waker>,
     ready: bool,
     closed: bool,
     disposer: Option<WatchDisposer>,
@@ -1276,6 +1373,29 @@ pub mod watcher {
       ready.then(|| cb());
       unsub
     }
+    fn register_stream(&self, capacity: usize, owner: StreamOwner) -> WatchStream {
+      let mut s = write(&self.state);
+      let state = Arc::new(Mutex::new(StreamState { queue: VecDeque::new(), capacity: capacity.max(1), overflow: false, closed: s.closed, waker: None }));
+      let id = if s.closed {
+        0
+      } else {
+        s.next_id += 1;
+        let id = s.next_id;
+        s.hooks.insert(id, Hook::Stream(Arc::clone(&state)));
+        id
+      };
+      WatchStream { id, owner, state }
+    }
+    pub fn stream(self: &Arc<Self>, capacity: usize) -> WatchStream {
+      self.register_stream(capacity, StreamOwner::Borrowed(Arc::downgrade(self)))
+    }
+    pub fn into_stream(self: Arc<Self>, capacity: usize) -> WatchStream {
+      let owner = StreamOwner::Owned(Arc::clone(&self));
+      self.register_stream(capacity, owner)
+    }
+    pub fn ready(&self) -> WatchReady<'_> {
+      WatchReady { watcher: self, waker_id: None }
+    }
     pub fn emit_change(&self, url: Url) {
       self.emit_event(WatchEvent { url, kind: WatchEventKind::Any });
     }
@@ -1315,7 +1435,7 @@ pub mod watcher {
       {
         return;
       }
-      let (evs, chs) = {
+      let (evs, chs, streams) = {
         let s = read(&self.state);
         if s.closed {
           return;
@@ -1323,8 +1443,27 @@ pub mod watcher {
         (
           Self::collect_hooks(&s.hooks, |h| if let Hook::Event(f) = h { Some(Arc::clone(f)) } else { None }),
           if ev.is_file() { Self::collect_hooks(&s.hooks, |h| if let Hook::Change(f) = h { Some(Arc::clone(f)) } else { None }) } else { Vec::new() },
+          Self::collect_hooks(&s.hooks, |h| if let Hook::Stream(st) = h { Some(Arc::clone(st)) } else { None }),
         )
       };
+      for st in &streams {
+        let waker = {
+          let mut guard = lock(st);
+          if guard.closed {
+            None
+          } else {
+            if guard.queue.len() >= guard.capacity {
+              guard.queue.pop_front();
+              guard.overflow = true;
+            }
+            guard.queue.push_back(ev.clone());
+            guard.waker.take()
+          }
+        };
+        if let Some(w) = waker {
+          w.wake();
+        }
+      }
       if chs.is_empty() {
         Self::dispatch_cloned(&evs, ev);
       } else {
@@ -1333,14 +1472,15 @@ pub mod watcher {
       }
     }
     pub fn emit_ready(&self) {
-      let ls = {
+      let (ls, wakers) = {
         let mut s = write(&self.state);
         if s.closed || s.ready {
           return;
         }
         s.ready = true;
-        Self::collect_hooks(&s.hooks, |h| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None })
+        (Self::collect_hooks(&s.hooks, |h| if let Hook::Ready(f) = h { Some(Arc::clone(f)) } else { None }), s.ready_wakers.drain().map(|(_, w)| w).collect::<Vec<_>>())
       };
+      wakers.into_iter().for_each(Waker::wake);
       ls.into_iter().for_each(|l| l());
     }
     pub fn emit_error(&self, err: FsError) {
@@ -1354,15 +1494,25 @@ pub mod watcher {
       Self::dispatch_cloned(&ls, err);
     }
     pub fn dispose(&self) {
-      let (d, u, hooks) = {
+      let (d, u, hooks, ready_wakers) = {
         let mut s = write(&self.state);
         if s.closed {
           return;
         }
         s.closed = true;
-        (s.disposer.take(), s.unregister.take(), std::mem::take(&mut s.hooks))
+        (s.disposer.take(), s.unregister.take(), std::mem::take(&mut s.hooks), s.ready_wakers.drain().map(|(_, w)| w).collect::<Vec<_>>())
       };
-      drop(hooks);
+      let mut stream_wakers = Vec::new();
+      for (_, hook) in hooks {
+        if let Hook::Stream(st) = hook {
+          let mut guard = lock(&st);
+          guard.closed = true;
+          if let Some(w) = guard.waker.take() {
+            stream_wakers.push(w);
+          }
+        }
+      }
+      ready_wakers.into_iter().chain(stream_wakers).for_each(Waker::wake);
       [d, u].into_iter().flatten().for_each(|f| f());
     }
   }
@@ -1581,14 +1731,22 @@ pub mod glob {
     states: usize,
   }
   impl GlobMatcher {
-    pub fn try_new(raw: &[String]) -> Result<Self, GlobError> {
+    pub fn try_new<I, S>(raw: I) -> Result<Self, GlobError>
+    where
+      I: IntoIterator<Item = S>,
+      S: AsRef<str>,
+    {
       let mut m = Self::default();
-      raw.iter().try_for_each(|r| m.push_raw(r))?;
+      raw.into_iter().try_for_each(|r| m.push_raw(r.as_ref()))?;
       Ok(m)
     }
-    pub fn new(raw: &[String]) -> Self {
+    pub fn new<I, S>(raw: I) -> Self
+    where
+      I: IntoIterator<Item = S>,
+      S: AsRef<str>,
+    {
       let mut m = Self::default();
-      raw.iter().for_each(|r| _ = m.push_raw(r));
+      raw.into_iter().for_each(|r| _ = m.push_raw(r.as_ref()));
       m
     }
     fn any_in_buckets(&self, first: &str, f: impl Fn(&CompiledGlob) -> bool) -> bool {
@@ -2104,66 +2262,6 @@ pub mod glob {
       }
       next
     }
-    fn add_eps_small(&self, start: usize, at_end: bool, visited: &mut [u64; 4], out: &mut [u64; 4]) {
-      let mut stack = [0u16; 256];
-      let mut sp = 0usize;
-      let mark = |id: usize, vis: &mut [u64; 4], stack: &mut [u16; 256], sp: &mut usize| {
-        let bit = 1u64 << (id & 63);
-        let slot = &mut vis[id >> 6];
-        if (*slot & bit) == 0 {
-          *slot |= bit;
-          stack[*sp] = id as u16;
-          *sp += 1;
-        }
-      };
-      mark(start, visited, &mut stack, &mut sp);
-      while sp > 0 {
-        sp -= 1;
-        let id = stack[sp] as usize;
-        match self.states[id] {
-          NfaState::Split(a, b) => {
-            mark(b, visited, &mut stack, &mut sp);
-            mark(a, visited, &mut stack, &mut sp);
-          }
-          NfaState::SlashOrEnd(on_end, _) if at_end => mark(on_end, visited, &mut stack, &mut sp),
-          NfaState::Dead => {}
-          _ => out[id >> 6] |= 1u64 << (id & 63),
-        }
-      }
-    }
-    fn matches_small(&self, text: &str) -> bool {
-      let (mut cur, mut visited) = ([0u64; 4], [0u64; 4]);
-      self.add_eps_small(self.start, text.is_empty(), &mut visited, &mut cur);
-      let mut chars = text.chars().peekable();
-      while let Some(ch) = chars.next() {
-        if cur == [0; 4] {
-          return false;
-        }
-        let at_end = chars.peek().is_none();
-        let (mut next, mut next_vis) = ([0u64; 4], [0u64; 4]);
-        for (wi, &word) in cur.iter().enumerate() {
-          let mut w = word;
-          while w != 0 {
-            let tz = w.trailing_zeros() as usize;
-            let id = (wi << 6) + tz;
-            w &= w - 1;
-            let dst = match &self.states[id] {
-              NfaState::Lit(c, d) if *c == ch => Some(*d),
-              NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
-              NfaState::AnyChar(d) => Some(*d),
-              NfaState::Bracket(rs, neg, d) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg) => Some(*d),
-              NfaState::SlashOrEnd(_, on_slash) if ch == '/' => Some(*on_slash),
-              _ => None,
-            };
-            if let Some(d) = dst {
-              self.add_eps_small(d, at_end, &mut next_vis, &mut next);
-            }
-          }
-        }
-        cur = next;
-      }
-      (cur[0] & 1) != 0
-    }
     fn add_eps(&self, start: usize, at_end: bool, stamp: u32, seen: &mut [u32], out: &mut Vec<usize>, stack: &mut Vec<usize>) {
       stack.push(start);
       while let Some(id) = stack.pop() {
@@ -2182,33 +2280,22 @@ pub mod glob {
         }
       }
     }
-    fn matches_with_scratch(&self, text: &str, sc: &mut NfaScratch) -> bool {
-      sc.cur.clear();
-      sc.next.clear();
-      sc.stack.clear();
-      if sc.seen.len() < self.states.len() {
-        sc.seen.resize(self.states.len(), 0);
-      }
-      sc.stamp = sc.stamp.wrapping_add(1);
-      if sc.stamp == 0 {
-        sc.seen.fill(0);
-        sc.stamp = 1;
-      }
-      self.add_eps(self.start, text.is_empty(), sc.stamp, &mut sc.seen, &mut sc.cur, &mut sc.stack);
+    fn matches(&self, text: &str) -> bool {
+      let (mut cur, mut next, mut stack, mut seen, mut stamp) = (Vec::new(), Vec::new(), Vec::new(), vec![0u32; self.states.len()], 1u32);
+      self.add_eps(self.start, text.is_empty(), stamp, &mut seen, &mut cur, &mut stack);
       let mut chars = text.chars().peekable();
       while let Some(ch) = chars.next() {
-        if sc.cur.is_empty() {
+        if cur.is_empty() {
           return false;
         }
-        sc.stamp = sc.stamp.wrapping_add(1);
-        if sc.stamp == 0 {
-          sc.seen.fill(0);
-          sc.stamp = 1;
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+          seen.fill(0);
+          stamp = 1;
         }
         let at_end = chars.peek().is_none();
-        sc.next.clear();
-        for i in 0..sc.cur.len() {
-          let id = sc.cur[i];
+        next.clear();
+        for &id in &cur {
           let dst = match &self.states[id] {
             NfaState::Lit(c, d) if *c == ch => Some(*d),
             NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
@@ -2218,37 +2305,13 @@ pub mod glob {
             _ => None,
           };
           if let Some(d) = dst {
-            self.add_eps(d, at_end, sc.stamp, &mut sc.seen, &mut sc.next, &mut sc.stack);
+            self.add_eps(d, at_end, stamp, &mut seen, &mut next, &mut stack);
           }
         }
-        std::mem::swap(&mut sc.cur, &mut sc.next);
+        std::mem::swap(&mut cur, &mut next);
       }
-      sc.cur.contains(&0)
+      cur.contains(&0)
     }
-    fn matches(&self, text: &str) -> bool {
-      if self.states.len() <= 256 {
-        return self.matches_small(text);
-      }
-      NFA_SCRATCH.with(|cell| {
-        if let Ok(mut sc) = cell.try_borrow_mut() {
-          self.matches_with_scratch(text, &mut sc)
-        } else {
-          let mut sc = NfaScratch::default();
-          self.matches_with_scratch(text, &mut sc)
-        }
-      })
-    }
-  }
-  #[derive(Default)]
-  struct NfaScratch {
-    cur: Vec<usize>,
-    next: Vec<usize>,
-    stack: Vec<usize>,
-    seen: Vec<u32>,
-    stamp: u32,
-  }
-  thread_local! {
-    static NFA_SCRATCH: std::cell::RefCell<NfaScratch> = std::cell::RefCell::new(NfaScratch::default());
   }
 }
 
@@ -2886,7 +2949,11 @@ impl WalkState {
 fn err_stream(err: FsError) -> BoxStream<'static, FsResult<WalkEntry>> {
   Box::pin(stream::once(async move { Err(err) }))
 }
-fn compile_glob(patterns: &[String]) -> FsResult<GlobMatcher> {
+fn compile_glob<I, S>(patterns: I) -> FsResult<GlobMatcher>
+where
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
+{
   GlobMatcher::try_new(patterns).map_err(|e| FsError::invalid_path(None, format!("invalid glob pattern: {e}")).with_cause(e))
 }
 
@@ -3094,16 +3161,65 @@ impl Fs {
     let ctx = OpContext::confined_pair(conf_root(self.policy.as_deref(), &cf, src.1, src.2, op)?, conf_root(self.policy.as_deref(), &ct, dst.1, dst.2, op)?);
     Ok((cf, ct, ctx))
   }
+  async fn copy_single(&self, from: &Url, to: &Url, sm: &Mount, dm: &Mount) -> FsResult<u64> {
+    if sm.id == dm.id && sm.provider.supported_ops().copy {
+      let (cf, ct, ctx) = self.prep_pair((sm, from, FsPermissionSet::READ), (dm, to, FsPermissionSet::WRITE), "copy", true).await?;
+      return sm.provider.copy(cf, ct, &ctx).await.map_err(|e| self.redact_policy_pair_err(e, (from, FsPermissionSet::READ), (to, FsPermissionSet::WRITE), "copy"));
+    }
+    self.copy_stream(from, to, sm, dm).await
+  }
+  fn is_same_or_descendant(src_dir: &Url, dst: &Url) -> bool {
+    let (mut s, mut d) = (src_dir.clone(), dst.clone());
+    ensure_trailing_slash(&mut s);
+    ensure_trailing_slash(&mut d);
+    d.as_str().starts_with(s.as_str())
+  }
+  async fn resolve_for_containment(&self, url: &Url) -> Url {
+    let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
+    loop {
+      match self.realpath(&cur).await {
+        Ok(mut base) => {
+          if suf.is_empty() {
+            if tr && is_hierarchical(&base) {
+              ensure_trailing_slash(&mut base);
+            }
+            return base;
+          }
+          suf.reverse();
+          return append_encoded_segments(&base, &suf, tr);
+        }
+        Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
+          let Some((par, leaf, _)) = split_parent_leaf(&cur) else {
+            return url.clone();
+          };
+          suf.push(leaf);
+          cur = par;
+        }
+        Err(_) => return url.clone(),
+      }
+    }
+  }
+  #[inline]
   pub async fn copy(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<u64> {
+    self.copy_with(src, dest, CopyOptions::default()).await
+  }
+  pub async fn copy_with(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>, opts: CopyOptions) -> FsResult<u64> {
     let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
     self.check_policy(&from, FsPermissionSet::READ, "copy")?;
     self.check_policy(&to, FsPermissionSet::WRITE, "copy")?;
     let (sm, dm) = (self.route(&from)?, self.route(&to)?);
-    if sm.id == dm.id && sm.provider.supported_ops().copy {
-      let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::READ), (&dm, &to, FsPermissionSet::WRITE), "copy", true).await?;
-      return sm.provider.copy(cf, ct, &ctx).await.map_err(|e| self.redact_policy_pair_err(e, (&from, FsPermissionSet::READ), (&to, FsPermissionSet::WRITE), "copy"));
+    if opts.recursive {
+      let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
+      if is_dir {
+        ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy directory {from} into itself or descendant {to}")))?;
+        if sm.id == dm.id && sm.provider.supported_ops().realpath {
+          let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
+          ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy directory {from} into itself or descendant {to}")))?;
+        }
+      }
+      return self.copy_tree(from, to, sm, dm).await;
     }
-    self.copy_stream(&from, &to, &sm, &dm).await
+    self.copy_single(&from, &to, &sm, &dm).await
   }
   pub async fn symlink(&self, target: impl Into<String>, link: impl Into<PathInput>) -> FsResult<()> {
     let (target, u) = (target.into(), self.resolve(link)?);
@@ -3122,23 +3238,23 @@ impl Fs {
   pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> {
     self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await
   }
-  fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount) -> BoxFuture<'a, FsResult<()>> {
+  fn copy_tree<'a>(&'a self, from: Url, to: Url, sm: Mount, dm: Mount) -> BoxFuture<'a, FsResult<u64>> {
     Box::pin(async move {
       let entry_type = if sm.provider.supported_ops().stat { self.lstat(&from).await?.entry_type } else { EntryType::File };
       match entry_type {
         EntryType::Directory => {
           self.mkdir(&to).await?;
-          let (mut src_dir, mut dst_dir) = (from, to);
+          let (mut src_dir, mut dst_dir, mut total) = (from, to, 0u64);
           ensure_trailing_slash(&mut src_dir);
           ensure_trailing_slash(&mut dst_dir);
           let mut entries = self.readdir_stream(&src_dir).await?;
           while let Some(ent) = entries.next().await.transpose()? {
-            self.copy_tree(resolve_path([ent.name.as_str()], Some(&src_dir))?, resolve_path([ent.name.as_str()], Some(&dst_dir))?, sm.clone(), dm.clone()).await?;
+            total += self.copy_tree(resolve_path([ent.name.as_str()], Some(&src_dir))?, resolve_path([ent.name.as_str()], Some(&dst_dir))?, sm.clone(), dm.clone()).await?;
           }
-          Ok(())
+          Ok(total)
         }
-        EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => self.symlink(self.read_link(&from).await?, &to).await,
-        _ => self.copy_stream(&from, &to, &sm, &dm).await.map(|_| ()),
+        EntryType::Symlink if sm.provider.supported_ops().read_link && dm.provider.supported_ops().symlink => self.symlink(self.read_link(&from).await?, &to).await.map(|()| 0),
+        _ => self.copy_single(&from, &to, &sm, &dm).await,
       }
     })
   }
@@ -3243,14 +3359,23 @@ impl Fs {
     self.walk_stream(root.into(), None, false, opts)
   }
   #[inline]
-  pub fn glob(&self, root: impl Into<PathInput>, patterns: &[String]) -> BoxStream<'static, FsResult<WalkEntry>> {
+  pub fn glob<I, S>(&self, root: impl Into<PathInput>, patterns: I) -> BoxStream<'static, FsResult<WalkEntry>>
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
     self.glob_with(root, patterns, WalkOptions::default())
   }
-  pub fn glob_with(&self, root: impl Into<PathInput>, patterns: &[String], opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>> {
-    if patterns.is_empty() {
+  pub fn glob_with<I, S>(&self, root: impl Into<PathInput>, patterns: I, opts: WalkOptions) -> BoxStream<'static, FsResult<WalkEntry>>
+  where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+  {
+    let mut it = patterns.into_iter().peekable();
+    if it.peek().is_none() {
       self.walk_stream(root.into(), None, true, opts)
     } else {
-      match compile_glob(patterns) {
+      match compile_glob(it) {
         Ok(m) => self.walk_stream(root.into(), Some(m), false, opts),
         Err(e) => err_stream(e),
       }
