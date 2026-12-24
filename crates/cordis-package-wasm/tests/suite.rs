@@ -29,6 +29,9 @@ mod manifest_and_profiles;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_hardening.rs"]
 mod security_hardening;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/shared_epoch_ticker.rs"]
+mod shared_epoch_ticker;
 
 mod wire_roundtrips {
   use cordis_package_wasm::wire::HostLogLevel;

@@ -573,3 +573,19 @@ where
   .await
   .expect(msg);
 }
+
+/// Polls `condition()` every `poll_interval` up to `timeout`, returning `true` once satisfied.
+pub async fn poll_until(timeout: std::time::Duration, poll_interval: std::time::Duration, mut condition: impl FnMut() -> bool) -> bool {
+  tokio::time::timeout(timeout, async {
+    let mut ticker = tokio::time::interval(poll_interval);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+      ticker.tick().await;
+      if condition() {
+        return;
+      }
+    }
+  })
+  .await
+  .is_ok()
+}

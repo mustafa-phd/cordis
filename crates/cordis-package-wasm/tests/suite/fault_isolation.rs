@@ -529,19 +529,7 @@ async fn enforces_event_hop_limit_and_prevents_infinite_bounce() {
   // Total deliveries = 4 (hops 0, 1, 2, 3).
   ctx.events().emit::<WasmEvent>(&WasmEventEnvelope { event_name: "topic:bounce".to_owned(), payload: Arc::from([1u8, 2, 3]), hops: 0 }).unwrap();
 
-  tokio::time::timeout(Duration::from_secs(2), async {
-    loop {
-      let notified = bounce_notify.notified();
-      tokio::pin!(notified);
-      notified.as_mut().enable();
-      if bounces.load(Ordering::SeqCst) >= 4 {
-        break;
-      }
-      notified.await;
-    }
-  })
-  .await
-  .expect("timed out waiting for 4 bounce deliveries");
+  common::wait_until(&bounce_notify, Duration::from_secs(2), "timed out waiting for 4 bounce deliveries", || bounces.load(Ordering::SeqCst) >= 4).await;
   // Yield to ensure no additional bounces are scheduled past the cap.
   for _ in 0..8 {
     tokio::task::yield_now().await;
@@ -822,19 +810,18 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
 
   let ctx = Context::new();
   let entered = Arc::new(Notify::new());
-  let release = Arc::new(Notify::new());
+  let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
   let entered_clone = Arc::clone(&entered);
-  let release_clone = Arc::clone(&release);
   ctx
     .provide_named(
       "blocker",
       Arc::new(WasmRpcService::new("blocker", move |_method, _payload| {
         let entered = Arc::clone(&entered_clone);
-        let release = Arc::clone(&release_clone);
+        let mut release_rx = release_rx.clone();
         Box::pin(async move {
           entered.notify_one();
-          release.notified().await;
+          let _ = release_rx.wait_for(|&released| released).await;
           Ok(Vec::new())
         })
       })),
@@ -874,7 +861,7 @@ async fn tracks_event_queue_overflow_drops_via_observer_counter_and_callback() {
   assert_eq!(recorded.len() as u64, observer.dropped_event_count());
   assert!(recorded.iter().all(|t| t == "topic:burst"));
 
-  release.notify_waiters();
+  let _ = release_tx.send(true);
   fiber.dispose().await.unwrap();
 }
 

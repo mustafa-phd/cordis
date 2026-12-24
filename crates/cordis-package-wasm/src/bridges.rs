@@ -5572,19 +5572,24 @@ pub mod hmr {
       }
 
       #[cfg(feature = "bridge-template")]
+      fn attach_template_watchers(&self, items: impl IntoIterator<Item = (usize, Arc<Watcher>, TemplateCacheArc)>) {
+        let mut stale = Vec::new();
+        for (cache_key, watcher, cache) in items {
+          self.insert_template_watcher_into_tracked(cache_key, &watcher, cache, &mut stale);
+        }
+        for tw in stale {
+          tw.dispose();
+        }
+      }
+
+      #[cfg(feature = "bridge-template")]
       fn attach_existing_template_caches_to_watcher(&self, watcher: &Arc<Watcher>) {
         let watcher_key = Arc::as_ptr(watcher) as usize;
         let caches: Vec<(usize, TemplateCacheArc)> = {
           let map = lock(&self.inner.template_caches);
           map.iter().filter(|(_, entry)| !entry.watchers.contains_key(&watcher_key)).map(|(&k, entry)| (k, Arc::clone(&entry.cache))).collect()
         };
-        let mut stale = Vec::new();
-        for (cache_key, cache) in caches {
-          self.insert_template_watcher_into_tracked(cache_key, watcher, cache, &mut stale);
-        }
-        for tw in stale {
-          tw.dispose();
-        }
+        self.attach_template_watchers(caches.into_iter().map(|(cache_key, cache)| (cache_key, Arc::clone(watcher), cache)));
       }
 
       #[cfg(feature = "bridge-template")]
@@ -5606,13 +5611,7 @@ pub mod hmr {
         }
         let existing_keys: HashSet<usize> = lock(&self.inner.template_caches).get(&cache_key).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
         let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _)| !existing_keys.contains(&(Arc::as_ptr(w) as usize))).map(|(w, _)| Arc::clone(w)).collect();
-        let mut stale = Vec::new();
-        for watcher in watchers {
-          self.insert_template_watcher_into_tracked(cache_key, &watcher, Arc::clone(&cache), &mut stale);
-        }
-        for tw in stale {
-          tw.dispose();
-        }
+        self.attach_template_watchers(watchers.into_iter().map(|watcher| (cache_key, watcher, Arc::clone(&cache))));
       }
 
       #[cfg(feature = "bridge-template")]
@@ -6781,7 +6780,7 @@ pub mod builder {
   const MAX_PLUGIN_MANIFESTS: usize = 128;
 
   const PRESET_BUILD_HOST_ENV_ALLOWLIST: &[&str] =
-    &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "WASI_SDK_PATH", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR"];
+    &["PATH", "HOME", "USER", "TMPDIR", "TEMP", "TMP", "LANG", "LC_ALL", "TERM", "SYSTEMROOT", "WINDIR", "RUSTUP_HOME", "CARGO_TARGET_DIR", "SSL_CERT_FILE", "SSL_CERT_DIR"];
 
   fn host_cargo_target_dir() -> Option<std::ffi::OsString> {
     std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty())
@@ -7018,7 +7017,11 @@ pub mod builder {
       return false;
     }
     let (names, exts): (&[&str], &[&str]) = match tc {
-      PluginToolchain::Auto | PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
+      PluginToolchain::Rust => (&["Cargo.toml", "Cargo.lock"], &["rs", "toml", "wit"]),
+      PluginToolchain::Auto => (
+        &["Cargo.toml", "Cargo.lock", "Makefile", "CMakeLists.txt", "go.mod", "go.sum", "pyproject.toml", "package.json", "tsconfig.json", "build.zig", "build.zig.zon"],
+        &["rs", "toml", "wit", "go", "py", "c", "h", "cc", "cpp", "cxx", "hpp", "zig", "ts", "mts", "cts", "js", "mjs", "cjs", "wat", "json", "yaml", "yml"],
+      ),
     };
     let p = Path::new(t);
     if p.file_name().and_then(|n| n.to_str()).is_some_and(|n| names.contains(&n)) {
@@ -7176,27 +7179,45 @@ pub mod builder {
     toml::from_str(&text).ok()
   }
 
-  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, CargoManifest)> {
-    if load_confined_cargo_manifest(root)?.workspace.is_some() {
-      return None;
-    }
+  fn find_ancestor_workspace<T>(root: &Path, home: Option<&Path>, mut visit: impl FnMut(&Path, CargoManifest) -> std::ops::ControlFlow<Option<T>>) -> Option<T> {
     for anc in root.ancestors().skip(1) {
       if home == Some(anc) {
         break;
       }
       let Some(parsed) = load_confined_cargo_manifest(anc) else { continue };
-      let Some(ref ws) = parsed.workspace else { continue };
-      let members = ws.members.as_deref()?;
-      if members.is_empty() || members.iter().any(|raw| has_traversal_or_abs(Path::new(raw))) {
-        return None;
+      if parsed.workspace.is_none() {
+        continue;
       }
-      let member_dirs = load_workspace_manifests(anc, &ws.exclude, members, pol).ok()?;
-      if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
-        return Some((anc.to_path_buf(), parsed));
+      if let std::ops::ControlFlow::Break(res) = visit(anc, parsed) {
+        return res;
       }
-      return None;
     }
     None
+  }
+
+  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, CargoManifest)> {
+    if load_confined_cargo_manifest(root)?.workspace.is_some() {
+      return None;
+    }
+    find_ancestor_workspace(root, home, |anc, parsed| {
+      let Some(ws) = parsed.workspace.as_ref() else {
+        return std::ops::ControlFlow::Break(None);
+      };
+      let Some(members) = ws.members.as_deref() else {
+        return std::ops::ControlFlow::Break(None);
+      };
+      if members.is_empty() || members.iter().any(|raw| has_traversal_or_abs(Path::new(raw))) {
+        return std::ops::ControlFlow::Break(None);
+      }
+      let Ok(member_dirs) = load_workspace_manifests(anc, &ws.exclude, members, pol) else {
+        return std::ops::ControlFlow::Break(None);
+      };
+      if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
+        std::ops::ControlFlow::Break(Some((anc.to_path_buf(), parsed)))
+      } else {
+        std::ops::ControlFlow::Break(None)
+      }
+    })
   }
 
   fn verified_local_cordis_sdk_dep(root: &Path, dep_raw: &Path, home: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
@@ -7204,15 +7225,13 @@ pub mod builder {
     if !canon_dep.is_dir() || load_confined_cargo_manifest(&canon_dep)?.package.as_ref().and_then(|p| p.name.as_deref()) != Some("cordis-package-sdk") {
       return None;
     }
-    for anc in root.ancestors().skip(1) {
-      if home == Some(anc) {
-        break;
-      }
-      if load_confined_cargo_manifest(anc).is_some_and(|p| p.workspace.is_some()) && canon_dep.starts_with(anc) {
-        return Some((anc.to_path_buf(), canon_dep));
-      }
-    }
-    None
+    find_ancestor_workspace(
+      root,
+      home,
+      |anc, _| {
+        if canon_dep.starts_with(anc) { std::ops::ControlFlow::Break(Some((anc.to_path_buf(), canon_dep.clone()))) } else { std::ops::ControlFlow::Continue(()) }
+      },
+    )
   }
 
   /// Fail-closed pre-build gate for Rust plugin sources, reusing `GlobMatcher` and
@@ -7354,7 +7373,7 @@ pub mod builder {
   }
 
   pub fn is_allowed_preset_compiler(program: &str) -> bool {
-    matches!(program, "cargo" | "tinygo" | "wit-bindgen-go" | "componentize-py" | "wit-bindgen" | "clang" | "clang++" | "jco" | "tsc")
+    matches!(program, "cargo")
   }
 
   pub fn validate_polyglot_plugin_source(spec: &ResolvedPluginBuild, steps: &[Vec<String>]) -> Result<()> {

@@ -2830,10 +2830,32 @@ async fn outbound_host_matcher_whatwg_normalization_and_wasi_validation() {
 
 #[test]
 fn validate_fs_root_negative_cases() {
-  for bad in ["", "   ", "/etc", "/tmp/sub", "\\\\server\\share", "C:foo", "C:\\foo", "..", "a/../b", "../escape", "sub\\..\\escape", "good\0bad"] {
-    assert!(cordis_package_wasm::validate_fs_root(bad).is_err(), "validate_fs_root must reject {bad:?}");
+  // 1. Empty / whitespace-only
+  for empty in ["", "   ", "\t\n"] {
+    assert!(matches!(cordis_package_wasm::validate_fs_root(empty), Err(WasmHostError::InvalidManifest(_))), "validate_fs_root must reject empty root {empty:?} as InvalidManifest");
   }
+  // 2. URL schemes
+  for url_root in ["file:///etc", "https://example.com/sub", "mem://bucket", "a://b"] {
+    assert!(matches!(cordis_package_wasm::validate_fs_root(url_root), Err(WasmHostError::CapabilityDenied(_))), "validate_fs_root must reject URL scheme {url_root:?} as CapabilityDenied");
+  }
+  // 3. Absolute paths (POSIX / UNC / backslash-rooted)
+  for abs in ["/etc", "/tmp/sub", "\\windows\\system32", "\\\\server\\share"] {
+    assert!(matches!(cordis_package_wasm::validate_fs_root(abs), Err(WasmHostError::CapabilityDenied(_))), "validate_fs_root must reject absolute path {abs:?} as CapabilityDenied");
+  }
+  // 4. Path traversal (`..`)
+  for trav in ["..", "a/../b", "../escape", "sub\\..\\escape"] {
+    assert!(matches!(cordis_package_wasm::validate_fs_root(trav), Err(WasmHostError::CapabilityDenied(_))), "validate_fs_root must reject traversal {trav:?} as CapabilityDenied");
+  }
+  // 5. Windows drive prefixes
+  for drive in ["C:foo", "C:\\foo", "d:/bar"] {
+    assert!(matches!(cordis_package_wasm::validate_fs_root(drive), Err(WasmHostError::CapabilityDenied(_))), "validate_fs_root must reject drive prefix {drive:?} as CapabilityDenied");
+  }
+  // 6. Embedded NUL byte
+  assert!(matches!(cordis_package_wasm::validate_fs_root("good\0bad"), Err(WasmHostError::CapabilityDenied(_))), "validate_fs_root must reject NUL byte as CapabilityDenied");
+
+  // Valid relative paths (including surrounding whitespace trimming)
   assert_eq!(cordis_package_wasm::validate_fs_root("data/plugin-a").unwrap(), "data/plugin-a");
+  assert_eq!(cordis_package_wasm::validate_fs_root("  data/plugin-a  ").unwrap(), "data/plugin-a");
 }
 
 #[cfg(feature = "bridges")]

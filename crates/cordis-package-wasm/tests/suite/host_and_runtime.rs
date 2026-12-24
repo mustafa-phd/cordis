@@ -2520,8 +2520,11 @@ async fn sticky_aborted_after_drain_timeout_rejects_subsequent_calls() {
         let entered = Arc::clone(&entered_cb);
         let release = Arc::clone(&release_cb);
         Box::pin(async move {
+          let wait = release.notified();
+          tokio::pin!(wait);
+          wait.as_mut().enable();
           entered.notify_one();
-          release.notified().await;
+          wait.await;
           Ok(Vec::new())
         })
       })),
