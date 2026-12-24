@@ -7,8 +7,7 @@ use cordis_example_wasmtime_plugin::{
   PluginRequest, PluginResponse, build_demo_config, create_demo_loader, parse_profile_args, resolve_compiled_plugin_wasm, resolve_guest_target_dir, run_plugin_demo, sign_plugin_with_ephemeral_key,
 };
 use cordis_package_wasm::{
-  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, WasmTrustPolicy, encode_postcard,
-  wasm_signature_sidecar_path,
+  CompileOptions, ComponentOptions, WasmHostError, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, WasmTrustPolicy, encode_postcard, wasm_signature_sidecar_path,
 };
 
 #[test]
