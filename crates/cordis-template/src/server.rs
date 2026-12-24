@@ -68,6 +68,7 @@ async fn render_mounted<T: Send + 'static>(
   t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, cancel: &Arc<AtomicBool>,
   render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
 ) -> Result<(T, RenderOptions, OwnedSemaphorePermit), ServerError> {
+  let render_timeout = t.render_timeout().unwrap_or(TEMPLATE_RENDER_TIMEOUT);
   let cancel_bg = Arc::clone(cancel);
   let task = tokio::task::spawn_blocking(move || {
     let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
@@ -75,7 +76,7 @@ async fn render_mounted<T: Send + 'static>(
     let out = render(&entry.tpl, &rc)?;
     Ok((out, rc.options, permit))
   });
-  match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
+  match tokio::time::timeout(render_timeout, task).await {
     Ok(Ok(Ok(v))) => Ok(v),
     Ok(Ok(Err(TemplateError::Cache(_)))) => Err(HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into()),
     Ok(Ok(Err(e))) => Err(ServerError::internal(e.redacted_message())),

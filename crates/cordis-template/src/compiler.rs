@@ -481,11 +481,7 @@ impl<'a> Scanner<'a> {
     match classify_html_attr(attr.name) {
       AttrPolicy::Strip => {
         if has_braces && let Some((_, _, raw_start, raw_end)) = attr.val {
-          let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-          if !is_all_static(&parts) {
-            Self::flush_lit(ops, lit);
-            collect_forbidden_exprs(parts, ops);
-          }
+          let _ = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
         }
         Ok(true)
       }
@@ -753,23 +749,6 @@ fn visit_static_ops(ops: &mut [IrOp], f: fn(&mut String)) {
 fn escape_dquotes(s: &mut String) {
   if s.contains('"') {
     *s = s.replace('"', "&quot;");
-  }
-}
-
-fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
-  for op in parts {
-    match op {
-      IrOp::TextExpr { expr, span, .. } => out.push(IrOp::TextExpr { expr, span, context: EscapeContext::ForbiddenAttr }),
-      IrOp::Conditional { branches, else_ops } => {
-        branches.into_iter().for_each(|(_, _, b)| collect_forbidden_exprs(b, out));
-        collect_forbidden_exprs(else_ops, out);
-      }
-      IrOp::Loop { body, else_ops, .. } => {
-        collect_forbidden_exprs(body, out);
-        collect_forbidden_exprs(else_ops, out);
-      }
-      _ => {}
-    }
   }
 }
 

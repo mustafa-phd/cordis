@@ -954,3 +954,50 @@ async fn sharded_resolved_cache_invalidation_bounded_eviction_and_all_hot_clock_
   assert!(cache.artifact_count() <= 1);
   assert!(cache.ledger().verify().is_ok());
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn mounted_routes_honor_configured_render_timeout() {
+  use std::sync::Mutex;
+
+  use cordis_ssr::RenderOptions;
+  use cordis_template::{mount_template_route, mount_template_stream_route};
+
+  use crate::{inject_bytes, observe_server_errors, start_server_with_templates};
+
+  // 1. Custom short render_timeout (25ms) cancels well before the 5s fallback on both buffered & stream routes
+  let short_cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(Some(Duration::from_millis(25))), ..Default::default() };
+  let (sctx, sserver, ssvc) = start_server_with_templates(Some(short_cfg)).await;
+  assert_eq!(ssvc.render_timeout(), Some(Duration::from_millis(25)));
+  let serrors = observe_server_errors(&sctx);
+  let (short_tx, short_rx) = std::sync::mpsc::channel::<()>();
+  let short_rx = Arc::new(Mutex::new(short_rx));
+  ssvc.register_host_fn("block_short", move |_| {
+    let _ = short_rx.lock().unwrap().recv();
+    Ok(TemplateValue::String("never".into()))
+  });
+  ssvc.register_template("slow.cordis", "<p>{block_short()}</p>").unwrap();
+  mount_template_route(&sctx, "/slow-buf", "slow.cordis", |_| HashMap::new()).unwrap();
+  mount_template_stream_route(&sctx, "/slow-stream", "slow.cordis", |_| HashMap::new()).unwrap();
+
+  for path in ["/slow-buf", "/slow-stream"] {
+    let start = std::time::Instant::now();
+    let (st, _, _) = inject_bytes(&sserver, path).await;
+    let elapsed = start.elapsed();
+    assert_eq!(st, 500, "expected 500 timeout for {path}");
+    assert!(elapsed < Duration::from_secs(1), "expected custom 25ms timeout for {path}, elapsed={elapsed:?}");
+  }
+  assert!(serrors.lock().unwrap().iter().filter(|e| e.contains(cordis_template::VmErrorKind::Cancelled.redacted_label())).count() >= 2);
+  drop(short_tx);
+  sctx.fiber().dispose().await.unwrap();
+
+  // 2. Unset render_timeout (None) falls back to TEMPLATE_RENDER_TIMEOUT and renders fast templates normally
+  let unset_cfg = TemplateConfig { render_options: RenderOptions::default().with_render_timeout(None), ..Default::default() };
+  let (uctx, userver, usvc) = start_server_with_templates(Some(unset_cfg)).await;
+  assert_eq!(usvc.render_timeout(), None);
+  usvc.register_template("ok.cordis", "<p>ok</p>").unwrap();
+  mount_template_route(&uctx, "/ok", "ok.cordis", |_| HashMap::new()).unwrap();
+  let (st_ok, _, body_ok) = inject_bytes(&userver, "/ok").await;
+  assert_eq!((st_ok, body_ok.as_str()), (200, "<p>ok</p>"));
+  uctx.fiber().dispose().await.unwrap();
+}

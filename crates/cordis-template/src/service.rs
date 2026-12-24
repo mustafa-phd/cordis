@@ -148,6 +148,9 @@ impl TemplateService {
   pub fn render_permit_timeout(&self) -> Duration {
     self.render_permit_timeout
   }
+  pub fn render_timeout(&self) -> Option<Duration> {
+    self.render_options.render_timeout
+  }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn try_acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
     Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)

@@ -615,3 +615,24 @@ async fn unified_sanitization_strips_static_escaped_brace_and_dynamic_attrs() {
     assert_eq!(render_all_modes(&tpl, &p, &ctx).await, expected, "mismatch for `{src}`");
   }
 }
+
+#[tokio::test]
+async fn stripped_dynamic_attrs_emit_no_dead_ir_and_coalesce_static_html() {
+  use cordis_template::IrOp;
+
+  let ctx = RenderContext::new();
+  let empty = HashMap::new();
+
+  let tpl = compile("<div onclick={handler} data-cordis-x={foo} srcdoc={bar}>hi</div>");
+  assert_eq!(tpl.ops, vec![IrOp::StaticHtml("<div>hi</div>".into())]);
+  assert_eq!(render_all_modes(&tpl, &empty, &ctx).await, "<div>hi</div>");
+
+  let tpl_mixed = compile("<div class=\"a\" onclick=\"x{handler}\" data-cordis-s=\"{#if ok}{foo}{/if}\"class=\"b\">hi</div>");
+  assert_eq!(tpl_mixed.ops, vec![IrOp::StaticHtml("<div class=\"a\" class=\"b\">hi</div>".into())]);
+  assert_eq!(render_all_modes(&tpl_mixed, &empty, &ctx).await, "<div class=\"a\" class=\"b\">hi</div>");
+
+  // Invalid brace/expression syntax inside stripped attributes is still rejected at compile time
+  assert_parse_err("<div onclick={1 +}>hi</div>", "");
+  assert_parse_err("<div onclick={@html x}>hi</div>", "not allowed inside HTML attribute values");
+  assert_parse_err("<div data-cordis-x={unclosed>hi</div>", "unbalanced `{` brace");
+}

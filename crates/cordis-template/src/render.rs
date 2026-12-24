@@ -212,14 +212,11 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec
       })
     }
     WriteMode::Escaped(ctx @ (EscapeContext::UrlAttr | EscapeContext::SrcsetAttr)) => write_sanitized_charged(s, ctx == EscapeContext::SrcsetAttr, precharged, budget, sp, segs),
-    WriteMode::Raw | WriteMode::Escaped(EscapeContext::ForbiddenAttr) => Ok(()),
+    WriteMode::Raw => Ok(()),
   }
 }
 
 fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode) -> Result<(), TemplateError> {
-  if mode == WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
-    return Ok(());
-  }
   let quote = mode == WriteMode::Escaped(EscapeContext::AttrUnquoted);
   match v {
     TemplateValue::Null if quote => {
@@ -447,10 +444,8 @@ impl Eval<'_> {
         IrOp::StaticHtml(_) => {}
         IrOp::TextExpr { expr, span, context } => {
           let mode = if self.raw_attr_mode { WriteMode::Raw } else { WriteMode::Escaped(*context) };
-          if mode != WriteMode::Escaped(EscapeContext::ForbiddenAttr) {
-            let val = eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?;
-            write_val(val.as_ref(), self.budget, *span, out.segs, mode)?;
-          }
+          let val = eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?;
+          write_val(val.as_ref(), self.budget, *span, out.segs, mode)?;
         }
         IrOp::RawExpr { expr, span } => {
           let val = eval_expr(expr, env, frames, self.ctx.hosts, self.budget, *span)?;
