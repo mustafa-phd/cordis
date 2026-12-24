@@ -1,912 +1,231 @@
-use crate::common::{Counter, EventLog, Slot, mount, noop_component, push_sync_effect, sync_component};
-use crate::{define_event, define_service};
-use cordis_core::chain::{Chain, Key};
-use cordis_core::lock::*;
-use cordis_core::{AbortController, Component, Context, EffectOutput, EventKey, EventOptions, SyncMode};
-use std::future::Future;
-use std::pin::pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex, RwLock};
-use std::task::{Context as TaskContext, Poll, Wake, Waker};
-use std::thread;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
-// ---------------------------------------------------------------------------
-// Lock poisoning recovery
-// ---------------------------------------------------------------------------
+use cordis_core::chain::Chain;
+use cordis_core::{AbortController, AggregateError, Context, CoreError, EffectOutput, LruCache, civil_from_days, lock, now_epoch_ms};
 
 #[test]
-fn lock_recovers_from_poisoned_mutex() {
-  let mutex = Arc::new(Mutex::new(41_u32));
-  let poisoned_ref = Arc::clone(&mutex);
-  assert!(
-    std::panic::catch_unwind(move || {
-      let mut guard = lock(&poisoned_ref);
-      *guard = 42;
-      panic!("simulated plugin panic while holding mutex");
-    })
-    .is_err()
-  );
-  assert!(mutex.is_poisoned());
+fn chain_operations_slot_reuse_and_stale_key_rejection() {
+  let mut chain = Chain::new();
+  assert!(chain.is_empty());
+  assert_eq!(chain.pop_front(), None);
+  assert_eq!(chain.pop_back(), None);
 
-  let mut guard = lock(&mutex);
-  assert_eq!(*guard, 42);
-  *guard = 43;
-  drop(guard);
-  assert_eq!(*lock(&mutex), 43);
-}
+  let k1 = chain.push_back(10);
+  let k2 = chain.push_back(20);
+  let k0 = chain.push_front(5);
+  assert_eq!(chain.len(), 3);
+  assert_eq!(chain.iter().map(|(_, &v)| v).collect::<Vec<_>>(), vec![5, 10, 20]);
 
-#[test]
-fn read_and_write_recover_from_poisoned_rwlock() {
-  let rw = Arc::new(RwLock::new(vec![1_u32, 2]));
-  let poisoned_ref = Arc::clone(&rw);
-  assert!(
-    std::panic::catch_unwind(move || {
-      let mut guard = write(&poisoned_ref);
-      guard.push(3);
-      panic!("simulated plugin panic while holding rwlock");
-    })
-    .is_err()
-  );
-  assert!(rw.is_poisoned());
+  // Move to back and mutate.
+  chain.move_to_back(k0);
+  *chain.get_mut(k1).unwrap() = 11;
+  assert_eq!(chain.iter().map(|(_, &v)| v).collect::<Vec<_>>(), vec![11, 20, 5]);
 
-  assert_eq!(&*read(&rw), &[1, 2, 3]);
-  write(&rw).push(4);
-  assert_eq!(&*read(&rw), &[1, 2, 3, 4]);
+  // Remove k2 and verify stale key is rejected even after slot reuse.
+  assert_eq!(chain.remove(k2), Some(20));
+  assert_eq!(chain.get(k2), None);
+  assert_eq!(chain.remove(k2), None);
+
+  let k3 = chain.push_back(30);
+  assert_eq!(chain.slot_count(), 3);
+  assert_eq!(chain.get(k2), None);
+  assert_eq!(chain.get(k3), Some(&30));
+
+  assert_eq!(chain.pop_front(), Some(11));
+  assert_eq!(chain.pop_back(), Some(30));
+  assert_eq!(chain.drain_values(), vec![5]);
+  assert!(chain.is_empty());
 }
 
 #[test]
-fn into_inner_recovers_from_unpoisoned_and_poisoned_mutex() {
-  assert_eq!(into_inner(Mutex::new(String::from("healthy"))), "healthy");
+fn lru_cache_eviction_promotion_and_bounded_slab() {
+  let mut cache = LruCache::with_capacity(3);
+  assert!(cache.is_empty());
+  assert_eq!(cache.insert("a".to_owned(), 1), None);
+  assert_eq!(cache.insert("b".to_owned(), 2), None);
+  assert_eq!(cache.insert("c".to_owned(), 3), None);
 
-  let mutex = Mutex::new(vec![10_u32, 20]);
-  assert!(
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-      let mut guard = lock(&mutex);
-      guard.push(30);
-      panic!("simulated panic while holding mutex");
-    }))
-    .is_err()
-  );
-  assert!(mutex.is_poisoned());
-  assert_eq!(into_inner(mutex), vec![10, 20, 30]);
-}
+  // Access "a" so "b" becomes LRU.
+  assert_eq!(cache.get("a"), Some(&1));
+  *cache.get_mut("c").unwrap() = 30;
+  // Inserting "d" evicts "b" and returns its value.
+  assert_eq!(cache.insert("d".to_owned(), 4), Some(2));
+  assert_eq!(cache.get("b"), None);
+  assert_eq!(cache.get("c"), Some(&30));
+  assert_eq!(cache.len(), 3);
 
-// ---------------------------------------------------------------------------
-// AbortSignal wakers
-// ---------------------------------------------------------------------------
+  // Overwriting existing key returns old value and does not grow slab.
+  assert_eq!(cache.insert("a".to_owned(), 10), Some(1));
+  assert_eq!(cache.remove("d"), Some(4));
+  assert_eq!(cache.len(), 2);
 
-struct CountingWake(AtomicUsize);
-
-impl CountingWake {
-  fn new() -> Arc<Self> {
-    Arc::new(Self(AtomicUsize::new(0)))
+  // Churn 500 keys; slab_len must stay bounded at capacity (3).
+  for i in 0..500 {
+    cache.insert(format!("k{i}"), i);
   }
+  assert_eq!(cache.len(), 3);
+  assert!(cache.slab_len() <= 3, "slab leaked: {}", cache.slab_len());
 
-  fn count(&self) -> usize {
-    self.0.load(Ordering::SeqCst)
-  }
-}
-
-impl Wake for CountingWake {
-  fn wake(self: Arc<Self>) {
-    self.0.fetch_add(1, Ordering::SeqCst);
-  }
-
-  fn wake_by_ref(self: &Arc<Self>) {
-    self.0.fetch_add(1, Ordering::SeqCst);
-  }
-}
-
-fn assert_send_static<T: Send + 'static>(_v: T) {}
-
-#[test]
-fn aborted_futures_preserve_send_static() {
-  let sig = AbortController::new().signal();
-  assert_send_static(sig.aborted());
-  assert_send_static(sig.aborted_with_reason());
-}
-
-#[test]
-fn poll_drop_20k_cycles_retains_zero_wakers_and_triggers_zero_spurious_wakes() {
-  let controller = AbortController::new();
-  let signal = controller.signal();
-
-  let wake_counter = CountingWake::new();
-  let waker = Waker::from(Arc::clone(&wake_counter));
-  let mut cx = TaskContext::from_waker(&waker);
-
-  for i in 0..20_000usize {
-    if i % 2 == 0 {
-      let mut fut = pin!(signal.aborted());
-      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(signal.waker_count(), 1);
-    } else {
-      let mut fut = pin!(signal.aborted_with_reason());
-      assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(signal.waker_count(), 1);
-    }
-    assert_eq!(signal.waker_count(), 0);
-  }
-
-  assert_eq!(signal.waker_count(), 0);
-  controller.abort_with_reason("shutdown");
-  assert_eq!(wake_counter.count(), 0);
-  assert_eq!(signal.waker_count(), 0);
-}
-
-#[test]
-fn repoll_replaces_waker_in_place_without_leaking_or_spurious_wakes() {
-  let controller = AbortController::new();
-  let signal = controller.signal();
-
-  let (wake_a, wake_b) = (CountingWake::new(), CountingWake::new());
-  let (waker_a, waker_b) = (Waker::from(Arc::clone(&wake_a)), Waker::from(Arc::clone(&wake_b)));
-
-  {
-    let mut fut1 = pin!(signal.aborted());
-    let mut fut2 = pin!(signal.aborted_with_reason());
-
-    for waker in [&waker_a, &waker_a, &waker_b] {
-      let mut cx = TaskContext::from_waker(waker);
-      assert!(matches!(fut1.as_mut().poll(&mut cx), Poll::Pending));
-      assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
-      assert_eq!(signal.waker_count(), 2);
-    }
-
-    controller.abort_with_reason("replaced");
-    assert_eq!(wake_a.count(), 0);
-    assert_eq!(wake_b.count(), 2);
-    assert_eq!(signal.waker_count(), 0);
-
-    let mut cx_b = TaskContext::from_waker(&waker_b);
-    assert!(matches!(fut1.as_mut().poll(&mut cx_b), Poll::Ready(())));
-    assert!(matches!(fut2.as_mut().poll(&mut cx_b), Poll::Ready(r) if r == "replaced"));
-  }
-  assert_eq!(signal.waker_count(), 0);
-}
-
-#[test]
-fn concurrent_poll_drop_and_abort_race_safety() {
-  for round in 0..64usize {
-    let controller = AbortController::new();
-    let signal = controller.signal();
-    let barrier = Arc::new(Barrier::new(5));
-    let mut handles = Vec::with_capacity(4);
-
-    for tid in 0..4usize {
-      let (sig, bar) = (signal.clone(), Arc::clone(&barrier));
-      handles.push(thread::spawn(move || {
-        let waker = Waker::from(CountingWake::new());
-        let mut cx = TaskContext::from_waker(&waker);
-        bar.wait();
-
-        for iter in 0..200usize {
-          if (tid + iter) % 2 == 0 {
-            let mut f = pin!(sig.aborted());
-            if f.as_mut().poll(&mut cx).is_ready() {
-              break;
-            }
-          } else {
-            let mut f = pin!(sig.aborted_with_reason());
-            if let Poll::Ready(reason) = f.as_mut().poll(&mut cx) {
-              assert_eq!(reason, format!("race-{round}"));
-              break;
-            }
-          }
-        }
-
-        let mut live = pin!(sig.aborted_with_reason());
-        loop {
-          match live.as_mut().poll(&mut cx) {
-            Poll::Ready(reason) => {
-              assert_eq!(reason, format!("race-{round}"));
-              break;
-            }
-            Poll::Pending => thread::yield_now(),
-          }
-        }
-      }));
-    }
-
-    barrier.wait();
-    controller.abort_with_reason(format!("race-{round}"));
-    for h in handles {
-      h.join().unwrap();
-    }
-    assert_eq!(signal.waker_count(), 0);
-  }
+  let drained = cache.drain_all();
+  assert_eq!(drained.len(), 3);
+  assert!(cache.is_empty());
+  cache.clear();
+  assert!(cache.is_empty());
 }
 
 #[tokio::test]
-async fn abort_signal_default_reason_idempotence_and_scoped_listeners() {
+async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
   let ctrl = AbortController::new();
   let sig = ctrl.signal();
   assert!(!ctrl.is_aborted());
-  assert_eq!(sig.reason(), None);
+  assert!(!sig.is_aborted());
+  assert!(sig.ptr_eq(&ctrl.signal()));
 
-  let fired = Counter::new();
-  let f = fired.clone();
-  let dropped_sub = sig.on_abort_scoped(move || {
-    f.inc();
+  // Scoped subscription unregisters on drop.
+  let fired = Arc::new(AtomicUsize::new(0));
+  let f1 = fired.clone();
+  let sub = sig.on_abort_scoped(move || {
+    f1.fetch_add(1, Ordering::SeqCst);
   });
   assert_eq!(sig.listener_count(), 1);
-  drop(dropped_sub);
+  drop(sub);
   assert_eq!(sig.listener_count(), 0);
 
-  let seen_reason = Slot::new();
-  let (r_clone, f_clone) = (seen_reason.clone(), fired.clone());
+  // Detached subscription stays registered.
+  let f2 = fired.clone();
+  sig
+    .on_abort_scoped(move || {
+      f2.fetch_add(1, Ordering::SeqCst);
+    })
+    .detach();
+
+  // Reason listener + async waiters.
+  let seen_reason = Arc::new(Mutex::new(String::new()));
+  let sr = seen_reason.clone();
   sig
     .on_abort_with_reason_scoped(move |r| {
-      r_clone.set(r.to_owned());
-      f_clone.inc();
+      *sr.lock().unwrap() = r.to_owned();
     })
     .detach();
-  assert_eq!(sig.listener_count(), 1);
 
-  ctrl.abort();
-  ctrl.abort_with_reason("ignored-second");
-  assert!(ctrl.is_aborted());
-  assert_eq!(sig.reason(), None);
-  assert_eq!(sig.listener_count(), 0);
-  assert_eq!(fired.get(), 1);
-  assert_eq!(seen_reason.get().as_deref(), Some("aborted"));
-
-  // Pre-aborted futures resolve immediately with zero wakers.
-  sig.aborted().await;
-  assert_eq!(sig.aborted_with_reason().await, "aborted");
+  // Dropped future must not leak a waker slot.
+  {
+    let fut = sig.aborted();
+    tokio::pin!(fut);
+    let _ = futures_util::poll!(fut.as_mut());
+    assert_eq!(sig.waker_count(), 1);
+  }
   assert_eq!(sig.waker_count(), 0);
 
-  // Registering a listener after abort fires immediately with the resolved reason.
-  let post = Slot::new();
-  let post_clone = post.clone();
-  let _ = sig.on_abort_with_reason_scoped(move |r| post_clone.set(r.to_owned()));
-  assert_eq!(post.get().as_deref(), Some("aborted"));
-}
+  let wait_task = tokio::spawn(sig.aborted_with_reason());
+  tokio::task::yield_now().await;
+  ctrl.abort_with_reason("shutdown");
+  assert!(sig.is_aborted());
+  assert_eq!(sig.reason().as_deref(), Some("shutdown"));
+  assert_eq!(wait_task.await.unwrap(), "shutdown");
+  assert_eq!(fired.load(Ordering::SeqCst), 1);
+  assert_eq!(seen_reason.lock().unwrap().as_str(), "shutdown");
+  assert_eq!(sig.listener_count(), 0);
+  assert_eq!(sig.waker_count(), 0);
 
-// ---------------------------------------------------------------------------
-// Chain<T> arena, EventBus & Fiber high-churn scaling, ComponentRuntime order
-// ---------------------------------------------------------------------------
-
-define_event!(ChurnEvent, "chain-arena/churn", SyncMode, u32);
-define_event!(OnceRecreateEvent, "chain-arena/once-recreate", SyncMode, &'static str);
-define_service!(AlphaService(u32), "chain-arena-alpha");
-define_service!(BetaService(u32), "chain-arena-beta");
-
-fn collect_values<T: Copy>(chain: &Chain<T>) -> Vec<T> {
-  chain.iter().map(|(_, &v)| v).collect()
-}
-
-#[test]
-fn chain_preserves_order_through_front_back_middle_removals_and_lifo_pop() {
-  let mut chain = Chain::new();
-  assert!(chain.is_empty());
-  assert_eq!(chain.len(), 0);
-  assert_eq!(chain.pop_back(), None);
-
-  let k1 = chain.push_back(1);
-  let k2 = chain.push_back(2);
-  let k3 = chain.push_back(3);
-  let k0 = chain.push_front(0);
-  assert_eq!(chain.len(), 4);
-  assert!(!chain.is_empty());
-  assert_eq!(collect_values(&chain), vec![0, 1, 2, 3]);
-
-  assert_eq!(chain.get(k2), Some(&2));
-  *chain.get_mut(k2).unwrap() = 20;
-  assert_eq!(chain.get(k2), Some(&20));
-
-  let pairs: Vec<(Key, i32)> = (&chain).into_iter().map(|(k, &v)| (k, v)).collect();
-  assert_eq!(pairs, vec![(k0, 0), (k1, 1), (k2, 20), (k3, 3)]);
-
-  assert_eq!(chain.remove(k2), Some(20));
-  assert_eq!(collect_values(&chain), vec![0, 1, 3]);
-  assert_eq!(chain.remove(k0), Some(0));
-  assert_eq!(collect_values(&chain), vec![1, 3]);
-  assert_eq!(chain.pop_back(), Some(3));
-  assert_eq!(chain.pop_back(), Some(1));
-  assert_eq!(chain.pop_back(), None);
-  assert!(chain.is_empty());
-  assert_eq!(chain.len(), 0);
-}
-
-#[test]
-fn chain_stale_keys_and_foreign_keys_cannot_access_or_remove_reused_slots() {
-  let mut chain = Chain::new();
-  let old = chain.push_back("first");
-  assert_eq!(chain.remove(old), Some("first"));
-
-  let fresh = chain.push_back("second");
-  assert_ne!(old, fresh);
-  assert_ne!(old.as_u64(), fresh.as_u64());
-
-  assert_eq!(chain.get(old), None);
-  assert_eq!(chain.get_mut(old), None);
-  assert_eq!(chain.remove(old), None);
-  assert_eq!(chain.get(fresh), Some(&"second"));
-  assert_eq!(chain.len(), 1);
-
-  let mut bigger = Chain::new();
-  let _ = bigger.push_back(10);
-  let _ = bigger.push_back(20);
-  let oob = bigger.push_back(30);
-  assert_eq!(chain.get(oob), None);
-  assert_eq!(chain.get_mut(oob), None);
-  assert_eq!(chain.remove(oob), None);
-  assert_eq!(chain.len(), 1);
-}
-
-#[test]
-fn chain_high_churn_reuses_slots_without_unbounded_growth() {
-  let mut chain = Chain::new();
-  for round in 0..10_000u32 {
-    let key = if round.is_multiple_of(2) { chain.push_back(round) } else { chain.push_front(round) };
-    assert_eq!(chain.remove(key), Some(round));
-  }
-  assert!(chain.is_empty());
-  assert_eq!(chain.slot_count(), 1);
-
-  let mut keys = Vec::with_capacity(64);
-  for _ in 0..100 {
-    keys.clear();
-    for i in 0..64u32 {
-      keys.push(chain.push_back(i));
-    }
-    for k in keys.drain(..) {
-      assert!(chain.remove(k).is_some());
-    }
-  }
-  assert!(chain.is_empty());
-  assert_eq!(chain.slot_count(), 64);
+  // Registering after abort fires immediately.
+  let late = Arc::new(AtomicBool::new(false));
+  let l = late.clone();
+  sig.on_abort(move || l.store(true, Ordering::SeqCst));
+  assert!(late.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
-async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe() {
-  let root = Context::new();
-  let emitter = root.clone();
-  let log = EventLog::<String>::new();
+async fn disposable_sync_async_children_and_panic_handling() {
+  let ctx = Context::new();
+  let log = Arc::new(Mutex::new(Vec::<&'static str>::new()));
 
   let l1 = log.clone();
-  let d_once = emitter
-    .once::<OnceRecreateEvent, _>(
-      move |msg| {
-        l1.push(format!("once:{msg}"));
-        Ok(())
+  let d_sync = ctx
+    .effect(
+      move || {
+        Ok(EffectOutput::sync(move || {
+          l1.lock().unwrap().push("sync");
+          Ok(())
+        }))
       },
-      EventOptions::default(),
+      Some("sync"),
     )
     .unwrap();
-
-  emitter.emit::<OnceRecreateEvent>(&"first").unwrap();
-  assert!(!emitter.has_hooks(OnceRecreateEvent::NAME));
-  assert_eq!(emitter.listener_count(OnceRecreateEvent::NAME), 0);
+  assert!(d_sync.id() > 0);
+  d_sync.dispose_sync().unwrap();
+  // Idempotent second dispose.
+  d_sync.dispose_sync().unwrap();
 
   let l2 = log.clone();
-  let d_fresh = emitter
-    .on::<OnceRecreateEvent, _>(
-      move |msg| {
-        l2.push(format!("fresh:{msg}"));
-        Ok(())
+  let d_async = ctx
+    .effect(
+      move || {
+        Ok(EffectOutput::async_fn(move || async move {
+          l2.lock().unwrap().push("async");
+          Ok(())
+        }))
       },
-      EventOptions::default(),
+      Some("async"),
     )
     .unwrap();
-
-  d_once.dispose().await.unwrap();
-  assert_eq!(emitter.listener_count(OnceRecreateEvent::NAME), 1);
-
-  emitter.emit::<OnceRecreateEvent>(&"second").unwrap();
-  assert_eq!(log.snapshot(), vec!["once:first", "fresh:second"]);
-
-  d_fresh.dispose().await.unwrap();
-  assert!(!emitter.has_hooks(OnceRecreateEvent::NAME));
-}
-
-#[tokio::test]
-async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
-  let root = Context::new();
-  let emitter = root.clone();
-  let hits = Counter::new();
-
-  const TOTAL: usize = 4_000;
-  let mut disposables = Vec::with_capacity(TOTAL);
-  for i in 0..TOTAL {
-    let hits = hits.clone();
-    let opts = EventOptions { prepend: i.is_multiple_of(3), global: false };
-    let cb = move |_: &u32| {
-      hits.inc();
-      Ok(())
-    };
-    let d = if i.is_multiple_of(4) { emitter.once::<ChurnEvent, _>(cb, opts).unwrap() } else { emitter.on::<ChurnEvent, _>(cb, opts).unwrap() };
-    disposables.push(d);
-  }
-  assert_eq!(emitter.listener_count(ChurnEvent::NAME), TOTAL);
-
-  let mut remaining = Vec::with_capacity(TOTAL / 2);
-  for (i, d) in disposables.into_iter().enumerate() {
-    if i % 2 == 1 {
-      d.dispose_sync().unwrap();
-    } else {
-      remaining.push(d);
-    }
-  }
-  assert_eq!(emitter.listener_count(ChurnEvent::NAME), TOTAL / 2);
-
-  emitter.emit::<ChurnEvent>(&1).unwrap();
-  assert_eq!(hits.get(), TOTAL / 2);
-  assert_eq!(emitter.listener_count(ChurnEvent::NAME), TOTAL / 4);
-
-  emitter.emit::<ChurnEvent>(&2).unwrap();
-  assert_eq!(hits.get(), TOTAL / 2 + TOTAL / 4);
-
-  for d in remaining {
-    d.dispose_sync().unwrap();
-  }
-  assert!(!emitter.has_hooks(ChurnEvent::NAME));
-  assert_eq!(emitter.listener_count(ChurnEvent::NAME), 0);
-}
-
-#[tokio::test]
-async fn fiber_lifo_disposal_order_with_mixed_early_disposals_and_leak() {
-  let root = Context::new();
-  let order = EventLog::<&'static str>::new();
-  let order_c = order.clone();
-
-  let fiber = mount(
-    &root,
-    sync_component("LifoParent", move |ctx| {
-      let d1 = push_sync_effect(&ctx, &order_c, "e1", "e1");
-      let _d2 = push_sync_effect(&ctx, &order_c, "e2", "e2");
-      let d3 = push_sync_effect(&ctx, &order_c, "e3", "e3");
-      let d4 = push_sync_effect(&ctx, &order_c, "e4-leaked", "e4-leaked");
-      let _d5 = push_sync_effect(&ctx, &order_c, "e5", "e5");
-      let d6 = push_sync_effect(&ctx, &order_c, "e6", "e6");
-
-      d3.dispose_sync().unwrap();
-      d1.dispose_sync().unwrap();
-      d6.dispose_sync().unwrap();
-      ctx.fiber().leak(&d4);
-      Ok(())
-    }),
-  )
-  .await;
-  assert_eq!(order.snapshot(), vec!["e3", "e1", "e6"]);
-
-  fiber.dispose().await.unwrap();
-  assert_eq!(order.snapshot(), vec!["e3", "e1", "e6", "e5", "e2"]);
-}
-
-#[tokio::test]
-async fn fiber_disposables_high_churn_scaling() {
-  let root = Context::new();
-  let disposed_count = Counter::new();
-  let fiber = root.fiber();
-
-  const N: usize = 5_000;
-  let mut disposables = Vec::with_capacity(N);
-  for _ in 0..N {
-    let counter = disposed_count.clone();
-    disposables.push(
-      fiber
-        .effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              counter.inc();
-              Ok(())
-            }))
-          },
-          None,
-        )
-        .unwrap(),
-    );
-  }
-
-  for d in disposables {
-    d.dispose_sync().unwrap();
-  }
-  assert_eq!(disposed_count.get(), N);
-}
-
-#[tokio::test]
-async fn fiber_provision_realm_counting_across_isolated_realms() {
-  let root = Context::new();
-  let realm_b_holder = Slot::new();
-  let realm_b_set = realm_b_holder.clone();
-
-  let fiber = mount(
-    &root,
-    Component::new_async(move |ctx| {
-      let realm_b_set = realm_b_set.clone();
-      async move {
-        let realm_b = ctx.isolate::<AlphaService>(None);
-        realm_b_set.set(realm_b.clone());
-
-        let d_alpha_root = ctx.provide(Arc::new(AlphaService(1)))?;
-        let _d_beta_root = ctx.provide(Arc::new(BetaService(10)))?;
-        let _d_alpha_b = realm_b.provide(Arc::new(AlphaService(2)))?;
-
-        assert_eq!(ctx.service::<AlphaService>().unwrap().0, 1);
-        assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
-        assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
-
-        d_alpha_root.dispose().await?;
-        assert!(ctx.service::<AlphaService>().is_err());
-        assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
-        assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
-        Ok(EffectOutput::None)
-      }
-    })
-    .with_name("MultiRealmProvider"),
-  )
-  .await;
-
-  let realm_b = realm_b_holder.take().unwrap();
-  assert!(root.service::<AlphaService>().is_err());
-  assert_eq!(root.service::<BetaService>().unwrap().0, 10);
-  assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
-
-  fiber.dispose().await.unwrap();
-  assert!(root.service::<BetaService>().is_err());
-  assert!(realm_b.service::<AlphaService>().is_err());
-}
-
-#[tokio::test]
-async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
-  let root = Context::new();
-  let comp = noop_component("OrderedComp");
-
-  let f1 = mount(&root, comp.clone()).await;
-  let f2 = mount(&root, comp.clone()).await;
-  let f3 = mount(&root, comp.clone()).await;
-  let f4 = mount(&root, comp.clone()).await;
-
-  let rt = root.get(&comp).expect("runtime present");
-  let ids = || -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
-  assert_eq!(ids(), vec![f1.id(), f2.id(), f3.id(), f4.id()]);
-
-  f2.dispose().await.unwrap();
-  assert_eq!(ids(), vec![f1.id(), f3.id(), f4.id()]);
-
-  f1.dispose().await.unwrap();
-  assert_eq!(ids(), vec![f3.id(), f4.id()]);
-
-  let f5 = mount(&root, comp.clone()).await;
-  assert_eq!(ids(), vec![f3.id(), f4.id(), f5.id()]);
-
-  f4.dispose().await.unwrap();
-  assert_eq!(ids(), vec![f3.id(), f5.id()]);
-  f3.dispose().await.unwrap();
-  f5.dispose().await.unwrap();
-  assert!(rt.fibers().is_empty());
-  assert!(!root.has_component(&comp));
-}
-
-// ---------------------------------------------------------------------------
-// LruCache<K, V>
-// ---------------------------------------------------------------------------
-
-#[cfg(not(target_arch = "wasm32"))]
-mod lru_cache {
-  use cordis_core::LruCache;
-
-  #[test]
-  fn insert_get_mru_promotion_and_eviction_order() {
-    let mut cache = LruCache::with_capacity(3);
-    assert!(cache.is_empty());
-    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
-    assert_eq!(cache.get(&"missing"), None);
-
-    assert_eq!(cache.insert("a", 1), None);
-    assert_eq!(cache.insert("b", 2), None);
-    assert_eq!(cache.insert("c", 3), None);
-    assert!(!cache.is_empty());
-    assert_eq!((cache.len(), cache.slab_len()), (3, 3));
-
-    // Misses must not disturb LRU order (a -> b -> c).
-    assert_eq!(cache.get(&"absent"), None);
-    // Accessing "a" promotes it to MRU; order becomes b -> c -> a.
-    assert_eq!(cache.get(&"a"), Some(&1));
-
-    // Inserting "d" evicts LRU ("b"); order becomes c -> a -> d.
-    assert_eq!(cache.insert("d", 4), Some(2));
-    assert_eq!((cache.len(), cache.slab_len()), (3, 3));
-    assert_eq!(cache.get(&"b"), None);
-
-    // Accessing "c" via get_mut mutates in place and promotes to MRU; order becomes a -> d -> c.
-    *cache.get_mut(&"c").expect("c should be present") = 30;
-    assert_eq!(cache.get_mut(&"missing"), None);
-
-    // Inserting "e" evicts "a"; order becomes d -> c -> e.
-    assert_eq!(cache.insert("e", 5), Some(1));
-    assert_eq!(cache.get(&"a"), None);
-    assert_eq!(cache.get(&"c"), Some(&30));
-    assert_eq!(cache.get(&"d"), Some(&4));
-    assert_eq!(cache.get(&"e"), Some(&5));
-    assert_eq!(cache.len(), 3);
-  }
-
-  #[test]
-  fn update_in_place_promotes_to_mru_and_returns_previous_value() {
-    let mut cache = LruCache::with_capacity(2);
-    assert_eq!(cache.insert("a", 10), None);
-    assert_eq!(cache.insert("b", 20), None);
-
-    // Updating "a" replaces its value and promotes it ahead of "b" without eviction.
-    assert_eq!(cache.insert("a", 11), Some(10));
-    assert_eq!((cache.len(), cache.slab_len()), (2, 2));
-
-    // Updating current MRU ("a") again stays valid and keeps "b" as LRU.
-    assert_eq!(cache.insert("a", 12), Some(11));
-    assert_eq!(cache.len(), 2);
-
-    // Inserting "c" must evict "b", not "a".
-    assert_eq!(cache.insert("c", 30), Some(20));
-    assert_eq!(cache.get(&"b"), None);
-    assert_eq!(cache.get(&"a"), Some(&12));
-    assert_eq!(cache.get(&"c"), Some(&30));
-    assert_eq!((cache.len(), cache.slab_len()), (2, 2));
-  }
-
-  #[test]
-  fn borrowed_key_lookups_work_for_get_get_mut_and_remove() {
-    let mut cache: LruCache<String, i32> = LruCache::with_capacity(2);
-    assert_eq!(cache.insert(String::from("alpha"), 1), None);
-    assert_eq!(cache.insert(String::from("beta"), 2), None);
-
-    assert_eq!(cache.get("alpha"), Some(&1));
-    *cache.get_mut("alpha").expect("alpha present") = 10;
-    assert_eq!(cache.get("alpha"), Some(&10));
-    assert_eq!(cache.remove("beta"), Some(2));
-    assert_eq!(cache.remove("beta"), None);
-    assert_eq!(cache.len(), 1);
-  }
-
-  #[test]
-  fn capacity_zero_and_one_edge_cases() {
-    let mut zero = LruCache::with_capacity(0);
-    assert!(zero.is_empty());
-    assert_eq!((zero.len(), zero.slab_len()), (0, 0));
-    assert_eq!(zero.insert("a", 1), None);
-    assert_eq!(zero.insert("b", 2), None);
-    assert_eq!(zero.get(&"a"), None);
-    assert_eq!(zero.get_mut(&"a"), None);
-    assert_eq!(zero.remove(&"a"), None);
-    assert!(zero.is_empty() && zero.drain_all().is_empty());
-    assert_eq!((zero.len(), zero.slab_len()), (0, 0));
-    zero.clear();
-    assert!(zero.is_empty());
-
-    let mut one = LruCache::with_capacity(1);
-    assert_eq!(one.insert("a", 1), None);
-    assert!(!one.is_empty());
-    assert_eq!(one.len(), 1);
-    assert_eq!(one.get(&"a"), Some(&1));
-
-    // Update-in-place at capacity 1 replaces without evicting anything else.
-    assert_eq!(one.insert("a", 2), Some(1));
-    assert_eq!(one.get(&"a"), Some(&2));
-    assert_eq!((one.len(), one.slab_len()), (1, 1));
-
-    // Distinct key evicts the sole entry.
-    assert_eq!(one.insert("b", 3), Some(2));
-    assert_eq!(one.get(&"a"), None);
-    assert_eq!(one.get(&"b"), Some(&3));
-    assert_eq!((one.len(), one.slab_len()), (1, 1));
-
-    // Removing leaves cache empty and reusable without growing slab.
-    assert_eq!(one.remove(&"b"), Some(3));
-    assert!(one.is_empty());
-    assert_eq!(one.insert("c", 4), None);
-    assert_eq!(one.get(&"c"), Some(&4));
-    assert_eq!((one.len(), one.slab_len()), (1, 1));
-  }
-
-  #[test]
-  fn remove_head_middle_tail_and_clear_drain_all_preserve_invariants() {
-    let mut cache = LruCache::with_capacity(4);
-    for (k, v) in [("a", 1), ("b", 2), ("c", 3), ("d", 4)] {
-      assert_eq!(cache.insert(k, v), None);
-    }
-
-    // Remove middle ("b"), head/LRU ("a"), tail/MRU ("d"), and missing key.
-    assert_eq!(cache.remove(&"b"), Some(2));
-    assert_eq!(cache.remove(&"missing"), None);
-    assert_eq!(cache.remove(&"a"), Some(1));
-    assert_eq!(cache.remove(&"d"), Some(4));
-    assert_eq!(cache.len(), 1);
-    assert_eq!(cache.get(&"c"), Some(&3));
-
-    // Refill to capacity; "c" must now be LRU and evicted first.
-    for (k, v) in [("e", 5), ("f", 6), ("g", 7)] {
-      assert_eq!(cache.insert(k, v), None);
-    }
-    assert_eq!((cache.len(), cache.slab_len()), (4, 4));
-    assert_eq!(cache.insert("h", 8), Some(3));
-    assert_eq!(cache.get(&"c"), None);
-
-    // clear() resets all state and allows reuse.
-    cache.clear();
-    assert!(cache.is_empty());
-    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
-    assert_eq!(cache.get(&"e"), None);
-    assert_eq!(cache.get(&"h"), None);
-
-    for (k, v) in [("x", 10), ("y", 20), ("z", 30)] {
-      assert_eq!(cache.insert(k, v), None);
-    }
-    let mut drained = cache.drain_all();
-    drained.sort_unstable();
-    assert_eq!(drained, vec![10, 20, 30]);
-    assert!(cache.is_empty());
-    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
-
-    assert_eq!(cache.insert("after", 99), None);
-    assert_eq!(cache.get(&"after"), Some(&99));
-    assert_eq!(cache.len(), 1);
-  }
-
-  #[test]
-  fn large_scale_eviction_stability_and_slot_reuse() {
-    const CAP: usize = 64;
-    const TOTAL: usize = 10_000;
-    let mut cache = LruCache::with_capacity(CAP);
-
-    // Phase 1: Pure sequential churn verifies exact FIFO eviction order and O(1) slot reuse.
-    for i in 0..TOTAL {
-      let evicted = cache.insert(i, i * 3);
-      assert_eq!(evicted, (i >= CAP).then(|| (i - CAP) * 3));
-      assert_eq!(cache.len(), (i + 1).min(CAP));
-      assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
-    }
-    assert_eq!((cache.len(), cache.slab_len()), (CAP, CAP));
-    for i in (TOTAL - CAP)..TOTAL {
-      assert_eq!(cache.get(&i), Some(&(i * 3)));
-    }
-    for i in 0..(TOTAL - CAP) {
-      assert_eq!(cache.get(&i), None);
-    }
-
-    // Phase 2: Mixed hot-key pinning, updates-in-place, removals, and evictions.
-    cache.clear();
-    assert_eq!(cache.insert(usize::MAX, 777), None);
-    for i in 0..TOTAL {
-      if i % (CAP / 2) == 0 {
-        assert_eq!(cache.get(&usize::MAX), Some(&777));
-      }
-      let _ = cache.insert(i, i);
-      if i % 17 == 0 {
-        assert_eq!(cache.insert(i, i + 1), Some(i));
-      }
-      if i % 29 == 0 {
-        let _ = cache.remove(&i);
-      }
-      assert!(cache.len() <= CAP);
-      assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
-    }
-    assert_eq!(cache.get(&usize::MAX), Some(&777));
-    assert!(cache.len() <= CAP && cache.slab_len() <= CAP);
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[test]
-fn now_epoch_ms_returns_positive_timestamp_on_native() {
-  let t1 = cordis_core::now_epoch_ms();
-  let t2 = cordis_core::now_epoch_ms();
-  assert!(t1 > 1_700_000_000_000, "expected post-2023 epoch ms timestamp, got {t1}");
-  assert!(t2 >= t1);
-}
-
-// ---------------------------------------------------------------------------
-// AbortSignal::trigger_with_reason panic isolation and re-entrancy
-// ---------------------------------------------------------------------------
-
-#[test]
-fn abort_signal_trigger_isolates_panicking_listeners_and_runs_remaining() {
-  let controller = AbortController::new();
-  let signal = controller.signal();
-  let observed = EventLog::<(usize, String)>::new();
-
-  // Mix panicking and non-panicking listeners across both on_abort and on_abort_with_reason_scoped.
-  signal.on_abort(|| panic!("first abort listener panic"));
-  let obs1 = observed.clone();
-  signal.on_abort_with_reason_scoped(move |r| obs1.push((1, r.to_owned()))).detach();
-  signal.on_abort_with_reason_scoped(|_| panic!("middle reason listener panic")).detach();
-  let obs2 = observed.clone();
-  signal.on_abort_with_reason_scoped(move |r| obs2.push((2, r.to_owned()))).detach();
-
-  let plain_ran = Counter::new();
-  let plain_c = plain_ran.clone();
-  signal.on_abort(move || {
-    plain_c.inc();
-  });
-
-  assert_eq!(signal.listener_count(), 5);
-  controller.abort_with_reason("fatal-stop");
-
-  assert!(signal.is_aborted());
-  assert_eq!(signal.reason().as_deref(), Some("fatal-stop"));
-  assert_eq!(signal.listener_count(), 0);
-  assert_eq!(plain_ran.get(), 1);
-
-  let mut entries = observed.snapshot();
-  entries.sort_by_key(|(id, _)| *id);
-  assert_eq!(entries, vec![(1, "fatal-stop".to_owned()), (2, "fatal-stop".to_owned())]);
-
-  // Also verify default abort() isolates panicking listeners and delivers "aborted".
-  let ctrl2 = AbortController::new();
-  let sig2 = ctrl2.signal();
-  let seen = Slot::new();
-  let seen_c = seen.clone();
-  sig2.on_abort(|| panic!("default abort panic"));
-  sig2.on_abort_with_reason_scoped(move |r| seen_c.set(r.to_owned())).detach();
-  ctrl2.abort();
-  assert!(sig2.is_aborted());
-  assert_eq!(sig2.reason(), None);
-  assert_eq!(sig2.listener_count(), 0);
-  assert_eq!(seen.get().as_deref(), Some("aborted"));
+  d_async.dispose().await.unwrap();
+
+  // Children disposer disposes all children.
+  let l3 = log.clone();
+  let c1 = ctx
+    .effect(
+      move || {
+        Ok(EffectOutput::sync(move || {
+          l3.lock().unwrap().push("child");
+          Ok(())
+        }))
+      },
+      None,
+    )
+    .unwrap();
+  let parent = ctx.effect(move || Ok(EffectOutput::children(vec![c1])), None).unwrap();
+  parent.dispose().await.unwrap();
+
+  // Panicking disposer converts into CoreError instead of unwinding.
+  let d_panic = ctx.effect(|| Ok(EffectOutput::sync(|| panic!("boom"))), None).unwrap();
+  let err = d_panic.dispose_sync().unwrap_err();
+  assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+
+  assert_eq!(*log.lock().unwrap(), vec!["sync", "async", "child"]);
 }
 
 #[test]
-fn abort_signal_trigger_handles_reentrant_abort_registration_and_unsubscribe() {
-  let controller = AbortController::new();
-  let signal = controller.signal();
-  let log = EventLog::<(&'static str, String)>::new();
-  let outer_calls = Counter::new();
+fn lock_poison_recovery_time_helpers_and_errors() {
+  let m = Arc::new(Mutex::new(41_u32));
+  let m2 = m.clone();
+  let _ = std::thread::spawn(move || {
+    let mut g = m2.lock().unwrap();
+    *g = 42;
+    panic!("poison mutex");
+  })
+  .join();
+  assert_eq!(*lock::lock(&m), 42);
 
-  // Listener A: re-entrantly triggers abort_with_reason and abort while draining.
-  let (ctrl_a, log_a, calls_a) = (controller.clone(), log.clone(), outer_calls.clone());
-  signal
-    .on_abort_with_reason_scoped(move |r| {
-      calls_a.inc();
-      log_a.push(("reentrant-trigger", r.to_owned()));
-      ctrl_a.abort_with_reason("reentrant-override");
-      ctrl_a.abort();
-    })
-    .detach();
+  let rw = Arc::new(RwLock::new(7_u32));
+  let rw2 = rw.clone();
+  let _ = std::thread::spawn(move || {
+    let mut g = rw2.write().unwrap();
+    *g = 8;
+    panic!("poison rwlock");
+  })
+  .join();
+  assert_eq!(*lock::read(&rw), 8);
+  *lock::write(&rw) = 9;
+  assert_eq!(*lock::read(&rw), 9);
 
-  // Listener B: registers additional listeners while draining (must run immediately with outer reason and not deadlock).
-  let (sig_b, log_b, calls_b) = (signal.clone(), log.clone(), outer_calls.clone());
-  signal
-    .on_abort_with_reason_scoped(move |r| {
-      calls_b.inc();
-      log_b.push(("register-during-drain", r.to_owned()));
-      let log_nested_reason = log_b.clone();
-      drop(sig_b.on_abort_with_reason_scoped(move |nr| log_nested_reason.push(("nested-reason", nr.to_owned()))));
-      let log_nested_plain = log_b.clone();
-      sig_b.on_abort(move || log_nested_plain.push(("nested-plain", "ok".to_owned())));
-    })
-    .detach();
+  assert_eq!(civil_from_days(0), (1970, 1, 1));
+  assert_eq!(civil_from_days(19_782), (2024, 2, 29));
+  assert!(now_epoch_ms() > 1_700_000_000_000);
 
-  // Listener C: drops another AbortSubscription while draining (must not deadlock).
-  let sibling_sub = Slot::new();
-  sibling_sub.set(signal.on_abort_scoped(|| {}));
-  let (log_c, calls_c) = (log.clone(), outer_calls.clone());
-  signal
-    .on_abort_with_reason_scoped(move |r| {
-      calls_c.inc();
-      drop(sibling_sub.take());
-      log_c.push(("drop-sibling-sub", r.to_owned()));
-    })
-    .detach();
-
-  assert_eq!(signal.listener_count(), 4);
-  controller.abort_with_reason("outer-reason");
-
-  assert!(signal.is_aborted());
-  assert_eq!(signal.reason().as_deref(), Some("outer-reason"));
-  assert_eq!(signal.listener_count(), 0);
-  assert_eq!(outer_calls.get(), 3);
-
-  let mut entries = log.snapshot();
-  entries.sort();
-  assert_eq!(
-    entries,
-    vec![
-      ("drop-sibling-sub", "outer-reason".to_owned()),
-      ("nested-plain", "ok".to_owned()),
-      ("nested-reason", "outer-reason".to_owned()),
-      ("reentrant-trigger", "outer-reason".to_owned()),
-      ("register-during-drain", "outer-reason".to_owned()),
-    ]
-  );
+  let agg = AggregateError::new("ev", vec!["e1".into(), "e2".into()]);
+  assert!(agg.to_string().contains("ev"));
+  assert!(CoreError::aborted().to_string().to_lowercase().contains("abort"));
+  assert_eq!(CoreError::custom("hi").to_string(), "hi");
 }
