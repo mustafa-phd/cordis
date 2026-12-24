@@ -77,9 +77,11 @@ pub use middleware::forwarded;
 pub use middleware::rate_limit;
 #[cfg(feature = "static-files")]
 pub use middleware::static_files;
+#[cfg(not(target_arch = "wasm32"))]
+pub use ntex::http::StatusCode;
 pub use protocol::*;
 pub use request::{Request, RouteParams, RoutePath};
-pub use response::{FinalizedBody, HttpResponseData, Response};
+pub use response::{FinalizedBody, Html, HttpResponseData, IntoResponse, Json, Response, Text};
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware};
+pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};

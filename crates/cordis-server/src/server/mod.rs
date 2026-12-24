@@ -3,7 +3,7 @@ mod ntex;
 
 use crate::protocol::*;
 use crate::request::{AppStateMap, Request, RoutePath};
-use crate::response::{HttpResponseData, Response};
+use crate::response::{HttpResponseData, IntoResponse, Response};
 use crate::router::{PrefixIndex, RouteTable, prefix_from_path};
 #[cfg(feature = "tls")]
 use crate::tls::build_ntex_tls_server_config;
@@ -42,6 +42,23 @@ where
   Arc::new(move |req, res, _| {
     let f = Arc::clone(&f);
     Box::pin(async move { f(req, res).await.map(|()| None) })
+  })
+}
+
+/// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
+pub fn typed_handler<F, Fut, R>(f: F) -> HttpMiddleware
+where
+  F: Fn(Request) -> Fut + Send + Sync + 'static,
+  Fut: Future<Output = R> + Send + 'static,
+  R: IntoResponse,
+{
+  let f = Arc::new(f);
+  Arc::new(move |req, res, _| {
+    let f = Arc::clone(&f);
+    Box::pin(async move {
+      f(req).await.into_response(&res)?;
+      Ok(None)
+    })
   })
 }
 
@@ -121,8 +138,6 @@ pub(super) struct DispatchSnapshot {
   pub(super) app_state: Arc<AppStateMap>,
   pub(super) fallbacks: Arc<FallbackTable>,
 }
-
-pub(super) struct WorkerDispatch(pub(super) Arc<DispatchSnapshot>);
 
 #[derive(Default)]
 struct DispatchMutable {
@@ -248,6 +263,14 @@ macro_rules! impl_route_methods {
     pub fn on_with_hooks<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: F) -> RouteRes
     where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
       self.$regh($($cp,)? m, p, async_handler(h), o, hooks)
+    }
+    pub fn handle<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+    where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse {
+      self.handle_with_options($($cp,)? m, p, RouteOptions::new(), h)
+    }
+    pub fn handle_with_options<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
+    where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse {
+      self.$reg($($cp,)? m, p, typed_handler(h), o)
     }
     impl_route_methods!(@verbs ($($ca: $ct,)?) ($($cp,)?) $reg:
       get/get_async=>"GET", post/post_async=>"POST", put/put_async=>"PUT", patch/patch_async=>"PATCH",
@@ -444,7 +467,7 @@ impl Server {
       "0.0.0.0" | "::" => "127.0.0.1",
       h => h,
     };
-    format!("{sch}://{host}:{}", self.state.bound_port)
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) { format!("{sch}://[{host}]:{}", self.state.bound_port) } else { format!("{sch}://{host}:{}", self.state.bound_port) }
   }
   fn make_descriptor(&self, ctx: &Context, id: u64, method: String, p: impl Into<RoutePath>, options: RouteOptions) -> (String, Arc<RouteDescriptor>) {
     let prefix = self.resolve_intercept(ctx).path.map(prefix_from_path).unwrap_or_default();

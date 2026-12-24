@@ -10,16 +10,14 @@ use crate::{Headers, NativeBytes, fmt_stack};
 use bytes::Bytes;
 #[cfg(feature = "compression")]
 use cordis_core::lock::into_inner;
+use cordis_core::lock::lock;
 use cordis_http::NativeBytesWriter;
 use futures_util::{FutureExt, future::BoxFuture};
 use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
-use std::sync::{
-  Arc, LazyLock,
-  atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, LazyLock, Mutex, atomic::Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
@@ -45,7 +43,7 @@ pub(super) fn check_early_reject_native(state: &ServerState, hbytes: usize) -> O
     return Some(early_response_native(503, b"Service Unavailable", true));
   }
   if state.config.max_header_bytes > 0 && hbytes > state.config.max_header_bytes {
-    return Some(early_response_native(431, b"Request Header Fields Too Large", false));
+    return Some(early_response_native(431, b"Request Header Fields Too Large", true));
   }
   None
 }
@@ -94,11 +92,16 @@ pub(super) async fn execute_http_pipeline_native(state: &Arc<ServerState>, snap:
     }
   };
   if let Some(e) = err {
-    handle_error(state, snap, &req, &res, e).await;
+    let err_dl = RequestDeadline::from_ms(state.config.request_timeout_ms, false).effective();
+    handle_error(state, snap, &req, &res, e, err_dl).await;
     if !on_send_ran && state.has_global_hooks.load(Ordering::Acquire) {
-      for h in snap.global_hooks.on_send.iter() {
-        let _ = AssertUnwindSafe(h(req.clone(), res.clone())).catch_unwind().await;
-      }
+      let _ = with_deadline(err_dl, async {
+        for h in snap.global_hooks.on_send.iter() {
+          let _ = AssertUnwindSafe(h(req.clone(), res.clone())).catch_unwind().await;
+        }
+        Ok(())
+      })
+      .await;
     }
   }
   let (mut data, mut native) = res.finalize_native();
@@ -174,23 +177,42 @@ async fn try_compress_bytes_native<B: AsRef<[u8]> + Send + 'static>(comp: &Compr
   Some(c)
 }
 
+#[derive(Default)]
+struct PauseClock {
+  depth: usize,
+  started: Option<tokio::time::Instant>,
+  extra_ns: u64,
+}
+struct DeadlineState {
+  clock: Mutex<PauseClock>,
+  pause: watch::Sender<bool>,
+}
 #[derive(Clone, Default)]
 struct RequestDeadline {
   base: Option<tokio::time::Instant>,
-  extra_ns: Option<Arc<AtomicU64>>,
-  pause: Option<watch::Sender<bool>>,
+  state: Option<Arc<DeadlineState>>,
 }
 impl RequestDeadline {
-  fn from_ms(ms: u64, track_extra: bool) -> Self {
-    if ms == 0 { Self::default() } else { Self { base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), extra_ns: track_extra.then(|| Arc::new(AtomicU64::new(0))), pause: None } }
+  fn from_ms(ms: u64, pausable: bool) -> Self {
+    if ms == 0 { Self::default() } else { Self { base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), state: pausable.then(Self::new_state) } }
+  }
+  fn new_state() -> Arc<DeadlineState> {
+    let (pause, _) = watch::channel(false);
+    Arc::new(DeadlineState { clock: Mutex::new(PauseClock::default()), pause })
+  }
+  fn to_pausable(&self) -> Self {
+    if self.base.is_some() && self.state.is_none() { Self { base: self.base, state: Some(Self::new_state()) } } else { self.clone() }
   }
   fn effective(&self) -> Option<tokio::time::Instant> {
     let base = self.base?;
-    let extra = self.extra_ns.as_ref().map_or(0, |a| a.load(Ordering::Acquire));
+    let extra = self.state.as_ref().map_or(0, |s| lock(&s.clock).extra_ns);
     Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) })
   }
-  fn with_pause(&self, tx: watch::Sender<bool>) -> Self {
-    Self { base: self.base, extra_ns: self.extra_ns.clone(), pause: Some(tx) }
+  fn is_paused(&self) -> bool {
+    self.state.as_ref().is_some_and(|s| lock(&s.clock).depth > 0)
+  }
+  fn subscribe_pause(&self) -> Option<watch::Receiver<bool>> {
+    self.state.as_ref().map(|s| s.pause.subscribe())
   }
 }
 
@@ -209,47 +231,70 @@ async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Futu
 }
 async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
   let Some(ms) = override_ms else {
+    if dl.is_paused() {
+      return fut.await;
+    }
+    if let Some(mut rx) = dl.subscribe_pause() {
+      return with_pausable_deadline(dl, &mut rx, fut).await;
+    }
     return with_deadline(dl.effective(), fut).await;
   };
-  struct PauseGuard<'a>(&'a RequestDeadline, Option<tokio::time::Instant>);
+  struct PauseGuard<'a>(Option<&'a DeadlineState>);
   impl Drop for PauseGuard<'_> {
     fn drop(&mut self) {
-      if let (Some(start), Some(extra)) = (self.1, &self.0.extra_ns) {
-        extra.fetch_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64, Ordering::AcqRel);
-      }
-      if let Some(tx) = &self.0.pause {
-        let _ = tx.send(false);
+      if let Some(st) = self.0 {
+        let mut c = lock(&st.clock);
+        c.depth = c.depth.saturating_sub(1);
+        if c.depth == 0 {
+          if let Some(start) = c.started.take() {
+            c.extra_ns = c.extra_ns.saturating_add(start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+          }
+          drop(c);
+          let _ = st.pause.send(false);
+        }
       }
     }
   }
-  let started = dl.base.map(|_| {
-    if let Some(tx) = &dl.pause {
-      let _ = tx.send(true);
+  let guard = if let Some(st) = dl.state.as_deref() {
+    let mut c = lock(&st.clock);
+    c.depth += 1;
+    let first = c.depth == 1;
+    if first {
+      c.started = Some(tokio::time::Instant::now());
     }
-    tokio::time::Instant::now()
-  });
-  let _guard = PauseGuard(dl, started);
-  with_timeout(ms, fut).await
+    drop(c);
+    if first {
+      let _ = st.pause.send(true);
+    }
+    PauseGuard(Some(st))
+  } else {
+    PauseGuard(None)
+  };
+  let out = with_timeout(ms, fut).await;
+  drop(guard);
+  out
 }
-async fn with_pausable_deadline<T>(mut dl: tokio::time::Instant, pause_rx: &mut watch::Receiver<bool>, fut: impl Future<Output = Res<T>>) -> Res<T> {
+async fn with_pausable_deadline<T>(dl: &RequestDeadline, pause_rx: &mut watch::Receiver<bool>, fut: impl Future<Output = Res<T>>) -> Res<T> {
   use futures_util::future::{Either, select};
   let timer = async move {
     loop {
-      if *pause_rx.borrow() {
-        let rem = dl.saturating_duration_since(tokio::time::Instant::now());
-        while *pause_rx.borrow() {
+      if *pause_rx.borrow_and_update() {
+        while *pause_rx.borrow_and_update() {
           if pause_rx.changed().await.is_err() {
             std::future::pending::<()>().await;
           }
         }
-        dl = tokio::time::Instant::now() + rem;
         continue;
       }
-      if tokio::time::Instant::now() >= dl {
+      let Some(target) = dl.effective() else {
+        std::future::pending::<()>().await;
+        return;
+      };
+      if tokio::time::Instant::now() >= target {
         return;
       }
-      let slept = {
-        let (sleep, changed) = (tokio::time::sleep_until(dl), pause_rx.changed());
+      let outcome = {
+        let (sleep, changed) = (tokio::time::sleep_until(target), pause_rx.changed());
         futures_util::pin_mut!(sleep, changed);
         match select(sleep, changed).await {
           Either::Left(_) => Some(true),
@@ -257,12 +302,19 @@ async fn with_pausable_deadline<T>(mut dl: tokio::time::Instant, pause_rx: &mut 
           Either::Right((Ok(()), _)) => Some(false),
         }
       };
-      if slept.is_none() {
-        tokio::time::sleep_until(dl).await;
-        return;
-      }
-      if slept == Some(true) && !*pause_rx.borrow() {
-        return;
+      match outcome {
+        Some(true) => {
+          if !*pause_rx.borrow() && dl.effective().is_some_and(|t| tokio::time::Instant::now() >= t) {
+            return;
+          }
+        }
+        None => {
+          if let Some(t) = dl.effective() {
+            tokio::time::sleep_until(t).await;
+          }
+          return;
+        }
+        Some(false) => {}
       }
     }
   };
@@ -330,7 +382,7 @@ async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, snap: &DispatchS
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, &entry, req, res, noop_next(), dl).await? }
     }
-    RouteLookup::Matched(matched) => run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched, dl.clone())), 0).await?,
+    RouteLookup::Matched(matched) => run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched, dl.to_pausable())), 0).await?,
     RouteLookup::MethodNotAllowed(allow_hdr) => return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()),
     RouteLookup::OtherMethods(other_methods) => {
       let mut allowed = BTreeSet::new();
@@ -387,21 +439,14 @@ async fn dispatch_http_request(state: &Arc<ServerState>, snap: &Arc<DispatchSnap
     let out = if hooks.middlewares.is_empty() {
       dispatch_route_and_fallbacks(state, snap, req, res, &dl).await?
     } else {
-      let (cur_dl, (mw_dl, mut pause_rx)) = match dl.effective() {
-        Some(cur) => {
-          let (tx, rx) = watch::channel(false);
-          (Some(cur), (dl.with_pause(tx), Some(rx)))
-        }
-        None => (None, (dl.clone(), None)),
-      };
-      let (st, sn) = (Arc::clone(state), Arc::clone(snap));
+      let (st, sn, mw_dl) = (Arc::clone(state), Arc::clone(snap), dl.clone());
       let chain = run_mw_chain(Arc::clone(&hooks.middlewares), req.clone(), res.clone(), move |r, rs| {
         let (st, sn, mw_dl) = (Arc::clone(&st), Arc::clone(&sn), mw_dl.clone());
         Box::pin(async move { dispatch_route_and_fallbacks(&st, &sn, &r, &rs, &mw_dl).await }) as RouteOut
       });
-      match (cur_dl, pause_rx.as_mut()) {
-        (Some(cur), Some(rx)) => with_pausable_deadline(cur, rx, chain).await?,
-        _ => chain.await?,
+      match dl.subscribe_pause() {
+        Some(mut rx) => with_pausable_deadline(&dl, &mut rx, chain).await?,
+        None => chain.await?,
       }
     };
     if let Some(data) = out {
@@ -432,14 +477,14 @@ fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
   })
 }
 
-async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError) {
+async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &Request, res: &Response, mut err: ServerError, deadline: Option<tokio::time::Instant>) {
   res.reset_for_error();
   if state.has_error_hooks.load(Ordering::Acquire) {
     for h in snap.global_hooks.on_error.iter() {
-      if let Ok(Err(next_err)) = AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await
-        && !res.is_finalized()
-      {
-        err = next_err;
+      match with_deadline(deadline, async { Ok(AssertUnwindSafe(h(err.clone(), req.clone(), res.clone())).catch_unwind().await) }).await {
+        Ok(Ok(Err(next_err))) if !res.is_finalized() => err = next_err,
+        Ok(_) => {}
+        Err(_) => break,
       }
       if res.is_finalized() {
         return;
@@ -448,7 +493,11 @@ async fn handle_error(state: &Arc<ServerState>, snap: &DispatchSnapshot, req: &R
   }
   if state.ctx.has_hooks_of::<ServerErrorEvent>() {
     let p = Arc::new(ServerErrorPayload { error: err.clone(), req: req.clone(), res: res.clone() });
-    let _ = state.ctx.events().cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) })).await;
+    let _ = with_deadline(deadline, async {
+      let _ = AssertUnwindSafe(state.ctx.events().cascade_async::<ServerErrorEvent, _>(p, || Box::pin(async { Ok(Ok(())) }))).catch_unwind().await;
+      Ok(())
+    })
+    .await;
     if res.is_finalized() {
       return;
     }
