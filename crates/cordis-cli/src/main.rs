@@ -13,7 +13,7 @@ mod app {
     match err {
       CliError::Syntax(e) => {
         eprintln!("{}", format_error(&e.command, &e.message));
-        std::process::exit(1);
+        std::process::exit(2);
       }
       CliError::Runtime(m) => die("", m),
     }

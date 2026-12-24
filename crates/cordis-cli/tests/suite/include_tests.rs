@@ -286,6 +286,28 @@ async fn children_order_stays_in_sync_across_reorders_and_mid_list_insertions() 
 }
 
 #[tokio::test]
+async fn include_rejects_oversized_primary_and_overlay_config_files() {
+  let oversized = "#".repeat(4 * 1024 * 1024 + 1);
+
+  // 1. Oversized primary config file is rejected cleanly.
+  let ws_primary = TempWorkspace::new("oversized-primary");
+  ws_primary.write("cordis.yml", &oversized);
+  let (fs1, _m1) = ws_primary.fs();
+  let err1 = Include::start(Context::new(), fs1, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized primary config must fail");
+  assert!(matches!(err1, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err1}");
+  assert!(err1.to_string().contains("exceeding maximum allowed size"), "got: {err1}");
+
+  // 2. Oversized overlay config file is rejected cleanly.
+  let ws_overlay = TempWorkspace::new("oversized-overlay");
+  ws_overlay.write("cordis.yml", "[]\n");
+  ws_overlay.write("cordis.local.yml", &oversized);
+  let (fs2, _m2) = ws_overlay.fs();
+  let err2 = Include::start(Context::new(), fs2, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized overlay config must fail");
+  assert!(matches!(err2, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err2}");
+  assert!(err2.to_string().contains("exceeding maximum allowed size"), "got: {err2}");
+}
+
+#[tokio::test]
 async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   use std::time::Duration;
 
@@ -328,14 +350,19 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   inc.settle().await.expect("settle");
   assert_eq!(*latest.lock().unwrap(), 1);
 
-  // Simulate a truncated mid-write followed by valid YAML without raw sleeps.
-  let notified = updated.notified();
+  // Write truncated YAML and genuinely observe the YAML parse error while existing state stays intact.
   ws.write("cordis.yml", "- id: app\n  name: [unterminated");
-  tokio::task::yield_now().await;
+  let err = inc.refresh().await.expect_err("truncated YAML must fail refresh with a parse error");
+  assert!(matches!(err, cordis_cli::runtime::include::IncludeError::LoadReconcile(cordis_cli::runtime::include::LoadReconcileError::Yaml(_))), "expected YAML parse error, got: {err}");
+  assert_eq!(*latest.lock().unwrap(), 1, "active component state must remain intact after YAML parse error");
+
+  // Now arm the waiter before writing valid YAML and wait for watcher recovery.
+  let notified = updated.notified();
+  tokio::pin!(notified);
+  notified.as_mut().enable();
   ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
 
   tokio::time::timeout(Duration::from_secs(4), async {
-    tokio::pin!(notified);
     let mut retry = tokio::time::interval(Duration::from_millis(80));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     retry.tick().await;
@@ -346,10 +373,9 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
       tokio::select! {
         _ = notified.as_mut() => {
           notified.set(updated.notified());
+          notified.as_mut().enable();
         }
         _ = retry.tick() => {
-          ws.write("cordis.yml", "- id: app\n  name: [unterminated");
-          tokio::task::yield_now().await;
           ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
         }
       }
@@ -405,13 +431,14 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
   assert_eq!(*latest.lock().unwrap(), 10);
 
   let notified = updated.notified();
+  tokio::pin!(notified);
+  notified.as_mut().enable();
   let tmp_path = ws.0.path().join("cordis.yml.tmp");
   let dst_path = ws.0.path().join("cordis.yml");
   std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();
   std::fs::rename(&tmp_path, &dst_path).unwrap();
 
   tokio::time::timeout(Duration::from_secs(4), async {
-    tokio::pin!(notified);
     let mut retry = tokio::time::interval(Duration::from_millis(80));
     retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     retry.tick().await;
@@ -422,6 +449,7 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
       tokio::select! {
         _ = notified.as_mut() => {
           notified.set(updated.notified());
+          notified.as_mut().enable();
         }
         _ = retry.tick() => {
           std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();

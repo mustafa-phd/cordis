@@ -325,11 +325,10 @@ async fn spawn_decl_fiber_disposal_during_prev_teardown_skips_restart() {
   teardown_entered.notified().await;
 
   // Start disposing the controller concurrently while prev.dispose().await is blocked.
+  let dispose_sig = controller.signal();
   let ctrl_for_dispose = controller.clone();
   let dispose_task = tokio::spawn(async move { ctrl_for_dispose.dispose().await });
-  while controller.snapshot() == cordis_core::FiberSnapshot::Active {
-    tokio::task::yield_now().await;
-  }
+  dispose_sig.aborted().await;
 
   // Release the old child's teardown so on_update and controller.dispose() both complete.
   teardown_release.notify_one();
@@ -401,11 +400,10 @@ async fn spawn_decl_fiber_disposal_during_start_inner_disposes_late_child() {
   start_entered.notified().await;
 
   // Start disposing the controller concurrently while start_inner().await is pending.
+  let dispose_sig = controller.signal();
   let ctrl_for_dispose = controller.clone();
   let dispose_task = tokio::spawn(async move { ctrl_for_dispose.dispose().await });
-  while controller.snapshot() == FiberSnapshot::Active {
-    tokio::task::yield_now().await;
-  }
+  dispose_sig.aborted().await;
 
   // Release v2 startup so start_inner returns Some(late_child) and gets disposed immediately.
   start_release.notify_one();

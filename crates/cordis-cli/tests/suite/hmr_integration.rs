@@ -1580,6 +1580,8 @@ async fn template_hmr_tracks_isolated_grouped_and_reloaded_services_via_registry
   let new_svc = tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let notified = tpl_changed.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
       let active = rt.template_services().active_services();
       if active.len() == 1 && old_svcs.iter().all(|old| !Arc::ptr_eq(&old.cache(), &active[0].cache())) {
         return active.into_iter().next().unwrap();

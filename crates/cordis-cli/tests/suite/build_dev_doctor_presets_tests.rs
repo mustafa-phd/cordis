@@ -800,3 +800,85 @@ async fn build_signing_prefers_sidecar_manifest_name_with_or_without_explicit_id
       .expect("strict load with sidecar manifest must succeed");
   }
 }
+
+#[test]
+fn dev_readiness_banner_includes_mode_config_hmr_and_plugin_count() {
+  use cordis_cli::builder::format_dev_readiness_banner;
+
+  let with_hmr = format_dev_readiness_banner("development", "cordis.yml", "http://127.0.0.1:24678", 2);
+  assert!(with_hmr.contains("mode=development"), "banner: {with_hmr}");
+  assert!(with_hmr.contains("config=cordis.yml"), "banner: {with_hmr}");
+  assert!(with_hmr.contains("hmr=http://127.0.0.1:24678"), "banner: {with_hmr}");
+  assert!(with_hmr.contains("watched_plugins=2"), "banner: {with_hmr}");
+
+  let no_hmr = format_dev_readiness_banner("development", "app.yml", "disabled", 0);
+  assert!(no_hmr.contains("hmr=disabled"), "banner: {no_hmr}");
+  assert!(no_hmr.contains("watched_plugins=0"), "banner: {no_hmr}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dev_reloads_cordis_yml_build_specs_without_restart() {
+  use cordis_cli::builder::run_dev_with_shutdown;
+  use cordis_cli::cli::DevOptions;
+  use cordis_cli::runtime::config::{BuildRunOptions, EnvLoadOptions, WorkerConfig};
+  use std::time::Duration;
+
+  let dir = TempDir::new("dev-reload-specs");
+  let stub_wasm = dir.path().join("stub.wasm");
+  std::fs::write(&stub_wasm, VALID_COMPONENT_WASM).unwrap();
+
+  let src_b = dir.path().join("plug-b");
+  std::fs::create_dir_all(&src_b).unwrap();
+  let out_b = dir.path().join("dist/b.wasm");
+  let cfg_path = dir.path().join("cordis.yml");
+  std::fs::write(&cfg_path, "[]\n").unwrap();
+
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let opts = DevOptions {
+    config: WorkerConfig {
+      path: cfg_path.to_string_lossy().into_owned(),
+      base_url: Some(dir.path().to_string_lossy().into_owned()),
+      allow_unsigned_wasm: true,
+      watch: true,
+      ..WorkerConfig::default()
+    },
+    build: BuildRunOptions::default(),
+    plugins: Vec::new(),
+    skip_build: false,
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+    env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+  };
+
+  let dev_task = tokio::spawn(async move {
+    run_dev_with_shutdown(opts, &BTreeMap::new(), async move {
+      let _ = rx.await;
+    })
+    .await
+  });
+
+  // Give dev watcher a moment to arm, then edit cordis.yml to add a new plugin build spec.
+  tokio::time::sleep(Duration::from_millis(120)).await;
+  let updated_yml = format!("builds:\n  - id: dyn-b\n    source: plug-b\n    output: dist/b.wasm\n    build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub_wasm.display(), out_b.display());
+  std::fs::write(&cfg_path, &updated_yml).unwrap();
+
+  let built = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(50));
+    loop {
+      tick.tick().await;
+      if out_b.is_file() {
+        return true;
+      }
+    }
+  })
+  .await
+  .unwrap_or(false);
+
+  let _ = tx.send(());
+  let exit_code = dev_task.await.expect("dev task join").expect("dev run ok");
+  assert_eq!(exit_code, 0);
+  assert!(built, "expected cordis dev to reload cordis.yml build specs and build {}", out_b.display());
+}

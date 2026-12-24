@@ -26,8 +26,23 @@ fn write_dummy_bin(dir: &Path, name: &str) {
 }
 
 #[cfg(feature = "builder")]
+fn write_dummy_rustc(dir: &Path, sysroot: &Path) {
+  std::fs::create_dir_all(dir).expect("create bin dir");
+  let p = dir.join("rustc");
+  let script = format!("#!/bin/sh\nprintf '%s\\n' '{}'\n", sysroot.display());
+  std::fs::write(&p, script).expect("write dummy rustc");
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).expect("chmod rustc");
+  }
+}
+
+#[cfg(feature = "builder")]
 #[test]
 fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
+  use cordis_cli::runtime::diagnostics::run_doctor_with_env_overrides_and_target;
+
   let dir = TempDir::new("doctor-toolchains");
   let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
 
@@ -86,17 +101,59 @@ fn doctor_toolchain_probes_pass_fail_custom_auto_and_no_builds() {
   assert_eq!(custom_fail.status, CheckStatus::Fail);
   assert!(custom_fail.message.contains("my-custom-compiler"), "got: {}", custom_fail.message);
 
-  // 3. Populate synthetic PATH -> all configured toolchains pass!
+  // 3. Populate synthetic PATH with cargo + rustc pointing to a sysroot WITHOUT wasm32-wasip2 -> Rust checks fail with rustup hint.
   let bin_dir = dir.path().join("bin");
+  let sysroot_dir = dir.path().join("sysroot");
+  std::fs::create_dir_all(sysroot_dir.join("lib/rustlib")).unwrap();
   for tool in ["cargo", "my-custom-compiler"] {
     write_dummy_bin(&bin_dir, tool);
   }
+  write_dummy_rustc(&bin_dir, &sysroot_dir);
   let pass_env = BTreeMap::from([("PATH".to_owned(), bin_dir.to_string_lossy().into_owned())]);
+
+  let missing_target_report = run_doctor_with_env(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path());
+  assert!(missing_target_report.has_failures());
+  let missing_rust = find_check(&missing_target_report, "toolchain:auto-rust");
+  assert_eq!(missing_rust.status, CheckStatus::Fail);
+  assert!(missing_rust.message.contains("rustup target add wasm32-wasip2"), "got: {}", missing_rust.message);
+  assert_eq!(find_check(&missing_target_report, "toolchain:custom-mod").status, CheckStatus::Pass);
+
+  // 4. Add wasm32-wasip2 to synthetic sysroot -> all configured toolchains pass!
+  std::fs::create_dir_all(sysroot_dir.join("lib/rustlib/wasm32-wasip2")).unwrap();
   let pass_report = run_doctor_with_env(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path());
   assert!(!pass_report.has_failures(), "expected all checks to pass: {:?}", pass_report.checks);
   for id in ["toolchain:auto-rust", "toolchain:explicit-rust", "toolchain:custom-mod"] {
     assert_eq!(find_check(&pass_report, id).status, CheckStatus::Pass, "{id} should pass");
   }
+
+  // 5. Custom --target fails when absent and passes when installed in sysroot.
+  let custom_missing = run_doctor_with_env_overrides_and_target(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path(), &[], Some("wasm32-wasip1"));
+  assert!(custom_missing.has_failures());
+  assert!(find_check(&custom_missing, "toolchain:auto-rust").message.contains("rustup target add wasm32-wasip1"));
+  std::fs::create_dir_all(sysroot_dir.join("lib/rustlib/wasm32-wasip1")).unwrap();
+  let custom_present = run_doctor_with_env_overrides_and_target(&cfg_builds, &env_opts, &pass_env, &[], &[], true, dir.path(), &[], Some("wasm32-wasip1"));
+  assert!(!custom_present.has_failures(), "expected custom target to pass: {:?}", custom_present.checks);
+}
+
+#[test]
+fn check_resolves_relative_extra_wasm_paths_against_config_dir() {
+  let dir = TempDir::new("check-rel-wasm");
+  let cfg_dir = dir.path().join("app");
+  let dist_dir = cfg_dir.join("dist");
+  std::fs::create_dir_all(&dist_dir).unwrap();
+  let wasm_file = dist_dir.join("plug.wasm");
+  std::fs::write(&wasm_file, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
+  let cfg_path = cfg_dir.join("cordis.yml");
+  std::fs::write(&cfg_path, "plugins: []\n").unwrap();
+
+  let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+  let penv = BTreeMap::new();
+  let ok_rep = run_check_with_env(&cfg_path, &["dist/plug.wasm".to_owned()], &env_opts, &penv);
+  assert!(ok_rep.is_ok(), "relative --wasm should resolve against config dir: {:?}", ok_rep.diagnostics);
+
+  let missing_rep = run_check_with_env(&cfg_path, &["dist/missing.wasm".to_owned()], &env_opts, &penv);
+  assert!(!missing_rep.is_ok());
+  assert!(missing_rep.diagnostics.iter().any(|d| d.kind == "missing_file" && d.message.contains("missing.wasm")));
 }
 
 #[test]
