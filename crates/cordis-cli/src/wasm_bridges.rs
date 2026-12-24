@@ -106,12 +106,13 @@ mod net {
       stream_id: u64,
       pending_initial: Option<Vec<u8>>,
       max_payload_bytes: usize,
-      eof: bool,
+      terminated: bool,
+      guest_eof: bool,
     }
 
     impl Drop for InboundStreamState {
       fn drop(&mut self) {
-        if !self.eof
+        if !self.guest_eof
           && let Ok(rt) = tokio::runtime::Handle::try_current()
         {
           let handle = self.handle.clone();
@@ -124,12 +125,12 @@ mod net {
     }
 
     fn build_streaming_body(handle: WasmPluginHandle, stream_id: u64, initial_chunk: Vec<u8>, max_payload_bytes: usize) -> BoxByteStream {
-      let state = InboundStreamState { handle, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, eof: false };
+      let state = InboundStreamState { handle, stream_id, pending_initial: (!initial_chunk.is_empty()).then_some(initial_chunk), max_payload_bytes, terminated: false, guest_eof: false };
       Box::pin(stream::unfold(state, |mut st| async move {
         if let Some(init) = st.pending_initial.take() {
           return Some((Ok(init.into()), st));
         }
-        if st.eof {
+        if st.terminated {
           return None;
         }
         let chunk_budget = st.max_payload_bytes.saturating_sub(STREAM_CHUNK_ENVELOPE_OVERHEAD).max(1);
@@ -142,26 +143,27 @@ mod net {
           {
             Ok(resp) => {
               if resp.chunk.len() > st.max_payload_bytes {
-                st.eof = true;
+                st.terminated = true;
                 return Some((Err(ServerError::internal(format!("streaming response chunk ({} bytes) exceeds maximum allowed ({} bytes)", resp.chunk.len(), st.max_payload_bytes))), st));
               }
               if resp.eof {
-                st.eof = true;
+                st.guest_eof = true;
+                st.terminated = true;
               }
               if !resp.chunk.is_empty() {
                 return Some((Ok(resp.chunk.into()), st));
               }
-              if st.eof {
+              if st.terminated {
                 return None;
               }
               empty_pulls += 1;
               if empty_pulls >= MAX_CONSECUTIVE_EMPTY_CHUNKS {
-                st.eof = true;
+                st.terminated = true;
                 return Some((Err(ServerError::internal("streaming route handler yielded too many consecutive empty chunks")), st));
               }
             }
             Err(err) => {
-              st.eof = true;
+              st.terminated = true;
               return Some((Err(ServerError::internal(err.to_string())), st));
             }
           }
@@ -2069,10 +2071,6 @@ pub mod fs {
         return Err((None, format!("access denied: cannot {action} sandbox root")));
       }
       Ok(target)
-    }
-
-    pub async fn resolve_parent_canonical(&self, vp: &str) -> Result<Url, String> {
-      self.resolve_parent_canonical_checked(vp, "operate on").await.map_err(|(_, e)| e)
     }
 
     pub async fn resolve_canonical_for_write(&self, vp: &str) -> Result<Url, String> {

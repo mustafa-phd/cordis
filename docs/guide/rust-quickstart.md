@@ -175,7 +175,10 @@ std::fs::write(
     envelope.to_postcard()?,
 )?;
 
-let loader = WasmPluginLoader::with_defaults()?.with_trusted_key(keypair.public_key().clone());
+let loader = WasmPluginLoader::with_defaults()?
+    .with_trusted_key(keypair.public_key().clone())
+    .with_allowed_provides(["example"])
+    .with_allowed_events(["lifecycle:disposed"]);
 let compiled = loader.compile_file_async(wasm_path).await?;
 let observer = WasmPluginObserver::new();
 let component = loader.into_component_with_observer(

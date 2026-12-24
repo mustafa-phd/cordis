@@ -1,7 +1,6 @@
 WASI_SDK_PATH ?= /opt/wasi-sdk
 CC            := $(WASI_SDK_PATH)/bin/clang
 WIT_BINDGEN   ?= wit-bindgen
-WASM_TOOLS    ?= wasm-tools
 OUT_DIR       := build
 GEN_DIR       := gen
 TARGET_WASM   := $(OUT_DIR)/{{crate_name}}.wasm

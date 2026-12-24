@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
 
@@ -82,11 +82,13 @@ pub struct OptSpec {
   pub short: Option<char>,
   pub kind: OptKind,
   pub desc: &'static str,
+  pub values: &'static [&'static str],
 }
 #[derive(Debug, Clone, Copy)]
 pub struct CmdSpec {
   pub name: &'static str,
   pub aliases: &'static [&'static str],
+  pub subcommands: &'static [&'static str],
   pub usage: &'static str,
   pub desc: &'static str,
   pub options: &'static [OptSpec],
@@ -94,18 +96,21 @@ pub struct CmdSpec {
 
 macro_rules! opt {
   (b $l:literal, $s:expr, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Bool, desc: $d }
+    OptSpec { long: $l, short: $s, kind: OptKind::Bool, desc: $d, values: &[] }
   };
   (v $l:literal, $s:expr, $m:literal, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d }
+    OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[] }
+  };
+  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => {
+    OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[$($val),*] }
   };
   (m $l:literal, $s:expr, $m:literal, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Multi($m), desc: $d }
+    OptSpec { long: $l, short: $s, kind: OptKind::Multi($m), desc: $d, values: &[] }
   };
 }
 macro_rules! cmd_table {
-    ($($n:literal [$($a:literal),*] $u:literal => $d:literal : [$($o:expr),* $(,)?];)*) => {
-        &[$(CmdSpec { name: $n, aliases: &[$($a),*], usage: $u, desc: $d, options: &[$($o),*] }),*]
+    ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : [$($o:expr),* $(,)?];)*) => {
+        &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: &[$($o),*] }),*]
     };
 }
 
@@ -116,9 +121,9 @@ const NE: OptSpec = opt!(b "no-env", None, "Disable automatic .env loading");
 const EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override namespace");
 const NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
 const CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
-const LL: OptSpec = opt!(v "log-level", None, "level", "Log level");
-const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)");
-const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile");
+const LL: OptSpec = opt!(v "log-level", None, "level", "Log level", ["trace", "debug", "info", "warn", "error", "silent"]);
+const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"]);
+const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"]);
 const WS: OptSpec = opt!(m "wasm", None, "path", "Load .wasm plugin");
 const WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manifest");
 const WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service");
@@ -127,19 +132,19 @@ const TK: OptSpec = opt!(m "trust-key", None, "path", "Trusted ML-DSA-65 pubkey"
 const UW: OptSpec = opt!(b "allow-unsigned-wasm", None, "Allow unsigned WASM");
 const LH: OptSpec = opt!(b "allow-loopback-http", None, "Allow loopback HTTP");
 const TG: OptSpec = opt!(v "target", None, "target", "WASM build target");
-const WD: OptSpec = opt!(v "world", None, "world", "WIT world");
+const WD: OptSpec = opt!(v "world", None, "world", "WIT world", ["plugin", "plugin-v2"]);
 const RL: OptSpec = opt!(b "release", None, "Release build");
 const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
 const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
 const SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 signing key");
 const JS: OptSpec = opt!(b "json", None, "Emit JSON");
-const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format");
+const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"]);
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
 const ROOT_O: &[OptSpec] = &[opt!(b "version", Some('v'), "Show version"), opt!(v "cwd", Some('C'), "dir", "Change working directory"), H];
 const SCAF_O: &[OptSpec] = &[
-  opt!(v "template", Some('t'), "tpl", "Project template"),
+  opt!(v "template", Some('t'), "tpl", "Project template", ["rust-app", "wasm-plugin", "wasm-plugin-c", "wasm-plugin-cpp", "wasm-plugin-go", "wasm-plugin-python", "wasm-plugin-js", "wasm-plugin-ts"]),
   opt!(b "yes", Some('y'), "Accept defaults"),
   opt!(b "force", Some('f'), "Overwrite non-empty dir"),
   opt!(b "ignore-existing", None, "Keep existing files in non-empty dir"),
@@ -173,7 +178,7 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
     "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
     "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
     "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [
-        opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)"),
+        opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"]),
         opt!(v "key", None, "path", "Inspect dot-separated key"),
         opt!(b "origins", None, "Show key origins"),
         opt!(v "diff", None, "mode", "Diff against mode"),
@@ -196,20 +201,19 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
         opt!(v "plugin-name", None, "name", "Expected plugin name"),
         H
     ];
-    "wit" [] "cordis wit [export] [options]" => "Export plugin WIT contract" : [opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
+    "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : [opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
     "schema" [] "cordis schema [options]" => "Export config JSON Schema" : [
-        opt!(v "service", None, "name", "Built-in service or wasm-manifest"),
+        opt!(v "service", None, "name", "Built-in service or wasm-manifest", ["server", "http", "env", "template", "wasm-manifest"]),
         opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"),
         OUT,
         H
     ];
-    "manifest" [] "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : [OUT, JS, H];
-    "completions" ["completion"] "cordis completions <shell>" => "Generate shell completions" : [H];
+    "manifest" [] ("compile", "inspect", "validate") "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : [OUT, JS, H];
+    "completions" ["completion"] ("bash", "zsh", "fish", "powershell") "cordis completions <shell>" => "Generate shell completions" : [H];
 };
 
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
-  static CMD_INDEX: OnceLock<HashMap<&'static str, &'static CmdSpec>> = OnceLock::new();
-  let index = CMD_INDEX.get_or_init(|| {
+  static CMD_INDEX: LazyLock<HashMap<&'static str, &'static CmdSpec>> = LazyLock::new(|| {
     let mut map = HashMap::with_capacity(CMD_SPECS.len() * 2);
     for spec in CMD_SPECS {
       map.entry(spec.name).or_insert(spec);
@@ -221,7 +225,22 @@ pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
     }
     map
   });
-  index.get(name).copied()
+  CMD_INDEX.get(name).copied()
+}
+
+/// Walks `start_dir.ancestors()` checking `cordis.yml` before `cordis.yaml`
+/// (regular files only), falling back to `"./cordis.yml"`.
+#[cfg(not(target_arch = "wasm32"))]
+pub fn discover_config_path(start_dir: &std::path::Path) -> String {
+  for dir in start_dir.ancestors() {
+    for name in ["cordis.yml", "cordis.yaml"] {
+      let cand = dir.join(name);
+      if cand.is_file() {
+        return cand.to_string_lossy().into_owned();
+      }
+    }
+  }
+  "./cordis.yml".to_owned()
 }
 
 /// Pure single-pass O(N) extractor for global `-C <dir>` / `--cwd <dir>` root flags.
@@ -332,11 +351,31 @@ fn opt_flags(os: &[OptSpec]) -> String {
 fn fish_opt(b: &mut String, cond: &str, o: &OptSpec) {
   let sh = o.short.map_or_else(String::new, |c| format!(" -s {c}"));
   let d = o.desc.replace('\'', "");
-  let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {} -d '{d}'", o.long);
+  let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
+  let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{d}'", o.long);
+}
+
+fn zsh_opt(o: &OptSpec) -> String {
+  let d = o.desc.replace('\'', "").replace('[', "\\[").replace(']', "\\]");
+  let vsuf = match o.kind {
+    OptKind::Bool => String::new(),
+    OptKind::Value(m) | OptKind::Multi(m) => {
+      if o.values.is_empty() {
+        format!(":{m}:")
+      } else {
+        format!(":{m}:({})", o.values.join(" "))
+      }
+    }
+  };
+  match o.short {
+    Some(c) => format!("'(-{c} --{}){{-{c},--{}}}[{d}]{vsuf}'", o.long, o.long),
+    None => format!("'--{}[{d}]{vsuf}'", o.long),
+  }
 }
 
 pub fn generate_completions(shell: Shell) -> String {
   let cl = |s: &str| s.replace('\'', "");
+  let ps_esc = |s: &str| s.replace('\'', "''");
   let mut b = String::new();
   match shell {
     Shell::Bash => {
@@ -345,14 +384,37 @@ pub fn generate_completions(shell: Shell) -> String {
         let mut ns = vec![sp.name];
         ns.extend_from_slice(sp.aliases);
         all.extend_from_slice(&ns);
-        let (p, fl) = (ns.join("|"), opt_flags(sp.options));
-        let _ = writeln!(b, "    {p}) COMPREPLY=( $(compgen -W \"{fl}\" -- \"$cur\") ) ;;");
+        let p = ns.join("|");
+        let mut words = Vec::new();
+        if !sp.subcommands.is_empty() {
+          words.push(sp.subcommands.join(" "));
+        }
+        let fl = opt_flags(sp.options);
+        if !fl.is_empty() {
+          words.push(fl);
+        }
+        let mut val_cases = String::new();
+        for o in sp.options {
+          if !o.values.is_empty() {
+            let pat = match o.short {
+              Some(c) => format!("-{c}|--{}", o.long),
+              None => format!("--{}", o.long),
+            };
+            let _ = write!(val_cases, "{pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;; ", o.values.join(" "));
+          }
+        }
+        if val_cases.is_empty() {
+          let _ = writeln!(b, "    {p}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;", words.join(" "));
+        } else {
+          let _ = writeln!(b, "    {p}) case \"$prev\" in {val_cases}esac; COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ) ;;", words.join(" "));
+        }
       }
       let (cs, rf) = (all.join(" "), opt_flags(ROOT_O));
       format!(
         concat!(
-          "# cordis bash completion\n_cordis_completions() {{\n", "  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" cmd=\"\" i=1\n", "  while [[ $i -lt $COMP_CWORD ]]; do\n",
-          "    case \"${{COMP_WORDS[$i]}}\" in\n", "      -C|--cwd) i=$((i+2)); continue ;;\n", "      -C=*|--cwd=*|-*) i=$((i+1)); continue ;;\n", "      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n",
+          "# cordis bash completion\n_cordis_completions() {{\n", "  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n",
+          "  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n", "  while [[ $i -lt $COMP_CWORD ]]; do\n", "    case \"${{COMP_WORDS[$i]}}\" in\n",
+          "      -C|--cwd) i=$((i+2)); continue ;;\n", "      -C=*|--cwd=*|-*) i=$((i+1)); continue ;;\n", "      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n",
           "    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n", "    COMPREPLY=( $(compgen -W \"{cs} {rf}\" -- \"$cur\") ); return 0\n",
           "  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n"
         ),
@@ -364,20 +426,19 @@ pub fn generate_completions(shell: Shell) -> String {
     Shell::Zsh => {
       let (mut cmds, mut ro) = (String::new(), String::new());
       for o in ROOT_O {
-        let (l, d) = (o.long, cl(o.desc));
-        match o.short {
-          Some(c) => {
-            let _ = writeln!(ro, "    '(-{c} --{l}){{-{c},--{l}}}[{d}]' \\");
-          }
-          None => {
-            let _ = writeln!(ro, "    '--{l}[{d}]' \\");
-          }
-        }
+        let _ = writeln!(ro, "    {} \\", zsh_opt(o));
       }
       for sp in &CMD_SPECS[1..] {
-        let _ = writeln!(cmds, "    '{}:{}'", sp.name, cl(sp.desc));
-        let os: Vec<_> = sp.options.iter().map(|o| format!("'--{}[{}]'", o.long, cl(o.desc))).collect();
-        let _ = writeln!(b, "      {}) _arguments {} ;;", sp.name, os.join(" "));
+        let mut ns = vec![sp.name];
+        ns.extend_from_slice(sp.aliases);
+        for &n in &ns {
+          let _ = writeln!(cmds, "    '{n}:{}'", cl(sp.desc));
+        }
+        let mut os: Vec<String> = sp.options.iter().map(zsh_opt).collect();
+        if !sp.subcommands.is_empty() {
+          os.push(format!("'1:subcommand:({})'", sp.subcommands.join(" ")));
+        }
+        let _ = writeln!(b, "      {}) _arguments {} ;;", ns.join("|"), os.join(" "));
       }
       format!(
         concat!(
@@ -390,15 +451,31 @@ pub fn generate_completions(shell: Shell) -> String {
       )
     }
     Shell::Fish => {
-      let l = CMD_SPECS[1..].iter().map(|c| c.name).collect::<Vec<_>>().join(" ");
+      let mut all_names = Vec::new();
+      for sp in &CMD_SPECS[1..] {
+        all_names.push(sp.name);
+        all_names.extend_from_slice(sp.aliases);
+      }
+      let l = all_names.join(" ");
       b.push_str("# cordis fish completion\n");
       let rc = format!("not __fish_seen_subcommand_from {l}");
       for o in ROOT_O {
         fish_opt(&mut b, &rc, o);
       }
       for sp in &CMD_SPECS[1..] {
-        let _ = writeln!(b, "complete -c cordis -n \"{rc}\" -a '{}' -d '{}'", sp.name, cl(sp.desc));
-        let sc = format!("__fish_seen_subcommand_from {}", sp.name);
+        let mut ns = vec![sp.name];
+        ns.extend_from_slice(sp.aliases);
+        for &n in &ns {
+          let _ = writeln!(b, "complete -c cordis -n \"{rc}\" -f -a '{n}' -d '{}'", cl(sp.desc));
+        }
+        let sc = format!("__fish_seen_subcommand_from {}", ns.join(" "));
+        if !sp.subcommands.is_empty() {
+          let subs = sp.subcommands.join(" ");
+          let scond = format!("{sc}; and not __fish_seen_subcommand_from {subs}");
+          for &sub in sp.subcommands {
+            let _ = writeln!(b, "complete -c cordis -n \"{scond}\" -f -a '{sub}'");
+          }
+        }
         for o in sp.options {
           fish_opt(&mut b, &sc, o);
         }
@@ -406,26 +483,67 @@ pub fn generate_completions(shell: Shell) -> String {
       b
     }
     Shell::PowerShell => {
-      let mut cmds = String::new();
+      let (mut cmds, mut rflags, mut cmd_opts, mut cmd_subs) = (String::new(), String::new(), String::new(), String::new());
       for sp in &CMD_SPECS[1..] {
-        let d = sp.desc.replace('\'', "''");
-        let _ = writeln!(cmds, "    @{{ Name = '{}'; Desc = '{d}' }}", sp.name);
+        let d = ps_esc(sp.desc);
+        let mut ns = vec![sp.name];
+        ns.extend_from_slice(sp.aliases);
+        for &n in &ns {
+          let _ = writeln!(cmds, "    @{{ Name = '{n}'; Desc = '{d}' }}");
+        }
+        let mut opts_entries = Vec::new();
+        for o in sp.options {
+          let od = ps_esc(o.desc);
+          let vals = if o.values.is_empty() {
+            "@()".to_owned()
+          } else {
+            let vs: Vec<String> = o.values.iter().map(|v| format!("'{}'", ps_esc(v))).collect();
+            format!("@({})", vs.join(", "))
+          };
+          opts_entries.push(format!("@{{ Name = '--{}'; Desc = '{od}'; Values = {vals} }}", o.long));
+          if let Some(c) = o.short {
+            opts_entries.push(format!("@{{ Name = '-{c}'; Desc = '{od}'; Values = {vals} }}"));
+          }
+        }
+        let opts_arr = format!("@({})", opts_entries.join(", "));
+        for &n in &ns {
+          let _ = writeln!(cmd_opts, "    '{n}' = {opts_arr}");
+        }
+        if !sp.subcommands.is_empty() {
+          let subs: Vec<String> = sp.subcommands.iter().map(|s| format!("@{{ Name = '{}'; Desc = '{}' }}", ps_esc(s), ps_esc(s))).collect();
+          let subs_arr = format!("@({})", subs.join(", "));
+          for &n in &ns {
+            let _ = writeln!(cmd_subs, "    '{n}' = {subs_arr}");
+          }
+        }
       }
       for o in ROOT_O {
-        let _ = writeln!(b, "    '--{}'", o.long);
+        let od = ps_esc(o.desc);
+        let _ = writeln!(rflags, "    @{{ Name = '--{}'; Desc = '{od}' }}", o.long);
         if let Some(c) = o.short {
-          let _ = writeln!(b, "    '-{c}'");
+          let _ = writeln!(rflags, "    @{{ Name = '-{c}'; Desc = '{od}' }}");
         }
       }
       format!(
         concat!(
           "# cordis PowerShell completion\n", "Register-ArgumentCompleter -Native -CommandName cordis -ScriptBlock {{\n", "  param($wordToComplete, $commandAst, $cursorPosition)\n",
-          "  $commands = @(\n{cmds}  )\n  $rootFlags = @(\n{b}  )\n", "  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n", "  if ($tokens.Count -le 2) {{\n",
-          "    ($commands | ForEach-Object {{ $_.Name }}) + $rootFlags | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ",
-          "ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n", "  }}\n}}\n"
+          "  $commands = @(\n{cmds}  )\n", "  $rootFlags = @(\n{rflags}  )\n", "  $cmdOpts = @{{\n{cmd_opts}  }}\n", "  $cmdSubs = @{{\n{cmd_subs}  }}\n",
+          "  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n", "  $limit = if ($wordToComplete -ne '') {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n",
+          "  $cmd = $null\n", "  $i = 1\n", "  while ($i -lt $limit) {{\n", "    $tok = $tokens[$i]\n", "    if ($tok -eq '-C' -or $tok -eq '--cwd') {{ $i += 2; continue }}\n",
+          "    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok.StartsWith('-')) {{ $i += 1; continue }}\n", "    $cmd = $tok; break\n", "  }}\n", "  if ($null -eq $cmd) {{\n",
+          "    ($commands + $rootFlags) | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ",
+          "ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n", "    return\n", "  }}\n", "  $opts = $cmdOpts[$cmd]\n",
+          "  if ($null -eq $opts) {{ return }}\n", "  $prevIdx = if ($wordToComplete -ne '') {{ $tokens.Count - 2 }} else {{ $tokens.Count - 1 }}\n", "  if ($prevIdx -ge 1) {{\n",
+          "    $prev = $tokens[$prevIdx]\n", "    $matched = $opts | Where-Object {{ $_.Name -eq $prev -and $_.Values.Count -gt 0 }} | Select-Object -First 1\n", "    if ($null -ne $matched) {{\n",
+          "      $matched.Values | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ", "ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n",
+          "      return\n", "    }}\n", "  }}\n", "  $cands = @()\n", "  if ($cmdSubs.ContainsKey($cmd)) {{ $cands += $cmdSubs[$cmd] }}\n", "  $cands += $opts\n",
+          "  $cands | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ",
+          "ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n", "}}\n"
         ),
         cmds = cmds,
-        b = b
+        rflags = rflags,
+        cmd_opts = cmd_opts,
+        cmd_subs = cmd_subs
       )
     }
   }
@@ -525,8 +643,7 @@ mod runtime_actions {
   }
 
   fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
-    static OPT_INDICES: OnceLock<HashMap<&'static str, CmdOptIndex>> = OnceLock::new();
-    let all = OPT_INDICES.get_or_init(|| {
+    static OPT_INDICES: LazyLock<HashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
       CMD_SPECS
         .iter()
         .map(|s| {
@@ -542,7 +659,7 @@ mod runtime_actions {
         })
         .collect()
     });
-    &all[spec.name]
+    &OPT_INDICES[spec.name]
   }
 
   fn parse_for_spec(spec: &'static CmdSpec, args: &[String]) -> Result<Parsed, CliError> {

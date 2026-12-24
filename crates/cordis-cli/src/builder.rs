@@ -1608,6 +1608,41 @@ mod build_impl {
     None
   }
 
+  fn verified_local_cordis_sdk_dep(root: &Path, dep_raw: &Path, home: Option<&Path>) -> Option<(PathBuf, PathBuf)> {
+    let canon_dep = std::fs::canonicalize(dep_raw).ok()?;
+    if !canon_dep.is_dir() {
+      return None;
+    }
+    let dep_manifest = canonicalize_under_canon_root(&canon_dep, &canon_dep.join("Cargo.toml"), true).ok()?;
+    let dep_text = crate::cli::env::io::read_bounded_string_nofollow(&dep_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
+    let dep_parsed: toml::Value = toml::from_str(&dep_text).ok()?;
+    if tget(&dep_parsed, "package", "name").and_then(toml::Value::as_str) != Some("cordis-package-sdk") {
+      return None;
+    }
+    for anc in root.ancestors().skip(1) {
+      if home == Some(anc) {
+        break;
+      }
+      let cand = anc.join("Cargo.toml");
+      let Ok(canon_cand) = canonicalize_under_canon_root(anc, &cand, true) else {
+        continue;
+      };
+      let Ok(text) = crate::cli::env::io::read_bounded_string_nofollow(&canon_cand, crate::cli::env::io::MAX_CONFIG_FILE_BYTES) else {
+        continue;
+      };
+      let Ok(parsed) = toml::from_str::<toml::Value>(&text) else {
+        continue;
+      };
+      if parsed.get("workspace").is_none() {
+        continue;
+      }
+      if canon_dep.starts_with(anc) {
+        return Some((anc.to_path_buf(), canon_dep));
+      }
+    }
+    None
+  }
+
   /// Fail-closed pre-build gate for Rust plugin sources, reusing `GlobMatcher` and
   /// `load_workspace_manifests` while enforcing symlink and path-traversal containment.
   pub fn validate_rust_plugin_source(dir: &Path, id: &str) -> Result<()> {
@@ -1632,6 +1667,7 @@ mod build_impl {
         ConfineError::BaseIo(err) | ConfineError::TargetIo(err) => pol(format!("{lbl} unreadable: {err}")),
       })
     };
+    let mut allowed_sdk_ws: Option<PathBuf> = None;
     let (mut visited, mut queue) = (HashSet::new(), VecDeque::from([root.clone()]));
     while let Some(cdir) = queue.pop_front() {
       if !visited.insert(cdir.clone()) {
@@ -1641,16 +1677,22 @@ mod build_impl {
         return Err(pol(format!("exceeds {MAX_PLUGIN_MANIFESTS} manifests")));
       }
       let lbl = format!("crate `{}`", cdir.display());
-      if !cdir.starts_with(confinement_root) {
+      let active_confinement: PathBuf = if cdir.starts_with(confinement_root) {
+        confinement_root.to_path_buf()
+      } else if let Some(ref sdk_ws) = allowed_sdk_ws
+        && cdir.starts_with(sdk_ws)
+      {
+        sdk_ws.clone()
+      } else {
         return Err(pol(format!("{lbl} escapes {scope_label}")));
-      }
+      };
       check_no_cargo_config(&cdir, &lbl, &pol)?;
       for anc in cdir.ancestors().skip(1) {
-        if !anc.starts_with(confinement_root) {
+        if !anc.starts_with(&active_confinement) {
           break;
         }
         check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
-        if anc == confinement_root {
+        if anc == active_confinement {
           break;
         }
       }
@@ -1687,7 +1729,21 @@ mod build_impl {
       let mut deps = Vec::new();
       collect_local_path_deps(&parsed, &mut deps);
       for (dlbl, dp) in deps {
-        let c = inside(confinement_root, &cdir.join(&dp), &dlbl, scope_label)?;
+        let dep_joined = cdir.join(&dp);
+        let c = match canonicalize_under_canon_root(&active_confinement, &dep_joined, true) {
+          Ok(c) => c,
+          Err(ConfineError::Escapes) => {
+            if active_confinement == confinement_root
+              && let Some((sdk_ws, sdk_dir)) = verified_local_cordis_sdk_dep(&root, &dep_joined, home.as_deref())
+            {
+              allowed_sdk_ws = Some(sdk_ws);
+              sdk_dir
+            } else {
+              return Err(pol(format!("{dlbl} escapes {scope_label}")));
+            }
+          }
+          Err(ConfineError::BaseIo(err) | ConfineError::TargetIo(err)) => return Err(pol(format!("{dlbl} unreadable: {err}"))),
+        };
         if !visited.contains(&c) {
           queue.push_back(c);
         }
@@ -1877,7 +1933,15 @@ mod build_impl {
       }
       let out = cmd.output().await.map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
       if !out.status.success() {
-        return Err(bmsg(format!("plugin {:?} failed (`{prog}`): {}", spec.id, String::from_utf8_lossy(&out.stderr).trim())));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let detail = match (stderr.trim(), stdout.trim()) {
+          ("", "") => out.status.to_string(),
+          (e, "") => e.to_owned(),
+          ("", o) => o.to_owned(),
+          (e, o) => format!("{e}\n{o}"),
+        };
+        return Err(bmsg(format!("plugin {:?} failed (`{prog}`): {detail}", spec.id)));
       }
     }
     let src = if let Some(ref art) = spec.artifact_path {
@@ -2203,22 +2267,16 @@ mod build_impl {
       key = Some(Arc::new(kp.secret_key().clone()));
     }
     let env_map = env.loaded.env.as_map();
-    if !opts.skip_build && !specs.is_empty() {
-      let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
-      print_build_summary(&sum);
-      if !sum.all_succeeded() {
-        return Ok(1);
-      }
-    }
     let win = Duration::from_millis(opts.debounce_ms.max(10));
     let max_wait = win.saturating_mul(4);
 
     let fs = Fs::new();
     let _fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(bmsg)?;
 
-    // Arm plugin source watchers before runtime boot completes so early edits are queued.
+    // Arm plugin source watchers before the initial build so early edits during a failing
+    // initial build or runtime boot are queued and never missed.
     let cap = specs.len().saturating_mul(4).clamp(64, 1024);
-    let (tx, rx) = mpsc::channel::<usize>(cap);
+    let (tx, mut rx) = mpsc::channel::<usize>(cap);
     let overflow = Arc::new(AtomicBool::new(false));
     let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
     let mut ws = Vec::new();
@@ -2249,6 +2307,90 @@ mod build_impl {
         w.dispose();
       }
     };
+
+    tokio::pin!(shutdown);
+    if !opts.skip_build && !specs.is_empty() {
+      let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
+      print_build_summary(&sum);
+      if !sum.all_succeeded() {
+        let mut failed_indices: HashSet<usize> = sum.outcomes.iter().enumerate().filter_map(|(i, o)| matches!(o, PluginBuildOutcome::Failed { .. }).then_some(i)).collect();
+        eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
+        let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
+        loop {
+          if overflow.swap(false, Ordering::AcqRel) {
+            deb.mark_overflow(Instant::now());
+          }
+          let ready = if let Some(deadline) = deb.deadline() {
+            tokio::select! {
+              () = &mut shutdown => {
+                dispose_ws(&mut ws);
+                return Ok(1);
+              }
+              msg = rx.recv() => match msg {
+                Some(idx) => {
+                  deb.push(idx, Instant::now());
+                  None
+                }
+                None => {
+                  dispose_ws(&mut ws);
+                  return Ok(1);
+                }
+              },
+              () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
+                deb.drain_ready(Instant::now())
+              }
+            }
+          } else {
+            tokio::select! {
+              () = &mut shutdown => {
+                dispose_ws(&mut ws);
+                return Ok(1);
+              }
+              msg = rx.recv() => match msg {
+                Some(idx) => {
+                  deb.push(idx, Instant::now());
+                  None
+                }
+                None => {
+                  dispose_ws(&mut ws);
+                  return Ok(1);
+                }
+              }
+            }
+          };
+          let Some(batch) = ready else { continue };
+          let mut indices: Vec<usize> = if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
+            (0..specs.len()).collect()
+          } else {
+            let mut v = batch.items;
+            v.extend(failed_indices.iter().copied());
+            v.sort_unstable();
+            v.dedup();
+            v
+          };
+          indices.retain(|&i| i < specs.len());
+          let rebuild_specs: Vec<ResolvedPluginBuild> = indices.iter().map(|&i| specs[i].clone()).collect();
+          if rebuild_specs.is_empty() {
+            continue;
+          }
+          let rsum = build_all_plugins_with_signing_and_env(&rebuild_specs, opts.build.jobs, key.clone(), Some(env_map)).await;
+          print_build_summary(&rsum);
+          for (&spec_idx, outcome) in indices.iter().zip(rsum.outcomes.iter()) {
+            match outcome {
+              PluginBuildOutcome::Success(_) => {
+                failed_indices.remove(&spec_idx);
+              }
+              PluginBuildOutcome::Failed { .. } => {
+                failed_indices.insert(spec_idx);
+              }
+            }
+          }
+          if failed_indices.is_empty() {
+            break;
+          }
+        }
+      }
+    }
 
     let svc = match build_logger(&opts.config) {
       Ok(s) => s,
