@@ -1,12 +1,4 @@
-mod common;
-mod concurrency_and_regressions;
-mod dependency_graph_and_cycles;
-mod disposal_and_isolation;
 mod events;
-mod fiber_restart_and_deadline;
-mod persistent_context_and_sharding;
-mod plugins_and_hooks;
+mod lifecycle;
 mod primitives;
-mod provider_lifecycle;
-mod services_and_lookup;
-mod services_scoping_and_invocation;
+mod services;
