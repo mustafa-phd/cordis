@@ -4,20 +4,24 @@
 pub mod cron {
   //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
 
-  use std::{fmt, iter::FusedIterator, str::FromStr};
+  use std::{borrow::Cow, fmt, iter::FusedIterator, str::FromStr};
 
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
   const SECS_PER_DAY: i64 = 86_400;
   pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
   pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
+  const DOM_WILD: u8 = 1;
+  const DOW_WILD: u8 = 2;
+  const DOM_LW: u8 = 4;
   const MONTHS: [[u8; 3]; 12] = [*b"JAN", *b"FEB", *b"MAR", *b"APR", *b"MAY", *b"JUN", *b"JUL", *b"AUG", *b"SEP", *b"OCT", *b"NOV", *b"DEC"];
   const DAYS: [[u8; 3]; 7] = [*b"SUN", *b"MON", *b"TUE", *b"WED", *b"THU", *b"FRI", *b"SAT"];
   const MAX_D: [u8; 12] = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  const PRESETS: [(&str, &str); 7] =
+    [("yearly", "0 0 0 1 1 *"), ("annually", "0 0 0 1 1 *"), ("monthly", "0 0 0 1 * *"), ("weekly", "0 0 0 * * 0"), ("daily", "0 0 0 * * *"), ("midnight", "0 0 0 * * *"), ("hourly", "0 0 * * * *")];
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct CronError(String);
-
   impl fmt::Display for CronError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(&self.0)
@@ -30,97 +34,56 @@ pub mod cron {
     expression: String,
     second: u64,
     minute: u64,
-    hour: u32,
-    day_of_month: u32,
-    dom_last_offsets: u32,
-    dom_last_weekday: bool,
-    dom_nearest_weekday: u32,
-    month: u16,
-    day_of_week: u8,
-    dow_last: u8,
     dow_nth: u64,
-    dom_wildcard: bool,
-    dow_wildcard: bool,
+    hour: u32,
+    dom: [u32; 3], // [exact, last_offsets, nearest_weekday]
     utc_offset_secs: i32,
+    month: u16,
+    dow: [u8; 2], // [exact, last]
+    flags: u8,
   }
 
   #[derive(Debug, Clone)]
-  pub struct CronUpcoming<'a> {
-    schedule: &'a CronSchedule,
-    cursor: Option<i64>,
-    millis: bool,
-  }
-
+  pub struct CronUpcoming<'a>(&'a CronSchedule, Option<i64>, bool);
   impl Iterator for CronUpcoming<'_> {
     type Item = i64;
-
     fn next(&mut self) -> Option<Self::Item> {
-      let after = self.cursor?;
-      let next = if self.millis { self.schedule.next_utc_millis_after(after) } else { self.schedule.next_utc_secs_after(after) };
-      self.cursor = next;
-      next
+      let after = self.1?;
+      self.1 = if self.2 { self.0.next_utc_millis_after(after) } else { self.0.next_utc_secs_after(after) };
+      self.1
     }
   }
-
   impl FusedIterator for CronUpcoming<'_> {}
 
   impl CronSchedule {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
       let trimmed = expr.trim();
-      if trimmed.is_empty() {
-        return Err(CronError("cron expression is empty".into()));
-      }
-      let expanded = match trimmed.to_ascii_lowercase().as_str() {
-        "@yearly" | "@annually" => "0 0 0 1 1 *",
-        "@monthly" => "0 0 0 1 * *",
-        "@weekly" => "0 0 0 * * 0",
-        "@daily" | "@midnight" => "0 0 0 * * *",
-        "@hourly" => "0 0 * * * *",
-        _ if trimmed.starts_with('@') => return Err(CronError(format!("unknown cron preset: {trimmed}"))),
-        _ => trimmed,
+      let expanded = match trimmed.strip_prefix('@') {
+        _ if trimmed.is_empty() => return Err(CronError("cron expression is empty".into())),
+        Some(p) => PRESETS.iter().find(|(k, _)| k.eq_ignore_ascii_case(p)).ok_or_else(|| CronError(format!("unknown cron preset: {trimmed}")))?.1,
+        None => trimmed,
       };
-      let parts: Vec<&str> = expanded.split_whitespace().collect();
-      let [s, m, h, d, mo, dw] = match parts.as_slice() {
-        [m, h, d, mo, dw] => ["0", *m, *h, *d, *mo, *dw],
-        [s, m, h, d, mo, dw] => [*s, *m, *h, *d, *mo, *dw],
-        _ => return Err(CronError(format!("expected 5 or 6 cron fields, found {}", parts.len()))),
+      let mut it = expanded.split_whitespace();
+      let [s, m, h, d, mo, dw] = match std::array::from_fn::<_, 7, _>(|_| it.next()) {
+        [Some(m), Some(h), Some(d), Some(mo), Some(dw), None, _] => ["0", m, h, d, mo, dw],
+        [Some(s), Some(m), Some(h), Some(d), Some(mo), Some(dw), None] => [s, m, h, d, mo, dw],
+        _ => return Err(CronError(format!("expected 5 or 6 cron fields, found {}", expanded.split_whitespace().count()))),
       };
       let (second, minute) = (parse_mask(s, "second", 0, 59)?, parse_mask(m, "minute", 0, 59)?);
       let (hour, month) = (parse_mask(h, "hour", 0, 23)? as u32, parse_mask(mo, "month", 1, 12)? as u16);
-      let (day_of_month, dom_last_offsets, dom_last_weekday, dom_nearest_weekday, dom_wildcard) = parse_dom(d)?;
-      let (day_of_week, dow_last, dow_nth, dow_wildcard) = parse_dow(dw)?;
-      if !dom_wildcard
-        && dow_wildcard
-        && !MAX_D.iter().enumerate().any(|(i, &md)| {
-          (month & (1 << (i + 1))) != 0
-            && (dom_last_weekday || ((day_of_month | dom_nearest_weekday) & (((1u64 << (u32::from(md) + 1)) - 2) as u32)) != 0 || (dom_last_offsets & ((1u32 << md) - 1)) != 0)
-        })
+      let ((dom, dom_flags), (dow, dow_nth, dow_flags)) = (parse_dom(d)?, parse_dow(dw)?);
+      let flags = dom_flags | dow_flags;
+      if flags & DOM_WILD == 0
+        && flags & DOW_WILD != 0
+        && !MAX_D.iter().enumerate().any(|(i, &md)| (month & (1 << (i + 1))) != 0 && (flags & DOM_LW != 0 || ((dom[0] | dom[2]) & valid_days(md)) != 0 || (dom[1] & ((1u32 << md) - 1)) != 0))
       {
         return Err(CronError("cron month and day-of-month combination can never occur".into()));
       }
-      Ok(Self {
-        expression: trimmed.to_owned(),
-        second,
-        minute,
-        hour,
-        day_of_month,
-        dom_last_offsets,
-        dom_last_weekday,
-        dom_nearest_weekday,
-        month,
-        day_of_week,
-        dow_last,
-        dow_nth,
-        dom_wildcard,
-        dow_wildcard,
-        utc_offset_secs: 0,
-      })
+      Ok(Self { expression: trimmed.to_owned(), second, minute, dow_nth, hour, dom, utc_offset_secs: 0, month, dow, flags })
     }
-
     pub fn parse_with_offset(expr: &str, utc_offset_secs: i32) -> Result<Self, CronError> {
       Self::parse(expr)?.with_utc_offset(utc_offset_secs)
     }
-
     pub fn with_utc_offset(mut self, utc_offset_secs: i32) -> Result<Self, CronError> {
       if !(MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&utc_offset_secs) {
         return Err(CronError(format!("UTC offset {utc_offset_secs}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")));
@@ -128,48 +91,36 @@ pub mod cron {
       self.utc_offset_secs = utc_offset_secs;
       Ok(self)
     }
-
     pub const fn utc_offset_secs(&self) -> i32 {
       self.utc_offset_secs
     }
-
     pub fn expression(&self) -> &str {
       &self.expression
     }
-
     pub fn matches_utc_secs(&self, unix_secs: i64) -> bool {
-      let Some(local) = unix_secs.checked_add(i64::from(self.utc_offset_secs)) else {
-        return false;
-      };
-      let (days, sod) = (local.div_euclid(SECS_PER_DAY), local.rem_euclid(SECS_PER_DAY) as u32);
-      let (h, m, s) = ((sod / 3600) as u8, ((sod % 3600) / 60) as u8, (sod % 60) as u8);
-      if (self.second & (1u64 << s)) == 0 || (self.minute & (1u64 << m)) == 0 || (self.hour & (1u32 << h)) == 0 {
-        return false;
-      }
-      let (y, mon, dom) = civil_from_days(days);
-      (self.month & (1u16 << mon)) != 0 && (self.day_mask(y, mon) & (1u32 << dom)) != 0
+      unix_secs.checked_add(i64::from(self.utc_offset_secs)).is_some_and(|local| {
+        let (days, h, m, s) = split_local(local);
+        let (y, mon, dom) = civil_from_days(days);
+        (self.second & (1u64 << s)) != 0 && (self.minute & (1u64 << m)) != 0 && (self.hour & (1u32 << h)) != 0 && (self.month & (1u16 << mon)) != 0 && (self.day_mask(y, mon) & (1u32 << dom)) != 0
+      })
     }
-
     pub fn matches_utc_millis(&self, unix_millis: i64) -> bool {
       unix_millis.rem_euclid(1_000) == 0 && self.matches_utc_secs(unix_millis.div_euclid(1_000))
     }
-
     pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
       let off = i64::from(self.utc_offset_secs);
-      let start = after_unix_secs.checked_add(1)?.checked_add(off)?;
+      let (days, h, m, s) = split_local(after_unix_secs.checked_add(1)?.checked_add(off)?);
       let (fs, fm, fh) = (next_bit(self.second, 0)?, next_bit(self.minute, 0)?, next_bit(self.hour.into(), 0)?);
-      let (days, sod) = (start.div_euclid(SECS_PER_DAY), start.rem_euclid(SECS_PER_DAY) as u32);
       let (y0, mon, dom) = civil_from_days(days);
       let mut search = days;
       if (self.month & (1 << mon)) != 0 && (self.day_mask(y0, mon) & (1 << dom)) != 0 {
-        let (h, m, s) = ((sod / 3600) as u8, ((sod % 3600) / 60) as u8, (sod % 60) as u8);
         let h_ok = (self.hour & (1 << h)) != 0;
-        let same = (h_ok && (self.minute & (1 << m)) != 0)
+        if let Some((nh, nm, ns)) = (h_ok && (self.minute & (1 << m)) != 0)
           .then(|| next_bit(self.second, s).map(|ns| (h, m, ns)))
           .flatten()
           .or_else(|| h_ok.then(|| next_bit(self.minute, m + 1).map(|nm| (h, nm, fs))).flatten())
-          .or_else(|| next_bit(self.hour.into(), h + 1).map(|nh| (nh, fm, fs)));
-        if let Some((nh, nm, ns)) = same {
+          .or_else(|| next_bit(self.hour.into(), h + 1).map(|nh| (nh, fm, fs)))
+        {
           return compose_secs(days, nh, nm, ns)?.checked_sub(off);
         }
         search = days.checked_add(1)?;
@@ -186,73 +137,37 @@ pub mod cron {
       }
       None
     }
-
     pub fn next_utc_millis_after(&self, after_unix_millis: i64) -> Option<i64> {
       self.next_utc_secs_after(after_unix_millis.div_euclid(1_000))?.checked_mul(1_000)
     }
-
     pub fn upcoming_utc_secs_after(&self, after_unix_secs: i64) -> CronUpcoming<'_> {
-      CronUpcoming { schedule: self, cursor: Some(after_unix_secs), millis: false }
+      CronUpcoming(self, Some(after_unix_secs), false)
     }
-
     pub fn upcoming_utc_millis_after(&self, after_unix_millis: i64) -> CronUpcoming<'_> {
-      CronUpcoming { schedule: self, cursor: Some(after_unix_millis), millis: true }
+      CronUpcoming(self, Some(after_unix_millis), true)
     }
-
     fn day_mask(&self, y: i64, m: u8) -> u32 {
       let dim = days_in_month(y, m);
-      if dim == 0 {
-        return 0;
-      }
-      let valid = ((1u64 << (u32::from(dim) + 1)) - 2) as u32;
-      if self.dom_wildcard && self.dow_wildcard {
+      let (valid, dom_w, dow_w) = (valid_days(dim), self.flags & DOM_WILD != 0, self.flags & DOW_WILD != 0);
+      if dim == 0 || (dom_w && dow_w) {
         return valid;
       }
-      let need_first = !self.dow_wildcard || self.dom_last_weekday || self.dom_nearest_weekday != 0;
-      let first = if need_first { ((days_from_civil(y, m, 1) + 4).rem_euclid(7)) as u8 } else { 0 };
-      let dom = if self.dom_wildcard {
+      let first = if !dow_w || self.flags & DOM_LW != 0 || self.dom[2] != 0 { ((days_from_civil(y, m, 1) + 4).rem_euclid(7)) as u8 } else { 0 };
+      let dom = if dom_w {
         0
       } else {
-        let mut mask = self.day_of_month & valid;
-        if self.dom_last_offsets != 0 {
-          mask |= (self.dom_last_offsets.reverse_bits() >> (31 - dim)) & valid;
-        }
-        if self.dom_last_weekday {
-          let lw = match (first + dim - 1) % 7 {
-            0 => dim - 2,
-            6 => dim - 1,
-            _ => dim,
-          };
-          mask |= 1u32 << lw;
-        }
-        if self.dom_nearest_weekday != 0 {
-          let w = self.dom_nearest_weekday & valid;
-          let sats = w & dow_days(first, valid, 0x40);
-          let suns = w & dow_days(first, valid, 0x01);
-          let last_bit = 1u32 << dim;
-          mask |= (w & dow_days(first, valid, 0x3E)) | ((sats & (1 << 1)) << 2) | ((sats & !(1 << 1)) >> 1) | ((suns & last_bit) >> 2) | ((suns & !last_bit) << 1);
-        }
-        mask
+        let (w, last, sats, suns) = (self.dom[2] & valid, 1u32 << dim, self.dom[2] & dow_days(first, valid, 0x40), self.dom[2] & dow_days(first, valid, 0x01));
+        (self.dom[0] & valid)
+          | if self.dom[1] != 0 { (self.dom[1].reverse_bits() >> (31 - dim)) & valid } else { 0 }
+          | if self.flags & DOM_LW != 0 { 1u32 << (dim - [2, 0, 0, 0, 0, 0, 1][((first + dim - 1) % 7) as usize]) } else { 0 }
+          | if w != 0 { (w & dow_days(first, valid, 0x3E)) | ((sats & 2) << 2) | ((sats & !2) >> 1) | ((suns & last) >> 2) | ((suns & !last) << 1) } else { 0 }
       };
-      if self.dow_wildcard {
+      if dow_w {
         return dom;
       }
-      let mut dow_dom = dow_days(first, valid, self.day_of_week & 0x7F);
-      if self.dow_last != 0 {
-        dow_dom |= dow_days(first, valid, self.dow_last & 0x7F) & (0x7Fu32 << (dim - 6));
-      }
-      if self.dow_nth != 0 {
-        let mut nth_dom = 0u32;
-        for k in 0..5u32 {
-          let dw = ((self.dow_nth >> (k * 7)) & 0x7F) as u8;
-          if dw != 0 {
-            let r = u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
-            nth_dom |= r << (k * 7 + 1);
-          }
-        }
-        dow_dom |= nth_dom & valid;
-      }
-      if self.dom_wildcard { dow_dom } else { (dom | dow_dom) & valid }
+      let nth = if self.dow_nth == 0 { 0 } else { (0..5u32).fold(0u32, |a, k| a | (rot7(((self.dow_nth >> (k * 7)) & 0x7F) as u8, first) << (k * 7 + 1))) & valid };
+      let dow = dow_days(first, valid, self.dow[0] & 0x7F) | if self.dow[1] != 0 { dow_days(first, valid, self.dow[1] & 0x7F) & (0x7Fu32 << (dim - 6)) } else { 0 } | nth;
+      if dom_w { dow } else { (dom | dow) & valid }
     }
   }
 
@@ -262,195 +177,148 @@ pub mod cron {
       Self::parse(s)
     }
   }
-
   impl fmt::Display for CronSchedule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(&self.expression)
     }
   }
-
-  #[derive(Serialize)]
-  struct CronScheduleWireRef<'a> {
-    expression: &'a str,
+  #[derive(Serialize, Deserialize)]
+  struct Wire<'a> {
+    expression: Cow<'a, str>,
     utc_offset_secs: i32,
   }
-
-  #[derive(Deserialize)]
-  struct CronScheduleWire {
-    expression: String,
-    utc_offset_secs: i32,
-  }
-
   impl Serialize for CronSchedule {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      CronScheduleWireRef { expression: &self.expression, utc_offset_secs: self.utc_offset_secs }.serialize(serializer)
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      Wire { expression: Cow::Borrowed(&self.expression), utc_offset_secs: self.utc_offset_secs }.serialize(s)
     }
   }
-
   impl<'de> Deserialize<'de> for CronSchedule {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-      let wire = CronScheduleWire::deserialize(deserializer)?;
-      Self::parse_with_offset(&wire.expression, wire.utc_offset_secs).map_err(serde::de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      let w = Wire::deserialize(d)?;
+      Self::parse_with_offset(&w.expression, w.utc_offset_secs).map_err(serde::de::Error::custom)
     }
   }
 
-  fn parse_dom(raw: &str) -> Result<(u32, u32, bool, u32, bool), CronError> {
-    if raw == "*" || raw == "?" {
-      return Ok((0, 0, false, 0, true));
-    }
-    let (mut mask, mut last_offsets, mut last_weekday, mut nearest_weekday) = (0u32, 0u32, false, 0u32);
-    for item in raw.split(',') {
-      if item.is_empty() {
-        return Err(CronError("empty segment in day-of-month field".into()));
-      }
-      let bytes = item.as_bytes();
-      if item.eq_ignore_ascii_case("L") {
-        last_offsets |= 1;
-      } else if item.eq_ignore_ascii_case("LW") {
-        last_weekday = true;
-      } else if bytes.len() > 2 && bytes[0].eq_ignore_ascii_case(&b'L') && bytes[1] == b'-' {
-        let n = parse_u32(&item[2..], "day-of-month", item)?;
-        if !(1..=30).contains(&n) {
-          return Err(CronError(format!("value {n} out of range for day-of-month L offset (1..=30)")));
-        }
-        last_offsets |= 1u32 << n;
-      } else if bytes.last().is_some_and(|b| b.eq_ignore_ascii_case(&b'W')) {
-        let day = parse_u32(&item[..item.len() - 1], "day-of-month", item)?;
-        if !(1..=31).contains(&day) {
-          return Err(CronError(format!("value {day} out of range for day-of-month (1..=31)")));
-        }
-        nearest_weekday |= 1u32 << day;
-      } else {
-        mask |= parse_mask_item(item, "day-of-month", 1, 31)? as u32;
-      }
-    }
-    Ok((mask, last_offsets, last_weekday, nearest_weekday, false))
-  }
-
-  fn parse_dow(raw: &str) -> Result<(u8, u8, u64, bool), CronError> {
-    if raw == "*" || raw == "?" {
-      return Ok((0, 0, 0, true));
-    }
-    let (mut mask, mut dow_last, mut dow_nth) = (0u8, 0u8, 0u64);
-    for item in raw.split(',') {
-      if item.is_empty() {
-        return Err(CronError("empty segment in day-of-week field".into()));
-      }
-      if let Some((lhs, rhs)) = item.split_once('#') {
-        if lhs.is_empty() || rhs.is_empty() || rhs.contains('#') {
-          return Err(CronError(format!("invalid token '{item}' in day-of-week field")));
-        }
-        let w = parse_val(lhs, "day-of-week", 0, 7)?;
-        let w = if w == 7 { 0 } else { w };
-        let nth = parse_u32(rhs, "day-of-week", item)?;
-        if !(1..=5).contains(&nth) {
-          return Err(CronError(format!("value {nth} out of range for day-of-week # occurrence (1..=5)")));
-        }
-        dow_nth |= 1u64 << ((nth - 1) * 7 + w);
-      } else if item.len() > 1 && item.as_bytes().last().is_some_and(|b| b.eq_ignore_ascii_case(&b'L')) {
-        let w = parse_val(&item[..item.len() - 1], "day-of-week", 0, 7)?;
-        dow_last |= 1u8 << if w == 7 { 0 } else { w };
-      } else {
-        mask |= parse_mask_item(item, "day-of-week", 0, 7)? as u8;
-      }
-    }
-    Ok((mask, dow_last, dow_nth, false))
-  }
-
-  fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
-    let mut mask = 0u64;
+  fn for_each_item(raw: &str, field: &str, mut f: impl FnMut(&str) -> Result<(), CronError>) -> Result<(), CronError> {
     for item in raw.split(',') {
       if item.is_empty() {
         return Err(CronError(format!("empty segment in {field} field")));
       }
-      mask |= parse_mask_item(item, field, min, max)?;
+      f(item)?;
     }
-    Ok(mask)
+    Ok(())
   }
-
+  fn parse_dom(raw: &str) -> Result<([u32; 3], u8), CronError> {
+    if matches!(raw, "*" | "?") {
+      return Ok(([0; 3], DOM_WILD));
+    }
+    let (mut dom, mut flags) = ([0u32; 3], 0u8);
+    for_each_item(raw, "day-of-month", |item| {
+      match item.as_bytes() {
+        [b'L' | b'l'] => dom[1] |= 1,
+        [b'L' | b'l', b'W' | b'w'] => flags |= DOM_LW,
+        [b'L' | b'l', b'-', _, ..] => dom[1] |= 1u32 << parse_range(&item[2..], "day-of-month", item, 1, 30, "day-of-month L offset")?,
+        [.., b'W' | b'w'] => dom[2] |= 1u32 << parse_range(&item[..item.len() - 1], "day-of-month", item, 1, 31, "day-of-month")?,
+        _ => dom[0] |= parse_mask_item(item, "day-of-month", 1, 31)? as u32,
+      }
+      Ok(())
+    })?;
+    Ok((dom, flags))
+  }
+  fn parse_dow(raw: &str) -> Result<([u8; 2], u64, u8), CronError> {
+    if matches!(raw, "*" | "?") {
+      return Ok(([0; 2], 0, DOW_WILD));
+    }
+    let (mut dow, mut nth) = ([0u8; 2], 0u64);
+    for_each_item(raw, "day-of-week", |item| {
+      if let Some((l, r)) = item.split_once('#') {
+        if l.is_empty() || r.is_empty() || r.contains('#') {
+          return Err(CronError(format!("invalid token '{item}' in day-of-week field")));
+        }
+        let w = parse_val(l, "day-of-week", 0, 7)? % 7;
+        nth |= 1u64 << ((parse_range(r, "day-of-week", item, 1, 5, "day-of-week # occurrence")? - 1) * 7 + w);
+      } else if matches!(item.as_bytes(), [_, .., b'L' | b'l']) {
+        dow[1] |= 1u8 << (parse_val(&item[..item.len() - 1], "day-of-week", 0, 7)? % 7);
+      } else {
+        dow[0] |= parse_mask_item(item, "day-of-week", 0, 7)? as u8;
+      }
+      Ok(())
+    })?;
+    Ok((dow, nth, 0))
+  }
+  fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
+    raw.split(',').try_fold(0u64, |m, it| if it.is_empty() { Err(CronError(format!("empty segment in {field} field"))) } else { Ok(m | parse_mask_item(it, field, min, max)?) })
+  }
   fn parse_mask_item(item: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
-    let (is_dow, mut mask) = (field == "day-of-week", 0u64);
-    let cmax = if is_dow { 6 } else { max };
+    let (is_dow, cmax) = (field == "day-of-week", if field == "day-of-week" { 6 } else { max });
     let bad = || CronError(format!("invalid token '{item}' in {field} field"));
     let (base, step) = match item.split_once('/') {
-      Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => {
-        let s = parse_u32(r, field, item)?;
-        if s == 0 {
-          return Err(CronError(format!("step value must be > 0 in {field} field")));
-        }
-        (l, Some(s))
-      }
+      Some((l, r)) if !l.is_empty() && !r.is_empty() && !r.contains('/') => match parse_u32(r, field, item)? {
+        0 => return Err(CronError(format!("step value must be > 0 in {field} field"))),
+        s => (l, Some(s)),
+      },
       Some(_) => return Err(bad()),
       None => (item, None),
     };
     let (start, end) = match base.split_once('-') {
       None if base == "*" => (min, cmax),
-      Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => {
-        let (a, b) = (parse_val(a, field, min, max)?, parse_val(b, field, min, max)?);
-        if a > b {
-          return Err(CronError(format!("invalid range {a}-{b} in {field} field")));
-        }
-        (a, b)
-      }
+      Some((a, b)) if !a.is_empty() && !b.is_empty() && !b.contains('-') => match (parse_val(a, field, min, max)?, parse_val(b, field, min, max)?) {
+        (a, b) if a > b => return Err(CronError(format!("invalid range {a}-{b} in {field} field"))),
+        ab => ab,
+      },
       Some(_) => return Err(bad()),
       None => {
         let a = parse_val(base, field, min, max)?;
-        let end = if step.is_none() {
-          a
-        } else if is_dow && a == 7 {
-          7
-        } else {
-          cmax
-        };
-        (a, end)
+        (a, if step.is_none() || (is_dow && a == 7) { a } else { cmax })
       }
     };
-    let (step, mut v) = (step.unwrap_or(1), start);
-    while v <= end {
-      mask |= 1u64 << if is_dow && v == 7 { 0 } else { v };
-      let Some(n) = v.checked_add(step) else { break };
-      v = n;
-    }
-    Ok(mask)
+    Ok((start..=end).step_by(step.unwrap_or(1) as usize).fold(0u64, |m, v| m | (1u64 << if is_dow { v % 7 } else { v })))
   }
-
   fn parse_val(tok: &str, field: &str, min: u32, max: u32) -> Result<u32, CronError> {
     if let [a, b, c] = tok.as_bytes() {
       let up = [a.to_ascii_uppercase(), b.to_ascii_uppercase(), c.to_ascii_uppercase()];
-      if let Some(v) = match field {
-        "month" => MONTHS.iter().position(|m| m == &up).map(|i| i as u32 + 1),
-        "day-of-week" => DAYS.iter().position(|d| d == &up).map(|i| i as u32),
-        _ => None,
-      } {
-        return Ok(v);
+      if field == "month"
+        && let Some(i) = MONTHS.iter().position(|m| m == &up)
+      {
+        return Ok(i as u32 + 1);
+      }
+      if field == "day-of-week"
+        && let Some(i) = DAYS.iter().position(|d| d == &up)
+      {
+        return Ok(i as u32);
       }
     }
-    let v = parse_u32(tok, field, tok)?;
-    (min..=max).contains(&v).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {field} ({min}..={max})")))
+    parse_range(tok, field, tok, min, max, field)
   }
-
+  fn parse_range(s: &str, field: &str, full: &str, min: u32, max: u32, label: &str) -> Result<u32, CronError> {
+    let v = parse_u32(s, field, full)?;
+    (min..=max).contains(&v).then_some(v).ok_or_else(|| CronError(format!("value {v} out of range for {label} ({min}..={max})")))
+  }
   fn parse_u32(s: &str, field: &str, full: &str) -> Result<u32, CronError> {
     (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())).then(|| s.parse().ok()).flatten().ok_or_else(|| CronError(format!("invalid token '{full}' in {field} field")))
   }
 
-  #[inline]
+  const fn valid_days(dim: u8) -> u32 {
+    ((1u64 << (dim as u32 + 1)) - 2) as u32
+  }
+  fn split_local(local: i64) -> (i64, u8, u8, u8) {
+    let (days, sod) = (local.div_euclid(SECS_PER_DAY), local.rem_euclid(SECS_PER_DAY) as u32);
+    (days, (sod / 3600) as u8, ((sod % 3600) / 60) as u8, (sod % 60) as u8)
+  }
+  fn rot7(dw: u8, first: u8) -> u32 {
+    u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F)
+  }
   fn dow_days(first: u8, valid: u32, dw: u8) -> u32 {
-    let r = u32::from(((dw >> first) | (dw << (7 - first))) & 0x7F);
+    let r = rot7(dw, first);
     ((r | (r << 7) | (r << 14) | (r << 21) | (r << 28)) << 1) & valid
   }
-
-  #[inline]
   fn next_bit(mask: u64, from: u8) -> Option<u8> {
     let s = if from < 64 { mask >> from } else { 0 };
     (s != 0).then(|| from + s.trailing_zeros() as u8)
   }
-
-  #[inline]
   fn compose_secs(days: i64, h: u8, m: u8, s: u8) -> Option<i64> {
     days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s))
   }
-
-  #[inline]
   fn civil_from_days(z: i64) -> (i64, u8, u8) {
     let z = z + 719_468;
     let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
@@ -461,8 +329,6 @@ pub mod cron {
     let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
     ((yoe as i64 + era * 400) + i64::from(m <= 2), m, d)
   }
-
-  #[inline]
   fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
@@ -470,14 +336,13 @@ pub mod cron {
     let doy = (153 * (if month > 2 { u64::from(month) - 3 } else { u64::from(month) + 9 }) + 2) / 5 + u64::from(day) - 1;
     era * 146_097 + (yoe * 365 + yoe / 4 - yoe / 100 + doy) as i64 - 719_468
   }
-
-  #[inline]
   const fn days_in_month(y: i64, m: u8) -> u8 {
-    match m {
-      1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
-      4 | 6 | 9 | 11 => 30,
-      2 => 28 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) as u8,
-      _ => 0,
+    if m == 2 {
+      28 + ((y % 4 == 0 && y % 100 != 0) || y % 400 == 0) as u8
+    } else if m >= 1 && m <= 12 {
+      MAX_D[(m - 1) as usize]
+    } else {
+      0
     }
   }
 }
@@ -487,50 +352,50 @@ pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_UTC_OFFSET_SECS, MIN_U
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
   use std::future::Future;
-  use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-  };
+  use std::pin::{Pin, pin};
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
   use std::time::Duration;
 
-  use cordis_core::{AbortSignal, Context, Scoped, Service};
+  use cordis_core::{Context, Scoped, Service};
   use tokio::sync::Notify;
-  use tokio::time::{Instant, MissedTickBehavior};
+  use tokio::time::{Instant, Sleep};
 
   use crate::CronSchedule;
 
-  /// Cancellable handle returned by timer scheduling methods.
-  ///
-  /// Dropping a `TimerHandle` leaves the timer running until its owning fiber
-  /// disposes; call [`TimerHandle::cancel`] or [`TimerHandle::dispose`] to stop it early.
-  #[derive(Debug, Clone)]
-  pub struct TimerHandle {
-    cancel_notify: Option<Arc<Notify>>,
-    cancelled: Arc<AtomicBool>,
-  }
+  const CRON_MAX_SLICE_MS: u64 = 30_000;
+  const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
 
-  impl TimerHandle {
-    fn cancelled() -> Self {
-      Self { cancel_notify: None, cancelled: Arc::new(AtomicBool::new(true)) }
-    }
-
-    /// Cancels the scheduled timer immediately.
-    pub fn cancel(&self) {
-      if !self.cancelled.swap(true, Ordering::AcqRel)
-        && let Some(ref notify) = self.cancel_notify
-      {
-        notify.notify_waiters();
+  #[derive(Debug, Default)]
+  struct CancelState(AtomicBool, Notify);
+  impl CancelState {
+    fn cancel(&self) {
+      if !self.0.swap(true, Ordering::AcqRel) {
+        self.1.notify_waiters();
       }
     }
+    fn is_cancelled(&self) -> bool {
+      self.0.load(Ordering::Acquire)
+    }
+  }
 
+  /// Cancellable handle returned by timer scheduling methods.
+  #[derive(Debug, Clone)]
+  pub struct TimerHandle(Option<Arc<CancelState>>);
+  impl TimerHandle {
+    /// Cancels the scheduled timer immediately.
+    pub fn cancel(&self) {
+      if let Some(s) = &self.0 {
+        s.cancel();
+      }
+    }
     /// Alias for [`TimerHandle::cancel`].
     pub fn dispose(&self) {
       self.cancel();
     }
-
     /// Returns `true` if this handle has been cancelled.
     pub fn is_cancelled(&self) -> bool {
-      self.cancelled.load(Ordering::Acquire)
+      self.0.as_ref().is_none_or(|s| s.is_cancelled())
     }
   }
 
@@ -538,128 +403,81 @@ mod runtime {
   pub trait Timers {
     /// Runs `task` once after `delay`, cancelling automatically if the fiber disposes first.
     fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle;
-
     /// Runs `task` repeatedly every `period` with non-overlapping `MissedTickBehavior::Delay`.
     fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle;
-
     /// Runs `task` on every firing instant matching `schedule`, cancelling on fiber disposal.
     fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle;
   }
 
-  fn should_stop(signal: &AbortSignal, cancelled: &AtomicBool) -> bool {
-    if signal.is_aborted() {
-      cancelled.store(true, Ordering::Release);
-      return true;
-    }
-    cancelled.load(Ordering::Acquire)
-  }
-
-  fn spawn_scoped<Fut: Future<Output = ()> + Send + 'static>(ctx: &Context, build: impl FnOnce(AbortSignal, Arc<AtomicBool>) -> Fut) -> TimerHandle {
+  fn spawn_scoped<Fut: Future<Output = ()> + Send + 'static>(ctx: &Context, build: impl FnOnce(Arc<CancelState>) -> Fut) -> TimerHandle {
     let signal = ctx.fiber().signal();
     if signal.is_aborted() {
-      return TimerHandle::cancelled();
+      return TimerHandle(None);
     }
-    let (cancelled, cancel_notify) = (Arc::new(AtomicBool::new(false)), Arc::new(Notify::new()));
-    let (task_cancelled, task_notify) = (Arc::clone(&cancelled), Arc::clone(&cancel_notify));
-    let body = build(signal.clone(), Arc::clone(&cancelled));
+    let state = Arc::new(CancelState::default());
+    let (task_state, abort_state, body) = (Arc::clone(&state), Arc::clone(&state), build(Arc::clone(&state)));
     let Ok(tracked) = ctx.fiber().task(async move {
-      let notified = task_notify.notified();
-      tokio::pin!(notified);
+      let mut notified = pin!(task_state.1.notified());
       notified.as_mut().enable();
-      if task_cancelled.load(Ordering::Acquire) {
+      if task_state.is_cancelled() {
         return;
       }
-      let (abort_tx, mut abort_rx) = tokio::sync::oneshot::channel::<()>();
-      let _abort_sub = signal.on_abort_scoped(move || {
-        let _ = abort_tx.send(());
-      });
-      tokio::select! {
-        biased;
-        () = notified => {}
-        _ = &mut abort_rx => {
-          task_cancelled.store(true, Ordering::Release);
-        }
-        () = body => {}
-      }
+      let _abort_sub = signal.on_abort_scoped(move || abort_state.cancel());
+      tokio::select! { biased; () = notified => {} () = body => {} }
     }) else {
-      return TimerHandle::cancelled();
+      return TimerHandle(None);
     };
     tokio::spawn(tracked);
-    TimerHandle { cancel_notify: Some(cancel_notify), cancelled }
+    TimerHandle(Some(state))
   }
 
-  const CRON_MAX_SLICE_MS: u64 = 30_000;
-  const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
-
-  async fn sleep_checked(start: Instant, delay: Duration) {
-    if delay <= MAX_SLEEP_CHUNK
-      && let Some(deadline) = start.checked_add(delay)
-    {
-      tokio::time::sleep_until(deadline).await;
-      return;
-    }
+  async fn sleep_checked(sleep: &mut Pin<&mut Sleep>, start: Instant, delay: Duration) {
+    let mut now = start;
     loop {
-      let now = Instant::now();
-      let remaining = delay.saturating_sub(now.saturating_duration_since(start));
-      if remaining.is_zero() {
+      let rem = delay.saturating_sub(now.saturating_duration_since(start));
+      if rem.is_zero() {
         return;
       }
-      let step = remaining.min(MAX_SLEEP_CHUNK);
-      let Some(deadline) = now.checked_add(step) else {
-        std::future::pending::<()>().await;
-        return;
+      let Some(d) = now.checked_add(rem.min(MAX_SLEEP_CHUNK)) else {
+        return std::future::pending().await;
       };
-      tokio::time::sleep_until(deadline).await;
+      sleep.as_mut().reset(d);
+      sleep.as_mut().await;
+      if delay <= MAX_SLEEP_CHUNK {
+        return;
+      }
+      now = Instant::now();
     }
-  }
-
-  fn effective_wall_ms<W: Fn() -> i64>(wall_clock: &W, os_start: std::time::Instant, tokio_start: Instant) -> i64 {
-    let tokio_elapsed = tokio_start.elapsed();
-    let os_elapsed = os_start.elapsed();
-    let virtual_lead_ms = tokio_elapsed.checked_sub(os_elapsed).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
-    wall_clock().saturating_add(virtual_lead_ms)
   }
 
   #[doc(hidden)]
-  pub fn cron_with_clock<W, F, Fut>(ctx: &Context, schedule: CronSchedule, wall_clock: W, mut task: F) -> TimerHandle
-  where
-    W: Fn() -> i64 + Send + 'static,
-    F: FnMut() -> Fut + Send + 'static,
-    Fut: Future<Output = ()> + Send + 'static,
-  {
-    let os_start = std::time::Instant::now();
-    let tokio_start = Instant::now();
-    let initial_wall_ms = wall_clock();
-    spawn_scoped(ctx, |signal, cancelled| async move {
-      let mut cursor_ms = initial_wall_ms;
-      let mut sleep = std::pin::pin!(tokio::time::sleep_until(tokio_start));
-      loop {
-        let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) else {
-          return;
-        };
-        loop {
-          let now_ms = effective_wall_ms(&wall_clock, os_start, tokio_start);
-          let remaining_ms = next_ms.saturating_sub(now_ms);
-          if remaining_ms <= 0 {
+  pub fn cron_with_clock<W: Fn() -> i64 + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
+    ctx: &Context, schedule: CronSchedule, wall_clock: W, mut task: F,
+  ) -> TimerHandle {
+    let (os_start, tokio_start, mut cursor_ms) = (std::time::Instant::now(), Instant::now(), wall_clock());
+    let now_ms = move || {
+      let lead = tokio_start.elapsed().checked_sub(os_start.elapsed()).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
+      wall_clock().saturating_add(lead)
+    };
+    spawn_scoped(ctx, |state| async move {
+      let mut sleep = pin!(tokio::time::sleep_until(tokio_start));
+      while let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) {
+        while !state.is_cancelled() {
+          let rem = next_ms.saturating_sub(now_ms());
+          if rem <= 0 {
             break;
           }
-          let slice = Duration::from_millis((remaining_ms as u64).min(CRON_MAX_SLICE_MS));
-          let Some(deadline) = Instant::now().checked_add(slice) else {
-            std::future::pending::<()>().await;
-            return;
+          let Some(d) = Instant::now().checked_add(Duration::from_millis((rem as u64).min(CRON_MAX_SLICE_MS))) else {
+            return std::future::pending().await;
           };
-          sleep.as_mut().reset(deadline);
+          sleep.as_mut().reset(d);
           sleep.as_mut().await;
-          if should_stop(&signal, &cancelled) {
-            return;
-          }
         }
-        if should_stop(&signal, &cancelled) {
+        if state.is_cancelled() {
           return;
         }
         task().await;
-        let after_ms = effective_wall_ms(&wall_clock, os_start, tokio_start);
-        cursor_ms = next_ms.max(after_ms);
+        cursor_ms = next_ms.max(now_ms());
       }
     })
   }
@@ -667,43 +485,30 @@ mod runtime {
   impl Timers for Context {
     fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
       let start = Instant::now();
-      spawn_scoped(self, |signal, cancelled| async move {
-        sleep_checked(start, delay).await;
-        if !should_stop(&signal, &cancelled) {
+      spawn_scoped(self, |state| async move {
+        let mut sleep = pin!(tokio::time::sleep_until(start));
+        sleep_checked(&mut sleep, start, delay).await;
+        if !state.is_cancelled() {
           task.await;
         }
       })
     }
-
     fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, mut task: F) -> TimerHandle {
-      let period = period.max(Duration::from_nanos(1));
-      let start = Instant::now();
-      let fast_first = (period <= MAX_SLEEP_CHUNK).then(|| start.checked_add(period)).flatten();
-      spawn_scoped(self, |signal, cancelled| async move {
-        if let Some(first) = fast_first {
-          let mut ticks = tokio::time::interval_at(first, period);
-          ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
-          loop {
-            ticks.tick().await;
-            if should_stop(&signal, &cancelled) {
-              return;
-            }
-            task().await;
+      let (period, mut next) = (period.max(Duration::from_nanos(1)), Instant::now());
+      spawn_scoped(self, |state| async move {
+        let mut sleep = pin!(tokio::time::sleep_until(next));
+        loop {
+          let deadline = next.checked_add(period);
+          sleep_checked(&mut sleep, next, period).await;
+          if state.is_cancelled() {
+            return;
           }
-        } else {
-          let mut slice_start = start;
-          loop {
-            sleep_checked(slice_start, period).await;
-            if should_stop(&signal, &cancelled) {
-              return;
-            }
-            task().await;
-            slice_start = Instant::now();
-          }
+          task().await;
+          let now = Instant::now();
+          next = deadline.filter(|&d| d.checked_add(period).is_some_and(|n| n > now)).unwrap_or(now);
         }
       })
     }
-
     fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
       cron_with_clock(self, schedule, || cordis_core::now_epoch_ms() as i64, task)
     }
@@ -712,38 +517,31 @@ mod runtime {
   /// Stateless `"std:timer"` service delegating to fiber-scoped Tokio timers.
   #[derive(Debug, Default, Clone, Copy)]
   pub struct TimerService;
-
   impl TimerService {
     /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
     pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
       ctx.after(delay, task)
     }
-
     /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
     pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, task: F) -> TimerHandle {
       ctx.every(period, task)
     }
-
     /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
     pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
       ctx.cron(schedule, task)
     }
   }
-
   impl Timers for Scoped<TimerService> {
     fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
       self.caller().after(delay, task)
     }
-
     fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle {
       self.caller().every(period, task)
     }
-
     fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
       self.caller().cron(schedule, task)
     }
   }
-
   impl Service for TimerService {
     const NAME: &'static str = "std:timer";
     type Metadata = ();
@@ -751,8 +549,7 @@ mod runtime {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub use runtime::{TimerHandle, TimerService, Timers};
-
-#[cfg(not(target_arch = "wasm32"))]
 #[doc(hidden)]
 pub use runtime::cron_with_clock;
+#[cfg(not(target_arch = "wasm32"))]
+pub use runtime::{TimerHandle, TimerService, Timers};
