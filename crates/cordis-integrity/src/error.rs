@@ -79,49 +79,27 @@ pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(
 }
 
 #[cfg(feature = "pqc")]
-#[derive(Default)]
-pub(crate) struct DecodeState {
-  pub(crate) err: Option<IntegrityError>,
-  pub(crate) ver_check: (Option<u16>, Option<u16>),
-}
-
-#[cfg(feature = "pqc")]
 std::thread_local! {
-  static DECODE_STATE: core::cell::Cell<DecodeState> = const { core::cell::Cell::new(DecodeState { err: None, ver_check: (None, None) }) };
+  static DECODE_ERR: core::cell::Cell<Option<IntegrityError>> = const { core::cell::Cell::new(None) };
 }
 
 #[cfg(feature = "pqc")]
-pub(crate) fn with_decode_state<R>(f: impl FnOnce(&mut DecodeState) -> R) -> R {
-  let mut st = DECODE_STATE.take();
-  let out = f(&mut st);
-  DECODE_STATE.set(st);
-  out
-}
-
-#[cfg(feature = "pqc")]
-pub(crate) struct DecodeGuard(DecodeState);
+pub(crate) struct DecodeGuard(Option<IntegrityError>);
 
 #[cfg(feature = "pqc")]
 impl DecodeGuard {
-  pub(crate) fn enter_with(configure: impl FnOnce(&mut DecodeState)) -> Self {
-    let prev = DECODE_STATE.take();
-    let mut next = DecodeState::default();
-    configure(&mut next);
-    DECODE_STATE.set(next);
-    Self(prev)
+  pub(crate) fn enter() -> Self {
+    Self(DECODE_ERR.replace(None))
   }
   pub(crate) fn take_err(&self) -> Option<IntegrityError> {
-    with_decode_state(|s| s.err.take())
-  }
-  pub(crate) fn take_bad_version(&self) -> Option<u16> {
-    with_decode_state(|s| s.ver_check.1.take())
+    DECODE_ERR.take()
   }
 }
 
 #[cfg(feature = "pqc")]
 impl Drop for DecodeGuard {
   fn drop(&mut self) {
-    DECODE_STATE.set(core::mem::take(&mut self.0));
+    DECODE_ERR.set(self.0.take());
   }
 }
 
@@ -129,7 +107,7 @@ impl Drop for DecodeGuard {
 pub(crate) fn record_decode_err<E: serde::de::Error>(err: IntegrityError) -> E {
   let msg = err.to_string();
   #[cfg(feature = "pqc")]
-  with_decode_state(|s| s.err = Some(err));
+  DECODE_ERR.set(Some(err));
   #[cfg(not(feature = "pqc"))]
   let _ = err;
   E::custom(msg)

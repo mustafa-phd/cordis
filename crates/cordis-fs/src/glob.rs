@@ -64,30 +64,34 @@ impl GlobMatcher {
     if t.is_empty() {
       return Ok(());
     }
-    if let Some(lit) = as_literal(t, true) {
-      if let Some(d) = lit.strip_suffix('/').filter(|d| !d.is_empty()) {
-        self.dir_literals.insert(d.to_owned());
+    match scan_glob(t, raw, true, &mut self.cost)? {
+      ScannedGlob::Invalid => {}
+      ScannedGlob::Literal(lit) => {
+        if let Some(d) = lit.strip_suffix('/').filter(|d| !d.is_empty()) {
+          self.dir_literals.insert(d.to_owned());
+        }
+        self.literals.insert(lit);
       }
-      self.literals.insert(lit);
-      return Ok(());
+      ScannedGlob::Pattern { fg, max_slashes, trail } => {
+        if fast_glob::validate(&fg).is_err() {
+          return Ok(());
+        }
+        match max_slashes {
+          Some(s) => self.max_pat_depth = self.max_pat_depth.max(s + 1),
+          None => self.unbounded_depth = true,
+        }
+        let pre = fg_globstar_prefix(&fg);
+        self.patterns.push((fg, pre, trail));
+      }
     }
-    if validate_pat(t, raw, true, &mut self.cost)? {
-      return Ok(());
-    }
-    let norm = normalize_leading(t);
-    let fg = to_fast_glob(&norm, true);
-    if fast_glob::validate(&fg).is_err() {
-      return Ok(());
-    }
-    match raw_max_slashes(&norm) {
-      Some(s) => self.max_pat_depth = self.max_pat_depth.max(s + 1),
-      None => self.unbounded_depth = true,
-    }
-    let pre = fg_globstar_prefix(&fg);
-    let trail = norm.ends_with('/') || norm.ends_with("/}");
-    self.patterns.push((fg, pre, trail));
     Ok(())
   }
+}
+
+pub(super) enum ScannedGlob {
+  Invalid,
+  Literal(String),
+  Pattern { fg: String, max_slashes: Option<usize>, trail: bool },
 }
 
 pub(super) fn fg_globstar_prefix(fg: &str) -> Option<usize> {
@@ -98,118 +102,109 @@ pub(super) fn fg_globstar_prefix(fg: &str) -> Option<usize> {
     p.len()
   })
 }
-pub(super) fn validate_pat(s: &str, orig: &str, braces: bool, cost: &mut usize) -> FsResult<bool> {
-  let (b, mut i, mut stack, mut dangling) = (s.as_bytes(), 0, Vec::<usize>::new(), false);
+
+pub(super) fn scan_glob(s: &str, orig: &str, braces: bool, cost: &mut usize) -> FsResult<ScannedGlob> {
+  if !s.as_bytes().iter().any(|&b| matches!(b, b'\\' | b'*' | b'?' | b'[') || (braces && b == b'{')) {
+    return Ok(ScannedGlob::Literal(s.to_owned()));
+  }
+  let (b, mut i, mut fg, mut lit) = (s.as_bytes(), 0, String::with_capacity(s.len() + 4), String::with_capacity(s.len()));
+  let (mut is_lit, mut dangling, mut unbounded, mut stack, mut slashes, mut trim_lead) = (true, false, false, Vec::<(usize, usize, usize, bool)>::new(), 0usize, braces);
+  if b.first() == Some(&b'!') {
+    fg.push('\\');
+  }
   while i < b.len() {
     *cost = cost.saturating_add(1);
-    match b[i] {
+    let byte = b[i];
+    if trim_lead && byte == b'/' {
+      i += 1;
+      continue;
+    }
+    let mut emit = |esc: bool, c: char| {
+      if esc {
+        fg.push('\\');
+      }
+      fg.push(c);
+      if is_lit {
+        lit.push(c);
+      }
+    };
+    match byte {
       b'\\' => match s[i + 1..].chars().next() {
-        Some(c) => i += 1 + c.len_utf8(),
-        None => (dangling, i) = (true, i + 1),
+        Some(n) => {
+          trim_lead = false;
+          emit(matches!(n, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | ',' | '!'), n);
+          i += 1 + n.len_utf8();
+        }
+        None => (dangling, is_lit, i) = (true, false, i + 1),
       },
-      b'{' if braces => (stack.push(0), i += 1).0,
+      b'{' if braces => {
+        (is_lit, i) = (false, i + 1);
+        stack.push((0, 0, 0, trim_lead));
+        fg.push('{');
+      }
+      b',' if braces && !stack.is_empty() => {
+        let top = stack.last_mut().expect("non-empty");
+        (top.1, top.2, trim_lead, i) = (top.1.max(top.2), 0, top.3, i + 1);
+        fg.push(',');
+      }
       b'}' if braces => {
-        if let Some(child) = stack.pop() {
-          let d = child + 1;
+        if let Some((child_d, max_alt, cur_alt, _)) = stack.pop() {
+          let d = child_d + 1;
           if d > MAX_BRACE_DEPTH {
             return Err(FsError::invalid_path(None, format!("brace depth > {MAX_BRACE_DEPTH} in {orig:?}")));
           }
-          stack.last_mut().into_iter().for_each(|p| *p = (*p).max(d));
+          let add = max_alt.max(cur_alt);
+          match stack.last_mut() {
+            Some(p) => (p.0, p.2) = (p.0.max(d), p.2 + add),
+            None => slashes += add,
+          }
         }
+        (trim_lead, i) = (false, i + 1);
+        fg.push('}');
+      }
+      b'{' | b'}' => {
+        (trim_lead, i) = (false, i + 1);
+        emit(true, byte as char);
+      }
+      b'*' => {
+        let (prev_ok, mut j) = (i == 0 || matches!(b[i - 1], b'/' | b'{' | b','), i);
+        (is_lit, trim_lead) = (false, false);
+        while j < b.len() && b[j] == b'*' {
+          fg.push('*');
+          j += 1;
+        }
+        *cost = cost.saturating_add(j - i - 1);
+        unbounded |= j - i == 2 && prev_ok && (j == b.len() || matches!(b[j], b'/' | b'}' | b','));
+        i = j;
+      }
+      b'?' | b'[' => {
+        (is_lit, trim_lead, i) = (false, false, i + 1);
+        fg.push(byte as char);
+      }
+      b'/' => {
+        match stack.last_mut() {
+          Some(top) => top.2 += 1,
+          None => slashes += 1,
+        }
+        emit(false, '/');
         i += 1;
       }
-      _ => i += s[i..].chars().next().map_or(1, char::len_utf8),
+      _ => {
+        let c = s[i..].chars().next().expect("valid utf8");
+        (trim_lead, i) = (false, i + c.len_utf8());
+        emit(false, c);
+      }
     }
+  }
+  if is_lit {
+    return Ok(ScannedGlob::Literal(lit));
   }
   if *cost > MAX_EXPANDED {
     return Err(FsError::invalid_path(None, format!("glob {orig:?} exceeds cap {MAX_EXPANDED}")));
   }
-  Ok(dangling)
-}
-pub(super) fn to_fast_glob(norm: &str, braces: bool) -> String {
-  let (mut out, mut cs) = (String::with_capacity(norm.len() + 4), norm.chars().peekable());
-  if cs.peek() == Some(&'!') {
-    out.push('\\');
+  if dangling {
+    return Ok(ScannedGlob::Invalid);
   }
-  while let Some(c) = cs.next() {
-    match c {
-      '\\' => {
-        if let Some(n) = cs.next() {
-          if matches!(n, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | ',' | '!') {
-            out.push('\\');
-          }
-          out.push(n);
-        }
-      }
-      '{' | '}' if !braces => (out.push('\\'), out.push(c)).0,
-      _ => out.push(c),
-    }
-  }
-  out
-}
-fn find_brace(s: &str) -> Option<(Vec<&str>, usize)> {
-  let (b, mut i, mut nest, mut start, mut alts) = (s.as_bytes(), 1, 0usize, 1, Vec::new());
-  while i < b.len() {
-    match b[i] {
-      b'\\' => i = (i + 2).min(b.len()),
-      b'{' => (nest, i) = (nest + 1, i + 1),
-      b',' if nest == 0 => (alts.push(&s[start..i]), start = i + 1, i += 1).0,
-      b'}' if nest == 0 => {
-        alts.push(&s[start..i]);
-        return Some((alts, i + 1));
-      }
-      b'}' => (nest, i) = (nest - 1, i + 1),
-      _ => i += 1,
-    }
-  }
-  None
-}
-fn normalize_leading(s: &str) -> String {
-  let t = s.trim_start_matches('/');
-  if t.starts_with('{')
-    && let Some((alts, len)) = find_brace(t)
-  {
-    return format!("{{{}}}{}", alts.into_iter().map(normalize_leading).collect::<Vec<_>>().join(","), &t[len..]);
-  }
-  t.to_owned()
-}
-fn raw_max_slashes(s: &str) -> Option<usize> {
-  let (b, mut i, mut slashes) = (s.as_bytes(), 0, 0usize);
-  while i < b.len() {
-    match b[i] {
-      b'\\' => i = (i + 2).min(b.len()),
-      b'{' => match find_brace(&s[i..]) {
-        Some((alts, len)) => (slashes += alts.into_iter().try_fold(0usize, |m, a| Some(m.max(raw_max_slashes(a)?)))?, i += len).0,
-        None => i += 1,
-      },
-      b'*' => {
-        let (ps, mut j) = (i == 0 || b[i - 1] == b'/', i);
-        while j < b.len() && b[j] == b'*' {
-          j += 1;
-        }
-        if j - i == 2 && ps && (j == b.len() || b[j] == b'/') {
-          return None;
-        }
-        i = j;
-      }
-      b'/' => (slashes, i) = (slashes + 1, i + 1),
-      _ => i += 1,
-    }
-  }
-  Some(slashes)
-}
-pub(super) fn as_literal(s: &str, braces: bool) -> Option<String> {
-  if !s.as_bytes().contains(&b'\\') {
-    return (!s.as_bytes().iter().any(|&b| matches!(b, b'*' | b'?' | b'[') || (braces && b == b'{'))).then(|| s.to_owned());
-  }
-  let (mut out, mut cs) = (String::with_capacity(s.len()), s.chars());
-  while let Some(c) = cs.next() {
-    match c {
-      '\\' => out.push(cs.next()?),
-      '*' | '?' | '[' => return None,
-      '{' if braces => return None,
-      _ => out.push(c),
-    }
-  }
-  Some(out)
+  let trail = fg.ends_with('/') || fg.ends_with("/}");
+  Ok(ScannedGlob::Pattern { fg, max_slashes: (!unbounded).then_some(slashes), trail })
 }

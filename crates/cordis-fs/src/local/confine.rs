@@ -1,4 +1,4 @@
-use std::io::{self, Read};
+use std::io;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug)]
@@ -52,13 +52,13 @@ pub fn ensure_parent(p: &Path) -> Result<(), String> {
   }
 }
 fn read_bounded_file(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-  let cap = max_bytes.saturating_add(1);
-  let hint = file.metadata().ok().map_or(0, |m| (m.len().min(cap as u64)) as usize);
-  let mut buf = Vec::with_capacity(hint);
-  file.take(cap as u64).read_to_end(&mut buf)?;
-  if buf.len() > max_bytes {
-    return Err(io::Error::new(io::ErrorKind::InvalidData, format!("file {} exceeds maximum allowed size ({max_bytes} bytes)", display_path.display())));
-  }
+  let mut buf = Vec::new();
+  cordis_integrity::safe_open::read_bounded_file_into(file, max_bytes, &mut buf).map_err(|e| match e {
+    cordis_integrity::safe_open::BoundedReadError::Io(io) => io,
+    cordis_integrity::safe_open::BoundedReadError::TooLarge(_) => {
+      io::Error::new(io::ErrorKind::InvalidData, format!("file {} exceeds maximum allowed size ({max_bytes} bytes)", display_path.display()))
+    }
+  })?;
   Ok(buf)
 }
 fn read_bounded_str(file: std::fs::File, display_path: &Path, max_bytes: usize) -> io::Result<String> {

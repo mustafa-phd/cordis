@@ -13,14 +13,13 @@ use crate::{
   entry::{clamp_range, match_version, validate_atomic_target, validate_write_opts},
   error::{denied, ensure, fserr, inv_path, not_sup},
   path::{
-    ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix,
-    rename_retry_delay_ms, resolve_path, split_parent_leaf, strip_to_dir, strip_trailing_slash, temporary_url,
+    append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix, resolve_path, retry_on_busy_async,
+    retry_temp_alloc_async, split_parent_leaf, strip_to_dir, strip_trailing_slash, temporary_url,
   },
 };
 use cordis_core::{
   Scoped, Service,
   lock::{read, write},
-  sleep_ms,
 };
 use futures_util::{StreamExt, stream};
 use mount::{Mount, MountTable};
@@ -154,18 +153,16 @@ fn append_resolved_suffix(mut base: Url, mut suf: Vec<String>, tr: bool) -> Url 
     append_encoded_segments(&base, &suf, tr)
   }
 }
-async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet, ctx: &OpContext) -> FsResult<Url> {
-  if !p.supported_ops().realpath {
-    return Ok(url.clone());
-  }
-  if let Some(res) = p.resolve_policy_url(url.clone(), ctx).await {
-    return res;
-  }
+pub(super) async fn resolve_parent_popping<F, Fut>(url: &Url, can_pop: impl Fn(&FsError) -> bool, mut resolve: F) -> FsResult<Url>
+where
+  F: FnMut(Url) -> Fut,
+  Fut: Future<Output = FsResult<Url>>,
+{
   let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
   loop {
-    match p.realpath(cur.clone(), ctx).await {
-      Ok(r) => return Ok(append_resolved_suffix(r.url, suf, tr)),
-      Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) && e.url.as_deref().is_none_or(|eu| pol.permits(eu, req)) => {
+    match resolve(cur.clone()).await {
+      Ok(base) => return Ok(append_resolved_suffix(base, suf, tr)),
+      Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) && can_pop(&e) => {
         let Some((par, leaf, _)) = split_parent_leaf(&cur) else { return Ok(append_resolved_suffix(cur, suf, tr)) };
         suf.push(leaf);
         cur = par;
@@ -173,6 +170,15 @@ async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, 
       Err(e) => return Err(e),
     }
   }
+}
+async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet, ctx: &OpContext) -> FsResult<Url> {
+  if !p.supported_ops().realpath {
+    return Ok(url.clone());
+  }
+  if let Some(res) = p.resolve_policy_url(url.clone(), ctx).await {
+    return res;
+  }
+  resolve_parent_popping(url, |e| e.url.as_deref().is_none_or(|eu| pol.permits(eu, req)), |u| async move { p.realpath(u, ctx).await.map(|r| r.url) }).await
 }
 fn redact_err_any(policy: Option<&FsPolicy>, mut err: FsError, allowed: &[(&Url, FsPermissionSet)], op: &str) -> FsError {
   let Some(pol) = policy else { return err };
@@ -217,6 +223,12 @@ async fn check_ver(prov: &dyn FsProvider, pref: &str, dest: &Url, exp: Option<&s
     Some(exp) => match_version(dest, stat_opt(dest, prov, follow, ctx).await?.as_ref(), exp, pref),
     None => Ok(()),
   }
+}
+
+macro_rules! fwd_fs_ops {
+  ($(pub async fn $name:ident(&$this:ident, $p:ident: impl Into<PathInput> $(, $arg:ident: $ty:ty)*) -> FsResult<$ret:ty> => $body:expr;)*) => {
+    $(pub async fn $name(&$this, $p: impl Into<PathInput> $(, $arg: $ty)*) -> FsResult<$ret> { $body })*
+  };
 }
 
 impl Fs {
@@ -272,17 +284,23 @@ impl Fs {
   pub async fn scope<F: FnOnce(Fs) -> Fut, Fut: Future<Output = T>, T>(&self, f: F) -> T {
     f(self.clone()).await
   }
-  pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> {
-    collect_stream(self.read_stream(&self.resolve(p)?, None, None)?).await
-  }
-  pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> {
-    Ok(decode_utf8_strip_bom(self.read_bytes(p).await?))
-  }
-  pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> {
-    self.write_file_with(p, d, WriteOptions::default()).await
-  }
-  pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> {
-    self.write_source(&self.resolve(p)?, d.into(), o).await
+  fwd_fs_ops! {
+    pub async fn read_bytes(&self, p: impl Into<PathInput>) -> FsResult<Vec<u8>> => collect_stream(self.read_stream(&self.resolve(p)?, None, None)?).await;
+    pub async fn read_text(&self, p: impl Into<PathInput>) -> FsResult<String> => Ok(decode_utf8_strip_bom(self.read_bytes(p).await?));
+    pub async fn write_file(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>) -> FsResult<WriteResult> => self.write_file_with(p, d, WriteOptions::default()).await;
+    pub async fn write_file_with(&self, p: impl Into<PathInput>, d: impl Into<WriteSource>, o: WriteOptions) -> FsResult<WriteResult> => self.write_source(&self.resolve(p)?, d.into(), o).await;
+    pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true, |p, c, ctx| p.set_permissions(c, mode, ctx)).await;
+    pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true, |p, c, ctx| p.truncate(c, len, ctx)).await;
+    pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await;
+    pub async fn mkdir(&self, p: impl Into<PathInput>) -> FsResult<()> => self.mkdir_with(p, MkdirOptions::default()).await;
+    pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> => self.mkdir_with(p, MkdirOptions { recursive: true }).await;
+    pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> => self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await;
+    pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> => self.remove_with(p, RemoveOptions::default()).await;
+    pub async fn remove_all(&self, p: impl Into<PathInput>) -> FsResult<()> => self.remove_with(p, RemoveOptions { recursive: true, force: false }).await;
+    pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> => self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await;
+    pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions::default()).await;
+    pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> => self.stat_with(p, StatOptions { follow: false }).await;
+    pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> => self.resolve_and_stat_with(p, StatOptions::default()).await;
   }
   fn read_stream(&self, u: &Url, range: Option<(Option<i64>, Option<i64>)>, im: Option<String>) -> FsResult<ByteStream> {
     let open = self.open_read(u, range, im)?;
@@ -304,24 +322,6 @@ impl Fs {
     let (m, c, ctx) = self.prep_confined(&u, req, chk, op, fl).await?;
     f(m.provider.as_ref(), c, &ctx).await.map_err(|e| self.redact_err(e, &u, req, op))
   }
-  pub async fn set_permissions(&self, p: impl Into<PathInput>, mode: u32) -> FsResult<()> {
-    self.run_op(p, FsPermissionSet::WRITE, |o| o.set_permissions, "set_permissions", true, |p, c, ctx| p.set_permissions(c, mode, ctx)).await
-  }
-  pub async fn truncate(&self, p: impl Into<PathInput>, len: u64) -> FsResult<()> {
-    self.run_op(p, FsPermissionSet::WRITE, |o| o.truncate, "truncate", true, |p, c, ctx| p.truncate(c, len, ctx)).await
-  }
-  pub async fn set_times(&self, p: impl Into<PathInput>, times: FileTimes) -> FsResult<()> {
-    self.run_op(p, FsPermissionSet::WRITE, |o| o.set_times, "set_times", true, |p, c, ctx| p.set_times(c, times, ctx)).await
-  }
-  pub async fn mkdir(&self, p: impl Into<PathInput>) -> FsResult<()> {
-    self.mkdir_with(p, MkdirOptions::default()).await
-  }
-  pub async fn mkdir_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
-    self.mkdir_with(p, MkdirOptions { recursive: true }).await
-  }
-  pub async fn mkdir_with(&self, p: impl Into<PathInput>, opts: MkdirOptions) -> FsResult<()> {
-    self.run_op(p, FsPermissionSet::WRITE, |o| o.mkdir, "mkdir", true, |p, c, ctx| p.mkdir(c, opts.recursive, ctx)).await
-  }
   pub async fn mkdtemp(&self, prefix: impl Into<PathInput>) -> FsResult<Url> {
     let pu = self.resolve(prefix)?;
     ensure(is_hierarchical(&pu), || inv_path(&pu, format!("non-hierarchical {pu}")))?;
@@ -333,25 +333,24 @@ impl Fs {
     };
     let (m, mut rp, _) = self.prep_confined(&parent, FsPermissionSet::WRITE, |o| o.mkdir, "mkdtemp", true).await?;
     ensure_trailing_slash(&mut rp);
-    for attempt in 0..ATOMIC_TEMP_ATTEMPTS {
-      let seg = format!("{leaf}{:012x}", next_temp_id());
-      let cand_req = append_encoded_segments(&parent, std::slice::from_ref(&seg), true);
-      self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp")?;
-      let cand = append_encoded_segments(&rp, std::slice::from_ref(&seg), true);
-      let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp")?);
-      match m.provider.mkdir(cand.clone(), false, &ctx).await {
-        Ok(()) => return Ok(cand),
-        Err(e) if e.code == FsErrorCode::AlreadyExists && attempt + 1 < ATOMIC_TEMP_ATTEMPTS => {}
-        Err(e) => return Err(self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp")),
-      }
-    }
-    unreachable!()
-  }
-  pub async fn remove(&self, p: impl Into<PathInput>) -> FsResult<()> {
-    self.remove_with(p, RemoveOptions::default()).await
-  }
-  pub async fn remove_all(&self, p: impl Into<PathInput>) -> FsResult<()> {
-    self.remove_with(p, RemoveOptions { recursive: true, force: false }).await
+    retry_temp_alloc_async(
+      || fserr(FsErrorCode::AlreadyExists, &parent, "failed to allocate temporary directory"),
+      || {
+        let (parent, rp, leaf, m) = (&parent, &rp, &leaf, &m);
+        async move {
+          let seg = format!("{leaf}{:012x}", next_temp_id());
+          let cand_req = append_encoded_segments(parent, std::slice::from_ref(&seg), true);
+          self.check_policy(&cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?;
+          let cand = append_encoded_segments(rp, std::slice::from_ref(&seg), true);
+          let ctx = op_ctx(conf_root(self.policy.as_deref(), &cand, &cand_req, FsPermissionSet::WRITE, "mkdtemp").map_err(|e| (e, false))?);
+          m.provider.mkdir(cand.clone(), false, &ctx).await.map(|()| cand).map_err(|e| {
+            let retry = e.code == FsErrorCode::AlreadyExists;
+            (self.redact_err(e, &cand_req, FsPermissionSet::WRITE, "mkdtemp"), retry)
+          })
+        }
+      },
+    )
+    .await
   }
   pub async fn remove_with(&self, p: impl Into<PathInput>, opts: RemoveOptions) -> FsResult<()> {
     match self.run_op(p, FsPermissionSet::WRITE, |o| o.remove, "remove", false, |p, c, ctx| p.remove(c, opts.recursive, ctx)).await {
@@ -379,9 +378,6 @@ impl Fs {
       self.check_policy(&resolve_path(target.as_str(), Some(&parent))?, FsPermissionSet::READ, "symlink")?;
     }
     m.provider.symlink(target, c, &ctx).await.map_err(|e| self.redact_err(e, &u, FsPermissionSet::WRITE, "symlink"))
-  }
-  pub async fn read_link(&self, p: impl Into<PathInput>) -> FsResult<String> {
-    self.run_op(p, FsPermissionSet::READ, |o| o.read_link, "read_link", false, |p, c, ctx| p.read_link(c, ctx)).await
   }
   pub async fn rename(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<()> {
     let (from, to) = (self.resolve(src)?, self.resolve(dest)?);
@@ -417,12 +413,6 @@ impl Fs {
     sm.require_op(|o| o.rename, "rename", &from)?;
     let (cf, ct, ctx) = self.prep_pair((&sm, &from, FsPermissionSet::WRITE), (&sm, &to, FsPermissionSet::WRITE), "rename", (false, false)).await?;
     sm.provider.rename(cf, ct, &ctx).await.map_err(|e| redact_err_any(self.policy.as_deref(), e, &[(&from, FsPermissionSet::WRITE), (&to, FsPermissionSet::WRITE)], "rename"))
-  }
-  pub async fn stat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
-    self.stat_with(p, StatOptions::default()).await
-  }
-  pub async fn lstat(&self, p: impl Into<PathInput>) -> FsResult<Stats> {
-    self.stat_with(p, StatOptions { follow: false }).await
   }
   pub async fn stat_with(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<Stats> {
     let u = self.resolve(p)?;
@@ -477,9 +467,6 @@ impl Fs {
     }
     self.reroute_watchers();
     Ok(MountGuard { fs: Some(self.clone()), prefix: key })
-  }
-  pub async fn resolve_and_stat(&self, p: impl Into<PathInput>) -> FsResult<ResolveAndStatResult> {
-    self.resolve_and_stat_with(p, StatOptions::default()).await
   }
   pub async fn resolve_and_stat_with(&self, p: impl Into<PathInput>, opts: StatOptions) -> FsResult<ResolveAndStatResult> {
     let u = self.resolve(p)?;
@@ -625,48 +612,51 @@ impl Fs {
     }
     validate_atomic_target(stats.as_ref(), url, &dest, opts.exclusive)?;
     (fwd.exclusive, fwd.mode) = (true, opts.mode.or_else(|| stats.as_ref().and_then(|s| s.mode)));
-    let (mut src_opt, mut temp, mut temp_root) = (Some(source), None, None);
-    for attempt in 0..ATOMIC_TEMP_ATTEMPTS {
-      let cand = temporary_url(&dest, None)?;
-      ensure(owns(&cand), || not_sup(url, "cannot stage in mount"))?;
-      let tr = conf_root(self.policy.as_deref(), &cand, url, FsPermissionSet::WRITE, "write")?;
-      let tr_ctx = op_ctx(tr.clone());
-      let (stream, can_retry) = match src_opt.take() {
-        Some(WriteSource::Bytes(b)) => {
-          let s = bytes_stream(b.clone());
-          src_opt = Some(WriteSource::Bytes(b));
-          (s, true)
-        }
-        Some(WriteSource::Stream(s)) => (s, false),
-        None => break,
-      };
-      match p.write(cand.clone(), stream, fwd.clone(), &tr_ctx).await {
-        Ok(_) => {
-          (temp, temp_root) = (Some(cand), tr);
-          break;
-        }
-        Err(e) if e.code == FsErrorCode::AlreadyExists && can_retry && attempt + 1 < ATOMIC_TEMP_ATTEMPTS => {}
-        Err(e) => {
-          if e.code != FsErrorCode::AlreadyExists {
-            let _ = p.remove(cand, false, &tr_ctx).await;
+    let mut src_opt = Some(source);
+    let (temp, temp_root) = retry_temp_alloc_async(
+      || fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"),
+      || {
+        let next_src = match src_opt.take() {
+          Some(WriteSource::Bytes(b)) => {
+            let s = bytes_stream(b.clone());
+            src_opt = Some(WriteSource::Bytes(b));
+            Some((s, true))
           }
-          return Err(redact(e));
+          Some(WriteSource::Stream(s)) => Some((s, false)),
+          None => None,
+        };
+        let (dest, fwd, owns, redact) = (&dest, &fwd, &owns, &redact);
+        async move {
+          let cand = temporary_url(dest, None).map_err(|e| (e, false))?;
+          ensure(owns(&cand), || not_sup(url, "cannot stage in mount")).map_err(|e| (e, false))?;
+          let tr = conf_root(self.policy.as_deref(), &cand, url, FsPermissionSet::WRITE, "write").map_err(|e| (e, false))?;
+          let tr_ctx = op_ctx(tr.clone());
+          let Some((stream, can_retry)) = next_src else { return Err((fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"), false)) };
+          match p.write(cand.clone(), stream, fwd.clone(), &tr_ctx).await {
+            Ok(_) => Ok((cand, tr)),
+            Err(e) if e.code == FsErrorCode::AlreadyExists && can_retry => Err((redact(e), true)),
+            Err(e) => {
+              if e.code != FsErrorCode::AlreadyExists {
+                let _ = p.remove(cand, false, &tr_ctx).await;
+              }
+              Err((redact(e), false))
+            }
+          }
         }
-      }
-    }
-    let temp = temp.ok_or_else(|| fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"))?;
+      },
+    )
+    .await?;
     let rename_ctx = OpContext::from_arcs(temp_root.clone(), dest_root);
-    let commit: FsResult<WriteResult> = async {
-      for r in 0..=ATOMIC_RENAME_RETRIES {
-        check_ver(p, &mount.prefix, &dest, if_match.as_deref(), false, &dest_ctx).await?;
-        match p.rename(temp.clone(), dest.clone(), &rename_ctx).await {
-          Ok(()) => return Ok(WriteResult::default()),
-          Err(e) if r < ATOMIC_RENAME_RETRIES && e.code == FsErrorCode::Busy => sleep_ms(rename_retry_delay_ms(r)).await,
-          Err(e) => return Err(e),
-        }
+    let commit = retry_on_busy_async(|| {
+      let (mount, dest, temp, if_match, dest_ctx, rename_ctx) = (&mount, &dest, &temp, &if_match, &dest_ctx, &rename_ctx);
+      async move {
+        check_ver(p, &mount.prefix, dest, if_match.as_deref(), false, dest_ctx).await.map_err(|e| (e, false))?;
+        p.rename(temp.clone(), dest.clone(), rename_ctx).await.map(|()| WriteResult::default()).map_err(|e| {
+          let busy = e.code == FsErrorCode::Busy;
+          (e, busy)
+        })
       }
-      unreachable!()
-    }
+    })
     .await;
     if commit.is_err() {
       let _ = p.remove(temp, false, &op_ctx(temp_root)).await;

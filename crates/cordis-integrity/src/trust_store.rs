@@ -349,27 +349,30 @@ impl TrustStore {
     if let Some(store) = Self::try_raw_key(bytes) {
       return Ok(store);
     }
-    let guard = DecodeGuard::enter_with(|_| {});
+    let guard = DecodeGuard::enter();
     let mut de = postcard::Deserializer::from_bytes(bytes);
-    let Ok((keys, revoked, rem)) = de_trust_keys(&mut de).and_then(|k| Ok((k, de_trust_revoked(&mut de)?, de.finalize()?))) else {
+    let Ok((keys, revoked)) = de_trust_keys(&mut de).and_then(|k| Ok((k, de_trust_revoked(&mut de)?))) else {
       return Self::decode_single_key_or_err(bytes, guard.take_err());
     };
-    if rem.is_empty() {
-      return Self::from_wire(keys, revoked, None, 0);
-    }
-    let mut de = postcard::Deserializer::from_bytes(rem);
-    let windows = de_trust_windows(&mut de).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
-    let rem = de.finalize().map_err(ser_err)?;
-    if rem.is_empty() {
-      return Self::from_wire(keys, revoked, Some(windows), 0);
-    }
-    let mut de = postcard::Deserializer::from_bytes(rem);
-    let version = u64::deserialize(&mut de).map_err(ser_err)?;
-    let rem = de.finalize().map_err(ser_err)?;
-    if !rem.is_empty() {
-      return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", rem.len())));
-    }
-    Self::from_wire(keys, revoked, Some(windows), version)
+    let mut rem = de.finalize().map_err(ser_err)?;
+    let windows = (!rem.is_empty())
+      .then(|| {
+        let mut de = postcard::Deserializer::from_bytes(rem);
+        let w = de_trust_windows(&mut de).map_err(|e| guard.take_err().unwrap_or_else(|| ser_err(e)))?;
+        rem = de.finalize().map_err(ser_err)?;
+        Ok::<_, IntegrityError>(w)
+      })
+      .transpose()?;
+    let version = if rem.is_empty() {
+      0
+    } else {
+      let (v, tail) = postcard::take_from_bytes::<u64>(rem).map_err(ser_err)?;
+      if !tail.is_empty() {
+        return Err(IntegrityError::Serialization(format!("failed to decode trust store (unexpected {} trailing byte(s))", tail.len())));
+      }
+      v
+    };
+    Self::from_wire(keys, revoked, windows, version)
   }
 
   pub fn digest(&self, domain: &[u8]) -> Blake3Hash {
@@ -461,22 +464,10 @@ fn path_io_err(path: &std::path::Path, msg: impl fmt::Display) -> IntegrityError
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_bounded_file_into(file: std::fs::File, err_path: impl Fn() -> std::path::PathBuf, max: usize, buf: &mut Vec<u8>) -> Result<(), IntegrityError> {
-  use std::io::Read as _;
-
-  let len = file.metadata().map_err(|e| path_io_err(&err_path(), e))?.len();
-  if len > max as u64 {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: usize::try_from(len).unwrap_or(usize::MAX) });
-  }
-  buf.clear();
-  let want = usize::try_from(len).unwrap_or(max).min(max);
-  if buf.capacity() < want {
-    buf.reserve(want - buf.len());
-  }
-  file.take((max as u64).saturating_add(1)).read_to_end(buf).map_err(|e| path_io_err(&err_path(), e))?;
-  if buf.len() > max {
-    return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: buf.len() });
-  }
-  Ok(())
+  crate::safe_open::read_bounded_file_into(file, max, buf).map_err(|e| match e {
+    crate::safe_open::BoundedReadError::Io(io) => path_io_err(&err_path(), io),
+    crate::safe_open::BoundedReadError::TooLarge(actual) => IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual },
+  })
 }
 
 type ValidityWindow = (Option<u64>, Option<u64>);
@@ -499,29 +490,15 @@ struct TrustStoreWire(
   u64,
 );
 
-struct SerEntries<'a>(&'a [&'a TrustStoreEntry], bool);
-impl Serialize for SerEntries<'_> {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    use serde::ser::SerializeSeq as _;
-    let mut seq = s.serialize_seq(Some(self.0.len()))?;
-    for e in self.0 {
-      if self.1 {
-        seq.serialize_element(&(e.not_before, e.expires_at))?;
-      } else {
-        seq.serialize_element(&e.key)?;
-      }
-    }
-    seq.end()
-  }
-}
-
 impl Serialize for TrustStore {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     let mut entries: Vec<&TrustStoreEntry> = self.keys.values().collect();
     entries.sort_unstable_by_key(|e| e.key.key_id());
+    let keys: Vec<&MlDsa65PublicKey> = entries.iter().map(|e| &e.key).collect();
+    let windows: Vec<ValidityWindow> = entries.iter().map(|e| (e.not_before, e.expires_at)).collect();
     let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
     revoked.sort_unstable();
-    (SerEntries(&entries, false), &revoked, SerEntries(&entries, true), self.version).serialize(s)
+    (&keys, &revoked, &windows, self.version).serialize(s)
   }
 }
 impl<'de> Deserialize<'de> for TrustStore {

@@ -1,6 +1,6 @@
 use super::{
   atomic::{commit_atomic_temp, flush_file, open_atomic_temp},
-  confinement::{ConfinedRoot, RootCache, Target, resolve_realpath_sync},
+  confinement::{ConfinedRoot, RootCache, Target, new_root_cache, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_version},
   ops::{
     CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync,
@@ -15,13 +15,13 @@ use crate::{
   entry::validate_write_opts,
   error::{ensure, fserr},
 };
-use cordis_core::lock::{read, write};
+use cordis_core::lock::lock;
 use futures_util::stream;
 use std::{
-  collections::{HashMap, VecDeque},
+  collections::VecDeque,
   io::{Seek, SeekFrom, Write},
   path::PathBuf,
-  sync::{Arc, RwLock},
+  sync::Arc,
 };
 use url::Url;
 
@@ -31,12 +31,12 @@ pub struct LocalFs {
 }
 impl std::fmt::Debug for LocalFs {
   fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.debug_struct("LocalFs").field("cached_roots", &read(&self.roots).len()).finish()
+    f.debug_struct("LocalFs").field("cached_roots", &lock(&self.roots).len()).finish()
   }
 }
 impl Default for LocalFs {
   fn default() -> Self {
-    Self { roots: Arc::new(RwLock::new(HashMap::new())) }
+    Self { roots: Arc::new(new_root_cache()) }
   }
 }
 impl LocalFs {
@@ -191,7 +191,7 @@ impl FsProvider for LocalFs {
     self.run(url, ctx, false, move |e, t, ctx, r, u| {
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
       target.require_dir_if(t, &u, Op::Mut)?;
-      target.retry_io(true, t, &u, false, |tg| tg.set_permissions(mode))?.map_err(|er| target.map_err(er, &u, Op::Mut))
+      target.run_io(true, t, &u, Op::Mut, false, |tg| tg.set_permissions(mode))
     })
   }
   fn truncate(&self, url: Url, len: u64, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
@@ -210,7 +210,7 @@ impl FsProvider for LocalFs {
       }
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::Mut, false, false)?;
       let spec = if cfg!(windows) { SafeOpenOptions { write: true, ..Default::default() } } else { SafeOpenOptions::read_only() };
-      let file = target.retry_io(true, t, &u, false, |tg| tg.open_file(spec))?.map_err(|er| target.map_err(er, &u, Op::Mut))?;
+      let file = target.run_io(true, t, &u, Op::Mut, false, |tg| tg.open_file(spec))?;
       let meta = file.metadata().map_err(|er| target.map_err(er, &u, Op::Mut))?;
       ensure(!(t && !meta.is_dir()), || not_dir(&u))?;
       ensure(meta.is_file() || meta.is_dir(), || fserr(FsErrorCode::NotSupported, &u, "non-regular file"))?;
@@ -238,15 +238,14 @@ impl FsProvider for LocalFs {
   fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(url, ctx, false, move |e, t, ctx, r, u| {
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::DirMut, true, false)?;
-      let st = target.retry_io(false, false, &u, false, |tg| tg.stat_raw(false))?.map_err(|er| target.map_err(er, &u, Op::DirMut))?;
+      let st = target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.stat_raw(false))?;
       ensure_dir_stats(&st, t, &u)?;
       let is_dir = st.entry_type == EntryType::Directory;
-      target.retry_io(false, false, &u, false, |tg| tg.remove(is_dir, recursive))?.map_err(|er| target.map_err(er, &u, Op::DirMut))?;
+      target.run_io(false, false, &u, Op::DirMut, false, |tg| tg.remove(is_dir, recursive))?;
       if let Some(rp) = ctx.primary_root()
         && e == rp
-        && read(&r).contains_key(rp)
       {
-        write(&r).remove(rp);
+        lock(&r).remove(rp);
       }
       Ok(())
     })
@@ -262,7 +261,7 @@ impl FsProvider for LocalFs {
         let entry = to_entry(&p);
         let mut target = Target::open(&entry, ctx.primary_root(), Some(&r), &url, Op::Other, false, false)?;
         let is_conf = target.confined;
-        let mut iter = target.retry_io(true, true, &url, false, Target::read_dir)?.map_err(|e| target.map_err(e, &url, Op::Other))?;
+        let mut iter = target.run_io(true, true, &url, Op::Other, false, Target::read_dir)?;
         let (batch, done) = read_dir_batch(&mut iter, is_conf, &url, READDIR_BATCH);
         Ok((batch, (!done).then_some((iter, is_conf)), url))
       })

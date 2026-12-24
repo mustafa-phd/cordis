@@ -5,7 +5,7 @@ use serde::de::{self, Visitor};
 use serde::{Deserialize, Serialize};
 
 use crate::codec::encode_postcard;
-use crate::envelope::SignedEnvelope;
+use crate::envelope::{SignedEnvelope, SignedEnvelopeRef};
 use crate::error::{IntegrityError, check_version, record_decode_err, ser_err};
 use crate::hash::{Blake3Hash, Blake3Hasher};
 use crate::ledger::IntegrityLedger;
@@ -59,15 +59,6 @@ struct CheckpointBody {
   head_hash: Blake3Hash,
 }
 
-#[derive(Serialize)]
-#[serde(rename = "SignedEnvelope")]
-struct CheckpointWire<'a> {
-  version: u16,
-  key_id: &'a Blake3Hash,
-  body: CheckpointBodyWire<'a>,
-  signature: &'a MlDsa65Signature,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerCheckpoint {
   pub version: u16,
@@ -88,6 +79,25 @@ impl<'de> Deserialize<'de> for LedgerCheckpoint {
     SignedEnvelope::<CheckpointBody>::deserialize(d).map(Self::from_envelope)
   }
 }
+
+macro_rules! fwd_cp_methods {
+  ($($(#[$meta:meta])* $vis:vis fn $name:ident(&$this:ident $(, $arg:ident: $ty:ty)*) -> $ret:ty => $body:expr;)*) => {
+    $($(#[$meta])* $vis fn $name(&$this $(, $arg: $ty)*) -> $ret { $body })*
+  };
+}
+macro_rules! fwd_trust_variants {
+  ($base:ident, $orig_fn:ident, $ts:ident, $ts_at:ident, $orig_ts:ident, $orig_ts_at:ident, ($($p:ident: $pt:ty),*), ($($cp:ident),*), $call:expr) => {
+    pub fn $base(&self, $($p: $pt,)* pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> { self.$orig_fn($($p,)* DEFAULT_LEDGER_ORIGIN, pk) }
+    pub fn $ts(&self, $($p: $pt,)* store: &TrustStore) -> Result<(), IntegrityError> { self.$orig_ts_at($($p,)* DEFAULT_LEDGER_ORIGIN, store, current_unix_secs(stringify!($ts_at))?) }
+    pub fn $ts_at(&self, $($p: $pt,)* store: &TrustStore, now: u64) -> Result<(), IntegrityError> { self.$orig_ts_at($($p,)* DEFAULT_LEDGER_ORIGIN, store, now) }
+    pub fn $orig_ts(&self, $($p: $pt,)* origin: &str, store: &TrustStore) -> Result<(), IntegrityError> { self.$orig_ts_at($($p,)* origin, store, current_unix_secs(stringify!($orig_ts_at))?) }
+    pub fn $orig_ts_at(&self, $($p: $pt,)* origin: &str, store: &TrustStore, now: u64) -> Result<(), IntegrityError> {
+      $($cp.check_origin(origin)?;)*
+      $call(self, $($p,)* origin, store, now)
+    }
+  };
+}
+
 impl LedgerCheckpoint {
   pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
     Self::signing_payload_for_origin(v, DEFAULT_LEDGER_ORIGIN, n, head, key_id)
@@ -97,8 +107,8 @@ impl LedgerCheckpoint {
     h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(origin.as_bytes());
     h.finalize()
   }
-  fn as_wire(&self) -> CheckpointWire<'_> {
-    CheckpointWire {
+  fn as_wire(&self) -> SignedEnvelopeRef<'_, CheckpointBodyWire<'_>> {
+    SignedEnvelopeRef {
       version: self.version,
       key_id: &self.key_id,
       body: CheckpointBodyWire { origin: &self.origin, entry_count: self.entry_count, head_hash: &self.head_hash },
@@ -136,54 +146,19 @@ impl LedgerCheckpoint {
     }
     self.verify_with_resolved(pk)
   }
-  pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.check_origin(expected_origin)?;
-    self.verify_signature(pk)
-  }
-  pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_signature_with_trust_store_at(store, current_unix_secs("verify_signature_with_trust_store_at")?)
-  }
   pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
     check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     self.verify_with_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?)
   }
-  pub fn verify_signature_for_origin_with_trust_store(&self, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_signature_for_origin_with_trust_store_at(expected_origin, store, current_unix_secs("verify_signature_for_origin_with_trust_store_at")?)
-  }
-  pub fn verify_signature_for_origin_with_trust_store_at(&self, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    self.check_origin(expected_origin)?;
-    self.verify_signature_with_trust_store_at(store, now_unix_secs)
+  fwd_cp_methods! {
+    pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> => { self.check_origin(expected_origin)?; self.verify_signature(pk) };
+    pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> => self.verify_signature_with_trust_store_at(store, current_unix_secs("verify_signature_with_trust_store_at")?);
+    pub fn verify_signature_for_origin_with_trust_store(&self, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> => self.verify_signature_for_origin_with_trust_store_at(expected_origin, store, current_unix_secs("verify_signature_for_origin_with_trust_store_at")?);
+    pub fn verify_signature_for_origin_with_trust_store_at(&self, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> => { self.check_origin(expected_origin)?; self.verify_signature_with_trust_store_at(store, now_unix_secs) };
   }
 }
 
 impl IntegrityLedger {
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-    self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, false)
-  }
-  pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-    self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, true)
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn sign_checkpoint_for_origin(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
-    self.build_cp(sk, origin, false)
-  }
-  pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
-    self.build_cp(sk, origin, true)
-  }
-  pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_with_trust_store_at")?)
-  }
-  pub fn verify_checkpoint_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
-  }
-  pub fn verify_checkpoint_for_origin_with_trust_store(&self, checkpoint: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, expected_origin, store, current_unix_secs("verify_checkpoint_for_origin_with_trust_store_at")?)
-  }
-  pub fn verify_checkpoint_for_origin_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    checkpoint.check_origin(expected_origin)?;
-    self.verify_checkpoint_for_origin(checkpoint, expected_origin, store.resolve_key_at(&checkpoint.key_id, now_unix_secs)?)
-  }
   fn build_cp(&self, sk: &MlDsa65SecretKey, origin: &str, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
     validate_origin(origin)?;
     self.ensure_verified()?;
@@ -196,9 +171,6 @@ impl IntegrityLedger {
       deterministic,
     )
     .map(LedgerCheckpoint::from_envelope)
-  }
-  pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_for_origin(cp, DEFAULT_LEDGER_ORIGIN, pk)
   }
   pub fn verify_checkpoint_for_origin(&self, cp: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
@@ -217,27 +189,11 @@ impl IntegrityLedger {
     self.ensure_verified()?;
     cp.verify_with_resolved(pk)
   }
-  pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.verify_extends_checkpoint_for_origin(earlier, DEFAULT_LEDGER_ORIGIN, pk)
-  }
   pub fn verify_extends_checkpoint_for_origin(&self, earlier: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
     check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
     earlier.check_origin(expected_origin)?;
     self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
     earlier.verify_signature(pk)
-  }
-  pub fn verify_extends_checkpoint_with_trust_store(&self, earlier: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_extends_checkpoint_with_trust_store_at")?)
-  }
-  pub fn verify_extends_checkpoint_with_trust_store_at(&self, earlier: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
-  }
-  pub fn verify_extends_checkpoint_for_origin_with_trust_store(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, expected_origin, store, current_unix_secs("verify_extends_checkpoint_for_origin_with_trust_store_at")?)
-  }
-  pub fn verify_extends_checkpoint_for_origin_with_trust_store_at(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    earlier.check_origin(expected_origin)?;
-    self.verify_extends_checkpoint_for_origin(earlier, expected_origin, store.resolve_key_at(&earlier.key_id, now_unix_secs)?)
   }
   fn verify_continuity_with_keys(
     &self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey, expected_origin: &str,
@@ -257,28 +213,29 @@ impl IntegrityLedger {
     earlier.verify_signature(earlier_pk)?;
     newer.verify_signature(newer_pk)
   }
-  pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.verify_continuity_with_keys(earlier, pk, newer, pk, DEFAULT_LEDGER_ORIGIN)
+  fwd_cp_methods! {
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, false);
+    pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_checkpoint_for_origin(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, origin, false);
+    pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> => self.build_cp(sk, origin, true);
+    pub fn verify_checkpoint_continuity_for_origin(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> => self.verify_continuity_with_keys(earlier, pk, newer, pk, expected_origin);
   }
-  pub fn verify_checkpoint_continuity_for_origin(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-    self.verify_continuity_with_keys(earlier, pk, newer, pk, expected_origin)
-  }
-  pub fn verify_checkpoint_continuity_with_trust_store(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_continuity_with_trust_store_at")?)
-  }
-  pub fn verify_checkpoint_continuity_with_trust_store_at(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
-  }
-  pub fn verify_checkpoint_continuity_for_origin_with_trust_store(
-    &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore,
-  ) -> Result<(), IntegrityError> {
-    self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, expected_origin, store, current_unix_secs("verify_checkpoint_continuity_for_origin_with_trust_store_at")?)
-  }
-  pub fn verify_checkpoint_continuity_for_origin_with_trust_store_at(
-    &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64,
-  ) -> Result<(), IntegrityError> {
-    earlier.check_origin(expected_origin)?;
-    newer.check_origin(expected_origin)?;
-    self.verify_continuity_with_keys(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?, newer, store.resolve_key_at(&newer.key_id, now_unix_secs)?, expected_origin)
-  }
+  fwd_trust_variants!(
+    verify_checkpoint, verify_checkpoint_for_origin, verify_checkpoint_with_trust_store, verify_checkpoint_with_trust_store_at,
+    verify_checkpoint_for_origin_with_trust_store, verify_checkpoint_for_origin_with_trust_store_at,
+    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_checkpoint_for_origin(cp, o, st.resolve_key_at(&cp.key_id, now)?)
+  );
+  fwd_trust_variants!(
+    verify_extends_checkpoint, verify_extends_checkpoint_for_origin, verify_extends_checkpoint_with_trust_store, verify_extends_checkpoint_with_trust_store_at,
+    verify_extends_checkpoint_for_origin_with_trust_store, verify_extends_checkpoint_for_origin_with_trust_store_at,
+    (cp: &LedgerCheckpoint), (cp), |s: &Self, cp: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_extends_checkpoint_for_origin(cp, o, st.resolve_key_at(&cp.key_id, now)?)
+  );
+  fwd_trust_variants!(
+    verify_checkpoint_continuity, verify_checkpoint_continuity_for_origin, verify_checkpoint_continuity_with_trust_store, verify_checkpoint_continuity_with_trust_store_at,
+    verify_checkpoint_continuity_for_origin_with_trust_store, verify_checkpoint_continuity_for_origin_with_trust_store_at,
+    (a: &LedgerCheckpoint, b: &LedgerCheckpoint), (a, b),
+    |s: &Self, a: &LedgerCheckpoint, b: &LedgerCheckpoint, o, st: &TrustStore, now| s.verify_continuity_with_keys(a, st.resolve_key_at(&a.key_id, now)?, b, st.resolve_key_at(&b.key_id, now)?, o)
+  );
 }

@@ -49,6 +49,48 @@ pub(crate) fn strip_to_dir(url: &mut Url) {
 pub(crate) fn rename_retry_delay_ms(attempt: usize) -> u64 {
   20 * (attempt as u64 + 1)
 }
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) fn retry_temp_alloc<T, E>(exhausted: impl FnOnce() -> E, mut f: impl FnMut() -> Result<T, (E, bool)>) -> Result<T, E> {
+  for a in 0..ATOMIC_TEMP_ATTEMPTS {
+    match f() {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if a + 1 < ATOMIC_TEMP_ATTEMPTS => {}
+      Err((e, _)) => return Err(e),
+    }
+  }
+  Err(exhausted())
+}
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
+pub(crate) fn retry_on_busy<T, E>(mut f: impl FnMut() -> Result<T, (E, bool)>, mut wait: impl FnMut(u64)) -> Result<T, E> {
+  for r in 0..=ATOMIC_RENAME_RETRIES {
+    match f() {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if r < ATOMIC_RENAME_RETRIES => wait(rename_retry_delay_ms(r)),
+      Err((e, _)) => return Err(e),
+    }
+  }
+  unreachable!()
+}
+pub(crate) async fn retry_temp_alloc_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(exhausted: impl FnOnce() -> E, mut f: impl FnMut() -> Fut) -> Result<T, E> {
+  for a in 0..ATOMIC_TEMP_ATTEMPTS {
+    match f().await {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if a + 1 < ATOMIC_TEMP_ATTEMPTS => {}
+      Err((e, _)) => return Err(e),
+    }
+  }
+  Err(exhausted())
+}
+pub(crate) async fn retry_on_busy_async<T, E, Fut: std::future::Future<Output = Result<T, (E, bool)>>>(mut f: impl FnMut() -> Fut) -> Result<T, E> {
+  for r in 0..=ATOMIC_RENAME_RETRIES {
+    match f().await {
+      Ok(v) => return Ok(v),
+      Err((_, true)) if r < ATOMIC_RENAME_RETRIES => cordis_core::sleep_ms(rename_retry_delay_ms(r)).await,
+      Err((e, _)) => return Err(e),
+    }
+  }
+  unreachable!()
+}
 pub(crate) fn next_temp_id() -> u64 {
   let mut h = RandomState::new().build_hasher();
   h.write_u64(TEMP_COUNTER.fetch_add(1, Ordering::Relaxed));

@@ -161,37 +161,122 @@ pub(super) fn url_segments(url: &str) -> Option<(&str, &str, &str)> {
 pub(super) fn trie_segs<'a>(root_seg: &'a str, tail: &'a str) -> impl Iterator<Item = &'a str> {
   (!root_seg.is_empty()).then_some(root_seg).into_iter().chain((!tail.is_empty()).then(|| tail.split('/')).into_iter().flatten())
 }
+#[derive(Debug, Clone)]
+struct TrieNode<T> {
+  value: Option<T>,
+  children: HashMap<String, TrieNode<T>>,
+}
+impl<T> Default for TrieNode<T> {
+  fn default() -> Self {
+    Self { value: None, children: HashMap::new() }
+  }
+}
+impl<T> TrieNode<T> {
+  fn remove_path(&mut self, segs: &[&str]) -> bool {
+    match segs.split_first() {
+      None => self.value = None,
+      Some((&first, rest)) => {
+        if let Some(child) = self.children.get_mut(first)
+          && child.remove_path(rest)
+        {
+          self.children.remove(first);
+        }
+      }
+    }
+    self.value.is_none() && self.children.is_empty()
+  }
+}
+#[derive(Debug, Clone)]
+pub(crate) struct UrlPrefixTrie<T> {
+  pub(crate) catch_all: Option<T>,
+  pub(crate) schemes: HashMap<String, T>,
+  prefixes: HashMap<String, TrieNode<T>>,
+}
+impl<T> Default for UrlPrefixTrie<T> {
+  fn default() -> Self {
+    Self { catch_all: None, schemes: HashMap::new(), prefixes: HashMap::new() }
+  }
+}
+impl<T> UrlPrefixTrie<T> {
+  pub(crate) fn get_or_insert_with(&mut self, prefix: &str, init: impl FnOnce() -> T) -> Option<&mut T> {
+    if prefix.is_empty() {
+      return Some(self.catch_all.get_or_insert_with(init));
+    }
+    if let Some(sc) = prefix.strip_suffix(':') {
+      return Some(self.schemes.entry(sc.to_owned()).or_insert_with(init));
+    }
+    let (sc, root_seg, tail) = url_segments(prefix)?;
+    Some(trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default()).value.get_or_insert_with(init))
+  }
+  pub(crate) fn insert_unique(&mut self, prefix: &str, value: T) -> Result<(), Option<&T>> {
+    let slot = if prefix.is_empty() {
+      &mut self.catch_all
+    } else if let Some(sc) = prefix.strip_suffix(':') {
+      return match self.schemes.entry(sc.to_owned()) {
+        std::collections::hash_map::Entry::Occupied(e) => Err(Some(e.into_mut())),
+        std::collections::hash_map::Entry::Vacant(e) => {
+          e.insert(value);
+          Ok(())
+        }
+      };
+    } else {
+      let Some((sc, root_seg, tail)) = url_segments(prefix) else { return Err(None) };
+      &mut trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default()).value
+    };
+    if slot.is_some() {
+      return Err(slot.as_ref());
+    }
+    *slot = Some(value);
+    Ok(())
+  }
+  pub(crate) fn remove(&mut self, prefix: &str) {
+    if prefix.is_empty() {
+      self.catch_all = None;
+    } else if let Some(sc) = prefix.strip_suffix(':') {
+      self.schemes.remove(sc);
+    } else if let Some((sc, root_seg, tail)) = url_segments(prefix)
+      && self.prefixes.get_mut(sc).is_some_and(|r| r.remove_path(&trie_segs(root_seg, tail).collect::<Vec<_>>()))
+    {
+      self.prefixes.remove(sc);
+    }
+  }
+  pub(crate) fn walk_prefixes<'a>(&'a self, sc: &str, url: &str, mut visit: impl FnMut(&'a T) -> bool) {
+    let (Some(mut node), Some((_, root_seg, tail))) = (self.prefixes.get(sc), url_segments(url)) else { return };
+    if node.value.as_ref().is_some_and(&mut visit) {
+      return;
+    }
+    for seg in trie_segs(root_seg, tail) {
+      let Some(next) = node.children.get(seg) else { break };
+      node = next;
+      if node.value.as_ref().is_some_and(&mut visit) {
+        return;
+      }
+    }
+  }
+}
+
 #[derive(Debug, Clone, Default)]
-struct PolicyNode {
+struct PolicyEntry {
   perms: FsPermissionSet,
   prefix_url: Option<Url>,
   #[cfg(not(target_arch = "wasm32"))]
   prefix_path: Option<std::sync::Arc<std::path::Path>>,
-  children: HashMap<String, PolicyNode>,
 }
 #[derive(Debug, Clone, Default)]
-struct PolicyIndex {
-  catch_all: FsPermissionSet,
-  schemes: HashMap<String, FsPermissionSet>,
-  prefixes: HashMap<String, PolicyNode>,
-}
+struct PolicyIndex(UrlPrefixTrie<PolicyEntry>);
 impl PolicyIndex {
   fn insert(&mut self, prefix: &str, perms: FsPermissionSet, store_key: bool) {
     if perms.is_empty() {
       return;
     }
-    if prefix.is_empty() {
-      self.catch_all |= perms;
-    } else if let Some(sc) = prefix.strip_suffix(':') {
-      *self.schemes.entry(sc.to_owned()).or_insert(FsPermissionSet::NONE) |= perms;
-    } else if let Some((sc, root_seg, tail)) = url_segments(prefix) {
-      let node = trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default());
-      node.perms |= perms;
-      if store_key && node.prefix_url.is_none() {
-        node.prefix_url = Url::parse(trim_prefix_key(prefix)).ok();
+    let is_prefix = !prefix.is_empty() && !prefix.ends_with(':');
+    if let Some(entry) = self.0.get_or_insert_with(prefix, PolicyEntry::default) {
+      entry.perms |= perms;
+      if is_prefix && store_key && entry.prefix_url.is_none() {
+        entry.prefix_url = Url::parse(trim_prefix_key(prefix)).ok();
         #[cfg(not(target_arch = "wasm32"))]
         {
-          node.prefix_path = node.prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
+          entry.prefix_path = entry.prefix_url.as_ref().filter(|u| u.scheme() == "file").and_then(|u| u.to_file_path().ok()).map(|p| std::sync::Arc::from(p.into_boxed_path()));
         }
       }
     }
@@ -202,36 +287,36 @@ impl PolicyIndex {
     idx
   }
   fn base_perms(&self, sc: &str) -> FsPermissionSet {
-    self.catch_all | self.schemes.get(sc).copied().unwrap_or(FsPermissionSet::NONE)
+    self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) | self.0.schemes.get(sc).map_or(FsPermissionSet::NONE, |e| e.perms)
   }
   fn ancestors_perms(&self, prefix: &str) -> FsPermissionSet {
     if prefix.is_empty() {
-      return self.catch_all;
+      return self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms);
     }
     if let Some(sc) = prefix.strip_suffix(':') {
       return self.base_perms(sc);
     }
-    let Some((sc, root_seg, tail)) = url_segments(prefix) else { return self.catch_all };
+    let Some((sc, _, _)) = url_segments(prefix) else { return self.0.catch_all.as_ref().map_or(FsPermissionSet::NONE, |e| e.perms) };
     let mut g = self.base_perms(sc);
-    let Some(mut node) = self.prefixes.get(sc) else { return g };
-    for seg in trie_segs(root_seg, tail) {
-      let Some(next) = node.children.get(seg) else { break };
-      (node, g) = (next, g | next.perms);
-    }
+    self.0.walk_prefixes(sc, prefix, |e| {
+      g |= e.perms;
+      false
+    });
     g
   }
-  fn match_trie(&self, url: &Url, req: FsPermissionSet) -> Option<&PolicyNode> {
-    let (mut g, mut node, (_, root_seg, tail)) = (self.base_perms(url.scheme()), self.prefixes.get(url.scheme())?, url_segments(url.as_str())?);
-    for seg in trie_segs(root_seg, tail) {
-      node = node.children.get(seg)?;
-      if !node.perms.is_empty() && node.prefix_url.is_some() {
-        g |= node.perms;
+  fn match_trie(&self, url: &Url, req: FsPermissionSet) -> Option<&PolicyEntry> {
+    let (mut g, mut hit) = (self.base_perms(url.scheme()), None);
+    self.0.walk_prefixes(url.scheme(), url.as_str(), |e| {
+      if !e.perms.is_empty() && e.prefix_url.is_some() {
+        g |= e.perms;
         if g.contains(req) {
-          return Some(node);
+          hit = Some(e);
+          return true;
         }
       }
-    }
-    None
+      false
+    });
+    hit
   }
 }
 #[derive(Debug, Clone)]

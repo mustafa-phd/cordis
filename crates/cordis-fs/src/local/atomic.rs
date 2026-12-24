@@ -8,7 +8,7 @@ use crate::{
   FsError, FsErrorCode, FsResult, Stats, WriteOptions,
   entry::{match_version, validate_atomic_target},
   error::{ensure, fserr},
-  path::{ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, next_temp_name, rename_retry_delay_ms},
+  path::{next_temp_name, retry_on_busy, retry_temp_alloc},
 };
 #[cfg(unix)]
 use cap_std::fs::MetadataExt as CapMetadataExt;
@@ -108,16 +108,19 @@ pub(super) fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&
   validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
   let target_mode = opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode));
   let cap_o = SafeOpenOptions { mode: target_mode, ..SafeOpenOptions::write_create_new() }.to_cap_options(false);
-  let (temp_name, f) = (0..ATOMIC_TEMP_ATTEMPTS)
-    .find_map(|a| {
+  let (temp_name, f) = retry_temp_alloc(
+    || fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"),
+    || {
       let name = next_temp_name(&leaf.to_string_lossy());
       match parent_handle.open_with(&name, &cap_o) {
-        Ok(f) => Some(Ok((name, f.into_std()))),
-        Err(e) if e.kind() == ErrorKind::AlreadyExists && a + 1 < ATOMIC_TEMP_ATTEMPTS => None,
-        Err(e) => Some(Err(err_for(is_conf, e, url, Op::Mut))),
+        Ok(f) => Ok((name, f.into_std())),
+        Err(e) => {
+          let retry = e.kind() == ErrorKind::AlreadyExists;
+          Err((err_for(is_conf, e, url, Op::Mut), retry))
+        }
       }
-    })
-    .ok_or_else(|| fserr(FsErrorCode::AlreadyExists, url, "failed to allocate temporary file"))??;
+    },
+  )?;
   let guard = Arc::new(TempFileGuard { parent: parent_handle, temp_name, committed: AtomicBool::new(false) });
   let gf = GuardedFile { file: f, _guard: Arc::clone(&guard) };
   #[cfg(unix)]
@@ -146,15 +149,17 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
     target.guard.committed.store(true, Ordering::Release);
     return Ok(());
   }
-  for r in 0..=ATOMIC_RENAME_RETRIES {
-    match pdir.rename(&target.guard.temp_name, pdir, &target.leaf) {
+  retry_on_busy(
+    || match pdir.rename(&target.guard.temp_name, pdir, &target.leaf) {
       Ok(()) => {
         target.guard.committed.store(true, Ordering::Release);
-        return Ok(());
+        Ok(())
       }
-      Err(e) if r < ATOMIC_RENAME_RETRIES && classify_io(&e, Op::DirMut) == FsErrorCode::Busy => std::thread::sleep(std::time::Duration::from_millis(rename_retry_delay_ms(r))),
-      Err(e) => return Err(err_for(target.is_conf, e, url, Op::DirMut)),
-    }
-  }
-  unreachable!()
+      Err(e) => {
+        let retry = classify_io(&e, Op::DirMut) == FsErrorCode::Busy;
+        Err((err_for(target.is_conf, e, url, Op::DirMut), retry))
+      }
+    },
+    |ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+  )
 }

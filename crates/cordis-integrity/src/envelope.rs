@@ -1,8 +1,8 @@
-use serde::de::{self, DeserializeOwned};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard};
-use crate::error::{DecodeGuard, IntegrityError, check_version, map_decode_err, ser_err, version_err, with_decode_state};
+use crate::error::{DecodeGuard, IntegrityError, check_version, map_decode_err, ser_err, version_err};
 use crate::hash::Blake3Hash;
 use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, current_unix_secs, sign_digest};
 use crate::trust_store::TrustStore;
@@ -16,29 +16,14 @@ pub struct SignedEnvelope<B> {
   pub signature: MlDsa65Signature,
 }
 
-fn de_checked_version<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u16, D::Error> {
-  let v = u16::deserialize(d)?;
-  let mismatch = with_decode_state(|s| {
-    if s.ver_check.0.is_some_and(|exp| v != exp) {
-      s.ver_check.1 = Some(v);
-      true
-    } else {
-      false
-    }
-  });
-  if mismatch {
-    return Err(de::Error::custom("unsupported envelope version"));
-  }
-  Ok(v)
-}
-
-#[derive(Deserialize)]
-struct VersionedEnvelope<B> {
-  #[serde(deserialize_with = "de_checked_version")]
-  version: u16,
-  key_id: Blake3Hash,
-  body: B,
-  signature: MlDsa65Signature,
+#[cfg(feature = "ledger")]
+#[derive(Serialize)]
+#[serde(rename = "SignedEnvelope")]
+pub(crate) struct SignedEnvelopeRef<'a, B> {
+  pub version: u16,
+  pub key_id: &'a Blake3Hash,
+  pub body: B,
+  pub signature: &'a MlDsa65Signature,
 }
 
 impl<B> SignedEnvelope<B> {
@@ -94,10 +79,15 @@ impl<B: DeserializeOwned> SignedEnvelope<B> {
     Self::from_postcard_with_max_bytes(bytes, DEFAULT_MAX_POSTCARD_BYTES, expected_version, label)
   }
   pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
-    let guard = DecodeGuard::enter_with(|s| s.ver_check = (Some(expected_version), None));
-    let env = decode_postcard_with_limits::<VersionedEnvelope<B>>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| {
-      if let Some(actual) = guard.take_bad_version() { version_err(actual, expected_version, label) } else { guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)) }
-    })?;
-    Ok(Self { version: env.version, key_id: env.key_id, body: env.body, signature: env.signature })
+    if bytes.len() > max_bytes {
+      return Err(IntegrityError::LimitExceeded { kind: "postcard bytes", limit: max_bytes, actual: bytes.len() });
+    }
+    if let Ok((actual, _)) = postcard::take_from_bytes::<u16>(bytes)
+      && actual != expected_version
+    {
+      return Err(version_err(actual, expected_version, label));
+    }
+    let guard = DecodeGuard::enter();
+    decode_postcard_with_limits::<Self>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)))
   }
 }

@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:cap-std", "dep:libc", "dep:notify", "dep:tokio"]
+local = ["dep:cap-std", "dep:cordis-integrity", "dep:libc", "dep:notify", "dep:tokio"]
 memory = []
 
 [dependencies]
@@ -22,6 +22,7 @@ url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-std = { workspace = true, optional = true }
+cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["safe-open"], optional = true }
 notify = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt"], optional = true }
 
