@@ -947,6 +947,79 @@ async fn event_subscriber_grouping_rollback_and_fiber_disposal() {
 }
 
 #[test]
+fn per_topic_snapshot_isolation_and_concurrent_churn() {
+  struct ChurnA;
+  impl EventKey for ChurnA {
+    const NAME: &'static str = "churn.a";
+    type Mode = SyncMode;
+    type Payload = i32;
+    type Output = ();
+  }
+  struct ChurnB;
+  impl EventKey for ChurnB {
+    const NAME: &'static str = "churn.b";
+    type Mode = SyncMode;
+    type Payload = i32;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hits = Arc::new(AtomicUsize::new(0));
+  let h = Arc::clone(&hits);
+  let d_ping = root
+    .on_default::<Ping, _>(move |_| {
+      h.fetch_add(1, Ordering::Relaxed);
+      Ok(())
+    })
+    .unwrap();
+
+  let barrier = Arc::new(std::sync::Barrier::new(6));
+  std::thread::scope(|s| {
+    for _ in 0..4 {
+      let ctx = root.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        b.wait();
+        for i in 0..2_500_i32 {
+          ctx.emit::<Ping>(&i).unwrap();
+        }
+      });
+    }
+    let ctx_a = root.clone();
+    let b_a = Arc::clone(&barrier);
+    s.spawn(move || {
+      b_a.wait();
+      for i in 0..400_i32 {
+        let d = ctx_a.on_default::<ChurnA, _>(|_| Ok(())).unwrap();
+        let _once = ctx_a.once_default::<ChurnA, _>(|_| Ok(())).unwrap();
+        ctx_a.emit::<ChurnA>(&i).unwrap();
+        d.dispose_sync().unwrap();
+      }
+    });
+    let ctx_b = root.clone();
+    let b_b = Arc::clone(&barrier);
+    s.spawn(move || {
+      b_b.wait();
+      for i in 0..400_i32 {
+        let d = ctx_b.on_default::<ChurnB, _>(|_| Ok(())).unwrap();
+        ctx_b.emit::<ChurnB>(&i).unwrap();
+        d.dispose_sync().unwrap();
+      }
+    });
+  });
+
+  assert_eq!(hits.load(Ordering::Relaxed), 10_000);
+  assert_eq!(root.listener_count_of::<Ping>(), 1);
+  assert_eq!(root.listener_count_of::<ChurnA>(), 0);
+  assert_eq!(root.listener_count_of::<ChurnB>(), 0);
+  assert_eq!(root.event_names(), vec![Ping::NAME]);
+
+  d_ping.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(root.event_names().is_empty());
+}
+
+#[test]
 fn multithreaded_event_bus_subscribe_unsubscribe_and_emit_races() {
   let root = Context::new();
   let hits = Arc::new(AtomicUsize::new(0));

@@ -202,6 +202,78 @@ async fn service_set_named_and_dispose_roundtrip() -> Result<(), CoreError> {
 }
 
 #[tokio::test]
+async fn bulk_service_lifecycle_and_concurrent_child_lookup_under_writes() -> Result<(), CoreError> {
+  let root = Context::new();
+  let names: Vec<String> = (0..1_024_usize).map(|i| format!("bulk.svc.{i}")).collect();
+  let mut disposables = Vec::with_capacity(names.len());
+  for (i, name) in names.iter().enumerate() {
+    disposables.push(root.provide_named(name.clone(), Arc::new(i))?);
+  }
+  for (i, name) in names.iter().enumerate() {
+    root.set_named(name.clone(), Arc::new(i + 10_000))?;
+  }
+  assert_eq!(*root.service_named::<usize>("bulk.svc.0")?, 10_000);
+  assert_eq!(*root.service_named::<usize>("bulk.svc.511")?, 10_511);
+  assert_eq!(*root.service_named::<usize>("bulk.svc.1023")?, 11_023);
+  for d in disposables {
+    d.dispose().await?;
+  }
+  assert!(root.get_named::<usize>("bulk.svc.0").is_none());
+  assert!(root.get_named::<usize>("bulk.svc.1023").is_none());
+  assert_eq!(root.provider_bucket_count(), 0);
+
+  let d_db = root.provide(Arc::new(Db { url: "v1".into() }))?;
+  let child_slot = Arc::new(Mutex::new(None::<Context>));
+  let cs = Arc::clone(&child_slot);
+  let fiber = root.inject(Inject::empty().require::<Db>(), move |ctx| {
+    *cs.lock().unwrap() = Some(ctx.clone());
+    Ok(cordis_core::EffectOutput::None)
+  })?;
+  fiber.await_active().await?;
+  let child = child_slot.lock().unwrap().clone().expect("child ctx");
+  assert_eq!(child.with_service::<Db, _>(|db| db.url.clone())?, "v1");
+
+  let barrier = Arc::new(std::sync::Barrier::new(6));
+  std::thread::scope(|s| {
+    for _ in 0..4 {
+      let c = child.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        b.wait();
+        for _ in 0..2_000 {
+          assert!(c.with_service::<Db, _>(|db| db.url == "v1").unwrap());
+          assert_eq!(c.service::<Db>().unwrap().url, "v1");
+        }
+      });
+    }
+    for w in 0..2_usize {
+      let r = root.clone();
+      let b = Arc::clone(&barrier);
+      s.spawn(move || {
+        let local_rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        b.wait();
+        for i in 0..256_usize {
+          let key = format!("unrelated.{w}.{}", i % 16);
+          let d = r.provide_named(key.clone(), Arc::new(i)).unwrap();
+          r.set_named(key, Arc::new(i + 1)).unwrap();
+          local_rt.block_on(d.dispose()).unwrap();
+        }
+      });
+    }
+  });
+
+  // Target service update must invalidate the cached shard entry immediately.
+  root.set_service(Arc::new(Db { url: "v2".into() }))?;
+  assert_eq!(child.with_service::<Db, _>(|db| db.url.clone())?, "v2");
+  assert_eq!(child.service::<Db>()?.url, "v2");
+
+  fiber.dispose().await?;
+  d_db.dispose().await?;
+  assert_eq!(root.provider_bucket_count(), 0);
+  Ok(())
+}
+
+#[tokio::test]
 async fn fiber_adm_cache_inline_to_map_transition_and_512_eviction() -> Result<(), CoreError> {
   let root = Context::new();
   let fiber = root.use_component(cordis_core::Component::new(|_| Ok(cordis_core::EffectOutput::None)))?;
