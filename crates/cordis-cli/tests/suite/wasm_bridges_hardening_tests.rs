@@ -2048,3 +2048,288 @@ async fn secondary_prewarm_apply_deduplicates_ssr_server_and_timer_registrations
   let caller = WasmRpcCallerContext::for_plugin(42, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_variables(Arc::new(allowed_vars));
   assert_eq!(vars.list_keys(&caller), vec!["dyn_a".to_owned(), "dyn_c".to_owned(), "static_b".to_owned()]);
 }
+
+#[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_redact_errors() {
+  use std::sync::Mutex;
+
+  use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, parse_template_intercept};
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::{Component, Context, EffectOutput};
+  use cordis_fs::{Fs, FsProvider, LocalFs};
+  use cordis_package_wasm::{RenderTemplateRequest, RenderTemplateResponse, SERVICE_SSR, WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
+  use cordis_template::{TemplateConfig, TemplateInterceptMeta, TemplateService};
+  use url::Url;
+
+  let obj = |entries: Vec<(&str, ConfigValue)>| ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+
+  // 1. Direct parse_template_intercept validation: valid forms & fail-closed rejections.
+  assert_eq!(parse_template_intercept(&ConfigValue::String("tenant_a".into())).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  assert_eq!(parse_template_intercept(&ConfigValue::String("  tenant_a/sub  ".into())).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a/sub".into()) });
+  assert_eq!(parse_template_intercept(&obj(vec![("namespace", ConfigValue::String("tenant_a".into()))])).unwrap(), TemplateInterceptMeta { namespace: Some("tenant_a".into()) });
+  assert_eq!(
+    parse_template_intercept(&obj(vec![("required", ConfigValue::Bool(true)), ("namespace", ConfigValue::String("tenant_a".into()))])).unwrap(),
+    TemplateInterceptMeta { namespace: Some("tenant_a".into()) }
+  );
+
+  for bad in [
+    ConfigValue::String(String::new()),
+    ConfigValue::String("   \t\n ".into()),
+    ConfigValue::String("/tenant_a".into()),
+    ConfigValue::String("tenant_a\0evil".into()),
+    ConfigValue::String("tenant_a\\sub".into()),
+    ConfigValue::String("../tenant_b".into()),
+    ConfigValue::String("tenant_a/../tenant_b".into()),
+    ConfigValue::String(".".into()),
+    obj(vec![]),
+    obj(vec![("namespace", ConfigValue::Null)]),
+    obj(vec![("namespace", ConfigValue::Int(42))]),
+    ConfigValue::Null,
+    ConfigValue::Bool(true),
+    ConfigValue::Int(7),
+    ConfigValue::Array(vec![ConfigValue::String("tenant_a".into())]),
+  ] {
+    assert!(parse_template_intercept(&bad).is_err(), "must reject invalid template intercept: {bad:?}");
+  }
+
+  // Build a real WASM plugin that calls ssr::render_template with `req` and forwards Ok/Err to probe::ok / probe::err.
+  fn build_render_template_wasm(req: &RenderTemplateRequest) -> Vec<u8> {
+    let req_bytes = encode_postcard(req).unwrap();
+    let req_hex = crate::common::wasm_helpers::escape_wat_bytes(&req_bytes);
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") 1)
+    (global $bump (mut i32) (i32.const 4096))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+    (data (i32.const 512) "ssr")
+    (data (i32.const 520) "render_template")
+    (data (i32.const 544) "probe")
+    (data (i32.const 552) "ok")
+    (data (i32.const 560) "err")
+    (data (i32.const 1024) "{req_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 15) (i32.const 1024) (i32.const {req_len}) (i32.const 128))
+      (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+        (then (call $call (i32.const 544) (i32.const 5) (i32.const 552) (i32.const 2) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+        (else (call $call (i32.const 544) (i32.const 5) (i32.const 560) (i32.const 3) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
+  (instance $g
+    (export "apply" (func $apply))
+    (export "on-event" (func $on_event))
+    (export "on-call" (func $on_call))
+    (export "dispose" (func $dispose))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)
+"#,
+      req_len = req_bytes.len(),
+    );
+    wat::parse_str(&wat).expect("valid render_template plugin WAT")
+  }
+
+  // 2. End-to-end declarative `intercept` and `inject` confinement for real WASM plugins + error redaction.
+  let dir = crate::common::TempDir::new("decl-tpl-wasm");
+  std::fs::write(dir.path().join("ok.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() })).unwrap();
+  std::fs::write(dir.path().join("cross.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
+  std::fs::write(dir.path().join("direct_b.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
+  std::fs::write(dir.path().join("leak.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Leak.cordis".into(), props: Vec::new() })).unwrap();
+
+  let configs = [
+    (
+      "intercept-obj",
+      r#"
+- id: p-ok
+  name: ./ok.wasm
+  inject: [ssr, probe]
+  intercept:
+    std:template:
+      namespace: tenant_a
+- id: p-cross
+  name: ./cross.wasm
+  inject: [ssr, probe]
+  intercept:
+    std:template:
+      namespace: tenant_a
+- id: p-direct-b
+  name: ./direct_b.wasm
+  inject: [ssr, probe]
+  intercept:
+    std:template: tenant_a
+- id: p-leak
+  name: ./leak.wasm
+  inject: [ssr, probe]
+  intercept:
+    std:template: tenant_a
+"#,
+    ),
+    (
+      "inject-obj",
+      r#"
+- id: p-ok
+  name: ./ok.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template:
+      namespace: tenant_a
+- id: p-cross
+  name: ./cross.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template:
+      namespace: tenant_a
+- id: p-direct-b
+  name: ./direct_b.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template: tenant_a
+- id: p-leak
+  name: ./leak.wasm
+  inject:
+    ssr: true
+    probe: true
+    std:template: tenant_a
+"#,
+    ),
+  ];
+
+  for (label, yml) in configs {
+    let ctx = Context::new();
+    let tpl_svc = Arc::new(TemplateService::with_config(TemplateConfig::default()));
+    tpl_svc.register_template("tenant_a/pages/Home.cordis", "<p>hello-tenant-a</p>").unwrap();
+    tpl_svc.register_template("tenant_b/Secret.cordis", "<p>tenant-b-secret</p>").unwrap();
+    tpl_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<Secret />").unwrap();
+    let _p_tpl = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+    let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+
+    let recorded: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
+    let rec_c = Arc::clone(&recorded);
+    let probe = WasmRpcService::new("probe", move |method, payload| {
+      let rec_c = Arc::clone(&rec_c);
+      let method = method.to_owned();
+      Box::pin(async move {
+        let mut g = rec_c.lock().unwrap();
+        if method == "ok" {
+          let resp: RenderTemplateResponse = decode_postcard(&payload).unwrap();
+          g.push(Ok(resp.html));
+        } else {
+          g.push(Err(String::from_utf8(payload).unwrap()));
+        }
+        Ok(Vec::new())
+      })
+    });
+    let _p_probe = ctx.provide_named("probe", Arc::new(probe)).unwrap();
+
+    let yml_name = format!("{label}.yml");
+    std::fs::write(dir.path().join(&yml_name), yml).unwrap();
+    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal)
+      .unwrap()
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_module_root(dir.path())
+      .with_allowed_inject([SERVICE_SSR, "probe", "std:template"]);
+
+    let inc = Include::start_with_wasm_loader(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, ComponentMap::new(), loader).await.expect("start include");
+    inc.settle().await.expect("settle include");
+
+    let results = recorded.lock().unwrap().clone();
+    assert_eq!(results.len(), 4, "{label}: expected 4 render_template outcomes, got {results:?}");
+    let ok_htmls: Vec<&str> = results.iter().filter_map(|r| r.as_ref().ok().map(String::as_str)).collect();
+    let errs: Vec<&str> = results.iter().filter_map(|r| r.as_ref().err().map(String::as_str)).collect();
+    assert_eq!(ok_htmls, vec!["<p>hello-tenant-a</p>"], "{label}: tenant_a template must render");
+    assert_eq!(errs.len(), 3, "{label}: all 3 cross-tenant renders must fail, got {results:?}");
+    for err in errs {
+      assert_eq!(err, "TEMPLATE_NOT_FOUND", "{label}: WASM cache error must be redacted to TEMPLATE_NOT_FOUND");
+      assert!(!err.contains("tenant_a") && !err.contains("tenant_b"), "{label}: error must not leak namespace paths: {err}");
+    }
+
+    inc.dispose().await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  // 3. Fail-closed fiber startup on invalid std:template and std:fs metadata in both intercept and inject.
+  let ran = Arc::new(std::sync::atomic::AtomicBool::new(false));
+  for (case, bad_yml) in [
+    ("bad-template-intercept", "- id: c1\n  name: probe-comp\n  intercept:\n    std:template: ../escape\n"),
+    ("bad-template-inject-empty", "- id: c1\n  name: probe-comp\n  inject:\n    std:template:\n      namespace: \"\"\n"),
+    ("bad-template-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:template: 123\n"),
+    ("bad-fs-inject-perm", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs:\n      permissions: bogus_perm\n"),
+    ("bad-fs-inject-type", "- id: c1\n  name: probe-comp\n  inject:\n    std:fs: 123\n"),
+  ] {
+    ran.store(false, std::sync::atomic::Ordering::SeqCst);
+    let ran_c = Arc::clone(&ran);
+    let comps = ComponentMap::new();
+    comps.register(
+      "probe-comp",
+      Component::new(move |_| {
+        ran_c.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok(EffectOutput::None)
+      }),
+    );
+    let yml_name = format!("{case}.yml");
+    std::fs::write(dir.path().join(&yml_name), bad_yml).unwrap();
+    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    let ctx = Context::new();
+    let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await;
+    let settled = match inc {
+      Ok(inc) => {
+        let res = inc.settle().await;
+        let _ = inc.dispose().await;
+        res.is_err()
+      }
+      Err(_) => true,
+    };
+    assert!(settled, "{case}: invalid declarative metadata must fail closed");
+    assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{case}: component must never execute when metadata is invalid");
+    ctx.fiber().dispose().await.unwrap();
+  }
+}
