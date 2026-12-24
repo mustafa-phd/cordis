@@ -414,7 +414,10 @@ impl fmt::Debug for ResponseMeta {
 
 impl PartialEq for ResponseMeta {
   fn eq(&self, other: &Self) -> bool {
-    Arc::ptr_eq(&self.0, &other.0) || lock(&self.0).clone() == *lock(&other.0)
+    Arc::ptr_eq(&self.0, &other.0) || {
+      let a = lock(&self.0).clone();
+      a == *lock(&other.0)
+    }
   }
 }
 impl Eq for ResponseMeta {}
@@ -1485,5 +1488,38 @@ pub fn scan_html_attr(mut s: &str) -> Option<(&str, Option<&str>, &str)> {
       v
     });
     return Some((name, val, s));
+  }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod tests {
+  use super::ResponseMeta;
+  use std::{sync::Barrier, thread};
+
+  #[test]
+  fn response_meta_eq_concurrent_opposite_order_does_not_deadlock() {
+    let a = ResponseMeta::new();
+    let b = ResponseMeta::new();
+    a.set_status(200);
+    b.set_status(200);
+    a.insert_header("x-test", "1");
+    b.insert_header("x-test", "1");
+
+    let barrier = std::sync::Arc::new(Barrier::new(2));
+    let (a1, b1, bar1) = (a.clone(), b.clone(), barrier.clone());
+    let t1 = thread::spawn(move || {
+      bar1.wait();
+      for _ in 0..10_000 {
+        assert_eq!(a1, b1);
+      }
+    });
+    let t2 = thread::spawn(move || {
+      barrier.wait();
+      for _ in 0..10_000 {
+        assert_eq!(b, a);
+      }
+    });
+    t1.join().expect("thread 1 panicked");
+    t2.join().expect("thread 2 panicked");
   }
 }
