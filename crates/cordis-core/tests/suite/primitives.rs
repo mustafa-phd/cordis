@@ -113,7 +113,7 @@ async fn abort_controller_listeners_wakers_and_scoped_cleanup() {
   {
     let fut = sig.aborted();
     tokio::pin!(fut);
-    let _ = futures_util::poll!(fut.as_mut());
+    assert!(futures_util::poll!(fut.as_mut()).is_pending());
     assert_eq!(sig.waker_count(), 1);
   }
   assert_eq!(sig.waker_count(), 0);
@@ -191,7 +191,7 @@ async fn disposable_sync_async_children_and_panic_handling() {
   // Panicking disposer converts into CoreError instead of unwinding.
   let d_panic = ctx.effect(|| Ok(EffectOutput::sync(|| panic!("boom"))), None).unwrap();
   let err = d_panic.dispose_sync().unwrap_err();
-  assert!(err.to_string().contains("boom"), "unexpected error: {err}");
+  assert!(matches!(err, CoreError::Panic(ref m) if m.contains("boom")), "unexpected error: {err:?}");
 
   assert_eq!(*log.lock().unwrap(), vec!["sync", "async", "child"]);
 }
@@ -200,22 +200,28 @@ async fn disposable_sync_async_children_and_panic_handling() {
 fn lock_poison_recovery_time_helpers_and_errors() {
   let m = Arc::new(Mutex::new(41_u32));
   let m2 = m.clone();
-  let _ = std::thread::spawn(move || {
-    let mut g = m2.lock().unwrap();
-    *g = 42;
-    panic!("poison mutex");
-  })
-  .join();
+  assert!(
+    std::thread::spawn(move || {
+      let mut g = m2.lock().unwrap();
+      *g = 42;
+      panic!("poison mutex");
+    })
+    .join()
+    .is_err()
+  );
   assert_eq!(*lock::lock(&m), 42);
 
   let rw = Arc::new(RwLock::new(7_u32));
   let rw2 = rw.clone();
-  let _ = std::thread::spawn(move || {
-    let mut g = rw2.write().unwrap();
-    *g = 8;
-    panic!("poison rwlock");
-  })
-  .join();
+  assert!(
+    std::thread::spawn(move || {
+      let mut g = rw2.write().unwrap();
+      *g = 8;
+      panic!("poison rwlock");
+    })
+    .join()
+    .is_err()
+  );
   assert_eq!(*lock::read(&rw), 8);
   *lock::write(&rw) = 9;
   assert_eq!(*lock::read(&rw), 9);

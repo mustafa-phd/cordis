@@ -915,10 +915,15 @@ impl EventBus {
   fn load_dir(&self) -> arc_swap::Guard<Arc<EventDir>> {
     let cur = self.dir.load();
     let epoch = self.dir_epoch.load(Ordering::Acquire);
-    if cur.epoch == epoch { cur } else { self.refresh_dir(cur) }
+    if cur.epoch == epoch {
+      cur
+    } else {
+      drop(cur);
+      self.refresh_dir()
+    }
   }
   #[cold]
-  fn refresh_dir(&self, _stale: arc_swap::Guard<Arc<EventDir>>) -> arc_swap::Guard<Arc<EventDir>> {
+  fn refresh_dir(&self) -> arc_swap::Guard<Arc<EventDir>> {
     let old = {
       let map = lock(&self.buckets);
       let epoch = self.dir_epoch.load(Ordering::Acquire);
@@ -1644,8 +1649,8 @@ impl RuntimeTracker {
 
 // --- Context, realms, and root state ---
 
-pub const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
-pub const DEFAULT_DISPOSE_TIMEOUT: Duration = Duration::from_millis(10_000);
+const DEFAULT_APPLY_TIMEOUT: Duration = Duration::from_millis(10_000);
+const DEFAULT_DISPOSE_TIMEOUT: Duration = Duration::from_millis(10_000);
 static NEXT_REALM_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_ISOLATE_VER: AtomicU64 = AtomicU64::new(1);
 
@@ -1808,6 +1813,7 @@ impl Context {
   pub fn components(&self) -> &Self {
     self
   }
+  #[doc(hidden)]
   #[inline]
   pub fn use_site(&self) -> Context {
     self.clone()
@@ -1839,12 +1845,6 @@ impl Context {
   }
   pub fn intercept<S: Service>(&self, metadata: S::Metadata) -> Context {
     self.intercept_cow(Cow::Borrowed(S::NAME), Arc::new(metadata))
-  }
-  pub fn intercept_named<M: Any + Send + Sync + 'static>(&self, name: impl Into<String>, metadata: M) -> Context {
-    self.intercept_cow(Cow::Owned(name.into()), Arc::new(metadata))
-  }
-  pub fn config<T: Any + Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-    self.fiber().config_as::<T>()
   }
   #[inline]
   pub fn service<S: Service>(&self) -> Result<Scoped<S>, CoreError> {
@@ -1893,9 +1893,6 @@ impl Context {
   }
   pub fn on_service<F: Fn(&ServiceChangePayload) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.on_default::<ServiceEvent, _>(l)
-  }
-  pub fn notify(&self, names: &[&str]) {
-    names.iter().for_each(|&n| self.inner.root.services.notify_service_change(self, n, self.realm_id(n)));
   }
   pub fn use_component(&self, component: Component) -> Result<Fiber, CoreError> {
     self.use_component_with(component, Arc::new(()), FiberOptions::default())
@@ -2212,9 +2209,6 @@ impl Context {
   pub async fn emit_async<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>) -> Result<(), AggregateError> {
     self.inner.root.events.emit_async_in_scope::<E>(&self.inner.scope, payload).await
   }
-  pub async fn emit_async_with<E: EventKey<Mode = AsyncMode>>(&self, src: &Context, payload: Arc<E::Payload>) -> Result<(), CoreError> {
-    self.inner.root.events.emit_async_in_scope::<E>(self.same_root_scope(src)?, payload).await.map_err(CoreError::from)
-  }
   pub async fn emit_async_parallel<E: EventKey<Mode = AsyncMode>>(&self, payload: Arc<E::Payload>, concurrency: usize) -> Result<(), AggregateError> {
     self.inner.root.events.emit_async_parallel_in_scope::<E>(&self.inner.scope, payload, concurrency).await
   }
@@ -2514,11 +2508,8 @@ impl<T: ?Sized> Scoped<T> {
   pub fn inner(&self) -> &Arc<T> {
     &self.service
   }
-  pub fn def_site(&self) -> &Context {
+  fn def_site(&self) -> &Context {
     self.def_site.as_ref().unwrap_or(&self.use_site)
-  }
-  pub fn use_site(&self) -> &Context {
-    &self.use_site
   }
   pub fn caller(&self) -> &Context {
     self.caller.as_ref().unwrap_or(&self.use_site)
@@ -3003,9 +2994,6 @@ impl Inject {
   pub fn require<S: Service>(self) -> Self {
     self.insert(S::NAME.to_owned(), true, None)
   }
-  pub fn with<S: Service>(self, metadata: S::Metadata) -> Self {
-    self.insert(S::NAME.to_owned(), true, Some(Arc::new(metadata)))
-  }
   pub fn with_name(self, name: impl Into<String>) -> Self {
     self.insert(name.into(), true, None)
   }
@@ -3014,9 +3002,6 @@ impl Inject {
   }
   pub fn optional<S: Service>(self) -> Self {
     self.insert(S::NAME.to_owned(), false, None)
-  }
-  pub fn optional_with<S: Service>(self, metadata: S::Metadata) -> Self {
-    self.insert(S::NAME.to_owned(), false, Some(Arc::new(metadata)))
   }
   pub fn optional_name(self, name: impl Into<String>) -> Self {
     self.insert(name.into(), false, None)
@@ -3184,12 +3169,6 @@ impl Component {
       let f = Arc::clone(&f);
       Box::pin(async move { f(ctx.clone(), downcast_cfg::<C>(&ctx.fiber().name(), cfg)?).await })
     }))
-  }
-  pub fn id(&self) -> u64 {
-    self.id
-  }
-  pub fn name(&self) -> Option<&str> {
-    self.name.as_deref()
   }
   pub fn inject_deps(&self) -> &Inject {
     &self.inject
@@ -3581,9 +3560,6 @@ impl Fiber {
   }
   pub fn effect<F: FnOnce() -> Result<EffectOutput, CoreError>>(&self, setup: F, label: Option<&str>) -> Result<Disposable, CoreError> {
     self.effect_in_context(&self.ctx(), setup, label)
-  }
-  pub fn leak(&self, d: &Disposable) {
-    d.entry.detach_from_owner();
   }
   pub fn on_update<F: Fn(AnyArc, AsyncNext<()>) -> BoxFuture<'static, Result<(), CoreError>> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
     self.register_update_hook(Arc::new(l))

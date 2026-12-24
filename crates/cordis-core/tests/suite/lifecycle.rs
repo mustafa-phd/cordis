@@ -40,7 +40,7 @@ async fn component_lifecycle_update_restart_replace_and_alias_pruning() {
   // Update config triggers re-apply with new config.
   let gen_before = fiber.generation();
   fiber.update(Arc::new(2_u32)).await.unwrap();
-  assert!(fiber.generation() > gen_before);
+  assert_eq!(fiber.generation(), gen_before + 1);
   assert_eq!(fiber.config_as::<u32>().as_deref(), Some(&2));
 
   // Restart re-runs executor with same config.
@@ -78,13 +78,13 @@ async fn dependency_cycle_detection_and_realm_isolation() {
 
   // Direct self-cycle: requires SvcA and provides SvcA.
   let self_cycle = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcA>();
-  assert!(root.use_component(self_cycle).is_err());
+  assert!(matches!(root.use_component(self_cycle), Err(CoreError::CircularDependency { cycle, .. }) if cycle.len() == 2));
 
   // Transitive 2-node cycle: A provides SvcA & requires SvcB; B provides SvcB & requires SvcA.
   let comp_a = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcB>()).provide_service::<SvcA>();
   let comp_b = Component::new(|_| Ok(EffectOutput::None)).with_inject(Inject::empty().require::<SvcA>()).provide_service::<SvcB>();
   let fa = root.use_component(comp_a).unwrap();
-  assert!(root.use_component(comp_b.clone()).is_err());
+  assert!(matches!(root.use_component(comp_b.clone()), Err(CoreError::CircularDependency { cycle, .. }) if cycle.len() == 3));
 
   // Isolated in a different realm: no cycle because SvcA/SvcB are in separate realms.
   let iso = root.isolate::<SvcA>(Some(RealmId::new())).isolate::<SvcB>(Some(RealmId::new()));
@@ -151,7 +151,7 @@ async fn apply_and_dispose_timeouts_with_paused_clock() {
   tokio::task::yield_now().await;
   tokio::time::advance(Duration::from_millis(60)).await;
   let snap = f1.settle().await;
-  assert_eq!(snap.state(), FiberState::Failed);
+  assert!(matches!(snap, FiberSnapshot::Failed { ref reason } if reason.contains("apply timed out")), "unexpected snapshot: {snap:?}");
   f1.dispose().await.unwrap();
 
   // Slow disposer triggers dispose_timeout (reported via on_error, fiber transitions to Disposed).
@@ -175,6 +175,7 @@ async fn apply_and_dispose_timeouts_with_paused_clock() {
   tokio::task::yield_now().await;
   tokio::time::advance(Duration::from_millis(60)).await;
   disp.await.unwrap().unwrap();
+  assert_eq!(f2.state(), FiberState::Disposed);
   assert!(reported.lock().unwrap().iter().any(|e| e.contains("dispose timed out")));
 }
 
@@ -194,7 +195,7 @@ async fn fiber_task_and_concurrent_mount_dispose_race_freedom() {
     handles.push(tokio::spawn(async move {
       let c = Component::new(|_| Ok(EffectOutput::sync(|| Ok(()))));
       let fib = ctx.use_component(c).unwrap();
-      let _ = fib.await_active().await;
+      fib.await_active().await.unwrap();
       fib.dispose().await.unwrap();
     }));
   }

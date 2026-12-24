@@ -17,8 +17,7 @@ serde = { workspace = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
 
 [dev-dependencies]
-cordis-integrity = { path = "../cordis-integrity" }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "test-util", "time"] }
+tokio = { workspace = true, features = ["macros", "test-util"] }
 
 [[bench]]
 name = "wait_free_service_lookup"

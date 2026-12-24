@@ -30,7 +30,7 @@ impl CallableService for Calc {
 async fn provide_lookup_scoped_callable_and_intercept_resolution() {
   let root = Context::new();
   assert!(root.get_service::<Db>().is_none());
-  assert!(root.service::<Db>().is_err());
+  assert_eq!(root.service::<Db>().unwrap_err(), CoreError::NotProvided("db".into()));
 
   let d_db = root.provide(Arc::new(Db { url: "pg://main".into() })).unwrap();
   assert_eq!(root.with_service::<Db, _>(|db| db.url.clone()).unwrap(), "pg://main");
@@ -100,7 +100,7 @@ fn realm_isolation_service_filter_and_contender_lifecycle() {
     .unwrap();
 
   let dup = c1.provide(Arc::new(Db { url: "r1-second".into() }));
-  assert!(dup.is_err());
+  assert!(matches!(dup, Err(CoreError::AlreadyRegistered { ref service, .. }) if service == "db"), "unexpected duplicate provide result: {dup:?}");
 
   // set_service replaces existing provider in place.
   c1.set_service(Arc::new(Db { url: "r1-updated".into() })).unwrap();
