@@ -400,7 +400,8 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
     .with_field("extra", WasmConfigFieldType::Any, false);
 
   optional_schema.validate_config_entries("opt-plugin", &[]).expect("empty entries pass optional schema");
-  optional_schema.validate_config_entries("opt-plugin", &[scalar("", WasmConfigValue::Null)]).expect("null root passes optional schema");
+  let err = optional_schema.validate_config_entries("opt-plugin", &[scalar("", WasmConfigValue::Null)]).unwrap_err();
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
   optional_schema
     .validate_config_entries(
@@ -412,7 +413,7 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
         scalar("amount", WasmConfigValue::Float(1.5)),
         scalar("enabled", WasmConfigValue::Bool(true)),
         scalar("tags", WasmConfigValue::Array(Vec::new())),
-        scalar("meta", WasmConfigValue::Object(vec![WasmConfigField { key: "k".to_owned(), node: 0 }])),
+        WasmConfigEntry { key: "meta".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::Bool(true)] },
         scalar("extra", WasmConfigValue::Null),
         scalar("undeclared", WasmConfigValue::Bool(false)),
       ],
@@ -420,7 +421,7 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
     .expect("valid entries pass non-strict schema");
 
   let err = optional_schema.validate_config_entries("opt-plugin", &[scalar("", WasmConfigValue::String("scalar-root".to_owned()))]).unwrap_err();
-  assert!(err.to_string().contains("config must be an object"));
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
   let err = optional_schema.validate_config_entries("opt-plugin", &[scalar("name", WasmConfigValue::String("a".to_owned())), scalar("name", WasmConfigValue::String("b".to_owned()))]).unwrap_err();
   assert!(err.to_string().contains("duplicate config field `name`"));
@@ -436,67 +437,61 @@ fn validate_config_entries_covers_empty_root_types_strict_and_duplicates() {
 }
 
 #[test]
-fn validate_config_entries_rejects_mixed_empty_key_and_validates_single_empty_key_object_fields() {
+fn validate_config_entries_rejects_empty_key_object_and_enforces_full_tree_decoding() {
   let scalar = |key: &str, value: WasmConfigValue| WasmConfigEntry { key: key.to_owned(), value, nodes: Vec::new() };
-  let strict_schema = WasmConfigSchema::new().with_strict(true).with_field("api_key", WasmConfigFieldType::String, true).with_field("retries", WasmConfigFieldType::Int, false);
+  let strict_schema = WasmConfigSchema::new().with_strict(true).with_field("api_key", WasmConfigFieldType::String, true).with_field("retries", WasmConfigFieldType::Int, false).with_field(
+    "nested",
+    WasmConfigFieldType::Object,
+    false,
+  );
 
-  // Mixing an empty-key object entry with unknown or mistyped sibling entries must fail.
+  // Mixing an empty-key object entry with sibling entries must fail.
   let mixed_first = [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() }, scalar("unknown", WasmConfigValue::Bool(true))];
   let err = strict_schema.validate_config_entries("mixed-plugin", &mixed_first).unwrap_err();
-  assert!(err.to_string().contains("empty config field key cannot be mixed"), "unexpected error: {err}");
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
   let mixed_second = [scalar("api_key", WasmConfigValue::String("ok".to_owned())), WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(Vec::new()), nodes: Vec::new() }];
   let err = strict_schema.validate_config_entries("mixed-plugin", &mixed_second).unwrap_err();
-  assert!(err.to_string().contains("empty config field key cannot be mixed"), "unexpected error: {err}");
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
-  // Single empty-key object entry with valid fields passes strict schema.
-  let valid_root_obj = [WasmConfigEntry {
+  // Single empty-key object entry is rejected (no empty-key short-circuit bypassing decode_config_entries).
+  let empty_key_obj = [WasmConfigEntry {
     key: String::new(),
     value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "retries".to_owned(), node: 1 }]),
     nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::Int(3)],
   }];
-  strict_schema.validate_config_entries("root-obj-plugin", &valid_root_obj).expect("valid single empty-key object passes");
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &empty_key_obj).unwrap_err();
+  assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
-  // Single empty-key object enforces strict unknown-field check.
-  let unknown_field_root = [WasmConfigEntry {
-    key: String::new(),
-    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "extra".to_owned(), node: 1 }]),
-    nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::Bool(true)],
-  }];
-  let err = strict_schema.validate_config_entries("root-obj-plugin", &unknown_field_root).unwrap_err();
-  assert!(err.to_string().contains("unknown config field `extra`"), "unexpected error: {err}");
-
-  // Single empty-key object enforces field type check.
-  let mistyped_root = [WasmConfigEntry {
-    key: String::new(),
-    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "retries".to_owned(), node: 1 }]),
-    nodes: vec![WasmConfigValue::String("secret".to_owned()), WasmConfigValue::String("not-an-int".to_owned())],
-  }];
-  let err = strict_schema.validate_config_entries("root-obj-plugin", &mistyped_root).unwrap_err();
+  // Named entry with mistyped field is rejected.
+  let mistyped = [scalar("api_key", WasmConfigValue::String("secret".to_owned())), scalar("retries", WasmConfigValue::String("not-an-int".to_owned()))];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &mistyped).unwrap_err();
   assert!(err.to_string().contains("expected int"), "unexpected error: {err}");
 
-  // Single empty-key object rejects duplicate field keys.
-  let dup_root = [WasmConfigEntry {
-    key: String::new(),
-    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 0 }, WasmConfigField { key: "api_key".to_owned(), node: 1 }]),
-    nodes: vec![WasmConfigValue::String("a".to_owned()), WasmConfigValue::String("b".to_owned())],
-  }];
-  let err = strict_schema.validate_config_entries("root-obj-plugin", &dup_root).unwrap_err();
-  assert!(err.to_string().contains("duplicate config field `api_key`"), "unexpected error: {err}");
+  // Nested object rejects duplicate field keys, empty keys, and out-of-bounds node indices.
+  let dup_nested = [
+    scalar("api_key", WasmConfigValue::String("secret".to_owned())),
+    WasmConfigEntry {
+      key: "nested".to_owned(),
+      value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".to_owned(), node: 0 }, WasmConfigField { key: "k".to_owned(), node: 1 }]),
+      nodes: vec![WasmConfigValue::String("a".to_owned()), WasmConfigValue::String("b".to_owned())],
+    },
+  ];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &dup_nested).unwrap_err();
+  assert!(err.to_string().contains("duplicate config field `k`"), "unexpected error: {err}");
 
-  // Single empty-key object rejects empty nested field keys.
-  let empty_nested_key =
-    [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: String::new(), node: 0 }]), nodes: vec![WasmConfigValue::String("v".to_owned())] }];
+  let empty_nested_key = [
+    scalar("api_key", WasmConfigValue::String("secret".to_owned())),
+    WasmConfigEntry { key: "nested".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: String::new(), node: 0 }]), nodes: vec![WasmConfigValue::String("v".to_owned())] },
+  ];
   let err = strict_schema.validate_config_entries("root-obj-plugin", &empty_nested_key).unwrap_err();
   assert!(err.to_string().contains("empty config field key"), "unexpected error: {err}");
 
-  // Single empty-key object rejects out-of-bounds node index cleanly without panicking.
-  let oob_root = [WasmConfigEntry {
-    key: String::new(),
-    value: WasmConfigValue::Object(vec![WasmConfigField { key: "api_key".to_owned(), node: 5 }]),
-    nodes: vec![WasmConfigValue::String("only-zero".to_owned())],
-  }];
-  let err = strict_schema.validate_config_entries("root-obj-plugin", &oob_root).unwrap_err();
+  let oob_nested = [
+    scalar("api_key", WasmConfigValue::String("secret".to_owned())),
+    WasmConfigEntry { key: "nested".to_owned(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "k".to_owned(), node: 5 }]), nodes: vec![WasmConfigValue::String("only-zero".to_owned())] },
+  ];
+  let err = strict_schema.validate_config_entries("root-obj-plugin", &oob_nested).unwrap_err();
   assert!(err.to_string().contains("out of bounds"), "unexpected error: {err}");
 }
 
@@ -605,7 +600,7 @@ fn valid_confined_sidecar_loads_and_returns_none_when_absent() {
 
 #[cfg(unix)]
 #[test]
-fn confined_sidecar_allows_in_root_symlink_and_rejects_escape_and_dangling_symlinks() {
+fn confined_sidecar_rejects_symlinked_files_directories_and_dangling_symlinks() {
   use std::os::unix::fs::symlink;
 
   let temp = TempDir::new("confined-symlinks");
@@ -622,29 +617,44 @@ fn confined_sidecar_allows_in_root_symlink_and_rejects_escape_and_dangling_symli
   let outside_manifest = WasmPluginManifest::new("escaped-secret");
   std::fs::write(&outside_target, encode_postcard(&outside_manifest).unwrap()).unwrap();
 
-  // 1. In-root symlink succeeds.
+  // 1. Even an in-root symlinked sidecar file is rejected under CapDir O_NOFOLLOW confinement.
   let ok_wasm = base_dir.join("ok.wasm");
   std::fs::write(&ok_wasm, b"\0asm\x0d\x00\x01\x00").unwrap();
   symlink(&in_root_target, base_dir.join("ok.wasm.postcard")).unwrap();
-  let (loaded_path, loaded) = load_wasm_sidecar_manifest_confined(&ok_wasm, Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).unwrap().expect("in-root symlink sidecar must load");
-  assert_eq!(loaded_path, std::fs::canonicalize(&in_root_target).unwrap());
-  assert_eq!(loaded.name, "in-root-linked");
+  let err = load_wasm_sidecar_manifest_confined(&ok_wasm, Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("in-root symlink sidecar must be rejected");
+  assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied for in-root symlink, got {err:?}");
 
-  // 2. Escaping symlink at `.wasm.postcard` fails with CapabilityDenied.
+  // 2. Symlinked subdirectory under base_dir is rejected with CapabilityDenied.
+  let real_sub = base_dir.join("real-sub");
+  std::fs::create_dir_all(&real_sub).unwrap();
+  std::fs::write(real_sub.join("sub.wasm"), b"\0asm\x0d\x00\x01\x00").unwrap();
+  std::fs::write(real_sub.join("sub.wasm.postcard"), encode_postcard(&WasmPluginManifest::new("sub-plugin")).unwrap()).unwrap();
+  let linked_sub = base_dir.join("linked-sub");
+  symlink(&real_sub, &linked_sub).unwrap();
+  let err = load_wasm_sidecar_manifest_confined(&linked_sub.join("sub.wasm"), Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("symlinked directory under base_dir must be rejected");
+  assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied for symlinked directory, got {err:?}");
+
+  // 3. Symlinked base_dir itself is rejected with CapabilityDenied.
+  let linked_base = temp.path().join("linked-workspace");
+  symlink(&base_dir, &linked_base).unwrap();
+  let err = load_wasm_sidecar_manifest_confined(&linked_base.join("real-sub/sub.wasm"), Some(&linked_base), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("symlinked base_dir must be rejected");
+  assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied for symlinked base_dir, got {err:?}");
+
+  // 4. Escaping symlink at `.wasm.postcard` fails with CapabilityDenied.
   let esc_direct_wasm = base_dir.join("esc-direct.wasm");
   std::fs::write(&esc_direct_wasm, b"\0asm\x0d\x00\x01\x00").unwrap();
   symlink(&outside_target, base_dir.join("esc-direct.wasm.postcard")).unwrap();
   let err = load_wasm_sidecar_manifest_confined(&esc_direct_wasm, Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("escaping .wasm.postcard symlink must be rejected");
   assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied, got {err:?}");
 
-  // 3. Escaping symlink at `.manifest.postcard` fails with CapabilityDenied.
+  // 5. Escaping symlink at `.manifest.postcard` fails with CapabilityDenied.
   let esc_alt_wasm = base_dir.join("esc-alt.wasm");
   std::fs::write(&esc_alt_wasm, b"\0asm\x0d\x00\x01\x00").unwrap();
   symlink(&outside_target, base_dir.join("esc-alt.manifest.postcard")).unwrap();
   let err = load_wasm_sidecar_manifest_confined(&esc_alt_wasm, Some(&base_dir), DEFAULT_MAX_SIDECAR_MANIFEST_BYTES).expect_err("escaping .manifest.postcard symlink must be rejected");
   assert!(matches!(err, WasmHostError::CapabilityDenied(_)), "expected CapabilityDenied, got {err:?}");
 
-  // 4. Dangling symlink at `.wasm.postcard` fails closed (NOT Ok(None)).
+  // 6. Dangling symlink at `.wasm.postcard` fails closed (NOT Ok(None)).
   let dangling_wasm = base_dir.join("dangling.wasm");
   std::fs::write(&dangling_wasm, b"\0asm\x0d\x00\x01\x00").unwrap();
   symlink(outside_dir.join("does-not-exist.postcard"), base_dir.join("dangling.wasm.postcard")).unwrap();

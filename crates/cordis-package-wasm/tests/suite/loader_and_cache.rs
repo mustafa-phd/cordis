@@ -1790,19 +1790,14 @@ async fn trap_and_timeout_recovery_replenish_idle_slots_asynchronously_without_e
     let apply_count = Arc::clone(&apply_count);
     let apply_notify = Arc::clone(&apply_notify);
     async move {
+      common::wait_until(&apply_notify, Duration::from_secs(5), "timed out waiting for async pool replenishment apply", || apply_count.load(Ordering::SeqCst) >= expected_applies).await;
       tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-          let notified = apply_notify.notified();
-          let count = apply_count.load(Ordering::SeqCst);
           let metrics = handle.pool_metrics();
-          if count >= expected_applies && metrics.idle_instances == MIN_IDLE && metrics.active_instances == 0 {
+          if metrics.idle_instances == MIN_IDLE && metrics.active_instances == 0 {
             break;
           }
-          if count < expected_applies {
-            notified.await;
-          } else {
-            tokio::task::yield_now().await;
-          }
+          tokio::task::yield_now().await;
         }
       })
       .await

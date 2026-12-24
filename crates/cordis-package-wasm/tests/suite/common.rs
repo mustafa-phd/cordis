@@ -552,3 +552,24 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
   let _ = E2E_WASM_PATH.set(wasm_path.clone());
   wasm_path
 }
+
+/// Deterministically waits until `pred()` returns `true` by pinning `notify.notified()` and
+/// registering the waiter via `enable()` before checking the predicate, preventing lost wakeups.
+pub async fn wait_until<F>(notify: &tokio::sync::Notify, timeout: std::time::Duration, msg: &str, mut pred: F)
+where
+  F: FnMut() -> bool,
+{
+  tokio::time::timeout(timeout, async {
+    loop {
+      let notified = notify.notified();
+      tokio::pin!(notified);
+      notified.as_mut().enable();
+      if pred() {
+        break;
+      }
+      notified.await;
+    }
+  })
+  .await
+  .expect(msg);
+}

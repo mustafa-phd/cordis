@@ -13,7 +13,10 @@ safe-open = ["dep:cap-std", "dep:libc"]
 host = [
   "safe-open",
   "dep:cordis-core",
-  "dep:cordis-integrity",
+  "cordis-integrity/std",
+  "cordis-integrity/hash",
+  "cordis-integrity/pqc",
+  "cordis-integrity/ledger",
   "dep:cordis-spec",
   "serde/std",
   "dep:futures-util",
@@ -25,7 +28,7 @@ host = [
 
 [dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
-cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
+cordis-integrity = { path = "../cordis-integrity", default-features = false }
 cordis-spec = { path = "../cordis-spec", optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }

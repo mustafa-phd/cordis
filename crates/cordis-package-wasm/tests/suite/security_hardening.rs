@@ -354,10 +354,45 @@ async fn c1_config_schema_fails_closed_on_undecodable_postcard_bytes() {
   fiber_empty.dispose().await.unwrap();
 
   // 5. Plugins without config_schema continue to accept arbitrary raw config bytes.
-  let comp_no_schema = loader.into_component_with_manifest(compiled, &no_schema_manifest, None).unwrap();
+  let comp_no_schema = loader.into_component_with_manifest(compiled.clone(), &no_schema_manifest, None).unwrap();
   let fiber_no_schema = ctx.components().use_component_with(comp_no_schema, Arc::new(WasmPluginConfig::from_raw(malformed_bytes)), FiberOptions::default()).unwrap();
   assert_eq!(fiber_no_schema.settle().await, FiberSnapshot::Active);
   fiber_no_schema.dispose().await.unwrap();
+
+  // 6. Vec<WasmConfigEntry> payloads containing empty-key Object, unknown fields under strict: true,
+  //    wrong field types, or duplicate keys are rejected before guest.apply runs.
+  use cordis_package_wasm::WasmConfigField;
+  let rejected_entry_payloads: [(&str, Vec<WasmConfigEntry>); 4] = [
+    (
+      "empty-key Object",
+      vec![WasmConfigEntry {
+        key: String::new(),
+        value: WasmConfigValue::Object(vec![WasmConfigField { key: "token".to_owned(), node: 0 }]),
+        nodes: vec![WasmConfigValue::String("secret".to_owned())],
+      }],
+    ),
+    (
+      "unknown field under strict: true",
+      vec![
+        WasmConfigEntry { key: "token".to_owned(), value: WasmConfigValue::String("secret".to_owned()), nodes: Vec::new() },
+        WasmConfigEntry { key: "extra".to_owned(), value: WasmConfigValue::Bool(true), nodes: Vec::new() },
+      ],
+    ),
+    ("wrong field type", vec![WasmConfigEntry { key: "retries".to_owned(), value: WasmConfigValue::String("not-an-int".to_owned()), nodes: Vec::new() }]),
+    (
+      "duplicate keys",
+      vec![
+        WasmConfigEntry { key: "token".to_owned(), value: WasmConfigValue::String("a".to_owned()), nodes: Vec::new() },
+        WasmConfigEntry { key: "token".to_owned(), value: WasmConfigValue::String("b".to_owned()), nodes: Vec::new() },
+      ],
+    ),
+  ];
+  for (label, bad_entries) in rejected_entry_payloads {
+    let comp = loader.into_component_with_manifest(compiled.clone(), &schema_manifest, None).unwrap();
+    let cfg = Arc::new(WasmPluginConfig::from_entries(&bad_entries).unwrap());
+    let fiber = ctx.components().use_component_with(comp, cfg, FiberOptions::default()).unwrap();
+    assert_ne!(fiber.settle().await, FiberSnapshot::Active, "Vec<WasmConfigEntry> payload with {label} must fail validate_manifest_config_bytes");
+  }
 }
 
 // ---------------------------------------------------------------------------

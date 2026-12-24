@@ -1029,8 +1029,13 @@ mod host_abi_and_ledger {
   #[cfg(unix)]
   #[test]
   fn safe_open_supports_confined_and_unconfined_io_and_rejects_symlinks_and_parent_traversal() {
-    use cordis_package_wasm::safe_open::{SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir};
-    use std::io::{Read, Write};
+    use cordis_package_wasm::safe_open::{
+      SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow, open_file_nofollow_in, open_file_nofollow_in_dir,
+    };
+    use std::io::{self, Read, Write};
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::Path;
+    use std::process::Command;
 
     let dir = TempDir::new("safe-open-unit");
     let nested = dir.path().join("a/b/c");
@@ -1043,25 +1048,105 @@ mod host_abi_and_ledger {
     }
 
     let mut content = Vec::new();
-    open_file_nofollow_in_dir(&nested_dir, std::path::Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content).unwrap();
+    open_file_nofollow_in_dir(&nested_dir, Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content).unwrap();
     assert_eq!(content, b"hello-safe-open");
 
     let mut content2 = Vec::new();
-    open_file_nofollow_in(&nested, std::path::Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content2).unwrap();
+    open_file_nofollow_in(&nested, Path::new("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut content2).unwrap();
     assert_eq!(content2, b"hello-safe-open");
 
     let reopened = open_dir_nofollow(&nested).unwrap();
-    assert!(open_file_nofollow_in_dir(&reopened, std::path::Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_nofollow_in_dir(&reopened, Path::new("../c/payload.bin"), SafeOpenOptions::read_only()).is_err());
 
     let link_path = nested.join("link.bin");
-    std::os::unix::fs::symlink(&file_path, &link_path).unwrap();
+    symlink(&file_path, &link_path).unwrap();
     assert!(open_file_nofollow(&link_path, SafeOpenOptions::read_only()).is_err());
-    assert!(open_file_nofollow_in_dir(&reopened, std::path::Path::new("link.bin"), SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_nofollow_in_dir(&reopened, Path::new("link.bin"), SafeOpenOptions::read_only()).is_err());
 
     let dir_link = dir.path().join("link-dir");
-    std::os::unix::fs::symlink(&nested, &dir_link).unwrap();
+    symlink(&nested, &dir_link).unwrap();
     assert!(open_dir_nofollow(&dir_link).is_err());
     assert!(open_file_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).is_err());
+
+    // Absolute rel_path rejected by confined open helpers.
+    for abs in [Path::new("/etc/passwd"), file_path.as_path()] {
+      assert_eq!(open_file_nofollow_in(&nested, abs, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+      assert_eq!(open_file_nofollow_in_dir(&reopened, abs, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    // Non-file suffix paths (., .., trailing /, /., /..) rejected across all file open helpers.
+    for bad in [Path::new(""), Path::new("."), Path::new(".."), Path::new("sub/"), Path::new("sub/."), Path::new("sub/..")] {
+      assert_eq!(open_file_nofollow(&nested.join(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput, "open_file_nofollow({bad:?})");
+      assert_eq!(open_file_nofollow_in(&nested, bad, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput, "open_file_nofollow_in({bad:?})");
+      assert_eq!(open_file_nofollow_in_dir(&reopened, bad, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput, "open_file_nofollow_in_dir({bad:?})");
+      assert_eq!(open_file_leaf_nofollow(&nested.join(bad), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput, "open_file_leaf_nofollow({bad:?})");
+    }
+
+    // Real Unix FIFO created via `mkfifo` (zero unsafe) rejected without blocking.
+    let fifo_path = nested.join("pipe.fifo");
+    let mkfifo_status = Command::new("mkfifo").arg(&fifo_path).status().expect("spawn mkfifo");
+    assert!(mkfifo_status.success(), "mkfifo must succeed");
+    assert_eq!(open_file_nofollow(&fifo_path, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_nofollow_in(&nested, Path::new("pipe.fifo"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_nofollow_in_dir(&reopened, Path::new("pipe.fifo"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_leaf_nofollow(&fifo_path, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    // Directory targets rejected by all file open helpers.
+    let sub_dir = nested.join("subdir");
+    std::fs::create_dir(&sub_dir).unwrap();
+    assert_eq!(open_file_nofollow(&sub_dir, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_nofollow_in(&nested, Path::new("subdir"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_nofollow_in_dir(&reopened, Path::new("subdir"), SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(open_file_leaf_nofollow(&sub_dir, SafeOpenOptions::read_only()).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    // Nested symlinked subdirectories rejected by confined and full nofollow helpers.
+    let real_target_dir = dir.path().join("real-target");
+    std::fs::create_dir(&real_target_dir).unwrap();
+    std::fs::write(real_target_dir.join("secret.txt"), b"secret").unwrap();
+    let nested_dir_link = nested.join("sub-link");
+    symlink(&real_target_dir, &nested_dir_link).unwrap();
+    assert!(open_file_nofollow(&nested_dir_link.join("secret.txt"), SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_nofollow_in(&nested, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_nofollow_in_dir(&reopened, Path::new("sub-link/secret.txt"), SafeOpenOptions::read_only()).is_err());
+
+    // SafeOpenOptions::append_create and with_mode on Unix.
+    let log_path = nested.join("append.log");
+    {
+      let mut f = open_file_nofollow(&log_path, SafeOpenOptions::append_create().with_mode(0o600)).unwrap();
+      f.write_all(b"line1\n").unwrap();
+    }
+    let mode = std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "expected mode 0o600, got {mode:o}");
+    {
+      let mut f = open_file_nofollow(&log_path, SafeOpenOptions::append_create()).unwrap();
+      f.write_all(b"line2\n").unwrap();
+    }
+    assert_eq!(std::fs::read(&log_path).unwrap(), b"line1\nline2\n");
+
+    // open_file_leaf_nofollow: permits symlinked ancestors, rejects leaf symlinks.
+    let mut via_ancestor = Vec::new();
+    open_file_leaf_nofollow(&dir_link.join("payload.bin"), SafeOpenOptions::read_only()).unwrap().read_to_end(&mut via_ancestor).unwrap();
+    assert_eq!(via_ancestor, b"hello-safe-open");
+    assert!(open_file_leaf_nofollow(&link_path, SafeOpenOptions::read_only()).is_err());
+    assert!(open_file_leaf_nofollow(&dir_link.join("link.bin"), SafeOpenOptions::read_only()).is_err());
+
+    // create_dir_all_leaf_nofollow: permits symlinked ancestors, rejects leaf symlinks,
+    // rejects symlinks in newly created suffixes, rejects empty paths and `..` in missing suffixes,
+    // and returns NotADirectory on regular file targets.
+    let created_under_ancestor = dir_link.join("new-sub/deep");
+    let _cap = create_dir_all_leaf_nofollow(&created_under_ancestor, Some(0o700)).unwrap();
+    assert!(nested.join("new-sub/deep").is_dir());
+
+    assert_eq!(create_dir_all_leaf_nofollow(&dir_link, None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+
+    let dangling_link = nested.join("dangling-dir-link");
+    symlink(dir.path().join("nonexistent-target"), &dangling_link).unwrap();
+    assert!(create_dir_all_leaf_nofollow(&dangling_link, None).is_err());
+    assert!(create_dir_all_leaf_nofollow(&dangling_link.join("child"), None).is_err());
+
+    assert_eq!(create_dir_all_leaf_nofollow(Path::new(""), None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_leaf_nofollow(&nested.join("missing/../escape"), None).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    assert_eq!(create_dir_all_leaf_nofollow(&file_path, None).unwrap_err().kind(), io::ErrorKind::NotADirectory);
   }
 
   #[tokio::test]

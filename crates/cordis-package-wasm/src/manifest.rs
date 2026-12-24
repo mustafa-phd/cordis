@@ -1,4 +1,4 @@
-use crate::abi::{WasmConfigEntry, WasmConfigValue, is_reserved_service_name};
+use crate::abi::{WasmConfigEntry, is_reserved_service_name};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::limits::WasmResourceProfile;
 use cordis_core::Inject;
@@ -86,53 +86,60 @@ impl WasmConfigSchema {
     if entries.is_empty() {
       return self.validate_config_value(plugin, None).map_err(wrap);
     }
-    if entries.len() == 1 && entries[0].key.is_empty() {
-      let root = &entries[0];
-      return match &root.value {
-        WasmConfigValue::Null => self.validate_config_value(plugin, None).map_err(wrap),
-        WasmConfigValue::Object(fields) => {
-          let mut seen = HashSet::with_capacity(fields.len());
-          let mut pairs = Vec::with_capacity(fields.len());
-          for field in fields {
-            if field.key.is_empty() {
-              return Err(wrap(inv(format!("wasm plugin `{plugin}`: empty config field key"))));
-            }
-            if !seen.insert(field.key.as_str()) {
-              return Err(wrap(inv(format!("wasm plugin `{plugin}`: duplicate config field `{}`", field.key))));
-            }
-            let idx = usize::try_from(field.node).map_err(|_| wrap(inv(format!("wasm plugin `{plugin}`: config field `{}` node index {} out of bounds", field.key, field.node))))?;
-            let node = root.nodes.get(idx).ok_or_else(|| wrap(inv(format!("wasm plugin `{plugin}`: config field `{}` node index {} out of bounds (len {})", field.key, idx, root.nodes.len()))))?;
-            pairs.push((field.key.clone(), wcv_to_shallow_cv(node)));
-          }
-          self.validate_config_value(plugin, Some(&ConfigValue::object(pairs))).map_err(wrap)
-        }
-        other => self.validate_config_value(plugin, Some(&wcv_to_shallow_cv(other))).map_err(wrap),
-      };
-    }
-    let mut seen = HashSet::with_capacity(entries.len());
-    let mut pairs = Vec::with_capacity(entries.len());
-    for e in entries {
-      if e.key.is_empty() {
-        return Err(wrap(inv(format!("wasm plugin `{plugin}`: empty config field key cannot be mixed with named config entries"))));
-      }
-      if !seen.insert(e.key.as_str()) {
-        return Err(wrap(inv(format!("wasm plugin `{plugin}`: duplicate config field `{}`", e.key))));
-      }
-      pairs.push((e.key.clone(), wcv_to_shallow_cv(&e.value)));
-    }
-    self.validate_config_value(plugin, Some(&ConfigValue::object(pairs))).map_err(wrap)
+    let decoded: StrictConfigValue = crate::wire::config::decode_config_entries(entries).map_err(|e| wrap(inv(format!("wasm plugin `{plugin}`: {e}"))))?;
+    self.validate_config_value(plugin, Some(&decoded.0)).map_err(wrap)
   }
 }
 
-fn wcv_to_shallow_cv(v: &WasmConfigValue) -> ConfigValue {
-  match v {
-    WasmConfigValue::Null => ConfigValue::Null,
-    WasmConfigValue::Bool(b) => ConfigValue::Bool(*b),
-    WasmConfigValue::Int(i) => ConfigValue::Int(*i),
-    WasmConfigValue::Float(f) => ConfigValue::Float(*f),
-    WasmConfigValue::String(_) => ConfigValue::String(String::new()),
-    WasmConfigValue::Array(_) => ConfigValue::Array(Vec::new()),
-    WasmConfigValue::Object(_) => ConfigValue::object(Vec::new()),
+struct StrictConfigValue(ConfigValue);
+
+impl<'de> Deserialize<'de> for StrictConfigValue {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    struct Visitor;
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+      type Value = StrictConfigValue;
+      fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a configuration value")
+      }
+      fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+        Ok(StrictConfigValue(ConfigValue::Null))
+      }
+      fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+        Ok(StrictConfigValue(ConfigValue::Bool(v)))
+      }
+      fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+        Ok(StrictConfigValue(ConfigValue::Int(v)))
+      }
+      fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+        Ok(StrictConfigValue(ConfigValue::Float(v)))
+      }
+      fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+        Ok(StrictConfigValue(ConfigValue::String(v.to_owned())))
+      }
+      fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+        let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0));
+        while let Some(item) = seq.next_element::<StrictConfigValue>()? {
+          out.push(item.0);
+        }
+        Ok(StrictConfigValue(ConfigValue::Array(out)))
+      }
+      fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
+        let cap = map.size_hint().unwrap_or(0);
+        let mut seen = HashSet::with_capacity(cap);
+        let mut pairs = Vec::with_capacity(cap);
+        while let Some((key, val)) = map.next_entry::<String, StrictConfigValue>()? {
+          if key.is_empty() {
+            return Err(serde::de::Error::custom("empty config field key"));
+          }
+          if !seen.insert(key.clone()) {
+            return Err(serde::de::Error::custom(format!("duplicate config field `{key}`")));
+          }
+          pairs.push((key, val.0));
+        }
+        Ok(StrictConfigValue(ConfigValue::object(pairs)))
+      }
+    }
+    deserializer.deserialize_any(Visitor)
   }
 }
 fn matches_cv(v: &ConfigValue, t: WasmConfigFieldType) -> bool {
@@ -503,10 +510,10 @@ mod sidecar_io {
   use super::{DEFAULT_MAX_SIDECAR_MANIFEST_BYTES, WASM_MANIFEST_SIDECAR_EXT, WasmPluginManifest, inv};
   use crate::abi::decode_postcard;
   use crate::error::WasmHostError;
-  use crate::safe_open::{SafeOpenOptions, open_file_leaf_nofollow, open_file_nofollow_in_dir};
+  use crate::safe_open::{SafeOpenOptions, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
   use cap_std::fs::Dir as CapDir;
   use std::io::{self, Read as _};
-  use std::path::{Path, PathBuf};
+  use std::path::{Component, Path, PathBuf};
 
   fn sidecar_candidates(p: &Path) -> (PathBuf, Option<PathBuf>) {
     let mut os = p.as_os_str().to_os_string();
@@ -545,14 +552,60 @@ mod sidecar_io {
     let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|source| WasmHostError::Io { path: path.to_path_buf(), source })?;
     read_open_regular_file_bounded(file, path, max_bytes)
   }
+  fn is_symlink_io_error(err: &io::Error) -> bool {
+    #[cfg(unix)]
+    if err.raw_os_error() == Some(libc::ELOOP) {
+      return true;
+    }
+    err.kind() == io::ErrorKind::InvalidInput && err.to_string().contains("symlink")
+  }
+  fn normalize_confined_rel(raw_rel: &Path, wasm_path: &Path, base_dir: &Path) -> Result<PathBuf, WasmHostError> {
+    let mut rel = PathBuf::new();
+    for comp in raw_rel.components() {
+      match comp {
+        Component::Normal(s) => rel.push(s),
+        Component::CurDir => {}
+        Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+          return Err(WasmHostError::CapabilityDenied(format!("wasm sidecar path {} escapes base directory {}", wasm_path.display(), base_dir.display())));
+        }
+      }
+    }
+    if rel.as_os_str().is_empty() {
+      return Err(WasmHostError::CapabilityDenied(format!("wasm sidecar path {} resolves to base directory {}", wasm_path.display(), base_dir.display())));
+    }
+    Ok(rel)
+  }
+  fn decode_and_validate_sidecar(bytes: &[u8], path: &Path) -> Result<WasmPluginManifest, WasmHostError> {
+    let manifest: WasmPluginManifest = decode_postcard(bytes).map_err(|e| inv(format!("failed to decode postcard wasm sidecar manifest {}: {e}", path.display())))?;
+    manifest.validate().map_err(|e| inv(format!("invalid wasm sidecar manifest {}: {e}", path.display())))?;
+    Ok(manifest)
+  }
   pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
-    let base =
-      base_dir.map(|b| std::fs::canonicalize(b).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm sidecar base directory {}: {e}", b.display())))).transpose()?;
-    let lookup = match base.as_ref() {
-      Some(b) if !wasm_path.is_absolute() => b.join(wasm_path),
-      _ => wasm_path.to_path_buf(),
-    };
-    let (direct, alt) = sidecar_candidates(&lookup);
+    if let Some(base) = base_dir {
+      let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm sidecar base directory {}: {e}", base.display())))?;
+      let raw_rel = if !wasm_path.is_absolute() {
+        wasm_path
+      } else {
+        wasm_path.strip_prefix(base).map_err(|_| WasmHostError::CapabilityDenied(format!("wasm sidecar path {} escapes base directory {}", wasm_path.display(), base.display())))?
+      };
+      let rel_wasm = normalize_confined_rel(raw_rel, wasm_path, base)?;
+      let (direct, alt) = sidecar_candidates(&rel_wasm);
+      for rel_cand in std::iter::once(direct).chain(alt) {
+        let display = base.join(&rel_cand);
+        match read_regular_file_relative_bounded_io(&anchor, &rel_cand, &display, max_bytes) {
+          Ok(bytes) => return Ok(Some((display.clone(), decode_and_validate_sidecar(&bytes, &display)?))),
+          Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
+          Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
+          Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source) => {
+            return Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())));
+          }
+          Err(WasmHostError::Io { source, .. }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
+          Err(other) => return Err(other),
+        }
+      }
+      return Ok(None);
+    }
+    let (direct, alt) = sidecar_candidates(wasm_path);
     let mut sidecar = None;
     for c in std::iter::once(direct).chain(alt) {
       match std::fs::symlink_metadata(&c) {
@@ -560,29 +613,18 @@ mod sidecar_io {
           sidecar = Some(c);
           break;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(inv(format!("failed to inspect wasm sidecar manifest {}: {e}", c.display()))),
       }
     }
     let Some(sp) = sidecar else { return Ok(None) };
-    let read_path = if let Some(ref b) = base {
-      let t =
-        std::fs::canonicalize(&sp).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to canonicalize wasm sidecar manifest {} within base directory {}: {e}", sp.display(), b.display())))?;
-      if !t.starts_with(b) || t == *b {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm sidecar manifest {} resolves to {} which escapes base directory {}", sp.display(), t.display(), b.display())));
-      }
-      t
-    } else {
-      sp
-    };
-    let bytes = read_regular_file_bounded_io(&read_path, max_bytes).map_err(|e| match e {
+    let bytes = read_regular_file_bounded_io(&sp, max_bytes).map_err(|e| match e {
       WasmHostError::FileTooLarge { .. } => e,
-      WasmHostError::Io { source, .. } => inv(format!("failed to read wasm sidecar manifest {}: {source}", read_path.display())),
+      WasmHostError::Io { source, .. } => inv(format!("failed to read wasm sidecar manifest {}: {source}", sp.display())),
       o => o,
     })?;
-    let manifest: WasmPluginManifest = decode_postcard(&bytes).map_err(|e| inv(format!("failed to decode postcard wasm sidecar manifest {}: {e}", read_path.display())))?;
-    manifest.validate().map_err(|e| inv(format!("invalid wasm sidecar manifest {}: {e}", read_path.display())))?;
-    Ok(Some((read_path, manifest)))
+    let manifest = decode_and_validate_sidecar(&bytes, &sp)?;
+    Ok(Some((sp, manifest)))
   }
   pub fn load_wasm_sidecar_manifest(wasm_path: &Path) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
     load_wasm_sidecar_manifest_confined(wasm_path, None, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES)
