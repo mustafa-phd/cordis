@@ -8,16 +8,18 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-default = []
-pqc = ["dep:fips204", "dep:zeroize"]
-ledger = []
+default = ["std", "hash"]
+std = []
+hash = ["dep:blake3", "dep:sha2"]
+pqc = ["std", "hash", "dep:fips204", "dep:zeroize"]
+ledger = ["std", "hash"]
 
 [dependencies]
-blake3 = { workspace = true }
+blake3 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-sha2 = { workspace = true }
+sha2 = { workspace = true, optional = true }
 zeroize = { version = "1.9", default-features = false, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
