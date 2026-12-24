@@ -786,7 +786,12 @@ impl HttpConfig {
       auto_decompress: ov.auto_decompress.or(self.auto_decompress),
       max_decompression_ratio: ov.max_decompression_ratio.or(self.max_decompression_ratio),
       keep_alive: ov.keep_alive.or(self.keep_alive),
-      retry: ov.retry.clone().or_else(|| self.retry.clone()),
+      retry: match (&self.retry, &ov.retry) {
+        (Some(base), Some(over)) => Some(base.merge(over)),
+        (None, Some(over)) => Some(over.clone()),
+        (Some(base), None) => Some(base.clone()),
+        (None, None) => None,
+      },
       tls: ov.tls.clone().or_else(|| self.tls.clone()),
       proxy: ov.proxy.clone().or_else(|| self.proxy.clone()),
       block_private_ips: ov.block_private_ips.or(self.block_private_ips),
@@ -1032,6 +1037,17 @@ fn validate_tls(tls: &HttpTlsConfig) -> Result<(), ConfigValidationError> {
     Ok(())
   }
 }
+fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {
+  if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
+    return Err(ConfigValidationError { path: "retry.backoff_factor".into(), message: "must be finite and >= 1.0".into() });
+  }
+  if let (Some(d), Some(m)) = (r.delay, r.max_delay)
+    && m < d
+  {
+    return Err(ConfigValidationError { path: "retry.max_delay".into(), message: "must be >= retry.delay".into() });
+  }
+  Ok(())
+}
 fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<[NoProxyRule]>>, ConfigValidationError> {
   let ve = |path: String, message: &str| Err(ConfigValidationError { path, message: message.into() });
   if let Some(base) = &config.base_url
@@ -1050,14 +1066,7 @@ fn validate_http_config_non_tls(config: &HttpConfig) -> Result<Option<Arc<[NoPro
     }
   }
   if let Some(r) = &config.retry {
-    if r.backoff_factor.is_some_and(|f| !f.is_finite() || f < 1.0) {
-      return ve("retry.backoff_factor".into(), "must be finite and >= 1.0");
-    }
-    if let (Some(d), Some(m)) = (r.delay, r.max_delay)
-      && m < d
-    {
-      return ve("retry.max_delay".into(), "must be >= retry.delay");
-    }
+    validate_retry_config(r)?;
   }
   let mut no_proxy = None;
   if let Some(p) = &config.proxy {
@@ -1510,24 +1519,48 @@ impl ResponseBody {
   }
 
   pub fn into_stream(&self) -> BoxByteStream {
+    if self.cancelled.load(Ordering::Acquire) {
+      return Box::pin(stream::empty());
+    }
+    if let Err(err) = self.check_declared_len() {
+      return Box::pin(stream::once(async move { Err(err) }));
+    }
     let (max, cancelled, guard) = (self.max_body_bytes, Arc::clone(&self.cancelled), self.take_abort_guard());
     match self.inner.lock().ok().and_then(|mut g| g.take()) {
       None | Some(BodyInner::Empty) => Box::pin(stream::empty()),
       Some(BodyInner::ReadyStream(s)) => s,
-      Some(BodyInner::Buffered(c)) => {
-        Box::pin(stream::once(async move { if max.is_some_and(|m| c.len() > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(c) } }))
-      }
-      Some(BodyInner::Stream(inner)) => Box::pin(stream::unfold((inner, cancelled, guard, 0usize), move |(mut s, c, g, mut seen)| async move {
+      Some(BodyInner::Buffered(c)) => Box::pin(stream::once(async move {
+        if max.is_some_and(|m| c.len() > m) {
+          cancelled.store(true, Ordering::Release);
+          drop(guard);
+          Err(HttpError::decode_error("response body exceeded max_body_bytes"))
+        } else {
+          Ok(c)
+        }
+      })),
+      Some(BodyInner::Stream(inner)) => Box::pin(stream::unfold(Some((inner, cancelled, guard, 0usize)), move |state| async move {
+        let (mut s, c, g, mut seen) = state?;
         if c.load(Ordering::Acquire) {
           return None;
         }
         match s.next().await? {
           Ok(chunk) => {
             seen = seen.saturating_add(chunk.len());
-            let res = if max.is_some_and(|m| seen > m) { Err(HttpError::decode_error("response body exceeded max_body_bytes")) } else { Ok(chunk) };
-            Some((res, (s, c, g, seen)))
+            if max.is_some_and(|m| seen > m) {
+              c.store(true, Ordering::Release);
+              drop(s);
+              drop(g);
+              Some((Err(HttpError::decode_error("response body exceeded max_body_bytes")), None))
+            } else {
+              Some((Ok(chunk), Some((s, c, g, seen))))
+            }
           }
-          Err(e) => Some((Err(e), (s, c, g, seen))),
+          Err(e) => {
+            c.store(true, Ordering::Release);
+            drop(s);
+            drop(g);
+            Some((Err(e), None))
+          }
         }
       })),
     }
@@ -2156,8 +2189,9 @@ pub mod codec {
     }
     let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
     let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect();
-    let decoded = stream::unfold((raw, Some(layers), 0usize, 0usize, false), move |(mut raw, mut ls_opt, mut comp_in, mut dec_out, mut seen)| async move {
-      ls_opt.as_ref()?;
+    let decoded = stream::unfold(Some((raw, layers, 0usize, 0usize, false)), move |state| async move {
+      let (mut raw, layers, mut comp_in, mut dec_out, mut seen) = state?;
+      let mut ls_opt = Some(layers);
       let step: Result<Option<Bytes>, HttpError> = async {
         loop {
           match raw.next().await {
@@ -2223,9 +2257,13 @@ pub mod codec {
       }
       .await;
       match step {
-        Ok(Some(b)) => Some((Ok(b), (raw, ls_opt, comp_in, dec_out, seen))),
+        Ok(Some(b)) => Some((Ok(b), ls_opt.map(|ls| (raw, ls, comp_in, dec_out, seen)))),
         Ok(None) => None,
-        Err(e) => Some((Err(e), (raw, None, comp_in, dec_out, seen))),
+        Err(e) => {
+          drop(raw);
+          drop(ls_opt);
+          Some((Err(e), None))
+        }
       }
     });
     resp.headers.remove("content-encoding");
@@ -2401,28 +2439,34 @@ fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ra
     {
       return Ok(resp);
     }
-    let Some(ce) = resp.headers.get("content-encoding") else {
+    let Some(ce) = resp.headers.get_joined("content-encoding") else {
       return Ok(resp);
     };
     let mut encs = Vec::new();
+    let mut known = true;
     for part in ce.split(',').map(str::trim).filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("identity")) {
       let Some(enc) = CompressionEncoding::parse(part) else {
-        return Ok(resp);
+        known = false;
+        break;
       };
       encs.push(enc);
     }
-    if encs.is_empty() {
+    if !known || encs.is_empty() {
+      drop(ce);
       return Ok(resp);
     }
     #[cfg(not(feature = "compression"))]
     {
       let _ = (max_body, max_ratio);
-      let ce_owned = ce.to_owned();
+      let ce_owned = ce.into_owned();
       resp.cancel();
       Err(HttpError::decode_error(format!("compressed response ('{ce_owned}') requires the `compression` feature")))
     }
     #[cfg(feature = "compression")]
-    codec::wrap_response(resp, &encs, max_body, max_ratio)
+    {
+      drop(ce);
+      codec::wrap_response(resp, &encs, max_body, max_ratio)
+    }
   }
 }
 
@@ -2466,6 +2510,135 @@ impl EventKey for HttpFetchEvent {
   type Output = Result<HttpResponse, HttpError>;
 }
 
+fn hex_nibble(b: u8) -> u8 {
+  match b {
+    b'0'..=b'9' => b - b'0',
+    b'a'..=b'f' => b - b'a' + 10,
+    b'A'..=b'F' => b - b'A' + 10,
+    _ => 0,
+  }
+}
+
+fn decode_data_url_base64(data: &str, max: Option<usize>, keep_body: bool) -> Result<Bytes, HttpError> {
+  let (mut non_ws, mut last2, mut last1) = (0usize, 0u8, 0u8);
+  for &b in data.as_bytes() {
+    if !b.is_ascii_whitespace() {
+      non_ws += 1;
+      last2 = last1;
+      last1 = b;
+    }
+  }
+  let pad = usize::from(last1 == b'=') + usize::from(last1 == b'=' && last2 == b'=');
+  let est_decoded = (non_ws / 4).saturating_mul(3).saturating_sub(pad);
+  if max.is_some_and(|m| est_decoded > m) {
+    return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
+  }
+  if keep_body {
+    let mut cleaned = Vec::with_capacity(non_ws);
+    cleaned.extend(data.as_bytes().iter().copied().filter(|b| !b.is_ascii_whitespace()));
+    let decoded = BASE64_STANDARD.decode(&cleaned).map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))?;
+    if max.is_some_and(|m| decoded.len() > m) {
+      return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
+    }
+    return Ok(Bytes::from(decoded));
+  }
+  let mut in_buf = [0u8; 4096];
+  let mut out_buf = [0u8; 3072];
+  let (mut in_len, mut decoded_len, mut saw_pad) = (0usize, 0usize, false);
+  for &b in data.as_bytes() {
+    if b.is_ascii_whitespace() {
+      continue;
+    }
+    if saw_pad {
+      return Err(HttpError::decode_error("invalid base64: trailing data after padding"));
+    }
+    in_buf[in_len] = b;
+    in_len += 1;
+    if in_len == in_buf.len() {
+      let n = BASE64_STANDARD.decode_slice(in_buf, &mut out_buf).map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))?;
+      decoded_len = decoded_len.saturating_add(n);
+      if max.is_some_and(|m| decoded_len > m) {
+        return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
+      }
+      saw_pad = in_buf[in_len - 1] == b'=';
+      in_len = 0;
+    }
+  }
+  if in_len > 0 {
+    let n = BASE64_STANDARD.decode_slice(&in_buf[..in_len], &mut out_buf).map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))?;
+    decoded_len = decoded_len.saturating_add(n);
+    if max.is_some_and(|m| decoded_len > m) {
+      return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
+    }
+  }
+  Ok(Bytes::new())
+}
+
+fn decode_data_url_percent(data: &str, max: Option<usize>, keep_body: bool) -> Result<Bytes, HttpError> {
+  let b = data.as_bytes();
+  let (mut i, mut escapes) = (0usize, 0usize);
+  while let Some(rel) = memchr::memchr(b'%', &b[i..]) {
+    let p = i + rel;
+    if !b.get(p + 1).is_some_and(u8::is_ascii_hexdigit) || !b.get(p + 2).is_some_and(u8::is_ascii_hexdigit) {
+      return Err(HttpError::decode_error("invalid percent-encoding: malformed percent-encoding"));
+    }
+    escapes += 1;
+    i = p + 3;
+  }
+  let decoded_len = b.len() - escapes * 2;
+  if max.is_some_and(|m| decoded_len > m) {
+    return Err(HttpError::decode_error("response body exceeded max_body_bytes"));
+  }
+  if escapes == 0 {
+    return Ok(if keep_body { Bytes::copy_from_slice(b) } else { Bytes::new() });
+  }
+  if keep_body {
+    let mut out = Vec::with_capacity(decoded_len);
+    let mut pos = 0;
+    while pos < b.len() {
+      if b[pos] == b'%' {
+        out.push((hex_nibble(b[pos + 1]) << 4) | hex_nibble(b[pos + 2]));
+        pos += 3;
+      } else {
+        out.push(b[pos]);
+        pos += 1;
+      }
+    }
+    std::str::from_utf8(&out).map_err(|_| HttpError::decode_error("invalid percent-encoding: invalid UTF-8"))?;
+    return Ok(Bytes::from(out));
+  }
+  let mut buf = [0u8; 4096];
+  let (mut pos, mut len) = (0usize, 0usize);
+  while pos < b.len() {
+    let byte = if b[pos] == b'%' {
+      let v = (hex_nibble(b[pos + 1]) << 4) | hex_nibble(b[pos + 2]);
+      pos += 3;
+      v
+    } else {
+      let v = b[pos];
+      pos += 1;
+      v
+    };
+    buf[len] = byte;
+    len += 1;
+    if len == buf.len() {
+      match std::str::from_utf8(&buf[..len]) {
+        Ok(_) => len = 0,
+        Err(e) if e.error_len().is_none() => {
+          let rem = len - e.valid_up_to();
+          buf.copy_within(e.valid_up_to()..len, 0);
+          len = rem;
+        }
+        Err(_) => return Err(HttpError::decode_error("invalid percent-encoding: invalid UTF-8")),
+      }
+    }
+  }
+  if len > 0 {
+    std::str::from_utf8(&buf[..len]).map_err(|_| HttpError::decode_error("invalid percent-encoding: invalid UTF-8"))?;
+  }
+  Ok(Bytes::new())
+}
+
 pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpResponse>, HttpError> {
   if url.scheme() != "data" {
     return Ok(None);
@@ -2490,13 +2663,8 @@ pub fn handle_data_url(url: &Url, init: &FetchInit) -> Result<Option<HttpRespons
     Some(f) if f.contains('=') => format!("text/plain;{}", media.join(";")),
     _ => media.join(";"),
   };
-  let bytes = if b64 {
-    let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-    BASE64_STANDARD.decode(cleaned.as_bytes()).map_err(|e| HttpError::decode_error(format!("invalid base64: {e}")))?
-  } else {
-    decode_percent_strict(data).map_err(|e| HttpError::decode_error(format!("invalid percent-encoding: {e}")))?.into_bytes()
-  };
-  let body = if init.method.eq_ignore_ascii_case("HEAD") { Bytes::new() } else { Bytes::from(bytes) };
+  let keep_body = !init.method.eq_ignore_ascii_case("HEAD");
+  let body = if b64 { decode_data_url_base64(data, init.max_body_bytes, keep_body)? } else { decode_data_url_percent(data, init.max_body_bytes, keep_body)? };
   Ok(Some(HttpResponse::new(200, "OK", body).with_url(url.as_str()).with_header("content-type", ct)))
 }
 
@@ -2735,6 +2903,13 @@ impl Http {
       Ok(base) if ov.is_empty() => Ok(EffectiveRequest { config: Cow::Borrowed(&base.config), headers: base.headers.clone(), no_proxy: base.no_proxy.clone() }),
       Ok(base) => {
         let ov_no_proxy = validate_http_config_non_tls(ov).map_err(|e| HttpError::config_error(e.to_string()))?;
+        let merged = base.config.merge(ov);
+        if base.config.retry.is_some()
+          && ov.retry.is_some()
+          && let Some(r) = merged.retry.as_ref()
+        {
+          validate_retry_config(r).map_err(|e| HttpError::config_error(e.to_string()))?;
+        }
         if let Some(t) = ov.tls.as_ref() {
           validate_tls(t).map_err(|e| HttpError::config_error(e.to_string()))?;
         }
@@ -2743,7 +2918,7 @@ impl Http {
           ov.headers.apply_to(&mut headers);
         }
         let no_proxy = if ov.proxy.is_some() { ov_no_proxy } else { base.no_proxy.clone() };
-        Ok(EffectiveRequest { config: Cow::Owned(base.config.merge(ov)), headers, no_proxy })
+        Ok(EffectiveRequest { config: Cow::Owned(merged), headers, no_proxy })
       }
       Err(err) if ov.is_empty() => Err(HttpError::config_error(err.to_string())),
       Err(_) => {
