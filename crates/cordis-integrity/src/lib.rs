@@ -224,7 +224,7 @@ pub mod safe_open {
 #[cfg(feature = "hash")]
 mod hash_core {
   use alloc::string::{String, ToString};
-  use core::fmt::{self, Write as _};
+  use core::fmt;
 
   pub const BLAKE3_HASH_LEN: usize = 32;
   pub(super) const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
@@ -280,8 +280,12 @@ mod hash_core {
     IntegrityError::Serialization(e.to_string())
   }
   #[cfg(feature = "pqc")]
+  pub(super) fn version_err(actual: u16, expected: u16, label: &str) -> IntegrityError {
+    IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})"))
+  }
+  #[cfg(feature = "pqc")]
   pub(super) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(), IntegrityError> {
-    (actual == expected).then_some(()).ok_or_else(|| IntegrityError::Serialization(alloc::format!("unsupported {label} version {actual} (expected {expected})")))
+    (actual == expected).then_some(()).ok_or_else(|| version_err(actual, expected, label))
   }
   #[inline]
   pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
@@ -333,7 +337,8 @@ mod hash_core {
         {
           return Err(record_decode_err(IntegrityError::LimitExceeded { kind: self.1, limit: self.0, actual: hint }));
         }
-        let mut out = alloc::vec::Vec::new();
+        let cap = seq.size_hint().map_or(0, |h| h.min(self.0).min(1024));
+        let mut out = alloc::vec::Vec::with_capacity(cap);
         while let Some(item) = seq.next_element()? {
           if out.len() >= self.0 {
             let actual = out.len().saturating_add(1).saturating_add(seq.size_hint().unwrap_or(0));
@@ -378,7 +383,7 @@ mod hash_core {
       to_arr(s, "BLAKE3 hash").map(Self)
     }
     pub fn to_hex(&self) -> String {
-      crate::codec::encode_hex_lower(&self.0)
+      String::from(blake3::Hash::from(self.0).to_hex().as_str())
     }
     pub fn from_hex(h: &str) -> Result<Self, IntegrityError> {
       crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
@@ -392,11 +397,7 @@ mod hash_core {
   }
   impl fmt::Display for Blake3Hash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      for &b in &self.0 {
-        f.write_char(crate::codec::HEX_LOWER[(b >> 4) as usize] as char)?;
-        f.write_char(crate::codec::HEX_LOWER[(b & 0x0f) as usize] as char)?;
-      }
-      Ok(())
+      f.write_str(blake3::Hash::from(self.0).to_hex().as_str())
     }
   }
   impl fmt::Debug for Blake3Hash {
@@ -431,17 +432,21 @@ mod hash_core {
     }
   }
   impl Blake3Hasher {
+    #[inline]
     pub fn new() -> Self {
       Self::default()
     }
+    #[inline]
     pub fn update(&mut self, i: &[u8]) -> &mut Self {
       self.inner.update(i);
       self
     }
+    #[inline]
     pub fn update_len_prefixed(&mut self, i: &[u8]) -> &mut Self {
       self.inner.update(&(i.len() as u64).to_le_bytes()).update(i);
       self
     }
+    #[inline]
     pub fn finalize(&self) -> Blake3Hash {
       Blake3Hash(*self.inner.finalize().as_bytes())
     }
@@ -460,7 +465,22 @@ pub mod codec {
 
   pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
   pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
-  pub(super) const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+  const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
+  const HEX_LUT: [u8; 256] = {
+    let mut t = [0xFFu8; 256];
+    let mut i = 0u8;
+    while i < 10 {
+      t[(b'0' + i) as usize] = i;
+      i += 1;
+    }
+    let mut i = 0u8;
+    while i < 6 {
+      t[(b'a' + i) as usize] = 10 + i;
+      t[(b'A' + i) as usize] = 10 + i;
+      i += 1;
+    }
+    t
+  };
 
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum PostcardDecodeError {
@@ -483,12 +503,8 @@ pub mod codec {
 
   #[inline]
   pub fn hex_nibble(b: u8) -> Option<u8> {
-    match b {
-      b'0'..=b'9' => Some(b - b'0'),
-      b'a'..=b'f' => Some(b - b'a' + 10),
-      b'A'..=b'F' => Some(b - b'A' + 10),
-      _ => None,
-    }
+    let v = HEX_LUT[b as usize];
+    (v != 0xFF).then_some(v)
   }
   #[inline]
   pub fn encode_postcard<T: Serialize + ?Sized>(value: &T) -> Result<Vec<u8>, postcard::Error> {
@@ -510,8 +526,8 @@ pub mod codec {
       return Err(PostcardDecodeError::PayloadTooLarge { actual: bytes.len(), max: max_bytes });
     }
     let mut inner = postcard::Deserializer::from_bytes(bytes);
-    let st = DepthState(Cell::new(0), max_depth, Cell::new(false));
-    let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.2.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
+    let st = DepthState(Cell::new(max_depth), Cell::new(false));
+    let val = T::deserialize(DepthWrap(&mut inner, &st)).map_err(|e| if st.1.get() { PostcardDecodeError::DepthExceeded { max: max_depth } } else { e.into() })?;
     let rem = inner.finalize()?;
     if !rem.is_empty() {
       return Err(PostcardDecodeError::TrailingBytes { count: rem.len() });
@@ -519,22 +535,24 @@ pub mod codec {
     Ok(val)
   }
 
-  struct DepthState(Cell<usize>, usize, Cell<bool>);
+  struct DepthState(Cell<usize>, Cell<bool>);
   struct DepthGuard<'a>(&'a DepthState);
   struct DepthWrap<'a, T>(T, &'a DepthState);
   impl Drop for DepthGuard<'_> {
+    #[inline]
     fn drop(&mut self) {
-      self.0.0.set(self.0.0.get().saturating_sub(1));
+      self.0.0.set(self.0.0.get() + 1);
     }
   }
   impl DepthState {
+    #[inline]
     fn enter<E: de::Error>(&self) -> Result<DepthGuard<'_>, E> {
-      let cur = self.0.get();
-      if cur >= self.1 {
-        self.2.set(true);
+      let rem = self.0.get();
+      if rem == 0 {
+        self.1.set(true);
         return Err(de::Error::custom("postcard nesting depth exceeded"));
       }
-      self.0.set(cur + 1);
+      self.0.set(rem - 1);
       Ok(DepthGuard(self))
     }
   }
@@ -543,33 +561,41 @@ pub mod codec {
     (dl: $($m:ident($($a:ident: $t:ty),*)),*; dn: $($nm:ident($($na:ident: $nt:ty),*)),*; vv: $($vm:ident($($va:ident: $vt:ty)?)),*; vw: $($wm:ident<$wb:ident>),*) => {
       impl<'a, 'de, D: Deserializer<'de>> Deserializer<'de> for DepthWrap<'a, D> {
         type Error = D::Error;
+        #[inline]
         fn is_human_readable(&self) -> bool { self.0.is_human_readable() }
-        $(fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
-        $(fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
+        $(#[inline] fn $m<V: Visitor<'de>>(self, $($a: $t,)* v: V) -> Result<V::Value, Self::Error> { self.0.$m($($a,)* v) })*
+        $(#[inline] fn $nm<V: Visitor<'de>>(self, $($na: $nt,)* v: V) -> Result<V::Value, Self::Error> { let _g = self.1.enter::<Self::Error>()?; self.0.$nm($($na,)* DepthWrap(v, self.1)) })*
       }
       impl<'a, 'de, V: Visitor<'de>> Visitor<'de> for DepthWrap<'a, V> {
         type Value = V::Value;
         fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { self.0.expecting(f) }
-        $(fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
-        $(fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
+        $(#[inline] fn $vm<E: de::Error>(self $(, $va: $vt)?) -> Result<Self::Value, E> { self.0.$vm($($va)?) })*
+        $(#[inline] fn $wm<T: $wb<'de>>(self, x: T) -> Result<Self::Value, T::Error> { self.0.$wm(DepthWrap(x, self.1)) })*
       }
       impl<'a, 'de, A: SeqAccess<'de>> SeqAccess<'de> for DepthWrap<'a, A> {
         type Error = A::Error;
+        #[inline]
         fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, s: T) -> Result<Option<T::Value>, Self::Error> { self.0.next_element_seed(DepthWrap(s, self.1)) }
+        #[inline]
         fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
       }
       impl<'a, 'de, A: MapAccess<'de>> MapAccess<'de> for DepthWrap<'a, A> {
         type Error = A::Error;
+        #[inline]
         fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, s: K) -> Result<Option<K::Value>, Self::Error> { self.0.next_key_seed(DepthWrap(s, self.1)) }
+        #[inline]
         fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, s: V) -> Result<V::Value, Self::Error> { self.0.next_value_seed(DepthWrap(s, self.1)) }
+        #[inline]
         fn next_entry_seed<K: DeserializeSeed<'de>, V: DeserializeSeed<'de>>(&mut self, k: K, v: V) -> Result<Option<(K::Value, V::Value)>, Self::Error> {
           self.0.next_entry_seed(DepthWrap(k, self.1), DepthWrap(v, self.1))
         }
+        #[inline]
         fn size_hint(&self) -> Option<usize> { self.0.size_hint() }
       }
       impl<'a, 'de, A: EnumAccess<'de>> EnumAccess<'de> for DepthWrap<'a, A> {
         type Error = A::Error;
         type Variant = DepthWrap<'a, A::Variant>;
+        #[inline]
         fn variant_seed<V: DeserializeSeed<'de>>(self, s: V) -> Result<(V::Value, Self::Variant), Self::Error> {
           let (v, r) = self.0.variant_seed(DepthWrap(s, self.1))?;
           Ok((v, DepthWrap(r, self.1)))
@@ -577,13 +603,18 @@ pub mod codec {
       }
       impl<'a, 'de, A: VariantAccess<'de>> VariantAccess<'de> for DepthWrap<'a, A> {
         type Error = A::Error;
+        #[inline]
         fn unit_variant(self) -> Result<(), Self::Error> { self.0.unit_variant() }
+        #[inline]
         fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, s: T) -> Result<T::Value, Self::Error> { self.0.newtype_variant_seed(DepthWrap(s, self.1)) }
+        #[inline]
         fn tuple_variant<V: Visitor<'de>>(self, l: usize, v: V) -> Result<V::Value, Self::Error> { self.0.tuple_variant(l, DepthWrap(v, self.1)) }
+        #[inline]
         fn struct_variant<V: Visitor<'de>>(self, f: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> { self.0.struct_variant(f, DepthWrap(v, self.1)) }
       }
       impl<'a, 'de, T: DeserializeSeed<'de>> DeserializeSeed<'de> for DepthWrap<'a, T> {
         type Value = T::Value;
+        #[inline]
         fn deserialize<D: Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> { self.0.deserialize(DepthWrap(d, self.1)) }
       }
     };
@@ -602,18 +633,22 @@ pub mod codec {
   );
 
   pub fn encode_hex_lower(bytes: &[u8]) -> String {
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-      out.push(HEX_LOWER[(b >> 4) as usize] as char);
-      out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    let mut out = vec![0u8; bytes.len().saturating_mul(2)];
+    for (&b, dst) in bytes.iter().zip(out.as_chunks_mut::<2>().0) {
+      dst[0] = HEX_LOWER[(b >> 4) as usize];
+      dst[1] = HEX_LOWER[(b & 0x0f) as usize];
     }
-    out
+    String::from_utf8(out).unwrap_or_default()
   }
 
   fn decode_hex_into(bytes: &[u8], out: &mut [u8]) -> Result<(), String> {
     for (i, &[hi_b, lo_b]) in bytes.as_chunks::<2>().0.iter().enumerate() {
-      let hi = hex_nibble(hi_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2))?;
-      let lo = hex_nibble(lo_b).ok_or_else(|| alloc::format!("invalid hex byte at offset {}", i * 2 + 1))?;
+      let hi = HEX_LUT[hi_b as usize];
+      let lo = HEX_LUT[lo_b as usize];
+      if (hi | lo) >= 0x80 {
+        let off = if hi == 0xFF { i * 2 } else { i * 2 + 1 };
+        return Err(alloc::format!("invalid hex byte at offset {off}"));
+      }
       out[i] = (hi << 4) | lo;
     }
     Ok(())
@@ -666,7 +701,7 @@ pub mod ledger {
   use std::fmt;
   use std::sync::atomic::{AtomicBool, Ordering};
 
-  use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard};
+  use crate::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
   use crate::{Blake3Hash, Blake3Hasher, DecodeErrGuard, IntegrityError, blake3_hash, de_bounded_seq, map_decode_err, record_decode_err, ser_err};
   #[cfg(feature = "pqc")]
   pub use checkpoint::*;
@@ -735,6 +770,30 @@ pub mod ledger {
     de_bounded_seq::<LedgerEntry, D>(d, LEDGER_DECODE_LIMITS.get().0, "ledger entries").map(VecDeque::from)
   }
 
+  #[inline]
+  fn varint_len(v: u64) -> usize {
+    if v == 0 { 1 } else { (64 - v.leading_zeros() as usize).div_ceil(7) }
+  }
+
+  struct HashFlavor(blake3::Hasher);
+  impl postcard::ser_flavors::Flavor for HashFlavor {
+    type Output = Blake3Hash;
+    #[inline]
+    fn try_push(&mut self, data: u8) -> postcard::Result<()> {
+      self.0.update(&[data]);
+      Ok(())
+    }
+    #[inline]
+    fn try_extend(&mut self, data: &[u8]) -> postcard::Result<()> {
+      self.0.update(data);
+      Ok(())
+    }
+    #[inline]
+    fn finalize(self) -> postcard::Result<Self::Output> {
+      Ok(Blake3Hash::from_bytes(*self.0.finalize().as_bytes()))
+    }
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct LedgerEntry {
     pub seq: u64,
@@ -746,8 +805,22 @@ pub mod ledger {
   }
   impl LedgerEntry {
     fn compute_entry_hash(seq: u64, prev: &Blake3Hash, payload: &Blake3Hash, kind: &str) -> Blake3Hash {
+      const D: usize = LEDGER_DOMAIN.len();
+      const HDR: usize = D + 80;
+      const FAST_KIND_MAX: usize = 256;
+      let kb = kind.as_bytes();
+      if kb.len() <= FAST_KIND_MAX {
+        let mut buf = [0u8; HDR + FAST_KIND_MAX];
+        buf[..D].copy_from_slice(LEDGER_DOMAIN);
+        buf[D..D + 8].copy_from_slice(&seq.to_le_bytes());
+        buf[D + 8..D + 40].copy_from_slice(prev.as_bytes());
+        buf[D + 40..D + 72].copy_from_slice(payload.as_bytes());
+        buf[D + 72..HDR].copy_from_slice(&(kb.len() as u64).to_le_bytes());
+        buf[HDR..HDR + kb.len()].copy_from_slice(kb);
+        return blake3_hash(&buf[..HDR + kb.len()]);
+      }
       let mut h = Blake3Hasher::new();
-      h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kind.as_bytes());
+      h.update(LEDGER_DOMAIN).update(&seq.to_le_bytes()).update(prev.as_bytes()).update(payload.as_bytes()).update_len_prefixed(kb);
       h.finalize()
     }
   }
@@ -878,20 +951,24 @@ pub mod ledger {
       if self.entries.len() > self.limits.max_entries {
         return Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: self.limits.max_entries, actual: self.entries.len() });
       }
+      let mut exact_len = varint_len(self.evicted_count) + 32 + varint_len(self.entries.len() as u64);
       for entry in &self.entries {
         self.check_kind(&entry.kind)?;
+        exact_len = exact_len.saturating_add(varint_len(entry.seq) + 96 + varint_len(entry.kind.len() as u64) + entry.kind.len());
       }
-      let bytes = encode_postcard(self).map_err(ser_err)?;
-      if bytes.len() > self.limits.max_bytes {
-        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: self.limits.max_bytes, actual: bytes.len() });
+      if exact_len > self.limits.max_bytes {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: self.limits.max_bytes, actual: exact_len });
       }
-      Ok(bytes)
+      let mut buf = vec![0u8; exact_len];
+      let written = postcard::to_slice(self, &mut buf).map_err(ser_err)?.len();
+      buf.truncate(written);
+      Ok(buf)
     }
 
     pub fn append_postcard<T: Serialize>(&mut self, kind: impl Into<String>, payload: &T) -> Result<&LedgerEntry, IntegrityError> {
       let kind = kind.into();
       self.check_kind(&kind)?;
-      let payload_hash = blake3_hash(&encode_postcard(payload).map_err(ser_err)?);
+      let payload_hash = postcard::serialize_with_flavor(payload, HashFlavor(blake3::Hasher::new())).map_err(ser_err)?;
       self.try_push_entry(kind, payload_hash)
     }
 
@@ -1007,7 +1084,7 @@ pub mod ledger {
     use super::IntegrityLedger;
     use crate::codec::encode_postcard;
     use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore};
-    use crate::{Blake3Hash, Blake3Hasher, IntegrityError, check_version, ser_err};
+    use crate::{Blake3Hash, IntegrityError, blake3_hash, check_version, ser_err};
 
     pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
     const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
@@ -1044,9 +1121,14 @@ pub mod ledger {
     }
     impl LedgerCheckpoint {
       pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
-        let mut h = Blake3Hasher::new();
-        h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
-        h.finalize()
+        const D: usize = LEDGER_CHECKPOINT_DOMAIN.len();
+        let mut buf = [0u8; D + 74];
+        buf[..D].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
+        buf[D..D + 2].copy_from_slice(&v.to_le_bytes());
+        buf[D + 2..D + 10].copy_from_slice(&n.to_le_bytes());
+        buf[D + 10..D + 42].copy_from_slice(head.as_bytes());
+        buf[D + 42..D + 74].copy_from_slice(key_id.as_bytes());
+        blake3_hash(&buf)
       }
       fn as_wire(&self) -> CheckpointWire<'_> {
         CheckpointWire { version: self.version, key_id: &self.key_id, body: (self.entry_count, &self.head_hash), signature: &self.signature }
@@ -1064,7 +1146,6 @@ pub mod ledger {
         SignedEnvelope::<(u64, Blake3Hash)>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL).map(Self::from_envelope)
       }
       fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-        check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
         pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
       }
       pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
@@ -1213,12 +1294,12 @@ pub mod ledger {
 #[cfg(feature = "pqc")]
 pub mod pqc {
   use std::cell::Cell;
-  use std::collections::{HashMap, HashSet};
+  use std::collections::{HashMap, HashSet, hash_map::Entry};
   use std::fmt;
   use std::sync::Arc;
 
   use crate::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard, decode_postcard_with_limits, encode_postcard};
-  use crate::{Blake3Hash, Blake3Hasher, DecodeErrGuard, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, de_bounded_seq, map_decode_err, ser_err, to_arr};
+  use crate::{Blake3Hash, Blake3Hasher, DecodeErrGuard, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, check_version, de_bounded_seq, map_decode_err, ser_err, to_arr, version_err};
   use fips204::ml_dsa_65;
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
   use serde::de::{self, DeserializeOwned, SeqAccess, Visitor};
@@ -1489,11 +1570,14 @@ pub mod pqc {
   }
 
   fn upsert_entry(keys: &mut HashMap<Blake3Hash, TrustStoreEntry>, id: Blake3Hash, entry: TrustStoreEntry) -> Result<(), IntegrityError> {
-    if let Some(existing) = keys.get_mut(&id) {
-      let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-      (existing.not_before, existing.expires_at) = (nb, exp);
-    } else {
-      keys.insert(id, entry);
+    match keys.entry(id) {
+      Entry::Occupied(mut occ) => {
+        let existing = occ.get_mut();
+        (existing.not_before, existing.expires_at) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+      }
+      Entry::Vacant(vac) => {
+        vac.insert(entry);
+      }
     }
     Ok(())
   }
@@ -1538,28 +1622,37 @@ pub mod pqc {
       self.keys.remove(&id);
       self.revoked.insert(id)
     }
+    #[inline]
     pub fn get(&self, id: &Blake3Hash) -> Option<&MlDsa65PublicKey> {
-      (!self.revoked.contains(id)).then(|| self.keys.get(id).map(|entry| &entry.key)).flatten()
+      self.keys.get(id).map(|entry| &entry.key)
     }
     /// Returns the `(not_before, expires_at)` validity window in O(1) for an active trusted key,
     /// or `None` if the key is revoked or unknown.
+    #[inline]
     pub fn validity_window(&self, id: &Blake3Hash) -> Option<(Option<u64>, Option<u64>)> {
-      (!self.revoked.contains(id)).then(|| self.keys.get(id).map(|entry| (entry.not_before, entry.expires_at))).flatten()
+      self.keys.get(id).map(|entry| (entry.not_before, entry.expires_at))
     }
     /// Resolves a trusted key by ID using O(1) revocation and membership checks only.
     ///
     /// This method does **not** evaluate key validity windows (`not_before` / `expires_at`).
     /// Use [`Self::resolve_key_at`] when time-bounded validity enforcement is required.
+    #[inline]
     pub fn resolve_key(&self, id: &Blake3Hash) -> Result<&MlDsa65PublicKey, IntegrityError> {
-      if self.is_revoked(id) { Err(IntegrityError::RevokedKey(*id)) } else { self.get(id).ok_or(IntegrityError::UntrustedKey(*id)) }
+      if let Some(entry) = self.keys.get(id) {
+        Ok(&entry.key)
+      } else if self.revoked.contains(id) {
+        Err(IntegrityError::RevokedKey(*id))
+      } else {
+        Err(IntegrityError::UntrustedKey(*id))
+      }
     }
     /// Resolves a trusted key by ID in O(1), enforcing revocation status and inclusive
     /// `[not_before, expires_at]` UNIX-second validity bounds at `now_unix_secs`.
+    #[inline]
     pub fn resolve_key_at(&self, id: &Blake3Hash, now_unix_secs: u64) -> Result<&MlDsa65PublicKey, IntegrityError> {
-      if self.is_revoked(id) {
-        return Err(IntegrityError::RevokedKey(*id));
-      }
-      let entry = self.keys.get(id).ok_or(IntegrityError::UntrustedKey(*id))?;
+      let Some(entry) = self.keys.get(id) else {
+        return if self.revoked.contains(id) { Err(IntegrityError::RevokedKey(*id)) } else { Err(IntegrityError::UntrustedKey(*id)) };
+      };
       if let Some(not_before) = entry.not_before
         && now_unix_secs < not_before
       {
@@ -1572,29 +1665,34 @@ pub mod pqc {
       }
       Ok(&entry.key)
     }
+    #[inline]
     pub fn contains(&self, id: &Blake3Hash) -> bool {
-      !self.revoked.contains(id) && self.keys.contains_key(id)
+      self.keys.contains_key(id)
     }
+    #[inline]
     pub fn is_revoked(&self, id: &Blake3Hash) -> bool {
       self.revoked.contains(id)
     }
+    #[inline]
     pub fn len(&self) -> usize {
       self.keys.len()
     }
+    #[inline]
     pub fn is_empty(&self) -> bool {
       self.keys.is_empty()
     }
+    #[inline]
     pub fn revoked_len(&self) -> usize {
       self.revoked.len()
     }
     /// Iterates over all active (non-revoked) `(key_id, public_key)` pairs in arbitrary order.
     pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
-      self.keys.iter().filter(|(id, _)| !self.revoked.contains(*id)).map(|(id, entry)| (id, &entry.key))
+      self.keys.iter().map(|(id, entry)| (id, &entry.key))
     }
     /// Iterates over all active (non-revoked) `(key_id, public_key, (not_before, expires_at))`
     /// entries in arbitrary order.
     pub fn entries(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey, (Option<u64>, Option<u64>))> {
-      self.keys.iter().filter(|(id, _)| !self.revoked.contains(*id)).map(|(id, entry)| (id, &entry.key, (entry.not_before, entry.expires_at)))
+      self.keys.iter().map(|(id, entry)| (id, &entry.key, (entry.not_before, entry.expires_at)))
     }
     /// Iterates over all revoked key IDs in arbitrary order.
     pub fn revoked(&self) -> impl Iterator<Item = &Blake3Hash> {
@@ -1611,10 +1709,19 @@ pub mod pqc {
         return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
       }
       validate_window(&id, not_before, expires_at)?;
-      if !self.keys.contains_key(&id) && self.keys.len() >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
-        return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.keys.len().saturating_add(1) });
+      let cur_len = self.keys.len();
+      match self.keys.entry(id) {
+        Entry::Occupied(mut occ) => {
+          let existing = occ.get_mut();
+          (existing.not_before, existing.expires_at) = intersect_windows(&id, (existing.not_before, existing.expires_at), (not_before, expires_at))?;
+        }
+        Entry::Vacant(vac) => {
+          if cur_len >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+            return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: cur_len.saturating_add(1) });
+          }
+          vac.insert(TrustStoreEntry { key: pk, not_before, expires_at });
+        }
       }
-      upsert_entry(&mut self.keys, id, TrustStoreEntry { key: pk, not_before, expires_at })?;
       Ok(id)
     }
 
@@ -1624,19 +1731,28 @@ pub mod pqc {
       if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
         return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_revoked });
       }
-      let remaining_keys = self.keys.keys().filter(|id| !other.revoked.contains(*id)).count();
-      let new_keys = other.keys.keys().filter(|id| !self.revoked.contains(*id) && !other.revoked.contains(*id) && !self.keys.contains_key(*id)).count();
+      let removed_keys = if other.revoked.is_empty() {
+        0
+      } else if other.revoked.len() < self.keys.len() {
+        other.revoked.iter().filter(|id| self.keys.contains_key(*id)).count()
+      } else {
+        self.keys.keys().filter(|id| other.revoked.contains(*id)).count()
+      };
+      let remaining_keys = self.keys.len() - removed_keys;
+      let mut new_keys = 0usize;
+      for (id, entry) in &other.keys {
+        if self.revoked.contains(id) {
+          continue;
+        }
+        if let Some(existing) = self.keys.get(id) {
+          intersect_windows(id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+        } else {
+          new_keys += 1;
+        }
+      }
       let total_keys = remaining_keys.saturating_add(new_keys);
       if total_keys > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
         return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: total_keys });
-      }
-      for (id, entry) in &other.keys {
-        if !self.revoked.contains(id)
-          && !other.revoked.contains(id)
-          && let Some(existing) = self.keys.get(id)
-        {
-          intersect_windows(id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
-        }
       }
       for id in other.revoked {
         self.keys.remove(&id);
@@ -1855,15 +1971,39 @@ pub mod pqc {
   #[derive(Deserialize)]
   struct TrustStoreLegacyWire(#[serde(deserialize_with = "de_trust_keys")] Vec<MlDsa65PublicKey>, #[serde(deserialize_with = "de_trust_revoked")] Vec<Blake3Hash>);
 
+  enum SerEntries<'a> {
+    Keys(&'a [&'a TrustStoreEntry]),
+    Windows(&'a [&'a TrustStoreEntry]),
+  }
+  impl Serialize for SerEntries<'_> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+      use serde::ser::SerializeSeq as _;
+      match self {
+        Self::Keys(es) => {
+          let mut seq = s.serialize_seq(Some(es.len()))?;
+          for e in *es {
+            seq.serialize_element(&e.key)?;
+          }
+          seq.end()
+        }
+        Self::Windows(es) => {
+          let mut seq = s.serialize_seq(Some(es.len()))?;
+          for e in *es {
+            seq.serialize_element(&(e.not_before, e.expires_at))?;
+          }
+          seq.end()
+        }
+      }
+    }
+  }
+
   impl Serialize for TrustStore {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
       let mut entries: Vec<&TrustStoreEntry> = self.keys.values().collect();
       entries.sort_unstable_by_key(|e| e.key.key_id());
-      let keys: Vec<&MlDsa65PublicKey> = entries.iter().map(|e| &e.key).collect();
-      let windows: Vec<(Option<u64>, Option<u64>)> = entries.iter().map(|e| (e.not_before, e.expires_at)).collect();
       let mut revoked: Vec<Blake3Hash> = self.revoked.iter().copied().collect();
       revoked.sort_unstable();
-      (&keys, &revoked, &windows).serialize(s)
+      (SerEntries::Keys(&entries), &revoked, SerEntries::Windows(&entries)).serialize(s)
     }
   }
   impl<'de> Deserialize<'de> for TrustStore {
@@ -1973,7 +2113,7 @@ pub mod pqc {
     pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
       let guard = EnvelopeVerGuard::enter(expected_version);
       let env = decode_postcard_with_limits::<VersionedEnvelope<B>>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH)
-        .map_err(|e| if let Some(actual) = guard.take_mismatch() { check_version(actual, expected_version, label).unwrap_err() } else { map_decode_err(e, "postcard bytes", label) })?;
+        .map_err(|e| if let Some(actual) = guard.take_mismatch() { version_err(actual, expected_version, label) } else { map_decode_err(e, "postcard bytes", label) })?;
       Ok(Self { version: env.version, key_id: env.key_id, body: env.body, signature: env.signature })
     }
   }

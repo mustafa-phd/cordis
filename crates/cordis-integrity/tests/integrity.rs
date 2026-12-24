@@ -14,6 +14,7 @@ fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
   }
   let s = Sample { id: 7, tag: "cordis".into() };
   let bytes = s.to_postcard().unwrap();
+  assert_eq!(encode_postcard(&s).unwrap(), bytes);
   assert_eq!(Sample::from_postcard(&bytes).unwrap(), s);
   assert_eq!(Sample::from_postcard_bounded(&bytes).unwrap(), s);
   assert_eq!(decode_postcard::<Sample>(&bytes).unwrap(), s);
@@ -37,6 +38,20 @@ fn postcard_and_hex_codecs_enforce_bounds_and_strict_decoding() {
   assert_eq!(hex_nibble(b'a'), Some(10));
   assert_eq!(hex_nibble(b'F'), Some(15));
   assert_eq!(hex_nibble(b'g'), None);
+  // Exhaustive hex_nibble check across all 256 byte values + exact error offset reporting.
+  for b in 0u8..=255 {
+    let expected = match b {
+      b'0'..=b'9' => Some(b - b'0'),
+      b'a'..=b'f' => Some(b - b'a' + 10),
+      b'A'..=b'F' => Some(b - b'A' + 10),
+      _ => None,
+    };
+    assert_eq!(hex_nibble(b), expected);
+  }
+  assert_eq!(encode_hex_lower(&[]), "");
+  assert_eq!(decode_hex_bytes("").unwrap(), Vec::<u8>::new());
+  assert!(decode_hex_array::<2>("0a1z").unwrap_err().contains("offset 3"));
+  assert!(decode_hex_array::<2>("0az1").unwrap_err().contains("offset 2"));
 }
 
 #[cfg(feature = "std")]
@@ -68,6 +83,7 @@ mod hash_tests {
     assert_ne!(a.finalize(), b.finalize());
 
     // Hex, slice, postcard, constant-time eq, Ord/Hash consistency.
+    assert_eq!(format!("{h1}"), h1.to_hex());
     assert_eq!(Blake3Hash::from_hex(&h1.to_hex()).unwrap(), h1);
     assert_eq!(Blake3Hash::try_from_slice(h1.as_bytes()).unwrap(), h1);
     assert!(matches!(Blake3Hash::try_from_slice(&[0u8; 31]), Err(IntegrityError::InvalidLength { expected: BLAKE3_HASH_LEN, actual: 31, .. })));
@@ -149,6 +165,25 @@ mod ledger_tests {
     lim.append("123456789", blake3_hash(b"x")); // append() truncates safely to max_kind_bytes
     assert_eq!(lim.get(0).unwrap().kind.len(), 8);
     assert!(matches!(IntegrityLedger::from_postcard_verified_with_limits(&bytes, limits), Err(IntegrityError::LimitExceeded { .. })));
+
+    // Exact-length to_postcard enforces max_bytes fail-fast and matches append_postcard zero-alloc hash.
+    let mut tight_bytes = IntegrityLedger::with_limits(LedgerLimits { max_entries: 16, max_bytes: 150, max_kind_bytes: 1024 });
+    let complex_payload = (42u64, "nested".to_owned(), vec![1u8, 2, 3, 4, 5]);
+    let expected_payload_hash = blake3_hash(&encode_postcard(&complex_payload).unwrap());
+    let e0 = tight_bytes.append_postcard("short", &complex_payload).unwrap().clone();
+    assert_eq!(e0.payload_hash, expected_payload_hash);
+    assert!(tight_bytes.to_postcard().is_ok());
+    tight_bytes.append("second", blake3_hash(b"2"));
+    assert!(matches!(tight_bytes.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 150, .. })));
+
+    // Short (<= 256B fast path) and long (> 256B streaming path) entry kinds both verify identically.
+    let mut kind_ledger = IntegrityLedger::new();
+    kind_ledger.append("a".repeat(256), blake3_hash(b"256"));
+    kind_ledger.append("b".repeat(257), blake3_hash(b"257"));
+    kind_ledger.append("c".repeat(1024), blake3_hash(b"1024"));
+    let kw = kind_ledger.to_postcard().unwrap();
+    let krt = IntegrityLedger::from_postcard_verified(&kw).unwrap();
+    assert_eq!(krt, kind_ledger);
   }
 
   #[test]
@@ -557,6 +592,11 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   // Appending to ledger invalidates checkpoint count match.
   ledger.append("next", blake3_hash(b"v2"));
   assert!(matches!(ledger.verify_checkpoint(&rt, kp.public_key()), Err(IntegrityError::SequenceMismatch { .. })));
+
+  // Verify fixed-buffer signing_payload matches streaming Blake3Hasher byte-for-byte.
+  let mut h = cordis_integrity::Blake3Hasher::new();
+  h.update(b"cordis:integrity:ledger-checkpoint:v1\0").update(&cp.version.to_le_bytes()).update(&cp.entry_count.to_le_bytes()).update(cp.head_hash.as_bytes()).update(cp.key_id.as_bytes());
+  assert_eq!(LedgerCheckpoint::signing_payload(cp.version, cp.entry_count, &cp.head_hash, &cp.key_id), h.finalize());
 }
 
 #[cfg(all(feature = "ledger", feature = "pqc"))]
