@@ -3930,7 +3930,7 @@ pub mod middleware {
           if let Some((a, b)) = range {
             f = f.slice(Some(a as i64), Some((b + 1) as i64));
           }
-          f.stream(version)
+          f.stream_with(version)
         })?;
         match strm.next().await {
           Some(Ok(first)) if first.len() as u64 > expected_len => Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read")),

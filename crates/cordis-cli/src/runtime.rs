@@ -1886,7 +1886,7 @@ pub mod include {
     async fn read_bounded_config_text(fs: &Fs, url: &Url) -> Result<String, IncludeError> {
       use futures_util::StreamExt;
       const MAX_CONFIG_BYTES: usize = crate::cli::env::io::MAX_CONFIG_FILE_BYTES;
-      let mut stream = fs.file(PathInput::from(url.clone()))?.stream(None)?;
+      let mut stream = fs.file(PathInput::from(url.clone()))?.stream()?;
       let mut buf = Vec::new();
       while let Some(chunk) = stream.next().await {
         let bytes = chunk?;
@@ -1999,7 +1999,7 @@ pub mod include {
       let names: HashSet<String> = self.watched_urls().into_iter().filter_map(|u| u.path().rsplit('/').next().filter(|s| !s.is_empty()).map(str::to_owned)).collect();
       let dir = st.url.join("./").unwrap_or_else(|_| st.url.clone());
       let filter = WatchFilter::Predicate(Arc::new(move |rel, d| !d && names.contains(rel)));
-      let watcher = st.fs.watch(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: Some(25) })?;
+      let watcher = st.fs.watch_with(PathInput::from(dir), WatchOptions { filter: Some(filter), debounce_ms: Some(25) })?;
       let weak = Arc::downgrade(&self.state);
       let unsub = watcher.on_event(move |_| {
         if let Some(s) = weak.upgrade() {
@@ -4679,7 +4679,7 @@ pub mod worker {
         for (dir, names) in by_dir {
           let Ok(url) = Url::from_directory_path(&dir) else { continue };
           let filter = WatchFilter::Predicate(Arc::new(move |rel, is_dir| !is_dir && names.contains(rel.replace('\\', "/").rsplit('/').next().unwrap_or(rel))));
-          if let Ok(w) = fs.watch(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }) {
+          if let Ok(w) = fs.watch_with(url, WatchOptions { debounce_ms: Some(15), filter: Some(filter) }) {
             let tx_c = tx.clone();
             let unsub = w.on_change(move |_| {
               let _ = tx_c.try_send(());

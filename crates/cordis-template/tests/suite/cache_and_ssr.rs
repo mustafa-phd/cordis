@@ -2320,15 +2320,15 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   use std::sync::{Arc, RwLock};
   use std::time::Duration;
 
-  use cordis_fs::{Fs, MemoryFs, MkdirOptions, RemoveOptions, WatchEvent, WatchEventKind, WatchOptions, Watcher, WriteOptions};
+  use cordis_fs::{Fs, MemoryFs, WatchEvent, WatchEventKind, WatchOptions, Watcher};
   use cordis_template::TemplateWatcher;
 
   // 1. MemoryFs watch events with percent-encoded spaces and Unicode paths evict matching entries while preserving unrelated roots.
   let fs = Fs::new();
   let _mount = fs.mount("mem://", Arc::new(MemoryFs::new())).unwrap();
-  fs.mkdir("mem:///my%20site/nested%20dir", MkdirOptions { recursive: true }).await.unwrap();
+  fs.mkdir_all("mem:///my%20site/nested%20dir").await.unwrap();
   let file_url = "mem:///my%20site/nested%20dir/caf%C3%A9.cordis";
-  fs.write_file(file_url, "<p>v1</p>", WriteOptions::default()).await.unwrap();
+  fs.write_file(file_url, "<p>v1</p>").await.unwrap();
 
   let cache = Arc::new(RwLock::new(TemplateCache::new()));
   let seed = |cache: &Arc<RwLock<TemplateCache>>| {
@@ -2344,7 +2344,7 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
   let watcher = TemplateWatcher::watch(&fs, "mem:///my%20site", Arc::clone(&cache), Some(10), Some(Arc::new(move |_| n.notify_waiters()))).unwrap();
 
   // Edit triggers percent-decoded Modify invalidation.
-  fs.write_file(file_url, "<p>v2</p>", WriteOptions::default()).await.unwrap();
+  fs.write_file(file_url, "<p>v2</p>").await.unwrap();
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
       let gone = {
@@ -2363,7 +2363,7 @@ async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_over
 
   // Remove triggers percent-decoded Remove invalidation.
   seed(&cache);
-  fs.remove(file_url, RemoveOptions::default()).await.unwrap();
+  fs.remove(file_url).await.unwrap();
   tokio::time::timeout(Duration::from_secs(3), async {
     loop {
       let gone = {

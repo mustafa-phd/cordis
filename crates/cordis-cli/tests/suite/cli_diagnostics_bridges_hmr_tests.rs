@@ -830,7 +830,7 @@ async fn dev_no_hmr_skips_hmr_server_and_rebuilds_cleanly() {
   let (chg_tx, mut chg_rx) = tokio::sync::mpsc::channel::<()>(8);
   let out_name = out_wasm.file_name().unwrap().to_string_lossy().into_owned();
   let out_watcher = watch_fs
-    .watch(out_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))) })
+    .watch_with(out_url, cordis_fs::WatchOptions { debounce_ms: Some(10), filter: Some(cordis_fs::WatchFilter::Predicate(Arc::new(move |rel: &str, _| rel.replace('\\', "/").ends_with(&out_name)))) })
     .unwrap();
   let out_unsub = out_watcher.on_change(move |_| {
     let _ = chg_tx.try_send(());

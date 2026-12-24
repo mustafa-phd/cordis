@@ -95,7 +95,7 @@ pub async fn attach_ready_watcher(
   use std::sync::Mutex;
   use std::time::Duration;
 
-  let fs_watcher = fs.watch(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
+  let fs_watcher = fs.watch_with(watch_url, cordis_fs::WatchOptions { filter: None, debounce_ms: Some(10) }).unwrap();
   let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
   let ready_cell = Arc::new(Mutex::new(Some(ready_tx)));
   let _ready_unsub = fs_watcher.on_ready(move || {

@@ -2333,7 +2333,7 @@ pub mod fs {
   use crate::{WasmHostError, WasmRpcService, format_capability_denial_with_source};
   use cordis_core::lock::{read, write};
   use cordis_fs::{ConfineError, canonicalize_under_canon_root};
-  use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, ReaddirEntry, RemoveOptions, StatOptions, WriteOptions, WriteSource, assert_location, resolve_path};
+  use cordis_fs::{Fs, FsErrorCode, FsIntercept, FsPermissionSet, MkdirOptions, ReaddirEntry, RemoveOptions, WriteSource, assert_location, resolve_path};
   use futures_util::StreamExt;
   use std::collections::HashMap;
   use std::path::{Path, PathBuf};
@@ -2585,9 +2585,7 @@ pub mod fs {
           lexical
         }
       };
-      if self.fs.stat(target.clone(), StatOptions { follow: false }).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink)
-        && self.fs.stat(target.clone(), StatOptions { follow: true }).await.is_err()
-      {
+      if self.fs.lstat(target.clone()).await.is_ok_and(|st| st.entry_type == cordis_fs::EntryType::Symlink) && self.fs.stat(target.clone()).await.is_err() {
         return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
       }
       Ok(target)
@@ -2684,7 +2682,7 @@ pub mod fs {
           "read_file" => {
             let req: FsReadFileRequest = decode_rpc(&payload)?;
             let url = scope.resolve_canonical(&req.path).await?;
-            let mut stream = scope.fs().file(url).map_err(|e| e.to_string())?.stream(None).map_err(|e| e.to_string())?;
+            let mut stream = scope.fs().file(url).map_err(|e| e.to_string())?.stream().map_err(|e| e.to_string())?;
             let mut buf = Vec::new();
             while let Some(chunk) = stream.next().await {
               let chunk = chunk.map_err(|e| e.to_string())?;
@@ -2701,13 +2699,13 @@ pub mod fs {
               return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len()));
             }
             let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().write_file(url, WriteSource::Bytes(req.data), WriteOptions::default()).await.map_err(|e| e.to_string())?;
+            scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
           }
           "stat" => {
             let req: FsStatRequest = decode_rpc(&payload)?;
             let url = scope.resolve_canonical(&req.path).await?;
-            let st = scope.fs().stat(url, StatOptions::default()).await.map_err(|e| e.to_string())?;
+            let st = scope.fs().stat(url).await.map_err(|e| e.to_string())?;
             encode_rpc(&st)
           }
           "read_dir" => {
@@ -2737,7 +2735,7 @@ pub mod fs {
           "mkdir" => {
             let req: FsMkdirRequest = decode_rpc(&payload)?;
             let url = scope.resolve_canonical_for_write(&req.path).await?;
-            scope.fs().mkdir(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())?;
+            scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
           }
           "remove" => {
@@ -2747,7 +2745,7 @@ pub mod fs {
               Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc(&()),
               Err((_, e)) => return Err(e),
             };
-            match scope.fs().remove(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
+            match scope.fs().remove_with(url, RemoveOptions { recursive: req.recursive, force: req.force }).await {
               Ok(()) => {}
               Err(e) if req.force && matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {}
               Err(e) => return Err(e.to_string()),

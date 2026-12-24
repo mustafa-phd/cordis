@@ -534,25 +534,25 @@ mod core_and_fs {
       let _g2 = fs.mount("partial:", TestProvider::new(SupportedOps { set_permissions: true, ..Default::default() }).with_set_permissions_ok().arc()).unwrap();
       let _g3 = fs.mount("noappend:", TestProvider::new(SupportedOps { write: true, ..Default::default() }).arc()).unwrap();
 
-      assert_not_supported(fs.file("mock:///a").unwrap().stream(None).err().unwrap(), "mock:///a", "mock:", "read");
-      assert_not_supported(fs.file("mock:///a").unwrap().write(b"hi".to_vec(), WriteOptions::default()).await.unwrap_err(), "mock:///a", "mock:", "write");
+      assert_not_supported(fs.file("mock:///a").unwrap().stream().err().unwrap(), "mock:///a", "mock:", "read");
+      assert_not_supported(fs.file("mock:///a").unwrap().write(b"hi".to_vec()).await.unwrap_err(), "mock:///a", "mock:", "write");
       assert_not_supported(fs.rename("mock:///from", "mock:///to").await.unwrap_err(), "mock:///from", "mock:", "rename");
-      assert_not_supported(fs.remove("mock:///a", RemoveOptions::default()).await.unwrap_err(), "mock:///a", "mock:", "remove");
-      assert_not_supported(fs.stat("mock:///a", StatOptions::default()).await.unwrap_err(), "mock:///a", "mock:", "stat");
+      assert_not_supported(fs.remove("mock:///a").await.unwrap_err(), "mock:///a", "mock:", "remove");
+      assert_not_supported(fs.stat("mock:///a").await.unwrap_err(), "mock:///a", "mock:", "stat");
       assert_not_supported(fs.readdir("mock:///dir").await.unwrap_err(), "mock:///dir/", "mock:", "readdir");
-      assert_not_supported(fs.mkdir("mock:///dir", MkdirOptions::default()).await.unwrap_err(), "mock:///dir", "mock:", "mkdir");
-      assert_not_supported(fs.watch("mock:///a", WatchOptions::default()).err().unwrap(), "mock:///a", "mock:", "watch");
+      assert_not_supported(fs.mkdir("mock:///dir").await.unwrap_err(), "mock:///dir", "mock:", "mkdir");
+      assert_not_supported(fs.watch("mock:///a").err().unwrap(), "mock:///a", "mock:", "watch");
       assert_not_supported(fs.truncate("mock:///a", 0).await.unwrap_err(), "mock:///a", "mock:", "truncate");
       assert_not_supported(fs.set_times("mock:///a", FileTimes::default()).await.unwrap_err(), "mock:///a", "mock:", "set_times");
       assert_err(fs.file("mock:///a").unwrap().slice(Some(0), Some(1)).truncate(0).await, FsErrorCode::InvalidPath);
-      assert_err(fs.append_file("noappend:///a.txt", "data", WriteOptions::default()).await, FsErrorCode::NotSupported);
+      assert_err(fs.append_file("noappend:///a.txt", "data").await, FsErrorCode::NotSupported);
       fs.set_permissions("partial:///a.txt", 0o644).await.unwrap();
-      assert_err(fs.mkdir("partial:///a", Default::default()).await, FsErrorCode::NotSupported);
+      assert_err(fs.mkdir("partial:///a").await, FsErrorCode::NotSupported);
 
       // Reroute watcher emits NotSupported
       let fs2 = Fs::new();
       let g_first = fs2.mount("mock:", TestProvider::new(SupportedOps { watch: true, ..Default::default() }).arc()).unwrap();
-      let w = fs2.watch("mock:///watched", WatchOptions::default()).unwrap();
+      let w = fs2.watch("mock:///watched").unwrap();
       let errs = Arc::new(Mutex::new(Vec::new()));
       let ec = Arc::clone(&errs);
       let _u = w.on_error(move |e| lock(&ec).push(e));
@@ -566,7 +566,7 @@ mod core_and_fs {
     async fn mount_table_routing_boundaries_overlaps_and_remounts() {
       let fs = Fs::new();
       let ca = fs.mount("", TestProvider::tagged("catch-all")).unwrap();
-      assert_eq!(fs.stat("alpha:///x", StatOptions::default()).await.unwrap().version.as_deref(), Some("catch-all"));
+      assert_eq!(fs.stat("alpha:///x").await.unwrap().version.as_deref(), Some("catch-all"));
       for ov in ["alpha:", "alpha://host/a/"] {
         assert_eq!(fs.mount(ov, TestProvider::tagged("a")).err().unwrap().code, FsErrorCode::AlreadyExists);
       }
@@ -594,10 +594,10 @@ mod core_and_fs {
         ("urn:ns", "urn-ns"),
         ("urn:ns/item", "urn-ns"),
       ] {
-        assert_eq!(fs.stat(target, StatOptions::default()).await.unwrap().version.as_deref(), Some(exp), "{target}");
+        assert_eq!(fs.stat(target).await.unwrap().version.as_deref(), Some(exp), "{target}");
       }
       for unmounted in ["app://host/", "app://host/a-", "app://host/a.", "app://host/a1", "app://host/x/y", "urn:ns2", "gamma:///x"] {
-        assert_err(fs.stat(unmounted, StatOptions::default()).await, FsErrorCode::NoProvider);
+        assert_err(fs.stat(unmounted).await, FsErrorCode::NoProvider);
       }
       for ov in ["", "mem:", "mem://host/x/", "app:", "app://host/", "app://host/a", "app://host/a/", "app://host/a/sub", "app://host/x/y", "app://host/x/", "urn:", "urn:ns/child/"] {
         assert_eq!(fs.mount(ov, TestProvider::tagged("dup")).err().unwrap().code, FsErrorCode::AlreadyExists, "{ov}");
@@ -607,12 +607,12 @@ mod core_and_fs {
       assert_eq!(fs.mount("mem://host/sub/", TestProvider::tagged("m")).err().unwrap().message, "mount mem://host/sub/ overlaps mem:");
 
       drop(g_a);
-      assert_err(fs.stat("app://host/a", StatOptions::default()).await, FsErrorCode::NoProvider);
+      assert_err(fs.stat("app://host/a").await, FsErrorCode::NoProvider);
       let g_a2 = fs.mount("app://host/a/", TestProvider::tagged("a-v2")).unwrap();
-      assert_eq!(fs.stat("app://host/a/nested", StatOptions::default()).await.unwrap().version.as_deref(), Some("a-v2"));
+      assert_eq!(fs.stat("app://host/a/nested").await.unwrap().version.as_deref(), Some("a-v2"));
       drop(g_deep);
       let g_xy = fs.mount("app://host/x/y", TestProvider::tagged("xy")).unwrap();
-      assert_eq!(fs.stat("app://host/x/y/z/leaf", StatOptions::default()).await.unwrap().version.as_deref(), Some("xy"));
+      assert_eq!(fs.stat("app://host/x/y/z/leaf").await.unwrap().version.as_deref(), Some("xy"));
       drop((g_a2, g_dash, g_dot, g_a0, g_xy, g_mem, g_urn));
       let _ca = fs.mount("", TestProvider::tagged("all")).unwrap();
       assert_eq!(fs.mount("app://host/a", TestProvider::tagged("b")).err().unwrap().message, "mount app://host/a/ overlaps ");
@@ -631,9 +631,9 @@ mod core_and_fs {
       let _g2 = fs.mount("native:", Arc::clone(&native) as Arc<dyn FsProvider>).unwrap();
       let _g3 = fs.mount("staged:", Arc::clone(&staged) as Arc<dyn FsProvider>).unwrap();
 
-      fs.file("direct:///out.bin").unwrap().write(payload.clone(), WriteOptions::default()).await.unwrap();
-      fs.file("native:///out.bin").unwrap().write(payload.clone(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
-      fs.file("staged:///out.bin").unwrap().write(payload.clone(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+      fs.file("direct:///out.bin").unwrap().write(payload.clone()).await.unwrap();
+      fs.file("native:///out.bin").unwrap().write_with(payload.clone(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+      fs.file("staged:///out.bin").unwrap().write_with(payload.clone(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
       assert_eq!((direct.write_calls.load(Ordering::SeqCst), native.write_calls.load(Ordering::SeqCst), staged.write_calls.load(Ordering::SeqCst)), (1, 1, 2));
       for p in [&direct, &native, &staged] {
         assert_eq!(lock(&p.files).get("/out.bin"), Some(&payload));
@@ -646,18 +646,18 @@ mod core_and_fs {
         .with_remove(|url, _| Err(FsError::intercept_denied(Some(url), "remove denied")))
         .arc();
       let _g4 = fs.mount("fail:", Arc::clone(&failing) as Arc<dyn FsProvider>).unwrap();
-      assert_err(fs.write_file("fail:///dir/file.txt", b"data".as_slice(), WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::Unknown);
+      assert_err(fs.write_file_with("fail:///dir/file.txt", b"data".as_slice(), WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::Unknown);
       assert!(failing.remove_calls.load(Ordering::SeqCst) >= 1);
 
       // Sync forwarding
       let rec =
         TestProvider::new(ops).with_caps(Capabilities { exclusive: true, append: true, ..Default::default() }).with_stat(|url, _| Err(FsError::new(FsErrorCode::NotFound, Some(url), "nf"))).arc();
       let _g5 = fs.mount("rec:", Arc::clone(&rec) as Arc<dyn FsProvider>).unwrap();
-      fs.write_file("rec:///a.txt", "1", WriteOptions::default()).await.unwrap();
-      fs.write_file("rec:///a.txt", "2", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
-      fs.append_file("rec:///a.txt", "3", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
-      fs.write_file("rec:///b.txt", "4", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
-      fs.write_file("rec:///c.txt", "5", WriteOptions { atomic: true, sync: false, ..Default::default() }).await.unwrap();
+      fs.write_file("rec:///a.txt", "1").await.unwrap();
+      fs.write_file_with("rec:///a.txt", "2", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
+      fs.append_file_with("rec:///a.txt", "3", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
+      fs.write_file_with("rec:///b.txt", "4", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+      fs.write_file_with("rec:///c.txt", "5", WriteOptions { atomic: true, sync: false, ..Default::default() }).await.unwrap();
       let calls = lock(&rec.recorded_writes).clone();
       assert_eq!(
         calls.iter().map(|c| (c.sync, c.append, c.exclusive)).collect::<Vec<_>>(),
@@ -669,7 +669,7 @@ mod core_and_fs {
         let prov =
           TestProvider::new(ops).with_caps(Capabilities { exclusive: true, ..Default::default() }).with_store([("/dir/file.txt".into(), b"orig".to_vec())]).with_collisions(1, poll_before).arc();
         let _g = fs.mount(&format!("{scheme}:"), Arc::clone(&prov) as Arc<dyn FsProvider>).unwrap();
-        let res = fs.write_file(format!("{scheme}:///dir/file.txt"), bytes_stream(b"full".to_vec()), WriteOptions { atomic: true, ..Default::default() }).await;
+        let res = fs.write_file_with(format!("{scheme}:///dir/file.txt"), bytes_stream(b"full".to_vec()), WriteOptions { atomic: true, ..Default::default() }).await;
         assert_eq!(res.is_ok(), exp_ok);
         assert_eq!(prov.write_calls.load(Ordering::SeqCst), exp_writes);
         assert_eq!(lock(&prov.files).get("/dir/file.txt").map(Vec::as_slice), Some(if exp_ok { b"full".as_slice() } else { b"orig".as_slice() }));
@@ -695,7 +695,7 @@ mod core_and_fs {
             .arc(),
         )
         .unwrap();
-      assert!(fs.watch("mock:///a.txt", WatchOptions::default()).unwrap().is_closed());
+      assert!(fs.watch("mock:///a.txt").unwrap().is_closed());
       assert_eq!(disposed.load(Ordering::SeqCst), 1);
 
       // Restricted watch enforces resolve_watch_url
@@ -714,11 +714,11 @@ mod core_and_fs {
         )
         .unwrap();
       let scoped = fs.with_intercept(FsIntercept::allow("custom:///allowed/", FsPermissionSet::ALL)).unwrap();
-      let ok_w = scoped.watch("custom:///allowed/internal_link", WatchOptions::default()).unwrap();
+      let ok_w = scoped.watch("custom:///allowed/internal_link").unwrap();
       assert_eq!(ok_w.url().as_str(), "custom:///allowed/real.txt");
       ok_w.dispose();
-      assert_eq!(scoped.watch("custom:///allowed/escape_link", WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
-      assert_eq!(scoped.watch("custom:///allowed/error_link", WatchOptions::default()).err().unwrap().code, FsErrorCode::PermissionDenied);
+      assert_eq!(scoped.watch("custom:///allowed/escape_link").err().unwrap().code, FsErrorCode::InterceptDenied);
+      assert_eq!(scoped.watch("custom:///allowed/error_link").err().unwrap().code, FsErrorCode::PermissionDenied);
 
       let req = u("redact:///allowed/entry");
       let _g_red = fs
@@ -730,45 +730,45 @@ mod core_and_fs {
         )
         .unwrap();
       let red_scoped = fs.with_intercept(FsIntercept::allow("redact:///allowed/", FsPermissionSet::ALL)).unwrap();
-      let err = assert_err(red_scoped.resolve_and_stat(req.clone(), StatOptions { follow: false }).await, FsErrorCode::InterceptDenied);
+      let err = assert_err(red_scoped.resolve_and_stat_with(req.clone(), StatOptions { follow: false }).await, FsErrorCode::InterceptDenied);
       assert_eq!(err.url.as_deref(), Some(&req));
       assert!(!err.message.contains("secret"));
 
       // Realpath-capable provider without resolve_watch_url fails closed under policy
       let _g3 = fs.mount("rp-only:", TestProvider::new(SupportedOps { watch: true, realpath: true, ..Default::default() }).arc()).unwrap();
-      fs.watch("rp-only:///allowed/f.txt", WatchOptions::default()).unwrap().dispose();
+      fs.watch("rp-only:///allowed/f.txt").unwrap().dispose();
       let rp_scoped = fs.with_intercept(FsIntercept::allow("rp-only:///allowed/", FsPermissionSet::ALL)).unwrap();
-      assert_eq!(rp_scoped.watch("rp-only:///allowed/f.txt", WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+      assert_eq!(rp_scoped.watch("rp-only:///allowed/f.txt").err().unwrap().code, FsErrorCode::InterceptDenied);
     }
 
     #[cfg(feature = "memory")]
     #[tokio::test]
     async fn memory_fs_high_level_apis_versions_permissions_and_intercepts() {
       let (fs, mem) = crate::common::mem_fs();
-      fs.mkdir("bin", MkdirOptions { recursive: true }).await.unwrap();
+      fs.mkdir_all("bin").await.unwrap();
 
       // read_bytes / read_text / BOM / if_match / text_with_version
       let raw = vec![0x00, 0xFF, 0x10, 0x20];
-      assert!(fs.write_file("bin/data.bin", raw.clone(), WriteOptions::default()).await.unwrap().version.is_some());
-      assert_eq!(fs.read_bytes("bin/data.bin", None).await.unwrap(), raw);
-      fs.write_file("bin/stream.bin", bytes_stream(b"streamed".to_vec()), WriteOptions::default()).await.unwrap();
-      assert_eq!(fs.read_bytes("bin/stream.bin", None).await.unwrap(), b"streamed");
+      assert!(fs.write_file("bin/data.bin", raw.clone()).await.unwrap().version.is_some());
+      assert_eq!(fs.read_bytes("bin/data.bin").await.unwrap(), raw);
+      fs.write_file("bin/stream.bin", bytes_stream(b"streamed".to_vec())).await.unwrap();
+      assert_eq!(fs.read_bytes("bin/stream.bin").await.unwrap(), b"streamed");
 
-      let ver = fs.write_file("notes.txt", "\u{FEFF}hello world", WriteOptions::default()).await.unwrap().version.unwrap();
-      let st = fs.stat("notes.txt", StatOptions::default()).await.unwrap();
-      let tv = fs.file("notes.txt").unwrap().text_with_version(None).await.unwrap();
+      let ver = fs.write_file("notes.txt", "\u{FEFF}hello world").await.unwrap().version.unwrap();
+      let st = fs.stat("notes.txt").await.unwrap();
+      let tv = fs.file("notes.txt").unwrap().text_with_version().await.unwrap();
       assert_eq!((tv.text.as_str(), tv.version.as_deref()), ("hello world", st.version.as_deref()));
-      assert_eq!(fs.read_bytes("notes.txt", Some(ver.clone())).await.unwrap(), "\u{FEFF}hello world".as_bytes());
-      assert_eq!(fs.read_text("notes.txt", Some(ver)).await.unwrap(), "hello world");
-      assert_err(fs.read_text("notes.txt", Some("stale".into())).await, FsErrorCode::VersionMismatch);
-      assert_err(fs.write_file("notes.txt", "x", WriteOptions { exclusive: true, ..Default::default() }).await, FsErrorCode::AlreadyExists);
+      assert_eq!(fs.read_bytes_with("notes.txt", Some(ver.clone())).await.unwrap(), "\u{FEFF}hello world".as_bytes());
+      assert_eq!(fs.read_text_with("notes.txt", Some(ver)).await.unwrap(), "hello world");
+      assert_err(fs.read_text_with("notes.txt", Some("stale".into())).await, FsErrorCode::VersionMismatch);
+      assert_err(fs.write_file_with("notes.txt", "x", WriteOptions { exclusive: true, ..Default::default() }).await, FsErrorCode::AlreadyExists);
 
       // Custom resolve_and_stat fallback with realpath
-      let rs = fs.resolve_and_stat("notes.txt", StatOptions::default()).await.unwrap();
+      let rs = fs.resolve_and_stat("notes.txt").await.unwrap();
       assert_eq!((rs.url.as_str(), rs.stats.entry_type), ("memory:///notes.txt", EntryType::File));
-      fs.write_file("real.txt", "canonical", WriteOptions::default()).await.unwrap();
-      fs.mkdir("real-dir", Default::default()).await.unwrap();
-      fs.write_file("real-dir/leaf-link", "leaf", WriteOptions::default()).await.unwrap();
+      fs.write_file("real.txt", "canonical").await.unwrap();
+      fs.mkdir("real-dir").await.unwrap();
+      fs.write_file("real-dir/leaf-link", "leaf").await.unwrap();
       let mut ops = mem.supported_ops();
       ops.realpath = true;
       let custom = TestProvider::wrapping(Arc::clone(&mem) as Arc<dyn FsProvider>)
@@ -784,59 +784,59 @@ mod core_and_fs {
         })
         .arc();
       let _gc = fs.mount("custom:", Arc::clone(&custom) as Arc<dyn FsProvider>).unwrap();
-      let r1 = fs.resolve_and_stat("custom:///alias.txt", StatOptions::default()).await.unwrap();
+      let r1 = fs.resolve_and_stat("custom:///alias.txt").await.unwrap();
       assert_eq!((r1.url.as_str(), r1.stats.size, custom.realpath_calls.load(Ordering::SeqCst), custom.stat_calls.load(Ordering::SeqCst)), ("custom:///real.txt", 9, 1, 1));
       lock(&custom.recorded_realpath).clear();
       lock(&custom.recorded_stat).clear();
-      let r2 = fs.resolve_and_stat("custom:///dir-alias/leaf-link", StatOptions { follow: false }).await.unwrap();
+      let r2 = fs.resolve_and_stat_with("custom:///dir-alias/leaf-link", StatOptions { follow: false }).await.unwrap();
       assert_eq!((r2.url.as_str(), r2.stats.size), ("custom:///real-dir/leaf-link", 4));
       assert_eq!(*lock(&custom.recorded_realpath), vec!["custom:///dir-alias/".to_owned()]);
       assert_eq!(*lock(&custom.recorded_stat), vec![("custom:///real-dir/leaf-link".to_owned(), false)]);
 
       // Permissions + watch notifications + version bump
-      fs.mkdir("dir", Default::default()).await.unwrap();
-      fs.write_file("dir/file.txt", "abcdef", WriteOptions::default()).await.unwrap();
+      fs.mkdir("dir").await.unwrap();
+      fs.write_file("dir/file.txt", "abcdef").await.unwrap();
       let seen = Arc::new(Mutex::new(Vec::<String>::new()));
       let sc = Arc::clone(&seen);
-      let w = fs.watch("dir", WatchOptions::default()).unwrap();
+      let w = fs.watch("dir").unwrap();
       let _uw = w.on_change(move |url| lock(&sc).push(url.to_string()));
-      let v0 = fs.stat("dir/file.txt", StatOptions::default()).await.unwrap().version.unwrap();
+      let v0 = fs.stat("dir/file.txt").await.unwrap().version.unwrap();
       fs.file("dir/file.txt").unwrap().set_permissions(0o750).await.unwrap();
-      let s1 = fs.stat("dir/file.txt", StatOptions::default()).await.unwrap();
+      let s1 = fs.stat("dir/file.txt").await.unwrap();
       assert_eq!(s1.mode, Some(0o750));
       assert_ne!(s1.version.as_deref(), Some(v0.as_str()));
       assert_eq!(*lock(&seen), vec!["memory:///dir/file.txt"]);
       w.dispose();
 
       // Intercept deny_all, read-only, nested scoped Context, mount rejection, dual-endpoint rename, symlink write escape
-      fs.mkdir("allowed/sub", MkdirOptions { recursive: true }).await.unwrap();
-      fs.mkdir("secret", MkdirOptions { recursive: true }).await.unwrap();
-      fs.write_file("allowed/hello.txt", "hello", WriteOptions::default()).await.unwrap();
-      fs.write_file("secret/data.txt", "top-secret", WriteOptions::default()).await.unwrap();
+      fs.mkdir_all("allowed/sub").await.unwrap();
+      fs.mkdir_all("secret").await.unwrap();
+      fs.write_file("allowed/hello.txt", "hello").await.unwrap();
+      fs.write_file("secret/data.txt", "top-secret").await.unwrap();
 
       let deny_all = fs.with_intercept(FsIntercept::deny_all()).unwrap();
       let fr = deny_all.file("allowed/hello.txt").unwrap();
-      assert_eq!(fr.stream(None).err().unwrap().code, FsErrorCode::InterceptDenied);
-      assert_err(fr.bytes(None).await, FsErrorCode::InterceptDenied);
-      assert_err(fr.text(None).await, FsErrorCode::InterceptDenied);
-      assert_err(fr.text_with_version(None).await, FsErrorCode::InterceptDenied);
-      assert_err(fr.write("no", WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+      assert_eq!(fr.stream().err().unwrap().code, FsErrorCode::InterceptDenied);
+      assert_err(fr.bytes().await, FsErrorCode::InterceptDenied);
+      assert_err(fr.text().await, FsErrorCode::InterceptDenied);
+      assert_err(fr.text_with_version().await, FsErrorCode::InterceptDenied);
+      assert_err(fr.write("no").await, FsErrorCode::InterceptDenied);
       assert_err(deny_all.rename("allowed/hello.txt", "allowed/moved.txt").await, FsErrorCode::InterceptDenied);
-      assert_err(deny_all.remove("allowed/hello.txt", RemoveOptions::default()).await, FsErrorCode::InterceptDenied);
-      assert_err(deny_all.stat("allowed/hello.txt", StatOptions::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(deny_all.remove("allowed/hello.txt").await, FsErrorCode::InterceptDenied);
+      assert_err(deny_all.stat("allowed/hello.txt").await, FsErrorCode::InterceptDenied);
       assert_err(deny_all.exists("allowed/hello.txt").await, FsErrorCode::InterceptDenied);
       assert_err(deny_all.readdir("allowed").await, FsErrorCode::InterceptDenied);
-      assert_err(deny_all.mkdir("allowed/newdir", Default::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(deny_all.mkdir("allowed/newdir").await, FsErrorCode::InterceptDenied);
       assert_err(deny_all.realpath("secret/link").await, FsErrorCode::InterceptDenied);
-      assert_eq!(deny_all.watch("allowed", WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+      assert_eq!(deny_all.watch("allowed").err().unwrap().code, FsErrorCode::InterceptDenied);
       assert_eq!(deny_all.mount("evil:", Arc::clone(&mem) as Arc<dyn FsProvider>).err().unwrap().code, FsErrorCode::InterceptDenied);
 
       let ro = fs.with_intercept(FsIntercept::allow("memory:///allowed/", FsPermissionSet::READ_WATCH).with_base_url(u("memory:///allowed"))).unwrap();
       assert_eq!(ro.base_url().map(Url::as_str), Some("memory:///allowed/"));
-      assert_eq!(ro.read_text("hello.txt", None).await.unwrap(), "hello");
+      assert_eq!(ro.read_text("hello.txt").await.unwrap(), "hello");
       assert!(ro.readdir(".").await.unwrap().iter().any(|e| e.name() == "hello.txt" && e.entry_type() == EntryType::File));
-      ro.watch(".", WatchOptions::default()).unwrap().dispose();
-      assert_err(ro.write_file("hello.txt", "mut", WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+      ro.watch(".").unwrap().dispose();
+      assert_err(ro.write_file("hello.txt", "mut").await, FsErrorCode::InterceptDenied);
       assert_err(ro.set_permissions("hello.txt", 0o644).await, FsErrorCode::InterceptDenied);
       assert_eq!(ro.mount("evil:", Arc::clone(&mem) as Arc<dyn FsProvider>).err().unwrap().code, FsErrorCode::InterceptDenied);
       let un = fs.with_intercept(FsIntercept::unrestricted()).unwrap();
@@ -850,8 +850,8 @@ mod core_and_fs {
         .intercept::<Fs>(FsIntercept::allow("memory:///allowed/", FsPermissionSet::READ | FsPermissionSet::WRITE))
         .intercept::<Fs>(FsIntercept::allow("memory:///allowed/sub/", FsPermissionSet::READ).with_scheme("memory", FsPermissionSet::WATCH));
       let narrowed = Fs::from_scoped(&inner_ctx.service::<Fs>().unwrap()).unwrap();
-      assert_err(narrowed.stat("memory:///allowed/hello.txt", StatOptions::default()).await, FsErrorCode::InterceptDenied);
-      assert_eq!(narrowed.watch("memory:///allowed/sub", WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+      assert_err(narrowed.stat("memory:///allowed/hello.txt").await, FsErrorCode::InterceptDenied);
+      assert_eq!(narrowed.watch("memory:///allowed/sub").err().unwrap().code, FsErrorCode::InterceptDenied);
 
       // Dual-endpoint rename + symlink escape on write
       let rw_split = fs.with_intercept(FsIntercept::allow("memory:///allowed/", FsPermissionSet::READ).with_rule("memory:///secret/", FsPermissionSet::WRITE)).unwrap();
@@ -869,8 +869,8 @@ mod core_and_fs {
         .arc();
       let _gs = fs.mount("sym:", Arc::clone(&sym) as Arc<dyn FsProvider>).unwrap();
       let sym_s = fs.with_intercept(FsIntercept::allow("sym:///dst/", FsPermissionSet::WRITE)).unwrap();
-      assert_err(sym_s.write_file(link_url.clone(), "pwn", WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::InterceptDenied);
-      assert_err(sym_s.write_file(link_url, "pwn", WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(sym_s.write_file_with(link_url.clone(), "pwn", WriteOptions { atomic: true, ..Default::default() }).await, FsErrorCode::InterceptDenied);
+      assert_err(sym_s.write_file(link_url, "pwn").await, FsErrorCode::InterceptDenied);
       assert_eq!(sym.write_calls.load(Ordering::SeqCst), 0);
     }
 
@@ -883,14 +883,14 @@ mod core_and_fs {
         [("empty.yml", String::new(), String::new()), ("small.yml", "\u{FEFF}- id: a\n".into(), "- id: a\n".into()), ("large.yml", "x".repeat(300 * 1024), "x".repeat(300 * 1024))]
       {
         let url = dir.url(name);
-        fs.write_file(&url, body.as_str(), WriteOptions::default()).await.unwrap();
-        let st = fs.stat(&url, StatOptions::default()).await.unwrap();
-        let rd = fs.file(&url).unwrap().text_with_version(None).await.unwrap();
+        fs.write_file(&url, body.as_str()).await.unwrap();
+        let st = fs.stat(&url).await.unwrap();
+        let rd = fs.file(&url).unwrap().text_with_version().await.unwrap();
         assert_eq!((rd.text, rd.version), (exp_text, st.version));
       }
 
       // Async drop stops task and releases Watcher Arc
-      let w = fs.watch(dir.url(""), WatchOptions::default()).unwrap();
+      let w = fs.watch(dir.url("")).unwrap();
       crate::common::wait_for_ready(&w).await;
       let weak = Arc::downgrade(&w);
       drop(w);
@@ -906,7 +906,7 @@ mod core_and_fs {
     fn dropping_local_fs_watcher_without_dispose_releases_sync() {
       let dir = crate::common::TempDir::new("watch-drop-sync");
       let fs = crate::common::local_fs();
-      let w = fs.watch(dir.url(""), WatchOptions::default()).unwrap();
+      let w = fs.watch(dir.url("")).unwrap();
       let weak = Arc::downgrade(&w);
       drop(w);
       assert!(weak.upgrade().is_none());
@@ -934,52 +934,52 @@ mod core_and_fs {
       // Trailing slash on set_permissions fails with NotADirectory
       assert_err(fs.set_permissions(u(&format!("{}/", dir.url("allowed/inner.txt"))), 0o644).await, FsErrorCode::NotADirectory);
       assert_err(scoped.set_permissions(allowed_url.join("escape_marker").unwrap(), 0o777).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.append_file(allowed_url.join("escape_marker").unwrap(), "pwned", WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.append_file(allowed_url.join("escape_marker").unwrap(), "pwned").await, FsErrorCode::InterceptDenied);
 
-      assert_err(scoped.read_text(dir.url("secret/marker.txt"), None).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.read_text(allowed_url.join("escape_marker").unwrap(), None).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.read_text(allowed_url.join("dir_escape/marker.txt").unwrap(), None).await, FsErrorCode::InterceptDenied);
-      assert_eq!(scoped.read_text(allowed_url.join("internal_link").unwrap(), None).await.unwrap(), "inside-ok");
+      assert_err(scoped.read_text(dir.url("secret/marker.txt")).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.read_text(allowed_url.join("escape_marker").unwrap()).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.read_text(allowed_url.join("dir_escape/marker.txt").unwrap()).await, FsErrorCode::InterceptDenied);
+      assert_eq!(scoped.read_text(allowed_url.join("internal_link").unwrap()).await.unwrap(), "inside-ok");
 
       for opts in [WriteOptions::default(), WriteOptions { atomic: true, ..Default::default() }, WriteOptions { exclusive: true, ..Default::default() }] {
         for target in ["escape_marker", "dir_escape/new.txt", "dangling_escape", "dangling_deep"] {
-          assert_err(scoped.write_file(allowed_url.join(target).unwrap(), "inert", opts.clone()).await, FsErrorCode::InterceptDenied);
+          assert_err(scoped.write_file_with(allowed_url.join(target).unwrap(), "inert", opts.clone()).await, FsErrorCode::InterceptDenied);
         }
       }
       assert_eq!(dir.read("secret/marker.txt"), b"top-secret");
       assert!(!dir.join("secret/new.txt").exists() && !dir.join("secret/dangling_new.txt").exists());
 
       for (name, follow) in [("escape_marker", true), ("dir_escape/marker.txt", true), ("dir_escape/marker.txt", false)] {
-        assert_err(scoped.stat(allowed_url.join(name).unwrap(), StatOptions { follow }).await, FsErrorCode::InterceptDenied);
+        assert_err(scoped.stat_with(allowed_url.join(name).unwrap(), StatOptions { follow }).await, FsErrorCode::InterceptDenied);
       }
-      assert_eq!(scoped.stat(allowed_url.join("escape_marker").unwrap(), StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Symlink);
+      assert_eq!(scoped.lstat(allowed_url.join("escape_marker").unwrap()).await.unwrap().entry_type, EntryType::Symlink);
       assert_err(scoped.readdir(allowed_url.join("dir_escape/").unwrap()).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.mkdir(allowed_url.join("dir_escape/sub").unwrap(), Default::default()).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.mkdir(allowed_url.join("dir_escape/a/b/c").unwrap(), MkdirOptions { recursive: true }).await, FsErrorCode::InterceptDenied);
-      assert_err(scoped.remove(allowed_url.join("dir_escape/removable.txt").unwrap(), Default::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.mkdir_with(allowed_url.join("dir_escape/sub").unwrap(), Default::default()).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.mkdir_all(allowed_url.join("dir_escape/a/b/c").unwrap()).await, FsErrorCode::InterceptDenied);
+      assert_err(scoped.remove_with(allowed_url.join("dir_escape/removable.txt").unwrap(), Default::default()).await, FsErrorCode::InterceptDenied);
       assert_err(scoped.rename(allowed_url.join("dir_escape/removable.txt").unwrap(), allowed_url.join("stolen.txt").unwrap()).await, FsErrorCode::InterceptDenied);
       assert_err(scoped.rename(allowed_url.join("inner.txt").unwrap(), allowed_url.join("dir_escape/planted.txt").unwrap()).await, FsErrorCode::InterceptDenied);
       assert_err(scoped.realpath(allowed_url.join("escape_marker").unwrap()).await, FsErrorCode::InterceptDenied);
       assert_err(scoped.realpath(allowed_url.join("dir_escape/marker.txt").unwrap()).await, FsErrorCode::InterceptDenied);
       assert_eq!(scoped.realpath(allowed_url.join("internal_link").unwrap()).await.unwrap(), allowed_url.join("inner.txt").unwrap());
       for target in ["dir_escape", "dir_escape/missing_sub", "escape_marker"] {
-        assert_eq!(scoped.watch(allowed_url.join(target).unwrap(), WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+        assert_eq!(scoped.watch(allowed_url.join(target).unwrap()).err().unwrap().code, FsErrorCode::InterceptDenied);
       }
-      scoped.watch(allowed_url.clone(), WatchOptions::default()).unwrap().dispose();
+      scoped.watch(allowed_url.clone()).unwrap().dispose();
 
       // resolve_and_stat follow: true vs follow: false
       for name in ["escape_marker", "dir_escape", "dangling_escape", "dangling_deep", "dir_escape/marker.txt", "dir_escape/missing.txt"] {
-        assert_err(scoped.resolve_and_stat(allowed_url.join(name).unwrap(), StatOptions { follow: true }).await, FsErrorCode::InterceptDenied);
+        assert_err(scoped.resolve_and_stat(allowed_url.join(name).unwrap()).await, FsErrorCode::InterceptDenied);
       }
       for name in ["escape_marker", "dir_escape", "dangling_escape", "dangling_deep"] {
         let lu = allowed_url.join(name).unwrap();
-        let res = scoped.resolve_and_stat(lu.clone(), StatOptions { follow: false }).await.unwrap();
+        let res = scoped.resolve_and_stat_with(lu.clone(), StatOptions { follow: false }).await.unwrap();
         assert_eq!((res.stats.entry_type, res.url), (EntryType::Symlink, lu));
       }
       for name in ["dir_escape/marker.txt", "dir_escape/missing.txt", "dir_escape/"] {
-        assert_err(scoped.resolve_and_stat(allowed_url.join(name).unwrap(), StatOptions { follow: false }).await, FsErrorCode::InterceptDenied);
+        assert_err(scoped.resolve_and_stat_with(allowed_url.join(name).unwrap(), StatOptions { follow: false }).await, FsErrorCode::InterceptDenied);
       }
-      scoped.remove(allowed_url.join("internal_link").unwrap(), Default::default()).await.unwrap();
+      scoped.remove_with(allowed_url.join("internal_link").unwrap(), Default::default()).await.unwrap();
 
       // Mixed parent READ + child WRITE confinement root
       let mdir = crate::common::TempDir::new("mixed-rw-root");
@@ -989,8 +989,8 @@ mod core_and_fs {
       let (r_url, c_url) = (mdir.url(""), mdir.url("uploads/"));
       let link_url = c_url.join("link_to_parent.txt").unwrap();
       let mixed_scoped = fs.with_intercept(FsIntercept::allow(r_url.as_str(), FsPermissionSet::READ).with_rule(c_url.as_str(), FsPermissionSet::WRITE)).unwrap();
-      assert_eq!(mixed_scoped.read_bytes(link_url.clone(), None).await.unwrap(), b"readable-from-parent");
-      assert_err(mixed_scoped.write_file(link_url, b"blocked".to_vec(), WriteOptions::default()).await, FsErrorCode::InterceptDenied);
+      assert_eq!(mixed_scoped.read_bytes(link_url.clone()).await.unwrap(), b"readable-from-parent");
+      assert_err(mixed_scoped.write_file(link_url, b"blocked".to_vec()).await, FsErrorCode::InterceptDenied);
       assert_eq!(mdir.read("shared.txt"), b"readable-from-parent");
     }
 
@@ -1008,7 +1008,7 @@ mod core_and_fs {
       dir.symlink(dir.join("allowed/sub"), "allowed/internal_link");
       let a_url = dir.url("allowed/");
       let scoped = fs.with_intercept(FsIntercept::allow(a_url.as_str(), FsPermissionSet::ALL)).unwrap();
-      let w = scoped.watch(a_url.clone(), WatchOptions::default()).unwrap();
+      let w = scoped.watch(a_url.clone()).unwrap();
       let (mut rx, _u) = crate::common::watch_events(&w);
       crate::common::wait_for_ready(&w).await;
       dir.write("secret/live_canary.txt", b"inert");
@@ -1026,7 +1026,7 @@ mod core_and_fs {
       d2.mkdir("allowed/sub");
       let a2 = d2.url("allowed/");
       let s2 = fs.with_intercept(FsIntercept::allow(a2.as_str(), FsPermissionSet::ALL)).unwrap();
-      let w2 = s2.watch(a2, WatchOptions::default()).unwrap();
+      let w2 = s2.watch(a2).unwrap();
       let (mut rx2, _u2) = crate::common::watch_events(&w2);
       crate::common::wait_for_ready(&w2).await;
       d2.symlink(d2.join("allowed/sub"), "allowed/dyn_link");
@@ -1041,7 +1041,7 @@ mod core_and_fs {
       let link3 = d3.symlink(d3.join("allowed/sub"), "allowed/removable_link");
       let a3 = d3.url("allowed/");
       let s3 = fs.with_intercept(FsIntercept::allow(a3.as_str(), FsPermissionSet::ALL)).unwrap();
-      let w3 = s3.watch(a3, WatchOptions::default()).unwrap();
+      let w3 = s3.watch(a3).unwrap();
       let (mut rx3, _u3) = crate::common::watch_events(&w3);
       crate::common::wait_for_ready(&w3).await;
       d3.write("allowed/sub/before_remove.txt", b"before");
@@ -1073,7 +1073,7 @@ mod core_and_fs {
       d4.symlink(al.join("eloop_a"), "allowed/eloop_b");
       let a4 = d4.url("allowed/");
       let s4 = fs.with_intercept(FsIntercept::allow(a4.as_str(), FsPermissionSet::ALL)).unwrap();
-      let w4 = s4.watch(a4, WatchOptions::default()).unwrap();
+      let w4 = s4.watch(a4).unwrap();
       let (mut rx4, _u4) = crate::common::watch_events(&w4);
       crate::common::wait_for_ready(&w4).await;
       d4.write("allowed/a/ping.txt", b"ping");
@@ -1089,9 +1089,9 @@ mod core_and_fs {
       use futures_util::StreamExt;
 
       let (mfs, _) = crate::common::mem_fs();
-      mfs.mkdir("memory:///dir/sub", MkdirOptions { recursive: true }).await.unwrap();
-      mfs.write_file("memory:///dir/a.txt", "a", WriteOptions::default()).await.unwrap();
-      mfs.write_file("memory:///dir/b.txt", "b", WriteOptions::default()).await.unwrap();
+      mfs.mkdir_all("memory:///dir/sub").await.unwrap();
+      mfs.write_file("memory:///dir/a.txt", "a").await.unwrap();
+      mfs.write_file("memory:///dir/b.txt", "b").await.unwrap();
 
       let mut st = mfs.readdir_stream("memory:///dir").await.unwrap();
       let mut names = Vec::new();
@@ -1134,8 +1134,8 @@ mod core_and_fs {
         dir.write("tree/root.txt", b"root-val");
         dir.write("tree/nested/leaf.txt", b"leaf-val");
         hybrid.rename(dir.url("tree"), "memory:///moved_tree").await.unwrap();
-        assert_eq!(hybrid.read_text("memory:///moved_tree/root.txt", None).await.unwrap(), "root-val");
-        assert_eq!(hybrid.read_text("memory:///moved_tree/nested/leaf.txt", None).await.unwrap(), "leaf-val");
+        assert_eq!(hybrid.read_text("memory:///moved_tree/root.txt").await.unwrap(), "root-val");
+        assert_eq!(hybrid.read_text("memory:///moved_tree/nested/leaf.txt").await.unwrap(), "leaf-val");
       }
     }
 
@@ -1172,7 +1172,7 @@ mod core_and_fs {
 
       // 1. Concurrent mkdtemp on MemoryFs (both leaf-prefix and trailing-slash forms)
       let (mfs, _) = crate::common::mem_fs();
-      mfs.mkdir("memory:///work", MkdirOptions::default()).await.unwrap();
+      mfs.mkdir("memory:///work").await.unwrap();
       let mut handles = Vec::new();
       for _ in 0..16 {
         let fs = mfs.clone();
@@ -1187,7 +1187,7 @@ mod core_and_fs {
         let url = h.await.unwrap();
         assert!(url.as_str().ends_with('/'), "mkdtemp must return trailing slash: {url}");
         assert!(url.as_str().starts_with("memory:///work/"));
-        assert_eq!(mfs.stat(&url, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+        assert_eq!(mfs.stat(&url).await.unwrap().entry_type, EntryType::Directory);
         assert!(created.insert(url), "concurrent mkdtemp produced duplicate URL");
       }
       assert_eq!(created.len(), 24);
@@ -1208,7 +1208,7 @@ mod core_and_fs {
       let dir_u = fs_retry.mkdtemp("mem:///stage-").await.unwrap();
       assert!(dir_u.as_str().starts_with("mem:///stage-") && dir_u.as_str().ends_with('/'));
       assert_eq!(prov_retry.fail_count.load(Ordering::SeqCst), 4);
-      assert_eq!(fs_retry.stat(&dir_u, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+      assert_eq!(fs_retry.stat(&dir_u).await.unwrap().entry_type, EntryType::Directory);
 
       // 3. Exhausting all 16 attempts returns AlreadyExists
       let mem_ex = Arc::new(MemoryFs::new());
@@ -1233,10 +1233,10 @@ mod core_and_fs {
         for h in lhandles {
           let url = h.await.unwrap();
           assert!(url.as_str().ends_with('/'));
-          assert_eq!(lfs.stat(&url, StatOptions::default()).await.unwrap().entry_type, EntryType::Directory);
+          assert_eq!(lfs.stat(&url).await.unwrap().entry_type, EntryType::Directory);
           let child = url.join("probe.txt").unwrap();
-          lfs.write_file(&child, b"ok".to_vec(), WriteOptions::default()).await.unwrap();
-          assert_eq!(lfs.read_bytes(&child, None).await.unwrap(), b"ok");
+          lfs.write_file(&child, b"ok".to_vec()).await.unwrap();
+          assert_eq!(lfs.read_bytes(&child).await.unwrap(), b"ok");
           assert!(lcreated.insert(url));
         }
         assert_eq!(lcreated.len(), 12);
@@ -1937,8 +1937,8 @@ mod glob_walk {
     use cordis_core::lock::lock;
     #[cfg(feature = "memory")]
     use cordis_fs::{
-      EntryType, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, MemoryFs, MemoryTree, MkdirOptions, OpContext, RealpathResult, Stats, SupportedOps, TransferOptions, WriteOptions,
-      WriteResult, provider::BoxFuture, provider::ByteStream, provider::Capabilities, provider::DirEntryStream,
+      EntryType, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, MemoryFs, MemoryTree, OpContext, RealpathResult, Stats, SupportedOps, TransferOptions, WriteResult,
+      provider::BoxFuture, provider::ByteStream, provider::Capabilities, provider::DirEntryStream,
     };
     #[cfg(any(feature = "memory", feature = "local"))]
     use cordis_fs::{Fs, WalkEntry, WalkOptions};
@@ -2042,7 +2042,7 @@ mod glob_walk {
       let fs = Fs::new();
       let _g = fs.mount("mem:", mem_from_tree(sample_tree())).unwrap();
 
-      let entries = collect_walk(fs.walk("mem:///", WalkOptions::default())).await;
+      let entries = collect_walk(fs.walk("mem:///")).await;
       let summary: Vec<(&str, EntryType, usize)> = entries.iter().map(|e| (e.relative_path.as_str(), e.entry_type, e.depth)).collect();
       for exp in
         [("README.md", EntryType::File, 1), ("src", EntryType::Directory, 1), ("src/lib.rs", EntryType::File, 2), ("src/nested", EntryType::Directory, 2), ("src/nested/mod.rs", EntryType::File, 3)]
@@ -2052,10 +2052,10 @@ mod glob_walk {
       assert_eq!(entries.iter().find(|e| e.relative_path == "src/lib.rs").unwrap().url.as_str(), "mem:///src/lib.rs");
 
       let opts = WalkOptions { exclude: vec![".git".into(), "target".into()], ..WalkOptions::default() };
-      assert_eq!(walk_paths(fs.glob("mem:///", &["**/*.rs".into()], opts)).await, vec!["src/lib.rs", "src/nested/mod.rs"]);
-      assert!(collect_walk(fs.glob("mem:///", &[], WalkOptions::default())).await.is_empty());
+      assert_eq!(walk_paths(fs.glob_with("mem:///", &["**/*.rs".into()], opts)).await, vec!["src/lib.rs", "src/nested/mod.rs"]);
+      assert!(collect_walk(fs.glob("mem:///", &[])).await.is_empty());
 
-      let mut bad = fs.glob("mem:///", &["{a,{b,{c,{d,{e,{f,{g,{h,{i,{j,{k,{l,{m,{n,{o,{p,{q}}}}}}}}}}}}}}}}}".into()], WalkOptions::default());
+      let mut bad = fs.glob("mem:///", &["{a,{b,{c,{d,{e,{f,{g,{h,{i,{j,{k,{l,{m,{n,{o,{p,{q}}}}}}}}}}}}}}}}}".into()]);
       assert_eq!(bad.next().await.unwrap().unwrap_err().code, FsErrorCode::InvalidPath);
     }
 
@@ -2066,22 +2066,22 @@ mod glob_walk {
       let (prov, calls) = CountingProvider::new(mem_from_tree(sample_tree()));
       let _g = fs.mount("mem:", prov).unwrap();
 
-      assert!(collect_walk(fs.walk("mem:///", WalkOptions { max_depth: Some(0), ..WalkOptions::default() })).await.is_empty());
+      assert!(collect_walk(fs.walk_with("mem:///", WalkOptions { max_depth: Some(0), ..WalkOptions::default() })).await.is_empty());
       assert!(lock(&calls).is_empty());
 
-      assert_eq!(walk_paths(fs.walk("mem:///", WalkOptions { max_depth: Some(1), ..WalkOptions::default() })).await, vec![".git", "README.md", "src", "target"]);
+      assert_eq!(walk_paths(fs.walk_with("mem:///", WalkOptions { max_depth: Some(1), ..WalkOptions::default() })).await, vec![".git", "README.md", "src", "target"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///"]);
 
       assert_eq!(
-        walk_paths(fs.walk("mem:///", WalkOptions { min_depth: 2, max_depth: Some(2), include_dirs: false, exclude: vec![".git".into(), "target".into()], ..WalkOptions::default() })).await,
+        walk_paths(fs.walk_with("mem:///", WalkOptions { min_depth: 2, max_depth: Some(2), include_dirs: false, exclude: vec![".git".into(), "target".into()], ..WalkOptions::default() })).await,
         vec!["src/lib.rs"]
       );
-      assert!(collect_walk(fs.walk("mem:///", WalkOptions { max_entries: Some(0), ..WalkOptions::default() })).await.is_empty());
-      assert_eq!(collect_walk(fs.walk("mem:///", WalkOptions { max_entries: Some(2), include_dirs: false, ..WalkOptions::default() })).await.len(), 2);
-      assert_eq!(walk_paths(fs.glob("mem:///", &["**/*.rs".into()], WalkOptions { max_entries: Some(1), exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/lib.rs"]);
+      assert!(collect_walk(fs.walk_with("mem:///", WalkOptions { max_entries: Some(0), ..WalkOptions::default() })).await.is_empty());
+      assert_eq!(collect_walk(fs.walk_with("mem:///", WalkOptions { max_entries: Some(2), include_dirs: false, ..WalkOptions::default() })).await.len(), 2);
+      assert_eq!(walk_paths(fs.glob_with("mem:///", &["**/*.rs".into()], WalkOptions { max_entries: Some(1), exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/lib.rs"]);
 
       lock(&calls).clear();
-      let paths = walk_paths(fs.walk("mem:///", WalkOptions { exclude: vec![".git".into(), "target/**".into()], ..WalkOptions::default() })).await;
+      let paths = walk_paths(fs.walk_with("mem:///", WalkOptions { exclude: vec![".git".into(), "target/**".into()], ..WalkOptions::default() })).await;
       assert!(!paths.iter().any(|p| p.starts_with(".git") || p.starts_with("target")) && paths.iter().any(|p| p == "src/nested/mod.rs"));
       assert!(!lock(&calls).iter().any(|u| u.contains("/.git") || u.contains("/target")));
     }
@@ -2093,18 +2093,18 @@ mod glob_walk {
       let (prov, calls) = CountingProvider::new(Arc::new(MemoryFs::new()));
       let _g = base.mount("mem:", prov).unwrap();
       for d in ["mem:///public/sub", "mem:///secret/deep"] {
-        base.mkdir(d, MkdirOptions { recursive: true }).await.unwrap();
+        base.mkdir_all(d).await.unwrap();
       }
       for (p, c) in [("mem:///public/a.txt", "ok"), ("mem:///public/sub/b.rs", "fn b() {}"), ("mem:///secret/deep/leak.rs", "secret")] {
-        base.write_file(p, c, WriteOptions::default()).await.unwrap();
+        base.write_file(p, c).await.unwrap();
       }
       base.symlink("../secret", "mem:///public/escape").await.unwrap();
       let restricted = base.with_intercept(FsIntercept::allow("mem:///public/", FsPermissionSet::READ)).unwrap();
 
-      assert_eq!(restricted.walk("mem:///secret/", WalkOptions::default()).next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
+      assert_eq!(restricted.walk("mem:///secret/").next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
       assert!(lock(&calls).is_empty());
 
-      assert_eq!(walk_paths(restricted.glob("mem:///public/", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["sub/b.rs"]);
+      assert_eq!(walk_paths(restricted.glob_with("mem:///public/", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["sub/b.rs"]);
       assert!(!lock(&calls).iter().any(|u| u.contains("/secret") || u.contains("/escape")));
     }
 
@@ -2115,20 +2115,20 @@ mod glob_walk {
       let (prov, calls) = CountingProvider::new(Arc::new(MemoryFs::new()));
       let _g = fs.mount("mem:", prov).unwrap();
       for d in ["mem:///root/a", "mem:///root/b"] {
-        fs.mkdir(d, MkdirOptions { recursive: true }).await.unwrap();
+        fs.mkdir_all(d).await.unwrap();
       }
-      fs.write_file("mem:///root/a/one.txt", "1", WriteOptions::default()).await.unwrap();
-      fs.write_file("mem:///root/b/two.txt", "2", WriteOptions::default()).await.unwrap();
+      fs.write_file("mem:///root/a/one.txt", "1").await.unwrap();
+      fs.write_file("mem:///root/b/two.txt", "2").await.unwrap();
       for (t, l) in [("..", "mem:///root/a/back"), ("../b", "mem:///root/a/to_b"), ("../a", "mem:///root/b/to_a"), ("missing_target", "mem:///root/dangling")] {
         fs.symlink(t, l).await.unwrap();
       }
 
-      let no_follow = collect_walk(fs.walk("mem:///root", WalkOptions { follow_symlinks: false, ..WalkOptions::default() })).await;
+      let no_follow = collect_walk(fs.walk_with("mem:///root", WalkOptions { follow_symlinks: false, ..WalkOptions::default() })).await;
       assert_eq!(no_follow.iter().find(|e| e.relative_path == "a/to_b").unwrap().entry_type, EntryType::Symlink);
       assert!(!no_follow.iter().any(|e| e.relative_path.contains("to_b/two.txt")));
 
       lock(&calls).clear();
-      let followed = collect_walk(fs.walk("mem:///root", WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
+      let followed = collect_walk(fs.walk_with("mem:///root", WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await;
       assert_eq!(followed.iter().filter(|e| e.relative_path.ends_with("two.txt")).count(), 1);
       assert!(followed.iter().any(|e| e.relative_path == "dangling" && e.entry_type == EntryType::Symlink));
       assert_eq!(lock(&calls).len(), 3);
@@ -2142,7 +2142,7 @@ mod glob_walk {
       let fs2 = Fs::new();
       let (prov2, calls2) = CountingProvider::new(mem_from_tree(tree));
       let _g2 = fs2.mount("mem:", prov2).unwrap();
-      let mut s = fs2.walk("mem:///", WalkOptions::default());
+      let mut s = fs2.walk("mem:///");
       assert_eq!(s.next().await.unwrap().unwrap().relative_path, "a");
       drop(s);
       assert_eq!(lock(&calls2).as_slice(), &["mem:///"]);
@@ -2158,10 +2158,10 @@ mod glob_walk {
       let fs = crate::common::local_fs();
       let root = dir.url("");
       assert_eq!(
-        walk_paths(fs.walk(&root, WalkOptions { exclude: vec!["target".into()], include_dirs: false, ..WalkOptions::default() })).await,
+        walk_paths(fs.walk_with(&root, WalkOptions { exclude: vec!["target".into()], include_dirs: false, ..WalkOptions::default() })).await,
         vec!["Cargo.toml", "src/main.rs", "src/deep/helper.rs"]
       );
-      assert_eq!(walk_paths(fs.glob(&root, &["**/*.rs".into()], WalkOptions { exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/main.rs", "src/deep/helper.rs"]);
+      assert_eq!(walk_paths(fs.glob_with(&root, &["**/*.rs".into()], WalkOptions { exclude: vec!["target".into()], ..WalkOptions::default() })).await, vec!["src/main.rs", "src/deep/helper.rs"]);
 
       // >256 files exercises multi-batch streaming in LocalFs::readdir
       let bdir = crate::common::TempDir::new("walk-batched");
@@ -2169,7 +2169,7 @@ mod glob_walk {
         bdir.write(format!("pkg/sub/f_{i:03}.rs"), format!("// {i}"));
       }
       bdir.write("other/deep/skip.rs", "// skip");
-      let matched = collect_walk(fs.glob(bdir.url(""), &["pkg/sub/*.rs".into()], WalkOptions::default())).await;
+      let matched = collect_walk(fs.glob(bdir.url(""), &["pkg/sub/*.rs".into()])).await;
       assert_eq!(matched.len(), 300);
       assert_eq!(matched.first().unwrap().relative_path, "pkg/sub/f_000.rs");
       assert_eq!(matched.last().unwrap().relative_path, "pkg/sub/f_299.rs");
@@ -2186,7 +2186,7 @@ mod glob_walk {
       allowed.symlink(allowed.path(), "sub/loop_root");
       allowed.symlink(outside.path(), "escape");
       let (confined, _g) = crate::common::make_confined_fs(allowed.path());
-      assert_eq!(walk_paths(confined.walk(allowed.url(""), WalkOptions { follow_symlinks: true, include_dirs: false, ..WalkOptions::default() })).await, vec!["sub/ok.txt"]);
+      assert_eq!(walk_paths(confined.walk_with(allowed.url(""), WalkOptions { follow_symlinks: true, include_dirs: false, ..WalkOptions::default() })).await, vec!["sub/ok.txt"]);
     }
 
     #[cfg(feature = "memory")]
@@ -2229,38 +2229,40 @@ mod glob_walk {
       let (prov, calls) = CountingProvider::new(mem_from_tree(tree));
       let _g = fs.mount("mem:", prov).unwrap();
 
-      let matched = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions::default())).await;
+      let matched = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()])).await;
       assert_eq!(matched.iter().map(|e| (e.relative_path.as_str(), e.depth)).collect::<Vec<_>>(), vec![("target_dir/sub_0/a.rs", 3), ("target_dir/sub_0/b.rs", 3)]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///target_dir/sub_0/"]);
 
       for pat in ["missing/sub/*.rs", "README.md/*.rs"] {
         lock(&calls).clear();
-        assert!(collect_walk(fs.glob("mem:///", &[pat.into()], WalkOptions::default())).await.is_empty() && lock(&calls).is_empty());
+        assert!(collect_walk(fs.glob("mem:///", &[pat.into()])).await.is_empty() && lock(&calls).is_empty());
       }
       for ex in ["target_dir", "target_dir/", "target_dir/sub_0/"] {
         lock(&calls).clear();
-        assert!(collect_walk(fs.glob("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions { exclude: vec![ex.into()], ..WalkOptions::default() })).await.is_empty() && lock(&calls).is_empty());
+        assert!(
+          collect_walk(fs.glob_with("mem:///", &["target_dir/sub_0/*.rs".into()], WalkOptions { exclude: vec![ex.into()], ..WalkOptions::default() })).await.is_empty() && lock(&calls).is_empty()
+        );
       }
 
       lock(&calls).clear();
-      let wd = collect_walk(fs.glob("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: true, max_depth: Some(2), ..WalkOptions::default() })).await;
+      let wd = collect_walk(fs.glob_with("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: true, max_depth: Some(2), ..WalkOptions::default() })).await;
       assert_eq!(wd.iter().map(|e| (e.relative_path.as_str(), e.entry_type, e.depth)).collect::<Vec<_>>(), vec![("target_dir/sub_0", EntryType::Directory, 2)]);
       assert!(lock(&calls).is_empty());
       assert_eq!(
-        walk_paths(fs.glob("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: false, ..WalkOptions::default() })).await,
+        walk_paths(fs.glob_with("mem:///", &["target_dir/sub_0/**".into()], WalkOptions { include_dirs: false, ..WalkOptions::default() })).await,
         vec!["target_dir/sub_0/a.rs", "target_dir/sub_0/b.rs", "target_dir/sub_0/note.txt", "target_dir/sub_0/deep/c.rs"]
       );
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["crates/*".into()], WalkOptions::default())).await, vec!["crates/alpha", "crates/beta"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", &["crates/*".into()])).await, vec!["crates/alpha", "crates/beta"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///crates/"]);
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["{src,lib}/**/*.rs".into()], WalkOptions::default())).await, vec!["lib/mod.rs", "src/main.rs"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", &["{src,lib}/**/*.rs".into()])).await, vec!["lib/mod.rs", "src/main.rs"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///", "mem:///lib/", "mem:///src/"]);
 
       lock(&calls).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///", &["a/*/keep/*.rs".into()], WalkOptions::default())).await, vec!["a/x/keep/ok.rs"]);
+      assert_eq!(walk_paths(fs.glob("mem:///", &["a/*/keep/*.rs".into()])).await, vec!["a/x/keep/ok.rs"]);
       assert_eq!(lock(&calls).as_slice(), &["mem:///a/", "mem:///a/x/", "mem:///a/x/keep/"]);
     }
 
@@ -2271,40 +2273,40 @@ mod glob_walk {
       let (prov, rdc, rpc) = CountingProvider::with_realpath(Arc::new(MemoryFs::new()));
       let _g = fs.mount("mem:", prov).unwrap();
       for d in ["mem:///tree/a/b/c", "mem:///tree/d/e", "mem:///public/ok", "mem:///public/denied", "mem:///real_target"] {
-        fs.mkdir(d, MkdirOptions { recursive: true }).await.unwrap();
+        fs.mkdir_all(d).await.unwrap();
       }
       for (p, c) in [("mem:///tree/a/b/c/one.rs", "1"), ("mem:///tree/d/e/two.rs", "2"), ("mem:///public/ok/a.rs", "a"), ("mem:///public/denied/secret.rs", "s"), ("mem:///real_target/link.rs", "l")] {
-        fs.write_file(p, c, WriteOptions::default()).await.unwrap();
+        fs.write_file(p, c).await.unwrap();
       }
 
-      assert_eq!(walk_paths(fs.glob("mem:///tree", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs", "d/e/two.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs", "d/e/two.rs"]);
       assert_eq!(lock(&rpc).as_slice(), &["mem:///tree/"]);
 
       lock(&rdc).clear();
       lock(&rpc).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
       assert_eq!(lock(&rpc).as_slice(), &["mem:///tree/a/b/"]);
       assert_eq!(lock(&rdc).as_slice(), &["mem:///tree/a/b/", "mem:///tree/a/b/c/"]);
 
       fs.symlink("..", "mem:///tree/a/b/back").await.unwrap();
       fs.symlink(".", "mem:///tree/a/b/c/self_loop").await.unwrap();
       lock(&rpc).clear();
-      assert_eq!(walk_paths(fs.glob("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
+      assert_eq!(walk_paths(fs.glob_with("mem:///tree", &["a/b/**/*.rs".into()], WalkOptions { follow_symlinks: true, ..WalkOptions::default() })).await, vec!["a/b/c/one.rs"]);
       assert!(!lock(&rpc).iter().any(|u| u == "mem:///tree/a/b/c"));
 
       // Static prefix respects policy confinement and nofollow symlinks
       fs.symlink("../real_target", "mem:///public/sym_dir").await.unwrap();
       let restricted = fs.with_intercept(FsIntercept::allow("mem:///public/", FsPermissionSet::READ)).unwrap();
       lock(&rdc).clear();
-      assert_eq!(restricted.glob("mem:///real_target/", &["sub/*.rs".into()], WalkOptions::default()).next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
+      assert_eq!(restricted.glob("mem:///real_target/", &["sub/*.rs".into()]).next().await.unwrap().unwrap_err().code, FsErrorCode::InterceptDenied);
       assert!(lock(&rdc).is_empty());
 
-      assert_eq!(walk_paths(restricted.glob("mem:///public/", &["ok/*.rs".into()], WalkOptions::default())).await, vec!["ok/a.rs"]);
+      assert_eq!(walk_paths(restricted.glob("mem:///public/", &["ok/*.rs".into()])).await, vec!["ok/a.rs"]);
       assert_eq!(lock(&rdc).as_slice(), &["mem:///public/ok/"]);
 
       for (target_fs, follow) in [(&fs, false), (&restricted, true)] {
         lock(&rdc).clear();
-        assert!(collect_walk(target_fs.glob("mem:///public/", &["sym_dir/*.rs".into()], WalkOptions { follow_symlinks: follow, ..WalkOptions::default() })).await.is_empty());
+        assert!(collect_walk(target_fs.glob_with("mem:///public/", &["sym_dir/*.rs".into()], WalkOptions { follow_symlinks: follow, ..WalkOptions::default() })).await.is_empty());
         assert!(lock(&rdc).is_empty());
       }
     }
@@ -2354,7 +2356,7 @@ mod memory {
   fn attach_changes(fs: &Fs, path: &str, opts: WatchOptions) -> WatchHandle<String> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cb = Arc::clone(&seen);
-    let w = fs.watch(path, opts).unwrap();
+    let w = fs.watch_with(path, opts).unwrap();
     let un = w.on_change(move |url| lock(&cb).push(url.to_string()));
     (w, un, seen)
   }
@@ -2362,7 +2364,7 @@ mod memory {
   fn attach_evs(fs: &Fs, path: &str, opts: WatchOptions) -> WatchHandle<(String, WatchEventKind)> {
     let seen = Arc::new(Mutex::new(Vec::new()));
     let cb = Arc::clone(&seen);
-    let w = fs.watch(path, opts).unwrap();
+    let w = fs.watch_with(path, opts).unwrap();
     let un = w.on_event(move |ev| lock(&cb).push((ev.url.to_string(), ev.kind)));
     (w, un, seen)
   }
@@ -2375,7 +2377,7 @@ mod memory {
 
     let fs_one = Fs::with_base_url("memory:///").unwrap();
     fs_one.mount("memory://one/", Arc::new(MemoryFs::new())).unwrap().detach();
-    assert_err(fs_one.file("memory:opaque").unwrap().text(None).await, FsErrorCode::NoProvider);
+    assert_err(fs_one.file("memory:opaque").unwrap().text().await, FsErrorCode::NoProvider);
 
     let root = u("memory:///");
     let st = mem.stat(root.clone(), false, &ctx).await.unwrap();
@@ -2410,10 +2412,10 @@ mod memory {
 
     // Sync option is accepted as no-op
     mem.write(u("memory:///sync.txt"), bytes_stream(b"hello".to_vec()), TransferOptions { sync: true, ..Default::default() }, &ctx).await.unwrap();
-    fs.append_file("sync.txt", "-world", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
-    assert_eq!(fs.read_text("sync.txt", None).await.unwrap(), "hello-world");
-    fs.write_file("atomic-sync.txt", "snapshot", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
-    assert_eq!(fs.read_text("atomic-sync.txt", None).await.unwrap(), "snapshot");
+    fs.append_file_with("sync.txt", "-world", WriteOptions { sync: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.read_text("sync.txt").await.unwrap(), "hello-world");
+    fs.write_file_with("atomic-sync.txt", "snapshot", WriteOptions { atomic: true, sync: true, ..Default::default() }).await.unwrap();
+    assert_eq!(fs.read_text("atomic-sync.txt").await.unwrap(), "snapshot");
   }
 
   #[tokio::test]
@@ -2432,23 +2434,23 @@ mod memory {
         ]),
       )
       .unwrap();
-    let orig = fs.stat("src/a/1.txt", StatOptions::default()).await.unwrap();
+    let orig = fs.stat("src/a/1.txt").await.unwrap();
     let (w, _uw, seen) = attach_changes(&fs, "memory:///", WatchOptions::default());
     fs.rename("src", "dst").await.unwrap();
-    assert_err(fs.stat("src", StatOptions::default()).await, FsErrorCode::NotFound);
+    assert_err(fs.stat("src").await, FsErrorCode::NotFound);
     for (p, t) in [("dst/a/1.txt", "one"), ("dst/a/2.txt", "two"), ("dst/b/3.txt", "three")] {
-      assert_eq!(fs.read_text(p, None).await.unwrap(), t);
+      assert_eq!(fs.read_text(p).await.unwrap(), t);
     }
-    let moved = fs.stat("dst/a/1.txt", StatOptions::default()).await.unwrap();
+    let moved = fs.stat("dst/a/1.txt").await.unwrap();
     assert_eq!((moved.version, moved.mtime_ms), (orig.version, orig.mtime_ms));
     assert_eq!(*lock(&seen), vec!["memory:///src/a/1.txt", "memory:///src/a/2.txt", "memory:///src/b/3.txt", "memory:///dst/a/1.txt", "memory:///dst/a/2.txt", "memory:///dst/b/3.txt"]);
     w.dispose();
 
     assert_err(fs.rename("dst", "occupied").await, FsErrorCode::DirectoryNotEmpty);
-    assert_eq!(fs.read_text("occupied/keep.txt", None).await.unwrap(), "keep");
-    assert_err(fs.remove("dst", RemoveOptions::default()).await, FsErrorCode::DirectoryNotEmpty);
-    fs.remove("dst", RemoveOptions { recursive: true, ..Default::default() }).await.unwrap();
-    assert_err(fs.stat("dst", StatOptions::default()).await, FsErrorCode::NotFound);
+    assert_eq!(fs.read_text("occupied/keep.txt").await.unwrap(), "keep");
+    assert_err(fs.remove("dst").await, FsErrorCode::DirectoryNotEmpty);
+    fs.remove_all("dst").await.unwrap();
+    assert_err(fs.stat("dst").await, FsErrorCode::NotFound);
 
     // Sibling prefix boundaries on readdir and remove
     let mem2 = MemoryFs::new();
@@ -2697,13 +2699,13 @@ mod memory {
     let (w3, _u3, s3) = attach_changes(&fs, "dir", WatchOptions { filter: Some(WatchFilter::Predicate(Arc::new(|rel, d| !(d && rel == "ignored")))), ..Default::default() });
 
     for name in ["src/a.ts", "src/a.spec.ts", "lib/b.ts", "node_modules/pkg/index.js", "ignored/sub/skip.txt", "kept/sub/ok.txt"] {
-      fs.write_file(format!("dir/{name}"), "x", WriteOptions::default()).await.unwrap();
+      fs.write_file(format!("dir/{name}"), "x").await.unwrap();
     }
     assert_eq!(*lock(&s1), vec!["memory:///dir/src/a.ts"]);
     assert!(!lock(&s2).iter().any(|p| p.contains("node_modules")) && lock(&s2).iter().any(|p| p.ends_with("kept/sub/ok.txt")));
     assert!(!lock(&s3).iter().any(|p| p.contains("ignored")) && lock(&s3).iter().any(|p| p.contains("node_modules")));
     w1.dispose();
-    fs.write_file("dir/src/c.ts", "", WriteOptions::default()).await.unwrap();
+    fs.write_file("dir/src/c.ts", "").await.unwrap();
     assert_eq!(*lock(&s1), vec!["memory:///dir/src/a.ts"]);
     w2.dispose();
     w3.dispose();
@@ -2713,15 +2715,15 @@ mod memory {
     let (wc, _uc, chs) = attach_changes(&fs2, "memory:///", WatchOptions::default());
     let (wf, _uf, f_evs) = attach_evs(&fs2, "memory:///", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**".into(), "!build/".into()])), ..Default::default() });
 
-    fs2.mkdir("build", Default::default()).await.unwrap();
-    fs2.mkdir("d", Default::default()).await.unwrap();
+    fs2.mkdir("build").await.unwrap();
+    fs2.mkdir("d").await.unwrap();
     fs2.set_permissions("d", 0o700).await.unwrap();
-    fs2.write_file("d/a.txt", "v1", WriteOptions::default()).await.unwrap();
-    fs2.write_file("d/a.txt", "v2", WriteOptions::default()).await.unwrap();
+    fs2.write_file("d/a.txt", "v1").await.unwrap();
+    fs2.write_file("d/a.txt", "v2").await.unwrap();
     fs2.set_permissions("d/a.txt", 0o600).await.unwrap();
-    fs2.remove("d/a.txt", Default::default()).await.unwrap();
-    fs2.remove("d", Default::default()).await.unwrap();
-    fs2.remove("build", Default::default()).await.unwrap();
+    fs2.remove("d/a.txt").await.unwrap();
+    fs2.remove("d").await.unwrap();
+    fs2.remove("build").await.unwrap();
 
     assert_eq!(
       *lock(&f_evs),
@@ -2779,15 +2781,15 @@ mod memory {
     }
 
     // Dropping watcher without dispose breaks Arc cycle and prunes weak refs
-    let w_drop = fs2.watch("memory:///to", WatchOptions::default()).unwrap();
+    let w_drop = fs2.watch("memory:///to").unwrap();
     let weak = Arc::downgrade(&w_drop);
     drop(w_drop);
     assert!(weak.upgrade().is_none());
     let raw = Arc::new(cordis_fs::Watcher::new(u("memory:///to/"), WatchOptions::default()));
     let _orphan = mem2.watch(Arc::clone(&raw)).unwrap();
     drop(raw);
-    fs2.write_file("to/file.txt", "upd", WriteOptions::default()).await.unwrap();
-    let live = fs2.watch("memory:///to/", WatchOptions::default()).unwrap();
+    fs2.write_file("to/file.txt", "upd").await.unwrap();
+    let live = fs2.watch("memory:///to/").unwrap();
     drop(mem2);
     drop(fs2);
     live.dispose();
@@ -2798,19 +2800,19 @@ mod memory {
     let mem = Arc::new(MemoryFs::new().with_max_entries(6).with_max_file_bytes(32));
     let fs = Fs::with_base_url("memory:///").unwrap();
     let _g = fs.mount("memory:", mem).unwrap();
-    fs.mkdir("dir", Default::default()).await.unwrap();
-    fs.write_file("dir/orig.txt", "hello world", WriteOptions::default()).await.unwrap();
+    fs.mkdir("dir").await.unwrap();
+    fs.write_file("dir/orig.txt", "hello world").await.unwrap();
     assert_eq!(fs.copy("dir/orig.txt", "dir/copy.txt").await.unwrap(), 11);
-    assert_eq!(fs.read_text("dir/copy.txt", None).await.unwrap(), "hello world");
+    assert_eq!(fs.read_text("dir/copy.txt").await.unwrap(), "hello world");
 
     fs.symlink("orig.txt", "dir/link.txt").await.unwrap();
     assert_eq!(fs.read_link("dir/link.txt").await.unwrap(), "orig.txt");
-    assert_eq!(fs.stat("dir/link.txt", StatOptions { follow: false }).await.unwrap().entry_type, EntryType::Symlink);
-    assert_eq!(fs.stat("dir/link.txt", StatOptions { follow: true }).await.unwrap().entry_type, EntryType::File);
+    assert_eq!(fs.lstat("dir/link.txt").await.unwrap().entry_type, EntryType::Symlink);
+    assert_eq!(fs.stat("dir/link.txt").await.unwrap().entry_type, EntryType::File);
     assert_eq!(fs.realpath("dir/link.txt").await.unwrap().as_str(), "memory:///dir/orig.txt");
     fs.symlink("loop_b", "dir/loop_a").await.unwrap();
     fs.symlink("loop_a", "dir/loop_b").await.unwrap();
-    assert_err(fs.read_text("dir/loop_a", None).await, FsErrorCode::InvalidPath);
+    assert_err(fs.read_text("dir/loop_a").await, FsErrorCode::InvalidPath);
     assert_err(fs.copy("dir/orig.txt", "dir/over.txt").await, FsErrorCode::Unknown);
     assert_err(fs.symlink("orig.txt", "dir/over_l").await, FsErrorCode::Unknown);
 
@@ -2818,59 +2820,59 @@ mod memory {
     let xfs = Fs::new();
     let _ga = xfs.mount("mema:", Arc::new(MemoryFs::new())).unwrap();
     let _gb = xfs.mount("memb:", Arc::new(MemoryFs::new().with_max_file_bytes(16))).unwrap();
-    xfs.write_file("mema:///a.txt", "cross-mount", WriteOptions::default()).await.unwrap();
+    xfs.write_file("mema:///a.txt", "cross-mount").await.unwrap();
     xfs.rename("mema:///a.txt", "memb:///b.txt").await.unwrap();
-    assert!(!xfs.exists("mema:///a.txt").await.unwrap() && xfs.read_text("memb:///b.txt", None).await.unwrap() == "cross-mount");
+    assert!(!xfs.exists("mema:///a.txt").await.unwrap() && xfs.read_text("memb:///b.txt").await.unwrap() == "cross-mount");
 
-    xfs.mkdir("mema:///tree/sub", MkdirOptions { recursive: true }).await.unwrap();
-    xfs.write_file("mema:///tree/sub/item.txt", "nested", WriteOptions::default()).await.unwrap();
+    xfs.mkdir_all("mema:///tree/sub").await.unwrap();
+    xfs.write_file("mema:///tree/sub/item.txt", "nested").await.unwrap();
     xfs.symlink("sub/item.txt", "mema:///tree/lnk").await.unwrap();
     xfs.rename("mema:///tree", "memb:///moved").await.unwrap();
-    assert_eq!((xfs.read_text("memb:///moved/sub/item.txt", None).await.unwrap().as_str(), xfs.read_link("memb:///moved/lnk").await.unwrap().as_str()), ("nested", "sub/item.txt"));
+    assert_eq!((xfs.read_text("memb:///moved/sub/item.txt").await.unwrap().as_str(), xfs.read_link("memb:///moved/lnk").await.unwrap().as_str()), ("nested", "sub/item.txt"));
 
-    xfs.mkdir("mema:///big", Default::default()).await.unwrap();
-    xfs.write_file("mema:///big/ok.txt", "ok", WriteOptions::default()).await.unwrap();
-    xfs.write_file("mema:///big/too_big.txt", "exceeds 16 bytes limit!", WriteOptions::default()).await.unwrap();
+    xfs.mkdir("mema:///big").await.unwrap();
+    xfs.write_file("mema:///big/ok.txt", "ok").await.unwrap();
+    xfs.write_file("mema:///big/too_big.txt", "exceeds 16 bytes limit!").await.unwrap();
     assert!(xfs.rename("mema:///big", "memb:///partial").await.is_err());
     assert!(!xfs.exists("memb:///partial").await.unwrap() && xfs.exists("mema:///big/too_big.txt").await.unwrap());
 
-    xfs.mkdir("memb:///existing_dir", Default::default()).await.unwrap();
-    xfs.write_file("memb:///existing_dir/keep.txt", "precious", WriteOptions::default()).await.unwrap();
+    xfs.mkdir("memb:///existing_dir").await.unwrap();
+    xfs.write_file("memb:///existing_dir/keep.txt", "precious").await.unwrap();
     assert_err(xfs.rename("mema:///big", "memb:///existing_dir").await, FsErrorCode::AlreadyExists);
-    assert_eq!(xfs.read_text("memb:///existing_dir/keep.txt", None).await.unwrap(), "precious");
+    assert_eq!(xfs.read_text("memb:///existing_dir/keep.txt").await.unwrap(), "precious");
     assert_err(xfs.copy("mema:///big/too_big.txt", "memb:///b.txt").await, FsErrorCode::Unknown);
-    assert_eq!(xfs.read_text("memb:///b.txt", None).await.unwrap(), "cross-mount");
+    assert_eq!(xfs.read_text("memb:///b.txt").await.unwrap(), "cross-mount");
     assert_err(xfs.copy("mema:///big/ok.txt", "memb:///existing_dir").await, FsErrorCode::IsADirectory);
-    assert_eq!(xfs.read_text("memb:///existing_dir/keep.txt", None).await.unwrap(), "precious");
+    assert_eq!(xfs.read_text("memb:///existing_dir/keep.txt").await.unwrap(), "precious");
 
     // Exclusive write under policy rejects dangling/existing leaf symlinks and escaping parent
     let (pfs, _) = mem_fs();
-    pfs.mkdir("allowed", Default::default()).await.unwrap();
-    pfs.mkdir("outside", Default::default()).await.unwrap();
-    pfs.write_file("allowed/existing.txt", "keep", WriteOptions::default()).await.unwrap();
+    pfs.mkdir("allowed").await.unwrap();
+    pfs.mkdir("outside").await.unwrap();
+    pfs.write_file("allowed/existing.txt", "keep").await.unwrap();
     pfs.symlink("missing.txt", "allowed/dangling.txt").await.unwrap();
     pfs.symlink("existing.txt", "allowed/live.txt").await.unwrap();
     pfs.symlink("/outside", "allowed/escape_dir").await.unwrap();
     let confined = pfs.with_intercept(FsIntercept::allow("memory:///allowed/", FsPermissionSet::ALL)).unwrap();
     let excl = WriteOptions { exclusive: true, ..Default::default() };
-    assert_err(confined.write_file("allowed/dangling.txt", "no", excl.clone()).await, FsErrorCode::AlreadyExists);
-    assert_err(confined.write_file("allowed/live.txt", "no", excl.clone()).await, FsErrorCode::AlreadyExists);
-    assert_err(confined.write_file("allowed/escape_dir/new.txt", "no", excl).await, FsErrorCode::InterceptDenied);
-    assert_eq!(pfs.read_text("allowed/existing.txt", None).await.unwrap(), "keep");
+    assert_err(confined.write_file_with("allowed/dangling.txt", "no", excl.clone()).await, FsErrorCode::AlreadyExists);
+    assert_err(confined.write_file_with("allowed/live.txt", "no", excl.clone()).await, FsErrorCode::AlreadyExists);
+    assert_err(confined.write_file_with("allowed/escape_dir/new.txt", "no", excl).await, FsErrorCode::InterceptDenied);
+    assert_eq!(pfs.read_text("allowed/existing.txt").await.unwrap(), "keep");
 
     // mkdir symlink resolution parity with LocalFs
     let (mfs, _) = mem_fs();
-    mfs.mkdir("dir", Default::default()).await.unwrap();
-    mfs.write_file("file.txt", "hello", WriteOptions::default()).await.unwrap();
+    mfs.mkdir("dir").await.unwrap();
+    mfs.write_file("file.txt", "hello").await.unwrap();
     for (t, l) in [("dir", "link"), ("file.txt", "file_link"), ("missing", "dangling"), ("loop_b", "loop_a"), ("loop_a", "loop_b")] {
       mfs.symlink(t, l).await.unwrap();
     }
     let (wm, _um, evm) = attach_evs(&mfs, "memory:///dir", WatchOptions::default());
-    mfs.mkdir("link/sub", MkdirOptions { recursive: false }).await.unwrap();
-    mfs.mkdir("link/a/b", MkdirOptions { recursive: true }).await.unwrap();
+    mfs.mkdir("link/sub").await.unwrap();
+    mfs.mkdir_all("link/a/b").await.unwrap();
     assert_eq!(*lock(&evm), vec![("memory:///link/sub".into(), WatchEventKind::CreateDir), ("memory:///link/a/b".into(), WatchEventKind::CreateDir)]);
     wm.dispose();
-    mfs.mkdir("link", MkdirOptions { recursive: true }).await.unwrap();
+    mfs.mkdir_all("link").await.unwrap();
     let cases = [
       ("link", false, FsErrorCode::AlreadyExists),
       ("file_link/sub", false, FsErrorCode::NotADirectory),
@@ -2887,7 +2889,7 @@ mod memory {
       ("loop_a", true, FsErrorCode::InvalidPath),
     ];
     for (p, rec, code) in cases {
-      assert_err(mfs.mkdir(p, MkdirOptions { recursive: rec }).await, code);
+      assert_err(mfs.mkdir_with(p, MkdirOptions { recursive: rec }).await, code);
     }
     assert!(!mfs.exists("missing").await.unwrap());
 
@@ -2900,11 +2902,11 @@ mod memory {
         tmp.symlink(t, l);
       }
       let lfs = crate::common::local_fs();
-      lfs.mkdir(tmp.url("link/sub"), MkdirOptions { recursive: false }).await.unwrap();
-      lfs.mkdir(tmp.url("link/a/b"), MkdirOptions { recursive: true }).await.unwrap();
-      lfs.mkdir(tmp.url("link"), MkdirOptions { recursive: true }).await.unwrap();
+      lfs.mkdir(tmp.url("link/sub")).await.unwrap();
+      lfs.mkdir_all(tmp.url("link/a/b")).await.unwrap();
+      lfs.mkdir_all(tmp.url("link")).await.unwrap();
       for (p, rec, code) in &cases[..cases.len() - 1] {
-        assert_err(lfs.mkdir(tmp.url(p), MkdirOptions { recursive: *rec }).await, *code);
+        assert_err(lfs.mkdir_with(tmp.url(p), MkdirOptions { recursive: *rec }).await, *code);
       }
       assert!(!tmp.join("missing").exists());
     }
@@ -2915,23 +2917,23 @@ mod memory {
     let mem = Arc::new(MemoryFs::new().with_max_file_bytes(16).with_max_total_bytes(24));
     let fs = Fs::new();
     fs.mount("memory:", mem).unwrap().detach();
-    fs.mkdir("memory:///dir", Default::default()).await.unwrap();
-    fs.write_file("memory:///dir/a.txt", "hello world", WriteOptions::default()).await.unwrap();
-    fs.write_file("memory:///dir/b.txt", "12345678", WriteOptions::default()).await.unwrap();
+    fs.mkdir("memory:///dir").await.unwrap();
+    fs.write_file("memory:///dir/a.txt", "hello world").await.unwrap();
+    fs.write_file("memory:///dir/b.txt", "12345678").await.unwrap();
 
     let events = Arc::new(Mutex::new(Vec::<WatchEvent>::new()));
     let ec = Arc::clone(&events);
-    let w = fs.watch("memory:///dir", WatchOptions::default()).unwrap();
+    let w = fs.watch("memory:///dir").unwrap();
     let _u = w.on_event(move |ev| lock(&ec).push(ev));
 
-    let s0 = fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+    let s0 = fs.stat("memory:///dir/a.txt").await.unwrap();
     fs.truncate("memory:///dir/a.txt", 5).await.unwrap();
-    assert_eq!(fs.read_bytes("memory:///dir/a.txt", None).await.unwrap(), b"hello");
-    let s1 = fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+    assert_eq!(fs.read_bytes("memory:///dir/a.txt").await.unwrap(), b"hello");
+    let s1 = fs.stat("memory:///dir/a.txt").await.unwrap();
     assert_ne!(s1.version, s0.version);
 
     fs.file("memory:///dir/a.txt").unwrap().truncate(8).await.unwrap();
-    assert_eq!(fs.read_bytes("memory:///dir/a.txt", None).await.unwrap(), b"hello\0\0\0");
+    assert_eq!(fs.read_bytes("memory:///dir/a.txt").await.unwrap(), b"hello\0\0\0");
     assert_err(fs.truncate("memory:///dir/a.txt", 17).await, FsErrorCode::Unknown);
     fs.truncate("memory:///dir/a.txt", 16).await.unwrap();
     assert_err(fs.truncate("memory:///dir/b.txt", 9).await, FsErrorCode::Unknown);
@@ -2941,15 +2943,15 @@ mod memory {
     assert_err(fs.truncate("memory:///dir/", 0).await, FsErrorCode::IsADirectory);
     assert_err(fs.truncate("memory:///dir/missing.txt", 0).await, FsErrorCode::NotFound);
 
-    let bt = fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+    let bt = fs.stat("memory:///dir/a.txt").await.unwrap();
     fs.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_123_456) }).await.unwrap();
-    let ap = fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap();
+    let ap = fs.stat("memory:///dir/a.txt").await.unwrap();
     assert_eq!(ap.mtime_ms, 1_700_000_123_456);
     assert_ne!(ap.version, bt.version);
     fs.file("memory:///dir/a.txt").unwrap().set_times(FileTimes { accessed_ms: Some(-5_000), modified_ms: Some(-86_400_500) }).await.unwrap();
-    assert_eq!(fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap().mtime_ms, -86_400_500);
+    assert_eq!(fs.stat("memory:///dir/a.txt").await.unwrap().mtime_ms, -86_400_500);
     fs.set_times("memory:///dir/a.txt", FileTimes { accessed_ms: Some(1234), modified_ms: None }).await.unwrap();
-    assert_eq!(fs.stat("memory:///dir/a.txt", StatOptions::default()).await.unwrap().mtime_ms, -86_400_500);
+    assert_eq!(fs.stat("memory:///dir/a.txt").await.unwrap().mtime_ms, -86_400_500);
     assert_err(fs.set_times("memory:///dir/missing.txt", FileTimes::default()).await, FsErrorCode::NotFound);
     assert!(lock(&events).len() >= 7 && lock(&events).iter().all(|e| e.kind == WatchEventKind::Modify));
 
@@ -2994,14 +2996,14 @@ mod memory {
     fs.mount("mem:", Arc::new(NoCopyMem(Arc::new(MemoryFs::new())))).unwrap().detach();
 
     let payload = b"non-native copy_stream payload";
-    fs.write_file("mem:///a.txt", payload.as_slice(), WriteOptions::default()).await.unwrap();
+    fs.write_file("mem:///a.txt", payload.as_slice()).await.unwrap();
     fs.symlink("a.txt", "mem:///alias.txt").await.unwrap();
     let len = payload.len() as u64;
 
     assert_eq!(fs.copy("mem:///a.txt", "mem:///a.txt").await.unwrap(), len);
     assert_eq!(fs.copy("mem:///a.txt", "mem:///alias.txt").await.unwrap(), len);
     assert_eq!(fs.copy("mem:///alias.txt", "mem:///a.txt").await.unwrap(), len);
-    assert_eq!(fs.read_bytes("mem:///a.txt", None).await.unwrap(), payload);
+    assert_eq!(fs.read_bytes("mem:///a.txt").await.unwrap(), payload);
   }
 
   #[tokio::test]
@@ -3035,11 +3037,11 @@ mod memory {
     // 1. Single-file WRITE policy denies staged atomic bytes and stream writes with caller URL and zero mutations
     let single = fs.with_intercept(FsIntercept::allow("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
     reset_counts();
-    let err_bytes = single.write_file("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    let err_bytes = single.write_file_with("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
     assert_eq!(err_bytes.code, FsErrorCode::InterceptDenied);
     assert_eq!(err_bytes.url.as_deref(), Some(&u("mem:///dir/target.txt")));
     assert!(!err_bytes.message.contains(".cordis-"));
-    let err_stream = single.write_file("mem:///dir/target.txt", bytes_stream(b"blocked".to_vec()), atomic_opts()).await.unwrap_err();
+    let err_stream = single.write_file_with("mem:///dir/target.txt", bytes_stream(b"blocked".to_vec()), atomic_opts()).await.unwrap_err();
     assert_eq!(err_stream.code, FsErrorCode::InterceptDenied);
     assert_eq!(err_stream.url.as_deref(), Some(&u("mem:///dir/target.txt")));
     assert!(!err_stream.message.contains(".cordis-"));
@@ -3049,7 +3051,7 @@ mod memory {
     // 2. Directory READ + single-file WRITE policy still denies staged atomic writes with zero mutations
     let dir_read_file_write = fs.with_intercept(FsIntercept::deny_all().with_rule("mem:///dir/", FsPermissionSet::READ).with_rule("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
     reset_counts();
-    let err = dir_read_file_write.write_file("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    let err = dir_read_file_write.write_file_with("mem:///dir/target.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
     assert_eq!(err.code, FsErrorCode::InterceptDenied);
     assert_eq!(err.url.as_deref(), Some(&u("mem:///dir/target.txt")));
     assert!(!err.message.contains(".cordis-"));
@@ -3058,7 +3060,7 @@ mod memory {
     // 3. Symlink caller URL is preserved on denial (does not leak canonical target or .cordis-*.tmp)
     let sym_single = fs.with_intercept(FsIntercept::deny_all().with_rule("mem:///dir/alias.txt", FsPermissionSet::WRITE).with_rule("mem:///dir/target.txt", FsPermissionSet::WRITE)).unwrap();
     reset_counts();
-    let err_sym = sym_single.write_file("mem:///dir/alias.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
+    let err_sym = sym_single.write_file_with("mem:///dir/alias.txt", b"blocked".as_slice(), atomic_opts()).await.unwrap_err();
     assert_eq!(err_sym.code, FsErrorCode::InterceptDenied);
     assert_eq!(err_sym.url.as_deref(), Some(&u("mem:///dir/alias.txt")));
     assert!(!err_sym.message.contains("target.txt") && !err_sym.message.contains(".cordis-"));
@@ -3066,9 +3068,9 @@ mod memory {
 
     // 4. Directory WRITE policy succeeds with zero leftover temporary files
     let dir_write = fs.with_intercept(FsIntercept::allow("mem:///dir/", FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
-    dir_write.write_file("mem:///dir/target.txt", b"updated-bytes".as_slice(), atomic_opts()).await.unwrap();
+    dir_write.write_file_with("mem:///dir/target.txt", b"updated-bytes".as_slice(), atomic_opts()).await.unwrap();
     assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"updated-bytes".as_slice()));
-    dir_write.write_file("mem:///dir/target.txt", bytes_stream(b"updated-stream".to_vec()), atomic_opts()).await.unwrap();
+    dir_write.write_file_with("mem:///dir/target.txt", bytes_stream(b"updated-stream".to_vec()), atomic_opts()).await.unwrap();
     assert_eq!(lock(&prov.files).get("/dir/target.txt").map(Vec::as_slice), Some(b"updated-stream".as_slice()));
     assert!(lock(&prov.files).keys().all(|k| !is_temporary_file(k.rsplit('/').next().unwrap_or(k))));
   }
@@ -3104,14 +3106,14 @@ mod memory {
     let fs = Fs::with_base_url("memory:///").unwrap();
     let mem = Arc::new(MemoryFs::new().with_max_total_bytes(s + 5));
     fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
-    fs.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+    fs.write_file("a.txt", vec![b'0'; s]).await.unwrap();
     fs.symlink("a.txt", "alias").await.unwrap(); // 5 bytes -> total_bytes == s + 5 == max_total
 
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let writer0 = {
       let fs = fs.clone();
-      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'1'; s / 2], started_tx, release_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'1'; s / 2], started_tx, release_rx)).await })
     };
     started_rx.await.unwrap();
 
@@ -3124,7 +3126,7 @@ mod memory {
         tx.send(Ok(vec![b'2'; s / 2])).await.unwrap();
         tx.send(Ok(vec![b'2'; s / 2])).await.unwrap();
         drop(tx);
-        fs.write_file(target, channel_stream(rx), WriteOptions::default()).await
+        fs.write_file(target, channel_stream(rx)).await
       }));
     }
     for task in concurrent {
@@ -3135,20 +3137,20 @@ mod memory {
     // Complete writer0 -> succeeds and reconciles quota
     release_tx.send(Ok(vec![b'1'; s / 2])).unwrap();
     writer0.await.unwrap().unwrap();
-    assert_eq!(fs.read_bytes("a.txt", None).await.unwrap(), vec![b'1'; s]);
-    fs.write_file("a.txt", vec![b'3'; s], WriteOptions::default()).await.unwrap();
-    assert_eq!(fs.read_bytes("a.txt", None).await.unwrap(), vec![b'3'; s]);
+    assert_eq!(fs.read_bytes("a.txt").await.unwrap(), vec![b'1'; s]);
+    fs.write_file("a.txt", vec![b'3'; s]).await.unwrap();
+    assert_eq!(fs.read_bytes("a.txt").await.unwrap(), vec![b'3'; s]);
 
     // 2. max_total_bytes == 2 * S: 2 concurrent overwrites succeed (1 via credit, 1 via budget), 3rd fails, and quota reconciles
     let fs2 = Fs::with_base_url("memory:///").unwrap();
     fs2.mount("memory:", Arc::new(MemoryFs::new().with_max_total_bytes(2 * s)) as Arc<dyn FsProvider>).unwrap().detach();
-    fs2.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+    fs2.write_file("a.txt", vec![b'0'; s]).await.unwrap();
 
     let (s1_tx, s1_rx) = oneshot::channel();
     let (r1_tx, r1_rx) = oneshot::channel();
     let w1 = {
       let fs = fs2.clone();
-      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'A'; s], s1_tx, r1_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'A'; s], s1_tx, r1_rx)).await })
     };
     s1_rx.await.unwrap();
 
@@ -3156,12 +3158,12 @@ mod memory {
     let (r2_tx, r2_rx) = oneshot::channel();
     let w2 = {
       let fs = fs2.clone();
-      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'B'; s], s2_tx, r2_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'B'; s], s2_tx, r2_rx)).await })
     };
     s2_rx.await.unwrap();
 
     // Budget is now 2 * S (stored S + w2 reserved S); a 3rd overwrite must fail
-    let err3 = assert_err(fs2.write_file("a.txt", vec![b'C'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+    let err3 = assert_err(fs2.write_file("a.txt", vec![b'C'; 1]).await, FsErrorCode::Unknown);
     assert!(err3.message.contains("max_total_bytes"), "unexpected error: {err3}");
 
     // Commit w2 first, then w1; both succeed and total_bytes + budget reconcile to S
@@ -3169,39 +3171,39 @@ mod memory {
     w2.await.unwrap().unwrap();
     drop(r1_tx);
     w1.await.unwrap().unwrap();
-    assert_eq!(fs2.read_bytes("a.txt", None).await.unwrap(), vec![b'A'; s]);
-    fs2.write_file("b.txt", vec![b'D'; s], WriteOptions::default()).await.unwrap();
-    let err_full = assert_err(fs2.write_file("c.txt", vec![b'E'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+    assert_eq!(fs2.read_bytes("a.txt").await.unwrap(), vec![b'A'; s]);
+    fs2.write_file("b.txt", vec![b'D'; s]).await.unwrap();
+    let err_full = assert_err(fs2.write_file("c.txt", vec![b'E'; 1]).await, FsErrorCode::Unknown);
     assert!(err_full.message.contains("max_total_bytes"), "unexpected error: {err_full}");
 
     // 3. Stream error and future cancellation release claimed overwrite credit
     let fs3 = Fs::with_base_url("memory:///").unwrap();
     fs3.mount("memory:", Arc::new(MemoryFs::new().with_max_total_bytes(s)) as Arc<dyn FsProvider>).unwrap().detach();
-    fs3.write_file("a.txt", vec![b'0'; s], WriteOptions::default()).await.unwrap();
+    fs3.write_file("a.txt", vec![b'0'; s]).await.unwrap();
 
     let (se_tx, se_rx) = oneshot::channel();
     let (re_tx, re_rx) = oneshot::channel();
     let w_err = {
       let fs = fs3.clone();
-      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'X'; s / 2], se_tx, re_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'X'; s / 2], se_tx, re_rx)).await })
     };
     se_rx.await.unwrap();
     re_tx.send(Err(FsError::new(FsErrorCode::Unknown, None, "stream fail"))).unwrap();
     assert_err(w_err.await.unwrap(), FsErrorCode::Unknown);
-    fs3.write_file("a.txt", vec![b'Y'; s], WriteOptions::default()).await.unwrap();
-    assert_eq!(fs3.read_bytes("a.txt", None).await.unwrap(), vec![b'Y'; s]);
+    fs3.write_file("a.txt", vec![b'Y'; s]).await.unwrap();
+    assert_eq!(fs3.read_bytes("a.txt").await.unwrap(), vec![b'Y'; s]);
 
     let (sc_tx, sc_rx) = oneshot::channel();
     let (_rc_tx, rc_rx) = oneshot::channel();
     let w_cancel = {
       let fs = fs3.clone();
-      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'Z'; s / 2], sc_tx, rc_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("a.txt", gated_stream(vec![b'Z'; s / 2], sc_tx, rc_rx)).await })
     };
     sc_rx.await.unwrap();
     w_cancel.abort();
     let _ = w_cancel.await;
-    fs3.write_file("a.txt", vec![b'W'; s], WriteOptions::default()).await.unwrap();
-    assert_eq!(fs3.read_bytes("a.txt", None).await.unwrap(), vec![b'W'; s]);
+    fs3.write_file("a.txt", vec![b'W'; s]).await.unwrap();
+    assert_eq!(fs3.read_bytes("a.txt").await.unwrap(), vec![b'W'; s]);
   }
 
   #[tokio::test]
@@ -3227,14 +3229,14 @@ mod memory {
     let fs = Fs::with_base_url("memory:///").unwrap();
     let mem = Arc::new(MemoryFs::new().with_max_total_bytes(cap));
     fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
-    fs.write_file("base.txt", vec![b'a'; 10], WriteOptions::default()).await.unwrap();
+    fs.write_file("base.txt", vec![b'a'; 10]).await.unwrap();
 
     // Hold 80 bytes reserved in an in-flight streaming write (committed=10, reserved=80, remaining=10)
     let (started_tx, started_rx) = oneshot::channel();
     let (release_tx, release_rx) = oneshot::channel();
     let inflight = {
       let fs = fs.clone();
-      tokio::spawn(async move { fs.write_file("stream.bin", gated_stream(vec![b's'; 80], started_tx, release_rx), WriteOptions::default()).await })
+      tokio::spawn(async move { fs.write_file("stream.bin", gated_stream(vec![b's'; 80], started_tx, release_rx)).await })
     };
     started_rx.await.unwrap();
 
@@ -3252,7 +3254,7 @@ mod memory {
     // 3. truncate growth exceeding remaining budget (+11 -> 21 total > 10 remaining) must fail without mutating file
     let err = assert_err(fs.truncate("base.txt", 21).await, FsErrorCode::Unknown);
     assert!(err.message.contains("max_total_bytes"), "unexpected error: {err}");
-    assert_eq!(fs.read_bytes("base.txt", None).await.unwrap().len(), 10);
+    assert_eq!(fs.read_bytes("base.txt").await.unwrap().len(), 10);
 
     // 4. Operations within remaining 10-byte budget succeed (populate +4, symlink +3, truncate +3 => 100/100)
     mem.populate("memory:", &BTreeMap::from([("ok.bin".into(), MemoryTree::bytes(vec![b'o'; 4]))])).unwrap();
@@ -3268,9 +3270,9 @@ mod memory {
     fs.truncate("base.txt", 8).await.unwrap(); // releases 5 bytes
     release_tx.send(Ok(vec![b't'; 5])).unwrap();
     inflight.await.unwrap().unwrap();
-    assert_eq!(fs.read_bytes("stream.bin", None).await.unwrap().len(), 85);
+    assert_eq!(fs.read_bytes("stream.bin").await.unwrap().len(), 85);
     // Total committed is now 8 (base) + 4 (ok.bin) + 3 (ok_link) + 85 (stream.bin) = 100
-    assert_err(fs.write_file("extra.txt", vec![b'x'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
+    assert_err(fs.write_file("extra.txt", vec![b'x'; 1]).await, FsErrorCode::Unknown);
   }
 
   #[tokio::test]
@@ -3297,7 +3299,7 @@ mod memory {
     // 1. Walk with trailing-slash literal, wildcard, brace, and >255-byte trailing-slash exclusions
     let mut excludes: Vec<String> = (10..200).map(|i| format!("pkg{i:03}/")).collect();
     excludes.extend(["dist/".to_owned(), "build/*/".to_owned(), "{out/,tmp/}".to_owned(), format!("{long_seg}/*/")]);
-    let walked: Vec<String> = fs.walk("memory:///", WalkOptions { include_dirs: false, exclude: excludes, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
+    let walked: Vec<String> = fs.walk_with("memory:///", WalkOptions { include_dirs: false, exclude: excludes, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
     assert!(!walked.iter().any(|p| p.starts_with("dist/") || p.starts_with("build/") || p.starts_with("out/") || p.starts_with("tmp/") || p.starts_with(&long_dir)));
     assert!(walked.contains(&"src/a/keep.rs".to_owned()) && walked.contains(&"lib/b/mod.rs".to_owned()) && walked.contains(&"src/日本語/テスト.rs".to_owned()));
     assert_eq!(walked.iter().filter(|p| p.starts_with("pkg")).count(), 10);
@@ -3305,7 +3307,7 @@ mod memory {
     // 2. Glob with brace-with-slash, UTF-8, and 200-pattern anchored /** list
     let mut pats: Vec<String> = (0..5).map(|i| format!("pkg{i:03}/**")).collect();
     pats.extend(["{src/a,lib/b}/**/*.rs".to_owned(), "src/日本語/*.rs".to_owned()]);
-    let globbed: Vec<String> = fs.glob("memory:///", &pats, WalkOptions { include_dirs: false, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
+    let globbed: Vec<String> = fs.glob_with("memory:///", &pats, WalkOptions { include_dirs: false, ..Default::default() }).map(|r| r.unwrap().relative_path).collect().await;
     assert_eq!(globbed.len(), 8);
     assert!(globbed.contains(&"src/a/keep.rs".to_owned()) && globbed.contains(&"lib/b/mod.rs".to_owned()) && globbed.contains(&"src/日本語/テスト.rs".to_owned()));
     assert_eq!(globbed.iter().filter(|p| p.starts_with("pkg")).count(), 5);
@@ -3316,8 +3318,8 @@ mod memory {
     let fs = Fs::with_base_url("memory:///").unwrap();
     let mem = Arc::new(MemoryFs::new().with_max_total_bytes(64 * 1024));
     fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
-    fs.mkdir("sub/nested", MkdirOptions { recursive: true }).await.unwrap();
-    fs.write_file("target.txt", "ok", WriteOptions::default()).await.unwrap();
+    fs.mkdir_all("sub/nested").await.unwrap();
+    fs.write_file("target.txt", "ok").await.unwrap();
 
     // 1. Oversized symlink targets (> MAX_SYMLINK_TARGET_BYTES) are rejected without mutating state
     let just_over = "a".repeat(MemoryFs::MAX_SYMLINK_TARGET_BYTES + 1);
@@ -3336,7 +3338,7 @@ mod memory {
     fs.symlink(exact_boundary.clone(), "exact_link").await.unwrap();
     assert_eq!(fs.read_link("exact_link").await.unwrap(), exact_boundary);
     // Resolving a separator-flooded 2048-segment symlink fails cleanly before unbounded queue expansion
-    let err = assert_err(fs.stat("exact_link", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    let err = assert_err(fs.stat("exact_link").await, FsErrorCode::InvalidPath);
     assert!(err.message.contains("path too deep"), "unexpected error: {err}");
     assert_err(fs.realpath("exact_link").await, FsErrorCode::InvalidPath);
 
@@ -3344,13 +3346,13 @@ mod memory {
     let parent_flood = "../".repeat(1300);
     assert!(parent_flood.len() <= MemoryFs::MAX_SYMLINK_TARGET_BYTES);
     fs.symlink(parent_flood, "parent_flood").await.unwrap();
-    let err = assert_err(fs.stat("parent_flood", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    let err = assert_err(fs.stat("parent_flood").await, FsErrorCode::InvalidPath);
     assert!(err.message.contains("path too deep"), "unexpected error: {err}");
 
     // 4. Oversized single segment inside a short symlink target is rejected before queue push
     let long_seg = "x".repeat(MemoryFs::DEFAULT_MAX_SEGMENT_BYTES + 1);
     fs.symlink(long_seg, "long_seg_link").await.unwrap();
-    let err = assert_err(fs.stat("long_seg_link", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    let err = assert_err(fs.stat("long_seg_link").await, FsErrorCode::InvalidPath);
     assert!(err.message.contains("segment too long"), "unexpected error: {err}");
 
     // 5. Chained symlinks whose cumulative expanded queue exceeds max_queue (4 * max_depth = 256) fail cleanly
@@ -3358,11 +3360,112 @@ mod memory {
     fs.symlink(format!("l2{tail_100}"), "l1").await.unwrap();
     fs.symlink(format!("l3{tail_100}"), "l2").await.unwrap();
     fs.symlink(format!("target.txt{tail_100}"), "l3").await.unwrap();
-    let err = assert_err(fs.stat("l1", StatOptions::default()).await, FsErrorCode::InvalidPath);
+    let err = assert_err(fs.stat("l1").await, FsErrorCode::InvalidPath);
     assert!(err.message.contains("path too deep"), "unexpected error: {err}");
 
     // 6. Valid relative symlink resolution remains unaffected
     fs.symlink("../../target.txt", "sub/nested/valid_link").await.unwrap();
-    assert_eq!(fs.read_text("sub/nested/valid_link", None).await.unwrap(), "ok");
+    assert_eq!(fs.read_text("sub/nested/valid_link").await.unwrap(), "ok");
+  }
+
+  #[tokio::test]
+  async fn memory_zero_options_helpers_and_with_variants_round_trip() {
+    use cordis_fs::WalkOptions;
+
+    let (fs, _mem) = mem_fs();
+
+    // mkdir, mkdir_all, mkdir_with
+    fs.mkdir("single").await.unwrap();
+    fs.mkdir_all("deep/a/b").await.unwrap();
+    fs.mkdir_with("with_dir/nested", MkdirOptions { recursive: true }).await.unwrap();
+    assert_eq!(fs.stat("deep/a/b").await.unwrap().entry_type, EntryType::Directory);
+    assert_eq!(fs.stat("with_dir/nested").await.unwrap().entry_type, EntryType::Directory);
+
+    // write_file, append_file, read_bytes, read_text (zero-option primaries)
+    let w1 = fs.write_file("deep/a/b/hello.txt", "hello").await.unwrap();
+    assert!(w1.version.is_some());
+    fs.append_file("deep/a/b/hello.txt", " world").await.unwrap();
+    assert_eq!(fs.read_bytes("deep/a/b/hello.txt").await.unwrap(), b"hello world");
+    assert_eq!(fs.read_text("deep/a/b/hello.txt").await.unwrap(), "hello world");
+
+    // write_file_with, append_file_with, read_bytes_with, read_text_with
+    let w2 = fs.write_file_with("deep/a/b/cond.txt", "v1", WriteOptions { exclusive: true, ..Default::default() }).await.unwrap();
+    let ver = w2.version.clone().expect("version");
+    assert_eq!(fs.read_bytes_with("deep/a/b/cond.txt", Some(ver.clone())).await.unwrap(), b"v1");
+    assert_eq!(fs.read_text_with("deep/a/b/cond.txt", Some(ver.clone())).await.unwrap(), "v1");
+    assert_err(fs.read_text_with("deep/a/b/cond.txt", Some("stale-ver".into())).await, FsErrorCode::VersionMismatch);
+    fs.append_file_with("deep/a/b/cond.txt", "+v2", WriteOptions { if_match: Some(ver), ..Default::default() }).await.unwrap();
+    assert_eq!(fs.read_text("deep/a/b/cond.txt").await.unwrap(), "v1+v2");
+
+    // stat, lstat, stat_with, resolve_and_stat, resolve_and_stat_with on symlink
+    fs.symlink("deep/a/b/hello.txt", "link_to_hello").await.unwrap();
+    let st_follow = fs.stat("link_to_hello").await.unwrap();
+    assert_eq!(st_follow.entry_type, EntryType::File);
+    let st_link = fs.lstat("link_to_hello").await.unwrap();
+    assert_eq!(st_link.entry_type, EntryType::Symlink);
+    let st_with_nof = fs.stat_with("link_to_hello", StatOptions { follow: false }).await.unwrap();
+    assert_eq!(st_with_nof.entry_type, EntryType::Symlink);
+    let ras = fs.resolve_and_stat("link_to_hello").await.unwrap();
+    assert_eq!(ras.stats.entry_type, EntryType::File);
+    assert!(ras.url.as_str().ends_with("/deep/a/b/hello.txt"));
+    let ras_nof = fs.resolve_and_stat_with("link_to_hello", StatOptions { follow: false }).await.unwrap();
+    assert_eq!(ras_nof.stats.entry_type, EntryType::Symlink);
+
+    // walk, walk_with, glob, glob_with
+    let walked: Vec<String> = fs.walk("deep").try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert!(walked.contains(&"a/b/hello.txt".to_owned()));
+    assert!(walked.contains(&"a/b/cond.txt".to_owned()));
+    let walked_limited: Vec<_> = fs.walk_with("deep", WalkOptions { max_depth: Some(1), include_dirs: true, ..Default::default() }).try_collect().await.unwrap();
+    assert_eq!(walked_limited.len(), 1);
+    let glob_pats = vec!["**/*.txt".to_owned()];
+    let globbed: Vec<String> = fs.glob("deep", &glob_pats).try_collect::<Vec<_>>().await.unwrap().into_iter().map(|e| e.relative_path).collect();
+    assert_eq!(globbed.len(), 2);
+    let globbed_excl: Vec<String> = fs
+      .glob_with("deep", &glob_pats, WalkOptions { exclude: vec!["**/cond.txt".to_owned()], ..Default::default() })
+      .try_collect::<Vec<_>>()
+      .await
+      .unwrap()
+      .into_iter()
+      .map(|e| e.relative_path)
+      .collect();
+    assert_eq!(globbed_excl, vec!["a/b/hello.txt".to_owned()]);
+
+    // watch, watch_with, watch_async, watch_async_with
+    let w_sync = fs.watch("deep").unwrap();
+    w_sync.dispose();
+    let w_sync_with = fs.watch_with("deep", WatchOptions { filter: Some(WatchFilter::Patterns(vec!["**/*.txt".into()])), debounce_ms: None }).unwrap();
+    w_sync_with.dispose();
+    let w_async = fs.watch_async("deep").await.unwrap();
+    w_async.dispose();
+    let w_async_with = fs.watch_async_with("deep", WatchOptions { filter: None, debounce_ms: Some(10) }).await.unwrap();
+    w_async_with.dispose();
+
+    // FileRef zero-option primaries and *_with variants
+    let fref = fs.file("deep/a/b/fref.txt").unwrap();
+    let fw1 = fref.write("alpha").await.unwrap();
+    fref.append("-beta").await.unwrap();
+    assert_eq!(collect_stream(fref.stream().unwrap()).await.unwrap(), b"alpha-beta");
+    assert_eq!(fref.bytes().await.unwrap(), b"alpha-beta");
+    assert_eq!(fref.text().await.unwrap(), "alpha-beta");
+    let vt = fref.text_with_version().await.unwrap();
+    assert_eq!(vt.text, "alpha-beta");
+    let cur_ver = vt.version.expect("version");
+    assert_ne!(fw1.version.as_deref(), Some(cur_ver.as_str()));
+    assert_eq!(collect_stream(fref.stream_with(Some(cur_ver.clone())).unwrap()).await.unwrap(), b"alpha-beta");
+    assert_eq!(fref.bytes_with(Some(cur_ver.clone())).await.unwrap(), b"alpha-beta");
+    assert_eq!(fref.text_with(Some(cur_ver.clone())).await.unwrap(), "alpha-beta");
+    assert_eq!(fref.text_with_version_with(Some(cur_ver.clone())).await.unwrap().text, "alpha-beta");
+    assert_err(fref.text_with(Some("bad-ver".into())).await, FsErrorCode::VersionMismatch);
+    let fw2 = fref.write_with("gamma", WriteOptions { if_match: Some(cur_ver), ..Default::default() }).await.unwrap();
+    fref.append_with("-delta", WriteOptions { if_match: fw2.version, ..Default::default() }).await.unwrap();
+    assert_eq!(fref.text().await.unwrap(), "gamma-delta");
+
+    // remove, remove_all, remove_with
+    fs.remove("link_to_hello").await.unwrap();
+    assert!(!fs.exists("link_to_hello").await.unwrap());
+    fs.remove_all("deep").await.unwrap();
+    assert!(!fs.exists("deep").await.unwrap());
+    fs.remove_with("nonexistent", RemoveOptions { recursive: false, force: true }).await.unwrap();
+    assert_err(fs.remove("nonexistent").await, FsErrorCode::NotFound);
   }
 }

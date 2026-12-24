@@ -221,13 +221,17 @@ fn ssr_bridge_render_head_elements_sanitizes_style_and_link_href() {
   assert!(!unsafe_links.contains("//evil.example"), "protocol-relative href must be blocked: {unsafe_links}");
   assert_eq!(unsafe_links.matches("href=\"about:blank\"").count(), 4, "all unsafe links should normalize to about:blank: {unsafe_links}");
 
+  // Hardened cordis-ssr drops invalid/quote-containing Meta names completely.
+  let dropped_meta = SsrBridge::render_head_elements(&[SsrHeadElement::Meta { name: "desc\"x".to_owned(), content: "a & b <c>".to_owned() }]);
+  assert!(dropped_meta.is_empty(), "invalid/quote-containing meta name must be dropped: {dropped_meta}");
+
   let safe_html = SsrBridge::render_head_elements(&[
-    SsrHeadElement::Meta { name: "desc\"x".to_owned(), content: "a & b <c>".to_owned() },
+    SsrHeadElement::Meta { name: "description".to_owned(), content: "a & b <c>".to_owned() },
     SsrHeadElement::Link { rel: "icon".to_owned(), href: "/assets/icon.png".to_owned() },
     SsrHeadElement::Link { rel: "canonical".to_owned(), href: "https://example.com/docs".to_owned() },
     SsrHeadElement::Link { rel: "alternate".to_owned(), href: "http://example.com/feed".to_owned() },
   ]);
-  assert!(safe_html.contains("<meta name=\"desc&quot;x\" content=\"a &amp; b &lt;c&gt;\">"), "unexpected meta: {safe_html}");
+  assert!(safe_html.contains("<meta name=\"description\" content=\"a &amp; b &lt;c&gt;\">"), "unexpected meta: {safe_html}");
   assert!(safe_html.contains("href=\"/assets/icon.png\""), "relative URL must be preserved: {safe_html}");
   assert!(safe_html.contains("href=\"https://example.com/docs\""), "https URL must be preserved: {safe_html}");
   assert!(safe_html.contains("href=\"http://example.com/feed\""), "http URL must be preserved: {safe_html}");
