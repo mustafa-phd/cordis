@@ -14,11 +14,14 @@ macro_rules! opt_builders {
 
 #[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
 pub mod bridges;
+#[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
+pub use bridges::{FileKvBackend, KvBackend, KvRouter, kv_rpc_service_with_backend};
 pub mod wire;
 #[cfg(not(feature = "host"))]
 pub use wire::HostLogLevel;
 #[cfg(not(feature = "host"))]
 pub use wire::config::{WasmConfigEntry, WasmConfigField, WasmConfigValue, config_entry_str};
+pub use wire::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, HttpStreamingRequestEnvelope};
 
 #[cfg(all(feature = "safe-open", not(target_arch = "wasm32")))]
 pub use cordis_fs::safe_open;
@@ -479,6 +482,7 @@ pub mod limits {
     pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
     pub const DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000;
     pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;
+    pub const DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
     pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
     pub const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 1;
     pub const DEFAULT_PREWARM_INSTANCES: usize = 1;
@@ -561,6 +565,7 @@ pub mod limits {
       pub min_timer_interval_ms: u64,
       pub max_outbound_http_timeout_ms: u64,
       pub max_open_http_streams: usize,
+      pub max_inbound_stream_bytes: usize,
       pub event_queue_capacity: usize,
       pub max_cached_components: usize,
       pub max_concurrent_instances: usize,
@@ -625,6 +630,7 @@ pub mod limits {
           min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
           max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
           max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
+          max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
           event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
           max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
           max_concurrent_instances: DEFAULT_MAX_CONCURRENT_INSTANCES,
@@ -688,7 +694,7 @@ pub mod limits {
         cf!(
           min
           max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
-          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, event_queue_capacity, max_concurrent_instances,
+          max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, event_queue_capacity, max_concurrent_instances,
           prewarm_instances, min_idle_instances, max_table_elements, max_instances, max_tables, max_memories,
         );
         let warm_cap =

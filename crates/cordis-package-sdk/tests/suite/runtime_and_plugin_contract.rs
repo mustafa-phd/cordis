@@ -1225,3 +1225,115 @@ fn http_router_unregister_route_drops_captured_closure_state() {
 
   run_disposers();
 }
+
+#[test]
+fn http_streaming_request_envelope_incoming_request_and_inbound_duplex_router() {
+  use cordis_package_sdk::services::server::{HttpStreamRouteResponse, HttpStreamingRequestEnvelope};
+  use cordis_package_sdk::{HttpRouteKind, IncomingRequest};
+
+  run_disposers();
+
+  // 1. HttpStreamingRequestEnvelope round-trip and header validation.
+  let mut params = BTreeMap::new();
+  params.insert("id".into(), "42".into());
+  let env = HttpStreamingRequestEnvelope {
+    method: "POST".into(),
+    url: "/upload/42?mode=fast".into(),
+    path: "/upload/42".into(),
+    headers: vec![("Content-Type".into(), "application/octet-stream".into()), ("X-Auth".into(), "token".into())],
+    query: vec![("mode".into(), "fast".into())],
+    params,
+    body_stream_id: 77,
+  };
+  let encoded = encode(&env).expect("encode HttpStreamingRequestEnvelope");
+  let decoded: HttpStreamingRequestEnvelope = decode(&encoded).expect("decode HttpStreamingRequestEnvelope");
+  assert_eq!(decoded, env);
+  assert_eq!(decoded.header("content-type"), Some("application/octet-stream"));
+  assert_eq!(decoded.query_param("mode"), Some("fast"));
+  assert_eq!(decoded.param("id"), Some("42"));
+
+  let bad_env = HttpStreamingRequestEnvelope {
+    method: "POST".into(),
+    url: "/bad".into(),
+    path: "/bad".into(),
+    headers: vec![("X-Bad\r\n".into(), "v".into())],
+    query: Vec::new(),
+    params: BTreeMap::new(),
+    body_stream_id: 1,
+  };
+  assert!(bad_env.validate_headers().is_err());
+
+  // 2. IncomingRequest accessors and body()/into_body() handles.
+  let mut incoming = IncomingRequest::from_envelope(env.clone());
+  assert_eq!(incoming.method(), "POST");
+  assert_eq!(incoming.url(), "/upload/42?mode=fast");
+  assert_eq!(incoming.path(), "/upload/42");
+  assert_eq!(incoming.header("x-auth"), Some("token"));
+  assert_eq!(incoming.query_param("mode"), Some("fast"));
+  assert_eq!(incoming.param("id"), Some("42"));
+  assert_eq!(incoming.body().stream_id(), 77);
+  let mut body_handle = incoming.into_body();
+  assert_eq!(body_handle.stream_id(), 77);
+  // On native without a host, read_chunk returns UNSUPPORTED_HOST_MSG cleanly.
+  assert_eq!(body_handle.read_chunk(Some(1024)).unwrap_err(), UNSUPPORTED_HOST_MSG);
+  drop(body_handle);
+
+  // 3. HttpRouter::inbound_stream_route and duplex_stream_route registration, dispatch, and unregister cleanup.
+  let captured_in = Arc::new(String::from("inbound-state"));
+  let weak_in = Arc::downgrade(&captured_in);
+  let captured_dup = Arc::new(String::from("duplex-state"));
+  let weak_dup = Arc::downgrade(&captured_dup);
+
+  let mut registered = Vec::new();
+  let ids = HttpRouter::new()
+    .inbound_stream_route("POST", "/in", move |mut req| {
+      let sid = req.body().stream_id();
+      Ok(HttpResponseEnvelope::text(format!("{}:{}:{sid}", captured_in.as_str(), req.path())))
+    })
+    .duplex_stream_route("POST", "/dup", move |mut req| {
+      let sid = req.body().stream_id();
+      Ok(HttpStreamBody::ok().initial_chunk(format!("{}:{sid}", captured_dup.as_str()).into_bytes()).eof(true))
+    })
+    .register_routes_with(
+      |kind, method, path, key| {
+        registered.push((kind, method.to_string(), path.to_string(), key.to_string()));
+        Ok(registered.len() as u64)
+      },
+      |_| Ok(true),
+    )
+    .expect("inbound and duplex routes should register");
+
+  assert_eq!(ids, vec![1, 2]);
+  assert_eq!(registered[0].0, HttpRouteKind::InboundStreaming);
+  assert_eq!(registered[0].1, "POST");
+  assert_eq!(registered[0].2, "/in");
+  assert_eq!(registered[1].0, HttpRouteKind::DuplexStreaming);
+  assert_eq!(registered[1].1, "POST");
+  assert_eq!(registered[1].2, "/dup");
+
+  // Dispatch inbound streaming route.
+  let in_resp_bytes = dispatch_call(SERVICE_SERVER, &registered[0].3, &encode(&env).unwrap()).unwrap();
+  let in_resp: HttpResponseEnvelope = decode(&in_resp_bytes).unwrap();
+  assert_eq!(in_resp.status, 200);
+  assert_eq!(in_resp.body, b"inbound-state:/upload/42:77");
+
+  // Dispatch duplex streaming route.
+  let dup_resp_bytes = dispatch_call(SERVICE_SERVER, &registered[1].3, &encode(&env).unwrap()).unwrap();
+  let dup_resp: HttpStreamRouteResponse = decode(&dup_resp_bytes).unwrap();
+  assert_eq!(dup_resp.status, 200);
+  assert!(dup_resp.eof);
+  assert_eq!(dup_resp.initial_chunk, b"duplex-state:77");
+
+  // Unregister drops captured closure state immediately.
+  assert!(weak_in.upgrade().is_some());
+  assert!(weak_dup.upgrade().is_some());
+  assert!(HttpRouter::unregister_route_with(1, |id| Ok(id == 1)).unwrap());
+  assert!(weak_in.upgrade().is_none());
+  assert!(dispatch_call(SERVICE_SERVER, &registered[0].3, &encode(&env).unwrap()).is_err());
+
+  assert!(HttpRouter::unregister_route_with(2, |id| Ok(id == 2)).unwrap());
+  assert!(weak_dup.upgrade().is_none());
+  assert!(dispatch_call(SERVICE_SERVER, &registered[1].3, &encode(&env).unwrap()).is_err());
+
+  run_disposers();
+}

@@ -1646,3 +1646,173 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   fiber.dispose().await.unwrap();
   assert_eq!(*disposed_events.lock().unwrap(), vec!["ok".to_owned()]);
 }
+
+#[tokio::test]
+async fn inbound_streaming_large_body_early_reject_ownership_and_duplex_e2e() {
+  use cordis_package_sdk::services::SERVICE_SERVER;
+  use cordis_package_wasm::WasmRpcCallerContext;
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_package_wasm::wire::services::server::{HttpRequestBodyCloseRequest, HttpRequestBodyReadRequest};
+  use cordis_server::{BodyLimit, FinalizedBody, Headers, Request, Server, ServerConfig};
+  use futures_util::StreamExt;
+  use std::collections::HashSet;
+  use tokio::sync::{Notify, oneshot};
+
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+  let registry = ServerRouteRegistry::new();
+  registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("attach bridge");
+  let srv_svc = Arc::new(server_rpc_service(registry.clone()));
+  let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::clone(&srv_svc)).unwrap();
+
+  let (tx_sid, rx_sid) = oneshot::channel::<u64>();
+  let tx_sid = Arc::new(Mutex::new(Some(tx_sid)));
+  let release_gate = Arc::new(Notify::new());
+  let release_cb = Arc::clone(&release_gate);
+  let _gate_disp = ctx
+    .provide_named(
+      "stream_gate",
+      Arc::new(WasmRpcService::new("stream_gate", move |_m, payload| {
+        let tx_sid = Arc::clone(&tx_sid);
+        let release_cb = Arc::clone(&release_cb);
+        let payload = payload.to_vec();
+        Box::pin(async move {
+          let sid = u64::from_le_bytes(payload.try_into().map_err(|_| "expected 8-byte stream_id".to_owned())?);
+          if let Some(tx) = tx_sid.lock().unwrap().take() {
+            let _ = tx.send(sid);
+          }
+          release_cb.notified().await;
+          Ok(Vec::new())
+        })
+      })),
+    )
+    .unwrap();
+
+  let wasm = guest_wasm_bytes();
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  // e2e_guest is compiled in unoptimized debug mode, where postcard Vec<u8> deserialization of 1.5 MiB consumes >1B fuel.
+  limits.initial_fuel = None;
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["stream_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
+  let compiled = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: "inbound-stream-e2e".into(), bytes: wasm.to_vec() }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp =
+    loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER, "stream_gate"]), manifest: None, observer: Some(obs.clone()) }).unwrap();
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "stream_e2e".into(), subscribe_topic: String::new(), greeting: "s".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let route_ids: Vec<u64> = handle.call_service_typed("stream_e2e", "register_inbound_streaming_routes", &()).await.unwrap();
+  assert_eq!(route_ids.len(), 2);
+
+  // 1. Stream a 1.5 MiB body (> DEFAULT_MAX_PAYLOAD_BYTES = 1 MiB) across 24 x 64 KiB request_body_read pulls.
+  let payload_len = 1_536 * 1024usize;
+  let big_payload: Vec<u8> = (0..payload_len).map(|i| (i % 251) as u8).collect();
+  let mut expected_chunks: u64 = 0;
+  let mut expected_sig: u64 = 0;
+  for chunk in big_payload.chunks(64 * 1024) {
+    expected_chunks += 1;
+    let first = u64::from(chunk[0]);
+    let last = u64::from(chunk[chunk.len() - 1]);
+    expected_sig = expected_sig.wrapping_mul(31).wrapping_add(first).wrapping_mul(31).wrapping_add(last);
+  }
+  let mut headers = Headers::new();
+  headers.append("content-length", payload_len.to_string());
+  let resp = server.inject(Request::new("POST", "/stream-upload", headers, Some(big_payload), BodyLimit::from_bytes(usize::MAX))).await;
+  let body_bytes = match resp.body {
+    FinalizedBody::Bytes(b) => b.to_vec(),
+    other => panic!("expected buffered response body, got {:?}", std::mem::discriminant(&other)),
+  };
+  assert_eq!(resp.status, 200, "unexpected status {}, body: {}, obs: {:?}", resp.status, String::from_utf8_lossy(&body_bytes), obs.snapshot());
+  assert_eq!(String::from_utf8(body_bytes).unwrap(), format!("{payload_len}:{expected_chunks}:{expected_sig}"));
+  assert_eq!(registry.active_inbound_stream_count(), 0, "inbound stream slot must be released after completion");
+
+  // 2. Early rejection without reading the body must return 401 and release the inbound stream slot.
+  let mut reject_headers = Headers::new();
+  reject_headers.append("x-reject", "1");
+  let reject_resp = server.inject(Request::new("POST", "/stream-upload", reject_headers, Some(vec![0xAB; 256 * 1024]), BodyLimit::from_bytes(usize::MAX))).await;
+  assert_eq!(reject_resp.status, 401);
+  assert_eq!(registry.active_inbound_stream_count(), 0, "inbound stream slot must be released on early rejection");
+
+  // 3. Cross-plugin ownership rejection: pause while Plugin A holds an open body_stream_id and verify Plugin B cannot read or close it.
+  let mut gate_headers = Headers::new();
+  gate_headers.append("x-gate", "1");
+  let server_bg = server.clone();
+  let gated_req = tokio::spawn(async move { server_bg.inject(Request::new("POST", "/stream-upload", gate_headers, Some(b"owned-secret".to_vec()), BodyLimit::from_bytes(1024))).await });
+  let active_sid = tokio::time::timeout(std::time::Duration::from_secs(5), rx_sid).await.expect("must receive body_stream_id").unwrap();
+  assert_eq!(registry.active_inbound_stream_count(), 1);
+
+  let other_plugin = WasmRpcCallerContext::for_plugin(999_999, Arc::new(HashSet::new()), &WasmResourceLimits::default());
+  let read_err = srv_svc.call_with_context(&other_plugin, "request_body_read", encode_postcard(&HttpRequestBodyReadRequest { stream_id: active_sid, max_bytes: Some(64) }).unwrap()).await.unwrap_err();
+  assert!(read_err.contains("does not belong to caller"), "expected ownership error on read, got: {read_err}");
+  let close_resp: cordis_package_wasm::wire::services::server::HttpRequestBodyCloseResponse =
+    decode_postcard(&srv_svc.call_with_context(&other_plugin, "request_body_close", encode_postcard(&HttpRequestBodyCloseRequest { stream_id: active_sid }).unwrap()).await.unwrap()).unwrap();
+  assert!(!close_resp.closed, "non-owner request_body_close must not close another plugin's stream");
+  assert_eq!(registry.active_inbound_stream_count(), 1, "stream must remain open for owning plugin");
+
+  release_gate.notify_one();
+  let gated_resp = gated_req.await.unwrap();
+  assert_eq!(gated_resp.status, 200);
+  assert_eq!(registry.active_inbound_stream_count(), 0);
+
+  // 4. Full-duplex streaming route: streams 96 KiB lowercase input in and uppercase chunks out.
+  let duplex_in: Vec<u8> = (0..(96 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+  let duplex_expected: Vec<u8> = duplex_in.iter().map(u8::to_ascii_uppercase).collect();
+  let duplex_resp = server.inject(Request::new("POST", "/duplex-echo", Headers::new(), Some(duplex_in), BodyLimit::from_bytes(usize::MAX))).await;
+  assert_eq!(duplex_resp.status, 200);
+  let mut stream = match duplex_resp.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    other => panic!("expected streaming response body for duplex route, got {:?}", std::mem::discriminant(&other)),
+  };
+  let mut collected = Vec::new();
+  while let Some(chunk) = stream.next().await {
+    collected.extend_from_slice(&chunk.expect("duplex chunk must succeed"));
+  }
+  drop(stream);
+  assert_eq!(collected, duplex_expected);
+  assert_eq!(registry.active_inbound_stream_count(), 0, "duplex inbound stream slot must be released after outbound EOF");
+
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn inbound_streaming_cumulative_byte_limit_returns_413_and_releases_slot() {
+  use cordis_package_sdk::services::SERVICE_SERVER;
+  use cordis_package_wasm::bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_server::{BodyLimit, Headers, Request, Server, ServerConfig};
+
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig::default()).expect("in-memory server");
+  let registry = ServerRouteRegistry::new().with_max_inbound_stream_bytes(64 * 1024);
+  registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).expect("attach bridge");
+  let _srv_disp = ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
+
+  let wasm = guest_wasm_bytes();
+  let mut limits = WasmResourceLimits::from_profile(WasmResourceProfile::Standard);
+  limits.max_inbound_stream_bytes = 64 * 1024;
+  let loader = WasmPluginLoader::new(limits).unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_provides(["limit_e2e", SERVICE_SERVER]).with_allowed_events(["e2e:disposed"]);
+  let compiled = loader
+    .compile(cordis_package_wasm::WasmSource::Bytes { name: "inbound-limit-e2e".into(), bytes: wasm.to_vec() }, cordis_package_wasm::CompileOptions::default())
+    .await
+    .map(|o| o.unwrap())
+    .unwrap();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject: Inject::from_names([SERVICE_SERVER]), manifest: None, observer: Some(obs.clone()) }).unwrap();
+  let cfg = WasmPluginConfig::from_value(&E2eConfig { service_name: "limit_e2e".into(), subscribe_topic: String::new(), greeting: "l".into() }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(cfg), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+
+  let _route_ids: Vec<u64> = handle.call_service_typed("limit_e2e", "register_inbound_streaming_routes", &()).await.unwrap();
+
+  // Payload of 128 KiB exceeds the 64 KiB cap -> must return 413 Payload Too Large and release the slot.
+  let resp = server.inject(Request::new("POST", "/stream-upload", Headers::new(), Some(vec![0x55; 128 * 1024]), BodyLimit::from_bytes(usize::MAX))).await;
+  assert_eq!(resp.status, 413);
+  assert_eq!(registry.active_inbound_stream_count(), 0, "inbound stream slot must be released on 413 overflow");
+
+  fiber.dispose().await.unwrap();
+}

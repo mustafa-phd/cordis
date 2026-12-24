@@ -136,6 +136,48 @@ impl CordisPlugin for E2eGuestPlugin {
         let count = exercise_all_sdk_rpc()?;
         encode(&count).map_err(|e| e.to_string())
       }
+      "register_inbound_streaming_routes" => {
+        use cordis_package_sdk::{HttpResponseEnvelope, HttpRouter, HttpStreamBody, services::server::HttpStreamChunkResponse};
+
+        let ids = HttpRouter::new()
+          .inbound_stream_route("POST", "/stream-upload", |mut req| {
+            if req.header("x-reject") == Some("1") {
+              return Ok(HttpResponseEnvelope::text("unauthorized").status(401));
+            }
+            if req.header("x-gate") == Some("1") {
+              let sid = req.body().stream_id();
+              call_raw("stream_gate", "pause", &sid.to_le_bytes())?;
+            }
+            let mut total: u64 = 0;
+            let mut chunks: u64 = 0;
+            let mut sig: u64 = 0;
+            loop {
+              let chunk = req.body().read_chunk(Some(64 * 1024))?;
+              if !chunk.chunk.is_empty() {
+                chunks = chunks.saturating_add(1);
+                let first = u64::from(chunk.chunk[0]);
+                let last = u64::from(chunk.chunk[chunk.chunk.len() - 1]);
+                sig = sig.wrapping_mul(31).wrapping_add(first).wrapping_mul(31).wrapping_add(last);
+              }
+              total = total.saturating_add(chunk.chunk.len() as u64);
+              if chunk.eof {
+                break;
+              }
+            }
+            Ok(HttpResponseEnvelope::text(format!("{total}:{chunks}:{sig}")))
+          })
+          .duplex_stream_route("POST", "/duplex-echo", |req| {
+            let mut body = req.into_body();
+            Ok(HttpStreamBody::ok().chunks(move |max_bytes| {
+              let limit = max_bytes.unwrap_or(16 * 1024).min(16 * 1024);
+              let read = body.read_chunk(Some(limit))?;
+              let upper: Vec<u8> = read.chunk.into_iter().map(|b| b.to_ascii_uppercase()).collect();
+              Ok(HttpStreamChunkResponse { chunk: upper, eof: read.eof })
+            }))
+          })
+          .register()?;
+        encode(&ids).map_err(|e| e.to_string())
+      }
       other => Err(format!("unknown method: {other}")),
     })?;
 

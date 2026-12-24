@@ -1288,3 +1288,225 @@ async fn http_stream_finish_racing_with_stream_close_does_not_leak_download_hand
 
   let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn kv_rpc_service_with_backend_matches_kv_store_across_all_14_methods() {
+  use cordis_package_wasm::bridges::{KvBackend, KvStore, kv_rpc_service, kv_rpc_service_with_backend};
+  use cordis_package_wasm::wire::services::kv::{
+    KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetManyRequest,
+    KvGetManyResponse, KvGetRequest, KvGetResponse, KvGetVersionedRequest, KvGetVersionedResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPageRequest, KvListKeysPageResponse,
+    KvListKeysPrefixRequest, KvListKeysRequest, KvListKeysResponse, KvSetEntry, KvSetManyRequest, KvSetRequest, KvSetWithTtlRequest,
+  };
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+
+  let sync_svc = kv_rpc_service(KvStore::new());
+  let async_backend: Arc<dyn KvBackend> = Arc::new(KvStore::new());
+  let async_svc = kv_rpc_service_with_backend(async_backend);
+  let caller = WasmRpcCallerContext::host();
+
+  for svc in [&sync_svc, &async_svc] {
+    // 1. set
+    svc.call_with_context(&caller, "set", encode_postcard(&KvSetRequest { store: "s".into(), key: "a".into(), value: b"v1".to_vec() }).unwrap()).await.unwrap();
+    // 2. set_with_ttl
+    svc.call_with_context(&caller, "set_with_ttl", encode_postcard(&KvSetWithTtlRequest { store: "s".into(), key: "p:b".into(), value: b"v2".to_vec(), ttl_ms: 60_000 }).unwrap()).await.unwrap();
+    // 3. get
+    let got: KvGetResponse = decode_postcard(&svc.call_with_context(&caller, "get", encode_postcard(&KvGetRequest { store: "s".into(), key: "a".into() }).unwrap()).await.unwrap()).unwrap();
+    assert_eq!(got.value.as_deref(), Some(b"v1".as_slice()));
+    // 4. exists
+    let ex: KvExistsResponse = decode_postcard(&svc.call_with_context(&caller, "exists", encode_postcard(&KvExistsRequest { store: "s".into(), key: "p:b".into() }).unwrap()).await.unwrap()).unwrap();
+    assert!(ex.exists);
+    // 5. list_keys
+    let lk: KvListKeysResponse = decode_postcard(&svc.call_with_context(&caller, "list_keys", encode_postcard(&KvListKeysRequest { store: "s".into() }).unwrap()).await.unwrap()).unwrap();
+    assert_eq!(lk.keys, vec!["a".to_owned(), "p:b".to_owned()]);
+    // 6. list_keys_prefix
+    let lkp: KvListKeysResponse =
+      decode_postcard(&svc.call_with_context(&caller, "list_keys_prefix", encode_postcard(&KvListKeysPrefixRequest { store: "s".into(), prefix: "p:".into() }).unwrap()).await.unwrap()).unwrap();
+    assert_eq!(lkp.keys, vec!["p:b".to_owned()]);
+    // 7. list_keys_page
+    let page: KvListKeysPageResponse = decode_postcard(
+      &svc.call_with_context(&caller, "list_keys_page", encode_postcard(&KvListKeysPageRequest { store: "s".into(), prefix: None, cursor: None, limit: Some(1) }).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page.keys, vec!["a".to_owned()]);
+    assert_eq!(page.next_cursor.as_deref(), Some("a"));
+    // 8. increment
+    let inc: KvIncrementResponse = decode_postcard(
+      &svc.call_with_context(&caller, "increment", encode_postcard(&KvIncrementRequest { store: "s".into(), key: "cnt".into(), delta: 7, ttl_ms: Some(60_000) }).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(inc.value, 7);
+    // 9. get_versioned
+    let ver: KvGetVersionedResponse =
+      decode_postcard(&svc.call_with_context(&caller, "get_versioned", encode_postcard(&KvGetVersionedRequest { store: "s".into(), key: "a".into() }).unwrap()).await.unwrap()).unwrap();
+    let entry = ver.entry.expect("versioned entry must exist");
+    assert_eq!(entry.value, b"v1");
+    assert!(entry.version >= 1);
+    // 10. compare_and_swap
+    let cas_ok: KvCompareAndSwapResponse = decode_postcard(
+      &svc
+        .call_with_context(
+          &caller,
+          "compare_and_swap",
+          encode_postcard(&KvCompareAndSwapRequest { store: "s".into(), key: "a".into(), expected_version: Some(entry.version), value: b"v1-cas".to_vec(), ttl_ms: None }).unwrap(),
+        )
+        .await
+        .unwrap(),
+    )
+    .unwrap();
+    assert!(matches!(cas_ok.result, KvCasResult::Swapped { version } if version > entry.version));
+    // 11. set_many
+    let sm_bytes = svc
+      .call_with_context(
+        &caller,
+        "set_many",
+        encode_postcard(&KvSetManyRequest {
+          store: "s".into(),
+          entries: vec![KvSetEntry { key: "m1".into(), value: b"1".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"2".to_vec(), ttl_ms: None }],
+        })
+        .unwrap(),
+      )
+      .await
+      .unwrap();
+    assert!(sm_bytes.is_empty());
+    // 12. get_many
+    let gm: KvGetManyResponse = decode_postcard(
+      &svc.call_with_context(&caller, "get_many", encode_postcard(&KvGetManyRequest { store: "s".into(), keys: vec!["m1".into(), "m2".into(), "missing".into()] }).unwrap()).await.unwrap(),
+    )
+    .unwrap();
+    assert_eq!(gm.values.len(), 3);
+    assert_eq!(gm.values[0].as_deref(), Some(b"1".as_slice()));
+    assert_eq!(gm.values[1].as_deref(), Some(b"2".as_slice()));
+    assert!(gm.values[2].is_none());
+    // 13. delete_many
+    let dm: KvDeleteManyResponse =
+      decode_postcard(&svc.call_with_context(&caller, "delete_many", encode_postcard(&KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).unwrap()).await.unwrap())
+        .unwrap();
+    assert_eq!(dm.deleted, 1);
+    // 14. delete
+    let del: KvDeleteResponse = decode_postcard(&svc.call_with_context(&caller, "delete", encode_postcard(&KvDeleteRequest { store: "s".into(), key: "a".into() }).unwrap()).await.unwrap()).unwrap();
+    assert!(del.deleted);
+  }
+}
+
+#[tokio::test]
+async fn file_kv_backend_persists_cas_monotonicity_ttl_compacts_and_rejects_traversal() {
+  use cordis_package_wasm::bridges::{FileKvBackend, KvBackend};
+  use cordis_package_wasm::wire::services::kv::{KvCasResult, KvSetEntry};
+  use std::time::Duration;
+
+  let dir = std::env::temp_dir().join(format!("cordis-file-kv-test-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+
+  let v_after_cas;
+  {
+    let backend = FileKvBackend::open(&dir).expect("open FileKvBackend");
+
+    // Path traversal / invalid store names must be rejected.
+    for bad_store in ["", "../escape", "a/b", "a\\b", "bad\0name", "..", "."] {
+      assert!(backend.set(bad_store.into(), "k".into(), b"v".to_vec(), None).await.is_err(), "store name `{bad_store}` must be rejected");
+    }
+
+    // Write normal key, long-TTL key, short-TTL key, and CAS key.
+    backend.set("state".into(), "persist".into(), b"hello".to_vec(), None).await.unwrap();
+    backend.set("state".into(), "long_ttl".into(), b"survives".to_vec(), Some(60_000)).await.unwrap();
+    backend.set("state".into(), "short_ttl".into(), b"expires".to_vec(), Some(40)).await.unwrap();
+    let cas1 = backend.compare_and_swap("state".into(), "ver".into(), None, b"v1".to_vec(), None).await.unwrap();
+    let v1 = match cas1 {
+      KvCasResult::Swapped { version } => version,
+      other => panic!("expected Swapped, got {other:?}"),
+    };
+    let cas2 = backend.compare_and_swap("state".into(), "ver".into(), Some(v1), b"v2".to_vec(), None).await.unwrap();
+    v_after_cas = match cas2 {
+      KvCasResult::Swapped { version } => version,
+      other => panic!("expected Swapped, got {other:?}"),
+    };
+    assert!(v_after_cas > v1);
+
+    // Overwrite a key many times so the log grows, then compact and verify log shrinks.
+    for i in 0..32u32 {
+      backend.set("state".into(), "churn".into(), format!("val-{i}").into_bytes(), None).await.unwrap();
+    }
+    let log_path = dir.join("state.kvlog");
+    let size_before = std::fs::metadata(&log_path).unwrap().len();
+    backend.compact("state").expect("compact state log");
+    let size_after = std::fs::metadata(&log_path).unwrap().len();
+    assert!(size_after < size_before, "compaction should shrink log ({size_after} < {size_before})");
+
+    // Also test set_many + delete so version floor is exercised across delete.
+    backend.set_many("state".into(), vec![KvSetEntry { key: "tmp".into(), value: b"x".to_vec(), ttl_ms: None }], None).await.unwrap();
+    assert!(backend.delete("state".into(), "tmp".into()).await.unwrap());
+  }
+
+  // Wait for short_ttl (40ms) to expire while backend is dropped.
+  tokio::time::sleep(Duration::from_millis(80)).await;
+
+  // Re-open from disk and verify persistence, TTL expiry, and CAS version monotonicity.
+  {
+    let reopened = FileKvBackend::open(&dir).expect("reopen FileKvBackend");
+    assert_eq!(reopened.get("state".into(), "persist".into()).await.unwrap().as_deref(), Some(b"hello".as_slice()));
+    assert_eq!(reopened.get("state".into(), "long_ttl".into()).await.unwrap().as_deref(), Some(b"survives".as_slice()));
+    assert_eq!(reopened.get("state".into(), "short_ttl".into()).await.unwrap(), None, "expired TTL key must not resurrect on reload");
+    assert_eq!(reopened.get("state".into(), "churn".into()).await.unwrap().as_deref(), Some(b"val-31".as_slice()));
+    assert_eq!(reopened.get("state".into(), "tmp".into()).await.unwrap(), None);
+
+    let ver_entry = reopened.get_versioned("state".into(), "ver".into()).await.unwrap().expect("ver key must survive reload");
+    assert_eq!(ver_entry.value, b"v2");
+    assert_eq!(ver_entry.version, v_after_cas);
+
+    // Next CAS after reload must strictly exceed prior version floor.
+    let cas3 = reopened.compare_and_swap("state".into(), "ver".into(), Some(v_after_cas), b"v3".to_vec(), None).await.unwrap();
+    match cas3 {
+      KvCasResult::Swapped { version } => assert!(version > v_after_cas, "CAS version must remain strictly monotonic across restart"),
+      other => panic!("expected Swapped after reload, got {other:?}"),
+    }
+  }
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn kv_router_dispatches_per_store_and_enforces_caller_capabilities() {
+  use cordis_package_wasm::bridges::{FileKvBackend, KvRouter, KvStore, kv_rpc_service_with_backend};
+  use cordis_package_wasm::wire::services::kv::{KvGetRequest, KvGetResponse, KvSetRequest};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use std::collections::HashSet;
+
+  let dir = std::env::temp_dir().join(format!("cordis-kv-router-test-{}", std::process::id()));
+  let _ = std::fs::remove_dir_all(&dir);
+  std::fs::create_dir_all(&dir).unwrap();
+
+  let cache_store = KvStore::new();
+  let file_backend = Arc::new(FileKvBackend::open(&dir).expect("open FileKvBackend"));
+  let default_store = KvStore::new();
+
+  let router = KvRouter::new().with_store("cache", Arc::new(cache_store.clone())).with_store("state", file_backend.clone()).with_default(Arc::new(default_store.clone()));
+
+  let svc = kv_rpc_service_with_backend(Arc::new(router));
+  let limits = WasmResourceLimits::default();
+  let allowed_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(HashSet::from(["cache".into(), "state".into(), "fallback".into()])));
+  let denied_caller = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(HashSet::from(["cache".into()])));
+
+  // Writes to "cache" hit cache_store only.
+  svc.call_with_context(&allowed_caller, "set", encode_postcard(&KvSetRequest { store: "cache".into(), key: "k".into(), value: b"in-mem".to_vec() }).unwrap()).await.unwrap();
+  assert_eq!(cache_store.get("cache", "k").as_deref(), Some(b"in-mem".as_slice()));
+  assert_eq!(default_store.get("cache", "k"), None);
+
+  // Writes to "state" hit FileKvBackend only.
+  svc.call_with_context(&allowed_caller, "set", encode_postcard(&KvSetRequest { store: "state".into(), key: "k".into(), value: b"on-disk".to_vec() }).unwrap()).await.unwrap();
+  assert_eq!(file_backend.store().get("state", "k").as_deref(), Some(b"on-disk".as_slice()));
+  assert_eq!(cache_store.get("state", "k"), None);
+
+  // Writes to "fallback" hit default_store.
+  svc.call_with_context(&allowed_caller, "set", encode_postcard(&KvSetRequest { store: "fallback".into(), key: "k".into(), value: b"def".to_vec() }).unwrap()).await.unwrap();
+  let got: KvGetResponse =
+    decode_postcard(&svc.call_with_context(&allowed_caller, "get", encode_postcard(&KvGetRequest { store: "fallback".into(), key: "k".into() }).unwrap()).await.unwrap()).unwrap();
+  assert_eq!(got.value.as_deref(), Some(b"def".as_slice()));
+  assert_eq!(default_store.get("fallback", "k").as_deref(), Some(b"def".as_slice()));
+
+  // Unauthorized store access is rejected by caller.check_kv_store before hitting any backend.
+  let err = svc.call_with_context(&denied_caller, "get", encode_postcard(&KvGetRequest { store: "state".into(), key: "k".into() }).unwrap()).await.unwrap_err();
+  assert!(err.contains("state"), "expected unauthorized store error mentioning 'state', got: {err}");
+
+  let _ = std::fs::remove_dir_all(&dir);
+}
