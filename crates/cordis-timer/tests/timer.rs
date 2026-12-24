@@ -434,6 +434,114 @@ fn utc_offset_bounds_timestamp_overflow_and_dow_seven_step() {
   assert!(CronSchedule::parse("0 0 * * 7/0").unwrap_err().to_string().contains("step value must be > 0"));
 }
 
+#[test]
+fn rejects_malformed_postcard_cron_payloads() {
+  #[derive(serde::Serialize)]
+  struct WirePayload<'a> {
+    expression: &'a str,
+    utc_offset_secs: i32,
+  }
+
+  // Invalid expressions, out-of-range fields, and impossible calendar combinations.
+  let invalid_exprs = [
+    "", "   ", "@unknown", "* * *", "* * * * * * *", "60 * * * * *", "60 * * * *", "0 24 * * *", "0 0 0 * *", "0 0 32 * *", "0 0 1 0 *", "0 0 1 13 *", "0 0 * * 8", "0 0 30 2 *", "0 0 31 4 *",
+    "*/0 * * * *", "10-5 * * * *", "abc * * * *",
+  ];
+  for expression in invalid_exprs {
+    let bytes = postcard::to_allocvec(&WirePayload { expression, utc_offset_secs: 0 }).unwrap();
+    assert!(postcard::from_bytes::<CronSchedule>(&bytes).is_err(), "expected deserialization error for malformed cron expression '{expression}'");
+  }
+
+  // Out-of-range UTC offsets must be rejected even with a valid expression.
+  for utc_offset_secs in [MIN_UTC_OFFSET_SECS - 1, MAX_UTC_OFFSET_SECS + 1, i32::MIN, i32::MAX] {
+    let bytes = postcard::to_allocvec(&WirePayload { expression: "@daily", utc_offset_secs }).unwrap();
+    assert!(postcard::from_bytes::<CronSchedule>(&bytes).is_err(), "expected deserialization error for out-of-range utc_offset_secs {utc_offset_secs}");
+  }
+
+  // Truncated prefixes of a valid payload must fail cleanly without panicking.
+  let valid = CronSchedule::parse_with_offset("30 */5 * * * 0,7", 9 * 3600).unwrap();
+  let valid_bytes = postcard::to_allocvec(&valid).unwrap();
+  for len in 0..valid_bytes.len() {
+    assert!(postcard::from_bytes::<CronSchedule>(&valid_bytes[..len]).is_err(), "expected error for truncated payload of length {len}");
+  }
+
+  // Corrupt / invalid UTF-8 / oversized varint payloads must fail cleanly.
+  let corrupt_payloads: &[&[u8]] = &[
+    &[],
+    &[2, 0xFF, 0xFE, 0],                // invalid UTF-8 expression string
+    &[0xFF, 0xFF, 0xFF, 0x01],          // varint length exceeding buffer
+    &[0x80, 0x80, 0x80, 0x80, 0x80, 0], // unterminated/corrupt varint
+  ];
+  for raw in corrupt_payloads {
+    assert!(postcard::from_bytes::<CronSchedule>(raw).is_err(), "expected error for corrupt payload {raw:?}");
+  }
+
+  // Forged legacy 15-field payload with invalid month=0 bit and LW/dow_last flags must not construct invalid state.
+  #[derive(serde::Serialize)]
+  struct ForgedLegacySchedule<'a> {
+    expression: &'a str,
+    second: u64,
+    minute: u64,
+    hour: u32,
+    day_of_month: u32,
+    dom_last_offsets: u32,
+    dom_last_weekday: bool,
+    dom_nearest_weekday: u32,
+    month: u16,
+    day_of_week: u8,
+    dow_last: u8,
+    dow_nth: u64,
+    dom_wildcard: bool,
+    dow_wildcard: bool,
+    utc_offset_secs: i32,
+  }
+  let forged = ForgedLegacySchedule {
+    expression: "",
+    second: 1,
+    minute: 1,
+    hour: 1,
+    day_of_month: 0,
+    dom_last_offsets: 0,
+    dom_last_weekday: true,
+    dom_nearest_weekday: 0,
+    month: 1, // bit 0 -> month 0 -> days_in_month == 0
+    day_of_week: 0,
+    dow_last: 1,
+    dow_nth: 0,
+    dom_wildcard: false,
+    dow_wildcard: false,
+    utc_offset_secs: 0,
+  };
+  let forged_bytes = postcard::to_allocvec(&forged).unwrap();
+  assert!(postcard::from_bytes::<CronSchedule>(&forged_bytes).is_err());
+}
+
+#[test]
+fn postcard_round_trip_preserves_next_runs_and_compact_wire_size() {
+  let base = utc(2025, 1, 1, 0, 0, 0);
+  let cases = [("0 0 * * *", 0), ("30 */5 * * * 0,7", 9 * 3600), ("@hourly", MIN_UTC_OFFSET_SECS), ("0 0 L,15W * FRIL,MON#2", MAX_UTC_OFFSET_SECS)];
+
+  for (expr, offset) in cases {
+    let sched = CronSchedule::parse_with_offset(expr, offset).unwrap();
+    let bytes = postcard::to_allocvec(&sched).unwrap();
+    // Canonical 2-field wire format: varint len + expression bytes + zigzag varint i32 (1..=5 bytes).
+    assert!(bytes.len() <= sched.expression().len() + 6, "expected compact wire payload for '{expr}', got {} bytes", bytes.len());
+    let decoded: CronSchedule = postcard::from_bytes(&bytes).unwrap();
+    assert_eq!(decoded, sched);
+    assert_eq!(decoded.expression(), sched.expression());
+    assert_eq!(decoded.utc_offset_secs(), sched.utc_offset_secs());
+    assert_eq!(decoded.next_utc_secs_after(base), sched.next_utc_secs_after(base));
+    let expected_runs: Vec<i64> = sched.upcoming_utc_secs_after(base).take(5).collect();
+    let actual_runs: Vec<i64> = decoded.upcoming_utc_secs_after(base).take(5).collect();
+    assert_eq!(actual_runs, expected_runs);
+  }
+
+  // Concrete size check: "0 0 * * *" (9 bytes) + 1 byte length prefix + 1 byte offset(0) = 11 bytes.
+  let daily = CronSchedule::parse("0 0 * * *").unwrap();
+  let daily_bytes = postcard::to_allocvec(&daily).unwrap();
+  assert_eq!(daily_bytes.len(), 11);
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime_tests {
   use std::sync::Arc;
