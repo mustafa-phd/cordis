@@ -38,21 +38,11 @@ impl Default for WasmHttpPolicy {
 }
 
 impl WasmHttpPolicy {
-  pub fn with_allow_loopback(mut self, allow: bool) -> Self {
-    self.allow_loopback = allow;
-    self
-  }
-  pub fn with_block_private_ips(mut self, block: bool) -> Self {
-    self.block_private_ips = block;
-    self
-  }
-  pub fn with_default_timeout_ms(mut self, ms: u64) -> Self {
-    self.default_timeout_ms = ms;
-    self
-  }
-  pub fn with_max_timeout_ms(mut self, ms: u64) -> Self {
-    self.max_timeout_ms = ms;
-    self
+  opt_builders! {
+    with_allow_loopback(allow: bool) => allow_loopback = allow;
+    with_block_private_ips(block: bool) => block_private_ips = block;
+    with_default_timeout_ms(ms: u64) => default_timeout_ms = ms;
+    with_max_timeout_ms(ms: u64) => max_timeout_ms = ms;
   }
 }
 
@@ -62,27 +52,19 @@ fn resolve_timeout_ms(policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext, re
   requested.unwrap_or(default_ms).clamp(1, host_cap)
 }
 
-fn is_forbidden_outbound_header(name: &str) -> bool {
-  name.eq_ignore_ascii_case("host")
-    || name.eq_ignore_ascii_case("connection")
-    || name.eq_ignore_ascii_case("keep-alive")
-    || name.eq_ignore_ascii_case("proxy-connection")
-    || name.eq_ignore_ascii_case("transfer-encoding")
-    || name.eq_ignore_ascii_case("upgrade")
-    || name.eq_ignore_ascii_case("te")
-    || name.eq_ignore_ascii_case("proxy-authenticate")
-    || name.eq_ignore_ascii_case("proxy-authorization")
-    || name.eq_ignore_ascii_case("trailer")
+fn validate_http_url_scheme_and_userinfo(parsed: &Url, kind: &str) -> Result<(), String> {
+  if parsed.scheme() != "http" && parsed.scheme() != "https" {
+    return Err(format!("unsupported {kind} scheme {:?}", parsed.scheme()));
+  }
+  if !parsed.username().is_empty() || parsed.password().is_some() {
+    return Err(format!("{kind} URL userinfo is not allowed"));
+  }
+  Ok(())
 }
 
 fn build_request_config(url: &str, method: String, headers: Vec<(String, String)>, timeout_ms: u64, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext) -> Result<RequestConfig, String> {
   let parsed = Url::parse(url).map_err(|e| format!("invalid URL {url:?}: {e}"))?;
-  if parsed.scheme() != "http" && parsed.scheme() != "https" {
-    return Err(format!("unsupported HTTP URL scheme {:?}", parsed.scheme()));
-  }
-  if !parsed.username().is_empty() || parsed.password().is_some() {
-    return Err("HTTP URL userinfo is not allowed".to_owned());
-  }
+  validate_http_url_scheme_and_userinfo(&parsed, "HTTP")?;
   caller.check_outbound_host(&parsed)?;
 
   let mut cfg = RequestConfig::new()
@@ -96,7 +78,7 @@ fn build_request_config(url: &str, method: String, headers: Vec<(String, String)
     if !cordis_http::is_valid_http_token(&k) || !cordis_http::is_valid_http_field_value(&v) {
       return Err(format!("invalid HTTP header {k:?}"));
     }
-    if is_forbidden_outbound_header(&k) {
+    if crate::wire::services::http::is_forbidden_http_header(&k) {
       return Err(format!("forbidden HTTP header {k:?}"));
     }
     cfg.config.headers.push_append(k, v);
@@ -111,12 +93,7 @@ fn build_request_config(url: &str, method: String, headers: Vec<(String, String)
       if hop.hop > max_redirects {
         return Err(HttpError::config_error(format!("redirect limit exceeded ({max_redirects})")));
       }
-      if hop.to.scheme() != "http" && hop.to.scheme() != "https" {
-        return Err(HttpError::config_error(format!("unsupported redirect scheme {:?}", hop.to.scheme())));
-      }
-      if !hop.to.username().is_empty() || hop.to.password().is_some() {
-        return Err(HttpError::config_error("redirect URL userinfo is not allowed"));
-      }
+      validate_http_url_scheme_and_userinfo(&hop.to, "redirect").map_err(HttpError::config_error)?;
       if !allow_loopback
         && hop.to.host_str().is_some_and(|h| {
           let t = h.trim_start_matches('[').trim_end_matches(']').trim_end_matches('.');

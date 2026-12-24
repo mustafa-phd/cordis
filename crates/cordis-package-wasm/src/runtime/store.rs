@@ -335,10 +335,7 @@ impl WasmStoreState {
 
   #[cfg(feature = "wasi-http")]
   pub(super) fn reset_wasi_http_state(&mut self) {
-    self.wasi_http_tasks.abort_all();
-    let mut fresh = wasmtime_wasi::ResourceTable::new();
-    fresh.set_max_capacity(self.caller_context.limits.max_wasi_resources.max(1));
-    self.wasi_table = fresh;
+    self.wasi_http_tasks.reset(&mut self.wasi_table);
   }
 
   pub fn ctx(&self) -> &Context {

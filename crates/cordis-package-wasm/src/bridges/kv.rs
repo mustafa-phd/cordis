@@ -22,27 +22,6 @@ pub const DEFAULT_MAX_BYTES_PER_STORE: usize = 16 * 1024 * 1024;
 pub const DEFAULT_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
 pub const DEFAULT_MAX_BATCH_ITEMS: usize = 1_024;
 
-#[derive(serde::Serialize)]
-struct BorrowedKvGetResponse<'a> {
-  value: Option<&'a [u8]>,
-}
-
-#[derive(serde::Serialize)]
-struct BorrowedKvVersionedValue<'a> {
-  value: &'a [u8],
-  version: u64,
-}
-
-#[derive(serde::Serialize)]
-struct BorrowedKvGetVersionedResponse<'a> {
-  entry: Option<BorrowedKvVersionedValue<'a>>,
-}
-
-#[derive(serde::Serialize)]
-struct BorrowedKvGetManyResponse<'a> {
-  values: Vec<Option<&'a [u8]>>,
-}
-
 struct KvEntry {
   value: Arc<[u8]>,
   expires_at: Option<Instant>,
@@ -60,6 +39,10 @@ struct StoreBucket {
 }
 
 impl StoreBucket {
+  fn get_live(&self, key: &str, now: Instant) -> Option<&KvEntry> {
+    self.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now))
+  }
+
   fn maybe_compact_expiry_heap(&mut self) {
     if self.expiry_heap.len() >= EXPIRY_HEAP_COMPACT_MIN && self.expiry_heap.len() > self.live_ttl_entries.saturating_mul(2) {
       let entries = &self.entries;
@@ -195,6 +178,17 @@ impl KvInner {
     }
     if removed_bytes > 0 {
       self.total_bytes.fetch_sub(removed_bytes, Ordering::AcqRel);
+    }
+  }
+
+  fn finish_removed(&self, rk: usize, rb: usize, removed: Option<(usize, KvEntry)>) -> bool {
+    self.apply_purged(rk, rb);
+    if let Some((entry_bytes, old)) = removed {
+      drop(old);
+      self.apply_purged(1, entry_bytes);
+      true
+    } else {
+      false
     }
   }
 
@@ -405,8 +399,7 @@ impl KvStore {
   pub fn get_shared(&self, store: &str, key: &str) -> Option<Arc<[u8]>> {
     let now = self.inner.now();
     let bucket = self.inner.get_bucket(store)?;
-    let g = read(&bucket);
-    g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| Arc::clone(&e.value))
+    read(&bucket).get_live(key, now).map(|e| Arc::clone(&e.value))
   }
 
   pub fn get(&self, store: &str, key: &str) -> Option<Vec<u8>> {
@@ -415,11 +408,7 @@ impl KvStore {
 
   pub fn exists(&self, store: &str, key: &str) -> bool {
     let now = self.inner.now();
-    let Some(bucket) = self.inner.get_bucket(store) else {
-      return false;
-    };
-    let g = read(&bucket);
-    g.entries.get(key).is_some_and(|e| e.expires_at.is_none_or(|t| t > now))
+    self.inner.get_bucket(store).is_some_and(|b| read(&b).get_live(key, now).is_some())
   }
 
   fn parse_i64_entry(entry: Option<&KvEntry>) -> Result<(i64, Option<Instant>), String> {
@@ -464,21 +453,17 @@ impl KvStore {
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
-      let (current, _) = Self::parse_i64_entry(g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)))?;
+      let (current, _) = Self::parse_i64_entry(g.get_live(key.as_str(), now))?;
       let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
       let removed = g.remove_entry(key.as_str(), true);
       drop(g);
-      self.inner.apply_purged(rk, rb);
-      if let Some((entry_bytes, old)) = removed {
-        drop(old);
-        self.inner.apply_purged(1, entry_bytes);
-      }
+      self.inner.finish_removed(rk, rb, removed);
       return Ok(next);
     }
     let explicit_exp = self.inner.resolve_expires_at(now, ttl_ms)?;
     let bucket = self.inner.get_or_create_bucket(&store);
     let (next, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
-      let (current, existing_exp) = Self::parse_i64_entry(g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now))).map_err(Err)?;
+      let (current, existing_exp) = Self::parse_i64_entry(g.get_live(key.as_str(), now)).map_err(Err)?;
       let next = current.checked_add(delta).ok_or_else(|| Err("kv increment overflow".to_owned()))?;
       let expires_at = explicit_exp.or(existing_exp);
       self.inner.put_into_bucket(&store, g, &key, next.to_string().into_bytes(), expires_at).map(|old| (next, old)).map_err(|e| e.map(|(ge, _)| ge))
@@ -496,14 +481,7 @@ impl KvStore {
     let (rk, rb) = g.purge_expired(now);
     let removed = g.remove_entry(key, true);
     drop(g);
-    self.inner.apply_purged(rk, rb);
-    if let Some((entry_bytes, old)) = removed {
-      drop(old);
-      self.inner.apply_purged(1, entry_bytes);
-      true
-    } else {
-      false
-    }
+    self.inner.finish_removed(rk, rb, removed)
   }
 
   fn scan_keys_inner(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: Option<usize>, paginated: bool) -> Result<KvListKeysPageResponse, String> {
@@ -544,7 +522,7 @@ impl KvStore {
       {
         break;
       }
-      if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
+      if g.get_live(k, now).is_none() {
         continue;
       }
       if let Some(cap) = max_bytes {
@@ -597,8 +575,7 @@ impl KvStore {
   pub fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)> {
     let now = self.inner.now();
     let bucket = self.inner.get_bucket(store)?;
-    let g = read(&bucket);
-    g.entries.get(key).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| (Arc::clone(&e.value), e.version))
+    read(&bucket).get_live(key, now).map(|e| (Arc::clone(&e.value), e.version))
   }
 
   pub fn get_versioned(&self, store: &str, key: &str) -> Option<KvVersionedValue> {
@@ -613,7 +590,7 @@ impl KvStore {
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
-      let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
+      let current_version = g.get_live(key.as_str(), now).map(|e| e.version);
       if current_version != expected_version || current_version.is_none() {
         drop(g);
         self.inner.apply_purged(rk, rb);
@@ -623,11 +600,7 @@ impl KvStore {
       g.next_version = g.next_version.wrapping_add(1);
       let version = g.next_version;
       drop(g);
-      self.inner.apply_purged(rk, rb);
-      if let Some((entry_bytes, old)) = removed {
-        drop(old);
-        self.inner.apply_purged(1, entry_bytes);
-      }
+      self.inner.finish_removed(rk, rb, removed);
       return Ok(KvCasResult::Swapped { version });
     }
     let expires_at = self.inner.resolve_expires_at(now, ttl_ms)?;
@@ -641,7 +614,7 @@ impl KvStore {
     };
     let mut slot = Some(value);
     let (result, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
-      let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
+      let current_version = g.get_live(key.as_str(), now).map(|e| e.version);
       if current_version != expected_version {
         return Ok((KvCasResult::Conflict { current_version }, None));
       }
@@ -681,7 +654,7 @@ impl KvStore {
     let mut total_encoded = super::postcard_varint_len(keys.len());
     let mut values = Vec::with_capacity(keys.len());
     for key in keys {
-      let entry = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now));
+      let entry = g.get_live(key.as_str(), now);
       let item_bytes = match entry {
         Some(e) => 1usize.checked_add(super::postcard_varint_len(e.value.len())).and_then(|n| n.checked_add(e.value.len())),
         None => Some(1),
@@ -858,7 +831,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
     let max_bytes = caller.max_payload_bytes();
     kv_rpc_dispatch! {
       caller, method, payload, max_bytes;
-      "get" (req: KvGetRequest) => encode_rpc_bounded(&BorrowedKvGetResponse { value: store.get_shared(&req.store, &req.key).as_deref() }, max_bytes),
+      "get" (req: KvGetRequest) => encode_rpc_bounded(&(store.get_shared(&req.store, &req.key).as_deref(),), max_bytes),
       "exists" (req: KvExistsRequest) -> Ok::<_, String>(KvExistsResponse { exists: store.exists(&req.store, &req.key) }),
       "set" (req: KvSetRequest) -> {
         check_kv_val_len(req.value.len(), max_bytes)?;
@@ -875,8 +848,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       "increment" (req: KvIncrementRequest) -> Ok::<_, String>(KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? }),
       "get_versioned" (req: KvGetVersionedRequest) => {
         let entry = store.get_versioned_shared(&req.store, &req.key);
-        let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
-        encode_rpc_bounded(&BorrowedKvGetVersionedResponse { entry: borrowed }, max_bytes)
+        encode_rpc_bounded(&(entry.as_ref().map(|(v, ver)| (v.as_ref(), *ver)),), max_bytes)
       },
       "compare_and_swap" (req: KvCompareAndSwapRequest) -> {
         check_kv_val_len(req.value.len(), max_bytes)?;
@@ -884,7 +856,7 @@ pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
       },
       "get_many" (req: KvGetManyRequest) => {
         let shared = store.get_many_bounded(&req.store, &req.keys, max_bytes)?;
-        encode_rpc_bounded(&BorrowedKvGetManyResponse { values: shared.iter().map(|v| v.as_deref()).collect() }, max_bytes)
+        encode_rpc_bounded(&(shared.iter().map(|v| v.as_deref()).collect::<Vec<_>>(),), max_bytes)
       },
       "set_many" (req: KvSetManyRequest) -> store.set_many(req.store, req.entries, Some(max_bytes)),
       "delete_many" (req: KvDeleteManyRequest) -> Ok::<_, String>(KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? }),

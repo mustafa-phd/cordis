@@ -47,6 +47,19 @@ fn decode_and_validate_sidecar(bytes: &[u8], path: &Path) -> Result<WasmPluginMa
   manifest.validate().map_err(|e| inv(format!("invalid wasm sidecar manifest {}: {e}", path.display())))?;
   Ok(manifest)
 }
+fn load_sidecar_candidates<R>(candidates: impl Iterator<Item = PathBuf>, mut read_one: R) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError>
+where
+  R: FnMut(&Path) -> Result<Option<(PathBuf, Vec<u8>)>, WasmHostError>,
+{
+  for cand in candidates {
+    if let Some((display, bytes)) = read_one(&cand)? {
+      let manifest = decode_and_validate_sidecar(&bytes, &display)?;
+      return Ok(Some((display, manifest)));
+    }
+  }
+  Ok(None)
+}
+
 pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&Path>, max_bytes: usize) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   if let Some(base) = base_dir {
     let anchor = open_dir_nofollow(base).map_err(|e| WasmHostError::CapabilityDenied(format!("failed to open wasm sidecar base directory {}: {e}", base.display())))?;
@@ -57,44 +70,28 @@ pub fn load_wasm_sidecar_manifest_confined(wasm_path: &Path, base_dir: Option<&P
     };
     let rel_wasm = crate::normalize_confined_rel(raw_rel, wasm_path, base, "sidecar", "base directory")?;
     let (direct, alt) = sidecar_candidates(&rel_wasm);
-    for rel_cand in std::iter::once(direct).chain(alt) {
-      let display = base.join(&rel_cand);
-      match read_regular_file_relative_bounded_io(&anchor, &rel_cand, &display, max_bytes) {
-        Ok(bytes) => {
-          let manifest = decode_and_validate_sidecar(&bytes, &display)?;
-          return Ok(Some((display, manifest)));
+    return load_sidecar_candidates(std::iter::once(direct).chain(alt), |rel_cand| {
+      let display = base.join(rel_cand);
+      match read_regular_file_relative_bounded_io(&anchor, rel_cand, &display, max_bytes) {
+        Ok(bytes) => Ok(Some((display, bytes))),
+        Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source, &anchor, rel_cand) => {
+          Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())))
         }
-        Err(WasmHostError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => continue,
-        Err(e @ WasmHostError::FileTooLarge { .. }) => return Err(e),
-        Err(WasmHostError::Io { source, .. }) if is_symlink_io_error(&source, &anchor, &rel_cand) => {
-          return Err(WasmHostError::CapabilityDenied(format!("symlink rejected for wasm sidecar manifest {} within base directory {}: {source}", display.display(), base.display())));
-        }
-        Err(WasmHostError::Io { source, .. }) => return Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
-        Err(other) => return Err(other),
+        Err(WasmHostError::Io { source, .. }) => Err(inv(format!("failed to read wasm sidecar manifest {}: {source}", display.display()))),
+        Err(other) => Err(other),
       }
-    }
-    return Ok(None);
+    });
   }
   let (direct, alt) = sidecar_candidates(wasm_path);
-  let mut sidecar = None;
-  for c in std::iter::once(direct).chain(alt) {
-    match std::fs::symlink_metadata(&c) {
-      Ok(_) => {
-        sidecar = Some(c);
-        break;
-      }
-      Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-      Err(e) => return Err(inv(format!("failed to inspect wasm sidecar manifest {}: {e}", c.display()))),
-    }
-  }
-  let Some(sp) = sidecar else { return Ok(None) };
-  let bytes = read_regular_file_bounded_io(&sp, max_bytes).map_err(|e| match e {
-    WasmHostError::FileTooLarge { .. } => e,
-    WasmHostError::Io { source, .. } => inv(format!("failed to read wasm sidecar manifest {}: {source}", sp.display())),
-    o => o,
-  })?;
-  let manifest = decode_and_validate_sidecar(&bytes, &sp)?;
-  Ok(Some((sp, manifest)))
+  load_sidecar_candidates(std::iter::once(direct).chain(alt), |cand| match std::fs::symlink_metadata(cand) {
+    Ok(_) => read_regular_file_bounded_io(cand, max_bytes).map(|b| Some((cand.to_path_buf(), b))).map_err(|e| match e {
+      WasmHostError::Io { source, .. } => inv(format!("failed to read wasm sidecar manifest {}: {source}", cand.display())),
+      other => other,
+    }),
+    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+    Err(e) => Err(inv(format!("failed to inspect wasm sidecar manifest {}: {e}", cand.display()))),
+  })
 }
 pub fn load_wasm_sidecar_manifest(wasm_path: &Path) -> Result<Option<(PathBuf, WasmPluginManifest)>, WasmHostError> {
   load_wasm_sidecar_manifest_confined(wasm_path, None, DEFAULT_MAX_SIDECAR_MANIFEST_BYTES)

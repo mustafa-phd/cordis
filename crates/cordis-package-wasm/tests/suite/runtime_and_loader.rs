@@ -2240,3 +2240,140 @@ async fn fs_read_file_range_at_exact_max_payload_bytes_budget() {
   // Requesting length == max_payload_bytes + 1 must still be rejected.
   assert!(svc.call_with_context(&caller, "read_file_range", encode_postcard(&ReadFileRangeRequest { path: "exact.bin".into(), offset: 0, length: 4097 }).unwrap()).await.is_err());
 }
+
+#[tokio::test(start_paused = true)]
+async fn pool_idle_expiry_recycling_and_eviction_run_guest_dispose() {
+  async fn mount_probe(limits: WasmResourceLimits) -> (Context, cordis_core::Fiber, WasmPluginHandle, Arc<Mutex<Vec<u64>>>) {
+    let ctx = Context::new();
+    let next_id = Arc::new(AtomicU64::new(1));
+    let disp_ids = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let (ni, di) = (Arc::clone(&next_id), Arc::clone(&disp_ids));
+    ctx
+      .provide_named(
+        "pool_probe",
+        Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+          let (ni, di, m) = (Arc::clone(&ni), Arc::clone(&di), m.to_owned());
+          Box::pin(async move {
+            match m.as_str() {
+              "init" => Ok(ni.fetch_add(1, Ordering::SeqCst).to_le_bytes().to_vec()),
+              "work" => Ok(p),
+              "dispose" => {
+                let id = u64::from_le_bytes(p.as_slice().try_into().unwrap());
+                di.lock().unwrap().push(id);
+                Ok(vec![])
+              }
+              other => Err(other.to_owned()),
+            }
+          })
+        })),
+      )
+      .unwrap();
+    let loader = permissive_loader(limits);
+    let (fiber, handle, _) = mount_active(&ctx, &loader, "probe-dispose", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+    (ctx, fiber, handle, disp_ids)
+  }
+
+  // 1. Check-in invocation recycling (max_invocations_per_instance = 1) runs call_dispose immediately.
+  {
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, max_invocations_per_instance: Some(1), ..Default::default() }).await;
+    handle.call_service_bytes("s", "work", b"a").await.unwrap();
+    assert_eq!(*disp_ids.lock().unwrap(), vec![1], "recycled instance #1 must run guest dispose on check-in");
+    handle.call_service_bytes("s", "work", b"b").await.unwrap();
+    assert_eq!(*disp_ids.lock().unwrap(), vec![1, 2], "recycled instance #2 must run guest dispose on check-in");
+    fiber.dispose().await.unwrap();
+  }
+
+  // 2. Idle TTL expiry runs call_dispose on the expired idle instance before instantiating a replacement.
+  {
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, idle_ttl: Some(Duration::from_secs(5)), ..Default::default() }).await;
+    handle.call_service_bytes("s", "work", b"a").await.unwrap();
+    assert!(disp_ids.lock().unwrap().is_empty(), "idle instance must not be disposed before idle_ttl");
+    tokio::time::advance(Duration::from_secs(6)).await;
+    handle.call_service_bytes("s", "work", b"b").await.unwrap();
+    assert_eq!(*disp_ids.lock().unwrap(), vec![1], "idle-expired instance #1 must run guest dispose when pruned");
+    fiber.dispose().await.unwrap();
+    assert_eq!(*disp_ids.lock().unwrap(), vec![1, 2], "replacement instance #2 must run guest dispose on fiber disposal");
+  }
+
+  // 3. Check-in idle memory recycling (max_idle_memory_bytes = 1) runs call_dispose immediately.
+  {
+    let (_ctx, fiber, handle, disp_ids) = mount_probe(WasmResourceLimits { max_concurrent_instances: 1, max_idle_memory_bytes: Some(1), ..Default::default() }).await;
+    handle.call_service_bytes("s", "work", b"a").await.unwrap();
+    assert_eq!(*disp_ids.lock().unwrap(), vec![1], "memory-recycled instance #1 must run guest dispose on check-in");
+    fiber.dispose().await.unwrap();
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn on_demand_instantiation_enforces_caller_deadline() {
+  let ctx = Context::new();
+  let init_count = Arc::new(AtomicU64::new(0));
+  let work1_entered = Arc::new(Notify::new());
+  let work1_release = Arc::new(Notify::new());
+  let init2_entered = Arc::new(Notify::new());
+  let init2_release = Arc::new(Notify::new());
+
+  let (ic, w1e, w1r, i2e, i2r) = (Arc::clone(&init_count), Arc::clone(&work1_entered), Arc::clone(&work1_release), Arc::clone(&init2_entered), Arc::clone(&init2_release));
+  ctx
+    .provide_named(
+      "pool_probe",
+      Arc::new(WasmRpcService::new("pool_probe", move |m, p| {
+        let (ic, w1e, w1r, i2e, i2r, m) = (Arc::clone(&ic), Arc::clone(&w1e), Arc::clone(&w1r), Arc::clone(&i2e), Arc::clone(&i2r), m.to_owned());
+        Box::pin(async move {
+          match m.as_str() {
+            "init" => {
+              let id = ic.fetch_add(1, Ordering::SeqCst) + 1;
+              if id >= 2 {
+                // Stall on-demand instantiation until released (or cancelled by caller deadline).
+                i2e.notify_one();
+                i2r.notified().await;
+              }
+              Ok(id.to_le_bytes().to_vec())
+            }
+            "work" => {
+              w1e.notify_one();
+              w1r.notified().await;
+              Ok(p)
+            }
+            "dispose" => Ok(vec![]),
+            other => Err(other.to_owned()),
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  // Single permit + recycle-after-1-call so call #2 waits 300ms for the permit, then must
+  // instantiate on demand with only 200ms of its 500ms caller deadline remaining.
+  let limits = WasmResourceLimits { max_concurrent_instances: 1, max_invocations_per_instance: Some(1), max_call_duration: Some(Duration::from_millis(500)), ..Default::default() };
+  let loader = permissive_loader(limits);
+  let (fiber, handle, _) = mount_active(&ctx, &loader, "ondemand-deadline", build_pool_probe_plugin_wasm(), Inject::from(["pool_probe"]), None).await;
+
+  // Call #1 occupies the sole warm instance.
+  let h1 = handle.clone();
+  let call1 = tokio::spawn(async move { h1.call_service_bytes("s", "work", b"one").await });
+  work1_entered.notified().await;
+
+  // Call #2 starts at t=0 (caller deadline = t+500ms) and blocks waiting for the permit.
+  let h2 = handle.clone();
+  let call2 = tokio::spawn(async move { h2.call_service_bytes("s", "work", b"two").await });
+  tokio::task::yield_now().await;
+
+  // Spend 300ms waiting for the permit, then release call #1 so it recycles its instance.
+  tokio::time::advance(Duration::from_millis(300)).await;
+  work1_release.notify_one();
+  assert_eq!(call1.await.unwrap().unwrap(), 1u64.to_le_bytes());
+
+  // Call #2 now acquires the permit at t=300ms, sees an empty idle pool, and enters
+  // on-demand instantiate_and_apply() with only 200ms left on its caller deadline.
+  init2_entered.notified().await;
+
+  // Advancing 250ms (t=550ms) exceeds call #2's 500ms caller deadline while staying well
+  // below instantiate_and_apply's own 500ms budget (which would not fire until t=800ms).
+  tokio::time::advance(Duration::from_millis(250)).await;
+  let err = call2.await.unwrap().expect_err("on-demand instantiation must honor caller deadline");
+  assert!(matches!(err.trap_kind(), Some(WasmTrapKind::CallTimedOut { .. })), "expected CallTimedOut, got {err:?}");
+
+  init2_release.notify_waiters();
+  fiber.dispose().await.unwrap();
+}

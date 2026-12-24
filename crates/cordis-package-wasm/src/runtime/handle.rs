@@ -281,29 +281,37 @@ impl WasmPluginHandle {
     if self.host.factory.aborted.load(Ordering::Acquire) {
       return Err(aborted());
     }
-    let popped = {
+    let (popped, expired) = {
       let mut idle = lock(&self.host.idle);
       let now = self.host.factory.spec.limits.idle_ttl.map(|_| tokio::time::Instant::now());
       let mut found = None;
+      let mut expired = Vec::new();
       while let Some(inst) = idle.pop() {
         if let Some(now) = now
           && inst.is_idle_expired(now)
         {
-          drop(inst);
+          expired.push(inst);
           continue;
         }
         found = Some(inst);
         break;
       }
-      found
+      (found, expired)
     };
+    for mut inst in expired {
+      let _ = inst.dispose(&self.plugin_name).await;
+    }
     let mut live = match popped {
       Some(l) => l,
       None => {
-        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.host.factory.instantiate_and_apply());
-        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, None, inst_fut).await.and_then(Result::ok) {
-          Some(res) => res?,
+        if let Some(dur) = timeout {
+          deadline.get_or_insert_with(|| tokio::time::Instant::now().checked_add(dur));
+        }
+        let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(with_active_plugin_fiber(fiber_id, self.host.factory.instantiate_and_apply()));
+        match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), inst_fut).await {
           None => return Err(disposed()),
+          Some(Ok(res)) => res?,
+          Some(Err(dur)) => return Err(timed_out(dur)),
         }
       }
     };
@@ -346,19 +354,25 @@ impl WasmPluginHandle {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
         #[cfg(feature = "wasi-http")]
-        if matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
-          live.store.data_mut().reset_wasi_http_state();
-        }
+        live.store.data_mut().reset_wasi_http_state();
         live.invocations = live.invocations.saturating_add(1);
         if live.limits.idle_ttl.is_some() {
           live.last_used_at = tokio::time::Instant::now();
         }
         let keep_alive = !live.should_recycle_on_checkin() && !self.host.disposing.load(Ordering::Acquire) && !self.host.factory.aborted.load(Ordering::Acquire);
-        if keep_alive {
+        let discarded = if keep_alive {
           let mut idle = lock(&self.host.idle);
           if idle.len() < self.host.max_concurrent {
             idle.push(live);
+            None
+          } else {
+            Some(live)
           }
+        } else {
+          Some(live)
+        };
+        if let Some(mut inst) = discarded {
+          let _ = inst.dispose(&self.plugin_name).await;
         }
         guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }

@@ -358,6 +358,34 @@ impl LivePluginInstance {
     self.store.data_mut().reset_host_call_budget(fuel_budget);
     Ok(fuel)
   }
+
+  pub(super) async fn dispose(&mut self, plugin_name: &str) -> Result<(), WasmHostError> {
+    if self.disposed {
+      return Ok(());
+    }
+    self.disposed = true;
+    #[cfg(feature = "wasi-http")]
+    self.store.data_mut().reset_wasi_http_state();
+    set_store_epoch_callback(&mut self.store, &self.tick_epoch, &self.deadline_tick, None);
+    let LiveBindings::CordisPlugin(_) = &self.bindings else {
+      return Ok(());
+    };
+    self.arm_invocation(self.limits.dispose_fuel, 0).map_err(|e| contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, None))?;
+    let LiveBindings::CordisPlugin(plugin_bindings) = &self.bindings else {
+      return Ok(());
+    };
+    match run_with_timeout(self.limits.max_call_duration, plugin_bindings.cordis_plugin_guest().call_dispose(&mut self.store)).await {
+      Ok(Ok(())) => {
+        self.store.data_mut().flush_stdio();
+        Ok(())
+      }
+      Ok(Err(e)) => {
+        let ex = self.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+        Err(contextualize_wasmtime_error(plugin_name, WasmLifecycleStage::Dispose, None, &self.limits, e, ex))
+      }
+      Err(timeout) => Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout }))),
+    }
+  }
 }
 
 pub(super) fn arm_store_epoch_deadline(store: &mut Store<WasmStoreState>, tick_epoch: &AtomicU64, deadline_tick: &AtomicU64, budget: Option<u64>) {

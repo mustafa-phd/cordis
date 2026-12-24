@@ -387,20 +387,7 @@ impl WasmCapabilitySet {
   }
 
   pub fn clamp_to_policy_for_plugin(&self, policy: &WasmCapabilityCeilingPolicy, plugin_name: &str, trust_verified: bool) -> Self {
-    match policy {
-      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
-      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let key = plugin_name.trim();
-        self.clamp_to(if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) })
-      }
-      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
-        if trust_verified {
-          self.clone()
-        } else {
-          self.clamp_to(fallback)
-        }
-      }
-    }
+    if matches!(policy, WasmCapabilityCeilingPolicy::TrustGatedPassthrough { .. }) && trust_verified { self.clone() } else { self.clamp_to(policy.ceiling_for_plugin(plugin_name)) }
   }
 }
 

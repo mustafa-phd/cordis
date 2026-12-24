@@ -2160,3 +2160,438 @@ async fn wasi_http_response_size_cap_streaming_wakeup_cancel_safe_poll_and_concu
   let _ = conc_task.await;
   fiber_conc.dispose().await.expect("dispose conc");
 }
+
+#[tokio::test]
+async fn wasi_http_proxy_reuse_preserves_cached_wasi_stdout_and_preopened_dir() {
+  use std::sync::{Arc, Mutex};
+
+  let wat = format!(
+    r#"(component
+  {WASI_HTTP_TYPES_IMPORT_DECL}
+
+  (import "wasi:cli/stdout@0.2.0" (instance $cli-stdout
+    (alias outer 1 $output-stream (type $os-outer))
+    (export "output-stream" (type $os (eq $os-outer)))
+    (export "get-stdout" (func (result (own $os))))
+  ))
+
+  (import "wasi:filesystem/types@0.2.0" (instance $ft
+    (export "descriptor" (type $descriptor (sub resource)))
+    (type $filesize' u64)
+    (export "filesize" (type $filesize (eq $filesize')))
+    (type $path-flags' (flags "symlink-follow"))
+    (export "path-flags" (type $path-flags (eq $path-flags')))
+    (type $open-flags' (flags "create" "directory" "exclusive" "truncate"))
+    (export "open-flags" (type $open-flags (eq $open-flags')))
+    (type $descriptor-flags' (flags "read" "write" "file-integrity-sync" "data-integrity-sync" "requested-write-sync" "mutate-directory"))
+    (export "descriptor-flags" (type $descriptor-flags (eq $descriptor-flags')))
+    (type $error-code' (enum
+      "access" "would-block" "already" "bad-descriptor" "busy" "deadlock" "quota" "exist"
+      "file-too-large" "illegal-byte-sequence" "in-progress" "interrupted" "invalid" "io"
+      "is-directory" "loop" "too-many-links" "message-size" "name-too-long" "no-device"
+      "no-entry" "no-lock" "insufficient-memory" "insufficient-space" "not-directory"
+      "not-empty" "not-recoverable" "unsupported" "no-tty" "no-such-device" "overflow"
+      "not-permitted" "pipe" "read-only" "invalid-seek" "text-file-busy" "cross-device"))
+    (export "error-code" (type $error-code (eq $error-code')))
+    (type $bdesc (borrow $descriptor))
+    (type $odesc (own $descriptor))
+    (export "[method]descriptor.open-at" (func
+      (param "self" $bdesc) (param "path-flags" $path-flags) (param "path" string)
+      (param "open-flags" $open-flags) (param "flags" $descriptor-flags)
+      (result (result $odesc (error $error-code)))))
+    (export "[method]descriptor.read" (func
+      (param "self" $bdesc) (param "length" $filesize) (param "offset" $filesize)
+      (result (result (tuple (list u8) bool) (error $error-code)))))
+  ))
+  (alias export $ft "descriptor" (type $d))
+  (type $od (own $d))
+  (type $pe (tuple $od string))
+  (import "wasi:filesystem/preopens@0.2.0" (instance $fp
+    (export "get-directories" (func (result (list $pe))))))
+
+  (core module $mem-mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $p i32) (local $mask i32)
+      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
+      (local.set $p (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $p) (local.get $new_sz)))
+      (local.get $p))
+    (data (i32.const 1024) "req-ok\n")
+    (data (i32.const 1040) "hello.txt")
+  )
+  (core instance $mem-inst (instantiate $mem-mod))
+  (alias core export $mem-inst "memory" (core memory $mem))
+  (alias core export $mem-inst "realloc" (core func $realloc))
+
+  (alias export $cli-stdout "get-stdout" (func $get-stdout))
+  (alias export $fp "get-directories" (func $get-dirs))
+  (alias export $ft "[method]descriptor.open-at" (func $open-at))
+  (alias export $ft "[method]descriptor.read" (func $read-desc))
+  (alias export $http-types "[constructor]fields" (func $fields-new))
+  (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
+  (alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))
+  (alias export $http-types "[method]outgoing-response.body" (func $resp-body))
+  (alias export $http-types "[method]outgoing-body.write" (func $body-write))
+  (alias export $http-types "[static]outgoing-body.finish" (func $body-finish))
+  (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+  (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $stream-write))
+  (alias export $io-streams "output-stream" (type $os-ty))
+
+  (core func $c-get-stdout (canon lower (func $get-stdout)))
+  (core func $c-get-dirs (canon lower (func $get-dirs) (memory $mem) (realloc $realloc)))
+  (core func $c-open-at (canon lower (func $open-at) (memory $mem) (realloc $realloc)))
+  (core func $c-read (canon lower (func $read-desc) (memory $mem) (realloc $realloc)))
+  (core func $c-desc-drop (canon resource.drop $d))
+  (core func $c-fields-new (canon lower (func $fields-new)))
+  (core func $c-resp-new (canon lower (func $resp-new)))
+  (core func $c-resp-set-status (canon lower (func $resp-set-status)))
+  (core func $c-resp-body (canon lower (func $resp-body) (memory $mem)))
+  (core func $c-body-write (canon lower (func $body-write) (memory $mem)))
+  (core func $c-body-finish (canon lower (func $body-finish) (memory $mem) (realloc $realloc)))
+  (core func $c-outparam-set (canon lower (func $outparam-set) (memory $mem)))
+  (core func $c-stream-write (canon lower (func $stream-write) (memory $mem) (realloc $realloc)))
+  (core func $c-stream-drop (canon resource.drop $os-ty))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "get-stdout" (func $get-stdout (result i32)))
+    (import "env" "get-dirs" (func $get-dirs (param i32)))
+    (import "env" "open-at" (func $open-at (param i32 i32 i32 i32 i32 i32 i32)))
+    (import "env" "read" (func $read (param i32 i64 i64 i32)))
+    (import "env" "desc-drop" (func $desc-drop (param i32)))
+    (import "env" "fields-new" (func $fields-new (result i32)))
+    (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+    (import "env" "resp-set-status" (func $resp-set-status (param i32 i32) (result i32)))
+    (import "env" "resp-body" (func $resp-body (param i32 i32)))
+    (import "env" "body-write" (func $body-write (param i32 i32)))
+    (import "env" "body-finish" (func $body-finish (param i32 i32 i32 i32)))
+    (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+    (import "env" "stream-write" (func $stream-write (param i32 i32 i32 i32)))
+    (import "env" "stream-drop" (func $stream-drop (param i32)))
+
+    (global $cached-stdout (mut i32) (i32.const -1))
+    (global $cached-dir (mut i32) (i32.const -1))
+
+    (func (export "handle") (param $req i32) (param $out i32)
+      (local $fd i32)
+      (local $hdrs i32)
+      (local $resp i32)
+      (local $body i32)
+      (local $stream i32)
+      (local $status i32)
+      (local $ptr i32)
+      (local $len i32)
+
+      ;; Cache stdout and preopened directory handle on the very first request.
+      (if (i32.eq (global.get $cached-stdout) (i32.const -1))
+        (then
+          (global.set $cached-stdout (call $get-stdout))
+        )
+      )
+      (if (i32.eq (global.get $cached-dir) (i32.const -1))
+        (then
+          (call $get-dirs (i32.const 512))
+          (if (i32.gt_u (i32.load (i32.const 516)) (i32.const 0))
+            (then
+              (global.set $cached-dir (i32.load (i32.load (i32.const 512))))
+            )
+          )
+        )
+      )
+
+      (local.set $status (i32.const 200))
+
+      ;; Write to cached stdout handle (must survive WASI HTTP post-call reset).
+      (call $stream-write (global.get $cached-stdout) (i32.const 1024) (i32.const 7) (i32.const 2048))
+      (if (i32.load8_u (i32.const 2048))
+        (then (local.set $status (i32.const 501)))
+      )
+
+      ;; Open and read hello.txt from cached preopened directory handle.
+      (call $open-at (global.get $cached-dir) (i32.const 1) (i32.const 1040) (i32.const 9) (i32.const 0) (i32.const 1) (i32.const 2080))
+      (if (i32.load8_u (i32.const 2080))
+        (then (local.set $status (i32.const 502)))
+        (else
+          (local.set $fd (i32.load (i32.const 2084)))
+          (call $read (local.get $fd) (i64.const 64) (i64.const 0) (i32.const 2112))
+          (call $desc-drop (local.get $fd))
+          (if (i32.load8_u (i32.const 2112))
+            (then (local.set $status (i32.const 503)))
+            (else
+              (local.set $ptr (i32.load (i32.const 2116)))
+              (local.set $len (i32.load (i32.const 2120)))
+            )
+          )
+        )
+      )
+
+      (local.set $hdrs (call $fields-new))
+      (local.set $resp (call $resp-new (local.get $hdrs)))
+      (drop (call $resp-set-status (local.get $resp) (local.get $status)))
+      (call $resp-body (local.get $resp) (i32.const 2200))
+      (local.set $body (i32.load (i32.const 2204)))
+      (call $body-write (local.get $body) (i32.const 2200))
+      (local.set $stream (i32.load (i32.const 2204)))
+      (if (i32.gt_u (local.get $len) (i32.const 0))
+        (then
+          (call $stream-write (local.get $stream) (local.get $ptr) (local.get $len) (i32.const 2200))
+        )
+      )
+      (call $stream-drop (local.get $stream))
+      (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2200))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+    )
+  )
+
+  (core instance $impl-inst (instantiate $impl
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "get-stdout" (func $c-get-stdout))
+      (export "get-dirs" (func $c-get-dirs))
+      (export "open-at" (func $c-open-at))
+      (export "read" (func $c-read))
+      (export "desc-drop" (func $c-desc-drop))
+      (export "fields-new" (func $c-fields-new))
+      (export "resp-new" (func $c-resp-new))
+      (export "resp-set-status" (func $c-resp-set-status))
+      (export "resp-body" (func $c-resp-body))
+      (export "body-write" (func $c-body-write))
+      (export "body-finish" (func $c-body-finish))
+      (export "outparam-set" (func $c-outparam-set))
+      (export "stream-write" (func $c-stream-write))
+      (export "stream-drop" (func $c-stream-drop))
+    ))
+  ))
+
+  (alias export $http-types "incoming-request" (type $inc-req))
+  (alias export $http-types "response-outparam" (type $resp-out))
+  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out))
+    (canon lift (core func $impl-inst "handle"))
+  )
+  (instance $ih (export "handle" (func $lifted-handle)))
+  (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse cached wasi handles proxy wat");
+
+  let tmp = crate::common::TempDir::new("wasi-http-reuse-handles");
+  std::fs::write(tmp.path().join("hello.txt"), b"from-preopen").expect("write hello.txt");
+
+  let stdout_lines = Arc::new(Mutex::new(Vec::<String>::new()));
+  let lines_clone = Arc::clone(&stdout_lines);
+  let log_sink: cordis_package_wasm::WasmLogSink = Arc::new(move |_plugin, _level, msg| {
+    lines_clone.lock().unwrap().push(msg.to_owned());
+  });
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 1, wasi_allow_stdout: true, ..Default::default() };
+  let wasi = cordis_package_wasm::WasmWasiPolicy::bounded_logger().with_read_only_dir(tmp.path().to_string_lossy().into_owned(), "/data");
+  let loader = WasmPluginLoader::new(limits).expect("loader").with_wasi_policy(wasi).with_log_sink(log_sink).with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+
+  let ctx = Context::new();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.load_bytes("cached-wasi-handles", wasm, ComponentOptions::new().with_observer(obs.clone())).await.expect("load proxy");
+  let fiber = ctx.use_component(comp).expect("mount proxy");
+  fiber.await_active().await.expect("active proxy");
+  let handle = obs.latest_handle().expect("handle");
+
+  for i in 0..3 {
+    let resp = handle
+      .handle_wasi_http_request(WasiHttpIncomingRequestData {
+        method: "GET".to_owned(),
+        scheme: Some("http".to_owned()),
+        authority: Some("localhost".to_owned()),
+        path_with_query: Some(format!("/req-{i}")),
+        headers: Vec::new(),
+        body: Vec::new(),
+      })
+      .await
+      .expect("sequential reused WasiHttpProxy call must preserve cached WASI stdout and preopen dir handles");
+    assert_eq!(resp.status, 200, "call {i} must succeed using cached stdout + preopen dir");
+    assert_eq!(resp.body, b"from-preopen", "call {i} must read preopened file through cached descriptor");
+  }
+
+  let recorded = stdout_lines.lock().unwrap().clone();
+  assert_eq!(recorded, vec!["req-ok", "req-ok", "req-ok"], "cached stdout handle must emit output on every reused call");
+  fiber.dispose().await.expect("dispose proxy");
+}
+
+#[tokio::test]
+async fn cordis_plugin_checkin_cleans_up_leaked_wasi_http_outbound_permit() {
+  use std::sync::Arc;
+  use tokio::io::AsyncReadExt;
+  use tokio::sync::Notify;
+
+  let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.expect("bind listener");
+  let authority = format!("127.0.0.1:{}", listener.local_addr().expect("addr").port());
+  let auth_len = authority.len();
+  let path = "/stall";
+  let path_len = path.len();
+
+  let release = Arc::new(Notify::new());
+  let rel_server = Arc::clone(&release);
+  let server_task = tokio::spawn(async move {
+    let mut held_sockets = Vec::new();
+    for _ in 0..2 {
+      tokio::select! {
+        accepted = listener.accept() => {
+          if let Ok((mut sock, _)) = accepted {
+            let mut buf = [0u8; 512];
+            let _ = sock.read(&mut buf).await;
+            held_sockets.push(sock);
+          }
+        }
+        _ = rel_server.notified() => break,
+      }
+    }
+    rel_server.notified().await;
+    drop(held_sockets);
+  });
+
+  // A cordis:plugin/guest@1.0.0 component that starts a WASI HTTP outbound request
+  // and intentionally leaks the future-incoming-response handle on return.
+  let wat = format!(
+    r#"(component
+  {WASI_HTTP_TYPES_IMPORT_DECL}
+
+  (alias export $http-types "outgoing-request" (type $out-req-ty))
+  (alias export $http-types "request-options" (type $req-opts-ty))
+  (alias export $http-types "future-incoming-response" (type $fut-resp-ty))
+  (alias export $http-types "error-code" (type $err-code-ty))
+
+  (import "wasi:http/outgoing-handler@0.2.0" (instance $outgoing-handler
+    (alias outer 1 $out-req-ty (type $or-o))
+    (export "outgoing-request" (type $or (eq $or-o)))
+    (alias outer 1 $req-opts-ty (type $ro-o))
+    (export "request-options" (type $ro (eq $ro-o)))
+    (alias outer 1 $fut-resp-ty (type $fr-o))
+    (export "future-incoming-response" (type $fr (eq $fr-o)))
+    (alias outer 1 $err-code-ty (type $ec-o))
+    (export "error-code" (type $ec (eq $ec-o)))
+    (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))
+  ))
+
+  (core module $mem-mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_sz) (i32.const 15)) (i32.const -16))))
+      (local.get $ptr))
+    (data (i32.const 1024) "{authority}")
+    (data (i32.const 1280) "{path}")
+    (data (i32.const 1400) "started")
+    (data (i32.const 1416) "handle-failed")
+  )
+  (core instance $mem-inst (instantiate $mem-mod))
+  (alias core export $mem-inst "memory" (core memory $mem))
+  (alias core export $mem-inst "realloc" (core func $realloc))
+
+  (alias export $http-types "[constructor]fields" (func $fields-new))
+  (alias export $http-types "[constructor]outgoing-request" (func $out-req-new))
+  (alias export $http-types "[method]outgoing-request.set-scheme" (func $out-req-set-scheme))
+  (alias export $http-types "[method]outgoing-request.set-authority" (func $out-req-set-authority))
+  (alias export $http-types "[method]outgoing-request.set-path-with-query" (func $out-req-set-path))
+  (alias export $outgoing-handler "handle" (func $oh-handle))
+
+  (core func $c-fields-new (canon lower (func $fields-new)))
+  (core func $c-out-req-new (canon lower (func $out-req-new)))
+  (core func $c-out-req-set-scheme (canon lower (func $out-req-set-scheme) (memory $mem)))
+  (core func $c-out-req-set-authority (canon lower (func $out-req-set-authority) (memory $mem)))
+  (core func $c-out-req-set-path (canon lower (func $out-req-set-path) (memory $mem)))
+  (core func $c-oh-handle (canon lower (func $oh-handle) (memory $mem) (realloc $realloc)))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "fields-new" (func $fields-new (result i32)))
+    (import "env" "out-req-new" (func $out-req-new (param i32) (result i32)))
+    (import "env" "out-req-set-scheme" (func $out-req-set-scheme (param i32 i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-authority" (func $out-req-set-authority (param i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-path" (func $out-req-set-path (param i32 i32 i32 i32) (result i32)))
+    (import "env" "oh-handle" (func $oh-handle (param i32 i32 i32 i32)))
+
+    (func (export "apply") (param i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256))
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256))
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (local $hdrs i32)
+      (local $req i32)
+      (local.set $hdrs (call $fields-new))
+      (local.set $req (call $out-req-new (local.get $hdrs)))
+      (drop (call $out-req-set-scheme (local.get $req) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $req) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $req) (i32.const 1) (i32.const 1280) (i32.const {path_len})))
+      (call $oh-handle (local.get $req) (i32.const 0) (i32.const 0) (i32.const 2048))
+      ;; Intentionally leak the future-incoming-response handle on Ok!
+      (if (i32.eqz (i32.load8_u (i32.const 2048)))
+        (then
+          (i32.store (i32.const 256) (i32.const 0))
+          (i32.store (i32.const 260) (i32.const 1400))
+          (i32.store (i32.const 264) (i32.const 7))
+        )
+        (else
+          (i32.store (i32.const 256) (i32.const 1))
+          (i32.store (i32.const 260) (i32.const 1416))
+          (i32.store (i32.const 264) (i32.const 13))
+        )
+      )
+      (i32.const 256))
+    (func (export "dispose"))
+  )
+
+  (core instance $i (instantiate $impl
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "fields-new" (func $c-fields-new))
+      (export "out-req-new" (func $c-out-req-new))
+      (export "out-req-set-scheme" (func $c-out-req-set-scheme))
+      (export "out-req-set-authority" (func $c-out-req-set-authority))
+      (export "out-req-set-path" (func $c-out-req-set-path))
+      (export "oh-handle" (func $c-oh-handle))
+    ))
+  ))
+
+  (func $a (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
+  (func $e (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
+  (func $c (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
+  (func $dp (canon lift (core func $i "dispose")))
+  (instance $g (export "apply" (func $a)) (export "on-event" (func $e)) (export "on-call" (func $c)) (export "dispose" (func $dp)))
+  (export "cordis:plugin/guest@1.0.0" (instance $g))
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse cordis plugin outbound leak wat");
+
+  let limits = WasmResourceLimits { max_concurrent_instances: 1, max_open_http_streams: 1, ..Default::default() };
+  let loader = WasmPluginLoader::new(limits)
+    .expect("loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_outbound_hosts([format!("http://{authority}")])
+    .expect("allow host")
+    .with_allow_loopback_http(true);
+
+  let ctx = Context::new();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.load_bytes("cordis-outbound-leak", wasm, ComponentOptions::new().with_observer(obs.clone())).await.expect("load plugin");
+  let fiber = ctx.use_component(comp).expect("mount plugin");
+  fiber.await_active().await.expect("active plugin");
+  let handle = obs.latest_handle().expect("handle");
+
+  // Call #1 starts an outbound request and leaks its future-incoming-response (holding the sole permit).
+  let r1 = handle.call_service_bytes("s", "leak", b"").await.expect("first outbound call must succeed");
+  assert_eq!(r1, b"started");
+
+  // On check-in, reset_wasi_http_state MUST run for CordisPlugin, aborting the leaked task and releasing
+  // the concurrency permit so call #2 succeeds instead of failing with ConnectionLimitReached.
+  let r2 = handle.call_service_bytes("s", "leak", b"").await.expect("second outbound call must succeed after check-in permit cleanup");
+  assert_eq!(r2, b"started");
+
+  release.notify_waiters();
+  fiber.dispose().await.expect("dispose plugin");
+  server_task.abort();
+  let _ = server_task.await;
+}
