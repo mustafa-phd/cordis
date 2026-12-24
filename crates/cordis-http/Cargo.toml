@@ -11,13 +11,11 @@ repository.workspace = true
 default = ["tls", "compression"]
 tls = ["dep:rustls", "dep:webpki-roots", "ntex/rustls"]
 compression = ["dep:brotli", "dep:flate2"]
-file-url = ["dep:cordis-fs"]
 
 [dependencies]
 base64 = { workspace = true }
 bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
-cordis-fs = { path = "../cordis-fs", optional = true }
 cordis-integrity = { path = "../cordis-integrity" }
 futures-util = { workspace = true }
 httpdate = { workspace = true }

@@ -6,7 +6,7 @@ Pure-Rust HTTP and Server-Sent Events (SSE) client service (`std:http`) for Cord
 
 - `#![forbid(unsafe_code)]`, powered by `ntex::client::Client`.
 - Scoped config/intercept merging, credential-stripping `sanitize_url`, `Retry-After` / backoff retries, SSRF protection, and TLS/mTLS support.
-- WHATWG `parse_event_stream` SSE parser, `file:`/`data:` URL handlers, and `postcard`-serializable `HttpError` metadata.
+- WHATWG `parse_event_stream` SSE parser, `data:` URL handler, and `postcard`-serializable `HttpError` metadata.
 
 ## Verification
 

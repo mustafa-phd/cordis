@@ -5,10 +5,6 @@ mod ssrf_and_security {
   use std::time::Duration;
 
   use cordis_core::Context;
-  #[cfg(feature = "file-url")]
-  use cordis_fs::{Fs, FsProvider, LocalFs};
-  #[cfg(feature = "file-url")]
-  use cordis_http::handle_file_url;
   use cordis_http::{
     DnsCacheConfig, FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig, RedirectMode, RequestConfig, SSRF_BLOCKED_PREFIX, SsrfDnsCache, SsrfError,
     handle_data_url,
@@ -347,14 +343,6 @@ mod ssrf_and_security {
     let (file_url, upper_file_url) = (format!("file://{}", canary_path.display()), format!("FILE://{}", canary_path.display()));
 
     let ctx = Context::new();
-    #[cfg(feature = "file-url")]
-    let (fs, _mount) = {
-      let fs = Fs::new();
-      let mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
-      ctx.provide(Arc::new(fs.clone())).unwrap();
-      (fs, mount)
-    };
-
     let http_default = Http::register(&ctx, HttpConfig::default()).unwrap();
     for url in [file_url.as_str(), upper_file_url.as_str(), "data:text/plain,hello", "ftp://example.com/resource.txt"] {
       assert_ssrf_blocked(&http_default.get(url).block_private_ips(true).send().await.expect_err(&format!("expected SSRF rejection for {url}")));
@@ -369,12 +357,11 @@ mod ssrf_and_security {
       i.method = "GET".to_owned();
       i.block_private_ips = true;
     });
-    #[cfg(feature = "file-url")]
-    assert_ssrf_blocked(&handle_file_url(&Url::parse(&file_url).unwrap(), &blocked_init, &fs).await.expect_err("direct handle_file_url must reject when block_private_ips=true"));
     assert_ssrf_blocked(&handle_data_url(&Url::parse("data:text/plain,secret").unwrap(), &blocked_init).expect_err("direct handle_data_url must reject when block_private_ips=true"));
 
-    #[cfg(feature = "file-url")]
-    assert_eq!(http_default.get(&file_url).send().await.expect("file:// must succeed when block_private_ips=false").text().await.unwrap(), _canary_secret);
+    let file_err = http_default.get(&file_url).send().await.expect_err("file:// must be rejected even when block_private_ips=false");
+    assert_eq!(file_err.code(), Some(HttpErrorCode::ConfigError));
+    assert!(file_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", file_err.message());
     assert_eq!(http_default.get("data:text/plain,allowed").send().await.expect("data: must succeed when block_private_ips=false").text().await.unwrap(), "allowed");
   }
 
@@ -385,13 +372,6 @@ mod ssrf_and_security {
     let file_url = format!("file://{}", canary_path.display());
 
     let ctx = Context::new();
-    #[cfg(feature = "file-url")]
-    let _mount = {
-      let fs = Fs::new();
-      let mount = fs.mount("file://", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
-      ctx.provide(Arc::new(fs)).unwrap();
-      mount
-    };
     let http = Http::register(&ctx, HttpConfig { block_private_ips: Some(true), allow_loopback: Some(true), ..HttpConfig::default() }).unwrap();
 
     for target in [file_url.as_str(), "data:text/plain,redirected"] {
