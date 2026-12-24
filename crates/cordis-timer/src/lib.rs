@@ -409,6 +409,7 @@ pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_C
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
   use std::any::Any;
+  use std::fmt;
   use std::future::Future;
   use std::panic::AssertUnwindSafe;
   use std::pin::{Pin, pin};
@@ -417,7 +418,7 @@ mod runtime {
   use std::task::Poll;
   use std::time::Duration;
 
-  use cordis_core::{Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Scoped, Service};
+  use cordis_core::{AbortSignal, Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Scoped, Service};
   use tokio::sync::Notify;
   use tokio::time::{Instant, Sleep};
 
@@ -427,13 +428,21 @@ mod runtime {
   const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
   const MIN_INTERVAL: Duration = Duration::from_millis(1);
 
-  #[derive(Debug, Default)]
   struct CancelState {
     cancelled: AtomicBool,
     finished: AtomicBool,
     notify: Notify,
+    signal: AbortSignal,
+  }
+  impl fmt::Debug for CancelState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.debug_struct("CancelState").field("cancelled", &self.is_cancelled()).field("finished", &self.finished.load(Ordering::Acquire)).finish()
+    }
   }
   impl CancelState {
+    fn new(signal: AbortSignal) -> Self {
+      Self { cancelled: AtomicBool::new(false), finished: AtomicBool::new(false), notify: Notify::new(), signal }
+    }
     fn cancel(&self) {
       if !self.cancelled.swap(true, Ordering::AcqRel) {
         self.notify.notify_waiters();
@@ -443,10 +452,11 @@ mod runtime {
       self.finished.store(true, Ordering::Release);
     }
     fn is_cancelled(&self) -> bool {
-      self.cancelled.load(Ordering::Acquire)
+      let finished = self.finished.load(Ordering::Acquire);
+      self.cancelled.load(Ordering::Acquire) || (!finished && self.signal.is_aborted())
     }
     fn is_active(&self) -> bool {
-      !self.cancelled.load(Ordering::Acquire) && !self.finished.load(Ordering::Acquire)
+      !self.finished.load(Ordering::Acquire) && !self.cancelled.load(Ordering::Acquire) && !self.signal.is_aborted()
     }
   }
 
@@ -456,10 +466,10 @@ mod runtime {
   }
   impl Drop for ExitGuard {
     fn drop(&mut self) {
-      self.state.mark_finished();
       if !self.completed_normally {
         self.state.cancel();
       }
+      self.state.mark_finished();
     }
   }
 
@@ -545,8 +555,8 @@ mod runtime {
     if signal.is_aborted() || !is_context_live(ctx) {
       return TimerHandle(None);
     }
-    let state = Arc::new(CancelState::default());
-    let (task_state, abort_state, guard_state) = (Arc::clone(&state), Arc::clone(&state), Arc::clone(&state));
+    let state = Arc::new(CancelState::new(signal));
+    let (task_state, guard_state) = (Arc::clone(&state), Arc::clone(&state));
     let task_ctx = ctx.clone();
     let body = build(ctx.clone(), Arc::clone(&state));
     let Ok(tracked) = ctx.fiber().task(async move {
@@ -556,12 +566,11 @@ mod runtime {
       if task_state.is_cancelled() || !is_context_live(&task_ctx) {
         return;
       }
-      let _abort_sub = signal.on_abort_scoped(move || abort_state.cancel());
-      if task_state.is_cancelled() || !is_context_live(&task_ctx) {
-        return;
-      }
-      let mut body = pin!(body);
-      let completed = std::future::poll_fn(|cx| if notified.as_mut().poll(cx).is_ready() { Poll::Ready(false) } else { body.as_mut().poll(cx) }).await;
+      let completed = {
+        let mut aborted = pin!(task_state.signal.aborted());
+        let mut body = pin!(body);
+        std::future::poll_fn(|cx| if notified.as_mut().poll(cx).is_ready() || aborted.as_mut().poll(cx).is_ready() { Poll::Ready(false) } else { body.as_mut().poll(cx) }).await
+      };
       exit_guard.completed_normally = completed && !task_state.is_cancelled();
     }) else {
       return TimerHandle(None);
