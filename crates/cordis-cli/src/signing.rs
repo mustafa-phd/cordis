@@ -4,7 +4,7 @@ use crate::{
   DEFAULT_WASM_BUILD_TARGET, MAX_KEY_FILE_BYTES, MAX_LEDGER_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, SECRET_KEY_FILE_VERSION, SUPPORTED_WIT_WORLDS, decode_postcard, encode_postcard,
   ensure, read_bounded_bytes,
 };
-use cordis_fs::{ensure_parent, non_empty_parent, parent_dir_or_dot, read_bounded_bytes_async};
+use cordis_fs::{SafeOpenOptions, ensure_parent, non_empty_parent, open_file_leaf_nofollow, parent_dir_or_dot};
 use cordis_integrity::{Blake3Hash, IntegrityLedger, LedgerCheckpoint, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, MlDsa65SecretKey, PostcardCodec as _, Zeroizing};
 use cordis_package_wasm::{
   decode_wasm_envelope, encode_wasm_envelope, find_forbidden_native_extension, is_wasm_path, sign_wasm_artifact, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path,
@@ -119,34 +119,57 @@ pub fn resolve_wasm_signing_plugin_name(wasm_path: &Path, explicit_override: Opt
     .or_else(|| explicit_id.map(str::trim).filter(|s| !s.is_empty()).map(String::from))
     .or_else(|| wasm_path.file_stem().and_then(|s| s.to_str()).filter(|s| !s.trim().is_empty()).map(String::from))
 }
-pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> {
+fn open_secret_key_checked(path: &Path) -> Result<std::fs::File, String> {
+  let file = open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|e| format!("open secret key {}: {e}", path.display()))?;
+  let meta = file.metadata().map_err(|e| format!("inspect secret key {}: {e}", path.display()))?;
+  ensure(meta.is_file(), || format!("refusing to load secret key {}: not a regular file", path.display()))?;
   #[cfg(unix)]
   {
     use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::metadata(path).map_err(|e| format!("inspect secret key {}: {e}", path.display()))?;
     let mode = meta.permissions().mode() & 0o777;
     ensure(!(mode & 0o077 != 0), || format!("refusing to load secret key {} with overly permissive mode {:04o} (must not be group/world-accessible; run `chmod 600`)", path.display(), mode))?;
   }
-  #[cfg(not(unix))]
-  let _ = path;
-  Ok(())
+  Ok(file)
+}
+fn read_secret_key_bytes_safe(path: &Path) -> Result<Zeroizing<Vec<u8>>, String> {
+  use std::io::Read as _;
+  let file = open_secret_key_checked(path)?;
+  let mut buf = Zeroizing::new(Vec::new());
+  file.take((MAX_KEY_FILE_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| format!("read secret key {}: {e}", path.display()))?;
+  ensure(buf.len() <= MAX_KEY_FILE_BYTES, || format!("secret key {} exceeds maximum allowed size ({MAX_KEY_FILE_BYTES} bytes)", path.display()))?;
+  Ok(buf)
+}
+pub fn validate_secret_key_permissions(path: &Path) -> Result<(), String> {
+  open_secret_key_checked(path).map(|_| ())
 }
 pub fn load_secret_key(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  decode_secret_key(&Zeroizing::new(read_bounded_bytes(p, MAX_KEY_FILE_BYTES).map_err(|e| format!("read secret key: {e}"))?), p)
+  decode_secret_key(&read_secret_key_bytes_safe(p)?, p)
 }
 pub async fn load_secret_key_async(p: &Path) -> Result<MlDsa65SecretKey, String> {
-  let raw = read_bounded_bytes_async(p, MAX_KEY_FILE_BYTES).await.map_err(|e| format!("read secret key: {e}"))?;
-  decode_secret_key(&Zeroizing::new(raw), p)
+  let owned = p.to_path_buf();
+  tokio::task::spawn_blocking(move || load_secret_key(&owned)).await.map_err(|e| format!("read secret key task failed: {e}"))?
 }
 pub fn write_file_atomic(p: &Path, b: &[u8], lbl: &str) -> std::result::Result<(), String> {
   write_file_atomic_with_mode(p, b, 0o644, lbl, true)
 }
 pub fn load_trust_store_from_paths(paths: &[String], base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
+  load_trust_store_from_paths_with_fallback(paths, base, None)
+}
+pub fn load_trust_store_from_paths_with_fallback(paths: &[String], primary_base: Option<&Path>, fallback_base: Option<&Path>) -> Result<cordis_package_wasm::TrustStore, String> {
   let mut store = cordis_package_wasm::TrustStore::new();
   for raw in paths {
-    let res = match base {
-      Some(b) => cordis_fs::resolve_relative_path(b, raw),
-      None => PathBuf::from(raw),
+    let res = if Path::new(raw).is_absolute() {
+      PathBuf::from(raw)
+    } else {
+      let primary = primary_base.map_or_else(|| PathBuf::from(raw), |b| cordis_fs::resolve_relative_path(b, raw));
+      if primary.exists() {
+        primary
+      } else if let Some(fb) = fallback_base {
+        let secondary = cordis_fs::resolve_relative_path(fb, raw);
+        if secondary.exists() { secondary } else { primary }
+      } else {
+        primary
+      }
     };
     store.try_extend_from(cordis_package_wasm::TrustStore::load_from_path(&res).map_err(|e| format!("load trust key: {e}"))?).map_err(|e| format!("merge trust store: {e}"))?;
   }

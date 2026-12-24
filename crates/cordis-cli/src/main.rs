@@ -83,12 +83,12 @@ mod app {
       .unwrap_or_else(|e| die(cmd, e, c_err)),
     );
   }
-  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, quiet: bool, c_err: bool) {
+  fn run_worker_in_process(cmd: &str, mut cfg: WorkerConfig, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey], quiet: bool, c_err: bool) {
     let cp = cfg.path.clone();
     if quiet && cfg.log_level.is_none() {
       cfg.log_level = Some("error".to_owned());
     }
-    exit_if(run_async(run_in_process_with_env(cfg, None), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
+    exit_if(run_async(run_in_process_with_boot_options(cfg, None, extra_trust_keys), c_err).unwrap_or_else(|e| die(cmd, format_startup_error("cordis error", &e, Some(&cp)), c_err)));
   }
 
   pub fn run() {
@@ -143,7 +143,7 @@ mod app {
       CliAction::SignLedger(o) => emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err),
       CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
       CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
-      CliAction::Wit { version, out_path } => emit_res("wit", run_wit(&version, out_path.as_deref()), false, c_err),
+      CliAction::Wit { version, world, out_path } => emit_res("wit", run_wit_for_world(&version, &world, out_path.as_deref()), false, c_err),
       CliAction::Schema { service, schema_path, out_path } => {
         emit_res("schema", schema_path.as_deref().map_or_else(|| run_schema(service.as_deref(), out_path.as_deref()), |p| run_schema_file(p, out_path.as_deref())), false, c_err)
       }
@@ -152,7 +152,16 @@ mod app {
       CliAction::Build(o) => {
         let env = load_env(&o.path, &o.env, quiet, c_err);
         if o.watch && o.run {
-          let mut config = WorkerConfig { path: o.path, mode: Some(env.mode.clone()), watch: true, env: o.env.clone(), config_overrides: o.config_overrides, ..WorkerConfig::default() };
+          let mut config = WorkerConfig {
+            path: o.path,
+            mode: Some(env.mode.clone()),
+            watch: true,
+            env: o.env.clone(),
+            config_overrides: o.config_overrides,
+            trust_keys: o.trust_keys,
+            allow_unsigned_wasm: o.allow_unsigned_wasm,
+            ..WorkerConfig::default()
+          };
           if quiet && config.log_level.is_none() {
             config.log_level = Some("error".to_owned());
           }
@@ -192,7 +201,28 @@ mod app {
           .unwrap_or_else(|e| die("build", e, c_err));
           exit_if(code);
           if o.run {
-            run_worker_in_process("build", WorkerConfig { path: o.path, mode: Some(env.mode), env: o.env, config_overrides: o.config_overrides, ..WorkerConfig::default() }, quiet, c_err);
+            let mut extra_trust_keys = Vec::new();
+            if !o.allow_unsigned_wasm
+              && let Some(ref sk_path) = o.build.sign_key
+            {
+              let sk = load_secret_key(Path::new(sk_path)).unwrap_or_else(|e| die("build", e, c_err));
+              extra_trust_keys.push(sk.public_key());
+            }
+            run_worker_in_process(
+              "build",
+              WorkerConfig {
+                path: o.path,
+                mode: Some(env.mode),
+                env: o.env,
+                config_overrides: o.config_overrides,
+                trust_keys: o.trust_keys,
+                allow_unsigned_wasm: o.allow_unsigned_wasm,
+                ..WorkerConfig::default()
+              },
+              &extra_trust_keys,
+              quiet,
+              c_err,
+            );
           }
         }
       }
@@ -206,7 +236,7 @@ mod app {
         let env = load_env(&cp, &r.env, quiet, c_err);
         (r.config.mode, r.config.env) = (Some(env.mode), r.env);
         if r.in_process {
-          run_worker_in_process("", r.config, quiet, c_err);
+          run_worker_in_process("", r.config, &[], quiet, c_err);
         } else {
           if quiet && r.config.log_level.is_none() {
             r.config.log_level = Some("error".to_owned());

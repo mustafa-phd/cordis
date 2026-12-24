@@ -12,6 +12,7 @@ default = ["runtime", "builder", "full-services"]
 runtime = [
   "dep:cordis-core",
   "dep:cordis-integrity",
+  "dep:cordis-fs",
   "cordis-fs/local",
   "dep:cordis-logger",
   "dep:cordis-spec",
@@ -44,7 +45,7 @@ serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
-cordis-fs = { path = "../cordis-fs", default-features = false }
+cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }

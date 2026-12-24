@@ -87,7 +87,7 @@ AFTER_MULTI=ok
   }
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod fs_reader {
   use std::collections::BTreeMap;
 
@@ -1428,6 +1428,7 @@ mod polyglot_security {
       explicit_id: Some("rust-dir-test".into()),
       source_dir: rust_dir,
       toolchain: PluginToolchain::Rust,
+      world: cordis_cli::DEFAULT_WIT_WORLD.into(),
       sign_key_path: None,
       watch_ignore: vec![],
       ignore_dirs: vec![],
@@ -1457,6 +1458,7 @@ mod polyglot_security {
       explicit_id: Some("untrusted-rust".into()),
       source_dir: dir.path().to_path_buf(),
       toolchain: PluginToolchain::Rust,
+      world: cordis_cli::DEFAULT_WIT_WORLD.into(),
       sign_key_path: None,
       watch_ignore: vec![],
       ignore_dirs: vec![],

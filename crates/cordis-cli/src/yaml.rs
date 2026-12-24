@@ -510,6 +510,14 @@ fn yaml_inline(v: &ConfigValue) -> Option<String> {
 }
 
 fn write_yaml(out: &mut String, val: &ConfigValue, indent: usize) {
+  write_yaml_depth(out, val, indent, 0);
+}
+
+fn write_yaml_depth(out: &mut String, val: &ConfigValue, indent: usize, depth: usize) {
+  if depth > crate::MAX_EVAL_DEPTH {
+    let _ = writeln!(out, "{:indent$}null", "");
+    return;
+  }
   if let Some(s) = yaml_inline(val) {
     let _ = writeln!(out, "{:indent$}{s}", "");
     return;
@@ -520,7 +528,7 @@ fn write_yaml(out: &mut String, val: &ConfigValue, indent: usize) {
     }
     None => {
       let _ = writeln!(out, "{pfx}{}:", yaml_str(k));
-      write_yaml(out, v, next_ind);
+      write_yaml_depth(out, v, next_ind, depth + 1);
     }
   };
   match val {
@@ -536,7 +544,7 @@ fn write_yaml(out: &mut String, val: &ConfigValue, indent: usize) {
           }
         } else {
           let _ = writeln!(out, "{:indent$}-", "");
-          write_yaml(out, item, indent + 2);
+          write_yaml_depth(out, item, indent + 2, depth + 1);
         }
       }
     }

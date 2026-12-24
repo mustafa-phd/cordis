@@ -4,12 +4,12 @@ use crate::config::{
 };
 use crate::env::{CliEnvResult, EnvError, EnvLoadOptions, EnvValueSource, LoadedEnv, is_sensitive_key, load_cli_env_for_config, resolve_effective_mode};
 use crate::runtime::validate_builtin_service_config;
-use crate::signing::{load_trust_store_from_paths, validate_wasm_plugin_path, write_file_atomic};
-use crate::wasm_host::{builtin_config_schema, load_wasm_manifest_file};
+use crate::signing::{load_trust_store_from_paths_with_fallback, validate_wasm_plugin_path, write_file_atomic};
+use crate::wasm_host::{builtin_config_schema, load_confined_sidecar_manifest, load_wasm_manifest_file};
 use crate::yaml::{YamlError, dump_json, dump_yaml, parse_yaml, validate_mode_name};
 use crate::{
-  CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, WASM_POLICY_STATUS, encode_postcard, read_bounded_bytes,
-  read_bounded_string,
+  CANONICAL_WASI_HTTP_PROXY_WIT, CORDIS_PLUGIN_WIT_V1_0_0, CORDIS_VERSION, GROUP_NAME, MAX_CONFIG_FILE_BYTES, MAX_SIGNATURE_FILE_BYTES, MAX_WASM_FILE_BYTES, REDACTED_VALUE, WASM_POLICY_STATUS,
+  encode_postcard, read_bounded_bytes, read_bounded_string,
 };
 use cordis_fs::{parent_dir_or_dot as base_dir, resolve_relative_path as resolve_rel};
 use cordis_package_wasm::{decode_wasm_envelope, is_wasm_path, validate_wasm_component_header, verify_wasm_envelope, wasm_signature_sidecar_path};
@@ -39,6 +39,19 @@ pub fn resolve_wit_contract(version: &str) -> Result<(&'static str, &'static str
   match t.strip_prefix(['v', 'V']).unwrap_or(t) {
     "1.0.0" | "1.0" => Ok(("1.0.0", CORDIS_PLUGIN_WIT_V1_0_0)),
     o => Err(format!("unsupported WIT version {o:?} (supported: 1.0.0)")),
+  }
+}
+pub fn resolve_wit_contract_for_world(version: &str, world: &str) -> Result<(&'static str, &'static str), String> {
+  match world.trim() {
+    "plugin" => resolve_wit_contract(version),
+    "wasi-http" => {
+      let t = version.trim();
+      match t.strip_prefix(['v', 'V']).unwrap_or(t) {
+        "0.2.0" | "0.2" => Ok(("0.2.0", CANONICAL_WASI_HTTP_PROXY_WIT)),
+        o => Err(format!("unsupported wasi-http WIT version {o:?} (supported: 0.2.0)")),
+      }
+    }
+    o => Err(format!("unsupported WIT world {o:?} (expected: plugin, wasi-http)")),
   }
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -298,7 +311,11 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
   }
   #[cfg(not(feature = "builder"))]
   let _ = (&resolved_value, target);
-  let store = (!keys.is_empty()).then(|| load_trust_store_from_paths(keys, Some(base))).and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
+  let cwd_owned = std::env::current_dir().ok();
+  let primary_trust_base = base_opt.or(cwd_owned.as_deref());
+  let store = (!keys.is_empty())
+    .then(|| load_trust_store_from_paths_with_fallback(keys, primary_trust_base, Some(base_dir(cfg_path))))
+    .and_then(|r| r.map_err(|e| checks.push(dcheck("trust-store", Fail, e))).ok());
   for raw in wasm_paths {
     let res: Result<&str, String> = (|| {
       validate_wasm_plugin_path(&raw).map_err(|e| e.to_string())?;
@@ -308,9 +325,14 @@ pub fn run_doctor(o: &DoctorOptions, penv_opt: Option<&BTreeMap<String, String>>
       validate_wasm_component_header(Some(&p), &bytes).map_err(|e| format!("invalid WASM component header: {e}"))?;
       if let Some(ref st) = store {
         let se = |e: &dyn std::fmt::Display| format!("signature verification failed: {e}");
-        let sb = read_bounded_bytes(&wasm_signature_sidecar_path(&p), MAX_SIGNATURE_FILE_BYTES).map_err(|e| se(&e))?;
-        let env = decode_wasm_envelope(&sb).map_err(|e| se(&e))?;
-        verify_wasm_envelope(st, &bytes, &env, None, None).map_err(|e| se(&e))?;
+        let sidecar = load_confined_sidecar_manifest(&p, Some(base)).map_err(|e| se(&e))?;
+        let sig_path = wasm_signature_sidecar_path(&p);
+        let env = match read_bounded_bytes(&sig_path, MAX_SIGNATURE_FILE_BYTES) {
+          Ok(sb) => decode_wasm_envelope(&sb).map_err(|e| se(&e))?,
+          Err(err) if err.kind() == std::io::ErrorKind::NotFound => sidecar.as_ref().and_then(|(_, m)| m.signature.clone()).ok_or_else(|| se(&err))?,
+          Err(err) => return Err(se(&err)),
+        };
+        verify_wasm_envelope(st, &bytes, &env, None, sidecar.as_ref().map(|(_, m)| m)).map_err(|e| se(&e))?;
         Ok("valid WASM component and signature")
       } else if unsigned {
         Ok("valid WASM component header (unsigned allowed)")
@@ -353,10 +375,14 @@ pub fn build_dependency_graph(path: &Path, env_opts: &EnvLoadOptions, penv: Opti
   Ok(build_dependency_graph_from_value(&resolved.value))
 }
 pub fn run_wit(version: &str, out_path: Option<&str>) -> Result<String, String> {
-  let (v, content) = resolve_wit_contract(version)?;
+  run_wit_for_world(version, "plugin", out_path)
+}
+pub fn run_wit_for_world(version: &str, world: &str, out_path: Option<&str>) -> Result<String, String> {
+  let (v, content) = resolve_wit_contract_for_world(version, world)?;
   let Some(p) = out_path else { return Ok(content.to_string()) };
   write_file_atomic(Path::new(p), content.as_bytes(), "WIT")?;
-  Ok(format!("Wrote cordis:plugin@{v} WIT contract to {p} ({} bytes)", content.len()))
+  let pkg = if world.trim() == "wasi-http" { "wasi:http" } else { "cordis:plugin" };
+  Ok(format!("Wrote {pkg}@{v} WIT contract to {p} ({} bytes)", content.len()))
 }
 pub fn run_schema(service: Option<&str>, out_path: Option<&str>) -> Result<String, String> {
   emit_schema_output(export_config_json_schema(service)?, out_path)

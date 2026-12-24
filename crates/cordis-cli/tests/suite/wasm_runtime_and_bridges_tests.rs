@@ -1483,6 +1483,10 @@ mod wasm_http_streaming {
       let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
       fiber.settle().await;
 
+      let closed_wait = closed_notify.notified();
+      tokio::pin!(closed_wait);
+      closed_wait.as_mut().enable();
+
       let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
       use tokio::io::{AsyncReadExt, AsyncWriteExt};
       stream.write_all(format!("GET /s HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
@@ -1490,12 +1494,11 @@ mod wasm_http_streaming {
       let _ = stream.read_to_end(&mut raw).await;
 
       if mode != "guest_eof" {
-        let _ = tokio::time::timeout(Duration::from_secs(2), closed_notify.notified()).await;
-      } else {
-        for _ in 0..8 {
-          tokio::task::yield_now().await;
+        if close_count.load(Ordering::SeqCst) == 0 {
+          assert!(tokio::time::timeout(Duration::from_secs(2), closed_wait).await.is_ok(), "timed out waiting for stream_close notification in mode {mode}");
         }
-        assert!(tokio::time::timeout(Duration::from_millis(30), closed_notify.notified()).await.is_err(), "clean guest EOF must not notify stream_close");
+      } else {
+        assert!(tokio::time::timeout(Duration::from_millis(30), closed_wait).await.is_err(), "clean guest EOF must not notify stream_close");
       }
 
       let count = close_count.load(Ordering::SeqCst);
@@ -1629,15 +1632,18 @@ mod wasm_bridges_hardening {
   use cordis_package_sdk::services::kv::KvListKeysResponse;
   use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, WasmRpcService, decode_postcard, encode_postcard};
 
+  #[allow(dead_code)]
   async fn rpc_ok<Req: serde::Serialize, Resp: serde::de::DeserializeOwned>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> Resp {
     let raw = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
     decode_postcard(&raw).unwrap_or_else(|e| panic!("decode {method}: {e}"))
   }
 
+  #[allow(dead_code)]
   async fn rpc_unit<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) {
     svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_or_else(|e| panic!("{method} failed: {e}"));
   }
 
+  #[allow(dead_code)]
   async fn rpc_err<Req: serde::Serialize>(svc: &WasmRpcService, caller: &WasmRpcCallerContext, method: &str, req: &Req) -> String {
     svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await.unwrap_err()
   }
@@ -2182,6 +2188,7 @@ mod wasm_bridges_hardening {
     use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
     use cordis_package_sdk::services::ssr::RenderFragmentRequest;
     use cordis_package_sdk::services::ssr::RenderFragmentResponse;
+    #[cfg(feature = "template")]
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
     use cordis_package_sdk::services::ssr::SlotProviderSource;
     use cordis_package_wasm::WasmPluginHandleSlot;
@@ -3871,7 +3878,7 @@ mod wasm_bridges_hardening {
     ctx.fiber().dispose().await.unwrap();
   }
 
-  #[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
+  #[cfg(all(feature = "ssr", feature = "template", feature = "hmr", not(target_arch = "wasm32")))]
   #[tokio::test]
   async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_and_fails_closed() {
     use std::sync::Mutex;
@@ -4717,6 +4724,235 @@ mod wasm_bridges_hardening {
       assert_eq!(active.len(), 1);
       assert_eq!(active[0].manifest.name, "signed-boot-plug");
       assert_eq!(active[0].signer_key_id, Some(kp.public_key().key_id()));
+      rt.shutdown().await;
+    }
+
+    #[test]
+    fn inline_allowed_events_alias_and_deep_config_recursion_guard() {
+      use cordis_cli::{ConfigValue, dump_yaml, parse_decl_wasi_http_routes, parse_decl_wasm_manifest, parse_fs_intercept};
+
+      // 1. allowedEvents camelCase alias is preserved alongside allowed_events / events.
+      let decl = crate::common::obj([
+        ("id", ConfigValue::String("camel-plug".into())),
+        ("name", ConfigValue::String("./camel.wasm".into())),
+        ("allowedEvents", ConfigValue::Array(vec![ConfigValue::String("user.created".into()), ConfigValue::String("order.paid".into())])),
+      ]);
+      let manifest = parse_decl_wasm_manifest(&decl).expect("parse decl manifest with allowedEvents");
+      assert!(manifest.allowed_events.contains("user.created"));
+      assert!(manifest.allowed_events.contains("order.paid"));
+
+      // 2. Declarative WASI HTTP route parser validates method and path.
+      let valid_routes = parse_decl_wasi_http_routes(&crate::common::obj([(
+        "routes",
+        ConfigValue::Array(vec![
+          ConfigValue::String("/health".into()),
+          ConfigValue::String("POST /items".into()),
+          crate::common::obj([("method", ConfigValue::String("put".into())), ("path", ConfigValue::String("/items/1".into())), ("maxBodyBytes", ConfigValue::Int(4096))]),
+        ]),
+      )]))
+      .expect("valid declarative routes");
+      assert_eq!(valid_routes.len(), 3);
+      assert_eq!((valid_routes[0].method.as_str(), valid_routes[0].path.as_str()), ("GET", "/health"));
+      assert_eq!((valid_routes[1].method.as_str(), valid_routes[1].path.as_str()), ("POST", "/items"));
+      assert_eq!((valid_routes[2].method.as_str(), valid_routes[2].path.as_str(), valid_routes[2].max_body_bytes), ("PUT", "/items/1", 4096));
+
+      assert!(parse_decl_wasi_http_routes(&crate::common::obj([("routes", ConfigValue::String("NOPE /bad".into()))])).is_err());
+      assert!(parse_decl_wasi_http_routes(&crate::common::obj([("routes", ConfigValue::String("GET relative/path".into()))])).is_err());
+
+      // 3. Deeply nested ConfigValue (> MAX_EVAL_DEPTH) fails cleanly instead of overflowing the stack.
+      let mut deep = ConfigValue::String("leaf".into());
+      for _ in 0..80 {
+        deep = ConfigValue::object(vec![("nested".into(), deep)]);
+      }
+      let err = parse_fs_intercept(&deep).expect_err("deeply nested config must fail depth check");
+      assert!(err.to_string().contains("depth"), "unexpected error: {err}");
+      let dumped = dump_yaml(&deep);
+      assert!(!dumped.is_empty());
+    }
+
+    #[cfg(all(feature = "server", feature = "hmr", not(target_arch = "wasm32")))]
+    #[tokio::test]
+    async fn declarative_wasi_http_routes_mount_at_startup_and_rebind_on_hmr_reload() {
+      use cordis_cli::{NativeRuntime, ReloadEvent, WasmHmr, WorkerConfig, build_logger};
+      use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+      fn build_wasi_http_responder_wasm(status: u16, body: &str) -> Vec<u8> {
+        let body_len = body.len();
+        let wat = format!(
+          r#"(component
+  (import "wasi:io/error@0.2.0" (instance $io-error (export "error" (type $e (sub resource)))))
+  (alias export $io-error "error" (type $error))
+  (import "wasi:io/poll@0.2.0" (instance $io-poll
+    (export "pollable" (type $p (sub resource)))
+    (export "[method]pollable.ready" (func (param "self" (borrow $p)) (result bool)))
+    (export "[method]pollable.block" (func (param "self" (borrow $p))))
+  ))
+  (alias export $io-poll "pollable" (type $pollable))
+  (import "wasi:io/streams@0.2.0" (instance $io-streams
+    (alias outer 1 $error (type $e-outer))
+    (export "error" (type $e (eq $e-outer)))
+    (alias outer 1 $pollable (type $p-outer))
+    (export "pollable" (type $p (eq $p-outer)))
+    (type $se-def (variant (case "last-operation-failed" (own $e)) (case "closed")))
+    (export "stream-error" (type $se (eq $se-def)))
+    (export "input-stream" (type $is (sub resource)))
+    (export "output-stream" (type $os (sub resource)))
+    (export "[method]output-stream.blocking-write-and-flush" (func (param "self" (borrow $os)) (param "contents" (list u8)) (result (result (error $se)))))
+  ))
+  (alias export $io-streams "output-stream" (type $output-stream))
+  (import "wasi:http/types@0.2.0" (instance $http-types
+    (alias outer 1 $output-stream (type $os-outer))
+    (export "output-stream" (type $os (eq $os-outer)))
+    (type $dns-def (record (field "rcode" (option string)) (field "info-code" (option u16))))
+    (export "DNS-error-payload" (type $dns (eq $dns-def)))
+    (type $tls-def (record (field "alert-id" (option u8)) (field "alert-message" (option string))))
+    (export "TLS-alert-received-payload" (type $tls (eq $tls-def)))
+    (type $fsp-def (record (field "field-name" (option string)) (field "field-size" (option u32))))
+    (export "field-size-payload" (type $fsp (eq $fsp-def)))
+    (type $ec-def (variant
+      (case "DNS-timeout") (case "DNS-error" $dns) (case "destination-not-found") (case "destination-unavailable")
+      (case "destination-IP-prohibited") (case "destination-IP-unroutable") (case "connection-refused") (case "connection-terminated")
+      (case "connection-timeout") (case "connection-read-timeout") (case "connection-write-timeout") (case "connection-limit-reached")
+      (case "TLS-protocol-error") (case "TLS-certificate-error") (case "TLS-alert-received" $tls) (case "HTTP-request-denied")
+      (case "HTTP-request-length-required") (case "HTTP-request-body-size" (option u64)) (case "HTTP-request-method-invalid")
+      (case "HTTP-request-URI-invalid") (case "HTTP-request-URI-too-long") (case "HTTP-request-header-section-size" (option u32))
+      (case "HTTP-request-header-size" (option $fsp)) (case "HTTP-request-trailer-section-size" (option u32))
+      (case "HTTP-request-trailer-size" $fsp) (case "HTTP-response-incomplete") (case "HTTP-response-header-section-size" (option u32))
+      (case "HTTP-response-header-size" $fsp) (case "HTTP-response-body-size" (option u64)) (case "HTTP-response-trailer-section-size" (option u32))
+      (case "HTTP-response-trailer-size" $fsp) (case "HTTP-response-transfer-coding" (option string)) (case "HTTP-response-content-coding" (option string))
+      (case "HTTP-response-timeout") (case "HTTP-upgrade-failed") (case "HTTP-protocol-error") (case "loop-detected")
+      (case "configuration-error") (case "internal-error" (option string))
+    ))
+    (export "error-code" (type $ec (eq $ec-def)))
+    (type $he-def (variant (case "invalid-syntax") (case "forbidden") (case "immutable") (case "other" string)))
+    (export "header-error" (type $he (eq $he-def)))
+    (export "fields" (type $fields (sub resource)))
+    (export "incoming-request" (type $inc-req (sub resource)))
+    (export "response-outparam" (type $resp-out (sub resource)))
+    (export "outgoing-response" (type $out-resp (sub resource)))
+    (export "outgoing-body" (type $out-body (sub resource)))
+    (export "[constructor]fields" (func (result (own $fields))))
+    (export "[method]fields.append" (func (param "self" (borrow $fields)) (param "name" string) (param "value" (list u8)) (result (result (error $he)))))
+    (export "[constructor]outgoing-response" (func (param "headers" (own $fields)) (result (own $out-resp))))
+    (export "[method]outgoing-response.set-status-code" (func (param "self" (borrow $out-resp)) (param "status-code" u16) (result (result))))
+    (export "[method]outgoing-response.body" (func (param "self" (borrow $out-resp)) (result (result (own $out-body)))))
+    (export "[method]outgoing-body.write" (func (param "self" (borrow $out-body)) (result (result (own $os)))))
+    (export "[static]outgoing-body.finish" (func (param "this" (own $out-body)) (param "trailers" (option (own $fields))) (result (result (error $ec)))))
+    (export "[static]response-outparam.set" (func (param "param" (own $resp-out)) (param "response" (result (own $out-resp) (error $ec)))))
+  ))
+  (core module $mem-mod
+    (memory (export "memory") 1)
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32) i32.const 4096)
+    (data (i32.const 1024) "content-type")
+    (data (i32.const 1040) "text/plain")
+    (data (i32.const 1100) "{body}")
+  )
+  (core instance $mem-inst (instantiate $mem-mod))
+  (alias core export $mem-inst "memory" (core memory $mem))
+  (alias core export $mem-inst "realloc" (core func $realloc))
+  (alias export $http-types "[constructor]fields" (func $fields-new))
+  (alias export $http-types "[method]fields.append" (func $fields-append))
+  (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
+  (alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))
+  (alias export $http-types "[method]outgoing-response.body" (func $resp-body))
+  (alias export $http-types "[method]outgoing-body.write" (func $body-write))
+  (alias export $http-types "[static]outgoing-body.finish" (func $body-finish))
+  (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+  (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $stream-write))
+  (alias export $io-streams "output-stream" (type $os-ty))
+  (core func $c-fields-new (canon lower (func $fields-new)))
+  (core func $c-fields-append (canon lower (func $fields-append) (memory $mem) (realloc $realloc)))
+  (core func $c-resp-new (canon lower (func $resp-new)))
+  (core func $c-resp-set-status (canon lower (func $resp-set-status)))
+  (core func $c-resp-body (canon lower (func $resp-body) (memory $mem)))
+  (core func $c-body-write (canon lower (func $body-write) (memory $mem)))
+  (core func $c-body-finish (canon lower (func $body-finish) (memory $mem) (realloc $realloc)))
+  (core func $c-outparam-set (canon lower (func $outparam-set) (memory $mem)))
+  (core func $c-stream-write (canon lower (func $stream-write) (memory $mem) (realloc $realloc)))
+  (core func $c-stream-drop (canon resource.drop $os-ty))
+  (core module $impl
+    (import "env" "memory" (memory 1))
+    (import "env" "fields-new" (func $fields-new (result i32)))
+    (import "env" "fields-append" (func $fields-append (param i32 i32 i32 i32 i32 i32)))
+    (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+    (import "env" "resp-set-status" (func $resp-set-status (param i32 i32) (result i32)))
+    (import "env" "resp-body" (func $resp-body (param i32 i32)))
+    (import "env" "body-write" (func $body-write (param i32 i32)))
+    (import "env" "body-finish" (func $body-finish (param i32 i32 i32 i32)))
+    (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+    (import "env" "stream-write" (func $stream-write (param i32 i32 i32 i32)))
+    (import "env" "stream-drop" (func $stream-drop (param i32)))
+    (func (export "handle") (param $req i32) (param $out i32)
+      (local $hdrs i32) (local $resp i32) (local $body i32) (local $stream i32)
+      (local.set $hdrs (call $fields-new))
+      (call $fields-append (local.get $hdrs) (i32.const 1024) (i32.const 12) (i32.const 1040) (i32.const 10) (i32.const 2048))
+      (local.set $resp (call $resp-new (local.get $hdrs)))
+      (drop (call $resp-set-status (local.get $resp) (i32.const {status})))
+      (call $resp-body (local.get $resp) (i32.const 2048))
+      (local.set $body (i32.load (i32.const 2052)))
+      (call $body-write (local.get $body) (i32.const 2048))
+      (local.set $stream (i32.load (i32.const 2052)))
+      (call $stream-write (local.get $stream) (i32.const 1100) (i32.const {body_len}) (i32.const 2048))
+      (call $stream-drop (local.get $stream))
+      (call $body-finish (local.get $body) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+    )
+  )
+  (core instance $impl-inst (instantiate $impl (with "env" (instance
+    (export "memory" (memory $mem)) (export "fields-new" (func $c-fields-new)) (export "fields-append" (func $c-fields-append))
+    (export "resp-new" (func $c-resp-new)) (export "resp-set-status" (func $c-resp-set-status)) (export "resp-body" (func $c-resp-body))
+    (export "body-write" (func $c-body-write)) (export "body-finish" (func $c-body-finish)) (export "outparam-set" (func $c-outparam-set))
+    (export "stream-write" (func $c-stream-write)) (export "stream-drop" (func $c-stream-drop))
+  ))))
+  (alias export $http-types "incoming-request" (type $inc-req))
+  (alias export $http-types "response-outparam" (type $resp-out))
+  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out)) (canon lift (core func $impl-inst "handle")))
+  (instance $ih (export "incoming-request" (type $inc-req)) (export "response-outparam" (type $resp-out)) (export "handle" (func $lifted-handle)))
+  (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+)"#
+        );
+        wat::parse_str(&wat).expect("parse wasi:http responder component WAT")
+      }
+
+      async fn http_get(port: u16, path: &str) -> String {
+        let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        stream.write_all(format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        String::from_utf8_lossy(&raw).into_owned()
+      }
+
+      let dir = TempDir::new("decl-wasi-http-hmr");
+      let wasm_path = dir.path().join("handler.wasm");
+      std::fs::write(&wasm_path, build_wasi_http_responder_wasm(200, "wasi-hello-v1")).unwrap();
+      let cfg_path = dir.path().join("cordis.yml");
+      std::fs::write(
+        &cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: \"127.0.0.1\"\n    port: 0\n- id: wasi-api\n  name: ./handler.wasm\n  routes:\n    - \"GET /wasi-hello\"\n",
+      )
+      .unwrap();
+
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
+      let log_svc = build_logger(&cfg).unwrap();
+      let rt = NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+        .await
+        .expect("boot runtime with declarative WASI HTTP route");
+      let port = rt.ctx().get_named::<cordis_server::Server>("std:server").expect("server active").port();
+
+      let resp_v1 = http_get(port, "/wasi-hello").await;
+      assert!(resp_v1.starts_with("HTTP/1.1 200") && resp_v1.ends_with("wasi-hello-v1"), "unexpected v1 response: {resp_v1:?}");
+
+      // Register active plugin in WasmHmr, overwrite artifact with v2, and reload.
+      let hmr = WasmHmr::with_defaults(rt.ctx().clone(), rt.wasm_loader().clone());
+      for p in rt.include().wasm_plugins().all() {
+        hmr.register_with_reload_context(p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context).expect("register for hmr");
+      }
+      std::fs::write(&wasm_path, build_wasi_http_responder_wasm(200, "wasi-hello-v2")).unwrap();
+      let ev = hmr.reload_path(&wasm_path).await;
+      assert!(matches!(ev, ReloadEvent::Reloaded { replaced_fibers: 1, .. }), "expected Reloaded, got {ev:?}");
+
+      let resp_v2 = http_get(port, "/wasi-hello").await;
+      assert!(resp_v2.starts_with("HTTP/1.1 200") && resp_v2.ends_with("wasi-hello-v2"), "unexpected v2 response after HMR reload: {resp_v2:?}");
+
       rt.shutdown().await;
     }
   }

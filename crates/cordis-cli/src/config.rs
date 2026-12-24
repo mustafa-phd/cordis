@@ -881,14 +881,23 @@ pub(crate) fn apply_env_and_overrides_to_value(
   Ok((resolved, env_origins))
 }
 
-fn config_value_to_json(val: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> serde_json::Value {
-  match val {
+fn config_value_to_json(val: &ConfigValue, normalize_keys: bool, skip_null_fields: bool, depth: usize) -> Result<serde_json::Value, serde_json::Error> {
+  if depth > crate::MAX_EVAL_DEPTH {
+    return Err(serde::ser::Error::custom(format!("config nesting depth exceeds maximum ({})", crate::MAX_EVAL_DEPTH)));
+  }
+  Ok(match val {
     ConfigValue::Null => serde_json::Value::Null,
     ConfigValue::Bool(b) => serde_json::Value::Bool(*b),
     ConfigValue::Int(i) => serde_json::Value::Number((*i).into()),
     ConfigValue::Float(f) => serde_json::Number::from_f64(*f).map_or(serde_json::Value::Null, serde_json::Value::Number),
     ConfigValue::String(s) => serde_json::Value::String(s.clone()),
-    ConfigValue::Array(xs) => serde_json::Value::Array(xs.iter().map(|x| config_value_to_json(x, normalize_keys, skip_null_fields)).collect()),
+    ConfigValue::Array(xs) => {
+      let mut arr = Vec::with_capacity(xs.len());
+      for x in xs {
+        arr.push(config_value_to_json(x, normalize_keys, skip_null_fields, depth + 1)?);
+      }
+      serde_json::Value::Array(arr)
+    }
     ConfigValue::Object(obj) => {
       let mut map = serde_json::Map::with_capacity(obj.len());
       for (k, v) in obj.iter() {
@@ -896,16 +905,16 @@ fn config_value_to_json(val: &ConfigValue, normalize_keys: bool, skip_null_field
         if skip_null_fields && matches!(v, ConfigValue::Null) {
           map.remove(&key);
         } else {
-          map.insert(key, config_value_to_json(v, normalize_keys, skip_null_fields));
+          map.insert(key, config_value_to_json(v, normalize_keys, skip_null_fields, depth + 1)?);
         }
       }
       serde_json::Value::Object(map)
     }
-  }
+  })
 }
 
 pub(crate) fn deserialize_config_value<T: serde::de::DeserializeOwned>(v: &ConfigValue, normalize_keys: bool, skip_null_fields: bool) -> Result<T, serde_json::Error> {
-  serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields))
+  serde_json::from_value(config_value_to_json(v, normalize_keys, skip_null_fields, 0)?)
 }
 
 pub(crate) fn extract_config<T: serde::de::DeserializeOwned>(v: &ConfigValue) -> Result<T, serde_json::Error> {

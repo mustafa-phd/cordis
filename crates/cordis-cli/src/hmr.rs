@@ -602,7 +602,8 @@ impl WasmHmr {
         return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]);
       }
     };
-    let (digest, obs) = (comp.digest(), e.observer.as_ref().map(|_| WasmPluginObserver::new()));
+    let has_http_routes = e.reload_context.as_ref().is_some_and(|rc| !rc.http_routes.is_empty());
+    let (digest, obs) = (comp.digest(), (e.observer.is_some() || has_http_routes).then(WasmPluginObserver::new));
     let nc = match loader.into_component(comp, ComponentOptions { manifest: Some((*effective_manifest).clone()), observer: obs.clone(), ..ComponentOptions::default() }) {
       Ok(nc) => nc,
       Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),
@@ -611,7 +612,14 @@ impl WasmHmr {
       Some(rc) => merge_component_inject(&loader.resolve_manifest_inject(&effective_manifest), rc.decl_inject.clone()),
       None => merge_component_inject(nc.inject_deps(), e.component.inject_deps().clone()),
     };
-    let new_comp = nc.with_inject(new_inject);
+    let base_comp = nc.with_inject(new_inject);
+    let new_comp = match (&e.reload_context, &obs) {
+      (Some(rc), Some(observer)) if !rc.http_routes.is_empty() => match crate::wasm_host::wrap_component_with_wasi_http_routes(base_comp, observer.clone(), &rc.http_routes) {
+        Ok(wrapped) => wrapped,
+        Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),
+      },
+      _ => base_comp,
+    };
     let fibers = match comps.try_replace(&e.component, new_comp.clone()) {
       Ok(fibers) => fibers,
       Err(er) => return mk_err(&name, ReloadErrorPhase::Compile, er.to_string(), vec![]),

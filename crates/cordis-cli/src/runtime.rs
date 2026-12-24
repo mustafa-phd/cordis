@@ -6,7 +6,7 @@ use crate::include::{ComponentMap, Include, IncludeConfig};
 use crate::ipc::{ExitPayload, HeartbeatPayload, IpcError, IpcMessage, ShutdownSignals, StartPayload, read_frame, write_frame};
 #[cfg(any(feature = "hmr", feature = "builder"))]
 use crate::signing::DEFAULT_IGNORED_WATCH_DIRS;
-use crate::signing::{load_trust_store_from_paths, write_file_atomic};
+use crate::signing::{load_trust_store_from_paths_with_fallback, write_file_atomic};
 use crate::wasm_host::resolve_worker_wasm_capabilities;
 use crate::yaml::PatchOptions;
 use crate::{DEFAULT_MAX_FRAME_SIZE, DEFAULT_WATCH_MAX_PENDING, MAX_WASM_FILE_BYTES, ensure, now_epoch_ms, wasm_bridges};
@@ -166,15 +166,21 @@ pub fn register_builtin_components_with_wasm_loader(
   #[cfg(feature = "http")] http_bridge: Option<LateBindingHttpBridge>,
 ) {
   let (bd, em) = (base_dir.clone(), env_map.clone());
-  reg_sync(map, "@cordisjs/env", move |ctx, decl| {
-    let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
-    let reader_dir = bd.clone().unwrap_or_else(|| PathBuf::from("."));
-    let penv = em.as_ref().map_or_else(|| Arc::new(std::env::vars().collect()), Arc::clone);
-    let _ = ctx.provide_named("std:env", Arc::new(load_env_with_config(&FsFileReader::new(reader_dir.clone()), &penv, &cfg).map_err(|e| ce("@cordisjs/env", e))?))?;
-    env_reload.as_ref().map_or(Ok(EffectOutput::None), |reg| {
-      let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
-      sync_disposer(move || reg_c.unregister(id))
-    })
+  reg_async(map, "@cordisjs/env", move |ctx, decl| {
+    let (bd, em, env_reload) = (bd.clone(), em.clone(), env_reload.clone());
+    async move {
+      let cfg = parse_env_config_value(&decl).map_err(|e| ce("@cordisjs/env config", e))?;
+      let reader_dir = bd.unwrap_or_else(|| PathBuf::from("."));
+      let penv = em.unwrap_or_else(|| Arc::new(std::env::vars().collect()));
+      let (rd_b, penv_b, cfg_b) = (reader_dir.clone(), Arc::clone(&penv), cfg.clone());
+      let loaded =
+        tokio::task::spawn_blocking(move || load_env_with_config(&FsFileReader::new(rd_b), &penv_b, &cfg_b)).await.map_err(|e| ce("@cordisjs/env task", e))?.map_err(|e| ce("@cordisjs/env", e))?;
+      let _ = ctx.provide_named("std:env", Arc::new(loaded))?;
+      env_reload.as_ref().map_or(Ok(EffectOutput::None), |reg| {
+        let (id, reg_c) = (reg.register_arc(ctx.clone(), cfg, reader_dir, penv), reg.clone());
+        sync_disposer(move || reg_c.unregister(id))
+      })
+    }
   });
   reg_sync(map, "@cordisjs/fs", move |ctx, _| ctx.provide(Arc::new(fs.clone())).map(|_| EffectOutput::None));
   reg_sync(map, "@cordisjs/logger", move |ctx, _| pn(&ctx, "std:logger", logger.clone()).map(|_| EffectOutput::None));
@@ -422,7 +428,8 @@ impl NativeRuntime {
       tokio::task::spawn_blocking(move || -> Result<_, StartupError> {
         let trust_store = (!trust_keys_b.is_empty() || !extra_keys_b.is_empty())
           .then(|| {
-            let mut store = if trust_keys_b.is_empty() { TrustStore::new() } else { load_trust_store_from_paths(&trust_keys_b, Some(&base_dir_b)).map_err(StartupError::boot)? };
+            let mut store =
+              if trust_keys_b.is_empty() { TrustStore::new() } else { load_trust_store_from_paths_with_fallback(&trust_keys_b, Some(&base_dir_b), Some(&cfg_dir_b)).map_err(StartupError::boot)? };
             extra_keys_b.into_iter().try_for_each(|pk| store.insert(pk).map(|_| ()).map_err(StartupError::boot))?;
             Ok(store)
           })
@@ -455,18 +462,25 @@ impl NativeRuntime {
         Vec::new(),
       );
     });
-    let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
-      .map_err(StartupError::boot)?
-      .with_log_sink(log_sink)
-      .with_capability_ceiling(capabilities)
-      .with_allow_loopback_http(config.allow_loopback_http)
-      .with_trust_policy(if config.allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
-    if let Some(root) = validated_wasm_fs_root {
-      loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
-    }
-    if let Some(store) = trust_store {
-      loader = loader.with_trust_store(store);
-    }
+    let allow_loopback_http = config.allow_loopback_http;
+    let allow_unsigned_wasm = config.allow_unsigned_wasm;
+    let loader = tokio::task::spawn_blocking(move || -> Result<WasmPluginLoader, StartupError> {
+      let mut loader = WasmPluginLoader::new(WasmResourceLimits::from_profile(effective_profile))
+        .map_err(StartupError::boot)?
+        .with_log_sink(log_sink)
+        .with_capability_ceiling(capabilities)
+        .with_allow_loopback_http(allow_loopback_http)
+        .with_trust_policy(if allow_unsigned_wasm { WasmTrustPolicy::AllowUnsigned } else { WasmTrustPolicy::Strict });
+      if let Some(root) = validated_wasm_fs_root {
+        loader = loader.with_fs_root(root).map_err(StartupError::boot)?;
+      }
+      if let Some(store) = trust_store {
+        loader = loader.with_trust_store(store);
+      }
+      Ok(loader)
+    })
+    .await
+    .map_err(|e| StartupError::boot(format!("WASM loader init task failed: {e}")))??;
     let (env_reload, components) = (EnvReloadRegistry::new(), ComponentMap::new());
     #[cfg(feature = "template")]
     let template_services = TemplateServiceRegistry::new();
@@ -556,10 +570,22 @@ impl NativeRuntime {
 pub fn matches_env_watch_path(names: &HashSet<String>, rel: &str, is_dir: bool) -> bool {
   !is_dir && names.contains(rel)
 }
+pub async fn build_logger_async(config: &WorkerConfig) -> Result<Arc<LoggerService>, StartupError> {
+  if config.log_file.is_none() {
+    return build_logger(config);
+  }
+  let cfg = config.clone();
+  tokio::task::spawn_blocking(move || build_logger(&cfg)).await.map_err(|e| StartupError::boot(format!("logger init task failed: {e}")))?
+}
 pub async fn run_in_process_with_env(config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>) -> Result<i32, StartupError> {
+  run_in_process_with_boot_options(config, base_process_env, &[]).await
+}
+pub async fn run_in_process_with_boot_options(
+  config: WorkerConfig, base_process_env: Option<&BTreeMap<String, String>>, extra_trust_keys: &[cordis_integrity::MlDsa65PublicKey],
+) -> Result<i32, StartupError> {
   let mut signals = ShutdownSignals::new().map_err(StartupError::boot)?;
-  let svc = build_logger(&config)?;
-  let rt = NativeRuntime::boot(&config, &svc.logger("cordis"), BootOptions { base_process_env, ..Default::default() }).await?;
+  let svc = build_logger_async(&config).await?;
+  let rt = NativeRuntime::boot(&config, &svc.logger("cordis"), BootOptions { base_process_env, extra_trust_keys, ..Default::default() }).await?;
   let _ = signals.recv().await;
   rt.shutdown().await;
   Ok(0)
@@ -571,7 +597,7 @@ pub async fn run_supervised_worker(socket_path: &Path) -> Result<i32, IpcError> 
     return Ok(1);
   };
   let rt = match async {
-    let svc = build_logger(&bs.config)?;
+    let svc = build_logger_async(&bs.config).await?;
     NativeRuntime::boot(&bs.config, &svc.logger("worker"), BootOptions::default()).await
   }
   .await
@@ -812,7 +838,6 @@ pub(crate) fn tplerr(m: impl std::fmt::Display) -> CoreError {
   CoreError::custom(format!("invalid intercept.template: {m}"))
 }
 
-#[cfg(feature = "server")]
 fn reg_async<F, Fut>(map: &ComponentMap, name: &'static str, f: F)
 where
   F: Fn(Context, Arc<ConfigValue>) -> Fut + Send + Sync + 'static,

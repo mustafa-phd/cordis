@@ -185,7 +185,7 @@ mod build_dev_doctor_presets {
       run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
       std::fs::write(&wp, VALID_COMPONENT_WASM).unwrap();
       let mut ledger = IntegrityLedger::new();
-      ledger.append("plugin:init", blake3_hash(b"hello"));
+      ledger.append("plugin:init", blake3_hash(b"hello")).unwrap();
       std::fs::write(&lp, ledger.to_postcard().unwrap()).unwrap();
 
       std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
@@ -307,6 +307,8 @@ mod build_dev_doctor_presets {
       env: EnvLoadOptions { mode: Some("production".into()), ..Default::default() },
       config_overrides: vec![],
       plugins: vec![],
+      trust_keys: vec![],
+      allow_unsigned_wasm: false,
       json: false,
       watch: false,
       run: false,
@@ -324,6 +326,8 @@ mod build_dev_doctor_presets {
           env: EnvLoadOptions::default(),
           config_overrides: vec![],
           plugins: vec![],
+          trust_keys: vec![],
+          allow_unsigned_wasm: false,
           json: false,
           watch: false,
           run: false,
@@ -357,6 +361,8 @@ mod build_dev_doctor_presets {
           env: crate::common::no_env_opts(),
           config_overrides: vec![("builds.0.output".into(), "./overridden.wasm".into())],
           plugins: vec![],
+          trust_keys: vec![],
+          allow_unsigned_wasm: false,
           json: false,
           watch: false,
           run: false,
@@ -1613,6 +1619,8 @@ print("OK")
       env: crate::common::no_env_opts(),
       config_overrides: vec![],
       plugins: vec![],
+      trust_keys: vec![],
+      allow_unsigned_wasm: false,
       json: false,
       watch: true,
       run: false,
@@ -1623,5 +1631,198 @@ print("OK")
       .expect("build --watch must exit cleanly on shutdown");
     assert_eq!(code, 0);
     assert!(out_wasm.is_file());
+  }
+
+  #[tokio::test]
+  async fn hardening_target_validation_key_loader_env_scrubbing_and_build_trust_flags() {
+    use std::collections::BTreeMap;
+
+    use crate::common::sv;
+    use cordis_cli::{
+      BuildRunOptions, CheckStatus, CliAction, DoctorOptions, KeygenOptions, PluginBuildConfig, WorkerConfig, build_single_plugin_with_signing_and_env, is_dangerous_env_key, load_secret_key,
+      load_secret_key_async, parse_args, resolve_plugin_builds, resolve_wit_contract_for_world, run_doctor, run_keygen, run_wit_for_world, validate_secret_key_permissions, validate_wasm_build_target,
+    };
+    use cordis_integrity::{MlDsa65Keypair, PostcardCodec};
+    use cordis_package_wasm::{WasmPluginManifest, encode_postcard, sign_wasm_artifact};
+
+    // 1. --target Cargo flag injection & traversal rejection across validator, CLI parser, and resolver.
+    for valid in ["wasm32-wasip2", "wasm32-unknown-unknown", "wasm32-wasip1"] {
+      assert_eq!(validate_wasm_build_target(valid).unwrap(), valid);
+    }
+    for bad in ["", "--release", "-Zbuild-std", "wasm32-wasip2 --release", "wasm32/wasip2", "..", "wasm32..wasip2", "wasm32\0wasip2", " wasm32-wasip2"] {
+      assert!(validate_wasm_build_target(bad).is_err(), "expected invalid target `{bad}` to be rejected");
+      assert!(parse_args(&sv(&["build", "--target", bad]), WorkerConfig::default()).is_err(), "build --target `{bad}` must fail");
+      assert!(parse_args(&sv(&["dev", "--target", bad]), WorkerConfig::default()).is_err(), "dev --target `{bad}` must fail");
+      assert!(parse_args(&sv(&["doctor", "--target", bad]), WorkerConfig::default()).is_err(), "doctor --target `{bad}` must fail");
+    }
+    let dir = TempDir::new("hardening-wave");
+    let bad_opts = BuildRunOptions { target: "--release".into(), ..Default::default() };
+    let sample_cfg = PluginBuildConfig {
+      id: Some("p".into()),
+      source: "src".into(),
+      toolchain: None,
+      world: None,
+      sign_key: None,
+      watch: vec![],
+      watch_ignore: vec![],
+      ignore_dirs: vec![],
+      watch_extensions: vec![],
+      build: vec!["true".into()],
+      output: "p.wasm".into(),
+      artifact: None,
+    };
+    assert!(resolve_plugin_builds(dir.path(), &[sample_cfg], &bad_opts).is_err());
+
+    // 2. Symlink & permissive mode rejection on secret key loader (sync + async).
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::{PermissionsExt, symlink};
+      let (sk, pk) = (dir.path().join("k.sk"), dir.path().join("k.pk"));
+      run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+      let link = dir.path().join("k-link.sk");
+      symlink(&sk, &link).unwrap();
+      assert!(validate_secret_key_permissions(&link).is_err(), "symlink secret key must be rejected");
+      assert!(load_secret_key(&link).is_err(), "load_secret_key must reject symlinks");
+      assert!(load_secret_key_async(&link).await.is_err(), "load_secret_key_async must reject symlinks");
+
+      std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o644)).unwrap();
+      assert!(load_secret_key(&sk).unwrap_err().contains("0644"), "load_secret_key must reject 0644 mode");
+      assert!(load_secret_key_async(&sk).await.unwrap_err().contains("0644"), "load_secret_key_async must reject 0644 mode");
+      std::fs::set_permissions(&sk, std::fs::Permissions::from_mode(0o600)).unwrap();
+      assert!(load_secret_key(&sk).is_ok());
+      assert!(load_secret_key_async(&sk).await.is_ok());
+    }
+
+    // 3. Expanded dangerous env key filtering (while preserving safe CARGO_PKG_NAME).
+    for k in ["SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "CARGO", "CARGO_PROFILE_RELEASE_OPT_LEVEL", "CARGO_ALIAS_X", "RUSTUP_TOOLCHAIN"] {
+      assert!(is_dangerous_env_key(k), "{k} must be classified as dangerous");
+    }
+    assert!(!is_dangerous_env_key("CARGO_PKG_NAME"));
+
+    // 4. `cordis build` trust flags & `cordis wit --world wasi-http` parsing + export.
+    let parsed_build = parse_args(&sv(&["build", "--trust-key", "a.pk", "--trust-store", "b.store", "--allow-unsigned-wasm", "--world", "wasi-http"]), WorkerConfig::default()).unwrap();
+    match parsed_build {
+      CliAction::Build(o) => {
+        assert_eq!(o.trust_keys, vec!["a.pk".to_owned(), "b.store".to_owned()]);
+        assert!(o.allow_unsigned_wasm);
+        assert_eq!(o.build.world.as_deref(), Some("wasi-http"));
+      }
+      other => panic!("expected Build action, got {other:?}"),
+    }
+    let parsed_wit = parse_args(&sv(&["wit", "--world", "wasi-http"]), WorkerConfig::default()).unwrap();
+    assert_eq!(parsed_wit, CliAction::Wit { version: "0.2.0".into(), world: "wasi-http".into(), out_path: None });
+    let (v, wit_src) = resolve_wit_contract_for_world("0.2.0", "wasi-http").unwrap();
+    assert_eq!(v, "0.2.0");
+    assert!(wit_src.contains("package wasi:http@0.2.0;"));
+    assert!(run_wit_for_world("0.2.0", "wasi-http", None).unwrap().contains("world proxy"));
+    assert!(resolve_wit_contract_for_world("9.9.9", "wasi-http").is_err());
+
+    // 5. `--world` honored in resolve_plugin_builds & exported as CORDIS_WIT_WORLD to build command.
+    #[cfg(unix)]
+    {
+      let src_dir = dir.path().join("world-plug");
+      std::fs::create_dir_all(&src_dir).unwrap();
+      let stub = dir.path().join("stub.wasm");
+      std::fs::write(&stub, VALID_COMPONENT_WASM_A).unwrap();
+      let env_dump = dir.path().join("world.env");
+      let out_wasm = dir.path().join("world_out.wasm");
+      let cfg = PluginBuildConfig {
+        id: Some("wplug".into()),
+        source: src_dir.to_string_lossy().into(),
+        toolchain: None,
+        world: None,
+        sign_key: None,
+        watch: vec![],
+        watch_ignore: vec![],
+        ignore_dirs: vec![],
+        watch_extensions: vec![],
+        build: vec!["sh".into(), "-c".into(), format!("printf '%s' \"$CORDIS_WIT_WORLD\" > '{}' && cp '{}' '{}'", env_dump.display(), stub.display(), out_wasm.display())],
+        output: out_wasm.to_string_lossy().into(),
+        artifact: None,
+      };
+      let resolved = resolve_plugin_builds(dir.path(), &[cfg], &BuildRunOptions { world: Some("wasi-http".into()), ..Default::default() }).unwrap();
+      assert_eq!(resolved[0].world, "wasi-http");
+      build_single_plugin_with_signing_and_env(&resolved[0], None, None).await.unwrap();
+      assert_eq!(std::fs::read_to_string(&env_dump).unwrap(), "wasi-http");
+    }
+
+    // 6. `cordis doctor` accepts manifest-bound embedded signature and resolves relative --trust-key against project root fallback.
+    let proj_root = dir.path().join("doc-proj");
+    let sub_cfg_dir = proj_root.join("configs");
+    std::fs::create_dir_all(&sub_cfg_dir).unwrap();
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let pk_dir = sub_cfg_dir.join("keys");
+    std::fs::create_dir_all(&pk_dir).unwrap();
+    let pk_path = pk_dir.join("root.pk");
+    std::fs::write(&pk_path, kp.public_key().to_postcard().unwrap()).unwrap();
+    let wasm_path = sub_cfg_dir.join("bound.wasm");
+    std::fs::write(&wasm_path, VALID_COMPONENT_WASM_A).unwrap();
+    let mut manifest = WasmPluginManifest::new("bound-plug");
+    let sig_env = sign_wasm_artifact(kp.secret_key(), VALID_COMPONENT_WASM_A, Some("bound-plug".into()), Some(&manifest)).unwrap();
+    manifest = manifest.with_signature(sig_env);
+    std::fs::write(sub_cfg_dir.join("bound.wasm.postcard"), encode_postcard(&manifest).unwrap()).unwrap();
+    let cfg_path = sub_cfg_dir.join("cordis.yml");
+    std::fs::write(&cfg_path, "- id: bound-plug\n  name: ./bound.wasm\n").unwrap();
+    let report = run_doctor(
+      &DoctorOptions {
+        path: cfg_path.to_string_lossy().into(),
+        target: None,
+        extra_plugins: vec![],
+        trust_keys: vec!["keys/root.pk".into()],
+        allow_unsigned_wasm: false,
+        env: crate::common::no_env_opts(),
+        config_overrides: vec![],
+        json: false,
+      },
+      Some(&BTreeMap::new()),
+      None,
+    );
+    let pcheck = report.checks.iter().find(|c| c.name == "plugin:./bound.wasm").expect("plugin check present");
+    assert_eq!(pcheck.status, CheckStatus::Pass, "manifest-bound embedded signature must pass doctor: {pcheck:?}");
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn dev_auto_trusts_explicit_sign_key_under_strict_policy() {
+    use std::collections::BTreeMap;
+
+    use crate::common::wasm_helpers::build_static_plugin_wasm;
+    use cordis_cli::{BuildRunOptions, DevExec, DevOptions, KeygenOptions, WorkerConfig, load_cli_env_for_config, run_dev, run_keygen};
+
+    let dir = TempDir::new("dev-sign-key-autotrust");
+    let (sk, pk) = (dir.path().join("dev.sk"), dir.path().join("dev.pk"));
+    run_keygen(&KeygenOptions { out_secret: sk.to_string_lossy().into(), out_public: pk.to_string_lossy().into(), force: true }).unwrap();
+    let src_dir = dir.path().join("plug-src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let stub = dir.path().join("stub.wasm");
+    std::fs::write(&stub, build_static_plugin_wasm(&[], &[])).unwrap();
+    let out_wasm = dir.path().join("plug.wasm");
+    let cfg_path = dir.path().join("cordis.yml");
+    std::fs::write(
+      &cfg_path,
+      format!("- id: signed-dev-plug\n  name: \"./plug.wasm\"\n  source: \"{}\"\n  build: [sh, -c, \"cp '{}' '{}'\"]\n", src_dir.display(), stub.display(), out_wasm.display()),
+    )
+    .unwrap();
+
+    // Note: allow_unsigned_wasm = false and trust_keys = [] — `--sign-key` alone must auto-trust its derived public key.
+    let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), allow_unsigned_wasm: false, trust_keys: vec![], ..WorkerConfig::default() };
+    let env = load_cli_env_for_config(&cfg.path, &cfg.env, Some(&BTreeMap::new())).unwrap();
+    let dev_opts = DevOptions {
+      config: cfg,
+      build: BuildRunOptions { sign_key: Some(sk.to_string_lossy().into()), ..Default::default() },
+      plugins: vec![],
+      skip_build: false,
+      debounce_ms: 20,
+      hmr_port: 0,
+      hmr_port_explicit: false,
+      no_hmr: true,
+      env: crate::common::no_env_opts(),
+    };
+    let code = run_dev(dev_opts, DevExec { cli_env: Some(&env), ..Default::default() }, std::future::ready(()))
+      .await
+      .expect("cordis dev with --sign-key must auto-trust its derived pubkey under strict policy");
+    assert_eq!(code, 0);
+    assert!(out_wasm.is_file());
+    assert!(dir.path().join("plug.wasm.sig").is_file());
   }
 }

@@ -2356,7 +2356,7 @@ mod consolidation {
     }
   }
 
-  #[cfg(unix)]
+  #[cfg(all(unix, feature = "builder"))]
   #[tokio::test]
   async fn run_command_bounded_kills_hung_child_on_timeout_and_caps_output() {
     use cordis_cli::run_command_bounded;

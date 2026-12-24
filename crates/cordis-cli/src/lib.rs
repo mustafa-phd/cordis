@@ -41,6 +41,7 @@ mod dev;
 
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 pub const CANONICAL_CORDIS_PLUGIN_WIT: &str = include_str!("../../cordis-package-wasm/wit/plugin.wit");
+pub const CANONICAL_WASI_HTTP_PROXY_WIT: &str = include_str!("../../cordis-package-wasm/wit/wasi-http/proxy.wit");
 pub const SUPPORTED_TEMPLATE_NAMES: &str = "rust-app, wasm-plugin";
 pub const MAX_CONFIG_FILE_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_MANIFEST_FILE_BYTES: usize = 1024 * 1024;
@@ -64,6 +65,7 @@ pub const GROUP_NAME: &str = "@cordisjs/group";
 pub const WASM_POLICY_STATUS: &str = "WASM-only (native .node/.so/.dylib/.dll forbidden)";
 pub const REDACTED_VALUE: &str = "[REDACTED]";
 pub const DEFAULT_WIT_VERSION: &str = "1.0.0";
+pub const DEFAULT_WASI_HTTP_WIT_VERSION: &str = "0.2.0";
 pub const CORDIS_PLUGIN_WIT_V1_0_0: &str = CANONICAL_CORDIS_PLUGIN_WIT;
 pub const DEFAULT_MAX_FRAME_SIZE: usize = 1024 * 1024;
 pub const FRAME_HEADER_LEN: usize = 4;
@@ -85,7 +87,7 @@ pub const MAX_HMR_RELOAD_PATH_LEN: usize = 4096;
 pub const MAX_HMR_SSE_SUBSCRIBERS: usize = 64;
 pub const MAX_CMD_OUTPUT_BYTES: usize = 1024 * 1024;
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use cordis_fs::{read_bounded_bytes, read_bounded_string, read_bounded_string_async};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {

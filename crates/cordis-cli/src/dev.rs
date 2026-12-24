@@ -5,7 +5,7 @@ use crate::ensure;
 use crate::env::{CliEnvResult, EnvLoadOptions, load_cli_env_for_config};
 #[cfg(feature = "hmr")]
 use crate::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
-use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger, next_debounced_batch, run_debounced_channel_loop};
+use crate::runtime::{BootOptions, EnvWatchGuard, NativeRuntime, WatchDebouncer, build_logger_async, next_debounced_batch, run_debounced_channel_loop};
 use crate::signing::BuildRunOptions;
 #[cfg(feature = "hmr")]
 use crate::wasm_host::WasmPluginTable;
@@ -154,13 +154,31 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     specs.retain(|s| selected.contains(s.id.as_str()));
   }
   let mut extra_trust_keys = Vec::new();
-  if key.is_none() && !opts.config.allow_unsigned_wasm {
-    let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
+  if !opts.config.allow_unsigned_wasm {
+    if let Some(ref sk) = key {
+      extra_trust_keys.push(sk.public_key());
+    } else {
+      let kp = tokio::task::spawn_blocking(MlDsa65Keypair::generate)
+        .await
+        .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
+        .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
+      extra_trust_keys.push(kp.public_key().clone());
+      key = Some(Arc::new(kp.secret_key().clone()));
+    }
+    let per_plugin_key_paths: Vec<PathBuf> = specs.iter().filter_map(|s| s.sign_key_path.clone()).collect();
+    if !per_plugin_key_paths.is_empty() {
+      let pks = tokio::task::spawn_blocking(move || -> Result<Vec<_>, String> {
+        let mut out = Vec::new();
+        for p in per_plugin_key_paths {
+          out.push(crate::signing::load_secret_key(&p)?.public_key());
+        }
+        Ok(out)
+      })
       .await
-      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key task failed", e))?
-      .map_err(|e| crate::builder::bctx("generate ephemeral dev signing key", e))?;
-    extra_trust_keys.push(kp.public_key().clone());
-    key = Some(Arc::new(kp.secret_key().clone()));
+      .map_err(|e| crate::builder::bctx("load plugin signing public keys task failed", e))?
+      .map_err(crate::builder::bmsg)?;
+      extra_trust_keys.extend(pks);
+    }
   }
   let (env_map, win) = (env.loaded.env.as_map(), Duration::from_millis(opts.debounce_ms.max(10)));
   let max_wait = win.saturating_mul(4);
@@ -217,7 +235,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
       }
     }
   }
-  let svc = build_logger(&opts.config).map_err(crate::builder::bmsg)?;
+  let svc = build_logger_async(&opts.config).await.map_err(crate::builder::bmsg)?;
   let rt = NativeRuntime::boot(&opts.config, &svc.logger("cordis"), BootOptions { preloaded_env: Some(env), extra_trust_keys: &extra_trust_keys, ..Default::default() })
     .await
     .map_err(crate::builder::bmsg)?;
@@ -402,6 +420,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     shutdown.await;
   }
   task.abort();
+  let _ = task.await;
   drop(config_ws);
   #[cfg(feature = "hmr")]
   {
@@ -413,6 +432,7 @@ pub async fn run_dev(mut opts: DevOptions, exec: DevExec<'_>, shutdown: impl std
     }
   }
   rt.shutdown().await;
+  let _ = tokio::task::spawn_blocking(move || svc.flush()).await;
   Ok(0)
 }
 
@@ -522,8 +542,9 @@ pub(crate) fn collect_dirty_specs(specs: &[ResolvedPluginBuild], items: &[DevWat
 }
 
 fn plugin_build_eq(a: &ResolvedPluginBuild, b: &ResolvedPluginBuild) -> bool {
-  (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
-    == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
+  a.world == b.world
+    && (&a.id, &a.source_dir, a.toolchain, &a.sign_key_path, &a.watch_ignore, &a.ignore_dirs, &a.watch_extensions, &a.output_path, &a.artifact_path, &a.command_steps, &a.target, a.release)
+      == (&b.id, &b.source_dir, b.toolchain, &b.sign_key_path, &b.watch_ignore, &b.ignore_dirs, &b.watch_extensions, &b.output_path, &b.artifact_path, &b.command_steps, &b.target, b.release)
 }
 
 fn format_dev_readiness_banner_with_color(mode: &str, config_path: &str, hmr_status: &str, watched_plugins: usize, use_color: bool) -> String {

@@ -1,5 +1,5 @@
 use crate::ensure;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 use cordis_fs::{CapDir, has_traversal_or_abs, is_symlink_io_error, open_dir_leaf_nofollow, read_bounded_string_display, read_bounded_string_in_dir};
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -152,13 +152,13 @@ impl_err!(EnvError, |s, f| {
 pub trait FileReader {
   fn read_to_string(&self, path: &str) -> Result<String, EnvError>;
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone)]
 pub struct FsFileReader {
   base_dir: std::path::PathBuf,
   anchor: Option<std::sync::Arc<CapDir>>,
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl FsFileReader {
   pub fn new(base_dir: impl Into<std::path::PathBuf>) -> Self {
     let base_dir = base_dir.into();
@@ -166,7 +166,7 @@ impl FsFileReader {
     Self { base_dir, anchor }
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
   let d = p.display();
   match e.kind() {
@@ -175,11 +175,11 @@ fn map_env_io(e: std::io::Error, p: &std::path::Path) -> EnvError {
     _ => EnvError::Io(if e.to_string().starts_with(&format!("{d}: ")) { e.to_string() } else { format!("{d}: {e}") }),
   }
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub fn read_bounded_regular_file(target: &std::path::Path, display_path: &std::path::Path, max_bytes: usize) -> Result<String, EnvError> {
   read_bounded_string_display(target, display_path, max_bytes).map_err(|e| map_env_io(e, display_path))
 }
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 impl FileReader for FsFileReader {
   fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
     ensure(!(path.as_bytes().contains(&0)), || EnvError::PermissionDenied(format!("{path}: path contains NUL byte")))?;
@@ -618,11 +618,15 @@ pub fn load_cli_env_for_config(config_path: &str, opts: &EnvLoadOptions, penv: O
   if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), env, opts) } else { load_cli_env_with_reader(&FsFileReader::new(base_dir), env, opts) }
 }
 #[cfg(feature = "runtime")]
-const DANGEROUS_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_"];
+const DANGEROUS_ENV_PREFIXES: &[&str] = &[
+  "LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_", "CARGO_ALIAS_", "CARGO_PROFILE_", "CARGO_UNSTABLE_",
+  "CARGO_CONFIG_", "CARGO_INSTALL_",
+];
 #[cfg(feature = "runtime")]
 const DANGEROUS_ENV_EXACT: &[&str] = &[
-  "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME",
-  "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
+  "PATH", "IFS", "ENV", "BASH_ENV", "ZDOTDIR", "GCONV_PATH", "LOCPATH", "HOSTALIASES", "RESOLV_HOST_CONF", "TMPDIR", "WASI_SDK_PATH", "RUSTFLAGS", "RUSTUP_TOOLCHAIN", "CARGO",
+  "CARGO_ENCODED_RUSTFLAGS", "CARGO_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "CURL_CA_BUNDLE", "REQUESTS_CA_BUNDLE", "NODE_EXTRA_CA_CERTS", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE",
+  "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
 ];
 #[cfg(feature = "runtime")]
 static DANGEROUS_ENV_EXACT_SET: std::sync::LazyLock<std::collections::HashSet<&'static str>> = std::sync::LazyLock::new(|| DANGEROUS_ENV_EXACT.iter().copied().collect());
