@@ -883,3 +883,150 @@ async fn server_bridge_calls_stream_close_on_host_abort_but_not_guest_eof() {
   assert_eq!(run_mode("rpc_err").await, 1, "RPC error during stream_chunk must trigger stream_close on drop");
   assert_eq!(run_mode("guest_eof").await, 0, "clean guest EOF must not trigger redundant stream_close");
 }
+
+#[cfg(feature = "server")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_streaming() {
+  use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
+  use cordis_package_wasm::{HttpResponseEnvelope, HttpStreamRouteResponse, RegisterRouteRequest, SERVICE_SERVER, WasmPluginConfig, WasmPluginLoader, WasmTrustPolicy};
+  use cordis_server::{Server, ServerConfig};
+
+  fn wat_bytes(b: &[u8]) -> String {
+    b.iter().map(|x| format!("\\{x:02x}")).collect()
+  }
+
+  async fn run_multi_header(streaming: bool) -> String {
+    let reg_method = if streaming { "register_streaming_route" } else { "register_route" };
+    let reg_payload = encode_postcard(&RegisterRouteRequest { method: "GET".into(), path: "/cookies".into(), event_name: "on_req".into() }).unwrap();
+    let headers = vec![
+      ("set-cookie".to_owned(), "a=1; Path=/".to_owned()),
+      ("set-cookie".to_owned(), "b=2; HttpOnly".to_owned()),
+      ("x-custom".to_owned(), "v1".to_owned()),
+      ("x-custom".to_owned(), "v2".to_owned()),
+    ];
+    let resp_bytes = if streaming {
+      encode_postcard(&HttpStreamRouteResponse { status: 200, status_text: "OK".into(), headers, stream_id: 1, initial_chunk: b"ok".to_vec(), eof: true }).unwrap()
+    } else {
+      encode_postcard(&HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers, body: b"ok".to_vec() }).unwrap()
+    };
+
+    let reg_off = 1024usize;
+    let resp_off = (reg_off + reg_payload.len() + 64) & !15;
+    let heap_start = (resp_off + resp_bytes.len() + 64) & !15;
+    let init_pages = (heap_start + 65536).div_ceil(65536);
+
+    let wat = format!(
+      r#"
+(component
+  (import "cordis:plugin/host@1.0.0" (instance $host
+    (export "call" (func $call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))))
+  ))
+  (core module $mem_mod
+    (memory (export "memory") {init_pages})
+    (global $bump (mut i32) (i32.const {heap_start}))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+  (alias export $host "call" (func $host_call))
+  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))
+
+  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+    (import "host" "call" (func $call (param i32 i32 i32 i32 i32 i32 i32)))
+
+    (data (i32.const 512) "server")
+    (data (i32.const 520) "{reg_method}")
+    (data (i32.const {reg_off}) "{reg_hex}")
+    (data (i32.const {resp_off}) "{resp_hex}")
+
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 6) (i32.const 520) (i32.const {reg_method_len}) (i32.const {reg_off}) (i32.const {reg_len}) (i32.const 128))
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store8 (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const {resp_off}))
+      (i32.store (i32.const 264) (i32.const {resp_len}))
+      (i32.const 256)
+    )
+    (func (export "dispose"))
+  )
+
+  (core instance $impl (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+    (with "host" (instance (export "call" (func $host_call_lower))))
+  ))
+  (func $apply_l (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl "apply") (memory $mem) (realloc $realloc)))
+  (func $on_event_l (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl "on-event") (memory $mem) (realloc $realloc)))
+  (func $on_call_l (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl "on-call") (memory $mem) (realloc $realloc)))
+  (func $dispose_l (canon lift (core func $impl "dispose")))
+  (instance $guest
+    (export "apply" (func $apply_l))
+    (export "on-event" (func $on_event_l))
+    (export "on-call" (func $on_call_l))
+    (export "dispose" (func $dispose_l))
+  )
+  (export "cordis:plugin/guest@1.0.0" (instance $guest))
+)
+"#,
+      init_pages = init_pages,
+      heap_start = heap_start,
+      reg_method = reg_method,
+      reg_method_len = reg_method.len(),
+      reg_off = reg_off,
+      reg_hex = wat_bytes(&reg_payload),
+      reg_len = reg_payload.len(),
+      resp_off = resp_off,
+      resp_hex = wat_bytes(&resp_bytes),
+      resp_len = resp_bytes.len(),
+    );
+
+    let wasm_bytes = wat::parse_str(&wat).expect("parse multi-header WAT");
+    let ctx = Context::new();
+    let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, ..ServerConfig::default() }).await.expect("start server");
+    let port = server.port();
+
+    let registry = ServerRouteRegistry::new();
+    registry.attach_http_bridge(WasmHttpBridge::new(server.clone())).unwrap();
+    ctx.provide_named(SERVICE_SERVER, Arc::new(server_rpc_service(registry.clone()))).unwrap();
+
+    let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject([SERVICE_SERVER]);
+    let compiled = loader.compile_bytes_async("multi-header-test", wasm_bytes).await.unwrap();
+    let component = loader.into_component(compiled, cordis_core::Inject::from([SERVICE_SERVER]));
+    let fiber = ctx.components().use_component_with(component, Arc::new(WasmPluginConfig::default()), cordis_core::FiberOptions::default()).unwrap();
+    fiber.settle().await;
+
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    stream.write_all(format!("GET /cookies HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = stream.read_to_end(&mut raw).await;
+
+    let _ = fiber.dispose().await;
+    registry.detach_http_bridge();
+    let _ = server.close().await;
+    String::from_utf8(raw).unwrap()
+  }
+
+  for (label, streaming) in [("buffered", false), ("streaming", true)] {
+    let raw = run_multi_header(streaming).await;
+    let head = raw.split("\r\n\r\n").next().unwrap_or("");
+    let lower = head.to_ascii_lowercase();
+    assert!(lower.contains("set-cookie: a=1; path=/"), "{label}: missing first set-cookie in:\n{head}");
+    assert!(lower.contains("set-cookie: b=2; httponly"), "{label}: missing second set-cookie in:\n{head}");
+    assert!(lower.contains("x-custom: v1") && lower.contains("x-custom: v2"), "{label}: missing multi-value x-custom in:\n{head}");
+  }
+}

@@ -1084,7 +1084,7 @@ mod build_impl {
   //! Polyglot WASM plugin builder, source-watch filtering (`GlobMatcher` + `load_workspace_manifests`),
   //! atomic artifact staging, and `cordis dev` loop sharing `WatchDebouncer`.
 
-  use std::collections::{BTreeMap, HashSet, VecDeque};
+  use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
   use std::fmt;
   use std::path::{Path, PathBuf};
   use std::sync::Arc;
@@ -1460,7 +1460,27 @@ mod build_impl {
     Ok(WatchFilter::Predicate(Arc::new(move |rel: &str, _| matches_source_watch_path_with_filters(rel, tc, &extra_ext, &extra_ignore, m.as_ref()))))
   }
 
-  fn collect_local_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+  fn collect_override_path_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &toml::Table, pfx: &str| {
+      for (n, v) in t {
+        if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
+          out.push((format!("{pfx} `{n}`"), dp.to_string()));
+        }
+      }
+    };
+    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
+      for (src, v) in patches {
+        if let Some(t) = v.as_table() {
+          push(t, &format!("patch.{src}"));
+        }
+      }
+    }
+    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
+      push(t, "replace");
+    }
+  }
+
+  fn collect_local_path_deps(parsed: &toml::Value, include_workspace_deps: bool, out: &mut Vec<(String, String)>) {
     let mut push = |t: &toml::Table, pfx: &str| {
       for (n, v) in t {
         if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
@@ -1474,7 +1494,7 @@ mod build_impl {
         push(t, s);
       }
     }
-    if let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
+    if include_workspace_deps && let Some(t) = tget(parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
       push(t, "workspace.dependencies");
     }
     if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
@@ -1486,15 +1506,31 @@ mod build_impl {
         }
       }
     }
-    if let Some(patches) = parsed.get("patch").and_then(toml::Value::as_table) {
-      for (src, v) in patches {
-        if let Some(t) = v.as_table() {
-          push(t, &format!("patch.{src}"));
+    collect_override_path_deps(parsed, out);
+  }
+
+  fn collect_workspace_inherited_deps(parsed: &toml::Value, out: &mut Vec<(String, String)>) {
+    let mut push = |t: &toml::Table, pfx: &str| {
+      for (n, v) in t {
+        if v.get("workspace").and_then(toml::Value::as_bool) == Some(true) {
+          out.push((format!("{pfx} `{n}`"), n.clone()));
         }
       }
+    };
+    let secs = ["dependencies", "dev-dependencies", "build-dependencies"];
+    for s in secs {
+      if let Some(t) = parsed.get(s).and_then(toml::Value::as_table) {
+        push(t, s);
+      }
     }
-    if let Some(t) = parsed.get("replace").and_then(toml::Value::as_table) {
-      push(t, "replace");
+    if let Some(targets) = parsed.get("target").and_then(toml::Value::as_table) {
+      for (cfg, v) in targets {
+        for s in secs {
+          if let Some(t) = v.get(s).and_then(toml::Value::as_table) {
+            push(t, &format!("target.{cfg}.{s}"));
+          }
+        }
+      }
     }
   }
 
@@ -1580,7 +1616,7 @@ mod build_impl {
     Ok(dirs)
   }
 
-  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<PathBuf> {
+  fn find_enclosing_workspace_root(root: &Path, home: Option<&Path>, pol: &impl Fn(String) -> BuildError) -> Option<(PathBuf, toml::Value)> {
     let root_manifest = canonicalize_under_canon_root(root, &root.join("Cargo.toml"), true).ok()?;
     let root_text = crate::cli::env::io::read_bounded_string_nofollow(&root_manifest, crate::cli::env::io::MAX_CONFIG_FILE_BYTES).ok()?;
     let root_parsed: toml::Value = toml::from_str(&root_text).ok()?;
@@ -1614,7 +1650,7 @@ mod build_impl {
         return None;
       };
       if member_dirs.iter().any(|md| canonicalize_under_canon_root(anc, md, true).ok().as_deref() == Some(root)) {
-        return Some(anc.to_path_buf());
+        return Some((anc.to_path_buf(), parsed));
       }
       return None;
     }
@@ -1672,7 +1708,7 @@ mod build_impl {
       check_no_cargo_config(anc, &format!("ancestor `{}`", anc.display()), &pol)?;
     }
     let enclosing_ws = find_enclosing_workspace_root(&root, home.as_deref(), &pol);
-    let confinement_root = enclosing_ws.as_deref().unwrap_or(&root);
+    let confinement_root = enclosing_ws.as_ref().map_or(root.as_path(), |(p, _)| p.as_path());
     let scope_label = if enclosing_ws.is_some() { "workspace root" } else { "plugin root" };
     let inside = |base: &Path, t: &Path, lbl: &str, root_lbl: &str| -> Result<PathBuf> {
       canonicalize_under_canon_root(base, t, true).map_err(|e| match e {
@@ -1682,6 +1718,22 @@ mod build_impl {
     };
     let mut allowed_sdk_ws: Option<PathBuf> = None;
     let (mut visited, mut queue) = (HashSet::new(), VecDeque::from([root.clone()]));
+    let mut ws_path_deps: HashMap<String, String> = HashMap::new();
+    if let Some((ref ws_root, ref ws_parsed)) = enclosing_ws {
+      let mut ws_overrides = Vec::new();
+      collect_override_path_deps(ws_parsed, &mut ws_overrides);
+      for (dlbl, dp) in ws_overrides {
+        let c = inside(confinement_root, &ws_root.join(&dp), &format!("workspace {dlbl}"), scope_label)?;
+        queue.push_back(c);
+      }
+      if let Some(t) = tget(ws_parsed, "workspace", "dependencies").and_then(toml::Value::as_table) {
+        for (n, v) in t {
+          if let Some(dp) = v.get("path").and_then(toml::Value::as_str) {
+            ws_path_deps.insert(n.clone(), dp.to_string());
+          }
+        }
+      }
+    }
     while let Some(cdir) = queue.pop_front() {
       if !visited.insert(cdir.clone()) {
         continue;
@@ -1722,7 +1774,9 @@ mod build_impl {
       if tget(&parsed, "lib", "proc-macro").and_then(toml::Value::as_bool) == Some(true) || tget(&parsed, "lib", "proc_macro").and_then(toml::Value::as_bool) == Some(true) {
         return Err(pol(format!("proc-macro crates are forbidden in {lbl}")));
       }
-      if let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array) {
+      if cdir == root
+        && let Some(members) = tget(&parsed, "workspace", "members").and_then(toml::Value::as_array)
+      {
         let pats: Vec<String> = members
           .iter()
           .map(|v| {
@@ -1740,7 +1794,7 @@ mod build_impl {
         }
       }
       let mut deps = Vec::new();
-      collect_local_path_deps(&parsed, &mut deps);
+      collect_local_path_deps(&parsed, cdir == root, &mut deps);
       for (dlbl, dp) in deps {
         let dep_joined = cdir.join(&dp);
         let c = match canonicalize_under_canon_root(&active_confinement, &dep_joined, true) {
@@ -1759,6 +1813,18 @@ mod build_impl {
         };
         if !visited.contains(&c) {
           queue.push_back(c);
+        }
+      }
+      if active_confinement == confinement_root && !ws_path_deps.is_empty() {
+        let mut ws_inherited = Vec::new();
+        collect_workspace_inherited_deps(&parsed, &mut ws_inherited);
+        for (dlbl, dep_key) in ws_inherited {
+          if let Some(dp) = ws_path_deps.get(&dep_key) {
+            let c = inside(confinement_root, &confinement_root.join(dp), &format!("{dlbl} (workspace.dependencies)"), scope_label)?;
+            if !visited.contains(&c) {
+              queue.push_back(c);
+            }
+          }
         }
       }
     }
