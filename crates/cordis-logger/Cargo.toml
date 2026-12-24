@@ -20,10 +20,7 @@ serde = { workspace = true, features = ["rc"] }
 serde_json = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-tokio = { workspace = true, default-features = false, features = ["sync"] }
-
-[target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+cordis-integrity = { path = "../cordis-integrity", default-features = false, features = ["safe-open"] }
 
 [lints]
 workspace = true

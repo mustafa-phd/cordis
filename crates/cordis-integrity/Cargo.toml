@@ -11,7 +11,8 @@ repository.workspace = true
 default = ["std", "hash"]
 std = []
 hash = ["dep:blake3"]
-pqc = ["std", "hash", "dep:fips204", "dep:zeroize"]
+safe-open = ["std", "dep:cap-std", "dep:libc"]
+pqc = ["std", "hash", "safe-open", "dep:fips204", "dep:zeroize"]
 ledger = ["std", "hash"]
 
 [dependencies]
@@ -22,7 +23,11 @@ serde = { workspace = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+cap-std = { workspace = true, optional = true }
 fips204 = { workspace = true, features = ["default-rng"], optional = true }
+
+[target.'cfg(all(not(target_arch = "wasm32"), unix))'.dependencies]
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }

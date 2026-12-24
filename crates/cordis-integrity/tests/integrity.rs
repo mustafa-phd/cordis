@@ -810,22 +810,22 @@ fn postcard_codec_round_trip_and_rejects_trailing_bytes() {
 
 #[test]
 fn hex_codecs_encode_and_decode_strictly() {
-  use cordis_integrity::codec::{HexDecodeError, decode_hex_array, decode_hex_bytes, encode_hex_lower};
+  use cordis_integrity::codec::{decode_hex_array, decode_hex_bytes, encode_hex_lower};
   assert_eq!(encode_hex_lower(&[]), "");
   assert_eq!(encode_hex_lower(&[0x00, 0x0a, 0xde, 0xad, 0xff]), "000adeadff");
   assert_eq!(decode_hex_bytes("").unwrap(), Vec::<u8>::new());
   assert_eq!(decode_hex_bytes("000aDEadFF").unwrap(), vec![0x00, 0x0a, 0xde, 0xad, 0xff]);
-  assert_eq!(decode_hex_bytes("abc"), Err(HexDecodeError::OddLength { actual: 3 }));
-  assert_eq!(decode_hex_bytes("0aZZ"), Err(HexDecodeError::InvalidByte { offset: 2, byte: b'Z' }));
+  assert!(decode_hex_bytes("abc").unwrap_err().contains("even"));
+  assert!(decode_hex_bytes("0aZZ").unwrap_err().contains("offset 2"));
   let digest_bytes = [0xab; 32];
   let digest_hex = encode_hex_lower(&digest_bytes);
   assert_eq!(digest_hex.len(), 64);
   assert_eq!(decode_hex_array::<32>(&digest_hex).unwrap(), digest_bytes);
   assert_eq!(decode_hex_array::<32>(&digest_hex.to_uppercase()).unwrap(), digest_bytes);
-  assert_eq!(decode_hex_array::<32>("deadbeef"), Err(HexDecodeError::InvalidLength { expected: 64, actual: 8 }));
+  assert!(decode_hex_array::<32>("deadbeef").unwrap_err().contains("expected 64"));
   let mut bad_hex = digest_hex;
   bad_hex.replace_range(5..6, "g");
-  assert_eq!(decode_hex_array::<32>(&bad_hex), Err(HexDecodeError::InvalidByte { offset: 5, byte: b'g' }));
+  assert!(decode_hex_array::<32>(&bad_hex).unwrap_err().contains("offset 5"));
 }
 
 #[test]
@@ -987,18 +987,7 @@ fn ml_dsa_65_verify_rejects_oversized_context_lengths() {
 
 #[cfg(feature = "pqc")]
 #[test]
-fn versioned_postcard_helpers_and_sidecar_path() {
-  #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-  struct VersionedItem {
-    version: u16,
-    name: String,
-  }
-
-  let item = VersionedItem { version: 1, name: "cordis".into() };
-  let wire = encode_postcard(&item).unwrap();
-  assert_eq!(decode_versioned_postcard::<VersionedItem>(&wire, 1, |i| i.version, "item").unwrap(), item);
-  assert!(matches!(decode_versioned_postcard::<VersionedItem>(&wire, 2, |i| i.version, "item"), Err(IntegrityError::Serialization(_))));
-  assert!(matches!(decode_versioned_postcard_with_max_bytes::<VersionedItem>(&wire, wire.len() - 1, 1, |i| i.version, "item"), Err(IntegrityError::LimitExceeded { kind: "postcard bytes", .. })));
+fn sidecar_path_helper_appends_extension() {
   assert_eq!(sidecar_path_for(std::path::Path::new("dir/app.wasm"), "sig"), std::path::PathBuf::from("dir/app.wasm.sig"));
 }
 
@@ -1350,29 +1339,25 @@ fn signed_envelope_ref_and_checkpoint_zero_clone_encode_and_verify() {
   ledger.append("commit", blake3_hash(b"one"));
   let checkpoint = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint");
 
-  // Borrowed SignedEnvelopeRef matches owned SignedEnvelope and LedgerCheckpoint wire bytes byte-for-byte.
-  let env_ref = SignedEnvelopeRef { version: checkpoint.version, key_id: &checkpoint.key_id, body: (checkpoint.entry_count, &checkpoint.head_hash), signature: &checkpoint.signature };
-  let ref_wire = env_ref.to_postcard().expect("encode SignedEnvelopeRef");
+  // LedgerCheckpoint wire bytes match owned SignedEnvelope byte-for-byte.
   let cp_wire = checkpoint.to_postcard().expect("encode LedgerCheckpoint");
   let owned_env: SignedEnvelope<(u64, Blake3Hash)> = decode_postcard(&cp_wire).expect("decode owned SignedEnvelope");
   let owned_wire = owned_env.to_postcard().expect("encode owned SignedEnvelope");
-  assert_eq!(ref_wire, cp_wire);
   assert_eq!(cp_wire, owned_wire);
-  assert_eq!(owned_env.as_ref().to_postcard().expect("encode owned.as_ref()"), owned_wire);
 
-  // Valid verification via LedgerCheckpoint and SignedEnvelopeRef.
+  // Valid verification via LedgerCheckpoint and SignedEnvelope.
   assert!(checkpoint.verify_signature(kp.public_key()).is_ok());
   assert!(checkpoint.verify_signature_with_trust_store(&store).is_ok());
   assert!(
-    env_ref
-      .verify_signature(LEDGER_CHECKPOINT_VERSION, kp.public_key(), |v, k, &(n, head)| LedgerCheckpoint::signing_payload(v, n, head, k), b"cordis:integrity:ledger-checkpoint:v1", "ledger checkpoint",)
+    owned_env
+      .verify_signature(LEDGER_CHECKPOINT_VERSION, kp.public_key(), |v, k, (n, head)| LedgerCheckpoint::signing_payload(v, *n, head, k), b"cordis:integrity:ledger-checkpoint:v1", "ledger checkpoint",)
       .is_ok()
   );
   assert_eq!(
-    env_ref.verify_with_trust_store(
+    owned_env.verify_with_trust_store(
       LEDGER_CHECKPOINT_VERSION,
       &store,
-      |v, k, &(n, head)| LedgerCheckpoint::signing_payload(v, n, head, k),
+      |v, k, (n, head)| LedgerCheckpoint::signing_payload(v, *n, head, k),
       b"cordis:integrity:ledger-checkpoint:v1",
       "ledger checkpoint",
     ),
@@ -1615,24 +1600,11 @@ fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
   let oversized_buf = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
   assert_eq!(TrustStore::from_postcard(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 }));
 
-  // 4. Write-side caps on try_revoke / try_extend_from stay consistent with decode caps, while local revoke is lossless.
+  // 4. Local revoke is lossless even at capacity: removes active key, records revocation, and blocks re-insertion.
   let mut store = exact_store;
-  let extra_hash = blake3_hash(b"one-past-revocation-cap");
-  assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
-  // Idempotent try_revoke of already-revoked hash succeeds.
-  assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
-  // try_revoke at capacity is atomic: active key remains trusted when LimitExceeded is returned.
   let kp_id = kp.public_key().key_id();
   store.insert(kp.public_key().clone()).unwrap();
   assert!(store.contains(&kp_id));
-  assert_eq!(store.try_revoke(kp_id), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
-  assert!(store.contains(&kp_id));
-  // try_extend_from rejects without mutating self when merged revocations would exceed cap.
-  let mut other = TrustStore::new();
-  other.try_revoke(extra_hash).unwrap();
-  assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
-  assert!(!store.is_revoked(&extra_hash));
-  // Local revoke is lossless even at capacity: removes active key, records revocation, and blocks re-insertion.
   assert!(store.revoke(kp_id));
   assert!(!store.contains(&kp_id));
   assert!(store.is_revoked(&kp_id));
@@ -2465,27 +2437,17 @@ fn signed_envelope_verify_with_trust_store_at_enforces_validity_windows() {
   let mut store = TrustStore::new();
   let id_active = store.insert_with_window(kp_active.public_key().clone(), Some(10_000), Some(20_000)).unwrap();
   let env = SignedEnvelope::sign_deterministic(kp_active.secret_key(), 1, "release-artifact".to_owned(), env_digest, env_ctx).unwrap();
-  let env_ref = SignedEnvelopeRef { version: env.version, key_id: &env.key_id, body: &env.body, signature: &env.signature };
 
-  // Active window and inclusive boundaries succeed for both SignedEnvelope and SignedEnvelopeRef.
+  // Active window and inclusive boundaries succeed for SignedEnvelope.
   for now in [10_000, 15_000, 20_000] {
     assert_eq!(env.verify_with_trust_store_at(1, &store, now, env_digest, env_ctx, "test envelope"), Ok(id_active));
-    assert_eq!(env_ref.verify_with_trust_store_at(1, &store, now, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"), Ok(id_active));
   }
 
   // Before not_before -> NotYetValid.
   assert_eq!(env.verify_with_trust_store_at(1, &store, 9_999, env_digest, env_ctx, "test envelope"), Err(IntegrityError::NotYetValid { key_id: id_active, not_before: 10_000, now: 9_999 }));
-  assert_eq!(
-    env_ref.verify_with_trust_store_at(1, &store, 9_999, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"),
-    Err(IntegrityError::NotYetValid { key_id: id_active, not_before: 10_000, now: 9_999 })
-  );
 
   // After expires_at -> Expired.
   assert_eq!(env.verify_with_trust_store_at(1, &store, 20_001, env_digest, env_ctx, "test envelope"), Err(IntegrityError::Expired { key_id: id_active, expires_at: 20_000, now: 20_001 }));
-  assert_eq!(
-    env_ref.verify_with_trust_store_at(1, &store, 20_001, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"),
-    Err(IntegrityError::Expired { key_id: id_active, expires_at: 20_000, now: 20_001 })
-  );
 
   // Tampered signature still fails inside the active window.
   let mut bad_sig_env = env.clone();
@@ -2562,11 +2524,8 @@ fn trust_store_digest_and_postcard_window_roundtrip_and_legacy_compat() {
 
   // 3. Merging stores preserves validity windows.
   let mut merged = TrustStore::new();
-  merged.try_extend_from(restored.clone()).unwrap();
-  assert_eq!(merged, restored);
-  let mut merged_infallible = TrustStore::new();
-  merged_infallible.extend_from(restored);
-  assert_eq!(merged_infallible, s_ab);
+  merged.extend_from(restored);
+  assert_eq!(merged, s_ab);
 
   // 4. Inverted window and mismatched window counts in postcard wire payload are rejected on both from_postcard and Deserialize.
   let inverted_wire = encode_postcard(&(vec![kp1.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(500u64), Some(499u64))])).unwrap();
@@ -2609,4 +2568,142 @@ fn trust_store_digest_and_postcard_window_roundtrip_and_legacy_compat() {
     TrustStore::from_postcard(&legacy_over_revoked),
     Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count })
   );
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_verify_with_trust_store_at_enforces_validity_windows() {
+  let kp_windowed = MlDsa65Keypair::from_seed(&[0xd1u8; ML_DSA_65_SEED_LEN]);
+  let kp_unbounded = MlDsa65Keypair::from_seed(&[0xd2u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0xd3u8; ML_DSA_65_SEED_LEN]);
+  let id_windowed = kp_windowed.public_key().key_id();
+  let id_unknown = kp_unknown.public_key().key_id();
+
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp_windowed.public_key().clone(), Some(1_000), Some(2_000)).unwrap();
+  store.insert(kp_unbounded.public_key().clone()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"entry-0"));
+  ledger.append("commit", blake3_hash(b"entry-1"));
+
+  let cp_windowed = ledger.sign_checkpoint_deterministic(kp_windowed.secret_key()).unwrap();
+  let cp_unbounded = ledger.sign_checkpoint_deterministic(kp_unbounded.secret_key()).unwrap();
+  let cp_unknown = ledger.sign_checkpoint_deterministic(kp_unknown.secret_key()).unwrap();
+
+  // Active window and inclusive boundaries succeed for both LedgerCheckpoint and IntegrityLedger.
+  for now in [1_000, 1_500, 2_000] {
+    assert_eq!(cp_windowed.verify_signature_with_trust_store_at(&store, now), Ok(()));
+    assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_windowed, &store, now), Ok(()));
+  }
+
+  // Before not_before -> NotYetValid.
+  assert_eq!(cp_windowed.verify_signature_with_trust_store_at(&store, 999), Err(IntegrityError::NotYetValid { key_id: id_windowed, not_before: 1_000, now: 999 }));
+  assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_windowed, &store, 999), Err(IntegrityError::NotYetValid { key_id: id_windowed, not_before: 1_000, now: 999 }));
+
+  // After expires_at -> Expired.
+  assert_eq!(cp_windowed.verify_signature_with_trust_store_at(&store, 2_001), Err(IntegrityError::Expired { key_id: id_windowed, expires_at: 2_000, now: 2_001 }));
+  assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_windowed, &store, 2_001), Err(IntegrityError::Expired { key_id: id_windowed, expires_at: 2_000, now: 2_001 }));
+
+  // Unbounded key succeeds at any timestamp.
+  for now in [0, 1_500, u64::MAX] {
+    assert_eq!(cp_unbounded.verify_signature_with_trust_store_at(&store, now), Ok(()));
+    assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_unbounded, &store, now), Ok(()));
+  }
+
+  // Unknown key fails with UntrustedKey.
+  assert_eq!(cp_unknown.verify_signature_with_trust_store_at(&store, 1_500), Err(IntegrityError::UntrustedKey(id_unknown)));
+  assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_unknown, &store, 1_500), Err(IntegrityError::UntrustedKey(id_unknown)));
+
+  // RevokedKey takes precedence over time bounds (even outside the validity window).
+  store.revoke(id_windowed);
+  for now in [0, 999, 1_500, 2_001] {
+    assert_eq!(cp_windowed.verify_signature_with_trust_store_at(&store, now), Err(IntegrityError::RevokedKey(id_windowed)));
+    assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&cp_windowed, &store, now), Err(IntegrityError::RevokedKey(id_windowed)));
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_validity_window_and_duplicate_wire_rejection() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0xe1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xe2u8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0xe3u8; ML_DSA_65_SEED_LEN]);
+  let id1 = kp1.public_key().key_id();
+  let id2 = kp2.public_key().key_id();
+  let id3 = kp3.public_key().key_id();
+
+  // 1. TrustStore::validity_window returns expected windows for active, unbounded, revoked, and unknown keys.
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp1.public_key().clone(), Some(100), Some(500)).unwrap();
+  store.insert(kp2.public_key().clone()).unwrap();
+  assert_eq!(store.validity_window(&id1), Some((Some(100), Some(500))));
+  assert_eq!(store.validity_window(&id2), Some((None, None)));
+  assert_eq!(store.validity_window(&id3), None);
+  store.revoke(id1);
+  assert_eq!(store.validity_window(&id1), None);
+
+  // 2. Duplicate active key_id in postcard wire payload is rejected on both from_postcard and Deserialize.
+  let dup_wire_v2 = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(100u64), Some(200u64)), (Some(300u64), Some(400u64))])).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&dup_wire_v2), Err(IntegrityError::InvalidKey(_))));
+  assert!(decode_postcard::<TrustStore>(&dup_wire_v2).is_err());
+
+  // 3. Duplicate key_id in legacy 2-tuple format is also rejected.
+  let dup_legacy = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&dup_legacy), Err(IntegrityError::InvalidKey(_))));
+
+  // 4. Duplicate key_id where key is also revoked is rejected (duplicate check runs before revocation skip).
+  let dup_revoked = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], vec![id1], vec![(None::<u64>, None::<u64>), (None::<u64>, None::<u64>)])).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&dup_revoked), Err(IntegrityError::InvalidKey(_))));
+}
+
+#[cfg(all(feature = "pqc", feature = "safe-open", not(target_arch = "wasm32")))]
+#[test]
+fn trust_store_load_from_path_supports_large_bundle_and_rejects_symlinks() {
+  use std::fs;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  assert_eq!(TrustStore::DEFAULT_MAX_TRUST_STORE_FILE_BYTES, DEFAULT_MAX_POSTCARD_BYTES);
+
+  let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-large-trust-{nanos}-{}", std::process::id()));
+  fs::create_dir_all(&root).unwrap();
+
+  // Build a trust store bundle > 64 KiB (40 ML-DSA-65 keys ≈ 78 KiB).
+  let mut large_store = TrustStore::new();
+  for i in 0u8..40 {
+    let mut seed = [0u8; ML_DSA_65_SEED_LEN];
+    seed[0] = i;
+    seed[1] = 0xAA;
+    let kp = MlDsa65Keypair::from_seed(&seed);
+    large_store.insert_with_window(kp.public_key().clone(), Some(u64::from(i) * 10), Some(10_000 + u64::from(i))).unwrap();
+  }
+  let bundle_bytes = large_store.to_postcard().unwrap();
+  assert!(bundle_bytes.len() > 64 * 1024, "bundle must exceed legacy 64 KiB cap (actual: {})", bundle_bytes.len());
+  let bundle_path = root.join("large.trust");
+  fs::write(&bundle_path, &bundle_bytes).unwrap();
+
+  let loaded = TrustStore::load_from_path(&bundle_path).expect("load >64 KiB trust store bundle");
+  assert_eq!(loaded, large_store);
+
+  // Reject symlinked ancestor directory and symlinked entry inside a directory.
+  #[cfg(unix)]
+  {
+    let real_dir = root.join("real_dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("bundle.trust"), &bundle_bytes).unwrap();
+
+    let sym_parent = root.join("sym_parent");
+    std::os::unix::fs::symlink(&real_dir, &sym_parent).unwrap();
+    let err = TrustStore::load_from_path(&sym_parent.join("bundle.trust")).unwrap_err();
+    assert!(matches!(err, IntegrityError::Io { .. }), "expected Io error for symlinked ancestor, got {err:?}");
+
+    let dir_with_sym = root.join("dir_with_sym");
+    fs::create_dir_all(&dir_with_sym).unwrap();
+    std::os::unix::fs::symlink(&bundle_path, dir_with_sym.join("linked.trust.postcard")).unwrap();
+    let err_entry = TrustStore::load_from_path(&dir_with_sym).unwrap_err();
+    assert!(matches!(err_entry, IntegrityError::Io { .. }), "expected Io error for symlinked file in dir, got {err_entry:?}");
+  }
+
+  let _ = fs::remove_dir_all(&root);
 }

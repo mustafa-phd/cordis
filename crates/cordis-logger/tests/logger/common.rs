@@ -59,9 +59,6 @@ impl RecordingExporter {
   pub fn len(&self) -> usize {
     self.records.lock().unwrap().len()
   }
-  pub fn is_empty(&self) -> bool {
-    self.records.lock().unwrap().is_empty()
-  }
   pub fn error_report_count(&self) -> usize {
     self.records.lock().unwrap().iter().filter(|m| m.name.as_ref() == "logger" && m.kind == LoggerType::Error).count()
   }
@@ -171,12 +168,6 @@ pub fn make_message(sn: u64, ts: u64, name: &str, kind: LoggerType, text: &str) 
     LoggerType::Trace => LoggerLevel::Trace.as_u8(),
   };
   Message { sn, ts, name: Arc::from(name), kind, level, args: vec![LogValue::from(text)], bindings: Arc::new(BTreeMap::new()) }
-}
-
-pub fn assert_ordered_sn(msgs: &[Message]) {
-  for w in msgs.windows(2) {
-    assert!(w[0].sn < w[1].sn, "messages must be strictly ordered by sn: {} >= {}", w[0].sn, w[1].sn);
-  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
