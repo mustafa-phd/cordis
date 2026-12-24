@@ -24,15 +24,12 @@ mod unit {
     fn network_error_display_and_postcard_preserve_sanitized_url() {
       let io_err = std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "connection refused");
       let err = HttpError::network("GET", "https://bob:topsecret@api.example.com/v1", "connection refused", Some(Arc::new(io_err)));
-
       assert_eq!(err.code(), Some(HttpErrorCode::NetworkError));
       assert_eq!(err.url(), Some("https://api.example.com/v1"));
-
       let display = err.to_string();
       assert!(display.contains("https://api.example.com/v1"));
       assert!(!display.contains("bob"));
       assert!(!display.contains("topsecret"));
-
       let bytes = to_postcard_bytes(err.meta()).unwrap();
       let decoded: HttpErrorMeta = from_postcard_bytes(&bytes).unwrap();
       assert_eq!(&decoded, err.meta());
@@ -57,7 +54,6 @@ mod unit {
         let actual = [err.is_timeout(), err.is_status(), err.is_redirect(), err.is_decode(), err.is_network(), err.is_config(), err.is_aborted(), err.is_retryable()];
         assert_eq!(actual, expected, "predicate mismatch for {:?}", err.code());
       };
-
       let cases: &[(Option<HttpErrorCode>, Expected)] = &[
         (Some(HttpErrorCode::Timeout), [true, false, false, false, false, false, false, true]),
         (Some(HttpErrorCode::StatusError), [false, true, false, false, false, false, false, false]),
@@ -68,12 +64,10 @@ mod unit {
         (Some(HttpErrorCode::Aborted), [false, false, false, false, false, false, true, false]),
         (None, [false, false, false, false, false, false, false, false]),
       ];
-
       for &(code, expected) in cases {
         let err = HttpError::new("test error", code, None, None, None, None, None);
         check(&err, expected);
       }
-
       check(&HttpError::timeout("GET", "https://example.com", 500), [true, false, false, false, false, false, false, true]);
       check(&HttpError::status_error("GET", "https://example.com", 502, "Bad Gateway", None), [false, true, false, false, false, false, false, false]);
       check(&HttpError::redirect_error("GET", "https://example.com", "too many redirects"), [false, false, true, false, false, false, false, false]);
@@ -109,7 +103,6 @@ mod unit {
       let default_policy =
         resolve_retry_policy(&RetryConfig { max_retries: Some(2), delay: Some(100), max_delay: Some(1000), backoff_factor: Some(2.0), jitter: None, methods: None, status_codes: None });
       assert!(default_policy.jitter);
-
       let no_jitter = test_policy(100, 500, 2.0, false);
       assert!(!no_jitter.jitter);
       assert_eq!(compute_backoff_delay_with_random(&no_jitter, 0, 0.0), Duration::from_millis(100));
@@ -126,7 +119,6 @@ mod unit {
       let high = compute_backoff_delay_with_random(&policy, 0, 1.0);
       assert!(low <= high);
       assert!(high <= Duration::from_millis(500));
-
       let zero_max = test_policy(100, 0, 2.0, true);
       assert_eq!(compute_backoff_delay_with_random(&zero_max, 0, 1.0), Duration::ZERO);
       let zero_delay = test_policy(0, 500, 2.0, true);
@@ -154,7 +146,6 @@ mod unit {
       for m in ["POST", "post", "PATCH", "CONNECT", "CUSTOM_LONG_HTTP_METHOD_NAME"] {
         assert!(!default_policy.allows_method(m), "expected {m} to be disallowed");
       }
-
       let custom = resolve_retry_policy(&RetryConfig { methods: Some(vec!["post".into(), "VERY_LONG_CUSTOM_RETRY_METHOD".into()]), ..RetryConfig::default() });
       for m in ["POST", "post", "Post", "VERY_LONG_CUSTOM_RETRY_METHOD", "very_long_custom_retry_method", "Very_Long_Custom_Retry_Method"] {
         assert!(custom.allows_method(m), "expected {m} allowed");
@@ -174,15 +165,12 @@ mod unit {
       let mut cache = LruCache::with_capacity(3);
       assert!(cache.is_empty());
       assert_eq!(cache.len(), 0);
-
       assert_eq!(cache.insert("a", 1), None);
       assert_eq!(cache.insert("b", 2), None);
       assert_eq!(cache.insert("c", 3), None);
       assert_eq!(cache.len(), 3);
       assert!(!cache.is_empty());
-
       assert_eq!(cache.get(&"a"), Some(&1));
-
       assert_eq!(cache.insert("d", 4), Some(2));
       assert_eq!(cache.get(&"b"), None);
       assert_eq!(cache.get(&"a"), Some(&1));
@@ -198,11 +186,9 @@ mod unit {
       let mut cache = LruCache::with_capacity(2);
       assert_eq!(cache.insert("a", 10), None);
       assert_eq!(cache.insert("b", 20), None);
-
       assert_eq!(cache.insert("a", 11), Some(10));
       assert_eq!(cache.len(), 2);
       assert_eq!(cache.slab_len(), 2);
-
       assert_eq!(cache.insert("c", 30), Some(20));
       assert_eq!(cache.get(&"b"), None);
       assert_eq!(cache.get(&"a"), Some(&11));
@@ -236,7 +222,6 @@ mod unit {
       assert_eq!(zero.get(&"a"), None);
       assert!(zero.is_empty());
       assert_eq!(zero.slab_len(), 0);
-
       let mut one = LruCache::with_capacity(1);
       assert_eq!(one.insert("a", 1), None);
       assert_eq!(one.get(&"a"), Some(&1));
@@ -253,13 +238,11 @@ mod unit {
       cache.insert("a", 1);
       cache.insert("b", 2);
       cache.insert("c", 3);
-
       cache.clear();
       assert!(cache.is_empty());
       assert_eq!(cache.len(), 0);
       assert_eq!(cache.slab_len(), 0);
       assert_eq!(cache.get(&"a"), None);
-
       cache.insert("x", 10);
       cache.insert("y", 20);
       cache.insert("z", 30);
@@ -269,7 +252,6 @@ mod unit {
       assert!(cache.is_empty());
       assert_eq!(cache.len(), 0);
       assert_eq!(cache.slab_len(), 0);
-
       assert_eq!(cache.insert("k", 99), None);
       assert_eq!(cache.get(&"k"), Some(&99));
       assert_eq!(cache.len(), 1);
@@ -314,7 +296,6 @@ mod unit {
         assert!(is_private_ipv4(ip), "expected blocked IPv4: {ip}");
         assert!(is_private_ip(IpAddr::V4(ip)));
       }
-
       let public = [
         Ipv4Addr::new(1, 1, 1, 1),
         Ipv4Addr::new(8, 8, 8, 8),
@@ -348,7 +329,6 @@ mod unit {
         assert!(is_private_ipv6(ip), "expected blocked IPv6: {ip}");
         assert!(is_private_ip(IpAddr::V6(ip)));
       }
-
       let public = ["2001:4860:4860::8888", "2606:2800:220:1:248:1893:25c8:1946", "::93.184.216.34", "::ffff:93.184.216.34", "100:0:0:1::1", "64:ff9b:2::1", "2001:1::1", "2003::1"];
       for raw in public {
         let ip: Ipv6Addr = raw.parse().unwrap();
@@ -372,38 +352,31 @@ mod unit {
     #[test]
     fn shared_network_helpers_ip_range_and_host_parsing() {
       use cordis_http::{IpRange, parse_bracketed_ipv6, split_host_port};
-
       // IpRange CIDR boundaries and IPv4-mapped IPv6 normalization
       let v4_all = IpRange::parse("0.0.0.0/0").unwrap();
       assert!(v4_all.contains("93.184.216.34".parse().unwrap()));
       assert!(v4_all.contains("::ffff:93.184.216.34".parse().unwrap()));
       assert!(!v4_all.contains("::1".parse().unwrap()));
-
       let v4_exact = IpRange::parse("10.0.0.1/32").unwrap();
       assert!(v4_exact.contains("10.0.0.1".parse().unwrap()));
       assert!(v4_exact.contains("::ffff:10.0.0.1".parse().unwrap()));
       assert!(!v4_exact.contains("10.0.0.2".parse().unwrap()));
-
       let v6_mapped_cidr = IpRange::parse("::ffff:10.0.0.0/104").unwrap();
       assert!(v6_mapped_cidr.contains("10.255.0.1".parse().unwrap()));
       assert!(v6_mapped_cidr.contains("::ffff:10.255.0.1".parse().unwrap()));
       assert!(!v6_mapped_cidr.contains("11.0.0.1".parse().unwrap()));
-
       let v6_exact = IpRange::parse("2001:db8::1/128").unwrap();
       assert!(v6_exact.contains("2001:db8::1".parse().unwrap()));
       assert!(!v6_exact.contains("2001:db8::2".parse().unwrap()));
-
       assert!(IpRange::parse("10.0.0.0/33").is_none());
       assert!(IpRange::parse("::1/129").is_none());
       assert!(IpRange::parse("not-an-ip/8").is_none());
-
       // parse_bracketed_ipv6
       assert_eq!(parse_bracketed_ipv6("[::1]"), Some(("::1".parse().unwrap(), None)));
       assert_eq!(parse_bracketed_ipv6("[2001:db8::1]:8443"), Some(("2001:db8::1".parse().unwrap(), Some(8443))));
       assert!(parse_bracketed_ipv6("[::1").is_none());
       assert!(parse_bracketed_ipv6("[::1]:abc").is_none());
       assert!(parse_bracketed_ipv6("[::1]extra").is_none());
-
       // split_host_port
       assert_eq!(split_host_port("example.com"), Some(("example.com", None)));
       assert_eq!(split_host_port("example.com:8080"), Some(("example.com", Some(8080))));
@@ -420,7 +393,6 @@ mod unit {
         assert!(is_blocked_ip(ip, false), "loopback must be blocked when allow_loopback=false: {ip}");
         assert!(!is_blocked_ip(ip, true), "loopback must be allowed when allow_loopback=true: {ip}");
       }
-
       for raw in [
         "::ffff:10.0.0.1", "::127.0.0.1", "::ffff:0:127.0.0.1", "64:ff9b::127.0.0.1", "2002:7f00:0001::1", "2001::1", "2001:0:4136:e378:8000:63bf:80ff:fffe", "0.0.0.0", "10.0.0.1", "100.64.0.1",
         "169.254.169.254", "172.16.0.1", "192.168.1.1", "::", "fc00::1", "fe80::1", "fec0::1",
@@ -430,7 +402,6 @@ mod unit {
         assert!(is_blocked_ip(ip, false), "must be blocked (strict): {ip}");
         assert!(is_blocked_ip(ip, true), "must remain blocked when allow_loopback=true: {ip}");
       }
-
       for raw in ["1.1.1.1", "93.184.216.34", "2001:4860:4860::8888"] {
         let ip: IpAddr = raw.parse().unwrap();
         assert!(!is_loopback_ip(ip));
@@ -472,7 +443,6 @@ mod unit {
         base.set(k, v);
       }
       base.append("X-Multi", "a");
-
       let (shared_ref, mut overlay) = (base.clone(), base.clone());
       overlay.set("X-Base", "v2");
       overlay.append("X-Multi", "b");
@@ -484,11 +454,9 @@ mod unit {
       overlay.append("X-New-Multi", "m2");
       assert_eq!(overlay.remove("X-New-Multi"), Some(vec!["m1".to_owned(), "m2".to_owned()]));
       assert_eq!(overlay.remove("X-New-Multi"), None);
-
       // Base remains unchanged.
       assert_eq!((&base, base.len(), base.get("x-base"), base.get_all("x-multi")), (&shared_ref, 4, Some("v1"), vec!["a"]));
       assert!(base.contains("x-remove") && !base.contains("x-added"));
-
       // Overlay reflects delta mutations and tombstones.
       assert_eq!((overlay.len(), overlay.is_empty(), overlay.contains("x-remove"), overlay.get("x-remove")), (4, false, false, None));
       assert!(overlay.get_all("x-remove").is_empty());
@@ -496,12 +464,10 @@ mod unit {
         assert_eq!(overlay.get(k), expected);
       }
       assert_eq!(overlay.get_all("X-Multi"), &["a", "b"]);
-
       // Re-appending a tombstoned key starts fresh without base value.
       overlay.append("X-Remove", "reborn");
       assert_eq!((overlay.get_all("x-remove"), overlay.len()), (vec!["reborn"], 5));
       assert_eq!((overlay.remove("x-remove"), overlay.len()), (Some(vec!["reborn".to_owned()]), 4));
-
       // Equivalence with a freshly constructed flat HttpHeaders.
       let mut flat = HttpHeaders::new();
       for (k, v) in [("x-base", "v2"), ("x-keep", "stay"), ("x-added", "new")] {
@@ -518,14 +484,12 @@ mod unit {
         })
       };
       assert_eq!(collect_map(&overlay), collect_map(&flat));
-
       // JSON & postcard round-trips materialize live entries without tombstones.
       let json = serde_json::to_string(&overlay).unwrap();
       assert!(!json.contains("x-remove"), "tombstoned key leaked into JSON: {json}");
       let from_json: HttpHeaders = serde_json::from_str(&json).unwrap();
       let from_pc: HttpHeaders = from_postcard_bytes(&to_postcard_bytes(&overlay).unwrap()).unwrap();
       assert_eq!((&from_json, &from_json, &from_pc), (&overlay, &flat, &overlay));
-
       for k in ["x-base", "x-multi", "x-keep", "x-added"] {
         assert!(overlay.remove(k).is_some());
       }
@@ -541,7 +505,6 @@ mod unit {
       base.set_sanitized("bad name", "ignored");
       assert_eq!(base.get_joined("x-keep").as_deref(), Some("ab, cd"));
       assert!(!base.contains("bad name"));
-
       let _shared = base.clone();
       let mut overlay = base.clone();
       overlay.remove("x-drop-base");
@@ -554,7 +517,6 @@ mod unit {
       assert!(!overlay.contains("x-drop-base"));
       assert!(!overlay.contains("x-drop-delta"));
       assert_eq!(base.len(), 2);
-
       #[cfg(feature = "compression")]
       {
         use cordis_http::{CompressionEncoding, codec};
@@ -579,11 +541,9 @@ mod unit {
       assert_eq!(ResponseBody::from_bytes(b"hello".as_slice()).content_length(), Some(5));
       assert_eq!(ResponseBody::from_bytes(Bytes::new()).content_length(), Some(0));
       assert_eq!(ResponseBody::empty().content_length(), None);
-
       assert_eq!(HttpResponse::new(200, "OK", b"abc".as_slice()).content_length(), Some(3));
       assert_eq!(HttpResponse::new(200, "OK", Bytes::new()).content_length(), Some(0));
       assert_eq!(HttpResponse::empty(204, "No Content").content_length(), None);
-
       let mut streamed = ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"hi"))]));
       assert_eq!(streamed.content_length(), None);
       streamed.set_declared_content_length(Some(42));
@@ -612,7 +572,6 @@ mod unit {
       let ok = HttpResponse::new(200, "OK", b"ok-body".as_slice());
       assert_eq!(ok.error_for_status_ref().unwrap().status, 200);
       assert_eq!(ok.text().await.unwrap(), "ok-body");
-
       let client_err = HttpResponse::new(404, "Not Found", b"missing-item".as_slice())
         .with_url("https://user:secret@api.example.com/items/1")
         .with_meta(HttpRequestMeta { method: "POST".to_owned(), url: "https://user:secret@api.example.com/items/1".to_owned() });
@@ -623,7 +582,6 @@ mod unit {
       assert_eq!(err.url(), Some("https://api.example.com/items/1"));
       assert!(err.response().is_none(), "error_for_status_ref must not move the response into HttpError");
       assert_eq!(client_err.text().await.unwrap(), "missing-item");
-
       let server_err = HttpResponse::new(502, "Bad Gateway", b"upstream-down".as_slice()).with_url("http://svc.local/api");
       let err5 = server_err.error_for_status_ref().unwrap_err();
       assert_eq!(err5.code(), Some(HttpErrorCode::StatusError));
@@ -636,36 +594,30 @@ mod unit {
     async fn response_body_chunk_handles_buffered_empty_multichunk_limits_and_cancel() {
       let mut empty = ResponseBody::empty();
       assert_eq!(empty.chunk().await.unwrap(), None);
-
       let mut buffered = HttpResponse::new(200, "OK", b"hello".as_slice());
       assert_eq!(buffered.chunk().await.unwrap(), Some(Bytes::from_static(b"hello")));
       assert_eq!(buffered.chunk().await.unwrap(), None);
       assert_eq!(buffered.chunk().await.unwrap(), None);
-
       let mut multi = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"one")), Ok(Bytes::from_static(b"two")), Ok(Bytes::from_static(b"three"))]));
       assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"one")));
       assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"two")));
       assert_eq!(multi.chunk().await.unwrap(), Some(Bytes::from_static(b"three")));
       assert_eq!(multi.chunk().await.unwrap(), None);
-
       // Declared Content-Length exceeding max_body_bytes fails immediately.
       let mut over_decl = HttpResponse::new(200, "OK", b"0123456789".as_slice()).with_max_body_bytes(Some(5));
       let decl_err = over_decl.chunk().await.unwrap_err();
       assert_eq!(decl_err.code(), Some(HttpErrorCode::DecodeError));
-
       // Streaming body exceeding max_body_bytes fails on the chunk that crosses the limit.
       let mut over_stream = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678"))])).with_max_body_bytes(Some(6));
       assert_eq!(over_stream.chunk().await.unwrap(), Some(Bytes::from_static(b"1234")));
       let lim_err = over_stream.chunk().await.unwrap_err();
       assert_eq!(lim_err.code(), Some(HttpErrorCode::DecodeError));
       assert_eq!(over_stream.chunk().await.unwrap(), None);
-
       // Cancellation between chunks stops iteration immediately.
       let mut cancelled = HttpResponse::streaming(200, "OK", stream::iter(vec![Ok(Bytes::from_static(b"first")), Ok(Bytes::from_static(b"second"))]));
       assert_eq!(cancelled.chunk().await.unwrap(), Some(Bytes::from_static(b"first")));
       cancelled.cancel();
       assert_eq!(cancelled.chunk().await.unwrap(), None);
-
       // Stream error drops the stream and returns None on subsequent calls.
       let mut errored =
         ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"ok")), Err(HttpError::network("GET", "http://example.com/", "reset", None)), Ok(Bytes::from_static(b"unreachable"))]));
@@ -676,13 +628,11 @@ mod unit {
 
     #[tokio::test]
     async fn response_body_into_stream_enforces_declared_len_and_drops_upstream_on_error() {
+      use futures_util::{Stream, StreamExt};
       use std::pin::Pin;
       use std::sync::Arc;
       use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
       use std::task::{Context as TaskContext, Poll};
-
-      use futures_util::{Stream, StreamExt};
-
       struct DropTrackedStream {
         items: std::collections::VecDeque<Result<Bytes, HttpError>>,
         polls: Arc<AtomicUsize>,
@@ -700,7 +650,6 @@ mod unit {
           Poll::Ready(self.items.pop_front())
         }
       }
-
       // 1. Declared Content-Length > max_body_bytes fails immediately without polling upstream and drops upstream.
       let polls = Arc::new(AtomicUsize::new(0));
       let dropped = Arc::new(AtomicBool::new(false));
@@ -713,7 +662,6 @@ mod unit {
       let err = s.next().await.expect("expected error item").unwrap_err();
       assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
       assert!(s.next().await.is_none(), "stream must terminate after declared_len error");
-
       // 2. Streaming overflow drops upstream immediately and returns None on subsequent polls.
       let polls2 = Arc::new(AtomicUsize::new(0));
       let dropped2 = Arc::new(AtomicBool::new(false));
@@ -735,7 +683,6 @@ mod unit {
       assert!(dropped2.load(Ordering::SeqCst), "upstream stream must be dropped immediately on overflow");
       assert!(s2.next().await.is_none(), "subsequent polls after overflow must return None");
       assert_eq!(polls2.load(Ordering::SeqCst), 2, "must not poll upstream again after overflow");
-
       // 3. Upstream stream error also drops upstream immediately and returns None on subsequent polls.
       let dropped3 = Arc::new(AtomicBool::new(false));
       let resp3 = HttpResponse::streaming(
@@ -751,7 +698,6 @@ mod unit {
       assert_eq!(s3.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::NetworkError));
       assert!(dropped3.load(Ordering::SeqCst), "upstream stream must be dropped immediately on upstream error");
       assert!(s3.next().await.is_none(), "subsequent polls after upstream error must return None");
-
       // 4. HttpResponse::sse_stream() inherits declared Content-Length rejection.
       let mut sse_body = ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"data: hello\n\n"))])).with_max_body_bytes(Some(4));
       sse_body.set_declared_content_length(Some(13));
@@ -801,7 +747,6 @@ mod unit {
       ] {
         assert!(!is_valid_http_token(invalid_name), "expected invalid token: {invalid_name:?}");
       }
-
       assert_eq!(validate_http_headers(&[("X-Ok".into(), "value\t1".into()), ("Accept".into(), "*/*".into())]), Ok(()));
       for bad_name in ["", "Bad Name", "Bad:Name", "Bad\r\nName", "Bad\0Name", "X-é"] {
         assert_eq!(validate_http_headers(&[(bad_name.into(), "ok".into())]), Err("invalid HTTP header name"), "expected name rejection for {bad_name:?}");
@@ -811,10 +756,8 @@ mod unit {
         let sanitized = sanitize_header_value(bad_val);
         assert!(is_valid_http_field_value(&sanitized) && !sanitized.contains(['\r', '\n', '\0']));
       }
-
       assert!(matches!(sanitize_header_value("clean\tvalue"), Cow::Borrowed("clean\tvalue")));
       assert_eq!(sanitize_header_value("a\r\nb\0c\x7fd\x01e\tf").as_ref(), "abcde\tf");
-
       let mut hdrs = HttpHeaders::new();
       hdrs.set_sanitized("Bad Name", "val");
       hdrs.append_sanitized("Bad\r\nName", "val");
@@ -823,12 +766,10 @@ mod unit {
       hdrs.append_sanitized("X-Safe", "v2\x7f");
       assert_eq!(hdrs.len(), 1);
       assert_eq!(hdrs.get_all("x-safe"), &["v1Injected: 1".to_owned(), "v2".to_owned()]);
-
       let mut cloned = hdrs.clone();
       cloned.set("x-safe", "mutated");
       cloned.set("x-extra", "added");
       assert_eq!((hdrs.get("x-safe"), hdrs.contains("x-extra"), cloned.get("x-safe"), cloned.get("x-extra")), (Some("v1Injected: 1"), false, Some("mutated"), Some("added")));
-
       for bad_patch in
         [HeaderPatch::new().set("Bad:Name", "ok"), HeaderPatch::new().set("X-Test", "val\r\nX-Injected: 1"), HeaderPatch::new().append("X-Test", "val\0null"), HeaderPatch::new().omit("Bad Name")]
       {
@@ -897,40 +838,32 @@ mod feature_disabled {
       assert!(err.message.contains("tls"));
     }
 
-    #[tokio::test]
-    async fn https_request_and_custom_tls_return_config_error() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
+    http_test!(https_request_and_custom_tls_return_config_error, {
       let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
       let err = transport.fetch(Url::parse("https://example.com/").unwrap(), FetchInit::default()).await.expect_err("HTTPS must fail when tls feature is disabled");
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
       let init_with_tls = FetchInit { tls: Some(Arc::new(HttpTlsConfig::default())), ..FetchInit::default() };
       let err = transport.fetch(Url::parse("http://127.0.0.1:9/").unwrap(), init_with_tls).await.expect_err("custom TLS config must fail when tls feature is disabled");
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
       let ctx = Context::new();
       let http = Http::register(&ctx, HttpConfig::default()).expect("register plain http");
       let err = http.get("https://example.com/").send().await.expect_err("Http::get(https://...) must fail when tls feature is disabled");
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
       let err = http
         .request("http://127.0.0.1:9/", RequestConfig { config: HttpConfig::default().with_tls(HttpTlsConfig::default()), ..RequestConfig::new() })
         .await
         .expect_err("Http::request with custom tls must fail when tls feature is disabled");
       assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-    }
+    });
 
-    #[tokio::test]
-    async fn plain_http_still_succeeds_without_tls_feature() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let server = spawn_http_server(|_req| async { (200, Vec::new(), b"plain-ok".to_vec()) }).await;
-
+    http_test!(plain_http_still_succeeds_without_tls_feature, {
+      let server = spawn_http_server(|_req| async { crate::common::status_resp(200, b"plain-ok".to_vec()) }).await;
       let ctx = Context::new();
       let http = Http::register(&ctx, HttpConfig::default()).unwrap();
       let resp = http.get(server.url_for("/hello")).send().await.expect("plain HTTP must succeed without tls");
       assert_eq!(resp.status, 200);
       assert_eq!(resp.text().await.unwrap(), "plain-ok");
-    }
+    });
   }
 
   #[cfg(not(feature = "compression"))]
@@ -940,18 +873,15 @@ mod feature_disabled {
 
     use crate::common::spawn_http_server;
 
-    #[tokio::test]
-    async fn compressed_response_returns_decode_error_when_compression_disabled() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
+    http_test!(compressed_response_returns_decode_error_when_compression_disabled, {
       for encoding in ["gzip", "deflate", "br"] {
-        let server = spawn_http_server(move |_req| async move { (200, vec![("Content-Encoding".into(), encoding.into())], b"fake-compressed-bytes".to_vec()) }).await;
+        let server = crate::common::spawn_http_sync(move |_req| (200, vec![("Content-Encoding".into(), encoding.into())], b"fake-compressed-bytes".to_vec())).await;
         let ctx = Context::new();
         let http = Http::register(&ctx, HttpConfig::default()).unwrap();
         let err = http.get(server.url_for("/compressed")).send().await.expect_err("compressed response must fail with decode_error");
         assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "expected DecodeError for Content-Encoding: {encoding}");
         assert!(err.message().contains("compression"));
       }
-
       // Repeated Content-Encoding headers report the joined value when compression is disabled.
       let multi_server = spawn_http_server(|_req| async { (200, vec![("Content-Encoding".into(), "gzip".into()), ("Content-Encoding".into(), "br".into())], b"fake-stacked-bytes".to_vec()) }).await;
       let ctx = Context::new();
@@ -959,65 +889,53 @@ mod feature_disabled {
       let err = http.get(multi_server.url_for("/stacked")).send().await.expect_err("repeated Content-Encoding must fail when compression is disabled");
       assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
       assert!(err.message().contains("gzip, br"), "expected joined header value in error message, got: {}", err.message());
-    }
+    });
 
-    #[tokio::test]
-    async fn identity_and_uncompressed_and_opt_out_pass_through_without_compression_feature() {
-      let _tls_guard = crate::common::tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
-        match req.path.as_str() {
-          "/identity" => (200, vec![("Content-Encoding".into(), "identity".into())], b"plain-identity".to_vec()),
-          "/raw" => (200, vec![("Content-Encoding".into(), "gzip".into())], b"raw-gzip-payload".to_vec()),
-          _ => (404, Vec::new(), Vec::new()),
-        }
+    http_test!(identity_and_uncompressed_and_opt_out_pass_through_without_compression_feature, {
+      let server = crate::common::spawn_http_sync(|req| match req.path.as_str() {
+        "/identity" => (200, vec![("Content-Encoding".into(), "identity".into())], b"plain-identity".to_vec()),
+        "/raw" => (200, vec![("Content-Encoding".into(), "gzip".into())], b"raw-gzip-payload".to_vec()),
+        _ => crate::common::status_resp(404, Vec::new()),
       })
       .await;
-
       let ctx = Context::new();
       let http = Http::register(&ctx, HttpConfig::default()).unwrap();
       let resp = http.get(server.url_for("/identity")).send().await.unwrap();
       assert_eq!(resp.text().await.unwrap(), "plain-identity");
-
       let resp2 = http.get(server.url_for("/raw")).auto_decompress(false).send().await.unwrap();
       assert_eq!(resp2.bytes().await.unwrap().as_ref(), b"raw-gzip-payload");
-    }
+    });
   }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod unsupported_schemes {
-  use cordis_core::Context;
-  use cordis_http::{FetchInit, Http, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
+  use crate::common::*;
+
+  use cordis_http::{FetchInit, HttpConfig, HttpErrorCode, HttpTransport, NtexHttpTransport, NtexTransportConfig};
   use url::Url;
 
-  use crate::common::assert_ssrf_blocked;
-
-  #[tokio::test]
-  async fn file_and_non_http_schemes_are_rejected_as_unsupported() {
-    let _tls_guard = crate::common::tls_cache_read_guard().await;
-    let ctx = Context::new();
-    let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-
+  http_test!(file_and_non_http_schemes_are_rejected_as_unsupported, {
+    let (_ctx, http) = http_client(HttpConfig::default());
     for (url, scheme) in [("file:///etc/hosts", "file"), ("FILE:///etc/hosts", "file"), ("ftp://example.com/resource.txt", "ftp")] {
       let err = http.get(url).send().await.expect_err(&format!("{url} must be rejected as unsupported"));
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+      assert_err_code(&err, HttpErrorCode::ConfigError);
       assert!(err.message().contains("unsupported URL scheme"), "expected unsupported scheme error for {url}, got: {}", err.message());
       assert!(err.message().contains(scheme), "expected scheme '{scheme}' in error message, got: {}", err.message());
-
       let ssrf_err = http.get(url).block_private_ips(true).send().await.expect_err(&format!("{url} with block_private_ips must fail closed with SSRF"));
       assert_ssrf_blocked(&ssrf_err);
     }
-
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
     let direct_err = transport.fetch(Url::parse("file:///etc/hosts").unwrap(), FetchInit::default()).await.expect_err("direct transport fetch for file:// must be rejected");
-    assert_eq!(direct_err.code(), Some(HttpErrorCode::ConfigError));
+    assert_err_code(&direct_err, HttpErrorCode::ConfigError);
     assert!(direct_err.message().contains("unsupported URL scheme"), "expected unsupported scheme error, got: {}", direct_err.message());
-  }
+  });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 mod client_and_requests {
   mod core_parity {
+    use crate::common::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
@@ -1030,12 +948,8 @@ mod client_and_requests {
     };
     use tokio::sync::Notify;
 
-    use crate::common::{http_client, http_default, http_with_base, spawn_http_server, tls_cache_read_guard};
-
-    #[tokio::test]
-    async fn basic_get_post_put_patch_delete_head_and_auto_json() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(basic_get_post_put_patch_delete_head_and_auto_json, {
+      let server = spawn_http_sync(|req| {
         let payload = serde_json::json!({
             "method": req.method,
             "path": req.path,
@@ -1055,29 +969,23 @@ mod client_and_requests {
         (200, vec![("Content-Type".into(), "application/json; charset=utf-8".into())], serde_json::to_vec(&payload).unwrap())
       })
       .await;
-
       let (_ctx, http) = http_with_base(server.url());
-
       // GET text
       let text = http.get("/text").send_decoded().await.unwrap().into_text().unwrap();
       assert_eq!(text, "hello world");
-
       // GET auto JSON with charset
       let json: serde_json::Value = http.get("/echo").header("X-Test", "abc").send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(json["method"], "GET");
       assert_eq!(json["path"], "/echo");
       assert_eq!(json["customHeader"], "abc");
-
       // GET +json suffix
       let vnd: serde_json::Value = http.get("/vnd-json").send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(vnd["ok"], true);
-
       // POST JSON
       let posted: serde_json::Value = http.post("/items").json(&serde_json::json!({"a": 1})).send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(posted["method"], "POST");
       assert_eq!(posted["contentType"], "application/json");
       assert_eq!(posted["body"], r#"{"a":1}"#);
-
       // POST form-urlencoded
       let form: serde_json::Value = http
         .post("/form")
@@ -1089,94 +997,72 @@ mod client_and_requests {
         .unwrap();
       assert_eq!(form["contentType"], "application/x-www-form-urlencoded");
       assert_eq!(form["body"], "foo=bar+baz&n=42");
-
       // PUT / PATCH / DELETE
       let put: serde_json::Value = http.put("/r").body(RequestBody::text("up")).send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(put["method"], "PUT");
       assert_eq!(put["body"], "up");
-
       let patch: serde_json::Value = http.patch("/r").body(RequestBody::bytes(b"bin".as_slice())).send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(patch["method"], "PATCH");
       assert_eq!(patch["body"], "bin");
-
       let del: serde_json::Value = http.delete("/r").send_decoded().await.unwrap().into_json().unwrap();
       assert_eq!(del["method"], "DELETE");
-
       // HEAD returns headers
       let head_headers = http.head("/h").send_decoded().await.unwrap().into_headers().unwrap();
       assert_eq!(head_headers.get("x-head-marker"), Some("present"));
-    }
+    });
 
-    #[tokio::test]
-    async fn config_merging_headers_omission_extend_and_intercept() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(config_merging_headers_omission_extend_and_intercept, {
       // Case-insensitive header merging with nullable removal
       let base_headers = HeaderPatch::new().set("Authorization", "Bearer a").set("X-Keep", "1");
-
       let override_headers = HeaderPatch::new().omit("authorization").set("x-keep", "2").set("X-New", "3");
-
       let merged = merge_headers([&base_headers, &override_headers]);
       assert_eq!(merged.get("authorization"), None);
       assert_eq!(merged.get("x-keep"), Some("2"));
       assert_eq!(merged.get("x-new"), Some("3"));
-
       // URL resolution with base_url and params
       let params = vec![("b".to_string(), "2".to_string()), ("c".to_string(), "hello world".to_string())];
       let resolved = resolve_url("/api/v1/items?a=1", Some("https://example.com/root/"), &params).unwrap();
       assert_eq!(resolved.as_str(), "https://example.com/api/v1/items?a=1&b=2&c=hello+world");
-
       // Absolute URL overrides base_url
       let abs = resolve_url("https://other.test/path", Some("https://example.com/root/"), &[]).unwrap();
       assert_eq!(abs.as_str(), "https://other.test/path");
-
       // Service extend + intercept merging
       let (_ctx, http) = http_client(HttpConfig { base_url: Some("https://base.example".into()), timeout: Some(5000), headers: base_headers.clone(), ..HttpConfig::default() });
-
       let child = http.extend(HttpConfig { timeout: Some(2500), headers: override_headers.clone(), ..HttpConfig::default() });
       let effective = child.resolve_config(None);
       assert_eq!(effective.base_url.as_deref(), Some("https://base.example"));
       assert_eq!(effective.timeout, Some(2500));
-
       let intercepted = http.merge_intercept(&[HttpConfig { timeout: Some(1500), ..HttpConfig::default() }, HttpConfig { base_url: Some("https://override.example".into()), ..HttpConfig::default() }]);
       assert_eq!(intercepted.base_url.as_deref(), Some("https://override.example"));
       assert_eq!(intercepted.timeout, Some(1500));
-    }
+    });
 
-    #[tokio::test]
-    async fn status_error_validate_status_and_sanitize_url() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(status_error_validate_status_and_sanitize_url, {
+      let server = spawn_http_sync(|req| {
         if req.path == "/404" {
           return (404, vec![("Content-Type".into(), "text/plain".into())], b"not found".to_vec());
         }
-        (500, vec![], b"boom".to_vec())
+        status_resp(500, b"boom".to_vec())
       })
       .await;
-
       let (_ctx, http) = http_default();
-
       // Non-2xx returns HttpError::StatusError with sanitized URL (credentials stripped)
       let url_with_creds = server.url().replace("http://", "http://alice:supersecret@") + "/500";
-      let err = http.get(&url_with_creds).send_decoded().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+      let err = expect_err_code(http.get(&url_with_creds).send_decoded().await, HttpErrorCode::StatusError);
       assert_eq!(err.status(), Some(500));
       let meta = err.meta();
       let meta_url = meta.url.as_deref().unwrap_or("");
       assert!(!meta_url.contains("alice"));
       assert!(!meta_url.contains("supersecret"));
       assert!(!err.to_string().contains("supersecret"));
-
       // Custom validate_status allows 404
       let resp = http.get(server.url_for("/404")).validate_status(|s| s == 404).send_decoded().await.unwrap().into_text().unwrap();
       assert_eq!(resp, "not found");
-
       // sanitize_url standalone
       assert_eq!(sanitize_url("https://user:pass@example.com:8443/a?b=1"), "https://example.com:8443/a?b=1");
-    }
+    });
 
-    #[tokio::test]
-    async fn timeout_and_abort_signal() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(timeout_and_abort_signal, {
       let mid_flight_received = Arc::new(Notify::new());
       let mid_flight_srv = Arc::clone(&mid_flight_received);
       let server = spawn_http_server(move |req| {
@@ -1189,21 +1075,15 @@ mod client_and_requests {
         }
       })
       .await;
-
       let (_ctx, http) = http_default();
-
       // Timeout
       let url_with_creds = server.url().replace("http://", "http://u:p@") + "/slow";
-      let err = http.get(&url_with_creds).timeout(100).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::Timeout));
+      let err = expect_err_code(http.get(&url_with_creds).timeout(100).send().await, HttpErrorCode::Timeout);
       assert!(!err.meta().url.as_deref().unwrap_or("").contains("u:p"));
-
       // Pre-aborted signal
       let controller = AbortController::new();
       controller.abort_with_reason("cancelled early");
-      let err = http.get(server.url_for("/slow")).signal(controller.signal()).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::Aborted));
-
+      expect_err_code(http.get(server.url_for("/slow")).signal(controller.signal()).send().await, HttpErrorCode::Aborted);
       // Mid-flight abort
       let controller2 = AbortController::new();
       let signal2 = controller2.signal();
@@ -1214,42 +1094,32 @@ mod client_and_requests {
       });
       let err2 = http.get(&mid_flight_url).signal(signal2).send().await.unwrap_err();
       aborter.await.unwrap();
-      assert_eq!(err2.code(), Some(HttpErrorCode::Aborted));
-    }
+      assert_err_code(&err2, HttpErrorCode::Aborted);
+    });
 
-    #[tokio::test]
-    async fn redirect_follow_manual_and_error() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(redirect_follow_manual_and_error, {
+      let server = spawn_http_sync(|req| {
         if req.path == "/start" {
           return (302, vec![("Location".into(), "/dest".into())], Vec::new());
         }
-        (200, vec![("Content-Type".into(), "text/plain".into())], b"arrived".to_vec())
+        ok_text(b"arrived".to_vec())
       })
       .await;
-
       let (_ctx, http) = http_default();
       let start_url = server.url_for("/start");
-
       // Follow (default)
-      let text = http.get(&start_url).send().await.unwrap().text().await.unwrap();
-      assert_eq!(text, "arrived");
-
+      assert_eq!(get_text(&http, &start_url).await, "arrived");
       // Manual
       let mut manual_cfg = RequestConfig::default().validate_status(|s| s == 302);
       manual_cfg.redirect = RedirectMode::Manual;
       let resp = http.request(&start_url, manual_cfg).await.unwrap();
       assert_eq!(resp.status, 302);
       assert_eq!(resp.headers.get("location"), Some("/dest"));
-
       // Error
-      let err = http.get(&start_url).redirect(RedirectMode::Error).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::RedirectError));
-    }
+      expect_err_code(http.get(&start_url).redirect(RedirectMode::Error).send().await, HttpErrorCode::RedirectError);
+    });
 
-    #[tokio::test]
-    async fn retry_policy_backoff_retry_after_and_live_retries() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(retry_policy_backoff_retry_after_and_live_retries, {
       // Unit checks on retry helpers
       let policy =
         resolve_retry_policy(&RetryConfig { max_retries: Some(3), delay: Some(100), backoff_factor: Some(2.0), max_delay: Some(500), jitter: Some(false), status_codes: None, methods: None });
@@ -1258,7 +1128,6 @@ mod client_and_requests {
       assert_eq!(compute_backoff_delay(&policy, 1), Duration::from_millis(200));
       assert_eq!(compute_backoff_delay(&policy, 2), Duration::from_millis(400));
       assert_eq!(compute_backoff_delay(&policy, 3), Duration::from_millis(500));
-
       // parse_retry_after delta-seconds and HTTP-date
       assert_eq!(parse_retry_after("12"), Some(Duration::from_secs(12)));
       assert_eq!(parse_retry_after("0"), Some(Duration::from_secs(0)));
@@ -1266,52 +1135,44 @@ mod client_and_requests {
       let now = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000); // Tue, 14 Nov 2023 22:13:20 GMT
       let target = "Tue, 14 Nov 2023 22:13:25 GMT";
       assert_eq!(parse_retry_after_at(target, now), Some(Duration::from_secs(5)));
-
       // Live server: fails twice with 503 + Retry-After: 0, succeeds on 3rd attempt
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
-      let server = spawn_http_server(move |req| {
+      let server = spawn_http_sync(move |req| {
         let attempts_srv = Arc::clone(&attempts_srv);
-        async move {
-          let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
-          if req.path == "/flaky" && n < 3 {
-            return (503, vec![("Retry-After".into(), "0".into())], format!("fail {n}").into_bytes());
-          }
-          if req.path == "/post-fail" {
-            return (503, vec![], b"unavailable".to_vec());
-          }
-          (200, vec![("Content-Type".into(), "text/plain".into())], format!("ok:{}:{n}", req.method).into_bytes())
+        let n = attempts_srv.fetch_add(1, Ordering::SeqCst) + 1;
+        if req.path == "/flaky" && n < 3 {
+          return (503, vec![("Retry-After".into(), "0".into())], format!("fail {n}").into_bytes());
         }
+        if req.path == "/post-fail" {
+          return status_resp(503, b"unavailable".to_vec());
+        }
+        ok_text(format!("ok:{}:{n}", req.method).into_bytes())
       })
       .await;
-
       let (_ctx, http) = http_client(HttpConfig {
         retry: Some(RetryConfig { max_retries: Some(3), delay: Some(10), backoff_factor: Some(1.0), max_delay: Some(50), jitter: None, status_codes: None, methods: None }),
         ..HttpConfig::default()
       });
-
       // GET retries and succeeds on 3rd try
-      let body = http.get(server.url_for("/flaky")).send().await.unwrap().text().await.unwrap();
-      assert_eq!(body, "ok:GET:3");
+      assert_eq!(get_text(&http, &server.url_for("/flaky")).await, "ok:GET:3");
       assert_eq!(attempts.load(Ordering::SeqCst), 3);
-
       // POST does not retry by default
       attempts.store(0, Ordering::SeqCst);
       let post_err = http.post(server.url_for("/post-fail")).body(RequestBody::text("x")).send_decoded().await.unwrap_err();
       assert_eq!(post_err.status(), Some(503));
       assert_eq!(attempts.load(Ordering::SeqCst), 1);
-    }
+    });
   }
 
   mod headers_and_redirects {
+    use crate::common::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpHeaders, RedirectMode, RequestConfig, from_postcard_bytes, merge_headers, to_postcard_bytes};
     use tokio::io::AsyncWriteExt;
     use tokio::sync::mpsc;
-
-    use crate::common::{TestServer, http_client, http_default, http_with_base, read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
 
     fn extract_host_header(raw_head: &str) -> Option<String> {
       raw_head.split("\r\n").skip(1).find_map(|line| {
@@ -1335,29 +1196,22 @@ mod client_and_requests {
       (srv, rx)
     }
 
-    #[tokio::test]
-    async fn multi_value_headers_patch_merge_postcard_and_transport() {
-      let _tls_guard = tls_cache_read_guard().await;
-
+    http_test!(multi_value_headers_patch_merge_postcard_and_transport, {
       // 1. HeaderPatch::append / set / omit & HttpHeaders multi-value operations + postcard round-trip
       let patch1 = HeaderPatch::new().set("X-Trace", "first").append("Cookie", "a=1").append("Cookie", "b=2").append("Accept", "text/html").append("Accept", "application/json");
       let patch2 = HeaderPatch::new().append("cookie", "c=3").set("x-trace", "replaced").omit("x-removed");
-
       let encoded_patch = to_postcard_bytes(&patch1).expect("encode HeaderPatch");
       let decoded_patch: HeaderPatch = from_postcard_bytes(&encoded_patch).expect("decode HeaderPatch");
       assert_eq!(decoded_patch, patch1);
-
       let merged = merge_headers([&patch1, &patch2]);
       assert_eq!(merged.get("x-trace"), Some("replaced"));
       assert_eq!(merged.get("cookie"), Some("a=1"));
       assert_eq!(merged.get_all("cookie"), &["a=1", "b=2", "c=3"]);
       assert_eq!(merged.get_all("accept"), &["text/html", "application/json"]);
       assert_eq!(merged.get_all("missing"), &[] as &[String]);
-
       let encoded_headers = to_postcard_bytes(&merged).expect("encode HttpHeaders");
       let decoded_headers: HttpHeaders = from_postcard_bytes(&encoded_headers).expect("decode HttpHeaders");
       assert_eq!(decoded_headers, merged);
-
       // Round-trip through HeaderPatch preserves all multi-value entries
       let mut rt_patch = HeaderPatch::new();
       for (k, v) in merged.iter() {
@@ -1366,7 +1220,6 @@ mod client_and_requests {
       let roundtrip = merge_headers([&rt_patch]);
       assert_eq!(roundtrip.get_all("cookie"), &["a=1", "b=2", "c=3"]);
       assert_eq!(roundtrip.get_all("accept"), &["text/html", "application/json"]);
-
       // 2. End-to-end transport test: repeated request headers & repeated Set-Cookie response headers
       let server = spawn_raw_server(|mut sock| async move {
         let Some(raw_req) = read_http_request_head(&mut sock).await else {
@@ -1384,42 +1237,29 @@ mod client_and_requests {
         let _ = sock.write_all(resp.as_bytes()).await;
       })
       .await;
-
       let (ctx, http) = http_default();
       let cfg = RequestConfig::new().append_header("cookie", "k1=v1").append_header("cookie", "k2=v2").append_header("x-multi", "one").append_header("x-multi", "two");
       let resp = http.request(&server.url_for("/multi"), cfg).await.unwrap();
-
       assert_eq!(resp.status, 200);
       assert_eq!(resp.headers.get_all("set-cookie"), &["s1=alpha; Path=/", "s2=beta; HttpOnly"]);
       assert_eq!(resp.headers.get("set-cookie"), Some("s1=alpha; Path=/"));
-
       let echoed = resp.text().await.unwrap();
       let lower_echoed = echoed.to_ascii_lowercase();
       assert!(lower_echoed.contains("k1=v1") && lower_echoed.contains("k2=v2"), "expected both cookie values in request: {echoed}");
       assert!(lower_echoed.contains("x-multi: one") && lower_echoed.contains("x-multi: two"), "expected both x-multi headers in request: {echoed}");
-
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn direct_fetch_rejects_invalid_headers_with_config_error() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(direct_fetch_rejects_invalid_headers_with_config_error, {
       let (ctx, http) = http_default();
-
       // Direct fetch: invalid header name
-      let bad_name_err = http.request("http://127.0.0.1:1/test", RequestConfig::new().header("X-Bad Name", "ok")).await.unwrap_err();
-      assert_eq!(bad_name_err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.request("http://127.0.0.1:1/test", RequestConfig::new().header("X-Bad Name", "ok")).await, HttpErrorCode::ConfigError);
       // Direct fetch: invalid header value (CRLF injection)
-      let bad_val_err = http.request("http://127.0.0.1:1/test", RequestConfig::new().header("X-Test", "ok\r\nX-Injected: 1")).await.unwrap_err();
-      assert_eq!(bad_val_err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.request("http://127.0.0.1:1/test", RequestConfig::new().header("X-Test", "ok\r\nX-Injected: 1")).await, HttpErrorCode::ConfigError);
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn direct_fetch_honors_keep_alive_false_with_connection_close() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(direct_fetch_honors_keep_alive_false_with_connection_close, {
       let server = spawn_raw_server(|mut sock| async move {
         let Some(head) = read_http_request_head(&mut sock).await else {
           return;
@@ -1428,60 +1268,44 @@ mod client_and_requests {
         let _ = sock.write_all(resp.as_bytes()).await;
       })
       .await;
-
       let (ctx, http) = http_client(HttpConfig { keep_alive: Some(false), ..HttpConfig::default() });
-
       let echoed1 = http.get(server.url_for("/close-default")).send().await.unwrap().text().await.unwrap();
       assert!(echoed1.to_ascii_lowercase().contains("connection: close"), "expected Connection: close when keep_alive=Some(false), got:\n{echoed1}");
-
       // Explicit Connection: keep-alive header is not overridden with Connection: close.
       let echoed2 = http.get(server.url_for("/explicit-conn")).header("Connection", "keep-alive").send().await.unwrap().text().await.unwrap();
       assert!(!echoed2.to_ascii_lowercase().contains("connection: close"), "expected explicit Connection header not to be overridden with close, got:\n{echoed2}");
-
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn head_validates_status_by_default_and_respects_custom_validator() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(head_validates_status_by_default_and_respects_custom_validator, {
+      let server = spawn_http_sync(|req| {
         assert_eq!(req.method, "HEAD");
         match req.path.as_str() {
           "/ok" => (200, vec![("X-Head-Status".into(), "ok".into())], Vec::new()),
           "/missing" => (404, vec![("X-Head-Status".into(), "missing".into())], Vec::new()),
           "/boom" => (500, vec![("X-Head-Status".into(), "boom".into())], Vec::new()),
-          _ => (204, vec![], Vec::new()),
+          _ => status_resp(204, Vec::new()),
         }
       })
       .await;
-
       let (_ctx, http) = http_with_base(server.url());
-
       // 2xx succeeds and returns headers.
       let ok_headers = http.head("/ok").send_decoded().await.unwrap().into_headers().unwrap();
       assert_eq!(ok_headers.get("x-head-status"), Some("ok"));
-
       // 4xx fails with StatusError by default.
-      let err_404 = http.head("/missing").send_decoded().await.unwrap_err();
-      assert_eq!(err_404.code(), Some(HttpErrorCode::StatusError));
+      let err_404 = expect_err_code(http.head("/missing").send_decoded().await, HttpErrorCode::StatusError);
       assert_eq!(err_404.status(), Some(404));
-
       // 5xx fails with StatusError by default.
-      let err_500 = http.head("/boom").send_decoded().await.unwrap_err();
-      assert_eq!(err_500.code(), Some(HttpErrorCode::StatusError));
+      let err_500 = expect_err_code(http.head("/boom").send_decoded().await, HttpErrorCode::StatusError);
       assert_eq!(err_500.status(), Some(500));
-
       // Custom validate_status override allows 4xx and 5xx and returns headers.
       let headers_404 = http.head("/missing").validate_status(|s| s == 404).send_decoded().await.unwrap().into_headers().unwrap();
       assert_eq!(headers_404.get("x-head-status"), Some("missing"));
-
       let headers_500 = http.head("/boom").validate_status(|s| s == 500).send_decoded().await.unwrap().into_headers().unwrap();
       assert_eq!(headers_500.get("x-head-status"), Some("boom"));
-    }
+    });
 
-    #[tokio::test]
-    async fn cross_origin_redirect_strips_caller_host_on_direct_and_cascade_paths() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(cross_origin_redirect_strips_caller_host_on_direct_and_cascade_paths, {
       for with_cascade in [false, true] {
         let (target_server, mut target_rx) =
           spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
@@ -1489,7 +1313,6 @@ mod client_and_requests {
         let target_host = format!("127.0.0.1:{target_port}");
         let (origin_server, mut origin_rx) =
           spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
-
         let (ctx, http) = http_default();
         let cascade_hits = Arc::new(AtomicUsize::new(0));
         let _hook = with_cascade.then(|| {
@@ -1508,7 +1331,6 @@ mod client_and_requests {
             )
             .unwrap()
         });
-
         let resp = http.request(&origin_server.url_for("/start"), RequestConfig::new().header("HoSt", "spoofed.direct.test")).await.unwrap();
         assert_eq!(resp.status, 200);
         let _ = resp.text().await.unwrap();
@@ -1517,11 +1339,9 @@ mod client_and_requests {
         assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
         ctx.fiber().dispose().await.unwrap();
       }
-    }
+    });
 
-    #[tokio::test]
-    async fn multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_host() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(multi_hop_cross_origin_redirect_chain_does_not_reintroduce_original_host, {
       let (hop3_server, mut hop3_rx) = spawn_host_capture_server(|_| "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".into()).await;
       let hop3_port = hop3_server.port();
       let (hop2_server, mut hop2_rx) =
@@ -1529,21 +1349,17 @@ mod client_and_requests {
       let hop2_port = hop2_server.port();
       let (hop1_server, mut hop1_rx) =
         spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{hop2_port}/hop2\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
-
       let (ctx, http) = http_default();
       let resp = http.request(&hop1_server.url_for("/hop1"), RequestConfig::new().header("hOsT", "initial.multihop.test")).await.unwrap();
       assert_eq!(resp.status, 200);
       assert_eq!(resp.text().await.unwrap(), "ok");
-
       assert_eq!(hop1_rx.recv().await.unwrap().as_deref(), Some("initial.multihop.test"));
       assert_eq!(hop2_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop2_port}").as_str()));
       assert_eq!(hop3_rx.recv().await.unwrap().as_deref(), Some(format!("127.0.0.1:{hop3_port}").as_str()));
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn same_origin_redirect_and_manual_mode_preserve_caller_host() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(same_origin_redirect_and_manual_mode_preserve_caller_host, {
       let (server, mut host_rx) = spawn_host_capture_server(|head| {
         if head.starts_with("GET /start ") {
           "HTTP/1.1 302 Found\r\nLocation: /dest\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -1555,35 +1371,30 @@ mod client_and_requests {
         .into()
       })
       .await;
-
       let (ctx, http) = http_default();
-
       let resp = http.request(&server.url_for("/start"), RequestConfig::new().header("Host", "vhost.same-origin.test")).await.unwrap();
       assert_eq!(resp.status, 200);
       assert_eq!(resp.text().await.unwrap(), "done");
-
       let manual_resp = http.request(&server.url_for("/manual"), RequestConfig::new().header("Host", "vhost.manual.test").redirect(RedirectMode::Manual)).await.unwrap();
       assert_eq!(manual_resp.status, 302);
       manual_resp.cancel();
-
       assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
       assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.same-origin.test"));
       assert_eq!(host_rx.recv().await.unwrap().as_deref(), Some("vhost.manual.test"));
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
   }
 
   mod request_builder {
+    use crate::common::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
     use bytes::Bytes;
-    use cordis_core::Context;
-    use cordis_http::{AbortController, DecodedValue, HeaderPatch, Http, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig};
-    use serde::{Deserialize, Serialize};
 
-    use crate::common::{closed_ephemeral_port, spawn_http_server, tls_cache_read_guard};
+    use cordis_http::{AbortController, DecodedValue, HeaderPatch, HttpConfig, HttpErrorCode, RedirectMode, RequestBody, RequestConfig, ResponseType, RetryConfig};
+    use serde::{Deserialize, Serialize};
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     struct ItemPayload {
@@ -1619,10 +1430,8 @@ mod client_and_requests {
       }
     }
 
-    #[tokio::test]
-    async fn fluent_chaining_verbs_headers_auth_query_and_json_roundtrip() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(fluent_chaining_verbs_headers_auth_query_and_json_roundtrip, {
+      let server = spawn_http_sync(|req| {
         if req.method == "HEAD" {
           return (200, vec![("X-Head-Ok".into(), "yes".into())], Vec::new());
         }
@@ -1635,13 +1444,10 @@ mod client_and_requests {
           path: req.path,
           body: String::from_utf8_lossy(&req.body).into_owned(),
         };
-        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&reply).unwrap())
+        ok_json(&reply)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Default-Drop", "should-omit"), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), headers: HeaderPatch::new().set("X-Default-Drop", "should-omit"), ..HttpConfig::default() });
       // POST with bearer_auth, headers, append_header, omit_header, param, params, query, and serde_json JSON
       let payload = ItemPayload { name: "widget".into(), count: 7 };
       let filter = QueryFilter { page: 2, tag: "rust".into() };
@@ -1667,7 +1473,6 @@ mod client_and_requests {
       assert_eq!((echoed.method.as_str(), echoed.path.as_str(), echoed.auth.as_deref()), ("POST", "/items?k=v&p1=1&p2=2&page=2&tag=rust", Some("Bearer tok_live_123")));
       assert!(!echoed.omitted_present && echoed.multi == vec!["a", "b"] && echoed.content_type.as_deref() == Some("application/json"));
       assert_eq!(serde_json::from_str::<ItemPayload>(&echoed.body).unwrap(), payload);
-
       // basic_auth with & without password, plus headers(HeaderPatch)
       for (path, user, pass, expected_auth) in [("/auth", "alice", Some("s3cr3t"), "Basic YWxpY2U6czNjcjN0"), ("/auth-nopw", "bob", None, "Basic Ym9iOg==")] {
         let mut req = http.get(path).basic_auth(user, pass);
@@ -1677,7 +1482,6 @@ mod client_and_requests {
         let resp: EchoResponse = req.send().await.unwrap().json().await.unwrap();
         assert_eq!((resp.method.as_str(), resp.auth.as_deref()), ("GET", Some(expected_auth)));
       }
-
       // PUT, PATCH, DELETE, custom OPTIONS, and HEAD
       let verb_cases = [
         (http.put("/res").body("put-data"), "PUT", "put-data"),
@@ -1691,12 +1495,10 @@ mod client_and_requests {
       }
       let head_resp = http.head("/res").send().await.unwrap();
       assert_eq!((head_resp.status, head_resp.headers.get("x-head-ok")), (200, Some("yes")));
-    }
+    });
 
-    #[tokio::test]
-    async fn postcard_request_and_response_roundtrip_and_decode_errors() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(postcard_request_and_response_roundtrip_and_decode_errors, {
+      let server = spawn_http_sync(|req| {
         if req.path == "/rpc" {
           assert_eq!(req.header("content-type").unwrap_or_default(), "application/x-postcard");
           let decoded: ItemPayload = cordis_integrity::codec::decode_postcard(&req.body).unwrap();
@@ -1712,125 +1514,83 @@ mod client_and_requests {
         (200, vec![("Content-Type".into(), "application/x-postcard".into())], vec![0xFF, 0xFF])
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // Direct RequestBody::postcard sets application/x-postcard
       let req_payload = ItemPayload { name: "sensor".into(), count: 41 };
       let rb = RequestBody::postcard(&req_payload).unwrap();
       assert_eq!(rb.default_content_type(), Some("application/x-postcard"));
-
       // End-to-end binary postcard round-trip via RequestBuilder::postcard + HttpResponse::postcard
       let reply: ItemPayload = http.post("/rpc").postcard(&req_payload).send().await.unwrap().error_for_status().unwrap().postcard().await.unwrap();
       assert_eq!(reply, ItemPayload { name: "ack:sensor".into(), count: 42 });
-
       // Trailing unconsumed bytes are rejected with DecodeError
-      let trailing_err = http.get("/trailing").send().await.unwrap().postcard::<ItemPayload>().await.unwrap_err();
-      assert_eq!(trailing_err.code(), Some(HttpErrorCode::DecodeError));
-
+      expect_err_code(http.get("/trailing").send().await.unwrap().postcard::<ItemPayload>().await, HttpErrorCode::DecodeError);
       // Corrupt postcard bytes are rejected with DecodeError
-      let corrupt_err = http.get("/corrupt").send().await.unwrap().postcard::<ItemPayload>().await.unwrap_err();
-      assert_eq!(corrupt_err.code(), Some(HttpErrorCode::DecodeError));
-    }
+      expect_err_code(http.get("/corrupt").send().await.unwrap().postcard::<ItemPayload>().await, HttpErrorCode::DecodeError);
+    });
 
-    #[tokio::test]
-    async fn forms_form_pairs_multipart_and_response_extraction() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(forms_form_pairs_multipart_and_response_extraction, {
+      let server = spawn_http_sync(|req| {
         if req.path == "/err" {
           return (404, vec![("Content-Type".into(), "text/plain".into())], b"not here".to_vec());
         }
         let ct = req.header("content-type").unwrap_or_default();
         let text = format!("{}|{ct}|{}", req.method, String::from_utf8_lossy(&req.body));
-        (200, vec![("Content-Type".into(), "text/plain".into())], text.into_bytes())
+        ok_text(text.into_bytes())
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // .form(&struct)
       let form_out = http.post("/form").form(&QueryFilter { page: 3, tag: "hello world".into() }).send().await.unwrap().text().await.unwrap();
       assert_eq!(form_out, "POST|application/x-www-form-urlencoded|page=3&tag=hello+world");
-
       // .form_pairs(...)
       let pairs_out = http.post("/pairs").form_pairs([("a", "1"), ("b", "two words")]).send().await.unwrap().text().await.unwrap();
       assert_eq!(pairs_out, "POST|application/x-www-form-urlencoded|a=1&b=two+words");
-
       // error_for_status() on 404
-      let status_err = http.get("/err").send().await.unwrap().error_for_status().unwrap_err();
-      assert_eq!(status_err.code(), Some(HttpErrorCode::StatusError));
+      let status_err = expect_err_code(http.get("/err").send().await.unwrap().error_for_status(), HttpErrorCode::StatusError);
       assert_eq!(status_err.status(), Some(404));
-    }
+    });
 
-    #[tokio::test]
-    async fn deferred_builder_errors_surface_without_sending_network_request() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(deferred_builder_errors_surface_without_sending_network_request, {
       let hits = Arc::new(AtomicUsize::new(0));
       let hits_srv = Arc::clone(&hits);
-      let server = spawn_http_server(move |_| {
+      let server = spawn_http_sync(move |_| {
         let hits = Arc::clone(&hits_srv);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          (200, vec![], b"ok".to_vec())
-        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        status_resp(200, b"ok".to_vec())
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // 1. bearer_auth error
-      let err = http.get("/never").bearer_auth("bad\r\ntoken").send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.get("/never").bearer_auth("bad\r\ntoken").send().await, HttpErrorCode::ConfigError);
       // 2. basic_auth error
-      let err = http.get("/never").basic_auth("user:colon", Some("pw")).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.get("/never").basic_auth("user:colon", Some("pw")).send().await, HttpErrorCode::ConfigError);
       // 3. query error
-      let err = http.get("/never").query(&"bare-string").send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.get("/never").query(&"bare-string").send().await, HttpErrorCode::ConfigError);
       // 4. json error
-      let err = http.post("/never").json(&FailingSerialize).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.post("/never").json(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
       // 5. postcard error
-      let err = http.post("/never").postcard(&FailingSerialize).send().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.post("/never").postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
       // 6. form error
-      let err = http.post("/never").form(&"bare-string").send_decoded().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-
+      expect_err_code(http.post("/never").form(&"bare-string").send_decoded().await, HttpErrorCode::ConfigError);
       // 7. First error wins when multiple fallible builder steps fail
-      let first_err = http.post("/never").bearer_auth("bad\r\ntoken").json(&FailingSerialize).postcard(&FailingSerialize).send().await.unwrap_err();
-      assert_eq!(first_err.code(), Some(HttpErrorCode::ConfigError));
+      let first_err = expect_err_code(http.post("/never").bearer_auth("bad\r\ntoken").json(&FailingSerialize).postcard(&FailingSerialize).send().await, HttpErrorCode::ConfigError);
       assert!(first_err.to_string().to_ascii_lowercase().contains("bearer"), "expected first error (bearer_auth) to win, got: {first_err}");
-
       // Zero network requests should have reached the server
       assert_eq!(hits.load(Ordering::SeqCst), 0);
-    }
+    });
 
-    #[tokio::test]
-    async fn send_decoded_custom_decoder_head_and_validate_status() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(send_decoded_custom_decoder_head_and_validate_status, {
+      let server = spawn_http_sync(|req| {
         if req.method == "HEAD" {
           return (200, vec![("X-Head-Val".into(), "42".into())], Vec::new());
         }
         if req.path == "/teapot" {
           return (418, vec![("Content-Type".into(), "text/plain".into())], b"short and stout".to_vec());
         }
-        (200, vec![("Content-Type".into(), "text/plain".into())], b"cordis".to_vec())
+        ok_text(b"cordis".to_vec())
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       let _guard = http
         .decoder("reverse", |resp| {
           Box::pin(async move {
@@ -1839,53 +1599,41 @@ mod client_and_requests {
           })
         })
         .unwrap();
-
       let reversed = http.get("/word").response_type(ResponseType::Custom("reverse".into())).send_decoded().await.unwrap().into_text().unwrap();
       assert_eq!(reversed, "sidroc");
-
       // HEAD defaults to ResponseType::Headers in send_decoded
       let head_headers = http.head("/head").send_decoded().await.unwrap().into_headers().unwrap();
       assert_eq!(head_headers.get("x-head-val"), Some("42"));
-
       // Default status validator rejects 418; custom validate_status accepts it
-      let err = http.get("/teapot").send_decoded().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::StatusError));
+      let err = expect_err_code(http.get("/teapot").send_decoded().await, HttpErrorCode::StatusError);
       assert_eq!(err.status(), Some(418));
-
       let teapot = http.get("/teapot").validate_status(|s| s == 418).send_decoded().await.unwrap().into_text().unwrap();
       assert_eq!(teapot, "short and stout");
-    }
+    });
 
-    #[tokio::test]
-    async fn builder_options_cookies_redirects_limits_retry_abort_and_ssrf() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(builder_options_cookies_redirects_limits_retry_abort_and_ssrf, {
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
-      let server = spawn_http_server(move |req| {
+      let server = spawn_http_sync(move |req| {
         let attempts = Arc::clone(&attempts_srv);
-        async move {
-          match req.path.as_str() {
-            "/set-cookie" => (200, vec![("Set-Cookie".into(), "sid=abc; Path=/".into()), ("Content-Type".into(), "text/plain".into())], b"cookie-set".to_vec()),
-            "/check-cookie" => {
-              let cookie = req.header("cookie").unwrap_or_default().to_owned();
-              (200, vec![("Content-Type".into(), "text/plain".into())], cookie.into_bytes())
-            }
-            "/redir" => (302, vec![("Location".into(), "/final".into())], Vec::new()),
-            "/final" => (200, vec![("Content-Type".into(), "text/plain".into())], b"final-ok".to_vec()),
-            "/flaky" => {
-              let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-              if n == 1 { (503, vec![("Retry-After".into(), "0".into())], b"retry".to_vec()) } else { (200, vec![("Content-Type".into(), "text/plain".into())], format!("ok:{n}").into_bytes()) }
-            }
-            "/big" => (200, vec![("Content-Type".into(), "text/plain".into())], vec![b'x'; 256]),
-            _ => (200, vec![], b"ok".to_vec()),
+        match req.path.as_str() {
+          "/set-cookie" => (200, vec![("Set-Cookie".into(), "sid=abc; Path=/".into()), ("Content-Type".into(), "text/plain".into())], b"cookie-set".to_vec()),
+          "/check-cookie" => {
+            let cookie = req.header("cookie").unwrap_or_default().to_owned();
+            ok_text(cookie.into_bytes())
           }
+          "/redir" => (302, vec![("Location".into(), "/final".into())], Vec::new()),
+          "/final" => ok_text(b"final-ok".to_vec()),
+          "/flaky" => {
+            let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+            if n == 1 { (503, vec![("Retry-After".into(), "0".into())], b"retry".to_vec()) } else { ok_text(format!("ok:{n}").into_bytes()) }
+          }
+          "/big" => ok_text(vec![b'x'; 256]),
+          _ => status_resp(200, b"ok".to_vec()),
         }
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // timeouts + decompression limits + pinned_addrs + block_private_ips + allow_loopback
       let r1 = http
         .get("/final")
@@ -1905,18 +1653,12 @@ mod client_and_requests {
         .await
         .unwrap();
       assert_eq!(r1, "final-ok");
-
       // redirect + max_redirects
       let redir_manual = http.get("/redir").redirect(RedirectMode::Manual).send().await.unwrap();
       assert_eq!(redir_manual.status, 302);
-
-      let redir_zero = http.get("/redir").redirect(RedirectMode::Follow).max_redirects(0).send().await.unwrap_err();
-      assert_eq!(redir_zero.code(), Some(HttpErrorCode::RedirectError));
-
+      expect_err_code(http.get("/redir").redirect(RedirectMode::Follow).max_redirects(0).send().await, HttpErrorCode::RedirectError);
       // max_body_bytes
-      let body_limit_err = http.get("/big").max_body_bytes(32).send().await.unwrap().bytes().await.unwrap_err();
-      assert_eq!(body_limit_err.code(), Some(HttpErrorCode::DecodeError));
-
+      expect_err_code(http.get("/big").max_body_bytes(32).send().await.unwrap().bytes().await, HttpErrorCode::DecodeError);
       // retry
       let retry_text = http
         .get("/flaky")
@@ -1928,58 +1670,45 @@ mod client_and_requests {
         .await
         .unwrap();
       assert_eq!(retry_text, "ok:2");
-
       // signal (pre-aborted)
       let ctrl = AbortController::new();
       ctrl.abort_with_reason("builder-abort");
-      let abort_err = http.get("/final").signal(ctrl.signal()).timeout(Duration::from_secs(2).as_millis() as u64).send().await.unwrap_err();
-      assert_eq!(abort_err.code(), Some(HttpErrorCode::Aborted));
-    }
+      expect_err_code(http.get("/final").signal(ctrl.signal()).timeout(Duration::from_secs(2).as_millis() as u64).send().await, HttpErrorCode::Aborted);
+    });
 
-    #[tokio::test]
-    async fn try_clone_replayable_executes_independently_and_rejects_streams() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(try_clone_replayable_executes_independently_and_rejects_streams, {
       let hits = Arc::new(AtomicUsize::new(0));
       let hits_srv = Arc::clone(&hits);
-      let server = spawn_http_server(move |req| {
+      let server = spawn_http_sync(move |req| {
         let hits = Arc::clone(&hits_srv);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          let reply = EchoResponse {
-            auth: req.header("authorization").map(str::to_owned),
-            omitted_present: req.headers.contains_key("x-clone-only"),
-            multi: req.headers_all("x-shared").to_vec(),
-            content_type: req.header("content-type").map(str::to_owned),
-            method: req.method,
-            path: req.path,
-            body: String::from_utf8_lossy(&req.body).into_owned(),
-          };
-          (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&reply).unwrap())
-        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        let reply = EchoResponse {
+          auth: req.header("authorization").map(str::to_owned),
+          omitted_present: req.headers.contains_key("x-clone-only"),
+          multi: req.headers_all("x-shared").to_vec(),
+          content_type: req.header("content-type").map(str::to_owned),
+          method: req.method,
+          path: req.path,
+          body: String::from_utf8_lossy(&req.body).into_owned(),
+        };
+        ok_json(&reply)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // Direct RequestConfig::try_clone: replayable succeeds, streaming returns None
       let replayable_cfg = RequestConfig::new().method("POST").header("X-Test", "1").param("k", "v").body("hello");
       let cloned_cfg = replayable_cfg.try_clone().expect("replayable RequestConfig should clone");
       assert_eq!(cloned_cfg.method.as_deref(), Some("POST"));
       assert_eq!(cloned_cfg.params, vec![("k".into(), "v".into())]);
       assert!(cloned_cfg.body.is_replayable());
-
       let streaming_cfg = RequestConfig::new().body(RequestBody::stream(futures_util::stream::iter(vec![Ok(Bytes::from_static(b"chunk"))]), Some("application/octet-stream".into())));
       assert!(streaming_cfg.try_clone().is_none());
-
       // Replayable RequestBuilder::try_clone executes both original and mutated clone independently
       let payload = ItemPayload { name: "cloned-item".into(), count: 9 };
       let original = http.post("/items").bearer_auth("tok_clone").header("X-Shared", "base").param("a", "1").json(&payload);
       let cloned = original.try_clone().expect("replayable RequestBuilder should clone").header("X-Clone-Only", "yes").param("b", "2");
-
       let orig_resp: EchoResponse = original.send().await.unwrap().json().await.unwrap();
       let clone_resp: EchoResponse = cloned.send().await.unwrap().json().await.unwrap();
-
       assert_eq!(hits.load(Ordering::SeqCst), 2);
       assert_eq!(orig_resp.method, "POST");
       assert_eq!(orig_resp.path, "/items?a=1");
@@ -1987,127 +1716,102 @@ mod client_and_requests {
       assert!(!orig_resp.omitted_present);
       assert_eq!(orig_resp.multi, vec!["base".to_string()]);
       assert_eq!(serde_json::from_str::<ItemPayload>(&orig_resp.body).unwrap(), payload);
-
       assert_eq!(clone_resp.method, "POST");
       assert_eq!(clone_resp.path, "/items?a=1&b=2");
       assert_eq!(clone_resp.auth.as_deref(), Some("Bearer tok_clone"));
       assert!(clone_resp.omitted_present);
       assert_eq!(clone_resp.multi, vec!["base".to_string()]);
       assert_eq!(serde_json::from_str::<ItemPayload>(&clone_resp.body).unwrap(), payload);
-
       // Streaming RequestBuilder::try_clone returns None (direct stream and stream + build_err)
       let stream_builder = http.post("/stream").body(RequestBody::stream(futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]), Some("application/octet-stream".into())));
       assert!(stream_builder.try_clone().is_none());
-
       let stream_with_err = http.post("/stream").body(RequestBody::stream(futures_util::stream::iter(vec![Ok(Bytes::from_static(b"part1"))]), None)).bearer_auth("bad\r\ntoken");
       assert!(stream_with_err.try_clone().is_none());
-    }
+    });
 
-    #[tokio::test]
-    async fn try_clone_preserves_deferred_build_err_for_replayable_builder() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(try_clone_preserves_deferred_build_err_for_replayable_builder, {
       let hits = Arc::new(AtomicUsize::new(0));
       let hits_srv = Arc::clone(&hits);
-      let server = spawn_http_server(move |_| {
+      let server = spawn_http_sync(move |_| {
         let hits = Arc::clone(&hits_srv);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          (200, vec![], b"ok".to_vec())
-        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        status_resp(200, b"ok".to_vec())
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       let original = http.post("/never").body("replayable").bearer_auth("invalid\r\ntoken");
       let cloned = original.try_clone().expect("replayable builder with deferred build_err should still clone");
-
       let err_orig = original.send().await.unwrap_err();
       let err_clone = cloned.send().await.unwrap_err();
-
       assert!(err_orig.is_config());
       assert!(err_clone.is_config());
       assert_eq!(err_orig.message(), err_clone.message());
       assert_eq!(hits.load(Ordering::SeqCst), 0);
-    }
+    });
 
-    #[tokio::test]
-    async fn live_http_error_predicates_match_server_failures() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(live_http_error_predicates_match_server_failures, {
       let server = spawn_http_server(|req| async move {
         match req.path.as_str() {
           "/status" => (404, vec![("Content-Type".into(), "text/plain".into())], b"missing".to_vec()),
           "/redir" => (302, vec![("Location".into(), "/status".into())], Vec::new()),
           "/bad-json" => (200, vec![("Content-Type".into(), "application/json".into())], b"{not-valid-json".to_vec()),
           "/slow" => std::future::pending().await,
-          _ => (200, vec![], b"ok".to_vec()),
+          _ => status_resp(200, b"ok".to_vec()),
         }
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..HttpConfig::default() });
       // StatusError
       let status_err = http.get("/status").send().await.unwrap().error_for_status().unwrap_err();
       assert!(status_err.is_status());
       assert!(!status_err.is_retryable());
       assert_eq!(status_err.status(), Some(404));
-
       // RedirectError
       let redir_err = http.get("/redir").redirect(RedirectMode::Follow).max_redirects(0).send().await.unwrap_err();
       assert!(redir_err.is_redirect());
       assert!(!redir_err.is_retryable());
-
       // DecodeError
       let decode_err = http.get("/bad-json").send().await.unwrap().json::<ItemPayload>().await.unwrap_err();
       assert!(decode_err.is_decode());
       assert!(!decode_err.is_retryable());
-
       // ConfigError
       let config_err = http.get("/status").bearer_auth("bad\r\ntoken").send().await.unwrap_err();
       assert!(config_err.is_config());
       assert!(!config_err.is_retryable());
-
       // Aborted
       let ctrl = AbortController::new();
       ctrl.abort_with_reason("live-abort");
       let abort_err = http.get("/status").signal(ctrl.signal()).send().await.unwrap_err();
       assert!(abort_err.is_aborted());
       assert!(!abort_err.is_retryable());
-
       // Timeout (retryable)
       let timeout_err = http.get("/slow").timeout(50).send().await.unwrap_err();
       assert!(timeout_err.is_timeout());
       assert!(timeout_err.is_retryable());
-
       // NetworkError (retryable): closed ephemeral port refuses connections
       let closed_port = closed_ephemeral_port().await;
       let net_err = http.get(format!("http://127.0.0.1:{closed_port}/unreachable")).send().await.unwrap_err();
       assert!(net_err.is_network());
       assert!(net_err.is_retryable());
-    }
+    });
   }
 
   mod delta_config_compile {
+    use crate::common::*;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cordis_core::Context;
     use cordis_http::{ClientIdentity, HeaderPatch, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, ProxyConfig, RequestConfig, RetryConfig, validate_http_config};
 
-    use crate::common::{spawn_http_server, tls_cache_read_guard};
-
     #[cfg(feature = "tls")]
     mod tls_delta_tests {
+      use crate::common::*;
       use std::sync::Arc;
 
+      use crate::transport::tls_and_h2::propagation_server::{ServerKexMode, mtls_config_a, mtls_config_b, spawn_tls_server};
       use cordis_core::{Context, EventOptions};
       use cordis_http::{HeaderPatch, HttpConfig, HttpErrorCode, HttpFetchEvent, HttpTlsConfig, RequestConfig, cached_http_rustls_client_config, validated_tls_cache_builds, validated_tls_cache_hits};
-
-      use crate::common::{single_worker_http, tls_cache_write_guard};
-      use crate::transport::tls_and_h2::propagation_server::{ServerKexMode, mtls_config_a, mtls_config_b, spawn_tls_server};
 
       fn attach_tls_swap_hook(ctx: &Context, tls: HttpTlsConfig) -> cordis_core::Disposable {
         let replacement = Arc::new(tls);
@@ -2133,11 +1837,9 @@ mod client_and_requests {
         let _tls_guard = tls_cache_write_guard().await;
         let (server, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
         let url = format!("https://localhost:{}/delta-tls", server.port());
-
         let unique_tls = mtls_config_a().with_session_cache_capacity(811);
         let (ctx, http) = single_worker_http(HttpConfig { headers: HeaderPatch::new().set("x-base", "base-val"), tls: Some(unique_tls.clone()), ..HttpConfig::default() });
         let builds_before = validated_tls_cache_builds();
-
         for cfg in [
           RequestConfig::new(),
           RequestConfig::new().header("x-request-id", "req-1"),
@@ -2157,32 +1859,26 @@ mod client_and_requests {
         let _tls_guard = tls_cache_write_guard().await;
         let (server, _conns) = spawn_tls_server(true, ServerKexMode::Hybrid).await;
         let url = format!("https://localhost:{}/intercept-tls", server.port());
-
         let tls_a = mtls_config_a().with_session_cache_capacity(812);
         let tls_b = mtls_config_b().with_session_cache_capacity(813);
         let _ = cached_http_rustls_client_config(&tls_b).unwrap();
-
         let (ctx, http) = single_worker_http(HttpConfig::default().with_tls(tls_a));
         let before = http.request(&url, RequestConfig::new().header("x-phase", "before")).await.unwrap().text().await.unwrap();
         assert!(before.contains("client=client-a"), "expected client-a before interceptor, got: {before}");
-
         let hook = attach_tls_swap_hook(&ctx, tls_b);
         let hits_before_swap = validated_tls_cache_hits();
         let after = http.request(&url, RequestConfig::new().header("x-phase", "after")).await.unwrap().text().await.unwrap();
         assert!(after.contains("client=client-b"), "interceptor-swapped init.tls must present client-b, got: {after}");
         assert!(validated_tls_cache_hits() > hits_before_swap, "replacing init.tls with a different digest must fall back to cached_http_rustls_client_config");
-
         hook.dispose().await.unwrap();
         let _bad_hook = attach_tls_swap_hook(&ctx, HttpTlsConfig::new().with_custom_ca_pem(b"not-valid-pem".to_vec()));
         let err = http.request(&url, RequestConfig::new()).await.expect_err("invalid interceptor-swapped init.tls must fail closed");
-        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
+        assert_err_code(&err, HttpErrorCode::ConfigError);
         ctx.fiber().dispose().await.unwrap();
       }
     }
 
-    #[tokio::test]
-    async fn invalid_per_request_overrides_match_full_validation_errors_exactly() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(invalid_per_request_overrides_match_full_validation_errors_exactly, {
       let ctx = Context::new();
       let base_cfg = HttpConfig {
         base_url: Some("http://127.0.0.1:9".into()),
@@ -2192,7 +1888,6 @@ mod client_and_requests {
         ..HttpConfig::default()
       };
       let http = Http::register(&ctx, base_cfg.clone()).unwrap();
-
       let invalid_overrides: Vec<(&str, HttpConfig)> = vec![
         ("invalid base_url scheme", HttpConfig { base_url: Some("ftp://example.com".into()), ..HttpConfig::default() }),
         ("invalid header name", HttpConfig { headers: HeaderPatch::new().set("bad header", "val"), ..HttpConfig::default() }),
@@ -2206,56 +1901,46 @@ mod client_and_requests {
         ("empty tls client identity", HttpConfig { tls: Some(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))), ..HttpConfig::default() }),
         ("invalid tls PEM", HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())), ..HttpConfig::default() }),
       ];
-
       for (label, ov) in invalid_overrides {
         let expected = validate_http_config(&base_cfg.merge(&ov)).expect_err(&format!("full validation must reject {label}"));
         let actual = http.request("/test", RequestConfig { config: ov, ..RequestConfig::new() }).await.expect_err(&format!("delta validation must reject {label}"));
         assert_eq!(actual.code(), Some(HttpErrorCode::ConfigError), "expected ConfigError for {label}");
         assert_eq!(actual.message(), expected.to_string(), "error message mismatch for {label}");
       }
-
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn inherited_headers_proxy_retry_and_intercepts_are_preserved_under_overrides() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(inherited_headers_proxy_retry_and_intercepts_are_preserved_under_overrides, {
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
-      let origin = spawn_http_server(move |req| {
+      let origin = spawn_http_sync(move |req| {
         let attempts = Arc::clone(&attempts_srv);
-        async move {
-          let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-          if req.path == "/flaky" && n == 1 {
-            return (503, vec![], b"retry-me".to_vec());
-          }
-          let summary = format!(
-            "path={}|base={}|override={}|omitted={}|req={}|intercept={}",
-            req.path,
-            req.header("x-base").unwrap_or(""),
-            req.header("x-override").unwrap_or(""),
-            req.header("x-omit").unwrap_or(""),
-            req.header("x-req").unwrap_or(""),
-            req.header("x-intercept").unwrap_or(""),
-          );
-          (200, vec![("content-type".into(), "text/plain".into())], summary.into_bytes())
+        let n = attempts.fetch_add(1, Ordering::SeqCst) + 1;
+        if req.path == "/flaky" && n == 1 {
+          return status_resp(503, b"retry-me".to_vec());
         }
+        let summary = format!(
+          "path={}|base={}|override={}|omitted={}|req={}|intercept={}",
+          req.path,
+          req.header("x-base").unwrap_or(""),
+          req.header("x-override").unwrap_or(""),
+          req.header("x-omit").unwrap_or(""),
+          req.header("x-req").unwrap_or(""),
+          req.header("x-intercept").unwrap_or(""),
+        );
+        (200, vec![("content-type".into(), "text/plain".into())], summary.into_bytes())
       })
       .await;
-
       // Local HTTP forward proxy that records proxied requests and forwards to origin.
       let proxy_hits = Arc::new(AtomicUsize::new(0));
       let proxy_hits_srv = Arc::clone(&proxy_hits);
-      let proxy = spawn_http_server(move |req| {
+      let proxy = spawn_http_sync(move |req| {
         let hits = Arc::clone(&proxy_hits_srv);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          let summary = format!("proxied={}|base={}|req={}", req.path, req.header("x-base").unwrap_or(""), req.header("x-req").unwrap_or(""));
-          (200, vec![("content-type".into(), "text/plain".into())], summary.into_bytes())
-        }
+        hits.fetch_add(1, Ordering::SeqCst);
+        let summary = format!("proxied={}|base={}|req={}", req.path, req.header("x-base").unwrap_or(""), req.header("x-req").unwrap_or(""));
+        (200, vec![("content-type".into(), "text/plain".into())], summary.into_bytes())
       })
       .await;
-
       let ctx = Context::new();
       let base_cfg = HttpConfig {
         base_url: Some(origin.url()),
@@ -2264,7 +1949,6 @@ mod client_and_requests {
         ..HttpConfig::default()
       };
       let root = Http::register(&ctx, base_cfg).unwrap();
-
       // 1. Per-request header overrides preserve inherited base headers and retry policy.
       let flaky_body = root
         .request("/flaky", RequestConfig::new().header("x-override", "req-val").omit_header("x-omit").header("x-req", "trace-1").timeout(5_000))
@@ -2275,7 +1959,6 @@ mod client_and_requests {
         .unwrap();
       assert_eq!(attempts.load(Ordering::SeqCst), 2, "inherited retry policy must retry 503 once");
       assert_eq!(flaky_body, "path=/flaky|base=from-base|override=req-val|omitted=|req=trace-1|intercept=");
-
       // 2. Extended client with proxy preserves inherited compiled proxy under per-request timeout/header override.
       let proxied_client = root.extend(HttpConfig { proxy: Some(ProxyConfig::http(proxy.url())), ..HttpConfig::default() });
       let proxied_body = proxied_client
@@ -2289,20 +1972,17 @@ mod client_and_requests {
       assert!(proxied_body.contains("proxied=http://example.invalid/via-proxy"), "unexpected proxy body: {proxied_body}");
       assert!(proxied_body.contains("base=from-base"), "unexpected proxy body: {proxied_body}");
       assert!(proxied_body.contains("req=proxy-trace"), "unexpected proxy body: {proxied_body}");
-
       // 3. Context intercept + per-request override preserves intercepted headers while applying per-request override.
       let intercepted_ctx = ctx.extend().intercept::<Http>(HttpConfig { headers: HeaderPatch::new().set("x-intercept", "from-ctx"), ..HttpConfig::default() });
       let intercepted_http = root.for_context(&intercepted_ctx);
       let ic_body = intercepted_http.request("/ctx-check", RequestConfig::new().header("x-req", "trace-2")).await.unwrap().text().await.unwrap();
       assert_eq!(ic_body, "path=/ctx-check|base=from-base|override=base-val|omitted=remove-me|req=trace-2|intercept=from-ctx");
-
       // 4. Partial RetryConfig overrides preserve inherited retry fields across extend, intercepts, and per-request calls.
       attempts.store(0, Ordering::SeqCst);
       let extended_retry = root.extend(HttpConfig { retry: Some(RetryConfig { delay: Some(1), ..RetryConfig::default() }), ..HttpConfig::default() });
       let ext_body = extended_retry.request("/flaky", RequestConfig::new()).await.expect("extend with partial RetryConfig must preserve inherited max_retries").text().await.unwrap();
       assert_eq!(attempts.load(Ordering::SeqCst), 2, "extended client must still retry 503 using inherited max_retries");
       assert!(ext_body.starts_with("path=/flaky|"), "unexpected body: {ext_body}");
-
       attempts.store(0, Ordering::SeqCst);
       let retry_intercept_ctx = ctx.extend().intercept::<Http>(HttpConfig { retry: Some(RetryConfig { jitter: Some(false), ..RetryConfig::default() }), ..HttpConfig::default() });
       let retry_intercept_http = root.for_context(&retry_intercept_ctx);
@@ -2315,107 +1995,85 @@ mod client_and_requests {
         .unwrap();
       assert_eq!(attempts.load(Ordering::SeqCst), 2, "intercept + per-request partial RetryConfig must still retry 503");
       assert!(ic_retry_body.starts_with("path=/flaky|"), "unexpected body: {ic_retry_body}");
-
       // 5. Explicit max_retries: Some(0) disables inherited retries.
       attempts.store(0, Ordering::SeqCst);
       let no_retry_resp = root.request("/flaky", RequestConfig::new().retry(RetryConfig { max_retries: Some(0), ..RetryConfig::default() })).await.unwrap();
       assert_eq!(no_retry_resp.status, 503, "explicit max_retries: Some(0) must disable inherited retries");
       assert_eq!(attempts.load(Ordering::SeqCst), 1, "explicit max_retries: Some(0) must execute only one attempt");
-
       ctx.fiber().dispose().await.unwrap();
-    }
+    });
 
-    #[tokio::test]
-    async fn late_bound_context_intercepts() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let srv = spawn_http_server(|req| async move {
+    http_test!(late_bound_context_intercepts, {
+      let srv = spawn_http_sync(|req| {
         let early = req.header("x-early").unwrap_or_default();
         let late = req.header("x-late").unwrap_or_default();
-        (200, vec![("Content-Type".into(), "text/plain".into())], format!("early={early}|late={late}").into_bytes())
+        ok_text(format!("early={early}|late={late}").into_bytes())
       })
       .await;
-
       // 1. Intercept present at registration time takes effect.
       let ctx_early = Context::new().intercept::<Http>(HttpConfig { headers: HeaderPatch::new().set("x-early", "v1"), ..HttpConfig::default() });
       let http_reg = Http::register(&ctx_early, HttpConfig { base_url: Some(srv.url()), ..HttpConfig::default() }).unwrap();
-      let body_reg = http_reg.get("/check").send().await.unwrap().text().await.unwrap();
-      assert_eq!(body_reg, "early=v1|late=");
+      assert_eq!(get_text(&http_reg, "/check").await, "early=v1|late=");
       ctx_early.fiber().dispose().await.unwrap();
-
       // 2. Intercepts added after Http registration take effect.
-      let root_ctx = Context::new();
-      let root_http = Http::register(&root_ctx, HttpConfig { base_url: Some(srv.url()), ..HttpConfig::default() }).unwrap();
+      let (root_ctx, root_http) = http_client(HttpConfig { base_url: Some(srv.url()), ..HttpConfig::default() });
       let late_ctx = root_ctx.extend().intercept::<Http>(HttpConfig { headers: HeaderPatch::new().set("x-late", "from-late-intercept"), ..HttpConfig::default() });
       let late_http = root_http.for_context(&late_ctx);
-      let body_late = late_http.get("/check").send().await.unwrap().text().await.unwrap();
-      assert_eq!(body_late, "early=|late=from-late-intercept");
-
+      assert_eq!(get_text(&late_http, "/check").await, "early=|late=from-late-intercept");
       root_ctx.fiber().dispose().await.unwrap();
-    }
+    });
   }
 
   mod enhancements {
-    use std::collections::BTreeMap;
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
-
-    use crate::common::{read_http_request_head, spawn_http_server, spawn_raw_server, tls_cache_read_guard};
+    use crate::common::*;
     use cordis_core::Context;
     use cordis_http::{DEFAULT_MAX_BODY_BYTES, Http, HttpConfig, HttpErrorCode, HttpTlsConfig, RequestBody, RequestConfig, RetryConfig, from_postcard_bytes, to_postcard_bytes, validate_http_config};
     use serde::Serialize;
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use tokio::io::AsyncWriteExt;
 
-    #[tokio::test]
-    async fn http_config_tls_validation_merge_postcard_and_register() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(http_config_tls_validation_merge_postcard_and_register, {
       let basic_cfg = HttpConfig { base_url: Some("https://api.example.com".into()), timeout: Some(5_000), ..Default::default() };
       assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&basic_cfg).unwrap()).unwrap(), basic_cfg);
       let tls_a =
         HttpTlsConfig::new().with_require_pq_kex(false).with_webpki_roots(true).with_custom_ca_pem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----").with_session_cache_capacity(128);
       let tls_b = HttpTlsConfig::new().with_require_pq_kex(true).with_webpki_roots(false).with_custom_ca_der(vec![0x30, 0x82]).with_session_cache_capacity(256);
-
       // PartialEq & merge_all
       assert_ne!(tls_a, tls_b);
       let merged = HttpConfig::merge_all(&[HttpConfig { tls: Some(tls_a.clone()), ..Default::default() }, HttpConfig { tls: Some(tls_b.clone()), ..Default::default() }]);
       assert_eq!(merged.tls, Some(tls_b.clone()));
-
       // postcard round-trip
       let encoded = to_postcard_bytes(&merged).unwrap();
       let decoded: HttpConfig = from_postcard_bytes(&encoded).unwrap();
       assert_eq!(decoded.tls, Some(tls_b));
-
       let valid_cfg = HttpConfig { tls: Some(HttpTlsConfig::default()), ..Default::default() };
-
       #[cfg(feature = "tls")]
       {
         // validate_http_config accepts valid TLS config
         assert!(validate_http_config(&valid_cfg).is_ok());
-
         // validate_http_config rejects invalid PEM
         let bad_pem_cfg = HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_pem("not-a-pem")), ..Default::default() };
         assert!(validate_http_config(&bad_pem_cfg).is_err());
-
         // validate_http_config rejects empty DER
         let bad_der_cfg = HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_der(vec![])), ..Default::default() };
         assert!(validate_http_config(&bad_der_cfg).is_err());
-
         // Http::register succeeds with valid HttpTlsConfig
         let ctx = Context::new();
         let http = Http::register(&ctx, valid_cfg);
         assert!(http.is_ok());
-
         // Http::register fails with invalid custom CA PEM
         let ctx2 = Context::new();
         assert!(Http::register(&ctx2, bad_pem_cfg).is_err());
       }
-
       #[cfg(not(feature = "tls"))]
       {
         assert!(validate_http_config(&valid_cfg).is_err());
         let ctx = Context::new();
         assert!(Http::register(&ctx, valid_cfg).is_err());
       }
-    }
+    });
 
     #[derive(Serialize)]
     struct LoginForm {
@@ -2431,49 +2089,39 @@ mod client_and_requests {
       let body = RequestBody::form(&LoginForm { username: "alice smith".into(), count: 42, remember: true, optional_none: None, optional_some: Some("a&b=c".into()) }).unwrap();
       assert_eq!(body.default_content_type(), Some("application/x-www-form-urlencoded"));
       let extract_form = |b: RequestBody| String::from_utf8(b.as_bytes().expect("expected buffered RequestBody").to_vec()).unwrap();
-
       assert_eq!(extract_form(body), "username=alice+smith&count=42&remember=true&optional_some=a%26b%3Dc");
-
       let mut map = BTreeMap::new();
       map.insert("alpha", "1");
       map.insert("beta", "two words");
       let map_body = RequestBody::form(&map).unwrap();
       assert_eq!(extract_form(map_body), "alpha=1&beta=two+words");
-
       let pairs_body = RequestBody::form(&[("k", "v1"), ("k", "v2")]).unwrap();
       assert_eq!(extract_form(pairs_body), "k=v1&k=v2");
-
       let pairs_helper = RequestBody::form_pairs([("x", "hello world"), ("y", "1+2")]);
       assert_eq!(extract_form(pairs_helper), "x=hello+world&y=1%2B2");
     }
 
-    #[tokio::test]
-    async fn form_preserves_explicit_content_type_header() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(form_preserves_explicit_content_type_header, {
+      let server = spawn_http_sync(|req| {
         let ct = req.header("content-type").unwrap_or_default();
         let resp = serde_json::json!({
             "content_type": ct,
             "body_text": String::from_utf8_lossy(&req.body),
         });
-        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+        ok_json(&resp)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
       let resp: serde_json::Value =
         http.request("/form", RequestConfig::new().method("POST").header("Content-Type", "application/x-custom-form").form(&[("a", "1")]).unwrap()).await.unwrap().json().await.unwrap();
       assert_eq!(resp["content_type"].as_str().unwrap(), "application/x-custom-form");
       assert_eq!(resp["body_text"].as_str().unwrap(), "a=1");
-    }
+    });
 
     #[test]
     fn config_limits_defaults_merge_and_disable() {
       let default_cfg = HttpConfig::default();
       assert_eq!(default_cfg.effective_max_body_bytes(), Some(DEFAULT_MAX_BODY_BYTES));
-
       let merged = HttpConfig::merge_all(&[
         HttpConfig { max_body_bytes: Some(1024), ..Default::default() },
         HttpConfig {
@@ -2485,12 +2133,9 @@ mod client_and_requests {
       assert_eq!(merged.effective_max_body_bytes(), None);
     }
 
-    #[tokio::test]
-    async fn consumer_body_limit_rejects_oversized_content_length_and_chunked_without_retrying() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(consumer_body_limit_rejects_oversized_content_length_and_chunked_without_retrying, {
       let attempts = Arc::new(AtomicUsize::new(0));
       let attempts_srv = Arc::clone(&attempts);
-
       let server = spawn_raw_server(move |mut socket| {
         let attempts_srv = Arc::clone(&attempts_srv);
         async move {
@@ -2516,60 +2161,43 @@ mod client_and_requests {
         }
       })
       .await;
-
       let ctx = Context::new();
       let http = Http::register(
         &ctx,
         HttpConfig { base_url: Some(server.url()), max_body_bytes: Some(64), retry: Some(RetryConfig { max_retries: Some(3), delay: Some(1), ..Default::default() }), ..Default::default() },
       )
       .unwrap();
-
       // 1. Content-Length oversized rejected via bytes(), text(), json(), json_bytes()
-      let err = http.request("/cl", RequestConfig::default()).await.unwrap().bytes().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-      let err = http.request("/cl", RequestConfig::default()).await.unwrap().text().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-      let err = http.request("/cl", RequestConfig::default()).await.unwrap().json::<serde_json::Value>().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
-      let err = http.request("/cl", RequestConfig::default()).await.unwrap().json_bytes().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
+      expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().bytes().await, HttpErrorCode::DecodeError);
+      expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().text().await, HttpErrorCode::DecodeError);
+      expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json::<serde_json::Value>().await, HttpErrorCode::DecodeError);
+      expect_err_code(http.request("/cl", RequestConfig::default()).await.unwrap().json_bytes().await, HttpErrorCode::DecodeError);
       // 2. Chunked response without Content-Length rejected mid-stream
-      let err = http.request("/chunked", RequestConfig::default()).await.unwrap().text().await.unwrap_err();
-      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
-
+      expect_err_code(http.request("/chunked", RequestConfig::default()).await.unwrap().text().await, HttpErrorCode::DecodeError);
       // Exactly 5 requests total (zero retries triggered)
       assert_eq!(attempts.load(Ordering::SeqCst), 5);
-
       // 3. Per-request override Some(0) disables the limit and succeeds
       let full = http.request("/cl", RequestConfig::new().max_body_bytes(0)).await.unwrap().bytes().await.unwrap();
       assert_eq!(full.len(), 256);
-
       // 4. Http::extend overrides the limit
       let extended = http.extend(HttpConfig { max_body_bytes: Some(512), ..Default::default() });
       let full = extended.request("/cl", RequestConfig::default()).await.unwrap().bytes().await.unwrap();
       assert_eq!(full.len(), 256);
-    }
+    });
   }
 
   mod multipart {
+    use crate::common::*;
     use std::collections::HashSet;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use bytes::Bytes;
-    use cordis_core::Context;
-    use cordis_http::{Http, HttpConfig, HttpErrorCode, MultipartForm, MultipartPart, RedirectMode, RequestBody, RetryConfig};
 
-    use crate::common::{spawn_http_server, tls_cache_read_guard};
+    use cordis_http::{HttpConfig, HttpErrorCode, MultipartForm, MultipartPart, RedirectMode, RequestBody, RetryConfig};
 
-    #[tokio::test]
-    async fn multipart_http_upload_text_and_binary_with_headers() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let server = spawn_http_server(|req| async move {
+    http_test!(multipart_http_upload_text_and_binary_with_headers, {
+      let server = spawn_http_sync(|req| {
         let ct = req.header("content-type").unwrap_or_default();
         let cl = req.header("content-length").unwrap_or_default();
         let resp = serde_json::json!({
@@ -2577,21 +2205,16 @@ mod client_and_requests {
           "content_length": cl,
           "body": req.body,
         });
-        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+        ok_json(&resp)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
       let binary = vec![0x00, 0x89, b'P', b'N', b'G', b'\r', b'\n', 0xff];
       let form = MultipartForm::with_boundary("cordis-test-boundary_1.0")
         .text("caption", "hello multipart")
         .part("avatar", MultipartPart::bytes(binary.clone()).file_name("pic.png").mime_str("image/png").header("X-Part-Id", "p-42"));
-
       let resp: serde_json::Value = http.post("/upload").multipart(form).send().await.unwrap().json().await.unwrap();
       assert_eq!(resp["content_type"], "multipart/form-data; boundary=cordis-test-boundary_1.0");
-
       let mut expected = Vec::new();
       expected.extend_from_slice(b"--cordis-test-boundary_1.0\r\n");
       expected.extend_from_slice(b"Content-Disposition: form-data; name=\"caption\"\r\n\r\n");
@@ -2602,11 +2225,10 @@ mod client_and_requests {
       expected.extend_from_slice(b"X-Part-Id: p-42\r\n\r\n");
       expected.extend_from_slice(&binary);
       expected.extend_from_slice(b"\r\n--cordis-test-boundary_1.0--\r\n");
-
       let got_body: Vec<u8> = serde_json::from_value(resp["body"].clone()).unwrap();
       assert_eq!(got_body, expected);
       assert_eq!(resp["content_length"], expected.len().to_string());
-    }
+    });
 
     #[test]
     fn multipart_escapes_quotes_and_backslashes_and_encodes_empty_form() {
@@ -2616,7 +2238,6 @@ mod client_and_requests {
       let data = body.as_bytes().expect("expected buffered RequestBody");
       let expected = concat!("--esc-bound\r\n", "Content-Disposition: form-data; name=\"field\\\"a\\\\b\"; filename=\"dir\\\\sub\\\"file\\\".txt\"\r\n\r\n", "val\r\n", "--esc-bound--\r\n",);
       assert_eq!(data, expected.as_bytes());
-
       let empty = MultipartForm::with_boundary("empty-bound");
       let empty_body = RequestBody::multipart(empty).unwrap();
       assert_eq!(empty_body.default_content_type(), Some("multipart/form-data; boundary=empty-bound"));
@@ -2624,16 +2245,11 @@ mod client_and_requests {
       assert_eq!(empty_data, b"--empty-bound--\r\n");
     }
 
-    #[tokio::test]
-    async fn multipart_rejects_header_injection_and_invalid_boundaries() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig::default()).unwrap();
-
+    http_test!(multipart_rejects_header_injection_and_invalid_boundaries, {
+      let (_ctx, http) = http_client(HttpConfig::default());
       // Valid edge-case boundaries (1 byte and 70 bytes)
       assert!(RequestBody::multipart(MultipartForm::with_boundary("a")).is_ok());
       assert!(RequestBody::multipart(MultipartForm::with_boundary("a".repeat(70))).is_ok());
-
       // Invalid boundaries: empty, >70 chars, space, semicolon, quote, CR/LF, non-ASCII
       for bad in ["", &"a".repeat(71), "bad boundary", "bad;boundary", "bad\"boundary", "bad\r\nboundary", "bad\nboundary", "b\u{00e9}"] {
         let err = RequestBody::multipart(MultipartForm::with_boundary(bad)).unwrap_err();
@@ -2641,7 +2257,6 @@ mod client_and_requests {
         let builder_err = http.post("http://127.0.0.1:1/unused").multipart(MultipartForm::with_boundary(bad)).send().await.unwrap_err();
         assert_eq!(builder_err.code(), Some(HttpErrorCode::ConfigError), "expected RequestBuilder ConfigError for boundary {bad:?}");
       }
-
       // Header injection in part name, filename, MIME type, custom header name, custom header value
       let bad_forms = [
         MultipartForm::with_boundary("ok").text("bad\r\nX-Injected: 1", "v"),
@@ -2660,14 +2275,11 @@ mod client_and_requests {
         MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\nnext")),
         MultipartForm::with_boundary("ok").part("f", MultipartPart::text("v").header("X-Ok", "val\0nul")),
       ];
-
       for form in bad_forms {
-        let err = RequestBody::multipart(form.clone()).unwrap_err();
-        assert_eq!(err.code(), Some(HttpErrorCode::ConfigError));
-        let builder_err = http.post("http://127.0.0.1:1/unused").multipart(form).send().await.unwrap_err();
-        assert_eq!(builder_err.code(), Some(HttpErrorCode::ConfigError));
+        expect_err_code(RequestBody::multipart(form.clone()), HttpErrorCode::ConfigError);
+        expect_err_code(http.post("http://127.0.0.1:1/unused").multipart(form).send().await, HttpErrorCode::ConfigError);
       }
-    }
+    });
 
     #[test]
     fn multipart_default_boundaries_are_unique_32_hex_chars() {
@@ -2681,46 +2293,37 @@ mod client_and_requests {
       }
     }
 
-    #[tokio::test]
-    async fn multipart_body_is_replayable_across_307_redirect_and_503_retry() {
-      let _tls_guard = tls_cache_read_guard().await;
+    http_test!(multipart_body_is_replayable_across_307_redirect_and_503_retry, {
       let form = MultipartForm::with_boundary("replay-bound")
         .text("note", "keep-me")
         .part("blob", MultipartPart::bytes(Bytes::from_static(b"\x01\x02\x03")).file_name("blob.bin").mime_str("application/octet-stream"));
       let body = RequestBody::multipart(form.clone()).unwrap();
       assert!(body.is_replayable());
       assert!(body.try_clone_replayable().is_some());
-
       let retry_hits = Arc::new(AtomicUsize::new(0));
       let retry_hits_srv = Arc::clone(&retry_hits);
-      let server = spawn_http_server(move |req| {
+      let server = spawn_http_sync(move |req| {
         let retry_hits_srv = Arc::clone(&retry_hits_srv);
-        async move {
-          if req.path == "/redirect" {
-            return (307, vec![("Location".into(), "/final".into())], Vec::new());
-          }
-          if req.path == "/flaky" {
-            let n = retry_hits_srv.fetch_add(1, Ordering::SeqCst);
-            if n == 0 {
-              return (503, vec![], b"try again".to_vec());
-            }
-          }
-          let resp = serde_json::json!({
-            "method": req.method,
-            "path": req.path,
-            "content_type": req.header("content-type"),
-            "body": req.body,
-          });
-          (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+        if req.path == "/redirect" {
+          return (307, vec![("Location".into(), "/final".into())], Vec::new());
         }
+        if req.path == "/flaky" {
+          let n = retry_hits_srv.fetch_add(1, Ordering::SeqCst);
+          if n == 0 {
+            return status_resp(503, b"try again".to_vec());
+          }
+        }
+        let resp = serde_json::json!({
+          "method": req.method,
+          "path": req.path,
+          "content_type": req.header("content-type"),
+          "body": req.body,
+        });
+        ok_json(&resp)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
       let expected_bytes = Bytes::copy_from_slice(body.as_bytes().expect("expected buffered RequestBody"));
-
       // 1. 307 redirect preserves method, Content-Type, and full multipart body
       let redirected: serde_json::Value = http.post("/redirect").redirect(RedirectMode::Follow).multipart(form.clone()).send().await.unwrap().json().await.unwrap();
       assert_eq!(redirected["method"], "POST");
@@ -2728,7 +2331,6 @@ mod client_and_requests {
       assert_eq!(redirected["content_type"], "multipart/form-data; boundary=replay-bound");
       let got_redirect_body: Vec<u8> = serde_json::from_value(redirected["body"].clone()).unwrap();
       assert_eq!(got_redirect_body, expected_bytes.as_ref());
-
       // 2. 503 retry replays the exact multipart body and Content-Type
       let retry_cfg =
         RetryConfig { max_retries: Some(2), delay: Some(1), max_delay: Some(10), jitter: Some(false), methods: Some(vec!["POST".into()]), status_codes: Some(vec![503]), ..Default::default() };
@@ -2738,21 +2340,16 @@ mod client_and_requests {
       assert_eq!(retried["content_type"], "multipart/form-data; boundary=replay-bound");
       let got_retry_body: Vec<u8> = serde_json::from_value(retried["body"].clone()).unwrap();
       assert_eq!(got_retry_body, expected_bytes.as_ref());
-    }
+    });
 
-    #[tokio::test]
-    async fn multipart_streaming_uploads_mix_text_bytes_stream_and_file_parts() {
-      use crate::common::TempDirGuard;
+    http_test!(multipart_streaming_uploads_mix_text_bytes_stream_and_file_parts, {
       use futures_util::stream;
-
-      let _tls_guard = tls_cache_read_guard().await;
       let tmp = TempDirGuard::new("cordis-http-multipart-file");
       let file_path = tmp.path().join("report.txt");
       // 96 KiB payload spans multiple 64 KiB file stream chunks.
       let file_data: Vec<u8> = (0..(96 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
       std::fs::write(&file_path, &file_data).unwrap();
-
-      let server = spawn_http_server(|req| async move {
+      let server = spawn_http_sync(|req| {
         let resp = serde_json::json!({
           "content_type": req.header("content-type"),
           "content_length": req.header("content-length"),
@@ -2760,16 +2357,12 @@ mod client_and_requests {
           "body_len": req.body.len(),
           "body_hash": cordis_integrity::blake3_hash(&req.body).to_hex(),
         });
-        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+        ok_json(&resp)
       })
       .await;
-
-      let ctx = Context::new();
-      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
-
+      let (_ctx, http) = http_client(HttpConfig { base_url: Some(server.url()), ..Default::default() });
       let stream_chunks = vec![Ok(Bytes::from_static(b"chunk-one-")), Ok(Bytes::from_static(b"chunk-two"))];
       let stream_bytes = b"chunk-one-chunk-two";
-
       // Build expected wire body shared by both known-length and unknown-length uploads.
       let mut expected = Vec::new();
       expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello streaming\r\n");
@@ -2780,7 +2373,6 @@ mod client_and_requests {
       expected.extend_from_slice(&file_data);
       expected.extend_from_slice(b"\r\n--stream-bound--\r\n");
       let expected_hash = cordis_integrity::blake3_hash(&expected).to_hex();
-
       // 1. All parts have known length (text + bytes + stream_with_length + file) -> exact Content-Length, no chunked.
       let known_form = MultipartForm::with_boundary("stream-bound")
         .text("title", "hello streaming")
@@ -2791,14 +2383,12 @@ mod client_and_requests {
         .unwrap();
       assert!(known_form.has_streaming_parts());
       assert_eq!(known_form.encode().unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-
       let known_resp: serde_json::Value = http.post("/upload-known").multipart(known_form).send().await.unwrap().json().await.unwrap();
       assert_eq!(known_resp["content_type"], "multipart/form-data; boundary=stream-bound");
       assert_eq!(known_resp["content_length"], expected.len().to_string());
       assert!(known_resp["transfer_encoding"].is_null());
       assert_eq!(known_resp["body_len"], expected.len());
       assert_eq!(known_resp["body_hash"], expected_hash);
-
       // 2. Unknown-length stream part -> chunked transfer encoding, no Content-Length, identical wire body.
       let unknown_form = MultipartForm::with_boundary("stream-bound")
         .text("title", "hello streaming")
@@ -2807,14 +2397,12 @@ mod client_and_requests {
         .file("attachment", &file_path)
         .await
         .unwrap();
-
       let unknown_resp: serde_json::Value = http.post("/upload-chunked").multipart(unknown_form).send().await.unwrap().json().await.unwrap();
       assert_eq!(unknown_resp["content_type"], "multipart/form-data; boundary=stream-bound");
       assert!(unknown_resp["content_length"].is_null());
       assert_eq!(unknown_resp["transfer_encoding"], "chunked");
       assert_eq!(unknown_resp["body_len"], expected.len());
       assert_eq!(unknown_resp["body_hash"], expected_hash);
-
       // 3. Explicit RequestBody::multipart_stream on in-memory form preserves exact Content-Length.
       let mem_form = MultipartForm::with_boundary("mem-stream").text("k", "v");
       let mem_expected = mem_form.encode().unwrap().1;
@@ -2824,16 +2412,15 @@ mod client_and_requests {
       let mem_resp: serde_json::Value = http.post("/upload-mem-stream").body(mem_stream_body).send().await.unwrap().json().await.unwrap();
       assert_eq!(mem_resp["content_length"], mem_expected.len().to_string());
       assert_eq!(mem_resp["body_hash"], cordis_integrity::blake3_hash(&mem_expected).to_hex());
-
       // 4. Error handling: missing file and invalid streaming form boundary fail eagerly with ConfigError.
-      let missing_err = MultipartPart::file(tmp.path().join("does-not-exist.bin")).await.unwrap_err();
-      assert_eq!(missing_err.code(), Some(HttpErrorCode::ConfigError));
+      expect_err_code(MultipartPart::file(tmp.path().join("does-not-exist.bin")).await, HttpErrorCode::ConfigError);
       let bad_stream_form = MultipartForm::with_boundary("bad boundary").stream("s", stream::iter(Vec::<Result<Bytes, cordis_http::HttpError>>::new()));
       assert_eq!(RequestBody::multipart(bad_stream_form).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
-    }
+    });
   }
 
   mod headers_delta_and_config_view {
+    use crate::common::*;
     use std::sync::{Arc, Mutex};
 
     use cordis_core::{Context, EventOptions};
@@ -2880,7 +2467,6 @@ mod client_and_requests {
     async fn borrowed_config_view_and_delta_headers_cover_defaults_overrides_and_auto_decompress_edges() {
       for n in [4usize, 64] {
         let (_ctx, http, transport) = make_client(n, HeaderPatch::new(), None);
-
         // 1. Default GET uses pre-baked accept-encoding and preserves all N base headers.
         http.get("/a").send().await.unwrap();
         let h = transport.take_headers();
@@ -2888,21 +2474,18 @@ mod client_and_requests {
         assert!(h.contains("accept-encoding"));
         assert_eq!(h.get("x-default-0"), Some("val-0"));
         assert_eq!(h.get(&format!("x-default-{}", n - 1)), Some(format!("val-{}", n - 1).as_str()));
-
         // 2. Typed JSON POST injects content-type into delta without clobbering base headers.
         http.post("/b").json(&serde_json::json!({"ok": true})).send().await.unwrap();
         let h = transport.take_headers();
         assert_eq!(h.len(), n + 2);
         assert_eq!(h.get("content-type"), Some("application/json"));
         assert!(h.contains("accept-encoding"));
-
         // 3. Per-request timeout override reuses pre-baked headers and updates timeout.
         http.get("/c").timeout(1234).send().await.unwrap();
         let h = transport.take_headers();
         assert_eq!(transport.last_timeout(), Some(1234));
         assert_eq!(h.len(), n + 1);
         assert!(h.contains("accept-encoding"));
-
         // 4. Per-request Set, Append over base key, and Omit of base key.
         http.get("/d").header("x-override", "yes").append_header("x-default-0", "extra").omit_header("x-default-1").send().await.unwrap();
         let h = transport.take_headers();
@@ -2911,24 +2494,20 @@ mod client_and_requests {
         assert!(!h.contains("x-default-1"));
         assert!(h.contains("accept-encoding"));
         assert_eq!(h.len(), n + 1);
-
         // 5. Per-request Range or Accept-Encoding suppresses auto accept-encoding.
         http.get("/e").header("range", "bytes=0-10").send().await.unwrap();
         let h = transport.take_headers();
         assert_eq!(h.get("range"), Some("bytes=0-10"));
         assert!(!h.contains("accept-encoding"));
-
         http.get("/f").header("accept-encoding", "identity").send().await.unwrap();
         let h = transport.take_headers();
         assert_eq!(h.get("accept-encoding"), Some("identity"));
-
         // 6. Per-request auto_decompress(false) omits accept-encoding.
         http.get("/g").auto_decompress(false).send().await.unwrap();
         let h = transport.take_headers();
         assert!(!h.contains("accept-encoding"));
         assert_eq!(h.len(), n);
       }
-
       // 7. Omitting a base Range or Accept-Encoding re-enables automatic Accept-Encoding.
       let (_ctx, http, transport) = make_client(4, HeaderPatch::new().set("range", "bytes=0-1"), None);
       http.get("/with-base-range").send().await.unwrap();
@@ -2938,7 +2517,6 @@ mod client_and_requests {
       let h = transport.take_headers();
       assert!(!h.contains("range"));
       assert!(h.contains("accept-encoding"));
-
       // 8. Per-request auto_decompress(true) over base auto_decompress(false) adds accept-encoding.
       let (_ctx, http, transport) = make_client(4, HeaderPatch::new(), Some(false));
       http.get("/base-off").send().await.unwrap();
@@ -2950,23 +2528,14 @@ mod client_and_requests {
     #[tokio::test]
     async fn per_request_validation_preserves_error_paths_and_fetch_hook_materializes_config() {
       let (ctx, http, _transport) = make_client(8, HeaderPatch::new(), None);
-
-      let err_url = http.request("/x", RequestConfig::new().base_url("ftp://bad.example")).await.unwrap_err();
-      assert_eq!(err_url.code(), Some(HttpErrorCode::ConfigError));
+      let err_url = expect_err_code(http.request("/x", RequestConfig::new().base_url("ftp://bad.example")).await, HttpErrorCode::ConfigError);
       assert!(err_url.message().contains("base_url"));
-
-      let err_hdr = http.get("/x").header("bad header", "v").send().await.unwrap_err();
-      assert_eq!(err_hdr.code(), Some(HttpErrorCode::ConfigError));
+      let err_hdr = expect_err_code(http.get("/x").header("bad header", "v").send().await, HttpErrorCode::ConfigError);
       assert!(err_hdr.message().contains("headers.bad header"));
-
-      let err_retry = http.get("/x").retry(RetryConfig { delay: Some(1_000), max_delay: Some(100), ..Default::default() }).send().await.unwrap_err();
-      assert_eq!(err_retry.code(), Some(HttpErrorCode::ConfigError));
+      let err_retry = expect_err_code(http.get("/x").retry(RetryConfig { delay: Some(1_000), max_delay: Some(100), ..Default::default() }).send().await, HttpErrorCode::ConfigError);
       assert!(err_retry.message().contains("retry.max_delay"));
-
-      let err_proxy = http.get("/x").proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("10.0.0.0/33")).send().await.unwrap_err();
-      assert_eq!(err_proxy.code(), Some(HttpErrorCode::ConfigError));
+      let err_proxy = expect_err_code(http.get("/x").proxy(ProxyConfig::http("http://127.0.0.1:8080").with_no_proxy("10.0.0.0/33")).send().await, HttpErrorCode::ConfigError);
       assert!(err_proxy.message().contains("proxy.no_proxy"));
-
       // Register an HttpFetchEvent hook and verify it sees the merged config.
       let seen_timeout = Arc::new(Mutex::new(None));
       let seen_timeout_cb = Arc::clone(&seen_timeout);
@@ -2990,19 +2559,18 @@ mod client_and_requests {
 }
 
 mod extra_runtime_and_builder_tests {
+  use crate::common::*;
   #[cfg(feature = "compression")]
   #[test]
   fn compress_stream_keeps_small_chunks_inline_after_threshold() {
+    use cordis_http::{Bytes, CompressionEncoding, codec::compress_stream};
+    use futures_util::{Stream as _, StreamExt};
     use std::io::Read as _;
     use std::pin::Pin;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::task::Poll;
-
-    use cordis_http::{Bytes, CompressionEncoding, codec::compress_stream};
-    use futures_util::{Stream as _, StreamExt};
     use tokio::sync::mpsc;
-
     fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
       let mut out = Vec::new();
       match enc {
@@ -3018,18 +2586,15 @@ mod extra_runtime_and_builder_tests {
       }
       out
     }
-
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
     rt.block_on(async {
       let threshold = 16 * 1024;
       let block_32k: Bytes = Bytes::from((0..(32 * 1024)).map(|i| ((i * 31) % 251) as u8).collect::<Vec<u8>>());
       let small_chunk: Bytes = Bytes::from_static(b"small-inline-chunk-after-threshold");
-
       for enc in [CompressionEncoding::Gzip, CompressionEncoding::Deflate, CompressionEncoding::Br] {
         let (tx, mut rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(8);
         let polled_pending = Arc::new(AtomicBool::new(false));
         let polled_pending_s = Arc::clone(&polled_pending);
-
         let inp = futures_util::stream::poll_fn(move |cx| match rx.poll_recv(cx) {
           Poll::Ready(Some(item)) => {
             polled_pending_s.store(false, Ordering::Release);
@@ -3042,7 +2607,6 @@ mod extra_runtime_and_builder_tests {
           }
         });
         let mut s = compress_stream(enc, inp, threshold, |e| e);
-
         // 1. Feed 32 KiB (> threshold) so cumulative total_in >= offload_threshold.
         tx.send(Ok(block_32k.clone())).await.unwrap();
         let mut compressed = Vec::new();
@@ -3056,7 +2620,6 @@ mod extra_runtime_and_builder_tests {
         {
           compressed.extend_from_slice(&chunk.unwrap());
         }
-
         // 2. Occupy the sole blocking thread.
         let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
         let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
@@ -3065,7 +2628,6 @@ mod extra_runtime_and_builder_tests {
           let _ = release_rx.recv();
         });
         entered_rx.await.unwrap();
-
         // 3. Feed a small chunk (< threshold) while the blocking pool is occupied.
         // Because compress_stream checks batch_len >= offload_threshold (not total_in),
         // it must compress inline and reach input Poll::Pending without blocking.
@@ -3084,7 +2646,6 @@ mod extra_runtime_and_builder_tests {
           }
         };
         tokio::time::timeout(std::time::Duration::from_millis(500), drain_small).await.unwrap_or_else(|_| panic!("small chunk after threshold must run inline without blocking pool for {enc:?}"));
-
         // 4. Release blocking pool, send EOF, and verify full roundtrip.
         release_tx.send(()).unwrap();
         blocker.await.unwrap();
@@ -3102,47 +2663,38 @@ mod extra_runtime_and_builder_tests {
   #[tokio::test]
   async fn multipart_part_file_streams_multi_chunk_and_empty_files() {
     use cordis_http::{HttpConfig, MultipartForm, MultipartPart, RequestBody};
-
-    let tmp = crate::common::TempDirGuard::new("cordis-http-mp-file-stream");
+    let tmp = TempDirGuard::new("cordis-http-mp-file-stream");
     let big_path = tmp.path().join("payload.bin");
     let big_data: Vec<u8> = (0..(192 * 1024 + 37)).map(|i| ((i * 17 + 3) % 251) as u8).collect();
     std::fs::write(&big_path, &big_data).unwrap();
-
     let empty_path = tmp.path().join("empty.txt");
     std::fs::write(&empty_path, b"").unwrap();
-
-    let srv = crate::common::spawn_http_server(|req| async move {
+    let srv = spawn_http_sync(|req| {
       let hash = cordis_integrity::blake3_hash(&req.body).to_hex();
       let cl = req.headers.get("content-length").and_then(|v| v.first()).cloned();
       let payload = serde_json::json!({ "body_len": req.body.len(), "body_hash": hash, "content_length": cl });
       (200, vec![("content-type".into(), "application/json".into())], serde_json::to_vec(&payload).unwrap())
     })
     .await;
-
-    let (ctx, http) = crate::common::single_worker_http(HttpConfig { base_url: Some(srv.url_for("")), ..HttpConfig::default() });
-
+    let (ctx, http) = single_worker_http(HttpConfig { base_url: Some(srv.url_for("")), ..HttpConfig::default() });
     let expected_form = MultipartForm::with_boundary("multi-chunk-b")
       .part("big", MultipartPart::bytes(big_data.clone()).file_name("payload.bin").mime_str("application/octet-stream"))
       .part("empty", MultipartPart::bytes(Vec::new()).file_name("empty.txt").mime_str(cordis_http::mime_type_for_path("empty.txt")));
     let expected_bytes = expected_form.encode().unwrap().1;
     let expected_hash = cordis_integrity::blake3_hash(&expected_bytes).to_hex();
-
     let file_form = MultipartForm::with_boundary("multi-chunk-b").file("big", &big_path).await.unwrap().file("empty", &empty_path).await.unwrap();
     let body = RequestBody::multipart(file_form).unwrap();
     assert_eq!(body.content_length(), Some(expected_bytes.len() as u64));
-
     let resp: serde_json::Value = http.post("/upload-files").body(body).send().await.unwrap().json().await.unwrap();
     assert_eq!(resp["content_length"], expected_bytes.len().to_string());
     assert_eq!(resp["body_len"], expected_bytes.len());
     assert_eq!(resp["body_hash"], expected_hash);
-
     ctx.fiber().dispose().await.unwrap();
   }
 
   #[test]
   fn bytes_to_native_and_tls_config_digest_caching() {
     use cordis_http::{Bytes, HttpTlsConfig, bytes_to_native};
-
     // bytes_to_native handles empty, uniquely-owned, and shared/sliced Bytes accurately.
     assert!(bytes_to_native(Bytes::new()).is_empty());
     let owned = Bytes::from(vec![1u8, 2, 3, 4, 5]);
@@ -3150,11 +2702,9 @@ mod extra_runtime_and_builder_tests {
     let shared_base = Bytes::from_static(b"hello-world");
     let shared_slice = shared_base.slice(6..11);
     assert_eq!(bytes_to_native(shared_slice).as_ref(), b"world");
-
     let base = HttpTlsConfig::new();
     let d_base = base.digest();
     assert_eq!((base.digest(), base.clone().digest()), (d_base, d_base));
-
     for (mutated, fresh) in [
       (base.clone().with_require_pq_kex(true), HttpTlsConfig::new().with_require_pq_kex(true)),
       (base.clone().with_webpki_roots(false), HttpTlsConfig::new().with_webpki_roots(false)),
@@ -3169,12 +2719,10 @@ mod extra_runtime_and_builder_tests {
 
   #[tokio::test]
   async fn send_decoded_content_type_handles_multibyte_utf8_short_and_standard_values() {
-    use std::sync::Arc;
-
     use cordis_core::Context;
     use cordis_http::{DecodedValue, FetchFuture, FetchInit, Http, HttpConfig, HttpResponse, HttpTransport};
+    use std::sync::Arc;
     use url::Url;
-
     struct StaticContentTypeTransport {
       content_type: Option<String>,
       body: &'static [u8],
@@ -3192,7 +2740,6 @@ mod extra_runtime_and_builder_tests {
         })
       }
     }
-
     async fn decode_with_ct(content_type: Option<&str>, body: &'static [u8]) -> DecodedValue {
       let ctx = Context::new();
       let transport = Arc::new(StaticContentTypeTransport { content_type: content_type.map(ToOwned::to_owned), body });
@@ -3202,7 +2749,6 @@ mod extra_runtime_and_builder_tests {
       ctx.fiber().dispose().await.unwrap();
       decoded
     }
-
     // Multi-byte UTF-8 headers where byte offsets 5 and/or len - 5 land mid-codepoint,
     // plus empty and short (< 5 bytes) headers must never panic and must fall back to ArrayBuffer.
     let fallback_cases = [
@@ -3223,14 +2769,12 @@ mod extra_runtime_and_builder_tests {
       let val = decode_with_ct(Some(ct), b"raw-bytes").await;
       assert_eq!(val.into_bytes().unwrap().as_ref(), b"raw-bytes", "expected ArrayBuffer fallback for Content-Type: {ct:?}");
     }
-
     // JSON detection: application/json, +json suffix (ASCII case-insensitive), and absent header.
     for ct in [Some("application/json"), Some("APPLICATION/JSON; charset=utf-8"), Some("application/problem+json"), Some("application/vnd.api+JSON; charset=utf-8"), Some("application/é+json"), None]
     {
       let val: serde_json::Value = decode_with_ct(ct, br#"{"ok":true}"#).await.into_json().unwrap();
       assert_eq!(val, serde_json::json!({ "ok": true }), "expected Json for Content-Type: {ct:?}");
     }
-
     // Text detection: text/ prefix (ASCII case-insensitive).
     for ct in ["text/plain", "TEXT/HTML; charset=utf-8", "Text/csv"] {
       let val = decode_with_ct(Some(ct), b"hello text").await.into_text().unwrap();
@@ -3240,9 +2784,7 @@ mod extra_runtime_and_builder_tests {
 
   #[tokio::test]
   async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() {
-    use crate::common::{read_http_request, spawn_raw_server, write_http_ok};
     use cordis_http::{HttpConfig, ProxyConfig, RedirectMode, RetryConfig, validate_http_config};
-
     let retry_fluent = RetryConfig::new().max_retries(3).delay(50).max_delay(500).backoff_factor(1.5).jitter(false).methods(["GET", "HEAD"]).status_codes([429, 503]);
     let retry_literal = RetryConfig {
       max_retries: Some(3),
@@ -3256,7 +2798,6 @@ mod extra_runtime_and_builder_tests {
     assert_eq!(retry_fluent, retry_literal);
     validate_http_config(&HttpConfig::new().retry(retry_fluent.clone())).unwrap();
     assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().backoff_factor(0.5))).is_err());
-
     let proxy = ProxyConfig::http("http://127.0.0.1:8080");
     let cfg_fluent = HttpConfig::new()
       .base_url("http://example.test/api")
@@ -3305,7 +2846,6 @@ mod extra_runtime_and_builder_tests {
     assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
     validate_http_config(&cfg_fluent).unwrap();
     assert!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).is_err());
-
     // Live request exercising base_url, user_agent, bearer_auth, header, append_header, and omit_header.
     let srv = spawn_raw_server(|mut sock| async move {
       let mut leftover = Vec::new();
@@ -3318,10 +2858,9 @@ mod extra_runtime_and_builder_tests {
       }
     })
     .await;
-
     let base_cfg = HttpConfig::new().base_url(srv.url()).header("x-keep", "yes").header("x-drop", "removed").user_agent("cordis-fluent/2.0").bearer_auth("secret-token");
     let merged = base_cfg.merge(&HttpConfig::new().omit_header("x-drop").append_header("x-tag", "v1").append_header("x-tag", "v2"));
-    let (ctx, http) = crate::common::single_worker_http(merged);
+    let (ctx, http) = single_worker_http(merged);
     let body = http.get("/echo").send().await.unwrap().text().await.unwrap();
     assert!(body.contains("user-agent=cordis-fluent/2.0"), "body: {body}");
     assert!(body.contains("authorization=Bearer secret-token"), "body: {body}");
@@ -3333,13 +2872,11 @@ mod extra_runtime_and_builder_tests {
 
   #[tokio::test]
   async fn request_timeout_and_body_drop_cancel_upstream_socket_promptly() {
-    use crate::common::{read_http_request, spawn_raw_server};
     use cordis_http::{HttpConfig, HttpErrorCode};
     use std::sync::Arc;
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    async fn spawn_wait_close_server(prefix: &'static [u8]) -> (crate::common::TestServer, Arc<tokio::sync::Notify>) {
+    async fn spawn_wait_close_server(prefix: &'static [u8]) -> (TestServer, Arc<tokio::sync::Notify>) {
       let closed = Arc::new(tokio::sync::Notify::new());
       let closed_srv = Arc::clone(&closed);
       let srv = spawn_raw_server(move |mut sock| {
@@ -3363,28 +2900,23 @@ mod extra_runtime_and_builder_tests {
       .await;
       (srv, closed)
     }
-
     let (stalled_srv, closed_tx) = spawn_wait_close_server(b"").await;
-    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().timeout(120));
+    let (ctx, http) = single_worker_http(HttpConfig::new().timeout(120));
     let err = http.get(stalled_srv.url_for("/hang")).send().await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "expected Timeout error, got: {err:?}");
     tokio::time::timeout(Duration::from_secs(2), closed_tx.notified()).await.expect("upstream socket must close promptly on timeout cancellation");
-
     let (drip_srv, body_closed) = spawn_wait_close_server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await;
     let resp = http.get(drip_srv.url_for("/drip")).timeout(5_000).send().await.unwrap();
     drop(resp);
     tokio::time::timeout(Duration::from_secs(2), body_closed.notified()).await.expect("dropping response body must fire abort guard and close upstream socket");
-
     ctx.fiber().dispose().await.unwrap();
   }
 
   #[cfg(feature = "tls")]
   #[tokio::test]
   async fn connect_codec_rejects_malformed_proxy_responses_without_httparse() {
-    use crate::common::{read_http_request, spawn_raw_server};
     use cordis_http::{HttpConfig, HttpErrorCode, ProxyConfig};
     use tokio::io::AsyncWriteExt;
-
     let bad_responses: &[&[u8]] = &[b"HTTP/2.0 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\nX-Bare: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n", b"HTTP/1.1 99 OK\r\n\r\n"];
     for &raw_resp in bad_responses {
       let proxy = spawn_raw_server(move |mut sock| async move {
@@ -3393,7 +2925,7 @@ mod extra_runtime_and_builder_tests {
         let _ = sock.write_all(raw_resp).await;
       })
       .await;
-      let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(proxy.url())));
+      let (ctx, http) = single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(proxy.url())));
       let err = http.get("https://example.invalid:443/test").send().await.unwrap_err();
       assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "malformed CONNECT response {:?} must fail with NetworkError, got {err:?}", String::from_utf8_lossy(raw_resp));
       ctx.fiber().dispose().await.unwrap();
@@ -3405,7 +2937,6 @@ mod extra_runtime_and_builder_tests {
     use cordis_http::{Bytes, HttpHeaders, ProxyConfig, RequestBody, SseLimits, SseStream};
     use futures_util::stream::{self, StreamExt};
     use url::Url;
-
     // 1. SSE zero-copy fast path: complete chunks, split CRLF across chunks, and max_line_bytes.
     let chunks = vec![Ok(Bytes::from_static(b"data: one\n\n")), Ok(Bytes::from_static(b"event: custom\r\ndata: two\r")), Ok(Bytes::from_static(b"\n\ndata: three\n\n"))];
     let events: Vec<_> = SseStream::new(Box::pin(stream::iter(chunks))).collect::<Vec<_>>().await.into_iter().collect::<Result<Vec<_>, _>>().unwrap();
@@ -3414,7 +2945,6 @@ mod extra_runtime_and_builder_tests {
     assert_eq!(events[1].event, "custom");
     assert_eq!(events[1].data, "two");
     assert_eq!(events[2].data, "three");
-
     let over = SseStream::with_limits(
       Box::pin(stream::iter(vec![Ok(Bytes::from_static(b"data: ok\n\n")), Ok(Bytes::from_static(b"data: 0123456789abcdef\n\n"))])),
       SseLimits { max_line_bytes: 12, ..SseLimits::default() },
@@ -3423,14 +2953,12 @@ mod extra_runtime_and_builder_tests {
     .await;
     assert!(over[0].is_ok());
     assert!(over[1].is_err());
-
     // 2. PortMatch Single -> Multi -> Any in no_proxy.
     let p = ProxyConfig::all("http://proxy.test:8080").with_no_proxy("api.test:8080,api.test:9090,wild.test:80,wild.test");
     assert!(p.resolve_for(&Url::parse("http://api.test:8080/x").unwrap()).unwrap().is_none());
     assert!(p.resolve_for(&Url::parse("http://api.test:9090/x").unwrap()).unwrap().is_none());
     assert!(p.resolve_for(&Url::parse("http://api.test:7070/x").unwrap()).unwrap().is_some());
     assert!(p.resolve_for(&Url::parse("http://wild.test:1234/x").unwrap()).unwrap().is_none());
-
     // 3. HttpHeaders::write_to_ntex (empty dest fast path and non-empty append) + from_ntex.
     let mut h = HttpHeaders::new();
     h.set("x-a", "1");
@@ -3444,7 +2972,6 @@ mod extra_runtime_and_builder_tests {
     let merged = HttpHeaders::from_ntex(&non_empty);
     assert_eq!(merged.get("x-b"), Some("0"));
     assert_eq!(merged.get_all("x-a"), vec!["1", "2"]);
-
     // 4. RequestBody::from(Vec<u8>) preserves bytes and replayability.
     let body = RequestBody::from(b"zero-copy-vec".to_vec());
     assert_eq!(body.as_bytes(), Some(b"zero-copy-vec".as_slice()));
