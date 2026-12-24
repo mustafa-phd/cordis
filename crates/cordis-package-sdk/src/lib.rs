@@ -11,8 +11,6 @@
 extern crate alloc;
 
 pub use cordis_package_wasm::wire::{codec, config, fs, services};
-#[cfg(feature = "runtime")]
-pub mod rpc;
 
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
@@ -432,21 +430,29 @@ pub mod runtime {
     Ok(())
   }
 
-  /// Registers a typed local `(service, method)` callback without calling `host::provide`.
-  ///
-  /// Use this for host-to-guest callbacks on reserved services (such as `"server"` and `"ssr"`)
-  /// that are dispatched via `guest.on-call(service, method, payload)`.
-  pub fn register_callback<Req, Res, F>(service: &str, method: &str, mut handler: F)
+  fn typed_callback<Req, Res, F>(mut handler: F) -> impl FnMut(&[u8]) -> Result<Vec<u8>, String> + Send + 'static
   where
     Req: DeserializeOwned + 'static,
     Res: Serialize + 'static,
     F: FnMut(Req) -> Result<Res, String> + Send + 'static,
   {
-    register_callback_raw(service, method, move |payload| {
+    move |payload| {
       let req: Req = decode(payload).map_err(|e| e.to_string())?;
-      let res = handler(req)?;
-      encode(&res).map_err(|e| e.to_string())
-    });
+      encode(&handler(req)?).map_err(|e| e.to_string())
+    }
+  }
+
+  /// Registers a typed local `(service, method)` callback without calling `host::provide`.
+  ///
+  /// Use this for host-to-guest callbacks on reserved services (such as `"server"` and `"ssr"`)
+  /// that are dispatched via `guest.on-call(service, method, payload)`.
+  pub fn register_callback<Req, Res, F>(service: &str, method: &str, handler: F)
+  where
+    Req: DeserializeOwned + 'static,
+    Res: Serialize + 'static,
+    F: FnMut(Req) -> Result<Res, String> + Send + 'static,
+  {
+    register_callback_raw(service, method, typed_callback(handler));
   }
 
   /// Registers a raw byte local `(service, method)` callback without calling `host::provide`.
@@ -521,61 +527,59 @@ pub mod runtime {
     }
   }
 
+  fn call_slot(mut slot_of: impl FnMut(&mut RuntimeState) -> Option<&mut Option<CallbackHandler>>, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    let mut cb = with_state(|state| slot_of(state).and_then(Option::take))?;
+    let res = cb(payload);
+    with_state(|state| {
+      if let Some(slot) = slot_of(state)
+        && slot.is_none()
+      {
+        *slot = Some(cb);
+      }
+    });
+    Some(res)
+  }
+
   /// Dispatches an incoming `guest.on-call` request to a local `(service, method)` callback
   /// or falls back to a service-level handler registered via [`provide`].
   pub fn dispatch_call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if let Some(mut cb) = with_state(|state| state.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method)).and_then(Option::take)) {
-      let res = cb(payload);
-      with_state(|state| {
-        if let Some(slot) = state.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method))
-          && slot.is_none()
-        {
-          *slot = Some(cb);
-        }
-      });
+    if let Some(res) = call_slot(|s| s.callback_handlers.get_mut(service).and_then(|m| m.get_mut(method)), payload) {
       return res;
     }
     if service == SERVICE_SERVER {
-      if let Some(mut cb) = with_state(|state| state.http_route_handlers.get_mut(method).and_then(Option::take)) {
-        let res = cb(payload);
-        with_state(|state| {
-          if let Some(slot) = state.http_route_handlers.get_mut(method)
-            && slot.is_none()
-          {
-            *slot = Some(cb);
-          }
-        });
+      if let Some(res) = call_slot(|s| s.http_route_handlers.get_mut(method), payload) {
         return res;
       }
-      if method == rpc::server::METHOD_STREAM_CHUNK && with_state(|state| state.has_managed_streams) {
-        let req: HttpStreamChunkRequest = decode(payload).map_err(|e| e.to_string())?;
-        let mut stream = with_state(|state| state.active_streams.remove(&req.stream_id)).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
-        let resp = (stream.producer)(req.max_bytes)?;
-        if !resp.eof {
-          with_state(|state| {
-            state.active_streams.entry(req.stream_id).or_insert(stream);
-          });
-        }
-        return encode(&resp).map_err(|e| e.to_string());
-      }
-      if method == rpc::server::METHOD_STREAM_CLOSE && with_state(|state| state.has_managed_streams) {
-        let req: HttpStreamRouteCloseRequest = decode(payload).map_err(|e| e.to_string())?;
-        let removed = with_state(|state| state.active_streams.remove(&req.stream_id));
-        let closed = if let Some(stream) = removed {
-          if let Some(on_close) = stream.on_close {
-            on_close();
+      match method {
+        rpc::server::METHOD_STREAM_CHUNK if with_state(|s| s.has_managed_streams) => {
+          let req: HttpStreamChunkRequest = decode(payload).map_err(|e| e.to_string())?;
+          let mut stream = with_state(|s| s.active_streams.remove(&req.stream_id)).ok_or_else(|| format!("unknown stream {}", req.stream_id))?;
+          let resp = (stream.producer)(req.max_bytes)?;
+          if !resp.eof {
+            with_state(|s| {
+              s.active_streams.entry(req.stream_id).or_insert(stream);
+            });
           }
-          true
-        } else {
-          false
-        };
-        return encode(&HttpStreamRouteCloseResponse { closed }).map_err(|e| e.to_string());
+          return encode(&resp).map_err(|e| e.to_string());
+        }
+        rpc::server::METHOD_STREAM_CLOSE if with_state(|s| s.has_managed_streams) => {
+          let req: HttpStreamRouteCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          let closed = with_state(|s| s.active_streams.remove(&req.stream_id))
+            .map(|stream| {
+              if let Some(on_close) = stream.on_close {
+                on_close();
+              }
+            })
+            .is_some();
+          return encode(&HttpStreamRouteCloseResponse { closed }).map_err(|e| e.to_string());
+        }
+        _ => {}
       }
     }
-    let (key, mut handler) = with_state(|state| state.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
+    let (key, mut handler) = with_state(|s| s.service_handlers.remove_entry(service)).ok_or_else(|| format!("no handler registered for service \"{service}\" method \"{method}\""))?;
     let res = handler(method, payload);
-    with_state(|state| {
-      state.service_handlers.entry(key).or_insert(handler);
+    with_state(|s| {
+      s.service_handlers.entry(key).or_insert(handler);
     });
     res
   }
@@ -614,17 +618,13 @@ pub mod runtime {
     }
 
     /// Registers a typed `postcard` method handler. Replaces any existing handler for `name`.
-    pub fn method<Req, Res, F>(self, name: impl Into<String>, mut handler: F) -> Self
+    pub fn method<Req, Res, F>(self, name: impl Into<String>, handler: F) -> Self
     where
       Req: DeserializeOwned + 'static,
       Res: Serialize + 'static,
       F: FnMut(Req) -> Result<Res, String> + Send + 'static,
     {
-      self.method_raw(name, move |payload| {
-        let req: Req = decode(payload).map_err(|e| e.to_string())?;
-        let res = handler(req)?;
-        encode(&res).map_err(|e| e.to_string())
-      })
+      self.method_raw(name, typed_callback(handler))
     }
 
     /// Registers a raw byte method handler. Replaces any existing handler for `name`.
@@ -735,6 +735,20 @@ pub mod runtime {
     HttpStreamRouteResponse { status: body.status, status_text: body.status_text, headers: body.headers, stream_id, initial_chunk: body.initial_chunk, eof }
   }
 
+  macro_rules! http_verb_methods {
+    ($($fn_name:ident => $target:ident ($verb:literal, $res:ty, $doc:literal);)*) => {
+      $(
+        #[doc = $doc]
+        pub fn $fn_name<F>(self, path: impl Into<String>, handler: F) -> Self
+        where
+          F: FnMut(HttpRequestEnvelope) -> Result<$res, String> + Send + 'static,
+        {
+          self.$target($verb, path, handler)
+        }
+      )*
+    };
+  }
+
   /// Declarative HTTP route builder that registers buffered and streaming routes with the host
   /// server and dispatches incoming [`HttpRequestEnvelope`] calls in O(1) on [`SERVICE_SERVER`].
   #[derive(Default)]
@@ -758,46 +772,6 @@ pub mod runtime {
       self
     }
 
-    /// Adds a buffered `GET` route handler for `path`.
-    pub fn get<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
-    {
-      self.route("GET", path, handler)
-    }
-
-    /// Adds a buffered `POST` route handler for `path`.
-    pub fn post<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
-    {
-      self.route("POST", path, handler)
-    }
-
-    /// Adds a buffered `PUT` route handler for `path`.
-    pub fn put<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
-    {
-      self.route("PUT", path, handler)
-    }
-
-    /// Adds a buffered `PATCH` route handler for `path`.
-    pub fn patch<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
-    {
-      self.route("PATCH", path, handler)
-    }
-
-    /// Adds a buffered `DELETE` route handler for `path`.
-    pub fn delete<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String> + Send + 'static,
-    {
-      self.route("DELETE", path, handler)
-    }
-
     /// Adds a streaming HTTP route handler for `method` and `path`.
     pub fn stream_route<F>(mut self, method: impl Into<String>, path: impl Into<String>, mut handler: F) -> Self
     where
@@ -807,44 +781,17 @@ pub mod runtime {
       self
     }
 
-    /// Adds a streaming `GET` route handler for `path`.
-    pub fn stream_get<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
-    {
-      self.stream_route("GET", path, handler)
-    }
-
-    /// Adds a streaming `POST` route handler for `path`.
-    pub fn stream_post<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
-    {
-      self.stream_route("POST", path, handler)
-    }
-
-    /// Adds a streaming `PUT` route handler for `path`.
-    pub fn stream_put<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
-    {
-      self.stream_route("PUT", path, handler)
-    }
-
-    /// Adds a streaming `PATCH` route handler for `path`.
-    pub fn stream_patch<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
-    {
-      self.stream_route("PATCH", path, handler)
-    }
-
-    /// Adds a streaming `DELETE` route handler for `path`.
-    pub fn stream_delete<F>(self, path: impl Into<String>, handler: F) -> Self
-    where
-      F: FnMut(HttpRequestEnvelope) -> Result<HttpStreamBody, String> + Send + 'static,
-    {
-      self.stream_route("DELETE", path, handler)
+    http_verb_methods! {
+      get => route("GET", HttpResponseEnvelope, "Adds a buffered `GET` route handler for `path`.");
+      post => route("POST", HttpResponseEnvelope, "Adds a buffered `POST` route handler for `path`.");
+      put => route("PUT", HttpResponseEnvelope, "Adds a buffered `PUT` route handler for `path`.");
+      patch => route("PATCH", HttpResponseEnvelope, "Adds a buffered `PATCH` route handler for `path`.");
+      delete => route("DELETE", HttpResponseEnvelope, "Adds a buffered `DELETE` route handler for `path`.");
+      stream_get => stream_route("GET", HttpStreamBody, "Adds a streaming `GET` route handler for `path`.");
+      stream_post => stream_route("POST", HttpStreamBody, "Adds a streaming `POST` route handler for `path`.");
+      stream_put => stream_route("PUT", HttpStreamBody, "Adds a streaming `PUT` route handler for `path`.");
+      stream_patch => stream_route("PATCH", HttpStreamBody, "Adds a streaming `PATCH` route handler for `path`.");
+      stream_delete => stream_route("DELETE", HttpStreamBody, "Adds a streaming `DELETE` route handler for `path`.");
     }
 
     /// Attaches a middleware layer to this router.
@@ -964,6 +911,592 @@ pub mod runtime {
       });
       Ok(registered_ids)
     }
+  }
+}
+
+/// Typed binary `postcard` RPC client wrappers for built-in Cordis host services
+/// over `cordis:plugin@1.0.0` `host.call`.
+#[cfg(feature = "runtime")]
+pub mod rpc {
+  use alloc::format;
+  use alloc::string::{String, ToString};
+  use alloc::vec::Vec;
+  use serde::{Serialize, de::DeserializeOwned};
+
+  use crate::codec::{decode, encode};
+  use crate::runtime::{call_raw, register_callback, unregister_callback};
+
+  fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> Result<Vec<u8>, String> {
+    let payload = encode(req).map_err(|e| e.to_string())?;
+    call_raw(service, method, &payload)
+  }
+
+  fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
+    decode(&rpc_raw(service, method, req)?).map_err(|e| e.to_string())
+  }
+
+  fn register_and_bind(reg: Result<u64, String>, bind: impl FnOnce()) -> Result<u64, String> {
+    let id = reg?;
+    bind();
+    Ok(id)
+  }
+
+  fn unregister_and_unbind(unreg: Result<bool, String>, service: &str, event_name: &str) -> Result<bool, String> {
+    let removed = unreg?;
+    if removed {
+      unregister_callback(service, event_name);
+    }
+    Ok(removed)
+  }
+
+  /// Zero-copy borrowed equivalent of [`crate::services::ssr::SlotProviderSource`] for `postcard` serialization.
+  #[doc(hidden)]
+  #[derive(Serialize)]
+  pub enum BorrowedSlotProviderSource<'a> {
+    Text(&'a str),
+    Event(&'a str),
+  }
+
+  macro_rules! rpc_fn {
+    ($service:expr, $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => ()) => {
+      pub fn $name($($arg: $ty),*) -> Result<(), String> {
+        rpc_raw($service, $method, $req).map(|_| ())
+      }
+    };
+    ($service:expr, $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:ty : $field:ident -> $out:ty) => {
+      pub fn $name($($arg: $ty),*) -> Result<$out, String> {
+        let resp: $res = rpc($service, $method, $req)?;
+        Ok(resp.$field)
+      }
+    };
+    ($service:expr, $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:ty) => {
+      pub fn $name($($arg: $ty),*) -> Result<$res, String> {
+        rpc($service, $method, $req)
+      }
+    };
+  }
+
+  macro_rules! callback_wrappers {
+    ($service:expr, on $name:ident ($req:ty) -> $res:ty) => {
+      pub fn $name<F>(event_name: &str, handler: F)
+      where
+        F: FnMut($req) -> Result<$res, String> + Send + 'static,
+      {
+        register_callback($service, event_name, handler);
+      }
+    };
+    ($service:expr, on $name:ident ($a:ty, $b:ty) -> $res:ty) => {
+      pub fn $name<F>(event_name: &str, mut handler: F)
+      where
+        F: FnMut($a, $b) -> Result<$res, String> + Send + 'static,
+      {
+        register_callback($service, event_name, move |(a, b): ($a, $b)| handler(a, b));
+      }
+    };
+    ($service:expr, off $name:ident) => {
+      pub fn $name(event_name: &str) -> bool {
+        unregister_callback($service, event_name)
+      }
+    };
+    ($service:expr, fixed $on:ident / $off:ident : $method:expr, ($req:ty) -> $res:ty) => {
+      pub fn $on<F>(handler: F)
+      where
+        F: FnMut($req) -> Result<$res, String> + Send + 'static,
+      {
+        register_callback($service, $method, handler);
+      }
+
+      pub fn $off() -> bool {
+        unregister_callback($service, $method)
+      }
+    };
+    ($service:expr, unbind $name:ident ($id:ident) => $unreg:ident) => {
+      pub fn $name($id: u64, event_name: &str) -> Result<bool, String> {
+        unregister_and_unbind($unreg($id), $service, event_name)
+      }
+    };
+    (bind $name:ident ($($arg:ident : $ty:ty),* ; $ev:ident : impl AsRef<str> $(, $tail:ident : $tail_ty:ty)*) : ($($req:ty),+) -> $res:ty => $reg:expr, $on:ident) => {
+      pub fn $name<F>($($arg: $ty,)* $ev: impl AsRef<str>, $($tail: $tail_ty,)* handler: F) -> Result<u64, String>
+      where
+        F: FnMut($($req),+) -> Result<$res, String> + Send + 'static,
+      {
+        let $ev = $ev.as_ref();
+        register_and_bind($reg, || $on($ev, handler))
+      }
+    };
+  }
+
+  /// Sandboxed virtual filesystem RPC client (`service = "fs"`).
+  pub mod fs {
+    use super::*;
+    use crate::fs::{DirEntry, ReadDirResponse, ReadFileResponse, Stats};
+    use crate::services::SERVICE_FS;
+
+    rpc_fn!(SERVICE_FS, read_file(path: impl AsRef<str>) => "read_file", &(path.as_ref(),) => ReadFileResponse : data -> Vec<u8>);
+    rpc_fn!(SERVICE_FS, write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), data.as_ref()) => ());
+    rpc_fn!(SERVICE_FS, stat(path: impl AsRef<str>) => "stat", &(path.as_ref(),) => Stats);
+    rpc_fn!(SERVICE_FS, read_dir(path: impl AsRef<str>) => "read_dir", &(path.as_ref(),) => ReadDirResponse : entries -> Vec<DirEntry>);
+    rpc_fn!(SERVICE_FS, mkdir(path: impl AsRef<str>, recursive: bool) => "mkdir", &(path.as_ref(), recursive) => ());
+    rpc_fn!(SERVICE_FS, remove(path: impl AsRef<str>, recursive: bool, force: bool) => "remove", &(path.as_ref(), recursive, force) => ());
+    rpc_fn!(SERVICE_FS, rename(from: impl AsRef<str>, to: impl AsRef<str>) => "rename", &(from.as_ref(), to.as_ref()) => ());
+  }
+
+  /// Outbound HTTP RPC client (`service = "http"`).
+  pub mod http {
+    use super::*;
+    use crate::services::SERVICE_HTTP;
+    use crate::services::http::{
+      HttpRequest, HttpResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse, HttpStreamReadRequest,
+      HttpStreamReadResponse, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteResponse,
+    };
+    use crate::services::server::POSTCARD_CONTENT_TYPE;
+
+    rpc_fn!(SERVICE_HTTP, request(req: &HttpRequest) => "request", req => HttpResponse);
+    rpc_fn!(SERVICE_HTTP, stream_open(req: &HttpStreamOpenRequest) => "stream_open", req => HttpStreamOpenResponse);
+    rpc_fn!(SERVICE_HTTP, stream_read(stream_id: u64, max_bytes: Option<usize>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadResponse);
+    rpc_fn!(SERVICE_HTTP, stream_close(stream_id: u64) => "stream_close", &HttpStreamCloseRequest { stream_id } => HttpStreamCloseResponse : closed -> bool);
+    rpc_fn!(SERVICE_HTTP, stream_request_open(req: &HttpStreamRequestOpenRequest) => "stream_request_open", req => HttpStreamRequestOpenResponse : stream_id -> u64);
+    rpc_fn!(SERVICE_HTTP, stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, chunk.as_ref()) => HttpStreamWriteResponse : written -> usize);
+    rpc_fn!(SERVICE_HTTP, stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse);
+
+    fn send_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, String> {
+      rpc(SERVICE_HTTP, "request", &(method, url, headers, body, None::<u64>))
+    }
+
+    /// Sends a `GET` request to `url`.
+    pub fn get(url: impl AsRef<str>) -> Result<HttpResponse, String> {
+      send_request("GET", url.as_ref(), &[], &[])
+    }
+
+    /// Sends a `POST` request with raw `body` bytes to `url`.
+    pub fn post_bytes(url: impl AsRef<str>, body: impl Into<Vec<u8>>) -> Result<HttpResponse, String> {
+      let body = body.into();
+      send_request("POST", url.as_ref(), &[], &body)
+    }
+
+    /// Encodes `value` with `postcard` and sends a `POST` request to `url`.
+    pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
+      let body = encode(value).map_err(|e| e.to_string())?;
+      send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], &body)
+    }
+
+    fn is_host_closed_stream_error(err: &str) -> bool {
+      let lower = err.to_ascii_lowercase();
+      lower.contains("closed") || lower.contains("not found") || lower.contains("timed out") || lower.contains("not in readable download state")
+    }
+
+    #[derive(Debug)]
+    struct StreamHandle {
+      stream_id: u64,
+      closed: bool,
+    }
+
+    impl StreamHandle {
+      const fn new(stream_id: u64) -> Self {
+        Self { stream_id, closed: false }
+      }
+
+      fn ensure_open(&self, kind: &str) -> Result<u64, String> {
+        if self.closed {
+          return Err(format!("http {kind} stream is already closed"));
+        }
+        Ok(self.stream_id)
+      }
+
+      fn take_open(&mut self, kind: &str) -> Result<u64, String> {
+        let id = self.ensure_open(kind)?;
+        self.closed = true;
+        Ok(id)
+      }
+
+      fn close(&mut self) -> Result<bool, String> {
+        if self.closed {
+          return Ok(false);
+        }
+        self.closed = true;
+        stream_close(self.stream_id)
+      }
+    }
+
+    impl Drop for StreamHandle {
+      fn drop(&mut self) {
+        if !self.closed {
+          self.closed = true;
+          let _ = stream_close(self.stream_id);
+        }
+      }
+    }
+
+    macro_rules! delegate_stream_handle {
+      ($kind:literal) => {
+        pub const fn stream_id(&self) -> u64 {
+          self.handle.stream_id
+        }
+
+        pub const fn is_closed(&self) -> bool {
+          self.handle.closed
+        }
+
+        #[doc = concat!("Explicitly closes the ", $kind, " stream. Subsequent calls and `Drop` are no-ops.")]
+        pub fn close(&mut self) -> Result<bool, String> {
+          self.handle.close()
+        }
+      };
+    }
+
+    /// RAII guard for an outbound HTTP response stream that closes the stream on drop.
+    #[derive(Debug)]
+    pub struct HttpResponseStream {
+      handle: StreamHandle,
+      status: u16,
+      headers: Vec<(String, String)>,
+    }
+
+    impl HttpResponseStream {
+      /// Opens an outbound HTTP response stream and wraps it in an RAII guard.
+      pub fn open(req: &HttpStreamOpenRequest) -> Result<Self, String> {
+        stream_open(req).map(Self::from_open_response)
+      }
+
+      /// Wraps an [`HttpStreamOpenResponse`] in an RAII guard.
+      pub fn from_open_response(resp: HttpStreamOpenResponse) -> Self {
+        Self { handle: StreamHandle::new(resp.stream_id), status: resp.status, headers: resp.headers }
+      }
+
+      /// Wraps a raw `stream_id` in an RAII guard.
+      pub const fn from_stream_id(stream_id: u64) -> Self {
+        Self { handle: StreamHandle::new(stream_id), status: 0, headers: Vec::new() }
+      }
+
+      delegate_stream_handle!("response");
+
+      pub const fn status(&self) -> u16 {
+        self.status
+      }
+
+      pub const fn is_success(&self) -> bool {
+        self.status >= 200 && self.status < 300
+      }
+
+      pub const fn is_client_error(&self) -> bool {
+        self.status >= 400 && self.status < 500
+      }
+
+      pub const fn is_server_error(&self) -> bool {
+        self.status >= 500 && self.status < 600
+      }
+
+      pub fn headers(&self) -> &[(String, String)] {
+        &self.headers
+      }
+
+      pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
+
+      /// Reads the next chunk from the response stream.
+      pub fn read(&mut self, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
+        let stream_id = self.handle.ensure_open("response")?;
+        match stream_read(stream_id, max_bytes) {
+          Ok(resp) => {
+            if resp.eof {
+              self.handle.closed = true;
+            }
+            Ok(resp)
+          }
+          Err(err) => {
+            if is_host_closed_stream_error(&err) {
+              self.handle.closed = true;
+            }
+            Err(err)
+          }
+        }
+      }
+
+      /// Reads all remaining chunks until EOF, closing the stream on completion, error, or overflow.
+      ///
+      /// Returns an error if the accumulated body exceeds `max_bytes`.
+      pub fn read_all(&mut self, max_bytes: usize) -> Result<Vec<u8>, String> {
+        let mut out = Vec::new();
+        loop {
+          let remaining = max_bytes.saturating_sub(out.len());
+          let resp = match self.read(Some(remaining.saturating_add(1))) {
+            Ok(resp) => resp,
+            Err(err) => {
+              let _ = self.close();
+              return Err(err);
+            }
+          };
+          if resp.chunk.len() > remaining {
+            let total = out.len().saturating_add(resp.chunk.len());
+            let _ = self.close();
+            return Err(format!("http response stream exceeded max_bytes limit ({total} > {max_bytes})"));
+          }
+          out.extend_from_slice(&resp.chunk);
+          if resp.eof {
+            let _ = self.close();
+            return Ok(out);
+          }
+        }
+      }
+    }
+
+    impl From<HttpStreamOpenResponse> for HttpResponseStream {
+      fn from(resp: HttpStreamOpenResponse) -> Self {
+        Self::from_open_response(resp)
+      }
+    }
+
+    /// RAII guard for a streaming outbound HTTP request that closes the stream on drop unless
+    /// explicitly closed or finished.
+    #[derive(Debug)]
+    pub struct HttpRequestStream {
+      handle: StreamHandle,
+    }
+
+    impl HttpRequestStream {
+      /// Opens a streaming outbound HTTP request and wraps it in an RAII guard.
+      pub fn open(req: &HttpStreamRequestOpenRequest) -> Result<Self, String> {
+        stream_request_open(req).map(Self::from_stream_id)
+      }
+
+      /// Wraps a raw request `stream_id` in an RAII guard.
+      pub const fn from_stream_id(stream_id: u64) -> Self {
+        Self { handle: StreamHandle::new(stream_id) }
+      }
+
+      delegate_stream_handle!("request");
+
+      /// Writes a body chunk to the request stream.
+      pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<usize, String> {
+        stream_write(self.handle.ensure_open("request")?, chunk)
+      }
+
+      /// Finishes the request stream and returns an RAII-guarded [`HttpResponseStream`].
+      pub fn finish(mut self) -> Result<HttpResponseStream, String> {
+        stream_finish(self.handle.take_open("request")?).map(HttpResponseStream::from_open_response)
+      }
+    }
+  }
+
+  /// Scoped timer RPC client (`service = "timer"`).
+  pub mod timer {
+    use super::*;
+    use crate::services::SERVICE_TIMER;
+    use crate::services::timer::*;
+
+    rpc_fn!(SERVICE_TIMER, schedule(req: &ScheduleTimerRequest) => "schedule", req => ScheduleTimerResponse : timer_id -> u64);
+    rpc_fn!(SERVICE_TIMER, cancel(timer_id: u64) => "cancel", &CancelTimerRequest { timer_id } => CancelTimerResponse : cancelled -> bool);
+    rpc_fn!(SERVICE_TIMER, schedule_cron(req: &ScheduleCronRequest) => "schedule_cron", req => ScheduleTimerResponse : timer_id -> u64);
+    rpc_fn!(SERVICE_TIMER, schedule_named(req: &ScheduleNamedTimerRequest) => "schedule_named", req => ScheduleTimerResponse : timer_id -> u64);
+    rpc_fn!(SERVICE_TIMER, cancel_named(name: impl AsRef<str>) => "cancel_named", &(name.as_ref(),) => CancelTimerResponse : cancelled -> bool);
+    rpc_fn!(SERVICE_TIMER, pause_named(name: impl AsRef<str>) => "pause_named", &(name.as_ref(),) => PauseNamedTimerResponse : paused -> bool);
+    rpc_fn!(SERVICE_TIMER, resume_named(name: impl AsRef<str>) => "resume_named", &(name.as_ref(),) => ResumeNamedTimerResponse : resumed -> bool);
+    rpc_fn!(SERVICE_TIMER, get_named(name: impl AsRef<str>) => "get_named", &(name.as_ref(),) => GetNamedTimerResponse : info -> Option<NamedTimerInfo>);
+    rpc_fn!(SERVICE_TIMER, list_named() => "list_named", &() => ListNamedTimersResponse : timers -> Vec<NamedTimerInfo>);
+  }
+
+  /// Structured logger RPC client (`service = "logger"`).
+  pub mod logger {
+    use super::*;
+    use crate::services::SERVICE_LOGGER;
+    use crate::services::logger::LogEntry;
+
+    rpc_fn!(SERVICE_LOGGER, log(entry: &LogEntry) => "log", entry => ());
+  }
+
+  /// Allowlisted environment RPC client (`service = "env"`).
+  pub mod env {
+    use super::*;
+    use crate::services::SERVICE_ENV;
+    use crate::services::env::{EnvGetResponse, EnvListResponse};
+
+    rpc_fn!(SERVICE_ENV, get(key: impl AsRef<str>) => "get", &(key.as_ref(),) => EnvGetResponse : value -> Option<String>);
+    rpc_fn!(SERVICE_ENV, list() => "list_keys", &() => EnvListResponse : keys -> Vec<String>);
+  }
+
+  /// Isolated key-value storage RPC client (`service = "kv"`).
+  pub mod kv {
+    use super::*;
+    use crate::services::SERVICE_KV;
+    use crate::services::kv::{KvDeleteResponse, KvExistsResponse, KvGetResponse, KvIncrementResponse, KvListKeysResponse};
+
+    rpc_fn!(SERVICE_KV, get(store: impl AsRef<str>, key: impl AsRef<str>) => "get", &(store.as_ref(), key.as_ref()) => KvGetResponse : value -> Option<Vec<u8>>);
+    rpc_fn!(SERVICE_KV, set(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>) => "set", &(store.as_ref(), key.as_ref(), value.as_ref()) => ());
+    rpc_fn!(
+      SERVICE_KV,
+      set_with_ttl(store: impl AsRef<str>, key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64) => "set_with_ttl",
+      &(store.as_ref(), key.as_ref(), value.as_ref(), ttl_ms) => ()
+    );
+    rpc_fn!(SERVICE_KV, delete(store: impl AsRef<str>, key: impl AsRef<str>) => "delete", &(store.as_ref(), key.as_ref()) => KvDeleteResponse : deleted -> bool);
+    rpc_fn!(SERVICE_KV, exists(store: impl AsRef<str>, key: impl AsRef<str>) => "exists", &(store.as_ref(), key.as_ref()) => KvExistsResponse : exists -> bool);
+    rpc_fn!(SERVICE_KV, list_keys(store: impl AsRef<str>) => "list_keys", &(store.as_ref(),) => KvListKeysResponse : keys -> Vec<String>);
+    rpc_fn!(
+      SERVICE_KV,
+      list_keys_prefix(store: impl AsRef<str>, prefix: impl AsRef<str>) => "list_keys_prefix",
+      &(store.as_ref(), prefix.as_ref()) => KvListKeysResponse : keys -> Vec<String>
+    );
+    rpc_fn!(
+      SERVICE_KV,
+      increment(store: impl AsRef<str>, key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) => "increment",
+      &(store.as_ref(), key.as_ref(), delta, ttl_ms) => KvIncrementResponse : value -> i64
+    );
+
+    macro_rules! kv_forward {
+      ($name:ident($($arg:ident: $ty:ty),*) -> $ret:ty) => {
+        pub fn $name(&self, $($arg: $ty),*) -> Result<$ret, String> {
+          $name(&self.store, $($arg),*)
+        }
+      };
+    }
+
+    /// Scoped handle for an isolated Cordis key-value store.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct KvStore {
+      store: String,
+    }
+
+    impl KvStore {
+      /// Opens a scoped handle targeting `store`.
+      pub fn open(store: impl Into<String>) -> Self {
+        Self { store: store.into() }
+      }
+
+      /// Returns the underlying store name.
+      pub fn name(&self) -> &str {
+        &self.store
+      }
+
+      kv_forward!(get(key: impl AsRef<str>) -> Option<Vec<u8>>);
+      kv_forward!(set(key: impl AsRef<str>, value: impl AsRef<[u8]>) -> ());
+      kv_forward!(set_with_ttl(key: impl AsRef<str>, value: impl AsRef<[u8]>, ttl_ms: u64) -> ());
+      kv_forward!(delete(key: impl AsRef<str>) -> bool);
+      kv_forward!(exists(key: impl AsRef<str>) -> bool);
+      kv_forward!(list_keys() -> Vec<String>);
+      kv_forward!(list_keys_prefix(prefix: impl AsRef<str>) -> Vec<String>);
+      kv_forward!(increment(key: impl AsRef<str>, delta: i64, ttl_ms: Option<u64>) -> i64);
+
+      /// Gets and decodes a bounded `postcard` value. Returns `Ok(None)` when missing and `Err` on decode failure.
+      pub fn get_postcard<T: DeserializeOwned>(&self, key: impl AsRef<str>) -> Result<Option<T>, String> {
+        self.get(key)?.map(|bytes| decode(&bytes).map_err(|e| e.to_string())).transpose()
+      }
+
+      /// Encodes `value` with bounded `postcard` and stores it under `key`.
+      pub fn set_postcard<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T) -> Result<(), String> {
+        self.set(key, encode(value).map_err(|e| e.to_string())?)
+      }
+
+      /// Encodes `value` with bounded `postcard` and stores it under `key` with a TTL in milliseconds.
+      pub fn set_postcard_with_ttl<T: Serialize + ?Sized>(&self, key: impl AsRef<str>, value: &T, ttl_ms: u64) -> Result<(), String> {
+        self.set_with_ttl(key, encode(value).map_err(|e| e.to_string())?, ttl_ms)
+      }
+
+      /// Gets a UTF-8 string value. Returns `Ok(None)` when missing and `Err` on invalid UTF-8.
+      pub fn get_str(&self, key: impl AsRef<str>) -> Result<Option<String>, String> {
+        self.get(key)?.map(|bytes| String::from_utf8(bytes).map_err(|e| e.to_string())).transpose()
+      }
+
+      /// Stores a UTF-8 string value under `key`.
+      pub fn set_str(&self, key: impl AsRef<str>, value: impl AsRef<str>) -> Result<(), String> {
+        self.set(key, value.as_ref().as_bytes())
+      }
+    }
+  }
+
+  /// Per-plugin runtime variables RPC client (`service = "variables"`).
+  pub mod variables {
+    use super::*;
+    use crate::services::SERVICE_VARIABLES;
+    use crate::services::variables::{VariableGetResponse, VariableListKeysResponse};
+
+    rpc_fn!(SERVICE_VARIABLES, get(key: impl AsRef<str>) => "get", &(key.as_ref(),) => VariableGetResponse : value -> Option<String>);
+    rpc_fn!(SERVICE_VARIABLES, list() => "list_keys", &() => VariableListKeysResponse : keys -> Vec<String>);
+  }
+
+  /// HTTP server route registration RPC client (`service = "server"`).
+  pub mod server {
+    use super::*;
+    use crate::services::SERVICE_SERVER;
+    use crate::services::server::*;
+
+    /// Host-to-guest callback method name for streaming response chunk pulls.
+    pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
+    /// Host-to-guest callback method name for streaming client disconnect notices.
+    pub const METHOD_STREAM_CLOSE: &str = "stream_close";
+
+    rpc_fn!(
+      SERVICE_SERVER,
+      register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_route",
+      &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64
+    );
+    rpc_fn!(
+      SERVICE_SERVER,
+      register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_streaming_route",
+      &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64
+    );
+    rpc_fn!(SERVICE_SERVER, unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool);
+
+    callback_wrappers!(SERVICE_SERVER, on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope);
+    callback_wrappers!(SERVICE_SERVER, on on_streaming_route(HttpRequestEnvelope) -> HttpStreamRouteResponse);
+    callback_wrappers!(SERVICE_SERVER, off off_route);
+    callback_wrappers!(SERVICE_SERVER, fixed on_stream_chunk / off_stream_chunk: METHOD_STREAM_CHUNK, (HttpStreamChunkRequest) -> HttpStreamChunkResponse);
+    callback_wrappers!(SERVICE_SERVER, fixed on_stream_close / off_stream_close: METHOD_STREAM_CLOSE, (HttpStreamRouteCloseRequest) -> HttpStreamRouteCloseResponse);
+    callback_wrappers!(
+      bind register_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpResponseEnvelope => register_route(method, path, event_name),
+      on_route
+    );
+    callback_wrappers!(
+      bind register_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpStreamRouteResponse =>
+        register_streaming_route(method, path, event_name),
+      on_streaming_route
+    );
+    callback_wrappers!(SERVICE_SERVER, unbind unregister_route_handler(route_id) => unregister_route);
+  }
+
+  /// Server-side rendering RPC client (`service = "ssr"`).
+  pub mod ssr {
+    use super::*;
+    use crate::services::SERVICE_SSR;
+    use crate::services::ssr::*;
+
+    rpc_fn!(
+      SERVICE_SSR,
+      register_head_hook(event_name: impl AsRef<str>, priority: i32) => "register_head_hook",
+      &(event_name.as_ref(), priority) => RegisterHeadHookResponse : hook_id -> u64
+    );
+    rpc_fn!(SERVICE_SSR, unregister_head_hook(hook_id: u64) => "unregister_head_hook", &UnregisterHeadHookRequest { hook_id } => UnregisterHeadHookResponse : removed -> bool);
+    rpc_fn!(SERVICE_SSR, unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool);
+    rpc_fn!(SERVICE_SSR, render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse);
+    rpc_fn!(SERVICE_SSR, render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse);
+
+    fn register_slot_provider_borrowed(slot_name: &str, source: BorrowedSlotProviderSource<'_>, priority: i32) -> Result<u64, String> {
+      let resp: RegisterSlotProviderResponse = rpc(SERVICE_SSR, "register_slot_provider", &(slot_name, source, priority))?;
+      Ok(resp.slot_id)
+    }
+
+    pub fn register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) -> Result<u64, String> {
+      let source = match &source {
+        SlotProviderSource::Text(text) => BorrowedSlotProviderSource::Text(text),
+        SlotProviderSource::Event(event) => BorrowedSlotProviderSource::Event(event),
+      };
+      register_slot_provider_borrowed(slot_name.as_ref(), source, priority)
+    }
+
+    callback_wrappers!(SERVICE_SSR, on on_head_hook(String, String) -> Vec<HeadElement>);
+    callback_wrappers!(SERVICE_SSR, off off_head_hook);
+    callback_wrappers!(SERVICE_SSR, on on_slot_provider(String, Vec<u8>) -> String);
+    callback_wrappers!(SERVICE_SSR, off off_slot_provider);
+    callback_wrappers!(
+      bind register_head_hook_handler(; event_name: impl AsRef<str>, priority: i32): (String, String) -> Vec<HeadElement> => register_head_hook(event_name, priority),
+      on_head_hook
+    );
+    callback_wrappers!(SERVICE_SSR, unbind unregister_head_hook_handler(hook_id) => unregister_head_hook);
+    callback_wrappers!(
+      bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32): (String, Vec<u8>) -> String =>
+        register_slot_provider_borrowed(slot_name.as_ref(), BorrowedSlotProviderSource::Event(event_name), priority),
+      on_slot_provider
+    );
+    callback_wrappers!(SERVICE_SSR, unbind unregister_slot_provider_handler(slot_id) => unregister_slot_provider);
   }
 }
 
