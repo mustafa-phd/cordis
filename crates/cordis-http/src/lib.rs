@@ -1178,9 +1178,37 @@ fn push_escaped_param(buf: &mut Vec<u8>, s: &str) {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg(not(target_arch = "wasm32"))]
+const MULTIPART_FILE_CHUNK_SIZE: usize = 64 * 1024;
+
+#[derive(Clone)]
+enum MultipartPartBody {
+  Bytes(Bytes),
+  Stream { stream: Arc<Mutex<Option<BoxByteStream>>>, len: Option<u64> },
+}
+impl fmt::Debug for MultipartPartBody {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::Bytes(b) => write!(f, "Bytes({}B)", b.len()),
+      Self::Stream { len, .. } => write!(f, "Stream(len={len:?})"),
+    }
+  }
+}
+impl MultipartPartBody {
+  fn known_len(&self) -> Option<u64> {
+    match self {
+      Self::Bytes(b) => Some(b.len() as u64),
+      Self::Stream { len, .. } => *len,
+    }
+  }
+  fn is_stream(&self) -> bool {
+    matches!(self, Self::Stream { .. })
+  }
+}
+
+#[derive(Debug, Clone)]
 pub struct MultipartPart {
-  body: Bytes,
+  body: MultipartPartBody,
   file_name: Option<String>,
   mime_str: Option<String>,
   headers: Vec<(String, String)>,
@@ -1190,7 +1218,57 @@ impl MultipartPart {
     Self::bytes(Bytes::from(value.into()))
   }
   pub fn bytes(value: impl Into<Bytes>) -> Self {
-    Self { body: value.into(), file_name: None, mime_str: None, headers: Vec::new() }
+    Self { body: MultipartPartBody::Bytes(value.into()), file_name: None, mime_str: None, headers: Vec::new() }
+  }
+  pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S) -> Self {
+    Self { body: MultipartPartBody::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(stream)))), len: None }, file_name: None, mime_str: None, headers: Vec::new() }
+  }
+  pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(stream: S, len: u64) -> Self {
+    Self { body: MultipartPartBody::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(stream)))), len: Some(len) }, file_name: None, mime_str: None, headers: Vec::new() }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn file(path: impl AsRef<std::path::Path>) -> Result<Self, HttpError> {
+    let path = path.as_ref().to_path_buf();
+    let file_name = path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
+    let mime = file_name.as_deref().map(mime_type_for_path);
+    let open_path = path.clone();
+    let (file, len) = tokio::task::spawn_blocking(move || -> std::io::Result<(std::fs::File, u64)> {
+      let file = std::fs::File::open(&open_path)?;
+      let len = file.metadata()?.len();
+      Ok((file, len))
+    })
+    .await
+    .map_err(|e| HttpError::config_error(format!("multipart file open task failed: {e}")))?
+    .map_err(|e| HttpError::config_error(format!("failed to open multipart file '{}': {e}", path.display())).with_cause(e))?;
+    let file_stream = stream::unfold(Some(file), move |state| async move {
+      let mut file = state?;
+      let res = tokio::task::spawn_blocking(move || {
+        let mut buf = vec![0u8; MULTIPART_FILE_CHUNK_SIZE];
+        match std::io::Read::read(&mut file, &mut buf) {
+          Ok(0) => Ok((file, None)),
+          Ok(n) => {
+            buf.truncate(n);
+            Ok((file, Some(Bytes::from(buf))))
+          }
+          Err(e) => Err(e),
+        }
+      })
+      .await;
+      match res {
+        Ok(Ok((file, Some(chunk)))) => Some((Ok(chunk), Some(file))),
+        Ok(Ok((_, None))) => None,
+        Ok(Err(e)) => Some((Err(HttpError::decode_error(format!("multipart file read error: {e}")).with_cause(e)), None)),
+        Err(e) => Some((Err(HttpError::decode_error(format!("multipart file read task failed: {e}"))), None)),
+      }
+    });
+    let mut part = Self::stream_with_length(file_stream, len);
+    if let Some(name) = file_name {
+      part.file_name = Some(name);
+    }
+    if let Some(m) = mime {
+      part.mime_str = Some(m.to_owned());
+    }
+    Ok(part)
   }
   pub fn file_name(mut self, filename: impl Into<String>) -> Self {
     self.file_name = Some(filename.into());
@@ -1206,7 +1284,44 @@ impl MultipartPart {
   }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+fn format_multipart_part_header(boundary: &[u8], name: &str, part: &MultipartPart) -> Result<Vec<u8>, HttpError> {
+  if !is_valid_http_field_value(name) {
+    return Err(HttpError::config_error("invalid multipart part name"));
+  }
+  let mut buf = Vec::with_capacity(boundary.len() + name.len() + 96);
+  let push = |buf: &mut Vec<u8>, parts: &[&[u8]]| parts.iter().for_each(|s| buf.extend_from_slice(s));
+  push(&mut buf, &[b"--", boundary, b"\r\nContent-Disposition: form-data; name=\""]);
+  push_escaped_param(&mut buf, name);
+  buf.push(b'"');
+  if let Some(filename) = &part.file_name {
+    if !is_valid_http_field_value(filename) {
+      return Err(HttpError::config_error("invalid multipart filename"));
+    }
+    buf.extend_from_slice(b"; filename=\"");
+    push_escaped_param(&mut buf, filename);
+    buf.push(b'"');
+  }
+  buf.extend_from_slice(b"\r\n");
+  if let Some(mime) = &part.mime_str {
+    if mime.is_empty() || !is_valid_http_field_value(mime) {
+      return Err(HttpError::config_error("invalid multipart part Content-Type"));
+    }
+    push(&mut buf, &[b"Content-Type: ", mime.as_bytes(), b"\r\n"]);
+  }
+  for (hk, hv) in &part.headers {
+    if !is_valid_http_token(hk) {
+      return Err(HttpError::config_error("invalid multipart part header name"));
+    }
+    if !is_valid_http_field_value(hv) {
+      return Err(HttpError::config_error("invalid multipart part header value"));
+    }
+    push(&mut buf, &[hk.as_bytes(), b": ", hv.as_bytes(), b"\r\n"]);
+  }
+  buf.extend_from_slice(b"\r\n");
+  Ok(buf)
+}
+
+#[derive(Debug, Clone)]
 pub struct MultipartForm {
   boundary: String,
   parts: Vec<(String, MultipartPart)>,
@@ -1226,11 +1341,24 @@ impl MultipartForm {
   pub fn boundary(&self) -> &str {
     &self.boundary
   }
+  pub fn has_streaming_parts(&self) -> bool {
+    self.parts.iter().any(|(_, p)| p.body.is_stream())
+  }
   pub fn text(self, name: impl Into<String>, value: impl Into<String>) -> Self {
     self.part(name, MultipartPart::text(value))
   }
   pub fn bytes(self, name: impl Into<String>, value: impl Into<Bytes>) -> Self {
     self.part(name, MultipartPart::bytes(value))
+  }
+  pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(self, name: impl Into<String>, stream: S) -> Self {
+    self.part(name, MultipartPart::stream(stream))
+  }
+  pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(self, name: impl Into<String>, stream: S, len: u64) -> Self {
+    self.part(name, MultipartPart::stream_with_length(stream, len))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub async fn file(self, name: impl Into<String>, path: impl AsRef<std::path::Path>) -> Result<Self, HttpError> {
+    Ok(self.part(name, MultipartPart::file(path).await?))
   }
   pub fn part(mut self, name: impl Into<String>, part: MultipartPart) -> Self {
     self.parts.push((name.into(), part));
@@ -1240,45 +1368,118 @@ impl MultipartForm {
     if !is_valid_multipart_boundary(&self.boundary) {
       return Err(HttpError::config_error("invalid multipart boundary"));
     }
-    let est = self.parts.iter().fold(self.boundary.len() + 8, |acc, (_, p)| acc.saturating_add(p.body.len()).saturating_add(128));
+    let mut est = self.boundary.len() + 8;
+    for (_, p) in &self.parts {
+      let MultipartPartBody::Bytes(ref b) = p.body else {
+        return Err(HttpError::config_error("cannot synchronously encode streaming multipart form; use into_stream() or RequestBody::multipart()"));
+      };
+      est = est.saturating_add(b.len()).saturating_add(128);
+    }
     let mut buf = Vec::with_capacity(est);
     let boundary = self.boundary.as_bytes();
-    let push = |buf: &mut Vec<u8>, parts: &[&[u8]]| parts.iter().for_each(|s| buf.extend_from_slice(s));
     for (name, part) in &self.parts {
-      if !is_valid_http_field_value(name) {
-        return Err(HttpError::config_error("invalid multipart part name"));
-      }
-      push(&mut buf, &[b"--", boundary, b"\r\nContent-Disposition: form-data; name=\""]);
-      push_escaped_param(&mut buf, name);
-      buf.push(b'"');
-      if let Some(filename) = &part.file_name {
-        if !is_valid_http_field_value(filename) {
-          return Err(HttpError::config_error("invalid multipart filename"));
-        }
-        buf.extend_from_slice(b"; filename=\"");
-        push_escaped_param(&mut buf, filename);
-        buf.push(b'"');
+      let header = format_multipart_part_header(boundary, name, part)?;
+      buf.extend_from_slice(&header);
+      if let MultipartPartBody::Bytes(ref body) = part.body {
+        buf.extend_from_slice(body);
       }
       buf.extend_from_slice(b"\r\n");
-      if let Some(mime) = &part.mime_str {
-        if mime.is_empty() || !is_valid_http_field_value(mime) {
-          return Err(HttpError::config_error("invalid multipart part Content-Type"));
-        }
-        push(&mut buf, &[b"Content-Type: ", mime.as_bytes(), b"\r\n"]);
-      }
-      for (hk, hv) in &part.headers {
-        if !is_valid_http_token(hk) {
-          return Err(HttpError::config_error("invalid multipart part header name"));
-        }
-        if !is_valid_http_field_value(hv) {
-          return Err(HttpError::config_error("invalid multipart part header value"));
-        }
-        push(&mut buf, &[hk.as_bytes(), b": ", hv.as_bytes(), b"\r\n"]);
-      }
-      push(&mut buf, &[b"\r\n", &part.body, b"\r\n"]);
     }
-    push(&mut buf, &[b"--", boundary, b"--\r\n"]);
+    buf.extend_from_slice(b"--");
+    buf.extend_from_slice(boundary);
+    buf.extend_from_slice(b"--\r\n");
     Ok((format!("multipart/form-data; boundary={}", self.boundary), Bytes::from(buf)))
+  }
+  pub fn into_stream(self) -> Result<(String, Option<u64>, BoxByteStream), HttpError> {
+    if !is_valid_multipart_boundary(&self.boundary) {
+      return Err(HttpError::config_error("invalid multipart boundary"));
+    }
+    enum ReadyBody {
+      Bytes(Bytes),
+      Stream(BoxByteStream),
+    }
+    let boundary = self.boundary.as_bytes();
+    let mut total_len = Some(0u64);
+    let mut prepared: VecDeque<(Bytes, ReadyBody)> = VecDeque::with_capacity(self.parts.len());
+    for (name, part) in self.parts {
+      let header = Bytes::from(format_multipart_part_header(boundary, &name, &part)?);
+      total_len = total_len.and_then(|acc| acc.checked_add(header.len() as u64)).and_then(|acc| acc.checked_add(part.body.known_len()?)).and_then(|acc| acc.checked_add(2));
+      let body = match part.body {
+        MultipartPartBody::Bytes(b) => ReadyBody::Bytes(b),
+        MultipartPartBody::Stream { stream, .. } => {
+          let s = stream.lock().ok().and_then(|mut g| g.take()).ok_or_else(|| HttpError::config_error("multipart stream part already consumed"))?;
+          ReadyBody::Stream(s)
+        }
+      };
+      prepared.push_back((header, body));
+    }
+    let mut closing = Vec::with_capacity(boundary.len() + 6);
+    closing.extend_from_slice(b"--");
+    closing.extend_from_slice(boundary);
+    closing.extend_from_slice(b"--\r\n");
+    let closing = Bytes::from(closing);
+    total_len = total_len.and_then(|acc| acc.checked_add(closing.len() as u64));
+    let ct = format!("multipart/form-data; boundary={}", self.boundary);
+
+    enum Phase {
+      NextPart,
+      BodyBytes(Bytes),
+      BodyStream(BoxByteStream),
+      PartCrlf,
+      Done,
+    }
+    struct StreamState {
+      parts: VecDeque<(Bytes, ReadyBody)>,
+      closing: Option<Bytes>,
+      phase: Phase,
+    }
+    let byte_stream: BoxByteStream = Box::pin(stream::unfold(StreamState { parts: prepared, closing: Some(closing), phase: Phase::NextPart }, |mut st| async move {
+      loop {
+        match std::mem::replace(&mut st.phase, Phase::Done) {
+          Phase::NextPart => match st.parts.pop_front() {
+            Some((header, ReadyBody::Bytes(b))) => {
+              st.phase = if b.is_empty() { Phase::PartCrlf } else { Phase::BodyBytes(b) };
+              return Some((Ok(header), st));
+            }
+            Some((header, ReadyBody::Stream(s))) => {
+              st.phase = Phase::BodyStream(s);
+              return Some((Ok(header), st));
+            }
+            None => {
+              let end = st.closing.take()?;
+              st.phase = Phase::Done;
+              return Some((Ok(end), st));
+            }
+          },
+          Phase::BodyBytes(b) => {
+            st.phase = Phase::PartCrlf;
+            return Some((Ok(b), st));
+          }
+          Phase::BodyStream(mut s) => match s.next().await {
+            Some(Ok(chunk)) if chunk.is_empty() => {
+              st.phase = Phase::BodyStream(s);
+            }
+            Some(Ok(chunk)) => {
+              st.phase = Phase::BodyStream(s);
+              return Some((Ok(chunk), st));
+            }
+            Some(Err(e)) => {
+              st.phase = Phase::Done;
+              return Some((Err(e), st));
+            }
+            None => {
+              st.phase = Phase::PartCrlf;
+            }
+          },
+          Phase::PartCrlf => {
+            st.phase = Phase::NextPart;
+            return Some((Ok(Bytes::from_static(b"\r\n")), st));
+          }
+          Phase::Done => return None,
+        }
+      }
+    }));
+    Ok((ct, total_len, byte_stream))
   }
 }
 
@@ -1293,6 +1494,7 @@ pub enum RequestBody {
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
     content_type: Option<String>,
+    content_length: Option<u64>,
   },
 }
 impl fmt::Debug for RequestBody {
@@ -1300,7 +1502,7 @@ impl fmt::Debug for RequestBody {
     match self {
       Self::Empty => f.write_str("RequestBody::Empty"),
       Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
-      Self::Stream { content_type, .. } => write!(f, "RequestBody::Stream(ct={content_type:?})"),
+      Self::Stream { content_type, content_length, .. } => write!(f, "RequestBody::Stream(ct={content_type:?}, len={content_length:?})"),
     }
   }
 }
@@ -1342,8 +1544,15 @@ impl RequestBody {
     Self::bytes_with_content_type(Bytes::from(ser.finish()), "application/x-www-form-urlencoded")
   }
   pub fn multipart(form: MultipartForm) -> Result<Self, HttpError> {
+    if form.has_streaming_parts() {
+      return Self::multipart_stream(form);
+    }
     let (ct, data) = form.encode()?;
     Ok(Self::bytes_with_content_type(data, ct))
+  }
+  pub fn multipart_stream(form: MultipartForm) -> Result<Self, HttpError> {
+    let (ct, len, stream) = form.into_stream()?;
+    Ok(Self::stream_with_length(stream, Some(ct), len))
   }
   pub fn is_empty(&self) -> bool {
     matches!(self, Self::Empty)
@@ -1360,8 +1569,18 @@ impl RequestBody {
       Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
     }
   }
+  pub fn content_length(&self) -> Option<u64> {
+    match self {
+      Self::Empty => Some(0),
+      Self::Bytes { data, .. } => Some(data.len() as u64),
+      Self::Stream { content_length, .. } => *content_length,
+    }
+  }
   pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self {
-    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type }
+    Self::stream_with_length(s, content_type, None)
+  }
+  pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
+    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length }
   }
   pub fn take_stream(&self) -> Option<BoxByteStream> {
     match self {
@@ -1671,7 +1890,11 @@ impl HttpResponse {
     self.body.bytes().await
   }
   pub async fn text(&self) -> Result<String, HttpError> {
-    Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
+    let b = self.bytes().await?;
+    match String::from_utf8(b.into()) {
+      Ok(s) => Ok(s),
+      Err(e) => Ok(String::from_utf8_lossy(e.as_bytes()).into_owned()),
+    }
   }
   pub async fn json<T: DeserializeOwned>(&self) -> Result<T, HttpError> {
     decode_json_bytes(&self.bytes().await?)
@@ -2101,13 +2324,17 @@ pub mod codec {
     let b = Budget::compute(max_body, max_ratio, data.len(), 0)?;
     let mut dec = StreamDecoder::new(enc);
     let mut out = dec.push(data, b)?;
-    out.extend_from_slice(&dec.finish(b.consume(out.len())?)?);
+    let fin = dec.finish(b.consume(out.len())?)?;
+    if out.is_empty() {
+      out = fin;
+    } else if !fin.is_empty() {
+      out.extend_from_slice(&fin);
+    }
     Budget::compute(max_body, max_ratio, data.len(), out.len())?;
     Ok(out)
   }
 
-  const DECOMPRESS_OFFLOAD_IN_THRESHOLD: usize = 4 * 1024;
-  const DECOMPRESS_OFFLOAD_OUT_THRESHOLD: usize = 16 * 1024;
+  const DECOMPRESS_OFFLOAD_THRESHOLD: usize = 8 * 1024;
 
   async fn run_layers(layers: Vec<StreamDecoder>, chunk: Option<Bytes>, b: Budget, offload: bool) -> Result<(Vec<StreamDecoder>, Vec<u8>), HttpError> {
     maybe_offload(offload, move || match chunk {
@@ -2119,7 +2346,12 @@ pub mod codec {
       None => {
         let r = layers.into_iter().try_fold(Vec::new(), |cur, mut dec| {
           let mut next = if cur.is_empty() { Vec::new() } else { dec.push(&cur, b)? };
-          next.extend_from_slice(&dec.finish(b.consume(next.len())?)?);
+          let fin = dec.finish(b.consume(next.len())?)?;
+          if next.is_empty() {
+            next = fin;
+          } else if !fin.is_empty() {
+            next.extend_from_slice(&fin);
+          }
           Ok(next)
         });
         (Vec::new(), r)
@@ -2158,7 +2390,7 @@ pub mod codec {
           Ok(b) => b,
           Err(e) => return Some((Err(e), None)),
         };
-        let offload = comp_in >= DECOMPRESS_OFFLOAD_IN_THRESHOLD || dec_out >= DECOMPRESS_OFFLOAD_OUT_THRESHOLD;
+        let offload = chunk.as_ref().is_some_and(|c| c.len() >= DECOMPRESS_OFFLOAD_THRESHOLD);
         let (next_ls, cur) = match run_layers(layers, chunk, b, offload).await {
           Ok(pair) => pair,
           Err(e) => return Some((Err(e), None)),
@@ -2809,6 +3041,12 @@ impl Http {
       && !base_headers.contains("content-type")
     {
       base_headers.set_name(http::header::CONTENT_TYPE, ct.to_owned());
+    }
+    if let RequestBody::Stream { content_length: Some(len), .. } = &body
+      && !base_headers.contains("content-length")
+      && !base_headers.contains("transfer-encoding")
+    {
+      base_headers.set_name(http::header::CONTENT_LENGTH, len.to_string());
     }
     let policy = HopPolicy {
       redirect_mode: eff.redirect.unwrap_or(RedirectMode::Follow),
@@ -3718,7 +3956,7 @@ impl HttpTransport for WasmStubTransport {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod transport_native {
-  use std::cell::{Cell, RefCell};
+  use std::cell::RefCell;
   use std::collections::hash_map::DefaultHasher;
   use std::future::Future;
   use std::hash::{Hash, Hasher};
@@ -3789,9 +4027,10 @@ mod transport_native {
     }
   }
   fn proxy_target(req: &Connect<ntex::url::Url>, bp: bool, msg: &str) -> Result<(String, u16), NtexError<ConnectError>> {
-    if bp {
-      let a = req.addrs().next().ok_or_else(|| conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}")))?;
+    if let Some(a) = req.addrs().next() {
       Ok((a.ip().to_string(), a.port()))
+    } else if bp {
+      Err(conn_err(io::ErrorKind::PermissionDenied, format!("{SSRF_BLOCKED_PREFIX} {msg}")))
     } else {
       Ok((req.host().to_owned(), req.port()))
     }
@@ -3836,9 +4075,106 @@ mod transport_native {
   }
 
   #[derive(Debug)]
+  enum ProxyWritePhase {
+    RequestLine,
+    Headers { content_length: Option<u64>, chunked: bool },
+    FixedBody(u64),
+    ChunkSize,
+    ChunkData(u64),
+    ChunkTrailers,
+  }
+  #[derive(Debug)]
+  struct ProxyWriteState {
+    phase: ProxyWritePhase,
+    line_buf: Vec<u8>,
+  }
+  #[derive(Debug)]
   struct ProxyOriginPrefix {
     origin: String,
-    at_req_line: Cell<bool>,
+    state: RefCell<ProxyWriteState>,
+  }
+  impl ProxyOriginPrefix {
+    fn new(origin: String) -> Self {
+      Self { origin, state: RefCell::new(ProxyWriteState { phase: ProxyWritePhase::RequestLine, line_buf: Vec::new() }) }
+    }
+    fn find_lf(pages: &ntex::util::BytePages) -> Option<usize> {
+      let mut offset = 0usize;
+      for slice in pages.iter() {
+        if let Some(rel) = memchr::memchr(b'\n', slice) {
+          return Some(offset + rel);
+        }
+        offset += slice.len();
+      }
+      None
+    }
+    fn take_line_from(pages: &mut ntex::util::BytePages, lf_pos: usize, line_buf: &mut Vec<u8>) -> Vec<u8> {
+      let mut out = std::mem::take(line_buf);
+      let head = pages.split_to(lf_pos + 1);
+      for slice in head.iter() {
+        out.extend_from_slice(slice);
+      }
+      out
+    }
+    fn handle_line(&self, st: &mut ProxyWriteState, line: &[u8], dst: &mut ntex::util::BytePages) {
+      match st.phase {
+        ProxyWritePhase::RequestLine => {
+          if let Some(sp) = memchr::memchr(b' ', line)
+            && line.get(sp + 1) == Some(&b'/')
+            && (line.ends_with(b" HTTP/1.1\r\n") || line.ends_with(b" HTTP/1.0\r\n"))
+            && std::str::from_utf8(&line[..sp]).is_ok_and(is_valid_http_token)
+          {
+            dst.put_slices(&[&line[..=sp], self.origin.as_bytes(), &line[sp + 1..]]);
+          } else {
+            dst.extend_from_slice(line);
+          }
+          st.phase = ProxyWritePhase::Headers { content_length: None, chunked: false };
+        }
+        ProxyWritePhase::Headers { ref mut content_length, ref mut chunked } => {
+          dst.extend_from_slice(line);
+          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+          if trimmed.is_empty() {
+            st.phase = if *chunked {
+              ProxyWritePhase::ChunkSize
+            } else if let Some(cl) = content_length.filter(|&n| n > 0) {
+              ProxyWritePhase::FixedBody(cl)
+            } else {
+              ProxyWritePhase::RequestLine
+            };
+          } else if let Some(colon) = memchr::memchr(b':', trimmed)
+            && let (Ok(name), Ok(val)) = (std::str::from_utf8(&trimmed[..colon]), std::str::from_utf8(&trimmed[colon + 1..]))
+          {
+            let name = name.trim();
+            if name.eq_ignore_ascii_case("content-length") {
+              if let Ok(n) = val.trim().parse::<u64>() {
+                *content_length = Some(n);
+              }
+            } else if name.eq_ignore_ascii_case("transfer-encoding") && val.split(',').any(|t| t.trim().eq_ignore_ascii_case("chunked")) {
+              *chunked = true;
+            }
+          }
+        }
+        ProxyWritePhase::ChunkSize => {
+          dst.extend_from_slice(line);
+          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+          let size_part = memchr::memchr(b';', trimmed).map_or(trimmed, |i| &trimmed[..i]);
+          st.phase = match std::str::from_utf8(size_part).ok().and_then(|s| u64::from_str_radix(s.trim(), 16).ok()) {
+            Some(0) => ProxyWritePhase::ChunkTrailers,
+            Some(n) => ProxyWritePhase::ChunkData(n.saturating_add(2)),
+            None => ProxyWritePhase::FixedBody(u64::MAX),
+          };
+        }
+        ProxyWritePhase::ChunkTrailers => {
+          dst.extend_from_slice(line);
+          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+          if trimmed.is_empty() {
+            st.phase = ProxyWritePhase::RequestLine;
+          }
+        }
+        ProxyWritePhase::FixedBody(_) | ProxyWritePhase::ChunkData(_) => {
+          dst.extend_from_slice(line);
+        }
+      }
+    }
   }
   impl FilterLayer for ProxyOriginPrefix {
     fn process_read_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
@@ -3846,32 +4182,57 @@ mod transport_native {
         if let Some(b) = src.take()
           && !b.is_empty()
         {
-          self.at_req_line.set(true);
-          dst.extend_from_slice(&b);
+          if dst.is_empty() {
+            *dst = b;
+          } else {
+            dst.extend_from_slice(&b);
+          }
         }
       });
       Ok(())
     }
     fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
       buf.with_write_buffers(|src, dst| {
-        if src.is_empty() {
-          return;
+        let mut st = self.state.borrow_mut();
+        while !src.is_empty() {
+          match st.phase {
+            ProxyWritePhase::FixedBody(ref mut rem) => {
+              let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
+              if take == src.len() {
+                src.move_to(dst);
+              } else {
+                src.split_into(take, dst);
+              }
+              *rem -= take as u64;
+              if *rem == 0 {
+                st.phase = ProxyWritePhase::RequestLine;
+              }
+            }
+            ProxyWritePhase::ChunkData(ref mut rem) => {
+              let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
+              if take == src.len() {
+                src.move_to(dst);
+              } else {
+                src.split_into(take, dst);
+              }
+              *rem -= take as u64;
+              if *rem == 0 {
+                st.phase = ProxyWritePhase::ChunkSize;
+              }
+            }
+            ProxyWritePhase::RequestLine | ProxyWritePhase::Headers { .. } | ProxyWritePhase::ChunkSize | ProxyWritePhase::ChunkTrailers => {
+              if let Some(lf) = Self::find_lf(src) {
+                let line = Self::take_line_from(src, lf, &mut st.line_buf);
+                self.handle_line(&mut st, &line, dst);
+              } else {
+                for slice in src.iter() {
+                  st.line_buf.extend_from_slice(slice);
+                }
+                src.clear();
+              }
+            }
+          }
         }
-        let bytes = src.freeze();
-        let data = bytes.as_ref();
-        if self.at_req_line.get()
-          && let Some(eol) = memchr::memchr(b'\n', data)
-          && let line = &data[..=eol]
-          && let Some(sp) = memchr::memchr(b' ', line)
-          && line.get(sp + 1) == Some(&b'/')
-          && (line.ends_with(b" HTTP/1.1\r\n") || line.ends_with(b" HTTP/1.0\r\n"))
-          && std::str::from_utf8(&line[..sp]).is_ok_and(is_valid_http_token)
-        {
-          self.at_req_line.set(false);
-          dst.put_slices(&[&line[..=sp], self.origin.as_bytes(), &data[sp + 1..]]);
-          return;
-        }
-        dst.extend_from_slice(data);
       });
       Ok(())
     }
@@ -3941,7 +4302,7 @@ mod transport_native {
       let (h, p) = proxy_target(&req, self.0.bp, "missing pinned address for proxied request")?;
       let origin = if p == 80 { format!("http://{}", fmt_host(&h)) } else { format!("http://{}:{p}", fmt_host(&h)) };
       let io = ctx.call(&self.0.tcp, self.0.connect_req()).await?;
-      Ok(io.add_filter(ProxyOriginPrefix { origin, at_req_line: Cell::new(true) }))
+      Ok(io.add_filter(ProxyOriginPrefix::new(origin)))
     }
   }
 
@@ -4180,8 +4541,8 @@ mod transport_native {
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum PoolKeyTarget {
-    Direct(Option<SocketAddr>),
-    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
+    Direct { pinned_addr: Option<SocketAddr> },
+    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, pinned_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   struct ClientPoolKey {
@@ -4363,8 +4724,8 @@ mod transport_native {
       let pool_key_for = |addr: Option<SocketAddr>| ClientPoolKey {
         base: base_key,
         target: match &init.proxy {
-          Some(proxy) => PoolKeyTarget::Proxy { is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, auth: proxy.auth_digest() },
-          None => PoolKeyTarget::Direct(init.block_private_ips.then_some(addr).flatten()),
+          Some(proxy) => PoolKeyTarget::Proxy { is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, pinned_addr: addr, auth: proxy.auth_digest() },
+          None => PoolKeyTarget::Direct { pinned_addr: addr },
         },
       };
       let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.contains("proxy-authorization")).and_then(|p| p.authorization.as_deref());

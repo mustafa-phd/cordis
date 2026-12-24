@@ -55,9 +55,9 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
     slot_id: 1,
     head: vec![
       HeadElement::Meta { name: "description".into(), content: "from-wasm".into() },
-      HeadElement::Link { rel: "stylesheet".into(), href: "/base.css".into() },
-      HeadElement::Link { rel: "stylesheet".into(), href: "/wasm.css".into() },
-      HeadElement::Link { rel: "stylesheet".into(), href: "/wasm.css".into() },
+      HeadElement::Link { rel: "stylesheet".into(), href: "/blocked.css".into() },
+      HeadElement::Preload { href: "/wasm.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
+      HeadElement::Preload { href: "/wasm.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
     ],
     body: FragmentBody::Text("hello".into()),
   };
@@ -68,18 +68,19 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
   assert!(rendered.contains("<meta name=\"description\" content=\"from-wasm\">") && rendered.contains("<meta property=\"OG:TITLE\" content=\"OG 2\">"));
   assert_eq!(rendered.matches("rel=\"canonical\"").count(), 1);
   assert!(rendered.contains("<link rel=\"canonical\" href=\"/v2\">"));
-  for css in ["/base.css", "/theme.css", "/wasm.css"] {
-    assert_eq!(rendered.matches(css).count(), 1);
+  assert!(!rendered.contains("/blocked.css"));
+  for asset in ["/base.css", "/theme.css", "/wasm.woff2"] {
+    assert_eq!(rendered.matches(asset).count(), 1);
   }
 
-  // HeadElement::Link URL sanitization
-
+  // HeadElement::Link URL sanitization & rel allowlist
   let links = [
-    (HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() }, r#"<link rel="stylesheet" href="about:blank">"#),
+    (HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
     (HeadElement::Link { rel: "canonical".into(), href: "vbscript:msgbox(1)".into() }, r#"<link rel="canonical" href="about:blank">"#),
-    (HeadElement::Link { rel: "stylesheet".into(), href: "data:text/css,body{background:red}".into() }, r#"<link rel="stylesheet" href="about:blank">"#),
-    (HeadElement::Link { rel: "stylesheet".into(), href: "https://cdn.example.com/app.css".into() }, r#"<link rel="stylesheet" href="https://cdn.example.com/app.css">"#),
-    (HeadElement::Link { rel: "stylesheet".into(), href: "/static/theme.css".into() }, r#"<link rel="stylesheet" href="/static/theme.css">"#),
+    (HeadElement::Link { rel: "alternate".into(), href: "data:text/css,body{background:red}".into() }, r#"<link rel="alternate" href="about:blank">"#),
+    (HeadElement::Link { rel: "icon".into(), href: "https://cdn.example.com/app.png".into() }, r#"<link rel="icon" href="https://cdn.example.com/app.png">"#),
+    (HeadElement::Link { rel: "preconnect".into(), href: "/static/theme".into() }, r#"<link rel="preconnect" href="/static/theme">"#),
+    (HeadElement::Link { rel: "stylesheet".into(), href: "/static/blocked.css".into() }, ""),
   ];
   for (el, expected) in &links {
     assert_eq!(render_sync(el.clone().into_html()), *expected);
@@ -90,10 +91,10 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
       links[2].0.clone().into_html(),
       links[3].0.clone().into_html(),
       links[4].0.clone().into_html(),
-      links[4].0.clone().into_html(),
+      links[5].0.clone().into_html(),
       links[1].0.clone().into_html(),
     ])),
-    r#"<head><link rel="stylesheet" href="about:blank"><link rel="stylesheet" href="https://cdn.example.com/app.css"><link rel="stylesheet" href="/static/theme.css"><link rel="canonical" href="about:blank"></head>"#
+    r#"<head><link rel="canonical" href="about:blank"><link rel="alternate" href="about:blank"><link rel="icon" href="https://cdn.example.com/app.png"><link rel="preconnect" href="/static/theme"></head>"#
   );
 }
 
@@ -1272,7 +1273,7 @@ async fn head_hoisting_cross_api_and_sync_async_equivalence() {
 async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
   // 1. Streaming sanitizes dangerous attrs in shell & deferred chunks
   let attr_page = doc(
-    [HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() }.into_html()],
+    [HeadElement::Link { rel: "canonical".into(), href: "javascript:alert(1)".into() }.into_html(), HeadElement::Link { rel: "stylesheet".into(), href: "/blocked.css".into() }.into_html()],
     [
       h("a").attr("href", "javascript:alert(1)").attr("onclick", "evil()").attr("srcdoc", "<script>x</script>").attr("class", "shell-link").text("shell"),
       h("img").attr("src", "vbscript:msgbox(1)").attr("srcset", "javascript:evil() 1x, https://example.com/safe.png 2x"),
@@ -1286,12 +1287,12 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
     ],
   );
   let full = collect_stream_str(attr_page, None).await;
-  for forbidden in ["onclick", "srcdoc", "SRCDOC", "javascript:", "JAVASCRIPT:", "vbscript:", "data:text/html"] {
+  for forbidden in ["onclick", "srcdoc", "SRCDOC", "javascript:", "JAVASCRIPT:", "vbscript:", "data:text/html", "/blocked.css"] {
     assert!(!full.contains(forbidden));
   }
-  for expected in [
-    r#"<link rel="stylesheet" href="about:blank">"#, r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<a href="/safe-deferred">ok</a>"#,
-  ] {
+  for expected in
+    [r#"<link rel="canonical" href="about:blank">"#, r#"<a href="about:blank" class="shell-link">shell</a>"#, r#"<iframe src="https://example.com/ok"></iframe>"#, r#"<a href="/safe-deferred">ok</a>"#]
+  {
     assert!(full.contains(expected));
   }
 
@@ -1702,11 +1703,168 @@ fn try_generate_csp_nonce_and_render_head_elements_sanitization() {
   let rendered = render_head_elements(&[
     HeadElement::Meta { name: "description".into(), content: "a\"b<c>".into() },
     HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() },
+    HeadElement::Link { rel: "alternate".into(), href: "javascript:alert(1)".into() },
     HeadElement::Link { rel: "canonical".into(), href: "https://example.com/a&b".into() },
     HeadElement::Style("body{color:red}</style><script>x</script>".into()),
   ]);
   assert_eq!(
     rendered,
-    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"stylesheet\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
+    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"alternate\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
   );
+}
+
+#[test]
+fn response_meta_header_count_size_and_head_collector_caps() {
+  // Header count cap + replacement at cap + atomic redirect rejection
+  let meta_obj = ResponseMeta::with_limits(2, 64);
+  assert!(meta_obj.insert_header("x-a", "1"));
+  assert!(meta_obj.insert_header("x-b", "2"));
+  assert!(!meta_obj.append_header("x-c", "3"));
+  assert!(!meta_obj.redirect(302, "/new"));
+  assert!(meta_obj.status().is_none(), "rejected redirect must not mutate status");
+  // Replacing an existing header at cap succeeds
+  assert!(meta_obj.insert_header("X-A", "updated"));
+  assert_eq!(meta_obj.headers(), vec![("x-b".into(), "2".into()), ("X-A".into(), "updated".into())]);
+
+  // Total header bytes cap
+  let byte_meta = ResponseMeta::with_limits(10, 12);
+  assert!(byte_meta.insert_header("x-k", "12345")); // 8 bytes
+  assert!(!byte_meta.insert_header("x-m", "12345")); // +8 = 16 > 12
+  assert!(byte_meta.insert_header("x-m", "1")); // +4 = 12 <= 12
+  assert_eq!(byte_meta.headers().len(), 2);
+
+  // Per-header name & value length caps
+  let default_meta = ResponseMeta::new();
+  assert!(!default_meta.insert_header("x".repeat(DEFAULT_MAX_HEADER_NAME_BYTES + 1), "ok"));
+  assert!(!default_meta.insert_header("x-ok", "v".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES + 1)));
+  assert!(!default_meta.redirect(302, format!("/{}", "a".repeat(DEFAULT_MAX_HEADER_VALUE_BYTES))));
+
+  // HeadCollector caps total collected elements while preserving key overrides
+  let mut head = RenderHead::new();
+  head.register_fn(|_| (0..(DEFAULT_MAX_HEAD_ELEMENTS + 50)).map(|i| meta(format!("m-{i}"), "v")).collect());
+  head.register_fn(|_| vec![meta("m-0", "override")]);
+  let collected = head.collect(&PageInfo::new("/cap", "Cap"));
+  assert_eq!(collected.len(), DEFAULT_MAX_HEAD_ELEMENTS);
+  let html = render_sync(fragment(collected));
+  assert!(html.contains(r#"<meta name="m-0" content="override">"#));
+  assert!(!html.contains(&format!("m-{}", DEFAULT_MAX_HEAD_ELEMENTS)));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn streaming_output_byte_and_suspense_fanout_caps_across_modes() {
+  // 1. Output byte cap in render_to_string_with_options, InOrder, and OutOfOrder (even in Fallback mode)
+  let big_opts = RenderOptions::new().with_max_output_bytes(Some(64));
+  assert!(matches!(render_to_string_with_options(h("p").text("x".repeat(128)), &big_opts).await, Err(SsrError::Limit(_))));
+
+  let mut ooo_big = render_stream_with_options(h("p").text("x".repeat(128)), big_opts.clone());
+  assert!(matches!(next_err(&mut ooo_big).await, SsrError::Limit(_)));
+  assert!(ooo_big.next().await.is_none());
+
+  let mut io_big = render_stream_with_options(h("p").text("x".repeat(128)), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)));
+  assert!(matches!(next_err(&mut io_big).await, SsrError::Limit(_)));
+  assert!(io_big.next().await.is_none());
+
+  // Deferred chunk exceeding cumulative max_output_bytes in InOrder & OutOfOrder
+  let make_deferred_big = || h("div").child(suspense("wait", async { h("p").text("y".repeat(256)) }));
+  let mut io_def = render_stream_with_options(make_deferred_big(), in_order_opts(ErrorMode::Fallback).with_max_output_bytes(Some(64)));
+  let _prefix = next_ok(&mut io_def).await;
+  assert!(matches!(next_err(&mut io_def).await, SsrError::Limit(_)));
+  assert!(io_def.next().await.is_none());
+
+  let mut ooo_def = render_stream_with_options(make_deferred_big(), RenderOptions::new().with_max_output_bytes(Some(3000)));
+  let _shell = next_ok(&mut ooo_def).await;
+  // Shell is ~2.1 KiB; deferred chunk with 2 KiB payload pushes past 3000 bytes
+  let mut ooo_def2 = render_stream_with_options(h("div").child(suspense("w", async { h("p").text("z".repeat(2048)) })), RenderOptions::new().with_max_output_bytes(Some(3000)));
+  let _shell2 = next_ok(&mut ooo_def2).await;
+  assert!(matches!(next_err(&mut ooo_def2).await, SsrError::Limit(_)));
+  assert!(ooo_def2.next().await.is_none());
+
+  // 2. Suspense boundary fan-out cap (flat & nested) across all modes
+  let make_fanout = || {
+    let mut d = h("div");
+    for i in 0..5 {
+      d = d.child(suspense(format!("fb-{i}"), async move { h("span").text(format!("s-{i}")) }));
+    }
+    d
+  };
+  let cap_opts = RenderOptions::new().with_max_suspense_boundaries(Some(3));
+  assert!(matches!(render_to_string_with_options(make_fanout(), &cap_opts).await, Err(SsrError::Limit(_))));
+  let mut ooo_fan = render_stream_with_options(make_fanout(), cap_opts.clone());
+  assert!(matches!(next_err(&mut ooo_fan).await, SsrError::Limit(_)));
+  let mut io_fan = render_stream_with_options(make_fanout(), in_order_opts(ErrorMode::Fallback).with_max_suspense_boundaries(Some(3)));
+  assert!(matches!(next_err(&mut io_fan).await, SsrError::Limit(_)));
+
+  // Nested fan-out: 1 outer + 2 inner = 3 boundaries > cap of 2
+  let make_nested_fanout = || h("div").child(suspense("outer", async { fragment([suspense("i1", async { h("b").text("1") }), suspense("i2", async { h("b").text("2") })]) }));
+  assert!(matches!(render_to_string_with_options(make_nested_fanout(), &RenderOptions::new().with_max_suspense_boundaries(Some(2))).await, Err(SsrError::Limit(_))));
+  let mut ooo_nested = render_stream_with_options(make_nested_fanout(), RenderOptions::new().with_max_suspense_boundaries(Some(2)));
+  let _ = next_ok(&mut ooo_nested).await;
+  assert!(matches!(next_err(&mut ooo_nested).await, SsrError::Limit(_)));
+
+  // for_request preserves configured caps
+  let req_opts = RenderOptions::new().with_max_output_bytes(Some(1024)).with_max_suspense_boundaries(Some(8)).for_request();
+  assert_eq!(req_opts.max_output_bytes, Some(1024));
+  assert_eq!(req_opts.max_suspense_boundaries, Some(8));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn head_element_opengraph_charset_http_equiv_and_preload_dedup_and_streaming() {
+  // Postcard round-trip for new HeadElement variants
+  let frag = FragmentResponse {
+    slot_id: 9,
+    head: vec![
+      HeadElement::PropertyMeta { property: "og:title".into(), content: "Post Title".into() },
+      HeadElement::PropertyMeta { property: "OG:TITLE".into(), content: "Updated Title".into() },
+      HeadElement::Charset("UTF-8".into()),
+      HeadElement::HttpEquiv { http_equiv: "x-ua-compatible".into(), content: "IE=11".into() },
+      HeadElement::HttpEquiv { http_equiv: "X-UA-Compatible".into(), content: "IE=edge".into() },
+      HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) },
+      HeadElement::Preload { href: "/font.woff2".into(), as_type: "FONT".into(), crossorigin: Some("anonymous".into()) },
+    ],
+    body: FragmentBody::Text("ok".into()),
+  };
+  let decoded: FragmentResponse = decode_postcard(&postcard::to_allocvec(&frag).unwrap(), MAX_FRAGMENT_BYTES).unwrap();
+  assert_eq!(decoded, frag);
+
+  // Deduplication in document <head> + deferred Suspense emit-once for Preload
+  let page = doc(
+    [
+      HeadElement::Charset("iso-8859-1".into()).into_html(),
+      HeadElement::PropertyMeta { property: "og:title".into(), content: "Shell OG".into() }.into_html(),
+      HeadElement::HttpEquiv { http_equiv: "x-ua-compatible".into(), content: "IE=10".into() }.into_html(),
+      HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }.into_html(),
+    ],
+    [
+      decoded.into_html().unwrap(),
+      suspense("loading", async {
+        fragment([
+          Html::Head(vec![
+            HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }.into_html(),
+            HeadElement::Preload { href: "/hero.webp".into(), as_type: "image".into(), crossorigin: None }.into_html(),
+            HeadElement::HttpEquiv { http_equiv: "content-language".into(), content: "en-US".into() }.into_html(),
+          ]),
+          h("p").text("done"),
+        ])
+      }),
+    ],
+  );
+  let mut stream = render_stream(page);
+  let shell = next_ok(&mut stream).await;
+  let deferred = next_ok(&mut stream).await;
+  assert!(stream.next().await.is_none());
+
+  assert_eq!(shell.matches("charset=").count(), 1);
+  assert!(shell.contains(r#"<meta charset="utf-8">"#));
+  assert_eq!(shell.matches("og:title").count() + shell.matches("OG:TITLE").count(), 1);
+  assert!(shell.contains(r#"<meta property="OG:TITLE" content="Updated Title">"#));
+  assert_eq!(shell.matches("x-ua-compatible").count(), 1);
+  assert!(shell.contains(r#"<meta http-equiv="x-ua-compatible" content="IE=edge">"#));
+  assert_eq!(shell.matches("/font.woff2").count(), 1);
+  assert!(shell.contains("http-equiv"));
+  // Deferred chunk must omit duplicate /font.woff2 preload, emit new /hero.webp preload and content-language
+  assert!(!deferred.contains("/font.woff2"));
+  assert!(deferred.contains(r#"<link rel="preload" href="/hero.webp" as="image">"#));
+  assert!(deferred.contains(r#"<meta http-equiv="content-language" content="en-US">"#));
 }

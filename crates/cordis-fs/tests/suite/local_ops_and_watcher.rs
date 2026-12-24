@@ -1961,4 +1961,54 @@ mod watcher {
     w.dispose();
     dispose();
   }
+
+  #[tokio::test]
+  async fn watch_path_enforces_scan_depth_cap_and_nonblocking_initial_setup() {
+    use cordis_fs::local::watcher::{MAX_KNOWN_DIRS, MAX_SCAN_DEPTH, MAX_SCAN_ENTRIES};
+
+    const {
+      assert!(MAX_SCAN_DEPTH > 0 && MAX_SCAN_ENTRIES > 0 && MAX_KNOWN_DIRS > 0);
+    }
+
+    // 1. Deep tree beyond MAX_SCAN_DEPTH: shallow symlink alias works, deep symlink beyond cap is not traversed
+    #[cfg(unix)]
+    {
+      let (root, shallow_ext, deep_ext) = (TempDir::new("watch-depth-cap"), TempDir::new("watch-depth-shallow"), TempDir::new("watch-depth-deep"));
+      root.symlink(shallow_ext.path(), "shallow_link");
+      let mut deep_rel = String::new();
+      for i in 0..(MAX_SCAN_DEPTH + 4) {
+        if i > 0 {
+          deep_rel.push('/');
+        }
+        deep_rel.push_str(&format!("d{i}"));
+      }
+      root.mkdir(&deep_rel);
+      root.symlink(deep_ext.path(), format!("{deep_rel}/deep_link"));
+
+      let (w, mut rx, _u, dispose) = start_watch(root.path(), WatchOptions { filter: None, debounce_ms: Some(15) });
+      wait_for_ready(&w).await;
+      sync_watcher_with_sentinel(root.path(), &mut rx, "sync_depth.txt", "/sync_depth.txt").await;
+
+      deep_ext.write("beyond_cap.txt", b"ignored");
+      shallow_ext.write("within_cap.txt", b"ok");
+      wait_for_event_suffix(&mut rx, "/shallow_link/within_cap.txt", Duration::from_secs(3)).await;
+      assert_no_event_matching(&mut rx, |e| e.url.as_str().contains("beyond_cap.txt"), Duration::from_millis(200)).await;
+      w.dispose();
+      dispose();
+    }
+
+    // 2. Wide tree exceeding initial sync budget hands recursive scan off-thread and stays responsive
+    let wide = TempDir::new("watch-wide-handoff");
+    for i in 0..120usize {
+      wide.mkdir(format!("dir_{i:03}/nested"));
+    }
+    let t0 = Instant::now();
+    let (w, mut rx, _u, dispose) = start_watch(wide.path(), WatchOptions { filter: None, debounce_ms: Some(15) });
+    assert!(w.is_ready());
+    assert!(t0.elapsed() < Duration::from_secs(2), "initial watch setup blocked for {:?}", t0.elapsed());
+    wide.write("dir_119/nested/leaf.txt", b"ok");
+    wait_for_event_suffix(&mut rx, "/dir_119/nested/leaf.txt", Duration::from_secs(3)).await;
+    w.dispose();
+    dispose();
+  }
 }

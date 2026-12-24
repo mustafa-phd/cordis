@@ -31,11 +31,18 @@ use std::{
 };
 
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
+pub const DEFAULT_MAX_HEAD_ELEMENTS: usize = 256;
+pub const DEFAULT_MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_SUSPENSE_BOUNDARIES: usize = 256;
+pub const DEFAULT_MAX_RESPONSE_HEADERS: usize = 64;
+pub const DEFAULT_MAX_HEADER_NAME_BYTES: usize = 256;
+pub const DEFAULT_MAX_HEADER_VALUE_BYTES: usize = 8 * 1024;
+pub const DEFAULT_MAX_RESPONSE_HEADER_BYTES: usize = 32 * 1024;
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
 pub const DEFAULT_RENDER_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSING_TAIL: &str = "</body></html>";
-const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
+const SWAP_RUNTIME_BODY: &str = "window.$cordisRC=(function(){var hk;function k(e){var n=e.tagName;if(n==='TITLE')return 't';if(n==='META'){if(e.hasAttribute('charset'))return 'mc';var a=e.getAttribute('name');if(a!==null)return 'mn:'+a.toLowerCase();a=e.getAttribute('property');if(a!==null)return 'mp:'+a.toLowerCase();a=e.getAttribute('http-equiv');if(a!==null)return 'mh:'+a.toLowerCase();}if(n==='LINK'){var r=(e.getAttribute('rel')||'').toLowerCase();if(r==='canonical')return 'lc';var u=e.getAttribute('href');if(u!==null){if(r==='stylesheet')return 'e:s:'+u;if(r==='modulepreload')return 'e:m:'+u;if(r==='preload'){var t=e.getAttribute('as');return 'e:p:'+(t===null?'0':'1'+t.toLowerCase())+'\\x00'+u;}}}return '';}function mh(h){if(!document.head)return;if(!hk){hk=Object.create(null);for(var c=document.head.firstElementChild;c;c=c.nextElementSibling){var y=k(c);if(y)hk[y]=c;}}while(h.content.firstChild){var n=h.content.firstChild;if(n.nodeType===1){var y=k(n);if(y){if(y.slice(0,2)==='e:'&&hk[y]){n.remove();continue;}var ex=hk[y];if(ex&&ex.parentNode){ex.replaceWith(n);hk[y]=n;continue;}hk[y]=n;}}document.head.appendChild(n);}h.remove();}return function(i){var h=document.getElementById('cordis-head-'+i);if(h)mh(h);var t=document.getElementById('cordis-c-'+i),s=document.getElementById('cordis-s-'+i);if(t&&s){var end='/cordis-s-'+i,a=document.activeElement,f=false,n=s.nextSibling;while(n){if(n.nodeType===8&&n.nodeValue===end){n.remove();break;}if(a&&(n===a||(n.contains&&n.contains(a))))f=true;var nx=n.nextSibling;n.remove();n=nx;}var al=!!t.content.querySelector('[role=\"alert\"]'),e=null,fb=false;if(f){e=t.content.querySelector('a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])');if(!e){e=t.content.firstElementChild;fb=true;}}s.replaceWith(t.content);t.remove();if(e){if(fb)e.setAttribute('tabindex','-1');if(e.focus)e.focus({preventScroll:true});}if(!al&&document.body){var lr=document.getElementById('cordis-live');if(!lr){lr=document.createElement('div');lr.id='cordis-live';lr.setAttribute('role','status');lr.setAttribute('aria-live','polite');lr.setAttribute('aria-atomic','true');lr.style.cssText='position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap';document.body.appendChild(lr);}lr.textContent='';setTimeout(function(){lr.textContent='Content updated';},0);}}if(document.currentScript)document.currentScript.remove();};})();if(document.currentScript)document.currentScript.remove();";
 const ISLAND_RUNTIME_BODY: &str = "if(!customElements.get('cordis-island')){(function(){var q=Object.create(null);function enq(n,e){var s=q[n];if(!s)q[n]=s=new Set();s.add(e);e._p=n;}function deq(e){var n=e._p;if(n){var s=q[n];if(s){s.delete(e);if(!s.size)delete q[n];}e._p=null;}}function fl(n){var s=q[n];if(!s)return;delete q[n];s.forEach(function(e){e._p=null;if(e.isConnected)e._y();});}function wrap(r){return typeof Proxy==='function'?new Proxy(r,{set:function(t,k,v){t[k]=v;if(typeof v==='function')fl(k);return true;}}):r;}var b0=window.$cordisIslands;window.$cordisIslands=wrap(b0&&typeof b0==='object'?b0:Object.create(null));window.$cordisRegisterIsland=function(n,fn){var r=window.$cordisIslands;if(!r||typeof r!=='object')r=window.$cordisIslands=wrap(Object.create(null));r[n]=fn;if(typeof fn==='function')fl(n);};if(document.readyState==='loading')document.addEventListener('DOMContentLoaded',function(){var r=window.$cordisIslands;if(!r)return;var ks=Object.keys(q);for(var i=0;i<ks.length;i++){var k=ks[i];if(Object.prototype.hasOwnProperty.call(r,k)&&typeof r[k]==='function')fl(k);}},{once:true});customElements.define('cordis-island',class extends HTMLElement{connectedCallback(){if(this._h)return;this._x();deq(this);var t=this,c=t.getAttribute('data-cordis-client')||'load';if(c==='idle'){if(window.requestIdleCallback){var i=requestIdleCallback(function(){t._y();});t._c=function(){cancelIdleCallback(i);};}else{var i=setTimeout(function(){t._y();},1);t._c=function(){clearTimeout(i);};}}else if(c==='visible'){if(window.IntersectionObserver){var mg=t.getAttribute('data-cordis-margin');var o=new IntersectionObserver(function(es){for(var i=0;i<es.length;i++)if(es[i].isIntersecting){t._y();break;}},mg?{rootMargin:mg}:undefined);o.observe(t);t._c=function(){o.disconnect();};}else t._y();}else if(c==='media'){var mq=t.getAttribute('data-cordis-media');if(mq&&window.matchMedia){var m=matchMedia(mq);if(m.matches)t._y();else{var f=function(e){if(e.matches)t._y();};m.addEventListener('change',f);t._c=function(){m.removeEventListener('change',f);};}}else t._y();}else t._y();}disconnectedCallback(){this._x();deq(this);}_x(){if(this._c){this._c();this._c=null;}}_y(){if(this._h)return;this._x();var n=this.getAttribute('data-cordis-island'),r=window.$cordisIslands,fn=n&&r&&Object.prototype.hasOwnProperty.call(r,n)&&r[n];if(typeof fn==='function'){deq(this);if(!this.isConnected)return;this._h=1;var p=this.getAttribute('data-cordis-props'),b;if(p){var s=atob(p);b=new Uint8Array(s.length);for(var i=0;i<s.length;i++)b[i]=s.charCodeAt(i);}else b=new Uint8Array(0);fn(this,b,{client:this.getAttribute('data-cordis-client'),media:this.getAttribute('data-cordis-media'),only:this.getAttribute('data-cordis-only'),margin:this.getAttribute('data-cordis-margin')});}else if(n&&this.isConnected)enq(n,this);}});})();}document.currentScript&&document.currentScript.remove();";
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -47,11 +54,29 @@ pub enum HeadElement {
   Meta { name: String, content: String },
   Link { rel: String, href: String },
   Style(String),
+  PropertyMeta { property: String, content: String },
+  Charset(String),
+  HttpEquiv { http_equiv: String, content: String },
+  Preload { href: String, as_type: String, crossorigin: Option<String> },
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HtmlNode {
   Text(String),
   Element { tag: String, attrs: Vec<(String, String)>, children: Vec<HtmlNode> },
+}
+impl Drop for HtmlNode {
+  fn drop(&mut self) {
+    let Self::Element { children, .. } = self else { return };
+    if children.is_empty() {
+      return;
+    }
+    let mut stack = std::mem::take(children);
+    while let Some(mut node) = stack.pop() {
+      if let Self::Element { children, .. } = &mut node {
+        stack.extend(std::mem::take(children));
+      }
+    }
+  }
 }
 impl HtmlNode {
   pub fn text(s: impl Into<String>) -> Self {
@@ -103,6 +128,7 @@ pub enum SsrError {
   Deferred(String),
   Timeout(String),
   Codec(String),
+  Limit(String),
 }
 impl fmt::Display for SsrError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -110,6 +136,7 @@ impl fmt::Display for SsrError {
       Self::Deferred(m) => write!(f, "deferred: {m}"),
       Self::Timeout(m) => write!(f, "timeout: {m}"),
       Self::Codec(m) => write!(f, "codec: {m}"),
+      Self::Limit(m) => write!(f, "limit: {m}"),
     }
   }
 }
@@ -164,6 +191,39 @@ pub enum Html {
   Suspense(Box<Html>, Option<Box<Html>>, BoxFuture<'static, Result<Html, SsrError>>),
   Island(Cow<'static, str>, Vec<u8>, Option<ClientDirective>, Box<Html>),
   Empty,
+}
+impl Drop for Html {
+  fn drop(&mut self) {
+    fn take_children(node: &mut Html, stack: &mut Vec<Html>) {
+      match node {
+        Html::Element(_, _, v) | Html::Fragment(v) | Html::Head(v) if !v.is_empty() => stack.extend(std::mem::take(v)),
+        Html::Island(_, _, _, c) => {
+          let child = std::mem::replace(c.as_mut(), Html::Empty);
+          if !matches!(child, Html::Empty) {
+            stack.push(child);
+          }
+        }
+        Html::Suspense(fb, efb, _) => {
+          let f = std::mem::replace(fb.as_mut(), Html::Empty);
+          if !matches!(f, Html::Empty) {
+            stack.push(f);
+          }
+          if let Some(e) = efb.as_mut() {
+            let ef = std::mem::replace(e.as_mut(), Html::Empty);
+            if !matches!(ef, Html::Empty) {
+              stack.push(ef);
+            }
+          }
+        }
+        _ => {}
+      }
+    }
+    let mut stack = Vec::new();
+    take_children(self, &mut stack);
+    while let Some(mut node) = stack.pop() {
+      take_children(&mut node, &mut stack);
+    }
+  }
 }
 pub fn h(tag: &'static str) -> Html {
   Html::Element(tag, Vec::new(), Vec::new())
@@ -222,6 +282,7 @@ enum HeadKey {
   Canonical,
   MetaName(String),
   MetaProp(String),
+  MetaHttpEquiv(String),
   Stylesheet(String),
   ModulePreload(String),
   Preload(Option<String>, String),
@@ -237,7 +298,10 @@ fn head_key(node: &Html) -> Option<HeadKey> {
   match lower_ascii(tag, &mut [0; 16])? {
     b"title" => Some(HeadKey::Title),
     b"meta" if attr("charset").is_some() => Some(HeadKey::Charset),
-    b"meta" => attr("name").map(|n| HeadKey::MetaName(n.to_ascii_lowercase())).or_else(|| attr("property").map(|p| HeadKey::MetaProp(p.to_ascii_lowercase()))),
+    b"meta" => attr("name")
+      .map(|n| HeadKey::MetaName(n.to_ascii_lowercase()))
+      .or_else(|| attr("property").map(|p| HeadKey::MetaProp(p.to_ascii_lowercase())))
+      .or_else(|| attr("http-equiv").map(|h| HeadKey::MetaHttpEquiv(h.to_ascii_lowercase()))),
     b"link" => match lower_ascii(attr("rel")?, &mut [0; 16])? {
       b"canonical" => Some(HeadKey::Canonical),
       b"stylesheet" => Some(HeadKey::Stylesheet(attr("href")?.to_owned())),
@@ -248,16 +312,6 @@ fn head_key(node: &Html) -> Option<HeadKey> {
     _ => None,
   }
 }
-fn drop_nested(mut stack: Vec<Html>) {
-  while let Some(node) = stack.pop() {
-    match node {
-      Html::Fragment(v) | Html::Head(v) | Html::Element(_, _, v) => stack.extend(v),
-      Html::Island(_, _, _, c) => stack.push(*c),
-      Html::Suspense(fb, efb, _) => stack.extend([*fb].into_iter().chain(efb.map(|b| *b))),
-      Html::Text(_) | Html::Raw(_) | Html::Empty => {}
-    }
-  }
-}
 #[derive(Default)]
 struct HeadCollector(Vec<Html>, HashMap<HeadKey, usize>);
 impl HeadCollector {
@@ -265,20 +319,25 @@ impl HeadCollector {
     let mut stack = Vec::new();
     for root in items {
       stack.push((0usize, root));
-      while let Some((depth, n)) = stack.pop() {
-        match n {
+      while let Some((depth, mut n)) = stack.pop() {
+        match &mut n {
           Html::Empty => {}
-          Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(v.into_iter().rev().map(|c| (depth + 1, c))),
-          Html::Fragment(v) | Html::Head(v) => drop_nested(v),
-          o => match head_key(&o) {
-            None => self.0.push(o),
-            Some(k) => match self.1.get(&k).copied() {
-              Some(i) if !k.emit_once() => self.0[i] = o,
-              Some(_) => {}
-              None => {
-                self.1.insert(k, self.0.len());
-                self.0.push(o);
+          Html::Fragment(v) | Html::Head(v) if depth < MAX_HEAD_COLLECT_DEPTH => stack.extend(std::mem::take(v).into_iter().rev().map(|c| (depth + 1, c))),
+          Html::Fragment(_) | Html::Head(_) => {}
+          _ => match head_key(&n) {
+            None => {
+              if self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS {
+                self.0.push(n);
               }
+            }
+            Some(k) => match self.1.get(&k).copied() {
+              Some(i) if !k.emit_once() => self.0[i] = n,
+              Some(_) => {}
+              None if self.0.len() < DEFAULT_MAX_HEAD_ELEMENTS => {
+                self.1.insert(k, self.0.len());
+                self.0.push(n);
+              }
+              None => {}
             },
           },
         }
@@ -409,26 +468,82 @@ impl IntoHtml for HeadElement {
   fn into_html(self) -> Html {
     match self {
       Self::Meta { name, content } => h("meta").attr("name", name).attr("content", content),
-      Self::Link { rel, href } => h("link").attr("rel", rel).attr("href", sanitize_url_slice(&href).to_owned()),
+      Self::Link { rel, href } => {
+        let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) else { return Html::Empty };
+        h("link").attr("rel", canonical_rel).attr("href", sanitize_url_slice(&href).to_owned())
+      }
       Self::Style(css) => style(css),
+      Self::PropertyMeta { property, content } => {
+        if property.trim().is_empty() {
+          return Html::Empty;
+        }
+        h("meta").attr("property", property).attr("content", content)
+      }
+      Self::Charset(charset) => {
+        let Some(canonical) = allowlisted_charset(charset.trim()) else { return Html::Empty };
+        h("meta").attr("charset", canonical)
+      }
+      Self::HttpEquiv { http_equiv, content } => {
+        let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) else { return Html::Empty };
+        h("meta").attr("http-equiv", canonical).attr("content", content)
+      }
+      Self::Preload { href, as_type, crossorigin } => {
+        let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { return Html::Empty };
+        let canonical_co = match crossorigin.as_deref() {
+          Some(co) => match allowlisted_crossorigin(co.trim()) {
+            Some(c) => Some(c),
+            None => return Html::Empty,
+          },
+          None => None,
+        };
+        let mut el = h("link").attr("rel", "preload").attr("href", sanitize_url_slice(&href).to_owned()).attr("as", canonical_as);
+        if let Some(co) = canonical_co {
+          el = el.attr("crossorigin", co);
+        }
+        el
+      }
     }
   }
 }
 impl IntoHtml for HtmlNode {
   type Output = Html;
   fn into_html(self) -> Html {
-    match self {
-      HtmlNode::Text(s) => Html::Text(s.into()),
-      HtmlNode::Element { tag, attrs, children } => {
-        let Some(canonical_tag) = allowlisted_fragment_tag(&tag) else { return Html::Empty };
-        let clean_attrs = attrs
-          .into_iter()
-          .filter(|(k, _)| valid_name(k) && (is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"aria-") || has_ascii_prefix(k, b"data-")))
-          .map(|(k, v)| (Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Owned(v)))
-          .collect();
-        Html::Element(canonical_tag, clean_attrs, if is_void_tag(canonical_tag) { Vec::new() } else { children.into_iter().map(IntoHtml::into_html).collect() })
+    enum ConvFrame {
+      Enter(HtmlNode),
+      Finish { tag: &'static str, attrs: Attrs, children_start: usize },
+    }
+    let mut stack = vec![ConvFrame::Enter(self)];
+    let mut out = Vec::new();
+    while let Some(frame) = stack.pop() {
+      match frame {
+        ConvFrame::Enter(mut node) => match &mut node {
+          HtmlNode::Text(s) => out.push(Html::Text(std::mem::take(s).into())),
+          HtmlNode::Element { tag, attrs, children } => {
+            let Some(canonical_tag) = allowlisted_fragment_tag(tag) else {
+              out.push(Html::Empty);
+              continue;
+            };
+            let clean_attrs = std::mem::take(attrs)
+              .into_iter()
+              .filter(|(k, v)| is_allowed_fragment_attr_pair(k, v))
+              .map(|(k, v)| (Cow::Owned(if k.bytes().any(|b| b.is_ascii_uppercase()) { k.to_ascii_lowercase() } else { k }), Cow::Owned(v)))
+              .collect();
+            if is_void_tag(canonical_tag) {
+              out.push(Html::Element(canonical_tag, clean_attrs, Vec::new()));
+            } else {
+              let children_start = out.len();
+              stack.push(ConvFrame::Finish { tag: canonical_tag, attrs: clean_attrs, children_start });
+              stack.extend(std::mem::take(children).into_iter().rev().map(ConvFrame::Enter));
+            }
+          }
+        },
+        ConvFrame::Finish { tag, attrs, children_start } => {
+          let built = out.split_off(children_start);
+          out.push(Html::Element(tag, attrs, built));
+        }
       }
     }
+    out.pop().unwrap_or(Html::Empty)
   }
 }
 impl IntoHtml for FragmentResponse {
@@ -455,11 +570,42 @@ pub fn render_head_elements(elements: &[HeadElement]) -> String {
   for el in elements {
     match el {
       HeadElement::Meta { name, content } => write_void_elem(&mut out, "meta", &[("name", name), ("content", content)]),
-      HeadElement::Link { rel, href } => write_void_elem(&mut out, "link", &[("rel", rel), ("href", sanitize_url_slice(href))]),
+      HeadElement::Link { rel, href } => {
+        if let Some(canonical_rel) = allowlisted_link_rel(rel.trim()) {
+          write_void_elem(&mut out, "link", &[("rel", canonical_rel), ("href", sanitize_url_slice(href))]);
+        }
+      }
       HeadElement::Style(css) => {
         out.push_str("<style>");
         write_escaped_style(css, &mut out);
         out.push_str("</style>");
+      }
+      HeadElement::PropertyMeta { property, content } => {
+        if !property.trim().is_empty() {
+          write_void_elem(&mut out, "meta", &[("property", property), ("content", content)]);
+        }
+      }
+      HeadElement::Charset(charset) => {
+        if let Some(canonical) = allowlisted_charset(charset.trim()) {
+          write_void_elem(&mut out, "meta", &[("charset", canonical)]);
+        }
+      }
+      HeadElement::HttpEquiv { http_equiv, content } => {
+        if let Some(canonical) = allowlisted_http_equiv(http_equiv.trim()) {
+          write_void_elem(&mut out, "meta", &[("http-equiv", canonical), ("content", content)]);
+        }
+      }
+      HeadElement::Preload { href, as_type, crossorigin } => {
+        let Some(canonical_as) = allowlisted_preload_as(as_type.trim()) else { continue };
+        let href = sanitize_url_slice(href);
+        match crossorigin.as_deref() {
+          None => write_void_elem(&mut out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as)]),
+          Some(co) => {
+            if let Some(canonical_co) = allowlisted_crossorigin(co.trim()) {
+              write_void_elem(&mut out, "link", &[("rel", "preload"), ("href", href), ("as", canonical_as), ("crossorigin", canonical_co)]);
+            }
+          }
+        }
       }
     }
   }
@@ -480,11 +626,18 @@ pub enum StreamingMode {
 }
 pub type ErrorFallback = Arc<dyn Fn(&SsrError) -> String + Send + Sync>;
 
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct ResponseMetaState {
   status: Option<u16>,
   headers: Vec<(bool, String, String)>,
   sealed: bool,
+  max_headers: usize,
+  max_header_bytes: usize,
+}
+impl Default for ResponseMetaState {
+  fn default() -> Self {
+    Self { status: None, headers: Vec::new(), sealed: false, max_headers: DEFAULT_MAX_RESPONSE_HEADERS, max_header_bytes: DEFAULT_MAX_RESPONSE_HEADER_BYTES }
+  }
 }
 #[derive(Clone, Default)]
 pub struct ResponseMeta(Arc<Mutex<ResponseMetaState>>);
@@ -507,25 +660,48 @@ impl ResponseMeta {
   pub fn new() -> Self {
     Self::default()
   }
-  fn mutate(&self, f: impl FnOnce(&mut ResponseMetaState)) -> bool {
+  pub fn with_limits(max_headers: usize, max_header_bytes: usize) -> Self {
+    Self(Arc::new(Mutex::new(ResponseMetaState { max_headers, max_header_bytes, ..ResponseMetaState::default() })))
+  }
+  fn try_mutate(&self, f: impl FnOnce(&mut ResponseMetaState) -> bool) -> bool {
     let mut g = lock(&self.0);
     if g.sealed {
       return false;
     }
-    f(&mut g);
-    true
+    f(&mut g)
   }
   pub fn set_status(&self, status: u16) -> bool {
-    (100..=599).contains(&status) && self.mutate(|g| g.status = Some(status))
+    (100..=599).contains(&status)
+      && self.try_mutate(|g| {
+        g.status = Some(status);
+        true
+      })
   }
-  fn set_header_locked(g: &mut ResponseMetaState, name: String, value: String, replace: bool) {
+  fn try_set_header_locked(g: &mut ResponseMetaState, name: String, value: String, replace: bool) -> bool {
+    let entry_bytes = name.len().saturating_add(value.len());
+    let (mut kept_count, mut kept_bytes) = (0usize, 0usize);
+    for (_, k, v) in &g.headers {
+      if replace && k.eq_ignore_ascii_case(&name) {
+        continue;
+      }
+      kept_count += 1;
+      kept_bytes = kept_bytes.saturating_add(k.len().saturating_add(v.len()));
+    }
+    if kept_count.saturating_add(1) > g.max_headers || kept_bytes.saturating_add(entry_bytes) > g.max_header_bytes {
+      return false;
+    }
     if replace {
       g.headers.retain(|(_, k, _)| !k.eq_ignore_ascii_case(&name));
     }
     g.headers.push((replace, name, value));
+    true
   }
   fn push_header(&self, name: String, value: String, replace: bool) -> bool {
-    is_valid_http_token(&name) && is_valid_http_field_value(&value) && self.mutate(|g| Self::set_header_locked(g, name, value, replace))
+    name.len() <= DEFAULT_MAX_HEADER_NAME_BYTES
+      && value.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
+      && is_valid_http_token(&name)
+      && is_valid_http_field_value(&value)
+      && self.try_mutate(|g| Self::try_set_header_locked(g, name, value, replace))
   }
   pub fn insert_header(&self, name: impl Into<String>, value: impl Into<String>) -> bool {
     self.push_header(name.into(), value.into(), true)
@@ -536,10 +712,14 @@ impl ResponseMeta {
   pub fn redirect(&self, status: u16, location: impl Into<String>) -> bool {
     let location = location.into();
     (300..=399).contains(&status)
+      && location.len() <= DEFAULT_MAX_HEADER_VALUE_BYTES
       && is_valid_http_field_value(&location)
-      && self.mutate(|g| {
+      && self.try_mutate(|g| {
+        if !Self::try_set_header_locked(g, "location".into(), location, true) {
+          return false;
+        }
         g.status = Some(status);
-        Self::set_header_locked(g, "location".into(), location, true);
+        true
       })
   }
   pub fn seal(&self) {
@@ -607,6 +787,8 @@ pub struct RenderOptions {
   pub streaming_mode: StreamingMode,
   pub boundary_timeout: Option<Duration>,
   pub render_timeout: Option<Duration>,
+  pub max_output_bytes: Option<usize>,
+  pub max_suspense_boundaries: Option<usize>,
   pub error_fallback: Option<ErrorFallback>,
   pub response: ResponseMeta,
 }
@@ -619,6 +801,8 @@ impl fmt::Debug for RenderOptions {
       .field("streaming_mode", &self.streaming_mode)
       .field("boundary_timeout", &self.boundary_timeout)
       .field("render_timeout", &self.render_timeout)
+      .field("max_output_bytes", &self.max_output_bytes)
+      .field("max_suspense_boundaries", &self.max_suspense_boundaries)
       .field("error_fallback", &self.error_fallback.as_ref().map(|_| "<fn>"))
       .field("response", &self.response)
       .finish()
@@ -633,6 +817,8 @@ impl Default for RenderOptions {
       streaming_mode: StreamingMode::OutOfOrder,
       boundary_timeout: Some(DEFAULT_BOUNDARY_TIMEOUT),
       render_timeout: Some(DEFAULT_RENDER_TIMEOUT),
+      max_output_bytes: Some(DEFAULT_MAX_OUTPUT_BYTES),
+      max_suspense_boundaries: Some(DEFAULT_MAX_SUSPENSE_BOUNDARIES),
       error_fallback: None,
       response: ResponseMeta::new(),
     }
@@ -656,6 +842,14 @@ impl RenderOptions {
   }
   pub fn with_error_fallback(mut self, f: impl Fn(&SsrError) -> String + Send + Sync + 'static) -> Self {
     self.error_fallback = Some(Arc::new(f));
+    self
+  }
+  pub fn with_max_output_bytes(mut self, max: Option<usize>) -> Self {
+    self.max_output_bytes = max;
+    self
+  }
+  pub fn with_max_suspense_boundaries(mut self, max: Option<usize>) -> Self {
+    self.max_suspense_boundaries = max;
     self
   }
   pub fn with_response_meta(mut self, response: ResponseMeta) -> Self {
@@ -766,6 +960,37 @@ enum DrainStop {
   StrictErr(u64, SsrError),
 }
 
+#[derive(Default)]
+struct WalkBudget {
+  base_bytes: usize,
+  max_bytes: Option<usize>,
+  max_suspense: Option<usize>,
+  err: Option<SsrError>,
+}
+impl WalkBudget {
+  fn new(base_bytes: usize, max_bytes: Option<usize>, max_suspense: Option<usize>) -> Self {
+    Self { base_bytes, max_bytes, max_suspense, err: None }
+  }
+  fn check_bytes(&mut self, current_out_len: usize) -> bool {
+    if let Some(max) = self.max_bytes
+      && self.base_bytes.saturating_add(current_out_len) > max
+    {
+      self.err = Some(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+      return false;
+    }
+    true
+  }
+  fn check_suspense(&mut self, next_id: u64) -> bool {
+    if let Some(max) = self.max_suspense
+      && next_id >= max as u64
+    {
+      self.err = Some(SsrError::Limit(format!("max suspense boundaries ({max}) exceeded")));
+      return false;
+    }
+    true
+  }
+}
+
 fn initial_capacity(html: &Html) -> usize {
   match html {
     Html::Text(s) | Html::Raw(s) => s.len(),
@@ -774,8 +999,9 @@ fn initial_capacity(html: &Html) -> usize {
     _ => 0,
   }
 }
-fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg) {
+fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
   if !out.is_empty() {
+    budget.base_bytes = budget.base_bytes.saturating_add(out.len());
     segs.push(Seg::Html(std::mem::take(out)));
   }
   segs.push(seg);
@@ -793,7 +1019,7 @@ fn flush_tmpl(t: &mut Option<&mut TemplateScanState>, out: &mut String) {
     s.flush(out);
   }
 }
-fn walk_v<I>(v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool)
+fn walk_v<I>(v: I, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
 where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
@@ -801,7 +1027,7 @@ where
   let it = v.into_iter();
   let mut st = Vec::with_capacity(it.len());
   st.extend(it.rev().map(Frame::Node));
-  walk(&mut st, o, h, t, Mode::Ooo(p), has_island);
+  walk(&mut st, o, h, t, Mode::Ooo(p), has_island, budget);
 }
 fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
   for (n, v) in attrs {
@@ -822,8 +1048,11 @@ fn write_elem_attrs(attrs: &Attrs, out: &mut String) {
     }
   }
 }
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool) {
+fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
   while let Some(f) = st.pop() {
+    if !budget.check_bytes(out.len()) {
+      break;
+    }
     match f {
       Frame::Close(t) => {
         if let Some(s) = tmpl.as_deref_mut() {
@@ -837,89 +1066,112 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         flush_tmpl(&mut tmpl, out);
         let _ = write!(out, "<!--/cordis-s-{id}-->");
       }
-      Frame::Node(Html::Empty) => {}
-      Frame::Node(Html::Text(t)) => {
-        flush_tmpl(&mut tmpl, out);
-        write_escaped_text(&t, out);
-      }
-      Frame::Node(Html::Raw(r)) => {
-        if let Some(s) = tmpl.as_deref_mut() {
-          s.push_raw(&r, out);
-        } else {
-          out.push_str(&r);
+      Frame::Node(mut node) => match &mut node {
+        Html::Empty => {}
+        Html::Text(t) => {
+          flush_tmpl(&mut tmpl, out);
+          write_escaped_text(t, out);
         }
-      }
-      Frame::Node(Html::Fragment(v)) => push_rev(st, v),
-      Frame::Node(Html::Head(v)) => match &mut mode {
-        Mode::InOrder(segs, _) => push_seg(segs, out, Seg::Head(v)),
-        Mode::Ooo(_) => {
-          if let Some(hs) = head.as_deref_mut() {
-            hs.hoisted.extend(v);
+        Html::Raw(r) => {
+          if let Some(s) = tmpl.as_deref_mut() {
+            s.push_raw(r, out);
           } else {
-            let mut hc = HeadCollector::default();
-            hc.extend(v);
-            push_rev(st, hc.0);
+            out.push_str(r);
           }
         }
-      },
-      Frame::Node(Html::Element(tag, _, ch)) if !valid_name(tag) => push_rev(st, ch),
-      Frame::Node(Html::Element(tag, attrs, ch)) => {
-        flush_tmpl(&mut tmpl, out);
-        out.extend(["<", tag]);
-        write_elem_attrs(&attrs, out);
-        out.push('>');
-        if !is_void_tag(tag) {
-          if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
-            if let Mode::InOrder(segs, _) = &mut mode {
-              push_seg(segs, out, Seg::HeadTag(tag, ch));
-            } else if let Some(hs) = head.as_deref_mut() {
-              hs.hoisted.extend(ch);
-              if hs.pre.is_none() {
-                hs.pre = Some(std::mem::take(out));
+        Html::Fragment(v) => push_rev(st, std::mem::take(v)),
+        Html::Head(v) => {
+          let v = std::mem::take(v);
+          match &mut mode {
+            Mode::InOrder(segs, _) => push_seg(segs, out, Seg::Head(v), budget),
+            Mode::Ooo(_) => {
+              if let Some(hs) = head.as_deref_mut() {
+                hs.hoisted.extend(v);
+              } else {
+                let mut hc = HeadCollector::default();
+                hc.extend(v);
+                push_rev(st, hc.0);
               }
-              out.extend(["</", tag, ">"]);
+            }
+          }
+        }
+        Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(st, std::mem::take(ch)),
+        Html::Element(tag, attrs, ch) => {
+          let tag = *tag;
+          flush_tmpl(&mut tmpl, out);
+          out.extend(["<", tag]);
+          write_elem_attrs(attrs, out);
+          out.push('>');
+          if !is_void_tag(tag) {
+            let ch = std::mem::take(ch);
+            if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
+              if let Mode::InOrder(segs, _) = &mut mode {
+                push_seg(segs, out, Seg::HeadTag(tag, ch), budget);
+              } else if let Some(hs) = head.as_deref_mut() {
+                hs.hoisted.extend(ch);
+                if hs.pre.is_none() {
+                  budget.base_bytes = budget.base_bytes.saturating_add(out.len());
+                  hs.pre = Some(std::mem::take(out));
+                }
+                out.extend(["</", tag, ">"]);
+              } else {
+                st.push(Frame::Close(tag));
+                push_rev(st, ch);
+              }
             } else {
+              if let Some(s) = tmpl.as_deref_mut() {
+                s.on_element_open(tag);
+              }
               st.push(Frame::Close(tag));
               push_rev(st, ch);
             }
-          } else {
-            if let Some(s) = tmpl.as_deref_mut() {
-              s.on_element_open(tag);
-            }
-            st.push(Frame::Close(tag));
-            push_rev(st, ch);
           }
         }
-      }
-      Frame::Node(Html::Island(name, props, dir, ch)) => {
-        flush_tmpl(&mut tmpl, out);
-        *has_island = true;
-        write_island_open_prefix(&name, dir.as_ref(), out);
-        out.push_str(" data-cordis-props=\"");
-        STANDARD.encode_string(&props, out);
-        out.push_str("\">");
-        st.extend([Frame::Close("cordis-island"), Frame::Node(*ch)]);
-      }
-      Frame::Node(Html::Suspense(fb, err_fb, content)) => match &mut mode {
-        Mode::InOrder(segs, (v, nid)) => {
-          let id = *nid;
-          *nid += 1;
-          v.push((id, err_fb.map(|b| *b), content));
-          push_seg(segs, out, Seg::Slot(id));
+        Html::Island(name, props, dir, ch) => {
+          flush_tmpl(&mut tmpl, out);
+          *has_island = true;
+          write_island_open_prefix(name, dir.as_ref(), out);
+          out.push_str(" data-cordis-props=\"");
+          STANDARD.encode_string(props, out);
+          out.push_str("\">");
+          let child = std::mem::replace(ch.as_mut(), Html::Empty);
+          st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
         }
-        Mode::Ooo(pend) => {
-          if let Some((v, nid)) = pend.as_deref_mut() {
-            flush_tmpl(&mut tmpl, out);
+        Html::Suspense(fb, err_fb, content) => match &mut mode {
+          Mode::InOrder(segs, (v, nid)) => {
+            if !budget.check_suspense(*nid) {
+              break;
+            }
             let id = *nid;
             *nid += 1;
-            let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-            v.push((id, err_fb.map(|b| *b), content));
-            st.push(Frame::EndSlot(id));
+            let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
+            let fut = std::mem::replace(content, Box::pin(std::future::pending()));
+            v.push((id, efb, fut));
+            push_seg(segs, out, Seg::Slot(id), budget);
           }
-          st.push(Frame::Node(*fb));
-        }
+          Mode::Ooo(pend) => {
+            if let Some((v, nid)) = pend.as_deref_mut() {
+              if !budget.check_suspense(*nid) {
+                break;
+              }
+              flush_tmpl(&mut tmpl, out);
+              let id = *nid;
+              *nid += 1;
+              let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+              let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
+              let fut = std::mem::replace(content, Box::pin(std::future::pending()));
+              v.push((id, efb, fut));
+              st.push(Frame::EndSlot(id));
+            }
+            let fb_node = std::mem::replace(fb.as_mut(), Html::Empty);
+            st.push(Frame::Node(fb_node));
+          }
+        },
       },
     }
+  }
+  if budget.err.is_none() {
+    budget.check_bytes(out.len());
   }
 }
 
@@ -966,29 +1218,19 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
   write_script_open(html, nonce);
   html.extend([ISLAND_RUNTIME_BODY, "</script>", if tail { CLOSING_TAIL } else { "" }]);
 }
-fn write_template<I>(id_attr: impl fmt::Display, nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool)
+fn write_template<I>(id_attr: impl fmt::Display, nodes: I, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool, budget: &mut WalkBudget)
 where
   I: IntoIterator<Item = Html>,
   I::IntoIter: DoubleEndedIterator + ExactSizeIterator,
 {
   let _ = write!(out, "<template {id_attr}>");
   let mut state = TemplateScanState::default();
-  walk_v(nodes, out, head, Some(&mut state), p, has_island);
+  walk_v(nodes, out, head, Some(&mut state), p, has_island, budget);
+  if budget.err.is_some() {
+    return;
+  }
   state.finish(out);
   out.push_str("</template>");
-}
-fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>, island_emitted: &mut bool) {
-  let (mut hs, mut has_island) = (HeadState::default(), false);
-  write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), [body], Some(&mut hs), out, p.as_deref_mut(), &mut has_island);
-  let nodes = hs.hoisted.filter_emit_once(em);
-  if !nodes.is_empty() {
-    write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p, &mut has_island);
-  }
-  if has_island && !*island_emitted {
-    *island_emitted = true;
-    out.extend([open, ISLAND_RUNTIME_BODY, "</script>"]);
-  }
-  let _ = write!(out, "{open}$cordisRC({id})</script>");
 }
 
 #[derive(Default)]
@@ -1000,10 +1242,34 @@ struct StreamCore {
   to: To,
   mode: ErrorMode,
   fb: Option<ErrorFallback>,
+  emitted_bytes: usize,
+  max_output_bytes: Option<usize>,
+  max_suspense_boundaries: Option<usize>,
 }
 impl StreamCore {
   fn new(opts: &RenderOptions, nid: u64, island_emitted: bool) -> Self {
-    Self { nid, to: make_to(opts), mode: opts.error_mode, fb: opts.error_fallback.clone(), island_emitted, ..Self::default() }
+    Self {
+      nid,
+      to: make_to(opts),
+      mode: opts.error_mode,
+      fb: opts.error_fallback.clone(),
+      island_emitted,
+      max_output_bytes: opts.max_output_bytes,
+      max_suspense_boundaries: opts.max_suspense_boundaries,
+      ..Self::default()
+    }
+  }
+  fn budget(&self, extra_base: usize) -> WalkBudget {
+    WalkBudget::new(self.emitted_bytes.saturating_add(extra_base), self.max_output_bytes, self.max_suspense_boundaries)
+  }
+  fn account_bytes(&mut self, n: usize) -> Result<(), SsrError> {
+    self.emitted_bytes = self.emitted_bytes.saturating_add(n);
+    if let Some(max) = self.max_output_bytes
+      && self.emitted_bytes > max
+    {
+      return Err(SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+    }
+    Ok(())
   }
   fn spawn(&mut self, ps: Vec<PendItem>, mut act: Option<&mut BTreeSet<u64>>) {
     let to = self.to;
@@ -1030,16 +1296,58 @@ struct OooState {
   em: HashSet<HeadKey>,
   core: StreamCore,
 }
+impl OooState {
+  fn write_slot(&mut self, id: u64, body: Html, out: &mut String, mut p: Option<&mut Pend>, budget: &mut WalkBudget) {
+    let (mut hs, mut has_island) = (HeadState::default(), false);
+    write_template(format_args!("id=\"cordis-c-{id}\" data-cordis-c=\"{id}\""), [body], Some(&mut hs), out, p.as_deref_mut(), &mut has_island, budget);
+    if budget.err.is_some() {
+      return;
+    }
+    let nodes = hs.hoisted.filter_emit_once(&mut self.em);
+    if !nodes.is_empty() {
+      write_template(format_args!("id=\"cordis-head-{id}\""), nodes, None, out, p, &mut has_island, budget);
+      if budget.err.is_some() {
+        return;
+      }
+    }
+    if has_island && !self.core.island_emitted {
+      self.core.island_emitted = true;
+      out.extend([self.open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
+    }
+    let _ = write!(out, "{}$cordisRC({id})</script>", self.open);
+  }
+  fn abort(&mut self, e: SsrError) -> Result<String, SsrError> {
+    self.core.inf = InFlight::new();
+    self.core.err_fbs.clear();
+    self.act.clear();
+    self.tail = None;
+    self.queued = None;
+    Err(e)
+  }
+}
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64), false);
-  walk_v([html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island);
+  let mut budget = WalkBudget::new(0, opts.max_output_bytes, opts.max_suspense_boundaries);
+  walk_v([html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island, &mut budget);
+  if let Some(e) = budget.err.take() {
+    return Box::pin(iter(Some(Err(e))));
+  }
   let em: HashSet<HeadKey> = hs.hoisted.1.keys().filter(|k| k.emit_once()).cloned().collect();
   let mut head_html = String::new();
-  walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island);
+  budget.base_bytes = hs.pre.as_ref().map_or(0, String::len).saturating_add(shell.len());
+  walk_v(hs.hoisted.0, &mut head_html, None, None, Some(&mut pend), &mut has_island, &mut budget);
+  if let Some(e) = budget.err.take() {
+    return Box::pin(iter(Some(Err(e))));
+  }
   let (pending, nid) = pend;
   if pending.is_empty() {
     let mut init = assemble_head(hs.pre, head_html, shell, 0);
     maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref());
+    if let Some(max) = opts.max_output_bytes
+      && init.len() > max
+    {
+      return Box::pin(iter(Some(Err(SsrError::Limit(format!("max output bytes ({max}) exceeded"))))));
+    }
     return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
   let mut open = String::with_capacity(opts.nonce.as_ref().map_or(8, |n| n.len() + 18));
@@ -1051,14 +1359,19 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   if has_island {
     init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
   }
-  let mut st = OooState { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act: BTreeSet::new(), em, core: StreamCore::new(&opts, nid, has_island) };
+  let mut core = StreamCore::new(&opts, nid, has_island);
+  if let Err(e) = core.account_bytes(init.len()) {
+    return Box::pin(iter(Some(Err(e))));
+  }
+  let mut st = OooState { queued: (!init.is_empty()).then_some(Ok(init)), tail, open, act: BTreeSet::new(), em, core };
   st.core.spawn(pending, Some(&mut st.act));
   Box::pin(unfold(st, |mut s| async move {
     if let Some(r) = s.queued.take() {
       return Some((r, s));
     }
     let Some((id, res)) = s.core.inf.next().await else {
-      return s.tail.take().map(|t| (Ok(t), s));
+      let t = s.tail.take()?;
+      return Some((s.core.account_bytes(t.len()).map(|()| t), s));
     };
     let slot_fb = s.core.err_fbs.remove(&id);
     let node = match res {
@@ -1066,10 +1379,19 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
         (s.core.inf, s.queued) = (InFlight::new(), Some(Err(e)));
         s.core.err_fbs.clear();
         let mut c = String::new();
+        let mut budget = s.core.budget(0);
         for rid in std::mem::take(&mut s.act) {
-          write_slot(rid, raw(FALLBACK), &s.open, &mut s.em, &mut c, None, &mut s.core.island_emitted);
+          s.write_slot(rid, raw(FALLBACK), &mut c, None, &mut budget);
+          if let Some(le) = budget.err.take() {
+            let err = s.abort(le);
+            return Some((err, s));
+          }
         }
         c.push_str(s.tail.take().as_deref().unwrap_or(""));
+        if let Err(le) = s.core.account_bytes(c.len()) {
+          let err = s.abort(le);
+          return Some((err, s));
+        }
         return Some((Ok(c), s));
       }
       r => {
@@ -1078,11 +1400,20 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
       }
     };
     let (mut chunk, mut pend) = (String::new(), (Vec::new(), s.core.nid));
-    write_slot(id, node, &s.open, &mut s.em, &mut chunk, Some(&mut pend), &mut s.core.island_emitted);
+    let mut budget = s.core.budget(0);
+    s.write_slot(id, node, &mut chunk, Some(&mut pend), &mut budget);
+    if let Some(e) = budget.err.take() {
+      let err = s.abort(e);
+      return Some((err, s));
+    }
     s.core.nid = pend.1;
     s.core.spawn(pend.0, Some(&mut s.act));
     if s.core.inf.is_empty() {
       chunk.push_str(s.tail.take().as_deref().unwrap_or(""));
+    }
+    if let Err(e) = s.core.account_bytes(chunk.len()) {
+      let err = s.abort(e);
+      return Some((err, s));
     }
     Some((Ok(chunk), s))
   }))
@@ -1098,25 +1429,41 @@ struct InOrderState {
   nonce: Option<String>,
   core: StreamCore,
   ready: HashMap<u64, Result<Vec<Seg>, SsrError>>,
+  limit_err: Option<SsrError>,
 }
 impl InOrderState {
   fn from_html(html: Html, opts: &RenderOptions) -> Self {
     let mut state = Self { out: String::with_capacity(initial_capacity(&html)), nonce: opts.nonce.clone(), core: StreamCore::new(opts, 0, false), ..Self::default() };
-    state.q = VecDeque::from(state.walk(html));
+    match state.walk(html, 0) {
+      Ok(segs) => state.q = VecDeque::from(segs),
+      Err(e) => state.limit_err = Some(e),
+    }
     state
   }
-  fn walk(&mut self, html: Html) -> Vec<Seg> {
+  fn walk(&mut self, html: Html, extra_base: usize) -> Result<Vec<Seg>, SsrError> {
     let (mut st, mut segs, mut pend, mut tail) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.core.nid), String::new());
-    walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island);
+    let mut budget = self.core.budget(extra_base);
+    walk(&mut st, &mut tail, None, None, Mode::InOrder(&mut segs, &mut pend), &mut self.has_island, &mut budget);
+    if let Some(e) = budget.err.take() {
+      return Err(e);
+    }
     if !tail.is_empty() {
       segs.push(Seg::Html(tail));
     }
     self.core.nid = pend.1;
     self.core.spawn(pend.0, None);
-    segs
+    Ok(segs)
   }
   fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> DrainStop {
+    if let Some(e) = self.limit_err.take() {
+      return DrainStop::StrictErr(0, e);
+    }
     while let Some(seg) = q.pop_front() {
+      if let Some(max) = self.core.max_output_bytes
+        && self.core.emitted_bytes.saturating_add(out.len()).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max
+      {
+        return DrainStop::StrictErr(0, SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+      }
       match seg {
         Seg::Html(h) if out.is_empty() => *out = h,
         Seg::Html(h) => out.push_str(&h),
@@ -1128,8 +1475,10 @@ impl InOrderState {
         Seg::Head(v) => {
           let mut hc = HeadCollector::default();
           hc.extend(v);
-          let segs = self.walk(Html::Fragment(hc.0));
-          prepend(q, segs);
+          match self.walk(Html::Fragment(hc.0), out.len()) {
+            Ok(segs) => prepend(q, segs),
+            Err(e) => return DrainStop::StrictErr(0, e),
+          }
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
           self.hs.hoisted.extend(ch);
@@ -1138,16 +1487,23 @@ impl InOrderState {
           }
           out.extend(["</", tag, ">"]);
         }
-        Seg::HeadTag(tag, ch) => {
-          let mut segs = self.walk(Html::Fragment(ch));
-          segs.push(Seg::Html(format!("</{tag}>")));
-          prepend(q, segs);
-        }
+        Seg::HeadTag(tag, ch) => match self.walk(Html::Fragment(ch), out.len()) {
+          Ok(mut segs) => {
+            segs.push(Seg::Html(format!("</{tag}>")));
+            prepend(q, segs);
+          }
+          Err(e) => return DrainStop::StrictErr(0, e),
+        },
         Seg::Slot(id) => match self.ready.remove(&id) {
+          Some(Err(e @ SsrError::Limit(_))) => return DrainStop::StrictErr(id, e),
           Some(Err(e)) if self.core.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
           Some(Err(e)) => {
             if let Some(node) = self.core.err_fbs.remove(&id) {
-              walk_v([node], out, None, None, None, &mut self.has_island);
+              let mut budget = self.core.budget(self.hs.pre.as_ref().map_or(0, String::len));
+              walk_v([node], out, None, None, None, &mut self.has_island, &mut budget);
+              if let Some(le) = budget.err.take() {
+                return DrainStop::StrictErr(id, le);
+              }
             } else {
               out.push_str(&self.core.fallback_html(&e));
             }
@@ -1163,20 +1519,32 @@ impl InOrderState {
         },
       }
     }
+    if let Some(max) = self.core.max_output_bytes
+      && self.core.emitted_bytes.saturating_add(out.len()).saturating_add(self.hs.pre.as_ref().map_or(0, String::len)) > max
+    {
+      return DrainStop::StrictErr(0, SsrError::Limit(format!("max output bytes ({max}) exceeded")));
+    }
     DrainStop::Done
   }
-  async fn poll_next(&mut self) -> bool {
-    let Some((id, res)) = self.core.inf.next().await else { return false };
-    let entry = res.map(|node| self.walk(node));
+  async fn poll_next(&mut self) -> Result<bool, SsrError> {
+    let Some((id, res)) = self.core.inf.next().await else { return Ok(false) };
+    let entry = match res {
+      Ok(node) => match self.walk(node, self.out.len()) {
+        Ok(segs) => Ok(segs),
+        Err(e @ SsrError::Limit(_)) => return Err(e),
+        Err(e) => Err(e),
+      },
+      Err(e) => Err(e),
+    };
     self.ready.insert(id, entry);
-    true
+    Ok(true)
   }
   async fn drain_to_completion(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> Result<(), SsrError> {
     loop {
       match self.drain_queue(q, out, hoist_head) {
         DrainStop::Done => return Ok(()),
         DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !self.poll_next().await => return Ok(()),
+        DrainStop::Blocked if !self.poll_next().await? => return Ok(()),
         DrainStop::Blocked => {}
       }
     }
@@ -1185,7 +1553,8 @@ impl InOrderState {
     let (nodes, pre) = (std::mem::take(&mut self.hs.hoisted).0, self.hs.pre.take());
     let mut head_html = String::new();
     if !nodes.is_empty() {
-      let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes)));
+      let extra = pre.as_ref().map_or(0, String::len).saturating_add(self.out.len());
+      let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes), extra)?);
       self.drain_to_completion(&mut hq, &mut head_html, false).await?;
     }
     let mut chunk = (pre.is_some() || !self.out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, head_html, std::mem::take(&mut self.out), 0));
@@ -1193,9 +1562,15 @@ impl InOrderState {
       self.core.island_emitted = true;
       maybe_append_island_runtime(chunk.get_or_insert_with(String::new), true, self.nonce.as_deref());
     }
+    if let Some(ref c) = chunk {
+      self.core.account_bytes(c.len())?;
+    }
     Ok(chunk)
   }
   async fn render_buffered(mut self) -> Result<String, SsrError> {
+    if let Some(e) = self.limit_err.take() {
+      return Err(e);
+    }
     let (mut q, mut out) = (std::mem::take(&mut self.q), std::mem::take(&mut self.out));
     self.drain_to_completion(&mut q, &mut out, true).await?;
     self.out = out;
@@ -1204,10 +1579,16 @@ impl InOrderState {
 }
 fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   Box::pin(unfold(InOrderState::from_html(html, &opts), |mut s| async move {
+    if let Some(e) = s.limit_err.take() {
+      return Some((Err(e), InOrderState::default()));
+    }
     loop {
       let (mut q, mut out) = (std::mem::take(&mut s.q), std::mem::take(&mut s.out));
       let stop = s.drain_queue(&mut q, &mut out, true);
       (s.q, s.out) = (q, out);
+      if let DrainStop::StrictErr(_, e @ SsrError::Limit(_)) = stop {
+        return Some((Err(e), InOrderState::default()));
+      }
       if !matches!(stop, DrainStop::Done) {
         match s.flush_head(false).await {
           Ok(Some(b)) => {
@@ -1224,8 +1605,18 @@ fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
       }
       match stop {
         DrainStop::StrictErr(_, e) => return Some((Err(e), InOrderState::default())),
-        DrainStop::Blocked if s.poll_next().await => {}
-        _ => {
+        DrainStop::Blocked => match s.poll_next().await {
+          Ok(true) => {}
+          Ok(false) => {
+            return match s.flush_head(true).await {
+              Ok(Some(b)) => Some((Ok(b), s)),
+              Ok(None) => None,
+              Err(e) => Some((Err(e), InOrderState::default())),
+            };
+          }
+          Err(e) => return Some((Err(e), InOrderState::default())),
+        },
+        DrainStop::Done => {
           return match s.flush_head(true).await {
             Ok(Some(b)) => Some((Ok(b), s)),
             Ok(None) => None,
@@ -1306,6 +1697,60 @@ fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
   let mut buf = [0; 16];
   let low = lower_ascii(tag, &mut buf)?;
   ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+}
+fn allowlisted_link_rel(rel: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["alternate", "author", "canonical", "dns-prefetch", "help", "icon", "license", "next", "nofollow", "noopener", "noreferrer", "preconnect", "prev"];
+  let mut buf = [0; 16];
+  let low = lower_ascii(rel, &mut buf)?;
+  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+}
+fn allowlisted_charset(charset: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["iso-8859-1", "us-ascii", "utf-8", "windows-1252"];
+  let mut buf = [0; 16];
+  let low = lower_ascii(charset, &mut buf)?;
+  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+}
+fn allowlisted_http_equiv(directive: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["content-language", "x-dns-prefetch-control", "x-ua-compatible"];
+  ALLOWED.iter().copied().find(|&cand| directive.eq_ignore_ascii_case(cand))
+}
+fn allowlisted_preload_as(as_type: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["audio", "fetch", "font", "image", "style", "track", "video"];
+  let mut buf = [0; 16];
+  let low = lower_ascii(as_type, &mut buf)?;
+  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+}
+fn allowlisted_crossorigin(co: &str) -> Option<&'static str> {
+  const ALLOWED: &[&str] = &["", "anonymous", "use-credentials"];
+  let mut buf = [0; 16];
+  let low = lower_ascii(co, &mut buf)?;
+  ALLOWED.binary_search_by(|cand| cand.as_bytes().cmp(low)).ok().map(|i| ALLOWED[i])
+}
+fn is_blocked_fragment_id(val: &str) -> bool {
+  const BLOCKED_DOM_GLOBALS: &[&str] = &[
+    "__proto__", "activeelement", "array", "body", "boolean", "caches", "constructor", "cookie", "crypto", "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch",
+    "forms", "frames", "function", "hasownproperty", "head", "history", "images", "implementation", "indexeddb", "links", "localstorage", "location", "map", "navigator", "number", "object", "opener",
+    "parent", "promise", "prototype", "proxy", "referrer", "reflect", "screen", "scripts", "self", "sessionstorage", "set", "string", "stylesheets", "symbol", "title", "top", "tostring", "url",
+    "valueof", "window",
+  ];
+  let t = val.trim();
+  if t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") {
+    return true;
+  }
+  let mut buf = [0; 16];
+  lower_ascii(t, &mut buf).is_some_and(|low| BLOCKED_DOM_GLOBALS.binary_search_by(|cand| cand.as_bytes().cmp(low)).is_ok())
+}
+fn is_allowed_fragment_attr_pair(k: &str, v: &str) -> bool {
+  if !valid_name(k) {
+    return false;
+  }
+  if k.eq_ignore_ascii_case("id") {
+    return !is_blocked_fragment_id(v);
+  }
+  if has_ascii_prefix(k, b"data-") {
+    return !has_ascii_prefix(k, b"data-cordis-") && !k.eq_ignore_ascii_case("data-cordis");
+  }
+  is_allowed_fragment_attr(k) || has_ascii_prefix(k, b"aria-")
 }
 
 macro_rules! preds { ($($v:vis fn $f:ident($a:ident) = $e:expr;)*) => {$( $v fn $f($a: &str) -> bool { $e } )*}; }
@@ -1512,7 +1957,9 @@ impl TemplateScanState {
       TagPending::OpenTemplate
     } else if is_foreign_tag(tag) {
       TagPending::OpenForeign
-    } else if let Some(&rt) = RAW_TAGS.iter().find(|&&t| tag.eq_ignore_ascii_case(t)) {
+    } else if self.foreign_depth == 0
+      && let Some(&rt) = RAW_TAGS.iter().find(|&&t| tag.eq_ignore_ascii_case(t))
+    {
       TagPending::OpenRaw(rt)
     } else {
       return;
@@ -1603,9 +2050,11 @@ impl TemplateScanState {
     {
       return m;
     }
-    for &rt in RAW_TAGS {
-      if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
-        return m;
+    if self.foreign_depth == 0 {
+      for &rt in RAW_TAGS {
+        if let Some(m) = check(b"<", rt.as_bytes(), false, TokKind::Tag(TagPending::OpenRaw(rt))) {
+          return m;
+        }
       }
     }
     if partial {
@@ -1648,7 +2097,8 @@ impl TemplateScanState {
       TagPending::OpenForeign if !self_closing => self.foreign_depth += 1,
       TagPending::OpenForeign => {}
       TagPending::CloseForeign => self.foreign_depth = self.foreign_depth.saturating_sub(1),
-      TagPending::OpenRaw(rt) => (self.raw_tag, self.script_esc) = (Some(rt), 0),
+      TagPending::OpenRaw(rt) if !self_closing => (self.raw_tag, self.script_esc) = (Some(rt), 0),
+      TagPending::OpenRaw(_) => {}
       TagPending::CloseRaw => (self.raw_tag, self.script_esc) = (None, 0),
     }
   }

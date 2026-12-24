@@ -647,6 +647,41 @@ fn cron_schedule_leap_year_rollover_and_exhaustion_boundaries() {
   assert_eq!(ms_it.next(), None);
 }
 
+#[test]
+fn pre_1970_negative_epoch_cron_schedule_calculations() {
+  let every_sec = CronSchedule::parse("* * * * * *").unwrap();
+
+  // 1969-12-31T23:59:58Z = -2_000 ms; crossing the 1970-01-01T00:00:00Z Unix epoch boundary.
+  let pre_epoch_ms = utc(1969, 12, 31, 23, 59, 58) * 1_000;
+  assert_eq!(pre_epoch_ms, -2_000);
+  let epoch_runs: Vec<i64> = every_sec.upcoming_utc_millis_after(pre_epoch_ms).take(3).collect();
+  assert_eq!(epoch_runs, vec![-1_000, 0, 1_000]);
+  for &ms in &epoch_runs {
+    assert!(every_sec.matches_utc_millis(ms));
+  }
+
+  // Negative sub-second timestamps floor toward -infinity via div_euclid.
+  assert_eq!(every_sec.next_utc_millis_after(-1_500), Some(-1_000));
+  assert_eq!(every_sec.next_utc_millis_after(-500), Some(0));
+  assert_eq!(every_sec.next_utc_millis_after(-1), Some(0));
+  assert!(!every_sec.matches_utc_millis(-1_500));
+  assert!(!every_sec.matches_utc_millis(-500));
+
+  // Earlier pre-1970 date: 1965-06-15 is a Tuesday (2).
+  let june_1965_start = utc(1965, 6, 15, 0, 0, 0) * 1_000;
+  assert!(june_1965_start < 0);
+  let tuesday_midnight = CronSchedule::parse("0 0 * * TUE").unwrap();
+  assert!(tuesday_midnight.matches_utc_millis(june_1965_start));
+  assert_eq!(tuesday_midnight.next_utc_millis_after(june_1965_start - 1), Some(june_1965_start));
+  assert_eq!(tuesday_midnight.next_utc_millis_after(june_1965_start), Some(utc(1965, 6, 22, 0, 0, 0) * 1_000));
+
+  // Pre-1970 date with a non-zero UTC offset (00:00+09:00 on 1965-06-16 = 15:00Z on 1965-06-15).
+  let daily_jst = CronSchedule::parse_with_offset("0 0 * * *", 9 * 3600).unwrap();
+  let expected_jst_ms = utc(1965, 6, 15, 15, 0, 0) * 1_000;
+  assert_eq!(daily_jst.next_utc_millis_after(june_1965_start), Some(expected_jst_ms));
+  assert!(daily_jst.matches_utc_millis(expected_jst_ms));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime_tests {
   use std::sync::Arc;
@@ -1160,7 +1195,7 @@ mod runtime_tests {
     assert_eq!(signal.listener_count(), 0);
 
     let h_every = root.every(Duration::from_secs(10), || async {});
-    let h_cron = root.cron(CronSchedule::parse("* * * * * *").unwrap(), || async {});
+    let h_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     yield_rounds(4).await;
     assert_eq!(signal.listener_count(), 2);
     assert_eq!(signal.waker_count(), 0);
@@ -1176,7 +1211,7 @@ mod runtime_tests {
 
     // Cancelling before the spawned task runs its first poll must also leave zero listeners.
     let h_imm_every = root.every(Duration::from_secs(10), || async {});
-    let h_imm_cron = root.cron(CronSchedule::parse("* * * * * *").unwrap(), || async {});
+    let h_imm_cron = cron_with_clock(&root, CronSchedule::parse("* * * * * *").unwrap(), || utc(2025, 1, 1, 0, 0, 0) * 1_000, || async {});
     h_imm_every.cancel();
     h_imm_cron.cancel();
     yield_rounds(4).await;
@@ -1266,12 +1301,17 @@ mod runtime_tests {
         rh1.fetch_add(1, Ordering::SeqCst);
       }
     });
-    let h_race_cron = race_ctx.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
-      let rh2 = Arc::clone(&rh2);
-      async move {
-        rh2.fetch_add(1, Ordering::SeqCst);
-      }
-    });
+    let h_race_cron = cron_with_clock(
+      &race_ctx,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      || utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500,
+      move || {
+        let rh2 = Arc::clone(&rh2);
+        async move {
+          rh2.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
 
     // Dispose without yielding first so race_signal is already aborted when the spawned tasks first poll.
     race_fiber.dispose().await.expect("dispose race child fiber");
@@ -1436,6 +1476,11 @@ mod runtime_tests {
     tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(every_hits.load(Ordering::SeqCst), 3, "disposed TimerService::every_in must stop firing");
     assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5);
+
+    let h_cron_svc = svc.cron_in(&root, CronSchedule::parse("0 0 1 1 *").unwrap(), || async {});
+    assert!(h_cron_svc.is_active() && !h_cron_svc.is_cancelled());
+    h_cron_svc.dispose();
+    assert!(h_cron_svc.is_cancelled() && !h_cron_svc.is_active());
 
     root.fiber().dispose().await.unwrap();
     assert!(h_fiber_every.is_cancelled());
@@ -1849,7 +1894,7 @@ mod runtime_tests {
       })
       .expect("register error listener");
 
-    let base_ms = utc(2025, 1, 1, 0, 0, 0) * 1_000;
+    let base_ms = utc(2025, 1, 1, 0, 0, 0) * 1_000 + 500;
     let wall = Arc::new(AtomicI64::new(base_ms));
     let wall_c = Arc::clone(&wall);
     let calls = Arc::new(AtomicUsize::new(0));
@@ -2037,6 +2082,169 @@ mod runtime_tests {
     tokio::time::advance(Duration::from_secs(60)).await;
     yield_rounds(4).await;
     assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_with_clock_exhaustion_completes_cleanly_with_zero_listeners() {
+    let root = Context::new();
+    let signal = root.fiber().signal();
+    let schedule = CronSchedule::parse("* * * * * *").unwrap();
+
+    // Immediate exhaustion: next_utc_millis_after(i64::MAX) returns None.
+    assert_eq!(schedule.next_utc_millis_after(i64::MAX), None);
+    let immediate_hits = Arc::new(AtomicUsize::new(0));
+    let ih = Arc::clone(&immediate_hits);
+    let immediate_handle = cron_with_clock(
+      &root,
+      schedule.clone(),
+      || i64::MAX,
+      move || {
+        let ih = Arc::clone(&ih);
+        async move {
+          ih.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    yield_rounds(6).await;
+    assert_eq!(immediate_hits.load(Ordering::SeqCst), 0, "exhausted cron schedule must not fire");
+    assert!(!immediate_handle.is_active(), "exhausted cron handle must complete and report inactive");
+    assert!(!immediate_handle.is_cancelled(), "naturally exhausted cron handle must not report cancelled");
+    assert_eq!(signal.listener_count(), 0, "exhausted cron task must drop its abort listener");
+    assert_eq!(signal.waker_count(), 0);
+
+    // Exhaustion after a final firing: fires once at the last representable i64 second, then completes cleanly.
+    let last_sec_ms = (i64::MAX / 1_000) * 1_000;
+    let start_ms = last_sec_ms - 500;
+    assert_eq!(schedule.next_utc_millis_after(start_ms), Some(last_sec_ms));
+    assert_eq!(schedule.next_utc_millis_after(last_sec_ms), None);
+
+    let final_hits = Arc::new(AtomicUsize::new(0));
+    let fh = Arc::clone(&final_hits);
+    let final_handle = cron_with_clock(
+      &root,
+      schedule,
+      move || start_ms,
+      move || {
+        let fh = Arc::clone(&fh);
+        async move {
+          fh.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    yield_rounds(4).await;
+    assert!(final_handle.is_active());
+    assert_eq!(signal.listener_count(), 1);
+
+    tokio::time::advance(Duration::from_secs(1)).await;
+    yield_rounds(6).await;
+    assert_eq!(final_hits.load(Ordering::SeqCst), 1, "cron must fire its final representable occurrence");
+    assert!(!final_handle.is_active(), "cron handle must complete after schedule exhaustion");
+    assert!(!final_handle.is_cancelled(), "naturally exhausted cron handle must remain uncancelled");
+    assert_eq!(signal.listener_count(), 0, "exhausted cron task must drop its abort listener after final firing");
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn after_zero_duration_fires_promptly_and_cleans_up() {
+    let root = Context::new();
+    let signal = root.fiber().signal();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let fired = Arc::new(Notify::new());
+
+    let wait_fired = fired.notified();
+    tokio::pin!(wait_fired);
+    wait_fired.as_mut().enable();
+
+    let (h, f) = (Arc::clone(&hits), Arc::clone(&fired));
+    let handle = root.after(Duration::ZERO, async move {
+      h.fetch_add(1, Ordering::SeqCst);
+      f.notify_one();
+    });
+
+    // Fires promptly without needing to advance virtual time.
+    tokio::time::timeout(Duration::from_secs(1), wait_fired).await.expect("after(Duration::ZERO) must fire promptly");
+    yield_rounds(4).await;
+
+    assert_eq!(hits.load(Ordering::SeqCst), 1, "after(Duration::ZERO) must fire exactly once");
+    assert!(!handle.is_active(), "completed after(Duration::ZERO) handle must report inactive");
+    assert!(!handle.is_cancelled(), "completed after(Duration::ZERO) handle must remain uncancelled");
+    assert_eq!(signal.listener_count(), 0, "completed after(Duration::ZERO) task must drop its abort listener");
+    assert_eq!(signal.waker_count(), 0);
+
+    // Pre-poll cancellation of after(Duration::ZERO) prevents firing and leaves zero listeners.
+    let cancelled_hits = Arc::new(AtomicUsize::new(0));
+    let ch = Arc::clone(&cancelled_hits);
+    let cancelled = root.after(Duration::ZERO, async move {
+      ch.fetch_add(1, Ordering::SeqCst);
+    });
+    cancelled.cancel();
+    yield_rounds(4).await;
+
+    assert_eq!(cancelled_hits.load(Ordering::SeqCst), 0, "cancelled after(Duration::ZERO) must not fire");
+    assert!(cancelled.is_cancelled());
+    assert!(!cancelled.is_active());
+    assert_eq!(signal.listener_count(), 0);
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_with_clock_pre_1970_timestamps_fire_deterministically() {
+    let root = Context::new();
+
+    // Start at 1969-12-31T23:59:58.500Z (-1_500 ms) and cross the 1970-01-01T00:00:00Z epoch boundary.
+    let epoch_base_ms = utc(1969, 12, 31, 23, 59, 58) * 1_000 + 500;
+    assert_eq!(epoch_base_ms, -1_500);
+    let epoch_hits = Arc::new(AtomicUsize::new(0));
+    let eh = Arc::clone(&epoch_hits);
+    let h_epoch = cron_with_clock(
+      &root,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      move || epoch_base_ms,
+      move || {
+        let eh = Arc::clone(&eh);
+        async move {
+          eh.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    // Fires at 1969-12-31T23:59:59Z (-1_000), 1970-01-01T00:00:00Z (0), and 1970-01-01T00:00:01Z (+1_000).
+    for expected in 1..=3 {
+      tokio::time::advance(Duration::from_secs(1)).await;
+      yield_rounds(6).await;
+      assert_eq!(epoch_hits.load(Ordering::SeqCst), expected);
+    }
+    h_epoch.cancel();
+
+    // Earlier pre-1970 date: 1965-06-15T12:00:00.500Z with a 5-second cron cadence.
+    let earlier_base_ms = utc(1965, 6, 15, 12, 0, 0) * 1_000 + 500;
+    assert!(earlier_base_ms < 0);
+    let earlier_hits = Arc::new(AtomicUsize::new(0));
+    let lh = Arc::clone(&earlier_hits);
+    let h_earlier = cron_with_clock(
+      &root,
+      CronSchedule::parse("*/5 * * * * *").unwrap(),
+      move || earlier_base_ms,
+      move || {
+        let lh = Arc::clone(&lh);
+        async move {
+          lh.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    for expected in 1..=3 {
+      tokio::time::advance(Duration::from_secs(5)).await;
+      yield_rounds(6).await;
+      assert_eq!(earlier_hits.load(Ordering::SeqCst), expected);
+    }
+    h_earlier.cancel();
 
     root.fiber().dispose().await.unwrap();
   }

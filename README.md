@@ -41,17 +41,9 @@ cargo run -p cordis-cli -- create my-plugin --template wasm-plugin --yes
 cd my-plugin
 cargo test
 cargo build --target wasm32-wasip2 --release
-
-# Or scaffold a polyglot WASM plugin in C, C++, Go, Python, JavaScript, or TypeScript
-cargo run -p cordis-cli -- create my-c-plugin      --template wasm-plugin-c      --yes
-cargo run -p cordis-cli -- create my-cpp-plugin    --template wasm-plugin-cpp    --yes
-cargo run -p cordis-cli -- create my-go-plugin     --template wasm-plugin-go     --yes
-cargo run -p cordis-cli -- create my-python-plugin --template wasm-plugin-python --yes
-cargo run -p cordis-cli -- create my-js-plugin     --template wasm-plugin-js     --yes
-cargo run -p cordis-cli -- create my-ts-plugin     --template wasm-plugin-ts     --yes
 ```
 
-Run `cargo run -p cordis-cli -- create --help` for all options (`--template`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`).
+Run `cargo run -p cordis-cli -- create --help` for all options (`--template`, `--yes`, `--force`, `--ignore-existing`, `--git`, `--dry-run`). For polyglot WebAssembly plugins in C, C++, Go, Python, JavaScript, or TypeScript, see the reference projects under [`examples/`](./examples) (`wasm-plugin-c`, `wasm-plugin-cpp`, `wasm-plugin-go`, `wasm-plugin-python`, `wasm-plugin-js`, `wasm-plugin-ts`) configured with custom `build:` commands in `cordis.yml`.
 
 ## WASM Plugin Example (`examples/wasm-plugin`)
 
