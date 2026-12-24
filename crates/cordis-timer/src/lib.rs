@@ -11,6 +11,9 @@ pub mod cron {
   const SECS_PER_DAY: i64 = 86_400;
   pub const MIN_UTC_OFFSET_SECS: i32 = -43_200;
   pub const MAX_UTC_OFFSET_SECS: i32 = 50_400;
+  pub const MAX_CRON_EXPR_BYTES: usize = 1024;
+  pub const MAX_CRON_FIELD_SEGMENTS: usize = 64;
+  const MAX_CRON_ERROR_BYTES: usize = 4096;
   const DOM_WILD: u8 = 1;
   const DOW_WILD: u8 = 2;
   const DOM_LW: u8 = 4;
@@ -20,8 +23,45 @@ pub mod cron {
   const PRESETS: [(&str, &str); 7] =
     [("yearly", "0 0 0 1 1 *"), ("annually", "0 0 0 1 1 *"), ("monthly", "0 0 0 1 * *"), ("weekly", "0 0 0 * * 0"), ("daily", "0 0 0 * * *"), ("midnight", "0 0 0 * * *"), ("hourly", "0 0 * * * *")];
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct BoundedStr<'a, const MAX: usize>(Cow<'a, str>);
+  impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for BoundedStr<'a, MAX> {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      struct BoundedStrVisitor<const MAX: usize>;
+      impl<'de, const MAX: usize> serde::de::Visitor<'de> for BoundedStrVisitor<MAX> {
+        type Value = BoundedStr<'de, MAX>;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+          write!(f, "a string of at most {MAX} bytes")
+        }
+        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
+          if v.len() > MAX {
+            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
+          }
+          Ok(BoundedStr(Cow::Borrowed(v)))
+        }
+        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+          if v.len() > MAX {
+            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
+          }
+          Ok(BoundedStr(Cow::Owned(v.to_owned())))
+        }
+        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+          if v.len() > MAX {
+            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
+          }
+          Ok(BoundedStr(Cow::Owned(v)))
+        }
+      }
+      d.deserialize_str(BoundedStrVisitor::<MAX>)
+    }
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct CronError(String);
+  impl<'de> Deserialize<'de> for CronError {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+      BoundedStr::<'de, MAX_CRON_ERROR_BYTES>::deserialize(d).map(|s| Self(s.0.into_owned()))
+    }
+  }
   impl fmt::Display for CronError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
       f.write_str(&self.0)
@@ -57,6 +97,9 @@ pub mod cron {
 
   impl CronSchedule {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
+      if expr.len() > MAX_CRON_EXPR_BYTES {
+        return Err(CronError(format!("cron expression length {} exceeds maximum of {MAX_CRON_EXPR_BYTES} bytes", expr.len())));
+      }
       let trimmed = expr.trim();
       let expanded = match trimmed.strip_prefix('@') {
         _ if trimmed.is_empty() => return Err(CronError("cron expression is empty".into())),
@@ -182,25 +225,34 @@ pub mod cron {
       f.write_str(&self.expression)
     }
   }
-  #[derive(Serialize, Deserialize)]
-  struct Wire<'a> {
-    expression: Cow<'a, str>,
+  #[derive(Serialize)]
+  struct WireSer<'a> {
+    expression: &'a str,
+    utc_offset_secs: i32,
+  }
+  #[derive(Deserialize)]
+  struct WireDe<'a> {
+    #[serde(borrow)]
+    expression: BoundedStr<'a, MAX_CRON_EXPR_BYTES>,
     utc_offset_secs: i32,
   }
   impl Serialize for CronSchedule {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      Wire { expression: Cow::Borrowed(&self.expression), utc_offset_secs: self.utc_offset_secs }.serialize(s)
+      WireSer { expression: &self.expression, utc_offset_secs: self.utc_offset_secs }.serialize(s)
     }
   }
   impl<'de> Deserialize<'de> for CronSchedule {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      let w = Wire::deserialize(d)?;
-      Self::parse_with_offset(&w.expression, w.utc_offset_secs).map_err(serde::de::Error::custom)
+      let w = WireDe::deserialize(d)?;
+      Self::parse_with_offset(&w.expression.0, w.utc_offset_secs).map_err(serde::de::Error::custom)
     }
   }
 
   fn for_each_item(raw: &str, field: &str, mut f: impl FnMut(&str) -> Result<(), CronError>) -> Result<(), CronError> {
-    for item in raw.split(',') {
+    for (idx, item) in raw.split(',').enumerate() {
+      if idx >= MAX_CRON_FIELD_SEGMENTS {
+        return Err(CronError(format!("too many segments in {field} field (max {MAX_CRON_FIELD_SEGMENTS})")));
+      }
       if item.is_empty() {
         return Err(CronError(format!("empty segment in {field} field")));
       }
@@ -247,7 +299,12 @@ pub mod cron {
     Ok((dow, nth, 0))
   }
   fn parse_mask(raw: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
-    raw.split(',').try_fold(0u64, |m, it| if it.is_empty() { Err(CronError(format!("empty segment in {field} field"))) } else { Ok(m | parse_mask_item(it, field, min, max)?) })
+    let mut mask = 0u64;
+    for_each_item(raw, field, |it| {
+      mask |= parse_mask_item(it, field, min, max)?;
+      Ok(())
+    })?;
+    Ok(mask)
   }
   fn parse_mask_item(item: &str, field: &str, min: u32, max: u32) -> Result<u64, CronError> {
     let (is_dow, cmax) = (field == "day-of-week", if field == "day-of-week" { 6 } else { max });
@@ -347,17 +404,20 @@ pub mod cron {
   }
 }
 
-pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+pub use cron::{CronError, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
+  use std::any::Any;
   use std::future::Future;
+  use std::panic::AssertUnwindSafe;
   use std::pin::{Pin, pin};
   use std::sync::Arc;
   use std::sync::atomic::{AtomicBool, Ordering};
+  use std::task::Poll;
   use std::time::Duration;
 
-  use cordis_core::{Context, Scoped, Service};
+  use cordis_core::{Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Scoped, Service};
   use tokio::sync::Notify;
   use tokio::time::{Instant, Sleep};
 
@@ -365,17 +425,41 @@ mod runtime {
 
   const CRON_MAX_SLICE_MS: u64 = 30_000;
   const MAX_SLEEP_CHUNK: Duration = Duration::from_secs(30 * 86_400);
+  const MIN_INTERVAL: Duration = Duration::from_millis(1);
 
   #[derive(Debug, Default)]
-  struct CancelState(AtomicBool, Notify);
+  struct CancelState {
+    cancelled: AtomicBool,
+    finished: AtomicBool,
+    notify: Notify,
+  }
   impl CancelState {
     fn cancel(&self) {
-      if !self.0.swap(true, Ordering::AcqRel) {
-        self.1.notify_waiters();
+      if !self.cancelled.swap(true, Ordering::AcqRel) {
+        self.notify.notify_waiters();
       }
     }
+    fn mark_finished(&self) {
+      self.finished.store(true, Ordering::Release);
+    }
     fn is_cancelled(&self) -> bool {
-      self.0.load(Ordering::Acquire)
+      self.cancelled.load(Ordering::Acquire)
+    }
+    fn is_active(&self) -> bool {
+      !self.cancelled.load(Ordering::Acquire) && !self.finished.load(Ordering::Acquire)
+    }
+  }
+
+  struct ExitGuard {
+    state: Arc<CancelState>,
+    completed_normally: bool,
+  }
+  impl Drop for ExitGuard {
+    fn drop(&mut self) {
+      self.state.mark_finished();
+      if !self.completed_normally {
+        self.state.cancel();
+      }
     }
   }
 
@@ -397,6 +481,10 @@ mod runtime {
     pub fn is_cancelled(&self) -> bool {
       self.0.as_ref().is_none_or(|s| s.is_cancelled())
     }
+    /// Returns `true` if the underlying timer task is still active (neither cancelled nor finished).
+    pub fn is_active(&self) -> bool {
+      self.0.as_ref().is_some_and(|s| s.is_active())
+    }
   }
 
   /// Fiber-scoped timer extension trait for [`cordis_core::Context`].
@@ -409,21 +497,76 @@ mod runtime {
     fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle;
   }
 
-  fn spawn_scoped<Fut: Future<Output = ()> + Send + 'static>(ctx: &Context, build: impl FnOnce(Arc<CancelState>) -> Fut) -> TimerHandle {
+  fn is_context_live(ctx: &Context) -> bool {
+    let fiber = ctx.fiber();
+    matches!(fiber.state(), FiberState::Loading | FiberState::Active | FiberState::Updating) && (fiber.is_root() || ctx.generation() == fiber.generation())
+  }
+
+  async fn catch_unwind_future<Fut: Future>(fut: Fut) -> std::thread::Result<Fut::Output> {
+    let mut fut = pin!(fut);
+    std::future::poll_fn(move |cx| match std::panic::catch_unwind(AssertUnwindSafe(|| fut.as_mut().poll(cx))) {
+      Ok(Poll::Ready(v)) => Poll::Ready(Ok(v)),
+      Ok(Poll::Pending) => Poll::Pending,
+      Err(payload) => Poll::Ready(Err(payload)),
+    })
+    .await
+  }
+
+  fn report_panic(ctx: &Context, label: &str, payload: Box<dyn Any + Send>) {
+    let err = CoreError::from_panic(payload, label);
+    let fiber = ctx.fiber();
+    let emitter = ctx.events();
+    if emitter.has_hooks_of::<ErrorEvent>() {
+      if let Err(le) = emitter.emit::<ErrorEvent>(&FiberErrorReport { fiber: fiber.clone(), error: err.clone() }) {
+        eprintln!("[cordis] error in {} (fiber #{}): {err} (on_error listener failed: {le})", fiber.name(), fiber.id());
+      }
+    } else {
+      eprintln!("[cordis] error in {} (fiber #{}): {err}", fiber.name(), fiber.id());
+    }
+  }
+
+  async fn run_guarded<Fut: Future<Output = ()>>(ctx: &Context, label: &str, f: impl FnOnce() -> Fut) -> bool {
+    let res = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
+      Ok(fut) => catch_unwind_future(fut).await,
+      Err(payload) => Err(payload),
+    };
+    if let Err(payload) = res {
+      report_panic(ctx, label, payload);
+      return false;
+    }
+    true
+  }
+
+  fn spawn_scoped<Fut: Future<Output = bool> + Send + 'static>(ctx: &Context, build: impl FnOnce(Context, Arc<CancelState>) -> Fut) -> TimerHandle {
+    if !is_context_live(ctx) {
+      return TimerHandle(None);
+    }
     let signal = ctx.fiber().signal();
-    if signal.is_aborted() {
+    if signal.is_aborted() || !is_context_live(ctx) {
       return TimerHandle(None);
     }
     let state = Arc::new(CancelState::default());
-    let (task_state, abort_state, body) = (Arc::clone(&state), Arc::clone(&state), build(Arc::clone(&state)));
+    let (task_state, abort_state, guard_state) = (Arc::clone(&state), Arc::clone(&state), Arc::clone(&state));
+    let task_ctx = ctx.clone();
+    let body = build(ctx.clone(), Arc::clone(&state));
     let Ok(tracked) = ctx.fiber().task(async move {
-      let mut notified = pin!(task_state.1.notified());
+      let mut exit_guard = ExitGuard { state: guard_state, completed_normally: false };
+      let mut notified = pin!(task_state.notify.notified());
       notified.as_mut().enable();
-      if task_state.is_cancelled() {
+      if task_state.is_cancelled() || !is_context_live(&task_ctx) {
         return;
       }
       let _abort_sub = signal.on_abort_scoped(move || abort_state.cancel());
-      tokio::select! { biased; () = notified => {} () = body => {} }
+      if task_state.is_cancelled() || !is_context_live(&task_ctx) {
+        return;
+      }
+      tokio::select! {
+        biased;
+        () = notified => {}
+        completed = body => {
+          exit_guard.completed_normally = completed && !task_state.is_cancelled();
+        }
+      }
     }) else {
       return TimerHandle(None);
     };
@@ -454,12 +597,15 @@ mod runtime {
   pub fn cron_with_clock<W: Fn() -> i64 + Send + 'static, F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(
     ctx: &Context, schedule: CronSchedule, wall_clock: W, mut task: F,
   ) -> TimerHandle {
+    if !is_context_live(ctx) {
+      return TimerHandle(None);
+    }
     let (os_start, tokio_start, mut cursor_ms) = (std::time::Instant::now(), Instant::now(), wall_clock());
     let now_ms = move || {
       let lead = tokio_start.elapsed().checked_sub(os_start.elapsed()).map_or(0, |d| i64::try_from(d.as_nanos().div_ceil(1_000_000)).unwrap_or(i64::MAX));
       wall_clock().saturating_add(lead)
     };
-    spawn_scoped(ctx, |state| async move {
+    spawn_scoped(ctx, |ctx, state| async move {
       let mut sleep = pin!(tokio::time::sleep_until(tokio_start));
       while let Some(next_ms) = schedule.next_utc_millis_after(cursor_ms) {
         while !state.is_cancelled() {
@@ -473,37 +619,39 @@ mod runtime {
           sleep.as_mut().reset(d);
           sleep.as_mut().await;
         }
-        if state.is_cancelled() {
-          return;
+        if state.is_cancelled() || !is_context_live(&ctx) {
+          return false;
         }
-        task().await;
+        let _ = run_guarded(&ctx, "timer cron", &mut task).await;
         cursor_ms = next_ms.max(now_ms());
       }
+      true
     })
   }
 
   impl Timers for Context {
     fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
       let start = Instant::now();
-      spawn_scoped(self, |state| async move {
+      spawn_scoped(self, |ctx, state| async move {
         let mut sleep = pin!(tokio::time::sleep_until(start));
         sleep_checked(&mut sleep, start, delay).await;
-        if !state.is_cancelled() {
-          task.await;
+        if state.is_cancelled() || !is_context_live(&ctx) {
+          return false;
         }
+        run_guarded(&ctx, "timer after", move || task).await
       })
     }
     fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, mut task: F) -> TimerHandle {
-      let (period, mut next) = (period.max(Duration::from_nanos(1)), Instant::now());
-      spawn_scoped(self, |state| async move {
+      let (period, mut next) = (period.max(MIN_INTERVAL), Instant::now());
+      spawn_scoped(self, |ctx, state| async move {
         let mut sleep = pin!(tokio::time::sleep_until(next));
         loop {
           let deadline = next.checked_add(period);
           sleep_checked(&mut sleep, next, period).await;
-          if state.is_cancelled() {
-            return;
+          if state.is_cancelled() || !is_context_live(&ctx) {
+            return false;
           }
-          task().await;
+          let _ = run_guarded(&ctx, "timer every", &mut task).await;
           let now = Instant::now();
           next = deadline.filter(|&d| d.checked_add(period).is_some_and(|n| n > now)).unwrap_or(now);
         }

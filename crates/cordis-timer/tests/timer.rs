@@ -2,7 +2,7 @@
 
 use std::iter::FusedIterator;
 
-use cordis_timer::{CronSchedule, CronUpcoming, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+use cordis_timer::{CronError, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 fn utc(year: i64, month: u8, day: u8, hour: u8, min: u8, sec: u8) -> i64 {
   let y = year - i64::from(month <= 2);
@@ -542,13 +542,71 @@ fn postcard_round_trip_preserves_next_runs_and_compact_wire_size() {
   assert_eq!(daily_bytes.len(), 11);
 }
 
+#[test]
+fn rejects_oversized_cron_expressions_and_excessive_segments_in_parse_and_postcard() {
+  #[derive(serde::Serialize)]
+  struct WirePayload<'a> {
+    expression: &'a str,
+    utc_offset_secs: i32,
+  }
+
+  // Exact byte limit with leading whitespace padding is accepted; +1 byte is rejected before trimming.
+  let base_expr = "0 0 * * *";
+  let at_limit = format!("{}{base_expr}", " ".repeat(MAX_CRON_EXPR_BYTES - base_expr.len()));
+  assert_eq!(at_limit.len(), MAX_CRON_EXPR_BYTES);
+  assert!(CronSchedule::parse(&at_limit).is_ok());
+  assert!(CronSchedule::parse_with_offset(&at_limit, 0).is_ok());
+
+  let over_limit = format!("{}{base_expr}", " ".repeat(MAX_CRON_EXPR_BYTES + 1 - base_expr.len()));
+  assert_eq!(over_limit.len(), MAX_CRON_EXPR_BYTES + 1);
+  let parse_err = CronSchedule::parse(&over_limit).unwrap_err();
+  assert!(parse_err.to_string().contains("exceeds maximum"), "unexpected parse error: {parse_err}");
+  let offset_err = CronSchedule::parse_with_offset(&over_limit, 3600).unwrap_err();
+  assert!(offset_err.to_string().contains("exceeds maximum"), "unexpected parse_with_offset error: {offset_err}");
+
+  // Postcard deserialization rejects oversized expression payloads fail-fast.
+  let oversized_bytes = postcard::to_allocvec(&WirePayload { expression: &over_limit, utc_offset_secs: 0 }).unwrap();
+  assert!(postcard::from_bytes::<CronSchedule>(&oversized_bytes).is_err(), "oversized postcard cron payload must be rejected");
+
+  // Segment cap: exactly MAX_CRON_FIELD_SEGMENTS is allowed, MAX_CRON_FIELD_SEGMENTS + 1 is rejected across fields.
+  let ok_segments = std::iter::repeat_n("1", MAX_CRON_FIELD_SEGMENTS).collect::<Vec<_>>().join(",");
+  let too_many_segments = std::iter::repeat_n("1", MAX_CRON_FIELD_SEGMENTS + 1).collect::<Vec<_>>().join(",");
+  assert!(ok_segments.len() + 10 <= MAX_CRON_EXPR_BYTES);
+  assert!(too_many_segments.len() + 10 <= MAX_CRON_EXPR_BYTES);
+
+  assert!(CronSchedule::parse(&format!("{ok_segments} * * * *")).is_ok());
+  assert!(CronSchedule::parse(&format!("0 0 {ok_segments} * *")).is_ok());
+  assert!(CronSchedule::parse(&format!("0 0 * * {ok_segments}")).is_ok());
+
+  for expr in [
+    format!("{too_many_segments} * * * * *"), // second
+    format!("{too_many_segments} * * * *"),   // minute
+    format!("0 {too_many_segments} * * *"),   // hour
+    format!("0 0 {too_many_segments} * *"),   // day-of-month
+    format!("0 0 * {too_many_segments} *"),   // month
+    format!("0 0 * * {too_many_segments}"),   // day-of-week
+  ] {
+    let err = CronSchedule::parse(&expr).unwrap_err();
+    assert!(err.to_string().contains("too many segments"), "expected segment cap error for '{expr}', got '{err}'");
+    let err_off = CronSchedule::parse_with_offset(&expr, 0).unwrap_err();
+    assert!(err_off.to_string().contains("too many segments"), "expected segment cap error for '{expr}', got '{err_off}'");
+
+    let wire = postcard::to_allocvec(&WirePayload { expression: &expr, utc_offset_secs: 0 }).unwrap();
+    assert!(postcard::from_bytes::<CronSchedule>(&wire).is_err(), "postcard must reject excessive segments for '{expr}'");
+  }
+
+  // CronError wire deserialization also enforces a bounded string cap.
+  let huge_err_wire = postcard::to_allocvec(&"x".repeat(8192)).unwrap();
+  assert!(postcard::from_bytes::<CronError>(&huge_err_wire).is_err(), "oversized CronError payload must be rejected");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime_tests {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
   use std::time::Duration;
 
-  use cordis_core::{Context, EffectOutput, Service};
+  use cordis_core::{Context, CoreError, EffectOutput, Service};
   use cordis_timer::{CronSchedule, TimerService, Timers, cron_with_clock};
   use tokio::sync::Notify;
 
@@ -1621,6 +1679,259 @@ mod runtime_tests {
     assert_eq!(hits.load(Ordering::SeqCst), 2, "normal cadence must resume after backward realignment");
 
     handle.cancel();
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn after_panic_reports_to_error_listener_and_cleans_up_handle() {
+    let root = Context::new();
+    let signal = root.fiber().signal();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<(u64, CoreError)>::new()));
+    let errs_c = Arc::clone(&errors);
+    let _sub = root
+      .components()
+      .on_error(move |report| {
+        errs_c.lock().unwrap().push((report.fiber.id(), report.error.clone()));
+        Ok(())
+      })
+      .expect("register error listener");
+
+    let ok_handle = root.after(Duration::from_millis(5), async {});
+    let panic_handle = root.after(Duration::from_millis(10), async move {
+      tokio::task::yield_now().await;
+      panic!("after callback boom");
+    });
+
+    assert!(ok_handle.is_active());
+    assert!(panic_handle.is_active());
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    yield_rounds(6).await;
+
+    assert!(!ok_handle.is_cancelled(), "normal one-shot completion stays uncancelled");
+    assert!(!ok_handle.is_active(), "completed one-shot handle must not report active");
+    assert!(panic_handle.is_cancelled(), "panicking one-shot handle must be marked cancelled");
+    assert!(!panic_handle.is_active(), "panicking one-shot handle must not report active");
+    assert_eq!(signal.listener_count(), 0, "exited timer tasks must drop abort subscriptions");
+
+    let recorded = errors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "expected exactly one ErrorEvent report");
+    assert_eq!(recorded[0].0, root.fiber().id());
+    match &recorded[0].1 {
+      CoreError::Panic(msg) => assert!(msg.contains("after callback boom"), "unexpected panic message: {msg}"),
+      other => panic!("expected CoreError::Panic, got {other:?}"),
+    }
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn every_reports_sync_and_async_panics_and_survives_subsequent_ticks() {
+    let root = Context::new();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errs_c = Arc::clone(&errors);
+    let _sub = root
+      .components()
+      .on_error(move |report| {
+        errs_c.lock().unwrap().push(report.error.to_string());
+        Ok(())
+      })
+      .expect("register error listener");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let successes = Arc::new(AtomicUsize::new(0));
+    let (c, s) = (Arc::clone(&calls), Arc::clone(&successes));
+
+    let handle = root.every(Duration::from_millis(50), move || {
+      let tick = c.fetch_add(1, Ordering::SeqCst) + 1;
+      if tick == 1 {
+        panic!("every sync closure boom");
+      }
+      let s = Arc::clone(&s);
+      async move {
+        if tick == 2 {
+          tokio::task::yield_now().await;
+          panic!("every async future boom");
+        }
+        s.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+
+    tokio::time::sleep(Duration::from_millis(230)).await;
+    yield_rounds(6).await;
+
+    assert!(handle.is_active(), "repeating every schedule must stay active after per-tick panics");
+    assert!(!handle.is_cancelled());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(successes.load(Ordering::SeqCst), 2, "ticks 3 and 4 must execute after panics on ticks 1 and 2");
+
+    let recorded = errors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "expected both sync and async panics to be reported");
+    assert!(recorded[0].contains("every sync closure boom"), "unexpected first error: {}", recorded[0]);
+    assert!(recorded[1].contains("every async future boom"), "unexpected second error: {}", recorded[1]);
+
+    handle.cancel();
+    yield_rounds(4).await;
+    assert!(handle.is_cancelled());
+    assert!(!handle.is_active());
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_with_clock_reports_sync_and_async_panics_and_survives_subsequent_ticks() {
+    let root = Context::new();
+    let errors = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let errs_c = Arc::clone(&errors);
+    let _sub = root
+      .components()
+      .on_error(move |report| {
+        errs_c.lock().unwrap().push(report.error.to_string());
+        Ok(())
+      })
+      .expect("register error listener");
+
+    let base_ms = utc(2025, 1, 1, 0, 0, 0) * 1_000;
+    let wall = Arc::new(AtomicI64::new(base_ms));
+    let wall_c = Arc::clone(&wall);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let successes = Arc::new(AtomicUsize::new(0));
+    let (c, s) = (Arc::clone(&calls), Arc::clone(&successes));
+
+    let handle = cron_with_clock(
+      &root,
+      CronSchedule::parse("* * * * * *").unwrap(),
+      move || wall_c.load(Ordering::SeqCst),
+      move || {
+        let tick = c.fetch_add(1, Ordering::SeqCst) + 1;
+        if tick == 1 {
+          panic!("cron sync closure boom");
+        }
+        let s = Arc::clone(&s);
+        async move {
+          if tick == 2 {
+            tokio::task::yield_now().await;
+            panic!("cron async future boom");
+          }
+          s.fetch_add(1, Ordering::SeqCst);
+        }
+      },
+    );
+
+    for _ in 0..4 {
+      tokio::time::advance(Duration::from_secs(1)).await;
+      yield_rounds(6).await;
+    }
+
+    assert!(handle.is_active(), "repeating cron schedule must survive per-tick panics");
+    assert!(!handle.is_cancelled());
+    assert_eq!(calls.load(Ordering::SeqCst), 4);
+    assert_eq!(successes.load(Ordering::SeqCst), 2, "ticks 3 and 4 must run after panics on ticks 1 and 2");
+
+    let recorded = errors.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "expected both sync and async cron panics to be reported");
+    assert!(recorded[0].contains("cron sync closure boom"), "unexpected first error: {}", recorded[0]);
+    assert!(recorded[1].contains("cron async future boom"), "unexpected second error: {}", recorded[1]);
+
+    handle.cancel();
+    yield_rounds(4).await;
+    assert!(handle.is_cancelled());
+    assert!(!handle.is_active());
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn every_zero_duration_does_not_spin_loop_cpu_in_real_time() {
+    let root = Context::new();
+    let ticks = Arc::new(AtomicUsize::new(0));
+    let t = Arc::clone(&ticks);
+
+    let handle = root.every(Duration::ZERO, move || {
+      let t = Arc::clone(&t);
+      async move {
+        t.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    handle.cancel();
+    let count = ticks.load(Ordering::SeqCst);
+    assert!(count >= 1, "clamped zero-interval timer should still fire");
+    assert!(count <= 50, "zero-interval timer must be clamped to >=1ms and not spin-loop CPU (observed {count} ticks in 25ms)");
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn stale_and_disposed_contexts_reject_scheduling_with_cancelled_handles_and_zero_firings() {
+    let root = Context::new();
+    let observed_ctxs = Arc::new(std::sync::Mutex::new(Vec::<Context>::new()));
+    let obs_c = Arc::clone(&observed_ctxs);
+
+    let child_fiber = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        obs_c.lock().unwrap().push(ctx);
+        Ok(EffectOutput::None)
+      })
+      .expect("mount child fiber");
+    child_fiber.await_active().await.expect("child fiber active at generation 1");
+
+    // Restart child fiber so generation advances from 1 -> 2 with a fresh active signal.
+    child_fiber.restart().expect("restart child fiber");
+    child_fiber.await_active().await.expect("child fiber active at generation 2");
+
+    let (stale_ctx, fresh_ctx) = {
+      let list = observed_ctxs.lock().unwrap();
+      assert_eq!(list.len(), 2);
+      (list[0].clone(), list[1].clone())
+    };
+    assert_ne!(stale_ctx.generation(), fresh_ctx.generation());
+    assert!(!child_fiber.signal().is_aborted(), "restarted fiber must have a live non-aborted signal");
+
+    let stale_hits = Arc::new(AtomicUsize::new(0));
+    let (sh1, sh2, sh3) = (Arc::clone(&stale_hits), Arc::clone(&stale_hits), Arc::clone(&stale_hits));
+    let h_after = stale_ctx.after(Duration::from_millis(5), async move {
+      sh1.fetch_add(1, Ordering::SeqCst);
+    });
+    let h_every = stale_ctx.every(Duration::from_millis(5), move || {
+      let sh2 = Arc::clone(&sh2);
+      async move {
+        sh2.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+    let h_cron = stale_ctx.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+      let sh3 = Arc::clone(&sh3);
+      async move {
+        sh3.fetch_add(1, Ordering::SeqCst);
+      }
+    });
+
+    assert!(h_after.is_cancelled() && !h_after.is_active());
+    assert!(h_every.is_cancelled() && !h_every.is_active());
+    assert!(h_cron.is_cancelled() && !h_cron.is_active());
+    assert_eq!(child_fiber.signal().listener_count(), 0, "stale context must not spawn tasks or attach abort listeners");
+
+    // Fresh generation-2 context continues to work normally.
+    let fresh_hits = Arc::new(AtomicUsize::new(0));
+    let fh = Arc::clone(&fresh_hits);
+    let h_fresh = fresh_ctx.after(Duration::from_millis(10), async move {
+      fh.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(!h_fresh.is_cancelled() && h_fresh.is_active());
+
+    tokio::time::advance(Duration::from_secs(2)).await;
+    yield_rounds(6).await;
+    assert_eq!(stale_hits.load(Ordering::SeqCst), 0, "timers scheduled on stale context must never fire");
+    assert_eq!(fresh_hits.load(Ordering::SeqCst), 1, "timers on fresh context must fire normally");
+
+    // Disposed context also returns cancelled, inactive handles with zero firings.
+    child_fiber.dispose().await.expect("dispose child fiber");
+    let disp_after = fresh_ctx.after(Duration::from_millis(5), async move {
+      stale_hits.fetch_add(1, Ordering::SeqCst);
+    });
+    assert!(disp_after.is_cancelled() && !disp_after.is_active());
+
     root.fiber().dispose().await.unwrap();
   }
 }
