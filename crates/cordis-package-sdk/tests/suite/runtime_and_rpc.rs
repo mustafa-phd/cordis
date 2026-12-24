@@ -790,3 +790,476 @@ fn dx_helpers_plugin_macros_responses_timers_kv_and_http() {
   .unwrap();
   assert_eq!(http_out, ("hello-text".into(), 123, b"deleted".to_vec(), b"zero-alloc-slice".to_vec()));
 }
+
+#[test]
+fn http_response_stream_read_all_bounds_and_request_stream_lifecycle() {
+  use cordis_package_sdk::services::http::{
+    HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamReadRequest, HttpStreamReadResponse, HttpStreamRequestOpenRequest,
+    HttpStreamRequestOpenResponse, HttpStreamWriteRequest, HttpStreamWriteResponse,
+  };
+  use std::collections::VecDeque;
+
+  let _guard = ResetGuard::new();
+
+  let read_chunks = Arc::new(Mutex::new(BTreeMap::from([
+    (
+      101u64,
+      VecDeque::from([
+        Ok(HttpStreamReadResponse { chunk: b"hello ".to_vec(), eof: false }),
+        Ok(HttpStreamReadResponse { chunk: Vec::new(), eof: false }),
+        Ok(HttpStreamReadResponse { chunk: b"world!".to_vec(), eof: true }),
+      ]),
+    ),
+    (102, VecDeque::from([Ok(HttpStreamReadResponse { chunk: b"1234".to_vec(), eof: false }), Ok(HttpStreamReadResponse { chunk: b"5678".to_vec(), eof: false })])),
+    (103, VecDeque::from([Err(String::from("transient i/o error"))])),
+    (104, VecDeque::from([Err(String::from("stream timed out"))])),
+    (301, VecDeque::from([Ok(HttpStreamReadResponse { chunk: b"uploaded:part-a+part-b".to_vec(), eof: true })])),
+  ])));
+  let read_hints = Arc::new(Mutex::new(Vec::<(u64, Option<u32>)>::new()));
+  let closed_ids: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+  let uploaded: Arc<Mutex<BTreeMap<u64, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let next_open_id = Arc::new(AtomicUsize::new(0));
+  let open_ids = [101u64, 102, 103, 104];
+  let next_req_id = Arc::new(AtomicUsize::new(0));
+  let req_ids = [201u64, 202, 203];
+
+  let (rc, rh, cl, up, no, nr) = (Arc::clone(&read_chunks), Arc::clone(&read_hints), Arc::clone(&closed_ids), Arc::clone(&uploaded), Arc::clone(&next_open_id), Arc::clone(&next_req_id));
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!(svc, SERVICE_HTTP);
+      match method {
+        "stream_open" => {
+          let _req: HttpStreamOpenRequest = decode(payload).map_err(|e| e.to_string())?;
+          let id = open_ids[no.fetch_add(1, Ordering::SeqCst)];
+          encode(&HttpStreamOpenResponse { stream_id: id, status: 200, headers: vec![("content-type".into(), "application/octet-stream".into())] }).map_err(|e| e.to_string())
+        }
+        "stream_read" => {
+          let req: HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          rh.lock().unwrap().push((req.stream_id, req.max_bytes));
+          let next = rc.lock().unwrap().get_mut(&req.stream_id).and_then(VecDeque::pop_front).ok_or_else(|| format!("unexpected read for {}", req.stream_id))?;
+          let resp = next?;
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        "stream_close" => {
+          let req: HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          cl.lock().unwrap().push(req.stream_id);
+          encode(&HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        "stream_request_open" => {
+          let req: HttpStreamRequestOpenRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.method, "POST");
+          let id = req_ids[nr.fetch_add(1, Ordering::SeqCst)];
+          up.lock().unwrap().insert(id, Vec::new());
+          encode(&HttpStreamRequestOpenResponse { stream_id: id }).map_err(|e| e.to_string())
+        }
+        "stream_write" => {
+          let req: HttpStreamWriteRequest = decode(payload).map_err(|e| e.to_string())?;
+          let len = req.chunk.len() as u32;
+          up.lock().unwrap().get_mut(&req.stream_id).ok_or_else(|| "unknown upload stream".to_string())?.extend_from_slice(&req.chunk);
+          encode(&HttpStreamWriteResponse { written: len }).map_err(|e| e.to_string())
+        }
+        "stream_finish" => {
+          let req: HttpStreamFinishRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.stream_id, 201);
+          encode(&HttpStreamOpenResponse { stream_id: 301, status: 201, headers: vec![("x-done".into(), "1".into())] }).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected http method {other}")),
+      }
+    },
+    || {
+      // 1. Multi-chunk reassembly (including empty intermediate chunk) at exact max_bytes boundary.
+      let mut s1 = HttpResponseStream::open(&HttpStreamOpenRequest::get("https://example.test/ok")).unwrap();
+      assert_eq!(s1.read_all(12).unwrap(), b"hello world!");
+      assert!(s1.is_closed());
+      drop(s1);
+
+      // 2. max_bytes overflow triggers auto-close exactly once (no duplicate close on drop).
+      let mut s2 = HttpResponseStream::open(&HttpStreamOpenRequest::get("https://example.test/big")).unwrap();
+      let err = s2.read_all(6).unwrap_err();
+      assert!(err.contains("exceeded max_bytes limit (8 > 6)"), "got: {err}");
+      assert!(s2.is_closed());
+      drop(s2);
+
+      // 3. Transient read error inside read_all triggers auto-close; host-closed error marks closed on read.
+      let mut s3 = HttpResponseStream::open(&HttpStreamOpenRequest::get("https://example.test/err")).unwrap();
+      assert_eq!(s3.read_all(32).unwrap_err(), "transient i/o error");
+      assert!(s3.is_closed());
+      drop(s3);
+
+      let mut s4 = HttpResponseStream::open(&HttpStreamOpenRequest::get("https://example.test/timeout")).unwrap();
+      assert_eq!(s4.read(Some(16)).unwrap_err(), "stream timed out");
+      assert!(s4.is_closed());
+      drop(s4);
+
+      // 4. HttpRequestStream full lifecycle: open -> write -> finish -> read response stream.
+      let mut req1 = HttpRequestStream::open(&HttpStreamRequestOpenRequest::post("https://example.test/up")).unwrap();
+      assert_eq!(req1.write(b"part-a+").unwrap(), 7);
+      assert_eq!(req1.write(b"part-b").unwrap(), 6);
+      let mut resp1 = req1.finish().unwrap();
+      assert_eq!((resp1.stream_id(), resp1.status(), resp1.header("x-done")), (301, 201, Some("1")));
+      assert_eq!(resp1.read_all(64).unwrap(), b"uploaded:part-a+part-b");
+
+      // 5. Unclosed HttpRequestStream triggers stream_close on drop.
+      {
+        let mut req2 = HttpRequestStream::open(&HttpStreamRequestOpenRequest::post("https://example.test/abort")).unwrap();
+        assert_eq!(req2.write(b"partial").unwrap(), 7);
+      }
+
+      // 6. Explicit close on HttpRequestStream closes once and drop does not double-close.
+      {
+        let mut req3 = HttpRequestStream::open(&HttpStreamRequestOpenRequest::post("https://example.test/close")).unwrap();
+        assert!(req3.close().unwrap());
+        assert!(req3.is_closed());
+      }
+    },
+  );
+
+  // Verify read hints (remaining + 1), uploaded bytes, and exact close RPC invocations.
+  assert_eq!(*read_hints.lock().unwrap(), vec![(101, Some(13)), (101, Some(7)), (101, Some(7)), (102, Some(7)), (102, Some(3)), (103, Some(33)), (104, Some(16)), (301, Some(65))]);
+  assert_eq!(uploaded.lock().unwrap().get(&201).map(Vec::as_slice), Some(b"part-a+part-b".as_slice()));
+  assert_eq!(*closed_ids.lock().unwrap(), vec![102, 103, 202, 203]);
+}
+
+#[test]
+fn chunked_fs_and_inbound_duplex_server_streaming_rpc() {
+  use cordis_package_sdk::fs::{
+    ReadFileRangeRequest, ReadFileRangeResponse, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkRequest, WriteStreamChunkResponse, WriteStreamFinishRequest,
+    WriteStreamOpenRequest, WriteStreamOpenResponse,
+  };
+  use cordis_package_sdk::services::server::{
+    HttpRequestBodyCloseRequest, HttpRequestBodyCloseResponse, HttpRequestBodyReadRequest, HttpRequestBodyReadResponse, RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest,
+    UnregisterRouteResponse,
+  };
+  use std::collections::VecDeque;
+
+  let _guard = ResetGuard::new();
+
+  // 1. Chunked rpc::fs write stream (finish + abort) and looped read_file_range.
+  let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+  let pending = Arc::new(Mutex::new(BTreeMap::<u64, (String, Vec<u8>)>::new()));
+  let next_fs_id = Arc::new(AtomicUsize::new(1));
+  let (f_c, p_c, id_c) = (Arc::clone(&files), Arc::clone(&pending), Arc::clone(&next_fs_id));
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!(svc, SERVICE_FS);
+      match method {
+        "write_stream_open" => {
+          let req: WriteStreamOpenRequest = decode(payload).map_err(|e| e.to_string())?;
+          let id = id_c.fetch_add(1, Ordering::SeqCst) as u64;
+          p_c.lock().unwrap().insert(id, (req.path, Vec::new()));
+          encode(&WriteStreamOpenResponse { stream_id: id }).map_err(|e| e.to_string())
+        }
+        "write_stream_chunk" => {
+          let req: WriteStreamChunkRequest = decode(payload).map_err(|e| e.to_string())?;
+          let mut g = p_c.lock().unwrap();
+          let (_, buf) = g.get_mut(&req.stream_id).ok_or_else(|| format!("unknown fs stream {}", req.stream_id))?;
+          buf.extend_from_slice(&req.chunk);
+          encode(&WriteStreamChunkResponse { written: req.chunk.len() as u32 }).map_err(|e| e.to_string())
+        }
+        "write_stream_finish" => {
+          let req: WriteStreamFinishRequest = decode(payload).map_err(|e| e.to_string())?;
+          let (path, buf) = p_c.lock().unwrap().remove(&req.stream_id).ok_or_else(|| "unknown fs stream".to_string())?;
+          f_c.lock().unwrap().insert(path, buf);
+          encode(&()).map_err(|e| e.to_string())
+        }
+        "write_stream_abort" => {
+          let req: WriteStreamAbortRequest = decode(payload).map_err(|e| e.to_string())?;
+          let aborted = p_c.lock().unwrap().remove(&req.stream_id).is_some();
+          encode(&WriteStreamAbortResponse { aborted }).map_err(|e| e.to_string())
+        }
+        "read_file_range" => {
+          let req: ReadFileRangeRequest = decode(payload).map_err(|e| e.to_string())?;
+          let g = f_c.lock().unwrap();
+          let data = g.get(&req.path).ok_or_else(|| format!("missing file {}", req.path))?;
+          let start = (req.offset as usize).min(data.len());
+          let end = start.saturating_add(req.length as usize).min(data.len());
+          encode(&ReadFileRangeResponse { data: data[start..end].to_vec(), eof: end >= data.len() }).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected fs method {other}")),
+      }
+    },
+    || {
+      let sid = rpc::fs::write_stream_open("/data/blob.bin").unwrap();
+      assert_eq!(rpc::fs::write_stream_chunk(sid, b"alpha-").unwrap(), 6);
+      assert_eq!(rpc::fs::write_stream_chunk(sid, b"beta-gamma").unwrap(), 10);
+      rpc::fs::write_stream_finish(sid).unwrap();
+
+      let mut reassembled = Vec::new();
+      let mut offset = 0u64;
+      loop {
+        let range = rpc::fs::read_file_range("/data/blob.bin", offset, 5).unwrap();
+        offset += range.data.len() as u64;
+        reassembled.extend_from_slice(&range.data);
+        if range.eof {
+          break;
+        }
+      }
+      assert_eq!(reassembled, b"alpha-beta-gamma");
+
+      let abort_id = rpc::fs::write_stream_open("/data/aborted.bin").unwrap();
+      assert_eq!(rpc::fs::write_stream_chunk(abort_id, b"discard").unwrap(), 7);
+      assert!(rpc::fs::write_stream_abort(abort_id).unwrap());
+      assert!(!rpc::fs::write_stream_abort(abort_id).unwrap());
+      assert!(rpc::fs::write_stream_chunk(abort_id, b"more").is_err());
+
+      let oversized = vec![0u8; DEFAULT_MAX_WIRE_PAYLOAD_BYTES + 1];
+      assert!(rpc::fs::write_stream_chunk(sid, &oversized).unwrap_err().contains("exceeds limit"));
+    },
+  );
+  assert!(!files.lock().unwrap().contains_key("/data/aborted.bin"));
+
+  // 2. Inbound & duplex rpc::server streaming routes, request_body_read/close, and unregister_route_handler.
+  let req_bodies: Arc<Mutex<BTreeMap<u64, VecDeque<HttpRequestBodyReadResponse>>>> = Arc::new(Mutex::new(BTreeMap::from([
+    (501, VecDeque::from([HttpRequestBodyReadResponse { chunk: b"in-1:".to_vec(), eof: false }, HttpRequestBodyReadResponse { chunk: b"in-2".to_vec(), eof: true }])),
+    (502, VecDeque::from([HttpRequestBodyReadResponse { chunk: b"dup-req".to_vec(), eof: true }])),
+  ])));
+  let closed_req_bodies: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+  let registered = Arc::new(Mutex::new(Vec::<(String, String, String, String)>::new()));
+  let next_route_id = Arc::new(AtomicUsize::new(10));
+  let (rb_c, cb_c, reg_c, rid_c) = (Arc::clone(&req_bodies), Arc::clone(&closed_req_bodies), Arc::clone(&registered), Arc::clone(&next_route_id));
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!(svc, SERVICE_SERVER);
+      match method {
+        "register_inbound_streaming_route" | "register_duplex_streaming_route" => {
+          let req: RegisterRouteRequest = decode(payload).map_err(|e| e.to_string())?;
+          if req.path == "/deny" {
+            return Err("route denied".into());
+          }
+          reg_c.lock().unwrap().push((method.into(), req.method, req.path, req.event_name));
+          encode(&RegisterRouteResponse { route_id: rid_c.fetch_add(1, Ordering::SeqCst) as u64 }).map_err(|e| e.to_string())
+        }
+        "unregister_route" => {
+          let req: UnregisterRouteRequest = decode(payload).map_err(|e| e.to_string())?;
+          encode(&UnregisterRouteResponse { removed: req.route_id != 999 }).map_err(|e| e.to_string())
+        }
+        "request_body_read" => {
+          let req: HttpRequestBodyReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          let next = rb_c.lock().unwrap().get_mut(&req.stream_id).and_then(VecDeque::pop_front).ok_or_else(|| "no body chunk".to_string())?;
+          encode(&next).map_err(|e| e.to_string())
+        }
+        "request_body_close" => {
+          let req: HttpRequestBodyCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          cb_c.lock().unwrap().push(req.stream_id);
+          encode(&HttpRequestBodyCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        other => Err(format!("unexpected server method {other}")),
+      }
+    },
+    || {
+      let make_stream_env = |path: &str, body_stream_id: u64| HttpStreamingRequestEnvelope {
+        method: "POST".into(),
+        url: path.into(),
+        path: path.into(),
+        query: Vec::new(),
+        headers: Vec::new(),
+        params: BTreeMap::new(),
+        body_stream_id,
+      };
+
+      // Failed registrations must not leak local callbacks.
+      assert_eq!(rpc::server::register_inbound_streaming_route_handler("POST", "/deny", "ev:deny_in", |_| Ok(HttpResponseEnvelope::no_content())).unwrap_err(), "route denied");
+      assert!(!rpc::server::off_route("ev:deny_in"));
+      assert_eq!(rpc::server::register_duplex_streaming_route_handler("POST", "/deny", "ev:deny_dup", |_| Ok(HttpStreamRouteResponse::ok(1))).unwrap_err(), "route denied");
+      assert!(!rpc::server::off_route("ev:deny_dup"));
+
+      // Inbound streaming route handler reads all body chunks and closes the body stream.
+      let in_id = rpc::server::register_inbound_streaming_route_handler("POST", "/upload", "ev:upload", |req| {
+        let mut buf = Vec::new();
+        loop {
+          let part = rpc::server::request_body_read(req.body_stream_id, Some(4))?;
+          buf.extend_from_slice(&part.chunk);
+          if part.eof {
+            break;
+          }
+        }
+        assert!(rpc::server::request_body_close(req.body_stream_id)?);
+        Ok(HttpResponseEnvelope::text(format!("got:{}", String::from_utf8_lossy(&buf))))
+      })
+      .unwrap();
+
+      let resp: HttpResponseEnvelope = dispatch_typed(SERVICE_SERVER, "ev:upload", &make_stream_env("/upload", 501)).unwrap();
+      assert_eq!(resp.body, b"got:in-1:in-2");
+      // unregister_route_handler keeps callback when host reports removed=false, unbinds on true.
+      assert!(!rpc::server::unregister_route_handler(999, "ev:upload").unwrap());
+      assert!(rpc::server::unregister_route_handler(in_id, "ev:upload").unwrap());
+      assert!(dispatch_typed::<_, HttpResponseEnvelope>(SERVICE_SERVER, "ev:upload", &make_stream_env("/upload", 501)).is_err());
+
+      // Duplex streaming route handler reads inbound body and streams outbound chunks.
+      let dup_id = rpc::server::register_duplex_streaming_route_handler("POST", "/duplex", "ev:duplex", |req| {
+        let part = rpc::server::request_body_read(req.body_stream_id, Some(16))?;
+        let _ = rpc::server::request_body_close(req.body_stream_id)?;
+        Ok(HttpStreamRouteResponse::ok(88).initial_chunk(part.chunk))
+      })
+      .unwrap();
+      rpc::server::on_stream_chunk(|req| {
+        assert_eq!(req.stream_id, 88);
+        Ok(HttpStreamChunkResponse { chunk: b":tail".to_vec(), eof: true })
+      });
+      rpc::server::on_stream_close(|req| Ok(HttpStreamRouteCloseResponse { closed: req.stream_id == 88 }));
+
+      let opened: HttpStreamRouteResponse = dispatch_typed(SERVICE_SERVER, "ev:duplex", &make_stream_env("/duplex", 502)).unwrap();
+      assert_eq!((opened.stream_id, opened.initial_chunk.as_slice(), opened.eof), (88, b"dup-req".as_slice(), false));
+      let tail = pull_chunk(88, Some(32)).unwrap();
+      assert_eq!((tail.chunk.as_slice(), tail.eof), (b":tail".as_slice(), true));
+      assert!(close_stream(88).unwrap().closed);
+      assert!(rpc::server::unregister_route_handler(dup_id, "ev:duplex").unwrap());
+      assert!(rpc::server::off_stream_chunk() && rpc::server::off_stream_close());
+    },
+  );
+  assert_eq!(*closed_req_bodies.lock().unwrap(), vec![501, 502]);
+  assert_eq!(registered.lock().unwrap().len(), 2);
+}
+
+#[test]
+fn http_post_postcard_serialization_and_response_handling() {
+  use cordis_package_sdk::services::http::{HttpRequest, HttpResponse};
+  use cordis_package_sdk::services::server::POSTCARD_CONTENT_TYPE;
+
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct CreateItem {
+    name: String,
+    count: u32,
+  }
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  struct CreatedItem {
+    id: u64,
+    accepted: bool,
+  }
+
+  let seen: Arc<Mutex<Vec<HttpRequest>>> = Arc::new(Mutex::new(Vec::new()));
+  let seen_c = Arc::clone(&seen);
+
+  with_host_call_handler(
+    move |svc, method, payload| {
+      assert_eq!((svc, method), (SERVICE_HTTP, "request"));
+      let req: HttpRequest = decode(payload).map_err(|e| e.to_string())?;
+      seen_c.lock().unwrap().push(req.clone());
+      match req.url.as_str() {
+        "https://api.test/items" => {
+          let body: CreateItem = decode(&req.body).map_err(|e| e.to_string())?;
+          assert_eq!(body, CreateItem { name: "widget".into(), count: 3 });
+          encode(&HttpResponse { status: 201, headers: vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())], body: encode(&CreatedItem { id: 42, accepted: true }).unwrap() })
+            .map_err(|e| e.to_string())
+        }
+        "https://api.test/bad-body" => encode(&HttpResponse { status: 200, headers: Vec::new(), body: vec![0xFF; 4] }).map_err(|e| e.to_string()),
+        "https://api.test/conflict" => encode(&HttpResponse { status: 409, headers: Vec::new(), body: b"duplicate".to_vec() }).map_err(|e| e.to_string()),
+        "https://api.test/host-err" => Err("network unreachable".into()),
+        other => Err(format!("unexpected url {other}")),
+      }
+    },
+    || {
+      let item = CreateItem { name: "widget".into(), count: 3 };
+      let resp = rpc::http::post_postcard("https://api.test/items", &item).unwrap();
+      assert_eq!((resp.status, resp.is_success(), resp.header("content-type")), (201, true, Some(POSTCARD_CONTENT_TYPE)));
+      assert_eq!(resp.postcard::<CreatedItem>().unwrap(), CreatedItem { id: 42, accepted: true });
+
+      let bad = rpc::http::post_postcard("https://api.test/bad-body", &item).unwrap();
+      assert!(bad.postcard::<CreatedItem>().is_err());
+
+      let conflict = rpc::http::post_postcard("https://api.test/conflict", &item).unwrap();
+      assert!((conflict.status, conflict.is_client_error(), conflict.text().unwrap()) == (409, true, "duplicate"));
+
+      assert_eq!(rpc::http::post_postcard("https://api.test/host-err", &item).unwrap_err(), "network unreachable");
+
+      // Custom request via HttpRequest::post().body_postcard().timeout_ms() preserves custom headers & timeout.
+      let custom = HttpRequest::post("https://api.test/items").header("x-trace", "abc").body_postcard(&item).unwrap().timeout_ms(2_500);
+      assert_eq!(rpc::http::request(&custom).unwrap().postcard::<CreatedItem>().unwrap().id, 42);
+    },
+  );
+
+  let reqs = seen.lock().unwrap();
+  assert_eq!(reqs[0].method, "POST");
+  assert_eq!(reqs[0].headers, vec![("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
+  assert_eq!(reqs[0].timeout_ms, None);
+  assert_eq!(reqs[4].headers, vec![("x-trace".into(), "abc".into()), ("content-type".into(), POSTCARD_CONTENT_TYPE.into())]);
+  assert_eq!(reqs[4].timeout_ms, Some(2_500));
+}
+
+#[test]
+fn event_and_callback_reentrancy_and_host_handler_panic_safety() {
+  use std::panic::{AssertUnwindSafe, catch_unwind};
+
+  let _guard = ResetGuard::new();
+
+  // 1. Nested dispatch_event inside a custom plugin listener and inside a dispatch_call callback.
+  let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+  let trace_c = Arc::clone(&trace);
+  register_callback_raw(SERVICE_SERVER, "reentrant_evt", move |payload| {
+    trace_c.lock().unwrap().push(format!("cb:{}", String::from_utf8_lossy(payload)));
+    dispatch_event("inner.topic", b"nested")?;
+    Ok(b"ok".to_vec())
+  });
+  assert_eq!(dispatch_call(SERVICE_SERVER, "reentrant_evt", b"go").unwrap(), b"ok");
+
+  struct ReentrantEventPlugin;
+  impl CordisPlugin for ReentrantEventPlugin {
+    type Config = ();
+    fn apply((): ()) -> Result<(), String> {
+      Ok(())
+    }
+    fn on_event(topic: &str, payload: &[u8]) -> Result<(), String> {
+      if topic == "outer.topic" {
+        dispatch_event("inner.topic", payload)?;
+        return Self::on_event("leaf.topic", payload);
+      }
+      dispatch_event(topic, payload)
+    }
+  }
+  ReentrantEventPlugin::on_event("outer.topic", b"ping").unwrap();
+
+  // 2. Same-key re-entrant dispatch_call: inner call sees slot removed, outer finishes and restores slot.
+  register_callback::<u32, u32, _>(SERVICE_SERVER, "self_reenter", |n| {
+    if n == 0 {
+      let inner = dispatch_typed::<u32, u32>(SERVICE_SERVER, "self_reenter", &1);
+      assert!(inner.is_err());
+    }
+    Ok(n + 10)
+  });
+  assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "self_reenter", &0).unwrap(), 10);
+  assert_eq!(dispatch_typed::<u32, u32>(SERVICE_SERVER, "self_reenter", &5).unwrap(), 15);
+  assert_eq!(*trace.lock().unwrap(), vec!["cb:go"]);
+
+  // 3. with_host_call_handler panic safety: restores None when no prior handler existed.
+  assert_unsupported(call_raw("svc", "op", b""));
+  let res = catch_unwind(AssertUnwindSafe(|| {
+    with_host_call_handler(
+      |_, _, _| Ok(b"temp".to_vec()),
+      || {
+        assert_eq!(call_raw("svc", "op", b"").unwrap(), b"temp");
+        panic!("boom inside closure");
+      },
+    );
+  }));
+  assert!(res.is_err());
+  assert_unsupported(call_raw("svc", "op", b""));
+
+  // 4. Nested with_host_call_handler panic safety: inner panic restores outer handler cleanly.
+  with_host_call_handler(
+    |_, _, _| Ok(b"outer".to_vec()),
+    || {
+      assert_eq!(call_raw("svc", "op", b"").unwrap(), b"outer");
+      let inner_closure_panic = catch_unwind(AssertUnwindSafe(|| {
+        with_host_call_handler(
+          |_, _, _| Ok(b"inner".to_vec()),
+          || {
+            assert_eq!(call_raw("svc", "op", b"").unwrap(), b"inner");
+            panic!("inner closure panic");
+          },
+        );
+      }));
+      assert!(inner_closure_panic.is_err());
+      assert_eq!(call_raw("svc", "op", b"").unwrap(), b"outer");
+
+      let handler_panic = catch_unwind(AssertUnwindSafe(|| {
+        let _ = with_host_call_handler(|_, _, _| panic!("handler panic"), || call_raw("svc", "op", b""));
+      }));
+      assert!(handler_panic.is_err());
+      assert_eq!(call_raw("svc", "op", b"").unwrap(), b"outer");
+    },
+  );
+  assert_unsupported(call_raw("svc", "op", b""));
+}
