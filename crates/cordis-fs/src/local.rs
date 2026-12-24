@@ -736,13 +736,14 @@ mod imp {
   enum CapHandle {
     Cached(Arc<ConfinedDir>),
     Owned(CapDir),
+    OwnedFile(CapDir, PathBuf),
   }
   impl Deref for CapHandle {
     type Target = CapDir;
     fn deref(&self) -> &CapDir {
       match self {
         Self::Cached(vd) => &vd.dir,
-        Self::Owned(d) => d,
+        Self::Owned(d) | Self::OwnedFile(d, _) => d,
       }
     }
   }
@@ -769,7 +770,7 @@ mod imp {
         }
         return match ConfinedRoot::open(rp, cache, url, op, allow_missing_root)? {
           ConfinedRoot::Dir(vd) => Ok(Self::Confined { handle: CapHandle::Cached(vd), rel: PathBuf::from("."), is_root: true }),
-          ConfinedRoot::File { dir, name, .. } => Ok(Self::Confined { handle: CapHandle::Owned(dir), rel: PathBuf::from(name), is_root: false }),
+          ConfinedRoot::File { dir, name, canon_path, .. } => Ok(Self::Confined { handle: CapHandle::OwnedFile(dir, canon_path), rel: PathBuf::from(name), is_root: false }),
         };
       }
       Ok(Self::Confined { handle: open_root_handle(rp, cache, url, op)?, rel, is_root: false })
@@ -804,6 +805,30 @@ mod imp {
       match f(self) {
         Err(e) if self.is_confined() && is_escape_err(&e) && self.resolve_on_escape(follow, trail, url, deep_missing)? => Ok(f(self)),
         other => Ok(other),
+      }
+    }
+    fn retry_pair_io<T>(src: &mut Self, dst: &mut Self, src_follow: bool, dst_follow: bool, su: &Url, du: &Url, mut f: impl FnMut(&Self, &Self) -> io::Result<T>) -> FsResult<io::Result<T>> {
+      match f(src, dst) {
+        Err(e) if (src.is_confined() || dst.is_confined()) && is_escape_err(&e) => {
+          let s_changed = src.resolve_on_escape(src_follow, false, su, false)?;
+          let d_changed = dst.resolve_on_escape(dst_follow, false, du, false)?;
+          if s_changed || d_changed { Ok(f(src, dst)) } else { Ok(Err(e)) }
+        }
+        other => Ok(other),
+      }
+    }
+    fn canonical_path(&self, url: &Url) -> FsResult<Option<PathBuf>> {
+      match self {
+        Self::Confined { handle: CapHandle::Cached(vd), rel, is_root } => {
+          if *is_root {
+            return Ok(Some(vd.canon_root.clone()));
+          }
+          let (resolved, _, _) = vd.resolve_rel(rel, false, url, false)?;
+          Ok(Some(vd.canon_root.join(resolved)))
+        }
+        Self::Confined { handle: CapHandle::OwnedFile(_, canon_path), .. } => Ok(Some(canon_path.clone())),
+        Self::Confined { handle: CapHandle::Owned(_), .. } => Ok(None),
+        Self::Ambient(p) => Ok(std::fs::canonicalize(p).ok()),
       }
     }
     fn stat_raw(&self, follow: bool) -> io::Result<Stats> {
@@ -1043,48 +1068,59 @@ mod imp {
     target.retry_io(false, false, url, false, |t| t.remove(is_dir, recursive))?.map_err(|e| target.map_err(e, url, Op::DirMut))
   }
   fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
-    let pair = (src.1.is_some() || dst.1.is_some())
+    let mut pair = (src.1.is_some() || dst.1.is_some())
       .then(|| -> FsResult<_> {
         let sc = if src.1.is_some() { LocalTarget::open(src.0, src.1, cache, src.2, Op::DirMut, true, false)? } else { LocalTarget::open_ambient_entry(src.0, src.2, Op::DirMut)? };
         let dc = if dst.1.is_some() { LocalTarget::open(dst.0, dst.1, cache, dst.2, Op::DirMut, true, true)? } else { LocalTarget::open_ambient_entry(dst.0, dst.2, Op::DirMut)? };
         Ok((sc, dc))
       })
       .transpose()?;
-    if require_dir {
-      let is_dir = match &pair {
-        Some((LocalTarget::Confined { handle, rel, .. }, _)) if src.1.is_some() => handle.metadata(rel).map_err(|e| map_conf_err(e, src.2, Op::DirMut))?.is_dir(),
-        _ => std::fs::metadata(src.0).map_err(|e| io_err(e, src.2, Op::DirMut))?.is_dir(),
-      };
-      ensure(is_dir, || fserr(FsErrorCode::NotADirectory, src.2, "expected dir"))?;
+    if let Some((ref sc, _)) = pair
+      && src.1.is_some()
+    {
+      sc.require_dir_if(require_dir, true, src.2, Op::DirMut)?;
+    } else {
+      LocalTarget::Ambient(src.0).require_dir_if(require_dir, false, src.2, Op::DirMut)?;
     }
     match pair {
-      Some((LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. })) => sh.rename(&sr, &dh, &dr).map_err(|e| map_conf_err(e, src.2, Op::DirMut)),
-      _ => std::fs::rename(src.0, dst.0).map_err(|e| io_err(e, src.2, Op::DirMut)),
+      Some((ref mut sc, ref mut dc)) => LocalTarget::retry_pair_io(sc, dc, false, false, src.2, dst.2, |s, d| match (s, d) {
+        (LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. }) => sh.rename(sr, dh, dr),
+        _ => unreachable!(),
+      })?
+      .map_err(|e| map_conf_err(e, src.2, Op::DirMut)),
+      None => std::fs::rename(src.0, dst.0).map_err(|e| io_err(e, src.2, Op::DirMut)),
     }
   }
   fn copy_sync(src: &Path, dst: &Path, s_root: Option<&Path>, d_root: Option<&Path>, cache: Option<&RootCache>, su: &Url, du: &Url) -> FsResult<u64> {
-    let (s_t, d_t) = (LocalTarget::open(src, s_root, cache, su, Op::Read, false, false)?, LocalTarget::open(dst, d_root, cache, du, Op::Mut, false, true)?);
-    let st = s_t.stat_raw(true).map_err(|e| s_t.map_err(e, su, Op::Read))?;
+    let (mut s_t, mut d_t) = (LocalTarget::open(src, s_root, cache, su, Op::Read, false, false)?, LocalTarget::open(dst, d_root, cache, du, Op::Mut, false, true)?);
+    let st = s_t.retry_io(true, false, su, false, |t| t.stat_raw(true))?.map_err(|e| s_t.map_err(e, su, Op::Read))?;
     check_preopen_type(st.entry_type == EntryType::File, st.entry_type == EntryType::Directory, su, None)?;
-    if let Ok(dt) = d_t.stat_raw(true)
-      && dt.entry_type == EntryType::File
-    {
-      let same = match (st.dev, st.ino, dt.dev, dt.ino) {
-        (Some(sd), Some(si), Some(dd), Some(di)) => sd == dd && si == di,
-        _ => std::fs::canonicalize(src).ok().zip(std::fs::canonicalize(dst).ok()).is_some_and(|(sc, dc)| sc == dc),
-      };
-      if same {
-        return Ok(st.size);
+    match d_t.retry_io(true, false, du, false, |t| t.stat_raw(true))? {
+      Ok(dt) if dt.entry_type == EntryType::File => {
+        let same = match (st.dev, st.ino, dt.dev, dt.ino) {
+          (Some(sd), Some(si), Some(dd), Some(di)) => sd == dd && si == di,
+          _ => s_t.canonical_path(su)?.zip(d_t.canonical_path(du)?).is_some_and(|(sc, dc)| sc == dc),
+        };
+        if same {
+          return Ok(st.size);
+        }
       }
+      Err(e) if d_t.is_confined() && is_escape_err(&e) => return Err(d_t.map_err(e, du, Op::Mut)),
+      _ => {}
     }
     match (&s_t, &d_t) {
-      (LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. }) => sh.copy(sr, dh, dr).map_err(|e| map_conf_err(e, su, Op::Mut)),
+      (LocalTarget::Confined { .. }, LocalTarget::Confined { .. }) => LocalTarget::retry_pair_io(&mut s_t, &mut d_t, true, true, su, du, |s, d| match (s, d) {
+        (LocalTarget::Confined { handle: sh, rel: sr, .. }, LocalTarget::Confined { handle: dh, rel: dr, .. }) => sh.copy(sr, dh, dr),
+        _ => unreachable!(),
+      })?
+      .map_err(|e| map_conf_err(e, su, Op::Mut)),
       (LocalTarget::Ambient(sp), LocalTarget::Ambient(dp)) => std::fs::copy(sp, dp).map_err(|e| io_err(e, su, Op::Mut)),
       _ => {
-        let mut r = s_t.open_file(SafeOpenOptions::read_only()).map_err(|e| s_t.map_err(e, su, Op::Read))?;
+        let mut r = s_t.retry_io(true, false, su, false, |t| t.open_file(SafeOpenOptions::read_only()))?.map_err(|e| s_t.map_err(e, su, Op::Read))?;
         let sm = r.metadata().map_err(|e| s_t.map_err(e, su, Op::Read))?;
         check_preopen_type(sm.is_file(), sm.is_dir(), su, None)?;
-        let mut w = d_t.open_file(SafeOpenOptions { write: true, create: true, truncate: true, ..Default::default() }).map_err(|e| d_t.map_err(e, du, Op::Mut))?;
+        let mut w =
+          d_t.retry_io(true, false, du, false, |t| t.open_file(SafeOpenOptions { write: true, create: true, truncate: true, ..Default::default() }))?.map_err(|e| d_t.map_err(e, du, Op::Mut))?;
         let n = io::copy(&mut r, &mut w).map_err(|e| d_t.map_err(e, du, Op::Mut))?;
         w.set_permissions(sm.permissions()).map_err(|e| d_t.map_err(e, du, Op::Mut))?;
         Ok(n)
@@ -2157,6 +2193,9 @@ pub mod watcher {
     let is_rem = matches!(kind, EventKind::Remove(RK::Folder | RK::Any) | EventKind::Modify(MK::Name(RM::From))) || (matches!(kind, EventKind::Modify(MK::Name(RM::Any | RM::Both))) && !exists);
     if is_rem && (matches!(kind, EventKind::Remove(RK::Folder)) || was_dir) {
       return Some(WatchEventKind::RemoveDir);
+    }
+    if exists && is_dir && matches!(kind, EventKind::Modify(MK::Name(RM::To | RM::Both | RM::Any))) {
+      return Some(WatchEventKind::CreateDir);
     }
     match base {
       WatchEventKind::Create if is_dir => Some(WatchEventKind::CreateDir),
