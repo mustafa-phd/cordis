@@ -13,7 +13,7 @@ use cordis_server::CompressionEncoding;
 use cordis_server::ServerTlsConfig;
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
-use cordis_server::{BodyLimit, BoxByteStream, FinalizedBody, Headers, Request, Server, ServerConfig};
+use cordis_server::{BodyLimit, BoxByteStream, CompressionConfig, FinalizedBody, Headers, Request, Server, ServerConfig};
 use futures_util::StreamExt;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
@@ -365,6 +365,76 @@ where
   T: Send + 'static,
 {
   run_tls_client(HttpTlsConfig::new().with_custom_ca_pem(cert_pem), vec![b"h2".to_vec()], "h2-test-client", f).await.unwrap()
+}
+
+pub fn no_comp_cfg() -> ServerConfig {
+  ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
+}
+
+pub struct TestServer {
+  pub ctx: Context,
+  pub server: Server,
+}
+
+impl TestServer {
+  pub async fn start(cfg: ServerConfig) -> Self {
+    let ctx = Context::new();
+    let server = start_server(&ctx, cfg).await;
+    Self { ctx, server }
+  }
+  pub async fn default() -> Self {
+    Self::start(ServerConfig::default()).await
+  }
+  pub async fn with_cfg(f: impl FnOnce(&mut ServerConfig)) -> Self {
+    let mut cfg = ServerConfig::default();
+    f(&mut cfg);
+    Self::start(cfg).await
+  }
+  pub async fn no_compression() -> Self {
+    Self::start(no_comp_cfg()).await
+  }
+  pub fn in_memory(cfg: ServerConfig) -> Self {
+    let (ctx, server) = in_mem(cfg);
+    Self { ctx, server }
+  }
+  pub fn in_memory_default() -> Self {
+    Self::in_memory(ServerConfig::default())
+  }
+  pub fn in_memory_with_cfg(f: impl FnOnce(&mut ServerConfig)) -> Self {
+    let mut cfg = ServerConfig::default();
+    f(&mut cfg);
+    Self::in_memory(cfg)
+  }
+  pub fn text_route(&self, method: &str, path: &str, body: &'static str) {
+    text_route(&self.server, &self.ctx, method, path, body);
+  }
+  pub fn ok_route(&self, path: &str) {
+    ok_route(&self.server, &self.ctx, path);
+  }
+  pub async fn send(&self, req: TestRequest) -> TestResponse {
+    send(&self.server, req).await
+  }
+  pub async fn get(&self, url: &str) -> TestResponse {
+    send_get(&self.server, url).await
+  }
+  pub async fn send_raw(&self, wire: &[u8]) -> Vec<u8> {
+    send_raw(&self.server, wire).await
+  }
+  pub async fn open_raw(&self, wire: &[u8]) -> TcpStream {
+    open_raw(&self.server, wire).await
+  }
+  pub async fn open_raw_get(&self, path: &str) -> TcpStream {
+    open_raw_get(&self.server, path).await
+  }
+  pub fn url(&self, path: &str) -> String {
+    format!("{}{path}", self.server.public_url())
+  }
+  pub fn http_client(&self) -> cordis_http::Http {
+    cordis_http::Http::register(&self.ctx, Default::default()).unwrap()
+  }
+  pub async fn dispose(self) {
+    self.ctx.fiber().dispose().await.unwrap();
+  }
 }
 
 pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
