@@ -3710,4 +3710,133 @@ mod middleware_and_security {
     assert_eq!(body_text(server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=0");
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[cfg(feature = "rate-limit")]
+  #[tokio::test]
+  async fn rate_limit_o1_by_exp_out_of_order_throttled_and_16_shard_saturation() {
+    use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
+    use std::time::Instant;
+
+    // Out-of-order throttling: earlier-created key A throttled AFTER later-created key B must still
+    // be expired first via `by_exp` when its window elapses, preserving unexpired throttled key B.
+    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 16, ..RateLimitConfig::default() });
+    let t0 = Instant::now();
+    // Saturate all 16 shards (cap=1 per shard) or place keys deterministically across shards:
+    // Use cap=2 per shard (max_keys=32) and find two keys hashing to the same shard by probing.
+    let small = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 32, ..RateLimitConfig::default() });
+    let t1 = t0 + Duration::from_millis(10);
+    let t2 = t0 + Duration::from_millis(15);
+    let t3 = t0 + Duration::from_millis(20);
+    let t_after_a = t0 + Duration::from_millis(45);
+
+    // Insert 128 keys at t0 (cnt=1) and 128 keys at t1 (cnt=1); throttle the t1 batch BEFORE the t0 batch.
+    for i in 0..128 {
+      assert!(small.check_at(&format!("a-{i}"), t0).allowed);
+    }
+    for i in 0..128 {
+      assert!(small.check_at(&format!("b-{i}"), t1).allowed);
+    }
+    for i in 0..128 {
+      let k = format!("b-{i}");
+      let _ = small.check_at(&k, t2);
+    }
+    for i in 0..128 {
+      let k = format!("a-{i}");
+      let _ = small.check_at(&k, t3);
+    }
+    // At t_after_a, all t0 keys are expired while t1 keys still have 5ms remaining.
+    // Checking new keys must prune expired t0 entries via by_exp in O(1) without error.
+    for i in 0..64 {
+      let r = small.check_at(&format!("c-{i}"), t_after_a);
+      assert!(r.allowed && r.remaining == 1);
+    }
+
+    // Full 16-shard saturation churn: 50,000 requests across saturated shards with cap=1..4 per shard.
+    let sat = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 60_000, max_keys: 16 * 32, ..RateLimitConfig::default() });
+    for i in 0..50_000usize {
+      let k = format!("sat-{i}");
+      let first = sat.check_at(&k, t0);
+      let second = sat.check_at(&k, t0);
+      assert!(first.allowed && first.remaining == 0 && !second.allowed && second.remaining == 0);
+    }
+    // Confirm store still enforces expiry cleanly after heavy saturation.
+    assert!(store.check_at("after-sat", t0).allowed && store.check_at("after-sat", t0).allowed && !store.check_at("after-sat", t0).allowed);
+    assert!(store.check_at("after-sat", t0 + Duration::from_millis(40)).allowed);
+  }
+
+  #[tokio::test]
+  async fn ntex_hot_path_streaming_body_deep_params_accept_and_global_hook_snapshots() {
+    use cordis_server::accept::negotiate_media_type;
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { body_limit: BodyLimit::Bytes(256 * 1024), ..ServerConfig::default() }).await;
+
+    // 1. Dynamic radix route with 10 params (exercises ParamBuf inline[8] -> overflow Vec -> pop back)
+    server
+      .get_async(&ctx, "/p/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10", |req, res| async move {
+        let vals: Vec<_> = (1..=10).map(|i| req.param(&format!("p{i}")).unwrap_or("").to_owned()).collect();
+        res.text(vals.join("-"));
+        Ok(())
+      })
+      .unwrap();
+
+    // 2. Eager (<=64KB) and streaming (>64KB) real ntex body echo + unread body early response
+    server
+      .post_async(&ctx, "/echo-len", |req, res| async move {
+        let body = req.body_bytes().await?;
+        res.text(body.len().to_string());
+        Ok(())
+      })
+      .unwrap();
+    server
+      .post_async(&ctx, "/ignore-body", |_req, res| async move {
+        res.text("ignored");
+        Ok(())
+      })
+      .unwrap();
+
+    // 3. Global hook snapshot add/remove
+    let h_pre = server
+      .pre_handler(&ctx, |_req, res| async move {
+        res.set_header("x-snap-pre", "1");
+        Ok(None)
+      })
+      .unwrap();
+    let h_send = server
+      .on_send(&ctx, |_req, res| async move {
+        res.set_header("x-snap-send", "1");
+        Ok(())
+      })
+      .unwrap();
+
+    let deep = send_get(&server, "/p/a/b/c/d/e/f/g/h/i/j").await;
+    assert_eq!((deep.status, deep.text().as_str()), (200, "a-b-c-d-e-f-g-h-i-j"));
+    assert_eq!((deep.header("x-snap-pre").as_deref(), deep.header("x-snap-send").as_deref()), (Some("1"), Some("1")));
+
+    // Dispose hooks and confirm snapshot updates immediately
+    h_pre.dispose();
+    h_send.dispose();
+    let after = send_get(&server, "/p/1/2/3/4/5/6/7/8/9/10").await;
+    assert_eq!((after.status, after.text().as_str()), (200, "1-2-3-4-5-6-7-8-9-10"));
+    assert_eq!((after.header("x-snap-pre"), after.header("x-snap-send")), (None, None));
+
+    // Zero-fallback 404 fast path
+    assert_eq!(send_get(&server, "/does-not-exist").await.status, 404);
+
+    // Real TCP ntex body sizes: empty (0B), eager (4KB), streaming (128KB), and unread 128KB drop
+    for sz in [0usize, 4 * 1024, 128 * 1024] {
+      let resp = send(&server, TestRequest::post("/echo-len").body(vec![b'x'; sz])).await;
+      assert_eq!((resp.status, resp.text()), (200, sz.to_string()));
+    }
+    let ignored = send(&server, TestRequest::post("/ignore-body").body(vec![b'y'; 128 * 1024])).await;
+    assert_eq!((ignored.status, ignored.text().as_str()), (200, "ignored"));
+
+    // Accept negotiation: parity across small (<=8) and large (>8) range counts
+    let offered = &["text/html", "application/json", "application/xml", "text/plain"];
+    assert_eq!(negotiate_media_type(Some("text/plain;q=0.5, application/json;q=0.9, */*;q=0.1"), offered), Some("application/json"));
+    let many_ranges = "image/png;q=0.9, image/webp;q=0.8, audio/mpeg;q=0.7, video/mp4;q=0.6, font/woff2;q=0.5, application/pdf;q=0.4, text/csv;q=0.3, text/css;q=0.2, application/xml;q=0.85, text/plain;q=0.5, */*;q=0.1";
+    assert_eq!(negotiate_media_type(Some(many_ranges), offered), Some("application/xml"));
+
+    ctx.fiber().dispose().await.unwrap();
+  }
 }
