@@ -9,7 +9,7 @@ repository.workspace = true
 
 [features]
 default = ["local", "memory"]
-local = ["dep:notify"]
+local = ["dep:cap-std", "dep:libc", "dep:notify", "dep:tokio"]
 memory = []
 
 [dependencies]
@@ -21,15 +21,14 @@ serde = { workspace = true }
 url = { workspace = true, features = ["serde"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-cap-std = { workspace = true }
+cap-std = { workspace = true, optional = true }
 notify = { workspace = true, optional = true }
-tokio = { workspace = true, features = ["rt"] }
+tokio = { workspace = true, features = ["rt"], optional = true }
 
 [target.'cfg(unix)'.dependencies]
-libc = { workspace = true }
+libc = { workspace = true, optional = true }
 
 [dev-dependencies]
-postcard = { workspace = true }
 serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]

@@ -1,7 +1,7 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 #![forbid(unsafe_code)]
 
-#[cfg(any(not(target_arch = "wasm32"), feature = "local"))]
+#[cfg(feature = "local")]
 pub mod local;
 
 pub use entry::{
@@ -14,12 +14,12 @@ pub use glob::{GlobError, GlobMatcher, GlobPattern};
 pub use intercept::{FsIntercept, FsInterceptRule, FsPermissionSet, FsPolicy};
 #[cfg(feature = "local")]
 pub use local::LocalFs;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub use local::confine::{
   ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, normalize_confined_rel_path, parent_dir_or_dot, read_bounded_bytes,
   read_bounded_bytes_async, read_bounded_string, read_bounded_string_async, read_bounded_string_display, read_bounded_string_in_dir, read_bounded_string_nofollow, resolve_relative_path,
 };
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
 pub use local::safe_open::{
   self, CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, create_dir_all_nofollow, is_symlink_io_error, open_dir_leaf_nofollow, open_dir_nofollow, open_file_leaf_nofollow, open_file_nofollow,
   open_file_nofollow_in, open_file_nofollow_in_dir,
@@ -3329,12 +3329,12 @@ impl Fs {
   }
   pub async fn watch_async_with(&self, p: impl Into<PathInput>, opts: WatchOptions) -> FsResult<Arc<Watcher>> {
     let (url, mount) = self.prep_watch(p)?;
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "local"))]
     return {
       let (fs, url_err) = (self.clone(), url.clone());
       tokio::task::spawn_blocking(move || fs.start_watcher(&mount, url, opts)).await.map_err(|e| fserr(FsErrorCode::Unknown, &url_err, format!("watch setup task failed: {e}")))?
     };
-    #[cfg(target_arch = "wasm32")]
+    #[cfg(any(target_arch = "wasm32", not(feature = "local")))]
     self.start_watcher(&mount, url, opts)
   }
 }
