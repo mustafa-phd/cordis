@@ -1,7 +1,7 @@
 //! Consolidated `.env` parsing, loading, diagnostics, redaction, and FS reader tests.
 
 mod diagnostics {
-  use cordis_cli::cli::env::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, parse_dotenv, parse_dotenv_with_diagnostics};
+  use cordis_cli::{EnvParseDiagnostic, EnvParseDiagnosticKind, ParsedEnvEntry, parse_dotenv, parse_dotenv_with_diagnostics};
 
   #[test]
   fn parse_dotenv_with_diagnostics_tracks_lines_and_reports_syntax_issues() {
@@ -60,7 +60,7 @@ AFTER_MULTI=ok
 
   #[test]
   fn expand_template_hooks_capping_and_env_defaults() {
-    use cordis_cli::cli::env::{DEFAULT_ENV_PREFIX, DEFAULT_MAX_ENV_FILE_BYTES, EnvLoadOptions, ExpandHooks, expand_template, push_str_capped};
+    use cordis_cli::{DEFAULT_ENV_PREFIX, DEFAULT_MAX_ENV_FILE_BYTES, EnvLoadOptions, ExpandHooks, expand_template, push_str_capped};
     assert_eq!(DEFAULT_ENV_PREFIX, "CORDIS");
     assert_eq!(EnvLoadOptions::default().env_prefix.as_deref(), Some("CORDIS"));
     const { assert!(DEFAULT_MAX_ENV_FILE_BYTES >= 1024 * 1024) };
@@ -91,7 +91,7 @@ AFTER_MULTI=ok
 mod fs_reader {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config};
+  use cordis_cli::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, FileReader, FsFileReader, load_env_with_config};
 
   use crate::common::TempDir;
 
@@ -160,7 +160,7 @@ mod fs_reader {
 mod loading {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_from_files, load_env_with_config, try_resolve_env_files};
+  use cordis_cli::{EnvConfig, EnvError, EnvParseDiagnosticKind, EnvValueSource, FileReader, LoadedEnv, load_env_from_files, load_env_with_config, try_resolve_env_files};
 
   #[derive(Default)]
   struct MemReader(BTreeMap<String, String>);
@@ -337,7 +337,7 @@ mod loading {
 mod parser {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::parser::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, expand_env};
+  use cordis_cli::{MAX_EXPANDED_VALUE_BYTES, MAX_EXPANSION_DEPTH, expand_env};
 
   fn pairs(items: &[(&str, &str)]) -> Vec<(String, String)> {
     items.iter().map(|(k, v)| ((*k).to_string(), (*v).to_string())).collect()
@@ -678,7 +678,7 @@ mod parser {
 mod redaction {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::{EnvMap, is_sensitive_key};
+  use cordis_cli::{EnvMap, is_sensitive_key};
 
   #[test]
   fn sensitive_key_detection_debug_redaction_and_postcard_roundtrip() {
@@ -708,8 +708,11 @@ mod redaction {
 mod cli_loader {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvParseDiagnostic, EnvParseDiagnosticKind, FileReader, FsFileReader, load_env_with_config, loader};
-  use cordis_cli::runtime::config::EnvLoadOptions;
+  use cordis_cli::EnvLoadOptions;
+  use cordis_cli::{
+    DEFAULT_MAX_ENV_FILE_BYTES, EnvConfig, EnvError, EnvParseDiagnostic, EnvParseDiagnosticKind, FileReader, FsFileReader, extra_env_pairs, format_env_parse_warning, is_dangerous_env_key,
+    load_cli_env_for_config, load_cli_env_with_reader, load_env_with_config, resolve_cli_env_files,
+  };
 
   use crate::common::TempDir;
 
@@ -718,7 +721,7 @@ mod cli_loader {
     let empty_penv = BTreeMap::new();
     for bad in ["", "   ", "\0", "a\0b.env"] {
       let opts = EnvLoadOptions { env_files: vec![bad.into()], ..Default::default() };
-      assert!(matches!(loader::resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
+      assert!(matches!(resolve_cli_env_files(&opts, &empty_penv), Err(EnvError::Config(_))), "cli env_files={bad:?} must be rejected");
     }
 
     let dangerous_keys = [
@@ -728,10 +731,10 @@ mod cli_loader {
       "CARGO_HOME", "PYTHONPATH", "PYTHONSTARTUP", "PYTHONUSERBASE", "NODE_OPTIONS", "NODE_PATH", "GOFLAGS", "GOENV", "GOPATH", "GOCACHE", "CC", "CXX",
     ];
     for key in dangerous_keys {
-      assert!(loader::is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
+      assert!(is_dangerous_env_key(key), "expected dangerous env key: {key:?}");
     }
     for safe in ["CORDIS_PORT", "APP_NAME", "MY_PATH", "CUSTOM_CC_FLAG", "CARGO_PKG_NAME"] {
-      assert!(!loader::is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
+      assert!(!is_dangerous_env_key(safe), "unexpected dangerous env key: {safe:?}");
     }
 
     struct MapReader(BTreeMap<String, String>);
@@ -742,12 +745,12 @@ mod cli_loader {
     }
     let reader = MapReader(BTreeMap::from([("./.env".into(), "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\n".into())]));
     let loaded = load_env_with_config(&reader, &empty_penv, &EnvConfig::default()).unwrap();
-    let extra = loader::extra_env_pairs(&loaded);
+    let extra = extra_env_pairs(&loaded);
     assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1"));
     assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
 
     let diag = EnvParseDiagnostic { file: Some(".env".into()), line: 3, kind: EnvParseDiagnosticKind::InvalidKey, message: "bad key".into() };
-    assert_eq!(loader::format_env_parse_warning(&diag), "cordis warning: .env parse issue in .env:3 (invalid key): bad key");
+    assert_eq!(format_env_parse_warning(&diag), "cordis warning: .env parse issue in .env:3 (invalid key): bad key");
   }
 
   #[test]
@@ -765,25 +768,25 @@ mod cli_loader {
     let cfg_str = base.join("cordis.toml").to_string_lossy().to_string();
     let penv = BTreeMap::from([("CORDIS_OVERRIDE".into(), "from_proc".into())]);
 
-    let ok_res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &penv).unwrap();
+    let ok_res = load_cli_env_for_config(&cfg_str, &EnvLoadOptions::default(), Some(&penv)).unwrap();
     assert!(!ok_res.disabled);
     assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
     assert_eq!(ok_res.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
 
-    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &crate::common::no_env_opts(), &penv).unwrap();
+    let disabled = load_cli_env_for_config(&cfg_str, &crate::common::no_env_opts(), Some(&penv)).unwrap();
     assert!(disabled.disabled);
     assert!(disabled.loaded.file_keys.is_empty());
     assert_eq!(disabled.loaded.env.get("APP_MODE"), None);
     assert_eq!(disabled.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
 
     let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
-    assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &nul_opts, &BTreeMap::new()), Err(EnvError::Config(_))));
+    assert!(matches!(load_cli_env_for_config(&cfg_str, &nul_opts, Some(&BTreeMap::new())), Err(EnvError::Config(_))));
 
     let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
-    assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &big_opts, &BTreeMap::new()), Err(EnvError::Io(_))));
+    assert!(matches!(load_cli_env_for_config(&cfg_str, &big_opts, Some(&BTreeMap::new())), Err(EnvError::Io(_))));
 
     let reader = FsFileReader::new(&base);
-    let via_reader = loader::load_cli_env_with_reader(&reader, &penv, &EnvLoadOptions::default()).unwrap();
+    let via_reader = load_cli_env_with_reader(&reader, &penv, &EnvLoadOptions::default()).unwrap();
     assert_eq!(via_reader.loaded.env.get("APP_MODE"), Some("safe"));
 
     #[cfg(unix)]
@@ -793,12 +796,12 @@ mod cli_loader {
       std::fs::create_dir_all(&cascade_dir).unwrap();
       symlink(&outside_secret, cascade_dir.join(".env")).unwrap();
       let cascade_cfg = cascade_dir.join("cordis.toml").to_string_lossy().to_string();
-      let res = loader::load_cli_env_for_config_with_process_env(&cascade_cfg, &EnvLoadOptions::default(), &BTreeMap::new());
+      let res = load_cli_env_for_config(&cascade_cfg, &EnvLoadOptions::default(), Some(&BTreeMap::new()));
       assert!(matches!(res, Err(EnvError::PermissionDenied(_))), "cascade must fail closed on escaping .env symlink, got {res:?}");
 
       symlink(&outside_secret, base.join("escape_leaf.env")).unwrap();
       let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
-      assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &BTreeMap::new()).is_err());
+      assert!(load_cli_env_for_config(&cfg_str, &sym_opts, Some(&BTreeMap::new())).is_err());
     }
   }
 }
@@ -810,8 +813,8 @@ mod staged_env_provenance {
 
   use crate::common::{TempDir, obj};
   use cordis_cli::EnvLoadOptions;
-  use cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env;
-  use cordis_cli::runtime::include::{
+  use cordis_cli::load_cli_env_for_config;
+  use cordis_cli::{
     ComponentMap, ConfigValue, DEFAULT_ENV_SEPARATOR, Include, IncludeConfig, PatchOptions, apply_patches, bind_cli_overrides, bind_prefixed_env, coerce_env_scalar, resolve_config_sync,
   };
   use cordis_core::{Component, Context, EffectOutput};
@@ -950,7 +953,7 @@ mod staged_env_provenance {
     patch.set_override("disabled".into(), ConfigValue::Bool(false));
 
     let (fs, _mount) = ws.local_fs();
-    let config = IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), patches: vec![patch], ..Default::default() }.with_env(Arc::new(env)).with_env_prefix("CORDIS");
+    let config = IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), patches: vec![patch], env: Some(Arc::new(env)), env_prefix: Some("CORDIS".into()), ..Default::default() };
 
     let inc = Include::start(ctx, fs, config, comps).await.expect("start include");
     inc.settle().await.expect("settle");
@@ -1030,7 +1033,8 @@ mod staged_env_provenance {
     );
 
     let (fs, _mount) = ws.local_fs();
-    let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_env(Arc::new(HashMap::new())).with_env_prefix("CORDIS"), comps).await.expect("start");
+    let inc =
+      Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), env: Some(Arc::new(HashMap::new())), env_prefix: Some("CORDIS".into()), ..Default::default() }, comps).await.expect("start");
     inc.settle().await.expect("settle initial");
     let rev0 = inc.revision();
 
@@ -1097,7 +1101,7 @@ mod staged_env_provenance {
 
     // Sync resolver must also block mutating declaration `id` (both by id and by numeric index).
     let cfg_path = ws.join("cordis.yml");
-    let env_res = load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), &BTreeMap::new()).expect("load cli env");
+    let env_res = load_cli_env_for_config(&cfg_path.to_string_lossy(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).expect("load cli env");
     let sync_res = resolve_config_sync(&cfg_path, &env_res, Some("CORDIS"), &[("app.id".into(), "hijacked".into()), ("0.ID".into(), "hijacked2".into()), ("app.mode".into(), "from-sync-cli".into())])
       .expect("resolve_config_sync");
     let sync_items = sync_res.value.as_array().expect("array root");
@@ -1113,11 +1117,13 @@ mod staged_env_provenance {
     env.insert("CORDIS__APP__MODE".into(), "from-prefixed-env".into());
 
     let (fs, _mount) = ws.local_fs();
-    let config = IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_env(Arc::new(env)).with_env_prefix("CORDIS").with_cli_overrides(vec![
-      ("app.mode".into(), "from-cli".into()),
-      ("app.pattern".into(), "${UNSET_VAR}".into()),
-      ("app.api_token".into(), cli_secret.into()),
-    ]);
+    let config = IncludeConfig {
+      path: "cordis.yml".into(),
+      env: Some(Arc::new(env)),
+      env_prefix: Some("CORDIS".into()),
+      cli_overrides: vec![("app.mode".into(), "from-cli".into()), ("app.pattern".into(), "${UNSET_VAR}".into()), ("app.api_token".into(), cli_secret.into())],
+      ..Default::default()
+    };
 
     let inc = Include::start(ctx, fs, config, comps).await.expect("start include with cli_overrides");
     inc.settle().await.expect("settle");
@@ -1157,20 +1163,20 @@ mod polyglot_security {
   use std::path::Path;
   use std::sync::Arc;
 
-  use cordis_cli::builder::{
-    BuildError, ResolvedPluginBuild, build_single_plugin_with_signing, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, validate_polyglot_plugin_source,
+  use cordis_cli::resolve_watched_env_paths;
+  use cordis_cli::wasm_bridges::ServerRouteRegistry;
+  use cordis_cli::{
+    BuildError, ResolvedPluginBuild, build_single_plugin_with_signing_and_env, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps, validate_polyglot_plugin_source,
     validate_rust_plugin_source,
   };
-  use cordis_cli::cli::env::loader::{is_dangerous_env_key, load_cli_env_for_config_with_process_env};
-  use cordis_cli::cli::{KeygenOptions, SignWasmOptions, VerifyWasmOptions};
-  use cordis_cli::runtime::config::{DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, normalize_config_keys};
-  use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
-  use cordis_cli::runtime::diagnostics::{check_yaml_content, run_check_with_env, run_doctor_with_env};
-  use cordis_cli::runtime::include::{ComponentMap, parse_yaml};
-  use cordis_cli::runtime::worker::builtin_registry::{parse_env_config_value, register_builtin_components_with_wasm_loader};
-  use cordis_cli::runtime::worker::resolve_watched_env_paths;
-  use cordis_cli::wasm_bridges::ServerRouteRegistry;
+  use cordis_cli::{ComponentMap, parse_yaml};
+  use cordis_cli::{DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, normalize_config_keys};
   use cordis_cli::{EnvLoadOptions, Supervisor, WorkerConfig, WorkerLaunchSpec, extra_env_pairs, run_keygen, run_sign_wasm, run_verify_wasm};
+  use cordis_cli::{KeygenOptions, SignWasmOptions, VerifyWasmOptions};
+  use cordis_cli::{check_yaml_content, run_check, run_doctor};
+  use cordis_cli::{is_dangerous_env_key, load_cli_env_for_config};
+  use cordis_cli::{load_secret_key, load_secret_key_async};
+  use cordis_cli::{parse_env_config_value, register_builtin_components_with_wasm_loader};
   use cordis_core::{Context, FiberOptions};
   use cordis_fs::Fs;
   use cordis_logger::LoggerService;
@@ -1191,7 +1197,7 @@ mod polyglot_security {
     std::fs::write(&real_secret, "API_SECRET=top-secret\n").unwrap();
 
     let opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![real_secret.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-    let res = load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &opts, &BTreeMap::new()).unwrap();
+    let res = load_cli_env_for_config(cfg.to_str().unwrap(), &opts, Some(&BTreeMap::new())).unwrap();
     assert_eq!(res.loaded.env.get("API_SECRET"), Some("top-secret"));
 
     // Watch paths include the explicit absolute --env-file
@@ -1204,22 +1210,22 @@ mod polyglot_security {
       let link = secret_dir.path().join("mounted.env");
       std::os::unix::fs::symlink(&real_secret, &link).unwrap();
       let sym_opts = EnvLoadOptions { mode: Some("production".into()), env_files: vec![link.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-      assert!(load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &sym_opts, &BTreeMap::new()).is_err());
+      assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &sym_opts, Some(&BTreeMap::new())).is_err());
       let sym_watched = resolve_watched_env_paths(&cfg, &sym_opts, &BTreeMap::new());
       assert!(sym_watched.contains(&link));
     }
 
     // Reject directory, NUL byte, and oversized explicit --env-file
     let dir_opts = EnvLoadOptions { mode: None, env_files: vec![secret_dir.path().to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-    assert!(load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &dir_opts, &BTreeMap::new()).is_err());
+    assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &dir_opts, Some(&BTreeMap::new())).is_err());
 
     let nul_opts = EnvLoadOptions { mode: None, env_files: vec!["bad\0.env".into()], no_env: false, ..EnvLoadOptions::default() };
-    assert!(load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &nul_opts, &BTreeMap::new()).is_err());
+    assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &nul_opts, Some(&BTreeMap::new())).is_err());
 
     let big_file = secret_dir.path().join("big.env");
     std::fs::write(&big_file, vec![b'A'; 1024 * 1024 + 16]).unwrap();
     let big_opts = EnvLoadOptions { mode: None, env_files: vec![big_file.to_string_lossy().into_owned()], no_env: false, ..EnvLoadOptions::default() };
-    assert!(load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &big_opts, &BTreeMap::new()).is_err());
+    assert!(load_cli_env_for_config(cfg.to_str().unwrap(), &big_opts, Some(&BTreeMap::new())).is_err());
   }
 
   #[tokio::test]
@@ -1257,7 +1263,7 @@ mod polyglot_security {
 
     let fiber = ctx.use_component_with(comp.clone(), Arc::new(decl), FiberOptions::default()).unwrap();
     fiber.await_active().await.unwrap();
-    let loaded = ctx.get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").unwrap();
+    let loaded = ctx.get_named::<cordis_cli::LoadedEnv>("std:env").unwrap();
     assert_eq!(loaded.env.get("GREETING"), Some("hello-cordis"));
 
     // Untrusted parent traversal escape must fail
@@ -1349,9 +1355,32 @@ mod polyglot_security {
     // Diagnostics: check & doctor pass for valid signed component + fail for native plugin
     let cfg = dir.path().join("cordis.yml");
     std::fs::write(&cfg, "plugins:\n  - name: ./plugin.wasm\n").unwrap();
-    let check_rep = run_check_with_env(&cfg, &[], &EnvLoadOptions::default(), &BTreeMap::new());
+    let check_rep = run_check(
+      &cordis_cli::CheckOptions {
+        path: cfg.to_string_lossy().into_owned(),
+        extra_plugins: [].to_vec(),
+        env: EnvLoadOptions::default().clone(),
+        config_overrides: Vec::new(),
+        json: false,
+        graph: None,
+      },
+      Some(&BTreeMap::new()),
+    );
     assert!(check_rep.is_ok());
-    let doc_rep = run_doctor_with_env(&cfg, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[pk.to_string_lossy().into()], false, dir.path());
+    let doc_rep = run_doctor(
+      &cordis_cli::DoctorOptions {
+        path: cfg.to_string_lossy().into_owned(),
+        target: None,
+        extra_plugins: [].to_vec(),
+        trust_keys: [pk.to_string_lossy().into()].to_vec(),
+        allow_unsigned_wasm: false,
+        env: EnvLoadOptions::default().clone(),
+        config_overrides: Vec::new(),
+        json: false,
+      },
+      Some(&BTreeMap::new()),
+      Some(dir.path()),
+    );
     assert!(!doc_rep.has_failures());
 
     let bad_yaml = check_yaml_content("plugins:\n  - name: ./bad.node\n", "cordis.yml", "development");
@@ -1383,14 +1412,14 @@ mod polyglot_security {
     let rust_dir = dir.path().join("rust-plugin");
     std::fs::create_dir_all(rust_dir.join("src")).unwrap();
     std::fs::write(rust_dir.join("Cargo.toml"), "[package]\nname=\"p\"\nversion=\"0.1.0\"\n").unwrap();
-    assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&rust_dir), Some(PluginToolchain::Rust));
+    assert_eq!(cordis_cli::detect_plugin_toolchain(&rust_dir), Some(PluginToolchain::Rust));
 
     let ts_dir = dir.path().join("ts-plugin");
     std::fs::create_dir_all(ts_dir.join("src")).unwrap();
     std::fs::write(ts_dir.join("package.json"), "{}").unwrap();
     std::fs::write(ts_dir.join("tsconfig.json"), "{}").unwrap();
     std::fs::write(ts_dir.join("src/index.ts"), "export default {};\n").unwrap();
-    assert_eq!(cordis_cli::builder::detect_plugin_toolchain(&ts_dir), None);
+    assert_eq!(cordis_cli::detect_plugin_toolchain(&ts_dir), None);
 
     // Verify build_single_plugin_with_signing creates missing output parent dirs before spawning.
     let nested_out = dir.path().join("missing/nested/out/p.wasm");
@@ -1411,7 +1440,7 @@ mod polyglot_security {
       target: "wasm32-wasip2".into(),
       release: false,
     };
-    let _ = build_single_plugin_with_signing(&spec, None).await;
+    let _ = build_single_plugin_with_signing_and_env(&spec, None, None).await;
     assert!(nested_out.parent().unwrap().is_dir());
   }
 
@@ -1688,7 +1717,7 @@ mod polyglot_security {
            APP_NAME=cordis\n",
     )
     .unwrap();
-    let res = load_cli_env_for_config_with_process_env(cfg.to_str().unwrap(), &EnvLoadOptions::default(), &BTreeMap::new()).unwrap();
+    let res = load_cli_env_for_config(cfg.to_str().unwrap(), &EnvLoadOptions::default(), Some(&BTreeMap::new())).unwrap();
     let pairs: BTreeMap<String, String> = extra_env_pairs(&res.loaded).into_iter().collect();
     assert_eq!(pairs.get("APP_PORT").map(String::as_str), Some("8080"));
     assert_eq!(pairs.get("APP_NAME").map(String::as_str), Some("cordis"));
@@ -2144,7 +2173,7 @@ mod polyglot_security {
 
   #[tokio::test]
   async fn worker_config_wasm_profile_auto_sizes_when_none_and_clamps_when_explicit() {
-    use cordis_cli::runtime::worker::NativeRuntime;
+    use cordis_cli::NativeRuntime;
     use cordis_cli::{WorkerConfig, parse_args};
     use cordis_logger::LoggerService;
     use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
@@ -2167,7 +2196,7 @@ mod polyglot_security {
 
     // 1. wasm_profile: None auto-sizes worker ceiling to Polyglot from cordis.yml.
     let cfg_auto = WorkerConfig { base_url: Some(dir.path().to_string_lossy().into_owned()), path: "cordis.yml".into(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
-    let rt_auto = NativeRuntime::boot_with_env(&cfg_auto, &logger, Some(&std::collections::BTreeMap::new())).await.expect("auto-sized boot");
+    let rt_auto = NativeRuntime::boot(&cfg_auto, &logger, cordis_cli::BootOptions { base_process_env: Some(&std::collections::BTreeMap::new()), ..Default::default() }).await.expect("auto-sized boot");
     assert_eq!(rt_auto.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_memory_bytes);
     assert_eq!(rt_auto.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Polyglot).max_payload_bytes);
     rt_auto.shutdown().await;
@@ -2180,7 +2209,8 @@ mod polyglot_security {
       wasm_profile: Some(WasmResourceProfile::Minimal),
       ..WorkerConfig::default()
     };
-    let rt_clamped = NativeRuntime::boot_with_env(&cfg_clamped, &logger, Some(&std::collections::BTreeMap::new())).await.expect("clamped boot");
+    let rt_clamped =
+      NativeRuntime::boot(&cfg_clamped, &logger, cordis_cli::BootOptions { base_process_env: Some(&std::collections::BTreeMap::new()), ..Default::default() }).await.expect("clamped boot");
     assert_eq!(rt_clamped.wasm_loader().limits().max_memory_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_memory_bytes);
     assert_eq!(rt_clamped.wasm_loader().limits().max_payload_bytes, WasmResourceLimits::from_profile(WasmResourceProfile::Minimal).max_payload_bytes);
     rt_clamped.shutdown().await;

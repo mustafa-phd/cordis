@@ -1,5 +1,5 @@
 mod wasm_core {
-  use cordis_cli::runtime::include::decl_wasm_manifest_schema;
+  use cordis_cli::decl_wasm_manifest_schema;
   use cordis_spec::SchemaType;
 
   #[test]
@@ -9,7 +9,7 @@ mod wasm_core {
 
   #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   mod wasm_host_tests {
-    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, config_value_to_wire, parse_decl_wasm_manifest, validate_decl_wasm_config};
+    use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, config_value_to_wire, parse_decl_wasm_manifest, validate_decl_wasm_config};
     use cordis_core::Context;
     use cordis_package_wasm::{
       WasmConfigFieldSchema, WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginLoader, WasmPluginManifest, WasmResourceProfile, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode,
@@ -293,7 +293,7 @@ mod wasm_core {
       use std::collections::BTreeMap;
 
       use cordis_cli::WorkerConfig;
-      use cordis_cli::runtime::include::decl_wasm_manifest_schema;
+      use cordis_cli::decl_wasm_manifest_schema;
       use cordis_spec::SchemaType;
 
       // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.
@@ -395,7 +395,7 @@ mod wasm_core {
     async fn unverified_sidecar_cannot_escalate_capabilities_or_profile_while_verified_sidecar_succeeds() {
       use std::collections::BTreeMap;
 
-      use cordis_cli::runtime::config::WorkerConfig;
+      use cordis_cli::WorkerConfig;
       use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
 
       let ws = TempDir::new("sidecar-trust-boundary");
@@ -478,7 +478,7 @@ mod wasm_core {
     #[cfg(unix)]
     #[tokio::test]
     async fn confined_sidecar_loader_rejects_symlinks_and_canonicalization_failures() {
-      use cordis_cli::runtime::config::load_confined_sidecar_manifest;
+      use cordis_cli::load_confined_sidecar_manifest;
 
       let ws = TempDir::new("sidecar-symlink-reject");
       let outside = TempDir::new("sidecar-symlink-outside");
@@ -2088,7 +2088,7 @@ mod wasm_bridges_hardening {
   crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes, async {
     use std::time::Duration;
 
-    use cordis_cli::builder::hmr::{HmrConfig, ReloadEvent, WasmHmr};
+    use cordis_cli::{HmrConfig, ReloadEvent, WasmHmr};
     use cordis_core::Context;
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
     use cordis_template::TemplateService;
@@ -2147,7 +2147,7 @@ mod wasm_bridges_hardening {
   #[cfg(feature = "template")]
   #[test]
   fn parse_template_config_value_applies_max_artifacts() {
-    use cordis_cli::runtime::worker::builtin_registry::parse_template_config_value;
+    use cordis_cli::parse_template_config_value;
     use cordis_spec::ConfigValue;
 
     let cfg = parse_template_config_value(&ConfigValue::object(vec![("max_artifacts".into(), ConfigValue::Int(42)), ("maxFuel".into(), ConfigValue::Int(999))])).expect("parse template config");
@@ -2450,8 +2450,8 @@ mod wasm_bridges_hardening {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
+    use cordis_cli::NativeRuntime;
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::worker::NativeRuntime;
     use cordis_package_sdk::SERVICE_VARIABLES;
     use cordis_package_sdk::services::variables::VariableGetRequest;
     use cordis_package_sdk::services::variables::VariableGetResponse;
@@ -2531,9 +2531,8 @@ mod wasm_bridges_hardening {
     assert_eq!(initial_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
 
     // Hot-reload .env with updated allowed key and a newly-added disallowed secret key.
-    let try_get_std_env = |r: &NativeRuntime| {
-      r.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::cli::env::LoadedEnv>("std:env")))
-    };
+    let try_get_std_env =
+      |r: &NativeRuntime| r.ctx().get_named::<cordis_cli::LoadedEnv>("std:env").or_else(|| r.include().children().into_iter().find_map(|(_, f)| f.ctx().get_named::<cordis_cli::LoadedEnv>("std:env")));
     let (svc_notify, _svc_sub) = crate::common::subscribe_service_notify(&rt_watch);
     std::fs::write(&env_path, "ALLOWED_DOTENV=reloaded-dotenv\nSECRET_DOTENV=still-hidden\nHOT_SECRET=hot-leaked\n").unwrap();
     let reloaded = crate::common::wait_notified(&svc_notify, Duration::from_secs(5), || try_get_std_env(&rt_watch).is_some_and(|cur| cur.env.get("ALLOWED_DOTENV") == Some("reloaded-dotenv"))).await;
@@ -3456,7 +3455,7 @@ mod wasm_bridges_hardening {
   async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_redact_errors() {
     use std::sync::Mutex;
 
-    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, parse_template_intercept};
+    use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, parse_template_intercept};
     use cordis_core::{Component, Context, EffectOutput};
     use cordis_package_sdk::SERVICE_SSR;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
@@ -3877,8 +3876,8 @@ mod wasm_bridges_hardening {
   async fn optional_template_inject_starts_when_absent_confines_wasm_when_present_and_fails_closed() {
     use std::sync::Mutex;
 
-    use cordis_cli::builder::hmr::{ReloadEvent, WasmHmr};
-    use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
+    use cordis_cli::{ComponentMap, Include, IncludeConfig};
+    use cordis_cli::{ReloadEvent, WasmHmr};
     use cordis_core::{Component, Context, EffectOutput};
     use cordis_package_sdk::SERVICE_SSR;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
@@ -4215,9 +4214,9 @@ mod wasm_bridges_hardening {
     use std::time::Duration;
 
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::config::normalize_config_keys;
-    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_decl_wasm_manifest};
+    use cordis_cli::normalize_config_keys;
     use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
+    use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_decl_wasm_manifest};
     use cordis_core::Context;
     use cordis_fs::{Fs, FsProvider, LocalFs};
     use cordis_package_sdk::fs::ReadDirRequest as FsReadDirRequest;
@@ -4544,7 +4543,7 @@ mod wasm_bridges_hardening {
       typed_manifests.insert("./demo.wasm".into(), manifest);
 
       let ctx = Context::new();
-      let inc_cfg = IncludeConfig { path: "cordis.yml".into(), ..Default::default() }.with_wasm_manifests(typed_manifests);
+      let inc_cfg = IncludeConfig { path: "cordis.yml".into(), wasm_manifests: typed_manifests, ..Default::default() };
       let inc = Include::start_with_wasm_loader(ctx, fs.clone(), inc_cfg, ComponentMap::new(), loader).await.expect("typed manifest must load");
       inc.settle().await.expect("settle typed manifest plugin");
       assert_eq!(inc.wasm_plugins().all().len(), 1);
@@ -4564,7 +4563,7 @@ mod wasm_bridges_hardening {
 
     #[cfg(feature = "hmr")]
     crate::common::mt_test!(hmr_sse_stream_encodes_reload_events_with_wire_envelope, async {
-      use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
+      use cordis_cli::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
 
       let ctx = Context::new();
       let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -4679,9 +4678,9 @@ mod wasm_bridges_hardening {
     #[tokio::test]
     async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
       use crate::common::build_static_plugin_wasm;
+      use cordis_cli::WasmSpawnerState;
       use cordis_cli::WorkerConfig;
-      use cordis_cli::runtime::decl_support::decl::WasmSpawnerState;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+      use cordis_cli::{NativeRuntime, build_logger};
       use cordis_integrity::MlDsa65Keypair;
       use cordis_package_wasm::{WasmPluginManifest, WasmResourceProfile, sign_wasm_artifact};
       use std::collections::BTreeMap;
@@ -4710,7 +4709,10 @@ mod wasm_bridges_hardening {
 
       let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), ..WorkerConfig::default() };
       let log_svc = build_logger(&cfg).expect("build logger");
-      let rt = NativeRuntime::boot_with_env_and_trust_keys(&cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("signed plugin must boot cleanly");
+      let rt =
+        NativeRuntime::boot(&cfg, &log_svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), extra_trust_keys: &[kp.public_key().clone()], ..Default::default() })
+          .await
+          .expect("signed plugin must boot cleanly");
       let active = rt.include().wasm_plugins().all();
       assert_eq!(active.len(), 1);
       assert_eq!(active[0].manifest.name, "signed-boot-plug");

@@ -4,8 +4,8 @@ mod config_formats_and_overlay {
   mod interpolate_json_yaml {
     use std::collections::{BTreeMap, HashMap};
 
-    use cordis_cli::runtime::diagnostics::{dump_json, dump_json_array};
-    use cordis_cli::runtime::include::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env, interpolate_env_with, parse_yaml, resolve_core_scalar};
+    use cordis_cli::{ConfigValue, MAX_EVAL_DEPTH, MAX_EVAL_NODES, MAX_INTERPOLATION_DEPTH, PathSegment, interpolate_env_with, parse_yaml, resolve_core_scalar};
+    use cordis_cli::{dump_json, dump_json_array};
 
     use crate::common::obj;
 
@@ -18,7 +18,7 @@ mod config_formats_and_overlay {
         ("escaped", ConfigValue::String("literal $${HOST}".into())),
         ("plain", ConfigValue::Int(7)),
       ]);
-      let res = interpolate_env(&val, &env, &[]);
+      let res = interpolate_env_with(&val, &env, &[]);
       assert!(res.issues.is_empty(), "issues: {:?}", res.issues);
       assert_eq!(res.value.get("url"), Some(&ConfigValue::String("http://127.0.0.1:8080".into())));
       assert_eq!(res.value.get("nested"), Some(&ConfigValue::String("backup".into())));
@@ -34,7 +34,7 @@ mod config_formats_and_overlay {
       assert!(bad_res.issues.iter().all(|i| !i.message.contains("super-secret-value-123")));
 
       let expr = (0..=(MAX_INTERPOLATION_DEPTH + 2)).fold(String::from("ok"), |acc, _| format!("${{A:-{acc}}}"));
-      let deep = interpolate_env(&ConfigValue::String(expr), &BTreeMap::new(), &[]);
+      let deep = interpolate_env_with(&ConfigValue::String(expr), &BTreeMap::new(), &[]);
       assert!(deep.issues.iter().any(|i| i.message.contains("depth limit")), "issues: {:?}", deep.issues);
     }
 
@@ -130,7 +130,7 @@ mod config_formats_and_overlay {
   }
 
   mod overlay_patch {
-    use cordis_cli::runtime::include::{ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name};
+    use cordis_cli::{ConfigValue, PatchOptions, apply_patches, overlay_layers_to_patches, parse_overlay_yaml, resolve_overlay_paths, validate_mode_name};
     use std::collections::HashMap;
 
     use crate::common::obj;
@@ -208,17 +208,17 @@ mod config_formats_and_overlay {
       let mismatch = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("other-group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
       assert_eq!(mismatch.warnings.len(), 1);
       assert!(mismatch.warnings[0].format.contains("patch name mismatch for %C: expected %C"), "unexpected warning: {:?}", mismatch.warnings[0]);
-      assert_eq!(cordis_cli::runtime::include::group_members(&mismatch.data[0]).map(<[_]>::len), Some(1), "mismatched insert patch must not mutate group members");
+      assert_eq!(cordis_cli::group_members(&mismatch.data[0]).map(<[_]>::len), Some(1), "mismatched insert patch must not mutate group members");
 
       // 2. Matching `name` inserts cleanly with no warnings.
       let matched = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
       assert!(matched.warnings.is_empty(), "warnings: {:?}", matched.warnings);
-      assert_eq!(cordis_cli::runtime::include::group_members(&matched.data[0]).map(<[_]>::len), Some(2));
+      assert_eq!(cordis_cli::group_members(&matched.data[0]).map(<[_]>::len), Some(2));
 
       // 3. `name: None` continues to insert cleanly.
       let unnamed = apply_patches(&base, &[PatchOptions { id: Some("g1".into()), name: None, insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
       assert!(unnamed.warnings.is_empty(), "warnings: {:?}", unnamed.warnings);
-      assert_eq!(cordis_cli::runtime::include::group_members(&unnamed.data[0]).map(<[_]>::len), Some(2));
+      assert_eq!(cordis_cli::group_members(&unnamed.data[0]).map(<[_]>::len), Some(2));
 
       // 4. Missing target vs. non-group target emit distinct warnings without mutating.
       let missing = apply_patches(&base, &[PatchOptions { id: Some("missing".into()), name: Some("@cordisjs/group".into()), insert: Some(vec![new_member.clone()]), overrides: HashMap::new() }]);
@@ -281,8 +281,8 @@ mod config_formats_and_overlay {
         assert_eq!(res.data[i].get("disabled"), Some(&ConfigValue::Bool(true)));
       }
       assert_eq!(res.data[201].get("disabled"), Some(&ConfigValue::Bool(false)));
-      let root_members = cordis_cli::runtime::include::group_members(&res.data[200]).expect("grp-root members");
-      let nested_members = cordis_cli::runtime::include::group_members(&root_members[0]).expect("grp-nested members");
+      let root_members = cordis_cli::group_members(&res.data[200]).expect("grp-root members");
+      let nested_members = cordis_cli::group_members(&root_members[0]).expect("grp-nested members");
       assert_eq!(nested_members.len(), 2);
       assert_eq!(nested_members[1].get("id"), Some(&ConfigValue::String("deep-inserted".into())));
       assert_eq!(nested_members[1].get("disabled"), Some(&ConfigValue::Bool(true)));
@@ -313,7 +313,7 @@ mod config_formats_and_overlay {
       let res = apply_patches(&base, &[p1, p2, p3]);
       assert!(res.warnings.is_empty(), "warnings: {:?}", res.warnings);
       assert_eq!(res.data[0].get("config").and_then(|c| c.get("port")), Some(&ConfigValue::Int(9001)));
-      let members = cordis_cli::runtime::include::group_members(&res.data[1]).expect("group members");
+      let members = cordis_cli::group_members(&res.data[1]).expect("group members");
       assert_eq!(members[0].get("id"), Some(&ConfigValue::String("m1-renamed".into())));
       assert_eq!(members[0].get("disabled"), Some(&ConfigValue::Bool(true)));
     }
@@ -376,7 +376,7 @@ mod config_formats_and_overlay {
         assert_eq!(item.get("id"), Some(&ConfigValue::String(format!("renamed-{i}"))));
         assert_eq!(item.get("disabled"), Some(&ConfigValue::Bool(true)));
       }
-      let members = cordis_cli::runtime::include::group_members(&res.data[N]).expect("grp-swap members");
+      let members = cordis_cli::group_members(&res.data[N]).expect("grp-swap members");
       assert_eq!(members.len(), 1);
       assert_eq!(members[0].get("id"), Some(&ConfigValue::String("new-child-0".into())));
       assert_eq!(members[0].get("disabled"), Some(&ConfigValue::Bool(true)));
@@ -392,15 +392,15 @@ mod config_formats_and_overlay {
     use std::time::Duration;
 
     use cordis_cli::ConfigOutput;
-    #[cfg(feature = "builder")]
-    use cordis_cli::builder::{BuildError, validate_rust_plugin_source};
-    use cordis_cli::cli::KeygenOptions;
+    use cordis_cli::KeygenOptions;
     use cordis_cli::run_keygen;
-    use cordis_cli::runtime::config::{DEFAULT_ENV_PREFIX, parse_cli_config_value, validate_secret_key_permissions};
-    use cordis_cli::runtime::diagnostics::{CheckStatus, REDACTED_VALUE, run_check_with_env_and_overrides, run_config_with_process_env, run_doctor_with_env_and_overrides};
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    #[cfg(feature = "builder")]
+    use cordis_cli::{BuildError, validate_rust_plugin_source};
+    use cordis_cli::{CheckStatus, REDACTED_VALUE, run_check, run_config, run_doctor};
     use cordis_cli::{CliAction, CliError, parse_args};
+    use cordis_cli::{DEFAULT_ENV_PREFIX, parse_cli_config_value, validate_secret_key_permissions};
     use cordis_cli::{EnvLoadOptions, WorkerConfig};
+    use cordis_cli::{NativeRuntime, build_logger};
     use cordis_spec::ConfigValue;
 
     use crate::common::{TempDir, base_config_opts, sv};
@@ -491,7 +491,7 @@ mod config_formats_and_overlay {
       // 1. Default CORDIS__ binding + --origins (redacts secret, never leaks raw value in origin).
       let mut opts = base_config_opts(&cfg_path);
       opts.origins = true;
-      let ConfigOutput::Text(json_text) = run_config_with_process_env(&opts, &penv).expect("resolve prefixed env origins") else {
+      let ConfigOutput::Text(json_text) = run_config(&opts, Some(&penv)).expect("resolve prefixed env origins") else {
         panic!("expected text");
       };
       assert!(!json_text.contains("super-secret-from-dotenv"), "raw secret must never appear in --origins output: {json_text}");
@@ -506,7 +506,7 @@ mod config_formats_and_overlay {
       // 2. Custom --env-prefix MYAPP.
       let mut custom_opts = base_config_opts(&cfg_path);
       custom_opts.env.env_prefix = Some("MYAPP".into());
-      let ConfigOutput::Text(custom_json) = run_config_with_process_env(&custom_opts, &penv).expect("resolve custom prefix") else {
+      let ConfigOutput::Text(custom_json) = run_config(&custom_opts, Some(&penv)).expect("resolve custom prefix") else {
         panic!("expected text");
       };
       let custom_val: serde_json::Value = serde_json::from_str(&custom_json).unwrap();
@@ -515,7 +515,7 @@ mod config_formats_and_overlay {
       // 3. --no-env-prefix disables prefixed overrides.
       let mut no_pfx_opts = base_config_opts(&cfg_path);
       no_pfx_opts.env.env_prefix = None;
-      let ConfigOutput::Text(no_pfx_json) = run_config_with_process_env(&no_pfx_opts, &penv).expect("resolve no prefix") else {
+      let ConfigOutput::Text(no_pfx_json) = run_config(&no_pfx_opts, Some(&penv)).expect("resolve no prefix") else {
         panic!("expected text");
       };
       let no_pfx_val: serde_json::Value = serde_json::from_str(&no_pfx_json).unwrap();
@@ -525,7 +525,7 @@ mod config_formats_and_overlay {
       let mut diff_opts = base_config_opts(&cfg_path);
       diff_opts.diff = Some("production".into());
       diff_opts.origins = true;
-      let ConfigOutput::Text(diff_json) = run_config_with_process_env(&diff_opts, &BTreeMap::new()).expect("resolve diff") else {
+      let ConfigOutput::Text(diff_json) = run_config(&diff_opts, Some(&BTreeMap::new())).expect("resolve diff") else {
         panic!("expected text");
       };
       let diff_val: serde_json::Value = serde_json::from_str(&diff_json).unwrap();
@@ -549,7 +549,7 @@ mod config_formats_and_overlay {
         ("api_token".into(), "cli-top-secret".into()),
       ];
 
-      let ConfigOutput::Text(json_text) = run_config_with_process_env(&opts, &BTreeMap::new()).expect("config with --config") else {
+      let ConfigOutput::Text(json_text) = run_config(&opts, Some(&BTreeMap::new())).expect("config with --config") else {
         panic!("expected text");
       };
       assert!(!json_text.contains("cli-top-secret"), "CLI secret override must be redacted by default");
@@ -563,7 +563,7 @@ mod config_formats_and_overlay {
 
       // Reveal shows the CLI secret override.
       opts.reveal = true;
-      let ConfigOutput::Text(rev_text) = run_config_with_process_env(&opts, &BTreeMap::new()).expect("revealed config") else {
+      let ConfigOutput::Text(rev_text) = run_config(&opts, Some(&BTreeMap::new())).expect("revealed config") else {
         panic!("expected text");
       };
       let rev: serde_json::Value = serde_json::from_str(&rev_text).unwrap();
@@ -572,11 +572,34 @@ mod config_formats_and_overlay {
       // check applies --config overrides before validating plugins (catches forbidden .so override).
       let decl_cfg = dir.path().join("decl.yml");
       std::fs::write(&decl_cfg, "- id: p1\n  name: \"@cordisjs/env\"\n  config:\n    mode: development\n").unwrap();
-      let bad_check = run_check_with_env_and_overrides(&decl_cfg, &[], &EnvLoadOptions::default(), &BTreeMap::new(), &[("p1.name".into(), "evil.so".into())]);
+      let bad_check = run_check(
+        &cordis_cli::CheckOptions {
+          path: decl_cfg.to_string_lossy().into_owned(),
+          extra_plugins: [].to_vec(),
+          env: EnvLoadOptions::default().clone(),
+          config_overrides: [("p1.name".into(), "evil.so".into())].to_vec(),
+          json: false,
+          graph: None,
+        },
+        Some(&BTreeMap::new()),
+      );
       assert!(!bad_check.is_ok(), "check must reject forbidden .so introduced via --config override");
 
       // doctor applies --config overrides cleanly.
-      let doc_rep = run_doctor_with_env_and_overrides(&decl_cfg, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], true, dir.path(), &[("p1.config.mode".into(), "staging".into())]);
+      let doc_rep = run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: decl_cfg.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: EnvLoadOptions::default().clone(),
+          config_overrides: [("p1.config.mode".into(), "staging".into())].to_vec(),
+          json: false,
+        },
+        Some(&BTreeMap::new()),
+        Some(dir.path()),
+      );
       assert!(doc_rep.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
     }
 
@@ -592,9 +615,11 @@ mod config_formats_and_overlay {
       let mut cfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), watch: true, config_overrides: vec![("env_svc.config.populate".into(), "true".into())], ..WorkerConfig::default() };
       let svc = build_logger(&cfg).unwrap();
       let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with prefixed env and --config override");
+      let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() })
+        .await
+        .expect("boot runtime with prefixed env and --config override");
 
-      let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+      let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
       let initial_tree = tree_json(&rt);
       assert!(initial_tree.contains("prefixed-initial"), "expected CORDIS__ prefixed env override at startup: {initial_tree}");
       assert!(initial_tree.contains("\"populate\": true"), "expected --config override applied via PatchOptions: {initial_tree}");
@@ -633,7 +658,7 @@ mod config_formats_and_overlay {
       // 2. --no-env-prefix disables prefixed env binding in worker startup.
       cfg.watch = false;
       cfg.env.env_prefix = None;
-      let rt2 = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with --no-env-prefix");
+      let rt2 = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot runtime with --no-env-prefix");
       let no_pfx_tree = tree_json(&rt2);
       assert!(no_pfx_tree.contains("base-mode"), "expected base-mode when env_prefix is None: {no_pfx_tree}");
       rt2.shutdown().await;
@@ -749,7 +774,9 @@ mod config_formats_and_overlay {
       };
       let svc = build_logger(&cfg).unwrap();
       let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with --config beating CORDIS_* and literal ${...}");
+      let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() })
+        .await
+        .expect("boot runtime with --config beating CORDIS_* and literal ${...}");
 
       let get_field = |r: &NativeRuntime, field: &str| r.include().effective_tree().first().and_then(|d| d.get("config")).and_then(|c| c.get(field)).cloned();
       // 1. CLI override beats CORDIS_* env var at boot and preserves literal ${...} without interpolation.
@@ -785,15 +812,18 @@ mod config_formats_and_overlay {
       // 4. Forbidden .so native library path via --config is still rejected at runtime boot.
       cfg.watch = false;
       cfg.config_overrides = vec![("env_svc.name".into(), "evil.so".into())];
-      let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.err().expect("native .so via --config must be rejected at boot");
+      let err = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() })
+        .await
+        .err()
+        .expect("native .so via --config must be rejected at boot");
       assert!(err.to_string().contains("NATIVE_MODULE_REJECTED") || err.to_string().contains("forbidden"), "unexpected error: {err}");
     });
 
     crate::common::mt_test!(env_load_errors_propagate_on_boot_info_and_reject_blank_entries, async {
       use std::sync::Arc;
 
-      use cordis_cli::cli::env::loader::resolve_cli_env_files;
-      use cordis_cli::cli::env::{EnvConfig, EnvError, try_resolve_env_files};
+      use cordis_cli::resolve_cli_env_files;
+      use cordis_cli::{EnvConfig, EnvError, try_resolve_env_files};
       use cordis_logger::{Exporter, Message};
       use tokio::sync::Notify;
 
@@ -825,7 +855,10 @@ mod config_formats_and_overlay {
         ..WorkerConfig::default()
       };
       let svc = build_logger(&cfg).unwrap();
-      let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&BTreeMap::new())).await.err().expect("boot_with_env must fail on missing explicit .env");
+      let err = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+        .await
+        .err()
+        .expect("boot_with_env must fail on missing explicit .env");
       assert!(err.to_string().contains("does-not-exist.env") || err.to_string().contains("not found"), "unexpected error: {err}");
 
       // 3. `cordis info --env-file /nonexistent` prints error to stderr and exits non-zero.
@@ -846,7 +879,7 @@ mod config_formats_and_overlay {
       let svc2 = build_logger(&cfg).unwrap();
       let log_notify = Arc::new(Notify::new());
       svc2.register_exporter(Arc::new(NotifyExporter(Arc::clone(&log_notify))));
-      let rt = NativeRuntime::boot_with_env(&cfg, &svc2.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot watched runtime");
+      let rt = NativeRuntime::boot(&cfg, &svc2.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.expect("boot watched runtime");
       // Remove the watched explicit .env file to trigger a reload error.
       std::fs::remove_file(&env_path).unwrap();
       let logged = crate::common::wait_notified(&log_notify, Duration::from_secs(5), || {
@@ -865,7 +898,7 @@ mod include {
   use std::sync::{Arc, Mutex};
 
   use crate::common::{TempDir, obj};
-  use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_fs_intercept};
+  use cordis_cli::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_fs_intercept};
   use cordis_core::{Component, Context, EffectOutput};
   use cordis_package_wasm::wasm_policy::is_forbidden_native_extension;
 
@@ -922,7 +955,7 @@ mod include {
     let mut env1 = HashMap::new();
     env1.insert("WHO".into(), "world".into());
     let (fs, _mount) = ws.local_fs();
-    let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), ..Default::default() }.with_env(Arc::new(env1)), comps).await.expect("start include");
+    let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), mode: Some("dev".into()), env: Some(Arc::new(env1)), ..Default::default() }, comps).await.expect("start include");
     inc.settle().await.expect("settle");
     inc.verify_ledger().expect("ledger valid");
     assert_eq!(inc.watched_urls().len(), 4);
@@ -1131,7 +1164,7 @@ mod include {
     ws_primary.write_file("cordis.yml", &oversized);
     let (fs1, _m1) = ws_primary.local_fs();
     let err1 = Include::start(Context::new(), fs1, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized primary config must fail");
-    assert!(matches!(err1, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err1}");
+    assert!(matches!(err1, cordis_cli::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err1}");
     assert!(err1.to_string().contains("exceeding maximum allowed size"), "got: {err1}");
 
     // 2. Oversized overlay config file is rejected cleanly.
@@ -1140,7 +1173,7 @@ mod include {
     ws_overlay.write_file("cordis.local.yml", &oversized);
     let (fs2, _m2) = ws_overlay.local_fs();
     let err2 = Include::start(Context::new(), fs2, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("oversized overlay config must fail");
-    assert!(matches!(err2, cordis_cli::runtime::include::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err2}");
+    assert!(matches!(err2, cordis_cli::IncludeError::InvalidConfig(_)), "expected InvalidConfig, got: {err2}");
     assert!(err2.to_string().contains("exceeding maximum allowed size"), "got: {err2}");
   }
 
@@ -1190,7 +1223,7 @@ mod include {
     // Write truncated YAML and genuinely observe the YAML parse error while existing state stays intact.
     ws.write_file("cordis.yml", "- id: app\n  name: [unterminated");
     let err = inc.refresh().await.expect_err("truncated YAML must fail refresh with a parse error");
-    assert!(matches!(err, cordis_cli::runtime::include::IncludeError::LoadReconcile(cordis_cli::runtime::include::LoadReconcileError::Yaml(_))), "expected YAML parse error, got: {err}");
+    assert!(matches!(err, cordis_cli::IncludeError::LoadReconcile(cordis_cli::LoadReconcileError::Yaml(_))), "expected YAML parse error, got: {err}");
     assert_eq!(*latest.lock().unwrap(), 1, "active component state must remain intact after YAML parse error");
 
     // Now arm the waiter before writing valid YAML and wait for watcher recovery.
@@ -1540,7 +1573,7 @@ mod include {
   mod group_tests {
     use std::sync::{Arc, Mutex};
 
-    use cordis_cli::runtime::include::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
+    use cordis_cli::{ComponentMap, ConfigValue, GROUP_NAME, Group, build_spec_spawner};
     use cordis_core::{Component, Context, EffectOutput, FiberOptions};
 
     use crate::common::obj;
@@ -1621,7 +1654,7 @@ mod include {
 
     #[tokio::test]
     async fn group_apply_actions_preserves_order_and_handles_recreate() {
-      use cordis_cli::runtime::include::GroupAction;
+      use cordis_cli::GroupAction;
 
       let ctx = Context::new();
       let map = ComponentMap::new();
@@ -1631,11 +1664,10 @@ mod include {
       let decl = |id: &str, v: i64| obj([("id", ConfigValue::String(id.into())), ("name", ConfigValue::String("worker".into())), ("config", obj([("v", ConfigValue::Int(v))]))]);
 
       group
-        .apply_actions(&[
-          GroupAction::Create { id: "c".into(), config: decl("c", 1) },
-          GroupAction::Create { id: "a".into(), config: decl("a", 2) },
-          GroupAction::Create { id: "b".into(), config: decl("b", 3) },
-        ])
+        .apply_actions(
+          &[GroupAction::Create { id: "c".into(), config: decl("c", 1) }, GroupAction::Create { id: "a".into(), config: decl("a", 2) }, GroupAction::Create { id: "b".into(), config: decl("b", 3) }],
+          None,
+        )
         .expect("initial creates");
       group.settle().await.expect("settle initial");
       let ids: Vec<String> = group.children().into_iter().map(|(id, _)| id).collect();
@@ -1643,12 +1675,15 @@ mod include {
 
       // Remove middle item "a", update "b", and re-create "c" in one batch.
       group
-        .apply_actions(&[
-          GroupAction::Remove { id: "a".into() },
-          GroupAction::Update { id: "b".into(), config: decl("b", 30) },
-          GroupAction::Remove { id: "c".into() },
-          GroupAction::Create { id: "c".into(), config: decl("c", 10) },
-        ])
+        .apply_actions(
+          &[
+            GroupAction::Remove { id: "a".into() },
+            GroupAction::Update { id: "b".into(), config: decl("b", 30) },
+            GroupAction::Remove { id: "c".into() },
+            GroupAction::Create { id: "c".into(), config: decl("c", 10) },
+          ],
+          None,
+        )
         .expect("mixed batch");
       group.settle().await.expect("settle mixed");
       let ids: Vec<String> = group.children().into_iter().map(|(id, _)| id).collect();
@@ -1668,7 +1703,7 @@ mod include {
       let saw_group_meta = Arc::new(std::sync::atomic::AtomicBool::new(false));
       let saw_flag = Arc::clone(&saw_group_meta);
 
-      let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
+      let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
         let group = child_ctx.meta::<Group>("cordis.group").expect("cordis.group metadata must be present");
         let _ = group.child("existing");
         let _ = group.children();
@@ -1699,7 +1734,7 @@ mod include {
       let disposed_clone = Arc::clone(&disposed_count);
       let spawned_clone = Arc::clone(&spawned_new_ok);
 
-      let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, cfg| {
+      let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, cfg| {
         let id = cfg.get("id").and_then(ConfigValue::as_str).unwrap_or("").to_owned();
         if id == "fail-me" {
           return Err(CoreError::custom("intentional mid-batch spawner failure"));
@@ -1769,7 +1804,7 @@ mod include {
       let disposed_c = Arc::clone(&disposed_count);
       let late_fiber_c = Arc::clone(&late_fiber);
 
-      let spawner: cordis_cli::runtime::include::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
+      let spawner: cordis_cli::SpecSpawner = Arc::new(move |child_ctx, _cfg| {
         entered_c.wait();
         release_c.wait();
         let s = Arc::clone(&setup_c);
@@ -1958,21 +1993,20 @@ mod include {
 mod diagnostics {
   use std::collections::BTreeMap;
 
-  use cordis_cli::cli::{ConfigFormat, ConfigOptions, GraphFormat};
-  use cordis_cli::runtime::diagnostics::integrity::{run_schema, run_schema_file, run_schema_for_type};
-  use cordis_cli::runtime::diagnostics::{
-    CheckStatus, DependencyGraphSnapshot, REDACTED_VALUE, builtin_config_schema, dump_yaml, export_config_json_schema, export_schema_type_json_schema, format_dependency_graph,
-    run_config_with_process_env, run_doctor_with_env,
+  use cordis_cli::{
+    CheckStatus, DependencyGraphSnapshot, REDACTED_VALUE, builtin_config_schema, dump_yaml, export_config_json_schema, export_schema_type_json_schema, format_dependency_graph, run_config, run_doctor,
   };
-  use cordis_cli::runtime::include::{decl_wasm_manifest_schema, parse_yaml};
   use cordis_cli::{CliAction, ConfigOutput, EnvLoadOptions, WorkerConfig, parse_args};
+  use cordis_cli::{ConfigFormat, ConfigOptions, GraphFormat};
+  use cordis_cli::{decl_wasm_manifest_schema, parse_yaml};
+  use cordis_cli::{run_schema, run_schema_file, run_schema_for_type};
   use cordis_spec::schema::MAX_SCHEMA_DEPTH;
   use cordis_spec::{ConfigValue, SchemaType};
 
   use crate::common::{TempDir, base_config_opts, sv};
 
   fn run_json(opts: &ConfigOptions, penv: &BTreeMap<String, String>) -> serde_json::Value {
-    let ConfigOutput::Text(s) = run_config_with_process_env(opts, penv).expect("text output") else { panic!("expected text") };
+    let ConfigOutput::Text(s) = run_config(opts, Some(penv)).expect("text output") else { panic!("expected text") };
     serde_json::from_str(&s).expect("valid json")
   }
 
@@ -2012,15 +2046,46 @@ mod diagnostics {
       }
       let mut o = base_config_opts(&c);
       o.env.mode = mode.map(str::to_owned);
-      let err = run_config_with_process_env(&o, &penv).unwrap_err();
+      let err = run_config(&o, Some(&penv)).unwrap_err();
       assert!(err.contains(needle), "{name}: {err}");
-      let rep = run_doctor_with_env(&c, &o.env, &penv, &[], &[], true, d.path());
+      let rep = run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: c.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: o.env.clone(),
+          config_overrides: Vec::new(),
+          json: false,
+        },
+        Some(&penv),
+        Some(d.path()),
+      );
       assert!(rep.has_failures() && rep.checks.iter().any(|ch| ch.name == "config" && ch.status == CheckStatus::Fail));
     }
     let dok = TempDir::new("doc-ok");
     let cok = dok.path().join("cordis.yml");
     std::fs::write(&cok, "host: ${APP_HOST:-127.0.0.1}\n").unwrap();
-    assert!(run_doctor_with_env(&cok, &EnvLoadOptions::default(), &penv, &[], &[], true, dok.path()).checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
+    assert!(
+      run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: cok.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: EnvLoadOptions::default().clone(),
+          config_overrides: Vec::new(),
+          json: false
+        },
+        Some(&penv),
+        Some(dok.path())
+      )
+      .checks
+      .iter()
+      .any(|c| c.name == "config" && c.status == CheckStatus::Pass)
+    );
 
     // 3. Origins tracking (base, overlay, .env:2) + redaction/reveal
     let odir = TempDir::new("origins");
@@ -2098,11 +2163,11 @@ mod diagnostics {
     let r1 = run_json(&o1, &penv);
     assert_eq!((&r1["changed"]["api_secret"]["from"], &r1["changed"]["api_secret"]["to"]), (&serde_json::json!("dev-sec"), &serde_json::json!("prod-sec")));
     o1.format = ConfigFormat::Yaml;
-    let ConfigOutput::Text(y1) = run_config_with_process_env(&o1, &penv).unwrap() else { panic!("yaml") };
+    let ConfigOutput::Text(y1) = run_config(&o1, Some(&penv)).unwrap() else { panic!("yaml") };
     let py1 = parse_yaml(&y1);
     assert!(py1.errors.is_empty() && py1.value.get("from_mode").and_then(ConfigValue::as_str) == Some("development") && py1.value.get("to_mode").and_then(ConfigValue::as_str) == Some("production"));
     o1.format = ConfigFormat::Postcard;
-    let ConfigOutput::Binary(b1) = run_config_with_process_env(&o1, &penv).unwrap() else { panic!("postcard") };
+    let ConfigOutput::Binary(b1) = run_config(&o1, Some(&penv)).unwrap() else { panic!("postcard") };
     let ConfigValue::Object(e1) = postcard::from_bytes::<ConfigValue>(&b1).unwrap() else { panic!("obj") };
     assert!(e1.iter().any(|(k, v)| k == "from_mode" && v.as_str() == Some("development")) && e1.iter().any(|(k, v)| k == "to_mode" && v.as_str() == Some("production")));
 
@@ -2128,10 +2193,10 @@ mod diagnostics {
     assert_eq!(j2["changed"].as_object().unwrap().len(), 1);
     assert_eq!((&j2["changed"]["server.config.port"]["from"], &j2["changed"]["server.config.port"]["to"]), (&serde_json::json!(3000), &serde_json::json!(8080)));
     o2.format = ConfigFormat::Yaml;
-    let ConfigOutput::Text(y2) = run_config_with_process_env(&o2, &penv).unwrap() else { panic!("yaml") };
+    let ConfigOutput::Text(y2) = run_config(&o2, Some(&penv)).unwrap() else { panic!("yaml") };
     assert!(y2.contains("server.config.port") && !y2.contains("stage-sec") && !y2.contains("prod-sec"));
     o2.format = ConfigFormat::Postcard;
-    let ConfigOutput::Binary(b2) = run_config_with_process_env(&o2, &penv).unwrap() else { panic!("postcard") };
+    let ConfigOutput::Binary(b2) = run_config(&o2, Some(&penv)).unwrap() else { panic!("postcard") };
     let ConfigValue::Object(rf2) = postcard::from_bytes::<ConfigValue>(&b2).unwrap() else { panic!("obj") };
     let ConfigValue::Object(ref ce2) = rf2.iter().find(|(k, _)| k == "changed").unwrap().1 else { panic!("changed obj") };
     assert!(ce2.len() == 1 && ce2[0].0 == "server.config.port");
@@ -2386,9 +2451,9 @@ mod diagnostics {
   mod feature_diagnostics {
     use std::collections::BTreeMap;
 
-    use cordis_cli::cli::InfoOptions;
-    use cordis_cli::runtime::config::{BUILTIN_SERVICE_FEATURES, builtin_service_feature, compiled_features};
-    use cordis_cli::runtime::diagnostics::{CheckStatus, check_yaml_content, collect_info, run_doctor_with_env};
+    use cordis_cli::InfoOptions;
+    use cordis_cli::{BUILTIN_SERVICE_FEATURES, builtin_service_feature, compiled_features};
+    use cordis_cli::{CheckStatus, check_yaml_content, run_doctor, try_collect_info};
     use cordis_cli::{format_info, format_report_json};
 
     #[test]
@@ -2410,7 +2475,9 @@ mod diagnostics {
       let dir = crate::common::TestProject::new("feat-info-doctor").with_empty_config();
       let cfg_path = dir.cfg_path().to_path_buf();
       let env_opts = crate::common::no_env_opts();
-      let info = collect_info(&InfoOptions { config_path: cfg_path.to_string_lossy().into_owned(), log_level: None, env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None });
+      let info =
+        try_collect_info(&InfoOptions { config_path: cfg_path.to_string_lossy().into_owned(), log_level: None, env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None })
+          .unwrap();
       let expected = compiled_features();
       assert!(info.features == expected && info.features.iter().any(|f| f == "runtime"));
       let text = format_info(&info);
@@ -2419,7 +2486,20 @@ mod diagnostics {
       let json_feats: Vec<String> = parsed["features"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_owned()).collect();
       assert_eq!(json_feats, expected);
 
-      let doctor = run_doctor_with_env(&cfg_path, &env_opts, &BTreeMap::new(), &[], &[], true, dir.path());
+      let doctor = run_doctor(
+        &cordis_cli::DoctorOptions {
+          path: cfg_path.to_string_lossy().into_owned(),
+          target: None,
+          extra_plugins: [].to_vec(),
+          trust_keys: [].to_vec(),
+          allow_unsigned_wasm: true,
+          env: env_opts.clone(),
+          config_overrides: Vec::new(),
+          json: false,
+        },
+        Some(&BTreeMap::new()),
+        Some(dir.path()),
+      );
       let feat_check = doctor.checks.iter().find(|c| c.name == "features").unwrap();
       #[cfg(all(feature = "server", feature = "http", feature = "timer", feature = "ssr", feature = "template", feature = "hmr"))]
       {
@@ -2438,8 +2518,8 @@ mod diagnostics {
     #[cfg(not(feature = "server"))]
     #[tokio::test]
     async fn slim_build_reports_feature_disabled_for_uncompiled_builtin_services() {
-      use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+      use cordis_cli::validate_builtin_service_config;
+      use cordis_cli::{NativeRuntime, build_logger};
       use cordis_spec::ConfigValue;
 
       let err = validate_builtin_service_config("@cordisjs/server", &ConfigValue::Null).unwrap_err();
@@ -2455,14 +2535,18 @@ mod diagnostics {
         assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--features server"));
       }
       let wcfg = crate::common::base_worker_config(&cfg_path);
-      let boot_msg = NativeRuntime::boot_with_env(&wcfg, &build_logger(&wcfg).unwrap().logger("cordis"), Some(&BTreeMap::new())).await.err().unwrap().to_string();
+      let boot_msg = NativeRuntime::boot(&wcfg, &build_logger(&wcfg).unwrap().logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() })
+        .await
+        .err()
+        .unwrap()
+        .to_string();
       assert!(boot_msg.contains("FEATURE_DISABLED") && boot_msg.contains("--features server") && !boot_msg.contains("MODULE_NOT_FOUND"));
     }
 
     #[cfg(all(feature = "builder", not(feature = "hmr")))]
     #[tokio::test]
     async fn slim_build_dev_rejects_explicit_hmr_port_and_warns_without_hmr() {
-      use cordis_cli::builder::run_dev_with_shutdown;
+      use cordis_cli::run_dev;
       use cordis_cli::{CliAction, WorkerConfig, parse_args};
 
       let dir = crate::common::TestProject::new("slim-dev-hmr").with_empty_config();
@@ -2472,7 +2556,7 @@ mod diagnostics {
         panic!("expected Dev")
       };
       assert!(dev_opts.hmr_port_explicit && dev_opts.hmr_port == 9000);
-      let msg = run_dev_with_shutdown(*dev_opts, &BTreeMap::new(), std::future::pending::<()>()).await.unwrap_err().to_string();
+      let msg = run_dev(*dev_opts, cordis_cli::DevExec { process_env: Some(&BTreeMap::new()), ..Default::default() }, std::future::pending::<()>()).await.unwrap_err().to_string();
       assert!(msg.contains("--hmr-port 9000") && msg.contains("--features hmr") && msg.contains("--features full-services"));
       let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["dev", "--no-env", "--hmr-port", "9000", cfg_path.to_str().unwrap()]).output().unwrap();
       assert!(!out.status.success() && String::from_utf8_lossy(&out.stderr).contains("--features hmr"));
@@ -2483,10 +2567,10 @@ mod diagnostics {
     use std::collections::BTreeMap;
 
     use cordis_cli::WorkerConfig;
-    use cordis_cli::cli::{KeygenOptions, SignLedgerOptions, VerifyLedgerOptions};
-    use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
     use cordis_cli::{CliAction, parse_args, run_keygen, run_sign_ledger, run_verify_ledger};
+    use cordis_cli::{KeygenOptions, SignLedgerOptions, VerifyLedgerOptions};
+    use cordis_cli::{NativeRuntime, build_logger};
+    use cordis_cli::{load_secret_key, load_secret_key_async};
     use cordis_integrity::{IntegrityLedger, ML_DSA_65_SECRET_KEY_LEN, MlDsa65Keypair, TrustStore};
 
     use crate::common::{TempDir, build_static_plugin_wasm, sv};
@@ -2564,7 +2648,7 @@ mod diagnostics {
         ..Default::default()
       };
       cfg.env.no_env = true;
-      let rt = NativeRuntime::boot_with_env(&cfg, &build_logger(&cfg).unwrap().logger("cordis"), Some(&BTreeMap::new())).await.unwrap();
+      let rt = NativeRuntime::boot(&cfg, &build_logger(&cfg).unwrap().logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&BTreeMap::new()), ..Default::default() }).await.unwrap();
       assert!(rt.ledger_out() == Some(ledger_path.as_path()) && !ledger_path.exists());
       rt.shutdown().await;
       assert!(ledger_path.is_file());
@@ -2660,7 +2744,7 @@ mod diagnostics {
     });
 
     crate::common::mt_test!(env_watcher_ignores_nested_env_files_and_directory_events, async {
-      use cordis_cli::runtime::worker::matches_env_watch_path;
+      use cordis_cli::matches_env_watch_path;
       use std::collections::HashSet;
       use std::sync::Arc;
       use std::sync::atomic::{AtomicUsize, Ordering};
@@ -2689,9 +2773,9 @@ mod diagnostics {
       let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), watch: true, ..WorkerConfig::default() };
       let svc = build_logger(&cfg).unwrap();
       let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+      let rt = NativeRuntime::boot(&cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: Some(&penv), ..Default::default() }).await.expect("boot runtime");
 
-      let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::runtime::diagnostics::dump_json).collect::<Vec<_>>().join("\n");
+      let tree_json = |r: &NativeRuntime| r.include().effective_tree().iter().map(cordis_cli::dump_json).collect::<Vec<_>>().join("\n");
       assert!(tree_json(&rt).contains("initial-mode"));
 
       let reload_notify = Arc::new(tokio::sync::Notify::new());
@@ -2737,8 +2821,8 @@ mod diagnostics {
     #[cfg(feature = "server")]
     #[test]
     fn config_de_decodes_pascal_case_enum_variants_and_deduplicates_mixed_case_overlays() {
-      use cordis_cli::runtime::include::resolve_config_sync;
-      use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
+      use cordis_cli::resolve_config_sync;
+      use cordis_cli::validate_builtin_service_config;
 
       let dir = TempDir::new("config-de-enum-and-mixed-case");
       let cfg_path = dir.path().join("cordis.yml");
@@ -2757,7 +2841,7 @@ mod diagnostics {
       std::fs::write(&local_path, concat!("- id: srv\n", "  name: \"@cordisjs/server\"\n", "  config:\n", "    max_connections: 128\n", "    body_limit:\n", "      Bytes: 8192\n",)).unwrap();
 
       let env_opts = crate::common::no_env_opts();
-      let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
+      let env_res = cordis_cli::load_cli_env_for_config(&cfg_path.to_string_lossy(), &env_opts, Some(&BTreeMap::new())).unwrap();
       let resolved = resolve_config_sync(&cfg_path, &env_res, None, &[]).expect("resolve base + mixed-case overlay");
       let srv_cfg = resolved.value.as_array().unwrap()[0].get("config").unwrap();
       validate_builtin_service_config("@cordisjs/server", srv_cfg).expect("PascalCase enum variants and mixed-case overlay keys must decode cleanly");
@@ -2765,7 +2849,7 @@ mod diagnostics {
 
     #[test]
     fn load_trust_store_from_paths_fails_closed_on_capacity_cap_and_disjoint_windows() {
-      use cordis_cli::runtime::diagnostics::load_trust_store_from_paths;
+      use cordis_cli::load_trust_store_from_paths;
       use cordis_integrity::{MlDsa65Keypair, TrustStore};
 
       let dir = TempDir::new("trust-store-fail-closed");

@@ -160,25 +160,15 @@ impl TestProject {
   }
 
   #[cfg(feature = "builder")]
-  pub(crate) fn dev_opts(&self, cfg: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::cli::DevOptions {
+  pub(crate) fn dev_opts(&self, cfg: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {
     dev_opts(cfg, plugins)
   }
 }
 
 /// Builds a default `DevOptions` with `no_env`, `no_hmr: true`, `debounce_ms: 40`.
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::cli::DevOptions {
-  cordis_cli::cli::DevOptions {
-    config,
-    build: cordis_cli::builder::BuildRunOptions::default(),
-    plugins,
-    skip_build: false,
-    env: no_env_opts(),
-    debounce_ms: 40,
-    hmr_port: 0,
-    hmr_port_explicit: false,
-    no_hmr: true,
-  }
+pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::DevOptions {
+  cordis_cli::DevOptions { config, build: cordis_cli::BuildRunOptions::default(), plugins, skip_build: false, env: no_env_opts(), debounce_ms: 40, hmr_port: 0, hmr_port_explicit: false, no_hmr: true }
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -199,29 +189,27 @@ impl AsRef<Path> for TestProject {
 
 /// Boots a `NativeRuntime` with the given `WorkerConfig` and optional explicit process environment.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) async fn try_boot_runtime_with_env(
-  cfg: &cordis_cli::WorkerConfig, env: Option<&std::collections::BTreeMap<String, String>>,
-) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
-  let svc = cordis_cli::runtime::worker::build_logger(cfg)?;
-  cordis_cli::runtime::worker::NativeRuntime::boot_with_env(cfg, &svc.logger("cordis"), env).await
+pub(crate) async fn try_boot_runtime_with_env(cfg: &cordis_cli::WorkerConfig, env: Option<&std::collections::BTreeMap<String, String>>) -> Result<cordis_cli::NativeRuntime, cordis_cli::StartupError> {
+  let svc = cordis_cli::build_logger(cfg)?;
+  cordis_cli::NativeRuntime::boot(cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: env, ..Default::default() }).await
 }
 
 /// Boots a `NativeRuntime` with an explicit process environment, panicking on failure.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) async fn boot_runtime_with_env(cfg: &cordis_cli::WorkerConfig, env: &std::collections::BTreeMap<String, String>) -> cordis_cli::runtime::worker::NativeRuntime {
+pub(crate) async fn boot_runtime_with_env(cfg: &cordis_cli::WorkerConfig, env: &std::collections::BTreeMap<String, String>) -> cordis_cli::NativeRuntime {
   try_boot_runtime_with_env(cfg, Some(env)).await.expect("boot runtime")
 }
 
 /// Attempts to boot a `NativeRuntime` with an empty process environment.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) async fn try_boot_runtime(cfg: &cordis_cli::WorkerConfig) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
+pub(crate) async fn try_boot_runtime(cfg: &cordis_cli::WorkerConfig) -> Result<cordis_cli::NativeRuntime, cordis_cli::StartupError> {
   let empty = std::collections::BTreeMap::new();
   try_boot_runtime_with_env(cfg, Some(&empty)).await
 }
 
 /// Boots a `NativeRuntime` with an empty process environment, panicking on failure.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) async fn boot_runtime(cfg: &cordis_cli::WorkerConfig) -> cordis_cli::runtime::worker::NativeRuntime {
+pub(crate) async fn boot_runtime(cfg: &cordis_cli::WorkerConfig) -> cordis_cli::NativeRuntime {
   try_boot_runtime(cfg).await.expect("boot runtime")
 }
 
@@ -229,9 +217,9 @@ pub(crate) async fn boot_runtime(cfg: &cordis_cli::WorkerConfig) -> cordis_cli::
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub(crate) async fn try_boot_runtime_with_trust_keys(
   cfg: &cordis_cli::WorkerConfig, env: Option<&std::collections::BTreeMap<String, String>>, keys: &[cordis_integrity::MlDsa65PublicKey],
-) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
-  let svc = cordis_cli::runtime::worker::build_logger(cfg)?;
-  cordis_cli::runtime::worker::NativeRuntime::boot_with_env_and_trust_keys(cfg, &svc.logger("cordis"), env, keys).await
+) -> Result<cordis_cli::NativeRuntime, cordis_cli::StartupError> {
+  let svc = cordis_cli::build_logger(cfg)?;
+  cordis_cli::NativeRuntime::boot(cfg, &svc.logger("cordis"), cordis_cli::BootOptions { base_process_env: env, extra_trust_keys: keys, ..Default::default() }).await
 }
 
 /// Creates a fresh `(SsrBridge, WasmRpcService)` pair for SSR bridge tests.
@@ -252,10 +240,10 @@ pub(crate) fn provide_ssr_bridge(ctx: &cordis_core::Context) -> (cordis_cli::was
 
 /// Creates a `(Context, WasmPluginLoader, WasmHmr)` harness configured to allow unsigned plugins.
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-pub(crate) fn hmr_unsigned_harness() -> (cordis_core::Context, cordis_package_wasm::WasmPluginLoader, cordis_cli::builder::hmr::WasmHmr) {
+pub(crate) fn hmr_unsigned_harness() -> (cordis_core::Context, cordis_package_wasm::WasmPluginLoader, cordis_cli::WasmHmr) {
   let ctx = cordis_core::Context::new();
   let loader = allow_unsigned_wasm_loader();
-  let hmr = cordis_cli::builder::hmr::WasmHmr::with_defaults(ctx.clone(), loader.clone());
+  let hmr = cordis_cli::WasmHmr::with_defaults(ctx.clone(), loader.clone());
   (ctx, loader, hmr)
 }
 
@@ -275,10 +263,10 @@ pub(crate) use mt_test;
 
 /// Builds a default `ConfigOptions` pointing at `cfg_path` with JSON output.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn base_config_opts(cfg_path: &Path) -> cordis_cli::cli::ConfigOptions {
-  cordis_cli::cli::ConfigOptions {
+pub(crate) fn base_config_opts(cfg_path: &Path) -> cordis_cli::ConfigOptions {
+  cordis_cli::ConfigOptions {
     path: cfg_path.to_string_lossy().into_owned(),
-    format: cordis_cli::cli::ConfigFormat::Json,
+    format: cordis_cli::ConfigFormat::Json,
     key: None,
     origins: false,
     diff: None,
@@ -336,7 +324,7 @@ pub(crate) async fn wait_notified(notify: &tokio::sync::Notify, timeout: std::ti
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-pub(crate) fn subscribe_service_notify(rt: &cordis_cli::runtime::worker::NativeRuntime) -> (std::sync::Arc<tokio::sync::Notify>, cordis_core::Disposable) {
+pub(crate) fn subscribe_service_notify(rt: &cordis_cli::NativeRuntime) -> (std::sync::Arc<tokio::sync::Notify>, cordis_core::Disposable) {
   let notify = std::sync::Arc::new(tokio::sync::Notify::new());
   let notify_c = std::sync::Arc::clone(&notify);
   let sub = rt
@@ -410,7 +398,7 @@ impl Drop for HmrTestClient {
 
 #[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
 impl HmrTestClient {
-  pub(crate) fn new(ctrl: &cordis_cli::builder::hmr::HmrHttpControl) -> Self {
+  pub(crate) fn new(ctrl: &cordis_cli::HmrHttpControl) -> Self {
     let ctx = cordis_core::Context::new();
     let server = cordis_server::Server::new_in_memory(&ctx, cordis_server::ServerConfig::default()).expect("in-memory server");
     let handle = ctrl.mount(&ctx, &server).expect("mount HMR HTTP control");
@@ -732,9 +720,7 @@ pub(crate) mod wasm_helpers {
   }
 
   #[cfg(feature = "hmr")]
-  pub(crate) async fn next_hmr_event(
-    rx: &mut tokio::sync::broadcast::Receiver<cordis_cli::builder::hmr::HmrEventEnvelope>, mut pred: impl FnMut(&cordis_cli::builder::hmr::ReloadEvent) -> bool,
-  ) -> cordis_cli::builder::hmr::ReloadEvent {
+  pub(crate) async fn next_hmr_event(rx: &mut tokio::sync::broadcast::Receiver<cordis_cli::HmrEventEnvelope>, mut pred: impl FnMut(&cordis_cli::ReloadEvent) -> bool) -> cordis_cli::ReloadEvent {
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
       loop {
         let env = rx.recv().await.expect("hmr broadcast recv");
