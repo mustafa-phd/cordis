@@ -25,16 +25,7 @@ pub use cordis_fs::safe_open;
 
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 fn normalize_confined_rel(raw_rel: &std::path::Path, path: &std::path::Path, root: &std::path::Path, kind: &str, root_label: &str) -> Result<std::path::PathBuf, WasmHostError> {
-  let mut rel = std::path::PathBuf::new();
-  for comp in raw_rel.components() {
-    match comp {
-      std::path::Component::Normal(s) => rel.push(s),
-      std::path::Component::CurDir => {}
-      std::path::Component::ParentDir | std::path::Component::RootDir | std::path::Component::Prefix(_) => {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes {root_label} {}", path.display(), root.display())));
-      }
-    }
-  }
+  let rel = cordis_fs::normalize_confined_rel_path(raw_rel).ok_or_else(|| WasmHostError::CapabilityDenied(format!("wasm {kind} path {} escapes {root_label} {}", path.display(), root.display())))?;
   if rel.as_os_str().is_empty() {
     return Err(WasmHostError::CapabilityDenied(format!("wasm {kind} path {} resolves to {root_label} {}", path.display(), root.display())));
   }

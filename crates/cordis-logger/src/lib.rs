@@ -1319,13 +1319,8 @@ mod native {
     Ok((BufWriter::new(file), size, day))
   }
   fn utc_date(days: u64) -> String {
-    let z = days as i64 + 719_468;
-    let (era, doe) = (z.div_euclid(146_097), z.rem_euclid(146_097) as u64);
-    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
-    format!("{:04}-{m:02}-{d:02}", yoe as i64 + era * 400 + i64::from(m <= 2))
+    let (y, m, d) = cordis_core::civil_from_days(days as i64);
+    format!("{y:04}-{m:02}-{d:02}")
   }
   fn archive_dir_and_name(path: &Path) -> io::Result<(&Path, &str)> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));

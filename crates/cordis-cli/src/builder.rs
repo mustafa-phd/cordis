@@ -8,7 +8,7 @@ pub mod hmr {
     HmrConfig, HmrError, HmrReloadRequest, HmrReloadResponse, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr, decode_postcard, encode_postcard, http, is_css_path, is_forbidden_native_extension,
     is_wasm_path, watcher,
   };
-  pub use cordis_package_sdk::POSTCARD_CONTENT_TYPE;
+  pub use cordis_package_wasm::wire::services::server::POSTCARD_CONTENT_TYPE;
   pub use cordis_server::sse::SSE_CONTENT_TYPE;
 }
 

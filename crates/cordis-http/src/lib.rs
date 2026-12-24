@@ -148,10 +148,17 @@ fn validate_percent_escapes(b: &[u8]) -> Result<usize, &'static str> {
   Ok(escapes)
 }
 pub fn decode_percent_strict(input: &str) -> Result<String, &'static str> {
-  if validate_percent_escapes(input.as_bytes())? == 0 {
-    return Ok(input.to_owned());
+  #[cfg(feature = "file-url")]
+  {
+    cordis_fs::decode_percent_strict_result(input)
   }
-  percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
+  #[cfg(not(feature = "file-url"))]
+  {
+    if validate_percent_escapes(input.as_bytes())? == 0 {
+      return Ok(input.to_owned());
+    }
+    percent_encoding::percent_decode_str(input).decode_utf8().map(Cow::into_owned).map_err(|_| "invalid UTF-8")
+  }
 }
 pub fn sanitize_url(raw: &str) -> String {
   Url::parse(raw).map_or_else(

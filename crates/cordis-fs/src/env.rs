@@ -596,6 +596,7 @@ pub mod parser {
     process_env: &'a BTreeMap<String, String>,
     raw: HashMap<&'a str, &'a str>,
     memo: HashMap<&'a str, String>,
+    scratch: HashMap<&'a str, std::rc::Rc<str>>,
     active: HashSet<&'a str>,
     remaining_steps: usize,
     total_remaining_steps: usize,
@@ -619,10 +620,19 @@ pub mod parser {
       self.total_bytes = self.total_bytes.saturating_add(val.len());
       self.memo.insert(key, val);
     }
+    fn memoize_child(&mut self, key: &'a str, val: String) {
+      if self.memo.len() < MAX_EXPANDED_ENTRIES && self.remaining_bytes().saturating_sub(MAX_EXPANDED_VALUE_BYTES) >= val.len() {
+        self.total_bytes = self.total_bytes.saturating_add(val.len());
+        self.memo.insert(key, val);
+      } else {
+        self.scratch.insert(key, std::rc::Rc::from(val));
+      }
+    }
   }
   struct EnvExpandDriver<'a, 'b> {
     ctx: &'b mut ExpandCtx<'a>,
     tainted: &'b mut bool,
+    cap: usize,
   }
 
   /// Expands variable references in `parsed` against `process_env` and earlier entries.
@@ -635,24 +645,30 @@ pub mod parser {
       process_env,
       raw,
       memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)),
+      scratch: HashMap::new(),
       active: HashSet::new(),
       remaining_steps: MAX_EXPANSION_STEPS,
       total_remaining_steps: MAX_TOTAL_EXPANSION_STEPS,
       total_bytes: 0,
     };
     for (key, _) in parsed {
-      if ctx.memo.len() >= MAX_EXPANDED_ENTRIES || ctx.remaining_bytes() == 0 {
+      if ctx.memo.len() >= MAX_EXPANDED_ENTRIES {
         break;
       }
       let k = key.as_str();
       if process_env.get(k).is_some_and(|v| !v.is_empty()) || ctx.memo.contains_key(k) {
         continue;
       }
-      let val = ctx.raw[k];
       let cap = ctx.value_cap();
+      if cap == 0 {
+        ctx.memoize(k, String::new());
+        continue;
+      }
+      ctx.scratch.clear();
+      let val = ctx.raw[k];
       (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS.min(ctx.total_remaining_steps), ctx.active.insert(k));
       let (mut out, mut tainted) = (String::with_capacity(val.len().min(cap)), false);
-      expand_template(val, &mut out, 0, &mut EnvExpandDriver { ctx: &mut ctx, tainted: &mut tainted });
+      expand_template(val, &mut out, 0, &mut EnvExpandDriver { ctx: &mut ctx, tainted: &mut tainted, cap });
       ctx.active.remove(k);
       ctx.memoize(k, out);
     }
@@ -670,7 +686,7 @@ pub mod parser {
       MAX_EXPANSION_DEPTH
     }
     fn max_bytes(&self) -> Option<usize> {
-      Some(self.ctx.value_cap())
+      Some(self.cap)
     }
     fn escape_backslash_dollar(&self) -> bool {
       true
@@ -715,6 +731,9 @@ pub mod parser {
     if let Some(val) = ctx.memo.get(name) {
       return Some(Cow::Owned(val.clone()));
     }
+    if let Some(val) = ctx.scratch.get(name) {
+      return Some(Cow::Owned(val.as_ref().to_owned()));
+    }
     if ctx.active.contains(name) {
       *tainted = true;
       return Some(Cow::Borrowed(""));
@@ -723,8 +742,8 @@ pub mod parser {
       return Some(Cow::Borrowed(val.as_str()));
     }
     let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
-    let cap = ctx.value_cap();
-    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 || cap == 0 {
+    let cap = MAX_EXPANDED_VALUE_BYTES;
+    if depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 {
       *tainted = true;
       return Some(Cow::Borrowed(""));
     }
@@ -732,12 +751,12 @@ pub mod parser {
     ctx.total_remaining_steps -= 1;
     ctx.active.insert(key_ref);
     let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(cap)), false);
-    expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx, tainted: &mut child_tainted });
+    expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx, tainted: &mut child_tainted, cap });
     ctx.active.remove(key_ref);
     if child_tainted {
       *tainted = true;
     } else {
-      ctx.memoize(key_ref, out.clone());
+      ctx.memoize_child(key_ref, out.clone());
     }
     Some(Cow::Owned(out))
   }

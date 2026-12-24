@@ -437,16 +437,7 @@ pub mod cron {
   fn compose_secs(days: i64, h: u8, m: u8, s: u8) -> Option<i64> {
     days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s))
   }
-  fn civil_from_days(z: i64) -> (i64, u8, u8) {
-    let z = z + 719_468;
-    let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
-    ((yoe as i64 + era * 400) + i64::from(m <= 2), m, d)
-  }
+  use cordis_core::civil_from_days;
   fn days_from_civil(year: i64, month: u8, day: u8) -> i64 {
     let y = year - i64::from(month <= 2);
     let era = (if y >= 0 { y } else { y - 399 }) / 400;
