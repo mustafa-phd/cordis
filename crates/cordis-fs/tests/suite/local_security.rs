@@ -1698,3 +1698,78 @@ async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() 
   assert_eq!(async_err.kind(), ErrorKind::InvalidInput);
   assert!(async_err.to_string().contains("not a regular file"), "got: {async_err}");
 }
+
+#[tokio::test]
+async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_invalid_utf8() {
+  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, EnvLoadOptions, FileReader, FsFileReader, loader, read_bounded_regular_file};
+  use cordis_fs::{
+    ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow,
+  };
+  use std::collections::BTreeMap;
+  use std::io::ErrorKind;
+
+  let (base, outside) = (TempDir::new("env-confine-base"), TempDir::new("env-confine-out"));
+  let secret = outside.write("secret.env", b"SECRET=escaped\n");
+  let inside_env = base.write(".env", b"APP_MODE=safe\n");
+  let nested = base.mkdir("nested");
+  let nested_file = base.write("nested/ok.env", b"NESTED=1\n");
+  let bad_utf8 = base.write("bad_utf8.env", [0xff, 0xfe, 0x00]);
+  let oversized = base.write("oversized.env", vec![b'A'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
+
+  base.symlink(&secret, "escape_leaf.env");
+  base.symlink(outside.path(), "escape_dir");
+  base.symlink(&nested, "in_dir_link");
+  base.symlink(outside.join("missing.env"), "dangling.env");
+
+  // 1. confine::has_traversal_or_abs
+  for bad in ["../a", "a/../b", "/abs/path", "/"] {
+    assert!(has_traversal_or_abs(Path::new(bad)), "expected traversal/abs: {bad:?}");
+  }
+  for ok in [".env", "nested/ok.env", "./.env"] {
+    assert!(!has_traversal_or_abs(Path::new(ok)), "expected relative: {ok:?}");
+  }
+
+  // 2. confine::canonicalize_confined & canonicalize_under_canon_root
+  let canon_base = std::fs::canonicalize(base.path()).unwrap();
+  assert!(matches!(canonicalize_confined(base.path(), base.path(), false), Err(ConfineError::Escapes)));
+  assert!(canonicalize_confined(base.path(), base.path(), true).is_ok());
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_leaf.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_dir/secret.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_under_canon_root(&canon_base, &secret, true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("dangling.env"), true), Err(ConfineError::TargetIo(_))));
+  assert!(matches!(canonicalize_confined(&base.join("missing_base"), &inside_env, true), Err(ConfineError::BaseIo(_))));
+  assert_eq!(canonicalize_under_canon_root(&canon_base, &nested_file, false).unwrap(), std::fs::canonicalize(&nested_file).unwrap());
+
+  // 3. confine nofollow & invalid UTF-8 bounded reads
+  assert!(read_bounded_bytes_nofollow(&base.join("in_dir_link/ok.env"), 64).is_err());
+  assert!(read_bounded_string_nofollow(&base.join("escape_leaf.env"), 64).is_err());
+  assert_eq!(read_bounded_string_nofollow(&nested_file, 64).unwrap(), "NESTED=1\n");
+  assert_eq!(read_bounded_string(&bad_utf8, 64).unwrap_err().kind(), ErrorKind::InvalidData);
+  assert_eq!(read_bounded_string_async(&bad_utf8, 64).await.unwrap_err().kind(), ErrorKind::InvalidData);
+
+  // 4. env::FsFileReader negative security checks
+  let reader = FsFileReader::new(base.path());
+  assert_eq!(reader.read_to_string(".env").unwrap(), "APP_MODE=safe\n");
+  for bad in ["../secret.env", "nested/../../secret.env", "/etc/hosts", "bad\0path", "escape_leaf.env", "escape_dir/secret.env"] {
+    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+  }
+  assert!(matches!(reader.read_to_string("missing.env"), Err(EnvError::NotFound(_))));
+  assert!(matches!(reader.read_to_string("dangling.env"), Err(EnvError::NotFound(_))));
+  assert!(matches!(reader.read_to_string("oversized.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+  assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
+  assert!(matches!(read_bounded_regular_file(&oversized, &oversized, 16), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+
+  // 5. env::loader explicit & default cascade with NUL / oversized / symlink escape
+  let cfg_path = base.join("cordis.toml");
+  let cfg_str = cfg_path.to_string_lossy();
+  let empty_penv = BTreeMap::new();
+  let ok_res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &empty_penv).unwrap();
+  assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
+
+  let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
+  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &nul_opts, &empty_penv), Err(EnvError::Config(_))));
+  let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
+  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &big_opts, &empty_penv), Err(EnvError::Io(_))));
+  let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
+  assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &empty_penv).is_err());
+}
