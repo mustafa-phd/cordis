@@ -209,7 +209,7 @@ mod runtime_tests {
   use std::time::Duration;
 
   use cordis_core::{Context, EffectOutput, ErrorEvent, Service as _};
-  use cordis_timer::{TimerHandle, TimerService};
+  use cordis_timer::{TimerHandle, TimerKind, TimerService};
 
   use tokio::sync::{mpsc, oneshot};
 
@@ -604,5 +604,303 @@ mod runtime_tests {
       assert!(handle.is_cancelled(), "explicitly cancelled handle must report cancelled");
     }
     root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn centralized_scheduler_ordering_early_preemption_and_bulk_cancellation() {
+    let root = Context::new();
+    let timer = TimerService;
+    let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // Schedule a far-future timer first, then bulk out-of-order timers to verify heap ordering & Notify preemption.
+    let h_far = timer.after_in(&root, Duration::from_secs(3600), async {});
+    let mut handles = Vec::new();
+    for i in (1..=200usize).rev() {
+      let ord = Arc::clone(&order);
+      let tx = tx.clone();
+      let h = timer.after_in(&root, Duration::from_millis(i as u64), async move {
+        ord.lock().unwrap().push(i);
+        let _ = tx.send(i);
+      });
+      handles.push((i, h));
+    }
+    assert_eq!(timer.active_count(), 201);
+
+    // Cancel all even-numbered timers before they fire.
+    for (i, h) in &handles {
+      if i % 2 == 0 {
+        h.cancel();
+      }
+    }
+    assert_eq!(timer.active_count(), 101);
+
+    // Schedule an earlier 1ms timer AFTER all others and verify immediate preemption.
+    let (early_tx, mut early_rx) = mpsc::unbounded_channel();
+    let _h_early = timer.after_in(&root, Duration::from_millis(1), async move {
+      let _ = early_tx.send(());
+    });
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    recv_tick(&mut early_rx, "preempting 1ms timer").await;
+    let first = recv_tick(&mut rx, "first odd timer").await;
+    assert_eq!(first, 1);
+
+    tokio::time::advance(Duration::from_millis(200)).await;
+    for _ in 1..100 {
+      recv_tick(&mut rx, "odd bulk timer").await;
+    }
+    assert!(rx.try_recv().is_err());
+
+    let expected: Vec<usize> = (1..=200).filter(|i| i % 2 == 1).collect();
+    assert_eq!(*order.lock().unwrap(), expected);
+
+    h_far.cancel();
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn cron_fires_accurately_over_long_interval_without_idle_polling() {
+    let root = Context::new();
+    let timer = TimerService;
+    let (tx, mut rx) = mpsc::unbounded_channel();
+
+    // Every minute on second 0 (> 30s old polling slice).
+    let sched = CronSchedule::parse("0 * * * * *").unwrap();
+    let h = timer.cron_in(&root, sched, move || {
+      let tx = tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+
+    assert_eq!(h.kind(), Some(TimerKind::Cron));
+    assert!(h.is_active() && !h.is_paused() && !h.is_running());
+    assert_eq!(h.runs(), 0);
+    assert_eq!(h.previous_run(), None);
+
+    let first_next = h.next_run().expect("cron must report next_run");
+    let upcoming_three = h.next_runs(3);
+    assert_eq!(upcoming_three, vec![first_next, first_next + 60_000, first_next + 120_000]);
+
+    let now_ms = cordis_core::now_epoch_ms() as i64;
+    let delta_ms = (first_next - now_ms).max(1) as u64;
+
+    if delta_ms > 1 {
+      tokio::time::advance(Duration::from_millis(delta_ms - 1)).await;
+      assert!(rx.try_recv().is_err());
+      assert_eq!(h.runs(), 0);
+    }
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    recv_tick(&mut rx, "first minute-boundary cron tick").await;
+    assert_eq!(h.runs(), 1);
+    assert!(h.previous_run().is_some());
+    assert_eq!(h.next_run(), Some(first_next + 60_000));
+
+    tokio::time::advance(Duration::from_millis(59_999)).await;
+    assert!(rx.try_recv().is_err());
+    assert_eq!(h.runs(), 1);
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    recv_tick(&mut rx, "second minute-boundary cron tick").await;
+    assert_eq!(h.runs(), 2);
+    assert_eq!(h.next_run(), Some(first_next + 120_000));
+
+    h.cancel();
+    assert_eq!(h.next_run(), None);
+    assert!(h.next_runs(3).is_empty());
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn pause_resume_and_is_paused_across_timer_kinds() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // 1. after_in preserves remaining delay across pause/resume.
+    let (after_tx, mut after_rx) = mpsc::unbounded_channel();
+    let h_after = timer.after_in(&root, Duration::from_millis(100), async move {
+      let _ = after_tx.send(());
+    });
+    assert!(h_after.next_run().is_some());
+    assert_eq!(h_after.next_runs(5).len(), 1);
+
+    tokio::time::advance(Duration::from_millis(40)).await;
+    assert!(h_after.pause());
+    assert!(!h_after.pause()); // already paused
+    assert!(h_after.is_paused() && h_after.is_active());
+    assert_eq!(h_after.next_run(), None);
+    assert!(h_after.next_runs(2).is_empty());
+
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(after_rx.try_recv().is_err());
+
+    assert!(h_after.resume());
+    assert!(!h_after.resume()); // already resumed
+    assert!(!h_after.is_paused());
+    assert!(h_after.next_run().is_some());
+
+    tokio::time::advance(Duration::from_millis(59)).await;
+    assert!(after_rx.try_recv().is_err());
+    tokio::time::advance(Duration::from_millis(1)).await;
+    recv_tick(&mut after_rx, "resumed after_in tick").await;
+    assert_eq!(h_after.runs(), 1);
+    assert!(!h_after.is_active() && !h_after.is_paused());
+
+    // 2. every_in pauses and resumes without firing while paused.
+    let (every_tx, mut every_rx) = mpsc::unbounded_channel();
+    let h_every = timer.every_in(&root, Duration::from_millis(50), move || {
+      let tx = every_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert_eq!(h_every.next_runs(3).len(), 3);
+    tokio::time::advance(Duration::from_millis(50)).await;
+    recv_tick(&mut every_rx, "every_in tick before pause").await;
+    assert_eq!(h_every.runs(), 1);
+
+    assert!(h_every.pause());
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(every_rx.try_recv().is_err());
+    assert_eq!(h_every.runs(), 1);
+
+    assert!(h_every.resume());
+    tokio::time::advance(Duration::from_millis(50)).await;
+    recv_tick(&mut every_rx, "every_in tick after resume").await;
+    assert_eq!(h_every.runs(), 2);
+    h_every.cancel();
+
+    // 3. cron_in skips ticks while paused and resumes on next future schedule instant.
+    let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
+    let h_cron = timer.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
+      let tx = cron_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert!(h_cron.pause());
+    tokio::time::advance(Duration::from_secs(10)).await;
+    assert!(cron_rx.try_recv().is_err());
+    assert_eq!(h_cron.runs(), 0);
+
+    assert!(h_cron.resume());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    recv_tick(&mut cron_rx, "resumed cron_in tick").await;
+    assert_eq!(h_cron.runs(), 1);
+    h_cron.cancel();
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn trigger_fires_on_demand_for_active_and_paused_jobs() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    // 1. Triggering after_in fires immediately once and finishes without a duplicate delayed firing.
+    let (after_tx, mut after_rx) = mpsc::unbounded_channel();
+    let h_after = timer.after_in(&root, Duration::from_secs(60), async move {
+      let _ = after_tx.send(());
+    });
+    assert!(h_after.trigger());
+    recv_tick(&mut after_rx, "triggered after_in").await;
+    assert_eq!(h_after.runs(), 1);
+    assert!(h_after.previous_run().is_some());
+    assert!(!h_after.is_active() && !h_after.is_cancelled());
+    assert!(!h_after.trigger());
+    tokio::time::advance(Duration::from_secs(60)).await;
+    assert!(after_rx.try_recv().is_err());
+
+    // 2. Triggering a paused every_in runs on demand without unpausing regular ticks.
+    let (every_tx, mut every_rx) = mpsc::unbounded_channel();
+    let h_every = timer.every_in(&root, Duration::from_millis(100), move || {
+      let tx = every_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert!(h_every.pause());
+    assert!(h_every.trigger());
+    recv_tick(&mut every_rx, "triggered paused every_in").await;
+    assert_eq!(h_every.runs(), 1);
+    assert!(h_every.is_paused());
+    tokio::time::advance(Duration::from_millis(500)).await;
+    assert!(every_rx.try_recv().is_err());
+    h_every.cancel();
+
+    // 3. Triggering a paused cron_in runs on demand without unpausing.
+    let (cron_tx, mut cron_rx) = mpsc::unbounded_channel();
+    let h_cron = timer.cron_in(&root, CronSchedule::parse("0 0 * * * *").unwrap(), move || {
+      let tx = cron_tx.clone();
+      async move {
+        let _ = tx.send(());
+      }
+    });
+    assert!(h_cron.pause());
+    assert!(h_cron.trigger());
+    recv_tick(&mut cron_rx, "triggered paused cron_in").await;
+    assert_eq!(h_cron.runs(), 1);
+    assert!(h_cron.previous_run().is_some());
+    assert!(h_cron.is_paused());
+    h_cron.cancel();
+
+    root.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test(start_paused = true)]
+  async fn service_job_lookup_listing_and_fiber_scoped_introspection() {
+    let root = Context::new();
+    let timer = TimerService;
+
+    let child_ctx_slot = Arc::new(Mutex::new(None::<Context>));
+    let slot = Arc::clone(&child_ctx_slot);
+    let child = root
+      .inject(cordis_core::Inject::default(), move |ctx| {
+        *slot.lock().unwrap() = Some(ctx);
+        Ok(EffectOutput::None)
+      })
+      .unwrap();
+    child.await_active().await.unwrap();
+    let child_ctx = child_ctx_slot.lock().unwrap().clone().unwrap();
+
+    let h_root = timer.after_in(&root, Duration::from_secs(30), async {});
+    let h_every = timer.every_in(&child_ctx, Duration::from_secs(10), || async {});
+    let h_cron = timer.cron_in(&child_ctx, CronSchedule::parse("0 0 * * * *").unwrap(), || async {});
+
+    assert_ne!(h_root.id(), 0);
+    assert!(h_root.id() < h_every.id() && h_every.id() < h_cron.id());
+    assert_eq!(h_root.kind(), Some(TimerKind::After));
+    assert_eq!(h_every.kind(), Some(TimerKind::Every));
+    assert_eq!(h_cron.kind(), Some(TimerKind::Cron));
+
+    assert_eq!(timer.active_count(), 3);
+    let all_ids: Vec<u64> = timer.jobs().iter().map(TimerHandle::id).collect();
+    assert_eq!(all_ids, vec![h_root.id(), h_every.id(), h_cron.id()]);
+    assert_eq!(timer.jobs_in(&root).len(), 1);
+    assert_eq!(timer.jobs_in(&child_ctx).len(), 2);
+
+    // Lookup by ID and control via looked-up handle.
+    assert!(timer.job(0).is_none());
+    assert!(timer.job(u64::MAX).is_none());
+    let looked_up = timer.job(h_every.id()).expect("job lookup should succeed");
+    assert!(looked_up.pause());
+    assert!(h_every.is_paused());
+    assert!(looked_up.resume());
+    assert!(!h_every.is_paused());
+
+    // Child disposal cleans up child-scoped jobs while root job remains.
+    child.dispose().await.unwrap();
+    assert!(timer.jobs_in(&child_ctx).is_empty());
+    assert!(timer.job(h_every.id()).is_none());
+    assert!(timer.job(h_cron.id()).is_none());
+    assert_eq!(timer.active_count(), 1);
+    assert_eq!(timer.job(h_root.id()).map(|h| h.id()), Some(h_root.id()));
+
+    root.fiber().dispose().await.unwrap();
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.jobs().is_empty());
   }
 }
