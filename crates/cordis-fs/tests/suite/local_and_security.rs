@@ -11,7 +11,8 @@ use cordis_fs::local::safe_open::{
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
 use cordis_fs::{
-  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions, is_temporary_file,
+  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, LocalFs, RemoveOptions, StatOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, WriteOptions,
+  is_temporary_file,
 };
 use futures_util::StreamExt;
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
@@ -236,24 +237,34 @@ async fn local_watcher_events_filtering_and_policy_confinement() {
   let (mut stream, _unsub) = watch_rx(&watcher);
   wait_ready(&watcher).await;
 
+  let assert_allowed = |e: &WatchEvent| {
+    let s = e.url.as_str();
+    assert!(!s.ends_with("/denied/secret.txt") && !s.ends_with("/allowed/skip.tmp") && !s.ends_with("/allowed/ignore.md"), "unexpected watcher event for filtered or denied path: {e:?}");
+  };
+
   dir.write("allowed/skip.tmp", "tmp");
   dir.write("denied/secret.txt", "no");
   dir.write("allowed/ignore.md", "md");
   dir.write("allowed/hit.txt", "yes");
 
-  let ev = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt")).await;
+  let ev = next_matching_event(&mut stream, Duration::from_secs(3), assert_allowed, |e| e.url.as_str().ends_with("/allowed/hit.txt")).await;
   assert!(ev.is_some(), "expected watch event for allowed/hit.txt");
 
   dir.write("allowed/hit.txt", "modified");
-  let ev_mod = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt")).await;
-  assert!(ev_mod.is_some(), "expected modify event for allowed/hit.txt");
+  let ev_mod = next_matching_event(&mut stream, Duration::from_secs(3), assert_allowed, |e| e.url.as_str().ends_with("/allowed/hit.txt") && e.kind == WatchEventKind::Modify)
+    .await
+    .expect("expected modify event for allowed/hit.txt");
+  assert_eq!(ev_mod.kind, WatchEventKind::Modify);
 
   std::fs::remove_file(dir.join("allowed/hit.txt")).unwrap();
-  let ev_rem = next_matching_event(&mut stream, Duration::from_secs(3), |e| e.url.as_str().ends_with("/allowed/hit.txt") && e.kind == WatchEventKind::Remove).await;
+  let ev_rem = next_matching_event(&mut stream, Duration::from_secs(3), assert_allowed, |e| e.url.as_str().ends_with("/allowed/hit.txt") && e.kind == WatchEventKind::Remove).await;
   assert!(ev_rem.is_some(), "expected remove event for allowed/hit.txt");
 
   watcher.dispose();
   assert!(watcher.is_closed());
+  while let Ok(ev) = stream.try_recv() {
+    assert_allowed(&ev);
+  }
 }
 
 #[tokio::test]
@@ -434,6 +445,21 @@ async fn local_fs_hard_link_semantics_confinement_and_policy() {
     let ro_rw =
       local_fs().with_intercept(FsIntercept::allow(root.url("ro/").as_str(), FsPermissionSet::READ).with_rule(root.url("rw/").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
     assert_eq!(ro_rw.hard_link(root.url("ro/file.txt"), root.url("rw/escalated.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    // Symlink (internal and escaping) and FIFO sources are rejected non-blockingly in both unconfined and confined LocalFs.
+    root.symlink("b.txt", "sym_internal");
+    root.symlink(&secret, "sym_escape");
+    let fifo = root.join("pipe.fifo");
+    create_fifo(&fifo);
+    let dl = Duration::from_secs(2);
+    for target_fs in [&fs, &cfs] {
+      for (src_rel, dst_rel) in [("sym_internal", "hl_sym_int"), ("sym_escape", "hl_sym_esc"), ("pipe.fifo", "hl_fifo")] {
+        let err = tokio::time::timeout(dl, target_fs.hard_link(root.url(src_rel), root.url(dst_rel))).await.expect("hard_link hung").unwrap_err();
+        assert_eq!(err.code, FsErrorCode::NotSupported, "expected NotSupported for hard_link({src_rel})");
+        assert!(!err.message.contains(&out_str));
+        assert!(!root.join(dst_rel).exists());
+      }
+    }
   }
 }
 
@@ -672,6 +698,88 @@ async fn local_trailing_slash_symlink_remove_and_rename_do_not_mutate_target() {
       assert!(std::fs::symlink_metadata(root.join(link)).unwrap().file_type().is_symlink());
       assert_eq!(std::fs::read_to_string(root.join("real_dir/keep.txt")).unwrap(), "precious");
       assert!(!root.join("moved").exists());
+    }
+  }
+}
+
+#[tokio::test]
+async fn local_root_rotation_cache_eviction_and_confined_symlink_loops() {
+  // 1. Mounted root directory rotation: swap in a pre-populated staging directory and rotate via Fs::rename.
+  let parent = TestDir::new("root-rotate");
+  parent.write("root/file.txt", "gen1");
+  parent.write("staging/file.txt", "gen2");
+  let base_fs = local_fs();
+  let confined = base_fs.with_intercept(FsIntercept::allow(parent.url("root/").as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(confined.read_text(parent.url("root/file.txt")).await.unwrap(), "gen1");
+
+  std::fs::rename(parent.join("root"), parent.join("rotated_gen1")).unwrap();
+  std::fs::rename(parent.join("staging"), parent.join("root")).unwrap();
+
+  assert_eq!(confined.read_text(parent.url("root/file.txt")).await.unwrap(), "gen2");
+  let entries = confined.readdir(parent.url("root/")).await.unwrap();
+  assert_eq!(entries.iter().map(|e| e.name()).collect::<Vec<_>>(), vec!["file.txt"]);
+  confined.write_file_with(parent.url("root/atomic.txt"), "gen2-atomic", WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+  assert_eq!(std::fs::read_to_string(parent.join("root/atomic.txt")).unwrap(), "gen2-atomic");
+  assert!(!parent.join("rotated_gen1/atomic.txt").exists(), "rotated-out root must not receive writes");
+
+  base_fs.rename(parent.url("root"), parent.url("rotated_gen2")).await.unwrap();
+  parent.write("root/file.txt", "gen3");
+  assert_eq!(confined.read_text(parent.url("root/file.txt")).await.unwrap(), "gen3");
+  assert_eq!(std::fs::read_to_string(parent.join("rotated_gen2/file.txt")).unwrap(), "gen2");
+
+  // 2. ROOT_CACHE_MAX (256) eviction under concurrent contention across 300 distinct roots on one LocalFs.
+  let cache_dir = TestDir::new("root-cache-evict");
+  let local = std::sync::Arc::new(LocalFs::new());
+  let shared = Fs::new();
+  let _guard = shared.mount("file:", local.clone()).unwrap();
+  let root_count = 300usize;
+  let mut tasks = Vec::with_capacity(root_count);
+  for i in 0..root_count {
+    let rel = format!("r{i}");
+    cache_dir.mkdir(&rel);
+    let cfs = shared.with_intercept(FsIntercept::allow(cache_dir.url(&format!("{rel}/")).as_str(), FsPermissionSet::ALL)).unwrap();
+    let file_url = cache_dir.url(&format!("{rel}/data.txt"));
+    let expected = format!("payload-{i}");
+    tasks.push(tokio::spawn(async move {
+      cfs.write_file(&file_url, expected.as_str()).await.unwrap();
+      let got = cfs.read_text(&file_url).await.unwrap();
+      assert_eq!(got, expected);
+    }));
+  }
+  for t in tasks {
+    t.await.unwrap();
+  }
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 256 }");
+
+  // Evicted roots transparently reopen and continue enforcing confinement boundaries.
+  let r0_fs = shared.with_intercept(FsIntercept::allow(cache_dir.url("r0/").as_str(), FsPermissionSet::ALL)).unwrap();
+  assert_eq!(r0_fs.read_text(cache_dir.url("r0/data.txt")).await.unwrap(), "payload-0");
+  assert_eq!(r0_fs.read_text(cache_dir.url("r299/data.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+  // 3. Confined symlink loops and chains hitting MAX_LINKS = 40 without infinite recursion.
+  #[cfg(unix)]
+  {
+    let loop_dir = TestDir::new("conf-sym-loops");
+    loop_dir.write("target.txt", "reached");
+    loop_dir.symlink("self_loop", "self_loop");
+    loop_dir.symlink("cycle_b", "cycle_a");
+    loop_dir.symlink("cycle_a", "cycle_b");
+    loop_dir.symlink("target.txt", "hop_0");
+    for i in 1..=40 {
+      loop_dir.symlink(format!("hop_{}", i - 1), &format!("hop_{i}"));
+    }
+
+    let lfs = confined_local_fs(&loop_dir.url(""), FsPermissionSet::ALL);
+    // 40 symlink hops (hop_39 -> ... -> hop_0 -> target.txt) succeeds.
+    assert_eq!(lfs.read_text(loop_dir.url("hop_39")).await.unwrap(), "reached");
+    assert_eq!(lfs.realpath(loop_dir.url("hop_39")).await.unwrap(), loop_dir.url("target.txt"));
+
+    // Self-loop, mutual cycle, and 41-hop chain (hop_40) exceed MAX_LINKS = 40 and fail with InvalidPath.
+    for bad in ["self_loop", "cycle_a", "hop_40"] {
+      let u = loop_dir.url(bad);
+      assert_eq!(lfs.read_text(&u).await.unwrap_err().code, FsErrorCode::InvalidPath, "read_text({bad})");
+      assert_eq!(lfs.stat(&u).await.unwrap_err().code, FsErrorCode::InvalidPath, "stat({bad})");
+      assert_eq!(lfs.realpath(&u).await.unwrap_err().code, FsErrorCode::InvalidPath, "realpath({bad})");
     }
   }
 }

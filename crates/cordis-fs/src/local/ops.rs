@@ -211,6 +211,12 @@ pub(super) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&
 pub(super) fn hard_link_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::Mut, false)?;
   let confined = sc.confined || dc.confined;
+  let st = sc.retry_io(false, false, src.2, false, |t| t.stat_raw(false))?.map_err(|e| sc.map_err(e, src.2, Op::Mut))?;
+  match st.entry_type {
+    EntryType::File => {}
+    EntryType::Directory => return Err(is_dir_err(src.2)),
+    EntryType::Symlink | EntryType::Other => return Err(fserr(FsErrorCode::NotSupported, src.2, "hard_link requires a regular file")),
+  }
   Target::run_pair(&mut sc, &mut dc, src.2, dst.2, |sh, sr, dh, dr| sh.hard_link(sr, dh, dr))?.map_err(|e| {
     if e.kind() == ErrorKind::PermissionDenied && sc.stat_raw(false).is_ok_and(|s| s.entry_type == EntryType::Directory) {
       return is_dir_err(src.2);
