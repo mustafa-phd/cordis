@@ -2178,4 +2178,94 @@ mod static_files {
 
     dispose(&ctx).await;
   }
+
+  #[tokio::test]
+  async fn static_slice_shared_bytes_sse_native_body_and_single_chunk_inline_static_files() {
+    use crate::common::{get_sync, inject_raw};
+    use bytes::Bytes;
+    use cordis_server::sse::SseEvent;
+    use cordis_server::{FinalizedBody, Headers, ServerError};
+    use futures_util::stream;
+
+    let small_exact = b"single-chunk-inline-payload-0123456789".to_vec();
+    let medium_inline = vec![b'm'; 16 * 1024];
+    let large_stream = vec![b'L'; 96 * 1024];
+    let app = StaticApp::no_comp("inline-single-chunk", &[("small.txt", &small_exact), ("medium.bin", &medium_inline), ("empty.txt", b""), ("large.bin", &large_stream)], |_| {}).await;
+
+    // Register typed IntoResponse routes exercising &'static [u8], &'static str, Vec<u8>, shared Bytes, NativeBytes, and SSE NativeBody.
+    let shared = Bytes::from_static(b"shared-bytes-refcount-gt-1");
+    let shared_clone = shared.clone();
+    app.server.handle(&app.ctx, "GET", "/static-bytes", |_| async { &b"static-slice-payload"[..] }).unwrap();
+    app.server.handle(&app.ctx, "GET", "/static-bytes-empty", |_| async { &b""[..] }).unwrap();
+    app.server.handle(&app.ctx, "GET", "/static-str", |_| async { "static-str-payload" }).unwrap();
+    app.server.handle(&app.ctx, "GET", "/static-str-empty", |_| async { "" }).unwrap();
+    app
+      .server
+      .handle(&app.ctx, "GET", "/static-str-custom-ct", |_| async {
+        let mut h = Headers::new();
+        h.set_str("content-type", "text/csv; charset=utf-8");
+        (h, "a,b\n1,2\n")
+      })
+      .unwrap();
+    app.server.handle(&app.ctx, "GET", "/vec-bytes", |_| async { b"vec-owned-payload".to_vec() }).unwrap();
+    app.server.handle(&app.ctx, "GET", "/vec-empty", |_| async { Vec::<u8>::new() }).unwrap();
+    app
+      .server
+      .handle(&app.ctx, "GET", "/shared-bytes", move |_| {
+        let b = shared_clone.clone();
+        async move { b }
+      })
+      .unwrap();
+    get_sync(&app.server, &app.ctx, "/native-sse", |_, res| {
+      res.sse(stream::iter([Ok::<_, ServerError>(SseEvent::new().event("msg")?.id("1")?.data("hello")), Ok::<_, ServerError>(SseEvent::new().data("world"))]));
+      Ok(())
+    });
+
+    // Verify over live ntex TCP
+    let r_sb = send_get(&app.server, "/static-bytes").await;
+    assert_eq!((r_sb.status, r_sb.body.as_slice()), (200, b"static-slice-payload".as_slice()));
+    let r_sbe = send_get(&app.server, "/static-bytes-empty").await;
+    assert_eq!((r_sbe.status, r_sbe.body.as_slice()), (200, b"".as_slice()));
+
+    let r_ss = send_get(&app.server, "/static-str").await;
+    assert_eq!((r_ss.status, r_ss.header("content-type").as_deref(), r_ss.text().as_str()), (200, Some("text/plain; charset=utf-8"), "static-str-payload"));
+    let r_sse_empty = send_get(&app.server, "/static-str-empty").await;
+    assert_eq!((r_sse_empty.status, r_sse_empty.header("content-type").as_deref(), r_sse_empty.body.as_slice()), (200, Some("text/plain; charset=utf-8"), b"".as_slice()));
+    let r_ss_ct = send_get(&app.server, "/static-str-custom-ct").await;
+    assert_eq!((r_ss_ct.status, r_ss_ct.header("content-type").as_deref(), r_ss_ct.text().as_str()), (200, Some("text/csv; charset=utf-8"), "a,b\n1,2\n"));
+
+    let r_vec = send_get(&app.server, "/vec-bytes").await;
+    assert_eq!((r_vec.status, r_vec.body.as_slice()), (200, b"vec-owned-payload".as_slice()));
+    let r_vece = send_get(&app.server, "/vec-empty").await;
+    assert_eq!((r_vece.status, r_vece.body.as_slice()), (200, b"".as_slice()));
+
+    let r_sh = send_get(&app.server, "/shared-bytes").await;
+    assert_eq!((r_sh.status, r_sh.body.as_slice()), (200, shared.as_ref()));
+
+    // HEAD preserves exact Content-Length for NativeBody::Bytes
+    let r_head = send(&app.server, TestRequest::head("/static-bytes")).await;
+    assert_eq!((r_head.status, r_head.header("content-length").as_deref(), r_head.body.is_empty()), (200, Some("20"), true));
+
+    // SSE stream over live ntex and inject
+    let r_sse = send_get(&app.server, "/native-sse").await;
+    assert_eq!((r_sse.status, r_sse.header("content-type").as_deref(), r_sse.header("cache-control").as_deref()), (200, Some("text/event-stream"), Some("no-cache")));
+    assert_eq!(r_sse.text(), "event: msg\nid: 1\ndata: hello\n\ndata: world\n\n");
+    let inj_sse = inject_raw(&app.server, "GET", "/native-sse", &[]).await;
+    assert_eq!((inj_sse.status, inj_sse.into_text().await.unwrap().as_str()), (200, "event: msg\nid: 1\ndata: hello\n\ndata: world\n\n"));
+
+    // Single-chunk inline static files (small, medium, empty) and multi-chunk large stream over live ntex & inject
+    let st_small = send_get(&app.server, "/small.txt").await;
+    assert_eq!((st_small.status, st_small.header("content-length").as_deref(), st_small.body.as_slice()), (200, Some("38"), small_exact.as_slice()));
+    let st_med = send_get(&app.server, "/medium.bin").await;
+    assert_eq!((st_med.status, st_med.header("content-length").as_deref(), st_med.body.as_slice()), (200, Some("16384"), medium_inline.as_slice()));
+    let st_empty = send_get(&app.server, "/empty.txt").await;
+    assert_eq!((st_empty.status, st_empty.header("content-length").as_deref(), st_empty.body.is_empty()), (200, Some("0"), true));
+    let st_large = send_get(&app.server, "/large.bin").await;
+    assert_eq!((st_large.status, st_large.header("content-length").as_deref(), st_large.body.as_slice()), (200, Some("98304"), large_stream.as_slice()));
+
+    let inj_small = inject_raw(&app.server, "GET", "/small.txt", &[]).await;
+    assert!(inj_small.status == 200 && matches!(inj_small.body, FinalizedBody::Bytes(ref b) if b.as_ref() == small_exact.as_slice()));
+
+    app.dispose().await;
+  }
 }

@@ -4558,4 +4558,217 @@ mod middleware_and_security {
     }
     dispose(&ctx).await;
   }
+
+  #[cfg(feature = "rate-limit")]
+  #[tokio::test]
+  async fn rate_limit_intrusive_slab_churn_sync_expiry_and_native_ip_keys() {
+    use cordis_server::forwarded::TrustProxyConfig;
+    use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitStore};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    use std::time::Instant;
+
+    // 1. Synchronized expiry across many keys: reclaiming 1 expired head slot at capacity
+    //    must preserve a live throttled key inserted later in the same shard without scanning all expired keys.
+    let win = Duration::from_millis(100);
+    let sync_store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 100, max_keys: 2048, ..RateLimitConfig::default() });
+    let t0 = Instant::now();
+    for i in 0..2048usize {
+      let r = sync_store.check_at(&format!("sync-exp-{i}"), t0);
+      assert!(r.allowed && r.remaining == 1);
+    }
+    let t_mid = t0 + Duration::from_millis(50);
+    // Insert and throttle a live key at t0 + 50ms (expires at t0 + 150ms)
+    assert!(sync_store.check_at("live-survivor", t_mid).allowed);
+    assert!(sync_store.check_at("live-survivor", t_mid).allowed);
+    assert!(!sync_store.check_at("live-survivor", t_mid).allowed);
+
+    // At t0 + 110ms, all 2048 t0 keys are expired while live-survivor still has 40ms left.
+    let t_after = t0 + Duration::from_millis(110);
+    for i in 0..256usize {
+      let r = sync_store.check_at(&format!("post-wave-{i}"), t_after);
+      assert!(r.allowed && r.remaining == 1);
+    }
+    assert!(!sync_store.check_at("live-survivor", t_after).allowed, "live throttled key must survive synchronized expiry wave");
+    assert!(sync_store.check_at("live-survivor", t0 + Duration::from_millis(150)).allowed, "live key must reset cleanly at its own expiry");
+
+    // 2. Native Option<IpAddr> key store: IPv4, IPv6, and None keys are distinct and preserve quota & expiry.
+    let ip_store = RateLimitStore::<Option<IpAddr>>::new(&RateLimitConfig { max: 2, window_ms: 50, max_keys: 64, ..RateLimitConfig::default() });
+    let v4 = Some(IpAddr::V4(Ipv4Addr::new(203, 0, 113, 10)));
+    let v6 = Some(IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)));
+    let none: Option<IpAddr> = None;
+    for key in [v4, v6, none] {
+      assert_eq!(ip_store.check_at(key, t0).remaining, 1);
+      assert_eq!(ip_store.check_at(key, t0).remaining, 0);
+      assert!(!ip_store.check_at(key, t0).allowed);
+    }
+    for key in [v4, v6, none] {
+      assert!(ip_store.check_at(key, t0 + Duration::from_millis(50)).allowed);
+    }
+    // Churn 10,000 distinct native IPv4 keys across cap=64 to verify slab reuse and bounded eviction.
+    for i in 0..10_000u32 {
+      let ip = Some(IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + i)));
+      assert!(ip_store.check_at(ip, t0).allowed);
+    }
+
+    // 3. HTTP middleware with native Option<IpAddr> keys: IPv4, IPv6, and missing peer IP (None) are isolated.
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::None, ..RateLimitConfig::default() }).unwrap();
+    ok_route(&srv, &ctx, "/ip-rl");
+    let peer_v4 = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1));
+    let peer_v6 = IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 9));
+    for (ip, expected) in [(Some(peer_v4), [200, 200, 429]), (Some(peer_v6), [200, 200, 429]), (None, [200, 200, 429])] {
+      for status in expected {
+        let mut req = Request::get("/ip-rl");
+        if let Some(addr) = ip {
+          req = req.with_remote_ip(addr);
+        }
+        let resp = srv.inject(req).await;
+        assert_eq!(resp.status, status, "ip={ip:?}");
+      }
+    }
+    let _ = win;
+  }
+
+  #[tokio::test]
+  async fn deferred_bulk_route_and_fallback_snapshot_publish_and_concurrent_dispatch() {
+    use futures_util::future::join_all;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let (ctx, srv) = start_with(|c| c.workers = Some(2)).await;
+
+    // 1. Bulk register 300 exact routes, 300 dynamic routes, and 100 prefix fallbacks without reading.
+    let mut exact_handles = Vec::with_capacity(300);
+    for i in 0..300usize {
+      exact_handles.push(get_sync(&srv, &ctx, format!("/bulk/e/{i}"), move |_, res| {
+        res.text(format!("exact-{i}"));
+        Ok(())
+      }));
+    }
+    let mut dyn_handles = Vec::with_capacity(300);
+    for i in 0..300usize {
+      dyn_handles.push(get_sync(&srv, &ctx, format!("/bulk/d/{i}/:id"), move |req, res| {
+        res.text(format!("dyn-{i}:{}", req.param("id").unwrap_or_default()));
+        Ok(())
+      }));
+    }
+    let mut fb_handles = Vec::with_capacity(100);
+    for i in 0..100usize {
+      fb_handles.push(
+        srv
+          .prefix_fallback(
+            &ctx,
+            format!("/fb/{i}"),
+            async_handler(move |_, res| async move {
+              res.status(200).text(format!("fb-{i}"));
+              Ok(())
+            }),
+            RouteOptions::new(),
+          )
+          .unwrap(),
+      );
+    }
+
+    // Server::routes() must immediately reflect all 600 routes before any HTTP request publishes the snapshot.
+    assert_eq!(srv.routes().len(), 600);
+
+    // Interleave update_dispatch (app_state + on_send hook) while routes & fallbacks are still dirty:
+    // neither the pending route/fallback mutations nor the state/hook update may be lost.
+    srv.set_state(42u32);
+    let hook = srv
+      .on_send(&ctx, |_, res| async move {
+        res.set_header("x-dirty-flush", "ok");
+        Ok(())
+      })
+      .unwrap();
+
+    // Verify immediate visibility via both inject and live multi-worker ntex requests.
+    let inj_e = srv.inject(Request::get("/bulk/e/299")).await;
+    assert_eq!((inj_e.status, inj_e.headers.get("x-dirty-flush")), (200, Some("ok")));
+    assert_eq!(inj_e.into_text().await.unwrap(), "exact-299");
+
+    let live_d = send_get(&srv, "/bulk/d/150/xyz").await;
+    assert_eq!((live_d.status, live_d.header("x-dirty-flush").as_deref(), live_d.text().as_str()), (200, Some("ok"), "dyn-150:xyz"));
+
+    let live_fb = send_get(&srv, "/fb/77/anything").await;
+    assert_eq!((live_fb.status, live_fb.header("x-dirty-flush").as_deref(), live_fb.text().as_str()), (200, Some("ok"), "fb-77"));
+
+    // Bulk dispose half of the routes and fallbacks without reading in between.
+    for h in exact_handles.drain(..150) {
+      h.dispose();
+    }
+    for h in dyn_handles.drain(..150) {
+      h.dispose();
+    }
+    for h in fb_handles.drain(..50) {
+      h.dispose();
+    }
+    assert_eq!(srv.routes().len(), 300);
+
+    for _ in 0..8 {
+      assert_eq!(send_get(&srv, "/bulk/e/0").await.status, 404);
+      assert_eq!(send_get(&srv, "/bulk/d/0/abc").await.status, 404);
+      assert_eq!(send_get(&srv, "/fb/0/missing").await.status, 404);
+      assert_eq!(send_get(&srv, "/bulk/e/200").await.text(), "exact-200");
+      assert_eq!(send_get(&srv, "/bulk/d/200/ok").await.text(), "dyn-200:ok");
+      assert_eq!(send_get(&srv, "/fb/80/hit").await.text(), "fb-80");
+    }
+
+    // 2. Concurrent registration/disposal alongside live multi-worker dispatch.
+    let done = Arc::new(AtomicBool::new(false));
+    let done_w = Arc::clone(&done);
+    let srv_w = srv.clone();
+    let ctx_w = ctx.clone();
+    let mutator = tokio::spawn(async move {
+      for round in 0..40usize {
+        let r = get_sync(&srv_w, &ctx_w, format!("/churn/{round}"), move |_, res| {
+          res.text(format!("r-{round}"));
+          Ok(())
+        });
+        let f = srv_w
+          .prefix_fallback(
+            &ctx_w,
+            format!("/churn-fb/{round}"),
+            async_handler(move |_, res| async move {
+              res.status(200).text(format!("f-{round}"));
+              Ok(())
+            }),
+            RouteOptions::new(),
+          )
+          .unwrap();
+        assert_eq!(send_get(&srv_w, &format!("/churn/{round}")).await.text(), format!("r-{round}"));
+        assert_eq!(send_get(&srv_w, &format!("/churn-fb/{round}/x")).await.text(), format!("f-{round}"));
+        r.dispose();
+        f.dispose();
+        assert_eq!(send_get(&srv_w, &format!("/churn/{round}")).await.status, 404);
+        assert_eq!(send_get(&srv_w, &format!("/churn-fb/{round}/x")).await.status, 404);
+      }
+      done_w.store(true, Ordering::Release);
+    });
+
+    let readers = join_all((0..4).map(|_| {
+      let s = srv.clone();
+      let d = Arc::clone(&done);
+      async move {
+        while !d.load(Ordering::Acquire) {
+          let r = send_get(&s, "/bulk/e/250").await;
+          assert_eq!((r.status, r.text().as_str()), (200, "exact-250"));
+          let fb = send_get(&s, "/fb/99/probe").await;
+          assert_eq!((fb.status, fb.text().as_str()), (200, "fb-99"));
+        }
+      }
+    }));
+
+    let (m_res, _) = tokio::join!(mutator, readers);
+    m_res.unwrap();
+
+    hook.dispose();
+    for h in exact_handles.into_iter().chain(dyn_handles) {
+      h.dispose();
+    }
+    for h in fb_handles {
+      h.dispose();
+    }
+    assert!(srv.routes().is_empty());
+    dispose(&ctx).await;
+  }
 }
