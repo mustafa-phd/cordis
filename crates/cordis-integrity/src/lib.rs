@@ -835,6 +835,9 @@ pub mod ledger {
         }
         prev = e.entry_hash;
       }
+      if self.evicted_count.checked_add(self.entries.len() as u64).is_none() {
+        return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: u64::MAX, actual: self.total_count() });
+      }
       self.verified.store(true, Ordering::Release);
       Ok(())
     }
@@ -870,15 +873,7 @@ pub mod ledger {
   #[cfg(feature = "pqc")]
   impl Serialize for LedgerCheckpoint {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-      #[derive(Serialize)]
-      #[serde(rename = "SignedEnvelope")]
-      struct LedgerCheckpointEnvelope<'a> {
-        version: u16,
-        key_id: &'a Blake3Hash,
-        body: (u64, &'a Blake3Hash),
-        signature: &'a crate::pqc::MlDsa65Signature,
-      }
-      LedgerCheckpointEnvelope { version: self.version, key_id: &self.key_id, body: (self.entry_count, &self.head_hash), signature: &self.signature }.serialize(s)
+      self.as_envelope_ref().serialize(s)
     }
   }
 
@@ -896,14 +891,14 @@ pub mod ledger {
       h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes());
       h.finalize()
     }
-    fn to_envelope(&self) -> crate::pqc::SignedEnvelope<(u64, Blake3Hash)> {
-      crate::pqc::SignedEnvelope { version: self.version, key_id: self.key_id, body: (self.entry_count, self.head_hash), signature: self.signature.clone() }
+    fn as_envelope_ref(&self) -> crate::pqc::SignedEnvelopeRef<'_, (u64, &Blake3Hash)> {
+      crate::pqc::SignedEnvelopeRef { version: self.version, key_id: &self.key_id, body: (self.entry_count, &self.head_hash), signature: &self.signature }
     }
     fn from_envelope(env: crate::pqc::SignedEnvelope<(u64, Blake3Hash)>) -> Self {
       Self { version: env.version, entry_count: env.body.0, head_hash: env.body.1, key_id: env.key_id, signature: env.signature }
     }
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
-      self.to_envelope().to_postcard()
+      self.as_envelope_ref().to_postcard()
     }
     pub fn sidecar_path_for(p: &std::path::Path) -> std::path::PathBuf {
       crate::sidecar_path_for(p, LEDGER_CHECKPOINT_SIDECAR_EXT)
@@ -912,12 +907,12 @@ pub mod ledger {
       crate::pqc::SignedEnvelope::<(u64, Blake3Hash)>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION, "ledger checkpoint").map(Self::from_envelope)
     }
     pub fn verify_signature(&self, pk: &crate::pqc::MlDsa65PublicKey) -> Result<(), IntegrityError> {
-      self.to_envelope().verify_signature(LEDGER_CHECKPOINT_VERSION, pk, |v, key_id, &(n, head)| Self::signing_payload(v, n, &head, key_id), LEDGER_CHECKPOINT_CONTEXT, "ledger checkpoint")
+      self.as_envelope_ref().verify_signature(LEDGER_CHECKPOINT_VERSION, pk, |v, key_id, &(n, head)| Self::signing_payload(v, n, head, key_id), LEDGER_CHECKPOINT_CONTEXT, "ledger checkpoint")
     }
     pub fn verify_signature_with_trust_store(&self, store: &crate::pqc::TrustStore) -> Result<(), IntegrityError> {
       self
-        .to_envelope()
-        .verify_with_trust_store(LEDGER_CHECKPOINT_VERSION, store, |v, key_id, &(n, head)| Self::signing_payload(v, n, &head, key_id), LEDGER_CHECKPOINT_CONTEXT, "ledger checkpoint")
+        .as_envelope_ref()
+        .verify_with_trust_store(LEDGER_CHECKPOINT_VERSION, store, |v, key_id, &(n, head)| Self::signing_payload(v, n, head, key_id), LEDGER_CHECKPOINT_CONTEXT, "ledger checkpoint")
         .map(|_| ())
     }
   }
@@ -984,6 +979,7 @@ pub mod pqc {
   use fips204::traits::{KeyGen, SerDes, Signer, Verifier};
   use serde::de::{self, DeserializeOwned, DeserializeSeed, MapAccess, SeqAccess, Visitor};
   use serde::{Deserialize, Serialize};
+  pub use zeroize::Zeroizing;
   use zeroize::{Zeroize, ZeroizeOnDrop};
 
   use crate::{Blake3Hash, Blake3Hasher, IntegrityError, MAX_ML_DSA_65_CONTEXT_LEN, blake3_hash, map_decode_err, ser_err, to_arr};
@@ -1183,8 +1179,13 @@ pub mod pqc {
       Ok(Self { inner: Some(Box::new(inner)), public })
     }
 
+    pub fn try_to_bytes(&self) -> Result<Zeroizing<[u8; ML_DSA_65_SECRET_KEY_LEN]>, IntegrityError> {
+      Ok(Zeroizing::new(self.inner()?.clone().into_bytes()))
+    }
+
+    #[deprecated(note = "use try_to_bytes")]
     pub fn to_bytes(&self) -> [u8; ML_DSA_65_SECRET_KEY_LEN] {
-      self.inner.as_deref().map_or([0u8; ML_DSA_65_SECRET_KEY_LEN], |sk| sk.clone().into_bytes())
+      self.try_to_bytes().map(|b| *b).unwrap_or([0u8; ML_DSA_65_SECRET_KEY_LEN])
     }
 
     pub fn key_id(&self) -> Blake3Hash {
@@ -1381,6 +1382,49 @@ pub mod pqc {
     }
   }
 
+  /// Borrowed view of a versioned ML-DSA-65 signed envelope for zero-clone serialization and verification.
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+  #[serde(rename = "SignedEnvelope")]
+  pub struct SignedEnvelopeRef<'a, B> {
+    pub version: u16,
+    pub key_id: &'a Blake3Hash,
+    pub body: B,
+    pub signature: &'a MlDsa65Signature,
+  }
+
+  impl<B> SignedEnvelopeRef<'_, B> {
+    pub fn verify_signature(
+      &self, expected_version: u16, pk: &MlDsa65PublicKey, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+    ) -> Result<(), IntegrityError> {
+      if self.version != expected_version {
+        return Err(IntegrityError::Serialization(format!("unsupported {label} version {} (expected {expected_version})", self.version)));
+      }
+      if *self.key_id != pk.key_id() {
+        return Err(IntegrityError::VerificationFailed);
+      }
+      let digest = payload_digest(self.version, self.key_id, &self.body);
+      pk.verify_strict(digest.as_bytes(), self.signature, ctx)
+    }
+
+    pub fn verify_with_trust_store(
+      &self, expected_version: u16, store: &TrustStore, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
+    ) -> Result<Blake3Hash, IntegrityError> {
+      if self.version != expected_version {
+        return Err(IntegrityError::Serialization(format!("unsupported {label} version {} (expected {expected_version})", self.version)));
+      }
+      let pk = store.resolve_key(self.key_id)?;
+      let digest = payload_digest(self.version, self.key_id, &self.body);
+      pk.verify_strict(digest.as_bytes(), self.signature, ctx)?;
+      Ok(*self.key_id)
+    }
+  }
+
+  impl<B: Serialize> SignedEnvelopeRef<'_, B> {
+    pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+      encode_postcard(self).map_err(ser_err)
+    }
+  }
+
   /// Generic versioned ML-DSA-65 signed envelope with pre-allocation version validation.
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
   pub struct SignedEnvelope<B> {
@@ -1459,6 +1503,10 @@ pub mod pqc {
   }
 
   impl<B> SignedEnvelope<B> {
+    pub fn as_ref(&self) -> SignedEnvelopeRef<'_, &B> {
+      SignedEnvelopeRef { version: self.version, key_id: &self.key_id, body: &self.body, signature: &self.signature }
+    }
+
     #[cfg(not(target_arch = "wasm32"))]
     pub fn sign(sk: &MlDsa65SecretKey, version: u16, body: B, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8]) -> Result<Self, IntegrityError> {
       Self::sign_with(sk, version, body, payload_digest, ctx, false)
@@ -1478,26 +1526,13 @@ pub mod pqc {
     pub fn verify_signature(
       &self, expected_version: u16, pk: &MlDsa65PublicKey, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
     ) -> Result<(), IntegrityError> {
-      if self.version != expected_version {
-        return Err(IntegrityError::Serialization(format!("unsupported {label} version {} (expected {expected_version})", self.version)));
-      }
-      if self.key_id != pk.key_id() {
-        return Err(IntegrityError::VerificationFailed);
-      }
-      let digest = payload_digest(self.version, &self.key_id, &self.body);
-      pk.verify_strict(digest.as_bytes(), &self.signature, ctx)
+      self.as_ref().verify_signature(expected_version, pk, |v, k, b| payload_digest(v, k, b), ctx, label)
     }
 
     pub fn verify_with_trust_store(
       &self, expected_version: u16, store: &TrustStore, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
     ) -> Result<Blake3Hash, IntegrityError> {
-      if self.version != expected_version {
-        return Err(IntegrityError::Serialization(format!("unsupported {label} version {} (expected {expected_version})", self.version)));
-      }
-      let pk = store.resolve_key(&self.key_id)?;
-      let digest = payload_digest(self.version, &self.key_id, &self.body);
-      pk.verify_strict(digest.as_bytes(), &self.signature, ctx)?;
-      Ok(self.key_id)
+      self.as_ref().verify_with_trust_store(expected_version, store, |v, k, b| payload_digest(v, k, b), ctx, label)
     }
   }
 
