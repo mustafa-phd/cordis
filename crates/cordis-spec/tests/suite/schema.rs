@@ -232,3 +232,88 @@ fn json_schema_draft_2020_12_emission_all_variants_and_depth_guard() {
   fields.insert("k".to_owned(), Field::new(SchemaType::Boolean, false));
   assert_eq!(SchemaType::Object { fields, strict: false }.name(), "object");
 }
+
+#[test]
+fn concise_schema_builders_field_description_and_object_helpers() {
+  // Field::with_description attaches metadata cleanly.
+  let field = Field::new(SchemaType::string(), true).with_description("Service host");
+  assert_eq!(field.description.as_deref(), Some("Service host"));
+
+  // one_of preserves variant order in validation and JSON Schema emission.
+  let mode = SchemaType::one_of(["fast", "balanced", "strict"]);
+  assert!(mode.validate(&ConfigValue::String("balanced".into())).is_ok());
+  assert!(mode.validate(&ConfigValue::String("unknown".into())).is_err());
+  let mode_js = mode.to_json_schema(None, None);
+  assert_eq!(mode_js.get("enum"), Some(&ConfigValue::Array(vec![ConfigValue::String("fast".into()), ConfigValue::String("balanced".into()), ConfigValue::String("strict".into())])));
+
+  // Open and closed numeric ranges (integer_range & number_range).
+  let int_closed = SchemaType::integer_range(Some(1), Some(10));
+  assert!(int_closed.validate(&ConfigValue::Int(1)).is_ok());
+  assert!(int_closed.validate(&ConfigValue::Int(10)).is_ok());
+  assert!(int_closed.validate(&ConfigValue::Int(0)).is_err());
+  assert!(int_closed.validate(&ConfigValue::Int(11)).is_err());
+  let int_lower = SchemaType::integer_range(Some(0), None);
+  assert!(int_lower.validate(&ConfigValue::Int(i64::MAX)).is_ok());
+  assert!(int_lower.validate(&ConfigValue::Int(-1)).is_err());
+  let int_lower_js = int_lower.to_json_schema(None, None);
+  assert_eq!(int_lower_js.get("minimum"), Some(&ConfigValue::Int(0)));
+  assert_eq!(int_lower_js.get("maximum"), None);
+
+  let num_upper = SchemaType::number_range(None, Some(1.5));
+  assert!(num_upper.validate(&ConfigValue::Float(-100.25)).is_ok());
+  assert!(num_upper.validate(&ConfigValue::Float(1.5)).is_ok());
+  assert!(num_upper.validate(&ConfigValue::Float(1.51)).is_err());
+  let num_upper_js = num_upper.to_json_schema(None, None);
+  assert_eq!(num_upper_js.get("minimum"), None);
+  assert_eq!(num_upper_js.get("maximum"), Some(&ConfigValue::Float(1.5)));
+
+  // SchemaType::optional works both as associated function and method syntax.
+  let opt_a = SchemaType::optional(SchemaType::boolean());
+  let opt_b = SchemaType::boolean().optional();
+  assert_eq!(opt_a, opt_b);
+  assert!(opt_b.validate(&ConfigValue::Null).is_ok());
+  assert!(opt_b.validate(&ConfigValue::Bool(false)).is_ok());
+  assert!(opt_b.validate(&ConfigValue::Int(1)).is_err());
+
+  // map, array, union, required_field, optional_field + chained with_default / with_description.
+  let schema = SchemaType::object()
+    .required_field("name", SchemaType::string())
+    .with_description("Plugin name")
+    .optional_field("enabled", SchemaType::boolean())
+    .with_default(ConfigValue::Bool(true))
+    .with_description("Enable plugin")
+    .optional_field("retries", SchemaType::integer_range(Some(0), Some(5)))
+    .with_default(ConfigValue::Int(2))
+    .optional_field("ratio", SchemaType::number())
+    .optional_field("count", SchemaType::integer())
+    .optional_field("mode", mode)
+    .with_default(ConfigValue::String("balanced".into()))
+    .optional_field("tags", SchemaType::array(SchemaType::string()).max_items(4).build())
+    .optional_field("labels", SchemaType::map(SchemaType::string().optional()))
+    .optional_field("target", SchemaType::union([SchemaType::string(), SchemaType::integer()]))
+    .build();
+
+  let input = ConfigValue::object(vec![
+    ("name".into(), ConfigValue::String("demo".into())),
+    ("labels".into(), ConfigValue::object(vec![("env".into(), ConfigValue::String("prod".into())), ("note".into(), ConfigValue::Null)])),
+    ("target".into(), ConfigValue::Int(42)),
+  ]);
+  assert!(schema.validate(&input).is_ok());
+  let resolved = schema.resolve(&input).unwrap();
+  assert_eq!(resolved.get("enabled"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(resolved.get("retries"), Some(&ConfigValue::Int(2)));
+  assert_eq!(resolved.get("mode"), Some(&ConfigValue::String("balanced".into())));
+
+  // Missing required field fails.
+  assert!(schema.validate(&ConfigValue::object(vec![])).is_err());
+
+  // JSON Schema reflects required_field, optional_field, defaults, descriptions, map, and union.
+  let js = schema.to_json_schema(Some("Demo"), None);
+  assert_eq!(js.get("required"), Some(&ConfigValue::Array(vec![ConfigValue::String("name".into())])));
+  let props = js.get("properties").unwrap();
+  assert_eq!(props.get("name").unwrap().get("description"), Some(&ConfigValue::String("Plugin name".into())));
+  assert_eq!(props.get("enabled").unwrap().get("default"), Some(&ConfigValue::Bool(true)));
+  assert_eq!(props.get("enabled").unwrap().get("description"), Some(&ConfigValue::String("Enable plugin".into())));
+  assert_eq!(props.get("target").unwrap().get("anyOf").unwrap().as_array().unwrap().len(), 2);
+  assert_eq!(props.get("labels").unwrap().get("additionalProperties").unwrap().get("anyOf").unwrap().as_array().unwrap().len(), 2);
+}
