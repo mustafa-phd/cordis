@@ -4,35 +4,15 @@
 mod common;
 
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod build_dev_doctor_presets_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod cli_and_cwd_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod cli_diagnostics_bridges_hmr_tests;
+mod build_dev_and_presets_tests;
 #[cfg(feature = "runtime")]
-mod config_formats_and_overlay_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod consolidation_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod diagnostics_tests;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod env_polyglot_security_tests;
+mod cli_and_scaffold_tests;
+#[cfg(feature = "runtime")]
+mod config_and_diagnostics_tests;
 mod env_tests;
-#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
-mod hmr_integration;
-#[cfg(feature = "runtime")]
-mod include_tests;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod preset_and_guest_decoder_tests;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod runtime_and_dev_tests;
-#[cfg(feature = "runtime")]
-mod scaffold_tests;
-#[cfg(all(unix, feature = "runtime"))]
-mod supervisor_heartbeat_signal_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod wasm_bridges_hardening_tests;
+mod hmr_and_bridges_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod wasm_http_streaming_tests;
+mod runtime_and_supervisor_tests;
 #[cfg(feature = "runtime")]
-mod wasm_tests;
+mod wasm_runtime_and_bridges_tests;

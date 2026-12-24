@@ -40,11 +40,11 @@ name = "cordis"
 path = "src/main.rs"
 required-features = ["builder"]
 [dependencies]
-cordis-fs = { path = "../cordis-fs", default-features = false }
 serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-core = { path = "../cordis-core", optional = true }
+cordis-fs = { path = "../cordis-fs", default-features = false }
 cordis-http = { path = "../cordis-http", optional = true }
 cordis-integrity = { path = "../cordis-integrity", features = ["pqc", "ledger"], optional = true }
 cordis-logger = { path = "../cordis-logger", features = ["json"], optional = true }

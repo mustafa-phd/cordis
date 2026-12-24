@@ -1,7 +1,6 @@
 //! Pure-Rust virtual filesystem core and built-in providers (`local`, `memory`) for Cordis.
 #![forbid(unsafe_code)]
 
-pub mod env;
 #[cfg(any(not(target_arch = "wasm32"), feature = "local"))]
 pub mod local;
 
