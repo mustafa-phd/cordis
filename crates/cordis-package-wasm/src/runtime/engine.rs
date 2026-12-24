@@ -1,0 +1,563 @@
+use super::bindings;
+use super::capability::{CapabilitySource, MAX_HOST_IDENT_BYTES, WasmCapabilitySet};
+use super::handle::{LiveBindings, MAX_GUEST_ERROR_BYTES, PluginPre, WasmPluginHandleSlot, WasmPluginObserver, run_with_timeout, truncate_guest_error, with_active_plugin_fiber};
+use super::rpc::PluginResourceRegistry;
+use super::store::{WasmStoreState, add_host_to_linker};
+#[cfg(feature = "wasi-http")]
+use super::wasi_http;
+use super::wire::SharedWasmEvent;
+use crate::abi::{WasmLogSink, WasmPluginConfig, decode_postcard};
+use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
+use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmResourceLimits};
+use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy};
+use crate::wasm_policy::FORBIDDEN_NATIVE_EXTENSIONS;
+use cordis_core::lock::lock;
+use cordis_core::{Context, CoreError, ErrorEvent, EventKey, FiberErrorReport, Inject};
+use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityLedger};
+use cordis_spec::ConfigValue;
+use std::any::Any;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use tokio::sync::{mpsc, watch};
+use wasmtime::component::{Component as WasmComponent, Linker};
+use wasmtime::{Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, Store, Trap, UpdateDeadline};
+
+const WASM_MAGIC: &[u8] = b"\0asm";
+const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
+const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
+const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";
+
+pub(super) fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
+  if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+    if FORBIDDEN_NATIVE_EXTENSIONS.iter().any(|f| f.strip_prefix('.').is_some_and(|stem| ext.eq_ignore_ascii_case(stem))) {
+      return Err(WasmHostError::NativeAddonForbidden { path: path.to_path_buf() });
+    }
+    if ext.eq_ignore_ascii_case("wasm") {
+      return Ok(());
+    }
+  }
+  Err(WasmHostError::InvalidArtifact { message: format!("expected a .wasm component file, got {}", path.display()) })
+}
+
+pub fn validate_wasm_component_header(path: Option<&Path>, bytes: &[u8]) -> Result<(), WasmHostError> {
+  let label = path.map_or_else(|| "binary".to_owned(), |p| format!("file {}", p.display()));
+  if !bytes.starts_with(WASM_MAGIC) {
+    return Err(WasmHostError::InvalidArtifact { message: format!("{label} does not start with WebAssembly magic header") });
+  }
+  if bytes.len() < 8 {
+    return Err(WasmHostError::InvalidArtifact { message: format!("{label} is truncated ({} bytes; expected at least 8-byte WebAssembly header)", bytes.len()) });
+  }
+  match &bytes[4..8] {
+    WASM_COMPONENT_MODEL_VERSION => Ok(()),
+    WASM_CORE_MODULE_VERSION => Err(WasmHostError::UnsupportedCoreModule { path: path.map(Path::to_path_buf) }),
+    v => Err(WasmHostError::InvalidArtifact { message: format!("{label} has unsupported WebAssembly header version {v:02x?}; expected Component Model header {WASM_COMPONENT_MODEL_VERSION:02x?}") }),
+  }
+}
+
+pub fn validate_fs_root(sub_root: &str) -> Result<String, WasmHostError> {
+  let t = sub_root.trim();
+  if t.is_empty() {
+    return Err(WasmHostError::InvalidManifest("manifest fs_root cannot be empty".into()));
+  }
+  if t.contains("://") {
+    return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} cannot specify a URL scheme; must be relative to workspace root")));
+  }
+  if t.starts_with('/') || t.starts_with('\\') {
+    return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} cannot be an absolute path; must be relative to workspace root")));
+  }
+  if t.contains('\0') || t.split(['/', '\\']).any(|s| s == "..") || (t.len() >= 2 && t.as_bytes()[0].is_ascii_alphabetic() && t.as_bytes()[1] == b':') {
+    return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} contains forbidden path traversal, prefix, or NUL byte")));
+  }
+  if !t.split(['/', '\\']).any(|s| !s.is_empty() && s != ".") {
+    return Err(WasmHostError::CapabilityDenied(format!("fs_root {sub_root:?} cannot be unconfined workspace root `.`; specify a confined subdirectory")));
+  }
+  Ok(t.to_owned())
+}
+
+pub(super) fn default_plugin_name_from_path(path: &Path) -> String {
+  path.file_stem().and_then(|s| s.to_str()).unwrap_or("wasm-plugin").to_owned()
+}
+
+pub(super) fn resolve_manifest_plugin_name(m: &WasmPluginManifest, path: Option<&Path>) -> String {
+  if m.name.trim().is_empty() { path.map_or_else(|| "wasm-plugin".to_owned(), default_plugin_name_from_path) } else { m.name.clone() }
+}
+
+pub(super) fn has_wasm_sig_suffix(path: &Path) -> bool {
+  path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+    let b = n.as_bytes();
+    b.len() >= 9 && b[b.len() - 9..].eq_ignore_ascii_case(b".wasm.sig")
+  })
+}
+
+pub(super) fn record_wasm_ledger_event(ledger: &Mutex<IntegrityLedger>, kind: &str, plugin: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
+  let mut h = Blake3Hasher::new();
+  h.update(WASM_LEDGER_PAYLOAD_DOMAIN).update_len_prefixed(kind.as_bytes()).update_len_prefixed(plugin.as_bytes()).update(digest.as_bytes());
+  match signer {
+    Some(k) => {
+      h.update(&[1u8]).update(k.as_bytes());
+    }
+    None => {
+      h.update(&[0u8]);
+    }
+  }
+  lock(ledger).append(kind, h.finalize());
+}
+
+pub(super) fn report_delivery_error(ctx: &Context, err: &WasmHostError) {
+  let report = FiberErrorReport { fiber: ctx.fiber().clone(), error: CoreError::custom(err.to_string()) };
+  let events = ctx.components().events();
+  if !events.has_hooks(ErrorEvent::NAME) {
+    eprintln!("[cordis-package-wasm] unhandled event delivery error on fiber #{}: {err}", ctx.fiber().id());
+  } else if let Err(le) = events.emit::<ErrorEvent>(&report) {
+    eprintln!("[cordis-package-wasm] error listener failed while reporting fiber #{} error ({err}): {le}", ctx.fiber().id());
+  }
+}
+
+pub(super) fn classify_wasmtime_error(err: &wasmtime::Error, limits: &WasmResourceLimits, stage: WasmLifecycleStage) -> WasmTrapKind {
+  if let Some(trap) = err.downcast_ref::<Trap>().copied().or_else(|| err.chain().find_map(|c| c.downcast_ref::<Trap>().copied())) {
+    return match trap {
+      Trap::OutOfFuel => WasmTrapKind::OutOfFuel {
+        budget: match stage {
+          WasmLifecycleStage::Instantiate | WasmLifecycleStage::Init => limits.effective_init_fuel(),
+          WasmLifecycleStage::Dispose => limits.dispose_fuel,
+          _ => limits.initial_fuel,
+        },
+      },
+      Trap::Interrupt => WasmTrapKind::EpochInterrupted { deadline_ticks: limits.epoch_deadline },
+      Trap::UnreachableCodeReached => WasmTrapKind::Unreachable,
+      other => WasmTrapKind::Other { detail: other.to_string() },
+    };
+  }
+  for cause in err.chain() {
+    let msg = cause.to_string();
+    if ["growing memory", "memory growth", "memory minimum size", "memory limit", "maximum memory size", "exceeds the maximum"].iter().any(|k| msg.contains(k)) {
+      return WasmTrapKind::MemoryLimitExceeded { max_memory_bytes: limits.max_memory_bytes };
+    }
+  }
+  WasmTrapKind::Other { detail: err.root_cause().to_string() }
+}
+
+pub(super) fn contextualize_wasmtime_error(plugin: &str, stage: WasmLifecycleStage, event: Option<&str>, limits: &WasmResourceLimits, err: wasmtime::Error, stderr: Option<String>) -> WasmHostError {
+  let mut ctx = WasmErrorContext::new(plugin, stage).with_trap(classify_wasmtime_error(&err, limits, stage));
+  if let Some(ev) = event {
+    ctx = ctx.with_event(ev);
+  }
+  if let Some(ex) = stderr {
+    ctx = ctx.with_stderr_excerpt(ex);
+  }
+  WasmHostError::Wasmtime(err).with_context(ctx)
+}
+
+pub(super) struct EpochTickerEntry {
+  pub(super) engine: EngineWeak,
+  pub(super) tick_epoch: Arc<AtomicU64>,
+  pub(super) interval: Duration,
+}
+pub(super) struct EpochTickerRegistry {
+  pub(super) entries: HashMap<u64, EpochTickerEntry>,
+  pub(super) heap: BinaryHeap<Reverse<(Instant, u64)>>,
+  pub(super) next_id: u64,
+  pub(super) generation: u64,
+}
+pub(super) struct SharedEpochTicker {
+  pub(super) registry: Mutex<EpochTickerRegistry>,
+  pub(super) notify: Condvar,
+}
+pub(super) static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
+  let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
+  let worker_state = Arc::clone(&state);
+  let _ = std::thread::Builder::new().name("cordis-wasm-epoch-ticker".to_owned()).spawn(move || {
+    let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
+    loop {
+      let (gen_before, earliest) = {
+        let mut guard = lock(&worker_state.registry);
+        let now = Instant::now();
+        while let Some(&Reverse((deadline, _))) = guard.heap.peek() {
+          if deadline > now {
+            break;
+          }
+          let Some(Reverse((_, id))) = guard.heap.pop() else {
+            break;
+          };
+          let upgraded = guard.entries.get(&id).and_then(|entry| entry.engine.upgrade().map(|e| (e, Arc::clone(&entry.tick_epoch), entry.interval)));
+          match upgraded {
+            Some((engine, tick_epoch, interval)) => {
+              to_tick.push((engine, tick_epoch));
+              guard.heap.push(Reverse((now + interval, id)));
+            }
+            None => {
+              guard.entries.remove(&id);
+            }
+          }
+        }
+        let earliest = guard.heap.peek().map(|&Reverse((deadline, _))| deadline);
+        (guard.generation, earliest)
+      };
+      for (engine, tick_epoch) in to_tick.drain(..) {
+        tick_epoch.fetch_add(1, Ordering::Release);
+        engine.increment_epoch();
+      }
+      let guard = lock(&worker_state.registry);
+      if guard.generation != gen_before {
+        continue;
+      }
+      match earliest {
+        None => drop(worker_state.notify.wait(guard)),
+        Some(deadline) => {
+          let now = Instant::now();
+          if deadline > now {
+            drop(worker_state.notify.wait_timeout(guard, deadline.saturating_duration_since(now)));
+          }
+        }
+      }
+    }
+  });
+  state
+});
+
+pub(super) fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) -> Duration {
+  let interval = interval.max(Duration::from_millis(1));
+  let ticker = &*SHARED_EPOCH_TICKER;
+  let mut guard = lock(&ticker.registry);
+  let id = guard.next_id;
+  guard.next_id = guard.next_id.wrapping_add(1);
+  let next_tick = Instant::now() + interval;
+  guard.entries.insert(id, EpochTickerEntry { engine: engine.weak(), tick_epoch, interval });
+  guard.heap.push(Reverse((next_tick, id)));
+  guard.generation = guard.generation.wrapping_add(1);
+  ticker.notify.notify_one();
+  interval
+}
+
+pub(super) fn extract_config_bytes(raw: &Arc<dyn Any + Send + Sync>, max_bytes: usize) -> Result<Vec<u8>, CoreError> {
+  let bytes = if let Some(cfg) = raw.downcast_ref::<WasmPluginConfig>() {
+    cfg.as_bytes().to_vec()
+  } else if let Some(raw_bytes) = raw.downcast_ref::<Vec<u8>>() {
+    raw_bytes.clone()
+  } else if raw.downcast_ref::<()>().is_some() {
+    Vec::new()
+  } else {
+    return Err(CoreError::custom("WASM 1.0.0 plugin config must be WasmPluginConfig, Vec<u8>, or ()"));
+  };
+  if bytes.len() > max_bytes {
+    return Err(CoreError::custom(format!("config payload size {} exceeds maximum allowed {max_bytes} bytes", bytes.len())));
+  }
+  Ok(bytes)
+}
+
+pub(super) fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
+  use wasmtime_wasi::cli::{WasiCli, WasiCliView};
+  use wasmtime_wasi::filesystem::{WasiFilesystem, WasiFilesystemView};
+  use wasmtime_wasi::p2::bindings::{cli, filesystem, random};
+  use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
+  macro_rules! link_wasi {
+    ($ns:ident, $ty:ty, $view:expr; $($iface:ident),+ $(,)?) => {
+      $($ns::$iface::add_to_linker::<WasmStoreState, $ty>(linker, $view)?;)+
+    };
+  }
+  wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
+  #[cfg(feature = "wasi-http")]
+  wasi_http::add_to_linker(linker)?;
+  link_wasi!(random, WasiRandom, WasiRandomView::random; insecure, insecure_seed);
+  link_wasi!(cli, WasiCli, WasiCliView::cli; environment, exit, terminal_input, terminal_output, terminal_stdin, terminal_stdout, terminal_stderr);
+  link_wasi!(filesystem, WasiFilesystem, WasiFilesystemView::filesystem; types, preopens);
+  Ok(())
+}
+
+pub(super) struct BuiltEngineComponents {
+  pub(super) engine: Engine,
+  pub(super) linker: Arc<Linker<WasmStoreState>>,
+  pub(super) tick_epoch: Arc<AtomicU64>,
+  pub(super) epoch_tick_interval: Option<Duration>,
+}
+
+pub(super) fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
+  limits.validate()?;
+  let mut cfg = Config::new();
+  cfg
+    .wasm_component_model(true)
+    .consume_fuel(true)
+    .epoch_interruption(true)
+    .max_wasm_stack(limits.max_wasm_stack_bytes)
+    .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
+  if limits.enable_pooling_allocator {
+    let mut p = PoolingAllocationConfig::default();
+    let tc = limits.pool_total_component_instances.max(1);
+    let mi = u32::try_from(limits.max_instances.max(1)).unwrap_or(u32::MAX);
+    let mm = u32::try_from(limits.max_memories.max(1)).unwrap_or(u32::MAX);
+    let mt = u32::try_from(limits.max_tables.max(1)).unwrap_or(u32::MAX);
+    p.total_component_instances(tc)
+      .total_core_instances(tc.saturating_mul(mi).max(tc))
+      .total_memories(limits.pool_total_memories.max(1))
+      .total_tables(limits.pool_total_tables.max(1))
+      .max_memories_per_component(mm)
+      .max_memories_per_module(mm)
+      .max_tables_per_component(mt)
+      .max_tables_per_module(mt)
+      .max_core_instances_per_component(mi)
+      .max_memory_size(limits.max_memory_bytes)
+      .table_elements(limits.max_table_elements as usize);
+    cfg.memory_reservation(limits.max_memory_bytes.max(64 * 1024) as u64);
+    cfg.allocation_strategy(InstanceAllocationStrategy::Pooling(p));
+  }
+  let engine = Engine::new(&cfg)?;
+  let mut linker = Linker::<WasmStoreState>::new(&engine);
+  add_selective_wasi_to_linker_async(&mut linker)?;
+  add_host_to_linker(&mut linker)?;
+  let tick_epoch = Arc::new(AtomicU64::new(0));
+  let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
+  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval })
+}
+
+pub(super) fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmComponent) -> Result<PluginPre, wasmtime::Error> {
+  if component.get_export_index(None, "cordis:plugin/guest@1.0.0").is_some() {
+    let instance_pre =
+      linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: cordis:plugin@1.0.0 component failed to link against 1.0.0 host imports: {err}")))?;
+    return Ok(PluginPre::CordisPlugin(bindings::PluginPre::new(instance_pre)?));
+  }
+  #[cfg(feature = "wasi-http")]
+  if component.get_export_index(None, "wasi:http/incoming-handler@0.2.0").is_some() {
+    let instance_pre = linker.instantiate_pre(component).map_err(|err| wasmtime::Error::msg(format!("ABI mismatch: wasi:http/proxy@0.2.0 component failed to link against host imports: {err}")))?;
+    return Ok(PluginPre::WasiHttpProxy(wasi_http::ProxyPre::new(instance_pre)?));
+  }
+  Err(wasmtime::Error::msg("ABI mismatch: component must export `cordis:plugin/guest@1.0.0` or `wasi:http/incoming-handler@0.2.0`"))
+}
+
+pub(super) struct LivePluginInstance {
+  pub(super) store: Store<WasmStoreState>,
+  pub(super) bindings: LiveBindings,
+  pub(super) limits: Arc<WasmResourceLimits>,
+  pub(super) tick_epoch: Arc<AtomicU64>,
+  pub(super) deadline_tick: Arc<AtomicU64>,
+  pub(super) invocations: u64,
+  pub(super) last_used_at: tokio::time::Instant,
+  pub(super) disposed: bool,
+}
+
+impl LivePluginInstance {
+  pub(super) fn should_recycle_on_checkin(&self) -> bool {
+    self.limits.max_invocations_per_instance.is_some_and(|max| self.invocations >= max) || self.limits.max_idle_memory_bytes.is_some_and(|max| self.store.data().current_memory_bytes() > max)
+  }
+
+  pub(super) fn is_idle_expired(&self, now: tokio::time::Instant) -> bool {
+    self.limits.idle_ttl.is_some_and(|ttl| now.saturating_duration_since(self.last_used_at) >= ttl)
+  }
+  pub(super) fn arm_epoch_deadline(&mut self) {
+    arm_store_epoch_deadline(&mut self.store, &self.tick_epoch, &self.deadline_tick, self.limits.epoch_deadline);
+  }
+
+  pub(super) fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
+    let fuel = fuel_budget.unwrap_or(u64::MAX);
+    self.store.set_fuel(fuel)?;
+    self.arm_epoch_deadline();
+    self.store.data_mut().set_active_event_hops(hops);
+    self.store.data_mut().reset_host_call_budget(fuel_budget);
+    Ok(fuel)
+  }
+}
+
+pub(super) fn arm_store_epoch_deadline(store: &mut Store<WasmStoreState>, tick_epoch: &AtomicU64, deadline_tick: &AtomicU64, budget: Option<u64>) {
+  deadline_tick.store(budget.map_or(u64::MAX, |t| tick_epoch.load(Ordering::Acquire).saturating_add(t)), Ordering::Release);
+  store.set_epoch_deadline(1);
+}
+
+pub(super) struct ConfiguredStore {
+  pub(super) store: Store<WasmStoreState>,
+  pub(super) deadline_tick: Arc<AtomicU64>,
+}
+
+pub(super) fn set_store_epoch_callback(store: &mut Store<WasmStoreState>, tick_epoch: &Arc<AtomicU64>, deadline_tick: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>) {
+  let (tick_cb, dead_cb, abort_cb) = (Arc::clone(tick_epoch), Arc::clone(deadline_tick), aborted.cloned());
+  store.epoch_deadline_callback(move |_| {
+    if abort_cb.as_ref().is_some_and(|a| a.load(Ordering::Acquire)) {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    let d = dead_cb.load(Ordering::Acquire);
+    if d != u64::MAX && tick_cb.load(Ordering::Acquire) >= d {
+      return Ok(UpdateDeadline::Interrupt);
+    }
+    Ok(UpdateDeadline::Yield(1))
+  });
+}
+
+pub(super) fn configure_store(
+  engine: &Engine, state: WasmStoreState, plugin: &str, limits: &WasmResourceLimits, tick_epoch: &Arc<AtomicU64>, aborted: Option<&Arc<AtomicBool>>,
+) -> Result<ConfiguredStore, WasmHostError> {
+  let mut store = Store::new(engine, state);
+  store.limiter(|s| &mut s.limits);
+  let hostcall_fuel_cap = limits.max_payload_bytes.saturating_add(2 * MAX_HOST_IDENT_BYTES).saturating_add(MAX_GUEST_ERROR_BYTES);
+  store.set_hostcall_fuel(hostcall_fuel_cap);
+  let map_inst = |e| contextualize_wasmtime_error(plugin, WasmLifecycleStage::Instantiate, None, limits, e, None);
+  store.set_fuel(limits.effective_init_fuel().unwrap_or(u64::MAX)).map_err(map_inst)?;
+  let yield_iv = match limits.fuel_async_yield_interval {
+    Some(0) => Some(1),
+    Some(i) => Some(i),
+    None if limits.epoch_tick_interval.is_none() => Some(DEFAULT_FUEL_ASYNC_YIELD_INTERVAL),
+    None => None,
+  };
+  store.fuel_async_yield_interval(yield_iv).map_err(map_inst)?;
+  let deadline_tick = Arc::new(AtomicU64::new(u64::MAX));
+  set_store_epoch_callback(&mut store, tick_epoch, &deadline_tick, aborted);
+  arm_store_epoch_deadline(&mut store, tick_epoch, &deadline_tick, limits.epoch_deadline);
+  Ok(ConfiguredStore { store, deadline_tick })
+}
+
+pub(super) struct ComponentSpec {
+  pub(super) engine: Engine,
+  pub(super) plugin_pre: Arc<PluginPre>,
+  pub(super) plugin_name: Arc<str>,
+  pub(super) inject: Inject,
+  pub(super) limits: Arc<WasmResourceLimits>,
+  pub(super) wasi_policy: WasmWasiPolicy,
+  #[cfg(feature = "wasi-http")]
+  pub(super) wasi_http: wasi_http::WasiHttpHostState,
+  pub(super) fs_root: Option<String>,
+  pub(super) log_sink: Option<WasmLogSink>,
+  pub(super) capabilities: WasmCapabilitySet,
+  pub(super) capability_source: CapabilitySource,
+  pub(super) manifest_schema: Option<Arc<WasmConfigSchema>>,
+  pub(super) observer: Option<WasmPluginObserver>,
+  pub(super) tick_epoch: Arc<AtomicU64>,
+  pub(super) ledger: Arc<Mutex<IntegrityLedger>>,
+  pub(super) digest: Blake3Hash,
+  pub(super) signer: Option<Blake3Hash>,
+}
+
+pub(super) struct InstanceFactory {
+  pub(super) spec: Arc<ComponentSpec>,
+  pub(super) ctx: Context,
+  pub(super) event_tx: mpsc::Sender<SharedWasmEvent>,
+  pub(super) handle_slot: WasmPluginHandleSlot,
+  pub(super) resources: Arc<PluginResourceRegistry>,
+  pub(super) aborted: Arc<AtomicBool>,
+  pub(super) config_bytes: Arc<[u8]>,
+}
+
+pub(super) fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, config_bytes: &[u8]) -> Result<(), WasmHostError> {
+  if config_bytes.is_empty() {
+    schema.validate_config_value(plugin_name, None)
+  } else if let Ok(val) = decode_postcard::<ConfigValue>(config_bytes) {
+    schema.validate_config_value(plugin_name, Some(&val))
+  } else {
+    Err(
+      WasmHostError::InvalidManifest(format!("wasm plugin `{plugin_name}`: config payload could not be decoded as WireConfigValue for config_schema validation"))
+        .with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Init)),
+    )
+  }
+}
+
+impl InstanceFactory {
+  pub(super) async fn instantiate_and_apply(&self) -> Result<LivePluginInstance, WasmHostError> {
+    let spec = &self.spec;
+    let needs_blocking = !spec.wasi_policy.preopened_dirs.is_empty();
+    let (s, ctx, event_tx, handle_slot, resources) = (Arc::clone(spec), self.ctx.clone(), self.event_tx.clone(), self.handle_slot.clone(), Arc::clone(&self.resources));
+    let build_state = move || {
+      let fs_root = s.fs_root.as_deref().map(Arc::from);
+      WasmStoreState::new_with_capabilities(
+        Arc::clone(&s.plugin_name),
+        ctx,
+        s.inject.clone(),
+        Arc::clone(&s.limits),
+        &s.wasi_policy,
+        fs_root,
+        &s.capabilities,
+        s.capability_source,
+        event_tx,
+        s.observer.clone(),
+        Some(handle_slot),
+        resources,
+        s.log_sink.clone(),
+        s.signer.is_some(),
+        #[cfg(feature = "wasi-http")]
+        s.wasi_http.clone(),
+      )
+    };
+    let state = if needs_blocking {
+      tokio::task::spawn_blocking(build_state).await.map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+    } else {
+      build_state()?
+    };
+    let ConfiguredStore { mut store, deadline_tick } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
+    let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
+    let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
+      Ok(Ok(bindings)) => bindings,
+      Ok(Err(e)) => {
+        let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+        return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Instantiate, None, &spec.limits, e, ex));
+      }
+      Err(timeout) => {
+        drop(store);
+        return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Instantiate).with_trap(WasmTrapKind::CallTimedOut { timeout })));
+      }
+    };
+    store.data_mut().reset_host_call_budget(spec.limits.effective_init_fuel());
+    if let LiveBindings::CordisPlugin(ref plugin_bindings) = bindings {
+      let apply_outcome = match (spec.limits.max_call_duration, init_started) {
+        (Some(total), Some(started)) => {
+          let remaining = total.saturating_sub(started.elapsed());
+          if remaining.is_zero() {
+            Err(total)
+          } else {
+            run_with_timeout(Some(remaining), with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes)))
+              .await
+              .map_err(|_| total)
+          }
+        }
+        _ => run_with_timeout(None, with_active_plugin_fiber(self.resources.fiber_id(), plugin_bindings.cordis_plugin_guest().call_apply(&mut store, &self.config_bytes))).await,
+      };
+      match apply_outcome {
+        Ok(Ok(Ok(()))) => {
+          store.data_mut().flush_stdio();
+        }
+        Ok(Ok(Err(msg))) => {
+          store.data_mut().flush_stdio();
+          return Err(WasmHostError::GuestError(truncate_guest_error(msg)).with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init)));
+        }
+        Ok(Err(e)) => {
+          let ex = store.data_mut().flush_stdio_and_take_stderr_excerpt();
+          return Err(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Init, None, &spec.limits, e, ex));
+        }
+        Err(timeout) => {
+          drop(store);
+          return Err(WasmHostError::CallTimedOut { timeout }.with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Init).with_trap(WasmTrapKind::CallTimedOut { timeout })));
+        }
+      }
+    } else {
+      store.data_mut().flush_stdio();
+    }
+    Ok(LivePluginInstance {
+      store,
+      bindings,
+      limits: Arc::clone(&spec.limits),
+      tick_epoch: Arc::clone(&spec.tick_epoch),
+      deadline_tick,
+      invocations: 0,
+      last_used_at: tokio::time::Instant::now(),
+      disposed: false,
+    })
+  }
+}
+
+pub(super) struct PluginInstanceHost {
+  pub(super) slot: tokio::sync::Mutex<Option<LivePluginInstance>>,
+  pub(super) disposing: AtomicBool,
+  pub(super) disposed: AtomicBool,
+  pub(super) dispose_tx: watch::Sender<bool>,
+  pub(super) resources: Arc<PluginResourceRegistry>,
+  pub(super) factory: InstanceFactory,
+}
+
+pub(super) fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Context, err: &WasmHostError) -> bool {
+  if !alive {
+    return false;
+  }
+  if let Some(o) = obs {
+    o.record_error(err);
+  }
+  report_delivery_error(ctx, err);
+  true
+}

@@ -1,0 +1,224 @@
+//! Typed binary `postcard` RPC client wrappers for built-in Cordis host services.
+
+use alloc::{
+  string::{String, ToString},
+  vec::Vec,
+};
+use serde::{Serialize, de::DeserializeOwned};
+
+use crate::decode_str;
+use crate::runtime::{call_raw, register_callback, unregister_callback, with_encoded};
+
+fn with_encoded_str<T: Serialize + ?Sized, R>(value: &T, f: impl FnOnce(&[u8]) -> Result<R, String>) -> Result<R, String> {
+  with_encoded(value, f).map_err(|e| e.to_string())?
+}
+
+fn rpc_raw<Req: Serialize + ?Sized>(service: &str, method: &str, req: &Req) -> Result<Vec<u8>, String> {
+  with_encoded_str(req, |payload| call_raw(service, method, payload))
+}
+
+fn rpc<Req: Serialize + ?Sized, Res: DeserializeOwned>(service: &str, method: &str, req: &Req) -> Result<Res, String> {
+  decode_str(&rpc_raw(service, method, req)?)
+}
+
+fn register_and_bind(reg: Result<u64, String>, bind: impl FnOnce()) -> Result<u64, String> {
+  let id = reg?;
+  bind();
+  Ok(id)
+}
+
+fn unregister_and_unbind(unreg: Result<bool, String>, service: &str, event_name: &str) -> Result<bool, String> {
+  let removed = unreg?;
+  if removed {
+    unregister_callback(service, event_name);
+  }
+  Ok(removed)
+}
+
+macro_rules! rpc_fns {
+  ($service:expr; $($rest:tt)*) => { rpc_fns!(@item $service; $($rest)*); };
+  (@item $service:expr;) => {};
+  (@item $service:expr; $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => (); $($rest:tt)*) => {
+    pub fn $name($($arg: $ty),*) -> Result<(), String> { rpc_raw($service, $method, $req).map(|_| ()) }
+    rpc_fns!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:ty : $field:ident -> $out:ty; $($rest:tt)*) => {
+    pub fn $name($($arg: $ty),*) -> Result<$out, String> { rpc::<_, $res>($service, $method, $req).map(|r| r.$field) }
+    rpc_fns!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; $name:ident ($($arg:ident : $ty:ty),* $(,)?) => $method:literal, $req:expr => $res:ty; $($rest:tt)*) => {
+    pub fn $name($($arg: $ty),*) -> Result<$res, String> { rpc($service, $method, $req) }
+    rpc_fns!(@item $service; $($rest)*);
+  };
+}
+
+macro_rules! callback_wrappers {
+  ($service:expr; $($rest:tt)*) => { callback_wrappers!(@item $service; $($rest)*); };
+  (@item $service:expr;) => {};
+  (@item $service:expr; on $name:ident ($req:ty) -> $res:ty; $($rest:tt)*) => {
+    pub fn $name<F: FnMut($req) -> Result<$res, String> + Send + 'static>(event_name: &str, handler: F) { register_callback($service, event_name, handler); }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; on $name:ident ($a:ty, $b:ty) -> $res:ty; $($rest:tt)*) => {
+    pub fn $name<F: FnMut($a, $b) -> Result<$res, String> + Send + 'static>(event_name: &str, mut handler: F) { register_callback($service, event_name, move |(a, b): ($a, $b)| handler(a, b)); }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; off $name:ident; $($rest:tt)*) => {
+    pub fn $name(event_name: &str) -> bool { unregister_callback($service, event_name) }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; fixed $on:ident / $off:ident : $method:expr, ($req:ty) -> $res:ty; $($rest:tt)*) => {
+    pub fn $on<F: FnMut($req) -> Result<$res, String> + Send + 'static>(handler: F) { register_callback($service, $method, handler); }
+    pub fn $off() -> bool { unregister_callback($service, $method) }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; unbind $name:ident ($id:ident) => $unreg:ident; $($rest:tt)*) => {
+    pub fn $name($id: u64, event_name: &str) -> Result<bool, String> { unregister_and_unbind($unreg($id), $service, event_name) }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+  (@item $service:expr; bind $name:ident ($($arg:ident : $ty:ty),* ; $ev:ident : impl AsRef<str> $(, $tail:ident : $tail_ty:ty)*) : ($($req:ty),+) -> $res:ty => $reg:expr, $on:ident; $($rest:tt)*) => {
+    pub fn $name<F: FnMut($($req),+) -> Result<$res, String> + Send + 'static>($($arg: $ty,)* $ev: impl AsRef<str>, $($tail: $tail_ty,)* handler: F) -> Result<u64, String> {
+      let $ev = $ev.as_ref();
+      register_and_bind($reg, || $on($ev, handler))
+    }
+    callback_wrappers!(@item $service; $($rest)*);
+  };
+}
+
+pub mod http;
+pub mod kv;
+pub mod logger;
+
+/// Sandboxed virtual filesystem RPC client (`service = "fs"`).
+pub mod fs {
+  use super::*;
+  use crate::fs::{
+    DirEntry, ReadDirResponse, ReadFileRangeResponse, ReadFileResponse, Stats, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkResponse, WriteStreamFinishRequest,
+    WriteStreamOpenResponse,
+  };
+  use crate::services::SERVICE_FS;
+  rpc_fns! { SERVICE_FS;
+    read_file(path: impl AsRef<str>) => "read_file", &(path.as_ref(),) => ReadFileResponse : data -> Vec<u8>;
+    read_file_range(path: impl AsRef<str>, offset: u64, length: u32) => "read_file_range", &(path.as_ref(), offset, length) => ReadFileRangeResponse;
+    write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), data.as_ref()) => ();
+    write_stream_open(path: impl AsRef<str>) => "write_stream_open", &(path.as_ref(),) => WriteStreamOpenResponse : stream_id -> u64;
+    write_stream_chunk(stream_id: u64, chunk: impl AsRef<[u8]>) => "write_stream_chunk", &(stream_id, chunk.as_ref()) => WriteStreamChunkResponse : written -> u32;
+    write_stream_finish(stream_id: u64) => "write_stream_finish", &WriteStreamFinishRequest { stream_id } => ();
+    write_stream_abort(stream_id: u64) => "write_stream_abort", &WriteStreamAbortRequest { stream_id } => WriteStreamAbortResponse : aborted -> bool;
+    stat(path: impl AsRef<str>) => "stat", &(path.as_ref(),) => Stats;
+    read_dir(path: impl AsRef<str>) => "read_dir", &(path.as_ref(),) => ReadDirResponse : entries -> Vec<DirEntry>;
+    mkdir(path: impl AsRef<str>, recursive: bool) => "mkdir", &(path.as_ref(), recursive) => ();
+    remove(path: impl AsRef<str>, recursive: bool, force: bool) => "remove", &(path.as_ref(), recursive, force) => ();
+    rename(from: impl AsRef<str>, to: impl AsRef<str>) => "rename", &(from.as_ref(), to.as_ref()) => ();
+  }
+}
+
+/// Scoped timer RPC client (`service = "timer"`).
+pub mod timer {
+  use super::*;
+  use crate::services::SERVICE_TIMER;
+  use crate::services::timer::*;
+  rpc_fns! { SERVICE_TIMER;
+    schedule(req: &ScheduleTimerRequest) => "schedule", req => ScheduleTimerResponse : timer_id -> u64;
+    cancel(timer_id: u64) => "cancel", &CancelTimerRequest { timer_id } => CancelTimerResponse : cancelled -> bool;
+    schedule_cron(req: &ScheduleCronRequest) => "schedule_cron", req => ScheduleTimerResponse : timer_id -> u64;
+    schedule_named(req: &ScheduleNamedTimerRequest) => "schedule_named", req => ScheduleTimerResponse : timer_id -> u64;
+    cancel_named(name: impl AsRef<str>) => "cancel_named", &(name.as_ref(),) => CancelTimerResponse : cancelled -> bool;
+    pause_named(name: impl AsRef<str>) => "pause_named", &(name.as_ref(),) => PauseNamedTimerResponse : paused -> bool;
+    resume_named(name: impl AsRef<str>) => "resume_named", &(name.as_ref(),) => ResumeNamedTimerResponse : resumed -> bool;
+    get_named(name: impl AsRef<str>) => "get_named", &(name.as_ref(),) => GetNamedTimerResponse : info -> Option<NamedTimerInfo>;
+    list_named() => "list_named", &() => ListNamedTimersResponse : timers -> Vec<NamedTimerInfo>;
+  }
+  fn schedule_borrowed(delay_ms: u64, event_name: &str, payload: &[u8], repeat: bool) -> Result<u64, String> {
+    rpc::<_, ScheduleTimerResponse>(SERVICE_TIMER, "schedule", &(delay_ms, event_name, payload, repeat)).map(|r| r.timer_id)
+  }
+  /// Schedules a one-shot timer emitting `event_name` with raw `payload` after `delay_ms`.
+  pub fn after(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
+    schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), false)
+  }
+  /// Schedules a repeating interval timer emitting `event_name` with raw `payload` every `delay_ms`.
+  pub fn every(delay_ms: u64, event_name: impl AsRef<str>, payload: impl AsRef<[u8]>) -> Result<u64, String> {
+    schedule_borrowed(delay_ms, event_name.as_ref(), payload.as_ref(), true)
+  }
+  /// Schedules a one-shot timer emitting `event_name` with a `postcard`-encoded `payload` after `delay_ms`.
+  pub fn after_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
+    with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, false))
+  }
+  /// Schedules a repeating interval timer emitting `event_name` with a `postcard`-encoded `payload` every `delay_ms`.
+  pub fn every_typed<T: Serialize + ?Sized>(delay_ms: u64, event_name: impl AsRef<str>, payload: &T) -> Result<u64, String> {
+    with_encoded_str(payload, |bytes| schedule_borrowed(delay_ms, event_name.as_ref(), bytes, true))
+  }
+}
+
+macro_rules! kv_str_rpc_mod {
+  ($mod_name:ident, $svc:ident, $get_res:ty, $list_res:ty) => {
+    pub mod $mod_name {
+      use super::*;
+      use crate::services::$svc;
+      rpc_fns! { $svc;
+        get(key: impl AsRef<str>) => "get", &(key.as_ref(),) => $get_res : value -> Option<String>;
+        list() => "list_keys", &() => $list_res : keys -> Vec<String>;
+      }
+    }
+  };
+}
+kv_str_rpc_mod!(env, SERVICE_ENV, crate::services::env::EnvGetResponse, crate::services::env::EnvListResponse);
+kv_str_rpc_mod!(variables, SERVICE_VARIABLES, crate::services::variables::VariableGetResponse, crate::services::variables::VariableListKeysResponse);
+
+/// HTTP server route registration RPC client (`service = "server"`).
+pub mod server {
+  use super::*;
+  use crate::services::SERVICE_SERVER;
+  use crate::services::server::*;
+  pub const METHOD_STREAM_CHUNK: &str = "stream_chunk";
+  pub const METHOD_STREAM_CLOSE: &str = "stream_close";
+  rpc_fns! { SERVICE_SERVER;
+    register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_inbound_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_inbound_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    register_duplex_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_duplex_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
+    request_body_read(stream_id: u64, max_bytes: Option<u32>) => "request_body_read", &HttpRequestBodyReadRequest { stream_id, max_bytes } => HttpRequestBodyReadResponse;
+    request_body_close(stream_id: u64) => "request_body_close", &HttpRequestBodyCloseRequest { stream_id } => HttpRequestBodyCloseResponse : closed -> bool;
+    unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
+  }
+  callback_wrappers! { SERVICE_SERVER;
+    on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope;
+    on on_streaming_route(HttpRequestEnvelope) -> HttpStreamRouteResponse;
+    on on_inbound_streaming_route(HttpStreamingRequestEnvelope) -> HttpResponseEnvelope;
+    on on_duplex_streaming_route(HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse;
+    off off_route;
+    fixed on_stream_chunk / off_stream_chunk: METHOD_STREAM_CHUNK, (HttpStreamChunkRequest) -> HttpStreamChunkResponse;
+    fixed on_stream_close / off_stream_close: METHOD_STREAM_CLOSE, (HttpStreamRouteCloseRequest) -> HttpStreamRouteCloseResponse;
+    bind register_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpResponseEnvelope => register_route(method, path, event_name), on_route;
+    bind register_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpRequestEnvelope) -> HttpStreamRouteResponse => register_streaming_route(method, path, event_name), on_streaming_route;
+    bind register_inbound_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpStreamingRequestEnvelope) -> HttpResponseEnvelope => register_inbound_streaming_route(method, path, event_name), on_inbound_streaming_route;
+    bind register_duplex_streaming_route_handler(method: impl AsRef<str>, path: impl AsRef<str>; event_name: impl AsRef<str>): (HttpStreamingRequestEnvelope) -> HttpStreamRouteResponse => register_duplex_streaming_route(method, path, event_name), on_duplex_streaming_route;
+    unbind unregister_route_handler(route_id) => unregister_route;
+  }
+}
+
+/// Server-side rendering RPC client (`service = "ssr"`).
+#[cfg(feature = "ssr")]
+pub mod ssr {
+  use super::*;
+  use crate::services::SERVICE_SSR;
+  use crate::services::ssr::*;
+  rpc_fns! { SERVICE_SSR;
+    register_head_hook(event_name: impl AsRef<str>, priority: i32) => "register_head_hook", &(event_name.as_ref(), priority) => RegisterHeadHookResponse : hook_id -> u64;
+    unregister_head_hook(hook_id: u64) => "unregister_head_hook", &UnregisterHeadHookRequest { hook_id } => UnregisterHeadHookResponse : removed -> bool;
+    register_slot_provider(slot_name: impl AsRef<str>, source: SlotProviderSource, priority: i32) => "register_slot_provider", &(slot_name.as_ref(), &source, priority) => RegisterSlotProviderResponse : slot_id -> u64;
+    unregister_slot_provider(slot_id: u64) => "unregister_slot_provider", &UnregisterSlotProviderRequest { slot_id } => UnregisterSlotProviderResponse : removed -> bool;
+    render_fragment(req: &RenderFragmentRequest) => "render_fragment", req => RenderFragmentResponse;
+    render_template(req: &RenderTemplateRequest) => "render_template", req => RenderTemplateResponse;
+  }
+  callback_wrappers! { SERVICE_SSR;
+    on on_head_hook(String, String) -> Vec<HeadElement>;
+    off off_head_hook;
+    on on_slot_provider(String, Vec<u8>) -> String;
+    off off_slot_provider;
+    bind register_head_hook_handler(; event_name: impl AsRef<str>, priority: i32): (String, String) -> Vec<HeadElement> => register_head_hook(event_name, priority), on_head_hook;
+    unbind unregister_head_hook_handler(hook_id) => unregister_head_hook;
+    bind register_slot_provider_handler(slot_name: impl AsRef<str>; event_name: impl AsRef<str>, priority: i32): (String, Vec<u8>) -> String => register_slot_provider(slot_name, SlotProviderSource::Event(event_name.to_string()), priority), on_slot_provider;
+    unbind unregister_slot_provider_handler(slot_id) => unregister_slot_provider;
+  }
+}

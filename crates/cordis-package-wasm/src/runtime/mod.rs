@@ -1,0 +1,35 @@
+mod capability;
+mod engine;
+mod handle;
+mod loader;
+mod rpc;
+mod store;
+#[cfg(feature = "wasi-http")]
+mod wasi_http;
+mod wire;
+
+mod bindings {
+  wasmtime::component::bindgen!({
+    path: "wit/plugin.wit",
+    world: "plugin",
+    imports: { default: async },
+    exports: { default: async },
+  });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum WasmComponentWorld {
+  CordisPlugin,
+  #[cfg(feature = "wasi-http")]
+  WasiHttpProxy,
+}
+
+pub use capability::{CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, format_capability_denial, format_capability_denial_with_source};
+pub use engine::{validate_fs_root, validate_wasm_component_header};
+pub use handle::{CompiledWasmPlugin, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginMetricsSnapshot, WasmPluginObserver};
+pub use loader::{CompileOptions, ComponentOptions, WasmPluginLoader, WasmSource};
+pub use rpc::{WasmRpcCallerContext, WasmRpcService};
+pub use store::WasmStoreState;
+#[cfg(feature = "wasi-http")]
+pub use wasi_http::{WasiHttpIncomingRequestData, WasiHttpOutgoingResponseData};
+pub use wire::{WasmEvent, Wire};

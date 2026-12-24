@@ -1,0 +1,241 @@
+use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
+use crate::error::WasmHostError;
+#[cfg(not(target_arch = "wasm32"))]
+use cordis_integrity::MlDsa65SecretKey;
+use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
+pub use cordis_integrity::{SignedEnvelope, TrustStore};
+use cordis_spec::ConfigValue;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::path::{Path, PathBuf};
+
+pub const WASM_SIGNATURE_ENVELOPE_VERSION: u16 = 1;
+pub const WASM_SIGNATURE_CONTEXT: &[u8] = b"cordis:wasm:plugin:v1";
+pub const WASM_SIGNATURE_SIDECAR_EXT: &str = "sig";
+const SIGNING_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:sig-envelope:v1\0";
+const MANIFEST_DIGEST_DOMAIN: &[u8] = b"cordis:wasm:manifest-digest:v1\0";
+
+fn sig_err(e: impl std::fmt::Display) -> WasmHostError {
+  WasmHostError::InvalidSignatureEnvelope { reason: e.to_string() }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum WasmTrustPolicy {
+  #[default]
+  Strict,
+  AllowUnsigned,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VerifiedWasmArtifact {
+  pub digest: Blake3Hash,
+  pub signer_key_id: Option<Blake3Hash>,
+}
+
+/// Unified signed envelope body binding the WASM artifact BLAKE3 digest, optional plugin name,
+/// optional canonical manifest digest, and optional `[not_before, expires_at]` UNIX-second validity window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WasmArtifactSignatureBody {
+  pub artifact_digest: Blake3Hash,
+  pub plugin_name: Option<String>,
+  pub manifest_digest: Option<Blake3Hash>,
+  #[serde(default)]
+  pub not_before: Option<u64>,
+  #[serde(default)]
+  pub expires_at: Option<u64>,
+}
+
+pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
+
+fn hash_canonical_postcard<T: Serialize>(domain: &[u8], value: &T) -> Blake3Hash {
+  let mut h = Blake3Hasher::new();
+  h.update(domain);
+  let _ = h.update_postcard(value);
+  h.finalize()
+}
+
+#[derive(Serialize)]
+enum CanonicalConfigValue<'a> {
+  Null,
+  Bool(bool),
+  Int(i64),
+  Float(u64),
+  String(&'a str),
+  Array(Vec<CanonicalConfigValue<'a>>),
+  Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>),
+}
+
+impl<'a> CanonicalConfigValue<'a> {
+  fn from_value(v: &'a ConfigValue) -> Self {
+    match v {
+      ConfigValue::Null => Self::Null,
+      ConfigValue::Bool(b) => Self::Bool(*b),
+      ConfigValue::Int(i) => Self::Int(*i),
+      ConfigValue::Float(f) => {
+        let bits = if *f == 0.0 {
+          0.0f64.to_bits()
+        } else if f.is_nan() {
+          f64::NAN.to_bits()
+        } else {
+          f.to_bits()
+        };
+        Self::Float(bits)
+      }
+      ConfigValue::String(s) => Self::String(s),
+      ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
+      ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
+    }
+  }
+}
+
+type CanonicalSchemaField<'a> = (&'a str, bool, bool, Option<CanonicalConfigValue<'a>>);
+
+#[derive(Serialize)]
+struct CanonicalManifest<'a> {
+  name: &'a str,
+  sets: [BTreeSet<&'a str>; 7],
+  fs_root: Option<&'a str>,
+  profile: Option<&'a str>,
+  limits: Option<&'a WasmManifestLimits>,
+  wasi: Option<&'a WasmWasiPolicy>,
+  config_schema: Option<(bool, BTreeMap<&'a str, CanonicalSchemaField<'a>>)>,
+}
+
+fn sorted_set(set: &HashSet<String>) -> BTreeSet<&str> {
+  set.iter().map(String::as_str).collect()
+}
+
+/// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
+/// (excluding `signature` and `expected_blake3`).
+pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
+  let canonical = CanonicalManifest {
+    name: &m.name,
+    sets: [
+      sorted_set(&m.inject),
+      sorted_set(&m.allowed_events),
+      sorted_set(&m.allowed_outbound_hosts),
+      sorted_set(&m.allowed_env),
+      sorted_set(&m.allowed_kv_stores),
+      sorted_set(&m.allowed_variables),
+      sorted_set(&m.allowed_provides),
+    ],
+    fs_root: m.fs_root.as_deref(),
+    profile: m.profile.map(|p| p.as_str()),
+    limits: m.limits.as_ref(),
+    wasi: m.wasi.as_ref(),
+    config_schema: m.config_schema.as_ref().map(|s| {
+      let fields = s.fields.iter().map(|(k, f)| (k.as_str(), (f.field_type.as_str(), f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))).collect();
+      (s.strict, fields)
+    }),
+  };
+  hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &canonical)
+}
+
+pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash {
+  hash_canonical_postcard(
+    SIGNING_PAYLOAD_DOMAIN,
+    &(v, key_id.as_bytes(), body.artifact_digest.as_bytes(), body.plugin_name.as_deref(), body.manifest_digest.as_ref().map(Blake3Hash::as_bytes), body.not_before, body.expires_at),
+  )
+}
+
+fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), WasmHostError> {
+  if let (Some(nb), Some(exp)) = (not_before, expires_at)
+    && nb > exp
+  {
+    return Err(sig_err(format!("inverted signature validity window: not_before ({nb}) > expires_at ({exp})")));
+  }
+  Ok(())
+}
+
+fn current_unix_secs() -> Result<u64, WasmHostError> {
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    std::time::SystemTime::now()
+      .duration_since(std::time::UNIX_EPOCH)
+      .map(|d| d.as_secs())
+      .map_err(|e| sig_err(format!("system clock is before UNIX epoch; cannot verify signature validity window: {e}")))
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    Err(sig_err("system clock is unavailable on wasm32; pass an explicit timestamp via verify_wasm_envelope_with_digest_at"))
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+  let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None };
+  SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, false).map_err(sig_err)
+}
+
+pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> {
+  env.to_postcard().map_err(sig_err)
+}
+
+pub fn decode_wasm_envelope(bytes: &[u8]) -> Result<WasmSignedEnvelope, WasmHostError> {
+  let env = WasmSignedEnvelope::from_postcard(bytes, WASM_SIGNATURE_ENVELOPE_VERSION, "signature envelope").map_err(sig_err)?;
+  validate_validity_window(env.body.not_before, env.body.expires_at)?;
+  Ok(env)
+}
+
+pub fn wasm_signature_sidecar_path(wasm_path: &Path) -> PathBuf {
+  sidecar_path_for(wasm_path, WASM_SIGNATURE_SIDECAR_EXT)
+}
+
+pub fn verify_wasm_envelope(
+  store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, current_unix_secs()?)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn verify_wasm_envelope_with_digest(
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
+}
+
+pub fn verify_wasm_envelope_with_digest_at(
+  store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
+) -> Result<VerifiedWasmArtifact, WasmHostError> {
+  if env.version != WASM_SIGNATURE_ENVELOPE_VERSION {
+    return Err(sig_err(format!("unsupported signature envelope version {} (expected {WASM_SIGNATURE_ENVELOPE_VERSION})", env.version)));
+  }
+  validate_validity_window(env.body.not_before, env.body.expires_at)?;
+  if actual != env.body.artifact_digest {
+    return Err(WasmHostError::DigestMismatch { expected: env.body.artifact_digest, actual });
+  }
+  env.verify_with_trust_store_at(WASM_SIGNATURE_ENVELOPE_VERSION, store, now_unix_secs, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, "signature envelope").map_err(|err| match err {
+    IntegrityError::RevokedKey(key_id) => WasmHostError::RevokedKey { key_id },
+    IntegrityError::UntrustedKey(key_id) => WasmHostError::UntrustedKey { key_id },
+    IntegrityError::NotYetValid { key_id, not_before, now } => WasmHostError::SignatureNotYetValid { key_id, not_before, now },
+    IntegrityError::Expired { key_id, expires_at, now } => WasmHostError::SignatureExpired { key_id, expires_at, now },
+    IntegrityError::VerificationFailed => WasmHostError::InvalidSignature { key_id: env.key_id },
+    other => sig_err(other),
+  })?;
+  if let Some(not_before) = env.body.not_before
+    && now_unix_secs < not_before
+  {
+    return Err(WasmHostError::SignatureNotYetValid { key_id: env.key_id, not_before, now: now_unix_secs });
+  }
+  if let Some(expires_at) = env.body.expires_at
+    && now_unix_secs > expires_at
+  {
+    return Err(WasmHostError::SignatureExpired { key_id: env.key_id, expires_at, now: now_unix_secs });
+  }
+  if let Some(exp) = expected_name
+    && env.body.plugin_name.as_deref() != Some(exp)
+  {
+    return Err(WasmHostError::PluginNameMismatch { expected: exp.to_owned(), actual: env.body.plugin_name.clone() });
+  }
+  if let Some(manifest) = expected_manifest {
+    let actual_md = manifest_canonical_digest(manifest);
+    if env.body.manifest_digest != Some(actual_md) {
+      return Err(WasmHostError::IntegrityMismatch {
+        plugin_name: expected_name.unwrap_or(&manifest.name).to_owned(),
+        reason: "signature envelope manifest_digest does not match canonical manifest".into(),
+      });
+    }
+  }
+  Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
+}

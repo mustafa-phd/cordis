@@ -1,0 +1,299 @@
+use crate::error::WasmHostError;
+use serde::{Deserialize, Serialize};
+use std::str::FromStr;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WasmResourceProfile {
+  #[default]
+  Minimal,
+  Standard,
+  Polyglot,
+}
+impl WasmResourceProfile {
+  pub fn parse(raw: &str) -> Option<Self> {
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("minimal") {
+      Some(Self::Minimal)
+    } else if trimmed.eq_ignore_ascii_case("standard") {
+      Some(Self::Standard)
+    } else if trimmed.eq_ignore_ascii_case("polyglot") {
+      Some(Self::Polyglot)
+    } else {
+      None
+    }
+  }
+  pub const fn as_str(self) -> &'static str {
+    match self {
+      Self::Minimal => "minimal",
+      Self::Standard => "standard",
+      Self::Polyglot => "polyglot",
+    }
+  }
+}
+impl std::fmt::Display for WasmResourceProfile {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    f.write_str(self.as_str())
+  }
+}
+impl FromStr for WasmResourceProfile {
+  type Err = WasmHostError;
+  fn from_str(s: &str) -> Result<Self, Self::Err> {
+    Self::parse(s).ok_or_else(|| WasmHostError::InvalidManifest(format!("unknown wasm resource profile {:?} (expected one of: minimal, standard, polyglot)", s.trim())))
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+mod native {
+  use super::WasmResourceProfile;
+  use crate::error::WasmHostError;
+  use std::time::Duration;
+  use wasmtime::{StoreLimits, StoreLimitsBuilder};
+
+  pub const DEFAULT_EVENT_QUEUE_CAPACITY: usize = 256;
+  pub const DEFAULT_MAX_WASM_STACK_BYTES: usize = 512 * 1024;
+  pub const DEFAULT_MAX_WASM_MODULE_BYTES: usize = 32 * 1024 * 1024;
+  pub const POLYGLOT_MAX_WASM_MODULE_BYTES: usize = 64 * 1024 * 1024;
+  pub const DEFAULT_MAX_SIGNATURE_BYTES: usize = 64 * 1024;
+  pub const DEFAULT_MAX_PAYLOAD_BYTES: usize = 1024 * 1024;
+  pub const DEFAULT_MAX_STDIO_BYTES: usize = 16 * 1024;
+  pub const DEFAULT_MAX_STDIO_LINE_BYTES: usize = 4 * 1024;
+  pub const DEFAULT_MAX_WASI_ENV_ENTRIES: usize = 64;
+  pub const DEFAULT_MAX_WASI_ARGS: usize = 64;
+  pub const DEFAULT_MAX_SUBSCRIPTIONS: usize = 256;
+  pub const DEFAULT_MAX_PROVIDED_SERVICES: usize = 16;
+  pub const DEFAULT_MAX_EVENT_HOPS: u8 = 8;
+  pub const DEFAULT_MAX_ROUTES_PER_PLUGIN: usize = 64;
+  pub const DEFAULT_MAX_GLOBAL_ROUTES: usize = 1024;
+  pub const DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN: usize = 64;
+  pub const DEFAULT_MAX_ACTIVE_TIMERS: usize = 64;
+  pub const DEFAULT_MIN_TIMER_INTERVAL_MS: u64 = 10;
+  pub const DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS: u64 = 60_000;
+  pub const DEFAULT_MAX_OPEN_HTTP_STREAMS: usize = 16;
+  pub const DEFAULT_MAX_INBOUND_STREAM_BYTES: usize = 64 * 1024 * 1024;
+  pub const DEFAULT_MAX_CACHED_COMPONENTS: usize = 64;
+  pub const DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES: u32 = 128;
+  pub const DEFAULT_POOL_TOTAL_MEMORIES: u32 = 256;
+  pub const DEFAULT_POOL_TOTAL_TABLES: u32 = 256;
+  pub const DEFAULT_EPOCH_TICK_INTERVAL: Duration = Duration::from_millis(50);
+  pub const DEFAULT_EPOCH_DEADLINE: u64 = 100;
+  pub const DEFAULT_MAX_CALL_DURATION: Duration = Duration::from_secs(30);
+  pub const DEFAULT_FUEL_ASYNC_YIELD_INTERVAL: u64 = 20_000;
+  pub const DEFAULT_MINIMAL_MAX_HOST_CALLS: u32 = 256;
+  pub const DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
+  pub const DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096;
+  pub const DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000;
+
+  #[derive(Debug, Clone, PartialEq, Eq)]
+  pub struct WasmResourceLimits {
+    pub max_memory_bytes: usize,
+    pub max_wasm_stack_bytes: usize,
+    pub max_wasm_module_bytes: usize,
+    pub max_signature_bytes: usize,
+    pub max_payload_bytes: usize,
+    pub max_stdio_bytes: usize,
+    pub max_stdio_line_bytes: usize,
+    pub max_stdio_buffer_bytes: usize,
+    pub max_wasi_env_entries: usize,
+    pub max_wasi_args: usize,
+    pub wasi_allow_stdout: bool,
+    pub wasi_allow_stderr: bool,
+    pub wasi_allow_env: bool,
+    pub wasi_allow_args: bool,
+    pub wasi_allow_wall_clock: bool,
+    pub wasi_allow_monotonic_clock: bool,
+    pub max_subscriptions: usize,
+    pub max_provided_services: usize,
+    pub max_event_hops: u8,
+    pub max_routes_per_plugin: usize,
+    pub max_head_hooks_per_plugin: usize,
+    pub max_active_timers: usize,
+    pub min_timer_interval_ms: u64,
+    pub max_outbound_http_timeout_ms: u64,
+    pub max_open_http_streams: usize,
+    pub max_inbound_stream_bytes: usize,
+    pub event_queue_capacity: usize,
+    pub max_cached_components: usize,
+    pub max_concurrent_instances: usize,
+    pub prewarm_instances: usize,
+    pub min_idle_instances: usize,
+    pub enable_pooling_allocator: bool,
+    pub pool_total_component_instances: u32,
+    pub pool_total_memories: u32,
+    pub pool_total_tables: u32,
+    pub max_table_elements: u32,
+    pub max_instances: usize,
+    pub max_tables: usize,
+    pub max_memories: usize,
+    pub init_fuel: Option<u64>,
+    pub initial_fuel: Option<u64>,
+    pub dispose_fuel: Option<u64>,
+    pub epoch_deadline: Option<u64>,
+    pub epoch_tick_interval: Option<Duration>,
+    pub max_call_duration: Option<Duration>,
+    pub fuel_async_yield_interval: Option<u64>,
+    pub max_host_calls: Option<u32>,
+    pub host_call_fuel_cost: Option<u64>,
+    pub max_invocations_per_instance: Option<u64>,
+    pub max_idle_memory_bytes: Option<usize>,
+    pub idle_ttl: Option<Duration>,
+  }
+  impl Default for WasmResourceLimits {
+    fn default() -> Self {
+      Self::from_profile(WasmResourceProfile::Minimal)
+    }
+  }
+  impl WasmResourceLimits {
+    pub fn from_profile(profile: WasmResourceProfile) -> Self {
+      let (mem, stack, module, elems, inst, tbls, mems, init_f, run_f, host_calls) = match profile {
+        WasmResourceProfile::Minimal => {
+          (16 << 20, DEFAULT_MAX_WASM_STACK_BYTES, DEFAULT_MAX_WASM_MODULE_BYTES, 10_000, 10, 10, 2, Some(10_000_000), Some(10_000_000), Some(DEFAULT_MINIMAL_MAX_HOST_CALLS))
+        }
+        WasmResourceProfile::Standard => (64 << 20, 1 << 20, DEFAULT_MAX_WASM_MODULE_BYTES, 50_000, 32, 32, 4, Some(100_000_000), Some(10_000_000), Some(DEFAULT_STANDARD_MAX_HOST_CALLS)),
+        WasmResourceProfile::Polyglot => (256 << 20, 2 << 20, POLYGLOT_MAX_WASM_MODULE_BYTES, 200_000, 64, 64, 8, Some(500_000_000), Some(25_000_000), Some(DEFAULT_POLYGLOT_MAX_HOST_CALLS)),
+      };
+      Self {
+        max_memory_bytes: mem,
+        max_wasm_stack_bytes: stack,
+        max_wasm_module_bytes: module,
+        max_signature_bytes: DEFAULT_MAX_SIGNATURE_BYTES,
+        max_payload_bytes: DEFAULT_MAX_PAYLOAD_BYTES,
+        max_stdio_bytes: DEFAULT_MAX_STDIO_BYTES,
+        max_stdio_line_bytes: DEFAULT_MAX_STDIO_LINE_BYTES,
+        max_stdio_buffer_bytes: DEFAULT_MAX_STDIO_BYTES,
+        max_wasi_env_entries: DEFAULT_MAX_WASI_ENV_ENTRIES,
+        max_wasi_args: DEFAULT_MAX_WASI_ARGS,
+        wasi_allow_stdout: false,
+        wasi_allow_stderr: false,
+        wasi_allow_env: false,
+        wasi_allow_args: false,
+        wasi_allow_wall_clock: false,
+        wasi_allow_monotonic_clock: false,
+        max_subscriptions: DEFAULT_MAX_SUBSCRIPTIONS,
+        max_provided_services: DEFAULT_MAX_PROVIDED_SERVICES,
+        max_event_hops: DEFAULT_MAX_EVENT_HOPS,
+        max_routes_per_plugin: DEFAULT_MAX_ROUTES_PER_PLUGIN,
+        max_head_hooks_per_plugin: DEFAULT_MAX_HEAD_HOOKS_PER_PLUGIN,
+        max_active_timers: DEFAULT_MAX_ACTIVE_TIMERS,
+        min_timer_interval_ms: DEFAULT_MIN_TIMER_INTERVAL_MS,
+        max_outbound_http_timeout_ms: DEFAULT_MAX_OUTBOUND_HTTP_TIMEOUT_MS,
+        max_open_http_streams: DEFAULT_MAX_OPEN_HTTP_STREAMS,
+        max_inbound_stream_bytes: DEFAULT_MAX_INBOUND_STREAM_BYTES,
+        event_queue_capacity: DEFAULT_EVENT_QUEUE_CAPACITY,
+        max_cached_components: DEFAULT_MAX_CACHED_COMPONENTS,
+        max_concurrent_instances: 1,
+        prewarm_instances: 1,
+        min_idle_instances: 1,
+        enable_pooling_allocator: true,
+        pool_total_component_instances: DEFAULT_POOL_TOTAL_COMPONENT_INSTANCES,
+        pool_total_memories: DEFAULT_POOL_TOTAL_MEMORIES,
+        pool_total_tables: DEFAULT_POOL_TOTAL_TABLES,
+        max_table_elements: elems,
+        max_instances: inst,
+        max_tables: tbls,
+        max_memories: mems,
+        init_fuel: init_f,
+        initial_fuel: run_f,
+        dispose_fuel: Some(1_000_000),
+        epoch_deadline: Some(DEFAULT_EPOCH_DEADLINE),
+        epoch_tick_interval: Some(DEFAULT_EPOCH_TICK_INTERVAL),
+        max_call_duration: Some(DEFAULT_MAX_CALL_DURATION),
+        fuel_async_yield_interval: None,
+        max_host_calls: host_calls,
+        host_call_fuel_cost: Some(DEFAULT_HOST_CALL_FUEL_COST),
+        max_invocations_per_instance: None,
+        max_idle_memory_bytes: None,
+        idle_ttl: None,
+      }
+    }
+    pub const fn effective_init_fuel(&self) -> Option<u64> {
+      match self.init_fuel {
+        Some(f) => Some(f),
+        None => self.initial_fuel,
+      }
+    }
+    pub fn validate(&self) -> Result<(), WasmHostError> {
+      for (bad, name) in [
+        (self.epoch_tick_interval == Some(Duration::ZERO), "epoch_tick_interval"),
+        (self.max_invocations_per_instance == Some(0), "max_invocations_per_instance"),
+        (self.max_idle_memory_bytes == Some(0), "max_idle_memory_bytes"),
+        (self.idle_ttl == Some(Duration::ZERO), "idle_ttl"),
+      ] {
+        if bad {
+          return Err(WasmHostError::InvalidManifest(format!("{name} must be greater than zero")));
+        }
+      }
+      Ok(())
+    }
+    pub fn build_store_limits(&self) -> StoreLimits {
+      StoreLimitsBuilder::new()
+        .memory_size(self.max_memory_bytes)
+        .table_elements(self.max_table_elements as usize)
+        .instances(self.max_instances)
+        .tables(self.max_tables)
+        .memories(self.max_memories)
+        .trap_on_grow_failure(true)
+        .build()
+    }
+    pub fn effective_max_stdio_buffer_bytes(&self) -> usize {
+      self.max_stdio_bytes.min(self.max_stdio_buffer_bytes)
+    }
+    pub fn effective_max_stdio_line_bytes(&self) -> usize {
+      self.max_stdio_line_bytes.min(self.effective_max_stdio_buffer_bytes())
+    }
+    pub fn clamp_to(&self, c: &Self) -> Self {
+      let mut o = c.clone();
+      macro_rules! cf {
+        (min $($f:ident),+ $(,)?) => { $(o.$f = self.$f.min(c.$f);)+ };
+        (and $($f:ident),+ $(,)?) => { $(o.$f = self.$f && c.$f;)+ };
+        (opt_min $($f:ident),+ $(,)?) => { $(o.$f = clamp_opt(self.$f, c.$f, Ord::min);)+ };
+      }
+      cf!(
+        min
+        max_memory_bytes, max_payload_bytes, max_stdio_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_wasi_env_entries, max_wasi_args, max_subscriptions, max_provided_services,
+        max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers, max_outbound_http_timeout_ms, max_open_http_streams, max_inbound_stream_bytes, event_queue_capacity,
+        max_table_elements, max_instances, max_tables, max_memories,
+      );
+      cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
+      o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
+      o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
+      cf!(opt_min initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl);
+      o.host_call_fuel_cost = clamp_opt(self.host_call_fuel_cost, c.host_call_fuel_cost, Ord::max);
+      o
+    }
+    pub fn apply_manifest_limits(&self, o: &crate::manifest::WasmManifestLimits) -> Result<Self, WasmHostError> {
+      self.apply_manifest_profile_and_limits(None, Some(o))
+    }
+    pub fn apply_manifest_profile_and_limits(&self, profile: Option<WasmResourceProfile>, overrides: Option<&crate::manifest::WasmManifestLimits>) -> Result<Self, WasmHostError> {
+      let mut m = profile.map_or_else(|| self.clone(), Self::from_profile);
+      if let Some(o) = overrides {
+        o.validate()?;
+        macro_rules! set {
+          ($($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = v; })+ };
+          (opt $($f:ident),+ $(,)?) => { $(if let Some(v) = o.$f { m.$f = Some(v); })+ };
+        }
+        set!(
+          max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_subscriptions, max_provided_services, max_event_hops, max_routes_per_plugin, max_head_hooks_per_plugin, max_active_timers,
+          min_timer_interval_ms, event_queue_capacity, max_table_elements, max_instances, max_tables, max_memories
+        );
+        if let Some(v) = o.max_stdio_buffer_bytes {
+          m.max_stdio_buffer_bytes = v;
+          m.max_stdio_bytes = m.max_stdio_bytes.min(v);
+        }
+        set!(opt init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes);
+        if let Some(ms) = o.idle_ttl_ms {
+          m.idle_ttl = Some(Duration::from_millis(ms));
+        }
+      }
+      Ok(m.clamp_to(self))
+    }
+  }
+  fn clamp_opt<T: Ord>(a: Option<T>, b: Option<T>, f: fn(T, T) -> T) -> Option<T> {
+    match (a, b) {
+      (Some(x), Some(y)) => Some(f(x, y)),
+      (x, y) => x.or(y),
+    }
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+pub use native::*;
