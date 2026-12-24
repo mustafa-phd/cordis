@@ -2380,3 +2380,233 @@ fn ledger_entry_serde_json_round_trip_bounds_and_field_errors() {
   let dup_err = serde_json::from_str::<LedgerEntry>(&dup_json).expect_err("duplicate field must fail");
   assert!(dup_err.to_string().contains("duplicate field") && dup_err.to_string().contains("seq"), "unexpected error: {dup_err}");
 }
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_key_validity_windows_boundaries_errors_and_revocation() {
+  let kp_bounded = MlDsa65Keypair::from_seed(&[0xa1u8; ML_DSA_65_SEED_LEN]);
+  let kp_point = MlDsa65Keypair::from_seed(&[0xa2u8; ML_DSA_65_SEED_LEN]);
+  let kp_not_before_only = MlDsa65Keypair::from_seed(&[0xa3u8; ML_DSA_65_SEED_LEN]);
+  let kp_expires_only = MlDsa65Keypair::from_seed(&[0xa4u8; ML_DSA_65_SEED_LEN]);
+  let kp_unbounded = MlDsa65Keypair::from_seed(&[0xa5u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0xa6u8; ML_DSA_65_SEED_LEN]);
+
+  let mut store = TrustStore::new();
+  let id_bounded = store.insert_with_window(kp_bounded.public_key().clone(), Some(1_000), Some(2_000)).unwrap();
+  let id_point = store.insert_with_window(kp_point.public_key().clone(), Some(1_500), Some(1_500)).unwrap();
+  let id_nb = store.insert_with_window(kp_not_before_only.public_key().clone(), Some(500), None).unwrap();
+  let id_exp = store.insert_with_window(kp_expires_only.public_key().clone(), None, Some(3_000)).unwrap();
+  let id_unbounded = store.insert(kp_unbounded.public_key().clone()).unwrap();
+  let id_unknown = kp_unknown.public_key().key_id();
+
+  // Exact inclusive boundaries [1_000, 2_000] and interior timestamp succeed.
+  assert_eq!(store.resolve_key_at(&id_bounded, 1_000).unwrap(), kp_bounded.public_key());
+  assert_eq!(store.resolve_key_at(&id_bounded, 1_500).unwrap(), kp_bounded.public_key());
+  assert_eq!(store.resolve_key_at(&id_bounded, 2_000).unwrap(), kp_bounded.public_key());
+
+  // Before not_before -> NotYetValid with Display containing key_id, not_before, and now.
+  let err_before = store.resolve_key_at(&id_bounded, 999).unwrap_err();
+  assert_eq!(err_before, IntegrityError::NotYetValid { key_id: id_bounded, not_before: 1_000, now: 999 });
+  let msg_before = err_before.to_string();
+  assert!(msg_before.contains(&id_bounded.to_string()), "missing key_id: {msg_before}");
+  assert!(msg_before.contains("1000"), "missing not_before: {msg_before}");
+  assert!(msg_before.contains("999"), "missing now: {msg_before}");
+
+  // After expires_at -> Expired with Display containing key_id, expires_at, and now.
+  let err_after = store.resolve_key_at(&id_bounded, 2_001).unwrap_err();
+  assert_eq!(err_after, IntegrityError::Expired { key_id: id_bounded, expires_at: 2_000, now: 2_001 });
+  let msg_after = err_after.to_string();
+  assert!(msg_after.contains(&id_bounded.to_string()), "missing key_id: {msg_after}");
+  assert!(msg_after.contains("2000"), "missing expires_at: {msg_after}");
+  assert!(msg_after.contains("2001"), "missing now: {msg_after}");
+
+  // Single-instant inclusive window [1_500, 1_500].
+  assert_eq!(store.resolve_key_at(&id_point, 1_500).unwrap(), kp_point.public_key());
+  assert_eq!(store.resolve_key_at(&id_point, 1_499), Err(IntegrityError::NotYetValid { key_id: id_point, not_before: 1_500, now: 1_499 }));
+  assert_eq!(store.resolve_key_at(&id_point, 1_501), Err(IntegrityError::Expired { key_id: id_point, expires_at: 1_500, now: 1_501 }));
+
+  // Open-ended bounds and unbounded insert().
+  assert_eq!(store.resolve_key_at(&id_nb, 499), Err(IntegrityError::NotYetValid { key_id: id_nb, not_before: 500, now: 499 }));
+  assert_eq!(store.resolve_key_at(&id_nb, 500).unwrap(), kp_not_before_only.public_key());
+  assert_eq!(store.resolve_key_at(&id_nb, u64::MAX).unwrap(), kp_not_before_only.public_key());
+  assert_eq!(store.resolve_key_at(&id_exp, 0).unwrap(), kp_expires_only.public_key());
+  assert_eq!(store.resolve_key_at(&id_exp, 3_000).unwrap(), kp_expires_only.public_key());
+  assert_eq!(store.resolve_key_at(&id_exp, 3_001), Err(IntegrityError::Expired { key_id: id_exp, expires_at: 3_000, now: 3_001 }));
+  assert_eq!(store.resolve_key_at(&id_unbounded, 0).unwrap(), kp_unbounded.public_key());
+  assert_eq!(store.resolve_key_at(&id_unbounded, u64::MAX).unwrap(), kp_unbounded.public_key());
+
+  // Non-time-checked resolve_key still succeeds regardless of window bounds.
+  assert_eq!(store.resolve_key(&id_bounded).unwrap(), kp_bounded.public_key());
+
+  // Unknown key -> UntrustedKey; revoked key -> RevokedKey (even outside its former window).
+  assert_eq!(store.resolve_key_at(&id_unknown, 1_500), Err(IntegrityError::UntrustedKey(id_unknown)));
+  assert!(store.revoke(id_bounded));
+  assert_eq!(store.resolve_key_at(&id_bounded, 1_500), Err(IntegrityError::RevokedKey(id_bounded)));
+  assert_eq!(store.resolve_key_at(&id_bounded, 999), Err(IntegrityError::RevokedKey(id_bounded)));
+  assert_eq!(store.resolve_key_at(&id_bounded, 2_001), Err(IntegrityError::RevokedKey(id_bounded)));
+
+  // Inverted window rejected on insert_with_window without mutating the store.
+  assert!(matches!(store.insert_with_window(kp_unknown.public_key().clone(), Some(2_001), Some(2_000)), Err(IntegrityError::InvalidKey(_))));
+  assert!(!store.contains(&id_unknown));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn signed_envelope_verify_with_trust_store_at_enforces_validity_windows() {
+  let kp_active = MlDsa65Keypair::from_seed(&[0xb1u8; ML_DSA_65_SEED_LEN]);
+  let kp_unknown = MlDsa65Keypair::from_seed(&[0xb2u8; ML_DSA_65_SEED_LEN]);
+  let env_ctx = b"cordis:test:windowed-envelope:v1";
+  let env_digest = |v: u16, k: &Blake3Hash, body: &String| {
+    let mut h = Blake3Hasher::new();
+    h.update(b"cordis:test:windowed-envelope:v1\0").update(&v.to_le_bytes()).update(k.as_bytes()).update_len_prefixed(body.as_bytes());
+    h.finalize()
+  };
+
+  let mut store = TrustStore::new();
+  let id_active = store.insert_with_window(kp_active.public_key().clone(), Some(10_000), Some(20_000)).unwrap();
+  let env = SignedEnvelope::sign_deterministic(kp_active.secret_key(), 1, "release-artifact".to_owned(), env_digest, env_ctx).unwrap();
+  let env_ref = SignedEnvelopeRef { version: env.version, key_id: &env.key_id, body: &env.body, signature: &env.signature };
+
+  // Active window and inclusive boundaries succeed for both SignedEnvelope and SignedEnvelopeRef.
+  for now in [10_000, 15_000, 20_000] {
+    assert_eq!(env.verify_with_trust_store_at(1, &store, now, env_digest, env_ctx, "test envelope"), Ok(id_active));
+    assert_eq!(env_ref.verify_with_trust_store_at(1, &store, now, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"), Ok(id_active));
+  }
+
+  // Before not_before -> NotYetValid.
+  assert_eq!(env.verify_with_trust_store_at(1, &store, 9_999, env_digest, env_ctx, "test envelope"), Err(IntegrityError::NotYetValid { key_id: id_active, not_before: 10_000, now: 9_999 }));
+  assert_eq!(
+    env_ref.verify_with_trust_store_at(1, &store, 9_999, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"),
+    Err(IntegrityError::NotYetValid { key_id: id_active, not_before: 10_000, now: 9_999 })
+  );
+
+  // After expires_at -> Expired.
+  assert_eq!(env.verify_with_trust_store_at(1, &store, 20_001, env_digest, env_ctx, "test envelope"), Err(IntegrityError::Expired { key_id: id_active, expires_at: 20_000, now: 20_001 }));
+  assert_eq!(
+    env_ref.verify_with_trust_store_at(1, &store, 20_001, |v, k, b| env_digest(v, k, b), env_ctx, "test envelope"),
+    Err(IntegrityError::Expired { key_id: id_active, expires_at: 20_000, now: 20_001 })
+  );
+
+  // Tampered signature still fails inside the active window.
+  let mut bad_sig_env = env.clone();
+  let mut sig_bytes = *bad_sig_env.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  bad_sig_env.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  assert_eq!(bad_sig_env.verify_with_trust_store_at(1, &store, 15_000, env_digest, env_ctx, "test envelope"), Err(IntegrityError::VerificationFailed));
+
+  // Unknown key fails with UntrustedKey.
+  let unknown_env = SignedEnvelope::sign_deterministic(kp_unknown.secret_key(), 1, "release-artifact".to_owned(), env_digest, env_ctx).unwrap();
+  assert_eq!(unknown_env.verify_with_trust_store_at(1, &store, 15_000, env_digest, env_ctx, "test envelope"), Err(IntegrityError::UntrustedKey(kp_unknown.public_key().key_id())));
+
+  // Revoking the key rejects verification with RevokedKey.
+  store.revoke(id_active);
+  assert_eq!(env.verify_with_trust_store_at(1, &store, 15_000, env_digest, env_ctx, "test envelope"), Err(IntegrityError::RevokedKey(id_active)));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_digest_and_postcard_window_roundtrip_and_legacy_compat() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0xc1u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0xc2u8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0xc3u8; ML_DSA_65_SEED_LEN]);
+  let id1 = kp1.public_key().key_id();
+  let id2 = kp2.public_key().key_id();
+  let id3 = kp3.public_key().key_id();
+  let domain = b"cordis:test:trust-digest:v1\0";
+
+  // 1. TrustStore::digest is sensitive to validity windows and insertion-order independent.
+  let mut s_none = TrustStore::new();
+  s_none.insert(kp1.public_key().clone()).unwrap();
+  let mut s_zero = TrustStore::new();
+  s_zero.insert_with_window(kp1.public_key().clone(), Some(0), None).unwrap();
+  let mut s_nb = TrustStore::new();
+  s_nb.insert_with_window(kp1.public_key().clone(), Some(100), None).unwrap();
+  let mut s_exp = TrustStore::new();
+  s_exp.insert_with_window(kp1.public_key().clone(), None, Some(100)).unwrap();
+  let mut s_both = TrustStore::new();
+  s_both.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
+
+  let digests = [s_none.digest(domain), s_zero.digest(domain), s_nb.digest(domain), s_exp.digest(domain), s_both.digest(domain)];
+  for i in 0..digests.len() {
+    for j in (i + 1)..digests.len() {
+      assert_ne!(digests[i], digests[j], "digest collision between variant {i} and {j}");
+    }
+  }
+
+  // Canonical serialization & digest are insertion-order independent with windows.
+  let mut s_ab = TrustStore::new();
+  s_ab.insert_with_window(kp1.public_key().clone(), Some(100), Some(500)).unwrap();
+  s_ab.insert_with_window(kp2.public_key().clone(), Some(200), None).unwrap();
+  s_ab.revoke(id3);
+
+  let mut s_ba = TrustStore::new();
+  s_ba.revoke(id3);
+  s_ba.insert_with_window(kp2.public_key().clone(), Some(200), None).unwrap();
+  s_ba.insert_with_window(kp1.public_key().clone(), Some(100), Some(500)).unwrap();
+
+  assert_eq!(s_ab.digest(domain), s_ba.digest(domain));
+  let wire = s_ab.to_postcard().unwrap();
+  assert_eq!(wire, s_ba.to_postcard().unwrap());
+
+  // 2. Windowed bundle round-trips through from_postcard preserving windows and revocations.
+  let restored = TrustStore::from_postcard(&wire).expect("decode windowed trust store");
+  assert_eq!(restored, s_ab);
+  assert_eq!(restored.digest(domain), s_ab.digest(domain));
+  assert_eq!(restored.resolve_key_at(&id1, 99), Err(IntegrityError::NotYetValid { key_id: id1, not_before: 100, now: 99 }));
+  assert!(restored.resolve_key_at(&id1, 100).is_ok());
+  assert!(restored.resolve_key_at(&id1, 500).is_ok());
+  assert_eq!(restored.resolve_key_at(&id1, 501), Err(IntegrityError::Expired { key_id: id1, expires_at: 500, now: 501 }));
+  assert_eq!(restored.resolve_key_at(&id2, 199), Err(IntegrityError::NotYetValid { key_id: id2, not_before: 200, now: 199 }));
+  assert!(restored.resolve_key_at(&id2, u64::MAX).is_ok());
+  assert_eq!(restored.resolve_key_at(&id3, 300), Err(IntegrityError::RevokedKey(id3)));
+
+  // 3. Merging stores preserves validity windows.
+  let mut merged = TrustStore::new();
+  merged.try_extend_from(restored.clone()).unwrap();
+  assert_eq!(merged, restored);
+  let mut merged_infallible = TrustStore::new();
+  merged_infallible.extend_from(restored);
+  assert_eq!(merged_infallible, s_ab);
+
+  // 4. Inverted window and mismatched window counts in postcard wire payload are rejected on both from_postcard and Deserialize.
+  let inverted_wire = encode_postcard(&(vec![kp1.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(500u64), Some(499u64))])).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&inverted_wire), Err(IntegrityError::InvalidKey(_))));
+  assert!(decode_postcard::<TrustStore>(&inverted_wire).is_err());
+
+  let mismatched_windows_wire = encode_postcard(&(vec![kp1.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new())).unwrap();
+  assert!(matches!(TrustStore::from_postcard(&mismatched_windows_wire), Err(IntegrityError::Serialization(_))));
+  assert!(decode_postcard::<TrustStore>(&mismatched_windows_wire).is_err());
+
+  // 5. Backward-compatible decoding of legacy 2-tuple (Vec<MlDsa65PublicKey>, Vec<Blake3Hash>).
+  // Single key + 1 revocation (including a hash whose leading bytes could look like Option tags).
+  let legacy_single = encode_postcard(&(vec![kp1.public_key().clone()], vec![id3])).unwrap();
+  let decoded_single = TrustStore::from_postcard(&legacy_single).expect("decode legacy 1-key bundle");
+  assert!(decoded_single.contains(&id1));
+  assert!(decoded_single.is_revoked(&id3));
+  assert!(decoded_single.resolve_key_at(&id1, 0).is_ok());
+  assert!(decoded_single.resolve_key_at(&id1, u64::MAX).is_ok());
+  assert_eq!(decoded_single.digest(domain), {
+    let mut expected = TrustStore::new();
+    expected.insert(kp1.public_key().clone()).unwrap();
+    expected.revoke(id3);
+    expected.digest(domain)
+  });
+
+  // Multiple keys + revocations in legacy 2-tuple format.
+  let legacy_multi = encode_postcard(&(vec![kp1.public_key().clone(), kp2.public_key().clone()], vec![id3])).unwrap();
+  let decoded_multi = TrustStore::from_postcard(&legacy_multi).expect("decode legacy multi-key bundle");
+  assert!(decoded_multi.contains(&id1));
+  assert!(decoded_multi.contains(&id2));
+  assert!(decoded_multi.is_revoked(&id3));
+  assert!(decoded_multi.resolve_key_at(&id1, 0).is_ok());
+  assert!(decoded_multi.resolve_key_at(&id2, u64::MAX).is_ok());
+
+  // Legacy 1-key bundle exceeding revocation cap still returns LimitExceeded.
+  let over_revoked_count = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1;
+  let over_revoked: Vec<Blake3Hash> = (0..over_revoked_count as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let legacy_over_revoked = encode_postcard(&(vec![kp1.public_key().clone()], &over_revoked)).unwrap();
+  assert_eq!(
+    TrustStore::from_postcard(&legacy_over_revoked),
+    Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count })
+  );
+}
