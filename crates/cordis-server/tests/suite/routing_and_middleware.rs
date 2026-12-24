@@ -119,24 +119,15 @@ mod routing_and_core {
     let hold_task = tokio::spawn(async move { send_get(&srv_hold, "/hold").await });
     started.notified().await;
 
-    let srv_close = server.clone();
-    let close_task = tokio::spawn(async move { srv_close.close().await });
-    let closed = tokio::time::timeout(std::time::Duration::from_secs(2), async {
-      loop {
-        tokio::task::yield_now().await;
-        let resp = send_get(&server, "/wasm-typed/x").await;
-        if resp.status == 503 {
-          return resp;
-        }
-      }
-    })
-    .await
-    .expect("server entered closing 503 state");
+    let mut close_fut = std::pin::pin!(server.close());
+    let first_poll = futures_util::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(close_fut.as_mut(), cx))).await;
+    assert!(first_poll.is_pending(), "close must wait for in-flight /hold request");
+    let closed = send_get(&server, "/wasm-typed/x").await;
     assert_eq!(closed.status, 503);
 
     release.notify_one();
     assert_eq!(hold_task.await.unwrap().status, 200);
-    close_task.await.unwrap();
+    close_fut.await;
     dispose(&ctx).await;
   }
 
@@ -2639,37 +2630,39 @@ mod middleware_and_security {
     let (ctx2, srv2) = start_with(|c| {
       c.workers = Some(1);
       c.max_connections = 1;
+      c.compression = cordis_server::CompressionConfig::disabled();
     })
     .await;
-    let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
-    let (e_h, r_h) = (Arc::clone(&entered), Arc::clone(&release));
-    srv2
-      .get_async(&ctx2, "/hold", move |_, res| {
-        let (e, r) = (Arc::clone(&e_h), Arc::clone(&r_h));
-        async move {
-          e.notify_one();
-          r.notified().await;
-          res.text("held-ok");
-          Ok(())
-        }
-      })
-      .unwrap();
-    text_route(&srv2, &ctx2, "GET", "/fast", "fast-ok");
+    let fast_entered = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let fast_flag = Arc::clone(&fast_entered);
+    text_route(&srv2, &ctx2, "GET", "/probe", "probe-ok");
+    get_sync(&srv2, &ctx2, "/fast", move |_, res| {
+      fast_flag.store(true, Ordering::SeqCst);
+      res.text("fast-ok");
+      Ok(())
+    });
 
-    let hold_srv = srv2.clone();
-    let hold_task = tokio::spawn(async move { send_get(&hold_srv, "/hold").await });
-    tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("first entered");
+    let probe_req = format!("GET /probe HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv2.port());
+    let mut first = crate::common::connect_loopback(srv2.port()).await;
+    first.write_all(probe_req.as_bytes()).await.unwrap();
+    let p1 = read_keep_alive_response(&mut first).await;
+    assert_eq!((p1.0, p1.1.as_slice()), (200, b"probe-ok".as_slice()));
 
+    // Open a second connection while `first` holds the single max_connections=1 slot, then perform
+    // another keep-alive round-trip on `first` to deterministically prove the worker stays on `first`
+    // without accepting `second`.
     let mut second = open_raw_get(&srv2, "/fast").await;
-    assert!(tokio::time::timeout(Duration::from_millis(250), second.read(&mut [0u8; 64])).await.is_err());
+    first.write_all(probe_req.as_bytes()).await.unwrap();
+    let p2 = read_keep_alive_response(&mut first).await;
+    assert_eq!((p2.0, p2.1.as_slice()), (200, b"probe-ok".as_slice()));
+    assert!(!fast_entered.load(Ordering::SeqCst), "/fast must not run while max_connections=1 slot is held");
+    assert!(matches!(second.try_read(&mut [0u8; 64]), Err(e) if e.kind() == std::io::ErrorKind::WouldBlock));
 
-    release.notify_one();
-    let hold_resp = hold_task.await.unwrap();
-    assert_eq!((hold_resp.status, hold_resp.text().as_str()), (200, "held-ok"));
+    drop(first);
     let mut rest = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut rest)).await.expect("second completes").unwrap();
     let st = String::from_utf8_lossy(&rest);
-    assert!(st.starts_with("HTTP/1.1 200") && st.ends_with("fast-ok"));
+    assert!(st.starts_with("HTTP/1.1 200") && st.ends_with("fast-ok") && fast_entered.load(Ordering::SeqCst));
     dispose(&ctx2).await;
   }
 
@@ -3495,56 +3488,98 @@ mod middleware_and_security {
   }
 
   #[cfg(feature = "rate-limit")]
+  fn find_same_shard_keys(store: &cordis_server::rate_limit::RateLimitStore, seed: &str, count: usize, max: u64, window: Duration, mut t: std::time::Instant) -> (Vec<String>, std::time::Instant) {
+    let mut found = Vec::with_capacity(count);
+    let mut idx = 0usize;
+    while found.len() < count {
+      t += window;
+      for _ in 0..max {
+        assert!(store.check_at(seed, t).allowed);
+      }
+      assert!(!store.check_at(seed, t).allowed);
+      loop {
+        let cand = format!("probe-{idx}");
+        idx += 1;
+        for _ in 0..max {
+          let _ = store.check_at(&cand, t);
+        }
+        if store.check_at(seed, t).allowed {
+          found.push(cand);
+          break;
+        }
+      }
+    }
+    (found, t + window * 2)
+  }
+
+  #[cfg(feature = "rate-limit")]
   #[tokio::test]
   async fn rate_limit_o1_by_exp_out_of_order_throttled_and_16_shard_saturation() {
     use cordis_server::rate_limit::{RateLimitConfig, RateLimitStore};
     use std::time::Instant;
 
-    // Out-of-order throttling: earlier-created key A throttled AFTER later-created key B must still
-    // be expired first via `by_exp` when its window elapses, preserving unexpired throttled key B.
-    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 16, ..RateLimitConfig::default() });
-    let t0 = Instant::now();
-    // Saturate all 16 shards (cap=1 per shard) or place keys deterministically across shards:
-    // Use cap=2 per shard (max_keys=32) and find two keys hashing to the same shard by probing.
+    let win = Duration::from_millis(40);
+
+    // 1. Out-of-order throttling in the SAME shard (cap=2 per shard):
+    //    earlier-created key A throttled AFTER later-created key B must still expire first via `by_exp`,
+    //    reclaiming A's slot so unexpired throttled key B is preserved when C enters the same shard.
     let small = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 32, ..RateLimitConfig::default() });
-    let t1 = t0 + Duration::from_millis(10);
-    let t2 = t0 + Duration::from_millis(15);
-    let t3 = t0 + Duration::from_millis(20);
-    let t_after_a = t0 + Duration::from_millis(45);
+    let (keys, t0) = find_same_shard_keys(&small, "seed-ooo", 3, 2, win, Instant::now());
+    let (ka, kb, kc) = (&keys[0], &keys[1], &keys[2]);
+    let (t1, t2, t3, t_after_a) = (t0 + Duration::from_millis(10), t0 + Duration::from_millis(15), t0 + Duration::from_millis(20), t0 + Duration::from_millis(45));
 
-    // Insert 128 keys at t0 (cnt=1) and 128 keys at t1 (cnt=1); throttle the t1 batch BEFORE the t0 batch.
-    for i in 0..128 {
-      assert!(small.check_at(&format!("a-{i}"), t0).allowed);
-    }
-    for i in 0..128 {
-      assert!(small.check_at(&format!("b-{i}"), t1).allowed);
-    }
-    for i in 0..128 {
-      let k = format!("b-{i}");
-      let _ = small.check_at(&k, t2);
-    }
-    for i in 0..128 {
-      let k = format!("a-{i}");
-      let _ = small.check_at(&k, t3);
-    }
-    // At t_after_a, all t0 keys are expired while t1 keys still have 5ms remaining.
-    // Checking new keys must prune expired t0 entries via by_exp in O(1) without error.
-    for i in 0..64 {
-      let r = small.check_at(&format!("c-{i}"), t_after_a);
-      assert!(r.allowed && r.remaining == 1);
-    }
+    assert!(small.check_at(ka, t0).allowed);
+    assert!(small.check_at(kb, t1).allowed);
+    let r_b2 = small.check_at(kb, t2);
+    assert!(r_b2.allowed && r_b2.remaining == 0 && !small.check_at(kb, t2).allowed);
+    let r_a2 = small.check_at(ka, t3);
+    assert!(r_a2.allowed && r_a2.remaining == 0 && !small.check_at(ka, t3).allowed);
 
-    // Full 16-shard saturation churn: 50,000 requests across saturated shards with cap=1..4 per shard.
-    let sat = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 60_000, max_keys: 16 * 32, ..RateLimitConfig::default() });
+    // At t_after_a (t0+45ms), ka (exp t0+40ms) is expired while kb (exp t0+50ms) still has 5ms left.
+    let r_c = small.check_at(kc, t_after_a);
+    assert!(r_c.allowed && r_c.remaining == 1);
+    assert!(!small.check_at(kb, t_after_a).allowed, "expired ka must be reclaimed via by_exp before evicting live throttled kb");
+    assert!(small.check_at(kb, t0 + Duration::from_millis(50)).allowed);
+
+    // 2. Deterministic shard eviction order at cap=2: active (non-throttled) evicted before throttled,
+    //    and oldest throttled evicted FIFO when all slots are throttled.
+    let order = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() });
+    let (okeys, t_ord) = find_same_shard_keys(&order, "seed-ord", 3, 2, Duration::from_millis(60_000), Instant::now());
+    let (hot, act1, act2) = (&okeys[0], &okeys[1], &okeys[2]);
+    assert!(order.check_at(hot, t_ord).allowed && order.check_at(hot, t_ord).allowed && !order.check_at(hot, t_ord).allowed);
+    assert_eq!(order.check_at(act1, t_ord).remaining, 1);
+    assert_eq!(order.check_at(act2, t_ord).remaining, 1);
+    assert!(!order.check_at(hot, t_ord).allowed, "throttled key must survive active-key eviction");
+    assert_eq!(order.check_at(act1, t_ord).remaining, 1, "active key must have been evicted before throttled key");
+
+    let fifo = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 60_000, max_keys: 32, ..RateLimitConfig::default() });
+    let (fkeys, t_fifo) = find_same_shard_keys(&fifo, "seed-fifo", 3, 1, Duration::from_millis(60_000), Instant::now());
+    let (f1, f2, f3) = (&fkeys[0], &fkeys[1], &fkeys[2]);
+    assert!(fifo.check_at(f1, t_fifo).allowed && !fifo.check_at(f1, t_fifo).allowed);
+    assert!(fifo.check_at(f2, t_fifo).allowed && !fifo.check_at(f2, t_fifo).allowed);
+    assert!(fifo.check_at(f3, t_fifo).allowed);
+    assert!(!fifo.check_at(f2, t_fifo).allowed && !fifo.check_at(f3, t_fifo).allowed);
+    assert!(fifo.check_at(f1, t_fifo).allowed, "oldest throttled key must be evicted FIFO at cap=2");
+
+    // 3. Single-slot shard capacity (max_keys=16 -> cap=1 per shard): second key in same shard evicts first.
+    let single = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 40, max_keys: 16, ..RateLimitConfig::default() });
+    let (skeys, t_s) = find_same_shard_keys(&single, "seed-cap1", 2, 2, win, Instant::now());
+    assert!(single.check_at(&skeys[0], t_s).allowed && single.check_at(&skeys[0], t_s).allowed && !single.check_at(&skeys[0], t_s).allowed);
+    assert!(single.check_at(&skeys[1], t_s).allowed);
+    assert!(single.check_at(&skeys[0], t_s).allowed, "cap=1 shard must evict prior entry on collision");
+
+    // 4. Full 16-shard saturation churn with cap=2 per shard (max_keys=32).
+    let sat = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 60_000, max_keys: 16 * 2, ..RateLimitConfig::default() });
+    let t_sat = Instant::now();
     for i in 0..50_000usize {
       let k = format!("sat-{i}");
-      let first = sat.check_at(&k, t0);
-      let second = sat.check_at(&k, t0);
+      let first = sat.check_at(&k, t_sat);
+      let second = sat.check_at(&k, t_sat);
       assert!(first.allowed && first.remaining == 0 && !second.allowed && second.remaining == 0);
     }
-    // Confirm store still enforces expiry cleanly after heavy saturation.
-    assert!(store.check_at("after-sat", t0).allowed && store.check_at("after-sat", t0).allowed && !store.check_at("after-sat", t0).allowed);
-    assert!(store.check_at("after-sat", t0 + Duration::from_millis(40)).allowed);
+    assert!(sat.check_at("sat-0", t_sat).allowed, "earliest key must have been evicted under saturation");
+    assert!(!sat.check_at("sat-49999", t_sat).allowed, "most recent key must remain throttled");
+    assert!(sat.check_at("sat-49999", t_sat + Duration::from_millis(60_000)).allowed);
   }
 
   #[tokio::test]
@@ -3635,7 +3670,8 @@ mod middleware_and_security {
     // 4. Explicit per-route timeout_ms override is honored (both longer and 0=disabled) even with global hooks,
     //    while outer global hooks remain strictly bounded by request_timeout_ms.
     let (ctx4, srv4) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
-    let (release_long, release_dis) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (entered_long, release_long) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (entered_dis, release_dis) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     srv4
       .pre_handler(&ctx4, |req, _| async move {
         if req.path() == "/slow-pre" {
@@ -3662,11 +3698,14 @@ mod middleware_and_security {
         Ok(())
       })
       .unwrap();
-    for (path, timeout, rel, body) in [("/override-long", 2_000, Arc::clone(&release_long), "long-ok"), ("/override-disabled", 0, Arc::clone(&release_dis), "unlimited-ok")] {
+    for (path, timeout, entered, rel, body) in
+      [("/override-long", 2_000, Arc::clone(&entered_long), Arc::clone(&release_long), "long-ok"), ("/override-disabled", 0, Arc::clone(&entered_dis), Arc::clone(&release_dis), "unlimited-ok")]
+    {
       srv4
         .on_with_options(&ctx4, "GET", path, RouteOptions::new().with_timeout_ms(timeout), move |_, res| {
-          let n = Arc::clone(&rel);
+          let (e, n) = (Arc::clone(&entered), Arc::clone(&rel));
           async move {
+            e.notify_one();
             n.notified().await;
             res.text(body);
             Ok(())
@@ -3681,11 +3720,15 @@ mod middleware_and_security {
       })
       .unwrap();
 
-    // Start both override requests, wait for /default-stall to hit the 40ms global timeout, then release them.
+    // Start both override requests, wait for explicit entry barriers, let /default-stall exceed
+    // the 40ms global deadline, confirm neither override timed out, then release them.
     let (s_long, s_dis) = (srv4.clone(), srv4.clone());
     let h_long = tokio::spawn(async move { s_long.inject(Request::get("/override-long")).await });
     let h_dis = tokio::spawn(async move { s_dis.inject(Request::get("/override-disabled")).await });
+    entered_long.notified().await;
+    entered_dis.notified().await;
     assert_eq!(srv4.inject(Request::get("/default-stall")).await.status, 408);
+    assert!(!h_long.is_finished() && !h_dis.is_finished(), "override routes must not time out at global 40ms deadline");
     release_long.notify_one();
     release_dis.notify_one();
 
@@ -3895,7 +3938,10 @@ mod middleware_and_security {
     //    (b) outer Some(2000) -> inner Some(2000) keeps pause active for outer post-next work and does not double-extend on_send
     //    (c) outer Some(2000) -> inner None runs under outer override without false 408
     let (ctx, srv) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
-    let (rel_a, rel_b_inner, rel_b_outer, rel_c) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (in_a, rel_a) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (in_b_inner, rel_b_inner) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (in_b_outer, rel_b_outer) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let (in_c, rel_c) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     srv
       .wrap(&ctx, |_, res, next| async move {
         res.set_header("x-global-mw", "1");
@@ -3932,11 +3978,12 @@ mod middleware_and_security {
         RouteOptions::new(),
       )
       .unwrap();
-    let ra = Arc::clone(&rel_a);
+    let (ea, ra) = (Arc::clone(&in_a), Arc::clone(&rel_a));
     srv
       .on_with_options(&ctx, "GET", "/nested-a", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
-        let n = Arc::clone(&ra);
+        let (e, n) = (Arc::clone(&ea), Arc::clone(&ra));
         async move {
+          e.notify_one();
           n.notified().await;
           res.text("a-ok");
           Ok(())
@@ -3945,15 +3992,16 @@ mod middleware_and_security {
       .unwrap();
 
     // (b) outer Some(2000) -> inner Some(2000) with outer post-next work
-    let rbo = Arc::clone(&rel_b_outer);
+    let (ebo, rbo) = (Arc::clone(&in_b_outer), Arc::clone(&rel_b_outer));
     srv
       .get(
         &ctx,
         "/nested-b",
         Arc::new(move |_, res, next| {
-          let n = Arc::clone(&rbo);
+          let (e, n) = (Arc::clone(&ebo), Arc::clone(&rbo));
           Box::pin(async move {
             let out = next().await?;
+            e.notify_one();
             n.notified().await;
             res.set_header("x-outer-after", "1");
             Ok(out)
@@ -3962,11 +4010,12 @@ mod middleware_and_security {
         RouteOptions::new().with_timeout_ms(2_000),
       )
       .unwrap();
-    let rbi = Arc::clone(&rel_b_inner);
+    let (ebi, rbi) = (Arc::clone(&in_b_inner), Arc::clone(&rel_b_inner));
     srv
       .on_with_options(&ctx, "GET", "/nested-b", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
-        let n = Arc::clone(&rbi);
+        let (e, n) = (Arc::clone(&ebi), Arc::clone(&rbi));
         async move {
+          e.notify_one();
           n.notified().await;
           res.text("b-ok");
           Ok(())
@@ -3976,11 +4025,12 @@ mod middleware_and_security {
 
     // (c) outer Some(2000) -> inner None
     srv.get(&ctx, "/nested-c", Arc::new(|_, _, next| Box::pin(async move { next().await })), RouteOptions::new().with_timeout_ms(2_000)).unwrap();
-    let rc = Arc::clone(&rel_c);
+    let (ec, rc) = (Arc::clone(&in_c), Arc::clone(&rel_c));
     srv
       .on(&ctx, "GET", "/nested-c", move |_, res| {
-        let n = Arc::clone(&rc);
+        let (e, n) = (Arc::clone(&ec), Arc::clone(&rc));
         async move {
+          e.notify_one();
           n.notified().await;
           res.text("c-ok");
           Ok(())
@@ -3988,15 +4038,19 @@ mod middleware_and_security {
       })
       .unwrap();
 
-    // Spawn all three nested requests, let /stall exceed the 40ms global deadline, then release them.
+    // Spawn all three nested requests, wait for explicit entry barriers, let /stall exceed the 40ms global deadline, then release them.
     let (sa, sb, sc) = (srv.clone(), srv.clone(), srv.clone());
     let ha = tokio::spawn(async move { sa.inject(Request::get("/nested-a")).await });
     let hb = tokio::spawn(async move { sb.inject(Request::get("/nested-b")).await });
     let hc = tokio::spawn(async move { sc.inject(Request::get("/nested-c")).await });
+    in_a.notified().await;
+    in_b_inner.notified().await;
+    in_c.notified().await;
     assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
     rel_a.notify_one();
     rel_b_inner.notify_one();
     rel_c.notify_one();
+    in_b_outer.notified().await;
     // Wait another global timeout period before releasing outer /nested-b post-next work:
     // if inner /nested-b had prematurely unpaused, /nested-b would falsely 408 here!
     assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
@@ -4038,19 +4092,19 @@ mod middleware_and_security {
       assert_eq!(srv.inject(req).await.status, expected_status, "spoof={spoof}");
     }
 
-    // 2. Expired entries are drained before evicting live throttled keys, and repeated resets stay bounded.
-    let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 100, max_keys: 16, ..RateLimitConfig::default() });
-    let t0 = Instant::now();
-    for i in 0..32 {
-      assert!(store.check_at(&format!("exp-{i}"), t0).allowed);
-    }
+    // 2. Expired entries in the SAME shard (cap=2 per shard) are drained before evicting live throttled keys.
+    let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 100, max_keys: 32, ..RateLimitConfig::default() });
+    let (keys, t0) = find_same_shard_keys(&store, "seed-drain", 3, 1, Duration::from_millis(100), Instant::now());
+    let (exp_k, live_k, fresh_k) = (&keys[0], &keys[1], &keys[2]);
+    assert!(store.check_at(exp_k, t0).allowed);
     let t1 = t0 + Duration::from_millis(50);
-    assert!(store.check_at("live-throttled", t1).allowed);
-    assert!(!store.check_at("live-throttled", t1).allowed);
-    // Advance past t0's window (t0 + 110ms) while "live-throttled" (expires at t0 + 150ms) is still live.
+    assert!(store.check_at(live_k, t1).allowed);
+    assert!(!store.check_at(live_k, t1).allowed);
+    // Advance past exp_k's window (t0 + 110ms) while live_k (expires at t0 + 150ms) is still live in the same shard.
     let t2 = t0 + Duration::from_millis(110);
-    assert!(store.check_at("fresh-key", t2).allowed);
-    assert!(!store.check_at("live-throttled", t2).allowed, "expired entries must be reclaimed before evicting live throttled key");
+    assert!(store.check_at(fresh_k, t2).allowed);
+    assert!(!store.check_at(live_k, t2).allowed, "expired entries must be reclaimed before evicting live throttled key");
+    assert!(store.check_at(live_k, t0 + Duration::from_millis(150)).allowed);
     // Repeated expiries on the same key must keep working cleanly.
     for step in 1..=200u64 {
       let ts = t0 + Duration::from_millis(step * 200);
@@ -4135,5 +4189,262 @@ mod middleware_and_security {
 
     let direct = (StatusCode::ACCEPTED, Text("standalone")).to_response_data().unwrap();
     assert_eq!((direct.status, direct.into_text().await.unwrap().as_str()), (202, "standalone"));
+  }
+
+  async fn read_keep_alive_response(stream: &mut tokio::net::TcpStream) -> (u16, Vec<u8>) {
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 1024];
+    let head_end = tokio::time::timeout(Duration::from_secs(3), async {
+      loop {
+        let n = stream.read(&mut buf).await.expect("read keep-alive head");
+        assert!(n > 0, "unexpected EOF while reading keep-alive response");
+        raw.extend_from_slice(&buf[..n]);
+        if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+          return pos;
+        }
+      }
+    })
+    .await
+    .expect("keep-alive response head timed out");
+    let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 head");
+    let status: u16 = head.lines().next().unwrap().split_whitespace().nth(1).unwrap().parse().unwrap();
+    let cl: usize = head.lines().skip(1).filter_map(|l| l.split_once(':')).find(|(k, _)| k.trim().eq_ignore_ascii_case("content-length")).map(|(_, v)| v.trim().parse().unwrap()).unwrap_or(0);
+    let total = head_end + 4 + cl;
+    tokio::time::timeout(Duration::from_secs(3), async {
+      while raw.len() < total {
+        let n = stream.read(&mut buf).await.expect("read keep-alive body");
+        assert!(n > 0, "unexpected EOF while reading keep-alive body");
+        raw.extend_from_slice(&buf[..n]);
+      }
+    })
+    .await
+    .expect("keep-alive response body timed out");
+    (status, raw[head_end + 4..total].to_vec())
+  }
+
+  #[tokio::test]
+  async fn inject_max_header_bytes_431_sets_connection_close_and_skips_pipeline() {
+    use cordis_server::ServerRequestEvent;
+
+    let (ctx, srv) = in_mem(ServerConfig { max_header_bytes: 64, ..no_comp_cfg() });
+    let (req_hooks, handler_hits) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    let (rh, hh) = (Arc::clone(&req_hooks), Arc::clone(&handler_hits));
+    crate::common::on_cascade::<ServerRequestEvent, _, _>(&ctx, move |_, next| {
+      let rh = Arc::clone(&rh);
+      async move {
+        rh.fetch_add(1, Ordering::SeqCst);
+        next().await
+      }
+    });
+    get_sync(&srv, &ctx, "/ok", move |_, res| {
+      hh.fetch_add(1, Ordering::SeqCst);
+      res.text("ok");
+      Ok(())
+    });
+
+    // Exact boundary: "x-pad" (5) + 55 + 4 = 64 bytes -> 200
+    let ok = srv.inject(Request::get("/ok").with_header("x-pad", "a".repeat(55))).await;
+    assert_eq!((ok.status, ok.force_close, ok.headers.get("connection")), (200, false, None));
+    assert_eq!(ok.into_text().await.unwrap(), "ok");
+    assert_eq!((req_hooks.load(Ordering::SeqCst), handler_hits.load(Ordering::SeqCst)), (1, 1));
+
+    // +1 byte (65 bytes) -> 431 early reject with Connection: close, force_close=true, pipeline skipped
+    let over = srv.inject(Request::get("/ok").with_header("x-pad", "a".repeat(56))).await;
+    assert_eq!((over.status, over.force_close, over.headers.get("connection")), (431, true, Some("close")));
+    assert_eq!(over.into_text().await.unwrap(), "Request Header Fields Too Large");
+    assert_eq!((req_hooks.load(Ordering::SeqCst), handler_hits.load(Ordering::SeqCst)), (1, 1));
+
+    // Multiple headers combined > 64 bytes -> 431
+    let multi = srv.inject(Request::get("/ok").with_header("x-a", "a".repeat(28)).with_header("x-b", "b".repeat(28))).await;
+    assert_eq!((multi.status, multi.force_close, multi.headers.get("connection")), (431, true, Some("close")));
+    assert_eq!((req_hooks.load(Ordering::SeqCst), handler_hits.load(Ordering::SeqCst)), (1, 1));
+
+    // max_header_bytes == 0 disables the limit for inject() as well
+    let (ctx0, srv0) = in_mem(ServerConfig { max_header_bytes: 0, ..no_comp_cfg() });
+    ok_route(&srv0, &ctx0, "/ok");
+    let big = srv0.inject(Request::get("/ok").with_header("x-big", "z".repeat(20_000))).await;
+    assert_eq!((big.status, big.force_close), (200, false));
+
+    // Live TCP keep-alive request exceeding max_header_bytes returns 431 with Connection: close and closes socket
+    let (ctx_tcp, srv_tcp) = start_with(|c| c.max_header_bytes = 128).await;
+    ok_route(&srv_tcp, &ctx_tcp, "/ok");
+    let wire = format!("GET /ok HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\nX-Big: {}\r\n\r\n", srv_tcp.port(), "a".repeat(128));
+    let mut stream = open_raw(&srv_tcp, wire.as_bytes()).await;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), stream.read_to_end(&mut raw)).await.expect("431 must close keep-alive socket").unwrap();
+    let text = String::from_utf8_lossy(&raw);
+    assert!(text.starts_with("HTTP/1.1 431") && text.to_ascii_lowercase().contains("connection: close") && text.ends_with("Request Header Fields Too Large"));
+    dispose(&ctx_tcp).await;
+  }
+
+  #[tokio::test]
+  async fn force_close_response_and_server_shutdown_close_keep_alive_connections() {
+    use cordis_server::ForceCloseConnections;
+
+    let (ctx, srv) = start_with(|c| {
+      c.compression = cordis_server::CompressionConfig::disabled();
+      c.keep_alive_ms = 60_000;
+      c.force_close_connections = ForceCloseConnections::Force;
+    })
+    .await;
+    srv.handle(&ctx, "GET", "/stay", |_| async { HttpResponseData::text(200, "stay") }).unwrap();
+    srv
+      .handle(&ctx, "GET", "/force-close", |_| async {
+        let mut r = HttpResponseData::text(200, "bye");
+        r.force_close = true;
+        r
+      })
+      .unwrap();
+
+    // 1. inject() preserves force_close=true on returned HttpResponseData
+    let inj = srv.inject(Request::get("/force-close")).await;
+    assert_eq!((inj.status, inj.force_close), (200, true));
+    assert_eq!(inj.into_text().await.unwrap(), "bye");
+
+    // 2. Normal response keeps HTTP/1.1 keep-alive connection reusable across requests
+    let mut ka = crate::common::connect_loopback(srv.port()).await;
+    let stay_req = format!("GET /stay HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv.port());
+    for _ in 0..2 {
+      ka.write_all(stay_req.as_bytes()).await.unwrap();
+      let (st, body) = read_keep_alive_response(&mut ka).await;
+      assert_eq!((st, body.as_slice()), (200, b"stay".as_slice()));
+    }
+
+    // 3. force_close=true closes the keep-alive TCP connection immediately after response (EOF reached without hang)
+    let fc_req = format!("GET /force-close HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv.port());
+    let mut fc_stream = open_raw(&srv, fc_req.as_bytes()).await;
+    let mut raw = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), fc_stream.read_to_end(&mut raw)).await.expect("force_close=true must close keep-alive socket").unwrap();
+    let fc_text = String::from_utf8_lossy(&raw);
+    assert!(fc_text.starts_with("HTTP/1.1 200") && fc_text.ends_with("bye"));
+
+    // 4. ForceCloseConnections::Force closes idle keep-alive connections promptly on server.close()
+    tokio::time::timeout(Duration::from_secs(3), srv.close()).await.expect("force_close server shutdown must not hang");
+    let mut eof_buf = [0u8; 16];
+    let n = tokio::time::timeout(Duration::from_secs(3), ka.read(&mut eof_buf)).await.expect("idle keep-alive must observe EOF on force close").unwrap();
+    assert_eq!(n, 0);
+    dispose(&ctx).await;
+  }
+
+  #[cfg(feature = "rate-limit")]
+  #[tokio::test]
+  async fn rate_limit_window_ms_zero_clamps_to_1ms_and_enforces_quota() {
+    use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitResult, RateLimitStore};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    let store = RateLimitStore::new(&RateLimitConfig { max: 2, window_ms: 0, max_keys: 32, ..RateLimitConfig::default() });
+    let t0 = Instant::now();
+    assert_eq!(store.check_at("k", t0), RateLimitResult { allowed: true, limit: 2, remaining: 1, reset_secs: 1 });
+    assert_eq!(store.check_at("k", t0), RateLimitResult { allowed: true, limit: 2, remaining: 0, reset_secs: 1 });
+    assert_eq!(store.check_at("k", t0), RateLimitResult { allowed: false, limit: 2, remaining: 0, reset_secs: 1 });
+    // Still within clamped 1ms window at +999us
+    assert_eq!(store.check_at("k", t0 + Duration::from_micros(999)), RateLimitResult { allowed: false, limit: 2, remaining: 0, reset_secs: 1 });
+    // Resets cleanly at +1ms
+    assert_eq!(store.check_at("k", t0 + Duration::from_millis(1)), RateLimitResult { allowed: true, limit: 2, remaining: 1, reset_secs: 1 });
+
+    // max=0 + window_ms=0 fails closed without panic or zero reset_secs
+    let zero = RateLimitStore::new(&RateLimitConfig { max: 0, window_ms: 0, ..RateLimitConfig::default() });
+    assert_eq!(zero.check_at("k", t0), RateLimitResult { allowed: false, limit: 0, remaining: 0, reset_secs: 1 });
+
+    // Middleware integration with window_ms=0 emits valid rate-limit headers (reset=1)
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    rate_limit::register(&ctx, RateLimitConfig { max: 1, window_ms: 0, add_headers: true, ..RateLimitConfig::default() }).unwrap();
+    ok_route(&srv, &ctx, "/rl0");
+    let r = srv.inject(Request::get("/rl0").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)))).await;
+    assert_eq!((r.status, r.headers.get("x-ratelimit-limit"), r.headers.get("x-ratelimit-remaining"), r.headers.get("x-ratelimit-reset")), (200, Some("1"), Some("0"), Some("1")));
+  }
+
+  #[tokio::test]
+  async fn live_dispatch_snapshot_mutation_updates_routes_methods_and_fallbacks_across_workers() {
+    use futures_util::future::join_all;
+
+    let (ctx, srv) = start_with(|c| {
+      c.workers = Some(2);
+      c.compression = cordis_server::CompressionConfig::disabled();
+    })
+    .await;
+    let r_a = get_sync(&srv, &ctx, "/v1/a", |_, res| {
+      res.text("a-v1");
+      Ok(())
+    });
+    let r_b = get_sync(&srv, &ctx, "/v1/b", |_, res| {
+      res.text("b-v1");
+      Ok(())
+    });
+
+    // Warm all worker caches with the initial DispatchSnapshot
+    for _ in 0..8 {
+      assert_eq!((send_get(&srv, "/v1/a").await.text(), send_get(&srv, "/v1/b").await.text(), send_get(&srv, "/v1/c").await.status), ("a-v1".into(), "b-v1".into(), 404));
+    }
+
+    // Mutate snapshot while live: add static, param, wildcard, and second method on /v1/a
+    let r_c = get_sync(&srv, &ctx, "/v1/c", |_, res| {
+      res.text("c-live");
+      Ok(())
+    });
+    let r_param = get_sync(&srv, &ctx, "/items/:id", |req, res| {
+      res.text(format!("item:{}", req.param("id").unwrap_or_default()));
+      Ok(())
+    });
+    let r_wc = get_sync(&srv, &ctx, "/assets/*path", |req, res| {
+      res.text(format!("asset:{}", req.param("path").unwrap_or_default()));
+      Ok(())
+    });
+    let r_post_a = post_sync(&srv, &ctx, "/v1/a", |_, res| {
+      res.status(201).text("a-posted");
+      Ok(())
+    });
+    assert_eq!(srv.routes().len(), 6);
+
+    join_all((0..12).map(|i| {
+      let s = srv.clone();
+      async move {
+        match i % 4 {
+          0 => assert_eq!(send_get(&s, "/v1/c").await.text(), "c-live"),
+          1 => assert_eq!(send_get(&s, "/items/42").await.text(), "item:42"),
+          2 => assert_eq!(send_get(&s, "/assets/js/app.js").await.text(), "asset:js/app.js"),
+          _ => {
+            let m = send(&s, TestRequest::put("/v1/a")).await;
+            assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD, POST")));
+          }
+        }
+      }
+    }))
+    .await;
+
+    // Remove /v1/b and POST /v1/a while live, add a fallback, and replace /v1/b with a new handler
+    r_b.dispose();
+    r_post_a.dispose();
+    let fb = srv
+      .fallback_async(&ctx, |req, res| async move {
+        res.text(format!("fb:{}", req.path()));
+        Ok(())
+      })
+      .unwrap();
+    for _ in 0..8 {
+      let miss = send_get(&srv, "/v1/b").await;
+      assert_eq!((miss.status, miss.text().as_str()), (404, "fb:/v1/b"));
+      let m = send(&srv, TestRequest::put("/v1/a")).await;
+      assert_eq!((m.status, m.header("allow").as_deref()), (405, Some("GET, HEAD")));
+    }
+
+    let r_b2 = get_sync(&srv, &ctx, "/v1/b", |_, res| {
+      res.text("b-v2");
+      Ok(())
+    });
+    for _ in 0..8 {
+      assert_eq!(send_get(&srv, "/v1/b").await.text(), "b-v2");
+    }
+
+    for h in [r_a, r_b2, r_c, r_param, r_wc] {
+      h.dispose();
+    }
+    fb.dispose();
+    assert!(srv.routes().is_empty());
+    for _ in 0..4 {
+      assert_eq!((send_get(&srv, "/v1/a").await.status, send_get(&srv, "/v1/b").await.status), (404, 404));
+    }
+    dispose(&ctx).await;
   }
 }

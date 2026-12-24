@@ -272,6 +272,7 @@ impl Response {
         dst.status_text = d.status_text;
       }
       dst.headers.extend_from(&d.headers);
+      dst.force_close |= d.force_close;
       (dst.body, *fin) = (d.body, true);
     });
   }
