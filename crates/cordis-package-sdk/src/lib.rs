@@ -38,9 +38,11 @@ pub use rpc::http::{HttpRequestStream, HttpResponseStream};
 #[cfg(feature = "runtime")]
 pub use rpc::kv::KvStore;
 #[cfg(feature = "runtime")]
+pub use rpc::logger::Logger;
+#[cfg(feature = "runtime")]
 pub use runtime::{
-  HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, ServiceRouter, call, call_raw, emit, emit_raw, log, on, on_dispose, on_raw, provide, register_callback,
-  register_callback_raw, unregister_callback,
+  HttpNext, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, ServiceRouter, call, call_raw, debug, emit, emit_raw, error, info, log, on, on_dispose, on_raw, provide, register_callback,
+  register_callback_raw, trace, unregister_callback, warn,
 };
 pub use serde::{Deserialize, Serialize};
 pub use services::logger::HostLogLevel;
@@ -116,10 +118,13 @@ pub mod runtime {
 
     #[cfg(feature = "std")]
     type HostCallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
+    #[cfg(feature = "std")]
+    type HostLogHandler = Box<dyn FnMut(HostLogLevel, &str)>;
 
     #[cfg(feature = "std")]
     std::thread_local! {
       static HOST_CALL_HANDLER: core::cell::RefCell<Option<HostCallHandler>> = core::cell::RefCell::new(None);
+      static HOST_LOG_HANDLER: core::cell::RefCell<Option<HostLogHandler>> = core::cell::RefCell::new(None);
     }
 
     #[cfg(feature = "std")]
@@ -135,13 +140,48 @@ pub mod runtime {
     }
 
     #[cfg(feature = "std")]
+    struct HostLogGuard(Option<HostLogHandler>);
+
+    #[cfg(feature = "std")]
+    impl Drop for HostLogGuard {
+      fn drop(&mut self) {
+        HOST_LOG_HANDLER.with(|cell| {
+          *cell.borrow_mut() = self.0.take();
+        });
+      }
+    }
+
+    #[cfg(feature = "std")]
     pub(super) fn with_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
       let prev = HOST_CALL_HANDLER.with(|cell| cell.borrow_mut().replace(Box::new(handler)));
       let _guard = HostCallGuard(prev);
       f()
     }
 
-    pub(super) fn log(_level: HostLogLevel, _message: &str) {}
+    #[cfg(feature = "std")]
+    pub(super) fn with_log_handler<R>(handler: impl FnMut(HostLogLevel, &str) + 'static, f: impl FnOnce() -> R) -> R {
+      let prev = HOST_LOG_HANDLER.with(|cell| cell.borrow_mut().replace(Box::new(handler)));
+      let _guard = HostLogGuard(prev);
+      f()
+    }
+
+    pub(super) fn log(level: HostLogLevel, message: &str) {
+      #[cfg(feature = "std")]
+      {
+        let handler = HOST_LOG_HANDLER.with(|cell| cell.borrow_mut().take());
+        if let Some(mut handler) = handler {
+          handler(level, message);
+          HOST_LOG_HANDLER.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.is_none() {
+              *slot = Some(handler);
+            }
+          });
+        }
+      }
+      #[cfg(not(feature = "std"))]
+      let _ = (level, message);
+    }
 
     pub(super) fn subscribe(_topic: &str) -> Result<(), String> {
       Err(String::from(UNSUPPORTED_HOST_MSG))
@@ -183,11 +223,18 @@ pub mod runtime {
     host::with_call_handler(handler, f)
   }
 
+  /// Installs a thread-local host-log handler for native tests and restores the previous handler on exit.
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  #[doc(hidden)]
+  pub fn with_host_log_handler<R>(handler: impl FnMut(HostLogLevel, &str) + 'static, f: impl FnOnce() -> R) -> R {
+    host::with_log_handler(handler, f)
+  }
+
   /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
   pub type HttpNext<'a> = &'a mut dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String>;
 
   /// Pull-based chunk producer for a managed streaming HTTP route.
-  pub type HttpStreamProducer = Box<dyn FnMut(Option<usize>) -> Result<HttpStreamChunkResponse, String> + Send>;
+  pub type HttpStreamProducer = Box<dyn FnMut(Option<u32>) -> Result<HttpStreamChunkResponse, String> + Send>;
 
   /// Kind of HTTP route registered by [`HttpRouter`].
   #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -274,7 +321,7 @@ pub mod runtime {
     /// Attaches a pull-based chunk producer invoked on each host `stream_chunk` request.
     pub fn chunks<F>(mut self, producer: F) -> Self
     where
-      F: FnMut(Option<usize>) -> Result<HttpStreamChunkResponse, String> + Send + 'static,
+      F: FnMut(Option<u32>) -> Result<HttpStreamChunkResponse, String> + Send + 'static,
     {
       self.producer = Some(Box::new(producer));
       self
@@ -400,6 +447,31 @@ pub mod runtime {
   /// Logs a message to the host log sink.
   pub fn log(level: HostLogLevel, message: &str) {
     host::log(level, message);
+  }
+
+  /// Logs a `Trace`-level message to the host log sink.
+  pub fn trace(message: &str) {
+    log(HostLogLevel::Trace, message);
+  }
+
+  /// Logs a `Debug`-level message to the host log sink.
+  pub fn debug(message: &str) {
+    log(HostLogLevel::Debug, message);
+  }
+
+  /// Logs an `Info`-level message to the host log sink.
+  pub fn info(message: &str) {
+    log(HostLogLevel::Info, message);
+  }
+
+  /// Logs a `Warn`-level message to the host log sink.
+  pub fn warn(message: &str) {
+    log(HostLogLevel::Warn, message);
+  }
+
+  /// Logs an `Error`-level message to the host log sink.
+  pub fn error(message: &str) {
+    log(HostLogLevel::Error, message);
   }
 
   /// Subscribes to `topic` and invokes `handler` with `postcard`-decoded payloads.
@@ -1076,10 +1148,10 @@ pub mod rpc {
 
     rpc_fn!(SERVICE_HTTP, request(req: &HttpRequest) => "request", req => HttpResponse);
     rpc_fn!(SERVICE_HTTP, stream_open(req: &HttpStreamOpenRequest) => "stream_open", req => HttpStreamOpenResponse);
-    rpc_fn!(SERVICE_HTTP, stream_read(stream_id: u64, max_bytes: Option<usize>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadResponse);
+    rpc_fn!(SERVICE_HTTP, stream_read(stream_id: u64, max_bytes: Option<u32>) => "stream_read", &HttpStreamReadRequest { stream_id, max_bytes } => HttpStreamReadResponse);
     rpc_fn!(SERVICE_HTTP, stream_close(stream_id: u64) => "stream_close", &HttpStreamCloseRequest { stream_id } => HttpStreamCloseResponse : closed -> bool);
     rpc_fn!(SERVICE_HTTP, stream_request_open(req: &HttpStreamRequestOpenRequest) => "stream_request_open", req => HttpStreamRequestOpenResponse : stream_id -> u64);
-    rpc_fn!(SERVICE_HTTP, stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, chunk.as_ref()) => HttpStreamWriteResponse : written -> usize);
+    rpc_fn!(SERVICE_HTTP, stream_write(stream_id: u64, chunk: impl AsRef<[u8]>) => "stream_write", &(stream_id, chunk.as_ref()) => HttpStreamWriteResponse : written -> u32);
     rpc_fn!(SERVICE_HTTP, stream_finish(stream_id: u64) => "stream_finish", &HttpStreamFinishRequest { stream_id } => HttpStreamOpenResponse);
 
     fn send_request(method: &str, url: &str, headers: &[(&str, &str)], body: &[u8]) -> Result<HttpResponse, String> {
@@ -1218,7 +1290,7 @@ pub mod rpc {
       }
 
       /// Reads the next chunk from the response stream.
-      pub fn read(&mut self, max_bytes: Option<usize>) -> Result<HttpStreamReadResponse, String> {
+      pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
         let stream_id = self.handle.ensure_open("response")?;
         match stream_read(stream_id, max_bytes) {
           Ok(resp) => {
@@ -1243,7 +1315,8 @@ pub mod rpc {
         let mut out = Vec::new();
         loop {
           let remaining = max_bytes.saturating_sub(out.len());
-          let resp = match self.read(Some(remaining.saturating_add(1))) {
+          let read_limit = u32::try_from(remaining.saturating_add(1)).unwrap_or(u32::MAX);
+          let resp = match self.read(Some(read_limit)) {
             Ok(resp) => resp,
             Err(err) => {
               let _ = self.close();
@@ -1291,7 +1364,7 @@ pub mod rpc {
       delegate_stream_handle!("request");
 
       /// Writes a body chunk to the request stream.
-      pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<usize, String> {
+      pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<u32, String> {
         stream_write(self.handle.ensure_open("request")?, chunk)
       }
 
@@ -1323,9 +1396,125 @@ pub mod rpc {
   pub mod logger {
     use super::*;
     use crate::services::SERVICE_LOGGER;
-    use crate::services::logger::LogEntry;
+    use crate::services::logger::{LogEntry, LogLevel};
 
     rpc_fn!(SERVICE_LOGGER, log(entry: &LogEntry) => "log", entry => ());
+
+    fn log_borrowed<F: Serialize + ?Sized>(level: LogLevel, target: &str, message: &str, fields: &F) -> Result<(), String> {
+      rpc_raw(SERVICE_LOGGER, "log", &(level, target, message, fields)).map(|_| ())
+    }
+
+    macro_rules! logger_level_fns {
+      ($($name:ident => $level:ident, $doc:literal;)*) => {
+        $(
+          #[doc = $doc]
+          pub fn $name(target: impl AsRef<str>, message: impl AsRef<str>) -> Result<(), String> {
+            log_borrowed(LogLevel::$level, target.as_ref(), message.as_ref(), &[] as &[(&str, &str)])
+          }
+        )*
+      };
+    }
+
+    logger_level_fns! {
+      error => Error, "Logs a structured `Error` entry for `target`.";
+      warn => Warn, "Logs a structured `Warn` entry for `target`.";
+      info => Info, "Logs a structured `Info` entry for `target`.";
+      debug => Debug, "Logs a structured `Debug` entry for `target`.";
+      trace => Trace, "Logs a structured `Trace` entry for `target`.";
+    }
+
+    macro_rules! logger_methods {
+      ($($name:ident / $with_name:ident => $level:ident;)*) => {
+        $(
+          pub fn $name(&self, message: impl AsRef<str>) -> Result<(), String> {
+            self.log(LogLevel::$level, message)
+          }
+
+          pub fn $with_name<I, K, V>(&self, message: impl AsRef<str>, fields: I) -> Result<(), String>
+          where
+            I: IntoIterator<Item = (K, V)>,
+            K: AsRef<str>,
+            V: AsRef<str>,
+          {
+            self.log_with_fields(LogLevel::$level, message, fields)
+          }
+        )*
+      };
+    }
+
+    /// Scoped handle for the Cordis structured `logger` service with a bound target and optional default fields.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Logger {
+      target: String,
+      fields: Vec<(String, String)>,
+    }
+
+    impl Logger {
+      /// Creates a scoped logger targeting `target`.
+      pub fn new(target: impl Into<String>) -> Self {
+        Self { target: target.into(), fields: Vec::new() }
+      }
+
+      /// Returns the bound target name.
+      pub fn target(&self) -> &str {
+        &self.target
+      }
+
+      /// Returns the default structured fields attached to every entry emitted by this logger.
+      pub fn default_fields(&self) -> &[(String, String)] {
+        &self.fields
+      }
+
+      /// Appends a default `(key, value)` structured field to this logger.
+      pub fn with_field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.fields.push((key.into(), value.into()));
+        self
+      }
+
+      /// Appends multiple default `(key, value)` structured fields to this logger.
+      pub fn with_fields<I, K, V>(mut self, fields: I) -> Self
+      where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+      {
+        self.fields.extend(fields.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+      }
+
+      /// Builds a [`LogEntry`] pre-populated with this logger's target and default fields.
+      pub fn entry(&self, level: LogLevel, message: impl Into<String>) -> LogEntry {
+        LogEntry { level, target: self.target.clone(), message: message.into(), fields: self.fields.clone() }
+      }
+
+      /// Emits a structured log entry at `level` with this logger's bound target and default fields.
+      pub fn log(&self, level: LogLevel, message: impl AsRef<str>) -> Result<(), String> {
+        log_borrowed(level, &self.target, message.as_ref(), self.fields.as_slice())
+      }
+
+      /// Emits a structured log entry at `level` combining default fields with per-call `fields`.
+      pub fn log_with_fields<I, K, V>(&self, level: LogLevel, message: impl AsRef<str>, fields: I) -> Result<(), String>
+      where
+        I: IntoIterator<Item = (K, V)>,
+        K: AsRef<str>,
+        V: AsRef<str>,
+      {
+        let extra = fields.into_iter();
+        let (lower, _) = extra.size_hint();
+        let mut combined = Vec::with_capacity(self.fields.len().saturating_add(lower));
+        combined.extend(self.fields.iter().cloned());
+        combined.extend(extra.map(|(k, v)| (k.as_ref().to_string(), v.as_ref().to_string())));
+        log_borrowed(level, &self.target, message.as_ref(), combined.as_slice())
+      }
+
+      logger_methods! {
+        error / error_with => Error;
+        warn / warn_with => Warn;
+        info / info_with => Info;
+        debug / debug_with => Debug;
+        trace / trace_with => Trace;
+      }
+    }
   }
 
   /// Allowlisted environment RPC client (`service = "env"`).
@@ -1581,11 +1770,11 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
 pub mod prelude {
   pub use crate::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, CordisPlugin, DEFAULT_MAX_WIRE_DEPTH, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, Deserialize, GuestError, HostLogLevel, HttpNext, HttpRequestEnvelope,
-    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, KvStore, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES, SERVICE_ENV,
-    SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry,
-    WasmConfigField, WasmConfigValue, WireConfigValue, call, call_raw, config_entry_str, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode,
-    encode_bounded, env, export_plugin, format, fs, http, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer,
-    unregister_callback, variables, vec,
+    HttpRequestStream, HttpResponseEnvelope, HttpResponseStream, HttpRouteKind, HttpRouter, HttpStreamBody, HttpStreamProducer, KvStore, Logger, MAX_CONFIG_DECODE_DEPTH, MAX_WIRE_PAYLOAD_BYTES,
+    SERVICE_ENV, SERVICE_FS, SERVICE_HTTP, SERVICE_KV, SERVICE_LOGGER, SERVICE_SERVER, SERVICE_SSR, SERVICE_TIMER, SERVICE_VARIABLES, Serialize, ServiceRouter, String, ToString, Vec, WasmConfigEntry,
+    WasmConfigField, WasmConfigValue, WireConfigValue, call, call_raw, config_entry_str, debug, decode, decode_bounded, decode_bounded_with_depth, decode_config_entries, emit, emit_raw, encode,
+    encode_bounded, env, error, export_plugin, format, fs, http, info, kv, log, logger, on, on_dispose, on_raw, plugin, provide, register_callback, register_callback_raw, rpc, server, ssr, timer,
+    trace, unregister_callback, variables, vec, warn,
   };
 }
 

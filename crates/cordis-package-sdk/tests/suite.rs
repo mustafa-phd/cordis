@@ -298,6 +298,37 @@ mod codec_and_wire {
 
     let bad_resp = HttpStreamRouteResponse::ok(1).header("x-bad", "val\r\ninjected");
     assert!(bad_resp.validate_headers().is_err());
+
+    let read_req = cordis_package_sdk::services::http::HttpStreamReadRequest { stream_id: 9, max_bytes: Some(u32::MAX) };
+    assert_eq!(decode::<cordis_package_sdk::services::http::HttpStreamReadRequest>(&encode(&read_req).unwrap()).unwrap(), read_req);
+    let write_resp = cordis_package_sdk::services::http::HttpStreamWriteResponse { written: u32::MAX };
+    assert_eq!(decode::<cordis_package_sdk::services::http::HttpStreamWriteResponse>(&encode(&write_resp).unwrap()).unwrap(), write_resp);
+  }
+
+  #[test]
+  fn log_level_postcard_discriminants_and_log_entry_builders() {
+    use cordis_package_sdk::services::logger::{LogEntry, LogLevel};
+
+    for (level, expected_byte) in [(LogLevel::Error, 0u8), (LogLevel::Warn, 1u8), (LogLevel::Info, 2u8), (LogLevel::Debug, 3u8), (LogLevel::Trace, 4u8)] {
+      let bytes = encode(&level).expect("encode LogLevel");
+      assert_eq!(bytes, vec![expected_byte], "unexpected postcard discriminant for {level:?}");
+      assert_eq!(decode::<LogLevel>(&bytes).expect("decode LogLevel"), level);
+    }
+    assert!(decode::<LogLevel>(&[5]).is_err(), "unknown LogLevel discriminant must fail decode");
+
+    let entry = LogEntry::trace("sdk::wire", "tracing request").field("req_id", "42").fields([("method", "GET"), ("status", "200")]);
+    assert_eq!(entry.level, LogLevel::Trace);
+    assert_eq!(entry.target, "sdk::wire");
+    assert_eq!(entry.message, "tracing request");
+    assert_eq!(entry.fields, vec![(String::from("req_id"), String::from("42")), (String::from("method"), String::from("GET")), (String::from("status"), String::from("200"))]);
+    assert_eq!(decode::<LogEntry>(&encode(&entry).unwrap()).unwrap(), entry);
+
+    assert_eq!(LogEntry::new(LogLevel::Info, "t", "m").level, LogLevel::Info);
+    assert_eq!(LogEntry::error("t", "e").level, LogLevel::Error);
+    assert_eq!(LogEntry::warn("t", "w").level, LogLevel::Warn);
+    assert_eq!(LogEntry::info("t", "i").level, LogLevel::Info);
+    assert_eq!(LogEntry::debug("t", "d").level, LogLevel::Debug);
+    assert_eq!(LogEntry::trace("t", "tr").level, LogLevel::Trace);
   }
 }
 
@@ -360,7 +391,7 @@ mod rpc_contract {
   use cordis_package_sdk::prelude::*;
   use cordis_package_sdk::rpc::BorrowedSlotProviderSource;
   use cordis_package_sdk::services::http::HttpStreamOpenResponse;
-  use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream, KvStore as RootKvStore, env, fs, http, kv, server, ssr, timer, variables};
+  use cordis_package_sdk::{HttpRequestStream as RootReqStream, HttpResponseStream as RootRespStream, KvStore as RootKvStore, Logger as RootLogger, env, fs, http, kv, server, ssr, timer, variables};
 
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
 
@@ -389,6 +420,7 @@ mod rpc_contract {
       &http::HttpRequest::post("https://example.test/rpc").body_postcard(&42u32).unwrap().timeout_ms(1500),
     );
     assert_wire_parity(&(9u64, b"abc".as_slice()), &http::HttpStreamWriteRequest { stream_id: 9, chunk: b"abc".to_vec() });
+    assert_wire_parity(&(logger::LogLevel::Trace, "sdk", "hello", &[("k", "v")][..]), &logger::LogEntry::trace("sdk", "hello").field("k", "v"));
     assert_wire_parity(&("nightly",), &timer::NamedTimerRequest { name: String::from("nightly") });
     assert_wire_parity(&("RUST_LOG",), &env::EnvGetRequest { key: String::from("RUST_LOG") });
     assert_wire_parity(&("s", "k"), &kv::KvGetRequest { store: String::from("s"), key: String::from("k") });
@@ -539,6 +571,127 @@ mod rpc_contract {
     assert!(store.set_str("big", &oversized_str).unwrap_err().contains("exceeds limit"));
     assert!(store.set("big", &oversized).unwrap_err().contains("exceeds limit"));
     assert!(store.set_with_ttl("big", &oversized, 1_000).unwrap_err().contains("exceeds limit"));
+  }
+
+  #[test]
+  fn rpc_logger_level_helpers_and_scoped_logger_handle() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let captured = Rc::new(RefCell::new(Vec::<logger::LogEntry>::new()));
+    let captured_cb = Rc::clone(&captured);
+
+    let scoped = Logger::new("auth").with_field("service", "oauth").with_fields([("region", "us-west")]);
+    let root_scoped = RootLogger::new(String::from("auth")).with_field("service", "oauth").with_field("region", "us-west");
+    assert_eq!(scoped, root_scoped);
+    assert_eq!(scoped.clone().target(), "auth");
+    assert_eq!(scoped.default_fields(), &[(String::from("service"), String::from("oauth")), (String::from("region"), String::from("us-west"))]);
+    assert!(format!("{scoped:?}").contains("auth"));
+    assert_eq!(scoped.entry(logger::LogLevel::Info, "boot"), logger::LogEntry::info("auth", "boot").field("service", "oauth").field("region", "us-west"));
+
+    // Without a host handler, all logger helpers return UNSUPPORTED_HOST_MSG.
+    assert_eq!(rpc::logger::error("t", "e").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(rpc::logger::warn("t", "w").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(rpc::logger::info("t", "i").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(rpc::logger::debug("t", "d").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(rpc::logger::trace("t", "tr").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(scoped.info("no host").unwrap_err(), UNSUPPORTED_HOST_MSG);
+    assert_eq!(scoped.trace_with("no host", [("k", "v")]).unwrap_err(), UNSUPPORTED_HOST_MSG);
+
+    let oversized_msg = "x".repeat(MAX_WIRE_PAYLOAD_BYTES + 1);
+    assert!(rpc::logger::info("t", &oversized_msg).unwrap_err().contains("exceeds limit"));
+    assert!(scoped.error(&oversized_msg).unwrap_err().contains("exceeds limit"));
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| {
+        assert_eq!(service, SERVICE_LOGGER);
+        assert_eq!(method, "log");
+        let entry: logger::LogEntry = decode(payload).map_err(|e| e.to_string())?;
+        captured_cb.borrow_mut().push(entry);
+        Ok(Vec::new())
+      },
+      || {
+        rpc::logger::error("rpc", "e").unwrap();
+        rpc::logger::warn("rpc", "w").unwrap();
+        rpc::logger::info("rpc", "i").unwrap();
+        rpc::logger::debug("rpc", "d").unwrap();
+        rpc::logger::trace("rpc", "tr").unwrap();
+
+        scoped.error("se").unwrap();
+        scoped.warn("sw").unwrap();
+        scoped.info("si").unwrap();
+        scoped.debug("sd").unwrap();
+        scoped.trace("str").unwrap();
+
+        scoped.error_with("ew", [("code", "500")]).unwrap();
+        scoped.warn_with("ww", [("retry", "1")]).unwrap();
+        scoped.info_with("iw", [("user", "alice")]).unwrap();
+        scoped.debug_with("dw", [("ms", "12")]).unwrap();
+        scoped.trace_with("tw", [("span", "s1"), ("parent", "s0")]).unwrap();
+      },
+    );
+
+    let entries = captured.borrow();
+    assert_eq!(entries.len(), 15);
+    assert_eq!(entries[0], logger::LogEntry::error("rpc", "e"));
+    assert_eq!(entries[1], logger::LogEntry::warn("rpc", "w"));
+    assert_eq!(entries[2], logger::LogEntry::info("rpc", "i"));
+    assert_eq!(entries[3], logger::LogEntry::debug("rpc", "d"));
+    assert_eq!(entries[4], logger::LogEntry::trace("rpc", "tr"));
+
+    let base_fields = [("service", "oauth"), ("region", "us-west")];
+    assert_eq!(entries[5], logger::LogEntry::error("auth", "se").fields(base_fields));
+    assert_eq!(entries[6], logger::LogEntry::warn("auth", "sw").fields(base_fields));
+    assert_eq!(entries[7], logger::LogEntry::info("auth", "si").fields(base_fields));
+    assert_eq!(entries[8], logger::LogEntry::debug("auth", "sd").fields(base_fields));
+    assert_eq!(entries[9], logger::LogEntry::trace("auth", "str").fields(base_fields));
+
+    assert_eq!(entries[10], logger::LogEntry::error("auth", "ew").fields(base_fields).field("code", "500"));
+    assert_eq!(entries[11], logger::LogEntry::warn("auth", "ww").fields(base_fields).field("retry", "1"));
+    assert_eq!(entries[12], logger::LogEntry::info("auth", "iw").fields(base_fields).field("user", "alice"));
+    assert_eq!(entries[13], logger::LogEntry::debug("auth", "dw").fields(base_fields).field("ms", "12"));
+    assert_eq!(entries[14], logger::LogEntry::trace("auth", "tw").fields(base_fields).fields([("span", "s1"), ("parent", "s0")]));
+
+    // Default fields on `scoped` remain untouched after per-call field logging.
+    assert_eq!(scoped.default_fields().len(), 2);
+  }
+
+  #[test]
+  fn http_request_stream_write_returns_u32_and_read_all_clamps_u32_limit() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let seen_max_bytes = Rc::new(RefCell::new(Vec::<Option<u32>>::new()));
+    let seen_max_bytes_cb = Rc::clone(&seen_max_bytes);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_write") => {
+          let req: http::HttpStreamWriteRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.stream_id, 11);
+          assert_eq!(req.chunk, b"hello");
+          encode(&http::HttpStreamWriteResponse { written: 5u32 }).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          seen_max_bytes_cb.borrow_mut().push(req.max_bytes);
+          encode(&http::HttpStreamReadResponse { chunk: b"ok".to_vec(), eof: true }).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_close") => encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string()),
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut req_stream = HttpRequestStream::from_stream_id(11);
+        let written: u32 = req_stream.write(b"hello").expect("u32 written");
+        assert_eq!(written, 5u32);
+        let _ = req_stream.close();
+
+        let mut resp_stream = HttpResponseStream::from_stream_id(12);
+        assert_eq!(resp_stream.read_all(usize::MAX).expect("read_all with usize::MAX"), b"ok");
+      },
+    );
+
+    assert_eq!(*seen_max_bytes.borrow(), vec![Some(u32::MAX)]);
   }
 
   #[test]
@@ -1182,12 +1335,75 @@ mod runtime_and_plugin_contract {
   }
 
   #[test]
+  fn host_runtime_log_level_wrappers_forward_exact_levels_and_messages() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let events = Rc::new(RefCell::new(Vec::<(HostLogLevel, String)>::new()));
+    let events_cb = Rc::clone(&events);
+
+    cordis_package_sdk::runtime::with_host_log_handler(
+      move |level, message| {
+        events_cb.borrow_mut().push((level, message.to_string()));
+      },
+      || {
+        // Prelude re-exports
+        trace("p-trace");
+        debug("p-debug");
+        info("p-info");
+        warn("p-warn");
+        error("p-error");
+
+        // Crate-root re-exports
+        cordis_package_sdk::trace("r-trace");
+        cordis_package_sdk::debug("r-debug");
+        cordis_package_sdk::info("r-info");
+        cordis_package_sdk::warn("r-warn");
+        cordis_package_sdk::error("r-error");
+
+        // runtime module direct functions
+        cordis_package_sdk::runtime::trace("rt-trace");
+        cordis_package_sdk::runtime::debug("rt-debug");
+        cordis_package_sdk::runtime::info("rt-info");
+        cordis_package_sdk::runtime::warn("rt-warn");
+        cordis_package_sdk::runtime::error("rt-error");
+      },
+    );
+
+    assert_eq!(
+      *events.borrow(),
+      vec![
+        (HostLogLevel::Trace, String::from("p-trace")),
+        (HostLogLevel::Debug, String::from("p-debug")),
+        (HostLogLevel::Info, String::from("p-info")),
+        (HostLogLevel::Warn, String::from("p-warn")),
+        (HostLogLevel::Error, String::from("p-error")),
+        (HostLogLevel::Trace, String::from("r-trace")),
+        (HostLogLevel::Debug, String::from("r-debug")),
+        (HostLogLevel::Info, String::from("r-info")),
+        (HostLogLevel::Warn, String::from("r-warn")),
+        (HostLogLevel::Error, String::from("r-error")),
+        (HostLogLevel::Trace, String::from("rt-trace")),
+        (HostLogLevel::Debug, String::from("rt-debug")),
+        (HostLogLevel::Info, String::from("rt-info")),
+        (HostLogLevel::Warn, String::from("rt-warn")),
+        (HostLogLevel::Error, String::from("rt-error")),
+      ]
+    );
+  }
+
+  #[test]
   fn non_wasm32_host_stubs_return_expected_errors_and_defaults() {
     run_disposers();
 
     for lvl in [HostLogLevel::Trace, HostLogLevel::Debug, HostLogLevel::Info, HostLogLevel::Warn, HostLogLevel::Error] {
       log(lvl, "native noop");
     }
+    trace("noop-trace");
+    debug("noop-debug");
+    info("noop-info");
+    warn("noop-warn");
+    error("noop-error");
 
     assert_eq!(emit_raw("topic.a", b"payload").unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
     assert_eq!(emit("topic.a", &42u32).unwrap_err(), GuestError::Host(UNSUPPORTED_HOST_MSG.to_string()));
