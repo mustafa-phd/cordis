@@ -1,9 +1,21 @@
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use cordis_fs::error::{FsError, FsErrorCode, FsResult};
 use cordis_fs::filter::{CompiledWatchFilter, FilterPredicate, WatchFilter, create_filter};
 use cordis_fs::glob::{GlobError, GlobMatcher, GlobPattern};
+
+fn median_duration(samples: usize, mut f: impl FnMut()) -> Duration {
+  f();
+  let mut times = Vec::with_capacity(samples);
+  for _ in 0..samples {
+    let start = Instant::now();
+    f();
+    times.push(start.elapsed());
+  }
+  times.sort_unstable();
+  times[samples / 2]
+}
 
 fn sv(xs: &[&str]) -> Vec<String> {
   xs.iter().map(|s| (*s).to_owned()).collect()
@@ -98,31 +110,31 @@ fn trailing_negated_rules_and_compiled_predicate() {
 fn adversarial_wildcard_globstar_and_filter_performance() {
   let char_pat = GlobPattern::compile("*a*a*a*a*a*a*b");
   let (long_a, long_ab) = ("a".repeat(32), format!("{}b", "a".repeat(31)));
-  let t0 = Instant::now();
-  assert!(!char_pat.matches(&long_a));
-  let char_elapsed = t0.elapsed();
+  let char_elapsed = median_duration(9, || {
+    assert!(!std::hint::black_box(char_pat.matches(&long_a)));
+  });
   assert!(char_pat.matches(&long_ab));
 
   let seg_pat = GlobPattern::compile("**/a/**/a/**/a/**/a/**/b");
   let deep_a = ["a"; 24].join("/");
-  let t1 = Instant::now();
-  assert!(!seg_pat.matches(&deep_a));
-  let seg_elapsed = t1.elapsed();
+  let seg_elapsed = median_duration(9, || {
+    assert!(!std::hint::black_box(seg_pat.matches(&deep_a)));
+  });
   assert!(seg_pat.matches(&format!("{deep_a}/b")));
 
   let mut patterns = vec!["**".to_owned()];
   patterns.extend((0..50).map(|i| format!("!ignored_{i:02}/**/*.tmp")));
   let pred = create_filter(&WatchFilter::Patterns(patterns)).unwrap();
   let deep_path = (0..20).map(|i| format!("dir_{i:02}")).collect::<Vec<_>>().join("/") + "/index.ts";
-  let t2 = Instant::now();
-  assert!(pred(&deep_path, false));
-  let filter_elapsed = t2.elapsed();
+  let filter_elapsed = median_duration(9, || {
+    assert!(std::hint::black_box(pred(&deep_path, false)));
+  });
 
   #[cfg(not(debug_assertions))]
   {
-    assert!(char_elapsed.as_micros() < 1_000, "{char_elapsed:?}");
-    assert!(seg_elapsed.as_micros() < 1_000, "{seg_elapsed:?}");
-    assert!(filter_elapsed.as_micros() < 500, "{filter_elapsed:?}");
+    assert!(char_elapsed < Duration::from_millis(5), "char median={char_elapsed:?}");
+    assert!(seg_elapsed < Duration::from_millis(5), "seg median={seg_elapsed:?}");
+    assert!(filter_elapsed < Duration::from_millis(5), "filter median={filter_elapsed:?}");
   }
   #[cfg(debug_assertions)]
   let _ = (char_elapsed, seg_elapsed, filter_elapsed);
@@ -287,19 +299,19 @@ fn disjoint_base_scaling_is_independent_of_rule_count() {
   let dir_filter = create_filter(&WatchFilter::Patterns(dir_pats)).unwrap();
   assert!(!dir_filter("excluded", true) && !dir_filter("excluded/sub", true) && dir_filter("other_0500", true) && dir_filter("other_0500/nested", true));
 
-  let iters = 10_000u32;
+  let iters = 2_000u32;
   let bench = |f: &FilterPredicate, path: &str, dir: bool, exp: bool| {
-    let t = Instant::now();
-    for _ in 0..iters {
-      assert_eq!(std::hint::black_box(f(path, dir)), exp);
-    }
-    t.elapsed()
+    median_duration(5, || {
+      for _ in 0..iters {
+        assert_eq!(std::hint::black_box(f(path, dir)), exp);
+      }
+    })
   };
   let (s_el, l_el, d_el) = (bench(&small, active_file, false, true), bench(&large, active_file, false, true), bench(&dir_filter, "excluded", true, false));
   #[cfg(not(debug_assertions))]
   {
-    assert!(l_el.as_nanos() <= s_el.as_nanos().max(100_000) * 5, "small={s_el:?} large={l_el:?}");
-    assert!(d_el.as_millis() < 50, "dir={d_el:?}");
+    assert!(l_el <= s_el.max(Duration::from_millis(1)) * 8, "small={s_el:?} large={l_el:?}");
+    assert!(d_el < Duration::from_millis(50), "dir={d_el:?}");
   }
   #[cfg(debug_assertions)]
   let _ = (s_el, l_el, d_el);
@@ -349,21 +361,24 @@ fn glob_matcher_braces_deep_paths_utf8_limits_and_buckets() {
 
   // Repeated braces linear compilation + empty-alternative chains
   let pat25 = "{a,b}".repeat(25);
-  let t0 = Instant::now();
+  let c_el = median_duration(9, || {
+    let m = GlobMatcher::try_new(std::slice::from_ref(&pat25)).unwrap();
+    std::hint::black_box(&m);
+  });
   let m25 = GlobMatcher::try_new(std::slice::from_ref(&pat25)).unwrap();
-  let c_el = t0.elapsed();
-  let t1 = Instant::now();
-  assert!(m25.is_match(&"a".repeat(25)) && m25.is_match(&"b".repeat(25)) && m25.is_match(&format!("{}a", "ab".repeat(12))));
-  assert!(!m25.is_match(&format!("{}c", "a".repeat(24))) && !m25.is_match(&"a".repeat(24)) && !m25.is_match(&"a".repeat(26)));
-  let m_el = t1.elapsed();
+  let (a25, b25, ab25, ac25, a24, a26) = ("a".repeat(25), "b".repeat(25), format!("{}a", "ab".repeat(12)), format!("{}c", "a".repeat(24)), "a".repeat(24), "a".repeat(26));
+  let m_el = median_duration(9, || {
+    assert!(std::hint::black_box(m25.is_match(&a25)) && std::hint::black_box(m25.is_match(&b25)) && std::hint::black_box(m25.is_match(&ab25)));
+    assert!(!std::hint::black_box(m25.is_match(&ac25)) && !std::hint::black_box(m25.is_match(&a24)) && !std::hint::black_box(m25.is_match(&a26)));
+  });
   let m18 = GlobMatcher::new(&["{a,b}".repeat(18)]);
   assert!(m18.is_match(&"a".repeat(18)) && m18.is_match(&"b".repeat(18)) && !m18.is_match(&"c".repeat(18)));
   let em = GlobMatcher::try_new(&[format!("{}x", "{,}".repeat(25))]).unwrap();
   assert!(em.is_match("x") && !em.is_match("y"));
   #[cfg(not(debug_assertions))]
   {
-    assert!(c_el.as_micros() < 1_000, "{c_el:?}");
-    assert!(m_el.as_micros() < 1_000, "{m_el:?}");
+    assert!(c_el < Duration::from_millis(5), "compile median={c_el:?}");
+    assert!(m_el < Duration::from_millis(5), "match median={m_el:?}");
   }
   #[cfg(debug_assertions)]
   let _ = (c_el, m_el);

@@ -7,15 +7,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cordis_fs::local::LocalFs;
+use cordis_fs::local::watcher::watch_path;
 use cordis_fs::safe_open::{SafeOpenOptions, create_dir_all_nofollow, open_dir_nofollow, open_file_nofollow, open_file_nofollow_in};
 use cordis_fs::{
-  BoxFuture, ByteStream, Capabilities, EntryType, FileTimes, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, MkdirOptions, OpContext, ReadOptions, RealpathResult, RemoveOptions,
-  ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchOptions, WriteOptions, WriteResult, bytes_stream,
+  BoxFuture, ByteStream, Capabilities, EntryType, FileTimes, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, MkdirOptions, OpContext, ReadOptions, RealpathResult,
+  RemoveOptions, ResolveAndStatResult, StatOptions, Stats, SupportedOps, TransferOptions, WatchOptions, Watcher, WriteOptions, WriteResult, bytes_stream,
 };
 use futures_util::{TryStreamExt, stream};
 use url::Url;
 
-use crate::common::{ModeRestore, TempDir, TestProvider, assert_err, dir_url, file_url, local_fs, make_confined_fs, make_confined_pair, u, wait_for_event_suffix, wait_for_ready, watch_events};
+use crate::common::{
+  ModeRestore, TempDir, TestProvider, assert_err, assert_no_event_matching, dir_url, file_url, local_fs, make_confined_fs, make_confined_pair, u, wait_for_event_suffix, wait_for_ready, watch_events,
+};
 
 fn mode(p: &Path) -> u32 {
   std::fs::metadata(p).unwrap().permissions().mode() & 0o777
@@ -1269,4 +1272,68 @@ async fn confined_mkdir_and_remove_through_in_policy_absolute_symlinks() {
   // Out-of-policy remove through absolute symlink parent must still be denied
   assert_err(fs.remove(file_url(&escape_link.join("keep_outside.txt")), RemoveOptions::default()).await, FsErrorCode::InterceptDenied);
   assert_eq!(std::fs::read(outside.join("keep_outside.txt")).unwrap(), b"OUTSIDE_UNTOUCHED");
+}
+
+#[tokio::test]
+async fn local_watcher_partial_policy_escape_redaction_and_fifo_rejection() {
+  let base = TempDir::new("watch-sec-partial");
+  let public = base.mkdir("inside/public");
+  let private = base.mkdir("inside/private");
+  let outside = base.mkdir("outside");
+  base.write("inside/private/secret.txt", b"PRIVATE_SECRET");
+  base.write("outside/secret.txt", b"OUTSIDE_SECRET");
+  let link_private = base.symlink(&private, "inside/public/link_private");
+  let link_outside = base.symlink(&outside, "inside/public/link_outside");
+
+  let public_url = dir_url(&public);
+  let private_url = dir_url(&private);
+  let inside_url = dir_url(&base.join("inside"));
+  let outside_url = dir_url(&outside);
+
+  let intercept = FsIntercept::allow(public_url.as_str(), FsPermissionSet::ALL).with_rule(private_url.as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE);
+  let fs = local_fs().with_intercept(intercept.clone()).unwrap();
+
+  // 1. Parent without WATCH, private dir (READ|WRITE only), outside dir, and escaping symlinks rejected with uniform redaction
+  for denied_u in [&inside_url, &private_url, &outside_url] {
+    assert_eq!(fs.watch(denied_u, WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.watch_async(denied_u, WatchOptions::default()).await.err().unwrap().code, FsErrorCode::InterceptDenied);
+  }
+  let forbidden = ["private", "outside", "secret.txt"];
+  for sym_u in [file_url(&link_private), file_url(&link_outside)] {
+    assert_uniform_denied(&fs.watch(&sym_u, WatchOptions::default()).err().unwrap(), &sym_u, &forbidden, "watch_escape_symlink");
+    assert_uniform_denied(&fs.watch_async(&sym_u, WatchOptions::default()).await.err().unwrap(), &sym_u, &forbidden, "watch_async_escape_symlink");
+  }
+
+  // 2. Confined watch on public/ delivers public events and drops private/outside mutations
+  let w_pub = fs.watch_async(&public_url, WatchOptions { filter: None, debounce_ms: Some(15) }).await.unwrap();
+  let (mut rx_pub, _up) = watch_events(&w_pub);
+  base.write("inside/private/secret.txt", b"PRIVATE_UPDATED");
+  base.write("outside/secret.txt", b"OUTSIDE_UPDATED");
+  base.write("inside/public/ok.txt", b"PUBLIC_OK");
+  let ev = wait_for_event_suffix(&mut rx_pub, "/inside/public/ok.txt", Duration::from_secs(3)).await;
+  assert!(ev.url.as_str().ends_with("/inside/public/ok.txt"));
+  assert_no_event_matching(&mut rx_pub, |e| e.url.as_str().contains("/private/") || e.url.as_str().contains("/outside/"), Duration::from_millis(150)).await;
+  w_pub.dispose();
+
+  // 3. Direct watch_path on inside/ with partial FsPolicy ignores private/ and unpermitted symlink targets
+  let policy = Arc::new(FsPolicy::compile(intercept).unwrap());
+  let w_par = Arc::new(Watcher::new(inside_url, WatchOptions { filter: None, debounce_ms: Some(15) }).with_policy(Some(policy)));
+  let (mut rx_par, _upar) = watch_events(&w_par);
+  let dispose = watch_path(Arc::clone(&w_par), base.join("inside")).unwrap();
+  wait_for_ready(&w_par).await;
+
+  base.write("inside/private/hidden.txt", b"hidden");
+  base.write("outside/hidden_out.txt", b"hidden_out");
+  base.write("inside/public/sentinel.txt", b"visible");
+  wait_for_event_suffix(&mut rx_par, "/inside/public/sentinel.txt", Duration::from_secs(3)).await;
+  assert_no_event_matching(&mut rx_par, |e| e.url.as_str().contains("/private/") || e.url.as_str().contains("/outside/") || e.url.as_str().contains("link_"), Duration::from_millis(150)).await;
+  w_par.dispose();
+  dispose();
+
+  // 4. Confined watch on FIFO inside allowed root rejects immediately without blocking
+  let fifo = public.join("pipe.fifo");
+  assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+  let fifo_url = file_url(&fifo);
+  let dl = Duration::from_secs(2);
+  assert_eq!(tokio::time::timeout(dl, fs.watch_async(&fifo_url, WatchOptions::default())).await.unwrap().err().unwrap().code, FsErrorCode::NotSupported);
 }

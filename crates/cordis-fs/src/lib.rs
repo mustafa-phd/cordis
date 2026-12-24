@@ -2002,18 +2002,51 @@ pub mod filter {
         _ => unreachable!(),
       });
     };
-    let rules: Vec<_> = entries
-      .iter()
-      .map(|entry| {
-        let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
-        let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
-        let base: Vec<_> = segs.iter().map_while(|s| as_literal(s, false)).collect();
-        Ok((neg, base.join("/"), (base.len() < segs.len()).then(|| GlobPattern::compile(&segs.join("/")))))
-      })
-      .collect::<FsResult<_>>()?;
+    let mut rules = Vec::with_capacity(entries.len());
+    let mut global = Vec::new();
+    let mut by_first: std::collections::HashMap<String, Vec<usize>> = std::collections::HashMap::new();
+    let mut max_pos = None;
+    for (idx, entry) in entries.iter().enumerate() {
+      let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
+      let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
+      let base: Vec<_> = segs.iter().map_while(|s| as_literal(s, false)).collect();
+      if !neg {
+        max_pos = Some(idx);
+      }
+      if let Some(first) = base.first() {
+        by_first.entry(first.clone()).or_default().push(idx);
+      } else {
+        global.push(idx);
+      }
+      rules.push((neg, base.join("/"), (base.len() < segs.len()).then(|| GlobPattern::compile(&segs.join("/")))));
+    }
     Ok(Arc::new(move |path: &str, is_dir: bool| {
-      let best = rules.iter().enumerate().rev().find_map(|(i, (_, base, pat))| (path_prefix_match(base, path) && pat.as_ref().is_none_or(|g| matches_upward(g, path, base.len()))).then_some(i));
-      best.is_some_and(|i| !rules[i].0) || (is_dir && rules[best.map_or(0, |i| i + 1)..].iter().any(|(neg, base, _)| !neg && (path_prefix_match(base, path) || path_prefix_match(path, base))))
+      let first = path.split('/').next().unwrap_or("");
+      let bucket = (!first.is_empty()).then(|| by_first.get(first).map(Vec::as_slice)).flatten().unwrap_or(&[]);
+      let find_best = |idxs: &[usize]| {
+        idxs.iter().rev().copied().find(|&i| {
+          let (_, ref base, ref pat) = rules[i];
+          path_prefix_match(base, path) && pat.as_ref().is_none_or(|g| matches_upward(g, path, base.len()))
+        })
+      };
+      let best = find_best(&global).max(find_best(bucket));
+      if best.is_some_and(|i| !rules[i].0) {
+        return true;
+      }
+      if !is_dir {
+        return false;
+      }
+      let min_idx = best.map_or(0, |i| i + 1);
+      if path.is_empty() {
+        return max_pos.is_some_and(|m| m >= min_idx);
+      }
+      let has_pos = |idxs: &[usize]| {
+        idxs.iter().rev().copied().take_while(|&i| i >= min_idx).any(|i| {
+          let (neg, ref base, _) = rules[i];
+          !neg && (path_prefix_match(base, path) || path_prefix_match(path, base))
+        })
+      };
+      has_pos(&global) || has_pos(bucket)
     }))
   }
 }

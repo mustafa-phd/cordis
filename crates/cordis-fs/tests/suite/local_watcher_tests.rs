@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cordis_fs::local::watcher::{DebounceQueue, classify_event_kind, watch_path};
-use cordis_fs::{FsErrorCode, FsIntercept, FsPermissionSet, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions};
+use cordis_fs::{FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions};
 use notify::event::{CreateKind, EventKind, ModifyKind, RemoveKind, RenameMode};
 use url::Url;
 
@@ -738,4 +738,146 @@ async fn confined_watch_escapes_ancestor_symlink_root_reuse_and_new_subtree_file
     d_reuse.symlink(&outside, "allowed");
     assert_eq!(c_reuse.watch_async(allowed_url, WatchOptions::default()).await.err().unwrap().code, FsErrorCode::InterceptDenied);
   }
+}
+
+#[test]
+fn watch_path_rejects_invalid_or_unconfined_targets_and_saturates_debounce_cap() {
+  let dir = TempDir::new("watch-neg-targets");
+  let outside = TempDir::new("watch-neg-outside");
+  let inside = dir.mkdir("inside");
+  let outside_file = outside.write("secret.txt", b"secret");
+
+  // 1. Escaping filter pattern rejected cleanly by watch_path
+  let w_bad_filter = Arc::new(Watcher::new(dir.url("inside/"), WatchOptions { filter: Some(WatchFilter::Patterns(vec!["../outside".into()])), debounce_ms: None }));
+  let err = watch_path(w_bad_filter, inside.clone()).err().expect("escaping filter must fail");
+  assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+  // 2. Direct watch_path with confined policy rejects out-of-root path cleanly
+  let conf_pol = Arc::new(FsPolicy::compile(FsIntercept::allow(dir.url("inside/").as_str(), FsPermissionSet::WATCH)).unwrap());
+  let w_out = Arc::new(Watcher::new(dir.url("inside/"), WatchOptions::default()).with_policy(Some(Arc::clone(&conf_pol))));
+  let err = watch_path(w_out, outside_file.clone()).err().expect("out-of-root watch_path must fail");
+  assert_eq!(err.code, FsErrorCode::InterceptDenied);
+
+  #[cfg(unix)]
+  {
+    // 3. Non-regular FIFO target rejected immediately with NotSupported
+    let fifo = dir.join("pipe.fifo");
+    assert!(std::process::Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+    let fifo_url = Url::from_file_path(&fifo).unwrap();
+    let err = watch_path(Arc::new(Watcher::new(fifo_url.clone(), WatchOptions::default())), fifo.clone()).err().expect("FIFO watch must fail");
+    assert_eq!(err.code, FsErrorCode::NotSupported);
+    let fs = local_fs();
+    assert_eq!(fs.watch(&fifo_url, WatchOptions::default()).err().expect("Fs::watch FIFO must fail").code, FsErrorCode::NotSupported);
+
+    // 4. Dangling symlink -> NotFound, symlink cycle -> InvalidPath, escaping symlink under confined watch_path -> InterceptDenied
+    let dangling = dir.symlink(dir.join("missing_target"), "dangling_link");
+    let err = watch_path(Arc::new(Watcher::new(Url::from_file_path(&dangling).unwrap(), WatchOptions::default())), dangling).err().expect("dangling symlink watch must fail");
+    assert_eq!(err.code, FsErrorCode::NotFound);
+
+    let loop_link = dir.symlink("loop_link", "loop_link");
+    let err = watch_path(Arc::new(Watcher::new(Url::from_file_path(&loop_link).unwrap(), WatchOptions::default())), loop_link).err().expect("symlink loop watch must fail");
+    assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+    let esc_link = dir.symlink(outside.path(), "inside/escape_dir");
+    let esc_url = Url::from_file_path(&esc_link).unwrap();
+    let w_esc = Arc::new(Watcher::new(esc_url, WatchOptions::default()).with_policy(Some(Arc::clone(&conf_pol))));
+    let err = watch_path(w_esc, esc_link).err().expect("escaping symlink watch_path must fail");
+    assert_eq!(err.code, FsErrorCode::InterceptDenied);
+  }
+
+  // 5. MAX_DEBOUNCE_PENDING (16_384) cap saturation: bounds pending entries without unbounded growth or panic
+  let base = Instant::now();
+  let debounce = Duration::from_millis(100);
+  let max_pending = 16_384usize;
+  let mut q = DebounceQueue::new(debounce, max_pending);
+  for i in 0..max_pending {
+    assert!(q.push(PathBuf::from(format!("/cap/{i}")), WatchEventKind::Create, base).is_none());
+  }
+  assert_eq!(q.len(), max_pending);
+
+  // Additional distinct paths beyond cap are immediately emitted rather than growing pending map
+  for i in max_pending..(max_pending + 256) {
+    let p = PathBuf::from(format!("/cap/{i}"));
+    assert_eq!(q.push(p.clone(), WatchEventKind::Modify, base + Duration::from_millis(5)), Some((p, WatchEventKind::Modify)));
+    assert_eq!(q.len(), max_pending);
+  }
+
+  // Existing pending keys still coalesce in-place at capacity and compact stale deadlines safely
+  for round in 1..=6u64 {
+    let t = base + Duration::from_millis(10 * round);
+    for i in 0..16usize {
+      assert!(q.push(PathBuf::from(format!("/cap/{i}")), WatchEventKind::Modify, t).is_none());
+    }
+    assert_eq!(q.len(), max_pending);
+  }
+  assert!(q.push(PathBuf::from("/cap/0"), WatchEventKind::Remove, base + Duration::from_millis(70)).is_none());
+  assert_eq!(q.len(), max_pending);
+
+  // Drain all pending entries once deadlines elapse and verify queue recovers cleanly
+  let mut drained = Vec::new();
+  q.drain_due(base + Duration::from_millis(200), &mut drained);
+  assert_eq!(drained.len(), max_pending);
+  assert!(q.is_empty() && q.next_due().is_none());
+  assert!(drained.iter().any(|(p, k)| p == Path::new("/cap/0") && *k == WatchEventKind::Remove));
+
+  // Fresh entries are accepted again after draining
+  assert!(q.push(PathBuf::from("/cap/fresh"), WatchEventKind::Create, base + Duration::from_millis(250)).is_none());
+  assert_eq!(q.len(), 1);
+
+  // Zero-capacity queue immediately passes through every event
+  let mut zero_cap = DebounceQueue::new(debounce, 0);
+  assert_eq!(zero_cap.push(PathBuf::from("/zero/a"), WatchEventKind::Create, base), Some((PathBuf::from("/zero/a"), WatchEventKind::Create)));
+  assert!(zero_cap.is_empty());
+}
+
+#[tokio::test]
+async fn watch_path_partial_and_denied_fs_policy_filters_events_deterministically() {
+  let root = TempDir::new("watch-policy-partial");
+  let stage = TempDir::new("watch-policy-stage");
+  root.mkdir("allowed");
+  root.mkdir("denied");
+  stage.write("moved_denied/secret.txt", b"secret-subtree");
+  stage.write("moved_allowed/ok.txt", b"allowed-subtree");
+
+  let fs = local_fs();
+
+  // 1. Deny-all and read/write-only (no WATCH) policies reject Fs::watch and Fs::watch_async
+  let deny_all_fs = fs.with_intercept(FsIntercept::deny_all()).unwrap();
+  assert_eq!(deny_all_fs.watch(root.url(""), WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+  assert_eq!(deny_all_fs.watch_async(root.url(""), WatchOptions::default()).await.err().unwrap().code, FsErrorCode::InterceptDenied);
+
+  let no_watch_fs = fs.with_intercept(FsIntercept::allow(root.url("").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+  assert_eq!(no_watch_fs.watch(root.url(""), WatchOptions::default()).err().unwrap().code, FsErrorCode::InterceptDenied);
+  assert_eq!(no_watch_fs.watch_async(root.url("allowed/"), WatchOptions::default()).await.err().unwrap().code, FsErrorCode::InterceptDenied);
+
+  // Direct Watcher with deny-all policy suppresses emit_event for all files
+  let deny_pol = Arc::new(FsPolicy::compile(FsIntercept::deny_all()).unwrap());
+  let w_deny = Arc::new(Watcher::new(root.url(""), WatchOptions::default()).with_policy(Some(deny_pol)));
+  let (mut rx_deny, _ud) = watch_events(&w_deny);
+  w_deny.emit_event(WatchEvent { url: root.url("allowed/suppressed.txt"), kind: WatchEventKind::Create });
+  assert!(rx_deny.try_recv().is_err());
+  w_deny.dispose();
+
+  // 2. Partial FsPolicy (WATCH only on allowed/) on watch_path over parent root suppresses denied/ events and moved subtrees
+  let partial_pol = Arc::new(FsPolicy::compile(FsIntercept::allow(root.url("allowed/").as_str(), FsPermissionSet::WATCH).with_rule(root.url("denied/").as_str(), FsPermissionSet::READ)).unwrap());
+  let w = Arc::new(Watcher::new(root.url(""), WatchOptions { filter: None, debounce_ms: Some(15) }).with_policy(Some(partial_pol)));
+  let (mut rx, _u) = watch_events(&w);
+  let dispose = watch_path(Arc::clone(&w), root.path().to_path_buf()).unwrap();
+  wait_for_ready(&w).await;
+
+  // Mutate denied/ and move a subtree into denied/ BEFORE mutating allowed/ and writing sentinel
+  root.write("denied/secret.txt", b"must-not-emit");
+  std::fs::rename(stage.join("moved_denied"), root.join("denied/moved_denied")).unwrap();
+  std::fs::rename(stage.join("moved_allowed"), root.join("allowed/moved_allowed")).unwrap();
+  root.write("allowed/permitted.txt", b"must-emit");
+  root.write("allowed/sentinel.txt", b"done");
+
+  let mut recorded = wait_for_suffixes(&mut rx, &["/allowed/moved_allowed/ok.txt", "/allowed/permitted.txt", "/allowed/sentinel.txt"], Duration::from_secs(5)).await;
+  while let Ok(ev) = rx.try_recv() {
+    recorded.push(ev);
+  }
+  assert!(!recorded.iter().any(|e| e.url.as_str().contains("/denied/")), "denied policy path must not emit watch events: {recorded:?}");
+
+  w.dispose();
+  dispose();
 }
