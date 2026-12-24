@@ -587,6 +587,10 @@ macro_rules! option_setters {
   };
 }
 
+fn duration_to_ms(d: Duration) -> u64 {
+  d.as_millis().min(u64::MAX as u128) as u64
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {
   pub max_retries: Option<u32>,
@@ -602,6 +606,12 @@ impl RetryConfig {
     Self::default()
   }
   option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool);
+  pub fn delay_duration(self, d: Duration) -> Self {
+    self.delay(duration_to_ms(d))
+  }
+  pub fn max_delay_duration(self, d: Duration) -> Self {
+    self.max_delay(duration_to_ms(d))
+  }
   pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
     self.methods = Some(v.into_iter().map(Into::into).collect());
     self
@@ -1084,6 +1094,21 @@ impl HttpConfig {
   pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
     self.header("authorization", format!("Bearer {}", tok.as_ref()))
   }
+  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
+  }
+  pub fn timeout_duration(self, d: Duration) -> Self {
+    self.timeout(duration_to_ms(d))
+  }
+  pub fn connect_timeout_duration(self, d: Duration) -> Self {
+    self.connect_timeout(duration_to_ms(d))
+  }
+  pub fn headers_timeout_duration(self, d: Duration) -> Self {
+    self.headers_timeout(duration_to_ms(d))
+  }
+  pub fn body_timeout_duration(self, d: Duration) -> Self {
+    self.body_timeout(duration_to_ms(d))
+  }
   pub fn with_tls(self, tls: HttpTlsConfig) -> Self {
     self.tls(tls)
   }
@@ -1203,6 +1228,27 @@ impl RequestConfig {
   pub fn base_url(mut self, v: impl Into<String>) -> Self {
     self.config.base_url = Some(v.into());
     self
+  }
+  pub fn user_agent(self, v: impl Into<String>) -> Self {
+    self.header("user-agent", v)
+  }
+  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
+    self.header("authorization", format!("Bearer {}", tok.as_ref()))
+  }
+  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(self, u: U, p: Option<P>) -> Self {
+    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
+  }
+  pub fn timeout_duration(self, d: Duration) -> Self {
+    self.timeout(duration_to_ms(d))
+  }
+  pub fn connect_timeout_duration(self, d: Duration) -> Self {
+    self.connect_timeout(duration_to_ms(d))
+  }
+  pub fn headers_timeout_duration(self, d: Duration) -> Self {
+    self.headers_timeout(duration_to_ms(d))
+  }
+  pub fn body_timeout_duration(self, d: Duration) -> Self {
+    self.body_timeout(duration_to_ms(d))
   }
   pub fn method(mut self, m: impl Into<String>) -> Self {
     self.method = Some(m.into());
@@ -3011,7 +3057,9 @@ fn maybe_decompress_response(resp: HttpResponse, max_body: Option<usize>, max_ra
   }
   #[cfg(not(target_arch = "wasm32"))]
   {
-    if matches!(resp.status, 100..=199 | 204 | 304) || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD")) || resp.headers.get("content-length").is_some_and(|v| v.trim() == "0")
+    if matches!(resp.status, 100..=199 | 204 | 304)
+      || resp.meta.as_ref().is_some_and(|m| m.method.eq_ignore_ascii_case("HEAD"))
+      || (resp.headers.get("content-length").is_some_and(|v| v.trim() == "0") && !resp.headers.contains("transfer-encoding"))
     {
       return Ok(resp);
     }
@@ -3728,7 +3776,9 @@ impl<'a> RequestBuilder<'a> {
   forward_req!(
     one: [
       omit_header: impl Into<String>, headers: HeaderPatch, body: impl Into<RequestBody>,
+      user_agent: impl Into<String>,
       timeout: u64, connect_timeout: u64, headers_timeout: u64, body_timeout: u64,
+      timeout_duration: Duration, connect_timeout_duration: Duration, headers_timeout_duration: Duration, body_timeout_duration: Duration,
       redirect: RedirectMode, max_redirects: usize, max_body_bytes: usize, auto_decompress: bool,
       max_decompression_ratio: usize, retry: RetryConfig, proxy: ProxyConfig,
       block_private_ips: bool, allow_loopback: bool, signal: AbortSignal,
@@ -4452,17 +4502,16 @@ impl HttpTransport for WasmStubTransport {
 #[cfg(not(target_arch = "wasm32"))]
 mod transport_native {
   use std::cell::RefCell;
+  use std::collections::HashMap;
   use std::collections::hash_map::DefaultHasher;
   use std::future::Future;
   use std::hash::{Hash, Hasher};
   use std::io;
-  use std::net::SocketAddr;
+  use std::net::{IpAddr, SocketAddr};
   use std::pin::Pin;
   use std::rc::Rc;
-  #[cfg(feature = "tls")]
-  use std::sync::Arc;
-  use std::sync::Mutex;
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+  use std::sync::{Arc, Mutex};
   use std::thread::JoinHandle;
   use std::time::{Duration, Instant};
 
@@ -4939,20 +4988,78 @@ mod transport_native {
 
   static NEXT_TRANSPORT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-  thread_local! {
-    static LOCAL_CLIENT_POOLS: RefCell<LruCache<u64, ClientPool>> = RefCell::new(LruCache::with_capacity(16));
-  }
+  const LOCAL_CLIENT_POOLS_CAP: usize = 16;
 
-  fn local_worker_env(id: u64, max_pool: usize, dns: SsrfDnsCache, pin_ttl: Duration) -> WorkerEnv {
-    let pool = LOCAL_CLIENT_POOLS.with(|cell| {
-      let mut map = cell.borrow_mut();
-      if let Some(p) = map.get(&id) {
+  struct LocalClientPools {
+    pools: HashMap<u64, ClientPool>,
+    live: Vec<(u64, Arc<AtomicBool>)>,
+  }
+  impl LocalClientPools {
+    fn new() -> Self {
+      Self { pools: HashMap::with_capacity(LOCAL_CLIENT_POOLS_CAP), live: Vec::with_capacity(LOCAL_CLIENT_POOLS_CAP) }
+    }
+    fn drain_pool(pool: ClientPool) {
+      if let Ok(mut g) = pool.try_borrow_mut() {
+        g.drain_all();
+      }
+    }
+    fn evict_closed(&mut self) {
+      self.live.retain(|(eid, closed)| {
+        if closed.load(Ordering::Acquire) {
+          if let Some(p) = self.pools.remove(eid) {
+            Self::drain_pool(p);
+          }
+          false
+        } else {
+          true
+        }
+      });
+    }
+    fn evict_id(&mut self, id: u64) {
+      if let Some(p) = self.pools.remove(&id) {
+        Self::drain_pool(p);
+      }
+      self.live.retain(|(eid, _)| *eid != id);
+      self.evict_closed();
+    }
+    fn get_or_insert(&mut self, id: u64, max_pool: usize, closed: &Arc<AtomicBool>) -> ClientPool {
+      self.evict_closed();
+      if let Some(p) = self.pools.get(&id) {
+        if let Some(pos) = self.live.iter().position(|(eid, _)| *eid == id)
+          && pos + 1 < self.live.len()
+        {
+          let entry = self.live.remove(pos);
+          self.live.push(entry);
+        }
         return Rc::clone(p);
       }
+      if self.live.len() >= LOCAL_CLIENT_POOLS_CAP {
+        let (old_id, _) = self.live.remove(0);
+        if let Some(p) = self.pools.remove(&old_id) {
+          Self::drain_pool(p);
+        }
+      }
       let p = Rc::new(RefCell::new(LruCache::with_capacity(max_pool.max(1))));
-      map.insert(id, Rc::clone(&p));
+      self.pools.insert(id, Rc::clone(&p));
+      self.live.push((id, Arc::clone(closed)));
       p
+    }
+  }
+
+  thread_local! {
+    static LOCAL_CLIENT_POOLS: RefCell<LocalClientPools> = RefCell::new(LocalClientPools::new());
+  }
+
+  fn evict_local_pool(id: u64) {
+    let _ = LOCAL_CLIENT_POOLS.try_with(|cell| {
+      if let Ok(mut map) = cell.try_borrow_mut() {
+        map.evict_id(id);
+      }
     });
+  }
+
+  fn local_worker_env(id: u64, max_pool: usize, closed: &Arc<AtomicBool>, dns: SsrfDnsCache, pin_ttl: Duration) -> WorkerEnv {
+    let pool = LOCAL_CLIENT_POOLS.with(|cell| cell.borrow_mut().get_or_insert(id, max_pool, closed));
     WorkerEnv { pool, dns, pin_ttl }
   }
 
@@ -4961,7 +5068,7 @@ mod transport_native {
     workers: Vec<mpsc::UnboundedSender<WorkerCmd>>,
     handles: Mutex<Vec<JoinHandle<()>>>,
     next_worker: AtomicUsize,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     dns: SsrfDnsCache,
     pin_ttl: Duration,
     pool_limit: usize,
@@ -4990,7 +5097,7 @@ mod transport_native {
         workers: Vec::new(),
         handles: Mutex::new(Vec::new()),
         next_worker: AtomicUsize::new(0),
-        closed: AtomicBool::new(true),
+        closed: Arc::new(AtomicBool::new(true)),
         dns: SsrfDnsCache::new(),
         pin_ttl: Duration::from_millis(DEFAULT_DNS_CACHE_TTL_MS),
         pool_limit: 64,
@@ -5003,6 +5110,10 @@ mod transport_native {
     }
     pub fn is_closed(&self) -> bool {
       self.closed.load(Ordering::Acquire)
+    }
+    #[doc(hidden)]
+    pub fn local_pool_count() -> usize {
+      LOCAL_CLIENT_POOLS.try_with(|cell| cell.borrow().pools.len()).unwrap_or(0)
     }
     fn next_worker_slot(&self) -> usize {
       if self.workers.is_empty() { 0 } else { self.next_worker.fetch_add(1, Ordering::Relaxed) % self.workers.len() }
@@ -5041,7 +5152,7 @@ mod transport_native {
         workers,
         handles: Mutex::new(handles),
         next_worker: AtomicUsize::new(0),
-        closed: AtomicBool::new(false),
+        closed: Arc::new(AtomicBool::new(false)),
         dns,
         pin_ttl,
         pool_limit: max_pool,
@@ -5075,6 +5186,7 @@ mod transport_native {
           let _ = tx.send(WorkerCmd::Shutdown);
         }
       }
+      evict_local_pool(self.id);
       self.handles.lock().map_or_default(|mut g| std::mem::take(&mut *g))
     }
   }
@@ -5125,7 +5237,7 @@ mod transport_native {
       };
       let (tx, rx) = oneshot::channel();
       if ntex::rt::System::try_current().is_some() {
-        let env = local_worker_env(self.id, self.pool_limit, self.dns.clone(), self.pin_ttl);
+        let env = local_worker_env(self.id, self.pool_limit, &self.closed, self.dns.clone(), self.pin_ttl);
         ntex::rt::spawn(async move { execute_fetch(env, url, init, tls, tls_digest, tx).await });
       } else {
         let slot = self.worker_slot_for(&url, &init);
@@ -5157,7 +5269,7 @@ mod transport_native {
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum PoolKeyTarget {
-    Direct,
+    Direct { target_ip: Option<IpAddr> },
     Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, target_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -5231,10 +5343,10 @@ mod transport_native {
     Ok(())
   }
 
-  async fn validate_ssrf_target(dns: &SsrfDnsCache, url: &Url, pinned: Option<&[SocketAddr]>, bp: bool, lb: bool) -> Result<Option<Vec<SocketAddr>>, HttpError> {
+  async fn validate_ssrf_target(dns: &SsrfDnsCache, url: &Url, pinned: Option<Vec<SocketAddr>>, bp: bool, lb: bool) -> Result<Option<Vec<SocketAddr>>, HttpError> {
     let ssrf_err = |m: &str| HttpError::config_error(format!("{SSRF_BLOCKED_PREFIX} {m}"));
     if !bp {
-      return Ok(pinned.map(<[SocketAddr]>::to_vec));
+      return Ok(pinned);
     }
     if !matches!(url.scheme(), "http" | "https") {
       return Err(ssrf_err("disallowed target scheme"));
@@ -5246,7 +5358,7 @@ mod transport_native {
       if addrs.iter().any(|sa| is_blocked_ip(sa.ip(), lb)) {
         return Err(ssrf_err("target resolves to a blocked IP address"));
       }
-      return Ok(Some(addrs.to_vec()));
+      return Ok(Some(addrs));
     }
     let host = url.host_str().ok_or_else(|| ssrf_err("missing target host"))?;
     dns.resolve_host_port_with_loopback(host, url.port_or_known_default().unwrap_or(80), lb).await.map(Some).map_err(|e| ssrf_err(&e.sanitized_reason()))
@@ -5314,7 +5426,7 @@ mod transport_native {
       {
         return Err(abort_reason_to_error(sig.reason().unwrap_or_else(|| "request aborted".into()), &init.method, &url_str));
       }
-      let resolved_pinned = validate_ssrf_target(&env.dns, &url, init.pinned_addrs.as_deref(), init.block_private_ips, init.allow_loopback).await?;
+      let resolved_pinned = validate_ssrf_target(&env.dns, &url, init.pinned_addrs.take(), init.block_private_ips, init.allow_loopback).await?;
       if !matches!(url.scheme(), "http" | "https") {
         return Err(HttpError::config_error(format!("unsupported URL scheme '{}'", url.scheme())));
       }
@@ -5349,7 +5461,7 @@ mod transport_native {
         base: base_key,
         target: match &init.proxy {
           Some(proxy) => PoolKeyTarget::Proxy { is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, target_addr, auth: proxy_auth_digest },
-          None => PoolKeyTarget::Direct,
+          None => PoolKeyTarget::Direct { target_ip: target_addr.map(|a| a.ip()) },
         },
       };
       let proxy_auth = init.proxy.as_ref().filter(|_| !is_https && !init.headers.map.contains_key(&PROXY_AUTHORIZATION)).and_then(|p| p.authorization.as_deref());
@@ -5388,20 +5500,31 @@ mod transport_native {
       };
 
       let addr_count = resolved_pinned.as_ref().map_or(1, Vec::len);
-      let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
+      let headers_dl = req_timeout.and_then(|ms| Instant::now().checked_add(Duration::from_millis(ms)));
+      let remaining_to = || -> Result<Option<(Duration, u64)>, HttpError> {
+        match (headers_dl, req_timeout) {
+          (Some(dl), Some(ms)) => match dl.checked_duration_since(Instant::now()) {
+            Some(rem) if !rem.is_zero() => Ok(Some((rem, ms))),
+            _ => Err(HttpError::timeout(&init.method, &url_str, ms)),
+          },
+          _ => Ok(None),
+        }
+      };
       let mut last_res = None;
       let mut used_pool_key = None;
       for idx in 0..addr_count {
+        let attempt_to = remaining_to()?;
         let addr = resolved_pinned.as_ref().map(|v| v[idx]);
         let pool_key = make_pool_key(addr);
         let client = get_or_build_client(&env, &init, &pool_key, &tls);
         used_pool_key = Some(pool_key);
         let is_last = idx + 1 == addr_count;
         let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
-        let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
+        let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), attempt_to, init.signal.as_ref(), &init.method, &url_str).await {
           Ok(Err(e)) if can_retry_stale && is_stale_disconnect(&e) => {
+            let retry_to = remaining_to()?;
             let retry_body = init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body));
-            run_with_timeout_and_abort(send_once(&client, retry_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await
+            run_with_timeout_and_abort(send_once(&client, retry_body, addr), retry_to, init.signal.as_ref(), &init.method, &url_str).await
           }
           other => other,
         };
