@@ -19,8 +19,8 @@ mod runtime;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod host {
   pub use crate::runtime::{
-    CapabilitySource, OutboundHostMatcher, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState, Wire, format_capability_denial,
-    format_capability_denial_with_source,
+    CapabilitySource, OutboundHostMatcher, WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmEvent, WasmRpcCallerContext, WasmRpcContextHandler, WasmRpcHandler, WasmRpcService, WasmStoreState,
+    Wire, format_capability_denial, format_capability_denial_with_source,
   };
 }
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]

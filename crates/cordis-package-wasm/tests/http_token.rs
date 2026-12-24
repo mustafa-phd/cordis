@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 
 use cordis_package_wasm::wire::codec::encode;
-use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
+use cordis_package_wasm::wire::services::http::{HttpRequest, HttpResponse, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, validate_http_headers};
 use cordis_package_wasm::wire::services::server::{HttpRequestEnvelope, HttpResponseEnvelope};
 
 #[test]
@@ -158,5 +158,47 @@ fn http_request_and_response_envelopes_fail_fast_on_crlf_and_nul_headers() {
     assert!(bad_http_req.validate_headers().is_err());
     let bad_http_resp = HttpResponse { status: 200, headers: vec![("x-test".into(), injected.into())], body: Vec::new() };
     assert!(bad_http_resp.validate_headers().is_err());
+  }
+}
+
+#[test]
+fn field_value_validator_matches_rfc9110_across_all_ascii_and_obs_text() {
+  let mut valid_ascii_count = 0usize;
+  for byte in 0x00u8..=0x7Fu8 {
+    let raw = [byte];
+    let single = core::str::from_utf8(&raw).expect("ASCII byte is valid UTF-8");
+    let embedded = format!("a{single}b");
+    let expected = byte == b'\t' || (0x20..=0x7E).contains(&byte);
+    assert_eq!(is_valid_http_field_value(single), expected, "field value mismatch for byte 0x{byte:02x}");
+    assert_eq!(is_valid_http_field_value(&embedded), expected, "embedded field value mismatch for byte 0x{byte:02x}");
+    assert_eq!(is_valid_http_header_value(single), expected, "header value mismatch for byte 0x{byte:02x}");
+    assert_eq!(is_valid_http_header_value(&embedded), expected, "embedded header value mismatch for byte 0x{byte:02x}");
+    if expected {
+      valid_ascii_count += 1;
+    }
+  }
+  // HTAB (0x09) + SP..=~ (0x20..=0x7E, 95 bytes) = 96 valid ASCII bytes.
+  assert_eq!(valid_ascii_count, 96);
+
+  // Non-ASCII UTF-8 (>= 0x80 bytes) and HTAB are accepted.
+  for ok in ["", "\t", "a\tb", " ", " ~", "é", "héader", "日本語", "val-🚀", "\u{0080}", "\u{00A0}", "café\tlatte"] {
+    assert!(is_valid_http_field_value(ok), "expected {ok:?} to be valid field value");
+    assert!(is_valid_http_header_value(ok), "expected {ok:?} to be valid header value");
+    assert!(validate_http_headers(&[("x-ok".into(), ok.into())]).is_ok(), "expected header value {ok:?} to pass");
+    assert!(HttpResponseEnvelope::text("ok").header("x-ok", ok).validate_headers().is_ok());
+  }
+
+  // All C0 controls (0x00..=0x08, 0x0A..=0x1F) and DEL (0x7F) are rejected across all validators.
+  for byte in (0x00u8..=0x08u8).chain(0x0Au8..=0x1Fu8).chain(core::iter::once(0x7Fu8)) {
+    let ch = byte as char;
+    let bad = format!("v{ch}1");
+    assert!(!is_valid_http_field_value(&bad), "expected 0x{byte:02x} to be rejected");
+    assert!(validate_http_headers(&[("x-test".into(), bad.clone())]).is_err(), "validate_http_headers must reject 0x{byte:02x}");
+    assert!(HttpRequest::get("https://example.test/").header("x-test", bad.clone()).validate_headers().is_err());
+    assert!(HttpResponse { status: 200, headers: vec![("x-test".into(), bad.clone())], body: Vec::new() }.validate_headers().is_err());
+    assert!(HttpResponseEnvelope::text("ok").header("x-test", bad.clone()).validate_headers().is_err());
+    let mut bad_status = HttpResponseEnvelope::text("ok");
+    bad_status.status_text = bad;
+    assert!(bad_status.validate_headers().is_err(), "HttpResponseEnvelope status_text must reject 0x{byte:02x}");
   }
 }

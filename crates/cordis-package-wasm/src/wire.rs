@@ -732,14 +732,21 @@ pub mod services {
       !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
     }
 
-    /// Returns `true` if `s` is a valid HTTP header value free of CR (`\r`), LF (`\n`), and NUL (`\0`) bytes.
+    /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`),
+    /// allowing HTAB (`0x09`), `0x20..=0x7E`, and `>= 0x80` while rejecting C0 controls (`0x00..=0x08`, `0x0A..=0x1F`) and DEL (`0x7F`).
+    #[inline]
+    pub fn is_valid_http_field_value(value: &str) -> bool {
+      value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+    }
+
+    /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
     #[inline]
     pub fn is_valid_http_header_value(s: &str) -> bool {
-      !s.bytes().any(|b| matches!(b, b'\r' | b'\n' | b'\0'))
+      is_valid_http_field_value(s)
     }
 
     /// Validates all `(name, value)` HTTP headers in O(n) with zero heap allocations,
-    /// rejecting invalid RFC 9110 header names and CR (`\r`), LF (`\n`), or NUL (`\0`) bytes.
+    /// rejecting invalid RFC 9110 header names, C0 control bytes, and DEL (`0x7F`).
     #[inline]
     pub fn validate_http_headers(headers: &[(String, String)]) -> Result<(), &'static str> {
       for (name, value) in headers {
