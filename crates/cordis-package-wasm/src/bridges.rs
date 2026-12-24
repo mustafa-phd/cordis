@@ -1074,6 +1074,7 @@ impl<T> Default for OwnedBridgeTable<T> {
 
 #[cfg(any(feature = "bridge-server", feature = "bridge-http", feature = "bridge-timer", feature = "bridge-ssr"))]
 impl<T> OwnedBridgeTable<T> {
+  #[cfg(any(feature = "bridge-server", feature = "bridge-ssr"))]
   fn len(&self) -> usize {
     self.entries.len()
   }
@@ -1097,11 +1098,13 @@ impl<T> OwnedBridgeTable<T> {
     self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
   }
 
+  #[cfg(any(feature = "bridge-server", feature = "bridge-timer", feature = "bridge-ssr"))]
   fn insert(&mut self, id: u64, owner: Option<u64>, value: T) {
     self.entries.insert(id, OwnedBridgeEntry { owner, value, disposer: None });
     self.counts.inc(owner);
   }
 
+  #[cfg(any(feature = "bridge-timer", feature = "bridge-ssr"))]
   fn get(&self, id: u64) -> Option<&T> {
     self.entries.get(&id).map(|e| &e.value)
   }
@@ -1429,7 +1432,7 @@ pub mod kv {
     BytesLimit { next_total: usize, max: usize },
   }
 
-  type PutBucketResult = Result<Option<KvEntry>, Result<(GlobalReserveErr, Arc<[u8]>), String>>;
+  type PutBucketResult = Result<Option<KvEntry>, Result<(GlobalReserveErr, Vec<u8>), String>>;
 
   impl KvInner {
     fn now(&self) -> Instant {
@@ -1526,7 +1529,7 @@ pub mod kv {
       }
     }
 
-    fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Arc<[u8]>, expires_at: Option<Instant>) -> PutBucketResult {
+    fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
       let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
       let (old_bytes, is_new_key, old_had_ttl) = match bucket.entries.get(key) {
         Some(e) => (key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
@@ -1559,7 +1562,7 @@ pub mod kv {
       if let Some(exp) = expires_at {
         bucket.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
       }
-      let displaced = bucket.entries.insert(shared_key, KvEntry { value, expires_at, version });
+      let displaced = bucket.entries.insert(shared_key, KvEntry { value: Arc::from(value), expires_at, version });
       bucket.bytes = next_store_bytes;
       if old_had_ttl {
         bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
@@ -1664,12 +1667,11 @@ pub mod kv {
       }
     }
 
-    pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+    pub fn set(&self, store: String, key: String, mut value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
       if ttl_ms == Some(0) {
         self.delete(&store, &key);
         return Ok(());
       }
-      let mut value: Arc<[u8]> = Arc::from(value);
       let now = self.inner.now();
       let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
       let bucket = self.inner.get_or_create_bucket(&store);
@@ -1731,7 +1733,7 @@ pub mod kv {
             Some(ms) => now.checked_add(Duration::from_millis(ms)),
             None => existing_exp,
           };
-          match self.inner.put_into_bucket(&store, &mut g, &key, Arc::from(next.to_string().into_bytes()), expires_at) {
+          match self.inner.put_into_bucket(&store, &mut g, &key, next.to_string().into_bytes(), expires_at) {
             Ok(old) => Ok((next, old)),
             Err(Err(fatal)) => return Err(fatal),
             Err(Ok((global_err, _))) => {
@@ -2829,7 +2831,11 @@ pub mod ssr {
   fn head_element_bytes(el: &SsrHeadElement) -> usize {
     match el {
       SsrHeadElement::Meta { name, content } => name.len().saturating_add(content.len()),
+      SsrHeadElement::PropertyMeta { property, content } => property.len().saturating_add(content.len()),
+      SsrHeadElement::Charset(charset) => charset.len(),
+      SsrHeadElement::HttpEquiv { http_equiv, content } => http_equiv.len().saturating_add(content.len()),
       SsrHeadElement::Link { rel, href } => rel.len().saturating_add(href.len()),
+      SsrHeadElement::Preload { href, as_type, crossorigin } => href.len().saturating_add(as_type.len()).saturating_add(crossorigin.as_deref().map_or(0, str::len)),
       SsrHeadElement::Style(css) => css.len(),
     }
   }
@@ -3054,16 +3060,6 @@ pub mod ssr {
   const TEMPLATE_RENDER_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
   #[cfg(feature = "bridge-template")]
-  struct CancelOnDrop(Arc<std::sync::atomic::AtomicBool>);
-
-  #[cfg(feature = "bridge-template")]
-  impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-      self.0.store(true, Ordering::Relaxed);
-    }
-  }
-
-  #[cfg(feature = "bridge-template")]
   fn redact_template_err(err: cordis_template::TemplateError) -> &'static str {
     err.redacted_message()
   }
@@ -3077,99 +3073,6 @@ pub mod ssr {
       PostcardDecodeError::PayloadTooLarge { .. } => "template props payload too large",
       PostcardDecodeError::DepthExceeded { .. } => "template props nesting depth exceeded",
     }
-  }
-
-  #[cfg(feature = "bridge-template")]
-  fn normalize_template_namespace(raw: &str) -> Option<std::path::PathBuf> {
-    let mut out = std::path::PathBuf::new();
-    for seg in raw.split(['/', '\\']) {
-      if seg.is_empty() || seg == "." {
-        continue;
-      }
-      if seg == ".." {
-        return None;
-      }
-      out.push(seg);
-    }
-    (!out.as_os_str().is_empty()).then_some(out)
-  }
-
-  #[cfg(feature = "bridge-template")]
-  fn resolve_scoped_template_path(ns: &str, raw_path: &str) -> Result<(std::path::PathBuf, std::path::PathBuf), cordis_template::TemplateError> {
-    use std::path::{Component, Path};
-    let ns_path = normalize_template_namespace(ns).ok_or_else(|| cordis_template::TemplateError::Cache(format!("invalid template namespace `{ns}`")))?;
-    if raw_path.starts_with(['/', '\\']) || raw_path.contains(['\\', '\0']) {
-      return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` is not allowed within namespace `{ns}`")));
-    }
-    let (mut joined, mut has_normal) = (ns_path.clone(), false);
-    for comp in Path::new(raw_path).components() {
-      match comp {
-        Component::CurDir => {}
-        Component::Normal(seg) => {
-          joined.push(seg);
-          has_normal = true;
-        }
-        Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-          return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
-        }
-      }
-    }
-    if !has_normal || !joined.starts_with(&ns_path) || joined == ns_path {
-      return Err(cordis_template::TemplateError::Cache(format!("template path `{raw_path}` escapes namespace `{ns}`")));
-    }
-    Ok((ns_path, joined))
-  }
-
-  #[cfg(feature = "bridge-template")]
-  fn resolve_relative_template_import(base_path: &std::path::Path, import_path: &str) -> Option<std::path::PathBuf> {
-    use std::path::{Component, Path, PathBuf};
-    if import_path.starts_with(['/', '\\']) || import_path.contains(['\\', '\0']) {
-      return None;
-    }
-    let mut parts: Vec<std::ffi::OsString> = base_path
-      .parent()
-      .into_iter()
-      .flat_map(Path::components)
-      .filter_map(|c| match c {
-        Component::Normal(s) => Some(s.to_os_string()),
-        _ => None,
-      })
-      .collect();
-    for comp in Path::new(import_path).components() {
-      match comp {
-        Component::CurDir => {}
-        Component::Normal(seg) => parts.push(seg.to_os_string()),
-        Component::ParentDir => {
-          parts.pop()?;
-        }
-        Component::RootDir | Component::Prefix(_) => return None,
-      }
-    }
-    (!parts.is_empty()).then(|| parts.into_iter().collect::<PathBuf>())
-  }
-
-  #[cfg(feature = "bridge-template")]
-  fn validate_namespace_imports(
-    svc: &cordis_template::TemplateService, root_path: &std::path::Path, root_tpl: &Arc<cordis_template::CompiledTemplate>, ns_path: &std::path::Path,
-  ) -> Result<(), cordis_template::TemplateError> {
-    let mut visited = std::collections::HashSet::new();
-    let mut stack = vec![(root_path.to_path_buf(), Arc::clone(root_tpl))];
-    visited.insert(root_path.to_path_buf());
-    while let Some((cur_path, cur_tpl)) = stack.pop() {
-      for imp in &cur_tpl.imports {
-        let Some(target) = resolve_relative_template_import(&cur_path, &imp.path) else {
-          return Err(cordis_template::TemplateError::Cache(format!("template import `{}` escapes namespace", imp.path)));
-        };
-        if !target.starts_with(ns_path) || target == ns_path {
-          return Err(cordis_template::TemplateError::Cache(format!("template import `{}` escapes namespace", imp.path)));
-        }
-        if visited.insert(target.clone()) {
-          let dep = svc.get_by_path(&target).ok_or_else(|| cordis_template::TemplateError::Cache(format!("template `{}` not found", target.display())))?;
-          stack.push((target, dep));
-        }
-      }
-    }
-    Ok(())
   }
 
   pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
@@ -3245,11 +3148,9 @@ pub mod ssr {
             let req: RenderTemplateRequest = decode_rpc(&payload)?;
             #[cfg(feature = "bridge-template")]
             {
+              caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
               let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
               let permit = render_permits.acquire_owned().await.map_err(|_| "template renderer unavailable".to_owned())?;
-              let cancel_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-              let _cancel_guard = CancelOnDrop(Arc::clone(&cancel_flag));
-              let task_cancel = Arc::clone(&cancel_flag);
               let html = tokio::time::timeout(
                 TEMPLATE_RENDER_TIMEOUT,
                 tokio::task::spawn_blocking(move || {
@@ -3259,20 +3160,7 @@ pub mod ssr {
                   } else {
                     cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
                   };
-                  let ns = svc.resolve_intercept().namespace;
-                  let (ns_path, resolved_path) = match ns.as_deref() {
-                    Some(ns_str) => {
-                      let (np, rp) = resolve_scoped_template_path(ns_str, &req.template_id).map_err(|e| redact_template_err(e).to_owned())?;
-                      (Some(np), rp)
-                    }
-                    None => (None, std::path::PathBuf::from(&req.template_id)),
-                  };
-                  let tpl = svc.get_by_path(&resolved_path).ok_or_else(|| redact_template_err(cordis_template::TemplateError::Cache("not found".into())).to_owned())?;
-                  if let Some(ref np) = ns_path {
-                    validate_namespace_imports(&svc, &resolved_path, &tpl, np).map_err(|e| redact_template_err(e).to_owned())?;
-                  }
-                  let rc = svc.render_context_for(&resolved_path).with_cancel_flag(task_cancel);
-                  cordis_template::render_to_string(&tpl, &props, &rc).map_err(|e| redact_template_err(e).to_owned())
+                  svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map(|resp| resp.html).map_err(|e| redact_template_err(e).to_owned())
                 }),
               )
               .await
@@ -4438,9 +4326,9 @@ pub mod decl {
 
   #[derive(Deserialize)]
   struct FsInterceptObjectSpec {
-    #[serde(default, alias = "denyAll")]
+    #[serde(default, alias = "denyAll", alias = "deny")]
     deny_all: Option<bool>,
-    #[serde(default, alias = "readOnly")]
+    #[serde(default, alias = "readOnly", alias = "read_only")]
     readonly: Option<bool>,
     #[serde(default)]
     permissions: Option<FsPermsSpec>,
@@ -4489,21 +4377,27 @@ pub mod decl {
       }
       FsInterceptSpec::Obj(obj) => obj,
     };
+    let base_url = obj.base_url.as_deref().map(norm_fs_dir).transpose()?;
     if obj.deny_all == Some(true) {
-      return Ok(FsIntercept::deny_all());
+      let mut icpt = FsIntercept::deny_all();
+      if let Some(url) = base_url {
+        icpt = icpt.with_base_url(url);
+      }
+      return Ok(icpt);
     }
     let norm_pfx = |raw: &str| -> Result<String, CoreError> {
       let t = raw.trim();
       if t.is_empty() || cordis_fs::is_scheme_only(t) || t.contains("://") { Ok(t.to_owned()) } else { Ok(norm_fs_dir(t)?.as_str().to_owned()) }
     };
+    let has_explicit_perms = obj.permissions.is_some() || obj.readonly == Some(true);
     let perms = match obj.permissions {
       Some(p) => p.into_perms()?,
       None if obj.readonly == Some(true) => FsPermissionSet::READ_WATCH,
       None => FsPermissionSet::ALL,
     };
     let (mut icpt, mut has_base) = (FsIntercept::unrestricted(), false);
-    if let Some(s) = obj.base_url {
-      icpt = icpt.with_base_url(norm_fs_dir(&s)?);
+    if let Some(url) = base_url {
+      icpt = icpt.with_base_url(url);
       has_base = true;
     }
     if let Some(s) = obj.root {
@@ -4519,9 +4413,29 @@ pub mod decl {
     if let Some(s) = obj.scheme.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
       icpt = icpt.with_scheme(s, perms);
     }
+    let has_explicit_rules = obj.rules.is_some();
     for rule in obj.rules.unwrap_or_default() {
       let rperms = rule.permissions.map_or(Ok(perms), FsPermsSpec::into_perms)?;
       icpt = icpt.with_rule(norm_pfx(&rule.prefix)?, rperms);
+    }
+    if icpt.is_unrestricted() {
+      if has_explicit_rules {
+        let mut denied = FsIntercept::deny_all();
+        if let Some(url) = icpt.base_url().cloned() {
+          denied = denied.with_base_url(url);
+        }
+        return Ok(denied);
+      }
+      if has_explicit_perms {
+        if perms.is_empty() {
+          let mut denied = FsIntercept::deny_all();
+          if let Some(url) = icpt.base_url().cloned() {
+            denied = denied.with_base_url(url);
+          }
+          return Ok(denied);
+        }
+        icpt = icpt.with_rule("", perms);
+      }
     }
     Ok(icpt)
   }
@@ -4529,7 +4443,10 @@ pub mod decl {
   #[cfg(feature = "bridge-template")]
   #[derive(Deserialize)]
   struct TemplateInterceptObjectSpec {
-    namespace: String,
+    #[serde(default)]
+    namespace: Option<String>,
+    #[serde(default)]
+    required: Option<bool>,
   }
 
   #[cfg(feature = "bridge-template")]
@@ -4545,10 +4462,15 @@ pub mod decl {
     if !matches!(spec, ConfigValue::String(_) | ConfigValue::Object(_)) {
       return Err(tplerr(format!("expected string or object, got {}", spec.kind())));
     }
+    let has_namespace_field = matches!(spec, ConfigValue::Object(_)) && spec.get("namespace").is_some();
     let parsed: TemplateInterceptSpec = deserialize_config_value(spec, false, false).map_err(|e| tplerr(e.to_string()))?;
     let raw = match parsed {
       TemplateInterceptSpec::Namespace(ns) => ns,
-      TemplateInterceptSpec::Obj(obj) => obj.namespace,
+      TemplateInterceptSpec::Obj(obj) => match obj.namespace {
+        Some(ns) => ns,
+        None if !has_namespace_field && obj.required.is_some() => return Ok(TemplateInterceptMeta { namespace: None }),
+        None => return Err(tplerr("namespace must be a non-empty string")),
+      },
     };
     let ns = raw.trim();
     if ns.is_empty() {
@@ -4781,10 +4703,10 @@ pub mod decl {
       }
     }
     for (decl_key, sidecar) in verified_sidecars {
-      let primary = sidecar.name.trim();
-      merge_for_key(primary, sidecar, false);
-      if let Some(dk) = decl_key.as_deref().map(str::trim).filter(|k| *k != primary) {
+      if let Some(dk) = decl_key.as_deref().map(str::trim).filter(|k| !k.is_empty()) {
         merge_for_key(dk, sidecar, false);
+      } else {
+        merge_for_key(sidecar.name.trim(), sidecar, false);
       }
     }
 
@@ -5015,7 +4937,7 @@ pub mod decl {
           &[
             ("id", schema_str(), false, ""),
             ("source", schema_str(), true, "Plugin source directory"),
-            ("toolchain", schema_enum(&["auto", "rust", "c", "cpp", "go", "python", "javascript", "typescript"]), false, ""),
+            ("toolchain", schema_enum(&["auto", "rust"]), false, ""),
             ("world", schema_enum(&["plugin"]), false, ""),
             ("sign_key", schema_str(), false, "ML-DSA-65 signing secret key path"),
             ("output", schema_str(), true, "Output .wasm artifact path"),
@@ -6874,27 +6796,13 @@ pub mod builder {
     raw.map(|p| resolve_relative_path(&spec.source_dir, p)).unwrap_or_else(|| spec.source_dir.join("target"))
   }
 
-  fn apply_preset_build_env(cmd: &mut Command, prog: &str) {
+  fn apply_preset_build_env(cmd: &mut Command) {
     cmd.env_clear();
     for key in PRESET_BUILD_HOST_ENV_ALLOWLIST {
       if let Some(val) = std::env::var_os(key)
         && (*key != "CARGO_TARGET_DIR" || !val.is_empty())
       {
         cmd.env(key, val);
-      }
-    }
-    if matches!(prog, "clang" | "clang++")
-      && let Some(sdk) = std::env::var_os("WASI_SDK_PATH").filter(|s| !s.is_empty())
-    {
-      let bin = PathBuf::from(sdk).join("bin");
-      if bin.join(prog).is_file() {
-        let mut ps = vec![bin];
-        if let Some(p) = std::env::var_os("PATH") {
-          ps.extend(std::env::split_paths(&p));
-        }
-        if let Ok(j) = std::env::join_paths(ps) {
-          cmd.env("PATH", j);
-        }
       }
     }
   }
@@ -6995,6 +6903,8 @@ pub mod builder {
     name: Option<String>,
     #[serde(rename = "proc-macro", alias = "proc_macro")]
     proc_macro: Option<bool>,
+    #[serde(default, rename = "crate-type", alias = "crate_type")]
+    crate_type: Vec<String>,
   }
 
   #[derive(serde::Deserialize)]
@@ -7029,9 +6939,9 @@ pub mod builder {
   struct CargoTargetDeps {
     #[serde(default)]
     dependencies: BTreeMap<String, CargoDepSpec>,
-    #[serde(default, rename = "dev-dependencies")]
+    #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
     dev_dependencies: BTreeMap<String, CargoDepSpec>,
-    #[serde(default, rename = "build-dependencies")]
+    #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
     build_dependencies: BTreeMap<String, CargoDepSpec>,
   }
 
@@ -7042,9 +6952,9 @@ pub mod builder {
     workspace: Option<CargoWorkspace>,
     #[serde(default)]
     dependencies: BTreeMap<String, CargoDepSpec>,
-    #[serde(default, rename = "dev-dependencies")]
+    #[serde(default, rename = "dev-dependencies", alias = "dev_dependencies")]
     dev_dependencies: BTreeMap<String, CargoDepSpec>,
-    #[serde(default, rename = "build-dependencies")]
+    #[serde(default, rename = "build-dependencies", alias = "build_dependencies")]
     build_dependencies: BTreeMap<String, CargoDepSpec>,
     #[serde(default)]
     target: BTreeMap<String, CargoTargetDeps>,
@@ -7384,7 +7294,7 @@ pub mod builder {
       if parsed.package.as_ref().and_then(|p| p.build.as_ref()).is_some_and(|b| !matches!(b, PackageBuild::Bool(false))) {
         return Err(pol(format!("custom package.build is forbidden in {lbl}")));
       }
-      if parsed.lib.as_ref().and_then(|l| l.proc_macro) == Some(true) {
+      if parsed.lib.as_ref().is_some_and(|l| l.proc_macro == Some(true) || l.crate_type.iter().any(|t| t.trim().eq_ignore_ascii_case("proc-macro"))) {
         return Err(pol(format!("proc-macro crates are forbidden in {lbl}")));
       }
       if cdir == root
@@ -7531,65 +7441,6 @@ pub mod builder {
     build_single_plugin_with_signing_and_env(spec, cli_key, None).await
   }
 
-  fn is_executable_file(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-      return false;
-    };
-    if !meta.is_file() {
-      return false;
-    }
-    #[cfg(unix)]
-    {
-      use std::os::unix::fs::PermissionsExt;
-      meta.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    {
-      true
-    }
-  }
-
-  fn find_executable_in_dir(dir: &Path, prog: &str) -> Option<PathBuf> {
-    let direct = dir.join(prog);
-    if is_executable_file(&direct) {
-      return Some(direct);
-    }
-    let ext = std::env::consts::EXE_SUFFIX;
-    if !ext.is_empty() && !prog.ends_with(ext) {
-      let with_ext = dir.join(format!("{prog}{ext}"));
-      if is_executable_file(&with_ext) {
-        return Some(with_ext);
-      }
-    }
-    #[cfg(windows)]
-    if !prog.ends_with(".cmd") {
-      let with_cmd = dir.join(format!("{prog}.cmd"));
-      if is_executable_file(&with_cmd) {
-        return Some(with_cmd);
-      }
-    }
-    None
-  }
-
-  fn resolve_js_tool_program(prog: &str, spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
-    let host_path = if spec.uses_preset_build { std::env::var_os("PATH") } else { env_map.and_then(|m| m.get("PATH")).map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH")) };
-    if let Some(p) = host_path
-      && std::env::split_paths(&p).any(|dir| find_executable_in_dir(&dir, prog).is_some())
-    {
-      return PathBuf::from(prog);
-    }
-    if let Ok(root) = std::fs::canonicalize(&spec.source_dir)
-      && let Ok(local_bin) = canonicalize_under_canon_root(&root, &spec.source_dir.join("node_modules/.bin"), true)
-      && local_bin.is_dir()
-      && let Some(cand) = find_executable_in_dir(&local_bin, prog)
-      && let Ok(canon_bin) = canonicalize_under_canon_root(&root, &cand, true)
-      && is_executable_file(&canon_bin)
-    {
-      return canon_bin;
-    }
-    PathBuf::from(prog)
-  }
-
   type ResolvedBuildStep = (PathBuf, String, Vec<String>);
   type PreparedBuildPlan = (Option<PathBuf>, Vec<ResolvedBuildStep>);
 
@@ -7613,8 +7464,7 @@ pub mod builder {
         let Some((prog, args)) = step.split_first() else {
           continue;
         };
-        let resolved_prog = if matches!(prog.as_str(), "jco" | "tsc") { resolve_js_tool_program(prog, &prep_spec, prep_env.as_ref()) } else { PathBuf::from(prog) };
-        steps.push((resolved_prog, prog.clone(), args.to_vec()));
+        steps.push((PathBuf::from(prog), prog.clone(), args.to_vec()));
       }
       Ok((cargo_target_root, steps))
     })
@@ -7625,7 +7475,7 @@ pub mod builder {
       let mut cmd = Command::new(&resolved_prog);
       cmd.args(&args).current_dir(&spec.source_dir);
       if spec.uses_preset_build {
-        apply_preset_build_env(&mut cmd, &prog);
+        apply_preset_build_env(&mut cmd);
       } else if let Some(env) = env_map {
         for (k, v) in env {
           cmd.env(k, v);

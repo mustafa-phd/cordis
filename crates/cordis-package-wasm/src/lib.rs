@@ -903,12 +903,36 @@ pub mod manifest {
     }
   }
 
-  fn entry_value_to_config_value(val: &crate::abi::WasmConfigValue, nodes: &[crate::abi::WasmConfigValue], depth: usize) -> Result<ConfigValue, String> {
+  struct ConfigNodeBitset(Vec<u64>);
+
+  impl ConfigNodeBitset {
+    fn new(len: usize) -> Self {
+      Self(vec![0u64; len.div_ceil(64)])
+    }
+
+    fn mark(&mut self, index: usize) -> bool {
+      let Some(word) = self.0.get_mut(index >> 6) else {
+        return false;
+      };
+      let mask = 1u64 << (index & 63);
+      if (*word & mask) != 0 {
+        return false;
+      }
+      *word |= mask;
+      true
+    }
+  }
+
+  fn entry_value_to_config_value(val: &crate::abi::WasmConfigValue, nodes: &[crate::abi::WasmConfigValue], visited: &mut ConfigNodeBitset, depth: usize) -> Result<ConfigValue, String> {
     if depth > crate::wire::config::MAX_CONFIG_DECODE_DEPTH {
       return Err(format!("config nesting depth exceeds maximum ({})", crate::wire::config::MAX_CONFIG_DECODE_DEPTH));
     }
-    let resolve = |idx: u32| -> Result<&crate::abi::WasmConfigValue, String> {
-      usize::try_from(idx).ok().and_then(|i| nodes.get(i)).ok_or_else(|| format!("config node index {idx} out of bounds (len {})", nodes.len()))
+    let resolve = |idx: u32, visited: &mut ConfigNodeBitset| -> Result<&crate::abi::WasmConfigValue, String> {
+      let (index, node) = usize::try_from(idx).ok().and_then(|i| nodes.get(i).map(|n| (i, n))).ok_or_else(|| format!("config node index {idx} out of bounds (len {})", nodes.len()))?;
+      if !visited.mark(index) {
+        return Err(format!("config node index {idx} already visited (shared DAG alias or cycle)"));
+      }
+      Ok(node)
     };
     Ok(match val {
       crate::abi::WasmConfigValue::Null => ConfigValue::Null,
@@ -919,7 +943,8 @@ pub mod manifest {
       crate::abi::WasmConfigValue::Array(indices) => {
         let mut out = Vec::with_capacity(indices.len());
         for &idx in indices {
-          out.push(entry_value_to_config_value(resolve(idx)?, nodes, depth + 1)?);
+          let node = resolve(idx, visited)?;
+          out.push(entry_value_to_config_value(node, nodes, visited, depth + 1)?);
         }
         ConfigValue::Array(out)
       }
@@ -933,7 +958,8 @@ pub mod manifest {
           if !seen.insert(field.key.as_str()) {
             return Err(format!("duplicate config field `{}`", field.key));
           }
-          pairs.push((field.key.clone(), entry_value_to_config_value(resolve(field.node)?, nodes, depth + 1)?));
+          let node = resolve(field.node, visited)?;
+          pairs.push((field.key.clone(), entry_value_to_config_value(node, nodes, visited, depth + 1)?));
         }
         ConfigValue::object(pairs)
       }
@@ -950,7 +976,8 @@ pub mod manifest {
       if !seen.insert(entry.key.as_str()) {
         return Err(format!("duplicate config field `{}`", entry.key));
       }
-      pairs.push((entry.key.clone(), entry_value_to_config_value(&entry.value, &entry.nodes, 0)?));
+      let mut visited = ConfigNodeBitset::new(entry.nodes.len());
+      pairs.push((entry.key.clone(), entry_value_to_config_value(&entry.value, &entry.nodes, &mut visited, 0)?));
     }
     Ok(ConfigValue::object(pairs))
   }

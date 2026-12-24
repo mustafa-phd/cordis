@@ -559,11 +559,16 @@ impl OutboundHostMatcher {
       return Err(bad_host_pattern(raw, "userinfo is not allowed"));
     }
     let has_scheme = trimmed.contains("://");
-    let parsed = if has_scheme {
-      Url::parse(trimmed).map_err(|e| bad_host_pattern(raw, &format!("invalid URL: {e}")))?
+    let (parsed, port) = if has_scheme {
+      let url = Url::parse(trimmed).map_err(|e| bad_host_pattern(raw, &format!("invalid URL: {e}")))?;
+      let port = url.port_or_known_default();
+      (url, port)
     } else {
-      // Use a non-special scheme so `url::Url` preserves explicit `:80`/`:443` ports instead of stripping them.
-      Url::parse(&format!("cordis://{trimmed}")).map_err(|e| bad_host_pattern(raw, &format!("invalid host/port: {e}")))?
+      // Parse with a WHATWG special scheme (`http://`) so domain/IDNA/IPv4/IPv6 normalization
+      // matches runtime URL parsing; recover an explicit `:80` port by checking `https://`.
+      let url = Url::parse(&format!("http://{trimmed}")).map_err(|e| bad_host_pattern(raw, &format!("invalid host/port: {e}")))?;
+      let port = url.port().or_else(|| Url::parse(&format!("https://{trimmed}")).ok().and_then(|u| u.port()).filter(|&p| p == 80));
+      (url, port)
     };
     let scheme = if has_scheme {
       let s = parsed.scheme();
@@ -580,7 +585,6 @@ impl OutboundHostMatcher {
     if trimmed.strip_suffix('/').unwrap_or(trimmed).ends_with(':') {
       return Err(bad_host_pattern(raw, "invalid empty port"));
     }
-    let port = if has_scheme { parsed.port_or_known_default() } else { parsed.port() };
     let host_part = parsed.host_str().ok_or_else(|| bad_host_pattern(raw, "host cannot be empty"))?;
     let host_lower = host_part.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
@@ -1232,6 +1236,10 @@ impl WasmRpcCallerContext {
 
   pub fn check_event_capability(&self, ev: &str) -> Result<(), String> {
     self.check_set("event", ev, "allowed_events", WasmCapabilitySet::allowed_events)
+  }
+
+  pub fn check_inject_capability(&self, service: &str) -> Result<(), String> {
+    self.check_set("injected service", service, "inject", WasmCapabilitySet::allowed_inject)
   }
 
   pub fn check_outbound_host(&self, url: &Url) -> Result<(), String> {
@@ -2255,7 +2263,15 @@ impl WasmPluginHandle {
         };
       }
       Some(target) => {
+        struct AffinityWaiterGuard<'a>(&'a InstancePool);
+        impl Drop for AffinityWaiterGuard<'_> {
+          fn drop(&mut self) {
+            self.0.affinity_waiters.fetch_sub(1, Ordering::SeqCst);
+          }
+        }
         let target_id = target.instance_id;
+        self.pool.affinity_waiters.fetch_add(1, Ordering::SeqCst);
+        let _affinity_waiter_guard = AffinityWaiterGuard(&self.pool);
         loop {
           if self.pool.disposing.load(Ordering::Acquire) {
             return Err(disposed());
@@ -3308,7 +3324,7 @@ struct InstanceReturnNotifier<'a> {
 
 impl Drop for InstanceReturnNotifier<'_> {
   fn drop(&mut self) {
-    self.pool.instance_event.notify_waiters();
+    self.pool.notify_affinity_waiters();
   }
 }
 
@@ -3364,7 +3380,7 @@ impl ReplenishGuard {
       }
     };
     drop(self.permit.take());
-    self.pool.instance_event.notify_waiters();
+    self.pool.notify_affinity_waiters();
     discarded
   }
 }
@@ -3379,7 +3395,7 @@ impl Drop for ReplenishGuard {
         s.total_instances = s.total_instances.saturating_sub(1);
       }
       drop(self.permit.take());
-      self.pool.instance_event.notify_waiters();
+      self.pool.notify_affinity_waiters();
     }
   }
 }
@@ -3390,6 +3406,7 @@ struct InstancePool {
   permits: Arc<Semaphore>,
   state: Mutex<PoolState>,
   instance_event: Notify,
+  affinity_waiters: std::sync::atomic::AtomicUsize,
   disposing: AtomicBool,
   disposed: AtomicBool,
   dispose_tx: watch::Sender<bool>,
@@ -3400,6 +3417,12 @@ struct InstancePool {
 impl InstancePool {
   fn lock_state(&self) -> MutexGuard<'_, PoolState> {
     lock(&self.state)
+  }
+
+  fn notify_affinity_waiters(&self) {
+    if self.affinity_waiters.load(Ordering::SeqCst) > 0 {
+      self.instance_event.notify_waiters();
+    }
   }
 
   fn abort_replenishment(&self) {
@@ -3455,21 +3478,6 @@ fn handle_delivery_err(alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Cont
   }
   report_delivery_error(ctx, err);
   true
-}
-
-fn handle_pooled_delivery_result(plugin_name: &str, alive: bool, obs: &Option<WasmPluginObserver>, ctx: &Context, res: Result<Result<(), WasmHostError>, tokio::task::JoinError>) -> bool {
-  match res {
-    Ok(Ok(())) => true,
-    Ok(Err(err)) => handle_delivery_err(alive, obs, ctx, &err),
-    Err(join_err) => {
-      if !alive && join_err.is_cancelled() {
-        return false;
-      }
-      let err = WasmHostError::TaskJoin(join_err.to_string()).with_context(WasmErrorContext::new(plugin_name, WasmLifecycleStage::Event));
-      let _ = handle_delivery_err(alive || join_err.is_panic(), obs, ctx, &err);
-      alive
-    }
-  }
 }
 
 struct PreparedWasmMeta {
@@ -3609,6 +3617,7 @@ pub struct WasmPluginLoader {
   linker: Arc<Linker<WasmStoreState>>,
   limits: WasmResourceLimits,
   wasi_policy: WasmWasiPolicy,
+  wasi_policy_error: Option<String>,
   fs_root: Option<String>,
   log_sink: Option<WasmLogSink>,
   module_root: Option<PathBuf>,
@@ -3647,6 +3656,7 @@ impl WasmPluginLoader {
       linker: built.linker,
       limits,
       wasi_policy,
+      wasi_policy_error: None,
       fs_root: None,
       log_sink,
       module_root: None,
@@ -3783,8 +3793,15 @@ impl WasmPluginLoader {
   }
 
   pub fn with_wasi_policy(mut self, policy: WasmWasiPolicy) -> Self {
+    self.wasi_policy_error = policy.validate().err().map(|e| e.to_string());
     self.wasi_policy = clamp_wasi_with_limits(&policy, &policy, &self.limits);
     self
+  }
+  fn validate_loader_wasi_policy(&self) -> Result<(), WasmHostError> {
+    if let Some(ref msg) = self.wasi_policy_error {
+      return Err(WasmHostError::InvalidManifest(msg.clone()));
+    }
+    Ok(())
   }
   pub fn wasi_policy(&self) -> &WasmWasiPolicy {
     &self.wasi_policy
@@ -3890,6 +3907,7 @@ impl WasmPluginLoader {
     self.resolve_manifest_wasi_policy_with_limits(m, &l)
   }
   fn resolve_manifest_wasi_policy_with_limits(&self, m: &WasmPluginManifest, l: &WasmResourceLimits) -> Result<WasmWasiPolicy, WasmHostError> {
+    self.validate_loader_wasi_policy()?;
     let req = match &m.wasi {
       Some(p) => {
         p.validate()?;
@@ -4305,6 +4323,7 @@ impl WasmPluginLoader {
   /// Wraps a [`CompiledWasmPlugin`] into a Cordis [`Component`] with optional manifest policy clamping and lifecycle observer.
   pub fn into_component(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions) -> Result<Component, WasmHostError> {
     let Some(ref m) = options.manifest else {
+      self.validate_loader_wasi_policy()?;
       let caps = self.resolve_manifestless_capabilities(compiled.name());
       return Ok(self.build_component(compiled, options.inject, self.limits.clone(), self.wasi_policy.clone(), self.fs_root.clone(), caps, CapabilitySource::Loader, None, options.observer));
     };
@@ -4327,19 +4346,8 @@ impl WasmPluginLoader {
     let requested_caps = WasmCapabilitySet::from_manifest(m)?;
     let caps = match &self.capability_ceiling {
       WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let primary = m.name.trim();
-        let fallback_id = compiled.name().trim();
-        let ceiling = if !primary.is_empty()
-          && let Some(entry) = ceilings.get(primary)
-        {
-          entry
-        } else if !fallback_id.is_empty()
-          && let Some(entry) = ceilings.get(fallback_id)
-        {
-          entry
-        } else {
-          default
-        };
+        let canonical_id = compiled.name().trim();
+        let ceiling = if !canonical_id.is_empty() { ceilings.get(canonical_id).unwrap_or(default) } else { default };
         requested_caps.clamp_to(ceiling)
       }
       _ => requested_caps.clamp_to_policy(&self.capability_ceiling, trust_verified),
@@ -4427,6 +4435,7 @@ impl WasmPluginLoader {
             replenish_tasks: HashMap::new(),
           }),
           instance_event: Notify::new(),
+          affinity_waiters: std::sync::atomic::AtomicUsize::new(0),
           disposing: AtomicBool::new(false),
           disposed: AtomicBool::new(false),
           dispose_tx,
@@ -4450,7 +4459,7 @@ impl WasmPluginLoader {
         record_wasm_ledger_event(&spec.ledger, if spec.signer.is_some() { "wasm.load" } else { "wasm.load.unsigned" }, &spec.plugin_name, spec.digest, spec.signer);
         let (dh, dc, dobs) = (handle, ctx, spec.observer.clone());
         let delivery_stack = current_active_plugin_stack();
-        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack, async move {
+        let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack.clone(), async move {
           if max_instances <= 1 {
             while dh.is_alive().await {
               let Some(env) = event_rx.recv().await else {
@@ -4467,47 +4476,37 @@ impl WasmPluginLoader {
             }
             return;
           }
-          enum Step {
-            Event(Option<SharedWasmEvent>),
-            Done(Result<Result<(), WasmHostError>, tokio::task::JoinError>),
-          }
-          let mut in_flight: tokio::task::JoinSet<Result<(), WasmHostError>> = tokio::task::JoinSet::new();
-          let mut closed = false;
-          while dh.is_alive().await {
-            if closed || in_flight.len() >= max_instances {
-              let Some(res) = in_flight.join_next().await else {
-                break;
-              };
-              if !handle_pooled_delivery_result(dh.name(), dh.is_alive().await, &dobs, &dc, res) {
-                break;
-              }
-              continue;
-            }
-            let step = std::future::poll_fn(|cx| {
-              if !in_flight.is_empty()
-                && let std::task::Poll::Ready(Some(r)) = in_flight.poll_join_next(cx)
-              {
-                return std::task::Poll::Ready(Step::Done(r));
-              }
-              match event_rx.poll_recv(cx) {
-                std::task::Poll::Ready(ev) => std::task::Poll::Ready(Step::Event(ev)),
-                std::task::Poll::Pending => std::task::Poll::Pending,
-              }
-            })
-            .await;
-            match step {
-              Step::Event(Some(env)) if dh.is_alive().await => {
-                let h = dh.clone();
-                let inherited_stack = current_active_plugin_stack();
-                in_flight.spawn(with_inherited_plugin_stack(inherited_stack, async move { h.call_event_with_hops(&env.topic, &env.payload, env.hops).await }));
-              }
-              Step::Event(Some(_)) => break,
-              Step::Event(None) => closed = true,
-              Step::Done(res) => {
-                if !handle_pooled_delivery_result(dh.name(), dh.is_alive().await, &dobs, &dc, res) {
+          let shared_rx = Arc::new(tokio::sync::Mutex::new(event_rx));
+          let mut workers = tokio::task::JoinSet::new();
+          for _ in 0..max_instances {
+            let (h, c, obs, rx, stack) = (dh.clone(), dc.clone(), dobs.clone(), Arc::clone(&shared_rx), delivery_stack.clone());
+            workers.spawn(with_inherited_plugin_stack(stack, async move {
+              while h.is_alive().await {
+                let maybe_env = {
+                  let mut guard = rx.lock().await;
+                  guard.recv().await
+                };
+                let Some(env) = maybe_env else {
+                  break;
+                };
+                if !h.is_alive().await {
+                  break;
+                }
+                if let Err(err) = h.call_event_with_hops(&env.topic, &env.payload, env.hops).await
+                  && !handle_delivery_err(h.is_alive().await, &obs, &c, &err)
+                {
                   break;
                 }
               }
+            }));
+          }
+          while let Some(res) = workers.join_next().await {
+            if let Err(join_err) = res {
+              if !dh.is_alive().await && join_err.is_cancelled() {
+                break;
+              }
+              let err = WasmHostError::TaskJoin(join_err.to_string()).with_context(WasmErrorContext::new(dh.name(), WasmLifecycleStage::Event));
+              let _ = handle_delivery_err(dh.is_alive().await || join_err.is_panic(), &dobs, &dc, &err);
             }
           }
         }));

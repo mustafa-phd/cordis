@@ -2730,3 +2730,195 @@ async fn per_plugin_capability_ceiling_clamps_independently_by_name_and_id() {
   assert_eq!(hits_a.load(Ordering::SeqCst), 2);
   f_by_id.dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn per_plugin_ceiling_rejects_sidecar_name_spoofing() {
+  use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmRpcService};
+  use std::collections::HashMap;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let ctx = Context::new();
+  let hits_victim = Arc::new(AtomicUsize::new(0));
+  let hits_victim_cb = Arc::clone(&hits_victim);
+  ctx
+    .provide_named(
+      "svc_secret",
+      Arc::new(WasmRpcService::new_sync("svc_secret", move |_m, _p| {
+        hits_victim_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let mut ceilings = HashMap::new();
+  ceilings.insert("victim-plugin".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_secret"]));
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_per_plugin_capabilities(ceilings);
+
+  let wasm_call_secret = common::build_service_calling_plugin_wasm("svc_secret", "ping", None);
+  let compiled_attacker =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "attacker-plugin".into(), bytes: wasm_call_secret }, cordis_package_wasm::CompileOptions::default()).await.unwrap().unwrap();
+  // Untrusted manifest spoofs victim-plugin's name: must NOT inherit victim-plugin's ceiling.
+  let spoofed_manifest = WasmPluginManifest::new("victim-plugin").with_inject(["svc_secret"]);
+  let comp = loader.into_component(compiled_attacker, cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(spoofed_manifest), observer: None }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(fiber.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_victim.load(Ordering::SeqCst), 0);
+
+  #[cfg(feature = "bridges")]
+  {
+    let sidecar = WasmPluginManifest::new("victim-plugin").with_inject(["svc_secret"]);
+    let policy = cordis_package_wasm::bridges::decl::resolve_worker_wasm_capabilities(&[], &[], &[], &HashMap::new(), &[(Some("attacker-plugin".to_owned()), sidecar)]).unwrap();
+    match policy {
+      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, .. } => {
+        assert!(ceilings.get("attacker-plugin").is_some_and(|c| c.allowed_inject().contains("svc_secret")));
+        assert!(!ceilings.contains_key("victim-plugin"), "sidecar with decl_key must not poison another plugin's ceiling key");
+      }
+      _ => panic!("expected PerPlugin ceiling policy"),
+    }
+  }
+}
+
+#[test]
+fn host_config_validation_rejects_diamond_dag_in_linear_time() {
+  use cordis_package_wasm::abi::{WasmConfigEntry, WasmConfigValue};
+
+  let levels = 32usize;
+  let mut nodes = Vec::with_capacity(levels);
+  for i in 0..levels - 1 {
+    let next = (i + 1) as u32;
+    nodes.push(WasmConfigValue::Array(vec![next, next]));
+  }
+  nodes.push(WasmConfigValue::Int(1));
+  let entry = WasmConfigEntry { key: "bomb".to_owned(), value: WasmConfigValue::Array(vec![0, 0]), nodes };
+  let encoded = cordis_package_wasm::encode_postcard(&vec![entry.clone()]).unwrap();
+  assert!(encoded.len() < 512, "diamond DAG payload should be compact, got {} bytes", encoded.len());
+
+  let schema = WasmConfigSchema::new().with_field("bomb", WasmConfigFieldType::Array, true);
+  let started = std::time::Instant::now();
+  let err = schema.validate_config_entries("dag-plugin", &[entry]).expect_err("diamond DAG must be rejected");
+  assert!(started.elapsed() < std::time::Duration::from_secs(1), "DAG rejection must complete in O(N) time");
+  assert!(err.to_string().contains("already visited"), "unexpected error: {err}");
+}
+
+#[tokio::test]
+async fn outbound_host_matcher_whatwg_normalization_and_wasi_validation() {
+  let matcher = cordis_package_wasm::OutboundHostMatcher::compile(["[0:0::1]", "[::1]:80", "example.com:80", "api.example.com:443", "bücher.example", "0x7f.0.0.1", "UPPER.EXAMPLE."]).unwrap();
+  assert!(matcher.is_allowed(&url::Url::parse("http://[::1]/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("https://[::1]/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("http://example.com/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("http://example.com:80/").unwrap()));
+  assert!(!matcher.is_allowed(&url::Url::parse("https://example.com/").unwrap()));
+  assert!(!matcher.is_allowed(&url::Url::parse("http://example.com:8080/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("https://api.example.com/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("https://api.example.com:443/").unwrap()));
+  assert!(!matcher.is_allowed(&url::Url::parse("http://api.example.com/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("https://xn--bcher-kva.example/path").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("http://127.0.0.1/").unwrap()));
+  assert!(matcher.is_allowed(&url::Url::parse("https://upper.example/").unwrap()));
+
+  // Invalid loader WASI policy must be rejected by into_component (manifest and manifest-less).
+  let bad_wasi = WasmWasiPolicy::default().with_env("", "bad");
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_wasi_policy(bad_wasi);
+  let compiled =
+    loader.compile(cordis_package_wasm::WasmSource::Bytes { name: "wasi-bad".into(), bytes: common::build_plugin(1) }, cordis_package_wasm::CompileOptions::default()).await.unwrap().unwrap();
+  assert!(loader.into_component(compiled.clone(), cordis_package_wasm::ComponentOptions::default()).is_err(), "manifest-less into_component must validate loader wasi_policy");
+  assert!(
+    loader.into_component(compiled, cordis_package_wasm::ComponentOptions { manifest: Some(WasmPluginManifest::new("wasi-bad")), ..Default::default() }).is_err(),
+    "manifest into_component must validate loader wasi_policy"
+  );
+}
+
+#[test]
+fn validate_fs_root_negative_cases() {
+  for bad in ["", "   ", "/etc", "/tmp/sub", "\\\\server\\share", "C:foo", "C:\\foo", "..", "a/../b", "../escape", "sub\\..\\escape", "good\0bad"] {
+    assert!(cordis_package_wasm::validate_fs_root(bad).is_err(), "validate_fs_root must reject {bad:?}");
+  }
+  assert_eq!(cordis_package_wasm::validate_fs_root("data/plugin-a").unwrap(), "data/plugin-a");
+}
+
+#[cfg(feature = "bridges")]
+#[test]
+fn parse_fs_intercept_standalone_restrictions_fail_closed() {
+  use cordis_fs::{FsPermissionSet, FsPolicy};
+  use cordis_spec::ConfigValue;
+
+  let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+
+  for (label, spec) in [
+    ("readonly", obj(vec![("readonly", ConfigValue::Bool(true))])),
+    ("read_only", obj(vec![("read_only", ConfigValue::Bool(true))])),
+    ("readOnly", obj(vec![("readOnly", ConfigValue::Bool(true))])),
+    ("permissions_read", obj(vec![("permissions", ConfigValue::String("read".into()))])),
+    ("permissions_none", obj(vec![("permissions", ConfigValue::String("none".into()))])),
+    ("deny", obj(vec![("deny", ConfigValue::Bool(true))])),
+    ("deny_all", obj(vec![("deny_all", ConfigValue::Bool(true))])),
+    ("denyAll", obj(vec![("denyAll", ConfigValue::Bool(true))])),
+    ("empty_rules", obj(vec![("rules", ConfigValue::Array(vec![]))])),
+  ] {
+    let icpt = cordis_package_wasm::bridges::decl::parse_fs_intercept(&spec).unwrap_or_else(|e| panic!("{label}: {e}"));
+    assert!(!icpt.is_unrestricted(), "{label} must NOT produce an unrestricted FsIntercept");
+    let policy = FsPolicy::compile(icpt).unwrap_or_else(|e| panic!("{label} policy compile failed: {e}"));
+    let target = url::Url::parse("file:///tmp/any.txt").unwrap();
+    assert!(!policy.permits(&target, FsPermissionSet::WRITE), "{label} must deny WRITE");
+  }
+}
+
+#[cfg(feature = "bridge-builder")]
+#[test]
+fn cargo_manifest_prebuild_rejects_proc_macro_crate_type_and_underscore_dep_aliases() {
+  let tmp = common::TempDir::new("cargo_sec");
+  let root = tmp.path();
+  std::fs::create_dir_all(root.join("src")).unwrap();
+  std::fs::write(root.join("src/lib.rs"), "").unwrap();
+
+  let cases = [
+    ("crate-type proc-macro", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[lib]\ncrate-type = [\"proc-macro\"]\n"),
+    ("crate_type proc-macro", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[lib]\ncrate_type = [\"proc-macro\"]\n"),
+    ("build_dependencies escape", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[build_dependencies]\nevil = { path = \"../../outside\" }\n"),
+    ("dev_dependencies escape", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[dev_dependencies]\nevil = { path = \"../../outside\" }\n"),
+    ("target build_dependencies escape", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.build_dependencies]\nevil = { path = \"../../outside\" }\n"),
+    ("target dev_dependencies escape", "[package]\nname = \"p\"\nversion = \"0.1.0\"\n[target.'cfg(unix)'.dev_dependencies]\nevil = { path = \"../../outside\" }\n"),
+  ];
+  for (label, toml_src) in cases {
+    std::fs::write(root.join("Cargo.toml"), toml_src).unwrap();
+    let res = cordis_package_wasm::bridges::builder::validate_rust_plugin_source(root, label);
+    assert!(res.is_err(), "{label} must be rejected by validate_rust_plugin_source");
+  }
+}
+
+#[cfg(feature = "bridge-template")]
+#[tokio::test]
+async fn template_bridge_enforces_inject_ceiling_and_scoped_render_and_optional_namespace() {
+  use cordis_package_wasm::WasmRpcCallerContext;
+  use cordis_package_wasm::wire::services::ssr::{RenderTemplateRequest, RenderTemplateResponse};
+  use cordis_spec::ConfigValue;
+  use cordis_template::{TemplateInterceptMeta, TemplateService};
+  use std::collections::HashSet;
+
+  let obj = |pairs: Vec<(&str, ConfigValue)>| ConfigValue::object(pairs.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
+  assert_eq!(cordis_package_wasm::bridges::decl::parse_template_intercept(&obj(vec![("required", ConfigValue::Bool(true))])).unwrap(), TemplateInterceptMeta { namespace: None });
+  assert_eq!(cordis_package_wasm::bridges::decl::parse_template_intercept(&obj(vec![("required", ConfigValue::Bool(false))])).unwrap(), TemplateInterceptMeta { namespace: None });
+  assert!(cordis_package_wasm::bridges::decl::parse_template_intercept(&obj(vec![])).is_err());
+  assert!(cordis_package_wasm::bridges::decl::parse_template_intercept(&obj(vec![("namespace", ConfigValue::Null)])).is_err());
+
+  let ctx = Context::new();
+  let tpl_svc = Arc::new(TemplateService::new());
+  tpl_svc.register_template("tenant_a/page.html", "<div>Hello A</div>").unwrap();
+  tpl_svc.register_template("tenant_b/secret.html", "<div>Secret B</div>").unwrap();
+  ctx.provide(Arc::clone(&tpl_svc)).unwrap();
+
+  let rpc = cordis_package_wasm::bridges::ssr::ssr_rpc_service(cordis_package_wasm::bridges::ssr::SsrBridge::new());
+  let limits = WasmResourceLimits::default();
+  let req_a = cordis_package_wasm::encode_postcard(&RenderTemplateRequest { template_id: "tenant_a/page.html".into(), props: vec![] }).unwrap();
+
+  // Plugin caller without `std:template` in allowed_inject must be denied.
+  let denied_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_context(ctx.clone());
+  let err = rpc.call_with_context(&denied_caller, "render_template", req_a.clone()).await.expect_err("must deny render_template without std:template capability");
+  assert!(err.contains("capability denied"), "unexpected error: {err}");
+
+  // Host caller (unrestricted capabilities) succeeds through TemplateService::invoke.
+  let host_caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+  let resp_bytes = rpc.call_with_context(&host_caller, "render_template", req_a).await.unwrap();
+  let resp: RenderTemplateResponse = cordis_package_wasm::decode_postcard(&resp_bytes).unwrap();
+  assert_eq!(resp.html, "<div>Hello A</div>");
+}
