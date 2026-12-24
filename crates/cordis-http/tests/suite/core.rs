@@ -668,6 +668,95 @@ mod unit {
       assert_eq!(errored.chunk().await.unwrap_err().code(), Some(HttpErrorCode::NetworkError));
       assert_eq!(errored.chunk().await.unwrap(), None);
     }
+
+    #[tokio::test]
+    async fn response_body_into_stream_enforces_declared_len_and_drops_upstream_on_error() {
+      use std::pin::Pin;
+      use std::sync::Arc;
+      use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+      use std::task::{Context as TaskContext, Poll};
+
+      use futures_util::{Stream, StreamExt};
+
+      struct DropTrackedStream {
+        items: std::collections::VecDeque<Result<Bytes, HttpError>>,
+        polls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+      }
+      impl Drop for DropTrackedStream {
+        fn drop(&mut self) {
+          self.dropped.store(true, Ordering::SeqCst);
+        }
+      }
+      impl Stream for DropTrackedStream {
+        type Item = Result<Bytes, HttpError>;
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
+          self.polls.fetch_add(1, Ordering::SeqCst);
+          Poll::Ready(self.items.pop_front())
+        }
+      }
+
+      // 1. Declared Content-Length > max_body_bytes fails immediately without polling upstream and drops upstream.
+      let polls = Arc::new(AtomicUsize::new(0));
+      let dropped = Arc::new(AtomicBool::new(false));
+      let mut body = ResponseBody::from_stream(DropTrackedStream { items: vec![Ok(Bytes::from_static(b"never-polled"))].into(), polls: Arc::clone(&polls), dropped: Arc::clone(&dropped) })
+        .with_max_body_bytes(Some(5));
+      body.set_declared_content_length(Some(10));
+      let mut s = body.into_stream();
+      assert!(dropped.load(Ordering::SeqCst), "declared_len overflow must cancel and drop upstream immediately");
+      assert_eq!(polls.load(Ordering::SeqCst), 0, "upstream stream must not be polled when Content-Length exceeds limit");
+      let err = s.next().await.expect("expected error item").unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+      assert!(s.next().await.is_none(), "stream must terminate after declared_len error");
+
+      // 2. Streaming overflow drops upstream immediately and returns None on subsequent polls.
+      let polls2 = Arc::new(AtomicUsize::new(0));
+      let dropped2 = Arc::new(AtomicBool::new(false));
+      let resp = HttpResponse::streaming(
+        200,
+        "OK",
+        DropTrackedStream {
+          items: vec![Ok(Bytes::from_static(b"1234")), Ok(Bytes::from_static(b"5678")), Ok(Bytes::from_static(b"extra"))].into(),
+          polls: Arc::clone(&polls2),
+          dropped: Arc::clone(&dropped2),
+        },
+      )
+      .with_max_body_bytes(Some(6));
+      let mut s2 = resp.stream();
+      assert_eq!(s2.next().await.unwrap().unwrap().as_ref(), b"1234");
+      assert!(!dropped2.load(Ordering::SeqCst));
+      let err2 = s2.next().await.expect("expected overflow error").unwrap_err();
+      assert_eq!(err2.code(), Some(HttpErrorCode::DecodeError));
+      assert!(dropped2.load(Ordering::SeqCst), "upstream stream must be dropped immediately on overflow");
+      assert!(s2.next().await.is_none(), "subsequent polls after overflow must return None");
+      assert_eq!(polls2.load(Ordering::SeqCst), 2, "must not poll upstream again after overflow");
+
+      // 3. Upstream stream error also drops upstream immediately and returns None on subsequent polls.
+      let dropped3 = Arc::new(AtomicBool::new(false));
+      let resp3 = HttpResponse::streaming(
+        200,
+        "OK",
+        DropTrackedStream {
+          items: vec![Err(HttpError::network("GET", "http://example.com/", "boom", None)), Ok(Bytes::from_static(b"after"))].into(),
+          polls: Arc::new(AtomicUsize::new(0)),
+          dropped: Arc::clone(&dropped3),
+        },
+      );
+      let mut s3 = resp3.stream();
+      assert_eq!(s3.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::NetworkError));
+      assert!(dropped3.load(Ordering::SeqCst), "upstream stream must be dropped immediately on upstream error");
+      assert!(s3.next().await.is_none(), "subsequent polls after upstream error must return None");
+
+      // 4. HttpResponse::sse_stream() inherits declared Content-Length rejection.
+      let mut sse_body = ResponseBody::from_stream(stream::iter(vec![Ok(Bytes::from_static(b"data: hello\n\n"))])).with_max_body_bytes(Some(4));
+      sse_body.set_declared_content_length(Some(13));
+      let mut sse_resp = HttpResponse::empty(200, "OK");
+      sse_resp.body = sse_body;
+      let mut sse = sse_resp.sse_stream();
+      let sse_err = sse.next().await.expect("expected SSE error").unwrap_err();
+      assert_eq!(sse_err.code(), Some(HttpErrorCode::DecodeError));
+      assert!(sse.next().await.is_none(), "SSE stream must terminate after declared_len error");
+    }
   }
 
   mod http_helpers {
@@ -720,7 +809,7 @@ mod unit {
   }
 }
 
-#[cfg(all(not(target_arch = "wasm32"), any(not(feature = "tls"), not(feature = "compression"))))]
+#[cfg(all(not(target_arch = "wasm32"), any(not(feature = "tls"), not(feature = "compression"), not(feature = "file-url"))))]
 mod feature_disabled {
   #[cfg(not(feature = "tls"))]
   mod tls_disabled {
@@ -804,6 +893,14 @@ mod feature_disabled {
         assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "expected DecodeError for Content-Encoding: {encoding}");
         assert!(err.message().contains("compression"));
       }
+
+      // Repeated Content-Encoding headers report the joined value when compression is disabled.
+      let multi_server = spawn_http_server(|_req| async { (200, vec![("Content-Encoding".into(), "gzip".into()), ("Content-Encoding".into(), "br".into())], b"fake-stacked-bytes".to_vec()) }).await;
+      let ctx = Context::new();
+      let http = Http::register(&ctx, HttpConfig::default()).unwrap();
+      let err = http.get(multi_server.url_for("/stacked")).send().await.expect_err("repeated Content-Encoding must fail when compression is disabled");
+      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+      assert!(err.message().contains("gzip, br"), "expected joined header value in error message, got: {}", err.message());
     }
 
     #[tokio::test]
@@ -2053,6 +2150,8 @@ mod client_and_requests {
         ("invalid retry backoff_factor", HttpConfig { retry: Some(RetryConfig { backoff_factor: Some(0.5), ..RetryConfig::default() }), ..HttpConfig::default() }),
         ("invalid retry backoff_factor NaN", HttpConfig { retry: Some(RetryConfig { backoff_factor: Some(f64::NAN), ..RetryConfig::default() }), ..HttpConfig::default() }),
         ("invalid retry max_delay < delay", HttpConfig { retry: Some(RetryConfig { delay: Some(500), max_delay: Some(100), ..RetryConfig::default() }), ..HttpConfig::default() }),
+        ("cross-layer retry override delay > base max_delay", HttpConfig { retry: Some(RetryConfig { delay: Some(500), ..RetryConfig::default() }), ..HttpConfig::default() }),
+        ("cross-layer retry override max_delay < base delay", HttpConfig { retry: Some(RetryConfig { max_delay: Some(5), ..RetryConfig::default() }), ..HttpConfig::default() }),
         ("invalid proxy scheme", HttpConfig { proxy: Some(ProxyConfig::http("socks5://127.0.0.1:1080")), ..HttpConfig::default() }),
         ("empty tls client identity", HttpConfig { tls: Some(HttpTlsConfig::new().with_client_identity(ClientIdentity::from_pem(Vec::new(), b"key".to_vec()))), ..HttpConfig::default() }),
         ("invalid tls PEM", HttpConfig { tls: Some(HttpTlsConfig::new().with_custom_ca_pem(b"not-a-cert".to_vec())), ..HttpConfig::default() }),
@@ -2146,6 +2245,32 @@ mod client_and_requests {
       let intercepted_http = root.for_context(&intercepted_ctx);
       let ic_body = intercepted_http.request("/ctx-check", RequestConfig::new().header("x-req", "trace-2")).await.unwrap().text().await.unwrap();
       assert_eq!(ic_body, "path=/ctx-check|base=from-base|override=base-val|omitted=remove-me|req=trace-2|intercept=from-ctx");
+
+      // 4. Partial RetryConfig overrides preserve inherited retry fields across extend, intercepts, and per-request calls.
+      attempts.store(0, Ordering::SeqCst);
+      let extended_retry = root.extend(HttpConfig { retry: Some(RetryConfig { delay: Some(1), ..RetryConfig::default() }), ..HttpConfig::default() });
+      let ext_body = extended_retry.request("/flaky", RequestConfig::new()).await.expect("extend with partial RetryConfig must preserve inherited max_retries").text().await.unwrap();
+      assert_eq!(attempts.load(Ordering::SeqCst), 2, "extended client must still retry 503 using inherited max_retries");
+      assert!(ext_body.starts_with("path=/flaky|"), "unexpected body: {ext_body}");
+
+      attempts.store(0, Ordering::SeqCst);
+      let retry_intercept_ctx = ctx.extend().intercept::<Http>(HttpConfig { retry: Some(RetryConfig { jitter: Some(false), ..RetryConfig::default() }), ..HttpConfig::default() });
+      let retry_intercept_http = root.for_context(&retry_intercept_ctx);
+      let ic_retry_body = retry_intercept_http
+        .request("/flaky", RequestConfig::new().retry(RetryConfig { delay: Some(1), ..RetryConfig::default() }))
+        .await
+        .expect("intercept + per-request partial RetryConfig must preserve inherited max_retries")
+        .text()
+        .await
+        .unwrap();
+      assert_eq!(attempts.load(Ordering::SeqCst), 2, "intercept + per-request partial RetryConfig must still retry 503");
+      assert!(ic_retry_body.starts_with("path=/flaky|"), "unexpected body: {ic_retry_body}");
+
+      // 5. Explicit max_retries: Some(0) disables inherited retries.
+      attempts.store(0, Ordering::SeqCst);
+      let no_retry_resp = root.request("/flaky", RequestConfig::new().retry(RetryConfig { max_retries: Some(0), ..RetryConfig::default() })).await.unwrap();
+      assert_eq!(no_retry_resp.status, 503, "explicit max_retries: Some(0) must disable inherited retries");
+      assert_eq!(attempts.load(Ordering::SeqCst), 1, "explicit max_retries: Some(0) must execute only one attempt");
 
       ctx.fiber().dispose().await.unwrap();
     }

@@ -928,7 +928,7 @@ mod ssrf_and_security {
     .await;
     let srv_b = spawn_keep_alive_server("server-b").await;
 
-    let pin_ttl = Duration::from_millis(120);
+    let pin_ttl = Duration::ZERO;
     let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(pin_ttl)).unwrap();
     let url = Url::parse(&format!("http://rotated.cordis.invalid:{}/probe", srv_a.port())).unwrap();
 
@@ -940,7 +940,6 @@ mod ssrf_and_security {
     assert_eq!((srv_a.accepted_conns(), srv_a_reqs.load(Ordering::SeqCst)), (1, 2));
     assert_eq!((srv_b.accepted_conns(), srv_b.total_reqs.load(Ordering::SeqCst)), (1, 2));
 
-    tokio::time::sleep(pin_ttl + Duration::from_millis(40)).await;
     for _ in 0..3 {
       assert_eq!(fetch_text(&transport, url.clone(), direct_fetch_init(Some(vec![srv_b.addr()]), false, false, Some(true))).await, "server-b");
     }
@@ -964,14 +963,12 @@ mod ssrf_and_security {
     .await;
     let srv_c = spawn_keep_alive_server("server-c").await;
 
-    let short_ttl = Duration::from_millis(60);
-    let transport_active = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(short_ttl)).unwrap());
+    let transport_active = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::ZERO)).unwrap());
     let active_url = Url::parse(&format!("http://active-rot.cordis.invalid:{}/probe", srv_slow.port())).unwrap();
     let (t_bg, u_bg, slow_addr) = (Arc::clone(&transport_active), active_url.clone(), srv_slow.addr());
     let in_flight = tokio::spawn(async move { fetch_text(&t_bg, u_bg, direct_fetch_init(Some(vec![slow_addr]), false, false, Some(true))).await });
 
     tokio::time::timeout(Duration::from_secs(2), entered.notified()).await.expect("in-flight request must reach old server");
-    tokio::time::sleep(short_ttl + Duration::from_millis(30)).await;
     for _ in 0..2 {
       assert_eq!(fetch_text(&transport_active, active_url.clone(), direct_fetch_init(Some(vec![srv_c.addr()]), false, false, Some(true))).await, "server-c");
     }
@@ -2722,7 +2719,7 @@ mod proxy {
     })
     .await;
 
-    let pin_ttl = Duration::from_millis(90);
+    let pin_ttl = Duration::from_secs(60);
     let transport = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(pin_ttl)).unwrap());
     let ctx = Context::new();
     let http = Http::register_with_transport(&ctx, HttpConfig::default(), transport).unwrap();
@@ -2740,17 +2737,22 @@ mod proxy {
     assert_eq!(http.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
     assert_eq!(srv.accepted_conns(), 2, "pinned SSRF connection should be reused before pin_ttl elapses");
 
-    // 4. After pin_ttl elapses, pinned pool entry expires in O(1) and dials a fresh socket (#3).
-    tokio::time::sleep(pin_ttl + Duration::from_millis(40)).await;
-    assert_eq!(http.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
-    assert_eq!(srv.accepted_conns(), 3, "expired pinned pool entry must not reuse stale keep-alive socket");
+    // 4. With an immediately expiring pin_ttl (Duration::ZERO), pinned pool entries expire in O(1) and dial fresh sockets (#3, #4).
+    let ctx_exp = Context::new();
+    let transport_exp = Arc::new(NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1).pin_ttl(Duration::ZERO)).unwrap());
+    let http_exp = Http::register_with_transport(&ctx_exp, HttpConfig::default(), transport_exp).unwrap();
+    assert_eq!(http_exp.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 3);
+    assert_eq!(http_exp.get(&url).block_private_ips(true).allow_loopback(true).send().await.unwrap().text().await.unwrap(), "ok");
+    assert_eq!(srv.accepted_conns(), 4, "expired pinned pool entry must not reuse stale keep-alive socket");
 
     // 5. block_private_ips=true with allow_loopback=false is blocked and never touches the socket.
     let err = http.get(&url).block_private_ips(true).allow_loopback(false).send().await.unwrap_err();
     assert_ssrf_blocked(&err);
-    assert_eq!(srv.accepted_conns(), 3);
-    assert_eq!(srv_reqs.load(Ordering::SeqCst), 4);
+    assert_eq!(srv.accepted_conns(), 4);
+    assert_eq!(srv_reqs.load(Ordering::SeqCst), 5);
 
+    ctx_exp.fiber().dispose().await.unwrap();
     ctx.fiber().dispose().await.unwrap();
   }
 

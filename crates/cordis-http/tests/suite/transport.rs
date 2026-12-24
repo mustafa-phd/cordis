@@ -847,21 +847,21 @@ mod streaming_and_lifecycle {
       active_ok_release.notify_one();
       assert_eq!(text_task.await.unwrap().unwrap(), "abcd");
 
-      // 5: control timeout (40ms) fails under 120ms delay; Some(0) and None succeed.
-      let slow_delay = Duration::from_millis(120);
+      // 5: control timeout (40ms) fails while server is gated; Some(0) and None wait for release and succeed.
       for (timeout_opt, expect_timeout) in [(Some(40), true), (Some(0), false), (None, false)] {
         let cfg = timeout_opt.map_or_else(RequestConfig::new, |ms| RequestConfig::new().body_timeout(ms));
         let resp = http.request(&server.url_for("/slow-once"), cfg).await.unwrap();
         slow_once_headers_sent.notified().await;
         let task = tokio::spawn(async move { resp.text().await });
-        tokio::time::sleep(slow_delay).await;
-        slow_once_release.notify_one();
-        let res = task.await.unwrap();
         if expect_timeout {
-          let err = res.unwrap_err();
+          let err = tokio::time::timeout(Duration::from_secs(5), task).await.expect("control body_timeout must fire promptly").unwrap().unwrap_err();
           assert_eq!((err.code(), err.timeout_ms()), (Some(HttpErrorCode::Timeout), timeout_opt));
+          slow_once_release.notify_one();
         } else {
-          assert_eq!(res.unwrap(), "ok");
+          tokio::task::yield_now().await;
+          assert!(!task.is_finished(), "disabled body_timeout must wait for server body instead of failing early");
+          slow_once_release.notify_one();
+          assert_eq!(task.await.unwrap().unwrap(), "ok");
         }
       }
     }
@@ -1358,6 +1358,41 @@ mod streaming_and_lifecycle {
       let ok_text = http.get("data:text/plain,caf%C3%A9%21").send().await.unwrap().text().await.unwrap();
       assert_eq!(ok_text, "café!");
 
+      // Enforce max_body_bytes for both base64 and percent-encoded data: URLs (GET and HEAD).
+      let b64_10 = "data:text/plain;base64,MDEyMzQ1Njc4OQ=="; // "0123456789" (10 bytes)
+      let pct_10 = "data:text/plain,0123456789";
+      let pct_esc_10 = "data:text/plain,%30%31%32%33%34%35%36%37%38%39";
+      for raw in [b64_10, pct_10, pct_esc_10] {
+        // Exactly at limit succeeds for GET and HEAD.
+        let ok_get = http.get(raw).max_body_bytes(10).send().await.unwrap();
+        assert_eq!(ok_get.text().await.unwrap(), "0123456789");
+        let ok_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(10)).await.unwrap();
+        assert_eq!(ok_head.status, 200);
+        assert!(ok_head.bytes().await.unwrap().is_empty(), "HEAD on data: URL must not retain decoded body");
+
+        // Exceeding limit fails eagerly in send() and handle_data_url() for both GET and HEAD.
+        let err_get = http.get(raw).max_body_bytes(9).send().await.expect_err("oversized GET data: URL must fail");
+        assert_eq!(err_get.code(), Some(HttpErrorCode::DecodeError), "GET DecodeError for {raw}");
+        let err_head = http.request(raw, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(9)).await.expect_err("oversized HEAD data: URL must fail");
+        assert_eq!(err_head.code(), Some(HttpErrorCode::DecodeError), "HEAD DecodeError for {raw}");
+
+        let direct_head = handle_data_url(
+          &Url::parse(raw).unwrap(),
+          &make_fetch_init(|i| {
+            i.method = "HEAD".into();
+            i.max_body_bytes = Some(9);
+          }),
+        )
+        .expect_err("direct HEAD handle_data_url must enforce max_body_bytes");
+        assert_eq!(direct_head.code(), Some(HttpErrorCode::DecodeError));
+      }
+
+      // HEAD still validates malformed base64 and invalid percent/UTF-8 encodings.
+      for bad in ["data:text/plain;base64,not!valid", "data:text/plain,bad%2", "data:text/plain,%FF"] {
+        let err = http.request(bad, cordis_http::RequestConfig::new().method("HEAD").max_body_bytes(100)).await.expect_err(bad);
+        assert_eq!(err.code(), Some(HttpErrorCode::DecodeError), "HEAD malformed validation for {bad}");
+      }
+
       for (raw, expected_msg) in [
         ("http://user%2:pass@127.0.0.1:8080", "invalid proxy username encoding: malformed percent-encoding"),
         ("http://user:pass%ZZ@127.0.0.1:8080", "invalid proxy password encoding: malformed percent-encoding"),
@@ -1785,6 +1820,32 @@ mod streaming_and_lifecycle {
           "/br" => mk("application/json", "br", brotli_bytes(br#"{"codec":"br","ok":true}"#)),
           "/stacked" => mk("application/json", "gzip, br", brotli_bytes(&gzip_bytes(br#"{"codec":"gzip+br","ok":true}"#))),
           "/too-deep" => (200, vec![("Content-Encoding".to_owned(), "gzip, deflate, br, gzip, br".to_owned())], gzip_bytes(b"deep")),
+          "/multi-stacked" => (
+            200,
+            vec![("Content-Type".to_owned(), "application/json".to_owned()), ("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Encoding".to_owned(), "br".to_owned())],
+            brotli_bytes(&gzip_bytes(br#"{"codec":"multi-gzip+br","ok":true}"#)),
+          ),
+          "/multi-identity-gzip" => (
+            200,
+            vec![("Content-Type".to_owned(), "text/plain".to_owned()), ("Content-Encoding".to_owned(), "identity".to_owned()), ("Content-Encoding".to_owned(), "gzip".to_owned())],
+            gzip_bytes(b"identity-then-gzip"),
+          ),
+          "/multi-trailing-unknown" => (
+            200,
+            vec![("Content-Type".to_owned(), "application/octet-stream".to_owned()), ("Content-Encoding".to_owned(), "gzip".to_owned()), ("Content-Encoding".to_owned(), "zstd".to_owned())],
+            b"raw-unknown-body".to_vec(),
+          ),
+          "/multi-too-deep" => (
+            200,
+            vec![
+              ("Content-Encoding".to_owned(), "gzip".to_owned()),
+              ("Content-Encoding".to_owned(), "deflate".to_owned()),
+              ("Content-Encoding".to_owned(), "br".to_owned()),
+              ("Content-Encoding".to_owned(), "gzip".to_owned()),
+              ("Content-Encoding".to_owned(), "br".to_owned()),
+            ],
+            gzip_bytes(b"deep"),
+          ),
           _ => (404, Vec::new(), Vec::new()),
         }
       })
@@ -1815,6 +1876,20 @@ mod streaming_and_lifecycle {
       assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"gzip+br","ok":true}"#);
 
       let err = http.request(&server.url_for("/too-deep"), RequestConfig::new()).await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
+
+      // Repeated Content-Encoding header lines (RFC 9110 section 5.3).
+      let resp = http.request(&server.url_for("/multi-stacked"), RequestConfig::new()).await.unwrap();
+      assert!(!resp.headers.contains("content-encoding") && resp.bytes().await.unwrap().as_ref() == br#"{"codec":"multi-gzip+br","ok":true}"#);
+
+      let resp = http.request(&server.url_for("/multi-identity-gzip"), RequestConfig::new()).await.unwrap();
+      assert!(!resp.headers.contains("content-encoding") && resp.text().await.unwrap() == "identity-then-gzip");
+
+      let resp = http.request(&server.url_for("/multi-trailing-unknown"), RequestConfig::new()).await.unwrap();
+      assert_eq!(resp.headers.get_joined("content-encoding").as_deref(), Some("gzip, zstd"));
+      assert_eq!(resp.bytes().await.unwrap().as_ref(), b"raw-unknown-body");
+
+      let err = http.request(&server.url_for("/multi-too-deep"), RequestConfig::new()).await.unwrap_err();
       assert_eq!(err.code(), Some(HttpErrorCode::DecodeError));
     }
 
@@ -2167,6 +2242,34 @@ mod streaming_and_lifecycle {
         }
       }
       assert_eq!(lim_err.expect("must exceed max_body_bytes").code(), Some(HttpErrorCode::DecodeError));
+
+      // Streaming paths (HttpResponse::stream(), HttpResponse::sse_stream(), ResponseType::Stream) enforce declared Content-Length and drop abort guards on overflow.
+      use futures_util::StreamExt;
+      let mut fixed_stream = http.request("/fixed", RequestConfig::new().max_body_bytes(5).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
+      assert_eq!(fixed_stream.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+      assert!(fixed_stream.next().await.is_none());
+      assert_eq!(sig.listener_count(), 0, "abort guard must be released when declared Content-Length fails in stream()");
+
+      let mut fixed_sse = http.request("/fixed", RequestConfig::new().max_body_bytes(5)).await.unwrap().sse_stream();
+      assert_eq!(fixed_sse.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+      assert!(fixed_sse.next().await.is_none());
+
+      let mut rt_stream = http.get("/fixed").max_body_bytes(5).response_type(cordis_http::ResponseType::Stream).send_decoded().await.unwrap().into_stream().unwrap();
+      assert_eq!(rt_stream.next().await.unwrap().unwrap_err().code(), Some(HttpErrorCode::DecodeError));
+      assert!(rt_stream.next().await.is_none());
+
+      let mut chunked_stream = http.request("/chunked", RequestConfig::new().max_body_bytes(6).signal(sig.clone()).timeout(5_000)).await.unwrap().stream();
+      assert_eq!(sig.listener_count(), 1);
+      let mut stream_lim_err = None;
+      while let Some(item) = chunked_stream.next().await {
+        if let Err(e) = item {
+          stream_lim_err = Some(e);
+          break;
+        }
+      }
+      assert_eq!(stream_lim_err.expect("stream() must enforce max_body_bytes").code(), Some(HttpErrorCode::DecodeError));
+      assert_eq!(sig.listener_count(), 0, "abort guard must be released immediately after stream() overflow");
+      assert!(chunked_stream.next().await.is_none(), "stream() must return None after overflow");
 
       let mut to_cancel = http.request("/chunked", RequestConfig::new().signal(sig.clone()).timeout(5_000)).await.unwrap();
       assert_eq!(sig.listener_count(), 1);
@@ -3622,7 +3725,8 @@ mod hardening_and_perf {
           if sock.write_all(frame_head.as_bytes()).await.is_err() || sock.write_all(chunk).await.is_err() || sock.write_all(b"\r\n").await.is_err() {
             return;
           }
-          tokio::time::sleep(Duration::from_millis(1)).await;
+          let _ = sock.flush().await;
+          tokio::task::yield_now().await;
         }
         let _ = sock.write_all(b"0\r\n\r\n").await;
         let _ = sock.flush().await;
@@ -3638,7 +3742,7 @@ mod hardening_and_perf {
       let ticker = tokio::spawn(async move {
         while !stop_t.load(Ordering::Relaxed) {
           ticks_t.fetch_add(1, Ordering::Relaxed);
-          tokio::time::sleep(Duration::from_millis(1)).await;
+          tokio::task::yield_now().await;
         }
       });
 
@@ -3652,6 +3756,58 @@ mod hardening_and_perf {
       assert!(ticks.load(Ordering::Relaxed) > 0, "concurrent Tokio task must make progress during {path} decompression");
     }
 
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(feature = "compression")]
+  #[tokio::test]
+  async fn compressed_stream_drops_upstream_and_abort_guard_on_limit_error() {
+    let _tls_guard = tls_cache_read_guard().await;
+    let payload = vec![b'A'; 4096];
+    let gz = Arc::new(cordis_http::codec::compress_bytes(cordis_http::CompressionEncoding::Gzip, &payload).unwrap());
+    let gz_srv = Arc::clone(&gz);
+    let server_closed = Arc::new(tokio::sync::Notify::new());
+    let server_closed_srv = Arc::clone(&server_closed);
+
+    let server = spawn_raw_server(move |mut sock| {
+      let gz = Arc::clone(&gz_srv);
+      let closed = Arc::clone(&server_closed_srv);
+      async move {
+        let mut leftover = Vec::new();
+        if read_http_request(&mut sock, &mut leftover).await.is_none() {
+          return;
+        }
+        let head = b"HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+        let _ = sock.write_all(head).await;
+        let frame_head = format!("{:x}\r\n", gz.len());
+        let _ = sock.write_all(frame_head.as_bytes()).await;
+        let _ = sock.write_all(&gz).await;
+        let _ = sock.write_all(b"\r\n").await;
+        let _ = sock.flush().await;
+        // Wait for peer to close socket after rejecting the oversized decompressed chunk.
+        let mut buf = [0u8; 16];
+        let _ = tokio::io::AsyncReadExt::read(&mut sock, &mut buf).await;
+        closed.notify_one();
+      }
+    })
+    .await;
+
+    let (ctx, http) = http_default();
+    let sig = cordis_core::AbortController::new().signal();
+    let resp = http.request(&server.url_for("/gz-over"), cordis_http::RequestConfig::new().max_body_bytes(256).signal(sig.clone()).timeout(5_000)).await.unwrap();
+    assert_eq!(sig.listener_count(), 1);
+    let mut s = resp.stream();
+    let mut err = None;
+    while let Some(item) = s.next().await {
+      if let Err(e) = item {
+        err = Some(e);
+        break;
+      }
+    }
+    assert_eq!(err.expect("compressed stream must enforce max_body_bytes").code(), Some(HttpErrorCode::DecodeError));
+    assert_eq!(sig.listener_count(), 0, "abort guard must drop immediately on compressed stream error");
+    assert!(s.next().await.is_none(), "compressed stream must return None after error");
+    tokio::time::timeout(Duration::from_secs(2), server_closed.notified()).await.expect("upstream socket must close promptly after compressed stream error");
     ctx.fiber().dispose().await.unwrap();
   }
 }
