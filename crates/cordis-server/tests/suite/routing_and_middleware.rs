@@ -3865,4 +3865,275 @@ mod middleware_and_security {
 
     dispose(&ctx).await;
   }
+
+  #[tokio::test]
+  async fn ipv6_public_url_brackets_literals_and_produces_valid_urls() {
+    for (host, port, tls, expected) in [
+      ("::1", 8080, false, "http://[::1]:8080"),
+      ("2001:db8::1", 443, false, "http://[2001:db8::1]:443"),
+      ("[::1]", 9090, false, "http://[::1]:9090"),
+      ("::", 3000, false, "http://127.0.0.1:3000"),
+      ("0.0.0.0", 3000, false, "http://127.0.0.1:3000"),
+      ("127.0.0.1", 8080, false, "http://127.0.0.1:8080"),
+      ("::1", 8443, true, "https://[::1]:8443"),
+    ] {
+      let mut cfg = ServerConfig { host: host.into(), port, ..ServerConfig::default() };
+      if tls {
+        cfg.tls = Some(cordis_server::ServerTlsConfig::default());
+      }
+      let (_ctx, srv) = in_mem(cfg);
+      let url = srv.public_url();
+      assert_eq!(url, expected, "host={host} port={port} tls={tls}");
+      assert!(url::Url::parse(&url).is_ok(), "invalid URL emitted: {url}");
+    }
+  }
+
+  #[tokio::test]
+  async fn nested_route_timeout_overrides_and_bounded_error_hooks() {
+    // 1. Nested route chains:
+    //    (a) outer None -> inner Some(2000) pauses outer deadline and completes 200
+    //    (b) outer Some(2000) -> inner Some(2000) keeps pause active for outer post-next work and does not double-extend on_send
+    //    (c) outer Some(2000) -> inner None runs under outer override without false 408
+    let (ctx, srv) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    let (rel_a, rel_b_inner, rel_b_outer, rel_c) = (Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()), Arc::new(Notify::new()));
+    srv
+      .wrap(&ctx, |_, res, next| async move {
+        res.set_header("x-global-mw", "1");
+        next().await
+      })
+      .unwrap();
+    srv
+      .on_send(&ctx, |req, res| async move {
+        if req.path() == "/b-stall-onsend" {
+          std::future::pending::<()>().await;
+        }
+        res.set_header("x-on-send", "1");
+        Ok(())
+      })
+      .unwrap();
+    srv
+      .get_async(&ctx, "/stall", |_, _| async move {
+        std::future::pending::<()>().await;
+        Ok(())
+      })
+      .unwrap();
+
+    // (a) outer None -> inner Some(2000)
+    srv
+      .get(
+        &ctx,
+        "/nested-a",
+        Arc::new(|_, res, next| {
+          Box::pin(async move {
+            res.set_header("x-outer", "a");
+            next().await
+          })
+        }),
+        RouteOptions::new(),
+      )
+      .unwrap();
+    let ra = Arc::clone(&rel_a);
+    srv
+      .on_with_options(&ctx, "GET", "/nested-a", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
+        let n = Arc::clone(&ra);
+        async move {
+          n.notified().await;
+          res.text("a-ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    // (b) outer Some(2000) -> inner Some(2000) with outer post-next work
+    let rbo = Arc::clone(&rel_b_outer);
+    srv
+      .get(
+        &ctx,
+        "/nested-b",
+        Arc::new(move |_, res, next| {
+          let n = Arc::clone(&rbo);
+          Box::pin(async move {
+            let out = next().await?;
+            n.notified().await;
+            res.set_header("x-outer-after", "1");
+            Ok(out)
+          })
+        }),
+        RouteOptions::new().with_timeout_ms(2_000),
+      )
+      .unwrap();
+    let rbi = Arc::clone(&rel_b_inner);
+    srv
+      .on_with_options(&ctx, "GET", "/nested-b", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
+        let n = Arc::clone(&rbi);
+        async move {
+          n.notified().await;
+          res.text("b-ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    // (c) outer Some(2000) -> inner None
+    srv.get(&ctx, "/nested-c", Arc::new(|_, _, next| Box::pin(async move { next().await })), RouteOptions::new().with_timeout_ms(2_000)).unwrap();
+    let rc = Arc::clone(&rel_c);
+    srv
+      .on(&ctx, "GET", "/nested-c", move |_, res| {
+        let n = Arc::clone(&rc);
+        async move {
+          n.notified().await;
+          res.text("c-ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+
+    // Spawn all three nested requests, let /stall exceed the 40ms global deadline, then release them.
+    let (sa, sb, sc) = (srv.clone(), srv.clone(), srv.clone());
+    let ha = tokio::spawn(async move { sa.inject(Request::get("/nested-a")).await });
+    let hb = tokio::spawn(async move { sb.inject(Request::get("/nested-b")).await });
+    let hc = tokio::spawn(async move { sc.inject(Request::get("/nested-c")).await });
+    assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
+    rel_a.notify_one();
+    rel_b_inner.notify_one();
+    rel_c.notify_one();
+    // Wait another global timeout period before releasing outer /nested-b post-next work:
+    // if inner /nested-b had prematurely unpaused, /nested-b would falsely 408 here!
+    assert_eq!(srv.inject(Request::get("/stall")).await.status, 408);
+    rel_b_outer.notify_one();
+
+    let (res_a, res_b, res_c) = (ha.await.unwrap(), hb.await.unwrap(), hc.await.unwrap());
+    assert_eq!((res_a.status, res_a.headers.get("x-outer"), res_a.headers.get("x-on-send")), (200, Some("a"), Some("1")));
+    assert_eq!(res_a.into_text().await.unwrap(), "a-ok");
+    assert_eq!((res_b.status, res_b.headers.get("x-outer-after"), res_b.headers.get("x-on-send")), (200, Some("1"), Some("1")));
+    assert_eq!(res_b.into_text().await.unwrap(), "b-ok");
+    assert_eq!((res_c.status, res_c.headers.get("x-on-send")), (200, Some("1")));
+    assert_eq!(res_c.into_text().await.unwrap(), "c-ok");
+
+    // 2. Hanging on_error and post-error on_send hooks are bounded by request_timeout_ms.
+    let (ectx, esrv) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    esrv.on_error(&ectx, |_, _, _| async move { std::future::pending::<Result<(), ServerError>>().await }).unwrap();
+    esrv.on_send(&ectx, |_, _| async move { std::future::pending::<Result<(), ServerError>>().await }).unwrap();
+    esrv.get_async(&ectx, "/fail", |_, _| async move { Err(ServerError::bad_request("boom")) }).unwrap();
+    let err_res = tokio::time::timeout(Duration::from_secs(2), esrv.inject(Request::get("/fail"))).await.expect("hanging error hooks must be bounded");
+    assert_eq!(err_res.status, 400);
+    assert!(err_res.into_text().await.unwrap().contains("boom"));
+  }
+
+  #[cfg(feature = "rate-limit")]
+  #[tokio::test]
+  async fn rate_limit_ignores_spoofed_xff_and_drains_expired_before_live_eviction() {
+    use cordis_server::forwarded::TrustProxyConfig;
+    use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitStore};
+    use std::net::{IpAddr, Ipv4Addr};
+    use std::time::Instant;
+
+    // 1. Default TrustProxyConfig::None ignores spoofed X-Forwarded-For headers.
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: TrustProxyConfig::None, ..RateLimitConfig::default() }).unwrap();
+    ok_route(&srv, &ctx, "/rl");
+    let peer = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 42));
+    for (spoof, expected_status) in [("1.1.1.1", 200), ("2.2.2.2", 200), ("3.3.3.3", 429)] {
+      let req = Request::get("/rl").with_remote_ip(peer).with_header("x-forwarded-for", spoof);
+      assert_eq!(srv.inject(req).await.status, expected_status, "spoof={spoof}");
+    }
+
+    // 2. Expired entries are drained before evicting live throttled keys, and repeated resets stay bounded.
+    let store = RateLimitStore::new(&RateLimitConfig { max: 1, window_ms: 100, max_keys: 16, ..RateLimitConfig::default() });
+    let t0 = Instant::now();
+    for i in 0..32 {
+      assert!(store.check_at(&format!("exp-{i}"), t0).allowed);
+    }
+    let t1 = t0 + Duration::from_millis(50);
+    assert!(store.check_at("live-throttled", t1).allowed);
+    assert!(!store.check_at("live-throttled", t1).allowed);
+    // Advance past t0's window (t0 + 110ms) while "live-throttled" (expires at t0 + 150ms) is still live.
+    let t2 = t0 + Duration::from_millis(110);
+    assert!(store.check_at("fresh-key", t2).allowed);
+    assert!(!store.check_at("live-throttled", t2).allowed, "expired entries must be reclaimed before evicting live throttled key");
+    // Repeated expiries on the same key must keep working cleanly.
+    for step in 1..=200u64 {
+      let ts = t0 + Duration::from_millis(step * 200);
+      assert!(store.check_at("repeat-key", ts).allowed);
+      assert!(!store.check_at("repeat-key", ts).allowed);
+    }
+  }
+
+  #[tokio::test]
+  async fn truncated_content_length_response_stream_aborts_instead_of_stalling() {
+    use bytes::Bytes;
+    use futures_util::stream;
+
+    let (ctx, srv) = start_no_comp().await;
+    srv
+      .get_async(&ctx, "/short-stream", |_, res| async move {
+        res.set_header("content-length", "100").stream(Box::pin(stream::once(std::future::ready(Ok(Bytes::from_static(b"short"))))));
+        Ok(())
+      })
+      .unwrap();
+
+    let mut tcp = crate::common::connect_loopback(srv.port()).await;
+    tcp.write_all(format!("GET /short-stream HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n\r\n", srv.port()).as_bytes()).await.unwrap();
+    let mut raw = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(2), tcp.read_to_end(&mut raw)).await.expect("truncated Content-Length stream must close connection instead of stalling");
+    assert!(raw.ends_with(b"short"));
+    dispose(&ctx).await;
+  }
+
+  #[tokio::test]
+  async fn typed_into_response_wrappers_axum_style_ergonomics() {
+    use cordis_server::{Html, IntoResponse, Json, StatusCode, Text, typed_handler};
+
+    #[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq)]
+    struct Item {
+      id: u32,
+      name: String,
+    }
+
+    let (ctx, srv) = in_mem(ServerConfig::default());
+    srv.handle(&ctx, "GET", "/text", |_| async { Text("hello-text") }).unwrap();
+    srv.handle(&ctx, "GET", "/html", |_| async { Html("<h1>hi</h1>") }).unwrap();
+    srv
+      .handle(&ctx, "GET", "/json/:id", |req| async move {
+        let id: u32 = req.param_as("id")?;
+        Ok::<_, ServerError>((StatusCode::CREATED, Json(Item { id, name: "widget".into() })))
+      })
+      .unwrap();
+    srv.get(&ctx, "/nocontent", typed_handler(|_| async { StatusCode::NO_CONTENT }), RouteOptions::new()).unwrap();
+    srv.group(&ctx, "/api").handle("GET", "/hdr", |_| async { (crate::common::hdrs(&[("x-custom", "yes")]), (202u16, Text("accepted"))) }).unwrap();
+    srv
+      .on(&ctx, "GET", "/res-send", |_, res| async move {
+        res.send((StatusCode::OK, Json(Item { id: 9, name: "direct".into() })))?;
+        Ok(())
+      })
+      .unwrap();
+
+    let r1 = srv.inject(Request::get("/text")).await;
+    assert_eq!((r1.status, r1.headers.get("content-type")), (200, Some("text/plain; charset=utf-8")));
+    assert_eq!(r1.into_text().await.unwrap(), "hello-text");
+
+    let r2 = srv.inject(Request::get("/html")).await;
+    assert_eq!((r2.status, r2.headers.get("content-type")), (200, Some("text/html; charset=utf-8")));
+    assert_eq!(r2.into_text().await.unwrap(), "<h1>hi</h1>");
+
+    let r3 = srv.inject(Request::get("/json/7")).await;
+    assert_eq!((r3.status, r3.headers.get("content-type")), (201, Some("application/json")));
+    assert_eq!(r3.into_json::<Item>().await.unwrap(), Item { id: 7, name: "widget".into() });
+
+    let r3_err = srv.inject(Request::get("/json/not-a-num")).await;
+    assert_eq!(r3_err.status, 400);
+
+    let r4 = srv.inject(Request::get("/nocontent")).await;
+    assert_eq!((r4.status, r4.bytes().await.unwrap().is_empty()), (204, true));
+
+    let r5 = srv.inject(Request::get("/api/hdr")).await;
+    assert_eq!((r5.status, r5.headers.get("x-custom")), (202, Some("yes")));
+    assert_eq!(r5.into_text().await.unwrap(), "accepted");
+
+    let r6 = srv.inject(Request::get("/res-send")).await;
+    assert_eq!((r6.status, r6.into_json::<Item>().await.unwrap()), (200, Item { id: 9, name: "direct".into() }));
+
+    let direct = (StatusCode::ACCEPTED, Text("standalone")).to_response_data().unwrap();
+    assert_eq!((direct.status, direct.into_text().await.unwrap().as_str()), (202, "standalone"));
+  }
 }

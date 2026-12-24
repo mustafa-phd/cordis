@@ -191,6 +191,7 @@ impl Response {
     pub fn redirect_temporary(&self, location: impl AsRef<str>) -> Res<&Self> => self.redirect_with_status(307, location);
     pub fn redirect_permanent(&self, location: impl AsRef<str>) -> Res<&Self> => self.redirect_with_status(308, location);
     pub fn stream(&self, s: BoxByteStream) -> &Self => self.finish(FinalizedBody::Stream { stream: Mutex::new(s), content_length: None });
+    pub fn send(&self, value: impl IntoResponse) -> Res<&Self> => { value.into_response(self)?; Ok(self) };
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn reset_for_error(&self) {
@@ -264,7 +265,6 @@ impl Response {
       (d.body, *fin) = (FinalizedBody::Stream { stream: Mutex::new(s), content_length: None }, true);
     })
   }
-  #[cfg(not(target_arch = "wasm32"))]
   pub(crate) fn apply_data(&self, d: HttpResponseData) {
     self.with_data(|dst, fin| {
       dst.set_status(d.status);
@@ -297,6 +297,122 @@ impl Response {
       g.finalized = true;
       let st = g.data.status;
       std::mem::replace(&mut g.data, HttpResponseData::new(st, Bytes::new()))
+    }
+  }
+}
+
+/// Converts a typed return value into an HTTP response on [`Response`].
+pub trait IntoResponse: Sized {
+  fn into_response(self, res: &Response) -> Res<()>;
+  fn to_response_data(self) -> Res<HttpResponseData> {
+    let res = Response::new();
+    self.into_response(&res)?;
+    Ok(res.finalize())
+  }
+}
+
+/// JSON response wrapper (`Content-Type: application/json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Json<T>(pub T);
+
+/// HTML response wrapper (`Content-Type: text/html; charset=utf-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Html<T>(pub T);
+
+/// Plain-text response wrapper (`Content-Type: text/plain; charset=utf-8`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Text<T>(pub T);
+
+impl IntoResponse for () {
+  fn into_response(self, _: &Response) -> Res<()> {
+    Ok(())
+  }
+}
+impl IntoResponse for String {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.text(self);
+    Ok(())
+  }
+}
+impl IntoResponse for &'static str {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.text(self);
+    Ok(())
+  }
+}
+impl IntoResponse for Bytes {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.bytes(self);
+    Ok(())
+  }
+}
+impl IntoResponse for Vec<u8> {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.bytes(self);
+    Ok(())
+  }
+}
+impl IntoResponse for &'static [u8] {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.bytes(Bytes::from_static(self));
+    Ok(())
+  }
+}
+impl IntoResponse for HttpResponseData {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.apply_data(self);
+    Ok(())
+  }
+}
+impl<T: Serialize> IntoResponse for Json<T> {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.json(&self.0)?;
+    Ok(())
+  }
+}
+impl<T: Into<String>> IntoResponse for Html<T> {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.html(self.0);
+    Ok(())
+  }
+}
+impl<T: Into<String>> IntoResponse for Text<T> {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.text(self.0);
+    Ok(())
+  }
+}
+impl<T: IntoResponse> IntoResponse for (u16, T) {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.status(self.0);
+    self.1.into_response(res)
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl IntoResponse for ntex::http::StatusCode {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.finish_empty(self.as_u16(), |_| {});
+    Ok(())
+  }
+}
+#[cfg(not(target_arch = "wasm32"))]
+impl<T: IntoResponse> IntoResponse for (ntex::http::StatusCode, T) {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.status(self.0.as_u16());
+    self.1.into_response(res)
+  }
+}
+impl<T: IntoResponse> IntoResponse for (Headers, T) {
+  fn into_response(self, res: &Response) -> Res<()> {
+    res.with_headers(|h| h.extend_from(&self.0));
+    self.1.into_response(res)
+  }
+}
+impl<T: IntoResponse, E: Into<ServerError>> IntoResponse for Result<T, E> {
+  fn into_response(self, res: &Response) -> Res<()> {
+    match self {
+      Ok(v) => v.into_response(res),
+      Err(e) => Err(e.into()),
     }
   }
 }

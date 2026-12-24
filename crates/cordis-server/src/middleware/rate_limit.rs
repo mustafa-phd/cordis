@@ -27,8 +27,8 @@ impl Shard {
     self.seq = self.seq.wrapping_add(1);
     self.seq
   }
-  fn pop_expired(&mut self, now: Instant) {
-    for _ in 0..MAX_EXPIRED_POPS_PER_CHECK {
+  fn pop_expired(&mut self, now: Instant, limit: usize) {
+    for _ in 0..limit {
       if self.by_exp.front().is_none_or(|(_, exp)| now < *exp) {
         break;
       }
@@ -37,6 +37,18 @@ impl Shard {
       {
         self.entries.remove(&k);
       }
+    }
+  }
+  fn compact_queues(&mut self) {
+    let bound = self.cap.saturating_mul(4).max(64);
+    if self.by_exp.len() > bound {
+      self.by_exp.retain(|(k, e)| self.entries.get(k).is_some_and(|cur| cur.1 == *e));
+    }
+    if self.active.len() > bound {
+      self.active.retain(|(k, g)| self.entries.get(k).is_some_and(|cur| cur.2 == *g));
+    }
+    if self.throttled.len() > bound {
+      self.throttled.retain(|(k, g)| self.entries.get(k).is_some_and(|cur| cur.2 == *g));
     }
   }
   fn evict_one(&mut self, throttled: bool) -> bool {
@@ -56,29 +68,33 @@ impl Shard {
     self.entries.insert(Arc::clone(&key), (cnt, exp, g));
     (if cnt >= max { &mut self.throttled } else { &mut self.active }).push_back((Arc::clone(&key), g));
     self.by_exp.push_back((key, exp));
-    let bound = self.cap.saturating_mul(4).max(64);
-    if self.by_exp.len() > bound {
-      self.by_exp.retain(|(k, e)| self.entries.get(k).is_some_and(|cur| cur.1 == *e));
-    }
+    self.compact_queues();
     RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
   }
   fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-    self.pop_expired(now);
+    self.pop_expired(now, MAX_EXPIRED_POPS_PER_CHECK);
     if let Some((k, e)) = self.entries.get_key_value(key) {
       let k = Arc::clone(k);
       if now >= e.1 {
         return self.init_window(k, now, max, win);
       }
-      let e = self.entries.get_mut(&k).expect("key exists");
-      let allowed = e.0 < max;
-      e.0 += u64::from(allowed);
-      let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.0), reset_secs: e.1.saturating_duration_since(now).as_secs().max(1) };
-      if allowed && e.0 == max {
-        let g = self.next_gen();
-        self.entries.get_mut(&k).expect("key exists").2 = g;
-        self.throttled.push_back((k, g));
+      if let Some(e) = self.entries.get_mut(&k) {
+        let allowed = e.0 < max;
+        e.0 += u64::from(allowed);
+        let res = RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(e.0), reset_secs: e.1.saturating_duration_since(now).as_secs().max(1) };
+        if allowed && e.0 == max {
+          let g = self.next_gen();
+          if let Some(e) = self.entries.get_mut(&k) {
+            e.2 = g;
+          }
+          self.throttled.push_back((k, g));
+          self.compact_queues();
+        }
+        return res;
       }
-      return res;
+    }
+    if self.entries.len() >= self.cap {
+      self.pop_expired(now, usize::MAX);
     }
     if self.entries.len() >= self.cap && !self.evict_one(false) {
       self.evict_one(true);

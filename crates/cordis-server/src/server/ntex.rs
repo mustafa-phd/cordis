@@ -1,16 +1,19 @@
 use super::dispatch::{check_early_reject_native, execute_http_pipeline_native};
-use super::{Res, ServerState, WorkerDispatch};
+use super::{DispatchSnapshot, Res, ServerState};
 use crate::request::{IncomingBody, NativeChunkAcc, Request};
 use crate::response::{FinalizedBody, HttpResponseData, NativeBody};
 use crate::{Headers, NativeBytes, ServerError};
 use cordis_core::lock::into_inner;
-use cordis_http::bytes_to_native;
 use futures_util::{Stream, StreamExt};
 use ntex::http::{ConnectionType, HttpServiceConfig, KeepAlive};
 use ntex::web::{self, HttpResponse};
 use ntex::{SharedCfg, time::Seconds};
 use std::sync::{Arc, LazyLock, atomic::Ordering};
 use tokio::sync::{mpsc, oneshot};
+
+fn bytes_into_native(data: bytes::Bytes) -> NativeBytes {
+  if data.is_empty() { NativeBytes::new() } else { NativeBytes::from(Vec::from(data)) }
+}
 
 fn extend_ntex_headers(dst: &mut ntex::http::HeaderMap, src: ntex::http::HeaderMap) {
   if dst.is_empty() {
@@ -36,15 +39,15 @@ pub(super) fn run_ntex(
     let (scfg, sf) = (SharedCfg::new("cordis-server").add(hcfg), Arc::clone(&st));
     let mut b = web::HttpServer::new(async move |_| {
       let s = Arc::clone(&sf);
-      let cache = std::rc::Rc::new(std::cell::RefCell::new((0u64, std::rc::Rc::new(WorkerDispatch(s.load_dispatch())))));
+      let cache = std::rc::Rc::new(std::cell::RefCell::new((0u64, s.load_dispatch())));
       ntex::service::fn_service(move |r: ntex::http::Request| {
         let (s, ver) = (Arc::clone(&s), s.dispatch_ver.load(Ordering::Acquire));
         let snap = {
           let mut c = cache.borrow_mut();
           if c.0 != ver {
-            (c.0, c.1) = (ver, std::rc::Rc::new(WorkerDispatch(s.load_dispatch())));
+            (c.0, c.1) = (ver, s.load_dispatch());
           }
-          std::rc::Rc::clone(&c.1)
+          Arc::clone(&c.1)
         };
         async move { Ok::<_, ntex::http::error::HttpError>(handle_ntex_request(s, snap, r).await) }
       })
@@ -126,7 +129,7 @@ fn spawn_ntex_body_stream(pre: Option<NativeBytes>, mut payload: ntex::http::Pay
   IncomingBody::NativeStream(Box::pin(futures_util::stream::poll_fn(move |cx| rx.poll_recv(cx))))
 }
 
-async fn handle_ntex_request(state: Arc<ServerState>, snap: std::rc::Rc<WorkerDispatch>, mut nreq: ntex::http::Request) -> HttpResponse {
+async fn handle_ntex_request(state: Arc<ServerState>, snap: Arc<DispatchSnapshot>, mut nreq: ntex::http::Request) -> HttpResponse {
   let hbytes = if state.config.max_header_bytes > 0 { nreq.headers().iter().fold(0usize, |acc, (k, v)| acc.saturating_add(k.as_str().len() + v.as_bytes().len() + 4)) } else { 0 };
   if let Some((early, native)) = check_early_reject_native(&state, hbytes) {
     return encode_ntex_response(early, native);
@@ -139,7 +142,7 @@ async fn handle_ntex_request(state: Arc<ServerState>, snap: std::rc::Rc<WorkerDi
   let uri = nreq.uri().path_and_query().as_str().to_owned();
   let headers = Headers::from_ntex_owned(std::mem::take(nreq.headers_mut()));
   let req = Request::from_ntex(nreq.method().as_str(), uri, headers, inc, state.config.body_limit, peer_ip);
-  let (resp, native) = execute_http_pipeline_native(&state, &snap.0, req, hbytes).await;
+  let (resp, native) = execute_http_pipeline_native(&state, &snap, req, hbytes).await;
   encode_ntex_response(resp, native)
 }
 
@@ -153,12 +156,35 @@ type NtexBoxErr = std::rc::Rc<dyn std::error::Error>;
 
 fn encode_ntex_stream<S>(mut b: ntex::http::ResponseBuilder, stream: S, content_length: Option<u64>) -> HttpResponse
 where
-  S: Stream<Item = Result<ntex::util::Bytes, std::io::Error>> + Unpin + 'static,
+  S: Stream<Item = Res<NativeBytes>> + Unpin + 'static,
 {
   use ntex::http::body::{Body, SizedStream};
   match content_length {
-    Some(len) => b.body(Body::from_message(SizedStream::new(len, stream.map(|x| x.map_err(|e| std::rc::Rc::new(e) as NtexBoxErr))))),
-    None => b.streaming(stream),
+    Some(0) => b.body(NativeBytes::new()),
+    Some(len) => {
+      let guarded = futures_util::stream::unfold((Some(stream), len), |(strm, mut rem)| async move {
+        let mut s = strm?;
+        loop {
+          match s.next().await {
+            Some(Ok(c)) if c.is_empty() => continue,
+            Some(Ok(c)) if c.len() as u64 > rem => {
+              return Some((Err(std::rc::Rc::new(std::io::Error::other("response stream exceeded content-length")) as NtexBoxErr), (None, 0)));
+            }
+            Some(Ok(c)) => {
+              rem -= c.len() as u64;
+              return Some((Ok(c), (Some(s), rem)));
+            }
+            Some(Err(e)) => return Some((Err(std::rc::Rc::new(e) as NtexBoxErr), (None, 0))),
+            None if rem > 0 => {
+              return Some((Err(std::rc::Rc::new(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "response stream truncated")) as NtexBoxErr), (None, 0)));
+            }
+            None => return None,
+          }
+        }
+      });
+      b.body(Body::from_message(SizedStream::new(len, Box::pin(guarded))))
+    }
+    None => b.streaming(stream.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())))),
   }
 }
 
@@ -189,13 +215,13 @@ fn encode_ntex_response(resp: HttpResponseData, native: Option<NativeBody>) -> H
   }
   let mut r = match native {
     Some(NativeBody::Bytes(nb)) => b.body(nb),
-    Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string()))), native_stream_cl),
+    Some(NativeBody::Stream(ns)) => encode_ntex_stream(b, ns, native_stream_cl),
     None => match resp.body {
       FinalizedBody::Empty => b.build(),
       FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, NtexBoxErr>>()))),
       FinalizedBody::Head { content_length: None } => b.body(Body::None),
-      FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
-      FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string()))), content_length),
+      FinalizedBody::Bytes(d) => b.body(bytes_into_native(d)),
+      FinalizedBody::Stream { stream, content_length } => encode_ntex_stream(b, into_inner(stream).map(|x| x.map(bytes_into_native)), content_length),
     },
   };
   extend_ntex_headers(r.headers_mut(), hdrs);
