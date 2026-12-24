@@ -217,7 +217,7 @@ pub mod safe_open {
     Ok(file)
   }
 
-  fn has_trailing_separator(path: &Path) -> bool {
+  pub fn has_trailing_separator(path: &Path) -> bool {
     let raw = path.as_os_str().as_encoded_bytes();
     #[cfg(windows)]
     {
@@ -1096,10 +1096,21 @@ pub mod ledger {
         }
         pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
       }
+      #[cfg(not(target_arch = "wasm32"))]
+      fn current_unix_secs() -> u64 {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+      }
       pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
-        check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
-        let pk = store.resolve_key(&self.key_id)?;
-        pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.verify_signature_with_trust_store_at(store, Self::current_unix_secs())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+          let pk = store.resolve_key(&self.key_id)?;
+          pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+        }
       }
       /// Verifies the checkpoint signature against `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
@@ -1121,7 +1132,14 @@ pub mod ledger {
         self.build_cp(sk, true)
       }
       pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-        self.verify_checkpoint(checkpoint, store.resolve_key(&checkpoint.key_id)?)
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.verify_checkpoint_with_trust_store_at(checkpoint, store, LedgerCheckpoint::current_unix_secs())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          self.verify_checkpoint(checkpoint, store.resolve_key(&checkpoint.key_id)?)
+        }
       }
       /// Verifies `checkpoint` against this ledger and `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_checkpoint_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
@@ -1427,6 +1445,19 @@ pub mod pqc {
     Ok(())
   }
 
+  fn intersect_windows(id: &Blake3Hash, a: (Option<u64>, Option<u64>), b: (Option<u64>, Option<u64>)) -> Result<(Option<u64>, Option<u64>), IntegrityError> {
+    let not_before = match (a.0, b.0) {
+      (Some(x), Some(y)) => Some(x.max(y)),
+      (x, y) => x.or(y),
+    };
+    let expires_at = match (a.1, b.1) {
+      (Some(x), Some(y)) => Some(x.min(y)),
+      (x, y) => x.or(y),
+    };
+    validate_window(id, not_before, expires_at)?;
+    Ok((not_before, expires_at))
+  }
+
   #[derive(Debug, Clone, PartialEq, Eq)]
   struct TrustStoreEntry {
     key: MlDsa65PublicKey,
@@ -1519,15 +1550,20 @@ pub mod pqc {
         return Err(IntegrityError::InvalidKey(format!("cannot insert revoked ML-DSA-65 key {id}")));
       }
       validate_window(&id, not_before, expires_at)?;
-      if !self.keys.contains_key(&id) && self.keys.len() >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+      if let Some(existing) = self.keys.get_mut(&id) {
+        let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (not_before, expires_at))?;
+        existing.not_before = nb;
+        existing.expires_at = exp;
+        return Ok(id);
+      }
+      if self.keys.len() >= Self::DEFAULT_MAX_TRUST_STORE_KEYS {
         return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: self.keys.len().saturating_add(1) });
       }
       self.keys.insert(id, TrustStoreEntry { key: pk, not_before, expires_at });
       Ok(id)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    fn merge_bounded(&mut self, other: Self) -> Result<(), IntegrityError> {
+    pub fn try_extend_from(&mut self, other: Self) -> Result<(), IntegrityError> {
       let new_revoked = other.revoked.iter().filter(|id| !self.revoked.contains(*id)).count();
       let total_revoked = self.revoked.len().saturating_add(new_revoked);
       if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
@@ -1539,13 +1575,27 @@ pub mod pqc {
       if total_keys > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
         return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: total_keys });
       }
+      for (id, entry) in &other.keys {
+        if !self.revoked.contains(id)
+          && !other.revoked.contains(id)
+          && let Some(existing) = self.keys.get(id)
+        {
+          intersect_windows(id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+        }
+      }
       for id in other.revoked {
         self.keys.remove(&id);
         self.revoked.insert(id);
       }
       for (id, entry) in other.keys {
         if !self.revoked.contains(&id) {
-          self.keys.insert(id, entry);
+          if let Some(existing) = self.keys.get_mut(&id) {
+            let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (entry.not_before, entry.expires_at))?;
+            existing.not_before = nb;
+            existing.expires_at = exp;
+          } else {
+            self.keys.insert(id, entry);
+          }
         }
       }
       Ok(())
@@ -1556,8 +1606,8 @@ pub mod pqc {
         self.revoke(id);
       }
       for (id, entry) in other.keys {
-        if !self.revoked.contains(&id) {
-          let _ = self.insert_with_window(entry.key, entry.not_before, entry.expires_at);
+        if !self.revoked.contains(&id) && matches!(self.insert_with_window(entry.key, entry.not_before, entry.expires_at), Err(IntegrityError::InvalidKey(_))) {
+          self.revoke(id);
         }
       }
     }
@@ -1571,17 +1621,19 @@ pub mod pqc {
         None => None,
       };
       let revoked: HashSet<_> = wire_revoked.into_iter().collect();
-      let mut seen = HashSet::with_capacity(wire_keys.len());
-      let mut keys = HashMap::with_capacity(wire_keys.len());
+      let mut keys: HashMap<Blake3Hash, TrustStoreEntry> = HashMap::with_capacity(wire_keys.len());
       for (idx, key) in wire_keys.into_iter().enumerate() {
         let (not_before, expires_at) = windows.as_ref().map_or((None, None), |w| w[idx]);
         let id = key.key_id();
-        if !seen.insert(id) {
-          return Err(IntegrityError::InvalidKey(format!("duplicate ML-DSA-65 key {id} in trust store")));
-        }
         validate_window(&id, not_before, expires_at)?;
         if !revoked.contains(&id) {
-          keys.insert(id, TrustStoreEntry { key, not_before, expires_at });
+          if let Some(existing) = keys.get_mut(&id) {
+            let (nb, exp) = intersect_windows(&id, (existing.not_before, existing.expires_at), (not_before, expires_at))?;
+            existing.not_before = nb;
+            existing.expires_at = exp;
+          } else {
+            keys.insert(id, TrustStoreEntry { key, not_before, expires_at });
+          }
         }
       }
       Ok(Self { keys, revoked })
@@ -1609,16 +1661,28 @@ pub mod pqc {
         return Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: bytes.len() });
       }
       let err = Cell::new(None);
-      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &err, allow_legacy_eof: true }) {
+      match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, TrustStoreWireSeed { err: &err }) {
         Ok(store) => Ok(store),
         Err(decode_err) => {
           if matches!(decode_err, PostcardDecodeError::PayloadTooLarge { .. } | PostcardDecodeError::DepthExceeded { .. }) {
             return Err(map_decode_err(decode_err, "trust store bytes", "trust store"));
           }
+          let seed_err = err.take();
+          if seed_err.is_none() && matches!(decode_err, PostcardDecodeError::Postcard(postcard::Error::DeserializeUnexpectedEnd)) {
+            let legacy_err = Cell::new(None);
+            match decode_postcard_seed_with_limits(bytes, DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCARD_DEPTH, LegacyTrustStoreWireSeed { err: &legacy_err }) {
+              Ok(store) => return Ok(store),
+              Err(_) => {
+                if let Some(err) = legacy_err.take() {
+                  return Err(err);
+                }
+              }
+            }
+          }
           if let Ok(pk) = decode_postcard::<MlDsa65PublicKey>(bytes) {
             return Ok(Self::new().with_key(pk));
           }
-          if let Some(seed_err) = err.take() {
+          if let Some(seed_err) = seed_err {
             return Err(seed_err);
           }
           if let Ok(pk) = MlDsa65PublicKey::try_from_slice(bytes) {
@@ -1713,7 +1777,7 @@ pub mod pqc {
             let p = path.join(&name);
             let file = open_regular_file_in_dir(&dir, &name, false).map_err(|e| io_err(&p, &e))?;
             let bytes = read_bounded_file(file, &p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
-            store.merge_bounded(decode_loaded(&p, &bytes)?)?;
+            store.try_extend_from(decode_loaded(&p, &bytes)?)?;
           }
           Ok(store)
         }
@@ -1782,30 +1846,18 @@ pub mod pqc {
     }
   }
 
-  struct TrackedBoundedSeqSeed<'a, T> {
-    inner: BoundedSeqSeed<'a, T>,
-    started: &'a Cell<bool>,
-  }
-  impl<'de, T: Deserialize<'de>> DeserializeSeed<'de> for TrackedBoundedSeqSeed<'_, T> {
-    type Value = Vec<T>;
-    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
-      d.deserialize_seq(self)
-    }
-  }
-  impl<'de, T: Deserialize<'de>> Visitor<'de> for TrackedBoundedSeqSeed<'_, T> {
-    type Value = Vec<T>;
-    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      self.inner.expecting(f)
-    }
-    fn visit_seq<A: SeqAccess<'de>>(self, seq: A) -> Result<Self::Value, A::Error> {
-      self.started.set(true);
-      self.inner.visit_seq(seq)
-    }
+  fn finish_trust_store_wire<E: de::Error>(
+    err: &Cell<Option<IntegrityError>>, wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>,
+  ) -> Result<TrustStore, E> {
+    TrustStore::from_wire(wire_keys, wire_revoked, wire_windows).map_err(|e| {
+      let msg = e.to_string();
+      err.set(Some(e));
+      E::custom(msg)
+    })
   }
 
   struct TrustStoreWireSeed<'a> {
     err: &'a Cell<Option<IntegrityError>>,
-    allow_legacy_eof: bool,
   }
   impl<'de> DeserializeSeed<'de> for TrustStoreWireSeed<'_> {
     type Value = TrustStore;
@@ -1821,25 +1873,34 @@ pub mod pqc {
     fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
       let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
       let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.err, _m: PhantomData };
+      let windows_seed = BoundedSeqSeed::<(Option<u64>, Option<u64>)> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
       let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
       let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
-      let windows_started = Cell::new(false);
-      let windows_seed = TrackedBoundedSeqSeed {
-        inner: BoundedSeqSeed::<(Option<u64>, Option<u64>)> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData },
-        started: &windows_started,
-      };
-      let wire_windows = match seq.next_element_seed(windows_seed) {
-        Ok(Some(w)) => Some(w),
-        Ok(None) if self.allow_legacy_eof => None,
-        Ok(None) => return Err(de::Error::invalid_length(2, &self)),
-        Err(_) if self.allow_legacy_eof && !windows_started.get() => None,
-        Err(e) => return Err(e),
-      };
-      TrustStore::from_wire(wire_keys, wire_revoked, wire_windows).map_err(|e| {
-        let msg = e.to_string();
-        self.err.set(Some(e));
-        de::Error::custom(msg)
-      })
+      let wire_windows = seq.next_element_seed(windows_seed)?.ok_or_else(|| de::Error::invalid_length(2, &self))?;
+      finish_trust_store_wire(self.err, wire_keys, wire_revoked, Some(wire_windows))
+    }
+  }
+
+  struct LegacyTrustStoreWireSeed<'a> {
+    err: &'a Cell<Option<IntegrityError>>,
+  }
+  impl<'de> DeserializeSeed<'de> for LegacyTrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn deserialize<D: serde::Deserializer<'de>>(self, d: D) -> Result<Self::Value, D::Error> {
+      d.deserialize_tuple(2, self)
+    }
+  }
+  impl<'de> Visitor<'de> for LegacyTrustStoreWireSeed<'_> {
+    type Value = TrustStore;
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+      f.write_str("legacy TrustStore wire tuple (keys, revoked)")
+    }
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+      let keys_seed = BoundedSeqSeed::<MlDsa65PublicKey> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, kind: "trust store keys", err: self.err, _m: PhantomData };
+      let revoked_seed = BoundedSeqSeed::<Blake3Hash> { max: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, kind: "trust store revocations", err: self.err, _m: PhantomData };
+      let wire_keys = seq.next_element_seed(keys_seed)?.ok_or_else(|| de::Error::invalid_length(0, &self))?;
+      let wire_revoked = seq.next_element_seed(revoked_seed)?.ok_or_else(|| de::Error::invalid_length(1, &self))?;
+      finish_trust_store_wire(self.err, wire_keys, wire_revoked, None)
     }
   }
 
@@ -1857,7 +1918,7 @@ pub mod pqc {
   impl<'de> Deserialize<'de> for TrustStore {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       let err = Cell::new(None);
-      TrustStoreWireSeed { err: &err, allow_legacy_eof: true }.deserialize(d)
+      TrustStoreWireSeed { err: &err }.deserialize(d)
     }
   }
 

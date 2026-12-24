@@ -7,9 +7,7 @@ pub use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_BYTES, DEFAULT_MAX_POSTCA
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
-#[cfg(not(target_arch = "wasm32"))]
-use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 pub const DEFAULT_QUEUE_CAPACITY: usize = 4_096;
 
@@ -161,6 +159,150 @@ impl<T: Into<LogValue>> From<Option<T>> for LogValue {
   }
 }
 
+type BindingsArc = Arc<BTreeMap<String, LogValue>>;
+
+#[derive(Debug, Clone, Default)]
+pub struct Bindings {
+  parent: BindingsArc,
+  overlay: Box<[(String, LogValue)]>,
+}
+impl Bindings {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn from_parent(parent: BindingsArc) -> Self {
+    Self { parent, overlay: Box::default() }
+  }
+  pub fn with_overlay<K: Into<String>>(parent: BindingsArc, extra: impl IntoIterator<Item = (K, LogValue)>) -> Self {
+    let mut items: Vec<(String, LogValue)> = extra.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    if items.is_empty() {
+      return Self::from_parent(parent);
+    }
+    if items.len() > 1 {
+      items.sort_by(|a, b| a.0.cmp(&b.0));
+      let mut write = 0;
+      for read in 1..items.len() {
+        if items[write].0 == items[read].0 {
+          items.swap(write, read);
+        } else {
+          write += 1;
+          if write != read {
+            items.swap(write, read);
+          }
+        }
+      }
+      items.truncate(write + 1);
+    }
+    Self { parent, overlay: items.into_boxed_slice() }
+  }
+  pub fn parent(&self) -> &BindingsArc {
+    &self.parent
+  }
+  pub fn overlay(&self) -> &[(String, LogValue)] {
+    &self.overlay
+  }
+  pub fn parent_ptr_eq(&self, other: &Self) -> bool {
+    Arc::ptr_eq(&self.parent, &other.parent)
+  }
+  pub fn get(&self, key: &str) -> Option<&LogValue> {
+    if !self.overlay.is_empty()
+      && let Ok(idx) = self.overlay.binary_search_by(|(k, _)| k.as_str().cmp(key))
+    {
+      return Some(&self.overlay[idx].1);
+    }
+    self.parent.get(key)
+  }
+  pub fn contains_key(&self, key: &str) -> bool {
+    self.get(key).is_some()
+  }
+  pub fn is_empty(&self) -> bool {
+    self.parent.is_empty() && self.overlay.is_empty()
+  }
+  pub fn len(&self) -> usize {
+    if self.overlay.is_empty() {
+      return self.parent.len();
+    }
+    if self.parent.is_empty() {
+      return self.overlay.len();
+    }
+    self.parent.len() + self.overlay.iter().filter(|(k, _)| !self.parent.contains_key(k.as_str())).count()
+  }
+  pub fn iter(&self) -> BindingsIter<'_> {
+    BindingsIter { parent: self.parent.iter().peekable(), overlay: self.overlay.iter().peekable() }
+  }
+  pub fn values(&self) -> impl Iterator<Item = &LogValue> {
+    self.iter().map(|(_, v)| v)
+  }
+}
+
+pub struct BindingsIter<'a> {
+  parent: std::iter::Peekable<std::collections::btree_map::Iter<'a, String, LogValue>>,
+  overlay: std::iter::Peekable<std::slice::Iter<'a, (String, LogValue)>>,
+}
+impl<'a> Iterator for BindingsIter<'a> {
+  type Item = (&'a str, &'a LogValue);
+  fn next(&mut self) -> Option<Self::Item> {
+    match (self.parent.peek(), self.overlay.peek()) {
+      (Some(&(pk, _)), Some(&(ok, _))) => match pk.as_str().cmp(ok.as_str()) {
+        std::cmp::Ordering::Less => self.parent.next().map(|(k, v)| (k.as_str(), v)),
+        std::cmp::Ordering::Greater => self.overlay.next().map(|(k, v)| (k.as_str(), v)),
+        std::cmp::Ordering::Equal => {
+          let _ = self.parent.next();
+          self.overlay.next().map(|(k, v)| (k.as_str(), v))
+        }
+      },
+      (Some(_), None) => self.parent.next().map(|(k, v)| (k.as_str(), v)),
+      (None, Some(_)) => self.overlay.next().map(|(k, v)| (k.as_str(), v)),
+      (None, None) => None,
+    }
+  }
+}
+impl<'a> IntoIterator for &'a Bindings {
+  type Item = (&'a str, &'a LogValue);
+  type IntoIter = BindingsIter<'a>;
+  fn into_iter(self) -> Self::IntoIter {
+    self.iter()
+  }
+}
+impl PartialEq for Bindings {
+  fn eq(&self, other: &Self) -> bool {
+    if self.overlay.is_empty() && other.overlay.is_empty() {
+      return Arc::ptr_eq(&self.parent, &other.parent) || self.parent == other.parent;
+    }
+    self.len() == other.len() && self.iter().eq(other.iter())
+  }
+}
+impl From<BTreeMap<String, LogValue>> for Bindings {
+  fn from(map: BTreeMap<String, LogValue>) -> Self {
+    Self::from_parent(Arc::new(map))
+  }
+}
+impl From<BindingsArc> for Bindings {
+  fn from(parent: BindingsArc) -> Self {
+    Self::from_parent(parent)
+  }
+}
+impl<K: Into<String>> FromIterator<(K, LogValue)> for Bindings {
+  fn from_iter<T: IntoIterator<Item = (K, LogValue)>>(iter: T) -> Self {
+    Self::from(iter.into_iter().map(|(k, v)| (k.into(), v)).collect::<BTreeMap<_, _>>())
+  }
+}
+impl Serialize for Bindings {
+  fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+    use serde::ser::SerializeMap as _;
+    let mut map = serializer.serialize_map(Some(self.len()))?;
+    for (k, v) in self.iter() {
+      map.serialize_entry(k, v)?;
+    }
+    map.end()
+  }
+}
+impl<'de> Deserialize<'de> for Bindings {
+  fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+    BTreeMap::<String, LogValue>::deserialize(deserializer).map(Self::from)
+  }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Message {
   pub sn: u64,
@@ -171,7 +313,7 @@ pub struct Message {
   pub level: u8,
   pub args: Vec<LogValue>,
   #[serde(default)]
-  pub bindings: Arc<BTreeMap<String, LogValue>>,
+  pub bindings: Bindings,
 }
 impl Message {
   pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
@@ -315,7 +457,21 @@ pub trait Exporter: Send + Sync {
   fn flush(&self) {}
 }
 
-type BindingsArc = Arc<BTreeMap<String, LogValue>>;
+#[derive(Default)]
+struct ErrorSlot(AtomicBool, Mutex<Option<String>>);
+impl ErrorSlot {
+  fn get(&self) -> Option<String> {
+    self.0.load(Ordering::Acquire).then(|| lock(&self.1).clone()).flatten()
+  }
+  fn set(&self, err: Option<String>) {
+    if err.is_some() || self.0.load(Ordering::Acquire) {
+      let has = err.is_some();
+      *lock(&self.1) = err;
+      self.0.store(has, Ordering::Release);
+    }
+  }
+}
+
 type Entry = (u64, Arc<dyn Exporter>, ExporterConfig, Arc<(AtomicU64, AtomicU64)>);
 type RegistryMeta = (u64, Option<u64>);
 const FAST_DYNAMIC: u16 = u16::MAX;
@@ -452,7 +608,7 @@ impl LoggerService {
     let fb = snap.fallback(name, level_override);
     snap.exporters.iter().any(|(_, _, cfg, _)| level_allows(cfg.effective_level(name, fb), level))
   }
-  fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> BindingsArc) {
+  fn dispatch(&self, meta: (LoggerType, u8, bool), name: &str, shared_name: &Arc<str>, level_override: Option<u8>, args: Vec<LogValue>, make_bindings: &mut dyn FnMut() -> Bindings) {
     let (kind, level, is_report) = meta;
     if self.fast_check(level, level_override) == Some(false) {
       return;
@@ -491,7 +647,9 @@ impl LoggerService {
     }
     drop(snap);
     for err in failures {
-      self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || Arc::clone(&self.inner.empty_bindings));
+      self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || {
+        Bindings::from_parent(Arc::clone(&self.inner.empty_bindings))
+      });
     }
   }
 }
@@ -532,11 +690,11 @@ impl Logger {
     self.service.is_enabled(level, &self.name, self.level)
   }
   pub fn log(&self, kind: LoggerType, level: u8, args: Vec<LogValue>) {
-    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Arc::clone(&self.bindings));
+    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Bindings::from_parent(Arc::clone(&self.bindings)));
   }
   pub fn log_with_fields<K: Into<String>>(&self, kind: LoggerType, level: u8, args: Vec<LogValue>, fields: impl IntoIterator<Item = (K, LogValue)>) {
     let mut fields = Some(fields);
-    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || merge_bindings(&self.bindings, fields.take().into_iter().flatten()));
+    self.service.dispatch((kind, level, false), &self.name, &self.shared_name, self.level, args, &mut || Bindings::with_overlay(Arc::clone(&self.bindings), fields.take().into_iter().flatten()));
   }
   impl_logger_levels!(error, error_fields => Error, 0; warn, warn_fields => Warn, 1; info, info_fields => Info, 2; debug, debug_fields => Debug, 3; trace, trace_fields => Trace, 4);
 }
@@ -547,20 +705,27 @@ fn is_bidi_char(c: char) -> bool {
 fn is_pretty_unsafe_char(c: char) -> bool {
   (c.is_control() && c != '\t') || matches!(c, '\u{0085}' | '\u{2028}' | '\u{2029}') || is_bidi_char(c)
 }
-fn needs_pretty_quoting(input: &str) -> bool {
-  input.is_empty() || input.chars().any(|c| c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c))
+fn is_pretty_quote_trigger(c: char) -> bool {
+  c.is_whitespace() || matches!(c, '=' | '"' | '\\') || is_pretty_unsafe_char(c)
 }
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
-  if !needs_pretty_quoting(input) {
-    let _ = out.write_str(input);
+  if input.is_empty() {
+    let _ = out.write_str("\"\"");
     return;
   }
+  let Some(first) = input.char_indices().find_map(|(idx, c)| is_pretty_quote_trigger(c).then_some(idx)) else {
+    let _ = out.write_str(input);
+    return;
+  };
   let _ = out.write_char('"');
+  if first > 0 {
+    let _ = out.write_str(&input[..first]);
+  }
+  let tail = &input[first..];
   let mut start = 0;
-  let escape = |&(_, c): &(usize, char)| matches!(c, '"' | '\\') || is_pretty_unsafe_char(c);
-  for (idx, ch) in input.char_indices().filter(escape) {
+  for (idx, ch) in tail.char_indices().filter(|&(_, c)| matches!(c, '"' | '\\') || is_pretty_unsafe_char(c)) {
     if idx > start {
-      let _ = out.write_str(&input[start..idx]);
+      let _ = out.write_str(&tail[start..idx]);
     }
     let _ = match ch {
       '"' => out.write_str("\\\""),
@@ -572,8 +737,8 @@ fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
     };
     start = idx + ch.len_utf8();
   }
-  if start < input.len() {
-    let _ = out.write_str(&input[start..]);
+  if start < tail.len() {
+    let _ = out.write_str(&tail[start..]);
   }
   let _ = out.write_char('"');
 }
@@ -582,20 +747,25 @@ mod json_wire {
   use super::*;
   use serde::Serializer;
   use serde::ser::{SerializeMap, SerializeSeq};
+  use std::cell::RefCell;
   use std::fmt::Write;
 
-  fn has_bidi(s: &str) -> bool {
-    !s.is_ascii() && s.chars().any(is_bidi_char)
-  }
-  struct JsonStr<'a>(&'a str);
+  struct JsonStr<'a>(&'a str, &'a RefCell<String>);
   impl Serialize for JsonStr<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-      if !has_bidi(self.0) {
+      if self.0.is_ascii() {
         return serializer.serialize_str(self.0);
       }
-      let mut cleaned = String::with_capacity(self.0.len() + 16);
-      let mut start = 0;
-      for (idx, ch) in self.0.char_indices().filter(|&(_, c)| is_bidi_char(c)) {
+      let mut iter = self.0.char_indices();
+      let Some((first_idx, first_ch)) = iter.find(|&(_, c)| is_bidi_char(c)) else {
+        return serializer.serialize_str(self.0);
+      };
+      let mut cleaned = self.1.borrow_mut();
+      cleaned.clear();
+      cleaned.push_str(&self.0[..first_idx]);
+      let _ = write!(cleaned, "\\u{{{:04x}}}", first_ch as u32);
+      let mut start = first_idx + first_ch.len_utf8();
+      for (idx, ch) in iter.filter(|&(_, c)| is_bidi_char(c)) {
         if idx > start {
           cleaned.push_str(&self.0[start..idx]);
         }
@@ -608,11 +778,11 @@ mod json_wire {
       serializer.serialize_str(&cleaned)
     }
   }
-  struct JsonValue<'a>(&'a LogValue);
+  struct JsonValue<'a>(&'a LogValue, &'a RefCell<String>);
   impl Serialize for JsonValue<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       match self.0 {
-        LogValue::String(s) => JsonStr(s).serialize(serializer),
+        LogValue::String(s) => JsonStr(s, self.1).serialize(serializer),
         LogValue::Int(v) => serializer.serialize_i64(*v),
         LogValue::Uint(v) => serializer.serialize_u64(*v),
         LogValue::Float(v) => serializer.serialize_f64(*v),
@@ -621,22 +791,22 @@ mod json_wire {
       }
     }
   }
-  struct JsonArgs<'a>(&'a [LogValue]);
+  struct JsonArgs<'a>(&'a [LogValue], &'a RefCell<String>);
   impl Serialize for JsonArgs<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       let mut seq = serializer.serialize_seq(Some(self.0.len()))?;
       for v in self.0 {
-        seq.serialize_element(&JsonValue(v))?;
+        seq.serialize_element(&JsonValue(v, self.1))?;
       }
       seq.end()
     }
   }
-  struct JsonBindings<'a>(&'a BTreeMap<String, LogValue>);
+  struct JsonBindings<'a>(&'a Bindings, &'a RefCell<String>);
   impl Serialize for JsonBindings<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
       let mut map = serializer.serialize_map(Some(self.0.len()))?;
-      for (k, v) in self.0 {
-        map.serialize_entry(&JsonStr(k), &JsonValue(v))?;
+      for (k, v) in self.0.iter() {
+        map.serialize_entry(&JsonStr(k, self.1), &JsonValue(v, self.1))?;
       }
       map.end()
     }
@@ -652,9 +822,9 @@ mod json_wire {
     args: JsonArgs<'a>,
     bindings: JsonBindings<'a>,
   }
-  impl<'a> From<&'a Message> for JsonMessage<'a> {
-    fn from(msg: &'a Message) -> Self {
-      Self { sn: msg.sn, ts: msg.ts, name: JsonStr(&msg.name), kind: msg.kind, level: msg.level, args: JsonArgs(&msg.args), bindings: JsonBindings(msg.bindings.as_ref()) }
+  impl<'a> JsonMessage<'a> {
+    pub(super) fn new(msg: &'a Message, scratch: &'a RefCell<String>) -> Self {
+      Self { sn: msg.sn, ts: msg.ts, name: JsonStr(&msg.name, scratch), kind: msg.kind, level: msg.level, args: JsonArgs(&msg.args, scratch), bindings: JsonBindings(&msg.bindings, scratch) }
     }
   }
 }
@@ -691,7 +861,7 @@ fn write_pretty(out: &mut impl fmt::Write, msg: &Message, timestamps: bool, ansi
     }
     write_val(out, arg);
   }
-  for (k, v) in msg.bindings.as_ref() {
+  for (k, v) in msg.bindings.iter() {
     let _ = out.write_char(' ');
     push_sanitized(out, k);
     let _ = out.write_char('=');
@@ -724,6 +894,35 @@ impl fmt::Write for Utf8Buf<'_> {
     Ok(())
   }
 }
+struct EncodeScratch {
+  buf: Vec<u8>,
+  #[cfg(feature = "json")]
+  json: std::cell::RefCell<String>,
+}
+impl EncodeScratch {
+  fn new(cap: usize) -> Self {
+    Self {
+      buf: Vec::with_capacity(cap),
+      #[cfg(feature = "json")]
+      json: std::cell::RefCell::new(String::new()),
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn maybe_shrink(&mut self, max_retain: usize) {
+    if self.buf.capacity() > max_retain {
+      self.buf.clear();
+      self.buf.shrink_to(4096);
+    }
+    #[cfg(feature = "json")]
+    {
+      let json = self.json.get_mut();
+      if json.capacity() > max_retain {
+        json.clear();
+        json.shrink_to(4096);
+      }
+    }
+  }
+}
 fn validate_record_format(format: OutputFormat, msg: &Message) -> Result<(), String> {
   match format {
     OutputFormat::Pretty | OutputFormat::Postcard => Ok(()),
@@ -741,29 +940,28 @@ fn validate_record_format(format: OutputFormat, msg: &Message) -> Result<(), Str
     }
   }
 }
-fn encode_record_into(opts: FormatOptions, msg: &Message, buf: &mut Vec<u8>) -> Result<(), String> {
-  validate_record_format(opts.format, msg)?;
-  buf.clear();
+fn encode_validated_record_into(opts: FormatOptions, msg: &Message, scratch: &mut EncodeScratch) -> Result<(), String> {
+  scratch.buf.clear();
   match opts.format {
     OutputFormat::Pretty => {
-      write_pretty(&mut Utf8Buf(buf), msg, opts.timestamps, opts.ansi);
-      buf.push(b'\n');
+      write_pretty(&mut Utf8Buf(&mut scratch.buf), msg, opts.timestamps, opts.ansi);
+      scratch.buf.push(b'\n');
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      serde_json::to_writer(&mut *buf, &json_wire::JsonMessage::from(msg)).map_err(|e| {
-        buf.clear();
+      serde_json::to_writer(&mut scratch.buf, &json_wire::JsonMessage::new(msg, &scratch.json)).map_err(|e| {
+        scratch.buf.clear();
         e.to_string()
       })?;
-      buf.push(b'\n');
+      scratch.buf.push(b'\n');
     }
     #[cfg(not(feature = "json"))]
-    OutputFormat::Json => unreachable!("validate_record_format rejects json without feature"),
+    OutputFormat::Json => return Err("json output format requires the `json` feature".into()),
     OutputFormat::Postcard => {
-      buf.extend_from_slice(&[0u8; 4]);
-      *buf = postcard::to_extend(msg, std::mem::take(buf)).map_err(|e| e.to_string())?;
-      let len = u32::try_from(buf.len() - 4).map_err(|_| "postcard frame > u32".to_owned())?;
-      buf[..4].copy_from_slice(&len.to_be_bytes());
+      scratch.buf.extend_from_slice(&[0u8; 4]);
+      scratch.buf = postcard::to_extend(msg, std::mem::take(&mut scratch.buf)).map_err(|e| e.to_string())?;
+      let len = u32::try_from(scratch.buf.len() - 4).map_err(|_| "postcard frame > u32".to_owned())?;
+      scratch.buf[..4].copy_from_slice(&len.to_be_bytes());
     }
   }
   Ok(())
@@ -800,9 +998,13 @@ mod native {
     pub(super) fn stdio() -> Self {
       Self
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-      let mut buf = Vec::with_capacity(128);
-      encode_record_into(opts, msg, &mut buf)
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+      let res = validate_record_format(opts.format, msg).and_then(|()| {
+        let mut scratch = EncodeScratch::new(128);
+        encode_validated_record_into(opts, msg, &mut scratch)
+      });
+      last_error.set(res.as_ref().err().cloned());
+      res
     }
     pub(super) fn flush(&self) {}
     pub(super) fn shutdown(&self) {}
@@ -812,7 +1014,7 @@ mod native {
 #[cfg(not(target_arch = "wasm32"))]
 mod native {
   use super::*;
-  use cordis_integrity::safe_open::{CapDir, create_dir_all_nofollow, open_regular_file_in_dir};
+  use cordis_integrity::safe_open::{CapDir, create_dir_all_nofollow, has_trailing_separator, open_regular_file_in_dir};
   use std::ffi::OsString;
   use std::fs::File;
   use std::io::{self, BufWriter, Write};
@@ -825,39 +1027,47 @@ mod native {
   fn invalid(msg: &str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg)
   }
-  fn has_trailing_separator(path: &Path) -> bool {
-    let raw = path.as_os_str().as_encoded_bytes();
-    #[cfg(windows)]
-    {
-      raw.ends_with(b"/") || raw.ends_with(b"\\")
-    }
-    #[cfg(not(windows))]
-    {
-      raw.ends_with(b"/")
-    }
+  enum WorkerCmd<P = ()> {
+    Write { msg: Arc<Message>, opts: FormatOptions, extra: P },
+    Flush(std_mpsc::SyncSender<()>),
+    Shutdown,
   }
-  struct WorkerHandle<T> {
-    tx: std_mpsc::SyncSender<T>,
+  struct WorkerHandle<P = ()> {
+    tx: std_mpsc::SyncSender<WorkerCmd<P>>,
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
-  impl<T: Send + 'static> WorkerHandle<T> {
-    fn spawn(name: &str, cap: usize, run: impl FnOnce(std_mpsc::Receiver<T>) + Send + 'static) -> Result<Self, String> {
+  impl<P: Send + 'static> WorkerHandle<P> {
+    fn spawn(name: &str, cap: usize, run: impl FnOnce(std_mpsc::Receiver<WorkerCmd<P>>) + Send + 'static) -> Result<Self, String> {
       let (tx, rx) = std_mpsc::sync_channel(cap);
       let handle = thread::Builder::new().name(name.to_owned()).spawn(move || run(rx)).map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { tx, join: Mutex::new(Some(handle)) })
     }
-    fn try_send(&self, cmd: T, label: &str) -> Result<(), String> {
+    fn try_send(&self, cmd: WorkerCmd<P>, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
       match self.tx.try_send(cmd) {
         Ok(()) => Ok(()),
-        Err(std_mpsc::TrySendError::Full(_)) => Err(format!("{label} queue full; record dropped")),
-        Err(std_mpsc::TrySendError::Disconnected(_)) => Err(format!("{label} worker disconnected")),
+        Err(std_mpsc::TrySendError::Full(_)) => {
+          let err = format!("{label} queue full; record dropped");
+          last_error.set(Some(err.clone()));
+          Err(err)
+        }
+        Err(std_mpsc::TrySendError::Disconnected(_)) => {
+          let err = format!("{label} worker disconnected");
+          last_error.set(Some(err.clone()));
+          Err(err)
+        }
       }
     }
-    fn send_blocking(&self, cmd: T) -> bool {
+    fn send_blocking(&self, cmd: WorkerCmd<P>) -> bool {
       self.tx.send(cmd).is_ok()
     }
-    fn shutdown(&self, cmd: T) {
-      let _ = self.send_blocking(cmd);
+    fn flush_blocking(&self) {
+      let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
+      if self.send_blocking(WorkerCmd::Flush(ack_tx)) {
+        let _ = ack_rx.recv();
+      }
+    }
+    fn shutdown_blocking(&self) {
+      let _ = self.send_blocking(WorkerCmd::Shutdown);
       if let Some(handle) = lock(&self.join).take() {
         let _ = handle.join();
       }
@@ -865,68 +1075,62 @@ mod native {
   }
   const WORKER_BUF_INIT_CAP: usize = 256;
   const WORKER_BUF_MAX_RETAIN: usize = 64 * 1024;
-  fn maybe_shrink_worker_buf(buf: &mut Vec<u8>) {
-    if buf.capacity() > WORKER_BUF_MAX_RETAIN {
-      buf.clear();
-      buf.shrink_to(4096);
-    }
-  }
-  enum StdioCmd {
-    Write { msg: Arc<Message>, opts: FormatOptions },
-    Flush(std_mpsc::SyncSender<()>),
-  }
-  enum CustomCmd {
-    Write { msg: Arc<Message>, opts: FormatOptions },
-    Flush(std_mpsc::SyncSender<()>),
-    Shutdown,
-  }
   struct ConsoleSink {
     out: BufWriter<io::Stdout>,
     err: BufWriter<io::Stderr>,
-    out_dirty: bool,
-    err_dirty: bool,
-    buf: Vec<u8>,
+    out_slots: Vec<Arc<ErrorSlot>>,
+    err_slots: Vec<Arc<ErrorSlot>>,
+    scratch: EncodeScratch,
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_dirty: false, err_dirty: false, buf: Vec::with_capacity(WORKER_BUF_INIT_CAP) }
+      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slots: Vec::new(), err_slots: Vec::new(), scratch: EncodeScratch::new(WORKER_BUF_INIT_CAP) }
     }
-    fn write_buf(&mut self, stderr: bool) {
-      if stderr {
-        if self.err.write_all(&self.buf).is_ok() {
-          self.err_dirty = true;
+    fn write_buf(&mut self, stderr: bool, slot: Arc<ErrorSlot>) {
+      let (res, pending) = if stderr { (self.err.write_all(&self.scratch.buf), &mut self.err_slots) } else { (self.out.write_all(&self.scratch.buf), &mut self.out_slots) };
+      match res {
+        Ok(()) => {
+          slot.set(None);
+          if !pending.iter().any(|s| Arc::ptr_eq(s, &slot)) {
+            pending.push(slot);
+          }
         }
-      } else if self.out.write_all(&self.buf).is_ok() {
-        self.out_dirty = true;
+        Err(e) => slot.set(Some(e.to_string())),
+      }
+    }
+    fn flush_stream<W: Write>(writer: &mut BufWriter<W>, slots: &mut Vec<Arc<ErrorSlot>>) {
+      if !slots.is_empty() {
+        let err = writer.flush().err().map(|e| e.to_string());
+        for slot in slots.drain(..) {
+          if let Some(ref msg) = err {
+            slot.set(Some(msg.clone()));
+          }
+        }
       }
     }
     fn flush_dirty(&mut self) {
-      if self.out_dirty {
-        self.out_dirty = false;
-        let _ = self.out.flush();
-      }
-      if self.err_dirty {
-        self.err_dirty = false;
-        let _ = self.err.flush();
-      }
+      Self::flush_stream(&mut self.out, &mut self.out_slots);
+      Self::flush_stream(&mut self.err, &mut self.err_slots);
     }
-    fn handle(&mut self, cmd: StdioCmd) {
+    fn handle(&mut self, cmd: WorkerCmd<Arc<ErrorSlot>>) {
       match cmd {
-        StdioCmd::Write { msg, opts } => {
-          if encode_record_into(opts, &msg, &mut self.buf).is_ok() {
-            self.write_buf(matches!(msg.kind, LoggerType::Error | LoggerType::Warn));
+        WorkerCmd::Write { msg, opts, extra: slot } => {
+          match encode_validated_record_into(opts, &msg, &mut self.scratch) {
+            Ok(()) => self.write_buf(matches!(msg.kind, LoggerType::Error | LoggerType::Warn), slot),
+            Err(e) => slot.set(Some(e)),
           }
-          maybe_shrink_worker_buf(&mut self.buf);
+          self.scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
         }
-        StdioCmd::Flush(ack) => {
+        WorkerCmd::Flush(ack) => {
           self.flush_dirty();
           let _ = ack.send(());
         }
+        WorkerCmd::Shutdown => self.flush_dirty(),
       }
     }
   }
-  static STDIO_WORKER: OnceLock<Result<WorkerHandle<StdioCmd>, String>> = OnceLock::new();
-  fn stdio_worker() -> &'static Result<WorkerHandle<StdioCmd>, String> {
+  static STDIO_WORKER: OnceLock<Result<WorkerHandle<Arc<ErrorSlot>>, String>> = OnceLock::new();
+  fn stdio_worker() -> &'static Result<WorkerHandle<Arc<ErrorSlot>>, String> {
     STDIO_WORKER.get_or_init(|| {
       WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, |rx| {
         let mut sink = ConsoleSink::stdio();
@@ -943,7 +1147,7 @@ mod native {
   }
   enum ConsoleBackendInner {
     Stdio { wrote: AtomicBool },
-    Custom { state: OnceLock<Result<WorkerHandle<CustomCmd>, String>>, init: Mutex<Option<Box<dyn Write + Send>>> },
+    Custom { state: OnceLock<Result<WorkerHandle<()>, String>>, init: Mutex<Option<Box<dyn Write + Send>>> },
   }
   pub(super) struct ConsoleBackend(ConsoleBackendInner);
   impl ConsoleBackend {
@@ -953,35 +1157,45 @@ mod native {
     pub(super) fn custom(writer: Box<dyn Write + Send>) -> Self {
       Self(ConsoleBackendInner::Custom { state: OnceLock::new(), init: Mutex::new(Some(writer)) })
     }
-    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-      validate_record_format(opts.format, msg)?;
+    pub(super) fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions, last_error: &Arc<ErrorSlot>) -> Result<(), String> {
+      if let Err(err) = validate_record_format(opts.format, msg) {
+        last_error.set(Some(err.clone()));
+        return Err(err);
+      }
       match &self.0 {
         ConsoleBackendInner::Stdio { wrote } => {
           wrote.store(true, Ordering::Release);
           match stdio_worker() {
-            Ok(w) => w.try_send(StdioCmd::Write { msg: Arc::clone(msg), opts }, "console exporter"),
-            Err(err) => Err(err.clone()),
+            Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: Arc::clone(last_error) }, last_error, "console exporter"),
+            Err(err) => {
+              last_error.set(Some(err.clone()));
+              Err(err.clone())
+            }
           }
         }
         ConsoleBackendInner::Custom { state, init } => {
           let worker = state.get_or_init(|| {
             let mut writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
+            let slot = Arc::clone(last_error);
             WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |rx| {
-              let mut buf = Vec::with_capacity(WORKER_BUF_INIT_CAP);
+              let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
               while let Ok(cmd) = rx.recv() {
                 match cmd {
-                  CustomCmd::Write { msg, opts } => {
-                    if encode_record_into(opts, &msg, &mut buf).is_ok() {
-                      let _ = writer.write_all(&buf);
-                    }
-                    maybe_shrink_worker_buf(&mut buf);
+                  WorkerCmd::Write { msg, opts, extra: () } => {
+                    let res = encode_validated_record_into(opts, &msg, &mut scratch).and_then(|()| writer.write_all(&scratch.buf).map_err(|e| e.to_string()));
+                    slot.set(res.err());
+                    scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
                   }
-                  CustomCmd::Flush(ack) => {
-                    let _ = writer.flush();
+                  WorkerCmd::Flush(ack) => {
+                    if let Err(e) = writer.flush() {
+                      slot.set(Some(e.to_string()));
+                    }
                     let _ = ack.send(());
                   }
-                  CustomCmd::Shutdown => {
-                    let _ = writer.flush();
+                  WorkerCmd::Shutdown => {
+                    if let Err(e) = writer.flush() {
+                      slot.set(Some(e.to_string()));
+                    }
                     break;
                   }
                 }
@@ -989,8 +1203,11 @@ mod native {
             })
           });
           match worker {
-            Ok(w) => w.try_send(CustomCmd::Write { msg: Arc::clone(msg), opts }, "console exporter"),
-            Err(err) => Err(err.clone()),
+            Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: () }, last_error, "console exporter"),
+            Err(err) => {
+              last_error.set(Some(err.clone()));
+              Err(err.clone())
+            }
           }
         }
       }
@@ -1001,18 +1218,12 @@ mod native {
           if wrote.load(Ordering::Acquire)
             && let Some(Ok(w)) = STDIO_WORKER.get()
           {
-            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-            if w.send_blocking(StdioCmd::Flush(ack_tx)) {
-              let _ = ack_rx.recv();
-            }
+            w.flush_blocking();
           }
         }
         ConsoleBackendInner::Custom { state, .. } => {
           if let Some(Ok(w)) = state.get() {
-            let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-            if w.send_blocking(CustomCmd::Flush(ack_tx)) {
-              let _ = ack_rx.recv();
-            }
+            w.flush_blocking();
           }
         }
       }
@@ -1022,7 +1233,7 @@ mod native {
         ConsoleBackendInner::Stdio { .. } => self.flush(),
         ConsoleBackendInner::Custom { state, .. } => {
           if let Some(Ok(w)) = state.get() {
-            w.shutdown(CustomCmd::Shutdown);
+            w.shutdown_blocking();
           }
         }
       }
@@ -1175,17 +1386,13 @@ mod native {
       Ok(())
     }
   }
-  enum FileCmd {
-    Write { msg: Arc<Message>, opts: FormatOptions },
-    Flush(std_mpsc::SyncSender<()>),
-    Shutdown,
-  }
   pub struct FileExporter {
     config: ExporterConfig,
     rotation: RotationPolicy,
     max_files: Option<usize>,
     init_state: Mutex<Option<FileState>>,
-    worker: OnceLock<Result<WorkerHandle<FileCmd>, String>>,
+    worker: OnceLock<Result<WorkerHandle<()>, String>>,
+    last_error: Arc<ErrorSlot>,
   }
   impl FileExporter {
     pub fn new(config: FileExporterConfig) -> io::Result<Self> {
@@ -1193,12 +1400,15 @@ mod native {
         return Err(invalid("rotation size and max_files must be greater than 0"));
       }
       let state = FileState::open_new(&config.path)?;
-      Ok(Self { config: config.exporter, rotation: config.rotation, max_files: config.max_files, init_state: Mutex::new(Some(state)), worker: OnceLock::new() })
+      Ok(Self { config: config.exporter, rotation: config.rotation, max_files: config.max_files, init_state: Mutex::new(Some(state)), worker: OnceLock::new(), last_error: Arc::default() })
     }
-    fn worker(&self) -> &Result<WorkerHandle<FileCmd>, String> {
+    pub fn last_error(&self) -> Option<String> {
+      self.last_error.get()
+    }
+    fn worker(&self) -> &Result<WorkerHandle<()>, String> {
       self.worker.get_or_init(|| {
         let mut state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
-        let (rotation, max_files) = (self.rotation, self.max_files);
+        let (rotation, max_files, slot) = (self.rotation, self.max_files, Arc::clone(&self.last_error));
         WorkerHandle::spawn("cordis-file", DEFAULT_QUEUE_CAPACITY, move |rx| {
           let process_write = |state: &mut FileState, dirty: &mut bool, bytes: &[u8], msg_day: u64| -> Result<(), String> {
             let rec_len = bytes.len() as u64;
@@ -1235,30 +1445,35 @@ mod native {
           let flush_if_dirty = |state: &mut FileState, dirty: &mut bool| {
             if *dirty {
               *dirty = false;
-              if let Some(f) = state.file.as_mut() {
-                let _ = f.flush();
+              if let Some(f) = state.file.as_mut()
+                && let Err(e) = f.flush()
+              {
+                slot.set(Some(e.to_string()));
               }
             }
           };
-          let handle_cmd = |cmd: FileCmd, state: &mut FileState, dirty: &mut bool, buf: &mut Vec<u8>| -> bool {
+          let handle_cmd = |cmd: WorkerCmd<()>, state: &mut FileState, dirty: &mut bool, scratch: &mut EncodeScratch| -> bool {
             match cmd {
-              FileCmd::Write { msg, opts } => {
-                if encode_record_into(opts, &msg, buf).is_ok() {
-                  let _ = process_write(state, dirty, buf, msg.ts / DAY_MS);
-                }
-                maybe_shrink_worker_buf(buf);
+              WorkerCmd::Write { msg, opts, extra: () } => {
+                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| process_write(state, dirty, &scratch.buf, msg.ts / DAY_MS));
+                slot.set(res.err());
+                scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
               }
-              FileCmd::Flush(ack) => {
+              WorkerCmd::Flush(ack) => {
                 *dirty = false;
-                if let Some(f) = state.file.as_mut() {
-                  let _ = f.flush();
+                if let Some(f) = state.file.as_mut()
+                  && let Err(e) = f.flush()
+                {
+                  slot.set(Some(e.to_string()));
                 }
                 let _ = ack.send(());
               }
-              FileCmd::Shutdown => {
+              WorkerCmd::Shutdown => {
                 *dirty = false;
-                if let Some(f) = state.file.as_mut() {
-                  let _ = f.flush();
+                if let Some(f) = state.file.as_mut()
+                  && let Err(e) = f.flush()
+                {
+                  slot.set(Some(e.to_string()));
                 }
                 return true;
               }
@@ -1266,13 +1481,13 @@ mod native {
             false
           };
           let mut dirty = false;
-          let mut buf = Vec::with_capacity(WORKER_BUF_INIT_CAP);
+          let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
           'worker: while let Ok(first) = rx.recv() {
-            if handle_cmd(first, &mut state, &mut dirty, &mut buf) {
+            if handle_cmd(first, &mut state, &mut dirty, &mut scratch) {
               break 'worker;
             }
             while let Ok(cmd) = rx.try_recv() {
-              if handle_cmd(cmd, &mut state, &mut dirty, &mut buf) {
+              if handle_cmd(cmd, &mut state, &mut dirty, &mut scratch) {
                 break 'worker;
               }
             }
@@ -1283,23 +1498,26 @@ mod native {
       })
     }
     fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-      validate_record_format(opts.format, msg)?;
+      if let Err(err) = validate_record_format(opts.format, msg) {
+        self.last_error.set(Some(err.clone()));
+        return Err(err);
+      }
       match self.worker() {
-        Ok(w) => w.try_send(FileCmd::Write { msg: Arc::clone(msg), opts }, "file exporter"),
-        Err(err) => Err(err.clone()),
+        Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: () }, &self.last_error, "file exporter"),
+        Err(err) => {
+          self.last_error.set(Some(err.clone()));
+          Err(err.clone())
+        }
       }
     }
     fn flush_sink(&self) {
       if let Some(Ok(w)) = self.worker.get() {
-        let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-        if w.send_blocking(FileCmd::Flush(ack_tx)) {
-          let _ = ack_rx.recv();
-        }
+        w.flush_blocking();
       }
     }
     fn shutdown_sink(&self) {
       if let Some(Ok(w)) = self.worker.get() {
-        w.shutdown(FileCmd::Shutdown);
+        w.shutdown_blocking();
       }
     }
   }
@@ -1311,6 +1529,7 @@ pub use native::{FileExporter, FileExporterConfig};
 pub struct ConsoleExporter {
   config: ExporterConfig,
   backend: native::ConsoleBackend,
+  last_error: Arc<ErrorSlot>,
 }
 impl Default for ConsoleExporter {
   fn default() -> Self {
@@ -1322,14 +1541,17 @@ impl ConsoleExporter {
     Self::default()
   }
   pub fn with_config(config: ExporterConfig) -> Self {
-    Self { config, backend: native::ConsoleBackend::stdio() }
+    Self { config, backend: native::ConsoleBackend::stdio(), last_error: Arc::default() }
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn with_writer<W: std::io::Write + Send + 'static>(config: ExporterConfig, writer: W) -> Self {
-    Self { config, backend: native::ConsoleBackend::custom(Box::new(writer)) }
+    Self { config, backend: native::ConsoleBackend::custom(Box::new(writer)), last_error: Arc::default() }
+  }
+  pub fn last_error(&self) -> Option<String> {
+    self.last_error.get()
   }
   fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
-    self.backend.write_record(msg, opts)
+    self.backend.write_record(msg, opts, &self.last_error)
   }
   fn flush_sink(&self) {
     self.backend.flush();

@@ -1201,8 +1201,15 @@ fn trust_store_remove_without_revocation_and_deserialize_revoked_filtering() {
   assert_eq!(store.resolve_key(&id1), Ok(&pk1));
 
   // 2. Deserializing a wire bundle whose active key list includes a revoked key filters it out.
-  let conflicting_wire = encode_postcard(&(vec![pk1.clone(), pk2.clone()], vec![id1])).expect("encode conflicting trust store wire");
-  for decoded in [TrustStore::from_postcard(&conflicting_wire).expect("from_postcard"), decode_postcard::<TrustStore>(&conflicting_wire).expect("decode_postcard")] {
+  // Legacy 2-tuple is accepted only by TrustStore::from_postcard; strict Deserialize requires 3-tuple.
+  let conflicting_legacy_wire = encode_postcard(&(vec![pk1.clone(), pk2.clone()], vec![id1])).expect("encode conflicting legacy trust store wire");
+  assert!(decode_postcard::<TrustStore>(&conflicting_legacy_wire).is_err());
+  let conflicting_wire = encode_postcard(&(vec![pk1.clone(), pk2.clone()], vec![id1], vec![(None::<u64>, None::<u64>), (None::<u64>, None::<u64>)])).expect("encode conflicting trust store wire");
+  for decoded in [
+    TrustStore::from_postcard(&conflicting_legacy_wire).expect("legacy from_postcard"),
+    TrustStore::from_postcard(&conflicting_wire).expect("from_postcard"),
+    decode_postcard::<TrustStore>(&conflicting_wire).expect("decode_postcard"),
+  ] {
     assert!(decoded.is_revoked(&id1));
     assert!(!decoded.contains(&id1));
     assert!(decoded.get(&id1).is_none());
@@ -2643,18 +2650,27 @@ fn trust_store_validity_window_and_duplicate_wire_rejection() {
   store.revoke(id1);
   assert_eq!(store.validity_window(&id1), None);
 
-  // 2. Duplicate active key_id in postcard wire payload is rejected on both from_postcard and Deserialize.
+  // 2. Duplicate active key_id with disjoint windows in postcard wire payload is rejected on both from_postcard and Deserialize.
   let dup_wire_v2 = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(100u64), Some(200u64)), (Some(300u64), Some(400u64))])).unwrap();
   assert!(matches!(TrustStore::from_postcard(&dup_wire_v2), Err(IntegrityError::InvalidKey(_))));
   assert!(decode_postcard::<TrustStore>(&dup_wire_v2).is_err());
 
-  // 3. Duplicate key_id in legacy 2-tuple format is also rejected.
-  let dup_legacy = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
-  assert!(matches!(TrustStore::from_postcard(&dup_legacy), Err(IntegrityError::InvalidKey(_))));
+  // 3. Duplicate active key_id with overlapping windows intersects monotonically.
+  let dup_overlap = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(100u64), Some(500u64)), (Some(200u64), Some(400u64))])).unwrap();
+  for decoded in [TrustStore::from_postcard(&dup_overlap).expect("from_postcard overlap"), decode_postcard::<TrustStore>(&dup_overlap).expect("decode_postcard overlap")] {
+    assert_eq!(decoded.validity_window(&id1), Some((Some(200), Some(400))));
+  }
 
-  // 4. Duplicate key_id where key is also revoked is rejected (duplicate check runs before revocation skip).
+  // 4. Duplicate key_id in legacy 2-tuple format intersects to unbounded via from_postcard and is rejected by strict Deserialize.
+  let dup_legacy = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
+  assert_eq!(TrustStore::from_postcard(&dup_legacy).expect("legacy dup").validity_window(&id1), Some((None, None)));
+  assert!(decode_postcard::<TrustStore>(&dup_legacy).is_err());
+
+  // 5. Duplicate key_id where key is also revoked stays revoked and inactive.
   let dup_revoked = encode_postcard(&(vec![kp1.public_key().clone(), kp1.public_key().clone()], vec![id1], vec![(None::<u64>, None::<u64>), (None::<u64>, None::<u64>)])).unwrap();
-  assert!(matches!(TrustStore::from_postcard(&dup_revoked), Err(IntegrityError::InvalidKey(_))));
+  let decoded_revoked = TrustStore::from_postcard(&dup_revoked).expect("revoked duplicate stays revoked");
+  assert!(decoded_revoked.is_revoked(&id1));
+  assert!(!decoded_revoked.contains(&id1));
 }
 
 #[cfg(all(feature = "pqc", feature = "safe-open", not(target_arch = "wasm32")))]
@@ -2706,4 +2722,215 @@ fn trust_store_load_from_path_supports_large_bundle_and_rejects_symlinks() {
   }
 
   let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_strict_three_tuple_deserialization_fails_closed() {
+  let kp = MlDsa65Keypair::from_seed(&[0x19u8; ML_DSA_65_SEED_LEN]);
+  let id = kp.public_key().key_id();
+
+  // 1. Legacy 2-tuple is rejected by Deserialize (both postcard and JSON) and accepted only by from_postcard.
+  let legacy_wire = encode_postcard(&(vec![kp.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
+  assert!(TrustStore::from_postcard(&legacy_wire).unwrap().contains(&id));
+  assert!(decode_postcard::<TrustStore>(&legacy_wire).is_err());
+
+  // 2. Truncated continuation varint (0x80 + EOF) in the 3rd tuple element fails closed on both paths.
+  let mut truncated_varint = legacy_wire.clone();
+  truncated_varint.push(0x80);
+  assert!(TrustStore::from_postcard(&truncated_varint).is_err());
+  assert!(decode_postcard::<TrustStore>(&truncated_varint).is_err());
+
+  // Empty 2-tuple + truncated continuation varint also fails closed.
+  let empty_truncated = [0x00u8, 0x00, 0x80];
+  assert!(TrustStore::from_postcard(&empty_truncated).is_err());
+  assert!(decode_postcard::<TrustStore>(&empty_truncated).is_err());
+
+  // Truncated non-empty 3rd element (claims 1 window, then EOF) fails closed.
+  let mut truncated_windows = legacy_wire;
+  truncated_windows.push(0x01);
+  assert!(TrustStore::from_postcard(&truncated_windows).is_err());
+  assert!(decode_postcard::<TrustStore>(&truncated_windows).is_err());
+
+  // 3. Valid 3-tuple JSON round-trips cleanly.
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp.public_key().clone(), Some(100), Some(200)).unwrap();
+  let valid_json = serde_json::to_string(&store).unwrap();
+  let rt: TrustStore = serde_json::from_str(&valid_json).expect("valid 3-tuple JSON");
+  assert_eq!(rt, store);
+
+  // 4. Malformed JSON third elements (null, string, int, object) and 2-element array all fail closed.
+  let keys_json = serde_json::to_string(&vec![kp.public_key().clone()]).unwrap();
+  for malformed in [
+    format!("[{keys_json}, [], null]"),
+    format!("[{keys_json}, [], \"bad\"]"),
+    format!("[{keys_json}, [], 42]"),
+    format!("[{keys_json}, [], {{}}]"),
+    format!("[{keys_json}, []]"),
+    "[[], [], null]".to_owned(),
+    "[[], [], \"bad\"]".to_owned(),
+    "[[], [], 123]".to_owned(),
+    "[[], [], {}]".to_owned(),
+    "[[], []]".to_owned(),
+  ] {
+    assert!(serde_json::from_str::<TrustStore>(&malformed).is_err(), "malformed TrustStore JSON must fail closed: {malformed}");
+  }
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_monotonic_window_intersection_commutativity_and_rollback() {
+  let kp1 = MlDsa65Keypair::from_seed(&[0x29u8; ML_DSA_65_SEED_LEN]);
+  let kp2 = MlDsa65Keypair::from_seed(&[0x2au8; ML_DSA_65_SEED_LEN]);
+  let kp3 = MlDsa65Keypair::from_seed(&[0x2bu8; ML_DSA_65_SEED_LEN]);
+  let id1 = kp1.public_key().key_id();
+  let id2 = kp2.public_key().key_id();
+  let id3 = kp3.public_key().key_id();
+  let domain = b"cordis:test:intersect:v1\0";
+
+  // 1. insert_with_window is commutative and monotonically narrows windows (Some stricter than None).
+  let mut a_then_b = TrustStore::new();
+  a_then_b.insert_with_window(kp1.public_key().clone(), None, Some(500)).unwrap();
+  a_then_b.insert_with_window(kp1.public_key().clone(), Some(100), None).unwrap();
+  a_then_b.insert_with_window(kp1.public_key().clone(), Some(150), Some(450)).unwrap();
+
+  let mut b_then_a = TrustStore::new();
+  b_then_a.insert_with_window(kp1.public_key().clone(), Some(150), Some(450)).unwrap();
+  b_then_a.insert_with_window(kp1.public_key().clone(), Some(100), None).unwrap();
+  b_then_a.insert_with_window(kp1.public_key().clone(), None, Some(500)).unwrap();
+
+  assert_eq!(a_then_b.validity_window(&id1), Some((Some(150), Some(450))));
+  assert_eq!(b_then_a.validity_window(&id1), Some((Some(150), Some(450))));
+  assert_eq!(a_then_b, b_then_a);
+  assert_eq!(a_then_b.digest(domain), b_then_a.digest(domain));
+
+  // Disjoint insert_with_window fails with InvalidKey without mutating existing window.
+  assert!(matches!(a_then_b.insert_with_window(kp1.public_key().clone(), Some(451), Some(600)), Err(IntegrityError::InvalidKey(_))));
+  assert_eq!(a_then_b.validity_window(&id1), Some((Some(150), Some(450))));
+
+  // 2. try_extend_from is commutative and atomically rolls back on disjoint intersection.
+  let mut left = TrustStore::new();
+  left.insert_with_window(kp1.public_key().clone(), Some(100), Some(300)).unwrap();
+  left.insert_with_window(kp2.public_key().clone(), None, Some(1_000)).unwrap();
+
+  let mut right = TrustStore::new();
+  right.insert_with_window(kp1.public_key().clone(), Some(200), Some(400)).unwrap();
+  right.insert_with_window(kp2.public_key().clone(), Some(500), None).unwrap();
+
+  let mut lr = left.clone();
+  lr.try_extend_from(right.clone()).unwrap();
+  let mut rl = right.clone();
+  rl.try_extend_from(left.clone()).unwrap();
+  assert_eq!(lr, rl);
+  assert_eq!(lr.validity_window(&id1), Some((Some(200), Some(300))));
+  assert_eq!(lr.validity_window(&id2), Some((Some(500), Some(1_000))));
+
+  // Atomic rollback: other has a new key (kp3), a revocation (id2), AND a disjoint window on kp1.
+  let mut conflicting = TrustStore::new();
+  conflicting.insert(kp3.public_key().clone()).unwrap();
+  conflicting.revoke(id2);
+  conflicting.insert_with_window(kp1.public_key().clone(), Some(301), Some(500)).unwrap();
+
+  let snapshot = lr.clone();
+  assert!(matches!(lr.try_extend_from(conflicting.clone()), Err(IntegrityError::InvalidKey(_))));
+  assert_eq!(lr, snapshot, "failed try_extend_from must leave self completely unchanged");
+  assert!(!lr.contains(&id3));
+  assert!(!lr.is_revoked(&id2));
+  assert!(lr.contains(&id2));
+
+  // 3. Infallible extend_from revokes any key whose merged window is disjoint.
+  let mut ext = snapshot;
+  ext.extend_from(conflicting);
+  assert!(ext.is_revoked(&id1), "disjoint intersection in extend_from must revoke key");
+  assert!(!ext.contains(&id1));
+  assert_eq!(ext.resolve_key_at(&id1, 250), Err(IntegrityError::RevokedKey(id1)));
+  assert_eq!(ext.resolve_key_at(&id1, 400), Err(IntegrityError::RevokedKey(id1)));
+  assert!(ext.is_revoked(&id2));
+  assert!(ext.contains(&id3));
+
+  // 4. Directory load order independence on native targets.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+    let root = std::env::temp_dir().join(format!("cordis-integrity-dir-order-{nanos}-{}", std::process::id()));
+    let dir_ab = root.join("ab");
+    let dir_ba = root.join("ba");
+    fs::create_dir_all(&dir_ab).unwrap();
+    fs::create_dir_all(&dir_ba).unwrap();
+
+    let wire_l = left.to_postcard().unwrap();
+    let wire_r = right.to_postcard().unwrap();
+    fs::write(dir_ab.join("01.trust.postcard"), &wire_l).unwrap();
+    fs::write(dir_ab.join("02.trust.postcard"), &wire_r).unwrap();
+    fs::write(dir_ba.join("01.trust.postcard"), &wire_r).unwrap();
+    fs::write(dir_ba.join("02.trust.postcard"), &wire_l).unwrap();
+
+    let loaded_ab = TrustStore::load_from_path(&dir_ab).unwrap();
+    let loaded_ba = TrustStore::load_from_path(&dir_ba).unwrap();
+    assert_eq!(loaded_ab, loaded_ba);
+    assert_eq!(loaded_ab.digest(domain), loaded_ba.digest(domain));
+    assert_eq!(loaded_ab.validity_window(&id1), Some((Some(200), Some(300))));
+    assert_eq!(loaded_ab.validity_window(&id2), Some((Some(500), Some(1_000))));
+
+    let _ = fs::remove_dir_all(&root);
+  }
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_time_bounded_verification_enforces_current_time_and_tamper() {
+  let kp_valid = MlDsa65Keypair::from_seed(&[0x39u8; ML_DSA_65_SEED_LEN]);
+  let kp_expired = MlDsa65Keypair::from_seed(&[0x3au8; ML_DSA_65_SEED_LEN]);
+  let kp_future = MlDsa65Keypair::from_seed(&[0x3bu8; ML_DSA_65_SEED_LEN]);
+  let id_expired = kp_expired.public_key().key_id();
+  let id_future = kp_future.public_key().key_id();
+
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp_valid.public_key().clone(), Some(1_000), Some(u64::MAX - 1)).unwrap();
+  store.insert_with_window(kp_expired.public_key().clone(), Some(1), Some(100)).unwrap();
+  store.insert_with_window(kp_future.public_key().clone(), Some(u64::MAX), None).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("boot", blake3_hash(b"t0"));
+  ledger.append("commit", blake3_hash(b"t1"));
+
+  let cp_valid = ledger.sign_checkpoint_deterministic(kp_valid.secret_key()).unwrap();
+  let cp_expired = ledger.sign_checkpoint_deterministic(kp_expired.secret_key()).unwrap();
+  let cp_future = ledger.sign_checkpoint_deterministic(kp_future.secret_key()).unwrap();
+
+  // Tampered head and tampered signature rejected by *_at inside the active window.
+  let mut bad_head = cp_valid.clone();
+  bad_head.head_hash = blake3_hash(b"forged-head");
+  assert_eq!(bad_head.verify_signature_with_trust_store_at(&store, 2_000), Err(IntegrityError::VerificationFailed));
+  assert!(matches!(ledger.verify_checkpoint_with_trust_store_at(&bad_head, &store, 2_000), Err(IntegrityError::DigestMismatch { .. })));
+
+  let mut bad_sig = cp_valid.clone();
+  let mut sig_bytes = *bad_sig.signature.as_bytes();
+  sig_bytes[0] ^= 0x01;
+  bad_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  assert_eq!(bad_sig.verify_signature_with_trust_store_at(&store, 2_000), Err(IntegrityError::VerificationFailed));
+  assert_eq!(ledger.verify_checkpoint_with_trust_store_at(&bad_sig, &store, 2_000), Err(IntegrityError::VerificationFailed));
+
+  // On native std targets, verify_*_with_trust_store enforces current UNIX time.
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    assert_eq!(cp_valid.verify_signature_with_trust_store(&store), Ok(()));
+    assert_eq!(ledger.verify_checkpoint_with_trust_store(&cp_valid, &store), Ok(()));
+    assert!(matches!(cp_expired.verify_signature_with_trust_store(&store), Err(IntegrityError::Expired { key_id, expires_at: 100, .. }) if key_id == id_expired));
+    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&cp_expired, &store), Err(IntegrityError::Expired { key_id, expires_at: 100, .. }) if key_id == id_expired));
+    assert!(matches!(cp_future.verify_signature_with_trust_store(&store), Err(IntegrityError::NotYetValid { key_id, not_before: u64::MAX, .. }) if key_id == id_future));
+    assert!(matches!(ledger.verify_checkpoint_with_trust_store(&cp_future, &store), Err(IntegrityError::NotYetValid { key_id, not_before: u64::MAX, .. }) if key_id == id_future));
+
+    // RevokedKey takes precedence over Expired even under current-time enforcement.
+    store.revoke(id_expired);
+    assert_eq!(cp_expired.verify_signature_with_trust_store(&store), Err(IntegrityError::RevokedKey(id_expired)));
+    assert_eq!(ledger.verify_checkpoint_with_trust_store(&cp_expired, &store), Err(IntegrityError::RevokedKey(id_expired)));
+  }
+  #[cfg(target_arch = "wasm32")]
+  {
+    let _ = (id_expired, id_future, cp_expired, cp_future);
+  }
 }
