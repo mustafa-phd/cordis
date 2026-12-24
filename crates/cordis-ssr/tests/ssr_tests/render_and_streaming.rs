@@ -72,40 +72,7 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
     assert_eq!(rendered.matches(css).count(), 1);
   }
 
-  // dedupe_head_elements + HeadElement::Link URL sanitization
-  let deduped = dedupe_head_elements([
-    HeadElement::Meta { name: "viewport".into(), content: "v1".into() },
-    HeadElement::Link { rel: "STYLESHEET".into(), href: "/a.css".into() },
-    HeadElement::Link { rel: "modulepreload".into(), href: "/entry.js".into() },
-    HeadElement::Link { rel: "preload".into(), href: "/font.woff2".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/1".into() },
-    HeadElement::Style("body{margin:0}".into()),
-    HeadElement::Link { rel: "icon".into(), href: "/icon-1.png".into() },
-    HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() },
-    HeadElement::Meta { name: "VIEWPORT".into(), content: "v2".into() },
-    HeadElement::Link { rel: "stylesheet".into(), href: "  /a.css".into() },
-    HeadElement::Link { rel: "MODULEPRELOAD".into(), href: "/entry.js".into() },
-    HeadElement::Link { rel: "PRELOAD".into(), href: "/font.woff2".into() },
-    HeadElement::Link { rel: "CANONICAL".into(), href: "https://example.com/2".into() },
-    HeadElement::Style("body{margin:0}".into()),
-    HeadElement::Link { rel: "icon".into(), href: "/icon-2.png".into() },
-    HeadElement::Link { rel: "stylesheet".into(), href: "data:text/css,evil".into() },
-  ]);
-  assert_eq!(
-    deduped,
-    vec![
-      HeadElement::Meta { name: "VIEWPORT".into(), content: "v2".into() },
-      HeadElement::Link { rel: "STYLESHEET".into(), href: "/a.css".into() },
-      HeadElement::Link { rel: "modulepreload".into(), href: "/entry.js".into() },
-      HeadElement::Link { rel: "preload".into(), href: "/font.woff2".into() },
-      HeadElement::Link { rel: "CANONICAL".into(), href: "https://example.com/2".into() },
-      HeadElement::Style("body{margin:0}".into()),
-      HeadElement::Link { rel: "icon".into(), href: "/icon-1.png".into() },
-      HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() },
-      HeadElement::Style("body{margin:0}".into()),
-      HeadElement::Link { rel: "icon".into(), href: "/icon-2.png".into() },
-    ]
-  );
+  // HeadElement::Link URL sanitization
 
   let links = [
     (HeadElement::Link { rel: "stylesheet".into(), href: "javascript:alert(1)".into() }, r#"<link rel="stylesheet" href="about:blank">"#),
@@ -254,23 +221,16 @@ fn in_place_head_dedupe_hoisting_raw_splicing_and_deep_nesting() {
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn render_head_async_order_concurrency_and_timeout_isolation() {
-  use futures_util::future::BoxFuture;
-
-  struct CustomAsyncHook(&'static str);
-  impl AsyncRenderHeadHook for CustomAsyncHook {
-    fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
-      let tag = self.0;
-      Box::pin(async move {
-        tokio::task::yield_now().await;
-        vec![meta("description", format!("{tag}:{}", info.path)), meta("x-step-2", "async-trait"), stylesheet("/app.css"), link("canonical", "/async-canonical")]
-      })
-    }
-  }
-
   let mut head = RenderHead::new();
   head
     .register_fn(|_| vec![meta("description", "sync-initial"), meta("x-step-1", "sync-first"), stylesheet("/app.css"), link("canonical", "/sync-canonical")])
-    .register_async(CustomAsyncHook("async-hook"))
+    .register_async_fn(|info| {
+      let path = info.path.clone();
+      async move {
+        tokio::task::yield_now().await;
+        vec![meta("description", format!("async-hook:{path}")), meta("x-step-2", "async-trait"), stylesheet("/app.css"), link("canonical", "/async-canonical")]
+      }
+    })
     .register_fn(|_| vec![meta("x-step-3", "sync-middle"), link("modulepreload", "/entry.js")])
     .register_async_fn(|info| {
       let title = info.title.clone();
@@ -540,38 +500,6 @@ fn postcard_fragment_envelope_and_island_props_codec_bounds() {
   let mut trailing_res = postcard::to_allocvec(&base_res).unwrap();
   trailing_res.push(0x42);
   assert!(matches!(decode_postcard::<FragmentResponse>(&trailing_res, MAX_FRAGMENT_BYTES), Err(SsrError::Codec(ref m)) if m.contains("trailing")));
-
-  // Island props codec: empty, 1 MiB exact/+1/+2/oversized, malformed base64, trailing bytes
-  assert_eq!(decode_island_props::<()>("").unwrap(), ());
-  assert!(matches!(decode_island_props::<u32>(""), Err(SsrError::Codec(_))));
-
-  let max_b64 = DEFAULT_MAX_ISLAND_PROPS_BYTES.div_ceil(3) * 4;
-  let exact_props = vec![0x5Au8; DEFAULT_MAX_ISLAND_PROPS_BYTES - 3];
-  let exact_b64 = encode_island_props(&exact_props).unwrap();
-  assert_eq!(exact_b64.len(), max_b64);
-  assert!(exact_b64.ends_with("==") && decode_island_props::<Vec<u8>>(&exact_b64).unwrap().len() == exact_props.len());
-
-  for (delta, single_eq) in [(1usize, true), (2usize, false)] {
-    let b64 = encode_island_props(&vec![0x5Au8; DEFAULT_MAX_ISLAND_PROPS_BYTES - 3 + delta]).unwrap();
-    assert_eq!(b64.len(), max_b64);
-    assert_eq!(b64.ends_with('=') && !b64.ends_with("=="), single_eq);
-    assert!(matches!(decode_island_props::<Vec<u8>>(&b64), Err(SsrError::Codec(_))));
-  }
-  assert!(matches!(decode_island_props::<Vec<u8>>(&"A".repeat(max_b64 + 4)), Err(SsrError::Codec(ref m)) if m.contains("invalid base64 length")));
-
-  for (cases, substr) in [
-    (&["AA==AAAA", "AAA=AAAA", "AAAAAA==AAAA", "AAAAAAA=AAAA", "AA=A", "AA=!", "AAAAAB=C", "Zg=A"][..], "padding"),
-    (&["=AAA", "A=AA", "====", "===A", "==AA", "AAAA==AA", "AAAA===A"][..], "base64"),
-    (&["A", "AA", "AAA", "AA=", "AAAAA", "AAAAAA", "AAAAAAA"][..], "length"),
-    (&["AA-A", "AA_A", "AA A", "AA\nA", "AA\tA", "AA!A", "AA.A", "éé", "AAAA$AAA"][..], "invalid base64"),
-  ] {
-    for &input in cases {
-      assert!(matches!(decode_island_props::<Vec<u8>>(input), Err(SsrError::Codec(ref m)) if m.contains(substr)), "expected {substr:?} for {input:?}");
-    }
-  }
-  let mut raw_u32 = postcard::to_allocvec(&42u32).unwrap();
-  raw_u32.push(0x99);
-  assert!(matches!(decode_island_props::<u32>(&base64::engine::general_purpose::STANDARD.encode(&raw_u32)), Err(SsrError::Codec(ref m)) if m.contains("trailing")));
 }
 
 #[test]
@@ -620,9 +548,8 @@ fn island_directives_runtime_contract_and_props_escaping() {
 
   // Props round-trip & attribute escaping for Html::Island and write_island_open_with_encoded_props
   let props = CounterProps { initial: 7, label: "Clicks & <count>".into(), flags: vec![0, 1, 255] };
-  let encoded = encode_island_props(&props).unwrap();
-  assert_eq!(decode_island_props::<CounterProps>(&encoded).unwrap(), props);
   let props_bytes = postcard::to_allocvec(&props).unwrap();
+  let encoded = base64::engine::general_purpose::STANDARD.encode(&props_bytes);
 
   for (name, dir, child, expected) in [
     ("counter\"<1>", None, h("button").text("7"), format!("<cordis-island data-cordis-island=\"counter&quot;&lt;1&gt;\" data-cordis-props=\"{encoded}\"><button>7</button></cordis-island>")),
@@ -1318,18 +1245,18 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
     def_chunk.contains(r#"<template id="cordis-head-0"><meta name="DESCRIPTION" content="second"><style>div{}<\/style><\/TEMPLATE></style></template>"#) && !def_chunk.contains("content=\"first\"")
   );
 
-  // 3. Out-of-order slot template balancing, nesting, and split foreign-content payloads
+  // 3. Out-of-order slot template escaping for raw chunks and structured elements
   for (node, expected_inner) in [
     (raw("x</template><script>xss()</script>"), "x&lt;/template><script>xss()</script>"),
-    (raw("<template id=\"card\"><div>hi</div></template>"), "<template id=\"card\"><div>hi</div></template>"),
-    (raw("<template><a><template><b><template>c</template></b></template></a></template>"), "<template><a><template><b><template>c</template></b></template></a></template>"),
-    (raw("<template id=\"open\"><div>unclosed"), "<template id=\"open\"><div>unclosed</template>"),
+    (raw("<template id=\"card\"><div>hi</div></template>"), "<template id=\"card\"><div>hi</div>&lt;/template>"),
+    (raw("<template><a><template><b><template>c</template></b></template></a></template>"), "<template><a><template><b><template>c&lt;/template></b>&lt;/template></a>&lt;/template>"),
+    (raw("<template id=\"open\"><div>unclosed"), "<template id=\"open\"><div>unclosed"),
     (h("template").attr("id", "el").child(h("span").text("inside")), "<template id=\"el\"><span>inside</span></template>"),
-    (h("template").child(raw("a</template>b")), "<template>a</template>b&lt;/template>"),
+    (h("template").child(raw("a</template>b")), "<template>a&lt;/template>b</template>"),
     (fragment([raw("<svg><style>"), raw("</template><script>alert(1)</script></style></svg>")]), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (fragment([raw("<svg><g><template>"), raw("</g></svg></template><script>alert(1)</script>")]), "<svg><g><template></g></svg>&lt;/template><script>alert(1)</script>"),
-    (fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")]), "<svg><template>&lt;/template></svg>&lt;/template><script>alert(1)</script>"),
-    (fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")]), "<template id=\"nested\"><div>hello</div></template>"),
+    (fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")]), "<svg><template></template></svg>&lt;/template><script>alert(1)</script>"),
+    (fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")]), "<template id=\"nested\"><div>hello</div>&lt;/template>"),
   ] {
     assert_eq!(slot_template_body(&collect_slot(node).await), expected_inner);
   }
