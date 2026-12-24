@@ -1,6 +1,9 @@
 use std::borrow::Cow;
+#[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
 use std::sync::{Arc, Mutex};
+#[cfg(not(target_arch = "wasm32"))]
 use std::task::{Poll, Waker};
 
 use futures_util::FutureExt;
@@ -89,6 +92,14 @@ async fn next_ok(stream: &mut cordis_ssr::HtmlStream) -> String {
 async fn next_err(stream: &mut cordis_ssr::HtmlStream) -> cordis_ssr::SsrError {
   use futures_util::StreamExt;
   stream.next().await.expect("err item").expect_err("expected err")
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn drain_stream(stream: &mut cordis_ssr::HtmlStream, out: &mut String) {
+  use futures_util::StreamExt;
+  while let Some(item) = stream.next().await {
+    out.push_str(&item.expect("stream chunk ok"));
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]

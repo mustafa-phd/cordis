@@ -99,6 +99,22 @@ fn html5_void_tags_and_mixed_case_lengths() {
   }
 }
 
+fn assert_single_char_escapes(
+  total: usize, positions: impl IntoIterator<Item = usize>, fill: &str, targets: &[(char, &str)], cow_fn: fn(&str) -> Cow<'_, str>, write_fn: fn(&str, &mut String), check_owned: bool,
+) {
+  for pos in positions {
+    for &(ch, expected) in targets {
+      let mut input = fill.repeat(total);
+      input.replace_range(pos..pos + 1, &ch.to_string());
+      let want = format!("{}{}{}", fill.repeat(pos), expected, fill.repeat(total - pos - 1));
+      if check_owned {
+        assert!(matches!(cow_fn(&input), Cow::Owned(_)));
+      }
+      assert_esc(cow_fn, write_fn, &input, &want);
+    }
+  }
+}
+
 #[test]
 fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
   const TEXT_TARGETS: [(char, &str); 3] = [('&', "&amp;"), ('<', "&lt;"), ('>', "&gt;")];
@@ -133,31 +149,11 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
 
   // Exhaustive SWAR 8-byte word offsets (1..=24) + SIMD lane boundaries at total=96
   for total in 1..=24 {
-    for pos in 0..total {
-      for &(ch, expected) in &ATTR_TARGETS {
-        let mut input = "x".repeat(total);
-        input.replace_range(pos..pos + 1, &ch.to_string());
-        let want = format!("{}{}{}", "x".repeat(pos), expected, "x".repeat(total - pos - 1));
-        assert!(matches!(escape_attr(&input), Cow::Owned(_)));
-        assert_esc(escape_attr, write_escaped_attr, &input, &want);
-      }
-    }
+    assert_single_char_escapes(total, 0..total, "x", &ATTR_TARGETS, escape_attr, write_escaped_attr, true);
   }
-  let total = 96;
-  for pos in [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, total - 1] {
-    for &(ch, expected) in &TEXT_TARGETS {
-      let mut input = "z".repeat(total);
-      input.replace_range(pos..pos + 1, &ch.to_string());
-      let want = format!("{}{}{}", "z".repeat(pos), expected, "z".repeat(total - pos - 1));
-      assert_esc(escape_text, write_escaped_text, &input, &want);
-    }
-    for &(ch, expected) in &ATTR_TARGETS {
-      let mut input = "z".repeat(total);
-      input.replace_range(pos..pos + 1, &ch.to_string());
-      let want = format!("{}{}{}", "z".repeat(pos), expected, "z".repeat(total - pos - 1));
-      assert_esc(escape_attr, write_escaped_attr, &input, &want);
-    }
-  }
+  let simd_pos = [0usize, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 95];
+  assert_single_char_escapes(96, simd_pos, "z", &TEXT_TARGETS, escape_text, write_escaped_text, false);
+  assert_single_char_escapes(96, simd_pos, "z", &ATTR_TARGETS, escape_attr, write_escaped_attr, false);
 
   // Adjacent escapables & SWAR borrow-propagation edge cases
   assert_esc(escape_text, write_escaped_text, "&&<<>>", "&amp;&amp;&lt;&lt;&gt;&gt;");
@@ -200,7 +196,7 @@ fn write_escaped_helpers_swar_word_offsets_simd_boundaries_and_large_json() {
 }
 
 #[test]
-fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
+fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_decls() {
   for (input, expected) in [
     ("div data-x=\"a>b\" title='c/>d'>rest", Some(("div data-x=\"a>b\" title='c/>d'", "rest", false))),
     ("img src=\"x\" />tail", Some(("img src=\"x\" ", "tail", true))),
@@ -240,6 +236,16 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
     assert_eq!(scan_close_tag(src, tag), expected, "scan_close_tag({src:?}, {tag:?})");
   }
 
+  let (mut attrs, mut s) = (Vec::new(), " class=\"a b\" disabled data-id='42' is:global");
+  while let Some((k, v, rest)) = scan_html_attr(s) {
+    attrs.push((k, v));
+    s = rest;
+  }
+  assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
+}
+
+#[test]
+fn find_raw_tag_close_handles_quotes_comments_and_double_escaped_scripts() {
   for (src, tag, expected) in [
     ("body { color: red; } </style >after", "style", Some((21, 30))),
     ("x</style a=\">\">tail", "style", Some((1, 15))),
@@ -279,13 +285,6 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
     assert_eq!(find_raw_tag_close(unclosed, "script"), None);
     assert_eq!(find_raw_tag_close(unclosed, "SCRIPT"), None);
   }
-
-  let (mut attrs, mut s) = (Vec::new(), " class=\"a b\" disabled data-id='42' is:global");
-  while let Some((k, v, rest)) = scan_html_attr(s) {
-    attrs.push((k, v));
-    s = rest;
-  }
-  assert_eq!(attrs, vec![("class", Some("a b")), ("disabled", None), ("data-id", Some("42")), ("is:global", None)]);
 }
 
 #[test]
@@ -516,7 +515,7 @@ fn attr_classifiers_and_url_srcset_sanitizers() {
 }
 
 #[test]
-fn render_to_string_sanitizes_dangerous_attrs_and_html_node_allowlist() {
+fn render_to_string_sanitizes_dangerous_attrs() {
   let tree = fragment([
     h("a").attr("href", "javascript:alert(1)").attr("onclick", "alert(1)").attr("ONERROR", "alert(2)").attr("srcdoc", "<script>evil()</script>").attr("class", "link").text("click"),
     h("img").attr("src", "vbscript:msgbox(1)").attr("srcset", "javascript:alert(1) 1x, https://cdn.example.com/ok.png 2x, data:text/html,<svg/> 3x"),
@@ -542,7 +541,10 @@ fn render_to_string_sanitizes_dangerous_attrs_and_html_node_allowlist() {
   ] {
     assert!(rendered.contains(expected), "missing {expected}");
   }
+}
 
+#[test]
+fn html_node_allowlist_drops_forbidden_tags_and_neutralizes_urls() {
   // HtmlNode allowlist, case normalization, drop tags, and dangerous URL neutralization
   let nodes = FragmentResponse {
     slot_id: 1,
