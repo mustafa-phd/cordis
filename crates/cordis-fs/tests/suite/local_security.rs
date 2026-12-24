@@ -1649,7 +1649,9 @@ async fn local_fs_root_cache_o1_lru_eviction_and_invalidation() {
 
 #[tokio::test]
 async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() {
-  use cordis_fs::{read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_string_async, read_bounded_string_display};
+  use cordis_fs::{
+    read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_bytes_nofollow, read_bounded_string_async, read_bounded_string_display, read_bounded_string_nofollow,
+  };
   use std::io::ErrorKind;
 
   let (dir, outside) = (TempDir::new("bounded-read-sec"), TempDir::new("bounded-read-out"));
@@ -1697,6 +1699,18 @@ async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() 
   let async_err = tokio::time::timeout(dl, read_bounded_bytes_async(&fifo, 64)).await.expect("async read_bounded_bytes_async hung on FIFO").unwrap_err();
   assert_eq!(async_err.kind(), ErrorKind::InvalidInput);
   assert!(async_err.to_string().contains("not a regular file"), "got: {async_err}");
+
+  let fifo_nofollow_bytes = fifo.clone();
+  let nofollow_bytes_err =
+    tokio::time::timeout(dl, tokio::task::spawn_blocking(move || read_bounded_bytes_nofollow(&fifo_nofollow_bytes, 64))).await.expect("read_bounded_bytes_nofollow hung on FIFO").unwrap().unwrap_err();
+  assert_eq!(nofollow_bytes_err.kind(), ErrorKind::InvalidInput);
+  assert!(nofollow_bytes_err.to_string().contains("not a regular file"), "got: {nofollow_bytes_err}");
+
+  let fifo_nofollow_str = fifo.clone();
+  let nofollow_str_err =
+    tokio::time::timeout(dl, tokio::task::spawn_blocking(move || read_bounded_string_nofollow(&fifo_nofollow_str, 64))).await.expect("read_bounded_string_nofollow hung on FIFO").unwrap().unwrap_err();
+  assert_eq!(nofollow_str_err.kind(), ErrorKind::InvalidInput);
+  assert!(nofollow_str_err.to_string().contains("not a regular file"), "got: {nofollow_str_err}");
 }
 
 #[tokio::test]

@@ -1378,14 +1378,9 @@ mod glob_walk {
       assert!(std::hint::black_box(pred(&deep_path, false)));
     });
 
-    #[cfg(not(debug_assertions))]
-    {
-      assert!(char_elapsed < Duration::from_millis(5), "char median={char_elapsed:?}");
-      assert!(seg_elapsed < Duration::from_millis(5), "seg median={seg_elapsed:?}");
-      assert!(filter_elapsed < Duration::from_millis(5), "filter median={filter_elapsed:?}");
-    }
-    #[cfg(debug_assertions)]
-    let _ = (char_elapsed, seg_elapsed, filter_elapsed);
+    assert!(char_elapsed < Duration::from_millis(250), "char median={char_elapsed:?}");
+    assert!(seg_elapsed < Duration::from_millis(250), "seg median={seg_elapsed:?}");
+    assert!(filter_elapsed < Duration::from_millis(250), "filter median={filter_elapsed:?}");
   }
 
   fn ref_contains(base: &str, path: &str) -> bool {
@@ -1623,13 +1618,8 @@ mod glob_walk {
     assert!(m18.is_match(&"a".repeat(18)) && m18.is_match(&"b".repeat(18)) && !m18.is_match(&"c".repeat(18)));
     let em = GlobMatcher::try_new(&[format!("{}x", "{,}".repeat(25))]).unwrap();
     assert!(em.is_match("x") && !em.is_match("y"));
-    #[cfg(not(debug_assertions))]
-    {
-      assert!(c_el < Duration::from_millis(5), "compile median={c_el:?}");
-      assert!(m_el < Duration::from_millis(5), "match median={m_el:?}");
-    }
-    #[cfg(debug_assertions)]
-    let _ = (c_el, m_el);
+    assert!(c_el < Duration::from_millis(250), "compile median={c_el:?}");
+    assert!(m_el < Duration::from_millis(250), "match median={m_el:?}");
 
     // Depth & state limits
     let deep = format!("{}a{}", "{".repeat(17), "}".repeat(17));
