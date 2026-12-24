@@ -1040,4 +1040,35 @@ mod native {
     let svc_out = SharedBuf::read_utf8(&svc_buf);
     assert!(!svc_out.contains("{}\n"));
   }
+
+  #[test]
+  fn e2e_unicode_bidi_and_line_separator_sanitization() {
+    const FORBIDDEN: [char; 15] =
+      ['\u{0085}', '\u{061C}', '\u{200E}', '\u{200F}', '\u{2028}', '\u{2029}', '\u{202A}', '\u{202B}', '\u{202C}', '\u{202D}', '\u{202E}', '\u{2066}', '\u{2067}', '\u{2068}', '\u{2069}'];
+
+    let dir = TempDirGuard::new("bidi-line-sep");
+    let pretty_file = dir.join("bidi.log");
+    let (pretty_writer, console_buf) = SharedBuf::pair();
+    let svc = service_clean();
+    svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), pretty_writer)));
+    svc.register_exporter(Arc::new(FileExporter::new(FileExporterConfig::new(&pretty_file)).unwrap()));
+
+    let logger = svc.logger("svc\u{2028}[E]\u{202E}spoof\u{0085}end").child([("k\u{2029}\u{200E}\u{200F}".to_owned(), LogValue::from("v\u{061C}\u{202A}\u{202B}\u{202C}\u{202D}"))]);
+    logger.info_fields(vec!["msg\u{2066}iso\u{2067}\u{2068}\u{2069}café\t日本語".into(), "plain-ascii-123".into()], [("f\u{202E}key", LogValue::from("val\u{2028}forged\u{2029}line"))]);
+    svc.flush();
+
+    let console_out = SharedBuf::read_utf8(&console_buf);
+    let file_out = std::fs::read_to_string(&pretty_file).unwrap();
+    assert_eq!(console_out, file_out);
+    assert_eq!(file_out.lines().count(), 1);
+
+    let line = file_out.trim_end_matches('\n');
+    for ch in FORBIDDEN {
+      assert!(!line.contains(ch), "raw forbidden char U+{:04X} leaked into log line: {line:?}", ch as u32);
+      let escaped = format!("\\u{{{:04x}}}", ch as u32);
+      assert!(line.contains(&escaped), "expected escape {escaped} in log line: {line:?}");
+    }
+    assert!(line.contains("café\t日本語"), "normal UTF-8 and tab must remain intact: {line:?}");
+    assert!(line.contains("plain-ascii-123"), "plain ASCII must remain intact: {line:?}");
+  }
 }

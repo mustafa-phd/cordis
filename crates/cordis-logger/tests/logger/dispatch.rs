@@ -516,6 +516,119 @@ fn concurrent_dispatch_dynamic_registry_and_runtime_reloads_are_consistent() {
   assert_eq!((explicit_sink.len(), debug_sink.len()), (before_exp, before_dbg + 1));
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn concurrent_is_enabled_dispatch_replay_and_level_reload_under_contention() {
+  use std::sync::Barrier;
+  use std::sync::atomic::AtomicBool;
+
+  use cordis_logger::ConsoleExporter;
+
+  use crate::common::SharedBuf;
+
+  let svc = service_clean();
+  svc.set_buffer_size(64);
+  let rec = rec_exporter(LoggerLevel::Error);
+  let (writer, console_buf) = SharedBuf::pair();
+  let console = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), writer));
+  svc.register_exporter(rec.clone());
+  let console_id = svc.register_exporter(console);
+
+  let (writers, per_writer, replayers) = (6usize, 300usize, 2usize);
+  let barrier = Arc::new(Barrier::new(writers + replayers + 1));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut writer_handles = Vec::with_capacity(writers);
+
+  for tid in 0..writers {
+    let (svc, b) = (svc.clone(), Arc::clone(&barrier));
+    writer_handles.push(std::thread::spawn(move || {
+      let log = svc.logger(format!("hot:{tid}")).child([("tid".to_owned(), LogValue::from(tid))]);
+      b.wait();
+      for i in 0..per_writer {
+        assert!(!log.is_enabled(LoggerLevel::Off.as_u8()));
+        assert!(log.is_enabled(LoggerLevel::Error.as_u8()));
+        let _ = log.is_enabled(LoggerLevel::Debug.as_u8());
+        log.error(vec![LogValue::from("e"), LogValue::from(i)]);
+        if log.is_enabled(LoggerLevel::Info.as_u8()) {
+          log.info_fields(vec![LogValue::from("i")], [("seq", LogValue::from(i))]);
+        }
+        log.debug(vec![LogValue::from("d"), LogValue::from(i)]);
+      }
+    }));
+  }
+
+  let mut aux_handles = Vec::with_capacity(replayers + 1);
+  for _ in 0..replayers {
+    let (svc, b, done) = (svc.clone(), Arc::clone(&barrier), Arc::clone(&done));
+    aux_handles.push(std::thread::spawn(move || {
+      b.wait();
+      while !done.load(Ordering::Acquire) {
+        let snap = svc.buffer_snapshot();
+        assert_ordered_sn(&snap);
+        for m in &snap {
+          assert!(m.name.starts_with("hot:"), "corrupted logger name in replay: {:?}", m.name);
+          assert!(!m.args.is_empty(), "corrupted empty args in replay");
+        }
+      }
+    }));
+  }
+
+  {
+    let (svc, b, done) = (svc.clone(), Arc::clone(&barrier), Arc::clone(&done));
+    let f_info = LogLevelFilter::parse_strict("info").unwrap();
+    let f_debug = LogLevelFilter::parse_strict("debug").unwrap();
+    let f_targeted = LogLevelFilter::parse_strict("error,hot:0=trace,hot:1=info").unwrap();
+    aux_handles.push(std::thread::spawn(move || {
+      b.wait();
+      let mut step = 0usize;
+      while !done.load(Ordering::Acquire) {
+        match step % 4 {
+          0 => svc.set_level_filter(Some(f_info.clone())),
+          1 => svc.set_level_filter(Some(f_debug.clone())),
+          2 => svc.set_level_filter(Some(f_targeted.clone())),
+          _ => svc.set_level_filter(None),
+        }
+        svc.set_buffer_size(match step % 4 {
+          0 => 0,
+          1 => 16,
+          2 => 64,
+          _ => 128,
+        });
+        assert!(svc.update_exporter_config(console_id, |c| {
+          if step.is_multiple_of(2) {
+            c.levels = None;
+          } else {
+            c.set_level_filter(&f_info);
+          }
+        }));
+        step = step.wrapping_add(1);
+      }
+      svc.set_buffer_size(64);
+      svc.set_level_filter(None);
+    }));
+  }
+
+  for h in writer_handles {
+    h.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  for h in aux_handles {
+    h.join().unwrap();
+  }
+
+  svc.flush();
+  assert_eq!(rec.len(), writers * per_writer);
+  let snap = svc.buffer_snapshot();
+  assert!(snap.len() <= 64);
+  assert_ordered_sn(&snap);
+
+  let rendered = SharedBuf::read_utf8(&console_buf);
+  assert!(!rendered.is_empty());
+  for line in rendered.lines() {
+    assert!(line.starts_with('[') && line.contains(" hot:"), "corrupted console line: {line:?}");
+  }
+}
+
 #[test]
 fn disabled_ring_buffer_off_short_circuit_and_snapshot_isolation() {
   // Ring buffer disabled with no exporters: is_enabled is false, seq does not advance, snapshot empty.

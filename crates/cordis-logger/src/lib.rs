@@ -2,12 +2,12 @@
 #![forbid(unsafe_code)]
 
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 #[cfg(not(target_arch = "wasm32"))]
 use std::sync::atomic::AtomicBool;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use cordis_core::lock::{lock, read, write};
 use serde::{Deserialize, Serialize};
@@ -410,9 +410,108 @@ impl ErrorSlot {
   }
 }
 
+const FAST_DYNAMIC: u16 = u16::MAX;
+const SNAPSHOT_CACHE_SLOTS: usize = 4;
+#[cfg(target_arch = "wasm32")]
+const RING_SHARDS: usize = 1;
+#[cfg(not(target_arch = "wasm32"))]
+const RING_SHARDS: usize = 32;
+
+static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
+
+type SnapshotCacheEntry = (u64, u64, Weak<DispatchSnapshot>);
+type RingShard = Mutex<Vec<Option<Arc<Message>>>>;
+
+thread_local! {
+  static SNAPSHOT_CACHE: RefCell<[SnapshotCacheEntry; SNAPSHOT_CACHE_SLOTS]> =
+    const { RefCell::new([(0, 0, Weak::new()), (0, 0, Weak::new()), (0, 0, Weak::new()), (0, 0, Weak::new())]) };
+}
+
+struct RingBuffer {
+  capacity: usize,
+  shards: Box<[RingShard]>,
+}
+impl RingBuffer {
+  fn new(capacity: usize) -> Self {
+    let shard_count = capacity.min(RING_SHARDS);
+    let shards = (0..shard_count).map(|_| Mutex::new(Vec::new())).collect::<Vec<_>>().into_boxed_slice();
+    Self { capacity, shards }
+  }
+  fn push(&self, msg: Arc<Message>) {
+    let slot = (msg.sn % (self.capacity as u64)) as usize;
+    let shard_count = self.shards.len();
+    let shard_idx = slot % shard_count;
+    let local_idx = slot / shard_count;
+    let mut vec = lock(&self.shards[shard_idx]);
+    if local_idx >= vec.len() {
+      vec.resize(local_idx + 1, None);
+    }
+    if vec[local_idx].as_ref().is_none_or(|cur| msg.sn > cur.sn) {
+      vec[local_idx] = Some(msg);
+    }
+  }
+  fn collect_sorted(&self) -> Vec<Arc<Message>> {
+    let mut out = Vec::new();
+    for shard in &self.shards {
+      let vec = lock(shard);
+      out.extend(vec.iter().flatten().cloned());
+    }
+    out.sort_unstable_by_key(|m| m.sn);
+    out
+  }
+  fn snapshot(&self) -> Vec<Message> {
+    self.collect_sorted().into_iter().map(|m| (*m).clone()).collect()
+  }
+}
+
 struct DispatchSnapshot {
   exporters: Vec<Arc<Entry>>,
   env_filter: Option<LogLevelFilter>,
+  ring: Option<Arc<RingBuffer>>,
+}
+
+fn compute_fast_level(snap: &DispatchSnapshot) -> u16 {
+  let env_uniform = match &snap.env_filter {
+    None => Some(None),
+    Some(f) if f.targets.is_empty() => Some(f.default_level),
+    Some(_) => None,
+  };
+  if snap.exporters.is_empty() {
+    if snap.ring.is_none() {
+      return u16::from(LoggerLevel::Off.as_u8());
+    }
+    return match env_uniform {
+      Some(d) => u16::from(d.unwrap_or(LoggerLevel::Info.as_u8())),
+      None => FAST_DYNAMIC,
+    };
+  }
+  let mut max_enabled: Option<u8> = None;
+  for e in &snap.exporters {
+    let t = match &e.cfg.levels {
+      None => match env_uniform {
+        Some(d) => d.unwrap_or(LoggerLevel::Info.as_u8()),
+        None => return FAST_DYNAMIC,
+      },
+      Some(m) => {
+        if m.is_empty() {
+          match env_uniform {
+            Some(d) => d.unwrap_or(LoggerLevel::Info.as_u8()),
+            None => return FAST_DYNAMIC,
+          }
+        } else if m.len() == 1
+          && let Some(&d) = m.get("default")
+        {
+          d
+        } else {
+          return FAST_DYNAMIC;
+        }
+      }
+    };
+    if t != LoggerLevel::Off.as_u8() {
+      max_enabled = Some(max_enabled.map_or(t, |cur| cur.max(t)));
+    }
+  }
+  u16::from(max_enabled.unwrap_or(LoggerLevel::Off.as_u8()))
 }
 
 struct Registry {
@@ -422,12 +521,20 @@ struct Registry {
 }
 
 struct ServiceInner {
+  id: u64,
+  epoch: AtomicU64,
+  fast_level: AtomicU16,
   reg: RwLock<Registry>,
-  ring: Mutex<(usize, VecDeque<Arc<Message>>)>,
-  ring_capacity: AtomicUsize,
   empty_bindings: BindingsArc,
   logger_name: Arc<str>,
   seq: AtomicU64,
+}
+
+fn publish_snapshot(inner: &ServiceInner, reg: &mut Registry, snapshot: Arc<DispatchSnapshot>) {
+  let fast = compute_fast_level(&snapshot);
+  reg.snapshot = snapshot;
+  inner.fast_level.store(fast, Ordering::Release);
+  inner.epoch.fetch_add(1, Ordering::Release);
 }
 
 #[derive(Clone)]
@@ -446,12 +553,15 @@ impl LoggerService {
     #[cfg(target_arch = "wasm32")]
     let env_filter = None;
     let console = Entry::new(1, Arc::new(ConsoleExporter::new()), ExporterConfig::default());
-    let snapshot = Arc::new(DispatchSnapshot { exporters: vec![console], env_filter });
+    let ring = Some(Arc::new(RingBuffer::new(DEFAULT_BUFFER_SIZE)));
+    let snapshot = Arc::new(DispatchSnapshot { exporters: vec![console], env_filter, ring });
+    let fast_level = compute_fast_level(&snapshot);
     Self {
       inner: Arc::new(ServiceInner {
+        id: NEXT_SERVICE_ID.fetch_add(1, Ordering::Relaxed),
+        epoch: AtomicU64::new(1),
+        fast_level: AtomicU16::new(fast_level),
         reg: RwLock::new(Registry { next_id: 1, console_id: Some(1), snapshot }),
-        ring: Mutex::new((DEFAULT_BUFFER_SIZE, VecDeque::new())),
-        ring_capacity: AtomicUsize::new(DEFAULT_BUFFER_SIZE),
         empty_bindings: Arc::new(BTreeMap::new()),
         logger_name: Arc::from("logger"),
         seq: AtomicU64::new(0),
@@ -459,13 +569,36 @@ impl LoggerService {
     }
   }
   fn snapshot(&self) -> Arc<DispatchSnapshot> {
-    Arc::clone(&read(&self.inner.reg).snapshot)
+    let epoch = self.inner.epoch.load(Ordering::Acquire);
+    let id = self.inner.id;
+    if let Some(snap) = SNAPSHOT_CACHE.with(|cell| cell.try_borrow().ok().and_then(|cache| cache.iter().find(|(cid, ce, _)| *cid == id && *ce == epoch).and_then(|(_, _, weak)| weak.upgrade()))) {
+      return snap;
+    }
+    let (snap, loaded_epoch) = {
+      let reg = read(&self.inner.reg);
+      let snap = Arc::clone(&reg.snapshot);
+      let loaded_epoch = self.inner.epoch.load(Ordering::Acquire);
+      (snap, loaded_epoch)
+    };
+    SNAPSHOT_CACHE.with(|cell| {
+      if let Ok(mut cache) = cell.try_borrow_mut() {
+        let entry = (id, loaded_epoch, Arc::downgrade(&snap));
+        if let Some(slot) = cache.iter_mut().find(|(cid, _, _)| *cid == id) {
+          *slot = entry;
+        } else if let Some(slot) = cache.iter_mut().find(|(cid, _, w)| *cid == 0 || w.strong_count() == 0) {
+          *slot = entry;
+        } else {
+          cache[(id as usize) % SNAPSHOT_CACHE_SLOTS] = entry;
+        }
+      }
+    });
+    snap
   }
   pub fn console_exporter_id(&self) -> Option<u64> {
     read(&self.inner.reg).console_id
   }
   pub fn has_external_exporter(&self) -> bool {
-    !read(&self.inner.reg).snapshot.exporters.is_empty()
+    !self.snapshot().exporters.is_empty()
   }
   pub fn sequence_number(&self) -> u64 {
     self.inner.seq.load(Ordering::Acquire)
@@ -477,7 +610,8 @@ impl LoggerService {
     let id = reg.next_id;
     let mut exporters = reg.snapshot.exporters.clone();
     exporters.push(Entry::new(id, exp, cfg));
-    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    let snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone(), ring: reg.snapshot.ring.clone() });
+    publish_snapshot(&self.inner, &mut reg, snapshot);
     id
   }
   pub fn register_exporter_scoped(&self, ctx: &cordis_core::Context, exp: Arc<dyn Exporter>) -> Result<cordis_core::Disposable, cordis_core::CoreError> {
@@ -504,7 +638,8 @@ impl LoggerService {
     if reg.console_id == Some(id) {
       reg.console_id = None;
     }
-    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    let snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone(), ring: reg.snapshot.ring.clone() });
+    publish_snapshot(&self.inner, &mut reg, snapshot);
     true
   }
   pub fn refresh_env_log_filter_from<F: Fn(&str) -> Option<String>>(&self, get_var: F) {
@@ -512,10 +647,11 @@ impl LoggerService {
   }
   pub fn set_level_filter(&self, filter: Option<LogLevelFilter>) {
     let mut reg = write(&self.inner.reg);
-    reg.snapshot = Arc::new(DispatchSnapshot { exporters: reg.snapshot.exporters.clone(), env_filter: filter });
+    let snapshot = Arc::new(DispatchSnapshot { exporters: reg.snapshot.exporters.clone(), env_filter: filter, ring: reg.snapshot.ring.clone() });
+    publish_snapshot(&self.inner, &mut reg, snapshot);
   }
   pub fn level_filter(&self) -> Option<LogLevelFilter> {
-    read(&self.inner.reg).snapshot.env_filter.clone()
+    self.snapshot().env_filter.clone()
   }
   pub fn update_exporter_config(&self, id: u64, f: impl FnOnce(&mut ExporterConfig)) -> bool {
     let mut reg = write(&self.inner.reg);
@@ -527,21 +663,33 @@ impl LoggerService {
     let mut cfg = slot.cfg.clone();
     f(&mut cfg);
     exporters[idx] = Arc::new(Entry { id: slot.id, exp: Arc::clone(&slot.exp), cfg, state: Arc::clone(&slot.state) });
-    reg.snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone() });
+    let snapshot = Arc::new(DispatchSnapshot { exporters, env_filter: reg.snapshot.env_filter.clone(), ring: reg.snapshot.ring.clone() });
+    publish_snapshot(&self.inner, &mut reg, snapshot);
     true
   }
   pub fn set_buffer_size(&self, capacity: usize) {
-    let mut ring = lock(&self.inner.ring);
-    ring.0 = capacity;
-    let excess = ring.1.len().saturating_sub(capacity);
-    ring.1.drain(..excess);
-    self.inner.ring_capacity.store(capacity, Ordering::Release);
+    let mut reg = write(&self.inner.reg);
+    let current_cap = reg.snapshot.ring.as_ref().map_or(0, |r| r.capacity);
+    if current_cap == capacity {
+      return;
+    }
+    let ring = (capacity > 0).then(|| {
+      let next = RingBuffer::new(capacity);
+      if let Some(old) = &reg.snapshot.ring {
+        let existing = old.collect_sorted();
+        let skip = existing.len().saturating_sub(capacity);
+        for msg in existing.into_iter().skip(skip) {
+          next.push(msg);
+        }
+      }
+      Arc::new(next)
+    });
+    let snapshot = Arc::new(DispatchSnapshot { exporters: reg.snapshot.exporters.clone(), env_filter: reg.snapshot.env_filter.clone(), ring });
+    publish_snapshot(&self.inner, &mut reg, snapshot);
   }
   pub fn buffer_snapshot(&self) -> Vec<Message> {
-    if self.inner.ring_capacity.load(Ordering::Acquire) == 0 {
-      return Vec::new();
-    }
-    lock(&self.inner.ring).1.iter().map(|m| (**m).clone()).collect()
+    let snap = self.snapshot();
+    snap.ring.as_ref().map_or_else(Vec::new, |r| r.snapshot())
   }
   pub fn flush(&self) {
     let snap = self.snapshot();
@@ -558,11 +706,17 @@ impl LoggerService {
     if level == LoggerLevel::Off.as_u8() {
       return false;
     }
-    let reg = read(&self.inner.reg);
-    let snap = &reg.snapshot;
+    if level_override.is_none() {
+      let fast = self.inner.fast_level.load(Ordering::Acquire);
+      if fast != FAST_DYNAMIC {
+        let eff = fast as u8;
+        return eff != LoggerLevel::Off.as_u8() && level <= eff;
+      }
+    }
+    let snap = self.snapshot();
     let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
     if snap.exporters.is_empty() {
-      if self.inner.ring_capacity.load(Ordering::Acquire) == 0 {
+      if snap.ring.is_none() {
         return false;
       }
       let eff = fb.unwrap_or(LoggerLevel::Info.as_u8());
@@ -579,9 +733,17 @@ impl LoggerService {
     if level == LoggerLevel::Off.as_u8() {
       return;
     }
+    if level_override.is_none() {
+      let fast = self.inner.fast_level.load(Ordering::Acquire);
+      if fast != FAST_DYNAMIC {
+        let eff = fast as u8;
+        if eff == LoggerLevel::Off.as_u8() || level > eff {
+          return;
+        }
+      }
+    }
     let snap = self.snapshot();
-    let ring_enabled = self.inner.ring_capacity.load(Ordering::Acquire) > 0;
-    if snap.exporters.is_empty() && !ring_enabled {
+    if snap.exporters.is_empty() && snap.ring.is_none() {
       return;
     }
     let fb = snap.env_filter.as_ref().and_then(|f| f.effective_level(name)).or(level_override);
@@ -626,25 +788,16 @@ impl LoggerService {
         _ => {}
       }
     }
-    if snap.exporters.is_empty() && ring_enabled {
+    if snap.exporters.is_empty() && snap.ring.is_some() {
       let eff = fb.unwrap_or(LoggerLevel::Info.as_u8());
       if eff != LoggerLevel::Off.as_u8() && eff >= level {
         let _ = msg.get_or_insert_with(&mut make_msg);
       }
     }
     if let Some(m) = msg
-      && self.inner.ring_capacity.load(Ordering::Acquire) > 0
+      && let Some(ring) = &snap.ring
     {
-      let mut ring = lock(&self.inner.ring);
-      if ring.0 > 0 {
-        let pos = if ring.1.back().is_none_or(|last| m.sn >= last.sn) { ring.1.len() } else { ring.1.partition_point(|x| x.sn < m.sn) };
-        if ring.1.len() < ring.0 {
-          ring.1.insert(pos, m);
-        } else if pos > 0 {
-          ring.1.pop_front();
-          ring.1.insert(pos - 1, m);
-        }
-      }
+      ring.push(m);
     }
     for err in failures {
       self.dispatch((LoggerType::Error, 0, true), &self.inner.logger_name, &self.inner.logger_name, None, vec![LogValue::String(err)], &mut || Arc::clone(&self.inner.empty_bindings));
@@ -716,19 +869,33 @@ impl Logger {
   );
 }
 
+fn needs_log_escape(c: char) -> bool {
+  (c.is_control() && c != '\t') || matches!(c, '\u{0085}' | '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{2028}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
 fn push_sanitized(out: &mut impl fmt::Write, input: &str) {
-  if !input.chars().any(|c| c.is_control() && c != '\t') {
+  if input.bytes().all(|b| (0x20..0x7f).contains(&b) || b == b'\t') {
     let _ = out.write_str(input);
     return;
   }
-  for ch in input.chars() {
+  let mut clean_start = 0;
+  for (idx, ch) in input.char_indices() {
+    if !needs_log_escape(ch) {
+      continue;
+    }
+    if idx > clean_start {
+      let _ = out.write_str(&input[clean_start..idx]);
+    }
     let _ = match ch {
       '\n' => out.write_str("\\n"),
       '\r' => out.write_str("\\r"),
       '\x1b' => out.write_str("\\x1b"),
-      c if c.is_control() && c != '\t' => write!(out, "\\u{{{:04x}}}", c as u32),
-      c => out.write_char(c),
+      c => write!(out, "\\u{{{:04x}}}", c as u32),
     };
+    clean_start = idx + ch.len_utf8();
+  }
+  if clean_start < input.len() {
+    let _ = out.write_str(&input[clean_start..]);
   }
 }
 
