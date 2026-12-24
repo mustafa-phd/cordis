@@ -1474,8 +1474,8 @@ async fn active_apply_nested_polling_and_panic_unwind_cleanup() {
       .with_name("nested-inner-dispose");
       let child = ctx.use_component(inner)?;
       let wait_child = std::pin::pin!(child.settle());
-      let timer = std::pin::pin!(cordis_core::sleep_ms(200));
-      let _ = futures_util::future::select(wait_child, timer).await;
+      let never = std::pin::pin!(futures_util::future::pending::<()>());
+      let _ = tokio::time::timeout(Duration::from_secs(2), futures_util::future::select(wait_child, never)).await.expect("nested child settle must complete without deadlock");
       nested_done_c.store(true, Ordering::SeqCst);
       Ok(EffectOutput::None)
     })
@@ -1488,8 +1488,14 @@ async fn active_apply_nested_polling_and_panic_unwind_cleanup() {
   // 2. Panic inside async apply must pop LOCAL_APPLY_STACK via DropGuard on unwind.
   let disposer_finished = Arc::new(AtomicBool::new(false));
   let disposer_finished_c = Arc::clone(&disposer_finished);
+  let disposer_entered = Arc::new(tokio::sync::Notify::new());
+  let disposer_entered_c = Arc::clone(&disposer_entered);
+  let release_disposer = Arc::new(tokio::sync::Notify::new());
+  let release_disposer_c = Arc::clone(&release_disposer);
   let parent_comp = Component::from_executor(Arc::new(move |ctx, _| {
     let disposer_finished_c = Arc::clone(&disposer_finished_c);
+    let disposer_entered_c = Arc::clone(&disposer_entered_c);
+    let release_disposer_c = Arc::clone(&release_disposer_c);
     Box::pin(async move {
       let panicker = Component::from_executor(Arc::new(|_c, _| {
         Box::pin(async move {
@@ -1503,7 +1509,8 @@ async fn active_apply_nested_polling_and_panic_unwind_cleanup() {
       assert_eq!(snap.state(), FiberState::Failed);
       Ok(EffectOutput::async_disposer(move || {
         Box::pin(async move {
-          cordis_core::sleep_ms(25).await;
+          disposer_entered_c.notify_one();
+          release_disposer_c.notified().await;
           disposer_finished_c.store(true, Ordering::SeqCst);
           Ok(())
         })
@@ -1515,9 +1522,16 @@ async fn active_apply_nested_polling_and_panic_unwind_cleanup() {
   let parent_fiber = root.use_component(parent_comp).unwrap();
   parent_fiber.await_active().await.unwrap();
 
+  let releaser = tokio::spawn(async move {
+    disposer_entered.notified().await;
+    tokio::task::yield_now().await;
+    release_disposer.notify_one();
+  });
+
   // If LOCAL_APPLY_STACK leaked the panicked child fiber, parent_fiber.dispose() on the same
   // thread would mistakenly skip wait_disposed() and return before disposer_finished becomes true.
-  parent_fiber.dispose().await.unwrap();
+  tokio::time::timeout(Duration::from_secs(2), parent_fiber.dispose()).await.expect("parent dispose must complete").unwrap();
+  releaser.await.unwrap();
   assert!(disposer_finished.load(Ordering::SeqCst));
   assert_eq!(parent_fiber.state(), FiberState::Disposed);
 }
@@ -1531,12 +1545,17 @@ async fn active_apply_multi_root_isolation_for_root_fibers() {
 
   let root_b_disposer_done = Arc::new(AtomicBool::new(false));
   let done_b = Arc::clone(&root_b_disposer_done);
+  let entered_b = Arc::new(tokio::sync::Notify::new());
+  let entered_b_c = Arc::clone(&entered_b);
+  let release_b = Arc::new(tokio::sync::Notify::new());
+  let release_b_c = Arc::clone(&release_b);
   let _eff_b = root_b
     .effect(
       move || {
         Ok(EffectOutput::async_disposer(move || {
           Box::pin(async move {
-            cordis_core::sleep_ms(20).await;
+            entered_b_c.notify_one();
+            release_b_c.notified().await;
             done_b.store(true, Ordering::SeqCst);
             Ok(())
           })
@@ -1545,6 +1564,12 @@ async fn active_apply_multi_root_isolation_for_root_fibers() {
       Some("root-b-async-effect"),
     )
     .unwrap();
+
+  let releaser_b = tokio::spawn(async move {
+    entered_b.notified().await;
+    tokio::task::yield_now().await;
+    release_b.notify_one();
+  });
 
   let root_b_for_apply = root_b.clone();
   let comp_a = Component::from_executor(Arc::new(move |_ctx_a, _| {
@@ -1559,7 +1584,8 @@ async fn active_apply_multi_root_isolation_for_root_fibers() {
   .with_name("root-a-disposes-root-b");
 
   let fiber_a = root_a.use_component(comp_a).unwrap();
-  fiber_a.await_active().await.unwrap();
+  tokio::time::timeout(Duration::from_secs(2), fiber_a.await_active()).await.expect("fiber_a must become active").unwrap();
+  releaser_b.await.unwrap();
   assert!(root_b_disposer_done.load(Ordering::SeqCst));
   assert_eq!(fiber_a.state(), FiberState::Active);
   assert_eq!(root_b.fiber().state(), FiberState::Active);
@@ -1816,79 +1842,67 @@ async fn bucket_map_dynamic_service_and_fiber_cache_scaling_stays_linear() {
     assert!(base.service::<SharedSvc>().is_err());
     assert!(iso_ctxs[count - 1].service::<SharedSvc>().is_err());
     fiber.dispose().await.unwrap();
+    assert_eq!(root.components().subscriber_bucket_count(), 0);
+    assert_eq!(root.components().provider_bucket_count(), 0);
     for d in disposables {
       d.dispose().await.unwrap();
     }
     elapsed
   }
 
+  fn median_ns(mut samples: Vec<f64>) -> f64 {
+    samples.sort_by(f64::total_cmp);
+    samples[samples.len() / 2]
+  }
+
   const SMALL: usize = 100;
   const LARGE: usize = 2_000;
+  const SAMPLES: usize = if cfg!(debug_assertions) { 3 } else { 5 };
+  const RATIO_LIMIT: f64 = if cfg!(debug_assertions) { 10.0 } else { 6.0 };
+  const FLOOR_NS: f64 = if cfg!(debug_assertions) { 25_000.0 } else { 2_000.0 };
 
-  #[cfg(debug_assertions)]
-  {
-    let cold_small_ctx = Context::new();
-    let _ = run_service_cycle(&cold_small_ctx, SMALL, "cold-s").await;
-    let cold_large_ctx = Context::new();
-    let _ = run_service_cycle(&cold_large_ctx, LARGE, "cold-l").await;
-    let _ = run_service_cycle(&cold_small_ctx, SMALL, "cold-s").await;
-    let _ = run_service_cycle(&cold_large_ctx, LARGE, "cold-l").await;
-    let _ = run_fiber_cache_cycle(SMALL).await;
-    let _ = run_fiber_cache_cycle(LARGE).await;
+  // Warm up allocator and runtime paths before sampling.
+  let _ = run_service_cycle(&Context::new(), SMALL, "warmup").await;
+
+  // Cold registration + lookup + disposal scaling (fresh context per sample).
+  let mut cold_small_samples = Vec::with_capacity(SAMPLES);
+  let mut cold_large_samples = Vec::with_capacity(SAMPLES);
+  for _ in 0..SAMPLES {
+    let s_ctx = Context::new();
+    cold_small_samples.push(run_service_cycle(&s_ctx, SMALL, "cold-s").await.as_nanos() as f64 / SMALL as f64);
+    let l_ctx = Context::new();
+    cold_large_samples.push(run_service_cycle(&l_ctx, LARGE, "cold-l").await.as_nanos() as f64 / LARGE as f64);
   }
+  let cold_small_ns = median_ns(cold_small_samples);
+  let cold_large_ns = median_ns(cold_large_samples);
+  assert!(cold_large_ns <= cold_small_ns * RATIO_LIMIT + FLOOR_NS, "cold service register+dispose per-op regressed quadratically: small={cold_small_ns:.1}ns/op, large={cold_large_ns:.1}ns/op");
 
-  #[cfg(not(debug_assertions))]
-  {
-    fn median_ns(mut samples: Vec<f64>) -> f64 {
-      samples.sort_by(f64::total_cmp);
-      samples[samples.len() / 2]
-    }
-
-    const SAMPLES: usize = 5;
-
-    // Warm up allocator and runtime paths before sampling.
-    let _ = run_service_cycle(&Context::new(), SMALL, "warmup").await;
-
-    // Cold registration + lookup + disposal scaling (fresh context per sample).
-    let mut cold_small_samples = Vec::with_capacity(SAMPLES);
-    let mut cold_large_samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-      let s_ctx = Context::new();
-      cold_small_samples.push(run_service_cycle(&s_ctx, SMALL, "cold-s").await.as_nanos() as f64 / SMALL as f64);
-      let l_ctx = Context::new();
-      cold_large_samples.push(run_service_cycle(&l_ctx, LARGE, "cold-l").await.as_nanos() as f64 / LARGE as f64);
-    }
-    let cold_small_ns = median_ns(cold_small_samples);
-    let cold_large_ns = median_ns(cold_large_samples);
-    assert!(cold_large_ns <= cold_small_ns * 6.0 + 2_000.0, "cold service register+dispose per-op regressed quadratically: small={cold_small_ns:.1}ns/op, large={cold_large_ns:.1}ns/op");
-
-    // Warm re-registration + disposal on already-interned names (also checks no resize thrash on remove/insert).
-    let warm_small_ctx = Context::new();
-    let _ = run_service_cycle(&warm_small_ctx, SMALL, "warm-s").await;
-    let warm_large_ctx = Context::new();
-    let _ = run_service_cycle(&warm_large_ctx, LARGE, "warm-l").await;
-    let mut warm_small_samples = Vec::with_capacity(SAMPLES);
-    let mut warm_large_samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-      warm_small_samples.push(run_service_cycle(&warm_small_ctx, SMALL, "warm-s").await.as_nanos() as f64 / SMALL as f64);
-      warm_large_samples.push(run_service_cycle(&warm_large_ctx, LARGE, "warm-l").await.as_nanos() as f64 / LARGE as f64);
-    }
-    let warm_small_ns = median_ns(warm_small_samples);
-    let warm_large_ns = median_ns(warm_large_samples);
-    assert!(warm_large_ns <= warm_small_ns * 6.0 + 2_000.0, "warm service register+dispose per-op regressed quadratically: small={warm_small_ns:.1}ns/op, large={warm_large_ns:.1}ns/op");
-
-    // Fiber service cache (both typed `entries` and `named` maps) scaling across cardinalities.
-    let _ = run_fiber_cache_cycle(SMALL).await;
-    let mut cache_small_samples = Vec::with_capacity(SAMPLES);
-    let mut cache_large_samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-      cache_small_samples.push(run_fiber_cache_cycle(SMALL).await.as_nanos() as f64 / SMALL as f64);
-      cache_large_samples.push(run_fiber_cache_cycle(LARGE).await.as_nanos() as f64 / LARGE as f64);
-    }
-    let cache_small_ns = median_ns(cache_small_samples);
-    let cache_large_ns = median_ns(cache_large_samples);
-    assert!(cache_large_ns <= cache_small_ns * 6.0 + 2_000.0, "fiber service cache population per-op regressed quadratically: small={cache_small_ns:.1}ns/op, large={cache_large_ns:.1}ns/op");
+  // Warm re-registration + disposal on already-interned names (also checks no resize thrash on remove/insert).
+  let warm_small_ctx = Context::new();
+  let _ = run_service_cycle(&warm_small_ctx, SMALL, "warm-s").await;
+  let warm_large_ctx = Context::new();
+  let _ = run_service_cycle(&warm_large_ctx, LARGE, "warm-l").await;
+  let mut warm_small_samples = Vec::with_capacity(SAMPLES);
+  let mut warm_large_samples = Vec::with_capacity(SAMPLES);
+  for _ in 0..SAMPLES {
+    warm_small_samples.push(run_service_cycle(&warm_small_ctx, SMALL, "warm-s").await.as_nanos() as f64 / SMALL as f64);
+    warm_large_samples.push(run_service_cycle(&warm_large_ctx, LARGE, "warm-l").await.as_nanos() as f64 / LARGE as f64);
   }
+  let warm_small_ns = median_ns(warm_small_samples);
+  let warm_large_ns = median_ns(warm_large_samples);
+  assert!(warm_large_ns <= warm_small_ns * RATIO_LIMIT + FLOOR_NS, "warm service register+dispose per-op regressed quadratically: small={warm_small_ns:.1}ns/op, large={warm_large_ns:.1}ns/op");
+
+  // Fiber service cache (both typed `entries` and `named` maps) scaling across cardinalities.
+  let _ = run_fiber_cache_cycle(SMALL).await;
+  let mut cache_small_samples = Vec::with_capacity(SAMPLES);
+  let mut cache_large_samples = Vec::with_capacity(SAMPLES);
+  for _ in 0..SAMPLES {
+    cache_small_samples.push(run_fiber_cache_cycle(SMALL).await.as_nanos() as f64 / SMALL as f64);
+    cache_large_samples.push(run_fiber_cache_cycle(LARGE).await.as_nanos() as f64 / LARGE as f64);
+  }
+  let cache_small_ns = median_ns(cache_small_samples);
+  let cache_large_ns = median_ns(cache_large_samples);
+  assert!(cache_large_ns <= cache_small_ns * RATIO_LIMIT + FLOOR_NS, "fiber service cache population per-op regressed quadratically: small={cache_small_ns:.1}ns/op, large={cache_large_ns:.1}ns/op");
 }
 
 #[tokio::test]
@@ -2560,4 +2574,142 @@ async fn typed_provide_service_and_unboxed_async_ergonomics() {
   consumer.dispose().await.unwrap();
   prov.dispose().await.unwrap();
   assert!(disposed_flag.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn synchronous_fiber_disposal_fast_path_completes_inline_and_scales() {
+  use std::task::{Context as TaskContext, Poll, Waker};
+
+  let root = Context::new();
+  let sync_disposed = Arc::new(AtomicUsize::new(0));
+
+  // 1. Structural check: an idle fiber with a synchronous disposer completes on the very first poll
+  //    without parking or spawning a driver task.
+  let sd = Arc::clone(&sync_disposed);
+  let single = root
+    .use_component(Component::new(move |_| {
+      let sd = Arc::clone(&sd);
+      Ok(EffectOutput::sync(move || {
+        sd.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }))
+    }))
+    .unwrap();
+  single.await_active().await.unwrap();
+  let mut fut = single.dispose();
+  let waker = Waker::noop();
+  let mut cx = TaskContext::from_waker(waker);
+  assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))), "idle fiber with only sync disposer must complete inline on first poll");
+  assert_eq!(single.state(), FiberState::Disposed);
+  assert_eq!(sync_disposed.load(Ordering::SeqCst), 1);
+
+  // 2. 500 synchronous fiber lifecycles complete cleanly with zero leaked watchers/providers/runtimes.
+  let t0 = std::time::Instant::now();
+  for i in 0..500usize {
+    let sd = Arc::clone(&sync_disposed);
+    let comp = Component::new(move |_| {
+      let sd = Arc::clone(&sd);
+      Ok(EffectOutput::sync(move || {
+        sd.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+      }))
+    })
+    .with_name(format!("SyncFastFiber{i}"));
+    let f = root.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+    f.dispose().await.unwrap();
+    assert_eq!(f.state(), FiberState::Disposed);
+  }
+  let elapsed_ms = t0.elapsed().as_secs_f64() * 1e3;
+  eprintln!("500 sync fiber lifecycles: {elapsed_ms:.3} ms");
+  assert_eq!(sync_disposed.load(Ordering::SeqCst), 501);
+  assert_eq!(root.components().len(), 0);
+  assert_eq!(root.components().subscriber_bucket_count(), 0);
+  assert_eq!(root.components().provider_bucket_count(), 0);
+}
+
+#[test]
+fn event_bus_concurrent_emit_and_remove_reclaims_idle_listeners() {
+  struct HotTopic;
+  impl EventKey for HotTopic {
+    const NAME: &'static str = "perf/hot-topic";
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+  struct ChurnTopic;
+  impl EventKey for ChurnTopic {
+    const NAME: &'static str = "perf/churn-topic";
+    type Mode = SyncMode;
+    type Payload = usize;
+    type Output = ();
+  }
+
+  let root = Context::new();
+  let hot_hits = Arc::new(AtomicUsize::new(0));
+  let hh = Arc::clone(&hot_hits);
+  let hot_disp = root
+    .on::<HotTopic, _>(
+      move |v| {
+        hh.fetch_add(*v, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let stop = Arc::new(AtomicBool::new(false));
+  let barrier = Arc::new(Barrier::new(4));
+  let mut handles = Vec::new();
+  for _ in 0..3 {
+    let r = root.clone();
+    let b = Arc::clone(&barrier);
+    let s = Arc::clone(&stop);
+    handles.push(std::thread::spawn(move || {
+      b.wait();
+      let mut n = 0usize;
+      while !s.load(Ordering::Acquire) {
+        r.emit::<HotTopic>(&1).unwrap();
+        n += 1;
+      }
+      n
+    }));
+  }
+
+  let churn_ctx = root.clone();
+  let b_churn = Arc::clone(&barrier);
+  let s_churn = Arc::clone(&stop);
+  let churn_handle = std::thread::spawn(move || {
+    b_churn.wait();
+    for i in 0..500usize {
+      let d = churn_ctx.on::<ChurnTopic, _>(move |_| Ok(()), EventOptions::default()).unwrap();
+      if i % 5 == 0 {
+        churn_ctx.emit::<ChurnTopic>(&i).unwrap();
+      }
+      d.dispose_sync().unwrap();
+    }
+    s_churn.store(true, Ordering::Release);
+  });
+
+  churn_handle.join().unwrap();
+  let total_emits: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+  assert!(total_emits > 0);
+  assert_eq!(hot_hits.load(Ordering::Relaxed), total_emits);
+
+  // Verify removing the last listener reclaims cached snapshots when idle.
+  let captured = Arc::new(vec![0u8; 64]);
+  let weak_captured = Arc::downgrade(&captured);
+  let d_cap = root
+    .on::<ChurnTopic, _>(
+      move |_| {
+        let _ = captured.len();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.emit::<ChurnTopic>(&1).unwrap();
+  hot_disp.dispose_sync().unwrap();
+  d_cap.dispose_sync().unwrap();
+  assert_eq!(weak_captured.strong_count(), 0, "idle EventBus must reclaim cached listener snapshots when last listener is removed");
 }

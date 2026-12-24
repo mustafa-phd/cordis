@@ -113,45 +113,41 @@ async fn context_derivation_deep_chains_scale_without_full_map_clones() {
   fn measure_derivation(count: usize) -> std::time::Duration {
     let root = Context::new();
     let start = std::time::Instant::now();
-    let mut ctx = root;
+    let mut ctx = root.clone();
     for i in 0..count {
       ctx = ctx.extend_with(format!("m-{i}"), i).isolate_named(format!("iso-{i}"), Some(RealmId::new())).intercept_named(format!("int-{i}"), i as u32);
     }
     let elapsed = start.elapsed();
-    // Spot-check first, middle, and last entries across all three persistent maps.
-    for idx in [0, count / 2, count - 1] {
+    // Spot-check first, quarter, middle, three-quarters, and last entries across all three persistent maps,
+    // and confirm parent root remains untouched.
+    for idx in [0, count / 4, count / 2, (count * 3) / 4, count - 1] {
       assert_eq!(ctx.meta::<usize>(&format!("m-{idx}")).as_deref(), Some(&idx));
       assert_ne!(ctx.realm_of(&format!("iso-{idx}")), Some(RealmId::SHARED));
+      assert_eq!(root.meta::<usize>(&format!("m-{idx}")), None);
+      assert_eq!(root.realm_of(&format!("iso-{idx}")), Some(RealmId::SHARED));
     }
     elapsed
   }
 
   const SMALL: usize = 100;
   const LARGE: usize = 2_000;
+  const SAMPLES: usize = if cfg!(debug_assertions) { 3 } else { 5 };
+  const RATIO_LIMIT: f64 = if cfg!(debug_assertions) { 10.0 } else { 6.0 };
+  const FLOOR_NS: f64 = if cfg!(debug_assertions) { 25_000.0 } else { 4_000.0 };
 
-  #[cfg(debug_assertions)]
-  {
-    let _ = measure_derivation(SMALL);
-    let _ = measure_derivation(LARGE);
+  let _ = measure_derivation(SMALL);
+  let _ = measure_derivation(LARGE);
+  let mut small_samples = Vec::with_capacity(SAMPLES);
+  let mut large_samples = Vec::with_capacity(SAMPLES);
+  for _ in 0..SAMPLES {
+    small_samples.push(measure_derivation(SMALL).as_nanos() as f64 / SMALL as f64);
+    large_samples.push(measure_derivation(LARGE).as_nanos() as f64 / LARGE as f64);
   }
-
-  #[cfg(not(debug_assertions))]
-  {
-    const SAMPLES: usize = 5;
-    let _ = measure_derivation(SMALL);
-    let _ = measure_derivation(LARGE);
-    let mut small_samples = Vec::with_capacity(SAMPLES);
-    let mut large_samples = Vec::with_capacity(SAMPLES);
-    for _ in 0..SAMPLES {
-      small_samples.push(measure_derivation(SMALL).as_nanos() as f64 / SMALL as f64);
-      large_samples.push(measure_derivation(LARGE).as_nanos() as f64 / LARGE as f64);
-    }
-    small_samples.sort_by(f64::total_cmp);
-    large_samples.sort_by(f64::total_cmp);
-    let small_ns = small_samples[SAMPLES / 2];
-    let large_ns = large_samples[SAMPLES / 2];
-    assert!(large_ns <= small_ns * 6.0 + 4_000.0, "context derivation regressed quadratically: small={small_ns:.1}ns/op, large={large_ns:.1}ns/op");
-  }
+  small_samples.sort_by(f64::total_cmp);
+  large_samples.sort_by(f64::total_cmp);
+  let small_ns = small_samples[SAMPLES / 2];
+  let large_ns = large_samples[SAMPLES / 2];
+  assert!(large_ns <= small_ns * RATIO_LIMIT + FLOOR_NS, "context derivation regressed quadratically: small={small_ns:.1}ns/op, large={large_ns:.1}ns/op");
 }
 
 #[tokio::test]
