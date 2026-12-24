@@ -485,18 +485,34 @@ fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
   for i in 0..20 {
     cache.compile_and_insert(format!("u_{i}.cordis"), "<p>unrelated</p>").unwrap();
   }
+  // Evict/remove a subset of waiting parents and ensure cleanup does not break remaining waiters
+  for i in 0..10 {
+    cache.remove_path(format!("p_{i}.cordis"));
+  }
   // Now insert shared.cordis: all live waiting parents referencing ./shared.cordis must reattach
   cache.compile_and_insert("shared.cordis", "<span>v1</span>").unwrap();
   let (_, affected) = cache.reload_source("shared.cordis", "<span>v2</span>").unwrap();
   assert!(affected.len() > 50, "expected waiting parents to reattach to shared.cordis, got {}", affected.len());
+  // Re-inserting another pruned dep (m_50_0.cordis) after shared.cordis also reattaches cleanly
+  cache.compile_and_insert("p_extra.cordis", "---\nimport Late from './late_dep.cordis'\n---\n<Late />").unwrap();
+  for i in 0..300 {
+    cache.intern_path(format!("evict_noise_{i}.cordis"));
+  }
+  cache.compile_and_insert("late_dep.cordis", "<b>v1</b>").unwrap();
+  let (_, late_aff) = cache.reload_source("late_dep.cordis", "<b>v2</b>").unwrap();
+  assert!(late_aff.len() >= 2, "pruned parent must reattach when late_dep.cordis is bound");
 
-  // 2. Consistent RwLock read snapshots: concurrent writer atomically updates root + child under one write lock;
+  // 2. Consistent lock-free ArcSwap read snapshots: concurrent writer atomically updates root + child under one write lock;
   //    readers must NEVER observe a torn (root vK, child vJ) pair with K != J.
-  let svc = Arc::new(TemplateService::with_config(TemplateConfig { render_options: RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled), ..Default::default() }));
+  let svc =
+    Arc::new(TemplateService::with_config(TemplateConfig { render_options: RenderOptions::new().with_nonce_policy(cordis_ssr::NoncePolicy::Disabled), max_scoped_per_shard: 4, ..Default::default() }));
   svc.register_template("child.cordis", "<span>v0</span>").unwrap();
   svc.register_template("root.cordis", "---\nimport Child from './child.cordis'\n---\n<div data-v=\"v0\"><Child /></div>").unwrap();
+  for i in 0..8 {
+    svc.register_template(format!("ns{i}/page.cordis"), &format!("<p>ns{i}-v0</p>")).unwrap();
+  }
 
-  let start = Arc::new(std::sync::Barrier::new(5));
+  let start = Arc::new(std::sync::Barrier::new(6));
   let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
   let mut readers = Vec::new();
   for _ in 0..4 {
@@ -516,6 +532,24 @@ fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
       }
     }));
   }
+  // Concurrent render_context() + hot cached reads across namespaces
+  {
+    let s = Arc::clone(&svc);
+    let b = Arc::clone(&start);
+    let d = Arc::clone(&done);
+    readers.push(std::thread::spawn(move || {
+      let props = HashMap::new();
+      b.wait();
+      let mut idx = 0usize;
+      while !d.load(std::sync::atomic::Ordering::Acquire) {
+        let _ = s.render_context().unwrap();
+        let p = format!("ns{}/page.cordis", idx % 8);
+        let html = s.render(&p, &props).unwrap().html;
+        assert!(html.starts_with(&format!("<p>ns{}-v", idx % 8)), "unexpected html: {html}");
+        idx = idx.wrapping_add(1);
+      }
+    }));
+  }
   let cache_arc = svc.cache();
   start.wait();
   for v in 1..=200 {
@@ -523,10 +557,14 @@ fn template_cache_o1_reattachment_and_consistent_read_snapshots() {
     g.compile_and_insert("child.cordis", &format!("<span>v{v}</span>")).unwrap();
     g.compile_and_insert("root.cordis", &format!("---\nimport Child from './child.cordis'\n---\n<div data-v=\"v{v}\"><Child /></div>")).unwrap();
     drop(g);
+    if v % 25 == 0 {
+      svc.register_template(format!("ns{}/page.cordis", v % 8), &format!("<p>ns{}-v{v}</p>", v % 8)).unwrap();
+    }
     std::thread::yield_now();
   }
   done.store(true, std::sync::atomic::Ordering::Release);
   for r in readers {
     r.join().unwrap();
   }
+  assert_eq!(svc.render("root.cordis", &HashMap::new()).unwrap().html, "<div data-v=\"v200\"><span>v200</span></div>");
 }
