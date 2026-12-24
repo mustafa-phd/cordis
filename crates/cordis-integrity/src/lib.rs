@@ -1291,44 +1291,23 @@ pub mod pqc {
     }
 
     /// Loads a [`TrustStore`] from a single regular file or a directory of `.pk` / `.pub` /
-    /// `.trust.postcard` files using `cordis_fs::safe_open` with strict symlink rejection and size/count bounds.
+    /// `.trust.postcard` files with strict symlink/non-regular-file rejection and size/count bounds.
     #[cfg(not(target_arch = "wasm32"))]
     pub fn load_from_path(path: &std::path::Path) -> Result<Self, IntegrityError> {
-      use cordis_fs::safe_open::{SafeOpenOptions, open_dir_leaf_nofollow, open_file_leaf_nofollow, open_file_nofollow_in_dir};
-      use std::io::Read as _;
-
       let io_err = |p: &std::path::Path, msg: &dyn fmt::Display| IntegrityError::Io { path: p.display().to_string(), message: msg.to_string() };
-      let read_bounded = |file: std::fs::File, p: &std::path::Path| -> Result<Vec<u8>, IntegrityError> {
-        let max = Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES;
-        let meta = file.metadata().map_err(|e| io_err(p, &e))?;
-        if !meta.is_file() {
-          return Err(io_err(p, &format!("path {} is not a regular file", p.display())));
-        }
-        let len = meta.len();
-        if len > max as u64 {
-          return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: usize::try_from(len).unwrap_or(usize::MAX) });
-        }
-        let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(max).min(max));
-        file.take((max as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err(p, &e))?;
-        if buf.len() > max {
-          return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: buf.len() });
-        }
-        Ok(buf)
-      };
-
-      let meta = std::fs::symlink_metadata(path).map_err(|e| io_err(path, &e))?;
+      let normalized: std::path::PathBuf = path.components().collect();
+      let meta = std::fs::symlink_metadata(&normalized).map_err(|e| io_err(path, &e))?;
       if meta.file_type().is_symlink() {
         return Err(io_err(path, &format!("trust key path {} must not be a symlink", path.display())));
       }
       if meta.is_file() {
-        return Self::from_postcard(&read_bounded(open_file_leaf_nofollow(path, SafeOpenOptions::read_only()).map_err(|e| io_err(path, &e))?, path)?);
+        return Self::from_postcard(&read_bounded_regular_file(path, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?);
       }
       if !meta.is_dir() {
         return Err(IntegrityError::Serialization(format!("trust key path {} is neither a regular file nor a directory", path.display())));
       }
-      let cap_dir = open_dir_leaf_nofollow(path).map_err(|e| io_err(path, &e))?;
       let mut names = Vec::new();
-      for (seen, entry) in cap_dir.entries().map_err(|e| io_err(path, &e))?.enumerate() {
+      for (seen, entry) in std::fs::read_dir(&normalized).map_err(|e| io_err(path, &e))?.enumerate() {
         if seen >= Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES {
           return Err(IntegrityError::LimitExceeded { kind: "trust key directory entries", limit: Self::DEFAULT_MAX_TRUST_STORE_DIR_FILES, actual: seen + 1 });
         }
@@ -1340,25 +1319,117 @@ pub mod pqc {
         }) {
           continue;
         }
-        let p = path.join(&name);
+        let p = normalized.join(&name);
         let ft = entry.file_type().map_err(|e| io_err(&p, &e))?;
+        if ft.is_symlink() {
+          return Err(io_err(&p, &format!("trust key path {} must be a regular file, not a symlink", p.display())));
+        }
         if ft.is_dir() {
           continue;
         }
-        if ft.is_symlink() {
-          return Err(io_err(&p, &format!("trust key path {} must be a regular file, not a symlink", p.display())));
+        if !ft.is_file() {
+          return Err(io_err(&p, &format!("path {} is not a regular file", p.display())));
         }
         names.push(name);
       }
       names.sort();
       let mut store = Self::new();
       for name in names {
-        let p = path.join(&name);
-        let file = open_file_nofollow_in_dir(&cap_dir, std::path::Path::new(&name), SafeOpenOptions::read_only()).map_err(|e| io_err(&p, &e))?;
-        store.try_extend_from(Self::from_postcard(&read_bounded(file, &p)?)?)?;
+        let p = normalized.join(&name);
+        let bytes = read_bounded_regular_file(&p, Self::DEFAULT_MAX_TRUST_STORE_FILE_BYTES)?;
+        store.try_extend_from(Self::from_postcard(&bytes)?)?;
       }
       Ok(store)
     }
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), unix))]
+  const fn unix_open_nofollow_nonblock_flags() -> i32 {
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+    {
+      0x0100 | 0x0004 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(
+      any(target_os = "linux", target_os = "android"),
+      any(target_arch = "x86", target_arch = "x86_64", target_arch = "riscv32", target_arch = "riscv64", target_arch = "s390x", target_arch = "loongarch64")
+    ))]
+    {
+      0x2_0000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(all(any(target_os = "linux", target_os = "android"), any(target_arch = "arm", target_arch = "aarch64", target_arch = "powerpc", target_arch = "powerpc64")))]
+    {
+      0x1_0000 | 0x0800 // O_NOFOLLOW | O_NONBLOCK
+    }
+    #[cfg(not(any(
+      target_os = "macos",
+      target_os = "ios",
+      target_os = "freebsd",
+      target_os = "openbsd",
+      target_os = "netbsd",
+      target_os = "dragonfly",
+      all(
+        any(target_os = "linux", target_os = "android"),
+        any(
+          target_arch = "x86",
+          target_arch = "x86_64",
+          target_arch = "riscv32",
+          target_arch = "riscv64",
+          target_arch = "s390x",
+          target_arch = "loongarch64",
+          target_arch = "arm",
+          target_arch = "aarch64",
+          target_arch = "powerpc",
+          target_arch = "powerpc64"
+        )
+      )
+    )))]
+    {
+      0
+    }
+  }
+
+  #[cfg(not(target_arch = "wasm32"))]
+  fn read_bounded_regular_file(path: &std::path::Path, max: usize) -> Result<Vec<u8>, IntegrityError> {
+    use std::io::Read as _;
+
+    let io_err = |msg: &dyn fmt::Display| IntegrityError::Io { path: path.display().to_string(), message: msg.to_string() };
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::OpenOptionsExt as _;
+      let flags = unix_open_nofollow_nonblock_flags();
+      if flags != 0 {
+        opts.custom_flags(flags);
+      }
+    }
+    #[cfg(windows)]
+    {
+      use std::os::windows::fs::OpenOptionsExt as _;
+      const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+      opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+
+    let file = opts
+      .open(path)
+      .map_err(|e| if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) { io_err(&format!("trust key path {} must not be a symlink", path.display())) } else { io_err(&e) })?;
+    let meta = file.metadata().map_err(|e| io_err(&e))?;
+    if meta.file_type().is_symlink() {
+      return Err(io_err(&format!("trust key path {} must not be a symlink", path.display())));
+    }
+    if !meta.is_file() {
+      return Err(io_err(&format!("path {} is not a regular file", path.display())));
+    }
+    let len = meta.len();
+    if len > max as u64 {
+      return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: usize::try_from(len).unwrap_or(usize::MAX) });
+    }
+    let mut buf = Vec::with_capacity(usize::try_from(len).unwrap_or(max).min(max));
+    file.take((max as u64).saturating_add(1)).read_to_end(&mut buf).map_err(|e| io_err(&e))?;
+    if buf.len() > max {
+      return Err(IntegrityError::LimitExceeded { kind: "trust store file bytes", limit: max, actual: buf.len() });
+    }
+    Ok(buf)
   }
 
   struct BoundedSeqSeed<'a, T> {

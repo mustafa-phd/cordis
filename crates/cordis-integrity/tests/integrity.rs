@@ -2095,3 +2095,45 @@ fn trust_store_load_from_path_confinement_ignores_non_key_symlinks_and_blocks_un
   let smuggled = TrustStore::load_from_path(&trust_dir);
   assert!(matches!(smuggled, Err(IntegrityError::Io { ref message, .. }) if message.contains("symlink")), "matching-extension symlink to outside key must fail closed, got {smuggled:?}");
 }
+
+#[cfg(all(feature = "pqc", unix))]
+#[test]
+fn trust_store_load_from_path_rejects_fifos_and_trailing_slash_file() {
+  use std::fs;
+  use std::path::PathBuf;
+  use std::process::Command;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  struct TempDirGuard(PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-fifo-{}-{unique}", std::process::id()));
+  fs::create_dir_all(&root).unwrap();
+  let _guard = TempDirGuard(root.clone());
+
+  let kp = MlDsa65Keypair::from_seed(&[0xf6u8; ML_DSA_65_SEED_LEN]);
+  let key_path = root.join("key.pub");
+  fs::write(&key_path, kp.public_key().to_bytes()).unwrap();
+
+  // 1. Trailing slash on a regular file must fail closed with Io error.
+  let trailing_file = PathBuf::from(format!("{}/", key_path.display()));
+  assert!(matches!(TrustStore::load_from_path(&trailing_file), Err(IntegrityError::Io { .. })));
+
+  // 2. Top-level FIFO must fail closed immediately without blocking.
+  let top_fifo = root.join("top.pub");
+  assert!(Command::new("mkfifo").arg(&top_fifo).status().expect("run mkfifo").success());
+  assert!(matches!(TrustStore::load_from_path(&top_fifo), Err(IntegrityError::Serialization(_))));
+
+  // 3. In-directory FIFO with a matching extension must fail closed immediately without blocking.
+  let fifo_dir = root.join("fifo-dir");
+  fs::create_dir_all(&fifo_dir).unwrap();
+  fs::write(fifo_dir.join("valid.pub"), kp.public_key().to_bytes()).unwrap();
+  let dir_fifo = fifo_dir.join("pipe.pub");
+  assert!(Command::new("mkfifo").arg(&dir_fifo).status().expect("run mkfifo").success());
+  assert!(matches!(TrustStore::load_from_path(&fifo_dir), Err(IntegrityError::Io { ref message, .. }) if message.contains("not a regular file")));
+}
