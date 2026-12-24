@@ -522,3 +522,40 @@ async fn streaming_async_slots_cancellation_drop_signals_and_structured_errors()
   let full = collect_stream(render_stream(&compile("<slot name=\"a\">1</slot><slot name=\"b\">2</slot>"), &HashMap::new(), &ok_ctx).unwrap()).await;
   assert!(full.contains("<em>A</em>") && full.contains("<em>B</em>"));
 }
+
+#[test]
+fn html5_punctuation_tag_names_and_linear_component_scanning() {
+  let ctx = RenderContext::new();
+  let mut props = HashMap::new();
+  props.insert("x".into(), TemplateValue::String("\" onmouseover=\"alert(1)".into()));
+  props.insert("url".into(), TemplateValue::String("javascript:alert(1)".into()));
+
+  // Punctuation-bearing HTML5 start tags (lowercase and uppercase non-component) must NOT downgrade to text mode:
+  // attribute escaping, event handler blocking, URL sanitization, and reserved Cordis attribute stripping must apply.
+  for tag in ["a.b", "x:y", "foo_bar", "my!tag", "A!B", "A:B"] {
+    let tpl = format!("<{tag} title={{x}} onclick={{x}} href={{url}} data-cordis-s=\"1\">ok</{tag}>");
+    let out = render(&tpl, &props, &ctx).unwrap();
+    assert!(out.contains("title=\"&quot; onmouseover=&quot;alert(1)\""), "attr escaping bypassed on <{tag}>: {out}");
+    assert!(!out.contains("onclick"), "event handler not blocked on <{tag}>: {out}");
+    assert!(out.contains("href=\"about:blank\""), "URL sanitization bypassed on <{tag}>: {out}");
+    assert!(!out.contains("data-cordis-s"), "reserved Cordis attr not stripped on <{tag}>: {out}");
+  }
+
+  // Dynamic tag-name interpolation must still be rejected on punctuation-bearing tag names
+  for bad in ["<a.b{x}>ok</a.b>", "<my!{x}>ok</my!>", "<A:B{x}>ok</A:B>"] {
+    assert!(TemplateCompiler::new().compile(bad).is_err(), "dynamic tag name must be rejected: {bad}");
+  }
+
+  // Linear-time component tag scanning with trailing `{` and deterministic unquoted/self-closing parsing
+  let cctx = ctx_with_components([("Card", "<b data-v={v}>c</b>")]);
+  let mut src = "<Card v=ok />".repeat(1500);
+  src.push_str("{tail}");
+  let mut cprops = HashMap::new();
+  cprops.insert("tail".into(), TemplateValue::String("end".into()));
+  let out = render(&src, &cprops, &cctx).unwrap();
+  assert!(out.starts_with("<b data-v=\"ok\">c</b>") && out.ends_with("end"));
+
+  // Unquoted attribute containing `/` before `>` is NOT self-closing even when `{` appears later
+  let non_sc = render("<Card v=https://a.b/>inner</Card>{tail}", &cprops, &cctx).unwrap();
+  assert_eq!(non_sc, "<b data-v=\"https://a.b/\">c</b>end");
+}
