@@ -960,9 +960,9 @@ async fn manifest_fs_root_intersection_handles_none_disjoint_and_subpath_narrowi
   assert_eq!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data/sub")).unwrap(), None);
   assert!(no_root_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("../escape")).is_err());
 
-  // Loader with fs_root = "data" intersects with manifest fs_root.
+  // Loader with fs_root = "data" intersects with manifest fs_root; omitted manifest fs_root opts out (None).
   let data_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_allowed_inject(["fs_probe"]).with_fs_root("./data/").unwrap();
-  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap().as_deref(), Some("./data/"));
+  assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p")).unwrap(), None);
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data//sub/.")).unwrap().as_deref(), Some("data/sub"));
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("other/sub")).unwrap(), None);
   assert_eq!(data_loader.resolve_manifest_fs_root(&WasmPluginManifest::new("p").with_fs_root("data2")).unwrap(), None);
@@ -994,6 +994,7 @@ async fn manifest_fs_root_intersection_handles_none_disjoint_and_subpath_narrowi
   let wasm = common::build_service_calling_plugin_wasm("fs_probe", "check", None);
   for (loader, manifest) in [
     (&data_loader, WasmPluginManifest::new("narrow").with_inject(["fs_probe"]).with_fs_root("data/sub")),
+    (&data_loader, WasmPluginManifest::new("omitted").with_inject(["fs_probe"])),
     (&data_loader, WasmPluginManifest::new("disjoint").with_inject(["fs_probe"]).with_fs_root("other")),
     (&no_root_loader, WasmPluginManifest::new("no-loader-root").with_inject(["fs_probe"]).with_fs_root("data/sub")),
   ] {
@@ -1002,7 +1003,7 @@ async fn manifest_fs_root_intersection_handles_none_disjoint_and_subpath_narrowi
     assert_eq!(fiber.settle().await, FiberSnapshot::Active);
     fiber.dispose().await.unwrap();
   }
-  assert_eq!(*observed.lock().unwrap(), vec![Some("data/sub".to_owned()), None, None]);
+  assert_eq!(*observed.lock().unwrap(), vec![Some("data/sub".to_owned()), None, None, None]);
 }
 
 #[tokio::test]
@@ -2066,4 +2067,122 @@ async fn capability_ceiling_covers_all_seven_dimensions_resolve_inject_and_forge
   // Valid trusted signed manifest succeeds under AllowUnsigned + TrustGatedPassthrough.
   let compiled_trusted = pass_loader.compile_bytes_with_manifest_async(&trusted_manifest, wasm).await.unwrap();
   assert!(pass_loader.into_component_with_manifest(compiled_trusted, &trusted_manifest, None).is_ok());
+}
+
+#[tokio::test]
+async fn per_plugin_capability_ceiling_clamps_independently_by_name_and_id() {
+  use cordis_package_wasm::{WasmCapabilityCeilingPolicy, WasmCapabilitySet, WasmRpcService};
+  use std::collections::HashMap;
+  use std::sync::atomic::{AtomicUsize, Ordering};
+
+  let mut ceilings = HashMap::new();
+  ceilings.insert("plugin-a".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a"]).with_allowed_events(["evt:a"]));
+  ceilings.insert("plugin-b".to_owned(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_b"]).with_allowed_events(["evt:b"]));
+
+  let policy = WasmCapabilityCeilingPolicy::per_plugin(ceilings.clone());
+  assert!(policy.is_per_plugin());
+  assert!(!policy.is_trust_gated_passthrough());
+  assert_eq!(policy.per_plugin_ceilings().map(HashMap::len), Some(2));
+  assert!(policy.as_allowlist().is_empty());
+
+  // Unit clamping semantics: clamp_to_policy fails closed to default; clamp_to_policy_for_plugin uses plugin entry.
+  let req_both = WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a", "svc_b"]).with_allowed_events(["evt:a", "evt:b"]);
+  assert!(req_both.clamp_to_policy(&policy, true).is_empty());
+
+  let clamped_a = req_both.clamp_to_policy_for_plugin(&policy, "plugin-a", true);
+  assert!(clamped_a.allowed_inject().contains("svc_a"));
+  assert!(!clamped_a.allowed_inject().contains("svc_b"));
+  assert!(clamped_a.allowed_events().contains("evt:a"));
+  assert!(!clamped_a.allowed_events().contains("evt:b"));
+
+  let clamped_unknown = req_both.clamp_to_policy_for_plugin(&policy, "plugin-unknown", true);
+  assert!(clamped_unknown.is_empty());
+
+  // Custom default fallback applies only to unlisted plugins.
+  let policy_with_default = WasmCapabilityCeilingPolicy::per_plugin_with_default(ceilings.clone(), WasmCapabilitySet::deny_all().with_allowed_inject(["svc_default"]));
+  let req_default = WasmCapabilitySet::deny_all().with_allowed_inject(["svc_a", "svc_default"]);
+  assert!(req_default.clamp_to_policy_for_plugin(&policy_with_default, "plugin-unknown", false).allowed_inject().contains("svc_default"));
+  assert!(!req_default.clamp_to_policy_for_plugin(&policy_with_default, "plugin-a", false).allowed_inject().contains("svc_default"));
+
+  // Real Wasmtime execution with per-plugin ceilings.
+  let hits_a = Arc::new(AtomicUsize::new(0));
+  let hits_a_cb = Arc::clone(&hits_a);
+  let hits_b = Arc::new(AtomicUsize::new(0));
+  let hits_b_cb = Arc::clone(&hits_b);
+
+  let ctx = Context::new();
+  ctx
+    .provide_named(
+      "svc_a",
+      Arc::new(WasmRpcService::new_sync("svc_a", move |_m, _p| {
+        hits_a_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+  ctx
+    .provide_named(
+      "svc_b",
+      Arc::new(WasmRpcService::new_sync("svc_b", move |_m, _p| {
+        hits_b_cb.fetch_add(1, Ordering::SeqCst);
+        Ok(Vec::new())
+      })),
+    )
+    .unwrap();
+
+  let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_per_plugin_capabilities(ceilings);
+
+  let man_a = WasmPluginManifest::new("plugin-a").with_inject(["svc_a", "svc_b"]);
+  let man_b = WasmPluginManifest::new("plugin-b").with_inject(["svc_a", "svc_b"]);
+  let man_c = WasmPluginManifest::new("plugin-c").with_inject(["svc_a", "svc_b"]);
+
+  // resolve_manifest_inject clamps each plugin against its own entry (and denies unlisted plugins).
+  let inj_a = loader.resolve_manifest_inject(&man_a);
+  assert!(inj_a.contains("svc_a") && !inj_a.contains("svc_b"));
+  let inj_b = loader.resolve_manifest_inject(&man_b);
+  assert!(inj_b.contains("svc_b") && !inj_b.contains("svc_a"));
+  let inj_c = loader.resolve_manifest_inject(&man_c);
+  assert!(!inj_c.contains("svc_a") && !inj_c.contains("svc_b"));
+
+  let wasm_call_a = common::build_service_calling_plugin_wasm("svc_a", "ping", None);
+  let wasm_call_b = common::build_service_calling_plugin_wasm("svc_b", "ping", None);
+
+  // plugin-a succeeds on svc_a and is denied on svc_b.
+  let comp_a_ok = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&man_a, wasm_call_a.clone()).await.unwrap(), &man_a, None).unwrap();
+  let f_a_ok = ctx.components().use_component_with(comp_a_ok, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_a_ok.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+  f_a_ok.dispose().await.unwrap();
+
+  let comp_a_bad = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&man_a, wasm_call_b.clone()).await.unwrap(), &man_a, None).unwrap();
+  let f_a_bad = ctx.components().use_component_with(comp_a_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_a_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+
+  // plugin-b succeeds on svc_b and is denied on svc_a.
+  let comp_b_ok = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&man_b, wasm_call_b.clone()).await.unwrap(), &man_b, None).unwrap();
+  let f_b_ok = ctx.components().use_component_with(comp_b_ok, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_b_ok.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_b.load(Ordering::SeqCst), 1);
+  f_b_ok.dispose().await.unwrap();
+
+  let comp_b_bad = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&man_b, wasm_call_a.clone()).await.unwrap(), &man_b, None).unwrap();
+  let f_b_bad = ctx.components().use_component_with(comp_b_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_b_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+  // Unlisted plugin-c falls back to deny_all() and is denied on svc_a.
+  let comp_c_bad = loader.into_component_with_manifest(loader.compile_bytes_with_manifest_async(&man_c, wasm_call_a.clone()).await.unwrap(), &man_c, None).unwrap();
+  let f_c_bad = ctx.components().use_component_with(comp_c_bad, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert!(matches!(f_c_bad.settle().await, FiberSnapshot::Failed { reason } if reason.contains("capability denied")));
+  assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+
+  // Manifest with empty name resolves ceiling via compiled plugin ID ("plugin-a").
+  let compiled_by_id = loader.compile_bytes_async("plugin-a", wasm_call_a).await.unwrap();
+  let empty_name_manifest = WasmPluginManifest::new("").with_inject(["svc_a", "svc_b"]);
+  let comp_by_id = loader.into_component_with_manifest(compiled_by_id, &empty_name_manifest, None).unwrap();
+  let f_by_id = ctx.components().use_component_with(comp_by_id, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(f_by_id.settle().await, FiberSnapshot::Active);
+  assert_eq!(hits_a.load(Ordering::SeqCst), 2);
+  f_by_id.dispose().await.unwrap();
 }

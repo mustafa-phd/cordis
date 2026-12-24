@@ -552,12 +552,38 @@ async fn direct_embedder_into_component_with_manifest_enforces_config_schema() {
   assert_ne!(fiber_unknown.settle().await, FiberSnapshot::Active);
 
   let observer = WasmPluginObserver::new();
-  let comp_ok = loader.into_component_with_manifest(compiled, &manifest, Some(observer.clone())).unwrap();
+  let comp_ok = loader.into_component_with_manifest(compiled.clone(), &manifest, Some(observer.clone())).unwrap();
   let ok_cfg = ConfigValue::object(vec![("token".to_owned(), ConfigValue::String("abc".to_owned())), ("retries".to_owned(), ConfigValue::Int(3))]);
   let fiber_ok = ctx.components().use_component_with(comp_ok, Arc::new(WasmPluginConfig::from_value(&ok_cfg).unwrap()), FiberOptions::default()).unwrap();
   assert_eq!(fiber_ok.settle().await, FiberSnapshot::Active);
   assert_eq!(observer.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
   let _ = fiber_ok.dispose().await;
+
+  // Vec<WasmConfigEntry> payloads are decoded and validated via the same ConfigValue schema path.
+  let scalar = |key: &str, value: WasmConfigValue| WasmConfigEntry { key: key.to_owned(), value, nodes: Vec::new() };
+  let empty_key_obj =
+    [WasmConfigEntry { key: String::new(), value: WasmConfigValue::Object(vec![WasmConfigField { key: "token".to_owned(), node: 0 }]), nodes: vec![WasmConfigValue::String("abc".to_owned())] }];
+  let comp_empty_key = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let f_empty_key = ctx.components().use_component_with(comp_empty_key, Arc::new(WasmPluginConfig::from_entries(&empty_key_obj).unwrap()), FiberOptions::default()).unwrap();
+  assert_ne!(f_empty_key.settle().await, FiberSnapshot::Active);
+
+  let dup_entries = [scalar("token", WasmConfigValue::String("a".to_owned())), scalar("token", WasmConfigValue::String("b".to_owned()))];
+  let comp_dup = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let f_dup = ctx.components().use_component_with(comp_dup, Arc::new(WasmPluginConfig::from_entries(&dup_entries).unwrap()), FiberOptions::default()).unwrap();
+  assert_ne!(f_dup.settle().await, FiberSnapshot::Active);
+
+  let bad_type_entries = [scalar("token", WasmConfigValue::String("abc".to_owned())), scalar("retries", WasmConfigValue::String("not-int".to_owned()))];
+  let comp_bad_type = loader.into_component_with_manifest(compiled.clone(), &manifest, None).unwrap();
+  let f_bad_type = ctx.components().use_component_with(comp_bad_type, Arc::new(WasmPluginConfig::from_entries(&bad_type_entries).unwrap()), FiberOptions::default()).unwrap();
+  assert_ne!(f_bad_type.settle().await, FiberSnapshot::Active);
+
+  let valid_entries = [scalar("token", WasmConfigValue::String("abc".to_owned())), scalar("retries", WasmConfigValue::Int(2))];
+  let obs_entries = WasmPluginObserver::new();
+  let comp_entries_ok = loader.into_component_with_manifest(compiled, &manifest, Some(obs_entries.clone())).unwrap();
+  let f_entries_ok = ctx.components().use_component_with(comp_entries_ok, Arc::new(WasmPluginConfig::from_entries(&valid_entries).unwrap()), FiberOptions::default()).unwrap();
+  assert_eq!(f_entries_ok.settle().await, FiberSnapshot::Active);
+  assert_eq!(obs_entries.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"ok");
+  let _ = f_entries_ok.dispose().await;
 }
 
 #[test]

@@ -849,6 +849,25 @@ impl WasmCapabilitySet {
   pub fn clamp_to_policy(&self, policy: &WasmCapabilityCeilingPolicy, trust_verified: bool) -> Self {
     match policy {
       WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
+      WasmCapabilityCeilingPolicy::PerPlugin { default, .. } => self.clamp_to(default),
+      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
+        if trust_verified {
+          self.clone()
+        } else {
+          self.clamp_to(fallback)
+        }
+      }
+    }
+  }
+
+  pub fn clamp_to_policy_for_plugin(&self, policy: &WasmCapabilityCeilingPolicy, plugin_name: &str, trust_verified: bool) -> Self {
+    match policy {
+      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => self.clamp_to(ceiling),
+      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
+        let key = plugin_name.trim();
+        let ceiling = if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) };
+        self.clamp_to(ceiling)
+      }
       WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
         if trust_verified {
           self.clone()
@@ -863,6 +882,7 @@ impl WasmCapabilitySet {
 #[derive(Debug, Clone)]
 pub enum WasmCapabilityCeilingPolicy {
   Allowlist(WasmCapabilitySet),
+  PerPlugin { ceilings: Arc<HashMap<String, WasmCapabilitySet>>, default: WasmCapabilitySet },
   TrustGatedPassthrough { fallback: WasmCapabilitySet },
 }
 
@@ -881,6 +901,14 @@ impl WasmCapabilityCeilingPolicy {
     Self::Allowlist(capabilities)
   }
 
+  pub fn per_plugin(ceilings: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) -> Self {
+    Self::PerPlugin { ceilings: ceilings.into(), default: WasmCapabilitySet::deny_all() }
+  }
+
+  pub fn per_plugin_with_default(ceilings: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>, default: WasmCapabilitySet) -> Self {
+    Self::PerPlugin { ceilings: ceilings.into(), default }
+  }
+
   pub fn trust_gated_passthrough() -> Self {
     Self::TrustGatedPassthrough { fallback: WasmCapabilitySet::deny_all() }
   }
@@ -891,13 +919,35 @@ impl WasmCapabilityCeilingPolicy {
 
   pub fn as_allowlist(&self) -> &WasmCapabilitySet {
     match self {
-      Self::Allowlist(caps) | Self::TrustGatedPassthrough { fallback: caps } => caps,
+      Self::Allowlist(caps) | Self::PerPlugin { default: caps, .. } | Self::TrustGatedPassthrough { fallback: caps } => caps,
     }
   }
 
   fn as_allowlist_mut(&mut self) -> &mut WasmCapabilitySet {
     match self {
-      Self::Allowlist(caps) | Self::TrustGatedPassthrough { fallback: caps } => caps,
+      Self::Allowlist(caps) | Self::PerPlugin { default: caps, .. } | Self::TrustGatedPassthrough { fallback: caps } => caps,
+    }
+  }
+
+  pub fn ceiling_for_plugin(&self, plugin_name: &str) -> &WasmCapabilitySet {
+    match self {
+      Self::Allowlist(caps) => caps,
+      Self::PerPlugin { ceilings, default } => {
+        let key = plugin_name.trim();
+        if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) }
+      }
+      Self::TrustGatedPassthrough { fallback } => fallback,
+    }
+  }
+
+  pub fn is_per_plugin(&self) -> bool {
+    matches!(self, Self::PerPlugin { .. })
+  }
+
+  pub fn per_plugin_ceilings(&self) -> Option<&HashMap<String, WasmCapabilitySet>> {
+    match self {
+      Self::PerPlugin { ceilings, .. } => Some(ceilings.as_ref()),
+      _ => None,
     }
   }
 
@@ -3738,6 +3788,10 @@ impl WasmPluginLoader {
     self.capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(capabilities);
     self
   }
+  pub fn with_per_plugin_capabilities(mut self, ceilings: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) -> Self {
+    self.capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(ceilings);
+    self
+  }
   pub fn with_capability_ceiling(mut self, policy: WasmCapabilityCeilingPolicy) -> Self {
     self.capability_ceiling = policy;
     self
@@ -3805,6 +3859,11 @@ impl WasmPluginLoader {
     }
     let allowed = match &self.capability_ceiling {
       WasmCapabilityCeilingPolicy::Allowlist(ceiling) => ceiling.allowed_inject(),
+      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
+        let key = m.name.trim();
+        let ceiling = if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) };
+        ceiling.allowed_inject()
+      }
       WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => {
         if self.manifest_signature_eligible_for_passthrough(m) {
           return Inject::from_names(m.inject.iter().cloned());
@@ -3837,11 +3896,8 @@ impl WasmPluginLoader {
   }
   pub fn resolve_manifest_fs_root(&self, m: &WasmPluginManifest) -> Result<Option<String>, WasmHostError> {
     let manifest_root = m.fs_root.as_deref().map(validate_fs_root).transpose()?;
-    let Some(loader_root) = self.fs_root.as_deref() else {
+    let (Some(loader_root), Some(manifest_root)) = (self.fs_root.as_deref(), manifest_root) else {
       return Ok(None);
-    };
-    let Some(manifest_root) = manifest_root else {
-      return Ok(Some(loader_root.to_owned()));
     };
     fn norm(p: &str) -> Vec<&str> {
       p.split(['/', '\\']).filter(|s| !s.is_empty() && *s != ".").collect()
@@ -4282,7 +4338,26 @@ impl WasmPluginLoader {
     let wasi = self.resolve_manifest_wasi_policy_with_limits(m, &limits)?;
     let fs_root = self.resolve_manifest_fs_root(m)?;
     let trust_verified = m.signature.is_some() && compiled.signer_key_id().is_some();
-    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy(&self.capability_ceiling, trust_verified);
+    let requested_caps = WasmCapabilitySet::from_manifest(m)?;
+    let caps = match &self.capability_ceiling {
+      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
+        let primary = m.name.trim();
+        let fallback_id = compiled.name().trim();
+        let ceiling = if !primary.is_empty()
+          && let Some(entry) = ceilings.get(primary)
+        {
+          entry
+        } else if !fallback_id.is_empty()
+          && let Some(entry) = ceilings.get(fallback_id)
+        {
+          entry
+        } else {
+          default
+        };
+        requested_caps.clamp_to(ceiling)
+      }
+      _ => requested_caps.clamp_to_policy(&self.capability_ceiling, trust_verified),
+    };
     let schema = m.config_schema.clone().map(Arc::new);
     let inject = if caps.allowed_inject().is_empty() { Inject::default() } else { Inject::from_names(caps.allowed_inject().iter().cloned()) };
     if !m.name.trim().is_empty() {

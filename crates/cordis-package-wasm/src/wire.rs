@@ -925,7 +925,7 @@ pub mod services {
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpStreamReadRequest {
       pub stream_id: u64,
-      pub max_bytes: Option<usize>,
+      pub max_bytes: Option<u32>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -937,7 +937,7 @@ pub mod services {
     wire_dto! {
       copy HttpStreamCloseRequest { stream_id: u64 };
       copy HttpStreamCloseResponse { closed: bool };
-      copy HttpStreamWriteResponse { written: usize };
+      copy HttpStreamWriteResponse { written: u32 };
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1633,6 +1633,7 @@ pub mod services {
       Warn = 1,
       Info = 2,
       Debug = 3,
+      Trace = 4,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1641,6 +1642,47 @@ pub mod services {
       pub target: String,
       pub message: String,
       pub fields: Vec<(String, String)>,
+    }
+
+    impl LogEntry {
+      pub fn new(level: LogLevel, target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self { level, target: target.into(), message: message.into(), fields: Vec::new() }
+      }
+
+      pub fn error(target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(LogLevel::Error, target, message)
+      }
+
+      pub fn warn(target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(LogLevel::Warn, target, message)
+      }
+
+      pub fn info(target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(LogLevel::Info, target, message)
+      }
+
+      pub fn debug(target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(LogLevel::Debug, target, message)
+      }
+
+      pub fn trace(target: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(LogLevel::Trace, target, message)
+      }
+
+      pub fn field(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.fields.push((key.into(), value.into()));
+        self
+      }
+
+      pub fn fields<I, K, V>(mut self, fields: I) -> Self
+      where
+        I: IntoIterator<Item = (K, V)>,
+        K: Into<String>,
+        V: Into<String>,
+      {
+        self.fields.extend(fields.into_iter().map(|(k, v)| (k.into(), v.into())));
+        self
+      }
     }
   }
 

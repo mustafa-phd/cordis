@@ -12,8 +12,8 @@ All structured payloads exchanged over `cordis:plugin@1.0.0` use raw **[postcard
 | ------------------------------------ | --------------------------------------------------------------------------- |
 | `bool`                               | 1 byte: `0x00` (`false`) or `0x01` (`true`)                                 |
 | `u8` / `i8`                          | 1 byte (raw / two's complement)                                             |
-| `u16`, `u32`, `u64`, `u128`, `usize` | Unsigned LEB128 varint (7 data bits per byte, MSB = continuation)           |
-| `i16`, `i32`, `i64`, `i128`, `isize` | ZigZag-encoded (`(n << 1) ^ (n >> (bits - 1))`) then unsigned LEB128 varint |
+| `u16`, `u32`, `u64`, `u128`          | Unsigned LEB128 varint (7 data bits per byte, MSB = continuation)           |
+| `i16`, `i32`, `i64`, `i128`          | ZigZag-encoded (`(n << 1) ^ (n >> (bits - 1))`) then unsigned LEB128 varint |
 | `f32` / `f64`                        | IEEE 754 little-endian (4 / 8 bytes)                                        |
 | `string` (`UTF-8`)                   | `varint(byte_len)` followed by `byte_len` UTF-8 bytes                       |
 | `list<u8>` / `Vec<u8>`               | `varint(len)` followed by `len` raw bytes                                   |
@@ -89,10 +89,10 @@ Outbound HTTP client with SSRF protection, redirect validation, and bounded stre
 | --------------------- | ------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------- |
 | `request`             | `HttpRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }`           | `HttpResponse { status: u16, headers: Vec<(String, String)>, body: Vec<u8> }`            |
 | `stream_open`         | `HttpStreamOpenRequest { method: String, url: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64> }` | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
-| `stream_read`         | `HttpStreamReadRequest { stream_id: u64, max_bytes: Option<usize> }`                                                            | `HttpStreamReadResponse { chunk: Vec<u8>, eof: bool }`                                   |
+| `stream_read`         | `HttpStreamReadRequest { stream_id: u64, max_bytes: Option<u32> }`                                                              | `HttpStreamReadResponse { chunk: Vec<u8>, eof: bool }`                                   |
 | `stream_close`        | `HttpStreamCloseRequest { stream_id: u64 }`                                                                                     | `HttpStreamCloseResponse { closed: bool }`                                               |
 | `stream_request_open` | `HttpStreamRequestOpenRequest { method: String, url: String, headers: Vec<(String, String)>, timeout_ms: Option<u64> }`         | `HttpStreamRequestOpenResponse { stream_id: u64 }`                                       |
-| `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: usize }`                                             |
+| `stream_write`        | `HttpStreamWriteRequest { stream_id: u64, chunk: Vec<u8> }`                                                                     | `HttpStreamWriteResponse { written: u32 }`                                               |
 | `stream_finish`       | `HttpStreamFinishRequest { stream_id: u64 }`                                                                                    | `HttpStreamOpenResponse { stream_id: u64, status: u16, headers: Vec<(String, String)> }` |
 
 ### 3.4 `fs` (`SERVICE_FS = "fs"`)
@@ -126,7 +126,7 @@ Structured host logging bridge.
 
 Supporting enum:
 
-- `LogLevel` (enum): `0 = Error`, `1 = Warn`, `2 = Info`, `3 = Debug`
+- `LogLevel` (enum): `0 = Error`, `1 = Warn`, `2 = Info`, `3 = Debug`, `4 = Trace`
 
 ### 3.6 `variables` (`SERVICE_VARIABLES = "variables"`)
 
@@ -181,7 +181,7 @@ Host-to-guest callbacks (`guest.on-call("server", method, payload)`):
   - Request: `HttpRequestEnvelope`
   - Response: `HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool }`
 - **Streaming chunk pull (`method = "stream_chunk"`)**:
-  - Request: `HttpStreamChunkRequest { stream_id: u64, max_bytes: Option<usize> }`
+  - Request: `HttpStreamChunkRequest { stream_id: u64, max_bytes: Option<u32> }`
   - Response: `HttpStreamChunkResponse { chunk: Vec<u8>, eof: bool }`
 - **Streaming disconnect notice (`method = "stream_close"`)**:
   - Request: `HttpStreamRouteCloseRequest { stream_id: u64 }`
