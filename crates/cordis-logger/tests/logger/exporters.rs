@@ -957,4 +957,87 @@ mod native {
       assert_eq!(cj.bindings.get("k"), Some(&LogValue::from("v3")));
     }
   }
+
+  #[cfg(feature = "json")]
+  #[test]
+  fn json_exporter_propagates_non_finite_float_errors_without_emitting_empty_objects() {
+    let dir = TempDirGuard::new("json-non-finite-err");
+    let log_path = dir.join("non_finite.jsonl");
+    let (console_writer, console_buf) = SharedBuf::pair();
+    let json_cfg = ExporterConfig::new().with_format(OutputFormat::Json);
+    let console = Arc::new(ConsoleExporter::with_writer(json_cfg.clone(), console_writer));
+    let file = Arc::new(FileExporter::new(FileExporterConfig::new(&log_path).with_exporter_config(json_cfg)).unwrap());
+
+    let nan_arg = Message {
+      sn: 1,
+      ts: 1_700_000_000_001,
+      name: Arc::from("metrics"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec!["score".into(), LogValue::Float(f64::NAN)],
+      bindings: Arc::new(std::collections::BTreeMap::new()),
+    };
+    let inf_binding = Message {
+      sn: 2,
+      ts: 1_700_000_000_002,
+      name: Arc::from("metrics"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec!["latency".into()],
+      bindings: Arc::new(std::collections::BTreeMap::from([("max".to_owned(), LogValue::Float(f64::INFINITY))])),
+    };
+    let neg_inf_arg = Message {
+      sn: 3,
+      ts: 1_700_000_000_003,
+      name: Arc::from("metrics"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec![LogValue::Float(f64::NEG_INFINITY)],
+      bindings: Arc::new(std::collections::BTreeMap::new()),
+    };
+
+    for bad in [&nan_arg, &inf_binding, &neg_inf_arg] {
+      let cerr = console.export(bad).unwrap_err();
+      let ferr = file.export(bad).unwrap_err();
+      assert!(cerr.contains("non-finite") && ferr.contains("non-finite"));
+      assert_eq!(console.last_error().as_deref(), Some(cerr.as_str()));
+      assert_eq!(file.last_error().as_deref(), Some(ferr.as_str()));
+    }
+    console.flush();
+    file.flush();
+    assert!(SharedBuf::read_utf8(&console_buf).is_empty());
+    assert!(std::fs::read_to_string(&log_path).unwrap().is_empty());
+
+    // Valid records still serialize normally and clear the exporter error state.
+    let ok_msg = make_message(4, 1_700_000_000_004, "metrics", LoggerType::Info, "recovered");
+    console.export(&ok_msg).unwrap();
+    file.export(&ok_msg).unwrap();
+    assert!(console.last_error().is_none());
+    assert!(file.last_error().is_none());
+    console.flush();
+    file.flush();
+    let console_out = SharedBuf::read_utf8(&console_buf);
+    let file_out = std::fs::read_to_string(&log_path).unwrap();
+    assert_eq!(console_out, file_out);
+    assert_eq!(file_out.lines().count(), 1);
+    assert!(!file_out.contains("{}\n"));
+    let parsed: Message = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
+    assert_eq!(parsed, ok_msg);
+
+    // Service-level dispatch surfaces serialization errors via failure suppression without writing "{}\n".
+    let svc = service_clean();
+    let observer = rec_exporter(LoggerLevel::Debug);
+    let (svc_writer, svc_buf) = SharedBuf::pair();
+    let svc_console = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), svc_writer));
+    svc.register_exporter(observer.clone());
+    svc.register_exporter(svc_console.clone());
+    let log = svc.logger("metrics");
+    log.info(vec![LogValue::Float(f64::NAN)]);
+    log.info_fields(vec!["again".into()], [("inf", LogValue::Float(f64::INFINITY))]);
+    svc.flush();
+    assert_eq!(observer.error_report_count(), 1);
+    assert!(svc_console.last_error().is_none() || svc_console.last_error().as_deref().is_some_and(|e| e.contains("non-finite")));
+    let svc_out = SharedBuf::read_utf8(&svc_buf);
+    assert!(!svc_out.contains("{}\n"));
+  }
 }
