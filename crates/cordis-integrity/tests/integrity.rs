@@ -363,6 +363,48 @@ mod ledger_tests {
     assert_eq!(at_max.head(), head_before);
     assert_eq!(at_max.get(evicted), Some(&last_entry));
   }
+
+  #[test]
+  fn ledger_direct_postcard_codec_matches_serde_wire_and_rejects_malformed_inputs() {
+    let mut ledger = IntegrityLedger::with_max_entries(4);
+    for i in 0..6u8 {
+      let kind = if i % 2 == 0 { format!("k-{i}") } else { "x".repeat(300) };
+      ledger.append(kind, blake3_hash(&[i])).unwrap();
+    }
+    // Direct encoder must match serde postcard::to_allocvec byte-for-byte.
+    let direct_wire = ledger.to_postcard().unwrap();
+    let serde_wire = encode_postcard(&ledger).unwrap();
+    assert_eq!(direct_wire, serde_wire);
+    assert_eq!(IntegrityLedger::from_postcard_verified(&direct_wire).unwrap(), ledger);
+
+    // Trailing bytes rejected.
+    let mut trailing = direct_wire.clone();
+    trailing.push(0x00);
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&trailing), Err(IntegrityError::Serialization(_))));
+
+    // Truncated input rejected.
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&direct_wire[..direct_wire.len() - 1]), Err(IntegrityError::Serialization(_))));
+
+    // Malformed varint (> 10 bytes / overflow at 10th byte) rejected.
+    let bad_varint = [0x80u8; 10];
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_varint), Err(IntegrityError::Serialization(_))));
+    let mut overflow_varint = [0x80u8; 10];
+    overflow_varint[9] = 0x02;
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&overflow_varint), Err(IntegrityError::Serialization(_))));
+
+    // Invalid UTF-8 in entry kind rejected.
+    let mut bad_utf8 = Vec::new();
+    bad_utf8.push(0x00); // evicted = 0
+    bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    bad_utf8.push(0x01); // count = 1
+    bad_utf8.push(0x00); // seq = 0
+    bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    bad_utf8.push(0x02); // kind len = 2
+    bad_utf8.extend_from_slice(&[0xFF, 0xFE]); // invalid utf-8
+    bad_utf8.extend_from_slice(Blake3Hash::ZERO.as_bytes());
+    assert!(matches!(IntegrityLedger::from_postcard_verified(&bad_utf8), Err(IntegrityError::Serialization(_))));
+  }
 }
 
 #[cfg(feature = "pqc")]
@@ -967,6 +1009,22 @@ mod pqc_tests {
     assert!(TrustStore::load_from_path(&pk1_path).unwrap().contains(&kp1.public_key().key_id()));
     let loaded = TrustStore::load_from_path(&dir).unwrap();
     assert!(loaded.contains(&kp1.public_key().key_id()) && loaded.contains(&kp2.public_key().key_id()));
+
+    // Scratch buffer reuse across varying file sizes & revoked key in .pk file stays revoked without error.
+    let kp3 = MlDsa65Keypair::from_seed(&[13; 32]);
+    let mut rev_bundle = TrustStore::new();
+    rev_bundle.revoke(kp3.public_key().key_id());
+    std::fs::write(dir.join("00-rev.trust.postcard"), rev_bundle.to_postcard().unwrap()).unwrap();
+    std::fs::write(dir.join("zz-revoked.pk"), kp3.public_key().as_bytes()).unwrap();
+    let loaded_with_rev = TrustStore::load_from_path(&dir).unwrap();
+    assert!(loaded_with_rev.is_revoked(&kp3.public_key().key_id()));
+    assert!(!loaded_with_rev.contains(&kp3.public_key().key_id()));
+    assert!(loaded_with_rev.contains(&kp1.public_key().key_id()) && loaded_with_rev.contains(&kp2.public_key().key_id()));
+
+    // Trailing bytes after 4-tuple rejected.
+    let mut trailing_v4 = TrustStore::new().with_key(kp1.public_key().clone()).to_postcard().unwrap();
+    trailing_v4.push(0x00);
+    assert!(TrustStore::from_postcard(&trailing_v4).is_err());
 
     // Trailing slash on regular file rejected.
     assert!(TrustStore::load_from_path(std::path::Path::new(&format!("{}/", pk1_path.display()))).is_err());

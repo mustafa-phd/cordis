@@ -78,47 +78,34 @@ pub(crate) fn check_version(actual: u16, expected: u16, label: &str) -> Result<(
   (actual == expected).then_some(()).ok_or_else(|| version_err(actual, expected, label))
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
+#[derive(Default)]
 pub(crate) struct DecodeState {
   pub(crate) err: Option<IntegrityError>,
-  #[cfg(feature = "ledger")]
-  pub(crate) ledger_limits: (usize, usize),
-  #[cfg(feature = "pqc")]
   pub(crate) ver_check: (Option<u16>, Option<u16>),
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
-impl DecodeState {
-  const DEFAULT: Self = Self {
-    err: None,
-    #[cfg(feature = "ledger")]
-    ledger_limits: (crate::ledger::DEFAULT_LEDGER_MAX_ENTRIES, crate::ledger::DEFAULT_LEDGER_MAX_KIND_BYTES),
-    #[cfg(feature = "pqc")]
-    ver_check: (None, None),
-  };
-}
-
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 std::thread_local! {
-  static DECODE_STATE: core::cell::Cell<DecodeState> = const { core::cell::Cell::new(DecodeState::DEFAULT) };
+  static DECODE_STATE: core::cell::Cell<DecodeState> = const { core::cell::Cell::new(DecodeState { err: None, ver_check: (None, None) }) };
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 pub(crate) fn with_decode_state<R>(f: impl FnOnce(&mut DecodeState) -> R) -> R {
-  let mut st = DECODE_STATE.replace(DecodeState::DEFAULT);
+  let mut st = DECODE_STATE.take();
   let out = f(&mut st);
   DECODE_STATE.set(st);
   out
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 pub(crate) struct DecodeGuard(DecodeState);
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 impl DecodeGuard {
   pub(crate) fn enter_with(configure: impl FnOnce(&mut DecodeState)) -> Self {
-    let prev = DECODE_STATE.replace(DecodeState::DEFAULT);
-    let mut next = DecodeState::DEFAULT;
+    let prev = DECODE_STATE.take();
+    let mut next = DecodeState::default();
     configure(&mut next);
     DECODE_STATE.set(next);
     Self(prev)
@@ -126,23 +113,25 @@ impl DecodeGuard {
   pub(crate) fn take_err(&self) -> Option<IntegrityError> {
     with_decode_state(|s| s.err.take())
   }
-  #[cfg(feature = "pqc")]
   pub(crate) fn take_bad_version(&self) -> Option<u16> {
     with_decode_state(|s| s.ver_check.1.take())
   }
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 impl Drop for DecodeGuard {
   fn drop(&mut self) {
-    DECODE_STATE.set(core::mem::replace(&mut self.0, DecodeState::DEFAULT));
+    DECODE_STATE.set(core::mem::take(&mut self.0));
   }
 }
 
 #[cfg(any(feature = "ledger", feature = "pqc"))]
 pub(crate) fn record_decode_err<E: serde::de::Error>(err: IntegrityError) -> E {
   let msg = err.to_string();
+  #[cfg(feature = "pqc")]
   with_decode_state(|s| s.err = Some(err));
+  #[cfg(not(feature = "pqc"))]
+  let _ = err;
   E::custom(msg)
 }
 
@@ -175,7 +164,7 @@ pub(crate) fn de_bounded_seq<'de, T: serde::Deserialize<'de>, D: serde::Deserial
   d.deserialize_seq(SeqVisitor(max, kind, core::marker::PhantomData))
 }
 
-#[cfg(any(feature = "ledger", feature = "pqc"))]
+#[cfg(feature = "pqc")]
 pub(crate) fn map_decode_err(err: crate::codec::PostcardDecodeError, bytes_kind: &'static str, label: &str) -> IntegrityError {
   use crate::codec::PostcardDecodeError as E;
   match err {
