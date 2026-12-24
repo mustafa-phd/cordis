@@ -4,18 +4,22 @@ mod app {
   use std::io::Write;
   use std::path::{Path, PathBuf};
 
-  fn die(cmd: &str, err: impl std::fmt::Display) -> ! {
+  fn die(cmd: &str, err: impl std::fmt::Display, use_color: bool) -> ! {
     let p = if cmd.is_empty() { String::new() } else { format!(" {cmd}") };
-    eprintln!("cordis{p} error: {err}");
+    if use_color {
+      eprintln!("\x1b[1;31mcordis{p} error:\x1b[0m {err}");
+    } else {
+      eprintln!("cordis{p} error: {err}");
+    }
     std::process::exit(1);
   }
-  fn fail_cli(err: CliError) -> ! {
+  fn fail_cli(err: CliError, use_color: bool) -> ! {
     match err {
       CliError::Syntax(e) => {
-        eprintln!("{}", format_error(&e.command, &e.message));
+        eprintln!("{}", format_error_with_color(&e.command, &e.message, use_color));
         std::process::exit(2);
       }
-      CliError::Runtime(m) => die("", m),
+      CliError::Runtime(m) => die("", m, use_color),
     }
   }
   fn exit_if(c: i32) {
@@ -23,53 +27,78 @@ mod app {
       std::process::exit(c);
     }
   }
-  fn run_async<F: std::future::Future>(fut: F) -> F::Output {
-    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"))).block_on(fut)
+  fn run_async<F: std::future::Future>(fut: F, use_color: bool) -> F::Output {
+    tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap_or_else(|e| die("", format!("Tokio init failed: {e}"), use_color)).block_on(fut)
   }
   fn emit_text(t: &str) {
     if t.ends_with('\n') { print!("{t}") } else { println!("{t}") }
   }
-  fn emit_out(cmd: &str, out: ConfigOutput) {
+  fn emit_out(cmd: &str, out: ConfigOutput, use_color: bool) {
     match out {
       ConfigOutput::Text(t) => emit_text(&t),
-      ConfigOutput::Binary(b) => std::io::stdout().write_all(&b).unwrap_or_else(|e| die(cmd, e)),
+      ConfigOutput::Binary(b) => std::io::stdout().write_all(&b).unwrap_or_else(|e| die(cmd, e, use_color)),
     }
   }
-  fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>) {
-    emit_text(&r.unwrap_or_else(|e| die(cmd, e)).to_string());
+  fn emit_res<T: std::fmt::Display>(cmd: &str, r: Result<T, String>, quiet: bool, use_color: bool) {
+    let text = r.unwrap_or_else(|e| die(cmd, e, use_color)).to_string();
+    if !quiet {
+      emit_text(&text);
+    }
   }
-  fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool) {
-    let s = if json { format_report_json(v).unwrap_or_else(|e| die(cmd, e)) } else { fmt(v) };
-    if to_err && !json { eprintln!("{s}") } else { println!("{s}") }
+  fn colorize_report(s: String, use_color: bool) -> String {
+    if !use_color {
+      return s;
+    }
+    s.replacen("OK:", "\x1b[32mOK:\x1b[0m", 1)
+      .replace("[PASS]", "\x1b[32m[PASS]\x1b[0m")
+      .replace("[WARN]", "\x1b[33m[WARN]\x1b[0m")
+      .replace("[FAIL]", "\x1b[1;31m[FAIL]\x1b[0m")
+      .replace("  ERROR", "  \x1b[1;31mERROR\x1b[0m")
+      .replace("  WARN", "  \x1b[33mWARN\x1b[0m")
   }
-  fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat) {
+  fn emit_report<T: serde::Serialize>(cmd: &str, json: bool, v: &T, fmt: impl FnOnce(&T) -> String, to_err: bool, color_out: bool, color_err: bool) {
+    if json {
+      let s = format_report_json(v).unwrap_or_else(|e| die(cmd, e, color_err));
+      println!("{s}");
+    } else if to_err {
+      eprintln!("{}", colorize_report(fmt(v), color_err));
+    } else {
+      println!("{}", colorize_report(fmt(v), color_out));
+    }
+  }
+  fn emit_graph(cmd: &str, path: &str, env_opts: &EnvLoadOptions, overrides: &[(String, String)], gf: GraphFormat, use_color: bool) {
     let penv = std::env::vars().collect();
-    let snap = build_dependency_graph_with_env_and_overrides(Path::new(path), env_opts, &penv, overrides).unwrap_or_else(|e| die(cmd, e));
-    emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e)));
+    let snap = build_dependency_graph_with_env_and_overrides(Path::new(path), env_opts, &penv, overrides).unwrap_or_else(|e| die(cmd, e, use_color));
+    emit_out(cmd, format_dependency_graph(&snap, gf).unwrap_or_else(|e| die(cmd, e, use_color)), use_color);
   }
-  fn load_env(path: &str, opts: &EnvLoadOptions) -> CliEnvResult {
-    let r = load_cli_env_for_config(path, opts).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}")));
-    report_env_parse_warnings(&r.loaded.diagnostics);
+  fn load_env(path: &str, opts: &EnvLoadOptions, quiet: bool, use_color: bool) -> CliEnvResult {
+    let r = load_cli_env_for_config(path, opts).unwrap_or_else(|e| die("", format!("failed to load .env files: {e}"), use_color));
+    if !quiet {
+      report_env_parse_warnings(&r.loaded.diagnostics);
+    }
     r
   }
 
   pub fn run() {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if raw_args.len() >= 2 && raw_args[0] == WORKER_IPC_FLAG {
-      match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1]))) {
+      let c_err = ColorChoice::Auto.should_color_stderr();
+      match run_async(run_supervised_worker(&PathBuf::from(&raw_args[1])), c_err) {
         Ok(c) => return exit_if(c),
-        Err(e) => die("worker", format_startup_error("cordis worker error", &e, None)),
+        Err(e) => die("worker", format_startup_error("cordis worker error", &e, None), c_err),
       }
     }
-    let (cwd_opt, args) = extract_global_cwd(&raw_args).unwrap_or_else(|e| fail_cli(e));
-    if let Some(d) = cwd_opt
+    let (globals, args) = extract_global_options(&raw_args).unwrap_or_else(|e| fail_cli(e, ColorChoice::Auto.should_color_stderr()));
+    let (quiet, out_opts) = (globals.quiet, globals.output_options());
+    let (c_out, c_err) = (globals.color.should_color_stdout(), globals.color.should_color_stderr());
+    if let Some(d) = globals.cwd
       && let Err(e) = std::env::set_current_dir(&d)
     {
-      die("", format!("failed to change working directory to `{}`: {e}", d.display()));
+      die("", format!("failed to change working directory to `{}`: {e}", d.display()), c_err);
     }
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let base_config = WorkerConfig { path: discover_config_path(&cwd), ..WorkerConfig::default() };
-    match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e)) {
+    match parse_args(&args, base_config).unwrap_or_else(|e| fail_cli(e, c_err)) {
       CliAction::Output(t) => emit_text(&t),
       CliAction::None => {}
       CliAction::Init(o) | CliAction::New(o) => {
@@ -77,62 +106,70 @@ mod app {
         exit_if(run_scaffold_with_args(sc, o.to_create_args(), &cwd));
       }
       CliAction::Info(o) => match o.graph {
-        Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf),
-        None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e)), format_info, false),
+        Some(gf) => emit_graph("info", &o.config_path, &o.env, &o.config_overrides, gf, c_err),
+        None => emit_report("info", o.json, &try_collect_info(&o).unwrap_or_else(|e| die("info", e, c_err)), format_info, false, c_out, c_err),
       },
       CliAction::Check(o) => {
         let r = run_check(&o);
         if !r.is_ok() {
-          emit_report("check", o.json, &r, format_check_report, true);
+          emit_report("check", o.json, &r, format_check_report, true, c_out, c_err);
           std::process::exit(1);
         }
         match o.graph {
-          Some(gf) => emit_graph("check", &o.path, &o.env, &o.config_overrides, gf),
-          None => emit_report("check", o.json, &r, format_check_report, false),
+          Some(gf) => emit_graph("check", &o.path, &o.env, &o.config_overrides, gf, c_err),
+          None if !quiet || o.json => emit_report("check", o.json, &r, format_check_report, false, c_out, c_err),
+          None => {}
         }
       }
-      CliAction::Config(o) => emit_out("config", run_config(&o).unwrap_or_else(|e| die("config", e))),
+      CliAction::Config(o) => emit_out("config", run_config(&o).unwrap_or_else(|e| die("config", e, c_err)), c_err),
       CliAction::Doctor(o) => {
         let r = run_doctor(&o);
-        emit_report("doctor", o.json, &r, format_doctor_report, false);
+        if !quiet || o.json || r.has_failures() {
+          emit_report("doctor", o.json, &r, format_doctor_report, false, c_out, c_err);
+        }
         exit_if(i32::from(r.has_failures()));
       }
-      CliAction::Keygen(o) => emit_res("keygen", run_keygen(&o)),
-      CliAction::SignWasm(o) => emit_res("sign-wasm", run_sign_wasm(&o)),
-      CliAction::SignLedger(o) => emit_res("sign-ledger", run_sign_ledger(&o)),
-      CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o)),
-      CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o)),
-      CliAction::Wit { version, out_path } => emit_res("wit", run_wit(&version, out_path.as_deref())),
+      CliAction::Keygen(o) => emit_res("keygen", run_keygen(&o), quiet, c_err),
+      CliAction::SignWasm(o) => emit_res("sign-wasm", run_sign_wasm(&o), quiet, c_err),
+      CliAction::SignLedger(o) => emit_res("sign-ledger", run_sign_ledger(&o), quiet, c_err),
+      CliAction::VerifyLedger(o) => emit_res("verify-ledger", run_verify_ledger(&o), quiet, c_err),
+      CliAction::VerifyWasm(o) => emit_res("verify-wasm", run_verify_wasm(&o), quiet, c_err),
+      CliAction::Wit { version, out_path } => emit_res("wit", run_wit(&version, out_path.as_deref()), false, c_err),
       CliAction::Schema { service, schema_path, out_path } => emit_res(
         "schema",
         match schema_path.as_deref() {
           Some(p) => run_schema_file(p, out_path.as_deref()),
           None => run_schema(service.as_deref(), out_path.as_deref()),
         },
+        false,
+        c_err,
       ),
-      CliAction::Manifest(a) => emit_res("manifest", run_manifest(&a)),
+      CliAction::Manifest(a) => emit_res("manifest", run_manifest(&a), false, c_err),
       CliAction::Completions(sh) => print!("{}", generate_completions(sh)),
       CliAction::Build(o) => {
-        let env = load_env(&o.path, &o.env);
-        exit_if(run_async(run_build_with_cli_env(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides)).unwrap_or_else(|e| die("build", e)));
+        let env = load_env(&o.path, &o.env, quiet, c_err);
+        exit_if(run_async(run_build_with_cli_env_and_output(&o, &env, o.env.env_prefix.as_deref(), &o.config_overrides, out_opts), c_err).unwrap_or_else(|e| die("build", e, c_err)));
       }
       CliAction::Dev(mut o) => {
-        let env = load_env(&o.config.path, &o.env);
+        let env = load_env(&o.config.path, &o.env, quiet, c_err);
         (o.config.mode, o.config.env) = (Some(env.mode.clone()), o.env.clone());
-        exit_if(run_async(run_dev_with_cli_env(*o, &env)).unwrap_or_else(|e| die("dev", e)));
+        exit_if(run_async(run_dev_with_cli_env_and_output(*o, &env, out_opts), c_err).unwrap_or_else(|e| die("dev", e, c_err)));
       }
       CliAction::Run(mut r) => {
         let cp = r.config.path.clone();
-        let env = load_env(&cp, &r.env);
+        let env = load_env(&cp, &r.env, quiet, c_err);
         (r.config.mode, r.config.env) = (Some(env.mode), r.env);
+        if quiet && r.config.log_level.is_none() {
+          r.config.log_level = Some("error".to_owned());
+        }
         if r.in_process {
-          exit_if(run_async(run_in_process_with_env(r.config, None)).unwrap_or_else(|e| die("", format_startup_error("cordis error", &e, Some(&cp)))));
+          exit_if(run_async(run_in_process_with_env(r.config, None), c_err).unwrap_or_else(|e| die("", format_startup_error("cordis error", &e, Some(&cp)), c_err)));
         } else {
-          let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e));
+          let mut sp = WorkerLaunchSpec::current_exe().unwrap_or_else(|e| die("", e, c_err));
           if !env.disabled && !r.config.watch {
             sp.extra_env.extend(extra_env_pairs(&env.loaded));
           }
-          exit_if(run_async(Supervisor::new(r.config, sp).run()).unwrap_or_else(|e| die("supervisor", format_startup_error("cordis supervisor error", &e, Some(&cp)))).exit_code);
+          exit_if(run_async(Supervisor::new(r.config, sp).run(), c_err).unwrap_or_else(|e| die("supervisor", format_startup_error("cordis supervisor error", &e, Some(&cp)), c_err)).exit_code);
         }
       }
     }

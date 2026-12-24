@@ -23,10 +23,10 @@ pub use cordis_package_wasm::bridges as wasm_bridges;
 
 // ── Minimal CLI & Runtime Public Surface (used by `main.rs`) ────────────────
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-pub use builder::{run_build_with_cli_env, run_dev_with_cli_env};
+pub use builder::{run_build_with_cli_env, run_build_with_cli_env_and_output, run_dev_with_cli_env, run_dev_with_cli_env_and_output};
 #[cfg(not(target_arch = "wasm32"))]
 pub use cli::discover_config_path;
-pub use cli::{CORDIS_VERSION, CliError, extract_global_cwd, format_error, generate_completions};
+pub use cli::{CORDIS_VERSION, CliError, CliOutputOptions, ColorChoice, GlobalOptions, extract_global_cwd, extract_global_options, format_error, format_error_with_color, generate_completions};
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 pub use {
   cli::env::loader::load_cli_env_for_config,
