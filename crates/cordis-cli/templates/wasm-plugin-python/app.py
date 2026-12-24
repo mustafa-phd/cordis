@@ -91,6 +91,74 @@ def encode_plugin_response(resp: PluginResponse) -> bytes:
     )
 
 
+def skip_varint_u64(data: bytes, offset: int) -> int:
+    for i in range(10):
+        if offset >= len(data):
+            raise ValueError("truncated postcard i64 varint")
+        byte = data[offset]
+        offset += 1
+        if i == 9 and byte > 0x01:
+            raise ValueError("postcard i64 varint overflow")
+        if (byte & 0x80) == 0:
+            return offset
+    raise ValueError("malformed postcard i64 varint")
+
+
+def skip_wasm_config_value(data: bytes, offset: int) -> tuple[str | None, int]:
+    tag, offset = decode_varint(data, offset)
+    if tag == 0:
+        return None, offset
+    if tag == 1:
+        if offset >= len(data) or data[offset] > 1:
+            raise ValueError("invalid postcard bool")
+        return None, offset + 1
+    if tag == 2:
+        return None, skip_varint_u64(data, offset)
+    if tag == 3:
+        if len(data) - offset < 8:
+            raise ValueError("truncated postcard f64")
+        return None, offset + 8
+    if tag == 4:
+        text, offset = decode_postcard_str(data, offset)
+        return text, offset
+    if tag == 5:
+        count, offset = decode_varint(data, offset)
+        if count > len(data) - offset:
+            raise ValueError("invalid postcard config array")
+        for _ in range(count):
+            _, offset = decode_varint(data, offset)
+        return None, offset
+    if tag == 6:
+        count, offset = decode_varint(data, offset)
+        if count > (len(data) - offset) // 2:
+            raise ValueError("invalid postcard config object")
+        for _ in range(count):
+            _, offset = decode_postcard_str(data, offset)
+            _, offset = decode_varint(data, offset)
+        return None, offset
+    raise ValueError("unknown postcard WasmConfigValue tag")
+
+
+def decode_config_entries_greeting(data: bytes) -> str | None:
+    count, offset = decode_varint(data, 0)
+    if count > len(data) - offset:
+        raise ValueError("invalid postcard WasmConfigEntry count")
+    greeting: str | None = None
+    for _ in range(count):
+        key, offset = decode_postcard_str(data, offset)
+        val_str, offset = skip_wasm_config_value(data, offset)
+        node_count, offset = decode_varint(data, offset)
+        if node_count > len(data) - offset:
+            raise ValueError("invalid postcard WasmConfigEntry nodes")
+        for _ in range(node_count):
+            _, offset = skip_wasm_config_value(data, offset)
+        if greeting is None and val_str is not None and key == "greeting":
+            greeting = val_str
+    if offset != len(data):
+        raise ValueError("trailing bytes in postcard WasmConfigEntry list")
+    return greeting
+
+
 class Guest(plugin.exports.Guest):
     def __init__(self) -> None:
         self._greeting = "Hello"
@@ -98,14 +166,20 @@ class Guest(plugin.exports.Guest):
     def apply(self, config: bytes) -> None:
         self._greeting = "Hello"
         if config:
+            raw_greeting: str | None = None
             try:
-                raw_greeting, end = decode_postcard_str(config, 0)
-            except (ValueError, UnicodeDecodeError) as exc:
-                raise plugin.types.Err(str(exc)) from exc
-            if end != len(config):
-                raise plugin.types.Err("trailing bytes in postcard PluginConfig")
-            trimmed = raw_greeting.strip()
-            self._greeting = trimmed if trimmed else "Hello"
+                raw_greeting = decode_config_entries_greeting(config)
+            except (ValueError, UnicodeDecodeError):
+                try:
+                    fallback, end = decode_postcard_str(config, 0)
+                except (ValueError, UnicodeDecodeError) as exc:
+                    raise plugin.types.Err(str(exc)) from exc
+                if end != len(config):
+                    raise plugin.types.Err("trailing bytes in postcard PluginConfig")
+                raw_greeting = fallback
+            if raw_greeting is not None:
+                trimmed = raw_greeting.strip()
+                self._greeting = trimmed if trimmed else "Hello"
         host.provide(PLUGIN_NAME)
 
     def on_event(self, topic: str, payload: bytes) -> None:

@@ -141,6 +141,150 @@ std::string trim_ascii(std::string_view input, std::string_view fallback) {
     return std::string(input.substr(start, end - start));
 }
 
+bool skip_varint_u64(const uint8_t *buf, size_t len, size_t &offset) {
+    uint32_t shift = 0;
+    while (offset < len && shift < 70) {
+        uint8_t byte = buf[offset++];
+        if (shift == 63 && byte > 0x01u) {
+            return false;
+        }
+        if ((byte & 0x80u) == 0) {
+            return true;
+        }
+        shift += 7;
+    }
+    return false;
+}
+
+bool read_postcard_string_view(const uint8_t *buf, size_t len, size_t &offset, std::string_view &out) {
+    uint32_t str_len = 0;
+    if (!read_varint_u32(buf, len, offset, str_len) || str_len > len - offset) {
+        return false;
+    }
+    if (!is_valid_utf8(buf + offset, str_len)) {
+        return false;
+    }
+    out = std::string_view(reinterpret_cast<const char *>(buf + offset), str_len);
+    offset += str_len;
+    return true;
+}
+
+bool skip_wasm_config_value(
+    const uint8_t *buf,
+    size_t len,
+    size_t &offset,
+    std::string_view *out_str,
+    bool *out_is_str
+) {
+    if (out_is_str != nullptr) {
+        *out_is_str = false;
+    }
+    uint32_t tag = 0;
+    if (!read_varint_u32(buf, len, offset, tag)) {
+        return false;
+    }
+    switch (tag) {
+        case 0:
+            return true;
+        case 1:
+            if (offset >= len || buf[offset] > 1u) {
+                return false;
+            }
+            ++offset;
+            return true;
+        case 2:
+            return skip_varint_u64(buf, len, offset);
+        case 3:
+            if (len - offset < 8u) {
+                return false;
+            }
+            offset += 8u;
+            return true;
+        case 4: {
+            std::string_view text;
+            if (!read_postcard_string_view(buf, len, offset, text)) {
+                return false;
+            }
+            if (out_str != nullptr && out_is_str != nullptr) {
+                *out_str = text;
+                *out_is_str = true;
+            }
+            return true;
+        }
+        case 5: {
+            uint32_t count = 0;
+            if (!read_varint_u32(buf, len, offset, count) || count > len - offset) {
+                return false;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t idx = 0;
+                if (!read_varint_u32(buf, len, offset, idx)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        case 6: {
+            uint32_t count = 0;
+            if (!read_varint_u32(buf, len, offset, count) || count > (len - offset) / 2u) {
+                return false;
+            }
+            for (uint32_t i = 0; i < count; ++i) {
+                std::string_view key;
+                uint32_t node = 0;
+                if (!read_postcard_string_view(buf, len, offset, key) ||
+                    !read_varint_u32(buf, len, offset, node)) {
+                    return false;
+                }
+            }
+            return true;
+        }
+        default:
+            return false;
+    }
+}
+
+bool decode_config_entries_greeting(
+    const uint8_t *buf,
+    size_t len,
+    std::string_view &out_greeting,
+    bool &out_found
+) {
+    out_greeting = {};
+    out_found = false;
+
+    size_t offset = 0;
+    uint32_t entry_count = 0;
+    if (!read_varint_u32(buf, len, offset, entry_count) || entry_count > len - offset) {
+        return false;
+    }
+    for (uint32_t i = 0; i < entry_count; ++i) {
+        std::string_view key;
+        if (!read_postcard_string_view(buf, len, offset, key)) {
+            return false;
+        }
+        std::string_view val_str;
+        bool is_str = false;
+        if (!skip_wasm_config_value(buf, len, offset, &val_str, &is_str)) {
+            return false;
+        }
+        uint32_t node_count = 0;
+        if (!read_varint_u32(buf, len, offset, node_count) || node_count > len - offset) {
+            return false;
+        }
+        for (uint32_t j = 0; j < node_count; ++j) {
+            if (!skip_wasm_config_value(buf, len, offset, nullptr, nullptr)) {
+                return false;
+            }
+        }
+        if (!out_found && is_str && key == "greeting") {
+            out_greeting = val_str;
+            out_found = true;
+        }
+    }
+    return offset == len;
+}
+
 }  // namespace
 
 extern "C" {
@@ -148,14 +292,22 @@ extern "C" {
 bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t *err) {
     g_greeting = "Hello";
     if (config->len > 0) {
-        size_t offset = 0;
-        std::string raw_greeting;
-        if (!read_postcard_string(config->ptr, config->len, offset, raw_greeting) ||
-            offset != config->len) {
-            plugin_string_dup(err, "invalid postcard PluginConfig payload");
-            return false;
+        std::string_view entry_greeting;
+        bool found_greeting = false;
+        if (decode_config_entries_greeting(config->ptr, config->len, entry_greeting, found_greeting)) {
+            if (found_greeting) {
+                g_greeting = trim_ascii(entry_greeting, "Hello");
+            }
+        } else {
+            size_t offset = 0;
+            std::string raw_greeting;
+            if (!read_postcard_string(config->ptr, config->len, offset, raw_greeting) ||
+                offset != config->len) {
+                plugin_string_dup(err, "invalid postcard PluginConfig payload");
+                return false;
+            }
+            g_greeting = trim_ascii(raw_greeting, "Hello");
         }
-        g_greeting = trim_ascii(raw_greeting, "Hello");
     }
 
     plugin_string_t svc;

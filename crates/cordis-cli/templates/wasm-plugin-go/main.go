@@ -71,17 +71,137 @@ func encodePluginResponse(resp PluginResponse) []byte {
 	return out
 }
 
+func readPostcardU32(src []byte) (uint32, []byte, error) {
+	v, read := binary.Uvarint(src)
+	if read <= 0 || v > math.MaxUint32 {
+		return 0, nil, errors.New("invalid postcard u32 varint")
+	}
+	return uint32(v), src[read:], nil
+}
+
+func skipWasmConfigValue(src []byte) (string, bool, []byte, error) {
+	tag, rest, err := readPostcardU32(src)
+	if err != nil {
+		return "", false, nil, err
+	}
+	switch tag {
+	case 0:
+		return "", false, rest, nil
+	case 1:
+		if len(rest) < 1 || rest[0] > 1 {
+			return "", false, nil, errors.New("invalid postcard bool")
+		}
+		return "", false, rest[1:], nil
+	case 2:
+		_, read := binary.Uvarint(rest)
+		if read <= 0 {
+			return "", false, nil, errors.New("invalid postcard i64 varint")
+		}
+		return "", false, rest[read:], nil
+	case 3:
+		if len(rest) < 8 {
+			return "", false, nil, errors.New("truncated postcard f64")
+		}
+		return "", false, rest[8:], nil
+	case 4:
+		s, next, err := readPostcardString(rest)
+		if err != nil {
+			return "", false, nil, err
+		}
+		return s, true, next, nil
+	case 5:
+		count, next, err := readPostcardU32(rest)
+		if err != nil || uint64(count) > uint64(len(next)) {
+			return "", false, nil, errors.New("invalid postcard config array")
+		}
+		for i := uint32(0); i < count; i++ {
+			_, next, err = readPostcardU32(next)
+			if err != nil {
+				return "", false, nil, err
+			}
+		}
+		return "", false, next, nil
+	case 6:
+		count, next, err := readPostcardU32(rest)
+		if err != nil || uint64(count) > uint64(len(next))/2 {
+			return "", false, nil, errors.New("invalid postcard config object")
+		}
+		for i := uint32(0); i < count; i++ {
+			_, next, err = readPostcardString(next)
+			if err != nil {
+				return "", false, nil, err
+			}
+			_, next, err = readPostcardU32(next)
+			if err != nil {
+				return "", false, nil, err
+			}
+		}
+		return "", false, next, nil
+	default:
+		return "", false, nil, errors.New("unknown postcard WasmConfigValue tag")
+	}
+}
+
+func decodeConfigEntriesGreeting(src []byte) (string, bool, error) {
+	count, rest, err := readPostcardU32(src)
+	if err != nil || uint64(count) > uint64(len(rest)) {
+		return "", false, errors.New("invalid postcard WasmConfigEntry count")
+	}
+	greeting := ""
+	found := false
+	for i := uint32(0); i < count; i++ {
+		var key string
+		key, rest, err = readPostcardString(rest)
+		if err != nil {
+			return "", false, err
+		}
+		var valStr string
+		var isStr bool
+		valStr, isStr, rest, err = skipWasmConfigValue(rest)
+		if err != nil {
+			return "", false, err
+		}
+		var nodeCount uint32
+		nodeCount, rest, err = readPostcardU32(rest)
+		if err != nil || uint64(nodeCount) > uint64(len(rest)) {
+			return "", false, errors.New("invalid postcard WasmConfigEntry nodes")
+		}
+		for j := uint32(0); j < nodeCount; j++ {
+			_, _, rest, err = skipWasmConfigValue(rest)
+			if err != nil {
+				return "", false, err
+			}
+		}
+		if !found && isStr && key == "greeting" {
+			greeting = valStr
+			found = true
+		}
+	}
+	if len(rest) != 0 {
+		return "", false, errors.New("trailing bytes in postcard WasmConfigEntry list")
+	}
+	return greeting, found, nil
+}
+
 func init() {
 	guest.Exports.Apply = func(config cm.List[uint8]) cm.Result[string, struct{}, string] {
 		configuredGreeting = "Hello"
 		raw := config.Slice()
 		if len(raw) > 0 {
-			greeting, rest, err := readPostcardString(raw)
-			if err != nil || len(rest) != 0 {
-				return cm.Err[cm.Result[string, struct{}, string]]("invalid postcard PluginConfig payload")
-			}
-			if trimmed := strings.TrimSpace(greeting); trimmed != "" {
-				configuredGreeting = trimmed
+			if greeting, found, err := decodeConfigEntriesGreeting(raw); err == nil {
+				if found {
+					if trimmed := strings.TrimSpace(greeting); trimmed != "" {
+						configuredGreeting = trimmed
+					}
+				}
+			} else {
+				greeting, rest, strErr := readPostcardString(raw)
+				if strErr != nil || len(rest) != 0 {
+					return cm.Err[cm.Result[string, struct{}, string]]("invalid postcard PluginConfig payload")
+				}
+				if trimmed := strings.TrimSpace(greeting); trimmed != "" {
+					configuredGreeting = trimmed
+				}
 			}
 		}
 		return host.Provide(pluginName)

@@ -85,16 +85,121 @@ function encodePluginResponse(resp: PluginResponse): Uint8Array {
   ])
 }
 
+function skipVarintU64(bytes: Uint8Array, offset: number): number {
+  for (let i = 0; i < 10; i++) {
+    if (offset >= bytes.length) {
+      throw new Error('truncated postcard i64 varint')
+    }
+    const byte = bytes[offset++]
+    if (i === 9 && byte > 0x01) {
+      throw new Error('postcard i64 varint overflow')
+    }
+    if ((byte & 0x80) === 0) {
+      return offset
+    }
+  }
+  throw new Error('malformed postcard i64 varint')
+}
+
+function skipWasmConfigValue(bytes: Uint8Array, offset: number): [string | null, number] {
+  let tag: number
+  ;[tag, offset] = decodeVarint(bytes, offset)
+  switch (tag) {
+    case 0:
+      return [null, offset]
+    case 1: {
+      if (offset >= bytes.length || bytes[offset] > 1) {
+        throw new Error('invalid postcard bool')
+      }
+      return [null, offset + 1]
+    }
+    case 2:
+      return [null, skipVarintU64(bytes, offset)]
+    case 3: {
+      if (bytes.length - offset < 8) {
+        throw new Error('truncated postcard f64')
+      }
+      return [null, offset + 8]
+    }
+    case 4: {
+      const [str, next] = decodePostcardString(bytes, offset)
+      return [str, next]
+    }
+    case 5: {
+      let count: number
+      ;[count, offset] = decodeVarint(bytes, offset)
+      if (count > bytes.length - offset) {
+        throw new Error('invalid postcard config array')
+      }
+      for (let i = 0; i < count; i++) {
+        ;[, offset] = decodeVarint(bytes, offset)
+      }
+      return [null, offset]
+    }
+    case 6: {
+      let count: number
+      ;[count, offset] = decodeVarint(bytes, offset)
+      if (count > Math.floor((bytes.length - offset) / 2)) {
+        throw new Error('invalid postcard config object')
+      }
+      for (let i = 0; i < count; i++) {
+        ;[, offset] = decodePostcardString(bytes, offset)
+        ;[, offset] = decodeVarint(bytes, offset)
+      }
+      return [null, offset]
+    }
+    default:
+      throw new Error('unknown postcard WasmConfigValue tag')
+  }
+}
+
+function decodeConfigEntriesGreeting(bytes: Uint8Array): string | null {
+  let [count, offset] = decodeVarint(bytes, 0)
+  if (count > bytes.length - offset) {
+    throw new Error('invalid postcard WasmConfigEntry count')
+  }
+  let greeting: string | null = null
+  for (let i = 0; i < count; i++) {
+    let key: string
+    ;[key, offset] = decodePostcardString(bytes, offset)
+    let valStr: string | null
+    ;[valStr, offset] = skipWasmConfigValue(bytes, offset)
+    let nodeCount: number
+    ;[nodeCount, offset] = decodeVarint(bytes, offset)
+    if (nodeCount > bytes.length - offset) {
+      throw new Error('invalid postcard WasmConfigEntry nodes')
+    }
+    for (let j = 0; j < nodeCount; j++) {
+      ;[, offset] = skipWasmConfigValue(bytes, offset)
+    }
+    if (greeting === null && valStr !== null && key === 'greeting') {
+      greeting = valStr
+    }
+  }
+  if (offset !== bytes.length) {
+    throw new Error('trailing bytes in postcard WasmConfigEntry list')
+  }
+  return greeting
+}
+
 export const guest = {
   apply(config: Uint8Array): void {
     configuredGreeting = 'Hello'
     if (config && config.length > 0) {
-      const [rawGreeting, end] = decodePostcardString(config, 0)
-      if (end !== config.length) {
-        throw new Error('trailing bytes in postcard PluginConfig')
+      let rawGreeting: string | null = null
+      try {
+        rawGreeting = decodeConfigEntriesGreeting(config)
+      } catch {
+        const [fallback, end] = decodePostcardString(config, 0)
+        if (end !== config.length) {
+          throw new Error('trailing bytes in postcard PluginConfig')
+        }
+        rawGreeting = fallback
       }
-      const trimmed = rawGreeting.trim()
-      configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
+      if (rawGreeting !== null) {
+        const trimmed = rawGreeting.trim()
+        configuredGreeting = trimmed.length > 0 ? trimmed : 'Hello'
+      }
     }
     provide(PLUGIN_NAME)
   },
