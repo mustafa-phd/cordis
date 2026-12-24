@@ -578,7 +578,7 @@ fn island_directives_and_runtime_contract() {
     "data-cordis-island=\"VisibleEmptyMargin\" data-cordis-client=\"visible\" data-cordis-props=",
     "data-cordis-island=\"MediaIsland\" data-cordis-client=\"media\" data-cordis-media=\"(min-width: 768px)\"",
     "data-cordis-island=\"OnlyIsland\" data-cordis-client=\"only\" data-cordis-only=\"wasm\"", "data-cordis-island=\"OnlyNoHint\" data-cordis-client=\"only\" data-cordis-props=",
-    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if(!customElements.get('cordis-island'))", "document.currentScript&&document.currentScript.remove()", "window.$cordisIslands",
+    "data-cordis-island=\"DefaultIsland\" data-cordis-props=", "if(!customElements.get('cordis-island'))", "Document.prototype", "EventTarget.prototype", "window.$cordisIslands",
     "window.$cordisRegisterIsland", "DOMContentLoaded", "data-cordis-margin", "rootMargin", "atob(", "new Uint8Array(", "requestIdleCallback", "cancelIdleCallback", "setTimeout", "clearTimeout",
     "IntersectionObserver", "disconnect()", "matchMedia", "removeEventListener", "disconnectedCallback()",
   ] {
@@ -738,8 +738,8 @@ async fn out_of_order_suspense_streaming_and_nested_slots() {
   assert!(c0.contains("<template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading fast...</span><!--/cordis-s-1-->"));
   assert!(!c0.contains("<div id=\"cordis-s-") && !c0.ends_with("</body></html>") && c0.ends_with("</script>") && !c0.contains("document.querySelector"));
   for needle in [
-    "<script>window.$cordisRC=", "document.getElementById('cordis-c-'+i)", "document.getElementById('cordis-s-'+i)", "n.nodeType===8&&n.nodeValue===end", "s.replaceWith(t.content)", "t.remove()",
-    "aria-live','polite'", "role','status'", "preventScroll:true", "e.setAttribute('tabindex','-1')", "document.currentScript.remove()",
+    "<script>window.$cordisRC=", "Document.prototype", "byId('cordis-c-'+i)", "byId('cordis-s-'+i)", "n.nodeType===8&&n.nodeValue===end", "s.replaceWith(t.content)", "t.remove()",
+    "aria-live','polite'", "role','status'", "preventScroll:true", "e.setAttribute('tabindex','-1')", "Object.getOwnPropertyDescriptor(dp,p)",
     "a[href],button:not([disabled]),input:not([disabled]):not([type=\"hidden\"]),select:not([disabled]),textarea:not([disabled]),[tabindex]:not([tabindex=\"-1\"])",
   ] {
     assert!(c0.contains(needle), "missing {needle}");
@@ -1321,7 +1321,7 @@ async fn streaming_security_attrs_template_breakouts_and_linear_slots() {
     (h("template").child(raw("a</template>b")), "<template>a</template>b&lt;/template>"),
     (fragment([raw("<svg><style>"), raw("</template><script>alert(1)</script></style></svg>")]), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (fragment([raw("<svg><g><template>"), raw("</g></svg></template><script>alert(1)</script>")]), "<svg><g><template></g></svg>&lt;/template><script>alert(1)</script>"),
-    (fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")]), "<svg><template></template></svg>&lt;/template><script>alert(1)</script>"),
+    (fragment([h("svg").child(h("template")), raw("</template><script>alert(1)</script>")]), "<svg><template>&lt;/template></svg>&lt;/template><script>alert(1)</script>"),
     (fragment([raw("<template id=\"nested\"><div>"), raw("hello</div></template>")]), "<template id=\"nested\"><div>hello</div></template>"),
   ] {
     assert_eq!(slot_template_body(&collect_slot(node).await), expected_inner);
@@ -2447,4 +2447,319 @@ async fn automatic_rfc8288_link_header_synthesis_dedup_limits_and_toggle() {
   let mut rh = RenderHead::new();
   rh.register_fn(|_| vec![stylesheet("/a.css"), link("modulepreload", "/b.js")]).register_fn(|_| vec![stylesheet("/a.css"), link("preload", "/c.woff2").attr("as", "font")]);
   assert_eq!(rh.collect_link_headers(&PageInfo::new("/", "Home")), vec!["</a.css>; rel=preload; as=style", "</b.js>; rel=modulepreload", "</c.woff2>; rel=preload; as=font"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn streaming_template_confines_mixed_raw_element_text_and_island_breakouts() {
+  // 1. Mixed raw comment + structured h("template") must NOT desync comment mode or increment depth
+  let comment_breakout = collect_slot(fragment([raw("<!--"), h("template"), raw("--></template><script>alert(1)</script>")])).await;
+  assert_eq!(slot_template_body(&comment_breakout), "<!--<template>&lt;/template>-->&lt;/template><script>alert(1)</script>");
+  assert!(comment_breakout.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+
+  // 2. Mixed raw quoted attribute + structured h("template") must stay inside attribute mode
+  let attr_breakout = collect_slot(fragment([raw("<div title=\""), h("template"), raw("\"></template><script>alert(1)</script>")])).await;
+  assert_eq!(slot_template_body(&attr_breakout), "<div title=\"<template>&lt;/template>\">&lt;/template><script>alert(1)</script>");
+
+  // 3. Html::Text("--") inside open comment advances CommentState so trailing > closes comment and escapes </template>
+  let text_comment_close = collect_slot(fragment([raw("<!--"), Html::from("--"), raw("></template><script>alert(1)</script>")])).await;
+  assert_eq!(slot_template_body(&text_comment_close), "<!--\x2d\x2d>&lt;/template><script>alert(1)</script>");
+
+  // 4. Html::Raw open attribute + structured element with quoted attribute closes attribute cleanly
+  let attr_elem_mix = collect_slot(fragment([raw("<span title=\""), h("div").attr("class", "a"), raw("></template><script>alert(1)</script>")])).await;
+  let attr_body = slot_template_body(&attr_elem_mix);
+  assert!(attr_body.contains("&lt;/template><script>alert(1)</script>"), "body: {attr_body}");
+  assert!(!attr_body.contains("</template>"), "unescaped </template> leaked: {attr_body}");
+
+  // 5. Html::Text("]]") inside SVG CDATA closes CDATA so trailing > returns to Data mode and escapes </template>
+  let text_cdata_close = collect_slot(fragment([raw("<svg><![CDATA[foo"), Html::from("]]"), raw("></template><script>alert(1)</script>")])).await;
+  assert_eq!(slot_template_body(&text_cdata_close), "<svg><![CDATA[foo]]>&lt;/template><script>alert(1)</script>");
+
+  // 6. Html::Island inside open comment stays confined
+  let island_comment = collect_slot(fragment([raw("<!--"), Html::Island(Cow::Borrowed("X"), vec![], None, Box::new(h("span").text("hi"))), raw("--></template><script>alert(1)</script>")])).await;
+  assert!(island_comment.contains("-->&lt;/template><script>alert(1)</script></template><script>"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn streaming_template_handles_foreign_breakouts_integration_points_and_split_tags() {
+  for (payload, expected) in [
+    ("<svg><div><plaintext>", "<svg><div>&lt;plaintext>"),
+    ("<svg><foreignObject><textarea>", "<svg><foreignObject><textarea></textarea>"),
+    ("<svg><foreignObject><template>hi</template></foreignObject></svg>", "<svg><foreignObject><template>hi</template></foreignObject></svg>"),
+    ("<svg><foreignObject><template>hi</template></template></foreignObject></svg>", "<svg><foreignObject><template>hi</template>&lt;/template></foreignObject></svg>"),
+    ("<math><mtext><textarea>", "<math><mtext><textarea></textarea>"),
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi</template></annotation-xml></math>"),
+    ("<svg></br><plaintext>", "<svg></br>&lt;plaintext>"),
+    ("<math></p><textarea>draft", "<math></p><textarea>draft</textarea>"),
+    ("<svg><desc><textarea>unclosed", "<svg><desc><textarea>unclosed</textarea>"),
+    ("<svg><p>breakout</p><template>nested", "<svg><p>breakout</p><template>nested</template>"),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(slot_template_body(&chunk), expected, "foreign breakout/integration mismatch for {payload:?}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+
+  // Cross-chunk splits of longer integration point tags (<foreignObject>, </foreignObject>, <annotation-xml>, </annotation-xml>) and </template>
+  for (unsplit, chunks) in [
+    ("<svg><foreignObject><template>hi</template></foreignObject></svg></template>", vec!["<svg><foreign", "Object><tem", "plate>hi</tem", "plate></foreign", "Object></svg></templ", "ate>"]),
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math></template>", vec!["<math><annotation-", "xml><template>hi</template></annotation-", "xml></math></template>"]),
+    ("<svg><foreignObject><textarea>draft", vec!["<svg><foreig", "nObject><text", "area>draft"]),
+  ] {
+    let expected = slot_template_body(&collect_slot(raw(unsplit)).await).to_owned();
+    let split_chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
+    assert_eq!(slot_template_body(&split_chunk), expected, "split mismatch for {chunks:?}");
+    assert!(split_chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn swap_and_island_runtimes_resist_dom_clobbering_via_prototypes() {
+  // Extract exact SWAP_RUNTIME_BODY from an OOO stream shell
+  let swap_page = doc(Vec::<Html>::new(), [suspense("loading", async { h("p").text("done") })]);
+  let mut stream = render_stream(swap_page);
+  let shell = next_ok(&mut stream).await;
+  let swap_start = shell.find("<script>").expect("swap script open") + "<script>".len();
+  let swap_end = shell[swap_start..].find("</script>").expect("swap script close") + swap_start;
+  let swap_js = &shell[swap_start..swap_end];
+
+  // Extract exact ISLAND_RUNTIME_BODY from an island render
+  let island_html = render_sync(doc([h("title").text("Clobber")], [make_island("SafeIsland", Some(ClientDirective::Load))]));
+  let isl_start = island_html.find("<script>").expect("island script open") + "<script>".len();
+  let isl_end = island_html[isl_start..].find("</script>").expect("island script close") + isl_start;
+  let island_js = &island_html[isl_start..isl_end];
+
+  const CLOBBER_VM_JS: &str = r#"
+const vm = require('vm');
+const assert = require('assert');
+const swapJs = process.env.CORDIS_SWAP_JS;
+const islandJs = process.env.CORDIS_ISLAND_JS;
+
+// Fake clobbering <img> element that shadows properties on `document`
+const clobberImg = { tagName: 'IMG', remove() { throw new Error('clobbered remove called'); } };
+
+const realListeners = new Map();
+const realHeadChildren = [];
+const realBodyChildren = [];
+const realById = new Map();
+let currentScriptRemoved = 0;
+let replaced = false;
+
+class EventTarget {}
+EventTarget.prototype.addEventListener = function(type, fn, opts) {
+  if (!realListeners.has(type)) realListeners.set(type, []);
+  realListeners.get(type).push({ fn, opts });
+};
+
+class Document extends EventTarget {}
+let headMoved = false;
+const realHead = {
+  firstElementChild: null,
+  appendChild(n) { headMoved = true; realHeadChildren.push(n); },
+};
+const realBody = {
+  appendChild(n) { realBodyChildren.push(n); if (n.id) realById.set(n.id, n); },
+};
+const realCurrentScript = {
+  remove() { currentScriptRemoved += 1; },
+};
+
+Object.defineProperties(Document.prototype, {
+  head: { get() { return realHead; }, configurable: true },
+  body: { get() { return realBody; }, configurable: true },
+  activeElement: { get() { return null; }, configurable: true },
+  currentScript: { get() { return realCurrentScript; }, configurable: true },
+  readyState: { get() { return 'loading'; }, configurable: true },
+});
+Document.prototype.getElementById = function(id) {
+  return realById.get(id) || null;
+};
+Document.prototype.createElement = function(tag) {
+  const attrs = {};
+  return {
+    tagName: tag.toUpperCase(),
+    id: '',
+    style: {},
+    textContent: '',
+    setAttribute(k, v) { attrs[k] = v; },
+    getAttribute(k) { return attrs[k] ?? null; },
+  };
+};
+
+// Create document instance and CLOBBER all own properties with fake <img> objects
+const doc = new Document();
+for (const key of ['getElementById', 'createElement', 'head', 'body', 'activeElement', 'currentScript', 'readyState', 'addEventListener']) {
+  Object.defineProperty(doc, key, { value: clobberImg, configurable: true, writable: true });
+}
+
+// Wire up fake head template, content template, and slot marker in realById
+const metaNode = {
+  nodeType: 1,
+  tagName: 'META',
+  hasAttribute: () => false,
+  getAttribute: (k) => (k === 'name' ? 'description' : 'ok'),
+  remove() {},
+};
+realById.set('cordis-head-0', {
+  content: {
+    get firstChild() {
+      return headMoved ? null : metaNode;
+    },
+  },
+  remove() {},
+});
+realById.set('cordis-c-0', {
+  content: {
+    querySelector: () => null,
+    firstElementChild: null,
+  },
+  remove() {},
+});
+const endComment = { nodeType: 8, nodeValue: '/cordis-s-0', nextSibling: null, remove() {} };
+realById.set('cordis-s-0', {
+  nextSibling: endComment,
+  replaceWith() { replaced = true; },
+});
+
+class CustomEvent {
+  constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; }
+}
+class HTMLElement {
+  constructor(attrs = {}) { this._attrs = { ...attrs }; this.isConnected = true; }
+  getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+  dispatchEvent() { return true; }
+}
+const registry = new Map();
+const sandbox = {
+  console,
+  atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+  Uint8Array, Set, Proxy, Object, CustomEvent, HTMLElement, Document, EventTarget,
+  document: doc,
+  customElements: { get: (n) => registry.get(n), define: (n, c) => registry.set(n, c) },
+  setTimeout: (fn) => fn(),
+  clearTimeout() {},
+};
+sandbox.window = sandbox;
+
+// 1. Execute SWAP_RUNTIME_BODY and invoke $cordisRC(0) under full DOM clobbering
+vm.runInNewContext(swapJs, sandbox);
+assert.strictEqual(typeof sandbox.$cordisRC, 'function');
+assert.strictEqual(currentScriptRemoved, 1, 'swap runtime must remove its own currentScript via Document.prototype');
+sandbox.$cordisRC(0);
+assert.strictEqual(replaced, true, 'swap must succeed despite clobbered document.getElementById/body/activeElement');
+assert.strictEqual(realHeadChildren.length, 1, 'head merge must append to real Document.prototype.head');
+assert.strictEqual(realBodyChildren.length, 1, 'live region must be created via Document.prototype.createElement and appended to real body');
+assert.strictEqual(realBodyChildren[0].id, 'cordis-live');
+assert.strictEqual(currentScriptRemoved, 2, '$cordisRC(0) must remove its currentScript via Document.prototype');
+
+// 2. Execute ISLAND_RUNTIME_BODY under full DOM clobbering
+vm.runInNewContext(islandJs, sandbox);
+assert.ok(registry.has('cordis-island'), 'cordis-island must register despite clobbered document');
+assert.ok(realListeners.has('DOMContentLoaded'), 'DOMContentLoaded must attach via EventTarget.prototype.addEventListener');
+assert.strictEqual(currentScriptRemoved, 3, 'island runtime must remove its currentScript via Document.prototype');
+
+const IslandCtor = registry.get('cordis-island');
+let hydrated = false;
+const el = new IslandCtor({ 'data-cordis-island': 'SafeIsland', 'data-cordis-props': '' });
+el.connectedCallback();
+sandbox.$cordisRegisterIsland('SafeIsland', () => { hydrated = true; });
+assert.strictEqual(hydrated, true, 'island must hydrate despite DOM clobbering');
+"#;
+
+  let output = std::process::Command::new("node").arg("-e").arg(CLOBBER_VM_JS).env("CORDIS_SWAP_JS", swap_js).env("CORDIS_ISLAND_JS", island_js).output().expect("spawn node");
+  assert!(output.status.success(), "DOM clobbering VM test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_order_modes() {
+  // 1. Static <title>, <meta name="description">, <link rel="stylesheet"> paired with direct <head> suspense
+  let make_static_plus_susp = || {
+    doc(
+      [
+        h("title").text("Static Title"),
+        meta("description", "Static Desc"),
+        stylesheet("/app.css"),
+        suspense(Html::Empty, async { fragment([h("title").text("Dup Title"), meta("description", "Dup Desc"), stylesheet("/app.css"), meta("robots", "index"), stylesheet("/extra.css")]) }),
+      ],
+      [h("main").text("body")],
+    )
+  };
+  let buf = render_to_string(make_static_plus_susp()).await;
+  assert_eq!(buf.matches("<title>").count(), 1, "buffered: {buf}");
+  assert!(buf.contains("<title>Static Title</title>") && !buf.contains("Dup Title"));
+  assert_eq!(buf.matches("name=\"description\"").count(), 1, "buffered: {buf}");
+  assert!(buf.contains("Static Desc") && !buf.contains("Dup Desc"));
+  assert_eq!(buf.matches("href=\"/app.css\"").count(), 1, "buffered: {buf}");
+  assert!(buf.contains(r#"<meta name="robots" content="index">"#) && buf.contains(r#"<link rel="stylesheet" href="/extra.css">"#));
+
+  let io = collect_stream_str(make_static_plus_susp(), Some(in_order_opts(ErrorMode::Fallback))).await;
+  assert_eq!(io, buf, "in-order must match buffered deduplication");
+
+  let ooo = collect_stream_str(make_static_plus_susp(), None).await;
+  assert_eq!(ooo.matches("<title>").count(), 1, "ooo: {ooo}");
+  assert!(!ooo.contains("Dup Title") && !ooo.contains("Dup Desc"));
+  assert_eq!(ooo.matches("href=\"/app.css\"").count(), 1, "ooo: {ooo}");
+  assert!(ooo.contains(r#"<meta name="robots" content="index">"#) && ooo.contains(r#"<link rel="stylesheet" href="/extra.css">"#));
+
+  // 2. Two sibling direct <head> suspense boundaries resolving to the same keys emit each key once
+  let make_siblings = || {
+    doc(
+      [
+        suspense(Html::Empty, async { fragment([h("title").text("First"), meta("description", "One"), stylesheet("/shared.css")]) }),
+        suspense(Html::Empty, async { fragment([h("title").text("Second"), meta("description", "Two"), stylesheet("/shared.css"), meta("author", "Cordis")]) }),
+      ],
+      [h("main").text("siblings")],
+    )
+  };
+  for (label, html) in [
+    ("buffered", render_to_string(make_siblings()).await),
+    ("in-order", collect_stream_str(make_siblings(), Some(in_order_opts(ErrorMode::Fallback))).await),
+    ("ooo", collect_stream_str(make_siblings(), None).await),
+  ] {
+    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
+    assert_eq!(html.matches("name=\"description\"").count(), 1, "{label}: {html}");
+    assert_eq!(html.matches("href=\"/shared.css\"").count(), 1, "{label}: {html}");
+    assert_eq!(html.matches("name=\"author\"").count(), 1, "{label}: {html}");
+  }
+
+  // 3. Nested <head> suspense inherits head_slots membership and deduplicates late children
+  let make_nested = || {
+    doc(
+      [
+        h("title").text("Outer Title"),
+        suspense(Html::Empty, async { fragment([meta("outer", "1"), suspense(Html::Empty, async { fragment([h("title").text("Nested Dup"), meta("outer", "dup"), meta("inner", "2")]) })]) }),
+      ],
+      [h("main").text("nested")],
+    )
+  };
+  for (label, html) in [
+    ("buffered", render_to_string(make_nested()).await),
+    ("in-order", collect_stream_str(make_nested(), Some(in_order_opts(ErrorMode::Fallback))).await),
+    ("ooo", collect_stream_str(make_nested(), None).await),
+  ] {
+    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
+    assert!(!html.contains("Nested Dup"), "{label}: {html}");
+    assert_eq!(html.matches("name=\"outer\"").count(), 1, "{label}: {html}");
+    assert!(!html.contains("content=\"dup\""), "{label}: {html}");
+    assert!(html.contains(r#"<meta name="inner" content="2">"#), "{label}: {html}");
+  }
+
+  // 4. Error fallback on failing <head> suspense deduplicates against static head keys
+  let make_err_fb = || {
+    doc(
+      [h("title").text("Static Title"), try_suspense_with_fallback(Html::Empty, Some(fragment([h("title").text("Fallback Dup"), meta("fb-only", "yes")])), async { Err::<Html, _>("head-fail") })],
+      [h("main").text("err-fb")],
+    )
+  };
+  for (label, html) in [
+    ("buffered", render_to_string(make_err_fb()).await),
+    ("in-order", collect_stream_str(make_err_fb(), Some(in_order_opts(ErrorMode::Fallback))).await),
+    ("ooo", collect_stream_str(make_err_fb(), None).await),
+  ] {
+    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
+    assert!(html.contains("<title>Static Title</title>") && !html.contains("Fallback Dup"), "{label}: {html}");
+    assert!(html.contains(r#"<meta name="fb-only" content="yes">"#), "{label}: {html}");
+  }
 }
