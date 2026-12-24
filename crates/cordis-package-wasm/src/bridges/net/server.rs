@@ -49,6 +49,19 @@ fn route_can_shadow_reserved_prefix(path_segs: &[&str], reserved_segs: &[&str]) 
   true
 }
 
+fn matches_any_prefix(prefixes: &[String], norm_segs: &[&str], matcher: impl Fn(&[&str], &[&str]) -> bool) -> bool {
+  let mut pfx_buf = Vec::new();
+  prefixes.iter().any(|pfx| {
+    let trimmed = pfx.trim();
+    if trimmed.is_empty() {
+      return false;
+    }
+    pfx_buf.clear();
+    pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
+    matcher(norm_segs, &pfx_buf)
+  })
+}
+
 fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_prefixes: &[String]) -> Result<(), String> {
   if !path.starts_with('/') || path.bytes().any(|b| b.is_ascii_whitespace() || matches!(b, b'\0' | b'\r' | b'\n' | b'\\' | b'?' | b'#')) {
     return Err(format!("access denied: invalid plugin route path {path:?}"));
@@ -69,29 +82,10 @@ fn validate_plugin_route_path(path: &str, reserved_prefixes: &[String], allowed_
       norm_segs.push(seg);
     }
   }
-  let mut pfx_buf = Vec::new();
-  if reserved_prefixes.iter().any(|pfx| {
-    let trimmed = pfx.trim();
-    if trimmed.is_empty() {
-      return false;
-    }
-    pfx_buf.clear();
-    pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
-    route_can_shadow_reserved_prefix(&norm_segs, &pfx_buf)
-  }) {
+  if matches_any_prefix(reserved_prefixes, &norm_segs, route_can_shadow_reserved_prefix) {
     return Err(format!("access denied: route path {path:?} targets or shadows a reserved host prefix"));
   }
-  if !allowed_prefixes.is_empty()
-    && !allowed_prefixes.iter().any(|pfx| {
-      let trimmed = pfx.trim();
-      if trimmed.is_empty() {
-        return false;
-      }
-      pfx_buf.clear();
-      pfx_buf.extend(trimmed.split('/').filter(|s| !s.is_empty()));
-      segments_match_prefix(&norm_segs, &pfx_buf, false)
-    })
-  {
+  if !allowed_prefixes.is_empty() && !matches_any_prefix(allowed_prefixes, &norm_segs, |n, p| segments_match_prefix(n, p, false)) {
     return Err(format!("access denied: route path {path:?} is outside allowed route prefixes"));
   }
   Ok(())
@@ -486,24 +480,27 @@ impl ServerRouteRegistry {
           return Ok(None);
         };
         #[derive(serde::Serialize)]
-        struct BorrowedHttpRequestEnvelope<'a> {
+        struct BorrowedHttpRequestEnvelope<'a, B> {
           method: &'a str,
           url: &'a str,
           path: &'a str,
           query: &'a [(String, String)],
           headers: Vec<(&'a str, &'a str)>,
           params: &'a std::collections::BTreeMap<String, String>,
-          body: &'a [u8],
+          body: B,
         }
-        #[derive(serde::Serialize)]
-        struct BorrowedHttpStreamingRequestEnvelope<'a> {
-          method: &'a str,
-          url: &'a str,
-          path: &'a str,
-          query: &'a [(String, String)],
-          headers: Vec<(&'a str, &'a str)>,
-          params: &'a std::collections::BTreeMap<String, String>,
-          body_stream_id: u64,
+        macro_rules! make_envelope {
+          ($body:expr) => {
+            BorrowedHttpRequestEnvelope {
+              method: req.method(),
+              url: req.url(),
+              path: req.path(),
+              query: req.query(),
+              headers: req.headers().iter().collect(),
+              params: &req.params().named,
+              body: $body,
+            }
+          };
         }
         if mode.is_inbound_streaming() {
           let body_stream = req.stream().await?;
@@ -531,9 +528,7 @@ impl ServerRouteRegistry {
             (id, stream_handle)
           };
           let guard = Some(InboundRequestGuard { registry: Arc::clone(&reg), stream_id });
-          let headers: Vec<(&str, &str)> = req.headers().iter().collect();
-          let envelope =
-            BorrowedHttpStreamingRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers, params: &req.params().named, body_stream_id: stream_id };
+          let envelope = make_envelope!(stream_id);
           let map_call_err = |e: crate::WasmHostError| {
             if stream_handle.overflowed.load(Ordering::Acquire) { HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into() } else { ServerError::internal(e.to_string()) }
           };
@@ -544,8 +539,7 @@ impl ServerRouteRegistry {
         if body.len() > max_payload_bytes {
           return Err(HttpError::new(413, Some("Payload Too Large")).with_code("PAYLOAD_TOO_LARGE").into());
         }
-        let headers: Vec<(&str, &str)> = req.headers().iter().collect();
-        let envelope = BorrowedHttpRequestEnvelope { method: req.method(), url: req.url(), path: req.path(), query: req.query(), headers, params: &req.params().named, body: &body };
+        let envelope = make_envelope!(body.as_slice());
         dispatch_route_envelope(handle, &res, &ev, &envelope, mode.is_outbound_streaming(), max_payload_bytes, None, |e| ServerError::internal(e.to_string())).await?;
         Ok(None)
       })

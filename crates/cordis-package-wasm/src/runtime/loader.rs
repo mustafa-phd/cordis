@@ -1,11 +1,10 @@
 use super::capability::{CapabilitySource, WasmCapabilityCeilingPolicy, WasmCapabilitySet};
 use super::engine::{
-  ComponentSpec, InstanceFactory, PluginInstanceHost, build_engine_components, contextualize_wasmtime_error, default_plugin_name_from_path, extract_config_bytes, handle_delivery_err,
-  has_wasm_sig_suffix, instantiate_plugin_pre, record_wasm_ledger_event, resolve_manifest_plugin_name, set_store_epoch_callback, validate_fs_root, validate_manifest_config_bytes,
-  validate_wasm_component_header, validate_wasm_file_path,
+  ComponentSpec, InstanceFactory, PluginInstanceHost, build_engine_components, default_plugin_name_from_path, extract_config_bytes, handle_delivery_err, has_wasm_sig_suffix, instantiate_plugin_pre,
+  record_wasm_ledger_event, resolve_manifest_plugin_name, validate_fs_root, validate_manifest_config_bytes, validate_wasm_component_header, validate_wasm_file_path,
 };
 use super::handle::{
-  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, LiveBindings, PluginPre, WasmPluginHandle, WasmPluginHandleSlot,
+  CachedCompiledPlugin, CompiledWasmPlugin, InFlightCompileGuard, InFlightCompileMap, InFlightCompileOutcome, InFlightCompileSender, PluginPre, WasmPluginHandle, WasmPluginHandleSlot,
   WasmPluginObserver, current_active_plugin_stack, run_with_timeout, with_inherited_plugin_stack,
 };
 use super::rpc::PluginResourceRegistry;
@@ -13,7 +12,7 @@ use super::store::WasmStoreState;
 #[cfg(feature = "wasi-http")]
 use super::wasi_http;
 use crate::abi::WasmLogSink;
-use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
+use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage};
 use crate::limits::{WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
 use crate::safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow};
@@ -549,60 +548,37 @@ impl WasmPluginLoader {
       }
     };
     let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
-    let (name, signer, verified_manifest_digest) = match (manifest.as_ref(), envelope.as_ref()) {
-      (Some(m), opt_env) => {
+    let (name, v_signer) = match manifest.as_ref() {
+      Some(m) => {
         let v = self.verify_manifest_integrity(m, &m.name, None, digest)?;
         let name = if path.is_some() { resolve_manifest_plugin_name(m, path.as_deref()) } else { fallback_name };
-        let (signer, verified_md) = if let Some(env) = opt_env {
-          if require_signature && m.has_policy_overrides() && env.body.manifest_digest.is_none() {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-          }
-          let check_manifest = env.body.manifest_digest.is_some().then_some(m);
-          let verified = self.verify_envelope_sync(&name, digest, env, check_manifest)?;
-          (verified.signer_key_id, env.body.manifest_digest)
-        } else if m.signature.is_some() {
-          (v.signer_key_id, Some(manifest_canonical_digest(m)))
-        } else if require_signature {
-          let Some(p) = path.as_deref() else {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-          };
-          let sidecar = self.load_sidecar_envelope_sync(p, &name, &bytes, Some(digest))?;
-          if m.has_policy_overrides() && sidecar.body.manifest_digest.is_none() {
-            self.record_ledger_event("wasm.rejected", &name, digest, None);
-            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-          }
-          let check_manifest = sidecar.body.manifest_digest.is_some().then_some(m);
-          let verified = self.verify_envelope_sync(&name, digest, &sidecar, check_manifest)?;
-          (verified.signer_key_id, sidecar.body.manifest_digest)
-        } else {
-          (v.signer_key_id, None)
-        };
-        (name, signer, verified_md)
+        (name, v.signer_key_id)
       }
-      (None, Some(e)) => {
-        let verified = self.verify_envelope_sync(&fallback_name, digest, e, None)?;
-        (fallback_name, verified.signer_key_id, e.body.manifest_digest)
+      None => (fallback_name, None),
+    };
+    let effective_env = if let Some(env) = envelope {
+      Some(env)
+    } else if require_signature && manifest.as_ref().is_none_or(|m| m.signature.is_none()) {
+      let Some(p) = path.as_deref() else {
+        self.record_ledger_event("wasm.rejected", &name, digest, None);
+        return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+      };
+      Some(self.load_sidecar_envelope_sync(p, &name, &bytes, Some(digest))?)
+    } else {
+      None
+    };
+    let (signer, verified_manifest_digest) = if let Some(env) = effective_env.as_ref() {
+      if require_signature && manifest.as_ref().is_some_and(WasmPluginManifest::has_policy_overrides) && env.body.manifest_digest.is_none() {
+        self.record_ledger_event("wasm.rejected", &name, digest, None);
+        return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
       }
-      (None, None) => {
-        let (signer, verified_md) = if require_signature {
-          match path.as_deref() {
-            Some(p) => {
-              let sidecar = self.load_sidecar_envelope_sync(p, &fallback_name, &bytes, Some(digest))?;
-              let verified = self.verify_envelope_sync(&fallback_name, digest, &sidecar, None)?;
-              (verified.signer_key_id, sidecar.body.manifest_digest)
-            }
-            None => {
-              self.record_ledger_event("wasm.rejected", &fallback_name, digest, None);
-              return Err(WasmHostError::UnsignedPluginRejected { plugin_name: fallback_name });
-            }
-          }
-        } else {
-          (None, None)
-        };
-        (fallback_name, signer, verified_md)
-      }
+      let check_manifest = manifest.as_ref().filter(|_| env.body.manifest_digest.is_some());
+      let verified = self.verify_envelope_sync(&name, digest, env, check_manifest)?;
+      (verified.signer_key_id, env.body.manifest_digest)
+    } else if let Some(m) = manifest.as_ref().filter(|m| m.signature.is_some()) {
+      (v_signer, Some(manifest_canonical_digest(m)))
+    } else {
+      (v_signer, None)
     };
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
@@ -704,30 +680,20 @@ impl WasmPluginLoader {
     self.compile_verified_bytes_async_inner(prepared).await.map(Some)
   }
 
+  async fn load_source(&self, source: WasmSource, options: ComponentOptions) -> Result<Component, WasmHostError> {
+    let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
+    let compiled = self.compile(source, compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
+    self.into_component(compiled, options)
+  }
+
   /// Compiles a WASM plugin from in-memory bytes and wraps it into a Cordis [`Component`] in one step.
   pub async fn load_bytes(&self, name: impl Into<String>, bytes: impl Into<Vec<u8>>, options: ComponentOptions) -> Result<Component, WasmHostError> {
-    let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
-    let compiled =
-      self.compile(WasmSource::bytes(name, bytes.into()), compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
-    self.into_component(compiled, options)
+    self.load_source(WasmSource::bytes(name, bytes.into()), options).await
   }
 
   /// Compiles a WASM plugin from a `.wasm` file path and wraps it into a Cordis [`Component`] in one step.
   pub async fn load_file(&self, path: impl Into<PathBuf>, options: ComponentOptions) -> Result<Component, WasmHostError> {
-    let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
-    let compiled = self.compile(WasmSource::file(path), compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
-    self.into_component(compiled, options)
-  }
-
-  fn resolve_manifestless_capabilities(&self, plugin_name: &str) -> WasmCapabilitySet {
-    match &self.capability_ceiling {
-      WasmCapabilityCeilingPolicy::Allowlist(ceiling) => ceiling.clone(),
-      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let key = plugin_name.trim();
-        if key.is_empty() { default } else { ceilings.get(key).unwrap_or(default) }.clone()
-      }
-      WasmCapabilityCeilingPolicy::TrustGatedPassthrough { fallback } => fallback.clone(),
-    }
+    self.load_source(WasmSource::file(path), options).await
   }
 
   /// Wraps a [`CompiledWasmPlugin`] into a Cordis [`Component`] with optional manifest policy clamping and lifecycle observer.
@@ -739,7 +705,7 @@ impl WasmPluginLoader {
         return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
       }
       self.validate_loader_wasi_policy()?;
-      let caps = self.resolve_manifestless_capabilities(compiled.name());
+      let caps = self.capability_ceiling.ceiling_for_plugin(compiled.name()).clone();
       return Ok(self.build_component(compiled, options.inject, self.limits.clone(), self.wasi_policy.clone(), self.fs_root.clone(), caps, CapabilitySource::Loader, None, options.observer));
     };
     let digest = compiled.digest();
@@ -758,15 +724,7 @@ impl WasmPluginLoader {
     let wasi = self.resolve_manifest_wasi_policy_with_limits(m, &limits)?;
     let fs_root = self.resolve_manifest_fs_root(m)?;
     let trust_verified = compiled.signer_key_id().is_some() && (!m.has_policy_overrides() || manifest_sig_verified);
-    let requested_caps = WasmCapabilitySet::from_manifest(m)?;
-    let caps = match &self.capability_ceiling {
-      WasmCapabilityCeilingPolicy::PerPlugin { ceilings, default } => {
-        let canonical_id = compiled.name().trim();
-        let ceiling = if !canonical_id.is_empty() { ceilings.get(canonical_id).unwrap_or(default) } else { default };
-        requested_caps.clamp_to(ceiling)
-      }
-      _ => requested_caps.clamp_to_policy(&self.capability_ceiling, trust_verified),
-    };
+    let caps = WasmCapabilitySet::from_manifest(m)?.clamp_to_policy_for_plugin(&self.capability_ceiling, compiled.name(), trust_verified);
     let schema = m.config_schema.clone().map(Arc::new);
     let inject = if !options.inject.names().is_empty() {
       options.inject
@@ -896,34 +854,8 @@ impl WasmPluginLoader {
             let live_instances: Vec<_> = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;
             for mut live in live_instances {
-              if !live.disposed {
-                live.disposed = true;
-                set_store_epoch_callback(&mut live.store, &live.tick_epoch, &live.deadline_tick, None);
-                if matches!(live.bindings, LiveBindings::CordisPlugin(_)) {
-                  if let Err(e) = live.arm_invocation(live.limits.dispose_fuel, 0) {
-                    dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
-                  } else {
-                    match &live.bindings {
-                      LiveBindings::CordisPlugin(plugin_bindings) => match run_with_timeout(live.limits.max_call_duration, plugin_bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
-                        Ok(Ok(())) => {
-                          live.store.data_mut().flush_stdio();
-                        }
-                        Ok(Err(e)) => {
-                          let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
-                          dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, ex));
-                        }
-                        Err(timeout) => {
-                          dispose_err = Some(
-                            WasmHostError::CallTimedOut { timeout }
-                              .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout })),
-                          );
-                        }
-                      },
-                      #[cfg(feature = "wasi-http")]
-                      LiveBindings::WasiHttpProxy(_) => {}
-                    }
-                  }
-                }
+              if let Err(err) = live.dispose(&spec.plugin_name).await {
+                dispose_err = Some(err);
               }
               drop(live);
             }

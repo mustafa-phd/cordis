@@ -81,7 +81,7 @@ macro_rules! plugin {
       f()
     });
   };
-  ($config:ty, $apply:expr) => {
+  ($config:ty, $apply:expr $(, $dispose:expr)? $(,)?) => {
     struct __CordisFnPlugin;
     impl $crate::CordisPlugin for __CordisFnPlugin {
       type Config = $config;
@@ -89,22 +89,13 @@ macro_rules! plugin {
         let f: fn($config) -> Result<(), $crate::String> = $apply;
         f(config)
       }
-    }
-    $crate::export_plugin!(__CordisFnPlugin);
-  };
-  ($config:ty, $apply:expr, $dispose:expr) => {
-    struct __CordisFnPlugin;
-    impl $crate::CordisPlugin for __CordisFnPlugin {
-      type Config = $config;
-      fn apply(config: Self::Config) -> Result<(), $crate::String> {
-        let f: fn($config) -> Result<(), $crate::String> = $apply;
-        f(config)
-      }
-      fn dispose() {
-        let d: fn() = $dispose;
-        d();
-        $crate::runtime::run_disposers();
-      }
+      $(
+        fn dispose() {
+          let d: fn() = $dispose;
+          d();
+          $crate::runtime::run_disposers();
+        }
+      )?
     }
     $crate::export_plugin!(__CordisFnPlugin);
   };

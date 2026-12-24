@@ -62,6 +62,16 @@ impl FsWriteStreamHandle {
     }
     self.abort_handle.abort();
   }
+
+  async fn close_and_take_task(&self, mark_finished: bool) -> Option<tokio::task::JoinHandle<Result<(), String>>> {
+    let mut state = self.state.lock().await;
+    if mark_finished {
+      self.finished.store(true, Ordering::Release);
+    }
+    drop(lock(&self.cancel_tx).take());
+    drop(state.tx.take());
+    state.task.take()
+  }
 }
 
 impl Drop for FsWriteStreamHandle {
@@ -254,11 +264,15 @@ impl WasmFsScope {
       .await
   }
 
+  fn is_within_bounds(&self, canon_root: &Url, target: &Url) -> bool {
+    url_within(canon_root, target) && self.parent_boundary.as_ref().is_none_or(|b| url_within(b, target))
+  }
+
   pub async fn resolve_canonical(&self, vp: &str) -> Result<Url, String> {
     let lexical = self.resolve_sandboxed(vp)?;
     let canon_root = self.canonical_root_url().await.map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?;
     let canon_target = self.fs.realpath(lexical).await.map_err(|e| format!("access denied: failed to resolve virtual path {vp:?}: {}", e.code))?;
-    if !url_within(canon_root, &canon_target) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_target)) {
+    if !self.is_within_bounds(canon_root, &canon_target) {
       return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
     }
     Ok(canon_target)
@@ -278,11 +292,11 @@ impl WasmFsScope {
     }
     let canon_root = self.canonical_root_url().await.map_err(|_| (None, format!("access denied: virtual path {vp:?} escapes sandbox root")))?;
     let canon_parent = self.fs.realpath(parent).await.map_err(|e| (Some(e.code), format!("access denied: failed to resolve parent of virtual path {vp:?}: {}", e.code)))?;
-    if !url_within(canon_root, &canon_parent) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &canon_parent)) {
+    if !self.is_within_bounds(canon_root, &canon_parent) {
       return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
     }
     let target = append_url_segments(&canon_parent, &[leaf], false).map_err(|e| (None, e))?;
-    if !url_within(canon_root, &target) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &target)) {
+    if !self.is_within_bounds(canon_root, &target) {
       return Err((None, format!("access denied: virtual path {vp:?} escapes sandbox root")));
     }
     if target.as_str().trim_end_matches('/') == canon_root.as_str().trim_end_matches('/') {
@@ -303,7 +317,7 @@ impl WasmFsScope {
       Ok(canon_root) => {
         let rel = lexical.as_str().strip_prefix(self.root_url.as_str()).unwrap_or("");
         let rewritten = if rel.is_empty() { canon_root.clone() } else { canon_root.join(rel).map_err(|e| format!("failed to construct canonical target url: {e}"))? };
-        if !url_within(canon_root, &rewritten) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &rewritten)) {
+        if !self.is_within_bounds(canon_root, &rewritten) {
           return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
         }
         rewritten
@@ -562,12 +576,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let mut handle = None;
           super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
           let handle = handle.ok_or_else(|| format!("fs write stream {} not found", req.stream_id))?;
-          let mut state = handle.state.lock().await;
-          handle.finished.store(true, Ordering::Release);
-          drop(lock(&handle.cancel_tx).take());
-          drop(state.tx.take());
-          let task = state.task.take().ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
-          drop(state);
+          let task = handle.close_and_take_task(true).await.ok_or_else(|| format!("fs write stream {} already finished", req.stream_id))?;
           let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
           let res = tokio::time::timeout_at(handle.deadline, task)
             .await
@@ -580,12 +589,7 @@ pub fn fs_rpc_service_with_max_dir_entries(base_scope: WasmFsScope, max_dir_entr
           let mut handle = None;
           super::remove_owned_entry(&write_streams, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| handle = Some(h));
           let aborted = if let Some(handle) = handle {
-            let mut state = handle.state.lock().await;
-            drop(lock(&handle.cancel_tx).take());
-            drop(state.tx.take());
-            let task = state.task.take();
-            drop(state);
-            if let Some(task) = task {
+            if let Some(task) = handle.close_and_take_task(false).await {
               let mut abort_guard = super::TaskAbortGuard::new(task.abort_handle(), || {});
               if tokio::time::timeout_at(handle.deadline, task).await.is_ok() {
                 abort_guard.disarm();
