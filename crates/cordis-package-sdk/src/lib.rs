@@ -800,6 +800,18 @@ pub mod runtime {
       self.headers.push((name.into(), value.into()));
       self
     }
+    /// Replaces all existing case-insensitive matches for `name` with a single header entry.
+    pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+      let name = name.into();
+      self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+      self.headers.push((name, value.into()));
+      self
+    }
+    /// Removes all existing case-insensitive matches for `name`.
+    pub fn remove_header(mut self, name: &str) -> Self {
+      self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+      self
+    }
     /// Attaches a pull-based chunk producer invoked on each host `stream_chunk` request.
     pub fn chunks<F: FnMut(Option<u32>) -> Result<HttpStreamChunkResponse, String> + Send + 'static>(mut self, producer: F) -> Self {
       self.producer = Some(Box::new(producer));
@@ -1411,16 +1423,72 @@ pub mod rpc {
   /// Sandboxed virtual filesystem RPC client (`service = "fs"`).
   pub mod fs {
     use super::*;
-    use crate::fs::{DirEntry, ReadDirResponse, ReadFileResponse, Stats};
+    use crate::fs::{
+      DirEntry, ReadDirResponse, ReadFileRangeRequest, ReadFileRangeResponse, ReadFileResponse, Stats, WriteStreamAbortRequest, WriteStreamAbortResponse, WriteStreamChunkResponse,
+      WriteStreamFinishRequest, WriteStreamOpenResponse,
+    };
     use crate::services::SERVICE_FS;
     rpc_fns! { SERVICE_FS;
       read_file(path: impl AsRef<str>) => "read_file", &(path.as_ref(),) => ReadFileResponse : data -> Vec<u8>;
+      read_file_range(path: impl AsRef<str>, offset: u64, length: u32) => "read_file_range", &ReadFileRangeRequest { path: path.as_ref().to_string(), offset, length } => ReadFileRangeResponse;
       write_file(path: impl AsRef<str>, data: impl AsRef<[u8]>) => "write_file", &(path.as_ref(), data.as_ref()) => ();
+      write_stream_open(path: impl AsRef<str>) => "write_stream_open", &(path.as_ref(),) => WriteStreamOpenResponse : stream_id -> u64;
+      write_stream_chunk(stream_id: u64, chunk: impl AsRef<[u8]>) => "write_stream_chunk", &(stream_id, chunk.as_ref()) => WriteStreamChunkResponse : written -> u32;
+      write_stream_finish(stream_id: u64) => "write_stream_finish", &WriteStreamFinishRequest { stream_id } => ();
+      write_stream_abort(stream_id: u64) => "write_stream_abort", &WriteStreamAbortRequest { stream_id } => WriteStreamAbortResponse : aborted -> bool;
       stat(path: impl AsRef<str>) => "stat", &(path.as_ref(),) => Stats;
       read_dir(path: impl AsRef<str>) => "read_dir", &(path.as_ref(),) => ReadDirResponse : entries -> Vec<DirEntry>;
       mkdir(path: impl AsRef<str>, recursive: bool) => "mkdir", &(path.as_ref(), recursive) => ();
       remove(path: impl AsRef<str>, recursive: bool, force: bool) => "remove", &(path.as_ref(), recursive, force) => ();
       rename(from: impl AsRef<str>, to: impl AsRef<str>) => "rename", &(from.as_ref(), to.as_ref()) => ();
+    }
+
+    /// RAII guard for a chunked filesystem write stream that aborts on drop if not finished.
+    #[derive(Debug)]
+    pub struct FsWriteStream {
+      stream_id: u64,
+      closed: bool,
+    }
+
+    impl FsWriteStream {
+      pub fn open(path: impl AsRef<str>) -> Result<Self, String> {
+        write_stream_open(path).map(Self::from_stream_id)
+      }
+      pub const fn from_stream_id(stream_id: u64) -> Self {
+        Self { stream_id, closed: false }
+      }
+      pub const fn stream_id(&self) -> u64 {
+        self.stream_id
+      }
+      pub const fn is_closed(&self) -> bool {
+        self.closed
+      }
+      pub fn write(&mut self, chunk: impl AsRef<[u8]>) -> Result<u32, String> {
+        if self.closed {
+          return Err(String::from("fs write stream is already closed"));
+        }
+        write_stream_chunk(self.stream_id, chunk)
+      }
+      pub fn finish(mut self) -> Result<(), String> {
+        if self.closed {
+          return Err(String::from("fs write stream is already closed"));
+        }
+        self.closed = true;
+        write_stream_finish(self.stream_id)
+      }
+      pub fn abort(&mut self) -> Result<bool, String> {
+        if self.closed {
+          return Ok(false);
+        }
+        self.closed = true;
+        write_stream_abort(self.stream_id)
+      }
+    }
+
+    impl Drop for FsWriteStream {
+      fn drop(&mut self) {
+        let _ = self.abort();
+      }
     }
   }
 
@@ -1455,6 +1523,11 @@ pub mod rpc {
     }
     pub fn post_postcard<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
       with_encoded(value, |body| send_request("POST", url.as_ref(), &[("content-type", POSTCARD_CONTENT_TYPE)], body)).map_err(|e| e.to_string())?
+    }
+    #[cfg(feature = "json")]
+    pub fn post_json<T: Serialize + ?Sized>(url: impl AsRef<str>, value: &T) -> Result<HttpResponse, String> {
+      let body = serde_json::to_vec(value).map_err(|e| e.to_string())?;
+      send_request("POST", url.as_ref(), &[("content-type", crate::services::http::JSON_CONTENT_TYPE)], &body)
     }
 
     fn is_host_closed_stream_error(err: &str) -> bool {
@@ -1538,6 +1611,9 @@ pub mod rpc {
       }
       pub fn header(&self, name: &str) -> Option<&str> {
         crate::find_header(&self.headers, name)
+      }
+      pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
       }
       pub fn read(&mut self, max_bytes: Option<u32>) -> Result<HttpStreamReadResponse, String> {
         stream_read(self.handle.ensure_open("response")?, max_bytes).inspect(|r| self.handle.closed |= r.eof).inspect_err(|e| self.handle.closed |= is_host_closed_stream_error(e))

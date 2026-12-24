@@ -27,6 +27,9 @@ mod loader_and_cache;
 #[path = "suite/manifest_and_profiles.rs"]
 mod manifest_and_profiles;
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
+#[path = "suite/parity_and_perf.rs"]
+mod parity_and_perf;
+#[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 #[path = "suite/security_hardening.rs"]
 mod security_hardening;
 

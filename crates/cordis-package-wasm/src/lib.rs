@@ -589,6 +589,9 @@ pub mod limits {
       pub fuel_async_yield_interval: Option<u64>,
       pub max_host_calls: Option<u32>,
       pub host_call_fuel_cost: Option<u64>,
+      pub max_invocations_per_instance: Option<u64>,
+      pub max_idle_memory_bytes: Option<usize>,
+      pub idle_ttl: Option<Duration>,
       pub disk_cache: Option<WasmDiskCacheConfig>,
     }
     impl Default for WasmResourceLimits {
@@ -654,6 +657,9 @@ pub mod limits {
           fuel_async_yield_interval: None,
           max_host_calls: host_calls,
           host_call_fuel_cost: Some(DEFAULT_HOST_CALL_FUEL_COST),
+          max_invocations_per_instance: None,
+          max_idle_memory_bytes: None,
+          idle_ttl: None,
           disk_cache: None,
         }
       }
@@ -666,6 +672,15 @@ pub mod limits {
       pub fn validate(&self) -> Result<(), WasmHostError> {
         if self.epoch_tick_interval == Some(Duration::ZERO) {
           return Err(WasmHostError::InvalidManifest("epoch_tick_interval must be greater than zero".into()));
+        }
+        if self.max_invocations_per_instance == Some(0) {
+          return Err(WasmHostError::InvalidManifest("max_invocations_per_instance must be greater than zero".into()));
+        }
+        if self.max_idle_memory_bytes == Some(0) {
+          return Err(WasmHostError::InvalidManifest("max_idle_memory_bytes must be greater than zero".into()));
+        }
+        if self.idle_ttl == Some(Duration::ZERO) {
+          return Err(WasmHostError::InvalidManifest("idle_ttl must be greater than zero".into()));
         }
         Ok(())
       }
@@ -705,7 +720,7 @@ pub mod limits {
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
         o.init_fuel = clamp_opt_min(self.effective_init_fuel(), c.effective_init_fuel());
-        cf!(opt_min initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls);
+        cf!(opt_min initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl);
         o.host_call_fuel_cost = clamp_opt_max(self.host_call_fuel_cost, c.host_call_fuel_cost);
         o
       }
@@ -728,7 +743,10 @@ pub mod limits {
             m.max_stdio_buffer_bytes = v;
             m.max_stdio_bytes = m.max_stdio_bytes.min(v);
           }
-          set!(opt init_fuel, initial_fuel, dispose_fuel, epoch_deadline);
+          set!(opt init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes);
+          if let Some(ms) = o.idle_ttl_ms {
+            m.idle_ttl = Some(Duration::from_millis(ms));
+          }
         }
         Ok(m.clamp_to(self))
       }
@@ -937,6 +955,56 @@ pub mod manifest {
     BoundedLogger,
   }
 
+  #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "snake_case")]
+  pub enum WasmWasiPreopenMode {
+    #[default]
+    ReadOnly,
+    ReadWrite,
+  }
+
+  #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  #[serde(deny_unknown_fields)]
+  pub struct WasmWasiPreopenDir {
+    pub host_path: String,
+    pub guest_path: String,
+    #[serde(default)]
+    pub mode: WasmWasiPreopenMode,
+  }
+
+  impl WasmWasiPreopenDir {
+    pub fn read_only(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
+      Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadOnly }
+    }
+    pub fn read_write(host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
+      Self { host_path: host_path.into(), guest_path: guest_path.into(), mode: WasmWasiPreopenMode::ReadWrite }
+    }
+  }
+
+  fn normalize_guest_preopen_path(path: &str) -> String {
+    let mut parts = Vec::new();
+    for seg in path.split(['/', '\\']) {
+      if seg.is_empty() || seg == "." {
+        continue;
+      }
+      parts.push(seg);
+    }
+    if parts.is_empty() { "/".to_owned() } else { parts.join("/") }
+  }
+
+  fn preopen_host_paths_match(a: &str, b: &str) -> bool {
+    if a == b {
+      return true;
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        return ca == cb;
+      }
+    }
+    false
+  }
+
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
   #[serde(default, deny_unknown_fields)]
   pub struct WasmWasiPolicy {
@@ -949,6 +1017,7 @@ pub mod manifest {
     pub allow_monotonic_clock: bool,
     pub max_stdio_line_bytes: Option<usize>,
     pub max_stdio_buffer_bytes: Option<usize>,
+    pub preopened_dirs: Vec<WasmWasiPreopenDir>,
   }
   impl WasmWasiPolicy {
     pub fn new() -> Self {
@@ -977,6 +1046,16 @@ pub mod manifest {
     pub fn with_args(mut self, a: impl IntoIterator<Item = impl Into<String>>) -> Self {
       self.args.extend(a.into_iter().map(Into::into));
       self
+    }
+    pub fn with_preopened_dir(mut self, dir: WasmWasiPreopenDir) -> Self {
+      self.preopened_dirs.push(dir);
+      self
+    }
+    pub fn with_read_only_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
+      self.with_preopened_dir(WasmWasiPreopenDir::read_only(host_path, guest_path))
+    }
+    pub fn with_read_write_dir(self, host_path: impl Into<String>, guest_path: impl Into<String>) -> Self {
+      self.with_preopened_dir(WasmWasiPreopenDir::read_write(host_path, guest_path))
     }
     pub const fn effective_allow_stdout(&self) -> bool {
       matches!(self.stdio_mode, WasmWasiStdioMode::BoundedLogger) && self.allow_stdout
@@ -1009,6 +1088,28 @@ pub mod manifest {
       }
       if self.args.iter().any(|a| a.contains('\0')) {
         return Err(inv("wasi.args entry cannot contain NUL"));
+      }
+      let mut seen_guests = HashSet::new();
+      for dir in &self.preopened_dirs {
+        if dir.host_path.trim().is_empty() {
+          return Err(inv("wasi.preopened_dirs host_path cannot be empty"));
+        }
+        if dir.guest_path.trim().is_empty() {
+          return Err(inv("wasi.preopened_dirs guest_path cannot be empty"));
+        }
+        if dir.host_path.contains('\0') || dir.guest_path.contains('\0') {
+          return Err(inv("wasi.preopened_dirs path cannot contain NUL"));
+        }
+        if dir.host_path.split(['/', '\\']).any(|seg| seg == "..") {
+          return Err(inv(format!("wasi.preopened_dirs host_path {:?} cannot contain '..' segments", dir.host_path)));
+        }
+        if dir.guest_path.split(['/', '\\']).any(|seg| seg == "..") {
+          return Err(inv(format!("wasi.preopened_dirs guest_path {:?} cannot contain '..' segments", dir.guest_path)));
+        }
+        let norm_guest = normalize_guest_preopen_path(&dir.guest_path);
+        if !seen_guests.insert(norm_guest) {
+          return Err(inv(format!("wasi.preopened_dirs contains duplicate guest_path {:?}", dir.guest_path)));
+        }
       }
       Ok(())
     }
@@ -1048,6 +1149,22 @@ pub mod manifest {
           }
         }
       }
+      let mut preopened_dirs = Vec::new();
+      if !ceiling.preopened_dirs.is_empty() {
+        let mut seen_guests = HashSet::new();
+        for req in &self.preopened_dirs {
+          let norm_guest = normalize_guest_preopen_path(&req.guest_path);
+          if let Some(allowed) = ceiling.preopened_dirs.iter().find(|c| normalize_guest_preopen_path(&c.guest_path) == norm_guest && preopen_host_paths_match(&c.host_path, &req.host_path))
+            && seen_guests.insert(norm_guest)
+          {
+            let mode = match (req.mode, allowed.mode) {
+              (WasmWasiPreopenMode::ReadWrite, WasmWasiPreopenMode::ReadWrite) => WasmWasiPreopenMode::ReadWrite,
+              _ => WasmWasiPreopenMode::ReadOnly,
+            };
+            preopened_dirs.push(WasmWasiPreopenDir { host_path: allowed.host_path.clone(), guest_path: req.guest_path.clone(), mode });
+          }
+        }
+      }
       Self {
         stdio_mode: if is_log { WasmWasiStdioMode::BoundedLogger } else { WasmWasiStdioMode::Drop },
         allow_stdout: is_log && self.allow_stdout && ceiling.allow_stdout && out_c,
@@ -1058,6 +1175,7 @@ pub mod manifest {
         allow_monotonic_clock: self.allow_monotonic_clock && ceiling.allow_monotonic_clock && mono_c,
         max_stdio_line_bytes: Some(res_line),
         max_stdio_buffer_bytes: Some(res_buf),
+        preopened_dirs,
       }
     }
   }
@@ -1088,6 +1206,9 @@ pub mod manifest {
     pub initial_fuel: Option<u64>,
     pub dispose_fuel: Option<u64>,
     pub epoch_deadline: Option<u64>,
+    pub max_invocations_per_instance: Option<u64>,
+    pub max_idle_memory_bytes: Option<usize>,
+    pub idle_ttl_ms: Option<u64>,
   }
   impl WasmManifestLimits {
     pub fn validate(&self) -> Result<(), WasmHostError> {
@@ -1096,7 +1217,8 @@ pub mod manifest {
       }
       nz!(
         max_memory_bytes, max_payload_bytes, max_stdio_line_bytes, max_stdio_buffer_bytes, max_head_hooks_per_plugin, event_queue_capacity, max_concurrent_instances, prewarm_instances,
-        min_idle_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline
+        min_idle_instances, max_table_elements, max_instances, max_tables, max_memories, init_fuel, initial_fuel, dispose_fuel, epoch_deadline, max_invocations_per_instance, max_idle_memory_bytes,
+        idle_ttl_ms
       );
       for (pair, msg) in [
         ((self.max_stdio_line_bytes, self.max_stdio_buffer_bytes), "limits.max_stdio_line_bytes cannot exceed limits.max_stdio_buffer_bytes"),
