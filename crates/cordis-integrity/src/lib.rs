@@ -1258,13 +1258,14 @@ pub mod pqc {
     }
 
     pub fn try_revoke(&mut self, id: Blake3Hash) -> Result<bool, IntegrityError> {
-      self.keys.remove(&id);
       if self.revoked.contains(&id) {
+        self.keys.remove(&id);
         return Ok(false);
       }
       if self.revoked.len() >= Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
         return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: self.revoked.len().saturating_add(1) });
       }
+      self.keys.remove(&id);
       Ok(self.revoked.insert(id))
     }
 

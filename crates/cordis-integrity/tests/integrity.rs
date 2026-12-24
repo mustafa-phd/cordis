@@ -1621,17 +1621,21 @@ fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
   assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   // Idempotent try_revoke of already-revoked hash succeeds.
   assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
+  // try_revoke at capacity is atomic: active key remains trusted when LimitExceeded is returned.
+  let kp_id = kp.public_key().key_id();
+  store.insert(kp.public_key().clone()).unwrap();
+  assert!(store.contains(&kp_id));
+  assert_eq!(store.try_revoke(kp_id), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  assert!(store.contains(&kp_id));
   // try_extend_from rejects without mutating self when merged revocations would exceed cap.
   let mut other = TrustStore::new();
   other.try_revoke(extra_hash).unwrap();
   assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
   assert!(!store.is_revoked(&extra_hash));
   // Local revoke is lossless even at capacity: removes active key, records revocation, and blocks re-insertion.
-  store.insert(kp.public_key().clone()).unwrap();
-  assert!(store.contains(&kp.public_key().key_id()));
-  assert!(store.revoke(kp.public_key().key_id()));
-  assert!(!store.contains(&kp.public_key().key_id()));
-  assert!(store.is_revoked(&kp.public_key().key_id()));
+  assert!(store.revoke(kp_id));
+  assert!(!store.contains(&kp_id));
+  assert!(store.is_revoked(&kp_id));
   assert!(matches!(store.insert(kp.public_key().clone()), Err(IntegrityError::InvalidKey(_))));
 
   // 5. Forged SeqAccess::size_hint on TrustStore::deserialize rejects before reading any element.
@@ -2326,6 +2330,9 @@ fn trust_store_revocation_and_merge_are_lossless_at_capacity() {
   assert!(!store.contains(&id_merged));
   assert!(store.is_revoked(&id_local));
   assert!(store.is_revoked(&id_merged));
+
+  // 3. to_postcard still refuses to emit a store exceeding the wire revocation limit.
+  assert!(matches!(store.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, .. })));
 }
 
 #[cfg(feature = "ledger")]
