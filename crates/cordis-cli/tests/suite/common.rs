@@ -22,6 +22,7 @@ impl TempDir {
     Self(path)
   }
 
+  #[cfg(feature = "runtime")]
   pub(crate) fn path(&self) -> &Path {
     &self.0
   }

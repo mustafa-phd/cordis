@@ -223,3 +223,88 @@ async fn keygen_rollback_raw_secret_key_loading_and_unsupported_version_rejectio
   let async_err = load_secret_key_async(&bad_env_path).await.expect_err("async loader must reject unsupported version");
   assert!(async_err.contains("unsupported secret key version 99"), "got: {async_err}");
 }
+
+#[test]
+fn verify_ledger_enforces_trust_store_validity_windows_and_revocation() {
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  use cordis_integrity::{MlDsa65Keypair, TrustStore};
+
+  let dir = TempDir::new("ledger-trust-windows");
+  let ledger_path = dir.path().join("run.ledger.postcard");
+  let sk_path = dir.path().join("signer.sk");
+  let pk_path = dir.path().join("signer.pk");
+
+  // Create and persist a minimal valid ledger, then sign it.
+  let mut ledger = IntegrityLedger::new();
+  ledger.append_postcard("test.event", &"payload").expect("append ledger entry");
+  let ledger_bytes = ledger.to_postcard().expect("serialize ledger");
+  std::fs::write(&ledger_path, &ledger_bytes).unwrap();
+
+  let kp = MlDsa65Keypair::generate().expect("generate keypair");
+  std::fs::write(&sk_path, kp.secret_key().try_to_bytes().expect("sk bytes")).unwrap();
+  #[cfg(unix)]
+  {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(&sk_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+  }
+  std::fs::write(&pk_path, kp.public_key().to_bytes()).unwrap();
+
+  let signed =
+    run_sign_ledger(&SignLedgerOptions { ledger_path: ledger_path.to_string_lossy().into_owned(), secret_key_path: sk_path.to_string_lossy().into_owned(), out_path: None }).expect("sign ledger");
+
+  let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("system clock after epoch").as_secs();
+
+  // 1. Expired key (`expires_at` in the past) must fail closed.
+  let mut expired_store = TrustStore::new();
+  expired_store.insert_with_window(kp.public_key().clone(), Some(1), Some(now.saturating_sub(60))).expect("insert expired key");
+  let expired_path = dir.path().join("expired.truststore");
+  std::fs::write(&expired_path, postcard::to_allocvec(&expired_store).expect("encode expired store")).unwrap();
+  let expired_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ledger_path.to_string_lossy().into_owned(),
+    sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+    trust_keys: vec![expired_path.to_string_lossy().into_owned()],
+  })
+  .expect_err("expired trust store key must fail verification");
+  assert!(expired_err.to_ascii_lowercase().contains("expired"), "expected expired error, got: {expired_err}");
+
+  // 2. Not-yet-valid key (`not_before` in the future) must fail closed.
+  let mut future_store = TrustStore::new();
+  future_store.insert_with_window(kp.public_key().clone(), Some(now + 3600), Some(now + 7200)).expect("insert future key");
+  let future_path = dir.path().join("future.truststore");
+  std::fs::write(&future_path, postcard::to_allocvec(&future_store).expect("encode future store")).unwrap();
+  let future_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ledger_path.to_string_lossy().into_owned(),
+    sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+    trust_keys: vec![future_path.to_string_lossy().into_owned()],
+  })
+  .expect_err("not-yet-valid trust store key must fail verification");
+  assert!(future_err.to_ascii_lowercase().contains("not yet valid"), "expected not-yet-valid error, got: {future_err}");
+
+  // 3. Revoked key must fail closed.
+  let mut revoked_store = TrustStore::new();
+  let key_id = revoked_store.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).expect("insert key");
+  revoked_store.revoke(key_id);
+  let revoked_path = dir.path().join("revoked.truststore");
+  std::fs::write(&revoked_path, postcard::to_allocvec(&revoked_store).expect("encode revoked store")).unwrap();
+  let revoked_err = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ledger_path.to_string_lossy().into_owned(),
+    sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+    trust_keys: vec![revoked_path.to_string_lossy().into_owned()],
+  })
+  .expect_err("revoked trust store key must fail verification");
+  assert!(revoked_err.to_ascii_lowercase().contains("revoked"), "expected revoked error, got: {revoked_err}");
+
+  // 4. Active key within `[not_before, expires_at]` must succeed.
+  let mut valid_store = TrustStore::new();
+  valid_store.insert_with_window(kp.public_key().clone(), Some(now.saturating_sub(60)), Some(now + 3600)).expect("insert valid key");
+  let valid_path = dir.path().join("valid.truststore");
+  std::fs::write(&valid_path, postcard::to_allocvec(&valid_store).expect("encode valid store")).unwrap();
+  let verified = run_verify_ledger(&VerifyLedgerOptions {
+    ledger_path: ledger_path.to_string_lossy().into_owned(),
+    sig_path: Some(signed.signature_path.to_string_lossy().into_owned()),
+    trust_keys: vec![valid_path.to_string_lossy().into_owned()],
+  })
+  .expect("key within valid window must succeed");
+  assert_eq!(verified.signer_key_id, Some(key_id));
+}

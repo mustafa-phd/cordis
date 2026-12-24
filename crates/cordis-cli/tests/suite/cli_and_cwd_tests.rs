@@ -686,7 +686,7 @@ async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
   let build_opts = BuildRunOptions::default();
 
   // 1. Without overflow or ConfigReload, reload_dev_specs_on_watch_batch is a no-op.
-  let no_reload = reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin(0)], false, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await;
+  let no_reload = reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, cfg.to_str().unwrap(), &build_opts, &env_opts, &env_map, &[], &[]).await;
   assert!(no_reload.is_none(), "plugin-only non-overflow batch should not reload config");
 
   // 2. Update cordis.yml to add plug-b, then simulate bounded watch channel overflow dropping ConfigReload.
@@ -698,7 +698,7 @@ async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
 
   let (tx, mut rx) = mpsc::channel::<DevWatchEvent>(1);
   let overflow = Arc::new(AtomicBool::new(false));
-  tx.try_send(DevWatchEvent::Plugin(0)).unwrap();
+  tx.try_send(DevWatchEvent::Plugin("plug-a".into())).unwrap();
   // Channel is full -> ConfigReload is dropped and overflow flag is set (exact watcher callback behavior).
   if let Err(mpsc::error::TrySendError::Full(_)) = tx.try_send(DevWatchEvent::ConfigReload) {
     overflow.store(true, Ordering::Release);
@@ -717,4 +717,310 @@ async fn dev_watch_overflow_triggers_config_reload_and_refreshes_specs() {
     .expect("reloaded specs");
   let ids: Vec<&str> = reloaded.iter().map(|s| s.id.as_str()).collect();
   assert_eq!(ids, vec!["plug-a", "plug-b"], "overflow reload must refresh plugin build specs");
+}
+
+#[test]
+fn clustered_short_cwd_flag_does_not_leak_path_into_subcommand_args() {
+  use std::path::Path;
+
+  use cordis_cli::cli::{CliAction, extract_global_options, parse_args};
+
+  // `cordis run -wC /tmp/app`: `-w` stays on subcommand, `-C /tmp/app` is extracted without leaking `/tmp/app`.
+  let (g, rem) = extract_global_options(&sv(&["run", "-wC", "/tmp/app"])).expect("extract -wC /tmp/app");
+  assert_eq!(g.cwd.as_deref(), Some(Path::new("/tmp/app")));
+  assert_eq!(rem, sv(&["run", "-w"]));
+  match parse_args(&rem, WorkerConfig::default()).expect("parse run -w") {
+    CliAction::Run(o) => {
+      assert!(o.config.watch);
+      assert_eq!(o.config.path, "./cordis.yml");
+    }
+    other => panic!("expected Run, got {other:?}"),
+  }
+
+  // Inline clustered `-wC/tmp/app` also preserves `-w` and extracts `/tmp/app`.
+  let (g2, rem2) = extract_global_options(&sv(&["run", "-wC/tmp/app"])).expect("extract -wC/tmp/app");
+  assert_eq!(g2.cwd.as_deref(), Some(Path::new("/tmp/app")));
+  assert_eq!(rem2, sv(&["run", "-w"]));
+
+  // Clustered global-only flags `-qC /tmp/app` consume both `-q` and `-C /tmp/app`.
+  let (g3, rem3) = extract_global_options(&sv(&["run", "-qC", "/tmp/app"])).expect("extract -qC /tmp/app");
+  assert!(g3.quiet);
+  assert_eq!(g3.cwd.as_deref(), Some(Path::new("/tmp/app")));
+  assert_eq!(rem3, sv(&["run"]));
+
+  // Missing argument after clustered `-wC` errors cleanly.
+  assert!(extract_global_options(&sv(&["run", "-wC"])).is_err());
+}
+
+#[test]
+fn cli_accepts_option_value_aliases_and_case_insensitive_templates() {
+  use cordis_cli::cli::scaffold::BuiltinTemplate;
+  use cordis_cli::cli::{CliAction, ConfigFormat, GraphFormat, parse_args};
+  use cordis_logger::OutputFormat;
+  use cordis_package_wasm::WasmResourceProfile;
+
+  // `config --format yml`
+  match parse_args(&sv(&["config", "--format", "yml"]), WorkerConfig::default()).expect("config --format yml") {
+    CliAction::Config(o) => assert_eq!(o.format, ConfigFormat::Yaml),
+    other => panic!("expected Config, got {other:?}"),
+  }
+
+  // `info --graph mmd` and `check --graph graphviz`
+  match parse_args(&sv(&["info", "--graph", "mmd"]), WorkerConfig::default()).expect("info --graph mmd") {
+    CliAction::Info(o) => assert_eq!(o.graph, Some(GraphFormat::Mermaid)),
+    other => panic!("expected Info, got {other:?}"),
+  }
+  match parse_args(&sv(&["check", "--graph", "graphviz"]), WorkerConfig::default()).expect("check --graph graphviz") {
+    CliAction::Check(o) => assert_eq!(o.graph, Some(GraphFormat::Dot)),
+    other => panic!("expected Check, got {other:?}"),
+  }
+
+  // `run --log-format text` and `--wasm-profile strict|balanced|permissive`
+  match parse_args(&sv(&["run", "--log-format", "text", "--wasm-profile", "strict"]), WorkerConfig::default()).expect("run aliases") {
+    CliAction::Run(o) => {
+      assert_eq!(o.config.log_format, Some(OutputFormat::Pretty));
+      assert_eq!(o.config.wasm_profile, Some(WasmResourceProfile::Minimal));
+    }
+    other => panic!("expected Run, got {other:?}"),
+  }
+  match parse_args(&sv(&["dev", "--wasm-profile", "balanced"]), WorkerConfig::default()).expect("dev balanced") {
+    CliAction::Dev(o) => assert_eq!(o.config.wasm_profile, Some(WasmResourceProfile::Standard)),
+    other => panic!("expected Dev, got {other:?}"),
+  }
+  match parse_args(&sv(&["run", "--wasm-profile", "permissive"]), WorkerConfig::default()).expect("run permissive") {
+    CliAction::Run(o) => assert_eq!(o.config.wasm_profile, Some(WasmResourceProfile::Polyglot)),
+    other => panic!("expected Run, got {other:?}"),
+  }
+
+  // Case-insensitive `--template` in both CLI parser and `BuiltinTemplate::from_name`.
+  assert_eq!(BuiltinTemplate::from_name("RUST-APP"), Some(BuiltinTemplate::RustApp));
+  assert_eq!(BuiltinTemplate::from_name(" Wasm-Plugin "), Some(BuiltinTemplate::WasmPlugin));
+  match parse_args(&sv(&["init", "my-app", "--template", "RUST-APP"]), WorkerConfig::default()).expect("init --template RUST-APP") {
+    CliAction::Init(o) => assert_eq!(o.template.as_deref(), Some("RUST-APP")),
+    other => panic!("expected Init, got {other:?}"),
+  }
+}
+
+#[test]
+fn subcommand_help_lists_global_options_and_completions_include_globals_paths_and_help_targets() {
+  use cordis_cli::cli::{Shell, generate_completions, show_command_help};
+
+  let run_help = show_command_help("run").expect("run help");
+  assert!(run_help.contains("Global options:"), "subcommand help must list Global options:\n{run_help}");
+  for flag in ["-C, --cwd <dir>", "-q, --quiet", "--color <when>"] {
+    assert!(run_help.contains(flag), "subcommand help missing {flag}:\n{run_help}");
+  }
+
+  let bash = generate_completions(Shell::Bash);
+  assert!(bash.contains("compgen -d"), "bash completions must provide directory hints");
+  assert!(bash.contains("compgen -f"), "bash completions must provide file hints");
+  assert!(bash.contains("--cwd") && bash.contains("--color"), "bash completions must include global flags");
+  assert!(bash.contains("help|h)"), "bash completions must complete help <command> targets");
+
+  let zsh = generate_completions(Shell::Zsh);
+  assert!(zsh.contains("_directories"), "zsh completions must provide directory hints");
+  assert!(zsh.contains("_files"), "zsh completions must provide file hints");
+  assert!(zsh.contains("--cwd") && zsh.contains("--color"), "zsh completions must include global flags");
+  assert!(zsh.contains("help|h)"), "zsh completions must complete help <command> targets");
+
+  let fish = generate_completions(Shell::Fish);
+  assert!(fish.contains("__fish_complete_directories"), "fish completions must provide directory hints");
+  assert!(fish.contains("-s C -l cwd") && fish.contains("-l color"), "fish completions must include global flags");
+  assert!(fish.contains("__fish_seen_subcommand_from help"), "fish completions must complete help <command> targets");
+
+  let ps = generate_completions(Shell::PowerShell);
+  assert!(ps.contains("PathKind"), "powershell completions must emit path kind hints");
+  assert!(ps.contains("--cwd") && ps.contains("--color"), "powershell completions must include global flags");
+  assert!(ps.contains("'help'"), "powershell completions must complete help <command> targets");
+}
+
+#[cfg(feature = "builder")]
+mod bugfix_integration {
+  use std::collections::BTreeMap;
+
+  use cordis_cli::cli::{InfoOptions, ManifestAction};
+  use cordis_cli::run_manifest;
+  use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, collect_info, export_config_json_schema, run_check_with_env_and_overrides};
+  use cordis_cli::{CliAction, GraphFormat, parse_args};
+  use cordis_cli::{ConfigOutput, format_dependency_graph};
+  use cordis_cli::{EnvLoadOptions, WorkerConfig};
+
+  use crate::common::TempDir;
+
+  /// Bug 1: `cordis check` must resolve overlays & env interpolation even when `--config`
+  /// overrides are omitted, and must report an error instead of falling back to raw YAML.
+  #[test]
+  fn check_resolves_overlays_and_env_without_config_overrides_and_errors_on_failure() {
+    let dir = TempDir::new("check-overlay");
+    let cfg = dir.path().join("cordis.yml");
+    let overlay = dir.path().join("cordis.development.yml");
+    let env_opts = EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() };
+
+    // 1a. Missing required env var in a mode overlay must fail check even with empty overrides.
+    std::fs::write(&cfg, "plugins:\n  - id: srv\n    name: \"@cordisjs/server\"\n    config:\n      port: 3000\n").unwrap();
+    std::fs::write(&overlay, "plugins:\n  - id: srv\n    config:\n      host: \"${REQUIRED_HOST:?missing host}\"\n").unwrap();
+
+    let report_missing = run_check_with_env_and_overrides(&cfg, &[], &env_opts, &BTreeMap::new(), &[]);
+    assert!(!report_missing.is_ok(), "check must fail when required env var in overlay is missing: {report_missing:?}");
+    assert!(
+      report_missing.diagnostics.iter().any(|d| d.message.contains("missing host") || d.message.contains("REQUIRED_HOST")),
+      "expected diagnostic mentioning missing host, got: {:?}",
+      report_missing.diagnostics
+    );
+
+    // 1b. Providing the env var makes resolution succeed and validates the merged plugins.
+    let mut env = BTreeMap::new();
+    env.insert("REQUIRED_HOST".into(), "127.0.0.1".into());
+    let report_ok = run_check_with_env_and_overrides(&cfg, &[], &env_opts, &env, &[]);
+    assert!(report_ok.is_ok(), "check should succeed once overlay env var is set: {:?}", report_ok.diagnostics);
+
+    // 1c. Invalid YAML in an overlay must report a diagnostic error (no raw fallback).
+    std::fs::write(&overlay, "plugins: [unterminated\n").unwrap();
+    let report_bad_overlay = run_check_with_env_and_overrides(&cfg, &[], &env_opts, &env, &[]);
+    assert!(!report_bad_overlay.is_ok(), "check must fail on broken overlay YAML instead of falling back to raw config");
+    assert!(report_bad_overlay.diagnostics.iter().any(|d| d.kind == "config_error"), "expected config_error diagnostic, got: {:?}", report_bad_overlay.diagnostics);
+  }
+
+  /// Bug 2: `cordis check` CLI spec must accept `--env-prefix` and `--no-env-prefix`.
+  #[test]
+  fn cli_check_accepts_env_prefix_and_no_env_prefix_flags() {
+    let args_prefix: Vec<String> = ["check", "--env-prefix", "MYAPP_", "--no-env", "cordis.yml"].into_iter().map(String::from).collect();
+    let parsed_prefix = parse_args(&args_prefix, WorkerConfig::default()).expect("parse check --env-prefix");
+    match parsed_prefix {
+      CliAction::Check(opts) => {
+        assert_eq!(opts.env.env_prefix.as_deref(), Some("MYAPP_"));
+      }
+      other => panic!("expected CliAction::Check, got {other:?}"),
+    }
+
+    let args_no_prefix: Vec<String> = ["check", "--no-env-prefix", "cordis.yml"].into_iter().map(String::from).collect();
+    let parsed_no_prefix = parse_args(&args_no_prefix, WorkerConfig::default()).expect("parse check --no-env-prefix");
+    match parsed_no_prefix {
+      CliAction::Check(opts) => {
+        assert_eq!(opts.env.env_prefix, None);
+      }
+      other => panic!("expected CliAction::Check, got {other:?}"),
+    }
+  }
+
+  /// Bug 3: `collect_info` (and `cordis info --config ... --json`) must apply `--config` overrides.
+  #[test]
+  fn collect_info_and_cli_info_apply_config_overrides() {
+    let dir = TempDir::new("info-overrides");
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(&cfg, "log_level: info\nmode: development\nplugins: []\n").unwrap();
+
+    let info_opts = InfoOptions {
+      config_path: cfg.to_string_lossy().into_owned(),
+      log_level: None,
+      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+      config_overrides: vec![("log_level".into(), "debug".into()), ("mode".into(), "staging".into())],
+      json: false,
+      graph: None,
+    };
+    let info = collect_info(&info_opts);
+    assert_eq!(info.log_level, "debug");
+    assert_eq!(info.mode, "staging");
+
+    // Also verify end-to-end via the compiled `cordis` binary.
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cordis"))
+      .args(["info", "--no-env", "--json", "--config", "log_level=warn", "--config", "mode=production", cfg.to_str().unwrap()])
+      .output()
+      .expect("spawn cordis info");
+    assert!(output.status.success(), "cordis info failed: {}", String::from_utf8_lossy(&output.stderr));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).expect("parse cordis info --json output");
+    assert_eq!(json["log_level"], "warn");
+    assert_eq!(json["mode"], "production");
+  }
+
+  /// Bug 4: `GraphFormat::Mermaid` must emit isolated nodes from `s.nodes` and quote IDs
+  /// containing special characters.
+  #[test]
+  fn mermaid_graph_emits_isolated_nodes_and_quotes_special_character_ids() {
+    let snapshot =
+      DependencyGraphSnapshot { nodes: vec!["@cordisjs/server".into(), "./plugins/auth.wasm".into(), "solo\"node".into()], edges: vec![("./plugins/auth.wasm".into(), "@cordisjs/server".into())] };
+
+    let mermaid = match format_dependency_graph(&snapshot, GraphFormat::Mermaid).expect("format mermaid graph") {
+      ConfigOutput::Text(s) => s,
+      ConfigOutput::Binary(_) => panic!("expected text mermaid output"),
+    };
+    assert!(mermaid.contains("graph TD"), "expected Mermaid header: {mermaid}");
+    assert!(mermaid.contains("\"@cordisjs/server\""), "expected quoted scoped ID: {mermaid}");
+    assert!(mermaid.contains("\"./plugins/auth.wasm\" --> \"@cordisjs/server\""), "expected quoted edge endpoints: {mermaid}");
+    assert!(mermaid.contains("\"solo\\\"node\""), "expected isolated node with escaped quote to be emitted: {mermaid}");
+  }
+
+  /// Bug 5: `cordis build` must propagate loaded `.env` variables into spawned build child processes.
+  #[cfg(unix)]
+  #[test]
+  fn build_propagates_dotenv_variables_into_spawned_child_processes() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = TempDir::new("build-dotenv");
+    let plugin_dir = dir.path().join("my-plugin");
+    std::fs::create_dir_all(&plugin_dir).unwrap();
+
+    // `.env` in workspace root sets a custom variable that the build script asserts & records.
+    std::fs::write(dir.path().join(".env"), "BUILD_MARKER_FROM_DOTENV=hello-from-dotenv\n").unwrap();
+
+    let script_path = plugin_dir.join("build.sh");
+    let captured_path = dir.path().join("captured-env.txt");
+    let out_wasm = dir.path().join("dist/my-plugin.wasm");
+    std::fs::write(
+      &script_path,
+      format!(
+        "#!/bin/sh\nset -e\nprintf '%s' \"$BUILD_MARKER_FROM_DOTENV\" > '{}'\nmkdir -p '{}'\nprintf '\\000asm\\015\\000\\001\\000' > '{}'\n",
+        captured_path.display(),
+        out_wasm.parent().unwrap().display(),
+        out_wasm.display()
+      ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&script_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg = dir.path().join("cordis.yml");
+    std::fs::write(&cfg, "plugins:\n  - id: my-plugin\n    name: ./dist/my-plugin.wasm\n    source: ./my-plugin\n    build:\n      - sh\n      - ./build.sh\n").unwrap();
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).current_dir(dir.path()).args(["build", cfg.to_str().unwrap()]).output().expect("spawn cordis build");
+
+    assert!(output.status.success(), "cordis build failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    let captured = std::fs::read_to_string(&captured_path).expect("build script should have written captured-env.txt");
+    assert_eq!(captured, "hello-from-dotenv");
+  }
+
+  /// Bug 7: `ManifestAction::Validate` with `json: true` must emit valid `serde_json`-escaped JSON
+  /// even when the path contains quotes/backslashes/special characters.
+  #[test]
+  fn manifest_validate_json_escapes_special_characters_via_serde_json() {
+    let dir = TempDir::new("manifest-json");
+    let weird_path = dir.path().join("quoted\"name\\manifest.json");
+    std::fs::write(&weird_path, r#"{"name":"demo"}"#).unwrap();
+
+    // Test direct API as well as CLI stdout.
+    let _ = run_manifest(&ManifestAction::Validate { path: weird_path.to_string_lossy().into_owned(), json: true });
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["manifest", "validate", "--json", weird_path.to_str().unwrap()]).output().expect("spawn cordis manifest validate");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap_or_else(|e| panic!("manifest validate --json emitted invalid JSON ({e}): {stdout}"));
+    assert!(parsed.get("valid").is_some(), "missing valid field: {parsed}");
+    assert_eq!(parsed["path"], weird_path.to_string_lossy().as_ref());
+  }
+
+  /// Bug 8: Exported config JSON schema must omit stale `js`, `ts`, and `populate` fields.
+  #[test]
+  fn exported_config_json_schema_omits_js_ts_and_populate() {
+    let schema_str = export_config_json_schema(None).expect("export config JSON schema");
+    let schema: serde_json::Value = serde_json::from_str(&schema_str).expect("valid config JSON schema");
+
+    let toolchain_enum = schema["properties"]["builds"]["items"]["properties"]["toolchain"]["enum"].as_array().expect("builds.items.properties.toolchain.enum array");
+    let toolchains: Vec<&str> = toolchain_enum.iter().filter_map(|v| v.as_str()).collect();
+    assert!(!toolchains.contains(&"js"), "schema must omit js: {toolchains:?}");
+    assert!(!toolchains.contains(&"ts"), "schema must omit ts: {toolchains:?}");
+    assert_eq!(toolchains, vec!["auto", "rust"], "schema must retain only auto and rust toolchains: {toolchains:?}");
+
+    let env_schema_str = export_config_json_schema(Some("@cordisjs/env")).expect("export @cordisjs/env JSON schema");
+    let env_schema: serde_json::Value = serde_json::from_str(&env_schema_str).expect("valid @cordisjs/env JSON schema");
+    let env_props = env_schema["properties"].as_object().expect("@cordisjs/env properties object");
+    assert!(!env_props.contains_key("populate"), "schema must omit stale populate property: {env_props:?}");
+  }
 }

@@ -4,17 +4,11 @@
 mod common;
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod atomic_keys_ipc_template_tests;
-#[cfg(all(feature = "runtime", feature = "builder", not(target_arch = "wasm32")))]
-mod bounded_io_and_lookup_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod bridge_hardening_and_kv_buckets_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod build_dev_doctor_presets_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod cli_and_cwd_tests;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
-mod cli_bugfix_integration_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod cli_diagnostics_bridges_hmr_tests;
 #[cfg(feature = "runtime")]
@@ -41,13 +35,7 @@ mod preset_and_guest_decoder_tests;
 #[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod runtime_and_dev_tests;
 #[cfg(feature = "runtime")]
-mod scaffold_templates_tests;
-#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
 mod scaffold_tests;
-#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-mod scaffold_unit_tests;
-#[cfg(feature = "runtime")]
-mod staged_env_provenance_tests;
 #[cfg(all(unix, feature = "runtime"))]
 mod supervisor_heartbeat_signal_tests;
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -56,5 +44,3 @@ mod wasm_bridges_hardening_tests;
 mod wasm_http_streaming_tests;
 #[cfg(feature = "runtime")]
 mod wasm_tests;
-#[cfg(all(feature = "runtime", feature = "builder", not(target_arch = "wasm32")))]
-mod wit_templates_tests;

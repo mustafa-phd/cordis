@@ -120,8 +120,7 @@ fn rust_gen_ignore_preset_and_wasm_component_header_validation() {
   assert!(!matches_source_watch_path_with_filters("gen/plugin.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
   assert!(matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &HashSet::new(), None));
 
-  let dir = TempDir::new("sec");
-  let steps = preset_build_steps(PluginToolchain::Rust, dir.path(), "wasm32-wasip2", "plugin", true, Path::new("out.wasm"));
+  let steps = preset_build_steps(PluginToolchain::Rust, "wasm32-wasip2", true);
   assert_eq!(steps, vec![vec!["cargo", "build", "--target", "wasm32-wasip2", "--release"]]);
 
   // Rust cargo gate rejects build.rs
@@ -255,7 +254,6 @@ async fn legacy_js_ts_toolchains_are_rejected_and_missing_output_dirs_are_create
     uses_default_cargo: false,
     uses_preset_build: true,
     target: "wasm32-wasip2".into(),
-    world: "plugin".into(),
     release: false,
   };
   let _ = build_single_plugin_with_signing(&spec, None).await;
@@ -285,7 +283,6 @@ fn validate_polyglot_plugin_source_rejects_removed_js_compilers_and_path_separat
     uses_default_cargo: false,
     uses_preset_build: true,
     target: "wasm32-wasip2".into(),
-    world: "plugin".into(),
     release: false,
   };
 

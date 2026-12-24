@@ -87,7 +87,7 @@ impl ColorChoice {
 pub_structs! {
   #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)] pub struct CliOutputOptions { quiet: bool, color: ColorChoice }
   #[derive(Debug, Clone, Default, PartialEq, Eq)] pub struct GlobalOptions { cwd: Option<PathBuf>, quiet: bool, color: ColorChoice }
-  #[derive(Debug, Clone, Copy)] pub struct OptSpec { long: &'static str, short: Option<char>, short_aliases: &'static [char], kind: OptKind, desc: &'static str, values: &'static [&'static str] }
+  #[derive(Debug, Clone, Copy)] pub struct OptSpec { long: &'static str, short: Option<char>, short_aliases: &'static [char], kind: OptKind, desc: &'static str, values: &'static [&'static str], value_aliases: &'static [&'static str] }
   #[derive(Debug, Clone, Copy)] pub struct CmdSpec { name: &'static str, aliases: &'static [&'static str], subcommands: &'static [&'static str], usage: &'static str, desc: &'static str, options: &'static [OptSpec] }
 }
 impl GlobalOptions {
@@ -108,11 +108,12 @@ impl OptSpec {
 }
 
 macro_rules! opt {
-  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Bool, desc: $d, values: &[] } };
-  (b $l:literal, $s:expr, [$($sa:literal),* $(,)?], $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[$($sa),*], kind: OptKind::Bool, desc: $d, values: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[] } };
-  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*] } };
-  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Multi($m), desc: $d, values: &[] } };
+  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Bool, desc: $d, values: &[], value_aliases: &[] } };
+  (b $l:literal, $s:expr, [$($sa:literal),* $(,)?], $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[$($sa),*], kind: OptKind::Bool, desc: $d, values: &[], value_aliases: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[], value_aliases: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?], [$($al:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Value($m), desc: $d, values: &[$($val),*], value_aliases: &[$($al),*] } };
+  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, short_aliases: &[], kind: OptKind::Multi($m), desc: $d, values: &[], value_aliases: &[] } };
 }
 macro_rules! cmd_table {
   ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : $opts:expr;)*) => {
@@ -127,8 +128,8 @@ const EP: OptSpec = opt!(v "env-prefix", None, "prefix", "Prefixed env override 
 const NEP: OptSpec = opt!(b "no-env-prefix", None, "Disable prefixed env overrides");
 const CF: OptSpec = opt!(m "config", None, "key=val", "Override config key via dot-path");
 const LL: OptSpec = opt!(v "log-level", None, "level", "Log level", ["trace", "debug", "info", "warn", "error", "silent"]);
-const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"]);
-const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"]);
+const LF: OptSpec = opt!(v "log-format", None, "fmt", "Log format (pretty, json)", ["pretty", "json"], ["text"]);
+const WP: OptSpec = opt!(v "wasm-profile", None, "prof", "WASM profile", ["minimal", "standard", "polyglot"], ["strict", "balanced", "permissive"]);
 const WS: OptSpec = opt!(m "wasm", None, "path", "Load .wasm plugin");
 const WM: OptSpec = opt!(m "wasm-manifest", None, "path", "Explicit .wasm manifest");
 const WI: OptSpec = opt!(m "wasm-inject", None, "svc", "Inject host service");
@@ -143,7 +144,7 @@ const JB: OptSpec = opt!(v "jobs", Some('j'), "n", "Max parallel builds");
 const PL: OptSpec = opt!(m "plugin", Some('p'), "id", "Build only the specified plugin ID");
 const SK: OptSpec = opt!(v "sign-key", None, "path", "ML-DSA-65 signing key");
 const JS: OptSpec = opt!(b "json", None, "Emit JSON");
-const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"]);
+const GR: OptSpec = opt!(v "graph", None, "fmt", "Dependency graph format", ["dot", "mermaid", "postcard"], ["graphviz", "mmd"]);
 const OUT: OptSpec = opt!(v "out", Some('o'), "path", "Output file path");
 const KEY: OptSpec = opt!(v "key", Some('k'), "path", "ML-DSA-65 secret key");
 const LO: OptSpec = opt!(v "ledger-out", None, "path", "Write integrity ledger on shutdown");
@@ -183,7 +184,7 @@ pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
   "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
   "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : &[
-    opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"]),
+    opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"], ["yml"]),
     opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
     opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
   ];
@@ -359,12 +360,12 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
     }
     let idx = opt_index_for(active_cmd.unwrap_or(&CMD_SPECS[0]));
     let body = &tok[1..];
-    let (mut kept, mut consumed_next) = (String::new(), false);
+    let (mut kept, mut consumed_cwd_next, mut consumed_subcmd_next) = (String::new(), false, false);
     for (byte_pos, ch) in body.char_indices() {
       let rem = &body[byte_pos + ch.len_utf8()..];
       if ch == 'C' {
         let raw = if rem.is_empty() {
-          consumed_next = true;
+          consumed_cwd_next = true;
           args.get(i + 1).ok_or_else(|| syn("", "global option `-C`/`--cwd` requires a directory argument"))?.as_str()
         } else {
           rem.strip_prefix('=').unwrap_or(rem)
@@ -379,17 +380,17 @@ fn extract_globals_inner(args: &[String], include_output_flags: bool) -> Result<
       kept.push(ch);
       if idx.by_short.get(&ch).is_some_and(|o| !matches!(o.kind, OptKind::Bool)) {
         kept.push_str(rem);
-        consumed_next = rem.is_empty() && args.get(i + 1).is_some();
+        consumed_subcmd_next = rem.is_empty() && args.get(i + 1).is_some();
         break;
       }
     }
     if !kept.is_empty() {
       out.push(format!("-{kept}"));
-      if consumed_next && let Some(next) = args.get(i + 1) {
+      if consumed_subcmd_next && let Some(next) = args.get(i + 1) {
         out.push(next.clone());
       }
     }
-    i += usize::from(consumed_next) + 1;
+    i += usize::from(consumed_cwd_next || consumed_subcmd_next) + 1;
   }
   Ok((globals, out))
 }
@@ -460,6 +461,8 @@ pub fn show_command_list() -> String {
   format!("Cordis CLI v{CORDIS_VERSION}\n\nUsage:\n  {}\n\nGlobal options:\n{opts}\nCommands:\n{cmds}", CMD_SPECS[0].usage)
 }
 
+const SUBCMD_GLOBAL_O: &[OptSpec] = &[ROOT_O[1], ROOT_O[2], ROOT_O[3]];
+
 pub fn show_command_help(name: &str) -> Option<String> {
   if name.is_empty() {
     return Some(show_command_list());
@@ -477,7 +480,8 @@ pub fn show_command_help(name: &str) -> Option<String> {
   };
   let opts: String = s.options.iter().map(fmt_opt).collect();
   let op = if opts.is_empty() { String::new() } else { format!("\nOptions:\n{opts}") };
-  Some(format!("{}\n\nUsage:\n  {}\n{al}{subs}{op}", s.desc, s.usage))
+  let gopts: String = SUBCMD_GLOBAL_O.iter().map(fmt_opt).collect();
+  Some(format!("{}\n\nUsage:\n  {}\n{al}{subs}{op}\nGlobal options:\n{gopts}", s.desc, s.usage))
 }
 
 pub fn format_error(cmd: &str, msg: &str) -> String {
@@ -498,12 +502,30 @@ fn opt_flags(os: &[OptSpec]) -> String {
 
 struct CompletionTable {
   all_cmds: Vec<&'static str>,
+  help_targets: Vec<&'static str>,
   root_flags: String,
+  subcmd_global_flags: String,
 }
 
 impl CompletionTable {
   fn build() -> Self {
-    Self { all_cmds: CMD_SPECS[1..].iter().flat_map(cmd_names).collect(), root_flags: opt_flags(ROOT_O) }
+    Self {
+      all_cmds: CMD_SPECS[1..].iter().flat_map(cmd_names).collect(),
+      help_targets: CMD_SPECS[1..].iter().map(|s| s.name).collect(),
+      root_flags: opt_flags(ROOT_O),
+      subcmd_global_flags: opt_flags(SUBCMD_GLOBAL_O),
+    }
+  }
+  fn subs_for(&self, sp: &CmdSpec) -> &[&'static str] {
+    if sp.name == "help" { &self.help_targets } else { sp.subcommands }
+  }
+}
+
+fn opt_path_hint(o: &OptSpec) -> Option<&'static str> {
+  match o.kind {
+    OptKind::Value("dir") | OptKind::Multi("dir") => Some("dir"),
+    OptKind::Value("path") | OptKind::Multi("path") => Some("file"),
+    _ => None,
   }
 }
 
@@ -514,8 +536,12 @@ pub fn generate_completions(shell: Shell) -> String {
     let d = cl(o.desc).replace('[', "\\[").replace(']', "\\]");
     let vsuf = match o.kind {
       OptKind::Bool => String::new(),
-      OptKind::Value(m) | OptKind::Multi(m) if o.values.is_empty() => format!(":{m}:"),
-      OptKind::Value(m) | OptKind::Multi(m) => format!(":{m}:({})", o.values.join(" ")),
+      OptKind::Value(m) | OptKind::Multi(m) if !o.values.is_empty() => format!(":{m}:({})", o.values.join(" ")),
+      OptKind::Value(m) | OptKind::Multi(m) => match opt_path_hint(o) {
+        Some("dir") => format!(":{m}:_directories"),
+        Some("file") => format!(":{m}:_files"),
+        _ => format!(":{m}:"),
+      },
     };
     let mut forms: Vec<String> = o.all_shorts().map(|c| format!("-{c}")).collect();
     if forms.is_empty() {
@@ -529,36 +555,50 @@ pub fn generate_completions(shell: Shell) -> String {
   match shell {
     Shell::Bash => {
       for sp in &CMD_SPECS[1..] {
-        let words = [(!sp.subcommands.is_empty()).then(|| sp.subcommands.join(" ")), Some(opt_flags(sp.options)).filter(|s| !s.is_empty())].into_iter().flatten().collect::<Vec<_>>().join(" ");
+        let subs = tbl.subs_for(sp);
+        let words = [(!subs.is_empty()).then(|| subs.join(" ")), Some(opt_flags(sp.options)).filter(|s| !s.is_empty()), Some(tbl.subcmd_global_flags.clone())]
+          .into_iter()
+          .flatten()
+          .collect::<Vec<_>>()
+          .join(" ");
         let vc: String = sp
           .options
           .iter()
-          .filter(|o| !o.values.is_empty())
-          .map(|o| {
+          .filter_map(|o| {
             let pat = o.short.map_or_else(|| format!("--{}", o.long), |c| format!("-{c}|--{}", o.long));
-            format!("{pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;; ", o.values.join(" "))
+            if !o.values.is_empty() {
+              Some(format!("{pat}) COMPREPLY=( $(compgen -W \"{}\" -- \"$cur\") ); return 0 ;; ", o.values.join(" ")))
+            } else if opt_path_hint(o) == Some("dir") {
+              Some(format!("{pat}) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;; "))
+            } else if opt_path_hint(o) == Some("file") {
+              Some(format!("{pat}) COMPREPLY=( $(compgen -f -- \"$cur\") ); return 0 ;; "))
+            } else {
+              None
+            }
           })
           .collect();
         let pre = if vc.is_empty() { String::new() } else { format!("case \"$prev\" in {vc}esac; ") };
         let _ = writeln!(b, "    {}) {pre}COMPREPLY=( $(compgen -W \"{words}\" -- \"$cur\") ) ;;", cmd_names(sp).join("|"));
       }
       format!(
-        "# cordis bash completion\n_cordis_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n  if [[ \"$prev\" == \"--color\" ]]; then\n    COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0\n  fi\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${{COMP_WORDS[$i]}}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"{} {}\" -- \"$cur\") ); return 0\n  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n",
+        "# cordis bash completion\n_cordis_completions() {{\n  local cur=\"${{COMP_WORDS[COMP_CWORD]}}\" prev=\"\" cmd=\"\" i=1\n  if [[ $COMP_CWORD -gt 0 ]]; then prev=\"${{COMP_WORDS[COMP_CWORD-1]}}\"; fi\n  case \"$prev\" in\n    --color) COMPREPLY=( $(compgen -W \"auto always never\" -- \"$cur\") ); return 0 ;;\n    -C|--cwd) COMPREPLY=( $(compgen -d -- \"$cur\") ); return 0 ;;\n  esac\n  while [[ $i -lt $COMP_CWORD ]]; do\n    case \"${{COMP_WORDS[$i]}}\" in\n      -C|--cwd|--color) i=$((i+2)); continue ;;\n      -C=*|--cwd=*|--color=*|-*) i=$((i+1)); continue ;;\n      *) cmd=\"${{COMP_WORDS[$i]}}\"; break ;;\n    esac\n  done\n  if [[ -z \"$cmd\" ]]; then\n    COMPREPLY=( $(compgen -W \"{} {}\" -- \"$cur\") ); return 0\n  fi\n  case \"$cmd\" in\n{b}  esac\n}}\ncomplete -F _cordis_completions cordis\n",
         tbl.all_cmds.join(" "),
         tbl.root_flags
       )
     }
     Shell::Zsh => {
       let ro: String = ROOT_O.iter().map(|o| format!("    {} \\\n", zsh_opt(o))).collect();
+      let g_zsh: Vec<String> = SUBCMD_GLOBAL_O.iter().map(&zsh_opt).collect();
       let mut cmds = String::new();
       for sp in &CMD_SPECS[1..] {
         let ns = cmd_names(sp);
         for &n in &ns {
           let _ = writeln!(cmds, "    '{n}:{}'", cl(sp.desc));
         }
-        let mut os: Vec<String> = sp.options.iter().map(&zsh_opt).collect();
-        if !sp.subcommands.is_empty() {
-          os.push(format!("'1:subcommand:({})'", sp.subcommands.join(" ")));
+        let mut os: Vec<String> = sp.options.iter().map(&zsh_opt).chain(g_zsh.iter().cloned()).collect();
+        let subs = tbl.subs_for(sp);
+        if !subs.is_empty() {
+          os.push(format!("'1:subcommand:({})'", subs.join(" ")));
         }
         let _ = writeln!(b, "      {}) _arguments {} ;;", ns.join("|"), os.join(" "));
       }
@@ -570,7 +610,15 @@ pub fn generate_completions(shell: Shell) -> String {
       let rc = format!("not __fish_seen_subcommand_from {}", tbl.all_cmds.join(" "));
       let emit_fish = |out: &mut String, cond: &str, o: &OptSpec| {
         let (sh, desc) = (o.short.map_or_else(String::new, |c| format!(" -s {c}")), cl(o.desc));
-        let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
+        let vals = if !o.values.is_empty() {
+          format!(" -x -a '{}'", o.values.join(" "))
+        } else {
+          match opt_path_hint(o) {
+            Some("dir") => " -x -a '(__fish_complete_directories)'".into(),
+            Some("file") => " -r -F".into(),
+            _ => String::new(),
+          }
+        };
         let _ = writeln!(out, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{desc}'", o.long);
         for &a in o.short_aliases {
           let _ = writeln!(out, "complete -c cordis -n \"{cond}\" -s {a}{vals} -d '{desc}'");
@@ -584,36 +632,44 @@ pub fn generate_completions(shell: Shell) -> String {
           let _ = writeln!(b, "complete -c cordis -n \"{rc}\" -f -a '{n}' -d '{}'", cl(sp.desc));
         }
         let sc = format!("__fish_seen_subcommand_from {}", ns.join(" "));
-        if !sp.subcommands.is_empty() {
-          let scond = format!("{sc}; and not __fish_seen_subcommand_from {}", sp.subcommands.join(" "));
-          for &sub in sp.subcommands {
+        let subs = tbl.subs_for(sp);
+        if !subs.is_empty() {
+          let scond = format!("{sc}; and not __fish_seen_subcommand_from {}", subs.join(" "));
+          for &sub in subs {
             let _ = writeln!(b, "complete -c cordis -n \"{scond}\" -f -a '{sub}'");
           }
         }
-        sp.options.iter().for_each(|o| emit_fish(&mut b, &sc, o));
+        sp.options.iter().chain(SUBCMD_GLOBAL_O.iter()).for_each(|o| emit_fish(&mut b, &sc, o));
       }
       b
     }
     Shell::PowerShell => {
       let (mut cmds, mut rflags, mut cmd_opts, mut cmd_subs) = (String::new(), String::new(), String::new(), String::new());
-      let ps_entry = |name: String, desc: &str, vals: Option<&str>| match vals {
-        Some(v) => format!("@{{ Name = '{name}'; Desc = '{desc}'; Values = {v} }}"),
-        None => format!("@{{ Name = '{name}'; Desc = '{desc}' }}"),
+      let ps_entry = |name: String, desc: &str, vals: Option<&str>, path_hint: Option<&str>| match (vals, path_hint) {
+        (Some(v), Some(p)) => format!("@{{ Name = '{name}'; Desc = '{desc}'; Values = {v}; PathKind = '{p}' }}"),
+        (Some(v), None) => format!("@{{ Name = '{name}'; Desc = '{desc}'; Values = {v} }}"),
+        (None, Some(p)) => format!("@{{ Name = '{name}'; Desc = '{desc}'; PathKind = '{p}' }}"),
+        (None, None) => format!("@{{ Name = '{name}'; Desc = '{desc}' }}"),
       };
-      for sp in &CMD_SPECS[1..] {
-        let (d, ns) = (ps(sp.desc), cmd_names(sp));
-        let oe: Vec<String> = sp
-          .options
+      let ps_opt_entries = |opts: &[OptSpec]| -> Vec<String> {
+        opts
           .iter()
           .flat_map(|o| {
-            let (od, vals) = (ps(o.desc), format!("@({})", o.values.iter().map(|v| format!("'{}'", ps(v))).collect::<Vec<_>>().join(", ")));
-            std::iter::once(format!("--{}", o.long)).chain(o.all_shorts().map(|c| format!("-{c}"))).map(move |n| ps_entry(n, &od, Some(&vals)))
+            let (od, vals, ph) = (ps(o.desc), format!("@({})", o.values.iter().map(|v| format!("'{}'", ps(v))).collect::<Vec<_>>().join(", ")), opt_path_hint(o));
+            std::iter::once(format!("--{}", o.long)).chain(o.all_shorts().map(|c| format!("-{c}"))).map(move |n| ps_entry(n, &od, Some(&vals), ph))
           })
-          .collect();
+          .collect()
+      };
+      let g_ps = ps_opt_entries(SUBCMD_GLOBAL_O);
+      for sp in &CMD_SPECS[1..] {
+        let (d, ns) = (ps(sp.desc), cmd_names(sp));
+        let mut oe = ps_opt_entries(sp.options);
+        oe.extend(g_ps.iter().cloned());
         let oa = format!("@({})", oe.join(", "));
-        let sa = (!sp.subcommands.is_empty()).then(|| format!("@({})", sp.subcommands.iter().map(|s| ps_entry(ps(s), &ps(s), None)).collect::<Vec<_>>().join(", ")));
+        let subs = tbl.subs_for(sp);
+        let sa = (!subs.is_empty()).then(|| format!("@({})", subs.iter().map(|s| ps_entry(ps(s), &ps(s), None, None)).collect::<Vec<_>>().join(", ")));
         for &n in &ns {
-          let _ = writeln!(cmds, "    {}", ps_entry(n.into(), &d, None));
+          let _ = writeln!(cmds, "    {}", ps_entry(n.into(), &d, None, None));
           let _ = writeln!(cmd_opts, "    '{n}' = {oa}");
           if let Some(ref sa) = sa {
             let _ = writeln!(cmd_subs, "    '{n}' = {sa}");
@@ -621,13 +677,13 @@ pub fn generate_completions(shell: Shell) -> String {
         }
       }
       for o in ROOT_O {
-        let od = ps(o.desc);
+        let (od, ph) = (ps(o.desc), opt_path_hint(o));
         for n in std::iter::once(format!("--{}", o.long)).chain(o.all_shorts().map(|c| format!("-{c}"))) {
-          let _ = writeln!(rflags, "    {}", ps_entry(n, &od, None));
+          let _ = writeln!(rflags, "    {}", ps_entry(n, &od, None, ph));
         }
       }
       format!(
-        "# cordis PowerShell completion\nRegister-ArgumentCompleter -Native -CommandName cordis -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $commands = @(\n{cmds}  )\n  $rootFlags = @(\n{rflags}  )\n  $cmdOpts = @{{\n{cmd_opts}  }}\n  $cmdSubs = @{{\n{cmd_subs}  }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  $limit = if ($wordToComplete -ne '') {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n  $prevIdx = if ($wordToComplete -ne '') {{ $tokens.Count - 2 }} else {{ $tokens.Count - 1 }}\n  if ($prevIdx -ge 1 -and $tokens[$prevIdx] -eq '--color') {{\n    @('auto', 'always', 'never') | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n    return\n  }}\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {{\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') {{ $i += 2; continue }}\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) {{ $i += 1; continue }}\n    $cmd = $tok; break\n  }}\n  if ($null -eq $cmd) {{\n    ($commands + $rootFlags) | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n    return\n  }}\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) {{ return }}\n  if ($prevIdx -ge 1) {{\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object {{ $_.Name -eq $prev -and $_.Values.Count -gt 0 }} | Select-Object -First 1\n    if ($null -ne $matched) {{\n      $matched.Values | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n      return\n    }}\n  }}\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) {{ $cands += $cmdSubs[$cmd] }}\n  $cands += $opts\n  $cands | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n}}\n"
+        "# cordis PowerShell completion\nRegister-ArgumentCompleter -Native -CommandName cordis -ScriptBlock {{\n  param($wordToComplete, $commandAst, $cursorPosition)\n  $commands = @(\n{cmds}  )\n  $rootFlags = @(\n{rflags}  )\n  $cmdOpts = @{{\n{cmd_opts}  }}\n  $cmdSubs = @{{\n{cmd_subs}  }}\n  $completePath = {{ param($kind) Get-ChildItem -Path \"$wordToComplete*\" -ErrorAction SilentlyContinue | Where-Object {{ $kind -ne 'dir' -or $_.PSIsContainer }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ProviderItem', $_.FullName) }} }}\n  $tokens = @($commandAst.CommandElements | ForEach-Object {{ $_.ToString() }})\n  $limit = if ($wordToComplete -ne '') {{ $tokens.Count - 1 }} else {{ $tokens.Count }}\n  $prevIdx = if ($wordToComplete -ne '') {{ $tokens.Count - 2 }} else {{ $tokens.Count - 1 }}\n  if ($prevIdx -ge 1) {{\n    $prevTok = $tokens[$prevIdx]\n    if ($prevTok -eq '--color') {{\n      @('auto', 'always', 'never') | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n      return\n    }}\n    if ($prevTok -eq '-C' -or $prevTok -eq '--cwd') {{ & $completePath 'dir'; return }}\n  }}\n  $cmd = $null\n  $i = 1\n  while ($i -lt $limit) {{\n    $tok = $tokens[$i]\n    if ($tok -eq '-C' -or $tok -eq '--cwd' -or $tok -eq '--color') {{ $i += 2; continue }}\n    if ($tok -like '-C=*' -or $tok -like '--cwd=*' -or $tok -like '--color=*' -or $tok.StartsWith('-')) {{ $i += 1; continue }}\n    $cmd = $tok; break\n  }}\n  if ($null -eq $cmd) {{\n    ($commands + $rootFlags) | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n    return\n  }}\n  $opts = $cmdOpts[$cmd]\n  if ($null -eq $opts) {{ return }}\n  if ($prevIdx -ge 1) {{\n    $prev = $tokens[$prevIdx]\n    $matched = $opts | Where-Object {{ $_.Name -eq $prev }} | Select-Object -First 1\n    if ($null -ne $matched -and $matched.Values.Count -gt 0) {{\n      $matched.Values | Where-Object {{ $_ -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_) }}\n      return\n    }}\n    if ($null -ne $matched -and $matched.ContainsKey('PathKind')) {{ & $completePath $matched.PathKind; return }}\n  }}\n  $cands = @()\n  if ($cmdSubs.ContainsKey($cmd)) {{ $cands += $cmdSubs[$cmd] }}\n  $cands += $opts\n  $cands | Where-Object {{ $_.Name -like \"$wordToComplete*\" }} | ForEach-Object {{ [System.Management.Automation.CompletionResult]::new($_.Name, $_.Name, 'ParameterValue', $_.Desc) }}\n}}\n"
       )
     }
   }
@@ -775,7 +831,7 @@ mod runtime_actions {
         i += 1;
       } else {
         let v = take_opt_val(args, &mut i, inline, spec.name, || format!("option `{lbl}` requires a value"))?;
-        if !opt.values.is_empty() && !opt.values.iter().any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
+        if !opt.values.is_empty() && !opt.values.iter().chain(opt.value_aliases.iter()).any(|&allowed| allowed.eq_ignore_ascii_case(v)) {
           return Err(syn(spec.name, format_invalid_opt_value(&lbl, v, opt.values)));
         }
         p.vals.entry(opt.long).or_default().push(v.to_owned());
@@ -1136,7 +1192,7 @@ pub mod scaffold {
       pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[$(BuiltinTemplate::$v),+];
       const META: &[(&str, &str, &[TemplateFile])] = &[$(($n, $d, &[$($files),+])),+];
       impl BuiltinTemplate {
-        pub fn from_name(n: &str) -> Option<Self> { match n { $($n => Some(Self::$v),)+ _ => None } }
+        pub fn from_name(n: &str) -> Option<Self> { match n.trim().to_ascii_lowercase().as_str() { $($n => Some(Self::$v),)+ _ => None } }
         pub const fn name(self) -> &'static str { META[self as usize].0 }
         pub const fn description(self) -> &'static str { META[self as usize].1 }
         pub const fn files(self) -> &'static [TemplateFile] { META[self as usize].2 }
