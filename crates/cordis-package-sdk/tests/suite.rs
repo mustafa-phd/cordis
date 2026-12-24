@@ -759,6 +759,96 @@ mod rpc_contract {
 
     assert_eq!(*close_calls.borrow(), vec![72]);
   }
+
+  #[test]
+  fn http_response_stream_read_all_enforces_exact_max_bytes_and_overflow_boundaries() {
+    use std::cell::RefCell;
+    use std::collections::{BTreeMap, VecDeque};
+    use std::rc::Rc;
+
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let streams = Rc::new(RefCell::new(BTreeMap::from([
+      (56u64, VecDeque::from([http::HttpStreamReadResponse { chunk: b"part-1-".to_vec(), eof: false }, http::HttpStreamReadResponse { chunk: b"part-2".to_vec(), eof: true }])),
+      (57u64, VecDeque::from([http::HttpStreamReadResponse { chunk: b"part-1-".to_vec(), eof: false }, http::HttpStreamReadResponse { chunk: b"part-2!".to_vec(), eof: false }])),
+      (58u64, VecDeque::from([http::HttpStreamReadResponse { chunk: Vec::new(), eof: true }])),
+      (59u64, VecDeque::from([http::HttpStreamReadResponse { chunk: b"x".to_vec(), eof: false }])),
+    ])));
+
+    let close_calls_cb = Rc::clone(&close_calls);
+    let streams_cb = Rc::clone(&streams);
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          let resp = streams_cb.borrow_mut().get_mut(&req.stream_id).and_then(VecDeque::pop_front).ok_or_else(|| format!("HTTP stream {} not found or already closed", req.stream_id))?;
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut exact = HttpResponseStream::from_stream_id(56);
+        assert_eq!(exact.read_all(13).expect("exact max_bytes succeeds"), b"part-1-part-2");
+        assert!(exact.is_closed());
+        drop(exact);
+
+        let mut overflow = HttpResponseStream::from_stream_id(57);
+        assert_eq!(overflow.read_all(13).unwrap_err(), "http response stream exceeded max_bytes limit (14 > 13)");
+        assert!(overflow.is_closed());
+        drop(overflow);
+
+        let mut zero_exact = HttpResponseStream::from_stream_id(58);
+        assert!(zero_exact.read_all(0).expect("zero max_bytes with empty EOF succeeds").is_empty());
+        assert!(zero_exact.is_closed());
+        drop(zero_exact);
+
+        let mut zero_overflow = HttpResponseStream::from_stream_id(59);
+        assert_eq!(zero_overflow.read_all(0).unwrap_err(), "http response stream exceeded max_bytes limit (1 > 0)");
+        assert!(zero_overflow.is_closed());
+        drop(zero_overflow);
+      },
+    );
+
+    assert_eq!(*close_calls.borrow(), vec![57, 59]);
+  }
+
+  #[test]
+  fn http_response_stream_non_terminal_read_error_stays_open_and_closes_on_drop() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let close_calls_cb = Rc::clone(&close_calls);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.stream_id, 73);
+          Err(String::from("upstream read temporarily interrupted"))
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        let mut stream = HttpResponseStream::from_stream_id(73);
+        assert_eq!(stream.read(Some(64)).unwrap_err(), "upstream read temporarily interrupted");
+        assert!(!stream.is_closed());
+        assert!(close_calls.borrow().is_empty());
+        drop(stream);
+      },
+    );
+
+    assert_eq!(*close_calls.borrow(), vec![73]);
+  }
 }
 
 #[cfg(all(feature = "runtime", feature = "std"))]
