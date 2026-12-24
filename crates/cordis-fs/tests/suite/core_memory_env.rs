@@ -4,8 +4,8 @@ use cordis_fs::env::{
   expand_template, is_sensitive_key, load_env_from_files, load_env_with_config, parse_dotenv, parse_dotenv_with_diagnostics, push_str_capped, read_bounded_regular_file, try_resolve_env_files,
 };
 use cordis_fs::{
-  CompiledWatchFilter, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobError, GlobMatcher, GlobPattern, MemoryFs, MemoryTree, RemoveOptions, StatOptions,
-  WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, assert_location, is_temporary_file, is_url, resolve_path,
+  CompiledWatchFilter, CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, GlobError, GlobMatcher, GlobPattern, MemoryFs, MemoryTree, RemoveOptions,
+  StatOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, assert_location, is_temporary_file, is_url, resolve_path,
 };
 use futures_util::StreamExt;
 use std::collections::BTreeMap;
@@ -375,4 +375,129 @@ fn env_resolution_loading_redaction_and_fs_reader_security() {
   const { assert!(DEFAULT_MAX_ENV_FILE_BYTES >= 1024 * 1024) };
 
   assert!(matches!(load_env_from_files(&reader, &BTreeMap::new(), &["missing.env".into()], true, &EnvConfig::default()), Err(EnvError::NotFound(_))));
+}
+
+#[test]
+fn copy_options_defaults_and_serde() {
+  let def = CopyOptions::default();
+  assert_eq!(def, CopyOptions { recursive: false, force: true, error_on_exist: false });
+  assert_eq!(serde_json::from_str::<CopyOptions>("{}").unwrap(), def);
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"recursive":true}"#).unwrap(), CopyOptions { recursive: true, force: true, error_on_exist: false });
+  assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { recursive: false, force: false, error_on_exist: true });
+}
+
+#[tokio::test]
+async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
+  let fs = mounted_mem();
+  let _m2 = fs.mount("mem2:", Arc::new(MemoryFs::new())).unwrap();
+
+  // Single-file copy conflict controls on MemoryFs.
+  fs.write_file("memory:///src.txt", "new-data").await.unwrap();
+  fs.write_file("memory:///dst.txt", "old").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.read_text("memory:///dst.txt").await.unwrap(), "old");
+  let err = fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text("memory:///dst.txt").await.unwrap(), "old");
+  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst.txt", CopyOptions::default()).await.unwrap(), 8);
+  assert_eq!(fs.read_text("memory:///dst.txt").await.unwrap(), "new-data");
+
+  // Cross-mount single-file copy conflict controls.
+  fs.write_file("mem2:///dst.txt", "keep").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(fs.read_text("mem2:///dst.txt").await.unwrap(), "keep");
+  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.copy_with("memory:///src.txt", "mem2:///dst.txt", CopyOptions::default()).await.unwrap(), 8);
+  assert_eq!(fs.read_text("mem2:///dst.txt").await.unwrap(), "new-data");
+
+  // Recursive directory merge on MemoryFs.
+  fs.mkdir_all("memory:///src_dir/sub").await.unwrap();
+  fs.write_file("memory:///src_dir/shared.txt", "from-src").await.unwrap();
+  fs.write_file("memory:///src_dir/sub/added.txt", "added").await.unwrap();
+  fs.symlink("shared.txt", "memory:///src_dir/link.txt").await.unwrap();
+
+  fs.mkdir_all("memory:///dst_dir/sub").await.unwrap();
+  fs.write_file("memory:///dst_dir/existing.txt", "untouched").await.unwrap();
+  fs.write_file("memory:///dst_dir/shared.txt", "from-dst").await.unwrap();
+  fs.symlink("existing.txt", "memory:///dst_dir/link.txt").await.unwrap();
+
+  // Skip conflicts while merging new files and preserving pre-existing ones.
+  let copied = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+  assert_eq!(copied, 5);
+  assert_eq!(fs.read_text("memory:///dst_dir/existing.txt").await.unwrap(), "untouched");
+  assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-dst");
+  assert_eq!(fs.read_text("memory:///dst_dir/sub/added.txt").await.unwrap(), "added");
+  assert_eq!(fs.read_link("memory:///dst_dir/link.txt").await.unwrap(), "existing.txt");
+
+  // error_on_exist fails on conflicting file during merge.
+  let merr = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err();
+  assert_eq!(merr.code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-dst");
+
+  // force: true overwrites conflicting files and symlinks while preserving untouched files.
+  let overwritten = fs.copy_with("memory:///src_dir", "memory:///dst_dir", CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap();
+  assert_eq!(overwritten, 13);
+  assert_eq!(fs.read_text("memory:///dst_dir/existing.txt").await.unwrap(), "untouched");
+  assert_eq!(fs.read_text("memory:///dst_dir/shared.txt").await.unwrap(), "from-src");
+  assert_eq!(fs.read_link("memory:///dst_dir/link.txt").await.unwrap(), "shared.txt");
+
+  // Cross-mount recursive directory merge.
+  fs.mkdir_all("mem2:///merged").await.unwrap();
+  fs.write_file("mem2:///merged/shared.txt", "m2-orig").await.unwrap();
+  fs.write_file("mem2:///merged/pre.txt", "stay").await.unwrap();
+  let xcopied = fs.copy_with("memory:///src_dir", "mem2:///merged", CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+  assert_eq!(xcopied, 5);
+  assert_eq!(fs.read_text("mem2:///merged/pre.txt").await.unwrap(), "stay");
+  assert_eq!(fs.read_text("mem2:///merged/shared.txt").await.unwrap(), "m2-orig");
+  assert_eq!(fs.read_text("mem2:///merged/sub/added.txt").await.unwrap(), "added");
+
+  // Directory-over-file and file-over-directory collisions fail cleanly.
+  fs.write_file("memory:///collide_file", "not-a-dir").await.unwrap();
+  assert_eq!(fs.copy_with("memory:///src_dir", "memory:///collide_file", CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.read_text("memory:///collide_file").await.unwrap(), "not-a-dir");
+  assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst_dir", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+}
+
+#[tokio::test]
+async fn fileref_lifecycle_and_slice_guards_on_memory_fs() {
+  let fs = mounted_mem();
+  fs.mkdir_all("memory:///work").await.unwrap();
+  fs.write_file("memory:///work/a.txt", "hello world").await.unwrap();
+  fs.symlink("a.txt", "memory:///work/sym.txt").await.unwrap();
+
+  let a = fs.file("memory:///work/a.txt").unwrap();
+  assert!(a.exists().await.unwrap());
+  assert_eq!(a.stat().await.unwrap().size, 11);
+  assert_eq!(fs.file("memory:///work/sym.txt").unwrap().lstat().await.unwrap().entry_type, EntryType::Symlink);
+
+  // Sliced FileRef rejects mutating lifecycle ops.
+  let sl = a.slice(Some(0), Some(5));
+  assert_eq!(sl.text().await.unwrap(), "hello");
+  assert_eq!(sl.copy("memory:///work/bad.txt").await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(sl.rename("memory:///work/bad.txt").await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(sl.remove().await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Copy, copy_with, rename, remove, remove_with.
+  assert_eq!(a.copy("memory:///work/b.txt").await.unwrap(), 11);
+  assert_eq!(a.copy_with("memory:///work/b.txt", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+  assert_eq!(a.copy_with("memory:///work/b.txt", CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+  let moved = a.rename("memory:///work/c.txt").await.unwrap();
+  assert_eq!(moved.url().as_str(), "memory:///work/c.txt");
+  assert!(!a.exists().await.unwrap());
+  assert!(moved.exists().await.unwrap());
+  assert_eq!(moved.text().await.unwrap(), "hello world");
+
+  moved.remove().await.unwrap();
+  assert!(!moved.exists().await.unwrap());
+  moved.remove_with(RemoveOptions { recursive: false, force: true }).await.unwrap();
+
+  // Policy enforcement on FileRef methods.
+  let ro = fs.with_intercept(FsIntercept::allow("memory:///work/", FsPermissionSet::READ)).unwrap();
+  let ro_b = ro.file("memory:///work/b.txt").unwrap();
+  assert!(ro_b.exists().await.unwrap());
+  assert_eq!(ro_b.stat().await.unwrap().size, 11);
+  assert_eq!(ro_b.remove().await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(ro_b.copy("memory:///work/x.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  assert_eq!(ro_b.rename("memory:///work/x.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
