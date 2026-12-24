@@ -3,13 +3,14 @@ use std::collections::BTreeMap;
 
 use cordis_ssr::{
   AttrScanError, CloseTagScan, HtmlAttr, TagOpenError, TemplateValue, decode_entities, find_byte, find_byte2, find_byte3, find_closing_brace, find_raw_tag_close, html_tag_name_len,
-  is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_raw_text_tag, is_reserved_cordis_attr, is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, scan_close_tag,
-  scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl, scan_tag_open_with, scan_unquoted_bytes, write_escaped_attr,
+  is_blocked_fragment_id, is_raw_text_tag, is_void_tag, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr_with, scan_markup_decl,
+  scan_tag_open_with, scan_unquoted_bytes, write_escaped_attr,
 };
 
 use crate::error::{SourceSpan, TemplateError};
 use crate::expr::{compile_expression, compile_frontmatter_with_base, trim_with_lead};
 use crate::ir::{CompiledTemplate, DEFAULT_MAX_SOURCE_BYTES, DEFAULT_SLOT, EscapeContext, IrOp, PropArg, PropSchema, SanitizedAttrKind, VmLimits, compute_template_hash};
+use crate::render::{AttrPolicy, classify_html_attr, write_sanitized_attr_value};
 
 type FrontmatterSplit<'a> = (Option<(&'a str, usize)>, &'a str, usize);
 
@@ -447,30 +448,21 @@ impl<'a> Scanner<'a> {
         continue;
       }
       let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
-      if attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &bytes[rs..re]).is_some()) {
-        stripped = self.emit_dynamic_attr(ops, lit, ws_start, need_space, &attr)?;
-      } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_fragment_id(&decode_entities(&self.src[rs..re])))) {
-        stripped = true;
-      } else {
-        push_space(lit, need_space);
-        lit.push_str(&self.src[ws_start..self.i]);
-        stripped = false;
-      }
+      stripped = self.emit_html_attr(ops, lit, ws_start, need_space, &attr)?;
     }
     if let Some((open, tag)) = open_tag {
       return Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open)));
     }
     Ok(false)
   }
-  fn emit_dynamic_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
-    let Some((val_start, quoted, raw_start, raw_end)) = attr.val else { return Ok(false) };
-    let url_kind = is_url_attr(attr.name).then_some(SanitizedAttrKind::Url).or_else(|| is_srcset_attr(attr.name).then_some(SanitizedAttrKind::Srcset));
-    let push_static = |lit: &mut String, parts: Vec<IrOp>| {
+  fn emit_html_attr(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, ws_start: usize, need_space: bool, attr: &HtmlAttr<'_>) -> Result<bool, TemplateError> {
+    let has_braces = attr.val.is_some_and(|(_, _, rs, re)| find_byte2(b'{', b'}', &self.src.as_bytes()[rs..re]).is_some());
+    let push_static = |out: &mut String, parts: Vec<IrOp>| {
       parts.into_iter().for_each(|p| {
         if let IrOp::StaticHtml(s) = p {
-          lit.push_str(&s);
+          out.push_str(&s);
         }
-      })
+      });
     };
     let is_all_static = |parts: &[IrOp]| parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_)));
     let decode_static = |parts: &mut [IrOp]| {
@@ -486,94 +478,118 @@ impl<'a> Scanner<'a> {
         _ => unreachable!(),
       })
     };
-    if is_reserved_cordis_attr(attr.name) {
-      let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-      if !is_all_static(&parts) {
-        Self::flush_lit(ops, lit);
-        collect_forbidden_exprs(parts, ops);
+    match classify_html_attr(attr.name) {
+      AttrPolicy::Strip => {
+        if has_braces && let Some((_, _, raw_start, raw_end)) = attr.val {
+          let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
+          if !is_all_static(&parts) {
+            Self::flush_lit(ops, lit);
+            collect_forbidden_exprs(parts, ops);
+          }
+        }
+        Ok(true)
       }
-      Ok(true)
-    } else if is_dom_id_attr(attr.name) {
-      let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
-      decode_static(&mut parts);
-      if is_all_static(&parts) {
-        let mut combined = String::new();
-        push_static(&mut combined, parts);
-        if is_blocked_fragment_id(&combined) {
+      AttrPolicy::DomId => {
+        let Some((val_start, quoted, raw_start, raw_end)) = attr.val else {
           return Ok(true);
+        };
+        if !has_braces {
+          if is_blocked_fragment_id(&decode_entities(&self.src[raw_start..raw_end])) {
+            return Ok(true);
+          }
+          push_space(lit, need_space);
+          lit.push_str(&self.src[ws_start..self.i]);
+          return Ok(false);
         }
-        push_space(lit, need_space);
-        lit.push_str(&self.src[ws_start..val_start]);
-        lit.push(q);
-        write_escaped_attr(&combined, lit);
-        lit.push(q);
-        Ok(false)
-      } else {
-        Self::flush_lit(ops, lit);
-        let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
-        push_space(&mut prefix, need_space);
-        prefix.push_str(&self.src[ws_start..val_start]);
-        ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(raw_start) });
-        Ok(true)
-      }
-    } else if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
-      let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
-      if is_all_static(&parts) {
-        push_space(lit, need_space);
-        lit.push_str(&self.src[ws_start..raw_start]);
-        push_static(lit, parts);
-        if let Some(q) = quoted {
+        let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
+        decode_static(&mut parts);
+        if is_all_static(&parts) {
+          let mut combined = String::new();
+          push_static(&mut combined, parts);
+          if is_blocked_fragment_id(&combined) {
+            return Ok(true);
+          }
+          push_space(lit, need_space);
+          lit.push_str(&self.src[ws_start..val_start]);
           lit.push(q);
+          write_escaped_attr(&combined, lit);
+          lit.push(q);
+          Ok(false)
+        } else {
+          Self::flush_lit(ops, lit);
+          let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
+          push_space(&mut prefix, need_space);
+          prefix.push_str(&self.src[ws_start..val_start]);
+          ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(raw_start) });
+          Ok(true)
+        }
+      }
+      AttrPolicy::Sanitize(kind) => {
+        let Some((val_start, quoted, raw_start, raw_end)) = attr.val else {
+          push_space(lit, need_space);
+          lit.push_str(&self.src[ws_start..self.i]);
+          return Ok(false);
+        };
+        let q = quoted.unwrap_or('"');
+        if !has_braces {
+          let decoded = decode_entities(&self.src[raw_start..raw_end]);
+          push_space(lit, need_space);
+          lit.push_str(&self.src[ws_start..val_start]);
+          lit.push(q);
+          write_sanitized_attr_value(&decoded, kind, lit);
+          lit.push(q);
+          return Ok(false);
+        }
+        let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
+        let mut parts = self.scan_sub_range(raw_start, raw_end, ctx)?;
+        push_space(lit, need_space);
+        lit.push_str(&self.src[ws_start..val_start]);
+        lit.push(q);
+        if is_all_static(&parts) {
+          decode_static(&mut parts);
+          let mut combined = String::new();
+          push_static(&mut combined, parts);
+          write_sanitized_attr_value(&combined, kind, lit);
+        } else {
+          Self::flush_lit(ops, lit);
+          if let Some((expr, span)) = single_expr(&mut parts) {
+            ops.push(IrOp::TextExpr { expr, span, context: ctx });
+          } else {
+            decode_static(&mut parts);
+            ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(raw_start) });
+          }
+        }
+        lit.push(q);
+        Ok(false)
+      }
+      AttrPolicy::Normal => {
+        if !has_braces {
+          push_space(lit, need_space);
+          lit.push_str(&self.src[ws_start..self.i]);
+          return Ok(false);
+        }
+        let Some((val_start, quoted, raw_start, raw_end)) = attr.val else { return Ok(false) };
+        let mut parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
+        push_space(lit, need_space);
+        if let Some(q) = quoted {
+          lit.push_str(&self.src[ws_start..raw_start]);
+          Self::flush_lit(ops, lit);
+          Self::push_ops(ops, parts);
+          lit.push(q);
+        } else if let Some((expr, span)) = single_expr(&mut parts) {
+          lit.push_str(&self.src[ws_start..val_start]);
+          Self::flush_lit(ops, lit);
+          ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
+        } else {
+          lit.push_str(&self.src[ws_start..val_start]);
+          lit.push('"');
+          Self::flush_lit(ops, lit);
+          visit_static_ops(&mut parts, escape_dquotes);
+          Self::push_ops(ops, parts);
+          lit.push('"');
         }
         Ok(false)
-      } else {
-        Self::flush_lit(ops, lit);
-        collect_forbidden_exprs(parts, ops);
-        Ok(true)
       }
-    } else if let Some(kind) = url_kind {
-      let ctx = if kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
-      let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, ctx)?, quoted.unwrap_or('"'));
-      push_space(lit, need_space);
-      lit.push_str(&self.src[ws_start..val_start]);
-      lit.push(q);
-      if is_all_static(&parts) {
-        if quoted.is_none() {
-          visit_static_ops(&mut parts, escape_dquotes);
-        }
-        push_static(lit, parts);
-      } else {
-        Self::flush_lit(ops, lit);
-        if let Some((expr, span)) = single_expr(&mut parts) {
-          ops.push(IrOp::TextExpr { expr, span, context: ctx });
-        } else {
-          decode_static(&mut parts);
-          ops.push(IrOp::SanitizedAttr { kind, parts, span: self.sp(raw_start) });
-        }
-      }
-      lit.push(q);
-      Ok(false)
-    } else {
-      let mut parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?;
-      push_space(lit, need_space);
-      if let Some(q) = quoted {
-        lit.push_str(&self.src[ws_start..raw_start]);
-        Self::flush_lit(ops, lit);
-        Self::push_ops(ops, parts);
-        lit.push(q);
-      } else if let Some((expr, span)) = single_expr(&mut parts) {
-        lit.push_str(&self.src[ws_start..val_start]);
-        Self::flush_lit(ops, lit);
-        ops.push(IrOp::TextExpr { expr, span, context: EscapeContext::AttrUnquoted });
-      } else {
-        lit.push_str(&self.src[ws_start..val_start]);
-        lit.push('"');
-        Self::flush_lit(ops, lit);
-        visit_static_ops(&mut parts, escape_dquotes);
-        Self::push_ops(ops, parts);
-        lit.push('"');
-      }
-      Ok(false)
     }
   }
   fn scan_if(&mut self, cond_src: &str, sp: SourceSpan, open: usize, mode: BlockMode) -> Result<IrOp, TemplateError> {

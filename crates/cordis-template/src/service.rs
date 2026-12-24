@@ -149,9 +149,13 @@ impl TemplateService {
     self.render_permit_timeout
   }
   #[cfg(not(target_arch = "wasm32"))]
+  pub fn try_acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
+    Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub async fn acquire_render_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, TemplateError> {
     if self.render_permit_timeout.is_zero() {
-      Arc::clone(&self.render_permits).try_acquire_owned().map_err(|_| TemplateError::Overloaded)
+      self.try_acquire_render_permit()
     } else {
       tokio::time::timeout(self.render_permit_timeout, Arc::clone(&self.render_permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or(TemplateError::Overloaded)
     }
@@ -198,6 +202,8 @@ impl TemplateService {
     if cancel.is_some_and(|f| f.load(AtomicOrdering::Relaxed)) {
       return Err(TemplateError::vm(VmErrorKind::Cancelled, SourceSpan::default()));
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    let _permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path, namespace)?;
     let hosts = self.hosts.load();
     let ctx = EvalCtx {
@@ -242,9 +248,14 @@ impl TemplateService {
     scope.render_buffered(&path, ns.as_deref(), &input.props, cancel.as_ref())
   }
   pub fn render_stream(&self, path: impl AsRef<Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateStream, TemplateError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    let permit = self.try_acquire_render_permit()?;
     let entry = self.resolve_for_render(path.as_ref(), None)?;
     let rc = self.build_render_context(&entry.graph)?;
-    render_stream(&entry.tpl, props, &rc)
+    let stream = render_stream(&entry.tpl, props, &rc)?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let stream = stream.with_permit(permit);
+    Ok(stream)
   }
 }
 

@@ -11,8 +11,9 @@ use std::task::{Context, Poll};
 use cordis_core::lock;
 use cordis_integrity::Blake3Hash;
 use cordis_ssr::{
-  Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, raw, render_stream_with_options, render_to_string_with_options,
-  try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
+  Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, TemplateValue, fragment, h, is_blocked_fragment_id, is_dom_id_attr, is_event_handler_attr, is_reserved_cordis_attr, is_srcdoc_attr,
+  is_srcset_attr, is_url_attr, raw, render_stream_with_options, render_to_string_with_options, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr,
+  write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 
@@ -130,6 +131,39 @@ fn write_charged(min_len: usize, precharged: usize, quote: bool, budget: &mut Vm
     return Err(e);
   }
   Ok(())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AttrPolicy {
+  Strip,
+  DomId,
+  Sanitize(SanitizedAttrKind),
+  Normal,
+}
+
+pub(crate) fn classify_html_attr(name: &str) -> AttrPolicy {
+  if is_reserved_cordis_attr(name) || is_event_handler_attr(name) || is_srcdoc_attr(name) {
+    AttrPolicy::Strip
+  } else if is_dom_id_attr(name) {
+    AttrPolicy::DomId
+  } else if is_url_attr(name) {
+    AttrPolicy::Sanitize(SanitizedAttrKind::Url)
+  } else if is_srcset_attr(name) {
+    AttrPolicy::Sanitize(SanitizedAttrKind::Srcset)
+  } else {
+    AttrPolicy::Normal
+  }
+}
+
+pub(crate) fn write_sanitized_attr_value(val: &str, kind: SanitizedAttrKind, out: &mut String) {
+  let mut emit = |seg: &str| -> Result<(), std::convert::Infallible> {
+    write_escaped_attr(seg, out);
+    Ok(())
+  };
+  let _ = match kind {
+    SanitizedAttrKind::Url => visit_sanitized_url_attr(val, &mut emit),
+    SanitizedAttrKind::Srcset => visit_sanitized_srcset_attr(val, &mut emit),
+  };
 }
 
 fn write_sanitized_charged(s: &str, srcset: bool, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
@@ -619,10 +653,29 @@ pub struct TemplateStream {
   inner: Option<HtmlStream>,
   cancel: Option<Arc<AtomicBool>>,
   slot_errors: Option<SlotErrorStore>,
+  #[cfg(not(target_arch = "wasm32"))]
+  permit: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 impl TemplateStream {
   pub(crate) fn new(inner: HtmlStream, cancel: Option<Arc<AtomicBool>>, slot_errors: SlotErrorStore) -> Self {
-    Self { inner: Some(inner), cancel, slot_errors: Some(slot_errors) }
+    Self {
+      inner: Some(inner),
+      cancel,
+      slot_errors: Some(slot_errors),
+      #[cfg(not(target_arch = "wasm32"))]
+      permit: None,
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub(crate) fn with_permit(mut self, permit: tokio::sync::OwnedSemaphorePermit) -> Self {
+    self.permit = Some(permit);
+    self
+  }
+  fn clear_permit(&mut self) {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      self.permit = None;
+    }
   }
 }
 impl Stream for TemplateStream {
@@ -630,16 +683,19 @@ impl Stream for TemplateStream {
   fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
     let this = self.get_mut();
     let Some(inner) = this.inner.as_mut() else {
+      this.clear_permit();
       return Poll::Ready(None);
     };
     match poll_cancellable(this.cancel.as_ref(), this.slot_errors.as_ref(), || Pin::new(inner).poll_next(cx)) {
       Err(err) => {
         this.inner = None;
+        this.clear_permit();
         Poll::Ready(Some(Err(err)))
       }
       Ok(Poll::Ready(Some(r))) => Poll::Ready(Some(r.map_err(|e| map_ssr_err_with_slot(e, this.slot_errors.as_ref())))),
       Ok(Poll::Ready(None)) => {
         this.inner = None;
+        this.clear_permit();
         Poll::Ready(None)
       }
       Ok(Poll::Pending) => Poll::Pending,

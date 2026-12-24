@@ -569,3 +569,49 @@ fn html5_punctuation_tag_names_and_linear_component_scanning() {
   let non_sc = render("<Card v=https://a.b/>inner</Card>{tail}", &cprops, &cctx).unwrap();
   assert_eq!(non_sc, "<b data-v=\"https://a.b/\">c</b>end");
 }
+
+#[tokio::test]
+async fn unified_sanitization_strips_static_escaped_brace_and_dynamic_attrs() {
+  let ctx = RenderContext::new();
+  let p = props([("ev", "alert(1)".into()), ("vbs", "vbscript:msgbox(1)".into()), ("data_url", "data:text/html,<script>x</script>".into())]);
+
+  let cases = [
+    // Static event handlers, srcdoc, and unsafe URL/srcset schemes (including entity-obfuscated, mixed-case, boolean, unquoted)
+    ("<button onclick=\"alert(1)\" ONMOUSEOVER=evil() onload class=\"ok\">x</button>", "<button class=\"ok\">x</button>"),
+    ("<button onclick=\"x\"class=\"k\">x</button>", "<button class=\"k\">x</button>"),
+    ("<iframe srcdoc=\"<script>alert(1)</script>\" SRCDOC title=\"safe\"></iframe>", "<iframe title=\"safe\"></iframe>"),
+    ("<a href=\"javascript:alert(1)\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<a href=\"vbscript:msgbox(1)\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<a href=\"data:text/html,<script>x</script>\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<a href=\"java&#x09;script:alert(1)\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<a href=\"&#106;avascript:alert(1)\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<img src=javascript:alert(1) />", "<img src=\"about:blank\" />"),
+    ("<img src=\"data:text/html,evil\" />", "<img src=\"about:blank\" />"),
+    (
+      "<img srcset=\"javascript:evil 1x, vbscript:bad 2x, data:text/html,x 3x, https://cdn.test/ok.png 4x\" />",
+      "<img srcset=\"about:blank 1x, about:blank 2x, about:blank 3x, https://cdn.test/ok.png 4x\" />",
+    ),
+    ("<a href=\"https://example.com/a?x=1&amp;y=2\">ok</a>", "<a href=\"https://example.com/a?x=1&amp;y=2\">ok</a>"),
+    ("<a href=\"/relative/path\">ok</a>", "<a href=\"/relative/path\">ok</a>"),
+    ("<script onload=\"evil()\" src=\"javascript:alert(1)\"></script>", "<script src=\"about:blank\"></script>"),
+    // Escaped-brace (is_all_static == true) event handlers, srcdoc, and unsafe URL/srcset schemes
+    ("<button onclick=\"{{alert(1)}}\" class=\"ok\">x</button>", "<button class=\"ok\">x</button>"),
+    ("<iframe srcdoc=\"{{<script>alert(1)</script>}}\"></iframe>", "<iframe></iframe>"),
+    ("<a href=\"javascript:alert({{1}})\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<a href=\"{{javascript:alert(1)}}\">x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<img src=\"data:text/html,{{x}}\" />", "<img src=\"about:blank\" />"),
+    ("<img srcset=\"javascript:x{{1}} 1x, https://cdn.test/ok.png?v={{2}} 2x\" />", "<img srcset=\"about:blank 1x, https://cdn.test/ok.png?v={2} 2x\" />"),
+    ("<a href=\"https://ex.test/?a=1&amp;b={{x}}\">ok</a>", "<a href=\"https://ex.test/?a=1&amp;b={x}\">ok</a>"),
+    // Dynamic event handlers, srcdoc, and unsafe URL schemes
+    ("<button onclick=\"x{ev}\">x</button>", "<button>x</button>"),
+    ("<iframe srcdoc=\"a{ev}\"></iframe>", "<iframe></iframe>"),
+    ("<a href={vbs}>x</a>", "<a href=\"about:blank\">x</a>"),
+    ("<img src={data_url} />", "<img src=\"about:blank\" />"),
+    ("<a href=\"javascript:{ev}\">x</a>", "<a href=\"about:blank\">x</a>"),
+  ];
+
+  for (src, expected) in cases {
+    let tpl = compile(src);
+    assert_eq!(render_all_modes(&tpl, &p, &ctx).await, expected, "mismatch for `{src}`");
+  }
+}
