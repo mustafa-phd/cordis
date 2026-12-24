@@ -1611,6 +1611,7 @@ mod static_files {
   use std::sync::atomic::{AtomicBool, Ordering};
 
   use crate::common::{HookedLocalFs, StaticApp, TempDirGuard, TestRequest, mount_static, send, start_server, write_files};
+  use crate::compression_and_streaming::collect_stream;
   use cordis_core::Context;
   use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs};
   use cordis_server::http::decode_percent_lenient;
@@ -2338,5 +2339,61 @@ mod static_files {
       assert_eq!((r304.status, r304.header("vary").as_deref()), (304, Some(custom_vary)));
       ctx.fiber().dispose().await.unwrap();
     }
+  }
+
+  #[tokio::test]
+  async fn static_files_inlines_small_bodies_streams_large_bodies_and_handles_head_range_exclude() {
+    use cordis_server::{BodyLimit, FinalizedBody, Headers, Request};
+
+    let small = b"small-static-payload".to_vec();
+    let large = vec![b'L'; 300 * 1024];
+    let secret = b"excluded-secret".to_vec();
+    let app = StaticApp::with_opts("cordis-static-inline-vs-stream", &[("small.txt", &small), ("large.bin", &large), ("private/secret.txt", &secret)], Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.exclude = vec!["private/**".into()];
+      c.fallthrough = false;
+    })
+    .await;
+
+    // Small file must be returned inline as FinalizedBody::Bytes (not boxed as a Stream).
+    let small_resp = app.server.inject(Request::new("GET", "/small.txt", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(small_resp.status, 200);
+    match small_resp.body {
+      FinalizedBody::Bytes(b) => assert_eq!(b.as_ref(), small.as_slice()),
+      _ => panic!("expected small static file to be inlined as FinalizedBody::Bytes"),
+    }
+
+    // Large file (> 256 KiB LocalFs read chunk) must be streamed as FinalizedBody::Stream with exact content_length.
+    let large_resp = app.server.inject(Request::new("GET", "/large.bin", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(large_resp.status, 200);
+    match large_resp.body {
+      FinalizedBody::Stream { stream, content_length } => {
+        assert_eq!(content_length, Some(large.len() as u64));
+        let got = collect_stream(stream.into_inner().unwrap()).await;
+        assert_eq!(got, large);
+      }
+      _ => panic!("expected large static file to use FinalizedBody::Stream"),
+    }
+
+    // Small range on large file must also be inlined as FinalizedBody::Bytes.
+    let mut range_hdrs = Headers::new();
+    range_hdrs.set("range", "bytes=0-15");
+    let range_resp = app.server.inject(Request::new("GET", "/large.bin", range_hdrs, None, BodyLimit::default())).await;
+    assert_eq!(range_resp.status, 206);
+    assert_eq!(range_resp.headers.get("content-range").as_deref(), Some("bytes 0-15/307200"));
+    match range_resp.body {
+      FinalizedBody::Bytes(b) => assert_eq!(b.as_ref(), &large[..16]),
+      _ => panic!("expected small byte range to be inlined as FinalizedBody::Bytes"),
+    }
+
+    // HEAD returns FinalizedBody::Head with content_length and empty wire body.
+    let head_resp = app.server.inject(Request::new("HEAD", "/large.bin", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(head_resp.status, 200);
+    assert!(matches!(head_resp.body, FinalizedBody::Head { content_length: Some(307_200) }));
+
+    // Excluded path returns 404.
+    let excl_resp = app.server.inject(Request::new("GET", "/private/secret.txt", Headers::new(), None, BodyLimit::default())).await;
+    assert_eq!(excl_resp.status, 404);
+
+    app.dispose().await;
   }
 }
