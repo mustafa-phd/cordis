@@ -5,9 +5,11 @@ use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use cordis_ssr::{PageInfo, RenderHead, RenderOptions};
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+use cordis_template::TemplateInterceptMeta;
 use cordis_template::{
-  CacheStatus, DEFAULT_MAX_ARTIFACTS, RenderContext, TemplateCache, TemplateConfig, TemplateError, TemplateInterceptMeta, TemplateRequest, TemplateService, TemplateValue, VmErrorKind, render_stream,
-  render_to_string_async, render_via_ssr_document_stream_async, template_component_with_config,
+  CacheStatus, DEFAULT_MAX_ARTIFACTS, RenderContext, TemplateCache, TemplateConfig, TemplateError, TemplateRequest, TemplateService, TemplateValue, VmErrorKind, render_stream, render_to_string_async,
+  render_via_ssr_document_stream_async, template_component_with_config,
 };
 
 use crate::{call_path, collect_stream, compile, insert_templates, props, register_templates, scoped_service, start_template_service};
