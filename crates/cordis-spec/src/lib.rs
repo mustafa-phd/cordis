@@ -20,7 +20,7 @@ pub mod schema {
 
 const OBJECT_INDEX_THRESHOLD: usize = 12;
 const ONE_OF_INDEX_THRESHOLD: usize = 8;
-const MAX_PREALLOC: usize = 1024;
+const MAX_PREALLOC_CAPACITY: usize = 256;
 const I64_MIN_F64: f64 = i64::MIN as f64;
 
 macro_rules! fwd {
@@ -210,8 +210,6 @@ impl ConfigValue {
     pub fn as_str(&self) -> Option<&str> => if let Self::String(v) = self { Some(v) } else { None };
     pub fn get(&self, key: &str) -> Option<&ConfigValue> => self.as_object_ref()?.get(key);
     pub fn get_mut(&mut self, key: &str) -> Option<&mut ConfigValue> => self.as_object_mut()?.get_mut(key);
-    pub fn remove_field(&mut self, key: &str) -> Option<ConfigValue> => self.as_object_mut()?.remove(key);
-    pub fn has_field(&self, key: &str) -> bool => self.as_object_ref().is_some_and(|e| e.contains_key(key));
     pub fn spec_id(&self) -> Option<&str> => self.get("id").and_then(Self::as_str).filter(|s| !s.is_empty());
     pub fn spec_name(&self) -> Option<&str> => self.get("name").and_then(Self::as_str);
     pub fn set_field(&mut self, key: impl Into<String>, value: ConfigValue) => if let Some(e) = self.as_object_mut() { e.insert(key, value); };
@@ -289,7 +287,7 @@ impl<'de, const STRICT_KEYS: bool> serde::de::Visitor<'de> for UntaggedSeed<STRI
     let Some(next_depth) = self.0.checked_sub(1) else {
       return Err(serde::de::Error::custom(format!("config value nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
     };
-    let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC));
+    let mut items = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY));
     while let Some(v) = seq.next_element_seed(UntaggedSeed::<STRICT_KEYS>(next_depth))? {
       items.push(v.0);
     }
@@ -299,7 +297,7 @@ impl<'de, const STRICT_KEYS: bool> serde::de::Visitor<'de> for UntaggedSeed<STRI
     let Some(next_depth) = self.0.checked_sub(1) else {
       return Err(serde::de::Error::custom(format!("config value nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
     };
-    let mut obj = ConfigObject { entries: Vec::with_capacity(map.size_hint().unwrap_or(0).min(MAX_PREALLOC)), index: None };
+    let mut obj = ConfigObject { entries: Vec::with_capacity(map.size_hint().unwrap_or(0).min(MAX_PREALLOC_CAPACITY)), index: None };
     while let Some(k) = map.next_key::<String>()? {
       if STRICT_KEYS && (k.is_empty() || obj.contains_key(&k)) {
         return Err(serde::de::Error::custom(if k.is_empty() { "empty config field key".into() } else { format!("duplicate config field `{k}`") }));
@@ -386,7 +384,6 @@ impl Field {
   fwd! {
     pub fn new(schema: SchemaType, required: bool) -> Self => Self { schema, required, default: None, description: None };
     pub fn with_default(mut self, default: ConfigValue) -> Self => { self.default = Some(default); self };
-    pub fn with_description(mut self, description: impl Into<String>) -> Self => { self.description = Some(description.into()); self };
   }
 }
 impl Serialize for Field {
