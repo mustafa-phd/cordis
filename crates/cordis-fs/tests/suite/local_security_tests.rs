@@ -1364,6 +1364,59 @@ async fn confined_mkdir_and_remove_through_in_policy_absolute_symlinks() {
 }
 
 #[tokio::test]
+async fn confined_remove_trailing_slash_symlinks() {
+  let (_base, inside, outside, fs, _g) = make_confined_pair("confined-remove-trail-sym");
+  let real_sub = inside.join("real_sub");
+  std::fs::create_dir_all(&real_sub).unwrap();
+  std::fs::write(real_sub.join("keep.txt"), b"keep-dir").unwrap();
+  let real_file = inside.join("real.txt");
+  std::fs::write(&real_file, b"keep-file").unwrap();
+  std::fs::write(outside.join("outside.txt"), b"keep-outside").unwrap();
+
+  // 1. Absolute in-root directory symlink with trailing slash unlinks only the symlink
+  let abs_dir_link = inside.join("abs_dir_link");
+  symlink(&real_sub, &abs_dir_link).unwrap();
+  fs.remove(dir_url(&abs_dir_link), RemoveOptions::default()).await.unwrap();
+  assert!(std::fs::symlink_metadata(&abs_dir_link).is_err());
+  assert_eq!(std::fs::read(real_sub.join("keep.txt")).unwrap(), b"keep-dir");
+
+  let abs_dir_link_rec = inside.join("abs_dir_link_rec");
+  symlink(&real_sub, &abs_dir_link_rec).unwrap();
+  fs.remove(dir_url(&abs_dir_link_rec), RemoveOptions { recursive: true, force: false }).await.unwrap();
+  assert!(std::fs::symlink_metadata(&abs_dir_link_rec).is_err());
+  assert_eq!(std::fs::read(real_sub.join("keep.txt")).unwrap(), b"keep-dir");
+
+  // 2. Absolute symlink to the confinement root with trailing slash unlinks only the symlink
+  let abs_root_link = inside.join("abs_root_link");
+  symlink(&inside, &abs_root_link).unwrap();
+  fs.remove(dir_url(&abs_root_link), RemoveOptions::default()).await.unwrap();
+  assert!(std::fs::symlink_metadata(&abs_root_link).is_err());
+  assert!(inside.is_dir() && real_sub.join("keep.txt").exists());
+
+  // 3. Symlink to a regular file with trailing slash returns NotADirectory and leaves both intact
+  let rel_file_link = inside.join("rel_file_link");
+  let abs_file_link = inside.join("abs_file_link");
+  symlink("real.txt", &rel_file_link).unwrap();
+  symlink(&real_file, &abs_file_link).unwrap();
+  for link in [&rel_file_link, &abs_file_link] {
+    assert_err(fs.remove(dir_url(link), RemoveOptions::default()).await, FsErrorCode::NotADirectory);
+    assert!(std::fs::symlink_metadata(link).is_ok());
+  }
+  assert_eq!(std::fs::read(&real_file).unwrap(), b"keep-file");
+
+  // 4. Escaping symlink with trailing slash is denied and leaves symlink and outside target intact
+  let rel_escape = inside.join("rel_escape");
+  let abs_escape = inside.join("abs_escape");
+  symlink("../outside", &rel_escape).unwrap();
+  symlink(&outside, &abs_escape).unwrap();
+  for link in [&rel_escape, &abs_escape] {
+    assert_err(fs.remove(dir_url(link), RemoveOptions::default()).await, FsErrorCode::InterceptDenied);
+    assert!(std::fs::symlink_metadata(link).is_ok());
+  }
+  assert_eq!(std::fs::read(outside.join("outside.txt")).unwrap(), b"keep-outside");
+}
+
+#[tokio::test]
 async fn local_watcher_partial_policy_escape_redaction_and_fifo_rejection() {
   let base = TempDir::new("watch-sec-partial");
   let public = base.mkdir("inside/public");
