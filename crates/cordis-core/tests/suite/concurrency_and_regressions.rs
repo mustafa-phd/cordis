@@ -2122,3 +2122,75 @@ async fn fiber_signal_read_fast_path_is_consistent_under_concurrency() {
   assert!(signals[0].is_aborted());
   assert!(fiber.signal().is_aborted());
 }
+
+#[tokio::test]
+async fn set_named_contention_does_not_register_contender_or_swallow_unrelated_failures() {
+  let root = Context::new();
+  let _err_sub = root.components().on_error(|_| Ok(())).unwrap();
+
+  let owner = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("contend_key", Arc::new(1u32))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("OwnerFiber"),
+    )
+    .unwrap();
+  owner.await_active().await.unwrap();
+
+  // Fiber catching CannotSetInMultipleFibers from set_named and failing with an unrelated error.
+  let set_named_runs = Arc::new(AtomicUsize::new(0));
+  let sn_runs = Arc::clone(&set_named_runs);
+  let set_named_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        sn_runs.fetch_add(1, Ordering::SeqCst);
+        let err = ctx.set_named("contend_key", Arc::new(2u32)).unwrap_err();
+        assert_eq!(err, CoreError::CannotSetInMultipleFibers("contend_key".to_owned()));
+        Err(CoreError::custom("unrelated set_named failure"))
+      })
+      .with_name("SetNamedCatcher"),
+    )
+    .unwrap();
+  assert!(matches!(set_named_fiber.await_active().await.unwrap_err(), CoreError::Custom(ref msg) if msg.contains("unrelated set_named failure")));
+
+  // Fiber catching AlreadyRegistered from provide_named and failing with an unrelated error.
+  let caught_provide_runs = Arc::new(AtomicUsize::new(0));
+  let cp_runs = Arc::clone(&caught_provide_runs);
+  let caught_provide_fiber = root
+    .use_component(
+      Component::new(move |ctx| {
+        cp_runs.fetch_add(1, Ordering::SeqCst);
+        let err = ctx.provide_named("contend_key", Arc::new(3u32)).unwrap_err();
+        assert!(matches!(err, CoreError::AlreadyRegistered { .. }));
+        Err(CoreError::custom("unrelated provide failure"))
+      })
+      .with_name("ProvideCatcher"),
+    )
+    .unwrap();
+  assert!(matches!(caught_provide_fiber.await_active().await.unwrap_err(), CoreError::Custom(ref msg) if msg.contains("unrelated provide failure")));
+
+  // Genuine contender that fails with AlreadyRegistered must still retry when owner disposes.
+  let genuine_contender = root
+    .use_component(
+      Component::new(|ctx| {
+        ctx.provide_named("contend_key", Arc::new(4u32))?;
+        Ok(EffectOutput::None)
+      })
+      .with_name("GenuineContender"),
+    )
+    .unwrap();
+  assert!(matches!(genuine_contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
+
+  owner.dispose().await.unwrap();
+  root.flush().await;
+
+  assert_eq!(set_named_fiber.state(), FiberState::Failed, "set_named catcher must remain Failed after key release");
+  assert_eq!(set_named_runs.load(Ordering::SeqCst), 1, "set_named catcher must not be retried");
+  assert_eq!(caught_provide_fiber.state(), FiberState::Failed, "provide catcher with unrelated error must remain Failed");
+  assert_eq!(caught_provide_runs.load(Ordering::SeqCst), 1, "provide catcher with unrelated error must not be retried");
+
+  genuine_contender.await_active().await.unwrap();
+  assert_eq!(*root.service_named::<u32>("contend_key").unwrap(), 4);
+}

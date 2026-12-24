@@ -804,3 +804,121 @@ async fn callable_extensions_use_service_shadow_for_dependencies() {
 
   assert_eq!(*res.lock().unwrap(), Some(("dep-ok", "dep-ok")));
 }
+
+#[tokio::test]
+async fn service_check_denies_derived_child_context_while_live_and_during_unloading_fallback() {
+  struct GatedCheckSvc(u32);
+  impl Service for GatedCheckSvc {
+    const NAME: &'static str = "gated_check_svc";
+    type Metadata = ();
+    fn check(&self, dependent_ctx: &Context) -> bool {
+      dependent_ctx.meta::<bool>("deny").is_none_or(|d| !*d)
+    }
+  }
+
+  let root = Context::new();
+  let provider = root
+    .use_component(Component::new(|ctx| {
+      ctx.provide(Arc::new(GatedCheckSvc(7)))?;
+      Ok(EffectOutput::None)
+    }))
+    .unwrap();
+  provider.await_active().await.unwrap();
+
+  let dep_ctx_slot: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
+  let dep_ctx_cb = Arc::clone(&dep_ctx_slot);
+  let disposer_started = Arc::new(tokio::sync::Notify::new());
+  let release_disposer = Arc::new(tokio::sync::Notify::new());
+  let (ds, rd) = (Arc::clone(&disposer_started), Arc::clone(&release_disposer));
+
+  let dependent = root
+    .use_component(
+      Component::new(move |ctx| {
+        *dep_ctx_cb.lock().unwrap() = Some(ctx.clone());
+        let (ds_c, rd_c) = (Arc::clone(&ds), Arc::clone(&rd));
+        ctx.effect(
+          move || {
+            Ok(EffectOutput::async_disposer(move || {
+              Box::pin(async move {
+                ds_c.notify_one();
+                rd_c.notified().await;
+                Ok(())
+              })
+            }))
+          },
+          Some("gated-unload"),
+        )?;
+        Ok(EffectOutput::None)
+      })
+      .with_inject([GatedCheckSvc::NAME]),
+    )
+    .unwrap();
+  dependent.await_active().await.unwrap();
+
+  let allowed_ctx = dep_ctx_slot.lock().unwrap().clone().unwrap();
+  let denied_ctx = allowed_ctx.extend_with("deny", true);
+
+  // Live slot: allowed context succeeds, derived denied context is rejected on both uncached and cached paths.
+  assert_eq!(allowed_ctx.get_service::<GatedCheckSvc>().unwrap().0, 7);
+  assert_eq!(allowed_ctx.service::<GatedCheckSvc>().unwrap().0, 7);
+  assert!(denied_ctx.get_service::<GatedCheckSvc>().is_none());
+  assert!(matches!(denied_ctx.service::<GatedCheckSvc>(), Err(CoreError::NotProvided(ref n)) if n == GatedCheckSvc::NAME));
+  assert!(matches!(denied_ctx.service::<GatedCheckSvc>(), Err(CoreError::NotProvided(ref n)) if n == GatedCheckSvc::NAME));
+
+  // Begin disposing provider so the live slot is removed and dependent enters Unloading fallback.
+  let mut prov_dispose = provider.dispose();
+  tokio::select! {
+    _ = &mut prov_dispose => panic!("provider dispose should wait for dependent unloading"),
+    _ = disposer_started.notified() => {}
+  }
+
+  // Live slot is gone, so allowed_ctx resolves via adm_fiber.dependencies while denied_ctx is still rejected.
+  assert!(allowed_ctx.get_service::<GatedCheckSvc>().is_none());
+  assert_eq!(allowed_ctx.service::<GatedCheckSvc>().unwrap().0, 7);
+  assert!(denied_ctx.get_service::<GatedCheckSvc>().is_none());
+  assert!(matches!(denied_ctx.service::<GatedCheckSvc>(), Err(CoreError::NotProvided(ref n)) if n == GatedCheckSvc::NAME));
+
+  release_disposer.notify_waiters();
+  prov_dispose.await.unwrap();
+  root.flush().await;
+}
+
+#[tokio::test]
+async fn optional_scoped_inject_metadata_starts_when_absent_and_resolves_when_registered() {
+  let root = Context::new();
+  let typed_observations: Arc<Mutex<Vec<Option<FooConfig>>>> = Arc::new(Mutex::new(Vec::new()));
+  let named_observations: Arc<Mutex<Vec<Option<FooConfig>>>> = Arc::new(Mutex::new(Vec::new()));
+
+  let typed_cb = Arc::clone(&typed_observations);
+  let typed_fiber = root
+    .intercept::<InterceptFoo>(FooConfig { b: Some(2), ..Default::default() })
+    .inject(Inject::empty().optional_with::<InterceptFoo>(FooConfig { a: Some(1), b: Some(1), ..Default::default() }), move |ctx| {
+      let seen = ctx.get_service::<InterceptFoo>().map(|svc| svc.resolve_intercept_with_caller(&ctx, Some(&ctx)));
+      typed_cb.lock().unwrap().push(seen);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+
+  let named_cb = Arc::clone(&named_observations);
+  let named_fiber = root
+    .inject(Inject::empty().optional_named_meta(InterceptFoo::NAME, FooConfig { a: Some(10), c: Some(30), ..Default::default() }), move |ctx| {
+      let seen = ctx.get_service::<InterceptFoo>().map(|svc| svc.resolve_intercept());
+      named_cb.lock().unwrap().push(seen);
+      Ok(EffectOutput::None)
+    })
+    .unwrap();
+
+  typed_fiber.await_active().await.unwrap();
+  named_fiber.await_active().await.unwrap();
+  assert_eq!(*typed_observations.lock().unwrap(), vec![None]);
+  assert_eq!(*named_observations.lock().unwrap(), vec![None]);
+
+  let disp = root.provide(Arc::new(InterceptFoo)).unwrap();
+  root.flush().await;
+
+  assert_eq!(*typed_observations.lock().unwrap(), vec![None, Some(FooConfig { a: Some(1), b: Some(2), c: None, tags: Vec::new() })]);
+  assert_eq!(*named_observations.lock().unwrap(), vec![None, Some(FooConfig { a: Some(10), b: None, c: Some(30), tags: Vec::new() })]);
+
+  disp.dispose().await.unwrap();
+  root.flush().await;
+}
