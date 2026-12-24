@@ -73,14 +73,14 @@ fn formatting_sanitization_typed_values_and_postcard_bounds() {
     args: vec!["ready on".into(), "8080".into()],
     bindings: Arc::new(BTreeMap::from([("env".to_owned(), LogValue::from("prod"))])),
   };
-  assert_eq!(render_pretty(&base), "[I] app \"ready on\" 8080 env=prod");
+  assert_eq!(render_pretty(&base), "00:00:01.234 [I] app \"ready on\" 8080 env=prod");
   let injected = Message {
     name: Arc::from("app\nforged"),
     args: vec!["ok\r\n[E] forged\x1b[31mred\x00\tkeep".into()],
     bindings: Arc::new(BTreeMap::from([("k\r".to_owned(), LogValue::from("v\n2"))])),
     ..base.clone()
   };
-  assert_eq!(render_pretty(&injected), "[I] \"app\\nforged\" \"ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep\" \"k\\r\"=\"v\\n2\"");
+  assert_eq!(render_pretty(&injected), "00:00:01.234 [I] \"app\\nforged\" \"ok\\r\\n[E] forged\\x1b[31mred\\u{0000}\tkeep\" \"k\\r\"=\"v\\n2\"");
 
   // Typed bindings + non-finite floats in pretty and postcard.
   let typed = Message {
@@ -421,7 +421,7 @@ mod native {
   }
 
   #[test]
-  fn console_exporter_spawns_zero_worker_threads_and_tracks_last_error() {
+  fn console_exporter_spawns_zero_worker_threads_and_recovers_after_writer_errors() {
     struct ToggleFailWriter(Arc<AtomicBool>, Arc<AtomicUsize>);
     impl std::io::Write for ToggleFailWriter {
       fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -451,20 +451,18 @@ mod native {
 
     let (fail, writes) = (Arc::new(AtomicBool::new(true)), Arc::new(AtomicUsize::new(0)));
     let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_default_level(LoggerLevel::Info.as_u8()), ToggleFailWriter(Arc::clone(&fail), Arc::clone(&writes)));
-    assert!(exp.last_error().is_none());
     exp.export(&make_message(1, 1_700_000_000_001, "sync-test", LoggerType::Warn, "m-1")).unwrap();
     exp.flush();
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("injected write error")));
+    assert_eq!(writes.load(Ordering::Relaxed), 0);
     fail.store(false, Ordering::Release);
     exp.export(&make_message(2, 1_700_000_000_002, "sync-test", LoggerType::Warn, "m-2")).unwrap();
     exp.flush();
-    assert!(exp.last_error().is_none() && writes.load(Ordering::Relaxed) > 0);
-    // Repeated successes stay error-free via lock-free fast path.
+    assert_eq!(writes.load(Ordering::Relaxed), 1);
     for sn in 3..=10u64 {
       exp.export(&make_message(sn, 1_700_000_000_000 + sn, "sync-test", LoggerType::Info, "ok")).unwrap();
     }
     exp.flush();
-    assert!(exp.last_error().is_none());
+    assert_eq!(writes.load(Ordering::Relaxed), 9);
   }
 
   #[test]
@@ -540,7 +538,6 @@ mod native {
     let path = dir.join("buf.log");
     {
       let exp = FileExporter::new(FileExporterConfig::new(&path).with_rotation(RotationPolicy::Size(80))).unwrap();
-      assert!(exp.last_error().is_none());
       exp.export(&make_message(1, 1_700_000_000_000, "svc", LoggerType::Info, "buffered-rec-1-padding-xxxxxxxxxxxx")).unwrap();
       // Second record crosses size limit without prior flush: rotation must flush rec-1 into archive before renaming.
       exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "buffered-rec-2-padding-yyyyyyyyyyyy")).unwrap();
@@ -554,7 +551,6 @@ mod native {
       };
       assert_eq!(archives.len(), 1);
       assert!(std::fs::read_to_string(dir.join(&archives[0])).unwrap().contains("buffered-rec-1-padding-xxxxxxxxxxxx"));
-      assert!(exp.last_error().is_none());
     }
     assert!(std::fs::read_to_string(&path).unwrap().contains("buffered-rec-2-padding-yyyyyyyyyyyy"));
 
@@ -579,12 +575,11 @@ mod native {
       h.join().unwrap();
     }
     exp.flush();
-    assert!(exp.last_error().is_none());
     let archives = list_rotated(rdir.path(), "conc.log.");
     assert!(!archives.is_empty() && archives.len() <= 4, "expected 1..=4 archives, got {}", archives.len());
     for p in archives.iter().map(|n| rdir.join(n)).chain(std::iter::once(rpath)) {
       for line in std::fs::read_to_string(&p).unwrap().lines() {
-        assert!(line.starts_with("[I] w t") && line.ends_with("-payload-0123456789"), "torn line in {}: {line:?}", p.display());
+        assert!(line.contains("[I] w t") && line.ends_with("-payload-0123456789"), "torn line in {}: {line:?}", p.display());
       }
     }
   }
@@ -634,15 +629,12 @@ mod native {
     symlink(&victim, &active).unwrap();
     exp.export(&make_message(2, 1_700_000_000_001, "app", LoggerType::Info, "trigger-rotation-payload-padding-111111")).unwrap();
     exp.flush();
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
     exp.export(&make_message(3, 1_700_000_000_002, "app", LoggerType::Info, "still-symlinked")).unwrap();
     exp.flush();
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "do-not-touch\n");
     std::fs::remove_file(&active).unwrap();
     exp.export(&make_message(4, 1_700_000_000_003, "app", LoggerType::Info, "recovered-after-unlink")).unwrap();
     exp.flush();
-    assert!(exp.last_error().is_none());
     assert!(std::fs::read_to_string(&active).unwrap().contains("recovered-after-unlink"));
 
     // 3. Pre-planted dangling symlink at archive slot .000001 must be skipped.
@@ -687,7 +679,8 @@ mod native {
     let dotdot_err = FileExporter::new(FileExporterConfig::new(&dotdot_path)).err().unwrap();
     assert_eq!(dotdot_err.kind(), std::io::ErrorKind::InvalidInput);
 
-    // 4. Replacing a real parent directory with a symlink before rotation is rejected without touching target.
+    // 4. Replacing a real parent directory with a symlink before rotation never redirects writes to symlink target
+    //    because FileState pins the original CapDir handle.
     let rot_root = TempDirGuard::new("sym-parent-rot");
     let outside = TempDirGuard::new("sym-parent-outside");
     let sub_dir = rot_root.join("logs");
@@ -699,8 +692,6 @@ mod native {
     symlink(outside.path(), &sub_dir).unwrap();
     exp.export(&make_message(2, 1_700_000_000_001, "svc", LoggerType::Info, "second-record-triggers-rotation-here")).unwrap();
     exp.flush();
-    let rot_err = exp.last_error().expect("expected background rotation symlink error");
-    assert!(rot_err.contains("symlink"), "unexpected rotation error: {rot_err}");
     assert!(list_rotated(outside.path(), "svc.log").is_empty());
     assert!(!outside.join("svc.log").exists());
 
@@ -966,79 +957,25 @@ mod native {
     assert_eq!(cp, fp);
     assert_eq!(fp.lines().count(), 1);
     assert!(!fp.contains('\x1b') && !fp.contains('\x00') && !fp.contains('\r'));
-    assert_eq!(fp.trim_end_matches('\n'), "[I] \"auth\\n[E] forged\" \"login\\r\\n[E] forged-line\\x1b[0m\" \"user\\rkey\"=\"alice\\x1b[31m\\u{0000}\tok\"");
+    assert!(fp.trim_end_matches('\n').ends_with(" [I] \"auth\\n[E] forged\" \"login\\r\\n[E] forged-line\\x1b[0m\" \"user\\rkey\"=\"alice\\x1b[31m\\u{0000}\tok\""), "unexpected pretty line: {fp:?}");
 
     #[cfg(feature = "json")]
     {
       let (cj, fj) = (SharedBuf::read_utf8(&console_json_buf), std::fs::read_to_string(&json_file).unwrap());
       assert_eq!(cj, fj);
       assert_eq!(fj.lines().count(), 1);
-      let parsed: Message = serde_json::from_str(fj.trim_end_matches('\n')).unwrap();
+      let parsed: serde_json::Value = serde_json::from_str(fj.trim_end_matches('\n')).unwrap();
       assert_eq!(
-        (parsed.name.as_ref(), parsed.args[0].as_str(), parsed.bindings.get("user\rkey").and_then(LogValue::as_str)),
-        ("auth\n[E] forged", Some("login\r\n[E] forged-line\x1b[0m"), Some("alice\x1b[31m\x00\tok"))
+        (parsed["name"].as_str(), parsed["args"][0].as_str(), parsed["bindings"]["user\rkey"].as_str()),
+        (Some("auth\n[E] forged"), Some("login\r\n[E] forged-line\x1b[0m"), Some("alice\x1b[31m\x00\tok"))
       );
     }
 
     #[cfg(not(feature = "json"))]
     {
-      let exp = Arc::new(ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), Vec::<u8>::new()));
-      let s = service_clean();
-      s.register_exporter(exp.clone());
-      s.logger("test").info(vec!["hello".into()]);
-      assert!(exp.last_error().unwrap().contains("json"));
-    }
-  }
-
-  #[test]
-  fn live_exporter_config_switches_format() {
-    let dir = TempDirGuard::new("live-exp-cfg");
-    let log_path = dir.join("live.log");
-    let (cw, cbuf) = SharedBuf::pair();
-    let init_cfg = ExporterConfig::new().with_format(OutputFormat::Pretty);
-
-    let console = Arc::new(ConsoleExporter::with_writer(init_cfg.clone(), cw));
-    let file = Arc::new(FileExporter::new(FileExporterConfig::new(&log_path).with_exporter_config(init_cfg)).unwrap());
-
-    let svc = service_clean();
-    let cid = svc.register_exporter(console.clone());
-    let fid = svc.register_exporter(file.clone());
-    let log = svc.logger("live");
-
-    // 1. Initial config: Pretty.
-    log.info_fields(vec!["step-1".into()], [("k", LogValue::from("v1"))]);
-    svc.flush();
-    let c1 = SharedBuf::read_utf8(&cbuf);
-    let f1 = std::fs::read_to_string(&log_path).unwrap();
-    assert_eq!(c1, f1);
-    assert!(c1.contains("step-1") && c1.contains("k=v1"));
-
-    // 2. Switch format live to Postcard.
-    cbuf.lock().unwrap().clear();
-    std::fs::write(&log_path, "").unwrap();
-    assert!(svc.update_exporter_config(cid, |c| c.format = OutputFormat::Postcard));
-    assert!(svc.update_exporter_config(fid, |c| c.format = OutputFormat::Postcard));
-    log.info_fields(vec!["step-2".into()], [("k", LogValue::from("v2"))]);
-    svc.flush();
-    let c_frames = decode_postcard_frames(&cbuf.lock().unwrap());
-    let f_frames = decode_postcard_frames(&std::fs::read(&log_path).unwrap());
-    assert_eq!((c_frames.len(), f_frames.len()), (1, 1));
-    assert_eq!(c_frames, f_frames);
-    assert_eq!(c_frames[0].bindings.get("k"), Some(&LogValue::from("v2")));
-
-    // 3. Switch format live to JSON (when json feature is enabled).
-    #[cfg(feature = "json")]
-    {
-      cbuf.lock().unwrap().clear();
-      std::fs::write(&log_path, "").unwrap();
-      assert!(svc.update_exporter_config(cid, |c| c.format = OutputFormat::Json));
-      assert!(svc.update_exporter_config(fid, |c| c.format = OutputFormat::Json));
-      log.info_fields(vec!["step-3".into()], [("k", LogValue::from("v3"))]);
-      svc.flush();
-      let cj: Message = serde_json::from_str(SharedBuf::read_utf8(&cbuf).trim()).unwrap();
-      let fj: Message = serde_json::from_str(std::fs::read_to_string(&log_path).unwrap().trim()).unwrap();
-      assert_eq!(cj, fj);
-      assert_eq!(cj.bindings.get("k"), Some(&LogValue::from("v3")));
+      let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), Vec::<u8>::new());
+      let err = exp.export(&make_message(1, 1_700_000_000_000, "test", LoggerType::Info, "hello")).unwrap_err();
+      assert!(err.contains("json"));
     }
   }
 
@@ -1084,29 +1021,28 @@ mod native {
       let cerr = console.export(bad).unwrap_err();
       let ferr = file.export(bad).unwrap_err();
       assert!(cerr.contains("non-finite") && ferr.contains("non-finite"));
-      assert_eq!(console.last_error().as_deref(), Some(cerr.as_str()));
-      assert_eq!(file.last_error().as_deref(), Some(ferr.as_str()));
     }
     console.flush();
     file.flush();
     assert!(SharedBuf::read_utf8(&console_buf).is_empty());
     assert!(std::fs::read_to_string(&log_path).unwrap().is_empty());
 
-    // Valid records still serialize normally and clear the exporter error state.
+    // Valid records still serialize normally.
     let ok_msg = make_message(4, 1_700_000_000_004, "metrics", LoggerType::Info, "recovered");
     console.export(&ok_msg).unwrap();
     file.export(&ok_msg).unwrap();
     console.flush();
     file.flush();
-    assert!(console.last_error().is_none());
-    assert!(file.last_error().is_none());
     let console_out = SharedBuf::read_utf8(&console_buf);
     let file_out = std::fs::read_to_string(&log_path).unwrap();
     assert_eq!(console_out, file_out);
     assert_eq!(file_out.lines().count(), 1);
     assert!(!file_out.contains("{}\n"));
-    let parsed: Message = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
-    assert_eq!(parsed, ok_msg);
+    let parsed: serde_json::Value = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
+    assert_eq!(parsed["sn"], 4);
+    assert_eq!(parsed["name"], "metrics");
+    assert_eq!(parsed["type"], "info");
+    assert_eq!(parsed["args"], serde_json::json!(["recovered"]));
 
     // Service-level dispatch surfaces serialization errors via failure suppression without writing "{}\n".
     let svc = service_clean();
@@ -1120,7 +1056,6 @@ mod native {
     log.info_fields(vec!["again".into()], [("inf", LogValue::Float(f64::INFINITY))]);
     svc.flush();
     assert_eq!(observer.error_report_count(), 1);
-    assert!(svc_console.last_error().is_none() || svc_console.last_error().as_deref().is_some_and(|e| e.contains("non-finite")));
     let svc_out = SharedBuf::read_utf8(&svc_buf);
     assert!(!svc_out.contains("{}\n"));
   }
@@ -1157,9 +1092,7 @@ mod native {
   }
 
   #[test]
-  fn lazy_macros_structured_fields_sanitize_crlf_and_ansi_c1_injection() {
-    use cordis_logger::{log_info, log_warn};
-
+  fn structured_fields_sanitize_crlf_and_ansi_c1_injection() {
     let (pretty_writer, pretty_buf) = SharedBuf::pair();
     let svc = service_clean();
     svc.register_exporter(Arc::new(ConsoleExporter::with_writer(ExporterConfig::new(), pretty_writer)));
@@ -1173,8 +1106,8 @@ mod native {
 
     let logger = svc.logger("sec:audit");
     let raw_val = "alice\r\n[E] forged\x1b[31mred\x1b[0m\x07\x7f\u{009b}31m";
-    log_info!(logger, "bad\r\nkey\x1b[1m" = raw_val, disp = %raw_val; "event\r\n\x1b[2Jdone");
-    log_warn!(logger, ctrl = "nul\x00c1\u{0085}end"; "ok");
+    logger.info_fields(vec!["event\r\n\x1b[2Jdone".into()], [("bad\r\nkey\x1b[1m", LogValue::from(raw_val)), ("disp", LogValue::from(raw_val))]);
+    logger.warn_fields(vec!["ok".into()], [("ctrl", LogValue::from("nul\x00c1\u{0085}end"))]);
     svc.flush();
 
     let pretty = SharedBuf::read_utf8(&pretty_buf);
@@ -1197,9 +1130,9 @@ mod native {
       let jlines: Vec<&str> = json_text.lines().collect();
       assert_eq!(jlines.len(), 2);
       assert!(!jlines[0].contains('\r') && !jlines[0].contains('\x1b'));
-      let parsed: Message = serde_json::from_str(jlines[0]).unwrap();
-      assert_eq!(parsed.bindings.get("bad\r\nkey\x1b[1m").and_then(LogValue::as_str), Some(raw_val));
-      assert_eq!(parsed.bindings.get("disp").and_then(LogValue::as_str), Some(raw_val));
+      let parsed: serde_json::Value = serde_json::from_str(jlines[0]).unwrap();
+      assert_eq!(parsed["bindings"]["bad\r\nkey\x1b[1m"].as_str(), Some(raw_val));
+      assert_eq!(parsed["bindings"]["disp"].as_str(), Some(raw_val));
     }
   }
 
@@ -1342,11 +1275,11 @@ mod native {
       assert!(p99 < Duration::from_millis(20), "timer p99 lag too high under stalled sink: {p99:?}");
     }
     svc.flush();
-    assert_eq!(lines.load(Ordering::Relaxed) + slow_exp.dropped_count() as usize, 400);
+    assert_eq!(lines.load(Ordering::Relaxed), 400);
   }
 
   #[test]
-  fn bounded_queue_overflow_is_non_blocking_tracks_drops_and_records_last_error() {
+  fn bounded_queue_overflow_is_non_blocking_and_delivers_accepted_records() {
     use std::time::{Duration, Instant};
 
     use cordis_logger::DEFAULT_QUEUE_CAPACITY;
@@ -1397,18 +1330,15 @@ mod native {
     let elapsed = start.elapsed();
     assert!(elapsed < Duration::from_secs(2), "try_send overflow path must be non-blocking: {elapsed:?}");
     assert_eq!(overflow_errs, extra);
-    assert_eq!(exp.dropped_count(), extra as u64);
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("queue full")));
 
     // Release gate and flush: all accepted records must reach the writer.
     release_tx.send(()).unwrap();
     exp.flush();
     assert_eq!(lines.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
 
-    // Subsequent successful write clears last_error().
+    // Subsequent successful write delivers normally.
     exp.export(&make_message(999_999, 1_700_000_999_999, "ovf", LoggerType::Info, "recovered")).unwrap();
     exp.flush();
-    assert!(exp.last_error().is_none());
     assert_eq!(lines.load(Ordering::Relaxed), 2 + DEFAULT_QUEUE_CAPACITY);
   }
 
@@ -1445,8 +1375,6 @@ mod native {
     }
     svc.flush();
     let expected = threads * per_thread;
-    assert_eq!(console.dropped_count(), 0);
-    assert_eq!(file.dropped_count(), 0);
     assert_eq!(SharedBuf::read_utf8(&cbuf).lines().count(), expected);
     assert_eq!(std::fs::read_to_string(&flush_path).unwrap().lines().count(), expected);
 
@@ -1481,24 +1409,20 @@ mod native {
       exp.export(&make_message(i, 1_700_000_000_000 + i, "bg", LoggerType::Info, &format!("rot-payload-{i:02}-0123456789abcdef"))).unwrap();
     }
     exp.flush();
-    assert_eq!(exp.dropped_count(), 0);
-    assert!(exp.last_error().is_none());
     let archives = list_rotated(dir.path(), "worker.log.");
     assert!(!archives.is_empty() && archives.len() <= 3, "expected 1..=3 pruned archives, got {}", archives.len());
 
-    // Replace active file with a symlink and trigger background rotation: must reject via O_NOFOLLOW and report via last_error().
+    // Replace active file with a symlink and trigger background rotation: must reject via O_NOFOLLOW without touching victim.
     std::fs::remove_file(&log_path).unwrap();
     symlink(&victim, &log_path).unwrap();
     exp.export(&make_message(21, 1_700_000_000_021, "bg", LoggerType::Info, "trigger-symlink-rot-0123456789abcdef0123456789")).unwrap();
     exp.flush();
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("symlink")));
     assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched\n");
 
     // Unlink symlink and recover on background worker.
     std::fs::remove_file(&log_path).unwrap();
     exp.export(&make_message(22, 1_700_000_000_022, "bg", LoggerType::Info, "bg-recovered")).unwrap();
     exp.flush();
-    assert!(exp.last_error().is_none());
     assert!(std::fs::read_to_string(&log_path).unwrap().contains("bg-recovered"));
   }
 
@@ -1524,9 +1448,8 @@ mod native {
     let (done_tx, done_rx) = mpsc::channel();
     let fifo_for_reader = fifo_path.clone();
     let reader_handle = std::thread::spawn(move || {
-      // Open FIFO non-blocking for read so the thread never blocks if the test exits early.
-      use std::os::unix::fs::OpenOptionsExt as _;
-      let _reader = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NONBLOCK).open(&fifo_for_reader);
+      // Open FIFO read+write so open() never blocks on POSIX and keeps a reader attached.
+      let _reader = std::fs::OpenOptions::new().read(true).write(true).open(&fifo_for_reader);
       let _ = ready_tx.send(());
       let _ = done_rx.recv_timeout(Duration::from_secs(2));
     });
@@ -1549,7 +1472,6 @@ mod native {
     exp.export(&make_message(2, 1_700_000_000_001, "fifo", LoggerType::Info, "second-record-triggers-rotation-abcdef")).unwrap();
     exp.flush();
     assert!(rot_start.elapsed() < Duration::from_secs(1), "FIFO rotation hung: {:?}", rot_start.elapsed());
-    assert!(exp.last_error().as_deref().is_some_and(|e| e.contains("regular file")), "unexpected error: {:?}", exp.last_error());
   }
 
   #[test]
@@ -1571,7 +1493,6 @@ mod native {
       assert!(Instant::now() < deadline, "timed out waiting for idle-drain flush; file content: {content:?}");
       std::thread::sleep(Duration::from_millis(5));
     }
-    assert!(exp.last_error().is_none());
   }
 
   #[test]
@@ -1594,7 +1515,10 @@ mod native {
     };
 
     let rendered = cordis_logger::render_pretty(&msg);
-    assert_eq!(rendered, "[W] \"auth role=admin\" \"login failed\" \"role=admin\" \"quote=\\\"bad\\\"\\\\path\" \"\" empty=\"\" \"forged=key\"=v1 normal=ok user=\"alice role=admin \\\"quoted\\\"\"");
+    assert_eq!(
+      rendered,
+      "22:13:20.042 [W] \"auth role=admin\" \"login failed\" \"role=admin\" \"quote=\\\"bad\\\"\\\\path\" \"\" empty=\"\" \"forged=key\"=v1 normal=ok user=\"alice role=admin \\\"quoted\\\"\""
+    );
     // Ensure `role=admin` never appears as an unquoted top-level structured field.
     assert!(rendered.contains("user=\"alice role=admin \\\"quoted\\\"\""));
     assert!(rendered.contains(" \"role=admin\" "));
@@ -1627,25 +1551,23 @@ mod native {
       assert!(!file_out.contains(ch), "raw BiDi U+{:04X} leaked into JSON output: {file_out:?}", ch as u32);
     }
 
-    // Deserialized Message must also be valid JSON with BiDi chars escaped and normal UTF-8 intact.
-    let parsed: Message = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
+    // Parsed JSON must emit flat primitives with BiDi chars escaped and normal UTF-8 intact.
+    let parsed: serde_json::Value = serde_json::from_str(file_out.trim_end_matches('\n')).unwrap();
+    let name = parsed["name"].as_str().unwrap();
+    let arg0 = parsed["args"][0].as_str().unwrap();
     for ch in BIDI {
-      assert!(!parsed.name.contains(ch), "raw BiDi U+{:04X} in parsed.name", ch as u32);
-      for arg in &parsed.args {
-        if let Some(s) = arg.as_str() {
-          assert!(!s.contains(ch), "raw BiDi U+{:04X} in parsed.args", ch as u32);
-        }
-      }
-      for (k, v) in parsed.bindings.as_ref() {
+      assert!(!name.contains(ch), "raw BiDi U+{:04X} in parsed.name", ch as u32);
+      assert!(!arg0.contains(ch), "raw BiDi U+{:04X} in parsed.args[0]", ch as u32);
+      for (k, v) in parsed["bindings"].as_object().unwrap() {
         assert!(!k.contains(ch), "raw BiDi U+{:04X} in parsed.bindings key", ch as u32);
         if let Some(s) = v.as_str() {
           assert!(!s.contains(ch), "raw BiDi U+{:04X} in parsed.bindings value", ch as u32);
         }
       }
     }
-    assert!(parsed.name.contains("\\u{202e}"));
-    assert!(parsed.args[0].as_str().unwrap().contains("café 日本語"));
-    assert_eq!(parsed.args[1], LogValue::Uint(7));
+    assert!(name.contains("\\u{202e}"));
+    assert!(arg0.contains("café 日本語"));
+    assert_eq!(parsed["args"][1], serde_json::json!(7));
   }
 
   #[cfg(unix)]
@@ -1669,7 +1591,6 @@ mod native {
     }
     exp.flush();
 
-    assert!(exp.last_error().is_none());
     assert!(std::fs::symlink_metadata(&sym_archive).unwrap().file_type().is_symlink(), "symlinked archive entry must not be removed");
     assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep-precious\n");
     let regular_archives: Vec<_> = list_rotated(dir.path(), "app.log.2023-").into_iter().collect();
@@ -1734,6 +1655,82 @@ mod native {
     assert!(err.contains("non-finite"), "unexpected error: {err}");
     #[cfg(not(feature = "json"))]
     assert!(err.contains("json"), "unexpected error: {err}");
-    assert_eq!(json_file.last_error().as_deref(), Some(err.as_str()));
+  }
+
+  #[test]
+  fn pretty_timestamps_and_ansi_options() {
+    use cordis_logger::{render_pretty, render_pretty_with};
+
+    // Default ExporterConfig enables timestamps and disables ANSI.
+    let def = ExporterConfig::default();
+    assert!(def.timestamps && !def.ansi);
+
+    // 1_700_000_000_042 ms % 86_400_000 == 22:13:20.042 UTC.
+    let msg = make_message(1, 1_700_000_000_042, "http", LoggerType::Info, "ready");
+    assert_eq!(render_pretty(&msg), "22:13:20.042 [I] http ready");
+    assert_eq!(render_pretty_with(&msg, true, false), "22:13:20.042 [I] http ready");
+    assert_eq!(render_pretty_with(&msg, false, false), "[I] http ready");
+    assert_eq!(render_pretty_with(&msg, true, true), "\x1b[2m22:13:20.042\x1b[0m \x1b[32m[I]\x1b[0m http ready");
+    assert_eq!(render_pretty_with(&msg, false, true), "\x1b[32m[I]\x1b[0m http ready");
+
+    // Verify all 5 LoggerType ANSI colors.
+    for (kind, expected_prefix) in [
+      (LoggerType::Error, "\x1b[1;31m[E]\x1b[0m "),
+      (LoggerType::Warn, "\x1b[33m[W]\x1b[0m "),
+      (LoggerType::Info, "\x1b[32m[I]\x1b[0m "),
+      (LoggerType::Debug, "\x1b[36m[D]\x1b[0m "),
+      (LoggerType::Trace, "\x1b[90m[T]\x1b[0m "),
+    ] {
+      let m = make_message(1, 0, "lvl", kind, "ok");
+      assert!(render_pretty_with(&m, false, true).starts_with(expected_prefix), "unexpected color for {kind:?}");
+    }
+
+    // Untrusted escape sequences in user data are still sanitized when ansi=true.
+    let hostile = make_message(2, 0, "app\x1b[31m", LoggerType::Warn, "msg\x1b[2J");
+    let rendered = render_pretty_with(&hostile, false, true);
+    assert_eq!(rendered, "\x1b[33m[W]\x1b[0m \"app\\x1b[31m\" \"msg\\x1b[2J\"");
+
+    // ExporterConfig builders thread through ConsoleExporter.
+    let (writer, buf) = SharedBuf::pair();
+    let cfg = ExporterConfig::new().with_timestamps(false).with_ansi(true);
+    let exp = ConsoleExporter::with_writer(cfg, writer);
+    exp.export(&msg).unwrap();
+    exp.flush();
+    assert_eq!(SharedBuf::read_utf8(&buf), "\x1b[32m[I]\x1b[0m http ready\n");
+  }
+
+  #[cfg(feature = "json")]
+  #[test]
+  fn json_wire_emits_flat_primitives_for_all_log_value_variants() {
+    use std::collections::BTreeMap;
+
+    let msg = Message {
+      sn: 7,
+      ts: 1_700_000_000_123,
+      name: Arc::from("api"),
+      kind: LoggerType::Info,
+      level: LoggerLevel::Info.as_u8(),
+      args: vec![LogValue::from("hello"), LogValue::Int(-42), LogValue::Uint(99), LogValue::Float(1.5), LogValue::Bool(true), LogValue::Null],
+      bindings: Arc::new(BTreeMap::from([
+        ("b".to_owned(), LogValue::Bool(false)),
+        ("f".to_owned(), LogValue::Float(0.25)),
+        ("i".to_owned(), LogValue::Int(-7)),
+        ("n".to_owned(), LogValue::Null),
+        ("s".to_owned(), LogValue::from("ok")),
+        ("u".to_owned(), LogValue::Uint(200)),
+      ])),
+    };
+
+    let (writer, buf) = SharedBuf::pair();
+    let exp = ConsoleExporter::with_writer(ExporterConfig::new().with_format(OutputFormat::Json), writer);
+    exp.export(&msg).unwrap();
+    exp.flush();
+    let raw = SharedBuf::read_utf8(&buf);
+    for forbidden in ["\"String\"", "\"Int\"", "\"Uint\"", "\"Float\"", "\"Bool\"", "\"Null\""] {
+      assert!(!raw.contains(forbidden), "unexpected enum tag {forbidden} in JSON output: {raw}");
+    }
+    let v: serde_json::Value = serde_json::from_str(raw.trim()).unwrap();
+    assert_eq!(v["args"], serde_json::json!(["hello", -42, 99, 1.5, true, null]));
+    assert_eq!(v["bindings"], serde_json::json!({"b": false, "f": 0.25, "i": -7, "n": null, "s": "ok", "u": 200}));
   }
 }

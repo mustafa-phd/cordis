@@ -4,7 +4,7 @@
 pub mod cron {
   //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
 
-  use std::{borrow::Cow, fmt, iter::FusedIterator, str::FromStr};
+  use std::{borrow::Cow, fmt, str::FromStr};
 
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -24,6 +24,14 @@ pub mod cron {
     [("yearly", "0 0 0 1 1 *"), ("annually", "0 0 0 1 1 *"), ("monthly", "0 0 0 1 * *"), ("weekly", "0 0 0 * * 0"), ("daily", "0 0 0 * * *"), ("midnight", "0 0 0 * * *"), ("hourly", "0 0 * * * *")];
 
   struct BoundedStr<'a, const MAX: usize>(Cow<'a, str>);
+  impl<'a, const MAX: usize> BoundedStr<'a, MAX> {
+    fn from_cow<E: serde::de::Error>(v: Cow<'a, str>) -> Result<Self, E> {
+      if v.len() > MAX {
+        return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
+      }
+      Ok(Self(v))
+    }
+  }
   impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for BoundedStr<'a, MAX> {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       struct BoundedStrVisitor<const MAX: usize>;
@@ -33,22 +41,13 @@ pub mod cron {
           write!(f, "a string of at most {MAX} bytes")
         }
         fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-          if v.len() > MAX {
-            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
-          }
-          Ok(BoundedStr(Cow::Borrowed(v)))
+          BoundedStr::from_cow(Cow::Borrowed(v))
         }
         fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          if v.len() > MAX {
-            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
-          }
-          Ok(BoundedStr(Cow::Owned(v.to_owned())))
+          BoundedStr::from_cow(Cow::Owned(v.to_owned()))
         }
         fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-          if v.len() > MAX {
-            return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
-          }
-          Ok(BoundedStr(Cow::Owned(v)))
+          BoundedStr::from_cow(Cow::Owned(v))
         }
       }
       d.deserialize_str(BoundedStrVisitor::<MAX>)
@@ -82,30 +81,6 @@ pub mod cron {
     dow: [u8; 2], // [exact, last]
     flags: u8,
   }
-
-  #[derive(Debug, Clone)]
-  pub struct CronUpcoming<'a>(&'a CronSchedule, Option<i64>, bool);
-  impl Iterator for CronUpcoming<'_> {
-    type Item = i64;
-    fn next(&mut self) -> Option<Self::Item> {
-      let after = self.1?;
-      self.1 = if self.2 { self.0.next_utc_millis_after(after) } else { self.0.next_utc_secs_after(after) };
-      self.1
-    }
-  }
-  impl FusedIterator for CronUpcoming<'_> {}
-
-  #[derive(Debug, Clone)]
-  pub struct CronPrevious<'a>(&'a CronSchedule, Option<i64>, bool);
-  impl Iterator for CronPrevious<'_> {
-    type Item = i64;
-    fn next(&mut self) -> Option<Self::Item> {
-      let before = self.1?;
-      self.1 = if self.2 { self.0.prev_utc_millis_before(before) } else { self.0.prev_utc_secs_before(before) };
-      self.1
-    }
-  }
-  impl FusedIterator for CronPrevious<'_> {}
 
   impl CronSchedule {
     pub fn parse(expr: &str) -> Result<Self, CronError> {
@@ -152,16 +127,6 @@ pub mod cron {
     pub fn expression(&self) -> &str {
       &self.expression
     }
-    pub fn matches_utc_secs(&self, unix_secs: i64) -> bool {
-      unix_secs.checked_add(i64::from(self.utc_offset_secs)).is_some_and(|local| {
-        let (days, h, m, s) = split_local(local);
-        let (y, mon, dom) = civil_from_days(days);
-        (self.second & (1u64 << s)) != 0 && (self.minute & (1u64 << m)) != 0 && (self.hour & (1u32 << h)) != 0 && (self.month & (1u16 << mon)) != 0 && (self.day_mask(y, mon) & (1u32 << dom)) != 0
-      })
-    }
-    pub fn matches_utc_millis(&self, unix_millis: i64) -> bool {
-      unix_millis.rem_euclid(1_000) == 0 && self.matches_utc_secs(unix_millis.div_euclid(1_000))
-    }
     pub fn next_utc_secs_after(&self, after_unix_secs: i64) -> Option<i64> {
       let off = i64::from(self.utc_offset_secs);
       let (days, h, m, s) = split_local(after_unix_secs.checked_add(1)?.checked_add(off)?);
@@ -194,57 +159,6 @@ pub mod cron {
     }
     pub fn next_utc_millis_after(&self, after_unix_millis: i64) -> Option<i64> {
       self.next_utc_secs_after(after_unix_millis.div_euclid(1_000))?.checked_mul(1_000)
-    }
-    pub fn upcoming_utc_secs_after(&self, after_unix_secs: i64) -> CronUpcoming<'_> {
-      CronUpcoming(self, Some(after_unix_secs), false)
-    }
-    pub fn upcoming_utc_millis_after(&self, after_unix_millis: i64) -> CronUpcoming<'_> {
-      CronUpcoming(self, Some(after_unix_millis), true)
-    }
-    pub fn prev_utc_secs_before(&self, before_unix_secs: i64) -> Option<i64> {
-      let off = i64::from(self.utc_offset_secs);
-      let (days, h, m, s) = split_local(before_unix_secs.checked_sub(1)?.checked_add(off)?);
-      let (ls, lm, lh) = (prev_bit(self.second, 59)?, prev_bit(self.minute, 59)?, prev_bit(self.hour.into(), 23)?);
-      let (y0, mon, dom) = civil_from_days(days);
-      let mut search = days;
-      if (self.month & (1 << mon)) != 0 && (self.day_mask(y0, mon) & (1 << dom)) != 0 {
-        let h_ok = (self.hour & (1 << h)) != 0;
-        if let Some((ph, pm, ps)) = (h_ok && (self.minute & (1 << m)) != 0)
-          .then(|| prev_bit(self.second, s).map(|ps| (h, m, ps)))
-          .flatten()
-          .or_else(|| (h_ok && m > 0).then(|| prev_bit(self.minute, m - 1).map(|pm| (h, pm, ls))).flatten())
-          .or_else(|| (h > 0).then(|| prev_bit(self.hour.into(), h - 1).map(|ph| (ph, lm, ls))).flatten())
-        {
-          return compose_secs(days, ph, pm, ps)?.checked_sub(off);
-        }
-        search = days.checked_sub(1)?;
-      }
-      let (sy, sm, sd) = civil_from_days(search);
-      for y in (sy.saturating_sub(40)..=sy).rev() {
-        let mut mc = if y == sy { sm } else { 12 };
-        while mc > 0
-          && let Some(mo) = prev_bit(self.month.into(), mc)
-        {
-          let max_d = if y == sy && mo == sm { sd } else { days_in_month(y, mo) };
-          if max_d > 0
-            && let Some(d) = prev_bit(self.day_mask(y, mo).into(), max_d)
-          {
-            return compose_secs(days_from_civil(y, mo, d), lh, lm, ls)?.checked_sub(off);
-          }
-          mc = mo - 1;
-        }
-      }
-      None
-    }
-    pub fn prev_utc_millis_before(&self, before_unix_millis: i64) -> Option<i64> {
-      let before_secs = before_unix_millis.checked_sub(1)?.div_euclid(1_000).checked_add(1)?;
-      self.prev_utc_secs_before(before_secs)?.checked_mul(1_000)
-    }
-    pub fn previous_utc_secs_before(&self, before_unix_secs: i64) -> CronPrevious<'_> {
-      CronPrevious(self, Some(before_unix_secs), false)
-    }
-    pub fn previous_utc_millis_before(&self, before_unix_millis: i64) -> CronPrevious<'_> {
-      CronPrevious(self, Some(before_unix_millis), true)
     }
     fn day_mask(&self, y: i64, m: u8) -> u32 {
       let dim = days_in_month(y, m);
@@ -430,10 +344,6 @@ pub mod cron {
     let s = if from < 64 { mask >> from } else { 0 };
     (s != 0).then(|| from + s.trailing_zeros() as u8)
   }
-  fn prev_bit(mask: u64, to: u8) -> Option<u8> {
-    let s = mask & (u64::MAX >> (63 - to.min(63)));
-    (s != 0).then(|| (63 - s.leading_zeros()) as u8)
-  }
   fn compose_secs(days: i64, h: u8, m: u8, s: u8) -> Option<i64> {
     days.checked_mul(SECS_PER_DAY)?.checked_add(i64::from(h) * 3600 + i64::from(m) * 60 + i64::from(s))
   }
@@ -456,7 +366,7 @@ pub mod cron {
   }
 }
 
-pub use cron::{CronError, CronPrevious, CronSchedule, CronUpcoming, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
+pub use cron::{CronError, CronSchedule, MAX_CRON_EXPR_BYTES, MAX_CRON_FIELD_SEGMENTS, MAX_UTC_OFFSET_SECS, MIN_UTC_OFFSET_SECS};
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
@@ -470,7 +380,7 @@ mod runtime {
   use std::task::Poll;
   use std::time::Duration;
 
-  use cordis_core::{AbortSignal, Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Scoped, Service};
+  use cordis_core::{AbortSignal, Context, CoreError, ErrorEvent, FiberErrorReport, FiberState, Service};
   use tokio::sync::Notify;
   use tokio::time::{Instant, Sleep};
 
@@ -547,16 +457,6 @@ mod runtime {
     pub fn is_active(&self) -> bool {
       self.0.as_ref().is_some_and(|s| s.is_active())
     }
-  }
-
-  /// Fiber-scoped timer extension trait for [`cordis_core::Context`].
-  pub trait Timers {
-    /// Runs `task` once after `delay`, cancelling automatically if the fiber disposes first.
-    fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle;
-    /// Runs `task` repeatedly every `period` with non-overlapping `MissedTickBehavior::Delay`.
-    fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle;
-    /// Runs `task` on every firing instant matching `schedule`, cancelling on fiber disposal.
-    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle;
   }
 
   fn is_context_live(ctx: &Context) -> bool {
@@ -686,10 +586,14 @@ mod runtime {
     })
   }
 
-  impl Timers for Context {
-    fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
+  /// Stateless `"std:timer"` service delegating to fiber-scoped Tokio timers.
+  #[derive(Debug, Default, Clone, Copy)]
+  pub struct TimerService;
+  impl TimerService {
+    /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
+    pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
       let start = Instant::now();
-      spawn_scoped(self, |ctx, state| async move {
+      spawn_scoped(ctx, |ctx, state| async move {
         let mut sleep = pin!(tokio::time::sleep_until(start));
         sleep_checked(&mut sleep, start, delay).await;
         if state.is_cancelled() || !is_context_live(&ctx) {
@@ -698,9 +602,10 @@ mod runtime {
         run_guarded(&ctx, "timer after", move || task).await
       })
     }
-    fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, mut task: F) -> TimerHandle {
+    /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
+    pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, mut task: F) -> TimerHandle {
       let (period, mut next) = (period.max(MIN_INTERVAL), Instant::now());
-      spawn_scoped(self, |ctx, state| async move {
+      spawn_scoped(ctx, |ctx, state| async move {
         let mut sleep = pin!(tokio::time::sleep_until(next));
         loop {
           let deadline = next.checked_add(period);
@@ -714,37 +619,9 @@ mod runtime {
         }
       })
     }
-    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
-      cron_with_clock(self, schedule, || cordis_core::now_epoch_ms() as i64, task)
-    }
-  }
-
-  /// Stateless `"std:timer"` service delegating to fiber-scoped Tokio timers.
-  #[derive(Debug, Default, Clone, Copy)]
-  pub struct TimerService;
-  impl TimerService {
-    /// Runs `task` once after `delay` scoped to `ctx`, cancelling automatically if `ctx`'s fiber disposes first.
-    pub fn after_in<Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, delay: Duration, task: Fut) -> TimerHandle {
-      ctx.after(delay, task)
-    }
-    /// Runs `task` repeatedly every `period` scoped to `ctx` with non-overlapping `MissedTickBehavior::Delay`.
-    pub fn every_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, period: Duration, task: F) -> TimerHandle {
-      ctx.every(period, task)
-    }
     /// Runs `task` on every firing instant matching `schedule` scoped to `ctx`, cancelling on fiber disposal.
     pub fn cron_in<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, ctx: &Context, schedule: CronSchedule, task: F) -> TimerHandle {
-      ctx.cron(schedule, task)
-    }
-  }
-  impl Timers for Scoped<TimerService> {
-    fn after<Fut: Future<Output = ()> + Send + 'static>(&self, delay: Duration, task: Fut) -> TimerHandle {
-      self.caller().after(delay, task)
-    }
-    fn every<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, period: Duration, task: F) -> TimerHandle {
-      self.caller().every(period, task)
-    }
-    fn cron<F: FnMut() -> Fut + Send + 'static, Fut: Future<Output = ()> + Send + 'static>(&self, schedule: CronSchedule, task: F) -> TimerHandle {
-      self.caller().cron(schedule, task)
+      cron_with_clock(ctx, schedule, || cordis_core::now_epoch_ms() as i64, task)
     }
   }
   impl Service for TimerService {
@@ -757,4 +634,4 @@ mod runtime {
 #[doc(hidden)]
 pub use runtime::cron_with_clock;
 #[cfg(not(target_arch = "wasm32"))]
-pub use runtime::{TimerHandle, TimerService, Timers};
+pub use runtime::{TimerHandle, TimerService};
