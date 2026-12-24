@@ -2568,3 +2568,61 @@ fn eval_union_cached_kind_mask_nested_mixed_kinds_depth_boundary_and_fallbacks()
   let depth_err = over_limit_union.validate(&ConfigValue::Bool(true)).unwrap_err();
   assert!(depth_err.message.contains("nesting depth exceeded"), "unexpected: {depth_err:?}");
 }
+
+#[test]
+fn unique_items_flat_table_handles_hash_collisions_and_duplicate_reporting() {
+  fn deep_leaf_object(leaf: i64) -> ConfigValue {
+    let mut inner = ConfigValue::Int(leaf);
+    for _ in 0..=MAX_SCHEMA_DEPTH {
+      inner = ConfigValue::Array(vec![inner]);
+    }
+    ConfigValue::object(vec![("deep".into(), inner)])
+  }
+
+  // Values differing only beyond MAX_SCHEMA_DEPTH hash identically in hash_config_value,
+  // forcing true 64-bit hash collisions in the flat open-addressed table (> 16 items).
+  let lenient_unique = SchemaType::array(SchemaType::object().lenient().build()).unique_items(true).build();
+  let mut colliding: Vec<ConfigValue> = (0..24_i64).map(deep_leaf_object).collect();
+  assert!(lenient_unique.validate(&ConfigValue::Array(colliding.clone())).is_ok());
+  assert!(lenient_unique.validate_all(&ConfigValue::Array(colliding.clone())).is_ok());
+
+  // Append duplicates of index 0, index 5, and a third copy of index 0 (must still report first match 0).
+  colliding.push(deep_leaf_object(0));
+  colliding.push(deep_leaf_object(5));
+  colliding.push(deep_leaf_object(0));
+  let colliding_arr = ConfigValue::Array(colliding);
+  let first_err = lenient_unique.validate(&colliding_arr).unwrap_err();
+  assert_eq!(first_err.path, "$");
+  assert_eq!(first_err.message, "duplicate item at index 24 (matches index 0)");
+
+  let all_errs = lenient_unique.validate_all(&colliding_arr).unwrap_err();
+  let msgs: Vec<&str> = all_errs.iter().map(|e| e.message.as_str()).collect();
+  assert_eq!(msgs, vec!["duplicate item at index 24 (matches index 0)", "duplicate item at index 25 (matches index 5)", "duplicate item at index 26 (matches index 0)",]);
+
+  // Order-independent object hashing on > 16 items.
+  let mut objs: Vec<ConfigValue> = (0..20_i64).map(|i| ConfigValue::object(vec![("a".into(), ConfigValue::Int(i)), ("b".into(), ConfigValue::String(format!("v{i}")))])).collect();
+  objs.push(ConfigValue::object(vec![("b".into(), ConfigValue::String("v3".into())), ("a".into(), ConfigValue::Int(3))]));
+  let obj_arr = ConfigValue::Array(objs);
+  assert_eq!(lenient_unique.validate(&obj_arr).unwrap_err().message, "duplicate item at index 20 (matches index 3)");
+  let obj_errs = lenient_unique.validate_all(&obj_arr).unwrap_err();
+  assert_eq!(obj_errs.len(), 1);
+  assert_eq!(obj_errs[0].message, "duplicate item at index 20 (matches index 3)");
+
+  // Numeric & NaN equivalence across > 16 items (Int(0) == Float(-0.0), Int(7) == Float(7.0), NaN == NaN).
+  let num_unique = SchemaType::array(SchemaType::Union { variants: vec![SchemaType::Number { min: None, max: None, integer: false }, SchemaType::Boolean] }).unique_items(true).build();
+  let mut nums: Vec<ConfigValue> = (0..18_i64).map(ConfigValue::Int).collect();
+  nums.push(ConfigValue::Float(f64::NAN));
+  nums.push(ConfigValue::Float(-0.0));
+  nums.push(ConfigValue::Float(7.0));
+  nums.push(ConfigValue::Float(f64::NAN));
+  // Validate with lenient object wrapper so NaN is allowed through item schema into check_unique_items.
+  let wrapped: Vec<ConfigValue> = nums.into_iter().map(|v| ConfigValue::object(vec![("n".into(), v)])).collect();
+  let wrapped_arr = ConfigValue::Array(wrapped);
+  assert_eq!(lenient_unique.validate(&wrapped_arr).unwrap_err().message, "duplicate item at index 19 (matches index 0)");
+  let num_errs = lenient_unique.validate_all(&wrapped_arr).unwrap_err();
+  let num_msgs: Vec<&str> = num_errs.iter().map(|e| e.message.as_str()).collect();
+  assert_eq!(num_msgs, vec!["duplicate item at index 19 (matches index 0)", "duplicate item at index 20 (matches index 7)", "duplicate item at index 21 (matches index 18)",]);
+  // Sanity-check non-NaN numeric array with unique_items > 16 passes when distinct.
+  let distinct_nums: Vec<ConfigValue> = (0..32_i64).map(ConfigValue::Int).collect();
+  assert!(num_unique.validate(&ConfigValue::Array(distinct_nums)).is_ok());
+}
