@@ -637,3 +637,41 @@ async fn memory_fs_deep_mkdir_symlinks_metadata_and_quotas() {
   fs.symlink("loop_a", loop_b.as_str()).await.unwrap();
   assert_eq!(fs.stat(loop_a.as_str()).await.unwrap_err().code, FsErrorCode::InvalidPath);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn cross_mount_nested_dir_rename_and_trailing_slash_symlink_parity() {
+  let fs = Fs::new();
+  let _outer = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  let _nested = fs.mount("memory:///src/nested", Arc::new(MemoryFs::new())).unwrap();
+  let _other = fs.mount("other:", Arc::new(MemoryFs::new())).unwrap();
+
+  fs.mkdir_all("memory:///src").await.unwrap();
+  fs.mkdir_all("memory:///src/nested").await.unwrap();
+  fs.write_file("memory:///src/file.txt", "outer-file").await.unwrap();
+  fs.write_file("memory:///src/nested/existing.txt", "nested-file").await.unwrap();
+
+  // Cross-mount directory rename into a nested child mount must fail immediately with InvalidPath.
+  assert_eq!(fs.rename("memory:///src", "memory:///src/nested/dest").await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.rename("memory:///src/", "memory:///src/nested/").await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert!(!fs.exists("memory:///src/nested/dest").await.unwrap());
+  assert_eq!(fs.read_text("memory:///src/file.txt").await.unwrap(), "outer-file");
+  assert_eq!(fs.read_text("memory:///src/nested/existing.txt").await.unwrap(), "nested-file");
+
+  // Trailing-slash symlink remove/rename on MemoryFs (same-mount and cross-mount) must not mutate targets.
+  fs.mkdir_all("memory:///real_dir").await.unwrap();
+  fs.write_file("memory:///real_dir/keep.txt", "precious").await.unwrap();
+  fs.symlink("real_dir", "memory:///dir_link").await.unwrap();
+
+  assert_eq!(fs.remove("memory:///dir_link/").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.remove_all("memory:///dir_link/").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.rename("memory:///dir_link/", "memory:///moved").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.rename("memory:///dir_link", "memory:///moved/").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.rename("memory:///dir_link/", "other:///moved").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.rename("memory:///dir_link", "other:///moved/").await.unwrap_err().code, FsErrorCode::NotADirectory);
+
+  assert_eq!(fs.lstat("memory:///dir_link").await.unwrap().entry_type, EntryType::Symlink);
+  assert_eq!(fs.read_text("memory:///real_dir/keep.txt").await.unwrap(), "precious");
+  assert!(!fs.exists("memory:///moved").await.unwrap());
+  assert!(!fs.exists("other:///moved").await.unwrap());
+}

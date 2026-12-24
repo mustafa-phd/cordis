@@ -147,7 +147,10 @@ pub(super) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCa
 }
 pub(super) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::DirMut, true)?;
-  sc.require_dir_if(require_dir, src.2, Op::DirMut)?;
+  if require_dir {
+    let st = sc.retry_io(false, false, src.2, false, |t| t.stat_raw(false))?.map_err(|e| sc.map_err(e, src.2, Op::DirMut))?;
+    ensure_dir_stats(&st, true, src.2)?;
+  }
   let confined = sc.confined || dc.confined;
   Target::run_pair(&mut sc, &mut dc, src.2, dst.2, |sh, sr, dh, dr| sh.rename(sr, dh, dr))?.map_err(|e| err_for(confined, e, src.2, Op::DirMut))?;
   if let Some(c) = cache

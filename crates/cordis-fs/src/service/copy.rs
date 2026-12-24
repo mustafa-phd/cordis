@@ -74,7 +74,7 @@ impl Fs {
         Err(e) => return Err(e),
       }
     }
-    let cleanup = self.target_is_absent(dm, to, "copy").await;
+    let cleanup = !opts.force && !dm.provider.capabilities().local_confinement && !dm.provider.capabilities().atomic && self.target_is_absent(dm, to, "copy").await;
     let total = Arc::new(AtomicU64::new(0));
     let cnt = Arc::clone(&total);
     let counted: ByteStream = Box::pin(rd.stream.map(move |item| {
@@ -95,13 +95,13 @@ impl Fs {
     }
     Ok(total.load(Ordering::Relaxed))
   }
-  fn is_same_or_descendant(src_dir: &Url, dst: &Url) -> bool {
+  pub(super) fn is_same_or_descendant(src_dir: &Url, dst: &Url) -> bool {
     let (mut s, mut d) = (src_dir.clone(), dst.clone());
     ensure_trailing_slash(&mut s);
     ensure_trailing_slash(&mut d);
     d.as_str().starts_with(s.as_str())
   }
-  async fn resolve_for_containment(&self, url: &Url) -> Url {
+  pub(super) async fn resolve_for_containment(&self, url: &Url) -> Url {
     let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
     loop {
       match self.realpath(&cur).await {
@@ -124,16 +124,21 @@ impl Fs {
     if opts.recursive {
       if sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory {
         ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
-        if sm.id == dm.id && sm.provider.supported_ops().realpath {
+        if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
           let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
           ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot copy {from} into {to}")))?;
         }
       }
-      return self.copy_tree(from, to, opts).await;
+      return self.copy_tree_tracked(from, to, opts).await.0;
     }
     self.copy_single(&from, &to, &sm, &dm, opts).await
   }
-  pub(super) async fn copy_tree(&self, from: Url, to: Url, opts: CopyOptions) -> FsResult<u64> {
+  pub(super) async fn copy_tree_tracked(&self, from: Url, to: Url, opts: CopyOptions) -> (FsResult<u64>, bool) {
+    let mut created_root = false;
+    let res = self.copy_tree_inner(from, to, opts, &mut created_root).await;
+    (res, created_root)
+  }
+  async fn copy_tree_inner(&self, from: Url, to: Url, opts: CopyOptions, created_root: &mut bool) -> FsResult<u64> {
     let (mut stack, mut total) = (vec![(from, to, 0usize)], 0u64);
     while let Some((src, dst, depth)) = stack.pop() {
       ensure(depth <= MAX_COPY_DEPTH, || inv_path(&src, format!("copy tree depth exceeds {MAX_COPY_DEPTH}")))?;
@@ -146,7 +151,7 @@ impl Fs {
               Ok(st) if st.entry_type == EntryType::Directory => {}
               Ok(_) => return Err(fserr(FsErrorCode::AlreadyExists, &dst, "already exists")),
               Err(e) if e.code == FsErrorCode::NotFound => match self.mkdir(&dst).await {
-                Ok(()) => {}
+                Ok(()) => *created_root |= depth == 0,
                 Err(me) if me.code == FsErrorCode::AlreadyExists => {
                   ensure(self.lstat_dest(&dm, &strip_trailing_slash(&dst), "copy").await?.entry_type == EntryType::Directory, || me)?;
                 }
@@ -156,6 +161,7 @@ impl Fs {
             }
           } else {
             self.mkdir(&dst).await?;
+            *created_root |= depth == 0;
           }
           let (mut sd, mut dd) = (src, dst);
           ensure_trailing_slash(&mut sd);

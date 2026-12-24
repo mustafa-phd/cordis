@@ -39,8 +39,12 @@ pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf
 // Canonical confinement layer backed by `safe_open::open_dir_nofollow`.
 
 #[cfg(unix)]
-fn verify_dir_identity(dir: &CapDir, canon: &Path, url: &Url, op: Op, msg: &str) -> FsResult<(u64, u64)> {
-  let (dm, cm) = (dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?, std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?);
+fn verify_dir_identity(dir: &CapDir, root: &Path, canon: &Path, url: &Url, op: Op, msg: &str) -> FsResult<(u64, u64)> {
+  let dm = dir.dir_metadata().map_err(|e| err_for(true, e, url, op))?;
+  ensure(dm.nlink() > 0, || denied(url, msg))?;
+  let rm = std::fs::symlink_metadata(to_entry(root)).map_err(|e| err_for(true, e, url, op))?;
+  ensure(!rm.file_type().is_symlink() && rm.is_dir() && (dm.dev(), dm.ino()) == (rm.dev(), rm.ino()), || denied(url, msg))?;
+  let cm = std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?;
   ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, msg))?;
   Ok((dm.dev(), dm.ino()))
 }
@@ -58,7 +62,7 @@ impl ConfinedDir {
     let dir = open_dir_nofollow(root).map_err(|e| err_for(true, e, url, op))?;
     let canon_root = std::fs::canonicalize(root).map_err(|e| err_for(true, e, url, op))?;
     #[cfg(unix)]
-    let dev_ino = verify_dir_identity(&dir, &canon_root, url, op, "confinement root changed")?;
+    let dev_ino = verify_dir_identity(&dir, root, &canon_root, url, op, "confinement root changed")?;
     Ok(Self {
       root: root.to_path_buf(),
       canon_root,
@@ -71,14 +75,19 @@ impl ConfinedDir {
     let entry = to_entry(p);
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
-  fn is_still_valid(&self) -> bool {
-    std::fs::symlink_metadata(&self.root).is_ok_and(|m| {
-      #[cfg(unix)]
-      let ok = (m.dev(), m.ino()) == self.dev_ino;
-      #[cfg(not(unix))]
-      let ok = std::fs::canonicalize(&self.root).ok().as_deref() == Some(self.canon_root.as_path());
-      !m.file_type().is_symlink() && m.is_dir() && ok
-    })
+  pub(super) fn is_still_valid(&self) -> bool {
+    #[cfg(unix)]
+    let fd_ok = self.dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == self.dev_ino);
+    #[cfg(not(unix))]
+    let fd_ok = true;
+    fd_ok
+      && std::fs::symlink_metadata(to_entry(&self.root)).is_ok_and(|m| {
+        #[cfg(unix)]
+        let id_ok = (m.dev(), m.ino()) == self.dev_ino;
+        #[cfg(not(unix))]
+        let id_ok = true;
+        !m.file_type().is_symlink() && m.is_dir() && id_ok && std::fs::canonicalize(&self.root).ok().as_deref() == Some(self.canon_root.as_path())
+      })
   }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
     resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)
@@ -97,6 +106,7 @@ impl ConfinedDir {
 pub(super) fn get_or_open_root(cache: Option<&RootCache>, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
   if let Some(c) = cache
     && let Some(vd) = read(c).get(root).cloned()
+    && vd.is_still_valid()
   {
     return Ok(vd);
   }
@@ -134,7 +144,14 @@ pub(super) fn open_parent_nofollow<'a>(root: &'a Path, url: &Url, op: Op) -> FsR
 
 pub(super) enum ConfinedRoot {
   Dir(Arc<ConfinedDir>),
-  File { root: PathBuf, dir: CapDir, name: OsString, canon_path: PathBuf },
+  File {
+    root: PathBuf,
+    dir: CapDir,
+    name: OsString,
+    canon_path: PathBuf,
+    #[cfg(unix)]
+    parent_dev_ino: (u64, u64),
+  },
 }
 impl ConfinedRoot {
   pub(super) fn open(root: &Path, cache: Option<&RootCache>, url: &Url, op: Op, allow_missing: bool) -> FsResult<Self> {
@@ -144,19 +161,58 @@ impl ConfinedRoot {
         let (dir, name, par) = open_parent_nofollow(root, url, op)?;
         let mut canon_path = std::fs::canonicalize(par).map_err(|e| err_for(true, e, url, op))?;
         #[cfg(unix)]
-        verify_dir_identity(&dir, &canon_path, url, op, "confinement parent changed")?;
+        let parent_dev_ino = verify_dir_identity(&dir, par, &canon_path, url, op, "confinement parent changed")?;
         canon_path.push(decode_os(&name, url)?);
-        Ok(Self::File { root: root.to_path_buf(), dir, name, canon_path })
+        Ok(Self::File {
+          root: root.to_path_buf(),
+          dir,
+          name,
+          canon_path,
+          #[cfg(unix)]
+          parent_dev_ino,
+        })
       }
       Err(e) => Err(e),
     }
   }
-  pub(super) fn refresh_dir(&mut self, url: &Url) -> FsResult<Option<Arc<ConfinedDir>>> {
-    let Self::Dir(vd) = self else { return Ok(None) };
-    if !vd.is_still_valid() {
-      *vd = Arc::new(ConfinedDir::open(&vd.root, url, Op::Other)?);
+  pub(super) fn refresh(&mut self, url: &Url) -> FsResult<()> {
+    match self {
+      Self::Dir(vd) => {
+        if !vd.is_still_valid() {
+          *vd = Arc::new(ConfinedDir::open(&vd.root, url, Op::Other)?);
+        }
+        Ok(())
+      }
+      Self::File {
+        root,
+        dir,
+        name,
+        canon_path,
+        #[cfg(unix)]
+        parent_dev_ino,
+      } => {
+        let par = root.parent().ok_or_else(|| denied(url, "no parent"))?;
+        #[cfg(unix)]
+        let parent_dev_ino = *parent_dev_ino;
+        #[cfg(unix)]
+        let fd_ok = dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == parent_dev_ino);
+        #[cfg(not(unix))]
+        let fd_ok = true;
+        let valid = fd_ok
+          && std::fs::symlink_metadata(to_entry(par)).is_ok_and(|m| {
+            #[cfg(unix)]
+            let id_ok = (m.dev(), m.ino()) == parent_dev_ino;
+            #[cfg(not(unix))]
+            let id_ok = true;
+            !m.file_type().is_symlink() && m.is_dir() && id_ok && std::fs::canonicalize(par).ok().as_deref() == canon_path.parent()
+          })
+          && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink());
+        if !valid {
+          *self = Self::open(root, None, url, Op::Other, false)?;
+        }
+        Ok(())
+      }
     }
-    Ok(Some(Arc::clone(vd)))
   }
   pub(super) fn symlink_meta(&self, p: &Path, url: &Url) -> Option<(bool, bool, bool)> {
     let m = match self {
@@ -172,7 +228,7 @@ impl ConfinedRoot {
           }
         }
       }
-      Self::File { root, dir, name, canon_path } => (p == root || p == canon_path).then(|| dir.symlink_metadata(name).ok()).flatten()?,
+      Self::File { root, dir, name, canon_path, .. } => (p == root || p == canon_path).then(|| dir.symlink_metadata(name).ok()).flatten()?,
     };
     Some((m.is_file(), m.is_dir(), m.file_type().is_symlink()))
   }
@@ -183,7 +239,7 @@ impl ConfinedRoot {
         let Ok((rr, _, meta)) = vd.resolve_rel(&rel, false, url, false) else { return false };
         meta.map_or_else(|| cap_meta(&vd.dir, &rr, true).is_ok_and(|m| m.is_dir()), |m| m.is_dir())
       }
-      Self::File { root, dir, name, canon_path } => (p == root || p == canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
+      Self::File { root, dir, name, canon_path, .. } => (p == root || p == canon_path) && dir.metadata(name).is_ok_and(|m| m.is_dir()),
     }
   }
   pub(super) fn resolve_path_buf(&self, p: &Path, url: &Url, deep_missing: bool) -> FsResult<PathBuf> {
