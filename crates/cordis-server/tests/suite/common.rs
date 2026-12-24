@@ -1,6 +1,15 @@
 #![allow(dead_code)]
 
-use cordis_core::Context;
+use std::path::{Path, PathBuf};
+#[cfg(feature = "static-files")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[cfg(feature = "compression")]
+use bytes::Bytes;
+use cordis_core::{AsyncCascadeMode, AsyncNext, Context, CoreError, Disposable, EventKey};
 #[cfg(feature = "static-files")]
 use cordis_fs::{
   BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
@@ -13,19 +22,21 @@ use cordis_server::CompressionEncoding;
 use cordis_server::ServerTlsConfig;
 #[cfg(feature = "static-files")]
 use cordis_server::static_files::{self, StaticConfig};
-use cordis_server::{BodyLimit, BoxByteStream, CompressionConfig, FinalizedBody, Headers, Request, Server, ServerConfig};
+use cordis_server::{
+  BodyLimit, BoxByteStream, CompressionConfig, FinalizedBody, Headers, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, HttpRoute, Request, Response, RouteOptions, RoutePath, Server,
+  ServerConfig, ServerError, ServerErrorEvent, ServerRouteCheckEvent, ServerRouteCheckPayload,
+};
 use futures_util::StreamExt;
+#[cfg(feature = "compression")]
+use futures_util::stream;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
 #[cfg(feature = "tls")]
 use rcgen::{BasicConstraints, CertificateParams, CertifiedKey, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose, generate_simple_self_signed};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(feature = "static-files")]
-use std::sync::{Arc, Mutex, atomic::AtomicBool};
-use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(feature = "compression")]
+use tokio::sync::mpsc;
 #[cfg(feature = "static-files")]
 use url::Url;
 
@@ -139,8 +150,88 @@ impl FsProvider for HookedLocalFs {
 }
 
 #[cfg(feature = "compression")]
+pub const ALL_ENCS: [CompressionEncoding; 3] = [CompressionEncoding::Br, CompressionEncoding::Gzip, CompressionEncoding::Deflate];
+
+#[cfg(feature = "compression")]
 pub fn decompress_all(enc: CompressionEncoding, data: &[u8]) -> Vec<u8> {
   cordis_http::codec::decompress_bytes(enc, data, None, None).unwrap()
+}
+
+#[cfg(feature = "compression")]
+pub fn make_repeated_chunks(count: usize, chunk_size: usize, line_fn: impl Fn(usize) -> String) -> (Vec<Bytes>, Vec<u8>) {
+  let chunks: Vec<Bytes> = (0..count)
+    .map(|i| {
+      let line = line_fn(i);
+      let mut buf = Vec::with_capacity(chunk_size);
+      while buf.len() < chunk_size {
+        buf.extend_from_slice(line.as_bytes());
+      }
+      buf.truncate(chunk_size);
+      Bytes::from(buf)
+    })
+    .collect();
+  let expected = chunks.iter().flat_map(|c| c.iter().copied()).collect();
+  (chunks, expected)
+}
+
+#[cfg(feature = "compression")]
+pub fn yielding_stream(chunks: Vec<Bytes>, capacity: usize) -> (BoxByteStream, tokio::task::JoinHandle<()>) {
+  let (tx, mut rx) = mpsc::channel::<Result<Bytes, ServerError>>(capacity);
+  let producer = tokio::spawn(async move {
+    for c in chunks {
+      if tx.send(Ok(c)).await.is_err() {
+        break;
+      }
+      tokio::task::yield_now().await;
+    }
+  });
+  (Box::pin(stream::poll_fn(move |cx| rx.poll_recv(cx))), producer)
+}
+
+#[cfg(feature = "compression")]
+pub fn comp_in_mem(enc: CompressionEncoding) -> (Context, Server) {
+  in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig { enabled: true, threshold: 0, encodings: vec![enc], mime_types: None }, ..ServerConfig::default() })
+}
+
+#[cfg(feature = "compression")]
+pub async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> Bytes {
+  let (ctx, srv) = comp_in_mem(enc);
+  get_sync(&srv, &ctx, "/b", move |_, res| {
+    res.set_header("content-type", "text/plain; charset=utf-8").bytes(input.clone());
+    Ok(())
+  });
+  match srv.inject(Request::new("GET", "/b", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
+    FinalizedBody::Bytes(b) => b,
+    _ => panic!("expected compressed FinalizedBody::Bytes"),
+  }
+}
+
+#[cfg(feature = "compression")]
+pub async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream) -> BoxByteStream {
+  let (ctx, srv) = comp_in_mem(enc);
+  let slot = Arc::new(Mutex::new(Some(input)));
+  get_sync(&srv, &ctx, "/s", move |_, res| {
+    res.set_header("content-type", "text/plain; charset=utf-8").stream(slot.lock().unwrap().take().expect("stream used once"));
+    Ok(())
+  });
+  match srv.inject(Request::new("GET", "/s", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
+    FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
+    _ => panic!("expected compressed FinalizedBody::Stream"),
+  }
+}
+
+#[cfg(feature = "compression")]
+pub async fn assert_compressed_get(server: &Server, path: &str, enc: CompressionEncoding, expected: &[u8]) -> TestResponse {
+  let resp = send_ae(server, path, enc.as_str()).await;
+  assert_eq!((resp.status, resp.header("content-encoding").as_deref()), (200, Some(enc.as_str())), "{path} {enc:?}");
+  assert_eq!(decompress_all(enc, &resp.body), expected, "{path} {enc:?}");
+  resp
+}
+
+#[cfg(feature = "compression")]
+pub async fn assert_stream_roundtrip(enc: CompressionEncoding, input: BoxByteStream, expected: &[u8]) {
+  let out = collect_stream(inject_compressed_stream(enc, input).await).await;
+  assert_eq!(decompress_all(enc, &out), expected, "{enc:?}");
 }
 
 pub struct TempDirGuard(PathBuf);
@@ -283,9 +374,17 @@ pub async fn mount_static(root: &Path, provider: Arc<dyn FsProvider>, srv_cfg: S
 }
 
 #[cfg(feature = "static-files")]
+pub async fn mount_static_no_comp(root: &Path, provider: Arc<dyn FsProvider>, cfg_fn: impl FnOnce(&mut StaticConfig)) -> (Context, Server, cordis_fs::MountGuard) {
+  mount_static(root, provider, no_comp_cfg(), cfg_fn).await
+}
+
+#[cfg(feature = "static-files")]
 impl StaticApp {
   pub async fn new(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     Self::with_opts(prefix, files, Arc::new(LocalFs::new()), ServerConfig::default(), cfg_fn).await
+  }
+  pub async fn no_comp(prefix: &str, files: &[(&str, &[u8])], cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
+    Self::with_opts(prefix, files, Arc::new(LocalFs::new()), no_comp_cfg(), cfg_fn).await
   }
   pub async fn with_opts(prefix: &str, files: &[(&str, &[u8])], provider: Arc<dyn FsProvider>, srv_cfg: ServerConfig, cfg_fn: impl FnOnce(&mut StaticConfig)) -> Self {
     let dir = TempDirGuard::new(prefix);
@@ -371,77 +470,31 @@ pub fn no_comp_cfg() -> ServerConfig {
   ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
 }
 
-pub struct TestServer {
-  pub ctx: Context,
-  pub server: Server,
-}
-
-impl TestServer {
-  pub async fn start(cfg: ServerConfig) -> Self {
-    let ctx = Context::new();
-    let server = start_server(&ctx, cfg).await;
-    Self { ctx, server }
-  }
-  pub async fn default() -> Self {
-    Self::start(ServerConfig::default()).await
-  }
-  pub async fn with_cfg(f: impl FnOnce(&mut ServerConfig)) -> Self {
-    let mut cfg = ServerConfig::default();
-    f(&mut cfg);
-    Self::start(cfg).await
-  }
-  pub async fn no_compression() -> Self {
-    Self::start(no_comp_cfg()).await
-  }
-  pub fn in_memory(cfg: ServerConfig) -> Self {
-    let (ctx, server) = in_mem(cfg);
-    Self { ctx, server }
-  }
-  pub fn in_memory_default() -> Self {
-    Self::in_memory(ServerConfig::default())
-  }
-  pub fn in_memory_with_cfg(f: impl FnOnce(&mut ServerConfig)) -> Self {
-    let mut cfg = ServerConfig::default();
-    f(&mut cfg);
-    Self::in_memory(cfg)
-  }
-  pub fn text_route(&self, method: &str, path: &str, body: &'static str) {
-    text_route(&self.server, &self.ctx, method, path, body);
-  }
-  pub fn ok_route(&self, path: &str) {
-    ok_route(&self.server, &self.ctx, path);
-  }
-  pub async fn send(&self, req: TestRequest) -> TestResponse {
-    send(&self.server, req).await
-  }
-  pub async fn get(&self, url: &str) -> TestResponse {
-    send_get(&self.server, url).await
-  }
-  pub async fn send_raw(&self, wire: &[u8]) -> Vec<u8> {
-    send_raw(&self.server, wire).await
-  }
-  pub async fn open_raw(&self, wire: &[u8]) -> TcpStream {
-    open_raw(&self.server, wire).await
-  }
-  pub async fn open_raw_get(&self, path: &str) -> TcpStream {
-    open_raw_get(&self.server, path).await
-  }
-  pub fn url(&self, path: &str) -> String {
-    format!("{}{path}", self.server.public_url())
-  }
-  pub fn http_client(&self) -> cordis_http::Http {
-    cordis_http::Http::register(&self.ctx, Default::default()).unwrap()
-  }
-  pub async fn dispose(self) {
-    self.ctx.fiber().dispose().await.unwrap();
-  }
-}
-
 pub async fn start_server(ctx: &Context, mut cfg: ServerConfig) -> Server {
   cfg.host = "127.0.0.1".into();
   cfg.port = 0;
   cfg.max_port = None;
   Server::start(ctx, cfg).await.expect("start loopback test server")
+}
+
+pub async fn start_with(cfg_fn: impl FnOnce(&mut ServerConfig)) -> (Context, Server) {
+  let ctx = Context::new();
+  let mut cfg = ServerConfig::default();
+  cfg_fn(&mut cfg);
+  let srv = start_server(&ctx, cfg).await;
+  (ctx, srv)
+}
+
+pub async fn start_default() -> (Context, Server) {
+  start_with(|_| {}).await
+}
+
+pub async fn start_no_comp() -> (Context, Server) {
+  start_with(|c| c.compression = CompressionConfig::disabled()).await
+}
+
+pub async fn dispose(ctx: &Context) {
+  ctx.fiber().dispose().await.unwrap();
 }
 
 pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
@@ -450,17 +503,124 @@ pub fn in_mem(cfg: ServerConfig) -> (Context, Server) {
   (ctx, srv)
 }
 
-pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
+pub fn on_sync(server: &Server, ctx: &Context, method: &str, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  let f = Arc::new(f);
   server
-    .on(ctx, method, path, move |_, res| async move {
-      res.text(body);
-      Ok(())
+    .on(ctx, method, path, move |req, res| {
+      let f = Arc::clone(&f);
+      async move { f(req, res) }
     })
-    .unwrap();
+    .unwrap()
+}
+
+pub fn get_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(server, ctx, "GET", path, f)
+}
+
+pub fn post_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(server, ctx, "POST", path, f)
+}
+
+pub fn head_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(server, ctx, "HEAD", path, f)
+}
+
+pub fn all_sync(server: &Server, ctx: &Context, path: impl Into<RoutePath>, f: impl Fn(Request, Response) -> Result<(), ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  on_sync(server, ctx, "ALL", path, f)
+}
+
+pub fn wasm_typed(server: &Server, ctx: &Context, method: &str, path: &str, f: impl Fn(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, ServerError> + Send + Sync + 'static) -> Arc<HttpRoute> {
+  let f = Arc::new(f);
+  server
+    .register_typed_wasm_route(
+      ctx,
+      method,
+      path,
+      Arc::new(move |env| {
+        let f = Arc::clone(&f);
+        Box::pin(async move { f(env) })
+      }),
+      RouteOptions::new(),
+    )
+    .unwrap()
+}
+
+pub fn text_route(server: &Server, ctx: &Context, method: &str, path: &str, body: &'static str) {
+  on_sync(server, ctx, method, path, move |_, res| {
+    res.text(body);
+    Ok(())
+  });
 }
 
 pub fn ok_route(server: &Server, ctx: &Context, path: &str) {
   text_route(server, ctx, "GET", path, "ok");
+}
+
+pub fn on_cascade<E, F, Fut>(ctx: &Context, f: F) -> Disposable
+where
+  E: EventKey<Mode = AsyncCascadeMode>,
+  F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> Fut + Send + Sync + 'static,
+  Fut: std::future::Future<Output = Result<E::Output, CoreError>> + Send + 'static,
+{
+  ctx.events().on_cascade_async::<E, _>(move |p, next| Box::pin(f(p, next)), Default::default()).unwrap()
+}
+
+pub fn observe_errors(ctx: &Context) -> (Arc<Mutex<Vec<String>>>, Disposable) {
+  let seen = Arc::new(Mutex::new(Vec::new()));
+  let obs = Arc::clone(&seen);
+  let d = on_cascade::<ServerErrorEvent, _, _>(ctx, move |p, next| {
+    let obs = Arc::clone(&obs);
+    async move {
+      obs.lock().unwrap().push(p.error.to_string());
+      next().await
+    }
+  });
+  (seen, d)
+}
+
+pub fn on_route_check(ctx: &Context, f: impl Fn(&ServerRouteCheckPayload) -> Result<Option<bool>, CoreError> + Send + Sync + 'static) -> Disposable {
+  ctx.events().on::<ServerRouteCheckEvent, _>(f, Default::default()).unwrap()
+}
+
+#[derive(Clone, Default)]
+pub struct TraceLog(Arc<Mutex<Vec<String>>>);
+impl TraceLog {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  pub fn push(&self, entry: impl Into<String>) {
+    self.0.lock().unwrap().push(entry.into());
+  }
+  pub fn clear(&self) {
+    self.0.lock().unwrap().clear();
+  }
+  pub fn snapshot(&self) -> Vec<String> {
+    self.0.lock().unwrap().clone()
+  }
+}
+
+pub async fn inject_raw(server: &Server, method: &str, path: &str, headers: &[(&str, &str)]) -> HttpResponseData {
+  server.inject(Request::new(method, path, hdrs(headers), None, BodyLimit::default())).await
+}
+
+pub async fn inject_get_raw(server: &Server, path: &str) -> HttpResponseData {
+  inject_raw(server, "GET", path, &[]).await
+}
+
+pub async fn send_get_hdr(server: &Server, url: &str, k: &str, v: &str) -> TestResponse {
+  send(server, TestRequest::get(url).header(k, v)).await
+}
+
+pub async fn send_post(server: &Server, url: &str, body: impl Into<Vec<u8>>) -> TestResponse {
+  send(server, TestRequest::post(url).body(body.into())).await
+}
+
+pub async fn send_post_ct(server: &Server, url: &str, ct: &str, body: impl Into<Vec<u8>>) -> TestResponse {
+  send(server, TestRequest::post(url).header("content-type", ct).body(body.into())).await
+}
+
+pub async fn send_ae(server: &Server, url: &str, ae: &str) -> TestResponse {
+  send_get_hdr(server, url, "accept-encoding", ae).await
 }
 
 pub async fn connect_loopback(port: u16) -> TcpStream {
