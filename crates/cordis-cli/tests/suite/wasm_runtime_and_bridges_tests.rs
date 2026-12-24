@@ -46,8 +46,8 @@ mod wasm_core {
     #[tokio::test]
     async fn loads_executes_and_unloads_real_wasm_plugin_with_ledger() {
       let ws = TempDir::new("exec");
-      std::fs::write(ws.path().join("plugin.wasm"), minimal_component_wasm()).expect("write wasm");
-      std::fs::write(ws.path().join("cordis.yml"), "- id: w1\n  name: ./plugin.wasm\n  config:\n    greeting: hi\n").expect("write yml");
+      ws.write_file("plugin.wasm", minimal_component_wasm());
+      ws.write_file("cordis.yml", "- id: w1\n  name: ./plugin.wasm\n  config:\n    greeting: hi\n");
 
       let ctx = Context::new();
       let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned).with_module_root(ws.path());
@@ -73,7 +73,7 @@ mod wasm_core {
       std::fs::write(&outside_wasm, minimal_component_wasm()).expect("write outside wasm");
 
       for bad_spec in ["../outside/escape.wasm", outside_wasm.to_string_lossy().as_ref(), &format!("file://{}", outside_wasm.display())] {
-        std::fs::write(ws.path().join("cordis.yml"), format!("- id: bad\n  name: {bad_spec:?}\n")).expect("write yml");
+        ws.write_file("cordis.yml", format!("- id: bad\n  name: {bad_spec:?}\n"));
         let (fs, _mount) = ws.local_fs();
         let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("must reject escaped wasm path");
         assert!(matches!(err, IncludeError::Host(ref h) if h.code == "WASM_PATH_OUTSIDE_BASE_DIR"), "for {bad_spec}, got: {err:?}");
@@ -83,7 +83,7 @@ mod wasm_core {
       {
         let link_path = ws.path().join("link.wasm");
         std::os::unix::fs::symlink(&outside_wasm, &link_path).expect("create symlink");
-        std::fs::write(ws.path().join("cordis.yml"), "- id: bad-sym\n  name: ./link.wasm\n").expect("write yml");
+        ws.write_file("cordis.yml", "- id: bad-sym\n  name: ./link.wasm\n");
         let (fs, _mount) = ws.local_fs();
         let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("must reject symlink escape");
         assert!(matches!(err, IncludeError::Host(ref h) if h.code == "WASM_PATH_OUTSIDE_BASE_DIR"), "got: {err:?}");
@@ -94,14 +94,14 @@ mod wasm_core {
     async fn rejects_inline_override_of_signed_sidecar_manifest() {
       let ws = TempDir::new("signed-sidecar");
       let wasm_bytes = minimal_component_wasm();
-      std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+      ws.write_file("signed.wasm", &wasm_bytes);
       let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
       let mut sidecar = WasmPluginManifest::new("signed-plugin");
       sidecar.allowed_events.insert("safe/event".into());
       sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
       let bytes = postcard::to_allocvec(&sidecar).expect("encode sidecar");
-      std::fs::write(ws.path().join("signed.wasm.postcard"), bytes).expect("write sidecar");
-      std::fs::write(ws.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  events:\n    - evil/event\n").expect("write yml");
+      ws.write_file("signed.wasm.postcard", bytes);
+      ws.write_file("cordis.yml", "- id: s1\n  name: ./signed.wasm\n  events:\n    - evil/event\n");
 
       let (fs, _mount) = ws.local_fs();
       let err =
@@ -245,7 +245,7 @@ mod wasm_core {
     async fn signed_sidecar_postcard_round_trip_and_fill_vs_override_semantics() {
       let ws = TempDir::new("signed-fill");
       let wasm_bytes = minimal_component_wasm();
-      std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+      ws.write_file("signed.wasm", &wasm_bytes);
 
       let mut schema = WasmConfigSchema::new().with_strict(true);
       schema.fields.insert("retries".into(), WasmConfigFieldSchema::required(WasmConfigFieldType::Int).with_secret(true).with_default(ConfigValue::Int(5)));
@@ -265,10 +265,10 @@ mod wasm_core {
       let decoded: WasmPluginManifest = postcard::from_bytes(&bytes).expect("decode sidecar");
       assert_eq!(decoded, sidecar);
 
-      std::fs::write(ws.path().join("signed.wasm.postcard"), &bytes).expect("write sidecar");
+      ws.write_file("signed.wasm.postcard", &bytes);
 
       // Inline override of `limits` on a signed sidecar must be rejected.
-      std::fs::write(ws.path().join("cordis.yml"), "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_memory_bytes: 4194304\n").expect("write yml");
+      ws.write_file("cordis.yml", "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_memory_bytes: 4194304\n");
       let (fs, _mount) = ws.local_fs();
       let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new())
         .await
@@ -278,7 +278,7 @@ mod wasm_core {
 
       // Inline `blake3` filling `None` on a signed sidecar is permitted and loads cleanly.
       let digest = cordis_integrity::blake3_hash(&wasm_bytes).to_hex();
-      std::fs::write(ws.path().join("cordis.yml"), format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n")).expect("write yml");
+      ws.write_file("cordis.yml", format!("- id: s1\n  name: ./signed.wasm\n  blake3: {digest}\n"));
       let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal).expect("loader").with_trusted_key(kp.public_key().clone()).with_module_root(ws.path());
       let (fs, _mount) = ws.local_fs();
       let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader)
@@ -294,7 +294,6 @@ mod wasm_core {
 
       use cordis_cli::WorkerConfig;
       use cordis_cli::runtime::include::decl_wasm_manifest_schema;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
       use cordis_spec::SchemaType;
 
       // 1. Schema exposes allowed_provides/allowedProvides and max_provided_services/maxProvidedServices.
@@ -343,18 +342,18 @@ mod wasm_core {
       // 3. Conflicting inline allowed_provides and max_provided_services against signed sidecar are rejected.
       let ws = TempDir::new("signed-provides");
       let wasm_bytes = minimal_component_wasm();
-      std::fs::write(ws.path().join("signed.wasm"), &wasm_bytes).expect("write wasm");
+      ws.write_file("signed.wasm", &wasm_bytes);
       let kp = cordis_integrity::MlDsa65Keypair::generate().expect("keygen");
       let mut sidecar = WasmPluginManifest::new("signed-prov").with_limits(WasmManifestLimits { max_provided_services: Some(2), ..WasmManifestLimits::default() });
       sidecar.allowed_provides.insert("custom:safe".into());
       sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(sidecar.name.clone()), Some(&sidecar)).expect("sign"));
-      std::fs::write(ws.path().join("signed.wasm.postcard"), postcard::to_allocvec(&sidecar).unwrap()).expect("write sidecar");
+      ws.write_file("signed.wasm.postcard", postcard::to_allocvec(&sidecar).unwrap());
 
       for bad_yml in [
         "- id: s1\n  name: ./signed.wasm\n  allowed_provides:\n    - custom:evil\n", "- id: s1\n  name: ./signed.wasm\n  limits:\n    max_provided_services: 9\n",
         "- id: s1\n  name: ./signed.wasm\n  max_provided_services: 9\n",
       ] {
-        std::fs::write(ws.path().join("cordis.yml"), bad_yml).expect("write yml");
+        ws.write_file("cordis.yml", bad_yml);
         let (fs, _mount) = ws.local_fs();
         let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new())
           .await
@@ -383,9 +382,8 @@ mod wasm_core {
         ..WorkerConfig::default()
       };
       wcfg.env.no_env = true;
-      let logger_svc = build_logger(&wcfg).expect("build_logger");
       let penv = BTreeMap::new();
-      let rt = NativeRuntime::boot_with_env(&wcfg, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot with --wasm-manifest");
+      let rt = crate::common::try_boot_runtime_with_env(&wcfg, Some(&penv)).await.expect("boot with --wasm-manifest");
       let active = rt.include().wasm_plugins().all();
       assert_eq!(active.len(), 1);
       assert!(active[0].manifest.allowed_provides.contains("custom:svc"), "CLI --wasm-manifest must preserve allowed_provides");
@@ -398,7 +396,6 @@ mod wasm_core {
       use std::collections::BTreeMap;
 
       use cordis_cli::runtime::config::WorkerConfig;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
       use cordis_package_wasm::{WasmResourceLimits, WasmResourceProfile};
 
       let ws = TempDir::new("sidecar-trust-boundary");
@@ -426,8 +423,7 @@ mod wasm_core {
       std::fs::write(&sidecar_path, postcard::to_allocvec(&unsigned_cap).unwrap()).expect("write unsigned sidecar");
 
       let wcfg_unsigned = mk_cfg(true);
-      let logger_svc = build_logger(&wcfg_unsigned).expect("build_logger");
-      let rt_unsigned = NativeRuntime::boot_with_env(&wcfg_unsigned, &logger_svc.logger("cordis"), Some(&penv)).await.expect("unsigned sidecar should boot clamped to host ceiling");
+      let rt_unsigned = crate::common::boot_runtime_with_env(&wcfg_unsigned, &penv).await;
       let unsigned_caps = rt_unsigned.wasm_loader().capabilities();
       assert!(!unsigned_caps.allowed_events().contains("escalated:event"), "unsigned sidecar must not escalate allowed_events ceiling");
       assert!(!unsigned_caps.allowed_inject().contains("std:http"), "unsigned sidecar must not escalate allowed_inject ceiling");
@@ -447,7 +443,7 @@ mod wasm_core {
       std::fs::write(&sidecar_path, postcard::to_allocvec(&untrusted_signed).unwrap()).expect("write untrusted signed sidecar");
 
       let wcfg_strict = mk_cfg(false);
-      let err_untrusted = match NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()]).await {
+      let err_untrusted = match crate::common::try_boot_runtime_with_trust_keys(&wcfg_strict, Some(&penv), &[trusted_kp.public_key().clone()]).await {
         Ok(_) => panic!("sidecar signed by untrusted key must be rejected in strict mode"),
         Err(e) => e,
       };
@@ -458,7 +454,7 @@ mod wasm_core {
       trusted_signed.signature = Some(sign_wasm_artifact(trusted_kp.secret_key(), &wasm_bytes, Some(trusted_signed.name.clone()), Some(&trusted_signed)).unwrap());
       std::fs::write(&sidecar_path, postcard::to_allocvec(&trusted_signed).unwrap()).expect("write trusted signed sidecar");
 
-      let rt_trusted = NativeRuntime::boot_with_env_and_trust_keys(&wcfg_strict, &logger_svc.logger("cordis"), Some(&penv), &[trusted_kp.public_key().clone()])
+      let rt_trusted = crate::common::try_boot_runtime_with_trust_keys(&wcfg_strict, Some(&penv), &[trusted_kp.public_key().clone()])
         .await
         .expect("sidecar verified against trusted key should boot with declared profile and capabilities");
       let trusted_policy = rt_trusted.wasm_loader().capability_ceiling();
@@ -488,7 +484,7 @@ mod wasm_core {
       let outside = TempDir::new("sidecar-symlink-outside");
       let wasm_path = ws.path().join("plug.wasm");
       std::fs::write(&wasm_path, minimal_component_wasm()).expect("write wasm");
-      std::fs::write(ws.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n").expect("write cordis.yml");
+      ws.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n");
 
       let outside_sidecar = outside.path().join("outside.postcard");
       let m = WasmPluginManifest::new("escaped");
@@ -517,12 +513,10 @@ mod wasm_core {
       assert!(matches!(err_inc, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("symlink")), "got: {err_inc:?}");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_runtime_enforces_per_plugin_wasm_capability_ceilings_without_cross_plugin_leakage() {
+    crate::common::mt_test!(native_runtime_enforces_per_plugin_wasm_capability_ceilings_without_cross_plugin_leakage, async {
       use std::collections::BTreeMap;
 
       use cordis_cli::WorkerConfig;
-      use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
       use cordis_package_sdk::services::kv::KvGetRequest;
       use cordis_package_wasm::{WasmRpcService, encode_postcard};
 
@@ -635,8 +629,7 @@ mod wasm_core {
 
       let mut cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
       cfg.env.no_env = true;
-      let logger_svc = build_logger(&cfg).expect("logger");
-      let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot multi-plugin NativeRuntime");
+      let rt = crate::common::boot_runtime(&cfg).await;
 
       let policy = rt.wasm_loader().capability_ceiling();
       assert!(policy.is_per_plugin(), "NativeRuntime must use PerPlugin capability ceiling policy");
@@ -689,8 +682,7 @@ mod wasm_core {
       std::fs::write(&scfg_path, "- id: signed-a\n  name: ./signed_a.wasm\n- id: signed-b\n  name: ./signed_b.wasm\n").unwrap();
       let mut scfg = WorkerConfig { base_url: Some(sdir.to_string_lossy().into_owned()), path: scfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: false, ..WorkerConfig::default() };
       scfg.env.no_env = true;
-      let rt_s =
-        NativeRuntime::boot_with_env_and_trust_keys(&scfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("boot signed multi-plugin NativeRuntime");
+      let rt_s = crate::common::try_boot_runtime_with_trust_keys(&scfg, Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("boot signed multi-plugin NativeRuntime");
 
       let sp_a = rt_s.ctx().service_named::<WasmRpcService>("probe_a").expect("signed probe_a");
       let sp_b = rt_s.ctx().service_named::<WasmRpcService>("probe_b").expect("signed probe_b");
@@ -700,7 +692,7 @@ mod wasm_core {
       assert!(sp_b.call("provide_alpha", Vec::new()).await.is_err(), "signed-a allowed_provides must not leak to signed-b");
 
       rt_s.shutdown().await;
-    }
+    });
   }
 }
 
@@ -739,8 +731,7 @@ mod wasm_http_streaming {
     WasmRpcCallerContext::for_plugin(owner_id, Arc::new(HashSet::new()), limits).with_allowed_outbound_hosts(matcher)
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects() {
+  crate::common::mt_test!(http_bridge_clamps_timeout_against_policy_resource_limits_and_redirects, async {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     // Stalled server: accepts connections and hangs.
@@ -813,10 +804,9 @@ mod wasm_http_streaming {
 
     stall_task.abort();
     redir_task.abort();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_streams_over_1mib_download_in_bounded_chunks() {
+  crate::common::mt_test!(http_bridge_streams_over_1mib_download_in_bounded_chunks, async {
     const TOTAL_BYTES: usize = 1_572_864; // 1.5 MiB
     const MAX_PAYLOAD: usize = 64 * 1024; // 64 KiB
 
@@ -884,10 +874,9 @@ mod wasm_http_streaming {
     assert!(!close_resp.closed);
 
     server_task.abort();
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_streams_over_1mib_upload_and_reads_response() {
+  crate::common::mt_test!(http_bridge_streams_over_1mib_upload_and_reads_response, async {
     const TOTAL_BYTES: usize = 1_310_720; // 1.25 MiB
     const MAX_PAYLOAD: usize = 64 * 1024; // 64 KiB
     const CHUNK_SIZE: usize = 60 * 1024;
@@ -987,10 +976,9 @@ mod wasm_http_streaming {
 
     let server_received = server_task.await.expect("server join");
     assert_eq!(server_received, expected);
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal() {
+  crate::common::mt_test!(http_bridge_enforces_stream_quota_owner_isolation_and_fiber_disposal, async {
     // Server sends 200 headers immediately, then keeps body open for 30s.
     let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
       let mut buf = [0u8; 512];
@@ -1066,11 +1054,10 @@ mod wasm_http_streaming {
     let _ = rpc.call_with_context(&plugin_caller(300, addr, &limits), "stream_close", encode_postcard(&HttpStreamCloseRequest { stream_id: f3.stream_id }).unwrap()).await.unwrap();
 
     server_task.abort();
-  }
+  });
 
   #[cfg(feature = "server")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin() {
+  crate::common::mt_test!(server_bridge_streams_over_1mib_inbound_response_from_wasm_plugin, async {
     use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
     use cordis_package_sdk::SERVICE_SERVER;
     use cordis_package_sdk::services::server::HttpStreamChunkResponse;
@@ -1220,10 +1207,9 @@ mod wasm_http_streaming {
     fiber.dispose().await.expect("dispose plugin");
     registry.detach_http_bridge();
     let _ = server.close().await;
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal() {
+  crate::common::mt_test!(http_bridge_repeated_stream_open_close_cycles_and_fiber_disposal, async {
     let (addr, server_task) = spawn_test_http_server(|mut sock| async move {
       let mut buf = [0u8; 512];
       let _ = sock.read(&mut buf).await;
@@ -1271,11 +1257,10 @@ mod wasm_http_streaming {
     assert!(err.contains("not found or already closed"), "got: {err}");
 
     server_task.abort();
-  }
+  });
 
   #[cfg(feature = "server")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes() {
+  crate::common::mt_test!(server_bridge_unregister_detaches_disposer_and_reattach_prunes_stale_routes, async {
     use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
     use cordis_package_sdk::services::server::RegisterRouteRequest;
     use cordis_package_sdk::services::server::RegisterRouteResponse;
@@ -1352,7 +1337,7 @@ mod wasm_http_streaming {
     assert_eq!(registry.route_count(), 0);
     registry.detach_http_bridge();
     let _ = server.close().await;
-  }
+  });
 
   #[cfg(feature = "server")]
   #[tokio::test]
@@ -1526,8 +1511,7 @@ mod wasm_http_streaming {
   }
 
   #[cfg(feature = "server")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn wasm_server_routes_preserve_multi_value_headers_for_buffered_and_streaming() {
+  crate::common::mt_test!(wasm_server_routes_preserve_multi_value_headers_for_buffered_and_streaming, async {
     use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
     use cordis_package_sdk::SERVICE_SERVER;
     use cordis_package_sdk::services::server::HttpResponseEnvelope;
@@ -1631,7 +1615,7 @@ mod wasm_http_streaming {
       assert!(lower.contains("set-cookie: b=2; httponly"), "{label}: missing second set-cookie in:\n{head}");
       assert!(lower.contains("x-custom: v1") && lower.contains("x-custom: v2"), "{label}: missing multi-value x-custom in:\n{head}");
     }
-  }
+  });
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1712,8 +1696,7 @@ mod wasm_bridges_hardening {
   }
 
   #[cfg(feature = "http")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout() {
+  crate::common::mt_test!(http_bridge_clamps_zero_timeout_and_enforces_wall_clock_timeout, async {
     use std::time::{Duration, Instant};
 
     use crate::common::spawn_test_http_server;
@@ -1776,15 +1759,13 @@ mod wasm_bridges_hardening {
 
     stall_task.abort();
     ok_task.abort();
-  }
+  });
 
   #[cfg(feature = "ssr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn ssr_plugin_wires_render_head_async_hook_to_ssr_bridge() {
+  crate::common::mt_test!(ssr_plugin_wires_render_head_async_hook_to_ssr_bridge, async {
     use std::collections::BTreeMap;
 
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
 
     let tmp = crate::common::TempDir::new("ssr-wiring");
     let dir = tmp.path();
@@ -1795,9 +1776,8 @@ mod wasm_bridges_hardening {
     let mut cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
     cfg.env.no_env = true;
 
-    let svc = build_logger(&cfg).expect("build_logger");
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with @cordisjs/ssr");
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.expect("boot runtime with @cordisjs/ssr");
 
     let render_head = rt.ctx().service_named::<cordis_ssr::RenderHead>("std:ssr").expect("@cordisjs/ssr must provide std:ssr RenderHead");
     let bridge = rt.ctx().service_named::<cordis_cli::wasm_bridges::SsrBridge>("std:ssr-bridge").expect("@cordisjs/ssr must provide std:ssr-bridge SsrBridge");
@@ -1809,7 +1789,7 @@ mod wasm_bridges_hardening {
     assert!(collected.is_empty());
 
     rt.shutdown().await;
-  }
+  });
 
   #[tokio::test]
   async fn kv_bridge_rejects_overflow_ttl_and_preserves_zero_ttl() {
@@ -2016,7 +1996,6 @@ mod wasm_bridges_hardening {
     use cordis_package_sdk::fs::RenameRequest as FsRenameRequest;
     use cordis_package_sdk::fs::StatRequest as FsStatRequest;
     use cordis_package_sdk::fs::WriteFileRequest as FsWriteFileRequest;
-    use url::Url;
 
     let tmp = crate::common::TempDir::new("fs-bridge-hardening");
     let base = tmp.path();
@@ -2027,6 +2006,7 @@ mod wasm_bridges_hardening {
     std::fs::create_dir_all(&outside_dir).unwrap();
     std::fs::write(sandbox_dir.join("inside.txt"), b"INSIDE_CANARY").unwrap();
 
+    use url::Url;
     let ws_url = Url::from_directory_path(&ws_dir).unwrap();
     let fs = Fs::with_base_url(ws_url.clone()).unwrap();
     let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
@@ -2105,16 +2085,13 @@ mod wasm_bridges_hardening {
   }
 
   #[cfg(all(feature = "hmr", feature = "template"))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes() {
+  crate::common::mt_test!(hmr_watch_dir_attaches_template_watcher_publishes_reload_and_disposes, async {
     use std::time::Duration;
 
     use cordis_cli::builder::hmr::{HmrConfig, ReloadEvent, WasmHmr};
     use cordis_core::Context;
-    use cordis_fs::{Fs, FsProvider, LocalFs};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceLimits};
     use cordis_template::TemplateService;
-    use url::Url;
 
     let tmp = crate::common::TempDir::new("hmr-tpl");
     let dir = tmp.path();
@@ -2131,6 +2108,8 @@ mod wasm_bridges_hardening {
     let hmr = WasmHmr::new(ctx.clone(), loader, HmrConfig { debounce: Duration::from_millis(20), ..Default::default() });
     let mut rx = hmr.subscribe();
 
+    use cordis_fs::{Fs, FsProvider, LocalFs};
+    use url::Url;
     let fs = Fs::new();
     let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
     let dir_url = Url::from_directory_path(dir).unwrap();
@@ -2163,7 +2142,7 @@ mod wasm_bridges_hardening {
     std::fs::write(&tpl_path, "<h1>v4</h1>").unwrap();
     let _ = tokio::time::timeout(Duration::from_millis(80), rx.recv()).await;
     assert!(tpl_svc.get_by_path(&tpl_path).is_some(), "disposed TemplateWatcher must no longer invalidate cache");
-  }
+  });
 
   #[cfg(feature = "template")]
   #[test]
@@ -2177,12 +2156,26 @@ mod wasm_bridges_hardening {
 
     let camel = parse_template_config_value(&ConfigValue::object(vec![("maxArtifacts".into(), ConfigValue::Int(7))])).expect("parse camelCase maxArtifacts");
     assert_eq!(camel.max_artifacts, 7);
+
+    let bp =
+      parse_template_config_value(&crate::common::obj([("max_concurrent_renders", ConfigValue::Int(12)), ("render_permit_timeout_ms", ConfigValue::Int(0))])).expect("parse backpressure config");
+    assert_eq!(bp.max_concurrent_renders, 12);
+    assert_eq!(bp.render_permit_timeout, std::time::Duration::ZERO);
+
+    let bp_camel =
+      parse_template_config_value(&crate::common::obj([("maxConcurrentRenders", ConfigValue::Int(4)), ("renderPermitTimeoutMs", ConfigValue::Int(750))])).expect("parse camelCase backpressure config");
+    assert_eq!(bp_camel.max_concurrent_renders, 4);
+    assert_eq!(bp_camel.render_permit_timeout, std::time::Duration::from_millis(750));
+
+    let zero_err = parse_template_config_value(&crate::common::obj([("max_concurrent_renders", ConfigValue::Int(0))])).err().expect("max_concurrent_renders: 0 must be rejected");
+    assert!(zero_err.contains("max_concurrent_renders"), "error must mention max_concurrent_renders: {zero_err}");
+
+    assert!(parse_template_config_value(&crate::common::obj([("render_permit_timeout_ms", ConfigValue::Int(-1))])).is_err(), "negative render_permit_timeout_ms must be rejected");
   }
 
   #[cfg(feature = "ssr")]
   #[tokio::test]
   async fn ssr_bridge_quota_priority_disposal_dead_handle_fallback_and_missing_template_service() {
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::Context;
     use cordis_package_sdk::services::ssr::FragmentBody as SsrFragmentBody;
     use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
@@ -2193,8 +2186,7 @@ mod wasm_bridges_hardening {
     use cordis_package_sdk::services::ssr::SlotProviderSource;
     use cordis_package_wasm::WasmPluginHandleSlot;
 
-    let bridge = SsrBridge::new();
-    let rpc = ssr_rpc_service(bridge.clone());
+    let (bridge, rpc) = crate::common::ssr_rpc_pair();
 
     // 1. Missing TemplateService returns explicit error instead of allocating a new one.
     #[cfg(feature = "template")]
@@ -2389,12 +2381,10 @@ mod wasm_bridges_hardening {
     assert_eq!(get_after.value, None);
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_env() {
+  crate::common::mt_test!(cordis_env_fails_closed_when_env_allow_is_empty_and_isolates_process_env, async {
     use std::collections::BTreeMap;
 
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
     use cordis_cli::wasm_bridges::env_rpc_service_with_keys;
     use cordis_package_sdk::SERVICE_ENV;
     use cordis_package_sdk::services::env::EnvGetRequest;
@@ -2419,9 +2409,8 @@ mod wasm_bridges_hardening {
 
     // Case 1: Empty --env-allow fails closed in NativeRuntime even when manifest allows keys.
     let cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
-    let logger_svc = build_logger(&cfg).expect("build_logger");
     let penv = BTreeMap::new();
-    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime");
+    let rt = crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.expect("boot runtime");
     let env_svc = rt.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service");
 
     let get_err = env_svc.call_with_context(&plugin, "get", encode_postcard(&EnvGetRequest { key: "DOTENV_ONLY_KEY".into() }).unwrap()).await.expect_err("empty env_allow must deny get");
@@ -2437,7 +2426,7 @@ mod wasm_bridges_hardening {
     // without leaking raw host process env variables like PATH.
     let mut cfg2 = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
     cfg2.env_allow = vec!["DOTENV_ONLY_KEY".into(), "EXTRA_HOST_KEY".into(), "PATH".into()];
-    let rt2 = NativeRuntime::boot_with_env(&cfg2, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime 2");
+    let rt2 = crate::common::try_boot_runtime_with_env(&cfg2, Some(&penv)).await.expect("boot runtime 2");
     let env_svc2 = rt2.ctx().service_named::<WasmRpcService>(SERVICE_ENV).expect("cordis:env service 2");
     let manifest_allowed2: Arc<HashSet<String>> = Arc::new(["DOTENV_ONLY_KEY".to_string(), "SECRET_KEY".to_string(), "PATH".to_string()].into_iter().collect());
     let plugin2 = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_env(manifest_allowed2);
@@ -2455,15 +2444,14 @@ mod wasm_bridges_hardening {
     assert_eq!(list_resp2.keys, vec!["DOTENV_ONLY_KEY", "PATH"]);
 
     rt2.shutdown().await;
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_and_filters_hot_reload() {
+  crate::common::mt_test!(cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_and_filters_hot_reload, async {
     use std::collections::BTreeMap;
     use std::time::Duration;
 
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
+    use cordis_cli::runtime::worker::NativeRuntime;
     use cordis_package_sdk::SERVICE_VARIABLES;
     use cordis_package_sdk::services::variables::VariableGetRequest;
     use cordis_package_sdk::services::variables::VariableGetResponse;
@@ -2488,8 +2476,7 @@ mod wasm_bridges_hardening {
     // Case 1: Empty (and whitespace-only) --env-allow fails closed on both .env and process env secrets.
     let cfg_empty =
       WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), env_allow: vec!["   ".into(), String::new()], ..WorkerConfig::default() };
-    let logger_svc = build_logger(&cfg_empty).expect("build_logger");
-    let rt_empty = NativeRuntime::boot_with_env(&cfg_empty, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot runtime with empty env_allow");
+    let rt_empty = crate::common::boot_runtime_with_env(&cfg_empty, &penv).await;
     let var_svc_empty = rt_empty.ctx().service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("cordis:variables service");
 
     for secret_key in ["CANARY_SECRET_VAR", "SECRET_DOTENV", "ALLOWED_DOTENV", "ALLOWED_PROCESS"] {
@@ -2523,7 +2510,7 @@ mod wasm_bridges_hardening {
     // and continues failing closed across watch-mode .env hot reloads.
     let mut cfg_watch = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), watch: true, ..WorkerConfig::default() };
     cfg_watch.env_allow = vec![" ALLOWED_DOTENV ".into(), "ALLOWED_PROCESS".into(), "HOST_ONLY_ALLOWED".into()];
-    let rt_watch = NativeRuntime::boot_with_env(&cfg_watch, &logger_svc.logger("cordis"), Some(&penv)).await.expect("boot watch runtime");
+    let rt_watch = crate::common::try_boot_runtime_with_env(&cfg_watch, Some(&penv)).await.expect("boot watch runtime");
     let var_svc = rt_watch.ctx().service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("watch cordis:variables");
 
     async fn get_var(svc: &WasmRpcService, caller: &WasmRpcCallerContext, key: &str) -> Option<String> {
@@ -2560,7 +2547,7 @@ mod wasm_bridges_hardening {
     assert_eq!(reloaded_list.keys, vec!["ALLOWED_DOTENV", "ALLOWED_PROCESS"]);
 
     rt_watch.shutdown().await;
-  }
+  });
 
   #[tokio::test]
   async fn kv_store_enforces_quotas_byte_accounting_and_compacts_expiry_heap() {
@@ -2636,8 +2623,7 @@ mod wasm_bridges_hardening {
   }
 
   #[cfg(all(feature = "server", feature = "http"))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap() {
+  crate::common::mt_test!(server_bridge_enforces_quotas_fiber_disposal_and_inbound_body_cap, async {
     use cordis_cli::wasm_bridges::{ServerRouteRegistry, WasmHttpBridge, server_rpc_service};
     use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
     use cordis_http::{Http, HttpConfig};
@@ -2758,18 +2744,16 @@ mod wasm_bridges_hardening {
 
     live_reg.detach_http_bridge();
     let _ = server.close().await;
-  }
+  });
 
   #[cfg(feature = "ssr")]
   #[tokio::test]
   async fn ssr_bridge_reload_clears_disposed_slot_provider_without_shadowing() {
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::Context;
     use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
     use cordis_package_sdk::services::ssr::SlotProviderSource;
 
-    let bridge = SsrBridge::new();
-    let rpc = ssr_rpc_service(bridge.clone());
+    let (bridge, rpc) = crate::common::ssr_rpc_pair();
     let limits = WasmResourceLimits { max_head_hooks_per_plugin: 1, ..WasmResourceLimits::default() };
 
     // v1 registers a high-priority (1) slot provider on fiber 1.
@@ -2906,8 +2890,7 @@ mod wasm_bridges_hardening {
   }
 
   #[cfg(feature = "http")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn http_bridge_buffered_request_fails_fast_at_max_payload_bytes() {
+  crate::common::mt_test!(http_bridge_buffered_request_fails_fast_at_max_payload_bytes, async {
     use std::time::{Duration, Instant};
 
     use crate::common::spawn_test_http_server;
@@ -2945,7 +2928,7 @@ mod wasm_bridges_hardening {
     assert!(t0.elapsed() < Duration::from_secs(2), "oversized response should fail fast before timeout, elapsed={:?}", t0.elapsed());
 
     server_task.abort();
-  }
+  });
 
   #[cfg(feature = "timer")]
   #[tokio::test(start_paused = true)]
@@ -3028,7 +3011,6 @@ mod wasm_bridges_hardening {
   async fn ssr_render_template_rejects_deeply_nested_props_and_renders_shallow_props() {
     use std::collections::HashMap;
 
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::Context;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
     use cordis_package_sdk::services::ssr::RenderTemplateResponse;
@@ -3039,7 +3021,7 @@ mod wasm_bridges_hardening {
     tpl_svc.register_template("hello.cordis", "<p>Hello {name}</p>").expect("register template");
     let _prov = ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
 
-    let rpc = ssr_rpc_service(SsrBridge::new());
+    let (_ssr_bridge, rpc) = crate::common::ssr_rpc_pair();
     let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
 
     // 1. Deeply nested TemplateValue::List props (> DEFAULT_MAX_POSTCARD_DEPTH) must be rejected cleanly.
@@ -3068,7 +3050,6 @@ mod wasm_bridges_hardening {
   #[cfg(feature = "ssr")]
   #[tokio::test]
   async fn ssr_bridge_repeated_register_unregister_cycles_and_fiber_disposal() {
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::Context;
     use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
     use cordis_package_sdk::services::ssr::RegisterHeadHookResponse;
@@ -3080,8 +3061,7 @@ mod wasm_bridges_hardening {
     use cordis_package_sdk::services::ssr::UnregisterSlotProviderRequest;
     use cordis_package_sdk::services::ssr::UnregisterSlotProviderResponse;
 
-    let bridge = SsrBridge::new();
-    let rpc = ssr_rpc_service(bridge.clone());
+    let (bridge, rpc) = crate::common::ssr_rpc_pair();
     let fiber = Context::new();
     let limits = WasmResourceLimits { max_head_hooks_per_plugin: 2, ..WasmResourceLimits::default() };
     let plugin = WasmRpcCallerContext::for_plugin(77, Arc::new(HashSet::new()), &limits).with_context(fiber.clone());
@@ -3115,7 +3095,6 @@ mod wasm_bridges_hardening {
   async fn ssr_render_template_enforces_template_namespace_bounds() {
     use std::collections::HashMap;
 
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::Context;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
     use cordis_package_sdk::services::ssr::RenderTemplateResponse;
@@ -3131,7 +3110,7 @@ mod wasm_bridges_hardening {
     tpl_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<section><Secret /></section>").expect("register tenant_a leak");
     let _prov = root_ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
 
-    let rpc = ssr_rpc_service(SsrBridge::new());
+    let (_ssr_bridge, rpc) = crate::common::ssr_rpc_pair();
 
     // 1. Unscoped host warms ResolvedCache for tenant_a/pages/Leak.cordis.
     let host_caller = WasmRpcCallerContext::host().with_context(root_ctx.clone());
@@ -3171,7 +3150,6 @@ mod wasm_bridges_hardening {
   #[cfg(feature = "ssr")]
   #[tokio::test]
   async fn ssr_bridge_rejects_reentrant_render_fragment_immediately() {
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::{Component, Context, FiberOptions, FiberSnapshot, Inject};
     use cordis_package_sdk::SERVICE_SSR;
     use cordis_package_sdk::services::ssr::FragmentBody as SsrFragmentBody;
@@ -3264,8 +3242,7 @@ mod wasm_bridges_hardening {
     }
 
     let ctx = Context::new();
-    let bridge = SsrBridge::new();
-    let rpc = ssr_rpc_service(bridge.clone());
+    let (bridge, rpc) = crate::common::ssr_rpc_pair();
     let _prov = ctx.provide_named(SERVICE_SSR, Arc::new(rpc.clone())).expect("provide ssr rpc");
 
     let loader = WasmPluginLoader::new(WasmResourceLimits::default()).expect("loader").with_trust_policy(WasmTrustPolicy::AllowUnsigned);
@@ -3480,15 +3457,12 @@ mod wasm_bridges_hardening {
     use std::sync::Mutex;
 
     use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, parse_template_intercept};
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::{Component, Context, EffectOutput};
-    use cordis_fs::{Fs, FsProvider, LocalFs};
     use cordis_package_sdk::SERVICE_SSR;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
     use cordis_package_sdk::services::ssr::RenderTemplateResponse;
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
     use cordis_template::{TemplateConfig, TemplateInterceptMeta, TemplateService};
-    use url::Url;
 
     let obj = |entries: Vec<(&str, ConfigValue)>| ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>());
 
@@ -3524,10 +3498,10 @@ mod wasm_bridges_hardening {
     // 2. End-to-end declarative `intercept` and `inject` confinement for real WASM plugins + error redaction.
     use crate::common::wasm_helpers::build_render_template_wasm;
     let dir = crate::common::TempDir::new("decl-tpl-wasm");
-    std::fs::write(dir.path().join("ok.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() })).unwrap();
-    std::fs::write(dir.path().join("cross.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
-    std::fs::write(dir.path().join("direct_b.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
-    std::fs::write(dir.path().join("leak.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Leak.cordis".into(), props: Vec::new() })).unwrap();
+    dir.write_file("ok.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() }));
+    dir.write_file("cross.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() }));
+    dir.write_file("direct_b.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() }));
+    dir.write_file("leak.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Leak.cordis".into(), props: Vec::new() }));
 
     let configs = [
       (
@@ -3597,7 +3571,7 @@ mod wasm_bridges_hardening {
       tpl_svc.register_template("tenant_b/Secret.cordis", "<p>tenant-b-secret</p>").unwrap();
       tpl_svc.register_template("tenant_a/pages/Leak.cordis", "---\nimport Secret from \"../../tenant_b/Secret.cordis\";\n---\n<Secret />").unwrap();
       let _p_tpl = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
-      let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+      let (_ssr_bridge, _p_ssr) = crate::common::provide_ssr_bridge(&ctx);
 
       let recorded: Arc<Mutex<Vec<Result<String, String>>>> = Arc::new(Mutex::new(Vec::new()));
       let rec_c = Arc::clone(&recorded);
@@ -3619,8 +3593,7 @@ mod wasm_bridges_hardening {
 
       let yml_name = format!("{label}.yml");
       std::fs::write(dir.path().join(&yml_name), yml).unwrap();
-      let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-      let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+      let (fs, _mount) = dir.local_fs();
       let loader = WasmPluginLoader::with_profile(WasmResourceProfile::Minimal)
         .unwrap()
         .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
@@ -3666,8 +3639,7 @@ mod wasm_bridges_hardening {
       );
       let yml_name = format!("{case}.yml");
       std::fs::write(dir.path().join(&yml_name), bad_yml).unwrap();
-      let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-      let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+      let (fs, _mount) = dir.local_fs();
       let ctx = Context::new();
       let inc = Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await;
       let settled = match inc {
@@ -3907,22 +3879,19 @@ mod wasm_bridges_hardening {
 
     use cordis_cli::builder::hmr::{ReloadEvent, WasmHmr};
     use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
-    use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
     use cordis_core::{Component, Context, EffectOutput};
-    use cordis_fs::{Fs, FsProvider, LocalFs};
     use cordis_package_sdk::SERVICE_SSR;
     use cordis_package_sdk::services::ssr::RenderTemplateRequest;
     use cordis_package_sdk::services::ssr::RenderTemplateResponse;
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile, WasmRpcService, WasmTrustPolicy};
     use cordis_template::{TemplateConfig, TemplateService};
-    use url::Url;
 
     use crate::common::wasm_helpers::build_render_template_wasm;
 
     let dir = crate::common::TempDir::new("opt-tpl-wasm");
-    std::fs::write(dir.path().join("ok.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() })).unwrap();
-    std::fs::write(dir.path().join("cross.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
-    std::fs::write(dir.path().join("direct_b.wasm"), build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() })).unwrap();
+    dir.write_file("ok.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "pages/Home.cordis".into(), props: Vec::new() }));
+    dir.write_file("cross.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "../tenant_b/Secret.cordis".into(), props: Vec::new() }));
+    dir.write_file("direct_b.wasm", build_render_template_wasm(&RenderTemplateRequest { template_id: "tenant_b/Secret.cordis".into(), props: Vec::new() }));
 
     let yml = r#"
   - id: p-ok
@@ -3950,7 +3919,7 @@ mod wasm_bridges_hardening {
         required: false
         namespace: tenant_a
   "#;
-    std::fs::write(dir.path().join("cordis.yml"), yml).unwrap();
+    dir.write_file("cordis.yml", yml);
 
     let make_probe = |recorded: Arc<Mutex<Vec<Result<String, String>>>>| {
       WasmRpcService::new("probe", move |method, payload| {
@@ -3980,12 +3949,11 @@ mod wasm_bridges_hardening {
     // 1. When `std:template` is absent, WASM plugins with optional scoped `std:template` still start cleanly.
     {
       let ctx = Context::new();
-      let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+      let (_ssr_bridge, _p_ssr) = crate::common::provide_ssr_bridge(&ctx);
       let recorded = Arc::new(Mutex::new(Vec::new()));
       let _p_probe = ctx.provide_named("probe", Arc::new(make_probe(Arc::clone(&recorded)))).unwrap();
 
-      let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-      let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+      let (fs, _mount) = dir.local_fs();
       let inc = Include::start_with_wasm_loader(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), make_loader()).await.expect("start absent");
       inc.settle().await.expect("settle absent must succeed without std:template");
 
@@ -4005,12 +3973,11 @@ mod wasm_bridges_hardening {
       tpl_svc.register_template("tenant_a/pages/Home.cordis", "<p>opt-tenant-a</p>").unwrap();
       tpl_svc.register_template("tenant_b/Secret.cordis", "<p>opt-tenant-b-secret</p>").unwrap();
       let _p_tpl = ctx.provide(Arc::clone(&tpl_svc)).unwrap();
-      let _p_ssr = ctx.provide_named(SERVICE_SSR, Arc::new(ssr_rpc_service(SsrBridge::new()))).unwrap();
+      let (_ssr_bridge, _p_ssr) = crate::common::provide_ssr_bridge(&ctx);
       let recorded = Arc::new(Mutex::new(Vec::new()));
       let _p_probe = ctx.provide_named("probe", Arc::new(make_probe(Arc::clone(&recorded)))).unwrap();
 
-      let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-      let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+      let (fs, _mount) = dir.local_fs();
       let loader = make_loader();
       let inc = Include::start_with_wasm_loader(ctx.clone(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), loader.clone()).await.expect("start present");
       inc.settle().await.expect("settle present");
@@ -4058,8 +4025,7 @@ mod wasm_bridges_hardening {
       );
       let yml_name = format!("{case}.yml");
       std::fs::write(dir.path().join(&yml_name), bad_yml).unwrap();
-      let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-      let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+      let (fs, _mount) = dir.local_fs();
       let ctx = Context::new();
       let failed = match Include::start(ctx.clone(), fs, IncludeConfig { path: yml_name, ..Default::default() }, comps).await {
         Ok(inc) => {
@@ -4076,12 +4042,8 @@ mod wasm_bridges_hardening {
   }
 
   #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_omitted_root() {
-    use std::collections::BTreeMap;
-
+  crate::common::mt_test!(native_runtime_fs_root_ceiling_confines_std_fs_and_denies_escapes_or_omitted_root, async {
     use cordis_cli::WorkerConfig;
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
     use cordis_package_sdk::fs::ReadFileRequest as FsReadFileRequest;
     use cordis_package_sdk::fs::ReadFileResponse as FsReadFileResponse;
     use cordis_package_wasm::WasmRpcService;
@@ -4139,8 +4101,7 @@ mod wasm_bridges_hardening {
     // 0. By default (wasm_fs_root = None), NativeRuntime denies std:fs access to all WASM plugins.
     let mut default_cfg = WorkerConfig { base_url: Some(dir.to_string_lossy().into_owned()), path: cfg_path.to_string_lossy().into_owned(), allow_unsigned_wasm: true, ..WorkerConfig::default() };
     default_cfg.env.no_env = true;
-    let logger_svc = build_logger(&default_cfg).expect("logger");
-    let default_rt = NativeRuntime::boot_with_env(&default_cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot default NativeRuntime");
+    let default_rt = crate::common::boot_runtime(&default_cfg).await;
     assert_eq!(default_rt.wasm_loader().fs_root(), None, "NativeRuntime must default to no wasm_fs_root ceiling (deny FS by default)");
     let default_confined = default_rt.ctx().service_named::<WasmRpcService>("fs_confined").expect("fs_confined service");
     let default_err =
@@ -4151,12 +4112,12 @@ mod wasm_bridges_hardening {
     // 0b. Explicitly configuring wasm_fs_root = "." must fail closed at boot.
     let mut dot_cfg = default_cfg.clone();
     dot_cfg.wasm_fs_root = Some(".".into());
-    assert!(NativeRuntime::boot_with_env(&dot_cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.is_err(), "NativeRuntime must reject wasm_fs_root = '.'");
+    assert!(crate::common::try_boot_runtime(&dot_cfg).await.is_err(), "NativeRuntime must reject wasm_fs_root = '.'");
 
     // 1-3. With explicit confined wasm_fs_root = Some("data"), fs-confined works inside data/, escapes fail, and omitted fs_root is denied.
     let mut cfg = default_cfg;
     cfg.wasm_fs_root = Some("data".into());
-    let rt = NativeRuntime::boot_with_env(&cfg, &logger_svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot NativeRuntime");
+    let rt = crate::common::try_boot_runtime(&cfg).await.expect("boot NativeRuntime");
 
     assert_eq!(rt.wasm_loader().fs_root(), Some("data"), "NativeRuntime must configure WasmPluginLoader with explicit confined fs_root");
 
@@ -4177,11 +4138,10 @@ mod wasm_bridges_hardening {
     assert!(denied_err.contains("fs_root") || denied_err.contains("denied"), "expected fs_root denial, got: {denied_err}");
 
     rt.shutdown().await;
-  }
+  });
 
   #[cfg(all(feature = "ssr", feature = "template", not(target_arch = "wasm32")))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn ssr_render_template_redacts_cancelled_and_cancels_blocking_task_on_drop() {
+  crate::common::mt_test!(ssr_render_template_redacts_cancelled_and_cancels_blocking_task_on_drop, async {
     use std::collections::HashMap;
     use std::time::Duration;
 
@@ -4247,7 +4207,7 @@ mod wasm_bridges_hardening {
     assert_eq!(resp.html, "hi cordis");
     let executed = calls.load(std::sync::atomic::Ordering::Acquire);
     assert!((1..=2).contains(&executed), "CancelOnDrop must halt blocking VM early instead of running all 500 iterations, observed {executed} step() calls");
-  }
+  });
 
   mod bridge_hardening_and_kv_buckets_tests {
     use std::collections::{BTreeMap, HashMap, HashSet};
@@ -4257,7 +4217,6 @@ mod wasm_bridges_hardening {
     use cordis_cli::WorkerConfig;
     use cordis_cli::runtime::config::normalize_config_keys;
     use cordis_cli::runtime::include::{ComponentMap, ConfigValue, Include, IncludeConfig, IncludeError, parse_decl_wasm_manifest};
-    use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
     use cordis_cli::wasm_bridges::{KvStore, WasmFsScope, fs_rpc_service_with_max_dir_entries, kv_rpc_service};
     use cordis_core::Context;
     use cordis_fs::{Fs, FsProvider, LocalFs};
@@ -4341,8 +4300,7 @@ mod wasm_bridges_hardening {
     }
 
     #[cfg(feature = "http")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn http_stream_upload_enforces_cumulative_byte_limit_and_releases_slot() {
+    crate::common::mt_test!(http_stream_upload_enforces_cumulative_byte_limit_and_releases_slot, async {
       use crate::common::spawn_test_http_server;
       use cordis_cli::wasm_bridges::{WasmHttpPolicy, http_client_rpc_service_with_upload_limit};
       use cordis_http::{Http, HttpConfig};
@@ -4403,7 +4361,7 @@ mod wasm_bridges_hardening {
       assert_ne!(open_resp2.stream_id, open_resp.stream_id);
 
       server_task.abort();
-    }
+    });
 
     #[tokio::test]
     async fn fs_read_dir_enforces_entry_count_and_payload_byte_caps() {
@@ -4454,21 +4412,18 @@ mod wasm_bridges_hardening {
       std::fs::write(&cfg_path, "[]\n").unwrap();
       let mut cfg = WorkerConfig { base_url: Some("not-a-valid-root:///%%%".into()), path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() };
       cfg.env.no_env = true;
-      let svc = build_logger(&cfg).expect("build_logger");
       let penv = BTreeMap::new();
-      assert!(NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.is_err());
+      assert!(crate::common::try_boot_runtime_with_env(&cfg, Some(&penv)).await.is_err());
     }
 
     #[cfg(feature = "ssr")]
     #[tokio::test]
     async fn ssr_bridge_indexed_head_and_slot_ordering_quotas_and_fiber_cleanup() {
-      use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
       use cordis_package_sdk::services::ssr::RegisterHeadHookRequest;
       use cordis_package_sdk::services::ssr::RegisterSlotProviderRequest;
       use cordis_package_sdk::services::ssr::SlotProviderSource;
 
-      let bridge = SsrBridge::new();
-      let rpc = ssr_rpc_service(bridge.clone());
+      let (bridge, rpc) = crate::common::ssr_rpc_pair();
 
       let fiber1 = Context::new();
       let fiber2 = Context::new();
@@ -4572,7 +4527,7 @@ mod wasm_bridges_hardening {
       let wasm_bytes = crate::common::build_static_plugin_wasm(&[], b"ok");
       let wasm_path = tmp.path().join("demo.wasm");
       std::fs::write(&wasm_path, &wasm_bytes).unwrap();
-      std::fs::write(tmp.path().join("cordis.yml"), "- id: p1\n  name: ./demo.wasm\n").unwrap();
+      tmp.write_file("cordis.yml", "- id: p1\n  name: ./demo.wasm\n");
 
       let root_url = Url::from_directory_path(tmp.path()).unwrap();
       let fs = Fs::with_base_url(root_url).unwrap();
@@ -4600,16 +4555,15 @@ mod wasm_bridges_hardening {
       signed_sidecar.allowed_events.insert("safe:event".into());
       let kp = cordis_integrity::MlDsa65Keypair::generate().unwrap();
       signed_sidecar.signature = Some(sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(signed_sidecar.name.clone()), Some(&signed_sidecar)).unwrap());
-      std::fs::write(tmp.path().join("demo.wasm.postcard"), postcard::to_allocvec(&signed_sidecar).unwrap()).unwrap();
-      std::fs::write(tmp.path().join("cordis.yml"), "- id: p1\n  name: ./demo.wasm\n  events:\n    - evil:event\n").unwrap();
+      tmp.write_file("demo.wasm.postcard", postcard::to_allocvec(&signed_sidecar).unwrap());
+      tmp.write_file("cordis.yml", "- id: p1\n  name: ./demo.wasm\n  events:\n    - evil:event\n");
 
       let err = Include::start(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new()).await.err().expect("tampering signed sidecar must fail");
       assert!(matches!(err, IncludeError::Host(ref h) if h.code == "INVALID_WASM_MANIFEST" && h.message.contains("signed sidecar")), "got: {err:?}");
     }
 
     #[cfg(feature = "hmr")]
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn hmr_sse_stream_encodes_reload_events_with_wire_envelope() {
+    crate::common::mt_test!(hmr_sse_stream_encodes_reload_events_with_wire_envelope, async {
       use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
 
       let ctx = Context::new();
@@ -4643,7 +4597,7 @@ mod wasm_bridges_hardening {
       assert!(collected.contains("\"payload\":\"v2\""), "missing custom payload field: {collected}");
       assert!(collected.contains("\"seq\":"), "missing seq field: {collected}");
       hmr.dispose();
-    }
+    });
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn kv_store_per_bucket_concurrency_lazy_ttl_and_cross_store_quota_purge() {
@@ -4725,9 +4679,9 @@ mod wasm_bridges_hardening {
     #[tokio::test]
     async fn signed_wasm_boot_uses_prevalidated_manifests_and_async_loader_init() {
       use crate::common::build_static_plugin_wasm;
+      use cordis_cli::WorkerConfig;
       use cordis_cli::runtime::decl_support::decl::WasmSpawnerState;
       use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-      use cordis_cli::{EnvLoadOptions, WorkerConfig};
       use cordis_integrity::MlDsa65Keypair;
       use cordis_package_wasm::{WasmPluginManifest, WasmResourceProfile, sign_wasm_artifact};
       use std::collections::BTreeMap;
@@ -4749,12 +4703,12 @@ mod wasm_bridges_hardening {
       let mut manifest = WasmPluginManifest::new("signed-boot-plug").with_profile(WasmResourceProfile::Standard);
       let env = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some("signed-boot-plug".into()), Some(&manifest)).expect("sign wasm");
       manifest = manifest.with_signature(env);
-      std::fs::write(dir.path().join("signed_plug.wasm.postcard"), encode_postcard(&manifest).unwrap()).unwrap();
+      dir.write_file("signed_plug.wasm.postcard", encode_postcard(&manifest).unwrap());
 
       let cfg_path = dir.path().join("cordis.yml");
       std::fs::write(&cfg_path, "- id: signed-boot-plug\n  name: ./signed_plug.wasm\n").unwrap();
 
-      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: EnvLoadOptions { no_env: true, ..Default::default() }, ..WorkerConfig::default() };
+      let cfg = WorkerConfig { path: cfg_path.to_string_lossy().into(), env: crate::common::no_env_opts(), ..WorkerConfig::default() };
       let log_svc = build_logger(&cfg).expect("build logger");
       let rt = NativeRuntime::boot_with_env_and_trust_keys(&cfg, &log_svc.logger("cordis"), Some(&BTreeMap::new()), &[kp.public_key().clone()]).await.expect("signed plugin must boot cleanly");
       let active = rt.include().wasm_plugins().all();

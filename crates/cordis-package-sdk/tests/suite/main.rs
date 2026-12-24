@@ -55,22 +55,6 @@ pub(crate) mod common {
     dispatch_typed(SERVICE_SERVER, rpc::server::METHOD_STREAM_CLOSE, &HttpStreamRouteCloseRequest { stream_id })
   }
 
-  pub(crate) type RecordedRoute = (HttpRouteKind, String, String, String);
-
-  pub(crate) fn register_recording(router: HttpRouter) -> (Vec<u64>, Vec<RecordedRoute>) {
-    let mut registered = Vec::new();
-    let ids = router
-      .register_routes_with(
-        |kind, method, path, key| {
-          registered.push((kind, method.to_string(), path.to_string(), key.to_string()));
-          Ok(registered.len() as u64)
-        },
-        |_| Ok(true),
-      )
-      .expect("router registration should succeed");
-    (ids, registered)
-  }
-
   pub(crate) fn assert_unsupported<T: std::fmt::Debug>(res: Result<T, String>) {
     assert_eq!(res.unwrap_err(), UNSUPPORTED_HOST_MSG);
   }

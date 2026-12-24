@@ -645,6 +645,39 @@ pub fn sign_manifest_inline(kp: &cordis_integrity::MlDsa65Keypair, wasm_bytes: &
   cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, Some(manifest.name.clone()), Some(manifest)).unwrap()
 }
 
+pub fn default_loader() -> cordis_package_wasm::WasmPluginLoader {
+  cordis_package_wasm::WasmPluginLoader::with_defaults().unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+}
+
+pub fn permissive_loader(limits: cordis_package_wasm::WasmResourceLimits) -> cordis_package_wasm::WasmPluginLoader {
+  cordis_package_wasm::WasmPluginLoader::new(limits).unwrap().with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+}
+
+pub fn with_inline_sig(kp: &cordis_integrity::MlDsa65Keypair, wasm: &[u8], manifest: cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::WasmPluginManifest {
+  let sig = sign_manifest_inline(kp, wasm, &manifest);
+  manifest.with_signature(sig)
+}
+
+pub async fn mount_compiled(
+  ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, compiled: cordis_package_wasm::CompiledWasmPlugin, inject: cordis_core::Inject,
+  manifest: Option<cordis_package_wasm::WasmPluginManifest>, cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,
+) -> (cordis_core::Fiber, cordis_package_wasm::WasmPluginHandle, cordis_package_wasm::WasmPluginObserver) {
+  let obs = observer.unwrap_or_default();
+  let comp = loader.into_component(compiled, cordis_package_wasm::ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, cordis_core::FiberSnapshot::Active);
+  let handle = obs.latest_handle().expect("handle recorded");
+  (fiber, handle, obs)
+}
+
+#[cfg(any(feature = "bridges", feature = "bridge-server", feature = "bridge-http", feature = "bridge-ssr", feature = "bridge-timer"))]
+pub async fn rpc_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(
+  svc: &cordis_package_wasm::WasmRpcService, caller: &cordis_package_wasm::WasmRpcCallerContext, method: &str, req: &Req,
+) -> Result<Res, String> {
+  let bytes = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await?;
+  cordis_package_wasm::decode_postcard(&bytes).map_err(|e| e.to_string())
+}
+
 pub async fn mount_with_manifest(
   ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, compiled: cordis_package_wasm::CompiledWasmPlugin, manifest: cordis_package_wasm::WasmPluginManifest,
   cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,

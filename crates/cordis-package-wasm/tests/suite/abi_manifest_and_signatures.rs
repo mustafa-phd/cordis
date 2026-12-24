@@ -5,8 +5,8 @@ use cordis_package_wasm::abi::{decode_postcard, encode_postcard};
 use cordis_package_wasm::error::WasmHostError;
 use cordis_package_wasm::manifest::{WasmConfigFieldType, WasmConfigSchema, WasmManifestLimits, WasmPluginManifest};
 use cordis_package_wasm::signature::{
-  WASM_SIGNATURE_CONTEXT, WasmSignedEnvelope, decode_wasm_envelope, encode_wasm_envelope, manifest_canonical_digest, sign_wasm_artifact_deterministic, verify_wasm_envelope,
-  verify_wasm_envelope_with_digest,
+  WASM_SIGNATURE_CONTEXT, WASM_SIGNATURE_ENVELOPE_VERSION, WasmSignedEnvelope, decode_wasm_envelope, encode_wasm_envelope, manifest_canonical_digest, sign_wasm_artifact, verify_wasm_envelope,
+  verify_wasm_envelope_with_digest_at, wasm_envelope_signing_payload,
 };
 use cordis_package_wasm::wasm_policy::{FORBIDDEN_NATIVE_EXTENSIONS, find_forbidden_native_extension, is_forbidden_native_extension, is_wasm_path};
 
@@ -68,7 +68,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let empty_store = TrustStore::new();
 
   // Basic envelope roundtrip, name binding, tamper, untrusted, trailing bytes
-  let env = sign_wasm_artifact_deterministic(kp.secret_key(), wasm, Some("demo-plugin".into()), None).unwrap();
+  let env = sign_wasm_artifact(kp.secret_key(), wasm, Some("demo-plugin".into()), None).unwrap();
   let wire = encode_wasm_envelope(&env).unwrap();
   let decoded = decode_wasm_envelope(&wire).unwrap();
   assert_eq!(decoded, env);
@@ -77,7 +77,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   assert!(
     matches!(verify_wasm_envelope(&store, wasm, &decoded, Some("other-plugin"), None), Err(WasmHostError::PluginNameMismatch { ref expected, actual: Some(ref a) }) if expected == "other-plugin" && a == "demo-plugin")
   );
-  let unnamed = sign_wasm_artifact_deterministic(kp.secret_key(), wasm, None, None).unwrap();
+  let unnamed = sign_wasm_artifact(kp.secret_key(), wasm, None, None).unwrap();
   assert!(matches!(verify_wasm_envelope(&store, wasm, &unnamed, Some("demo-plugin"), None), Err(WasmHostError::PluginNameMismatch { ref expected, actual: None }) if expected == "demo-plugin"));
   assert!(verify_wasm_envelope(&store, wasm, &unnamed, None, None).is_ok());
   assert!(matches!(verify_wasm_envelope(&store, b"\0asm\x01\x00\x00\x00tampered", &decoded, None, None), Err(WasmHostError::DigestMismatch { .. })));
@@ -103,12 +103,12 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let m2 = base_manifest(["logger", "kv"], ["evt.a", "evt.b"]);
   assert_eq!(manifest_canonical_digest(&m1), manifest_canonical_digest(&m2));
 
-  let m_env = sign_wasm_artifact_deterministic(kp.secret_key(), wasm, Some(m1.name.clone()), Some(&m1)).unwrap();
+  let m_env = sign_wasm_artifact(kp.secret_key(), wasm, Some(m1.name.clone()), Some(&m1)).unwrap();
   assert!(verify_wasm_envelope(&store, wasm, &m_env, Some(&m1.name), Some(&m1)).is_ok());
   assert!(verify_wasm_envelope(&store, wasm, &m_env, Some(&m2.name), Some(&m2)).is_ok());
-  assert_eq!(verify_wasm_envelope_with_digest(&store, digest, &m_env, Some(&m1.name), Some(&m1)).unwrap().signer_key_id, Some(kp.public_key().key_id()));
-  assert!(matches!(verify_wasm_envelope_with_digest(&store, blake3_hash(b"tampered"), &m_env, Some(&m1.name), Some(&m1)), Err(WasmHostError::DigestMismatch { .. })));
-  assert!(matches!(verify_wasm_envelope_with_digest(&empty_store, digest, &m_env, Some(&m1.name), Some(&m1)), Err(WasmHostError::UntrustedKey { .. })));
+  assert_eq!(verify_wasm_envelope_with_digest_at(&store, digest, &m_env, Some(&m1.name), Some(&m1), 1_000).unwrap().signer_key_id, Some(kp.public_key().key_id()));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&store, blake3_hash(b"tampered"), &m_env, Some(&m1.name), Some(&m1), 1_000), Err(WasmHostError::DigestMismatch { .. })));
+  assert!(matches!(verify_wasm_envelope_with_digest_at(&empty_store, digest, &m_env, Some(&m1.name), Some(&m1), 1_000), Err(WasmHostError::UntrustedKey { .. })));
 
   let mutations: Vec<fn(&mut WasmPluginManifest)> = vec![
     |m| m.name = "beta-plugin".into(),
@@ -138,7 +138,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let ma = WasmPluginManifest::new("schema-signed").with_allowed_events(["evt.a"]).with_config_schema(sa);
   let mb = WasmPluginManifest::new("schema-signed").with_allowed_events(["evt.a"]).with_config_schema(sb);
   assert_eq!(manifest_canonical_digest(&ma), manifest_canonical_digest(&mb));
-  let s_env = sign_wasm_artifact_deterministic(kp.secret_key(), wasm, Some(ma.name.clone()), Some(&ma)).unwrap();
+  let s_env = sign_wasm_artifact(kp.secret_key(), wasm, Some(ma.name.clone()), Some(&ma)).unwrap();
   verify_wasm_envelope(&store, wasm, &s_env, Some(&mb.name), Some(&mb)).unwrap();
 
   let schema_mutations: Vec<fn(&mut WasmPluginManifest)> = vec![
@@ -171,7 +171,7 @@ fn envelope_and_manifest_canonical_ml_dsa_65_signatures_enforce_integrity() {
   let mn1 = mk_nested(-0.0, false, 1);
   let mn2 = mk_nested(0.0, true, 1);
   assert_eq!(manifest_canonical_digest(&mn1), manifest_canonical_digest(&mn2));
-  let n_sig = sign_wasm_artifact_deterministic(kp.secret_key(), wasm, Some(mn1.name.clone()), Some(&mn1)).unwrap();
+  let n_sig = sign_wasm_artifact(kp.secret_key(), wasm, Some(mn1.name.clone()), Some(&mn1)).unwrap();
   verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn2.name), Some(&mn2)).unwrap();
   let mn_bad = mk_nested(0.0, false, 2);
   assert!(verify_wasm_envelope(&store, wasm, &n_sig, Some(&mn_bad.name), Some(&mn_bad)).is_err());
@@ -189,7 +189,7 @@ mod host_abi_manifest_and_profiles {
     WasmConfigField, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmManifestLimits, WasmPluginAbiVersion, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest,
     WasmPluginObserver, WasmResourceLimits, WasmResourceProfile, WasmRpcCallerContext, WasmRpcService, WasmSource, WasmTrapKind, WasmTrustPolicy, WasmWasiPolicy, WasmWasiStdioMode, decode_postcard,
     decode_wasm_envelope, encode_postcard, encode_wasm_envelope, find_wasm_sidecar_manifest, load_wasm_sidecar_manifest, manifest_canonical_digest, sign_wasm_artifact,
-    sign_wasm_artifact_deterministic_with_window, verify_wasm_envelope_at, wasm_signature_sidecar_path,
+    verify_wasm_envelope_with_digest_at, wasm_signature_sidecar_path,
   };
   use cordis_spec::ConfigValue;
   use std::collections::HashSet;
@@ -458,46 +458,50 @@ mod host_abi_manifest_and_profiles {
     assert!(loader.verify_ledger().is_ok());
   }
 
+  fn sign_with_window(
+    sk: &cordis_integrity::MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
+  ) -> super::WasmSignedEnvelope {
+    let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before, expires_at };
+    cordis_integrity::SignedEnvelope::sign_deterministic(sk, super::WASM_SIGNATURE_ENVELOPE_VERSION, body, super::wasm_envelope_signing_payload, super::WASM_SIGNATURE_CONTEXT).unwrap()
+  }
+
   #[tokio::test]
   async fn signature_validity_windows_and_trust_gated_passthrough_fallback() {
     let kp = MlDsa65Keypair::from_seed(&[0x77u8; ML_DSA_65_SEED_LEN]);
     let wasm = common::build_static_plugin_wasm(b"win-plugin", b"ok");
+    let digest = blake3_hash(&wasm);
     let store = TrustStore::new().with_key(kp.public_key().clone());
 
-    assert!(matches!(
-      sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(2_000), Some(1_000)),
-      Err(WasmHostError::InvalidSignatureEnvelope { .. })
-    ));
-    let env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(1_000), Some(2_000)).unwrap();
+    let env = sign_with_window(kp.secret_key(), &wasm, Some("win-plugin".into()), None, Some(1_000), Some(2_000));
     assert_eq!(decode_wasm_envelope(&encode_wasm_envelope(&env).unwrap()).unwrap(), env);
     for t in [1_000, 1_500, 2_000] {
-      verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, t).unwrap();
+      verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-plugin"), None, t).unwrap();
     }
-    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
-    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &env, Some("win-plugin"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-plugin"), None, 999), Err(WasmHostError::SignatureNotYetValid { not_before: 1_000, now: 999, .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &env, Some("win-plugin"), None, 2_001), Err(WasmHostError::SignatureExpired { expires_at: 2_000, now: 2_001, .. })));
 
     let mut w_store = TrustStore::new();
     w_store.insert_with_window(kp.public_key().clone(), Some(1_200), Some(1_800)).unwrap();
-    verify_wasm_envelope_at(&w_store, &wasm, &env, Some("win-plugin"), None, 1_500).unwrap();
-    assert!(matches!(verify_wasm_envelope_at(&w_store, &wasm, &env, Some("win-plugin"), None, 1_199), Err(WasmHostError::SignatureNotYetValid { not_before: 1_200, .. })));
-    assert!(matches!(verify_wasm_envelope_at(&w_store, &wasm, &env, Some("win-plugin"), None, 1_801), Err(WasmHostError::SignatureExpired { expires_at: 1_800, .. })));
+    verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_500).unwrap();
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_199), Err(WasmHostError::SignatureNotYetValid { not_before: 1_200, .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&w_store, digest, &env, Some("win-plugin"), None, 1_801), Err(WasmHostError::SignatureExpired { expires_at: 1_800, .. })));
 
     let mut t_exp = env.clone();
     t_exp.body.expires_at = Some(9_999);
-    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &t_exp, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &t_exp, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
     let mut t_nb = env.clone();
     t_nb.body.not_before = Some(500);
-    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &t_nb, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &t_nb, Some("win-plugin"), None, 1_500), Err(WasmHostError::InvalidSignature { .. })));
     let mut t_inv = env.clone();
     t_inv.body.not_before = Some(3_000);
     t_inv.body.expires_at = Some(2_000);
     assert!(matches!(decode_wasm_envelope(&encode_wasm_envelope(&t_inv).unwrap()), Err(WasmHostError::InvalidSignatureEnvelope { ref reason }) if reason.contains("inverted")));
-    assert!(matches!(verify_wasm_envelope_at(&store, &wasm, &t_inv, Some("win-plugin"), None, 2_500), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
+    assert!(matches!(verify_wasm_envelope_with_digest_at(&store, digest, &t_inv, Some("win-plugin"), None, 2_500), Err(WasmHostError::InvalidSignatureEnvelope { .. })));
 
     let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_store(store);
     let future_ts = u64::MAX - 10;
-    let exp_env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("exp".into()), None, Some(1), Some(2)).unwrap();
-    let fut_env = sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some("fut".into()), None, Some(future_ts), None).unwrap();
+    let exp_env = sign_with_window(kp.secret_key(), &wasm, Some("exp".into()), None, Some(1), Some(2));
+    let fut_env = sign_with_window(kp.secret_key(), &wasm, Some("fut".into()), None, Some(future_ts), None);
     assert!(matches!(compile_bytes(&loader, "exp", wasm.clone(), opts_envelope(exp_env)).await, Err(WasmHostError::SignatureExpired { expires_at: 2, .. })));
     assert!(matches!(compile_bytes(&loader, "fut", wasm.clone(), opts_envelope(fut_env)).await, Err(WasmHostError::SignatureNotYetValid { not_before, .. }) if not_before == future_ts));
     assert!(loader.ledger_len() >= 2);
@@ -514,7 +518,7 @@ mod host_abi_manifest_and_profiles {
     };
     let active_pt = pt_loader(TrustStore::new().with_key(kp.public_key().clone()));
     for (nb, exp, is_exp) in [(Some(1), Some(2), true), (Some(future_ts), None, false)] {
-      let m = base_m.clone().with_signature(sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some(base_m.name.clone()), Some(&base_m), nb, exp).unwrap());
+      let m = base_m.clone().with_signature(sign_with_window(kp.secret_key(), &wasm, Some(base_m.name.clone()), Some(&base_m), nb, exp));
       let inj = active_pt.resolve_manifest_inject(&m);
       assert!(inj.contains("safe") && !inj.contains("privileged"));
       let err = compile_bytes(&active_pt, &base_m.name, wasm.clone(), opts_manifest(m)).await.err().unwrap();
@@ -524,7 +528,7 @@ mod host_abi_manifest_and_profiles {
         matches!(err, WasmHostError::SignatureNotYetValid { not_before, .. } if not_before == future_ts)
       });
     }
-    let valid_m = base_m.clone().with_signature(sign_wasm_artifact_deterministic_with_window(kp.secret_key(), &wasm, Some(base_m.name.clone()), Some(&base_m), None, None).unwrap());
+    let valid_m = base_m.clone().with_signature(sign_with_window(kp.secret_key(), &wasm, Some(base_m.name.clone()), Some(&base_m), None, None));
     for (nb, exp, is_exp) in [(Some(1), Some(2), true), (Some(future_ts), None, false)] {
       let mut ts = TrustStore::new();
       ts.insert_with_window(kp.public_key().clone(), nb, exp).unwrap();

@@ -18,6 +18,7 @@ use cordis_package_sdk::services::kv::{
 };
 use cordis_package_sdk::services::logger::{HostLogLevel, LogEntry, LogLevel};
 use cordis_package_sdk::services::server::{HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamRouteResponse, POSTCARD_CONTENT_TYPE};
+#[cfg(feature = "ssr")]
 use cordis_package_sdk::services::ssr::{DEFAULT_MAX_JSON_DEPTH, FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode, TemplateValue};
 use cordis_package_sdk::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
 use cordis_package_sdk::{
@@ -240,10 +241,8 @@ fn http_builders_envelopes_headers_and_bounds() {
 
   #[cfg(feature = "runtime")]
   {
+    use cordis_package_sdk::HttpResponseStream;
     use cordis_package_sdk::services::http::HttpStreamOpenResponse;
-    use cordis_package_sdk::{HttpResponseStream, HttpStreamBody};
-    let body = HttpStreamBody::sse().set_header("Content-Type", "application/x-ndjson").remove_header("Cache-Control");
-    assert_eq!(body.headers, vec![("Content-Type".into(), "application/x-ndjson".into())]);
     let mut stream =
       HttpResponseStream::from_open_response(HttpStreamOpenResponse { stream_id: 99, status: 200, headers: vec![("Set-Cookie".into(), "c1=1".into()), ("set-cookie".into(), "c2=2".into())] });
     assert_eq!(stream.header_values("set-cookie").collect::<Vec<_>>(), vec!["c1=1", "c2=2"]);
@@ -329,36 +328,39 @@ fn wire_dtos_log_levels_and_ssr_head_elements_round_trip() {
   }
 
   // SSR fragments, TemplateValue, all 7 HeadElement discriminants + iterative drop of deep HtmlNode.
-  assert_rt(&FragmentRequest { slot_id: 1, plugin: "p".into(), fragment: "f".into(), path: "/".into(), props: vec![1, 2] });
-  assert_rt(&FragmentResponse {
-    slot_id: 1,
-    head: vec![HeadElement::Meta { name: "x".into(), content: "y".into() }],
-    body: FragmentBody::Nodes(vec![HtmlNode::element("div").attr("id", "main").child("hi")]),
-  });
-  let tpl = TemplateValue::Map(BTreeMap::from([("ok".into(), TemplateValue::from(true)), ("items".into(), TemplateValue::List(vec![TemplateValue::from(1i64), TemplateValue::from("a")]))]));
-  assert_eq!(TemplateValue::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
-  assert!(tpl.is_truthy() && tpl.type_name() == "map" && tpl.to_json_string() == r#"{"items":[1,"a"],"ok":true}"# && tpl.alloc_weight_capped(100) > 0 && DEFAULT_MAX_JSON_DEPTH == 128);
+  #[cfg(feature = "ssr")]
+  {
+    assert_rt(&FragmentRequest { slot_id: 1, plugin: "p".into(), fragment: "f".into(), path: "/".into(), props: vec![1, 2] });
+    assert_rt(&FragmentResponse {
+      slot_id: 1,
+      head: vec![HeadElement::Meta { name: "x".into(), content: "y".into() }],
+      body: FragmentBody::Nodes(vec![HtmlNode::element("div").attr("id", "main").child("hi")]),
+    });
+    let tpl = TemplateValue::Map(BTreeMap::from([("ok".into(), TemplateValue::from(true)), ("items".into(), TemplateValue::List(vec![TemplateValue::from(1i64), TemplateValue::from("a")]))]));
+    assert_eq!(TemplateValue::from_postcard(&tpl.to_postcard().unwrap()).unwrap(), tpl);
+    assert!(tpl.is_truthy() && tpl.type_name() == "map" && tpl.to_json_string() == r#"{"items":[1,"a"],"ok":true}"# && tpl.alloc_weight_capped(100) > 0 && DEFAULT_MAX_JSON_DEPTH == 128);
 
-  for (disc, el, expected_len) in [
-    (0u8, HeadElement::Meta { name: "description".into(), content: "cordis".into() }, 17usize),
-    (1, HeadElement::Link { rel: "stylesheet".into(), href: "/app.css".into() }, 18),
-    (2, HeadElement::Style("body{margin:0}".into()), 14),
-    (3, HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis".into() }, 14),
-    (4, HeadElement::Charset("utf-8".into()), 5),
-    (5, HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "30".into() }, 9),
-    (6, HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }, 24),
-  ] {
-    assert_eq!(el.byte_len(), expected_len);
-    let encoded = encode(&el).unwrap();
-    assert_eq!(encoded[0], disc);
-    assert_eq!(decode::<HeadElement>(&encoded).unwrap(), el);
+    for (disc, el, expected_len) in [
+      (0u8, HeadElement::Meta { name: "description".into(), content: "cordis".into() }, 17usize),
+      (1, HeadElement::Link { rel: "stylesheet".into(), href: "/app.css".into() }, 18),
+      (2, HeadElement::Style("body{margin:0}".into()), 14),
+      (3, HeadElement::PropertyMeta { property: "og:title".into(), content: "Cordis".into() }, 14),
+      (4, HeadElement::Charset("utf-8".into()), 5),
+      (5, HeadElement::HttpEquiv { http_equiv: "refresh".into(), content: "30".into() }, 9),
+      (6, HeadElement::Preload { href: "/font.woff2".into(), as_type: "font".into(), crossorigin: Some("anonymous".into()) }, 24),
+    ] {
+      assert_eq!(el.byte_len(), expected_len);
+      let encoded = encode(&el).unwrap();
+      assert_eq!(encoded[0], disc);
+      assert_eq!(decode::<HeadElement>(&encoded).unwrap(), el);
+    }
+    assert_eq!(HeadElement::Preload { href: "/hero.png".into(), as_type: "image".into(), crossorigin: None }.byte_len(), 14);
+    let mut node = HtmlNode::text("leaf");
+    for _ in 0..50_000 {
+      node = HtmlNode::element("div").child(node);
+    }
+    drop(node);
   }
-  assert_eq!(HeadElement::Preload { href: "/hero.png".into(), as_type: "image".into(), crossorigin: None }.byte_len(), 14);
-  let mut node = HtmlNode::text("leaf");
-  for _ in 0..50_000 {
-    node = HtmlNode::element("div").child(node);
-  }
-  drop(node);
 }
 
 #[test]

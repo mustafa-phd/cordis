@@ -15,8 +15,6 @@ macro_rules! opt_builders {
 
 #[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
 pub mod bridges;
-#[cfg(all(feature = "bridges", not(target_arch = "wasm32")))]
-pub use bridges::{FileKvBackend, KvBackend, KvRouter, kv_rpc_service_with_backend};
 pub mod wire;
 #[cfg(not(feature = "host"))]
 pub use wire::HostLogLevel;
@@ -48,8 +46,8 @@ pub mod host {
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmInstancePin, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot,
-    WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSource, validate_fs_root, validate_wasm_component_header,
+    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmInstanceAffinity, WasmInstancePin, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot,
+    WasmPluginObserver, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]
@@ -462,7 +460,6 @@ pub mod limits {
   mod native {
     use super::WasmResourceProfile;
     use crate::error::WasmHostError;
-    use std::path::PathBuf;
     use std::time::Duration;
     use wasmtime::{StoreLimits, StoreLimitsBuilder};
 
@@ -503,45 +500,6 @@ pub mod limits {
     pub const DEFAULT_STANDARD_MAX_HOST_CALLS: u32 = 1_024;
     pub const DEFAULT_POLYGLOT_MAX_HOST_CALLS: u32 = 4_096;
     pub const DEFAULT_HOST_CALL_FUEL_COST: u64 = 1_000;
-    pub const DEFAULT_DISK_CACHE_CLEANUP_INTERVAL: Duration = Duration::from_secs(3600);
-    pub const DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT: u64 = 512 * 1024 * 1024;
-
-    #[derive(Debug, Clone, PartialEq, Eq)]
-    pub struct WasmDiskCacheConfig {
-      pub enabled: bool,
-      pub directory: Option<PathBuf>,
-      pub cleanup_interval: Option<Duration>,
-      pub files_total_size_soft_limit: Option<u64>,
-      pub fallback_to_memory: bool,
-    }
-    impl Default for WasmDiskCacheConfig {
-      fn default() -> Self {
-        Self {
-          enabled: true,
-          directory: None,
-          cleanup_interval: Some(DEFAULT_DISK_CACHE_CLEANUP_INTERVAL),
-          files_total_size_soft_limit: Some(DEFAULT_DISK_CACHE_FILES_TOTAL_SIZE_SOFT_LIMIT),
-          fallback_to_memory: true,
-        }
-      }
-    }
-    impl WasmDiskCacheConfig {
-      pub fn new() -> Self {
-        Self::default()
-      }
-      pub fn disabled() -> Self {
-        Self { enabled: false, ..Self::default() }
-      }
-      pub fn with_directory(d: impl Into<PathBuf>) -> Self {
-        Self { directory: Some(d.into()), ..Self::default() }
-      }
-      opt_builders! {
-        directory(d: impl Into<PathBuf>) => directory = Some(d.into());
-        cleanup_interval(i: Duration) => cleanup_interval = Some(i);
-        files_total_size_soft_limit(b: u64) => files_total_size_soft_limit = Some(b);
-        fallback_to_memory(f: bool) => fallback_to_memory = f;
-      }
-    }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct WasmResourceLimits {
@@ -596,7 +554,6 @@ pub mod limits {
       pub max_invocations_per_instance: Option<u64>,
       pub max_idle_memory_bytes: Option<usize>,
       pub idle_ttl: Option<Duration>,
-      pub disk_cache: Option<WasmDiskCacheConfig>,
     }
     impl Default for WasmResourceLimits {
       fn default() -> Self {
@@ -664,7 +621,6 @@ pub mod limits {
           max_invocations_per_instance: None,
           max_idle_memory_bytes: None,
           idle_ttl: None,
-          disk_cache: None,
         }
       }
       pub const fn effective_init_fuel(&self) -> Option<u64> {
@@ -674,17 +630,15 @@ pub mod limits {
         }
       }
       pub fn validate(&self) -> Result<(), WasmHostError> {
-        if self.epoch_tick_interval == Some(Duration::ZERO) {
-          return Err(WasmHostError::InvalidManifest("epoch_tick_interval must be greater than zero".into()));
-        }
-        if self.max_invocations_per_instance == Some(0) {
-          return Err(WasmHostError::InvalidManifest("max_invocations_per_instance must be greater than zero".into()));
-        }
-        if self.max_idle_memory_bytes == Some(0) {
-          return Err(WasmHostError::InvalidManifest("max_idle_memory_bytes must be greater than zero".into()));
-        }
-        if self.idle_ttl == Some(Duration::ZERO) {
-          return Err(WasmHostError::InvalidManifest("idle_ttl must be greater than zero".into()));
+        for (bad, name) in [
+          (self.epoch_tick_interval == Some(Duration::ZERO), "epoch_tick_interval"),
+          (self.max_invocations_per_instance == Some(0), "max_invocations_per_instance"),
+          (self.max_idle_memory_bytes == Some(0), "max_idle_memory_bytes"),
+          (self.idle_ttl == Some(Duration::ZERO), "idle_ttl"),
+        ] {
+          if bad {
+            return Err(WasmHostError::InvalidManifest(format!("{name} must be greater than zero")));
+          }
         }
         Ok(())
       }
@@ -709,7 +663,7 @@ pub mod limits {
         macro_rules! cf {
           (min $($f:ident),+ $(,)?) => { $(o.$f = self.$f.min(c.$f);)+ };
           (and $($f:ident),+ $(,)?) => { $(o.$f = self.$f && c.$f;)+ };
-          (opt_min $($f:ident),+ $(,)?) => { $(o.$f = clamp_opt_min(self.$f, c.$f);)+ };
+          (opt_min $($f:ident),+ $(,)?) => { $(o.$f = clamp_opt(self.$f, c.$f, Ord::min);)+ };
         }
         cf!(
           min
@@ -723,9 +677,9 @@ pub mod limits {
         o.min_idle_instances = o.min_idle_instances.min(warm_cap);
         cf!(and wasi_allow_stdout, wasi_allow_stderr, wasi_allow_env, wasi_allow_args, wasi_allow_wall_clock, wasi_allow_monotonic_clock);
         o.min_timer_interval_ms = self.min_timer_interval_ms.max(c.min_timer_interval_ms);
-        o.init_fuel = clamp_opt_min(self.effective_init_fuel(), c.effective_init_fuel());
+        o.init_fuel = clamp_opt(self.effective_init_fuel(), c.effective_init_fuel(), Ord::min);
         cf!(opt_min initial_fuel, dispose_fuel, epoch_deadline, max_call_duration, fuel_async_yield_interval, max_host_calls, max_invocations_per_instance, max_idle_memory_bytes, idle_ttl);
-        o.host_call_fuel_cost = clamp_opt_max(self.host_call_fuel_cost, c.host_call_fuel_cost);
+        o.host_call_fuel_cost = clamp_opt(self.host_call_fuel_cost, c.host_call_fuel_cost, Ord::max);
         o
       }
       pub fn apply_manifest_limits(&self, o: &crate::manifest::WasmManifestLimits) -> Result<Self, WasmHostError> {
@@ -755,15 +709,9 @@ pub mod limits {
         Ok(m.clamp_to(self))
       }
     }
-    fn clamp_opt_min<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
+    fn clamp_opt<T: Ord>(a: Option<T>, b: Option<T>, f: fn(T, T) -> T) -> Option<T> {
       match (a, b) {
-        (Some(x), Some(y)) => Some(x.min(y)),
-        (x, y) => x.or(y),
-      }
-    }
-    fn clamp_opt_max<T: Ord>(a: Option<T>, b: Option<T>) -> Option<T> {
-      match (a, b) {
-        (Some(x), Some(y)) => Some(x.max(y)),
+        (Some(x), Some(y)) => Some(f(x, y)),
         (x, y) => x.or(y),
       }
     }
@@ -997,16 +945,14 @@ pub mod manifest {
   }
 
   fn preopen_host_paths_match(a: &str, b: &str) -> bool {
-    if a == b {
-      return true;
-    }
     #[cfg(not(target_arch = "wasm32"))]
     {
-      if let (Ok(ca), Ok(cb)) = (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
-        return ca == cb;
-      }
+      a == b || matches!((std::fs::canonicalize(a), std::fs::canonicalize(b)), (Ok(ca), Ok(cb)) if ca == cb)
     }
-    false
+    #[cfg(target_arch = "wasm32")]
+    {
+      a == b
+    }
   }
 
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1459,7 +1405,9 @@ pub mod manifest {
   pub mod signature {
     use super::{WasmManifestLimits, WasmPluginManifest, WasmWasiPolicy};
     use crate::error::WasmHostError;
-    use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, MlDsa65SecretKey, blake3_hash, sidecar_path_for};
+    #[cfg(not(target_arch = "wasm32"))]
+    use cordis_integrity::MlDsa65SecretKey;
+    use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, sidecar_path_for};
     pub use cordis_integrity::{SignedEnvelope, TrustStore};
     use cordis_spec::ConfigValue;
     use serde::{Deserialize, Serialize};
@@ -1505,27 +1453,10 @@ pub mod manifest {
 
     pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
 
-    struct Blake3Flavor<'a>(&'a mut Blake3Hasher);
-
-    impl postcard::ser_flavors::Flavor for Blake3Flavor<'_> {
-      type Output = ();
-      fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
-        self.0.update(&[data]);
-        Ok(())
-      }
-      fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
-        self.0.update(data);
-        Ok(())
-      }
-      fn finalize(self) -> Result<Self::Output, postcard::Error> {
-        Ok(())
-      }
-    }
-
     fn hash_canonical_postcard<T: Serialize>(domain: &[u8], value: &T) -> Blake3Hash {
       let mut h = Blake3Hasher::new();
       h.update(domain);
-      let _ = postcard::serialize_with_flavor(value, Blake3Flavor(&mut h));
+      let _ = h.update_postcard(value);
       h.finalize()
     }
 
@@ -1632,34 +1563,14 @@ pub mod manifest {
       }
       #[cfg(target_arch = "wasm32")]
       {
-        Err(sig_err("system clock is unavailable on wasm32; pass an explicit timestamp via verify_wasm_envelope_at or verify_wasm_envelope_with_digest_at"))
+        Err(sig_err("system clock is unavailable on wasm32; pass an explicit timestamp via verify_wasm_envelope_with_digest_at"))
       }
     }
 
-    fn sign_artifact_core(
-      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>, det: bool,
-    ) -> Result<WasmSignedEnvelope, WasmHostError> {
-      validate_validity_window(not_before, expires_at)?;
-      let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before, expires_at };
-      SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, det).map_err(sig_err)
-    }
-
-    macro_rules! sign_wrappers {
-      ($($(#[$meta:meta])* $name:ident ($($extra:ident: $ty:ty),*) => ($nb:expr, $exp:expr, $det:expr);)+) => {
-        $(
-          $(#[$meta])*
-          pub fn $name(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest> $(, $extra: $ty)*) -> Result<WasmSignedEnvelope, WasmHostError> {
-            sign_artifact_core(sk, wasm, plugin_name, manifest, $nb, $exp, $det)
-          }
-        )+
-      };
-    }
-
-    sign_wrappers! {
-      #[cfg(not(target_arch = "wasm32"))]
-      sign_wasm_artifact() => (None, None, false);
-      sign_wasm_artifact_deterministic() => (None, None, true);
-      sign_wasm_artifact_deterministic_with_window(not_before: Option<u64>, expires_at: Option<u64>) => (not_before, expires_at, true);
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
+      let body = WasmArtifactSignatureBody { artifact_digest: blake3_hash(wasm), plugin_name, manifest_digest: manifest.map(manifest_canonical_digest), not_before: None, expires_at: None };
+      SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, false).map_err(sig_err)
     }
 
     pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> {
@@ -1682,13 +1593,8 @@ pub mod manifest {
       verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, current_unix_secs()?)
     }
 
-    pub fn verify_wasm_envelope_at(
-      store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>, now_unix_secs: u64,
-    ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-      verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, now_unix_secs)
-    }
-
-    pub fn verify_wasm_envelope_with_digest(
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn verify_wasm_envelope_with_digest(
       store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
       verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
@@ -1737,10 +1643,6 @@ pub mod manifest {
         }
       }
       Ok(VerifiedWasmArtifact { digest: actual, signer_key_id: Some(env.key_id) })
-    }
-
-    pub fn blake3_hex(data: &[u8]) -> String {
-      blake3_hash(data).to_hex()
     }
   }
 }

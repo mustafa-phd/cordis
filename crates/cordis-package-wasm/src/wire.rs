@@ -487,7 +487,17 @@ pub mod services {
     use core::str::Utf8Error;
     use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
-    pub use cordis_ssr::{is_valid_http_field_value, is_valid_http_token};
+    /// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+    #[inline]
+    pub fn is_valid_http_token(s: &str) -> bool {
+      !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+    }
+
+    /// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
+    #[inline]
+    pub fn is_valid_http_field_value(value: &str) -> bool {
+      value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+    }
 
     /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
     #[inline]
@@ -507,6 +517,28 @@ pub mod services {
         }
       }
       Ok(())
+    }
+
+    pub fn push_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
+      headers.push((name.into(), value.into()));
+    }
+
+    pub fn set_http_header(headers: &mut Vec<(String, String)>, name: impl Into<String>, value: impl Into<String>) {
+      let name = name.into();
+      headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
+      headers.push((name, value.into()));
+    }
+
+    pub fn remove_http_header(headers: &mut Vec<(String, String)>, name: &str) {
+      headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+    }
+
+    pub fn find_http_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str> {
+      headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+    }
+
+    pub fn http_header_values<'a>(headers: &'a [(String, String)], name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+      headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
     }
 
     wire_dto! {
@@ -549,17 +581,15 @@ pub mod services {
           Self::new("HEAD", url)
         }
         pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-          self.headers.push((name.into(), value.into()));
+          push_http_header(&mut self.headers, name, value);
           self
         }
         pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-          let name = name.into();
-          self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-          self.headers.push((name, value.into()));
+          set_http_header(&mut self.headers, name, value);
           self
         }
         pub fn remove_header(mut self, name: &str) -> Self {
-          self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
+          remove_http_header(&mut self.headers, name);
           self
         }
         pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self {
@@ -615,10 +645,10 @@ pub mod services {
         self.status >= 500 && self.status < 600
       }
       pub fn header(&self, name: &str) -> Option<&str> {
-        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        find_http_header(&self.headers, name)
       }
       pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+        http_header_values(&self.headers, name)
       }
       pub fn text(&self) -> Result<&str, Utf8Error> {
         core::str::from_utf8(&self.body)
@@ -686,17 +716,9 @@ pub mod services {
       ($($ty:ty),+ $(,)?) => {
         $(impl $ty {
           pub fn status(mut self, status: u16) -> Self { self.status = status; self }
-          pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { self.headers.push((name.into(), value.into())); self }
-          pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-            let name = name.into();
-            self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(&name));
-            self.headers.push((name, value.into()));
-            self
-          }
-          pub fn remove_header(mut self, name: &str) -> Self {
-            self.headers.retain(|(k, _)| !k.eq_ignore_ascii_case(name));
-            self
-          }
+          pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { super::http::push_http_header(&mut self.headers, name, value); self }
+          pub fn set_header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self { super::http::set_http_header(&mut self.headers, name, value); self }
+          pub fn remove_header(mut self, name: &str) -> Self { super::http::remove_http_header(&mut self.headers, name); self }
           #[inline]
           pub fn validate_headers(&self) -> Result<(), &'static str> {
             if !super::http::is_valid_http_header_value(&self.status_text) {
@@ -712,10 +734,10 @@ pub mod services {
       ($($ty:ty),+ $(,)?) => {
         $(impl $ty {
           pub fn header(&self, name: &str) -> Option<&str> {
-            self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+            super::http::find_http_header(&self.headers, name)
           }
           pub fn header_values<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-            self.headers.iter().filter(move |(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+            super::http::http_header_values(&self.headers, name)
           }
           pub fn query_param(&self, name: &str) -> Option<&str> {
             self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
@@ -830,6 +852,7 @@ pub mod services {
     pub type HttpRequestBodyCloseResponse = super::http::HttpStreamCloseResponse;
   }
 
+  #[cfg(feature = "ssr")]
   pub mod ssr {
     use alloc::string::String;
     use alloc::vec::Vec;

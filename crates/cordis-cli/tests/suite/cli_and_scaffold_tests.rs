@@ -299,7 +299,7 @@ mod cli_and_cwd {
   fn subprocess_cwd_exit_codes_quiet_color_and_keygen_scaffold_flags() {
     let dir = TempDir::new("cli-globals");
     let d = dir.path().to_str().unwrap();
-    std::fs::write(dir.path().join("cordis.yml"), "plugins: []\n").unwrap();
+    dir.write_file("cordis.yml", "plugins: []\n");
 
     // -C before and after subcommand, nonexistent dir, init --dry-run
     for args in [&["-C", d, "check"][..], &["check", "-C", d]] {
@@ -480,22 +480,22 @@ mod cli_and_cwd {
     use std::time::Duration;
 
     use cordis_cli::builder::{BuildRunOptions, DevWatchEvent, diff_plugin_specs, reload_dev_specs_on_watch_batch, run_dev_with_shutdown_and_cli_env_and_output};
+    use cordis_cli::load_cli_env_for_config;
     use cordis_cli::runtime::worker::WatchDebouncer;
     use cordis_cli::runtime::worker::debouncer::next_debounced_batch;
-    use cordis_cli::{EnvLoadOptions, load_cli_env_for_config};
     use tokio::sync::mpsc;
 
     // 1. Watch channel overflow triggers config reload & spec diffing
     let dir = TempDir::new("dev-overflow-reload");
-    std::fs::create_dir_all(dir.path().join("plug-a")).unwrap();
-    std::fs::create_dir_all(dir.path().join("plug-b")).unwrap();
+    dir.create_dir("plug-a");
+    dir.create_dir("plug-b");
     let cfg = dir.path().join("cordis.yml");
     let p_a = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"true\"]\n";
     let p_a_mod = "  - id: plug-a\n    name: ./dist/plug-a.wasm\n    source: ./plug-a\n    build: [\"sh\", \"-c\", \"echo modified\"]\n";
     let p_b = "  - id: plug-b\n    name: ./dist/plug-b.wasm\n    source: ./plug-b\n    build: [\"sh\", \"-c\", \"true\"]\n";
     std::fs::write(&cfg, format!("plugins:\n{p_a}")).unwrap();
 
-    let (env_opts, env_map, build_opts) = (EnvLoadOptions { no_env: true, ..Default::default() }, BTreeMap::new(), BuildRunOptions::default());
+    let (env_opts, env_map, build_opts) = (crate::common::no_env_opts(), BTreeMap::new(), BuildRunOptions::default());
     let cfg_s = cfg.to_str().unwrap();
     assert!(reload_dev_specs_on_watch_batch(&[DevWatchEvent::Plugin("plug-a".into())], false, cfg_s, &build_opts, &env_opts, &env_map, &[], &[]).await.is_none());
 
@@ -543,7 +543,7 @@ mod cli_and_cwd {
         dev_opts.config.watch = true;
         dev_opts.config.env.env_files = vec!["../escape.env".into()];
         dev_opts.config.env.no_env = false;
-        let env = load_cli_env_for_config(&dev_opts.config.path, &EnvLoadOptions { no_env: true, ..Default::default() }).unwrap();
+        let env = load_cli_env_for_config(&dev_opts.config.path, &crate::common::no_env_opts()).unwrap();
         assert_eq!(run_dev_with_shutdown_and_cli_env_and_output(*dev_opts, &env, globals.output_options(), std::future::ready(())).await.unwrap(), 0);
         std::fs::read_to_string(&log_path).unwrap_or_default()
       }
@@ -559,7 +559,7 @@ mod cli_and_cwd {
 
     use cordis_cli::cli::{InfoOptions, ManifestAction};
     use cordis_cli::runtime::diagnostics::{DependencyGraphSnapshot, collect_info, export_config_json_schema, run_check_with_env_and_overrides};
-    use cordis_cli::{ConfigOutput, EnvLoadOptions, GraphFormat, format_dependency_graph, run_manifest};
+    use cordis_cli::{ConfigOutput, GraphFormat, format_dependency_graph, run_manifest};
 
     use crate::common::TempDir;
 
@@ -568,7 +568,7 @@ mod cli_and_cwd {
       // 1. Check resolves overlays & env without --config overrides and fails on bad overlay
       let dir = TempDir::new("check-overlay");
       let (cfg, overlay) = (dir.path().join("cordis.yml"), dir.path().join("cordis.development.yml"));
-      let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+      let env_opts = crate::common::no_env_opts();
       std::fs::write(&cfg, "plugins:\n  - id: srv\n    name: \"@cordisjs/server\"\n    config:\n      port: 3000\n").unwrap();
       std::fs::write(&overlay, "plugins:\n  - id: srv\n    config:\n      host: \"${REQUIRED_HOST:?missing host}\"\n").unwrap();
 
@@ -633,7 +633,7 @@ mod cli_and_cwd {
       let dir = TempDir::new("build-dotenv");
       let plugin_dir = dir.path().join("my-plugin");
       std::fs::create_dir_all(&plugin_dir).unwrap();
-      std::fs::write(dir.path().join(".env"), "BUILD_MARKER_FROM_DOTENV=hello-from-dotenv\n").unwrap();
+      dir.write_file(".env", "BUILD_MARKER_FROM_DOTENV=hello-from-dotenv\n");
 
       let (script, captured, out_wasm) = (plugin_dir.join("build.sh"), dir.path().join("captured-env.txt"), dir.path().join("dist/my-plugin.wasm"));
       std::fs::write(

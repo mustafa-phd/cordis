@@ -478,7 +478,7 @@ mod parser {
       ("REF_NONEMPTY_BEFORE", "from_proc"),
       ("REF_NONEMPTY_AFTER", "from_proc"),
       ("REF_EMPTY_BEFORE", "fallback"),
-      ("REF_EMPTY_AFTER", "from_file"),
+      ("REF_EMPTY_AFTER", "fallback"),
       ("PROC_EMPTY_CD", "def"),
       ("PROC_EMPTY_D", ""),
       ("PROC_EMPTY_CP", ""),
@@ -486,6 +486,43 @@ mod parser {
     ] {
       assert_eq!(get(&proc, k), Some(exp), "key={k}");
     }
+  }
+
+  #[test]
+  fn expand_env_empty_process_env_shadows_dotenv_regardless_of_key_order() {
+    let penv = BTreeMap::from([("CLEARED".into(), String::new())]);
+    let cleared_first = expand_env(
+      &pairs(&[
+        ("CLEARED", "secret-default"),
+        ("DIRECT_BRACED", "${CLEARED}"),
+        ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
+        ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
+        ("FALLBACK_DASH", "${CLEARED-fallback}"),
+        ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
+        ("ALT_PLUS", "${CLEARED+alt}"),
+      ]),
+      &penv,
+    );
+    let cleared_last = expand_env(
+      &pairs(&[
+        ("DIRECT_BRACED", "${CLEARED}"),
+        ("DIRECT_UNBRACED", "pre:$CLEARED:post"),
+        ("FALLBACK_COLON_DASH", "${CLEARED:-fallback}"),
+        ("FALLBACK_DASH", "${CLEARED-fallback}"),
+        ("ALT_COLON_PLUS", "${CLEARED:+alt}"),
+        ("ALT_PLUS", "${CLEARED+alt}"),
+        ("CLEARED", "secret-default"),
+      ]),
+      &penv,
+    );
+    for (label, expanded) in [("cleared_first", &cleared_first), ("cleared_last", &cleared_last)] {
+      for (k, exp) in
+        [("CLEARED", ""), ("DIRECT_BRACED", ""), ("DIRECT_UNBRACED", "pre::post"), ("FALLBACK_COLON_DASH", "fallback"), ("FALLBACK_DASH", ""), ("ALT_COLON_PLUS", ""), ("ALT_PLUS", "alt")]
+      {
+        assert_eq!(get(expanded, k), Some(exp), "{label}: key={k}");
+      }
+    }
+    assert_eq!(cleared_first, cleared_last);
   }
 
   #[test]
@@ -733,7 +770,7 @@ mod cli_loader {
     assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
     assert_eq!(ok_res.loaded.env.get("CORDIS_OVERRIDE"), Some("from_proc"));
 
-    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions { no_env: true, ..Default::default() }, &penv).unwrap();
+    let disabled = loader::load_cli_env_for_config_with_process_env(&cfg_str, &crate::common::no_env_opts(), &penv).unwrap();
     assert!(disabled.disabled);
     assert!(disabled.loaded.file_keys.is_empty());
     assert_eq!(disabled.loaded.env.get("APP_MODE"), None);
@@ -1467,7 +1504,7 @@ mod polyglot_security {
     {
       let dir = TempDir::new("sec");
       write_minimal_crate(dir.path(), "plug", "");
-      std::fs::create_dir_all(dir.path().join(".cargo")).unwrap();
+      dir.create_dir(".cargo");
       std::os::unix::fs::symlink("/nonexistent/config.toml", dir.path().join(".cargo/config.toml")).unwrap();
       let err = validate_rust_plugin_source(dir.path(), "plug").expect_err("must reject symlinked .cargo/config.toml");
       assert!(matches!(err, BuildError::Policy(_)), "got {err:?}");
@@ -1508,7 +1545,7 @@ mod polyglot_security {
       let dir = TempDir::new("sec");
       write_minimal_crate(dir.path(), "root_pkg", root_extra);
       write_minimal_crate(&dir.path().join("h"), "h", "");
-      std::fs::write(dir.path().join("h/build.rs"), "fn main() {}\n").unwrap();
+      dir.write_file("h/build.rs", "fn main() {}\n");
       let err = validate_rust_plugin_source(dir.path(), label).expect_err("must reject path dep with build.rs");
       assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
     }
@@ -1521,8 +1558,8 @@ mod polyglot_security {
       write_minimal_crate(dir.path(), "root_pkg", "[dependencies]\nh = { path = \"h\" }\n");
       write_minimal_crate(&dir.path().join("h"), "h", dep_extra);
       if add_cargo_cfg {
-        std::fs::create_dir_all(dir.path().join("h/.cargo")).unwrap();
-        std::fs::write(dir.path().join("h/.cargo/config.toml"), "[env]\nA=\"1\"\n").unwrap();
+        dir.create_dir("h/.cargo");
+        dir.write_file("h/.cargo/config.toml", "[env]\nA=\"1\"\n");
       }
       let err = validate_rust_plugin_source(dir.path(), label).expect_err("must reject dangerous path dep");
       assert!(matches!(err, BuildError::Policy(_)), "{label}: got {err:?}");
@@ -1965,7 +2002,7 @@ mod polyglot_security {
   fn cargo_gate_allows_safe_workspace_parent_path_deps_and_rejects_escapes_or_unsafe_deps() {
     // 1. Safe workspace-internal parent path dependency (../../shared) is allowed.
     let ws = TempDir::new("ws-safe");
-    std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n").unwrap();
+    ws.write_file("Cargo.toml", "[workspace]\nresolver = \"3\"\nmembers = [\"plugins/*\", \"shared\"]\n");
     let plugin = ws.path().join("plugins/my_plugin");
     let shared = ws.path().join("shared");
     write_minimal_crate(&plugin, "my_plugin", "[dependencies]\nshared = { path = \"../../shared\" }\n");
@@ -2045,7 +2082,7 @@ mod polyglot_security {
       ("ws-inherited-target-dep", "[target.'cfg(target_arch = \"wasm32\")'.dependencies]\nevil = { workspace = true }\n", "", true),
     ] {
       let ws = TempDir::new(label);
-      std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"plugins/p\", \"crates/evil\"]\n[workspace.dependencies]\nevil = { path = \"crates/evil\" }\n").unwrap();
+      ws.write_file("Cargo.toml", "[workspace]\nmembers = [\"plugins/p\", \"crates/evil\"]\n[workspace.dependencies]\nevil = { path = \"crates/evil\" }\n");
       let p_dir = ws.path().join("plugins/p");
       let evil_dir = ws.path().join("crates/evil");
       write_minimal_crate(&p_dir, "p", plugin_deps);
@@ -2124,7 +2161,7 @@ mod polyglot_security {
     let dir = TempDir::new("wasm-profile-auto");
     let wasm_path = dir.path().join("plug.wasm");
     std::fs::write(&wasm_path, crate::common::build_static_plugin_wasm(b"ok", b"")).unwrap();
-    std::fs::write(dir.path().join("cordis.yml"), "- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n- id: disabled-plug\n  name: ./plug.wasm\n  disabled: true\n  profile: standard\n").unwrap();
+    dir.write_file("cordis.yml", "- id: plug\n  name: ./plug.wasm\n  profile: polyglot\n- id: disabled-plug\n  name: ./plug.wasm\n  disabled: true\n  profile: standard\n");
 
     let logger = LoggerService::new().logger("test");
 

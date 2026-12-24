@@ -1,6 +1,6 @@
 //! Consolidated host bridge, AOT/trust-ceiling, and `cordis:plugin@1.0.0` byte-bus E2E tests.
 
-use crate::common::{PluginSpec, TempDir, build_plugin, compile_bytes, compile_file, compile_plugin, escape_wat_bytes, opts_envelope, opts_manifest, sign_manifest_inline};
+use crate::common::{PluginSpec, TempDir, build_plugin, compile_bytes, compile_file, compile_plugin, escape_wat_bytes, opts_envelope, opts_manifest};
 use cordis_core::{Context, EventOptions, Fiber, FiberOptions, FiberSnapshot, Inject};
 use cordis_integrity::MlDsa65Keypair;
 use cordis_package_sdk::SERVICE_KV;
@@ -70,29 +70,18 @@ fn guest_wasm_bytes() -> &'static [u8] {
 }
 
 async fn mount_plugin(ctx: &Context, loader: &WasmPluginLoader, compiled: CompiledWasmPlugin, manifest: Option<WasmPluginManifest>, inject: Inject) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
-  let obs = WasmPluginObserver::new();
-  let comp = loader.into_component(compiled, ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let handle = obs.latest_handle().unwrap();
-  (fiber, handle, obs)
+  crate::common::mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::empty(), None).await
 }
 
-fn with_inline_sig(kp: &MlDsa65Keypair, wasm: &[u8], manifest: WasmPluginManifest) -> WasmPluginManifest {
-  let sig = sign_manifest_inline(kp, wasm, &manifest);
-  manifest.with_signature(sig)
-}
+#[cfg(any(feature = "bridges", feature = "bridge-server", feature = "bridge-http", feature = "bridge-ssr", feature = "bridge-timer"))]
+use crate::common::rpc_call;
+use crate::common::with_inline_sig;
 
 async fn mount_e2e(
   ctx: &Context, loader: &WasmPluginLoader, name: &str, compile_opts: CompileOptions, inject: Inject, manifest: Option<WasmPluginManifest>, cfg: E2eConfig,
 ) -> (Fiber, WasmPluginHandle, WasmPluginObserver) {
   let compiled = compile_bytes(loader, name, guest_wasm_bytes().to_vec(), compile_opts).await.unwrap();
-  let obs = WasmPluginObserver::new();
-  let comp = loader.into_component(compiled, ComponentOptions { inject, manifest, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::from_value(&cfg).unwrap()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let handle = obs.latest_handle().unwrap();
-  (fiber, handle, obs)
+  crate::common::mount_compiled(ctx, loader, compiled, inject, manifest, WasmPluginConfig::from_value(&cfg).unwrap(), None).await
 }
 
 fn build_rpc_caller_plugin_wasm(service: &str, method: &str) -> Vec<u8> {
@@ -179,12 +168,6 @@ async fn guest_kv_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(handle: &
   let proxy_req = ProxyCallRequest { service: SERVICE_KV.into(), method: method.into(), payload: encode_postcard(req).unwrap() };
   let raw = handle.call_service_bytes(svc_name, "proxy_call", &encode_postcard(&proxy_req).unwrap()).await.unwrap();
   decode_postcard(&raw).unwrap()
-}
-
-#[cfg(any(feature = "bridges", feature = "bridge-server", feature = "bridge-http", feature = "bridge-ssr", feature = "bridge-timer"))]
-async fn rpc_call<Req: Serialize, Res: for<'de> Deserialize<'de>>(svc: &WasmRpcService, caller: &cordis_package_wasm::WasmRpcCallerContext, method: &str, req: &Req) -> Result<Res, String> {
-  let raw = svc.call_with_context(caller, method, encode_postcard(req).unwrap()).await?;
-  decode_postcard(&raw).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,9 +1255,9 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
 
 #[cfg(feature = "bridges")]
 #[tokio::test]
-async fn kv_bridge_store_pagination_cas_batch_ttl_file_router_and_zero_arg_guards() {
+async fn kv_bridge_store_pagination_cas_batch_ttl_and_zero_arg_guards() {
   use cordis_package_wasm::WasmRpcCallerContext;
-  use cordis_package_wasm::bridges::{FileKvBackend, KvBackend, KvRouter, KvStore, VariablesStore, env_rpc_service_with_keys, kv_rpc_service, kv_rpc_service_with_backend, variables_rpc_service};
+  use cordis_package_wasm::bridges::{KvStore, VariablesStore, env_rpc_service_with_keys, kv_rpc_service, variables_rpc_service};
   use cordis_package_wasm::wire::codec::{decode_bounded, encode_bounded};
   use cordis_package_wasm::wire::services::kv::{
     KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetManyRequest,
@@ -1512,111 +1495,42 @@ async fn kv_bridge_store_pagination_cas_batch_ttl_file_router_and_zero_arg_guard
     .unwrap();
   assert_eq!((retry_store.total_keys(), retry_store.store_bytes("stale"), retry_store.store_bytes("fresh")), (2, 0, 24));
 
-  // 5. kv_rpc_service vs kv_rpc_service_with_backend parity across all 14 methods.
-  let sync_svc = kv_rpc_service(KvStore::new());
-  let async_svc = kv_rpc_service_with_backend(Arc::new(KvStore::new()));
-  for svc in [&sync_svc, &async_svc] {
-    svc.call_with_context(&host, "set", encode_postcard(&KvSetRequest { store: "s".into(), key: "a".into(), value: b"v1".to_vec() }).unwrap()).await.unwrap();
-    svc.call_with_context(&host, "set_with_ttl", encode_postcard(&KvSetWithTtlRequest { store: "s".into(), key: "p:b".into(), value: b"v2".to_vec(), ttl_ms: 60_000 }).unwrap()).await.unwrap();
-    assert_eq!(rpc_call::<_, KvGetResponse>(svc, &host, "get", &KvGetRequest { store: "s".into(), key: "a".into() }).await.unwrap().value.as_deref(), Some(b"v1".as_slice()));
-    assert!(rpc_call::<_, KvExistsResponse>(svc, &host, "exists", &KvExistsRequest { store: "s".into(), key: "p:b".into() }).await.unwrap().exists);
-    assert_eq!(rpc_call::<_, KvListKeysResponse>(svc, &host, "list_keys", &KvListKeysRequest { store: "s".into() }).await.unwrap().keys, vec!["a", "p:b"]);
-    assert_eq!(rpc_call::<_, KvListKeysResponse>(svc, &host, "list_keys_prefix", &KvListKeysPrefixRequest { store: "s".into(), prefix: "p:".into() }).await.unwrap().keys, vec!["p:b"]);
-    let page: KvListKeysPageResponse = rpc_call(svc, &host, "list_keys_page", &KvListKeysPageRequest { store: "s".into(), prefix: None, cursor: None, limit: Some(1) }).await.unwrap();
-    assert_eq!((page.keys, page.next_cursor.as_deref()), (vec!["a".to_owned()], Some("a")));
-    assert_eq!(rpc_call::<_, KvIncrementResponse>(svc, &host, "increment", &KvIncrementRequest { store: "s".into(), key: "cnt".into(), delta: 7, ttl_ms: Some(60_000) }).await.unwrap().value, 7);
-    let ver = rpc_call::<_, KvGetVersionedResponse>(svc, &host, "get_versioned", &KvGetVersionedRequest { store: "s".into(), key: "a".into() }).await.unwrap().entry.unwrap();
-    assert!(
-      matches!(rpc_call::<_, KvCompareAndSwapResponse>(svc, &host, "compare_and_swap", &KvCompareAndSwapRequest { store: "s".into(), key: "a".into(), expected_version: Some(ver.version), value: b"v1-cas".to_vec(), ttl_ms: None }).await.unwrap().result, KvCasResult::Swapped { version } if version > ver.version)
-    );
-    assert!(
-      svc
-        .call_with_context(
-          &host,
-          "set_many",
-          encode_postcard(&KvSetManyRequest {
-            store: "s".into(),
-            entries: vec![KvSetEntry { key: "m1".into(), value: b"1".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"2".to_vec(), ttl_ms: None }]
-          })
-          .unwrap()
-        )
-        .await
-        .unwrap()
-        .is_empty()
-    );
-    let gm: KvGetManyResponse = rpc_call(svc, &host, "get_many", &KvGetManyRequest { store: "s".into(), keys: vec!["m1".into(), "m2".into(), "missing".into()] }).await.unwrap();
-    assert_eq!(gm.values, vec![Some(b"1".to_vec()), Some(b"2".to_vec()), None]);
-    assert_eq!(rpc_call::<_, KvDeleteManyResponse>(svc, &host, "delete_many", &KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).await.unwrap().deleted, 1);
-    assert!(rpc_call::<_, KvDeleteResponse>(svc, &host, "delete", &KvDeleteRequest { store: "s".into(), key: "a".into() }).await.unwrap().deleted);
-  }
-
-  // 6. FileKvBackend persistence, compaction, expired replay, path-traversal & TTL overflow, plus KvRouter.
-  let dir = TempDir::new("file-kv-and-router");
-  let v_after_cas;
-  {
-    let fb = FileKvBackend::open(dir.path()).unwrap();
-    for bad in ["", "../escape", "a/b", "a\\b", "bad\0name", "..", "."] {
-      assert!(fb.set(bad.into(), "k".into(), b"v".to_vec(), None).await.is_err());
-    }
-    assert!(fb.set("s".into(), "k".into(), b"v".to_vec(), Some(u64::MAX)).await.is_err());
-    assert!(fb.increment("s".into(), "c".into(), 1, Some(u64::MAX)).await.is_err());
-    assert!(fb.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(u64::MAX)).await.is_err());
-    assert!(fb.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(u64::MAX) }], None).await.is_err());
-    assert_eq!(fb.store().get("s", "k"), None);
-
-    fb.set("state".into(), "persist".into(), b"hello".to_vec(), None).await.unwrap();
-    fb.set("state".into(), "long_ttl".into(), b"survives".to_vec(), Some(60_000)).await.unwrap();
-    let KvCasResult::Swapped { version: v1 } = fb.compare_and_swap("state".into(), "ver".into(), None, b"v1".to_vec(), None).await.unwrap() else { panic!() };
-    let KvCasResult::Swapped { version: v2 } = fb.compare_and_swap("state".into(), "ver".into(), Some(v1), b"v2".to_vec(), None).await.unwrap() else { panic!() };
-    v_after_cas = v2;
-    for i in 0..32u32 {
-      fb.set("state".into(), "churn".into(), format!("val-{i}").into_bytes(), None).await.unwrap();
-    }
-    let log_path = dir.join("state.kvlog");
-    let before = std::fs::metadata(&log_path).unwrap().len();
-    fb.compact("state").unwrap();
-    assert!(std::fs::metadata(&log_path).unwrap().len() < before);
-    fb.set_many("state".into(), vec![KvSetEntry { key: "tmp".into(), value: b"x".to_vec(), ttl_ms: None }], None).await.unwrap();
-    assert!(fb.delete("state".into(), "tmp".into()).await.unwrap());
-  }
-  {
-    use std::io::Write;
-    #[derive(Serialize)]
-    enum ReplaySetRecord<'a> {
-      Set { key: &'a str, value: &'a [u8], expires_at_unix_ms: Option<u64>, version: u64 },
-    }
-    let rec = encode_postcard(&ReplaySetRecord::Set { key: "short_ttl", value: b"expires", expires_at_unix_ms: Some(1), version: 1 }).unwrap();
-    let mut f = std::fs::OpenOptions::new().append(true).open(dir.join("state.kvlog")).unwrap();
-    f.write_all(&(rec.len() as u32).to_le_bytes()).unwrap();
-    f.write_all(&rec).unwrap();
-  }
-  let reopened = Arc::new(FileKvBackend::open(dir.path()).unwrap());
-  assert_eq!(reopened.get("state".into(), "persist".into()).await.unwrap().as_deref(), Some(b"hello".as_slice()));
-  assert_eq!(reopened.get("state".into(), "long_ttl".into()).await.unwrap().as_deref(), Some(b"survives".as_slice()));
-  assert_eq!(reopened.get("state".into(), "short_ttl".into()).await.unwrap(), None);
-  assert_eq!(reopened.get("state".into(), "churn".into()).await.unwrap().as_deref(), Some(b"val-31".as_slice()));
-  assert_eq!(reopened.get("state".into(), "tmp".into()).await.unwrap(), None);
-  let ver_entry = reopened.get_versioned("state".into(), "ver".into()).await.unwrap().unwrap();
-  assert_eq!((ver_entry.value.as_slice(), ver_entry.version), (b"v2".as_slice(), v_after_cas));
-  assert!(matches!(reopened.compare_and_swap("state".into(), "ver".into(), Some(v_after_cas), b"v3".to_vec(), None).await.unwrap(), KvCasResult::Swapped { version } if version > v_after_cas));
-
-  // KvRouter dispatch + capability enforcement.
-  let (cache_store, default_store) = (KvStore::new(), KvStore::new());
-  let router = KvRouter::new().with_store("cache", Arc::new(cache_store.clone())).with_store("state", reopened.clone()).with_default(Arc::new(default_store.clone()));
-  let r_svc = kv_rpc_service_with_backend(Arc::new(router));
-  let r_ok =
-    WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_kv_stores(Arc::new(HashSet::from(["cache".into(), "state".into(), "fallback".into()])));
-  let r_deny = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &WasmResourceLimits::default()).with_allowed_kv_stores(Arc::new(HashSet::from(["cache".into()])));
-  r_svc.call_with_context(&r_ok, "set", encode_postcard(&KvSetRequest { store: "cache".into(), key: "k".into(), value: b"in-mem".to_vec() }).unwrap()).await.unwrap();
-  r_svc.call_with_context(&r_ok, "set", encode_postcard(&KvSetRequest { store: "state".into(), key: "k".into(), value: b"on-disk".to_vec() }).unwrap()).await.unwrap();
-  r_svc.call_with_context(&r_ok, "set", encode_postcard(&KvSetRequest { store: "fallback".into(), key: "k".into(), value: b"def".to_vec() }).unwrap()).await.unwrap();
-  assert_eq!(
-    (cache_store.get("cache", "k").as_deref(), reopened.store().get("state", "k").as_deref(), default_store.get("fallback", "k").as_deref()),
-    (Some(b"in-mem".as_slice()), Some(b"on-disk".as_slice()), Some(b"def".as_slice()))
+  // 5. kv_rpc_service coverage across all 14 methods.
+  let svc = kv_rpc_service(KvStore::new());
+  svc.call_with_context(&host, "set", encode_postcard(&KvSetRequest { store: "s".into(), key: "a".into(), value: b"v1".to_vec() }).unwrap()).await.unwrap();
+  svc.call_with_context(&host, "set_with_ttl", encode_postcard(&KvSetWithTtlRequest { store: "s".into(), key: "p:b".into(), value: b"v2".to_vec(), ttl_ms: 60_000 }).unwrap()).await.unwrap();
+  assert_eq!(rpc_call::<_, KvGetResponse>(&svc, &host, "get", &KvGetRequest { store: "s".into(), key: "a".into() }).await.unwrap().value.as_deref(), Some(b"v1".as_slice()));
+  assert!(rpc_call::<_, KvExistsResponse>(&svc, &host, "exists", &KvExistsRequest { store: "s".into(), key: "p:b".into() }).await.unwrap().exists);
+  assert_eq!(rpc_call::<_, KvListKeysResponse>(&svc, &host, "list_keys", &KvListKeysRequest { store: "s".into() }).await.unwrap().keys, vec!["a", "p:b"]);
+  assert_eq!(rpc_call::<_, KvListKeysResponse>(&svc, &host, "list_keys_prefix", &KvListKeysPrefixRequest { store: "s".into(), prefix: "p:".into() }).await.unwrap().keys, vec!["p:b"]);
+  let page: KvListKeysPageResponse = rpc_call(&svc, &host, "list_keys_page", &KvListKeysPageRequest { store: "s".into(), prefix: None, cursor: None, limit: Some(1) }).await.unwrap();
+  assert_eq!((page.keys, page.next_cursor.as_deref()), (vec!["a".to_owned()], Some("a")));
+  assert_eq!(rpc_call::<_, KvIncrementResponse>(&svc, &host, "increment", &KvIncrementRequest { store: "s".into(), key: "cnt".into(), delta: 7, ttl_ms: Some(60_000) }).await.unwrap().value, 7);
+  let ver = rpc_call::<_, KvGetVersionedResponse>(&svc, &host, "get_versioned", &KvGetVersionedRequest { store: "s".into(), key: "a".into() }).await.unwrap().entry.unwrap();
+  assert!(
+    matches!(rpc_call::<_, KvCompareAndSwapResponse>(&svc, &host, "compare_and_swap", &KvCompareAndSwapRequest { store: "s".into(), key: "a".into(), expected_version: Some(ver.version), value: b"v1-cas".to_vec(), ttl_ms: None }).await.unwrap().result, KvCasResult::Swapped { version } if version > ver.version)
   );
-  assert!(rpc_call::<_, KvGetResponse>(&r_svc, &r_deny, "get", &KvGetRequest { store: "state".into(), key: "k".into() }).await.unwrap_err().contains("state"));
+  assert!(
+    svc
+      .call_with_context(
+        &host,
+        "set_many",
+        encode_postcard(&KvSetManyRequest {
+          store: "s".into(),
+          entries: vec![KvSetEntry { key: "m1".into(), value: b"1".to_vec(), ttl_ms: None }, KvSetEntry { key: "m2".into(), value: b"2".to_vec(), ttl_ms: None }]
+        })
+        .unwrap()
+      )
+      .await
+      .unwrap()
+      .is_empty()
+  );
+  let gm: KvGetManyResponse = rpc_call(&svc, &host, "get_many", &KvGetManyRequest { store: "s".into(), keys: vec!["m1".into(), "m2".into(), "missing".into()] }).await.unwrap();
+  assert_eq!(gm.values, vec![Some(b"1".to_vec()), Some(b"2".to_vec()), None]);
+  assert_eq!(rpc_call::<_, KvDeleteManyResponse>(&svc, &host, "delete_many", &KvDeleteManyRequest { store: "s".into(), keys: vec!["m1".into(), "missing".into()] }).await.unwrap().deleted, 1);
+  assert!(rpc_call::<_, KvDeleteResponse>(&svc, &host, "delete", &KvDeleteRequest { store: "s".into(), key: "a".into() }).await.unwrap().deleted);
 
-  // 7. Zero-arg host bridges reject trailing bytes.
+  // 6. Zero-arg host bridges reject trailing bytes.
   let env_svc = env_rpc_service_with_keys(HashSet::new(), |_| None);
   assert!(env_svc.call_with_context(&denied, "list_keys", Vec::new()).await.is_ok());
   assert!(env_svc.call_with_context(&denied, "list_keys", vec![0x01]).await.unwrap_err().contains("trailing"));
@@ -1731,6 +1645,23 @@ async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
     svc.call_with_context(&caller, "unregister_slot_provider", encode_postcard(&UnregisterSlotProviderRequest { slot_id: *id }).unwrap()).await.unwrap();
   }
   assert_eq!((bridge.slot_provider_count(), bridge.render_slot("footer", b"").await), (0, None));
+
+  // Oversized text slot payloads are rejected both at default MAX_RENDERED_SLOT_BYTES and custom cap.
+  let oversized_default =
+    RegisterSlotProviderRequest { slot_name: "hero".into(), source: SlotProviderSource::Text("x".repeat(cordis_package_wasm::bridges::ssr::MAX_RENDERED_SLOT_BYTES + 1)), priority: 0 };
+  let err = svc.call_with_context(&caller, "register_slot_provider", encode_postcard(&oversized_default).unwrap()).await.unwrap_err();
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert_eq!(bridge.slot_provider_count(), 0);
+
+  let capped = SsrBridge::new().with_max_rendered_slot_bytes(64);
+  let capped_svc = ssr_rpc_service(capped.clone());
+  let ok_at_cap: RegisterSlotProviderResponse =
+    rpc_call(&capped_svc, &caller, "register_slot_provider", &RegisterSlotProviderRequest { slot_name: "banner".into(), source: SlotProviderSource::Text("a".repeat(64)), priority: 0 }).await.unwrap();
+  assert!(ok_at_cap.slot_id > 0 && capped.slot_provider_count() == 1);
+  let over_cap = RegisterSlotProviderRequest { slot_name: "banner".into(), source: SlotProviderSource::Text("a".repeat(65)), priority: 1 };
+  let err = capped_svc.call_with_context(&caller, "register_slot_provider", encode_postcard(&over_cap).unwrap()).await.unwrap_err();
+  assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
+  assert_eq!(capped.slot_provider_count(), 1);
 }
 
 #[cfg(feature = "bridge-timer")]

@@ -12,7 +12,7 @@ publish = false
 crate-type = ["cdylib"]
 
 [dependencies]
-cordis-package-sdk = { path = "../../../cordis-package-sdk" }
+cordis-package-sdk = { path = "../../../cordis-package-sdk", features = ["ssr"] }
 serde = { version = "1.0.230", features = ["derive"] }
 
 [profile.release]

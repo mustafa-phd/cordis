@@ -22,12 +22,10 @@ impl TempDir {
     Self(path)
   }
 
-  #[cfg(feature = "runtime")]
   pub(crate) fn path(&self) -> &Path {
     &self.0
   }
 
-  #[cfg(feature = "runtime")]
   pub(crate) fn write_file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
     let p = self.0.join(rel);
     if let Some(parent) = p.parent() {
@@ -37,15 +35,25 @@ impl TempDir {
     p
   }
 
+  pub(crate) fn create_dir(&self, rel: &str) -> PathBuf {
+    let p = self.0.join(rel);
+    std::fs::create_dir_all(&p).expect("create dir");
+    p
+  }
+
   #[cfg(feature = "runtime")]
   pub(crate) fn remove_file(&self, rel: &str) {
     let _ = std::fs::remove_file(self.0.join(rel));
   }
 
   #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn url(&self) -> url::Url {
+    url::Url::from_directory_path(&self.0).expect("dir url")
+  }
+
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
   pub(crate) fn local_fs(&self) -> (cordis_fs::Fs, cordis_fs::MountGuard) {
-    let url = url::Url::from_directory_path(&self.0).expect("dir url");
-    let fs = cordis_fs::Fs::with_base_url(url).expect("fs with base");
+    let fs = cordis_fs::Fs::with_base_url(self.url()).expect("fs with base");
     let guard = fs.mount("file:///", std::sync::Arc::new(cordis_fs::LocalFs::new()) as std::sync::Arc<dyn cordis_fs::FsProvider>).expect("mount local fs");
     (fs, guard)
   }
@@ -88,6 +96,182 @@ pub(crate) fn obj(entries: impl IntoIterator<Item = (&'static str, cordis_spec::
 pub(crate) fn sv(xs: &[&str]) -> Vec<String> {
   xs.iter().map(|s| (*s).to_string()).collect()
 }
+
+/// Builds an `EnvLoadOptions` with `.env` loading disabled (`no_env: true`).
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn no_env_opts() -> cordis_cli::EnvLoadOptions {
+  cordis_cli::EnvLoadOptions { no_env: true, ..cordis_cli::EnvLoadOptions::default() }
+}
+
+/// Reusable project fixture builder wrapping `TempDir` for `cordis.yml` and WASM modules.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) struct TestProject {
+  dir: TempDir,
+  cfg_path: PathBuf,
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl TestProject {
+  pub(crate) fn new(prefix: &str) -> Self {
+    let dir = TempDir::new(prefix);
+    let cfg_path = dir.path().join("cordis.yml");
+    Self { dir, cfg_path }
+  }
+
+  pub(crate) fn with_config(self, yaml: impl AsRef<[u8]>) -> Self {
+    self.dir.write_file("cordis.yml", yaml);
+    self
+  }
+
+  pub(crate) fn with_empty_config(self) -> Self {
+    self.with_config("[]\n")
+  }
+
+  pub(crate) fn with_dir(self, rel: &str) -> Self {
+    self.dir.create_dir(rel);
+    self
+  }
+
+  pub(crate) fn with_wasm(self, rel: &str, bytes: &[u8]) -> Self {
+    self.dir.write_file(rel, bytes);
+    self
+  }
+
+  pub(crate) fn write_file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
+    self.dir.write_file(rel, content)
+  }
+
+  pub(crate) fn write_config(&self, yaml: impl AsRef<[u8]>) -> PathBuf {
+    self.dir.write_file("cordis.yml", yaml)
+  }
+
+  pub(crate) fn path(&self) -> &Path {
+    self.dir.path()
+  }
+
+  pub(crate) fn cfg_path(&self) -> &Path {
+    &self.cfg_path
+  }
+
+  pub(crate) fn worker_config(&self) -> cordis_cli::WorkerConfig {
+    let mut cfg = base_worker_config(&self.cfg_path);
+    cfg.base_url = Some(self.dir.path().to_string_lossy().into_owned());
+    cfg
+  }
+
+  #[cfg(feature = "builder")]
+  pub(crate) fn dev_opts(&self, cfg: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::cli::DevOptions {
+    dev_opts(cfg, plugins)
+  }
+}
+
+/// Builds a default `DevOptions` with `no_env`, `no_hmr: true`, `debounce_ms: 40`.
+#[cfg(all(feature = "builder", not(target_arch = "wasm32")))]
+pub(crate) fn dev_opts(config: cordis_cli::WorkerConfig, plugins: Vec<String>) -> cordis_cli::cli::DevOptions {
+  cordis_cli::cli::DevOptions {
+    config,
+    build: cordis_cli::builder::BuildRunOptions::default(),
+    plugins,
+    skip_build: false,
+    env: no_env_opts(),
+    debounce_ms: 40,
+    hmr_port: 0,
+    hmr_port_explicit: false,
+    no_hmr: true,
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl Deref for TestProject {
+  type Target = Path;
+
+  fn deref(&self) -> &Self::Target {
+    self.dir.path()
+  }
+}
+
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+impl AsRef<Path> for TestProject {
+  fn as_ref(&self) -> &Path {
+    self.dir.path()
+  }
+}
+
+/// Boots a `NativeRuntime` with the given `WorkerConfig` and optional explicit process environment.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn try_boot_runtime_with_env(
+  cfg: &cordis_cli::WorkerConfig, env: Option<&std::collections::BTreeMap<String, String>>,
+) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
+  let svc = cordis_cli::runtime::worker::build_logger(cfg)?;
+  cordis_cli::runtime::worker::NativeRuntime::boot_with_env(cfg, &svc.logger("cordis"), env).await
+}
+
+/// Boots a `NativeRuntime` with an explicit process environment, panicking on failure.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn boot_runtime_with_env(cfg: &cordis_cli::WorkerConfig, env: &std::collections::BTreeMap<String, String>) -> cordis_cli::runtime::worker::NativeRuntime {
+  try_boot_runtime_with_env(cfg, Some(env)).await.expect("boot runtime")
+}
+
+/// Attempts to boot a `NativeRuntime` with an empty process environment.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn try_boot_runtime(cfg: &cordis_cli::WorkerConfig) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
+  let empty = std::collections::BTreeMap::new();
+  try_boot_runtime_with_env(cfg, Some(&empty)).await
+}
+
+/// Boots a `NativeRuntime` with an empty process environment, panicking on failure.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn boot_runtime(cfg: &cordis_cli::WorkerConfig) -> cordis_cli::runtime::worker::NativeRuntime {
+  try_boot_runtime(cfg).await.expect("boot runtime")
+}
+
+/// Attempts to boot a `NativeRuntime` with explicit process environment and extra trust keys.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) async fn try_boot_runtime_with_trust_keys(
+  cfg: &cordis_cli::WorkerConfig, env: Option<&std::collections::BTreeMap<String, String>>, keys: &[cordis_integrity::MlDsa65PublicKey],
+) -> Result<cordis_cli::runtime::worker::NativeRuntime, cordis_cli::runtime::worker::StartupError> {
+  let svc = cordis_cli::runtime::worker::build_logger(cfg)?;
+  cordis_cli::runtime::worker::NativeRuntime::boot_with_env_and_trust_keys(cfg, &svc.logger("cordis"), env, keys).await
+}
+
+/// Creates a fresh `(SsrBridge, WasmRpcService)` pair for SSR bridge tests.
+#[cfg(all(feature = "ssr", not(target_arch = "wasm32")))]
+pub(crate) fn ssr_rpc_pair() -> (cordis_cli::wasm_bridges::SsrBridge, cordis_package_wasm::WasmRpcService) {
+  let bridge = cordis_cli::wasm_bridges::SsrBridge::new();
+  let rpc = cordis_cli::wasm_bridges::ssr_rpc_service(bridge.clone());
+  (bridge, rpc)
+}
+
+/// Provides a fresh `SsrBridge` under `SERVICE_SSR` on `ctx` and returns `(bridge, disposable)`.
+#[cfg(all(feature = "ssr", not(target_arch = "wasm32")))]
+pub(crate) fn provide_ssr_bridge(ctx: &cordis_core::Context) -> (cordis_cli::wasm_bridges::SsrBridge, cordis_core::Disposable) {
+  let (bridge, rpc) = ssr_rpc_pair();
+  let disp = ctx.provide_named(cordis_package_sdk::SERVICE_SSR, std::sync::Arc::new(rpc)).expect("provide SERVICE_SSR");
+  (bridge, disp)
+}
+
+/// Creates a `(Context, WasmPluginLoader, WasmHmr)` harness configured to allow unsigned plugins.
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+pub(crate) fn hmr_unsigned_harness() -> (cordis_core::Context, cordis_package_wasm::WasmPluginLoader, cordis_cli::builder::hmr::WasmHmr) {
+  let ctx = cordis_core::Context::new();
+  let loader = allow_unsigned_wasm_loader();
+  let hmr = cordis_cli::builder::hmr::WasmHmr::with_defaults(ctx.clone(), loader.clone());
+  (ctx, loader, hmr)
+}
+
+/// Defines a 2-thread `#[tokio::test(flavor = "multi_thread", worker_threads = 2)]` test.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+macro_rules! mt_test {
+  ($(#[$meta:meta])* $name:ident, $body:expr) => {
+    $(#[$meta])*
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn $name() {
+      $body.await
+    }
+  };
+}
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) use mt_test;
 
 /// Builds a default `ConfigOptions` pointing at `cfg_path` with JSON output.
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]

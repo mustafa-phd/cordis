@@ -17,7 +17,7 @@ use cordis_server::http::{format_http_date, is_fresh};
 #[cfg(feature = "tls")]
 use cordis_server::sse::SSE_CONTENT_TYPE;
 use cordis_server::sse::{SseEvent, SseKeepAlive};
-use cordis_server::{BodyLimit, BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, Headers, NativeBytes, Request, Server, ServerConfig, ServerError};
+use cordis_server::{BodyLimit, BoxNativeByteStream, CompressionConfig, ErrorFormat, FinalizedBody, NativeBytes, Request, Server, ServerConfig, ServerError};
 #[cfg(feature = "compression")]
 use cordis_server::{BoxByteStream, CompressionEncoding, HttpResponseData, RouteOptions};
 #[cfg(feature = "compression")]
@@ -35,7 +35,7 @@ use tokio::sync::{Notify, mpsc};
 use crate::common::StaticApp;
 #[cfg(feature = "compression")]
 use crate::common::decompress_all;
-use crate::common::{TestRequest, collect_stream, hdrs, in_mem, open_raw_get, send, send_get, start_server, text_route};
+use crate::common::{TestRequest, TestServer, collect_stream, hdrs, in_mem, open_raw_get, send, send_get, text_route};
 #[cfg(feature = "tls")]
 use crate::common::{run_h2_client, start_h2_server};
 
@@ -90,7 +90,7 @@ async fn inject_compressed_bytes(enc: CompressionEncoding, input: Bytes) -> Byte
       }
     })
     .unwrap();
-  match srv.inject(Request::new("GET", "/b", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
+  match srv.inject(Request::get("/b").with_header("accept-encoding", enc.as_str())).await.body {
     FinalizedBody::Bytes(b) => b,
     _ => panic!("expected compressed FinalizedBody::Bytes"),
   }
@@ -109,7 +109,7 @@ async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream
       }
     })
     .unwrap();
-  match srv.inject(Request::new("GET", "/s", hdrs(&[("accept-encoding", enc.as_str())]), None, BodyLimit::default())).await.body {
+  match srv.inject(Request::get("/s").with_header("accept-encoding", enc.as_str())).await.body {
     FinalizedBody::Stream { stream, .. } => stream.into_inner().unwrap(),
     _ => panic!("expected compressed FinalizedBody::Stream"),
   }
@@ -117,25 +117,28 @@ async fn inject_compressed_stream(enc: CompressionEncoding, input: BoxByteStream
 
 #[tokio::test]
 async fn compression_sse_etag_security_headers_and_error_formats() {
-  let ctx = Context::new();
-  let cfg = ServerConfig { error_format: ErrorFormat::ProblemDetails, compression: CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() }, ..ServerConfig::default() };
-  let server = start_server(&ctx, cfg).await;
+  let app = TestServer::with_cfg(|c| {
+    c.error_format = ErrorFormat::ProblemDetails;
+    c.compression = CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() };
+  })
+  .await;
+  let (ctx, server) = (&app.ctx, &app.server);
 
   server
-    .get_async(&ctx, "/compress", |_, res| async move {
+    .get_async(ctx, "/compress", |_, res| async move {
       res.set_header("etag", "\"abc\"").text("compressible-payload-".repeat(20));
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/events", |_, res| async move {
+    .get_async(ctx, "/events", |_, res| async move {
       res.sse(stream::iter(vec![Ok::<_, ServerError>(SseEvent::new().event("ping")?.id("1")?.data("line1\nline2"))]));
       Ok(())
     })
     .unwrap();
-  server.get_async(&ctx, "/panic", |_, _| async move { panic!("boom") }).unwrap();
+  server.get_async(ctx, "/panic", |_, _| async move { panic!("boom") }).unwrap();
 
-  let gz = send(&server, TestRequest::get("/compress").header("accept-encoding", "gzip")).await;
+  let gz = send(server, TestRequest::get("/compress").header("accept-encoding", "gzip")).await;
   assert_eq!(gz.status, 200);
   #[cfg(feature = "compression")]
   {
@@ -145,11 +148,11 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert_eq!(gz.header("x-content-type-options").as_deref(), Some("nosniff"));
   assert!(gz.headers().has("x-request-id"));
 
-  let sse = send(&server, TestRequest::get("/events").header("accept-encoding", "gzip")).await;
+  let sse = send(server, TestRequest::get("/events").header("accept-encoding", "gzip")).await;
   assert_eq!((sse.status, sse.header("content-encoding"), sse.text()), (200, None, "event: ping\nid: 1\ndata: line1\ndata: line2\n\n".to_owned()));
   assert!(SseEvent::new().event("bad\nname").is_err());
 
-  let pan = send_get(&server, "/panic").await;
+  let pan = send_get(server, "/panic").await;
   assert_eq!((pan.status, pan.header("content-type").as_deref()), (500, Some("application/problem+json")));
   let pan_body = pan.text();
   assert!(pan_body.contains("Internal Server Error") && pan_body.contains("INTERNAL_ERROR") && !pan_body.contains("boom"), "unexpected 500 body: {pan_body}");
@@ -157,7 +160,7 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
   assert!(is_fresh(&hdrs(&[("if-none-match", "W/\"abc\"")]), Some("\"abc\""), None));
   assert_eq!(format_http_date(0).as_deref(), Some("Thu, 01 Jan 1970 00:00:00 GMT"));
 
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 #[tokio::test]
@@ -186,22 +189,22 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
   let untrusted = "hello\r\revent: injected\rid: spoofed\rretry: 100\rdata: marker";
   assert!(!SseEvent::new().event("message").unwrap().id("1").unwrap().data(untrusted).into_bytes().contains(&b'\r'));
 
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+  let app = TestServer::no_compression().await;
+  let (ctx, server) = (&app.ctx, &app.server);
   server
-    .get_async(&ctx, "/sse-basic", |_, res| async move {
+    .get_async(ctx, "/sse-basic", |_, res| async move {
       res.sse(stream::iter([Ok::<_, ServerError>(SseEvent::new().comment("ignored-comment")?.retry(Duration::from_millis(3000)).event("tick")?.id("1")?.data("payload"))]));
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/sse-cr", move |_, res| async move {
+    .get_async(ctx, "/sse-cr", move |_, res| async move {
       res.sse(stream::iter([Ok::<_, ServerError>(SseEvent::new().event("message")?.id("1")?.data(untrusted))]));
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/sse-zero", |_, res| async move {
+    .get_async(ctx, "/sse-zero", |_, res| async move {
       res.sse_with_keepalive(stream::iter([Ok::<_, ServerError>(SseEvent::new().data("zero-ok"))]), SseKeepAlive::new().interval(Duration::ZERO).event(SseEvent::new().data("unused")));
       Ok(())
     })
@@ -210,7 +213,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
   let (send_second, next_reset_ev) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
   let (send_second_h, next_reset_ev_h) = (Arc::clone(&send_second), Arc::clone(&next_reset_ev));
   server
-    .get_async(&ctx, "/sse-ka", move |_, res| {
+    .get_async(ctx, "/sse-ka", move |_, res| {
       let gate = Arc::clone(&send_second_h);
       async move {
         let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
@@ -225,7 +228,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
     })
     .unwrap();
   server
-    .get_async(&ctx, "/sse-reset", move |_, res| {
+    .get_async(ctx, "/sse-reset", move |_, res| {
       let gate = Arc::clone(&next_reset_ev_h);
       async move {
         let (tx, mut rx) = mpsc::channel::<Result<SseEvent, ServerError>>(4);
@@ -241,12 +244,12 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
     })
     .unwrap();
 
-  let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
-  let basic = http.get(format!("{}/sse-basic", server.public_url())).send().await.unwrap();
+  let http = app.http_client();
+  let basic = http.get(app.url("/sse-basic")).send().await.unwrap();
   assert_eq!((basic.status, basic.headers.get("content-type"), basic.headers.get("cache-control")), (200, Some("text/event-stream"), Some("no-cache")));
   assert_eq!(basic.text().await.unwrap(), ":ignored-comment\nretry: 3000\nevent: tick\nid: 1\ndata: payload\n\n");
 
-  let cr_resp = http.get(format!("{}/sse-cr", server.public_url())).send().await.unwrap();
+  let cr_resp = http.get(app.url("/sse-cr")).send().await.unwrap();
   assert_eq!(cr_resp.status, 200);
   let events: Vec<_> = cr_resp.sse().collect::<Vec<_>>().await.into_iter().map(Result::unwrap).collect();
   assert_eq!(events.len(), 1, "bare CR must not split into synthetic SSE events: {events:?}");
@@ -271,7 +274,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
   }
 
   let mut released = false;
-  let ka_text = read_sse_paced(&server, "/sse-ka", |s| {
+  let ka_text = read_sse_paced(server, "/sse-ka", |s| {
     if !released && s.contains("data: first\n\n") && s.contains(":hb\n\n") {
       released = true;
       send_second.notify_one();
@@ -282,7 +285,7 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
 
   let mut sent_idx = 0usize;
   next_reset_ev.notify_one();
-  let reset_text = read_sse_paced(&server, "/sse-reset", |s| {
+  let reset_text = read_sse_paced(server, "/sse-reset", |s| {
     while sent_idx < 2 && s.contains(&format!("data: e{sent_idx}\n\n")) {
       sent_idx += 1;
       next_reset_ev.notify_one();
@@ -297,9 +300,9 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
       && !reset_text.contains(":should-not-fire")
   );
 
-  let zero_resp = send_get(&server, "/sse-zero").await;
+  let zero_resp = app.get("/sse-zero").await;
   assert_eq!((zero_resp.status, zero_resp.text()), (200, "data: zero-ok\n\n".to_owned()));
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 #[cfg(feature = "compression")]
@@ -307,9 +310,13 @@ async fn sse_retry_comment_keepalive_and_cr_injection() {
 async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsiveness() {
   assert_eq!(BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD, 16 * 1024);
 
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { workers: Some(1), compression: CompressionConfig::default(), ..ServerConfig::default() }).await;
-  text_route(&server, &ctx, "GET", "/ping", "pong");
+  let app = TestServer::with_cfg(|c| {
+    c.workers = Some(1);
+    c.compression = CompressionConfig::default();
+  })
+  .await;
+  let (ctx, server) = (&app.ctx, &app.server);
+  app.text_route("GET", "/ping", "pong");
 
   let small_payload = "cordis-small-inline-compression-payload\n".repeat(64);
   assert!(small_payload.len() >= 1024 && small_payload.len() < BUFFERED_COMPRESSION_OFFLOAD_THRESHOLD);
@@ -320,7 +327,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
     [("/small", Bytes::from(small_payload.clone()), "text/plain; charset=utf-8", "\"small-v1\""), ("/large", Bytes::from(large_payload.clone()), "application/json", "\"large-v1\"")]
   {
     server
-      .get_async(&ctx, path, move |_, res| {
+      .get_async(ctx, path, move |_, res| {
         let body = body.clone();
         async move {
           res.set_header("content-type", ct).set_header("etag", etag).bytes(body);
@@ -332,7 +339,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
 
   for (path, expected, expected_etag) in [("/small", small_payload.as_bytes(), "W/\"small-v1\""), ("/large", large_payload.as_bytes(), "W/\"large-v1\"")] {
     for enc in ALL_ENCS {
-      let resp = send(&server, TestRequest::get(path).header("Accept-Encoding", enc.as_str())).await;
+      let resp = send(server, TestRequest::get(path).header("Accept-Encoding", enc.as_str())).await;
       assert_eq!((resp.status, resp.header("content-encoding").as_deref(), resp.header("etag").as_deref()), (200, Some(enc.as_str()), Some(expected_etag)), "{path} {enc:?}");
       assert!(resp.header("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
       let cl: usize = resp.header("content-length").expect("Content-Length").parse().unwrap();
@@ -342,7 +349,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
     }
   }
 
-  let head = send(&server, TestRequest::head("/large").header("Accept-Encoding", "br")).await;
+  let head = send(server, TestRequest::head("/large").header("Accept-Encoding", "br")).await;
   assert_eq!((head.status, head.headers().has("content-encoding"), head.header("content-length").as_deref(), head.body.is_empty()), (200, false, Some(large_payload.len().to_string().as_str()), true));
 
   // Inline fallback outside a Tokio runtime
@@ -396,7 +403,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
   for (path, chunks) in [("/stream-4k", chunks_4k), ("/stream-32k", chunks_32k)] {
     let chunks = Arc::new(chunks);
     server
-      .get_async(&ctx, path, move |_, res| {
+      .get_async(ctx, path, move |_, res| {
         let chunks = Arc::clone(&chunks);
         async move {
           let (s, _) = yielding_stream((*chunks).clone(), 2);
@@ -416,7 +423,7 @@ async fn buffered_and_streaming_compression_single_worker_roundtrip_and_responsi
     assert!(max_ping < Duration::from_secs(2), "concurrent /ping stalled for {max_ping:?} during {path}");
   }
 
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 #[cfg(feature = "compression")]
@@ -429,11 +436,14 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
   let large_mixed = vec![Bytes::from(vec![b'a'; 24 * 1024]), Bytes::from(vec![b'b'; 96 * 1024]), Bytes::from_static(b"tail-after-shrink")];
   let large_mixed_exp: Vec<u8> = large_mixed.iter().flat_map(|c| c.iter().copied()).collect();
 
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig { enabled: true, threshold: 64, encodings: ALL_ENCS.to_vec(), mime_types: None }, ..ServerConfig::default() }).await;
+  let app = TestServer::with_cfg(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 64, encodings: ALL_ENCS.to_vec(), mime_types: None };
+  })
+  .await;
+  let (ctx, server) = (&app.ctx, &app.server);
   let chunks_arc = Arc::new(chunks_32.clone());
   server
-    .get_async(&ctx, "/stream-large", move |_, res| {
+    .get_async(ctx, "/stream-large", move |_, res| {
       let chunks = Arc::clone(&chunks_arc);
       async move {
         res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter((*chunks).clone().into_iter().map(Ok))));
@@ -468,7 +478,7 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
     prod.await.unwrap();
     assert_eq!(decompress_all(enc, &large_out), large_mixed_exp);
 
-    let resp = send(&server, TestRequest::get("/stream-large").header("accept-encoding", enc.as_str())).await;
+    let resp = send(server, TestRequest::get("/stream-large").header("accept-encoding", enc.as_str())).await;
     assert_eq!((resp.status, resp.header("content-encoding").as_deref()), (200, Some(enc.as_str())));
     assert!(resp.body().len() < expected_32.len());
     assert_eq!(decompress_all(enc, resp.body()), expected_32);
@@ -544,7 +554,7 @@ async fn streaming_compression_roundtrip_parity_errors_drop_and_sync_fallback() 
   .unwrap();
   assert_eq!(decompress_all(CompressionEncoding::Gzip, &sync_out), expected_sync);
 
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 #[cfg(feature = "compression")]
@@ -718,13 +728,16 @@ fn concurrent_compressed_streams_do_not_stall_small_blocking_pool() {
 
 #[tokio::test]
 async fn native_bytes_and_native_stream_over_loopback_and_inject() {
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() }, ..ServerConfig::default() }).await;
+  let app = TestServer::with_cfg(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 32, ..CompressionConfig::default() };
+  })
+  .await;
+  let (ctx, server) = (&app.ctx, &app.server);
 
   let compressible = "native-zero-copy-payload-".repeat(8);
   let compressible_r = compressible.clone();
   server
-    .get_async(&ctx, "/native-bytes", move |_, res| {
+    .get_async(ctx, "/native-bytes", move |_, res| {
       let payload = compressible_r.clone();
       async move {
         res.set_header("content-type", "text/plain; charset=utf-8").native_bytes(NativeBytes::from(payload));
@@ -733,26 +746,26 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
     })
     .unwrap();
   server
-    .get_async(&ctx, "/native-empty", |_, res| async move {
+    .get_async(ctx, "/native-empty", |_, res| async move {
       res.native_bytes(NativeBytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/native-stream", |_, res| async move {
+    .get_async(ctx, "/native-stream", |_, res| async move {
       let s: BoxNativeByteStream = Box::pin(stream::iter([Ok(NativeBytes::from_static(b"native-chunk-1-")), Ok(NativeBytes::new()), Ok(NativeBytes::from_static(b"native-chunk-2"))]));
       res.set_header("content-type", "text/plain; charset=utf-8").native_stream(s);
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/bytes-stream-empty", |_, res| async move {
+    .get_async(ctx, "/bytes-stream-empty", |_, res| async move {
       res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter([Ok(Bytes::new()), Ok(Bytes::from_static(b"bytes-stream-ok")), Ok(Bytes::new())])));
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/redirect-empty", |_, res| async move {
+    .get_async(ctx, "/redirect-empty", |_, res| async move {
       res.redirect_with_status(302, "/native-bytes")?;
       Ok(())
     })
@@ -765,25 +778,25 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
     ("/bytes-stream-empty", 200, "bytes-stream-ok", None),
     ("/redirect-empty", 302, "", Some("/native-bytes")),
   ] {
-    let r = send_get(&server, path).await;
+    let r = send_get(server, path).await;
     assert_eq!((r.status, r.text().as_str(), r.header("location").as_deref()), (status, body, loc));
   }
   #[cfg(feature = "compression")]
   for (path, enc, expected) in [("/native-bytes", CompressionEncoding::Gzip, compressible.as_bytes()), ("/native-stream", CompressionEncoding::Br, b"native-chunk-1-native-chunk-2")] {
-    let r = send(&server, TestRequest::get(path).header("accept-encoding", enc.as_str())).await;
+    let r = send(server, TestRequest::get(path).header("accept-encoding", enc.as_str())).await;
     assert_eq!((r.status, r.header("content-encoding").as_deref()), (200, Some(enc.as_str())));
     assert_eq!(decompress_all(enc, &r.body), expected);
   }
 
-  let inj_nb = server.inject(Request::new("GET", "/native-bytes", Headers::new(), None, BodyLimit::default())).await;
+  let inj_nb = server.inject(Request::get("/native-bytes")).await;
   assert!(inj_nb.status == 200 && matches!(inj_nb.body, FinalizedBody::Bytes(ref b) if &b[..] == compressible.as_bytes()));
   for (path, status) in [("/native-empty", 200), ("/redirect-empty", 302)] {
-    let r = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+    let r = server.inject(Request::get(path)).await;
     assert!(r.status == status && matches!(r.body, FinalizedBody::Empty));
   }
-  let FinalizedBody::Stream { stream, .. } = server.inject(Request::new("GET", "/native-stream", Headers::new(), None, BodyLimit::default())).await.body else { panic!("expected stream") };
+  let FinalizedBody::Stream { stream, .. } = server.inject(Request::get("/native-stream")).await.body else { panic!("expected stream") };
   assert_eq!(collect_stream(stream.into_inner().unwrap()).await, b"native-chunk-1-native-chunk-2");
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 // ---------------------------------------------------------------------------
@@ -1012,19 +1025,19 @@ async fn h2_concurrent_multiplexed_streams_over_single_connection() {
 
 #[tokio::test]
 async fn head_stream_and_empty_responses_reconcile_content_length() {
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+  let app = TestServer::no_compression().await;
+  let (ctx, server) = (&app.ctx, &app.server);
 
   let shared = Bytes::from(b"shared-payload".to_vec());
   let shared_c = shared.clone();
   server
-    .get_async(&ctx, "/stale-bytes", |_, res| async move {
+    .get_async(ctx, "/stale-bytes", |_, res| async move {
       res.set_header("content-length", "999").bytes(Bytes::from(b"hello".to_vec()));
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/shared-bytes", move |_, res| {
+    .get_async(ctx, "/shared-bytes", move |_, res| {
       let b = shared_c.clone();
       async move {
         res.set_header("content-length", "1").bytes(b);
@@ -1033,43 +1046,43 @@ async fn head_stream_and_empty_responses_reconcile_content_length() {
     })
     .unwrap();
   server
-    .get_async(&ctx, "/head/dup", |_, res| async move {
+    .get_async(ctx, "/head/dup", |_, res| async move {
       res.append_header("content-length", "99").append_header("content-length", "100").text("hello");
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/empty-nz", |_, res| async move {
+    .get_async(ctx, "/empty-nz", |_, res| async move {
       res.set_header("content-length", "42").status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/empty-z", |_, res| async move {
+    .get_async(ctx, "/empty-z", |_, res| async move {
       res.set_header("content-length", "0").status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/head-decl", |_, res| async move {
+    .get_async(ctx, "/head-decl", |_, res| async move {
       res.set_header("content-length", "1234").status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/head-dup-empty", |_, res| async move {
+    .get_async(ctx, "/head-dup-empty", |_, res| async move {
       res.append_header("content-length", "10").append_header("content-length", "20").status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/head-bad-empty", |_, res| async move {
+    .get_async(ctx, "/head-bad-empty", |_, res| async move {
       res.set_header("content-length", "not-a-number").status(200).bytes(Bytes::new());
       Ok(())
     })
     .unwrap();
   server
-    .get_async(&ctx, "/stream-mixed", |_, res| async move {
+    .get_async(ctx, "/stream-mixed", |_, res| async move {
       res.stream(Box::pin(stream::iter(vec![Ok(Bytes::from(b"owned-".to_vec())), Ok(Bytes::from_static(b"static"))])));
       Ok(())
     })
@@ -1084,7 +1097,7 @@ async fn head_stream_and_empty_responses_reconcile_content_length() {
     ("/stream/dup", false, &["5", "10"][..]),
   ] {
     server
-      .get_async(&ctx, path, move |_, res| async move {
+      .get_async(ctx, path, move |_, res| async move {
         for &cl in cls {
           res.append_header("content-length", cl);
         }
@@ -1099,49 +1112,52 @@ async fn head_stream_and_empty_responses_reconcile_content_length() {
   }
 
   for path in ["/stale-bytes", "/head/dup"] {
-    let r = send(&server, TestRequest::head(path)).await;
+    let r = send(server, TestRequest::head(path)).await;
     assert_eq!((r.status, r.headers().get_all("content-length"), r.headers().get_all("transfer-encoding").is_empty(), r.body().is_empty()), (200, vec!["5"], true, true), "path={path}");
   }
   for path in ["/native/valid", "/stream/valid"] {
-    let r = send_get(&server, path).await;
+    let r = send_get(server, path).await;
     assert_eq!((r.status, r.body(), r.headers().get_all("content-length"), r.headers().get_all("transfer-encoding").is_empty()), (200, b"hello".as_slice(), vec!["5"], true), "path={path}");
   }
   for path in ["/native/invalid", "/native/dup", "/stream/invalid", "/stream/dup"] {
-    let r = send_get(&server, path).await;
+    let r = send_get(server, path).await;
     assert_eq!((r.status, r.body(), r.headers().get_all("content-length").is_empty(), r.headers().get_all("transfer-encoding")), (200, b"hello".as_slice(), true, vec!["chunked"]), "path={path}");
   }
 
-  let r = send_get(&server, "/stale-bytes").await;
+  let r = send_get(server, "/stale-bytes").await;
   assert_eq!((r.status(), r.header("content-length").as_deref(), r.body()), (200, Some("5"), &b"hello"[..]));
-  let r = send_get(&server, "/shared-bytes").await;
+  let r = send_get(server, "/shared-bytes").await;
   assert_eq!((r.status(), r.header("content-length").as_deref(), r.body()), (200, Some("14"), shared.as_ref()));
-  let r = send_get(&server, "/stream-mixed").await;
+  let r = send_get(server, "/stream-mixed").await;
   assert_eq!((r.status(), r.body()), (200, &b"owned-static"[..]));
-  let r = send_get(&server, "/empty-nz").await;
+  let r = send_get(server, "/empty-nz").await;
   assert!(r.status() == 200 && r.body().is_empty() && r.header("content-length").as_deref() != Some("42"));
-  let r = send_get(&server, "/empty-z").await;
+  let r = send_get(server, "/empty-z").await;
   assert_eq!((r.status(), r.header("content-length").as_deref(), r.body()), (200, Some("0"), &b""[..]));
-  let r = send(&server, TestRequest::head("/head-decl")).await;
+  let r = send(server, TestRequest::head("/head-decl")).await;
   assert_eq!((r.status(), r.header("content-length").as_deref(), r.body()), (200, Some("1234"), &b""[..]));
   for path in ["/head-dup-empty", "/head-bad-empty"] {
-    let r = send(&server, TestRequest::head(path)).await;
+    let r = send(server, TestRequest::head(path)).await;
     assert_eq!((r.status(), r.body().is_empty(), r.headers().get_all("content-length").is_empty()), (200, true, true));
   }
 
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 }
 
 #[cfg(feature = "compression")]
 #[tokio::test]
 async fn stream_compression_respects_threshold_for_sized_streams_and_static_files() {
-  let ctx = Context::new();
-  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() }, ..ServerConfig::default() }).await;
+  let app = TestServer::with_cfg(|c| {
+    c.compression = CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() };
+  })
+  .await;
+  let (ctx, server) = (&app.ctx, &app.server);
   let (below, at, above) = ("a".repeat(32), "b".repeat(64), "c".repeat(128));
 
   for (path, payload) in [("/explicit-below", below.clone()), ("/explicit-at", at.clone()), ("/explicit-above", above.clone())] {
     server
       .get(
-        &ctx,
+        ctx,
         path,
         Arc::new(move |_, _, _| {
           let data = payload.clone();
@@ -1163,7 +1179,7 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
   }
   for (path, payload, set_cl) in [("/header-below", below.clone(), true), ("/header-at", at.clone(), true), ("/header-above", above.clone(), true), ("/unknown-len", below.clone(), false)] {
     server
-      .get_async(&ctx, path, move |_, res| {
+      .get_async(ctx, path, move |_, res| {
         let data = payload.clone();
         async move {
           res.set_header("content-type", "text/plain; charset=utf-8");
@@ -1178,15 +1194,15 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
   }
 
   for path in ["/explicit-below", "/header-below"] {
-    let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
+    let r = send(server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
     assert_eq!((r.status(), r.header("content-encoding"), r.header("content-length").as_deref(), r.text()), (200, None, Some("32"), below.clone()));
   }
   for (path, expected) in [("/explicit-at", &at), ("/explicit-above", &above), ("/header-at", &at), ("/header-above", &above), ("/unknown-len", &below)] {
-    let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
+    let r = send(server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
     assert_eq!((r.status(), r.header("content-encoding").as_deref()), (200, Some("gzip")), "{path}");
     assert_eq!(String::from_utf8(decompress_all(CompressionEncoding::Gzip, r.body())).unwrap(), *expected);
   }
-  ctx.fiber().dispose().await.unwrap();
+  app.dispose().await;
 
   #[cfg(feature = "static-files")]
   {
@@ -1210,9 +1226,8 @@ mod ssr {
   use std::sync::Arc;
   use std::sync::atomic::{AtomicBool, Ordering};
 
-  use crate::common::{TestResponse, collect_stream, in_mem, send_get, start_server};
-  use cordis_core::Context;
-  use cordis_server::{BodyLimit, CompressionConfig, FinalizedBody, Headers, Request, ServerConfig};
+  use crate::common::{TestResponse, TestServer, collect_stream, no_comp_cfg, send_get};
+  use cordis_server::{FinalizedBody, Request};
   use cordis_ssr::{ErrorMode, NoncePolicy, PageInfo, RenderHead, RenderOptions, ResponseMeta, SsrError, document, h, suspense, try_suspense};
   use futures_util::StreamExt;
 
@@ -1230,27 +1245,27 @@ mod ssr {
 
   #[tokio::test]
   async fn set_html_stream_with_options_defaults_csp_rotation_and_custom_csp() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let app = TestServer::no_compression().await;
+    let (ctx, server) = (&app.ctx, &app.server);
     let base_opts = RenderOptions::new();
 
     let mk_page = |title: &'static str, body: &'static str| {
       document("en", h("head").child(h("title").text(title)), h("body").child(h("main").child(suspense(h("p").text("loading"), async move { h("p").text(body) }))))
     };
     server
-      .get_async(&ctx, "/stream", move |_, res| async move {
+      .get_async(ctx, "/stream", move |_, res| async move {
         res.set_html_stream_with_options(mk_page("Stream Page", "loaded-chunk"), RenderOptions::default());
         Ok(())
       })
       .unwrap();
     server
-      .get_async(&ctx, "/stream-no-nonce", move |_, res| async move {
+      .get_async(ctx, "/stream-no-nonce", move |_, res| async move {
         res.set_html_stream_with_options(mk_page("No Nonce", "no-nonce-chunk"), RenderOptions::default().with_nonce_policy(NoncePolicy::Disabled));
         Ok(())
       })
       .unwrap();
     server
-      .get_async(&ctx, "/stream-explicit", move |_, res| async move {
+      .get_async(ctx, "/stream-explicit", move |_, res| async move {
         res.set_html_stream_with_options(mk_page("Explicit", "explicit-chunk"), RenderOptions::default().with_nonce("caller-explicit-nonce"));
         Ok(())
       })
@@ -1258,7 +1273,7 @@ mod ssr {
 
     let (b1, b2, b3) = (base_opts.clone(), base_opts.clone(), base_opts);
     server
-      .get_async(&ctx, "/suspense-csp", move |_, res| {
+      .get_async(ctx, "/suspense-csp", move |_, res| {
         let o = b1.for_request();
         async move {
           res.set_html_stream_with_options(mk_page("CSP", "resolved"), o);
@@ -1267,7 +1282,7 @@ mod ssr {
       })
       .unwrap();
     server
-      .get_async(&ctx, "/meta-csp", move |_, res| {
+      .get_async(ctx, "/meta-csp", move |_, res| {
         let o = b2.for_request();
         async move {
           o.response.insert_header("content-security-policy", "default-src 'none'; script-src 'self'");
@@ -1277,7 +1292,7 @@ mod ssr {
       })
       .unwrap();
     server
-      .get_async(&ctx, "/middleware-csp", move |_, res| {
+      .get_async(ctx, "/middleware-csp", move |_, res| {
         let o = b3.for_request();
         async move {
           res.set_header("Content-Security-Policy", "default-src 'self'; script-src 'strict-dynamic'");
@@ -1287,7 +1302,7 @@ mod ssr {
       })
       .unwrap();
 
-    let resp = send_get(&server, "/stream").await;
+    let resp = send_get(server, "/stream").await;
     assert_eq!(
       (resp.header("content-type").as_deref(), resp.header("x-content-type-options").as_deref(), resp.header("cache-control").as_deref()),
       (Some("text/html; charset=utf-8"), Some("nosniff"), Some("no-store"))
@@ -1296,36 +1311,36 @@ mod ssr {
     let html = resp.text();
     assert!(html.contains("<!doctype html>") && html.contains("loading") && html.contains("loaded-chunk"));
 
-    let no_nonce = send_get(&server, "/stream-no-nonce").await;
+    let no_nonce = send_get(server, "/stream-no-nonce").await;
     assert!(no_nonce.status() == 200 && no_nonce.header("content-security-policy").is_none());
     let nn_html = no_nonce.text();
     assert!(nn_html.contains("no-nonce-chunk") && nn_html.contains("<script>") && !nn_html.contains("nonce="));
 
-    let explicit = send_get(&server, "/stream-explicit").await;
+    let explicit = send_get(server, "/stream-explicit").await;
     assert_eq!((explicit.status(), explicit.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-caller-explicit-nonce'")));
     assert!(explicit.text().contains("<script nonce=\"caller-explicit-nonce\">"));
 
-    let n1 = assert_csp_nonce(&send_get(&server, "/suspense-csp").await);
-    let n2 = assert_csp_nonce(&send_get(&server, "/suspense-csp").await);
+    let n1 = assert_csp_nonce(&send_get(server, "/suspense-csp").await);
+    let n2 = assert_csp_nonce(&send_get(server, "/suspense-csp").await);
     assert_ne!(n1, n2, "consecutive requests must rotate CSP nonces");
 
-    let m = send_get(&server, "/meta-csp").await;
+    let m = send_get(server, "/meta-csp").await;
     assert_eq!((m.status(), m.header("content-security-policy").as_deref()), (200, Some("default-src 'none'; script-src 'self'")));
-    let mw = send_get(&server, "/middleware-csp").await;
+    let mw = send_get(server, "/middleware-csp").await;
     assert_eq!((mw.status(), mw.header("content-security-policy").as_deref()), (200, Some("default-src 'self'; script-src 'strict-dynamic'")));
 
-    ctx.fiber().dispose().await.unwrap();
+    app.dispose().await;
   }
 
   #[tokio::test]
   async fn set_html_stream_with_options_propagates_response_meta_status_headers_and_seals() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let app = TestServer::no_compression().await;
+    let (ctx, server) = (&app.ctx, &app.server);
     let late_write_succeeded = Arc::new(AtomicBool::new(true));
     let late_flag = Arc::clone(&late_write_succeeded);
 
     server
-      .get_async(&ctx, "/not-found", move |_, res| {
+      .get_async(ctx, "/not-found", move |_, res| {
         let late_flag = Arc::clone(&late_flag);
         async move {
           let meta = ResponseMeta::new();
@@ -1350,7 +1365,7 @@ mod ssr {
       .unwrap();
 
     server
-      .get_async(&ctx, "/protected", |req, res| async move {
+      .get_async(ctx, "/protected", |req, res| async move {
         let meta = ResponseMeta::new();
         let opts = RenderOptions::new().with_response_meta(meta.clone());
         let info = PageInfo::new(req.path().to_owned(), "Protected").with_response_meta(meta);
@@ -1368,7 +1383,7 @@ mod ssr {
       })
       .unwrap();
 
-    let nf = send_get(&server, "/not-found").await;
+    let nf = send_get(server, "/not-found").await;
     assert_eq!(
       (nf.status(), nf.header("cache-control").as_deref(), nf.header("content-type").as_deref(), nf.header("x-content-type-options").as_deref()),
       (404, Some("public, max-age=60"), Some("text/html; charset=utf-8"), Some("nosniff"))
@@ -1376,18 +1391,19 @@ mod ssr {
     assert_eq!(nf.headers().get_all("set-cookie"), vec!["a=1; Path=/", "b=2; HttpOnly"]);
     assert!(nf.header("x-clean").is_none() && nf.header("x-injected").is_none() && nf.text().contains("Resource Missing") && !late_write_succeeded.load(Ordering::SeqCst));
 
-    let redir = send_get(&server, "/protected").await;
+    let redir = send_get(server, "/protected").await;
     assert_eq!((redir.status(), redir.header("location").as_deref()), (302, Some("/login")));
     assert!(redir.text().contains("Redirecting"));
-    ctx.fiber().dispose().await.unwrap();
+    app.dispose().await;
   }
 
   #[tokio::test]
   async fn set_html_stream_with_options_propagates_strict_and_fallback_errors() {
-    let (ctx, server) = in_mem(ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+    let app = TestServer::in_memory(no_comp_cfg());
+    let (ctx, server) = (&app.ctx, &app.server);
     for (path, title, mode) in [("/strict-err", "Strict", ErrorMode::Strict), ("/fallback-err", "Fallback", ErrorMode::Fallback)] {
       server
-        .get_async(&ctx, path, move |_, res| async move {
+        .get_async(ctx, path, move |_, res| async move {
           let page = document(
             "en",
             h("head").child(h("title").text(title)),
@@ -1399,7 +1415,7 @@ mod ssr {
         .unwrap();
     }
 
-    let strict = server.inject(Request::new("GET", "/strict-err", Headers::new(), None, BodyLimit::default())).await;
+    let strict = server.inject(Request::get("/strict-err")).await;
     assert_eq!(strict.status, 200);
     let FinalizedBody::Stream { stream, .. } = strict.body else { panic!("expected stream") };
     let mut s = stream.into_inner().unwrap();
@@ -1412,9 +1428,9 @@ mod ssr {
     }
     assert!(saw_err);
 
-    let FinalizedBody::Stream { stream, .. } = server.inject(Request::new("GET", "/fallback-err", Headers::new(), None, BodyLimit::default())).await.body else { panic!("expected stream") };
+    let FinalizedBody::Stream { stream, .. } = server.inject(Request::get("/fallback-err")).await.body else { panic!("expected stream") };
     assert!(String::from_utf8(collect_stream(stream.into_inner().unwrap()).await).unwrap().contains("temporarily unavailable"));
-    ctx.fiber().dispose().await.unwrap();
+    app.dispose().await;
   }
 }
 
@@ -1430,7 +1446,7 @@ mod static_files {
   use std::sync::{Arc, Mutex};
   use std::time::Duration;
 
-  use crate::common::{HookedLocalFs, StaticApp, TempDirGuard, TestRequest, collect_stream, connect_loopback, hdrs, mount_static, send, send_get, start_server, write_files};
+  use crate::common::{HookedLocalFs, StaticApp, TempDirGuard, TestRequest, collect_stream, connect_loopback, hdrs, mount_static, no_comp_cfg as no_comp, send, send_get, start_server, write_files};
   use cordis_core::Context;
   use cordis_fs::{
     BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult,
@@ -1438,16 +1454,12 @@ mod static_files {
   };
   use cordis_server::http::{decode_percent_lenient, format_http_date, if_range_matches};
   use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig, parse_single_byte_range};
-  use cordis_server::{BodyLimit, CompressionConfig, FinalizedBody, Headers, HttpResponseData, Request, Server, ServerConfig, ServerIntercept};
+  use cordis_server::{FinalizedBody, Headers, HttpResponseData, Request, Server, ServerConfig, ServerIntercept};
   use futures_util::StreamExt;
   #[cfg(unix)]
   use futures_util::future::join_all;
   use tokio::io::{AsyncReadExt, AsyncWriteExt};
   use url::Url;
-
-  fn no_comp() -> ServerConfig {
-    ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
-  }
 
   async fn mount_confined(root: &Path) -> (Context, Server, cordis_fs::MountGuard) {
     let ctx = Context::new();
@@ -2119,21 +2131,21 @@ mod static_files {
     })
     .await;
 
-    let small_r = app.server.inject(Request::new("GET", "/small.txt", Headers::new(), None, BodyLimit::default())).await;
+    let small_r = app.server.inject(Request::get("/small.txt")).await;
     assert!(small_r.status == 200 && matches!(small_r.body, FinalizedBody::Bytes(ref b) if b.as_ref() == small.as_slice()));
 
-    let large_r = app.server.inject(Request::new("GET", "/large.bin", Headers::new(), None, BodyLimit::default())).await;
+    let large_r = app.server.inject(Request::get("/large.bin")).await;
     assert_eq!(large_r.status, 200);
     let FinalizedBody::Stream { stream, content_length } = large_r.body else { panic!("expected stream") };
     assert_eq!((content_length, collect_stream(stream.into_inner().unwrap()).await), (Some(large.len() as u64), large.clone()));
 
-    let range_r = app.server.inject(Request::new("GET", "/large.bin", hdrs(&[("range", "bytes=0-15")]), None, BodyLimit::default())).await;
+    let range_r = app.server.inject(Request::get("/large.bin").with_header("range", "bytes=0-15")).await;
     assert_eq!((range_r.status, range_r.headers.get("content-range").as_deref()), (206, Some("bytes 0-15/307200")));
     assert!(matches!(range_r.body, FinalizedBody::Bytes(ref b) if b.as_ref() == &large[..16]));
 
-    let head_r = app.server.inject(Request::new("HEAD", "/large.bin", Headers::new(), None, BodyLimit::default())).await;
+    let head_r = app.server.inject(Request::head("/large.bin")).await;
     assert!(head_r.status == 200 && matches!(head_r.body, FinalizedBody::Head { content_length: Some(307_200) }));
-    assert_eq!(app.server.inject(Request::new("GET", "/private/secret.txt", Headers::new(), None, BodyLimit::default())).await.status, 404);
+    assert_eq!(app.server.inject(Request::get("/private/secret.txt")).await.status, 404);
     app.dispose().await;
   }
 
@@ -2315,7 +2327,7 @@ mod static_files {
       std::fs::write(&target, &initial).unwrap();
       provider.set(false, vec![ReadAction::StreamChunks(chunks.clone()), ReadAction::StreamChunks(chunks)]);
 
-      let resp = server.inject(Request::new("GET", "/data.txt", Headers::new(), None, BodyLimit::default())).await;
+      let resp = server.inject(Request::get("/data.txt")).await;
       assert_eq!(resp.status, 200);
       let FinalizedBody::Stream { mut stream, content_length } = resp.body else { panic!("expected stream") };
       assert_eq!(content_length, Some(initial.len() as u64));

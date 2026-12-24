@@ -1,8 +1,8 @@
 use crate::abi::{WasmConfigEntry, WasmEventEnvelope, WasmLogLevel, WasmLogSink, WasmPluginAbiVersion, WasmPluginConfig, decode_postcard, encode_postcard, is_reserved_service_name};
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
-use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
+use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{WasmConfigSchema, WasmPluginManifest, WasmWasiPolicy, WasmWasiPreopenMode, parse_blake3_hex, read_regular_file_bounded_io, read_regular_file_relative_bounded_io};
-use crate::safe_open::{CapDir, SafeOpenOptions, create_dir_all_leaf_nofollow, is_symlink_io_error, open_dir_nofollow, open_file_nofollow_in_dir};
+use crate::safe_open::{CapDir, is_symlink_io_error, open_dir_nofollow};
 use crate::signature::{
   TrustStore, VerifiedWasmArtifact, WasmSignedEnvelope, WasmTrustPolicy, decode_wasm_envelope, manifest_canonical_digest, verify_wasm_envelope_with_digest, wasm_signature_sidecar_path,
 };
@@ -33,7 +33,7 @@ use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Notify, Semaphore, TryAcquireError, mpsc, watch};
 use url::Url;
 use wasmtime::component::{Component as WasmComponent, Linker, WasmList, WasmStr};
-use wasmtime::{Cache, CacheConfig, Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
+use wasmtime::{Config, Engine, EngineWeak, InstanceAllocationStrategy, PoolingAllocationConfig, ResourceLimiter, Store, StoreContextMut, StoreLimits, Trap, UpdateDeadline};
 use wasmtime_wasi::FsPerms;
 use wasmtime_wasi::cli::{IsTerminal, StdoutStream};
 use wasmtime_wasi::clocks::{HostMonotonicClock, HostWallClock};
@@ -1909,42 +1909,34 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
       if let Err(err) = charge_host_call(&mut store, "call")? {
         return Ok((Err(err),));
       }
-      // Fast path: read & validate service/method once; if the service cache is warm and the
-      // service is a borrowed sync handler, dispatch directly from linear memory with zero input allocations.
       let cacheable = store.data_mut().sync_service_cache_epoch();
-      let (service_owned, method_owned) = {
+      let (cached_svc, service_owned, method_owned) = {
         let svc_str = service.to_str(&store)?;
         let meth_str = method.to_str(&store)?;
         let payload_slice = payload.as_le_slice(&store);
         if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
           return Ok((Err(err),));
         }
-        if cacheable && let Some(svc) = store.data().service_cache.get(svc_str.as_ref()).cloned() {
-          if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &meth_str, payload_slice) {
-            let out = res.and_then(|resp| {
-              store.data().check_payload_size(resp.len())?;
-              Ok(resp)
-            });
-            return Ok((out,));
-          }
-          let service_owned = svc_str.into_owned();
-          let method_owned = meth_str.into_owned();
-          let payload_vec = payload_slice.to_vec();
-          return Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,));
+        let cached = if cacheable { store.data().service_cache.get(svc_str.as_ref()).cloned() } else { None };
+        if let Some(ref svc) = cached
+          && let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &meth_str, payload_slice)
+        {
+          return Ok((res.and_then(|resp| store.data().check_payload_size(resp.len()).map(|()| resp)),));
         }
-        (svc_str.into_owned(), meth_str.into_owned())
+        (cached, svc_str.into_owned(), meth_str.into_owned())
       };
-      let svc = match store.data_mut().resolve_rpc_service(&service_owned) {
-        Ok(svc) => svc,
-        Err(err) => return Ok((Err(err),)),
+      let svc = match cached_svc {
+        Some(svc) => svc,
+        None => match store.data_mut().resolve_rpc_service(&service_owned) {
+          Ok(svc) => {
+            if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &method_owned, payload.as_le_slice(&store)) {
+              return Ok((res.and_then(|resp| store.data().check_payload_size(resp.len()).map(|()| resp)),));
+            }
+            svc
+          }
+          Err(err) => return Ok((Err(err),)),
+        },
       };
-      if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &method_owned, payload.as_le_slice(&store)) {
-        let out = res.and_then(|resp| {
-          store.data().check_payload_size(resp.len())?;
-          Ok(resp)
-        });
-        return Ok((out,));
-      }
       let payload_vec = payload.as_le_slice(&store).to_vec();
       Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,))
     })
@@ -1975,13 +1967,11 @@ struct CachedCompiledPlugin {
 type InFlightCompileOutcome = Option<Result<CachedCompiledPlugin, String>>;
 type InFlightCompileSender = watch::Sender<InFlightCompileOutcome>;
 type InFlightCompileMap = Arc<Mutex<HashMap<Blake3Hash, InFlightCompileSender>>>;
-type PendingDiskCacheWarning = (Option<PathBuf>, String);
 
 const WASM_MAGIC: &[u8] = b"\0asm";
 const WASM_CORE_MODULE_VERSION: &[u8] = b"\x01\x00\x00\x00";
 const WASM_COMPONENT_MODEL_VERSION: &[u8] = b"\x0d\x00\x01\x00";
 const WASM_LEDGER_PAYLOAD_DOMAIN: &[u8] = b"cordis:wasm:ledger:v1\0";
-static NEXT_DISK_CACHE_PROBE_ID: AtomicU64 = AtomicU64::new(1);
 static NEXT_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone)]
@@ -2016,8 +2006,6 @@ impl CompiledWasmPlugin {
   }
 }
 
-const INLINE_FIBER_STACK_CAP: usize = 8;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct ActivePluginFrame {
   fiber_id: u64,
@@ -2025,60 +2013,27 @@ struct ActivePluginFrame {
 }
 
 #[derive(Clone)]
-enum ActivePluginStack {
-  Inline { items: [ActivePluginFrame; INLINE_FIBER_STACK_CAP], len: u8 },
-  Spilled(Vec<ActivePluginFrame>),
-}
+struct ActivePluginStack(Vec<ActivePluginFrame>);
 
 impl ActivePluginStack {
   #[inline]
   fn single(frame: ActivePluginFrame) -> Self {
-    let mut items = [ActivePluginFrame { fiber_id: 0, instance_id: None }; INLINE_FIBER_STACK_CAP];
-    items[0] = frame;
-    Self::Inline { items, len: 1 }
+    Self(vec![frame])
   }
-
   #[inline]
   fn push_cloned(&self, frame: ActivePluginFrame) -> Self {
-    match self {
-      Self::Inline { items, len } => {
-        let n = usize::from(*len);
-        if n < INLINE_FIBER_STACK_CAP {
-          let mut next = *items;
-          next[n] = frame;
-          Self::Inline { items: next, len: *len + 1 }
-        } else {
-          let mut vec = Vec::with_capacity(n + 1);
-          vec.extend_from_slice(&items[..n]);
-          vec.push(frame);
-          Self::Spilled(vec)
-        }
-      }
-      Self::Spilled(vec) => {
-        let mut next = Vec::with_capacity(vec.len() + 1);
-        next.extend_from_slice(vec);
-        next.push(frame);
-        Self::Spilled(next)
-      }
-    }
+    let mut next = Vec::with_capacity(self.0.len() + 1);
+    next.extend_from_slice(&self.0);
+    next.push(frame);
+    Self(next)
   }
-
-  #[inline]
-  fn as_slice(&self) -> &[ActivePluginFrame] {
-    match self {
-      Self::Inline { items, len } => &items[..usize::from(*len)],
-      Self::Spilled(vec) => vec.as_slice(),
-    }
-  }
-
   #[inline]
   fn count(&self, fiber_id: u64) -> usize {
-    self.as_slice().iter().filter(|f| f.fiber_id == fiber_id).count()
+    self.0.iter().filter(|f| f.fiber_id == fiber_id).count()
   }
-
   #[inline]
   fn has_instance(&self, fiber_id: u64, instance_id: u64) -> bool {
-    self.as_slice().iter().any(|f| f.fiber_id == fiber_id && f.instance_id == Some(instance_id))
+    self.0.iter().any(|f| f.fiber_id == fiber_id && f.instance_id == Some(instance_id))
   }
 }
 
@@ -2652,14 +2607,6 @@ impl WasmPluginHandle {
       WasmPluginHealth::Healthy
     }
   }
-
-  pub fn pool_metrics(&self) -> WasmPoolMetrics {
-    let max_instances = self.pool.max_instances;
-    let available_permits = self.pool.permits.available_permits().min(max_instances);
-    let active_instances = max_instances.saturating_sub(available_permits);
-    let idle_instances = self.pool.lock_state().idle.len();
-    WasmPoolMetrics { max_instances, available_permits, active_instances, idle_instances }
-  }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -2667,14 +2614,6 @@ pub enum WasmPluginHealth {
   Healthy,
   Aborted,
   Disposed,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WasmPoolMetrics {
-  pub max_instances: usize,
-  pub available_permits: usize,
-  pub active_instances: usize,
-  pub idle_instances: usize,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2687,26 +2626,6 @@ pub struct WasmPluginMetricsSnapshot {
   pub total_latency_us: u64,
   pub max_latency_us: u64,
   pub avg_latency_us: u64,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WasmAllocatorMetricsSnapshot {
-  pub core_instances: u64,
-  pub component_instances: u64,
-  pub memories: usize,
-  pub tables: usize,
-  pub stacks: usize,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WasmLoaderMetricsSnapshot {
-  pub cached_component_count: usize,
-  pub compile_count: u64,
-  pub in_flight_compiles: usize,
-  pub disk_cache_hits: usize,
-  pub disk_cache_misses: usize,
-  pub ledger_len: usize,
-  pub allocator: Option<WasmAllocatorMetricsSnapshot>,
 }
 
 #[derive(Clone, Default)]
@@ -3085,120 +3004,14 @@ fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wa
   Ok(())
 }
 
-fn resolve_disk_cache_dir(configured: Option<&Path>) -> wasmtime::Result<PathBuf> {
-  if let Some(d) = configured {
-    return Ok(d.components().collect());
-  }
-  #[cfg(target_os = "macos")]
-  {
-    std::env::var_os("HOME")
-      .filter(|v| !v.is_empty())
-      .map(|h| PathBuf::from(h).join("Library/Caches/wasmtime"))
-      .ok_or_else(|| wasmtime::Error::msg("cannot determine default Wasmtime disk cache directory: HOME is not set"))
-  }
-  #[cfg(all(unix, not(target_os = "macos")))]
-  {
-    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
-      let p = PathBuf::from(xdg);
-      if p.is_absolute() {
-        return Ok(p.join("wasmtime"));
-      }
-    }
-    std::env::var_os("HOME")
-      .filter(|v| !v.is_empty())
-      .map(|h| PathBuf::from(h).join(".cache").join("wasmtime"))
-      .ok_or_else(|| wasmtime::Error::msg("cannot determine default Wasmtime disk cache directory: neither XDG_CACHE_HOME nor HOME is set"))
-  }
-  #[cfg(windows)]
-  {
-    std::env::var_os("LOCALAPPDATA")
-      .filter(|v| !v.is_empty())
-      .map(|l| PathBuf::from(l).join("wasmtime"))
-      .ok_or_else(|| wasmtime::Error::msg("cannot determine default Wasmtime disk cache directory: LOCALAPPDATA is not set"))
-  }
-  #[cfg(not(any(unix, windows)))]
-  {
-    Err(wasmtime::Error::msg("cannot determine default Wasmtime disk cache directory on this platform"))
-  }
-}
-
-fn prepare_disk_cache_dir(dir: &Path) -> wasmtime::Result<()> {
-  let cap_dir = create_dir_all_leaf_nofollow(dir, Some(0o700)).map_err(|e| wasmtime::Error::msg(format!("failed to open Wasmtime disk cache directory {} safely: {e}", dir.display())))?;
-  let meta = cap_dir.dir_metadata().map_err(|e| wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache directory {}: {e}", dir.display())))?;
-  if !meta.is_dir() {
-    return Err(wasmtime::Error::msg(format!("Wasmtime disk cache path is not a directory: {}", dir.display())));
-  }
-  #[cfg(unix)]
-  {
-    use crate::safe_open::CapMetadataExt as _;
-    if meta.mode() & 0o022 != 0 {
-      return Err(wasmtime::Error::msg(format!("refusing to use group- or world-writable Wasmtime disk cache directory {} (mode {:04o})", dir.display(), meta.mode() & 0o7777)));
-    }
-  }
-  let probe_name = format!(".cordis-wasm-cache-probe-{}-{}", std::process::id(), NEXT_DISK_CACHE_PROBE_ID.fetch_add(1, Ordering::Relaxed));
-  let file = open_file_nofollow_in_dir(&cap_dir, Path::new(&probe_name), SafeOpenOptions::write_create_new().with_mode(0o600))
-    .map_err(|e| wasmtime::Error::msg(format!("Wasmtime disk cache directory {} is not writable: {e}", dir.display())))?;
-  #[cfg(unix)]
-  let own = {
-    use crate::safe_open::CapMetadataExt as _;
-    use std::os::unix::fs::MetadataExt as _;
-    match file.metadata() {
-      Ok(pm) if pm.uid() == meta.uid() => Ok(()),
-      Ok(pm) => Err(wasmtime::Error::msg(format!("refusing to use Wasmtime disk cache directory {} owned by uid {} (expected uid {})", dir.display(), meta.uid(), pm.uid()))),
-      Err(e) => Err(wasmtime::Error::msg(format!("failed to inspect Wasmtime disk cache probe file {}: {e}", dir.join(&probe_name).display()))),
-    }
-  };
-  #[cfg(not(unix))]
-  let own: wasmtime::Result<()> = Ok(());
-  drop(file);
-  let rm = cap_dir.remove_file(&probe_name);
-  own?;
-  rm.map_err(|e| wasmtime::Error::msg(format!("failed to remove Wasmtime disk cache probe file {}: {e}", dir.join(&probe_name).display())))
-}
-
-fn init_disk_cache(cfg: &WasmDiskCacheConfig, log_sink: Option<&WasmLogSink>) -> Result<(Option<Cache>, Option<PendingDiskCacheWarning>), WasmHostError> {
-  if !cfg.enabled {
-    return Ok((None, None));
-  }
-  let resolved = resolve_disk_cache_dir(cfg.directory.as_deref());
-  let reported = resolved.as_ref().ok().cloned().or_else(|| cfg.directory.clone());
-  let res = resolved.and_then(|dir| {
-    prepare_disk_cache_dir(&dir)?;
-    let mut cc = CacheConfig::new();
-    cc.with_directory(&dir);
-    if let Some(i) = cfg.cleanup_interval {
-      cc.with_cleanup_interval(i);
-    }
-    if let Some(l) = cfg.files_total_size_soft_limit {
-      cc.with_files_total_size_soft_limit(l);
-    }
-    Cache::new(cc)
-  });
-  match res {
-    Ok(c) => Ok((Some(c), None)),
-    Err(e) if cfg.fallback_to_memory => {
-      let msg = e.to_string();
-      if let Some(sink) = log_sink {
-        sink("wasm.disk_cache", WasmLogLevel::Warn, &format!("failed to initialize Wasmtime persistent disk cache; falling back to memory-only caching: {msg}"));
-        Ok((None, None))
-      } else {
-        Ok((None, Some((reported, msg))))
-      }
-    }
-    Err(e) => Err(WasmHostError::from(e)),
-  }
-}
-
 struct BuiltEngineComponents {
   engine: Engine,
   linker: Arc<Linker<WasmStoreState>>,
   tick_epoch: Arc<AtomicU64>,
   epoch_tick_interval: Option<Duration>,
-  disk_cache: Option<Cache>,
-  pending_disk_cache_warning: Option<PendingDiskCacheWarning>,
 }
 
-fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLogSink>) -> Result<BuiltEngineComponents, WasmHostError> {
+fn build_engine_components(limits: &WasmResourceLimits) -> Result<BuiltEngineComponents, WasmHostError> {
   limits.validate()?;
   let mut cfg = Config::new();
   cfg
@@ -3207,13 +3020,6 @@ fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLo
     .epoch_interruption(true)
     .max_wasm_stack(limits.max_wasm_stack_bytes)
     .async_stack_size(limits.max_wasm_stack_bytes.saturating_add(1024 * 1024).max(2 * 1024 * 1024));
-  let (disk_cache, pending_disk_cache_warning) = match limits.disk_cache.as_ref() {
-    Some(c) => init_disk_cache(c, log_sink)?,
-    None => (None, None),
-  };
-  if let Some(c) = &disk_cache {
-    cfg.cache(Some(c.clone()));
-  }
   if limits.enable_pooling_allocator {
     let mut p = PoolingAllocationConfig::default();
     let tc = limits.pool_total_component_instances.max(1);
@@ -3240,7 +3046,7 @@ fn build_engine_components(limits: &WasmResourceLimits, log_sink: Option<&WasmLo
   add_host_to_linker(&mut linker)?;
   let tick_epoch = Arc::new(AtomicU64::new(0));
   let epoch_tick_interval = limits.epoch_tick_interval.map(|interval| register_epoch_ticker(&engine, Arc::clone(&tick_epoch), interval));
-  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval, disk_cache, pending_disk_cache_warning })
+  Ok(BuiltEngineComponents { engine, linker: Arc::new(linker), tick_epoch, epoch_tick_interval })
 }
 
 fn instantiate_plugin_pre(linker: &Linker<WasmStoreState>, component: &WasmComponent) -> Result<PluginPre, wasmtime::Error> {
@@ -3866,8 +3672,6 @@ pub struct WasmPluginLoader {
   tick_epoch: Arc<AtomicU64>,
   epoch_tick_interval: Option<Duration>,
   compile_count: Arc<AtomicU64>,
-  disk_cache: Option<Cache>,
-  pending_disk_cache_warning: Arc<Mutex<Option<PendingDiskCacheWarning>>>,
 }
 
 macro_rules! loader_accessors {
@@ -3888,7 +3692,7 @@ impl WasmPluginLoader {
   }
 
   fn build_with_log_sink(limits: WasmResourceLimits, log_sink: Option<WasmLogSink>) -> Result<Self, WasmHostError> {
-    let built = build_engine_components(&limits, log_sink.as_ref())?;
+    let built = build_engine_components(&limits)?;
     let dw = WasmWasiPolicy::bounded_logger();
     let wasi_policy = clamp_wasi_with_limits(&dw, &dw, &limits);
     let cap = limits.max_cached_components;
@@ -3911,36 +3715,9 @@ impl WasmPluginLoader {
       tick_epoch: built.tick_epoch,
       epoch_tick_interval: built.epoch_tick_interval,
       compile_count: Arc::new(AtomicU64::new(0)),
-      disk_cache: built.disk_cache,
-      pending_disk_cache_warning: Arc::new(Mutex::new(built.pending_disk_cache_warning)),
     })
   }
 
-  fn rebuild_engine(&mut self) -> Result<(), WasmHostError> {
-    let built = build_engine_components(&self.limits, self.log_sink.as_ref())?;
-    (self.engine, self.linker, self.tick_epoch, self.epoch_tick_interval, self.disk_cache) = (built.engine, built.linker, built.tick_epoch, built.epoch_tick_interval, built.disk_cache);
-    self.component_cache = Arc::new(Mutex::new(LruCache::with_capacity(self.limits.max_cached_components)));
-    self.in_flight = Arc::new(Mutex::new(HashMap::new()));
-    self.pending_disk_cache_warning = Arc::new(Mutex::new(built.pending_disk_cache_warning));
-    Ok(())
-  }
-
-  pub fn with_disk_cache(mut self, config: WasmDiskCacheConfig) -> Result<Self, WasmHostError> {
-    self.limits.disk_cache = Some(config);
-    self.rebuild_engine()?;
-    Ok(self)
-  }
-  pub fn with_disk_cache_dir(self, dir: impl Into<PathBuf>) -> Result<Self, WasmHostError> {
-    let mut c = self.limits.disk_cache.clone().unwrap_or_default();
-    c.enabled = true;
-    c.directory = Some(dir.into());
-    self.with_disk_cache(c)
-  }
-  pub fn without_disk_cache(mut self) -> Result<Self, WasmHostError> {
-    self.limits.disk_cache = None;
-    self.rebuild_engine()?;
-    Ok(self)
-  }
   pub fn with_trusted_key(mut self, pk: MlDsa65PublicKey) -> Self {
     let _ = Arc::make_mut(&mut self.trust_store).insert(pk);
     self
@@ -3950,9 +3727,6 @@ impl WasmPluginLoader {
     Ok(self)
   }
   pub fn with_log_sink(mut self, sink: WasmLogSink) -> Self {
-    if let Some((_dir, msg)) = lock(&self.pending_disk_cache_warning).take() {
-      sink("wasm.disk_cache", WasmLogLevel::Warn, &format!("failed to initialize Wasmtime persistent disk cache; falling back to memory-only caching: {msg}"));
-    }
     self.log_sink = Some(sink);
     self
   }
@@ -3979,11 +3753,6 @@ impl WasmPluginLoader {
     with_capability_ceiling(p: WasmCapabilityCeilingPolicy) => capability_ceiling = p;
   }
   loader_accessors! {
-    disk_cache_config(&self) -> Option<&WasmDiskCacheConfig> => self.limits.disk_cache.as_ref();
-    is_disk_cache_active(&self) -> bool => self.disk_cache.is_some();
-    disk_cache_dir(&self) -> Option<&Path> => self.disk_cache.as_ref().map(|c| c.directory().as_path());
-    disk_cache_hits(&self) -> usize => self.disk_cache.as_ref().map_or(0, Cache::cache_hits);
-    disk_cache_misses(&self) -> usize => self.disk_cache.as_ref().map_or(0, Cache::cache_misses);
     trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
     trust_store(&self) -> &TrustStore => &self.trust_store;
     #[doc(hidden)] compile_count(&self) -> u64 => self.compile_count.load(Ordering::Acquire);
@@ -4109,24 +3878,6 @@ impl WasmPluginLoader {
 
   pub fn cached_component_count(&self) -> usize {
     self.lock_cache().len()
-  }
-  pub fn metrics_snapshot(&self) -> WasmLoaderMetricsSnapshot {
-    let allocator = self.engine.pooling_allocator_metrics().map(|m| WasmAllocatorMetricsSnapshot {
-      core_instances: m.core_instances(),
-      component_instances: m.component_instances(),
-      memories: m.memories(),
-      tables: m.tables(),
-      stacks: m.stacks(),
-    });
-    WasmLoaderMetricsSnapshot {
-      cached_component_count: self.cached_component_count(),
-      compile_count: self.compile_count(),
-      in_flight_compiles: self.in_flight_len(),
-      disk_cache_hits: self.disk_cache_hits(),
-      disk_cache_misses: self.disk_cache_misses(),
-      ledger_len: self.ledger_len(),
-      allocator,
-    }
   }
   pub fn evict_cached_component(&self, bytes: &[u8]) -> bool {
     self.lock_cache().remove(&blake3_hash(bytes)).is_some()
@@ -4551,7 +4302,7 @@ impl WasmPluginLoader {
         if let Some(schema) = spec.manifest_schema.as_deref() {
           validate_manifest_config_bytes(schema, &spec.plugin_name, &config_bytes)?;
         }
-        let (event_tx, mut event_rx) = mpsc::channel(spec.limits.event_queue_capacity.max(1));
+        let (event_tx, event_rx) = mpsc::channel(spec.limits.event_queue_capacity.max(1));
         let aborted = Arc::new(AtomicBool::new(false));
         let (ea, aa) = (spec.engine.clone(), Arc::clone(&aborted));
         ctx.fiber().signal().on_abort(move || {
@@ -4615,45 +4366,42 @@ impl WasmPluginLoader {
         let (dh, dc, dobs) = (handle, ctx, spec.observer.clone());
         let delivery_stack = current_active_plugin_stack();
         let delivery_task = tokio::spawn(with_inherited_plugin_stack(delivery_stack.clone(), async move {
-          if max_instances <= 1 {
-            while dh.is_alive().await {
-              let Some(env) = event_rx.recv().await else {
+          enum EventRx {
+            Single(mpsc::Receiver<SharedWasmEvent>),
+            Shared(Arc<tokio::sync::Mutex<mpsc::Receiver<SharedWasmEvent>>>),
+          }
+          impl EventRx {
+            async fn recv(&mut self) -> Option<SharedWasmEvent> {
+              match self {
+                Self::Single(rx) => rx.recv().await,
+                Self::Shared(rx) => rx.lock().await.recv().await,
+              }
+            }
+          }
+          async fn run_delivery_loop(h: WasmPluginHandle, c: Context, obs: Option<WasmPluginObserver>, mut rx: EventRx) {
+            while h.is_alive().await {
+              let Some(env) = rx.recv().await else {
                 break;
               };
-              if !dh.is_alive().await {
+              if !h.is_alive().await {
                 break;
               }
-              if let Err(err) = dh.call_event_with_hops(&env.topic, &env.payload, env.hops).await
-                && !handle_delivery_err(dh.is_alive().await, &dobs, &dc, &err)
+              if let Err(err) = h.call_event_with_hops(&env.topic, &env.payload, env.hops).await
+                && !handle_delivery_err(h.is_alive().await, &obs, &c, &err)
               {
                 break;
               }
             }
+          }
+          if max_instances <= 1 {
+            run_delivery_loop(dh, dc, dobs, EventRx::Single(event_rx)).await;
             return;
           }
           let shared_rx = Arc::new(tokio::sync::Mutex::new(event_rx));
           let mut workers = tokio::task::JoinSet::new();
           for _ in 0..max_instances {
             let (h, c, obs, rx, stack) = (dh.clone(), dc.clone(), dobs.clone(), Arc::clone(&shared_rx), delivery_stack.clone());
-            workers.spawn(with_inherited_plugin_stack(stack, async move {
-              while h.is_alive().await {
-                let maybe_env = {
-                  let mut guard = rx.lock().await;
-                  guard.recv().await
-                };
-                let Some(env) = maybe_env else {
-                  break;
-                };
-                if !h.is_alive().await {
-                  break;
-                }
-                if let Err(err) = h.call_event_with_hops(&env.topic, &env.payload, env.hops).await
-                  && !handle_delivery_err(h.is_alive().await, &obs, &c, &err)
-                {
-                  break;
-                }
-              }
-            }));
+            workers.spawn(with_inherited_plugin_stack(stack, run_delivery_loop(h, c, obs, EventRx::Shared(rx))));
           }
           while let Some(res) = workers.join_next().await {
             if let Err(join_err) = res {
