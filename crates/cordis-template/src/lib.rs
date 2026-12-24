@@ -24,13 +24,9 @@ use cordis_ssr::{
   visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
-use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize};
 
 pub use cordis_ssr::{DEFAULT_MAX_JSON_DEPTH, TemplateValue};
-
-fn from_postcard_bounded<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, TemplateError> {
-  Ok(cordis_integrity::codec::decode_postcard_bounded(bytes)?)
-}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct SourceSpan {
@@ -150,19 +146,6 @@ impl From<PostcardDecodeError> for TemplateError {
   fn from(e: PostcardDecodeError) -> Self {
     Self::Codec(e.to_string())
   }
-}
-
-pub fn template_value_to_postcard(value: &TemplateValue) -> Result<Vec<u8>, TemplateError> {
-  encode_postcard(value).map_err(|e| TemplateError::Codec(e.to_string()))
-}
-pub fn template_value_from_postcard(bytes: &[u8]) -> Result<TemplateValue, TemplateError> {
-  from_postcard_bounded(bytes)
-}
-pub fn template_value_from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, TemplateValue>, TemplateError> {
-  from_postcard_bounded(bytes)
-}
-pub fn alloc_weight_capped(value: &TemplateValue, limit: usize) -> usize {
-  value.alloc_weight_capped(limit)
 }
 
 const DEFAULT_SLOT: &str = "default";
@@ -591,7 +574,7 @@ impl<'a, 'e> EvalVal<'a, 'e> {
       Self::Borrowed(v) => Ok(Cow::Borrowed(v)),
       Self::Owned(v) => Ok(Cow::Owned(v)),
       Self::Local(v) => {
-        budget.charge_alloc(alloc_weight_capped(v, budget.remaining_alloc()), sp)?;
+        budget.charge_alloc(v.alloc_weight_capped(budget.remaining_alloc()), sp)?;
         Ok(Cow::Owned(v.clone()))
       }
     }
@@ -699,7 +682,7 @@ where
     Expr::Var(name) if name == "props" && env.lookup(frames, name).is_none() => {
       let (mut total, limit) = (1usize, budget.remaining_alloc());
       env.props.for_each_merged(env.prop_schema, |k, v| {
-        total = total.saturating_add(k.len().max(1)).saturating_add(alloc_weight_capped(v, limit.saturating_sub(total)));
+        total = total.saturating_add(k.len().max(1)).saturating_add(v.alloc_weight_capped(limit.saturating_sub(total)));
         total > limit
       });
       budget.charge_alloc(total, sp)?;
@@ -768,7 +751,7 @@ where
         }
         BinOp::Add if matches!(la, TemplateValue::String(_)) || matches!(ra, TemplateValue::String(_)) => {
           let rem = budget.remaining_alloc();
-          let pre = alloc_weight_capped(la, rem).saturating_add(alloc_weight_capped(ra, rem));
+          let pre = la.alloc_weight_capped(rem).saturating_add(ra.alloc_weight_capped(rem));
           budget.charge_alloc(pre, sp)?;
           let s = match (la, ra) {
             (TemplateValue::String(a), TemplateValue::String(b)) => {
@@ -791,7 +774,7 @@ where
       let func = hosts.get(name).ok_or_else(|| TemplateError::vm(VmErrorKind::UnknownHostFunction(name.clone()), sp))?;
       let evaluated: Vec<_> = args.iter().map(|a| eval_expr_owned(a, env, frames, hosts, budget, sp)).collect::<Result<_, _>>()?;
       let out = func(&evaluated).map_err(|m| TemplateError::vm(VmErrorKind::HostCallFailed(m), sp))?;
-      budget.charge_alloc(alloc_weight_capped(&out, budget.remaining_alloc()), sp)?;
+      budget.charge_alloc(out.alloc_weight_capped(budget.remaining_alloc()), sp)?;
       Ok(EvalVal::Owned(out))
     }
     Expr::List(items) => {
@@ -903,7 +886,7 @@ fn eval_expr_owned(expr: &Expr, env: &EvalEnv<'_, '_>, frames: Option<&LoopFrame
     EvalVal::Owned(v) => Ok(v),
     v => {
       let r = v.as_ref();
-      budget.charge_alloc(alloc_weight_capped(r, budget.remaining_alloc()), sp)?;
+      budget.charge_alloc(r.alloc_weight_capped(budget.remaining_alloc()), sp)?;
       Ok(r.clone())
     }
   }
@@ -1065,7 +1048,7 @@ fn skip_ws(bytes: &[u8], p: &mut usize, end: usize) {
 }
 #[inline]
 fn tag_delim(b: Option<&u8>) -> bool {
-  b.is_some_and(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
+  b.is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
 #[inline]
 fn is_tag_end(bytes: &[u8], i: usize, end: usize) -> bool {
@@ -1131,9 +1114,9 @@ impl<'a> Scanner<'a> {
   fn scan_block_body(&mut self, mode: BlockMode, stop_kws: &[&str]) -> Result<Vec<IrOp>, TemplateError> {
     match mode {
       BlockMode::Content(ctx) => self.scan_body(None, stop_kws, ctx, None),
-      BlockMode::HtmlAttrs => {
+      BlockMode::HtmlAttrs(need_space) => {
         let (mut ops, mut lit) = (Vec::new(), String::new());
-        let _ = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws)?;
+        let _ = self.scan_html_attrs(&mut ops, &mut lit, None, stop_kws, need_space, None)?;
         Self::flush_lit(&mut ops, &mut lit);
         Ok(ops)
       }
@@ -1183,7 +1166,11 @@ impl<'a> Scanner<'a> {
             self.i += clen;
           } else if text_ctx == EscapeContext::Text && (rest.starts_with("<!") || rest.starts_with("<?")) {
             self.scan_markup_or_comment(&mut lit)?;
-          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut lit, named_slots.as_deref_mut())? {
+          } else if text_ctx == EscapeContext::Text
+            && let Some(off) = dynamic_tag_brace_offset(rest)
+          {
+            return Err(TemplateError::parse("dynamic interpolation is not allowed in HTML tag names", self.sp(self.i + off)));
+          } else if text_ctx == EscapeContext::Text && self.try_scan_raw_text_element(&mut ops, &mut lit, named_slots.as_deref_mut())? {
           } else if text_ctx == EscapeContext::Text
             && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
           {
@@ -1268,10 +1255,10 @@ impl<'a> Scanner<'a> {
           Ok(IrOp::RawExpr { expr: compile_expression(e, esp, self.limits)?, span: esp })
         }
         BlockMode::Content(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed inside HTML attribute values; use `{expr}` instead", sp)),
-        BlockMode::HtmlAttrs => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
+        BlockMode::HtmlAttrs(_) => Err(TemplateError::parse("raw `{@html ...}` expression is not allowed in HTML start-tag attribute position", sp)),
       }
     } else if matches!(t, ":else" | "/if" | "/each") || has_kw(t, ":else") {
-      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs) { sp } else { self.sp(t_off) }))
+      Err(TemplateError::parse(format!("unexpected block directive `{{{t}}}`"), if matches!(mode, BlockMode::HtmlAttrs(_)) { sp } else { self.sp(t_off) }))
     } else if let BlockMode::Content(context) = mode {
       let esp = self.sp(t_off);
       Ok(IrOp::TextExpr { expr: compile_expression(t, esp, self.limits)?, span: esp, context })
@@ -1297,7 +1284,7 @@ impl<'a> Scanner<'a> {
     }
     Ok(())
   }
-  fn try_scan_raw_text_element(&mut self, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<bool, TemplateError> {
+  fn try_scan_raw_text_element(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, named_slots: Option<&mut BTreeMap<String, Vec<IrOp>>>) -> Result<bool, TemplateError> {
     let Some(after_lt) = self.rest().strip_prefix('<') else { return Ok(false) };
     let nlen = html_tag_name_len(after_lt);
     let tag = &after_lt[..nlen];
@@ -1305,29 +1292,32 @@ impl<'a> Scanner<'a> {
       return Ok(false);
     }
     let open = self.i;
-    let (header, after, self_closing) = scan_tag_open(after_lt).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>`"), self.sp(open)))?;
+    let (mut elem_ops, mut elem_lit, mut detected_slot) = (Vec::new(), String::new(), None);
+    let (_, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, named_slots.is_some().then_some(&mut detected_slot))?;
     if self_closing {
       return Err(TemplateError::parse(format!("HTML5 forbids self-closing `<{tag}>`; use an explicit `</{tag}>` closing tag"), self.sp(open)));
     }
-    let after_open = self.end - after.len();
+    let after_open = self.i;
     let full_end = if tag.eq_ignore_ascii_case("plaintext") {
       self.end
     } else {
       after_open + find_raw_tag_close(&self.src[after_open..self.end], tag).ok_or_else(|| TemplateError::parse(format!("unclosed `<{tag}>` raw-text element"), self.sp(open)))?.1
     };
-    if let Some(slots) = named_slots
-      && let Some((sname, mut elem)) = extract_raw_open_tag_slot(tag, &header[nlen..])
-    {
-      elem.push_str(&self.src[after_open..full_end]);
-      if sname == DEFAULT_SLOT {
-        lit.push_str(&elem);
-      } else {
-        Self::push_lit(slots.entry(sname).or_default(), elem);
-      }
-    } else {
-      lit.push_str(&self.src[open..full_end]);
-    }
+    elem_lit.push_str(&self.src[after_open..full_end]);
     self.i = full_end;
+    if let Some(slots) = named_slots
+      && let Some(sname) = detected_slot
+      && sname != DEFAULT_SLOT
+    {
+      Self::flush_lit(&mut elem_ops, &mut elem_lit);
+      Self::push_ops(slots.entry(sname).or_default(), elem_ops);
+    } else {
+      if !elem_ops.is_empty() {
+        Self::flush_lit(ops, lit);
+        Self::push_ops(ops, elem_ops);
+      }
+      lit.push_str(&elem_lit);
+    }
     Ok(true)
   }
   fn scan_sub_range(&mut self, start: usize, end: usize, text_ctx: EscapeContext) -> Result<Vec<IrOp>, TemplateError> {
@@ -1339,16 +1329,20 @@ impl<'a> Scanner<'a> {
     let tag_name = &self.src[open + 1..open + 1 + nlen];
     lit.push_str(&self.src[open..open + 1 + nlen]);
     self.i = open + 1 + nlen;
-    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[])?))
+    Ok((tag_name, self.scan_html_attrs(ops, lit, slot_out, &[], false, Some((open, tag_name)))?))
   }
-  fn scan_html_attrs(&mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str]) -> Result<bool, TemplateError> {
+  fn scan_html_attrs(
+    &mut self, ops: &mut Vec<IrOp>, lit: &mut String, mut slot_out: Option<&mut Option<String>>, stop_kws: &[&str], mut stripped: bool, open_tag: Option<(usize, &str)>,
+  ) -> Result<bool, TemplateError> {
     let bytes = self.src.as_bytes();
-    let mut stripped = false;
     while self.i < self.end {
       let ws_start = self.i;
       skip_ws(bytes, &mut self.i, self.end);
       let attr_start = self.i;
       if self.i >= self.end {
+        if let Some((open, tag)) = open_tag {
+          return Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open)));
+        }
         lit.push_str(&self.src[ws_start..self.i]);
         return Ok(false);
       }
@@ -1363,16 +1357,21 @@ impl<'a> Scanner<'a> {
         return Ok(sc);
       }
       if b == b'{' {
-        lit.push_str(&self.src[ws_start..self.i]);
         if is_stop_kw(self.rest(), stop_kws) {
+          lit.push_str(&self.src[ws_start..self.i]);
           return Ok(false);
         }
+        let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
+        lit.push_str(&self.src[ws_start..self.i]);
         if self.rest().starts_with("{{") {
+          if need_space {
+            lit.push(' ');
+          }
           lit.push('{');
           self.i += 2;
         } else {
           Self::flush_lit(ops, lit);
-          ops.push(self.scan_brace_op(BlockMode::HtmlAttrs)?);
+          ops.push(self.scan_brace_op(BlockMode::HtmlAttrs(need_space))?);
           if self.i < self.end && !bytes[self.i].is_ascii_whitespace() && !is_tag_end(bytes, self.i, self.end) && !is_stop_kw(self.rest(), stop_kws) {
             return Err(TemplateError::parse("start-tag control block must be followed by whitespace or tag end", self.sp(self.i)));
           }
@@ -1422,6 +1421,9 @@ impl<'a> Scanner<'a> {
         lit.push_str(&self.src[ws_start..self.i]);
         stripped = false;
       }
+    }
+    if let Some((open, tag)) = open_tag {
+      return Err(TemplateError::parse(format!("unclosed `<{tag}>` start tag"), self.sp(open)));
     }
     Ok(false)
   }
@@ -1584,7 +1586,7 @@ impl<'a> Scanner<'a> {
     let iter_sp = self.sp(sp.offset + iter_lead);
     let iterable = compile_expression(iter_trimmed, iter_sp, self.limits)?;
     let mut body = self.scan_block_body(mode, &[":else", "/each"])?;
-    if matches!(mode, BlockMode::HtmlAttrs)
+    if matches!(mode, BlockMode::HtmlAttrs(_))
       && !body.is_empty()
       && !matches!(body.first(), Some(IrOp::StaticHtml(s)) if s.starts_with(|c: char| c.is_ascii_whitespace()))
       && !matches!(body.last(), Some(IrOp::StaticHtml(s)) if s.ends_with(|c: char| c.is_ascii_whitespace()))
@@ -1683,7 +1685,7 @@ impl<'a> Scanner<'a> {
 #[derive(Clone, Copy)]
 enum BlockMode {
   Content(EscapeContext),
-  HtmlAttrs,
+  HtmlAttrs(bool),
 }
 
 fn is_stop_kw(rest: &str, stop_kws: &[&str]) -> bool {
@@ -1732,39 +1734,18 @@ fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   }
 }
 
-fn extract_raw_open_tag_slot(tag: &str, attrs: &str) -> Option<(String, String)> {
-  let (mut slot_name, mut rest, mut stripped) = (None::<String>, attrs, false);
-  let mut out = String::with_capacity(tag.len() + attrs.len() + 2);
-  out.push('<');
-  out.push_str(tag);
-  while let Some((name, val, next)) = scan_html_attr(rest) {
-    let consumed = &rest[..rest.len() - next.len()];
-    if name.eq_ignore_ascii_case("slot")
-      && let Some(v) = val.filter(|v| !v.is_empty() && !v.contains(['{', '}']))
-    {
-      slot_name.get_or_insert_with(|| v.to_owned());
-      stripped = true;
-    } else {
-      let piece = if stripped && out.ends_with(|c: char| c.is_ascii_whitespace()) {
-        consumed.trim_start()
-      } else {
-        if stripped && !consumed.starts_with(|c: char| c.is_ascii_whitespace()) {
-          out.push(' ');
-        }
-        consumed
-      };
-      out.push_str(piece);
-      stripped = false;
-    }
-    rest = next;
+fn dynamic_tag_brace_offset(rest: &str) -> Option<usize> {
+  let after_lt = rest.strip_prefix('<')?;
+  let (base, tail) = if let Some(s) = after_lt.strip_prefix('/') { (2, s) } else { (1, after_lt) };
+  if tail.starts_with('{') && !tail.starts_with("{{") {
+    return Some(base);
   }
-  let sname = slot_name?;
-  if stripped && rest.is_empty() {
-    out.truncate(out.trim_end_matches(|c: char| c.is_ascii_whitespace()).len());
+  let first = *tail.as_bytes().first()?;
+  if !first.is_ascii_alphabetic() {
+    return None;
   }
-  out.push_str(rest);
-  out.push('>');
-  Some((sname, out))
+  let n = if first.is_ascii_uppercase() { tail.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')).count() } else { html_tag_name_len(tail) };
+  (tail[n..].starts_with('{') && !tail[n..].starts_with("{{")).then_some(base + n)
 }
 
 fn is_lowercase_html_start(rest: &str) -> bool {
@@ -2160,7 +2141,7 @@ fn write_val(v: &TemplateValue, budget: &mut VmBudget, sp: SourceSpan, segs: &mu
     }),
     TemplateValue::String(s) => write_str_mode(s, budget, sp, segs, mode, 0),
     other => {
-      let pre = alloc_weight_capped(other, budget.remaining_alloc());
+      let pre = other.alloc_weight_capped(budget.remaining_alloc());
       budget.charge_alloc(pre, sp)?;
       write_str_mode(&other.to_json_string(), budget, sp, segs, mode, pre)
     }
@@ -3508,6 +3489,9 @@ fn resolve_import_path(cur_path: &Path, spec: &str, namespace: Option<&Path>) ->
   (dep_path.starts_with(ns) && dep_path != ns).then_some(Some(dep_path)).ok_or_else(|| TemplateError::Cache(format!("template import `{spec}` escapes namespace `{}`", ns.display())))
 }
 
+pub const DEFAULT_MAX_CONCURRENT_RENDERS: usize = 32;
+pub const DEFAULT_RENDER_PERMIT_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
+
 #[derive(Clone)]
 pub struct TemplateConfig {
   pub limits: VmLimits,
@@ -3515,6 +3499,8 @@ pub struct TemplateConfig {
   pub max_artifacts: usize,
   pub max_source_bytes: usize,
   pub max_scoped_per_shard: usize,
+  pub max_concurrent_renders: usize,
+  pub render_permit_timeout: std::time::Duration,
 }
 impl Default for TemplateConfig {
   fn default() -> Self {
@@ -3524,6 +3510,8 @@ impl Default for TemplateConfig {
       max_artifacts: DEFAULT_MAX_ARTIFACTS,
       max_source_bytes: DEFAULT_MAX_SOURCE_BYTES,
       max_scoped_per_shard: DEFAULT_MAX_SCOPED_PER_SHARD,
+      max_concurrent_renders: DEFAULT_MAX_CONCURRENT_RENDERS,
+      render_permit_timeout: DEFAULT_RENDER_PERMIT_TIMEOUT,
     }
   }
 }
@@ -3587,6 +3575,10 @@ pub struct TemplateService {
   compiler: TemplateCompiler,
   limits: VmLimits,
   render_options: RenderOptions,
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  render_permits: Arc<tokio::sync::Semaphore>,
+  #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+  render_permit_timeout: std::time::Duration,
 }
 impl Default for TemplateService {
   fn default() -> Self {
@@ -3604,7 +3596,18 @@ impl TemplateService {
     cache.resolved.set_max_scoped(cfg.max_scoped_per_shard);
     cache.compiler = compiler;
     let resolved = Arc::clone(&cache.resolved);
-    Self { cache: Arc::new(RwLock::new(cache)), resolved, hosts: ArcSwap::from_pointee(HostRegistry::new()), compiler, limits: cfg.limits, render_options: cfg.render_options }
+    Self {
+      cache: Arc::new(RwLock::new(cache)),
+      resolved,
+      hosts: ArcSwap::from_pointee(HostRegistry::new()),
+      compiler,
+      limits: cfg.limits,
+      render_options: cfg.render_options,
+      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+      render_permits: Arc::new(tokio::sync::Semaphore::new(cfg.max_concurrent_renders.max(1))),
+      #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+      render_permit_timeout: cfg.render_permit_timeout,
+    }
   }
   pub fn cache(&self) -> Arc<RwLock<TemplateCache>> {
     Arc::clone(&self.cache)
@@ -3842,12 +3845,15 @@ pub use watcher_impl::{InvalidationListener, TemplateWatchInvalidation, Template
 
 #[cfg(all(feature = "server", not(target_arch = "wasm32")))]
 mod server_impl {
-  use super::{SlotErrorStore, TemplateError, TemplateService, TemplateStream, TemplateValue, VmErrorKind, render_to_ssr_html_inner, render_to_string, resolve_scoped_entry};
-  use cordis_core::Context as CordisContext;
+  use super::{
+    CompiledTemplate, RenderContext, SlotErrorStore, TemplateError, TemplateService, TemplateStream, TemplateValue, VmErrorKind, render_to_ssr_html_inner, render_to_string, resolve_scoped_entry,
+  };
+  use cordis_core::{Context as CordisContext, Scoped};
   use cordis_server::{HttpError, HttpMiddleware, HttpRoute, NativeBytes, Request, Response, RouteOptions, RoutePath, Server, ServerError};
   use cordis_ssr::{RenderOptions, render_stream_with_options};
   use futures_util::stream::Stream;
   use std::collections::HashMap;
+  use std::path::PathBuf;
   use std::pin::Pin;
   use std::sync::Arc;
   use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
@@ -3855,7 +3861,6 @@ mod server_impl {
   use std::time::Duration;
   use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-  const MAX_CONCURRENT_TEMPLATE_RENDERS: usize = 32;
   const TEMPLATE_RENDER_TIMEOUT: Duration = Duration::from_secs(5);
 
   struct CancelOnDrop {
@@ -3881,7 +3886,6 @@ mod server_impl {
   struct GuardedTemplateStream {
     stream: TemplateStream,
     guard: CancelOnDrop,
-    _permit: OwnedSemaphorePermit,
   }
   impl Stream for GuardedTemplateStream {
     type Item = Result<NativeBytes, ServerError>;
@@ -3924,8 +3928,27 @@ mod server_impl {
     }
   }
 
-  async fn run_blocking_render<T: Send + 'static>(cancel: &Arc<AtomicBool>, f: impl FnOnce() -> Result<T, TemplateError> + Send + 'static) -> Result<T, ServerError> {
-    let task = tokio::task::spawn_blocking(f);
+  async fn acquire_render_permit(permits: &Arc<Semaphore>, timeout: Duration) -> Result<OwnedSemaphorePermit, ServerError> {
+    let overloaded = || HttpError::new(503, Some("Service Unavailable")).with_code("TEMPLATE_OVERLOADED").with_header("retry-after", "1").into();
+    if timeout.is_zero() {
+      Arc::clone(permits).try_acquire_owned().map_err(|_| overloaded())
+    } else {
+      tokio::time::timeout(timeout, Arc::clone(permits).acquire_owned()).await.ok().and_then(Result::ok).ok_or_else(overloaded)
+    }
+  }
+
+  async fn render_mounted<T: Send + 'static>(
+    t: Scoped<TemplateService>, resolved: Arc<(PathBuf, Option<PathBuf>)>, permit: OwnedSemaphorePermit, cancel: &Arc<AtomicBool>,
+    render: impl FnOnce(&CompiledTemplate, &RenderContext) -> Result<T, TemplateError> + Send + 'static,
+  ) -> Result<(T, RenderOptions), ServerError> {
+    let cancel_bg = Arc::clone(cancel);
+    let task = tokio::task::spawn_blocking(move || {
+      let _permit = permit;
+      let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
+      let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
+      let out = render(&entry.tpl, &rc)?;
+      Ok((out, rc.options))
+    });
     match tokio::time::timeout(TEMPLATE_RENDER_TIMEOUT, task).await {
       Ok(Ok(Ok(v))) => Ok(v),
       Ok(Ok(Err(TemplateError::Cache(_)))) => Err(HttpError::new(404, Some("Not Found")).with_code("TEMPLATE_NOT_FOUND").into()),
@@ -3945,37 +3968,22 @@ mod server_impl {
     let templates = ctx.get_service::<TemplateService>().ok_or_else(|| TemplateError::Render("std:template `TemplateService` is not registered".into()))?;
     let resolved = Arc::new(resolve_scoped_entry(&templates, &template_id.into())?);
     let pfn = Arc::new(props_fn);
-    let render_permits = Arc::new(Semaphore::new(MAX_CONCURRENT_TEMPLATE_RENDERS));
     let h: HttpMiddleware = Arc::new(move |req, res, _| {
-      let (t, resolved, f, permits) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn), Arc::clone(&render_permits));
+      let (t, resolved, f) = (templates.clone(), Arc::clone(&resolved), Arc::clone(&pfn));
       Box::pin(async move {
-        let permit = permits.acquire_owned().await.map_err(|_| ServerError::internal("template renderer unavailable"))?;
+        let permit = acquire_render_permit(&t.render_permits, t.render_permit_timeout).await?;
         let props = f(&req);
         let cancel = Arc::new(AtomicBool::new(false));
         let mut guard = CancelOnDrop::new(Arc::clone(&cancel));
-        let cancel_bg = Arc::clone(&cancel);
         if stream {
           let slot_errors = SlotErrorStore::default();
           let slot_errors_bg = slot_errors.clone();
-          let (html, opts, permit) = run_blocking_render(&cancel, move || {
-            let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-            let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
-            let html = render_to_ssr_html_inner(&entry.tpl, &props, &rc, true, Some(&slot_errors_bg))?;
-            Ok((html, rc.options, permit))
-          })
-          .await?;
+          let (html, opts) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_ssr_html_inner(tpl, &props, rc, true, Some(&slot_errors_bg))).await?;
           apply_ssr_options(&res, &opts);
           let tpl_stream = TemplateStream { inner: Some(render_stream_with_options(html, opts)), cancel: Some(cancel), slot_errors: Some(slot_errors) };
-          res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard, _permit: permit }));
+          res.native_stream(Box::pin(GuardedTemplateStream { stream: tpl_stream, guard }));
         } else {
-          let (html, opts) = run_blocking_render(&cancel, move || {
-            let _permit = permit;
-            let entry = t.resolve_for_render(&resolved.0, resolved.1.as_deref())?;
-            let rc = t.build_render_context(&entry.graph).with_cancel_flag(cancel_bg);
-            let html = render_to_string(&entry.tpl, &props, &rc)?;
-            Ok((html, rc.options))
-          })
-          .await?;
+          let (html, opts) = render_mounted(t, resolved, permit, &cancel, move |tpl, rc| render_to_string(tpl, &props, rc)).await?;
           guard.disarm();
           res.set_html_with_options(html, &opts);
         }
