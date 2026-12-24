@@ -669,10 +669,10 @@ mod runtime {
         }
       }
     }
-    fn filter_emit_once(mut self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+    fn retain_by(mut self, mut keep: impl FnMut(HeadKey) -> bool) -> Vec<Html> {
       let mut drop_idx: Option<Vec<bool>> = None;
       for (k, i) in self.1 {
-        if k.emit_once() && !em.insert(k) {
+        if !keep(k) {
           drop_idx.get_or_insert_with(|| vec![false; self.0.len()])[i] = true;
         }
       }
@@ -682,25 +682,25 @@ mod runtime {
       }
       self.0
     }
+    fn filter_emit_once(self, em: &mut HashSet<HeadKey>) -> Vec<Html> {
+      self.retain_by(|k| !k.emit_once() || em.insert(k))
+    }
     fn filter_resolved(node: Html, seen: &mut HashSet<HeadKey>, em: &mut HashSet<HeadKey>) -> Html {
       let mut hc = Self::default();
       hc.extend([node]);
-      let mut drop_idx: Option<Vec<bool>> = None;
-      for (k, i) in hc.1 {
+      let mut kept = hc.retain_by(|k| {
         if !seen.insert(k.clone()) {
-          drop_idx.get_or_insert_with(|| vec![false; hc.0.len()])[i] = true;
-        } else if k.emit_once() {
+          return false;
+        }
+        if k.emit_once() {
           em.insert(k);
         }
-      }
-      if let Some(drop_idx) = drop_idx {
-        let mut it = drop_idx.into_iter();
-        hc.0.retain(|_| !it.next().unwrap_or(false));
-      }
-      match hc.0.len() {
+        true
+      });
+      match kept.len() {
         0 => Html::Empty,
-        1 => hc.0.pop().unwrap_or(Html::Empty),
-        _ => Html::Fragment(hc.0),
+        1 => kept.pop().unwrap_or(Html::Empty),
+        _ => Html::Fragment(kept),
       }
     }
   }
@@ -1447,6 +1447,17 @@ mod runtime {
   fn is_rawtext_or_rcdata_tag(tag: &str) -> bool {
     RAW_TAGS.iter().any(|&t| tag.eq_ignore_ascii_case(t))
   }
+  #[inline]
+  fn emit_tpl(tmpl: &mut Option<&mut TemplateScanState>, out: &mut String, scratch: &mut String, write_fn: impl FnOnce(&mut String)) {
+    if let Some(s) = tmpl.as_deref_mut() {
+      s.flush(out);
+      scratch.clear();
+      write_fn(scratch);
+      s.push_raw(scratch, out);
+    } else {
+      write_fn(out);
+    }
+  }
   fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool, budget: &mut WalkBudget) {
     let mut rawtext_depth = 0usize;
     let mut scratch = String::new();
@@ -1459,37 +1470,14 @@ mod runtime {
           if is_rawtext_or_rcdata_tag(t) {
             rawtext_depth = rawtext_depth.saturating_sub(1);
           }
-          if let Some(s) = tmpl.as_deref_mut() {
-            s.flush(out);
-            scratch.clear();
-            scratch.extend(["</", t, ">"]);
-            s.push_raw(&scratch, out);
-          } else {
-            out.extend(["</", t, ">"]);
-          }
+          emit_tpl(&mut tmpl, out, &mut scratch, |o| o.extend(["</", t, ">"]));
         }
-        Frame::EndSlot(id) => {
-          if let Some(s) = tmpl.as_deref_mut() {
-            s.flush(out);
-            scratch.clear();
-            let _ = write!(scratch, "<!--/cordis-s-{id}-->");
-            s.push_raw(&scratch, out);
-          } else {
-            let _ = write!(out, "<!--/cordis-s-{id}-->");
-          }
-        }
+        Frame::EndSlot(id) => emit_tpl(&mut tmpl, out, &mut scratch, |o| {
+          let _ = write!(o, "<!--/cordis-s-{id}-->");
+        }),
         Frame::Node(mut node) => match &mut node {
           Html::Empty => {}
-          Html::Text(t) => {
-            if let Some(s) = tmpl.as_deref_mut() {
-              s.flush(out);
-              scratch.clear();
-              write_escaped_text(t, &mut scratch);
-              s.push_raw(&scratch, out);
-            } else {
-              write_escaped_text(t, out);
-            }
-          }
+          Html::Text(t) => emit_tpl(&mut tmpl, out, &mut scratch, |o| write_escaped_text(t, o)),
           Html::Raw(r) => {
             if let Some(s) = tmpl.as_deref_mut() {
               s.push_raw(r, out);
@@ -1516,20 +1504,12 @@ mod runtime {
           Html::Element(tag, _, ch) if !valid_name(tag) => push_rev(st, std::mem::take(ch)),
           Html::Element(tag, attrs, ch) => {
             let tag = *tag;
-            let mut skip_close = false;
-            if let Some(s) = tmpl.as_deref_mut() {
-              s.flush(out);
-              skip_close = tag.eq_ignore_ascii_case("plaintext") && s.mode == ScanMode::Data && s.raw_tag.is_none() && !s.in_foreign();
-              scratch.clear();
-              scratch.extend(["<", tag]);
-              write_elem_attrs(attrs, &mut scratch);
-              scratch.push('>');
-              s.push_raw(&scratch, out);
-            } else {
-              out.extend(["<", tag]);
-              write_elem_attrs(attrs, out);
-              out.push('>');
-            }
+            let skip_close = tmpl.as_deref().is_some_and(|s| tag.eq_ignore_ascii_case("plaintext") && s.mode == ScanMode::Data && s.raw_tag.is_none() && !s.in_foreign());
+            emit_tpl(&mut tmpl, out, &mut scratch, |o| {
+              o.extend(["<", tag]);
+              write_elem_attrs(attrs, o);
+              o.push('>');
+            });
             if !is_void_tag(tag) {
               let ch = std::mem::take(ch);
               if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
@@ -1559,20 +1539,12 @@ mod runtime {
           }
           Html::Island(name, props, dir, ch) => {
             *has_island = true;
-            if let Some(s) = tmpl.as_deref_mut() {
-              s.flush(out);
-              scratch.clear();
-              write_island_open_prefix(name, dir.as_ref(), &mut scratch);
-              scratch.push_str(" data-cordis-props=\"");
-              STANDARD.encode_string(props, &mut scratch);
-              scratch.push_str("\">");
-              s.push_raw(&scratch, out);
-            } else {
-              write_island_open_prefix(name, dir.as_ref(), out);
-              out.push_str(" data-cordis-props=\"");
-              STANDARD.encode_string(props, out);
-              out.push_str("\">");
-            }
+            emit_tpl(&mut tmpl, out, &mut scratch, |o| {
+              write_island_open_prefix(name, dir.as_ref(), o);
+              o.push_str(" data-cordis-props=\"");
+              STANDARD.encode_string(props, o);
+              o.push_str("\">");
+            });
             let child = std::mem::replace(ch.as_mut(), Html::Empty);
             st.extend([Frame::Close("cordis-island"), Frame::Node(child)]);
           }
@@ -1597,14 +1569,9 @@ mod runtime {
                 }
                 let id = *nid;
                 *nid += 1;
-                if let Some(s) = tmpl.as_deref_mut() {
-                  s.flush(out);
-                  scratch.clear();
-                  let _ = write!(scratch, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-                  s.push_raw(&scratch, out);
-                } else {
-                  let _ = write!(out, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
-                }
+                emit_tpl(&mut tmpl, out, &mut scratch, |o| {
+                  let _ = write!(o, "<template id=\"cordis-s-{id}\" data-cordis-s=\"{id}\"></template>");
+                });
                 let efb = err_fb.as_mut().map(|b| std::mem::replace(b.as_mut(), Html::Empty));
                 let fut = std::mem::replace(content, Box::pin(std::future::pending()));
                 v.push((id, efb, fut));
@@ -2283,35 +2250,27 @@ mod runtime {
   fn is_meta_key_suffix_valid(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
   }
+  fn clean_meta_key(s: &str) -> Option<&str> {
+    if s.bytes().any(|b| b < 0x20 || b == 0x7F) {
+      return None;
+    }
+    let t = s.trim_matches(' ');
+    (!t.is_empty() && t.len() <= MAX_META_KEY_LEN && !t.bytes().any(|b| b == b' ')).then_some(t)
+  }
+  fn has_meta_prefix(t: &str, prefixes: &[&[u8]]) -> bool {
+    prefixes.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..]))
+  }
   fn allowlisted_meta_name(name: &str) -> Option<&str> {
     const EXACT: &[&str] =
       &["application-name", "author", "color-scheme", "creator", "description", "format-detection", "generator", "googlebot", "keywords", "publisher", "rating", "robots", "theme-color", "viewport"];
     const PREFIXES: &[&[u8]] = &[b"twitter:", b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"dc.", b"apple-mobile-web-app-"];
-    if name.bytes().any(|b| b < 0x20 || b == 0x7F) {
-      return None;
-    }
-    let t = name.trim_matches(' ');
-    if t.is_empty() || t.len() > MAX_META_KEY_LEN || t.bytes().any(|b| b == b' ') {
-      return None;
-    }
-    if EXACT.iter().any(|&cand| t.eq_ignore_ascii_case(cand)) {
-      return Some(t);
-    }
-    if PREFIXES.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..])) {
-      return Some(t);
-    }
-    None
+    let t = clean_meta_key(name)?;
+    (lookup_sorted(t, EXACT).is_some() || has_meta_prefix(t, PREFIXES)).then_some(t)
   }
   fn allowlisted_meta_property(property: &str) -> Option<&str> {
     const PREFIXES: &[&[u8]] = &[b"og:", b"article:", b"book:", b"profile:", b"music:", b"video:", b"product:", b"twitter:", b"fb:"];
-    if property.bytes().any(|b| b < 0x20 || b == 0x7F) {
-      return None;
-    }
-    let t = property.trim_matches(' ');
-    if t.is_empty() || t.len() > MAX_META_KEY_LEN || t.bytes().any(|b| b == b' ') {
-      return None;
-    }
-    PREFIXES.iter().any(|&p| has_ascii_prefix(t, p) && is_meta_key_suffix_valid(&t[p.len()..])).then_some(t)
+    let t = clean_meta_key(property)?;
+    has_meta_prefix(t, PREFIXES).then_some(t)
   }
   fn is_http_or_https_url(url: &str) -> bool {
     (has_ascii_prefix(url, b"https://") || has_ascii_prefix(url, b"http://")) && !url.bytes().any(|b| b <= 0x20 || b == 0x7F)

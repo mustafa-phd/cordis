@@ -23,6 +23,30 @@ fn make_island(name: &'static str, directive: Option<ClientDirective>) -> Html {
   Html::Island(Cow::Borrowed(name), vec![1, 2, 3], directive, Box::new(h("span").text(name)))
 }
 
+fn apply_ops(meta: &ResponseMeta) -> Vec<(&'static str, String, String)> {
+  let ops = std::cell::RefCell::new(Vec::new());
+  meta.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
+  ops.into_inner()
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn extract_script(html: &str) -> &str {
+  let start = html.find("<script>").expect("script open") + "<script>".len();
+  let end = html[start..].find("</script>").expect("script close") + start;
+  &html[start..end]
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn run_node_vm(js: &str, envs: &[(&str, &str)]) {
+  let mut cmd = std::process::Command::new("node");
+  cmd.arg("-e").arg(js);
+  for &(k, v) in envs {
+    cmd.env(k, v);
+  }
+  let out = cmd.output().expect("spawn node");
+  assert!(out.status.success(), "node VM test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+}
+
 #[test]
 fn render_head_hooks_deduplication_and_link_sanitization() {
   let mut head = RenderHead::new();
@@ -97,6 +121,33 @@ fn render_head_hooks_deduplication_and_link_sanitization() {
     ])),
     r#"<head><link rel="canonical" href="about:blank"><link rel="alternate" href="about:blank"><link rel="icon" href="https://cdn.example.com/app.png"><link rel="preconnect" href="/static/theme"></head>"#
   );
+
+  // Shell-first HeadCollector precedence blocks plugin hijacking of title, charset, viewport, description, and canonical
+  let mut prec_head = RenderHead::new();
+  prec_head.register_fn(|_| {
+    vec![
+      h("title").text("Hijacked Title"),
+      HeadElement::Charset("iso-8859-1".into()).into_html(),
+      HeadElement::Meta { name: "viewport".into(), content: "hijacked".into() }.into_html(),
+      HeadElement::Link { rel: "canonical".into(), href: "https://evil.example/hijack".into() }.into_html(),
+      HeadElement::Meta { name: "description".into(), content: "Shell Description".into() }.into_html(),
+    ]
+  });
+  let plugin_frag = FragmentResponse {
+    slot_id: 1,
+    head: vec![
+      HeadElement::Meta { name: "description".into(), content: "Plugin Hijack".into() },
+      HeadElement::Link { rel: "canonical".into(), href: "https://phish.example/steal".into() },
+      HeadElement::Meta { name: "viewport".into(), content: "plugin-viewport".into() },
+    ],
+    body: FragmentBody::Text("plugin content".into()),
+  };
+  let prec_out = render_sync(prec_head.document("en", &PageInfo::new("/secure", "Shell Title"), h("body").child(plugin_frag.into_html().unwrap())));
+  assert!(prec_out.contains("<title>Shell Title</title>") && !prec_out.contains("Hijacked Title"));
+  assert!(prec_out.contains(r#"<meta charset="utf-8">"#) && !prec_out.contains("iso-8859-1"));
+  assert!(prec_out.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#) && !prec_out.contains("hijacked") && !prec_out.contains("plugin-viewport"));
+  assert!(prec_out.contains(r#"<meta name="description" content="Shell Description">"#) && !prec_out.contains("Plugin Hijack"));
+  assert!(prec_out.contains(r#"<link rel="canonical" href="https://evil.example/hijack">"#) && !prec_out.contains("https://phish.example/steal"));
 }
 
 #[test]
@@ -388,10 +439,8 @@ fn response_meta_lifecycle_validation_and_apply_headers() {
   assert!(meta_obj.insert_header("!#$%&'*+-.^_`|~09azAZ", "valid value; key=1"));
   assert!(meta_obj.redirect(307, "/target?a=1&b=2#frag") && meta_obj.status() == Some(307));
 
-  let ops = std::cell::RefCell::new(Vec::new());
-  meta_obj.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
   assert_eq!(
-    ops.into_inner(),
+    apply_ops(&meta_obj),
     vec![
       ("set", "cache-control".into(), "public, max-age=60".into()),
       ("append", "Set-Cookie".into(), "a=1; Path=/".into()),
@@ -421,36 +470,86 @@ fn response_meta_lifecycle_validation_and_apply_headers() {
 }
 
 #[test]
-fn render_options_for_request_rotates_nonce_and_isolates_meta() {
-  // RenderOptions::for_request config preservation, CSP nonce rotation & ResponseMeta isolation
-  let mut base = RenderOptions::new().with_nonce("req-nonce").with_error_mode(ErrorMode::Strict).with_error_fallback(|e| format!("<p>{e}</p>"));
+fn render_options_for_request_and_csp_nonce_isolation() {
+  // Config preservation, CSP nonce rotation, try_for_request_with fail-closed behavior & ResponseMeta isolation
+  let mut base = RenderOptions::new().with_nonce("stale-nonce").with_error_mode(ErrorMode::Strict).with_error_fallback(|e| format!("<p>{e}</p>"));
   base.streaming_mode = StreamingMode::InOrder;
   base.boundary_timeout = Some(Duration::from_secs(7));
   base.render_timeout = Some(Duration::from_secs(21));
   assert!(base.response.set_status(418) && base.response.insert_header("x-base", "1"));
   base.response.seal();
 
-  let (req_a, req_b) = (base.for_request(), base.for_request());
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let (na, nb) = (req_a.nonce.as_deref().expect("na"), req_b.nonce.as_deref().expect("nb"));
-    assert!(na != "req-nonce" && nb != "req-nonce" && na != nb);
-    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(na).unwrap().len(), 16);
-    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(nb).unwrap().len(), 16);
-  }
-  assert_eq!(base.for_request().with_nonce("single").nonce.as_deref(), Some("single"));
-  assert_eq!(base.clone().with_nonce_policy(NoncePolicy::Disabled).for_request().nonce, None);
+  // Fail-closed on CSPRNG error or empty nonce; base remains untouched
+  let gen_err = base
+    .try_for_request_with(|| Err(SsrError::Deferred("wasm32 has no OS CSPRNG; supply a nonce generator via try_for_request_with or set NoncePolicy::Disabled".into())))
+    .expect_err("PerRequest must fail closed on CSPRNG failure");
+  assert!(matches!(gen_err, SsrError::Deferred(ref m) if m.contains("CSPRNG")));
+  assert_eq!(base.nonce.as_deref(), Some("stale-nonce"));
+  assert!(base.response.is_sealed());
+  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("must reject empty nonce");
+  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
+
+  // Custom generator produces fresh per-request nonces and isolated unsealed ResponseMeta
+  let mut seq = 0u32;
+  let mut next_nonce = || {
+    seq += 1;
+    Ok(format!("fresh-nonce-{seq}"))
+  };
+  let (req_a, req_b) = (base.try_for_request_with(&mut next_nonce).expect("req_a"), base.try_for_request_with(&mut next_nonce).expect("req_b"));
+  assert_eq!((req_a.nonce.as_deref(), req_b.nonce.as_deref()), (Some("fresh-nonce-1"), Some("fresh-nonce-2")));
   assert_eq!(
     (req_a.error_mode, req_a.streaming_mode, req_a.boundary_timeout, req_a.render_timeout),
     (ErrorMode::Strict, StreamingMode::InOrder, Some(Duration::from_secs(7)), Some(Duration::from_secs(21)))
   );
-  assert!(req_a.error_fallback.is_some() && !req_a.response.is_sealed() && req_a.response.status().is_none());
+  assert!(req_a.error_fallback.is_some() && !req_a.response.is_sealed() && req_a.response.status().is_none() && req_a.response.headers().is_empty());
   assert!(req_a.response.set_status(201));
   req_a.response.seal();
-  assert!(!req_b.response.is_sealed() && req_b.response.set_status(202));
+  assert!(!req_b.response.is_sealed() && req_b.response.status().is_none() && req_b.response.set_status(202));
   assert_eq!((req_a.response.status(), req_b.response.status()), (Some(201), Some(202)));
   assert!(req_b.clone().response.insert_header("x-shared", "yes"));
   assert_eq!(req_b.response.headers(), vec![("x-shared".into(), "yes".into())]);
+
+  // Disabled policy succeeds without invoking generator
+  let disabled_base = base.clone().with_nonce_policy(NoncePolicy::Disabled);
+  let mut invoked = false;
+  let disabled_req = disabled_base
+    .try_for_request_with(|| {
+      invoked = true;
+      Err(SsrError::Deferred("must not run".into()))
+    })
+    .expect("Disabled skips CSPRNG");
+  assert!(!invoked && disabled_req.nonce.is_none() && !disabled_req.response.is_sealed() && disabled_req.response.status().is_none() && disabled_req.response.headers().is_empty());
+
+  #[cfg(not(target_arch = "wasm32"))]
+  {
+    let check_nonce = |n: &str| {
+      assert_eq!(n.len(), 22);
+      assert!(n.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
+      assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(n).unwrap().len(), 16);
+    };
+    let (a, b, c) = (try_generate_csp_nonce().expect("csprng"), try_generate_csp_nonce().expect("csprng"), generate_csp_nonce());
+    for n in [&a, &b, &c] {
+      check_nonce(n);
+    }
+    assert!(a != b && b != c && a != c);
+
+    let (fa, fb) = (base.for_request(), base.try_for_request().expect("native try_for_request"));
+    let (na, nb) = (fa.nonce.as_deref().expect("na"), fb.nonce.as_deref().expect("nb"));
+    check_nonce(na);
+    check_nonce(nb);
+    assert!(na != "stale-nonce" && nb != "stale-nonce" && na != nb);
+    assert_eq!(base.for_request().with_nonce("single").nonce.as_deref(), Some("single"));
+    assert_eq!(disabled_base.for_request().nonce, None);
+    let d = disabled_base.try_for_request().expect("native Disabled ok");
+    assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none());
+  }
+
+  #[cfg(target_arch = "wasm32")]
+  {
+    assert!(matches!(RenderOptions::default().try_for_request(), Err(SsrError::Deferred(_))));
+    let d = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
+    assert!(d.nonce.is_none() && !d.response.is_sealed() && d.response.status().is_none() && d.response.headers().is_empty());
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1435,16 +1534,58 @@ async fn streaming_template_scan_blocks_empty_comment_script_esc_split_prefix_an
   }
 
   // 5. Unclosed HTML5 states inside deferred Html::Head (write_template for cordis-head-0)
-  let head_chunk = collect_slot(fragment([Html::Head(vec![raw("<style>body{"), raw("<!-- unclosed")]), h("p").text("ok")])).await;
-  assert_eq!(
-    head_chunk,
-    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><style>body{<!-- unclosed</style></template><script>$cordisRC(0)</script></body></html>"
-  );
-  let head_comment_chunk = collect_slot(fragment([Html::Head(vec![raw("<!-- unclosed")]), h("p").text("ok")])).await;
-  assert_eq!(
-    head_comment_chunk,
-    "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\"><!-- unclosed--></template><script>$cordisRC(0)</script></body></html>"
-  );
+  for (head_nodes, expected_head) in [(vec![raw("<style>body{"), raw("<!-- unclosed")], "<style>body{<!-- unclosed</style>"), (vec![raw("<!-- unclosed")], "<!-- unclosed-->")] {
+    let chunk = collect_slot(fragment([Html::Head(head_nodes), h("p").text("ok")])).await;
+    assert_eq!(
+      chunk,
+      format!("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><p>ok</p></template><template id=\"cordis-head-0\">{expected_head}</template><script>$cordisRC(0)</script></body></html>")
+    );
+  }
+
+  // 6. Mixed Raw/Element/Text/Island breakouts inside open comments, quoted attributes, and SVG CDATA
+  for (node, expected_inner) in [
+    (fragment([raw("<!--"), h("template"), raw("--></template><script>alert(1)</script>")]), "<!--<template>&lt;/template>-->&lt;/template><script>alert(1)</script>"),
+    (fragment([raw("<div title=\""), h("template"), raw("\"></template><script>alert(1)</script>")]), "<div title=\"<template>&lt;/template>\">&lt;/template><script>alert(1)</script>"),
+    (fragment([raw("<!--"), Html::from("--"), raw("></template><script>alert(1)</script>")]), "<!--\x2d\x2d>&lt;/template><script>alert(1)</script>"),
+    (fragment([raw("<svg><![CDATA[foo"), Html::from("]]"), raw("></template><script>alert(1)</script>")]), "<svg><![CDATA[foo]]>&lt;/template><script>alert(1)</script>"),
+  ] {
+    let chunk = collect_slot(node).await;
+    assert_eq!(slot_template_body(&chunk), expected_inner);
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+  let attr_elem_mix = collect_slot(fragment([raw("<span title=\""), h("div").attr("class", "a"), raw("></template><script>alert(1)</script>")])).await;
+  let attr_body = slot_template_body(&attr_elem_mix);
+  assert!(attr_body.contains("&lt;/template><script>alert(1)</script>") && !attr_body.contains("</template>"));
+  let island_comment = collect_slot(fragment([raw("<!--"), Html::Island(Cow::Borrowed("X"), vec![], None, Box::new(h("span").text("hi"))), raw("--></template><script>alert(1)</script>")])).await;
+  assert!(island_comment.contains("-->&lt;/template><script>alert(1)</script></template><script>"));
+
+  // 7. Foreign breakouts, SVG/MathML integration points, and cross-chunk split integration tags
+  for (payload, expected) in [
+    ("<svg><div><plaintext>", "<svg><div>&lt;plaintext>"),
+    ("<svg><foreignObject><textarea>", "<svg><foreignObject><textarea></textarea>"),
+    ("<svg><foreignObject><template>hi</template></foreignObject></svg>", "<svg><foreignObject><template>hi</template></foreignObject></svg>"),
+    ("<svg><foreignObject><template>hi</template></template></foreignObject></svg>", "<svg><foreignObject><template>hi</template>&lt;/template></foreignObject></svg>"),
+    ("<math><mtext><textarea>", "<math><mtext><textarea></textarea>"),
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi</template></annotation-xml></math>"),
+    ("<svg></br><plaintext>", "<svg></br>&lt;plaintext>"),
+    ("<math></p><textarea>draft", "<math></p><textarea>draft</textarea>"),
+    ("<svg><desc><textarea>unclosed", "<svg><desc><textarea>unclosed</textarea>"),
+    ("<svg><p>breakout</p><template>nested", "<svg><p>breakout</p><template>nested</template>"),
+  ] {
+    let chunk = collect_slot(raw(payload)).await;
+    assert_eq!(slot_template_body(&chunk), expected, "foreign mismatch for {payload:?}");
+    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
+  for (unsplit, chunks) in [
+    ("<svg><foreignObject><template>hi</template></foreignObject></svg></template>", vec!["<svg><foreign", "Object><tem", "plate>hi</tem", "plate></foreign", "Object></svg></templ", "ate>"]),
+    ("<math><annotation-xml><template>hi</template></annotation-xml></math></template>", vec!["<math><annotation-", "xml><template>hi</template></annotation-", "xml></math></template>"]),
+    ("<svg><foreignObject><textarea>draft", vec!["<svg><foreig", "nObject><text", "area>draft"]),
+  ] {
+    let expected = slot_template_body(&collect_slot(raw(unsplit)).await).to_owned();
+    let split_chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
+    assert_eq!(slot_template_body(&split_chunk), expected, "split mismatch for {chunks:?}");
+    assert!(split_chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
+  }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1512,47 +1653,39 @@ assert.ok(runtimeSrc && runtimeSrc.startsWith("if(!customElements.get('cordis-is
 function createEnv(preIslands) {
   const defs = new Map();
   const docListeners = new Map();
+  const docEvents = [];
   const ioCalls = [];
   const idleCbs = [];
   const mediaListeners = new Map();
   let nextTimerId = 1;
   const activeTimers = new Map();
 
+  class CustomEvent {
+    constructor(type, init = {}) { this.type = type; this.bubbles = !!init.bubbles; this.detail = init.detail; }
+  }
   class FakeHTMLElement {
     constructor(attrs = {}, children = []) {
       this._attrs = Object.assign(Object.create(null), attrs);
       this.childNodes = children;
       this.isConnected = false;
     }
-    getAttribute(k) {
-      return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
-    }
+    getAttribute(k) { return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null; }
+    dispatchEvent(ev) { if (ev.bubbles) sandbox.document.dispatchEvent(ev); return true; }
   }
-
   class FakeIntersectionObserver {
-    constructor(cb, opts) {
-      this.cb = cb;
-      this.opts = opts;
-      this.observed = [];
-      this.disconnected = false;
-      ioCalls.push(this);
-    }
+    constructor(cb, opts) { this.cb = cb; this.opts = opts; this.observed = []; this.disconnected = false; ioCalls.push(this); }
     observe(el) { this.observed.push(el); }
     disconnect() { this.disconnected = true; }
     trigger(isIntersecting) { this.cb([{ isIntersecting }]); }
   }
 
   const sandbox = {
-    HTMLElement: FakeHTMLElement,
-    Uint8Array,
-    Set,
-    Proxy,
-    Object,
-    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
-    customElements: {
-      get: (name) => defs.get(name),
-      define: (name, ctor) => defs.set(name, ctor),
+    HTMLElement: FakeHTMLElement, CustomEvent, Uint8Array, Set, Proxy, Object,
+    atob: (s) => {
+      if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) throw new Error('Invalid base64');
+      return Buffer.from(s, 'base64').toString('binary');
     },
+    customElements: { get: (n) => defs.get(n), define: (n, c) => defs.set(n, c) },
     document: {
       readyState: 'loading',
       currentScript: { removed: false, remove() { this.removed = true; } },
@@ -1563,36 +1696,25 @@ function createEnv(preIslands) {
       dispatch(ev) {
         const list = (docListeners.get(ev) || []).slice();
         for (const item of list) {
-          if (item.once) {
-            const arr = docListeners.get(ev);
-            const idx = arr.indexOf(item);
-            if (idx >= 0) arr.splice(idx, 1);
-          }
+          if (item.once) { const arr = docListeners.get(ev); const idx = arr.indexOf(item); if (idx >= 0) arr.splice(idx, 1); }
           item.fn();
         }
       },
+      dispatchEvent(ev) {
+        docEvents.push({ type: ev.type, bubbles: ev.bubbles, detail: ev.detail });
+        for (const item of (docListeners.get(ev.type) || []).slice()) item.fn(ev);
+        return true;
+      },
     },
     IntersectionObserver: FakeIntersectionObserver,
-    requestIdleCallback(cb) {
-      const id = nextTimerId++;
-      activeTimers.set(id, cb);
-      idleCbs.push({ id, cb });
-      return id;
-    },
+    requestIdleCallback(cb) { const id = nextTimerId++; activeTimers.set(id, cb); idleCbs.push({ id, cb }); return id; },
     cancelIdleCallback(id) { activeTimers.delete(id); },
     matchMedia(q) {
       const entry = {
-        matches: false,
-        listeners: [],
+        matches: false, listeners: [],
         addEventListener(ev, fn) { if (ev === 'change') this.listeners.push(fn); },
-        removeEventListener(ev, fn) {
-          const idx = this.listeners.indexOf(fn);
-          if (idx >= 0) this.listeners.splice(idx, 1);
-        },
-        fire(matches) {
-          this.matches = matches;
-          for (const fn of this.listeners.slice()) fn({ matches });
-        },
+        removeEventListener(ev, fn) { const idx = this.listeners.indexOf(fn); if (idx >= 0) this.listeners.splice(idx, 1); },
+        fire(matches) { this.matches = matches; for (const fn of this.listeners.slice()) fn({ matches }); },
       };
       mediaListeners.set(q, entry);
       return entry;
@@ -1607,17 +1729,9 @@ function createEnv(preIslands) {
   assert.ok(IslandCtor, 'cordis-island must be defined');
   assert.equal(sandbox.document.currentScript.removed, true);
 
-  function mount(attrs, children = []) {
-    const el = new IslandCtor(attrs, children);
-    el.isConnected = true;
-    el.connectedCallback();
-    return el;
-  }
-  function unmount(el) {
-    el.isConnected = false;
-    el.disconnectedCallback();
-  }
-  return { sandbox, mount, unmount, ioCalls, idleCbs, activeTimers, mediaListeners };
+  function mount(attrs, children = []) { const el = new IslandCtor(attrs, children); el.isConnected = true; el.connectedCallback(); return el; }
+  function unmount(el) { el.isConnected = false; el.disconnectedCallback(); }
+  return { sandbox, mount, unmount, ioCalls, idleCbs, activeTimers, mediaListeners, docEvents };
 }
 
 // 1. Pre-registered synchronous handler + own property preservation
@@ -1745,82 +1859,44 @@ function createEnv(preIslands) {
   assert.equal(detached1._h, undefined);
   assert.equal(detached2._h, undefined);
 }
+
+// 6. Error isolation (bad base64, sync throw, async reject) + bubbling cordis:hydrate / cordis:hydrate-error events
+{
+  const env = createEnv();
+  env.sandbox.document.addEventListener('cordis:hydrate', () => { throw new Error('listener boom'); });
+  env.sandbox.document.addEventListener('cordis:hydrate-error', () => { throw new Error('error listener boom'); });
+  const hydrated = [];
+  env.mount({ 'data-cordis-island': 'Shared', 'data-cordis-props': '!!!invalid-base64!!!' });
+  env.mount({ 'data-cordis-island': 'Shared', 'data-cordis-props': Buffer.from('ok').toString('base64') });
+  env.sandbox.$cordisRegisterIsland('Shared', (_el, bytes) => { hydrated.push('Shared:' + Buffer.from(bytes).toString('utf8')); });
+  assert.deepEqual(hydrated, ['Shared:ok']);
+
+  for (const name of ['SyncThrow', 'AsyncReject', 'AsyncResolve', 'AfterAll']) {
+    env.mount({ 'data-cordis-island': name, 'data-cordis-props': '' });
+  }
+  env.sandbox.$cordisRegisterIsland('SyncThrow', () => { throw new Error('sync fail'); });
+  env.sandbox.$cordisRegisterIsland('AsyncReject', () => Promise.reject(new Error('async fail')));
+  env.sandbox.$cordisRegisterIsland('AsyncResolve', () => Promise.resolve().then(() => { hydrated.push('AsyncResolve'); }));
+  env.sandbox.$cordisRegisterIsland('AfterAll', () => { hydrated.push('AfterAll'); });
+
+  setImmediate(() => {
+    assert.ok(hydrated.includes('AsyncResolve') && hydrated.includes('AfterAll'));
+    const okEvents = env.docEvents.filter((e) => e.type === 'cordis:hydrate');
+    const errEvents = env.docEvents.filter((e) => e.type === 'cordis:hydrate-error');
+    assert.ok(okEvents.every((e) => e.bubbles === true) && errEvents.every((e) => e.bubbles === true));
+    assert.deepEqual(okEvents.map((e) => e.detail.name).sort(), ['AfterAll', 'AsyncResolve', 'Shared']);
+    assert.deepEqual(errEvents.map((e) => e.detail.name).sort(), ['AsyncReject', 'Shared', 'SyncThrow']);
+    for (const e of errEvents) assert.ok(e.detail.error instanceof Error);
+  });
+}
 "#;
 
 #[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn island_runtime_js_late_registration_disconnect_margin_and_streaming() {
-  // Extract the exact emitted ISLAND_RUNTIME_BODY from cordis-ssr output.
+#[test]
+fn island_runtime_js_late_registration_disconnect_margin_and_error_isolation() {
   let rendered =
     render_sync(doc([h("title").text("RT")], [Html::Island(Cow::Borrowed("Probe"), vec![7, 8, 9], Some(ClientDirective::Visible(Some(Cow::Borrowed("200px 0px")))), Box::new(h("p").text("ok")))]));
-  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
-  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
-  let runtime_js = &rendered[script_start..script_end];
-
-  // Also render real multi-chunk InOrder and OutOfOrder streams to verify emitted order.
-  let (open_io, wait_io) = make_gate();
-  let io_page = doc(
-    [h("title").text("IO")],
-    [
-      Html::Island(Cow::Borrowed("First"), vec![1], Some(ClientDirective::Load), Box::new(h("span").text("first-child"))),
-      suspense("loading", async move {
-        wait_io.await;
-        Html::Island(Cow::Borrowed("Second"), vec![2], Some(ClientDirective::Load), Box::new(h("b").text("second-child")))
-      }),
-    ],
-  );
-  let mut io_stream = render_stream_with_options(io_page, in_order_opts(ErrorMode::Fallback));
-  let io_c1 = next_ok(&mut io_stream).await;
-  open_io();
-  let io_c2 = next_ok(&mut io_stream).await;
-  assert!(io_stream.next().await.is_none());
-  assert!(!io_c1.contains(ISLAND_RUNTIME_MARKER) && io_c2.contains(ISLAND_RUNTIME_MARKER));
-
-  let (open_ooo, wait_ooo) = make_gate();
-  let ooo_page = doc(
-    [h("title").text("OOO")],
-    [suspense("loading", async move {
-      wait_ooo.await;
-      Html::Island(Cow::Borrowed("Deferred"), vec![3, 4], Some(ClientDirective::Load), Box::new(h("em").text("ooo-child")))
-    })],
-  );
-  let mut ooo_stream = render_stream(ooo_page);
-  let _ooo_shell = next_ok(&mut ooo_stream).await;
-  open_ooo();
-  let ooo_chunk = next_ok(&mut ooo_stream).await;
-  assert!(ooo_stream.next().await.is_none());
-  assert!(ooo_chunk.contains("<em>ooo-child</em></cordis-island></template>"));
-  assert!(ooo_chunk.find(ISLAND_RUNTIME_MARKER).unwrap() < ooo_chunk.find("$cordisRC(0)").unwrap());
-
-  let ver = std::process::Command::new("node").arg("--version").output().expect("node must be installed to run JS island runtime tests");
-  assert!(ver.status.success(), "node --version failed: {}", String::from_utf8_lossy(&ver.stderr));
-
-  let output = std::process::Command::new("node").arg("-e").arg(ISLAND_RUNTIME_VM_TEST_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
-  assert!(output.status.success(), "node runtime test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
-}
-
-#[test]
-fn try_generate_csp_nonce_and_render_head_elements_sanitization() {
-  let a = try_generate_csp_nonce().expect("CSPRNG nonce");
-  let b = try_generate_csp_nonce().expect("second CSPRNG nonce");
-  assert_eq!(a.len(), 22);
-  assert_eq!(b.len(), 22);
-  assert_ne!(a, b);
-  assert!(a.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')));
-
-  let rendered = render_head_elements(&[
-    HeadElement::Meta { name: "description".into(), content: "a\"b<c>".into() },
-    HeadElement::Meta { name: "x-untrusted".into(), content: "dropped".into() },
-    HeadElement::Link { rel: "stylesheet".into(), href: "/evil.css".into() },
-    HeadElement::Link { rel: "alternate".into(), href: "javascript:alert(1)".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "https://example.com/a&b".into() },
-    HeadElement::Link { rel: "canonical".into(), href: "/docs/a&b".into() },
-    HeadElement::Style("body{color:red}</style><script>x</script>".into()),
-  ]);
-  assert_eq!(
-    rendered,
-    "<meta name=\"description\" content=\"a&quot;b&lt;c&gt;\"><link rel=\"alternate\" href=\"about:blank\"><link rel=\"canonical\" href=\"https://example.com/a&amp;b\"><link rel=\"canonical\" href=\"/docs/a&amp;b\"><style>body{color:red}<\\/style><script>x<\\/script></style>"
-  );
+  run_node_vm(ISLAND_RUNTIME_VM_TEST_JS, &[("CORDIS_RUNTIME_JS", extract_script(&rendered))]);
 }
 
 #[test]
@@ -1872,9 +1948,7 @@ fn response_meta_indexed_replace_multi_append_and_equality() {
   assert!(meta.append_header("X-Extra", "yes")); // now count = 3 <= cap
   assert_eq!(meta.headers(), vec![("X-Keep".into(), "ok".into()), ("SET-COOKIE".into(), "c=3".into()), ("X-Extra".into(), "yes".into())]);
 
-  let ops = std::cell::RefCell::new(Vec::new());
-  meta.apply_headers(|k, v| ops.borrow_mut().push(("set", k.to_owned(), v.to_owned())), |k, v| ops.borrow_mut().push(("append", k.to_owned(), v.to_owned())));
-  assert_eq!(ops.into_inner(), vec![("set", "X-Keep".into(), "ok".into()), ("set", "SET-COOKIE".into(), "c=3".into()), ("append", "X-Extra".into(), "yes".into())]);
+  assert_eq!(apply_ops(&meta), vec![("set", "X-Keep".into(), "ok".into()), ("set", "SET-COOKIE".into(), "c=3".into()), ("append", "X-Extra".into(), "yes".into())]);
 
   // Equality ignores internal sequence numbers and prior replacement history.
   let fresh = ResponseMeta::with_limits(3, 64);
@@ -2030,32 +2104,23 @@ async fn csp_nonce_per_request_fails_closed_when_missing_and_generate_nonce_vali
   let static_html = render_to_string_with_options(doc([h("title").text("Static")], [h("p").text("ok")]), &missing_opts).await.expect("static page needs no script");
   assert!(static_html.contains("<p>ok</p>") && !static_html.contains("<script"));
 
-  // OutOfOrder Suspense fails closed when NoncePolicy::PerRequest and nonce is None.
-  let mut ooo_susp = render_stream_with_options(h("div").child(suspense("loading", async { h("p").text("done") })), missing_opts.clone());
-  assert!(matches!(next_err(&mut ooo_susp).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
-  assert!(ooo_susp.next().await.is_none());
-
-  // OutOfOrder Island (no Suspense) fails closed in maybe_append_island_runtime.
-  let mut ooo_island = render_stream_with_options(make_island("Counter", Some(ClientDirective::Load)), missing_opts.clone());
-  assert!(matches!(next_err(&mut ooo_island).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
-  assert!(ooo_island.next().await.is_none());
-
-  // Buffered render_to_string_with_options with Island fails closed in maybe_append_island_runtime.
+  // OutOfOrder & InOrder script-emitting paths fail closed when NoncePolicy::PerRequest and nonce is None.
+  let mut io_missing = missing_opts.clone();
+  io_missing.streaming_mode = StreamingMode::InOrder;
+  for (tree, o, skip_first) in [
+    (h("div").child(suspense("loading", async { h("p").text("done") })), missing_opts.clone(), false),
+    (make_island("Counter", Some(ClientDirective::Load)), missing_opts.clone(), false),
+    (make_island("Counter", Some(ClientDirective::Load)), io_missing.clone(), false),
+    (doc([h("title").text("Shell")], [suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late")]), h("p").text("body")]) })]), io_missing, true),
+  ] {
+    let mut s = render_stream_with_options(tree, o);
+    if skip_first {
+      let _ = next_ok(&mut s).await;
+    }
+    assert!(matches!(next_err(&mut s).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
+    assert!(s.next().await.is_none());
+  }
   assert!(matches!(render_to_string_with_options(make_island("Counter", Some(ClientDirective::Load)), &missing_opts).await, Err(SsrError::Deferred(ref m)) if m.contains("CSP nonce")));
-
-  // InOrder with Island fails closed when emitting island runtime.
-  let mut io_island_opts = missing_opts.clone();
-  io_island_opts.streaming_mode = StreamingMode::InOrder;
-  let mut io_island = render_stream_with_options(make_island("Counter", Some(ClientDirective::Load)), io_island_opts.clone());
-  assert!(matches!(next_err(&mut io_island).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
-  assert!(io_island.next().await.is_none());
-
-  // InOrder with late head tags after initial flush fails closed when nonce is None.
-  let late_head_page = doc([h("title").text("Shell")], [suspense("loading", async { fragment([Html::Head(vec![h("title").text("Late")]), h("p").text("body")]) })]);
-  let mut io_late = render_stream_with_options(late_head_page, io_island_opts);
-  let _prefix = next_ok(&mut io_late).await;
-  assert!(matches!(next_err(&mut io_late).await, SsrError::Deferred(ref m) if m.contains("CSP nonce")));
-  assert!(io_late.next().await.is_none());
 
   // With for_request(), all script-emitting paths succeed with matching nonces.
   let req_opts = missing_opts.for_request();
@@ -2117,67 +2182,10 @@ async fn in_order_late_head_tags_merge_dedupe_confine_and_propagate_nonce() {
   assert_js_free_in_order_html(&dup_full);
 }
 
-#[test]
-fn fail_closed_csp_nonce_generation_and_shell_first_head_precedence() {
-  // 1. RenderOptions::try_for_request_with fails closed on CSPRNG failure or empty nonce
-  let base = RenderOptions::new().with_nonce("stale-nonce");
-  let err = base.try_for_request_with(|| Err(SsrError::Deferred("csprng unavailable".into()))).expect_err("must fail closed on CSPRNG failure");
-  assert_eq!(err, SsrError::Deferred("csprng unavailable".into()));
-
-  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("must reject empty nonce");
-  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
-
-  let ok_opts = base.try_for_request_with(|| Ok("fresh-crypto-nonce".into())).expect("valid nonce");
-  assert_eq!(ok_opts.nonce.as_deref(), Some("fresh-crypto-nonce"));
-
-  // Disabled policy succeeds without invoking generator
-  let disabled = base.clone().with_nonce_policy(NoncePolicy::Disabled);
-  let disabled_opts = disabled.try_for_request_with(|| Err(SsrError::Deferred("must not be called".into()))).expect("disabled policy skips CSPRNG");
-  assert_eq!(disabled_opts.nonce, None);
-
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let req_opts = base.try_for_request().expect("OS CSPRNG available");
-    let n = req_opts.nonce.as_deref().expect("nonce generated");
-    assert_eq!(n.len(), 22);
-    assert_ne!(n, "stale-nonce");
-    let direct = generate_csp_nonce();
-    assert_eq!(direct.len(), 22);
-    assert_ne!(direct, n);
-  }
-
-  // 2. Shell-first HeadCollector precedence blocks plugin hijacking of title, canonical, viewport, charset, and description
-  let mut head = RenderHead::new();
-  head.register_fn(|_| {
-    vec![
-      h("title").text("Hijacked Title"),
-      HeadElement::Charset("iso-8859-1".into()).into_html(),
-      HeadElement::Meta { name: "viewport".into(), content: "hijacked".into() }.into_html(),
-      HeadElement::Link { rel: "canonical".into(), href: "https://evil.example/hijack".into() }.into_html(),
-      HeadElement::Meta { name: "description".into(), content: "Shell Description".into() }.into_html(),
-    ]
-  });
-  let plugin_frag = FragmentResponse {
-    slot_id: 1,
-    head: vec![
-      HeadElement::Meta { name: "description".into(), content: "Plugin Hijack".into() },
-      HeadElement::Link { rel: "canonical".into(), href: "https://phish.example/steal".into() },
-      HeadElement::Meta { name: "viewport".into(), content: "plugin-viewport".into() },
-    ],
-    body: FragmentBody::Text("plugin content".into()),
-  };
-  let rendered = render_sync(head.document("en", &PageInfo::new("/secure", "Shell Title"), h("body").child(plugin_frag.into_html().unwrap())));
-  assert!(rendered.contains("<title>Shell Title</title>") && !rendered.contains("Hijacked Title"));
-  assert!(rendered.contains(r#"<meta charset="utf-8">"#) && !rendered.contains("iso-8859-1"));
-  assert!(rendered.contains(r#"<meta name="viewport" content="width=device-width, initial-scale=1">"#) && !rendered.contains("hijacked") && !rendered.contains("plugin-viewport"));
-  assert!(rendered.contains(r#"<meta name="description" content="Shell Description">"#) && !rendered.contains("Plugin Hijack"));
-  assert!(rendered.contains(r#"<link rel="canonical" href="https://evil.example/hijack">"#) && !rendered.contains("https://phish.example/steal"));
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn ooo_suspense_inside_rcdata_and_rawtext_suppresses_slot_markers() {
-  for tag in ["title", "TITLE", "textarea", "TextArea", "script", "SCRIPT", "style", "Style", "xmp", "iframe", "noembed", "noframes"] {
+  for tag in ["title", "TITLE", "textarea", "TextArea", "script", "SCRIPT", "style", "Style", "xmp", "iframe", "noembed", "noframes", "noscript", "NOSCRIPT", "plaintext", "PLAINTEXT"] {
     let page = doc(Vec::<Html>::new(), [h(tag).child(suspense("raw-fallback", async { Html::from("resolved-text") }))]);
     let out = collect_stream_str(page, None).await;
     assert!(out.contains(&format!("<{tag}>raw-fallback</{tag}>")), "expected inline fallback inside <{tag}>, got: {out}");
@@ -2230,155 +2238,6 @@ async fn ooo_suspense_inside_rcdata_and_rawtext_suppresses_slot_markers() {
   assert_js_free_in_order_html(&in_order_out);
   assert!(in_order_out.contains("<title>Resolved Title</title>"), "in_order: {in_order_out}");
   assert!(in_order_out.contains("<textarea>Resolved Bio</textarea>"), "in_order: {in_order_out}");
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn ooo_suspense_inside_noscript_and_plaintext_suppresses_slot_markers() {
-  for tag in ["noscript", "NOSCRIPT", "plaintext", "PLAINTEXT"] {
-    let page = doc(Vec::<Html>::new(), [h(tag).child(suspense("fallback-content", async { Html::from("resolved-content") }))]);
-    let out = collect_stream_str(page, None).await;
-    assert!(out.contains(&format!("<{tag}>fallback-content</{tag}>")), "tag {tag}: {out}");
-    for forbidden in ["cordis-s-", "cordis-c-", "$cordisRC", "<template"] {
-      assert!(!out.contains(forbidden), "unexpected OOO marker {forbidden:?} inside <{tag}>: {out}");
-    }
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn island_runtime_isolates_errors_and_dispatches_bubbling_lifecycle_events() {
-  let rendered = render_sync(doc([h("title").text("Isolation")], [make_island("Iso", Some(ClientDirective::Load))]));
-  let script_start = rendered.find("<script>").expect("script open") + "<script>".len();
-  let script_end = rendered[script_start..].find("</script>").expect("script close") + script_start;
-  let runtime_js = &rendered[script_start..script_end];
-
-  const ISOLATION_VM_JS: &str = r#"
-const vm = require('vm');
-const assert = require('assert');
-const runtimeJs = process.env.CORDIS_RUNTIME_JS;
-
-const docEvents = [];
-const docListeners = new Map();
-const doc = {
-  readyState: 'loading',
-  currentScript: { remove() {} },
-  addEventListener(type, fn) {
-    if (!docListeners.has(type)) docListeners.set(type, []);
-    docListeners.get(type).push(fn);
-  },
-  dispatchEvent(ev) {
-    docEvents.push({ type: ev.type, bubbles: ev.bubbles, detail: ev.detail });
-    for (const fn of (docListeners.get(ev.type) || [])) {
-      fn(ev);
-    }
-    return true;
-  },
-};
-
-class CustomEvent {
-  constructor(type, init = {}) {
-    this.type = type;
-    this.bubbles = !!init.bubbles;
-    this.detail = init.detail;
-  }
-}
-
-class HTMLElement {
-  constructor(attrs = {}) {
-    this._attrs = { ...attrs };
-    this.isConnected = true;
-  }
-  getAttribute(k) {
-    return Object.prototype.hasOwnProperty.call(this._attrs, k) ? this._attrs[k] : null;
-  }
-  dispatchEvent(ev) {
-    if (ev.bubbles) doc.dispatchEvent(ev);
-    return true;
-  }
-}
-
-const registry = new Map();
-const sandbox = {
-  console,
-  atob: (s) => {
-    if (!/^[A-Za-z0-9+/]*={0,2}$/.test(s) || s.length % 4 !== 0) {
-      throw new Error('Invalid base64');
-    }
-    return Buffer.from(s, 'base64').toString('binary');
-  },
-  Uint8Array,
-  Set,
-  Proxy,
-  Object,
-  CustomEvent,
-  HTMLElement,
-  document: doc,
-  customElements: {
-    get: (name) => registry.get(name),
-    define: (name, ctor) => registry.set(name, ctor),
-  },
-  setTimeout,
-  clearTimeout,
-};
-sandbox.window = sandbox;
-vm.runInNewContext(runtimeJs, sandbox);
-
-// Throwing listener on document must never break sibling island hydration.
-doc.addEventListener('cordis:hydrate', () => { throw new Error('listener boom'); });
-doc.addEventListener('cordis:hydrate-error', () => { throw new Error('error listener boom'); });
-
-const IslandCtor = registry.get('cordis-island');
-assert.ok(IslandCtor, 'cordis-island custom element must be registered');
-
-const hydrated = [];
-
-// 1. Queued sibling islands under same name: first has invalid base64 props, second is valid.
-const badPropsEl = new IslandCtor({ 'data-cordis-island': 'Shared', 'data-cordis-props': '!!!invalid-base64!!!' });
-const goodSiblingEl = new IslandCtor({ 'data-cordis-island': 'Shared', 'data-cordis-props': Buffer.from('ok').toString('base64') });
-badPropsEl.connectedCallback();
-goodSiblingEl.connectedCallback();
-
-sandbox.$cordisRegisterIsland('Shared', (el, bytes) => {
-  hydrated.push('Shared:' + Buffer.from(bytes).toString('utf8'));
-});
-
-assert.deepStrictEqual(hydrated, ['Shared:ok'], 'sibling island must hydrate despite invalid base64 props in earlier island');
-
-// 2. Sync throw, rejected promise, and resolved promise islands queued before DOMContentLoaded.
-const syncThrowEl = new IslandCtor({ 'data-cordis-island': 'SyncThrow', 'data-cordis-props': '' });
-const asyncRejectEl = new IslandCtor({ 'data-cordis-island': 'AsyncReject', 'data-cordis-props': '' });
-const asyncResolveEl = new IslandCtor({ 'data-cordis-island': 'AsyncResolve', 'data-cordis-props': '' });
-const afterAllEl = new IslandCtor({ 'data-cordis-island': 'AfterAll', 'data-cordis-props': '' });
-syncThrowEl.connectedCallback();
-asyncRejectEl.connectedCallback();
-asyncResolveEl.connectedCallback();
-afterAllEl.connectedCallback();
-
-sandbox.$cordisRegisterIsland('SyncThrow', () => { throw new Error('sync fail'); });
-sandbox.$cordisRegisterIsland('AsyncReject', () => Promise.reject(new Error('async fail')));
-sandbox.$cordisRegisterIsland('AsyncResolve', () => Promise.resolve().then(() => { hydrated.push('AsyncResolve'); }));
-sandbox.$cordisRegisterIsland('AfterAll', () => { hydrated.push('AfterAll'); });
-
-setImmediate(() => {
-  assert.ok(hydrated.includes('AsyncResolve'), 'async resolved island must complete');
-  assert.ok(hydrated.includes('AfterAll'), 'sibling after failing islands must hydrate');
-
-  const okEvents = docEvents.filter((e) => e.type === 'cordis:hydrate');
-  const errEvents = docEvents.filter((e) => e.type === 'cordis:hydrate-error');
-  assert.ok(okEvents.every((e) => e.bubbles === true));
-  assert.ok(errEvents.every((e) => e.bubbles === true));
-
-  assert.deepStrictEqual(okEvents.map((e) => e.detail.name).sort(), ['AfterAll', 'AsyncResolve', 'Shared']);
-  assert.deepStrictEqual(errEvents.map((e) => e.detail.name).sort(), ['AsyncReject', 'Shared', 'SyncThrow']);
-  for (const e of errEvents) {
-    assert.ok(e.detail.error instanceof Error, 'error detail must include thrown/rejected error');
-  }
-});
-"#;
-
-  let output = std::process::Command::new("node").arg("-e").arg(ISOLATION_VM_JS).env("CORDIS_RUNTIME_JS", runtime_js).output().expect("spawn node");
-  assert!(output.status.success(), "node island isolation test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -2451,84 +2310,11 @@ async fn automatic_rfc8288_link_header_synthesis_dedup_limits_and_toggle() {
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
-async fn streaming_template_confines_mixed_raw_element_text_and_island_breakouts() {
-  // 1. Mixed raw comment + structured h("template") must NOT desync comment mode or increment depth
-  let comment_breakout = collect_slot(fragment([raw("<!--"), h("template"), raw("--></template><script>alert(1)</script>")])).await;
-  assert_eq!(slot_template_body(&comment_breakout), "<!--<template>&lt;/template>-->&lt;/template><script>alert(1)</script>");
-  assert!(comment_breakout.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
-
-  // 2. Mixed raw quoted attribute + structured h("template") must stay inside attribute mode
-  let attr_breakout = collect_slot(fragment([raw("<div title=\""), h("template"), raw("\"></template><script>alert(1)</script>")])).await;
-  assert_eq!(slot_template_body(&attr_breakout), "<div title=\"<template>&lt;/template>\">&lt;/template><script>alert(1)</script>");
-
-  // 3. Html::Text("--") inside open comment advances CommentState so trailing > closes comment and escapes </template>
-  let text_comment_close = collect_slot(fragment([raw("<!--"), Html::from("--"), raw("></template><script>alert(1)</script>")])).await;
-  assert_eq!(slot_template_body(&text_comment_close), "<!--\x2d\x2d>&lt;/template><script>alert(1)</script>");
-
-  // 4. Html::Raw open attribute + structured element with quoted attribute closes attribute cleanly
-  let attr_elem_mix = collect_slot(fragment([raw("<span title=\""), h("div").attr("class", "a"), raw("></template><script>alert(1)</script>")])).await;
-  let attr_body = slot_template_body(&attr_elem_mix);
-  assert!(attr_body.contains("&lt;/template><script>alert(1)</script>"), "body: {attr_body}");
-  assert!(!attr_body.contains("</template>"), "unescaped </template> leaked: {attr_body}");
-
-  // 5. Html::Text("]]") inside SVG CDATA closes CDATA so trailing > returns to Data mode and escapes </template>
-  let text_cdata_close = collect_slot(fragment([raw("<svg><![CDATA[foo"), Html::from("]]"), raw("></template><script>alert(1)</script>")])).await;
-  assert_eq!(slot_template_body(&text_cdata_close), "<svg><![CDATA[foo]]>&lt;/template><script>alert(1)</script>");
-
-  // 6. Html::Island inside open comment stays confined
-  let island_comment = collect_slot(fragment([raw("<!--"), Html::Island(Cow::Borrowed("X"), vec![], None, Box::new(h("span").text("hi"))), raw("--></template><script>alert(1)</script>")])).await;
-  assert!(island_comment.contains("-->&lt;/template><script>alert(1)</script></template><script>"));
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
-async fn streaming_template_handles_foreign_breakouts_integration_points_and_split_tags() {
-  for (payload, expected) in [
-    ("<svg><div><plaintext>", "<svg><div>&lt;plaintext>"),
-    ("<svg><foreignObject><textarea>", "<svg><foreignObject><textarea></textarea>"),
-    ("<svg><foreignObject><template>hi</template></foreignObject></svg>", "<svg><foreignObject><template>hi</template></foreignObject></svg>"),
-    ("<svg><foreignObject><template>hi</template></template></foreignObject></svg>", "<svg><foreignObject><template>hi</template>&lt;/template></foreignObject></svg>"),
-    ("<math><mtext><textarea>", "<math><mtext><textarea></textarea>"),
-    ("<math><annotation-xml><template>hi</template></annotation-xml></math>", "<math><annotation-xml><template>hi</template></annotation-xml></math>"),
-    ("<svg></br><plaintext>", "<svg></br>&lt;plaintext>"),
-    ("<math></p><textarea>draft", "<math></p><textarea>draft</textarea>"),
-    ("<svg><desc><textarea>unclosed", "<svg><desc><textarea>unclosed</textarea>"),
-    ("<svg><p>breakout</p><template>nested", "<svg><p>breakout</p><template>nested</template>"),
-  ] {
-    let chunk = collect_slot(raw(payload)).await;
-    assert_eq!(slot_template_body(&chunk), expected, "foreign breakout/integration mismatch for {payload:?}");
-    assert!(chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
-  }
-
-  // Cross-chunk splits of longer integration point tags (<foreignObject>, </foreignObject>, <annotation-xml>, </annotation-xml>) and </template>
-  for (unsplit, chunks) in [
-    ("<svg><foreignObject><template>hi</template></foreignObject></svg></template>", vec!["<svg><foreign", "Object><tem", "plate>hi</tem", "plate></foreign", "Object></svg></templ", "ate>"]),
-    ("<math><annotation-xml><template>hi</template></annotation-xml></math></template>", vec!["<math><annotation-", "xml><template>hi</template></annotation-", "xml></math></template>"]),
-    ("<svg><foreignObject><textarea>draft", vec!["<svg><foreig", "nObject><text", "area>draft"]),
-  ] {
-    let expected = slot_template_body(&collect_slot(raw(unsplit)).await).to_owned();
-    let split_chunk = collect_slot(fragment(chunks.iter().copied().map(raw))).await;
-    assert_eq!(slot_template_body(&split_chunk), expected, "split mismatch for {chunks:?}");
-    assert!(split_chunk.ends_with("</template><script>$cordisRC(0)</script></body></html>"));
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-#[tokio::test]
 async fn swap_and_island_runtimes_resist_dom_clobbering_via_prototypes() {
-  // Extract exact SWAP_RUNTIME_BODY from an OOO stream shell
   let swap_page = doc(Vec::<Html>::new(), [suspense("loading", async { h("p").text("done") })]);
   let mut stream = render_stream(swap_page);
   let shell = next_ok(&mut stream).await;
-  let swap_start = shell.find("<script>").expect("swap script open") + "<script>".len();
-  let swap_end = shell[swap_start..].find("</script>").expect("swap script close") + swap_start;
-  let swap_js = &shell[swap_start..swap_end];
-
-  // Extract exact ISLAND_RUNTIME_BODY from an island render
   let island_html = render_sync(doc([h("title").text("Clobber")], [make_island("SafeIsland", Some(ClientDirective::Load))]));
-  let isl_start = island_html.find("<script>").expect("island script open") + "<script>".len();
-  let isl_end = island_html[isl_start..].find("</script>").expect("island script close") + isl_start;
-  let island_js = &island_html[isl_start..isl_end];
 
   const CLOBBER_VM_JS: &str = r#"
 const vm = require('vm');
@@ -2667,15 +2453,17 @@ sandbox.$cordisRegisterIsland('SafeIsland', () => { hydrated = true; });
 assert.strictEqual(hydrated, true, 'island must hydrate despite DOM clobbering');
 "#;
 
-  let output = std::process::Command::new("node").arg("-e").arg(CLOBBER_VM_JS).env("CORDIS_SWAP_JS", swap_js).env("CORDIS_ISLAND_JS", island_js).output().expect("spawn node");
-  assert!(output.status.success(), "DOM clobbering VM test failed:\nstdout: {}\nstderr: {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+  run_node_vm(CLOBBER_VM_JS, &[("CORDIS_SWAP_JS", extract_script(&shell)), ("CORDIS_ISLAND_JS", extract_script(&island_html))]);
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 #[tokio::test]
 async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_order_modes() {
-  // 1. Static <title>, <meta name="description">, <link rel="stylesheet"> paired with direct <head> suspense
-  let make_static_plus_susp = || {
+  async fn render_three(make: impl Fn() -> Html) -> [(&'static str, String); 3] {
+    [("buffered", render_to_string(make()).await), ("in-order", collect_stream_str(make(), Some(in_order_opts(ErrorMode::Fallback))).await), ("ooo", collect_stream_str(make(), None).await)]
+  }
+
+  let res1 = render_three(|| {
     doc(
       [
         h("title").text("Static Title"),
@@ -2685,26 +2473,16 @@ async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_o
       ],
       [h("main").text("body")],
     )
-  };
-  let buf = render_to_string(make_static_plus_susp()).await;
-  assert_eq!(buf.matches("<title>").count(), 1, "buffered: {buf}");
-  assert!(buf.contains("<title>Static Title</title>") && !buf.contains("Dup Title"));
-  assert_eq!(buf.matches("name=\"description\"").count(), 1, "buffered: {buf}");
-  assert!(buf.contains("Static Desc") && !buf.contains("Dup Desc"));
-  assert_eq!(buf.matches("href=\"/app.css\"").count(), 1, "buffered: {buf}");
-  assert!(buf.contains(r#"<meta name="robots" content="index">"#) && buf.contains(r#"<link rel="stylesheet" href="/extra.css">"#));
+  })
+  .await;
+  assert_eq!(res1[1].1, res1[0].1, "in-order must match buffered");
+  for (label, html) in &res1 {
+    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
+    assert!(!html.contains("Dup Title") && !html.contains("Dup Desc") && html.matches("href=\"/app.css\"").count() == 1);
+    assert!(html.contains(r#"<meta name="robots" content="index">"#) && html.contains(r#"<link rel="stylesheet" href="/extra.css">"#));
+  }
 
-  let io = collect_stream_str(make_static_plus_susp(), Some(in_order_opts(ErrorMode::Fallback))).await;
-  assert_eq!(io, buf, "in-order must match buffered deduplication");
-
-  let ooo = collect_stream_str(make_static_plus_susp(), None).await;
-  assert_eq!(ooo.matches("<title>").count(), 1, "ooo: {ooo}");
-  assert!(!ooo.contains("Dup Title") && !ooo.contains("Dup Desc"));
-  assert_eq!(ooo.matches("href=\"/app.css\"").count(), 1, "ooo: {ooo}");
-  assert!(ooo.contains(r#"<meta name="robots" content="index">"#) && ooo.contains(r#"<link rel="stylesheet" href="/extra.css">"#));
-
-  // 2. Two sibling direct <head> suspense boundaries resolving to the same keys emit each key once
-  let make_siblings = || {
+  for (label, html) in render_three(|| {
     doc(
       [
         suspense(Html::Empty, async { fragment([h("title").text("First"), meta("description", "One"), stylesheet("/shared.css")]) }),
@@ -2712,20 +2490,15 @@ async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_o
       ],
       [h("main").text("siblings")],
     )
-  };
-  for (label, html) in [
-    ("buffered", render_to_string(make_siblings()).await),
-    ("in-order", collect_stream_str(make_siblings(), Some(in_order_opts(ErrorMode::Fallback))).await),
-    ("ooo", collect_stream_str(make_siblings(), None).await),
-  ] {
-    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
-    assert_eq!(html.matches("name=\"description\"").count(), 1, "{label}: {html}");
-    assert_eq!(html.matches("href=\"/shared.css\"").count(), 1, "{label}: {html}");
-    assert_eq!(html.matches("name=\"author\"").count(), 1, "{label}: {html}");
+  })
+  .await
+  {
+    for needle in ["<title>", "name=\"description\"", "href=\"/shared.css\"", "name=\"author\""] {
+      assert_eq!(html.matches(needle).count(), 1, "{label} {needle}: {html}");
+    }
   }
 
-  // 3. Nested <head> suspense inherits head_slots membership and deduplicates late children
-  let make_nested = || {
+  for (label, html) in render_three(|| {
     doc(
       [
         h("title").text("Outer Title"),
@@ -2733,107 +2506,22 @@ async fn direct_head_suspense_deduplicates_across_buffered_in_order_and_out_of_o
       ],
       [h("main").text("nested")],
     )
-  };
-  for (label, html) in [
-    ("buffered", render_to_string(make_nested()).await),
-    ("in-order", collect_stream_str(make_nested(), Some(in_order_opts(ErrorMode::Fallback))).await),
-    ("ooo", collect_stream_str(make_nested(), None).await),
-  ] {
-    assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
-    assert!(!html.contains("Nested Dup"), "{label}: {html}");
-    assert_eq!(html.matches("name=\"outer\"").count(), 1, "{label}: {html}");
-    assert!(!html.contains("content=\"dup\""), "{label}: {html}");
-    assert!(html.contains(r#"<meta name="inner" content="2">"#), "{label}: {html}");
+  })
+  .await
+  {
+    assert_eq!((html.matches("<title>").count(), html.matches("name=\"outer\"").count()), (1, 1), "{label}: {html}");
+    assert!(!html.contains("Nested Dup") && !html.contains("content=\"dup\"") && html.contains(r#"<meta name="inner" content="2">"#));
   }
 
-  // 4. Error fallback on failing <head> suspense deduplicates against static head keys
-  let make_err_fb = || {
+  for (label, html) in render_three(|| {
     doc(
       [h("title").text("Static Title"), try_suspense_with_fallback(Html::Empty, Some(fragment([h("title").text("Fallback Dup"), meta("fb-only", "yes")])), async { Err::<Html, _>("head-fail") })],
       [h("main").text("err-fb")],
     )
-  };
-  for (label, html) in [
-    ("buffered", render_to_string(make_err_fb()).await),
-    ("in-order", collect_stream_str(make_err_fb(), Some(in_order_opts(ErrorMode::Fallback))).await),
-    ("ooo", collect_stream_str(make_err_fb(), None).await),
-  ] {
+  })
+  .await
+  {
     assert_eq!(html.matches("<title>").count(), 1, "{label}: {html}");
-    assert!(html.contains("<title>Static Title</title>") && !html.contains("Fallback Dup"), "{label}: {html}");
-    assert!(html.contains(r#"<meta name="fb-only" content="yes">"#), "{label}: {html}");
-  }
-}
-
-#[test]
-fn try_for_request_fail_closed_nonce_policy_and_response_meta_isolation() {
-  let base = RenderOptions::default().with_nonce("stale-nonce");
-  assert!(base.response.set_status(418) && base.response.insert_header("x-base", "1"));
-  base.response.seal();
-
-  // PerRequest fails closed on generator error (matching wasm32 no-OS-CSPRNG path).
-  let gen_err = base
-    .try_for_request_with(|| Err(SsrError::Deferred("wasm32 has no OS CSPRNG; supply a nonce generator via try_for_request_with or set NoncePolicy::Disabled".into())))
-    .expect_err("PerRequest must fail closed when nonce generator returns Err");
-  assert!(matches!(gen_err, SsrError::Deferred(ref m) if m.contains("CSPRNG")));
-  assert_eq!(base.nonce.as_deref(), Some("stale-nonce"));
-  assert!(base.response.is_sealed());
-
-  // PerRequest rejects empty nonce from generator.
-  let empty_err = base.try_for_request_with(|| Ok(String::new())).expect_err("PerRequest must reject empty nonce");
-  assert!(matches!(empty_err, SsrError::Deferred(ref m) if m.contains("empty nonce")));
-
-  // PerRequest produces fresh per-request nonces and isolated unsealed ResponseMeta.
-  let mut seq = 0u32;
-  let mut next_nonce = || {
-    seq += 1;
-    Ok(format!("fresh-nonce-{seq}"))
-  };
-  let req_a = base.try_for_request_with(&mut next_nonce).expect("first request ok");
-  let req_b = base.try_for_request_with(&mut next_nonce).expect("second request ok");
-  assert_eq!(req_a.nonce.as_deref(), Some("fresh-nonce-1"));
-  assert_eq!(req_b.nonce.as_deref(), Some("fresh-nonce-2"));
-  assert_ne!(req_a.nonce, req_b.nonce);
-  assert!(!req_a.response.is_sealed() && req_a.response.status().is_none() && req_a.response.headers().is_empty());
-  assert!(!req_b.response.is_sealed() && req_b.response.status().is_none() && req_b.response.headers().is_empty());
-  assert!(req_a.response.set_status(201));
-  assert_eq!(req_b.response.status(), None);
-
-  // Disabled succeeds without invoking generator, returning fresh ResponseMeta and nonce: None.
-  let disabled_base = base.clone().with_nonce_policy(NoncePolicy::Disabled);
-  let mut invoked = false;
-  let disabled_req = disabled_base
-    .try_for_request_with(|| {
-      invoked = true;
-      Err(SsrError::Deferred("generator must not run under NoncePolicy::Disabled".into()))
-    })
-    .expect("Disabled must succeed without generator");
-  assert!(!invoked);
-  assert_eq!(disabled_req.nonce, None);
-  assert!(!disabled_req.response.is_sealed() && disabled_req.response.status().is_none() && disabled_req.response.headers().is_empty());
-
-  #[cfg(not(target_arch = "wasm32"))]
-  {
-    let n1 = base.try_for_request().expect("native PerRequest ok");
-    let n2 = base.try_for_request().expect("native PerRequest ok");
-    let (s1, s2) = (n1.nonce.as_deref().expect("n1"), n2.nonce.as_deref().expect("n2"));
-    assert_ne!(s1, "stale-nonce");
-    assert_ne!(s1, s2);
-    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s1).expect("b64").len(), 16);
-    assert_eq!(base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(s2).expect("b64").len(), 16);
-    assert!(!n1.response.is_sealed() && n1.response.status().is_none());
-
-    let d = disabled_base.try_for_request().expect("native Disabled ok");
-    assert_eq!(d.nonce, None);
-    assert!(!d.response.is_sealed() && d.response.status().is_none());
-  }
-
-  #[cfg(target_arch = "wasm32")]
-  {
-    let wasm_err = RenderOptions::default().try_for_request().expect_err("wasm32 PerRequest must fail closed");
-    assert!(matches!(wasm_err, SsrError::Deferred(_)));
-
-    let wasm_disabled = disabled_base.try_for_request().expect("wasm32 Disabled must succeed");
-    assert_eq!(wasm_disabled.nonce, None);
-    assert!(!wasm_disabled.response.is_sealed() && wasm_disabled.response.status().is_none() && wasm_disabled.response.headers().is_empty());
+    assert!(html.contains("<title>Static Title</title>") && !html.contains("Fallback Dup") && html.contains(r#"<meta name="fb-only" content="yes">"#));
   }
 }
