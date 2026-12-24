@@ -1,13 +1,17 @@
 use cordis_fs::{
-  CompiledWatchFilter, CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, FsPolicy, FsProvider, GlobError, GlobMatcher, GlobPattern, MemoryFs, MemoryTree, OpContext,
-  RemoveOptions, StatOptions, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, WriteOptions, assert_location, is_temporary_file, is_url, resolve_path,
+  CompiledWatchFilter, CopyOptions, FsIntercept, FsPermissionSet, FsPolicy, GlobError, GlobMatcher, GlobPattern, WatchEvent, WatchEventKind, WatchFilter, WatchOptions, Watcher, assert_location,
+  is_temporary_file, is_url, resolve_path,
 };
+#[cfg(feature = "memory")]
+use cordis_fs::{EntryType, FileTimes, Fs, FsErrorCode, FsProvider, MemoryFs, MemoryTree, OpContext, RemoveOptions, StatOptions, WriteOptions};
 use futures_util::StreamExt;
+#[cfg(feature = "memory")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use url::Url;
 
+#[cfg(feature = "memory")]
 fn mounted_mem() -> Fs {
   let fs = Fs::new();
   std::mem::forget(fs.mount("memory:", Arc::new(MemoryFs::new())).expect("mount memory"));
@@ -143,6 +147,7 @@ async fn watcher_lifecycle_hooks_and_overflow() {
   assert!(stream.next().await.is_none());
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_crud_versions_symlinks_quotas_mounts_and_watch() {
   let mem = MemoryFs::new().with_max_file_bytes(64).with_max_total_bytes(256).with_max_entries(32);
@@ -241,6 +246,7 @@ async fn memory_fs_crud_versions_symlinks_quotas_mounts_and_watch() {
   assert!(!fs.exists("memory:///proj/deep").await.unwrap());
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn policy_enforces_and_redacts_on_memory_fs() {
   let fs = mounted_mem();
@@ -273,6 +279,7 @@ fn copy_options_defaults_and_serde() {
   assert_eq!(serde_json::from_str::<CopyOptions>(r#"{"force":false,"error_on_exist":true}"#).unwrap(), CopyOptions { recursive: false, force: false, error_on_exist: true });
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   let fs = mounted_mem();
@@ -345,6 +352,7 @@ async fn memory_and_cross_mount_copy_policies_and_recursive_merge() {
   assert_eq!(fs.copy_with("memory:///src.txt", "memory:///dst_dir", CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn fileref_lifecycle_and_slice_guards_on_memory_fs() {
   let fs = mounted_mem();
@@ -389,6 +397,7 @@ async fn fileref_lifecycle_and_slice_guards_on_memory_fs() {
   assert_eq!(ro_b.rename("memory:///work/x.txt").await.unwrap_err().code, FsErrorCode::InterceptDenied);
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   // Percent-encoding edge cases in assert_location.
@@ -429,6 +438,7 @@ async fn mount_prefix_matching_and_memory_dir_rename_watch_and_depth() {
   watcher.dispose();
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn copy_tree_reroutes_nested_mounts_for_source_and_destination() {
   let fs = Fs::new();
@@ -460,6 +470,7 @@ async fn copy_tree_reroutes_nested_mounts_for_source_and_destination() {
   assert_eq!(fs.read_text("memory:///src/nested/decoy.txt").await.unwrap(), "decoy");
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_hard_link_shared_inode_unlink_quotas_and_policy() {
   let fs = mounted_mem();
@@ -530,6 +541,7 @@ async fn memory_fs_hard_link_shared_inode_unlink_quotas_and_policy() {
   qfs.write_file("qm:///other", "0123456789abcdef").await.unwrap(); // 16 bytes now fits
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn encoded_dot_segments_rejected_and_dot_names_allowed() {
   // Opaque `memory:...` URLs bypass WHATWG hierarchical dot-segment collapsing in `url::Url::parse`,
@@ -599,6 +611,7 @@ async fn encoded_dot_segments_rejected_and_dot_names_allowed() {
   assert_eq!(mem2.resolve_watch_url(&Url::parse("memory:///base/dir/rel_dots/child").unwrap()).unwrap().unwrap().as_str(), "memory:///base/target/child");
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_mkdir_through_symlink_emits_resolved_watch_url() {
   let fs = mounted_mem();
@@ -631,6 +644,7 @@ async fn memory_fs_mkdir_through_symlink_emits_resolved_watch_url() {
   watcher.dispose();
 }
 
+#[cfg(feature = "memory")]
 #[tokio::test]
 async fn memory_fs_deep_mkdir_symlinks_metadata_and_quotas() {
   let fs = mounted_mem();

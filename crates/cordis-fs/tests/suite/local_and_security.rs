@@ -391,6 +391,7 @@ async fn local_fs_hard_link_semantics_confinement_and_policy() {
   let secret = outside.write("secret.txt", "top-secret");
 
   let fs = local_fs();
+  #[cfg(feature = "memory")]
   let _mem = fs.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
 
   // Unconfined hard_link: shared inode, shared writes, unlink preservation.
@@ -408,6 +409,7 @@ async fn local_fs_hard_link_semantics_confinement_and_policy() {
   // Error cases: AlreadyExists, IsADirectory, CrossesDevices.
   assert_eq!(fs.hard_link(root.url("b.txt"), root.url("b.txt")).await.unwrap_err().code, FsErrorCode::AlreadyExists);
   assert_eq!(fs.hard_link(root.url("subdir"), root.url("subdir_hl")).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  #[cfg(feature = "memory")]
   assert_eq!(fs.hard_link(root.url("b.txt"), "memory:///x.txt").await.unwrap_err().code, FsErrorCode::CrossesDevices);
 
   // Confined LocalFs: internal hard_link succeeds; symlink escape and read-only escalation are blocked.
@@ -525,21 +527,24 @@ async fn copy_with_write_only_destination_local_and_memory() {
   exercise_write_only_copy(&local_admin, &local_scoped, dir.url("src/").as_str(), dir.url("dst/").as_str(), dir.url("denied/").as_str(), cfg!(unix)).await;
 
   // 2. MemoryFs mount.
-  let mem_admin = cordis_fs::Fs::new();
-  let _guard = mem_admin.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
-  mem_admin.mkdir_all("memory:///src").await.unwrap();
-  mem_admin.mkdir_all("memory:///dst").await.unwrap();
-  mem_admin.mkdir_all("memory:///denied").await.unwrap();
-  let mem_scoped = mem_admin
-    .with_intercept(
-      FsIntercept::allow("memory:///src/", FsPermissionSet::READ)
-        .with_rule("memory:///dst/", FsPermissionSet::WRITE)
-        .with_rule("memory:///dst/sym_dst/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
-        .with_rule("memory:///dst/sym_dir_hit/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
-        .with_rule("memory:///denied/", FsPermissionSet::READ),
-    )
-    .unwrap();
-  exercise_write_only_copy(&mem_admin, &mem_scoped, "memory:///src/", "memory:///dst/", "memory:///denied/", true).await;
+  #[cfg(feature = "memory")]
+  {
+    let mem_admin = cordis_fs::Fs::new();
+    let _guard = mem_admin.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+    mem_admin.mkdir_all("memory:///src").await.unwrap();
+    mem_admin.mkdir_all("memory:///dst").await.unwrap();
+    mem_admin.mkdir_all("memory:///denied").await.unwrap();
+    let mem_scoped = mem_admin
+      .with_intercept(
+        FsIntercept::allow("memory:///src/", FsPermissionSet::READ)
+          .with_rule("memory:///dst/", FsPermissionSet::WRITE)
+          .with_rule("memory:///dst/sym_dst/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
+          .with_rule("memory:///dst/sym_dir_hit/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
+          .with_rule("memory:///denied/", FsPermissionSet::READ),
+      )
+      .unwrap();
+    exercise_write_only_copy(&mem_admin, &mem_scoped, "memory:///src/", "memory:///dst/", "memory:///denied/", true).await;
+  }
 }
 
 #[tokio::test]
