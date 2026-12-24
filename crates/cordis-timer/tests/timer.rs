@@ -1213,4 +1213,161 @@ mod runtime_tests {
     root.fiber().dispose().await.unwrap();
     assert_eq!(timer.active_count(), 0);
   }
+
+  async fn wait_for_alive_tasks(metrics: &tokio::runtime::RuntimeMetrics, expected: usize, context: &str) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while metrics.num_alive_tasks() != expected {
+      assert!(std::time::Instant::now() < deadline, "timed out waiting for {context}: expected {expected} alive tasks, got {}", metrics.num_alive_tasks());
+      tokio::task::yield_now().await;
+    }
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn multithreaded_driver_exit_never_spawns_duplicate_drivers() {
+    let handle = tokio::runtime::Handle::current();
+    let metrics = handle.metrics();
+    let root = Context::new();
+    let timer = TimerService;
+    let baseline = metrics.num_alive_tasks();
+
+    const ROUNDS: usize = 60;
+    const WORKERS: usize = 4;
+    const OPS_PER_WORKER: usize = 8;
+    let fired = Arc::new(AtomicUsize::new(0));
+
+    for round in 0..ROUNDS {
+      let barrier = Arc::new(tokio::sync::Barrier::new(WORKERS));
+      let (done_tx, mut done_rx) = mpsc::unbounded_channel();
+      let mut joins = Vec::with_capacity(WORKERS);
+
+      for worker in 0..WORKERS {
+        let b = Arc::clone(&barrier);
+        let ctx = root.clone();
+        let fired = Arc::clone(&fired);
+        let tx = done_tx.clone();
+        joins.push(tokio::spawn(async move {
+          b.wait().await;
+          for i in 0..OPS_PER_WORKER {
+            // Interleave schedule+immediate-cancel (forcing idle driver exit) with zero-delay fires.
+            let ephemeral = timer.after_in(&ctx, Duration::from_secs(60), async {});
+            ephemeral.cancel();
+
+            let f = Arc::clone(&fired);
+            let tx_i = tx.clone();
+            let _h = timer.after_in(&ctx, Duration::ZERO, async move {
+              f.fetch_add(1, Ordering::SeqCst);
+              let _ = tx_i.send((worker, i));
+            });
+
+            if (round + worker + i) % 3 == 0 {
+              let h_rep = timer.every_in(&ctx, Duration::from_secs(60), || async {});
+              let _ = h_rep.pause();
+              let _ = h_rep.resume();
+              h_rep.cancel();
+            }
+          }
+        }));
+      }
+      drop(done_tx);
+
+      for j in joins {
+        j.await.expect("worker task must not panic");
+      }
+      for _ in 0..(WORKERS * OPS_PER_WORKER) {
+        recv_tick(&mut done_rx, "multithreaded zero-delay after_in").await;
+      }
+
+      // Hold a single long-lived sentinel job: strictly one driver task may be alive.
+      let sentinel = timer.after_in(&root, Duration::from_secs(3600), async {});
+      assert!(sentinel.is_active());
+      assert_eq!(timer.active_count(), 1);
+      assert!(timer.job(sentinel.id()).is_some());
+      wait_for_alive_tasks(&metrics, baseline + 1, "single driver task with sentinel active").await;
+
+      sentinel.cancel();
+      assert_eq!(timer.active_count(), 0);
+      wait_for_alive_tasks(&metrics, baseline, "driver exit after sentinel cancel").await;
+    }
+
+    assert_eq!(fired.load(Ordering::SeqCst), ROUNDS * WORKERS * OPS_PER_WORKER);
+    assert_eq!(timer.active_count(), 0);
+    root.fiber().dispose().await.unwrap();
+    wait_for_alive_tasks(&metrics, baseline, "clean shutdown with zero leaked drivers").await;
+  }
+
+  #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+  async fn multithreaded_driver_exit_never_hides_active_jobs_from_introspection() {
+    let rt_handle = tokio::runtime::Handle::current();
+    let metrics = rt_handle.metrics();
+    let root = Context::new();
+    let timer = TimerService;
+    let baseline = metrics.num_alive_tasks();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let mut churn_threads = Vec::new();
+    for _ in 0..2 {
+      let stop = Arc::clone(&stop);
+      let ctx = root.clone();
+      let h = rt_handle.clone();
+      churn_threads.push(std::thread::spawn(move || {
+        let _guard = h.enter();
+        while !stop.load(Ordering::Acquire) {
+          let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
+          job.cancel();
+          std::thread::yield_now();
+        }
+      }));
+    }
+
+    let mut churn_tasks = Vec::new();
+    for _ in 0..2 {
+      let stop = Arc::clone(&stop);
+      let ctx = root.clone();
+      churn_tasks.push(tokio::spawn(async move {
+        while !stop.load(Ordering::Acquire) {
+          let job = timer.after_in(&ctx, Duration::from_secs(60), async {});
+          job.cancel();
+          tokio::task::yield_now().await;
+        }
+      }));
+    }
+
+    let cron = CronSchedule::parse("0 0 0 1 1 *").unwrap();
+    for _ in 0..300 {
+      let h_after = timer.after_in(&root, Duration::from_secs(3600), async {});
+      let h_every = timer.every_in(&root, Duration::from_secs(3600), || async {});
+      let h_cron = timer.cron_in(&root, cron.clone(), || async {});
+
+      let all_jobs = timer.jobs();
+      let fiber_jobs = timer.jobs_in(&root);
+      let count = timer.active_count();
+      assert!(count >= 3, "expected at least 3 active jobs, got {count}");
+
+      for h in [&h_after, &h_every, &h_cron] {
+        assert!(h.is_active(), "newly scheduled job {} must be active", h.id());
+        assert!(timer.job(h.id()).is_some(), "active job {} must not be hidden from TimerService::job", h.id());
+        assert!(all_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs", h.id());
+        assert!(fiber_jobs.iter().any(|j| j.id() == h.id()), "active job {} must not be hidden from TimerService::jobs_in", h.id());
+      }
+
+      h_after.cancel();
+      h_every.cancel();
+      h_cron.cancel();
+      tokio::task::yield_now().await;
+    }
+
+    stop.store(true, Ordering::Release);
+    for t in churn_threads {
+      t.join().expect("churn thread must not panic");
+    }
+    for task in churn_tasks {
+      task.await.expect("churn task must not panic");
+    }
+
+    assert_eq!(timer.active_count(), 0);
+    assert!(timer.jobs().is_empty());
+    assert!(timer.jobs_in(&root).is_empty());
+    wait_for_alive_tasks(&metrics, baseline, "driver exit after introspection race test").await;
+    root.fiber().dispose().await.unwrap();
+  }
 }
