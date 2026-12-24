@@ -1131,6 +1131,7 @@ pub enum IrOp {
   TextExpr { expr: Expr, span: SourceSpan, context: EscapeContext },
   RawExpr { expr: Expr, span: SourceSpan },
   SanitizedAttr { kind: SanitizedAttrKind, parts: Vec<IrOp>, span: SourceSpan },
+  GuardedAttr { prefix: String, quote: char, parts: Vec<IrOp>, span: SourceSpan },
   Conditional { branches: Vec<(Expr, SourceSpan, Vec<IrOp>)>, else_ops: Vec<IrOp> },
   Loop { iterable: Expr, item: String, index: Option<String>, span: SourceSpan, body: Vec<IrOp>, else_ops: Vec<IrOp> },
   SlotOutlet { name: Option<String>, fallback: Vec<IrOp> },
@@ -1565,6 +1566,8 @@ impl<'a> Scanner<'a> {
       let need_space = stripped && ws_start == attr_start && !lit.ends_with(|c: char| c.is_ascii_whitespace());
       if attr.val.is_some_and(|(_, _, rs, re)| self.src[rs..re].contains(['{', '}'])) {
         stripped = self.emit_dynamic_attr(ops, lit, ws_start, need_space, &attr)?;
+      } else if is_reserved_cordis_attr(attr.name) || (is_dom_id_attr(attr.name) && attr.val.is_none_or(|(_, _, rs, re)| is_blocked_dom_id(&decode_entities(&self.src[rs..re])))) {
+        stripped = true;
       } else {
         if need_space {
           lit.push(' ');
@@ -1591,7 +1594,45 @@ impl<'a> Scanner<'a> {
         _ => unreachable!(),
       })
     };
-    if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
+    if is_reserved_cordis_attr(attr.name) {
+      let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
+      if !parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+        Self::flush_lit(ops, lit);
+        collect_forbidden_exprs(parts, ops);
+      }
+      Ok(true)
+    } else if is_dom_id_attr(attr.name) {
+      let (mut parts, q) = (self.scan_sub_range(raw_start, raw_end, EscapeContext::AttrQuoted)?, quoted.unwrap_or('"'));
+      visit_static_ops(&mut parts, |s| {
+        if let Cow::Owned(d) = decode_entities(s) {
+          *s = d;
+        }
+      });
+      if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
+        let mut combined = String::new();
+        push_static(&mut combined, parts);
+        if is_blocked_dom_id(&combined) {
+          return Ok(true);
+        }
+        if need_space {
+          lit.push(' ');
+        }
+        lit.push_str(&self.src[ws_start..val_start]);
+        lit.push(q);
+        write_escaped_attr(&combined, lit);
+        lit.push(q);
+        Ok(false)
+      } else {
+        Self::flush_lit(ops, lit);
+        let mut prefix = String::with_capacity(usize::from(need_space) + (val_start - ws_start));
+        if need_space {
+          prefix.push(' ');
+        }
+        prefix.push_str(&self.src[ws_start..val_start]);
+        ops.push(IrOp::GuardedAttr { prefix, quote: q, parts, span: self.sp(raw_start) });
+        Ok(true)
+      }
+    } else if is_event_handler_attr(attr.name) || is_srcdoc_attr(attr.name) {
       let parts = self.scan_sub_range(raw_start, raw_end, EscapeContext::ForbiddenAttr)?;
       if parts.iter().all(|p| matches!(p, IrOp::StaticHtml(_))) {
         if need_space {
@@ -1823,6 +1864,39 @@ fn escape_dquotes(s: &mut String) {
     *s = s.replace('"', "&quot;");
   }
 }
+fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
+  s.len() >= prefix.len() && s.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
+}
+
+fn is_reserved_cordis_attr(name: &str) -> bool {
+  has_ascii_prefix(name, b"data-cordis-") || name.eq_ignore_ascii_case("data-cordis")
+}
+
+fn is_dom_id_attr(name: &str) -> bool {
+  name.eq_ignore_ascii_case("id") || name.eq_ignore_ascii_case("name")
+}
+
+fn is_blocked_dom_id(val: &str) -> bool {
+  const BLOCKED_DOM_GLOBALS: &[&str] = &[
+    "__proto__", "activeelement", "array", "body", "boolean", "caches", "constructor", "cookie", "crypto", "currentscript", "customelements", "defaultview", "document", "domain", "eval", "fetch",
+    "forms", "frames", "function", "hasownproperty", "head", "history", "images", "implementation", "indexeddb", "links", "localstorage", "location", "map", "navigator", "number", "object", "opener",
+    "parent", "promise", "prototype", "proxy", "referrer", "reflect", "screen", "scripts", "self", "sessionstorage", "set", "string", "stylesheets", "symbol", "title", "top", "tostring", "url",
+    "valueof", "window",
+  ];
+  let t = val.trim();
+  if t.is_empty() || has_ascii_prefix(t, b"cordis-") || has_ascii_prefix(t, b"$cordis") || t.eq_ignore_ascii_case("cordis") {
+    return true;
+  }
+  if t.len() > 16 || !t.is_ascii() {
+    return false;
+  }
+  let mut buf = [0u8; 16];
+  for (dst, &b) in buf.iter_mut().zip(t.as_bytes()) {
+    *dst = b.to_ascii_lowercase();
+  }
+  BLOCKED_DOM_GLOBALS.binary_search_by(|cand| cand.as_bytes().cmp(&buf[..t.len()])).is_ok()
+}
+
 fn collect_forbidden_exprs(parts: Vec<IrOp>, out: &mut Vec<IrOp>) {
   for op in parts {
     match op {
@@ -2436,6 +2510,22 @@ impl Eval<'_> {
           };
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
           write_str_mode(&combined, self.budget, *span, out.segs, WriteMode::Escaped(ctx), 0)?;
+        }
+        IrOp::GuardedAttr { prefix, quote, parts, span } => {
+          let combined = match self.eval_buffered(parts, frame, out, *span, true, false)?.pop() {
+            Some(Seg::Ready(s)) => s,
+            _ => String::new(),
+          };
+          self.budget.charge_fuel(combined.len().div_ceil(STR_CMP_CHUNK) as u64, *span)?;
+          if !is_blocked_dom_id(&combined) {
+            let min_len = prefix.len().saturating_add(combined.len()).saturating_add(2);
+            write_charged(min_len, 0, false, self.budget, *span, out.segs, |buf| {
+              buf.push_str(prefix);
+              buf.push(*quote);
+              write_escaped_attr(&combined, buf);
+              buf.push(*quote);
+            })?;
+          }
         }
         IrOp::Conditional { branches, else_ops } => {
           let mut target = (branches.first().map_or_else(SourceSpan::default, |(_, s, _)| *s), else_ops.as_slice());

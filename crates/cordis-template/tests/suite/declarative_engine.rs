@@ -2998,3 +2998,87 @@ async fn async_streaming_cancellation_deferred_producers_and_structured_errors()
     assert!(matches!(cancel_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }));
   }
 }
+
+#[test]
+fn data_cordis_and_dom_clobbering_attrs_are_stripped_without_fusing() {
+  let empty = RenderContext::new();
+
+  // 1. Static and dynamic `data-cordis-*` / `data-cordis` attributes (case-insensitive, boolean, escaped braces).
+  let p = props([("v", TemplateValue::from("0")), ("cls", TemplateValue::from("ok"))]);
+  assert_eq!(render("<div data-cordis-s=\"0\" class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div data-cordis-s=\"0\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div DATA-CORDIS-ISLAND=\"Counter\"data-cordis-c=\"1\"data-cordis=\"x\"data-cordis-s>x</div>", &p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"{v}\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div data-cordis-island=\"{v}\"data-cordis-client=\"{cls}\"type=\"button\">x</div>", &p, &empty).unwrap(), "<div type=\"button\">x</div>");
+  assert_eq!(render("<div DaTa-CoRdIs-PrOpS=\"{v}\">x</div>", &p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div data-cordis-s=\"{{0}}\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<br data-cordis-s=\"{v}\"/>", &p, &empty).unwrap(), "<br/>");
+  assert_eq!(render("<div data-other=\"ok\" data-cordis-s=\"{v}\" data-cls=\"{cls}\">x</div>", &p, &empty).unwrap(), "<div data-other=\"ok\" data-cls=\"ok\">x</div>");
+  assert!(matches!(TemplateCompiler::new().compile("<div data-cordis-s=\"{@html v}\"></div>"), Err(TemplateError::Parse { .. })));
+
+  // 2. Static `id` and `name` DOM-clobbering & reserved streaming/runtime IDs (case-insensitive, trimmed, entity-decoded).
+  for blocked in [
+    "cordis-s-0", "CORDIS-S-9", "cordis-c-1", "cordis-head-0", "  cordis-live  ", "$cordisRC", "  $CORDISRC  ", "$cordisIslands", "cordis", "CORDIS", "document", "WINDOW", "location",
+    "currentScript", "customElements", "__proto__", "constructor", "toString", "", "   ",
+  ] {
+    let tpl_id = format!("<div id=\"{blocked}\"class=\"ok\">x</div>");
+    assert_eq!(render(&tpl_id, &p, &empty).unwrap(), "<div class=\"ok\">x</div>", "static id `{blocked}` should be stripped");
+    let tpl_name = format!("<form name=\"{blocked}\"action=\"/submit\"></form>");
+    assert_eq!(render(&tpl_name, &p, &empty).unwrap(), "<form action=\"/submit\"></form>", "static name `{blocked}` should be stripped");
+  }
+  // Entity-encoded and boolean static `id`/`name`.
+  assert_eq!(render("<div id=\"&#36;cordisRC\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"&#99;ordis-s-0\"class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id class=\"ok\">x</div>", &p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<input name type=\"text\"/>", &p, &empty).unwrap(), "<input type=\"text\"/>");
+
+  // 3. Dynamic `id` and `name` attributes (quoted, single-quoted, unquoted, mixed static+dynamic, entity-decoded, conditional).
+  for blocked in ["cordis-s-0", "CORDIS-C-2", "cordis-head-3", "  $cordisRC  ", "$cordisIslands", "cordis", "window", "Document", "activeElement", "__proto__", "", "  \t "] {
+    let bp = props([("x", TemplateValue::from(blocked)), ("n", TemplateValue::from("0"))]);
+    assert_eq!(render("<div id=\"{x}\"class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<div id='{x}'class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "single-quoted dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<div id={x} class=\"ok\">x</div>", &bp, &empty).unwrap(), "<div class=\"ok\">x</div>", "unquoted dynamic id `{blocked}` should be stripped");
+    assert_eq!(render("<form name=\"{x}\"action=\"/post\"></form>", &bp, &empty).unwrap(), "<form action=\"/post\"></form>", "dynamic name `{blocked}` should be stripped");
+    assert_eq!(render("<div id=\"{x}\">x</div>", &bp, &empty).unwrap(), "<div>x</div>", "trailing dynamic id `{blocked}` should not leave space");
+    assert_eq!(render("<br id=\"{x}\"/>", &bp, &empty).unwrap(), "<br/>", "self-closing dynamic id `{blocked}` should not leave space");
+  }
+  // Mixed static + dynamic prefixes and entity-encoded static prefix.
+  let mix_p = props([("n", TemplateValue::from("0")), ("rc", TemplateValue::from("RC")), ("bad", TemplateValue::from("cordis-s-1")), ("bad2", TemplateValue::from("$cordisRC"))]);
+  assert_eq!(render("<div id=\"cordis-s-{n}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"cordis-head-{n}\">x</div>", &mix_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div id=\"&#36;cordis{rc}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{bad2}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{bad2}\">x</div>", &mix_p, &empty).unwrap(), "<div>x</div>");
+  assert_eq!(render("<div id=\"{missing}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"cordis-s-{{0}}\"class=\"ok\">x</div>", &mix_p, &empty).unwrap(), "<div class=\"ok\">x</div>");
+  assert!(matches!(TemplateCompiler::new().compile("<div id=\"{@html n}\"></div>"), Err(TemplateError::Parse { .. })));
+
+  // 4. Safe static and dynamic `id` and `name` values continue to render properly with space preservation and escaping.
+  let safe_p = props([
+    ("id", TemplateValue::from("item-42")),
+    ("nm", TemplateValue::from("username")),
+    ("quoted", TemplateValue::from("a\"b'c&d")),
+    ("bad", TemplateValue::from("$cordisRC")),
+    ("flag", TemplateValue::from(true)),
+  ]);
+  assert_eq!(render("<div id=\"section-1\" name=\"card\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"section-1\" name=\"card\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id={id} class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{bad}\"name=\"{nm}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div name=\"username\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"name=\"{bad}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{id}\"name=\"{nm}\"class=\"ok\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"item-42\" name=\"username\" class=\"ok\">x</div>");
+  assert_eq!(render("<div id=\"{quoted}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"a&quot;b&#39;c&amp;d\">x</div>");
+  assert_eq!(render("<div id=\"{#if flag}safe-branch{:else}cordis-s-0{/if}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"safe-branch\">x</div>");
+  assert_eq!(render("<div id=\"safe-{{1}}\">x</div>", &safe_p, &empty).unwrap(), "<div id=\"safe-{1}\">x</div>");
+  assert_eq!(render("<div data-id=\"cordis-s-0\">x</div>", &safe_p, &empty).unwrap(), "<div data-id=\"cordis-s-0\">x</div>");
+
+  // 5. Postcard round-trip and VM budget enforcement for GuardedAttr.
+  let guarded_tpl = compile("<div id=\"{id}\" class=\"ok\">x</div>");
+  let roundtripped = CompiledTemplate::from_postcard(&guarded_tpl.to_postcard().unwrap()).unwrap();
+  assert_eq!(roundtripped, guarded_tpl);
+  assert_eq!(render_to_string(&roundtripped, &safe_p, &empty).unwrap(), "<div id=\"item-42\" class=\"ok\">x</div>");
+  let huge = props([("id", TemplateValue::from("a".repeat(8192)))]);
+  let mut tight_alloc = RenderContext::new();
+  tight_alloc.limits.max_allocations = 1024;
+  assert!(matches!(render_to_string(&guarded_tpl, &huge, &tight_alloc), Err(TemplateError::Vm { kind: VmErrorKind::AllocationLimitExceeded { .. }, .. })));
+}
