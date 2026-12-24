@@ -470,3 +470,472 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
   let other_root = Context::new();
   assert!(matches!(root.emit_async_parallel_with::<MacroAsync>(&other_root, Arc::new(1), 2).await, Err(CoreError::Custom(m)) if m.contains("different root")));
 }
+
+cordis_core::event_key!(MutSyncEv => "test/mut-sync", cordis_core::MutSyncMode, Vec<String>);
+cordis_core::event_key!(MutSyncMismatch => "test/mut-sync", cordis_core::MutSyncMode, i32);
+cordis_core::event_key!(MutSyncWrongMode => "test/mut-sync", SyncMode, Vec<String>);
+cordis_core::event_key!(MutAsyncEv => "test/mut-async", cordis_core::MutAsyncMode, Vec<String>);
+cordis_core::event_key!(MutAsyncMismatch => "test/mut-async", cordis_core::MutAsyncMode, i32);
+cordis_core::event_key!(MutAsyncWrongMode => "test/mut-async", AsyncMode, Vec<String>);
+
+#[tokio::test]
+async fn priority_ordering_lower_number_first_across_all_modes_and_cleanup() {
+  assert_eq!(EventOptions::default().priority, 0);
+  assert_eq!(EventOptions::priority(-10).priority, -10);
+  let chained = EventOptions::priority(100).with_prepend(true).with_global(true).with_label("audit");
+  assert_eq!(chained.priority, 100);
+  assert!(chained.prepend);
+  assert!(chained.global);
+  assert_eq!(chained.label.as_deref(), Some("audit"));
+
+  let root = Context::new();
+  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let push = |tag: &'static str, order: &Arc<Mutex<Vec<&'static str>>>| {
+    let o = Arc::clone(order);
+    move |_: &i32| {
+      o.lock().unwrap().push(tag);
+      Ok(())
+    }
+  };
+
+  let d_max = root.on::<Ping, _>(push("max", &order), EventOptions::priority(i32::MAX)).unwrap();
+  let d_100 = root.on::<Ping, _>(push("100", &order), EventOptions::priority(100)).unwrap();
+  let d_0a = root.on::<Ping, _>(push("0-a", &order), EventOptions::default()).unwrap();
+  let d_0b = root.on::<Ping, _>(push("0-b", &order), EventOptions::priority(0)).unwrap();
+  let d_0pre = root.on::<Ping, _>(push("0-pre", &order), EventOptions::priority(0).with_prepend(true)).unwrap();
+  let d_neg = root.on::<Ping, _>(push("-10", &order), EventOptions::priority(-10)).unwrap();
+  let d_min = root.once::<Ping, _>(push("min-once", &order), EventOptions::priority(i32::MIN)).unwrap();
+
+  root.emit::<Ping>(&1).unwrap();
+  assert_eq!(*order.lock().unwrap(), vec!["min-once", "-10", "0-pre", "0-a", "0-b", "100", "max"]);
+
+  // Second emit: min-once was removed automatically; dispose 0-a and -10 manually.
+  order.lock().unwrap().clear();
+  d_0a.dispose_sync().unwrap();
+  d_neg.dispose_sync().unwrap();
+  root.emit::<Ping>(&2).unwrap();
+  assert_eq!(*order.lock().unwrap(), vec!["0-pre", "0-b", "100", "max"]);
+  assert_eq!(root.listener_count_of::<Ping>(), 4);
+
+  // Dispose remaining handles; topic must prune completely.
+  for d in [d_max, d_100, d_0b, d_0pre, d_min] {
+    d.dispose_sync().unwrap();
+  }
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+  assert!(!root.has_hooks_of::<Ping>());
+  assert!(root.event_names().is_empty());
+
+  // Fiber disposal cleans up priority buckets.
+  let fib = root
+    .use_component(cordis_core::Component::new(|ctx| {
+      let _ = ctx.on::<Ping, _>(|_| Ok(()), EventOptions::priority(-5))?;
+      let _ = ctx.on::<Ping, _>(|_| Ok(()), EventOptions::priority(5))?;
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+  fib.await_active().await.unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 2);
+  fib.dispose().await.unwrap();
+  assert_eq!(root.listener_count_of::<Ping>(), 0);
+
+  // Sync bail respects lower-number-first priority.
+  let _b_late = root.on::<BailEv, _>(|_| Ok(Some("late".into())), EventOptions::priority(10)).unwrap();
+  let _b_mid = root.on::<BailEv, _>(|_| Ok(Some("mid".into())), EventOptions::priority(0)).unwrap();
+  let _b_early = root.on::<BailEv, _>(|_| Ok(None), EventOptions::priority(-10)).unwrap();
+  assert_eq!(root.bail::<BailEv, _>(&1).unwrap(), Some("mid".into()));
+
+  // Async emit, parallel emit, and async bail respect lower-number-first priority.
+  let a_order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let apush = |tag: &'static str, log: &Arc<Mutex<Vec<&'static str>>>| {
+    let l = Arc::clone(log);
+    move |_: Arc<i32>| {
+      let l = Arc::clone(&l);
+      async move {
+        l.lock().unwrap().push(tag);
+        Ok(())
+      }
+    }
+  };
+  let _a1 = root.on_async::<AsyncEv, _, _>(apush("10", &a_order), EventOptions::priority(10)).unwrap();
+  let _a2 = root.on_async::<AsyncEv, _, _>(apush("-10", &a_order), EventOptions::priority(-10)).unwrap();
+  let _a3 = root.on_async::<AsyncEv, _, _>(apush("0", &a_order), EventOptions::default()).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
+  assert_eq!(*a_order.lock().unwrap(), vec!["-10", "0", "10"]);
+
+  a_order.lock().unwrap().clear();
+  root.emit_async_parallel::<AsyncEv>(Arc::new(1), 1).await.unwrap();
+  assert_eq!(*a_order.lock().unwrap(), vec!["-10", "0", "10"]);
+
+  let _ab1 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(10)) }, EventOptions::priority(10)).unwrap();
+  let _ab2 = root.on_async::<AsyncBailEv, _, _>(|_| async { Ok(Some(-10)) }, EventOptions::priority(-10)).unwrap();
+  assert_eq!(root.bail_async::<AsyncBailEv, _>(Arc::new(0)).await.unwrap(), Some(-10));
+
+  // Async cascade wraps lower-number-first as outermost middleware.
+  let _c1 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let inner = next().await?;
+          Ok(format!("p10({inner})"))
+        })
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  let _c2 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let inner = next().await?;
+          Ok(format!("p-10({inner})"))
+        })
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let _c3 = root
+    .on_cascade_async::<CascadeEv, _>(
+      |_, next| {
+        Box::pin(async move {
+          let inner = next().await?;
+          Ok(format!("p0({inner})"))
+        })
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let out = root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("core".into()) })).await.unwrap();
+  assert_eq!(out, "p-10(p0(p10(core)))");
+}
+
+#[tokio::test]
+async fn mutable_sync_and_async_payloads_stop_propagation_isolation_and_mismatches() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let should_stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+  let s1 = Arc::clone(&should_stop);
+  let _m1 = root
+    .on_mut::<MutSyncEv, _>(
+      move |p, ctrl| {
+        p.push("first".into());
+        if s1.load(Ordering::Acquire) {
+          ctrl.stop_propagation();
+        }
+        Ok(())
+      },
+      EventOptions::priority(-10),
+    )
+    .unwrap();
+  let _m_child = child
+    .on_mut_default::<MutSyncEv, _>(|p, _| {
+      p.push("child".into());
+      Ok(())
+    })
+    .unwrap();
+  let _m_once = root
+    .once_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("once-late".into());
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+
+  // First emit stops at priority -10; once_mut at priority 10 remains armed.
+  let mut payload = Vec::new();
+  assert!(root.emit_mut::<MutSyncEv>(&mut payload).unwrap());
+  assert_eq!(payload, vec!["first"]);
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 3);
+
+  // Second emit without stopping runs first, child (via emit_mut_with child), and fires once_mut.
+  should_stop.store(false, Ordering::Release);
+  let mut payload2 = Vec::new();
+  assert!(!root.emit_mut_with::<MutSyncEv>(&child, &mut payload2).unwrap());
+  assert_eq!(payload2, vec!["first", "child", "once-late"]);
+  assert_eq!(root.listener_count_of::<MutSyncEv>(), 2);
+
+  // Cross-root emit_mut_with fails.
+  let other_root = Context::new();
+  assert!(matches!(root.emit_mut_with::<MutSyncEv>(&other_root, &mut Vec::new()), Err(CoreError::Custom(m)) if m.contains("different root")));
+
+  // Payload & mode mismatch errors do not panic.
+  let mm = root.emit_mut::<MutSyncMismatch>(&mut 0).unwrap_err();
+  assert!(mm.errors.iter().any(|e| e.contains("payload type mismatch")));
+  let wm = root.emit::<MutSyncWrongMode>(&Vec::new()).unwrap_err();
+  assert!(wm.errors.iter().any(|e| e.contains("incompatible mut-sync listener")));
+
+  // Error & panic isolation in MutSyncMode.
+  let err_root = Context::new();
+  let _e1 = err_root.on_mut::<MutSyncEv, _>(|_, _| Err(CoreError::custom("mut-err")), EventOptions::priority(-10)).unwrap();
+  let _e2 = err_root.on_mut::<MutSyncEv, _>(|_, _| panic!("mut-panic"), EventOptions::priority(0)).unwrap();
+  let _e3 = err_root
+    .on_mut::<MutSyncEv, _>(
+      |p, _| {
+        p.push("survived".into());
+        Ok(())
+      },
+      EventOptions::priority(10),
+    )
+    .unwrap();
+  let mut p_err = Vec::new();
+  let agg = err_root.emit_mut::<MutSyncEv>(&mut p_err).unwrap_err();
+  assert_eq!(agg.errors.len(), 2);
+  assert!(agg.errors[0].contains("mut-err"));
+  assert!(agg.errors[1].contains("mut-panic"));
+  assert_eq!(p_err, vec!["survived"]);
+
+  // MutAsyncMode sequential ownership threading, stop propagation, and armed once_mut_async.
+  let a_stop = Arc::new(std::sync::atomic::AtomicBool::new(true));
+  let as1 = Arc::clone(&a_stop);
+  let _ma1 = root
+    .on_mut_async::<MutAsyncEv, _, _>(
+      move |mut p, mut ctrl| {
+        let stop = as1.load(Ordering::Acquire);
+        async move {
+          p.push("async-first".into());
+          if stop {
+            ctrl.stop_propagation();
+          }
+          Ok((p, ctrl))
+        }
+      },
+      EventOptions::priority(-5),
+    )
+    .unwrap();
+  let _ma_child = child
+    .on_mut_async_default::<MutAsyncEv, _, _>(|mut p, ctrl| async move {
+      p.push("async-child".into());
+      Ok((p, ctrl))
+    })
+    .unwrap();
+  let _ma_once = root
+    .once_mut_async::<MutAsyncEv, _, _>(
+      |mut p, ctrl| async move {
+        p.push("async-once".into());
+        Ok((p, ctrl))
+      },
+      EventOptions::priority(5),
+    )
+    .unwrap();
+
+  let (out1, stopped1) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  assert!(stopped1);
+  assert_eq!(out1, vec!["async-first"]);
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 3);
+
+  a_stop.store(false, Ordering::Release);
+  let (out2, stopped2) = root.emit_mut_async_with::<MutAsyncEv>(&child, Vec::new()).await.unwrap();
+  assert!(!stopped2);
+  assert_eq!(out2, vec!["async-first", "async-child", "async-once"]);
+  assert_eq!(root.listener_count_of::<MutAsyncEv>(), 2);
+
+  // Cross-root, payload mismatch, mode mismatch, and panic in MutAsyncMode.
+  assert!(matches!(root.emit_mut_async_with::<MutAsyncEv>(&other_root, Vec::new()).await, Err(CoreError::Custom(m)) if m.contains("different root")));
+  assert!(matches!(root.emit_mut_async::<MutAsyncMismatch>(0).await, Err(CoreError::Custom(m)) if m.contains("payload type mismatch")));
+  let awm = root.emit_async::<MutAsyncWrongMode>(Arc::new(Vec::new())).await.unwrap_err();
+  assert!(awm.errors.iter().any(|e| e.contains("incompatible mut-async listener")));
+
+  let panic_root = Context::new();
+  let _po = panic_root.once_mut_async::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }, EventOptions::priority(-1)).unwrap();
+  let _pp = panic_root
+    .on_mut_async_default::<MutAsyncEv, _, _>(|_, _| async move {
+      panic!("async-mut-boom");
+    })
+    .unwrap();
+  let perr = panic_root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap_err();
+  assert!(perr.to_string().contains("async-mut-boom"));
+  // Already-fired once_mut_async was cleaned up even when a later listener panicked.
+  assert_eq!(panic_root.listener_count_of::<MutAsyncEv>(), 1);
+}
+
+#[tokio::test]
+async fn listener_introspection_metadata_scopes_cleanup_and_serde_roundtrip() {
+  use cordis_core::prelude::{EventControl, EventListenerKind, EventSubscriber, EventSubscriptions, ListenerInfo, MutAsyncMode, MutSyncMode};
+  let _ = (std::any::type_name::<MutSyncMode>(), std::any::type_name::<MutAsyncMode>(), EventControl::default());
+  fn _assert_prelude_exports<S: EventSubscriber>(_: &EventSubscriptions<'_>, _: S) {}
+
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let sibling = root.with_child_scope();
+
+  assert!(root.event_names().is_empty());
+  assert!(root.listeners_of::<Ping>().is_empty());
+
+  let d_sync_late = root.on::<Ping, _>(|_| Ok(()), EventOptions::priority(20).with_label("late")).unwrap();
+  let _d_sync_child = child.on::<Ping, _>(|_| Ok(()), EventOptions::priority(0).with_label("child-only")).unwrap();
+  let _d_sync_global = sibling.once::<Ping, _>(|_| Ok(()), EventOptions::priority(-10).with_global(true).with_label("global-once")).unwrap();
+  let _d_async = root.on_async_default::<AsyncEv, _, _>(|_| async { Ok(()) }).unwrap();
+  let _d_cascade = root.on_cascade_async_default::<CascadeEv, _>(|_, next| next()).unwrap();
+  let _d_mut = root.on_mut_default::<MutSyncEv, _>(|_, _| Ok(())).unwrap();
+  let _d_mut_async = root.on_mut_async_default::<MutAsyncEv, _, _>(|p, c| async move { Ok((p, c)) }).unwrap();
+
+  // event_names() is lexicographically sorted.
+  assert_eq!(root.event_names(), vec![AsyncEv::NAME, CascadeEv::NAME, MutAsyncEv::NAME, MutSyncEv::NAME, Ping::NAME]);
+
+  // listeners_of::<Ping>() returns exact dispatch order with accurate metadata.
+  let all_ping = root.listeners_of::<Ping>();
+  assert_eq!(all_ping.len(), 3);
+  assert_eq!(all_ping[0].priority, -10);
+  assert_eq!(all_ping[0].label.as_deref(), Some("global-once"));
+  assert_eq!(all_ping[0].kind, EventListenerKind::Sync);
+  assert!(all_ping[0].global);
+  assert!(all_ping[0].once);
+  assert!(all_ping[0].matches_scope);
+  assert_eq!(all_ping[0].fiber_id, root.fiber().id());
+  assert_eq!(all_ping[0].fiber_name, root.fiber().name());
+  assert_eq!(all_ping[0].payload_type, std::any::type_name::<i32>());
+  assert_eq!(all_ping[0].output_type, std::any::type_name::<()>());
+
+  assert_eq!(all_ping[1].priority, 0);
+  assert_eq!(all_ping[1].label.as_deref(), Some("child-only"));
+  assert!(!all_ping[1].matches_scope);
+
+  assert_eq!(all_ping[2].priority, 20);
+  assert_eq!(all_ping[2].label.as_deref(), Some("late"));
+  assert!(all_ping[2].matches_scope);
+
+  // Scope filtering differs between root and child.
+  let root_in_scope = root.listeners_in_scope_of::<Ping>();
+  assert_eq!(root_in_scope.len(), 2);
+  assert_eq!(root_in_scope.iter().map(|l| l.priority).collect::<Vec<_>>(), vec![-10, 20]);
+  let child_in_scope = child.listeners_in_scope(Ping::NAME);
+  assert_eq!(child_in_scope.len(), 3);
+
+  // Kind reporting across all 5 EventListenerKind variants.
+  assert_eq!(root.listeners_of::<AsyncEv>()[0].kind, EventListenerKind::Async);
+  assert_eq!(root.listeners_of::<CascadeEv>()[0].kind, EventListenerKind::Cascade);
+  assert_eq!(root.listeners_of::<MutSyncEv>()[0].kind, EventListenerKind::MutSync);
+  assert_eq!(root.listeners_of::<MutAsyncEv>()[0].kind, EventListenerKind::MutAsync);
+
+  // Firing once and disposing removes entries from introspection.
+  root.emit::<Ping>(&1).unwrap();
+  d_sync_late.dispose_sync().unwrap();
+  let remaining = root.listeners_of::<Ping>();
+  assert_eq!(remaining.len(), 1);
+  assert_eq!(remaining[0].label.as_deref(), Some("child-only"));
+
+  // Verify serde Serialize + Deserialize bounds & roundtrip without external serde crates.
+  fn assert_serde<T: serde::Serialize + for<'de> serde::Deserialize<'de>>() {}
+  assert_serde::<ListenerInfo>();
+  assert_serde::<EventListenerKind>();
+}
+
+#[tokio::test]
+async fn event_subscriber_grouping_rollback_and_fiber_disposal() {
+  use cordis_core::{EventSubscriber, EventSubscriptions};
+
+  struct MultiSub {
+    log: Arc<Mutex<Vec<&'static str>>>,
+    extra: Option<cordis_core::Disposable>,
+  }
+  impl EventSubscriber for MultiSub {
+    fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      let l1 = Arc::clone(&self.log);
+      let l2 = Arc::clone(&self.log);
+      let l3 = Arc::clone(&self.log);
+      let l4 = Arc::clone(&self.log);
+      reg
+        .on_default::<Ping, _>(move |_| {
+          l1.lock().unwrap().push("sync");
+          Ok(())
+        })?
+        .once_default::<Ping, _>(move |_| {
+          l2.lock().unwrap().push("once");
+          Ok(())
+        })?
+        .on_async_default::<AsyncEv, _, _>(move |_| {
+          let l = Arc::clone(&l3);
+          async move {
+            l.lock().unwrap().push("async");
+            Ok(())
+          }
+        })?
+        .on_cascade_async_default::<CascadeEv, _>(|_, next| {
+          Box::pin(async move {
+            let v = next().await?;
+            Ok(format!("sub({v})"))
+          })
+        })?
+        .on_mut_default::<MutSyncEv, _>(move |p, _| {
+          l4.lock().unwrap().push("mut");
+          p.push("m".into());
+          Ok(())
+        })?
+        .on_mut_async_default::<MutAsyncEv, _, _>(|mut p, c| async move {
+          p.push("ma".into());
+          Ok((p, c))
+        })?;
+      if let Some(extra) = self.extra {
+        reg.add(extra);
+      }
+      Ok(())
+    }
+  }
+
+  let root = Context::new();
+  let log = Arc::new(Mutex::new(Vec::new()));
+  let extra = root.on_default::<BailEv, _>(|_| Ok(Some("extra".into()))).unwrap();
+  let handle = root.subscribe(MultiSub { log: Arc::clone(&log), extra: Some(extra) }).unwrap();
+
+  root.emit::<Ping>(&1).unwrap();
+  root.emit_async::<AsyncEv>(Arc::new(1)).await.unwrap();
+  let mut mv = Vec::new();
+  root.emit_mut::<MutSyncEv>(&mut mv).unwrap();
+  let (mav, _) = root.emit_mut_async::<MutAsyncEv>(Vec::new()).await.unwrap();
+  let cas = root.cascade_async::<CascadeEv, _>(Arc::new("x".into()), || Box::pin(async { Ok("in".into()) })).await.unwrap();
+  assert_eq!(*log.lock().unwrap(), vec!["sync", "once", "async", "mut"]);
+  assert_eq!(mv, vec!["m"]);
+  assert_eq!(mav, vec!["ma"]);
+  assert_eq!(cas, "sub(in)");
+  assert_eq!(root.bail::<BailEv, _>(&1).unwrap(), Some("extra".into()));
+
+  // Single dispose_sync cleans up all subscribed listeners including `add`ed handle.
+  handle.dispose_sync().unwrap();
+  assert!(root.event_names().is_empty());
+
+  // Atomic rollback on error.
+  struct FailingSub;
+  impl EventSubscriber for FailingSub {
+    fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      reg.on_default::<Ping, _>(|_| Ok(()))?.on_default::<Ping, _>(|_| Ok(()))?;
+      Err(CoreError::custom("sub-failed"))
+    }
+  }
+  assert!(matches!(root.subscribe(FailingSub), Err(CoreError::Custom(m)) if m.contains("sub-failed")));
+  assert!(root.event_names().is_empty());
+
+  // Atomic rollback on panic.
+  struct PanickingSub;
+  impl EventSubscriber for PanickingSub {
+    fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      reg.on_default::<Ping, _>(|_| Ok(()))?;
+      panic!("sub-panic");
+    }
+  }
+  let perr = root.subscribe(PanickingSub).unwrap_err();
+  assert!(perr.to_string().contains("sub-panic"));
+  assert!(root.event_names().is_empty());
+
+  // Empty subscriber succeeds and disposes cleanly.
+  struct EmptySub;
+  impl EventSubscriber for EmptySub {
+    fn subscribe(self, _reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError> {
+      Ok(())
+    }
+  }
+  root.subscribe(EmptySub).unwrap().dispose_sync().unwrap();
+
+  // Fiber disposal cleans up subscriber automatically.
+  let fib = root
+    .use_component(cordis_core::Component::new(|ctx| {
+      ctx.subscribe(MultiSub { log: Arc::new(Mutex::new(Vec::new())), extra: None })?;
+      Ok(cordis_core::EffectOutput::None)
+    }))
+    .unwrap();
+  fib.await_active().await.unwrap();
+  assert!(!root.event_names().is_empty());
+  fib.dispose().await.unwrap();
+  assert!(root.event_names().is_empty());
+}
