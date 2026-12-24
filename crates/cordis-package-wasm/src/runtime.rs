@@ -291,10 +291,14 @@ impl Wire {
   }
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
-    self.publish_slice(root, topic, &payload, hops)
+    self.publish_shared(root, topic, || Arc::from(payload), hops)
   }
 
   fn publish_slice(&self, root: &Context, topic: &str, payload: &[u8], hops: u8) -> Result<u32, String> {
+    self.publish_shared(root, topic, || Arc::from(payload), hops)
+  }
+
+  fn publish_shared(&self, root: &Context, topic: &str, into_shared: impl FnOnce() -> Arc<[u8]>, hops: u8) -> Result<u32, String> {
     let events = root.events();
     let (reached, dropped_info, ext_wasm, shared) = {
       let topics = read(&self.topics);
@@ -305,7 +309,7 @@ impl Wire {
       if !has_local_subs && !ext_wasm {
         return Ok(0);
       }
-      let shared: Arc<[u8]> = Arc::from(payload);
+      let shared = into_shared();
       if let Some((k, bucket)) = entry.filter(|(_, b)| !b.subscribers.is_empty()) {
         let (reached, dropped) = Self::dispatch_bucket(k, bucket, Arc::clone(&shared), hops);
         let dropped_info = (!dropped.is_empty()).then(|| (Arc::clone(k), dropped));
@@ -1038,7 +1042,7 @@ pub struct WasmRpcCallerContext {
   ctx: Option<Context>,
   plugin_handle: Option<WasmPluginHandleSlot>,
   capability_source: CapabilitySource,
-  fs_root: Option<String>,
+  fs_root: Option<Arc<str>>,
   capabilities: Option<WasmCapabilitySet>,
   limits: Arc<WasmResourceLimits>,
   trusted: bool,
@@ -1070,7 +1074,7 @@ impl WasmRpcCallerContext {
   opt_builders! {
     with_plugin_name(n: impl Into<Arc<str>>) => plugin_name = Some(n.into());
     with_capability_source(s: CapabilitySource) => capability_source = s;
-    with_fs_root(r: Option<String>) => fs_root = r;
+    with_fs_root(r: Option<String>) => fs_root = r.map(Arc::from);
     with_context(v: Context) => ctx = Some(v);
     with_plugin_handle(v: WasmPluginHandleSlot) => plugin_handle = Some(v);
     with_trusted(t: bool) => trusted = t;
@@ -1499,7 +1503,7 @@ impl WasmStoreState {
 
   #[allow(clippy::too_many_arguments)]
   fn new_with_capabilities(
-    plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<String>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
+    plugin_name: Arc<str>, ctx: Context, inject: Inject, limits: Arc<WasmResourceLimits>, wp: &WasmWasiPolicy, fs_root: Option<Arc<str>>, cap: &WasmCapabilitySet, capability_source: CapabilitySource,
     event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>, handle_slot: Option<WasmPluginHandleSlot>, resources: Arc<PluginResourceRegistry>, log_sink: Option<WasmLogSink>,
     trusted: bool,
   ) -> Result<Self, WasmHostError> {
@@ -1905,17 +1909,17 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
       if let Err(err) = charge_host_call(&mut store, "call")? {
         return Ok((Err(err),));
       }
-      // Fast path: if the service cache is warm and the service is a borrowed sync handler,
-      // borrow service, method, and payload directly from linear memory with zero input allocations.
+      // Fast path: read & validate service/method once; if the service cache is warm and the
+      // service is a borrowed sync handler, dispatch directly from linear memory with zero input allocations.
       let cacheable = store.data_mut().sync_service_cache_epoch();
-      if cacheable {
+      let (service_owned, method_owned) = {
         let svc_str = service.to_str(&store)?;
         let meth_str = method.to_str(&store)?;
         let payload_slice = payload.as_le_slice(&store);
         if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
           return Ok((Err(err),));
         }
-        if let Some(svc) = store.data().service_cache.get(svc_str.as_ref()).cloned() {
+        if cacheable && let Some(svc) = store.data().service_cache.get(svc_str.as_ref()).cloned() {
           if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &meth_str, payload_slice) {
             let out = res.and_then(|resp| {
               store.data().check_payload_size(resp.len())?;
@@ -1927,13 +1931,6 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
           let method_owned = meth_str.into_owned();
           let payload_vec = payload_slice.to_vec();
           return Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,));
-        }
-      }
-      let (service_owned, method_owned) = {
-        let svc_str = service.to_str(&store)?;
-        let meth_str = method.to_str(&store)?;
-        if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload.len()) {
-          return Ok((Err(err),));
         }
         (svc_str.into_owned(), meth_str.into_owned())
       };
@@ -2286,9 +2283,10 @@ impl WasmPluginHandle {
         if self.pool.factory.aborted.load(Ordering::Acquire) {
           return Err(aborted());
         }
+        let has_idle_ttl = self.pool.factory.spec.limits.idle_ttl.is_some();
         let (maybe_idle, expired) = {
           let mut s = self.pool.lock_state();
-          let (valid, expired) = s.idle.pop_valid(tokio::time::Instant::now());
+          let (valid, expired) = if has_idle_ttl { s.idle.pop_valid(tokio::time::Instant::now()) } else { (s.idle.pop_any(), Vec::new()) };
           s.total_instances = s.total_instances.saturating_sub(expired.len());
           if let Some(inst) = valid {
             s.checked_out.insert(inst.instance_id);
@@ -2345,7 +2343,7 @@ impl WasmPluginHandle {
           {
             let mut s = self.pool.lock_state();
             if s.idle.contains(target_id) {
-              if s.idle.is_entry_expired(target_id, tokio::time::Instant::now()) {
+              if self.pool.factory.spec.limits.idle_ttl.is_some() && s.idle.is_entry_expired(target_id, tokio::time::Instant::now()) {
                 if let Some(inst) = s.idle.remove(target_id) {
                   s.total_instances = s.total_instances.saturating_sub(1);
                   expired_target = Some(inst);
@@ -2446,7 +2444,9 @@ impl WasmPluginHandle {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
         live.invocations = live.invocations.saturating_add(1);
-        live.last_used_at = tokio::time::Instant::now();
+        if live.limits.idle_ttl.is_some() {
+          live.last_used_at = tokio::time::Instant::now();
+        }
         let should_recycle = live.should_recycle_on_checkin();
         if !should_recycle && !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
           slot_guard.release_to_idle(live);
@@ -2655,6 +2655,8 @@ struct ObserverInner {
   last_fuel_consumed: AtomicU64,
   total_latency_us: AtomicU64,
   max_latency_us: AtomicU64,
+  has_drop_hook: AtomicBool,
+  has_error_hook: AtomicBool,
   on_event_dropped: Mutex<Option<WasmEventDropHook>>,
   on_error: Mutex<Option<WasmPluginErrorHook>>,
 }
@@ -2720,6 +2722,7 @@ impl WasmPluginObserver {
   }
   pub fn set_on_event_dropped<F: Fn(&str) + Send + Sync + 'static>(&self, h: F) {
     *lock(&self.inner.on_event_dropped) = Some(Arc::new(h));
+    self.inner.has_drop_hook.store(true, Ordering::Release);
   }
   pub fn with_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(self, h: F) -> Self {
     self.set_on_error(h);
@@ -2727,13 +2730,16 @@ impl WasmPluginObserver {
   }
   pub fn set_on_error<F: Fn(&WasmHostError) + Send + Sync + 'static>(&self, h: F) {
     *lock(&self.inner.on_error) = Some(Arc::new(h));
+    self.inner.has_error_hook.store(true, Ordering::Release);
   }
   fn record_handle(&self, h: WasmPluginHandle) {
     *lock(&self.inner.latest_handle) = Some(Box::new(h));
   }
   fn record_dropped_event(&self, topic: &str) {
     self.inner.dropped_events.fetch_add(1, Ordering::Release);
-    if let Some(h) = lock(&self.inner.on_event_dropped).clone() {
+    if self.inner.has_drop_hook.load(Ordering::Acquire)
+      && let Some(h) = lock(&self.inner.on_event_dropped).clone()
+    {
       h(topic);
     }
   }
@@ -2746,7 +2752,9 @@ impl WasmPluginObserver {
   }
   fn record_error(&self, err: &WasmHostError) {
     self.inner.error_count.fetch_add(1, Ordering::Release);
-    if let Some(h) = lock(&self.inner.on_error).clone() {
+    if self.inner.has_error_hook.load(Ordering::Acquire)
+      && let Some(h) = lock(&self.inner.on_error).clone()
+    {
       h(err);
     }
   }
@@ -3283,22 +3291,51 @@ fn validate_manifest_config_bytes(schema: &WasmConfigSchema, plugin_name: &str, 
 impl InstanceFactory {
   async fn instantiate_and_apply(&self, is_secondary: bool) -> Result<LivePluginInstance, WasmHostError> {
     let spec = &self.spec;
-    let state = WasmStoreState::new_with_capabilities(
-      Arc::clone(&spec.plugin_name),
-      self.ctx.clone(),
-      spec.inject.clone(),
-      Arc::clone(&spec.limits),
-      &spec.wasi_policy,
-      spec.fs_root.clone(),
-      &spec.capabilities,
-      spec.capability_source,
-      self.event_tx.clone(),
-      spec.observer.clone(),
-      Some(self.handle_slot.clone()),
-      Arc::clone(&self.resources),
-      spec.log_sink.clone(),
-      spec.signer.is_some(),
-    )?;
+    let fs_root = spec.fs_root.as_deref().map(Arc::from);
+    let state = if spec.wasi_policy.preopened_dirs.is_empty() {
+      WasmStoreState::new_with_capabilities(
+        Arc::clone(&spec.plugin_name),
+        self.ctx.clone(),
+        spec.inject.clone(),
+        Arc::clone(&spec.limits),
+        &spec.wasi_policy,
+        fs_root,
+        &spec.capabilities,
+        spec.capability_source,
+        self.event_tx.clone(),
+        spec.observer.clone(),
+        Some(self.handle_slot.clone()),
+        Arc::clone(&self.resources),
+        spec.log_sink.clone(),
+        spec.signer.is_some(),
+      )?
+    } else {
+      let spec = Arc::clone(spec);
+      let ctx = self.ctx.clone();
+      let event_tx = self.event_tx.clone();
+      let handle_slot = self.handle_slot.clone();
+      let resources = Arc::clone(&self.resources);
+      tokio::task::spawn_blocking(move || {
+        WasmStoreState::new_with_capabilities(
+          Arc::clone(&spec.plugin_name),
+          ctx,
+          spec.inject.clone(),
+          Arc::clone(&spec.limits),
+          &spec.wasi_policy,
+          fs_root,
+          &spec.capabilities,
+          spec.capability_source,
+          event_tx,
+          spec.observer.clone(),
+          Some(handle_slot),
+          resources,
+          spec.log_sink.clone(),
+          spec.signer.is_some(),
+        )
+      })
+      .await
+      .map_err(|e| WasmHostError::from(e).with_context(WasmErrorContext::new(&*self.spec.plugin_name, WasmLifecycleStage::Instantiate)))??
+    };
     let ConfiguredStore { mut store, deadline_tick, ignore_pool_abort } = configure_store(&spec.engine, state, &spec.plugin_name, &spec.limits, &spec.tick_epoch, Some(&self.aborted))?;
     let init_started = spec.limits.max_call_duration.map(|_| Instant::now());
     let bindings = match run_with_timeout(spec.limits.max_call_duration, spec.plugin_pre.instantiate_async(&mut store)).await {
@@ -4309,6 +4346,21 @@ impl WasmPluginLoader {
       return Ok(None);
     };
     self.compile_verified_bytes_async_inner(prepared).await.map(Some)
+  }
+
+  /// Compiles a WASM plugin from in-memory bytes and wraps it into a Cordis [`Component`] in one step.
+  pub async fn load_bytes(&self, name: impl Into<String>, bytes: impl Into<Vec<u8>>, options: ComponentOptions) -> Result<Component, WasmHostError> {
+    let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
+    let compiled =
+      self.compile(WasmSource::bytes(name, bytes.into()), compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
+    self.into_component(compiled, options)
+  }
+
+  /// Compiles a WASM plugin from a `.wasm` file path and wraps it into a Cordis [`Component`] in one step.
+  pub async fn load_file(&self, path: impl Into<PathBuf>, options: ComponentOptions) -> Result<Component, WasmHostError> {
+    let compile_opts = CompileOptions { manifest: options.manifest.clone(), ..Default::default() };
+    let compiled = self.compile(WasmSource::file(path), compile_opts).await?.ok_or_else(|| WasmHostError::InvalidArtifact { message: "compile returned None without skip_if_digest".into() })?;
+    self.into_component(compiled, options)
   }
 
   fn resolve_manifestless_capabilities(&self, plugin_name: &str) -> WasmCapabilitySet {
