@@ -2396,4 +2396,86 @@ mod static_files {
 
     app.dispose().await;
   }
+
+  #[tokio::test]
+  async fn static_files_multi_range_fallback_and_if_range_validation() {
+    use cordis_server::Headers;
+    use cordis_server::http::{format_http_date, if_range_matches};
+    use cordis_server::static_files::parse_single_byte_range;
+
+    // parse_single_byte_range returns Ok(None) for multi-range, Err for malformed/unsatisfiable single ranges.
+    assert_eq!(parse_single_byte_range("bytes=0-1, 4-5", 10), Ok(None));
+    assert_eq!(parse_single_byte_range("bytes=0-1, 4-5", 0), Ok(None));
+    assert_eq!(parse_single_byte_range("bytes=2-5", 10), Ok(Some((2, 5))));
+    assert_eq!(parse_single_byte_range("bytes=0-0", 0), Err("range"));
+    assert_eq!(parse_single_byte_range("bytes=99-100", 10), Err("range"));
+    assert_eq!(parse_single_byte_range("bytes=abc", 10), Err("range"));
+
+    // Direct if_range_matches strong ETag and HTTP-date checks.
+    assert!(if_range_matches(&Headers::new(), Some("\"abc\""), Some(1_700_000_000_000)));
+    let mut h_strong = Headers::new();
+    h_strong.set("if-range", "\"abc\"");
+    assert!(if_range_matches(&h_strong, Some("\"abc\""), None));
+    assert!(!if_range_matches(&h_strong, Some("\"def\""), None));
+    assert!(!if_range_matches(&h_strong, Some("W/\"abc\""), None));
+
+    let mut h_weak = Headers::new();
+    h_weak.set("if-range", "W/\"abc\"");
+    assert!(!if_range_matches(&h_weak, Some("\"abc\""), None));
+    assert!(!if_range_matches(&h_weak, Some("W/\"abc\""), None));
+
+    let ts_secs = 1_700_000_000_u64;
+    let ts_date = format_http_date(ts_secs).unwrap();
+    let mut h_date = Headers::new();
+    h_date.set("if-range", &ts_date);
+    assert!(if_range_matches(&h_date, None, Some((ts_secs as i64) * 1000 + 456)));
+    assert!(!if_range_matches(&h_date, None, Some(((ts_secs + 5) as i64) * 1000)));
+
+    let mut h_bad = Headers::new();
+    h_bad.set("if-range", "not-a-valid-date");
+    assert!(!if_range_matches(&h_bad, Some("\"abc\""), Some((ts_secs as i64) * 1000)));
+
+    // End-to-end static file serving checks.
+    let app = StaticApp::with_opts("cordis-static-range-if-range", &[("hello.txt", b"0123456789"), ("empty.txt", b"")], Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.fallthrough = false;
+    })
+    .await;
+
+    let full = send(&app.server, TestRequest::get("/hello.txt")).await;
+    assert_eq!((full.status, full.body.as_slice()), (200, &b"0123456789"[..]));
+    let last_modified = full.header("last-modified").expect("last-modified header");
+    let weak_etag = full.header("etag").expect("etag header");
+    assert!(weak_etag.starts_with("W/\""));
+
+    // Multi-range falls back to 200 OK full file per RFC 9110.
+    let multi = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=0-1, 4-5")).await;
+    assert_eq!((multi.status, multi.header("content-range"), multi.body.as_slice()), (200, None, &b"0123456789"[..]));
+
+    // Empty file with single range still returns 416.
+    let empty_416 = send(&app.server, TestRequest::get("/empty.txt").header("range", "bytes=0-0")).await;
+    assert_eq!((empty_416.status, empty_416.header("content-range").as_deref()), (416, Some("bytes */0")));
+
+    // Matching If-Range HTTP-date honors Range -> 206 Partial Content.
+    let match_date = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", &last_modified)).await;
+    assert_eq!((match_date.status, match_date.header("content-range").as_deref(), match_date.body.as_slice()), (206, Some("bytes 2-5/10"), &b"2345"[..]));
+
+    // Stale If-Range HTTP-date falls back to 200 OK full file.
+    let stale_date = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", "Wed, 21 Oct 2015 07:28:00 GMT")).await;
+    assert_eq!((stale_date.status, stale_date.header("content-range"), stale_date.body.as_slice()), (200, None, &b"0123456789"[..]));
+
+    // Malformed If-Range falls back to 200 OK full file.
+    let malformed_ir = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", "not-a-date")).await;
+    assert_eq!((malformed_ir.status, malformed_ir.header("content-range"), malformed_ir.body.as_slice()), (200, None, &b"0123456789"[..]));
+
+    // Weak ETag in If-Range is rejected by strong comparison -> 200 OK full file.
+    let weak_ir = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", &weak_etag)).await;
+    assert_eq!((weak_ir.status, weak_ir.header("content-range"), weak_ir.body.as_slice()), (200, None, &b"0123456789"[..]));
+
+    // Stripped strong form against server's weak ETag also rejected -> 200 OK full file.
+    let stripped = weak_etag.strip_prefix("W/").unwrap();
+    let strong_vs_weak_ir = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5").header("if-range", stripped)).await;
+    assert_eq!((strong_vs_weak_ir.status, strong_vs_weak_ir.header("content-range"), strong_vs_weak_ir.body.as_slice()), (200, None, &b"0123456789"[..]));
+
+    app.dispose().await;
+  }
 }
