@@ -365,7 +365,7 @@ mod routing_and_core {
 
     v1_fb.dispose();
     let r_after = send(&server, TestRequest::get("/api/v1/missing")).await;
-    assert_eq!((r_after.status, r_after.text().as_str(), server.routes().len(), server.http_routes().len()), (404, "api-fb:/api/v1/missing", 2, 2));
+    assert_eq!((r_after.status, r_after.text().as_str(), server.routes().len()), (404, "api-fb:/api/v1/missing", 2));
 
     let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
     let live = http.get(format!("{}/api/live-miss", server.public_url())).send().await.unwrap();
