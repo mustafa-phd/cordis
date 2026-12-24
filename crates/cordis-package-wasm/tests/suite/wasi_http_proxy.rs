@@ -2595,3 +2595,471 @@ async fn cordis_plugin_checkin_cleans_up_leaked_wasi_http_outbound_permit() {
   server_task.abort();
   let _ = server_task.await;
 }
+
+#[tokio::test]
+async fn wasi_http_streaming_request_body_overflow_aborts_upstream() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::Notify;
+
+  // Upstream TCP server: reads the incoming HTTP request; only marks `complete_request_received`
+  // if a full request (including terminating chunk `0\r\n\r\n` or full Content-Length) arrives.
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("addr");
+  let complete_request_received = Arc::new(AtomicBool::new(false));
+  let conn_closed = Arc::new(Notify::new());
+  let complete_c = Arc::clone(&complete_request_received);
+  let closed_c = Arc::clone(&conn_closed);
+  let server_task = tokio::spawn(async move {
+    if let Ok((mut sock, _)) = listener.accept().await {
+      let mut buf = Vec::new();
+      let mut tmp = [0u8; 512];
+      loop {
+        match sock.read(&mut tmp).await {
+          Ok(0) | Err(_) => break,
+          Ok(n) => {
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+              complete_c.store(true, Ordering::SeqCst);
+              let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 18\r\nConnection: close\r\n\r\nTRUNCATED_ACCEPTED").await;
+              break;
+            }
+          }
+        }
+      }
+      closed_c.notify_waiters();
+    }
+  });
+
+  let authority = format!("127.0.0.1:{}", addr.port());
+  let auth_len = authority.len();
+  // Two 16-byte chunks = 32 bytes > max_payload_bytes (24).
+  let chunk1 = "0123456789abcdef";
+  let chunk2 = "ghijklmnopqrstuv";
+  let wat = format!(
+    r#"(component
+  {WASI_HTTP_TYPES_IMPORT_DECL}
+
+  (alias export $http-types "outgoing-request" (type $out-req-ty))
+  (alias export $http-types "request-options" (type $req-opts-ty))
+  (alias export $http-types "future-incoming-response" (type $fut-resp-ty))
+  (alias export $http-types "error-code" (type $err-code-ty))
+
+  (import "wasi:http/outgoing-handler@0.2.0" (instance $outgoing-handler
+    (alias outer 1 $out-req-ty (type $or-o))
+    (export "outgoing-request" (type $or (eq $or-o)))
+    (alias outer 1 $req-opts-ty (type $ro-o))
+    (export "request-options" (type $ro (eq $ro-o)))
+    (alias outer 1 $fut-resp-ty (type $fr-o))
+    (export "future-incoming-response" (type $fr (eq $fr-o)))
+    (alias outer 1 $err-code-ty (type $ec-o))
+    (export "error-code" (type $ec (eq $ec-o)))
+    (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))
+  ))
+
+  (core module $mem-mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_sz) (i32.const 15)) (i32.const -16))))
+      (local.get $ptr))
+    (data (i32.const 1024) "{authority}")
+    (data (i32.const 1280) "/upload")
+    (data (i32.const 1536) "{chunk1}")
+    (data (i32.const 1600) "{chunk2}")
+    (data (i32.const 1700) "aborted-ok")
+    (data (i32.const 1720) "unexpected-ok")
+  )
+  (core instance $mem-inst (instantiate $mem-mod))
+  (alias core export $mem-inst "memory" (core memory $mem))
+  (alias core export $mem-inst "realloc" (core func $realloc))
+
+  (alias export $http-types "[constructor]fields" (func $fields-new))
+  (alias export $http-types "[constructor]outgoing-request" (func $out-req-new))
+  (alias export $http-types "[method]outgoing-request.set-method" (func $out-req-set-method))
+  (alias export $http-types "[method]outgoing-request.body" (func $out-req-body))
+  (alias export $http-types "[method]outgoing-request.set-scheme" (func $out-req-set-scheme))
+  (alias export $http-types "[method]outgoing-request.set-authority" (func $out-req-set-authority))
+  (alias export $http-types "[method]outgoing-request.set-path-with-query" (func $out-req-set-path))
+  (alias export $outgoing-handler "handle" (func $oh-handle))
+  (alias export $http-types "[method]future-incoming-response.subscribe" (func $fut-sub))
+  (alias export $io-poll "[method]pollable.block" (func $poll-block))
+  (alias export $http-types "[method]future-incoming-response.get" (func $fut-get))
+  (alias export $http-types "[constructor]outgoing-response" (func $resp-new))
+  (alias export $http-types "[method]outgoing-response.set-status-code" (func $resp-set-status))
+  (alias export $http-types "[method]outgoing-response.body" (func $resp-body))
+  (alias export $http-types "[method]outgoing-body.write" (func $body-write))
+  (alias export $http-types "[static]outgoing-body.finish" (func $body-finish))
+  (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+  (alias export $io-streams "[method]output-stream.blocking-write-and-flush" (func $out-stream-write))
+  (alias export $io-streams "output-stream" (type $os-ty))
+  (alias export $io-poll "pollable" (type $poll-ty))
+
+  (core func $c-fields-new (canon lower (func $fields-new)))
+  (core func $c-out-req-new (canon lower (func $out-req-new)))
+  (core func $c-out-req-set-method (canon lower (func $out-req-set-method) (memory $mem)))
+  (core func $c-out-req-body (canon lower (func $out-req-body) (memory $mem)))
+  (core func $c-out-req-set-scheme (canon lower (func $out-req-set-scheme) (memory $mem)))
+  (core func $c-out-req-set-authority (canon lower (func $out-req-set-authority) (memory $mem)))
+  (core func $c-out-req-set-path (canon lower (func $out-req-set-path) (memory $mem)))
+  (core func $c-oh-handle (canon lower (func $oh-handle) (memory $mem) (realloc $realloc)))
+  (core func $c-fut-sub (canon lower (func $fut-sub)))
+  (core func $c-poll-block (canon lower (func $poll-block)))
+  (core func $c-poll-drop (canon resource.drop $poll-ty))
+  (core func $c-fut-get (canon lower (func $fut-get) (memory $mem) (realloc $realloc)))
+  (core func $c-resp-new (canon lower (func $resp-new)))
+  (core func $c-resp-set-status (canon lower (func $resp-set-status)))
+  (core func $c-resp-body (canon lower (func $resp-body) (memory $mem)))
+  (core func $c-body-write (canon lower (func $body-write) (memory $mem)))
+  (core func $c-body-finish (canon lower (func $body-finish) (memory $mem) (realloc $realloc)))
+  (core func $c-outparam-set (canon lower (func $outparam-set) (memory $mem)))
+  (core func $c-out-stream-write (canon lower (func $out-stream-write) (memory $mem) (realloc $realloc)))
+  (core func $c-out-stream-drop (canon resource.drop $os-ty))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "fields-new" (func $fields-new (result i32)))
+    (import "env" "out-req-new" (func $out-req-new (param i32) (result i32)))
+    (import "env" "out-req-set-method" (func $out-req-set-method (param i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-body" (func $out-req-body (param i32 i32)))
+    (import "env" "out-req-set-scheme" (func $out-req-set-scheme (param i32 i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-authority" (func $out-req-set-authority (param i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-path" (func $out-req-set-path (param i32 i32 i32 i32) (result i32)))
+    (import "env" "oh-handle" (func $oh-handle (param i32 i32 i32 i32)))
+    (import "env" "fut-sub" (func $fut-sub (param i32) (result i32)))
+    (import "env" "poll-block" (func $poll-block (param i32)))
+    (import "env" "poll-drop" (func $poll-drop (param i32)))
+    (import "env" "fut-get" (func $fut-get (param i32 i32)))
+    (import "env" "resp-new" (func $resp-new (param i32) (result i32)))
+    (import "env" "resp-set-status" (func $resp-set-status (param i32 i32) (result i32)))
+    (import "env" "resp-body" (func $resp-body (param i32 i32)))
+    (import "env" "body-write" (func $body-write (param i32 i32)))
+    (import "env" "body-finish" (func $body-finish (param i32 i32 i32 i32)))
+    (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+    (import "env" "out-stream-write" (func $out-stream-write (param i32 i32 i32 i32)))
+    (import "env" "out-stream-drop" (func $out-stream-drop (param i32)))
+
+    (func (export "handle") (param $req i32) (param $out i32)
+      (local $oreq i32)
+      (local $req_body i32)
+      (local $req_stream i32)
+      (local $fut i32)
+      (local $poll i32)
+      (local $finish_is_err i32)
+      (local $fut_is_err i32)
+      (local $resp i32)
+      (local $obody i32)
+      (local $ostream i32)
+
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      ;; method = POST (tag 2)
+      (drop (call $out-req-set-method (local.get $oreq) (i32.const 2) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 7)))
+
+      (call $out-req-body (local.get $oreq) (i32.const 2048))
+      (local.set $req_body (i32.load (i32.const 2052)))
+
+      ;; Start streaming request BEFORE writing body
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $fut (i32.load (i32.const 2056)))
+
+      (call $body-write (local.get $req_body) (i32.const 2048))
+      (local.set $req_stream (i32.load (i32.const 2052)))
+      ;; Chunk 1 (16 bytes <= 24) succeeds; Chunk 2 (16 bytes -> 32 > 24) overflows
+      (call $out-stream-write (local.get $req_stream) (i32.const 1536) (i32.const 16) (i32.const 2048))
+      (call $out-stream-write (local.get $req_stream) (i32.const 1600) (i32.const 16) (i32.const 2048))
+      (call $out-stream-drop (local.get $req_stream))
+
+      ;; Call finish even after overflow; must return Err (discriminant != 0)
+      (call $body-finish (local.get $req_body) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (local.set $finish_is_err (i32.load8_u (i32.const 2048)))
+
+      ;; Await future-incoming-response; inner result must be Err (discriminant != 0)
+      (local.set $poll (call $fut-sub (local.get $fut)))
+      (call $poll-block (local.get $poll))
+      (call $poll-drop (local.get $poll))
+      (call $fut-get (local.get $fut) (i32.const 2048))
+      (local.set $fut_is_err (i32.load8_u (i32.const 2064)))
+
+      (local.set $resp (call $resp-new (call $fields-new)))
+      (if (i32.and (i32.ne (local.get $finish_is_err) (i32.const 0)) (i32.ne (local.get $fut_is_err) (i32.const 0)))
+        (then
+          (drop (call $resp-set-status (local.get $resp) (i32.const 200)))
+          (call $resp-body (local.get $resp) (i32.const 2048))
+          (local.set $obody (i32.load (i32.const 2052)))
+          (call $body-write (local.get $obody) (i32.const 2048))
+          (local.set $ostream (i32.load (i32.const 2052)))
+          (call $out-stream-write (local.get $ostream) (i32.const 1700) (i32.const 10) (i32.const 2048))
+          (call $out-stream-drop (local.get $ostream))
+          (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048))
+        )
+        (else
+          (drop (call $resp-set-status (local.get $resp) (i32.const 500)))
+          (call $resp-body (local.get $resp) (i32.const 2048))
+          (local.set $obody (i32.load (i32.const 2052)))
+          (call $body-write (local.get $obody) (i32.const 2048))
+          (local.set $ostream (i32.load (i32.const 2052)))
+          (call $out-stream-write (local.get $ostream) (i32.const 1720) (i32.const 13) (i32.const 2048))
+          (call $out-stream-drop (local.get $ostream))
+          (call $body-finish (local.get $obody) (i32.const 0) (i32.const 0) (i32.const 2048))
+        )
+      )
+      (call $outparam-set (local.get $out) (i32.const 0) (local.get $resp) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+    )
+  )
+  (core instance $impl-inst (instantiate $impl
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "fields-new" (func $c-fields-new))
+      (export "out-req-new" (func $c-out-req-new))
+      (export "out-req-set-method" (func $c-out-req-set-method))
+      (export "out-req-body" (func $c-out-req-body))
+      (export "out-req-set-scheme" (func $c-out-req-set-scheme))
+      (export "out-req-set-authority" (func $c-out-req-set-authority))
+      (export "out-req-set-path" (func $c-out-req-set-path))
+      (export "oh-handle" (func $c-oh-handle))
+      (export "fut-sub" (func $c-fut-sub))
+      (export "poll-block" (func $c-poll-block))
+      (export "poll-drop" (func $c-poll-drop))
+      (export "fut-get" (func $c-fut-get))
+      (export "resp-new" (func $c-resp-new))
+      (export "resp-set-status" (func $c-resp-set-status))
+      (export "resp-body" (func $c-resp-body))
+      (export "body-write" (func $c-body-write))
+      (export "body-finish" (func $c-body-finish))
+      (export "outparam-set" (func $c-outparam-set))
+      (export "out-stream-write" (func $c-out-stream-write))
+      (export "out-stream-drop" (func $c-out-stream-drop))
+    ))
+  ))
+
+  (alias export $http-types "incoming-request" (type $inc-req))
+  (alias export $http-types "response-outparam" (type $resp-out))
+  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out))
+    (canon lift (core func $impl-inst "handle"))
+  )
+  (instance $ih
+    (export "incoming-request" (type $inc-req))
+    (export "response-outparam" (type $resp-out))
+    (export "handle" (func $lifted-handle))
+  )
+  (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+)"#
+  );
+  let wasm = wat::parse_str(&wat).expect("parse streaming overflow wat");
+
+  let limits = WasmResourceLimits { max_payload_bytes: 24, ..Default::default() };
+  let loader = WasmPluginLoader::new(limits)
+    .expect("loader")
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_allowed_outbound_hosts([format!("http://{authority}")])
+    .expect("allow host")
+    .with_allow_loopback_http(true);
+
+  let ctx = Context::new();
+  let obs = WasmPluginObserver::new();
+  let comp = loader.load_bytes("wasi-http-stream-overflow", wasm, ComponentOptions::new().with_observer(obs.clone())).await.expect("load component");
+  let fiber = ctx.use_component(comp).expect("mount");
+  fiber.await_active().await.expect("active");
+  let handle = obs.latest_handle().expect("handle");
+
+  let resp = handle
+    .handle_wasi_http_request(WasiHttpIncomingRequestData {
+      method: "GET".into(),
+      scheme: Some("http".into()),
+      authority: Some("localhost".into()),
+      path_with_query: Some("/trigger".into()),
+      headers: Vec::new(),
+      body: Vec::new(),
+    })
+    .await
+    .expect("invoke guest");
+  assert_eq!((resp.status, resp.body.as_slice()), (200, b"aborted-ok".as_slice()));
+
+  let _ = tokio::time::timeout(std::time::Duration::from_secs(2), conn_closed.notified()).await;
+  assert!(!complete_request_received.load(Ordering::SeqCst), "overflowing streaming request body must abort instead of transmitting a truncated complete request");
+
+  fiber.dispose().await.expect("dispose");
+  server_task.abort();
+  let _ = server_task.await;
+}
+
+#[tokio::test]
+async fn wasi_http_asterisk_path_rejected_for_host_and_host_port() {
+  use std::sync::Arc;
+  use std::sync::atomic::{AtomicBool, Ordering};
+  use tokio::net::TcpListener;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+  let addr = listener.local_addr().expect("addr");
+  let server_hit = Arc::new(AtomicBool::new(false));
+  let hit_c = Arc::clone(&server_hit);
+  let server_task = tokio::spawn(async move {
+    if listener.accept().await.is_ok() {
+      hit_c.store(true, Ordering::SeqCst);
+    }
+  });
+
+  // Build a proxy component that sends OPTIONS with path_with_query = "*" to the given authority
+  // and returns the ErrorCode variant tag via response-outparam.set(err(code)).
+  let run_asterisk_case = |authority: String, allowed_host: String| async move {
+    let auth_len = authority.len();
+    let wat = format!(
+      r#"(component
+  {WASI_HTTP_TYPES_IMPORT_DECL}
+
+  (alias export $http-types "outgoing-request" (type $out-req-ty))
+  (alias export $http-types "request-options" (type $req-opts-ty))
+  (alias export $http-types "future-incoming-response" (type $fut-resp-ty))
+  (alias export $http-types "error-code" (type $err-code-ty))
+
+  (import "wasi:http/outgoing-handler@0.2.0" (instance $outgoing-handler
+    (alias outer 1 $out-req-ty (type $or-o))
+    (export "outgoing-request" (type $or (eq $or-o)))
+    (alias outer 1 $req-opts-ty (type $ro-o))
+    (export "request-options" (type $ro (eq $ro-o)))
+    (alias outer 1 $fut-resp-ty (type $fr-o))
+    (export "future-incoming-response" (type $fr (eq $fr-o)))
+    (alias outer 1 $err-code-ty (type $ec-o))
+    (export "error-code" (type $ec (eq $ec-o)))
+    (export "handle" (func (param "request" (own $or)) (param "options" (option (own $ro))) (result (result (own $fr) (error $ec)))))
+  ))
+
+  (core module $mem-mod
+    (memory (export "memory") 2)
+    (global $bump (mut i32) (i32.const 8192))
+    (func (export "realloc") (param $old i32) (param $old_sz i32) (param $align i32) (param $new_sz i32) (result i32)
+      (local $ptr i32)
+      (local.set $ptr (global.get $bump))
+      (global.set $bump (i32.add (local.get $ptr) (i32.and (i32.add (local.get $new_sz) (i32.const 15)) (i32.const -16))))
+      (local.get $ptr))
+    (data (i32.const 1024) "{authority}")
+    (data (i32.const 1280) "*")
+  )
+  (core instance $mem-inst (instantiate $mem-mod))
+  (alias core export $mem-inst "memory" (core memory $mem))
+  (alias core export $mem-inst "realloc" (core func $realloc))
+
+  (alias export $http-types "[constructor]fields" (func $fields-new))
+  (alias export $http-types "[constructor]outgoing-request" (func $out-req-new))
+  (alias export $http-types "[method]outgoing-request.set-method" (func $out-req-set-method))
+  (alias export $http-types "[method]outgoing-request.set-scheme" (func $out-req-set-scheme))
+  (alias export $http-types "[method]outgoing-request.set-authority" (func $out-req-set-authority))
+  (alias export $http-types "[method]outgoing-request.set-path-with-query" (func $out-req-set-path))
+  (alias export $outgoing-handler "handle" (func $oh-handle))
+  (alias export $http-types "[static]response-outparam.set" (func $outparam-set))
+
+  (core func $c-fields-new (canon lower (func $fields-new)))
+  (core func $c-out-req-new (canon lower (func $out-req-new)))
+  (core func $c-out-req-set-method (canon lower (func $out-req-set-method) (memory $mem)))
+  (core func $c-out-req-set-scheme (canon lower (func $out-req-set-scheme) (memory $mem)))
+  (core func $c-out-req-set-authority (canon lower (func $out-req-set-authority) (memory $mem)))
+  (core func $c-out-req-set-path (canon lower (func $out-req-set-path) (memory $mem)))
+  (core func $c-oh-handle (canon lower (func $oh-handle) (memory $mem) (realloc $realloc)))
+  (core func $c-outparam-set (canon lower (func $outparam-set) (memory $mem)))
+
+  (core module $impl
+    (import "env" "memory" (memory 2))
+    (import "env" "fields-new" (func $fields-new (result i32)))
+    (import "env" "out-req-new" (func $out-req-new (param i32) (result i32)))
+    (import "env" "out-req-set-method" (func $out-req-set-method (param i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-scheme" (func $out-req-set-scheme (param i32 i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-authority" (func $out-req-set-authority (param i32 i32 i32 i32) (result i32)))
+    (import "env" "out-req-set-path" (func $out-req-set-path (param i32 i32 i32 i32) (result i32)))
+    (import "env" "oh-handle" (func $oh-handle (param i32 i32 i32 i32)))
+    (import "env" "outparam-set" (func $outparam-set (param i32 i32 i32 i32 i64 i32 i32 i32 i32)))
+
+    (func (export "handle") (param $req i32) (param $out i32)
+      (local $oreq i32)
+      (local.set $oreq (call $out-req-new (call $fields-new)))
+      ;; method = OPTIONS (tag 6)
+      (drop (call $out-req-set-method (local.get $oreq) (i32.const 6) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-scheme (local.get $oreq) (i32.const 1) (i32.const 0) (i32.const 0) (i32.const 0)))
+      (drop (call $out-req-set-authority (local.get $oreq) (i32.const 1) (i32.const 1024) (i32.const {auth_len})))
+      (drop (call $out-req-set-path (local.get $oreq) (i32.const 1) (i32.const 1280) (i32.const 1)))
+      (call $oh-handle (local.get $oreq) (i32.const 0) (i32.const 0) (i32.const 2048))
+      (if (i32.ne (i32.load8_u (i32.const 2048)) (i32.const 0))
+        (then
+          ;; Forward the exact ErrorCode tag from oh-handle
+          (call $outparam-set (local.get $out) (i32.const 1) (i32.load8_u (i32.const 2056)) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+          (return)
+        )
+      )
+      ;; Unexpected Ok -> report InternalError (tag 38)
+      (call $outparam-set (local.get $out) (i32.const 1) (i32.const 38) (i32.const 0) (i64.const 0) (i32.const 0) (i32.const 0) (i32.const 0) (i32.const 0))
+    )
+  )
+  (core instance $impl-inst (instantiate $impl
+    (with "env" (instance
+      (export "memory" (memory $mem))
+      (export "fields-new" (func $c-fields-new))
+      (export "out-req-new" (func $c-out-req-new))
+      (export "out-req-set-method" (func $c-out-req-set-method))
+      (export "out-req-set-scheme" (func $c-out-req-set-scheme))
+      (export "out-req-set-authority" (func $c-out-req-set-authority))
+      (export "out-req-set-path" (func $c-out-req-set-path))
+      (export "oh-handle" (func $c-oh-handle))
+      (export "outparam-set" (func $c-outparam-set))
+    ))
+  ))
+
+  (alias export $http-types "incoming-request" (type $inc-req))
+  (alias export $http-types "response-outparam" (type $resp-out))
+  (func $lifted-handle (param "request" (own $inc-req)) (param "response-out" (own $resp-out))
+    (canon lift (core func $impl-inst "handle"))
+  )
+  (instance $ih
+    (export "incoming-request" (type $inc-req))
+    (export "response-outparam" (type $resp-out))
+    (export "handle" (func $lifted-handle))
+  )
+  (export "wasi:http/incoming-handler@0.2.0" (instance $ih))
+)"#
+    );
+    let wasm = wat::parse_str(&wat).expect("parse asterisk path wat");
+    let loader = WasmPluginLoader::with_defaults()
+      .expect("loader")
+      .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+      .with_allowed_outbound_hosts([allowed_host])
+      .expect("allow host")
+      .with_allow_loopback_http(true);
+    let ctx = Context::new();
+    let obs = WasmPluginObserver::new();
+    let comp = loader.load_bytes("wasi-http-asterisk", wasm, ComponentOptions::new().with_observer(obs.clone())).await.expect("load");
+    let fiber = ctx.use_component(comp).expect("mount");
+    fiber.await_active().await.expect("active");
+    let handle = obs.latest_handle().expect("handle");
+    let err = handle
+      .handle_wasi_http_request(WasiHttpIncomingRequestData {
+        method: "GET".into(),
+        scheme: Some("http".into()),
+        authority: Some("localhost".into()),
+        path_with_query: Some("/".into()),
+        headers: Vec::new(),
+        body: Vec::new(),
+      })
+      .await
+      .unwrap_err()
+      .to_string();
+    fiber.dispose().await.expect("dispose");
+    err
+  };
+
+  // Both host-only and host:port with path_with_query = "*" must fail cleanly with HttpRequestUriInvalid.
+  let err_host = run_asterisk_case("example.com".into(), "http://example.com".into()).await;
+  assert!(err_host.contains("HttpRequestUriInvalid"), "expected HttpRequestUriInvalid for host with '*', got: {err_host}");
+
+  let host_port = format!("127.0.0.1:{}", addr.port());
+  let err_host_port = run_asterisk_case(host_port.clone(), format!("http://{host_port}")).await;
+  assert!(err_host_port.contains("HttpRequestUriInvalid"), "expected HttpRequestUriInvalid for host:port with '*', got: {err_host_port}");
+  assert!(!server_hit.load(Ordering::SeqCst), "asterisk-form request must be rejected before contacting upstream");
+
+  server_task.abort();
+  let _ = server_task.await;
+}
