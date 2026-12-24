@@ -540,7 +540,7 @@ async fn local_symlinked_and_ancestor_symlinked_confinement_root_denied() {
 
 #[tokio::test]
 async fn local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root() {
-  if reexec_if_root("local_security_tests::local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root") {
+  if reexec_if_root("local_security::local_confined_set_permissions_on_zero_mode_file_and_dir_as_non_root") {
     return;
   }
   let base = TempDir::new("zero-mode-chmod");
@@ -876,7 +876,7 @@ async fn confined_realpath_and_batch_confinement_and_redaction() {
 
 #[tokio::test]
 async fn confined_realpath_does_not_leak_unreadable_host_path_permissions() {
-  if reexec_if_root("local_security_tests::confined_realpath_does_not_leak_unreadable_host_path_permissions") {
+  if reexec_if_root("local_security::confined_realpath_does_not_leak_unreadable_host_path_permissions") {
     return;
   }
   let base = TempDir::new("realpath-unreadable-host");

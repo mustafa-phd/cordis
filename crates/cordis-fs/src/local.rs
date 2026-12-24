@@ -552,14 +552,12 @@ mod imp {
       })
     }
     fn is_still_valid(&self) -> bool {
-      self.root.ancestors().filter(|a| !a.as_os_str().is_empty()).all(|anc| {
-        std::fs::symlink_metadata(anc).is_ok_and(|m| {
-          #[cfg(unix)]
-          let id_ok = anc != self.root || (m.dev(), m.ino()) == self.dev_ino;
-          #[cfg(not(unix))]
-          let id_ok = anc != self.root || std::fs::canonicalize(&self.root).ok().as_deref() == Some(self.canon_root.as_path());
-          !m.file_type().is_symlink() && m.is_dir() && id_ok
-        })
+      std::fs::symlink_metadata(&self.root).is_ok_and(|m| {
+        #[cfg(unix)]
+        let id_ok = (m.dev(), m.ino()) == self.dev_ino;
+        #[cfg(not(unix))]
+        let id_ok = std::fs::canonicalize(&self.root).ok().as_deref() == Some(self.canon_root.as_path());
+        !m.file_type().is_symlink() && m.is_dir() && id_ok
       })
     }
     fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
@@ -1676,6 +1674,9 @@ mod imp {
         Ok(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical })
       }
       Ok(ConfinedRoot::Dir(vd)) => {
+        if let Some(fast) = try_fast_resolve_and_stat(vd, &rel, fl, t, url)? {
+          return Ok(fast);
+        }
         let (target_rel, canonical, leaf_meta) = if !fl && !rel.as_os_str().is_empty() {
           let rpar = vd.resolve_parent_leaf(&rel, url, true, true)?;
           let c = path_to_url(&vd.canon_root.join(&rpar), false, url)?;
@@ -1701,6 +1702,46 @@ mod imp {
         Ok(ResolveAndStatResult { stats, url: canonical })
       }
     }
+  }
+  fn try_fast_resolve_and_stat(vd: &ConfinedDir, rel: &Path, fl: bool, t: bool, url: &Url) -> FsResult<Option<ResolveAndStatResult>> {
+    if rel.as_os_str().is_empty() {
+      let canonical = path_to_url(&vd.canon_root, false, url)?;
+      let m = vd.dir.dir_metadata().map_err(|err| map_conf_err(err, &canonical, Op::Other))?;
+      let stats = cap_to_stats(&m);
+      ensure_dir_stats(&stats, t, &canonical)?;
+      return Ok(Some(ResolveAndStatResult { stats, url: canonical }));
+    }
+    if rel.to_str().is_none() {
+      return Ok(None);
+    }
+    let meta = match rel.parent().filter(|p| !p.as_os_str().is_empty()) {
+      None => vd.dir.symlink_metadata(rel).ok(),
+      #[cfg(target_os = "linux")]
+      Some(par) => {
+        use std::os::fd::{AsFd as _, AsRawFd as _};
+        let Some(leaf) = rel.file_name() else { return Ok(None) };
+        let Ok(par_dir) = vd.dir.open_dir(par) else { return Ok(None) };
+        let expected_par = vd.canon_root.join(par);
+        let fd_path = format!("/proc/self/fd/{}", par_dir.as_fd().as_raw_fd());
+        if std::fs::read_link(&fd_path).ok().as_deref() != Some(expected_par.as_path()) {
+          return Ok(None);
+        }
+        par_dir.symlink_metadata(leaf).ok()
+      }
+      #[cfg(not(target_os = "linux"))]
+      Some(_) => return Ok(None),
+    };
+    let Some(m) = meta else {
+      return Ok(None);
+    };
+    if m.file_type().is_symlink() && fl {
+      return Ok(None);
+    }
+    if t && !m.is_dir() {
+      return Err(fserr(FsErrorCode::NotADirectory, url, "expected dir"));
+    }
+    let canonical = path_to_url(&vd.canon_root.join(rel), false, url)?;
+    Ok(Some(ResolveAndStatResult { stats: cap_to_stats(&m), url: canonical }))
   }
 }
 
