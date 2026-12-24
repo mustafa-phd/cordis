@@ -455,6 +455,7 @@ dependencies = [
 name = "cordis-core"
 version = "0.1.0"
 dependencies = [
+ "arc-swap",
  "cordis-integrity",
  "futures-util",
  "serde",
@@ -511,7 +512,6 @@ name = "cordis-integrity"
 version = "0.1.0"
 dependencies = [
  "blake3",
- "cordis-fs",
  "fips204",
  "postcard",
  "serde",
@@ -578,7 +578,6 @@ dependencies = [
  "cordis-integrity",
  "cordis-ssr",
  "futures-util",
- "hashbrown 0.17.2",
  "httpdate",
  "memchr",
  "ntex",
