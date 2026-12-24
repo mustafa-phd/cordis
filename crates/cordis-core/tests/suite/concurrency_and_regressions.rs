@@ -2514,3 +2514,224 @@ fn event_bus_stripe_cache_stays_bounded_above_512_distinct_active_topics() {
   }
   assert_eq!(root.max_stripe_cache_len(), 0);
 }
+
+#[tokio::test]
+async fn reentrant_provide_set_get_inside_service_check_and_lookup_callbacks_never_deadlock() {
+  struct ReentrantCheckSvc {
+    version: u32,
+    mutate: bool,
+  }
+  impl Service for ReentrantCheckSvc {
+    const NAME: &'static str = "reentrant-check-svc";
+    type Metadata = ();
+    fn check(&self, ctx: &Context) -> bool {
+      if self.mutate {
+        let root = ctx.root();
+        let _ = root.set_service(Arc::new(ReentrantCheckSvc { version: self.version + 1, mutate: false }));
+        let _ = root.set_named("reentrant-side-svc", Arc::new(self.version + 10));
+        let side = root.get_named::<u32>("reentrant-side-svc").map(|s| *s);
+        assert_eq!(side, Some(self.version + 10));
+      }
+      true
+    }
+  }
+
+  timed(
+    async {
+      let root = Context::new();
+      let _d = root.provide(Arc::new(ReentrantCheckSvc { version: 1, mutate: true })).unwrap();
+
+      // Re-entrant set + provide + get from inside Service::check via try_get_typed.
+      let got = root.get_service::<ReentrantCheckSvc>().unwrap();
+      assert_eq!(got.version, 1);
+      assert_eq!(root.service::<ReentrantCheckSvc>().unwrap().version, 2);
+      assert_eq!(*root.get_named::<u32>("reentrant-side-svc").unwrap(), 11);
+
+      // Re-entrant set + get from inside Service::check via try_get (named).
+      root.set_service(Arc::new(ReentrantCheckSvc { version: 5, mutate: true })).unwrap();
+      let got_named = root.get_named::<ReentrantCheckSvc>(ReentrantCheckSvc::NAME).unwrap();
+      assert_eq!(got_named.version, 5);
+      assert_eq!(root.service::<ReentrantCheckSvc>().unwrap().version, 6);
+
+      // Re-entrant set + provide + get from inside with_service / with_service_named callbacks.
+      let v = root
+        .with_service::<ReentrantCheckSvc, _>(|s| {
+          root.set_service(Arc::new(ReentrantCheckSvc { version: s.version + 100, mutate: false })).unwrap();
+          let _d2 = root.provide_named("reentrant-cb-svc", Arc::new(42u32)).unwrap();
+          assert_eq!(*root.get_named::<u32>("reentrant-cb-svc").unwrap(), 42);
+          s.version
+        })
+        .unwrap();
+      assert_eq!(v, 6);
+      assert_eq!(root.service::<ReentrantCheckSvc>().unwrap().version, 106);
+
+      let v_named = root
+        .with_service_named::<ReentrantCheckSvc, _>(ReentrantCheckSvc::NAME, |s| {
+          root.set_service(Arc::new(ReentrantCheckSvc { version: s.version + 1, mutate: false })).unwrap();
+          s.version
+        })
+        .unwrap();
+      assert_eq!(v_named, 106);
+      assert_eq!(root.service::<ReentrantCheckSvc>().unwrap().version, 107);
+
+      // Non-root fiber with injected ReentrantCheckSvc (exercises admission + unloading fallback path).
+      let fiber = mount(
+        &root,
+        sync_component("ReentrantConsumer", |ctx| {
+          let seen = ctx.with_service::<ReentrantCheckSvc, _>(|s| {
+            let r = ctx.root();
+            r.set_service(Arc::new(ReentrantCheckSvc { version: s.version + 1, mutate: false })).unwrap();
+            s.version
+          })?;
+          assert_eq!(seen, 107);
+          Ok(())
+        })
+        .with_inject([ReentrantCheckSvc::NAME]),
+      )
+      .await;
+      assert_eq!(root.service::<ReentrantCheckSvc>().unwrap().version, 108);
+      fiber.dispose().await.unwrap();
+    },
+    "re-entrant provide/set/get inside Service::check or lookup callback deadlocked",
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn try_replace_drops_old_executor_closures_on_chain_and_disposal() {
+  let root = Context::new();
+
+  let cap1 = Arc::new(vec![1u8; 64]);
+  let weak1 = Arc::downgrade(&cap1);
+  let comp1 = sync_component("LeakCompV1", move |_| {
+    let _ = cap1.len();
+    Ok(())
+  });
+
+  let cap2 = Arc::new(vec![2u8; 64]);
+  let weak2 = Arc::downgrade(&cap2);
+  let comp2 = sync_component("LeakCompV2", move |_| {
+    let _ = cap2.len();
+    Ok(())
+  });
+
+  let cap3 = Arc::new(vec![3u8; 64]);
+  let weak3 = Arc::downgrade(&cap3);
+  let comp3 = sync_component("LeakCompV3", move |_| {
+    let _ = cap3.len();
+    Ok(())
+  });
+
+  let fiber = mount(&root, comp1.clone()).await;
+  assert_eq!(weak1.strong_count(), 1);
+
+  assert_eq!(root.try_replace(&comp1, comp2.clone()).unwrap().len(), 1);
+  drop(comp1);
+  fiber.await_active().await.unwrap();
+  assert!(weak1.upgrade().is_none(), "replaced v1 ExecutorFn closure must be dropped after runtime drains");
+
+  assert_eq!(root.try_replace(&comp2, comp3.clone()).unwrap().len(), 1);
+  drop(comp2);
+  fiber.await_active().await.unwrap();
+  assert!(weak2.upgrade().is_none(), "intermediate v2 ExecutorFn closure must not be retained in aliases after chained replace");
+
+  drop(comp3);
+  fiber.dispose().await.unwrap();
+  assert_eq!(root.component_count(), 0);
+  assert!(weak3.upgrade().is_none(), "final v3 ExecutorFn closure must be dropped once runtime drains");
+}
+
+#[test]
+fn event_bus_remove_drops_listener_closure_while_other_listeners_stay_active() {
+  let root = Context::new();
+  let alpha_hits = Counter::new();
+  let beta_hits = Counter::new();
+  let _keep_alpha = on_count::<TopicAlpha>(&root, &alpha_hits);
+  let _keep_beta = on_count::<TopicBeta>(&root, &beta_hits);
+
+  let captured_same_topic = Arc::new(vec![7u8; 64]);
+  let weak_same = Arc::downgrade(&captured_same_topic);
+  let d_same = root
+    .on::<TopicBeta, _>(
+      move |_| {
+        let _ = captured_same_topic.len();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let captured_other_topic = Arc::new(vec![9u8; 64]);
+  let weak_other = Arc::downgrade(&captured_other_topic);
+  let d_other = root
+    .on::<TopicGamma, _>(
+      move |_| {
+        let _ = captured_other_topic.len();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  // Emit from multiple threads to ensure no thread-local stripe retains stale snapshots.
+  let handles: Vec<_> = (0..4)
+    .map(|i| {
+      let r = root.clone();
+      thread::spawn(move || {
+        r.emit::<TopicAlpha>(&i).unwrap();
+        r.emit::<TopicBeta>(&i).unwrap();
+        r.emit::<TopicGamma>(&i).unwrap();
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+  root.emit::<TopicBeta>(&99).unwrap();
+  root.emit::<TopicGamma>(&99).unwrap();
+
+  d_same.dispose_sync().unwrap();
+  assert!(weak_same.upgrade().is_none(), "EventBus::remove must drop removed closure immediately even while another listener stays registered on the same topic");
+
+  d_other.dispose_sync().unwrap();
+  assert!(weak_other.upgrade().is_none(), "EventBus::remove must drop removed closure immediately even while listeners on other topics stay registered");
+}
+
+#[tokio::test]
+async fn failed_contenders_against_long_lived_provider_do_not_leak_contender_buckets() {
+  let root = Context::new();
+  let _err_sub = silence_errors(&root);
+
+  const NAMES: [&str; 8] = ["long-lived-svc-0", "long-lived-svc-1", "long-lived-svc-2", "long-lived-svc-3", "long-lived-svc-4", "long-lived-svc-5", "long-lived-svc-6", "long-lived-svc-7"];
+  let mut providers = Vec::new();
+  let mut realms = Vec::new();
+  for (i, &svc_name) in NAMES.iter().enumerate() {
+    let iso = root.isolate_named(svc_name, Some(RealmId::new()));
+    let provider = mount(&iso, provide_named_component(&format!("LongProvider{i}"), svc_name, i)).await;
+    providers.push(provider);
+    realms.push((iso, svc_name));
+  }
+
+  let mut contenders = Vec::new();
+  for (i, (iso, svc_name)) in realms.iter().enumerate() {
+    for j in 0..4usize {
+      let contender = iso.use_component(provide_named_component(&format!("Contender-{i}-{j}"), svc_name, 1000 + j)).unwrap();
+      contenders.push(contender);
+    }
+  }
+  root.flush().await;
+  for c in &contenders {
+    assert_eq!(c.state(), FiberState::Failed);
+  }
+  assert_eq!(root.contender_bucket_count(), 8);
+
+  for c in contenders {
+    c.dispose().await.unwrap();
+  }
+  root.flush().await;
+  assert_eq!(root.contender_bucket_count(), 0, "disposed contenders must not leave dead buckets while long-lived providers stay active");
+
+  for p in providers {
+    p.dispose().await.unwrap();
+  }
+}
