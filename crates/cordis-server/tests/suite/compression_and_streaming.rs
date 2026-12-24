@@ -188,15 +188,12 @@ async fn compression_sse_etag_security_headers_and_error_formats() {
 async fn sse_retry_comment_and_keepalive_heartbeats() {
   let frame = SseEvent::new().comment("welcome").unwrap().retry(Duration::from_millis(2500)).event("update").unwrap().id("7").unwrap().data("hello").into_bytes();
   assert_eq!(&frame[..], b":welcome\nretry: 2500\nevent: update\nid: 7\ndata: hello\n\n");
-
   for bad in ["bad\ncomment", "bad\rcomment"] {
-    assert!(SseEvent::new().comment(bad).is_err());
-    assert!(SseKeepAlive::new().text(bad).is_err());
+    assert!(SseEvent::new().comment(bad).is_err() && SseKeepAlive::new().text(bad).is_err());
   }
 
   let ctx = Context::new();
   let server = Server::start(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await.unwrap();
-
   server
     .get_async(&ctx, "/sse-basic", |_, res| async move {
       let ev = SseEvent::new().comment("ignored-comment")?.retry(Duration::from_millis(3000)).event("tick")?.id("1")?.data("payload");
@@ -205,8 +202,8 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
     })
     .unwrap();
 
-  let send_second = Arc::new(Notify::new());
-  let send_second_h = Arc::clone(&send_second);
+  let (send_second, next_reset_ev) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+  let (send_second_h, next_reset_ev_h) = (Arc::clone(&send_second), Arc::clone(&next_reset_ev));
   server
     .get_async(&ctx, "/sse-ka", move |_, res| {
       let gate = Arc::clone(&send_second_h);
@@ -217,15 +214,11 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
           gate.notified().await;
           let _ = tx.send(Ok(SseEvent::new().data("second"))).await;
         });
-        let ka = SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?;
-        res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
+        res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), SseKeepAlive::new().interval(Duration::from_millis(25)).text("hb")?);
         Ok(())
       }
     })
     .unwrap();
-
-  let next_reset_ev = Arc::new(Notify::new());
-  let next_reset_ev_h = Arc::clone(&next_reset_ev);
   server
     .get_async(&ctx, "/sse-reset", move |_, res| {
       let gate = Arc::clone(&next_reset_ev_h);
@@ -237,79 +230,69 @@ async fn sse_retry_comment_and_keepalive_heartbeats() {
             let _ = tx.send(Ok(SseEvent::new().data(format!("e{i}")))).await;
           }
         });
-        let ka = SseKeepAlive::new().interval(Duration::from_secs(2)).text("should-not-fire")?;
-        res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), ka);
+        res.sse_with_keepalive(stream::poll_fn(move |cx| rx.poll_recv(cx)), SseKeepAlive::new().interval(Duration::from_secs(2)).text("should-not-fire")?);
         Ok(())
       }
     })
     .unwrap();
-
   server
     .get_async(&ctx, "/sse-zero", |_, res| async move {
-      let ka = SseKeepAlive::new().interval(Duration::ZERO).event(SseEvent::new().data("unused"));
-      res.sse_with_keepalive(stream::iter([Ok::<_, ServerError>(SseEvent::new().data("zero-ok"))]), ka);
+      res.sse_with_keepalive(stream::iter([Ok::<_, ServerError>(SseEvent::new().data("zero-ok"))]), SseKeepAlive::new().interval(Duration::ZERO).event(SseEvent::new().data("unused")));
       Ok(())
     })
     .unwrap();
 
   let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
   let basic = http.get(format!("{}/sse-basic", server.public_url())).send().await.unwrap();
-  assert_eq!(basic.status, 200);
-  assert_eq!(basic.headers.get("content-type"), Some("text/event-stream"));
-  assert_eq!(basic.headers.get("cache-control"), Some("no-cache"));
+  assert_eq!((basic.status, basic.headers.get("content-type"), basic.headers.get("cache-control")), (200, Some("text/event-stream"), Some("no-cache")));
   assert_eq!(basic.text().await.unwrap(), ":ignored-comment\nretry: 3000\nevent: tick\nid: 1\ndata: payload\n\n");
 
-  // Idle heartbeat frames appear between first and second events and stream terminates cleanly
-  let mut ka_stream = open_raw_get(&server, "/sse-ka").await;
-  let (mut ka_raw, mut ka_buf, mut released) = (Vec::new(), [0u8; 1024], false);
-  tokio::time::timeout(Duration::from_secs(5), async {
-    loop {
-      let n = tokio::io::AsyncReadExt::read(&mut ka_stream, &mut ka_buf).await.unwrap();
-      if n == 0 {
-        break;
-      }
-      ka_raw.extend_from_slice(&ka_buf[..n]);
-      if !released {
-        let s = String::from_utf8_lossy(&ka_raw);
-        if s.contains("data: first\n\n") && s.contains(":hb\n\n") {
-          released = true;
-          send_second.notify_one();
+  async fn read_sse_paced(server: &Server, path: &str, mut on_chunk: impl FnMut(&str)) -> String {
+    let mut stream = open_raw_get(server, path).await;
+    let (mut raw, mut buf) = (Vec::new(), [0u8; 1024]);
+    tokio::time::timeout(Duration::from_secs(5), async {
+      while let Ok(n) = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await {
+        if n == 0 {
+          break;
         }
+        raw.extend_from_slice(&buf[..n]);
+        on_chunk(&String::from_utf8_lossy(&raw));
       }
-    }
-  })
-  .await
-  .expect("SSE keep-alive stream timed out");
-  let ka_text = String::from_utf8_lossy(&ka_raw);
-  assert!(ka_text.contains("HTTP/1.1 200") && ka_text.contains("data: first\n\n") && ka_text.contains(":hb\n\n") && ka_text.contains("data: second\n\n"), "unexpected keep-alive stream: {ka_text:?}");
+    })
+    .await
+    .expect("SSE stream timed out");
+    String::from_utf8_lossy(&raw).into_owned()
+  }
 
-  // Real events reset the keep-alive timer with Notify-paced delivery
-  let mut reset_stream = open_raw_get(&server, "/sse-reset").await;
-  let (mut reset_raw, mut reset_buf, mut sent_idx) = (Vec::new(), [0u8; 1024], 0usize);
-  next_reset_ev.notify_one();
-  tokio::time::timeout(Duration::from_secs(5), async {
-    loop {
-      let n = tokio::io::AsyncReadExt::read(&mut reset_stream, &mut reset_buf).await.unwrap();
-      if n == 0 {
-        break;
-      }
-      reset_raw.extend_from_slice(&reset_buf[..n]);
-      let s = String::from_utf8_lossy(&reset_raw);
-      while sent_idx < 2 && s.contains(&format!("data: e{sent_idx}\n\n")) {
-        sent_idx += 1;
-        next_reset_ev.notify_one();
-      }
+  let mut released = false;
+  let ka_text = read_sse_paced(&server, "/sse-ka", |s| {
+    if !released && s.contains("data: first\n\n") && s.contains(":hb\n\n") {
+      released = true;
+      send_second.notify_one();
     }
   })
-  .await
-  .expect("SSE reset stream timed out");
-  let reset_text = String::from_utf8_lossy(&reset_raw);
-  assert!(reset_text.contains("HTTP/1.1 200") && reset_text.contains("data: e0\n\n") && reset_text.contains("data: e1\n\n") && reset_text.contains("data: e2\n\n"));
-  assert!(!reset_text.contains(":should-not-fire"), "unexpected keep-alive heartbeat: {reset_text:?}");
+  .await;
+  assert!(ka_text.contains("HTTP/1.1 200") && ka_text.contains("data: first\n\n") && ka_text.contains(":hb\n\n") && ka_text.contains("data: second\n\n"));
+
+  let mut sent_idx = 0usize;
+  next_reset_ev.notify_one();
+  let reset_text = read_sse_paced(&server, "/sse-reset", |s| {
+    while sent_idx < 2 && s.contains(&format!("data: e{sent_idx}\n\n")) {
+      sent_idx += 1;
+      next_reset_ev.notify_one();
+    }
+  })
+  .await;
+  assert!(
+    reset_text.contains("HTTP/1.1 200")
+      && reset_text.contains("data: e0\n\n")
+      && reset_text.contains("data: e1\n\n")
+      && reset_text.contains("data: e2\n\n")
+      && !reset_text.contains(":should-not-fire")
+  );
 
   let zero_resp = send(&server, TestRequest::get("/sse-zero")).await;
   assert_eq!((zero_resp.status, zero_resp.text()), (200, "data: zero-ok\n\n".to_owned()));
-
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -975,58 +958,34 @@ async fn native_bytes_and_native_stream_over_loopback_and_inject() {
     .unwrap();
 
   // Loopback HTTP verification
-  let nb = send(&server, TestRequest::get("/native-bytes")).await;
-  assert_eq!((nb.status, nb.text()), (200, compressible.clone()));
-
-  #[cfg(feature = "compression")]
-  {
-    let nb_gz = send(&server, TestRequest::get("/native-bytes").header("accept-encoding", "gzip")).await;
-    assert_eq!((nb_gz.status, nb_gz.header("content-encoding").as_deref()), (200, Some("gzip")));
-    assert_eq!(decompress_all(CompressionEncoding::Gzip, &nb_gz.body), compressible.as_bytes());
+  for (path, status, expected_body, expected_loc) in [
+    ("/native-bytes", 200, compressible.as_str(), None),
+    ("/native-empty", 200, "", None),
+    ("/native-stream", 200, "native-chunk-1-native-chunk-2", None),
+    ("/bytes-stream-empty", 200, "bytes-stream-ok", None),
+    ("/redirect-empty", 302, "", Some("/native-bytes")),
+  ] {
+    let r = send(&server, TestRequest::get(path)).await;
+    assert_eq!((r.status, r.text().as_str(), r.header("location").as_deref()), (status, expected_body, expected_loc));
   }
-
-  let empty = send(&server, TestRequest::get("/native-empty")).await;
-  assert_eq!((empty.status, empty.body.is_empty()), (200, true));
-
-  let ns = send(&server, TestRequest::get("/native-stream")).await;
-  assert_eq!((ns.status, ns.text()), (200, "native-chunk-1-native-chunk-2".to_owned()));
-
   #[cfg(feature = "compression")]
-  {
-    let ns_br = send(&server, TestRequest::get("/native-stream").header("accept-encoding", "br")).await;
-    assert_eq!((ns_br.status, ns_br.header("content-encoding").as_deref()), (200, Some("br")));
-    assert_eq!(decompress_all(CompressionEncoding::Br, &ns_br.body), b"native-chunk-1-native-chunk-2");
+  for (path, enc, expected) in [("/native-bytes", CompressionEncoding::Gzip, compressible.as_bytes()), ("/native-stream", CompressionEncoding::Br, b"native-chunk-1-native-chunk-2")] {
+    let r = send(&server, TestRequest::get(path).header("accept-encoding", enc.as_str())).await;
+    assert_eq!((r.status, r.header("content-encoding").as_deref()), (200, Some(enc.as_str())));
+    assert_eq!(decompress_all(enc, &r.body), expected);
   }
-
-  let bs = send(&server, TestRequest::get("/bytes-stream-empty")).await;
-  assert_eq!((bs.status, bs.text()), (200, "bytes-stream-ok".to_owned()));
-
-  let redir = send(&server, TestRequest::get("/redirect-empty")).await;
-  assert_eq!((redir.status, redir.header("location").as_deref(), redir.body.is_empty()), (302, Some("/native-bytes"), true));
 
   // inject() verification
   let inj_nb = server.inject(Request::new("GET", "/native-bytes", Headers::new(), None, BodyLimit::default())).await;
-  assert_eq!(inj_nb.status, 200);
-  match inj_nb.body {
-    FinalizedBody::Bytes(b) => assert_eq!(&b[..], compressible.as_bytes()),
-    _ => panic!("expected FinalizedBody::Bytes from inject() for native_bytes"),
+  assert!(inj_nb.status == 200 && matches!(inj_nb.body, FinalizedBody::Bytes(ref b) if &b[..] == compressible.as_bytes()));
+  for (path, status) in [("/native-empty", 200), ("/redirect-empty", 302)] {
+    let r = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+    assert!(r.status == status && matches!(r.body, FinalizedBody::Empty));
   }
-
-  let inj_empty = server.inject(Request::new("GET", "/native-empty", Headers::new(), None, BodyLimit::default())).await;
-  assert_eq!(inj_empty.status, 200);
-  assert!(matches!(inj_empty.body, FinalizedBody::Empty));
-
   let inj_ns = server.inject(Request::new("GET", "/native-stream", Headers::new(), None, BodyLimit::default())).await;
   assert_eq!(inj_ns.status, 200);
-  let FinalizedBody::Stream { stream, .. } = inj_ns.body else {
-    panic!("expected FinalizedBody::Stream from inject() for native_stream");
-  };
+  let FinalizedBody::Stream { stream, .. } = inj_ns.body else { panic!("expected FinalizedBody::Stream") };
   assert_eq!(collect_stream(stream.into_inner().unwrap()).await, b"native-chunk-1-native-chunk-2");
-
-  let inj_redir = server.inject(Request::new("GET", "/redirect-empty", Headers::new(), None, BodyLimit::default())).await;
-  assert_eq!(inj_redir.status, 302);
-  assert!(matches!(inj_redir.body, FinalizedBody::Empty));
-
   ctx.fiber().dispose().await.unwrap();
 }
 
@@ -1584,10 +1543,8 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
   let ctx = Context::new();
   let cfg = ServerConfig { compression: CompressionConfig { enabled: true, threshold: 64, ..CompressionConfig::default() }, ..ServerConfig::default() };
   let server = start_server(&ctx, cfg).await;
-
   let (below, at, above) = ("a".repeat(32), "b".repeat(64), "c".repeat(128));
 
-  // Explicit FinalizedBody::Stream content_length: below, at, and above threshold
   for (path, payload) in [("/explicit-below", below.clone()), ("/explicit-at", at.clone()), ("/explicit-above", above.clone())] {
     server
       .get(
@@ -1607,58 +1564,779 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
       )
       .unwrap();
   }
-
-  // Header Content-Length with Response::stream: below, at, and above threshold
-  for (path, payload) in [("/header-below", below.clone()), ("/header-at", at.clone()), ("/header-above", above.clone())] {
+  for (path, payload, set_cl) in [("/header-below", below.clone(), true), ("/header-at", at.clone(), true), ("/header-above", above.clone(), true), ("/unknown-len", below.clone(), false)] {
     server
       .get_async(&ctx, path, move |_, res| {
         let data = payload.clone();
         async move {
-          res.set_header("content-type", "text/plain; charset=utf-8").set_header("content-length", data.len().to_string()).stream(Box::pin(stream::iter(vec![Ok(Bytes::from(data))])));
+          res.set_header("content-type", "text/plain; charset=utf-8");
+          if set_cl {
+            res.set_header("content-length", data.len().to_string());
+          }
+          res.stream(Box::pin(stream::iter(vec![Ok(Bytes::from(data))])));
           Ok(())
         }
       })
       .unwrap();
   }
 
-  // Unknown-length stream (no explicit content_length and no Content-Length header) still compresses
-  let unknown = below.clone();
-  server
-    .get_async(&ctx, "/unknown-len", move |_, res| {
-      let data = unknown.clone();
-      async move {
-        res.set_header("content-type", "text/plain; charset=utf-8").stream(Box::pin(stream::iter(vec![Ok(Bytes::from(data))])));
-        Ok(())
-      }
-    })
-    .unwrap();
-
   for path in ["/explicit-below", "/header-below"] {
     let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
     assert_eq!((r.status(), r.header("content-encoding"), r.header("content-length").as_deref(), r.text()), (200, None, Some("32"), below.clone()));
   }
-
   for (path, expected) in [("/explicit-at", &at), ("/explicit-above", &above), ("/header-at", &at), ("/header-above", &above), ("/unknown-len", &below)] {
     let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip")).await;
     assert_eq!((r.status(), r.header("content-encoding").as_deref()), (200, Some("gzip")), "{path} should be gzip-compressed");
     assert_eq!(String::from_utf8(decompress_all(CompressionEncoding::Gzip, r.body())).unwrap(), *expected);
   }
-
   ctx.fiber().dispose().await.unwrap();
 
-  // Small static files under default CompressionConfig (1024-byte threshold) stay uncompressed
   #[cfg(feature = "static-files")]
   {
     let (small_body, large_body) = ("x".repeat(100), "y".repeat(2048));
     let app = StaticApp::new("cordis-stream-comp-static", &[("small.txt", small_body.as_bytes()), ("large.txt", large_body.as_bytes())], |c| c.fallthrough = false).await;
-
     let small_resp = send(&app.server, TestRequest::get("/small.txt").header("accept-encoding", "gzip")).await;
     assert_eq!((small_resp.status(), small_resp.header("content-encoding"), small_resp.header("content-length").as_deref(), small_resp.text()), (200, None, Some("100"), small_body));
-
     let large_resp = send(&app.server, TestRequest::get("/large.txt").header("accept-encoding", "gzip")).await;
     assert_eq!((large_resp.status(), large_resp.header("content-encoding").as_deref()), (200, Some("gzip")));
     assert_eq!(String::from_utf8(decompress_all(CompressionEncoding::Gzip, large_resp.body())).unwrap(), large_body);
+    app.dispose().await;
+  }
+}
+
+#[cfg(feature = "static-files")]
+mod static_files {
+  use std::sync::Arc;
+  #[cfg(unix)]
+  use std::sync::atomic::{AtomicBool, Ordering};
+
+  use crate::common::{HookedLocalFs, StaticApp, TempDirGuard, TestRequest, mount_static, send, start_server, write_files};
+  use cordis_core::Context;
+  use cordis_fs::{Fs, FsIntercept, FsPermissionSet, LocalFs};
+  use cordis_server::http::decode_percent_lenient;
+  use cordis_server::static_files::{self, DotfilesPolicy, StaticConfig};
+  use cordis_server::{CompressionConfig, HttpResponseData, Server, ServerConfig, ServerIntercept};
+  #[cfg(unix)]
+  use futures_util::future::join_all;
+
+  fn no_comp() -> ServerConfig {
+    ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }
+  }
+
+  #[tokio::test]
+  async fn static_files_etag_range_precompressed_spa_and_security() {
+    let app = StaticApp::new("cordis-static-test", &[("index.html", b"<h1>home</h1>"), ("hello.txt", b"0123456789"), ("hello.txt.gz", b"fake-gz"), (".env", b"SECRET=1")], |c| {
+      c.dotfiles = DotfilesPolicy::Deny;
+      c.precompressed = true;
+      c.spa_fallback = Some("index.html".into());
+      c.fallthrough = false;
+    })
+    .await;
+
+    let r = send(&app.server, TestRequest::get("/hello.txt")).await;
+    assert_eq!((r.status, r.body.as_slice()), (200, &b"0123456789"[..]));
+    let etag = r.header("etag").unwrap();
+    assert_eq!(send(&app.server, TestRequest::get("/hello.txt").header("if-none-match", etag)).await.status, 304);
+
+    let r206 = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=2-5")).await;
+    assert_eq!((r206.status, r206.body.as_slice()), (206, &b"2345"[..]));
+    assert_eq!(send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=99-100")).await.status, 416);
+
+    let rgz = send(&app.server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!((rgz.status, rgz.header("content-encoding").as_deref(), rgz.body.as_slice()), (200, Some("gzip"), &b"fake-gz"[..]));
+
+    let spa = send(&app.server, TestRequest::get("/app/route")).await;
+    assert_eq!((spa.status, spa.body.as_slice()), (200, &b"<h1>home</h1>"[..]));
+
+    assert_eq!(send(&app.server, TestRequest::get("/.env")).await.status, 403);
+    assert_eq!(send(&app.server, TestRequest::get("/../etc/passwd")).await.status, 400);
 
     app.dispose().await;
+  }
+
+  #[tokio::test]
+  async fn static_files_confinement_hardening_and_directory_redirect() {
+    let tmp = TempDirGuard::new("cordis-static-hardening");
+    let base = tmp.path();
+    let root = base.join("root");
+    write_files(
+      base,
+      &[
+        ("outside.txt", b"OUTSIDE_SECRET"),
+        ("root/index.html", b"<h1>root</h1>"),
+        ("root/.env", b"DOT_SECRET"),
+        ("root/secret.txt", b"EXCLUDED_SECRET"),
+        ("root/100%25.txt", b"LITERAL_PERCENT"),
+        ("root/docs/index.html", b"<h1>docs</h1>"),
+      ],
+    );
+    #[cfg(unix)]
+    for link in ["escape.txt", "index.html.gz", "index.html.br"] {
+      std::os::unix::fs::symlink(base.join("outside.txt"), root.join(link)).unwrap();
+    }
+
+    let (ctx, server, _m) = mount_static(&root, Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.dotfiles = DotfilesPolicy::Deny;
+      c.exclude = vec!["secret.txt".into()];
+      c.precompressed = true;
+      c.redirect = true;
+      c.fallthrough = false;
+    })
+    .await;
+
+    let ddot = send(&server, TestRequest::get("/%252eenv")).await;
+    assert!(matches!(ddot.status, 403 | 404) && !ddot.text().contains("DOT_SECRET"));
+    let dexc = send(&server, TestRequest::get("/%2573ecret.txt")).await;
+    assert_eq!(dexc.status, 404);
+    assert!(!dexc.text().contains("EXCLUDED_SECRET"));
+    assert_eq!(send(&server, TestRequest::get("/%ZZ")).await.status, 400);
+
+    let lit = send(&server, TestRequest::get("/100%2525.txt")).await;
+    assert_eq!((lit.status, lit.text().as_str()), (200, "LITERAL_PERCENT"));
+
+    #[cfg(unix)]
+    {
+      let esc = send(&server, TestRequest::get("/escape.txt")).await;
+      assert_eq!(esc.status, 403);
+      assert!(!esc.text().contains("OUTSIDE_SECRET"));
+      for enc in ["gzip", "br"] {
+        let pre = send(&server, TestRequest::get("/index.html").header("accept-encoding", enc)).await;
+        assert!(!pre.text().contains("OUTSIDE_SECRET"));
+        assert_eq!((pre.status, pre.text().as_str()), (200, "<h1>root</h1>"));
+      }
+    }
+
+    let r_dir = send(&server, TestRequest::get("/docs?page=2")).await;
+    assert_eq!((r_dir.status, r_dir.header("location").as_deref()), (301, Some("/docs/?page=2")));
+    let r_open = send(&server, TestRequest::get("//docs")).await;
+    assert_eq!((r_open.status, r_open.header("location").as_deref()), (301, Some("/docs/")));
+    let r_slash = send(&server, TestRequest::get("/docs/")).await;
+    assert_eq!((r_slash.status, r_slash.text().as_str()), (200, "<h1>docs</h1>"));
+
+    // redirect: false under scoped prefix serves directory index directly with 200
+    let ctx_noredir = Context::new();
+    let fs2 = Fs::new();
+    let _m2 = fs2.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx_noredir.provide(Arc::new(fs2)).unwrap();
+    let srv_noredir = start_server(&ctx_noredir, ServerConfig::default()).await;
+    let scoped_ctx = ctx_noredir.intercept::<Server>(ServerIntercept { path: Some("/assets".into()) });
+    static_files::register(&scoped_ctx, StaticConfig { root: root.to_string_lossy().into_owned(), redirect: false, fallthrough: false, ..StaticConfig::default() }).unwrap();
+    let r_no_redir = send(&srv_noredir, TestRequest::get("/assets/docs")).await;
+    assert_eq!((r_no_redir.status, r_no_redir.text().as_str()), (200, "<h1>docs</h1>"));
+    ctx_noredir.fiber().dispose().await.unwrap();
+
+    // Fail-closed realpath: provider returning Err from realpath on files must return 403
+    let hooked = Arc::new(HookedLocalFs::new().with_root_dir(&root).fail_non_root_realpath());
+    let (ctx_fc, srv_fc, _m_fc) = mount_static(&root, hooked, ServerConfig::default(), |c| c.fallthrough = false).await;
+    assert_eq!(send(&srv_fc, TestRequest::get("/index.html")).await.status, 403);
+
+    ctx_fc.fiber().dispose().await.unwrap();
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_head_finalizes_without_opening_stream_or_triggering_fallback() {
+    let hooked = Arc::new(HookedLocalFs::new());
+    let app = StaticApp::with_opts("cordis-static-head", &[("hello.txt", b"0123456789"), ("hello.txt.gz", b"fake-gz")], Arc::clone(&hooked) as Arc<dyn cordis_fs::FsProvider>, no_comp(), |c| {
+      c.precompressed = true;
+      c.fallthrough = true;
+    })
+    .await;
+    let fb = app.server.fallback(&app.ctx, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "FALLBACK_CANARY"))) }))).unwrap();
+
+    let h200 = send(&app.server, TestRequest::head("/hello.txt")).await;
+    assert_eq!((h200.status, h200.header("content-length").as_deref(), h200.body.is_empty()), (200, Some("10"), true));
+    assert!(h200.header("etag").is_some());
+    assert!(h200.header("content-type").is_some_and(|ct| ct.starts_with("text/plain")));
+    assert_eq!(hooked.read_calls(), 0);
+
+    let h206 = send(&app.server, TestRequest::head("/hello.txt").header("range", "bytes=2-5")).await;
+    assert_eq!((h206.status, h206.header("content-range").as_deref(), h206.header("content-length").as_deref(), h206.body.is_empty()), (206, Some("bytes 2-5/10"), Some("4"), true));
+    assert_eq!(hooked.read_calls(), 0);
+
+    let etag = h200.header("etag").unwrap();
+    let h304 = send(&app.server, TestRequest::head("/hello.txt").header("if-none-match", etag)).await;
+    assert_eq!((h304.status, h304.body.is_empty(), hooked.read_calls()), (304, true, 0));
+
+    let hgz = send(&app.server, TestRequest::head("/hello.txt").header("accept-encoding", "gzip")).await;
+    assert_eq!((hgz.status, hgz.header("content-encoding").as_deref(), hgz.header("content-length").as_deref(), hgz.body.is_empty(), hooked.read_calls()), (200, Some("gzip"), Some("7"), true, 0));
+
+    fb.dispose();
+    let h404 = send(&app.server, TestRequest::head("/missing.txt")).await;
+    assert_eq!((h404.status, h404.body.is_empty(), hooked.read_calls()), (404, true, 0));
+
+    let g200 = send(&app.server, TestRequest::get("/hello.txt")).await;
+    assert_eq!((g200.status, g200.body.as_slice()), (200, &b"0123456789"[..]));
+    assert!(hooked.read_calls() > 0);
+
+    app.dispose().await;
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn static_files_symlink_dotfile_bypass_blocked_across_policies() {
+    let tmp = TempDirGuard::new("cordis-static-symlink-dotfiles");
+    let root = tmp.path().join("root");
+    write_files(&root, &[(".env", b"ENV_SECRET"), (".secret/token", b"TOKEN_SECRET"), (".secret/index.html", b"SECRET_INDEX"), ("hello.txt", b"PLAIN_HELLO"), (".hidden.gz", b"HIDDEN_GZ_SECRET")]);
+    std::fs::create_dir_all(root.join("sub")).unwrap();
+    for (target, link) in [(".env", "leak-env.txt"), (".secret/token", "leak-token.txt"), (".secret", "public-secret"), (".env", "sub/index.html"), (".hidden.gz", "hello.txt.gz")] {
+      std::os::unix::fs::symlink(root.join(target), root.join(link)).unwrap();
+    }
+
+    async fn run_policy(root: &std::path::Path, policy: DotfilesPolicy, fallthrough: bool) -> (Context, Server, cordis_fs::MountGuard) {
+      let (ctx, server, mount) = mount_static(root, Arc::new(LocalFs::new()), no_comp(), |c| {
+        c.dotfiles = policy;
+        c.precompressed = true;
+        c.redirect = true;
+        c.fallthrough = fallthrough;
+      })
+      .await;
+      if fallthrough {
+        server
+          .all_async(&ctx, "/*path", |_, res| async move {
+            res.status(200).text("fell-through");
+            Ok(())
+          })
+          .unwrap();
+      }
+      (ctx, server, mount)
+    }
+
+    // 1. Deny -> 403 for all symlink-to-dotfile paths and precompressed symlink
+    {
+      let (ctx, server, _m) = run_policy(&root, DotfilesPolicy::Deny, false).await;
+      for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret", "/public-secret/", "/public-secret/token", "/sub/"] {
+        let r = send(&server, TestRequest::get(path)).await;
+        assert_eq!(r.status, 403, "Deny must return 403 for {path}");
+        assert!(!r.text().contains("SECRET"));
+      }
+      let pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+      assert_eq!(pre.status, 403);
+      assert!(!pre.text().contains("SECRET"));
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    // 2. Ignore (fallthrough=false -> 404; precompressed symlink skipped -> serves plain hello.txt)
+    {
+      let (ctx, server, _m) = run_policy(&root, DotfilesPolicy::Ignore, false).await;
+      for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret", "/public-secret/", "/public-secret/token", "/sub/"] {
+        let r = send(&server, TestRequest::get(path)).await;
+        assert_eq!(r.status, 404, "Ignore must return 404 for {path}");
+        assert!(!r.text().contains("SECRET"));
+      }
+      let pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+      assert_eq!((pre.status, pre.header("content-encoding"), pre.body.as_slice()), (200, None, &b"PLAIN_HELLO"[..]));
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    // 3. Ignore (fallthrough=true -> falls through to downstream route)
+    {
+      let (ctx, server, _m) = run_policy(&root, DotfilesPolicy::Ignore, true).await;
+      for path in ["/leak-env.txt", "/leak-token.txt", "/public-secret/token", "/sub/"] {
+        let r = send(&server, TestRequest::get(path)).await;
+        assert_eq!((r.status, r.text().as_str()), (200, "fell-through"));
+      }
+      ctx.fiber().dispose().await.unwrap();
+    }
+
+    // 4. Allow -> serves all dotfile targets normally
+    {
+      let (ctx, server, _m) = run_policy(&root, DotfilesPolicy::Allow, false).await;
+      for (path, expected) in [("/leak-env.txt", &b"ENV_SECRET"[..]), ("/leak-token.txt", b"TOKEN_SECRET"), ("/public-secret/", b"SECRET_INDEX"), ("/sub/", b"ENV_SECRET")] {
+        let r = send(&server, TestRequest::get(path)).await;
+        assert_eq!((r.status, r.body.as_slice()), (200, expected), "path={path}");
+      }
+      let pre = send(&server, TestRequest::get("/hello.txt").header("accept-encoding", "gzip")).await;
+      assert_eq!((pre.status, pre.header("content-encoding").as_deref(), pre.body.as_slice()), (200, Some("gzip"), &b"HIDDEN_GZ_SECRET"[..]));
+      ctx.fiber().dispose().await.unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn static_files_cached_root_policy_precompressed_redirects_spa_and_symlinks() {
+    let tmp = TempDirGuard::new("cordis-static-cache");
+    let base = tmp.path();
+    let root = base.join("root");
+    write_files(
+      base,
+      &[
+        ("outside.txt", b"OUTSIDE_SECRET"),
+        ("outside-dir/index.html", b"OUTSIDE_DIR_INDEX"),
+        ("root/index.html", b"<h1>spa-root</h1>"),
+        ("root/index.html.br", b"BR_INDEX"),
+        ("root/app.js", b"console.log('raw');"),
+        ("root/app.js.br", b"BR_APP_JS"),
+        ("root/app.js.gz", b"GZ_APP_JS"),
+        ("root/hello.txt", b"HELLO_IN_ROOT"),
+        ("root/docs/index.html", b"<h1>docs-raw</h1>"),
+        ("root/docs/index.html.br", b"BR_DOCS_INDEX"),
+      ],
+    );
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(root.join("hello.txt"), root.join("in_root_link.txt")).unwrap();
+      std::os::unix::fs::symlink(base.join("outside.txt"), root.join("escape_file.txt")).unwrap();
+      std::os::unix::fs::symlink(base.join("outside-dir"), root.join("escape_dir")).unwrap();
+    }
+
+    let hooked = Arc::new(HookedLocalFs::new().with_root_dir(&root).fail_first_root_realpath());
+    let (ctx, server, _m) = mount_static(&root, Arc::clone(&hooked) as Arc<dyn cordis_fs::FsProvider>, no_comp(), |c| {
+      c.precompressed = true;
+      c.redirect = true;
+      c.spa_fallback = Some("index.html".into());
+      c.fallthrough = false;
+    })
+    .await;
+
+    assert_eq!((send(&server, TestRequest::get("/app.js")).await.status, hooked.root_realpath_calls()), (500, 1));
+
+    let r_raw = send(&server, TestRequest::get("/app.js").header("accept-encoding", "identity")).await;
+    assert_eq!((r_raw.status, r_raw.body(), r_raw.header("content-encoding")), (200, &b"console.log('raw');"[..], None));
+    let js_ct = r_raw.header("content-type").unwrap();
+    assert!(js_ct.contains("javascript"), "expected JS content-type, got {js_ct}");
+    assert_eq!(hooked.root_realpath_calls(), 2);
+
+    let r_br = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip, br")).await;
+    assert_eq!((r_br.status, r_br.body(), r_br.header("content-encoding").as_deref(), r_br.header("content-type").as_deref()), (200, &b"BR_APP_JS"[..], Some("br"), Some(js_ct.as_str())));
+    assert!(r_br.header("vary").is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")));
+
+    let r_gz = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip")).await;
+    assert_eq!((r_gz.status, r_gz.body(), r_gz.header("content-encoding").as_deref(), r_gz.header("content-type").as_deref()), (200, &b"GZ_APP_JS"[..], Some("gzip"), Some(js_ct.as_str())));
+
+    let r_dir = send(&server, TestRequest::get("/docs?tab=api")).await;
+    assert_eq!((r_dir.status, r_dir.header("location").as_deref()), (301, Some("/docs/?tab=api")));
+
+    for (path, expected_body) in [("/docs/", &b"BR_DOCS_INDEX"[..]), ("/dashboard/settings", b"BR_INDEX")] {
+      let r = send(&server, TestRequest::get(path).header("accept-encoding", "br")).await;
+      assert_eq!((r.status, r.body(), r.header("content-encoding").as_deref()), (200, expected_body, Some("br")));
+      assert!(r.header("content-type").is_some_and(|ct| ct.contains("text/html")));
+    }
+
+    #[cfg(unix)]
+    {
+      let r_in = send(&server, TestRequest::get("/in_root_link.txt")).await;
+      assert_eq!((r_in.status, r_in.body()), (200, &b"HELLO_IN_ROOT"[..]));
+      let r_esc_file = send(&server, TestRequest::get("/escape_file.txt")).await;
+      assert_eq!(r_esc_file.status, 403);
+      assert!(!r_esc_file.text().contains("OUTSIDE_SECRET"));
+      let r_esc_dir = send(&server, TestRequest::get("/escape_dir")).await;
+      assert_eq!((r_esc_dir.status, r_esc_dir.header("location")), (403, None));
+    }
+
+    assert_eq!(hooked.root_realpath_calls(), 2, "root realpath should only run once on failed init and once on cached init");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_staged_resolution_bounds_candidates_and_prunes_spa_fallback() {
+    let tmp = TempDirGuard::new("cordis-static-batch-count");
+    let base = tmp.path();
+    let root = base.join("root");
+    write_files(
+      base,
+      &[
+        ("outside.txt", b"OUTSIDE"),
+        ("root/index.html", b"<h1>spa</h1>"),
+        ("root/index.html.br", b"BR_SPA"),
+        ("root/app.js", b"console.log('raw');"),
+        ("root/app.js.br", b"BR_JS"),
+        ("root/about.html", b"<h1>about</h1>"),
+        ("root/docs/index.html", b"<h1>docs</h1>"),
+        ("root/docs/index.html.br", b"BR_DOCS"),
+      ],
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(base.join("outside.txt"), root.join("escape.txt")).unwrap();
+
+    let hooked = Arc::new(HookedLocalFs::new());
+    let (ctx, server, _m) = mount_static(&root, Arc::clone(&hooked) as Arc<dyn cordis_fs::FsProvider>, no_comp(), |c| {
+      c.precompressed = true;
+      c.redirect = true;
+      c.extensions = vec!["html".into()];
+      c.spa_fallback = Some("index.html".into());
+      c.fallthrough = false;
+    })
+    .await;
+
+    hooked.clear_batches();
+    let resp = send(&server, TestRequest::get("/app.js").header("accept-encoding", "identity")).await;
+    assert_eq!((resp.status, resp.body()), (200, &b"console.log('raw');"[..]));
+    let rec = hooked.resolve_batches();
+    assert_eq!((rec.len(), rec[0].len(), hooked.resolve_and_stat_calls()), (1, 1, 0));
+
+    hooked.clear_batches();
+    let resp = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br, gzip")).await;
+    assert_eq!((resp.status, resp.body()), (200, &b"BR_JS"[..]));
+    let rec = hooked.resolve_batches();
+    assert!(rec.len() == 1 && rec[0].len() <= 3 && hooked.resolve_and_stat_calls() == 0);
+
+    hooked.clear_batches();
+    assert_eq!(send(&server, TestRequest::get("/docs").header("accept-encoding", "br")).await.status, 301);
+    let rec = hooked.resolve_batches();
+    assert_eq!((rec.len(), hooked.resolve_and_stat_calls()), (1, 0));
+    assert!(rec.iter().flatten().all(|u| !u.contains("index.html") && !u.contains(".html")));
+
+    for (path, ae, body) in [("/docs/", "br", &b"BR_DOCS"[..]), ("/about", "identity", b"<h1>about</h1>")] {
+      hooked.clear_batches();
+      let r = send(&server, TestRequest::get(path).header("accept-encoding", ae)).await;
+      assert_eq!((r.status, r.body(), hooked.resolve_and_stat_calls()), (200, body, 0));
+    }
+
+    hooked.clear_batches();
+    let resp = send(&server, TestRequest::get("/dashboard/deep/route").header("accept-encoding", "br")).await;
+    assert_eq!((resp.status, resp.body(), hooked.resolve_and_stat_calls()), (200, &b"BR_SPA"[..], 0));
+    let all_urls: Vec<String> = hooked.resolve_batches().into_iter().flatten().collect();
+    assert!(all_urls.iter().any(|u| u.ends_with("/index.html.br") || u.ends_with("/index.html")));
+    assert!(all_urls.iter().all(|u| !u.contains("/index.html/index.html") && !u.contains("/index.html.html")));
+
+    #[cfg(unix)]
+    {
+      hooked.clear_batches();
+      assert_eq!(send(&server, TestRequest::get("/escape.txt").header("accept-encoding", "br")).await.status, 403);
+      let rec = hooked.resolve_batches();
+      assert_eq!((rec.len(), hooked.resolve_and_stat_calls()), (1, 0));
+      assert!(rec.iter().flatten().all(|u| !u.contains("index.html") && !u.contains(".html")));
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_localfs_path_traversal_null_bytes_backslashes_and_double_encoding() {
+    let tmp = TempDirGuard::new("cordis-static-traversal");
+    let root = tmp.path().join("root");
+    write_files(tmp.path(), &[("outside.txt", b"OUTSIDE_SECRET"), ("root/hello.txt", b"HELLO_INSIDE"), ("root/sub/index.html", b"<h1>sub</h1>")]);
+    let root_url = url::Url::from_directory_path(&root).unwrap().to_string();
+
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    let confined_ctx = ctx.intercept::<Fs>(FsIntercept::allow(root_url, FsPermissionSet::READ));
+    static_files::register(&confined_ctx, StaticConfig { root: root.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+    let ok = send(&server, TestRequest::get("/hello.txt")).await;
+    assert_eq!((ok.status, ok.text().as_str()), (200, "HELLO_INSIDE"));
+
+    for path in [
+      "/hello.txt%00.html", "/%00", "/sub/%00/index.html", "/..%00/outside.txt", "/hello.txt%00", "/..\\outside.txt", "/sub\\..\\..\\outside.txt", "/..%5coutside.txt", "/..%5Coutside.txt",
+      "/%2e%2e%5coutside.txt", "/sub/%2e%2e%5C%2e%2e%5Coutside.txt",
+    ] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 400, "path {path:?} must return 400");
+      assert!(!r.text().contains("OUTSIDE_SECRET") && !r.text().contains("HELLO_INSIDE"));
+    }
+
+    for path in ["/%252e%252e/outside.txt", "/%252e%252e%252foutside.txt", "/sub/%252e%252e/%252e%252e/outside.txt", "/%252e%252e%255coutside.txt"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert!(matches!(r.status, 400 | 403 | 404), "double-encoded {path:?} returned {}", r.status);
+      assert!(!r.text().contains("OUTSIDE_SECRET"));
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[cfg(unix)]
+  #[tokio::test]
+  async fn static_files_localfs_toctou_symlink_swap_never_leaks_outside_file() {
+    let tmp = TempDirGuard::new("cordis-static-toctou");
+    let root = tmp.path().join("root");
+    let outside = tmp.path().join("outside.txt");
+    write_files(tmp.path(), &[("outside.txt", b"OUTSIDE_SECRET_TOCTOU"), ("root/swap.txt", b"INSIDE_SAFE_PAYLOAD"), ("root/.safe-src", b"INSIDE_SAFE_PAYLOAD")]);
+    let root_url = url::Url::from_directory_path(&root).unwrap().to_string();
+
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+    let confined_ctx = ctx.intercept::<Fs>(FsIntercept::allow(root_url, FsPermissionSet::READ));
+    static_files::register(&confined_ctx, StaticConfig { root: root.to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_swapper = Arc::clone(&stop);
+    let (root_swap, safe_src) = (root.clone(), root.join(".safe-src"));
+    let swapper = std::thread::spawn(move || {
+      let (tmp_link, tmp_file, dst) = (root_swap.join(".tmp-link"), root_swap.join(".tmp-file"), root_swap.join("swap.txt"));
+      let (mut iter, mut swaps) = (0u64, 0u64);
+      while !stop_swapper.load(Ordering::Acquire) {
+        let ok = if iter.is_multiple_of(2) {
+          let _ = std::fs::remove_file(&tmp_link);
+          std::os::unix::fs::symlink(&outside, &tmp_link).is_ok() && std::fs::rename(&tmp_link, &dst).is_ok()
+        } else {
+          let _ = std::fs::remove_file(&tmp_file);
+          std::fs::hard_link(&safe_src, &tmp_file).is_ok() && std::fs::rename(&tmp_file, &dst).is_ok()
+        };
+        swaps += u64::from(ok);
+        iter = iter.wrapping_add(1);
+      }
+      swaps
+    });
+
+    let (mut saw_safe, mut saw_rejected) = (0usize, 0usize);
+    for _ in 0..8 {
+      let responses = join_all((0..120).map(|_| {
+        let srv = server.clone();
+        async move { send(&srv, TestRequest::get("/swap.txt")).await }
+      }))
+      .await;
+      for resp in responses {
+        let body = resp.text();
+        assert!(!body.contains("OUTSIDE_SECRET_TOCTOU"), "TOCTOU leak! status={}, body={body:?}", resp.status);
+        match resp.status {
+          200 => {
+            assert_eq!(body, "INSIDE_SAFE_PAYLOAD");
+            saw_safe += 1;
+          }
+          403 | 404 => saw_rejected += 1,
+          other => panic!("unexpected status {other} during TOCTOU symlink-swap test"),
+        }
+      }
+      if saw_safe > 0 && saw_rejected > 0 {
+        break;
+      }
+    }
+
+    stop.store(true, Ordering::Release);
+    let swaps = swapper.join().expect("swapper thread joined");
+    assert!(swaps > 0 && saw_safe > 0 && saw_rejected > 0, "swaps={swaps}, saw_safe={saw_safe}, saw_rejected={saw_rejected}");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_exclude_blocks_unnormalized_paths_fallbacks_index_precompressed_and_symlinks() {
+    let tmp = TempDirGuard::new("cordis-static-exclude");
+    let root = tmp.path().join("root");
+    write_files(
+      &root,
+      &[
+        ("secret.txt", b"ROOT_SECRET"),
+        ("secret.txt.gz", b"ROOT_SECRET_GZ"),
+        ("secret.txt.br", b"ROOT_SECRET_BR"),
+        ("nested/hidden.txt", b"NESTED_SECRET"),
+        ("docs/index.html", b"EXCLUDED_INDEX"),
+        ("docs/index.html.gz", b"EXCLUDED_INDEX_GZ"),
+        ("private.html", b"EXCLUDED_EXT_HTML"),
+        ("private.html.br", b"EXCLUDED_EXT_HTML_BR"),
+        ("public.txt", b"PUBLIC_PLAIN"),
+        ("public.txt.gz", b"EXCLUDED_PRECOMP_GZ"),
+        ("public.txt.br", b"EXCLUDED_PRECOMP_BR"),
+        ("onlycomp.txt.gz", b"ONLYCOMP_GZ_SECRET"),
+        ("onlycomp.txt.br", b"ONLYCOMP_BR_SECRET"),
+        ("secret_dir/index.html", b"SECRET_DIR_INDEX"),
+      ],
+    );
+    #[cfg(unix)]
+    {
+      std::os::unix::fs::symlink(root.join("secret.txt"), root.join("alias.txt")).unwrap();
+      std::os::unix::fs::symlink(root.join("secret_dir"), root.join("public_dir_link")).unwrap();
+    }
+
+    let (ctx, server, _m) = mount_static(&root, Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.index = vec!["index.html".into()];
+      c.extensions = vec!["html".into()];
+      c.precompressed = true;
+      c.redirect = false;
+      c.fallthrough = false;
+      c.exclude = vec!["secret.txt".into(), "nested/hidden.txt".into(), "docs/index.html".into(), "private.html".into(), "*.gz".into(), "*.br".into(), "secret_dir/**".into()];
+    })
+    .await;
+
+    let ok = send(&server, TestRequest::get("/public.txt")).await;
+    assert_eq!((ok.status, ok.text().as_str()), (200, "PUBLIC_PLAIN"));
+
+    for path in ["/secret.txt", "/./secret.txt", "//secret.txt", "/././secret.txt", "/secret.txt/", "/nested//hidden.txt", "/nested/./hidden.txt", "//nested//./hidden.txt"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 404, "path={path:?}");
+      assert!(!r.text().contains("SECRET"));
+    }
+    for enc in ["gzip", "br", "br, gzip"] {
+      for path in ["/secret.txt", "/./secret.txt", "//secret.txt"] {
+        let r = send(&server, TestRequest::get(path).header("accept-encoding", enc)).await;
+        assert_eq!(r.status, 404, "path={path:?} enc={enc:?}");
+        assert!(!r.text().contains("SECRET"));
+      }
+      let pub_r = send(&server, TestRequest::get("/public.txt").header("accept-encoding", enc)).await;
+      assert_eq!((pub_r.status, pub_r.header("content-encoding"), pub_r.text().as_str()), (200, None, "PUBLIC_PLAIN"));
+      let only = send(&server, TestRequest::get("/onlycomp.txt").header("accept-encoding", enc)).await;
+      assert_eq!(only.status, 404);
+      assert!(!only.text().contains("ONLYCOMP"));
+    }
+    for path in ["/docs", "/docs/", "/./docs/", "//docs/", "/private", "/./private", "//private"] {
+      let r = send(&server, TestRequest::get(path).header("accept-encoding", "gzip, br")).await;
+      assert_eq!(r.status, 404, "path={path:?}");
+      assert!(!r.text().contains("EXCLUDED_"));
+    }
+    #[cfg(unix)]
+    for path in ["/alias.txt", "/public_dir_link/"] {
+      let r = send(&server, TestRequest::get(path)).await;
+      assert_eq!(r.status, 404, "symlink path={path:?}");
+      assert!(!r.text().contains("SECRET"));
+    }
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_rejects_malformed_percent_encoding_and_lenient_decoder_preserves_literals() {
+    assert!(matches!(decode_percent_lenient("plain-ascii"), std::borrow::Cow::Borrowed("plain-ascii")));
+    assert!(matches!(decode_percent_lenient("bad%"), std::borrow::Cow::Borrowed("bad%")));
+    assert!(matches!(decode_percent_lenient("bad%2"), std::borrow::Cow::Borrowed("bad%2")));
+    assert!(matches!(decode_percent_lenient("bad%ZZ"), std::borrow::Cow::Borrowed("bad%ZZ")));
+    for (input, expected) in [("hello%20world", "hello world"), ("a+b%20c&d=e", "a+b c&d=e"), ("caf%C3%A9%20%f0%9f%9a%80", "café 🚀"), ("bad%2gok%21", "bad%2gok!"), ("raw%FFend", "raw\u{FFFD}end")]
+    {
+      assert_eq!(decode_percent_lenient(input), expected);
+    }
+
+    let tmp = TempDirGuard::new("cordis-percent-test");
+    write_files(tmp.path(), &[("hello world.txt", b"valid-percent")]);
+    let ctx = Context::new();
+    let fs = Fs::new();
+    let _mount = fs.mount("file:///", Arc::new(LocalFs::new())).unwrap();
+    ctx.provide(Arc::new(fs)).unwrap();
+    let server = start_server(&ctx, ServerConfig::default()).await;
+
+    let handle = static_files::register(&ctx, StaticConfig { root: tmp.path().to_string_lossy().into_owned(), fallthrough: false, ..StaticConfig::default() }).unwrap();
+    let ok = send(&server, TestRequest::get("/hello%20world.txt")).await;
+    assert_eq!((ok.status(), ok.body()), (200, &b"valid-percent"[..]));
+    for bad in ["/%2", "/%ZZ", "/hello%2gworld.txt", "/%FF"] {
+      assert_eq!(send(&server, TestRequest::get(bad)).await.status(), 400, "bad={bad}");
+    }
+
+    handle.dispose();
+    static_files::register(&ctx, StaticConfig { root: tmp.path().to_string_lossy().into_owned(), fallthrough: true, ..StaticConfig::default() }).unwrap();
+    server
+      .get_async(&ctx, "/*rest", |_, res| async move {
+        res.text("fell-through");
+        Ok(())
+      })
+      .unwrap();
+
+    let ft = send(&server, TestRequest::get("/%FF")).await;
+    assert_eq!((ft.status(), ft.text().as_str()), (200, "fell-through"));
+    assert_eq!(send(&server, TestRequest::get("/%ZZ")).await.status(), 400);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn static_files_precompressed_respects_q_values_and_q_zero() {
+    let app = StaticApp::with_opts(
+      "cordis-static-qval",
+      &[("app.js", b"RAW_JS"), ("app.js.br", b"BR_JS"), ("app.js.gz", b"GZ_JS"), ("only_br.js", b"RAW_ONLY_BR"), ("only_br.js.br", b"BR_ONLY")],
+      Arc::new(LocalFs::new()),
+      no_comp(),
+      |c| {
+        c.precompressed = true;
+        c.fallthrough = false;
+      },
+    )
+    .await;
+
+    for (path, ae, expected_enc, expected_body) in [
+      ("/app.js", "br;q=0, gzip;q=1", Some("gzip"), &b"GZ_JS"[..]),
+      ("/app.js", "br;q=0, gzip;q=0", None, b"RAW_JS"),
+      ("/app.js", "br;q=0.5, gzip;q=1", Some("gzip"), b"GZ_JS"),
+      ("/only_br.js", "br;q=0.5, gzip;q=1", Some("br"), b"BR_ONLY"),
+    ] {
+      let r = send(&app.server, TestRequest::get(path).header("accept-encoding", ae)).await;
+      assert_eq!((r.status, r.header("content-encoding").as_deref(), r.body()), (200, expected_enc, expected_body), "path={path} ae={ae}");
+    }
+
+    app.dispose().await;
+  }
+
+  #[tokio::test]
+  async fn static_files_spa_fallback_probes_index_for_directory_without_trailing_slash() {
+    let tmp = TempDirGuard::new("cordis-static-spa-dir");
+    write_files(tmp.path(), &[("index.html", b"<h1>root-spa</h1>"), ("app/index.html", b"<h1>app-spa</h1>")]);
+    std::fs::create_dir_all(tmp.path().join("empty")).unwrap();
+
+    for (spa, paths, expected_status, expected_body) in
+      [("/app", &["/app/missing", "/other/missing"][..], 200, &b"<h1>app-spa</h1>"[..]), ("", &["/app/missing"][..], 200, b"<h1>root-spa</h1>"), ("/empty", &["/app/missing"][..], 404, b"")]
+    {
+      let (ctx, server, _m) = mount_static(tmp.path(), Arc::new(LocalFs::new()), no_comp(), |c| {
+        c.index = vec!["index.html".into()];
+        c.spa_fallback = Some(spa.into());
+        c.fallthrough = false;
+      })
+      .await;
+      for &path in paths {
+        let r = send(&server, TestRequest::get(path)).await;
+        assert_eq!(r.status, expected_status, "spa={spa:?} path={path}");
+        if expected_status == 200 {
+          assert_eq!(r.body(), expected_body);
+        }
+      }
+      ctx.fiber().dispose().await.unwrap();
+    }
+  }
+
+  #[tokio::test]
+  async fn static_files_precompressed_304_emits_vary_and_encoding_scoped_etags() {
+    let tmp = TempDirGuard::new("cordis-static-precomp-304");
+    let dir = tmp.path();
+    write_files(dir, &[("app.js", b"raw-bytes!"), ("app.js.br", b"br--bytes!"), ("app.js.gz", b"gz--bytes!"), ("plain.txt", b"plain-only")]);
+    let fixed_mtime = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000);
+    for name in ["app.js", "app.js.br", "app.js.gz"] {
+      std::fs::File::options().write(true).open(dir.join(name)).unwrap().set_modified(fixed_mtime).unwrap();
+    }
+
+    let (ctx, server, _m) = mount_static(dir, Arc::new(LocalFs::new()), no_comp(), |c| {
+      c.precompressed = true;
+      c.fallthrough = false;
+    })
+    .await;
+
+    let br200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br")).await;
+    assert_eq!((br200.status, br200.body(), br200.header("content-encoding").as_deref(), br200.header("vary").as_deref()), (200, &b"br--bytes!"[..], Some("br"), Some("Accept-Encoding")));
+    let br_etag = br200.header("etag").unwrap();
+    assert!(br_etag.ends_with("-br\""), "br_etag={br_etag}");
+
+    let br304 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", &br_etag)).await;
+    assert_eq!(
+      (br304.status, br304.body().is_empty(), br304.header("content-encoding").as_deref(), br304.header("vary").as_deref(), br304.header("etag").as_deref()),
+      (304, true, Some("br"), Some("Accept-Encoding"), Some(br_etag.as_str()))
+    );
+
+    let br206 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("range", "bytes=0-3")).await;
+    assert_eq!((br206.status, br206.body(), br206.header("content-encoding").as_deref(), br206.header("vary").as_deref()), (206, &b"br--"[..], Some("br"), Some("Accept-Encoding")));
+
+    let raw200 = send(&server, TestRequest::get("/app.js")).await;
+    assert_eq!((raw200.status, raw200.body(), raw200.header("content-encoding"), raw200.header("vary").as_deref()), (200, &b"raw-bytes!"[..], None, Some("Accept-Encoding")));
+    let raw_etag = raw200.header("etag").unwrap();
+    assert_ne!(raw_etag, br_etag);
+
+    let raw304 = send(&server, TestRequest::get("/app.js").header("if-none-match", &raw_etag)).await;
+    assert_eq!((raw304.status, raw304.header("content-encoding"), raw304.header("vary").as_deref()), (304, None, Some("Accept-Encoding")));
+
+    let cross = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", &raw_etag)).await;
+    assert_eq!((cross.status, cross.header("content-encoding").as_deref(), cross.body()), (200, Some("br"), &b"br--bytes!"[..]));
+
+    let gz200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "gzip")).await;
+    let gz_etag = gz200.header("etag").unwrap();
+    assert!(gz200.status == 200 && gz_etag.ends_with("-gzip\"") && gz_etag != br_etag && gz_etag != raw_etag);
+
+    let plain200 = send(&server, TestRequest::get("/plain.txt")).await;
+    assert_eq!((plain200.status, plain200.header("vary").as_deref()), (200, Some("Accept-Encoding")));
+    let plain304 = send(&server, TestRequest::get("/plain.txt").header("if-none-match", plain200.header("etag").unwrap())).await;
+    assert_eq!((plain304.status, plain304.header("vary").as_deref()), (304, Some("Accept-Encoding")));
+    ctx.fiber().dispose().await.unwrap();
+
+    for custom_vary in ["Accept-Encoding", "*"] {
+      let (ctx, server, _m) = mount_static(dir, Arc::new(LocalFs::new()), no_comp(), |c| {
+        c.precompressed = true;
+        c.fallthrough = false;
+        c.headers.insert("vary".into(), custom_vary.into());
+      })
+      .await;
+      let r200 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br")).await;
+      assert_eq!((r200.status, r200.header("vary").as_deref()), (200, Some(custom_vary)));
+      let r304 = send(&server, TestRequest::get("/app.js").header("accept-encoding", "br").header("if-none-match", r200.header("etag").unwrap())).await;
+      assert_eq!((r304.status, r304.header("vary").as_deref()), (304, Some(custom_vary)));
+      ctx.fiber().dispose().await.unwrap();
+    }
   }
 }

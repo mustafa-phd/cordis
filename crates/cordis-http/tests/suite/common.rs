@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use std::collections::HashMap;
 use std::future::Future;
 use std::io;
@@ -159,6 +161,44 @@ impl Drop for TestServer {
 
 pub async fn closed_ephemeral_port() -> u16 {
   TcpListener::bind("127.0.0.1:0").await.unwrap().local_addr().unwrap().port()
+}
+
+pub fn http_ok_response(body: &[u8], keep_alive: bool) -> Vec<u8> {
+  let conn = if keep_alive { "keep-alive" } else { "close" };
+  let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n", body.len()).into_bytes();
+  out.extend_from_slice(body);
+  out
+}
+
+pub fn http_ok_typed(content_type: &str, body: &[u8], keep_alive: bool) -> Vec<u8> {
+  let conn = if keep_alive { "keep-alive" } else { "close" };
+  let mut out = format!("HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: {conn}\r\n\r\n", body.len()).into_bytes();
+  out.extend_from_slice(body);
+  out
+}
+
+pub fn http_ok_plain(body: &[u8]) -> Vec<u8> {
+  let mut out = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n", body.len()).into_bytes();
+  out.extend_from_slice(body);
+  out
+}
+
+pub async fn write_http_ok(sock: &mut TcpStream, body: &[u8], keep_alive: bool) -> io::Result<()> {
+  sock.write_all(&http_ok_response(body, keep_alive)).await
+}
+
+pub async fn write_http_ok_plain(sock: &mut TcpStream, body: &[u8]) -> io::Result<()> {
+  sock.write_all(&http_ok_plain(body)).await
+}
+
+pub async fn spawn_ok_server(body: &'static [u8]) -> TestServer {
+  spawn_raw_server(move |mut sock| async move {
+    let mut leftover = Vec::new();
+    if read_http_request(&mut sock, &mut leftover).await.is_some() {
+      let _ = write_http_ok(&mut sock, body, false).await;
+    }
+  })
+  .await
 }
 
 #[cfg(feature = "tls")]
