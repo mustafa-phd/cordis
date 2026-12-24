@@ -2,18 +2,20 @@ mod routing_and_core {
   use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
   use std::sync::{Arc, Mutex};
 
-  use crate::common::{TestRequest, hdrs, in_mem, inject_get, inject_req, send, send_get, send_raw, start_server, text_route};
+  use crate::common::{
+    TestRequest, all_sync, dispose, get_sync, hdrs, in_mem, inject_get, inject_req, no_comp_cfg, observe_errors, on_cascade, on_route_check, post_sync, send, send_get, send_get_hdr, send_post,
+    send_raw, start_default, start_no_comp, start_server, start_with, text_route, wasm_typed,
+  };
   use cordis_core::Context;
   use cordis_server::http::{format_http_date, is_fresh};
   use cordis_server::{
-    BodyLimit, CompressionConfig, ErrorFormat, Headers, HttpError, HttpRequestEnvelope, HttpResponseData, HttpResponseEnvelope, Request, RouteHooks, RouteOptions, RoutePatternDescriptor, Server,
-    ServerConfig, ServerError, ServerErrorEvent, ServerIntercept, ServerRequestEvent, ServerRouteCheckEvent, ServerRouteRequestEvent, async_handler, async_middleware,
+    BodyLimit, ErrorFormat, Headers, HttpError, HttpResponseData, HttpResponseEnvelope, Request, RouteHooks, RouteOptions, RoutePatternDescriptor, Server, ServerConfig, ServerError, ServerErrorEvent,
+    ServerIntercept, ServerRequestEvent, ServerRouteRequestEvent, async_handler, async_middleware,
   };
 
   #[tokio::test]
   async fn routing_params_wildcards_chaining_disposal_intercept_and_tcp_roundtrip() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
 
     server
       .get(
@@ -26,32 +28,26 @@ mod routing_and_core {
         RouteOptions::new(),
       )
       .unwrap();
-    let route = server
-      .get_async(&ctx, "/users/:id", |req, res| async move {
-        let id = req.params().get("id").unwrap_or_default().to_owned();
-        assert!(req.params().get("missing").is_none());
-        let q = req.query().iter().find(|(k, _)| k == "tab").map(|(_, v)| v.as_str()).unwrap_or("none");
-        res.text(format!("user={id};tab={q}"));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/files/*rest", |req, res| async move {
-        assert!(req.params().get("other").is_none());
-        res.text(req.params().get("rest").unwrap_or_default());
-        Ok(())
-      })
-      .unwrap();
+    let route = get_sync(&server, &ctx, "/users/:id", |req, res| {
+      let id = req.params().get("id").unwrap_or_default().to_owned();
+      assert!(req.params().get("missing").is_none());
+      let q = req.query().iter().find(|(k, _)| k == "tab").map(|(_, v)| v.as_str()).unwrap_or("none");
+      res.text(format!("user={id};tab={q}"));
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/files/*rest", |req, res| {
+      assert!(req.params().get("other").is_none());
+      res.text(req.params().get("rest").unwrap_or_default());
+      Ok(())
+    });
     text_route(&server, &ctx, "GET", "/ping", "pong");
-    server.get_async(&ctx, "/err", |_, _| async move { Err(HttpError::new(409, Some("conflict")).into()) }).unwrap();
+    get_sync(&server, &ctx, "/err", |_, _| Err(HttpError::new(409, Some("conflict")).into()));
 
     let v1_ctx = ctx.intercept::<Server>(ServerIntercept { path: Some("/api".into()) }).intercept::<Server>(ServerIntercept { path: Some("/v1/".into()) });
-    server
-      .get_async(&v1_ctx, "/items/:id", |req, res| async move {
-        res.text(format!("item:{}", req.params().get("id").unwrap_or_default()));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &v1_ctx, "/items/:id", |req, res| {
+      res.text(format!("item:{}", req.params().get("id").unwrap_or_default()));
+      Ok(())
+    });
 
     let desc = server.routes().into_iter().find(|r| matches!(&r.pattern, RoutePatternDescriptor::Pattern { full_pattern, .. } if full_pattern == "/api/v1/items/:id")).unwrap();
     let RoutePatternDescriptor::Pattern { prefix, pattern, full_pattern } = desc.pattern;
@@ -75,27 +71,16 @@ mod routing_and_core {
 
     route.dispose();
     assert_eq!(send_get(&server, "/users/1").await.status, 404);
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn wasm_routes_and_graceful_closing_503() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
 
-    server
-      .register_typed_wasm_route(
-        &ctx,
-        "GET",
-        "/wasm-typed/:id",
-        Arc::new(|env: HttpRequestEnvelope| {
-          Box::pin(async move {
-            Ok(HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("x-wasm".into(), "typed".into())], body: env.params.get("id").cloned().unwrap_or_default().into_bytes() })
-          })
-        }),
-        RouteOptions::new(),
-      )
-      .unwrap();
+    wasm_typed(&server, &ctx, "GET", "/wasm-typed/:id", |env| {
+      Ok(HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![("x-wasm".into(), "typed".into())], body: env.params.get("id").cloned().unwrap_or_default().into_bytes() })
+    });
     server
       .register_wasm_route(
         &ctx,
@@ -103,7 +88,7 @@ mod routing_and_core {
         "/wasm-bin",
         Arc::new(|raw| {
           Box::pin(async move {
-            let req = HttpRequestEnvelope::from_postcard(&raw)?;
+            let req = cordis_server::HttpRequestEnvelope::from_postcard(&raw)?;
             HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: req.body }.to_postcard().map_err(ServerError::from)
           })
         }),
@@ -113,7 +98,7 @@ mod routing_and_core {
 
     let wt = send_get(&server, "/wasm-typed/hello").await;
     assert_eq!((wt.status, wt.header("x-wasm").as_deref(), wt.body.as_slice()), (200, Some("typed"), &b"hello"[..]));
-    let wb = send(&server, TestRequest::post("/wasm-bin").body(b"binary-echo".to_vec())).await;
+    let wb = send_post(&server, "/wasm-bin", b"binary-echo".to_vec()).await;
     assert_eq!((wb.status, wb.body.as_slice()), (200, &b"binary-echo"[..]));
 
     let (started, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
@@ -152,13 +137,12 @@ mod routing_and_core {
     release.notify_one();
     assert_eq!(hold_task.await.unwrap().status, 200);
     close_task.await.unwrap();
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn method_not_allowed_405_with_allow_header_cors_and_acl_hiding() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { error_format: ErrorFormat::ProblemDetails, ..ServerConfig::default() }).await;
+    let (ctx, server) = start_with(|c| c.error_format = ErrorFormat::ProblemDetails).await;
 
     #[cfg(feature = "cors")]
     {
@@ -181,30 +165,22 @@ mod routing_and_core {
 
     text_route(&server, &ctx, "GET", "/items", "list");
     text_route(&server, &ctx, "GET", "/multi", "get");
-    server
-      .post_async(&ctx, "/multi", |_, res| async move {
-        res.status(201).text("post");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .all_async(&ctx, "/any", |_, res| async move {
-        res.text("any");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/items/:id", |req, res| async move {
-        res.text(format!("get:{}", req.param("id").unwrap_or_default()));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .post_async(&ctx, "/items/:id", |req, res| async move {
-        res.text(format!("post:{}", req.param("id").unwrap_or_default()));
-        Ok(())
-      })
-      .unwrap();
+    post_sync(&server, &ctx, "/multi", |_, res| {
+      res.status(201).text("post");
+      Ok(())
+    });
+    all_sync(&server, &ctx, "/any", |_, res| {
+      res.text("any");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/items/:id", |req, res| {
+      res.text(format!("get:{}", req.param("id").unwrap_or_default()));
+      Ok(())
+    });
+    post_sync(&server, &ctx, "/items/:id", |req, res| {
+      res.text(format!("post:{}", req.param("id").unwrap_or_default()));
+      Ok(())
+    });
 
     for method in ["POST", "PUT", "DELETE"] {
       let r = send(&server, TestRequest::new(method, "/items")).await;
@@ -216,7 +192,7 @@ mod routing_and_core {
     let nf = send(&server, TestRequest::post("/unknown")).await;
     assert_eq!((nf.status, nf.header("allow")), (404, None));
 
-    let r_get = send(&server, TestRequest::get("/items/9").header("origin", "https://app.example")).await;
+    let r_get = send_get_hdr(&server, "/items/9", "origin", "https://app.example").await;
     assert_eq!((r_get.status(), r_get.text().as_str()), (200, "get:9"));
     assert_eq!(send(&server, TestRequest::head("/items/9")).await.status(), 200);
     let r_del = send(&server, TestRequest::delete("/items/9")).await;
@@ -235,17 +211,16 @@ mod routing_and_core {
     #[cfg(feature = "acl")]
     {
       use cordis_server::acl::{self, AclConfig, AllowedHosts};
-      let acl_ctx = Context::new();
-      let acl_server = start_server(&acl_ctx, ServerConfig::default()).await;
+      let (acl_ctx, acl_server) = start_default().await;
       acl::register(&acl_ctx, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["allowed.example".into()])), deny_hosts: vec![] }).unwrap();
       text_route(&acl_server, &acl_ctx, "GET", "/private", "ok");
       let blocked = send(&acl_server, TestRequest::post("/private").header("host", "evil.example")).await;
       assert_eq!((blocked.status, blocked.header("allow")), (404, None));
       let allowed = send(&acl_server, TestRequest::post("/private").header("host", "allowed.example")).await;
       assert_eq!((allowed.status, allowed.header("allow").as_deref()), (405, Some("GET, HEAD")));
-      acl_ctx.fiber().dispose().await.unwrap();
+      dispose(&acl_ctx).await;
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -254,35 +229,21 @@ mod routing_and_core {
     let ctx = Context::new();
     let saw_error_event = Arc::new(AtomicBool::new(false));
     let flag = Arc::clone(&saw_error_event);
-    ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        move |p, next| {
-          let flag = Arc::clone(&flag);
-          Box::pin(async move {
-            if matches!(p.error, ServerError::Http(ref e) if e.status == 408) {
-              flag.store(true, Ordering::SeqCst);
-            }
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
-    ctx
-      .events()
-      .on_cascade_async::<ServerRequestEvent, _>(
-        |p, next| {
-          Box::pin(async move {
-            if p.req.header("x-slow-mw").is_some() {
-              futures_util::future::pending::<()>().await;
-            }
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    on_cascade::<ServerErrorEvent, _, _>(&ctx, move |p, next| {
+      let flag = Arc::clone(&flag);
+      async move {
+        if matches!(p.error, ServerError::Http(ref e) if e.status == 408) {
+          flag.store(true, Ordering::SeqCst);
+        }
+        next().await
+      }
+    });
+    on_cascade::<ServerRequestEvent, _, _>(&ctx, |p, next| async move {
+      if p.req.header("x-slow-mw").is_some() {
+        futures_util::future::pending::<()>().await;
+      }
+      next().await
+    });
 
     let server = start_server(&ctx, ServerConfig { request_timeout_ms: 40, error_format: ErrorFormat::ProblemDetails, ..ServerConfig::default() }).await;
     for (path, opts) in [("/default-slow", RouteOptions::new()), ("/tight", RouteOptions::new().with_timeout_ms(15))] {
@@ -325,7 +286,7 @@ mod routing_and_core {
       let r = task.await.unwrap();
       assert_eq!((r.status, r.text().as_str()), (200, expected));
     }
-    assert_eq!(send(&server, TestRequest::get("/unlimited").header("x-slow-mw", "1")).await.status, 408);
+    assert_eq!(send_get_hdr(&server, "/unlimited", "x-slow-mw", "1").await.status, 408);
 
     let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
     let (http_u, url_u) = (http.clone(), format!("{}/unlimited", server.public_url()));
@@ -336,13 +297,12 @@ mod routing_and_core {
     let live_ok = live_task.await.unwrap();
     assert_eq!((live_ok.status, live_ok.text().await.unwrap().as_str()), (200, "unlimited-ok"));
     assert_eq!(http.get(format!("{}/default-slow", server.public_url())).send().await.unwrap().status, 408);
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn prefix_scoped_fallbacks_cascading_hooks_disposal_and_wasm() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     server.get(&ctx, "/fallthrough", Arc::new(|_, _, next| Box::pin(async move { next().await })), RouteOptions::new()).unwrap();
     text_route(&server, &ctx, "GET", "/api/only-get", "ok");
 
@@ -383,7 +343,7 @@ mod routing_and_core {
       .unwrap();
     let _wasm_fb = server
       .group(&ctx, "/wasm-scope")
-      .fallback_typed_wasm(Arc::new(|env: HttpRequestEnvelope| {
+      .fallback_typed_wasm(Arc::new(|env: cordis_server::HttpRequestEnvelope| {
         Box::pin(async move {
           Ok(HttpResponseEnvelope { status: 404, status_text: "Not Found".into(), headers: vec![("x-wasm-fb".into(), "1".into())], body: format!("wasm-fb:{}", env.path).into_bytes() })
         })
@@ -413,7 +373,7 @@ mod routing_and_core {
     let http = cordis_http::Http::register(&ctx, Default::default()).unwrap();
     let live = http.get(format!("{}/api/live-miss", server.public_url())).send().await.unwrap();
     assert_eq!((live.status, live.text().await.unwrap().as_str()), (404, "api-fb:/api/live-miss"));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -481,19 +441,16 @@ mod routing_and_core {
       assert_eq!(cordis_server::static_files::mime_type_for_path(path), expected);
     }
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
-    server
-      .get_async(&ctx, "/headers", |req, res| async move {
-        assert!(std::ptr::eq(req.headers(), req.headers()));
-        res
-          .append_header("set-cookie", "first=1; Path=/")
-          .append_header("set-cookie", "second=2; HttpOnly")
-          .set_header("x-sanitized", "safe\r\nX-Injected: pwned\0-end")
-          .text(req.headers().get_all("x-multi").join("|"));
-        Ok(())
-      })
-      .unwrap();
+    let (ctx, server) = start_default().await;
+    get_sync(&server, &ctx, "/headers", |req, res| {
+      assert!(std::ptr::eq(req.headers(), req.headers()));
+      res
+        .append_header("set-cookie", "first=1; Path=/")
+        .append_header("set-cookie", "second=2; HttpOnly")
+        .set_header("x-sanitized", "safe\r\nX-Injected: pwned\0-end")
+        .text(req.headers().get_all("x-multi").join("|"));
+      Ok(())
+    });
     let raw = send_raw(&server, b"GET /headers HTTP/1.1\r\nHost: localhost\r\nX-Multi: alpha\r\nX-Multi: beta\r\nConnection: close\r\n\r\n").await;
     let text = String::from_utf8_lossy(&raw);
     let (head, body) = text.split_once("\r\n\r\n").unwrap();
@@ -510,8 +467,7 @@ mod routing_and_core {
 
   #[tokio::test]
   async fn dynamic_route_and_prefix_unregistration_preserves_order() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     let step = |label: &'static str, terminal: bool| {
       async_middleware(move |_, res, next| async move {
         res.append_header("x-trace", label);
@@ -565,13 +521,12 @@ mod routing_and_core {
     }
     let resp = send_get(&server, "/api/v1/test").await;
     assert_eq!((resp.status(), resp.headers().get_all("x-trace").is_empty()), (404, true));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn request_target_validation_and_live_payload_fast_path() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let (ctx, server) = start_no_comp().await;
 
     server
       .get_async(&ctx, "/static/ping", |req, res| async move {
@@ -592,20 +547,16 @@ mod routing_and_core {
         Ok(())
       })
       .unwrap();
-    server
-      .get_async(&ctx, "/users/:id/files/*path", |req, res| async move {
-        let (id, path) = (req.param("id").unwrap_or_default(), req.param("path").unwrap_or_default());
-        assert_eq!(path, req.params().wildcard.as_deref().unwrap_or_default());
-        res.text(format!("{id}|{path}"));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .all_async(&ctx, "/*rest", |req, res| async move {
-        res.text(format!("{}|{}|{}", req.method(), req.path(), req.url()));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/users/:id/files/*path", |req, res| {
+      let (id, path) = (req.param("id").unwrap_or_default(), req.param("path").unwrap_or_default());
+      assert_eq!(path, req.params().wildcard.as_deref().unwrap_or_default());
+      res.text(format!("{id}|{path}"));
+      Ok(())
+    });
+    all_sync(&server, &ctx, "/*rest", |req, res| {
+      res.text(format!("{}|{}|{}", req.method(), req.path(), req.url()));
+      Ok(())
+    });
 
     for (method, target) in [
       ("GET", ""),
@@ -636,25 +587,26 @@ mod routing_and_core {
     assert_ne!(inject_req(&server, "OPTIONS", "*", &[], b"").await.0, 400);
 
     assert_eq!(send_get(&server, "/static/ping").await.body(), b"pong");
-    assert!(send(&server, TestRequest::post("/echo").body(b"".as_slice())).await.body().is_empty());
-    assert_eq!(send(&server, TestRequest::post("/echo").body(b"hello-fast-path".as_slice())).await.body(), b"hello-fast-path");
-    assert_eq!(send(&server, TestRequest::post("/limited").body(b"123456789".as_slice())).await.status, 413);
+    assert!(send_post(&server, "/echo", b"").await.body().is_empty());
+    assert_eq!(send_post(&server, "/echo", b"hello-fast-path").await.body(), b"hello-fast-path");
+    assert_eq!(send_post(&server, "/limited", b"123456789").await.status, 413);
     assert_eq!(send_get(&server, "/users/alice%20smith/files/a//b%20c/d.txt").await.body(), b"alice smith|a/b c/d.txt");
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn hot_path_zero_hooks_vs_hooked_events_and_timeout_enforcement() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), request_timeout_ms: 60, ..ServerConfig::default() }).await;
-    server
-      .get_async(&ctx, "/health", |req, res| async move {
-        let peer = req.remote_addr().unwrap_or("none");
-        assert_eq!(req.remote_addr().unwrap_or("none"), peer);
-        res.text(format!("{}|{}|{}", req.path(), req.url(), peer));
-        Ok(())
-      })
-      .unwrap();
+    let (ctx, server) = start_with(|c| {
+      c.compression = cordis_server::CompressionConfig::disabled();
+      c.request_timeout_ms = 60;
+    })
+    .await;
+    get_sync(&server, &ctx, "/health", |req, res| {
+      let peer = req.remote_addr().unwrap_or("none");
+      assert_eq!(req.remote_addr().unwrap_or("none"), peer);
+      res.text(format!("{}|{}|{}", req.path(), req.url(), peer));
+      Ok(())
+    });
     for (path, opts) in [("/slow-default", RouteOptions::new()), ("/slow-override", RouteOptions::new().with_timeout_ms(25))] {
       server
         .on_with_options(&ctx, "GET", path, opts, |_, _| async move {
@@ -664,61 +616,47 @@ mod routing_and_core {
         .unwrap();
     }
 
-    let r1 = send(&server, TestRequest::get("/health").header("x-request-id", "rid-fast-1")).await;
+    let r1 = send_get_hdr(&server, "/health", "x-request-id", "rid-fast-1").await;
     assert_eq!((r1.status, r1.header("x-request-id").as_deref(), r1.text().as_str()), (200, Some("rid-fast-1"), "/health|/health|127.0.0.1"));
     assert_eq!(send_get(&server, "/health?k=v&n=2").await.text(), "/health|/health?k=v&n=2|127.0.0.1");
     for slow in ["/slow-default", "/slow-override"] {
       assert_eq!(inject_get(&server, slow).await.0, 408);
     }
 
-    let (ctx0, srv0) = in_mem(ServerConfig { request_timeout_ms: 0, compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+    let (ctx0, srv0) = in_mem(ServerConfig { request_timeout_ms: 0, ..no_comp_cfg() });
     text_route(&srv0, &ctx0, "GET", "/ping", "ok");
     assert_eq!(inject_get(&srv0, "/ping").await.0, 200);
-    ctx0.fiber().dispose().await.unwrap();
+    dispose(&ctx0).await;
 
     let hits = Arc::new(AtomicUsize::new(0));
     let h_req = Arc::clone(&hits);
-    let d_req = ctx
-      .events()
-      .on_cascade_async::<ServerRequestEvent, _>(
-        move |p, next| {
-          let h_req = Arc::clone(&h_req);
-          Box::pin(async move {
-            h_req.fetch_add(1, Ordering::Relaxed);
-            if p.req.header("x-short-circuit").as_deref() == Some("1") {
-              p.res.status(202).text("short-circuited");
-              return Ok(Ok(()));
-            }
-            if p.req.header("x-hang-req-hook").as_deref() == Some("1") {
-              std::future::pending::<()>().await;
-            }
-            p.res.set_header("x-req-hook", "ran");
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
-    let d_check = ctx.events().on::<ServerRouteCheckEvent, _>(|p| Ok((p.req.header("x-skip-route").as_deref() == Some("1")).then_some(true)), Default::default()).unwrap();
-    let d_route = ctx
-      .events()
-      .on_cascade_async::<ServerRouteRequestEvent, _>(
-        |p, next| {
-          Box::pin(async move {
-            p.res.set_header("x-route-hook", "ran");
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    let d_req = on_cascade::<ServerRequestEvent, _, _>(&ctx, move |p, next| {
+      let h_req = Arc::clone(&h_req);
+      async move {
+        h_req.fetch_add(1, Ordering::Relaxed);
+        if p.req.header("x-short-circuit").as_deref() == Some("1") {
+          p.res.status(202).text("short-circuited");
+          return Ok(Ok(()));
+        }
+        if p.req.header("x-hang-req-hook").as_deref() == Some("1") {
+          std::future::pending::<()>().await;
+        }
+        p.res.set_header("x-req-hook", "ran");
+        next().await
+      }
+    });
+    let d_check = on_route_check(&ctx, |p| Ok((p.req.header("x-skip-route").as_deref() == Some("1")).then_some(true)));
+    let d_route = on_cascade::<ServerRouteRequestEvent, _, _>(&ctx, |p, next| async move {
+      p.res.set_header("x-route-hook", "ran");
+      next().await
+    });
 
     let hooked = send_get(&server, "/health").await;
     assert_eq!((hooked.status, hooked.header("x-req-hook").as_deref(), hooked.header("x-route-hook").as_deref(), hits.load(Ordering::Relaxed)), (200, Some("ran"), Some("ran"), 1));
-    let sc = send(&server, TestRequest::get("/health").header("x-short-circuit", "1")).await;
+    let sc = send_get_hdr(&server, "/health", "x-short-circuit", "1").await;
     assert_eq!((sc.status, sc.text().as_str(), sc.header("x-route-hook")), (202, "short-circuited", None));
     assert_eq!(inject_req(&server, "GET", "/health", &[("x-hang-req-hook", "1")], b"").await.0, 408);
-    let skipped = send(&server, TestRequest::get("/health").header("x-skip-route", "1")).await;
+    let skipped = send_get_hdr(&server, "/health", "x-skip-route", "1").await;
     assert_eq!((skipped.status, skipped.header("x-route-hook")), (404, None));
 
     for d in [d_req, d_check, d_route] {
@@ -726,23 +664,20 @@ mod routing_and_core {
     }
     let after = send_get(&server, "/health").await;
     assert_eq!((after.status, after.header("x-req-hook"), after.header("x-route-hook")), (200, None, None));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn radix_colliding_params_wildcards_middleware_wasm_and_pruning() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
 
     for (pat, key, forbidden, prefix) in [("/users/:id/posts", "id", "userId", "posts"), ("/users/:userId/profile", "userId", "id", "profile")] {
-      server
-        .get_async(&ctx, pat, move |req, res| async move {
-          let p = req.params();
-          assert!(!p.named.contains_key(forbidden));
-          res.text(format!("{prefix}:{key}={}", p.named.get(key).cloned().unwrap_or_default()));
-          Ok(())
-        })
-        .unwrap();
+      get_sync(&server, &ctx, pat, move |req, res| {
+        let p = req.params();
+        assert!(!p.named.contains_key(forbidden));
+        res.text(format!("{prefix}:{key}={}", p.named.get(key).cloned().unwrap_or_default()));
+        Ok(())
+      });
     }
     assert_eq!((send_get(&server, "/users/alice/posts").await.text(), send_get(&server, "/users/bob/profile").await.text()), ("posts:id=alice".into(), "profile:userId=bob".into()));
 
@@ -757,13 +692,11 @@ mod routing_and_core {
         RouteOptions::new(),
       )
       .unwrap();
-    server
-      .get_async(&ctx, "/chain/:alpha/:beta", |req, res| async move {
-        assert!(req.param("first").is_none());
-        res.text(format!("{}/{}", req.param("alpha").unwrap_or_default(), req.param("beta").unwrap_or_default()));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/chain/:alpha/:beta", |req, res| {
+      assert!(req.param("first").is_none());
+      res.text(format!("{}/{}", req.param("alpha").unwrap_or_default(), req.param("beta").unwrap_or_default()));
+      Ok(())
+    });
     let rc = send_get(&server, "/chain/one/two").await;
     assert_eq!((rc.status, rc.header("x-mw-params").as_deref(), rc.text().as_str()), (200, Some("one:two"), "one/two"));
 
@@ -783,13 +716,11 @@ mod routing_and_core {
         )
         .unwrap();
     }
-    server
-      .get_async(&ctx, "/files/*", |req, res| async move {
-        assert!(req.params().named.is_empty());
-        res.text(req.params().wildcard.as_deref().unwrap_or_default());
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/files/*", |req, res| {
+      assert!(req.params().named.is_empty());
+      res.text(req.params().wildcard.as_deref().unwrap_or_default());
+      Ok(())
+    });
     let rwc = send_get(&server, "/files/docs/sub/a%20b.txt").await;
     assert_eq!(
       (rwc.status, rwc.header("x-wc-path").as_deref(), rwc.header("x-wc-rest").as_deref(), rwc.text().as_str()),
@@ -797,59 +728,42 @@ mod routing_and_core {
     );
 
     for (pat, key, prefix, forbidden) in [("/wasm/:id/a", "id", "a", None), ("/wasm/:userId/b", "userId", "b", Some("id"))] {
-      server
-        .register_typed_wasm_route(
-          &ctx,
-          "GET",
-          pat,
-          Arc::new(move |env: HttpRequestEnvelope| {
-            Box::pin(async move {
-              if let Some(f) = forbidden {
-                assert!(!env.params.contains_key(f));
-              }
-              Ok(HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: format!("{prefix}:{}", env.params.get(key).cloned().unwrap_or_default()).into_bytes() })
-            })
-          }),
-          RouteOptions::new(),
-        )
-        .unwrap();
+      wasm_typed(&server, &ctx, "GET", pat, move |env| {
+        if let Some(f) = forbidden {
+          assert!(!env.params.contains_key(f));
+        }
+        Ok(HttpResponseEnvelope { status: 200, status_text: "OK".into(), headers: vec![], body: format!("{prefix}:{}", env.params.get(key).cloned().unwrap_or_default()).into_bytes() })
+      });
     }
     assert_eq!((send_get(&server, "/wasm/42/a").await.text(), send_get(&server, "/wasm/99/b").await.text()), ("a:42".into(), "b:99".into()));
 
-    let old_p = server
-      .get_async(&ctx, "/reuse/:oldParam/leaf", |req, res| async move {
-        res.text(req.param("oldParam").unwrap_or_default());
-        Ok(())
-      })
-      .unwrap();
-    let old_w = server
-      .get_async(&ctx, "/reuse-wc/*oldWc", |req, res| async move {
-        res.text(req.param("oldWc").unwrap_or_default());
-        Ok(())
-      })
-      .unwrap();
+    let old_p = get_sync(&server, &ctx, "/reuse/:oldParam/leaf", |req, res| {
+      res.text(req.param("oldParam").unwrap_or_default());
+      Ok(())
+    });
+    let old_w = get_sync(&server, &ctx, "/reuse-wc/*oldWc", |req, res| {
+      res.text(req.param("oldWc").unwrap_or_default());
+      Ok(())
+    });
     assert_eq!(send_get(&server, "/reuse/v1/leaf").await.text(), "v1");
     old_p.dispose();
     old_w.dispose();
     assert_eq!((send_get(&server, "/reuse/v1/leaf").await.status, send_get(&server, "/reuse-wc/a/b").await.status), (404, 404));
 
     for (pat, key, forbidden) in [("/reuse/:newParam/leaf", "newParam", "oldParam"), ("/reuse-wc/*newWc", "newWc", "oldWc")] {
-      server
-        .get_async(&ctx, pat, move |req, res| async move {
-          assert!(req.param(forbidden).is_none());
-          res.text(req.param(key).unwrap_or_default());
-          Ok(())
-        })
-        .unwrap();
+      get_sync(&server, &ctx, pat, move |req, res| {
+        assert!(req.param(forbidden).is_none());
+        res.text(req.param(key).unwrap_or_default());
+        Ok(())
+      });
     }
     assert_eq!((send_get(&server, "/reuse/v2/leaf").await.text(), send_get(&server, "/reuse-wc/x/y").await.text()), ("v2".into(), "x/y".into()));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn route_group_register_typed_wasm_route_applies_prefix_hooks_options_and_params() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     let users = server
       .group(&ctx, "/api/v1")
       .with_options(RouteOptions::new().with_body_limit(BodyLimit::Bytes(32)))
@@ -871,7 +785,7 @@ mod routing_and_core {
       .register_typed_wasm_route(
         "POST",
         "/:userId/items/:itemId",
-        Arc::new(|env: HttpRequestEnvelope| {
+        Arc::new(|env: cordis_server::HttpRequestEnvelope| {
           Box::pin(async move {
             Ok(HttpResponseEnvelope {
               status: 201,
@@ -885,7 +799,7 @@ mod routing_and_core {
       )
       .unwrap();
 
-    let unauth = send(&server, TestRequest::post("/api/v1/users/u1/items/i2").body(b"hello".to_vec())).await;
+    let unauth = send_post(&server, "/api/v1/users/u1/items/i2", b"hello").await;
     assert_eq!((unauth.status, unauth.text().as_str(), unauth.header("x-group-on-send").as_deref()), (401, "unauthorized", Some("done")));
     let ok = send(&server, TestRequest::post("/api/v1/users/u1/items/i2").header("x-auth", "secret").body(b"hello".to_vec())).await;
     assert_eq!(
@@ -893,7 +807,7 @@ mod routing_and_core {
       (201, Some("ok"), Some("grouped"), Some("done"), "u1:i2:hello")
     );
     assert_eq!(send(&server, TestRequest::post("/api/v1/users/u1/items/i2").header("x-auth", "secret").body(vec![b'z'; 64])).await.status, 413);
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[derive(Debug, PartialEq, Eq)]
@@ -920,8 +834,7 @@ mod routing_and_core {
     assert_eq!(cloned.remove_ext::<NonCloneToken>().as_ref().map(|t| t.0.as_str()), Some("secret-tok"));
     assert!(!req.has_ext::<NonCloneToken>() && req.ext::<NonCloneToken>().is_none());
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     server
       .all(
         &ctx,
@@ -968,15 +881,13 @@ mod routing_and_core {
         RouteOptions::new(),
       )
       .unwrap();
-    server
-      .get_async(&ctx, "/live", |req, res| async move {
-        res.text(req.ext::<NonCloneToken>().unwrap().0.clone());
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/live", |req, res| {
+      res.text(req.ext::<NonCloneToken>().unwrap().0.clone());
+      Ok(())
+    });
     let live = send_get(&server, "/live").await;
     assert_eq!((live.status(), live.text().as_str()), (200, "tcp-token"));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -984,26 +895,12 @@ mod routing_and_core {
     for (format, expected_ct) in [(ErrorFormat::ProblemDetails, "application/problem+json"), (ErrorFormat::Legacy, "application/json")] {
       for expose in [false, true] {
         let ctx = Context::new();
-        let observed = Arc::new(Mutex::new(Vec::<String>::new()));
-        let obs = Arc::clone(&observed);
-        ctx
-          .events()
-          .on_cascade_async::<ServerErrorEvent, _>(
-            move |p, next| {
-              let obs = Arc::clone(&obs);
-              Box::pin(async move {
-                obs.lock().unwrap().push(p.error.to_string());
-                next().await
-              })
-            },
-            Default::default(),
-          )
-          .unwrap();
+        let (observed, _d) = observe_errors(&ctx);
         let server = start_server(&ctx, ServerConfig { error_format: format, expose_internal_errors: expose, ..ServerConfig::default() }).await;
-        server.get_async(&ctx, "/panic", |_, _| async move { panic!("secret-db-password") }).unwrap();
-        server.get_async(&ctx, "/internal", |_, _| async move { Err(ServerError::internal("db-dsn-secret")) }).unwrap();
-        server.get_async(&ctx, "/core", |_, _| async move { Err(ServerError::Core(cordis_core::CoreError::Custom("core-custom-secret".into()))) }).unwrap();
-        server.get_async(&ctx, "/http-err", |_, _| async move { Err(HttpError::new(418, Some("teapot-msg")).into()) }).unwrap();
+        get_sync(&server, &ctx, "/panic", |_, _| panic!("secret-db-password"));
+        get_sync(&server, &ctx, "/internal", |_, _| Err(ServerError::internal("db-dsn-secret")));
+        get_sync(&server, &ctx, "/core", |_, _| Err(ServerError::Core(cordis_core::CoreError::Custom("core-custom-secret".into()))));
+        get_sync(&server, &ctx, "/http-err", |_, _| Err(HttpError::new(418, Some("teapot-msg")).into()));
 
         for (path, secret) in [("/panic", "secret-db-password"), ("/internal", "db-dsn-secret"), ("/core", "core-custom-secret")] {
           let r = send_get(&server, path).await;
@@ -1022,33 +919,27 @@ mod routing_and_core {
         for secret in ["secret-db-password", "db-dsn-secret", "core-custom-secret"] {
           assert!(seen.iter().any(|m| m.contains(secret)));
         }
-        ctx.fiber().dispose().await.unwrap();
+        dispose(&ctx).await;
       }
     }
 
     let ctx = Context::new();
     let custom_seen = Arc::new(Mutex::new(None::<String>));
     let obs = Arc::clone(&custom_seen);
-    ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        move |p, _| {
-          let obs = Arc::clone(&obs);
-          Box::pin(async move {
-            *obs.lock().unwrap() = Some(p.error.to_string());
-            p.res.status(500).text("custom-handled");
-            Ok(Ok(()))
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    on_cascade::<ServerErrorEvent, _, _>(&ctx, move |p, _| {
+      let obs = Arc::clone(&obs);
+      async move {
+        *obs.lock().unwrap() = Some(p.error.to_string());
+        p.res.status(500).text("custom-handled");
+        Ok(Ok(()))
+      }
+    });
     let server = start_server(&ctx, ServerConfig::default()).await;
-    server.get_async(&ctx, "/panic", |_, _| async move { panic!("secret-db-password") }).unwrap();
+    get_sync(&server, &ctx, "/panic", |_, _| panic!("secret-db-password"));
     let resp = send_get(&server, "/panic").await;
     assert_eq!((resp.status(), resp.text().as_str()), (500, "custom-handled"));
     assert!(custom_seen.lock().unwrap().as_deref().is_some_and(|m| m.contains("secret-db-password")));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -1080,12 +971,10 @@ mod routing_and_core {
       })
       .collect();
     for j in 0..10usize {
-      let h = server
-        .get_async(&ctx, format!("/dyn/{j}/:id"), |_, res| async move {
-          res.text("ok");
-          Ok(())
-        })
-        .unwrap();
+      let h = get_sync(&server, &ctx, format!("/dyn/{j}/:id"), |_, res| {
+        res.text("ok");
+        Ok(())
+      });
       let (s, hdrs, _) = inject_req(&server, "POST", &format!("/dyn/{j}/99"), &[], b"").await;
       assert_eq!((s, hdrs.get("allow").as_deref()), (405, Some("GET, HEAD")));
       h.dispose();
@@ -1094,7 +983,7 @@ mod routing_and_core {
     for t in tasks {
       t.await.unwrap();
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -1105,21 +994,7 @@ mod routing_and_core {
 
     // 1. Passive ServerErrorEvent + on_send response inspection & header removal
     let ctx = Context::new();
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    let obs = Arc::clone(&seen);
-    ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        move |p, next| {
-          let obs = Arc::clone(&obs);
-          Box::pin(async move {
-            obs.lock().unwrap().push(p.error.to_string());
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    let (seen, _d) = observe_errors(&ctx);
     let server = start_server(&ctx, ServerConfig::default()).await;
     let g = server.group(&ctx, "");
     g.register_http_with_hooks(
@@ -1144,12 +1019,10 @@ mod routing_and_core {
       RouteHooks::new().on_send(|_, _| async { panic!("on-send-panic-boom") }),
     )
     .unwrap();
-    server
-      .get_async(&ctx, "/post-write-err", |_, res| async move {
-        res.status(200).set_header("content-length", "15").text("already-written");
-        Err(ServerError::internal("post-write-boom"))
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/post-write-err", |_, res| {
+      res.status(200).set_header("content-length", "15").text("already-written");
+      Err(ServerError::internal("post-write-boom"))
+    });
 
     let observed = Arc::new(Mutex::new(Vec::<(u16, Option<String>, bool, bool)>::new()));
     let obs_h = Arc::clone(&observed);
@@ -1185,23 +1058,15 @@ mod routing_and_core {
       (201, "created", Some("201"), Some("visible"), None)
     );
     assert_eq!(*observed.lock().unwrap(), vec![(201, Some("secret-42".into()), true, false)]);
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
 
     // 2. Active ServerErrorEvent hook writes custom 503 after pre-error writes
     let ctx2 = Context::new();
-    ctx2
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        |p, _| {
-          Box::pin(async move {
-            assert!(!p.res.is_finalized());
-            p.res.status(503).text("custom-error-fallback");
-            Ok(Ok(()))
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
+    on_cascade::<ServerErrorEvent, _, _>(&ctx2, |p, _| async move {
+      assert!(!p.res.is_finalized());
+      p.res.status(503).text("custom-error-fallback");
+      Ok(Ok(()))
+    });
     let srv2 = start_server(&ctx2, ServerConfig::default()).await;
     srv2
       .group(&ctx2, "")
@@ -1216,30 +1081,30 @@ mod routing_and_core {
         RouteHooks::new().on_send(|_, _| async { Err(ServerError::internal("on-send-boom")) }),
       )
       .unwrap();
-    srv2
-      .get_async(&ctx2, "/post-write-err", |_, res| async move {
-        res.status(200).text("already-written");
-        Err(ServerError::internal("post-write-boom"))
-      })
-      .unwrap();
+    get_sync(&srv2, &ctx2, "/post-write-err", |_, res| {
+      res.status(200).text("already-written");
+      Err(ServerError::internal("post-write-boom"))
+    });
     for path in ["/on-send-err", "/post-write-err"] {
       let r = send_get(&srv2, path).await;
       assert_eq!((r.status(), r.header("content-type").as_deref(), r.header("content-encoding"), r.text().as_str()), (503, Some("text/plain; charset=utf-8"), None, "custom-error-fallback"));
     }
-    ctx2.fiber().dispose().await.unwrap();
+    dispose(&ctx2).await;
   }
 }
 
 mod extractors_and_handlers {
   use std::sync::{Arc, Mutex};
 
-  use crate::common::{TestRequest, hdrs, send, send_get, start_server};
-  use cordis_core::Context;
+  #[cfg(any(feature = "cors", feature = "static-files"))]
+  use crate::common::inject_raw;
+  use crate::common::{TestRequest, dispose, get_sync, hdrs, inject_get_raw, on_cascade, post_sync, send, send_get, send_get_hdr, send_post, send_post_ct, start_default, start_no_comp, wasm_typed};
+  #[cfg(any(feature = "cors", feature = "static-files"))]
+  use cordis_server::ServerRequestEvent;
   use cordis_server::accept::negotiate_media_type;
   use cordis_server::cookie::{CookieOptions, SameSite, format_set_cookie};
   use cordis_server::{
-    BodyLimit, CompressionConfig, Headers, HttpError, HttpResponseData, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerConfig, ServerError, ServerErrorEvent,
-    ServerRequestEvent, async_handler, async_middleware,
+    BodyLimit, HttpError, HttpResponseData, HttpResponseEnvelope, POSTCARD_CONTENT_TYPE, Request, Response, RouteOptions, ServerError, ServerErrorEvent, async_handler, async_middleware,
   };
   use serde::{Deserialize, Serialize};
   use serde_json::{Value, json};
@@ -1299,8 +1164,7 @@ mod extractors_and_handlers {
       opt: Option<u16>,
     }
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
 
     server
       .post_async(&ctx, "/json", |req, res| async move {
@@ -1328,71 +1192,54 @@ mod extractors_and_handlers {
         Ok(())
       })
       .unwrap();
-    server
-      .get_async(&ctx, "/search", |req, res| async move {
-        res.json(&json!({ "parsed": req.query_as::<SearchQuery>()?, "first_tag": req.query_param("tag") }))?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/optional", |req, res| async move {
-        res.json(&req.query_as::<OptionalQuery>()?)?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/dup", |req, res| async move {
-        res.json(&json!({ "first_tag": req.query_param("tag"), "pairs": req.query_as::<Vec<(String, String)>>()? }))?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/orgs/:org/items/:id", |req, res| async move {
-        let (id, all): (u64, OrgItemParams) = (req.param_as("id")?, req.params_as()?);
-        assert_eq!(id, all.id);
-        res.json(&all)?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/missing-param", |req, res| async move {
-        let _: u64 = req.param_as("id")?;
-        res.text("unreachable");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/empty-params", |req, res| async move {
-        res.json(&req.params_as::<OptionalQuery>()?)?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/rich/:id/:flag/:ratio/:ch/:mode", |req, res| async move {
-        res.json(&req.params_as::<RichParams>()?)?;
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/search", |req, res| {
+      res.json(&json!({ "parsed": req.query_as::<SearchQuery>()?, "first_tag": req.query_param("tag") }))?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/optional", |req, res| {
+      res.json(&req.query_as::<OptionalQuery>()?)?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/dup", |req, res| {
+      res.json(&json!({ "first_tag": req.query_param("tag"), "pairs": req.query_as::<Vec<(String, String)>>()? }))?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/orgs/:org/items/:id", |req, res| {
+      let (id, all): (u64, OrgItemParams) = (req.param_as("id")?, req.params_as()?);
+      assert_eq!(id, all.id);
+      res.json(&all)?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/missing-param", |req, res| {
+      let _: u64 = req.param_as("id")?;
+      res.text("unreachable");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/empty-params", |req, res| {
+      res.json(&req.params_as::<OptionalQuery>()?)?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/rich/:id/:flag/:ratio/:ch/:mode", |req, res| {
+      res.json(&req.params_as::<RichParams>()?)?;
+      Ok(())
+    });
 
     // JSON & raw form
-    let ok = send(&server, TestRequest::post("/json").header("content-type", "application/json").body(br#"{"a":1}"#.to_vec())).await;
+    let ok = send_post_ct(&server, "/json", "application/json", br#"{"a":1}"#).await;
     assert!(ok.status == 200 && ok.text().contains(r#""a":1"#));
-    assert_eq!(send(&server, TestRequest::post("/json").body(b"{bad".to_vec())).await.status, 400);
-    assert_eq!(send(&server, TestRequest::post("/limited").body(vec![b'x'; 128])).await.status, 413);
-    let form = send(&server, TestRequest::post("/form").header("content-type", "application/x-www-form-urlencoded").body(b"name=alice&role=admin".to_vec())).await;
+    assert_eq!(send_post(&server, "/json", b"{bad").await.status, 400);
+    assert_eq!(send_post(&server, "/limited", vec![b'x'; 128]).await.status, 413);
+    let form = send_post_ct(&server, "/form", "application/x-www-form-urlencoded", b"name=alice&role=admin").await;
     assert!(form.status == 200 && form.text().contains("alice"));
-    assert_eq!(send(&server, TestRequest::post("/form").header("content-type", "text/plain").body(b"a=1".to_vec())).await.status, 415);
+    assert_eq!(send_post_ct(&server, "/form", "text/plain", b"a=1").await.status, 415);
 
     // Typed form_as
-    let login =
-      send(&server, TestRequest::post("/login").header("content-type", "application/x-www-form-urlencoded; charset=utf-8").body(b"username=alice%40example.com&remember=true&note=hi+there".to_vec()))
-        .await;
+    let login = send_post_ct(&server, "/login", "application/x-www-form-urlencoded; charset=utf-8", b"username=alice%40example.com&remember=true&note=hi+there").await;
     assert_eq!((login.status(), login.json::<LoginForm>()), (200, LoginForm { username: "alice@example.com".into(), remember: true, note: Some("hi there".into()) }));
-    assert_eq!(send(&server, TestRequest::post("/login").header("content-type", "application/json").body(b"{}".to_vec())).await.status(), 415);
-    let bad_form = send(&server, TestRequest::post("/login").header("content-type", "application/x-www-form-urlencoded").body(b"username=bob&remember=maybe".to_vec())).await;
+    assert_eq!(send_post_ct(&server, "/login", "application/json", b"{}").await.status(), 415);
+    let bad_form = send_post_ct(&server, "/login", "application/x-www-form-urlencoded", b"username=bob&remember=maybe").await;
     assert_eq!((bad_form.status(), bad_form.json::<Value>()["code"].as_str()), (400, Some("INVALID_FORM")));
-    let big_form =
-      send(&server, TestRequest::post("/login").header("content-type", "application/x-www-form-urlencoded").body(format!("username={}&remember=true", "x".repeat(128)).into_bytes())).await;
+    let big_form = send_post_ct(&server, "/login", "application/x-www-form-urlencoded", format!("username={}&remember=true", "x".repeat(128)).into_bytes()).await;
     assert_eq!((big_form.status(), big_form.json::<Value>()["code"].as_str()), (413, Some("PAYLOAD_TOO_LARGE")));
 
     // Query
@@ -1414,7 +1261,7 @@ mod extractors_and_handlers {
       let r = send_get(&server, bad).await;
       assert_eq!((r.status(), r.json::<Value>()["code"].as_str()), (400, Some("INVALID_PARAM")), "url={bad}");
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -1429,55 +1276,40 @@ mod extractors_and_handlers {
     assert!(set_hdr.contains("HttpOnly") && set_hdr.contains("SameSite=Lax"));
     assert!(format_set_cookie("sid", "val", &CookieOptions { same_site: Some(SameSite::None), secure: false, ..CookieOptions::default() }).is_err());
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let (ctx, server) = start_no_comp().await;
 
-    server
-      .get_async(&ctx, "/cookie-read", |req, res| async move {
-        res.json(&json!({ "session": req.cookie("session").unwrap_or("missing"), "theme": req.cookie("theme").unwrap_or("none") }))?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/cookie-set", |_, res| async move {
-        let sid = CookieOptions::new().with_path("/").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Strict);
-        let theme = CookieOptions::new().with_path("/").with_http_only(false).with_same_site(SameSite::Lax);
-        res.set_cookie("session", "tok123", &sid)?.set_cookie("theme", "dark", &theme)?.text("ok");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .post_async(&ctx, "/logout", |_, res| async move {
-        let opts = CookieOptions::new().with_path("/app").with_domain("example.com").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Strict);
-        res.set_header("content-type", "application/json").set_header("content-length", "42").clear_cookie("session", &opts)?.no_content();
-        assert!(res.status_code() == 204 && res.is_finalized() && !res.has_header("content-type") && !res.has_header("content-length"));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/redir-default", |_, res| async move {
-        res.redirect("/dashboard")?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .post_async(&ctx, "/redir-temp", |_, res| async move {
-        res.redirect_temporary("/v2/submit")?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/redir-perm", |_, res| async move {
-        res.redirect_permanent("https://example.com/new")?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/redir-302", |_, res| async move {
-        res.redirect_with_status(302, "/found")?;
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/cookie-read", |req, res| {
+      res.json(&json!({ "session": req.cookie("session").unwrap_or("missing"), "theme": req.cookie("theme").unwrap_or("none") }))?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/cookie-set", |_, res| {
+      let sid = CookieOptions::new().with_path("/").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Strict);
+      let theme = CookieOptions::new().with_path("/").with_http_only(false).with_same_site(SameSite::Lax);
+      res.set_cookie("session", "tok123", &sid)?.set_cookie("theme", "dark", &theme)?.text("ok");
+      Ok(())
+    });
+    post_sync(&server, &ctx, "/logout", |_, res| {
+      let opts = CookieOptions::new().with_path("/app").with_domain("example.com").with_max_age(3600).with_http_only(true).with_secure(true).with_same_site(SameSite::Strict);
+      res.set_header("content-type", "application/json").set_header("content-length", "42").clear_cookie("session", &opts)?.no_content();
+      assert!(res.status_code() == 204 && res.is_finalized() && !res.has_header("content-type") && !res.has_header("content-length"));
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/redir-default", |_, res| {
+      res.redirect("/dashboard")?;
+      Ok(())
+    });
+    post_sync(&server, &ctx, "/redir-temp", |_, res| {
+      res.redirect_temporary("/v2/submit")?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/redir-perm", |_, res| {
+      res.redirect_permanent("https://example.com/new")?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/redir-302", |_, res| {
+      res.redirect_with_status(302, "/found")?;
+      Ok(())
+    });
     server
       .post_async(&ctx, "/postcard", |req, res| async move {
         let mut m: PostcardEcho = req.postcard().await?;
@@ -1503,7 +1335,7 @@ mod extractors_and_handlers {
     }
 
     // Cookies + clear_cookie + no_content
-    let rc = send(&server, TestRequest::get("/cookie-read").header("cookie", "session=abc123; theme=solarized")).await;
+    let rc = send_get_hdr(&server, "/cookie-read", "cookie", "session=abc123; theme=solarized").await;
     assert_eq!((rc.status(), rc.json::<Value>()), (200, json!({ "session": "abc123", "theme": "solarized" })));
     assert_eq!(send_get(&server, "/cookie-read").await.json::<Value>()["session"], "missing");
 
@@ -1540,18 +1372,18 @@ mod extractors_and_handlers {
 
     // Postcard roundtrip, depth/trailing rejection, and body limits (64B, 8MiB, Unlimited)
     let encoded = postcard::to_allocvec(&PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into()] }).unwrap();
-    let rpc = send(&server, TestRequest::post("/postcard").header("content-type", POSTCARD_CONTENT_TYPE).body(encoded.clone())).await;
+    let rpc = send_post_ct(&server, "/postcard", POSTCARD_CONTENT_TYPE, encoded.clone()).await;
     assert_eq!((rpc.status(), rpc.header("content-type").as_deref()), (200, Some(POSTCARD_CONTENT_TYPE)));
     assert_eq!(postcard::from_bytes::<PostcardEcho>(rpc.body()).unwrap(), PostcardEcho { id: 7, label: "cordis".into(), tags: vec!["rust".into(), "server".into()] });
 
     let shallow = NestedPostcard::Wrap(Box::new(NestedPostcard::Leaf(42)));
-    let sr = send(&server, TestRequest::post("/postcard-nested").header("content-type", POSTCARD_CONTENT_TYPE).body(postcard::to_allocvec(&shallow).unwrap())).await;
+    let sr = send_post_ct(&server, "/postcard-nested", POSTCARD_CONTENT_TYPE, postcard::to_allocvec(&shallow).unwrap()).await;
     assert_eq!((sr.status(), postcard::from_bytes::<NestedPostcard>(sr.body()).unwrap()), (200, shallow));
 
     let large_payload = vec![0x5a_u8; 4 * 1024 * 1024 + 1024];
     let encoded_large = postcard::to_allocvec(&large_payload).unwrap();
     for path in ["/postcard-8m", "/postcard-unlimited"] {
-      let r = send(&server, TestRequest::post(path).header("content-type", POSTCARD_CONTENT_TYPE).body(encoded_large.clone())).await;
+      let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, encoded_large.clone()).await;
       assert_eq!((r.status(), r.json::<Value>()["len"].as_u64()), (200, Some(large_payload.len() as u64)));
     }
     assert_eq!(server.inject(Request::new("POST", "/postcard-small", hdrs(&[("content-type", POSTCARD_CONTENT_TYPE)]), Some(encoded_large), BodyLimit::default())).await.status, 413);
@@ -1567,10 +1399,10 @@ mod extractors_and_handlers {
       ("/postcard-unlimited", trail_vec, 400, "INVALID_POSTCARD"),
       ("/postcard-small", postcard::to_allocvec(&vec![0x5a_u8; 128]).unwrap(), 413, "PAYLOAD_TOO_LARGE"),
     ] {
-      let r = send(&server, TestRequest::post(path).header("content-type", POSTCARD_CONTENT_TYPE).body(body)).await;
+      let r = send_post_ct(&server, path, POSTCARD_CONTENT_TYPE, body).await;
       assert_eq!((r.status(), r.json::<Value>()["code"].as_str()), (status, Some(code)));
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   async fn named_user_handler(req: Request, res: Response) -> Result<(), ServerError> {
@@ -1580,8 +1412,7 @@ mod extractors_and_handlers {
 
   #[tokio::test]
   async fn ergonomic_async_handlers_on_server_and_route_group() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
 
     server.get_async(&ctx, "/users/:id", named_user_handler).unwrap();
     server
@@ -1641,7 +1472,7 @@ mod extractors_and_handlers {
       .unwrap();
 
     assert_eq!(send_get(&server, "/users/42").await.json::<Value>()["user_id"], 42);
-    let r2 = send(&server, TestRequest::post("/echo").body(b"hello".to_vec())).await;
+    let r2 = send_post(&server, "/echo", b"hello").await;
     assert_eq!((r2.status(), r2.text().as_str()), (201, "echo:hello"));
     assert_eq!(send(&server, TestRequest::put("/items/9")).await.text(), "put:9");
     let r4 = send_get(&server, "/chain").await;
@@ -1650,7 +1481,7 @@ mod extractors_and_handlers {
     assert_eq!(send(&server, TestRequest::delete("/api/v1/users/99")).await.text(), "deleted:99");
     assert_eq!((send_get(&server, "/api/v1/unknown").await.status(), send_get(&server, "/api/v1/unknown").await.text().as_str()), (404, "api-404:/api/v1/unknown"));
     assert_eq!((send_get(&server, "/missing").await.status(), send_get(&server, "/missing").await.text().as_str()), (404, "root-404:/missing"));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -1722,55 +1553,49 @@ mod extractors_and_handlers {
     let req = Request::new("GET", "/items", hdrs(&[("Accept", "text/html; q=0.4"), ("Accept", "application/json; q=0.9")]), None, BodyLimit::default());
     assert_eq!((req.accepts(&["text/html", "application/json"]), req.accepts(&["application/xml"]), req.accepts(&[])), (Some("application/json"), None, None));
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
-    server
-      .get_async(&ctx, "/negotiate", |req, res| async move {
-        match req.accepts(&["application/json", "text/plain"]) {
-          Some("application/json") => {
-            res.json(&json!({ "ok": true }))?;
-          }
-          Some("text/plain") => {
-            res.text("ok");
-          }
-          _ => {
-            res.status(406).text("Not Acceptable");
-          }
+    let (ctx, server) = start_default().await;
+    get_sync(&server, &ctx, "/negotiate", |req, res| {
+      match req.accepts(&["application/json", "text/plain"]) {
+        Some("application/json") => {
+          res.json(&json!({ "ok": true }))?;
         }
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/accept-check", |req, res| async move {
-        match req.accepts(&["text/html; charset=utf-8", "text/plain"]) {
-          Some(mt) => {
-            res.text(mt);
-          }
-          None => {
-            res.status(406).text("Not Acceptable");
-          }
+        Some("text/plain") => {
+          res.text("ok");
         }
-        Ok(())
-      })
-      .unwrap();
+        _ => {
+          res.status(406).text("Not Acceptable");
+        }
+      }
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/accept-check", |req, res| {
+      match req.accepts(&["text/html; charset=utf-8", "text/plain"]) {
+        Some(mt) => {
+          res.text(mt);
+        }
+        None => {
+          res.status(406).text("Not Acceptable");
+        }
+      }
+      Ok(())
+    });
 
     assert!(send_get(&server, "/negotiate").await.text().contains(r#""ok":true"#));
     let multi = send(&server, TestRequest::get("/negotiate").header("accept", "application/json; q=0.2").header("accept", "text/plain; q=0.8")).await;
     assert_eq!((multi.status(), multi.text().as_str()), (200, "ok"));
-    assert_eq!(send(&server, TestRequest::get("/negotiate").header("accept", "application/xml")).await.status(), 406);
-    assert_eq!(send(&server, TestRequest::get("/negotiate").header("accept", "application/json; q=0, text/plain; q=0, */*; q=0.5")).await.status(), 406);
+    assert_eq!(send_get_hdr(&server, "/negotiate", "accept", "application/xml").await.status(), 406);
+    assert_eq!(send_get_hdr(&server, "/negotiate", "accept", "application/json; q=0, text/plain; q=0, */*; q=0.5").await.status(), 406);
     for bad in ["text/html; charset=utf 8", r#"text/html; charset=utf"8"#, "text/html; profile=a/b", "text/html; note=\"trailing\"junk"] {
-      assert_eq!(send(&server, TestRequest::get("/accept-check").header("accept", bad)).await.status, 406);
+      assert_eq!(send_get_hdr(&server, "/accept-check", "accept", bad).await.status, 406);
     }
-    let valid = send(&server, TestRequest::get("/accept-check").header("accept", r#"text/html; charset="utf-8""#)).await;
+    let valid = send_get_hdr(&server, "/accept-check", "accept", r#"text/html; charset="utf-8""#).await;
     assert_eq!((valid.status, valid.text().as_str()), (200, "text/html; charset=utf-8"));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn response_status_text_mutations_apply_data_wasm_and_feature_clears() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let (ctx, server) = start_no_comp().await;
 
     let observed = Arc::new(Mutex::new(Vec::<String>::new()));
     let obs_h = Arc::clone(&observed);
@@ -1808,121 +1633,74 @@ mod extractors_and_handlers {
       })
       .unwrap();
 
-    server
-      .get(
-        &ctx,
-        "/apply/changed",
-        Arc::new(|_, res, _| {
-          Box::pin(async move {
-            res.status(200).set_status_text("Stale Reason");
-            Ok(Some(HttpResponseData::new(201, bytes::Bytes::from_static(b"created"))))
-          })
-        }),
-        RouteOptions::new(),
-      )
-      .unwrap();
-    server
-      .get(
-        &ctx,
-        "/apply/same",
-        Arc::new(|_, res, _| {
-          Box::pin(async move {
-            res.status(200).set_status_text("Kept Reason");
-            Ok(Some(HttpResponseData::new(200, bytes::Bytes::from_static(b"same"))))
-          })
-        }),
-        RouteOptions::new(),
-      )
-      .unwrap();
-    server
-      .get_async(&ctx, "/reason/static", |_, res| async move {
-        res.status(200).set_status_text("Created").text("ok");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/reason/dynamic", |_, res| async move {
-        res.status(418).set_status_text("Short And Stout").text("tea");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/mut/changed", |_, res| async move {
-        res.status(200).set_status_text("Accepted").status(201).text("created");
-        assert_eq!(res.status_text(), "Created");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/mut/same", |_, res| async move {
-        res.status(201).set_status_text("Accepted").status(201).text("same");
-        assert_eq!(res.status_text(), "Accepted");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/mut/after", |_, res| async move {
-        res.status(200).set_status_text("Accepted").status(201).set_status_text("No Content").text("after");
-        assert_eq!(res.status_text(), "No Content");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/nc/changed", |_, res| async move {
-        res.status(200).set_status_text("Accepted").no_content();
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/nc/same", |_, res| async move {
-        res.status(204).set_status_text("Accepted").no_content();
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/rd/changed", |_, res| async move {
-        res.status(200).set_status_text("Accepted").redirect_with_status(302, "/next")?;
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/rd/same", |_, res| async move {
-        res.status(302).set_status_text("Accepted").redirect_with_status(302, "/next")?;
-        Ok(())
-      })
-      .unwrap();
-    let _err_hook = ctx
-      .events()
-      .on_cascade_async::<ServerErrorEvent, _>(
-        |p, next| {
-          Box::pin(async move {
-            p.res.set_status_text("Accepted");
-            next().await
-          })
-        },
-        Default::default(),
-      )
-      .unwrap();
-    server.get_async(&ctx, "/err/404", |_, _| async move { Err(HttpError::new(404, Some("missing")).into()) }).unwrap();
+    for (path, stale, code, body) in [("/apply/changed", "Stale Reason", 201u16, &b"created"[..]), ("/apply/same", "Kept Reason", 200, b"same")] {
+      server
+        .get(
+          &ctx,
+          path,
+          Arc::new(move |_, res, _| {
+            Box::pin(async move {
+              res.status(200).set_status_text(stale);
+              Ok(Some(HttpResponseData::new(code, bytes::Bytes::from_static(body))))
+            })
+          }),
+          RouteOptions::new(),
+        )
+        .unwrap();
+    }
+    get_sync(&server, &ctx, "/reason/static", |_, res| {
+      res.status(200).set_status_text("Created").text("ok");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/reason/dynamic", |_, res| {
+      res.status(418).set_status_text("Short And Stout").text("tea");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/mut/changed", |_, res| {
+      res.status(200).set_status_text("Accepted").status(201).text("created");
+      assert_eq!(res.status_text(), "Created");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/mut/same", |_, res| {
+      res.status(201).set_status_text("Accepted").status(201).text("same");
+      assert_eq!(res.status_text(), "Accepted");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/mut/after", |_, res| {
+      res.status(200).set_status_text("Accepted").status(201).set_status_text("No Content").text("after");
+      assert_eq!(res.status_text(), "No Content");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/nc/changed", |_, res| {
+      res.status(200).set_status_text("Accepted").no_content();
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/nc/same", |_, res| {
+      res.status(204).set_status_text("Accepted").no_content();
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/rd/changed", |_, res| {
+      res.status(200).set_status_text("Accepted").redirect_with_status(302, "/next")?;
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/rd/same", |_, res| {
+      res.status(302).set_status_text("Accepted").redirect_with_status(302, "/next")?;
+      Ok(())
+    });
+    let _err_hook = on_cascade::<ServerErrorEvent, _, _>(&ctx, |p, next| async move {
+      p.res.set_status_text("Accepted");
+      next().await
+    });
+    get_sync(&server, &ctx, "/err/404", |_, _| Err(HttpError::new(404, Some("missing")).into()));
 
     #[cfg(feature = "ssr")]
-    {
-      server
-        .get_async(&ctx, "/ssr/changed", |_, res| async move {
-          let o = cordis_ssr::RenderOptions::new();
-          o.response.set_status(404);
-          res.status(200).set_status_text("Accepted").set_html_with_options("<p>m</p>", &o);
-          Ok(())
-        })
-        .unwrap();
-      server
-        .get_async(&ctx, "/ssr/same", |_, res| async move {
-          let o = cordis_ssr::RenderOptions::new();
-          o.response.set_status(200);
-          res.status(200).set_status_text("Accepted").set_html_with_options("<p>ok</p>", &o);
-          Ok(())
-        })
-        .unwrap();
+    for (path, st, html) in [("/ssr/changed", 404u16, "<p>m</p>"), ("/ssr/same", 200, "<p>ok</p>")] {
+      get_sync(&server, &ctx, path, move |_, res| {
+        let o = cordis_ssr::RenderOptions::new();
+        o.response.set_status(st);
+        res.status(200).set_status_text("Accepted").set_html_with_options(html, &o);
+        Ok(())
+      });
     }
 
     for (path, status, exp_inj, exp_tcp) in [
@@ -1943,7 +1721,7 @@ mod extractors_and_handlers {
       ("/rd/same", 302, Some("Accepted"), Some("Accepted")),
       ("/err/404", 404, None, Some("Not Found")),
     ] {
-      let inj = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
+      let inj = inject_get_raw(&server, path).await;
       assert_eq!((inj.status, inj.status_text.as_deref()), (status, exp_inj), "inject {path}");
       if let Some(t) = exp_tcp {
         let tcp = send_get(&server, path).await;
@@ -1954,8 +1732,7 @@ mod extractors_and_handlers {
 
     #[cfg(feature = "ssr")]
     for (path, status, exp_inj, exp_tcp) in [("/ssr/changed", 404, None, "Not Found"), ("/ssr/same", 200, Some("Accepted"), "Accepted")] {
-      let inj = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
-      let tcp = send_get(&server, path).await;
+      let (inj, tcp) = (inject_get_raw(&server, path).await, send_get(&server, path).await);
       assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (status, exp_inj, status, exp_tcp));
     }
 
@@ -1969,65 +1746,38 @@ mod extractors_and_handlers {
       ("/wasm/bad-nul", "OK", vec![("x-test", "ok\x00val")]),
       ("/wasm/bad-del", "OK", vec![("x-test", "ok\x7fval")]),
     ] {
-      server
-        .register_typed_wasm_route(
-          &ctx,
-          "GET",
-          path,
-          Arc::new(move |_| {
-            let headers: Vec<(String, String)> = hdrs_vec.iter().map(|&(k, v)| (k.into(), v.into())).collect();
-            Box::pin(async move { Ok(HttpResponseEnvelope { status: 200, status_text: st.into(), headers, body: b"ok".to_vec() }) })
-          }),
-          RouteOptions::new(),
-        )
-        .unwrap();
-      let inj = server.inject(Request::new("GET", path, Headers::new(), None, BodyLimit::default())).await;
-      let tcp = send_get(&server, path).await;
+      wasm_typed(&server, &ctx, "GET", path, move |_| {
+        let headers: Vec<(String, String)> = hdrs_vec.iter().map(|&(k, v)| (k.into(), v.into())).collect();
+        Ok(HttpResponseEnvelope { status: 200, status_text: st.into(), headers, body: b"ok".to_vec() })
+      });
+      let (inj, tcp) = (inject_get_raw(&server, path).await, send_get(&server, path).await);
       assert!(inj.status == 500 && !inj.headers.has("x-injected") && tcp.status == 500 && !tcp.headers().has("x-injected"), "path={path}");
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
 
     #[cfg(feature = "cors")]
     {
-      let ctx_c = Context::new();
-      let srv_c = start_server(&ctx_c, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
-      let _pre = ctx_c
-        .events()
-        .on_cascade_async::<ServerRequestEvent, _>(
-          |p, next| {
-            Box::pin(async move {
-              p.res.status(200).set_status_text("Accepted");
-              next().await
-            })
-          },
-          Default::default(),
-        )
-        .unwrap();
+      let (ctx_c, srv_c) = start_no_comp().await;
+      let _pre = on_cascade::<ServerRequestEvent, _, _>(&ctx_c, |p, next| async move {
+        p.res.status(200).set_status_text("Accepted");
+        next().await
+      });
       let _cors = cordis_server::cors::register(&ctx_c, cordis_server::cors::CorsConfig::default()).unwrap();
-      let inj = srv_c.inject(Request::new("OPTIONS", "/api", hdrs(&[("origin", "https://example.com"), ("access-control-request-method", "POST")]), None, BodyLimit::default())).await;
+      let inj = inject_raw(&srv_c, "OPTIONS", "/api", &[("origin", "https://example.com"), ("access-control-request-method", "POST")]).await;
       let tcp = send(&srv_c, TestRequest::options("/api").header("origin", "https://example.com").header("access-control-request-method", "POST")).await;
       assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (204, None, 204, "No Content"));
-      ctx_c.fiber().dispose().await.unwrap();
+      dispose(&ctx_c).await;
     }
 
     #[cfg(feature = "static-files")]
     {
       let app = crate::common::StaticApp::new("static-206-reason", &[("hello.txt", b"0123456789")], |_| {}).await;
-      let _pre = app
-        .ctx
-        .events()
-        .on_cascade_async::<ServerRequestEvent, _>(
-          |p, next| {
-            Box::pin(async move {
-              p.res.status(200).set_status_text("Accepted");
-              next().await
-            })
-          },
-          Default::default(),
-        )
-        .unwrap();
-      let inj = app.server.inject(Request::new("GET", "/hello.txt", hdrs(&[("range", "bytes=0-3")]), None, BodyLimit::default())).await;
-      let tcp = send(&app.server, TestRequest::get("/hello.txt").header("range", "bytes=0-3")).await;
+      let _pre = on_cascade::<ServerRequestEvent, _, _>(&app.ctx, |p, next| async move {
+        p.res.status(200).set_status_text("Accepted");
+        next().await
+      });
+      let inj = inject_raw(&app.server, "GET", "/hello.txt", &[("range", "bytes=0-3")]).await;
+      let tcp = send_get_hdr(&app.server, "/hello.txt", "range", "bytes=0-3").await;
       assert_eq!((inj.status, inj.status_text.as_deref(), tcp.status, tcp.status_text.as_str()), (206, None, 206, "Partial Content"));
       app.dispose().await;
     }
@@ -2036,13 +1786,20 @@ mod extractors_and_handlers {
 
 mod middleware_and_security {
   use std::borrow::Cow;
+  use std::sync::Arc;
   use std::sync::atomic::{AtomicUsize, Ordering};
-  use std::sync::{Arc, Mutex};
   use std::time::Duration;
 
-  use crate::common::{TestRequest, in_mem, inject_get, inject_req, ok_route, open_raw, open_raw_get, send, send_get, send_raw, start_server, text_route};
+  #[cfg(feature = "acl")]
+  use crate::common::on_route_check;
+  #[cfg(feature = "cors")]
+  use crate::common::send_get_hdr;
+  use crate::common::{
+    TestRequest, TraceLog, dispose, get_sync, head_sync, in_mem, inject_get, inject_get_raw, inject_raw, inject_req, no_comp_cfg, ok_route, open_raw, open_raw_get, post_sync, send, send_get,
+    send_post, send_raw, start_default, start_no_comp, start_with, text_route,
+  };
   #[cfg(feature = "tls")]
-  use crate::common::{generate_ca, generate_leaf, run_tls_client};
+  use crate::common::{generate_ca, generate_leaf, run_tls_client, start_server};
   use cordis_core::Context;
   #[cfg(feature = "tls")]
   use cordis_http::HttpTlsConfig;
@@ -2050,9 +1807,7 @@ mod middleware_and_security {
   use cordis_server::ServerTlsConfig;
   #[cfg(feature = "tls")]
   use cordis_server::tls::build_ntex_tls_server_config;
-  use cordis_server::{
-    BodyLimit, CompressionConfig, FinalizedBody, Headers, HttpError, HttpResponseData, Request, RouteHooks, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware,
-  };
+  use cordis_server::{BodyLimit, FinalizedBody, HttpError, HttpResponseData, Request, RouteHooks, RouteOptions, ServerConfig, ServerError, async_handler, async_middleware};
   #[cfg(feature = "tls")]
   use ntex::http::Method;
   #[cfg(feature = "tls")]
@@ -2069,22 +1824,19 @@ mod middleware_and_security {
   async fn cors_preflight_origin_policies_reflect_and_error_reset() {
     use cordis_server::cors::{self, CorsConfig, OriginPolicy};
 
-    let ctx = Context::new();
+    let (ctx, server) = start_default().await;
     assert!(cors::register(&ctx, CorsConfig { origin: OriginPolicy::Any, credentials: true, ..CorsConfig::default() }).is_err());
 
-    let server = start_server(&ctx, ServerConfig::default()).await;
     cors::register(
       &ctx,
       CorsConfig { origin: OriginPolicy::Exact("https://app.example".into()), credentials: true, exposed_headers: vec!["x-custom".into()], max_age: Some(600), ..CorsConfig::default() },
     )
     .unwrap();
     ok_route(&server, &ctx, "/api");
-    server
-      .get_async(&ctx, "/cors-fail", |_, res| async move {
-        res.set_header("cache-control", "public, max-age=600").set_header("set-cookie", "sid=abc").set_header("location", "/next").set_header("content-disposition", "inline");
-        Err(ServerError::internal("downstream failure"))
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/cors-fail", |_, res| {
+      res.set_header("cache-control", "public, max-age=600").set_header("set-cookie", "sid=abc").set_header("location", "/next").set_header("content-disposition", "inline");
+      Err(ServerError::internal("downstream failure"))
+    });
 
     let preflight = |h: Option<&str>| {
       let req = TestRequest::options("/api").header("origin", "https://app.example").header("access-control-request-method", "POST");
@@ -2128,7 +1880,7 @@ mod middleware_and_security {
     }
 
     // Error reset preserves CORS headers while stripping handler headers
-    let fail = send(&server, TestRequest::get("/cors-fail").header("origin", "https://app.example")).await;
+    let fail = send_get_hdr(&server, "/cors-fail", "origin", "https://app.example").await;
     assert_eq!(
       (
         fail.status,
@@ -2143,7 +1895,7 @@ mod middleware_and_security {
     for s in ["cache-control", "set-cookie", "location", "content-disposition"] {
       assert_eq!(fail.header(s), None);
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
 
     // Static allowed_headers & wildcard OriginPolicy::Any
     for (cfg, req, status, exp_hdr, hdr_name, vary_o, vary_acrh) in [
@@ -2166,8 +1918,7 @@ mod middleware_and_security {
         false,
       ),
     ] {
-      let c = Context::new();
-      let srv = start_server(&c, ServerConfig::default()).await;
+      let (c, srv) = start_default().await;
       cors::register(&c, cfg).unwrap();
       ok_route(&srv, &c, "/api");
       let r = send(&srv, req).await;
@@ -2180,16 +1931,15 @@ mod middleware_and_security {
         ),
         (status, exp_hdr, vary_o, vary_acrh)
       );
-      c.fiber().dispose().await.unwrap();
+      dispose(&c).await;
     }
 
     // Reflect rejects null, malformed, and duplicate Origin headers
-    let ctx_r = Context::new();
-    let srv_r = start_server(&ctx_r, ServerConfig::default()).await;
+    let (ctx_r, srv_r) = start_default().await;
     cors::register(&ctx_r, CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() }).unwrap();
     ok_route(&srv_r, &ctx_r, "/reflect");
     for valid in ["https://app.example", "http://localhost:3000", "http://[::1]:8080"] {
-      let r = send(&srv_r, TestRequest::get("/reflect").header("origin", valid)).await;
+      let r = send_get_hdr(&srv_r, "/reflect", "origin", valid).await;
       assert_eq!((r.status, r.header("access-control-allow-origin").as_deref(), r.header("access-control-allow-credentials").as_deref()), (200, Some(valid), Some("true")));
       assert!(r.headers().get_all("vary").iter().any(|v| v.eq_ignore_ascii_case("origin")));
     }
@@ -2205,7 +1955,7 @@ mod middleware_and_security {
     assert_eq!((ds, dh.get("access-control-allow-origin"), dh.get("access-control-allow-credentials")), (200, None, None));
     let pn = send(&srv_r, TestRequest::options("/reflect").header("origin", "null").header("access-control-request-method", "POST")).await;
     assert_eq!((pn.header("access-control-allow-origin"), pn.header("access-control-allow-credentials")), (None, None));
-    ctx_r.fiber().dispose().await.unwrap();
+    dispose(&ctx_r).await;
   }
 
   // ---------------------------------------------------------------------------
@@ -2215,8 +1965,8 @@ mod middleware_and_security {
   #[cfg(feature = "acl")]
   #[tokio::test]
   async fn acl_host_allow_deny_duplicates_ipv6_mapped_and_fallbacks() {
+    use cordis_server::RoutePatternDescriptor;
     use cordis_server::acl::{self, AclConfig, AllowedHosts};
-    use cordis_server::{RoutePatternDescriptor, ServerRouteCheckEvent};
 
     // Unit checks: wildcards, IPv6, ports, malformed, large wildcard table, IPv4-mapped IPv6
     let cfg = AclConfig {
@@ -2310,27 +2060,25 @@ mod middleware_and_security {
       (allow_v4, vec![(live_mapped[0], 200), (live_mapped[1], 200), (live_mapped[2], 200), (live_mapped[3], 200), ("[::ffff:10.0.0.1]:8080", 404), ("[::1]:8080", 404)]),
       (deny_mapped, vec![("127.0.0.1:8080", 404), ("10.0.0.1:8080", 200)]),
     ] {
-      let c = Context::new();
-      let s = start_server(&c, ServerConfig::default()).await;
+      let (c, s) = start_default().await;
       acl::register(&c, acl_cfg).unwrap();
       ok_route(&s, &c, "/check");
       for (host, status) in checks {
-        assert_eq!(send(&s, TestRequest::get("/check").header("host", host)).await.status, status, "host={host:?}");
+        assert_eq!(send_get_hdr(&s, "/check", "host", host).await.status, status, "host={host:?}");
       }
-      c.fiber().dispose().await.unwrap();
+      dispose(&c).await;
     }
 
     // Trailing-dot/malformed bypasses & duplicate/comma-joined Host rejection
-    let ctx_d = Context::new();
-    let srv_d = start_server(&ctx_d, ServerConfig::default()).await;
+    let (ctx_d, srv_d) = start_default().await;
     let deny_cfg = AclConfig { allowed_hosts: None, deny_hosts: vec!["admin.internal".into(), "*.restricted.internal".into(), "::1".into()] };
     acl::register(&ctx_d, deny_cfg.clone()).unwrap();
     ok_route(&srv_d, &ctx_d, "/status");
     for bypass in ["admin.internal", "admin.internal.", "admin.internal..", "admin.internal.:8080", "api.restricted.internal.", "[::1]", "[::1]:8080", "::1", "", ".", "[::1"] {
       assert!(!deny_cfg.allows_host(bypass));
-      assert!(matches!(send(&srv_d, TestRequest::get("/status").header("host", bypass)).await.status, 400 | 404));
+      assert!(matches!(send_get_hdr(&srv_d, "/status", "host", bypass).await.status, 400 | 404));
     }
-    assert_eq!(send(&srv_d, TestRequest::get("/status").header("host", "public.example.com.")).await.status, 200);
+    assert_eq!(send_get_hdr(&srv_d, "/status", "host", "public.example.com.").await.status, 200);
     for h_list in [
       &[("host", "admin.internal"), ("host", "public.example")][..],
       &[("host", "public.example"), ("host", "admin.internal")],
@@ -2342,11 +2090,10 @@ mod middleware_and_security {
     assert_eq!(inject_req(&srv_d, "GET", "/status", &[("host", "public.example")], b"").await.0, 200);
     let raw_dup = String::from_utf8_lossy(&send_raw(&srv_d, b"GET /status HTTP/1.1\r\nHost: admin.internal\r\nHost: public.example\r\nConnection: close\r\n\r\n").await).into_owned();
     assert!(raw_dup.starts_with("HTTP/1.1 400") || raw_dup.starts_with("HTTP/1.1 404"));
-    ctx_d.fiber().dispose().await.unwrap();
+    dispose(&ctx_d).await;
 
     // ACL blocks fallbacks & health routes; ServerRouteCheckEvent applies to fallbacks
-    let ctx_f = Context::new();
-    let srv_f = start_server(&ctx_f, ServerConfig::default()).await;
+    let (ctx_f, srv_f) = start_default().await;
     acl::register(&ctx_f, AclConfig { allowed_hosts: Some(AllowedHosts::List(vec!["app.example".into()])), deny_hosts: vec![] }).unwrap();
     for (p, b) in [("/explicit", "explicit-ok"), ("/healthz", "health-ok"), ("/readyz", "internal-db-canary")] {
       text_route(&srv_f, &ctx_f, "GET", p, b);
@@ -2360,32 +2107,25 @@ mod middleware_and_security {
       assert!(r.status == 404 && r.header("allow").is_none() && !r.text().contains("CANARY") && !r.text().contains("internal-db-canary"));
     }
     for (p, exp) in [("/explicit", "explicit-ok"), ("/healthz", "health-ok"), ("/readyz", "internal-db-canary"), ("/api/unmatched", "API_FALLBACK_CANARY"), ("/unmatched", "FALLBACK_CANARY")] {
-      assert_eq!(send(&srv_f, TestRequest::get(p).header("host", "app.example")).await.text(), exp);
+      assert_eq!(send_get_hdr(&srv_f, p, "host", "app.example").await.text(), exp);
     }
-    ctx_f.fiber().dispose().await.unwrap();
+    dispose(&ctx_f).await;
 
-    let ctx_rc = Context::new();
-    let srv_rc = start_server(&ctx_rc, ServerConfig::default()).await;
-    ctx_rc
-      .events()
-      .on::<ServerRouteCheckEvent, _>(
-        |p| {
-          let RoutePatternDescriptor::Pattern { ref full_pattern, .. } = p.route.pattern;
-          if p.req.header("x-skip-all").is_some() {
-            return Ok(Some(true));
-          }
-          Ok((full_pattern == "/api" && p.req.header("x-skip-api").is_some()).then_some(true))
-        },
-        Default::default(),
-      )
-      .unwrap();
+    let (ctx_rc, srv_rc) = start_default().await;
+    on_route_check(&ctx_rc, |p| {
+      let RoutePatternDescriptor::Pattern { ref full_pattern, .. } = p.route.pattern;
+      if p.req.header("x-skip-all").is_some() {
+        return Ok(Some(true));
+      }
+      Ok((full_pattern == "/api" && p.req.header("x-skip-api").is_some()).then_some(true))
+    });
     srv_rc.prefix_fallback(&ctx_rc, "/api", Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "api-fb"))) })), RouteOptions::new()).unwrap();
     srv_rc.fallback(&ctx_rc, Arc::new(|_, _, _| Box::pin(async { Ok(Some(HttpResponseData::text(200, "root-fb"))) }))).unwrap();
     assert_eq!(send_get(&srv_rc, "/api/miss").await.text(), "api-fb");
-    assert_eq!(send(&srv_rc, TestRequest::get("/api/miss").header("x-skip-api", "1")).await.text(), "root-fb");
-    let skipped = send(&srv_rc, TestRequest::get("/api/miss").header("x-skip-all", "1")).await;
+    assert_eq!(send_get_hdr(&srv_rc, "/api/miss", "x-skip-api", "1").await.text(), "root-fb");
+    let skipped = send_get_hdr(&srv_rc, "/api/miss", "x-skip-all", "1").await;
     assert!(skipped.status == 404 && !skipped.text().contains("fb"));
-    ctx_rc.fiber().dispose().await.unwrap();
+    dispose(&ctx_rc).await;
   }
 
   // ---------------------------------------------------------------------------
@@ -2589,13 +2329,12 @@ mod middleware_and_security {
     let cors_cfg = CorsConfig { origin: OriginPolicy::Reflect, credentials: true, ..CorsConfig::default() };
     assert_rt(&cors_cfg);
     let cors_bin: CorsConfig = postcard::from_bytes(&postcard::to_allocvec(&cors_cfg).unwrap()).unwrap();
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     cors::register(&ctx, cors_bin).unwrap();
     ok_route(&server, &ctx, "/reflect");
-    let r = send(&server, TestRequest::get("/reflect").header("origin", "https://browser.example")).await;
+    let r = send_get_hdr(&server, "/reflect", "origin", "https://browser.example").await;
     assert_eq!((r.status, r.header("access-control-allow-origin").as_deref(), r.header("access-control-allow-credentials").as_deref()), (200, Some("https://browser.example"), Some("true")));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   // ---------------------------------------------------------------------------
@@ -2608,14 +2347,13 @@ mod middleware_and_security {
     use cordis_server::rate_limit::{self, RateLimitConfig, RateLimitStore};
     use std::time::Instant;
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, ..RateLimitConfig::default() }).unwrap();
     ok_route(&server, &ctx, "/rl");
     assert_eq!((send_get(&server, "/rl").await.status, send_get(&server, "/rl").await.header("x-ratelimit-remaining").as_deref()), (200, Some("0")));
     let r3 = send_get(&server, "/rl").await;
     assert_eq!((r3.status, r3.headers().has("retry-after")), (429, true));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
 
     // Expired-front pruning before eviction
     let t0 = Instant::now();
@@ -2669,21 +2407,15 @@ mod middleware_and_security {
     assert_eq!(store.check("client-b"), expected);
 
     // Middleware with add_headers=true denies all requests with 429 and rate-limit headers.
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_c = Arc::clone(&hits);
     rate_limit::register(&ctx, cfg).unwrap();
-    server
-      .get_async(&ctx, "/zero", move |_req, res| {
-        let hits = Arc::clone(&hits_c);
-        async move {
-          hits.fetch_add(1, Ordering::SeqCst);
-          res.text("should-not-run");
-          Ok(())
-        }
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/zero", move |_, res| {
+      hits_c.fetch_add(1, Ordering::SeqCst);
+      res.text("should-not-run");
+      Ok(())
+    });
     for _ in 0..3 {
       let resp = send_get(&server, "/zero").await;
       assert_eq!(resp.status, 429);
@@ -2692,17 +2424,16 @@ mod middleware_and_security {
       assert_eq!(resp.header("retry-after").as_deref(), Some("5"));
     }
     assert_eq!(hits.load(Ordering::SeqCst), 0);
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
 
     // Middleware with add_headers=false also denies all requests without rate-limit headers.
-    let ctx2 = Context::new();
-    let server2 = start_server(&ctx2, ServerConfig::default()).await;
+    let (ctx2, server2) = start_default().await;
     rate_limit::register(&ctx2, RateLimitConfig { max: 0, window_ms: 5_000, add_headers: false, ..RateLimitConfig::default() }).unwrap();
     ok_route(&server2, &ctx2, "/zero-no-hdr");
     let resp = send_get(&server2, "/zero-no-hdr").await;
     assert_eq!(resp.status, 429);
     assert!(!resp.headers().has("x-ratelimit-limit") && !resp.headers().has("retry-after"));
-    ctx2.fiber().dispose().await.unwrap();
+    dispose(&ctx2).await;
   }
 
   #[cfg(feature = "rate-limit")]
@@ -2765,8 +2496,7 @@ mod middleware_and_security {
       assert!(!evict.check(k).allowed);
     }
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     rate_limit::register(&ctx, RateLimitConfig { max: 8, window_ms: 60_000, max_keys: 64, ..RateLimitConfig::default() }).unwrap();
     ok_route(&server, &ctx, "/burst");
     let resps = join_all((0..24).map(|_| {
@@ -2776,7 +2506,7 @@ mod middleware_and_security {
     .await;
     assert_eq!((resps.iter().filter(|r| r.status == 200).count(), resps.iter().filter(|r| r.status == 429).count()), (8, 16));
     assert!(resps.iter().filter(|r| r.status == 429).all(|r| r.headers().has("retry-after") && r.header("x-ratelimit-remaining").as_deref() == Some("0")));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[cfg(all(feature = "forwarded", feature = "rate-limit"))]
@@ -2827,36 +2557,78 @@ mod middleware_and_security {
         &[("203.0.113.10, [::1]garbage", 200, Some("1")), ("203.0.113.11, [::1]:notaport", 200, Some("0")), ("203.0.113.12, [::1]:8080garbage", 429, Some("0"))],
       ),
     ] {
-      let ctx = Context::new();
-      let server = start_server(&ctx, ServerConfig::default()).await;
+      let (ctx, server) = start_default().await;
       rate_limit::register(&ctx, RateLimitConfig { max: 2, window_ms: 60_000, trust_proxy: tp, ..RateLimitConfig::default() }).unwrap();
       ok_route(&server, &ctx, "/lim");
       for &(xff, status, rem) in checks {
-        let r = send(&server, TestRequest::get("/lim").header("x-forwarded-for", xff)).await;
+        let r = send_get_hdr(&server, "/lim", "x-forwarded-for", xff).await;
         assert_eq!((r.status, r.header("x-ratelimit-remaining").as_deref()), (status, rem), "xff={xff}");
       }
-      ctx.fiber().dispose().await.unwrap();
+      dispose(&ctx).await;
     }
   }
 
   // ---------------------------------------------------------------------------
-  // Connection & Slowloris Hardening + TLS & mTLS
+  // Connection & Slowloris Hardening, Header Byte Budget (431) + TLS & mTLS
   // ---------------------------------------------------------------------------
 
   #[tokio::test]
+  async fn max_header_bytes_enforces_431_and_scales_ntex_buffer_above_64kib() {
+    let build_req = |count: usize, val_len: usize| {
+      let val = "a".repeat(val_len);
+      (0..count).fold(TestRequest::get("/ok"), |req, i| req.header(format!("x-h{i:02}"), val.clone()))
+    };
+
+    // 1. Small budget (512 bytes): 200 within budget, 431 on single or combined oversized headers
+    let (ctx_s, srv_s) = start_with(|c| c.max_header_bytes = 512).await;
+    ok_route(&srv_s, &ctx_s, "/ok");
+    let ok = send(&srv_s, build_req(1, 128)).await;
+    assert_eq!((ok.status, ok.text().as_str()), (200, "ok"));
+    for (n, len) in [(1, 600), (6, 100)] {
+      let r = send(&srv_s, build_req(n, len)).await;
+      assert_eq!((r.status, r.text().as_str()), (431, "Request Header Fields Too Large"), "n={n} len={len}");
+    }
+    dispose(&ctx_s).await;
+
+    // 2. Default budget (16 KiB): 200 within budget, 431 above 16 KiB
+    let (ctx_d, srv_d) = start_default().await;
+    ok_route(&srv_d, &ctx_d, "/ok");
+    let ok_d = send(&srv_d, build_req(2, 4_096)).await;
+    assert_eq!((ok_d.status, ok_d.text().as_str()), (200, "ok"));
+    let over_d = send(&srv_d, build_req(4, 4_500)).await;
+    assert_eq!((over_d.status, over_d.text().as_str()), (431, "Request Header Fields Too Large"));
+    dispose(&ctx_d).await;
+
+    // 3. Scaled budget above 65,535 bytes (96 KiB): >64 KiB headers succeed via ntex set_max_buf_size scaling, >96 KiB returns 431
+    let (ctx_l, srv_l) = start_with(|c| c.max_header_bytes = 96 * 1024).await;
+    ok_route(&srv_l, &ctx_l, "/ok");
+    let over_64k = send(&srv_l, build_req(10, 7_200)).await;
+    assert_eq!((over_64k.status, over_64k.text().as_str()), (200, "ok"));
+    let over_96k = send(&srv_l, build_req(14, 7_100)).await;
+    assert_eq!((over_96k.status, over_96k.text().as_str()), (431, "Request Header Fields Too Large"));
+    dispose(&ctx_l).await;
+  }
+
+  #[tokio::test]
   async fn slowloris_timeout_and_http1_max_connections() {
-    let ctx1 = Context::new();
-    let srv1 = start_server(&ctx1, ServerConfig { workers: Some(1), client_request_timeout_ms: 1000, ..ServerConfig::default() }).await;
+    let (ctx1, srv1) = start_with(|c| {
+      c.workers = Some(1);
+      c.client_request_timeout_ms = 1000;
+    })
+    .await;
     ok_route(&srv1, &ctx1, "/slow");
     let mut stream = open_raw(&srv1, b"GET /slow HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Slow: ").await;
     let mut raw = Vec::new();
     tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut raw)).await.expect("slowloris timeout").unwrap();
     let text = String::from_utf8_lossy(&raw);
     assert!(!text.contains("200 OK") && (text.is_empty() || text.starts_with("HTTP/1.1 408")));
-    ctx1.fiber().dispose().await.unwrap();
+    dispose(&ctx1).await;
 
-    let ctx2 = Context::new();
-    let srv2 = start_server(&ctx2, ServerConfig { workers: Some(1), max_connections: 1, ..ServerConfig::default() }).await;
+    let (ctx2, srv2) = start_with(|c| {
+      c.workers = Some(1);
+      c.max_connections = 1;
+    })
+    .await;
     let (entered, release) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     let (e_h, r_h) = (Arc::clone(&entered), Arc::clone(&release));
     srv2
@@ -2886,7 +2658,7 @@ mod middleware_and_security {
     tokio::time::timeout(Duration::from_secs(3), second.read_to_end(&mut rest)).await.expect("second completes").unwrap();
     let st = String::from_utf8_lossy(&rest);
     assert!(st.starts_with("HTTP/1.1 200") && st.ends_with("fast-ok"));
-    ctx2.fiber().dispose().await.unwrap();
+    dispose(&ctx2).await;
   }
 
   #[cfg(feature = "tls")]
@@ -2930,12 +2702,10 @@ mod middleware_and_security {
       tls.require_client_cert = require_client_cert;
       let server = start_server(&ctx, ServerConfig::new(0).with_tls(tls)).await;
       let port = server.port();
-      server
-        .get_async(&ctx, "/whoami", |req, res| async move {
-          res.text(format!("peer={}", req.remote_addr().unwrap_or("none")));
-          Ok(())
-        })
-        .unwrap();
+      get_sync(&server, &ctx, "/whoami", |req, res| {
+        res.text(format!("peer={}", req.remote_addr().unwrap_or("none")));
+        Ok(())
+      });
 
       let base = || HttpTlsConfig::new().with_webpki_roots(false).with_custom_ca_pem(ca.cert_pem.clone());
       let (st, body) = send_tls(port, base().with_client_identity_pem(good_cli.cert_pem.clone(), good_cli.key_pem.clone())).await.expect("valid PEM client");
@@ -2948,7 +2718,7 @@ mod middleware_and_security {
         assert_eq!(no_cert.unwrap().0, 200);
       }
       assert!(send_tls(port, base().with_client_identity_pem(bad_cli.cert_pem.clone(), bad_cli.key_pem.clone())).await.is_err());
-      ctx.fiber().dispose().await.unwrap();
+      dispose(&ctx).await;
     }
   }
 
@@ -2958,70 +2728,69 @@ mod middleware_and_security {
 
   #[tokio::test]
   async fn route_group_hooks_wrapping_indexed_dispatch_and_errors() {
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
-    let (trace, hits) = (Arc::new(Mutex::new(Vec::<String>::new())), Arc::new(AtomicUsize::new(0)));
+    let (ctx, server) = start_no_comp().await;
+    let (trace, hits) = (TraceLog::new(), Arc::new(AtomicUsize::new(0)));
     text_route(&server, &ctx, "GET", "/public", "public");
 
     // 1. Nested RouteGroup + wrap + middleware + route_hooks + recovery + short-circuit + fallback
-    let (t1, t2, t3, t4, t5, t6, h1) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&hits));
+    let (t1, t2, t3, t4, t5, t6, h1) = (trace.clone(), trace.clone(), trace.clone(), trace.clone(), trace.clone(), trace.clone(), Arc::clone(&hits));
     let api = server
       .group(&ctx, "/api")
       .pre_handler(move |_, _| {
-        let t = Arc::clone(&t1);
+        let t = t1.clone();
         async move {
-          t.lock().unwrap().push("pre".into());
+          t.push("pre");
           Ok(None)
         }
       })
       .wrap(move |req, res, next| {
-        let t = Arc::clone(&t2);
+        let t = t2.clone();
         async move {
           let tag = format!("outer:{}", req.path());
-          t.lock().unwrap().push("outer:before".into());
+          t.push("outer:before");
           if req.header("x-short-circuit").as_deref() == Some("1") {
-            t.lock().unwrap().push("outer:short".into());
+            t.push("outer:short");
             return Ok(Some(HttpResponseData::text(401, "short-circuited")));
           }
           let out = match next().await {
             Ok(v) => v,
             Err(e) if req.header("x-recover").as_deref() == Some("1") => {
-              t.lock().unwrap().push("outer:recovered".into());
+              t.push("outer:recovered");
               res.status(200).text(format!("recovered:{e}"));
               None
             }
             Err(e) => return Err(e),
           };
           res.set_header("x-outer-tag", tag);
-          t.lock().unwrap().push("outer:after".into());
+          t.push("outer:after");
           Ok(out)
         }
       })
       .on_send(move |_, res| {
-        let t = Arc::clone(&t3);
+        let t = t3.clone();
         async move {
           res.set_header("x-on-send", "ran");
-          t.lock().unwrap().push("on_send".into());
+          t.push("on_send");
           Ok(())
         }
       });
     let v1 = api.group("/v1").middleware(async_middleware(move |_, res, next| {
-      let t = Arc::clone(&t4);
+      let t = t4.clone();
       async move {
-        t.lock().unwrap().push("child:before".into());
+        t.push("child:before");
         let out = next().await?;
         res.set_header("x-child-mw", "1");
-        t.lock().unwrap().push("child:after".into());
+        t.push("child:after");
         Ok(out)
       }
     }));
     let rh = RouteHooks::new().wrap(move |_, res, next| {
-      let t = Arc::clone(&t5);
+      let t = t5.clone();
       async move {
-        t.lock().unwrap().push("route:before".into());
+        t.push("route:before");
         let out = next().await?;
         res.set_header("x-route-mw", "1");
-        t.lock().unwrap().push("route:after".into());
+        t.push("route:after");
         Ok(out)
       }
     });
@@ -3029,10 +2798,10 @@ mod middleware_and_security {
       "GET",
       "/items",
       async_handler(move |req, res| {
-        let (t, h) = (Arc::clone(&t6), Arc::clone(&h1));
+        let (t, h) = (t6.clone(), Arc::clone(&h1));
         async move {
           h.fetch_add(1, Ordering::SeqCst);
-          t.lock().unwrap().push("handler".into());
+          t.push("handler");
           if req.header("x-fail").as_deref() == Some("1") {
             return Err(HttpError::new(500, Some("boom")).into());
           }
@@ -3077,14 +2846,14 @@ mod middleware_and_security {
       (TestRequest::get("/api/v1/nope"), 404, "v1-fb:/api/v1/nope", Some("outer:/api/v1/nope"), Some("1"), None, Some("ran"), None, None),
       (TestRequest::get("/public"), 200, "public", None, None, None, None, None, None),
     ] {
-      trace.lock().unwrap().clear();
+      trace.clear();
       let r = send(&server, req).await;
       assert_eq!(
         (r.status(), r.text().as_str(), r.header("x-outer-tag").as_deref(), r.header("x-child-mw").as_deref(), r.header("x-route-mw").as_deref(), r.header("x-on-send").as_deref()),
         (status, body, outer, child, rmw, os)
       );
       if let Some(t) = exp_t {
-        assert_eq!(*trace.lock().unwrap(), t);
+        assert_eq!(trace.snapshot(), t);
       }
       if let Some(h) = exp_h {
         assert_eq!(hits.load(Ordering::SeqCst), h);
@@ -3094,49 +2863,49 @@ mod middleware_and_security {
     // 2. Indexed dispatch: 4-deep middleware + double-next + pre_handler/on_send short-circuit/errors
     let mut mw_g = server.group(&ctx, "/mw-only");
     for idx in 0..4usize {
-      let t = Arc::clone(&trace);
+      let t = trace.clone();
       mw_g = mw_g.wrap(move |req, res, next| {
-        let t = Arc::clone(&t);
+        let t = t.clone();
         async move {
-          t.lock().unwrap().push(format!("m{idx}:in"));
+          t.push(format!("m{idx}:in"));
           if idx == 1 && req.header("x-double-next").as_deref() == Some("1") {
             let _ = next().await?;
           }
           let out = next().await?;
           res.set_header(format!("x-m{idx}"), "1");
-          t.lock().unwrap().push(format!("m{idx}:out"));
+          t.push(format!("m{idx}:out"));
           Ok(out)
         }
       });
     }
-    let tl = Arc::clone(&trace);
+    let tl = trace.clone();
     mw_g
       .get_async("/hit", move |_, res| {
-        let t = Arc::clone(&tl);
+        let t = tl.clone();
         async move {
-          t.lock().unwrap().push("leaf".into());
+          t.push("leaf");
           res.text("mw-only-ok");
           Ok(())
         }
       })
       .unwrap();
 
-    trace.lock().unwrap().clear();
+    trace.clear();
     let (st, h, body) = inject_get(&server, "/mw-only/hit").await;
     assert!(st == 200 && body == b"mw-only-ok" && (0..4).all(|i| h.get(&format!("x-m{i}")).as_deref() == Some("1")));
-    assert_eq!(*trace.lock().unwrap(), vec!["m0:in", "m1:in", "m2:in", "m3:in", "leaf", "m3:out", "m2:out", "m1:out", "m0:out"]);
-    trace.lock().unwrap().clear();
+    assert_eq!(trace.snapshot(), vec!["m0:in", "m1:in", "m2:in", "m3:in", "leaf", "m3:out", "m2:out", "m1:out", "m0:out"]);
+    trace.clear();
     assert_eq!(inject_req(&server, "GET", "/mw-only/hit", &[("x-double-next", "1")], b"").await.0, 200);
-    assert_eq!(trace.lock().unwrap().iter().filter(|s| s.as_str() == "leaf").count(), 2);
+    assert_eq!(trace.snapshot().iter().filter(|s| s.as_str() == "leaf").count(), 2);
 
     // 3. Unboxed async pre_handler / on_send on group + route_hooks: ordering, short-circuit, errors
-    let (tp1, tp2, tm, ts1, ts2, th, tfb) = (Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace), Arc::clone(&trace));
+    let (tp1, tp2, tm, ts1, ts2, th, tfb) = (trace.clone(), trace.clone(), trace.clone(), trace.clone(), trace.clone(), trace.clone(), trace.clone());
     let hooked = server
       .group(&ctx, "/hooked")
       .pre_handler(move |req, res| {
-        let t = Arc::clone(&tp1);
+        let t = tp1.clone();
         async move {
-          t.lock().unwrap().push("pre1".into());
+          t.push("pre1");
           if req.header("x-pre-data").as_deref() == Some("1") {
             return Ok(Some(HttpResponseData::text(403, "pre-data")));
           }
@@ -3151,16 +2920,16 @@ mod middleware_and_security {
         }
       })
       .pre_handler(move |_, _| {
-        let t = Arc::clone(&tp2);
+        let t = tp2.clone();
         async move {
-          t.lock().unwrap().push("pre2".into());
+          t.push("pre2");
           Ok(None)
         }
       })
       .wrap(move |req, _, next| {
-        let t = Arc::clone(&tm);
+        let t = tm.clone();
         async move {
-          t.lock().unwrap().push("mw".into());
+          t.push("mw");
           if req.header("x-mw-err").as_deref() == Some("1") {
             return Err(HttpError::new(502, Some("mw-err")).into());
           }
@@ -3168,10 +2937,10 @@ mod middleware_and_security {
         }
       })
       .on_send(move |req, res| {
-        let t = Arc::clone(&ts1);
+        let t = ts1.clone();
         async move {
           res.set_header("x-s1", "1");
-          t.lock().unwrap().push("send1".into());
+          t.push("send1");
           if req.header("x-fail-send").as_deref() == Some("1") {
             return Err(ServerError::internal("send-boom"));
           }
@@ -3179,10 +2948,10 @@ mod middleware_and_security {
         }
       });
     let r_hooks = RouteHooks::new().on_send(move |_, res| {
-      let t = Arc::clone(&ts2);
+      let t = ts2.clone();
       async move {
         res.set_header("x-s2", "1");
-        t.lock().unwrap().push("send2".into());
+        t.push("send2");
         Ok(())
       }
     });
@@ -3191,9 +2960,9 @@ mod middleware_and_security {
         "GET",
         "/ok",
         async_handler(move |_, res| {
-          let t = Arc::clone(&th);
+          let t = th.clone();
           async move {
-            t.lock().unwrap().push("handler".into());
+            t.push("handler");
             res.text("hooked-ok");
             Ok(())
           }
@@ -3204,9 +2973,9 @@ mod middleware_and_security {
       .unwrap();
     hooked
       .fallback_async(move |_, res| {
-        let t = Arc::clone(&tfb);
+        let t = tfb.clone();
         async move {
-          t.lock().unwrap().push("fallback".into());
+          t.push("fallback");
           res.status(404).text("hooked-fb");
           Ok(())
         }
@@ -3222,7 +2991,7 @@ mod middleware_and_security {
       ("/hooked/ok", &[("x-fail-send", "1")], 500, None, &["pre1", "pre2", "mw", "handler", "send1"]),
       ("/hooked/missing", &[], 404, Some("hooked-fb"), &["pre1", "pre2", "mw", "fallback", "send1"]),
     ] {
-      trace.lock().unwrap().clear();
+      trace.clear();
       let (st, rh, body) = inject_req(&server, "GET", path, hdrs_in, b"").await;
       assert_eq!(st, status, "path={path} hdrs={hdrs_in:?}");
       if let Some(b) = exp_body {
@@ -3231,23 +3000,23 @@ mod middleware_and_security {
       if exp_trace.contains(&"send2") {
         assert_eq!((rh.get("x-s1").as_deref(), rh.get("x-s2").as_deref()), (Some("1"), Some("1")));
       }
-      assert_eq!(*trace.lock().unwrap(), exp_trace);
+      assert_eq!(trace.snapshot(), exp_trace);
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn server_global_hooks_and_on_error_lifecycle() {
     let (ctx, server) = in_mem(ServerConfig::default());
-    let trace = Arc::new(Mutex::new(Vec::<String>::new()));
+    let trace = TraceLog::new();
 
     let child = Context::new();
-    let t = Arc::clone(&trace);
+    let t = trace.clone();
     let pre_h = server
       .pre_handler(&child, move |req, res| {
-        let t = Arc::clone(&t);
+        let t = t.clone();
         async move {
-          t.lock().unwrap().push(format!("pre1:{}", req.path()));
+          t.push(format!("pre1:{}", req.path()));
           if req.path() == "/short-pre" {
             res.status(401).text("blocked-by-pre");
           }
@@ -3255,68 +3024,63 @@ mod middleware_and_security {
         }
       })
       .unwrap();
-    let t = Arc::clone(&trace);
+    let t = trace.clone();
     let _mw_h = server
       .middleware(
         &child,
         async_middleware(move |req, _, next| {
-          let t = Arc::clone(&t);
+          let t = t.clone();
           async move {
-            t.lock().unwrap().push("mw1:before".into());
+            t.push("mw1:before");
             if req.path() == "/short-mw" {
               return Ok(Some(HttpResponseData::new(403, bytes::Bytes::from_static(b"blocked-by-mw"))));
             }
             let out = next().await;
-            t.lock().unwrap().push("mw1:after".into());
+            t.push("mw1:after");
             out
           }
         }),
       )
       .unwrap();
-    let t = Arc::clone(&trace);
+    let t = trace.clone();
     let _wrap_h = server
       .wrap(&child, move |_, _, next| {
-        let t = Arc::clone(&t);
+        let t = t.clone();
         async move {
-          t.lock().unwrap().push("wrap2:before".into());
+          t.push("wrap2:before");
           let out = next().await;
-          t.lock().unwrap().push("wrap2:after".into());
+          t.push("wrap2:after");
           out
         }
       })
       .unwrap();
-    let t = Arc::clone(&trace);
+    let t = trace.clone();
     let _send_h = server
       .on_send(&child, move |_, res| {
-        let t = Arc::clone(&t);
+        let t = t.clone();
         async move {
-          t.lock().unwrap().push("on_send".into());
+          t.push("on_send");
           res.set_header("x-global-send", "1");
           Ok(())
         }
       })
       .unwrap();
 
-    let t = Arc::clone(&trace);
-    server
-      .get_async(&ctx, "/ok", move |_, res| {
-        let t = Arc::clone(&t);
-        async move {
-          t.lock().unwrap().push("handler".into());
-          res.text("ok");
-          Ok(())
-        }
-      })
-      .unwrap();
-    let t = Arc::clone(&trace);
+    let t = trace.clone();
+    get_sync(&server, &ctx, "/ok", move |_, res| {
+      t.push("handler");
+      res.text("ok");
+      Ok(())
+    });
+    let t = trace.clone();
     server
       .prefix_fallback(
         &ctx,
         "/fb",
         async_handler(move |_, res| {
-          let t = Arc::clone(&t);
+          let t = t.clone();
           async move {
-            t.lock().unwrap().push("fallback".into());
+            t.push("fallback");
             res.status(200).text("from-fb");
             Ok(())
           }
@@ -3333,51 +3097,51 @@ mod middleware_and_security {
       ("GET", "/short-pre", 401, &["pre1:/short-pre", "on_send"]),
       ("GET", "/short-mw", 403, &["pre1:/short-mw", "mw1:before", "on_send"]),
     ] {
-      trace.lock().unwrap().clear();
-      let r = server.inject(Request::new(m, p, Headers::new(), None, BodyLimit::default())).await;
+      trace.clear();
+      let r = inject_raw(&server, m, p, &[]).await;
       assert_eq!((r.status, r.headers.get("x-global-send").as_deref()), (st, Some("1")));
-      assert_eq!(*trace.lock().unwrap(), exp);
+      assert_eq!(trace.snapshot(), exp);
     }
 
     pre_h.dispose();
-    trace.lock().unwrap().clear();
-    assert_eq!(server.inject(Request::new("GET", "/ok", Headers::new(), None, BodyLimit::default())).await.status, 200);
-    assert_eq!(*trace.lock().unwrap(), vec!["mw1:before", "wrap2:before", "handler", "wrap2:after", "mw1:after", "on_send"]);
+    trace.clear();
+    assert_eq!(inject_get_raw(&server, "/ok").await.status, 200);
+    assert_eq!(trace.snapshot(), vec!["mw1:before", "wrap2:before", "handler", "wrap2:after", "mw1:after", "on_send"]);
 
-    child.fiber().dispose().await.unwrap();
-    trace.lock().unwrap().clear();
-    let after = server.inject(Request::new("GET", "/ok", Headers::new(), None, BodyLimit::default())).await;
+    dispose(&child).await;
+    trace.clear();
+    let after = inject_get_raw(&server, "/ok").await;
     assert_eq!((after.status, after.headers.get("x-global-send")), (200, None));
-    assert_eq!(*trace.lock().unwrap(), vec!["handler"]);
+    assert_eq!(trace.snapshot(), vec!["handler"]);
 
     // Global on_error: routes, 404, 405, panics, passthrough, and fiber disposal
     let err_status = |e: &ServerError| match e {
       ServerError::Http(h) => h.status,
       _ => 500,
     };
-    let seen = Arc::new(Mutex::new(Vec::<String>::new()));
-    server.get_async(&ctx, "/err", |_, _| async move { Err(ServerError::bad_request("bad input").with_code("BAD_IN")) }).unwrap();
-    server.get_async(&ctx, "/panic", |_, _| async move { panic!("boom-panic") }).unwrap();
-    server.get_async(&ctx, "/passthrough", |_, _| async move { Err(ServerError::not_found("let default format")) }).unwrap();
+    let seen = TraceLog::new();
+    get_sync(&server, &ctx, "/err", |_, _| Err(ServerError::bad_request("bad input").with_code("BAD_IN")));
+    get_sync(&server, &ctx, "/panic", |_, _| panic!("boom-panic"));
+    get_sync(&server, &ctx, "/passthrough", |_, _| Err(ServerError::not_found("let default format")));
 
     let err_child = Context::new();
-    let s1 = Arc::clone(&seen);
+    let s1 = seen.clone();
     let _h1 = server
       .on_error(&err_child, move |err, req, _| {
-        let s = Arc::clone(&s1);
+        let s = s1.clone();
         async move {
-          s.lock().unwrap().push(format!("h1:{}:{}", req.path(), err_status(&err)));
+          s.push(format!("h1:{}:{}", req.path(), err_status(&err)));
           Ok(())
         }
       })
       .unwrap();
-    let s2 = Arc::clone(&seen);
+    let s2 = seen.clone();
     let _h2 = server
       .on_error(&err_child, move |err, req, res| {
-        let s = Arc::clone(&s2);
+        let s = s2.clone();
         async move {
           let code = err_status(&err);
-          s.lock().unwrap().push(format!("h2:{}:{code}", req.path()));
+          s.push(format!("h2:{}:{code}", req.path()));
           if req.path() != "/passthrough" {
             res.status(code).set_header("x-custom-err", "yes").text(format!("handled:{code}"));
           }
@@ -3385,34 +3149,34 @@ mod middleware_and_security {
         }
       })
       .unwrap();
-    let s3 = Arc::clone(&seen);
+    let s3 = seen.clone();
     let _h3 = server
       .on_error(&err_child, move |_, req, _| {
-        let s = Arc::clone(&s3);
+        let s = s3.clone();
         async move {
-          s.lock().unwrap().push(format!("h3:{}", req.path()));
+          s.push(format!("h3:{}", req.path()));
           Ok(())
         }
       })
       .unwrap();
 
     for (m, p, st) in [("GET", "/err", 400), ("GET", "/missing", 404), ("POST", "/err", 405), ("GET", "/panic", 500)] {
-      seen.lock().unwrap().clear();
+      seen.clear();
       let (got_st, h, body) = inject_req(&server, m, p, &[], b"").await;
       assert_eq!((got_st, h.get("x-custom-err").as_deref(), String::from_utf8(body).unwrap()), (st, Some("yes"), format!("handled:{st}")));
-      assert_eq!(*seen.lock().unwrap(), vec![format!("h1:{p}:{st}"), format!("h2:{p}:{st}")]);
+      assert_eq!(seen.snapshot(), vec![format!("h1:{p}:{st}"), format!("h2:{p}:{st}")]);
     }
-    seen.lock().unwrap().clear();
+    seen.clear();
     let (pt_st, pt_h, _) = inject_get(&server, "/passthrough").await;
     assert_eq!((pt_st, pt_h.get("content-type").as_deref()), (404, Some("application/json")));
-    assert_eq!(*seen.lock().unwrap(), vec!["h1:/passthrough:404", "h2:/passthrough:404", "h3:/passthrough"]);
+    assert_eq!(seen.snapshot(), vec!["h1:/passthrough:404", "h2:/passthrough:404", "h3:/passthrough"]);
 
-    err_child.fiber().dispose().await.unwrap();
-    seen.lock().unwrap().clear();
+    dispose(&err_child).await;
+    seen.clear();
     let (af_st, af_h, _) = inject_get(&server, "/err").await;
     assert_eq!((af_st, af_h.get("content-type").as_deref(), af_h.get("x-custom-err")), (400, Some("application/json"), None));
-    assert!(seen.lock().unwrap().is_empty());
-    ctx.fiber().dispose().await.unwrap();
+    assert!(seen.snapshot().is_empty());
+    dispose(&ctx).await;
   }
 
   // ---------------------------------------------------------------------------
@@ -3449,8 +3213,7 @@ mod middleware_and_security {
       assert_eq!((h.status, h.message.as_str()), (status, msg));
     }
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     let set_all = |res: &cordis_server::Response| {
       for (k, v) in [
         ("access-control-allow-origin", "https://app.example"),
@@ -3471,61 +3234,45 @@ mod middleware_and_security {
         res.set_header(k, v);
       }
     };
-    server
-      .get_async(&ctx, "/err-4xx", move |_, res| async move {
-        set_all(&res);
-        Err(HttpError::new(429, Some("slow down")).with_header("retry-after", "30").with_header("www-authenticate", "Bearer").into())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/err-500", move |_, res| async move {
-        set_all(&res);
-        Err(ServerError::internal("boom"))
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/err-panic", move |_, res| async move {
-        set_all(&res);
-        panic!("handler panic")
-      })
-      .unwrap();
-    server.get_async(&ctx, "/teapot", |_, _| async { Err(ServerError::http(418, "short and stout").with_code("TEAPOT").with_header("x-tea", "oolong")) }).unwrap();
-    server.get_async(&ctx, "/internal-secret", |_, _| async { Err(ServerError::internal("db-password-leak").with_code("DB_FAIL").with_header("x-leak", "nope")) }).unwrap();
-    server
-      .get_async(&ctx, "/html-default", |_, res| async move {
-        res.html("<h1>Hello</h1>");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/html-custom", |_, res| async move {
-        res.set_header("content-type", "text/html; charset=iso-8859-1").html("<p>Custom</p>");
-        Ok(())
-      })
-      .unwrap();
-    server
-      .get_async(&ctx, "/items/:id/:flag/:tag", |req, res| async move {
-        assert!(matches!(req.header("x-single"), Some(Cow::Borrowed("one"))));
-        assert!(matches!(req.header("x-multi"), Some(Cow::Owned(ref s)) if s == "a, b"));
-        assert_eq!((req.header_first("x-multi"), req.header("x-absent"), req.header_first("x-absent")), (Some("a"), None, None));
-        let p: ItemParams = req.params_as()?;
-        assert_eq!(req.param("id"), Some("42"));
-        res.text(format!("{}:{}:{}", p.id, p.flag, p.tag));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .head_async(&ctx, "/dup-cl", |_, res| async move {
-        res.append_header("content-length", "10").append_header("content-length", "20").stream(Box::pin(futures_util::stream::empty()));
-        Ok(())
-      })
-      .unwrap();
-    server
-      .head_async(&ctx, "/bad-cl", |_, res| async move {
-        res.set_header("content-length", "not-a-number").stream(Box::pin(futures_util::stream::empty()));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/err-4xx", move |_, res| {
+      set_all(&res);
+      Err(HttpError::new(429, Some("slow down")).with_header("retry-after", "30").with_header("www-authenticate", "Bearer").into())
+    });
+    get_sync(&server, &ctx, "/err-500", move |_, res| {
+      set_all(&res);
+      Err(ServerError::internal("boom"))
+    });
+    get_sync(&server, &ctx, "/err-panic", move |_, res| {
+      set_all(&res);
+      panic!("handler panic")
+    });
+    get_sync(&server, &ctx, "/teapot", |_, _| Err(ServerError::http(418, "short and stout").with_code("TEAPOT").with_header("x-tea", "oolong")));
+    get_sync(&server, &ctx, "/internal-secret", |_, _| Err(ServerError::internal("db-password-leak").with_code("DB_FAIL").with_header("x-leak", "nope")));
+    get_sync(&server, &ctx, "/html-default", |_, res| {
+      res.html("<h1>Hello</h1>");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/html-custom", |_, res| {
+      res.set_header("content-type", "text/html; charset=iso-8859-1").html("<p>Custom</p>");
+      Ok(())
+    });
+    get_sync(&server, &ctx, "/items/:id/:flag/:tag", |req, res| {
+      assert!(matches!(req.header("x-single"), Some(Cow::Borrowed("one"))));
+      assert!(matches!(req.header("x-multi"), Some(Cow::Owned(ref s)) if s == "a, b"));
+      assert_eq!((req.header_first("x-multi"), req.header("x-absent"), req.header_first("x-absent")), (Some("a"), None, None));
+      let p: ItemParams = req.params_as()?;
+      assert_eq!(req.param("id"), Some("42"));
+      res.text(format!("{}:{}:{}", p.id, p.flag, p.tag));
+      Ok(())
+    });
+    head_sync(&server, &ctx, "/dup-cl", |_, res| {
+      res.append_header("content-length", "10").append_header("content-length", "20").stream(Box::pin(futures_util::stream::empty()));
+      Ok(())
+    });
+    head_sync(&server, &ctx, "/bad-cl", |_, res| {
+      res.set_header("content-length", "not-a-number").stream(Box::pin(futures_util::stream::empty()));
+      Ok(())
+    });
 
     for (path, status) in [("/err-4xx", 429), ("/err-500", 500), ("/err-panic", 500)] {
       let r = send_get(&server, path).await;
@@ -3570,7 +3317,7 @@ mod middleware_and_security {
       let head = std::str::from_utf8(&raw[..raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or(raw.len())]).unwrap();
       assert!(head.starts_with("HTTP/1.1 200") && !head.lines().any(|l| l.to_ascii_lowercase().starts_with("content-length:")));
     }
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[cfg(feature = "ssr")]
@@ -3578,8 +3325,7 @@ mod middleware_and_security {
   async fn ssr_csp_nonce_rejects_malformed_and_injection_values() {
     use cordis_ssr::{RenderOptions, h};
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig::default()).await;
+    let (ctx, server) = start_default().await;
     let bad_nonces = [
       ("empty", ""),
       ("quote", "abc' 'unsafe-inline"),
@@ -3592,37 +3338,25 @@ mod middleware_and_security {
       ("del", "abc\x7fdef"),
     ];
     for &(name, bad) in &bad_nonces {
-      server
-        .get_async(&ctx, format!("/csp-buf/{name}"), move |_, res| {
-          let mut o = RenderOptions::new();
-          o.nonce = Some(bad.into());
-          async move {
-            res.set_html_with_options("<p>hi</p>", &o);
-            Ok(())
-          }
-        })
-        .unwrap();
-      server
-        .get_async(&ctx, format!("/csp-stream/{name}"), move |_, res| {
-          let mut o = RenderOptions::new();
-          o.nonce = Some(bad.into());
-          async move {
-            res.set_html_stream_with_options(h("p").text("hi"), o);
-            Ok(())
-          }
-        })
-        .unwrap();
-    }
-    server
-      .get_async(&ctx, "/csp-valid", |_, res| {
+      get_sync(&server, &ctx, format!("/csp-buf/{name}"), move |_, res| {
         let mut o = RenderOptions::new();
-        o.nonce = Some("validNonce_123-abc".into());
-        async move {
-          res.set_html_with_options("<p>ok</p>", &o);
-          Ok(())
-        }
-      })
-      .unwrap();
+        o.nonce = Some(bad.into());
+        res.set_html_with_options("<p>hi</p>", &o);
+        Ok(())
+      });
+      get_sync(&server, &ctx, format!("/csp-stream/{name}"), move |_, res| {
+        let mut o = RenderOptions::new();
+        o.nonce = Some(bad.into());
+        res.set_html_stream_with_options(h("p").text("hi"), o);
+        Ok(())
+      });
+    }
+    get_sync(&server, &ctx, "/csp-valid", |_, res| {
+      let mut o = RenderOptions::new();
+      o.nonce = Some("validNonce_123-abc".into());
+      res.set_html_with_options("<p>ok</p>", &o);
+      Ok(())
+    });
 
     for &(name, _) in &bad_nonces {
       for path in [format!("/csp-buf/{name}"), format!("/csp-stream/{name}")] {
@@ -3632,48 +3366,37 @@ mod middleware_and_security {
     }
     let valid = send_get(&server, "/csp-valid").await;
     assert_eq!((valid.status, valid.header("content-security-policy").as_deref()), (200, Some("script-src 'nonce-validNonce_123-abc'")));
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn incremental_route_table_bulk_1000_register_dispose_order_and_405() {
-    let (ctx, server) = in_mem(ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() });
+    let (ctx, server) = in_mem(no_comp_cfg());
     let exact: Vec<_> = (0..600usize)
       .map(|i| {
         let b = format!("exact-{i}");
-        server
-          .get_async(&ctx, format!("/exact/{i}"), move |_, res| {
-            let b = b.clone();
-            async move {
-              res.text(b);
-              Ok(())
-            }
-          })
-          .unwrap()
+        get_sync(&server, &ctx, format!("/exact/{i}"), move |_, res| {
+          res.text(b.clone());
+          Ok(())
+        })
       })
       .collect();
     let dyn_h: Vec<_> = (0..400usize)
       .map(|i| {
-        server
-          .post_async(&ctx, format!("/dyn/{i}/:item/sub"), move |req, res| async move {
-            res.text(format!("dyn-{i}:{}", req.param("item").unwrap_or_default()));
-            Ok(())
-          })
-          .unwrap()
+        post_sync(&server, &ctx, format!("/dyn/{i}/:item/sub"), move |req, res| {
+          res.text(format!("dyn-{i}:{}", req.param("item").unwrap_or_default()));
+          Ok(())
+        })
       })
       .collect();
-    let h1 = server
-      .get_async(&ctx, "/order/fixed", |_, res| async move {
-        res.text("first");
-        Ok(())
-      })
-      .unwrap();
-    let h2 = server
-      .get_async(&ctx, "/order/:slug", |req, res| async move {
-        res.text(format!("second:{}", req.param("slug").unwrap_or_default()));
-        Ok(())
-      })
-      .unwrap();
+    let h1 = get_sync(&server, &ctx, "/order/fixed", |_, res| {
+      res.text("first");
+      Ok(())
+    });
+    let h2 = get_sync(&server, &ctx, "/order/:slug", |req, res| {
+      res.text(format!("second:{}", req.param("slug").unwrap_or_default()));
+      Ok(())
+    });
     assert_eq!(server.routes().len(), 1002);
 
     assert_eq!((inject_get(&server, "/exact/599").await.0, String::from_utf8(inject_get(&server, "/exact/599").await.2).unwrap()), (200, "exact-599".into()));
@@ -3701,7 +3424,7 @@ mod middleware_and_security {
       ),
       (404, 404, 404, 404)
     );
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
@@ -3711,8 +3434,7 @@ mod middleware_and_security {
     #[derive(Debug)]
     struct HitCounter(AtomicUsize);
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+    let (ctx, server) = start_no_comp().await;
     text_route(&server, &ctx, "GET", "/only-get", "ok");
     server
       .post_async(&ctx, "/echo", |req, res| async move {
@@ -3728,7 +3450,7 @@ mod middleware_and_security {
       let n = tokio::time::timeout(Duration::from_secs(2), s.read(&mut buf)).await.expect("must not wait for unread body").unwrap();
       assert!(String::from_utf8_lossy(&buf[..n]).starts_with(expected));
     }
-    let echo = send(&server, TestRequest::post("/echo").body(b"lazy-body-ok".to_vec())).await;
+    let echo = send_post(&server, "/echo", b"lazy-body-ok").await;
     assert_eq!((echo.status, echo.body()), (200, &b"lazy-body-ok"[..]));
 
     // Typed app state + per-request ext isolation
@@ -3737,29 +3459,27 @@ mod middleware_and_security {
     assert!(server.has_state::<AppTag>() && server.has_state::<HitCounter>() && server.state::<AppTag>().unwrap().0 == "v1");
     assert_eq!(server.set_state(AppTag("v2".into())).unwrap().0, "v1");
 
-    server
-      .get_async(&ctx, "/state", |req, res| async move {
-        let had_ext = req.has_ext::<AppTag>();
-        req.insert_ext(AppTag("per-req".into()));
-        let st = req.state::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
-        let ex = req.ext::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
-        let hits = req.state::<HitCounter>().map(|c| c.0.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(0);
-        res.text(format!("state={st};ext={ex};had_ext={had_ext};has_state={};hits={hits}", req.has_state::<AppTag>()));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/state", |req, res| {
+      let had_ext = req.has_ext::<AppTag>();
+      req.insert_ext(AppTag("per-req".into()));
+      let st = req.state::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
+      let ex = req.ext::<AppTag>().map(|t| t.0.clone()).unwrap_or_default();
+      let hits = req.state::<HitCounter>().map(|c| c.0.fetch_add(1, Ordering::SeqCst) + 1).unwrap_or(0);
+      res.text(format!("state={st};ext={ex};had_ext={had_ext};has_state={};hits={hits}", req.has_state::<AppTag>()));
+      Ok(())
+    });
 
     let body_text = |b: FinalizedBody| match b {
       FinalizedBody::Bytes(b) => String::from_utf8(b.to_vec()).unwrap(),
       _ => String::new(),
     };
-    assert_eq!(body_text(server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await.body), "state=v2;ext=per-req;had_ext=false;has_state=true;hits=1");
+    assert_eq!(body_text(inject_get_raw(&server, "/state").await.body), "state=v2;ext=per-req;had_ext=false;has_state=true;hits=1");
     assert_eq!(send_get(&server, "/state").await.text(), "state=v2;ext=per-req;had_ext=false;has_state=true;hits=2");
     assert_eq!(server.remove_state::<AppTag>().unwrap().0, "v2");
-    assert_eq!(body_text(server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=3");
+    assert_eq!(body_text(inject_get_raw(&server, "/state").await.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=3");
     assert!(server.remove_state::<HitCounter>().is_some() && !server.has_state::<HitCounter>());
-    assert_eq!(body_text(server.inject(Request::new("GET", "/state", Headers::new(), None, BodyLimit::default())).await.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=0");
-    ctx.fiber().dispose().await.unwrap();
+    assert_eq!(body_text(inject_get_raw(&server, "/state").await.body), "state=;ext=per-req;had_ext=false;has_state=false;hits=0");
+    dispose(&ctx).await;
   }
 
   #[cfg(feature = "rate-limit")]
@@ -3819,42 +3539,33 @@ mod middleware_and_security {
   async fn ntex_hot_path_streaming_body_deep_params_accept_and_global_hook_snapshots() {
     use cordis_server::accept::negotiate_media_type;
 
-    let ctx = Context::new();
-    let server = start_server(&ctx, ServerConfig { body_limit: BodyLimit::Bytes(256 * 1024), ..ServerConfig::default() }).await;
+    let (ctx, server) = start_with(|c| c.body_limit = BodyLimit::Bytes(256 * 1024)).await;
 
     // 1. Dynamic radix route with 10 params (exercises ParamBuf inline[8] -> overflow Vec -> pop back)
-    server
-      .get_async(&ctx, "/p/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10", |req, res| async move {
-        let vals: Vec<_> = (1..=10).map(|i| req.param(&format!("p{i}")).unwrap_or("").to_owned()).collect();
-        res.text(vals.join("-"));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&server, &ctx, "/p/:p1/:p2/:p3/:p4/:p5/:p6/:p7/:p8/:p9/:p10", |req, res| {
+      let vals: Vec<_> = (1..=10).map(|i| req.param(&format!("p{i}")).unwrap_or("").to_owned()).collect();
+      res.text(vals.join("-"));
+      Ok(())
+    });
 
     // 2. Eager (<=64KB) and streaming (>64KB) real ntex body echo + unread body early response
     server
       .post_async(&ctx, "/echo-len", |req, res| async move {
-        let body = req.body_bytes().await?;
-        res.text(body.len().to_string());
+        res.text(req.body_bytes().await?.len().to_string());
         Ok(())
       })
       .unwrap();
-    server
-      .post_async(&ctx, "/ignore-body", |_req, res| async move {
-        res.text("ignored");
-        Ok(())
-      })
-      .unwrap();
+    text_route(&server, &ctx, "POST", "/ignore-body", "ignored");
 
     // 3. Global hook snapshot add/remove
     let h_pre = server
-      .pre_handler(&ctx, |_req, res| async move {
+      .pre_handler(&ctx, |_, res| async move {
         res.set_header("x-snap-pre", "1");
         Ok(None)
       })
       .unwrap();
     let h_send = server
-      .on_send(&ctx, |_req, res| async move {
+      .on_send(&ctx, |_, res| async move {
         res.set_header("x-snap-send", "1");
         Ok(())
       })
@@ -3876,10 +3587,10 @@ mod middleware_and_security {
 
     // Real TCP ntex body sizes: empty (0B), eager (4KB), streaming (128KB), and unread 128KB drop
     for sz in [0usize, 4 * 1024, 128 * 1024] {
-      let resp = send(&server, TestRequest::post("/echo-len").body(vec![b'x'; sz])).await;
+      let resp = send_post(&server, "/echo-len", vec![b'x'; sz]).await;
       assert_eq!((resp.status, resp.text()), (200, sz.to_string()));
     }
-    let ignored = send(&server, TestRequest::post("/ignore-body").body(vec![b'y'; 128 * 1024])).await;
+    let ignored = send_post(&server, "/ignore-body", vec![b'y'; 128 * 1024]).await;
     assert_eq!((ignored.status, ignored.text().as_str()), (200, "ignored"));
 
     // Accept negotiation: parity across small (<=8) and large (>8) range counts
@@ -3888,51 +3599,31 @@ mod middleware_and_security {
     let many_ranges = "image/png;q=0.9, image/webp;q=0.8, audio/mpeg;q=0.7, video/mp4;q=0.6, font/woff2;q=0.5, application/pdf;q=0.4, text/csv;q=0.3, text/css;q=0.2, application/xml;q=0.85, text/plain;q=0.5, */*;q=0.1";
     assert_eq!(negotiate_media_type(Some(many_ranges), offered), Some("application/xml"));
 
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 
   #[tokio::test]
   async fn global_hooks_enforce_shared_request_deadline_and_preserve_route_overrides() {
-    use tokio::sync::Notify;
-
-    // 1. Stalled pre_handler times out with HTTP 408 within request_timeout_ms.
+    // 1-3. Stalled pre_handler, global middleware, and on_send time out with HTTP 408 within request_timeout_ms.
     let (ctx1, srv1) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
     srv1.pre_handler(&ctx1, |_, _| async move { std::future::pending::<Result<Option<HttpResponseData>, ServerError>>().await }).unwrap();
-    srv1
-      .get_async(&ctx1, "/ok", |_, res| async move {
-        res.text("ok");
-        Ok(())
-      })
-      .unwrap();
+    ok_route(&srv1, &ctx1, "/ok");
     assert_eq!(srv1.inject(Request::get("/ok")).await.status, 408);
 
-    // 2. Stalled global middleware times out with HTTP 408 within request_timeout_ms.
     let (ctx2, srv2) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
     srv2.wrap(&ctx2, |_, _, _| async move { std::future::pending::<Result<Option<HttpResponseData>, ServerError>>().await }).unwrap();
-    srv2
-      .get_async(&ctx2, "/ok", |_, res| async move {
-        res.text("ok");
-        Ok(())
-      })
-      .unwrap();
+    ok_route(&srv2, &ctx2, "/ok");
     assert_eq!(srv2.inject(Request::get("/ok")).await.status, 408);
 
-    // 3. Stalled on_send hook times out with HTTP 408 within request_timeout_ms.
     let (ctx3, srv3) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
     srv3.on_send(&ctx3, |_, _| async move { std::future::pending::<Result<(), ServerError>>().await }).unwrap();
-    srv3
-      .get_async(&ctx3, "/ok", |_, res| async move {
-        res.text("ok");
-        Ok(())
-      })
-      .unwrap();
+    ok_route(&srv3, &ctx3, "/ok");
     assert_eq!(srv3.inject(Request::get("/ok")).await.status, 408);
 
     // 4. Explicit per-route timeout_ms override is honored (both longer and 0=disabled) even with global hooks,
     //    while outer global hooks remain strictly bounded by request_timeout_ms.
     let (ctx4, srv4) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
-    let release_long = Arc::new(Notify::new());
-    let release_dis = Arc::new(Notify::new());
+    let (release_long, release_dis) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
     srv4
       .pre_handler(&ctx4, |req, _| async move {
         if req.path() == "/slow-pre" {
@@ -3959,28 +3650,18 @@ mod middleware_and_security {
         Ok(())
       })
       .unwrap();
-    let rel_long_c = Arc::clone(&release_long);
-    srv4
-      .on_with_options(&ctx4, "GET", "/override-long", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
-        let n = Arc::clone(&rel_long_c);
-        async move {
-          n.notified().await;
-          res.text("long-ok");
-          Ok(())
-        }
-      })
-      .unwrap();
-    let rel_dis_c = Arc::clone(&release_dis);
-    srv4
-      .on_with_options(&ctx4, "GET", "/override-disabled", RouteOptions::new().with_timeout_ms(0), move |_, res| {
-        let n = Arc::clone(&rel_dis_c);
-        async move {
-          n.notified().await;
-          res.text("unlimited-ok");
-          Ok(())
-        }
-      })
-      .unwrap();
+    for (path, timeout, rel, body) in [("/override-long", 2_000, Arc::clone(&release_long), "long-ok"), ("/override-disabled", 0, Arc::clone(&release_dis), "unlimited-ok")] {
+      srv4
+        .on_with_options(&ctx4, "GET", path, RouteOptions::new().with_timeout_ms(timeout), move |_, res| {
+          let n = Arc::clone(&rel);
+          async move {
+            n.notified().await;
+            res.text(body);
+            Ok(())
+          }
+        })
+        .unwrap();
+    }
     srv4
       .on_with_options(&ctx4, "GET", "/slow-pre", RouteOptions::new().with_timeout_ms(2_000), |_, res| async move {
         res.text("unreachable");
@@ -4084,24 +3765,20 @@ mod middleware_and_security {
       rest: String,
     }
 
-    let ctx = Context::new();
-    let cfg = ServerConfig { workers: Some(2), ..ServerConfig::default() };
-    let srv = start_server(&ctx, cfg).await;
+    let (ctx, srv) = start_with(|c| c.workers = Some(2)).await;
 
     // 6 named params (> INLINE_PARAMS=4) + named wildcard, exercising both zero-copy Slice and Owned percent-decoded paths.
-    srv
-      .on(&ctx, "GET", "/deep/:a/:b/:c/:d/:e/:f/*rest", |req, res| async move {
-        let by_param = (req.param("a").unwrap().to_owned(), req.param_as::<u32>("b")?, req.param("e").unwrap().to_owned(), req.param_as::<u32>("f")?, req.param("rest").unwrap().to_owned());
-        let parsed: DeepParams = req.params_as()?;
-        let materialized = req.params();
-        assert_eq!(materialized.named.get("a").map(String::as_str), Some(by_param.0.as_str()));
-        assert_eq!(materialized.named.get("e").map(String::as_str), Some(by_param.2.as_str()));
-        assert_eq!(materialized.named.get("rest").map(String::as_str), Some(by_param.4.as_str()));
-        assert_eq!(materialized.wildcard.as_deref(), Some(by_param.4.as_str()));
-        res.json(&parsed)?;
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&srv, &ctx, "/deep/:a/:b/:c/:d/:e/:f/*rest", |req, res| {
+      let by_param = (req.param("a").unwrap().to_owned(), req.param_as::<u32>("b")?, req.param("e").unwrap().to_owned(), req.param_as::<u32>("f")?, req.param("rest").unwrap().to_owned());
+      let parsed: DeepParams = req.params_as()?;
+      let materialized = req.params();
+      assert_eq!(materialized.named.get("a").map(String::as_str), Some(by_param.0.as_str()));
+      assert_eq!(materialized.named.get("e").map(String::as_str), Some(by_param.2.as_str()));
+      assert_eq!(materialized.named.get("rest").map(String::as_str), Some(by_param.4.as_str()));
+      assert_eq!(materialized.wildcard.as_deref(), Some(by_param.4.as_str()));
+      res.json(&parsed)?;
+      Ok(())
+    });
 
     let r = send_get(&srv, "/deep/alpha/42/hello%20world/delta/eps%2Filon/99/tail/one%20two").await;
     assert_eq!(r.status, 200);
@@ -4110,13 +3787,10 @@ mod middleware_and_security {
 
     // Live multi-worker DispatchSnapshot invalidation: route + app_state + global hook added after initial requests.
     srv.set_state(1u32);
-    srv
-      .on(&ctx, "GET", "/snap", |req, res| async move {
-        let v = req.state::<u32>().map(|x| *x).unwrap_or(0);
-        res.text(format!("v={v}"));
-        Ok(())
-      })
-      .unwrap();
+    get_sync(&srv, &ctx, "/snap", |req, res| {
+      res.text(format!("v={}", req.state::<u32>().map(|x| *x).unwrap_or(0)));
+      Ok(())
+    });
     for _ in 0..8 {
       let resp = send_get(&srv, "/snap").await;
       assert_eq!((resp.status, resp.text().as_str()), (200, "v=1"));
@@ -4130,12 +3804,10 @@ mod middleware_and_security {
         Ok(())
       })
       .unwrap();
-    let d_route = srv
-      .on(&ctx, "GET", "/snap-new", |_, res| async move {
-        res.text("new-route");
-        Ok(())
-      })
-      .unwrap();
+    let d_route = get_sync(&srv, &ctx, "/snap-new", |_, res| {
+      res.text("new-route");
+      Ok(())
+    });
 
     let mut futs = Vec::new();
     for i in 0..16 {
@@ -4158,12 +3830,11 @@ mod middleware_and_security {
     d_route.dispose();
     d_hook.dispose();
     for _ in 0..8 {
-      let resp = send_get(&srv, "/snap-new").await;
-      assert_eq!(resp.status, 404);
+      assert_eq!(send_get(&srv, "/snap-new").await.status, 404);
       let resp2 = send_get(&srv, "/snap").await;
       assert_eq!((resp2.status, resp2.header("x-live-hook")), (200, None));
     }
 
-    ctx.fiber().dispose().await.unwrap();
+    dispose(&ctx).await;
   }
 }
