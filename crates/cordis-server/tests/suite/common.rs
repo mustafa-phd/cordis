@@ -1,6 +1,7 @@
 #![allow(dead_code)]
 
 use cordis_core::Context;
+#[cfg(feature = "static-files")]
 use cordis_fs::{
   BoxFuture, Capabilities, Fs, FsError, FsErrorCode, FsProvider, FsResult, LocalFs, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps,
 };
@@ -15,17 +16,22 @@ use futures_util::StreamExt;
 #[cfg(feature = "tls")]
 use ntex::{SharedCfg, client::Client, tls::rustls::TlsConnector};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+#[cfg(feature = "static-files")]
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicUsize, Ordering};
+#[cfg(feature = "static-files")]
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
+#[cfg(feature = "static-files")]
 use url::Url;
 
 /// Configurable [`FsProvider`] wrapper over [`LocalFs`] for static-files tests.
 ///
 /// Tracks `read`, root `realpath`, `resolve_and_stat`, and `resolve_and_stat_batch` calls,
 /// and supports injecting one-shot root `realpath` failures or fail-closed non-root `realpath` errors.
+#[cfg(feature = "static-files")]
 pub struct HookedLocalFs {
   inner: LocalFs,
   root_url: Option<String>,
@@ -37,6 +43,7 @@ pub struct HookedLocalFs {
   fail_non_root_realpath: bool,
 }
 
+#[cfg(feature = "static-files")]
 impl HookedLocalFs {
   pub fn new() -> Self {
     Self {
@@ -91,6 +98,7 @@ impl HookedLocalFs {
   }
 }
 
+#[cfg(feature = "static-files")]
 impl FsProvider for HookedLocalFs {
   fn capabilities(&self) -> Capabilities {
     self.inner.capabilities()
