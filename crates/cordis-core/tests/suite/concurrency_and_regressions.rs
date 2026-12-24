@@ -2735,3 +2735,46 @@ async fn failed_contenders_against_long_lived_provider_do_not_leak_contender_buc
     p.dispose().await.unwrap();
   }
 }
+
+#[test]
+fn concurrent_replace_runtime_and_dispose_rolls_back_registrations() {
+  for iter in 0..160usize {
+    let root = Context::new();
+    let _err_sub = silence_errors(&root);
+
+    let old_comp = noop_component("RaceOld").with_inject(["dep_old"]).with_provide(["prov_old"]);
+    let new_comp = noop_component("RaceNew").with_inject(["dep_new"]).with_provide(["prov_new"]);
+    let fiber = root.use_component(old_comp.clone()).unwrap();
+
+    let bar = Arc::new(Barrier::new(2));
+    let (r_rep, old_c, new_c, b_rep) = (root.clone(), old_comp.clone(), new_comp.clone(), Arc::clone(&bar));
+    let rep_handle = thread::spawn(move || {
+      b_rep.wait();
+      let _ = r_rep.try_replace(&old_c, new_c);
+    });
+
+    let (f_disp, b_disp) = (fiber.clone(), Arc::clone(&bar));
+    let disp_handle = thread::spawn(move || {
+      let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+      b_disp.wait();
+      rt.block_on(async move {
+        f_disp.dispose().await.unwrap();
+      });
+    });
+
+    rep_handle.join().unwrap();
+    disp_handle.join().unwrap();
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+      root.flush().await;
+    });
+
+    assert_eq!(fiber.state(), FiberState::Disposed, "iter {iter}: fiber must be disposed");
+    assert!(root.get(&old_comp).is_none_or(|rt| !rt.fibers().iter().any(|f| f.id() == fiber.id())), "iter {iter}: disposed fiber leaked into old runtime.fibers");
+    assert!(root.get(&new_comp).is_none_or(|rt| !rt.fibers().iter().any(|f| f.id() == fiber.id())), "iter {iter}: disposed fiber leaked into new runtime.fibers");
+    assert_eq!(root.component_count(), 0, "iter {iter}: empty component runtimes must be pruned");
+    assert_eq!(root.provider_bucket_count(), 0, "iter {iter}: disposed fiber leaked into components.providers");
+    assert_eq!(root.subscriber_bucket_count(), 0, "iter {iter}: disposed fiber leaked into services.watchers");
+  }
+}
