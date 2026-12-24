@@ -3839,4 +3839,184 @@ mod middleware_and_security {
 
     ctx.fiber().dispose().await.unwrap();
   }
+
+  #[tokio::test]
+  async fn global_hooks_enforce_shared_request_deadline_and_preserve_route_overrides() {
+    use tokio::sync::Notify;
+
+    // 1. Stalled pre_handler times out with HTTP 408 within request_timeout_ms.
+    let (ctx1, srv1) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    srv1.pre_handler(&ctx1, |_, _| async move { std::future::pending::<Result<Option<HttpResponseData>, ServerError>>().await }).unwrap();
+    srv1
+      .get_async(&ctx1, "/ok", |_, res| async move {
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+    assert_eq!(srv1.inject(Request::get("/ok")).await.status, 408);
+
+    // 2. Stalled global middleware times out with HTTP 408 within request_timeout_ms.
+    let (ctx2, srv2) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    srv2.wrap(&ctx2, |_, _, _| async move { std::future::pending::<Result<Option<HttpResponseData>, ServerError>>().await }).unwrap();
+    srv2
+      .get_async(&ctx2, "/ok", |_, res| async move {
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+    assert_eq!(srv2.inject(Request::get("/ok")).await.status, 408);
+
+    // 3. Stalled on_send hook times out with HTTP 408 within request_timeout_ms.
+    let (ctx3, srv3) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    srv3.on_send(&ctx3, |_, _| async move { std::future::pending::<Result<(), ServerError>>().await }).unwrap();
+    srv3
+      .get_async(&ctx3, "/ok", |_, res| async move {
+        res.text("ok");
+        Ok(())
+      })
+      .unwrap();
+    assert_eq!(srv3.inject(Request::get("/ok")).await.status, 408);
+
+    // 4. Explicit per-route timeout_ms override is honored (both longer and 0=disabled) even with global hooks,
+    //    while outer global hooks remain strictly bounded by request_timeout_ms.
+    let (ctx4, srv4) = in_mem(ServerConfig { request_timeout_ms: 40, ..ServerConfig::default() });
+    let release_long = Arc::new(Notify::new());
+    let release_dis = Arc::new(Notify::new());
+    srv4
+      .pre_handler(&ctx4, |req, _| async move {
+        if req.path() == "/slow-pre" {
+          std::future::pending::<()>().await;
+        }
+        Ok(None)
+      })
+      .unwrap();
+    srv4
+      .wrap(&ctx4, |_, res, next| async move {
+        res.set_header("x-global-mw", "1");
+        next().await
+      })
+      .unwrap();
+    srv4
+      .on_send(&ctx4, |_, res| async move {
+        res.set_header("x-global-send", "1");
+        Ok(())
+      })
+      .unwrap();
+    srv4
+      .get_async(&ctx4, "/default-stall", |_, _| async move {
+        std::future::pending::<()>().await;
+        Ok(())
+      })
+      .unwrap();
+    let rel_long_c = Arc::clone(&release_long);
+    srv4
+      .on_with_options(&ctx4, "GET", "/override-long", RouteOptions::new().with_timeout_ms(2_000), move |_, res| {
+        let n = Arc::clone(&rel_long_c);
+        async move {
+          n.notified().await;
+          res.text("long-ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+    let rel_dis_c = Arc::clone(&release_dis);
+    srv4
+      .on_with_options(&ctx4, "GET", "/override-disabled", RouteOptions::new().with_timeout_ms(0), move |_, res| {
+        let n = Arc::clone(&rel_dis_c);
+        async move {
+          n.notified().await;
+          res.text("unlimited-ok");
+          Ok(())
+        }
+      })
+      .unwrap();
+    srv4
+      .on_with_options(&ctx4, "GET", "/slow-pre", RouteOptions::new().with_timeout_ms(2_000), |_, res| async move {
+        res.text("unreachable");
+        Ok(())
+      })
+      .unwrap();
+
+    // Start both override requests, wait for /default-stall to hit the 40ms global timeout, then release them.
+    let (s_long, s_dis) = (srv4.clone(), srv4.clone());
+    let h_long = tokio::spawn(async move { s_long.inject(Request::get("/override-long")).await });
+    let h_dis = tokio::spawn(async move { s_dis.inject(Request::get("/override-disabled")).await });
+    assert_eq!(srv4.inject(Request::get("/default-stall")).await.status, 408);
+    release_long.notify_one();
+    release_dis.notify_one();
+
+    let r_long = h_long.await.unwrap();
+    assert_eq!((r_long.status, r_long.headers.get("x-global-mw").as_deref(), r_long.headers.get("x-global-send").as_deref()), (200, Some("1"), Some("1")));
+    assert_eq!(r_long.into_text().await.unwrap(), "long-ok");
+
+    let r_dis = h_dis.await.unwrap();
+    assert_eq!((r_dis.status, r_dis.headers.get("x-global-send").as_deref()), (200, Some("1")));
+    assert_eq!(r_dis.into_text().await.unwrap(), "unlimited-ok");
+
+    // Global pre_handler stalling still times out at 40ms even though route sets timeout_ms=2000.
+    assert_eq!(srv4.inject(Request::get("/slow-pre")).await.status, 408);
+  }
+
+  #[tokio::test]
+  async fn typed_handlers_per_route_hooks_fluent_request_and_response_body_helpers() {
+    use bytes::Bytes;
+    use futures_util::stream;
+    use std::net::{IpAddr, Ipv4Addr};
+
+    let (ctx, server) = in_mem(ServerConfig::default());
+
+    server.on_typed(&ctx, "GET", "/hello/:name", |req| async move { Ok(format!("hello {}", req.param("name").unwrap_or("world"))) }).unwrap();
+    server.on_typed(&ctx, "GET", "/created", |_| async move { Ok((201, "created-ok")) }).unwrap();
+    server.on_typed(&ctx, "DELETE", "/empty", |_| async move { Ok(()) }).unwrap();
+
+    let hooks = RouteHooks::new().on_send(|_, res| async move {
+      res.set_header("x-route-hook", "applied");
+      Ok(())
+    });
+    server
+      .on_typed_with(&ctx, "POST", "/echo-json", RouteOptions::new(), hooks, |req| async move {
+        let mut payload: serde_json::Value = req.json().await?;
+        payload["hdr"] = serde_json::json!(req.header_first("x-custom").unwrap_or(""));
+        payload["ip"] = serde_json::json!(req.remote_addr().unwrap_or(""));
+        HttpResponseData::json(201, &payload)
+      })
+      .unwrap();
+
+    server
+      .on_with_hooks(
+        &ctx,
+        "GET",
+        "/stream-body",
+        RouteOptions::new(),
+        RouteHooks::new().on_send(|_, res| async move {
+          res.set_header("x-stream-hook", "yes");
+          Ok(())
+        }),
+        |_, res| async move {
+          res.stream(Box::pin(stream::iter([Ok(Bytes::from_static(b"chunk-a-")), Ok(Bytes::from_static(b"chunk-b"))])));
+          Ok(())
+        },
+      )
+      .unwrap();
+
+    let r_hello = server.inject(Request::get("/hello/cordis")).await;
+    assert_eq!((r_hello.status, r_hello.body_bytes()), (200, Some(&b"hello cordis"[..])));
+    assert_eq!(r_hello.into_text().await.unwrap(), "hello cordis");
+
+    let r_created = server.inject(Request::get("/created")).await;
+    assert_eq!((r_created.status, r_created.into_text().await.unwrap().as_str()), (201, "created-ok"));
+
+    let r_empty = server.inject(Request::delete("/empty")).await;
+    assert_eq!((r_empty.status, r_empty.body.as_bytes()), (204, Some(&b""[..])));
+
+    let req_json = Request::post("/echo-json").with_header("x-custom", "fluent").with_remote_ip(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 7))).with_json(&serde_json::json!({ "ok": true })).unwrap();
+    let r_json = server.inject(req_json).await;
+    assert_eq!((r_json.status, r_json.headers.get("x-route-hook").as_deref()), (201, Some("applied")));
+    let parsed: serde_json::Value = r_json.into_json().await.unwrap();
+    assert_eq!(parsed, serde_json::json!({ "ok": true, "hdr": "fluent", "ip": "10.0.0.7" }));
+
+    let r_stream = server.inject(Request::get("/stream-body")).await;
+    assert_eq!((r_stream.status, r_stream.headers.get("x-stream-hook").as_deref(), r_stream.body_bytes()), (200, Some("yes"), None));
+    assert_eq!(r_stream.bytes().await.unwrap(), Bytes::from_static(b"chunk-a-chunk-b"));
+  }
 }

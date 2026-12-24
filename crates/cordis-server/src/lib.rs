@@ -5,9 +5,7 @@ use bytes::Bytes;
 use cordis_core::lock::{lock, read, write};
 use cordis_http::{HttpHeaders, is_valid_http_token};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits};
-#[cfg(not(target_arch = "wasm32"))]
-use futures_util::StreamExt;
-use futures_util::{Stream, stream};
+use futures_util::{Stream, StreamExt, stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use std::{
   any::{Any, TypeId},
@@ -107,7 +105,6 @@ impl Headers {
     fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(HttpHeaders::from_ntex_owned(map));
     #[cfg(not(target_arch = "wasm32"))]
     fn into_ntex(self) -> ntex::http::HeaderMap => self.0.into_ntex();
-    #[cfg(not(target_arch = "wasm32"))]
     fn extend_from(&mut self, other: Self) => self.0.extend_from(&other.0);
   }
   #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
@@ -166,6 +163,49 @@ impl FinalizedBody {
   fn from_bytes(b: Bytes) -> Self {
     if b.is_empty() { Self::Empty } else { Self::Bytes(b) }
   }
+  pub fn as_bytes(&self) -> Option<&[u8]> {
+    match self {
+      Self::Empty | Self::Head { .. } => Some(&[]),
+      Self::Bytes(b) => Some(b.as_ref()),
+      Self::Stream { .. } => None,
+    }
+  }
+  pub async fn into_bytes(self) -> Res<Bytes> {
+    match self {
+      Self::Empty | Self::Head { .. } => Ok(Bytes::new()),
+      Self::Bytes(b) => Ok(b),
+      Self::Stream { stream, .. } => {
+        let mut s = cordis_core::lock::into_inner(stream);
+        let mut first: Option<Bytes> = None;
+        let mut buf: Option<bytes::BytesMut> = None;
+        while let Some(chunk) = s.next().await {
+          let chunk = chunk?;
+          if chunk.is_empty() {
+            continue;
+          }
+          if let Some(ref mut b) = buf {
+            b.extend_from_slice(&chunk);
+          } else if let Some(prev) = first.take() {
+            let mut b = bytes::BytesMut::with_capacity(prev.len() + chunk.len());
+            b.extend_from_slice(&prev);
+            b.extend_from_slice(&chunk);
+            buf = Some(b);
+          } else {
+            first = Some(chunk);
+          }
+        }
+        Ok(buf.map(bytes::BytesMut::freeze).or(first).unwrap_or_default())
+      }
+    }
+  }
+  pub async fn into_text(self) -> Res<String> {
+    let b = self.into_bytes().await?;
+    String::from_utf8(b.to_vec()).map_err(|e| ServerError::internal(format!("invalid UTF-8 response body: {e}")))
+  }
+  pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
+    let b = self.into_bytes().await?;
+    serde_json::from_slice(&b).map_err(|e| ServerError::internal(format!("invalid JSON response body: {e}")))
+  }
 }
 
 pub struct HttpResponseData {
@@ -179,15 +219,72 @@ impl HttpResponseData {
   impl_delegators! {
     pub fn new(status: u16, body: impl Into<Bytes>) -> Self => Self { status, status_text: None, headers: Headers::new(), body: FinalizedBody::from_bytes(body.into()), force_close: false };
     pub fn text(status: u16, text: impl Into<String>) -> Self => Self::new(status, text.into().into_bytes()).with_header("content-type", "text/plain; charset=utf-8");
+    pub fn json[T: Serialize + ?Sized](status: u16, value: &T) -> Res<Self> => Ok(Self::new(status, serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?).with_header("content-type", "application/json"));
     pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self => { self.headers.set(k, v); self };
+    pub fn body_bytes(&self) -> Option<&[u8]> => self.body.as_bytes();
     #[cfg(not(target_arch = "wasm32"))]
     pub fn status_code(&self) -> ntex::http::StatusCode => ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR);
+  }
+  pub async fn bytes(self) -> Res<Bytes> {
+    self.body.into_bytes().await
+  }
+  pub async fn into_text(self) -> Res<String> {
+    self.body.into_text().await
+  }
+  pub async fn into_json<T: DeserializeOwned>(self) -> Res<T> {
+    self.body.into_json().await
   }
   fn set_status(&mut self, status: u16) {
     if self.status != status {
       self.status_text = None;
     }
     self.status = status;
+  }
+}
+
+pub trait IntoResponse {
+  fn into_response(self) -> HttpResponseData;
+}
+impl IntoResponse for HttpResponseData {
+  fn into_response(self) -> HttpResponseData {
+    self
+  }
+}
+impl IntoResponse for String {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::text(200, self)
+  }
+}
+impl IntoResponse for &'static str {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::new(200, Bytes::from_static(self.as_bytes())).with_header("content-type", "text/plain; charset=utf-8")
+  }
+}
+impl IntoResponse for Bytes {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::new(200, self)
+  }
+}
+impl IntoResponse for Vec<u8> {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::new(200, self)
+  }
+}
+impl IntoResponse for &'static [u8] {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::new(200, Bytes::from_static(self))
+  }
+}
+impl IntoResponse for () {
+  fn into_response(self) -> HttpResponseData {
+    HttpResponseData::new(204, Bytes::new())
+  }
+}
+impl<R: IntoResponse> IntoResponse for (u16, R) {
+  fn into_response(self) -> HttpResponseData {
+    let mut data = self.1.into_response();
+    data.set_status(self.0);
+    data
   }
 }
 
@@ -240,6 +337,93 @@ impl Request {
   pub fn new(m: impl Into<String>, u: impl Into<String>, h: Headers, b: Option<Vec<u8>>, lim: BodyLimit) -> Self {
     let inc = b.filter(|x| !x.is_empty()).map_or(IncomingBody::Empty, |x| IncomingBody::Buffered(x.into()));
     Self::build(canonical_method(&m.into()), u.into(), h, inc, lim, None)
+  }
+  pub fn method_url(m: impl AsRef<str>, u: impl Into<String>) -> Self {
+    Self::build(canonical_method(m.as_ref()), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn get(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("GET"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn post(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("POST"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn put(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("PUT"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn patch(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("PATCH"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn delete(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("DELETE"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn head(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("HEAD"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  pub fn options(u: impl Into<String>) -> Self {
+    Self::build(Cow::Borrowed("OPTIONS"), u.into(), Headers::new(), IncomingBody::Empty, BodyLimit::default(), None)
+  }
+  fn inner_mut(&mut self) -> &mut RequestInner {
+    if Arc::strong_count(&self.inner) > 1 {
+      let body = match &*lock(&self.inner.body) {
+        IncomingBody::Buffered(b) => IncomingBody::Buffered(b.clone()),
+        _ => IncomingBody::Empty,
+      };
+      let cloned = RequestInner {
+        method: self.inner.method.clone(),
+        url: self.inner.url.clone(),
+        path_len: self.inner.path_len,
+        query: OnceLock::new(),
+        query_index: OnceLock::new(),
+        headers: self.inner.headers.clone(),
+        body: Mutex::new(body),
+        body_limit: AtomicUsize::new(self.inner.body_limit.load(Ordering::Acquire)),
+        remote_ip: self.inner.remote_ip,
+        remote_addr: OnceLock::new(),
+        cookies: OnceLock::new(),
+        extensions: Extensions::default(),
+        app_state: OnceLock::new(),
+      };
+      self.inner = Arc::new(cloned);
+    }
+    Arc::get_mut(&mut self.inner).expect("unique RequestInner")
+  }
+  pub fn with_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+    self.inner_mut().headers.set(k, v);
+    self
+  }
+  pub fn with_append_header(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
+    self.inner_mut().headers.append(k, v);
+    self
+  }
+  pub fn with_headers(mut self, headers: Headers) -> Self {
+    self.inner_mut().headers.extend_from(headers);
+    self
+  }
+  pub fn with_body(mut self, body: impl Into<Vec<u8>>) -> Self {
+    let b = body.into();
+    let inc = if b.is_empty() { IncomingBody::Empty } else { IncomingBody::Buffered(b.into()) };
+    *lock(&self.inner_mut().body) = inc;
+    self
+  }
+  pub fn with_text(mut self, text: impl Into<String>) -> Self {
+    if !self.inner.headers.has("content-type") {
+      self.inner_mut().headers.set_str("content-type", "text/plain; charset=utf-8");
+    }
+    self.with_body(text.into().into_bytes())
+  }
+  pub fn with_json<T: Serialize + ?Sized>(self, value: &T) -> Res<Self> {
+    let bytes = serde_json::to_vec(value).map_err(|e| ServerError::internal(e.to_string()))?;
+    Ok(self.with_header("content-type", "application/json").with_body(bytes))
+  }
+  pub fn with_body_limit(mut self, lim: BodyLimit) -> Self {
+    self.inner_mut().body_limit.store(Self::limit_to_usize(lim), Ordering::Release);
+    self
+  }
+  pub fn with_remote_ip(mut self, ip: std::net::IpAddr) -> Self {
+    let inner = self.inner_mut();
+    inner.remote_ip = Some(ip);
+    inner.remote_addr = OnceLock::new();
+    self
   }
   #[cfg(not(target_arch = "wasm32"))]
   fn from_ntex(m: &str, url: String, h: Headers, body: IncomingBody, lim: BodyLimit, remote_ip: Option<std::net::IpAddr>) -> Self {
@@ -1718,7 +1902,9 @@ pub mod server {
   use super::native_rt::{PrefixIndex, RouteLookup, RouteTable, prefix_from_path};
   #[cfg(feature = "compression")]
   use super::native_rt::{compress_bytes_inner, compress_stream_inner};
-  use super::{AppStateMap, FinalizedBody, Headers, HttpResponseData, IncomingBody, NativeBody, NativeBytes, NativeChunkAcc, Request, Response, RouteParams, RoutePath, extend_ntex_headers};
+  use super::{
+    AppStateMap, FinalizedBody, Headers, HttpResponseData, IncomingBody, IntoResponse, NativeBody, NativeBytes, NativeChunkAcc, Request, Response, RouteParams, RoutePath, extend_ntex_headers,
+  };
   use crate::events::*;
   #[cfg(feature = "compression")]
   use crate::http::compression::{apply_compression_headers, select_compression};
@@ -1742,7 +1928,7 @@ pub mod server {
   use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
   use std::sync::{Arc, LazyLock, Mutex, RwLock};
   use std::time::Duration;
-  use tokio::sync::{Notify, mpsc, oneshot};
+  use tokio::sync::{Notify, mpsc, oneshot, watch};
 
   type Res<T = ()> = Result<T, ServerError>;
   type RouteRes = Res<Arc<HttpRoute>>;
@@ -1754,7 +1940,7 @@ pub mod server {
   type PreHook = Arc<dyn Fn(Request, Response) -> RouteOut + Send + Sync + 'static>;
   type OnSendHook = Arc<dyn Fn(Request, Response) -> OnSendOut + Send + Sync + 'static>;
   type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSendOut + Send + Sync + 'static>;
-  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<RouteParams>>)>)>;
+  type ChainCtx = Arc<(Arc<ServerState>, Request, Response, Vec<(u64, Arc<RouteEntry>, Option<Arc<RouteParams>>)>, RequestDeadline)>;
   pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
   pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
@@ -1768,6 +1954,20 @@ pub mod server {
     Arc::new(move |req, res, _| {
       let f = Arc::clone(&f);
       Box::pin(async move { f(req, res).await.map(|()| None) })
+    })
+  }
+
+  /// Wraps an async `(Request) -> Result<R, ServerError>` handler whose return type implements `IntoResponse`.
+  pub fn typed_handler<F, Fut, R>(f: F) -> HttpMiddleware
+  where
+    F: Fn(Request) -> Fut + Send + Sync + 'static,
+    Fut: Future<Output = Res<R>> + Send + 'static,
+    R: IntoResponse,
+  {
+    let f = Arc::new(f);
+    Arc::new(move |req, _, _| {
+      let f = Arc::clone(&f);
+      Box::pin(async move { f(req).await.map(|r| Some(r.into_response())) })
     })
   }
 
@@ -1926,9 +2126,9 @@ pub mod server {
   });
 
   macro_rules! impl_route_methods {
-    (server) => { impl_route_methods!(@emit (ctx: &Context,) (ctx,) register_route fallback); };
-    (group) => { impl_route_methods!(@emit () () register_http fallback); };
-    (@emit ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $fb:ident) => {
+    (server) => { impl_route_methods!(@emit (ctx: &Context,) (ctx,) register_route register_route_with_hooks fallback); };
+    (group) => { impl_route_methods!(@emit () () register_http register_http_with_hooks fallback); };
+    (@emit ($($ca:ident: $ct:ty,)?) ($($cp:ident,)?) $reg:ident $regh:ident $fb:ident) => {
       pub fn on<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
       where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
         self.on_with_options($($cp,)? m, p, RouteOptions::new(), h)
@@ -1936,6 +2136,18 @@ pub mod server {
       pub fn on_with_options<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, h: F) -> RouteRes
       where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
         self.$reg($($cp,)? m, p, async_handler(h), o)
+      }
+      pub fn on_with_hooks<F, Fut>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: F) -> RouteRes
+      where F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static {
+        self.$regh($($cp,)? m, p, async_handler(h), o, hooks)
+      }
+      pub fn on_typed<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, h: F) -> RouteRes
+      where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<R>> + Send + 'static, R: IntoResponse {
+        self.$reg($($cp,)? m, p, typed_handler(h), RouteOptions::new())
+      }
+      pub fn on_typed_with<F, Fut, R>(&self, $($ca: $ct,)? m: &str, p: impl Into<RoutePath>, o: RouteOptions, hooks: RouteHooks, h: F) -> RouteRes
+      where F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<R>> + Send + 'static, R: IntoResponse {
+        self.$regh($($cp,)? m, p, typed_handler(h), o, hooks)
       }
       impl_route_methods!(@verbs ($($ca: $ct,)?) ($($cp,)?) $reg:
         get/get_async=>"GET", post/post_async=>"POST", put/put_async=>"PUT", patch/patch_async=>"PATCH",
@@ -2201,6 +2413,9 @@ pub mod server {
       let handle = HttpRoute::register(ctx, "server.http_route", id, &self.state)?;
       write(&self.state.routes).insert(id, method, &full, Arc::clone(&desc), Arc::new((desc, h)));
       Ok(handle)
+    }
+    pub fn register_route_with_hooks(&self, ctx: &Context, m: &str, p: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions, hooks: RouteHooks) -> RouteRes {
+      self.register_route(ctx, m, p, wrap_with_hooks(h, hooks), options)
     }
     impl_route_methods!(server);
     pub fn prefix_fallback(&self, ctx: &Context, prefix: impl Into<RoutePath>, h: HttpMiddleware, options: RouteOptions) -> Res<Arc<FallbackHandle>> {
@@ -2544,8 +2759,104 @@ pub mod server {
     Some(c)
   }
 
+  #[derive(Clone, Default)]
+  struct RequestDeadline {
+    base: Option<tokio::time::Instant>,
+    extra_ns: Option<Arc<AtomicU64>>,
+    pause: Option<watch::Sender<bool>>,
+  }
+  impl RequestDeadline {
+    fn from_ms(ms: u64, track_extra: bool) -> Self {
+      if ms == 0 { Self::default() } else { Self { base: Some(tokio::time::Instant::now() + Duration::from_millis(ms)), extra_ns: track_extra.then(|| Arc::new(AtomicU64::new(0))), pause: None } }
+    }
+    fn effective(&self) -> Option<tokio::time::Instant> {
+      let base = self.base?;
+      let extra = self.extra_ns.as_ref().map_or(0, |a| a.load(Ordering::Acquire));
+      Some(if extra == 0 { base } else { base + Duration::from_nanos(extra) })
+    }
+    fn with_pause(&self, tx: watch::Sender<bool>) -> Self {
+      Self { base: self.base, extra_ns: self.extra_ns.clone(), pause: Some(tx) }
+    }
+  }
+
   async fn with_timeout<T>(ms: u64, fut: impl Future<Output = Res<T>>) -> Res<T> {
     if ms == 0 { fut.await } else { tokio::time::timeout(Duration::from_millis(ms), fut).await.unwrap_or_else(|_| Err(HttpError::new(408, Some("Request Timeout")).into())) }
+  }
+  async fn with_deadline<T>(deadline: Option<tokio::time::Instant>, fut: impl Future<Output = Res<T>>) -> Res<T> {
+    match deadline {
+      None => fut.await,
+      Some(dl) => {
+        if tokio::time::Instant::now() >= dl {
+          return Err(HttpError::new(408, Some("Request Timeout")).into());
+        }
+        tokio::time::timeout_at(dl, fut).await.unwrap_or_else(|_| Err(HttpError::new(408, Some("Request Timeout")).into()))
+      }
+    }
+  }
+  async fn with_route_timeout<T>(override_ms: Option<u64>, dl: &RequestDeadline, fut: impl Future<Output = Res<T>>) -> Res<T> {
+    let Some(ms) = override_ms else {
+      return with_deadline(dl.effective(), fut).await;
+    };
+    struct PauseGuard<'a>(&'a RequestDeadline, Option<tokio::time::Instant>);
+    impl Drop for PauseGuard<'_> {
+      fn drop(&mut self) {
+        if let Some(start) = self.1
+          && let Some(extra) = &self.0.extra_ns
+        {
+          let ns = start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
+          extra.fetch_add(ns, Ordering::AcqRel);
+        }
+        if let Some(tx) = &self.0.pause {
+          let _ = tx.send(false);
+        }
+      }
+    }
+    let started = dl.base.map(|_| {
+      if let Some(tx) = &dl.pause {
+        let _ = tx.send(true);
+      }
+      tokio::time::Instant::now()
+    });
+    let _guard = PauseGuard(dl, started);
+    with_timeout(ms, fut).await
+  }
+  async fn with_pausable_deadline<T>(mut dl: tokio::time::Instant, pause_rx: &mut watch::Receiver<bool>, fut: impl Future<Output = Res<T>>) -> Res<T> {
+    let timer = async move {
+      loop {
+        if *pause_rx.borrow() {
+          let rem = dl.saturating_duration_since(tokio::time::Instant::now());
+          while *pause_rx.borrow() {
+            if pause_rx.changed().await.is_err() {
+              std::future::pending::<()>().await;
+            }
+          }
+          dl = tokio::time::Instant::now() + rem;
+          continue;
+        }
+        if tokio::time::Instant::now() >= dl {
+          return;
+        }
+        tokio::select! {
+          biased;
+          _ = tokio::time::sleep_until(dl) => {
+            if !*pause_rx.borrow() {
+              return;
+            }
+          }
+          res = pause_rx.changed() => {
+            if res.is_err() {
+              tokio::time::sleep_until(dl).await;
+              return;
+            }
+          }
+        }
+      }
+    };
+    tokio::select! {
+      biased;
+      res = fut => res,
+      _ = timer => Err(HttpError::new(408, Some("Request Timeout")).into()),
+    }
   }
   fn noop_next() -> RouteNext {
     static NOOP: LazyLock<RouteNext> = LazyLock::new(|| Arc::new(|| Box::pin(async { Ok(None) })));
@@ -2569,7 +2880,7 @@ pub mod server {
     }
   }
 
-  async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res<bool> {
+  async fn run_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<bool> {
     if !state.has_fallbacks.load(Ordering::Acquire) {
       return Ok(false);
     }
@@ -2584,8 +2895,7 @@ pub mod server {
       }
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       res.status(404);
-      let timeout_ms = entry.0.options.timeout_ms.unwrap_or(state.config.request_timeout_ms);
-      if let Some(data) = with_timeout(timeout_ms, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
+      if let Some(data) = with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req.clone(), res.clone(), noop_next())).await? {
         res.apply_data(data);
         return Ok(true);
       }
@@ -2596,12 +2906,11 @@ pub mod server {
     Ok(false)
   }
 
-  async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext) -> Res<Option<HttpResponseData>> {
-    let timeout_ms = entry.0.options.timeout_ms.unwrap_or(state.config.request_timeout_ms);
+  async fn invoke_route_entry(state: &Arc<ServerState>, entry: &Arc<RouteEntry>, req: Request, res: &Response, next: RouteNext, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
     if !state.ctx.has_hooks_of::<ServerRouteRequestEvent>() {
-      return with_timeout(timeout_ms, (entry.1)(req, res.clone(), next)).await;
+      return with_route_timeout(entry.0.options.timeout_ms, dl, (entry.1)(req, res.clone(), next)).await;
     }
-    with_timeout(timeout_ms, async {
+    with_route_timeout(entry.0.options.timeout_ms, dl, async {
       let (h, rc, rsc) = (Arc::clone(&entry.1), req.clone(), res.clone());
       let p = Arc::new(ServerRouteRequestPayload { req, res: res.clone(), route: Arc::clone(&entry.0) });
       let cb = move || Box::pin(async move { Ok(h(rc, rsc, next).await) }) as BoxFuture<'static, _>;
@@ -2610,7 +2919,7 @@ pub mod server {
     .await
   }
 
-  async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response) -> Res<Option<HttpResponseData>> {
+  async fn dispatch_route_and_fallbacks(state: &Arc<ServerState>, req: &Request, res: &Response, dl: &RequestDeadline) -> Res<Option<HttpResponseData>> {
     let method = lowercase_method(req.method());
     let has_route_check = state.ctx.has_hooks_of::<ServerRouteCheckEvent>();
     let lookup = read(&state.routes).lookup(&method, req.path(), has_route_check);
@@ -2618,9 +2927,9 @@ pub mod server {
       RouteLookup::Single(entry, params) => {
         let req = params.map_or_else(|| req.clone(), |p| req.with_params_arc(p));
         req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
-        if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, &entry, req, res, noop_next()).await? }
+        if has_route_check && route_bailed(state, req.clone(), &entry.0) { None } else { invoke_route_entry(state, &entry, req, res, noop_next(), dl).await? }
       }
-      RouteLookup::Matched(matched) => run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched)), 0).await?,
+      RouteLookup::Matched(matched) => run_chain(Arc::new((Arc::clone(state), req.clone(), res.clone(), matched, dl.clone())), 0).await?,
       RouteLookup::MethodNotAllowed(allow_hdr) => return Err(HttpError::new(405, Some("Method Not Allowed")).with_header("allow", allow_hdr).into()),
       RouteLookup::OtherMethods(other_methods) => {
         let mut allowed = BTreeSet::new();
@@ -2645,42 +2954,56 @@ pub mod server {
     if let Some(data) = out {
       return Ok(Some(data));
     }
-    if !res.is_finalized() && !run_fallbacks(state, req, res).await? {
+    if !res.is_finalized() && !run_fallbacks(state, req, res, dl).await? {
       return Err(HttpError::new(404, Some("Not Found")).into());
     }
     Ok(None)
   }
 
   async fn dispatch_http_request(state: &Arc<ServerState>, req: &Request, res: &Response, on_send_ran: &mut bool) -> Res {
+    let has_global = state.has_global_hooks.load(Ordering::Acquire);
+    let dl = RequestDeadline::from_ms(state.config.request_timeout_ms, has_global);
     if state.ctx.has_hooks_of::<ServerRequestEvent>() {
       let payload = Arc::new(ServerRequestPayload { req: req.clone(), res: res.clone() });
-      with_timeout(state.config.request_timeout_ms, async { state.ctx.events().cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? })
-        .await?;
+      with_deadline(dl.effective(), async { state.ctx.events().cascade_async::<ServerRequestEvent, _>(payload, || Box::pin(async { Ok(Ok(())) })).await.map_err(ServerError::from)? }).await?;
       if res.is_finalized() {
-        if state.has_global_hooks.load(Ordering::Acquire) {
+        if has_global {
           let snap = Arc::clone(&read(&state.global_hooks).snapshot);
           *on_send_ran = true;
-          run_on_send_hooks(&snap.on_send, req, res).await?;
+          with_deadline(dl.effective(), run_on_send_hooks(&snap.on_send, req, res)).await?;
         }
         return Ok(());
       }
     }
-    if !state.has_global_hooks.load(Ordering::Acquire) {
-      if let Some(data) = dispatch_route_and_fallbacks(state, req, res).await? {
+    if !has_global {
+      if let Some(data) = dispatch_route_and_fallbacks(state, req, res, &dl).await? {
         res.apply_data(data);
       }
       return Ok(());
     }
     let snap = Arc::clone(&read(&state.global_hooks).snapshot);
-    run_pre_handlers(&snap.pre_handlers, req, res).await?;
+    with_deadline(dl.effective(), run_pre_handlers(&snap.pre_handlers, req, res)).await?;
     if !res.is_finalized() {
       let out = if snap.middlewares.is_empty() {
-        dispatch_route_and_fallbacks(state, req, res).await?
-      } else {
+        dispatch_route_and_fallbacks(state, req, res, &dl).await?
+      } else if let Some(cur_dl) = dl.effective() {
+        let (pause_tx, mut pause_rx) = watch::channel(false);
+        let mw_dl = dl.with_pause(pause_tx);
         let st = Arc::clone(state);
+        with_pausable_deadline(
+          cur_dl,
+          &mut pause_rx,
+          run_mw_chain(Arc::clone(&snap.middlewares), req.clone(), res.clone(), move |r, rs| {
+            let (st, mw_dl) = (Arc::clone(&st), mw_dl.clone());
+            Box::pin(async move { dispatch_route_and_fallbacks(&st, &r, &rs, &mw_dl).await }) as RouteOut
+          }),
+        )
+        .await?
+      } else {
+        let (st, mw_dl) = (Arc::clone(state), dl.clone());
         run_mw_chain(Arc::clone(&snap.middlewares), req.clone(), res.clone(), move |r, rs| {
-          let st = Arc::clone(&st);
-          Box::pin(async move { dispatch_route_and_fallbacks(&st, &r, &rs).await }) as RouteOut
+          let (st, mw_dl) = (Arc::clone(&st), mw_dl.clone());
+          Box::pin(async move { dispatch_route_and_fallbacks(&st, &r, &rs, &mw_dl).await }) as RouteOut
         })
         .await?
       };
@@ -2689,14 +3012,14 @@ pub mod server {
       }
     }
     *on_send_ran = true;
-    run_on_send_hooks(&snap.on_send, req, res).await?;
+    with_deadline(dl.effective(), run_on_send_hooks(&snap.on_send, req, res)).await?;
     Ok(())
   }
 
   fn run_chain(ctx: ChainCtx, idx: usize) -> RouteOut {
     Box::pin(async move {
       let Some((_, entry, params)) = ctx.3.get(idx) else { return Ok(None) };
-      let (state, res) = (&ctx.0, &ctx.2);
+      let (state, res, dl) = (&ctx.0, &ctx.2, &ctx.4);
       let req = params.as_ref().map_or_else(|| ctx.1.clone(), |p| ctx.1.with_params_arc(Arc::clone(p)));
       req.set_body_limit(entry.0.options.body_limit.unwrap_or(state.config.body_limit));
       if state.ctx.has_hooks_of::<ServerRouteCheckEvent>() && route_bailed(state, req.clone(), &entry.0) {
@@ -2708,7 +3031,7 @@ pub mod server {
         let n = Arc::clone(&ctx);
         Arc::new(move || run_chain(Arc::clone(&n), idx + 1))
       };
-      invoke_route_entry(state, entry, req, res, next).await
+      invoke_route_entry(state, entry, req, res, next, dl).await
     })
   }
 
@@ -4700,5 +5023,5 @@ pub use middleware::rate_limit;
 pub use middleware::static_files;
 pub use protocol::*;
 #[cfg(not(target_arch = "wasm32"))]
-pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware};
+pub use server::{FallbackHandle, HttpMiddleware, HttpRoute, RouteGroup, RouteHooks, RouteNext, Server, ServerHookHandle, async_handler, async_middleware, typed_handler};
 pub use wasm::{WasmHttpHandler, WasmPluginHandler};
