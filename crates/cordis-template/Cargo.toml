@@ -17,7 +17,6 @@ cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
 cordis-package-wasm = { path = "../cordis-package-wasm", default-features = false }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
-postcard = { workspace = true }
 serde = { workspace = true, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -26,7 +25,7 @@ cordis-server = { path = "../cordis-server", default-features = false, optional 
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 serde_json = { workspace = true, features = ["unbounded_depth"] }
-tokio = { workspace = true, features = ["macros", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
 url = { workspace = true }
 
 [lints]

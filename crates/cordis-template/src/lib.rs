@@ -138,13 +138,14 @@ impl From<IntegrityError> for TemplateError {
     Self::Integrity(e)
   }
 }
-macro_rules! impl_codec_err {
-  ($($t:ty),*) => { $(impl From<$t> for TemplateError { fn from(e: $t) -> Self { Self::Codec(e.to_string()) } })* };
+impl From<cordis_integrity::codec::PostcardDecodeError> for TemplateError {
+  fn from(e: cordis_integrity::codec::PostcardDecodeError) -> Self {
+    Self::Codec(e.to_string())
+  }
 }
-impl_codec_err!(postcard::Error, cordis_integrity::codec::PostcardDecodeError);
 
 pub fn template_value_to_postcard(value: &TemplateValue) -> Result<Vec<u8>, TemplateError> {
-  Ok(encode_postcard(value)?)
+  encode_postcard(value).map_err(|e| TemplateError::Codec(e.to_string()))
 }
 
 pub fn template_value_from_postcard(bytes: &[u8]) -> Result<TemplateValue, TemplateError> {
@@ -1192,7 +1193,7 @@ pub struct CompiledTemplate {
 }
 impl CompiledTemplate {
   pub fn to_postcard(&self) -> Result<Vec<u8>, TemplateError> {
-    Ok(encode_postcard(self)?)
+    encode_postcard(self).map_err(|e| TemplateError::Codec(e.to_string()))
   }
   pub fn from_postcard(b: &[u8]) -> Result<Self, TemplateError> {
     Self::from_postcard_with_limits(b, &VmLimits::default())

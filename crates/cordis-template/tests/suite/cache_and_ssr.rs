@@ -1384,3 +1384,138 @@ async fn per_entry_atomic_slots_handle_concurrent_cold_start_shrink_hmr_dir_evic
     watcher.dispose();
   }
 }
+
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+#[tokio::test]
+async fn live_loopback_tcp_streaming_error_redaction_and_missing_service_errors() {
+  use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicUsize, Ordering},
+  };
+
+  use cordis_server::{Server, ServerConfig, ServerErrorEvent};
+  use cordis_template::{mount_template_route, mount_template_stream_route, template_component};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpStream;
+
+  fn decode_chunked_strict(raw: &[u8]) -> Vec<u8> {
+    let mut data = raw;
+    let mut out = Vec::new();
+    loop {
+      let pos = data.windows(2).position(|w| w == b"\r\n").unwrap_or_else(|| panic!("missing chunk size CRLF in {:?}", String::from_utf8_lossy(raw)));
+      let size_str = std::str::from_utf8(&data[..pos]).expect("UTF-8 chunk size").split(';').next().unwrap().trim();
+      let size = usize::from_str_radix(size_str, 16).unwrap_or_else(|e| panic!("invalid chunk size `{size_str}` ({e}) in {:?}", String::from_utf8_lossy(raw)));
+      data = &data[pos + 2..];
+      if size == 0 {
+        assert!(data.ends_with(b"\r\n"), "missing terminal CRLF after 0-chunk in {:?}", String::from_utf8_lossy(raw));
+        return out;
+      }
+      assert!(data.len() >= size + 2, "truncated chunk payload (expected {size} bytes + CRLF) in {:?}", String::from_utf8_lossy(raw));
+      out.extend_from_slice(&data[..size]);
+      assert_eq!(&data[size..size + 2], b"\r\n", "missing CRLF after chunk payload in {:?}", String::from_utf8_lossy(raw));
+      data = &data[size + 2..];
+    }
+  }
+
+  async fn tcp_get(port: u16, path: &str) -> (u16, HashMap<String, String>, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).await.expect("connect to loopback server");
+    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.expect("write HTTP request");
+    stream.flush().await.expect("flush HTTP request");
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).await.expect("read HTTP response");
+
+    let head_end = raw.windows(4).position(|w| w == b"\r\n\r\n").unwrap_or_else(|| panic!("malformed HTTP response: {:?}", String::from_utf8_lossy(&raw)));
+    let head = std::str::from_utf8(&raw[..head_end]).expect("UTF-8 response headers");
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().expect("HTTP status line");
+    let status: u16 = status_line.split_whitespace().nth(1).expect("HTTP status code").parse().expect("u16 status code");
+    let mut headers = HashMap::new();
+    for line in lines {
+      if let Some((k, v)) = line.split_once(':') {
+        headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+      }
+    }
+    let body_raw = &raw[head_end + 4..];
+    let body_bytes = if headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")) { decode_chunked_strict(body_raw) } else { body_raw.to_vec() };
+    (status, headers, String::from_utf8(body_bytes).expect("UTF-8 response body"))
+  }
+
+  // 1. Missing `Server` service error path for both buffered and streaming mounts.
+  let no_server_ctx = cordis_core::Context::new();
+  let err_buf = mount_template_route(&no_server_ctx, "/missing-srv", "home.cordis", |_| HashMap::new()).err().expect("missing Server should error");
+  assert!(matches!(err_buf, TemplateError::Render(ref m) if m.contains("Server")), "expected missing Server error, got {err_buf:?}");
+  let err_stream = mount_template_stream_route(&no_server_ctx, "/missing-srv-stream", "home.cordis", |_| HashMap::new()).err().expect("missing Server should error");
+  assert!(matches!(err_stream, TemplateError::Render(ref m) if m.contains("Server")), "expected missing Server error, got {err_stream:?}");
+
+  // 2. Missing `TemplateService` error path when `Server` is registered on a live loopback socket.
+  let ctx = cordis_core::Context::new();
+  let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+  let observed_hook = Arc::clone(&observed);
+  ctx
+    .events()
+    .on_cascade_async::<ServerErrorEvent, _>(
+      move |p, next| {
+        let observed_hook = Arc::clone(&observed_hook);
+        Box::pin(async move {
+          observed_hook.lock().unwrap().push(p.error.to_string());
+          next().await
+        })
+      },
+      Default::default(),
+    )
+    .unwrap();
+
+  let server = Server::start(&ctx, ServerConfig { host: "127.0.0.1".into(), port: 0, max_port: None, ..ServerConfig::default() }).await.expect("start loopback server");
+  let err_tpl_buf = mount_template_route(&ctx, "/missing-tpl", "home.cordis", |_| HashMap::new()).err().expect("missing TemplateService should error");
+  assert!(matches!(err_tpl_buf, TemplateError::Render(ref m) if m.contains("TemplateService")), "expected missing TemplateService error, got {err_tpl_buf:?}");
+  let err_tpl_stream = mount_template_stream_route(&ctx, "/missing-tpl-stream", "home.cordis", |_| HashMap::new()).err().expect("missing TemplateService should error");
+  assert!(matches!(err_tpl_stream, TemplateError::Render(ref m) if m.contains("TemplateService")), "expected missing TemplateService error, got {err_tpl_stream:?}");
+
+  // 3. Register TemplateService and test `mount_template_stream_route` over real loopback TCP sockets.
+  let fiber = ctx.use_component(template_component()).unwrap();
+  fiber.await_active().await.unwrap();
+  let svc = ctx.get_service::<TemplateService>().unwrap();
+  svc.register_template("components/Badge.cordis", "<span>{label}</span>").unwrap();
+  svc.register_template("pages/Live.cordis", "---\nimport Badge from \"../components/Badge.cordis\";\n---\n<main><h1>{title}</h1><Badge label=\"tcp\" /></main>").unwrap();
+  svc.register_host_fn("boom", |_| Err("secret-live-tcp-stack-trace".into()));
+  svc.register_template("pages/Broken.cordis", "---\nconst x = boom();\n---\n<p>{x}</p>").unwrap();
+
+  let counter = Arc::new(AtomicUsize::new(0));
+  let counter_stream = Arc::clone(&counter);
+  let _r_stream = mount_template_stream_route(&ctx, "/live-stream", "pages/Live.cordis", move |_| {
+    let n = counter_stream.fetch_add(1, Ordering::SeqCst) + 1;
+    props([("title", TemplateValue::from(format!("Socket-{n}")))])
+  })
+  .unwrap();
+  let _r_broken_buf = mount_template_route(&ctx, "/live-broken-buf", "pages/Broken.cordis", |_| HashMap::new()).unwrap();
+  let _r_broken_stream = mount_template_stream_route(&ctx, "/live-broken-stream", "pages/Broken.cordis", |_| HashMap::new()).unwrap();
+
+  let port = server.port();
+  let mut nonces = Vec::new();
+  for expected in ["<main><h1>Socket-1</h1><span>tcp</span></main>", "<main><h1>Socket-2</h1><span>tcp</span></main>"] {
+    let (status, headers, body) = tcp_get(port, "/live-stream").await;
+    assert_eq!(status, 200);
+    assert!(headers.get("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked")), "expected chunked transfer-encoding, got {headers:?}");
+    assert!(headers.get("content-type").is_some_and(|v| v.contains("text/html")), "expected text/html content-type, got {headers:?}");
+    let csp = headers.get("content-security-policy").expect("streaming TCP route must emit CSP nonce header");
+    let nonce = csp.strip_prefix("script-src 'nonce-").and_then(|s| s.strip_suffix('\'')).expect("valid CSP nonce header");
+    assert_eq!(nonce.len(), 22);
+    nonces.push(nonce.to_owned());
+    assert_eq!(body, expected);
+  }
+  assert_ne!(nonces[0], nonces[1], "live TCP streaming requests must rotate CSP nonces");
+
+  // 4. 500 error redaction over real loopback TCP sockets for both buffered and streaming routes.
+  for path in ["/live-broken-buf", "/live-broken-stream"] {
+    let (status, _, body) = tcp_get(port, path).await;
+    assert_eq!(status, 500, "expected 500 for {path}, got {status}: {body}");
+    assert!(body.contains("Internal Server Error"), "expected generic 500 message for {path}, got: {body}");
+    assert!(!body.contains("secret-live-tcp-stack-trace"), "leaked internal host error over TCP for {path}: {body}");
+  }
+
+  let seen = observed.lock().unwrap().clone();
+  assert!(seen.iter().filter(|m| m.contains("secret-live-tcp-stack-trace")).count() >= 2, "ServerErrorEvent should receive full diagnostics for both 500 routes: {seen:?}");
+
+  ctx.fiber().dispose().await.unwrap();
+}
