@@ -1262,4 +1262,40 @@ fn background_imagesrcset_csp_nonce_and_linear_escape_regressions() {
   let mixed_attr = format!("{}&{}", r#"a="1" b='2' "#.repeat(2048), r#"c="3""#.repeat(512));
   let expected_attr = mixed_attr.replace('&', "&amp;").replace('"', "&quot;").replace('\'', "&#39;");
   assert_esc(escape_attr, write_escaped_attr, &mixed_attr, &expected_attr);
+
+  // CSS comment token-boundary preservation: comments between identifiers and forbidden functions must be rejected
+  for bad_css in [
+    "div { background: foo/* */url(https://evil.test/a); }", "div { background: a/**/url(https://evil.test/a); }", "div { width: foo/**/expression(alert(1)); }",
+    "div { background: a/* */image-set(\"https://evil.test/a\" 1x); }", "div { background: a/* */-webkit-image-set(\"https://evil.test/a\" 1x); }", "a/**/@import \"https://evil.test/x.css\";",
+  ] {
+    assert!(!is_safe_head_element(&HeadElement::Style(bad_css.into())), "comment-boundary CSS bypass must be rejected: {bad_css}");
+  }
+  assert!(is_safe_head_element(&HeadElement::Style("div { /* safe comment */ color: red; }".into())));
+
+  // Deterministic HTML5 unquoted/self-closing behavior in scan_tag_open_with regardless of trailing `{`
+  use cordis_ssr::{find_closing_brace, scan_tag_open_with};
+  assert_eq!(scan_tag_open_with(" a=foo'bar>tail {later}", Some(find_closing_brace)), Ok((" a=foo'bar", "tail {later}", false)));
+  assert_eq!(scan_tag_open_with(" a=foo\"bar>tail {later}", Some(find_closing_brace)), Ok((" a=foo\"bar", "tail {later}", false)));
+  assert_eq!(scan_tag_open_with(" href=https://example.com/>tail {later}", Some(find_closing_brace)), Ok((" href=https://example.com/", "tail {later}", false)));
+  assert_eq!(scan_tag_open_with(" x={a}/>rest", Some(find_closing_brace)), Ok((" x={a}", "rest", true)));
+  // Linear O(N) scanning with many tags followed by a trailing `{`
+  let mut many_tags = " a=1 />".repeat(4000);
+  many_tags.push_str("{tail}");
+  let mut cursor = many_tags.as_str();
+  let mut count = 0usize;
+  while let Ok((_, after, sc)) = scan_tag_open_with(cursor, Some(find_closing_brace)) {
+    assert!(sc);
+    count += 1;
+    if after == "{tail}" {
+      break;
+    }
+    cursor = after;
+  }
+  assert_eq!(count, 4000);
+
+  // O(N) script-JSON escaping on U+2028/U+2029-heavy input with no `<`/`>`/`&`
+  let ls_heavy = "\u{2028}\u{2029}".repeat(8192);
+  let ls_esc = escape_script_json(&ls_heavy);
+  assert_eq!(ls_esc.len(), 8192 * 12);
+  assert!(!ls_esc.contains('\u{2028}') && !ls_esc.contains('\u{2029}'));
 }
