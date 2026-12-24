@@ -1,5 +1,5 @@
-use crate::codec::{DEFAULT_MAX_WIRE_PAYLOAD_BYTES, GuestError, decode, decode_bounded_with_depth};
-use crate::config::{self, MAX_CONFIG_DECODE_DEPTH, WireConfigValue};
+use crate::codec::{GuestError, decode};
+use crate::config::{self, WireConfigValue};
 use crate::{String, Vec, format, runtime};
 
 /// Trait implemented by `cordis:plugin@1.0.0` guest plugins.
@@ -35,12 +35,15 @@ pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), 
   }
   let raw_err = match decode::<P::Config>(config_bytes) {
     Ok(cfg) => return P::apply(cfg),
+    Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => return Err(fmt_err(err)),
     Err(err) => err,
   };
-  if let Ok(wire_val) = decode_bounded_with_depth::<WireConfigValue>(config_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_CONFIG_DECODE_DEPTH) {
-    return P::apply(config::decode_wire_config::<P::Config>(&wire_val).map_err(fmt_err)?);
+  match decode::<WireConfigValue>(config_bytes) {
+    Ok(wire_val) => P::apply(config::decode_wire_config::<P::Config>(&wire_val).map_err(fmt_err)?),
+    Err(err @ (GuestError::PayloadTooLarge { .. } | GuestError::DepthExceeded { .. })) => Err(fmt_err(err)),
+    Err(err @ GuestError::TrailingBytes { remaining }) if !matches!(raw_err, GuestError::TrailingBytes { remaining: raw_rem } if raw_rem <= remaining) => Err(fmt_err(err)),
+    Err(_) => Err(fmt_err(raw_err)),
   }
-  Err(fmt_err(raw_err))
 }
 
 /// Exports a [`CordisPlugin`] trait implementation for `cordis:plugin@1.0.0`.
