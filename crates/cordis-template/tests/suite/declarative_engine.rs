@@ -2126,3 +2126,166 @@ fn budgeted_streaming_attr_sanitization_enforces_fuel_and_alloc_limits() {
   assert_eq!(cordis_template::alloc_weight_capped(&big_list, 64), big_list.alloc_weight_capped(64));
   assert!(cordis_template::alloc_weight_capped(&big_list, 64) > 64);
 }
+
+#[tokio::test]
+async fn cooperative_cancellation_stops_vm_budget_and_render_context_early() {
+  use std::sync::atomic::AtomicBool;
+
+  // 1. Direct VmBudget::charge_fuel and charge_loop_iteration honour the cancel flag in O(1).
+  let flag = Arc::new(AtomicBool::new(true));
+  let mut budget = VmBudget::new(VmLimits::default()).with_cancel_flag(Arc::clone(&flag));
+  assert!(matches!(budget.charge_fuel(1, SourceSpan::new(1, 1, 0)), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+  assert!(matches!(budget.charge_loop_iteration(SourceSpan::new(1, 2, 1)), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+
+  // Clearing the flag via set_cancel_flag(None) restores normal budget accounting.
+  budget.set_cancel_flag(None);
+  budget.charge_fuel(1, SourceSpan::default()).unwrap();
+  budget.charge_loop_iteration(SourceSpan::default()).unwrap();
+
+  // Re-attaching a false flag succeeds until flipped.
+  flag.store(false, Ordering::Relaxed);
+  budget.set_cancel_flag(Some(Arc::clone(&flag)));
+  let env = props([("x", TemplateValue::Int(41))]);
+  let empty_hosts = HostRegistry::new();
+  assert_eq!(eval_expression("x + 1", &env, &empty_hosts, &mut budget).unwrap(), TemplateValue::Int(42));
+  flag.store(true, Ordering::Relaxed);
+  assert!(matches!(eval_expression("x + 1", &env, &empty_hosts, &mut budget), Err(TemplateError::Vm { kind: VmErrorKind::Cancelled, .. })));
+
+  // 2. Mid-evaluation cancellation from a host function stops remaining expression evaluation.
+  let expr_cancel = Arc::new(AtomicBool::new(false));
+  let expr_calls = Arc::new(AtomicUsize::new(0));
+  let mut expr_hosts = HostRegistry::new();
+  let (c_hook, n_hook) = (Arc::clone(&expr_cancel), Arc::clone(&expr_calls));
+  expr_hosts.insert(
+    "step".into(),
+    Arc::new(move |args: &[TemplateValue]| {
+      n_hook.fetch_add(1, Ordering::Relaxed);
+      c_hook.store(true, Ordering::Relaxed);
+      Ok(args.first().cloned().unwrap_or(TemplateValue::Int(1)))
+    }),
+  );
+  let mut expr_budget = VmBudget::new(VmLimits::default()).with_cancel_flag(Arc::clone(&expr_cancel));
+  let err = eval_expression("step(1) + step(2) + step(3)", &HashMap::new(), &expr_hosts, &mut expr_budget).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {err:?}");
+  assert_eq!(expr_calls.load(Ordering::Relaxed), 1, "subsequent host calls must not run after cancel");
+
+  // 3. RenderContext cancellation stops template loop evaluation early across sync, async, and stream modes.
+  let tpl = compile("{#each xs as x}{tick(x)}{/each}");
+  let loop_props = props([("xs", TemplateValue::List((0..100).map(TemplateValue::Int).collect()))]);
+  let loop_cancel = Arc::new(AtomicBool::new(false));
+  let loop_calls = Arc::new(AtomicUsize::new(0));
+  let mut hosts = HostRegistry::new();
+  let (lc, ln) = (Arc::clone(&loop_cancel), Arc::clone(&loop_calls));
+  hosts.insert(
+    "tick".into(),
+    Arc::new(move |args: &[TemplateValue]| {
+      let seen = ln.fetch_add(1, Ordering::Relaxed) + 1;
+      if seen >= 3 {
+        lc.store(true, Ordering::Relaxed);
+      }
+      Ok(args.first().cloned().unwrap_or(TemplateValue::Null))
+    }),
+  );
+
+  let mut ctx = RenderContext::new().with_cancel_flag(Arc::clone(&loop_cancel));
+  ctx.hosts = Arc::new(hosts);
+
+  let sync_err = render_to_string(&tpl, &loop_props, &ctx).unwrap_err();
+  assert!(matches!(sync_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled in sync render, got {sync_err:?}");
+  assert_eq!(loop_calls.load(Ordering::Relaxed), 3, "loop must stop right after iteration 3 sets cancel flag");
+
+  // Pre-set cancel flag also aborts render_to_string_async and render_stream before any host call runs.
+  loop_calls.store(0, Ordering::Relaxed);
+  let async_err = render_to_string_async(&tpl, &loop_props, &ctx).await.unwrap_err();
+  assert!(matches!(async_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled in async render, got {async_err:?}");
+  assert_eq!(loop_calls.load(Ordering::Relaxed), 0);
+
+  let stream_err = render_stream(&tpl, &loop_props, &ctx).err().expect("render_stream should fail when cancelled");
+  assert!(matches!(stream_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled in stream render, got {stream_err:?}");
+  assert_eq!(loop_calls.load(Ordering::Relaxed), 0);
+
+  // Clearing cancel flag via set_cancel_flag(None) lets the full 100-item loop complete.
+  ctx.set_cancel_flag(None);
+  let html = render_to_string(&tpl, &loop_props, &ctx).unwrap();
+  assert_eq!(loop_calls.load(Ordering::Relaxed), 100);
+  assert!(html.starts_with("0123") && html.ends_with("9899"));
+}
+
+#[test]
+fn error_redaction_returns_static_labels_without_payload_leakage_while_preserving_display() {
+  use cordis_integrity::IntegrityError;
+  use std::sync::atomic::AtomicBool;
+
+  // Verify `const fn` usability at compile time.
+  const CANCEL_LABEL: &str = VmErrorKind::Cancelled.redacted_label();
+  const CANCEL_MSG: &str = TemplateError::Vm { kind: VmErrorKind::Cancelled, span: SourceSpan::new(1, 1, 0) }.redacted_message();
+  assert_eq!(CANCEL_LABEL, "template eval error: cancelled");
+  assert_eq!(CANCEL_MSG, CANCEL_LABEL);
+
+  let sp = SourceSpan::new(4, 9, 42);
+  let vm_cases: &[(VmErrorKind, &str, &str)] = &[
+    (VmErrorKind::FuelExhausted { limit: 777 }, "template eval error: fuel exhausted", "777"),
+    (VmErrorKind::DepthExceeded { limit: 88 }, "template eval error: depth exceeded", "88"),
+    (VmErrorKind::LoopLimitExceeded { limit: 99 }, "template eval error: loop limit exceeded", "99"),
+    (VmErrorKind::AllocationLimitExceeded { limit: 4096 }, "template eval error: allocation limit exceeded", "4096"),
+    (VmErrorKind::UnknownHostFunction("SECRET_FN_NAME".into()), "template eval error: host function not allowlisted", "SECRET_FN_NAME"),
+    (VmErrorKind::HostCallFailed("SECRET_HOST_TOKEN_XYZ".into()), "template eval error: host call failed", "SECRET_HOST_TOKEN_XYZ"),
+    (VmErrorKind::TypeMismatch("SECRET_TYPE_INFO".into()), "template eval error: type mismatch", "SECRET_TYPE_INFO"),
+    (VmErrorKind::ArithmeticError("SECRET_ARITH_DETAIL".into()), "template eval error: arithmetic error", "SECRET_ARITH_DETAIL"),
+    (VmErrorKind::Cancelled, "template eval error: cancelled", "evaluation cancelled"),
+  ];
+
+  for (kind, expected_label, display_token) in vm_cases {
+    assert_eq!(kind.redacted_label(), *expected_label);
+    let err = TemplateError::vm(kind.clone(), sp);
+    assert_eq!(err.redacted_message(), *expected_label);
+    let display = err.to_string();
+    assert!(display.contains(display_token), "Display must preserve diagnostic token `{display_token}`, got `{display}`");
+    if display_token.starts_with("SECRET_") {
+      assert!(!kind.redacted_label().contains(display_token), "redacted_label leaked `{display_token}`");
+      assert!(!err.redacted_message().contains(display_token), "redacted_message leaked `{display_token}`");
+    }
+  }
+
+  let template_cases: &[(TemplateError, &str, &str)] = &[
+    (TemplateError::Cache("SECRET_INTERNAL_PATH_/etc/shadow".into()), "TEMPLATE_NOT_FOUND", "SECRET_INTERNAL_PATH_/etc/shadow"),
+    (TemplateError::parse("SECRET_PARSE_DETAIL", sp), "template parse error", "SECRET_PARSE_DETAIL"),
+    (TemplateError::Render("SECRET_RENDER_DETAIL".into()), "template render error", "SECRET_RENDER_DETAIL"),
+    (TemplateError::Integrity(IntegrityError::InvalidKey("SECRET_INTEGRITY_KEY".into())), "template integrity error", "SECRET_INTEGRITY_KEY"),
+    (TemplateError::Codec("SECRET_CODEC_BYTES".into()), "template codec error", "SECRET_CODEC_BYTES"),
+  ];
+
+  for (err, expected_msg, display_token) in template_cases {
+    assert_eq!(err.redacted_message(), *expected_msg);
+    let display = err.to_string();
+    assert!(display.contains(display_token), "Display must preserve `{display_token}`, got `{display}`");
+    if display_token.starts_with("SECRET_") {
+      assert!(!err.redacted_message().contains(display_token), "redacted_message leaked `{display_token}`");
+    }
+  }
+
+  // End-to-end runtime-produced errors redact sensitive payloads while keeping detailed Display logs.
+  let mut hosts = HostRegistry::new();
+  hosts.insert("boom".into(), Arc::new(|_| Err("db_password=super_secret_123".into())));
+  let mut ctx = RenderContext::new();
+  ctx.hosts = Arc::new(hosts);
+
+  let host_err = render("{boom()}", &HashMap::new(), &ctx).unwrap_err();
+  assert_eq!(host_err.redacted_message(), "template eval error: host call failed");
+  assert!(!host_err.redacted_message().contains("super_secret_123"));
+  assert!(host_err.to_string().contains("db_password=super_secret_123"));
+
+  let unknown_fn_err = render("{internal_admin_fn()}", &HashMap::new(), &ctx).unwrap_err();
+  assert_eq!(unknown_fn_err.redacted_message(), "template eval error: host function not allowlisted");
+  assert!(!unknown_fn_err.redacted_message().contains("internal_admin_fn"));
+  assert!(unknown_fn_err.to_string().contains("internal_admin_fn"));
+
+  let codec_err = template_value_from_postcard(&[0xFF; 32]).unwrap_err();
+  assert_eq!(codec_err.redacted_message(), "template codec error");
+  assert!(codec_err.to_string().starts_with("template codec error: "));
+
+  let cancelled_ctx = RenderContext::new().with_cancel_flag(Arc::new(AtomicBool::new(true)));
+  let cancelled_err = render("<p>{x}</p>", &props([("x", TemplateValue::Int(1))]), &cancelled_ctx).unwrap_err();
+  assert_eq!(cancelled_err.redacted_message(), "template eval error: cancelled");
+  assert!(cancelled_err.to_string().contains("evaluation cancelled"));
+}

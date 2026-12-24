@@ -66,6 +66,22 @@ pub enum VmErrorKind {
   HostCallFailed(String),
   TypeMismatch(String),
   ArithmeticError(String),
+  Cancelled,
+}
+impl VmErrorKind {
+  pub const fn redacted_label(&self) -> &'static str {
+    match self {
+      Self::FuelExhausted { .. } => "template eval error: fuel exhausted",
+      Self::DepthExceeded { .. } => "template eval error: depth exceeded",
+      Self::LoopLimitExceeded { .. } => "template eval error: loop limit exceeded",
+      Self::AllocationLimitExceeded { .. } => "template eval error: allocation limit exceeded",
+      Self::UnknownHostFunction(_) => "template eval error: host function not allowlisted",
+      Self::HostCallFailed(_) => "template eval error: host call failed",
+      Self::TypeMismatch(_) => "template eval error: type mismatch",
+      Self::ArithmeticError(_) => "template eval error: arithmetic error",
+      Self::Cancelled => "template eval error: cancelled",
+    }
+  }
 }
 impl fmt::Display for VmErrorKind {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -78,6 +94,7 @@ impl fmt::Display for VmErrorKind {
       Self::HostCallFailed(m) => write!(f, "host call failed: {m}"),
       Self::TypeMismatch(m) => write!(f, "type mismatch: {m}"),
       Self::ArithmeticError(m) => write!(f, "arithmetic error: {m}"),
+      Self::Cancelled => write!(f, "evaluation cancelled"),
     }
   }
 }
@@ -97,6 +114,16 @@ impl TemplateError {
   }
   pub fn vm(kind: VmErrorKind, span: SourceSpan) -> Self {
     Self::Vm { kind, span }
+  }
+  pub const fn redacted_message(&self) -> &'static str {
+    match self {
+      Self::Cache(_) => "TEMPLATE_NOT_FOUND",
+      Self::Parse { .. } => "template parse error",
+      Self::Vm { kind, .. } => kind.redacted_label(),
+      Self::Render(_) => "template render error",
+      Self::Integrity(_) => "template integrity error",
+      Self::Codec(_) => "template codec error",
+    }
   }
 }
 impl fmt::Display for TemplateError {
@@ -174,17 +201,32 @@ pub struct TemplateImport {
   pub span: SourceSpan,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct VmBudget {
   limits: VmLimits,
   fuel_remaining: u64,
   loop_iterations: usize,
   allocations: usize,
   depth: usize,
+  cancel: Option<Arc<AtomicBool>>,
 }
 impl VmBudget {
   pub const fn new(limits: VmLimits) -> Self {
-    Self { limits, fuel_remaining: limits.max_fuel, loop_iterations: 0, allocations: 0, depth: 0 }
+    Self { limits, fuel_remaining: limits.max_fuel, loop_iterations: 0, allocations: 0, depth: 0, cancel: None }
+  }
+  pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
+    self.cancel = cancel.into();
+    self
+  }
+  pub fn set_cancel_flag(&mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) {
+    self.cancel = cancel.into();
+  }
+  #[inline]
+  fn check_cancelled(&self, sp: SourceSpan) -> Result<(), TemplateError> {
+    if self.cancel.as_deref().is_some_and(|flag| flag.load(AtomicOrdering::Relaxed)) {
+      return Err(TemplateError::vm(VmErrorKind::Cancelled, sp));
+    }
+    Ok(())
   }
   const fn remaining_alloc(&self) -> usize {
     self.limits.max_allocations.saturating_sub(self.allocations)
@@ -200,6 +242,7 @@ impl VmBudget {
     self.depth = self.depth.saturating_sub(1);
   }
   pub fn charge_fuel(&mut self, units: u64, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.check_cancelled(sp)?;
     self.fuel_remaining = self.fuel_remaining.checked_sub(units).ok_or_else(|| TemplateError::vm(VmErrorKind::FuelExhausted { limit: self.limits.max_fuel }, sp))?;
     Ok(())
   }
@@ -207,6 +250,7 @@ impl VmBudget {
     self.charge_fuel(1, sp)
   }
   pub fn charge_loop_iteration(&mut self, sp: SourceSpan) -> Result<(), TemplateError> {
+    self.check_cancelled(sp)?;
     self.loop_iterations = self.loop_iterations.saturating_add(1);
     (self.loop_iterations <= self.limits.max_loop_iterations).then_some(()).ok_or_else(|| TemplateError::vm(VmErrorKind::LoopLimitExceeded { limit: self.limits.max_loop_iterations }, sp))
   }
@@ -2067,6 +2111,7 @@ pub struct RenderContext {
   pub max_component_depth: usize,
   pub async_slots: HashMap<String, AsyncSlotProducer>,
   scoped_components: Option<Arc<ScopedComponents>>,
+  cancel: Option<Arc<AtomicBool>>,
 }
 impl Default for RenderContext {
   fn default() -> Self {
@@ -2083,11 +2128,19 @@ impl RenderContext {
       max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
       async_slots: HashMap::new(),
       scoped_components: None,
+      cancel: None,
     }
   }
   pub fn with_options(mut self, o: RenderOptions) -> Self {
     self.options = o;
     self
+  }
+  pub fn with_cancel_flag(mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) -> Self {
+    self.cancel = cancel.into();
+    self
+  }
+  pub fn set_cancel_flag(&mut self, cancel: impl Into<Option<Arc<AtomicBool>>>) {
+    self.cancel = cancel.into();
   }
   pub fn with_async_slot<F, Fut>(mut self, name: impl Into<String>, producer: F) -> Self
   where
@@ -2098,7 +2151,7 @@ impl RenderContext {
     self
   }
   fn from_parts(components: Arc<ComponentLibrary>, hosts: Arc<HostRegistry>, limits: VmLimits, options: RenderOptions, scoped_components: Option<Arc<ScopedComponents>>) -> Self {
-    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components }
+    Self { components, hosts, limits, options, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: HashMap::new(), scoped_components, cancel: None }
   }
 }
 
@@ -2312,7 +2365,7 @@ impl<'a> SlotScope<'a> {
   }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct EvalCtx<'a> {
   components: &'a ComponentLibrary,
   hosts: &'a HostRegistry,
@@ -2320,6 +2373,7 @@ struct EvalCtx<'a> {
   max_component_depth: usize,
   async_slots: Option<&'a HashMap<String, AsyncSlotProducer>>,
   scoped_components: Option<&'a ScopedComponents>,
+  cancel: Option<Arc<AtomicBool>>,
 }
 impl<'a> EvalCtx<'a> {
   fn from_render_context(ctx: &'a RenderContext) -> Self {
@@ -2330,6 +2384,7 @@ impl<'a> EvalCtx<'a> {
       max_component_depth: ctx.max_component_depth,
       async_slots: Some(&ctx.async_slots),
       scoped_components: ctx.scoped_components.as_deref(),
+      cancel: ctx.cancel.clone(),
     }
   }
 }
@@ -2561,7 +2616,7 @@ fn map_ssr_err(e: SsrError) -> TemplateError {
 }
 fn eval_root(tpl: &CompiledTemplate, props: &HashMap<String, TemplateValue>, ctx: EvalCtx<'_>, allow_async: bool) -> Result<Vec<Seg>, TemplateError> {
   let cap = tpl.estimated_size.min(ctx.limits.max_allocations);
-  let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits));
+  let (mut segs, mut budget) = (vec![Seg::Ready(String::with_capacity(cap))], VmBudget::new(ctx.limits).with_cancel_flag(ctx.cancel.clone()));
   let root_path = ctx.scoped_components.and_then(|sc| sc.root.as_deref().or_else(|| sc.hash_to_path.get(&tpl.hash).and_then(Option::as_deref)));
   let mut out = OutputBuf { segs: &mut segs, main_ref: None };
   Eval { budget: &mut budget, ctx, root_path, depth: 0, op_depth: 0, allow_async, raw_attr_mode: false }.eval_tpl(tpl, root_path, Props::Root(props), None, &mut out)?;
@@ -3508,8 +3563,15 @@ impl TemplateService {
   fn render_buffered(&self, path: &Path, namespace: Option<&Path>, props: &HashMap<String, TemplateValue>) -> Result<TemplateResponse, TemplateError> {
     let (tpl, graph) = self.resolve_for_render(path, namespace)?;
     let hosts = self.hosts.load();
-    let ctx =
-      EvalCtx { components: &graph.components, hosts: &hosts, limits: self.limits, max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH, async_slots: None, scoped_components: Some(&graph.scoped) };
+    let ctx = EvalCtx {
+      components: &graph.components,
+      hosts: &hosts,
+      limits: self.limits,
+      max_component_depth: DEFAULT_MAX_COMPONENT_DEPTH,
+      async_slots: None,
+      scoped_components: Some(&graph.scoped),
+      cancel: None,
+    };
     Ok(TemplateResponse { digest: tpl.hash, html: eval_to_string(&tpl, props, ctx)? })
   }
   pub fn render_context(&self) -> RenderContext {
