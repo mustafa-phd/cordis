@@ -17,6 +17,7 @@ fn blake3_hash_and_hex_round_trip() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn ml_dsa_65_deterministic_keygen_sign_verify_and_postcard() {
   let seed = [0x11u8; ML_DSA_65_SEED_LEN];
   let kp = MlDsa65Keypair::from_seed(&seed);
@@ -522,6 +523,7 @@ fn evicted_ledger_postcard_round_trip_checkpoint_and_tamper() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn ml_dsa_65_secret_key_debug_redacts_key_bytes() {
   let kp = MlDsa65Keypair::from_seed(&[0x7au8; ML_DSA_65_SEED_LEN]);
   let sk = kp.secret_key();
@@ -678,6 +680,7 @@ fn ledger_checkpoint_verify_with_trust_store_rotation_revocation_and_tamper() {
 }
 
 #[test]
+#[allow(deprecated)]
 fn ml_dsa_65_cached_key_accessors_equality_and_try_from_slice_parity() {
   let kp = MlDsa65Keypair::from_seed(&[0x71u8; ML_DSA_65_SEED_LEN]);
   let other_kp = MlDsa65Keypair::from_seed(&[0x72u8; ML_DSA_65_SEED_LEN]);
@@ -934,6 +937,7 @@ fn trust_store_resolve_key_public_api_handles_trusted_untrusted_and_revoked() {
 
 #[cfg(feature = "pqc")]
 #[test]
+#[allow(deprecated)]
 fn ml_dsa_65_secret_key_zeroize_on_drop_debug_clone_and_all_zero_after_zeroize() {
   use zeroize::{Zeroize, ZeroizeOnDrop};
 
@@ -1296,4 +1300,128 @@ fn ledger_checkpoint_serde_layout_matches_signed_envelope_and_postcard_codec() {
     LedgerCheckpoint::from_postcard(&bad_version_only),
     Err(IntegrityError::Serialization(msg)) if msg.contains("unsupported ledger checkpoint version 99")
   ));
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn ml_dsa_65_secret_key_try_to_bytes_zeroizing_and_fail_closed_after_zeroize() {
+  use cordis_integrity::pqc::Zeroizing as PqcZeroizing;
+  use zeroize::{Zeroize, ZeroizeOnDrop};
+
+  fn assert_zeroize_on_drop<T: ZeroizeOnDrop>() {}
+  assert_zeroize_on_drop::<PqcZeroizing<[u8; ML_DSA_65_SECRET_KEY_LEN]>>();
+
+  let kp = MlDsa65Keypair::from_seed(&[0xe1u8; ML_DSA_65_SEED_LEN]);
+  let mut sk = kp.secret_key().clone();
+
+  let exported: PqcZeroizing<[u8; ML_DSA_65_SECRET_KEY_LEN]> = sk.try_to_bytes().expect("active secret key exports");
+  assert_ne!(&*exported, &[0u8; ML_DSA_65_SECRET_KEY_LEN]);
+
+  let restored = MlDsa65SecretKey::try_from_slice(&*exported).expect("round-trip exported secret key");
+  assert_eq!(restored.public_key(), *kp.public_key());
+  let sig_orig = sk.sign_deterministic(b"export-parity", b"cordis.export.v1").expect("sign orig");
+  let sig_restored = restored.sign_deterministic(b"export-parity", b"cordis.export.v1").expect("sign restored");
+  assert_eq!(sig_orig, sig_restored);
+  assert!(kp.public_key().verify_strict(b"export-parity", &sig_restored, b"cordis.export.v1").is_ok());
+
+  drop(exported);
+
+  // Zeroized secret key must fail closed instead of returning all-zero bytes.
+  sk.zeroize();
+  assert!(matches!(sk.try_to_bytes(), Err(IntegrityError::InvalidKey(msg)) if msg.contains("zeroized")));
+  assert!(matches!(sk.sign_deterministic(b"export-parity", b"cordis.export.v1"), Err(IntegrityError::InvalidKey(_))));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn signed_envelope_ref_and_checkpoint_zero_clone_encode_and_verify() {
+  let kp = MlDsa65Keypair::from_seed(&[0xe2u8; ML_DSA_65_SEED_LEN]);
+  let other_kp = MlDsa65Keypair::from_seed(&[0xe3u8; ML_DSA_65_SEED_LEN]);
+  let mut store = TrustStore::new();
+  let key_id = store.insert(kp.public_key().clone()).unwrap();
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("init", blake3_hash(b"zero"));
+  ledger.append("commit", blake3_hash(b"one"));
+  let checkpoint = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint");
+
+  // Borrowed SignedEnvelopeRef matches owned SignedEnvelope and LedgerCheckpoint wire bytes byte-for-byte.
+  let env_ref = SignedEnvelopeRef { version: checkpoint.version, key_id: &checkpoint.key_id, body: (checkpoint.entry_count, &checkpoint.head_hash), signature: &checkpoint.signature };
+  let ref_wire = env_ref.to_postcard().expect("encode SignedEnvelopeRef");
+  let cp_wire = checkpoint.to_postcard().expect("encode LedgerCheckpoint");
+  let owned_env: SignedEnvelope<(u64, Blake3Hash)> = decode_postcard(&cp_wire).expect("decode owned SignedEnvelope");
+  let owned_wire = owned_env.to_postcard().expect("encode owned SignedEnvelope");
+  assert_eq!(ref_wire, cp_wire);
+  assert_eq!(cp_wire, owned_wire);
+  assert_eq!(owned_env.as_ref().to_postcard().expect("encode owned.as_ref()"), owned_wire);
+
+  // Valid verification via LedgerCheckpoint and SignedEnvelopeRef.
+  assert!(checkpoint.verify_signature(kp.public_key()).is_ok());
+  assert!(checkpoint.verify_signature_with_trust_store(&store).is_ok());
+  assert!(
+    env_ref
+      .verify_signature(LEDGER_CHECKPOINT_VERSION, kp.public_key(), |v, k, &(n, head)| LedgerCheckpoint::signing_payload(v, n, head, k), b"cordis:integrity:ledger-checkpoint:v1", "ledger checkpoint",)
+      .is_ok()
+  );
+  assert_eq!(
+    env_ref.verify_with_trust_store(
+      LEDGER_CHECKPOINT_VERSION,
+      &store,
+      |v, k, &(n, head)| LedgerCheckpoint::signing_payload(v, n, head, k),
+      b"cordis:integrity:ledger-checkpoint:v1",
+      "ledger checkpoint",
+    ),
+    Ok(key_id)
+  );
+
+  // Tampered checkpoint head and signature are rejected by both direct and trust-store verification.
+  let mut tampered_head = checkpoint.clone();
+  tampered_head.head_hash = blake3_hash(b"tampered-head");
+  assert_eq!(tampered_head.verify_signature(kp.public_key()), Err(IntegrityError::VerificationFailed));
+  assert_eq!(tampered_head.verify_signature_with_trust_store(&store), Err(IntegrityError::VerificationFailed));
+
+  let mut tampered_sig = checkpoint.clone();
+  let mut sig_bytes = *tampered_sig.signature.as_bytes();
+  sig_bytes[ML_DSA_65_SIGNATURE_LEN - 1] ^= 0x01;
+  tampered_sig.signature = MlDsa65Signature::from_bytes(sig_bytes);
+  assert_eq!(tampered_sig.verify_signature(kp.public_key()), Err(IntegrityError::VerificationFailed));
+  assert_eq!(tampered_sig.verify_signature_with_trust_store(&store), Err(IntegrityError::VerificationFailed));
+  assert_eq!(checkpoint.verify_signature(other_kp.public_key()), Err(IntegrityError::VerificationFailed));
+
+  assert!(store.revoke(key_id));
+  assert_eq!(checkpoint.verify_signature_with_trust_store(&store), Err(IntegrityError::RevokedKey(key_id)));
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_verify_rejects_evicted_count_u64_max_single_entry_and_total_count_overflow() {
+  let anchor = blake3_hash(b"u64-max-single-entry-anchor");
+
+  // 1. evicted_count == u64::MAX with 1 structurally valid entry (seq == u64::MAX) overflows total_count.
+  let seed_max = encode_postcard(&(u64::MAX, anchor, Vec::<LedgerEntry>::new())).expect("encode max seed");
+  let mut single_max: IntegrityLedger = postcard::from_bytes(&seed_max).expect("raw deserialize max seed");
+  single_max.append("overflow.single", blake3_hash(b"payload-max"));
+  assert_eq!(single_max.evicted_count(), u64::MAX);
+  assert_eq!(single_max.len(), 1);
+  assert_eq!(single_max.get(u64::MAX).expect("entry at u64::MAX").seq, u64::MAX);
+
+  let expected_single = IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX };
+  assert_eq!(single_max.verify(), Err(expected_single.clone()));
+  let single_wire = single_max.to_postcard().expect("encode single-entry overflow ledger");
+  assert_eq!(IntegrityLedger::from_postcard_verified(&single_wire), Err(expected_single));
+
+  // 2. evicted_count == u64::MAX - 1 with 1 entry reaches total_count == u64::MAX (valid boundary),
+  //    but a 2nd entry overflows total_count and is rejected.
+  let seed_near_max = encode_postcard(&(u64::MAX - 1, anchor, Vec::<LedgerEntry>::new())).expect("encode near-max seed");
+  let mut near_max: IntegrityLedger = postcard::from_bytes(&seed_near_max).expect("raw deserialize near-max seed");
+  near_max.append("boundary.ok", blake3_hash(b"payload-ok"));
+  assert_eq!(near_max.total_count(), u64::MAX);
+  assert!(near_max.verify().is_ok());
+
+  near_max.append("boundary.overflow", blake3_hash(b"payload-overflow"));
+  assert_eq!(near_max.len(), 2);
+  let expected_pair = IntegrityError::SequenceMismatch { index: 2, expected: u64::MAX, actual: u64::MAX };
+  assert_eq!(near_max.verify(), Err(expected_pair.clone()));
+  let pair_wire = near_max.to_postcard().expect("encode pair overflow ledger");
+  assert_eq!(IntegrityLedger::from_postcard_verified(&pair_wire), Err(expected_pair));
 }
