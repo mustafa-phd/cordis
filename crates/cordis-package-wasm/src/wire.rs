@@ -254,54 +254,39 @@ pub mod config {
 
   impl_config_value_eq!(WasmConfigValue, WireConfigValue);
 
-  /// Supported scalar/structural field types in a plugin [`ConfigSchema`].
-  #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-  #[serde(rename_all = "lowercase")]
-  pub enum ConfigFieldType {
-    #[serde(alias = "str")]
-    String,
-    #[serde(alias = "integer", alias = "i64")]
-    Int,
-    #[serde(alias = "f64")]
-    Float,
-    #[serde(alias = "num")]
-    Number,
-    #[serde(alias = "boolean")]
-    Bool,
-    #[serde(alias = "list")]
-    Array,
-    #[serde(alias = "map")]
-    Object,
-    Any,
+  macro_rules! define_config_field_type {
+    ($($variant:ident => $canon:literal $(, $alias:literal)*;)+) => {
+      /// Supported scalar/structural field types in a plugin [`ConfigSchema`].
+      #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+      #[serde(rename_all = "lowercase")]
+      pub enum ConfigFieldType {
+        $(
+          $(#[serde(alias = $alias)])*
+          $variant,
+        )+
+      }
+      impl ConfigFieldType {
+        pub fn parse(raw: &str) -> Option<Self> {
+          match raw.trim().to_ascii_lowercase().as_str() {
+            $($canon $(| $alias)* => Some(Self::$variant),)+
+            _ => None,
+          }
+        }
+        pub const fn as_str(self) -> &'static str {
+          match self { $(Self::$variant => $canon,)+ }
+        }
+      }
+    };
   }
-
-  impl ConfigFieldType {
-    pub fn parse(raw: &str) -> Option<Self> {
-      match raw.trim().to_ascii_lowercase().as_str() {
-        "string" | "str" => Some(Self::String),
-        "int" | "integer" | "i64" => Some(Self::Int),
-        "float" | "f64" => Some(Self::Float),
-        "number" | "num" => Some(Self::Number),
-        "bool" | "boolean" => Some(Self::Bool),
-        "array" | "list" => Some(Self::Array),
-        "object" | "map" => Some(Self::Object),
-        "any" => Some(Self::Any),
-        _ => None,
-      }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-      match self {
-        Self::String => "string",
-        Self::Int => "int",
-        Self::Float => "float",
-        Self::Number => "number",
-        Self::Bool => "bool",
-        Self::Array => "array",
-        Self::Object => "object",
-        Self::Any => "any",
-      }
-    }
+  define_config_field_type! {
+    String => "string", "str";
+    Int => "int", "integer", "i64";
+    Float => "float", "f64";
+    Number => "number", "num";
+    Bool => "bool", "boolean";
+    Array => "array", "list";
+    Object => "object", "map";
+    Any => "any";
   }
 
   /// Per-field type, requirement, secret, and default specification inside [`ConfigSchema`].
@@ -527,25 +512,31 @@ pub mod services {
     pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
     pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
 
-    macro_rules! http_method_fns {
-      ($($fn_name:ident => $verb:literal),+ $(,)?) => {
-        $(pub fn $fn_name(url: impl Into<String>) -> Self { Self::new($verb, url) })+
-      };
-    }
-
     macro_rules! http_request_builders {
       () => {
-        http_method_fns!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
+        pub fn get(url: impl Into<String>) -> Self {
+          Self::new("GET", url)
+        }
+        pub fn post(url: impl Into<String>) -> Self {
+          Self::new("POST", url)
+        }
+        pub fn put(url: impl Into<String>) -> Self {
+          Self::new("PUT", url)
+        }
+        pub fn patch(url: impl Into<String>) -> Self {
+          Self::new("PATCH", url)
+        }
+        pub fn delete(url: impl Into<String>) -> Self {
+          Self::new("DELETE", url)
+        }
+        pub fn head(url: impl Into<String>) -> Self {
+          Self::new("HEAD", url)
+        }
         pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
           self.headers.push((name.into(), value.into()));
           self
         }
-        pub fn headers<I, K, V>(mut self, headers: I) -> Self
-        where
-          I: IntoIterator<Item = (K, V)>,
-          K: Into<String>,
-          V: Into<String>,
-        {
+        pub fn headers<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, headers: I) -> Self {
           self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
           self
         }

@@ -418,118 +418,34 @@ fn push_unique_rule(dst: &mut Vec<SchemePortRule>, rule: SchemePortRule) -> usiz
   }
 }
 
-fn intersect_rule(a: &SchemePortRule, b: &SchemePortRule) -> Option<SchemePortRule> {
-  let scheme = match (&a.0, &b.0) {
-    (Some(sa), Some(sb)) if sa != sb => return None,
-    (Some(s), _) | (_, Some(s)) => Some(s.clone()),
-    (None, None) => None,
-  };
-  let port = match (a.1, b.1) {
-    (Some(pa), Some(pb)) if pa != pb => return None,
-    (Some(p), _) | (_, Some(p)) => Some(p),
-    (None, None) => None,
-  };
-  Some((scheme, port))
-}
-
 fn intersect_rule_sets(a: &[SchemePortRule], b: &[SchemePortRule], dst: &mut Vec<SchemePortRule>) -> usize {
   let mut added = 0;
-  for ra in a {
-    for rb in b {
-      if let Some(r) = intersect_rule(ra, rb) {
-        added += push_unique_rule(dst, r);
-      }
+  for (sa, pa) in a {
+    for (sb, pb) in b {
+      let scheme = match (sa, sb) {
+        (Some(x), Some(y)) if x != y => continue,
+        (Some(s), _) | (_, Some(s)) => Some(s.clone()),
+        (None, None) => None,
+      };
+      let port = match (*pa, *pb) {
+        (Some(x), Some(y)) if x != y => continue,
+        (Some(p), _) | (_, Some(p)) => Some(p),
+        (None, None) => None,
+      };
+      added += push_unique_rule(dst, (scheme, port));
     }
   }
   added
 }
 
-#[derive(Debug, Default, Clone)]
-struct SuffixTrieNode {
-  children: HashMap<String, SuffixTrieNode>,
-  rules: Vec<SchemePortRule>,
-}
-
-impl SuffixTrieNode {
-  fn is_empty(&self) -> bool {
-    self.rules.is_empty() && self.children.is_empty()
-  }
-
-  fn merge(&mut self, other: Self) -> usize {
-    let mut added = 0;
-    for rule in other.rules {
-      added += push_unique_rule(&mut self.rules, rule);
-    }
-    for (label, child) in other.children {
-      match self.children.entry(label) {
-        Entry::Occupied(mut e) => added += e.get_mut().merge(child),
-        Entry::Vacant(e) => {
-          added += child.count_rules();
-          e.insert(child);
-        }
-      }
-    }
-    added
-  }
-
-  fn count_rules(&self) -> usize {
-    self.rules.len() + self.children.values().map(Self::count_rules).sum::<usize>()
-  }
-
-  fn intersect_with(&self, other: &Self, self_anc: &[SchemePortRule], other_anc: &[SchemePortRule]) -> (Self, usize) {
-    let mut out = Self::default();
-    let mut count = 0;
-    count += intersect_rule_sets(&self.rules, &other.rules, &mut out.rules);
-    count += intersect_rule_sets(&self.rules, other_anc, &mut out.rules);
-    count += intersect_rule_sets(self_anc, &other.rules, &mut out.rules);
-
-    let mut next_self_anc: Cow<'_, [SchemePortRule]> = Cow::Borrowed(self_anc);
-    if !self.rules.is_empty() {
-      let mut merged = self_anc.to_vec();
-      merged.extend(self.rules.iter().cloned());
-      next_self_anc = Cow::Owned(merged);
-    }
-    let mut next_other_anc: Cow<'_, [SchemePortRule]> = Cow::Borrowed(other_anc);
-    if !other.rules.is_empty() {
-      let mut merged = other_anc.to_vec();
-      merged.extend(other.rules.iter().cloned());
-      next_other_anc = Cow::Owned(merged);
-    }
-
-    let empty = Self::default();
-    for (label, a_child) in &self.children {
-      let (child_out, child_count) = if let Some(b_child) = other.children.get(label) {
-        a_child.intersect_with(b_child, &next_self_anc, &next_other_anc)
-      } else if !next_other_anc.is_empty() {
-        a_child.intersect_with(&empty, &next_self_anc, &next_other_anc)
-      } else {
-        continue;
-      };
-      if !child_out.is_empty() {
-        out.children.insert(label.clone(), child_out);
-        count += child_count;
-      }
-    }
-    if !next_self_anc.is_empty() {
-      for (label, b_child) in &other.children {
-        if self.children.contains_key(label) {
-          continue;
-        }
-        let (child_out, child_count) = empty.intersect_with(b_child, &next_self_anc, &next_other_anc);
-        if !child_out.is_empty() {
-          out.children.insert(label.clone(), child_out);
-          count += child_count;
-        }
-      }
-    }
-    (out, count)
-  }
+fn dot_suffixes(host: &str) -> impl Iterator<Item = &str> {
+  host.match_indices('.').map(|(i, _)| &host[i + 1..]).filter(|s| !s.is_empty())
 }
 
 #[derive(Debug, Default, Clone)]
 pub struct OutboundHostMatcher {
   exact: HashMap<String, Vec<SchemePortRule>>,
-  wildcard_root: SuffixTrieNode,
+  wildcards: HashMap<String, Vec<SchemePortRule>>,
   rule_count: usize,
 }
 
@@ -564,8 +480,6 @@ impl OutboundHostMatcher {
       let port = url.port_or_known_default();
       (url, port)
     } else {
-      // Parse with a WHATWG special scheme (`http://`) so domain/IDNA/IPv4/IPv6 normalization
-      // matches runtime URL parsing; recover an explicit `:80` port by checking `https://`.
       let url = Url::parse(&format!("http://{trimmed}")).map_err(|e| bad_host_pattern(raw, &format!("invalid host/port: {e}")))?;
       let port = url.port().or_else(|| Url::parse(&format!("https://{trimmed}")).ok().and_then(|u| u.port()).filter(|&p| p == 80));
       (url, port)
@@ -585,8 +499,7 @@ impl OutboundHostMatcher {
     if trimmed.strip_suffix('/').unwrap_or(trimmed).ends_with(':') {
       return Err(bad_host_pattern(raw, "invalid empty port"));
     }
-    let host_part = parsed.host_str().ok_or_else(|| bad_host_pattern(raw, "host cannot be empty"))?;
-    let host_lower = host_part.trim_end_matches('.').to_ascii_lowercase();
+    let host_lower = parsed.host_str().ok_or_else(|| bad_host_pattern(raw, "host cannot be empty"))?.trim_end_matches('.').to_ascii_lowercase();
     if host_lower.is_empty() {
       return Err(bad_host_pattern(raw, "host cannot be empty"));
     }
@@ -594,15 +507,10 @@ impl OutboundHostMatcher {
       if suffix.is_empty() || suffix.contains('*') {
         return Err(WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts wildcard pattern {raw:?}")));
       }
-      let labels: Vec<&str> = suffix.split('.').collect();
-      if labels.iter().any(|l| l.is_empty()) {
+      if suffix.split('.').any(str::is_empty) {
         return Err(WasmHostError::InvalidManifest(format!("invalid allowed_outbound_hosts wildcard pattern {raw:?}: empty DNS label")));
       }
-      let mut node = &mut self.wildcard_root;
-      for label in labels.into_iter().rev() {
-        node = node.children.entry(label.to_owned()).or_default();
-      }
-      self.rule_count += push_unique_rule(&mut node.rules, (scheme, port));
+      self.rule_count += push_unique_rule(self.wildcards.entry(suffix.to_owned()).or_default(), (scheme, port));
     } else {
       if host_lower.contains('*') {
         return Err(bad_host_pattern(raw, "wildcard only allowed as leading '*.'"));
@@ -616,29 +524,29 @@ impl OutboundHostMatcher {
     self.rule_count == 0
   }
 
-  fn intersect_exact_with_wildcards(exact: &HashMap<String, Vec<SchemePortRule>>, wildcard_root: &SuffixTrieNode, out: &mut Self) {
-    if exact.is_empty() || wildcard_root.children.is_empty() {
+  fn insert_intersected(dst_map: &mut HashMap<String, Vec<SchemePortRule>>, count: &mut usize, key: &str, a: &[SchemePortRule], b: &[SchemePortRule]) {
+    let mut matched = Vec::new();
+    if intersect_rule_sets(a, b, &mut matched) > 0 {
+      let entry = dst_map.entry(key.to_owned()).or_default();
+      for r in matched {
+        *count += push_unique_rule(entry, r);
+      }
+    }
+  }
+
+  fn intersect_against_wildcards(
+    src: &HashMap<String, Vec<SchemePortRule>>, wild: &HashMap<String, Vec<SchemePortRule>>, dst: &mut HashMap<String, Vec<SchemePortRule>>, count: &mut usize, include_self: bool,
+  ) {
+    if src.is_empty() || wild.is_empty() {
       return;
     }
-    for (host, exact_rules) in exact {
-      let (mut node, mut labels) = (wildcard_root, host.rsplit('.').peekable());
-      while let Some(label) = labels.next() {
-        if labels.peek().is_none() {
-          break;
-        }
-        let Some(next) = node.children.get(label) else {
-          break;
-        };
-        node = next;
-        if !node.rules.is_empty() {
-          let mut matched = Vec::new();
-          let added = intersect_rule_sets(exact_rules, &node.rules, &mut matched);
-          if added > 0 {
-            let entry = out.exact.entry(host.clone()).or_default();
-            for r in matched {
-              out.rule_count += push_unique_rule(entry, r);
-            }
-          }
+    for (host, rules) in src {
+      if include_self && let Some(w_rules) = wild.get(host) {
+        Self::insert_intersected(dst, count, host, rules, w_rules);
+      }
+      for suffix in dot_suffixes(host) {
+        if let Some(w_rules) = wild.get(suffix) {
+          Self::insert_intersected(dst, count, host, rules, w_rules);
         }
       }
     }
@@ -652,21 +560,13 @@ impl OutboundHostMatcher {
     let (small, large) = if self.exact.len() <= ceiling.exact.len() { (&self.exact, &ceiling.exact) } else { (&ceiling.exact, &self.exact) };
     for (host, s_rules) in small {
       if let Some(l_rules) = large.get(host) {
-        let mut matched = Vec::new();
-        let added = intersect_rule_sets(s_rules, l_rules, &mut matched);
-        if added > 0 {
-          out.exact.insert(host.clone(), matched);
-          out.rule_count += added;
-        }
+        Self::insert_intersected(&mut out.exact, &mut out.rule_count, host, s_rules, l_rules);
       }
     }
-    Self::intersect_exact_with_wildcards(&self.exact, &ceiling.wildcard_root, &mut out);
-    Self::intersect_exact_with_wildcards(&ceiling.exact, &self.wildcard_root, &mut out);
-    if !self.wildcard_root.children.is_empty() && !ceiling.wildcard_root.children.is_empty() {
-      let (wild, wild_count) = self.wildcard_root.intersect_with(&ceiling.wildcard_root, &[], &[]);
-      out.wildcard_root = wild;
-      out.rule_count += wild_count;
-    }
+    Self::intersect_against_wildcards(&self.exact, &ceiling.wildcards, &mut out.exact, &mut out.rule_count, false);
+    Self::intersect_against_wildcards(&ceiling.exact, &self.wildcards, &mut out.exact, &mut out.rule_count, false);
+    Self::intersect_against_wildcards(&self.wildcards, &ceiling.wildcards, &mut out.wildcards, &mut out.rule_count, true);
+    Self::intersect_against_wildcards(&ceiling.wildcards, &self.wildcards, &mut out.wildcards, &mut out.rule_count, false);
     out
   }
 
@@ -674,37 +574,19 @@ impl OutboundHostMatcher {
     if other.rule_count == 0 {
       return;
     }
-    for (host, rules) in other.exact {
-      let entry = self.exact.entry(host).or_default();
-      for rule in rules {
-        self.rule_count += push_unique_rule(entry, rule);
+    for (src, dst) in [(other.exact, &mut self.exact), (other.wildcards, &mut self.wildcards)] {
+      for (host, rules) in src {
+        let entry = dst.entry(host).or_default();
+        for rule in rules {
+          self.rule_count += push_unique_rule(entry, rule);
+        }
       }
     }
-    self.rule_count += self.wildcard_root.merge(other.wildcard_root);
   }
 
   fn matches_local(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
     let matches = |rules: &[SchemePortRule]| rules.iter().any(|(s, p)| s.as_deref().is_none_or(|x| x == scheme) && p.is_none_or(|x| Some(x) == port));
-    if self.exact.get(host).is_some_and(|r| matches(r)) {
-      return true;
-    }
-    if self.wildcard_root.children.is_empty() {
-      return false;
-    }
-    let (mut node, mut labels) = (&self.wildcard_root, host.rsplit('.').peekable());
-    while let Some(label) = labels.next() {
-      if labels.peek().is_none() {
-        break;
-      }
-      let Some(next) = node.children.get(label) else {
-        break;
-      };
-      node = next;
-      if matches(&node.rules) {
-        return true;
-      }
-    }
-    false
+    self.exact.get(host).is_some_and(|r| matches(r)) || (!self.wildcards.is_empty() && dot_suffixes(host).any(|suffix| self.wildcards.get(suffix).is_some_and(|r| matches(r))))
   }
 
   fn is_allowed_parts(&self, scheme: &str, host: &str, port: Option<u16>) -> bool {
@@ -3648,6 +3530,12 @@ pub struct WasmPluginLoader {
   pending_disk_cache_warning: Arc<Mutex<Option<PendingDiskCacheWarning>>>,
 }
 
+macro_rules! loader_accessors {
+  ($($(#[$meta:meta])* $name:ident (&$self:ident) -> $ret:ty => $body:expr;)+) => {
+    $($(#[$meta])* pub fn $name(&$self) -> $ret { $body })+
+  };
+}
+
 impl WasmPluginLoader {
   pub fn new(limits: WasmResourceLimits) -> Result<Self, WasmHostError> {
     Self::build_with_log_sink(limits, None)
@@ -3690,11 +3578,7 @@ impl WasmPluginLoader {
 
   fn rebuild_engine(&mut self) -> Result<(), WasmHostError> {
     let built = build_engine_components(&self.limits, self.log_sink.as_ref())?;
-    self.engine = built.engine;
-    self.linker = built.linker;
-    self.tick_epoch = built.tick_epoch;
-    self.epoch_tick_interval = built.epoch_tick_interval;
-    self.disk_cache = built.disk_cache;
+    (self.engine, self.linker, self.tick_epoch, self.epoch_tick_interval, self.disk_cache) = (built.engine, built.linker, built.tick_epoch, built.epoch_tick_interval, built.disk_cache);
     self.component_cache = Arc::new(Mutex::new(LruCache::with_capacity(self.limits.max_cached_components)));
     self.in_flight = Arc::new(Mutex::new(HashMap::new()));
     self.pending_disk_cache_warning = Arc::new(Mutex::new(built.pending_disk_cache_warning));
@@ -3717,83 +3601,14 @@ impl WasmPluginLoader {
     self.rebuild_engine()?;
     Ok(self)
   }
-  pub fn disk_cache_config(&self) -> Option<&WasmDiskCacheConfig> {
-    self.limits.disk_cache.as_ref()
-  }
-  pub fn is_disk_cache_active(&self) -> bool {
-    self.disk_cache.is_some()
-  }
-  pub fn disk_cache_dir(&self) -> Option<&Path> {
-    self.disk_cache.as_ref().map(|c| c.directory().as_path())
-  }
-  pub fn disk_cache_hits(&self) -> usize {
-    self.disk_cache.as_ref().map_or(0, Cache::cache_hits)
-  }
-  pub fn disk_cache_misses(&self) -> usize {
-    self.disk_cache.as_ref().map_or(0, Cache::cache_misses)
-  }
-
-  pub fn with_trust_policy(mut self, p: WasmTrustPolicy) -> Self {
-    self.trust_policy = p;
-    self
-  }
-  pub fn with_trust_store(mut self, s: TrustStore) -> Self {
-    self.trust_store = Arc::new(s);
-    self
-  }
   pub fn with_trusted_key(mut self, pk: MlDsa65PublicKey) -> Self {
     let _ = Arc::make_mut(&mut self.trust_store).insert(pk);
     self
   }
-  pub fn trust_policy(&self) -> WasmTrustPolicy {
-    self.trust_policy
-  }
-  pub fn trust_store(&self) -> &TrustStore {
-    &self.trust_store
-  }
-
-  #[doc(hidden)]
-  pub fn compile_count(&self) -> u64 {
-    self.compile_count.load(Ordering::Acquire)
-  }
-  #[doc(hidden)]
-  pub fn tick_epoch(&self) -> u64 {
-    self.tick_epoch.load(Ordering::Acquire)
-  }
-  #[doc(hidden)]
-  pub fn effective_epoch_tick_interval(&self) -> Option<Duration> {
-    self.epoch_tick_interval
-  }
-  #[doc(hidden)]
-  pub fn tick_epoch_weak(&self) -> std::sync::Weak<AtomicU64> {
-    Arc::downgrade(&self.tick_epoch)
-  }
-  #[doc(hidden)]
-  pub fn in_flight_len(&self) -> usize {
-    self.lock_in_flight().len()
-  }
-
-  pub fn ledger_snapshot(&self) -> IntegrityLedger {
-    lock(&self.ledger).clone()
-  }
-  pub fn ledger_len(&self) -> usize {
-    lock(&self.ledger).len()
-  }
-  pub fn verify_ledger(&self) -> Result<(), IntegrityError> {
-    lock(&self.ledger).verify()
-  }
-  fn record_ledger_event(&self, kind: &str, name: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
-    record_wasm_ledger_event(&self.ledger, kind, name, digest, signer);
-  }
-
   pub fn with_fs_root(mut self, root: impl Into<String>) -> Result<Self, WasmHostError> {
     self.fs_root = Some(validate_fs_root(&root.into())?);
     Ok(self)
   }
-  pub fn fs_root(&self) -> Option<&str> {
-    self.fs_root.as_deref()
-  }
-
   pub fn with_log_sink(mut self, sink: WasmLogSink) -> Self {
     if let Some((_dir, msg)) = lock(&self.pending_disk_cache_warning).take() {
       sink("wasm.disk_cache", WasmLogLevel::Warn, &format!("failed to initialize Wasmtime persistent disk cache; falling back to memory-only caching: {msg}"));
@@ -3801,56 +3616,59 @@ impl WasmPluginLoader {
     self.log_sink = Some(sink);
     self
   }
-  pub fn log_sink(&self) -> Option<&WasmLogSink> {
-    self.log_sink.as_ref()
-  }
-
   pub fn with_wasi_policy(mut self, policy: WasmWasiPolicy) -> Self {
     self.wasi_policy_error = policy.validate().err().map(|e| e.to_string());
     self.wasi_policy = clamp_wasi_with_limits(&policy, &policy, &self.limits);
     self
+  }
+  pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
+    self.module_root = Some(root.into());
+    self.module_root_anchor = Arc::new(OnceLock::new());
+    self
+  }
+  pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
+    let caps = self.capability_ceiling.as_allowlist_mut();
+    *caps = std::mem::take(caps).with_allowed_outbound_hosts(h)?;
+    Ok(self)
+  }
+  opt_builders! {
+    with_trust_policy(p: WasmTrustPolicy) => trust_policy = p;
+    with_trust_store(s: TrustStore) => trust_store = Arc::new(s);
+    with_capabilities(c: WasmCapabilitySet) => capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(c);
+    with_per_plugin_capabilities(c: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) => capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(c);
+    with_capability_ceiling(p: WasmCapabilityCeilingPolicy) => capability_ceiling = p;
+  }
+  loader_accessors! {
+    disk_cache_config(&self) -> Option<&WasmDiskCacheConfig> => self.limits.disk_cache.as_ref();
+    is_disk_cache_active(&self) -> bool => self.disk_cache.is_some();
+    disk_cache_dir(&self) -> Option<&Path> => self.disk_cache.as_ref().map(|c| c.directory().as_path());
+    disk_cache_hits(&self) -> usize => self.disk_cache.as_ref().map_or(0, Cache::cache_hits);
+    disk_cache_misses(&self) -> usize => self.disk_cache.as_ref().map_or(0, Cache::cache_misses);
+    trust_policy(&self) -> WasmTrustPolicy => self.trust_policy;
+    trust_store(&self) -> &TrustStore => &self.trust_store;
+    #[doc(hidden)] compile_count(&self) -> u64 => self.compile_count.load(Ordering::Acquire);
+    #[doc(hidden)] tick_epoch(&self) -> u64 => self.tick_epoch.load(Ordering::Acquire);
+    #[doc(hidden)] effective_epoch_tick_interval(&self) -> Option<Duration> => self.epoch_tick_interval;
+    #[doc(hidden)] tick_epoch_weak(&self) -> std::sync::Weak<AtomicU64> => Arc::downgrade(&self.tick_epoch);
+    #[doc(hidden)] in_flight_len(&self) -> usize => self.lock_in_flight().len();
+    ledger_snapshot(&self) -> IntegrityLedger => lock(&self.ledger).clone();
+    ledger_len(&self) -> usize => lock(&self.ledger).len();
+    verify_ledger(&self) -> Result<(), IntegrityError> => lock(&self.ledger).verify();
+    fs_root(&self) -> Option<&str> => self.fs_root.as_deref();
+    log_sink(&self) -> Option<&WasmLogSink> => self.log_sink.as_ref();
+    wasi_policy(&self) -> &WasmWasiPolicy => &self.wasi_policy;
+    module_root(&self) -> Option<&Path> => self.module_root.as_deref();
+    capabilities(&self) -> &WasmCapabilitySet => self.capability_ceiling.as_allowlist();
+    capability_ceiling(&self) -> &WasmCapabilityCeilingPolicy => &self.capability_ceiling;
+  }
+  fn record_ledger_event(&self, kind: &str, name: &str, digest: Blake3Hash, signer: Option<Blake3Hash>) {
+    record_wasm_ledger_event(&self.ledger, kind, name, digest, signer);
   }
   fn validate_loader_wasi_policy(&self) -> Result<(), WasmHostError> {
     if let Some(ref msg) = self.wasi_policy_error {
       return Err(WasmHostError::InvalidManifest(msg.clone()));
     }
     Ok(())
-  }
-  pub fn wasi_policy(&self) -> &WasmWasiPolicy {
-    &self.wasi_policy
-  }
-
-  pub fn with_module_root(mut self, root: impl Into<PathBuf>) -> Self {
-    self.module_root = Some(root.into());
-    self.module_root_anchor = Arc::new(OnceLock::new());
-    self
-  }
-  pub fn module_root(&self) -> Option<&Path> {
-    self.module_root.as_deref()
-  }
-
-  pub fn with_allowed_outbound_hosts<I: IntoIterator<Item = S>, S: AsRef<str>>(mut self, h: I) -> Result<Self, WasmHostError> {
-    let caps = self.capability_ceiling.as_allowlist_mut();
-    *caps = std::mem::take(caps).with_allowed_outbound_hosts(h)?;
-    Ok(self)
-  }
-  pub fn with_capabilities(mut self, capabilities: WasmCapabilitySet) -> Self {
-    self.capability_ceiling = WasmCapabilityCeilingPolicy::Allowlist(capabilities);
-    self
-  }
-  pub fn with_per_plugin_capabilities(mut self, ceilings: impl Into<Arc<HashMap<String, WasmCapabilitySet>>>) -> Self {
-    self.capability_ceiling = WasmCapabilityCeilingPolicy::per_plugin(ceilings);
-    self
-  }
-  pub fn with_capability_ceiling(mut self, policy: WasmCapabilityCeilingPolicy) -> Self {
-    self.capability_ceiling = policy;
-    self
-  }
-  pub fn capabilities(&self) -> &WasmCapabilitySet {
-    self.capability_ceiling.as_allowlist()
-  }
-  pub fn capability_ceiling(&self) -> &WasmCapabilityCeilingPolicy {
-    &self.capability_ceiling
   }
 }
 
@@ -3874,7 +3692,7 @@ impl WasmPluginLoader {
     let Some(ref env) = m.signature else {
       return false;
     };
-    let now = crate::signature::current_unix_secs();
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
     if env.version != crate::signature::WASM_SIGNATURE_ENVELOPE_VERSION || self.trust_store.resolve_key_at(&env.key_id, now).is_err() {
       return false;
     }
@@ -4009,8 +3827,8 @@ impl WasmPluginLoader {
     }
     let signer_key_id = if let Some(ref env) = manifest.signature {
       let expected_name = (!manifest.name.trim().is_empty()).then_some(manifest.name.as_str()).filter(|_| env.body.plugin_name.is_some());
-      let verified =
-        verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, expected_name, Some(manifest), crate::signature::current_unix_secs()).inspect_err(|_| reject(Some(env.key_id)))?;
+      let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+      let verified = verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, expected_name, Some(manifest), now).inspect_err(|_| reject(Some(env.key_id)))?;
       verified.signer_key_id
     } else {
       existing_signer
@@ -4101,8 +3919,8 @@ impl WasmPluginLoader {
   }
 
   fn verify_envelope_sync(&self, name: &str, digest: Blake3Hash, env: &WasmSignedEnvelope, manifest: Option<&WasmPluginManifest>) -> Result<VerifiedWasmArtifact, WasmHostError> {
-    verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, Some(name), manifest, crate::signature::current_unix_secs())
-      .inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    verify_wasm_envelope_with_digest_at(&self.trust_store, digest, env, Some(name), manifest, now).inspect_err(|_| self.record_ledger_event("wasm.rejected", name, digest, Some(env.key_id)))
   }
 
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {

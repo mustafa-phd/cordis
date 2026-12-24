@@ -1,5 +1,33 @@
 //! Built-in host service `postcard` RPC adapters for WASM plugins (`cordis:plugin@1.0.0`).
 
+macro_rules! rpc_dispatch {
+  (@arm $payload:expr, ($req:ident : $req_ty:ty) -> $body:expr) => {{
+    let $req: $req_ty = $crate::bridges::decode_rpc(&$payload)?;
+    let __res = $body?;
+    $crate::bridges::encode_rpc(&__res)
+  }};
+  (@arm $payload:expr, ($req:ident : $req_ty:ty) => $body:expr) => {{
+    let $req: $req_ty = $crate::bridges::decode_rpc(&$payload)?;
+    $body
+  }};
+  (@arm $payload:expr, () -> $body:expr) => {{
+    let __res = $body?;
+    $crate::bridges::encode_rpc(&__res)
+  }};
+  ($svc:literal, $method:expr, $payload:expr; $( $($pat:literal)|+ ($($spec:tt)*) -> $body:expr ),+ $(,)?) => {
+    match $method {
+      $( $($pat)|+ => rpc_dispatch!(@arm $payload, ($($spec)*) -> $body), )+
+      other => Err(format!("unknown {} method \"{other}\"", $svc)),
+    }
+  };
+  ($svc:literal, $method:expr, $payload:expr; $( $($pat:literal)|+ ($($spec:tt)*) => $body:expr ),+ $(,)?) => {
+    match $method {
+      $( $($pat)|+ => rpc_dispatch!(@arm $payload, ($($spec)*) => $body), )+
+      other => Err(format!("unknown {} method \"{other}\"", $svc)),
+    }
+  };
+}
+
 #[cfg(any(feature = "bridge-server", feature = "bridge-http"))]
 mod net {
   //! Network WASM RPC adapters: HTTP server route registration (`cordis-server`)
@@ -7,7 +35,7 @@ mod net {
 
   #[cfg(feature = "bridge-server")]
   pub mod server {
-    use crate::bridges::{decode_rpc, encode_rpc};
+    use crate::bridges::encode_rpc;
     use crate::wire::services::SERVICE_SERVER;
     use crate::wire::services::server::{
       HttpRequestEnvelope, HttpResponseEnvelope, HttpStreamChunkRequest, HttpStreamChunkResponse, HttpStreamRouteCloseRequest, HttpStreamRouteCloseResponse, HttpStreamRouteResponse,
@@ -443,72 +471,72 @@ mod net {
     }
 
     pub fn server_rpc_service(registry: ServerRouteRegistry) -> WasmRpcService {
-      WasmRpcService::new_sync_with_context(SERVICE_SERVER, move |caller, method, payload| match method {
-        "register_route" | "register_streaming_route" => {
-          let streaming = method == "register_streaming_route";
-          let req: RegisterRouteRequest = decode_rpc(&payload)?;
-          if caller.is_secondary_apply() {
-            let key = (caller.owner_id(), req.method, req.path, req.event_name, streaming);
-            let existing = lock(&registry.inner).route_dedup.get(&key).copied().unwrap_or(0);
-            return encode_rpc(&RegisterRouteResponse { route_id: existing });
-          }
-          let (id, active_bridge, mount_spec) = {
-            let mut g = lock(&registry.inner);
-            if !caller.is_host() {
-              validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?;
+      WasmRpcService::new_sync_with_context(SERVICE_SERVER, move |caller, method, payload| {
+        rpc_dispatch! {
+          "server", method, payload;
+          "register_route" | "register_streaming_route" (req: RegisterRouteRequest) -> {
+            let streaming = method == "register_streaming_route";
+            if caller.is_secondary_apply() {
+              let key = (caller.owner_id(), req.method, req.path, req.event_name, streaming);
+              let existing = lock(&registry.inner).route_dedup.get(&key).copied().unwrap_or(0);
+              return encode_rpc(&RegisterRouteResponse { route_id: existing });
             }
-            if g.routes.len() >= g.max_global_routes {
-              return Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes));
-            }
-            if g.routes.count(caller.owner_id()) >= caller.max_routes_per_plugin() {
-              return Err(format!("route limit exceeded (max {} routes per plugin)", caller.max_routes_per_plugin()));
-            }
-            let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
-            let rec = RouteRecord {
-              spec: RouteMountSpec {
-                method: req.method,
-                path: req.path,
-                event_name: req.event_name,
-                streaming,
-                max_payload_bytes: caller.max_payload_bytes(),
-                ctx: caller.ctx().cloned(),
-                handle_slot: caller.plugin_handle().cloned(),
-              },
-              live_route: None,
+            let (id, active_bridge, mount_spec) = {
+              let mut g = lock(&registry.inner);
+              if !caller.is_host() {
+                validate_plugin_route_path(&req.path, &g.reserved_prefixes, &g.allowed_prefixes)?;
+              }
+              if g.routes.len() >= g.max_global_routes {
+                return Err(format!("global route limit exceeded (max {} routes)", g.max_global_routes));
+              }
+              if g.routes.count(caller.owner_id()) >= caller.max_routes_per_plugin() {
+                return Err(format!("route limit exceeded (max {} routes per plugin)", caller.max_routes_per_plugin()));
+              }
+              let id = registry.next_id.fetch_add(1, Ordering::Relaxed);
+              let rec = RouteRecord {
+                spec: RouteMountSpec {
+                  method: req.method,
+                  path: req.path,
+                  event_name: req.event_name,
+                  streaming,
+                  max_payload_bytes: caller.max_payload_bytes(),
+                  ctx: caller.ctx().cloned(),
+                  handle_slot: caller.plugin_handle().cloned(),
+                },
+                live_route: None,
+              };
+              let spec = g.bridge.as_ref().map(|_| rec.spec.clone());
+              let bridge = g.bridge.clone();
+              g.insert_route(id, caller.owner_id(), rec);
+              (id, bridge, spec)
             };
-            let spec = g.bridge.as_ref().map(|_| rec.spec.clone());
-            let bridge = g.bridge.clone();
-            g.insert_route(id, caller.owner_id(), rec);
-            (id, bridge, spec)
-          };
-          if let (Some((bridge_id, bridge)), Some(spec)) = (active_bridge, mount_spec) {
-            match ServerRouteRegistry::mount_route(&bridge, &spec) {
-              Ok(Some(live)) => registry.install_live_route(bridge_id, id, live),
-              Ok(None) => {}
-              Err(err) => {
-                if let Some(entry) = lock(&registry.inner).remove_route(id) {
-                  dispose_live_route(entry.into_value_without_detach());
+            if let (Some((bridge_id, bridge)), Some(spec)) = (active_bridge, mount_spec) {
+              match ServerRouteRegistry::mount_route(&bridge, &spec) {
+                Ok(Some(live)) => registry.install_live_route(bridge_id, id, live),
+                Ok(None) => {}
+                Err(err) => {
+                  if let Some(entry) = lock(&registry.inner).remove_route(id) {
+                    dispose_live_route(entry.into_value_without_detach());
+                  }
+                  return Err(err);
                 }
-                return Err(err);
               }
             }
-          }
-          super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
-          encode_rpc(&RegisterRouteResponse { route_id: id })
+            super::super::register_bridge_cleanup(caller.ctx(), &registry.inner, id, "server:route", "route", |g| &mut g.routes, RegistryInner::remove_route, dispose_live_route)?;
+            Ok::<_, String>(RegisterRouteResponse { route_id: id })
+          },
+          "unregister_route" (req: UnregisterRouteRequest) -> {
+            let removed = super::super::remove_owned_entry(&registry.inner, req.route_id, caller, |g| &g.routes, RegistryInner::remove_route, dispose_live_route);
+            Ok::<_, String>(UnregisterRouteResponse { removed })
+          },
         }
-        "unregister_route" => {
-          let req: UnregisterRouteRequest = decode_rpc(&payload)?;
-          let removed = super::super::remove_owned_entry(&registry.inner, req.route_id, caller, |g| &g.routes, RegistryInner::remove_route, dispose_live_route);
-          encode_rpc(&UnregisterRouteResponse { removed })
-        }
-        other => Err(format!("unknown server method \"{other}\"")),
       })
     }
   }
 
   #[cfg(feature = "bridge-http")]
   pub mod http {
-    use crate::bridges::{decode_rpc, encode_rpc};
+    use crate::bridges::encode_rpc;
     use crate::wire::services::SERVICE_HTTP;
     use crate::wire::services::http::{
       HttpRequest as HttpRpcRequest, HttpResponse as HttpRpcResponse, HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamOpenRequest, HttpStreamOpenResponse,
@@ -764,24 +792,28 @@ mod net {
       http_client_rpc_service_with_limits(http, policy, max_upload_bytes_cap, DEFAULT_MAX_DOWNLOAD_BYTES)
     }
 
+    fn take_download_chunk(buf: &mut Bytes, limit: usize, bytes_read: &mut usize, max_download_bytes: usize, stream_id: u64) -> Result<Vec<u8>, String> {
+      let take = buf.len().min(limit);
+      let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= max_download_bytes) else {
+        return Err(format!("HTTP download stream {stream_id} exceeds maximum cumulative download size ({max_download_bytes} bytes)"));
+      };
+      *bytes_read = next_total;
+      let head = if buf.len() > limit { buf.split_to(limit) } else { std::mem::take(buf) };
+      encode_rpc(&BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false })
+    }
+
     pub fn http_client_rpc_service_with_limits(http: Arc<Http>, policy: WasmHttpPolicy, max_upload_bytes_cap: usize, max_download_bytes_cap: usize) -> WasmRpcService {
       let registry: Arc<Mutex<HttpStreamRegistry>> = Arc::new(Mutex::new(HttpStreamRegistry::default()));
       let next_id = Arc::new(AtomicU64::new(1));
 
       WasmRpcService::new_with_context(SERVICE_HTTP, move |caller, method, payload| {
-        let http = Arc::clone(&http);
-        let policy = policy.clone();
-        let caller = caller.clone();
-        let registry = Arc::clone(&registry);
-        let next_id = Arc::clone(&next_id);
-        let method = method.to_owned();
+        let (http, policy, caller, registry, next_id, method) = (Arc::clone(&http), policy.clone(), caller.clone(), Arc::clone(&registry), Arc::clone(&next_id), method.to_owned());
         Box::pin(async move {
-          match method.as_str() {
-            "request" => {
-              let req: HttpRpcRequest = decode_rpc(&payload)?;
+          rpc_dispatch! {
+            "http", method.as_str(), payload;
+            "request" (req: HttpRpcRequest) => {
               let (cfg, timeout_ms, max_bytes) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
               let cfg = cfg.max_body_bytes(max_bytes.max(1));
-
               let map_http_err = |e: HttpError| {
                 let msg = e.to_string();
                 if msg.contains("max_body_bytes") { format!("HTTP response body exceeds maximum allowed ({max_bytes} bytes): {msg}") } else { msg }
@@ -799,19 +831,13 @@ mod net {
                 return Err(format!("HTTP response body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len()));
               }
               encode_rpc(&HttpRpcResponse { status, headers, body })
-            }
-            "stream_open" => {
-              let req: HttpStreamOpenRequest = decode_rpc(&payload)?;
+            },
+            "stream_open" (req: HttpStreamOpenRequest) => {
               let (cfg, timeout_ms, _) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
-
               let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
               let deadline = Instant::now() + Duration::from_millis(timeout_ms);
               let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
-
-              let status = resp.status;
-              let headers = extract_response_headers(&resp);
-              let cancel_body = resp.body.clone();
-              let stream = resp.stream();
+              let (status, headers, cancel_body, stream) = (resp.status, extract_response_headers(&resp), resp.body.clone(), resp.stream());
               let max_download_bytes = caller.max_payload_bytes().saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
               let stream_id = reservation.commit_handle(
                 &next_id,
@@ -822,29 +848,22 @@ mod net {
                 StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes },
               )?;
               encode_rpc(&HttpStreamOpenResponse { stream_id, status, headers })
-            }
-            "stream_read" => {
-              let req: HttpStreamReadRequest = decode_rpc(&payload)?;
+            },
+            "stream_read" (req: HttpStreamReadRequest) => {
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
               let max_chunk = caller.max_payload_bytes().saturating_sub(STREAM_READ_ENVELOPE_OVERHEAD).max(1);
               let limit = req.max_bytes.map(|b| usize::try_from(b).unwrap_or(usize::MAX)).unwrap_or(max_chunk).clamp(1, max_chunk);
-
               let mut state = handle.state.lock().await;
               let StreamState::Download { stream, pending, bytes_read, max_download_bytes } = &mut *state else {
                 return Err(format!("HTTP stream {} is not in readable download state", req.stream_id));
               };
-
               if !pending.is_empty() {
-                let take = pending.len().min(limit);
                 let dl_limit = *max_download_bytes;
-                let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= dl_limit) else {
-                  return fail_stream(state, &registry, req.stream_id, format!("HTTP download stream {} exceeds maximum cumulative download size ({dl_limit} bytes)", req.stream_id));
+                return match take_download_chunk(pending, limit, bytes_read, dl_limit, req.stream_id) {
+                  Ok(out) => Ok(out),
+                  Err(msg) => fail_stream(state, &registry, req.stream_id, msg),
                 };
-                *bytes_read = next_total;
-                let head = pending.split_to(take);
-                return encode_rpc(&BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false });
               }
-
               loop {
                 match tokio::time::timeout_at(handle.deadline, stream.next()).await {
                   Err(_) => return fail_stream(state, &registry, req.stream_id, format!("HTTP stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
@@ -854,42 +873,32 @@ mod net {
                   }
                   Ok(Some(Err(err))) => return fail_stream(state, &registry, req.stream_id, err.to_string()),
                   Ok(Some(Ok(mut bytes))) if !bytes.is_empty() => {
-                    let take = bytes.len().min(limit);
                     let dl_limit = *max_download_bytes;
-                    let Some(next_total) = bytes_read.checked_add(take).filter(|&t| t <= dl_limit) else {
-                      return fail_stream(state, &registry, req.stream_id, format!("HTTP download stream {} exceeds maximum cumulative download size ({dl_limit} bytes)", req.stream_id));
-                    };
-                    *bytes_read = next_total;
-                    let head = if bytes.len() > limit {
-                      let h = bytes.split_to(limit);
+                    let res = take_download_chunk(&mut bytes, limit, bytes_read, dl_limit, req.stream_id);
+                    if !bytes.is_empty() {
                       *pending = bytes;
-                      h
-                    } else {
-                      bytes
+                    }
+                    return match res {
+                      Ok(out) => Ok(out),
+                      Err(msg) => fail_stream(state, &registry, req.stream_id, msg),
                     };
-                    return encode_rpc(&BorrowedHttpStreamReadResponse { chunk: head.as_ref(), eof: false });
                   }
                   Ok(Some(Ok(_))) => {}
                 }
               }
-            }
-            "stream_close" => {
-              let req: HttpStreamCloseRequest = decode_rpc(&payload)?;
+            },
+            "stream_close" (req: HttpStreamCloseRequest) => {
               let closed = super::super::remove_owned_entry(&registry, req.stream_id, &caller, |g| &g.streams, |g, id| g.streams.remove(id), |h| h.cancel());
               encode_rpc(&HttpStreamCloseResponse { closed })
-            }
-            "stream_request_open" => {
-              let req: HttpStreamRequestOpenRequest = decode_rpc(&payload)?;
+            },
+            "stream_request_open" (req: HttpStreamRequestOpenRequest) => {
               let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
               let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
               let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
               let deadline = Instant::now() + Duration::from_millis(timeout_ms);
               let max_upload_bytes = caller.max_payload_bytes().saturating_mul(MAX_UPLOAD_PAYLOAD_MULTIPLIER).min(max_upload_bytes_cap);
-
               let (tx, rx) = mpsc::channel::<Result<Bytes, HttpError>>(UPLOAD_CHANNEL_CAPACITY);
-              let body_stream = stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) });
-              cfg.body = RequestBody::stream(body_stream, None);
-
+              cfg.body = RequestBody::stream(stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|item| (item, rx)) }), None);
               let url = req.url;
               let response_task = tokio::spawn(async move {
                 tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
@@ -904,9 +913,8 @@ mod net {
                 StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes },
               )?;
               encode_rpc(&HttpStreamRequestOpenResponse { stream_id })
-            }
-            "stream_write" => {
-              let req: HttpStreamWriteRequest = decode_rpc(&payload)?;
+            },
+            "stream_write" (req: HttpStreamWriteRequest) => {
               let max_bytes = caller.max_payload_bytes();
               if req.chunk.len() > max_bytes {
                 return Err(format!("HTTP upload chunk ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.chunk.len()));
@@ -916,8 +924,7 @@ mod net {
               let StreamState::Upload { tx: Some(tx), bytes_written, max_upload_bytes, .. } = &mut *state else {
                 return Err(format!("HTTP stream {} is not in writable upload state", req.stream_id));
               };
-              let len = req.chunk.len();
-              let limit = *max_upload_bytes;
+              let (len, limit) = (req.chunk.len(), *max_upload_bytes);
               let Some(next_total) = bytes_written.checked_add(len).filter(|&t| t <= limit) else {
                 return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} exceeds maximum cumulative upload size ({limit} bytes)", req.stream_id));
               };
@@ -930,9 +937,8 @@ mod net {
               }
               let written = u32::try_from(len).map_err(|_| format!("HTTP upload chunk ({len} bytes) exceeds u32::MAX"))?;
               encode_rpc(&HttpStreamWriteResponse { written })
-            }
-            "stream_finish" => {
-              let req: HttpStreamFinishRequest = decode_rpc(&payload)?;
+            },
+            "stream_finish" (req: HttpStreamFinishRequest) => {
               let handle = lock(&registry).get_owned(req.stream_id, &caller)?;
               let mut state = handle.state.lock().await;
               let task = match &mut *state {
@@ -942,24 +948,36 @@ mod net {
                 }
                 _ => return Err(format!("HTTP stream {} is not an active upload stream", req.stream_id)),
               };
-
               let resp = match tokio::time::timeout_at(handle.deadline, task).await {
                 Ok(Ok(Ok(r))) => r,
                 Ok(Ok(Err(err))) => return fail_stream(state, &registry, req.stream_id, err),
                 Ok(Err(join_err)) => return fail_stream(state, &registry, req.stream_id, format!("HTTP upload task failed: {join_err}")),
                 Err(_) => return fail_stream(state, &registry, req.stream_id, format!("HTTP upload stream {} timed out after {}ms", req.stream_id, handle.timeout_ms)),
               };
-
-              let status = resp.status;
-              let headers = extract_response_headers(&resp);
-              let cancel_body = resp.body.clone();
+              let (status, headers) = (resp.status, extract_response_headers(&resp));
+              let mut cancel_body = Some(resp.body.clone());
               let stream = resp.stream();
               let max_download_bytes = caller.max_payload_bytes().saturating_mul(MAX_DOWNLOAD_PAYLOAD_MULTIPLIER).min(max_download_bytes_cap);
-              *lock(&handle.cancel) = Some(CancelHandle::Download(cancel_body));
+              let still_registered = {
+                let reg = lock(&registry);
+                if reg.streams.get_entry(req.stream_id).is_some_and(|e| Arc::ptr_eq(&e.value, &handle)) {
+                  *lock(&handle.cancel) = cancel_body.take().map(CancelHandle::Download);
+                  true
+                } else {
+                  false
+                }
+              };
+              if !still_registered {
+                if let Some(body) = cancel_body {
+                  body.cancel();
+                }
+                drop(stream);
+                *state = StreamState::Closed;
+                return Err(format!("HTTP stream {} was closed while finishing", req.stream_id));
+              }
               *state = StreamState::Download { stream, pending: Bytes::new(), bytes_read: 0, max_download_bytes };
               encode_rpc(&HttpStreamOpenResponse { stream_id: req.stream_id, status, headers })
-            }
-            other => Err(format!("unknown http method \"{other}\"")),
+            },
           }
         })
       })
@@ -1315,7 +1333,7 @@ pub fn variables_rpc_service(store: VariablesStore) -> WasmRpcService {
 
 pub mod kv {
   use crate::WasmRpcService;
-  use crate::bridges::{decode_rpc, encode_rpc};
+  use crate::bridges::encode_rpc;
   use crate::wire::services::SERVICE_KV;
   use crate::wire::services::kv::{
     KvCasResult, KvCompareAndSwapRequest, KvCompareAndSwapResponse, KvDeleteManyRequest, KvDeleteManyResponse, KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetManyRequest,
@@ -1396,6 +1414,34 @@ pub mod kv {
         }
       }
       Some((entry_bytes, removed))
+    }
+
+    fn insert_entry(&mut self, key: &str, value: Vec<u8>, expires_at: Option<Instant>, compact_heap: bool) -> (u64, Option<KvEntry>, bool) {
+      let old_had_ttl = self.entries.get(key).is_some_and(|e| e.expires_at.is_some());
+      self.next_version = self.next_version.wrapping_add(1);
+      let version = self.next_version;
+      let shared_key: Arc<str> = if let Some(existing_key) = self.sorted_keys.get(key) {
+        Arc::clone(existing_key)
+      } else {
+        let k: Arc<str> = Arc::from(key);
+        self.sorted_keys.insert(Arc::clone(&k));
+        k
+      };
+      if let Some(exp) = expires_at {
+        self.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
+      }
+      let displaced = self.entries.insert(shared_key, KvEntry { value: Arc::from(value), expires_at, version });
+      if old_had_ttl {
+        self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+      }
+      if expires_at.is_some() {
+        self.live_ttl_entries = self.live_ttl_entries.saturating_add(1);
+      }
+      let touched_ttl = old_had_ttl || expires_at.is_some();
+      if compact_heap && touched_ttl {
+        self.maybe_compact_expiry_heap();
+      }
+      (version, displaced, touched_ttl)
     }
 
     fn purge_expired(&mut self, now: Instant) -> (usize, usize) {
@@ -1549,11 +1595,23 @@ pub mod kv {
       }
     }
 
+    fn read_bucket_purged<'a>(&self, bucket: &'a RwLock<StoreBucket>, now: Instant) -> std::sync::RwLockReadGuard<'a, StoreBucket> {
+      let g = read(bucket);
+      if g.expiry_heap.peek().is_some_and(|Reverse((exp, _, _))| *exp <= now) {
+        drop(g);
+        let (rk, rb) = write(bucket).purge_expired(now);
+        self.apply_purged(rk, rb);
+        read(bucket)
+      } else {
+        g
+      }
+    }
+
     fn put_into_bucket(&self, store: &str, bucket: &mut StoreBucket, key: &str, value: Vec<u8>, expires_at: Option<Instant>) -> PutBucketResult {
       let new_bytes = key.len().checked_add(value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
-      let (old_bytes, is_new_key, old_had_ttl) = match bucket.entries.get(key) {
-        Some(e) => (key.len().saturating_add(e.value.len()), false, e.expires_at.is_some()),
-        None => (0, true, false),
+      let (old_bytes, is_new_key) = match bucket.entries.get(key) {
+        Some(e) => (key.len().saturating_add(e.value.len()), false),
+        None => (0, true),
       };
       let max_keys_per_store = self.max_keys_per_store.load(Ordering::Acquire);
       let next_store_keys = bucket.entries.len().checked_add(usize::from(is_new_key)).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
@@ -1565,35 +1623,35 @@ pub mod kv {
       if next_store_bytes > max_bytes_per_store {
         return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
       }
-
       if let Err(err) = self.try_reserve_global(usize::from(is_new_key), old_bytes, new_bytes) {
         return Err(Ok((err, value)));
       }
-
-      bucket.next_version = bucket.next_version.wrapping_add(1);
-      let version = bucket.next_version;
-      let shared_key: Arc<str> = if let Some(existing_key) = bucket.sorted_keys.get(key) {
-        Arc::clone(existing_key)
-      } else {
-        let k: Arc<str> = Arc::from(key);
-        bucket.sorted_keys.insert(Arc::clone(&k));
-        k
-      };
-      if let Some(exp) = expires_at {
-        bucket.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-      }
-      let displaced = bucket.entries.insert(shared_key, KvEntry { value: Arc::from(value), expires_at, version });
+      let (_, displaced, _) = bucket.insert_entry(key, value, expires_at, true);
       bucket.bytes = next_store_bytes;
-      if old_had_ttl {
-        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_sub(1);
-      }
-      if expires_at.is_some() {
-        bucket.live_ttl_entries = bucket.live_ttl_entries.saturating_add(1);
-      }
-      if old_had_ttl || expires_at.is_some() {
-        bucket.maybe_compact_expiry_heap();
-      }
       Ok(displaced)
+    }
+
+    fn retry_in_bucket<T>(&self, bucket: &RwLock<StoreBucket>, now: Instant, mut op: impl FnMut(&mut StoreBucket) -> Result<T, Result<GlobalReserveErr, String>>) -> Result<T, String> {
+      let mut retried = false;
+      loop {
+        let res = {
+          let mut g = write(bucket);
+          let (rk, rb) = g.purge_expired(now);
+          self.apply_purged(rk, rb);
+          op(&mut g)
+        };
+        match res {
+          Ok(val) => return Ok(val),
+          Err(Err(fatal)) => return Err(fatal),
+          Err(Ok(global_err)) => {
+            if retried {
+              return Err(Self::format_reserve_err(global_err));
+            }
+            self.purge_all_expired(now);
+            retried = true;
+          }
+        }
+      }
     }
   }
 
@@ -1688,38 +1746,27 @@ pub mod kv {
       }
     }
 
-    pub fn set(&self, store: String, key: String, mut value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+    pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
       if ttl_ms == Some(0) {
         self.delete(&store, &key);
         return Ok(());
       }
       let now = self.inner.now();
-      let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+      let expires_at = resolve_expires_at(now, ttl_ms)?;
       let bucket = self.inner.get_or_create_bucket(&store);
-      let mut retried = false;
-      loop {
-        let put_result = {
-          let mut g = write(&bucket);
-          let (rk, rb) = g.purge_expired(now);
-          self.inner.apply_purged(rk, rb);
-          self.inner.put_into_bucket(&store, &mut g, &key, value, expires_at)
-        };
-        let old = match put_result {
-          Ok(old) => old,
-          Err(Err(fatal)) => return Err(fatal),
-          Err(Ok((global_err, returned_val))) => {
-            if retried {
-              return Err(KvInner::format_reserve_err(global_err));
-            }
-            value = returned_val;
-            self.inner.purge_all_expired(now);
-            retried = true;
-            continue;
+      let mut slot = Some(value);
+      let old = self.inner.retry_in_bucket(&bucket, now, |g| {
+        let v = slot.take().unwrap_or_default();
+        self.inner.put_into_bucket(&store, g, &key, v, expires_at).map_err(|e| match e {
+          Ok((ge, returned)) => {
+            slot = Some(returned);
+            Ok(ge)
           }
-        };
-        drop(old);
-        return Ok(());
-      }
+          Err(fatal) => Err(fatal),
+        })
+      })?;
+      drop(old);
+      Ok(())
     }
 
     pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
@@ -1741,37 +1788,16 @@ pub mod kv {
         }
         return Ok(next);
       }
+      let explicit_exp = resolve_expires_at(now, ttl_ms)?;
       let bucket = self.inner.get_or_create_bucket(&store);
-      let mut retried = false;
-      loop {
-        let outcome = {
-          let mut g = write(&bucket);
-          let (rk, rb) = g.purge_expired(now);
-          self.inner.apply_purged(rk, rb);
-          let (current, existing_exp) = Self::parse_i64_entry(g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)))?;
-          let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
-          let expires_at = match ttl_ms {
-            Some(ms) => now.checked_add(Duration::from_millis(ms)),
-            None => existing_exp,
-          };
-          match self.inner.put_into_bucket(&store, &mut g, &key, next.to_string().into_bytes(), expires_at) {
-            Ok(old) => Ok((next, old)),
-            Err(Err(fatal)) => return Err(fatal),
-            Err(Ok((global_err, _))) => {
-              if retried {
-                return Err(KvInner::format_reserve_err(global_err));
-              }
-              Err(())
-            }
-          }
-        };
-        if let Ok((next, old)) = outcome {
-          drop(old);
-          return Ok(next);
-        }
-        self.inner.purge_all_expired(now);
-        retried = true;
-      }
+      let (next, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
+        let (current, existing_exp) = Self::parse_i64_entry(g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now))).map_err(Err)?;
+        let next = current.checked_add(delta).ok_or_else(|| Err("kv increment overflow".to_owned()))?;
+        let expires_at = explicit_exp.or(existing_exp);
+        self.inner.put_into_bucket(&store, g, &key, next.to_string().into_bytes(), expires_at).map(|old| (next, old)).map_err(|e| e.map(|(ge, _)| ge))
+      })?;
+      drop(old);
+      Ok(next)
     }
 
     pub fn delete(&self, store: &str, key: &str) -> bool {
@@ -1802,80 +1828,22 @@ pub mod kv {
       len
     }
 
-    fn list_keys_impl(&self, store: &str, prefix: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<String>, String> {
-      let now = self.inner.now();
-      let Some(bucket) = self.inner.get_bucket(store) else {
-        if let Some(limit) = max_bytes
-          && Self::postcard_varint_len(0) > limit
-        {
-          return Err(format!("kv list_keys payload ({} bytes) exceeds maximum allowed ({limit} bytes)", Self::postcard_varint_len(0)));
-        }
-        return Ok(Vec::new());
-      };
-      let g = read(&bucket);
-      let mut keys_encoded_bytes = 0usize;
-      let mut keys = Vec::new();
-      let mut push_if_live = |k: &Arc<str>| -> Result<(), String> {
-        if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
-          return Ok(());
-        }
-        if let Some(limit) = max_bytes {
-          let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
-          let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
-          let total_encoded = Self::postcard_varint_len(keys.len() + 1).checked_add(next_keys_bytes).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
-          if total_encoded > limit {
-            return Err(format!("kv list_keys payload ({total_encoded} bytes) exceeds maximum allowed ({limit} bytes)"));
-          }
-          keys_encoded_bytes = next_keys_bytes;
-        }
-        keys.push(k.as_ref().to_owned());
-        Ok(())
-      };
-      match prefix.filter(|p| !p.is_empty()) {
-        Some(p) => {
-          for k in g.sorted_keys.range::<str, _>((Bound::Included(p), Bound::Unbounded)) {
-            if !k.starts_with(p) {
-              break;
-            }
-            push_if_live(k)?;
-          }
-        }
-        None => {
-          for k in &g.sorted_keys {
-            push_if_live(k)?;
-          }
-        }
+    fn scan_keys_inner(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: Option<usize>, paginated: bool) -> Result<KvListKeysPageResponse, String> {
+      let op = if paginated { "list_keys_page" } else { "list_keys" };
+      let empty_encoded = Self::postcard_varint_len(0) + usize::from(paginated);
+      if let Some(cap) = max_bytes
+        && empty_encoded > cap
+      {
+        return Err(format!("kv {op} payload ({empty_encoded} bytes) exceeds maximum allowed ({cap} bytes)"));
       }
-      if let Some(limit) = max_bytes {
-        let final_encoded = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
-        if final_encoded > limit {
-          return Err(format!("kv list_keys payload ({final_encoded} bytes) exceeds maximum allowed ({limit} bytes)"));
-        }
-      }
-      Ok(keys)
-    }
-
-    pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
-      self.list_keys_impl(store, prefix, None).unwrap_or_default()
-    }
-
-    pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
-      self.list_keys_impl(store, prefix, Some(max_bytes))
-    }
-
-    pub fn list_keys_page(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: usize) -> Result<KvListKeysPageResponse, String> {
-      let empty_encoded = Self::postcard_varint_len(0) + 1;
-      if empty_encoded > max_bytes {
-        return Err(format!("kv list_keys_page payload ({empty_encoded} bytes) exceeds maximum allowed ({max_bytes} bytes)"));
-      }
-      if limit == Some(0) {
+      if paginated && limit == Some(0) {
         return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
       }
       let now = self.inner.now();
       let Some(bucket) = self.inner.get_bucket(store) else {
         return Ok(KvListKeysPageResponse { keys: Vec::new(), next_cursor: None });
       };
-      let g = read(&bucket);
+      let g = self.inner.read_bucket_purged(&bucket, now);
       let pfx = prefix.filter(|p| !p.is_empty());
       let start_bound = match (cursor, pfx) {
         (Some(c), Some(p)) if c >= p => Bound::Excluded(c),
@@ -1898,36 +1866,63 @@ pub mod kv {
         if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
           continue;
         }
-        let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv list_keys_page payload exceeds maximum allowed ({max_bytes} bytes)"))?;
-        if keys.is_empty() {
-          let without_cursor = Self::postcard_varint_len(1).checked_add(key_frame).and_then(|n| n.checked_add(1));
-          if without_cursor.is_none_or(|total| total > max_bytes) {
-            return Err(format!("kv list_keys_page single key ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", k.len()));
+        if let Some(cap) = max_bytes {
+          let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+          if !paginated {
+            let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+            let total_encoded = Self::postcard_varint_len(keys.len() + 1).checked_add(next_keys_bytes).ok_or_else(|| format!("kv {op} payload exceeds maximum allowed ({cap} bytes)"))?;
+            if total_encoded > cap {
+              return Err(format!("kv {op} payload ({total_encoded} bytes) exceeds maximum allowed ({cap} bytes)"));
+            }
+            keys_encoded_bytes = next_keys_bytes;
+            keys.push(k.as_ref().to_owned());
+            continue;
           }
-          keys.push(k.as_ref().to_owned());
-          keys_encoded_bytes = key_frame;
-          last_key_frame = key_frame;
-          continue;
+          if keys.is_empty() {
+            let without_cursor = Self::postcard_varint_len(1).checked_add(key_frame).and_then(|n| n.checked_add(1));
+            if without_cursor.is_none_or(|total| total > cap) {
+              return Err(format!("kv list_keys_page single key ({} bytes) exceeds maximum allowed ({cap} bytes)", k.len()));
+            }
+            keys.push(k.as_ref().to_owned());
+            keys_encoded_bytes = key_frame;
+            last_key_frame = key_frame;
+            continue;
+          }
+          let at_limit = max_items.is_some_and(|lim| keys.len() >= lim);
+          let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame);
+          let with_cursor_if_added = next_keys_bytes.and_then(|kb| Self::postcard_varint_len(keys.len() + 1).checked_add(kb)).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(key_frame));
+          if !at_limit
+            && let Some(kb) = next_keys_bytes
+            && with_cursor_if_added.is_some_and(|total| total <= cap)
+          {
+            keys.push(k.as_ref().to_owned());
+            keys_encoded_bytes = kb;
+            last_key_frame = key_frame;
+            continue;
+          }
+          let current_with_cursor = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(last_key_frame));
+          if current_with_cursor.is_none_or(|total| total > cap) {
+            return Err(format!("kv list_keys_page single key with cursor exceeds maximum allowed ({cap} bytes)"));
+          }
+          has_more = true;
+          break;
         }
-        let at_limit = max_items.is_some_and(|lim| keys.len() >= lim);
-        let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame);
-        let with_cursor_if_added = next_keys_bytes.and_then(|kb| Self::postcard_varint_len(keys.len() + 1).checked_add(kb)).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(key_frame));
-        if !at_limit && with_cursor_if_added.is_some_and(|total| total <= max_bytes) {
-          keys.push(k.as_ref().to_owned());
-          keys_encoded_bytes = next_keys_bytes.expect("checked");
-          last_key_frame = key_frame;
-          continue;
-        }
-        // Stopping before `k`; verify current page + `next_cursor = Some(keys.last())` fits.
-        let current_with_cursor = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).and_then(|n| n.checked_add(1)).and_then(|n| n.checked_add(last_key_frame));
-        if current_with_cursor.is_none_or(|total| total > max_bytes) {
-          return Err(format!("kv list_keys_page single key with cursor exceeds maximum allowed ({max_bytes} bytes)"));
-        }
-        has_more = true;
-        break;
+        keys.push(k.as_ref().to_owned());
       }
       let next_cursor = if has_more { keys.last().cloned() } else { None };
       Ok(KvListKeysPageResponse { keys, next_cursor })
+    }
+
+    pub fn list_keys(&self, store: &str, prefix: Option<&str>) -> Vec<String> {
+      self.scan_keys_inner(store, prefix, None, None, None, false).map(|r| r.keys).unwrap_or_default()
+    }
+
+    pub fn list_keys_bounded(&self, store: &str, prefix: Option<&str>, max_bytes: usize) -> Result<Vec<String>, String> {
+      self.scan_keys_inner(store, prefix, None, None, Some(max_bytes), false).map(|r| r.keys)
+    }
+
+    pub fn list_keys_page(&self, store: &str, prefix: Option<&str>, cursor: Option<&str>, limit: Option<u32>, max_bytes: usize) -> Result<KvListKeysPageResponse, String> {
+      self.scan_keys_inner(store, prefix, cursor, limit, Some(max_bytes), true)
     }
 
     pub fn get_versioned_shared(&self, store: &str, key: &str) -> Option<(Arc<[u8]>, u64)> {
@@ -1941,14 +1936,16 @@ pub mod kv {
       self.get_versioned_shared(store, key).map(|(v, version)| KvVersionedValue { value: v.to_vec(), version })
     }
 
-    pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, mut value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
+    pub fn compare_and_swap(&self, store: String, key: String, expected_version: Option<u64>, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<KvCasResult, String> {
       let now = self.inner.now();
       if ttl_ms == Some(0) {
-        let bucket = self.inner.get_or_create_bucket(&store);
+        let Some(bucket) = self.inner.get_bucket(&store) else {
+          return Ok(KvCasResult::Conflict { current_version: None });
+        };
         let mut g = write(&bucket);
         let (rk, rb) = g.purge_expired(now);
         let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
-        if current_version != expected_version {
+        if current_version != expected_version || current_version.is_none() {
           drop(g);
           self.inner.apply_purged(rk, rb);
           return Ok(KvCasResult::Conflict { current_version });
@@ -1964,41 +1961,26 @@ pub mod kv {
         }
         return Ok(KvCasResult::Swapped { version });
       }
-      let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
+      let expires_at = resolve_expires_at(now, ttl_ms)?;
       let bucket = self.inner.get_or_create_bucket(&store);
-      let mut retried = false;
-      loop {
-        let outcome = {
-          let mut g = write(&bucket);
-          let (rk, rb) = g.purge_expired(now);
-          self.inner.apply_purged(rk, rb);
-          let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
-          if current_version != expected_version {
-            return Ok(KvCasResult::Conflict { current_version });
-          }
-          match self.inner.put_into_bucket(&store, &mut g, &key, value, expires_at) {
-            Ok(old) => Ok((g.next_version, old)),
-            Err(Err(fatal)) => return Err(fatal),
-            Err(Ok((global_err, returned_val))) => {
-              if retried {
-                return Err(KvInner::format_reserve_err(global_err));
-              }
-              Err(returned_val)
-            }
-          }
-        };
-        match outcome {
-          Ok((version, old)) => {
-            drop(old);
-            return Ok(KvCasResult::Swapped { version });
-          }
-          Err(returned_val) => {
-            value = returned_val;
-            self.inner.purge_all_expired(now);
-            retried = true;
-          }
+      let mut slot = Some(value);
+      let (result, old) = self.inner.retry_in_bucket(&bucket, now, |g| {
+        let current_version = g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)).map(|e| e.version);
+        if current_version != expected_version {
+          return Ok((KvCasResult::Conflict { current_version }, None));
         }
-      }
+        let v = slot.take().unwrap_or_default();
+        match self.inner.put_into_bucket(&store, g, &key, v, expires_at) {
+          Ok(old) => Ok((KvCasResult::Swapped { version: g.next_version }, old)),
+          Err(Ok((ge, returned))) => {
+            slot = Some(returned);
+            Err(Ok(ge))
+          }
+          Err(Err(fatal)) => Err(Err(fatal)),
+        }
+      })?;
+      drop(old);
+      Ok(result)
     }
 
     fn check_batch_len(&self, op: &str, len: usize) -> Result<(), String> {
@@ -2047,12 +2029,13 @@ pub mod kv {
 
     pub fn set_many(&self, store: String, entries: Vec<KvSetEntry>, max_value_bytes: Option<usize>) -> Result<(), String> {
       self.check_batch_len("set_many", entries.len())?;
+      let now = self.inner.now();
       for entry in &entries {
         if let Some(max) = max_value_bytes {
           check_kv_val_len(entry.value.len(), max)?;
         }
-        if let Some(ttl_ms) = entry.ttl_ms {
-          validate_kv_ttl_ms(ttl_ms)?;
+        if entry.ttl_ms != Some(0) {
+          resolve_expires_at(now, entry.ttl_ms)?;
         }
         entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
       }
@@ -2085,17 +2068,14 @@ pub mod kv {
         };
         b
       };
-      let now = self.inner.now();
-      let mut retried = false;
-      let displaced = loop {
-        let mut g = write(&bucket);
-        let (rk, rb) = g.purge_expired(now);
-        self.inner.apply_purged(rk, rb);
+      let mut effective_slot = Some(effective);
+      let displaced = self.inner.retry_in_bucket(&bucket, now, |g| {
+        let effective = effective_slot.as_deref().unwrap_or(&[]);
         let (mut added_keys, mut removed_keys, mut old_bytes, mut new_bytes) = (0usize, 0usize, 0usize, 0usize);
-        for entry in &effective {
+        for entry in effective {
           let existing = g.entries.get(entry.key.as_str());
           if let Some(e) = existing {
-            old_bytes = old_bytes.checked_add(entry.key.len().saturating_add(e.value.len())).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+            old_bytes = old_bytes.checked_add(entry.key.len().saturating_add(e.value.len())).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
           }
           if entry.ttl_ms == Some(0) {
             if existing.is_some() {
@@ -2105,80 +2085,48 @@ pub mod kv {
             if existing.is_none() {
               added_keys += 1;
             }
-            let entry_bytes = entry.key.len().checked_add(entry.value.len()).ok_or_else(|| "kv entry byte size overflow".to_owned())?;
-            new_bytes = new_bytes.checked_add(entry_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+            let entry_bytes = entry.key.len().checked_add(entry.value.len()).ok_or_else(|| Err("kv entry byte size overflow".to_owned()))?;
+            new_bytes = new_bytes.checked_add(entry_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
           }
         }
         let max_keys_per_store = self.inner.max_keys_per_store.load(Ordering::Acquire);
-        let next_store_keys = g.entries.len().saturating_sub(removed_keys).checked_add(added_keys).ok_or_else(|| "kv store key count overflow".to_owned())?;
+        let next_store_keys = g.entries.len().saturating_sub(removed_keys).checked_add(added_keys).ok_or_else(|| Err("kv store key count overflow".to_owned()))?;
         if next_store_keys > max_keys_per_store {
-          return Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)"));
+          return Err(Err(format!("kv store {store:?} key limit exceeded (max {max_keys_per_store} keys per store)")));
         }
         let max_bytes_per_store = self.inner.max_bytes_per_store.load(Ordering::Acquire);
-        let next_store_bytes = g.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| "kv store byte size overflow".to_owned())?;
+        let next_store_bytes = g.bytes.saturating_sub(old_bytes).checked_add(new_bytes).ok_or_else(|| Err("kv store byte size overflow".to_owned()))?;
         if next_store_bytes > max_bytes_per_store {
-          return Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)"));
+          return Err(Err(format!("kv store {store:?} byte limit exceeded ({next_store_bytes} > {max_bytes_per_store} bytes)")));
         }
         let net_add_keys = added_keys.saturating_sub(removed_keys);
-        match self.inner.try_reserve_global(net_add_keys, old_bytes, new_bytes) {
-          Ok(()) => {
-            if removed_keys > added_keys {
-              self.inner.total_keys.fetch_sub(removed_keys - added_keys, Ordering::AcqRel);
+        self.inner.try_reserve_global(net_add_keys, old_bytes, new_bytes).map_err(Ok)?;
+        if removed_keys > added_keys {
+          self.inner.total_keys.fetch_sub(removed_keys - added_keys, Ordering::AcqRel);
+        }
+        let mut displaced = Vec::new();
+        let mut touched_ttl = false;
+        for entry in effective_slot.take().unwrap_or_default() {
+          if entry.ttl_ms == Some(0) {
+            if let Some((_, old)) = g.remove_entry(&entry.key, false) {
+              touched_ttl |= old.expires_at.is_some();
+              displaced.push(old);
             }
-            let mut displaced = Vec::new();
-            let mut touched_ttl = false;
-            for entry in effective {
-              if entry.ttl_ms == Some(0) {
-                if let Some((_, old)) = g.remove_entry(&entry.key, false) {
-                  if old.expires_at.is_some() {
-                    touched_ttl = true;
-                  }
-                  displaced.push(old);
-                }
-              } else {
-                let expires_at = entry.ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
-                let old_had_ttl = g.entries.get(entry.key.as_str()).is_some_and(|e| e.expires_at.is_some());
-                g.next_version = g.next_version.wrapping_add(1);
-                let version = g.next_version;
-                let shared_key: Arc<str> = if let Some(existing_key) = g.sorted_keys.get(entry.key.as_str()) {
-                  Arc::clone(existing_key)
-                } else {
-                  let k: Arc<str> = Arc::from(entry.key);
-                  g.sorted_keys.insert(Arc::clone(&k));
-                  k
-                };
-                if let Some(exp) = expires_at {
-                  g.expiry_heap.push(Reverse((exp, version, Arc::clone(&shared_key))));
-                }
-                if let Some(old) = g.entries.insert(shared_key, KvEntry { value: Arc::from(entry.value), expires_at, version }) {
-                  displaced.push(old);
-                }
-                if old_had_ttl {
-                  g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
-                  touched_ttl = true;
-                }
-                if expires_at.is_some() {
-                  g.live_ttl_entries = g.live_ttl_entries.saturating_add(1);
-                  touched_ttl = true;
-                }
-              }
+          } else {
+            let expires_at = resolve_expires_at(now, entry.ttl_ms).map_err(Err)?;
+            let (_, old, t) = g.insert_entry(&entry.key, entry.value, expires_at, false);
+            touched_ttl |= t;
+            if let Some(old) = old {
+              displaced.push(old);
             }
-            g.bytes = next_store_bytes;
-            if touched_ttl {
-              g.maybe_compact_expiry_heap();
-            }
-            break displaced;
-          }
-          Err(global_err) => {
-            drop(g);
-            if retried {
-              return Err(KvInner::format_reserve_err(global_err));
-            }
-            self.inner.purge_all_expired(now);
-            retried = true;
           }
         }
-      };
+        g.bytes = next_store_bytes;
+        if touched_ttl {
+          g.maybe_compact_expiry_heap();
+        }
+        Ok(displaced)
+      })?;
       drop(displaced);
       Ok(())
     }
@@ -2221,110 +2169,92 @@ pub mod kv {
     if len > max { Err(format!("kv value ({len} bytes) exceeds maximum allowed ({max} bytes)")) } else { Ok(()) }
   }
 
-  fn validate_kv_ttl_ms(ttl_ms: u64) -> Result<(), String> {
-    if ttl_ms > MAX_TTL_MS || Instant::now().checked_add(Duration::from_millis(ttl_ms)).is_none() { Err(format!("kv ttl_ms ({ttl_ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)")) } else { Ok(()) }
+  fn resolve_expires_at(now: Instant, ttl_ms: Option<u64>) -> Result<Option<Instant>, String> {
+    match ttl_ms {
+      None => Ok(None),
+      Some(ms) if ms > MAX_TTL_MS => Err(format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)")),
+      Some(ms) => now.checked_add(Duration::from_millis(ms)).map(Some).ok_or_else(|| format!("kv ttl_ms ({ms}) exceeds maximum allowed ({MAX_TTL_MS}ms)")),
+    }
   }
 
   pub fn kv_rpc_service(store: KvStore) -> WasmRpcService {
-    WasmRpcService::new_sync_with_context(SERVICE_KV, move |caller, method, payload| match method {
-      "get" => {
-        let req: KvGetRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        let value = store.get_shared(&req.store, &req.key);
-        encode_rpc(&BorrowedKvGetResponse { value: value.as_deref() })
+    WasmRpcService::new_sync_with_context(SERVICE_KV, move |caller, method, payload| {
+      rpc_dispatch! {
+        "kv", method, payload;
+        "get" (req: KvGetRequest) => {
+          caller.check_kv_store(&req.store)?;
+          let value = store.get_shared(&req.store, &req.key);
+          encode_rpc(&BorrowedKvGetResponse { value: value.as_deref() })
+        },
+        "exists" (req: KvExistsRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvExistsResponse { exists: store.exists(&req.store, &req.key) })
+        },
+        "set" (req: KvSetRequest) => {
+          caller.check_kv_store(&req.store)?;
+          check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
+          store.set(req.store, req.key, req.value, None)?;
+          encode_rpc(&())
+        },
+        "set_with_ttl" (req: KvSetWithTtlRequest) => {
+          caller.check_kv_store(&req.store)?;
+          check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
+          store.set(req.store, req.key, req.value, Some(req.ttl_ms))?;
+          encode_rpc(&())
+        },
+        "delete" (req: KvDeleteRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvDeleteResponse { deleted: store.delete(&req.store, &req.key) })
+        },
+        "list_keys" (req: KvListKeysRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, caller.max_payload_bytes())? })
+        },
+        "list_keys_prefix" (req: KvListKeysPrefixRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), caller.max_payload_bytes())? })
+        },
+        "list_keys_page" (req: KvListKeysPageRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, caller.max_payload_bytes())?)
+        },
+        "increment" (req: KvIncrementRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvIncrementResponse { value: store.increment(req.store, req.key, req.delta, req.ttl_ms)? })
+        },
+        "get_versioned" (req: KvGetVersionedRequest) => {
+          caller.check_kv_store(&req.store)?;
+          let entry = store.get_versioned_shared(&req.store, &req.key);
+          let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
+          encode_rpc(&BorrowedKvGetVersionedResponse { entry: borrowed })
+        },
+        "compare_and_swap" (req: KvCompareAndSwapRequest) => {
+          caller.check_kv_store(&req.store)?;
+          check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
+          encode_rpc(&KvCompareAndSwapResponse { result: store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)? })
+        },
+        "get_many" (req: KvGetManyRequest) => {
+          caller.check_kv_store(&req.store)?;
+          let shared = store.get_many_bounded(&req.store, &req.keys, caller.max_payload_bytes())?;
+          let values = shared.iter().map(|v| v.as_deref()).collect();
+          encode_rpc(&BorrowedKvGetManyResponse { values })
+        },
+        "set_many" (req: KvSetManyRequest) => {
+          caller.check_kv_store(&req.store)?;
+          store.set_many(req.store, req.entries, Some(caller.max_payload_bytes()))?;
+          encode_rpc(&())
+        },
+        "delete_many" (req: KvDeleteManyRequest) => {
+          caller.check_kv_store(&req.store)?;
+          encode_rpc(&KvDeleteManyResponse { deleted: store.delete_many(&req.store, &req.keys)? })
+        },
       }
-      "exists" => {
-        let req: KvExistsRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        encode_rpc(&KvExistsResponse { exists: store.exists(&req.store, &req.key) })
-      }
-      "set" => {
-        let req: KvSetRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
-        store.set(req.store, req.key, req.value, None)?;
-        encode_rpc(&())
-      }
-      "set_with_ttl" => {
-        let req: KvSetWithTtlRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
-        validate_kv_ttl_ms(req.ttl_ms)?;
-        store.set(req.store, req.key, req.value, Some(req.ttl_ms))?;
-        encode_rpc(&())
-      }
-      "delete" => {
-        let req: KvDeleteRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        encode_rpc(&KvDeleteResponse { deleted: store.delete(&req.store, &req.key) })
-      }
-      "list_keys" => {
-        let req: KvListKeysRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, None, caller.max_payload_bytes())? })
-      }
-      "list_keys_prefix" => {
-        let req: KvListKeysPrefixRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        encode_rpc(&KvListKeysResponse { keys: store.list_keys_bounded(&req.store, Some(req.prefix.as_str()), caller.max_payload_bytes())? })
-      }
-      "list_keys_page" => {
-        let req: KvListKeysPageRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        encode_rpc(&store.list_keys_page(&req.store, req.prefix.as_deref(), req.cursor.as_deref(), req.limit, caller.max_payload_bytes())?)
-      }
-      "increment" => {
-        let req: KvIncrementRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        if let Some(ttl_ms) = req.ttl_ms {
-          validate_kv_ttl_ms(ttl_ms)?;
-        }
-        let value = store.increment(req.store, req.key, req.delta, req.ttl_ms)?;
-        encode_rpc(&KvIncrementResponse { value })
-      }
-      "get_versioned" => {
-        let req: KvGetVersionedRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        let entry = store.get_versioned_shared(&req.store, &req.key);
-        let borrowed = entry.as_ref().map(|(v, version)| BorrowedKvVersionedValue { value: v.as_ref(), version: *version });
-        encode_rpc(&BorrowedKvGetVersionedResponse { entry: borrowed })
-      }
-      "compare_and_swap" => {
-        let req: KvCompareAndSwapRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        check_kv_val_len(req.value.len(), caller.max_payload_bytes())?;
-        if let Some(ttl_ms) = req.ttl_ms {
-          validate_kv_ttl_ms(ttl_ms)?;
-        }
-        let result = store.compare_and_swap(req.store, req.key, req.expected_version, req.value, req.ttl_ms)?;
-        encode_rpc(&KvCompareAndSwapResponse { result })
-      }
-      "get_many" => {
-        let req: KvGetManyRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        let shared = store.get_many_bounded(&req.store, &req.keys, caller.max_payload_bytes())?;
-        let values = shared.iter().map(|v| v.as_deref()).collect();
-        encode_rpc(&BorrowedKvGetManyResponse { values })
-      }
-      "set_many" => {
-        let req: KvSetManyRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        store.set_many(req.store, req.entries, Some(caller.max_payload_bytes()))?;
-        encode_rpc(&())
-      }
-      "delete_many" => {
-        let req: KvDeleteManyRequest = decode_rpc(&payload)?;
-        caller.check_kv_store(&req.store)?;
-        let deleted = store.delete_many(&req.store, &req.keys)?;
-        encode_rpc(&KvDeleteManyResponse { deleted })
-      }
-      other => Err(format!("unknown kv method \"{other}\"")),
     })
   }
 }
 
 pub mod fs {
-  use crate::bridges::{decode_rpc, encode_rpc};
+  use crate::bridges::encode_rpc;
   use crate::wire::fs::{
     DirEntry as FsDirEntry, EntryType as FsEntryType, MkdirRequest as FsMkdirRequest, ReadDirRequest as FsReadDirRequest, ReadDirResponse as FsReadDirResponse, ReadFileRequest as FsReadFileRequest,
     ReadFileResponse as FsReadFileResponse, RemoveRequest as FsRemoveRequest, RenameRequest as FsRenameRequest, StatRequest as FsStatRequest, WriteFileRequest as FsWriteFileRequest,
@@ -2678,9 +2608,9 @@ pub mod fs {
           None if is_host => base_scope,
           None => return Err(denial.unwrap_or_else(|| "access denied: missing fs_root capability".to_owned())),
         };
-        match method.as_str() {
-          "read_file" => {
-            let req: FsReadFileRequest = decode_rpc(&payload)?;
+        rpc_dispatch! {
+          "fs", method.as_str(), payload;
+          "read_file" (req: FsReadFileRequest) => {
             let url = scope.resolve_canonical(&req.path).await?;
             let mut stream = scope.fs().file(url).map_err(|e| e.to_string())?.stream().map_err(|e| e.to_string())?;
             let mut buf = Vec::new();
@@ -2692,24 +2622,21 @@ pub mod fs {
               buf.extend_from_slice(&chunk);
             }
             encode_rpc(&FsReadFileResponse { data: buf })
-          }
-          "write_file" => {
-            let req: FsWriteFileRequest = decode_rpc(&payload)?;
+          },
+          "write_file" (req: FsWriteFileRequest) => {
             if req.data.len() > max_bytes {
               return Err(format!("write payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.data.len()));
             }
             let url = scope.resolve_canonical_for_write(&req.path).await?;
             scope.fs().write_file(url, WriteSource::Bytes(req.data)).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
-          }
-          "stat" => {
-            let req: FsStatRequest = decode_rpc(&payload)?;
+          },
+          "stat" (req: FsStatRequest) => {
             let url = scope.resolve_canonical(&req.path).await?;
             let st = scope.fs().stat(url).await.map_err(|e| e.to_string())?;
             encode_rpc(&st)
-          }
-          "read_dir" => {
-            let req: FsReadDirRequest = decode_rpc(&payload)?;
+          },
+          "read_dir" (req: FsReadDirRequest) => {
             let url = scope.resolve_canonical(&req.path).await?;
             let raw_entries = scope.fs().readdir(url).await.map_err(|e| e.to_string())?;
             if raw_entries.len() > max_dir_entries {
@@ -2731,15 +2658,13 @@ pub mod fs {
               return Err(format!("directory listing payload ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", encoded.len()));
             }
             Ok(encoded)
-          }
-          "mkdir" => {
-            let req: FsMkdirRequest = decode_rpc(&payload)?;
+          },
+          "mkdir" (req: FsMkdirRequest) => {
             let url = scope.resolve_canonical_for_write(&req.path).await?;
             scope.fs().mkdir_with(url, MkdirOptions { recursive: req.recursive }).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
-          }
-          "remove" => {
-            let req: FsRemoveRequest = decode_rpc(&payload)?;
+          },
+          "remove" (req: FsRemoveRequest) => {
             let url = match scope.resolve_parent_canonical_checked(&req.path, "remove").await {
               Ok(u) => u,
               Err((Some(FsErrorCode::NotFound | FsErrorCode::NotADirectory), _)) if req.force => return encode_rpc(&()),
@@ -2751,15 +2676,13 @@ pub mod fs {
               Err(e) => return Err(e.to_string()),
             }
             encode_rpc(&())
-          }
-          "rename" => {
-            let req: FsRenameRequest = decode_rpc(&payload)?;
+          },
+          "rename" (req: FsRenameRequest) => {
             let from = scope.resolve_parent_canonical_checked(&req.from, "rename").await.map_err(|(_, e)| e)?;
             let to = scope.resolve_parent_canonical_checked(&req.to, "rename").await.map_err(|(_, e)| e)?;
             scope.fs().rename(from, to).await.map_err(|e| e.to_string())?;
             encode_rpc(&())
-          }
-          other => Err(format!("unknown fs method \"{other}\"")),
+          },
         }
       })
     })
@@ -2768,7 +2691,7 @@ pub mod fs {
 
 #[cfg(feature = "bridge-timer")]
 pub mod timer {
-  use crate::bridges::{decode_rpc, encode_rpc};
+  use crate::bridges::encode_rpc;
   use crate::wire::services::SERVICE_TIMER;
   use crate::wire::services::timer::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
@@ -2974,203 +2897,172 @@ pub mod timer {
     let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
     let next_id = Arc::new(AtomicU64::new(1));
 
-    WasmRpcService::new_sync_with_context(SERVICE_TIMER, move |caller, method, payload| match method {
-      "schedule" => {
-        let req: ScheduleTimerRequest = decode_rpc(&payload)?;
-        caller.check_event_capability(&req.event_name)?;
-        let dedup_key = TimerDedupKey::Schedule { owner: caller.owner_id(), delay_ms: req.delay_ms, repeat: req.repeat, event_name: req.event_name.clone() };
-        if caller.is_secondary_apply() {
-          let existing = lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0);
-          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
-        }
-        let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
-        let mut g = lock(&state);
-        check_timer_quota(&g, caller)?;
-        let id = next_id.fetch_add(1, Ordering::Relaxed);
-        let root = root_ctx.root();
-        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
-        let ev = req.event_name;
-        let data: Arc<[u8]> = req.payload.into();
-        let (h, timeout_phase) = if req.repeat {
-          let ev: Arc<str> = Arc::from(ev);
-          let h = svc.every_in(owner_ctx, delay, move || {
+    WasmRpcService::new_sync_with_context(SERVICE_TIMER, move |caller, method, payload| {
+      rpc_dispatch! {
+        "timer", method, payload;
+        "schedule" (req: ScheduleTimerRequest) => {
+          caller.check_event_capability(&req.event_name)?;
+          let dedup_key = TimerDedupKey::Schedule { owner: caller.owner_id(), delay_ms: req.delay_ms, repeat: req.repeat, event_name: req.event_name.clone() };
+          if caller.is_secondary_apply() {
+            return encode_rpc(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) });
+          }
+          let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
+          let mut g = lock(&state);
+          check_timer_quota(&g, caller)?;
+          let (id, root, owner_ctx, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<[u8]>::from(req.payload));
+          let (h, timeout_phase) = if req.repeat {
+            let ev: Arc<str> = Arc::from(req.event_name);
+            let h = svc.every_in(owner_ctx, delay, move || {
+              let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
+              async move { emit_wasm_event(&root, &ev, &data) }
+            });
+            (h, None)
+          } else {
+            schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev: req.event_name, data }, None)
+          };
+          let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
+          if inserted {
+            g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, timeout_phase);
+          }
+          drop(g);
+          if inserted {
+            register_timer_cleanup(caller.ctx(), &state, id)?;
+          }
+          encode_rpc(&ScheduleTimerResponse { timer_id: id })
+        },
+        "cancel" (req: CancelTimerRequest) => {
+          let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
+          encode_rpc(&CancelTimerResponse { cancelled })
+        },
+        "schedule_cron" (req: ScheduleCronRequest) => {
+          caller.check_event_capability(&req.event_name)?;
+          let dedup_key = TimerDedupKey::Cron { owner: caller.owner_id(), expression: req.expression.clone(), utc_offset_secs: req.utc_offset_secs, event_name: req.event_name.clone() };
+          if caller.is_secondary_apply() {
+            return encode_rpc(&ScheduleTimerResponse { timer_id: lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0) });
+          }
+          let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
+          let mut g = lock(&state);
+          check_timer_quota(&g, caller)?;
+          let (id, root, owner_ctx, ev, data) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), Arc::<str>::from(req.event_name), Arc::<[u8]>::from(req.payload));
+          let h = svc.cron_in(owner_ctx, sched, move || {
             let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
             async move { emit_wasm_event(&root, &ev, &data) }
           });
-          (h, None)
-        } else {
-          schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, None)
-        };
-        let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
-        if inserted {
-          g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, timeout_phase);
-        }
-        drop(g);
-        if inserted {
+          g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, None);
+          drop(g);
           register_timer_cleanup(caller.ctx(), &state, id)?;
-        }
-        encode_rpc(&ScheduleTimerResponse { timer_id: id })
+          encode_rpc(&ScheduleTimerResponse { timer_id: id })
+        },
+        "schedule_named" (req: ScheduleNamedTimerRequest) => {
+          caller.check_event_capability(&req.event_name)?;
+          if req.name.is_empty() {
+            return Err("timer name must not be empty".to_owned());
+          }
+          if is_reserved_name_for_caller(caller, &req.name) {
+            return Err(format!("access denied: timer name {:?} is reserved", req.name));
+          }
+          if caller.is_secondary_apply() {
+            let existing = lock(&state).named.get(&req.name).filter(|e| e.owner == caller.owner_id()).map_or(0, |e| e.timer_id);
+            return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
+          }
+          let validated_kind = match &req.kind {
+            NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, false),
+            NamedTimerKind::Interval { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, true),
+            NamedTimerKind::Cron { expression, utc_offset_secs } => (None, Some(CronSchedule::parse_with_offset(expression, *utc_offset_secs).map_err(|e| e.to_string())?), false),
+          };
+          let mut g = lock(&state);
+          let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));
+          if let Some((existing_owner, _)) = existing {
+            if !is_owned_by_caller(caller, existing_owner) {
+              return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
+            }
+            if matches!(req.policy, ConflictPolicy::Reject) {
+              return Err(format!("named timer '{}' already exists", req.name));
+            }
+          }
+          if !existing.is_some_and(|(o, _)| o == caller.owner_id()) {
+            check_timer_quota(&g, caller)?;
+          }
+          if let Some((_, old_id)) = existing
+            && let Some(p) = g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())
+          {
+            p.store(PHASE_SUPPRESSED, Ordering::Release);
+          }
+          let (id, root, owner_ctx, ev, data, name) = (next_id.fetch_add(1, Ordering::Relaxed), root_ctx.root(), caller.ctx().unwrap_or(&root_ctx), req.event_name, Arc::<[u8]>::from(req.payload), req.name);
+          let paused = Arc::new(AtomicBool::new(false));
+          let next_run = match &validated_kind {
+            (Some(delay), None, _) => now_utc_ms().checked_add(delay.as_millis() as i64),
+            (None, Some(sched), _) => sched.next_utc_millis_after(now_utc_ms()),
+            _ => None,
+          };
+          let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
+          let (handle, timeout_phase) = match validated_kind {
+            (Some(delay), None, false) => schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
+            (Some(delay), None, true) => {
+              let (ev, paused_c, metrics_c, delay_ms) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), delay.as_millis() as i64);
+              (svc.every_in(owner_ctx, delay, move || run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms))), None)
+            }
+            (None, Some(sched), _) => {
+              let (ev, paused_c, metrics_c, sched_c) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), sched.clone());
+              (
+                svc.cron_in(owner_ctx, sched, move || {
+                  let sched_c = sched_c.clone();
+                  run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| sched_c.next_utc_millis_after(t))
+                }),
+                None,
+              )
+            }
+            _ => unreachable!(),
+          };
+          let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
+          let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
+          if inserted {
+            g.insert_handle(id, caller.owner_id(), Some(name.clone()), None, handle, timeout_phase);
+            g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
+          }
+          drop(g);
+          if let Some(old) = old_removed {
+            old.into_value_and_detach().handle.dispose();
+          }
+          if inserted {
+            register_timer_cleanup(caller.ctx(), &state, id)?;
+          }
+          encode_rpc(&ScheduleTimerResponse { timer_id: id })
+        },
+        "cancel_named" | "pause_named" | "resume_named" | "get_named" (req: NamedTimerRequest) => {
+          let reserved = is_reserved_name_for_caller(caller, &req.name);
+          match method {
+            "cancel_named" => {
+              let removed = (!reserved)
+                .then(|| {
+                  let mut g = lock(&state);
+                  g.accessible_named(&req.name, caller).map(|e| e.timer_id).and_then(|id| g.remove_handle(id))
+                })
+                .flatten();
+              let cancelled = removed.is_some_and(|old| {
+                old.into_value_and_detach().handle.dispose();
+                true
+              });
+              encode_rpc(&CancelTimerResponse { cancelled })
+            }
+            "pause_named" => encode_rpc(&PauseNamedTimerResponse { paused: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel)) }),
+            "resume_named" => encode_rpc(&ResumeNamedTimerResponse { resumed: !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel)) }),
+            _ => encode_rpc(&GetNamedTimerResponse { info: (!reserved).then(|| lock(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten() }),
+          }
+        },
+        "list_named" (_req: ()) => {
+          let g = lock(&state);
+          let timers = g.named.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner)).map(|(name, e)| e.to_info(name)).collect();
+          encode_rpc(&ListNamedTimersResponse { timers })
+        },
       }
-      "cancel" => {
-        let req: CancelTimerRequest = decode_rpc(&payload)?;
-        let cancelled = super::remove_owned_entry(&state, req.timer_id, caller, |g| &g.handles, TimerBridgeState::remove_handle, |v| v.handle.dispose());
-        encode_rpc(&CancelTimerResponse { cancelled })
-      }
-      "schedule_cron" => {
-        let req: ScheduleCronRequest = decode_rpc(&payload)?;
-        caller.check_event_capability(&req.event_name)?;
-        let dedup_key = TimerDedupKey::Cron { owner: caller.owner_id(), expression: req.expression.clone(), utc_offset_secs: req.utc_offset_secs, event_name: req.event_name.clone() };
-        if caller.is_secondary_apply() {
-          let existing = lock(&state).dedup.get(&dedup_key).copied().unwrap_or(0);
-          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
-        }
-        let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
-        let mut g = lock(&state);
-        check_timer_quota(&g, caller)?;
-        let id = next_id.fetch_add(1, Ordering::Relaxed);
-        let root = root_ctx.root();
-        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
-        let ev: Arc<str> = Arc::from(req.event_name);
-        let data: Arc<[u8]> = req.payload.into();
-        let h = svc.cron_in(owner_ctx, sched, move || {
-          let (root, ev, data) = (root.clone(), Arc::clone(&ev), Arc::clone(&data));
-          async move { emit_wasm_event(&root, &ev, &data) }
-        });
-        g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, None);
-        drop(g);
-        register_timer_cleanup(caller.ctx(), &state, id)?;
-        encode_rpc(&ScheduleTimerResponse { timer_id: id })
-      }
-      "schedule_named" => {
-        let req: ScheduleNamedTimerRequest = decode_rpc(&payload)?;
-        caller.check_event_capability(&req.event_name)?;
-        if req.name.is_empty() {
-          return Err("timer name must not be empty".to_owned());
-        }
-        if is_reserved_name_for_caller(caller, &req.name) {
-          return Err(format!("access denied: timer name {:?} is reserved", req.name));
-        }
-        if caller.is_secondary_apply() {
-          let existing = lock(&state).named.get(&req.name).filter(|e| e.owner == caller.owner_id()).map_or(0, |e| e.timer_id);
-          return encode_rpc(&ScheduleTimerResponse { timer_id: existing });
-        }
-        let policy = req.policy;
-        let validated_kind = match &req.kind {
-          NamedTimerKind::Timeout { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, false),
-          NamedTimerKind::Interval { delay_ms } => (Some(validate_delay_ms(*delay_ms, caller.min_timer_interval_ms())?), None, true),
-          NamedTimerKind::Cron { expression, utc_offset_secs } => (None, Some(CronSchedule::parse_with_offset(expression, *utc_offset_secs).map_err(|e| e.to_string())?), false),
-        };
-        let mut g = lock(&state);
-        let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));
-        if let Some((existing_owner, _)) = existing {
-          if !is_owned_by_caller(caller, existing_owner) {
-            return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
-          }
-          if matches!(policy, ConflictPolicy::Reject) {
-            return Err(format!("named timer '{}' already exists", req.name));
-          }
-        }
-        let replacing_own = existing.is_some_and(|(o, _)| o == caller.owner_id());
-        if !replacing_own {
-          check_timer_quota(&g, caller)?;
-        }
-        if let Some((_, old_id)) = existing
-          && let Some(p) = g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())
-        {
-          p.store(PHASE_SUPPRESSED, Ordering::Release);
-        }
-        let id = next_id.fetch_add(1, Ordering::Relaxed);
-        let root = root_ctx.root();
-        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
-        let ev = req.event_name;
-        let data: Arc<[u8]> = req.payload.into();
-        let name = req.name;
-        let paused = Arc::new(AtomicBool::new(false));
-        let next_run = match &validated_kind {
-          (Some(delay), None, _) => now_utc_ms().checked_add(delay.as_millis() as i64),
-          (None, Some(sched), _) => sched.next_utc_millis_after(now_utc_ms()),
-          _ => None,
-        };
-        let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
-        let (handle, timeout_phase) = match validated_kind {
-          (Some(delay), None, false) => schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
-          (Some(delay), None, true) => {
-            let (ev, paused_c, metrics_c, delay_ms) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), delay.as_millis() as i64);
-            let h = svc.every_in(owner_ctx, delay, move || {
-              run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms))
-            });
-            (h, None)
-          }
-          (None, Some(sched), _) => {
-            let (ev, paused_c, metrics_c, sched_c) = (Arc::<str>::from(ev), Arc::clone(&paused), Arc::clone(&metrics), sched.clone());
-            let h = svc.cron_in(owner_ctx, sched, move || {
-              let sched_c = sched_c.clone();
-              run_repeating_timer_tick(root.clone(), Arc::clone(&ev), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| sched_c.next_utc_millis_after(t))
-            });
-            (h, None)
-          }
-          _ => unreachable!(),
-        };
-        let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
-        let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
-        if inserted {
-          g.insert_handle(id, caller.owner_id(), Some(name.clone()), None, handle, timeout_phase);
-          g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
-        }
-        drop(g);
-        if let Some(old) = old_removed {
-          let val = old.into_value_and_detach();
-          val.handle.dispose();
-        }
-        if inserted {
-          register_timer_cleanup(caller.ctx(), &state, id)?;
-        }
-        encode_rpc(&ScheduleTimerResponse { timer_id: id })
-      }
-      "cancel_named" | "pause_named" | "resume_named" | "get_named" => {
-        let req: NamedTimerRequest = decode_rpc(&payload)?;
-        let reserved = is_reserved_name_for_caller(caller, &req.name);
-        match method {
-          "cancel_named" => {
-            let removed = (!reserved)
-              .then(|| {
-                let mut g = lock(&state);
-                g.accessible_named(&req.name, caller).map(|e| e.timer_id).and_then(|id| g.remove_handle(id))
-              })
-              .flatten();
-            let cancelled = removed.is_some_and(|old| {
-              old.into_value_and_detach().handle.dispose();
-              true
-            });
-            encode_rpc(&CancelTimerResponse { cancelled })
-          }
-          "pause_named" => {
-            let paused = !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel));
-            encode_rpc(&PauseNamedTimerResponse { paused })
-          }
-          "resume_named" => {
-            let resumed = !reserved && lock(&state).accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel));
-            encode_rpc(&ResumeNamedTimerResponse { resumed })
-          }
-          _ => {
-            let info = (!reserved).then(|| lock(&state).accessible_named(&req.name, caller).map(|e| e.to_info(&req.name))).flatten();
-            encode_rpc(&GetNamedTimerResponse { info })
-          }
-        }
-      }
-      "list_named" => {
-        let g = lock(&state);
-        let timers = g.named.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner)).map(|(name, e)| e.to_info(name)).collect();
-        encode_rpc(&ListNamedTimersResponse { timers })
-      }
-      other => Err(format!("unknown timer method \"{other}\"")),
     })
   }
 }
 
 #[cfg(feature = "bridge-ssr")]
 pub mod ssr {
-  use crate::bridges::{decode_rpc, encode_rpc};
+  use crate::bridges::encode_rpc;
   use crate::wire::services::SERVICE_SSR;
   #[cfg(feature = "bridge-template")]
   use crate::wire::services::ssr::RenderTemplateResponse;
@@ -3184,9 +3076,7 @@ pub mod ssr {
   use cordis_core::lock::lock;
   use cordis_ssr::escape_text;
   use std::collections::{BTreeSet, HashMap};
-  #[cfg(feature = "bridge-template")]
-  use std::sync::atomic::AtomicBool;
-  use std::sync::atomic::{AtomicU64, Ordering};
+  use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
   use std::sync::{Arc, Mutex};
 
   pub const MAX_GLOBAL_HEAD_HOOKS: usize = 512;
@@ -3339,10 +3229,11 @@ pub mod ssr {
     max_collected_head_bytes: usize,
     max_rendered_slot_bytes: usize,
     snapshot: Arc<ArcSwap<SsrSnapshot>>,
+    dirty: Arc<AtomicBool>,
   }
 
   impl SsrInner {
-    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>) -> Self {
+    fn new(snapshot: Arc<ArcSwap<SsrSnapshot>>, dirty: Arc<AtomicBool>) -> Self {
       Self {
         head_hooks: super::OwnedBridgeTable::default(),
         head_order: BTreeSet::new(),
@@ -3356,10 +3247,15 @@ pub mod ssr {
         max_collected_head_bytes: MAX_COLLECTED_HEAD_BYTES,
         max_rendered_slot_bytes: MAX_RENDERED_SLOT_BYTES,
         snapshot,
+        dirty,
       }
     }
 
-    fn publish_snapshot(&self) {
+    fn mark_dirty(&self) {
+      self.dirty.store(true, Ordering::Release);
+    }
+
+    fn publish_snapshot(&self) -> Arc<SsrSnapshot> {
       let head_hooks = self
         .head_order
         .iter()
@@ -3382,20 +3278,23 @@ pub mod ssr {
           (name.clone(), providers)
         })
         .collect();
-      self.snapshot.store(Arc::new(SsrSnapshot {
+      let next = Arc::new(SsrSnapshot {
         head_hooks,
         slots_by_name,
         max_collected_head_elements: self.max_collected_head_elements,
         max_collected_head_bytes: self.max_collected_head_bytes,
         max_rendered_slot_bytes: self.max_rendered_slot_bytes,
-      }));
+      });
+      self.snapshot.store(Arc::clone(&next));
+      self.dirty.store(false, Ordering::Release);
+      next
     }
 
     fn insert_head_hook(&mut self, id: u64, owner: Option<u64>, entry: HeadHookEntry) {
       self.head_dedup.entry((owner, entry.priority, entry.event_name.clone())).or_insert(id);
       self.head_order.insert((entry.priority, id));
       self.head_hooks.insert(id, owner, entry);
-      self.publish_snapshot();
+      self.mark_dirty();
     }
 
     fn remove_head_hook(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<HeadHookEntry>> {
@@ -3405,7 +3304,7 @@ pub mod ssr {
       if self.head_dedup.get(&key) == Some(&id) {
         self.head_dedup.remove(&key);
       }
-      self.publish_snapshot();
+      self.mark_dirty();
       Some(entry)
     }
 
@@ -3413,7 +3312,7 @@ pub mod ssr {
       self.slot_dedup.entry((owner, entry.slot_name.clone(), entry.priority, slot_source_key(&entry.source))).or_insert(id);
       self.slots_by_name.entry(entry.slot_name.clone()).or_default().insert((entry.priority, id));
       self.slot_providers.insert(id, owner, entry);
-      self.publish_snapshot();
+      self.mark_dirty();
     }
 
     fn remove_slot_provider(&mut self, id: u64) -> Option<super::OwnedBridgeEntry<SlotProviderEntry>> {
@@ -3428,7 +3327,7 @@ pub mod ssr {
       if self.slot_dedup.get(&key) == Some(&id) {
         self.slot_dedup.remove(&key);
       }
-      self.publish_snapshot();
+      self.mark_dirty();
       Some(entry)
     }
   }
@@ -3437,6 +3336,7 @@ pub mod ssr {
   pub struct SsrBridge {
     inner: Arc<Mutex<SsrInner>>,
     snapshot: Arc<ArcSwap<SsrSnapshot>>,
+    dirty: Arc<AtomicBool>,
     next_id: Arc<AtomicU64>,
   }
 
@@ -3449,7 +3349,16 @@ pub mod ssr {
   impl SsrBridge {
     pub fn new() -> Self {
       let snapshot = Arc::new(ArcSwap::from_pointee(SsrSnapshot::default()));
-      Self { inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot)))), snapshot, next_id: Arc::new(AtomicU64::new(1)) }
+      let dirty = Arc::new(AtomicBool::new(false));
+      Self { inner: Arc::new(Mutex::new(SsrInner::new(Arc::clone(&snapshot), Arc::clone(&dirty)))), snapshot, dirty, next_id: Arc::new(AtomicU64::new(1)) }
+    }
+
+    fn load_snapshot(&self) -> Arc<SsrSnapshot> {
+      if !self.dirty.load(Ordering::Acquire) {
+        return self.snapshot.load_full();
+      }
+      let g = lock(&self.inner);
+      if self.dirty.load(Ordering::Acquire) { g.publish_snapshot() } else { self.snapshot.load_full() }
     }
 
     pub fn with_max_global_head_hooks(self, max: usize) -> Self {
@@ -3465,7 +3374,7 @@ pub mod ssr {
     pub fn with_max_rendered_slot_bytes(self, max: usize) -> Self {
       let mut g = lock(&self.inner);
       g.max_rendered_slot_bytes = max;
-      g.publish_snapshot();
+      g.mark_dirty();
       drop(g);
       self
     }
@@ -3490,7 +3399,7 @@ pub mod ssr {
       if in_ssr_render() {
         return Vec::new();
       }
-      let snap = self.snapshot.load();
+      let snap = self.load_snapshot();
       let (max_elements, max_bytes) = (snap.max_collected_head_elements, snap.max_collected_head_bytes);
       let mut out = Vec::new();
       let mut total_bytes = 0usize;
@@ -3524,7 +3433,7 @@ pub mod ssr {
       if in_ssr_render() {
         return None;
       }
-      let snap = self.snapshot.load();
+      let snap = self.load_snapshot();
       let providers = snap.slots_by_name.get(slot_name)?;
       let max_slot_bytes = snap.max_rendered_slot_bytes;
       for (source, slot) in providers {
@@ -3589,40 +3498,32 @@ pub mod ssr {
       #[cfg(feature = "bridge-template")]
       let render_permits = Arc::clone(&render_permits);
       Box::pin(async move {
-        match method.as_str() {
-          "register_head_hook" => {
-            let req: RegisterHeadHookRequest = decode_rpc(&payload)?;
+        rpc_dispatch! {
+          "ssr", method.as_str(), payload;
+          "register_head_hook" (req: RegisterHeadHookRequest) => {
             if caller.is_secondary_apply() {
               let key = (caller.owner_id(), req.priority, req.event_name);
-              let existing = lock(&bridge.inner).head_dedup.get(&key).copied().unwrap_or(0);
-              return encode_rpc(&RegisterHeadHookResponse { hook_id: existing });
+              return encode_rpc(&RegisterHeadHookResponse { hook_id: lock(&bridge.inner).head_dedup.get(&key).copied().unwrap_or(0) });
             }
             let id = {
               let mut g = lock(&bridge.inner);
               let global_max = g.max_global_head_hooks;
               check_ssr_quota(&g.head_hooks, caller.owner_id(), global_max, caller.max_head_hooks_per_plugin(), "head hook")?;
               let id = bridge.next_id.fetch_add(1, Ordering::Relaxed);
-              g.insert_head_hook(
-                id,
-                caller.owner_id(),
-                HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() },
-              );
+              g.insert_head_hook(id, caller.owner_id(), HeadHookEntry { priority: req.priority, event_name: req.event_name, handle_slot: caller.plugin_handle().cloned(), trusted: caller.is_trusted() });
               id
             };
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:head-hook", "head hook", |g| &mut g.head_hooks, SsrInner::remove_head_hook, |_| {})?;
             encode_rpc(&RegisterHeadHookResponse { hook_id: id })
-          }
-          "unregister_head_hook" => {
-            let req: UnregisterHeadHookRequest = decode_rpc(&payload)?;
+          },
+          "unregister_head_hook" (req: UnregisterHeadHookRequest) => {
             let removed = super::remove_owned_entry(&bridge.inner, req.hook_id, &caller, |g| &g.head_hooks, SsrInner::remove_head_hook, |_| {});
             encode_rpc(&UnregisterHeadHookResponse { removed })
-          }
-          "register_slot_provider" => {
-            let req: RegisterSlotProviderRequest = decode_rpc(&payload)?;
+          },
+          "register_slot_provider" (req: RegisterSlotProviderRequest) => {
             if caller.is_secondary_apply() {
               let key = (caller.owner_id(), req.slot_name, req.priority, slot_source_key(&req.source));
-              let existing = lock(&bridge.inner).slot_dedup.get(&key).copied().unwrap_or(0);
-              return encode_rpc(&RegisterSlotProviderResponse { slot_id: existing });
+              return encode_rpc(&RegisterSlotProviderResponse { slot_id: lock(&bridge.inner).slot_dedup.get(&key).copied().unwrap_or(0) });
             }
             let id = {
               let mut g = lock(&bridge.inner);
@@ -3634,26 +3535,23 @@ pub mod ssr {
             };
             super::register_bridge_cleanup(caller.ctx(), &bridge.inner, id, "ssr:slot-provider", "slot provider", |g| &mut g.slot_providers, SsrInner::remove_slot_provider, |_| {})?;
             encode_rpc(&RegisterSlotProviderResponse { slot_id: id })
-          }
-          "unregister_slot_provider" => {
-            let req: UnregisterSlotProviderRequest = decode_rpc(&payload)?;
+          },
+          "unregister_slot_provider" (req: UnregisterSlotProviderRequest) => {
             let removed = super::remove_owned_entry(&bridge.inner, req.slot_id, &caller, |g| &g.slot_providers, SsrInner::remove_slot_provider, |_| {});
             encode_rpc(&UnregisterSlotProviderResponse { removed })
-          }
-          "render_fragment" => {
+          },
+          "render_fragment" (req: RenderFragmentRequest) => {
             if in_ssr_render() {
               return Err("re-entrant SSR render_fragment call is forbidden".to_owned());
             }
-            let req: RenderFragmentRequest = decode_rpc(&payload)?;
             let body = match bridge.render_slot_raw(&req.fragment, &req.props).await {
               Some((text, _)) => SsrFragmentBody::Nodes(vec![SsrHtmlNode::Text(text)]),
               None => SsrFragmentBody::Text(req.path.clone()),
             };
             let head = bridge.collect_head_elements(&req.path, &req.fragment).await;
             encode_rpc(&RenderFragmentResponse { head, body })
-          }
-          "render_template" => {
-            let req: RenderTemplateRequest = decode_rpc(&payload)?;
+          },
+          "render_template" (req: RenderTemplateRequest) => {
             #[cfg(feature = "bridge-template")]
             {
               caller.check_inject_capability(cordis_template::TEMPLATE_SERVICE_NAME)?;
@@ -3694,8 +3592,7 @@ pub mod ssr {
               let _ = req;
               Err("template rendering is not enabled in this build".into())
             }
-          }
-          other => Err(format!("unknown ssr method \"{other}\"")),
+          },
         }
       })
     })

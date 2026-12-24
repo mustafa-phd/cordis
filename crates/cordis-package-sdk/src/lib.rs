@@ -46,44 +46,11 @@ mod host {
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
 mod host {
   use crate::{HostLogLevel, String, Vec};
-  use alloc::rc::Rc;
-  use core::cell::RefCell;
-  use std::thread::LocalKey;
-
   const UNSUPPORTED_HOST_MSG: &str = "cordis:plugin/host@1.0.0 is only available on wasm32 targets";
   fn unsupported<T>() -> Result<T, String> {
     Err(String::from(UNSUPPORTED_HOST_MSG))
   }
-
-  type Slot<T> = RefCell<Option<T>>;
-  pub(super) type CallHandler = Rc<dyn Fn(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
-  pub(super) type LogHandler = Rc<dyn Fn(HostLogLevel, &str)>;
-
-  std::thread_local! {
-    pub(super) static CALL: Slot<CallHandler> = RefCell::new(None);
-    pub(super) static LOG: Slot<LogHandler> = RefCell::new(None);
-  }
-
-  struct SlotGuard<T: 'static>(&'static LocalKey<Slot<T>>, Option<T>);
-  impl<T: 'static> Drop for SlotGuard<T> {
-    fn drop(&mut self) {
-      self.0.with(|c| *c.borrow_mut() = self.1.take());
-    }
-  }
-
-  pub(super) fn with_slot<T: 'static, R>(key: &'static LocalKey<Slot<T>>, val: T, f: impl FnOnce() -> R) -> R {
-    let _guard = SlotGuard(key, key.with(|c| c.borrow_mut().replace(val)));
-    f()
-  }
-
-  fn run_slot<T: ?Sized + 'static, R>(key: &'static LocalKey<Slot<Rc<T>>>, f: impl FnOnce(&T) -> R) -> Option<R> {
-    let h = key.with(|c| c.borrow().as_ref().map(Rc::clone))?;
-    Some(f(&h))
-  }
-
-  pub(super) fn log(level: HostLogLevel, message: &str) {
-    let _ = run_slot(&LOG, |h| h(level, message));
-  }
+  pub(super) fn log(_level: HostLogLevel, _message: &str) {}
   pub(super) fn subscribe(_topic: &str) -> Result<(), String> {
     unsupported()
   }
@@ -93,10 +60,7 @@ mod host {
   pub(super) fn provide(_service: &str) -> Result<(), String> {
     unsupported()
   }
-  pub(super) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
-    if let Some(res) = run_slot(&CALL, |h| h(service, method, payload)) {
-      return res;
-    }
+  pub(super) fn call(_service: &str, _method: &str, _payload: &[u8]) -> Result<Vec<u8>, String> {
     unsupported()
   }
 }
@@ -141,22 +105,6 @@ pub mod runtime {
   use alloc::{boxed::Box, sync::Arc};
   use serde::{Serialize, de::DeserializeOwned};
   use std::collections::{HashMap as Map, hash_map::Entry as MapEntry};
-
-  /// Installs a thread-local host-call handler for native tests and restores the previous handler on exit.
-  #[cfg(not(target_arch = "wasm32"))]
-  #[doc(hidden)]
-  pub fn with_host_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
-    let cell = core::cell::RefCell::new(handler);
-    host::with_slot(&host::CALL, alloc::rc::Rc::new(move |s, m, p| (cell.borrow_mut())(s, m, p)), f)
-  }
-
-  /// Installs a thread-local host-log handler for native tests and restores the previous handler on exit.
-  #[cfg(not(target_arch = "wasm32"))]
-  #[doc(hidden)]
-  pub fn with_host_log_handler<R>(handler: impl FnMut(HostLogLevel, &str) + 'static, f: impl FnOnce() -> R) -> R {
-    let cell = core::cell::RefCell::new(handler);
-    host::with_slot(&host::LOG, alloc::rc::Rc::new(move |lvl, msg| (cell.borrow_mut())(lvl, msg)), f)
-  }
 
   /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
   pub type HttpNext<'a> = &'a mut dyn FnMut(HttpRequestEnvelope) -> Result<HttpResponseEnvelope, String>;
@@ -293,6 +241,7 @@ pub mod runtime {
     callback_handlers: Map<String, Map<String, Option<CallbackHandler>>>,
     service_handlers: Map<String, RpcHandler>,
     http_route_handlers: Map<String, Option<CallbackHandler>>,
+    http_route_keys: Map<u64, String>,
     active_streams: Map<u64, ActiveStream>,
     has_managed_streams: bool,
     next_http_route_key: u64,
@@ -660,8 +609,15 @@ pub mod runtime {
         rpc::server::unregister_route,
       )
     }
-    pub fn register_with<R: FnMut(&str, &str, &str) -> Result<u64, String>, U: FnMut(u64) -> Result<bool, String>>(self, mut register_route: R, unregister_route: U) -> Result<Vec<u64>, String> {
-      self.register_routes_with(|_, method, path, key| register_route(method, path, key), unregister_route)
+    pub fn unregister_route(route_id: u64) -> Result<bool, String> {
+      Self::unregister_route_with(route_id, rpc::server::unregister_route)
+    }
+    pub fn unregister_route_with<U: FnOnce(u64) -> Result<bool, String>>(route_id: u64, unregister_route: U) -> Result<bool, String> {
+      let removed = unregister_route(route_id)?;
+      if removed {
+        remove_http_route_closure(route_id);
+      }
+      Ok(removed)
     }
     pub fn register_routes_with<R: FnMut(HttpRouteKind, &str, &str, &str) -> Result<u64, String>, U: FnMut(u64) -> Result<bool, String>>(
       self, mut register_route: R, mut unregister_route: U,
@@ -680,6 +636,7 @@ pub mod runtime {
           Ok(route_id) => {
             registered_ids.push(route_id);
             pending.push((
+              route_id,
               key,
               Box::new(move |payload: &[u8]| match (entry.handler)(decode_str(payload)?)? {
                 HttpRouteOutput::Buffered(res) => encode_str(&res),
@@ -695,10 +652,18 @@ pub mod runtime {
       }
       with_state(|state| {
         state.has_managed_streams |= has_streaming;
-        state.http_route_handlers.extend(pending.into_iter().map(|(k, cb)| (k, Some(cb))));
+        for (route_id, key, cb) in pending {
+          state.http_route_keys.insert(route_id, key.clone());
+          state.http_route_handlers.insert(key, Some(cb));
+        }
       });
       Ok(registered_ids)
     }
+  }
+
+  pub(super) fn remove_http_route_closure(route_id: u64) -> bool {
+    let removed = with_state(|state| state.http_route_keys.remove(&route_id).and_then(|key| state.http_route_handlers.remove(&key)));
+    removed.is_some()
   }
 }
 
@@ -1193,7 +1158,13 @@ pub mod rpc {
     rpc_fns! { SERVICE_SERVER;
       register_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
       register_streaming_route(method: impl AsRef<str>, path: impl AsRef<str>, event_name: impl AsRef<str>) => "register_streaming_route", &(method.as_ref(), path.as_ref(), event_name.as_ref()) => RegisterRouteResponse : route_id -> u64;
-      unregister_route(route_id: u64) => "unregister_route", &UnregisterRouteRequest { route_id } => UnregisterRouteResponse : removed -> bool;
+    }
+    pub fn unregister_route(route_id: u64) -> Result<bool, String> {
+      let removed = rpc::<_, UnregisterRouteResponse>(SERVICE_SERVER, "unregister_route", &UnregisterRouteRequest { route_id }).map(|r| r.removed)?;
+      if removed {
+        crate::runtime::remove_http_route_closure(route_id);
+      }
+      Ok(removed)
     }
     callback_wrappers! { SERVICE_SERVER;
       on on_route(HttpRequestEnvelope) -> HttpResponseEnvelope;

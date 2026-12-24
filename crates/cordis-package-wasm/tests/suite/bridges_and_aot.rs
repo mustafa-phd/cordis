@@ -1112,3 +1112,179 @@ fn ssr_wire_head_elements_all_seven_variants_and_deep_html_node_drop() {
   }
   drop(tree);
 }
+
+#[test]
+fn kv_ttl_overflow_rejected_across_all_write_methods() {
+  use cordis_package_wasm::bridges::KvStore;
+  use cordis_package_wasm::wire::services::kv::KvSetEntry;
+
+  const MAX_TTL_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+  let store = KvStore::new();
+  for bad_ttl in [MAX_TTL_MS + 1, u64::MAX] {
+    assert!(store.set("s".into(), "k".into(), b"v".to_vec(), Some(bad_ttl)).unwrap_err().contains("exceeds maximum"), "set must reject ttl_ms={bad_ttl}");
+    assert!(store.increment("s".into(), "cnt".into(), 1, Some(bad_ttl)).unwrap_err().contains("exceeds maximum"), "increment must reject ttl_ms={bad_ttl}");
+    assert!(store.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(bad_ttl)).unwrap_err().contains("exceeds maximum"), "cas must reject ttl_ms={bad_ttl}");
+    assert!(
+      store.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(bad_ttl) }], None).unwrap_err().contains("exceeds maximum"),
+      "set_many must reject ttl_ms={bad_ttl}"
+    );
+  }
+  assert_eq!(store.total_keys(), 0);
+}
+
+#[test]
+fn kv_cas_zero_ttl_missing_store_or_key_does_not_create_phantom_bucket_or_bump_version() {
+  use cordis_package_wasm::bridges::KvStore;
+  use cordis_package_wasm::wire::services::kv::KvCasResult;
+
+  let store = KvStore::new();
+  // Missing store + ttl_ms == Some(0) with expected_version == None must conflict without creating a bucket.
+  let res = store.compare_and_swap("ghost".into(), "k".into(), None, b"v".to_vec(), Some(0)).unwrap();
+  assert_eq!(res, KvCasResult::Conflict { current_version: None });
+  assert_eq!(store.total_keys(), 0);
+  assert_eq!(store.store_bytes("ghost"), 0);
+
+  // Missing key in an existing store + ttl_ms == Some(0) must conflict without bumping next_version.
+  store.set("real".into(), "existing".into(), b"ok".to_vec(), None).unwrap();
+  let res2 = store.compare_and_swap("real".into(), "missing".into(), None, b"v".to_vec(), Some(0)).unwrap();
+  assert_eq!(res2, KvCasResult::Conflict { current_version: None });
+  // Version mismatch + ttl_ms == Some(0) on an existing key must conflict and leave the existing key intact.
+  let res3 = store.compare_and_swap("real".into(), "existing".into(), Some(999), b"v".to_vec(), Some(0)).unwrap();
+  assert_eq!(res3, KvCasResult::Conflict { current_version: Some(1) });
+  assert_eq!(store.get("real", "existing"), Some(b"ok".to_vec()));
+
+  // Next real insert into "ghost" starts cleanly at version 1.
+  let inserted = store.compare_and_swap("ghost".into(), "k".into(), None, b"live".to_vec(), None).unwrap();
+  assert_eq!(inserted, KvCasResult::Swapped { version: 1 });
+}
+
+#[test]
+fn kv_list_keys_page_purges_expired_keys_from_store() {
+  use cordis_package_wasm::bridges::KvStore;
+
+  let store = KvStore::new();
+  for i in 0..64 {
+    store.set("cache".into(), format!("k:{i:02}"), b"val".to_vec(), Some(1_000)).unwrap();
+  }
+  assert_eq!(store.total_keys(), 64);
+
+  store.advance_clock(std::time::Duration::from_millis(2_000));
+  let page = store.list_keys_page("cache", Some("k:"), None, Some(10), 64 * 1024).unwrap();
+  assert!(page.keys.is_empty());
+  assert!(page.next_cursor.is_none());
+  assert_eq!(store.total_keys(), 0, "list_keys_page must purge expired keys");
+  assert_eq!(store.store_bytes("cache"), 0);
+}
+
+#[tokio::test]
+async fn ssr_bridge_lazy_snapshot_bulk_register_and_remove() {
+  use cordis_package_wasm::bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_package_wasm::wire::services::ssr::{RegisterSlotProviderRequest, RegisterSlotProviderResponse, SlotProviderSource, UnregisterSlotProviderRequest};
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+
+  let bridge = SsrBridge::new();
+  let svc = ssr_rpc_service(bridge.clone());
+  let caller = WasmRpcCallerContext::host();
+
+  let mut ids = Vec::new();
+  for i in 0..60i32 {
+    let req = encode_postcard(&RegisterSlotProviderRequest { slot_name: "footer".into(), source: SlotProviderSource::Text(format!("item-{i}")), priority: i }).unwrap();
+    let resp_bytes = svc.call_with_context(&caller, "register_slot_provider", req).await.unwrap();
+    let resp: RegisterSlotProviderResponse = decode_postcard(&resp_bytes).unwrap();
+    ids.push(resp.slot_id);
+  }
+  assert_eq!(bridge.slot_provider_count(), 60);
+
+  let rendered_all = bridge.render_slot("footer", b"").await;
+  assert_eq!(rendered_all.as_deref(), Some("item-0"));
+
+  // Unregister even-indexed providers; lazy snapshot must rebuild on next read and promote item-1.
+  for id in ids.iter().step_by(2) {
+    let req = encode_postcard(&UnregisterSlotProviderRequest { slot_id: *id }).unwrap();
+    svc.call_with_context(&caller, "unregister_slot_provider", req).await.unwrap();
+  }
+  assert_eq!(bridge.slot_provider_count(), 30);
+  assert_eq!(bridge.render_slot("footer", b"").await.as_deref(), Some("item-1"));
+
+  // Unregister remaining odd providers; slot must become empty.
+  for id in ids.iter().skip(1).step_by(2) {
+    let req = encode_postcard(&UnregisterSlotProviderRequest { slot_id: *id }).unwrap();
+    svc.call_with_context(&caller, "unregister_slot_provider", req).await.unwrap();
+  }
+  assert_eq!(bridge.slot_provider_count(), 0);
+  assert_eq!(bridge.render_slot("footer", b"").await, None);
+}
+
+#[tokio::test]
+async fn http_stream_finish_racing_with_stream_close_does_not_leak_download_handle() {
+  use cordis_http::{Http, HttpConfig};
+  use cordis_package_wasm::bridges::{WasmHttpPolicy, http_client_rpc_service_with_policy};
+  use cordis_package_wasm::wire::services::http::{
+    HttpStreamCloseRequest, HttpStreamCloseResponse, HttpStreamFinishRequest, HttpStreamReadRequest, HttpStreamRequestOpenRequest, HttpStreamRequestOpenResponse, HttpStreamWriteRequest,
+  };
+  use cordis_package_wasm::{WasmRpcCallerContext, decode_postcard, encode_postcard};
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+  use tokio::net::TcpListener;
+  use tokio::sync::Notify;
+
+  let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind local test server");
+  let addr = listener.local_addr().expect("local addr");
+  let request_received = Arc::new(Notify::new());
+  let release_response = Arc::new(Notify::new());
+  let req_notify = Arc::clone(&request_received);
+  let rel_notify = Arc::clone(&release_response);
+
+  let server_task = tokio::spawn(async move {
+    let (mut socket, _) = listener.accept().await.expect("accept");
+    let mut buf = vec![0u8; 4096];
+    let _ = socket.read(&mut buf).await;
+    req_notify.notify_one();
+    rel_notify.notified().await;
+    let resp = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone";
+    let _ = socket.write_all(resp).await;
+    let _ = socket.shutdown().await;
+  });
+
+  let ctx = Context::new();
+  let http = Arc::new(Http::register(&ctx, HttpConfig::default()).expect("register http"));
+  let policy = WasmHttpPolicy::default().with_allow_loopback(true).with_block_private_ips(false);
+  let svc = http_client_rpc_service_with_policy(http, policy);
+  let host = WasmRpcCallerContext::host();
+
+  let open_req = encode_postcard(&HttpStreamRequestOpenRequest {
+    method: "POST".into(),
+    url: format!("http://{addr}/upload"),
+    headers: vec![("content-type".into(), "application/octet-stream".into())],
+    timeout_ms: Some(5_000),
+  })
+  .unwrap();
+  let open_resp: HttpStreamRequestOpenResponse = decode_postcard(&svc.call_with_context(&host, "stream_request_open", open_req).await.unwrap()).unwrap();
+  let stream_id = open_resp.stream_id;
+
+  let write_req = encode_postcard(&HttpStreamWriteRequest { stream_id, chunk: b"payload".to_vec() }).unwrap();
+  svc.call_with_context(&host, "stream_write", write_req).await.unwrap();
+
+  let svc_finish = svc.clone();
+  let host_finish = host.clone();
+  let finish_task = tokio::spawn(async move {
+    let req = encode_postcard(&HttpStreamFinishRequest { stream_id }).unwrap();
+    svc_finish.call_with_context(&host_finish, "stream_finish", req).await
+  });
+
+  // Wait until the server has received the upload request, then close the stream before the response arrives.
+  request_received.notified().await;
+  let close_req = encode_postcard(&HttpStreamCloseRequest { stream_id }).unwrap();
+  let close_resp: HttpStreamCloseResponse = decode_postcard(&svc.call_with_context(&host, "stream_close", close_req).await.unwrap()).unwrap();
+  assert!(close_resp.closed, "concurrent stream_close should remove the stream");
+
+  // Unblock the server response; stream_finish must observe the close and return Err without leaking a download handle.
+  release_response.notify_one();
+  let finish_res = finish_task.await.expect("finish task join");
+  assert!(finish_res.is_err(), "stream_finish must fail when stream_close raced concurrently, got: {finish_res:?}");
+
+  // Subsequent stream_read must also fail, confirming no download handle was resurrected in the registry.
+  let read_req = encode_postcard(&HttpStreamReadRequest { stream_id, max_bytes: Some(64) }).unwrap();
+  assert!(svc.call_with_context(&host, "stream_read", read_req).await.is_err());
+
+  let _ = server_task.await;
+}

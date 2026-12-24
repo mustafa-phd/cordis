@@ -268,85 +268,61 @@ pub mod error {
     }
   }
 
-  #[derive(Debug)]
-  pub enum WasmHostError {
-    NativeAddonForbidden {
-      path: PathBuf,
-    },
-    InvalidArtifact {
-      message: String,
-    },
-    UnsupportedCoreModule {
-      path: Option<PathBuf>,
-    },
-    Io {
-      path: PathBuf,
-      source: std::io::Error,
-    },
-    FileTooLarge {
-      path: PathBuf,
-      actual_bytes: u64,
-      max_bytes: usize,
-    },
-    PayloadTooLarge {
-      actual_bytes: usize,
-      max_bytes: usize,
-    },
-    Postcard(postcard::Error),
+  macro_rules! define_wasm_host_error {
+    (|$f:ident| $($(#[$meta:meta])* $variant:ident $fields:tt => $pat:pat => $fmt:expr;)+) => {
+      #[derive(Debug)]
+      pub enum WasmHostError {
+        $($(#[$meta])* $variant $fields,)+
+      }
+      impl fmt::Display for WasmHostError {
+        fn fmt(&self, $f: &mut fmt::Formatter<'_>) -> fmt::Result {
+          match self { $($(#[$meta])* $pat => $fmt,)+ }
+        }
+      }
+    };
+  }
+
+  define_wasm_host_error! {
+    |f|
+    NativeAddonForbidden { path: PathBuf } => Self::NativeAddonForbidden { path } => write!(f, "native addon plugin loading is forbidden (use sandboxed .wasm components): {}", path.display());
+    InvalidArtifact { message: String } => Self::InvalidArtifact { message } => write!(f, "invalid wasm artifact: {message}");
+    UnsupportedCoreModule { path: Option<PathBuf> } => Self::UnsupportedCoreModule { path } => match path {
+      Some(p) => write!(f, "unsupported core WebAssembly 1.0 module {}: Cordis requires a WebAssembly Component Model binary", p.display()),
+      None => f.write_str("unsupported core WebAssembly 1.0 module: Cordis requires a WebAssembly Component Model binary"),
+    };
+    Io { path: PathBuf, source: std::io::Error } => Self::Io { path, source } => write!(f, "failed to read wasm artifact {}: {source}", path.display());
+    FileTooLarge { path: PathBuf, actual_bytes: u64, max_bytes: usize } => Self::FileTooLarge { path, actual_bytes, max_bytes } => write!(f, "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)", path.display());
+    PayloadTooLarge { actual_bytes: usize, max_bytes: usize } => Self::PayloadTooLarge { actual_bytes, max_bytes } => write!(f, "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)");
+    Postcard(postcard::Error) => Self::Postcard(e) => write!(f, "postcard codec error: {e}");
     #[cfg(not(target_arch = "wasm32"))]
-    Wasmtime(wasmtime::Error),
-    GuestError(String),
-    CallTimedOut {
-      timeout: Duration,
-    },
-    CapabilityDenied(String),
-    InvalidManifest(String),
-    IntegrityMismatch {
-      plugin_name: String,
-      reason: String,
-    },
-    MissingSignature {
-      path: PathBuf,
-    },
-    InvalidSignatureEnvelope {
-      reason: String,
-    },
-    RevokedKey {
-      key_id: Blake3Hash,
-    },
-    UntrustedKey {
-      key_id: Blake3Hash,
-    },
-    SignatureNotYetValid {
-      key_id: Blake3Hash,
-      not_before: u64,
-      now: u64,
-    },
-    SignatureExpired {
-      key_id: Blake3Hash,
-      expires_at: u64,
-      now: u64,
-    },
-    DigestMismatch {
-      expected: Blake3Hash,
-      actual: Blake3Hash,
-    },
-    InvalidSignature {
-      key_id: Blake3Hash,
-    },
-    PluginNameMismatch {
-      expected: String,
-      actual: Option<String>,
-    },
-    UnsignedPluginRejected {
-      plugin_name: String,
-    },
-    TaskJoin(String),
-    Core(CoreError),
-    Plugin {
-      context: WasmErrorContext,
-      source: Box<WasmHostError>,
-    },
+    Wasmtime(wasmtime::Error) => Self::Wasmtime(e) => write!(f, "wasmtime runtime error: {e}");
+    GuestError(String) => Self::GuestError(m) => write!(f, "wasm guest error: {m}");
+    CallTimedOut { timeout: Duration } => Self::CallTimedOut { timeout } => write!(f, "wasm call timed out after {}ms", timeout.as_millis());
+    CapabilityDenied(String) => Self::CapabilityDenied(m) => write!(f, "capability denied: {m}");
+    InvalidManifest(String) => Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}");
+    IntegrityMismatch { plugin_name: String, reason: String } => Self::IntegrityMismatch { plugin_name, reason } => write!(f, "integrity verification failed for plugin \"{plugin_name}\": {reason}");
+    MissingSignature { path: PathBuf } => Self::MissingSignature { path } => write!(f, "missing detached ML-DSA-65 signature sidecar: {}", path.display());
+    InvalidSignatureEnvelope { reason: String } => Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}");
+    RevokedKey { key_id: Blake3Hash } => Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}");
+    UntrustedKey { key_id: Blake3Hash } => Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}");
+    SignatureNotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 } => Self::SignatureNotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}");
+    SignatureExpired { key_id: Blake3Hash, expires_at: u64, now: u64 } => Self::SignatureExpired { key_id, expires_at, now } => write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}");
+    DigestMismatch { expected: Blake3Hash, actual: Blake3Hash } => Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}");
+    InvalidSignature { key_id: Blake3Hash } => Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}");
+    PluginNameMismatch { expected: String, actual: Option<String> } => Self::PluginNameMismatch { expected, actual } => match actual {
+      Some(a) => write!(f, "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{a}\""),
+      None => write!(f, "WASM signature is missing bound plugin_name (expected \"{expected}\")"),
+    };
+    UnsignedPluginRejected { plugin_name: String } => Self::UnsignedPluginRejected { plugin_name } => write!(f, "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy");
+    TaskJoin(String) => Self::TaskJoin(m) => write!(f, "wasm host task join error: {m}");
+    Core(CoreError) => Self::Core(e) => write!(f, "cordis core error: {e}");
+    Plugin { context: WasmErrorContext, source: Box<WasmHostError> } => Self::Plugin { context: c, source } => {
+      write!(f, "plugin \"{}\" failed during {}", c.plugin_name, c.stage)?;
+      if let Some(ev) = &c.event_name { write!(f, " (event \"{ev}\")")?; }
+      match &c.trap { Some(t) => write!(f, ": {t}")?, None => write!(f, ": {source}")? }
+      if let Some(s) = &c.stderr_excerpt { write!(f, " (stderr: {s})")?; }
+      Ok(())
+    };
   }
 
   impl WasmHostError {
@@ -377,56 +353,6 @@ pub mod error {
         Self::Wasmtime(_) => true,
         Self::Plugin { source, .. } => source.is_wasmtime(),
         _ => false,
-      }
-    }
-  }
-
-  impl fmt::Display for WasmHostError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-      const HINT: &str = "Cordis requires a WebAssembly Component Model binary";
-      match self {
-        Self::NativeAddonForbidden { path } => write!(f, "native addon plugin loading is forbidden (use sandboxed .wasm components): {}", path.display()),
-        Self::InvalidArtifact { message } => write!(f, "invalid wasm artifact: {message}"),
-        Self::UnsupportedCoreModule { path: Some(p) } => write!(f, "unsupported core WebAssembly 1.0 module {}: {HINT}", p.display()),
-        Self::UnsupportedCoreModule { path: None } => write!(f, "unsupported core WebAssembly 1.0 module: {HINT}"),
-        Self::Io { path, source } => write!(f, "failed to read wasm artifact {}: {source}", path.display()),
-        Self::FileTooLarge { path, actual_bytes, max_bytes } => write!(f, "wasm artifact {} ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)", path.display()),
-        Self::PayloadTooLarge { actual_bytes, max_bytes } => write!(f, "wasm payload ({actual_bytes} bytes) exceeds maximum allowed size ({max_bytes} bytes)"),
-        Self::Postcard(e) => write!(f, "postcard codec error: {e}"),
-        #[cfg(not(target_arch = "wasm32"))]
-        Self::Wasmtime(e) => write!(f, "wasmtime runtime error: {e}"),
-        Self::GuestError(m) => write!(f, "wasm guest error: {m}"),
-        Self::CallTimedOut { timeout } => write!(f, "wasm call timed out after {}ms", timeout.as_millis()),
-        Self::CapabilityDenied(m) => write!(f, "capability denied: {m}"),
-        Self::InvalidManifest(m) => write!(f, "invalid wasm plugin manifest: {m}"),
-        Self::IntegrityMismatch { plugin_name, reason } => write!(f, "integrity verification failed for plugin \"{plugin_name}\": {reason}"),
-        Self::MissingSignature { path } => write!(f, "missing detached ML-DSA-65 signature sidecar: {}", path.display()),
-        Self::InvalidSignatureEnvelope { reason } => write!(f, "invalid ML-DSA-65 signature envelope: {reason}"),
-        Self::RevokedKey { key_id } => write!(f, "revoked ML-DSA-65 signing key: {key_id}"),
-        Self::UntrustedKey { key_id } => write!(f, "untrusted ML-DSA-65 signing key: {key_id}"),
-        Self::SignatureNotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 signature for key {key_id} is not yet valid: not_before {not_before}, now {now}"),
-        Self::SignatureExpired { key_id, expires_at, now } => write!(f, "ML-DSA-65 signature for key {key_id} is expired: expires_at {expires_at}, now {now}"),
-        Self::DigestMismatch { expected, actual } => write!(f, "BLAKE3 artifact digest mismatch: expected {expected}, got {actual}"),
-        Self::InvalidSignature { key_id } => write!(f, "invalid ML-DSA-65 signature for key {key_id}"),
-        Self::PluginNameMismatch { expected, actual: Some(a) } => write!(f, "WASM signature plugin_name mismatch: expected \"{expected}\", got \"{a}\""),
-        Self::PluginNameMismatch { expected, actual: None } => write!(f, "WASM signature is missing bound plugin_name (expected \"{expected}\")"),
-        Self::UnsignedPluginRejected { plugin_name } => write!(f, "unsigned WASM plugin \"{plugin_name}\" rejected under strict trust policy"),
-        Self::TaskJoin(m) => write!(f, "wasm host task join error: {m}"),
-        Self::Core(e) => write!(f, "cordis core error: {e}"),
-        Self::Plugin { context: c, source } => {
-          write!(f, "plugin \"{}\" failed during {}", c.plugin_name, c.stage)?;
-          if let Some(ev) = &c.event_name {
-            write!(f, " (event \"{ev}\")")?;
-          }
-          match &c.trap {
-            Some(t) => write!(f, ": {t}")?,
-            None => write!(f, ": {source}")?,
-          }
-          if let Some(s) = &c.stderr_excerpt {
-            write!(f, " (stderr: {s})")?;
-          }
-          Ok(())
-        }
       }
     }
   }
@@ -1446,159 +1372,112 @@ pub mod manifest {
 
     pub type WasmSignedEnvelope = SignedEnvelope<WasmArtifactSignatureBody>;
 
-    fn hash_opt<T>(h: &mut Blake3Hasher, v: Option<T>, f: impl FnOnce(&mut Blake3Hasher, T)) {
-      match v {
-        Some(x) => {
-          h.update(&[1]);
-          f(h, x);
-        }
-        None => {
-          h.update(&[0]);
-        }
+    struct Blake3Flavor<'a>(&'a mut Blake3Hasher);
+
+    impl postcard::ser_flavors::Flavor for Blake3Flavor<'_> {
+      type Output = ();
+      fn try_push(&mut self, data: u8) -> Result<(), postcard::Error> {
+        self.0.update(&[data]);
+        Ok(())
+      }
+      fn try_extend(&mut self, data: &[u8]) -> Result<(), postcard::Error> {
+        self.0.update(data);
+        Ok(())
+      }
+      fn finalize(self) -> Result<Self::Output, postcard::Error> {
+        Ok(())
       }
     }
 
-    fn hash_opt_str(h: &mut Blake3Hasher, s: Option<&str>) {
-      hash_opt(h, s, |h, v| {
-        h.update_len_prefixed(v.as_bytes());
-      });
+    fn hash_canonical_postcard<T: Serialize>(domain: &[u8], value: &T) -> Blake3Hash {
+      let mut h = Blake3Hasher::new();
+      h.update(domain);
+      let _ = postcard::serialize_with_flavor(value, Blake3Flavor(&mut h));
+      h.finalize()
     }
 
-    fn hash_opt_u64(h: &mut Blake3Hasher, v: Option<u64>) {
-      hash_opt(h, v, |h, n| {
-        h.update(&n.to_le_bytes());
-      });
+    #[derive(Serialize)]
+    enum CanonicalConfigValue<'a> {
+      Null,
+      Bool(bool),
+      Int(i64),
+      Float(u64),
+      String(&'a str),
+      Array(Vec<CanonicalConfigValue<'a>>),
+      Object(BTreeMap<&'a str, CanonicalConfigValue<'a>>),
     }
 
-    fn hash_sorted_set(h: &mut Blake3Hasher, set: &HashSet<String>) {
-      let sorted: BTreeSet<&str> = set.iter().map(String::as_str).collect();
-      h.update(&(sorted.len() as u64).to_le_bytes());
-      for item in sorted {
-        h.update_len_prefixed(item.as_bytes());
-      }
-    }
-
-    fn hash_config_value(h: &mut Blake3Hasher, v: &ConfigValue) {
-      match v {
-        ConfigValue::Null => {
-          h.update(&[0]);
-        }
-        ConfigValue::Bool(b) => {
-          h.update(&[1, u8::from(*b)]);
-        }
-        ConfigValue::Int(i) => {
-          h.update(&[2]).update(&i.to_le_bytes());
-        }
-        ConfigValue::Float(f) => {
-          let bits = if *f == 0.0 {
-            0.0f64.to_bits()
-          } else if f.is_nan() {
-            f64::NAN.to_bits()
-          } else {
-            f.to_bits()
-          };
-          h.update(&[3]).update(&bits.to_le_bytes());
-        }
-        ConfigValue::String(s) => {
-          h.update(&[4]).update_len_prefixed(s.as_bytes());
-        }
-        ConfigValue::Array(items) => {
-          h.update(&[5]).update(&(items.len() as u64).to_le_bytes());
-          for item in items {
-            hash_config_value(h, item);
+    impl<'a> CanonicalConfigValue<'a> {
+      fn from_value(v: &'a ConfigValue) -> Self {
+        match v {
+          ConfigValue::Null => Self::Null,
+          ConfigValue::Bool(b) => Self::Bool(*b),
+          ConfigValue::Int(i) => Self::Int(*i),
+          ConfigValue::Float(f) => {
+            let bits = if *f == 0.0 {
+              0.0f64.to_bits()
+            } else if f.is_nan() {
+              f64::NAN.to_bits()
+            } else {
+              f.to_bits()
+            };
+            Self::Float(bits)
           }
-        }
-        ConfigValue::Object(obj) => {
-          let sorted: BTreeMap<&str, &ConfigValue> = obj.iter().map(|(k, v)| (k.as_str(), v)).collect();
-          h.update(&[6]).update(&(sorted.len() as u64).to_le_bytes());
-          for (k, val) in sorted {
-            h.update_len_prefixed(k.as_bytes());
-            hash_config_value(h, val);
-          }
+          ConfigValue::String(s) => Self::String(s),
+          ConfigValue::Array(items) => Self::Array(items.iter().map(Self::from_value).collect()),
+          ConfigValue::Object(obj) => Self::Object(obj.iter().map(|(k, v)| (k.as_str(), Self::from_value(v))).collect()),
         }
       }
     }
 
-    fn hash_limits(h: &mut Blake3Hasher, l: &WasmManifestLimits) {
-      for v in [
-        l.max_memory_bytes.map(|x| x as u64),
-        l.max_payload_bytes.map(|x| x as u64),
-        l.max_stdio_line_bytes.map(|x| x as u64),
-        l.max_stdio_buffer_bytes.map(|x| x as u64),
-        l.max_subscriptions.map(|x| x as u64),
-        l.max_provided_services.map(|x| x as u64),
-        l.max_event_hops.map(u64::from),
-        l.max_routes_per_plugin.map(|x| x as u64),
-        l.max_head_hooks_per_plugin.map(|x| x as u64),
-        l.max_active_timers.map(|x| x as u64),
-        l.min_timer_interval_ms,
-        l.event_queue_capacity.map(|x| x as u64),
-        l.max_concurrent_instances.map(|x| x as u64),
-        l.prewarm_instances.map(|x| x as u64),
-        l.min_idle_instances.map(|x| x as u64),
-        l.max_table_elements.map(u64::from),
-        l.max_instances.map(|x| x as u64),
-        l.max_tables.map(|x| x as u64),
-        l.max_memories.map(|x| x as u64),
-        l.init_fuel,
-        l.initial_fuel,
-        l.dispose_fuel,
-        l.epoch_deadline,
-      ] {
-        hash_opt_u64(h, v);
-      }
+    type CanonicalSchemaField<'a> = (&'a str, bool, bool, Option<CanonicalConfigValue<'a>>);
+
+    #[derive(Serialize)]
+    struct CanonicalManifest<'a> {
+      name: &'a str,
+      sets: [BTreeSet<&'a str>; 7],
+      fs_root: Option<&'a str>,
+      profile: Option<&'a str>,
+      limits: Option<&'a WasmManifestLimits>,
+      wasi: Option<&'a WasmWasiPolicy>,
+      config_schema: Option<(bool, BTreeMap<&'a str, CanonicalSchemaField<'a>>)>,
     }
 
-    fn hash_wasi(h: &mut Blake3Hasher, w: &WasmWasiPolicy) {
-      let mode = match w.stdio_mode {
-        super::WasmWasiStdioMode::Drop => 0u8,
-        super::WasmWasiStdioMode::BoundedLogger => 1u8,
-      };
-      h.update(&[mode, u8::from(w.allow_stdout), u8::from(w.allow_stderr), u8::from(w.allow_wall_clock), u8::from(w.allow_monotonic_clock)]);
-      hash_opt_u64(h, w.max_stdio_line_bytes.map(|x| x as u64));
-      hash_opt_u64(h, w.max_stdio_buffer_bytes.map(|x| x as u64));
-      h.update(&(w.env.len() as u64).to_le_bytes());
-      for (k, v) in &w.env {
-        h.update_len_prefixed(k.as_bytes()).update_len_prefixed(v.as_bytes());
-      }
-      h.update(&(w.args.len() as u64).to_le_bytes());
-      for arg in &w.args {
-        h.update_len_prefixed(arg.as_bytes());
-      }
+    fn sorted_set(set: &HashSet<String>) -> BTreeSet<&str> {
+      set.iter().map(String::as_str).collect()
     }
 
     /// Computes a deterministic canonical BLAKE3 digest of all policy-bearing fields in `m`
     /// (excluding `signature` and `expected_blake3`).
     pub fn manifest_canonical_digest(m: &WasmPluginManifest) -> Blake3Hash {
-      let mut h = Blake3Hasher::new();
-      h.update(MANIFEST_DIGEST_DOMAIN).update_len_prefixed(m.name.as_bytes());
-      for set in [&m.inject, &m.allowed_events, &m.allowed_outbound_hosts, &m.allowed_env, &m.allowed_kv_stores, &m.allowed_variables, &m.allowed_provides] {
-        hash_sorted_set(&mut h, set);
-      }
-      hash_opt_str(&mut h, m.fs_root.as_deref());
-      hash_opt_str(&mut h, m.profile.map(|p| p.as_str()));
-      hash_opt(&mut h, m.limits.as_ref(), hash_limits);
-      hash_opt(&mut h, m.wasi.as_ref(), hash_wasi);
-      hash_opt(&mut h, m.config_schema.as_ref(), |h, s| {
-        h.update(&[u8::from(s.strict)]).update(&(s.fields.len() as u64).to_le_bytes());
-        for (k, f) in &s.fields {
-          h.update_len_prefixed(k.as_bytes()).update_len_prefixed(f.field_type.as_str().as_bytes()).update(&[u8::from(f.required), u8::from(f.secret)]);
-          hash_opt(h, f.default.as_ref(), hash_config_value);
-        }
-      });
-      h.finalize()
+      let canonical = CanonicalManifest {
+        name: &m.name,
+        sets: [
+          sorted_set(&m.inject),
+          sorted_set(&m.allowed_events),
+          sorted_set(&m.allowed_outbound_hosts),
+          sorted_set(&m.allowed_env),
+          sorted_set(&m.allowed_kv_stores),
+          sorted_set(&m.allowed_variables),
+          sorted_set(&m.allowed_provides),
+        ],
+        fs_root: m.fs_root.as_deref(),
+        profile: m.profile.map(|p| p.as_str()),
+        limits: m.limits.as_ref(),
+        wasi: m.wasi.as_ref(),
+        config_schema: m.config_schema.as_ref().map(|s| {
+          let fields = s.fields.iter().map(|(k, f)| (k.as_str(), (f.field_type.as_str(), f.required, f.secret, f.default.as_ref().map(CanonicalConfigValue::from_value)))).collect();
+          (s.strict, fields)
+        }),
+      };
+      hash_canonical_postcard(MANIFEST_DIGEST_DOMAIN, &canonical)
     }
 
     pub fn wasm_envelope_signing_payload(v: u16, key_id: &Blake3Hash, body: &WasmArtifactSignatureBody) -> Blake3Hash {
-      let mut h = Blake3Hasher::new();
-      h.update(SIGNING_PAYLOAD_DOMAIN).update(&v.to_le_bytes()).update(key_id.as_bytes()).update(body.artifact_digest.as_bytes());
-      hash_opt_str(&mut h, body.plugin_name.as_deref());
-      hash_opt(&mut h, body.manifest_digest.as_ref(), |h, d| {
-        h.update(d.as_bytes());
-      });
-      hash_opt_u64(&mut h, body.not_before);
-      hash_opt_u64(&mut h, body.expires_at);
-      h.finalize()
+      hash_canonical_postcard(
+        SIGNING_PAYLOAD_DOMAIN,
+        &(v, key_id.as_bytes(), body.artifact_digest.as_bytes(), body.plugin_name.as_deref(), body.manifest_digest.as_ref().map(Blake3Hash::as_bytes), body.not_before, body.expires_at),
+      )
     }
 
     fn validate_validity_window(not_before: Option<u64>, expires_at: Option<u64>) -> Result<(), WasmHostError> {
@@ -1610,12 +1489,18 @@ pub mod manifest {
       Ok(())
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn current_unix_secs() -> u64 {
-      std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    fn now_unix_secs() -> u64 {
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        0
+      }
     }
 
-    fn sign_artifact_with(
+    fn sign_artifact_core(
       sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>, det: bool,
     ) -> Result<WasmSignedEnvelope, WasmHostError> {
       validate_validity_window(not_before, expires_at)?;
@@ -1623,26 +1508,24 @@ pub mod manifest {
       SignedEnvelope::sign_with(sk, WASM_SIGNATURE_ENVELOPE_VERSION, body, wasm_envelope_signing_payload, WASM_SIGNATURE_CONTEXT, det).map_err(sig_err)
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn sign_wasm_artifact(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, None, None, false)
+    macro_rules! sign_wrappers {
+      ($($(#[$meta:meta])* $name:ident ($($extra:ident: $ty:ty),*) => ($nb:expr, $exp:expr, $det:expr);)+) => {
+        $(
+          $(#[$meta])*
+          pub fn $name(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest> $(, $extra: $ty)*) -> Result<WasmSignedEnvelope, WasmHostError> {
+            sign_artifact_core(sk, wasm, plugin_name, manifest, $nb, $exp, $det)
+          }
+        )+
+      };
     }
 
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn sign_wasm_artifact_with_window(
-      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
-    ) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, not_before, expires_at, false)
-    }
-
-    pub fn sign_wasm_artifact_deterministic(sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, None, None, true)
-    }
-
-    pub fn sign_wasm_artifact_deterministic_with_window(
-      sk: &MlDsa65SecretKey, wasm: &[u8], plugin_name: Option<String>, manifest: Option<&WasmPluginManifest>, not_before: Option<u64>, expires_at: Option<u64>,
-    ) -> Result<WasmSignedEnvelope, WasmHostError> {
-      sign_artifact_with(sk, wasm, plugin_name, manifest, not_before, expires_at, true)
+    sign_wrappers! {
+      #[cfg(not(target_arch = "wasm32"))]
+      sign_wasm_artifact() => (None, None, false);
+      #[cfg(not(target_arch = "wasm32"))]
+      sign_wasm_artifact_with_window(not_before: Option<u64>, expires_at: Option<u64>) => (not_before, expires_at, false);
+      sign_wasm_artifact_deterministic() => (None, None, true);
+      sign_wasm_artifact_deterministic_with_window(not_before: Option<u64>, expires_at: Option<u64>) => (not_before, expires_at, true);
     }
 
     pub fn encode_wasm_envelope(env: &WasmSignedEnvelope) -> Result<Vec<u8>, WasmHostError> {
@@ -1662,7 +1545,7 @@ pub mod manifest {
     pub fn verify_wasm_envelope(
       store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-      verify_wasm_envelope_with_digest(store, blake3_hash(wasm), env, expected_name, expected_manifest)
+      verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, now_unix_secs())
     }
 
     pub fn verify_wasm_envelope_at(
@@ -1674,11 +1557,7 @@ pub mod manifest {
     pub fn verify_wasm_envelope_with_digest(
       store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-      #[cfg(not(target_arch = "wasm32"))]
-      let now = current_unix_secs();
-      #[cfg(target_arch = "wasm32")]
-      let now = 0;
-      verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, now)
+      verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, now_unix_secs())
     }
 
     pub fn verify_wasm_envelope_with_digest_at(
