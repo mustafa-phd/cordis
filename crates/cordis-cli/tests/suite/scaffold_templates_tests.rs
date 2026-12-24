@@ -63,6 +63,15 @@ fn builtin_template_postcard_round_trip() {
 fn templates_include_cordis_yml_native_rust_app_and_component_model_wasm_plugin() {
   for &tpl in BUILTIN_TEMPLATES {
     assert!(tpl.files().iter().any(|f| f.path == "cordis.yml"), "template {} must include cordis.yml", tpl.name());
+    let gitignore = tpl.files().iter().find(|f| f.path == ".gitignore").unwrap_or_else(|| panic!("template {} must include .gitignore", tpl.name())).contents;
+    let ignores_secret_key = gitignore.lines().any(|line| matches!(line.trim(), "*.ml-dsa-65.sk" | "*.sk" | "cordis.ml-dsa-65.sk"));
+    assert!(ignores_secret_key, "template {} .gitignore must ignore *.ml-dsa-65.sk:\n{gitignore}", tpl.name());
+  }
+
+  for tpl in [BuiltinTemplate::RustApp, BuiltinTemplate::WasmPlugin] {
+    let gitignore = tpl.files().iter().find(|f| f.path == ".gitignore").unwrap().contents;
+    assert!(gitignore.lines().any(|l| l.trim() == "*.ml-dsa-65.sk"), "{} .gitignore must include *.ml-dsa-65.sk", tpl.name());
+    assert!(gitignore.lines().any(|l| l.trim() == "*.wasm.sig"), "{} .gitignore must include *.wasm.sig", tpl.name());
   }
 
   let rust_desc = BuiltinTemplate::RustApp.description();

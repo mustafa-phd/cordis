@@ -1586,6 +1586,10 @@ pub mod kv {
     }
 
     pub fn set(&self, store: String, key: String, value: Vec<u8>, ttl_ms: Option<u64>) -> Result<(), String> {
+      if ttl_ms == Some(0) {
+        self.delete(&store, &key);
+        return Ok(());
+      }
       let now = self.inner.now();
       let expires_at = ttl_ms.and_then(|ms| now.checked_add(Duration::from_millis(ms)));
       let bucket = self.inner.get_or_create_bucket(&store);
@@ -1618,6 +1622,37 @@ pub mod kv {
 
     pub fn increment(&self, store: String, key: String, delta: i64, ttl_ms: Option<u64>) -> Result<i64, String> {
       let now = self.inner.now();
+      if ttl_ms == Some(0) {
+        let Some(bucket) = self.inner.get_bucket(&store) else {
+          return 0i64.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned());
+        };
+        let mut g = write(&bucket);
+        let (rk, rb) = g.purge_expired(now);
+        let current = match g.entries.get(key.as_str()).filter(|e| e.expires_at.is_none_or(|t| t > now)) {
+          Some(e) => {
+            let s = std::str::from_utf8(&e.value).map_err(|_| "kv value is not a valid UTF-8 integer".to_owned())?;
+            s.trim().parse::<i64>().map_err(|_| "kv value is not a valid i64 integer".to_owned())?
+          }
+          None => 0,
+        };
+        let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
+        let removed = g.entries.remove(key.as_str());
+        if let Some(ref e) = removed {
+          g.sorted_keys.remove(key.as_str());
+          let entry_bytes = key.len().saturating_add(e.value.len());
+          g.bytes = g.bytes.saturating_sub(entry_bytes);
+          if e.expires_at.is_some() {
+            g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
+            g.maybe_compact_expiry_heap();
+          }
+        }
+        drop(g);
+        self.inner.apply_purged(rk, rb);
+        if let Some(e) = removed {
+          self.inner.apply_purged(1, key.len().saturating_add(e.value.len()));
+        }
+        return Ok(next);
+      }
       let bucket = self.inner.get_or_create_bucket(&store);
       let mut retried = false;
       loop {
@@ -1682,23 +1717,40 @@ pub mod kv {
       }
     }
 
+    fn postcard_varint_len(mut n: usize) -> usize {
+      let mut len = 1;
+      while n >= 0x80 {
+        n >>= 7;
+        len += 1;
+      }
+      len
+    }
+
     fn list_keys_impl(&self, store: &str, prefix: Option<&str>, max_bytes: Option<usize>) -> Result<Vec<String>, String> {
       let now = self.inner.now();
       let Some(bucket) = self.inner.get_bucket(store) else {
+        if let Some(limit) = max_bytes
+          && Self::postcard_varint_len(0) > limit
+        {
+          return Err(format!("kv list_keys payload ({} bytes) exceeds maximum allowed ({limit} bytes)", Self::postcard_varint_len(0)));
+        }
         return Ok(Vec::new());
       };
       let g = read(&bucket);
-      let mut used = 0usize;
+      let mut keys_encoded_bytes = 0usize;
       let mut keys = Vec::new();
       let mut push_if_live = |k: &Arc<str>| -> Result<(), String> {
         if !g.entries.get(k).is_some_and(|e| e.expires_at.is_none_or(|t| t > now)) {
           return Ok(());
         }
         if let Some(limit) = max_bytes {
-          used = used.checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
-          if used > limit {
-            return Err(format!("kv list_keys payload ({used} bytes) exceeds maximum allowed ({limit} bytes)"));
+          let key_frame = Self::postcard_varint_len(k.len()).checked_add(k.len()).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
+          let next_keys_bytes = keys_encoded_bytes.checked_add(key_frame).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
+          let total_encoded = Self::postcard_varint_len(keys.len() + 1).checked_add(next_keys_bytes).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
+          if total_encoded > limit {
+            return Err(format!("kv list_keys payload ({total_encoded} bytes) exceeds maximum allowed ({limit} bytes)"));
           }
+          keys_encoded_bytes = next_keys_bytes;
         }
         keys.push(k.as_ref().to_owned());
         Ok(())
@@ -1716,6 +1768,12 @@ pub mod kv {
           for k in &g.sorted_keys {
             push_if_live(k)?;
           }
+        }
+      }
+      if let Some(limit) = max_bytes {
+        let final_encoded = Self::postcard_varint_len(keys.len()).checked_add(keys_encoded_bytes).ok_or_else(|| format!("kv list_keys payload exceeds maximum allowed ({limit} bytes)"))?;
+        if final_encoded > limit {
+          return Err(format!("kv list_keys payload ({final_encoded} bytes) exceeds maximum allowed ({limit} bytes)"));
         }
       }
       Ok(keys)
@@ -1862,21 +1920,27 @@ pub mod fs {
   }
 
   fn verify_child_path_confined(canon_parent: &Path, child_path: &Path) -> Result<Option<PathBuf>, ConfineError> {
-    if child_path.exists() {
-      return canonicalize_under_canon_root(canon_parent, child_path, true).map(Some);
-    }
-    let mut cur = child_path.parent();
-    while let Some(anc) = cur {
-      if anc.exists() {
-        canonicalize_under_canon_root(canon_parent, anc, true)?;
-        return Ok(None);
+    let Ok(rel) = child_path.strip_prefix(canon_parent) else {
+      return Err(ConfineError::Escapes);
+    };
+    let mut cur = canon_parent.to_path_buf();
+    let mut all_exist = true;
+    for comp in rel.components() {
+      cur.push(comp);
+      match std::fs::symlink_metadata(&cur) {
+        Ok(meta) => {
+          if meta.file_type().is_symlink() {
+            return Err(ConfineError::Escapes);
+          }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+          all_exist = false;
+          break;
+        }
+        Err(e) => return Err(ConfineError::TargetIo(e)),
       }
-      if anc == canon_parent {
-        return Ok(None);
-      }
-      cur = anc.parent();
     }
-    Ok(None)
+    if all_exist { canonicalize_under_canon_root(canon_parent, child_path, true).map(Some) } else { Ok(None) }
   }
 
   fn map_confine_err(sub_root: &str, err: ConfineError) -> WasmHostError {
@@ -1952,7 +2016,16 @@ pub mod fs {
       self
         .canonical_root
         .get_or_try_init(|| async {
-          let resolved = self.fs.realpath(self.root_url.clone()).await.map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?;
+          let resolved = if self.root_url.scheme() == "file" {
+            let path = self.root_url.to_file_path().map_err(|()| "access denied: invalid sandbox root path".to_owned())?;
+            let canon = tokio::task::spawn_blocking(move || std::fs::canonicalize(&path))
+              .await
+              .map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?
+              .map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?;
+            Url::from_directory_path(&canon).map_err(|()| "access denied: invalid canonical sandbox root".to_owned())?
+          } else {
+            self.fs.realpath(self.root_url.clone()).await.map_err(|_| "access denied: failed to resolve sandbox root".to_owned())?
+          };
           if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &resolved)) {
             return Err("access denied: sandbox root escapes parent workspace boundary".to_owned());
           }
@@ -2010,52 +2083,41 @@ pub mod fs {
         }
         return Ok(lexical);
       }
-      let canon_root = match self.canonical_root_url().await {
-        Ok(r) => r.clone(),
-        Err(_) => match self.fs.realpath(self.root_url.clone()).await {
-          Err(e) if e.code == FsErrorCode::NotFound => {
-            if self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &lexical)) {
-              return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
-            }
-            return Ok(lexical);
+      let target = match self.canonical_root_url().await {
+        Ok(canon_root) => {
+          let rel = lexical.as_str().strip_prefix(self.root_url.as_str()).unwrap_or("");
+          let rewritten = if rel.is_empty() { canon_root.clone() } else { canon_root.join(rel).map_err(|e| format!("failed to construct canonical target url: {e}"))? };
+          if !url_within(canon_root, &rewritten) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &rewritten)) {
+            return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
           }
-          _ => return Err(format!("access denied: virtual path {vp:?} escapes sandbox root")),
-        },
-      };
-      let trailing = lexical.as_str().ends_with('/');
-      let root_trimmed = self.root_url.as_str().trim_end_matches('/');
-      let mut cur = lexical;
-      let mut suffix = Vec::new();
-      loop {
-        match self.fs.realpath(cur.clone()).await {
-          Ok(resolved) => {
-            if !url_within(&canon_root, &resolved) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &resolved)) {
-              return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
-            }
-            suffix.reverse();
-            let target = if suffix.is_empty() { resolved } else { append_url_segments(&resolved, &suffix, trailing)? };
-            if !url_within(&canon_root, &target) || self.parent_boundary.as_ref().is_some_and(|b| !url_within(b, &target)) {
-              return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
-            }
-            return Ok(target);
-          }
-          Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
-            if cur.as_str().trim_end_matches('/') == root_trimmed {
-              suffix.reverse();
-              return if suffix.is_empty() { Ok(canon_root) } else { append_url_segments(&canon_root, &suffix, trailing) };
-            }
-            let Some((parent, leaf)) = split_url_parent_leaf(&cur) else {
-              return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
-            };
-            if !url_within(&self.root_url, &parent) {
-              return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
-            }
-            suffix.push(leaf);
-            cur = parent;
-          }
-          Err(e) => return Err(format!("access denied: virtual path {vp:?} escapes sandbox root ({})", e.code)),
+          rewritten
         }
+        Err(_) => {
+          let Some(ref boundary) = self.parent_boundary else {
+            return Err(format!("access denied: uncanonicalized sandbox root for {vp:?}"));
+          };
+          if !url_within(boundary, &lexical) {
+            return Err(format!("access denied: virtual path {vp:?} escapes sandbox root"));
+          }
+          let (Ok(boundary_path), Ok(root_path)) = (boundary.to_file_path(), self.root_url.to_file_path()) else {
+            return Err(format!("access denied: invalid sandbox root path for {vp:?}"));
+          };
+          let canon_boundary = std::fs::canonicalize(&boundary_path).map_err(|_| format!("access denied: uncanonicalized ancestor root for {vp:?}"))?;
+          if canon_boundary != boundary_path {
+            return Err(format!("access denied: uncanonicalized ancestor root for {vp:?}"));
+          }
+          verify_child_path_confined(&canon_boundary, &root_path).map_err(|_| format!("access denied: virtual path {vp:?} escapes sandbox root"))?;
+          lexical
+        }
+      };
+      if let Ok(target_path) = target.to_file_path()
+        && let Ok(meta) = std::fs::symlink_metadata(&target_path)
+        && meta.file_type().is_symlink()
+        && std::fs::metadata(&target_path).is_err()
+      {
+        return Err(format!("access denied: dangling symlink leaf for {vp:?}"));
       }
+      Ok(target)
     }
 
     fn validate_sub_root(&self, sub_root: &str) -> Result<Option<(String, Url)>, WasmHostError> {
@@ -2095,6 +2157,10 @@ pub mod fs {
       } else {
         Self::new_confined(self.fs.clone(), resolved_under_canon, None, parent_boundary)
       }
+    }
+
+    pub fn is_canonicalized(&self) -> bool {
+      self.root_url.scheme() != "file" || self.canonical_root.initialized()
     }
 
     pub fn fs(&self) -> &Fs {
@@ -2137,8 +2203,12 @@ pub mod fs {
               cached
             } else {
               let resolved = Arc::new(base_scope.sub_scope_async(&sub).await.map_err(|e| e.to_string())?);
-              let mut guard = write(&scope_cache);
-              if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
+              if resolved.is_canonicalized() {
+                let mut guard = write(&scope_cache);
+                if guard.len() < MAX_CACHED_SUB_SCOPES { Arc::clone(guard.entry(valid).or_insert_with(|| Arc::clone(&resolved))) } else { resolved }
+              } else {
+                resolved
+              }
             }
           }
           None if is_host => base_scope,
@@ -2261,11 +2331,11 @@ pub mod timer {
   }
 
   fn schedule_oneshot_timeout(
-    svc: &TimerService, delay: Duration, state: &Arc<Mutex<TimerBridgeState>>, id: u64, event: TimerEvent, paused: Option<Arc<AtomicBool>>,
+    svc: &TimerService, owner_ctx: &Context, delay: Duration, state: &Arc<Mutex<TimerBridgeState>>, id: u64, event: TimerEvent, paused: Option<Arc<AtomicBool>>,
   ) -> (TimerHandle, Option<Arc<AtomicU8>>) {
     let phase = Arc::new(AtomicU8::new(PHASE_REGISTERING));
     let cleanup = TimeoutCleanupGuard { state: Arc::clone(state), id, phase: Arc::clone(&phase) };
-    let h = svc.after(delay, async move {
+    let h = svc.after_in(owner_ctx, delay, async move {
       drop(cleanup);
       if paused.as_ref().is_none_or(|p| !p.load(Ordering::Acquire)) {
         emit_wasm_event(&event.root, &event.ev, &event.data);
@@ -2411,7 +2481,7 @@ pub mod timer {
   }
 
   pub fn timer_rpc_service(root_ctx: Context) -> WasmRpcService {
-    let svc = TimerService::for_context(&root_ctx);
+    let svc = TimerService;
     let state: Arc<Mutex<TimerBridgeState>> = Arc::new(Mutex::new(TimerBridgeState::default()));
     let next_id = Arc::new(AtomicU64::new(1));
 
@@ -2431,16 +2501,17 @@ pub mod timer {
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
+        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
         let (h, timeout_phase) = if req.repeat {
-          let h = svc.every(delay, move || {
+          let h = svc.every_in(owner_ctx, delay, move || {
             let (root, ev, data) = (root.clone(), ev.clone(), Arc::clone(&data));
             async move { emit_wasm_event(&root, &ev, &data) }
           });
           (h, None)
         } else {
-          schedule_oneshot_timeout(&svc, delay, &state, id, TimerEvent { root, ev, data }, None)
+          schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, None)
         };
         let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
         if inserted {
@@ -2472,9 +2543,10 @@ pub mod timer {
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
+        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
-        let h = svc.cron(sched, move || {
+        let h = svc.cron_in(owner_ctx, sched, move || {
           let (root, ev, data) = (root.clone(), ev.clone(), Arc::clone(&data));
           async move { emit_wasm_event(&root, &ev, &data) }
         });
@@ -2523,6 +2595,7 @@ pub mod timer {
         }
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
+        let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
         let ev = req.event_name;
         let data: Arc<[u8]> = req.payload.into();
         let name = req.name;
@@ -2534,15 +2607,17 @@ pub mod timer {
         };
         let metrics = Arc::new(Mutex::new(NamedMetrics { next_run_utc_ms: next_run, ..NamedMetrics::default() }));
         let (handle, timeout_phase) = match validated_kind {
-          (Some(delay), None, false) => schedule_oneshot_timeout(&svc, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
+          (Some(delay), None, false) => schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, Some(Arc::clone(&paused))),
           (Some(delay), None, true) => {
             let (paused_c, metrics_c, delay_ms) = (Arc::clone(&paused), Arc::clone(&metrics), delay.as_millis() as i64);
-            let h = svc.every(delay, move || run_repeating_timer_tick(root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms)));
+            let h = svc.every_in(owner_ctx, delay, move || {
+              run_repeating_timer_tick(root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| t.checked_add(delay_ms))
+            });
             (h, None)
           }
           (None, Some(sched), _) => {
             let (paused_c, metrics_c, sched_c) = (Arc::clone(&paused), Arc::clone(&metrics), sched.clone());
-            let h = svc.cron(sched, move || {
+            let h = svc.cron_in(owner_ctx, sched, move || {
               let sched_c = sched_c.clone();
               run_repeating_timer_tick(root.clone(), ev.clone(), Arc::clone(&data), Arc::clone(&paused_c), Arc::clone(&metrics_c), move |t| sched_c.next_utc_millis_after(t))
             });

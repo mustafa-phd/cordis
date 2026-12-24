@@ -11,11 +11,20 @@ async fn kv_list_keys_and_prefix_enforce_caller_max_payload_bytes() {
   store.set("cache".into(), "alpha:2".into(), b"v2".to_vec(), None).unwrap(); // 7 bytes (alpha total = 14)
   store.set("cache".into(), "beta:1".into(), b"v3".to_vec(), None).unwrap(); // 6 bytes (all total = 20)
 
-  // Direct KvStore::list_keys_bounded checks.
-  assert_eq!(store.list_keys_bounded("cache", None, 20).expect("exact 20-byte budget succeeds"), vec!["alpha:1", "alpha:2", "beta:1"]);
-  let err = store.list_keys_bounded("cache", None, 19).expect_err("19-byte budget must reject 20 bytes of keys");
+  // Direct KvStore::list_keys_bounded checks (exact postcard framing: outer Vec varint + per-key varint + key bytes).
+  // ["alpha:1" (1+7=8), "alpha:2" (1+7=8), "beta:1" (1+6=7)] + outer Vec len (1) = 24 bytes.
+  let all_keys = vec!["alpha:1".to_owned(), "alpha:2".to_owned(), "beta:1".to_owned()];
+  let exact_all = encode_postcard(&KvListKeysResponse { keys: all_keys.clone() }).unwrap().len();
+  assert_eq!(exact_all, 24);
+  assert_eq!(store.list_keys_bounded("cache", None, exact_all).expect("exact postcard budget succeeds"), all_keys);
+  let err = store.list_keys_bounded("cache", None, exact_all - 1).expect_err("budget 1 byte under postcard size must reject");
   assert!(err.contains("exceeds maximum allowed"), "unexpected error: {err}");
-  assert_eq!(store.list_keys_bounded("cache", Some("beta:"), 6).expect("prefix within 6-byte budget succeeds"), vec!["beta:1"]);
+  let exact_beta = encode_postcard(&KvListKeysResponse { keys: vec!["beta:1".to_owned()] }).unwrap().len();
+  assert_eq!(exact_beta, 8);
+  assert_eq!(store.list_keys_bounded("cache", Some("beta:"), exact_beta).expect("prefix within exact postcard budget succeeds"), vec!["beta:1"]);
+  assert!(store.list_keys_bounded("cache", Some("beta:"), exact_beta - 1).is_err());
+  assert!(store.list_keys_bounded("cache", Some("none:"), 0).is_err(), "empty postcard Vec requires 1 byte");
+  assert!(store.list_keys_bounded("cache", Some("none:"), 1).unwrap().is_empty());
 
   // RPC service enforces caller.max_payload_bytes() on both list_keys and list_keys_prefix.
   let rpc = kv_rpc_service(store);
@@ -2332,4 +2341,124 @@ async fn declarative_template_intercepts_and_injects_confine_wasm_plugins_and_re
     assert!(!ran.load(std::sync::atomic::Ordering::SeqCst), "{case}: component must never execute when metadata is invalid");
     ctx.fiber().dispose().await.unwrap();
   }
+}
+
+#[test]
+fn kv_zero_ttl_deletes_without_inserting_or_charging_quota_and_list_keys_matches_exact_postcard_varints() {
+  // 1. set(..., Some(0)) and increment(..., Some(0)) delete existing keys without inserting expired entries or charging quota.
+  let store = KvStore::new().with_max_keys_per_store(1).with_max_total_keys(1);
+  store.set("s".into(), "k1".into(), b"41".to_vec(), None).unwrap();
+  assert_eq!(store.total_keys(), 1);
+
+  // Store is at max quota (1 key); setting a DIFFERENT key with ttl_ms=0 must succeed without hitting quota.
+  store.set("s".into(), "k2".into(), b"ignored".to_vec(), Some(0)).expect("zero-TTL set on missing key must not charge quota");
+  assert_eq!(store.total_keys(), 1);
+  assert_eq!(store.expiry_heap_len(), 0);
+
+  // increment with ttl_ms=0 on existing key computes next value, deletes the key, and leaves zero entries.
+  assert_eq!(store.increment("s".into(), "k1".into(), 1, Some(0)).unwrap(), 42);
+  assert_eq!(store.get("s", "k1"), None);
+  assert_eq!(store.total_keys(), 0);
+  assert_eq!(store.total_bytes(), 0);
+  assert_eq!(store.expiry_heap_len(), 0);
+
+  // set with ttl_ms=0 on existing key deletes it cleanly.
+  store.set("s".into(), "k1".into(), b"hello".to_vec(), None).unwrap();
+  store.set("s".into(), "k1".into(), b"new".to_vec(), Some(0)).unwrap();
+  assert_eq!(store.get("s", "k1"), None);
+  assert_eq!(store.total_keys(), 0);
+  assert_eq!(store.expiry_heap_len(), 0);
+
+  // increment with ttl_ms=0 on non-existent store returns delta without creating entries or charging quota.
+  assert_eq!(store.increment("missing".into(), "c".into(), 7, Some(0)).unwrap(), 7);
+  assert_eq!(store.total_keys(), 0);
+
+  // 2. Exact postcard varint length framing for 128+ byte keys (2-byte key length varint) and 128+ keys (2-byte Vec length varint).
+  let big_store = KvStore::new();
+  let long_key = "k".repeat(130);
+  big_store.set("long".into(), long_key.clone(), b"1".to_vec(), None).unwrap();
+  let exact_long = encode_postcard(&KvListKeysResponse { keys: vec![long_key.clone()] }).unwrap().len();
+  assert_eq!(exact_long, 1 + 2 + 130);
+  assert_eq!(big_store.list_keys_bounded("long", None, exact_long).unwrap(), vec![long_key]);
+  assert!(big_store.list_keys_bounded("long", None, exact_long - 1).is_err());
+
+  let many_store = KvStore::new();
+  let mut expected_many = Vec::new();
+  for i in 0..130 {
+    let k = format!("k{i:03}");
+    many_store.set("many".into(), k.clone(), b"v".to_vec(), None).unwrap();
+    expected_many.push(k);
+  }
+  let exact_many = encode_postcard(&KvListKeysResponse { keys: expected_many.clone() }).unwrap().len();
+  assert_eq!(exact_many, 2 + 130 * (1 + 4));
+  assert_eq!(many_store.list_keys_bounded("many", None, exact_many).unwrap(), expected_many);
+  assert!(many_store.list_keys_bounded("many", None, exact_many - 1).is_err());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cache_uncanonicalized() {
+  use std::os::unix::fs::symlink;
+
+  use crate::common::TempDir;
+  use cordis_cli::wasm_bridges::{WasmFsScope, fs_rpc_service};
+  use cordis_fs::{Fs, FsProvider, LocalFs};
+  use cordis_package_wasm::{FsMkdirRequest, FsWriteFileRequest, WasmResourceLimits, WasmRpcCallerContext};
+  use url::Url;
+
+  let dir = TempDir::new("wasm-fs-confinement");
+  let ws_dir = dir.path().join("ws");
+  let outside_dir = dir.path().join("outside");
+  let inside_dir = ws_dir.join("real_sub");
+  std::fs::create_dir_all(&inside_dir).unwrap();
+  std::fs::create_dir_all(&outside_dir).unwrap();
+
+  symlink(&inside_dir, ws_dir.join("link_inside")).unwrap();
+  symlink(&outside_dir, ws_dir.join("link_outside")).unwrap();
+  symlink(outside_dir.join("missing"), ws_dir.join("link_dangling")).unwrap();
+  symlink(outside_dir.join("dangling_leaf.txt"), inside_dir.join("dangling_leaf")).unwrap();
+
+  let ws_url = Url::from_directory_path(&ws_dir).unwrap();
+  let fs = Fs::with_base_url(ws_url.clone()).unwrap();
+  let _mount = fs.mount("file:", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+  let base_scope = WasmFsScope::new(fs.clone(), ws_url.clone()).expect("WasmFsScope::new");
+  assert!(base_scope.fs().policy().is_some(), "WasmFsScope must confine Fs with FsPolicy");
+
+  // 1. Symlinked fs_root (inside, outside, or dangling) must be rejected by sub_scope_async.
+  for bad_root in ["link_inside", "link_outside", "link_dangling"] {
+    assert!(base_scope.sub_scope_async(bad_root).await.is_err(), "symlinked fs_root {bad_root:?} must be rejected");
+  }
+
+  // 2. Uncanonicalized lazy_root is not marked canonicalized and is not cached in scope_cache;
+  //    if replaced with a symlink before creation, subsequent calls must reject it.
+  let lazy_sub = base_scope.sub_scope_async("lazy_dir").await.expect("non-existent lazy_dir allowed before creation");
+  assert!(!lazy_sub.is_canonicalized(), "non-existent fs_root must not be marked canonicalized");
+
+  let rpc = fs_rpc_service(base_scope.clone());
+  let limits = WasmResourceLimits::default();
+  let lazy_caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_fs_root(Some("swapped_lazy".into()));
+  // First call fails (stat on missing file) without caching the uncanonicalized sub-scope.
+  let _ = rpc.call_with_context(&lazy_caller, "stat", encode_postcard(&cordis_package_wasm::FsStatRequest { path: "missing.txt".into() }).unwrap()).await;
+  // Now replace swapped_lazy with a symlink pointing outside; because it wasn't cached, the next call must reject it!
+  symlink(&outside_dir, ws_dir.join("swapped_lazy")).unwrap();
+  let write_err = rpc.call_with_context(&lazy_caller, "write_file", encode_postcard(&FsWriteFileRequest { path: "pwn.txt".into(), data: b"x".to_vec() }).unwrap()).await;
+  assert!(write_err.is_err(), "swapped symlink fs_root must be rejected instead of hitting stale cache");
+  assert!(!outside_dir.join("pwn.txt").exists());
+
+  // 3. resolve_canonical_for_write rejects dangling symlink leaf directly.
+  let real_sub = base_scope.sub_scope_async("real_sub").await.expect("real_sub");
+  assert!(real_sub.is_canonicalized());
+  let leaf_err = real_sub.resolve_canonical_for_write("dangling_leaf").await.expect_err("dangling symlink leaf must be rejected");
+  assert!(leaf_err.contains("dangling symlink"), "unexpected error: {leaf_err}");
+
+  // 4. resolve_canonical_for_write rejects uncanonicalized root when no canonicalized parent_boundary exists.
+  let missing_root_url = Url::from_directory_path(dir.path().join("does_not_exist")).unwrap();
+  let uncanon_scope = WasmFsScope::new(fs, missing_root_url).expect("uncanonicalized root scope");
+  let root_err = uncanon_scope.resolve_canonical_for_write("a.txt").await.expect_err("uncanonicalized root without parent_boundary must fail");
+  assert!(root_err.contains("uncanonicalized"), "unexpected error: {root_err}");
+
+  // 5. Real mkdir inside valid sub-scope succeeds via confined LocalFs.
+  let valid_caller = WasmRpcCallerContext::for_plugin(2, Arc::new(HashSet::new()), &limits).with_fs_root(Some("real_sub".into()));
+  rpc.call_with_context(&valid_caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "ok_dir".into(), recursive: true }).unwrap()).await.expect("valid mkdir");
+  assert!(inside_dir.join("ok_dir").is_dir());
 }

@@ -380,13 +380,14 @@ async fn panic_isolation_does_not_affect_concurrent_timers() {
 #[tokio::test(start_paused = true)]
 async fn paused_time_cron_executes_accurately_and_stops_on_dispose() {
   let root = Context::new();
-  let svc = TimerService::for_context(&root);
+  let svc = TimerService;
+  assert_eq!(std::mem::size_of::<TimerService>(), 0);
   assert_eq!(TimerService::NAME, "std:timer");
-  root.provide(Arc::new(svc.clone())).expect("provide TimerService");
+  root.provide(Arc::new(svc)).expect("provide TimerService");
 
   let sec_hits = Arc::new(AtomicUsize::new(0));
   let sh = Arc::clone(&sec_hits);
-  let h_sec = svc.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+  let h_sec = svc.cron_in(&root, CronSchedule::parse("* * * * * *").unwrap(), move || {
     let sh = Arc::clone(&sh);
     async move {
       sh.fetch_add(1, Ordering::SeqCst);
@@ -724,18 +725,18 @@ async fn cron_skips_missed_ticks_instead_of_firing_backlog_burst() {
 #[tokio::test(start_paused = true)]
 async fn timer_service_after_and_every_fire_repeat_and_cancel() {
   let root = Context::new();
-  let svc = TimerService::for_context(&root);
+  let svc = TimerService;
   assert_eq!(TimerService::NAME, "std:timer");
 
   let after_hits = Arc::new(AtomicUsize::new(0));
   let ah = Arc::clone(&after_hits);
-  let h_after = svc.after(Duration::from_millis(50), async move {
+  let h_after = svc.after_in(&root, Duration::from_millis(50), async move {
     ah.fetch_add(1, Ordering::SeqCst);
   });
 
   let cancelled_hits = Arc::new(AtomicUsize::new(0));
   let ch = Arc::clone(&cancelled_hits);
-  let h_cancelled = svc.after(Duration::from_millis(50), async move {
+  let h_cancelled = svc.after_in(&root, Duration::from_millis(50), async move {
     ch.fetch_add(1, Ordering::SeqCst);
   });
   h_cancelled.cancel();
@@ -743,7 +744,7 @@ async fn timer_service_after_and_every_fire_repeat_and_cancel() {
 
   let every_hits = Arc::new(AtomicUsize::new(0));
   let eh = Arc::clone(&every_hits);
-  let h_every = svc.every(Duration::from_millis(100), move || {
+  let h_every = svc.every_in(&root, Duration::from_millis(100), move || {
     let eh = Arc::clone(&eh);
     async move {
       eh.fetch_add(1, Ordering::SeqCst);
@@ -752,7 +753,7 @@ async fn timer_service_after_and_every_fire_repeat_and_cancel() {
 
   let fiber_every_hits = Arc::new(AtomicUsize::new(0));
   let feh = Arc::clone(&fiber_every_hits);
-  let h_fiber_every = svc.every(Duration::from_millis(100), move || {
+  let h_fiber_every = svc.every_in(&root, Duration::from_millis(100), move || {
     let feh = Arc::clone(&feh);
     async move {
       feh.fetch_add(1, Ordering::SeqCst);
@@ -769,11 +770,87 @@ async fn timer_service_after_and_every_fire_repeat_and_cancel() {
   h_every.dispose();
   assert!(h_every.is_cancelled());
   tokio::time::sleep(Duration::from_millis(200)).await;
-  assert_eq!(every_hits.load(Ordering::SeqCst), 3, "disposed TimerService::every must stop firing");
+  assert_eq!(every_hits.load(Ordering::SeqCst), 3, "disposed TimerService::every_in must stop firing");
   assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5);
 
   root.fiber().dispose().await.unwrap();
   assert!(h_fiber_every.is_cancelled());
   tokio::time::sleep(Duration::from_millis(300)).await;
-  assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5, "fiber disposal must stop TimerService::every");
+  assert_eq!(fiber_every_hits.load(Ordering::SeqCst), 5, "fiber disposal must stop TimerService::every_in");
+}
+
+#[tokio::test(start_paused = true)]
+async fn scoped_timer_service_cancels_on_child_disposal_while_provider_stays_active() {
+  let root = Context::new();
+  root.provide(Arc::new(TimerService)).expect("provide stateless TimerService");
+
+  let provider_every_hits = Arc::new(AtomicUsize::new(0));
+  let peh = Arc::clone(&provider_every_hits);
+  let provider_scoped = root.service::<TimerService>().expect("root resolves Scoped<TimerService>");
+  let provider_handle = provider_scoped.every(Duration::from_millis(100), move || {
+    let peh = Arc::clone(&peh);
+    async move {
+      peh.fetch_add(1, Ordering::SeqCst);
+    }
+  });
+
+  let child_after_hits = Arc::new(AtomicUsize::new(0));
+  let child_every_hits = Arc::new(AtomicUsize::new(0));
+  let child_cron_hits = Arc::new(AtomicUsize::new(0));
+  let child_handles = Arc::new(std::sync::Mutex::new(None::<(cordis_timer::TimerHandle, cordis_timer::TimerHandle, cordis_timer::TimerHandle)>));
+
+  let (cah, ceh, cch, ch_slot) = (Arc::clone(&child_after_hits), Arc::clone(&child_every_hits), Arc::clone(&child_cron_hits), Arc::clone(&child_handles));
+  let child_fiber = root
+    .inject(cordis_core::Inject::default(), move |child_ctx| {
+      let scoped = child_ctx.service::<TimerService>().expect("child resolves Scoped<TimerService>");
+      let cah = Arc::clone(&cah);
+      let h_after = scoped.after(Duration::from_millis(500), async move {
+        cah.fetch_add(1, Ordering::SeqCst);
+      });
+      let ceh = Arc::clone(&ceh);
+      let h_every = scoped.every(Duration::from_millis(100), move || {
+        let ceh = Arc::clone(&ceh);
+        async move {
+          ceh.fetch_add(1, Ordering::SeqCst);
+        }
+      });
+      let cch = Arc::clone(&cch);
+      let h_cron = scoped.cron(CronSchedule::parse("* * * * * *").unwrap(), move || {
+        let cch = Arc::clone(&cch);
+        async move {
+          cch.fetch_add(1, Ordering::SeqCst);
+        }
+      });
+      *ch_slot.lock().unwrap() = Some((h_after, h_every, h_cron));
+      Ok(EffectOutput::None)
+    })
+    .expect("mount child fiber");
+
+  yield_rounds(4).await;
+  tokio::time::sleep(Duration::from_millis(250)).await;
+  yield_rounds(4).await;
+  assert_eq!(child_every_hits.load(Ordering::SeqCst), 2);
+  assert_eq!(provider_every_hits.load(Ordering::SeqCst), 2);
+  assert_eq!(child_after_hits.load(Ordering::SeqCst), 0);
+
+  let (h_after, h_every, h_cron) = child_handles.lock().unwrap().clone().unwrap();
+  child_fiber.dispose().await.expect("dispose child fiber");
+
+  assert!(h_after.is_cancelled(), "child Scoped<TimerService>::after must cancel on child disposal");
+  assert!(h_every.is_cancelled(), "child Scoped<TimerService>::every must cancel on child disposal");
+  assert!(h_cron.is_cancelled(), "child Scoped<TimerService>::cron must cancel on child disposal");
+  assert!(!provider_handle.is_cancelled(), "provider timer must remain active after child disposal");
+
+  let child_every_at_dispose = child_every_hits.load(Ordering::SeqCst);
+  let child_cron_at_dispose = child_cron_hits.load(Ordering::SeqCst);
+
+  tokio::time::sleep(Duration::from_secs(2)).await;
+  yield_rounds(4).await;
+  assert_eq!(child_after_hits.load(Ordering::SeqCst), 0, "disposed child after timer must never fire");
+  assert_eq!(child_every_hits.load(Ordering::SeqCst), child_every_at_dispose, "disposed child every timer must not fire");
+  assert_eq!(child_cron_hits.load(Ordering::SeqCst), child_cron_at_dispose, "disposed child cron timer must not fire");
+  assert!(provider_every_hits.load(Ordering::SeqCst) >= 20, "provider timer must keep firing while provider fiber stays active");
+
+  root.fiber().dispose().await.unwrap();
+  assert!(provider_handle.is_cancelled());
 }

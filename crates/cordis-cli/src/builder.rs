@@ -265,7 +265,7 @@ pub mod hmr {
 
     impl WasmHmr {
       pub fn new(ctx: Context, loader: WasmPluginLoader, config: HmrConfig) -> Self {
-        let (events_tx, _) = broadcast::channel(64);
+        let (events_tx, _) = broadcast::channel(config.channel_capacity.max(1));
         Self {
           inner: Arc::new(Inner {
             ctx,
@@ -1097,7 +1097,7 @@ mod build_impl {
   use crate::cli::{BuildOptions, DevOptions};
   pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
   use crate::runtime::config::{DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, validate_secret_key_permissions, validate_wit_world};
-  use crate::runtime::diagnostics::integrity::load_secret_key;
+  use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
   use crate::runtime::worker::debouncer::run_debounced_channel_loop;
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
@@ -1784,6 +1784,65 @@ mod build_impl {
     build_single_plugin_with_signing_and_env(spec, cli_key, None).await
   }
 
+  fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+      return false;
+    };
+    if !meta.is_file() {
+      return false;
+    }
+    #[cfg(unix)]
+    {
+      use std::os::unix::fs::PermissionsExt;
+      meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+      true
+    }
+  }
+
+  fn find_executable_in_dir(dir: &Path, prog: &str) -> Option<PathBuf> {
+    let direct = dir.join(prog);
+    if is_executable_file(&direct) {
+      return Some(direct);
+    }
+    let ext = std::env::consts::EXE_SUFFIX;
+    if !ext.is_empty() && !prog.ends_with(ext) {
+      let with_ext = dir.join(format!("{prog}{ext}"));
+      if is_executable_file(&with_ext) {
+        return Some(with_ext);
+      }
+    }
+    #[cfg(windows)]
+    if !prog.ends_with(".cmd") {
+      let with_cmd = dir.join(format!("{prog}.cmd"));
+      if is_executable_file(&with_cmd) {
+        return Some(with_cmd);
+      }
+    }
+    None
+  }
+
+  fn resolve_js_tool_program(prog: &str, spec: &ResolvedPluginBuild, env_map: Option<&BTreeMap<String, String>>) -> PathBuf {
+    let host_path = if spec.uses_preset_build { std::env::var_os("PATH") } else { env_map.and_then(|m| m.get("PATH")).map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH")) };
+    if let Some(p) = host_path
+      && std::env::split_paths(&p).any(|dir| find_executable_in_dir(&dir, prog).is_some())
+    {
+      return PathBuf::from(prog);
+    }
+    if let Ok(root) = std::fs::canonicalize(&spec.source_dir)
+      && let Ok(local_bin) = canonicalize_under_canon_root(&root, &spec.source_dir.join("node_modules/.bin"), true)
+      && local_bin.is_dir()
+      && let Some(cand) = find_executable_in_dir(&local_bin, prog)
+      && let Ok(canon_bin) = canonicalize_under_canon_root(&root, &cand, true)
+      && is_executable_file(&canon_bin)
+    {
+      return canon_bin;
+    }
+    PathBuf::from(prog)
+  }
+
   pub async fn build_single_plugin_with_signing_and_env(spec: &ResolvedPluginBuild, cli_key: Option<Arc<MlDsa65SecretKey>>, env_map: Option<&BTreeMap<String, String>>) -> Result<PluginBuildSuccess> {
     let start = Instant::now();
     if spec.uses_preset_build {
@@ -1795,11 +1854,13 @@ mod build_impl {
     if let Some(dir) = non_empty_parent(&spec.output_path) {
       std::fs::create_dir_all(dir).map_err(|e| bctx("create output dir", e))?;
     }
+    let cargo_target_root = spec.uses_default_cargo.then(|| resolve_cargo_target_root(spec, env_map));
     for step in spec.command_steps() {
       let Some((prog, args)) = step.split_first() else {
         continue;
       };
-      let mut cmd = Command::new(prog);
+      let resolved_prog = if matches!(prog.as_str(), "jco" | "tsc") { resolve_js_tool_program(prog, spec, env_map) } else { PathBuf::from(prog) };
+      let mut cmd = Command::new(&resolved_prog);
       cmd.args(args).current_dir(&spec.source_dir);
       if spec.uses_preset_build {
         apply_preset_build_env(&mut cmd, prog);
@@ -1808,19 +1869,11 @@ mod build_impl {
           cmd.env(k, v);
         }
       }
-      if matches!(prog.as_str(), "jco" | "tsc")
-        && let Ok(root) = std::fs::canonicalize(&spec.source_dir)
-        && let Ok(local_bin) = canonicalize_under_canon_root(&root, &spec.source_dir.join("node_modules/.bin"), true)
-        && local_bin.is_dir()
+      if spec.uses_default_cargo
+        && prog == "cargo"
+        && let Some(ref target_root) = cargo_target_root
       {
-        let mut paths = vec![local_bin];
-        let base_path = env_map.and_then(|m| m.get("PATH")).map(std::ffi::OsString::from).or_else(|| std::env::var_os("PATH"));
-        if let Some(p) = base_path {
-          paths.extend(std::env::split_paths(&p));
-        }
-        if let Ok(joined) = std::env::join_paths(paths) {
-          cmd.env("PATH", joined);
-        }
+        cmd.env("CARGO_TARGET_DIR", target_root);
       }
       let out = cmd.output().await.map_err(|e| bmsg(format!("spawn `{prog}`: {e}")))?;
       if !out.status.success() {
@@ -1830,7 +1883,7 @@ mod build_impl {
     let src = if let Some(ref art) = spec.artifact_path {
       Some(art.clone())
     } else if spec.uses_default_cargo {
-      let target_root = resolve_cargo_target_root(spec, env_map);
+      let target_root = cargo_target_root.as_deref().expect("cargo target root computed for default cargo build");
       let dir = target_root.join(&spec.target).join(if spec.release { "release" } else { "debug" });
       let artifact = if let Some(expected_name) = resolve_cargo_wasm_filename(&spec.source_dir) {
         let expected = dir.join(&expected_name);
@@ -1984,7 +2037,7 @@ mod build_impl {
 
   pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
     let env = load_cli_env_for_config_with_process_env(&opts.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
-    run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &[]).await
+    run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await
   }
 
   fn filter_plugin_specs(specs: &mut Vec<ResolvedPluginBuild>, plugins: &[String], config_path: &str) -> Result<()> {
@@ -2106,9 +2159,45 @@ mod build_impl {
       opts.config.mode = Some(env.mode.clone());
     }
     let (mut specs, mut key) = prepare_builds(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides)?;
+    let all_specs = if opts.plugins.is_empty() { Vec::new() } else { specs.clone() };
     filter_plugin_specs(&mut specs, &opts.plugins, &opts.config.path)?;
+    if !opts.plugins.is_empty() && !opts.config.allow_unsigned_wasm {
+      let selected_ids: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
+      let unselected: Vec<&ResolvedPluginBuild> = all_specs.iter().filter(|s| !selected_ids.contains(s.id.as_str())).collect();
+      if !unselected.is_empty() {
+        let base_dir = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+        let trust_store = if opts.config.trust_keys.is_empty() { None } else { Some(load_trust_store_from_paths(&opts.config.trust_keys, Some(&base_dir)).map_err(bmsg)?) };
+        let mut unsigned_ids = Vec::new();
+        for u in unselected {
+          if !u.output_path.is_file() {
+            continue;
+          }
+          let valid = if let Some(ref store) = trust_store {
+            let sig_path = WasmSignatureEnvelope::sidecar_path_for(&u.output_path);
+            let wasm_bytes = crate::cli::env::io::read_bounded_bytes(&u.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok();
+            let sig_bytes = crate::cli::env::io::read_bounded_bytes(&sig_path, crate::cli::env::io::MAX_MANIFEST_FILE_BYTES).ok();
+            match (wasm_bytes, sig_bytes) {
+              (Some(wb), Some(sb)) => WasmSignatureEnvelope::from_postcard(&sb).ok().and_then(|env| store.verify_envelope(&wb, &env, None).ok()).is_some(),
+              _ => false,
+            }
+          } else {
+            false
+          };
+          if !valid {
+            unsigned_ids.push(u.id.as_str());
+          }
+        }
+        if !unsigned_ids.is_empty() {
+          return Err(bmsg(format!(
+            "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; \
+             remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
+            unsigned_ids.join(", ")
+          )));
+        }
+      }
+    }
     let mut extra_trust_keys = Vec::new();
-    if key.is_none() && !opts.config.allow_unsigned_wasm && specs.iter().any(|s| s.sign_key_path.is_none()) {
+    if !opts.skip_build && !specs.is_empty() && key.is_none() && !opts.config.allow_unsigned_wasm && specs.iter().any(|s| s.sign_key_path.is_none()) {
       let kp = MlDsa65Keypair::generate().map_err(|e| bctx("generate ephemeral dev signing key", e))?;
       extra_trust_keys.push(kp.public_key().clone());
       key = Some(Arc::new(kp.secret_key().clone()));

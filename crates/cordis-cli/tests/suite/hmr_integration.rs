@@ -707,8 +707,9 @@ async fn sse_backpressure_lagged_and_closed() {
   let first = std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)).await.expect("connected frame").expect("ok");
   assert!(String::from_utf8(first.to_vec()).unwrap().contains("event: connected\n"));
 
-  // 2. Overflow the 64-item broadcast channel -> RecvError::Lagged emits FullReload.
-  for i in 0..80 {
+  // 2. Overflow the configured broadcast channel -> RecvError::Lagged emits FullReload.
+  let burst_count = HmrConfig::default().channel_capacity + 16;
+  for i in 0..burst_count {
     hmr.publish_event(ReloadEvent::Custom { event: "burst".into(), payload: i.to_string() });
   }
   let lagged_chunk = tokio::time::timeout(Duration::from_secs(2), std::future::poll_fn(|cx| pinned.as_mut().poll_next_chunk(cx)))

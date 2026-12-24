@@ -6854,7 +6854,7 @@ pub mod worker {
 
         #[cfg(feature = "timer")]
         reg_sync(map, "@cordisjs/timer", |ctx, _| {
-          ctx.provide(Arc::new(cordis_timer::TimerService::for_context(&ctx)))?;
+          ctx.provide(Arc::new(cordis_timer::TimerService))?;
           Ok(EffectOutput::None)
         });
 
@@ -7073,7 +7073,19 @@ pub mod worker {
           manifests.push(manifest);
         }
         if config.wasm_plugins.is_empty() {
-          return Ok((Vec::new(), HashMap::new()));
+          let mut typed_manifests = HashMap::with_capacity(manifests.len());
+          for (idx, mut manifest) in manifests.into_iter().enumerate() {
+            let name = manifest.name.trim();
+            if name.is_empty() {
+              let label = config.wasm_manifests.get(idx).map(String::as_str).unwrap_or("<unnamed>");
+              return Err(StartupError::boot(format!("unnamed --wasm-manifest {label:?} cannot match any cordis.yml plugin without a non-empty `name`")));
+            }
+            if !config.wasm_inject.is_empty() && manifest.signature.is_none() {
+              manifest.inject.extend(config.wasm_inject.iter().map(|s| s.trim()).filter(|s| !s.is_empty()).map(str::to_owned));
+            }
+            typed_manifests.insert(name.to_owned(), manifest);
+          }
+          return Ok((Vec::new(), typed_manifests));
         }
         let mut used = vec![false; manifests.len()];
         let mut matched_indices: Vec<Option<usize>> = vec![None; config.wasm_plugins.len()];
@@ -7267,7 +7279,8 @@ pub mod worker {
           let fs_mount = fs.mount("file:", Arc::new(LocalFs::new())).map_err(StartupError::boot)?;
           ctx.provide(Arc::new(fs.clone())).map_err(StartupError::boot)?;
           ctx.provide_named("std:logger", Arc::new(logger.clone())).map_err(StartupError::boot)?;
-          let fs_scope = crate::wasm_bridges::WasmFsScope::new(fs.clone(), base_url.clone()).map_err(StartupError::boot)?;
+          let wasm_fs = fs.with_intercept(cordis_fs::FsIntercept::allow(base_url.as_str(), cordis_fs::FsPermissionSet::ALL)).map_err(StartupError::boot)?;
+          let fs_scope = crate::wasm_bridges::WasmFsScope::new(wasm_fs, base_url.clone()).map_err(StartupError::boot)?;
           ctx.provide_named(cordis_package_wasm::SERVICE_FS, Arc::new(crate::wasm_bridges::fs_rpc_service(fs_scope))).map_err(StartupError::boot)?;
 
           let bridges = register_wasm_rpc_bridges(&ctx, logger, &config.env_allow, Some(Arc::clone(&env_map)), config.allow_loopback_http).map_err(StartupError::boot)?;
