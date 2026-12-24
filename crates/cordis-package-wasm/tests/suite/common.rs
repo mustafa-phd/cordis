@@ -580,6 +580,16 @@ pub fn compiled_e2e_guest_wasm() -> PathBuf {
   wasm_path
 }
 
+/// Deterministically polls `fut` once on the current task, returning `Some(output)` if ready
+/// or `None` if `Poll::Pending` (with wakers/deadlines already registered).
+pub async fn poll_once<F: std::future::Future + Unpin>(fut: &mut F) -> Option<F::Output> {
+  std::future::poll_fn(|cx| match std::pin::Pin::new(&mut *fut).poll(cx) {
+    std::task::Poll::Ready(v) => std::task::Poll::Ready(Some(v)),
+    std::task::Poll::Pending => std::task::Poll::Ready(None),
+  })
+  .await
+}
+
 /// Deterministically waits until `pred()` returns `true` by pinning `notify.notified()` and
 /// registering the waiter via `enable()` before checking the predicate, preventing lost wakeups.
 pub async fn wait_until<F>(notify: &tokio::sync::Notify, timeout: std::time::Duration, msg: &str, mut pred: F)

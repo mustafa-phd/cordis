@@ -1680,6 +1680,163 @@ async fn timer_bridge_rejects_trailing_bytes_and_oversized_named_timer_name() {
   assert!(svc.call_with_context(&caller, "schedule_named", encode_postcard(&oversized).unwrap()).await.unwrap_err().contains("exceeds maximum allowed"));
 }
 
+#[cfg(feature = "bridge-timer")]
+#[tokio::test(start_paused = true)]
+async fn timer_bridge_native_pause_resume_trigger_and_introspection() {
+  use crate::common;
+  use cordis_package_wasm::WasmRpcCallerContext;
+  use cordis_package_wasm::bridges::timer::timer_rpc_service;
+  use cordis_package_wasm::wire::services::timer::{
+    ActiveTimerCountResponse, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, GetTimerResponse, ListNamedTimersResponse, ListTimersResponse, NamedTimerKind, NamedTimerRequest,
+    NextRunsRequest, NextRunsResponse, PauseNamedTimerResponse, PauseTimerResponse, ResumeNamedTimerResponse, ResumeTimerResponse, ScheduleCronRequest, ScheduleNamedTimerRequest,
+    ScheduleTimerRequest, ScheduleTimerResponse, TimerIdRequest, TriggerTimerResponse, WireTimerKind,
+  };
+  use std::collections::HashSet;
+  use tokio::sync::Notify;
+
+  let root = Context::new();
+  let svc = timer_rpc_service(root.clone());
+  let events = Arc::new(Mutex::new(Vec::<(String, Vec<u8>)>::new()));
+  let ev_notify = Arc::new(Notify::new());
+  let (ev_c, en_c) = (Arc::clone(&events), Arc::clone(&ev_notify));
+  let _sub = root
+    .events()
+    .on::<WasmEvent, _>(
+      move |env| {
+        ev_c.lock().unwrap().push((env.event_name.clone(), env.payload.to_vec()));
+        en_c.notify_waiters();
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  let allowed = Arc::new(HashSet::from(["tick".to_owned(), "cron".to_owned(), "once".to_owned()]));
+  let limits = WasmResourceLimits::default();
+  let plugin_a = WasmRpcCallerContext::for_plugin(1, Arc::clone(&allowed), &limits).with_context(root.clone());
+  let plugin_b = WasmRpcCallerContext::for_plugin(2, Arc::clone(&allowed), &limits).with_context(root.clone());
+  let host = WasmRpcCallerContext::host().with_context(root.clone());
+
+  // 1. Named Interval timer: native pause stops scheduled ticks; trigger fires while paused without unpausing; resume restarts schedule.
+  let iv_resp: ScheduleTimerResponse = rpc_call(
+    &svc,
+    &plugin_a,
+    "schedule_named",
+    &ScheduleNamedTimerRequest { name: "heartbeat".into(), kind: NamedTimerKind::Interval { delay_ms: 100 }, policy: ConflictPolicy::Reject, event_name: "tick".into(), payload: b"iv".to_vec() },
+  )
+  .await
+  .unwrap();
+  assert!(iv_resp.timer_id > 0);
+
+  let info_initial: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  let info_initial = info_initial.info.expect("heartbeat info");
+  assert_eq!((info_initial.timer_id, info_initial.paused, info_initial.run_count, info_initial.skipped_count), (iv_resp.timer_id, false, 0, 0));
+  assert!(info_initial.next_run_utc_ms.is_some());
+
+  let next3: NextRunsResponse = rpc_call(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: iv_resp.timer_id, count: 3 }).await.unwrap();
+  assert_eq!(next3.timestamps_utc_ms.len(), 3);
+  assert!(next3.timestamps_utc_ms[0] < next3.timestamps_utc_ms[1] && next3.timestamps_utc_ms[1] < next3.timestamps_utc_ms[2]);
+
+  // Pause via native cordis-timer handle: advancing 500ms must emit 0 events, next_run becomes None.
+  let paused: PauseNamedTimerResponse = rpc_call(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  assert!(paused.paused);
+  assert!(!rpc_call::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().paused);
+  let info_paused: GetTimerResponse = rpc_call(&svc, &plugin_a, "get", &TimerIdRequest { timer_id: iv_resp.timer_id }).await.unwrap();
+  let info_paused = info_paused.info.expect("timer info while paused");
+  assert_eq!((info_paused.kind, info_paused.active, info_paused.paused, info_paused.next_run_utc_ms, info_paused.runs), (WireTimerKind::Every, true, true, None, 0));
+  assert!(rpc_call::<_, NextRunsResponse>(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: iv_resp.timer_id, count: 3 }).await.unwrap().timestamps_utc_ms.is_empty());
+
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(events.lock().unwrap().is_empty(), "paused interval must not fire on schedule");
+
+  // On-demand trigger_named fires immediately even while paused, without unpausing regular schedule.
+  let trig: TriggerTimerResponse = rpc_call(&svc, &plugin_a, "trigger_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  assert!(trig.triggered);
+  common::wait_until(&ev_notify, Duration::from_secs(2), "triggered named interval event", || events.lock().unwrap().len() == 1).await;
+  assert_eq!(events.lock().unwrap()[0], ("tick".to_owned(), b"iv".to_vec()));
+
+  let info_after_trig: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  let info_after_trig = info_after_trig.info.expect("info after trigger");
+  assert_eq!((info_after_trig.paused, info_after_trig.run_count, info_after_trig.skipped_count), (true, 1, 0));
+  assert!(info_after_trig.last_run_utc_ms.is_some());
+  assert!(info_after_trig.next_run_utc_ms.is_none());
+
+  // Advancing another 300ms while still paused must NOT fire again.
+  tokio::time::advance(Duration::from_millis(300)).await;
+  assert_eq!(events.lock().unwrap().len(), 1);
+
+  // Resume via native handle -> next scheduled tick fires after 100ms.
+  let resumed: ResumeNamedTimerResponse = rpc_call(&svc, &plugin_a, "resume_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  assert!(resumed.resumed);
+  assert!(!rpc_call::<_, ResumeNamedTimerResponse>(&svc, &plugin_a, "resume_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().resumed);
+  tokio::time::advance(Duration::from_millis(100)).await;
+  common::wait_until(&ev_notify, Duration::from_secs(2), "resumed interval tick", || events.lock().unwrap().len() == 2).await;
+  let info_resumed: GetNamedTimerResponse = rpc_call(&svc, &plugin_a, "get_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap();
+  assert_eq!(info_resumed.info.expect("resumed info").run_count, 2);
+
+  // 2. Anonymous one-shot (After) + Cron timers: by-ID pause/resume/trigger/get/list/active_count/next_runs + ownership isolation.
+  let after_resp: ScheduleTimerResponse =
+    rpc_call(&svc, &plugin_a, "schedule", &ScheduleTimerRequest { delay_ms: 200, event_name: "once".into(), payload: b"a1".to_vec(), repeat: false }).await.unwrap();
+  let cron_resp: ScheduleTimerResponse =
+    rpc_call(&svc, &plugin_a, "schedule_cron", &ScheduleCronRequest { expression: "0 * * * * *".into(), utc_offset_secs: 0, event_name: "cron".into(), payload: b"cr".to_vec() }).await.unwrap();
+
+  // Plugin A sees 3 active timers; Plugin B sees 0 and cannot pause/resume/trigger/get/next_runs Plugin A's timers; Host sees all 3.
+  let count_a: ActiveTimerCountResponse = rpc_call(&svc, &plugin_a, "active_count", &()).await.unwrap();
+  let count_b: ActiveTimerCountResponse = rpc_call(&svc, &plugin_b, "active_count", &()).await.unwrap();
+  let count_host: ActiveTimerCountResponse = rpc_call(&svc, &host, "active_count", &()).await.unwrap();
+  assert_eq!((count_a.count, count_b.count, count_host.count), (3, 0, 3));
+
+  let list_a: ListTimersResponse = rpc_call(&svc, &plugin_a, "list", &()).await.unwrap();
+  assert_eq!(list_a.timers.len(), 3);
+  assert_eq!(
+    list_a.timers.iter().map(|t| (t.timer_id, t.kind, t.name.as_deref())).collect::<Vec<_>>(),
+    vec![(iv_resp.timer_id, WireTimerKind::Every, Some("heartbeat")), (after_resp.timer_id, WireTimerKind::After, None), (cron_resp.timer_id, WireTimerKind::Cron, None)]
+  );
+  assert!(rpc_call::<_, ListTimersResponse>(&svc, &plugin_b, "list", &()).await.unwrap().timers.is_empty());
+  assert!(rpc_call::<_, GetTimerResponse>(&svc, &plugin_b, "get", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().info.is_none());
+  assert!(!rpc_call::<_, PauseTimerResponse>(&svc, &plugin_b, "pause", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().paused);
+  assert!(!rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_b, "trigger", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().triggered);
+  assert!(!rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_b, "trigger_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().triggered);
+  assert!(rpc_call::<_, NextRunsResponse>(&svc, &plugin_b, "next_runs", &NextRunsRequest { timer_id: cron_resp.timer_id, count: 3 }).await.unwrap().timestamps_utc_ms.is_empty());
+
+  // Cron next_runs returns 3 ascending timestamps; by-ID pause + trigger fires immediately while paused.
+  let cron_next: NextRunsResponse = rpc_call(&svc, &plugin_a, "next_runs", &NextRunsRequest { timer_id: cron_resp.timer_id, count: 3 }).await.unwrap();
+  assert_eq!(cron_next.timestamps_utc_ms.len(), 3);
+  assert!(cron_next.timestamps_utc_ms[0] < cron_next.timestamps_utc_ms[1] && cron_next.timestamps_utc_ms[1] < cron_next.timestamps_utc_ms[2]);
+  assert!(rpc_call::<_, PauseTimerResponse>(&svc, &plugin_a, "pause", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().paused);
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_a, "trigger", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().triggered);
+  common::wait_until(&ev_notify, Duration::from_secs(2), "triggered cron event", || events.lock().unwrap().iter().any(|(e, p)| e == "cron" && p == b"cr")).await;
+
+  // Anonymous After timer paused via native handle does NOT expire while paused, then fires after resume + remaining delay.
+  assert!(rpc_call::<_, PauseTimerResponse>(&svc, &plugin_a, "pause", &TimerIdRequest { timer_id: after_resp.timer_id }).await.unwrap().paused);
+  tokio::time::advance(Duration::from_millis(500)).await;
+  assert!(!events.lock().unwrap().iter().any(|(e, _)| e == "once"), "paused anonymous After timer must not fire");
+  assert!(rpc_call::<_, ResumeTimerResponse>(&svc, &plugin_a, "resume", &TimerIdRequest { timer_id: after_resp.timer_id }).await.unwrap().resumed);
+  tokio::time::advance(Duration::from_millis(200)).await;
+  common::wait_until(&ev_notify, Duration::from_secs(2), "resumed anonymous After event", || events.lock().unwrap().iter().any(|(e, p)| e == "once" && p == b"a1")).await;
+
+  // 3. Paused named Timeout triggered on demand emits immediately and cleans up its entry.
+  let _named_to: ScheduleTimerResponse = rpc_call(
+    &svc,
+    &plugin_a,
+    "schedule_named",
+    &ScheduleNamedTimerRequest { name: "oneshot-trig".into(), kind: NamedTimerKind::Timeout { delay_ms: 5_000 }, policy: ConflictPolicy::Reject, event_name: "once".into(), payload: b"nt".to_vec() },
+  )
+  .await
+  .unwrap();
+  assert!(rpc_call::<_, PauseNamedTimerResponse>(&svc, &plugin_a, "pause_named", &NamedTimerRequest { name: "oneshot-trig".into() }).await.unwrap().paused);
+  assert!(rpc_call::<_, TriggerTimerResponse>(&svc, &plugin_a, "trigger_named", &NamedTimerRequest { name: "oneshot-trig".into() }).await.unwrap().triggered);
+  common::wait_until(&ev_notify, Duration::from_secs(2), "triggered paused named timeout", || events.lock().unwrap().iter().any(|(e, p)| e == "once" && p == b"nt")).await;
+
+  // Cleanup remaining timers and verify active_count drops to 0.
+  assert!(rpc_call::<_, CancelTimerResponse>(&svc, &plugin_a, "cancel_named", &NamedTimerRequest { name: "heartbeat".into() }).await.unwrap().cancelled);
+  assert!(rpc_call::<_, CancelTimerResponse>(&svc, &plugin_a, "cancel", &TimerIdRequest { timer_id: cron_resp.timer_id }).await.unwrap().cancelled);
+  let named_left: ListNamedTimersResponse = rpc_call(&svc, &plugin_a, "list_named", &()).await.unwrap();
+  assert!(named_left.timers.is_empty());
+  assert_eq!(rpc_call::<_, ActiveTimerCountResponse>(&svc, &plugin_a, "active_count", &()).await.unwrap().count, 0);
+  root.fiber().dispose().await.unwrap();
+}
+
 #[cfg(feature = "bridge-http")]
 #[tokio::test]
 async fn outbound_http_stream_download_cap_and_close_race() {
@@ -1764,7 +1921,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
     let mut buf = vec![0u8; 4096];
     let _ = s.read(&mut buf).await;
     rn.notify_one();
-    rln.notified().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), rln.notified()).await;
     let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone").await;
     let _ = s.shutdown().await;
   });
@@ -1776,7 +1933,7 @@ async fn outbound_http_stream_download_cap_and_close_race() {
   svc2.call_with_context(&host, "stream_write", encode_postcard(&HttpStreamWriteRequest { stream_id: open2.stream_id, chunk: b"payload".to_vec() }).unwrap()).await.unwrap();
   let (sf, hf, sid) = (svc2.clone(), host.clone(), open2.stream_id);
   let finish_task = tokio::spawn(async move { sf.call_with_context(&hf, "stream_finish", encode_postcard(&HttpStreamFinishRequest { stream_id: sid }).unwrap()).await });
-  req_rx.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), req_rx.notified()).await.expect("upload request reached test server");
   assert!(rpc_call::<_, HttpStreamCloseResponse>(&svc2, &host, "stream_close", &HttpStreamCloseRequest { stream_id: sid }).await.unwrap().closed);
   rel_tx.notify_one();
   assert!(finish_task.await.unwrap().is_err());
@@ -2001,7 +2158,7 @@ async fn inbound_streaming_large_body_reject_ownership_duplex_and_limit_e2e() {
           if let Some(tx) = tx_sid.lock().unwrap().take() {
             let _ = tx.send(sid);
           }
-          release_cb.notified().await;
+          let _ = tokio::time::timeout(Duration::from_secs(5), release_cb.notified()).await;
           Ok(Vec::new())
         })
       })),
@@ -2138,7 +2295,7 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
     let srv = server.clone();
     async move { srv.inject(Request::new("GET", "/hold", Headers::new(), None, BodyLimit::default())).await }
   });
-  entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("http template render entered hold host fn");
   assert_eq!(ssr_svc.call_with_context(&caller, "render_template", req_bytes.clone()).await.unwrap_err(), "TEMPLATE_OVERLOADED");
   release.wait();
   let http_resp = http_in_flight.await.unwrap();
@@ -2153,7 +2310,7 @@ async fn ssr_rpc_service_shares_template_service_render_permit_pool_with_http() 
     let payload = req_bytes;
     async move { svc.call_with_context(&c, "render_template", payload).await }
   });
-  entered.notified().await;
+  tokio::time::timeout(Duration::from_secs(5), entered.notified()).await.expect("wasm template render entered hold host fn");
   let overloaded_http = server.inject(Request::new("GET", "/hold", Headers::new(), None, BodyLimit::default())).await;
   assert_eq!(overloaded_http.status, 503);
   release.wait();

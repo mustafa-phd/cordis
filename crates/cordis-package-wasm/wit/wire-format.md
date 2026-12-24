@@ -161,22 +161,32 @@ Fiber-scoped timeouts, intervals, cron schedules, and plugin-scoped named timers
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------- |
 | `schedule`       | `ScheduleTimerRequest { delay_ms: u64, event_name: String, payload: Vec<u8>, repeat: bool }`                                     | `ScheduleTimerResponse { timer_id: u64 }`                 |
 | `cancel`         | `CancelTimerRequest { timer_id: u64 }`                                                                                           | `CancelTimerResponse { cancelled: bool }`                 |
+| `pause`          | `TimerIdRequest { timer_id: u64 }`                                                                                               | `PauseTimerResponse { paused: bool }`                     |
+| `resume`         | `TimerIdRequest { timer_id: u64 }`                                                                                               | `ResumeTimerResponse { resumed: bool }`                   |
+| `trigger`        | `TimerIdRequest { timer_id: u64 }`                                                                                               | `TriggerTimerResponse { triggered: bool }`                |
+| `get`            | `TimerIdRequest { timer_id: u64 }`                                                                                               | `GetTimerResponse { info: Option<TimerInfo> }`            |
+| `list`           | `()` (0 bytes)                                                                                                                   | `ListTimersResponse { timers: Vec<TimerInfo> }`           |
+| `active_count`   | `()` (0 bytes)                                                                                                                   | `ActiveTimerCountResponse { count: u64 }`                 |
+| `next_runs`      | `NextRunsRequest { timer_id: u64, count: u32 }`                                                                                  | `NextRunsResponse { timestamps_utc_ms: Vec<i64> }`        |
 | `schedule_cron`  | `ScheduleCronRequest { expression: String, utc_offset_secs: i32, event_name: String, payload: Vec<u8> }`                         | `ScheduleTimerResponse { timer_id: u64 }`                 |
 | `schedule_named` | `ScheduleNamedTimerRequest { name: String, kind: NamedTimerKind, policy: ConflictPolicy, event_name: String, payload: Vec<u8> }` | `ScheduleTimerResponse { timer_id: u64 }`                 |
 | `cancel_named`   | `NamedTimerRequest { name: String }`                                                                                             | `CancelTimerResponse { cancelled: bool }`                 |
 | `pause_named`    | `NamedTimerRequest { name: String }`                                                                                             | `PauseNamedTimerResponse { paused: bool }`                |
 | `resume_named`   | `NamedTimerRequest { name: String }`                                                                                             | `ResumeNamedTimerResponse { resumed: bool }`              |
+| `trigger_named`  | `NamedTimerRequest { name: String }`                                                                                             | `TriggerTimerResponse { triggered: bool }`                |
 | `get_named`      | `NamedTimerRequest { name: String }`                                                                                             | `GetNamedTimerResponse { info: Option<NamedTimerInfo> }`  |
 | `list_named`     | `()` (0 bytes)                                                                                                                   | `ListNamedTimersResponse { timers: Vec<NamedTimerInfo> }` |
 
 Supporting enums and structs:
 
 - `ConflictPolicy` (enum): `0 = Reject`, `1 = Replace`
+- `WireTimerKind` (enum): `0 = After`, `1 = Every`, `2 = Cron`
 - `NamedTimerKind` (enum):
   - `0 = Timeout { delay_ms: u64 }`
   - `1 = Interval { delay_ms: u64 }`
   - `2 = Cron { expression: String, utc_offset_secs: i32 }`
 - `NamedTimerInfo`: `{ name: String, timer_id: u64, kind: NamedTimerKind, next_run_utc_ms: Option<i64>, paused: bool, last_run_utc_ms: Option<i64>, run_count: u64, skipped_count: u64, running: bool }`
+- `TimerInfo`: `{ timer_id: u64, name: Option<String>, kind: WireTimerKind, active: bool, paused: bool, running: bool, next_run_utc_ms: Option<i64>, previous_run_utc_ms: Option<i64>, runs: u64 }`
 
 ### 3.8 `server` (`SERVICE_SERVER = "server"`)
 

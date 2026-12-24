@@ -493,12 +493,14 @@ pub fn ssr_rpc_service(bridge: SsrBridge) -> WasmRpcService {
             let html = tokio::time::timeout(
               TEMPLATE_RENDER_TIMEOUT,
               tokio::task::spawn_blocking(move || {
-                let _permit = permit;
                 let props = if req.props.is_empty() {
                   HashMap::new()
                 } else {
                   cordis_integrity::codec::decode_postcard_bounded::<HashMap<String, cordis_template::TemplateValue>>(&req.props).map_err(|e| redact_props_decode_err(e).to_owned())?
                 };
+                // `TemplateService::call_with_cancel` acquires its own render permit inside `render_buffered`;
+                // release the async-awaited permit immediately before entering it to avoid self-overload at concurrency 1.
+                drop(permit);
                 cordis_template::TemplateService::call_with_cancel(&svc, cordis_template::TemplateRequest { path: req.template_id, props }, Arc::clone(&cancel))
                   .map(|resp| resp.html)
                   .map_err(|e| e.redacted_message().to_owned())
