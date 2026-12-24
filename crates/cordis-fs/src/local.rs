@@ -320,7 +320,10 @@ mod imp {
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     ops::Deref,
     path::{Component, Path, PathBuf},
-    sync::{Arc, Mutex},
+    sync::{
+      Arc, Mutex,
+      atomic::{AtomicBool, Ordering},
+    },
     time::{SystemTime, UNIX_EPOCH},
   };
   use url::Url;
@@ -1337,7 +1340,28 @@ mod imp {
       (0, 0)
     }
   }
-  fn write_atomic_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, data: &[u8], opts: &TransferOptions) -> FsResult<()> {
+  struct TempFileGuard {
+    parent: CapHandle,
+    temp_name: String,
+    committed: AtomicBool,
+  }
+  impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+      if !self.committed.load(Ordering::Acquire) {
+        let _ = self.parent.remove_file(&self.temp_name);
+      }
+    }
+  }
+  struct GuardedFile {
+    file: std::fs::File,
+    _guard: Arc<TempFileGuard>,
+  }
+  struct AtomicTempTarget {
+    guard: Arc<TempFileGuard>,
+    leaf: OsString,
+    is_conf: bool,
+  }
+  fn open_atomic_temp(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, opts: &TransferOptions) -> FsResult<(GuardedFile, AtomicTempTarget)> {
     let map_miss = |e: FsError| match &opts.if_match {
       Some(exp) if e.code == FsErrorCode::NotFound => mismatch(url, exp, "no entry"),
       _ => e,
@@ -1374,54 +1398,70 @@ mod imp {
       let leaf = dp.file_name().ok_or_else(|| fserr(FsErrorCode::IsADirectory, url, "is a directory"))?.to_os_string();
       (CapHandle::Owned(CapDir::open_ambient_dir(par, ambient_authority()).map_err(|e| map_miss(io_err(e, url, Op::Mut)))?), leaf, false)
     };
-    let (pdir, me) = (&*parent_handle, |e: io::Error, op: Op| if is_conf { map_conf_err(e, url, op) } else { io_err(e, url, op) });
-    let stat_dest = || match pdir.symlink_metadata(&leaf) {
-      Ok(m) => Ok(Some(cap_to_stats(&m))),
-      Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-      Err(e) => Err(me(e, Op::Mut)),
+    let me = |e: io::Error, op: Op| if is_conf { map_conf_err(e, url, op) } else { io_err(e, url, op) };
+    let existing = match parent_handle.symlink_metadata(&leaf) {
+      Ok(m) => Some(cap_to_stats(&m)),
+      Err(e) if e.kind() == ErrorKind::NotFound => None,
+      Err(e) => return Err(me(e, Op::Mut)),
     };
-    let existing = stat_dest()?;
     if let Some(ref exp) = opts.if_match {
       crate::match_version(url, existing.as_ref(), exp, "local")?;
     }
     validate_atomic_target(existing.as_ref(), url, url, opts.exclusive)?;
     let target_mode = opts.mode.or_else(|| existing.as_ref().and_then(|s| s.mode));
     let cap_o = SafeOpenOptions { mode: target_mode, ..SafeOpenOptions::write_create_new() }.to_cap_options(false);
-    let (temp_name, mut f) = (0..ATOMIC_TEMP_ATTEMPTS)
+    let (temp_name, f) = (0..ATOMIC_TEMP_ATTEMPTS)
       .find_map(|a| {
         let name = next_temp_name(&leaf.to_string_lossy());
-        match pdir.open_with(&name, &cap_o) {
+        match parent_handle.open_with(&name, &cap_o) {
           Ok(f) => Some(Ok((name, f.into_std()))),
           Err(e) if e.kind() == ErrorKind::AlreadyExists && a + 1 < ATOMIC_TEMP_ATTEMPTS => None,
           Err(e) => Some(Err(me(e, Op::Mut))),
         }
       })
       .unwrap()?;
-    let commit = (|| -> FsResult<()> {
-      #[cfg(unix)]
-      if let Some(m) = target_mode {
-        f.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| me(e, Op::Mut))?;
-      }
-      flush_file(&mut f, data, opts.sync).map_err(|e| me(e, Op::Mut))?;
-      drop(f);
-      if let Some(ref exp) = opts.if_match {
-        crate::match_version(url, stat_dest()?.as_ref(), exp, "local")?;
-      }
-      if opts.exclusive {
-        pdir.hard_link(&temp_name, pdir, &leaf).map_err(|e| me(e, Op::Mut))?;
-        let _ = pdir.remove_file(&temp_name);
-        return Ok(());
-      }
-      for r in 0..=ATOMIC_RENAME_RETRIES {
-        match pdir.rename(&temp_name, pdir, &leaf) {
-          Ok(()) => return Ok(()),
-          Err(e) if r < ATOMIC_RENAME_RETRIES && classify_io(&e, Op::DirMut) == FsErrorCode::Busy => std::thread::sleep(std::time::Duration::from_millis(rename_retry_delay_ms(r))),
-          Err(e) => return Err(me(e, Op::DirMut)),
+    let guard = Arc::new(TempFileGuard { parent: parent_handle, temp_name, committed: AtomicBool::new(false) });
+    let gf = GuardedFile { file: f, _guard: Arc::clone(&guard) };
+    #[cfg(unix)]
+    if let Some(m) = target_mode {
+      gf.file.set_permissions(std::fs::Permissions::from_mode(m & 0o7777)).map_err(|e| me(e, Op::Mut))?;
+    }
+    Ok((gf, AtomicTempTarget { guard, leaf, is_conf }))
+  }
+  fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: AtomicTempTarget, url: &Url, opts: &TransferOptions) -> FsResult<()> {
+    let me = |e: io::Error, op: Op| if target.is_conf { map_conf_err(e, url, op) } else { io_err(e, url, op) };
+    flush_file(&mut gf.file, tail, opts.sync).map_err(|e| me(e, Op::Mut))?;
+    drop(gf);
+    let pdir = &*target.guard.parent;
+    if let Some(ref exp) = opts.if_match {
+      let current = match pdir.symlink_metadata(&target.leaf) {
+        Ok(m) => Some(cap_to_stats(&m)),
+        Err(e) if e.kind() == ErrorKind::NotFound => None,
+        Err(e) => return Err(me(e, Op::Mut)),
+      };
+      crate::match_version(url, current.as_ref(), exp, "local")?;
+    }
+    if opts.exclusive {
+      pdir.hard_link(&target.guard.temp_name, pdir, &target.leaf).map_err(|e| me(e, Op::Mut))?;
+      let _ = pdir.remove_file(&target.guard.temp_name);
+      target.guard.committed.store(true, Ordering::Release);
+      return Ok(());
+    }
+    for r in 0..=ATOMIC_RENAME_RETRIES {
+      match pdir.rename(&target.guard.temp_name, pdir, &target.leaf) {
+        Ok(()) => {
+          target.guard.committed.store(true, Ordering::Release);
+          return Ok(());
         }
+        Err(e) if r < ATOMIC_RENAME_RETRIES && classify_io(&e, Op::DirMut) == FsErrorCode::Busy => std::thread::sleep(std::time::Duration::from_millis(rename_retry_delay_ms(r))),
+        Err(e) => return Err(me(e, Op::DirMut)),
       }
-      unreachable!()
-    })();
-    commit.inspect_err(|_| _ = pdir.remove_file(&temp_name))
+    }
+    unreachable!()
+  }
+  fn write_atomic_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, url: &Url, data: &[u8], opts: &TransferOptions) -> FsResult<()> {
+    let (gf, target) = open_atomic_temp(path, root, cache, url, opts)?;
+    commit_atomic_temp(gf, data, target, url, opts)
   }
   fn read_chunk_std(sf: &mut std::fs::File, to_read: usize, url: &Url) -> FsResult<Vec<u8>> {
     let mut buf = Vec::with_capacity(to_read);
@@ -1583,8 +1623,41 @@ mod imp {
         assert_file(t, &url)?;
         if opts.atomic {
           validate_write_opts(&opts, &url)?;
-          let (data, u) = (crate::collect_stream(body).await?, url.clone());
-          spawn_fs(&url, move || write_atomic_sync(&p, ctx.primary_root(), Some(&roots), &u, &data, &opts)).await?;
+          if matches!(body.size_hint(), (0, Some(0)) | (1, Some(1))) {
+            let data = if body.size_hint().0 == 0 { Vec::new() } else { body.next().await.transpose()?.unwrap_or_default() };
+            let u = url.clone();
+            spawn_fs(&url, move || write_atomic_sync(&p, ctx.primary_root(), Some(&roots), &u, &data, &opts)).await?;
+            return Ok(WriteResult::default());
+          }
+          let (op_u, o_opts) = (url.clone(), opts.clone());
+          let (gf, target) = spawn_fs(&url, move || open_atomic_temp(&p, ctx.primary_root(), Some(&roots), &op_u, &o_opts)).await?;
+          let (mut gf_opt, mut pending, is_conf) = (Some(gf), Vec::new(), target.is_conf);
+          while let Some(c) = body.next().await {
+            let chunk = c?;
+            if chunk.is_empty() {
+              continue;
+            }
+            let direct = pending.is_empty() && chunk.len() >= CHUNK;
+            if !direct {
+              if pending.is_empty() {
+                pending.reserve(CHUNK.min(chunk.len().max(8192)));
+              }
+              pending.extend_from_slice(&chunk);
+              if pending.len() < CHUNK {
+                continue;
+              }
+            }
+            let (batch, mut gf, u) = (if direct { chunk } else { std::mem::take(&mut pending) }, gf_opt.take().unwrap(), url.clone());
+            let (gf, mut buf) =
+              spawn_fs(&url, move || gf.file.write_all(&batch).map_err(|e| if is_conf { map_conf_err(e, &u, Op::Mut) } else { io_err(e, &u, Op::Mut) }).map(|()| (gf, batch))).await?;
+            if !direct {
+              buf.clear();
+              pending = buf;
+            }
+            gf_opt = Some(gf);
+          }
+          let (gf, u) = (gf_opt.take().unwrap(), url.clone());
+          spawn_fs(&url, move || commit_atomic_temp(gf, &pending, target, &u, &opts)).await?;
           return Ok(WriteResult::default());
         }
         if matches!(body.size_hint(), (0, Some(0)) | (1, Some(1))) {
