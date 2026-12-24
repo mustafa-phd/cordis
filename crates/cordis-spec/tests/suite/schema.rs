@@ -9,34 +9,39 @@ fn s_str() -> SchemaType {
   SchemaType::String { min_len: None, max_len: None, one_of: None }
 }
 
+fn assert_err_contains(res: Result<(), cordis_spec::schema::SchemaError>, needle: &str) {
+  let err = res.expect_err("expected validation failure");
+  assert!(err.message.contains(needle), "expected error containing {needle:?}, got {err}");
+}
+
 #[test]
 fn primitives_numbers_and_integers_validate_and_reject_invalid() {
   assert!(SchemaType::Boolean.validate(&ConfigValue::Bool(true)).is_ok());
-  assert!(SchemaType::Boolean.validate(&ConfigValue::Int(1)).is_err());
-  assert!(SchemaType::Boolean.validate(&ConfigValue::Null).is_err());
+  assert_err_contains(SchemaType::Boolean.validate(&ConfigValue::Int(1)), "expected boolean, got number");
+  assert_err_contains(SchemaType::Boolean.validate(&ConfigValue::Null), "expected boolean, got null");
 
   // Number with bounds, NaN rejection, and integer flag.
   let num = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: false };
   assert!(num.validate(&ConfigValue::Int(5)).is_ok());
   assert!(num.validate(&ConfigValue::Float(9.5)).is_ok());
-  assert!(num.validate(&ConfigValue::Float(-0.1)).is_err());
-  assert!(num.validate(&ConfigValue::Float(10.1)).is_err());
-  assert!(num.validate(&ConfigValue::Float(f64::NAN)).is_err());
-  assert!(num.validate(&ConfigValue::Float(f64::INFINITY)).is_err());
+  assert_err_contains(num.validate(&ConfigValue::Float(-0.1)), "below the minimum");
+  assert_err_contains(num.validate(&ConfigValue::Float(10.1)), "above the maximum");
+  assert_err_contains(num.validate(&ConfigValue::Float(f64::NAN)), "expected finite number");
+  assert_err_contains(num.validate(&ConfigValue::Float(f64::INFINITY)), "expected finite number");
 
   let num_int = SchemaType::Number { min: Some(0.0), max: Some(10.0), integer: true };
   assert!(num_int.validate(&ConfigValue::Int(4)).is_ok());
   assert!(num_int.validate(&ConfigValue::Float(4.0)).is_ok());
-  assert!(num_int.validate(&ConfigValue::Float(4.5)).is_err());
+  assert_err_contains(num_int.validate(&ConfigValue::Float(4.5)), "expected integer");
 
   // Integer exact i64 & f64 boundary handling.
   let int_s = SchemaType::Integer { min: Some(-10), max: Some(10) };
   assert!(int_s.validate(&ConfigValue::Int(-10)).is_ok());
   assert!(int_s.validate(&ConfigValue::Float(10.0)).is_ok());
-  assert!(int_s.validate(&ConfigValue::Float(3.25)).is_err());
-  assert!(int_s.validate(&ConfigValue::Int(11)).is_err());
-  assert!(int_s.validate(&ConfigValue::Float(f64::NAN)).is_err());
-  assert!(int_s.validate(&ConfigValue::Float(9_223_372_036_854_775_808.0)).is_err());
+  assert_err_contains(int_s.validate(&ConfigValue::Float(3.25)), "expected integer");
+  assert_err_contains(int_s.validate(&ConfigValue::Int(11)), "above the maximum");
+  assert_err_contains(int_s.validate(&ConfigValue::Float(f64::NAN)), "expected finite number");
+  assert_err_contains(int_s.validate(&ConfigValue::Float(9_223_372_036_854_775_808.0)), "outside 64-bit signed integer range");
 }
 
 #[test]
@@ -44,20 +49,20 @@ fn string_constraints_small_and_large_one_of() {
   // Unicode scalar count (not UTF-8 byte length).
   let s = SchemaType::String { min_len: Some(2), max_len: Some(4), one_of: None };
   assert!(s.validate(&ConfigValue::String("hé".into())).is_ok());
-  assert!(s.validate(&ConfigValue::String("🚀".into())).is_err());
-  assert!(s.validate(&ConfigValue::String("abcde".into())).is_err());
+  assert_err_contains(s.validate(&ConfigValue::String("🚀".into())), "shorter than 2 chars");
+  assert_err_contains(s.validate(&ConfigValue::String("abcde".into())), "longer than 4 chars");
 
   // Small one_of (linear scan).
   let small = SchemaType::String { min_len: None, max_len: None, one_of: Some(vec!["red".into(), "green".into(), "blue".into()]) };
   assert!(small.validate(&ConfigValue::String("green".into())).is_ok());
-  assert!(small.validate(&ConfigValue::String("yellow".into())).is_err());
+  assert_err_contains(small.validate(&ConfigValue::String("yellow".into())), "value must be one of");
 
   // Large one_of (>= 24 triggers indexed lookup cache).
   let choices: Vec<String> = (0..40).map(|i| format!("opt_{i}")).collect();
   let large = SchemaType::String { min_len: None, max_len: None, one_of: Some(choices) };
   assert!(large.validate(&ConfigValue::String("opt_0".into())).is_ok());
   assert!(large.validate(&ConfigValue::String("opt_39".into())).is_ok());
-  assert!(large.validate(&ConfigValue::String("opt_40".into())).is_err());
+  assert_err_contains(large.validate(&ConfigValue::String("opt_40".into())), "value must be one of");
 }
 
 #[test]
@@ -66,21 +71,21 @@ fn array_bounds_and_unique_items_with_numeric_equivalence_and_large_sets() {
     variants: vec![SchemaType::Number { min: None, max: None, integer: false }, SchemaType::Map { values: Box::new(SchemaType::Number { min: None, max: None, integer: false }) }],
   };
   let arr = SchemaType::array(any_num_or_obj).min_items(1).max_items(4).unique_items(true).build();
-  assert!(arr.validate(&ConfigValue::Array(vec![])).is_err());
-  assert!(arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1); 5])).is_err());
+  assert_err_contains(arr.validate(&ConfigValue::Array(vec![])), "fewer than 1 items");
+  assert_err_contains(arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1); 5])), "more than 4 items");
   // Int(1) == Float(1.0) must be caught as duplicate.
-  assert!(arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.0)])).is_err());
+  assert_err_contains(arr.validate(&ConfigValue::Array(vec![ConfigValue::Int(1), ConfigValue::Float(1.0)])), "duplicate item at index 1");
   // Key-order-independent object duplicates.
   let o1 = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Int(2))]);
   let o2 = ConfigValue::object(vec![("b".into(), ConfigValue::Int(2)), ("a".into(), ConfigValue::Float(1.0))]);
-  assert!(arr.validate(&ConfigValue::Array(vec![o1, o2])).is_err());
+  assert_err_contains(arr.validate(&ConfigValue::Array(vec![o1, o2])), "duplicate item at index 1");
 
   // Large unique array (> 16 triggers hash table path).
   let big_schema = SchemaType::array(SchemaType::Integer { min: None, max: None }).unique_items(true).build();
   let mut items: Vec<ConfigValue> = (0..64).map(ConfigValue::Int).collect();
   assert!(big_schema.validate(&ConfigValue::Array(items.clone())).is_ok());
   items.push(ConfigValue::Float(32.0));
-  assert!(big_schema.validate(&ConfigValue::Array(items)).is_err());
+  assert_err_contains(big_schema.validate(&ConfigValue::Array(items)), "duplicate item at index 64 (matches index 32)");
 }
 
 #[test]
@@ -99,7 +104,7 @@ fn object_strict_lenient_defaults_and_wide_objects() {
 
   // Strict rejects unknown field.
   let extra = ConfigValue::object(vec![("host".into(), ConfigValue::String("localhost".into())), ("extra".into(), ConfigValue::Int(1))]);
-  assert!(schema.validate(&extra).is_err());
+  assert_err_contains(schema.validate(&extra), "unknown field \"extra\"");
 
   // Lenient preserves unknown field.
   let lenient = SchemaType::object().field("host", s_str(), true).lenient().build();
@@ -129,12 +134,14 @@ fn object_strict_lenient_defaults_and_wide_objects() {
 fn map_optional_and_union_with_kind_mask_and_tagged_variants() {
   let map_s = SchemaType::Map { values: Box::new(SchemaType::Integer { min: Some(0), max: None }) };
   assert!(map_s.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("b".into(), ConfigValue::Int(2))])).is_ok());
-  assert!(map_s.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(-1))])).is_err());
+  let map_err = map_s.validate(&ConfigValue::object(vec![("a".into(), ConfigValue::Int(-1))])).unwrap_err();
+  assert_eq!(map_err.path, "$.a");
+  assert!(map_err.message.contains("below the minimum"), "unexpected map error: {map_err}");
 
   let opt_s = SchemaType::Optional { inner: Box::new(SchemaType::Boolean) };
   assert!(opt_s.validate(&ConfigValue::Null).is_ok());
   assert!(opt_s.validate(&ConfigValue::Bool(true)).is_ok());
-  assert!(opt_s.validate(&ConfigValue::Int(0)).is_err());
+  assert_err_contains(opt_s.validate(&ConfigValue::Int(0)), "expected boolean, got number");
 
   // 64-variant tagged union exercises kind-mask prefilter and variant dispatch.
   let variants: Vec<SchemaType> = (0..64)
@@ -149,8 +156,8 @@ fn map_optional_and_union_with_kind_mask_and_tagged_variants() {
 
   let matched = union_s.resolve(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v63".into()))])).unwrap();
   assert_eq!(matched.get("val"), Some(&ConfigValue::Int(63)));
-  assert!(union_s.validate(&ConfigValue::String("wrong-kind".into())).is_err());
-  assert!(union_s.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v999".into()))])).is_err());
+  assert_err_contains(union_s.validate(&ConfigValue::String("wrong-kind".into())), "no union variant matched a string");
+  assert_err_contains(union_s.validate(&ConfigValue::object(vec![("kind".into(), ConfigValue::String("v999".into()))])), "no union variant matched a object");
 }
 
 #[test]
@@ -242,7 +249,7 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   // one_of preserves variant order in validation and JSON Schema emission.
   let mode = SchemaType::one_of(["fast", "balanced", "strict"]);
   assert!(mode.validate(&ConfigValue::String("balanced".into())).is_ok());
-  assert!(mode.validate(&ConfigValue::String("unknown".into())).is_err());
+  assert_err_contains(mode.validate(&ConfigValue::String("unknown".into())), "value must be one of");
   let mode_js = mode.to_json_schema(None, None);
   assert_eq!(mode_js.get("enum"), Some(&ConfigValue::Array(vec![ConfigValue::String("fast".into()), ConfigValue::String("balanced".into()), ConfigValue::String("strict".into())])));
 
@@ -250,11 +257,11 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   let int_closed = SchemaType::integer_range(Some(1), Some(10));
   assert!(int_closed.validate(&ConfigValue::Int(1)).is_ok());
   assert!(int_closed.validate(&ConfigValue::Int(10)).is_ok());
-  assert!(int_closed.validate(&ConfigValue::Int(0)).is_err());
-  assert!(int_closed.validate(&ConfigValue::Int(11)).is_err());
+  assert_err_contains(int_closed.validate(&ConfigValue::Int(0)), "below the minimum");
+  assert_err_contains(int_closed.validate(&ConfigValue::Int(11)), "above the maximum");
   let int_lower = SchemaType::integer_range(Some(0), None);
   assert!(int_lower.validate(&ConfigValue::Int(i64::MAX)).is_ok());
-  assert!(int_lower.validate(&ConfigValue::Int(-1)).is_err());
+  assert_err_contains(int_lower.validate(&ConfigValue::Int(-1)), "below the minimum");
   let int_lower_js = int_lower.to_json_schema(None, None);
   assert_eq!(int_lower_js.get("minimum"), Some(&ConfigValue::Int(0)));
   assert_eq!(int_lower_js.get("maximum"), None);
@@ -262,7 +269,7 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   let num_upper = SchemaType::number_range(None, Some(1.5));
   assert!(num_upper.validate(&ConfigValue::Float(-100.25)).is_ok());
   assert!(num_upper.validate(&ConfigValue::Float(1.5)).is_ok());
-  assert!(num_upper.validate(&ConfigValue::Float(1.51)).is_err());
+  assert_err_contains(num_upper.validate(&ConfigValue::Float(1.51)), "above the maximum");
   let num_upper_js = num_upper.to_json_schema(None, None);
   assert_eq!(num_upper_js.get("minimum"), None);
   assert_eq!(num_upper_js.get("maximum"), Some(&ConfigValue::Float(1.5)));
@@ -273,7 +280,7 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   assert_eq!(opt_a, opt_b);
   assert!(opt_b.validate(&ConfigValue::Null).is_ok());
   assert!(opt_b.validate(&ConfigValue::Bool(false)).is_ok());
-  assert!(opt_b.validate(&ConfigValue::Int(1)).is_err());
+  assert_err_contains(opt_b.validate(&ConfigValue::Int(1)), "expected boolean, got number");
 
   // map, array, union, required_field, optional_field + chained with_default / with_description.
   let schema = SchemaType::object()
@@ -305,7 +312,7 @@ fn concise_schema_builders_field_description_and_object_helpers() {
   assert_eq!(resolved.get("mode"), Some(&ConfigValue::String("balanced".into())));
 
   // Missing required field fails.
-  assert!(schema.validate(&ConfigValue::object(vec![])).is_err());
+  assert_err_contains(schema.validate(&ConfigValue::object(vec![])), "missing required field \"name\"");
 
   // JSON Schema reflects required_field, optional_field, defaults, descriptions, map, and union.
   let js = schema.to_json_schema(Some("Demo"), None);

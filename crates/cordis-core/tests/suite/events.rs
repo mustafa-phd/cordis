@@ -122,10 +122,12 @@ fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
 
   // Cross-root emit_with must fail.
   let other_root = Context::new();
-  assert!(root.emit_with::<Ping>(&other_root, &3).is_err());
+  assert!(matches!(root.emit_with::<Ping>(&other_root, &3), Err(CoreError::Custom(m)) if m.contains("different root")));
 
   // Type mismatch on same event name returns error (and does not panic).
-  assert!(root.emit::<PingMismatch>(&"bad".to_owned()).is_err());
+  let mismatch = root.emit::<PingMismatch>(&"bad".to_owned()).unwrap_err();
+  assert_eq!(mismatch.event, PingMismatch::NAME);
+  assert!(mismatch.errors.iter().any(|e| e.contains("payload type mismatch")), "unexpected mismatch errors: {:?}", mismatch.errors);
 
   // Listener error + panic are both isolated into AggregateError; remaining listeners still run.
   let ran_after = Arc::new(AtomicUsize::new(0));
@@ -143,6 +145,8 @@ fn sync_events_ordering_once_scopes_disposal_and_error_isolation() {
     .unwrap();
   let agg = root.emit::<Ping>(&9).unwrap_err();
   assert_eq!(agg.errors.len(), 2);
+  assert!(agg.errors[0].contains("err1"), "unexpected error[0]: {}", agg.errors[0]);
+  assert!(agg.errors[1].contains("boom-listener"), "unexpected error[1]: {}", agg.errors[1]);
   assert_eq!(ran_after.load(Ordering::SeqCst), 1);
 }
 
@@ -267,7 +271,7 @@ async fn async_emit_parallel_bail_cascade_and_wait_for() {
   let ac = AbortController::new();
   let aborted_waiter = ctx.wait_for_async::<AsyncEv>(EventOptions::default(), Some(ac.signal()));
   ac.abort();
-  assert!(aborted_waiter.await.is_err());
+  assert_eq!(aborted_waiter.await, Err(CoreError::Aborted));
 
   // Listener cleanup: after disposing all listeners on a fresh root, count drops to 0.
   let clean_root = Context::new();
@@ -445,7 +449,7 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
   assert!(entered_rx.recv().await.is_some());
   tokio::task::yield_now().await;
   assert_eq!(in_flight.load(Ordering::SeqCst), 2);
-  assert!(entered_rx.try_recv().is_err(), "concurrency bound of 2 exceeded");
+  assert_eq!(entered_rx.try_recv(), Err(tokio::sync::mpsc::error::TryRecvError::Empty), "concurrency bound of 2 exceeded");
 
   gate.open();
   let err = emit_task.await.unwrap().unwrap_err();
@@ -464,5 +468,5 @@ async fn emit_async_parallel_with_child_scope_bounded_concurrency_and_aggregate_
 
   // Cross-root emit_async_parallel_with must fail.
   let other_root = Context::new();
-  assert!(matches!(root.emit_async_parallel_with::<MacroAsync>(&other_root, Arc::new(1), 2).await, Err(CoreError::Custom(_))));
+  assert!(matches!(root.emit_async_parallel_with::<MacroAsync>(&other_root, Arc::new(1), 2).await, Err(CoreError::Custom(m)) if m.contains("different root")));
 }

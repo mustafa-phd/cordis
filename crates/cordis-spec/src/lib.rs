@@ -269,9 +269,6 @@ impl ConfigObject {
   pub fn with_capacity(cap: usize) -> Self {
     Self { entries: Vec::with_capacity(cap), index: (cap > OBJECT_INDEX_THRESHOLD).then(|| KeyIndex::with_capacity(cap)) }
   }
-  pub fn into_entries(self) -> Vec<(String, ConfigValue)> {
-    self.entries
-  }
   pub fn as_slice(&self) -> &[(String, ConfigValue)] {
     &self.entries
   }

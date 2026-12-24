@@ -247,8 +247,10 @@ fn untagged_config_value_strict_keys_u64_depth_and_forged_size_hints() {
   assert_eq!(lenient.get(""), Some(&ConfigValue::Int(3)));
 
   // Strict mode rejects duplicate keys and empty keys.
-  assert!(UntaggedConfigValue::<true>::deserialize(MapDe(vec![("a".into(), 1), ("a".into(), 2)], None)).is_err());
-  assert!(UntaggedConfigValue::<true>::deserialize(MapDe(vec![("".into(), 1)], None)).is_err());
+  let dup_err = UntaggedConfigValue::<true>::deserialize(MapDe(vec![("a".into(), 1), ("a".into(), 2)], None)).unwrap_err();
+  assert!(dup_err.0.contains("duplicate config field `a`"), "unexpected error: {}", dup_err.0);
+  let empty_err = UntaggedConfigValue::<true>::deserialize(MapDe(vec![("".into(), 1)], None)).unwrap_err();
+  assert!(empty_err.0.contains("empty config field key"), "unexpected error: {}", empty_err.0);
 
   // Forged huge size_hint (usize::MAX) must be capped and must not OOM.
   let map_forged = UntaggedConfigValue::<false>::deserialize(MapDe(vec![("ok".into(), 7)], Some(usize::MAX))).unwrap().0;
@@ -264,7 +266,8 @@ fn untagged_config_value_strict_keys_u64_depth_and_forged_size_hints() {
 
   // Depth limit (128): 128 succeeds, 129 fails.
   assert!(UntaggedConfigValue::<false>::deserialize(DeepSeqDe(128, None)).is_ok());
-  assert!(UntaggedConfigValue::<false>::deserialize(DeepSeqDe(129, None)).is_err());
+  let depth_err = UntaggedConfigValue::<false>::deserialize(DeepSeqDe(129, None)).unwrap_err();
+  assert!(depth_err.0.contains("nesting depth exceeded"), "unexpected error: {}", depth_err.0);
 }
 
 fn decode_strict<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, postcard::Error> {
@@ -331,11 +334,11 @@ fn postcard_depth_limit_enforced_for_config_value_and_schema() {
   assert!(decode_strict::<ConfigValue>(&ok_bytes).is_ok());
 
   let v_deep = ConfigValue::Array(vec![v_ok]);
-  assert!(postcard::to_allocvec(&v_deep).is_err());
+  assert_eq!(postcard::to_allocvec(&v_deep), Err(postcard::Error::SerdeSerCustom));
   // Manually prepend one more Array(len=1) frame (discriminant 5, len 1) to test deserialize guard.
   let mut forged_v_deep = vec![5, 1];
   forged_v_deep.extend_from_slice(&ok_bytes);
-  assert!(decode_strict::<ConfigValue>(&forged_v_deep).is_err());
+  assert_eq!(decode_strict::<ConfigValue>(&forged_v_deep), Err(postcard::Error::SerdeDeCustom));
 
   // SchemaType at depth 128 roundtrips; depth 129 fails serialize and forged deep wire bytes fail deserialize.
   let mut s_ok = SchemaType::Boolean;
@@ -346,24 +349,229 @@ fn postcard_depth_limit_enforced_for_config_value_and_schema() {
   assert!(decode_strict::<SchemaType>(&s_ok_bytes).is_ok());
 
   let s_deep = SchemaType::Optional { inner: Box::new(s_ok) };
-  assert!(postcard::to_allocvec(&s_deep).is_err());
+  assert_eq!(postcard::to_allocvec(&s_deep), Err(postcard::Error::SerdeSerCustom));
   // Manually prepend one more Optional frame (discriminant 6) to test deserialize guard.
   let mut forged_s_deep = vec![6];
   forged_s_deep.extend_from_slice(&s_ok_bytes);
-  assert!(decode_strict::<SchemaType>(&forged_s_deep).is_err());
+  assert_eq!(decode_strict::<SchemaType>(&forged_s_deep), Err(postcard::Error::SerdeDeCustom));
+}
+
+#[derive(Debug, PartialEq)]
+enum SerNode {
+  Null,
+  Bool(bool),
+  I64(i64),
+  F64(f64),
+  Str(String),
+  Seq(Vec<SerNode>),
+  Map(Vec<(String, SerNode)>),
+  Struct(&'static str, Vec<(&'static str, SerNode)>),
+  Variant(&'static str, Box<SerNode>),
+}
+
+impl serde::ser::Error for TestDeErr {
+  fn custom<T: fmt::Display>(msg: T) -> Self {
+    Self(msg.to_string())
+  }
+}
+
+struct HumanSer;
+struct HumanSeq(Vec<SerNode>);
+struct HumanMap(Vec<(String, SerNode)>, Option<String>);
+struct HumanStruct(&'static str, Vec<(&'static str, SerNode)>);
+struct HumanStructVariant(&'static str, Vec<(&'static str, SerNode)>);
+
+impl serde::ser::SerializeSeq for HumanSeq {
+  type Ok = SerNode;
+  type Error = TestDeErr;
+  fn serialize_element<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), TestDeErr> {
+    self.0.push(value.serialize(HumanSer)?);
+    Ok(())
+  }
+  fn end(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Seq(self.0))
+  }
+}
+
+impl serde::ser::SerializeMap for HumanMap {
+  type Ok = SerNode;
+  type Error = TestDeErr;
+  fn serialize_key<T: ?Sized + Serialize>(&mut self, key: &T) -> Result<(), TestDeErr> {
+    match key.serialize(HumanSer)? {
+      SerNode::Str(s) => {
+        self.1 = Some(s);
+        Ok(())
+      }
+      other => Err(TestDeErr(format!("expected string map key, got {other:?}"))),
+    }
+  }
+  fn serialize_value<T: ?Sized + Serialize>(&mut self, value: &T) -> Result<(), TestDeErr> {
+    let k = self.1.take().unwrap();
+    self.0.push((k, value.serialize(HumanSer)?));
+    Ok(())
+  }
+  fn end(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Map(self.0))
+  }
+}
+
+impl serde::ser::SerializeStruct for HumanStruct {
+  type Ok = SerNode;
+  type Error = TestDeErr;
+  fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), TestDeErr> {
+    self.1.push((key, value.serialize(HumanSer)?));
+    Ok(())
+  }
+  fn end(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Struct(self.0, self.1))
+  }
+}
+
+impl serde::ser::SerializeStructVariant for HumanStructVariant {
+  type Ok = SerNode;
+  type Error = TestDeErr;
+  fn serialize_field<T: ?Sized + Serialize>(&mut self, key: &'static str, value: &T) -> Result<(), TestDeErr> {
+    self.1.push((key, value.serialize(HumanSer)?));
+    Ok(())
+  }
+  fn end(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Variant(self.0, Box::new(SerNode::Struct(self.0, self.1))))
+  }
+}
+
+impl serde::Serializer for HumanSer {
+  type Ok = SerNode;
+  type Error = TestDeErr;
+  type SerializeSeq = HumanSeq;
+  type SerializeTuple = serde::ser::Impossible<SerNode, TestDeErr>;
+  type SerializeTupleStruct = serde::ser::Impossible<SerNode, TestDeErr>;
+  type SerializeTupleVariant = serde::ser::Impossible<SerNode, TestDeErr>;
+  type SerializeMap = HumanMap;
+  type SerializeStruct = HumanStruct;
+  type SerializeStructVariant = HumanStructVariant;
+
+  fn is_human_readable(&self) -> bool {
+    true
+  }
+  fn serialize_bool(self, v: bool) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Bool(v))
+  }
+  fn serialize_i8(self, v: i8) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_i16(self, v: i16) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_i32(self, v: i32) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_i64(self, v: i64) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(v))
+  }
+  fn serialize_u8(self, v: u8) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_u16(self, v: u16) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_u32(self, v: u32) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::I64(i64::from(v)))
+  }
+  fn serialize_u64(self, v: u64) -> Result<SerNode, TestDeErr> {
+    i64::try_from(v).map(SerNode::I64).map_err(|_| TestDeErr("u64 overflow".into()))
+  }
+  fn serialize_f32(self, v: f32) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::F64(f64::from(v)))
+  }
+  fn serialize_f64(self, v: f64) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::F64(v))
+  }
+  fn serialize_char(self, v: char) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Str(v.to_string()))
+  }
+  fn serialize_str(self, v: &str) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Str(v.to_owned()))
+  }
+  fn serialize_bytes(self, _: &[u8]) -> Result<SerNode, TestDeErr> {
+    Err(TestDeErr("bytes unsupported".into()))
+  }
+  fn serialize_none(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Null)
+  }
+  fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<SerNode, TestDeErr> {
+    value.serialize(self)
+  }
+  fn serialize_unit(self) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Null)
+  }
+  fn serialize_unit_struct(self, _: &'static str) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Null)
+  }
+  fn serialize_unit_variant(self, _: &'static str, _: u32, variant: &'static str) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Variant(variant, Box::new(SerNode::Null)))
+  }
+  fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
+    value.serialize(self)
+  }
+  fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, variant: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
+    Ok(SerNode::Variant(variant, Box::new(value.serialize(self)?)))
+  }
+  fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, TestDeErr> {
+    Ok(HumanSeq(Vec::new()))
+  }
+  fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, TestDeErr> {
+    Err(TestDeErr("tuple unsupported".into()))
+  }
+  fn serialize_tuple_struct(self, _: &'static str, _: usize) -> Result<Self::SerializeTupleStruct, TestDeErr> {
+    Err(TestDeErr("tuple_struct unsupported".into()))
+  }
+  fn serialize_tuple_variant(self, _: &'static str, _: u32, _: &'static str, _: usize) -> Result<Self::SerializeTupleVariant, TestDeErr> {
+    Err(TestDeErr("tuple_variant unsupported".into()))
+  }
+  fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, TestDeErr> {
+    Ok(HumanMap(Vec::new(), None))
+  }
+  fn serialize_struct(self, name: &'static str, _: usize) -> Result<Self::SerializeStruct, TestDeErr> {
+    Ok(HumanStruct(name, Vec::new()))
+  }
+  fn serialize_struct_variant(self, _: &'static str, _: u32, variant: &'static str, _: usize) -> Result<Self::SerializeStructVariant, TestDeErr> {
+    Ok(HumanStructVariant(variant, Vec::new()))
+  }
 }
 
 #[test]
-fn human_readable_serializer_uses_untagged_format_for_field_default() {
-  // Verify UntaggedConfigValueRef serialize path works cleanly through serde::Serialize.
-  let v = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1))]);
-  let bytes = postcard::to_allocvec(&v.as_untagged()).unwrap();
-  assert!(!bytes.is_empty());
+fn human_readable_serializer_omits_none_field_metadata_and_emits_untagged_values() {
+  // UntaggedConfigValueRef emits raw map/primitives and normalizes non-finite floats to null.
+  let v = ConfigValue::object(vec![("a".into(), ConfigValue::Int(1)), ("nan".into(), ConfigValue::Float(f64::NAN))]);
+  let serialized = v.as_untagged().serialize(HumanSer).unwrap();
+  assert_eq!(serialized, SerNode::Map(vec![("a".into(), SerNode::I64(1)), ("nan".into(), SerNode::Null)]));
 
-  // Also ensure Field::serialize succeeds for both binary (postcard) and derived wrappers.
+  // Human-readable Field serialization omits None `default`/`description` and includes Some fields.
+  let bare = Field::new(SchemaType::Boolean, true);
+  let bare_node = bare.serialize(HumanSer).unwrap();
+  assert_eq!(bare_node, SerNode::Struct("Field", vec![("schema", SerNode::Variant("Boolean", Box::new(SerNode::Null))), ("required", SerNode::Bool(true))]));
+
+  let rich = Field::new(SchemaType::Integer { min: Some(0), max: None }, true).with_default(ConfigValue::Int(5)).with_description("count");
+  let rich_node = rich.serialize(HumanSer).unwrap();
+  assert_eq!(
+    rich_node,
+    SerNode::Struct(
+      "Field",
+      vec![
+        ("schema", SerNode::Variant("Integer", Box::new(SerNode::Struct("Integer", vec![("min", SerNode::I64(0)), ("max", SerNode::Null)])))),
+        ("required", SerNode::Bool(true)),
+        ("default", SerNode::Variant("Int", Box::new(SerNode::I64(5)))),
+        ("description", SerNode::Str("count".into())),
+      ]
+    )
+  );
+
+  // Non-human-readable (postcard) still emits all positional fields for both None and Some.
   #[derive(Serialize, Deserialize, PartialEq, Debug)]
   struct Wrap(Field);
-  let w = Wrap(Field::new(SchemaType::Integer { min: Some(0), max: None }, true).with_default(ConfigValue::Int(5)));
-  let wb = postcard::to_allocvec(&w).unwrap();
-  assert_eq!(decode_strict::<Wrap>(&wb).unwrap(), w);
+  for f in [bare, rich] {
+    let w = Wrap(f);
+    let wb = postcard::to_allocvec(&w).unwrap();
+    assert_eq!(decode_strict::<Wrap>(&wb).unwrap(), w);
+  }
 }
