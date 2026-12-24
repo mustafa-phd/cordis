@@ -14,7 +14,7 @@ use crate::{
   error::{denied, ensure, fserr, inv_path, not_sup},
   path::{
     ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, append_encoded_segments, assert_location, ensure_trailing_slash, is_dir_url, is_hierarchical, is_trailing_dir, next_temp_id, normalize_prefix,
-    rename_retry_delay_ms, resolve_path, split_parent_leaf, strip_to_dir, temporary_url,
+    rename_retry_delay_ms, resolve_path, split_parent_leaf, strip_to_dir, strip_trailing_slash, temporary_url,
   },
 };
 use cordis_core::{
@@ -388,14 +388,28 @@ impl Fs {
     let (sm, dm) = self.route_pair(&from, FsPermissionSet::WRITE, &to, FsPermissionSet::WRITE, "rename")?;
     if sm.id != dm.id {
       self.check_policy(&from, FsPermissionSet::READ, "rename")?;
-      let is_dir = sm.provider.supported_ops().stat && self.lstat(&from).await?.entry_type == EntryType::Directory;
-      let cleanup = self.target_is_absent(&dm, &to, "rename").await;
-      let res = async {
-        self.copy_tree(from.clone(), to.clone(), CopyOptions::default()).await?;
-        self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await
+      let src_type = if sm.provider.supported_ops().stat { Some(self.lstat(&strip_trailing_slash(&from)).await?.entry_type) } else { None };
+      let is_dir = src_type == Some(EntryType::Directory);
+      ensure(!((is_trailing_dir(&from) || is_trailing_dir(&to)) && src_type.is_some_and(|et| et != EntryType::Directory)), || {
+        fserr(FsErrorCode::NotADirectory, if is_trailing_dir(&from) { &from } else { &to }, "expected dir")
+      })?;
+      if is_dir {
+        ensure(!Self::is_same_or_descendant(&from, &to), || inv_path(&to, format!("cannot rename {from} into {to}")))?;
+        if sm.provider.supported_ops().realpath || dm.provider.supported_ops().realpath {
+          let (sc, dc) = (self.resolve_for_containment(&from).await, self.resolve_for_containment(&to).await);
+          ensure(!Self::is_same_or_descendant(&sc, &dc), || inv_path(&to, format!("cannot rename {from} into {to}")))?;
+        }
       }
-      .await;
-      if res.is_err() && cleanup {
+      let target_absent = !is_dir && self.target_is_absent(&dm, &to, "rename").await;
+      let (copy_res, created_dir) = self.copy_tree_tracked(from.clone(), to.clone(), CopyOptions::default()).await;
+      if let Err(err) = copy_res {
+        if created_dir {
+          let _ = self.remove_with(&to, RemoveOptions { recursive: true, force: true }).await;
+        }
+        return Err(err);
+      }
+      let res = self.remove_with(&from, RemoveOptions { recursive: is_dir, force: false }).await;
+      if res.is_err() && (created_dir || target_absent) {
         let _ = self.remove_with(&to, RemoveOptions { recursive: is_dir, force: true }).await;
       }
       return res;

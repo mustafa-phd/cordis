@@ -3,8 +3,8 @@ use super::{
   confinement::{ConfinedRoot, RootCache, Target, resolve_realpath_sync},
   io_util::{Op, assert_file, denied, io_err, ms_to_system_time, not_dir, to_entry, to_entry_owned, to_path, to_version},
   ops::{
-    CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync, rename_sync,
-    resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
+    CHUNK, READ_BATCH_CHUNKS, READDIR_BATCH, batched_stream, copy_sync, ensure_dir_stats, hard_link_sync, mkdir_sync, open_for_write, open_local, read_chunk_std, read_dir_batch, read_link_sync,
+    rename_sync, resolve_and_stat_with_root, spawn_fs, stat_sync, stream_write_chunks, symlink_sync, unlink_if_inode,
   },
   safe_open::SafeOpenOptions,
   watcher::watch_path,
@@ -238,8 +238,9 @@ impl FsProvider for LocalFs {
   fn remove(&self, url: Url, recursive: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
     self.run(url, ctx, false, move |e, t, ctx, r, u| {
       let mut target = Target::open(&e, ctx.primary_root(), Some(&r), &u, Op::DirMut, true, false)?;
-      let is_dir = target.retry_io(false, false, &u, false, |tg| tg.stat_raw(false))?.map_err(|er| target.map_err(er, &u, Op::DirMut))?.entry_type == EntryType::Directory;
-      target.require_dir_if(t, &u, Op::DirMut)?;
+      let st = target.retry_io(false, false, &u, false, |tg| tg.stat_raw(false))?.map_err(|er| target.map_err(er, &u, Op::DirMut))?;
+      ensure_dir_stats(&st, t, &u)?;
+      let is_dir = st.entry_type == EntryType::Directory;
       target.retry_io(false, false, &u, false, |tg| tg.remove(is_dir, recursive))?.map_err(|er| target.map_err(er, &u, Op::DirMut))?;
       if let Some(rp) = ctx.primary_root()
         && e == rp

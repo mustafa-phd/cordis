@@ -135,7 +135,11 @@ impl Worker {
     if map_event_kind(&ev.kind).is_none() {
       return true;
     }
-    let _ = self.conf.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok());
+    if let Some(cs) = self.conf.as_mut()
+      && cs.refresh(w.url()).is_err()
+    {
+      return true;
+    }
     let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
     for (idx, p) in ev.paths.into_iter().enumerate() {
       if self.stop.load(Ordering::Acquire) {

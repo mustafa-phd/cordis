@@ -1,6 +1,6 @@
 use super::{
   confinement::{CapHandle, ConfinedRoot, RootCache, clean_rel, resolve_realpath_sync},
-  io_util::{Op, cap_to_stats, classify_io, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
+  io_util::{Op, cap_to_stats, classify_io, denied, err_for, io_err, is_dir_err, mismatch, not_dir, to_path},
   ops::resolve_symlink_parent,
   safe_open::SafeOpenOptions,
 };
@@ -10,6 +10,8 @@ use crate::{
   error::{ensure, fserr},
   path::{ATOMIC_RENAME_RETRIES, ATOMIC_TEMP_ATTEMPTS, next_temp_name, rename_retry_delay_ms},
 };
+#[cfg(unix)]
+use cap_std::fs::MetadataExt as CapMetadataExt;
 use cap_std::{ambient_authority, fs::Dir as CapDir};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -128,6 +130,13 @@ pub(super) fn commit_atomic_temp(mut gf: GuardedFile, tail: &[u8], target: Atomi
   flush_file(&mut gf.file, tail, opts.sync).map_err(|e| err_for(target.is_conf, e, url, Op::Mut))?;
   drop(gf);
   let pdir = &*target.guard.parent;
+  if target.is_conf {
+    if let CapHandle::Cached(ref vd) = target.guard.parent {
+      ensure(vd.is_still_valid(), || denied(url, "confinement root changed"))?;
+    }
+    #[cfg(unix)]
+    ensure(pdir.dir_metadata().is_ok_and(|m| m.nlink() > 0), || denied(url, "confinement root unlinked"))?;
+  }
   if let Some(ref exp) = opts.if_match {
     match_version(url, stat_leaf_opt(pdir, &target.leaf, target.is_conf, url)?.as_ref(), exp, "local")?;
   }

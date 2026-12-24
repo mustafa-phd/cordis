@@ -604,3 +604,74 @@ async fn local_confined_deep_nested_ops_and_symlink_containment() {
     assert_eq!(std::fs::read_to_string(&secret).unwrap(), "classified");
   }
 }
+
+#[tokio::test]
+async fn cached_confinement_root_detects_unlink_swap_and_symlink_replacement() {
+  let parent = TestDir::new("conf-root-lifecycle");
+  let outside = TestDir::new("conf-root-outside");
+  outside.write("secret.txt", "outside-secret");
+  let root_path = parent.mkdir("root");
+  let root_url = parent.url("root/");
+  let fs = confined_local_fs(&root_url, FsPermissionSet::ALL);
+
+  // Warm the confinement root cache.
+  fs.write_file(parent.url("root/a.txt"), "v1").await.unwrap();
+  assert_eq!(fs.read_text(parent.url("root/a.txt")).await.unwrap(), "v1");
+
+  // 1. Unlinked root: writes and reads must fail with NotFound rather than silently using the unlinked fd.
+  std::fs::remove_dir_all(&root_path).unwrap();
+  assert_eq!(fs.write_file(parent.url("root/b.txt"), "ghost").await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(fs.read_text(parent.url("root/a.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
+
+  // 2. Swapped root: recreate root, warm cache, then swap directory with a fresh directory at the same path.
+  std::fs::create_dir(&root_path).unwrap();
+  fs.write_file(parent.url("root/old.txt"), "old-data").await.unwrap();
+  let old_moved = parent.join("root_old");
+  std::fs::rename(&root_path, &old_moved).unwrap();
+  std::fs::create_dir(&root_path).unwrap();
+
+  assert_eq!(fs.read_text(parent.url("root/old.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
+  fs.write_file(parent.url("root/new.txt"), "new-data").await.unwrap();
+  assert_eq!(std::fs::read_to_string(root_path.join("new.txt")).unwrap(), "new-data");
+  assert!(!old_moved.join("new.txt").exists(), "write must target the new root, not the old moved directory");
+
+  // 3. Symlink-replaced root: replace cached root with a symlink to outside directory.
+  #[cfg(unix)]
+  {
+    std::fs::remove_dir_all(&root_path).unwrap();
+    std::os::unix::fs::symlink(outside.path(), &root_path).unwrap();
+    assert_eq!(fs.read_text(parent.url("root/secret.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.write_file(parent.url("root/pwn.txt"), "bad").await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(fs.write_file_with(parent.url("root/pwn_atomic.txt"), "bad", WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert!(!outside.join("pwn.txt").exists());
+    assert!(!outside.join("pwn_atomic.txt").exists());
+  }
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn local_trailing_slash_symlink_remove_and_rename_do_not_mutate_target() {
+  let root = TestDir::new("trail-sym-local");
+  root.write("real_dir/keep.txt", "precious");
+  root.symlink(root.join("real_dir"), "abs_link");
+  root.mkdir("sub");
+  root.symlink("../real_dir", "sub/rel_link");
+
+  for fs in [local_fs(), confined_local_fs(&root.url(""), FsPermissionSet::ALL)] {
+    for link in ["abs_link", "sub/rel_link"] {
+      let link_slash = root.url(&format!("{link}/"));
+      let link_plain = root.url(link);
+      let moved = root.url("moved");
+      let moved_slash = root.url("moved/");
+
+      assert_eq!(fs.remove(link_slash.clone()).await.unwrap_err().code, FsErrorCode::NotADirectory);
+      assert_eq!(fs.remove_all(link_slash.clone()).await.unwrap_err().code, FsErrorCode::NotADirectory);
+      assert_eq!(fs.rename(link_slash, moved.clone()).await.unwrap_err().code, FsErrorCode::NotADirectory);
+      assert_eq!(fs.rename(link_plain, moved_slash).await.unwrap_err().code, FsErrorCode::NotADirectory);
+
+      assert!(std::fs::symlink_metadata(root.join(link)).unwrap().file_type().is_symlink());
+      assert_eq!(std::fs::read_to_string(root.join("real_dir/keep.txt")).unwrap(), "precious");
+      assert!(!root.join("moved").exists());
+    }
+  }
+}

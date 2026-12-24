@@ -88,7 +88,6 @@ impl Entry {
 }
 
 struct Sub {
-  id: u64,
   prefix: String,
   watcher: Weak<Watcher>,
   filter: Option<CompiledWatchFilter>,
@@ -116,7 +115,7 @@ struct State {
   roots: HashMap<String, HashMap<String, Entry>>,
   next_ver: u64,
   next_sub: u64,
-  subs: HashMap<String, Vec<Sub>>,
+  subs: HashMap<String, HashMap<u64, Sub>>,
 }
 impl State {
   fn next_version(&mut self) -> String {
@@ -220,7 +219,7 @@ fn locate(url: Url) -> FsResult<Loc> {
 fn notify(st: &mut State, root: &str, key: &str, url: &Url, kind: WatchEventKind) -> Notes {
   let Some(subs) = st.subs.get_mut(root) else { return Vec::new() };
   let mut out = Vec::new();
-  subs.retain(|sub| {
+  subs.retain(|_, sub| {
     let Some(w) = sub.watcher.upgrade().filter(|w| !w.is_closed()) else { return false };
     if path_prefix_match(&sub.prefix, key) {
       let rel = if sub.prefix.is_empty() {
@@ -376,15 +375,15 @@ impl FsProvider for MemoryFs {
       let mut st = write(&self.state);
       let id = st.next_sub;
       st.next_sub += 1;
-      st.subs.entry(root.clone()).or_default().push(Sub { id, prefix, watcher: Arc::downgrade(&watcher), filter });
+      st.subs.entry(root.clone()).or_default().insert(id, Sub { prefix, watcher: Arc::downgrade(&watcher), filter });
       id
     };
     watcher.emit_ready();
     Ok(Box::new(move || {
       let mut st = write(&state);
-      if let Some(v) = st.subs.get_mut(&root) {
-        v.retain(|s| s.id != id);
-        if v.is_empty() {
+      if let Some(m) = st.subs.get_mut(&root) {
+        m.remove(&id);
+        if m.is_empty() {
           st.subs.remove(&root);
         }
       }
