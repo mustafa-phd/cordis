@@ -8,8 +8,17 @@
 //! cryptographic audit. Review its audit status before relying on it for high-assurance
 //! production deployments.
 
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+#[cfg(feature = "hash")]
+use alloc::string::{String, ToString};
+#[cfg(feature = "hash")]
+use core::fmt;
+#[cfg(feature = "hash")]
 use sha2::{Digest, Sha256};
-use std::fmt;
+#[cfg(feature = "std")]
 use std::path::{Path, PathBuf};
 
 pub use codec::{
@@ -21,9 +30,12 @@ pub use ledger::*;
 #[cfg(feature = "pqc")]
 pub use pqc::*;
 
+#[cfg(feature = "hash")]
 pub const BLAKE3_HASH_LEN: usize = 32;
+#[cfg(feature = "hash")]
 const MAX_ML_DSA_65_CONTEXT_LEN: usize = 255;
 
+#[cfg(feature = "hash")]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IntegrityError {
   InvalidLength { kind: &'static str, expected: usize, actual: usize },
@@ -42,6 +54,7 @@ pub enum IntegrityError {
   LimitExceeded { kind: &'static str, limit: usize, actual: usize },
 }
 
+#[cfg(feature = "hash")]
 impl fmt::Display for IntegrityError {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     match self {
@@ -63,8 +76,10 @@ impl fmt::Display for IntegrityError {
   }
 }
 
-impl std::error::Error for IntegrityError {}
+#[cfg(feature = "hash")]
+impl core::error::Error for IntegrityError {}
 
+#[cfg(feature = "hash")]
 fn to_arr<const N: usize>(slice: &[u8], kind: &'static str) -> Result<[u8; N], IntegrityError> {
   slice.try_into().map_err(|_| IntegrityError::InvalidLength { kind, expected: N, actual: slice.len() })
 }
@@ -85,6 +100,7 @@ fn map_decode_err(err: PostcardDecodeError, bytes_kind: &'static str, label: &st
   }
 }
 
+#[cfg(feature = "std")]
 pub fn sidecar_path_for(path: &Path, ext: &str) -> PathBuf {
   let mut os = path.as_os_str().to_os_string();
   os.push(".");
@@ -92,31 +108,37 @@ pub fn sidecar_path_for(path: &Path, ext: &str) -> PathBuf {
   PathBuf::from(os)
 }
 
+#[cfg(feature = "hash")]
 #[inline]
 pub fn blake3_hash(d: &[u8]) -> Blake3Hash {
   Blake3Hash(*blake3::hash(d).as_bytes())
 }
 
+#[cfg(feature = "hash")]
 #[inline]
 pub fn constant_time_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
   blake3::Hash::from(*a) == blake3::Hash::from(*b)
 }
 
+#[cfg(feature = "hash")]
 #[inline]
 pub fn sha256_hex(d: &[u8]) -> String {
   crate::codec::encode_hex_lower(&sha256_bytes(d))
 }
 
+#[cfg(feature = "hash")]
 #[inline]
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
   Sha256::digest(data).into()
 }
 
+#[cfg(feature = "hash")]
 #[allow(clippy::derived_hash_with_manual_eq)]
 #[derive(Clone, Copy, Eq, PartialOrd, Ord, Hash, Default, serde::Serialize, serde::Deserialize)]
 #[repr(transparent)]
 pub struct Blake3Hash([u8; BLAKE3_HASH_LEN]);
 
+#[cfg(feature = "hash")]
 impl Blake3Hash {
   pub const ZERO: Self = Self([0u8; BLAKE3_HASH_LEN]);
   #[inline]
@@ -137,52 +159,62 @@ impl Blake3Hash {
     crate::codec::decode_hex_array::<BLAKE3_HASH_LEN>(h).map(Self).map_err(|e| IntegrityError::InvalidHex(e.to_string()))
   }
 }
+#[cfg(feature = "hash")]
 impl fmt::Debug for Blake3Hash {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     write!(f, "Blake3Hash({})", self.to_hex())
   }
 }
+#[cfg(feature = "hash")]
 impl PartialEq for Blake3Hash {
   #[inline]
   fn eq(&self, o: &Self) -> bool {
     blake3::Hash::from(self.0) == blake3::Hash::from(o.0)
   }
 }
+#[cfg(feature = "hash")]
 impl fmt::Display for Blake3Hash {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.write_str(&self.to_hex())
   }
 }
+#[cfg(feature = "hash")]
 impl AsRef<[u8]> for Blake3Hash {
   fn as_ref(&self) -> &[u8] {
     &self.0
   }
 }
+#[cfg(feature = "hash")]
 impl From<[u8; BLAKE3_HASH_LEN]> for Blake3Hash {
   fn from(b: [u8; BLAKE3_HASH_LEN]) -> Self {
     Self(b)
   }
 }
+#[cfg(feature = "hash")]
 impl From<Blake3Hash> for [u8; BLAKE3_HASH_LEN] {
   fn from(h: Blake3Hash) -> Self {
     h.0
   }
 }
 
+#[cfg(feature = "hash")]
 #[derive(Clone)]
 pub struct Blake3Hasher {
   inner: blake3::Hasher,
 }
+#[cfg(feature = "hash")]
 impl Default for Blake3Hasher {
   fn default() -> Self {
     Self::new()
   }
 }
+#[cfg(feature = "hash")]
 impl fmt::Debug for Blake3Hasher {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("Blake3Hasher").finish_non_exhaustive()
   }
 }
+#[cfg(feature = "hash")]
 impl Blake3Hasher {
   pub fn new() -> Self {
     Self { inner: blake3::Hasher::new() }
@@ -202,10 +234,14 @@ impl Blake3Hasher {
 
 /// Shared `postcard` binary serialization and strict ASCII hex helpers.
 pub mod codec {
+  use alloc::string::String;
+  use alloc::vec;
+  use alloc::vec::Vec;
+  use core::cell::Cell;
+  use core::fmt;
+  use core::marker::PhantomData;
   use serde::Serialize;
   use serde::de::{self, DeserializeOwned, DeserializeSeed, Deserializer, EnumAccess, MapAccess, SeqAccess, VariantAccess, Visitor};
-  use std::cell::Cell;
-  use std::fmt;
 
   pub const DEFAULT_MAX_POSTCARD_BYTES: usize = 4 * 1024 * 1024;
   pub const DEFAULT_MAX_POSTCARD_DEPTH: usize = 128;
@@ -229,7 +265,7 @@ pub mod codec {
     }
   }
 
-  impl std::error::Error for PostcardDecodeError {}
+  impl core::error::Error for PostcardDecodeError {}
 
   impl From<postcard::Error> for PostcardDecodeError {
     fn from(e: postcard::Error) -> Self {
@@ -254,7 +290,7 @@ pub mod codec {
     }
   }
 
-  impl std::error::Error for HexDecodeError {}
+  impl core::error::Error for HexDecodeError {}
 
   #[inline]
   pub fn hex_nibble(b: u8) -> Option<u8> {
@@ -285,7 +321,7 @@ pub mod codec {
   }
 
   pub fn decode_postcard_with_limits<T: DeserializeOwned>(bytes: &[u8], max_bytes: usize, max_depth: usize) -> Result<T, PostcardDecodeError> {
-    decode_postcard_seed_with_limits(bytes, max_bytes, max_depth, std::marker::PhantomData::<T>)
+    decode_postcard_seed_with_limits(bytes, max_bytes, max_depth, PhantomData::<T>)
   }
 
   pub fn decode_postcard_seed_with_limits<'de, S: DeserializeSeed<'de>>(bytes: &'de [u8], max_bytes: usize, max_depth: usize, seed: S) -> Result<S::Value, PostcardDecodeError> {
