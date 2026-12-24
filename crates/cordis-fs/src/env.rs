@@ -50,49 +50,29 @@ pub fn push_str_capped(out: &mut String, s: &str, max_bytes: Option<usize>) -> b
   }
 }
 
-fn find_matching_brace(bytes: &[u8], open: usize, respect_backslash: bool) -> Option<usize> {
-  let (mut depth, mut i) = (1usize, open + 2);
-  while i < bytes.len() {
-    match bytes[i] {
-      b'\\' if respect_backslash && i + 1 < bytes.len() => i += 2,
-      b'$' if bytes.get(i + 1) == Some(&b'{') => {
-        depth += 1;
-        i += 2;
-      }
-      b'}' => {
-        depth -= 1;
-        if depth == 0 {
-          return Some(i);
-        }
-        i += 1;
-      }
-      _ => i += 1,
-    }
-  }
-  None
-}
-
-fn build_brace_matches(bytes: &[u8], start: usize, respect_backslash: bool) -> HashMap<usize, usize> {
-  let mut stack: Vec<usize> = Vec::new();
-  let mut matches = HashMap::new();
-  let mut j = start;
+fn scan_braces(bytes: &[u8], start: usize, esc_bs: bool, build_map: bool) -> (Option<usize>, Option<HashMap<usize, usize>>) {
+  let (mut stack, mut map, mut j) = (Vec::new(), build_map.then(HashMap::new), start);
   while j < bytes.len() {
     match bytes[j] {
-      b'\\' if respect_backslash && j + 1 < bytes.len() => j += 2,
+      b'\\' if esc_bs && j + 1 < bytes.len() => j += 2,
       b'$' if bytes.get(j + 1) == Some(&b'{') => {
         stack.push(j);
         j += 2;
       }
       b'}' => {
         if let Some(open) = stack.pop() {
-          matches.insert(open, j);
+          if let Some(m) = map.as_mut() {
+            m.insert(open, j);
+          } else if stack.is_empty() {
+            return (Some(j), None);
+          }
         }
         j += 1;
       }
       _ => j += 1,
     }
   }
-  matches
+  (None, map)
 }
 
 pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut impl ExpandHooks) -> bool {
@@ -103,8 +83,7 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   let (bytes, len, cap) = (input.as_bytes(), input.len(), hooks.max_bytes());
   let (esc_bs, esc_dd, unbraced) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced());
   let has_close = bytes.contains(&b'}');
-  let mut brace_matches: Option<HashMap<usize, usize>> = None;
-  let (mut i, mut lit_start) = (0, 0);
+  let (mut brace_map, mut i, mut lit_start) = (None::<HashMap<usize, usize>>, 0, 0);
   let flush = |out: &mut String, from: usize, to: usize| from < to && push_str_capped(out, &input[from..to], cap);
 
   while i < len {
@@ -121,12 +100,12 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
       }
       (i, lit_start) = (i + 3, i + 3);
     } else if has_close && bytes.get(i + 1) == Some(&b'{') {
-      let close = match &brace_matches {
-        Some(map) => map.get(&i).copied(),
-        None => match find_matching_brace(bytes, i, esc_bs) {
+      let close = match &brace_map {
+        Some(m) => m.get(&i).copied(),
+        None => match scan_braces(bytes, i, esc_bs, false).0 {
           Some(c) => Some(c),
           None => {
-            brace_matches = Some(build_brace_matches(bytes, i, esc_bs));
+            brace_map = scan_braces(bytes, i, esc_bs, true).1;
             None
           }
         },
@@ -141,8 +120,8 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
           }
           (i, lit_start) = (close + 1, close + 1);
         } else {
-          if brace_matches.is_none() {
-            brace_matches = Some(build_brace_matches(bytes, i + 1, esc_bs));
+          if brace_map.is_none() {
+            brace_map = scan_braces(bytes, i + 1, esc_bs, true).1;
           }
           if push_str_capped(out, "$", cap) {
             return true;
@@ -292,12 +271,7 @@ impl EnvMap {
 }
 impl fmt::Debug for EnvMap {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-    let mut map = f.debug_map();
-    for (k, v) in &self.values {
-      let val = if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() };
-      map.entry(k, &val);
-    }
-    map.finish()
+    f.debug_map().entries(self.values.iter().map(|(k, v)| (k, if is_sensitive_key(k) { "[REDACTED]" } else { v.as_str() }))).finish()
   }
 }
 
@@ -334,22 +308,19 @@ fn validate_rel_path(raw: &str, field: &str) -> Result<(), EnvError> {
   Err(EnvError::Config(format!("{field} {msg}")))
 }
 
-fn effective_mode<'a>(mode: Option<&'a str>, penv: &'a BTreeMap<String, String>) -> &'a str {
-  mode.map(str::trim).filter(|m| !m.is_empty()).or_else(|| penv.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development")
-}
-
-fn dir_prefix(env_dir: Option<&str>) -> Result<String, EnvError> {
-  let Some(raw) = env_dir.map(str::trim).filter(|r| !r.is_empty() && *r != "." && *r != "./") else {
-    return Ok("./".into());
-  };
-  validate_rel_path(raw, "env_dir")?;
-  let trimmed = raw.trim_end_matches('/');
-  if trimmed.is_empty() { Err(EnvError::Config("env_dir must be a relative path".into())) } else { Ok(format!("{trimmed}/")) }
-}
-
 /// Validates and resolves ordered `.env` candidate paths (low to high priority).
 pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, String>) -> Result<Vec<String>, EnvError> {
-  let prefix = dir_prefix(config.env_dir.as_deref())?;
+  let prefix = match config.env_dir.as_deref().map(str::trim).filter(|r| !r.is_empty() && *r != "." && *r != "./") {
+    None => "./".into(),
+    Some(raw) => {
+      validate_rel_path(raw, "env_dir")?;
+      let trimmed = raw.trim_end_matches('/');
+      if trimmed.is_empty() {
+        return Err(EnvError::Config("env_dir must be a relative path".into()));
+      }
+      format!("{trimmed}/")
+    }
+  };
   if !config.env_file_path.is_empty() {
     return config
       .env_file_path
@@ -364,7 +335,7 @@ pub fn try_resolve_env_files(config: &EnvConfig, process_env: &BTreeMap<String, 
       })
       .collect();
   }
-  let mode = effective_mode(config.mode.as_deref(), process_env);
+  let mode = config.mode.as_deref().map(str::trim).filter(|m| !m.is_empty()).or_else(|| process_env.get("CORDIS_ENV").map(|m| m.trim()).filter(|m| !m.is_empty())).unwrap_or("development");
   let b = mode.as_bytes();
   if b.iter().any(|&c| matches!(c, 0 | b'/' | b'\\')) || b.windows(2).any(|w| w == b"..") {
     return Err(EnvError::Config(format!("invalid mode {mode:?}: must not contain '/', '\\\\', '..', or NUL bytes")));
@@ -377,7 +348,7 @@ pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<Strin
   if explicit && files.is_empty() {
     return Err(EnvError::Config("env_file_path must contain at least one non-empty file path".into()));
   }
-  let (mut merged, mut indices, mut sources, mut diagnostics) = (Vec::<(String, String)>::new(), HashMap::<String, usize>::new(), BTreeMap::<String, EnvValueSource>::new(), Vec::new());
+  let (mut merged, mut indices, mut sources, mut diagnostics) = (Vec::<(String, String)>::new(), HashMap::<String, usize>::new(), BTreeMap::new(), Vec::new());
 
   for file in files {
     let content = match reader.read_to_string(file) {
@@ -403,7 +374,7 @@ pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<Strin
     sources.insert(k.clone(), EnvValueSource::ProcessEnv);
   }
   let mut expanded = expand_env(&merged, process_env);
-  let file_keys: Vec<String> = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k)).collect();
+  let file_keys = merged.into_iter().map(|(k, _)| k).filter(|k| keep(k)).collect();
   if prefixes.is_some() {
     expanded.retain(|k, _| {
       let ok = keep(k);
@@ -487,7 +458,7 @@ pub mod parser {
   pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
     let normalized = if src.as_bytes().contains(&b'\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
     let (bytes, len, mut i, mut line) = (normalized.as_bytes(), normalized.len(), 0, 1usize);
-    let (mut entries, mut index_by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<&str, usize>::new(), Vec::new());
+    let (mut entries, mut by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<&str, usize>::new(), Vec::new());
     let skip_hs = |i: &mut usize| {
       while *i < len && matches!(bytes[*i], b' ' | b'\t') {
         *i += 1;
@@ -498,7 +469,7 @@ pub mod parser {
         *i += 1;
       }
     };
-    let mut diag = |line: usize, kind: EnvParseDiagnosticKind, message: String| diagnostics.push(EnvParseDiagnostic { file: file.map(str::to_string), line, kind, message });
+    let mut diag = |line, kind, message| diagnostics.push(EnvParseDiagnostic { file: file.map(str::to_string), line, kind, message });
 
     while i < len {
       while i < len && matches!(bytes[i], b' ' | b'\t' | b'\n') {
@@ -577,10 +548,10 @@ pub mod parser {
         skip_eol(&mut i);
         val
       };
-      if let Some(&idx) = index_by_key.get(key) {
+      if let Some(&idx) = by_key.get(key) {
         (entries[idx].value, entries[idx].line) = (value, entry_line);
       } else {
-        index_by_key.insert(key, entries.len());
+        by_key.insert(key, entries.len());
         entries.push(ParsedEnvEntry { key: key.to_string(), value, line: entry_line });
       }
     }
@@ -608,18 +579,46 @@ pub mod parser {
     fn value_cap(&self) -> usize {
       MAX_EXPANDED_VALUE_BYTES.min(self.remaining_bytes())
     }
-    fn charge_bytes(&mut self, len: usize) {
-      self.total_bytes = self.total_bytes.saturating_add(len).min(MAX_TOTAL_EXPANDED_BYTES);
-    }
     fn memoize(&mut self, key: &'a str, mut val: String) {
       let rem = self.remaining_bytes();
       if val.len() > rem {
         val.truncate(val.floor_char_boundary(rem));
       }
-      self.charge_bytes(val.len());
+      self.total_bytes = self.total_bytes.saturating_add(val.len()).min(MAX_TOTAL_EXPANDED_BYTES);
       if self.memo.len() < MAX_EXPANDED_ENTRIES {
         self.memo.insert(key, val);
       }
+    }
+    fn lookup(&mut self, name: &str, tainted: &mut bool, depth: usize) -> Option<Cow<'a, str>> {
+      if let Some(val) = self.process_env.get(name) {
+        return Some(Cow::Borrowed(val.as_str()));
+      }
+      if let Some(val) = self.memo.get(name) {
+        return Some(Cow::Owned(val.clone()));
+      }
+      if self.active.contains(name) {
+        *tainted = true;
+        return Some(Cow::Borrowed(""));
+      }
+      let (&key_ref, &raw) = self.raw.get_key_value(name)?;
+      let cap = self.value_cap();
+      if cap == 0 || depth + 1 >= MAX_EXPANSION_DEPTH || self.remaining_steps == 0 || self.total_remaining_steps == 0 {
+        *tainted = true;
+        return Some(Cow::Borrowed(""));
+      }
+      self.remaining_steps -= 1;
+      self.total_remaining_steps -= 1;
+      self.active.insert(key_ref);
+      let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(cap)), false);
+      expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx: self, tainted: &mut child_tainted, cap });
+      self.active.remove(key_ref);
+      if child_tainted {
+        *tainted = true;
+        self.total_bytes = self.total_bytes.saturating_add(out.len()).min(MAX_TOTAL_EXPANDED_BYTES);
+      } else {
+        self.memoize(key_ref, out.clone());
+      }
+      Some(Cow::Owned(out))
     }
   }
   struct EnvExpandDriver<'a, 'b> {
@@ -633,10 +632,9 @@ pub mod parser {
     if parsed.is_empty() {
       return process_env.clone();
     }
-    let raw: HashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut ctx = ExpandCtx {
       process_env,
-      raw,
+      raw: parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect(),
       memo: HashMap::with_capacity(parsed.len().min(MAX_EXPANDED_ENTRIES)),
       active: HashSet::new(),
       remaining_steps: MAX_EXPANSION_STEPS,
@@ -657,7 +655,8 @@ pub mod parser {
         continue;
       }
       let val = ctx.raw[k];
-      (ctx.remaining_steps, _) = (MAX_EXPANSION_STEPS.min(ctx.total_remaining_steps), ctx.active.insert(k));
+      ctx.remaining_steps = MAX_EXPANSION_STEPS.min(ctx.total_remaining_steps);
+      ctx.active.insert(k);
       let (mut out, mut tainted) = (String::with_capacity(val.len().min(cap)), false);
       expand_template(val, &mut out, 0, &mut EnvExpandDriver { ctx: &mut ctx, tainted: &mut tainted, cap });
       ctx.active.remove(k);
@@ -698,7 +697,7 @@ pub mod parser {
         _ => None,
       });
       Some(if let Some((pos, op)) = op {
-        let use_fallback = match lookup_var(&expr[..pos], self.ctx, self.tainted, depth) {
+        let use_fallback = match self.ctx.lookup(&expr[..pos], self.tainted, depth) {
           Some(v) => match op {
             ":-" if !v.is_empty() => return Some(push_str_capped(out, &v, self.max_bytes())),
             "-" => return Some(push_str_capped(out, &v, self.max_bytes())),
@@ -710,44 +709,12 @@ pub mod parser {
         };
         use_fallback && expand_template(&expr[pos + op.len()..], out, depth + 1, self)
       } else {
-        lookup_var(expr, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
+        self.ctx.lookup(expr, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
       })
     }
     fn resolve_unbraced(&mut self, name: &str, out: &mut String, depth: usize) -> bool {
-      lookup_var(name, self.ctx, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
+      self.ctx.lookup(name, self.tainted, depth).is_some_and(|val| push_str_capped(out, &val, self.max_bytes()))
     }
-  }
-
-  fn lookup_var<'a>(name: &str, ctx: &mut ExpandCtx<'a>, tainted: &mut bool, depth: usize) -> Option<Cow<'a, str>> {
-    if let Some(val) = ctx.process_env.get(name) {
-      return Some(Cow::Borrowed(val.as_str()));
-    }
-    if let Some(val) = ctx.memo.get(name) {
-      return Some(Cow::Owned(val.clone()));
-    }
-    if ctx.active.contains(name) {
-      *tainted = true;
-      return Some(Cow::Borrowed(""));
-    }
-    let (&key_ref, &raw) = ctx.raw.get_key_value(name)?;
-    let cap = ctx.value_cap();
-    if cap == 0 || depth + 1 >= MAX_EXPANSION_DEPTH || ctx.remaining_steps == 0 || ctx.total_remaining_steps == 0 {
-      *tainted = true;
-      return Some(Cow::Borrowed(""));
-    }
-    ctx.remaining_steps -= 1;
-    ctx.total_remaining_steps -= 1;
-    ctx.active.insert(key_ref);
-    let (mut out, mut child_tainted) = (String::with_capacity(raw.len().min(cap)), false);
-    expand_template(raw, &mut out, depth + 1, &mut EnvExpandDriver { ctx, tainted: &mut child_tainted, cap });
-    ctx.active.remove(key_ref);
-    if child_tainted {
-      *tainted = true;
-      ctx.charge_bytes(out.len());
-    } else {
-      ctx.memoize(key_ref, out.clone());
-    }
-    Some(Cow::Owned(out))
   }
 }
 

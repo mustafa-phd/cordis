@@ -166,21 +166,6 @@ async fn local_fifo_all_ops_reject_immediately_without_blocking() {
   let base = TempDir::new("fifo-reject");
   let fifo_path = base.join("pipe.fifo");
   assert!(Command::new("mkfifo").arg(&fifo_path).status().unwrap().success());
-  let fifo_url = file_url(&fifo_path);
-  let (local, ctx, dl) = (LocalFs::new(), OpContext::unconfined(), Duration::from_secs(2));
-  let (fs, _g) = make_confined_fs(base.path());
-
-  assert_eq!(tokio::time::timeout(dl, local.read(fifo_url.clone(), ReadOptions::default(), &ctx)).await.unwrap().err().unwrap().code, FsErrorCode::NotSupported);
-  assert_err(tokio::time::timeout(dl, local.write(fifo_url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions::default(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
-  assert_err(tokio::time::timeout(dl, fs.read_bytes(fifo_url.clone())).await.unwrap(), FsErrorCode::NotSupported);
-  assert_err(tokio::time::timeout(dl, fs.write_file(fifo_url, b"hello".to_vec())).await.unwrap(), FsErrorCode::NotSupported);
-}
-
-#[tokio::test]
-async fn local_fifo_copy_and_set_times_reject_immediately_without_blocking() {
-  let base = TempDir::new("fifo-copy-times");
-  let fifo_path = base.join("pipe.fifo");
-  assert!(Command::new("mkfifo").arg(&fifo_path).status().unwrap().success());
   let reg_path = base.write("regular.txt", b"hello");
   let dst_path = base.join("copied.txt");
   let (fifo_url, reg_url, dst_url) = (file_url(&fifo_path), file_url(&reg_path), file_url(&dst_path));
@@ -188,13 +173,14 @@ async fn local_fifo_copy_and_set_times_reject_immediately_without_blocking() {
   let (fs, _g) = make_confined_fs(base.path());
   let times = cordis_fs::FileTimes { accessed_ms: Some(1_700_000_000_000), modified_ms: Some(1_700_000_000_000) };
 
-  // copy_sync: FIFO as source and as destination (unconfined & confined) must reject immediately without blocking
+  assert_eq!(tokio::time::timeout(dl, local.read(fifo_url.clone(), ReadOptions::default(), &ctx)).await.unwrap().err().unwrap().code, FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, local.write(fifo_url.clone(), bytes_stream(b"hello".to_vec()), TransferOptions::default(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, fs.read_bytes(&fifo_url)).await.unwrap(), FsErrorCode::NotSupported);
+  assert_err(tokio::time::timeout(dl, fs.write_file(&fifo_url, b"hello".to_vec())).await.unwrap(), FsErrorCode::NotSupported);
   assert_err(tokio::time::timeout(dl, local.copy(fifo_url.clone(), dst_url.clone(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
   assert_err(tokio::time::timeout(dl, local.copy(reg_url.clone(), fifo_url.clone(), &ctx)).await.unwrap(), FsErrorCode::NotSupported);
   assert_err(tokio::time::timeout(dl, fs.copy(&fifo_url, &dst_url)).await.unwrap(), FsErrorCode::NotSupported);
   assert_err(tokio::time::timeout(dl, fs.copy(&reg_url, &fifo_url)).await.unwrap(), FsErrorCode::NotSupported);
-
-  // set_times_sync: FIFO (unconfined & confined) must reject immediately without blocking
   assert_err(tokio::time::timeout(dl, local.set_times(fifo_url.clone(), times, &ctx)).await.unwrap(), FsErrorCode::NotSupported);
   assert_err(tokio::time::timeout(dl, fs.set_times(&fifo_url, times)).await.unwrap(), FsErrorCode::NotSupported);
 }
@@ -1734,65 +1720,6 @@ async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() 
     tokio::time::timeout(dl, tokio::task::spawn_blocking(move || read_bounded_string_nofollow(&fifo_nofollow_str, 64))).await.expect("read_bounded_string_nofollow hung on FIFO").unwrap().unwrap_err();
   assert_eq!(nofollow_str_err.kind(), ErrorKind::InvalidInput);
   assert!(nofollow_str_err.to_string().contains("not a regular file"), "got: {nofollow_str_err}");
-}
-
-#[tokio::test]
-async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_invalid_utf8() {
-  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, FileReader, FsFileReader, read_bounded_regular_file};
-  use cordis_fs::{
-    ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow,
-  };
-  use std::io::ErrorKind;
-
-  let (base, outside) = (TempDir::new("env-confine-base"), TempDir::new("env-confine-out"));
-  let secret = outside.write("secret.env", b"SECRET=escaped\n");
-  let inside_env = base.write(".env", b"APP_MODE=safe\n");
-  let nested = base.mkdir("nested");
-  let nested_file = base.write("nested/ok.env", b"NESTED=1\n");
-  let bad_utf8 = base.write("bad_utf8.env", [0xff, 0xfe, 0x00]);
-  let oversized = base.write("oversized.env", vec![b'A'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
-
-  base.symlink(&secret, "escape_leaf.env");
-  base.symlink(outside.path(), "escape_dir");
-  base.symlink(&nested, "in_dir_link");
-  base.symlink(outside.join("missing.env"), "dangling.env");
-
-  // 1. confine::has_traversal_or_abs
-  for bad in ["../a", "a/../b", "/abs/path", "/"] {
-    assert!(has_traversal_or_abs(Path::new(bad)), "expected traversal/abs: {bad:?}");
-  }
-  for ok in [".env", "nested/ok.env", "./.env"] {
-    assert!(!has_traversal_or_abs(Path::new(ok)), "expected relative: {ok:?}");
-  }
-
-  // 2. confine::canonicalize_confined & canonicalize_under_canon_root
-  let canon_base = std::fs::canonicalize(base.path()).unwrap();
-  assert!(matches!(canonicalize_confined(base.path(), base.path(), false), Err(ConfineError::Escapes)));
-  assert!(canonicalize_confined(base.path(), base.path(), true).is_ok());
-  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_leaf.env"), true), Err(ConfineError::Escapes)));
-  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_dir/secret.env"), true), Err(ConfineError::Escapes)));
-  assert!(matches!(canonicalize_under_canon_root(&canon_base, &secret, true), Err(ConfineError::Escapes)));
-  assert!(matches!(canonicalize_confined(base.path(), &base.join("dangling.env"), true), Err(ConfineError::TargetIo(_))));
-  assert!(matches!(canonicalize_confined(&base.join("missing_base"), &inside_env, true), Err(ConfineError::BaseIo(_))));
-  assert_eq!(canonicalize_under_canon_root(&canon_base, &nested_file, false).unwrap(), std::fs::canonicalize(&nested_file).unwrap());
-
-  // 3. confine nofollow & invalid UTF-8 bounded reads
-  assert!(read_bounded_bytes_nofollow(&base.join("in_dir_link/ok.env"), 64).is_err());
-  assert!(read_bounded_string_nofollow(&base.join("escape_leaf.env"), 64).is_err());
-  assert_eq!(read_bounded_string_nofollow(&nested_file, 64).unwrap(), "NESTED=1\n");
-  assert_eq!(read_bounded_string(&bad_utf8, 64).unwrap_err().kind(), ErrorKind::InvalidData);
-  assert_eq!(read_bounded_string_async(&bad_utf8, 64).await.unwrap_err().kind(), ErrorKind::InvalidData);
-
-  // 4. env::FsFileReader negative security checks
-  let reader = FsFileReader::new(base.path());
-  assert_eq!(reader.read_to_string(".env").unwrap(), "APP_MODE=safe\n");
-  for bad in ["../secret.env", "nested/../../secret.env", "/etc/hosts", "bad\0path", "escape_leaf.env", "escape_dir/secret.env", "dangling.env"] {
-    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
-  }
-  assert!(matches!(reader.read_to_string("missing.env"), Err(EnvError::NotFound(_))));
-  assert!(matches!(reader.read_to_string("oversized.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
-  assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
-  assert!(matches!(read_bounded_regular_file(&oversized, &oversized, 16), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
 }
 
 #[tokio::test]

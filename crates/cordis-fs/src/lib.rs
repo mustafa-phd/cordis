@@ -1532,6 +1532,7 @@ pub mod glob {
   const MAX_EXPANDED: usize = 4096;
   const MAX_DESCENT_PLANS: usize = 32;
   type Bracket = (Vec<(char, char)>, bool, usize, bool);
+
   #[derive(Debug, Clone, PartialEq, Eq)]
   pub enum GlobError {
     NestedBraceTooDeep { pattern: String, max_depth: usize },
@@ -1548,118 +1549,18 @@ pub mod glob {
   impl std::error::Error for GlobError {}
 
   #[derive(Debug, Clone)]
-  struct SegmentPlan {
-    segs: Vec<CompiledGlob>,
-    has_globstar: bool,
-  }
-  impl SegmentPlan {
-    fn matches_under(&self, dir_rel: &str) -> bool {
-      if self.has_globstar && self.segs.is_empty() {
-        return true;
-      }
-      let mut d_it = dir_rel.split('/');
-      for pseg in &self.segs {
-        let Some(dseg) = d_it.next() else {
-          return true;
-        };
-        if !pseg.matches(dseg) {
-          return false;
-        }
-      }
-      self.has_globstar
-    }
-  }
-  #[derive(Debug, Clone)]
-  enum DescentPlan {
-    Always,
-    Plans(Vec<SegmentPlan>),
-  }
-  impl DescentPlan {
-    fn compile(raw: &str, braces: bool) -> Self {
-      let mut plans = Vec::new();
-      if !Self::collect(raw, braces, 0, &mut plans) {
-        return Self::Always;
-      }
-      Self::Plans(plans)
-    }
-    fn collect(raw: &str, braces: bool, depth: usize, out: &mut Vec<SegmentPlan>) -> bool {
-      let segs = split_top_segments(raw, braces);
-      if braces
-        && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
-        && let Some(bi) = segs[pos].find('{')
-        && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
-      {
-        if depth >= 4 || out.len().saturating_add(alts.len()) > MAX_DESCENT_PLANS {
-          return false;
-        }
-        let (pre, suf) = (&segs[pos][..bi], &segs[pos][bi + blen..]);
-        for a in alts {
-          let mut replaced = segs.clone();
-          let expanded = format!("{pre}{a}{suf}");
-          replaced[pos] = &expanded;
-          if !Self::collect(&replaced.join("/"), braces, depth + 1, out) {
-            return false;
-          }
-        }
-        return true;
-      }
-      if out.len() >= MAX_DESCENT_PLANS {
-        return false;
-      }
-      let (prefix, has_globstar) = match segs.iter().position(|&s| s == "**") {
-        Some(0) => return false,
-        Some(ds) => (&segs[..ds], true),
-        None => (segs.as_slice(), false),
-      };
-      let mut compiled = Vec::with_capacity(prefix.len());
-      for &s in prefix {
-        match CompiledGlob::compile_segment(s, braces) {
-          Some(seg) => compiled.push(seg),
-          None => return false,
-        }
-      }
-      out.push(SegmentPlan { segs: compiled, has_globstar });
-      true
-    }
-    fn can_match_under(&self, dir_rel: &str) -> bool {
-      match self {
-        Self::Always => true,
-        Self::Plans(plans) => plans.iter().any(|p| p.matches_under(dir_rel)),
-      }
-    }
-  }
-
-  #[derive(Debug, Clone)]
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, braces: bool, fg: Option<String>, fg_prefix_len: Option<usize>, descent: DescentPlan, has_char_wild: bool, trailing_slash: bool },
+    Pattern { raw: String, braces: bool, fg: Option<String>, fg_prefix_len: Option<usize>, descent: Option<Vec<(Vec<String>, bool)>>, has_char_wild: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
-    fn compile_segment(seg: &str, braces: bool) -> Option<Self> {
-      if let Some(lit) = as_literal(seg, braces) {
-        return Some(Self::Lit(lit));
-      }
-      let mut cost = 0usize;
-      let mut flags = (false, false);
-      scan_pat(seg, seg, braces, 0, &mut cost, MAX_EXPANDED, &mut flags).ok()?;
-      if flags.1 {
-        return Some(Self::Never);
-      }
-      let fg = prepare_fast_glob(seg, braces);
-      Some(Self::Pattern { raw: seg.to_owned(), braces, fg, fg_prefix_len: None, descent: DescentPlan::Always, has_char_wild: flags.0, trailing_slash: false })
-    }
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
-      if braces {
-        check_brace_depth(raw, orig)?;
-      }
+      let (wild, dangling) = validate_pat(raw, orig, braces, cost, cap)?;
       let norm = normalize_leading(raw, braces);
       if let Some(lit) = as_literal(&norm, braces) {
         return Ok(Self::Lit(lit));
       }
-      let mut flags = (false, false);
-      scan_pat(&norm, orig, braces, 0, cost, cap, &mut flags)?;
-      let (wild, dangling) = flags;
       if dangling {
         return Ok(Self::Never);
       }
@@ -1671,12 +1572,9 @@ pub mod glob {
         }
         Some(pre.len())
       });
-      let descent = DescentPlan::compile(&norm, braces);
-      let trailing_slash = pattern_ends_with_slash(&norm, braces);
-      Ok(Self::Pattern { raw: norm, braces, fg, fg_prefix_len, descent, has_char_wild: wild, trailing_slash })
-    }
-    fn has_trailing_slash(&self) -> bool {
-      matches!(self, Self::Pattern { trailing_slash: true, .. })
+      let mut plans = Vec::new();
+      let descent = collect_descent(&norm, braces, 0, &mut plans).then_some(plans);
+      Ok(Self::Pattern { raw: norm.clone(), braces, fg, fg_prefix_len, descent, has_char_wild: wild, trailing_slash: pattern_ends_with_slash(&norm, braces) })
     }
     fn matches(&self, path: &str) -> bool {
       match self {
@@ -1697,9 +1595,67 @@ pub mod glob {
       match self {
         Self::Never => false,
         Self::Lit(l) => l.len() > dir_rel.len() && l.starts_with(dir_rel) && l.as_bytes()[dir_rel.len()] == b'/',
-        Self::Pattern { descent, .. } => descent.can_match_under(dir_rel),
+        Self::Pattern { descent: None, .. } => true,
+        Self::Pattern { descent: Some(plans), braces, .. } => plans.iter().any(|(segs, has_gs)| {
+          if *has_gs && segs.is_empty() {
+            return true;
+          }
+          let mut d_it = dir_rel.split('/');
+          for pseg in segs {
+            let Some(dseg) = d_it.next() else { return true };
+            if !match_segment(pseg, dseg, *braces) {
+              return false;
+            }
+          }
+          *has_gs
+        }),
       }
     }
+  }
+
+  fn match_segment(pseg: &str, dseg: &str, braces: bool) -> bool {
+    if let Some(lit) = as_literal(pseg, braces) {
+      return lit == dseg;
+    }
+    if dseg.is_ascii()
+      && let Some(fg) = prepare_fast_glob(pseg, braces)
+    {
+      return fast_glob::glob_match(&fg, dseg);
+    }
+    match_glob_fallback(pseg, dseg, braces)
+  }
+
+  fn collect_descent(raw: &str, braces: bool, depth: usize, out: &mut Vec<(Vec<String>, bool)>) -> bool {
+    let segs = split_top_segments(raw, braces);
+    if braces
+      && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
+      && let Some(bi) = segs[pos].find('{')
+      && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
+    {
+      if depth >= 4 || out.len().saturating_add(alts.len()) > MAX_DESCENT_PLANS {
+        return false;
+      }
+      let (pre, suf) = (&segs[pos][..bi], &segs[pos][bi + blen..]);
+      for a in alts {
+        let mut replaced = segs.clone();
+        let expanded = format!("{pre}{a}{suf}");
+        replaced[pos] = &expanded;
+        if !collect_descent(&replaced.join("/"), braces, depth + 1, out) {
+          return false;
+        }
+      }
+      return true;
+    }
+    if out.len() >= MAX_DESCENT_PLANS {
+      return false;
+    }
+    let (prefix, has_gs) = match segs.iter().position(|&s| s == "**") {
+      Some(0) => return false,
+      Some(ds) => (&segs[..ds], true),
+      None => (segs.as_slice(), false),
+    };
+    out.push((prefix.iter().map(|s| (*s).to_owned()).collect(), has_gs));
+    true
   }
 
   #[derive(Debug, Clone)]
@@ -1731,20 +1687,12 @@ pub mod glob {
     states: usize,
   }
   impl GlobMatcher {
-    pub fn try_new<I, S>(raw: I) -> Result<Self, GlobError>
-    where
-      I: IntoIterator<Item = S>,
-      S: AsRef<str>,
-    {
+    pub fn try_new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> Result<Self, GlobError> {
       let mut m = Self::default();
       raw.into_iter().try_for_each(|r| m.push_raw(r.as_ref()))?;
       Ok(m)
     }
-    pub fn new<I, S>(raw: I) -> Self
-    where
-      I: IntoIterator<Item = S>,
-      S: AsRef<str>,
-    {
+    pub fn new<I: IntoIterator<Item = S>, S: AsRef<str>>(raw: I) -> Self {
       let mut m = Self::default();
       raw.into_iter().for_each(|r| _ = m.push_raw(r.as_ref()));
       m
@@ -1753,35 +1701,40 @@ pub mod glob {
       let any = |v: &[usize]| v.iter().any(|&i| f(&self.patterns[i]));
       self.seg_buckets.get(first).is_some_and(|v| any(v)) || any(&self.fallback)
     }
-    fn match_buckets(&self, s: &str) -> bool {
-      self.any_in_buckets(s.split('/').next().unwrap_or(s), |p| p.matches(s))
-    }
     fn match_ext(&self, n: &str) -> bool {
-      if self.ext_any.is_empty() && self.ext_root.is_empty() {
-        return false;
-      }
-      file_extension(n).is_some_and(|ext| self.ext_any.contains(ext) || (!n.contains('/') && self.ext_root.contains(ext)))
+      (!self.ext_any.is_empty() || !self.ext_root.is_empty())
+        && n
+          .rsplit('/')
+          .next()
+          .and_then(|f| f.rsplit_once('.'))
+          .map(|(_, e)| e)
+          .filter(|e| !e.is_empty())
+          .is_some_and(|ext| self.ext_any.contains(ext) || (!n.contains('/') && self.ext_root.contains(ext)))
     }
     fn match_dir_trailing(&self, n: &str) -> bool {
-      let first = n.split('/').next().unwrap_or(n);
+      let (first, mut buf) = (n.split('/').next().unwrap_or(n), [0u8; 256]);
+      let check = |ws: &str| self.any_in_buckets(first, |p| matches!(p, CompiledGlob::Pattern { trailing_slash: true, .. }) && p.matches(ws));
       if n.len() < 256 {
-        let mut buf = [0u8; 256];
         buf[..n.len()].copy_from_slice(n.as_bytes());
         buf[n.len()] = b'/';
         if let Ok(ws) = std::str::from_utf8(&buf[..n.len() + 1]) {
-          return self.any_in_buckets(first, |p| p.has_trailing_slash() && p.matches(ws));
+          return check(ws);
         }
       }
-      let ws = format!("{n}/");
-      self.any_in_buckets(first, |p| p.has_trailing_slash() && p.matches(&ws))
+      check(&format!("{n}/"))
     }
     pub fn is_match(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
-      !n.is_empty() && (self.literals.contains(n) || self.match_ext(n) || self.match_buckets(n))
+      !n.is_empty() && (self.literals.contains(n) || self.match_ext(n) || self.any_in_buckets(n.split('/').next().unwrap_or(n), |p| p.matches(n)))
     }
     pub(super) fn is_match_dir(&self, path: &str) -> bool {
       let n = path.trim_start_matches('/');
-      !n.is_empty() && (self.literals.contains(n) || self.dir_literals.contains(n) || self.match_ext(n) || self.match_buckets(n) || (self.has_trailing_slash && self.match_dir_trailing(n)))
+      !n.is_empty()
+        && (self.literals.contains(n)
+          || self.dir_literals.contains(n)
+          || self.match_ext(n)
+          || self.any_in_buckets(n.split('/').next().unwrap_or(n), |p| p.matches(n))
+          || (self.has_trailing_slash && self.match_dir_trailing(n)))
     }
     pub fn static_prefix_dirs(&self) -> Vec<String> {
       if !self.ext_any.is_empty() || !self.ext_root.is_empty() {
@@ -1820,9 +1773,7 @@ pub mod glob {
         return Ok(());
       }
       if let Some(lit) = as_literal(t, true) {
-        if let Some(dir_lit) = lit.strip_suffix('/')
-          && !dir_lit.is_empty()
-        {
+        if let Some(dir_lit) = lit.strip_suffix('/').filter(|d| !d.is_empty()) {
           self.dir_literals.insert(dir_lit.to_owned());
         }
         let mut end = lit.len();
@@ -1836,12 +1787,9 @@ pub mod glob {
         return Ok(());
       }
       if let Some((is_any, exts)) = extract_ext_pattern(t) {
-        check_brace_depth(t, raw)?;
-        let mut flags = (false, false);
-        scan_pat(t, raw, true, 0, &mut self.states, MAX_EXPANDED, &mut flags)?;
-        if !flags.1 {
-          let target = if is_any { &mut self.ext_any } else { &mut self.ext_root };
-          target.extend(exts);
+        let (_, dangling) = validate_pat(t, raw, true, &mut self.states, MAX_EXPANDED)?;
+        if !dangling {
+          (if is_any { &mut self.ext_any } else { &mut self.ext_root }).extend(exts);
           return Ok(());
         }
       }
@@ -1859,9 +1807,6 @@ pub mod glob {
     }
   }
 
-  fn file_extension(path: &str) -> Option<&str> {
-    path.rsplit('/').next()?.rsplit_once('.').map(|(_, ext)| ext).filter(|e| !e.is_empty())
-  }
   fn extract_ext_pattern(t: &str) -> Option<(bool, Vec<String>)> {
     let (is_any, rest) = if let Some(r) = t.strip_prefix("**/*.") { (true, r) } else { (false, t.strip_prefix("*.")?) };
     let valid_ext = |s: &str| as_literal(s, true).filter(|e| !e.is_empty() && !e.contains('/') && !e.contains('.'));
@@ -1869,18 +1814,11 @@ pub mod glob {
       return Some((is_any, vec![ext]));
     }
     let (alts, len) = rest.starts_with('{').then(|| find_brace(rest)).flatten()?;
-    if len != rest.len() || alts.is_empty() {
-      return None;
-    }
-    let exts: Option<Vec<String>> = alts.into_iter().map(valid_ext).collect();
-    Some((is_any, exts?))
-  }
-  fn esc_len(s: &str, i: usize) -> usize {
-    1 + s[i + 1..].chars().next().map_or(0, char::len_utf8)
+    (len == rest.len() && !alts.is_empty()).then(|| alts.into_iter().map(valid_ext).collect::<Option<Vec<_>>>()).flatten().map(|exts| (is_any, exts))
   }
   fn skip_atom(s: &str, i: usize) -> Option<usize> {
     match s.as_bytes()[i] {
-      b'\\' => Some((i + esc_len(s, i)).min(s.len())),
+      b'\\' => Some((i + 1 + s[i + 1..].chars().next().map_or(0, char::len_utf8)).min(s.len())),
       b'[' => Some(i + parse_bracket(&s[i..]).map_or(1, |(_, _, len, _)| len)),
       _ => None,
     }
@@ -1891,53 +1829,55 @@ pub mod glob {
   fn lit_depth(lit: &str) -> usize {
     lit.trim_end_matches('/').bytes().filter(|&b| b == b'/').count() + 1
   }
-  fn scan_pat(s: &str, orig: &str, braces: bool, depth: usize, cost: &mut usize, cap: usize, flags: &mut (bool, bool)) -> Result<(), GlobError> {
-    let (b, mut i) = (s.as_bytes(), 0);
+  /// Single iterative pass checking brace nesting depth, complexity budget, char wildcards, and dangling `\`.
+  fn validate_pat(s: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<(bool, bool), GlobError> {
+    let (b, mut i, mut stack, mut wild, mut dangling) = (s.as_bytes(), 0, Vec::<usize>::new(), false, false);
     while i < b.len() {
       *cost = cost.saturating_add(1);
-      if *cost > cap {
-        return Err(GlobError::PatternTooComplex { pattern: orig.into(), max_states: cap });
-      }
       match b[i] {
         b'\\' => match s[i + 1..].chars().next() {
           Some(ch) => i += 1 + ch.len_utf8(),
-          None => (flags.1, i) = (true, i + 1),
+          None => (dangling, i) = (true, i + 1),
         },
-        b'{' if braces => match find_brace(&s[i..]) {
-          Some((alts, len)) if depth < MAX_BRACE_DEPTH => {
-            for a in alts {
-              let mut sub = (false, false);
-              scan_pat(a, orig, true, depth + 1, cost, cap, &mut sub)?;
-              flags.0 |= sub.0;
+        b'{' if braces => {
+          stack.push(0);
+          i += 1;
+        }
+        b'}' if braces => {
+          if let Some(child_depth) = stack.pop() {
+            let depth = child_depth + 1;
+            if depth > MAX_BRACE_DEPTH {
+              return Err(GlobError::NestedBraceTooDeep { pattern: orig.into(), max_depth: MAX_BRACE_DEPTH });
             }
-            i += len;
+            if let Some(parent) = stack.last_mut() {
+              *parent = (*parent).max(depth);
+            }
           }
-          Some(_) => return Err(GlobError::NestedBraceTooDeep { pattern: orig.into(), max_depth: MAX_BRACE_DEPTH }),
-          None => i += 1,
-        },
+          i += 1;
+        }
         b'[' => match parse_bracket(&s[i..]) {
-          Some((_, _, len, _)) => (flags.0, i) = (true, i + len),
+          Some((_, _, len, _)) => (wild, i) = (true, i + len),
           None => i += 1,
         },
-        b'?' => (flags.0, i) = (true, i + 1),
+        b'?' => (wild, i) = (true, i + 1),
         _ => match s[i..].chars().next() {
           Some(c) => i += c.len_utf8(),
           None => break,
         },
       }
     }
-    Ok(())
+    if *cost > cap {
+      return Err(GlobError::PatternTooComplex { pattern: orig.into(), max_states: cap });
+    }
+    Ok((wild, dangling))
   }
   fn prepare_fast_glob(norm: &str, braces: bool) -> Option<String> {
-    fn emit_fg(s: &str, braces: bool, at_seg_start: bool, depth: usize, groups: &mut usize, out: &mut String) -> Option<()> {
+    fn emit(s: &str, braces: bool, at_seg: bool, depth: usize, groups: &mut usize, out: &mut String) -> Option<()> {
       let (b, mut i) = (s.as_bytes(), 0);
       while i < b.len() {
-        let cur_seg_start = (i == 0 && at_seg_start) || (i > 0 && b[i - 1] == b'/');
+        let seg = (i == 0 && at_seg) || (i > 0 && b[i - 1] == b'/');
         match b[i] {
-          b'!' if out.is_empty() && i == 0 => {
-            out.push_str(r"\!");
-            i += 1;
-          }
+          b'!' if out.is_empty() && i == 0 => (out.push_str(r"\!"), i += 1).0,
           b'\\' => {
             let ch = s[i + 1..].chars().next()?;
             if matches!(ch, '\\' | '*' | '?' | '[' | ']' | '{' | '}' | ',' | '!') {
@@ -1947,10 +1887,7 @@ pub mod glob {
             i += 1 + ch.len_utf8();
           }
           b'{' => {
-            if !braces {
-              out.push_str(r"\{");
-              i += 1;
-            } else if let Some((alts, len)) = find_brace(&s[i..]) {
+            if braces && let Some((alts, len)) = find_brace(&s[i..]) {
               *groups += 1;
               if depth >= 10 || *groups > 10 {
                 return None;
@@ -1960,10 +1897,10 @@ pub mod glob {
                 if idx > 0 {
                   out.push(',');
                 }
-                if (!cur_seg_start && (alt.starts_with("**/") || *alt == "**")) || alt.ends_with("/**") {
+                if (!seg && (alt.starts_with("**/") || *alt == "**")) || alt.ends_with("/**") {
                   return None;
                 }
-                emit_fg(alt, true, cur_seg_start, depth + 1, groups, out)?;
+                emit(alt, true, seg, depth + 1, groups, out)?;
               }
               out.push('}');
               i += len;
@@ -1982,16 +1919,16 @@ pub mod glob {
                 out.push('!');
               }
               for &(lo, hi) in &rs {
-                let push_cls_char = |out: &mut String, c: char| {
+                let push_c = |o: &mut String, c: char| {
                   if matches!(c, '\\' | ']' | '-') {
-                    out.push('\\');
+                    o.push('\\');
                   }
-                  out.push(c);
+                  o.push(c);
                 };
-                push_cls_char(out, lo);
+                push_c(out, lo);
                 if lo != hi {
                   out.push('-');
-                  push_cls_char(out, hi);
+                  push_c(out, hi);
                 }
               }
               out.push(']');
@@ -2010,41 +1947,10 @@ pub mod glob {
       }
       Some(())
     }
-    let mut out = String::with_capacity(norm.len() + 4);
-    let mut groups = 0usize;
-    emit_fg(norm, braces, true, 0, &mut groups, &mut out)?;
+    let (mut out, mut groups) = (String::with_capacity(norm.len() + 4), 0usize);
+    emit(norm, braces, true, 0, &mut groups, &mut out)?;
     fast_glob::validate(&out).ok()?;
     Some(out)
-  }
-  fn check_brace_depth(s: &str, orig: &str) -> Result<(), GlobError> {
-    let (b, mut i) = (s.as_bytes(), 0);
-    let mut stack: Vec<usize> = Vec::new();
-    while i < b.len() {
-      if let Some(next) = skip_atom(s, i) {
-        i = next;
-        continue;
-      }
-      match b[i] {
-        b'{' => {
-          stack.push(0);
-          i += 1;
-        }
-        b'}' => {
-          if let Some(child_depth) = stack.pop() {
-            let depth = child_depth + 1;
-            if depth > MAX_BRACE_DEPTH {
-              return Err(GlobError::NestedBraceTooDeep { pattern: orig.into(), max_depth: MAX_BRACE_DEPTH });
-            }
-            if let Some(parent) = stack.last_mut() {
-              *parent = (*parent).max(depth);
-            }
-          }
-          i += 1;
-        }
-        _ => i += 1,
-      }
-    }
-    Ok(())
   }
   fn normalize_leading(s: &str, braces: bool) -> String {
     let t = s.trim_start_matches('/');
@@ -2086,21 +1992,13 @@ pub mod glob {
           None => break,
         },
         b'*' | b'?' | b'[' | b'{' => break,
-        _ => {
-          let Some(c) = s[i..].chars().next() else { break };
-          lead.push(c);
-          i += c.len_utf8();
-        }
+        _ => match s[i..].chars().next() {
+          Some(c) => (lead.push(c), i += c.len_utf8()).0,
+          None => break,
+        },
       }
     }
     split_prefix_dirs(if &s[i..] == "**" && lead.ends_with('/') { lead.trim_end_matches('/') } else { lead.rsplit_once('/').map_or("", |(d, _)| d) })
-  }
-  fn star_run(b: &[u8], i: usize, end: usize) -> (usize, bool) {
-    let (prev_slash, mut j) = (i == 0 || b[i - 1] == b'/', i);
-    while j < end && b[j] == b'*' {
-      j += 1;
-    }
-    (j, j - i == 2 && prev_slash && (j == end || b[j] == b'/'))
   }
   fn raw_max_slashes(s: &str) -> Option<usize> {
     let (b, mut i, mut slashes) = (s.as_bytes(), 0, 0usize);
@@ -2114,10 +2012,16 @@ pub mod glob {
           Some((alts, len)) => (slashes += alts.into_iter().try_fold(0usize, |m, a| Some(m.max(raw_max_slashes(a)?)))?, i += len).0,
           None => i += 1,
         },
-        b'*' => match star_run(b, i, b.len()) {
-          (_, true) => return None,
-          (j, false) => i = j,
-        },
+        b'*' => {
+          let (prev_slash, mut j) = (i == 0 || b[i - 1] == b'/', i);
+          while j < b.len() && b[j] == b'*' {
+            j += 1;
+          }
+          if j - i == 2 && prev_slash && (j == b.len() || b[j] == b'/') {
+            return None;
+          }
+          i = j;
+        }
         b'/' => (slashes, i) = (slashes + 1, i + 1),
         _ => match s[i..].chars().next() {
           Some(c) => i += c.len_utf8(),
@@ -2156,16 +2060,16 @@ pub mod glob {
         i = next;
         continue;
       }
-      match b[i] {
-        b'{' => match find_brace(&s[i..]) {
-          Some((alts, len)) if i + len == b.len() => {
-            let prev_slash = i > 0 && b[i - 1] == b'/';
-            return alts.into_iter().any(|a| (prev_slash && a.is_empty()) || pattern_ends_with_slash(a, true));
-          }
-          Some((_, len)) => i += len,
-          None => i += 1,
-        },
-        _ => i += 1,
+      if b[i] == b'{'
+        && let Some((alts, len)) = find_brace(&s[i..])
+      {
+        if i + len == b.len() {
+          let prev_slash = i > 0 && b[i - 1] == b'/';
+          return alts.into_iter().any(|a| (prev_slash && a.is_empty()) || pattern_ends_with_slash(a, true));
+        }
+        i += len;
+      } else {
+        i += 1;
       }
     }
     false
@@ -2173,9 +2077,7 @@ pub mod glob {
   fn first_segments(raw: &str) -> Option<Vec<String>> {
     let segs = split_top_segments(raw, true);
     let first = (segs.len() >= 2).then_some(segs[0])?;
-    if let Some(lit) = as_literal(first, true)
-      && !lit.is_empty()
-    {
+    if let Some(lit) = as_literal(first, true).filter(|l| !l.is_empty()) {
       return Some(vec![lit]);
     }
     let (alts, _) = first.starts_with('{').then(|| find_brace(first)).flatten().filter(|(a, l)| *l == first.len() && !a.is_empty())?;
@@ -2239,44 +2141,37 @@ pub mod glob {
     }
     None
   }
-  fn build_brace_map(pat: &str, braces: bool) -> Vec<usize> {
-    if !braces || !pat.contains('{') {
-      return Vec::new();
-    }
-    let (b, mut i, mut close_of, mut stack) = (pat.as_bytes(), 0, vec![0usize; pat.len()], Vec::<(usize, Vec<usize>)>::new());
-    while i < b.len() {
-      if let Some(next) = skip_atom(pat, i) {
-        i = next;
-        continue;
-      }
-      match b[i] {
-        b'{' => (stack.push((i, Vec::new())), i += 1).0,
-        b',' => {
-          if let Some((_, commas)) = stack.last_mut() {
-            commas.push(i);
-          }
-          i += 1;
-        }
-        b'}' => {
-          if let Some((open, commas)) = stack.pop() {
-            close_of[open] = i;
-            close_of[i] = i;
-            for c in commas {
-              close_of[c] = i;
-            }
-          }
-          i += 1;
-        }
-        _ => i += 1,
-      }
-    }
-    close_of
-  }
   fn match_glob_fallback(pat: &str, text: &str, braces: bool) -> bool {
-    let close_of = build_brace_map(pat, braces);
-    let stride = text.len() + 1;
-    let total_bits = (pat.len() + 1).saturating_mul(stride).saturating_mul(2);
-    let mut visited = vec![0u64; total_bits.div_ceil(64)];
+    let close_of = if braces && pat.contains('{') {
+      let (b, mut i, mut map, mut stack) = (pat.as_bytes(), 0, vec![0usize; pat.len()], Vec::<(usize, Vec<usize>)>::new());
+      while i < b.len() {
+        if let Some(next) = skip_atom(pat, i) {
+          i = next;
+          continue;
+        }
+        match b[i] {
+          b'{' => (stack.push((i, Vec::new())), i += 1).0,
+          b',' => {
+            if let Some((_, commas)) = stack.last_mut() {
+              commas.push(i);
+            }
+            i += 1;
+          }
+          b'}' => {
+            if let Some((open, commas)) = stack.pop() {
+              (map[open], map[i]) = (i, i);
+              commas.into_iter().for_each(|c| map[c] = i);
+            }
+            i += 1;
+          }
+          _ => i += 1,
+        }
+      }
+      map
+    } else {
+      Vec::new()
+    };
+    let mut visited = vec![0u64; (pat.len() + 1).saturating_mul(text.len() + 1).saturating_mul(2).div_ceil(64)];
     #[allow(clippy::too_many_arguments)]
     fn go(pat: &str, text: &str, close_of: &[usize], braces: bool, pi: usize, ti: usize, seg_start: bool, visited: &mut [u64]) -> bool {
       let bit = ((pi * (text.len() + 1) + ti) << 1) | usize::from(seg_start);
@@ -2293,8 +2188,7 @@ pub mod glob {
       match pb[pi] {
         b',' | b'}' if braces && close_of.get(pi).copied().unwrap_or(0) != 0 => go(pat, text, close_of, braces, close_of[pi] + 1, ti, seg_start, visited),
         b'{' if braces && close_of.get(pi).copied().unwrap_or(0) != 0 => {
-          let close = close_of[pi];
-          let (mut alt_start, mut i) = (pi + 1, pi + 1);
+          let (close, mut alt_start, mut i) = (close_of[pi], pi + 1, pi + 1);
           while i < close {
             if let Some(next) = skip_atom(pat, i) {
               i = next;
@@ -2306,8 +2200,7 @@ pub mod glob {
               if go(pat, text, close_of, braces, alt_start, ti, seg_start, visited) {
                 return true;
               }
-              i += 1;
-              alt_start = i;
+              (i, alt_start) = (i + 1, i + 1);
             } else {
               i += 1;
             }
@@ -2324,23 +2217,12 @@ pub mod glob {
           }
           let is_gs = j - pi == 2 && seg_start && (is_branch_end(j) || pb.get(j) == Some(&b'/'));
           if is_gs && pb.get(j) == Some(&b'/') {
-            if go(pat, text, close_of, braces, j + 1, ti, true, visited) {
-              return true;
-            }
-            if let Some(rel) = tb[ti..].iter().position(|&c| c == b'/') {
-              return go(pat, text, close_of, braces, pi, ti + rel + 1, true, visited);
-            }
-            false
+            go(pat, text, close_of, braces, j + 1, ti, true, visited) || tb[ti..].iter().position(|&c| c == b'/').is_some_and(|rel| go(pat, text, close_of, braces, pi, ti + rel + 1, true, visited))
           } else if is_gs {
-            if go(pat, text, close_of, braces, j, ti, false, visited) {
-              return true;
-            }
-            ti < tb.len() && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), true, visited)
+            go(pat, text, close_of, braces, j, ti, false, visited) || (ti < tb.len() && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), true, visited))
           } else {
-            if go(pat, text, close_of, braces, j, ti, false, visited) {
-              return true;
-            }
-            ti < tb.len() && tb[ti] != b'/' && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), false, visited)
+            go(pat, text, close_of, braces, j, ti, false, visited)
+              || (ti < tb.len() && tb[ti] != b'/' && go(pat, text, close_of, braces, pi, ti + text[ti..].chars().next().map_or(1, char::len_utf8), false, visited))
           }
         }
         b'?' => text[ti..].chars().next().is_some_and(|c| c != '/' && go(pat, text, close_of, braces, pi + 1, ti + c.len_utf8(), false, visited)),
@@ -2681,6 +2563,17 @@ fn conf_root(policy: Option<&FsPolicy>, url: &Url, report_url: &Url, req: FsPerm
   }
   Ok(None)
 }
+fn append_resolved_suffix(mut base: Url, mut suf: Vec<String>, tr: bool) -> Url {
+  if suf.is_empty() {
+    if tr && is_hierarchical(&base) {
+      ensure_trailing_slash(&mut base);
+    }
+    base
+  } else {
+    suf.reverse();
+    append_encoded_segments(&base, &suf, tr)
+  }
+}
 async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, req: FsPermissionSet, ctx: &OpContext) -> FsResult<Url> {
   if !p.supported_ops().realpath {
     return Ok(url.clone());
@@ -2689,23 +2582,12 @@ async fn canonicalize_for_policy(p: &dyn FsProvider, url: &Url, pol: &FsPolicy, 
     return res;
   }
   let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
-  let finish = |mut base: Url, mut suf: Vec<String>| {
-    if suf.is_empty() {
-      if tr && is_hierarchical(&base) {
-        ensure_trailing_slash(&mut base);
-      }
-      base
-    } else {
-      suf.reverse();
-      append_encoded_segments(&base, &suf, tr)
-    }
-  };
   loop {
     match p.realpath(cur.clone(), ctx).await {
-      Ok(r) => return Ok(finish(r.url, suf)),
+      Ok(r) => return Ok(append_resolved_suffix(r.url, suf, tr)),
       Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) && e.url.as_deref().is_none_or(|eu| pol.permits(eu, req)) => {
         let Some((par, leaf, _)) = split_parent_leaf(&cur) else {
-          return Ok(finish(cur, suf));
+          return Ok(append_resolved_suffix(cur, suf, tr));
         };
         suf.push(leaf);
         cur = par;
@@ -2728,17 +2610,11 @@ fn redact_err_any(policy: Option<&FsPolicy>, mut err: FsError, allowed: &[(&Url,
   }
   err
 }
-fn redact_err(policy: Option<&FsPolicy>, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
-  redact_err_any(policy, err, &[(requested, req)], op)
-}
-fn redact_pair_err(policy: Option<&FsPolicy>, err: FsError, src: (&Url, FsPermissionSet), dst: (&Url, FsPermissionSet), op: &str) -> FsError {
-  redact_err_any(policy, err, &[src, dst], op)
-}
 async fn resolve_policy_url_with(policy: Option<&FsPolicy>, m: &Mount, url: &Url, req: FsPermissionSet, op: &str, follow_leaf: bool) -> FsResult<Url> {
   let Some(pol) = policy.filter(|_| m.provider.supported_ops().realpath) else {
     return Ok(url.clone());
   };
-  let (p, map_err) = (m.provider.as_ref(), |e: FsError| redact_err(Some(pol), e, url, req, op));
+  let (p, map_err) = (m.provider.as_ref(), |e: FsError| redact_err_any(Some(pol), e, &[(url, req)], op));
   let c = if !follow_leaf
     && let Some((par, leaf, tr)) = split_parent_leaf(url)
     && pol.permits(&par, req)
@@ -3048,10 +2924,10 @@ impl Fs {
     if self.policy.as_ref().is_none_or(|p| p.permits(url, req)) { Ok(()) } else { Err(denied(url, format!("policy denied {op}() for {url}"))) }
   }
   fn redact_policy_err(&self, err: FsError, requested: &Url, req: FsPermissionSet, op: &str) -> FsError {
-    redact_err(self.policy.as_deref(), err, requested, req, op)
+    redact_err_any(self.policy.as_deref(), err, &[(requested, req)], op)
   }
   fn redact_policy_pair_err(&self, err: FsError, src: (&Url, FsPermissionSet), dst: (&Url, FsPermissionSet), op: &str) -> FsError {
-    redact_pair_err(self.policy.as_deref(), err, src, dst, op)
+    redact_err_any(self.policy.as_deref(), err, &[src, dst], op)
   }
   pub fn resolve(&self, p: impl Into<PathInput>) -> FsResult<Url> {
     self.resolve_from(p, self.base_url())
@@ -3239,20 +3115,9 @@ impl Fs {
     let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
     loop {
       match self.realpath(&cur).await {
-        Ok(mut base) => {
-          if suf.is_empty() {
-            if tr && is_hierarchical(&base) {
-              ensure_trailing_slash(&mut base);
-            }
-            return base;
-          }
-          suf.reverse();
-          return append_encoded_segments(&base, &suf, tr);
-        }
+        Ok(base) => return append_resolved_suffix(base, suf, tr),
         Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
-          let Some((par, leaf, _)) = split_parent_leaf(&cur) else {
-            return url.clone();
-          };
+          let Some((par, leaf, _)) = split_parent_leaf(&cur) else { return url.clone() };
           suf.push(leaf);
           cur = par;
         }
@@ -3554,7 +3419,7 @@ impl Fs {
       let st = if let Some(ref exp) = if_match
         && !native
       {
-        let s = p.stat(url.clone(), true, &ctx).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))?;
+        let s = p.stat(url.clone(), true, &ctx).await.map_err(|e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"))?;
         match_version(&url, Some(&s), exp, &mount.prefix)?;
         Some(s)
       } else {
@@ -3572,7 +3437,9 @@ impl Fs {
           (start, end) = (Some(a.min(i64::MAX as u64) as i64), Some(b.min(i64::MAX as u64) as i64));
         }
       }
-      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx).await.map_err(|e| redact_err(policy.as_deref(), e, &req_url, FsPermissionSet::READ, "read"))
+      p.read(url, ReadOptions { start, end, if_match: if native { if_match } else { None } }, &ctx)
+        .await
+        .map_err(|e| redact_err_any(policy.as_deref(), e, &[(&req_url, FsPermissionSet::READ)], "read"))
     })
   }
   async fn write_source(&self, url: &Url, source: WriteSource, opts: WriteOptions) -> FsResult<WriteResult> {
@@ -4404,21 +4271,24 @@ pub mod memory {
       }
       Ok((ver, notify(st, root, segs, ev_u, if created { WatchEventKind::Create } else { WatchEventKind::Modify })))
     }
-    fn resolve_and_stat_one(&self, st: &State, url: Url, follow: bool) -> FsResult<ResolveAndStatResult> {
-      let loc = locate(url, self.quotas)?;
+    fn stat_one(&self, st: &State, loc: &Loc, follow: bool) -> FsResult<(Stats, Option<Vec<String>>)> {
       if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
-        return Ok(ResolveAndStatResult { stats: Node::dir(now_millis()).stats(), url: segs_to_url(&loc.root, &[], loc.trail)? });
+        return Ok((Node::dir(now_millis()).stats(), Some(Vec::new())));
       }
-      let fl = follow || loc.trail;
-      let segs = st.resolve_segs(&loc, if fl { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
+      let segs = st.resolve_segs(loc, if follow || loc.trail { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
       let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?;
       ensure(!(loc.trail && !node.is_dir()), || not_dir(&loc.url))?;
-      let canonical = if st.symlink_count == 0 && !loc.url.path().contains('%') && !loc.url.path().contains("//") && !loc.segs.iter().any(|s| s == "..") {
-        loc.url
-      } else {
-        segs_to_url(&loc.root, &segs, loc.trail)?
+      let canonical_segs = if st.symlink_count == 0 && !loc.url.path().contains('%') && !loc.url.path().contains("//") && !loc.segs.iter().any(|s| s == "..") { None } else { Some(segs.into_owned()) };
+      Ok((node.stats(), canonical_segs))
+    }
+    fn resolve_and_stat_one(&self, st: &State, url: Url, follow: bool) -> FsResult<ResolveAndStatResult> {
+      let loc = locate(url, self.quotas)?;
+      let (stats, canon) = self.stat_one(st, &loc, follow)?;
+      let url = match canon {
+        Some(segs) => segs_to_url(&loc.root, &segs, loc.trail)?,
+        None => loc.url,
       };
-      Ok(ResolveAndStatResult { stats: node.stats(), url: canonical })
+      Ok(ResolveAndStatResult { stats, url })
     }
   }
 
@@ -4674,15 +4544,7 @@ pub mod memory {
       })
     }
     fn stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
-      self.read_op(url, |loc, st| {
-        if loc.segs.is_empty() && !st.roots.contains_key(&loc.root) {
-          return Ok(Node::dir(now_millis()).stats());
-        }
-        let segs = st.resolve_segs(&loc, if follow || loc.trail { FOLLOW } else { NO_FOLLOW }, self.quotas)?;
-        let node = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?;
-        ensure(!(loc.trail && !node.is_dir()), || not_dir(&loc.url))?;
-        Ok(node.stats())
-      })
+      self.read_op(url, |loc, st| self.stat_one(st, &loc, follow).map(|(s, _)| s))
     }
     fn resolve_and_stat(&self, url: Url, follow: bool, _ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
       let st = read(&self.state);
