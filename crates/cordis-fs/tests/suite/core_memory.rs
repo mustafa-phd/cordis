@@ -833,3 +833,63 @@ async fn memory_fs_truncate_and_write_enforce_memory_cap() {
   fs.truncate("capped:///grow.bin", 16).await.unwrap();
   assert_eq!(fs.read_bytes("capped:///grow.bin").await.unwrap().len(), 16);
 }
+
+#[cfg(feature = "memory")]
+#[tokio::test]
+async fn cross_mount_rename_cleanup_and_empty_dir_replacement() {
+  let fs = Fs::new();
+  let _m1 = fs.mount("memory:", Arc::new(MemoryFs::new())).unwrap();
+  let _m2 = fs.mount("other:", Arc::new(MemoryFs::new())).unwrap();
+  let _m_cap = fs.mount("capped:", Arc::new(MemoryFs::with_max_file_bytes(8))).unwrap();
+
+  // 1. Cross-mount file rename failure onto absent destination leaves no partial file behind,
+  //    while pre-existing destination file is preserved.
+  fs.write_file("memory:///big.bin", "0123456789abcdef").await.unwrap();
+  assert_eq!(fs.rename("memory:///big.bin", "capped:///absent.bin").await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert!(!fs.exists("capped:///absent.bin").await.unwrap());
+  assert_eq!(fs.read_text("memory:///big.bin").await.unwrap(), "0123456789abcdef");
+
+  fs.write_file("capped:///existing.bin", "keep").await.unwrap();
+  assert_eq!(fs.rename("memory:///big.bin", "capped:///existing.bin").await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(fs.read_text("capped:///existing.bin").await.unwrap(), "keep");
+  assert_eq!(fs.read_text("memory:///big.bin").await.unwrap(), "0123456789abcdef");
+
+  // 2. Cross-mount directory rename onto an existing empty directory succeeds.
+  fs.mkdir_all("memory:///src_dir/sub").await.unwrap();
+  fs.write_file("memory:///src_dir/a.txt", "alpha").await.unwrap();
+  fs.write_file("memory:///src_dir/sub/b.txt", "beta").await.unwrap();
+  fs.mkdir("other:///empty_dst").await.unwrap();
+
+  fs.rename("memory:///src_dir", "other:///empty_dst").await.unwrap();
+  assert!(!fs.exists("memory:///src_dir").await.unwrap());
+  assert_eq!(fs.read_text("other:///empty_dst/a.txt").await.unwrap(), "alpha");
+  assert_eq!(fs.read_text("other:///empty_dst/sub/b.txt").await.unwrap(), "beta");
+
+  // 3. Cross-mount directory rename onto a non-empty directory fails with DirectoryNotEmpty.
+  fs.mkdir_all("memory:///src2").await.unwrap();
+  fs.write_file("memory:///src2/x.txt", "x").await.unwrap();
+  fs.mkdir_all("other:///non_empty").await.unwrap();
+  fs.write_file("other:///non_empty/keep.txt", "stay").await.unwrap();
+  assert_eq!(fs.rename("memory:///src2", "other:///non_empty").await.unwrap_err().code, FsErrorCode::DirectoryNotEmpty);
+  assert_eq!(fs.read_text("memory:///src2/x.txt").await.unwrap(), "x");
+  assert_eq!(fs.read_text("other:///non_empty/keep.txt").await.unwrap(), "stay");
+
+  // 4. Cross-mount directory rename onto a regular file fails with NotADirectory.
+  fs.write_file("other:///plain_file", "not-a-dir").await.unwrap();
+  assert_eq!(fs.rename("memory:///src2", "other:///plain_file").await.unwrap_err().code, FsErrorCode::NotADirectory);
+  assert_eq!(fs.read_text("memory:///src2/x.txt").await.unwrap(), "x");
+  assert_eq!(fs.read_text("other:///plain_file").await.unwrap(), "not-a-dir");
+
+  // 5. Cross-mount directory rename rollback onto a pre-existing empty directory removes copied
+  //    children without deleting the pre-existing empty directory itself.
+  fs.mkdir_all("memory:///rb_src").await.unwrap();
+  fs.write_file("memory:///rb_src/a_ok.txt", "ok").await.unwrap();
+  fs.write_file("memory:///rb_src/z_too_big.txt", "0123456789").await.unwrap();
+  fs.mkdir("capped:///empty_keep").await.unwrap();
+
+  assert_eq!(fs.rename("memory:///rb_src", "capped:///empty_keep").await.unwrap_err().code, FsErrorCode::PermissionDenied);
+  assert_eq!(fs.stat("capped:///empty_keep").await.unwrap().entry_type, EntryType::Directory);
+  assert!(fs.readdir("capped:///empty_keep/").await.unwrap().is_empty(), "rollback must remove copied children while preserving pre-existing empty dir");
+  assert_eq!(fs.read_text("memory:///rb_src/a_ok.txt").await.unwrap(), "ok");
+  assert_eq!(fs.read_text("memory:///rb_src/z_too_big.txt").await.unwrap(), "0123456789");
+}

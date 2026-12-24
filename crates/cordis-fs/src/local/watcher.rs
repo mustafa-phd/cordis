@@ -11,7 +11,7 @@ use notify::{
 };
 use std::{
   borrow::Cow,
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   ffi::{OsStr, OsString},
   path::{Path, PathBuf},
   sync::{
@@ -43,8 +43,8 @@ pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
 pub fn classify_event_kind(kind: &EventKind, exists: bool, is_dir: bool, was_dir: bool) -> Option<WatchEventKind> {
   let base = map_event_kind(kind)?;
   let is_rem = matches!(kind, EventKind::Remove(RK::Folder | RK::Any) | EventKind::Modify(MK::Name(RM::From))) || (matches!(kind, EventKind::Modify(MK::Name(RM::Any | RM::Both))) && !exists);
-  if is_rem && (matches!(kind, EventKind::Remove(RK::Folder)) || was_dir) {
-    return Some(WatchEventKind::RemoveDir);
+  if is_rem {
+    return Some(if matches!(kind, EventKind::Remove(RK::Folder)) || was_dir { WatchEventKind::RemoveDir } else { WatchEventKind::Remove });
   }
   if exists && is_dir && matches!(kind, EventKind::Modify(MK::Name(RM::To | RM::Both | RM::Any))) {
     return Some(WatchEventKind::CreateDir);
@@ -86,6 +86,29 @@ fn canon_ev(p: &Path) -> PathBuf {
   std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))
 }
 
+fn stat_path(conf: Option<&ConfinedRoot>, path: &Path, url: &Url) -> (Option<(bool, bool, bool)>, bool) {
+  let meta = conf.map_or_else(|| std::fs::symlink_metadata(path).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(path, url));
+  let (is_sym, is_rdir) = meta.map_or((false, false), |(_, d, s)| (s, d));
+  let is_dir = is_rdir || (is_sym && conf.map_or_else(|| std::fs::metadata(path).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(path, url)));
+  (meta, is_dir)
+}
+
+fn seed_known_dirs(root: &Path) -> HashSet<PathBuf> {
+  let (mut dirs, mut stack) = (HashSet::new(), vec![root.to_path_buf()]);
+  while let Some(dir) = stack.pop() {
+    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+    for entry in rd.flatten() {
+      if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+        let p = entry.path();
+        if dirs.insert(p.clone()) {
+          stack.push(p);
+        }
+      }
+    }
+  }
+  dirs
+}
+
 enum Msg {
   Ev(notify::Result<Event>),
   Stop,
@@ -98,6 +121,7 @@ struct Worker {
   conf: Option<ConfinedRoot>,
   debounce: Duration,
   pending: HashMap<PathBuf, (WatchEventKind, Instant)>,
+  known_dirs: HashSet<PathBuf>,
   nw: Arc<Mutex<Option<RecommendedWatcher>>>,
   weak: Weak<Watcher>,
   stop: Arc<AtomicBool>,
@@ -141,6 +165,7 @@ impl Worker {
       return true;
     }
     let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
+    let both_dst_is_dir = matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both))) && ev.paths.get(1).is_some_and(|dst| stat_path(self.conf.as_ref(), dst, w.url()).1);
     for (idx, p) in ev.paths.into_iter().enumerate() {
       if self.stop.load(Ordering::Acquire) {
         return false;
@@ -148,21 +173,27 @@ impl Worker {
       if (self.is_file && self.target_file.as_deref() != p.file_name()) || (!self.is_file && p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)) {
         continue;
       }
-      let meta = self.conf.as_ref().map_or_else(|| std::fs::symlink_metadata(&p).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(&p, w.url()));
+      let (meta, is_dir) = stat_path(self.conf.as_ref(), &p, w.url());
       if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
         continue;
       }
-      let (is_sym, is_rdir) = meta.map_or((false, false), |(_, d, s)| (s, d));
-      let is_dir = is_rdir || (is_sym && self.conf.as_ref().map_or_else(|| std::fs::metadata(&p).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(&p, w.url())));
       let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
       let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
-      let classified = classify_event_kind(&kind, meta.is_some(), is_dir, false);
+      let was_dir = self.known_dirs.contains(&p) || (is_both_src && both_dst_is_dir) || self.pending.get(&p).is_some_and(|&(k, _)| k == WatchEventKind::RemoveDir);
+      let classified = classify_event_kind(&kind, meta.is_some(), is_dir, was_dir);
       let cp = match &self.conf {
         Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
         None => pol.is_some().then(|| canon_ev(&p)),
       };
       if (self.conf.is_some() && cp.is_none()) || !permits(pol, cp.as_deref().unwrap_or(&p), is_dir || classified == Some(WatchEventKind::RemoveDir)) {
         continue;
+      }
+      if !self.is_file {
+        if is_dir {
+          self.known_dirs.insert(p.clone());
+        } else if classified == Some(WatchEventKind::RemoveDir) || meta.is_some() {
+          self.known_dirs.remove(&p);
+        }
       }
       if let Some(k) = classified
         && (self.is_file || p.starts_with(&self.root))
@@ -240,8 +271,9 @@ pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDis
   )
   .map_err(map_n)?;
   nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
+  let known_dirs = if is_file { HashSet::new() } else { seed_known_dirs(&root) };
   let nw_slot = Arc::new(Mutex::new(Some(nw)));
-  let worker = Worker { root, is_file, target_file, filter, conf, debounce, pending: HashMap::new(), nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
+  let worker = Worker { root, is_file, target_file, filter, conf, debounce, pending: HashMap::new(), known_dirs, nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
   std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
   watcher.emit_ready();
   Ok(Box::new(move || {

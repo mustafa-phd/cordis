@@ -14,10 +14,21 @@ use url::Url;
 const MAX_COPY_DEPTH: usize = 64;
 
 impl Fs {
-  async fn lstat_dest(&self, dm: &Mount, url: &Url, op: &str) -> FsResult<Stats> {
+  pub(super) async fn lstat_dest(&self, dm: &Mount, url: &Url, op: &str) -> FsResult<Stats> {
     let canon = resolve_policy_url_with(self.policy.as_deref(), dm, url, FsPermissionSet::WRITE, op, false).await?;
     let root = conf_root(self.policy.as_deref(), &canon, url, FsPermissionSet::WRITE, op)?;
     dm.provider.stat(canon, false, &op_ctx(root)).await.map_err(|e| self.redact_err(e, url, FsPermissionSet::WRITE, op))
+  }
+  pub(super) async fn clear_dir_children(&self, dir: &Url) {
+    let mut d = dir.clone();
+    ensure_trailing_slash(&mut d);
+    if let Ok(entries) = self.readdir(&d).await {
+      for ent in entries {
+        if let Ok(child) = join_child_url(&d, &ent.name()) {
+          let _ = self.remove_with(&child, RemoveOptions { recursive: ent.entry_type() == EntryType::Directory, force: true }).await;
+        }
+      }
+    }
   }
   pub(super) async fn target_is_absent(&self, m: &Mount, url: &Url, op: &str) -> bool {
     m.provider.supported_ops().stat && matches!(self.lstat_dest(m, url, op).await, Err(e) if e.code == FsErrorCode::NotFound)
