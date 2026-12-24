@@ -395,10 +395,9 @@ fn ledger_decode_bounds_rejects_oversized_and_malicious_payloads() {
   let decoded = IntegrityLedger::from_postcard_verified(&wire).unwrap();
   assert_eq!(decoded, ledger);
 
-  // 1. Oversized kind (> 1024 bytes) rejected.
-  let mut oversized_kind = IntegrityLedger::new();
-  oversized_kind.append("k".repeat(1025), blake3_hash(b"payload"));
-  let oversized_kind_wire = oversized_kind.to_postcard().unwrap();
+  // 1. Oversized kind (> 1024 bytes) rejected on decode.
+  let oversized_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: blake3_hash(b"payload"), kind: "k".repeat(1025), entry_hash: Blake3Hash::ZERO };
+  let oversized_kind_wire = encode_postcard(&(0u64, Blake3Hash::ZERO, vec![oversized_entry])).unwrap();
   assert_eq!(IntegrityLedger::from_postcard_verified(&oversized_kind_wire), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 1024, actual: 1025 }));
   assert!(postcard::from_bytes::<IntegrityLedger>(&oversized_kind_wire).is_err());
 
@@ -1226,22 +1225,25 @@ fn trust_store_remove_without_revocation_and_deserialize_revoked_filtering() {
 }
 
 #[cfg(feature = "ledger")]
+fn make_ledger_entry(seq: u64, prev_hash: Blake3Hash, payload_hash: Blake3Hash, kind: &str) -> LedgerEntry {
+  let mut h = Blake3Hasher::new();
+  h.update(b"cordis:integrity:ledger:v1\0").update(&seq.to_le_bytes()).update(prev_hash.as_bytes()).update(payload_hash.as_bytes()).update_len_prefixed(kind.as_bytes());
+  LedgerEntry { seq, prev_hash, payload_hash, kind: kind.to_owned(), entry_hash: h.finalize() }
+}
+
+#[cfg(feature = "ledger")]
 #[test]
 fn ledger_verify_rejects_evicted_count_u64_max_sequence_overflow() {
   let anchor = blake3_hash(b"max-evicted-anchor");
-  let seed_wire = encode_postcard(&(u64::MAX, anchor, Vec::<LedgerEntry>::new())).expect("encode seed ledger");
-  let mut ledger: IntegrityLedger = postcard::from_bytes(&seed_wire).expect("raw deserialize seed ledger");
-
-  // Entry 0 has seq == u64::MAX (valid at index 0); entry 1 overflows u64::MAX.checked_add(1).
-  ledger.append("boundary.0", blake3_hash(b"payload-0"));
-  ledger.append("boundary.1", blake3_hash(b"payload-1"));
+  let e0 = make_ledger_entry(u64::MAX, anchor, blake3_hash(b"payload-0"), "boundary.0");
+  let e1 = make_ledger_entry(u64::MAX, e0.entry_hash, blake3_hash(b"payload-1"), "boundary.1");
+  let wire = encode_postcard(&(u64::MAX, anchor, vec![e0, e1])).expect("encode overflow ledger");
+  let ledger: IntegrityLedger = postcard::from_bytes(&wire).expect("raw deserialize overflow ledger");
   assert_eq!(ledger.evicted_count(), u64::MAX);
   assert_eq!(ledger.len(), 2);
 
   let expected = IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX };
   assert_eq!(ledger.verify(), Err(expected.clone()));
-
-  let wire = ledger.to_postcard().expect("encode overflow ledger");
   assert_eq!(IntegrityLedger::from_postcard_verified(&wire), Err(expected));
 }
 
@@ -1401,31 +1403,31 @@ fn ledger_verify_rejects_evicted_count_u64_max_single_entry_and_total_count_over
   let anchor = blake3_hash(b"u64-max-single-entry-anchor");
 
   // 1. evicted_count == u64::MAX with 1 structurally valid entry (seq == u64::MAX) overflows total_count.
-  let seed_max = encode_postcard(&(u64::MAX, anchor, Vec::<LedgerEntry>::new())).expect("encode max seed");
-  let mut single_max: IntegrityLedger = postcard::from_bytes(&seed_max).expect("raw deserialize max seed");
-  single_max.append("overflow.single", blake3_hash(b"payload-max"));
+  let e_max = make_ledger_entry(u64::MAX, anchor, blake3_hash(b"payload-max"), "overflow.single");
+  let single_wire = encode_postcard(&(u64::MAX, anchor, vec![e_max])).expect("encode single-entry overflow ledger");
+  let single_max: IntegrityLedger = postcard::from_bytes(&single_wire).expect("raw deserialize single overflow");
   assert_eq!(single_max.evicted_count(), u64::MAX);
   assert_eq!(single_max.len(), 1);
   assert_eq!(single_max.get(u64::MAX).expect("entry at u64::MAX").seq, u64::MAX);
 
   let expected_single = IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX };
   assert_eq!(single_max.verify(), Err(expected_single.clone()));
-  let single_wire = single_max.to_postcard().expect("encode single-entry overflow ledger");
   assert_eq!(IntegrityLedger::from_postcard_verified(&single_wire), Err(expected_single));
 
   // 2. evicted_count == u64::MAX - 1 with 1 entry reaches total_count == u64::MAX (valid boundary),
-  //    but a 2nd entry overflows total_count and is rejected.
-  let seed_near_max = encode_postcard(&(u64::MAX - 1, anchor, Vec::<LedgerEntry>::new())).expect("encode near-max seed");
-  let mut near_max: IntegrityLedger = postcard::from_bytes(&seed_near_max).expect("raw deserialize near-max seed");
-  near_max.append("boundary.ok", blake3_hash(b"payload-ok"));
+  //    but a forged 2nd entry overflows total_count and is rejected.
+  let e_ok = make_ledger_entry(u64::MAX - 1, anchor, blake3_hash(b"payload-ok"), "boundary.ok");
+  let valid_near_max_wire = encode_postcard(&(u64::MAX - 1, anchor, vec![e_ok.clone()])).expect("encode valid near-max");
+  let near_max = IntegrityLedger::from_postcard_verified(&valid_near_max_wire).expect("total_count == u64::MAX is valid");
   assert_eq!(near_max.total_count(), u64::MAX);
   assert!(near_max.verify().is_ok());
 
-  near_max.append("boundary.overflow", blake3_hash(b"payload-overflow"));
-  assert_eq!(near_max.len(), 2);
+  let e_over = make_ledger_entry(u64::MAX, e_ok.entry_hash, blake3_hash(b"payload-overflow"), "boundary.overflow");
+  let pair_wire = encode_postcard(&(u64::MAX - 1, anchor, vec![e_ok, e_over])).expect("encode pair overflow ledger");
+  let pair_overflow: IntegrityLedger = postcard::from_bytes(&pair_wire).expect("raw deserialize pair overflow");
+  assert_eq!(pair_overflow.len(), 2);
   let expected_pair = IntegrityError::SequenceMismatch { index: 2, expected: u64::MAX, actual: u64::MAX };
-  assert_eq!(near_max.verify(), Err(expected_pair.clone()));
-  let pair_wire = near_max.to_postcard().expect("encode pair overflow ledger");
+  assert_eq!(pair_overflow.verify(), Err(expected_pair.clone()));
   assert_eq!(IntegrityLedger::from_postcard_verified(&pair_wire), Err(expected_pair));
 }
 
@@ -1490,6 +1492,388 @@ fn trust_store_load_from_path_handles_file_dir_revocation_oversized_and_symlinks
     std::os::unix::fs::symlink(&keys_dir, &symlink_dir).unwrap();
     assert!(matches!(TrustStore::load_from_path(&symlink_dir), Err(IntegrityError::Io { .. })));
   }
+
+  let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_write_serialize_and_reopen_limits_stay_consistent() {
+  // 1. with_max_entries clamps to 1..=DEFAULT_LEDGER_MAX_ENTRIES so default writes always reopen.
+  let clamped_high = IntegrityLedger::with_max_entries(DEFAULT_LEDGER_MAX_ENTRIES + 50_000);
+  assert_eq!(clamped_high.max_entries(), DEFAULT_LEDGER_MAX_ENTRIES);
+  assert_eq!(clamped_high.limits(), LedgerLimits::default());
+
+  // 2. try_append and append_postcard reject oversized kind without mutating the ledger.
+  let mut ledger = IntegrityLedger::new();
+  let exact_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let over_kind = "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1);
+  assert!(ledger.try_append(exact_kind.clone(), blake3_hash(b"ok")).is_ok());
+  let head_before = ledger.head();
+  assert_eq!(
+    ledger.try_append(over_kind.clone(), blake3_hash(b"bad")),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: DEFAULT_LEDGER_MAX_KIND_BYTES + 1 })
+  );
+  assert_eq!(
+    ledger.append_postcard(over_kind, &42u32),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: DEFAULT_LEDGER_MAX_KIND_BYTES + 1 })
+  );
+  assert_eq!(ledger.len(), 1);
+  assert_eq!(ledger.head(), head_before);
+
+  // 3. Infallible append clamps oversized UTF-8 kind on a valid char boundary and still reopens cleanly.
+  let utf8_over = "é".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES); // 2 bytes each => 2048 bytes
+  let appended = ledger.append(utf8_over, blake3_hash(b"utf8"));
+  assert!(appended.kind.len() <= DEFAULT_LEDGER_MAX_KIND_BYTES);
+  assert_eq!(appended.kind.len(), DEFAULT_LEDGER_MAX_KIND_BYTES);
+  let wire = ledger.to_postcard().expect("serialize clamped ledger");
+  let reopened = IntegrityLedger::from_postcard_verified(&wire).expect("reopen clamped ledger");
+  assert_eq!(reopened, ledger);
+
+  // 4. to_postcard rejects ledgers exceeding configured max_bytes so un-reopenable bytes are never emitted.
+  let tight = LedgerLimits { max_entries: 16, max_bytes: 256, max_kind_bytes: 64 };
+  let mut tight_ledger = IntegrityLedger::with_limits(tight);
+  assert_eq!(tight_ledger.limits(), tight);
+  assert_eq!(tight_ledger.try_append("x".repeat(65), blake3_hash(b"over-custom-kind")), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: 64, actual: 65 }));
+  for i in 0..4u64 {
+    tight_ledger.try_append(format!("ev.{i}"), blake3_hash(&i.to_le_bytes())).unwrap();
+  }
+  assert!(matches!(tight_ledger.to_postcard(), Err(IntegrityError::LimitExceeded { kind: "ledger bytes", limit: 256, .. })));
+
+  // 5. Custom limits round-trip with from_postcard_verified_with_limits (including relaxed kind cap).
+  let custom = LedgerLimits { max_entries: 8, max_bytes: 64 * 1024, max_kind_bytes: 2048 };
+  let mut custom_ledger = IntegrityLedger::with_limits(custom);
+  custom_ledger.try_append("c".repeat(1500), blake3_hash(b"custom-kind")).expect("custom kind accepted");
+  let custom_wire = custom_ledger.to_postcard().expect("serialize custom ledger");
+  // Default decode rejects the 1500-byte kind, while matching custom limits reopen cleanly.
+  assert_eq!(IntegrityLedger::from_postcard_verified(&custom_wire), Err(IntegrityError::LimitExceeded { kind: "ledger entry kind bytes", limit: DEFAULT_LEDGER_MAX_KIND_BYTES, actual: 1500 }));
+  let custom_reopened = IntegrityLedger::from_postcard_verified_with_limits(&custom_wire, custom).expect("reopen with custom limits");
+  assert_eq!(custom_reopened, custom_ledger);
+  assert_eq!(custom_reopened.limits(), custom);
+
+  // Tighter custom max_entries rejects on decode.
+  let mut two_entries = IntegrityLedger::with_limits(LedgerLimits { max_entries: 4, max_bytes: 8192, max_kind_bytes: 64 });
+  two_entries.try_append("a", blake3_hash(b"1")).unwrap();
+  two_entries.try_append("b", blake3_hash(b"2")).unwrap();
+  let two_wire = two_entries.to_postcard().unwrap();
+  assert_eq!(
+    IntegrityLedger::from_postcard_verified_with_limits(&two_wire, LedgerLimits { max_entries: 1, max_bytes: 8192, max_kind_bytes: 64 }),
+    Err(IntegrityError::LimitExceeded { kind: "ledger entries", limit: 1, actual: 2 })
+  );
+
+  // 6. Standalone LedgerEntry deserialization also enforces DEFAULT_LEDGER_MAX_KIND_BYTES.
+  let valid_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: Blake3Hash::ZERO, kind: exact_kind, entry_hash: Blake3Hash::ZERO };
+  let valid_entry_wire = encode_postcard(&valid_entry).unwrap();
+  assert_eq!(decode_postcard::<LedgerEntry>(&valid_entry_wire).unwrap(), valid_entry);
+
+  let bad_entry = LedgerEntry { seq: 0, prev_hash: Blake3Hash::ZERO, payload_hash: Blake3Hash::ZERO, kind: "k".repeat(DEFAULT_LEDGER_MAX_KIND_BYTES + 1), entry_hash: Blake3Hash::ZERO };
+  let bad_entry_wire = encode_postcard(&bad_entry).unwrap();
+  assert!(decode_postcard::<LedgerEntry>(&bad_entry_wire).is_err());
+  assert!(postcard::from_bytes::<LedgerEntry>(&bad_entry_wire).is_err());
+}
+
+#[cfg(feature = "pqc")]
+#[test]
+fn trust_store_deserialization_and_mutations_enforce_strict_element_caps() {
+  use serde::Deserialize;
+  use serde::de::{self, DeserializeSeed, Deserializer, SeqAccess, Visitor};
+
+  // 1. Real postcard-encoded oversized revocation list (> DEFAULT_MAX_TRUST_STORE_REVOKED) is rejected.
+  let over_revoked_count = TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED + 1;
+  let over_revoked: Vec<Blake3Hash> = (0..over_revoked_count as u64).map(|i| blake3_hash(&i.to_le_bytes())).collect();
+  let over_revoked_wire = encode_postcard(&(Vec::<MlDsa65PublicKey>::new(), &over_revoked)).expect("encode oversized revoked list");
+  assert_eq!(
+    TrustStore::from_postcard(&over_revoked_wire),
+    Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count })
+  );
+  assert!(decode_postcard::<TrustStore>(&over_revoked_wire).is_err());
+  assert!(postcard::from_bytes::<TrustStore>(&over_revoked_wire).is_err());
+
+  // Exact DEFAULT_MAX_TRUST_STORE_REVOKED round-trips cleanly.
+  let exact_revoked_wire = encode_postcard(&(Vec::<MlDsa65PublicKey>::new(), &over_revoked[..TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED])).unwrap();
+  let exact_store = TrustStore::from_postcard(&exact_revoked_wire).expect("exact revocation cap succeeds");
+  assert!(exact_store.is_revoked(&over_revoked[0]));
+  assert!(exact_store.is_revoked(&over_revoked[TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED - 1]));
+  assert!(exact_store.to_postcard().unwrap().len() <= DEFAULT_MAX_POSTCARD_BYTES);
+
+  // 2. Real postcard-encoded oversized public key list (> DEFAULT_MAX_TRUST_STORE_KEYS) is rejected.
+  let kp = MlDsa65Keypair::from_seed(&[0x55u8; ML_DSA_65_SEED_LEN]);
+  let pk_wire = encode_postcard(kp.public_key()).unwrap();
+  let over_keys_count = TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1;
+  let mut over_keys_wire = Vec::with_capacity(8 + pk_wire.len() * over_keys_count);
+  over_keys_wire.extend_from_slice(&encode_postcard(&over_keys_count).unwrap());
+  for _ in 0..over_keys_count {
+    over_keys_wire.extend_from_slice(&pk_wire);
+  }
+  over_keys_wire.push(0x00); // 0 revoked hashes
+  assert!(over_keys_wire.len() <= DEFAULT_MAX_POSTCARD_BYTES, "oversized key sequence must fit under 4 MiB so element cap is what rejects it");
+  assert_eq!(TrustStore::from_postcard(&over_keys_wire), Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS, actual: over_keys_count }));
+  assert!(decode_postcard::<TrustStore>(&over_keys_wire).is_err());
+  assert!(postcard::from_bytes::<TrustStore>(&over_keys_wire).is_err());
+
+  // 3. Oversized raw byte buffer (> DEFAULT_MAX_POSTCARD_BYTES) returns LimitExceeded.
+  let oversized_buf = vec![0u8; DEFAULT_MAX_POSTCARD_BYTES + 1];
+  assert_eq!(TrustStore::from_postcard(&oversized_buf), Err(IntegrityError::LimitExceeded { kind: "trust store bytes", limit: DEFAULT_MAX_POSTCARD_BYTES, actual: DEFAULT_MAX_POSTCARD_BYTES + 1 }));
+
+  // 4. Write-side caps on try_revoke / revoke / try_extend_from stay consistent with decode caps.
+  let mut store = exact_store;
+  let extra_hash = blake3_hash(b"one-past-revocation-cap");
+  assert_eq!(store.try_revoke(extra_hash), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  // Idempotent try_revoke of already-revoked hash succeeds.
+  assert_eq!(store.try_revoke(over_revoked[0]), Ok(false));
+  // Infallible revoke removes active key even when revocation set is full without exceeding cap.
+  store.insert(kp.public_key().clone()).unwrap();
+  assert!(store.contains(&kp.public_key().key_id()));
+  assert!(!store.revoke(kp.public_key().key_id()));
+  assert!(!store.contains(&kp.public_key().key_id()));
+  // try_extend_from rejects without mutating self when merged revocations would exceed cap.
+  let mut other = TrustStore::new();
+  other.try_revoke(extra_hash).unwrap();
+  assert_eq!(store.try_extend_from(other), Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: TrustStore::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: over_revoked_count }));
+  assert!(!store.is_revoked(&extra_hash));
+
+  // 5. Forged SeqAccess::size_hint on TrustStore::deserialize rejects before reading any element.
+  #[derive(Debug)]
+  struct HintErr(String);
+  impl std::fmt::Display for HintErr {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+      f.write_str(&self.0)
+    }
+  }
+  impl std::error::Error for HintErr {}
+  impl de::Error for HintErr {
+    fn custom<T: std::fmt::Display>(msg: T) -> Self {
+      Self(msg.to_string())
+    }
+  }
+  struct HugeHintSeq(usize);
+  impl<'de> SeqAccess<'de> for HugeHintSeq {
+    type Error = HintErr;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, Self::Error> {
+      panic!("TrustStore visitor must reject oversized size_hint before reading elements");
+    }
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.0)
+    }
+  }
+  struct HugeHintInnerDe(usize);
+  impl<'de> Deserializer<'de> for HugeHintInnerDe {
+    type Error = HintErr;
+    fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
+      unreachable!()
+    }
+    fn deserialize_seq<V: Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_seq(HugeHintSeq(self.0))
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct tuple tuple_struct map struct enum identifier ignored_any
+    }
+  }
+  struct TupleSeq {
+    hint: usize,
+    idx: usize,
+  }
+  impl<'de> SeqAccess<'de> for TupleSeq {
+    type Error = HintErr;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, Self::Error> {
+      let cur = self.idx;
+      self.idx += 1;
+      match cur {
+        0 => seed.deserialize(HugeHintInnerDe(self.hint)).map(Some),
+        _ => Ok(None),
+      }
+    }
+  }
+  struct TupleDe(usize);
+  impl<'de> Deserializer<'de> for TupleDe {
+    type Error = HintErr;
+    fn deserialize_any<V: Visitor<'de>>(self, _v: V) -> Result<V::Value, Self::Error> {
+      unreachable!()
+    }
+    fn deserialize_tuple<V: Visitor<'de>>(self, _len: usize, v: V) -> Result<V::Value, Self::Error> {
+      v.visit_seq(TupleSeq { hint: self.0, idx: 0 })
+    }
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf option unit
+      unit_struct newtype_struct seq tuple_struct map struct enum identifier ignored_any
+    }
+  }
+  assert!(TrustStore::deserialize(TupleDe(TrustStore::DEFAULT_MAX_TRUST_STORE_KEYS + 1)).is_err());
+  assert!(TrustStore::deserialize(TupleDe(usize::MAX)).is_err());
+}
+
+#[cfg(feature = "ledger")]
+#[test]
+fn ledger_append_paths_reject_u64_max_sequence_overflow_without_mutating() {
+  let anchor = blake3_hash(b"u64-max-append-anchor");
+
+  // 1. evicted_count == u64::MAX (0 entries): all append paths reject without mutating.
+  let max_seed_wire = encode_postcard(&(u64::MAX, anchor, Vec::<LedgerEntry>::new())).expect("encode u64::MAX seed");
+  let mut at_max: IntegrityLedger = postcard::from_bytes(&max_seed_wire).expect("raw deserialize u64::MAX seed");
+  assert_eq!(at_max.try_append("over.try", blake3_hash(b"p0")), Err(IntegrityError::SequenceMismatch { index: 0, expected: u64::MAX, actual: u64::MAX }));
+  assert_eq!(at_max.append_postcard("over.postcard", &1u32), Err(IntegrityError::SequenceMismatch { index: 0, expected: u64::MAX, actual: u64::MAX }));
+  assert_eq!(at_max.len(), 0);
+  assert_eq!(at_max.evicted_count(), u64::MAX);
+  assert_eq!(at_max.head(), anchor);
+  let mut at_max_panic = at_max.clone();
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      at_max_panic.append("over.infallible", blake3_hash(b"p1"));
+    }))
+    .is_err()
+  );
+  assert_eq!(at_max_panic.len(), 0);
+
+  // 2. evicted_count == u64::MAX - 1: first append reaches total_count == u64::MAX cleanly,
+  //    and subsequent appends reject without emitting duplicate u64::MAX sequence numbers.
+  let near_max_wire = encode_postcard(&(u64::MAX - 1, anchor, Vec::<LedgerEntry>::new())).expect("encode near-max seed");
+  let mut near_max: IntegrityLedger = postcard::from_bytes(&near_max_wire).expect("raw deserialize near-max");
+  let last_entry = near_max.try_append("boundary.last", blake3_hash(b"last-ok")).expect("seq u64::MAX - 1 succeeds").clone();
+  assert_eq!(last_entry.seq, u64::MAX - 1);
+  assert_eq!(near_max.total_count(), u64::MAX);
+  assert!(near_max.verify().is_ok());
+
+  let head_at_max = near_max.head();
+  assert_eq!(near_max.try_append("boundary.over", blake3_hash(b"over")), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX }));
+  assert_eq!(near_max.append_postcard("boundary.over.pc", &"x"), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX }));
+  assert_eq!(near_max.len(), 1);
+  assert_eq!(near_max.evicted_count(), u64::MAX - 1);
+  assert_eq!(near_max.head(), head_at_max);
+  assert!(near_max.verify().is_ok());
+
+  let mut near_max_panic = near_max.clone();
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      near_max_panic.append("boundary.over.infallible", blake3_hash(b"over2"));
+    }))
+    .is_err()
+  );
+  assert_eq!(near_max_panic.len(), 1);
+  assert_eq!(near_max_panic.head(), head_at_max);
+
+  // 3. Ring-buffer eviction at max_entries == 1 near u64::MAX:
+  //    evicting from u64::MAX - 2 -> u64::MAX - 1 succeeds; the next append rejects without evicting.
+  let e_prev = make_ledger_entry(u64::MAX - 2, anchor, blake3_hash(b"e-prev"), "ring.prev");
+  let ring_wire = encode_postcard(&(u64::MAX - 2, anchor, vec![e_prev.clone()])).expect("encode ring seed");
+  let limits = LedgerLimits { max_entries: 1, ..LedgerLimits::default() };
+  let mut ring = IntegrityLedger::from_postcard_verified_with_limits(&ring_wire, limits).expect("verify ring seed");
+  let evicted_push = ring.append_postcard("ring.last", &99u64).expect("final eviction to total_count == u64::MAX succeeds").clone();
+  assert_eq!(evicted_push.seq, u64::MAX - 1);
+  assert_eq!(ring.evicted_count(), u64::MAX - 1);
+  assert_eq!(ring.anchor_prev_hash(), e_prev.entry_hash);
+  assert_eq!(ring.total_count(), u64::MAX);
+  assert!(ring.verify().is_ok());
+
+  assert_eq!(ring.try_append("ring.overflow", blake3_hash(b"nope")), Err(IntegrityError::SequenceMismatch { index: 1, expected: u64::MAX, actual: u64::MAX }));
+  assert_eq!(ring.evicted_count(), u64::MAX - 1);
+  assert_eq!(ring.anchor_prev_hash(), e_prev.entry_hash);
+  assert_eq!(ring.head(), evicted_push.entry_hash);
+  assert!(ring.verify().is_ok());
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_mutation_invalidates_cached_verification_and_guards_sign_checkpoint() {
+  let kp = MlDsa65Keypair::from_seed(&[0xf1u8; ML_DSA_65_SEED_LEN]);
+  let anchor = blake3_hash(b"verified-cache-anchor");
+
+  // 1. Valid ledger at total_count == u64::MAX verifies and signs a checkpoint; rejected overflow leaves it intact and valid.
+  let e_last = make_ledger_entry(u64::MAX - 1, anchor, blake3_hash(b"last"), "boundary.last");
+  let valid_wire = encode_postcard(&(u64::MAX - 1, anchor, vec![e_last])).expect("encode boundary ledger");
+  let mut ledger = IntegrityLedger::from_postcard_verified(&valid_wire).expect("verified boundary ledger");
+  let cp = ledger.sign_checkpoint_deterministic(kp.secret_key()).expect("sign checkpoint at u64::MAX");
+  assert_eq!(cp.entry_count, u64::MAX);
+  assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
+  assert!(ledger.try_append("overflow", blake3_hash(b"bad")).is_err());
+  assert!(ledger.verify_checkpoint(&cp, kp.public_key()).is_ok());
+
+  // 2. Deserialized overflowed/corrupted ledger can never be signed even after failed mutation attempts.
+  let e0 = make_ledger_entry(u64::MAX, anchor, blake3_hash(b"p0"), "corrupt.0");
+  let corrupt_wire = encode_postcard(&(u64::MAX, anchor, vec![e0])).expect("encode corrupt overflow");
+  let mut corrupt: IntegrityLedger = postcard::from_bytes(&corrupt_wire).expect("raw deserialize corrupt");
+  assert!(matches!(corrupt.try_append("corrupt.1", blake3_hash(b"p1")), Err(IntegrityError::SequenceMismatch { .. })));
+  assert!(matches!(corrupt.sign_checkpoint_deterministic(kp.secret_key()), Err(IntegrityError::SequenceMismatch { .. })));
+  #[cfg(not(target_arch = "wasm32"))]
+  assert!(matches!(corrupt.sign_checkpoint(kp.secret_key()), Err(IntegrityError::SequenceMismatch { .. })));
+
+  // 3. Valid mutations across append / try_append / append_postcard re-verify cleanly on subsequent checkpoint signing.
+  let mut live = IntegrityLedger::new();
+  let cp0 = live.sign_checkpoint_deterministic(kp.secret_key()).expect("sign empty");
+  assert_eq!(cp0.entry_count, 0);
+  live.append("m.append", blake3_hash(b"1"));
+  let cp1 = live.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after append");
+  assert_eq!(cp1.entry_count, 1);
+  assert!(live.verify_checkpoint(&cp1, kp.public_key()).is_ok());
+
+  live.try_append("m.try_append", blake3_hash(b"2")).unwrap();
+  let cp2 = live.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after try_append");
+  assert_eq!(cp2.entry_count, 2);
+  assert!(live.verify_checkpoint(&cp2, kp.public_key()).is_ok());
+
+  live.append_postcard("m.append_postcard", &3u32).unwrap();
+  let cp3 = live.sign_checkpoint_deterministic(kp.secret_key()).expect("sign after append_postcard");
+  assert_eq!(cp3.entry_count, 3);
+  assert!(live.verify_checkpoint(&cp3, kp.public_key()).is_ok());
+}
+
+#[cfg(all(feature = "pqc", unix))]
+#[test]
+fn trust_store_load_from_path_rejects_in_directory_symlinks() {
+  use std::fs;
+  use std::os::unix::fs::symlink;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-dir-symlinks-{}-{unique}", std::process::id()));
+  fs::create_dir_all(&root).unwrap();
+
+  let kp = MlDsa65Keypair::from_seed(&[0xf2u8; ML_DSA_65_SEED_LEN]);
+  let outside_key = root.join("outside.pub");
+  fs::write(&outside_key, kp.public_key().to_bytes()).unwrap();
+
+  let assert_symlink_rejected = |dir: &std::path::Path, label: &str| {
+    let res = TrustStore::load_from_path(dir);
+    assert!(matches!(res, Err(IntegrityError::Io { ref message, .. }) if message.contains("symlink")), "{label}: expected symlink Io error, got {res:?}");
+  };
+
+  // 1. Directory with a valid .pub file and an in-directory .pub symlink pointing outside.
+  let dir_ext = root.join("dir-ext-pub");
+  fs::create_dir_all(&dir_ext).unwrap();
+  fs::write(dir_ext.join("valid.pub"), kp.public_key().to_bytes()).unwrap();
+  symlink(&outside_key, dir_ext.join("escaped.pub")).unwrap();
+  assert_symlink_rejected(&dir_ext, "in-directory .pub symlink to outside file");
+
+  // 2. Directory with an in-directory .pk symlink pointing to a sibling regular file.
+  let dir_pk = root.join("dir-int-pk");
+  fs::create_dir_all(&dir_pk).unwrap();
+  let target_pk = dir_pk.join("real.pk");
+  fs::write(&target_pk, kp.public_key().to_bytes()).unwrap();
+  symlink(&target_pk, dir_pk.join("alias.pk")).unwrap();
+  assert_symlink_rejected(&dir_pk, "in-directory .pk symlink");
+
+  // 3. Directory with an in-directory .trust.postcard symlink.
+  let dir_bundle = root.join("dir-bundle");
+  fs::create_dir_all(&dir_bundle).unwrap();
+  let outside_bundle = root.join("outside.trust.postcard");
+  let store = TrustStore::new().with_key(kp.public_key().clone());
+  fs::write(&outside_bundle, store.to_postcard().unwrap()).unwrap();
+  symlink(&outside_bundle, dir_bundle.join("linked.trust.postcard")).unwrap();
+  assert_symlink_rejected(&dir_bundle, "in-directory .trust.postcard symlink");
+
+  // 4. Directory with a dangling .pub symlink.
+  let dir_dangling = root.join("dir-dangling");
+  fs::create_dir_all(&dir_dangling).unwrap();
+  symlink(root.join("does-not-exist.pub"), dir_dangling.join("dangling.pub")).unwrap();
+  assert_symlink_rejected(&dir_dangling, "in-directory dangling .pub symlink");
+
+  // 5. Directory with a symlink named *.pub pointing to a subdirectory (must not be skipped as a dir).
+  let dir_sublink = root.join("dir-sublink");
+  let subdir = root.join("target-subdir");
+  fs::create_dir_all(&dir_sublink).unwrap();
+  fs::create_dir_all(&subdir).unwrap();
+  symlink(&subdir, dir_sublink.join("subdir.pub")).unwrap();
+  assert_symlink_rejected(&dir_sublink, "in-directory .pub symlink to directory");
 
   let _ = fs::remove_dir_all(&root);
 }

@@ -658,32 +658,182 @@ fn drop_template_value_iteratively(root: TemplateValue) {
 }
 
 fn assert_valid_json(input: &str) -> usize {
-  let mut de = serde_json::Deserializer::from_str(input);
-  de.disable_recursion_limit();
-  let val = <serde_json::Value as serde::Deserialize>::deserialize(&mut de).unwrap_or_else(|e| panic!("invalid JSON: {e}"));
-  de.end().unwrap_or_else(|e| panic!("trailing JSON data: {e}"));
+  #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+  enum Container {
+    Array,
+    Object,
+  }
+  #[derive(Clone, Copy, PartialEq, Eq)]
+  enum Expect {
+    Value,
+    ArrayValueOrEnd,
+    ObjectKeyOrEnd,
+    ObjectColon,
+    AfterValue,
+  }
+  let bytes = input.as_bytes();
+  let mut i = 0usize;
+  let skip_ws = |i: &mut usize| {
+    while *i < bytes.len() && matches!(bytes[*i], b' ' | b'\t' | b'\r' | b'\n') {
+      *i += 1;
+    }
+  };
+  let scan_string = |i: &mut usize| {
+    assert_eq!(bytes.get(*i), Some(&b'"'), "expected JSON string at {i}");
+    *i += 1;
+    while *i < bytes.len() {
+      match bytes[*i] {
+        b'"' => {
+          *i += 1;
+          return;
+        }
+        b'\\' => {
+          *i += 1;
+          assert!(*i < bytes.len(), "unterminated JSON escape");
+          match bytes[*i] {
+            b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => *i += 1,
+            b'u' => {
+              assert!(*i + 4 < bytes.len() && bytes[*i + 1..*i + 5].iter().all(u8::is_ascii_hexdigit), "invalid \\u escape");
+              *i += 5;
+            }
+            b => panic!("invalid JSON escape `\\{}`", b as char),
+          }
+        }
+        0x00..=0x1F => panic!("unescaped control byte in JSON string"),
+        _ => *i += 1,
+      }
+    }
+    panic!("unterminated JSON string");
+  };
+  let scan_number = |i: &mut usize| {
+    let start = *i;
+    if bytes.get(*i) == Some(&b'-') {
+      *i += 1;
+    }
+    match bytes.get(*i) {
+      Some(&b'0') => *i += 1,
+      Some(b'1'..=b'9') => {
+        while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+          *i += 1;
+        }
+      }
+      _ => panic!("invalid JSON number at {start}"),
+    }
+    if bytes.get(*i) == Some(&b'.') {
+      *i += 1;
+      assert!(bytes.get(*i).is_some_and(u8::is_ascii_digit), "invalid JSON fraction at {start}");
+      while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        *i += 1;
+      }
+    }
+    if matches!(bytes.get(*i), Some(b'e' | b'E')) {
+      *i += 1;
+      if matches!(bytes.get(*i), Some(b'+' | b'-')) {
+        *i += 1;
+      }
+      assert!(bytes.get(*i).is_some_and(u8::is_ascii_digit), "invalid JSON exponent at {start}");
+      while *i < bytes.len() && bytes[*i].is_ascii_digit() {
+        *i += 1;
+      }
+    }
+  };
+
+  let mut stack = Vec::new();
+  let mut expect = Expect::Value;
   let mut max_depth = 0usize;
-  let mut stack = vec![(&val, 0usize)];
-  while let Some((node, depth)) = stack.pop() {
-    match node {
-      serde_json::Value::Array(items) => {
-        let next = depth + 1;
-        max_depth = max_depth.max(next);
-        for item in items {
-          stack.push((item, next));
+  loop {
+    skip_ws(&mut i);
+    match expect {
+      Expect::Value | Expect::ArrayValueOrEnd => {
+        if expect == Expect::ArrayValueOrEnd && bytes.get(i) == Some(&b']') {
+          i += 1;
+          assert_eq!(stack.pop(), Some(Container::Array));
+          expect = Expect::AfterValue;
+          continue;
+        }
+        match bytes.get(i) {
+          Some(&b'[') => {
+            i += 1;
+            stack.push(Container::Array);
+            max_depth = max_depth.max(stack.len());
+            expect = Expect::ArrayValueOrEnd;
+          }
+          Some(&b'{') => {
+            i += 1;
+            stack.push(Container::Object);
+            max_depth = max_depth.max(stack.len());
+            expect = Expect::ObjectKeyOrEnd;
+          }
+          Some(&b'"') => {
+            scan_string(&mut i);
+            expect = Expect::AfterValue;
+          }
+          Some(b'-' | b'0'..=b'9') => {
+            scan_number(&mut i);
+            expect = Expect::AfterValue;
+          }
+          Some(&b't') if bytes[i..].starts_with(b"true") => {
+            i += 4;
+            expect = Expect::AfterValue;
+          }
+          Some(&b'f') if bytes[i..].starts_with(b"false") => {
+            i += 5;
+            expect = Expect::AfterValue;
+          }
+          Some(&b'n') if bytes[i..].starts_with(b"null") => {
+            i += 4;
+            expect = Expect::AfterValue;
+          }
+          _ => panic!("invalid JSON value at byte {i}"),
         }
       }
-      serde_json::Value::Object(map) => {
-        let next = depth + 1;
-        max_depth = max_depth.max(next);
-        for v in map.values() {
-          stack.push((v, next));
+      Expect::ObjectKeyOrEnd => {
+        if bytes.get(i) == Some(&b'}') {
+          i += 1;
+          assert_eq!(stack.pop(), Some(Container::Object));
+          expect = Expect::AfterValue;
+        } else {
+          scan_string(&mut i);
+          expect = Expect::ObjectColon;
         }
       }
-      _ => {}
+      Expect::ObjectColon => {
+        assert_eq!(bytes.get(i), Some(&b':'), "expected `:` at byte {i}");
+        i += 1;
+        expect = Expect::Value;
+      }
+      Expect::AfterValue => match stack.last().copied() {
+        None => {
+          assert_eq!(i, bytes.len(), "trailing JSON data at byte {i}");
+          return max_depth;
+        }
+        Some(Container::Array) => match bytes.get(i) {
+          Some(&b',') => {
+            i += 1;
+            expect = Expect::Value;
+          }
+          Some(&b']') => {
+            i += 1;
+            stack.pop();
+          }
+          _ => panic!("expected `,` or `]` at byte {i}"),
+        },
+        Some(Container::Object) => match bytes.get(i) {
+          Some(&b',') => {
+            i += 1;
+            skip_ws(&mut i);
+            scan_string(&mut i);
+            expect = Expect::ObjectColon;
+          }
+          Some(&b'}') => {
+            i += 1;
+            stack.pop();
+          }
+          _ => panic!("expected `,` or `}}` at byte {i}"),
+        },
+      },
     }
   }
-  max_depth
 }
 
 fn build_nested_list(depth: usize, leaf: TemplateValue) -> TemplateValue {
@@ -2288,4 +2438,268 @@ fn error_redaction_returns_static_labels_without_payload_leakage_while_preservin
   let cancelled_err = render("<p>{x}</p>", &props([("x", TemplateValue::Int(1))]), &cancelled_ctx).unwrap_err();
   assert_eq!(cancelled_err.redacted_message(), "template eval error: cancelled");
   assert!(cancelled_err.to_string().contains("evaluation cancelled"));
+}
+
+#[tokio::test]
+async fn explicit_default_slot_merges_with_unslotted_content_in_document_order() {
+  let ctx = ctx_with_components([
+    ("Card", "<article><header><slot name=\"hdr\">no-hdr</slot></header><main><slot>fallback</slot></main></article>"),
+    ("Badge", "<em>[{label}]</em>"),
+    ("Forward", "<Card><slot slot=\"default\">fwd-fb</slot><p>after-fwd</p></Card>"),
+  ]);
+  let p = props([("name", TemplateValue::from("Ada"))]);
+
+  // 1. Explicit `slot="default"` before, after, and interleaved with unslotted HTML content.
+  let before = compile("<Card><p slot=\"default\" class=\"a\">First</p><span>Second</span></Card>");
+  assert_eq!(render_all_modes(&before, &p, &ctx).await, "<article><header>no-hdr</header><main><p class=\"a\">First</p><span>Second</span></main></article>");
+
+  let after = compile("<Card><span>First</span><p slot=\"default\" class=\"b\">Second</p></Card>");
+  assert_eq!(render_all_modes(&after, &p, &ctx).await, "<article><header>no-hdr</header><main><span>First</span><p class=\"b\">Second</p></main></article>");
+
+  let interleaved = compile(
+    "<Card><h1 slot=\"hdr\">Title</h1>Start<p slot=\"default\">Mid1</p>-<template slot=\"default\"><b>{name}</b></template>-<Badge slot=\"default\" label=\"ok\" />-<style slot=\"default\">.x > .y { color: red; }</style>End</Card>",
+  );
+  assert_eq!(
+    render_all_modes(&interleaved, &p, &ctx).await,
+    "<article><header><h1>Title</h1></header><main>Start<p>Mid1</p>-<b>Ada</b>-<em>[ok]</em>-<style>.x > .y { color: red; }</style>End</main></article>"
+  );
+
+  // 2. `<template slot="default">`, nested component calls, raw-text elements, and HTML elements alone.
+  let html_alone = compile("<Card><div slot=\"default\" data-id=\"1\">OnlyHtml</div></Card>");
+  assert_eq!(render_all_modes(&html_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><div data-id=\"1\">OnlyHtml</div></main></article>");
+
+  let tpl_alone = compile("<Card><template slot=\"default\"><span>OnlyTpl-{name}</span></template></Card>");
+  assert_eq!(render_all_modes(&tpl_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><span>OnlyTpl-Ada</span></main></article>");
+
+  let comp_alone = compile("<Card><Badge slot=\"default\" label=\"solo\" /></Card>");
+  assert_eq!(render_all_modes(&comp_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><em>[solo]</em></main></article>");
+
+  let raw_alone = compile("<Card><script slot=\"default\" defer>const ok = 1 < 2;</script><textarea slot=\"default\" rows=\"2\">a < b</textarea></Card>");
+  assert_eq!(render_all_modes(&raw_alone, &p, &ctx).await, "<article><header>no-hdr</header><main><script defer>const ok = 1 < 2;</script><textarea rows=\"2\">a < b</textarea></main></article>");
+
+  // 3. `<slot slot="default">` forwarding preserves sibling unslotted content in order.
+  let forwarded = compile("<Forward><b>Passed</b></Forward>");
+  assert_eq!(render_all_modes(&forwarded, &p, &ctx).await, "<article><header>no-hdr</header><main><b>Passed</b><p>after-fwd</p></main></article>");
+}
+
+#[test]
+fn map_equality_lockstep_key_fuel_mismatches_and_depth_limits() {
+  use std::sync::atomic::AtomicBool;
+
+  let hosts = HostRegistry::new();
+  let eval_eq = |expr: &str, a: TemplateValue, b: TemplateValue, limits: VmLimits, cancel: Option<Arc<AtomicBool>>| {
+    let env = props([("a", a), ("b", b)]);
+    let mut budget = VmBudget::new(limits).with_cancel_flag(cancel);
+    eval_expression(expr, &env, &hosts, &mut budget)
+  };
+
+  // 1. Equal maps (empty, multi-key, nested) and != consistency.
+  let empty_a = TemplateValue::Map(BTreeMap::new());
+  let empty_b = TemplateValue::Map(BTreeMap::new());
+  assert_eq!(eval_eq("a == b", empty_a.clone(), empty_b.clone(), VmLimits::default(), None).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_eq("a != b", empty_a, empty_b, VmLimits::default(), None).unwrap(), TemplateValue::Bool(false));
+
+  let nested = |v: i64| TemplateValue::Map(map([("a", TemplateValue::Int(1)), ("b", TemplateValue::Map(map([("k", TemplateValue::Int(v))])))]));
+  assert_eq!(eval_eq("a == b", nested(7), nested(7), VmLimits::default(), None).unwrap(), TemplateValue::Bool(true));
+  assert_eq!(eval_eq("a != b", nested(7), nested(8), VmLimits::default(), None).unwrap(), TemplateValue::Bool(true));
+
+  // 2. Mismatched keys (different lengths, same length differing bytes, different entry counts).
+  let m_short = TemplateValue::Map(map([("aa", TemplateValue::Int(1))]));
+  let m_diff_len = TemplateValue::Map(map([("aaa", TemplateValue::Int(1))]));
+  let m_diff_char = TemplateValue::Map(map([("ab", TemplateValue::Int(1))]));
+  let m_two = TemplateValue::Map(map([("aa", TemplateValue::Int(1)), ("bb", TemplateValue::Int(2))]));
+  assert_eq!(eval_eq("a == b", m_short.clone(), m_diff_len, VmLimits::default(), None).unwrap(), TemplateValue::Bool(false));
+  assert_eq!(eval_eq("a == b", m_short.clone(), m_diff_char, VmLimits::default(), None).unwrap(), TemplateValue::Bool(false));
+  assert_eq!(eval_eq("a == b", m_short, m_two, VmLimits::default(), None).unwrap(), TemplateValue::Bool(false));
+
+  // 3. Long-key fuel exhaustion and cooperative cancellation via eval_str_cmp (64-byte chunks).
+  let long_key = "k".repeat(2048);
+  let long_map = || TemplateValue::Map(BTreeMap::from([(long_key.clone(), TemplateValue::Int(1))]));
+  let tight = VmLimits { max_fuel: 20, ..VmLimits::default() };
+  let err = eval_eq("a == b", long_map(), long_map(), tight, None).unwrap_err();
+  assert!(matches!(err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { .. }, .. }), "expected FuelExhausted for long keys, got {err:?}");
+  let enough = VmLimits { max_fuel: 128, ..VmLimits::default() };
+  assert_eq!(eval_eq("a == b", long_map(), long_map(), enough, None).unwrap(), TemplateValue::Bool(true));
+
+  let cancelled = Arc::new(AtomicBool::new(true));
+  let cancel_err = eval_eq("a == b", long_map(), long_map(), enough, Some(cancelled)).unwrap_err();
+  assert!(matches!(cancel_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {cancel_err:?}");
+
+  // 4. Early mismatches short-circuit on key length or first 64-byte chunk without burning fuel on trailing long keys.
+  let tail_key = "z".repeat(4096);
+  let early_len_a = TemplateValue::Map(BTreeMap::from([("a".into(), TemplateValue::Int(1)), (tail_key.clone(), TemplateValue::Int(2))]));
+  let early_len_b = TemplateValue::Map(BTreeMap::from([("aa".into(), TemplateValue::Int(1)), (tail_key.clone(), TemplateValue::Int(2))]));
+  assert_eq!(eval_eq("a == b", early_len_a, early_len_b, tight, None).unwrap(), TemplateValue::Bool(false));
+
+  let early_chunk_a = TemplateValue::Map(BTreeMap::from([(format!("0{}", "x".repeat(4096)), TemplateValue::Int(1)), (tail_key.clone(), TemplateValue::Int(2))]));
+  let early_chunk_b = TemplateValue::Map(BTreeMap::from([(format!("1{}", "x".repeat(4096)), TemplateValue::Int(1)), (tail_key, TemplateValue::Int(2))]));
+  assert_eq!(eval_eq("a == b", early_chunk_a, early_chunk_b, tight, None).unwrap(), TemplateValue::Bool(false));
+
+  // 5. Depth limits on nested maps.
+  let make_nested = |depth: usize| {
+    let mut v = TemplateValue::Int(1);
+    for _ in 0..depth {
+      v = TemplateValue::Map(BTreeMap::from([("n".into(), v)]));
+    }
+    v
+  };
+  let depth_lim = VmLimits { max_depth: 4, ..VmLimits::default() };
+  assert_eq!(eval_eq("a == b", make_nested(3), make_nested(3), depth_lim, None).unwrap(), TemplateValue::Bool(true));
+  let depth_err = eval_eq("a == b", make_nested(5), make_nested(5), depth_lim, None).unwrap_err();
+  assert!(matches!(depth_err, TemplateError::Vm { kind: VmErrorKind::DepthExceeded { limit: 4 }, .. }), "expected DepthExceeded(4), got {depth_err:?}");
+}
+
+#[tokio::test]
+async fn streaming_mid_stream_cancellation_and_fuel_exhaustion_boundaries() {
+  use std::sync::atomic::AtomicBool;
+  use std::time::Duration;
+
+  use futures_util::StreamExt;
+
+  struct DropSignal(Arc<AtomicBool>);
+  impl Drop for DropSignal {
+    fn drop(&mut self) {
+      self.0.store(true, Ordering::Release);
+    }
+  }
+
+  // 1. Mid-stream cancellation by dropping TemplateStream after receiving initial shell chunk.
+  let slot_dropped = Arc::new(AtomicBool::new(false));
+  let (tx, rx) = tokio::sync::oneshot::channel::<String>();
+  let rx_cell = Arc::new(std::sync::Mutex::new(Some(rx)));
+  let drop_flag = Arc::clone(&slot_dropped);
+  let ctx = RenderContext::new().with_async_slot("feed", move || {
+    let rx = rx_cell.lock().unwrap().take();
+    let guard = DropSignal(Arc::clone(&drop_flag));
+    async move {
+      let _guard = guard;
+      match rx {
+        Some(r) => r.await.map_err(|_| TemplateError::Render("channel closed".into())),
+        None => Ok(String::new()),
+      }
+    }
+  });
+  let tpl = compile("<main><slot name=\"feed\"><p>loading</p></slot></main>");
+  let mut stream = render_stream(&tpl, &HashMap::new(), &ctx).unwrap();
+  let first = tokio::time::timeout(Duration::from_secs(2), stream.next()).await.expect("initial chunk must not hang").expect("expected initial chunk").unwrap();
+  assert!(first.contains("<main>") && first.contains("loading"), "expected initial shell + loading fallback, got `{first}`");
+  drop(stream);
+  tokio::time::timeout(Duration::from_secs(2), async {
+    while !slot_dropped.load(Ordering::Acquire) {
+      tokio::task::yield_now().await;
+    }
+  })
+  .await
+  .expect("dropping TemplateStream mid-stream must cancel pending async slot future");
+  drop(tx);
+
+  // 2. Mid-stream cancellation via cancel flag (both during render_stream VM loop and inside a deferred async slot).
+  let loop_tpl = compile("{#each xs as x}{tick(x)}{/each}");
+  let loop_props = props([("xs", TemplateValue::List((0..100).map(TemplateValue::Int).collect()))]);
+  let loop_cancel = Arc::new(AtomicBool::new(false));
+  let loop_calls = Arc::new(AtomicUsize::new(0));
+  let mut hosts = HostRegistry::new();
+  let (lc, ln) = (Arc::clone(&loop_cancel), Arc::clone(&loop_calls));
+  hosts.insert(
+    "tick".into(),
+    Arc::new(move |args: &[TemplateValue]| {
+      if ln.fetch_add(1, Ordering::Relaxed) + 1 >= 3 {
+        lc.store(true, Ordering::Relaxed);
+      }
+      Ok(args.first().cloned().unwrap_or(TemplateValue::Null))
+    }),
+  );
+  let mut cancel_ctx = RenderContext::new().with_cancel_flag(Arc::clone(&loop_cancel));
+  cancel_ctx.hosts = Arc::new(hosts);
+  let stream_cancel_err = render_stream(&loop_tpl, &loop_props, &cancel_ctx).err().expect("render_stream must fail when cancelled mid-loop");
+  assert!(matches!(stream_cancel_err, TemplateError::Vm { kind: VmErrorKind::Cancelled, .. }), "expected Cancelled, got {stream_cancel_err:?}");
+  assert_eq!(loop_calls.load(Ordering::Relaxed), 3);
+
+  let deferred_cancel = Arc::new(AtomicBool::new(false));
+  let (wake_tx, wake_rx) = tokio::sync::oneshot::channel::<()>();
+  let wake_cell = Arc::new(std::sync::Mutex::new(Some(wake_rx)));
+  let inner_tpl = Arc::new(compile("<section>{#each xs as x}<span>{x}</span>{/each}</section>"));
+  let dc = Arc::clone(&deferred_cancel);
+  let it = Arc::clone(&inner_tpl);
+  let deferred_ctx = RenderContext::new().with_async_slot("feed", move || {
+    let rx = wake_cell.lock().unwrap().take();
+    let flag = Arc::clone(&dc);
+    let inner = Arc::clone(&it);
+    async move {
+      if let Some(r) = rx {
+        let _ = r.await;
+      }
+      let p = props([("xs", TemplateValue::List((0..50).map(TemplateValue::Int).collect()))]);
+      let rc = RenderContext::new().with_cancel_flag(flag);
+      render_to_string(&inner, &p, &rc)
+    }
+  });
+  let mut cancel_stream = render_stream(&tpl, &HashMap::new(), &deferred_ctx).unwrap();
+  let head = tokio::time::timeout(Duration::from_secs(2), cancel_stream.next()).await.expect("head chunk timed out").expect("expected head chunk").unwrap();
+  assert!(head.contains("loading"));
+  deferred_cancel.store(true, Ordering::Release);
+  let _ = wake_tx.send(());
+  let mut rest = String::new();
+  let mut saw_err = false;
+  tokio::time::timeout(Duration::from_secs(2), async {
+    while let Some(item) = cancel_stream.next().await {
+      match item {
+        Ok(chunk) => rest.push_str(&chunk),
+        Err(_) => {
+          saw_err = true;
+          break;
+        }
+      }
+    }
+  })
+  .await
+  .expect("cancelled deferred stream must terminate deterministically");
+  assert!(!rest.contains("<span>0</span>"), "cancelled deferred template must not emit live payload");
+  assert!(saw_err || rest.contains("loading"), "expected deterministic error or fallback termination");
+
+  // 3. Mid-stream fuel exhaustion boundary (initial render_stream evaluation and deferred nested template rendering).
+  let fuel_tpl = compile("<ul>{#each xs as x}<li>{x}</li>{/each}</ul>");
+  let fuel_props = props([("xs", TemplateValue::List((0..40).map(TemplateValue::Int).collect()))]);
+  let mut tight_ctx = RenderContext::new();
+  tight_ctx.limits = VmLimits { max_fuel: 25, ..VmLimits::default() };
+  let fuel_err = render_stream(&fuel_tpl, &fuel_props, &tight_ctx).err().expect("render_stream must exhaust fuel");
+  assert!(matches!(fuel_err, TemplateError::Vm { kind: VmErrorKind::FuelExhausted { limit: 25 }, .. }), "expected FuelExhausted(25), got {fuel_err:?}");
+
+  let (fuel_tx, fuel_rx) = tokio::sync::oneshot::channel::<()>();
+  let fuel_rx_cell = Arc::new(std::sync::Mutex::new(Some(fuel_rx)));
+  let it_fuel = Arc::clone(&inner_tpl);
+  let fuel_slot_ctx = RenderContext::new().with_async_slot("feed", move || {
+    let rx = fuel_rx_cell.lock().unwrap().take();
+    let inner = Arc::clone(&it_fuel);
+    async move {
+      if let Some(r) = rx {
+        let _ = r.await;
+      }
+      let p = props([("xs", TemplateValue::List((0..40).map(TemplateValue::Int).collect()))]);
+      let mut rc = RenderContext::new();
+      rc.limits = VmLimits { max_fuel: 20, ..VmLimits::default() };
+      render_to_string(&inner, &p, &rc)
+    }
+  });
+  let mut fuel_stream = render_stream(&tpl, &HashMap::new(), &fuel_slot_ctx).unwrap();
+  let fuel_head = tokio::time::timeout(Duration::from_secs(2), fuel_stream.next()).await.expect("fuel head timed out").expect("expected fuel head").unwrap();
+  assert!(fuel_head.contains("loading"));
+  let _ = fuel_tx.send(());
+  let mut fuel_rest = String::new();
+  let mut fuel_saw_err = false;
+  tokio::time::timeout(Duration::from_secs(2), async {
+    while let Some(item) = fuel_stream.next().await {
+      match item {
+        Ok(chunk) => fuel_rest.push_str(&chunk),
+        Err(_) => {
+          fuel_saw_err = true;
+          break;
+        }
+      }
+    }
+  })
+  .await
+  .expect("fuel-exhausted deferred stream must terminate deterministically");
+  assert!(!fuel_rest.contains("<span>0</span>"), "fuel-exhausted deferred template must not emit live payload");
+  assert!(fuel_saw_err || fuel_rest.contains("loading"), "expected deterministic error or fallback termination");
 }

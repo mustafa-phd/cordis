@@ -980,12 +980,11 @@ fn eval_value_eq(left: &TemplateValue, right: &TemplateValue, budget: &mut VmBud
       (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() && a.is_empty() => {}
       (TemplateValue::Map(a), TemplateValue::Map(b)) if a.len() == b.len() => {
         let next = step(a.len(), budget)?;
-        for (k, v) in a {
-          if k.len() > STR_CMP_CHUNK {
-            budget.charge_fuel((k.len() / STR_CMP_CHUNK) as u64, sp)?;
+        for ((ka, va), (kb, vb)) in a.iter().zip(b.iter()) {
+          if ka.len() != kb.len() || eval_str_cmp(ka, kb, budget, sp)? != Ordering::Equal {
+            return Ok(false);
           }
-          let Some(rv) = b.get(k) else { return Ok(false) };
-          stack.push((v, rv, next));
+          stack.push((va, vb, next));
         }
       }
       _ => return Ok(false),
@@ -1341,7 +1340,7 @@ impl<'a> Scanner<'a> {
             && let Some((op, routed)) = self.try_scan_tag(named_slots.is_some())?
           {
             Self::flush_lit(&mut ops, &mut lit);
-            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed) {
+            if let (Some(slots), Some(sname)) = (named_slots.as_deref_mut(), routed.filter(|s| s != DEFAULT_SLOT)) {
               slots.entry(sname).or_default().push(op);
             } else {
               ops.push(op);
@@ -1351,8 +1350,16 @@ impl<'a> Scanner<'a> {
               let (open, mut elem_ops, mut elem_lit, mut detected_slot) = (self.i, Vec::new(), String::new(), None);
               let (tag_name, self_closing) = self.scan_html_start_tag(&mut elem_ops, &mut elem_lit, Some(&mut detected_slot))?;
               if let Some(sname) = detected_slot {
-                Self::flush_lit(&mut ops, &mut lit);
-                slots.entry(sname).or_default().extend(self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?);
+                let slotted_ops = self.finish_slotted_html_element(open, tag_name, self_closing, elem_ops, elem_lit)?;
+                if sname == DEFAULT_SLOT {
+                  if !slotted_ops.is_empty() {
+                    Self::flush_lit(&mut ops, &mut lit);
+                    Self::push_ops(&mut ops, slotted_ops);
+                  }
+                } else {
+                  Self::flush_lit(&mut ops, &mut lit);
+                  Self::push_ops(slots.entry(sname).or_default(), slotted_ops);
+                }
               } else {
                 if !elem_ops.is_empty() {
                   Self::flush_lit(&mut ops, &mut lit);
@@ -1464,7 +1471,11 @@ impl<'a> Scanner<'a> {
       && let Some((sname, mut elem)) = extract_raw_open_tag_slot(tag, &header[nlen..])
     {
       elem.push_str(&self.src[after_open..full_end]);
-      Self::push_lit(slots.entry(sname).or_default(), elem);
+      if sname == DEFAULT_SLOT {
+        lit.push_str(&elem);
+      } else {
+        Self::push_lit(slots.entry(sname).or_default(), elem);
+      }
     } else {
       lit.push_str(&self.src[open..full_end]);
     }
@@ -2836,21 +2847,33 @@ impl TemplateCache {
   }
   #[cfg(target_arch = "wasm32")]
   fn update_path_index(&mut self, _id: TemplateId, _path: &Path, _add: bool) {}
+  fn max_unbound(&self) -> usize {
+    self.max_artifacts.saturating_mul(2)
+  }
   pub fn set_max_artifacts(&mut self, cap: usize) {
     self.max_artifacts = cap.max(1);
     self.evict_paths_to(self.max_artifacts);
-    self.prune_unbound_to(self.max_artifacts.saturating_mul(2));
+    self.prune_unbound_to(self.max_unbound());
+  }
+  fn prune_unbound_entry(&mut self, tid: TemplateId) {
+    let Some(rdeps) = self.entries.get_mut(&tid).filter(|e| e.hash.is_none()).map(|e| std::mem::take(&mut e.rdeps)) else {
+      return;
+    };
+    for parent in rdeps {
+      if let Some(p) = self.entries.get_mut(&parent) {
+        p.deps.remove(&tid);
+      }
+    }
+    self.set_dependencies_inner(tid, HashSet::new());
+    self.prune_if_orphan(tid);
   }
   fn prune_unbound_to(&mut self, target: usize) {
     while self.entries.len().saturating_sub(self.bound_paths) > target {
       let Some(tid) = self.unbound_queue.pop_front() else { break };
-      if self.entries.get(&tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()) {
-        self.set_dependencies_inner(tid, HashSet::new());
-        self.prune_if_orphan(tid);
-      }
+      self.prune_unbound_entry(tid);
     }
     if self.unbound_queue.len() > target.saturating_mul(2).saturating_add(64) {
-      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none() && e.rdeps.is_empty()));
+      self.unbound_queue.retain(|tid| self.entries.get(tid).is_some_and(|e| e.hash.is_none()));
     }
   }
   pub fn max_artifacts(&self) -> usize {
@@ -2907,6 +2930,9 @@ impl TemplateCache {
     self.resolved.invalidate_paths(ids.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref())));
   }
   pub fn add_dependency(&mut self, parent: TemplateId, dep: TemplateId) {
+    if parent == dep || !self.entries.contains_key(&parent) || !self.entries.contains_key(&dep) {
+      return;
+    }
     if let Some(p) = self.entries.get_mut(&parent) {
       p.deps.insert(dep);
     }
@@ -2956,12 +2982,12 @@ impl TemplateCache {
     }
   }
   fn evict_paths_to(&mut self, target: usize) {
-    let (mut detached, mut detached_paths) = (Vec::new(), Vec::new());
+    let (mut detached, mut detached_paths, mut cleared_ref, mut queued_unbound) = (Vec::new(), Vec::new(), false, false);
     while self.bound_paths > target {
       let Some((tid, g)) = self.evict_queue.pop_front() else { break };
       let Some(entry) = self.entries.get(&tid).filter(|e| e.hash.is_some() && e.path_gen == g) else { continue };
       if entry.referenced.swap(false, AtomicOrdering::AcqRel) {
-        self.resolved.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
+        cleared_ref = true;
         self.evict_queue.push_back((tid, g));
         continue;
       }
@@ -2970,13 +2996,23 @@ impl TemplateCache {
         self.release_ref(tid, h);
         self.set_dependencies_inner(tid, HashSet::new());
         self.prune_if_orphan(tid);
+        if self.entries.contains_key(&tid) {
+          self.unbound_queue.push_back(tid);
+          queued_unbound = true;
+        }
         detached.push(tid);
         detached_paths.push(path);
       }
     }
+    if cleared_ref {
+      self.resolved.eviction_epoch.fetch_add(1, AtomicOrdering::Release);
+    }
     if !detached.is_empty() {
       let affected = self.reverse_dependents_many(detached);
       self.resolved.invalidate_paths(detached_paths.iter().map(Arc::as_ref).chain(affected.iter().filter_map(|id| self.entries.get(id).map(|e| e.path.as_ref()))));
+    }
+    if queued_unbound {
+      self.prune_unbound_to(self.max_unbound());
     }
   }
   fn release_ref(&mut self, id: TemplateId, hash: Blake3Hash) {
@@ -3004,7 +3040,8 @@ impl TemplateCache {
       self.release_ref(id, p);
     }
     self.artifacts.entry(hash).or_insert_with(|| Artifact { tpl: Arc::clone(tpl), ids: HashSet::new() }).ids.insert(id);
-    let deps = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_raw(p)).filter(|&d| d != id).collect();
+    let interned_deps: Vec<TemplateId> = tpl.imports.iter().filter_map(|i| resolve_rel(path, &i.path)).map(|p| self.intern_path_bounded(p)).filter(|&d| d != id).collect();
+    let deps = interned_deps.into_iter().filter(|d| self.entries.contains_key(d)).collect();
     self.set_dependencies_inner(id, deps);
     let affected = self.reverse_dependents_many([id]);
     self.invalidate_resolved(&affected);
@@ -3038,17 +3075,23 @@ impl TemplateCache {
     self.entries.insert(id, Entry::new(path));
     id
   }
-  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
-    let pb = normalize_path(path.as_ref());
+  fn intern_path_bounded(&mut self, pb: PathBuf) -> TemplateId {
     if let Some(&id) = self.path_to_id.get(pb.as_path()) {
       return id;
     }
-    self.prune_unbound_to(self.max_artifacts.saturating_mul(2).saturating_sub(1));
+    self.prune_unbound_to(self.max_unbound().saturating_sub(1));
     let id = self.intern_path_raw(pb);
     self.unbound_queue.push_back(id);
     id
   }
-  fn set_dependencies_inner(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
+  pub fn intern_path(&mut self, path: impl AsRef<Path>) -> TemplateId {
+    self.intern_path_bounded(normalize_path(path.as_ref()))
+  }
+  fn set_dependencies_inner(&mut self, parent: TemplateId, mut deps: HashSet<TemplateId>) {
+    if !self.entries.contains_key(&parent) {
+      return;
+    }
+    deps.retain(|&d| d != parent && self.entries.contains_key(&d));
     let old_deps = self.entries.get_mut(&parent).map(|e| std::mem::take(&mut e.deps)).unwrap_or_default();
     for &d in &deps {
       if let Some(e) = self.entries.get_mut(&d) {
@@ -3068,6 +3111,9 @@ impl TemplateCache {
     }
   }
   pub fn set_dependencies(&mut self, parent: TemplateId, deps: HashSet<TemplateId>) {
+    if !self.entries.contains_key(&parent) {
+      return;
+    }
     self.set_dependencies_inner(parent, deps);
     let affected = self.reverse_dependents_many([parent]);
     self.invalidate_resolved(&affected);
@@ -3537,15 +3583,27 @@ mod watcher_impl {
       Self::attach_inner(watcher, cache, on_inv, false)
     }
     fn attach_inner(watcher: Arc<Watcher>, cache: Arc<RwLock<TemplateCache>>, on_inv: Option<InvalidationListener>, owns_watcher: bool) -> Self {
-      let raw_root = normalize_path(&watcher.url().to_file_path().unwrap_or_else(|()| PathBuf::from(watcher.url().path())));
+      let raw_root = url_to_normalized_path(watcher.url().to_file_path(), watcher.url().path());
       let canon_root = std::fs::canonicalize(&raw_root).ok().map(|c| normalize_path(&c)).filter(|c| c != &raw_root);
       let unsub = watcher.on_event(move |ev: WatchEvent| {
-        let path = normalize_path(&ev.url.to_file_path().unwrap_or_else(|()| PathBuf::from(ev.url.path())));
+        let path = url_to_normalized_path(ev.url.to_file_path(), ev.url.path());
         let is_root = path == raw_root || canon_root.as_deref() == Some(path.as_path());
         let rel_path = canon_root.as_deref().and_then(|c| path.strip_prefix(c).ok()).or_else(|| path.strip_prefix(&raw_root).ok()).map(normalize_path).filter(|p| !p.as_os_str().is_empty());
         let alt_path = canon_root.as_deref().zip(rel_path.as_deref()).map(|(c, rp)| normalize_path(&if path.starts_with(c) { raw_root.join(rp) } else { c.join(rp) }));
         let inv = match ev.kind {
-          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify | WatchEventKind::Any if is_template_path(&path) => {
+          WatchEventKind::Any if is_root => {
+            let prefixes = [Some(raw_root.as_path()), canon_root.as_deref(), None];
+            Some(lock::write(&cache).evict_dir_prefixes(&prefixes, true))
+          }
+          WatchEventKind::Any if is_template_path(&path) => {
+            let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
+            let prefixes = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()];
+            let mut c = lock::write(&cache);
+            let mut evicted = c.evict_paths(&paths);
+            evicted.extend(c.evict_dir_prefixes(&prefixes, false));
+            Some(evicted)
+          }
+          WatchEventKind::Remove | WatchEventKind::Create | WatchEventKind::Modify if is_template_path(&path) => {
             let paths: Vec<&Path> = [Some(path.as_path()), alt_path.as_deref(), rel_path.as_deref()].into_iter().flatten().collect();
             Some(lock::write(&cache).evict_paths(&paths))
           }
@@ -3574,6 +3632,10 @@ mod watcher_impl {
     fn drop(&mut self) {
       self.dispose();
     }
+  }
+  fn url_to_normalized_path(file_path: Result<PathBuf, ()>, raw_path: &str) -> PathBuf {
+    let path = file_path.unwrap_or_else(|()| cordis_fs::decode_percent_strict(raw_path).map_or_else(|| PathBuf::from(raw_path), PathBuf::from));
+    normalize_path(&path)
   }
   pub fn is_template_path(path: &Path) -> bool {
     path.extension().and_then(|e| e.to_str()).is_some_and(|e| e.eq_ignore_ascii_case("cordis") || e.eq_ignore_ascii_case("astro"))

@@ -2172,3 +2172,271 @@ fn clock_eviction_retains_hot_hits_under_concurrent_rendering_and_shrinking() {
   assert!(svc.get_by_path("hot/Page.cordis").is_some(), "hot page should survive CLOCK eviction");
   assert!(svc.get_by_path("hot/Leaf.cordis").is_some(), "hot leaf component should survive CLOCK eviction");
 }
+
+#[test]
+fn bind_caps_missing_import_unbound_entries_and_preserves_bound_edges() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(4);
+  let max_unbound = cache.max_artifacts() * 2;
+
+  // 1. A single template referencing many non-existent imports must respect max_unbound().
+  let mut many_imports = String::from("---\n");
+  for i in 0..60 {
+    many_imports.push_str(&format!("import M{i} from \"./missing_{i}.cordis\";\n"));
+  }
+  many_imports.push_str("---\n<p>single</p>");
+  cache.compile_and_insert("pages/single.cordis", &many_imports).unwrap();
+  assert!(cache.get_by_path("pages/single.cordis").is_some());
+  assert!(cache.entry_count() <= 1 + max_unbound, "unbound missing imports must be capped, got {}", cache.entry_count());
+
+  // 2. Multiple bound templates referencing many non-existent imports must stay within bound + max_unbound
+  //    while preserving bound entries and active dependency edges to real components.
+  cache.invalidate_path("pages/single.cordis");
+  let real = cache.compile_and_insert("components/Real.cordis", "<b>real</b>").unwrap();
+  for page_idx in 0..3 {
+    let mut src = String::from("---\nimport Real from \"../components/Real.cordis\";\n");
+    for i in 0..30 {
+      src.push_str(&format!("import G{i} from \"../ghost/p{page_idx}_m{i}.cordis\";\n"));
+    }
+    src.push_str("---\n<main><Real /></main>");
+    cache.compile_and_insert(format!("pages/p{page_idx}.cordis"), &src).unwrap();
+    assert!(cache.entry_count() <= 4 + max_unbound, "entry_count exceeded bound + max_unbound: {}", cache.entry_count());
+  }
+
+  // Bound templates remain intact and active dependency edges to `Real.cordis` still invalidate dependents.
+  assert!(cache.get_by_path("components/Real.cordis").is_some());
+  assert!(cache.get_by_path("pages/p0.cordis").is_some());
+  assert!(cache.get_by_path("pages/p1.cordis").is_some());
+  assert!(cache.get_by_path("pages/p2.cordis").is_some());
+
+  let invalidated = cache.invalidate_path("components/Real.cordis");
+  assert!(invalidated.contains(&real.id));
+  assert!(cache.get_by_path("pages/p0.cordis").is_none());
+  assert!(cache.get_by_path("pages/p1.cordis").is_none());
+  assert!(cache.get_by_path("pages/p2.cordis").is_none());
+
+  // 3. Repeated re-binds of a path with distinct missing imports remain bounded and shrink cleanly.
+  for round in 0..20 {
+    let mut src = String::from("---\n");
+    for i in 0..12 {
+      src.push_str(&format!("import R{i} from \"./round_{round}_m{i}.cordis\";\n"));
+    }
+    src.push_str(&format!("---\n<p>round-{round}</p>"));
+    cache.compile_and_insert("pages/churn.cordis", &src).unwrap();
+    assert!(cache.entry_count() <= 1 + max_unbound, "re-bind churn exceeded cap: {}", cache.entry_count());
+  }
+
+  cache.set_max_artifacts(2);
+  assert!(cache.entry_count() <= 2 + 4, "shrinking cap must bound entries, got {}", cache.entry_count());
+}
+
+#[test]
+fn clock_eviction_second_chance_and_bounds_under_pressure() {
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(4);
+
+  cache.compile_and_insert("a.cordis", "<p>a</p>").unwrap();
+  cache.compile_and_insert("b.cordis", "<p>b</p>").unwrap();
+  cache.compile_and_insert("c.cordis", "<p>c</p>").unwrap();
+  cache.compile_and_insert("d.cordis", "<p>d</p>").unwrap();
+
+  // Touch `a` and `b` so they get a CLOCK second chance.
+  assert!(cache.get_by_path("a.cordis").is_some());
+  assert!(cache.get_by_path("b.cordis").is_some());
+
+  // Inserting `e` and `f` sweeps past `a` and `b` (clearing their reference bits and requeuing them)
+  // and evicts unreferenced `c` and `d`. Queue order becomes [a(0), b(0), e(0), f(0)].
+  cache.compile_and_insert("e.cordis", "<p>e</p>").unwrap();
+  cache.compile_and_insert("f.cordis", "<p>f</p>").unwrap();
+  assert!(cache.get_by_path("c.cordis").is_none(), "unreferenced c should be evicted");
+  assert!(cache.get_by_path("d.cordis").is_none(), "unreferenced d should be evicted");
+  assert_eq!(cache.artifact_count(), 4);
+  assert_eq!(cache.entry_count(), 4);
+
+  // Without re-touching `a` or `b`, inserting `g` and `h` must now evict `a` and `b`
+  // (proving their second-chance reference bits were cleared on the prior sweep).
+  cache.compile_and_insert("g.cordis", "<p>g</p>").unwrap();
+  cache.compile_and_insert("h.cordis", "<p>h</p>").unwrap();
+  assert!(cache.get_by_path("a.cordis").is_none(), "a should be evicted once its second chance is consumed");
+  assert!(cache.get_by_path("b.cordis").is_none(), "b should be evicted once its second chance is consumed");
+  assert!(cache.get_by_path("e.cordis").is_some(), "e should still be present");
+  assert!(cache.get_by_path("f.cordis").is_some(), "f should still be present");
+  assert_eq!(cache.artifact_count(), 4);
+  assert_eq!(cache.entry_count(), 4);
+}
+
+#[test]
+fn template_cache_validates_dependency_endpoints_and_prunes_orphans() {
+  use std::collections::HashSet;
+
+  use cordis_template::TemplateId;
+
+  let mut cache = TemplateCache::new();
+  let parent = cache.compile_and_insert("parent.cordis", "<p>parent</p>").unwrap().id;
+  let child = cache.compile_and_insert("child.cordis", "<p>child</p>").unwrap().id;
+  let ghost_parent = TemplateId(999_999);
+  let ghost_dep = TemplateId(888_888);
+
+  // 1. add_dependency ignores unknown parents, unknown deps, and self-edges.
+  cache.add_dependency(ghost_parent, child);
+  cache.add_dependency(parent, ghost_dep);
+  cache.add_dependency(child, child);
+
+  // Evict parent, then attempt to add_dependency and set_dependencies from the evicted parent.
+  cache.invalidate(parent);
+  assert!(cache.get_by_id(parent).is_none());
+  cache.add_dependency(parent, child);
+  cache.set_dependencies(parent, HashSet::from([child]));
+
+  // Invalidating child must now fully prune it so entry_count() drops to 0 (no ghost parent leaked in rdeps).
+  cache.invalidate(child);
+  assert_eq!(cache.entry_count(), 0, "ghost parent IDs must not block orphan pruning");
+
+  // 2. set_dependencies filters out self-edges and unknown targets while preserving valid edges.
+  let a = cache.compile_and_insert("a.cordis", "<p>a</p>").unwrap().id;
+  let b = cache.compile_and_insert("b.cordis", "<p>b</p>").unwrap().id;
+  cache.set_dependencies(a, HashSet::from([a, b, ghost_dep]));
+  let inv = cache.invalidate(b);
+  assert!(inv.contains(&b) && inv.contains(&a), "valid edge a -> b must still invalidate a");
+  assert_eq!(cache.entry_count(), 0, "all entries must be pruned after invalidation");
+
+  // 3. Eviction under max_artifacts pressure also reclaims entries without leaking stubs.
+  cache.set_max_artifacts(1);
+  let x = cache.compile_and_insert("x.cordis", "<p>x</p>").unwrap().id;
+  cache.add_dependency(ghost_parent, x);
+  cache.set_dependencies(ghost_parent, HashSet::from([x]));
+  let y = cache.compile_and_insert("y.cordis", "<p>y</p>").unwrap().id;
+  assert!(cache.get_by_id(x).is_none());
+  assert_eq!(cache.entry_count(), 1, "evicted x must be pruned when only ghost parents referenced it");
+  cache.invalidate(y);
+  assert_eq!(cache.entry_count(), 0);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn template_watcher_percent_decodes_virtual_urls_and_prioritizes_root_overflows() {
+  use std::sync::{Arc, RwLock};
+  use std::time::Duration;
+
+  use cordis_fs::{Fs, MemoryFs, MkdirOptions, RemoveOptions, WatchEvent, WatchEventKind, WatchOptions, Watcher, WriteOptions};
+  use cordis_template::TemplateWatcher;
+
+  // 1. MemoryFs watch events with percent-encoded spaces and Unicode paths evict matching entries while preserving unrelated roots.
+  let fs = Fs::new();
+  let _mount = fs.mount("mem://", Arc::new(MemoryFs::new())).unwrap();
+  fs.mkdir("mem:///my%20site/nested%20dir", MkdirOptions { recursive: true }).await.unwrap();
+  let file_url = "mem:///my%20site/nested%20dir/caf%C3%A9.cordis";
+  fs.write_file(file_url, "<p>v1</p>", WriteOptions::default()).await.unwrap();
+
+  let cache = Arc::new(RwLock::new(TemplateCache::new()));
+  let seed = |cache: &Arc<RwLock<TemplateCache>>| {
+    let mut c = cache.write().unwrap();
+    c.compile_and_insert("/my site/nested dir/café.cordis", "<p>abs</p>").unwrap();
+    c.compile_and_insert("nested dir/café.cordis", "<p>rel</p>").unwrap();
+    c.compile_and_insert("/other site/keep.cordis", "<p>keep</p>").unwrap();
+  };
+  seed(&cache);
+
+  let notify = Arc::new(tokio::sync::Notify::new());
+  let n = Arc::clone(&notify);
+  let watcher = TemplateWatcher::watch(&fs, "mem:///my%20site", Arc::clone(&cache), Some(10), Some(Arc::new(move |_| n.notify_waiters()))).unwrap();
+
+  // Edit triggers percent-decoded Modify invalidation.
+  fs.write_file(file_url, "<p>v2</p>", WriteOptions::default()).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let gone = {
+        let c = cache.read().unwrap();
+        c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
+      };
+      if gone {
+        break;
+      }
+      notify.notified().await;
+    }
+  })
+  .await
+  .expect("timed out waiting for percent-encoded MemoryFs edit invalidation");
+  assert!(cache.read().unwrap().get_by_path("/other site/keep.cordis").is_some(), "unrelated root must survive edit");
+
+  // Remove triggers percent-decoded Remove invalidation.
+  seed(&cache);
+  fs.remove(file_url, RemoveOptions::default()).await.unwrap();
+  tokio::time::timeout(Duration::from_secs(3), async {
+    loop {
+      let gone = {
+        let c = cache.read().unwrap();
+        c.get_by_path("/my site/nested dir/café.cordis").is_none() && c.get_by_path("nested dir/café.cordis").is_none()
+      };
+      if gone {
+        break;
+      }
+      notify.notified().await;
+    }
+  })
+  .await
+  .expect("timed out waiting for percent-encoded MemoryFs remove invalidation");
+  assert!(cache.read().unwrap().get_by_path("/other site/keep.cordis").is_some(), "unrelated root must survive remove");
+  watcher.dispose();
+
+  // Synthetic MemoryFs overflow on percent-encoded root URL evicts nested + relative entries while keeping unrelated roots.
+  let mem_root = url::Url::parse("mem:///my%20site").unwrap();
+  let mem_overflow = Arc::new(Watcher::new(mem_root.clone(), WatchOptions::default()));
+  let _mem_overflow_tpl = TemplateWatcher::attach(Arc::clone(&mem_overflow), Arc::clone(&cache), None);
+  seed(&cache);
+  mem_overflow.emit_event(WatchEvent { url: mem_root, kind: WatchEventKind::Any });
+  {
+    let c = cache.read().unwrap();
+    assert!(c.get_by_path("/my site/nested dir/café.cordis").is_none());
+    assert!(c.get_by_path("nested dir/café.cordis").is_none());
+    assert!(c.get_by_path("/other site/keep.cordis").is_some());
+  }
+  mem_overflow.dispose();
+
+  // 2. WatchEventKind::Any overflow on .astro and .cordis root directories evicts nested templates and relative keys.
+  for (root_str, abs_nested, rel_nested) in
+    [("file:///templates/site.astro", "/templates/site.astro/pages/index.cordis", "pages/index.cordis"), ("file:///templates/app.cordis", "/templates/app.cordis/pages/home.astro", "pages/home.astro")]
+  {
+    let root_url = url::Url::parse(root_str).unwrap();
+    let w = Arc::new(Watcher::new(root_url.clone(), WatchOptions::default()));
+    let c = Arc::new(RwLock::new(TemplateCache::new()));
+    {
+      let mut cw = c.write().unwrap();
+      cw.compile_and_insert(abs_nested, "<p>abs</p>").unwrap();
+      cw.compile_and_insert(rel_nested, "<p>rel</p>").unwrap();
+      cw.compile_and_insert("/unrelated/keep.cordis", "<p>keep</p>").unwrap();
+    }
+    let _tw = TemplateWatcher::attach(Arc::clone(&w), Arc::clone(&c), None);
+    w.emit_event(WatchEvent { url: root_url, kind: WatchEventKind::Any });
+    let cr = c.read().unwrap();
+    assert!(cr.get_by_path(abs_nested).is_none(), "nested abs template must be evicted on {root_str} root overflow");
+    assert!(cr.get_by_path(rel_nested).is_none(), "relative template must be evicted on {root_str} root overflow");
+    assert!(cr.get_by_path("/unrelated/keep.cordis").is_some(), "unrelated root must survive {root_str} root overflow");
+    w.dispose();
+  }
+
+  // 3. Non-root WatchEventKind::Any on a .astro or .cordis subdirectory evicts nested templates while preserving siblings.
+  let root_url = url::Url::parse("file:///templates").unwrap();
+  let sub_w = Arc::new(Watcher::new(root_url, WatchOptions::default()));
+  let sub_c = Arc::new(RwLock::new(TemplateCache::new()));
+  {
+    let mut cw = sub_c.write().unwrap();
+    cw.compile_and_insert("/templates/dir.astro/page.cordis", "<p>a</p>").unwrap();
+    cw.compile_and_insert("dir.astro/page.cordis", "<p>a-rel</p>").unwrap();
+    cw.compile_and_insert("/templates/dir.cordis/page.astro", "<p>b</p>").unwrap();
+    cw.compile_and_insert("dir.cordis/page.astro", "<p>b-rel</p>").unwrap();
+    cw.compile_and_insert("/templates/keep.cordis", "<p>keep</p>").unwrap();
+  }
+  let _sub_tw = TemplateWatcher::attach(Arc::clone(&sub_w), Arc::clone(&sub_c), None);
+  sub_w.emit_event(WatchEvent { url: url::Url::parse("file:///templates/dir.astro").unwrap(), kind: WatchEventKind::Any });
+  sub_w.emit_event(WatchEvent { url: url::Url::parse("file:///templates/dir.cordis").unwrap(), kind: WatchEventKind::Any });
+  {
+    let cr = sub_c.read().unwrap();
+    assert!(cr.get_by_path("/templates/dir.astro/page.cordis").is_none());
+    assert!(cr.get_by_path("dir.astro/page.cordis").is_none());
+    assert!(cr.get_by_path("/templates/dir.cordis/page.astro").is_none());
+    assert!(cr.get_by_path("dir.cordis/page.astro").is_none());
+    assert!(cr.get_by_path("/templates/keep.cordis").is_some());
+  }
+  sub_w.dispose();
+}

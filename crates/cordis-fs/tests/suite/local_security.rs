@@ -1646,3 +1646,130 @@ async fn local_fs_root_cache_o1_lru_eviction_and_invalidation() {
   assert_eq!(one.stat(u2, true, &c2).await.unwrap().size, 1);
   assert!(one.root_cache_len() == 1 && !one.root_cache_contains(&r1) && one.root_cache_contains(&r2));
 }
+
+#[tokio::test]
+async fn confined_bounded_reads_reject_symlinks_dirs_and_fifos_sync_and_async() {
+  use cordis_fs::{read_bounded_bytes, read_bounded_bytes_async, read_bounded_bytes_display, read_bounded_string_async, read_bounded_string_display};
+  use std::io::ErrorKind;
+
+  let (dir, outside) = (TempDir::new("bounded-read-sec"), TempDir::new("bounded-read-out"));
+  let reg = dir.write("hello.txt", b"hello bounded");
+  let sub = dir.mkdir("subdir");
+  let secret = outside.write("secret.txt", b"secret-content");
+  let leaf_link = dir.symlink(&secret, "leaf_link.txt");
+  let dangling = dir.symlink(outside.join("missing.txt"), "dangling.txt");
+  let fifo = dir.join("pipe.fifo");
+  assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
+
+  // 1. Regular file: valid, exact limit, over limit (with display path preserved)
+  assert_eq!(read_bounded_bytes(&reg, 64).unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_bytes(&reg, 13).unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_bytes_async(&reg, 64).await.unwrap(), b"hello bounded");
+  assert_eq!(read_bounded_string_async(&reg, 64).await.unwrap(), "hello bounded");
+  let disp = Path::new("virtual/display.txt");
+  let over_err = read_bounded_string_display(&reg, disp, 5).unwrap_err();
+  assert_eq!(over_err.kind(), ErrorKind::InvalidData);
+  assert!(over_err.to_string().contains("virtual/display.txt") && over_err.to_string().contains("exceeds maximum allowed size"));
+  let over_async = read_bounded_bytes_async(&reg, 5).await.unwrap_err();
+  assert_eq!(over_async.kind(), ErrorKind::InvalidData);
+
+  // 2. Leaf symlinks (pointing to real file or dangling) rejected without following
+  assert!(read_bounded_bytes(&leaf_link, 64).is_err());
+  assert!(read_bounded_bytes_display(&leaf_link, disp, 64).is_err());
+  assert!(read_bounded_bytes_async(&leaf_link, 64).await.is_err());
+  assert!(read_bounded_string_async(&leaf_link, 64).await.is_err());
+  assert!(read_bounded_bytes(&dangling, 64).is_err());
+  assert!(read_bounded_bytes_async(&dangling, 64).await.is_err());
+
+  // 3. Directories rejected as non-regular files
+  for err in [read_bounded_bytes(&sub, 64).unwrap_err(), read_bounded_bytes_async(&sub, 64).await.unwrap_err()] {
+    assert_eq!(err.kind(), ErrorKind::InvalidInput);
+    assert!(err.to_string().contains("not a regular file"), "got: {err}");
+  }
+
+  // 4. FIFOs rejected immediately without hanging (sync and async)
+  let dl = Duration::from_secs(2);
+  let fifo_sync = fifo.clone();
+  let sync_err = tokio::time::timeout(dl, tokio::task::spawn_blocking(move || read_bounded_bytes(&fifo_sync, 64))).await.expect("sync read_bounded_bytes hung on FIFO").unwrap().unwrap_err();
+  assert_eq!(sync_err.kind(), ErrorKind::InvalidInput);
+  assert!(sync_err.to_string().contains("not a regular file"), "got: {sync_err}");
+
+  let async_err = tokio::time::timeout(dl, read_bounded_bytes_async(&fifo, 64)).await.expect("async read_bounded_bytes_async hung on FIFO").unwrap_err();
+  assert_eq!(async_err.kind(), ErrorKind::InvalidInput);
+  assert!(async_err.to_string().contains("not a regular file"), "got: {async_err}");
+}
+
+#[tokio::test]
+async fn env_fs_reader_and_confine_reject_traversal_symlinks_oversized_and_invalid_utf8() {
+  use cordis_fs::env::{DEFAULT_MAX_ENV_FILE_BYTES, EnvError, EnvLoadOptions, FileReader, FsFileReader, loader, read_bounded_regular_file};
+  use cordis_fs::{
+    ConfineError, canonicalize_confined, canonicalize_under_canon_root, has_traversal_or_abs, read_bounded_bytes_nofollow, read_bounded_string, read_bounded_string_async, read_bounded_string_nofollow,
+  };
+  use std::collections::BTreeMap;
+  use std::io::ErrorKind;
+
+  let (base, outside) = (TempDir::new("env-confine-base"), TempDir::new("env-confine-out"));
+  let secret = outside.write("secret.env", b"SECRET=escaped\n");
+  let inside_env = base.write(".env", b"APP_MODE=safe\n");
+  let nested = base.mkdir("nested");
+  let nested_file = base.write("nested/ok.env", b"NESTED=1\n");
+  let bad_utf8 = base.write("bad_utf8.env", [0xff, 0xfe, 0x00]);
+  let oversized = base.write("oversized.env", vec![b'A'; DEFAULT_MAX_ENV_FILE_BYTES + 1]);
+
+  base.symlink(&secret, "escape_leaf.env");
+  base.symlink(outside.path(), "escape_dir");
+  base.symlink(&nested, "in_dir_link");
+  base.symlink(outside.join("missing.env"), "dangling.env");
+
+  // 1. confine::has_traversal_or_abs
+  for bad in ["../a", "a/../b", "/abs/path", "/"] {
+    assert!(has_traversal_or_abs(Path::new(bad)), "expected traversal/abs: {bad:?}");
+  }
+  for ok in [".env", "nested/ok.env", "./.env"] {
+    assert!(!has_traversal_or_abs(Path::new(ok)), "expected relative: {ok:?}");
+  }
+
+  // 2. confine::canonicalize_confined & canonicalize_under_canon_root
+  let canon_base = std::fs::canonicalize(base.path()).unwrap();
+  assert!(matches!(canonicalize_confined(base.path(), base.path(), false), Err(ConfineError::Escapes)));
+  assert!(canonicalize_confined(base.path(), base.path(), true).is_ok());
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_leaf.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("escape_dir/secret.env"), true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_under_canon_root(&canon_base, &secret, true), Err(ConfineError::Escapes)));
+  assert!(matches!(canonicalize_confined(base.path(), &base.join("dangling.env"), true), Err(ConfineError::TargetIo(_))));
+  assert!(matches!(canonicalize_confined(&base.join("missing_base"), &inside_env, true), Err(ConfineError::BaseIo(_))));
+  assert_eq!(canonicalize_under_canon_root(&canon_base, &nested_file, false).unwrap(), std::fs::canonicalize(&nested_file).unwrap());
+
+  // 3. confine nofollow & invalid UTF-8 bounded reads
+  assert!(read_bounded_bytes_nofollow(&base.join("in_dir_link/ok.env"), 64).is_err());
+  assert!(read_bounded_string_nofollow(&base.join("escape_leaf.env"), 64).is_err());
+  assert_eq!(read_bounded_string_nofollow(&nested_file, 64).unwrap(), "NESTED=1\n");
+  assert_eq!(read_bounded_string(&bad_utf8, 64).unwrap_err().kind(), ErrorKind::InvalidData);
+  assert_eq!(read_bounded_string_async(&bad_utf8, 64).await.unwrap_err().kind(), ErrorKind::InvalidData);
+
+  // 4. env::FsFileReader negative security checks
+  let reader = FsFileReader::new(base.path());
+  assert_eq!(reader.read_to_string(".env").unwrap(), "APP_MODE=safe\n");
+  for bad in ["../secret.env", "nested/../../secret.env", "/etc/hosts", "bad\0path", "escape_leaf.env", "escape_dir/secret.env"] {
+    assert!(matches!(reader.read_to_string(bad), Err(EnvError::PermissionDenied(_))), "expected PermissionDenied for {bad:?}");
+  }
+  assert!(matches!(reader.read_to_string("missing.env"), Err(EnvError::NotFound(_))));
+  assert!(matches!(reader.read_to_string("dangling.env"), Err(EnvError::NotFound(_))));
+  assert!(matches!(reader.read_to_string("oversized.env"), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+  assert!(matches!(reader.read_to_string("bad_utf8.env"), Err(EnvError::Io(_))));
+  assert!(matches!(read_bounded_regular_file(&oversized, &oversized, 16), Err(EnvError::Io(ref m)) if m.contains("exceeds maximum allowed size")));
+
+  // 5. env::loader explicit & default cascade with NUL / oversized / symlink escape
+  let cfg_path = base.join("cordis.toml");
+  let cfg_str = cfg_path.to_string_lossy();
+  let empty_penv = BTreeMap::new();
+  let ok_res = loader::load_cli_env_for_config_with_process_env(&cfg_str, &EnvLoadOptions::default(), &empty_penv).unwrap();
+  assert_eq!(ok_res.loaded.env.get("APP_MODE"), Some("safe"));
+
+  let nul_opts = EnvLoadOptions { env_files: vec!["bad\0.env".into()], ..Default::default() };
+  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &nul_opts, &empty_penv), Err(EnvError::Config(_))));
+  let big_opts = EnvLoadOptions { env_files: vec!["oversized.env".into()], ..Default::default() };
+  assert!(matches!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &big_opts, &empty_penv), Err(EnvError::Io(_))));
+  let sym_opts = EnvLoadOptions { env_files: vec!["escape_leaf.env".into()], ..Default::default() };
+  assert!(loader::load_cli_env_for_config_with_process_env(&cfg_str, &sym_opts, &empty_penv).is_err());
+}

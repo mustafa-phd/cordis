@@ -1604,6 +1604,87 @@ async fn stream_compression_respects_threshold_for_sized_streams_and_static_file
   }
 }
 
+#[tokio::test]
+async fn encode_ntex_response_reconciles_content_length_and_transfers_buffers() {
+  let ctx = Context::new();
+  let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+  // Stale Content-Length on FinalizedBody::Bytes (owned Vec-backed Bytes) must be overwritten with actual body len.
+  server
+    .get_async(&ctx, "/stale-bytes", |_, res| async move {
+      res.set_header("content-length", "999").bytes(Bytes::from(b"hello".to_vec()));
+      Ok(())
+    })
+    .unwrap();
+
+  // Shared/static Bytes on FinalizedBody::Bytes and FinalizedBody::Stream must also transfer cleanly.
+  let shared = Bytes::from(b"shared-payload".to_vec());
+  let shared_clone = shared.clone();
+  server
+    .get_async(&ctx, "/shared-bytes", move |_, res| {
+      let b = shared_clone.clone();
+      async move {
+        res.set_header("content-length", "1").bytes(b);
+        Ok(())
+      }
+    })
+    .unwrap();
+  server
+    .get_async(&ctx, "/stream-mixed", |_, res| async move {
+      let owned = Bytes::from(b"owned-".to_vec());
+      let static_slice = Bytes::from_static(b"static");
+      let s = stream::iter(vec![Ok(owned), Ok(static_slice)]);
+      res.stream(Box::pin(s));
+      Ok(())
+    })
+    .unwrap();
+
+  // Non-zero Content-Length on FinalizedBody::Empty must be stripped so the client does not hang waiting for bytes.
+  server
+    .get_async(&ctx, "/empty-nonzero-cl", |_, res| async move {
+      res.set_header("content-length", "42").status(200).bytes(Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+
+  // Explicit zero Content-Length on FinalizedBody::Empty is preserved.
+  server
+    .get_async(&ctx, "/empty-zero-cl", |_, res| async move {
+      res.set_header("content-length", "0").status(200).bytes(Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+
+  // HEAD response preserves declared Content-Length without emitting a body.
+  server
+    .get_async(&ctx, "/head-declared", |_, res| async move {
+      res.set_header("content-length", "1234").status(200).bytes(Bytes::new());
+      Ok(())
+    })
+    .unwrap();
+
+  let r_bytes = send(&server, TestRequest::get("/stale-bytes")).await;
+  assert_eq!((r_bytes.status(), r_bytes.header("content-length").as_deref(), r_bytes.body()), (200, Some("5"), &b"hello"[..]));
+
+  let r_shared = send(&server, TestRequest::get("/shared-bytes")).await;
+  assert_eq!((r_shared.status(), r_shared.header("content-length").as_deref(), r_shared.body()), (200, Some("14"), shared.as_ref()));
+
+  let r_stream = send(&server, TestRequest::get("/stream-mixed")).await;
+  assert_eq!((r_stream.status(), r_stream.body()), (200, &b"owned-static"[..]));
+
+  let r_empty_nz = send(&server, TestRequest::get("/empty-nonzero-cl")).await;
+  assert_eq!((r_empty_nz.status(), r_empty_nz.body()), (200, &b""[..]));
+  assert_ne!(r_empty_nz.header("content-length").as_deref(), Some("42"));
+
+  let r_empty_z = send(&server, TestRequest::get("/empty-zero-cl")).await;
+  assert_eq!((r_empty_z.status(), r_empty_z.header("content-length").as_deref(), r_empty_z.body()), (200, Some("0"), &b""[..]));
+
+  let r_head = send(&server, TestRequest::head("/head-declared")).await;
+  assert_eq!((r_head.status(), r_head.header("content-length").as_deref(), r_head.body()), (200, Some("1234"), &b""[..]));
+
+  ctx.fiber().dispose().await.unwrap();
+}
+
 #[cfg(feature = "static-files")]
 mod static_files {
   use std::sync::Arc;
@@ -2623,5 +2704,183 @@ mod static_files {
 
       ctx.fiber().dispose().await.unwrap();
     }
+  }
+
+  #[tokio::test]
+  async fn static_files_reconciles_concurrent_mutations_version_mismatch_head_and_ranges() {
+    use cordis_fs::{BoxFuture, Capabilities, FsError, FsErrorCode, FsProvider, FsResult, OpContext, ReadOptions, ReadResult, RealpathResult, ResolveAndStatResult, StatOptions, Stats, SupportedOps};
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use url::Url;
+
+    #[derive(Clone)]
+    enum ReadAction {
+      Overwrite(Vec<u8>),
+      VersionMismatch,
+    }
+
+    struct ScriptedMutatingFs {
+      inner: LocalFs,
+      target_path: PathBuf,
+      strip_version: AtomicBool,
+      actions: Mutex<std::collections::VecDeque<ReadAction>>,
+      read_calls: AtomicUsize,
+    }
+
+    impl ScriptedMutatingFs {
+      fn new(target_path: PathBuf) -> Self {
+        Self { inner: LocalFs::new(), target_path, strip_version: AtomicBool::new(false), actions: Mutex::new(std::collections::VecDeque::new()), read_calls: AtomicUsize::new(0) }
+      }
+      fn set_script(&self, strip_version: bool, actions: Vec<ReadAction>) {
+        self.strip_version.store(strip_version, Ordering::SeqCst);
+        self.read_calls.store(0, Ordering::SeqCst);
+        *self.actions.lock().unwrap() = actions.into();
+      }
+      fn maybe_strip_version(&self, mut s: Stats) -> Stats {
+        if self.strip_version.load(Ordering::SeqCst) {
+          s.version = None;
+        }
+        s
+      }
+    }
+
+    impl FsProvider for ScriptedMutatingFs {
+      fn capabilities(&self) -> Capabilities {
+        self.inner.capabilities()
+      }
+      fn supported_ops(&self) -> SupportedOps {
+        self.inner.supported_ops()
+      }
+      fn read(&self, url: Url, opts: ReadOptions, ctx: &OpContext) -> BoxFuture<'_, FsResult<ReadResult>> {
+        self.read_calls.fetch_add(1, Ordering::SeqCst);
+        let action = self.actions.lock().unwrap().pop_front();
+        match action {
+          Some(ReadAction::VersionMismatch) => Box::pin(async move { Err(FsError::new(FsErrorCode::VersionMismatch, Some(url), "injected version mismatch")) }),
+          Some(ReadAction::Overwrite(data)) => {
+            std::fs::write(&self.target_path, data).expect("mutate fixture file");
+            self.inner.read(url, opts, ctx)
+          }
+          None => self.inner.read(url, opts, ctx),
+        }
+      }
+      fn stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<Stats>> {
+        let fut = self.inner.stat(url, follow, ctx);
+        Box::pin(async move { fut.await.map(|s| self.maybe_strip_version(s)) })
+      }
+      fn realpath(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
+        self.inner.realpath(url, ctx)
+      }
+      fn resolve_and_stat(&self, url: Url, follow: bool, ctx: &OpContext) -> BoxFuture<'_, FsResult<ResolveAndStatResult>> {
+        let fut = self.inner.resolve_and_stat(url, follow, ctx);
+        Box::pin(async move {
+          fut.await.map(|mut r| {
+            r.stats = self.maybe_strip_version(r.stats);
+            r
+          })
+        })
+      }
+      fn resolve_and_stat_batch(&self, urls: &[Url], opts: StatOptions, ctx: &OpContext) -> BoxFuture<'_, Vec<FsResult<ResolveAndStatResult>>> {
+        let fut = self.inner.resolve_and_stat_batch(urls, opts, ctx);
+        Box::pin(async move {
+          fut
+            .await
+            .into_iter()
+            .map(|res| {
+              res.map(|mut r| {
+                r.stats = self.maybe_strip_version(r.stats);
+                r
+              })
+            })
+            .collect()
+        })
+      }
+    }
+
+    let dir = TempDirGuard::new("cordis-static-framing-reconcile");
+    let target = dir.path().join("data.txt");
+    write_files(dir.path(), &[("data.txt", b"hello")]);
+    let provider = Arc::new(ScriptedMutatingFs::new(target.clone()));
+    let (ctx, server, _mount) = mount_static(dir.path(), provider.clone(), no_comp(), |c| {
+      c.fallthrough = false;
+    })
+    .await;
+
+    // 1. Concurrent file growth (with version=None to directly exercise read byte-count verification): retries and serves grown file.
+    std::fs::write(&target, b"hello").unwrap();
+    provider.set_script(true, vec![ReadAction::Overwrite(b"hello-grown-world".to_vec())]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some("17"), &b"hello-grown-world"[..]));
+    assert!(provider.read_calls.load(Ordering::SeqCst) >= 2);
+
+    // 2. Concurrent file growth with version enabled (if_match triggers VersionMismatch or read-length mismatch): retries and succeeds.
+    std::fs::write(&target, b"short").unwrap();
+    provider.set_script(false, vec![ReadAction::Overwrite(b"much-longer-content".to_vec())]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some("19"), &b"much-longer-content"[..]));
+
+    // 3. Concurrent file shrinkage (version=None): retries and serves shrunk file with exact Content-Length.
+    std::fs::write(&target, b"0123456789").unwrap();
+    provider.set_script(true, vec![ReadAction::Overwrite(b"0123".to_vec())]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some("4"), &b"0123"[..]));
+
+    // 4. Concurrent truncation to zero bytes (version=None): retries and serves empty body with Content-Length: 0.
+    std::fs::write(&target, b"nonempty").unwrap();
+    provider.set_script(true, vec![ReadAction::Overwrite(Vec::new())]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some("0"), &b""[..]));
+
+    // 5. Explicit VersionMismatch retries and recovers within attempt budget.
+    std::fs::write(&target, b"stable-body").unwrap();
+    provider.set_script(false, vec![ReadAction::VersionMismatch, ReadAction::VersionMismatch]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!((r.status, r.header("content-length").as_deref(), r.body.as_slice()), (200, Some("11"), &b"stable-body"[..]));
+    assert_eq!(provider.read_calls.load(Ordering::SeqCst), 3);
+
+    // 6. Retry exhaustion on persistent VersionMismatch returns 500 internal error.
+    provider.set_script(false, vec![ReadAction::VersionMismatch; 6]);
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!(r.status, 500);
+    assert_eq!(provider.read_calls.load(Ordering::SeqCst), 5);
+
+    // 7. Retry exhaustion on persistent concurrent growth returns 500 (never mismatched framing).
+    std::fs::write(&target, b"a").unwrap();
+    provider.set_script(
+      true,
+      vec![
+        ReadAction::Overwrite(b"aa".to_vec()),
+        ReadAction::Overwrite(b"aaa".to_vec()),
+        ReadAction::Overwrite(b"aaaa".to_vec()),
+        ReadAction::Overwrite(b"aaaaa".to_vec()),
+        ReadAction::Overwrite(b"aaaaaa".to_vec()),
+      ],
+    );
+    let r = send(&server, TestRequest::get("/data.txt")).await;
+    assert_eq!(r.status, 500);
+
+    // 8. HEAD request returns declared Content-Length without reading body.
+    std::fs::write(&target, b"head-payload-123").unwrap();
+    provider.set_script(false, vec![]);
+    let r_head = send(&server, TestRequest::head("/data.txt")).await;
+    assert_eq!((r_head.status, r_head.header("content-length").as_deref(), r_head.body.as_slice()), (200, Some("16"), &b""[..]));
+    assert_eq!(provider.read_calls.load(Ordering::SeqCst), 0);
+
+    // 9. Byte-range request with concurrent growth retries and keeps Content-Range & Content-Length consistent.
+    std::fs::write(&target, b"0123456789").unwrap();
+    provider.set_script(false, vec![ReadAction::Overwrite(b"ABCDEFGHIJKLMNOP".to_vec())]);
+    let r_range = send(&server, TestRequest::get("/data.txt").header("range", "bytes=2-5")).await;
+    assert_eq!(
+      (r_range.status, r_range.header("content-range").as_deref(), r_range.header("content-length").as_deref(), r_range.body.as_slice()),
+      (206, Some("bytes 2-5/16"), Some("4"), &b"CDEF"[..])
+    );
+
+    // 10. Byte-range request where file shrinks past range start retries and returns 416 with updated total size.
+    std::fs::write(&target, b"0123456789").unwrap();
+    provider.set_script(true, vec![ReadAction::Overwrite(b"ABCD".to_vec())]);
+    let r_416 = send(&server, TestRequest::get("/data.txt").header("range", "bytes=6-9")).await;
+    assert_eq!((r_416.status, r_416.header("content-range").as_deref()), (416, Some("bytes */4")));
+
+    ctx.fiber().dispose().await.unwrap();
   }
 }

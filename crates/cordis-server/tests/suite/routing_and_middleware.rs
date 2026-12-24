@@ -315,17 +315,13 @@ mod routing_and_core {
       .unwrap();
     let api = server
       .group(&ctx, "/api")
-      .pre_handler(|_, res| {
-        Box::pin(async move {
-          res.set_header("x-api-pre", "yes");
-          Ok(None)
-        })
+      .pre_handler(|_, res| async move {
+        res.set_header("x-api-pre", "yes");
+        Ok(None)
       })
-      .on_send(|_, res| {
-        Box::pin(async move {
-          res.set_header("x-api-send", "yes");
-          Ok(())
-        })
+      .on_send(|_, res| async move {
+        res.set_header("x-api-send", "yes");
+        Ok(())
       });
     let _api_fb = api
       .fallback_async(|req, res| async move {
@@ -3904,6 +3900,125 @@ mod middleware_and_security {
     assert_eq!((st2, body2.as_slice()), (403, b"blocked".as_slice()));
     assert_eq!(hdrs2.get("x-group-on-send").as_deref(), Some("yes"));
     assert_eq!(*trace.lock().unwrap(), vec!["group_pre", "group_on_send", "route_on_send"]);
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn async_route_hooks_plain_closures_ordering_short_circuit_and_errors() {
+    use cordis_server::ServerError;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let ctx = Context::new();
+    let server = start_server(&ctx, ServerConfig { compression: CompressionConfig::disabled(), ..ServerConfig::default() }).await;
+
+    let trace = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let handler_hits = Arc::new(AtomicUsize::new(0));
+
+    let t_group_pre = Arc::clone(&trace);
+    let t_group_send = Arc::clone(&trace);
+    let group = server
+      .group(&ctx, "/hooks")
+      .pre_handler(move |req, res| {
+        let t = Arc::clone(&t_group_pre);
+        async move {
+          t.lock().unwrap().push("group:pre".into());
+          res.set_header("x-group-pre", "1");
+          if req.header("x-fail-pre").as_deref() == Some("1") {
+            return Err(HttpError::new(403, Some("pre-denied")).into());
+          }
+          if req.header("x-short-pre").as_deref() == Some("1") {
+            let mut r = HttpResponseData::new(401, bytes::Bytes::from_static(b"short-pre"));
+            r.headers.set("content-type", "text/plain");
+            return Ok(Some(r));
+          }
+          Ok(None)
+        }
+      })
+      .on_send(move |req, res| {
+        let t = Arc::clone(&t_group_send);
+        async move {
+          t.lock().unwrap().push("group:on_send".into());
+          res.set_header("x-group-send", "1");
+          if req.header("x-fail-send").as_deref() == Some("1") {
+            return Err(ServerError::internal("send-boom"));
+          }
+          Ok(())
+        }
+      });
+
+    let t_route_pre = Arc::clone(&trace);
+    let t_route_send = Arc::clone(&trace);
+    let t_handler = Arc::clone(&trace);
+    let hits = Arc::clone(&handler_hits);
+    let route_hooks = RouteHooks::new()
+      .pre_handler(move |_, res| {
+        let t = Arc::clone(&t_route_pre);
+        async move {
+          t.lock().unwrap().push("route:pre".into());
+          res.set_header("x-route-pre", "1");
+          Ok(None)
+        }
+      })
+      .on_send(move |_, res| {
+        let t = Arc::clone(&t_route_send);
+        async move {
+          t.lock().unwrap().push("route:on_send".into());
+          res.set_header("x-route-send", "1");
+          Ok(())
+        }
+      });
+
+    group
+      .register_http_with_hooks(
+        "GET",
+        "/item",
+        async_handler(move |_, res| {
+          let t = Arc::clone(&t_handler);
+          let hits = Arc::clone(&hits);
+          async move {
+            hits.fetch_add(1, Ordering::SeqCst);
+            t.lock().unwrap().push("handler".into());
+            res.text("ok");
+            Ok(())
+          }
+        }),
+        RouteOptions::new(),
+        route_hooks,
+      )
+      .unwrap();
+
+    // 1. Normal execution: ordering + header mutation
+    let ok = send(&server, TestRequest::get("/hooks/item")).await;
+    assert_eq!((ok.status, ok.text().as_str()), (200, "ok"));
+    assert_eq!(
+      (ok.header("x-group-pre").as_deref(), ok.header("x-route-pre").as_deref(), ok.header("x-group-send").as_deref(), ok.header("x-route-send").as_deref()),
+      (Some("1"), Some("1"), Some("1"), Some("1"))
+    );
+    assert_eq!(*trace.lock().unwrap(), vec!["group:pre", "route:pre", "handler", "group:on_send", "route:on_send"]);
+    assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+
+    // 2. Short-circuit in pre_handler: skips route:pre and handler, still runs on_send
+    trace.lock().unwrap().clear();
+    let short = send(&server, TestRequest::get("/hooks/item").header("x-short-pre", "1")).await;
+    assert_eq!((short.status, short.text().as_str()), (401, "short-pre"));
+    assert_eq!((short.header("x-group-send").as_deref(), short.header("x-route-send").as_deref()), (Some("1"), Some("1")));
+    assert_eq!(*trace.lock().unwrap(), vec!["group:pre", "group:on_send", "route:on_send"]);
+    assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+
+    // 3. Error propagation from pre_handler
+    trace.lock().unwrap().clear();
+    let pre_err = send(&server, TestRequest::get("/hooks/item").header("x-fail-pre", "1")).await;
+    assert_eq!(pre_err.status, 403);
+    assert_eq!(*trace.lock().unwrap(), vec!["group:pre"]);
+    assert_eq!(handler_hits.load(Ordering::SeqCst), 1);
+
+    // 4. Error propagation from on_send
+    trace.lock().unwrap().clear();
+    let send_err = send(&server, TestRequest::get("/hooks/item").header("x-fail-send", "1")).await;
+    assert_eq!(send_err.status, 500);
+    assert_eq!(*trace.lock().unwrap(), vec!["group:pre", "route:pre", "handler", "group:on_send"]);
+    assert_eq!(handler_hits.load(Ordering::SeqCst), 2);
 
     ctx.fiber().dispose().await.unwrap();
   }

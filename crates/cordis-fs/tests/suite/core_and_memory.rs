@@ -1696,6 +1696,158 @@ mod glob_walk {
     }
   }
 
+  #[test]
+  fn glob_matcher_adversarial_sequential_and_nested_braces_no_exponential_backtracking() {
+    // 30 sequential ambiguous brace groups (~181 bytes -> 2^30 naive backtracking paths)
+    let pat30 = format!("{}b", "{a,aa}".repeat(30));
+    let m30 = GlobMatcher::try_new(std::slice::from_ref(&pat30)).unwrap();
+    let t0 = Instant::now();
+    assert!(!m30.is_match(&"a".repeat(30)));
+    assert!(!m30.is_match(&"a".repeat(60)));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(45))));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(30))));
+    assert!(m30.is_match(&format!("{}b", "a".repeat(60))));
+    assert!(!m30.is_match(&format!("{}b", "a".repeat(29))));
+    assert!(!m30.is_match(&format!("{}b", "a".repeat(61))));
+    assert!(t0.elapsed() < Duration::from_millis(250), "30-group brace match took {:?}", t0.elapsed());
+
+    // 20 sequential 3-way ambiguous brace groups (3^20 paths)
+    let pat3w = format!("{}z", "{a,aa,aaa}".repeat(20));
+    let m3w = GlobMatcher::try_new(std::slice::from_ref(&pat3w)).unwrap();
+    let t1 = Instant::now();
+    assert!(!m3w.is_match(&"a".repeat(40)));
+    assert!(m3w.is_match(&format!("{}z", "a".repeat(40))));
+    assert!(t1.elapsed() < Duration::from_millis(250), "3-way brace match took {:?}", t1.elapsed());
+
+    // Nested ambiguous brace groups
+    let nested = format!("{}x", "{{a,aa},{aa,aaa}}".repeat(12));
+    let mn = GlobMatcher::try_new(std::slice::from_ref(&nested)).unwrap();
+    let t2 = Instant::now();
+    assert!(!mn.is_match(&"a".repeat(25)));
+    assert!(mn.is_match(&format!("{}x", "a".repeat(25))));
+    assert!(t2.elapsed() < Duration::from_millis(250), "nested brace match took {:?}", t2.elapsed());
+
+    // UTF-8 + wildcards + globstar + trailing /** + escapes inside brace groups
+    check_matcher(
+      &["{文档,资料}/**/报告-[甲乙]?.{txt,md}", "{a/**,b/**}", r"{x\,y,z\*w}.bin"],
+      &["文档/2026/报告-甲1.txt", "资料/报告-乙🦀.md", "a", "a/sub/f.rs", "b", "b/c", "x,y.bin", "z*w.bin"],
+      &["文档/2026/报告-丙1.txt", "文档/2026/报告-甲12.txt", "ab", "zXXw.bin"],
+    );
+  }
+
+  #[test]
+  fn glob_matcher_globstar_at_start_of_brace_alternatives() {
+    check_matcher(&["{**/foo.rs,bar.rs}"], &["foo.rs", "a/foo.rs", "a/b/foo.rs", "/a/b/foo.rs", "bar.rs"], &["a/bar.rs", "xfoo.rs", "a/xfoo.rs", "foo.rs/extra"]);
+    check_matcher(&["src/{**/a.rs,b.rs}"], &["src/a.rs", "src/x/a.rs", "src/x/y/a.rs", "src/b.rs"], &["a.rs", "src/x/b.rs", "other/a.rs", "src/xa.rs"]);
+    check_matcher(
+      &["{{**/foo.rs,bar.rs},baz.rs}", "src/{{**/a.rs,b.rs},c.rs}"],
+      &["foo.rs", "deep/dir/foo.rs", "bar.rs", "baz.rs", "src/a.rs", "src/nested/a.rs", "src/b.rs", "src/c.rs"],
+      &["deep/bar.rs", "deep/baz.rs", "src/nested/b.rs", "src/nested/c.rs"],
+    );
+    check_matcher(&["src/{**,b.rs}", "{**,other.txt}"], &["src/a", "src/a/b/c.rs", "src/b.rs", "top.txt", "deep/nested/file.rs"], &[]);
+    // Mid-segment brace starting with ** is NOT at segment start, so ** behaves like single-segment *
+    check_matcher(&["a{**/b.rs,c.rs}"], &["a/b.rs", "axyz/b.rs", "ac.rs"], &["ab.rs", "a/x/b.rs", "ax/y/b.rs"]);
+
+    // Verify metadata helpers (static_prefix_dirs, max_depth, can_match_under) for globstar braces
+    let m1 = GlobMatcher::try_new(&sv(&["{**/foo.rs,bar.rs}"])).unwrap();
+    assert!(m1.static_prefix_dirs().is_empty());
+    assert_eq!(m1.max_depth(), None);
+    assert!(m1.can_match_under("a") && m1.can_match_under("a/b/c"));
+
+    let m2 = GlobMatcher::try_new(&sv(&["src/{**/a.rs,b.rs}"])).unwrap();
+    assert_eq!(m2.static_prefix_dirs(), ["src"]);
+    assert_eq!(m2.max_depth(), None);
+    assert!(m2.can_match_under("src") && m2.can_match_under("src/x/y") && !m2.can_match_under("other"));
+
+    let m3 = GlobMatcher::try_new(&sv(&["src/{**,b.rs}"])).unwrap();
+    assert_eq!(m3.static_prefix_dirs(), ["src"]);
+    assert_eq!(m3.max_depth(), None);
+    assert!(m3.can_match_under("src") && m3.can_match_under("src/x/y") && !m3.can_match_under("other"));
+  }
+
+  #[test]
+  fn env_parser_loader_and_security_invariants() {
+    use cordis_fs::env::{
+      EnvConfig, EnvError, EnvMap, EnvParseDiagnosticKind, FileReader, expand_env, is_sensitive_key, load_env_from_files, load_env_with_config, loader, parse_dotenv_with_diagnostics,
+      parser::MAX_EXPANDED_VALUE_BYTES, try_resolve_env_files,
+    };
+    use std::collections::BTreeMap;
+
+    struct MapReader(BTreeMap<String, String>);
+    impl FileReader for MapReader {
+      fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
+        self.0.get(path).cloned().ok_or_else(|| EnvError::NotFound(path.into()))
+      }
+    }
+
+    let penv = BTreeMap::from([("CORDIS_KEEP".into(), "from-proc".into()), ("UNRELATED".into(), "drop".into())]);
+
+    // 1. Path validation rejects traversal, absolute, drive-letter, backslash, NUL, empty paths, and invalid mode
+    for bad_dir in ["../outside", "a/../b", "/etc", r"sub\dir", "a\0b", "C:foo", "/"] {
+      let cfg = EnvConfig { env_dir: Some(bad_dir.into()), ..Default::default() };
+      assert!(matches!(try_resolve_env_files(&cfg, &penv), Err(EnvError::Config(_))), "env_dir={bad_dir:?}");
+    }
+    for bad_file in ["", "   ", "../.env", "a/../.env", "/etc/passwd", r"dir\.env", ".env\0bad", "C:.env"] {
+      let cfg = EnvConfig { env_file_path: vec![bad_file.into()], ..Default::default() };
+      assert!(matches!(try_resolve_env_files(&cfg, &penv), Err(EnvError::Config(_))), "env_file_path={bad_file:?}");
+    }
+    for bad_mode in ["../prod", "dev/prod", r"dev\prod", "prod\0", "a..b"] {
+      let cfg = EnvConfig { mode: Some(bad_mode.into()), ..Default::default() };
+      assert!(matches!(try_resolve_env_files(&cfg, &penv), Err(EnvError::Config(_))), "mode={bad_mode:?}");
+    }
+    assert!(matches!(load_env_from_files(&MapReader(BTreeMap::new()), &penv, &[], true, &EnvConfig::default()), Err(EnvError::Config(_))));
+
+    // 2. Malformed .env lines emit accurate diagnostics without poisoning valid entries
+    let parsed = parse_dotenv_with_diagnostics("NO_SEP_LINE\n=empty_key\nBAD KEY=1\nBAD$KEY=2\nVALID_KEY=ok\nJSON={\"a\":1}\nUNCLOSED=\"hello\n", Some(".env"));
+    assert_eq!(parsed.entries.len(), 3);
+    assert_eq!(parsed.entries[0].key, "VALID_KEY");
+    assert_eq!(parsed.entries[1].key, "JSON");
+    assert_eq!(parsed.entries[1].value, "{\"a\":1}");
+    assert_eq!(parsed.entries[2].key, "UNCLOSED");
+    let kinds: Vec<_> = parsed.diagnostics.iter().map(|d| d.kind).collect();
+    assert_eq!(
+      kinds,
+      vec![EnvParseDiagnosticKind::MissingSeparator, EnvParseDiagnosticKind::InvalidKey, EnvParseDiagnosticKind::InvalidKey, EnvParseDiagnosticKind::InvalidKey, EnvParseDiagnosticKind::UnclosedQuote,]
+    );
+    assert!(parsed.diagnostics[0].to_string().contains(".env:1"));
+
+    // 3. Dangerous env keys rejected by extra_env_pairs; sensitive keys redacted in EnvMap Debug
+    for dangerous in ["", "   ", "A=B", "A\0B", "LD_PRELOAD", "ld_library_path", "DYLD_INSERT_LIBRARIES", "RUSTC_WRAPPER", "CARGO_BUILD_RUSTC", "PATH", "path", "NODE_OPTIONS", "PYTHONPATH", "CC"] {
+      assert!(loader::is_dangerous_env_key(dangerous), "expected dangerous: {dangerous:?}");
+    }
+    assert!(!loader::is_dangerous_env_key("CORDIS_APP_NAME"));
+
+    let reader = MapReader(BTreeMap::from([("./.env".into(), "CORDIS_OK=1\nLD_PRELOAD=/tmp/evil.so\nPATH=/evil\nCORDIS_API_KEY=super-secret-value\n".into())]));
+    let loaded = load_env_with_config(&reader, &penv, &EnvConfig::default()).unwrap();
+    let extra = loader::extra_env_pairs(&loaded);
+    assert!(extra.iter().any(|(k, v)| k == "CORDIS_OK" && v == "1"));
+    assert!(!extra.iter().any(|(k, _)| k == "LD_PRELOAD" || k == "PATH"));
+    let dbg_str = format!("{:?}", loaded.env);
+    assert!(!dbg_str.contains("super-secret-value") && dbg_str.contains("[REDACTED]"));
+    assert!(is_sensitive_key("db_password") && is_sensitive_key("API_KEY") && !is_sensitive_key("APP_PORT"));
+    assert_eq!(EnvMap::default().get("X"), None);
+
+    // 4. Prefix filtering retains only matching keys in env, file_keys, and sources
+    let pref_cfg = EnvConfig { env_prefix: vec!["CORDIS_".into()], ..Default::default() };
+    let pref_loaded = load_env_with_config(&reader, &penv, &pref_cfg).unwrap();
+    assert_eq!(pref_loaded.env.get("CORDIS_KEEP"), Some("from-proc"));
+    assert_eq!(pref_loaded.env.get("UNRELATED"), None);
+    assert!(!pref_loaded.sources.contains_key("UNRELATED"));
+    assert!(!pref_loaded.file_keys.iter().any(|k| !k.starts_with("CORDIS_")));
+
+    // 5. Expansion DoS bounds: cycles, deep chains, and exponential blowup stay capped
+    let cycle = vec![("A".into(), "$B".into()), ("B".into(), "$A".into())];
+    assert_eq!(expand_env(&cycle, &BTreeMap::new()).get("A").map(String::as_str), Some(""));
+    let mut bomb = vec![("V0".into(), "x".repeat(1024))];
+    for i in 1..=25 {
+      bomb.push((format!("V{i}"), format!("${{V{p}}}${{V{p}}}", p = i - 1)));
+    }
+    let expanded_bomb = expand_env(&bomb, &BTreeMap::new());
+    assert!(expanded_bomb["V25"].len() <= MAX_EXPANDED_VALUE_BYTES);
+    // Empty parsed short-circuit preserves process_env
+    assert_eq!(expand_env(&[], &penv), penv);
+  }
+
   #[cfg(not(target_arch = "wasm32"))]
   mod walk_tests {
     #[cfg(feature = "memory")]
@@ -2974,5 +3126,74 @@ mod memory {
     let _ = w_cancel.await;
     fs3.write_file("a.txt", vec![b'W'; s], WriteOptions::default()).await.unwrap();
     assert_eq!(fs3.read_bytes("a.txt", None).await.unwrap(), vec![b'W'; s]);
+  }
+
+  #[tokio::test]
+  async fn memory_fs_populate_symlink_truncate_respect_atomic_budget_cap() {
+    use cordis_fs::FsResult;
+    use futures_util::stream;
+    use tokio::sync::oneshot;
+
+    fn gated_stream(first: Vec<u8>, started: oneshot::Sender<()>, release: oneshot::Receiver<FsResult<Vec<u8>>>) -> ByteStream {
+      Box::pin(stream::unfold((Some(first), Some(started), Some(release)), |(first, started, release)| async move {
+        if let Some(chunk) = first {
+          return Some((Ok(chunk), (None, started, release)));
+        }
+        if let Some(tx) = started {
+          let _ = tx.send(());
+        }
+        let rx = release?;
+        rx.await.ok().map(|item| (item, (None, None, None)))
+      }))
+    }
+
+    let cap = 100usize;
+    let fs = Fs::with_base_url("memory:///").unwrap();
+    let mem = Arc::new(MemoryFs::new().with_max_total_bytes(cap));
+    fs.mount("memory:", Arc::clone(&mem) as Arc<dyn FsProvider>).unwrap().detach();
+    fs.write_file("base.txt", vec![b'a'; 10], WriteOptions::default()).await.unwrap();
+
+    // Hold 80 bytes reserved in an in-flight streaming write (committed=10, reserved=80, remaining=10)
+    let (started_tx, started_rx) = oneshot::channel();
+    let (release_tx, release_rx) = oneshot::channel();
+    let inflight = {
+      let fs = fs.clone();
+      tokio::spawn(async move { fs.write_file("stream.bin", gated_stream(vec![b's'; 80], started_tx, release_rx), WriteOptions::default()).await })
+    };
+    started_rx.await.unwrap();
+
+    // 1. populate exceeding remaining budget (11 > 10) must fail without mutating state or leaking budget
+    let pop_over = BTreeMap::from([("pop.bin".into(), MemoryTree::bytes(vec![b'p'; 11]))]);
+    let err = assert_err(mem.populate("memory:", &pop_over), FsErrorCode::Unknown);
+    assert!(err.message.contains("max_total_bytes"), "unexpected error: {err}");
+    assert!(!fs.exists("pop.bin").await.unwrap());
+
+    // 2. symlink exceeding remaining budget (11 > 10) must fail without mutating state or leaking budget
+    let err = assert_err(fs.symlink("target_11ch", "bad_link").await, FsErrorCode::Unknown);
+    assert!(err.message.contains("max_total_bytes"), "unexpected error: {err}");
+    assert!(!fs.exists("bad_link").await.unwrap());
+
+    // 3. truncate growth exceeding remaining budget (+11 -> 21 total > 10 remaining) must fail without mutating file
+    let err = assert_err(fs.truncate("base.txt", 21).await, FsErrorCode::Unknown);
+    assert!(err.message.contains("max_total_bytes"), "unexpected error: {err}");
+    assert_eq!(fs.read_bytes("base.txt", None).await.unwrap().len(), 10);
+
+    // 4. Operations within remaining 10-byte budget succeed (populate +4, symlink +3, truncate +3 => 100/100)
+    mem.populate("memory:", &BTreeMap::from([("ok.bin".into(), MemoryTree::bytes(vec![b'o'; 4]))])).unwrap();
+    fs.symlink("abc", "ok_link").await.unwrap();
+    fs.truncate("base.txt", 13).await.unwrap();
+
+    // Budget is now 100/100 (committed=20, reserved=80); even +1 byte must fail for all three ops
+    assert_err(mem.populate("memory:", &BTreeMap::from([("x".into(), MemoryTree::bytes(vec![1]))])), FsErrorCode::Unknown);
+    assert_err(fs.symlink("z", "z_link").await, FsErrorCode::Unknown);
+    assert_err(fs.truncate("base.txt", 14).await, FsErrorCode::Unknown);
+
+    // 5. Shrinking truncate releases budget so in-flight writer can finish with +5 more bytes
+    fs.truncate("base.txt", 8).await.unwrap(); // releases 5 bytes
+    release_tx.send(Ok(vec![b't'; 5])).unwrap();
+    inflight.await.unwrap().unwrap();
+    assert_eq!(fs.read_bytes("stream.bin", None).await.unwrap().len(), 85);
+    // Total committed is now 8 (base) + 4 (ok.bin) + 3 (ok_link) + 85 (stream.bin) = 100
+    assert_err(fs.write_file("extra.txt", vec![b'x'; 1], WriteOptions::default()).await, FsErrorCode::Unknown);
   }
 }

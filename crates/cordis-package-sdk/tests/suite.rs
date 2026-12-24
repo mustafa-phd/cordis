@@ -1002,6 +1002,236 @@ mod rpc_contract {
 
     assert_eq!(*close_calls.borrow(), vec![73]);
   }
+
+  #[test]
+  fn http_request_stream_finish_transfers_raii_ownership_and_supports_empty_body() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let events = Rc::new(RefCell::new(Vec::<(&'static str, u64)>::new()));
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let next_req_id = Rc::new(RefCell::new(101u64));
+
+    let events_cb = Rc::clone(&events);
+    let close_calls_cb = Rc::clone(&close_calls);
+    let next_req_id_cb = Rc::clone(&next_req_id);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_request_open") => {
+          let req: http::HttpStreamRequestOpenRequest = decode(payload).map_err(|e| e.to_string())?;
+          assert_eq!(req.method, "POST");
+          let mut id_guard = next_req_id_cb.borrow_mut();
+          let stream_id = *id_guard;
+          *id_guard += 1;
+          events_cb.borrow_mut().push(("open", stream_id));
+          encode(&http::HttpStreamRequestOpenResponse { stream_id }).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_write") => {
+          let req: http::HttpStreamWriteRequest = decode(payload).map_err(|e| e.to_string())?;
+          events_cb.borrow_mut().push(("write", req.stream_id));
+          encode(&http::HttpStreamWriteResponse { written: u32::try_from(req.chunk.len()).expect("chunk len fits u32") }).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_finish") => {
+          let req: http::HttpStreamFinishRequest = decode(payload).map_err(|e| e.to_string())?;
+          events_cb.borrow_mut().push(("finish", req.stream_id));
+          let resp = match req.stream_id {
+            101 => HttpStreamOpenResponse {
+              stream_id: 201,
+              status: 201,
+              headers: vec![(String::from("Content-Type"), String::from("application/octet-stream")), (String::from("X-Upload"), String::from("ok"))],
+            },
+            102 => HttpStreamOpenResponse { stream_id: 202, status: 204, headers: vec![(String::from("X-Empty"), String::from("true"))] },
+            103 => HttpStreamOpenResponse { stream_id: 203, status: 200, headers: Vec::new() },
+            other => return Err(format!("unexpected finish stream_id {other}")),
+          };
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_read") => {
+          let req: http::HttpStreamReadRequest = decode(payload).map_err(|e| e.to_string())?;
+          events_cb.borrow_mut().push(("read", req.stream_id));
+          let resp = match req.stream_id {
+            201 => http::HttpStreamReadResponse { chunk: b"ack".to_vec(), eof: false },
+            202 => http::HttpStreamReadResponse { chunk: Vec::new(), eof: true },
+            other => return Err(format!("unexpected read stream_id {other}")),
+          };
+          encode(&resp).map_err(|e| e.to_string())
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          events_cb.borrow_mut().push(("close", req.stream_id));
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        // 1) Write chunks, finish() transfers ownership without premature stream_close, then Drop closes response once.
+        let open_req = http::HttpStreamRequestOpenRequest { method: String::from("POST"), url: String::from("https://example.test/upload"), headers: Vec::new(), timeout_ms: Some(5_000) };
+        let mut req_stream = HttpRequestStream::open(&open_req).expect("open request stream");
+        assert_eq!(req_stream.stream_id(), 101);
+        assert_eq!(req_stream.write(b"chunk-a").expect("write chunk-a"), 7);
+        assert_eq!(req_stream.write(b"chunk-b").expect("write chunk-b"), 7);
+
+        let mut resp_stream = req_stream.finish().expect("finish transfers ownership");
+        assert!(close_calls.borrow().is_empty(), "finish() must not close consumed HttpRequestStream");
+        assert_eq!(resp_stream.stream_id(), 201);
+        assert_eq!(resp_stream.status(), 201);
+        assert!(resp_stream.is_success());
+        assert_eq!(resp_stream.header("content-type"), Some("application/octet-stream"));
+        assert_eq!(resp_stream.header("x-upload"), Some("ok"));
+        assert_eq!(resp_stream.headers().len(), 2);
+        assert!(!resp_stream.is_closed());
+
+        let chunk = resp_stream.read(Some(64)).expect("read response chunk");
+        assert_eq!(chunk.chunk, b"ack");
+        assert!(!chunk.eof);
+        assert!(close_calls.borrow().is_empty());
+        drop(resp_stream);
+        assert_eq!(*close_calls.borrow(), vec![201]);
+
+        // 2) Finish without prior writes (empty body); read_all reaches EOF so Drop sends no stream_close.
+        let empty_req = HttpRequestStream::open(&open_req).expect("open empty-body request stream");
+        assert_eq!(empty_req.stream_id(), 102);
+        let mut empty_resp = empty_req.finish().expect("finish empty body");
+        assert_eq!(empty_resp.stream_id(), 202);
+        assert_eq!(empty_resp.status(), 204);
+        assert_eq!(empty_resp.header("x-empty"), Some("true"));
+        assert!(empty_resp.read_all(64).expect("read_all empty EOF").is_empty());
+        assert!(empty_resp.is_closed());
+        drop(empty_resp);
+        assert_eq!(*close_calls.borrow(), vec![201]);
+
+        // 3) Explicit close() on transferred HttpResponseStream sends stream_close once and suppresses Drop close.
+        let explicit_req = HttpRequestStream::from_stream_id(103);
+        let mut explicit_resp = explicit_req.finish().expect("finish for explicit close");
+        assert_eq!(explicit_resp.stream_id(), 203);
+        assert!(explicit_resp.close().expect("explicit close"));
+        assert!(explicit_resp.is_closed());
+        assert!(!explicit_resp.close().expect("second close is no-op"));
+        drop(explicit_resp);
+      },
+    );
+
+    assert_eq!(*close_calls.borrow(), vec![201, 203]);
+    assert_eq!(
+      *events.borrow(),
+      vec![("open", 101), ("write", 101), ("write", 101), ("finish", 101), ("read", 201), ("close", 201), ("open", 102), ("finish", 102), ("read", 202), ("finish", 103), ("close", 203),]
+    );
+  }
+
+  #[test]
+  fn http_request_stream_finish_error_and_malformed_response_skip_double_close() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let finish_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+
+    let finish_calls_cb = Rc::clone(&finish_calls);
+    let close_calls_cb = Rc::clone(&close_calls);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_finish") => {
+          let req: http::HttpStreamFinishRequest = decode(payload).map_err(|e| e.to_string())?;
+          finish_calls_cb.borrow_mut().push(req.stream_id);
+          match req.stream_id {
+            110 => Err(String::from("upstream rejected request body")),
+            111 => Ok(vec![0xFF, 0xFF]),
+            other => Err(format!("unexpected finish stream_id {other}")),
+          }
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        // Host error during finish(): handle was taken before RPC, so Drop must not send stream_close.
+        let host_err_req = HttpRequestStream::from_stream_id(110);
+        assert_eq!(host_err_req.finish().unwrap_err(), "upstream rejected request body");
+        assert!(close_calls.borrow().is_empty());
+
+        // Malformed postcard response during finish(): decode fails and Drop must not send stream_close.
+        let malformed_req = HttpRequestStream::from_stream_id(111);
+        let decode_err = malformed_req.finish().unwrap_err();
+        assert!(!decode_err.is_empty());
+        assert!(close_calls.borrow().is_empty());
+
+        // Calling finish() after explicit close() fails locally without issuing stream_finish or double-closing.
+        let mut closed_req = HttpRequestStream::from_stream_id(112);
+        assert!(closed_req.close().expect("explicit close"));
+        assert!(closed_req.is_closed());
+        assert!(closed_req.finish().unwrap_err().contains("already closed"));
+      },
+    );
+
+    assert_eq!(*finish_calls.borrow(), vec![110, 111]);
+    assert_eq!(*close_calls.borrow(), vec![112]);
+  }
+
+  #[test]
+  fn http_request_stream_write_error_and_unfinished_drop_close_once() {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    let write_calls = Rc::new(RefCell::new(Vec::<(u64, Vec<u8>)>::new()));
+    let close_calls = Rc::new(RefCell::new(Vec::<u64>::new()));
+
+    let write_calls_cb = Rc::clone(&write_calls);
+    let close_calls_cb = Rc::clone(&close_calls);
+
+    cordis_package_sdk::runtime::with_host_call_handler(
+      move |service, method, payload| match (service, method) {
+        (SERVICE_HTTP, "stream_write") => {
+          let req: http::HttpStreamWriteRequest = decode(payload).map_err(|e| e.to_string())?;
+          write_calls_cb.borrow_mut().push((req.stream_id, req.chunk.clone()));
+          match req.stream_id {
+            120 | 121 => Err(String::from("upstream write backpressure")),
+            122 => encode(&http::HttpStreamWriteResponse { written: u32::try_from(req.chunk.len()).expect("chunk len fits u32") }).map_err(|e| e.to_string()),
+            other => Err(format!("unexpected write stream_id {other}")),
+          }
+        }
+        (SERVICE_HTTP, "stream_close") => {
+          let req: http::HttpStreamCloseRequest = decode(payload).map_err(|e| e.to_string())?;
+          close_calls_cb.borrow_mut().push(req.stream_id);
+          encode(&http::HttpStreamCloseResponse { closed: true }).map_err(|e| e.to_string())
+        }
+        _ => Err(format!("unexpected RPC {service}.{method}")),
+      },
+      || {
+        // Host error from write() leaves stream open; Drop sends http.stream_close once.
+        let mut err_drop = HttpRequestStream::from_stream_id(120);
+        assert_eq!(err_drop.write(b"bad").unwrap_err(), "upstream write backpressure");
+        assert!(!err_drop.is_closed());
+        assert!(close_calls.borrow().is_empty());
+        drop(err_drop);
+        assert_eq!(*close_calls.borrow(), vec![120]);
+
+        // Host error from write() followed by explicit close() sends http.stream_close once and Drop is a no-op.
+        let mut err_close = HttpRequestStream::from_stream_id(121);
+        assert_eq!(err_close.write(b"bad").unwrap_err(), "upstream write backpressure");
+        assert!(!err_close.is_closed());
+        assert!(err_close.close().expect("explicit close after write error"));
+        assert!(err_close.is_closed());
+        assert!(!err_close.close().expect("second close is no-op"));
+        drop(err_close);
+        assert_eq!(*close_calls.borrow(), vec![120, 121]);
+
+        // Dropping an unfinished HttpRequestStream after writing sends http.stream_close once.
+        let mut unfinished = HttpRequestStream::from_stream_id(122);
+        assert_eq!(unfinished.write(b"partial").expect("write partial"), 7);
+        assert!(!unfinished.is_closed());
+        drop(unfinished);
+      },
+    );
+
+    assert_eq!(*write_calls.borrow(), vec![(120, b"bad".to_vec()), (121, b"bad".to_vec()), (122, b"partial".to_vec())]);
+    assert_eq!(*close_calls.borrow(), vec![120, 121, 122]);
+  }
 }
 
 #[cfg(all(feature = "runtime", feature = "std"))]

@@ -78,7 +78,7 @@ pub fn expand_template(input: &str, out: &mut String, depth: usize, hooks: &mut 
   }
   let (bytes, len, cap) = (input.as_bytes(), input.len(), hooks.max_bytes());
   let (esc_bs, esc_dd, unbraced) = (hooks.escape_backslash_dollar(), hooks.escape_double_dollar_brace(), hooks.expand_unbraced());
-  let braces = (bytes.contains(&b'{') && bytes.contains(&b'}')).then(|| match_braces(bytes, esc_bs));
+  let braces = (bytes.contains(&b'$') && bytes.contains(&b'{') && bytes.contains(&b'}')).then(|| match_braces(bytes, esc_bs));
   let (mut i, mut lit_start) = (0, 0);
   let flush = |out: &mut String, from: usize, to: usize| from < to && push_str_capped(out, &input[from..to], cap);
 
@@ -349,14 +349,14 @@ pub fn load_env_from_files(reader: &dyn FileReader, process_env: &BTreeMap<Strin
       }
     }
   }
-  for k in process_env.keys() {
+  let prefixes: Option<Vec<&str>> = (!config.env_prefix.is_empty()).then(|| config.env_prefix.iter().map(String::as_str).filter(|p| !p.is_empty()).collect());
+  let keep = |k: &str| prefixes.as_ref().is_none_or(|ps| ps.iter().any(|p| k.starts_with(p)));
+  for k in process_env.keys().filter(|k| keep(k)) {
     sources.insert(k.clone(), EnvValueSource::ProcessEnv);
   }
   let mut expanded = expand_env(&merged, process_env);
   let mut file_keys: Vec<String> = merged.into_iter().map(|(k, _)| k).collect();
-  if !config.env_prefix.is_empty() {
-    let prefixes: Vec<&str> = config.env_prefix.iter().map(String::as_str).filter(|p| !p.is_empty()).collect();
-    let keep = |k: &str| prefixes.iter().any(|p| k.starts_with(p));
+  if prefixes.is_some() {
     expanded.retain(|k, _| keep(k));
     file_keys.retain(|k| keep(k));
     sources.retain(|k, _| keep(k));
@@ -432,7 +432,7 @@ pub mod parser {
   pub fn parse_dotenv_with_diagnostics(src: &str, file: Option<&str>) -> ParsedDotenv {
     let normalized = if src.as_bytes().contains(&b'\r') { Cow::Owned(src.replace("\r\n", "\n").replace('\r', "\n")) } else { Cow::Borrowed(src) };
     let (bytes, len, mut i, mut line) = (normalized.as_bytes(), normalized.len(), 0, 1usize);
-    let (mut entries, mut index_by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<String, usize>::new(), Vec::new());
+    let (mut entries, mut index_by_key, mut diagnostics) = (Vec::<ParsedEnvEntry>::new(), HashMap::<&str, usize>::new(), Vec::new());
     let skip_hs = |i: &mut usize| {
       while *i < len && matches!(bytes[*i], b' ' | b'\t') {
         *i += 1;
@@ -525,7 +525,7 @@ pub mod parser {
       if let Some(&idx) = index_by_key.get(key) {
         (entries[idx].value, entries[idx].line) = (value, entry_line);
       } else {
-        index_by_key.insert(key.to_string(), entries.len());
+        index_by_key.insert(key, entries.len());
         entries.push(ParsedEnvEntry { key: key.to_string(), value, line: entry_line });
       }
     }
@@ -551,6 +551,9 @@ pub mod parser {
 
   /// Expands variable references in `parsed` against `process_env` and earlier entries.
   pub fn expand_env(parsed: &[(String, String)], process_env: &BTreeMap<String, String>) -> BTreeMap<String, String> {
+    if parsed.is_empty() {
+      return process_env.clone();
+    }
     let raw: HashMap<&str, &str> = parsed.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
     let mut ctx = ExpandCtx { process_env, raw, memo: HashMap::with_capacity(parsed.len()), active: HashSet::new(), remaining_steps: MAX_EXPANSION_STEPS };
     for (key, _) in parsed {
@@ -720,24 +723,22 @@ pub mod loader {
       let sources = penv.keys().map(|k| (k.clone(), EnvValueSource::ProcessEnv)).collect();
       return Ok(CliEnvResult { loaded: LoadedEnv { env: EnvMap::new(penv.clone()), file_keys: Vec::new(), diagnostics: Vec::new(), sources }, disabled: true, mode });
     }
-    let (files, cfg) = (resolve_cli_env_files(opts, penv)?, build_env_config(opts));
+    let cfg = build_env_config(opts);
+    let files = if opts.env_files.is_empty() { try_resolve_env_files(&cfg, penv)? } else { resolve_cli_env_files(opts, penv)? };
     let loaded = load_env_from_files(reader, penv, &files, !opts.env_files.is_empty(), &cfg)?;
     Ok(CliEnvResult { loaded, disabled: false, mode })
   }
 
   #[cfg(not(target_arch = "wasm32"))]
-  struct ExplicitCliEnvReader {
-    base_dir: std::path::PathBuf,
-    max_bytes: usize,
-  }
+  struct ExplicitCliEnvReader(std::path::PathBuf);
   #[cfg(not(target_arch = "wasm32"))]
   impl FileReader for ExplicitCliEnvReader {
     fn read_to_string(&self, path: &str) -> Result<String, EnvError> {
       if path.as_bytes().contains(&0) {
         return Err(EnvError::Config(format!("{path}: path contains NUL byte")));
       }
-      let full = crate::resolve_relative_path(&self.base_dir, path);
-      super::read_bounded_regular_file(&full, &full, self.max_bytes)
+      let full = crate::resolve_relative_path(&self.0, path);
+      super::read_bounded_regular_file(&full, &full, super::DEFAULT_MAX_ENV_FILE_BYTES)
     }
   }
 
@@ -752,11 +753,7 @@ pub mod loader {
   #[cfg(not(target_arch = "wasm32"))]
   pub fn load_cli_env_for_config_with_process_env(config_path: &str, opts: &EnvLoadOptions, penv: &BTreeMap<String, String>) -> Result<CliEnvResult, EnvError> {
     let base_dir = resolve_env_base_dir(config_path);
-    if !opts.env_files.is_empty() {
-      load_cli_env_with_reader(&ExplicitCliEnvReader { base_dir, max_bytes: super::DEFAULT_MAX_ENV_FILE_BYTES }, penv, opts)
-    } else {
-      load_cli_env_with_reader(&super::FsFileReader::new(base_dir), penv, opts)
-    }
+    if !opts.env_files.is_empty() { load_cli_env_with_reader(&ExplicitCliEnvReader(base_dir), penv, opts) } else { load_cli_env_with_reader(&super::FsFileReader::new(base_dir), penv, opts) }
   }
 
   const DANGEROUS_ENV_PREFIXES: &[&str] = &["LD_", "DYLD_", "RUSTC", "RUSTDOC", "CARGO_BUILD_", "CARGO_TARGET_", "CARGO_ENV_", "CARGO_REGISTRIES_", "CARGO_HTTP_", "CARGO_NET_"];

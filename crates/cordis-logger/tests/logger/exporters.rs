@@ -1185,4 +1185,31 @@ mod native {
       assert_eq!(parsed.bindings.get("disp").and_then(LogValue::as_str), Some(raw_val));
     }
   }
+
+  #[test]
+  fn file_exporter_restart_jumps_past_existing_archive_sequences_in_single_pass() {
+    let dir = TempDirGuard::new("restart-archive-jump");
+    let log_path = dir.join("svc.log");
+    let day0 = 1_700_000_000_000u64; // 2023-11-14 UTC
+
+    // Pre-populate archive .000001 and a high-sequence archive .000250 (with a gap in between),
+    // plus an archive from a different date that must not affect 2023-11-14's sequence.
+    std::fs::write(dir.join("svc.log.2023-11-14.000001"), "existing-1\n").unwrap();
+    std::fs::write(dir.join("svc.log.2023-11-14.000250"), "existing-250\n").unwrap();
+    std::fs::write(dir.join("svc.log.2023-11-13.009999"), "prev-day\n").unwrap();
+
+    let exp = FileExporter::new(FileExporterConfig::new(&log_path).with_rotation(RotationPolicy::Size(45))).unwrap();
+    exp.export(&make_message(1, day0, "svc", LoggerType::Info, "first-record-padding-00000000000000")).unwrap();
+    exp.export(&make_message(2, day0 + 1, "svc", LoggerType::Info, "second-record-padding-1111111111111")).unwrap();
+    exp.export(&make_message(3, day0 + 2, "svc", LoggerType::Info, "third-record-padding-22222222222222")).unwrap();
+    exp.flush();
+
+    let archives = list_rotated(dir.path(), "svc.log.");
+    assert_eq!(archives, vec!["svc.log.2023-11-13.009999", "svc.log.2023-11-14.000001", "svc.log.2023-11-14.000250", "svc.log.2023-11-14.000251", "svc.log.2023-11-14.000252"]);
+    assert_eq!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000001")).unwrap(), "existing-1\n");
+    assert_eq!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000250")).unwrap(), "existing-250\n");
+    assert!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000251")).unwrap().contains("first-record-padding"));
+    assert!(std::fs::read_to_string(dir.join("svc.log.2023-11-14.000252")).unwrap().contains("second-record-padding"));
+    assert!(std::fs::read_to_string(&log_path).unwrap().contains("third-record-padding"));
+  }
 }

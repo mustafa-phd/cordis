@@ -2704,6 +2704,98 @@ mod client_and_requests {
       let got_retry_body: Vec<u8> = serde_json::from_value(retried["body"].clone()).unwrap();
       assert_eq!(got_retry_body, expected_bytes.as_ref());
     }
+
+    #[tokio::test]
+    async fn multipart_streaming_uploads_mix_text_bytes_stream_and_file_parts() {
+      use crate::common::TempDirGuard;
+      use futures_util::stream;
+
+      let _tls_guard = tls_cache_read_guard().await;
+      let tmp = TempDirGuard::new("cordis-http-multipart-file");
+      let file_path = tmp.path().join("report.txt");
+      // 96 KiB payload spans multiple 64 KiB file stream chunks.
+      let file_data: Vec<u8> = (0..(96 * 1024)).map(|i| b'a' + (i % 26) as u8).collect();
+      std::fs::write(&file_path, &file_data).unwrap();
+
+      let server = spawn_http_server(|req| async move {
+        let resp = serde_json::json!({
+          "content_type": req.header("content-type"),
+          "content_length": req.header("content-length"),
+          "transfer_encoding": req.header("transfer-encoding"),
+          "body_len": req.body.len(),
+          "body_hash": blake3::hash(&req.body).to_hex().to_string(),
+        });
+        (200, vec![("Content-Type".into(), "application/json".into())], serde_json::to_vec(&resp).unwrap())
+      })
+      .await;
+
+      let ctx = Context::new();
+      let http = Http::register(&ctx, HttpConfig { base_url: Some(server.url()), ..Default::default() }).unwrap();
+
+      let stream_chunks = vec![Ok(Bytes::from_static(b"chunk-one-")), Ok(Bytes::from_static(b"chunk-two"))];
+      let stream_bytes = b"chunk-one-chunk-two";
+
+      // Build expected wire body shared by both known-length and unknown-length uploads.
+      let mut expected = Vec::new();
+      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nhello streaming\r\n");
+      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"raw\"\r\n\r\n\x00\x01\x02\r\n");
+      expected.extend_from_slice(b"--stream-bound\r\nContent-Disposition: form-data; name=\"async_data\"; filename=\"data.bin\"\r\nContent-Type: application/octet-stream\r\n\r\n");
+      expected.extend_from_slice(stream_bytes);
+      expected.extend_from_slice(b"\r\n--stream-bound\r\nContent-Disposition: form-data; name=\"attachment\"; filename=\"report.txt\"\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n");
+      expected.extend_from_slice(&file_data);
+      expected.extend_from_slice(b"\r\n--stream-bound--\r\n");
+      let expected_hash = blake3::hash(&expected).to_hex().to_string();
+
+      // 1. All parts have known length (text + bytes + stream_with_length + file) -> exact Content-Length, no chunked.
+      let known_form = MultipartForm::with_boundary("stream-bound")
+        .text("title", "hello streaming")
+        .bytes("raw", Bytes::from_static(b"\x00\x01\x02"))
+        .part("async_data", MultipartPart::stream_with_length(stream::iter(stream_chunks.clone()), stream_bytes.len() as u64).file_name("data.bin").mime_str("application/octet-stream"))
+        .file("attachment", &file_path)
+        .await
+        .unwrap();
+      assert!(known_form.has_streaming_parts());
+      assert_eq!(known_form.encode().unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+
+      let known_resp: serde_json::Value = http.post("/upload-known").multipart(known_form).send().await.unwrap().json().await.unwrap();
+      assert_eq!(known_resp["content_type"], "multipart/form-data; boundary=stream-bound");
+      assert_eq!(known_resp["content_length"], expected.len().to_string());
+      assert!(known_resp["transfer_encoding"].is_null());
+      assert_eq!(known_resp["body_len"], expected.len());
+      assert_eq!(known_resp["body_hash"], expected_hash);
+
+      // 2. Unknown-length stream part -> chunked transfer encoding, no Content-Length, identical wire body.
+      let unknown_form = MultipartForm::with_boundary("stream-bound")
+        .text("title", "hello streaming")
+        .bytes("raw", Bytes::from_static(b"\x00\x01\x02"))
+        .part("async_data", MultipartPart::stream(stream::iter(stream_chunks)).file_name("data.bin").mime_str("application/octet-stream"))
+        .file("attachment", &file_path)
+        .await
+        .unwrap();
+
+      let unknown_resp: serde_json::Value = http.post("/upload-chunked").multipart(unknown_form).send().await.unwrap().json().await.unwrap();
+      assert_eq!(unknown_resp["content_type"], "multipart/form-data; boundary=stream-bound");
+      assert!(unknown_resp["content_length"].is_null());
+      assert_eq!(unknown_resp["transfer_encoding"], "chunked");
+      assert_eq!(unknown_resp["body_len"], expected.len());
+      assert_eq!(unknown_resp["body_hash"], expected_hash);
+
+      // 3. Explicit RequestBody::multipart_stream on in-memory form preserves exact Content-Length.
+      let mem_form = MultipartForm::with_boundary("mem-stream").text("k", "v");
+      let mem_expected = mem_form.encode().unwrap().1;
+      let mem_stream_body = RequestBody::multipart_stream(mem_form).unwrap();
+      assert_eq!(mem_stream_body.content_length(), Some(mem_expected.len() as u64));
+      assert!(!mem_stream_body.is_replayable());
+      let mem_resp: serde_json::Value = http.post("/upload-mem-stream").body(mem_stream_body).send().await.unwrap().json().await.unwrap();
+      assert_eq!(mem_resp["content_length"], mem_expected.len().to_string());
+      assert_eq!(mem_resp["body_hash"], blake3::hash(&mem_expected).to_hex().to_string());
+
+      // 4. Error handling: missing file and invalid streaming form boundary fail eagerly with ConfigError.
+      let missing_err = MultipartPart::file(tmp.path().join("does-not-exist.bin")).await.unwrap_err();
+      assert_eq!(missing_err.code(), Some(HttpErrorCode::ConfigError));
+      let bad_stream_form = MultipartForm::with_boundary("bad boundary").stream("s", stream::iter(Vec::<Result<Bytes, cordis_http::HttpError>>::new()));
+      assert_eq!(RequestBody::multipart(bad_stream_form).unwrap_err().code(), Some(HttpErrorCode::ConfigError));
+    }
   }
 
   mod headers_delta_and_config_view {

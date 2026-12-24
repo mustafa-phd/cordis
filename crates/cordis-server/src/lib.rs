@@ -3,8 +3,6 @@
 
 use bytes::Bytes;
 use cordis_core::lock::{lock, read, write};
-#[cfg(not(target_arch = "wasm32"))]
-use cordis_http::bytes_to_native;
 use cordis_http::{HttpHeaders, is_valid_http_token};
 use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, PostcardDecodeError, decode_postcard_with_limits};
 #[cfg(not(target_arch = "wasm32"))]
@@ -96,6 +94,17 @@ impl<'de> Deserialize<'de> for Headers {
 impl_from!(HttpHeaders => Headers : |h| { let mut map = ntex::http::HeaderMap::new(); h.write_to_ntex(&mut map); Self(map) });
 #[cfg(target_arch = "wasm32")]
 impl_from!(HttpHeaders => Headers : |h| Self(h));
+
+#[cfg(not(target_arch = "wasm32"))]
+fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
+  if data.is_empty() {
+    return ntex::util::Bytes::new();
+  }
+  match data.try_into_mut() {
+    Ok(mut_buf) => ntex::util::Bytes::from(Vec::from(mut_buf)),
+    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
+  }
+}
 
 #[cfg(not(target_arch = "wasm32"))]
 fn extend_ntex_headers(dst: &mut ntex::http::HeaderMap, src: ntex::http::HeaderMap) {
@@ -1985,7 +1994,7 @@ pub mod server {
       pub fn pre_handler[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.pre_handlers.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self };
       pub fn middleware(mut self, mw: HttpMiddleware) -> Self => { self.middlewares.push(mw); self };
       pub fn wrap[F, Fut](mut self, f: F) -> Self where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.middlewares.push(async_middleware(f)); self };
-      pub fn on_send[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => { self.on_send.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self };
+      pub fn on_send[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static] => { self.on_send.push(Arc::new(move |req, res| Box::pin(h(req, res)))); self };
       pub fn extend_from(&mut self, other: &Self) => { self.pre_handlers.extend(other.pre_handlers.iter().cloned()); self.middlewares.extend(other.middlewares.iter().cloned()); self.on_send.extend(other.on_send.iter().cloned()); };
     }
   }
@@ -2058,7 +2067,7 @@ pub mod server {
       pub fn pre_handler[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.hooks = self.hooks.pre_handler(h); self };
       pub fn middleware(mut self, mw: HttpMiddleware) -> Self => { self.hooks = self.hooks.middleware(mw); self };
       pub fn wrap[F, Fut](mut self, f: F) -> Self where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { self.hooks = self.hooks.wrap(f); self };
-      pub fn on_send[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => { self.hooks = self.hooks.on_send(h); self };
+      pub fn on_send[F, Fut](mut self, h: F) -> Self where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<()>> + Send + 'static] => { self.hooks = self.hooks.on_send(h); self };
       pub fn register_http(&self, m: &str, p: impl Into<RoutePath>, cb: HttpMiddleware, o: RouteOptions) -> RouteRes => self.register_http_with_hooks(m, p, cb, o, RouteHooks::new());
       pub fn fallback(&self, h: HttpMiddleware) -> Res<Arc<FallbackHandle>> => self.server.prefix_fallback(&self.ctx, self.prefix.as_str(), wrap_with_hooks(h, self.hooks.clone()), self.options.clone());
     }
@@ -2577,8 +2586,12 @@ pub mod server {
     }
     let close = resp.force_close || resp.headers.get_all("connection").into_iter().any(|v| v.eq_ignore_ascii_case("close"));
     let hdr_cl = resp.headers.get_first("content-length").and_then(|s| s.parse::<u64>().ok());
+    let mut hdrs = resp.headers.into_ntex();
     let mut r = match native {
-      Some(NativeBody::Bytes(nb)) => b.body(nb),
+      Some(NativeBody::Bytes(nb)) => {
+        hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+        b.body(nb)
+      }
       Some(NativeBody::Stream(ns)) => {
         let mapped = ns.map(|x| x.map_err(|e| std::io::Error::other(e.to_string())));
         match hdr_cl {
@@ -2587,10 +2600,22 @@ pub mod server {
         }
       }
       None => match resp.body {
-        FinalizedBody::Empty => b.build(),
+        FinalizedBody::Empty => {
+          let keep_zero_cl = {
+            let mut vals = hdrs.get_all(ntex::http::header::CONTENT_LENGTH);
+            vals.next().is_some_and(|v| v.as_bytes() == b"0") && vals.next().is_none()
+          };
+          if !keep_zero_cl {
+            hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+          }
+          b.build()
+        }
         FinalizedBody::Head { content_length: Some(len) } => b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>()))),
         FinalizedBody::Head { content_length: None } => b.body(Body::None),
-        FinalizedBody::Bytes(d) => b.body(bytes_to_native(d)),
+        FinalizedBody::Bytes(d) => {
+          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+          b.body(bytes_to_native(d))
+        }
         FinalizedBody::Stream { stream, content_length } => {
           let mapped = into_inner(stream).map(|x| x.map(bytes_to_native).map_err(|e| std::io::Error::other(e.to_string())));
           match content_length {
@@ -2600,7 +2625,7 @@ pub mod server {
         }
       },
     };
-    extend_ntex_headers(r.headers_mut(), resp.headers.into_ntex());
+    extend_ntex_headers(r.headers_mut(), hdrs);
     if close {
       r.head_mut().set_connection_type(ConnectionType::Close);
     }
@@ -3813,7 +3838,7 @@ pub mod middleware {
         };
         Ok(Some(HttpResponseData::new(status, Bytes::new())))
       }
-      async fn open_static_body(fs: &Fs, url: Url, range: Option<(u64, u64)>, expected_len: u64, is_head: bool) -> Result<OpenedStatic, FsError> {
+      async fn open_static_body(fs: &Fs, url: Url, range: Option<(u64, u64)>, expected_len: u64, is_head: bool, version: Option<String>) -> Result<OpenedStatic, FsError> {
         if is_head || expected_len == 0 {
           return Ok(OpenedStatic::Empty);
         }
@@ -3821,29 +3846,36 @@ pub mod middleware {
           if let Some((a, b)) = range {
             f = f.slice(Some(a as i64), Some((b + 1) as i64));
           }
-          f.stream(None)
+          f.stream(version)
         })?;
         match strm.next().await {
-          Some(Ok(first)) if first.len() as u64 > expected_len => Err(FsError::new(FsErrorCode::Busy, None, "static file grew")),
-          Some(Ok(first)) if first.len() as u64 == expected_len => Ok(OpenedStatic::Inline(Bytes::from(first))),
+          Some(Ok(first)) if first.len() as u64 > expected_len => Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read")),
+          Some(Ok(first)) if first.len() as u64 == expected_len => {
+            while let Some(item) = strm.next().await {
+              if !item?.is_empty() {
+                return Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read"));
+              }
+            }
+            Ok(OpenedStatic::Inline(Bytes::from(first)))
+          }
           Some(Ok(first)) if expected_len <= INLINE_STATIC_LIMIT => {
             let mut buf = bytes::BytesMut::with_capacity(expected_len as usize);
             buf.extend_from_slice(&first);
             while let Some(item) = strm.next().await {
               let chunk = item?;
               if (buf.len() as u64).saturating_add(chunk.len() as u64) > expected_len {
-                return Err(FsError::new(FsErrorCode::Busy, None, "static file grew"));
+                return Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read"));
               }
               buf.extend_from_slice(&chunk);
             }
             if buf.len() as u64 != expected_len {
-              return Err(FsError::new(FsErrorCode::Busy, None, "static file shrunk"));
+              return Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file shrank during read"));
             }
             Ok(OpenedStatic::Inline(buf.freeze()))
           }
           Some(Ok(first)) => Ok(OpenedStatic::Stream(Bytes::from(first), strm)),
           Some(Err(e)) => Err(e),
-          None => Err(FsError::new(FsErrorCode::Busy, None, "static file truncated")),
+          None => Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file truncated during read")),
         }
       }
       fn exact_length_stream(first: Bytes, rest: cordis_fs::ByteStream, expected_len: u64) -> crate::BoxByteStream {
@@ -3952,9 +3984,9 @@ pub mod middleware {
             _ => None,
           };
           let expected_len = range.map_or(s.size, |(a, b)| b - a + 1);
-          match open_static_body(&cached.confined_fs, url, range, expected_len, req.method() == "HEAD").await {
+          match open_static_body(&cached.confined_fs, url, range, expected_len, req.method() == "HEAD", s.version.clone()).await {
             Ok(opened) => break (logical, s, pre, etag, last_mod, range, opened),
-            Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy) && attempt < 4 => {
+            Err(e) if matches!(e.code, FsErrorCode::Unknown | FsErrorCode::Busy | FsErrorCode::VersionMismatch) && attempt < 4 => {
               attempt += 1;
               continue;
             }

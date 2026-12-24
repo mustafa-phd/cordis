@@ -20,14 +20,15 @@ npm run build
 
 ## Using with `cordis build` and `cordis dev`
 
-JavaScript plugins are supported by the built-in `toolchain: javascript` preset (YAML alias: `js`) in `cordis.yml`:
+Configure a custom `build` command and `watch_extensions` in `cordis.yml` (the built-in `toolchain:` presets in `cordis-cli` are `auto` and `rust`):
 
 ```yaml
 - id: wasm-plugin-js
   name: ./build/cordis_example_wasm_plugin_js.wasm
   source: .
-  toolchain: javascript
   profile: polyglot
+  build: ['npm', 'run', 'build']
+  watch_extensions: ['js', 'mjs', 'cjs', 'wit']
   allowed_provides: [example]
   allowed_events: [lifecycle:disposed]
   config:

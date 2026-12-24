@@ -1378,7 +1378,7 @@ pub mod glob {
   enum CompiledGlob {
     Never,
     Lit(String),
-    Pattern { raw: String, fg: Option<String>, braces: bool, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
+    Pattern { raw: String, fg: Option<String>, nfa: Option<GlobNfa>, braces: bool, has_char_wild: bool, glob_suffix: bool, trailing_slash: bool },
   }
   impl CompiledGlob {
     fn compile(raw: &str, orig: &str, braces: bool, cost: &mut usize, cap: usize) -> Result<Self, GlobError> {
@@ -1392,26 +1392,30 @@ pub mod glob {
       if dangling {
         return Ok(Self::Never);
       }
-      let fg = (!fg_bad && (braces || !norm.contains('{')))
+      let has_braces = braces && norm.contains('{');
+      let fg = (!fg_bad && !has_braces && !norm.contains('{'))
         .then(|| {
           let s = if let Some(rest) = norm.strip_prefix('!') { format!(r"\!{rest}") } else { norm.clone() };
           fast_glob::validate(&s).ok().map(|()| s)
         })
         .flatten();
+      let nfa = (fg.is_none() || wild).then(|| GlobNfa::compile(&norm, braces));
       let (glob_suffix, trailing_slash) = (norm.ends_with("/**"), norm.ends_with('/') || norm.ends_with("**") || norm.ends_with('}'));
-      Ok(Self::Pattern { raw: norm, fg, braces, has_char_wild: wild, glob_suffix, trailing_slash })
+      Ok(Self::Pattern { raw: norm, fg, nfa, braces, has_char_wild: wild, glob_suffix, trailing_slash })
     }
     fn matches(&self, path: &str) -> bool {
       match self {
         Self::Never => false,
         Self::Lit(l) => l == path,
-        Self::Pattern { raw, fg, braces, has_char_wild, glob_suffix, .. } => {
+        Self::Pattern { raw, fg, nfa, braces, has_char_wild, glob_suffix, .. } => {
           if let Some(fg) = fg
             && (!*has_char_wild || path.is_ascii())
           {
             fast_glob::glob_match(fg, path) || (*glob_suffix && fast_glob::glob_match(fg, format!("{path}/")))
+          } else if let Some(nfa) = nfa {
+            nfa.matches(path)
           } else {
-            Utf8Matcher::run(raw, path, *braces)
+            GlobNfa::compile(raw, *braces).matches(path)
           }
         }
       }
@@ -1667,7 +1671,7 @@ pub mod glob {
     let segs = split_top_segments(raw, braces);
     if braces
       && depth < 4
-      && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && seg.contains('/'))
+      && let Some(pos) = segs.iter().position(|seg| seg.contains('{') && (seg.contains('/') || seg.contains("**")))
       && let Some(bi) = segs[pos].find('{')
       && let Some((alts, blen)) = find_brace(&segs[pos][bi..])
     {
@@ -1682,9 +1686,9 @@ pub mod glob {
     let d_segs: Vec<&str> = dir_rel.split('/').collect();
     let k = d_segs.len();
     if let Some(ds) = segs.iter().take(k + 1).position(|&seg| seg == "**") {
-      return ds == 0 || Utf8Matcher::run(&segs[..ds].join("/"), &d_segs[..ds].join("/"), braces);
+      return ds == 0 || GlobNfa::compile(&segs[..ds].join("/"), braces).matches(&d_segs[..ds].join("/"));
     }
-    segs.len() > k && Utf8Matcher::run(&segs[..k].join("/"), dir_rel, braces)
+    segs.len() > k && GlobNfa::compile(&segs[..k].join("/"), braces).matches(dir_rel)
   }
   fn first_segments(raw: &str) -> Option<Vec<String>> {
     let segs = split_top_segments(raw, true);
@@ -1753,130 +1757,211 @@ pub mod glob {
     }
     None
   }
-  struct Utf8Matcher<'a> {
-    pat: &'a str,
-    text: &'a str,
-    braces: bool,
-    failed: HashSet<(usize, usize)>,
+  #[derive(Debug, Clone)]
+  enum NfaState {
+    Match,
+    Dead,
+    Lit(char, usize),
+    AnyNonSlash(usize),
+    AnyChar(usize),
+    Bracket(Vec<(char, char)>, bool, usize),
+    Split(usize, usize),
+    SlashOrEnd(usize, usize),
   }
-  impl<'a> Utf8Matcher<'a> {
-    fn run(pat: &'a str, text: &'a str, braces: bool) -> bool {
-      Self { pat, text, braces, failed: HashSet::new() }.go(0, pat.len(), &[], 0)
+  enum GlobTok<'a> {
+    Dead,
+    Lit(char),
+    AnyNonSlash,
+    Bracket(Vec<(char, char)>, bool),
+    Star,
+    GlobstarSlash,
+    GlobstarEnd,
+    SlashGlobstarEnd,
+    Brace(Vec<&'a str>, bool),
+  }
+  #[derive(Debug, Clone)]
+  struct GlobNfa {
+    states: Vec<NfaState>,
+    start: usize,
+  }
+  impl GlobNfa {
+    fn compile(pat: &str, braces: bool) -> Self {
+      let mut states = vec![NfaState::Match];
+      let start = Self::compile_slice(&mut states, pat, braces, 0, true, 0);
+      Self { states, start }
     }
-    fn any_from(&mut self, pi: usize, pend: usize, cont: &[(usize, usize)], mut pos: usize, stop_slash: bool) -> bool {
-      let tb = self.text.as_bytes();
-      loop {
-        if self.go(pi, pend, cont, pos) {
-          return true;
-        }
-        if pos == tb.len() || (stop_slash && tb[pos] == b'/') {
-          return false;
-        }
-        let Some(c) = self.text[pos..].chars().next() else { return false };
-        pos += c.len_utf8();
-      }
+    fn push(states: &mut Vec<NfaState>, st: NfaState) -> usize {
+      let id = states.len();
+      states.push(st);
+      id
     }
-    fn go(&mut self, mut pi: usize, pend: usize, cont: &[(usize, usize)], mut ti: usize) -> bool {
-      let (pb, tb) = (self.pat.as_bytes(), self.text.as_bytes());
-      loop {
-        if pi == pend {
-          return match cont.split_last() {
-            Some((&(npi, npend), rest)) => self.go(npi, npend, rest, ti),
-            None => ti == tb.len(),
-          };
-        }
-        if cont.is_empty() && self.failed.contains(&(pi, ti)) {
-          return false;
-        }
-        let save = (pi, ti);
-        let ok = match pb[pi] {
-          b'\\' => match self.pat[pi + 1..pend].chars().next() {
-            Some(ch) if self.text[ti..].starts_with(ch) => {
-              (pi, ti) = (pi + 1 + ch.len_utf8(), ti + ch.len_utf8());
-              continue;
+    fn tokenize<'a>(s: &'a str, braces: bool, depth: usize, at_seg_start: bool) -> Vec<GlobTok<'a>> {
+      let (sb, mut i, mut toks) = (s.as_bytes(), 0, Vec::new());
+      while i < sb.len() {
+        match sb[i] {
+          b'\\' => match s[i + 1..].chars().next() {
+            Some(ch) => {
+              toks.push(GlobTok::Lit(ch));
+              i += 1 + ch.len_utf8();
             }
-            _ => false,
+            None => {
+              toks.push(GlobTok::Dead);
+              i += 1;
+            }
           },
-          b'{' if self.braces => match find_brace(&self.pat[pi..pend]) {
+          b'{' if braces && depth < MAX_BRACE_DEPTH => match find_brace(&s[i..]) {
             Some((alts, len)) => {
-              let mut next_cont = cont.to_vec();
-              next_cont.push((pi + len, pend));
-              let mut off = pi + 1;
-              alts.into_iter().any(|a| {
-                let s = off;
-                off += a.len() + 1;
-                self.go(s, s + a.len(), &next_cont, ti)
-              })
+              let brace_seg_start = (i == 0 && at_seg_start) || (i > 0 && sb[i - 1] == b'/');
+              toks.push(GlobTok::Brace(alts, brace_seg_start));
+              i += len;
             }
-            None if self.text[ti..].starts_with('{') => {
-              (pi, ti) = (pi + 1, ti + 1);
-              continue;
+            None => {
+              toks.push(GlobTok::Lit('{'));
+              i += 1;
             }
-            None => false,
           },
-          b'/' if pi + 3 == pend && &pb[pi..pend] == b"/**" => {
-            if ti == tb.len() {
-              pi = pend;
-              continue;
-            }
-            tb[ti] == b'/' && (cont.is_empty() || self.any_from(pend, pend, cont, ti + 1, false))
+          b'/' if i + 3 == sb.len() && &sb[i..] == b"/**" => {
+            toks.push(GlobTok::SlashGlobstarEnd);
+            i = sb.len();
           }
           b'*' => {
-            let (j, is_globstar) = star_run(pb, pi, pend);
-            if is_globstar {
-              if j < pend {
-                let mut pos = ti;
-                loop {
-                  if self.go(j + 1, pend, cont, pos) {
-                    return true;
-                  }
-                  match self.text[pos..].find('/') {
-                    Some(rel) => pos += rel + 1,
-                    None => break false,
-                  }
-                }
-              } else {
-                cont.is_empty() || self.any_from(pend, pend, cont, ti, false)
-              }
+            let (j, mut is_globstar) = star_run(sb, i, sb.len());
+            if i == 0 && !at_seg_start {
+              is_globstar = false;
+            }
+            if is_globstar && j < sb.len() {
+              toks.push(GlobTok::GlobstarSlash);
+              i = j + 1;
+            } else if is_globstar {
+              toks.push(GlobTok::GlobstarEnd);
+              i = j;
             } else {
-              self.any_from(j, pend, cont, ti, true)
+              toks.push(GlobTok::Star);
+              i = j;
             }
           }
-          b'?' => match self.text[ti..].chars().next() {
-            Some(ch) if ch != '/' => {
-              (pi, ti) = (pi + 1, ti + ch.len_utf8());
-              continue;
+          b'?' => {
+            toks.push(GlobTok::AnyNonSlash);
+            i += 1;
+          }
+          b'[' => match parse_bracket(&s[i..]) {
+            Some((rs, neg, len, _)) => {
+              toks.push(GlobTok::Bracket(rs, neg));
+              i += len;
             }
-            _ => false,
-          },
-          b'[' => match parse_bracket(&self.pat[pi..pend]) {
-            Some((rs, neg, len, _)) => match self.text[ti..].chars().next() {
-              Some(ch) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != neg) => {
-                (pi, ti) = (pi + len, ti + ch.len_utf8());
-                continue;
-              }
-              _ => false,
-            },
-            None if self.text[ti..].starts_with('[') => {
-              (pi, ti) = (pi + 1, ti + 1);
-              continue;
+            None => {
+              toks.push(GlobTok::Lit('['));
+              i += 1;
             }
-            None => false,
           },
           _ => {
-            let Some(pc) = self.pat[pi..pend].chars().next() else { return false };
-            if self.text[ti..].starts_with(pc) {
-              (pi, ti) = (pi + pc.len_utf8(), ti + pc.len_utf8());
-              continue;
+            let Some(ch) = s[i..].chars().next() else { break };
+            toks.push(GlobTok::Lit(ch));
+            i += ch.len_utf8();
+          }
+        }
+      }
+      toks
+    }
+    fn compile_slice(states: &mut Vec<NfaState>, s: &str, braces: bool, depth: usize, at_seg_start: bool, mut next: usize) -> usize {
+      for tok in Self::tokenize(s, braces, depth, at_seg_start).into_iter().rev() {
+        next = match tok {
+          GlobTok::Dead => Self::push(states, NfaState::Dead),
+          GlobTok::Lit(ch) => Self::push(states, NfaState::Lit(ch, next)),
+          GlobTok::AnyNonSlash => Self::push(states, NfaState::AnyNonSlash(next)),
+          GlobTok::Bracket(rs, neg) => Self::push(states, NfaState::Bracket(rs, neg, next)),
+          GlobTok::Star => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyNonSlash(loop_s));
+            loop_s
+          }
+          GlobTok::GlobstarEnd => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyChar(loop_s));
+            loop_s
+          }
+          GlobTok::GlobstarSlash => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::Split(loop_s + 2, loop_s + 3));
+            states.push(NfaState::Lit('/', loop_s));
+            states.push(NfaState::AnyNonSlash(loop_s + 1));
+            loop_s
+          }
+          GlobTok::SlashGlobstarEnd => {
+            let loop_s = states.len();
+            states.push(NfaState::Split(next, loop_s + 1));
+            states.push(NfaState::AnyChar(loop_s));
+            Self::push(states, NfaState::SlashOrEnd(next, loop_s))
+          }
+          GlobTok::Brace(alts, brace_seg_start) => {
+            let mut acc: Option<usize> = None;
+            for a in alts {
+              let e = Self::compile_slice(states, a, true, depth + 1, brace_seg_start, next);
+              acc = Some(match acc {
+                None => e,
+                Some(prev) => Self::push(states, NfaState::Split(prev, e)),
+              });
             }
-            false
+            acc.unwrap_or(next)
           }
         };
-        if !ok && cont.is_empty() {
-          self.failed.insert(save);
-        }
-        return ok;
       }
+      next
+    }
+    fn add_eps(&self, start: usize, at_end: bool, stamp: u32, seen: &mut [u32], out: &mut Vec<usize>, stack: &mut Vec<usize>) {
+      stack.push(start);
+      while let Some(id) = stack.pop() {
+        if seen[id] == stamp {
+          continue;
+        }
+        seen[id] = stamp;
+        match self.states[id] {
+          NfaState::Split(a, b) => {
+            stack.push(b);
+            stack.push(a);
+          }
+          NfaState::SlashOrEnd(on_end, _) if at_end => stack.push(on_end),
+          NfaState::Dead => {}
+          _ => out.push(id),
+        }
+      }
+    }
+    fn matches(&self, text: &str) -> bool {
+      let (mut cur, mut next, mut stack) = (Vec::new(), Vec::new(), Vec::new());
+      let mut seen = vec![0u32; self.states.len()];
+      let mut stamp = 1u32;
+      self.add_eps(self.start, text.is_empty(), stamp, &mut seen, &mut cur, &mut stack);
+      let mut chars = text.chars().peekable();
+      while let Some(ch) = chars.next() {
+        if cur.is_empty() {
+          return false;
+        }
+        stamp = stamp.wrapping_add(1);
+        if stamp == 0 {
+          seen.fill(0);
+          stamp = 1;
+        }
+        let at_end = chars.peek().is_none();
+        next.clear();
+        for &id in &cur {
+          let dst = match &self.states[id] {
+            NfaState::Lit(c, d) if *c == ch => Some(*d),
+            NfaState::AnyNonSlash(d) if ch != '/' => Some(*d),
+            NfaState::AnyChar(d) => Some(*d),
+            NfaState::Bracket(rs, neg, d) if ch != '/' && (rs.iter().any(|&(lo, hi)| ch >= lo && ch <= hi) != *neg) => Some(*d),
+            NfaState::SlashOrEnd(_, on_slash) if ch == '/' => Some(*on_slash),
+            _ => None,
+          };
+          if let Some(d) = dst {
+            self.add_eps(d, at_end, stamp, &mut seen, &mut next, &mut stack);
+          }
+        }
+        std::mem::swap(&mut cur, &mut next);
+      }
+      cur.contains(&0)
     }
   }
 }
@@ -3392,16 +3477,32 @@ pub mod memory {
     }
     Ok(u)
   }
+  fn reserve_budget(budget: &AtomicUsize, amount: usize, max_total: usize, url: &Url) -> FsResult<()> {
+    if amount == 0 {
+      return Ok(());
+    }
+    budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes")).map(|_| ())
+  }
+  fn reconcile_budget(budget: &AtomicUsize, max_total: usize, bd: isize, guard: Option<&mut BudgetGuard>, url: &Url) -> FsResult<()> {
+    let reserved = guard.as_ref().map_or(0, |g| g.1);
+    let (add, sub) = if bd >= 0 { (bd as usize, reserved) } else { (0, reserved.saturating_add(bd.unsigned_abs())) };
+    if add > sub {
+      reserve_budget(budget, add - sub, max_total, url)?;
+    } else if sub > add {
+      budget.fetch_sub(sub - add, Ordering::AcqRel);
+    }
+    if let Some(g) = guard {
+      g.disarm();
+    }
+    Ok(())
+  }
   struct BudgetGuard(Arc<AtomicUsize>, usize);
   impl BudgetGuard {
     fn new(b: &Arc<AtomicUsize>) -> Self {
       Self(Arc::clone(b), 0)
     }
     fn reserve_more(&mut self, amount: usize, max_total: usize, url: &Url) -> FsResult<()> {
-      if amount == 0 {
-        return Ok(());
-      }
-      self.0.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(amount).filter(|&n| n <= max_total)).map_err(|_| quota_err(url, "max_total_bytes"))?;
+      reserve_budget(&self.0, amount, max_total, url)?;
       self.1 += amount;
       Ok(())
     }
@@ -3469,9 +3570,12 @@ pub mod memory {
     ensure(!(bd > 0 && st.total_bytes.saturating_add(bd as usize) > q.max_total), || quota_err(url, "max_total_bytes"))?;
     ensure(!(ed > 0 && st.total_entries.saturating_add(ed as usize) > q.max_entries), || quota_err(url, "max_entries"))
   }
-  fn apply_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
+  fn release_delta(st: &mut State, budget: &AtomicUsize, bd: isize, ed: isize) {
+    debug_assert!(bd <= 0, "positive byte deltas must reserve via atomic CAS budget helper");
     (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
-    let _ = if bd >= 0 { budget.fetch_add(bd as usize, Ordering::AcqRel) } else { budget.fetch_sub((-bd) as usize, Ordering::AcqRel) };
+    if bd < 0 {
+      budget.fetch_sub(bd.unsigned_abs(), Ordering::AcqRel);
+    }
   }
   fn touch_parent(tree: &mut BTreeMap<Vec<String>, Node>, segs: &[String], now: i64) {
     if let Some(p) = segs.split_last().and_then(|(_, par)| tree.get_mut(par)) {
@@ -3628,7 +3732,12 @@ pub mod memory {
       let (now, mut st, mut acc) = (now_millis(), write(&self.state), Stage::default());
       visit(self.quotas, &st, &mut acc, tree, &base)?;
       let (stage, first_url, bd, ed) = acc;
-      check_quotas(&st, self.quotas, bd, ed, None, first_url.as_ref().unwrap_or(&base))?;
+      let err_url = first_url.as_ref().unwrap_or(&base);
+      check_quotas(&st, self.quotas, bd, ed, None, err_url)?;
+      let mut guard = BudgetGuard::new(&self.budget);
+      if bd > 0 {
+        guard.reserve_more(bd as usize, self.quotas.max_total, err_url)?;
+      }
       for ((root, segs), data) in stage {
         match data {
           Some(bytes) => {
@@ -3640,7 +3749,8 @@ pub mod memory {
           }
         }
       }
-      apply_delta(&mut st, &self.budget, bd, ed);
+      reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), err_url)?;
+      (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(ed));
       Ok(())
     }
     fn with_write<T>(&self, f: impl FnOnce(&mut State) -> FsResult<(T, Notes)>) -> FsResult<T> {
@@ -3677,17 +3787,7 @@ pub mod memory {
       let new_len = if append && !created { pb.saturating_add(data.len()) } else { data.len() };
       let (bd, ed) = (new_len as isize - pb as isize, isize::from(created));
       check_quotas(st, self.quotas, bd, ed, Some(new_len), u)?;
-      let reserved = guard.as_ref().map_or(0, |g| g.1);
-      let (add, sub) = if bd >= 0 { (bd as usize, reserved) } else { (0, reserved.saturating_add(bd.unsigned_abs())) };
-      if add > sub {
-        let delta = add - sub;
-        self.budget.try_update(Ordering::AcqRel, Ordering::Acquire, |cur| cur.checked_add(delta).filter(|&n| n <= self.quotas.max_total)).map_err(|_| quota_err(u, "max_total_bytes"))?;
-      } else if sub > add {
-        self.budget.fetch_sub(sub - add, Ordering::AcqRel);
-      }
-      if let Some(g) = guard {
-        g.disarm();
-      }
+      reconcile_budget(&self.budget, self.quotas.max_total, bd, guard, u)?;
       let ver = st.next_version();
       let tree = st.root_mut(root, now);
       if created {
@@ -3828,10 +3928,13 @@ pub mod memory {
         ensure(st.get(&loc.root, &segs).is_none(), || exists(&loc.url))?;
         let bd = target.len() as isize;
         check_quotas(st, self.quotas, bd, 1, Some(target.len()), &loc.url)?;
+        let mut guard = BudgetGuard::new(&self.budget);
+        guard.reserve_more(target.len(), self.quotas.max_total, &loc.url)?;
         let tree = st.root_mut(&loc.root, now);
         touch_parent(tree, &segs, now);
         tree.insert(segs.clone(), Node { kind: NodeKind::Symlink(target), mtime: now, mode: 0o777, version: String::new() });
-        apply_delta(st, &self.budget, bd, 1);
+        reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), &loc.url)?;
+        (st.total_bytes, st.total_entries) = (st.total_bytes.saturating_add_signed(bd), st.total_entries.saturating_add_signed(1));
         Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::Create)))
       })
     }
@@ -3857,13 +3960,18 @@ pub mod memory {
         let NodeKind::File(ref d) = st.get(&loc.root, &segs).ok_or_else(|| nf(&loc.url))?.kind else { return Err(is_dir(&loc.url)) };
         let bd = new_len as isize - d.len() as isize;
         check_quotas(st, self.quotas, bd, 0, Some(new_len), &loc.url)?;
+        let mut guard = BudgetGuard::new(&self.budget);
+        if bd > 0 {
+          guard.reserve_more(bd as usize, self.quotas.max_total, &loc.url)?;
+        }
         let (now, ver) = (now_millis(), st.next_version());
         let node = st.roots.get_mut(&loc.root).and_then(|t| t.get_mut(&segs)).ok_or_else(|| nf(&loc.url))?;
         if let NodeKind::File(ref mut buf) = node.kind {
           buf.resize(new_len, 0);
         }
         (node.mtime, node.version) = (now, ver);
-        apply_delta(st, &self.budget, bd, 0);
+        reconcile_budget(&self.budget, self.quotas.max_total, bd, Some(&mut guard), &loc.url)?;
+        st.total_bytes = st.total_bytes.saturating_add_signed(bd);
         let ev_url = loc.ev_url(&segs);
         Ok(((), notify(st, &loc.root, &segs, &ev_url, WatchEventKind::Modify)))
       })
@@ -3907,7 +4015,7 @@ pub mod memory {
         }
         touch_parent(tree, &s_segs, now);
         touch_parent(tree, &d_segs, now);
-        apply_delta(st, &self.budget, bd, ed);
+        release_delta(st, &self.budget, bd, ed);
         let mut notes = if src_dir {
           notify_subtree(st, &sl.root, moved.iter().map(|(o, _, d)| (o.as_slice(), *d)), &s_segs, &sl.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
         } else {
@@ -3940,7 +4048,7 @@ pub mod memory {
           }
         }
         touch_parent(tree, &segs, now);
-        apply_delta(st, &self.budget, bd, ed);
+        release_delta(st, &self.budget, bd, ed);
         let notes = if dir && recursive {
           notify_subtree(st, &loc.root, removed.iter().rev().map(|(k, d)| (k.as_slice(), *d)), &segs, &loc.url, WatchEventKind::Remove, WatchEventKind::RemoveDir)
         } else {
@@ -4035,7 +4143,7 @@ pub mod memory {
           touch_parent(tree, first, now);
         }
         to_add.into_iter().for_each(|p| _ = tree.insert(p, Node::dir(now)));
-        apply_delta(st, &self.budget, 0, ed);
+        release_delta(st, &self.budget, 0, ed);
         Ok(((), notify(st, &loc.root, &segs, &loc.url, WatchEventKind::CreateDir)))
       })
     }
