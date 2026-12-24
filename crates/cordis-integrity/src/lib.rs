@@ -885,6 +885,14 @@ pub mod ledger {
     pub fn head(&self) -> Blake3Hash {
       self.entries.back().map_or(self.anchor_prev_hash, |e| e.entry_hash)
     }
+    /// Returns the ledger head hash at `entry_count`, or `None` if `entry_count` was evicted
+    /// (`< evicted_count()`) or exceeds `total_count()`.
+    pub fn head_at(&self, entry_count: u64) -> Option<Blake3Hash> {
+      if entry_count < self.evicted_count || entry_count > self.total_count() {
+        return None;
+      }
+      if entry_count == self.evicted_count { Some(self.anchor_prev_hash) } else { self.get(entry_count - 1).map(|e| e.entry_hash) }
+    }
     pub fn get(&self, seq: u64) -> Option<&LedgerEntry> {
       seq.checked_sub(self.evicted_count).and_then(|off| usize::try_from(off).ok()).and_then(|i| self.entries.get(i))
     }
@@ -1012,12 +1020,34 @@ pub mod ledger {
       self.verified.store(true, Ordering::Release);
       Ok(())
     }
+
+    fn ensure_verified(&self) -> Result<(), IntegrityError> {
+      if self.verified.load(Ordering::Acquire) { Ok(()) } else { self.verify() }
+    }
+
+    /// Verifies that this ledger is a valid append-only extension of the pinned prefix
+    /// `(entry_count, head_hash)`, rejecting rollback, truncation/eviction past `entry_count`,
+    /// or diverging prefix hashes (forks).
+    pub fn verify_prefix(&self, entry_count: u64, head_hash: &Blake3Hash) -> Result<(), IntegrityError> {
+      self.ensure_verified()?;
+      let total = self.total_count();
+      if total < entry_count {
+        return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: entry_count, actual: total });
+      }
+      if entry_count < self.evicted_count {
+        return Err(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count });
+      }
+      let actual = self.head_at(entry_count).ok_or(IntegrityError::SequenceMismatch { index: 0, expected: entry_count, actual: self.evicted_count })?;
+      if actual != *head_hash {
+        return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: *head_hash, actual });
+      }
+      Ok(())
+    }
   }
 
   #[cfg(feature = "pqc")]
   mod checkpoint {
     use std::path::{Path, PathBuf};
-    use std::sync::atomic::Ordering;
 
     use serde::{Deserialize, Serialize};
 
@@ -1114,9 +1144,6 @@ pub mod ledger {
     }
 
     impl IntegrityLedger {
-      fn ensure_verified(&self) -> Result<(), IntegrityError> {
-        if self.verified.load(Ordering::Acquire) { Ok(()) } else { self.verify() }
-      }
       #[cfg(not(target_arch = "wasm32"))]
       pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
         self.build_cp(sk, false)
@@ -1166,6 +1193,73 @@ pub mod ledger {
         }
         self.ensure_verified()?;
         cp.verify_signature(pk)
+      }
+
+      /// Verifies that this ledger's current state is a valid append-only extension of an
+      /// earlier pinned `checkpoint` signed by `pk`.
+      pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+        earlier.verify_signature(pk)
+      }
+
+      /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
+      /// using `store` (enforcing key validity windows at current UNIX time on non-WASM targets).
+      pub fn verify_extends_checkpoint_with_trust_store(&self, earlier: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.verify_extends_checkpoint_with_trust_store_at(earlier, store, LedgerCheckpoint::current_unix_secs())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          self.verify_extends_checkpoint(earlier, store.resolve_key(&earlier.key_id)?)
+        }
+      }
+
+      /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
+      /// using `store`, enforcing key validity windows at `now_unix_secs`.
+      pub fn verify_extends_checkpoint_with_trust_store_at(&self, earlier: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
+        self.verify_extends_checkpoint(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?)
+      }
+
+      fn verify_continuity_with_keys(&self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        check_version(newer.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        if newer.entry_count < earlier.entry_count {
+          return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: earlier.entry_count, actual: newer.entry_count });
+        }
+        if newer.entry_count == earlier.entry_count && newer.head_hash != earlier.head_hash {
+          return Err(IntegrityError::DigestMismatch { label: "ledger checkpoint continuity".into(), expected: earlier.head_hash, actual: newer.head_hash });
+        }
+        self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
+        self.verify_prefix(newer.entry_count, &newer.head_hash)?;
+        earlier.verify_signature(earlier_pk)?;
+        newer.verify_signature(newer_pk)
+      }
+
+      /// Verifies append-only continuity from `earlier` to `newer` against this ledger,
+      /// detecting rollback, truncation, and forks.
+      pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        self.verify_continuity_with_keys(earlier, pk, newer, pk)
+      }
+
+      /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
+      /// `store` (supporting key rotation and enforcing key validity windows on non-WASM targets).
+      pub fn verify_checkpoint_continuity_with_trust_store(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+          self.verify_checkpoint_continuity_with_trust_store_at(earlier, newer, store, LedgerCheckpoint::current_unix_secs())
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+          self.verify_continuity_with_keys(earlier, store.resolve_key(&earlier.key_id)?, newer, store.resolve_key(&newer.key_id)?)
+        }
+      }
+
+      /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
+      /// `store`, enforcing key validity windows at `now_unix_secs`.
+      pub fn verify_checkpoint_continuity_with_trust_store_at(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
+        self.verify_continuity_with_keys(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?, newer, store.resolve_key_at(&newer.key_id, now_unix_secs)?)
       }
     }
   }
@@ -1546,6 +1640,22 @@ pub mod pqc {
     }
     pub fn is_empty(&self) -> bool {
       self.keys.is_empty()
+    }
+    pub fn revoked_len(&self) -> usize {
+      self.revoked.len()
+    }
+    /// Iterates over all active (non-revoked) `(key_id, public_key)` pairs in arbitrary order.
+    pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
+      self.keys.iter().filter(|(id, _)| !self.revoked.contains(*id)).map(|(id, entry)| (id, &entry.key))
+    }
+    /// Iterates over all active (non-revoked) `(key_id, public_key, (not_before, expires_at))`
+    /// entries in arbitrary order.
+    pub fn entries(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey, (Option<u64>, Option<u64>))> {
+      self.keys.iter().filter(|(id, _)| !self.revoked.contains(*id)).map(|(id, entry)| (id, &entry.key, (entry.not_before, entry.expires_at)))
+    }
+    /// Iterates over all revoked key IDs in arbitrary order.
+    pub fn revoked(&self) -> impl Iterator<Item = &Blake3Hash> {
+      self.revoked.iter()
     }
 
     pub fn insert(&mut self, pk: MlDsa65PublicKey) -> Result<Blake3Hash, IntegrityError> {

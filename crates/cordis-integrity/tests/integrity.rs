@@ -184,6 +184,58 @@ mod ledger_tests {
     big.kind = "x".repeat(1025);
     assert!(serde_json::from_str::<LedgerEntry>(&serde_json::to_string(&big).unwrap()).is_err());
   }
+
+  #[test]
+  fn ledger_prefix_continuity_detects_rollback_truncation_fork_and_tamper() {
+    let mut ledger = IntegrityLedger::with_max_entries(3);
+    assert_eq!(ledger.head_at(0), Some(Blake3Hash::ZERO));
+    assert_eq!(ledger.head_at(1), None);
+    assert!(ledger.verify_prefix(0, &Blake3Hash::ZERO).is_ok());
+    assert!(matches!(ledger.verify_prefix(0, &blake3_hash(b"bogus")), Err(IntegrityError::DigestMismatch { .. })));
+
+    ledger.append("e0", blake3_hash(b"0"));
+    ledger.append("e1", blake3_hash(b"1"));
+    let h2 = ledger.head();
+    assert_eq!(ledger.head_at(2), Some(h2));
+    assert!(ledger.verify_prefix(0, &Blake3Hash::ZERO).is_ok());
+    assert!(ledger.verify_prefix(2, &h2).is_ok());
+
+    // Rollback: prefix count exceeds ledger total_count.
+    assert!(matches!(ledger.verify_prefix(3, &h2), Err(IntegrityError::SequenceMismatch { expected: 3, actual: 2, .. })));
+
+    // Extend to eviction boundary: 5 total entries with max_entries=3 => evicted_count=2, anchor=h2.
+    ledger.append("e2", blake3_hash(b"2"));
+    ledger.append("e3", blake3_hash(b"3"));
+    ledger.append("e4", blake3_hash(b"4"));
+    assert_eq!(ledger.evicted_count(), 2);
+    assert_eq!(ledger.head_at(2), Some(h2));
+    assert!(ledger.verify_prefix(2, &h2).is_ok());
+    // Truncation: entry_count < evicted_count cannot be verified.
+    assert_eq!(ledger.head_at(1), None);
+    assert!(matches!(ledger.verify_prefix(0, &Blake3Hash::ZERO), Err(IntegrityError::SequenceMismatch { expected: 0, actual: 2, .. })));
+    assert!(matches!(ledger.verify_prefix(1, &blake3_hash(b"x")), Err(IntegrityError::SequenceMismatch { expected: 1, actual: 2, .. })));
+
+    // One more append evicts boundary entry 2 => truncation detected for h2.
+    ledger.append("e5", blake3_hash(b"5"));
+    assert_eq!(ledger.evicted_count(), 3);
+    assert!(matches!(ledger.verify_prefix(2, &h2), Err(IntegrityError::SequenceMismatch { expected: 2, actual: 3, .. })));
+
+    // Fork detection (diverging entry at or before boundary).
+    let mut forked = IntegrityLedger::new();
+    forked.append("e0", blake3_hash(b"0"));
+    forked.append("e1-fork", blake3_hash(b"1"));
+    forked.append("e2", blake3_hash(b"2"));
+    assert!(matches!(forked.verify_prefix(2, &h2), Err(IntegrityError::DigestMismatch { .. })));
+
+    // Tampered unverified deserialized ledger rejected by verify_prefix.
+    let mut clean = IntegrityLedger::new();
+    clean.append("a", blake3_hash(b"a"));
+    clean.append("b", blake3_hash(b"b"));
+    let clean_h1 = clean.head_at(1).unwrap();
+    let json = serde_json::to_string(&clean).unwrap().replace("\"b\"", "\"x\"");
+    let tampered: IntegrityLedger = serde_json::from_str(&json).unwrap();
+    assert!(matches!(tampered.verify_prefix(1, &clean_h1), Err(IntegrityError::EntryHashMismatch { index: 1, .. })));
+  }
 }
 
 #[cfg(feature = "pqc")]
@@ -306,6 +358,90 @@ mod pqc_tests {
     assert!(matches!(SignedEnvelope::<String>::from_postcard_with_max_bytes(&env_wire, 16, 1, "test"), Err(IntegrityError::LimitExceeded { .. })));
   }
 
+  #[test]
+  fn trust_store_iterators_merge_intersections_and_deserialization_errors() {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let kp1 = MlDsa65Keypair::from_seed(&[21; 32]);
+    let kp2 = MlDsa65Keypair::from_seed(&[22; 32]);
+    let kp3 = MlDsa65Keypair::from_seed(&[23; 32]);
+    let id1 = kp1.public_key().key_id();
+    let id2 = kp2.public_key().key_id();
+    let id3 = kp3.public_key().key_id();
+
+    // 1. Read-only iterators on keys, entries (with validity windows), and revoked IDs.
+    let mut store = TrustStore::new();
+    assert_eq!(store.keys().count(), 0);
+    assert_eq!(store.entries().count(), 0);
+    assert_eq!(store.revoked().count(), 0);
+    assert_eq!(store.revoked_len(), 0);
+
+    store.insert_with_window(kp1.public_key().clone(), Some(100), None).unwrap();
+    store.insert_with_window(kp1.public_key().clone(), None, Some(200)).unwrap(); // intersects partial bounds
+    assert_eq!(store.validity_window(&id1), Some((Some(100), Some(200))));
+    // Disjoint duplicate insert fails closed without mutating existing window.
+    assert!(matches!(store.insert_with_window(kp1.public_key().clone(), Some(201), Some(300)), Err(IntegrityError::InvalidKey(_))));
+    assert_eq!(store.validity_window(&id1), Some((Some(100), Some(200))));
+
+    store.insert(kp2.public_key().clone()).unwrap();
+    store.insert_with_window(kp3.public_key().clone(), Some(50), Some(150)).unwrap();
+    assert!(store.revoke(id3));
+
+    let keys: BTreeMap<Blake3Hash, MlDsa65PublicKey> = store.keys().map(|(&id, pk)| (id, pk.clone())).collect();
+    assert_eq!(keys.len(), 2);
+    assert_eq!(keys.get(&id1), Some(kp1.public_key()));
+    assert_eq!(keys.get(&id2), Some(kp2.public_key()));
+    assert!(!keys.contains_key(&id3));
+
+    let entries: BTreeMap<Blake3Hash, (Option<u64>, Option<u64>)> = store.entries().map(|(&id, _pk, win)| (id, win)).collect();
+    assert_eq!(entries.get(&id1), Some(&(Some(100), Some(200))));
+    assert_eq!(entries.get(&id2), Some(&(None, None)));
+    assert!(!entries.contains_key(&id3));
+
+    let revoked: BTreeSet<Blake3Hash> = store.revoked().copied().collect();
+    assert_eq!(store.revoked_len(), 1);
+    assert_eq!(revoked, BTreeSet::from([id3]));
+
+    // 2. extend_from intersects overlapping windows and revokes fail-closed on disjoint windows.
+    let mut overlap = TrustStore::new();
+    overlap.insert_with_window(kp1.public_key().clone(), Some(120), Some(180)).unwrap();
+    store.extend_from(overlap);
+    assert_eq!(store.validity_window(&id1), Some((Some(120), Some(180))));
+
+    let mut disjoint = TrustStore::new();
+    disjoint.insert_with_window(kp1.public_key().clone(), Some(250), Some(300)).unwrap();
+    store.extend_from(disjoint);
+    assert!(store.is_revoked(&id1) && !store.contains(&id1));
+    assert_eq!(store.revoked_len(), 2);
+
+    // 3. Wire deserialization intersects duplicate keys, rejects disjoint duplicates, and never swallows window errors.
+    let dup_ok = encode_postcard(&(vec![kp2.public_key().clone(), kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(100u64)), (Some(50u64), Some(80u64))])).unwrap();
+    let dup_store = TrustStore::from_postcard(&dup_ok).unwrap();
+    assert_eq!(dup_store.validity_window(&id2), Some((Some(50), Some(80))));
+
+    let dup_disjoint = encode_postcard(&(vec![kp2.public_key().clone(), kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64)), (Some(30u64), Some(40u64))])).unwrap();
+    assert!(matches!(TrustStore::from_postcard(&dup_disjoint), Err(IntegrityError::InvalidKey(_))));
+
+    // Truncated or corrupt 3rd tuple element in postcard must NOT fall back to legacy 2-tuple and drop windows.
+    let valid_windowed = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), vec![(Some(10u64), Some(20u64))])).unwrap();
+    let truncated_windows = &valid_windowed[..valid_windowed.len() - 1];
+    assert!(TrustStore::from_postcard(truncated_windows).is_err());
+
+    let mut corrupt_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new())).unwrap();
+    corrupt_windows.extend_from_slice(&[1u8, 0xFF]); // invalid Option tag in windows sequence
+    assert!(TrustStore::from_postcard(&corrupt_windows).is_err());
+
+    let mismatched_windows = encode_postcard(&(vec![kp2.public_key().clone()], Vec::<Blake3Hash>::new(), Vec::<(Option<u64>, Option<u64>)>::new())).unwrap();
+    assert!(matches!(TrustStore::from_postcard(&mismatched_windows), Err(IntegrityError::Serialization(_))));
+
+    // Strict serde_json deserialization propagates errors and preserves valid windows.
+    let json_ok = serde_json::to_string(&dup_store).unwrap();
+    let json_rt: TrustStore = serde_json::from_str(&json_ok).unwrap();
+    assert_eq!(json_rt.validity_window(&id2), Some((Some(50), Some(80))));
+    assert!(serde_json::from_str::<TrustStore>("[[], []]").is_err());
+    assert!(serde_json::from_str::<TrustStore>("[[], [], \"invalid\"]").is_err());
+  }
+
   #[cfg(not(target_arch = "wasm32"))]
   #[test]
   fn trust_store_load_from_path_confinement_symlinks_and_fifos() {
@@ -384,4 +520,87 @@ fn ledger_checkpoint_sign_verify_trust_store_and_tamper() {
   // Revoking key rejects checkpoint.
   store.revoke(kp.public_key().key_id());
   assert!(matches!(rt.verify_signature_with_trust_store_at(&store, 150), Err(IntegrityError::RevokedKey(_))));
+}
+
+#[cfg(all(feature = "ledger", feature = "pqc"))]
+#[test]
+fn ledger_checkpoint_continuity_verifies_extensions_key_rotation_and_rejects_rollback_truncation_fork() {
+  use cordis_integrity::{IntegrityError, IntegrityLedger, MlDsa65Keypair, MlDsa65Signature, TrustStore, blake3_hash};
+
+  let kp1 = MlDsa65Keypair::from_seed(&[31; 32]);
+  let kp2 = MlDsa65Keypair::from_seed(&[32; 32]);
+
+  let mut ledger = IntegrityLedger::with_max_entries(4);
+  let cp0 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).unwrap();
+  ledger.append("e0", blake3_hash(b"0"));
+  ledger.append("e1", blake3_hash(b"1"));
+  let cp2 = ledger.sign_checkpoint_deterministic(kp1.secret_key()).unwrap();
+
+  // Valid extension from cp0 -> cp2 and zero-growth cp2 -> cp2.
+  assert!(ledger.verify_extends_checkpoint(&cp0, kp1.public_key()).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp0, &cp2, kp1.public_key()).is_ok());
+  assert!(ledger.verify_checkpoint_continuity(&cp2, &cp2, kp1.public_key()).is_ok());
+
+  // Append more entries and rotate signing key to kp2 for newer checkpoint.
+  ledger.append("e2", blake3_hash(b"2"));
+  ledger.append("e3", blake3_hash(b"3"));
+  let cp4 = ledger.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
+
+  let mut store = TrustStore::new();
+  store.insert_with_window(kp1.public_key().clone(), Some(100), Some(200)).unwrap();
+  store.insert_with_window(kp2.public_key().clone(), Some(150), Some(300)).unwrap();
+
+  // Key rotation + validity windows enforced.
+  assert!(ledger.verify_extends_checkpoint_with_trust_store_at(&cp2, &store, 175).is_ok());
+  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 175).is_ok());
+  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 120), Err(IntegrityError::NotYetValid { .. })));
+  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 250), Err(IntegrityError::Expired { .. })));
+
+  // Rollback: newer checkpoint has smaller entry_count than earlier.
+  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp4, &cp2, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+
+  // Tail truncation: ledger shorter than newer checkpoint.
+  let mut short_ledger = IntegrityLedger::new();
+  short_ledger.append("e0", blake3_hash(b"0"));
+  short_ledger.append("e1", blake3_hash(b"1"));
+  assert!(matches!(short_ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+  assert!(matches!(short_ledger.verify_extends_checkpoint(&cp4, kp2.public_key()), Err(IntegrityError::SequenceMismatch { expected: 4, actual: 2, .. })));
+
+  // Front truncation via eviction: cp2 sits right at evicted_count==2 (still valid), then evicting one more breaks continuity.
+  ledger.append("e4", blake3_hash(b"4"));
+  ledger.append("e5", blake3_hash(b"5"));
+  assert_eq!(ledger.evicted_count(), 2);
+  let cp6 = ledger.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
+  assert!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp6, &store, 175).is_ok());
+  // cp0 (count 0 < evicted_count 2) is now truncated.
+  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp0, &cp6, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 0, actual: 2, .. })));
+
+  ledger.append("e6", blake3_hash(b"6"));
+  assert_eq!(ledger.evicted_count(), 3);
+  let cp7 = ledger.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
+  assert!(matches!(ledger.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp7, &store, 175), Err(IntegrityError::SequenceMismatch { expected: 2, actual: 3, .. })));
+
+  // Fork detection: diverging ledger history at same or greater height.
+  let mut forked = IntegrityLedger::new();
+  forked.append("e0", blake3_hash(b"0"));
+  forked.append("e1-diverged", blake3_hash(b"1"));
+  let cp2_fork = forked.sign_checkpoint_deterministic(kp1.secret_key()).unwrap();
+  forked.append("e2", blake3_hash(b"2"));
+  forked.append("e3", blake3_hash(b"3"));
+  let cp4_fork = forked.sign_checkpoint_deterministic(kp2.secret_key()).unwrap();
+
+  assert!(matches!(forked.verify_extends_checkpoint(&cp2, kp1.public_key()), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(forked.verify_checkpoint_continuity(&cp2, &cp2_fork, kp1.public_key()), Err(IntegrityError::DigestMismatch { .. })));
+  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2, &cp4_fork, &store, 175), Err(IntegrityError::DigestMismatch { .. })));
+
+  // Forged signature on newer checkpoint rejected.
+  let mut bad_cp4 = cp4_fork.clone();
+  let mut bad_sig = *bad_cp4.signature.as_bytes();
+  bad_sig[0] ^= 0xFF;
+  bad_cp4.signature = MlDsa65Signature::from_bytes(bad_sig);
+  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2_fork, &bad_cp4, &store, 175), Err(IntegrityError::VerificationFailed)));
+
+  // Revoked signer rejected.
+  store.revoke(kp1.public_key().key_id());
+  assert!(matches!(forked.verify_checkpoint_continuity_with_trust_store_at(&cp2_fork, &cp4_fork, &store, 175), Err(IntegrityError::RevokedKey(_))));
 }
