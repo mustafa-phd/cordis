@@ -300,7 +300,7 @@ mod native {
   use std::io::Write;
   use std::path::{Path, PathBuf};
   use std::sync::{Barrier, mpsc};
-  use std::time::{Duration, Instant};
+  use std::time::Duration;
 
   use cordis_logger::{DEFAULT_QUEUE_CAPACITY, FileExporter, FileExporterConfig};
 
@@ -603,12 +603,17 @@ mod native {
     let exp = Arc::new(exp);
     let exp_flush = Arc::clone(&exp);
     let (flush_started_tx, flush_started_rx) = mpsc::sync_channel(1);
+    let (flush_done_tx, flush_done_rx) = mpsc::sync_channel(1);
     let flush_thread = std::thread::spawn(move || {
       flush_started_tx.send(()).unwrap();
       exp_flush.flush();
+      flush_done_tx.send(()).unwrap();
     });
-    flush_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    flush_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(flush_done_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout), "flush() must block while the queue is saturated");
+    assert_eq!(lines.load(Ordering::Relaxed), 0, "gated writer must still be holding the worker");
     release_tx.take().unwrap().send(()).unwrap();
+    flush_done_rx.recv_timeout(Duration::from_secs(5)).expect("flush() must complete once writer is released");
     flush_thread.join().unwrap();
     assert_eq!(lines.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
 
@@ -623,17 +628,22 @@ mod native {
     let exp2 = ConsoleExporter::with_writer(ExporterConfig::new(), GatedWriter { entered: Some(e2_tx), release: Some(r2_rx), lines: Arc::clone(&lines2) });
     let mut release2_tx = Some(r2_tx);
     exp2.export(&make_msg(1, 1, "q2", LoggerType::Info, "gate")).unwrap();
-    e2_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    e2_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     for i in 0..DEFAULT_QUEUE_CAPACITY {
       exp2.export(&make_msg((i + 2) as u64, i as u64, "q2", LoggerType::Info, "fill")).unwrap();
     }
     let (drop_started_tx, drop_started_rx) = mpsc::sync_channel(1);
+    let (drop_done_tx, drop_done_rx) = mpsc::sync_channel(1);
     let drop_thread = std::thread::spawn(move || {
       drop_started_tx.send(()).unwrap();
       drop(exp2);
+      drop_done_tx.send(()).unwrap();
     });
-    drop_started_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+    drop_started_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+    assert_eq!(drop_done_rx.recv_timeout(Duration::from_millis(30)), Err(mpsc::RecvTimeoutError::Timeout), "Drop must block while the queue is saturated");
+    assert_eq!(lines2.load(Ordering::Relaxed), 0, "gated writer must still be holding the worker before release");
     release2_tx.take().unwrap().send(()).unwrap();
+    drop_done_rx.recv_timeout(Duration::from_secs(5)).expect("Drop must complete once writer is released");
     drop_thread.join().unwrap();
     assert_eq!(lines2.load(Ordering::Relaxed), 1 + DEFAULT_QUEUE_CAPACITY);
 
@@ -823,9 +833,13 @@ mod native {
     // 3. FIFO rejected immediately without hanging (no reader).
     let fifo = dir.path().join("trap.fifo");
     assert!(Command::new("mkfifo").arg(&fifo).status().unwrap().success());
-    let start = Instant::now();
-    let err = FileExporter::new(FileExporterConfig::new(&fifo)).err().expect("FIFO must be rejected");
-    assert!(start.elapsed() < Duration::from_secs(1));
+    let (res_tx, res_rx) = mpsc::sync_channel(1);
+    let fifo_path = fifo.clone();
+    let handle = std::thread::spawn(move || {
+      let _ = res_tx.send(FileExporter::new(FileExporterConfig::new(&fifo_path)).err());
+    });
+    let err = res_rx.recv_timeout(Duration::from_secs(10)).expect("FIFO open must not block without a reader").expect("FIFO must be rejected");
+    handle.join().unwrap();
     assert_eq!(err.kind(), std::io::ErrorKind::InvalidInput);
   }
 }

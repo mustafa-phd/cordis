@@ -4,7 +4,7 @@
 pub mod cron {
   //! Zero-dependency bitmask cron parser and O(1) UTC next-run calculator (WASM-compatible).
 
-  use std::{borrow::Cow, fmt, str::FromStr, sync::Arc};
+  use std::{fmt, str::FromStr, sync::Arc};
 
   use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
@@ -24,42 +24,23 @@ pub mod cron {
   const PRESETS: [(&str, &str); 7] =
     [("yearly", "0 0 0 1 1 *"), ("annually", "0 0 0 1 1 *"), ("monthly", "0 0 0 1 * *"), ("weekly", "0 0 0 * * 0"), ("daily", "0 0 0 * * *"), ("midnight", "0 0 0 * * *"), ("hourly", "0 0 * * * *")];
 
-  struct BoundedStr<'a, const MAX: usize>(Cow<'a, str>);
-  impl<'a, const MAX: usize> BoundedStr<'a, MAX> {
-    fn from_cow<E: serde::de::Error>(v: Cow<'a, str>) -> Result<Self, E> {
-      if v.len() > MAX {
-        return Err(E::custom(format!("string length {} exceeds maximum of {MAX} bytes", v.len())));
-      }
-      Ok(Self(v))
+  fn de_bounded_string<'de, const MAX: usize, D: Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    let s = String::deserialize(d)?;
+    if s.len() > MAX {
+      return Err(serde::de::Error::custom(format!("string length {} exceeds maximum of {MAX} bytes", s.len())));
     }
+    Ok(s)
   }
-  impl<'de: 'a, 'a, const MAX: usize> Deserialize<'de> for BoundedStr<'a, MAX> {
-    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      struct BoundedStrVisitor<const MAX: usize>;
-      impl<'de, const MAX: usize> serde::de::Visitor<'de> for BoundedStrVisitor<MAX> {
-        type Value = BoundedStr<'de, MAX>;
-        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-          write!(f, "a string of at most {MAX} bytes")
-        }
-        fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Self::Value, E> {
-          BoundedStr::from_cow(Cow::Borrowed(v))
-        }
-        fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
-          BoundedStr::from_cow(Cow::Owned(v.to_owned()))
-        }
-        fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
-          BoundedStr::from_cow(Cow::Owned(v))
-        }
-      }
-      d.deserialize_str(BoundedStrVisitor::<MAX>)
-    }
+
+  fn check_utc_offset(off: i32) -> Result<i32, CronError> {
+    (MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&off).then_some(off).ok_or_else(|| CronError(format!("UTC offset {off}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")))
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
   pub struct CronError(String);
   impl<'de> Deserialize<'de> for CronError {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      BoundedStr::<'de, MAX_CRON_ERROR_BYTES>::deserialize(d).map(|s| Self(s.0.into_owned()))
+      de_bounded_string::<MAX_CRON_ERROR_BYTES, D>(d).map(Self)
     }
   }
   impl fmt::Display for CronError {
@@ -142,10 +123,7 @@ pub mod cron {
   impl FixedOffset {
     /// Creates a fixed UTC offset resolver validated against `MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS`.
     pub fn new(utc_offset_secs: i32) -> Result<Self, CronError> {
-      if !(MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&utc_offset_secs) {
-        return Err(CronError(format!("UTC offset {utc_offset_secs}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")));
-      }
-      Ok(Self(utc_offset_secs))
+      check_utc_offset(utc_offset_secs).map(Self)
     }
     /// UTC (`+00:00`).
     pub const fn utc() -> Self {
@@ -213,10 +191,7 @@ pub mod cron {
       Self::parse(expr)?.with_utc_offset(utc_offset_secs)
     }
     pub fn with_utc_offset(mut self, utc_offset_secs: i32) -> Result<Self, CronError> {
-      if !(MIN_UTC_OFFSET_SECS..=MAX_UTC_OFFSET_SECS).contains(&utc_offset_secs) {
-        return Err(CronError(format!("UTC offset {utc_offset_secs}s out of range ({MIN_UTC_OFFSET_SECS}..={MAX_UTC_OFFSET_SECS})")));
-      }
-      self.utc_offset_secs = utc_offset_secs;
+      self.utc_offset_secs = check_utc_offset(utc_offset_secs)?;
       Ok(self)
     }
     pub const fn utc_offset_secs(&self) -> i32 {
@@ -394,9 +369,9 @@ pub mod cron {
     utc_offset_secs: i32,
   }
   #[derive(Deserialize)]
-  struct WireDe<'a> {
-    #[serde(borrow)]
-    expression: BoundedStr<'a, MAX_CRON_EXPR_BYTES>,
+  struct WireDe {
+    #[serde(deserialize_with = "de_bounded_string::<MAX_CRON_EXPR_BYTES, _>")]
+    expression: String,
     utc_offset_secs: i32,
   }
   impl Serialize for CronSchedule {
@@ -407,7 +382,7 @@ pub mod cron {
   impl<'de> Deserialize<'de> for CronSchedule {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
       let w = WireDe::deserialize(d)?;
-      Self::parse_with_offset(&w.expression.0, w.utc_offset_secs).map_err(serde::de::Error::custom)
+      Self::parse_with_offset(&w.expression, w.utc_offset_secs).map_err(serde::de::Error::custom)
     }
   }
 
@@ -534,59 +509,23 @@ pub mod cron {
   fn resolve_candidate<R: TzOffsetResolver + ?Sized>(local_secs: i64, after_unix_secs: i64, resolver: &R, policy: DstPolicy) -> CandidateResult {
     let (days, hour, minute, second) = split_local(local_secs);
     let (year, month, day) = civil_from_days(days);
-    let dt = CivilDateTime { year, month, day, hour, minute, second };
-    match resolver.resolve_local(dt) {
-      LocalOffset::Unique(off) => {
-        let Some(off) = valid_offset(off) else {
-          return CandidateResult::Invalid;
-        };
-        let Some(utc) = local_secs.checked_sub(off) else {
-          return CandidateResult::Invalid;
-        };
-        if utc > after_unix_secs { CandidateResult::Fire(utc) } else { CandidateResult::Skip }
-      }
+    let fire = |utc: i64| if utc > after_unix_secs { CandidateResult::Fire(utc) } else { CandidateResult::Skip };
+    let to_utc = |off: i32| valid_offset(off).and_then(|o| local_secs.checked_sub(o));
+    match resolver.resolve_local(CivilDateTime { year, month, day, hour, minute, second }) {
+      LocalOffset::Unique(off) => to_utc(off).map_or(CandidateResult::Invalid, fire),
       LocalOffset::Ambiguous { earlier, later } => {
-        let (Some(e), Some(l)) = (valid_offset(earlier), valid_offset(later)) else {
+        let (Some(u1), Some(u2)) = (to_utc(earlier), to_utc(later)) else {
           return CandidateResult::Invalid;
         };
-        let (Some(u1), Some(u2)) = (local_secs.checked_sub(e), local_secs.checked_sub(l)) else {
-          return CandidateResult::Invalid;
-        };
-        let (u_early, u_late) = if u1 <= u2 { (u1, u2) } else { (u2, u1) };
+        let (u_early, u_late) = (u1.min(u2), u1.max(u2));
         match policy {
-          DstPolicy::ShiftEarlier | DstPolicy::SkipEarlier => {
-            if u_early > after_unix_secs {
-              CandidateResult::Fire(u_early)
-            } else {
-              CandidateResult::Skip
-            }
-          }
-          DstPolicy::ShiftLater | DstPolicy::SkipLater => {
-            if u_late > after_unix_secs {
-              CandidateResult::Fire(u_late)
-            } else {
-              CandidateResult::Skip
-            }
-          }
-          DstPolicy::ShiftBoth | DstPolicy::SkipBoth => {
-            if u_early > after_unix_secs {
-              CandidateResult::Fire(u_early)
-            } else if u_late > after_unix_secs {
-              CandidateResult::Fire(u_late)
-            } else {
-              CandidateResult::Skip
-            }
-          }
+          DstPolicy::ShiftEarlier | DstPolicy::SkipEarlier => fire(u_early),
+          DstPolicy::ShiftLater | DstPolicy::SkipLater => fire(u_late),
+          DstPolicy::ShiftBoth | DstPolicy::SkipBoth => fire(if u_early > after_unix_secs { u_early } else { u_late }),
         }
       }
       LocalOffset::Skipped { transition_utc_secs } => match policy {
-        DstPolicy::ShiftEarlier | DstPolicy::ShiftLater | DstPolicy::ShiftBoth => {
-          if transition_utc_secs > after_unix_secs {
-            CandidateResult::Fire(transition_utc_secs)
-          } else {
-            CandidateResult::Skip
-          }
-        }
+        DstPolicy::ShiftEarlier | DstPolicy::ShiftLater | DstPolicy::ShiftBoth => fire(transition_utc_secs),
         DstPolicy::SkipEarlier | DstPolicy::SkipLater | DstPolicy::SkipBoth => CandidateResult::Skip,
       },
     }
@@ -636,7 +575,6 @@ pub use cron::{CivilDateTime, CronError, CronSchedule, DstPolicy, FixedOffset, L
 
 #[cfg(not(target_arch = "wasm32"))]
 mod runtime {
-  use std::any::Any;
   use std::fmt;
   use std::future::Future;
   use std::panic::AssertUnwindSafe;
@@ -741,17 +679,13 @@ mod runtime {
     .await
   }
 
-  fn report_panic(ctx: &Context, label: &str, payload: Box<dyn Any + Send>) {
-    ctx.report_error(CoreError::from_panic(payload, label));
-  }
-
   async fn run_guarded<Fut: Future<Output = ()>>(ctx: &Context, label: &str, f: impl FnOnce() -> Fut) -> bool {
     let res = match std::panic::catch_unwind(AssertUnwindSafe(f)) {
       Ok(fut) => catch_unwind_future(fut).await,
       Err(payload) => Err(payload),
     };
     if let Err(payload) = res {
-      report_panic(ctx, label, payload);
+      ctx.report_error(CoreError::from_panic(payload, label));
       return false;
     }
     true
