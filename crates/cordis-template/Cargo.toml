@@ -17,7 +17,7 @@ cordis-integrity = { path = "../cordis-integrity", features = ["ledger"] }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["std"] }
-serde_json = { version = "1", default-features = false, features = ["alloc"] }
+serde_json = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cordis-fs = { path = "../cordis-fs" }
