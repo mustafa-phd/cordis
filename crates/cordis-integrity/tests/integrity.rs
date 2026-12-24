@@ -1877,3 +1877,221 @@ fn trust_store_load_from_path_rejects_in_directory_symlinks() {
 
   let _ = fs::remove_dir_all(&root);
 }
+
+#[cfg(all(feature = "pqc", unix))]
+#[test]
+fn trust_store_load_from_path_rejects_symlink_loops_chains_and_internal_dir_symlinks() {
+  use std::fs;
+  use std::os::unix::fs::symlink;
+  use std::path::{Path, PathBuf};
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  struct TempDirGuard(PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-symlink-loops-{}-{unique}", std::process::id()));
+  fs::create_dir_all(&root).unwrap();
+  let _guard = TempDirGuard(root.clone());
+
+  let kp = MlDsa65Keypair::from_seed(&[0xf3u8; ML_DSA_65_SEED_LEN]);
+  let outside_pub = root.join("outside.pub");
+  fs::write(&outside_pub, kp.public_key().to_bytes()).unwrap();
+  let outside_bundle = root.join("outside.trust.postcard");
+  fs::write(&outside_bundle, TrustStore::new().with_key(kp.public_key().clone()).to_postcard().unwrap()).unwrap();
+  let outside_dir = root.join("outside-dir");
+  fs::create_dir_all(&outside_dir).unwrap();
+  fs::write(outside_dir.join("secret.pub"), kp.public_key().to_bytes()).unwrap();
+
+  let assert_symlink_io_err = |path: &Path, label: &str| {
+    let res = TrustStore::load_from_path(path);
+    assert!(matches!(res, Err(IntegrityError::Io { ref message, .. }) if message.contains("symlink")), "{label}: expected symlink Io error, got {res:?}");
+  };
+
+  // 1. In-directory self-referential symlink loop (self_loop.pub -> self_loop.pub).
+  let dir_self_loop = root.join("dir-self-loop");
+  fs::create_dir_all(&dir_self_loop).unwrap();
+  symlink("self_loop.pub", dir_self_loop.join("self_loop.pub")).unwrap();
+  assert_symlink_io_err(&dir_self_loop, "in-directory self-referential .pub symlink loop");
+
+  // 2. In-directory mutual 2-cycle symlink loop (cycle_a.pub <-> cycle_b.pub).
+  let dir_mutual_loop = root.join("dir-mutual-loop");
+  fs::create_dir_all(&dir_mutual_loop).unwrap();
+  symlink("cycle_b.pub", dir_mutual_loop.join("cycle_a.pub")).unwrap();
+  symlink("cycle_a.pub", dir_mutual_loop.join("cycle_b.pub")).unwrap();
+  assert_symlink_io_err(&dir_mutual_loop, "in-directory mutual .pub symlink loop");
+
+  // 3. In-directory self-directory symlink loop with matching extensions (dot_loop.pub -> ., dot_loop.pk -> .).
+  let dir_dot_pub = root.join("dir-dot-pub");
+  fs::create_dir_all(&dir_dot_pub).unwrap();
+  symlink(".", dir_dot_pub.join("dot_loop.pub")).unwrap();
+  assert_symlink_io_err(&dir_dot_pub, "in-directory .pub symlink to current directory");
+
+  let dir_dot_pk = root.join("dir-dot-pk");
+  fs::create_dir_all(&dir_dot_pk).unwrap();
+  symlink(".", dir_dot_pk.join("dot_loop.pk")).unwrap();
+  assert_symlink_io_err(&dir_dot_pk, "in-directory .pk symlink to current directory");
+
+  // 4. Top-level symlink loops, dangling symlink, and trailing-slash symlinked directory.
+  let top_self = root.join("top-self.pub");
+  symlink(&top_self, &top_self).unwrap();
+  assert_symlink_io_err(&top_self, "top-level self-referential symlink loop");
+
+  let top_a = root.join("top-a.pub");
+  let top_b = root.join("top-b.pub");
+  symlink(&top_b, &top_a).unwrap();
+  symlink(&top_a, &top_b).unwrap();
+  assert_symlink_io_err(&top_a, "top-level mutual symlink loop");
+
+  let top_dangling = root.join("top-dangling.pub");
+  symlink(root.join("missing-target.pub"), &top_dangling).unwrap();
+  assert_symlink_io_err(&top_dangling, "top-level dangling symlink");
+
+  let top_link_dir = root.join("top-link-dir");
+  symlink(&outside_dir, &top_link_dir).unwrap();
+  let trailing_slash_link_dir = PathBuf::from(format!("{}/", top_link_dir.display()));
+  let trailing_res = TrustStore::load_from_path(&trailing_slash_link_dir);
+  assert!(matches!(trailing_res, Err(IntegrityError::Io { .. })), "top-level trailing-slash symlinked directory must fail with Io error, got {trailing_res:?}");
+
+  // 5. In-directory relative symlinks pointing to files and subdirectories INSIDE the root directory.
+  let dir_internal_subdir = root.join("dir-internal-subdir");
+  let inner_sub = dir_internal_subdir.join("inner");
+  fs::create_dir_all(&inner_sub).unwrap();
+  fs::write(inner_sub.join("nested.pub"), kp.public_key().to_bytes()).unwrap();
+  symlink("inner", dir_internal_subdir.join("alias_dir.pub")).unwrap();
+  assert_symlink_io_err(&dir_internal_subdir, "in-directory relative .pub symlink to internal subdirectory");
+
+  let dir_internal_nested = root.join("dir-internal-nested");
+  let inner_sub2 = dir_internal_nested.join("inner");
+  fs::create_dir_all(&inner_sub2).unwrap();
+  fs::write(inner_sub2.join("nested.pub"), kp.public_key().to_bytes()).unwrap();
+  symlink("inner/nested.pub", dir_internal_nested.join("nested_link.pub")).unwrap();
+  assert_symlink_io_err(&dir_internal_nested, "in-directory relative .pub symlink to internal nested file");
+
+  let dir_internal_sibling = root.join("dir-internal-sibling");
+  fs::create_dir_all(&dir_internal_sibling).unwrap();
+  fs::write(dir_internal_sibling.join("real.pub"), kp.public_key().to_bytes()).unwrap();
+  symlink("real.pub", dir_internal_sibling.join("sibling.pub")).unwrap();
+  assert_symlink_io_err(&dir_internal_sibling, "in-directory relative .pub symlink to sibling file");
+
+  // 6. Relative parent-traversal symlinks pointing OUTSIDE the root directory.
+  let dir_rel_escape_file = root.join("dir-rel-escape-file");
+  fs::create_dir_all(&dir_rel_escape_file).unwrap();
+  symlink("../outside.pub", dir_rel_escape_file.join("escape.pub")).unwrap();
+  assert_symlink_io_err(&dir_rel_escape_file, "in-directory relative parent-traversal .pub symlink");
+
+  let dir_rel_escape_dir = root.join("dir-rel-escape-dir");
+  fs::create_dir_all(&dir_rel_escape_dir).unwrap();
+  symlink("../outside-dir", dir_rel_escape_dir.join("escape.trust.postcard")).unwrap();
+  assert_symlink_io_err(&dir_rel_escape_dir, "in-directory relative parent-traversal .trust.postcard dir symlink");
+
+  // 7. Chained multi-hop symlinks (both escaping outside and dangling).
+  let dir_chain_escape = root.join("dir-chain-escape");
+  fs::create_dir_all(&dir_chain_escape).unwrap();
+  symlink("../outside.pub", dir_chain_escape.join("mid_hop")).unwrap();
+  symlink("mid_hop", dir_chain_escape.join("chain.pub")).unwrap();
+  assert_symlink_io_err(&dir_chain_escape, "in-directory chained multi-hop .pub symlink to outside file");
+
+  let dir_chain_dangling = root.join("dir-chain-dangling");
+  fs::create_dir_all(&dir_chain_dangling).unwrap();
+  symlink("does-not-exist.pk", dir_chain_dangling.join("mid_dangling")).unwrap();
+  symlink("mid_dangling", dir_chain_dangling.join("chain_dangling.pk")).unwrap();
+  assert_symlink_io_err(&dir_chain_dangling, "in-directory chained dangling .pk symlink");
+
+  // 8. Uppercase and mixed-case extension symlinks must not bypass symlink rejection.
+  for (dir_name, target, link_name) in
+    [("dir-upper-pub", "../outside.pub", "ESCAPE.PUB"), ("dir-upper-pk", "../outside.pub", "ALIAS.PK"), ("dir-mixed-bundle", "../outside.trust.postcard", "BUNDLE.Trust.Postcard")]
+  {
+    let d = root.join(dir_name);
+    fs::create_dir_all(&d).unwrap();
+    symlink(target, d.join(link_name)).unwrap();
+    assert_symlink_io_err(&d, link_name);
+  }
+}
+
+#[cfg(all(feature = "pqc", feature = "ledger", unix))]
+#[test]
+fn trust_store_load_from_path_confinement_ignores_non_key_symlinks_and_blocks_untrusted_verification() {
+  use std::fs;
+  use std::os::unix::fs::symlink;
+  use std::path::PathBuf;
+  use std::time::{SystemTime, UNIX_EPOCH};
+
+  struct TempDirGuard(PathBuf);
+  impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+      let _ = fs::remove_dir_all(&self.0);
+    }
+  }
+
+  let unique = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+  let root = std::env::temp_dir().join(format!("cordis-integrity-confinement-{}-{unique}", std::process::id()));
+  let trust_dir = root.join("trust");
+  let outside_dir = root.join("outside");
+  let nested_dir = trust_dir.join("nested");
+  let nested_pub_dir = trust_dir.join("nested.pub");
+  fs::create_dir_all(&trust_dir).unwrap();
+  fs::create_dir_all(&outside_dir).unwrap();
+  fs::create_dir_all(&nested_dir).unwrap();
+  fs::create_dir_all(&nested_pub_dir).unwrap();
+  let _guard = TempDirGuard(root.clone());
+
+  let kp_trusted = MlDsa65Keypair::from_seed(&[0xf4u8; ML_DSA_65_SEED_LEN]);
+  let kp_outside = MlDsa65Keypair::from_seed(&[0xf5u8; ML_DSA_65_SEED_LEN]);
+  let trusted_id = kp_trusted.public_key().key_id();
+  let outside_id = kp_outside.public_key().key_id();
+
+  // Place one legitimate trusted key in trust_dir and the untrusted key outside / in subdirectories.
+  fs::write(trust_dir.join("trusted.pub"), kp_trusted.public_key().to_bytes()).unwrap();
+  let outside_key_path = outside_dir.join("outside.pub");
+  fs::write(&outside_key_path, kp_outside.public_key().to_bytes()).unwrap();
+  fs::write(nested_dir.join("nested_outside.pub"), kp_outside.public_key().to_bytes()).unwrap();
+  fs::write(nested_pub_dir.join("nested_outside.pub"), kp_outside.public_key().to_bytes()).unwrap();
+
+  // Add non-matching-extension symlinks (directory self-loop, mutual loop, dangling, outside escapes).
+  // None of these may cause infinite recursion or leak outside keys into the loaded TrustStore.
+  symlink(".", trust_dir.join("self_loop")).unwrap();
+  symlink("cycle_b", trust_dir.join("cycle_a")).unwrap();
+  symlink("cycle_a", trust_dir.join("cycle_b")).unwrap();
+  symlink("does-not-exist", trust_dir.join("dangling_note")).unwrap();
+  symlink("../outside", trust_dir.join("escape_dir")).unwrap();
+  symlink("../outside/outside.pub", trust_dir.join("escape_file")).unwrap();
+
+  let loaded = TrustStore::load_from_path(&trust_dir).expect("non-key symlinks and subdirectories must not recurse or fail load");
+  assert_eq!(loaded.len(), 1);
+  assert!(loaded.contains(&trusted_id));
+  assert!(!loaded.contains(&outside_id));
+
+  // Digest matches a clean TrustStore with only kp_trusted (unaffected by ignored symlinks or outside keys).
+  let expected_store = TrustStore::new().with_key(kp_trusted.public_key().clone());
+  let digest_domain = b"cordis:integrity:confinement:v1\0";
+  assert_eq!(loaded.digest(digest_domain), expected_store.digest(digest_domain));
+
+  // SignedEnvelope and LedgerCheckpoint verification succeed for kp_trusted and reject kp_outside.
+  let env_ctx = b"cordis.confinement.env.v1";
+  let env_digest = |v: u16, key_id: &Blake3Hash, body: &String| {
+    let mut h = Blake3Hasher::new();
+    h.update(b"cordis:confinement:env:v1\0").update(&v.to_le_bytes()).update(key_id.as_bytes()).update_len_prefixed(body.as_bytes());
+    h.finalize()
+  };
+  let trusted_env = SignedEnvelope::sign_deterministic(kp_trusted.secret_key(), 1, "manifest-v1".to_owned(), env_digest, env_ctx).unwrap();
+  let outside_env = SignedEnvelope::sign_deterministic(kp_outside.secret_key(), 1, "manifest-v1".to_owned(), env_digest, env_ctx).unwrap();
+  assert_eq!(trusted_env.verify_with_trust_store(1, &loaded, env_digest, env_ctx, "manifest"), Ok(trusted_id));
+  assert_eq!(outside_env.verify_with_trust_store(1, &loaded, env_digest, env_ctx, "manifest"), Err(IntegrityError::UntrustedKey(outside_id)));
+
+  let mut ledger = IntegrityLedger::new();
+  ledger.append("manifest.hash", blake3_hash(b"artifact-bytes"));
+  let trusted_cp = ledger.sign_checkpoint_deterministic(kp_trusted.secret_key()).unwrap();
+  let outside_cp = ledger.sign_checkpoint_deterministic(kp_outside.secret_key()).unwrap();
+  assert!(ledger.verify_checkpoint_with_trust_store(&trusted_cp, &loaded).is_ok());
+  assert_eq!(ledger.verify_checkpoint_with_trust_store(&outside_cp, &loaded), Err(IntegrityError::UntrustedKey(outside_id)));
+
+  // Attempting to smuggle the outside key via a matching-extension symlink fails the entire load closed.
+  symlink("../outside/outside.pub", trust_dir.join("injected.pub")).unwrap();
+  let smuggled = TrustStore::load_from_path(&trust_dir);
+  assert!(matches!(smuggled, Err(IntegrityError::Io { ref message, .. }) if message.contains("symlink")), "matching-extension symlink to outside key must fail closed, got {smuggled:?}");
+}
