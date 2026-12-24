@@ -2498,3 +2498,145 @@ fn cyclic_reload_source_tracks_surviving_unbound_entries_within_bounds() {
     assert!(cache.entry_count() <= 2 + max_unbound, "cyclic reload leaked unbound entries: {}", cache.entry_count());
   }
 }
+
+#[test]
+fn missing_import_unbound_cap_enforced_at_min_capacity_and_service_errors() {
+  // 1. Capacity 0 clamps to max_artifacts = 1 (max_unbound = 2).
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(0);
+  assert_eq!(cache.max_artifacts(), 1);
+  let max_unbound = cache.max_artifacts() * 2;
+  assert_eq!(max_unbound, 2);
+
+  // A template with duplicate, parent-dir, and many distinct missing imports stays strictly <= 1 + max_unbound.
+  let mut src = String::from("---\n");
+  for i in 0..25 {
+    src.push_str(&format!("import Miss{i} from \"./missing_{i}.cordis\";\n"));
+  }
+  src.push_str("import Dup0 from \"./missing_0.cordis\";\n");
+  src.push_str("import UpMiss from \"../shared/ghost.cordis\";\n");
+  src.push_str("---\n<p>ok</p>");
+  cache.compile_and_insert("pages/min_cap.cordis", &src).unwrap();
+  assert_eq!(cache.artifact_count(), 1);
+  assert!(cache.get_by_path("pages/min_cap.cordis").is_some());
+  assert!(cache.entry_count() <= 1 + max_unbound, "expected <= {} entries at min cap, got {}", 1 + max_unbound, cache.entry_count());
+
+  // Re-compiling the same path without imports prunes all remaining unbound stubs cleanly.
+  cache.compile_and_insert("pages/min_cap.cordis", "<p>clean</p>").unwrap();
+  assert_eq!(cache.artifact_count(), 1);
+  assert_eq!(cache.entry_count(), 1);
+
+  // 2. TemplateService enforces the same cap and surfaces deterministic Render errors for missing imports.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 2, ..TemplateConfig::default() });
+  let mut svc_src = String::from("---\n");
+  for i in 0..40 {
+    svc_src.push_str(&format!("import Ghost{i} from \"./ghost_{i}.cordis\";\n"));
+  }
+  svc_src.push_str("---\n<Ghost0 />");
+  svc.register_template("pages/broken_imports.cordis", &svc_src).unwrap();
+
+  let entries = svc.cache().read().unwrap().entry_count();
+  assert!(entries <= 1 + 2 * 2, "TemplateService exceeded unbound cap: {entries}");
+
+  let err = svc.render("pages/broken_imports.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(err, TemplateError::Render(ref msg) if msg.contains("Ghost0")), "expected missing component Render error for Ghost0, got {err:?}");
+  assert_eq!(err.redacted_message(), "template render error");
+}
+
+#[test]
+fn clock_eviction_handles_all_hot_sweep_and_sustained_cold_churn_under_load() {
+  // 1. All-hot full sweep: every entry in the cache is referenced before a burst of inserts.
+  //    CLOCK must sweep all hot entries once, clear their reference bits without livelocking,
+  //    and evict in FIFO order while keeping artifact_count and entry_count strictly bounded.
+  let cap = 8usize;
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(cap);
+  for i in 0..cap {
+    cache.compile_and_insert(format!("init/t{i}.cordis"), &format!("<p>init-{i}</p>")).unwrap();
+  }
+  // Mark every single entry as hot.
+  for i in 0..cap {
+    assert!(cache.get_by_path(format!("init/t{i}.cordis")).is_some());
+  }
+  // Burst-insert `cap` new entries: first insert clears all reference bits and evicts init/t0;
+  // subsequent inserts evict init/t1..init/t7 in order.
+  for i in 0..cap {
+    cache.compile_and_insert(format!("burst/b{i}.cordis"), &format!("<p>burst-{i}</p>")).unwrap();
+    assert_eq!(cache.artifact_count(), cap);
+    assert_eq!(cache.entry_count(), cap);
+  }
+  for i in 0..cap {
+    assert!(cache.get_by_path(format!("init/t{i}.cordis")).is_none(), "init/t{i} should have been evicted after second-chance sweep");
+    assert!(cache.get_by_path(format!("burst/b{i}.cordis")).is_some(), "burst/b{i} should remain bound");
+  }
+
+  // 2. Sustained cold churn on TemplateService: 4 hot templates rendered via ResolvedCache survive
+  //    200 cold template registrations at max_artifacts = 8.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 8, ..TemplateConfig::default() });
+  for h in 0..4 {
+    svc.register_template(format!("hot/h{h}.cordis"), &format!("<span>hot-{h}</span>")).unwrap();
+  }
+  for h in 0..4 {
+    assert_eq!(svc.render(format!("hot/h{h}.cordis"), &HashMap::new()).unwrap().html, format!("<span>hot-{h}</span>"));
+  }
+  for c in 0..200 {
+    // Re-render all 4 hot templates via ResolvedCache hits so their CLOCK bits refresh after eviction sweeps.
+    for h in 0..4 {
+      assert_eq!(svc.render(format!("hot/h{h}.cordis"), &HashMap::new()).unwrap().html, format!("<span>hot-{h}</span>"));
+    }
+    svc.register_template(format!("cold/c{c}.cordis"), &format!("<p>cold-{c}</p>")).unwrap();
+    let guard = svc.cache();
+    let c_ref = guard.read().unwrap();
+    assert!(c_ref.artifact_count() <= 8, "artifact_count exceeded cap during churn: {}", c_ref.artifact_count());
+    assert!(c_ref.entry_count() <= 8, "entry_count exceeded cap during churn: {}", c_ref.entry_count());
+  }
+  for h in 0..4 {
+    assert!(svc.get_by_path(format!("hot/h{h}.cordis")).is_some(), "hot/h{h} must survive sustained cold churn");
+    assert_eq!(svc.render(format!("hot/h{h}.cordis"), &HashMap::new()).unwrap().html, format!("<span>hot-{h}</span>"));
+  }
+}
+
+#[test]
+fn cache_and_value_boundary_error_paths_preserve_invariants() {
+  use cordis_template::DEFAULT_MAX_JSON_DEPTH;
+
+  // 1. Oversized template source is rejected without mutating cache entries or artifacts.
+  let svc = TemplateService::with_config(TemplateConfig { max_artifacts: 4, max_source_bytes: 64, ..TemplateConfig::default() });
+  svc.register_template("ok.cordis", "<p>small</p>").unwrap();
+  let oversized = format!("<p>{}</p>", "x".repeat(128));
+  let size_err = svc.register_template("too_big.cordis", &oversized).unwrap_err();
+  assert!(matches!(size_err, TemplateError::Parse { .. }), "expected Parse error for oversized source, got {size_err:?}");
+  assert_eq!(size_err.redacted_message(), "template parse error");
+  assert!(svc.get_by_path("too_big.cordis").is_none());
+  assert_eq!(svc.cache().read().unwrap().entry_count(), 1);
+
+  // 2. Unknown template lookup returns Cache error whose redacted_message hides the raw path.
+  let missing_err = svc.render("private/secret_tenant/missing.cordis", &HashMap::new()).unwrap_err();
+  assert!(matches!(missing_err, TemplateError::Cache(_)));
+  assert_eq!(missing_err.redacted_message(), "TEMPLATE_NOT_FOUND");
+  assert!(!missing_err.redacted_message().contains("secret_tenant"));
+
+  // 3. Shrinking capacity to 0 clamps to 1 and immediately prunes both bound and unbound entries.
+  let mut cache = TemplateCache::new();
+  cache.set_max_artifacts(5);
+  for i in 0..5 {
+    cache.compile_and_insert(format!("b{i}.cordis"), &format!("<p>{i}</p>")).unwrap();
+  }
+  for i in 0..10 {
+    cache.intern_path(format!("u{i}.cordis"));
+  }
+  cache.set_max_artifacts(0);
+  assert_eq!(cache.max_artifacts(), 1);
+  assert_eq!(cache.artifact_count(), 1);
+  assert!(cache.entry_count() <= 3, "shrinking to 0 (clamped 1) must prune bound + unbound entries, got {}", cache.entry_count());
+
+  // 4. Deeply nested TemplateValue::to_json_string() truncates at DEFAULT_MAX_JSON_DEPTH without needing unbounded_depth.
+  let mut nested = TemplateValue::Int(42);
+  for _ in 0..(DEFAULT_MAX_JSON_DEPTH + 16) {
+    nested = TemplateValue::List(vec![nested]);
+  }
+  let json = nested.to_json_string();
+  let expected_prefix = "[".repeat(DEFAULT_MAX_JSON_DEPTH);
+  let expected_suffix = "]".repeat(DEFAULT_MAX_JSON_DEPTH);
+  assert_eq!(json, format!("{expected_prefix}null{expected_suffix}"));
+}
