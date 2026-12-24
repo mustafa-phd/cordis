@@ -10,57 +10,47 @@ use alloc::string::{String, ToString};
 use alloc::{boxed::Box, collections::BTreeMap, format, vec, vec::Vec};
 use core::fmt::{self, Write as _};
 use core::hash::{BuildHasher as _, Hash, Hasher};
-use core::{cmp::Ordering, mem, num::NonZeroUsize, ops::Deref, ptr, slice};
+use core::{cmp::Ordering, num::NonZeroUsize, ops::Deref, ptr, slice};
 use serde::{Deserialize, Serialize};
 
-#[cfg(feature = "std")]
-use std::hash::{DefaultHasher as ValueHasher, RandomState as KeyHasher};
-#[cfg(feature = "std")]
-type StrSet<'a> = std::collections::HashSet<&'a str>;
-#[cfg(feature = "std")]
-type KindMaskCache = std::collections::HashMap<usize, (u8, u8)>;
-#[cfg(feature = "std")]
-fn shared_hasher() -> &'static KeyHasher {
-  static HASH_STATE: std::sync::OnceLock<KeyHasher> = std::sync::OnceLock::new();
-  HASH_STATE.get_or_init(KeyHasher::new)
-}
-
-#[cfg(not(feature = "std"))]
 static HASH_SEED_COUNTER: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(1);
-#[cfg(not(feature = "std"))]
+#[inline]
 fn mix64(a: u64, b: u64) -> u64 {
   let p = u128::from(a) * u128::from(b);
   (p as u64) ^ ((p >> 64) as u64)
 }
-#[cfg(not(feature = "std"))]
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct KeyHasher(u64, u64);
-#[cfg(not(feature = "std"))]
 impl Default for KeyHasher {
   fn default() -> Self {
     let seq = HASH_SEED_COUNTER.fetch_add(1, core::sync::atomic::Ordering::Relaxed) as u64;
-    let stack = ptr::from_ref(&seq) as usize as u64;
-    let stat = ptr::from_ref(&HASH_SEED_COUNTER) as usize as u64;
-    let k0 = mix64(seq ^ stack.rotate_left(17) ^ stat, 0x9e37_79b9_7f4a_7c15);
-    let k1 = mix64(k0 ^ stat.rotate_left(31), 0xbf58_476d_1ce4_e5b9);
+    #[cfg(feature = "std")]
+    let (b0, b1) = {
+      let s = shared_hasher();
+      (s.0, s.1)
+    };
+    #[cfg(not(feature = "std"))]
+    let (b0, b1) = (ptr::from_ref(&seq) as usize as u64, ptr::from_ref(&HASH_SEED_COUNTER) as usize as u64);
+    let k0 = mix64(seq ^ b0.rotate_left(17) ^ b1, 0x9e37_79b9_7f4a_7c15);
+    let k1 = mix64(k0 ^ b1.rotate_left(31), 0xbf58_476d_1ce4_e5b9);
     Self(k0, k1 | 1)
   }
 }
-#[cfg(not(feature = "std"))]
 impl core::hash::BuildHasher for KeyHasher {
   type Hasher = ValueHasher;
+  #[inline]
   fn build_hasher(&self) -> ValueHasher {
     ValueHasher(self.0, self.1)
   }
 }
-#[cfg(not(feature = "std"))]
 #[derive(Clone, Copy)]
 struct ValueHasher(u64, u64);
-#[cfg(not(feature = "std"))]
 impl Hasher for ValueHasher {
+  #[inline]
   fn finish(&self) -> u64 {
     mix64(self.0, self.1)
   }
+  #[inline]
   fn write(&mut self, bytes: &[u8]) {
     let mut s = self.0 ^ (bytes.len() as u64).wrapping_mul(0x517c_c1b7_2722_0a95);
     let (chunks, rem) = bytes.as_chunks::<8>();
@@ -76,7 +66,47 @@ impl Hasher for ValueHasher {
     }
     self.0 = s;
   }
+  #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.0 = mix64(self.0 ^ u64::from(i), 0x9e37_79b9_7f4a_7c15);
+  }
+  #[inline]
+  fn write_u64(&mut self, i: u64) {
+    self.0 = mix64(self.0 ^ i, 0x9e37_79b9_7f4a_7c15);
+  }
+  #[inline]
+  fn write_i64(&mut self, i: i64) {
+    self.write_u64(i as u64);
+  }
+  #[inline]
+  fn write_usize(&mut self, i: usize) {
+    self.write_u64(i as u64);
+  }
 }
+
+#[cfg(feature = "std")]
+fn shared_hasher() -> &'static KeyHasher {
+  static HASH_STATE: std::sync::OnceLock<KeyHasher> = std::sync::OnceLock::new();
+  HASH_STATE.get_or_init(|| {
+    let rs = std::hash::RandomState::new();
+    KeyHasher(rs.hash_one(0x9e37_79b9_7f4a_7c15u64), rs.hash_one(0xbf58_476d_1ce4_e5b9u64) | 1)
+  })
+}
+#[cfg(feature = "std")]
+#[derive(Default, Clone, Copy)]
+struct SharedFastBuildHasher;
+#[cfg(feature = "std")]
+impl core::hash::BuildHasher for SharedFastBuildHasher {
+  type Hasher = ValueHasher;
+  #[inline]
+  fn build_hasher(&self) -> ValueHasher {
+    shared_hasher().build_hasher()
+  }
+}
+#[cfg(feature = "std")]
+type StrSet<'a> = std::collections::HashSet<&'a str, SharedFastBuildHasher>;
+#[cfg(feature = "std")]
+type KindMaskCache = std::collections::HashMap<usize, (u8, u8), SharedFastBuildHasher>;
 #[cfg(not(feature = "std"))]
 type StrSet<'a> = alloc::collections::BTreeSet<&'a str>;
 #[cfg(not(feature = "std"))]
@@ -197,15 +227,14 @@ impl KeyIndex {
     entries.iter().enumerate().for_each(|(i, (k, _))| ix.insert_slot(k, i));
     ix
   }
+  #[inline]
   fn hash(&self, key: &str) -> usize {
     #[cfg(feature = "std")]
-    {
-      shared_hasher().hash_one(key) as usize
-    }
+    let mut h = shared_hasher().build_hasher();
     #[cfg(not(feature = "std"))]
-    {
-      self.hasher.hash_one(key) as usize
-    }
+    let mut h = self.hasher.build_hasher();
+    h.write(key.as_bytes());
+    h.finish() as usize
   }
   fn find_or_empty(&self, entries: &[(String, ConfigValue)], key: &str) -> Result<(usize, usize), usize> {
     let mask = self.slots.len() - 1;
@@ -618,9 +647,9 @@ fn val_bit(v: &ConfigValue) -> u8 {
     ConfigValue::Object(_) => 32,
   }
 }
-fn format_path(segs: &[Seg<'_>]) -> String {
+fn format_path(segs: &SegStack<'_>, from: usize) -> String {
   let mut out = String::from("$");
-  for &s in segs {
+  for s in segs.iter_from(from) {
     let _ = match s {
       Seg::Field(k) => write!(out, ".{k}"),
       Seg::Index(i) => write!(out, "[{i}]"),
@@ -628,8 +657,8 @@ fn format_path(segs: &[Seg<'_>]) -> String {
   }
   out
 }
-fn err(segs: &[Seg<'_>], message: String) -> SchemaError {
-  SchemaError { path: format_path(segs), message }
+fn err(segs: &SegStack<'_>, from: usize, message: String) -> SchemaError {
+  SchemaError { path: format_path(segs, from), message }
 }
 fn num_str(v: &ConfigValue) -> String {
   match v {
@@ -916,22 +945,74 @@ enum Seg<'a> {
   Index(usize),
 }
 
-fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &[Seg<'_>]) -> Result<(), SchemaError> {
+const INLINE_SEGS: usize = 16;
+struct SegStack<'a> {
+  inline: [Seg<'a>; INLINE_SEGS],
+  len: usize,
+  extra: Vec<Seg<'a>>,
+}
+impl Default for SegStack<'_> {
+  #[inline]
+  fn default() -> Self {
+    Self { inline: [Seg::Index(0); INLINE_SEGS], len: 0, extra: Vec::new() }
+  }
+}
+impl<'a> SegStack<'a> {
+  #[inline]
+  fn len(&self) -> usize {
+    self.len
+  }
+  #[inline]
+  fn push(&mut self, seg: Seg<'a>) {
+    if self.len < INLINE_SEGS {
+      self.inline[self.len] = seg;
+    } else {
+      self.extra.push(seg);
+    }
+    self.len += 1;
+  }
+  #[inline]
+  fn pop(&mut self) {
+    if self.len > INLINE_SEGS {
+      self.extra.pop();
+    }
+    self.len = self.len.saturating_sub(1);
+  }
+  #[inline]
+  fn truncate(&mut self, n: usize) {
+    if n < self.len {
+      if self.len > INLINE_SEGS {
+        self.extra.truncate(n.saturating_sub(INLINE_SEGS));
+      }
+      self.len = n;
+    }
+  }
+  fn iter_from(&self, from: usize) -> impl Iterator<Item = Seg<'a>> + '_ {
+    let in_start = from.min(INLINE_SEGS).min(self.len);
+    let in_end = self.len.min(INLINE_SEGS);
+    let ex_start = from.saturating_sub(INLINE_SEGS);
+    self.inline[in_start..in_end].iter().copied().chain(self.extra.get(ex_start..).unwrap_or(&[]).iter().copied())
+  }
+}
+
+fn check_number<T: fmt::Display>(
+  val: &ConfigValue, min: Option<(Option<Ordering>, T)>, max: Option<(Option<Ordering>, T)>, integer: bool, segs: &SegStack<'_>, base: usize,
+) -> Result<(), SchemaError> {
   if let ConfigValue::Float(f) = *val {
     if !f.is_finite() {
-      return Err(err(segs, format!("expected finite number, got {f}")));
+      return Err(err(segs, base, format!("expected finite number, got {f}")));
     } else if integer && !is_whole_f64(f) {
-      return Err(err(segs, format!("expected integer, got {f}")));
+      return Err(err(segs, base, format!("expected integer, got {f}")));
     } else if integer && !(I64_MIN_F64..-I64_MIN_F64).contains(&f) {
-      return Err(err(segs, format!("{f} is outside 64-bit signed integer range")));
+      return Err(err(segs, base, format!("{f} is outside 64-bit signed integer range")));
     }
   }
   for (bound, bad, label, kind) in [(min, Ordering::Less, "below the minimum", "minimum"), (max, Ordering::Greater, "above the maximum", "maximum")] {
     if let Some((ord, m)) = bound {
       if ord == Some(bad) {
-        return Err(err(segs, format!("{} is {label} {m}", num_str(val))));
+        return Err(err(segs, base, format!("{} is {label} {m}", num_str(val))));
       } else if ord.is_none() {
-        return Err(err(segs, format!("invalid {kind} bound {m}")));
+        return Err(err(segs, base, format!("invalid {kind} bound {m}")));
       }
     }
   }
@@ -941,7 +1022,8 @@ fn check_number<T: fmt::Display>(val: &ConfigValue, min: Option<(Option<Ordering
 type FieldSetCache<'a> = Vec<(&'a BTreeMap<String, Field>, Option<StrSet<'a>>)>;
 #[derive(Default)]
 struct EvalCtx<'a> {
-  segs: Vec<Seg<'a>>,
+  segs: SegStack<'a>,
+  base_len: usize,
   one_of: Vec<(&'a [String], Option<StrSet<'a>>)>,
   field_sets: FieldSetCache<'a>,
   kind_masks: KindMaskCache,
@@ -983,13 +1065,15 @@ fn check_one_of<'a>(cache: &mut Vec<(&'a [String], Option<StrSet<'a>>)>, a: &'a 
   }
   a.iter().any(|x| x == s)
 }
-fn emit_unknown<const COLLECT: bool>(entries: &ConfigObject, segs: &[Seg<'_>], errors: &mut Vec<SchemaError>, max_errors: usize, is_known: impl Fn(&str) -> bool) -> Result<(), SchemaError> {
+fn emit_unknown<const COLLECT: bool>(
+  entries: &ConfigObject, segs: &SegStack<'_>, base: usize, errors: &mut Vec<SchemaError>, max_errors: usize, is_known: impl Fn(&str) -> bool,
+) -> Result<(), SchemaError> {
   for (u, _) in entries {
     if COLLECT && errors.len() >= max_errors {
       break;
     }
     if !is_known(u) {
-      let e = err(segs, format!("unknown field \"{u}\""));
+      let e = err(segs, base, format!("unknown field \"{u}\""));
       if !COLLECT {
         return Err(e);
       }
@@ -999,15 +1083,16 @@ fn emit_unknown<const COLLECT: bool>(entries: &ConfigObject, segs: &[Seg<'_>], e
   Ok(())
 }
 fn check_unknown_fields<'a, const COLLECT: bool>(ctx: &mut EvalCtx<'a>, fields: &'a BTreeMap<String, Field>, entries: &'a ConfigObject) -> Result<(), SchemaError> {
-  let EvalCtx { segs, field_sets, errors, max_errors, .. } = ctx;
+  let EvalCtx { segs, base_len, field_sets, errors, max_errors, .. } = ctx;
+  let base = *base_len;
   if fields.len() > OBJECT_INDEX_THRESHOLD {
     if let Some((_, slot)) = field_sets.iter_mut().find(|(k, _)| ptr::eq(*k, fields)) {
       let set = slot.get_or_insert_with(|| fields.keys().map(String::as_str).collect());
-      return emit_unknown::<COLLECT>(entries, segs, errors, *max_errors, |u| set.contains(u));
+      return emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| set.contains(u));
     }
     if entries.len() > OBJECT_INDEX_THRESHOLD {
       let set: StrSet<'a> = fields.keys().map(String::as_str).collect();
-      let res = emit_unknown::<COLLECT>(entries, segs, errors, *max_errors, |u| set.contains(u));
+      let res = emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| set.contains(u));
       if field_sets.len() < 16 {
         field_sets.push((fields, Some(set)));
       }
@@ -1017,7 +1102,7 @@ fn check_unknown_fields<'a, const COLLECT: bool>(ctx: &mut EvalCtx<'a>, fields: 
       field_sets.push((fields, None));
     }
   }
-  emit_unknown::<COLLECT>(entries, segs, errors, *max_errors, |u| fields.contains_key(u))
+  emit_unknown::<COLLECT>(entries, segs, base, errors, *max_errors, |u| fields.contains_key(u))
 }
 
 fn hash_config_value(v: &ConfigValue, state: &KeyHasher, h: &mut ValueHasher, d: usize) {
@@ -1068,7 +1153,7 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
         return Ok(());
       }
       if let Some(j) = (0..i).find(|&j| deep_equal(&items[j], &items[i])) {
-        record::<COLLECT>(ctx, err(&ctx.segs, format!("duplicate item at index {i} (matches index {j})")))?;
+        record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {j})")))?;
       }
     }
     return Ok(());
@@ -1093,7 +1178,7 @@ fn check_unique_items<const COLLECT: bool>(items: &[ConfigValue], ctx: &mut Eval
         (stored_hash, Some(nz)) => {
           let first = nz.get() - 1;
           if stored_hash == hash && deep_equal(&items[first], item) {
-            record::<COLLECT>(ctx, err(&ctx.segs, format!("duplicate item at index {i} (matches index {first})")))?;
+            record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("duplicate item at index {i} (matches index {first})")))?;
             break;
           }
           slot = (slot + 1) & mask;
@@ -1125,13 +1210,13 @@ fn eval_array<'a, const RESOLVE: bool, const COLLECT: bool>(
   if let Some(m) = min
     && arr.len() < m
   {
-    record::<COLLECT>(ctx, err(&ctx.segs, format!("fewer than {m} items")))?;
+    record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("fewer than {m} items")))?;
   }
   let mut bounded = arr;
   if let Some(m) = max
     && arr.len() > m
   {
-    record::<COLLECT>(ctx, err(&ctx.segs, format!("more than {m} items")))?;
+    record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("more than {m} items")))?;
     bounded = &arr[..m];
   }
   let mut out: Option<Vec<ConfigValue>> = None;
@@ -1192,7 +1277,7 @@ fn eval_object<'a, const RESOLVE: bool, const COLLECT: bool>(
           appends.push((k.as_str(), res.into_owned()));
         }
       }
-      None if f.required => record::<COLLECT>(ctx, err(&ctx.segs, format!("missing required field \"{k}\"")))?,
+      None if f.required => record::<COLLECT>(ctx, err(&ctx.segs, ctx.base_len, format!("missing required field \"{k}\"")))?,
       None => {}
     }
   }
@@ -1223,27 +1308,33 @@ enum UnionFail<'a> {
 }
 
 fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [SchemaType], v: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
-  let (vbit, mut sub, mut fails) = (val_bit(v), Vec::new(), Vec::new());
+  let (vbit, saved_len, saved_base) = (val_bit(v), ctx.segs.len(), ctx.base_len);
+  let mut fails: [Option<UnionFail<'a>>; MAX_UNION_REASONS] = [const { None }; MAX_UNION_REASONS];
+  let mut fail_len = 0usize;
   for var in variants {
     if (compute_kind_mask(var, d + 1, &mut ctx.kind_masks).0 & vbit) == 0 {
-      if fails.len() < MAX_UNION_REASONS {
-        fails.push(UnionFail::Skipped(var));
+      if fail_len < MAX_UNION_REASONS {
+        fails[fail_len] = Some(UnionFail::Skipped(var));
+        fail_len += 1;
       }
       continue;
     }
-    sub.clear();
-    mem::swap(&mut ctx.segs, &mut sub);
+    ctx.base_len = saved_len;
     let res = eval::<RESOLVE, false>(var, v, ctx, d + 1);
-    mem::swap(&mut ctx.segs, &mut sub);
+    ctx.segs.truncate(saved_len);
+    ctx.base_len = saved_base;
     match res {
       Ok(ok) => return Ok(ok),
-      Err(e) if fails.len() < MAX_UNION_REASONS => fails.push(UnionFail::Err(e)),
+      Err(e) if fail_len < MAX_UNION_REASONS => {
+        fails[fail_len] = Some(UnionFail::Err(e));
+        fail_len += 1;
+      }
       Err(_) => {}
     }
   }
   let mut base = None;
-  let mut reasons = Vec::with_capacity(fails.len());
-  for fail in fails {
+  let mut reasons = Vec::with_capacity(fail_len);
+  for fail in fails[..fail_len].iter_mut().filter_map(Option::take) {
     match fail {
       UnionFail::Skipped(mut leaf) => {
         let mut ld = d + 1;
@@ -1257,7 +1348,7 @@ fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [Schem
         reasons.push(format!("expected {}, got {}", leaf.name(), v.kind()));
       }
       UnionFail::Err(e) => {
-        reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs)), &e.path[1..], e.message) });
+        reasons.push(if e.path == "$" { e.message } else { format!("{}{}: {}", base.get_or_insert_with(|| format_path(&ctx.segs, ctx.base_len)), &e.path[1..], e.message) });
       }
     }
   }
@@ -1268,7 +1359,7 @@ fn eval_union<'a, const RESOLVE: bool, const COLLECT: bool>(variants: &'a [Schem
   } else {
     format!(" ({})", reasons.join("; "))
   };
-  fail::<COLLECT>(ctx, v, err(&ctx.segs, format!("no union variant matched a {}{s}", v.kind())))
+  fail::<COLLECT>(ctx, v, err(&ctx.segs, ctx.base_len, format!("no union variant matched a {}{s}", v.kind())))
 }
 
 fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, val: &'a ConfigValue, ctx: &mut EvalCtx<'a>, d: usize) -> Result<Cow<'a, ConfigValue>, SchemaError> {
@@ -1277,15 +1368,15 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
     return Ok(Cow::Borrowed(val));
   }
   if d >= schema::MAX_SCHEMA_DEPTH {
-    return fail::<COLLECT>(ctx, val, err(&ctx.segs, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
+    return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("schema validation nesting depth exceeded (limit: {})", schema::MAX_SCHEMA_DEPTH)));
   }
   match (schema, val) {
     (SchemaType::Boolean, V::Bool(_)) | (SchemaType::Optional { .. }, V::Null) => Ok(Cow::Borrowed(val)),
-    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => {
-      check_number(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs).map(|()| Cow::Borrowed(val)).or_else(|e| fail::<COLLECT>(ctx, val, e))
-    }
+    (SchemaType::Number { min, max, integer }, V::Int(_) | V::Float(_)) => check_number(val, min.map(|b| cmp_f64_bound(val, b)), max.map(|b| cmp_f64_bound(val, b)), *integer, &ctx.segs, ctx.base_len)
+      .map(|()| Cow::Borrowed(val))
+      .or_else(|e| fail::<COLLECT>(ctx, val, e)),
     (SchemaType::Integer { min, max }, V::Int(_) | V::Float(_)) => {
-      check_number(val, min.map(|b| cmp_i64_bound(val, b)), max.map(|b| cmp_i64_bound(val, b)), true, &ctx.segs).map(|()| Cow::Borrowed(val)).or_else(|e| fail::<COLLECT>(ctx, val, e))
+      check_number(val, min.map(|b| cmp_i64_bound(val, b)), max.map(|b| cmp_i64_bound(val, b)), true, &ctx.segs, ctx.base_len).map(|()| Cow::Borrowed(val)).or_else(|e| fail::<COLLECT>(ctx, val, e))
     }
     (SchemaType::String { min_len, max_len, one_of }, V::String(s)) => {
       if min_len.is_some() || max_len.is_some() {
@@ -1293,17 +1384,17 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
         if let Some(m) = *min_len
           && len < m
         {
-          return fail::<COLLECT>(ctx, val, err(&ctx.segs, format!("string shorter than {m} chars")));
+          return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string shorter than {m} chars")));
         } else if let Some(m) = *max_len
           && len > m
         {
-          return fail::<COLLECT>(ctx, val, err(&ctx.segs, format!("string longer than {m} chars")));
+          return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("string longer than {m} chars")));
         }
       }
       if let Some(a) = one_of
         && !check_one_of(&mut ctx.one_of, a, s)
       {
-        return fail::<COLLECT>(ctx, val, err(&ctx.segs, format!("value must be one of {a:?}")));
+        return fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("value must be one of {a:?}")));
       }
       Ok(Cow::Borrowed(val))
     }
@@ -1328,7 +1419,7 @@ fn eval<'a, const RESOLVE: bool, const COLLECT: bool>(schema: &'a SchemaType, va
     }
     (SchemaType::Optional { inner }, v) => eval::<RESOLVE, COLLECT>(inner, v, ctx, d + 1),
     (SchemaType::Union { variants }, v) => eval_union::<RESOLVE, COLLECT>(variants, v, ctx, d),
-    (_, got) => fail::<COLLECT>(ctx, val, err(&ctx.segs, format!("expected {}, got {}", schema.name(), got.kind()))),
+    (_, got) => fail::<COLLECT>(ctx, val, err(&ctx.segs, ctx.base_len, format!("expected {}, got {}", schema.name(), got.kind()))),
   }
 }
 
@@ -1408,7 +1499,7 @@ impl SchemaType {
     push_opt(&mut e, "title", title.map(|s| ConfigValue::String(s.into())));
     push_opt(&mut e, "description", description.map(|s| ConfigValue::String(s.into())));
     self.write_json_schema(0, &mut e);
-    ConfigValue::object(e)
+    ConfigValue::Object(ConfigObject::from_unique_entries(e))
   }
   pub fn to_json_schema_document(&self, title: Option<&str>, description: Option<&str>) -> UntaggedConfigValue {
     UntaggedConfigValue(self.to_json_schema(title, description))
@@ -1422,7 +1513,7 @@ impl SchemaType {
     let node = |s: &Self| {
       let mut e = Vec::new();
       s.write_json_schema(depth + 1, &mut e);
-      V::object(e)
+      V::Object(ConfigObject::from_unique_entries(e))
     };
     let type_name = match self {
       Self::Union { .. } | Self::Optional { .. } => None,
@@ -1463,17 +1554,17 @@ impl SchemaType {
           field.schema.write_json_schema(depth + 1, &mut prop);
           push_opt(&mut prop, "description", field.description.clone().map(V::String));
           push_opt(&mut prop, "default", field.default.clone());
-          props.push((name.clone(), V::object(prop)));
+          props.push((name.clone(), V::Object(ConfigObject::from_unique_entries(prop))));
           if field.required {
             req.push(V::String(name.clone()));
           }
         }
-        out.push(("properties".into(), V::object(props)));
+        out.push(("properties".into(), V::Object(ConfigObject::from_unique_entries(props))));
         push_opt(out, "required", (!req.is_empty()).then_some(V::Array(req)));
         push_opt(out, "additionalProperties", (*strict).then_some(V::Bool(false)));
       }
       Self::Union { variants } => out.push(("anyOf".into(), V::Array(variants.iter().map(node).collect()))),
-      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), V::object(vec![("type".into(), ty("null"))])]))),
+      Self::Optional { inner } => out.push(("anyOf".into(), V::Array(vec![node(inner), V::Object(ConfigObject::from_unique_entries(vec![("type".into(), ty("null"))]))]))),
       Self::Map { values } => out.push(("additionalProperties".into(), node(values))),
     }
   }

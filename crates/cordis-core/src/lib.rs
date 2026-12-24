@@ -331,12 +331,12 @@ impl_from! {
 
 pub struct LruCache<K, V> {
   cap: usize,
-  map: HashMap<K, Key>,
+  map: FastMap<K, Key>,
   order: Chain<(K, V)>,
 }
 impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
   pub fn with_capacity(cap: usize) -> Self {
-    Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() }
+    Self { cap, map: FastMap::with_capacity_and_hasher(cap.min(64), FastRandomState::default()), order: Chain::new() }
   }
   pub fn len(&self) -> usize {
     self.map.len()
@@ -521,6 +521,10 @@ impl Hasher for FastHasher {
     self.state = s;
   }
   #[inline]
+  fn write_u8(&mut self, i: u8) {
+    self.state = mix64(self.state ^ u64::from(i), HASH_K2);
+  }
+  #[inline]
   fn write_u64(&mut self, i: u64) {
     self.state = mix64(self.state ^ i, HASH_K2);
   }
@@ -540,6 +544,7 @@ impl Hasher for FastHasher {
 }
 
 type FastMap<K, V> = HashMap<K, V, FastRandomState>;
+type FastSet<K> = HashSet<K, FastRandomState>;
 
 trait RealmNameKey {
   fn realm(&self) -> RealmId;
@@ -642,6 +647,10 @@ impl<V> Default for RealmMap<V> {
 }
 impl<V> RealmMap<V> {
   #[inline]
+  fn len(&self) -> usize {
+    self.0.len()
+  }
+  #[inline]
   fn is_empty(&self) -> bool {
     self.0.is_empty()
   }
@@ -650,11 +659,21 @@ impl<V> RealmMap<V> {
     self.0.get(&NamedRef(realm, name) as &dyn RealmNameKey)
   }
   #[inline]
+  fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
+    self.0.get_mut(&NamedRef(realm, name) as &dyn RealmNameKey)
+  }
+  #[inline]
   fn contains(&self, name: &str, realm: RealmId) -> bool {
     self.get(name, realm).is_some()
   }
   fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
     self.0.insert(NamedKey(realm, name), value)
+  }
+  fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V
+  where
+    V: Default,
+  {
+    self.0.entry(NamedKey(realm, name)).or_default()
   }
   fn clear(&mut self) {
     self.0.clear();
@@ -874,40 +893,19 @@ impl Drop for OnceGuard<'_> {
   }
 }
 
-#[derive(Default)]
-struct EventBucket {
-  count: AtomicUsize,
-  snap: ArcSwapOption<Vec<Arc<HookEntry>>>,
-  chain: Mutex<Chain<Arc<HookEntry>>>,
-}
-impl EventBucket {
-  #[cold]
-  fn materialize(&self) -> HookSnap {
-    let (snap, old) = {
-      let chain = lock(&self.chain);
-      if let Some(existing) = self.snap.load_full() {
-        return existing;
-      }
-      let snap: HookSnap = Arc::new(chain.iter().map(|(_, e)| Arc::clone(e)).collect());
-      let old = self.snap.swap(Some(Arc::clone(&snap)));
-      (snap, old)
-    };
-    drop(old);
-    snap
-  }
-}
+type EventTopic = (Chain<Arc<HookEntry>>, Option<HookSnap>);
 
 #[derive(Default)]
 struct EventDir {
   epoch: u64,
-  map: HashMap<Arc<str>, Arc<EventBucket>>,
+  map: FastMap<Arc<str>, HookSnap>,
 }
 
 #[derive(Default)]
 struct EventBus {
   total_hooks: AtomicUsize,
   dir_epoch: AtomicU64,
-  buckets: Mutex<HashMap<Arc<str>, Arc<EventBucket>>>,
+  buckets: Mutex<FastMap<Arc<str>, EventTopic>>,
   dir: ArcSwap<EventDir>,
 }
 impl EventBus {
@@ -925,13 +923,18 @@ impl EventBus {
   #[cold]
   fn refresh_dir(&self) -> arc_swap::Guard<Arc<EventDir>> {
     let old = {
-      let map = lock(&self.buckets);
+      let mut buckets = lock(&self.buckets);
       let epoch = self.dir_epoch.load(Ordering::Acquire);
       let cur = self.dir.load();
       if cur.epoch == epoch {
         return cur;
       }
-      self.dir.swap(Arc::new(EventDir { epoch, map: map.clone() }))
+      let mut map = FastMap::with_capacity_and_hasher(buckets.len(), FastRandomState::default());
+      for (k, (chain, snap)) in buckets.iter_mut() {
+        let s = snap.get_or_insert_with(|| Arc::new(chain.iter().map(|(_, e)| Arc::clone(e)).collect()));
+        map.insert(Arc::clone(k), Arc::clone(s));
+      }
+      self.dir.swap(Arc::new(EventDir { epoch, map }))
     };
     drop(old);
     self.dir.load()
@@ -942,34 +945,21 @@ impl EventBus {
       return default;
     }
     let dir = self.load_dir();
-    let Some(bucket) = dir.map.get(name) else { return default };
-    let snap_guard = bucket.snap.load();
-    if let Some(entries) = snap_guard.as_ref() {
-      return f(entries);
+    match dir.map.get(name) {
+      Some(entries) => f(entries),
+      None => default,
     }
-    drop(snap_guard);
-    let bucket = Arc::clone(bucket);
-    drop(dir);
-    let entries = bucket.materialize();
-    f(&entries)
   }
   #[inline]
   fn snapshot(&self, name: &str) -> Option<HookSnap> {
     if self.total_hooks.load(Ordering::Acquire) == 0 {
       return None;
     }
-    let dir = self.load_dir();
-    let bucket = dir.map.get(name)?;
-    if let Some(snap) = bucket.snap.load_full() {
-      return Some(snap);
-    }
-    let bucket = Arc::clone(bucket);
-    drop(dir);
-    Some(bucket.materialize())
+    self.load_dir().map.get(name).cloned()
   }
   #[inline]
   fn count(&self, name: &str) -> usize {
-    if self.total_hooks.load(Ordering::Acquire) == 0 { 0 } else { self.load_dir().map.get(name).map_or(0, |b| b.count.load(Ordering::Acquire)) }
+    if self.total_hooks.load(Ordering::Acquire) == 0 { 0 } else { self.load_dir().map.get(name).map_or(0, |s| s.len()) }
   }
   fn once_guard(&self) -> OnceGuard<'_> {
     OnceGuard { bus: self, fired: Vec::new() }
@@ -1007,22 +997,18 @@ impl EventBus {
   fn insert(&self, name: &str, entry: Arc<HookEntry>, prepend: bool) -> (Arc<str>, Key) {
     let (k, ekey, old_snap) = {
       let mut map = lock(&self.buckets);
-      let (k, bucket) = if let Some((k, b)) = map.get_key_value(name) {
-        (Arc::clone(k), Arc::clone(b))
+      let (k, (c, snap)) = if let Some(k) = map.get_key_value(name).map(|(k, _)| Arc::clone(k)) {
+        let bucket = map.get_mut(name).expect("bucket exists");
+        (k, bucket)
       } else {
         let k: Arc<str> = Arc::from(name);
-        let b = Arc::new(EventBucket::default());
-        map.insert(Arc::clone(&k), Arc::clone(&b));
-        self.dir_epoch.fetch_add(1, Ordering::Release);
-        (k, b)
+        let bucket = map.entry(Arc::clone(&k)).or_insert_with(|| (Chain::new(), None));
+        (k, bucket)
       };
-      let (ekey, old_snap) = {
-        let mut c = lock(&bucket.chain);
-        let ekey = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) };
-        let _ = entry.slot.set((Arc::clone(&k), ekey));
-        bucket.count.fetch_add(1, Ordering::Release);
-        (ekey, bucket.snap.swap(None))
-      };
+      let ekey = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) };
+      let _ = entry.slot.set((Arc::clone(&k), ekey));
+      let old_snap = snap.take();
+      self.dir_epoch.fetch_add(1, Ordering::Release);
       self.total_hooks.fetch_add(1, Ordering::Release);
       (k, ekey, old_snap)
     };
@@ -1032,23 +1018,17 @@ impl EventBus {
   fn remove(&self, name: &str, key: Key, entry: &HookEntry) {
     let dropped = {
       let mut map = lock(&self.buckets);
-      let Some(bucket) = map.get(name).cloned() else { return };
-      let (removed, old_snap, empty) = {
-        let mut c = lock(&bucket.chain);
-        if !c.get(key).is_some_and(|e| std::ptr::eq(e.as_ref(), entry)) {
-          return;
-        }
-        let Some(removed) = c.remove(key) else { return };
-        bucket.count.fetch_sub(1, Ordering::AcqRel);
-        (removed, bucket.snap.swap(None), c.is_empty())
-      };
-      let epoch = if empty {
+      let Some((c, snap)) = map.get_mut(name) else { return };
+      if !c.get(key).is_some_and(|e| std::ptr::eq(e.as_ref(), entry)) {
+        return;
+      }
+      let Some(removed) = c.remove(key) else { return };
+      let old_snap = snap.take();
+      if c.is_empty() {
         map.remove(name);
-        self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1
-      } else {
-        self.dir_epoch.load(Ordering::Acquire)
-      };
-      let old_dir = (self.total_hooks.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.dir.swap(Arc::new(EventDir { epoch, map: HashMap::new() })));
+      }
+      let epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+      let old_dir = (self.total_hooks.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.dir.swap(Arc::new(EventDir { epoch, map: FastMap::default() })));
       (old_snap, old_dir, removed)
     };
     drop(dropped);
@@ -1135,11 +1115,11 @@ fn wait_with<T: Send + 'static>(signal: Option<AbortSignal>, reg: impl FnOnce(Mu
 struct AbortInner {
   aborted: AtomicBool,
   tx: watch::Sender<Option<Option<String>>>,
-  listeners: Mutex<HashMap<u64, AbortListener>>,
+  listeners: Mutex<FastMap<u64, AbortListener>>,
 }
 impl AbortInner {
   fn new(aborted: bool) -> Arc<Self> {
-    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(HashMap::new()) })
+    Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(FastMap::default()) })
   }
   fn resolved_reason(&self) -> String {
     self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned())
@@ -1702,7 +1682,7 @@ struct ContextInner {
   fiber: Fiber,
   generation: u64,
   scope: Scope,
-  isolate_named: Option<ShardedMap<Arc<str>, (RealmId, u64)>>,
+  isolate_named: Option<ShardedMap<Cow<'static, str>, (RealmId, u64)>>,
   intercept: Option<Arc<InterceptLink>>,
   meta: Option<ShardedMap<Arc<str>, AnyArc>>,
 }
@@ -1730,7 +1710,7 @@ impl Context {
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
     self.map_inner(|i| {
-      i.isolate_named.get_or_insert_with(ShardedMap::default).insert(Arc::from(name.as_ref()), (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
+      i.isolate_named.get_or_insert_with(ShardedMap::default).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
     })
   }
   fn intercept_cow(&self, name: Cow<'static, str>, value: AnyArc) -> Context {
@@ -1757,7 +1737,7 @@ impl Context {
     }
     self.map_inner(|i| {
       let m = i.isolate_named.get_or_insert_with(ShardedMap::default);
-      it.for_each(|(n, r)| m.insert(Arc::from(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
+      it.for_each(|(n, r)| m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
@@ -2012,9 +1992,16 @@ impl Context {
     self.inner.root.events.emit_in_scope::<E>(self.same_root_scope(src)?, payload).map_err(CoreError::from)
   }
   fn reg_sync<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions, once: bool) -> Result<Disposable, CoreError> {
+    if TypeId::of::<E::Output>() == TypeId::of::<()>() {
+      let emit: ErasedSyncBox = Box::new(move |p: &dyn Any| {
+        let p = p.downcast_ref::<E::Payload>().ok_or_else(|| CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME)))?;
+        catch_sync(E::NAME, || l(p)).map(|_| ())
+      });
+      return self.register::<E>(HookHandler::Sync { emit, bail: None }, o, once);
+    }
     let typed: TypedSync<E::Payload, E::Output> = Arc::new(move |p| catch_sync(E::NAME, || l(p)));
     let t2 = Arc::clone(&typed);
-    let bail = (TypeId::of::<E::Output>() != TypeId::of::<()>()).then(|| Box::new(typed) as Box<dyn Any + Send + Sync>);
+    let bail = Some(Box::new(typed) as Box<dyn Any + Send + Sync>);
     let emit = Box::new(move |p: &dyn Any| t2(p.downcast_ref::<E::Payload>().ok_or_else(|| CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME)))?).map(|_| ()));
     self.register::<E>(HookHandler::Sync { emit, bail }, o, once)
   }
@@ -2022,18 +2009,23 @@ impl Context {
     &self, l: F, o: EventOptions, once: bool,
   ) -> Result<Disposable, CoreError> {
     let l = Arc::new(l);
-    let typed: TypedAsync<E::Payload, E::Output> = Arc::new(move |p| {
-      let l = Arc::clone(&l);
-      catch_async_call(E::NAME, move || l(p))
-    });
-    let t2 = Arc::clone(&typed);
-    let bail = (TypeId::of::<E::Output>() != TypeId::of::<()>()).then(|| Box::new(typed) as Box<dyn Any + Send + Sync>);
-    let emit = Box::new(move |p: AnyArc| match p.downcast::<E::Payload>() {
+    let l_emit = Arc::clone(&l);
+    let emit: ErasedAsyncBox = Box::new(move |p: AnyArc| match p.downcast::<E::Payload>() {
       Ok(p) => {
-        let fut = t2(p);
-        Box::pin(async move { fut.await.map(|_| ()) }) as BoxFuture<'static, Result<(), CoreError>>
+        let l = Arc::clone(&l_emit);
+        catch_async_call(E::NAME, move || {
+          let fut = l(p);
+          async move { fut.await.map(|_| ()) }
+        })
       }
       Err(_) => Box::pin(ready(Err(CoreError::custom(format!("event \"{}\" payload type mismatch", E::NAME))))),
+    });
+    let bail = (TypeId::of::<E::Output>() != TypeId::of::<()>()).then(|| {
+      let typed: TypedAsync<E::Payload, E::Output> = Arc::new(move |p| {
+        let l = Arc::clone(&l);
+        catch_async_call(E::NAME, move || l(p))
+      });
+      Box::new(typed) as Box<dyn Any + Send + Sync>
     });
     self.register::<E>(HookHandler::Async { emit, bail }, o, once)
   }
@@ -2260,11 +2252,11 @@ impl Context {
         if let Some(ex) = inner.table.load().get_named(&name, realm).map(|e| Arc::clone(&e.binding)) {
           let registered = if register_contender && !owner_e.fiber().is_root() && ex.ctx.fiber().id() != owner_e.fiber().id() {
             let mut cs = lock(&inner.contenders);
-            cs.retain(|_, b| {
+            cs.0.retain(|_, b| {
               b.retain(|_, w| w.strong_count() > 0);
               !b.is_empty()
             });
-            cs.entry((name.as_ref().to_owned(), realm)).or_default().insert(owner_e.fiber().id(), Arc::downgrade(&owner_e.fiber().inner));
+            cs.entry_or_default(Arc::clone(&name), realm).insert(owner_e.fiber().id(), Arc::downgrade(&owner_e.fiber().inner));
             true
           } else {
             false
@@ -2555,7 +2547,7 @@ struct BindingValue {
 #[derive(Default)]
 struct ServiceDependents {
   unregistered: bool,
-  map: HashMap<u64, Fiber>,
+  map: FastMap<u64, Fiber>,
 }
 struct ServiceBinding {
   id: u64,
@@ -2600,8 +2592,70 @@ impl SlotEntry {
   }
 }
 
-type WeakFiberBuckets = HashMap<(String, RealmId), HashMap<u64, Weak<FiberInner>>>;
-type AdmEntry = (Weak<FiberInner>, u64, bool);
+type WeakFiberBuckets = RealmMap<FastMap<u64, Weak<FiberInner>>>;
+
+type AdmKey = (u64, RealmId, TypeId);
+type AdmVal = (AdmTarget, bool, Option<SlotEntry>);
+
+#[derive(Clone)]
+enum AdmTarget {
+  SelfFiber,
+  Ancestor(Weak<FiberInner>),
+}
+#[derive(Clone)]
+enum FiberAdmEntries {
+  Single(AdmKey, AdmVal),
+  Inline(Vec<(AdmKey, AdmVal)>),
+  Map(FastMap<AdmKey, AdmVal>),
+}
+#[derive(Clone)]
+struct FiberAdmCache {
+  epoch: u64,
+  table_epoch: u64,
+  entries: FiberAdmEntries,
+}
+impl FiberAdmCache {
+  fn single(epoch: u64, table_epoch: u64, key: AdmKey, val: AdmVal) -> Self {
+    Self { epoch, table_epoch, entries: FiberAdmEntries::Single(key, val) }
+  }
+  #[inline]
+  fn get(&self, key: AdmKey) -> Option<&AdmVal> {
+    match &self.entries {
+      FiberAdmEntries::Single(k, v) => (*k == key).then_some(v),
+      FiberAdmEntries::Inline(v) => v.iter().find(|(k, _)| *k == key).map(|(_, val)| val),
+      FiberAdmEntries::Map(m) => m.get(&key),
+    }
+  }
+  fn insert(&mut self, key: AdmKey, val: AdmVal) {
+    match &mut self.entries {
+      FiberAdmEntries::Single(k, v) => {
+        if *k == key {
+          *v = val;
+        } else {
+          let prev = (*k, v.clone());
+          self.entries = FiberAdmEntries::Inline(vec![prev, (key, val)]);
+        }
+      }
+      FiberAdmEntries::Inline(v) => {
+        if let Some((_, cur)) = v.iter_mut().find(|(k, _)| *k == key) {
+          *cur = val;
+        } else if v.len() < 8 {
+          v.push((key, val));
+        } else {
+          let mut m: FastMap<AdmKey, AdmVal> = v.drain(..).collect();
+          m.insert(key, val);
+          self.entries = FiberAdmEntries::Map(m);
+        }
+      }
+      FiberAdmEntries::Map(m) => {
+        if m.len() >= 512 && !m.contains_key(&key) {
+          m.clear();
+        }
+        m.insert(key, val);
+      }
+    }
+  }
+}
 
 enum SyncUnreg {
   AlreadyDone,
@@ -2643,19 +2697,13 @@ impl ServiceTable {
   }
 }
 
-#[derive(Clone, Default)]
-struct AdmCache {
-  epoch: u64,
-  typed: FastMap<(u64, u64, RealmId, TypeId), AdmEntry>,
-}
-
 #[derive(Default)]
 struct ServiceRegistryInner {
   write_mu: Mutex<()>,
   adm_mu: Mutex<()>,
   adm_epoch: AtomicU64,
+  table_epoch: AtomicU64,
   table: ArcSwap<ServiceTable>,
-  adm: ArcSwap<AdmCache>,
   watchers: RwLock<WeakFiberBuckets>,
   contenders: Mutex<WeakFiberBuckets>,
 }
@@ -2725,28 +2773,29 @@ impl ServiceRegistryInner {
   }
   fn wake_contenders(&self, name: &str, realm: RealmId) {
     if self.table.load().get_named(name, realm).is_none() {
-      let fibers: Vec<Fiber> = lock(&self.contenders).remove(&(name.to_owned(), realm)).into_iter().flat_map(|m| m.into_values()).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect();
+      let fibers: Vec<Fiber> = lock(&self.contenders).remove(name, realm).into_iter().flat_map(|m| m.into_values()).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect();
       fibers.into_iter().for_each(|f| f.retry_contender());
     }
   }
   fn remove_contender(&self, fid: u64, keys: &[(Arc<str>, RealmId)]) {
     let mut cs = lock(&self.contenders);
     for (name, realm) in keys {
-      let key = (name.as_ref().to_owned(), *realm);
-      let empty = cs.get_mut(&key).is_some_and(|b| {
+      let empty = cs.get_mut(name, *realm).is_some_and(|b| {
         b.remove(&fid);
         b.retain(|_, w| w.strong_count() > 0);
         b.is_empty()
       });
       if empty {
-        cs.remove(&key);
+        cs.remove(name, *realm);
       }
     }
   }
   fn write_table(&self, name: &Arc<str>, realm: RealmId, binding_id: u64, old_tid: Option<TypeId>, typed_key: Option<TypeId>, entry: SlotEntry) -> ([Option<SlotEntry>; 2], Arc<ServiceTable>) {
     let mut next = (**self.table.load()).clone();
     let old = next.insert_slot(Arc::clone(name), realm, binding_id, old_tid, typed_key, entry);
-    (old, self.table.swap(Arc::new(next)))
+    let prev = self.table.swap(Arc::new(next));
+    self.table_epoch.fetch_add(1, Ordering::Release);
+    (old, prev)
   }
   fn remove_from_table(&self, binding: &ServiceBinding) -> bool {
     let (removed, old) = {
@@ -2756,7 +2805,9 @@ impl ServiceRegistryInner {
         let tid = read(&binding.val).typed_key;
         let mut next = (**cur).clone();
         let old_slots = next.remove_slot(&binding.name, binding.realm, binding.id, tid);
-        (true, Some((old_slots, self.table.swap(Arc::new(next)))))
+        let prev = self.table.swap(Arc::new(next));
+        self.table_epoch.fetch_add(1, Ordering::Release);
+        (true, Some((old_slots, prev)))
       } else {
         (false, None)
       }
@@ -2774,21 +2825,21 @@ impl ServiceRegistryInner {
     }
     let (mut watchers, fid, weak) = (write(&self.watchers), fiber.id(), Arc::downgrade(&fiber.inner));
     for name in old_inject.keys().filter(|n| !new_inject.contains(n)) {
-      let key = (name.to_owned(), ctx.realm_id(name));
-      if watchers.get_mut(&key).is_some_and(|b| {
+      let realm = ctx.realm_id(name);
+      if watchers.get_mut(name, realm).is_some_and(|b| {
         b.remove(&fid);
         b.is_empty()
       }) {
-        watchers.remove(&key);
+        watchers.remove(name, realm);
       }
     }
     for name in new_inject.keys().filter(|n| !old_inject.contains(n)) {
-      watchers.entry((name.to_owned(), ctx.realm_id(name))).or_default().insert(fid, Weak::clone(&weak));
+      watchers.entry_or_default(Arc::from(name), ctx.realm_id(name)).insert(fid, Weak::clone(&weak));
     }
   }
   fn notify_service_change(&self, ctx: &Context, name: &str, realm: RealmId) {
-    let (key, mut candidates, mut has_dead) = ((name.to_owned(), realm), Vec::new(), false);
-    if let Some(bucket) = read(&self.watchers).get(&key) {
+    let (mut candidates, mut has_dead) = (Vec::new(), false);
+    if let Some(bucket) = read(&self.watchers).get(name, realm) {
       for w in bucket.values() {
         match w.upgrade() {
           Some(inner) => candidates.push(Fiber { inner }),
@@ -2798,11 +2849,11 @@ impl ServiceRegistryInner {
     }
     if has_dead {
       let mut w = write(&self.watchers);
-      if w.get_mut(&key).is_some_and(|b| {
+      if w.get_mut(name, realm).is_some_and(|b| {
         b.retain(|_, wk| wk.strong_count() > 0);
         b.is_empty()
       }) {
-        w.remove(&key);
+        w.remove(name, realm);
       }
     }
     candidates.into_iter().for_each(|f| f.trigger_reevaluate());
@@ -2826,23 +2877,29 @@ impl ServiceRegistryInner {
     }
     removed
   }
-  fn populate_adm(&self, ctx: &Context, name: &str, key: Option<(u64, u64, RealmId, TypeId)>, epoch: u64) -> Result<Option<Fiber>, CoreError> {
+  #[cold]
+  fn populate_adm(&self, ctx: &Context, name: &str, key: Option<(u64, RealmId, TypeId)>, epoch: u64, table_epoch: u64) -> Result<Option<Fiber>, CoreError> {
     let (adm_f, opt) = check_admission(ctx, name).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
     if let Some(ref f) = adm_f {
-      if let Some(k) = key {
-        let entry: AdmEntry = (Arc::downgrade(&f.inner), f.id(), opt);
+      if let Some((iso_ver, realm, tid)) = key {
+        let slot = self.table.load().find_slot(name, Some(tid), realm).cloned();
+        let target = if f.id() == ctx.fiber().id() { AdmTarget::SelfFiber } else { AdmTarget::Ancestor(Arc::downgrade(&f.inner)) };
         let old = {
           let _g = lock(&self.adm_mu);
-          (self.adm_epoch.load(Ordering::Acquire) == epoch).then(|| {
-            let cur = self.adm.load();
-            (cur.epoch <= epoch).then(|| {
-              let mut next = if cur.epoch < epoch { AdmCache { epoch, typed: FastMap::default() } } else { (**cur).clone() };
-              if next.typed.len() >= 512 && !next.typed.contains_key(&k) {
-                next.typed.clear();
+          (self.adm_epoch.load(Ordering::Acquire) == epoch && self.table_epoch.load(Ordering::Acquire) == table_epoch).then(|| {
+            let cur = ctx.fiber().inner.adm_cache.load();
+            if cur.as_ref().is_some_and(|c| c.epoch > epoch || (c.epoch == epoch && c.table_epoch > table_epoch)) {
+              return None;
+            }
+            let next = match cur.as_deref() {
+              Some(c) if c.epoch == epoch && c.table_epoch == table_epoch => {
+                let mut next = c.clone();
+                next.insert((iso_ver, realm, tid), (target, opt, slot));
+                next
               }
-              next.typed.insert(k, entry);
-              self.adm.swap(Arc::new(next))
-            })
+              _ => FiberAdmCache::single(epoch, table_epoch, (iso_ver, realm, tid), (target, opt, slot)),
+            };
+            ctx.fiber().inner.adm_cache.swap(Some(Arc::new(next)))
           })
         };
         drop(old);
@@ -2885,42 +2942,56 @@ impl ServiceRegistryInner {
       let e = t.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
       return f(&e.value, &e.binding.ctx, e.check);
     }
-    let (epoch, fid) = (self.adm_epoch.load(Ordering::Acquire), ctx.fiber().id());
+    let (epoch, table_epoch) = (self.adm_epoch.load(Ordering::Acquire), self.table_epoch.load(Ordering::Acquire));
     enum Fallback {
       SelfFiber,
       Weak(Weak<FiberInner>),
       Fiber(Option<Fiber>),
     }
     let fallback = if let Some(tid) = typed {
-      let adm = self.adm.load();
-      if adm.epoch == epoch
-        && let Some((af_weak, adm_fid, opt)) = adm.typed.get(&(fid, iso_ver, realm, tid))
+      let adm = ctx.fiber().inner.adm_cache.load();
+      if let Some(cache) = adm.as_ref()
+        && cache.epoch == epoch
+        && cache.table_epoch == table_epoch
+        && let Some((target, opt, slot)) = cache.get((iso_ver, realm, tid))
       {
-        let (adm_fid, opt) = (*adm_fid, *opt);
-        if adm_fid == fid {
-          drop(adm);
-          if !opt && !ctx.fiber().is_active_or_unloading() {
-            return Err(CoreError::InactiveContext(name.to_owned()));
+        match target {
+          AdmTarget::SelfFiber => {
+            if !*opt && !ctx.fiber().is_active_or_unloading() {
+              return Err(CoreError::InactiveContext(name.to_owned()));
+            }
+            if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
+              return f(&e.value, &e.binding.ctx, e.check);
+            }
+            drop(adm);
+            Fallback::SelfFiber
           }
-          Fallback::SelfFiber
-        } else if !opt {
-          let af = af_weak.upgrade().map(|inner| Fiber { inner });
-          drop(adm);
-          if !af.as_ref().is_some_and(Fiber::is_active_or_unloading) {
-            return Err(CoreError::InactiveContext(name.to_owned()));
+          AdmTarget::Ancestor(w) if !*opt => {
+            let af = w.upgrade().map(|inner| Fiber { inner });
+            if !af.as_ref().is_some_and(Fiber::is_active_or_unloading) {
+              return Err(CoreError::InactiveContext(name.to_owned()));
+            }
+            if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
+              return f(&e.value, &e.binding.ctx, e.check);
+            }
+            drop(adm);
+            Fallback::Fiber(af)
           }
-          Fallback::Fiber(af)
-        } else {
-          let w = Weak::clone(af_weak);
-          drop(adm);
-          Fallback::Weak(w)
+          AdmTarget::Ancestor(w) => {
+            if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
+              return f(&e.value, &e.binding.ctx, e.check);
+            }
+            let w = Weak::clone(w);
+            drop(adm);
+            Fallback::Weak(w)
+          }
         }
       } else {
         drop(adm);
-        Fallback::Fiber(self.populate_adm(ctx, name, Some((fid, iso_ver, realm, tid)), epoch)?)
+        Fallback::Fiber(self.populate_adm(ctx, name, Some((iso_ver, realm, tid)), epoch, table_epoch)?)
       }
     } else {
-      Fallback::Fiber(self.populate_adm(ctx, name, None, epoch)?)
+      Fallback::Fiber(self.populate_adm(ctx, name, None, epoch, table_epoch)?)
     };
     let t = self.table.load();
     if let Some(e) = t.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)) {
@@ -2960,13 +3031,13 @@ struct InjectEntry {
 
 #[derive(Clone)]
 pub struct Inject {
-  entries: HashMap<String, InjectEntry>,
+  entries: FastMap<String, InjectEntry>,
   required: Arc<[String]>,
   optional: Arc<[String]>,
 }
 impl Default for Inject {
   fn default() -> Self {
-    Self { entries: HashMap::new(), required: Arc::from([]), optional: Arc::from([]) }
+    Self { entries: FastMap::default(), required: Arc::from([]), optional: Arc::from([]) }
   }
 }
 impl Inject {
@@ -3063,8 +3134,8 @@ struct OverrideSpec<'a> {
 
 #[derive(Default)]
 struct ProviderIndex {
-  by_service: HashMap<String, HashMap<u64, u32>>,
-  fibers: HashMap<u64, Weak<FiberInner>>,
+  by_service: FastMap<String, FastMap<u64, u32>>,
+  fibers: FastMap<u64, Weak<FiberInner>>,
 }
 impl ProviderIndex {
   fn add(&mut self, fiber: &Fiber, service: &str) {
@@ -3150,11 +3221,7 @@ impl Component {
     Self { id: NEXT_COMPONENT_ID.fetch_add(1, Ordering::Relaxed), name: None, inject: Inject::empty(), provide: Vec::new(), executor }
   }
   pub fn new<F: Fn(Context) -> Result<EffectOutput, CoreError> + Send + Sync + 'static>(f: F) -> Self {
-    let f = Arc::new(f);
-    Self::from_executor(Arc::new(move |ctx, _| {
-      let f = Arc::clone(&f);
-      Box::pin(async move { f(ctx) })
-    }))
+    Self::from_executor(Arc::new(move |ctx, _| Box::pin(ready(f(ctx)))))
   }
   pub fn new_async<F: Fn(Context) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<EffectOutput, CoreError>> + Send + 'static>(f: F) -> Self {
     let f = Arc::new(f);
@@ -3197,9 +3264,9 @@ struct ComponentRuntime {
   id: u64,
   name: Option<String>,
   provide: Vec<String>,
-  provide_set: HashSet<String>,
+  provide_set: FastSet<String>,
   executor: ExecutorFn,
-  fibers: RwLock<(Chain<Fiber>, HashMap<u64, Key>)>,
+  fibers: RwLock<(Chain<Fiber>, FastMap<u64, Key>)>,
 }
 impl ComponentRuntime {
   fn from_component(c: &Component) -> Arc<Self> {
@@ -3209,7 +3276,7 @@ impl ComponentRuntime {
       provide_set: c.provide.iter().cloned().collect(),
       provide: c.provide.clone(),
       executor: Arc::clone(&c.executor),
-      fibers: RwLock::new((Chain::new(), HashMap::new())),
+      fibers: RwLock::new((Chain::new(), FastMap::default())),
     })
   }
   fn fibers(&self) -> Vec<Fiber> {
@@ -3231,14 +3298,14 @@ impl ComponentRuntime {
 
 #[derive(Default)]
 struct AliasTable {
-  ids: HashMap<u64, u64>,
-  rev: HashMap<u64, Vec<u64>>,
-  targets: HashMap<u64, Component>,
+  ids: FastMap<u64, u64>,
+  rev: FastMap<u64, Vec<u64>>,
+  targets: FastMap<u64, Component>,
 }
 
 #[derive(Default)]
 struct ComponentRegistryInner {
-  runtimes: RwLock<HashMap<u64, Arc<ComponentRuntime>>>,
+  runtimes: RwLock<FastMap<u64, Arc<ComponentRuntime>>>,
   alias_count: AtomicUsize,
   aliases: RwLock<AliasTable>,
   providers: RwLock<ProviderIndex>,
@@ -3430,6 +3497,7 @@ struct FiberInner {
   options: FiberOptions,
   state_bits: AtomicU8,
   active_tasks: AtomicUsize,
+  adm_cache: ArcSwapOption<FiberAdmCache>,
   tasks_notify: Notify,
   settle_notify: Notify,
   data: RwLock<FiberData>,
@@ -3481,6 +3549,7 @@ impl Fiber {
         options,
         state_bits,
         active_tasks: AtomicUsize::new(0),
+        adm_cache: ArcSwapOption::empty(),
         tasks_notify: Notify::new(),
         settle_notify: Notify::new(),
         data: RwLock::new(data),
@@ -3909,6 +3978,7 @@ impl Fiber {
     })
   }
   fn complete_disposed(&self, clear_driver: bool) {
+    self.inner.adm_cache.swap(None);
     let (base, declared, rt_id, old_inject, pending_update, has_prov, contender_keys) = {
       let mut d = write(&self.inner.data);
       self.set_state_locked(&mut d, FiberState::Disposed);
@@ -4220,6 +4290,7 @@ impl Fiber {
       d.needs_reeval = false;
       (d.disposed, w, self.set_state_locked(&mut d, FiberState::Unloading))
     };
+    self.inner.adm_cache.swap(None);
     let res = self.cleanup_effects_and_deps(was_ready).await;
     if disposed || read(&self.inner.data).disposed {
       self.report_if_err(res);
