@@ -155,13 +155,7 @@ impl RootStore {
     let prev = self.entries.insert(key.clone(), entry);
     if prev.is_none() && !key.is_empty() {
       let (parent, name) = split_parent_name(&key);
-      if let Some(set) = self.children.get_mut(parent) {
-        set.insert(name.to_owned());
-      } else {
-        let mut set = HashSet::new();
-        set.insert(name.to_owned());
-        self.children.insert(parent.to_owned(), set);
-      }
+      self.children.entry(parent.to_owned()).or_default().insert(name.to_owned());
     }
     prev
   }
@@ -227,6 +221,15 @@ impl State {
   fn next_version(&mut self) -> String {
     self.next_ver += 1;
     format!("v{}", self.next_ver)
+  }
+  fn entry(&self, root: &str, key: &str) -> Option<&Entry> {
+    self.roots.get(root).and_then(|m| m.get(key))
+  }
+  fn entry_mut(&mut self, root: &str, key: &str) -> Option<&mut Entry> {
+    self.roots.get_mut(root).and_then(|m| m.get_mut(key))
+  }
+  fn entry_if(&self, root: &str, key: &str, exists: bool) -> Option<&Entry> {
+    exists.then(|| self.entry(root, key)).flatten()
   }
   fn root_mut(&mut self, root: &str, now: i64) -> &mut RootStore {
     let store = self.roots.entry(root.to_owned()).or_default();
@@ -333,6 +336,14 @@ fn notify(st: &mut State, root: &str, key: &str, url: &Url, kind: WatchEventKind
   }
   out
 }
+fn notify_many<'a>(st: &mut State, loc: &Loc, items: impl IntoIterator<Item = (&'a str, bool, WatchEventKind)>) -> Notes {
+  let mut notes = Vec::new();
+  for (k, is_d, kind) in items {
+    let u = loc.ev_url(k, is_d);
+    notes.extend(notify(st, &loc.root, k, &u, kind));
+  }
+  notes
+}
 
 pub struct MemoryFs {
   state: Arc<RwLock<State>>,
@@ -406,7 +417,7 @@ impl MemoryFs {
         match v {
           MemoryTree::File(data) => {
             let key = loc.key();
-            if st.roots.get(&loc.root).and_then(|m| m.get(&key)).is_some_and(Entry::is_dir) {
+            if st.entry(&loc.root, &key).is_some_and(Entry::is_dir) {
               return Err(err(FsErrorCode::IsADirectory, &loc.url));
             }
             let ver = st.next_version();
@@ -441,10 +452,10 @@ impl MemoryFs {
     self.with_write(|st| {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
       ensure(exists, || err(FsErrorCode::NotFound, &loc.url))?;
-      let is_dir = st.roots.get(&loc.root).and_then(|m| m.get(&key)).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?.is_dir();
+      let is_dir = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?.is_dir();
       ensure(!(loc.trail && !is_dir), || err(FsErrorCode::NotADirectory, &loc.url))?;
       let ver = (!is_dir).then(|| st.next_version());
-      if let Some(entry) = st.roots.get_mut(&loc.root).and_then(|m| m.get_mut(&key)) {
+      if let Some(entry) = st.entry_mut(&loc.root, &key) {
         f(&mut entry.mtime, &mut entry.mode);
         if let (EntryKind::File { version, .. }, Some(v)) = (&mut entry.kind, ver) {
           *version = v;
@@ -473,7 +484,7 @@ impl FsProvider for MemoryFs {
   fn realpath(&self, url: Url, _ctx: &OpContext) -> BoxFuture<'_, FsResult<RealpathResult>> {
     self.read_op(url, |loc, st| {
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW_MISS)?;
-      ensure(!(loc.trail && !key.is_empty() && exists && !st.roots.get(&loc.root).and_then(|m| m.get(&key)).is_some_and(Entry::is_dir)), || err(FsErrorCode::NotADirectory, &loc.url))?;
+      ensure(!(loc.trail && !key.is_empty() && exists && !st.entry(&loc.root, &key).is_some_and(Entry::is_dir)), || err(FsErrorCode::NotADirectory, &loc.url))?;
       Ok(RealpathResult { url: key_to_url(&loc.root, &key, loc.trail)? })
     })
   }
@@ -505,10 +516,7 @@ impl FsProvider for MemoryFs {
       let (key, exists) = st
         .resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)
         .map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
-      let entry = exists
-        .then(|| st.roots.get(&loc.root).and_then(|m| m.get(&key)))
-        .flatten()
-        .ok_or_else(|| fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::NotFound }, &loc.url, "not found"))?;
+      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::NotFound }, &loc.url, "not found"))?;
       let EntryKind::File { data, version } = &entry.kind else {
         return Err(fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"));
       };
@@ -529,7 +537,7 @@ impl FsProvider for MemoryFs {
           .resolve(&loc.root, &loc.segs, &loc.url, if opts.exclusive { NO_FOLLOW_MISS } else { FOLLOW_MISS })
           .map_err(|e| if e.code == FsErrorCode::NotFound && has_im { fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch") } else { e })?;
         ensure(!key.is_empty(), || fserr(if has_im { FsErrorCode::VersionMismatch } else { FsErrorCode::IsADirectory }, &loc.url, "is a directory"))?;
-        let prev = exists.then(|| st.roots.get(&loc.root).and_then(|m| m.get(&key))).flatten();
+        let prev = st.entry_if(&loc.root, &key, exists);
         ensure(opts.if_match.as_ref().is_none_or(|exp| matches!(prev, Some(Entry { kind: EntryKind::File { version, .. }, .. }) if version == exp)), || {
           fserr(FsErrorCode::VersionMismatch, &loc.url, "version mismatch")
         })?;
@@ -569,8 +577,7 @@ impl FsProvider for MemoryFs {
       sl.check_file(false)?;
       dl.check_file(false)?;
       let (s_key, s_ok) = st.resolve(&sl.root, &sl.segs, &sl.url, FOLLOW)?;
-      let Entry { kind: EntryKind::File { data, .. }, mode, .. } = s_ok.then(|| st.roots.get(&sl.root).and_then(|m| m.get(&s_key))).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))?
-      else {
+      let Entry { kind: EntryKind::File { data, .. }, mode, .. } = st.entry_if(&sl.root, &s_key, s_ok).ok_or_else(|| err(FsErrorCode::NotFound, &sl.url))? else {
         return Err(err(FsErrorCode::IsADirectory, &sl.url));
       };
       let (data, mode, len) = (data.clone(), *mode, data.len() as u64);
@@ -579,7 +586,7 @@ impl FsProvider for MemoryFs {
       st.root_mut(&dl.root, now);
       let (d_key, d_ok) = st.resolve(&dl.root, &dl.segs, &dl.url, if opts.force { FOLLOW_MISS } else { NO_FOLLOW_MISS })?;
       ensure(!d_key.is_empty(), || err(FsErrorCode::IsADirectory, &dl.url))?;
-      let prev = d_ok.then(|| st.roots.get(&dl.root).and_then(|m| m.get(&d_key))).flatten();
+      let prev = st.entry_if(&dl.root, &d_key, d_ok);
       ensure(!prev.is_some_and(Entry::is_dir), || err(FsErrorCode::IsADirectory, &dl.url))?;
       if !opts.force && prev.is_some() {
         return if opts.error_on_exist { Err(err(FsErrorCode::AlreadyExists, &dl.url)) } else { Ok((0, Vec::new())) };
@@ -615,7 +622,7 @@ impl FsProvider for MemoryFs {
     self.read_op(url, |loc, st| {
       ensure(!loc.trail, || err(FsErrorCode::NotADirectory, &loc.url))?;
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, NO_FOLLOW)?;
-      let entry = exists.then(|| st.roots.get(&loc.root).and_then(|m| m.get(&key))).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       match &entry.kind {
         EntryKind::Symlink(t) => Ok(t.clone()),
         _ => Err(FsError::invalid_path(Some(loc.url.clone()), "not a symlink")),
@@ -629,12 +636,12 @@ impl FsProvider for MemoryFs {
     self.write_op(url, |loc, st| {
       loc.check_file(false)?;
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, FOLLOW)?;
-      let entry = exists.then(|| st.roots.get(&loc.root).and_then(|m| m.get(&key))).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       ensure(matches!(entry.kind, EntryKind::File { .. }), || err(FsErrorCode::IsADirectory, &loc.url))?;
       ensure(len <= self.max_file_bytes, || size_limit_err(len, self.max_file_bytes, &loc.url))?;
       let new_len = usize::try_from(len).map_err(|_| fserr(FsErrorCode::Unknown, &loc.url, "truncate length overflow"))?;
       let (now, ver) = (now_millis(), st.next_version());
-      if let Some(Entry { kind: EntryKind::File { data, version }, mtime, .. }) = st.roots.get_mut(&loc.root).and_then(|m| m.get_mut(&key)) {
+      if let Some(Entry { kind: EntryKind::File { data, version }, mtime, .. }) = st.entry_mut(&loc.root, &key) {
         data.resize(new_len, 0);
         (*mtime, *version) = (now, ver);
       }
@@ -684,22 +691,21 @@ impl FsProvider for MemoryFs {
       }
       store.touch_parent(&s_key, now);
       store.touch_parent(&d_key, now);
-      let mut notes = Vec::new();
-      for (old_k, _, is_d) in &moved {
-        let u = sl.ev_url(old_k, *is_d);
-        notes.extend(notify(st, &sl.root, old_k, &u, if *is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
-      }
-      for (_, new_k, is_d) in &moved {
-        let u = dl.ev_url(new_k, *is_d);
-        let kind = if *is_d {
-          WatchEventKind::CreateDir
-        } else if d_ok && !src_dir {
-          WatchEventKind::Modify
-        } else {
-          WatchEventKind::Create
-        };
-        notes.extend(notify(st, &dl.root, new_k, &u, kind));
-      }
+      let mut notes = notify_many(st, &sl, moved.iter().map(|(old_k, _, is_d)| (old_k.as_str(), *is_d, if *is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })));
+      notes.extend(notify_many(
+        st,
+        &dl,
+        moved.iter().map(|(_, new_k, is_d)| {
+          let kind = if *is_d {
+            WatchEventKind::CreateDir
+          } else if d_ok && !src_dir {
+            WatchEventKind::Modify
+          } else {
+            WatchEventKind::Create
+          };
+          (new_k.as_str(), *is_d, kind)
+        }),
+      ));
       Ok(((), notes))
     })
   }
@@ -723,11 +729,7 @@ impl FsProvider for MemoryFs {
         }
       }
       store.touch_parent(&key, now);
-      let mut notes = Vec::new();
-      for (k, is_d) in removed {
-        let u = loc.ev_url(&k, is_d);
-        notes.extend(notify(st, &loc.root, &k, &u, if is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove }));
-      }
+      let notes = notify_many(st, &loc, removed.iter().map(|(k, is_d)| (k.as_str(), *is_d, if *is_d { WatchEventKind::RemoveDir } else { WatchEventKind::Remove })));
       Ok(((), notes))
     })
   }
@@ -737,7 +739,7 @@ impl FsProvider for MemoryFs {
         return Ok(Stats { entry_type: EntryType::Directory, size: 0, mtime_ms: now_millis(), mode: Some(0o755), version: None, dev: None, ino: None });
       }
       let (key, exists) = st.resolve(&loc.root, &loc.segs, &loc.url, if follow || loc.trail { FOLLOW } else { NO_FOLLOW })?;
-      let entry = exists.then(|| st.roots.get(&loc.root).and_then(|m| m.get(&key))).flatten().ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
+      let entry = st.entry_if(&loc.root, &key, exists).ok_or_else(|| err(FsErrorCode::NotFound, &loc.url))?;
       ensure(!(loc.trail && !entry.is_dir()), || err(FsErrorCode::NotADirectory, &loc.url))?;
       Ok(entry.stats())
     })
@@ -774,10 +776,10 @@ impl FsProvider for MemoryFs {
           let is_last = idx + 1 == loc.segs.len();
           cur.push(seg.clone());
           let cand = cur.join("/");
-          match st.roots.get(&loc.root).and_then(|s| s.get(&cand)).map(Entry::entry_type) {
+          match st.entry(&loc.root, &cand).map(Entry::entry_type) {
             Some(EntryType::Symlink) => {
               let (res, ok) = st.resolve(&loc.root, &cur, &loc.url, FOLLOW).map_err(|e| if e.code == FsErrorCode::NotFound { err(FsErrorCode::AlreadyExists, &loc.url) } else { e })?;
-              match ok.then(|| st.roots.get(&loc.root).and_then(|s| s.get(&res))).flatten() {
+              match st.entry_if(&loc.root, &res, ok) {
                 Some(t) if t.is_dir() && is_last => return Ok(((), Vec::new())),
                 Some(t) if t.is_dir() => cur = if res.is_empty() { Vec::new() } else { res.split('/').map(str::to_owned).collect() },
                 Some(_) => return Err(err(if is_last { FsErrorCode::AlreadyExists } else { FsErrorCode::NotADirectory }, &loc.url)),

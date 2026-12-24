@@ -1,8 +1,8 @@
-use super::{Fs, WriteSource, append_resolved_suffix, conf_root, mount::Mount, op_ctx, redact_err_any, resolve_policy_url_with, resolve_target_with};
+use super::{Fs, WriteSource, conf_root, mount::Mount, op_ctx, redact_err_any, resolve_parent_popping, resolve_policy_url_with, resolve_target_with};
 use crate::{
   ByteStream, CopyOptions, EntryType, FsError, FsErrorCode, FsPermissionSet, FsResult, OpContext, PathInput, RemoveOptions, Stats, WriteOptions,
   error::{ensure, fserr, inv_path},
-  path::{ensure_trailing_slash, is_trailing_dir, join_child_url, split_parent_leaf, strip_trailing_slash},
+  path::{ensure_trailing_slash, join_child_url, strip_trailing_slash},
 };
 use futures_util::StreamExt;
 use std::sync::{
@@ -102,18 +102,7 @@ impl Fs {
     d.as_str().starts_with(s.as_str())
   }
   pub(super) async fn resolve_for_containment(&self, url: &Url) -> Url {
-    let (tr, mut cur, mut suf) = (is_trailing_dir(url), url.clone(), Vec::new());
-    loop {
-      match self.realpath(&cur).await {
-        Ok(base) => return append_resolved_suffix(base, suf, tr),
-        Err(e) if matches!(e.code, FsErrorCode::NotFound | FsErrorCode::NotADirectory) => {
-          let Some((par, leaf, _)) = split_parent_leaf(&cur) else { return url.clone() };
-          suf.push(leaf);
-          cur = par;
-        }
-        Err(_) => return url.clone(),
-      }
-    }
+    resolve_parent_popping(url, |_| true, |u| async move { self.realpath(u).await }).await.unwrap_or_else(|_| url.clone())
   }
   pub async fn copy(&self, src: impl Into<PathInput>, dest: impl Into<PathInput>) -> FsResult<u64> {
     self.copy_with(src, dest, CopyOptions::default()).await

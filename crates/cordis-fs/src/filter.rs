@@ -1,6 +1,6 @@
 use super::{
   FsError, FsResult,
-  glob::{as_literal, fg_globstar_prefix, to_fast_glob, validate_pat},
+  glob::{ScannedGlob, fg_globstar_prefix, scan_glob},
   path::path_prefix_match,
 };
 use std::sync::Arc;
@@ -34,10 +34,19 @@ impl CompiledWatchFilter {
     for entry in entries {
       let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
       let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
-      let base: Vec<_> = segs.iter().map_while(|s| as_literal(s, false)).collect();
+      let base: Vec<_> = segs
+        .iter()
+        .map_while(|s| match scan_glob(s, s, false, &mut 0) {
+          Ok(ScannedGlob::Literal(l)) => Some(l),
+          _ => None,
+        })
+        .collect();
       let pat = if base.len() < segs.len() {
         let joined = segs.join("/");
-        let fg = (!validate_pat(&joined, &joined, false, &mut 0)?).then(|| to_fast_glob(&joined, false)).filter(|fg| fast_glob::validate(fg).is_ok());
+        let fg = match scan_glob(&joined, &joined, false, &mut 0)? {
+          ScannedGlob::Pattern { fg, .. } if fast_glob::validate(&fg).is_ok() => Some(fg),
+          _ => None,
+        };
         Some(fg.map(|fg| {
           let pre = fg_globstar_prefix(&fg);
           (fg, pre)

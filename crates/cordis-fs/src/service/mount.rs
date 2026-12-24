@@ -2,10 +2,10 @@ use super::Fs;
 use crate::{
   FsProvider, FsResult, SupportedOps,
   error::{ensure, not_sup},
-  intercept,
+  intercept::UrlPrefixTrie,
 };
 use cordis_core::lock::write;
-use std::{collections::HashMap, sync::Arc};
+use std::sync::Arc;
 use url::Url;
 
 #[derive(Clone)]
@@ -20,88 +20,22 @@ impl Mount {
   }
 }
 #[derive(Default)]
-struct MountNode {
-  mount: Option<Mount>,
-  children: HashMap<String, MountNode>,
-}
-impl MountNode {
-  fn remove_path(&mut self, segs: &[&str]) -> bool {
-    match segs.split_first() {
-      None => self.mount = None,
-      Some((&first, rest)) => {
-        if let Some(child) = self.children.get_mut(first)
-          && child.remove_path(rest)
-        {
-          self.children.remove(first);
-        }
-      }
-    }
-    self.mount.is_none() && self.children.is_empty()
-  }
-}
-#[derive(Default)]
-pub(super) struct MountTable {
-  catch_all: Option<Mount>,
-  schemes: HashMap<String, Mount>,
-  prefixes: HashMap<String, MountNode>,
-}
+pub(super) struct MountTable(UrlPrefixTrie<Mount>);
 impl MountTable {
   pub(super) fn insert(&mut self, m: Mount) -> Result<(), String> {
-    let p = m.prefix.as_str();
-    if p.is_empty() {
-      if let Some(e) = &self.catch_all {
-        return Err(e.prefix.clone());
-      }
-      self.catch_all = Some(m);
-      return Ok(());
-    }
-    if let Some(sc) = p.strip_suffix(':') {
-      if let Some(e) = self.schemes.get(sc) {
-        return Err(e.prefix.clone());
-      }
-      self.schemes.insert(sc.to_owned(), m);
-      return Ok(());
-    }
-    let Some((sc, root_seg, tail)) = intercept::url_segments(p) else { return Err(p.to_owned()) };
-    let node = intercept::trie_segs(root_seg, tail).fold(self.prefixes.entry(sc.to_owned()).or_default(), |n, s| n.children.entry(s.to_owned()).or_default());
-    if let Some(e) = &node.mount {
-      return Err(e.prefix.clone());
-    }
-    node.mount = Some(m);
-    Ok(())
+    let p = m.prefix.clone();
+    self.0.insert_unique(&p, m).map_err(|e| e.map_or(p, |old| old.prefix.clone()))
   }
   pub(super) fn remove(&mut self, prefix: &str) {
-    if prefix.is_empty() {
-      self.catch_all = None;
-    } else if let Some(sc) = prefix.strip_suffix(':') {
-      self.schemes.remove(sc);
-    } else if let Some((sc, root_seg, tail)) = intercept::url_segments(prefix)
-      && let Some(root) = self.prefixes.get_mut(sc)
-    {
-      let segs: Vec<&str> = intercept::trie_segs(root_seg, tail).collect();
-      if root.remove_path(&segs) {
-        self.prefixes.remove(sc);
-      }
-    }
+    self.0.remove(prefix);
   }
   pub(super) fn match_url_ref(&self, url: &Url) -> Option<&Mount> {
-    let sc = url.scheme();
-    if let Some(mut node) = self.prefixes.get(sc)
-      && let Some((_, root_seg, tail)) = intercept::url_segments(url.as_str())
-    {
-      let mut best = node.mount.as_ref();
-      for seg in intercept::trie_segs(root_seg, tail) {
-        let Some(next) = node.children.get(seg) else { break };
-        node = next;
-        if node.mount.is_some() {
-          best = node.mount.as_ref();
-        }
-      }
-      if best.is_some() {
-        return best;
-      }
-    }
-    self.schemes.get(sc).or(self.catch_all.as_ref())
+    let (sc, mut best) = (url.scheme(), None);
+    self.0.walk_prefixes(sc, url.as_str(), |m| {
+      best = Some(m);
+      false
+    });
+    best.or_else(|| self.0.schemes.get(sc)).or(self.0.catch_all.as_ref())
   }
   pub(super) fn match_url(&self, url: &Url) -> Option<Mount> {
     self.match_url_ref(url).cloned()

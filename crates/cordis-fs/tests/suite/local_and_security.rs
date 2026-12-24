@@ -783,3 +783,55 @@ async fn local_root_rotation_cache_eviction_and_confined_symlink_loops() {
     }
   }
 }
+
+#[tokio::test]
+async fn root_cache_hit_reuse_and_deterministic_lru_eviction() {
+  let root_dir = TestDir::new("root-cache-lru");
+  let local = std::sync::Arc::new(LocalFs::new());
+  let shared = Fs::new();
+  let _guard = shared.mount("file:", local.clone()).unwrap();
+
+  // 1. Cache hit reuse on repeated operations against one confined root.
+  root_dir.mkdir("single");
+  let single_fs = shared.with_intercept(FsIntercept::allow(root_dir.url("single/").as_str(), FsPermissionSet::ALL)).unwrap();
+  for i in 0..5 {
+    let payload = format!("iter-{i}");
+    single_fs.write_file_with(root_dir.url("single/f.txt"), payload.as_str(), WriteOptions { atomic: true, ..Default::default() }).await.unwrap();
+    assert_eq!(single_fs.read_text(root_dir.url("single/f.txt")).await.unwrap(), payload);
+    assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 1 }");
+  }
+
+  // Unlinked root invalidates and removes the stale entry during atomic write.
+  std::fs::remove_dir_all(root_dir.join("single")).unwrap();
+  assert_eq!(single_fs.write_file_with(root_dir.url("single/f.txt"), "gone", WriteOptions { atomic: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 0 }");
+
+  // 2. Deterministic LRU eviction: fill 256 roots (r0..r255), promote r0 to MRU, insert r256.
+  //    r1 (the LRU entry) must be evicted while r0 remains cached.
+  let mut root_fs = Vec::with_capacity(257);
+  for i in 0..257usize {
+    let rel = format!("r{i}");
+    root_dir.mkdir(&rel);
+    root_fs.push(shared.with_intercept(FsIntercept::allow(root_dir.url(&format!("{rel}/")).as_str(), FsPermissionSet::ALL)).unwrap());
+  }
+  for (i, cfs) in root_fs.iter().enumerate().take(256) {
+    cfs.write_file(root_dir.url(&format!("r{i}/a.txt")), "ok").await.unwrap();
+  }
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 256 }");
+
+  // Touch r0 so it becomes MRU and r1 becomes LRU.
+  assert_eq!(root_fs[0].read_text(root_dir.url("r0/a.txt")).await.unwrap(), "ok");
+  // Insert r256: must evict r1, keeping r0.
+  root_fs[256].write_file(root_dir.url("r256/a.txt"), "ok").await.unwrap();
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 256 }");
+
+  // Removing r1 on disk and accessing it must NOT reduce cached_roots (r1 was already evicted).
+  std::fs::remove_dir_all(root_dir.join("r1")).unwrap();
+  assert_eq!(root_fs[1].read_text(root_dir.url("r1/a.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 256 }");
+
+  // Removing r0 on disk and accessing it MUST reduce cached_roots from 256 to 255 (r0 was cached).
+  std::fs::remove_dir_all(root_dir.join("r0")).unwrap();
+  assert_eq!(root_fs[0].read_text(root_dir.url("r0/a.txt")).await.unwrap_err().code, FsErrorCode::NotFound);
+  assert_eq!(format!("{local:?}"), "LocalFs { cached_roots: 255 }");
+}

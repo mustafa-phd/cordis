@@ -10,7 +10,7 @@ use crate::{
   ByteStream, CopyOptions, DirEntry, EntryType, FsError, FsErrorCode, FsResult, ResolveAndStatResult, Stats, WriteOptions,
   error::{ensure, fserr},
 };
-use cordis_core::lock::{read, write};
+use cordis_core::lock::lock;
 use futures_util::{StreamExt, stream};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -92,7 +92,7 @@ pub(super) fn open_local(path: &Path, root: Option<&Path>, cache: Option<&RootCa
 }
 pub(super) fn stat_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, follow: bool, trail: bool, url: &Url) -> FsResult<Stats> {
   let (mut target, fl) = (Target::open(path, root, cache, url, Op::Other, false, false)?, follow || trail);
-  let st = target.retry_io(fl, trail, url, false, |t| t.stat_raw(fl))?.map_err(|e| target.map_err(e, url, Op::Other))?;
+  let st = target.run_io(fl, trail, url, Op::Other, false, |t| t.stat_raw(fl))?;
   ensure_dir_stats(&st, trail, url).map(|()| st)
 }
 
@@ -143,12 +143,12 @@ pub(super) fn mkdir_sync(path: &Path, root: Option<&Path>, cache: Option<&RootCa
     Err(e) => return Err(e),
   };
   let mut target = Target { handle: dir, rel, is_root: false, confined: true, ambient_path: None };
-  target.retry_io(true, false, url, recursive, |t| t.create_dir(recursive))?.map_err(|e| target.map_err(e, url, Op::Other))
+  target.run_io(true, false, url, Op::Other, recursive, |t| t.create_dir(recursive))
 }
 pub(super) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>, require_dir: bool) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::DirMut, true)?;
   if require_dir {
-    let st = sc.retry_io(false, false, src.2, false, |t| t.stat_raw(false))?.map_err(|e| sc.map_err(e, src.2, Op::DirMut))?;
+    let st = sc.run_io(false, false, src.2, Op::DirMut, false, |t| t.stat_raw(false))?;
     ensure_dir_stats(&st, true, src.2)?;
   }
   let confined = sc.confined || dc.confined;
@@ -156,9 +156,8 @@ pub(super) fn rename_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option
   if let Some(c) = cache
     && let Some(rp) = src.1
     && src.0 == rp
-    && read(c).contains_key(rp)
   {
-    write(c).remove(rp);
+    lock(c).remove(rp);
   }
   Ok(())
 }
@@ -211,7 +210,7 @@ pub(super) fn copy_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&
 pub(super) fn hard_link_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>) -> FsResult<()> {
   let (mut sc, mut dc) = Target::open_pair(src, dst, cache, Op::Mut, false)?;
   let confined = sc.confined || dc.confined;
-  let st = sc.retry_io(false, false, src.2, false, |t| t.stat_raw(false))?.map_err(|e| sc.map_err(e, src.2, Op::Mut))?;
+  let st = sc.run_io(false, false, src.2, Op::Mut, false, |t| t.stat_raw(false))?;
   match st.entry_type {
     EntryType::File => {}
     EntryType::Directory => return Err(is_dir_err(src.2)),

@@ -15,22 +15,26 @@ use cap_std::{
   ambient_authority,
   fs::{Dir as CapDir, Metadata as CapMetadata, Permissions as CapPermissions},
 };
-use cordis_core::lock::{read, write};
+use cordis_core::{LruCache, lock::lock};
 #[cfg(unix)]
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::{
-  collections::{HashMap, VecDeque},
+  collections::VecDeque,
   ffi::{OsStr, OsString},
   io::{self, ErrorKind},
   ops::Deref,
   path::{Component, Path, PathBuf},
-  sync::{Arc, RwLock},
+  sync::{Arc, Mutex},
 };
 use url::Url;
 
 const ROOT_CACHE_MAX: usize = 256;
 
-pub(super) type RootCache = RwLock<HashMap<PathBuf, Arc<ConfinedDir>>>;
+pub(super) type RootCache = Mutex<LruCache<PathBuf, Arc<ConfinedDir>>>;
+
+pub(super) fn new_root_cache() -> RootCache {
+  Mutex::new(LruCache::with_capacity(ROOT_CACHE_MAX))
+}
 
 pub(super) fn clean_rel(root: &Path, path: &Path, url: &Url) -> FsResult<PathBuf> {
   path.strip_prefix(root).ok().and_then(normalize_confined_rel_path).ok_or_else(|| denied(url, "escapes confinement"))
@@ -47,6 +51,19 @@ fn verify_dir_identity(dir: &CapDir, root: &Path, canon: &Path, url: &Url, op: O
   let cm = std::fs::symlink_metadata(canon).map_err(|e| err_for(true, e, url, op))?;
   ensure((dm.dev(), dm.ino()) == (cm.dev(), cm.ino()), || denied(url, msg))?;
   Ok((dm.dev(), dm.ino()))
+}
+
+fn dir_is_live(dir: &CapDir, path: &Path, canon: &Path, #[cfg(unix)] dev_ino: (u64, u64)) -> bool {
+  #[cfg(unix)]
+  {
+    let same = |p: &Path| std::fs::symlink_metadata(p).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && (m.dev(), m.ino()) == dev_ino);
+    dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == dev_ino) && same(&to_entry(path)) && (path == canon || same(canon))
+  }
+  #[cfg(not(unix))]
+  {
+    let _ = dir;
+    std::fs::symlink_metadata(to_entry(path)).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir() && std::fs::canonicalize(path).ok().as_deref() == Some(canon))
+  }
 }
 
 #[derive(Debug)]
@@ -76,18 +93,10 @@ impl ConfinedDir {
     clean_rel(&self.canon_root, &entry, url).or_else(|_| clean_rel(&self.root, &entry, url))
   }
   pub(super) fn is_still_valid(&self) -> bool {
-    #[cfg(unix)]
-    let fd_ok = self.dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == self.dev_ino);
-    #[cfg(not(unix))]
-    let fd_ok = true;
-    fd_ok
-      && std::fs::symlink_metadata(to_entry(&self.root)).is_ok_and(|m| {
-        #[cfg(unix)]
-        let id_ok = (m.dev(), m.ino()) == self.dev_ino;
-        #[cfg(not(unix))]
-        let id_ok = true;
-        !m.file_type().is_symlink() && m.is_dir() && id_ok && std::fs::canonicalize(&self.root).ok().as_deref() == Some(self.canon_root.as_path())
-      })
+    dir_is_live(
+      &self.dir, &self.root, &self.canon_root, #[cfg(unix)]
+      self.dev_ino,
+    )
   }
   pub(super) fn resolve_rel(&self, rel: &Path, trailing: bool, url: &Url, deep_missing: bool) -> FsResult<(PathBuf, bool, Option<CapMetadata>)> {
     resolve_rel_in_dir(&self.dir, &self.root, &self.canon_root, rel, trailing, url, deep_missing)
@@ -104,32 +113,26 @@ impl ConfinedDir {
   }
 }
 pub(super) fn get_or_open_root(cache: Option<&RootCache>, root: &Path, url: &Url, op: Op) -> FsResult<Arc<ConfinedDir>> {
-  if let Some(c) = cache
-    && let Some(vd) = read(c).get(root).cloned()
-    && vd.is_still_valid()
-  {
-    return Ok(vd);
+  let cached = cache.and_then(|c| lock(c).get(root).cloned());
+  if let Some(vd) = cached {
+    if vd.is_still_valid() {
+      return Ok(vd);
+    }
+    if let Some(c) = cache {
+      lock(c).remove(root);
+    }
   }
   match ConfinedDir::open(root, url, op) {
     Ok(vd) => {
       let arc = Arc::new(vd);
       if let Some(c) = cache {
-        let mut map = write(c);
-        if map.len() >= ROOT_CACHE_MAX
-          && !map.contains_key(root)
-          && let Some(evict) = map.keys().next().cloned()
-        {
-          map.remove(&evict);
-        }
-        map.insert(root.to_path_buf(), Arc::clone(&arc));
+        lock(c).insert(root.to_path_buf(), Arc::clone(&arc));
       }
       Ok(arc)
     }
     Err(e) => {
-      if let Some(c) = cache
-        && read(c).contains_key(root)
-      {
-        write(c).remove(root);
+      if let Some(c) = cache {
+        lock(c).remove(root);
       }
       Err(e)
     }
@@ -192,22 +195,13 @@ impl ConfinedRoot {
         parent_dev_ino,
       } => {
         let par = root.parent().ok_or_else(|| denied(url, "no parent"))?;
-        #[cfg(unix)]
-        let parent_dev_ino = *parent_dev_ino;
-        #[cfg(unix)]
-        let fd_ok = dir.dir_metadata().is_ok_and(|dm| dm.nlink() > 0 && (dm.dev(), dm.ino()) == parent_dev_ino);
-        #[cfg(not(unix))]
-        let fd_ok = true;
-        let valid = fd_ok
-          && std::fs::symlink_metadata(to_entry(par)).is_ok_and(|m| {
-            #[cfg(unix)]
-            let id_ok = (m.dev(), m.ino()) == parent_dev_ino;
-            #[cfg(not(unix))]
-            let id_ok = true;
-            !m.file_type().is_symlink() && m.is_dir() && id_ok && std::fs::canonicalize(par).ok().as_deref() == canon_path.parent()
-          })
-          && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink());
-        if !valid {
+        let live = canon_path.parent().is_some_and(|cp| {
+          dir_is_live(
+            dir, par, cp, #[cfg(unix)]
+            *parent_dev_ino,
+          )
+        }) && !dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink());
+        if !live {
           *self = Self::open(root, None, url, Op::Other, false)?;
         }
         Ok(())
@@ -351,6 +345,9 @@ impl Target {
       other => Ok(other),
     }
   }
+  pub(super) fn run_io<T>(&mut self, follow: bool, trail: bool, url: &Url, op: Op, deep_missing: bool, f: impl FnMut(&Self) -> io::Result<T>) -> FsResult<T> {
+    self.retry_io(follow, trail, url, deep_missing, f)?.map_err(|e| self.map_err(e, url, op))
+  }
   pub(super) fn stat_raw(&self, follow: bool) -> io::Result<Stats> {
     Ok(cap_to_stats(&cap_meta(&self.handle, if self.is_root { Path::new("") } else { &self.rel }, follow)?))
   }
@@ -385,7 +382,7 @@ impl Target {
     if !trail {
       return Ok(());
     }
-    let st = self.retry_io(true, true, url, false, |t| t.stat_raw(true))?.map_err(|e| self.map_err(e, url, op))?;
+    let st = self.run_io(true, true, url, op, false, |t| t.stat_raw(true))?;
     ensure_dir_stats(&st, true, url)
   }
 }

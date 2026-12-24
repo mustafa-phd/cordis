@@ -1,12 +1,14 @@
 //! Native-only `cap-std` atomic symlink-safe directory and file open helpers.
 
 pub use cap_std::fs::Dir as CapDir;
+#[cfg(unix)]
+pub use cap_std::fs::MetadataExt as CapMetadataExt;
 #[cfg(any(unix, windows))]
 use cap_std::fs::OpenOptionsExt as _;
 use cap_std::{ambient_authority, fs::OpenOptions as CapOpenOptions};
 use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Component, Path, PathBuf};
 
 #[cfg(windows)]
@@ -18,69 +20,100 @@ pub enum PathTarget {
   File(File),
   Dir(CapDir),
 }
+#[derive(Debug)]
+pub enum BoundedReadError {
+  Io(io::Error),
+  TooLarge(usize),
+}
+#[derive(Debug, Clone, Copy, Default)]
+pub struct SafeOpenOptions {
+  pub read: bool,
+  pub write: bool,
+  pub append: bool,
+  pub create: bool,
+  pub create_new: bool,
+  pub truncate: bool,
+  pub mode: Option<u32>,
+}
+impl SafeOpenOptions {
+  const EMPTY: Self = Self { read: false, write: false, append: false, create: false, create_new: false, truncate: false, mode: None };
+  pub const fn read_only() -> Self {
+    Self { read: true, ..Self::EMPTY }
+  }
+  pub const fn append_create() -> Self {
+    Self { append: true, create: true, ..Self::EMPTY }
+  }
+  pub const fn write_create_new() -> Self {
+    Self { write: true, create_new: true, ..Self::EMPTY }
+  }
+  pub const fn with_mode(mut self, mode: u32) -> Self {
+    self.mode = Some(mode);
+    self
+  }
+  pub fn to_cap_options(self, nofollow: bool) -> CapOpenOptions {
+    let mut o = CapOpenOptions::new();
+    o.read(self.read).write(self.write).append(self.append).create(!self.create_new && self.create).create_new(self.create_new).truncate(self.truncate);
+    #[cfg(unix)]
+    {
+      o.custom_flags(if nofollow { libc::O_NOFOLLOW | libc::O_NONBLOCK } else { libc::O_NONBLOCK });
+      if let Some(m) = self.mode {
+        o.mode(m & 0o7777);
+      }
+    }
+    #[cfg(windows)]
+    if nofollow {
+      o.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = nofollow;
+    o
+  }
+}
 
 fn invalid(msg: String) -> io::Error {
   io::Error::new(io::ErrorKind::InvalidInput, msg)
 }
-
 fn symlink_err(name: &OsStr) -> io::Error {
   invalid(format!("path {} must not be a symlink", Path::new(name).display()))
 }
-
-fn open_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: &mut CapOpenOptions, dir_only: bool, allow_dir: bool) -> io::Result<(File, std::fs::Metadata)> {
-  if !cfg!(any(unix, windows)) {
-    return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
-  }
-  let _ = (dir_only, allow_dir);
+fn is_eloop(e: &io::Error) -> bool {
   #[cfg(unix)]
-  opts.custom_flags(libc::O_NOFOLLOW | if dir_only { libc::O_DIRECTORY } else { libc::O_NONBLOCK });
-  #[cfg(windows)]
-  opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | if allow_dir { FILE_FLAG_BACKUP_SEMANTICS } else { 0 });
-  let f = dir
-    .open_with(name, opts)
-    .map_err(|e| {
-      #[cfg(unix)]
-      let is_loop = e.raw_os_error() == Some(libc::ELOOP);
-      #[cfg(not(unix))]
-      let is_loop = false;
-      if is_loop || (e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())) { symlink_err(name) } else { e }
-    })?
-    .into_std();
-  let meta = f.metadata()?;
-  if meta.file_type().is_symlink() {
-    return Err(symlink_err(name));
+  {
+    e.raw_os_error() == Some(libc::ELOOP)
   }
-  Ok((f, meta))
+  #[cfg(not(unix))]
+  {
+    let _ = e;
+    false
+  }
+}
+fn map_integrity_err(e: io::Error, name: &OsStr) -> io::Error {
+  if is_eloop(&e) {
+    symlink_err(name)
+  } else if e.kind() == io::ErrorKind::NotADirectory {
+    invalid(format!("not a directory: {}", Path::new(name).display()))
+  } else {
+    e
+  }
+}
+fn map_leaf_err(dir: &CapDir, name: &OsStr, e: io::Error, require_file: bool) -> io::Error {
+  if is_eloop(&e) || (e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink())) {
+    symlink_err(name)
+  } else if require_file && e.kind() != io::ErrorKind::InvalidInput && dir.symlink_metadata(name).is_ok_and(|m| !m.is_file()) {
+    invalid(format!("path {} is not a regular file", Path::new(name).display()))
+  } else {
+    e
+  }
 }
 
-fn open_dir_step(dir: &CapDir, name: &OsStr) -> io::Result<CapDir> {
-  let (f, meta) = open_nofollow_in_dir(dir, name, CapOpenOptions::new().read(true), true, true)?;
-  if !meta.is_dir() {
-    return Err(invalid(format!("not a directory: {}", Path::new(name).display())));
-  }
-  Ok(CapDir::from_std_file(f))
+pub fn open_ambient_dir(path: &Path) -> io::Result<CapDir> {
+  CapDir::open_ambient_dir(path, ambient_authority())
 }
-
-fn walk_dirs(mut cur: CapDir, steps: &[Option<&OsStr>], path: &Path, create: bool) -> io::Result<CapDir> {
-  for &step in steps {
-    let comp = step.ok_or_else(|| invalid(format!("parent traversal ('..') disallowed: {}", path.display())))?;
-    cur = match open_dir_step(&cur, comp) {
-      Ok(next) => next,
-      Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-        if let Err(ce) = cur.create_dir(comp)
-          && ce.kind() != io::ErrorKind::AlreadyExists
-        {
-          return Err(ce);
-        }
-        open_dir_step(&cur, comp)?
-      }
-      Err(e) => return Err(e),
-    };
-  }
-  Ok(cur)
+pub fn has_trailing_separator(path: &Path) -> bool {
+  let raw = path.as_os_str().as_encoded_bytes();
+  raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\"))
 }
-
-fn open_anchor<'a>(path: &'a Path, allow_temp_prefix: bool, empty_msg: &str) -> io::Result<(CapDir, Vec<Option<&'a OsStr>>)> {
+pub fn split_anchor_comps<'a>(path: &'a Path, allow_temp_prefix: bool, empty_msg: &str) -> io::Result<(PathBuf, Vec<&'a OsStr>)> {
   if path.as_os_str().is_empty() {
     return Err(invalid(empty_msg.into()));
   }
@@ -96,68 +129,147 @@ fn open_anchor<'a>(path: &'a Path, allow_temp_prefix: bool, empty_msg: &str) -> 
       }
     }
   }
-  let mut steps = Vec::new();
+  let mut comps = Vec::new();
   for c in rest.components() {
     match c {
       Component::Prefix(p) => base.push(p.as_os_str()),
       Component::RootDir => base.push(c.as_os_str()),
       Component::CurDir => {}
-      Component::Normal(s) => steps.push(Some(s)),
-      Component::ParentDir => steps.push(None),
+      Component::Normal(s) => comps.push(s),
+      Component::ParentDir => return Err(invalid(format!("parent traversal ('..') disallowed: {}", path.display()))),
     }
   }
   if base.as_os_str().is_empty() {
     base.push(".");
   }
-  Ok((CapDir::open_ambient_dir(&base, ambient_authority())?, steps))
+  Ok((base, comps))
 }
-
+pub fn open_dir_step(dir: &CapDir, name: &OsStr, for_hop: bool) -> io::Result<CapDir> {
+  #[cfg(unix)]
+  {
+    let mut opts = CapOpenOptions::new();
+    #[cfg(target_os = "linux")]
+    let flags = if for_hop { libc::O_PATH | libc::O_NOFOLLOW | libc::O_DIRECTORY } else { libc::O_NOFOLLOW | libc::O_DIRECTORY };
+    #[cfg(not(target_os = "linux"))]
+    let flags = libc::O_NOFOLLOW | libc::O_DIRECTORY;
+    opts.read(true).custom_flags(flags);
+    match dir.open_with(name, &opts) {
+      Ok(f) => Ok(CapDir::from_std_file(f.into_std())),
+      Err(e) if !for_hop && e.kind() != io::ErrorKind::NotFound && dir.symlink_metadata(name).is_ok_and(|m| m.file_type().is_symlink()) => Err(io::Error::from_raw_os_error(libc::ELOOP)),
+      Err(e) => Err(e),
+    }
+  }
+  #[cfg(windows)]
+  {
+    let _ = for_hop;
+    let mut opts = CapOpenOptions::new();
+    opts.read(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT);
+    let f = dir.open_with(name, &opts)?;
+    let m = f.metadata()?;
+    if m.file_type().is_symlink() {
+      return Err(invalid(format!("symlink directory rejected: {}", Path::new(name).display())));
+    }
+    if !m.is_dir() {
+      return Err(io::Error::new(io::ErrorKind::NotADirectory, format!("not a directory: {}", Path::new(name).display())));
+    }
+    Ok(CapDir::from_std_file(f.into_std()))
+  }
+  #[cfg(not(any(unix, windows)))]
+  {
+    let _ = (dir, name, for_hop);
+    Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"))
+  }
+}
+pub fn walk_dirs_nofollow(mut cur: CapDir, comps: &[&OsStr], create: Option<Option<u32>>) -> io::Result<CapDir> {
+  for &comp in comps {
+    cur = match open_dir_step(&cur, comp, false) {
+      Ok(next) => next,
+      Err(e) if e.kind() == io::ErrorKind::NotFound => {
+        let Some(mode_opt) = create else { return Err(e) };
+        #[cfg(unix)]
+        let res = {
+          use cap_std::fs::DirBuilderExt as _;
+          let mut b = cap_std::fs::DirBuilder::new();
+          if let Some(m) = mode_opt {
+            b.mode(m & 0o7777);
+          }
+          cur.create_dir_with(comp, &b)
+        };
+        #[cfg(not(unix))]
+        let res = {
+          let _ = mode_opt;
+          cur.create_dir(comp)
+        };
+        if let Err(ce) = res
+          && ce.kind() != io::ErrorKind::AlreadyExists
+        {
+          return Err(ce);
+        }
+        open_dir_step(&cur, comp, false)?
+      }
+      Err(e) => return Err(e),
+    };
+  }
+  Ok(cur)
+}
+pub fn open_leaf_nofollow_in_dir(dir: &CapDir, name: &OsStr, opts: SafeOpenOptions) -> io::Result<File> {
+  if !cfg!(any(unix, windows)) {
+    return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
+  }
+  let file = dir.open_with(name, &opts.to_cap_options(true))?.into_std();
+  let m = file.metadata()?;
+  if m.file_type().is_symlink() || !m.is_file() { Err(invalid(format!("path {} is not a regular file", Path::new(name).display()))) } else { Ok(file) }
+}
 /// Opens or creates a directory without following symlink components.
 pub fn create_dir_all_nofollow(path: &Path, allow_temp_prefix: bool) -> io::Result<CapDir> {
-  let (anchor, steps) = open_anchor(path, allow_temp_prefix, "directory path cannot be empty")?;
-  walk_dirs(anchor, &steps, path, true)
+  let (base, comps) = split_anchor_comps(path, allow_temp_prefix, "directory path cannot be empty")?;
+  walk_dirs_nofollow(open_ambient_dir(&base)?, &comps, Some(None)).map_err(|e| map_integrity_err(e, path.as_os_str()))
 }
-
 /// Opens a regular file inside a pinned [`CapDir`] with `O_NOFOLLOW | O_NONBLOCK` (Unix)
 /// or `FILE_FLAG_OPEN_REPARSE_POINT` (Windows).
 pub fn open_regular_file_in_dir(dir: &CapDir, name: &OsStr, append_create: bool) -> io::Result<File> {
-  let mut opts = CapOpenOptions::new();
-  if append_create {
-    opts.create(true).append(true);
-  } else {
-    opts.read(true);
-  }
-  let not_reg = || invalid(format!("path {} is not a regular file", Path::new(name).display()));
-  let (file, meta) = open_nofollow_in_dir(dir, name, &mut opts, false, false)
-    .map_err(|e| if e.kind() != io::ErrorKind::InvalidInput && dir.symlink_metadata(name).is_ok_and(|m| !m.is_file()) { not_reg() } else { e })?;
-  if !meta.is_file() {
-    return Err(not_reg());
-  }
-  Ok(file)
+  let opts = if append_create { SafeOpenOptions::append_create() } else { SafeOpenOptions::read_only() };
+  open_leaf_nofollow_in_dir(dir, name, opts).map_err(|e| map_leaf_err(dir, name, e, true))
 }
-
-pub fn has_trailing_separator(path: &Path) -> bool {
-  let raw = path.as_os_str().as_encoded_bytes();
-  raw.ends_with(b"/") || (cfg!(windows) && raw.ends_with(b"\\"))
-}
-
 /// Atomically opens a regular file or directory without following symlinks in any component.
 pub fn open_path_nofollow(path: &Path) -> io::Result<PathTarget> {
-  let (anchor, steps) = open_anchor(path, true, "path cannot be empty")?;
-  let Some((&last, parents)) = steps.split_last() else {
-    return Ok(PathTarget::Dir(anchor));
-  };
-  let parent_dir = walk_dirs(anchor, parents, path, false)?;
-  let leaf = last.ok_or_else(|| invalid(format!("parent traversal ('..') disallowed: {}", path.display())))?;
+  let (base, comps) = split_anchor_comps(path, true, "path cannot be empty")?;
+  let anchor = open_ambient_dir(&base)?;
+  let Some((&leaf, parents)) = comps.split_last() else { return Ok(PathTarget::Dir(anchor)) };
+  let parent_dir = walk_dirs_nofollow(anchor, parents, None).map_err(|e| map_integrity_err(e, path.as_os_str()))?;
   if has_trailing_separator(path) {
-    return Ok(PathTarget::Dir(open_dir_step(&parent_dir, leaf)?));
+    return Ok(PathTarget::Dir(open_dir_step(&parent_dir, leaf, false).map_err(|e| map_integrity_err(e, leaf))?));
   }
-  let (file, meta) = open_nofollow_in_dir(&parent_dir, leaf, CapOpenOptions::new().read(true), false, true)?;
-  if meta.is_file() {
+  if !cfg!(any(unix, windows)) {
+    return Err(io::Error::new(io::ErrorKind::Unsupported, "atomic symlink-safe open unsupported"));
+  }
+  #[cfg_attr(not(windows), allow(unused_mut))]
+  let mut opts = SafeOpenOptions::read_only().to_cap_options(true);
+  #[cfg(windows)]
+  opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+  let file = parent_dir.open_with(leaf, &opts).map_err(|e| map_leaf_err(&parent_dir, leaf, e, false))?.into_std();
+  let meta = file.metadata()?;
+  if meta.file_type().is_symlink() {
+    Err(symlink_err(leaf))
+  } else if meta.is_file() {
     Ok(PathTarget::File(file))
   } else if meta.is_dir() {
     Ok(PathTarget::Dir(CapDir::from_std_file(file)))
   } else {
     Err(io::Error::new(io::ErrorKind::InvalidData, format!("path {} is neither a regular file nor a directory", path.display())))
   }
+}
+/// Reads an open file into `buf` up to `max_bytes`, failing fast if metadata or read length exceeds `max_bytes`.
+pub fn read_bounded_file_into(file: File, max_bytes: usize, buf: &mut Vec<u8>) -> Result<(), BoundedReadError> {
+  let len = file.metadata().map_err(BoundedReadError::Io)?.len();
+  if len > max_bytes as u64 {
+    return Err(BoundedReadError::TooLarge(usize::try_from(len).unwrap_or(usize::MAX)));
+  }
+  buf.clear();
+  let want = usize::try_from(len).unwrap_or(max_bytes).min(max_bytes);
+  if buf.capacity() < want {
+    buf.reserve(want - buf.len());
+  }
+  file.take((max_bytes as u64).saturating_add(1)).read_to_end(buf).map_err(BoundedReadError::Io)?;
+  if buf.len() > max_bytes { Err(BoundedReadError::TooLarge(buf.len())) } else { Ok(()) }
 }
