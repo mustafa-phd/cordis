@@ -8,7 +8,6 @@ license.workspace = true
 repository.workspace = true
 
 [features]
-json = ["dep:serde_json"]
 server = ["dep:cordis-server", "cordis-server?/ssr", "dep:tokio"]
 
 [dependencies]
@@ -19,7 +18,6 @@ cordis-spec = { path = "../cordis-spec" }
 cordis-ssr = { path = "../cordis-ssr" }
 futures-util = { workspace = true }
 serde = { workspace = true, features = ["std"] }
-serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 serde_json = { workspace = true }
