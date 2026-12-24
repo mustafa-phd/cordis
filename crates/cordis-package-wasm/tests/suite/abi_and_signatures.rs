@@ -1180,4 +1180,76 @@ mod host_abi_and_ledger {
     assert!(cfg.as_bytes().is_empty(), "empty entries must serialize as &[], got {:?}", cfg.as_bytes());
     assert_eq!(cfg, WasmPluginConfig::empty());
   }
+
+  #[test]
+  fn http_stream_fixed_width_u32_wire_abi_roundtrip() {
+    use cordis_package_wasm::{HttpStreamChunkRequest, HttpStreamReadRequest, HttpStreamWriteResponse, decode_postcard, encode_postcard};
+
+    for max_bytes in [None, Some(0u32), Some(64u32), Some(65_536u32), Some(u32::MAX)] {
+      let read_req = HttpStreamReadRequest { stream_id: 42, max_bytes };
+      let bytes = encode_postcard(&read_req).unwrap();
+      let decoded: HttpStreamReadRequest = decode_postcard(&bytes).unwrap();
+      assert_eq!(decoded, read_req);
+
+      // HttpStreamChunkRequest is a type alias for HttpStreamReadRequest with identical u32 framing.
+      let chunk_req: HttpStreamChunkRequest = decode_postcard(&bytes).unwrap();
+      assert_eq!(chunk_req.stream_id, 42);
+      assert_eq!(chunk_req.max_bytes, max_bytes);
+    }
+
+    // Verify exact fixed-width u32 LEB128 wire bytes for u32::MAX (5 varint bytes).
+    let max_read = HttpStreamReadRequest { stream_id: 1, max_bytes: Some(u32::MAX) };
+    assert_eq!(encode_postcard(&max_read).unwrap(), vec![0x01, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+
+    for written in [0u32, 1u32, 4_096u32, u32::MAX] {
+      let resp = HttpStreamWriteResponse { written };
+      let bytes = encode_postcard(&resp).unwrap();
+      let decoded: HttpStreamWriteResponse = decode_postcard(&bytes).unwrap();
+      assert_eq!(decoded, resp);
+    }
+    assert_eq!(encode_postcard(&HttpStreamWriteResponse { written: u32::MAX }).unwrap(), vec![0xFF, 0xFF, 0xFF, 0xFF, 0x0F]);
+  }
+
+  #[test]
+  fn log_level_trace_and_log_entry_builders_wire_roundtrip() {
+    use cordis_package_wasm::wire::services::logger::{LogEntry, LogLevel};
+    use cordis_package_wasm::{decode_postcard, encode_postcard};
+
+    // Discriminant stability: 0=Error, 1=Warn, 2=Info, 3=Debug, 4=Trace.
+    for (idx, level) in [(0u8, LogLevel::Error), (1, LogLevel::Warn), (2, LogLevel::Info), (3, LogLevel::Debug), (4, LogLevel::Trace)] {
+      assert_eq!(level as u8, idx);
+      let bytes = encode_postcard(&level).unwrap();
+      assert_eq!(bytes, vec![idx]);
+      assert_eq!(decode_postcard::<LogLevel>(&bytes).unwrap(), level);
+    }
+    assert!(LogLevel::Error < LogLevel::Warn);
+    assert!(LogLevel::Warn < LogLevel::Info);
+    assert!(LogLevel::Info < LogLevel::Debug);
+    assert!(LogLevel::Debug < LogLevel::Trace);
+
+    let entries = [
+      LogEntry::new(LogLevel::Info, "mod::a", "custom"),
+      LogEntry::error("mod::err", "boom").field("code", "500"),
+      LogEntry::warn("mod::warn", "slow").fields([("ms", "120"), ("path", "/api")]),
+      LogEntry::info("mod::info", "started"),
+      LogEntry::debug("mod::dbg", "detail").field("step", "2"),
+      LogEntry::trace("mod::trace", "verbose").field("k1", "v1").fields([("k2", "v2"), ("k3", "v3")]),
+    ];
+
+    assert_eq!(entries[0], LogEntry { level: LogLevel::Info, target: "mod::a".into(), message: "custom".into(), fields: Vec::new() });
+    assert_eq!(entries[1].level, LogLevel::Error);
+    assert_eq!(entries[1].fields, vec![("code".to_owned(), "500".to_owned())]);
+    assert_eq!(entries[2].level, LogLevel::Warn);
+    assert_eq!(entries[2].fields, vec![("ms".to_owned(), "120".to_owned()), ("path".to_owned(), "/api".to_owned())]);
+    assert_eq!(entries[3].level, LogLevel::Info);
+    assert_eq!(entries[4].level, LogLevel::Debug);
+    assert_eq!(entries[5].level, LogLevel::Trace);
+    assert_eq!(entries[5].fields, vec![("k1".to_owned(), "v1".to_owned()), ("k2".to_owned(), "v2".to_owned()), ("k3".to_owned(), "v3".to_owned())]);
+
+    for entry in &entries {
+      let bytes = encode_postcard(entry).unwrap();
+      let decoded: LogEntry = decode_postcard(&bytes).unwrap();
+      assert_eq!(&decoded, entry);
+    }
+  }
 }

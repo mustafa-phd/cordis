@@ -912,7 +912,7 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
     KvDeleteRequest, KvDeleteResponse, KvExistsRequest, KvExistsResponse, KvGetRequest, KvGetResponse, KvIncrementRequest, KvIncrementResponse, KvListKeysPrefixRequest, KvListKeysRequest,
     KvListKeysResponse, KvSetRequest, KvSetWithTtlRequest,
   };
-  use cordis_package_wasm::wire::services::logger::{LogEntry, LogLevel};
+  use cordis_package_wasm::wire::services::logger::LogEntry;
   use cordis_package_wasm::wire::services::server::{RegisterRouteRequest, RegisterRouteResponse, UnregisterRouteRequest, UnregisterRouteResponse};
   use cordis_package_wasm::wire::services::ssr::{
     FragmentBody, HeadElement, RegisterHeadHookRequest, RegisterHeadHookResponse, RegisterSlotProviderRequest, RegisterSlotProviderResponse, RenderFragmentRequest, RenderFragmentResponse,
@@ -1016,7 +1016,7 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
           "stream_write" => {
             let req: HttpStreamWriteRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
             assert_eq!(req.stream_id, 202);
-            encode_postcard(&HttpStreamWriteResponse { written: req.chunk.len() }).map_err(|e| e.to_string())
+            encode_postcard(&HttpStreamWriteResponse { written: u32::try_from(req.chunk.len()).unwrap() }).map_err(|e| e.to_string())
           }
           "stream_finish" => {
             let req: HttpStreamFinishRequest = decode_postcard(&payload).map_err(|e| e.to_string())?;
@@ -1109,6 +1109,8 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
     .unwrap();
 
   // 4. logger service
+  let logger_entries: Arc<Mutex<Vec<LogEntry>>> = Arc::new(Mutex::new(Vec::new()));
+  let logger_entries_cb = Arc::clone(&logger_entries);
   let logger_log = Arc::clone(&calls_log);
   ctx
     .provide_named(
@@ -1117,8 +1119,7 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
         logger_log.lock().unwrap().push((SERVICE_LOGGER.to_owned(), method.to_owned()));
         assert_eq!(method, "log");
         let entry: LogEntry = decode_postcard(&payload).map_err(|e| e.to_string())?;
-        assert_eq!(entry.level, LogLevel::Info);
-        assert_eq!(entry.message, "sdk-rpc");
+        logger_entries_cb.lock().unwrap().push(entry);
         Ok(Vec::new())
       })),
     )
@@ -1327,9 +1328,11 @@ async fn sdk_rpc_all_nine_services_on_raw_emit_and_dispose_e2e() {
   assert_eq!(fiber.settle().await, FiberSnapshot::Active);
   let handle = obs.latest_handle().unwrap();
 
-  // Execute all 45 typed SDK RPC wrappers across all 9 services over Wasmtime.
+  // Execute all 46 typed SDK RPC wrappers across all 9 services over Wasmtime.
   let verified_count: u32 = handle.call_service_typed("sdk_rpc", "exercise_all_sdk_rpc", &()).await.unwrap();
-  assert_eq!(verified_count, 45);
+  assert_eq!(verified_count, 46);
+  let captured_logger_entries = logger_entries.lock().unwrap().clone();
+  assert_eq!(captured_logger_entries, vec![LogEntry::info("e2e", "sdk-rpc").field("k", "v"), LogEntry::trace("e2e", "sdk-rpc-trace").field("k1", "v1").fields([("k2", "v2")])]);
   let recorded = calls_log.lock().unwrap().clone();
   for expected in [
     (SERVICE_FS, "mkdir"),

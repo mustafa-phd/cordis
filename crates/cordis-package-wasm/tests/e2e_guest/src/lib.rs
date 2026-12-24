@@ -153,7 +153,7 @@ fn ensure(cond: bool, msg: &str) -> Result<(), String> {
 fn exercise_all_sdk_rpc() -> Result<u32, String> {
   use cordis_package_sdk::fs::EntryType;
   use cordis_package_sdk::http::{HttpRequest, HttpStreamOpenRequest, HttpStreamRequestOpenRequest};
-  use cordis_package_sdk::logger::{LogEntry, LogLevel};
+  use cordis_package_sdk::logger::LogEntry;
   use cordis_package_sdk::ssr::{FragmentBody, HeadElement, RenderFragmentRequest, RenderTemplateRequest, SlotProviderSource};
   use cordis_package_sdk::timer::{ConflictPolicy, NamedTimerKind, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest};
 
@@ -237,8 +237,10 @@ fn exercise_all_sdk_rpc() -> Result<u32, String> {
   ensure(rpc::timer::cancel_named("nightly")?, "timer.cancel_named mismatch")?;
   calls += 1;
 
-  // 4. logger (1)
-  rpc::logger::log(&LogEntry { level: LogLevel::Info, target: "e2e".into(), message: "sdk-rpc".into(), fields: vec![("k".into(), "v".into())] })?;
+  // 4. logger (2)
+  rpc::logger::log(&LogEntry::info("e2e", "sdk-rpc").field("k", "v"))?;
+  calls += 1;
+  rpc::logger::log(&LogEntry::trace("e2e", "sdk-rpc-trace").field("k1", "v1").fields([("k2", "v2")]))?;
   calls += 1;
 
   // 5. env (2)
