@@ -11,10 +11,10 @@ use serde::{Deserialize, Serialize};
 pub const CORDIS_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 macro_rules! impl_err {
-    ($t:ty, |$s:ident, $f:ident| $b:expr) => {
-        impl fmt::Display for $t { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } }
-        impl std::error::Error for $t {}
-    };
+  ($t:ty, |$s:ident, $f:ident| $b:expr) => {
+    impl fmt::Display for $t { fn fmt(&$s, $f: &mut fmt::Formatter<'_>) -> fmt::Result { $b } }
+    impl std::error::Error for $t {}
+  };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -43,31 +43,23 @@ fn syn(cmd: &str, msg: impl Into<String>) -> CliError {
 }
 
 macro_rules! str_enum {
-    ($(#[$a:meta])* pub enum $n:ident { $($(#[$va:meta])* $v:ident => $s:literal $(| $al:literal)*),* $(,)? } err: $em:literal) => {
-        $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
-        impl $n {
-            pub fn parse(raw: &str) -> Result<Self, String> {
-                match raw.trim().to_ascii_lowercase().as_str() {
-                    $($s $(| $al)* => Ok(Self::$v),)*
-                    o => Err(format!("{} \"{o}\"", $em)),
-                }
-            }
-            pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
-        }
-        impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
-    };
+  ($(#[$a:meta])* pub enum $n:ident { $($(#[$va:meta])* $v:ident => $s:literal $(| $al:literal)*),* $(,)? } err: $em:literal) => {
+    $(#[$a])* pub enum $n { $($(#[$va])* $v),* }
+    impl $n {
+      pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() { $($s $(| $al)* => Ok(Self::$v),)* o => Err(format!("{} \"{o}\"", $em)) }
+      }
+      pub const fn as_str(self) -> &'static str { match self { $(Self::$v => $s),* } }
+    }
+    impl fmt::Display for $n { fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result { f.write_str(self.as_str()) } }
+  };
 }
 
 str_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-    #[serde(rename_all = "lowercase")]
-    pub enum Shell {
-        Bash => "bash",
-        Zsh => "zsh",
-        Fish => "fish",
-        PowerShell => "powershell" | "pwsh" | "ps1",
-    }
-    err: "unsupported shell"
+  #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+  #[serde(rename_all = "lowercase")]
+  pub enum Shell { Bash => "bash", Zsh => "zsh", Fish => "fish", PowerShell => "powershell" | "pwsh" | "ps1" }
+  err: "unsupported shell"
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,23 +87,15 @@ pub struct CmdSpec {
 }
 
 macro_rules! opt {
-  (b $l:literal, $s:expr, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Bool, desc: $d, values: &[] }
-  };
-  (v $l:literal, $s:expr, $m:literal, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[] }
-  };
-  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[$($val),*] }
-  };
-  (m $l:literal, $s:expr, $m:literal, $d:literal) => {
-    OptSpec { long: $l, short: $s, kind: OptKind::Multi($m), desc: $d, values: &[] }
-  };
+  (b $l:literal, $s:expr, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Bool, desc: $d, values: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[] } };
+  (v $l:literal, $s:expr, $m:literal, $d:literal, [$($val:literal),* $(,)?]) => { OptSpec { long: $l, short: $s, kind: OptKind::Value($m), desc: $d, values: &[$($val),*] } };
+  (m $l:literal, $s:expr, $m:literal, $d:literal) => { OptSpec { long: $l, short: $s, kind: OptKind::Multi($m), desc: $d, values: &[] } };
 }
 macro_rules! cmd_table {
-    ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : [$($o:expr),* $(,)?];)*) => {
-        &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: &[$($o),*] }),*]
-    };
+  ($($n:literal [$($a:literal),*] $(($($sc:literal),*))? $u:literal => $d:literal : $opts:expr;)*) => {
+    &[$(CmdSpec { name: $n, aliases: &[$($a),*], subcommands: &[$($($sc),*)?], usage: $u, desc: $d, options: $opts }),*]
+  };
 }
 
 const H: OptSpec = opt!(b "help", Some('h'), "Show help");
@@ -154,62 +138,45 @@ const SCAF_O: &[OptSpec] = &[
 ];
 
 pub const CMD_SPECS: &[CmdSpec] = cmd_table! {
-    "" [] "cordis [-C <dir>] <command> [options]" => "Cordis CLI" : [ROOT_O[0], ROOT_O[1], H];
-    "help" ["h"] "cordis help [command]" => "Display command help" : [H];
-    "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
-    "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : [SCAF_O[0], SCAF_O[1], SCAF_O[2], SCAF_O[3], SCAF_O[4], SCAF_O[5], H];
-    "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : [
-        opt!(b "daemon", None, "Enable daemon supervision"),
-        opt!(b "watch", Some('w'), "Watch for hot reload"),
-        opt!(b "in-process", None, "Run in-process"),
-        opt!(v "log-file", None, "path", "Log file path"),
-        opt!(v "log-rotate", None, "spec", "Log rotation policy"),
-        opt!(v "log-max-files", None, "n", "Max rotated log files"),
-        LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
-    ];
-    "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : [
-        opt!(v "debounce", None, "ms", "Watch debounce window"),
-        opt!(v "hmr-port", None, "port", "Dev HMR port"),
-        opt!(b "no-hmr", None, "Disable HMR server"),
-        opt!(b "skip-build", None, "Skip initial plugin builds"),
-        PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
-    ];
-    "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : [PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H];
-    "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : [LL, MD, EF, NE, CF, JS, GR, H];
-    "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : [WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
-    "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : [
-        opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"]),
-        opt!(v "key", None, "path", "Inspect dot-separated key"),
-        opt!(b "origins", None, "Show key origins"),
-        opt!(v "diff", None, "mode", "Diff against mode"),
-        opt!(b "reveal", None, "Reveal redacted secrets"),
-        MD, EF, NE, EP, NEP, CF, H
-    ];
-    "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : [WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
-    "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : [
-        opt!(v "out-secret", Some('s'), "path", "Secret key output"),
-        opt!(v "out-public", Some('p'), "path", "Public key output"),
-        opt!(b "force", Some('f'), "Overwrite existing keys"),
-        H
-    ];
-    "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : [KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
-    "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : [KEY, OUT, H];
-    "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : [opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, H];
-    "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : [
-        opt!(v "sig", None, "path", "Detached signature path"),
-        TK,
-        opt!(v "plugin-name", None, "name", "Expected plugin name"),
-        H
-    ];
-    "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : [opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
-    "schema" [] "cordis schema [options]" => "Export config JSON Schema" : [
-        opt!(v "service", None, "name", "Built-in service or wasm-manifest", ["server", "http", "env", "template", "wasm-manifest"]),
-        opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"),
-        OUT,
-        H
-    ];
-    "manifest" [] ("compile", "inspect", "validate") "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : [OUT, JS, H];
-    "completions" ["completion"] ("bash", "zsh", "fish", "powershell") "cordis completions <shell>" => "Generate shell completions" : [H];
+  "" [] "cordis [-C <dir>] <command> [options]" => "Cordis CLI" : ROOT_O;
+  "help" ["h"] "cordis help [command]" => "Display command help" : &[H];
+  "init" [] "cordis init [dir] [options]" => "Initialize a Cordis project" : SCAF_O;
+  "new" ["create"] "cordis new [name] [options]" => "Create a new Cordis project" : SCAF_O;
+  "run" ["start"] "cordis run [config] [options]" => "Start a Cordis application" : &[
+    opt!(b "daemon", None, "Enable daemon supervision"), opt!(b "watch", Some('w'), "Watch for hot reload"), opt!(b "in-process", None, "Run in-process"),
+    opt!(v "log-file", None, "path", "Log file path"), opt!(v "log-rotate", None, "spec", "Log rotation policy"), opt!(v "log-max-files", None, "n", "Max rotated log files"),
+    LO, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+  ];
+  "dev" [] "cordis dev [config] [options]" => "Build, watch, and run in dev mode" : &[
+    opt!(v "debounce", None, "ms", "Watch debounce window"), opt!(v "hmr-port", None, "port", "Dev HMR port"),
+    opt!(b "no-hmr", None, "Disable HMR server"), opt!(b "skip-build", None, "Skip initial plugin builds"),
+    PL, LO, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, LL, LF, WP, WS, WM, WI, EA, TK, UW, LH, H
+  ];
+  "build" [] "cordis build [config] [options]" => "Build configured WASM plugins" : &[PL, TG, WD, RL, JB, SK, MD, EF, NE, EP, NEP, CF, JS, H];
+  "info" [] "cordis info [config] [options]" => "Show runtime and config summary" : &[LL, MD, EF, NE, CF, JS, GR, H];
+  "check" ["validate"] "cordis check [config] [options]" => "Validate config & policies" : &[WS, MD, EF, NE, EP, NEP, CF, JS, GR, H];
+  "config" [] "cordis config [config] [options]" => "Inspect resolved configuration" : &[
+    opt!(v "format", None, "fmt", "Output format (yaml, json, postcard)", ["yaml", "json", "postcard"]),
+    opt!(v "key", None, "path", "Inspect dot-separated key"), opt!(b "origins", None, "Show key origins"),
+    opt!(v "diff", None, "mode", "Diff against mode"), opt!(b "reveal", None, "Reveal redacted secrets"), MD, EF, NE, EP, NEP, CF, H
+  ];
+  "doctor" [] "cordis doctor [config] [options]" => "Run env & integrity diagnostics" : &[WS, TK, UW, MD, EF, NE, EP, NEP, CF, JS, H];
+  "keygen" [] "cordis keygen [options]" => "Generate ML-DSA-65 signing keypair" : &[
+    opt!(v "out-secret", Some('s'), "path", "Secret key output"), opt!(v "out-public", Some('p'), "path", "Public key output"), opt!(b "force", Some('f'), "Overwrite existing keys"), H
+  ];
+  "sign-wasm" [] "cordis sign-wasm <wasm> --key <sk>" => "Sign a WASM component" : &[KEY, OUT, opt!(v "plugin-name", None, "name", "Plugin name override"), H];
+  "sign-ledger" [] "cordis sign-ledger <ledger> --key <sk>" => "Sign an integrity ledger" : &[KEY, OUT, H];
+  "verify-ledger" [] "cordis verify-ledger <ledger> [options]" => "Verify integrity ledger & checkpoint" : &[opt!(v "sig", None, "path", "Detached checkpoint signature path"), TK, H];
+  "verify-wasm" [] "cordis verify-wasm <wasm> [options]" => "Verify WASM signature" : &[
+    opt!(v "sig", None, "path", "Detached signature path"), TK, opt!(v "plugin-name", None, "name", "Expected plugin name"), H
+  ];
+  "wit" [] ("export") "cordis wit [export] [options]" => "Export plugin WIT contract" : &[opt!(v "version", Some('v'), "ver", "WIT contract version"), OUT, H];
+  "schema" [] "cordis schema [options]" => "Export config JSON Schema" : &[
+    opt!(v "service", None, "name", "Built-in service or wasm-manifest", ["server", "http", "env", "template", "wasm-manifest"]),
+    opt!(v "schema", None, "path", "Custom plugin SchemaType JSON file"), OUT, H
+  ];
+  "manifest" [] ("compile", "inspect", "validate") "cordis manifest <compile|inspect|validate> <path>" => "Manage manifests" : &[OUT, JS, H];
+  "completions" ["completion"] ("bash", "zsh", "fish", "powershell") "cordis completions <shell>" => "Generate shell completions" : &[H];
 };
 
 pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
@@ -217,10 +184,8 @@ pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
     let mut map = HashMap::with_capacity(CMD_SPECS.len() * 2);
     for spec in CMD_SPECS {
       map.entry(spec.name).or_insert(spec);
-      for &alias in spec.aliases {
-        if !alias.is_empty() {
-          map.entry(alias).or_insert(spec);
-        }
+      for &alias in spec.aliases.iter().filter(|a| !a.is_empty()) {
+        map.entry(alias).or_insert(spec);
       }
     }
     map
@@ -228,8 +193,7 @@ pub fn find_command(name: &str) -> Option<&'static CmdSpec> {
   CMD_INDEX.get(name).copied()
 }
 
-/// Walks `start_dir.ancestors()` checking `cordis.yml` before `cordis.yaml`
-/// (regular files only), falling back to `"./cordis.yml"`.
+/// Walks `start_dir.ancestors()` checking `cordis.yml` before `cordis.yaml` (regular files only), falling back to `"./cordis.yml"`.
 #[cfg(not(target_arch = "wasm32"))]
 pub fn discover_config_path(start_dir: &std::path::Path) -> String {
   for dir in start_dir.ancestors() {
@@ -340,28 +304,20 @@ pub fn format_error(cmd: &str, msg: &str) -> String {
 fn opt_flags(os: &[OptSpec]) -> String {
   os.iter().flat_map(|o| o.short.map(|c| format!("-{c}")).into_iter().chain(std::iter::once(format!("--{}", o.long)))).collect::<Vec<_>>().join(" ")
 }
-
 fn cmd_names(sp: &CmdSpec) -> Vec<&'static str> {
   std::iter::once(sp.name).chain(sp.aliases.iter().copied()).collect()
 }
-
 fn fish_opt(b: &mut String, cond: &str, o: &OptSpec) {
   let sh = o.short.map_or_else(String::new, |c| format!(" -s {c}"));
   let vals = if o.values.is_empty() { String::new() } else { format!(" -x -a '{}'", o.values.join(" ")) };
   let _ = writeln!(b, "complete -c cordis -n \"{cond}\"{sh} -l {}{vals} -d '{}'", o.long, o.desc.replace('\'', ""));
 }
-
 fn zsh_opt(o: &OptSpec) -> String {
   let d = o.desc.replace('\'', "").replace('[', "\\[").replace(']', "\\]");
   let vsuf = match o.kind {
     OptKind::Bool => String::new(),
-    OptKind::Value(m) | OptKind::Multi(m) => {
-      if o.values.is_empty() {
-        format!(":{m}:")
-      } else {
-        format!(":{m}:({})", o.values.join(" "))
-      }
-    }
+    OptKind::Value(m) | OptKind::Multi(m) if o.values.is_empty() => format!(":{m}:"),
+    OptKind::Value(m) | OptKind::Multi(m) => format!(":{m}:({})", o.values.join(" ")),
   };
   match o.short {
     Some(c) => format!("'(-{c} --{}){{-{c},--{}}}[{d}]{vsuf}'", o.long, o.long),
@@ -486,7 +442,6 @@ mod runtime_actions {
   use crate::runtime::diagnostics::{DEFAULT_WIT_VERSION, resolve_wit_contract};
   use cordis_logger::OutputFormat;
   use cordis_package_wasm::WasmResourceProfile;
-  use std::collections::HashMap;
 
   #[derive(Debug, Default)]
   struct Parsed {
@@ -514,43 +469,42 @@ mod runtime_actions {
       self.pos.get(i).cloned().ok_or_else(|| syn(c, m))
     }
     fn env(&self, c: &str) -> Result<EnvLoadOptions, CliError> {
-      let no_prefix = self.fl("no-env-prefix");
-      let raw_prefix = self.opt("env-prefix").map(str::trim);
+      let (no_prefix, raw_prefix) = (self.fl("no-env-prefix"), self.opt("env-prefix").map(str::trim));
       if no_prefix && raw_prefix.is_some_and(|s| !s.is_empty()) {
         return Err(syn(c, "cannot use `--env-prefix` and `--no-env-prefix` together"));
       }
-      let env_prefix = if no_prefix {
-        None
-      } else if let Some(p) = raw_prefix {
-        (!p.is_empty()).then(|| p.to_owned())
-      } else {
-        Some(DEFAULT_ENV_PREFIX.to_owned())
-      };
+      let env_prefix = if no_prefix { None } else { raw_prefix.map_or_else(|| Some(DEFAULT_ENV_PREFIX.to_owned()), |p| (!p.is_empty()).then(|| p.to_owned())) };
       Ok(EnvLoadOptions { mode: self.sopt("mode"), env_files: self.list("env-file"), no_env: self.fl("no-env"), env_prefix })
     }
     fn config_overrides(&self, c: &str) -> Result<Vec<(String, String)>, CliError> {
-      let mut out = Vec::new();
-      for raw in self.list("config") {
-        let Some((k, v)) = raw.split_once('=') else {
-          return Err(syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")));
-        };
-        let key = k.trim();
-        if key.is_empty() {
-          return Err(syn(c, format!("invalid `--config` override `{raw}`: key cannot be empty")));
-        }
-        out.push((key.to_owned(), v.to_owned()));
-      }
-      Ok(out)
+      self
+        .vals
+        .get("config")
+        .into_iter()
+        .flatten()
+        .map(|raw| {
+          let (k, v) = raw.split_once('=').ok_or_else(|| syn(c, format!("invalid `--config` override `{raw}`: expected `KEY=VALUE`")))?;
+          let key = k.trim();
+          if key.is_empty() {
+            return Err(syn(c, format!("invalid `--config` override `{raw}`: key cannot be empty")));
+          }
+          Ok((key.to_owned(), v.to_owned()))
+        })
+        .collect()
     }
     fn build_opts(&self, c: &str) -> Result<BuildRunOptions, CliError> {
-      let world = self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?;
-      let jobs = self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?;
-      Ok(BuildRunOptions { target: self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET).into(), world, release: self.fl("release"), jobs, sign_key: self.sopt("sign-key") })
+      Ok(BuildRunOptions {
+        target: self.opt("target").unwrap_or(DEFAULT_WASM_BUILD_TARGET).into(),
+        world: self.opt("world").map(|w| validate_wit_world(w).map(str::to_string).map_err(|e| syn(c, e))).transpose()?,
+        release: self.fl("release"),
+        jobs: self.opt("jobs").map(|j| posint(c, "jobs", j)).transpose()?,
+        sign_key: self.sopt("sign-key"),
+      })
     }
     fn wasm(&self, c: &str, mut base: Vec<String>) -> Result<Vec<String>, CliError> {
-      for w in self.list("wasm") {
-        validate_wasm_plugin_path(&w).map_err(|e| syn(c, e.to_string()))?;
-        base.push(w);
+      for w in self.vals.get("wasm").into_iter().flatten() {
+        validate_wasm_plugin_path(w).map_err(|e| syn(c, e.to_string()))?;
+        base.push(w.clone());
       }
       Ok(base)
     }
@@ -568,14 +522,12 @@ mod runtime_actions {
     by_long: HashMap<&'static str, &'static OptSpec>,
     by_short: HashMap<char, &'static OptSpec>,
   }
-
   fn opt_index_for(spec: &'static CmdSpec) -> &'static CmdOptIndex {
     static OPT_INDICES: LazyLock<HashMap<&'static str, CmdOptIndex>> = LazyLock::new(|| {
       CMD_SPECS
         .iter()
         .map(|s| {
-          let mut by_long = HashMap::with_capacity(s.options.len());
-          let mut by_short = HashMap::with_capacity(s.options.len());
+          let (mut by_long, mut by_short) = (HashMap::with_capacity(s.options.len()), HashMap::with_capacity(s.options.len()));
           for o in s.options {
             by_long.entry(o.long).or_insert(o);
             if let Some(ch) = o.short {
@@ -613,7 +565,9 @@ mod runtime_actions {
         (o, inl, format!("--{name}"))
       } else {
         let mut chs = tok[1..].chars();
-        let ch = chs.next().unwrap();
+        let Some(ch) = chs.next() else {
+          return Err(syn(spec.name, format!("unknown option `{tok}`")));
+        };
         let &o = idx.by_short.get(&ch).ok_or_else(|| syn(spec.name, format!("unknown option `-{ch}`")))?;
         let tail: String = chs.collect();
         if matches!(o.kind, OptKind::Bool) {
@@ -654,16 +608,8 @@ mod runtime_actions {
     Ok(p)
   }
 
-  str_enum! {
-      #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-      pub enum GraphFormat { Dot => "dot" | "graphviz", Mermaid => "mermaid" | "mmd", Postcard => "postcard" }
-      err: "unsupported graph format"
-  }
-  str_enum! {
-      #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-      pub enum ConfigFormat { #[default] Yaml => "yaml" | "yml", Json => "json", Postcard => "postcard" }
-      err: "unsupported config format"
-  }
+  str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq)] pub enum GraphFormat { Dot => "dot" | "graphviz", Mermaid => "mermaid" | "mmd", Postcard => "postcard" } err: "unsupported graph format" }
+  str_enum! { #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)] pub enum ConfigFormat { #[default] Yaml => "yaml" | "yml", Json => "json", Postcard => "postcard" } err: "unsupported config format" }
 
   macro_rules! define_opts {
     ($($(#[$meta:meta])* pub struct $name:ident { $($f:ident : $t:ty),* $(,)? })*) => {
@@ -674,21 +620,12 @@ mod runtime_actions {
   define_opts! {
     #[derive(Eq)] pub struct ScaffoldActionOptions { target: Option<String>, template: Option<String>, yes: bool, force: bool, ignore_existing: bool, git: bool, dry_run: bool }
     pub struct RunOptions { config: WorkerConfig, in_process: bool, env: EnvLoadOptions }
-    pub struct DevOptions {
-      config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64,
-      hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions
-    }
+    pub struct DevOptions { config: WorkerConfig, build: BuildRunOptions, plugins: Vec<String>, skip_build: bool, debounce_ms: u64, hmr_port: u16, hmr_port_explicit: bool, no_hmr: bool, env: EnvLoadOptions }
     #[derive(Eq)] pub struct BuildOptions { path: String, build: BuildRunOptions, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, plugins: Vec<String>, json: bool }
     #[derive(Eq)] pub struct InfoOptions { config_path: String, log_level: Option<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
     #[derive(Eq)] pub struct CheckOptions { path: String, extra_plugins: Vec<String>, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool, graph: Option<GraphFormat> }
-    #[derive(Eq)] pub struct ConfigOptions {
-      path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat,
-      key: Option<String>, origins: bool, diff: Option<String>, reveal: bool
-    }
-    #[derive(Eq)] pub struct DoctorOptions {
-      path: String, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool,
-      env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool
-    }
+    #[derive(Eq)] pub struct ConfigOptions { path: String, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, format: ConfigFormat, key: Option<String>, origins: bool, diff: Option<String>, reveal: bool }
+    #[derive(Eq)] pub struct DoctorOptions { path: String, extra_plugins: Vec<String>, trust_keys: Vec<String>, allow_unsigned_wasm: bool, env: EnvLoadOptions, config_overrides: Vec<(String, String)>, json: bool }
     #[derive(Eq)] pub struct KeygenOptions { out_secret: String, out_public: String, force: bool }
     #[derive(Eq)] pub struct SignWasmOptions { wasm_path: String, secret_key_path: String, out_path: Option<String>, plugin_name: Option<String> }
     #[derive(Eq)] pub struct SignLedgerOptions { ledger_path: String, secret_key_path: String, out_path: Option<String> }
@@ -837,8 +774,15 @@ mod runtime_actions {
         if force && ignore_existing {
           return Err(syn(c, "cannot use `--force` and `--ignore-existing` together"));
         }
-        let target = p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into()));
-        let o = ScaffoldActionOptions { target, template: p.sopt("template"), yes: p.fl("yes"), force, ignore_existing, git: p.fl("git"), dry_run: p.fl("dry-run") };
+        let o = ScaffoldActionOptions {
+          target: p.pos.first().cloned().or_else(|| (c == "init").then(|| ".".into())),
+          template: p.sopt("template"),
+          yes: p.fl("yes"),
+          force,
+          ignore_existing,
+          git: p.fl("git"),
+          dry_run: p.fl("dry-run"),
+        };
         Ok(if c == "init" { CliAction::Init(o) } else { CliAction::New(o) })
       }
       "run" => {
@@ -851,7 +795,6 @@ mod runtime_actions {
         (config.watch, config.env) = (true, env.clone());
         let debounce_ms = p.opt("debounce").map_or(Ok(DEFAULT_DEV_DEBOUNCE_MS), |v| v.parse().map_err(|_| syn(c, format!("invalid debounce `{v}`"))))?;
         let hmr_port_opt = p.opt("hmr-port");
-        let hmr_port_explicit = hmr_port_opt.is_some();
         let hmr_port = hmr_port_opt.map_or(Ok(DEFAULT_DEV_HMR_PORT), |v| v.parse().map_err(|_| syn(c, format!("invalid hmr-port `{v}`"))))?;
         Ok(CliAction::Dev(Box::new(DevOptions {
           config,
@@ -860,7 +803,7 @@ mod runtime_actions {
           skip_build: p.fl("skip-build"),
           debounce_ms,
           hmr_port,
-          hmr_port_explicit,
+          hmr_port_explicit: hmr_port_opt.is_some(),
           no_hmr: p.fl("no-hmr"),
           env,
         })))
@@ -941,13 +884,12 @@ mod runtime_actions {
       }
       "manifest" => {
         let (sub, mp, json) = (p.req(c, 0, "missing subcommand (`compile`, `inspect`, or `validate`)")?, p.req(c, 1, "missing required <path>")?, p.fl("json"));
-        let a = match sub.as_str() {
+        Ok(CliAction::Manifest(match sub.as_str() {
           "compile" => ManifestAction::Compile { input_path: mp, out_path: p.sopt("out") },
           "inspect" => ManifestAction::Inspect { path: mp, json },
           "validate" => ManifestAction::Validate { path: mp, json },
           o => return Err(syn(c, format!("unknown manifest subcommand `{o}`"))),
-        };
-        Ok(CliAction::Manifest(a))
+        }))
       }
       "completions" => Ok(CliAction::Completions(Shell::parse(&p.req(c, 0, "missing shell (expected: bash, zsh, fish, powershell)")?).map_err(|e| syn(c, e))?)),
       _ => Ok(CliAction::None),
@@ -970,7 +912,6 @@ pub mod scaffold {
     pub path: &'static str,
     pub contents: &'static str,
   }
-
   const fn tf(path: &'static str, contents: &'static str) -> TemplateFile {
     TemplateFile { path, contents }
   }
@@ -986,43 +927,34 @@ pub mod scaffold {
       tf($p, include_str!(concat!("../templates/", $s)))
     };
   }
-
   macro_rules! define_templates {
     ($( $v:ident, $n:literal, $d:expr, [ $($files:expr),+ ] );+ $(;)?) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-        pub enum BuiltinTemplate { $($v),+ }
-        pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[$(BuiltinTemplate::$v),+];
-        const META: &[(&str, &str, &[TemplateFile])] = &[$(($n, $d, &[$($files),+])),+];
-        impl BuiltinTemplate {
-            pub fn from_name(n: &str) -> Option<Self> { match n { $($n => Some(Self::$v),)+ _ => None } }
-            pub const fn name(self) -> &'static str { META[self as usize].0 }
-            pub const fn description(self) -> &'static str { META[self as usize].1 }
-            pub const fn files(self) -> &'static [TemplateFile] { META[self as usize].2 }
-        }
+      #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+      pub enum BuiltinTemplate { $($v),+ }
+      pub const BUILTIN_TEMPLATES: &[BuiltinTemplate] = &[$(BuiltinTemplate::$v),+];
+      const META: &[(&str, &str, &[TemplateFile])] = &[$(($n, $d, &[$($files),+])),+];
+      impl BuiltinTemplate {
+        pub fn from_name(n: &str) -> Option<Self> { match n { $($n => Some(Self::$v),)+ _ => None } }
+        pub const fn name(self) -> &'static str { META[self as usize].0 }
+        pub const fn description(self) -> &'static str { META[self as usize].1 }
+        pub const fn files(self) -> &'static [TemplateFile] { META[self as usize].2 }
+      }
     };
-}
+  }
 
   define_templates! {
-      RustApp, "rust-app", "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)", [
-        f!("rust-toolchain.toml" => "rust-app/rust-toolchain.toml"),
-        f!("Cargo.toml" => "rust-app/Cargo.toml.tmpl"),
-        f!("src/lib.rs" => "rust-app/src/lib.rs"),
-        f!("src/main.rs" => "rust-app/src/main.rs"),
-        f!("tests/health_tests.rs" => "rust-app/tests/health_tests.rs"),
-        f!("cordis.yml" => "rust-app/cordis.yml"),
-        f!(".gitignore" => "rust-app/gitignore.tmpl"),
-        f!("README.md" => "rust-app/README.md")
-      ];
-      WasmPlugin, "wasm-plugin", "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)", [
-        f!("rust-toolchain.toml" => "wasm-plugin/rust-toolchain.toml"),
-        f!("Cargo.toml" => "wasm-plugin/Cargo.toml.tmpl"),
-        f!("cordis.yml" => "wasm-plugin/cordis.yml"),
-        f!("src/lib.rs" => "wasm-plugin/src/lib.rs"),
-        f!("tests/plugin_tests.rs" => "wasm-plugin/tests/plugin_tests.rs"),
-        f!(wit),
-        f!(".gitignore" => "wasm-plugin/gitignore.tmpl"),
-        f!("README.md" => "wasm-plugin/README.md")
-      ];
+    RustApp, "rust-app", "Cordis Rust app (cordis-core, cordis-server, ntex, tokio, serde, futures-util, postcard)", [
+      f!("rust-toolchain.toml" => "rust-app/rust-toolchain.toml"), f!("Cargo.toml" => "rust-app/Cargo.toml.tmpl"),
+      f!("src/lib.rs" => "rust-app/src/lib.rs"), f!("src/main.rs" => "rust-app/src/main.rs"),
+      f!("tests/health_tests.rs" => "rust-app/tests/health_tests.rs"), f!("cordis.yml" => "rust-app/cordis.yml"),
+      f!(".gitignore" => "rust-app/gitignore.tmpl"), f!("README.md" => "rust-app/README.md")
+    ];
+    WasmPlugin, "wasm-plugin", "Cordis Rust WASM Component Model plugin (cordis:plugin@1.0.0, cordis-package-sdk, wasm32-wasip2, postcard)", [
+      f!("rust-toolchain.toml" => "wasm-plugin/rust-toolchain.toml"), f!("Cargo.toml" => "wasm-plugin/Cargo.toml.tmpl"),
+      f!("cordis.yml" => "wasm-plugin/cordis.yml"), f!("src/lib.rs" => "wasm-plugin/src/lib.rs"),
+      f!("tests/plugin_tests.rs" => "wasm-plugin/tests/plugin_tests.rs"), f!(wit),
+      f!(".gitignore" => "wasm-plugin/gitignore.tmpl"), f!("README.md" => "wasm-plugin/README.md")
+    ];
   }
 
   pub fn to_valid_cargo_name(name: &str) -> String {
@@ -1062,16 +994,14 @@ pub mod scaffold {
     let best = BUILTIN_TEMPLATES
       .iter()
       .filter_map(|&t| {
-        let name = t.name();
-        let d = crate::cli::edit_distance(&q, name);
+        let (name, d) = (t.name(), crate::cli::edit_distance(&q, t.name()));
         let max_d = ((q.len().max(name.len()) * 2) / 5).clamp(1, 3);
         (q.len() >= 2 && d <= max_d).then_some((d, name))
       })
       .min_by_key(|&(d, _)| d)
       .map(|(_, n)| n);
     let h = best.map(|n| format!(" Did you mean \"{n}\"? "));
-    let sep = h.as_deref().unwrap_or(" ");
-    format!("unknown template \"{tpl}\".{sep}Supported templates: {SUPPORTED_TEMPLATE_NAMES}")
+    format!("unknown template \"{tpl}\".{}Supported templates: {SUPPORTED_TEMPLATE_NAMES}", h.as_deref().unwrap_or(" "))
   }
 
   #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1091,7 +1021,6 @@ pub mod scaffold {
     pub version: String,
     pub template: String,
   }
-
   impl Default for ScaffoldOptions {
     fn default() -> Self {
       Self { name: "cordis".into(), version: env!("CARGO_PKG_VERSION").into(), template: "rust-app".into() }
@@ -1100,13 +1029,11 @@ pub mod scaffold {
 
   #[cfg(not(target_arch = "wasm32"))]
   mod native {
+    use super::*;
     use std::io::{self, BufRead, Write};
     use std::{error::Error, fs, path::Path, process::Command};
 
-    use super::*;
-
     type Res<T = ()> = Result<T, Box<dyn Error>>;
-    type StrRes = Result<(), String>;
     const NO_GIT: &str = "requested `--git`, but `git` was not found on PATH; omit `--git`";
 
     #[doc(hidden)]
@@ -1120,20 +1047,18 @@ pub mod scaffold {
     pub fn run_scaffold_with_args(o: ScaffoldOptions, a: CreateArgs, cwd: &Path) -> i32 {
       status(run_inner(o, a, cwd, &mut io::stdin().lock()))
     }
-
     #[doc(hidden)]
     pub fn run_scaffold_with_args_reader<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> i32 {
       status(run_inner(o, a, cwd, r))
     }
-
     fn status(res: Res) -> i32 {
-      let Err(e) = res else {
-        return 0;
-      };
-      eprintln!("error {e}");
-      1
+      if let Err(e) = res {
+        eprintln!("error {e}");
+        1
+      } else {
+        0
+      }
     }
-
     fn prompt<R: BufRead>(msg: &str, eof: &str, r: &mut R) -> Res<String> {
       print!("{msg}");
       let _ = io::stdout().flush();
@@ -1142,15 +1067,14 @@ pub mod scaffold {
     }
 
     fn run_inner<R: BufRead>(o: ScaffoldOptions, a: CreateArgs, cwd: &Path, r: &mut R) -> Res {
-      use BuiltinTemplate::*;
-      use TargetState::*;
+      use {BuiltinTemplate::*, TargetState::*};
       if a.forced && a.ignore_existing {
         return Err("cannot use --force and --ignore-existing together".into());
       }
       println!("\n  create {}  v{}\n", o.name, o.version);
       let def = format!("{}-app", if o.name.is_empty() { "cordis" } else { &o.name });
-      let name = match &a.project {
-        Some(p) => p.clone(),
+      let name = match a.project.as_deref() {
+        Some(p) => p.to_owned(),
         None if a.yes => def,
         None => {
           let l = prompt(&format!("Project name ({def}): "), "pass name or --yes", r)?;
@@ -1168,41 +1092,33 @@ pub mod scaffold {
         Err(e) => return Err(e.into()),
         Ok(m) if m.is_symlink() => return Err("refusing symlink target".into()),
         Ok(m) if m.is_dir() => {
-          let mut it = fs::read_dir(&root)?;
-          let ne = it.any(|e| e.map_or(true, |e| !e.file_name().eq_ignore_ascii_case(".git")));
-          if ne { NonEmptyDir } else { EmptyDir }
+          if fs::read_dir(&root)?.any(|e| e.map_or(true, |e| !e.file_name().eq_ignore_ascii_case(".git"))) {
+            NonEmptyDir
+          } else {
+            EmptyDir
+          }
         }
         Ok(_) => File,
       };
       let ign = match st {
         File if a.ignore_existing => return Err("not a directory; --ignore-existing".into()),
-        File if a.yes && !a.forced && !a.dry_run => {
-          return Err("not a directory; pass --force".into());
-        }
+        File if a.yes && !a.forced && !a.dry_run => return Err("not a directory; pass --force".into()),
         NonEmptyDir if a.forced => {
           ensure_safe_overwrite_target(&root, cwd, proj)?;
           false
         }
         NonEmptyDir if a.ignore_existing => true,
-        NonEmptyDir if a.yes => {
-          return Err("is not empty; --force or --ignore-existing".into());
-        }
+        NonEmptyDir if a.yes => return Err("is not empty; --force or --ignore-existing".into()),
         NotFound | EmptyDir => false,
         _ if a.forced || a.dry_run => false,
-        File => {
-          let q = "Remove existing files and continue? (Y/n) ";
-          let s = prompt(q, "pass --force", r)?;
-          match s.trim().to_ascii_lowercase().as_str() {
-            "" | "y" | "yes" => false,
-            _ => return Ok(()),
-          }
-        }
+        File => match prompt("Remove existing files and continue? (Y/n) ", "pass --force", r)?.trim().to_ascii_lowercase().as_str() {
+          "" | "y" | "yes" => false,
+          _ => return Ok(()),
+        },
         NonEmptyDir => {
           println!("  Target directory \"{proj}\" is not empty.\n  1) Cancel operation\n  2) Remove existing files and continue\n  3) Ignore files and continue");
           loop {
-            let q = "Select an action [1-3] (1): ";
-            let s = prompt(q, "pass --force or --ignore-existing", r)?;
-            match s.trim().to_ascii_lowercase().as_str() {
+            match prompt("Select an action [1-3] (1): ", "pass --force or --ignore-existing", r)?.trim().to_ascii_lowercase().as_str() {
               "" | "1" | "cancel" | "c" | "n" | "no" => return Ok(()),
               "2" | "remove" | "overwrite" | "y" | "yes" => {
                 ensure_safe_overwrite_target(&root, cwd, proj)?;
@@ -1221,17 +1137,14 @@ pub mod scaffold {
           NonEmptyDir if a.ignore_existing => "scaffold ignoring existing files",
           _ => "scaffold",
         };
-        let tn = tpl.name();
-        println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {tn} (built-in offline)\n  Planned files:");
-        let pre = if name == "." { "" } else { proj };
-        let sep = if name == "." { "" } else { "/" };
+        println!("  Dry run (no files will be modified)\n  Target action: {act} \"{proj}\"\n  Template: {} (built-in offline)\n  Planned files:", tpl.name());
+        let (pre, sep) = if name == "." { ("", "") } else { (proj, "/") };
         for f in tpl.files() {
           validate_template_rel_path(f.path)?;
           println!("    - {pre}{sep}{}", f.path);
         }
         if a.git {
-          let g = if git_ok { "git init" } else { "unavailable\n" };
-          println!("  Planned git: {g}");
+          println!("  Planned git: {}", if git_ok { "git init" } else { "unavailable\n" });
         }
         return if git_ok { Ok(()) } else { Err(NO_GIT.into()) };
       }
@@ -1244,15 +1157,13 @@ pub mod scaffold {
       println!("  Done.\n");
       if a.git {
         println!("  Initializing git repository ...");
-        let mut cmd = Command::new("git");
-        let out = cmd.arg("init").current_dir(&root).output()?;
+        let out = Command::new("git").arg("init").current_dir(&root).output()?;
         if !out.status.success() {
           return Err(String::from_utf8_lossy(&out.stderr).trim().into());
         }
         println!("  Done.\n");
       }
-      let rel = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty());
-      let cd = rel.map_or(String::new(), |p| format!("  cd {}\n", p.display()));
+      let cd = root.strip_prefix(cwd).ok().filter(|p| !p.as_os_str().is_empty()).map_or(String::new(), |p| format!("  cd {}\n", p.display()));
       let id = to_valid_cargo_name(proj).replace('-', "_");
       let (sk, pk) = (crate::runtime::config::DEFAULT_SECRET_KEY_PATH, crate::runtime::config::DEFAULT_PUBLIC_KEY_PATH);
       match tpl {
@@ -1272,32 +1183,29 @@ pub mod scaffold {
     }
 
     #[doc(hidden)]
-    pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> StrRes {
-      match crate::cli::internal::canonicalize_confined(root, cwd, true) {
+    pub fn ensure_safe_overwrite_target(root: &Path, cwd: &Path, proj: &str) -> Result<(), String> {
+      match cordis_fs::canonicalize_confined(root, cwd, true) {
         Ok(_) => Err(format!("refusing ancestor directory \"{proj}\"")),
-        Err(crate::cli::internal::ConfineError::Escapes) => Ok(()),
-        Err(crate::cli::internal::ConfineError::BaseIo(e) | crate::cli::internal::ConfineError::TargetIo(e)) => Err(e.to_string()),
+        Err(cordis_fs::ConfineError::Escapes) => Ok(()),
+        Err(cordis_fs::ConfineError::BaseIo(e) | cordis_fs::ConfineError::TargetIo(e)) => Err(e.to_string()),
       }
     }
 
     #[doc(hidden)]
-    pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -> StrRes {
-      use TargetState::*;
+    pub fn prepare_dir(r: &Path, cwd: &Path, p: &str, st: &TargetState, ign: bool) -> Result<(), String> {
       (|| -> Res {
         match st {
-          NotFound => fs::create_dir_all(r)?,
-          File => {
+          TargetState::NotFound => fs::create_dir_all(r)?,
+          TargetState::File => {
             fs::remove_file(r)?;
             fs::create_dir_all(r)?;
           }
-          NonEmptyDir if !ign => {
+          TargetState::NonEmptyDir if !ign => {
             ensure_safe_overwrite_target(r, cwd, p)?;
             for e in fs::read_dir(r)? {
               let e = e?;
               if !e.file_name().eq_ignore_ascii_case(".git") {
-                let p = e.path();
-                let is_d = e.file_type()?.is_dir();
-                if is_d { fs::remove_dir_all(&p) } else { fs::remove_file(&p) }?;
+                if e.file_type()?.is_dir() { fs::remove_dir_all(e.path()) } else { fs::remove_file(e.path()) }?;
               }
             }
           }
@@ -1309,7 +1217,7 @@ pub mod scaffold {
     }
 
     #[doc(hidden)]
-    pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> StrRes {
+    pub fn write_template_files(root: &Path, proj: &str, tpl: BuiltinTemplate, ign: bool) -> Result<(), String> {
       let mut log = Vec::new();
       let res = (|| -> Res {
         let cargo = to_valid_cargo_name(proj);
@@ -1320,9 +1228,7 @@ pub mod scaffold {
           for c in rel.parent().into_iter().flat_map(Path::components) {
             cur.push(c);
             match fs::symlink_metadata(&cur) {
-              Ok(m) if m.is_symlink() => {
-                return Err("refusing symlinked directory".into());
-              }
+              Ok(m) if m.is_symlink() => return Err("refusing symlinked directory".into()),
               Ok(m) if !m.is_dir() => return Err("expected directory".into()),
               Ok(_) => {}
               Err(_) => {
@@ -1338,8 +1244,7 @@ pub mod scaffold {
             Ok(_) if ign => return Err("expected file".into()),
             _ => {}
           }
-          let b = f.contents.replace("{{project_name}}", &cargo);
-          fs::write(&t, b.replace("{{crate_name}}", &id))?;
+          fs::write(&t, f.contents.replace("{{project_name}}", &cargo).replace("{{crate_name}}", &id))?;
           log.push((t, false));
         }
         Ok(())
@@ -1364,16 +1269,14 @@ pub mod scaffold {
       for (i, &t) in BUILTIN_TEMPLATES.iter().enumerate() {
         println!("  {}) {:<18} - {}", i + 1, t.name(), t.description());
       }
-      let eof = format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes");
-      let msg = format!("Template [1-{} or name] (rust-app): ", BUILTIN_TEMPLATES.len());
+      let (eof, msg) = (format!("pass --template <{SUPPORTED_TEMPLATE_NAMES}> or --yes"), format!("Template [1-{} or name] (rust-app): ", BUILTIN_TEMPLATES.len()));
       loop {
         let raw = prompt(&msg, &eof, r)?;
         let t = raw.trim();
         if t.is_empty() {
           return Ok(BuiltinTemplate::RustApp);
         }
-        let idx = t.parse::<usize>().unwrap_or(0).wrapping_sub(1);
-        if let Some(tpl) = BUILTIN_TEMPLATES.get(idx).copied().or_else(|| BuiltinTemplate::from_name(t)) {
+        if let Some(tpl) = BUILTIN_TEMPLATES.get(t.parse::<usize>().unwrap_or(0).wrapping_sub(1)).copied().or_else(|| BuiltinTemplate::from_name(t)) {
           return Ok(tpl);
         }
         eprintln!("Invalid template selection.");
@@ -1383,14 +1286,6 @@ pub mod scaffold {
 
   #[cfg(not(target_arch = "wasm32"))]
   pub use native::{TargetState, ensure_safe_overwrite_target, prepare_dir, run_scaffold_with_args, run_scaffold_with_args_reader, write_template_files};
-}
-
-pub(crate) mod internal {
-  #[cfg(not(target_arch = "wasm32"))]
-  pub use cordis_fs::{ConfineError, canonicalize_confined, canonicalize_under_canon_root, ensure_parent, has_traversal_or_abs, non_empty_parent, parent_dir_or_dot, resolve_relative_path};
-
-  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
-  pub use cordis_package_wasm::bridges::build_types::write_file_atomic;
 }
 
 pub mod env {
@@ -1404,14 +1299,11 @@ pub mod env {
     load_env_from_files, load_env_with_config, parse_dotenv, parse_dotenv_with_diagnostics, parser, try_resolve_env_files,
   };
 
-  /// Shared `.env` cascade loader for CLI commands (`check`, `doctor`, `config`, `run`, `dev`, `build`).
   #[cfg(feature = "runtime")]
   pub mod loader {
     pub use cordis_fs::env::loader::*;
   }
 
-  /// Bounded regular-file I/O helpers enforcing regular-file checks before and after
-  /// open (preventing FIFO hangs and directory reads) and explicit per-class byte caps.
   #[cfg(not(target_arch = "wasm32"))]
   #[doc(hidden)]
   pub mod io {

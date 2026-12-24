@@ -3,23 +3,19 @@
 #[cfg(feature = "hmr")]
 pub mod hmr {
   //! Automatic WASM plugin and CSS stylesheet hot reload for Cordis.
-
   pub use cordis_package_sdk::POSTCARD_CONTENT_TYPE;
+  pub use cordis_package_wasm::bridges::hmr::http::{
+    HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, JS_CONTENT_TYPE, loopback_bind_addr,
+  };
   pub use cordis_package_wasm::bridges::hmr::{
     DEFAULT_CHANNEL_CAPACITY, DEFAULT_DEBOUNCE, DEFAULT_MAX_PENDING, DEFAULT_MAX_WAIT, HmrConfig, HmrError, HmrEventEnvelope, HmrReloadRequest, HmrReloadResponse, ReloadError, ReloadErrorPhase,
-    ReloadEvent, WasmHmr, decode_postcard, encode_postcard, is_css_path, is_forbidden_native_extension, is_wasm_path, watcher,
+    ReloadEvent, WasmHmr, decode_postcard, encode_postcard, http, is_css_path, is_forbidden_native_extension, is_wasm_path, watcher,
   };
   pub use cordis_server::sse::SSE_CONTENT_TYPE;
-  pub use http::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_RELOAD_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, JS_CONTENT_TYPE, loopback_bind_addr};
-
-  pub use cordis_package_wasm::bridges::hmr::http;
 }
 
 #[cfg(feature = "builder")]
 mod build_impl {
-  //! Polyglot WASM plugin builder, source-watch filtering (`GlobMatcher` + `load_workspace_manifests`),
-  //! atomic artifact staging, and `cordis dev` loop sharing `WatchDebouncer`.
-
   use std::collections::{BTreeMap, HashSet};
   use std::fmt;
   use std::path::{Path, PathBuf};
@@ -27,31 +23,39 @@ mod build_impl {
   use std::sync::atomic::{AtomicBool, Ordering};
   use std::time::Duration;
 
+  #[cfg(feature = "hmr")]
+  use crate::builder::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
+  use crate::cli::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
+  use crate::cli::{BuildOptions, DevOptions};
+  pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
+  use crate::runtime::config::{extract_plugin_builds, validate_secret_key_permissions};
+  use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
   use crate::runtime::include::resolve_config_sync;
-  use cordis_fs::{Fs, LocalFs, WatchOptions};
+  use crate::runtime::worker::debouncer::{next_debounced_batch, run_debounced_channel_loop};
+  use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
+  use cordis_fs::{Fs, LocalFs, WatchOptions, non_empty_parent, parent_dir_or_dot};
   use cordis_integrity::{MlDsa65Keypair, MlDsa65SecretKey};
   use cordis_package_wasm::{decode_wasm_envelope, verify_wasm_envelope, wasm_signature_sidecar_path};
   use tokio::sync::mpsc;
   use url::Url;
 
-  #[cfg(feature = "hmr")]
-  use crate::builder::hmr::{HmrConfig, HmrHttpControl, HmrServerHandle, ReloadError, ReloadErrorPhase, ReloadEvent, WasmHmr};
-  use crate::cli::env::loader::{CliEnvResult, load_cli_env_for_config_with_process_env};
-  use crate::cli::internal::{non_empty_parent, parent_dir_or_dot};
-  use crate::cli::{BuildOptions, DevOptions};
-  pub use crate::runtime::config::{BuildRunOptions, DEFAULT_IGNORED_WATCH_DIRS};
-  use crate::runtime::config::{extract_plugin_builds, validate_secret_key_permissions};
-  use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
-  use crate::runtime::worker::debouncer::{next_debounced_batch, run_debounced_channel_loop};
-  use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
-
   type Result<T> = std::result::Result<T, BuildError>;
-  pub(crate) use cordis_package_wasm::bridges::builder::preset_required_binaries;
   pub use cordis_package_wasm::bridges::builder::{
     BuildError, BuildSummary, PluginBuildOutcome, PluginBuildSuccess, ResolvedPluginBuild, atomic_write_wasm, atomic_write_wasm_signature, build_all_plugins_with_signing_and_env,
     build_single_plugin_with_signing, build_single_plugin_with_signing_and_env, detect_plugin_toolchain, is_allowed_preset_compiler, matches_source_watch_path_with_filters, preset_build_steps,
     resolve_plugin_builds, resolve_plugin_toolchain, try_source_watch_filter, validate_polyglot_plugin_source, validate_rust_plugin_source,
   };
+
+  type WatchHandle = (Arc<cordis_fs::Watcher>, Box<dyn FnOnce() + Send>);
+  struct WatchHandles(Vec<WatchHandle>);
+  impl Drop for WatchHandles {
+    fn drop(&mut self) {
+      for (w, unsub) in self.0.drain(..) {
+        unsub();
+        w.dispose();
+      }
+    }
+  }
 
   fn bmsg(m: impl fmt::Display) -> BuildError {
     BuildError::Message(m.to_string())
@@ -64,16 +68,15 @@ mod build_impl {
     path: &str, opts: &BuildRunOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)],
   ) -> Result<(Vec<ResolvedPluginBuild>, Option<Arc<MlDsa65SecretKey>>)> {
     let p = Path::new(path);
-    let base = parent_dir_or_dot(p);
     let resolved = resolve_config_sync(p, env, env_prefix, config_overrides).map_err(bmsg)?;
-    let specs = resolve_plugin_builds(base, &extract_plugin_builds(&resolved.value)?, opts)?;
+    let specs = resolve_plugin_builds(parent_dir_or_dot(p), &extract_plugin_builds(&resolved.value)?, opts)?;
     let key = opts
       .sign_key
       .as_deref()
       .map(|k| {
-        let p = Path::new(k);
-        validate_secret_key_permissions(p)?;
-        load_secret_key(p).map(Arc::new)
+        let kp = Path::new(k);
+        validate_secret_key_permissions(kp)?;
+        load_secret_key(kp).map(Arc::new)
       })
       .transpose()
       .map_err(bmsg)?;
@@ -91,14 +94,8 @@ mod build_impl {
 
   #[cfg(feature = "hmr")]
   fn log_hmr_reload_events(events: &[ReloadEvent]) {
-    for ev in events {
-      if let Some((is_err, line)) = format_hmr_reload_event(ev) {
-        if is_err {
-          eprintln!("{line}");
-        } else {
-          println!("{line}");
-        }
-      }
+    for (is_err, line) in events.iter().filter_map(format_hmr_reload_event) {
+      if is_err { eprintln!("{line}") } else { println!("{line}") }
     }
   }
 
@@ -114,37 +111,29 @@ mod build_impl {
   pub fn format_build_summary_json(sum: &BuildSummary) -> Result<String> {
     #[derive(serde::Serialize)]
     #[serde(tag = "status", rename_all = "lowercase")]
-    enum BuildOutcomeJson<'a> {
+    enum Outcome<'a> {
       Success { id: &'a str, output_path: std::borrow::Cow<'a, str>, bytes: usize, duration_ms: u64, signed: bool },
       Failed { id: &'a str, error: String },
     }
     #[derive(serde::Serialize)]
-    struct BuildSummaryJson<'a> {
+    struct Summary<'a> {
       ok: bool,
-      outcomes: Vec<BuildOutcomeJson<'a>>,
+      outcomes: Vec<Outcome<'a>>,
     }
     let outcomes = sum
       .outcomes
       .iter()
       .map(|o| match o {
-        PluginBuildOutcome::Success(s) => BuildOutcomeJson::Success { id: &s.id, output_path: s.output_path.to_string_lossy(), bytes: s.bytes, duration_ms: s.duration_ms, signed: s.signed },
-        PluginBuildOutcome::Failed { id, error } => BuildOutcomeJson::Failed { id, error: error.to_string() },
+        PluginBuildOutcome::Success(s) => Outcome::Success { id: &s.id, output_path: s.output_path.to_string_lossy(), bytes: s.bytes, duration_ms: s.duration_ms, signed: s.signed },
+        PluginBuildOutcome::Failed { id, error } => Outcome::Failed { id, error: error.to_string() },
       })
       .collect();
-    serde_json::to_string_pretty(&BuildSummaryJson { ok: sum.all_succeeded(), outcomes }).map_err(bmsg)
+    serde_json::to_string_pretty(&Summary { ok: sum.all_succeeded(), outcomes }).map_err(bmsg)
   }
 
-  pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
-    let env = load_cli_env_for_config_with_process_env(&opts.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
-    run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await
-  }
-
-  fn filter_plugin_specs(specs: &mut Vec<ResolvedPluginBuild>, plugins: &[String], config_path: &str) -> Result<()> {
-    if plugins.is_empty() {
-      return Ok(());
-    }
+  fn select_plugin_ids<'a>(specs: &[ResolvedPluginBuild], plugins: &'a [String], config_path: &str) -> Result<HashSet<&'a str>> {
     let available: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-    let mut selected: HashSet<&str> = HashSet::with_capacity(plugins.len());
+    let mut selected = HashSet::with_capacity(plugins.len());
     for raw in plugins {
       let id = raw.trim();
       if id.is_empty() {
@@ -157,26 +146,33 @@ mod build_impl {
       }
       selected.insert(id);
     }
-    specs.retain(|s| selected.contains(s.id.as_str()));
-    Ok(())
+    Ok(selected)
+  }
+
+  pub async fn run_build(opts: &BuildOptions, env_map: &BTreeMap<String, String>) -> Result<i32> {
+    let env = load_cli_env_for_config_with_process_env(&opts.path, &opts.env, env_map).map_err(|e| bctx("failed to load .env files", e))?;
+    run_build_with_cli_env(opts, &env, opts.env.env_prefix.as_deref(), &opts.config_overrides).await
   }
 
   pub async fn run_build_with_cli_env(opts: &BuildOptions, env: &CliEnvResult, env_prefix: Option<&str>, config_overrides: &[(String, String)]) -> Result<i32> {
     let (mut specs, key) = prepare_builds(&opts.path, &opts.build, env, env_prefix, config_overrides)?;
-    filter_plugin_specs(&mut specs, &opts.plugins, &opts.path)?;
+    if !opts.plugins.is_empty() {
+      let selected = select_plugin_ids(&specs, &opts.plugins, &opts.path)?;
+      specs.retain(|s| selected.contains(s.id.as_str()));
+    }
     if specs.is_empty() {
       if opts.json {
-        println!("{}", format_build_summary_json(&BuildSummary::default())?);
+        println!("{}", format_build_summary_json(&BuildSummary::default())?)
       } else {
-        println!("No plugin builds configured in {}", opts.path);
+        println!("No plugin builds configured in {}", opts.path)
       }
       return Ok(0);
     }
     let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key, Some(env.loaded.env.as_map())).await;
     if opts.json {
-      println!("{}", format_build_summary_json(&sum)?);
+      println!("{}", format_build_summary_json(&sum)?)
     } else {
-      print_build_summary(&sum);
+      print_build_summary(&sum)
     }
     Ok(i32::from(!sum.all_succeeded()))
   }
@@ -194,6 +190,35 @@ mod build_impl {
     run_dev_with_shutdown_and_cli_env(opts, &env, shutdown).await
   }
 
+  fn check_unselected_signed(specs: &[ResolvedPluginBuild], selected: &HashSet<&str>, cfg: &crate::runtime::config::WorkerConfig) -> Result<()> {
+    let unselected: Vec<_> = specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
+    if unselected.is_empty() {
+      return Ok(());
+    }
+    let base_dir = cfg.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
+    let store = (!cfg.trust_keys.is_empty()).then(|| load_trust_store_from_paths(&cfg.trust_keys, Some(&base_dir)).map_err(bmsg)).transpose()?;
+    let unsigned: Vec<&str> = unselected
+      .iter()
+      .filter(|u| {
+        !store.as_ref().is_some_and(|st| {
+          let wb = crate::cli::env::io::read_bounded_bytes(&u.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok();
+          let sb = crate::cli::env::io::read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), crate::cli::env::io::MAX_MANIFEST_FILE_BYTES).ok();
+          wb.zip(sb).and_then(|(w, s)| decode_wasm_envelope(&s).ok().and_then(|e| verify_wasm_envelope(st, &w, &e, None, None).ok())).is_some()
+        })
+      })
+      .map(|u| u.id.as_str())
+      .collect();
+    if unsigned.is_empty() {
+      Ok(())
+    } else {
+      Err(bmsg(format!(
+        "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; \
+         remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
+        unsigned.join(", ")
+      )))
+    }
+  }
+
   pub async fn run_dev_with_shutdown_and_cli_env(mut opts: DevOptions, env: &CliEnvResult, shutdown: impl std::future::Future<Output = ()>) -> Result<i32> {
     #[cfg(not(feature = "hmr"))]
     if opts.hmr_port_explicit {
@@ -201,33 +226,12 @@ mod build_impl {
     }
     opts.config.mode = opts.config.mode.or_else(|| Some(env.mode.clone()));
     let (mut specs, mut key) = prepare_builds(&opts.config.path, &opts.build, env, opts.config.env.env_prefix.as_deref(), &opts.config.config_overrides)?;
-    let all_specs = if opts.plugins.is_empty() { Vec::new() } else { specs.clone() };
-    filter_plugin_specs(&mut specs, &opts.plugins, &opts.config.path)?;
-    if !opts.plugins.is_empty() && !opts.config.allow_unsigned_wasm {
-      let selected: HashSet<&str> = specs.iter().map(|s| s.id.as_str()).collect();
-      let unselected: Vec<_> = all_specs.iter().filter(|s| !selected.contains(s.id.as_str()) && s.output_path.is_file()).collect();
-      if !unselected.is_empty() {
-        let base_dir = opts.config.base_url.as_ref().map_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")), PathBuf::from);
-        let store = (!opts.config.trust_keys.is_empty()).then(|| load_trust_store_from_paths(&opts.config.trust_keys, Some(&base_dir)).map_err(bmsg)).transpose()?;
-        let unsigned: Vec<&str> = unselected
-          .iter()
-          .filter(|u| {
-            !store.as_ref().is_some_and(|st| {
-              let wb = crate::cli::env::io::read_bounded_bytes(&u.output_path, crate::cli::env::io::MAX_WASM_FILE_BYTES).ok();
-              let sb = crate::cli::env::io::read_bounded_bytes(&wasm_signature_sidecar_path(&u.output_path), crate::cli::env::io::MAX_MANIFEST_FILE_BYTES).ok();
-              wb.zip(sb).and_then(|(w, s)| decode_wasm_envelope(&s).ok().and_then(|e| verify_wasm_envelope(st, &w, &e, None, None).ok())).is_some()
-            })
-          })
-          .map(|u| u.id.as_str())
-          .collect();
-        if !unsigned.is_empty() {
-          return Err(bmsg(format!(
-            "unselected plugin(s) [{}] are excluded by `--plugin` and lack a valid ML-DSA-65 signature under configured `--trust-key`s; \
-             remove `--plugin`, sign them with `cordis sign-wasm` and pass `--trust-key`, or pass `--allow-unsigned-wasm`",
-            unsigned.join(", ")
-          )));
-        }
+    if !opts.plugins.is_empty() {
+      let selected = select_plugin_ids(&specs, &opts.plugins, &opts.config.path)?;
+      if !opts.config.allow_unsigned_wasm {
+        check_unselected_signed(&specs, &selected, &opts.config)?;
       }
+      specs.retain(|s| selected.contains(s.id.as_str()));
     }
     let mut extra_trust_keys = Vec::new();
     if !opts.skip_build && !specs.is_empty() && key.is_none() && !opts.config.allow_unsigned_wasm && specs.iter().any(|s| s.sign_key_path.is_none()) {
@@ -242,7 +246,7 @@ mod build_impl {
     let (tx, mut rx) = mpsc::channel::<usize>(specs.len().saturating_mul(4).clamp(64, 1024));
     let overflow = Arc::new(AtomicBool::new(false));
     let fs_debounce_ms = (opts.debounce_ms / 4).clamp(10, 40);
-    let mut ws = Vec::new();
+    let mut ws = WatchHandles(Vec::new());
     for (idx, sp) in specs.iter().enumerate() {
       if let Ok(canon) = std::fs::canonicalize(&sp.source_dir)
         && let Ok(url) = Url::from_directory_path(&canon)
@@ -255,24 +259,15 @@ mod build_impl {
         )
       {
         let (tx_i, ov_i) = (tx.clone(), Arc::clone(&overflow));
-        ws.push((
-          w.clone(),
-          w.on_change(move |_| {
-            if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(idx) {
-              ov_i.store(true, Ordering::Release);
-            }
-          }),
-        ));
+        let unsub = w.on_change(move |_| {
+          if let Err(mpsc::error::TrySendError::Full(_)) = tx_i.try_send(idx) {
+            ov_i.store(true, Ordering::Release);
+          }
+        });
+        ws.0.push((w, unsub));
       }
     }
     drop(tx);
-    type SourceWatchHandle = (Arc<cordis_fs::Watcher>, Box<dyn FnOnce() + Send>);
-    let dispose_ws = |ws: &mut Vec<SourceWatchHandle>| {
-      for (w, unsub) in ws.drain(..) {
-        unsub();
-        w.dispose();
-      }
-    };
     tokio::pin!(shutdown);
     if !opts.skip_build && !specs.is_empty() {
       let sum = build_all_plugins_with_signing_and_env(&specs, opts.build.jobs, key.clone(), Some(env_map)).await;
@@ -283,8 +278,8 @@ mod build_impl {
         let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
         while !failed.is_empty() {
           let batch = tokio::select! {
-            () = &mut shutdown => { dispose_ws(&mut ws); return Ok(1); }
-            b = next_debounced_batch(&mut rx, &overflow, &mut deb) => match b { Some(b) => b, None => { dispose_ws(&mut ws); return Ok(1); } }
+            () = &mut shutdown => return Ok(1),
+            b = next_debounced_batch(&mut rx, &overflow, &mut deb) => match b { Some(b) => b, None => return Ok(1) }
           };
           let mut indices: Vec<usize> = if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
             (0..specs.len()).collect()
@@ -312,17 +307,8 @@ mod build_impl {
         }
       }
     }
-    let svc = build_logger(&opts.config).map_err(|e| {
-      dispose_ws(&mut ws);
-      bmsg(e)
-    })?;
-    let rt = match NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, &extra_trust_keys).await {
-      Ok(rt) => rt,
-      Err(e) => {
-        dispose_ws(&mut ws);
-        return Err(bmsg(e));
-      }
-    };
+    let svc = build_logger(&opts.config).map_err(bmsg)?;
+    let rt = NativeRuntime::boot_with_env_and_trust_keys(&opts.config, &svc.logger("cordis"), None, &extra_trust_keys).await.map_err(bmsg)?;
     #[cfg(feature = "hmr")]
     let hmr = (!opts.no_hmr).then(|| {
       let hmr = WasmHmr::new(rt.ctx().clone(), rt.wasm_loader().clone(), HmrConfig { debounce: win, max_wait, ..Default::default() });
@@ -336,13 +322,9 @@ mod build_impl {
     #[cfg(feature = "hmr")]
     let hmr_server = if let Some(ref hmr) = hmr {
       let mut candidates: Vec<PathBuf> = std::fs::canonicalize(parent_dir_or_dot(Path::new(&opts.config.path))).into_iter().collect();
-      for p in rt.include().wasm_plugins().all() {
-        if let Some(canon) = non_empty_parent(&p.path).and_then(|d| std::fs::canonicalize(d).ok()) {
-          candidates.push(canon);
-        }
-      }
+      candidates.extend(rt.include().wasm_plugins().all().into_iter().filter_map(|p| non_empty_parent(&p.path).and_then(|d| std::fs::canonicalize(d).ok())));
       candidates.sort_by(|a, b| a.components().count().cmp(&b.components().count()).then_with(|| a.cmp(b)));
-      let mut watched: HashSet<PathBuf> = HashSet::with_capacity(candidates.len());
+      let mut watched = HashSet::with_capacity(candidates.len());
       for dir in candidates {
         if !dir.ancestors().any(|a| watched.contains(a))
           && let Ok(url) = Url::from_directory_path(&dir)
@@ -358,7 +340,6 @@ mod build_impl {
       let srv = match HmrServerHandle::start(opts.hmr_port, HmrHttpControl::new(hmr.clone())).await.map_err(bmsg) {
         Ok(srv) => srv,
         Err(e) => {
-          dispose_ws(&mut ws);
           hmr.dispose();
           rt.shutdown().await;
           return Err(e);
@@ -373,7 +354,8 @@ mod build_impl {
     if !opts.no_hmr {
       eprintln!("cordis dev warning: HMR is unavailable in this build (missing `hmr` feature); rebuild with `--features hmr` or `--features full-services` to enable hot reload");
     }
-    let (sc, kc, jobs, live_env) = (specs, key, opts.build.jobs, rt.live_env());
+    let sc: Arc<[ResolvedPluginBuild]> = specs.into();
+    let (kc, jobs, live_env) = (key, opts.build.jobs, rt.live_env());
     #[cfg(feature = "hmr")]
     let (hmr_bg, include_bg) = (hmr.clone(), rt.include().clone());
     #[cfg(not(feature = "hmr"))]
@@ -381,11 +363,11 @@ mod build_impl {
     let task = tokio::spawn(async move {
       let deb = WatchDebouncer::with_limits(win, max_wait, sc.len().max(1));
       run_debounced_channel_loop(rx, overflow, deb, move |batch| {
-        let (sc, kc, live_env) = (sc.clone(), kc.clone(), live_env.clone());
+        let (sc, kc, live_env) = (Arc::clone(&sc), kc.clone(), live_env.clone());
         #[cfg(feature = "hmr")]
         let (hmr_bg, include_bg) = (hmr_bg.clone(), include_bg.clone());
         async move {
-          let dirty: Vec<_> = if batch.overflowed { sc } else { batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect() };
+          let dirty: Vec<_> = if batch.overflowed { sc.to_vec() } else { batch.items.into_iter().filter_map(|i| sc.get(i).cloned()).collect() };
           if !dirty.is_empty() {
             let sum = build_all_plugins_with_signing_and_env(&dirty, jobs, kc, Some(live_env.snapshot().as_ref())).await;
             print_build_summary(&sum);
@@ -396,7 +378,7 @@ mod build_impl {
                 match o {
                   PluginBuildOutcome::Success(s) => rebuilt.push(s.output_path.to_string_lossy().into_owned()),
                   PluginBuildOutcome::Failed { id, error } => {
-                    let path = std::fs::canonicalize(&sp.output_path).unwrap_or_else(|_| sp.output_path.clone()).to_string_lossy().into_owned();
+                    let path = std::fs::canonicalize(&sp.output_path).map(|p| p.to_string_lossy().into_owned()).unwrap_or_else(|_| sp.output_path.to_string_lossy().into_owned());
                     let ev = hmr_bg.publish_event(ReloadEvent::Failed {
                       path: path.clone(),
                       error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: id.clone(), path, message: error.to_string(), fiber_ids: Vec::new() },
@@ -426,7 +408,7 @@ mod build_impl {
     });
     shutdown.await;
     task.abort();
-    dispose_ws(&mut ws);
+    drop(ws);
     #[cfg(feature = "hmr")]
     {
       if let Some(srv) = hmr_server {
