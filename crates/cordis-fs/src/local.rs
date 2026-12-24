@@ -892,14 +892,14 @@ mod imp {
     (if ms >= 0 { UNIX_EPOCH.checked_add(dur) } else { UNIX_EPOCH.checked_sub(dur) }).ok_or_else(|| inv(url, &format!("timestamp out of range: {ms}")))
   }
   fn unlink_if_inode(path: &Path, root: Option<&Path>, cache: Option<&RootCache>, dev_ino: (u64, u64), url: &Url) {
-    let Ok(target) = Target::open(path, root, cache, url, Op::DirMut, true, false) else { return };
+    let Ok(mut target) = Target::open(path, root, cache, url, Op::DirMut, true, false) else { return };
     #[cfg(unix)]
-    if !target.stat_raw(false).is_ok_and(|s| s.dev == Some(dev_ino.0) && s.ino == Some(dev_ino.1)) {
+    if !target.retry_io(false, false, url, false, |t| t.stat_raw(false)).ok().and_then(Result::ok).is_some_and(|s| s.dev == Some(dev_ino.0) && s.ino == Some(dev_ino.1)) {
       return;
     }
     #[cfg(not(unix))]
     let _ = dev_ino;
-    let _ = target.remove(false, false);
+    let _ = target.retry_io(false, false, url, false, |t| t.remove(false, false));
   }
   fn walk_missing_ancestors<'a>(start: &'a Path, url: &Url) -> FsResult<(&'a Path, Vec<&'a OsStr>)> {
     let (mut cur, mut missing) = (start, Vec::new());
@@ -998,10 +998,43 @@ mod imp {
         return Ok(sm.len());
       }
     }
-    w.set_len(0).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
-    let n = io::copy(&mut r, &mut w).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
-    w.set_permissions(sm.permissions()).map_err(|e| err_for(dst.1.is_some(), e, dst.2, Op::Mut))?;
-    Ok(n)
+    let created = (!opts.force).then(|| dev_ino_of(&dm));
+    let res = (|| -> FsResult<u64> {
+      let map = |e| err_for(dst.1.is_some(), e, dst.2, Op::Mut);
+      if opts.force {
+        w.set_len(0).map_err(map)?;
+      }
+      let n = io::copy(&mut r, &mut w).map_err(map)?;
+      w.set_permissions(sm.permissions()).map_err(map)?;
+      Ok(n)
+    })();
+    drop(w);
+    if res.is_err()
+      && let Some(di) = created
+    {
+      unlink_if_inode(dst.0, dst.1, cache, di, dst.2);
+    }
+    res
+  }
+  fn hard_link_sync(src: (&Path, Option<&Path>, &Url), dst: (&Path, Option<&Path>, &Url), cache: Option<&RootCache>) -> FsResult<()> {
+    let confined = src.1.is_some() || dst.1.is_some();
+    let map_hl = |e: io::Error, is_dir: bool| {
+      if is_dir && e.kind() == ErrorKind::PermissionDenied {
+        return is_dir_err(src.2);
+      }
+      let u = if e.kind() == ErrorKind::AlreadyExists { dst.2 } else { src.2 };
+      err_for(confined, e, u, Op::Mut)
+    };
+    if confined {
+      let mut sc = if src.1.is_some() { Target::open(src.0, src.1, cache, src.2, Op::Mut, true, false)? } else { Target::open_ambient_entry(src.0, src.2, Op::Mut)? };
+      let mut dc = if dst.1.is_some() { Target::open(dst.0, dst.1, cache, dst.2, Op::Mut, true, false)? } else { Target::open_ambient_entry(dst.0, dst.2, Op::Mut)? };
+      return Target::retry_pair_io(&mut sc, &mut dc, src.2, dst.2, |s, d| match (s, d) {
+        (Target::Confined { handle: sh, rel: sr, .. }, Target::Confined { handle: dh, rel: dr, .. }) => sh.hard_link(sr, dh, dr),
+        _ => unreachable!(),
+      })?
+      .map_err(|e| map_hl(e, sc.stat_raw(false).is_ok_and(|s| s.entry_type == EntryType::Directory)));
+    }
+    std::fs::hard_link(src.0, dst.0).map_err(|e| map_hl(e, std::fs::symlink_metadata(src.0).is_ok_and(|m| m.is_dir())))
   }
   fn validate_symlink_target_confined(root: &Path, canon_root: &Path, link_rel: &Path, target: &str, url: &Url) -> FsResult<()> {
     let (deny, t) = (|| denied(url, "symlink escapes confinement"), Path::new(target));
@@ -1669,6 +1702,15 @@ mod imp {
     }
     fn read_link(&self, url: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<String>> {
       self.run(url, ctx, true, move |e, _, ctx, r, u| read_link_sync(&e, ctx.primary_root(), Some(&r), &u))
+    }
+    fn hard_link(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
+      let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());
+      Box::pin(async move {
+        let ((fp, ft), (tp, tt)) = (to_path(&src)?, to_path(&dest)?);
+        assert_file(ft, &src)?;
+        assert_file(tt, &dest)?;
+        spawn_fs(move || hard_link_sync((&fp, ctx.primary_root(), &src), (&tp, ctx.secondary_root(), &dest), Some(&roots))).await
+      })
     }
     fn rename(&self, src: Url, dest: Url, ctx: &OpContext) -> BoxFuture<'_, FsResult<()>> {
       let (roots, ctx) = (Arc::clone(&self.roots), ctx.clone());

@@ -352,3 +352,87 @@ async fn local_confined_copy_and_merge_preserve_nofollow_safety() {
   assert_eq!(fs.copy_with(root.url("src/a.txt"), root.url("internal_file_link"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
   assert_eq!(fs.read_text(root.url("target.txt")).await.unwrap(), "internal");
 }
+
+#[tokio::test]
+async fn copy_tree_depth_cap_and_local_copy_failure_cleanup() {
+  let dir = TestDir::new("copy-depth-cleanup");
+  let fs = local_fs();
+
+  // Build a 66-level nested directory tree (> MAX_COPY_DEPTH = 64) and verify copy_tree rejects it.
+  let mut deep = dir.join("src");
+  for _ in 0..66 {
+    deep.push("d");
+  }
+  std::fs::create_dir_all(&deep).unwrap();
+  std::fs::write(deep.join("leaf.txt"), "too-deep").unwrap();
+  let err = fs.copy_with(dir.url("src"), dir.url("dst"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err();
+  assert_eq!(err.code, FsErrorCode::InvalidPath);
+
+  // On Linux, /proc/self/mem is a regular file whose read() fails with EIO after open() succeeds,
+  // exercising LocalFs::copy_with cleanup when force == false.
+  #[cfg(target_os = "linux")]
+  {
+    let proc_mem = url::Url::from_file_path("/proc/self/mem").unwrap();
+    let dst = dir.join("no_leak.bin");
+    let res = fs.copy_with(proc_mem, dir.url("no_leak.bin"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await;
+    assert!(res.is_err(), "copying /proc/self/mem should fail on read");
+    assert!(!dst.exists(), "failed copy_with(force: false) must not leak destination file");
+  }
+}
+
+#[tokio::test]
+async fn local_fs_hard_link_semantics_confinement_and_policy() {
+  let root = TestDir::new("hl-root");
+  let outside = TestDir::new("hl-out");
+  root.write("a.txt", "hello-local");
+  root.mkdir("subdir");
+  let secret = outside.write("secret.txt", "top-secret");
+
+  let fs = local_fs();
+  let _mem = fs.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+
+  // Unconfined hard_link: shared inode, shared writes, unlink preservation.
+  fs.hard_link(root.url("a.txt"), root.url("b.txt")).await.unwrap();
+  let sa = fs.stat(root.url("a.txt")).await.unwrap();
+  let sb = fs.stat(root.url("b.txt")).await.unwrap();
+  #[cfg(unix)]
+  assert_eq!((sa.dev, sa.ino), (sb.dev, sb.ino));
+  assert_eq!(fs.read_text(root.url("b.txt")).await.unwrap(), "hello-local");
+  fs.write_file(root.url("b.txt"), "mutated").await.unwrap();
+  assert_eq!(fs.read_text(root.url("a.txt")).await.unwrap(), "mutated");
+  fs.remove(root.url("a.txt")).await.unwrap();
+  assert_eq!(fs.read_text(root.url("b.txt")).await.unwrap(), "mutated");
+
+  // Error cases: AlreadyExists, IsADirectory, CrossesDevices.
+  assert_eq!(fs.hard_link(root.url("b.txt"), root.url("b.txt")).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+  assert_eq!(fs.hard_link(root.url("subdir"), root.url("subdir_hl")).await.unwrap_err().code, FsErrorCode::IsADirectory);
+  assert_eq!(fs.hard_link(root.url("b.txt"), "memory:///x.txt").await.unwrap_err().code, FsErrorCode::CrossesDevices);
+
+  // Confined LocalFs: internal hard_link succeeds; symlink escape and read-only escalation are blocked.
+  #[cfg(unix)]
+  {
+    root.symlink(outside.path(), "escape_dir");
+    let cfs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+    cfs.hard_link(root.url("b.txt"), root.url("c.txt")).await.unwrap();
+    assert_eq!(cfs.read_text(root.url("c.txt")).await.unwrap(), "mutated");
+
+    let out_str = outside.path().to_string_lossy().to_string();
+    let e1 = cfs.hard_link(root.url("escape_dir/secret.txt"), root.url("stolen.txt")).await.unwrap_err();
+    assert_eq!(e1.code, FsErrorCode::InterceptDenied);
+    assert!(!e1.message.contains(&out_str));
+    assert!(!root.join("stolen.txt").exists());
+
+    let e2 = cfs.hard_link(root.url("b.txt"), root.url("escape_dir/injected.txt")).await.unwrap_err();
+    assert_eq!(e2.code, FsErrorCode::InterceptDenied);
+    assert!(!e2.message.contains(&out_str));
+    assert!(!outside.join("injected.txt").exists());
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "top-secret");
+
+    // Read-only source + writable destination policy denies hard_link.
+    root.write("ro/file.txt", "readonly");
+    root.mkdir("rw");
+    let ro_rw =
+      local_fs().with_intercept(FsIntercept::allow(root.url("ro/").as_str(), FsPermissionSet::READ).with_rule(root.url("rw/").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
+    assert_eq!(ro_rw.hard_link(root.url("ro/file.txt"), root.url("rw/escalated.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+}
