@@ -12,7 +12,7 @@ use cordis_cli::runtime::config::{DEFAULT_IGNORED_WATCH_DIRS, PluginToolchain, n
 use cordis_cli::runtime::diagnostics::integrity::{load_secret_key, load_secret_key_async};
 use cordis_cli::runtime::diagnostics::{check_yaml_content, run_check_with_env, run_doctor_with_env};
 use cordis_cli::runtime::include::{ComponentMap, parse_yaml};
-use cordis_cli::runtime::worker::builtin_registry::{parse_env_config_value, register_builtin_components};
+use cordis_cli::runtime::worker::builtin_registry::{parse_env_config_value, register_builtin_components_with_wasm_loader};
 use cordis_cli::runtime::worker::resolve_watched_env_paths;
 use cordis_cli::wasm_bridges::ServerRouteRegistry;
 use cordis_cli::{EnvLoadOptions, Supervisor, WorkerConfig, WorkerLaunchSpec, extra_env_pairs, run_keygen, run_sign_wasm, run_verify_wasm};
@@ -74,7 +74,7 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
   let ctx = Context::new();
   let map = ComponentMap::new();
   let logger_svc = LoggerService::new();
-  register_builtin_components(
+  register_builtin_components_with_wasm_loader(
     &map,
     Fs::new(),
     logger_svc.logger("test"),
@@ -82,6 +82,10 @@ async fn p1_builtin_env_service_anchors_relative_env_dir_and_rejects_escape() {
     Some(Arc::new(BTreeMap::new())),
     ServerRouteRegistry::new(),
     false,
+    None,
+    None,
+    #[cfg(feature = "template")]
+    None,
     #[cfg(feature = "http")]
     None,
   );

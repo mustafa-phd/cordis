@@ -76,7 +76,7 @@ fn canonical_module_paths_remain_accessible() {
 
   let map = ComponentMap::new();
   let logger_svc = cordis_logger::LoggerService::new();
-  cordis_cli::runtime::worker::builtin_registry::register_builtin_components(
+  cordis_cli::runtime::worker::builtin_registry::register_builtin_components_with_wasm_loader(
     &map,
     Fs::new(),
     logger_svc.logger("test"),
@@ -84,10 +84,14 @@ fn canonical_module_paths_remain_accessible() {
     None,
     cordis_cli::wasm_bridges::ServerRouteRegistry::new(),
     false,
+    None,
+    None,
+    #[cfg(feature = "template")]
+    None,
     #[cfg(feature = "http")]
     None,
   );
-  assert!(map.get("@cordisjs/env").is_some(), "register_builtin_components must register @cordisjs/env");
+  assert!(map.get("@cordisjs/env").is_some(), "register_builtin_components_with_wasm_loader must register @cordisjs/env");
 }
 
 #[tokio::test]

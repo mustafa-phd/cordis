@@ -1174,7 +1174,7 @@ mod build_impl {
     DEFAULT_WIT_WORLD, PluginBuildConfig, PluginPolicyError, PluginToolchain, extract_plugin_builds, resolve_wasm_signing_plugin_name, validate_secret_key_permissions, validate_wit_world,
   };
   use crate::runtime::diagnostics::integrity::{load_secret_key, load_trust_store_from_paths};
-  use crate::runtime::worker::debouncer::run_debounced_channel_loop;
+  use crate::runtime::worker::debouncer::{next_debounced_batch, run_debounced_channel_loop};
   use crate::runtime::worker::{NativeRuntime, WatchDebouncer, build_logger};
 
   type Result<T> = std::result::Result<T, BuildError>;
@@ -2365,48 +2365,19 @@ mod build_impl {
         eprintln!("cordis dev: initial build failed; watching for source changes before booting runtime...");
         let mut deb = WatchDebouncer::with_limits(win, max_wait, specs.len().max(1));
         loop {
-          if overflow.swap(false, Ordering::AcqRel) {
-            deb.mark_overflow(Instant::now());
-          }
-          let ready = if let Some(deadline) = deb.deadline() {
-            tokio::select! {
-              () = &mut shutdown => {
-                dispose_ws(&mut ws);
-                return Ok(1);
-              }
-              msg = rx.recv() => match msg {
-                Some(idx) => {
-                  deb.push(idx, Instant::now());
-                  None
-                }
-                None => {
-                  dispose_ws(&mut ws);
-                  return Ok(1);
-                }
-              },
-              () = tokio::time::sleep_until(tokio::time::Instant::from_std(deadline)) => {
-                deb.drain_ready(Instant::now())
-              }
+          let batch = tokio::select! {
+            () = &mut shutdown => {
+              dispose_ws(&mut ws);
+              return Ok(1);
             }
-          } else {
-            tokio::select! {
-              () = &mut shutdown => {
+            maybe_batch = next_debounced_batch(&mut rx, &overflow, &mut deb) => match maybe_batch {
+              Some(batch) => batch,
+              None => {
                 dispose_ws(&mut ws);
                 return Ok(1);
-              }
-              msg = rx.recv() => match msg {
-                Some(idx) => {
-                  deb.push(idx, Instant::now());
-                  None
-                }
-                None => {
-                  dispose_ws(&mut ws);
-                  return Ok(1);
-                }
               }
             }
           };
-          let Some(batch) = ready else { continue };
           let mut indices: Vec<usize> = if batch.overflowed || overflow.swap(false, Ordering::AcqRel) {
             (0..specs.len()).collect()
           } else {

@@ -670,6 +670,15 @@ mod net {
         lock(&self.registry).streams.insert_reserved(id, self.owner, handle);
         self.committed = true;
       }
+
+      fn commit_handle(self, next_id: &AtomicU64, caller: &WasmRpcCallerContext, timeout_ms: u64, deadline: Instant, cancel: CancelHandle, state: StreamState) -> Result<u64, String> {
+        let registry = Arc::clone(&self.registry);
+        let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
+        let handle = Arc::new(HttpStreamHandle { timeout_ms, deadline, cancel: Mutex::new(Some(cancel)), state: AsyncMutex::new(state) });
+        self.commit(stream_id, handle);
+        register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+        Ok(stream_id)
+      }
     }
 
     impl Drop for QuotaReservation {
@@ -698,6 +707,25 @@ mod net {
       close_and_remove(registry, id);
     }
 
+    fn extract_response_headers(resp: &cordis_http::HttpResponse) -> Vec<(String, String)> {
+      resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect()
+    }
+
+    fn prepare_buffered_request(
+      url: &str, method: String, headers: Vec<(String, String)>, body: Vec<u8>, timeout_ms: Option<u64>, policy: &WasmHttpPolicy, caller: &WasmRpcCallerContext,
+    ) -> Result<(RequestConfig, u64, usize), String> {
+      let max_bytes = caller.max_payload_bytes();
+      if body.len() > max_bytes {
+        return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", body.len()));
+      }
+      let timeout_ms = resolve_timeout_ms(policy, caller, timeout_ms);
+      let mut cfg = build_request_config(url, method, headers, timeout_ms, policy, caller)?;
+      if !body.is_empty() {
+        cfg.body = RequestBody::from(body);
+      }
+      Ok((cfg, timeout_ms, max_bytes))
+    }
+
     pub fn http_client_rpc_service_with_policy(http: Arc<Http>, policy: WasmHttpPolicy) -> WasmRpcService {
       http_client_rpc_service_with_upload_limit(http, policy, DEFAULT_MAX_UPLOAD_BYTES)
     }
@@ -717,15 +745,8 @@ mod net {
           match method.as_str() {
             "request" => {
               let req: HttpRpcRequest = decode_rpc(&payload)?;
-              let max_bytes = caller.max_payload_bytes();
-              if req.body.len() > max_bytes {
-                return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
-              }
-              let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
-              let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?.max_body_bytes(max_bytes.max(1));
-              if !req.body.is_empty() {
-                cfg.body = RequestBody::from(req.body);
-              }
+              let (cfg, timeout_ms, max_bytes) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
+              let cfg = cfg.max_body_bytes(max_bytes.max(1));
 
               let map_http_err = |e: HttpError| {
                 let msg = e.to_string();
@@ -734,7 +755,7 @@ mod net {
               let (status, headers, body) = tokio::time::timeout(Duration::from_millis(timeout_ms), async {
                 let resp = http.request(&req.url, cfg).await.map_err(map_http_err)?;
                 let status = resp.status;
-                let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+                let headers = extract_response_headers(&resp);
                 let body = resp.bytes().await.map_err(map_http_err)?.to_vec();
                 Ok::<_, String>((status, headers, body))
               })
@@ -747,33 +768,17 @@ mod net {
             }
             "stream_open" => {
               let req: HttpStreamOpenRequest = decode_rpc(&payload)?;
-              let max_bytes = caller.max_payload_bytes();
-              if req.body.len() > max_bytes {
-                return Err(format!("HTTP request body ({} bytes) exceeds maximum allowed ({max_bytes} bytes)", req.body.len()));
-              }
-              let timeout_ms = resolve_timeout_ms(&policy, &caller, req.timeout_ms);
-              let mut cfg = build_request_config(&req.url, req.method, req.headers, timeout_ms, &policy, &caller)?;
-              if !req.body.is_empty() {
-                cfg.body = RequestBody::from(req.body);
-              }
+              let (cfg, timeout_ms, _) = prepare_buffered_request(&req.url, req.method, req.headers, req.body, req.timeout_ms, &policy, &caller)?;
 
               let reservation = QuotaReservation::acquire(&registry, caller.owner_id(), caller.max_open_http_streams())?;
               let deadline = Instant::now() + Duration::from_millis(timeout_ms);
               let resp = tokio::time::timeout_at(deadline, http.request(&req.url, cfg)).await.map_err(|_| format!("HTTP stream open timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())?;
 
               let status = resp.status;
-              let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+              let headers = extract_response_headers(&resp);
               let cancel_body = resp.body.clone();
               let stream = resp.stream();
-              let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
-              let handle = Arc::new(HttpStreamHandle {
-                timeout_ms,
-                deadline,
-                cancel: Mutex::new(Some(CancelHandle::Download(cancel_body))),
-                state: AsyncMutex::new(StreamState::Download { stream, pending: Bytes::new() }),
-              });
-              reservation.commit(stream_id, handle);
-              register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+              let stream_id = reservation.commit_handle(&next_id, &caller, timeout_ms, deadline, CancelHandle::Download(cancel_body), StreamState::Download { stream, pending: Bytes::new() })?;
               encode_rpc(&HttpStreamOpenResponse { stream_id, status, headers })
             }
             "stream_read" => {
@@ -845,15 +850,14 @@ mod net {
                 tokio::time::timeout_at(deadline, http.request(&url, cfg)).await.map_err(|_| format!("HTTP upload stream timed out after {timeout_ms}ms"))?.map_err(|e| e.to_string())
               });
               let abort_handle = response_task.abort_handle();
-              let stream_id = next_id.fetch_add(1, Ordering::Relaxed);
-              let handle = Arc::new(HttpStreamHandle {
+              let stream_id = reservation.commit_handle(
+                &next_id,
+                &caller,
                 timeout_ms,
                 deadline,
-                cancel: Mutex::new(Some(CancelHandle::Upload(abort_handle))),
-                state: AsyncMutex::new(StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes }),
-              });
-              reservation.commit(stream_id, handle);
-              register_stream_cleanup(caller.ctx(), &registry, stream_id)?;
+                CancelHandle::Upload(abort_handle),
+                StreamState::Upload { tx: Some(tx), response_task: Some(response_task), bytes_written: 0, max_upload_bytes },
+              )?;
               encode_rpc(&HttpStreamRequestOpenResponse { stream_id })
             }
             "stream_write" => {
@@ -920,7 +924,7 @@ mod net {
               };
 
               let status = resp.status;
-              let headers: Vec<(String, String)> = resp.headers.iter().map(|(k, v)| (k.to_owned(), v.to_owned())).collect();
+              let headers = extract_response_headers(&resp);
               let cancel_body = resp.body.clone();
               let stream = resp.stream();
               *lock(&handle.cancel) = Some(CancelHandle::Download(cancel_body));
@@ -1321,6 +1325,20 @@ pub mod kv {
       }
     }
 
+    fn remove_entry(&mut self, key: &str, compact_heap: bool) -> Option<usize> {
+      let removed = self.entries.remove(key)?;
+      self.sorted_keys.remove(key);
+      let entry_bytes = key.len().saturating_add(removed.value.len());
+      self.bytes = self.bytes.saturating_sub(entry_bytes);
+      if removed.expires_at.is_some() {
+        self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
+        if compact_heap {
+          self.maybe_compact_expiry_heap();
+        }
+      }
+      Some(entry_bytes)
+    }
+
     fn purge_expired(&mut self, now: Instant) -> (usize, usize) {
       let mut removed_keys = 0usize;
       let mut removed_bytes = 0usize;
@@ -1331,16 +1349,10 @@ pub mod kv {
         let ver = *ver;
         let Reverse((_, _, key)) = self.expiry_heap.pop().expect("heap non-empty");
         if self.entries.get(&key).is_some_and(|e| e.version == ver)
-          && let Some(removed) = self.entries.remove(&key)
+          && let Some(entry_bytes) = self.remove_entry(&key, false)
         {
-          self.sorted_keys.remove(&key);
-          let entry_bytes = key.len().saturating_add(removed.value.len());
-          self.bytes = self.bytes.saturating_sub(entry_bytes);
           removed_keys = removed_keys.saturating_add(1);
           removed_bytes = removed_bytes.saturating_add(entry_bytes);
-          if removed.expires_at.is_some() {
-            self.live_ttl_entries = self.live_ttl_entries.saturating_sub(1);
-          }
         }
       }
       (removed_keys, removed_bytes)
@@ -1649,20 +1661,11 @@ pub mod kv {
           None => 0,
         };
         let next = current.checked_add(delta).ok_or_else(|| "kv increment overflow".to_owned())?;
-        let removed = g.entries.remove(key.as_str());
-        if let Some(ref e) = removed {
-          g.sorted_keys.remove(key.as_str());
-          let entry_bytes = key.len().saturating_add(e.value.len());
-          g.bytes = g.bytes.saturating_sub(entry_bytes);
-          if e.expires_at.is_some() {
-            g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
-            g.maybe_compact_expiry_heap();
-          }
-        }
+        let removed_bytes = g.remove_entry(key.as_str(), true);
         drop(g);
         self.inner.apply_purged(rk, rb);
-        if let Some(e) = removed {
-          self.inner.apply_purged(1, key.len().saturating_add(e.value.len()));
+        if let Some(entry_bytes) = removed_bytes {
+          self.inner.apply_purged(1, entry_bytes);
         }
         return Ok(next);
       }
@@ -1709,20 +1712,10 @@ pub mod kv {
       };
       let mut g = write(&bucket);
       let (rk, rb) = g.purge_expired(now);
-      let removed = g.entries.remove(key);
-      if let Some(ref e) = removed {
-        g.sorted_keys.remove(key);
-        let entry_bytes = key.len().saturating_add(e.value.len());
-        g.bytes = g.bytes.saturating_sub(entry_bytes);
-        if e.expires_at.is_some() {
-          g.live_ttl_entries = g.live_ttl_entries.saturating_sub(1);
-          g.maybe_compact_expiry_heap();
-        }
-      }
+      let removed_bytes = g.remove_entry(key, true);
       drop(g);
       self.inner.apply_purged(rk, rb);
-      if let Some(e) = removed {
-        let entry_bytes = key.len().saturating_add(e.value.len());
+      if let Some(entry_bytes) = removed_bytes {
         self.inner.apply_purged(1, entry_bytes);
         true
       } else {
@@ -2325,7 +2318,8 @@ pub mod timer {
   use cordis_core::lock::lock;
   use cordis_package_wasm::{
     CancelTimerRequest, CancelTimerResponse, ConflictPolicy, GetNamedTimerResponse, ListNamedTimersResponse, NamedTimerInfo, NamedTimerKind, NamedTimerRequest, PauseNamedTimerResponse,
-    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcService,
+    ResumeNamedTimerResponse, SERVICE_TIMER, ScheduleCronRequest, ScheduleNamedTimerRequest, ScheduleTimerRequest, ScheduleTimerResponse, WasmEvent, WasmEventEnvelope, WasmRpcCallerContext,
+    WasmRpcService,
   };
   use cordis_timer::{CronSchedule, TimerHandle, TimerService};
   use std::collections::BTreeMap;
@@ -2335,6 +2329,25 @@ pub mod timer {
 
   const ANON_CRON_PREFIX: &str = "__anon_cron_";
   const MAX_TIMER_DELAY_MS: u64 = 100 * 365 * 24 * 60 * 60 * 1_000;
+
+  fn is_reserved_name_for_caller(caller: &WasmRpcCallerContext, name: &str) -> bool {
+    !caller.is_host() && name.starts_with(ANON_CRON_PREFIX)
+  }
+
+  fn is_owned_by_caller(caller: &WasmRpcCallerContext, owner: Option<u64>) -> bool {
+    caller.is_host() || owner == caller.owner_id()
+  }
+
+  fn check_timer_quota(state: &TimerBridgeState, caller: &WasmRpcCallerContext) -> Result<(), String> {
+    if state.handles.count(caller.owner_id()) >= caller.max_active_timers() {
+      return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
+    }
+    Ok(())
+  }
+
+  fn try_commit_timeout_phase(timeout_phase: Option<&Arc<AtomicU8>>) -> bool {
+    timeout_phase.is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok())
+  }
 
   fn now_utc_ms() -> i64 {
     cordis_core::now_epoch_ms() as i64
@@ -2443,6 +2456,10 @@ pub mod timer {
   }
 
   impl TimerBridgeState {
+    fn accessible_named(&self, name: &str, caller: &WasmRpcCallerContext) -> Option<&NamedEntry> {
+      self.named.get(name).filter(|e| is_owned_by_caller(caller, e.owner))
+    }
+
     fn insert_handle(&mut self, id: u64, owner: Option<u64>, name: Option<String>, dedup_key: Option<TimerDedupKey>, handle: TimerHandle, timeout_phase: Option<Arc<AtomicU8>>) {
       if let Some(ref key) = dedup_key {
         self.dedup.entry(key.clone()).or_insert(id);
@@ -2512,9 +2529,7 @@ pub mod timer {
         }
         let delay = validate_delay_ms(req.delay_ms, caller.min_timer_interval_ms())?;
         let mut g = lock(&state);
-        if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
-          return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
-        }
+        check_timer_quota(&g, caller)?;
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
@@ -2529,7 +2544,7 @@ pub mod timer {
         } else {
           schedule_oneshot_timeout(&svc, owner_ctx, delay, &state, id, TimerEvent { root, ev, data }, None)
         };
-        let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
         if inserted {
           g.insert_handle(id, caller.owner_id(), None, Some(dedup_key), h, timeout_phase);
         }
@@ -2554,9 +2569,7 @@ pub mod timer {
         }
         let sched = CronSchedule::parse_with_offset(&req.expression, req.utc_offset_secs).map_err(|e| e.to_string())?;
         let mut g = lock(&state);
-        if g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
-          return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
-        }
+        check_timer_quota(&g, caller)?;
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let root = root_ctx.root();
         let owner_ctx = caller.ctx().unwrap_or(&root_ctx);
@@ -2577,7 +2590,7 @@ pub mod timer {
         if req.name.is_empty() {
           return Err("timer name must not be empty".to_owned());
         }
-        if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
+        if is_reserved_name_for_caller(caller, &req.name) {
           return Err(format!("access denied: timer name {:?} is reserved", req.name));
         }
         if caller.is_secondary_apply() {
@@ -2593,7 +2606,7 @@ pub mod timer {
         let mut g = lock(&state);
         let existing = g.named.get(&req.name).map(|e| (e.owner, e.timer_id));
         if let Some((existing_owner, _)) = existing {
-          if !caller.is_host() && existing_owner != caller.owner_id() {
+          if !is_owned_by_caller(caller, existing_owner) {
             return Err(format!("access denied: named timer {:?} is owned by another caller", req.name));
           }
           if matches!(policy, ConflictPolicy::Reject) {
@@ -2601,8 +2614,8 @@ pub mod timer {
           }
         }
         let replacing_own = existing.is_some_and(|(o, _)| o == caller.owner_id());
-        if !replacing_own && g.handles.count(caller.owner_id()) >= caller.max_active_timers() {
-          return Err(format!("active timer limit exceeded (max {})", caller.max_active_timers()));
+        if !replacing_own {
+          check_timer_quota(&g, caller)?;
         }
         if let Some((_, old_id)) = existing
           && let Some(p) = g.handles.get(old_id).and_then(|e| e.timeout_phase.clone())
@@ -2642,7 +2655,7 @@ pub mod timer {
           _ => unreachable!(),
         };
         let old_removed = existing.and_then(|(_, old_id)| g.remove_handle(old_id));
-        let inserted = timeout_phase.as_ref().is_none_or(|p| p.compare_exchange(PHASE_REGISTERING, PHASE_REGISTERED, Ordering::AcqRel, Ordering::Acquire).is_ok());
+        let inserted = try_commit_timeout_phase(timeout_phase.as_ref());
         if inserted {
           g.insert_handle(id, caller.owner_id(), Some(name.clone()), None, handle, timeout_phase);
           g.named.insert(name, NamedEntry { timer_id: id, owner: caller.owner_id(), kind: req.kind, paused, metrics });
@@ -2659,15 +2672,12 @@ pub mod timer {
       }
       "cancel_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
-        if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
+        if is_reserved_name_for_caller(caller, &req.name) {
           return encode_rpc(&CancelTimerResponse { cancelled: false });
         }
         let removed = {
           let mut g = lock(&state);
-          match g.named.get(&req.name).map(|e| (e.owner, e.timer_id)) {
-            Some((owner, id)) if caller.is_host() || owner == caller.owner_id() => g.remove_handle(id),
-            _ => None,
-          }
+          g.accessible_named(&req.name, caller).map(|e| e.timer_id).and_then(|id| g.remove_handle(id))
         };
         let cancelled = if let Some(old) = removed {
           let val = old.into_value_and_detach();
@@ -2680,34 +2690,34 @@ pub mod timer {
       }
       "pause_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
-        if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
+        if is_reserved_name_for_caller(caller, &req.name) {
           return encode_rpc(&PauseNamedTimerResponse { paused: false });
         }
         let g = lock(&state);
-        let paused = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel));
+        let paused = g.accessible_named(&req.name, caller).is_some_and(|e| !e.paused.swap(true, Ordering::AcqRel));
         encode_rpc(&PauseNamedTimerResponse { paused })
       }
       "resume_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
-        if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
+        if is_reserved_name_for_caller(caller, &req.name) {
           return encode_rpc(&ResumeNamedTimerResponse { resumed: false });
         }
         let g = lock(&state);
-        let resumed = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel));
+        let resumed = g.accessible_named(&req.name, caller).is_some_and(|e| e.paused.swap(false, Ordering::AcqRel));
         encode_rpc(&ResumeNamedTimerResponse { resumed })
       }
       "get_named" => {
         let req: NamedTimerRequest = decode_rpc(&payload)?;
-        if !caller.is_host() && req.name.starts_with(ANON_CRON_PREFIX) {
+        if is_reserved_name_for_caller(caller, &req.name) {
           return encode_rpc(&GetNamedTimerResponse { info: None });
         }
         let g = lock(&state);
-        let info = g.named.get(&req.name).filter(|e| caller.is_host() || e.owner == caller.owner_id()).map(|e| e.to_info(&req.name));
+        let info = g.accessible_named(&req.name, caller).map(|e| e.to_info(&req.name));
         encode_rpc(&GetNamedTimerResponse { info })
       }
       "list_named" => {
         let g = lock(&state);
-        let timers = g.named.iter().filter(|(_, e)| caller.is_host() || e.owner == caller.owner_id()).map(|(name, e)| e.to_info(name)).collect();
+        let timers = g.named.iter().filter(|(_, e)| is_owned_by_caller(caller, e.owner)).map(|(name, e)| e.to_info(name)).collect();
         encode_rpc(&ListNamedTimersResponse { timers })
       }
       other => Err(format!("unknown timer method \"{other}\"")),
@@ -2886,16 +2896,6 @@ pub mod ssr {
 
     pub fn with_max_global_slot_providers(self, max: usize) -> Self {
       lock(&self.inner).max_global_slot_providers = max;
-      self
-    }
-
-    pub fn with_max_collected_head_elements(self, max: usize) -> Self {
-      lock(&self.inner).max_collected_head_elements = max;
-      self
-    }
-
-    pub fn with_max_collected_head_bytes(self, max: usize) -> Self {
-      lock(&self.inner).max_collected_head_bytes = max;
       self
     }
 

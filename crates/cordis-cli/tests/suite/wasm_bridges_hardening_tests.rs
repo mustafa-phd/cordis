@@ -850,9 +850,7 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
   use std::time::Duration;
 
   use cordis_cli::WorkerConfig;
-  use cordis_cli::runtime::worker::builtin_registry::register_wasm_rpc_bridges;
   use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-  use cordis_core::Context;
   use cordis_package_wasm::{SERVICE_VARIABLES, VariableGetRequest, VariableGetResponse, VariableListKeysResponse, WasmRpcService};
 
   let tmp = crate::common::TempDir::new("variables-env-allow");
@@ -888,11 +886,12 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
 
   // Case 2: Explicit VariablesStore::set values remain accessible even when env_allow is empty,
   // while disallowed live_env keys remain hidden.
-  let ctx = Context::new();
-  let bridges = register_wasm_rpc_bridges(&ctx, &logger_svc.logger("cordis"), &[], Some(Arc::new(penv.clone())), false).expect("register bridges");
-  bridges.variables.set("EXPLICIT_ONLY", "explicit-val");
-  bridges.variables.set("EXPLICIT_OVERRIDE", "override-val");
-  let var_svc_direct = ctx.service_named::<WasmRpcService>(SERVICE_VARIABLES).expect("direct cordis:variables");
+  let empty_allow: HashSet<String> = HashSet::new();
+  let penv_for_provider = Arc::new(penv.clone());
+  let variables = cordis_cli::wasm_bridges::VariablesStore::new().with_provider(move |_, k| empty_allow.contains(k).then(|| penv_for_provider.get(k).cloned()).flatten());
+  variables.set("EXPLICIT_ONLY", "explicit-val");
+  variables.set("EXPLICIT_OVERRIDE", "override-val");
+  let var_svc_direct = cordis_cli::wasm_bridges::variables_rpc_service(variables);
 
   let explicit_resp: VariableGetResponse =
     decode_postcard(&var_svc_direct.call_with_context(&plugin, "get", encode_postcard(&VariableGetRequest { key: "EXPLICIT_ONLY".into() }).unwrap()).await.unwrap()).unwrap();
@@ -902,7 +901,6 @@ async fn cordis_variables_enforces_host_env_allowlist_preserves_explicit_values_
   assert_eq!(secret_resp.value, None);
   let direct_list: VariableListKeysResponse = decode_postcard(&var_svc_direct.call_with_context(&plugin, "list_keys", vec![]).await.unwrap()).unwrap();
   assert_eq!(direct_list.keys, vec!["EXPLICIT_ONLY", "EXPLICIT_OVERRIDE"]);
-  bridges.dispose();
 
   // Case 3: Non-empty --env-allow exposes only the intersection of env_allow and allowed_variables,
   // and continues failing closed across watch-mode .env hot reloads.
