@@ -491,7 +491,7 @@ mod unit {
       assert_eq!(overlay.remove("X-New-Multi"), None);
 
       // Base remains unchanged.
-      assert_eq!((&base, base.len(), base.get("x-base"), base.get_all("x-multi")), (&shared_ref, 4, Some("v1"), &["a".to_owned()][..]));
+      assert_eq!((&base, base.len(), base.get("x-base"), base.get_all("x-multi")), (&shared_ref, 4, Some("v1"), vec!["a"]));
       assert!(base.contains("x-remove") && !base.contains("x-added"));
 
       // Overlay reflects delta mutations and tombstones.
@@ -500,11 +500,11 @@ mod unit {
       for (k, expected) in [("X-Base", Some("v2")), ("x-added", Some("new")), ("x-keep", Some("stay"))] {
         assert_eq!(overlay.get(k), expected);
       }
-      assert_eq!(overlay.get_all("X-Multi"), &["a".to_owned(), "b".to_owned()]);
+      assert_eq!(overlay.get_all("X-Multi"), &["a", "b"]);
 
       // Re-appending a tombstoned key starts fresh without base value.
       overlay.append("X-Remove", "reborn");
-      assert_eq!((overlay.get_all("x-remove"), overlay.len()), (&["reborn".to_owned()][..], 5));
+      assert_eq!((overlay.get_all("x-remove"), overlay.len()), (vec!["reborn"], 5));
       assert_eq!((overlay.remove("x-remove"), overlay.len()), (Some(vec!["reborn".to_owned()]), 4));
 
       // Equivalence with a freshly constructed flat HttpHeaders.
@@ -3344,6 +3344,182 @@ mod header_validator_security_tests {
     for ct in ["text/plain", "TEXT/HTML; charset=utf-8", "Text/csv"] {
       let val = decode_with_ct(Some(ct), b"hello text").await.into_text().unwrap();
       assert_eq!(val, "hello text", "expected Text for Content-Type: {ct:?}");
+    }
+  }
+
+  #[tokio::test]
+  async fn fluent_http_config_and_retry_config_builders_parity_and_live_request() {
+    use crate::common::{read_http_request, spawn_raw_server, write_http_ok};
+    use cordis_http::{HttpConfig, ProxyConfig, RedirectMode, RetryConfig, validate_http_config};
+
+    let retry_fluent = RetryConfig::new().max_retries(3).delay(50).max_delay(500).backoff_factor(1.5).jitter(false).methods(["GET", "HEAD"]).status_codes([429, 503]);
+    let retry_literal = RetryConfig {
+      max_retries: Some(3),
+      delay: Some(50),
+      max_delay: Some(500),
+      backoff_factor: Some(1.5),
+      jitter: Some(false),
+      methods: Some(vec!["GET".into(), "HEAD".into()]),
+      status_codes: Some(vec![429, 503]),
+    };
+    assert_eq!(retry_fluent, retry_literal);
+    validate_http_config(&HttpConfig::new().retry(retry_fluent.clone())).unwrap();
+    assert!(validate_http_config(&HttpConfig::new().retry(RetryConfig::new().backoff_factor(0.5))).is_err());
+
+    let proxy = ProxyConfig::http("http://127.0.0.1:8080");
+    let cfg_fluent = HttpConfig::new()
+      .base_url("http://example.test/api")
+      .header("x-one", "1")
+      .append_header("x-multi", "a")
+      .append_header("x-multi", "b")
+      .omit_header("x-drop")
+      .user_agent("cordis-test/1.0")
+      .bearer_auth("tok-123")
+      .timeout(5_000)
+      .connect_timeout(1_000)
+      .headers_timeout(2_000)
+      .body_timeout(3_000)
+      .keep_alive(true)
+      .retry(retry_fluent.clone())
+      .redirect(RedirectMode::Manual)
+      .max_redirects(4)
+      .max_body_bytes(1024 * 1024)
+      .block_private_ips(true)
+      .allow_loopback(true)
+      .auto_decompress(false)
+      .max_decompression_ratio(50)
+      .proxy(proxy.clone());
+    assert_eq!(cfg_fluent.base_url.as_deref(), Some("http://example.test/api"));
+    assert_eq!(cfg_fluent.timeout, Some(5_000));
+    assert_eq!(cfg_fluent.connect_timeout, Some(1_000));
+    assert_eq!(cfg_fluent.headers_timeout, Some(2_000));
+    assert_eq!(cfg_fluent.body_timeout, Some(3_000));
+    assert_eq!(cfg_fluent.keep_alive, Some(true));
+    assert_eq!(cfg_fluent.retry, Some(retry_fluent));
+    assert_eq!(cfg_fluent.redirect, Some(RedirectMode::Manual));
+    assert_eq!(cfg_fluent.max_redirects, Some(4));
+    assert_eq!(cfg_fluent.max_body_bytes, Some(1024 * 1024));
+    assert_eq!(cfg_fluent.block_private_ips, Some(true));
+    assert_eq!(cfg_fluent.allow_loopback, Some(true));
+    assert_eq!(cfg_fluent.auto_decompress, Some(false));
+    assert_eq!(cfg_fluent.max_decompression_ratio, Some(50));
+    assert_eq!(cfg_fluent.proxy, Some(proxy.clone()));
+    assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
+    validate_http_config(&cfg_fluent).unwrap();
+    assert!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).is_err());
+
+    // Live request exercising base_url, user_agent, bearer_auth, header, append_header, and omit_header.
+    let srv = spawn_raw_server(|mut sock| async move {
+      let mut leftover = Vec::new();
+      if let Some((_line, headers, _body)) = read_http_request(&mut sock, &mut leftover).await {
+        let mut resp = String::new();
+        for (k, v) in headers {
+          resp.push_str(&format!("{k}={v}\n"));
+        }
+        let _ = write_http_ok(&mut sock, resp.as_bytes(), false).await;
+      }
+    })
+    .await;
+
+    let base_cfg = HttpConfig::new().base_url(srv.url()).header("x-keep", "yes").header("x-drop", "removed").user_agent("cordis-fluent/2.0").bearer_auth("secret-token");
+    let merged = base_cfg.merge(&HttpConfig::new().omit_header("x-drop").append_header("x-tag", "v1").append_header("x-tag", "v2"));
+    let (ctx, http) = crate::common::single_worker_http(merged);
+    let body = http.get("/echo").send().await.unwrap().text().await.unwrap();
+    assert!(body.contains("user-agent=cordis-fluent/2.0"), "body: {body}");
+    assert!(body.contains("authorization=Bearer secret-token"), "body: {body}");
+    assert!(body.contains("x-keep=yes"), "body: {body}");
+    assert!(!body.contains("x-drop="), "omitted header must not be sent: {body}");
+    assert!(body.contains("x-tag=v1") && body.contains("x-tag=v2"), "body: {body}");
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn request_timeout_and_body_drop_cancel_upstream_socket_promptly() {
+    use crate::common::{read_http_request, spawn_raw_server};
+    use cordis_http::{HttpConfig, HttpErrorCode};
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // 1. Total request timeout against a stalled server must cancel the upstream socket
+    //    and map DEADLINE_TIMEOUT_PREFIX to HttpErrorCode::Timeout.
+    let closed_tx = Arc::new(tokio::sync::Notify::new());
+    let closed_srv = Arc::clone(&closed_tx);
+    let stalled_srv = spawn_raw_server(move |mut sock| {
+      let notify = Arc::clone(&closed_srv);
+      async move {
+        let mut leftover = Vec::new();
+        let _ = read_http_request(&mut sock, &mut leftover).await;
+        // Wait for client to close the socket upon cancellation/timeout.
+        let mut buf = [0u8; 64];
+        loop {
+          match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+              notify.notify_one();
+              break;
+            }
+            Ok(Ok(_)) => continue,
+            Err(_) => break,
+          }
+        }
+      }
+    })
+    .await;
+
+    let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().timeout(120));
+    let err = http.get(stalled_srv.url_for("/hang")).send().await.unwrap_err();
+    assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "expected Timeout error, got: {err:?}");
+    tokio::time::timeout(Duration::from_secs(2), closed_tx.notified()).await.expect("upstream socket must close promptly on timeout cancellation");
+
+    // 2. Dropping a streaming response mid-body triggers the abort guard and closes upstream.
+    let body_closed = Arc::new(tokio::sync::Notify::new());
+    let body_closed_srv = Arc::clone(&body_closed);
+    let drip_srv = spawn_raw_server(move |mut sock| {
+      let notify = Arc::clone(&body_closed_srv);
+      async move {
+        let mut leftover = Vec::new();
+        let _ = read_http_request(&mut sock, &mut leftover).await;
+        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await;
+        let mut buf = [0u8; 64];
+        loop {
+          match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
+            Ok(Ok(0)) | Ok(Err(_)) => {
+              notify.notify_one();
+              break;
+            }
+            Ok(Ok(_)) => continue,
+            Err(_) => break,
+          }
+        }
+      }
+    })
+    .await;
+
+    let resp = http.get(drip_srv.url_for("/drip")).timeout(5_000).send().await.unwrap();
+    drop(resp);
+    tokio::time::timeout(Duration::from_secs(2), body_closed.notified()).await.expect("dropping response body must fire abort guard and close upstream socket");
+
+    ctx.fiber().dispose().await.unwrap();
+  }
+
+  #[tokio::test]
+  async fn connect_codec_rejects_malformed_proxy_responses_without_httparse() {
+    use crate::common::{read_http_request, spawn_raw_server};
+    use cordis_http::{HttpConfig, HttpErrorCode, ProxyConfig};
+    use tokio::io::AsyncWriteExt;
+
+    let bad_responses: &[&[u8]] = &[b"HTTP/2.0 200 OK\r\n\r\n", b"HTTP/1.1 200 OK\nX-Bare: 1\r\n\r\n", b"HTTP/1.1 200 OK\r\nBad Header: 1\r\n\r\n", b"HTTP/1.1 99 OK\r\n\r\n"];
+    for &raw_resp in bad_responses {
+      let proxy = spawn_raw_server(move |mut sock| async move {
+        let mut leftover = Vec::new();
+        let _ = read_http_request(&mut sock, &mut leftover).await;
+        let _ = sock.write_all(raw_resp).await;
+      })
+      .await;
+      let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().proxy(ProxyConfig::http(proxy.url())));
+      let err = http.get("https://example.invalid:443/test").send().await.unwrap_err();
+      assert_eq!(err.code(), Some(HttpErrorCode::NetworkError), "malformed CONNECT response {:?} must fail with NetworkError, got {err:?}", String::from_utf8_lossy(raw_resp));
+      ctx.fiber().dispose().await.unwrap();
     }
   }
 }

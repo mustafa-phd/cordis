@@ -59,40 +59,14 @@ macro_rules! impl_async_delegators {
   };
 }
 
-fn herr(s: u16, m: impl Into<String>) -> ServerError {
-  HttpError::new(s, Some(m)).into()
-}
-fn herr_code(s: u16, m: impl Into<String>, code: &str) -> ServerError {
-  HttpError::new(s, Some(m)).with_code(code).into()
-}
 fn payload_too_large() -> ServerError {
-  herr_code(413, "Payload Too Large", "PAYLOAD_TOO_LARGE")
+  ServerError::payload_too_large("Payload Too Large").with_code("PAYLOAD_TOO_LARGE")
 }
 
-#[cfg(not(target_arch = "wasm32"))]
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Headers(ntex::http::HeaderMap);
-
-#[cfg(target_arch = "wasm32")]
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct Headers(HttpHeaders);
 
-#[cfg(not(target_arch = "wasm32"))]
-impl Serialize for Headers {
-  fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
-    HttpHeaders::from_ntex(&self.0).serialize(s)
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl<'de> Deserialize<'de> for Headers {
-  fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-    HttpHeaders::deserialize(d).map(Self::from)
-  }
-}
-#[cfg(not(target_arch = "wasm32"))]
-impl_from!(HttpHeaders => Headers : |h| { let mut map = ntex::http::HeaderMap::new(); h.write_to_ntex(&mut map); Self(map) });
-#[cfg(target_arch = "wasm32")]
 impl_from!(HttpHeaders => Headers : |h| Self(h));
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -113,66 +87,26 @@ impl Headers {
     pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) => self.append_str(k.as_ref(), &v.into());
     pub fn delete(&mut self, k: &str) => { self.0.remove(k); };
     pub fn get(&self, k: &str) -> Option<String> => self.get_cow(k).map(Cow::into_owned);
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-impl Headers {
-  impl_delegators! {
-    fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(map);
-    fn into_ntex(self) -> ntex::http::HeaderMap => self.0;
-    fn set_str(&mut self, k: &str, v: &str) => if let Some((n, hv)) = Self::parse_pair(k, v) { self.0.insert(n, hv); };
-    fn append_str(&mut self, k: &str, v: &str) => if let Some((n, hv)) = Self::parse_pair(k, v) { self.0.append(n, hv); };
-    pub fn get_all(&self, k: &str) -> Vec<&str> => self.0.get_all(k).filter_map(|v| v.to_str().ok()).collect();
-    pub fn has(&self, k: &str) -> bool => self.0.contains_key(k);
-    pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> => self.0.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)));
-    pub fn get_first(&self, k: &str) -> Option<&str> => self.0.get(k).and_then(|v| v.to_str().ok());
-    fn extend_from(&mut self, other: Self) => extend_ntex_headers(&mut self.0, other.0);
-  }
-  fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
-    is_valid_http_token(k).then(|| {
-      let name = ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok()?;
-      let hv = ntex::http::header::HeaderValue::from_bytes(cordis_http::sanitize_header_value(v).as_bytes()).ok()?;
-      Some((name, hv))
-    })?
-  }
-  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
-    let drop_keys: Vec<_> = self.0.keys().filter(|k| !keep(k.as_str())).cloned().collect();
-    for k in drop_keys {
-      self.0.remove(k);
-    }
-  }
-  fn get_cow(&self, k: &str) -> Option<Cow<'_, str>> {
-    let mut it = self.0.get_all(k).filter_map(|v| v.to_str().ok());
-    let first = it.next()?;
-    let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
-    let mut joined = String::with_capacity(first.len() + 2 + second.len());
-    joined.push_str(first);
-    for v in std::iter::once(second).chain(it) {
-      joined.push_str(", ");
-      joined.push_str(v);
-    }
-    Some(Cow::Owned(joined))
-  }
-  #[cfg(any(feature = "static-files", feature = "compression"))]
-  fn append_vary_accept_encoding(&mut self) {
-    if !self.0.get_all("vary").filter_map(|v| v.to_str().ok()).any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))) {
-      self.append_str("vary", "Accept-Encoding");
-    }
-  }
-}
-
-#[cfg(target_arch = "wasm32")]
-impl Headers {
-  impl_delegators! {
     fn set_str(&mut self, k: &str, v: &str) => self.0.set_sanitized(k, v);
     fn append_str(&mut self, k: &str, v: &str) => self.0.append_sanitized(k, v);
     pub fn retain_keys(&mut self, keep: impl FnMut(&str) -> bool) => self.0.retain_keys(keep);
-    pub fn get_all(&self, k: &str) -> Vec<&str> => self.0.get_all(k).iter().map(String::as_str).collect();
+    pub fn get_all(&self, k: &str) -> Vec<&str> => self.0.get_all(k);
     pub fn has(&self, k: &str) -> bool => self.0.contains(k);
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> => self.0.iter();
     pub fn get_first(&self, k: &str) -> Option<&str> => self.0.get(k);
     fn get_cow(&self, k: &str) -> Option<Cow<'_, str>> => self.0.get_joined(k);
+    #[cfg(not(target_arch = "wasm32"))]
+    fn from_ntex(map: ntex::http::HeaderMap) -> Self => Self(HttpHeaders::from_ntex_owned(map));
+    #[cfg(not(target_arch = "wasm32"))]
+    fn into_ntex(self) -> ntex::http::HeaderMap => self.0.into_ntex();
+    #[cfg(not(target_arch = "wasm32"))]
+    fn extend_from(&mut self, other: Self) => self.0.extend_from(&other.0);
+  }
+  #[cfg(all(not(target_arch = "wasm32"), any(feature = "static-files", feature = "compression")))]
+  fn append_vary_accept_encoding(&mut self) {
+    if !self.0.get_all("vary").into_iter().any(|v| v.split(',').any(|p| p.trim() == "*" || p.trim().eq_ignore_ascii_case("accept-encoding"))) {
+      self.append_str("vary", "Accept-Encoding");
+    }
   }
 }
 
@@ -243,7 +177,7 @@ impl HttpResponseData {
     #[cfg(not(target_arch = "wasm32"))]
     pub fn status_code(&self) -> ntex::http::StatusCode => ntex::http::StatusCode::from_u16(self.status).unwrap_or(ntex::http::StatusCode::INTERNAL_SERVER_ERROR);
   }
-  pub(crate) fn set_status(&mut self, status: u16) {
+  fn set_status(&mut self, status: u16) {
     if self.status != status {
       self.status_text = None;
     }
@@ -271,121 +205,6 @@ fn canonical_method(m: &str) -> Cow<'static, str> {
 fn empty_params() -> Arc<RouteParams> {
   static EMPTY: LazyLock<Arc<RouteParams>> = LazyLock::new(Arc::default);
   Arc::clone(&EMPTY)
-}
-
-#[derive(Debug)]
-struct ParamDeError(String);
-impl Display for ParamDeError {
-  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-    f.write_str(&self.0)
-  }
-}
-impl std::error::Error for ParamDeError {}
-impl serde::de::Error for ParamDeError {
-  fn custom<T: Display>(msg: T) -> Self {
-    Self(msg.to_string())
-  }
-}
-
-struct ParamValueDe<'de>(&'de str);
-macro_rules! impl_param_parse {
-  ($($fn_name:ident => $visit:ident : $ty:ty),* $(,)?) => {
-    $(fn $fn_name<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-      v.$visit(self.0.parse::<$ty>().map_err(serde::de::Error::custom)?)
-    })*
-  };
-}
-impl<'de> serde::Deserializer<'de> for ParamValueDe<'de> {
-  type Error = ParamDeError;
-  fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_str(self.0)
-  }
-  impl_param_parse!(
-    deserialize_bool => visit_bool: bool,
-    deserialize_i8 => visit_i8: i8,
-    deserialize_i16 => visit_i16: i16,
-    deserialize_i32 => visit_i32: i32,
-    deserialize_i64 => visit_i64: i64,
-    deserialize_i128 => visit_i128: i128,
-    deserialize_u8 => visit_u8: u8,
-    deserialize_u16 => visit_u16: u16,
-    deserialize_u32 => visit_u32: u32,
-    deserialize_u64 => visit_u64: u64,
-    deserialize_u128 => visit_u128: u128,
-    deserialize_f32 => visit_f32: f32,
-    deserialize_f64 => visit_f64: f64,
-  );
-  fn deserialize_char<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    let mut chars = self.0.chars();
-    match (chars.next(), chars.next()) {
-      (Some(c), None) => v.visit_char(c),
-      _ => Err(serde::de::Error::custom("expected a single character")),
-    }
-  }
-  fn deserialize_str<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_str(self.0)
-  }
-  fn deserialize_string<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_str(self.0)
-  }
-  fn deserialize_bytes<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_bytes(self.0.as_bytes())
-  }
-  fn deserialize_byte_buf<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_bytes(self.0.as_bytes())
-  }
-  fn deserialize_option<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_some(self)
-  }
-  fn deserialize_unit<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    if self.0.is_empty() { v.visit_unit() } else { Err(serde::de::Error::custom("expected empty value for unit")) }
-  }
-  fn deserialize_unit_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    self.deserialize_unit(v)
-  }
-  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_newtype_struct(self)
-  }
-  fn deserialize_enum<V: serde::de::Visitor<'de>>(self, name: &'static str, variants: &'static [&'static str], v: V) -> Result<V::Value, Self::Error> {
-    serde::de::value::StrDeserializer::<ParamDeError>::new(self.0).deserialize_enum(name, variants, v)
-  }
-  fn deserialize_identifier<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_str(self.0)
-  }
-  fn deserialize_ignored_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_unit()
-  }
-  serde::forward_to_deserialize_any! { seq tuple tuple_struct map struct }
-}
-
-struct ParamsDe<'de, I> {
-  iter: I,
-  value: Option<&'de str>,
-}
-impl<'de, I: Iterator<Item = (&'de str, &'de str)>> serde::de::MapAccess<'de> for ParamsDe<'de, I> {
-  type Error = ParamDeError;
-  fn next_key_seed<K: serde::de::DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, Self::Error> {
-    let Some((k, v)) = self.iter.next() else { return Ok(None) };
-    self.value = Some(v);
-    seed.deserialize(serde::de::value::StrDeserializer::<ParamDeError>::new(k)).map(Some)
-  }
-  fn next_value_seed<V: serde::de::DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, Self::Error> {
-    let v = self.value.take().ok_or_else(|| serde::de::Error::custom("missing parameter value"))?;
-    seed.deserialize(ParamValueDe(v))
-  }
-}
-impl<'de, I: Iterator<Item = (&'de str, &'de str)>> serde::Deserializer<'de> for ParamsDe<'de, I> {
-  type Error = ParamDeError;
-  fn deserialize_any<V: serde::de::Visitor<'de>>(self, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_map(self)
-  }
-  fn deserialize_newtype_struct<V: serde::de::Visitor<'de>>(self, _name: &'static str, v: V) -> Result<V::Value, Self::Error> {
-    v.visit_newtype_struct(self)
-  }
-  serde::forward_to_deserialize_any! {
-    bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string bytes byte_buf
-    option unit unit_struct seq tuple tuple_struct map struct enum identifier ignored_any
-  }
 }
 
 struct RequestInner {
@@ -478,17 +297,21 @@ impl Request {
       });
       idx.get(key).and_then(|&i| q.get(i)).map(|(_, v)| v.as_str())
     };
-    pub fn query_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str(if self.inner.path_len == self.inner.url.len() { "" } else { &self.inner.url[self.inner.path_len + 1..] }).map_err(|e| herr_code(400, e.to_string(), "INVALID_QUERY"));
+    pub fn query_as[T: DeserializeOwned](&self) -> Res<T> => serde_urlencoded::from_str(if self.inner.path_len == self.inner.url.len() { "" } else { &self.inner.url[self.inner.path_len + 1..] }).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_QUERY"));
     pub fn remote_addr(&self) -> Option<&str> => self.inner.remote_ip.map(|ip| self.inner.remote_addr.get_or_init(|| ip.to_string()).as_str());
     #[cfg(all(not(target_arch = "wasm32"), feature = "rate-limit"))]
     fn remote_ip(&self) -> Option<std::net::IpAddr> => self.inner.remote_ip;
     pub fn headers(&self) -> &Headers => &self.inner.headers;
-    pub fn header(&self, k: &str) -> Option<String> => self.inner.headers.get(k);
+    pub fn header(&self, k: &str) -> Option<Cow<'_, str>> => self.inner.headers.get_cow(k);
+    pub fn header_first(&self, k: &str) -> Option<&str> => self.inner.headers.get_first(k);
     pub fn accepts['a](&self, offered: &'a [&'a str]) -> Option<&'a str> => { let accept = self.inner.headers.get_cow("accept"); http::accept::negotiate_media_type(accept.as_deref(), offered) };
     pub fn params(&self) -> &RouteParams => &self.params;
-    pub fn param(&self, k: &str) -> Option<String> => self.params.get(k).map(str::to_owned);
-    pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.params.get(key).ok_or_else(|| herr_code(400, format!("missing route parameter: {key}"), "INVALID_PARAM"))?.parse::<T>().map_err(|e| herr_code(400, format!("invalid route parameter '{key}': {e}"), "INVALID_PARAM"));
-    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => T::deserialize(ParamsDe { iter: self.params.named.iter().map(|(k, v)| (k.as_str(), v.as_str())), value: None }).map_err(|e| herr_code(400, e.to_string(), "INVALID_PARAM"));
+    pub fn param(&self, k: &str) -> Option<&str> => self.params.get(k);
+    pub fn param_as[T: FromStr](&self, key: &str) -> Res<T> where [T::Err: Display] => self.params.get(key).ok_or_else(|| ServerError::bad_request(format!("missing route parameter: {key}")).with_code("INVALID_PARAM"))?.parse::<T>().map_err(|e| ServerError::bad_request(format!("invalid route parameter '{key}': {e}")).with_code("INVALID_PARAM"));
+    pub fn params_as[T: DeserializeOwned](&self) -> Res<T> => {
+      let encoded = url::form_urlencoded::Serializer::new(String::new()).extend_pairs(self.params.named.iter().map(|(k, v)| (k.as_str(), v.as_str()))).finish();
+      serde_urlencoded::from_str(&encoded).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_PARAM"))
+    };
     pub fn insert_ext[T: Send + Sync + 'static](&self, value: T) -> Option<Arc<T>> => write(&self.inner.extensions.0).get_or_insert_with(HashMap::new).insert(TypeId::of::<T>(), Arc::new(value)).and_then(|p| p.downcast::<T>().ok());
     pub fn ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => read(&self.inner.extensions.0).as_ref().and_then(|m| m.get(&TypeId::of::<T>())).and_then(|v| Arc::clone(v).downcast::<T>().ok());
     pub fn remove_ext[T: Send + Sync + 'static](&self) -> Option<Arc<T>> => write(&self.inner.extensions.0).as_mut().and_then(|m| m.remove(&TypeId::of::<T>())).and_then(|v| v.downcast::<T>().ok());
@@ -589,23 +412,23 @@ impl Request {
     if let Some(ct) = self.inner.headers.get_first("content-type") {
       let m = ct.split(';').next().unwrap_or("").trim();
       if !m.is_empty() && !m.eq_ignore_ascii_case("application/x-www-form-urlencoded") {
-        return Err(herr(415, "Unsupported Media Type"));
+        return Err(ServerError::unsupported_media_type("Unsupported Media Type"));
       }
     }
     Ok(())
   }
   impl_async_delegators! {
     pub fn bytes(&self) -> Res<Vec<u8>> => Ok(Vec::from(self.body_bytes().await?));
-    pub fn text(&self) -> Res<String> => std::str::from_utf8(&self.body_bytes().await?).map(str::to_owned).map_err(|e| herr(400, format!("invalid UTF-8: {e}")));
-    pub fn json[T: DeserializeOwned](&self) -> Res<T> => serde_json::from_slice(&self.body_bytes().await?).map_err(|e| herr_code(400, e.to_string(), "INVALID_JSON"));
+    pub fn text(&self) -> Res<String> => std::str::from_utf8(&self.body_bytes().await?).map(str::to_owned).map_err(|e| ServerError::bad_request(format!("invalid UTF-8: {e}")));
+    pub fn json[T: DeserializeOwned](&self) -> Res<T> => serde_json::from_slice(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_JSON"));
     pub fn form(&self) -> Res<Vec<(String, String)>> => { self.check_form_content_type()?; Ok(url::form_urlencoded::parse(&self.body_bytes().await?).into_owned().collect()) };
-    pub fn form_as[T: DeserializeOwned](&self) -> Res<T> => { self.check_form_content_type()?; serde_urlencoded::from_bytes(&self.body_bytes().await?).map_err(|e| herr_code(400, e.to_string(), "INVALID_FORM")) };
+    pub fn form_as[T: DeserializeOwned](&self) -> Res<T> => { self.check_form_content_type()?; serde_urlencoded::from_bytes(&self.body_bytes().await?).map_err(|e| ServerError::bad_request(e.to_string()).with_code("INVALID_FORM")) };
   }
   pub async fn postcard<T: DeserializeOwned>(&self) -> Res<T> {
     let bytes = self.body_bytes().await?;
     decode_postcard_with_limits(&bytes, self.effective_body_limit().unwrap_or(usize::MAX), DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| match e {
       PostcardDecodeError::PayloadTooLarge { .. } => payload_too_large(),
-      other => herr_code(400, other.to_string(), "INVALID_POSTCARD"),
+      other => ServerError::bad_request(other.to_string()).with_code("INVALID_POSTCARD"),
     })
   }
 }
@@ -680,7 +503,23 @@ impl Response {
     };
     pub fn is_finalized(&self) -> bool => lock(&self.inner).finalized;
     fn finish(&self, body: FinalizedBody) -> &Self => self.with_data(|d, fin| (d.body, *fin) = (body, true));
-    fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Bytes) -> &Self => self.with_data(|d, fin| { if overwrite_ct || !d.headers.has("content-type") { d.headers.set_str("content-type", ct); } (d.body, *fin) = (FinalizedBody::from_bytes(b), true); });
+    fn finish_with_ct(&self, ct: &str, overwrite_ct: bool, b: Vec<u8>) -> &Self => {
+      let mut g = lock(&self.inner);
+      if overwrite_ct || !g.data.headers.has("content-type") {
+        g.data.headers.set_str("content-type", ct);
+      }
+      #[cfg(not(target_arch = "wasm32"))]
+      {
+        g.data.body = FinalizedBody::Empty;
+        g.native = (!b.is_empty()).then(|| NativeBody::Bytes(NativeBytes::from(b)));
+      }
+      #[cfg(target_arch = "wasm32")]
+      {
+        g.data.body = FinalizedBody::from_bytes(Bytes::from(b));
+      }
+      g.finalized = true;
+      self
+    };
     fn finish_empty(&self, status: u16, f: impl FnOnce(&mut Headers)) -> &Self => self.with_data(|d, fin| { d.set_status(status); f(&mut d.headers); (d.body, *fin) = (FinalizedBody::Empty, true); });
     pub fn bytes(&self, d: impl Into<Bytes>) -> &Self => self.finish(FinalizedBody::from_bytes(d.into()));
     #[cfg(not(target_arch = "wasm32"))]
@@ -700,9 +539,10 @@ impl Response {
       g.finalized = true;
       self
     };
-    pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, Bytes::from(text.into().into_bytes()));
-    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, Bytes::from(serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?)));
-    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, Bytes::from(postcard::to_allocvec(value)?)));
+    pub fn text(&self, text: impl Into<String>) -> &Self => self.finish_with_ct("text/plain; charset=utf-8", false, text.into().into_bytes());
+    pub fn html(&self, html: impl Into<String>) -> &Self => self.finish_with_ct("text/html; charset=utf-8", false, html.into().into_bytes());
+    pub fn json[T: Serialize](&self, v: &T) -> Res<&Self> => Ok(self.finish_with_ct("application/json", true, serde_json::to_vec(v).map_err(|e| ServerError::internal(e.to_string()))?));
+    pub fn postcard[T: Serialize](&self, value: &T) -> Res<&Self> => Ok(self.finish_with_ct(crate::protocol::POSTCARD_CONTENT_TYPE, true, postcard::to_allocvec(value)?));
     /// Appends a formatted `Set-Cookie` header using `http::cookie::format_set_cookie`.
     pub fn set_cookie(&self, name: &str, value: &str, options: &http::cookie::CookieOptions) -> Res<&Self> => Ok(self.append_header("set-cookie", format_set_cookie_inner(name, value, options, options.max_age)?));
     /// Appends a `Set-Cookie` header expiring `name` (`Max-Age=0`) while preserving scope attributes from `options`.
@@ -2664,7 +2504,10 @@ pub mod server {
           hdrs.remove(ntex::http::header::CONTENT_LENGTH);
           b.body(Body::from_message(SizedStream::new(len, futures_util::stream::empty::<Result<NB, BoxErr>>())))
         }
-        FinalizedBody::Head { content_length: None } => b.body(Body::None),
+        FinalizedBody::Head { content_length: None } => {
+          hdrs.remove(ntex::http::header::CONTENT_LENGTH);
+          b.body(Body::None)
+        }
         FinalizedBody::Bytes(d) => {
           hdrs.remove(ntex::http::header::CONTENT_LENGTH);
           b.body(bytes_to_native(d))
@@ -3003,9 +2846,45 @@ pub mod protocol {
     Internal(String),
     Core(CoreError),
   }
+  macro_rules! server_error_ctors {
+    ($($name:ident => $status:literal),* $(,)?) => {
+      $(pub fn $name(msg: impl Into<String>) -> Self { Self::http($status, msg) })*
+    };
+  }
   impl ServerError {
     pub fn internal(m: impl Into<String>) -> Self {
       Self::Internal(m.into())
+    }
+    pub fn http(status: u16, msg: impl Into<String>) -> Self {
+      Self::Http(HttpError::new(status, Some(msg)))
+    }
+    server_error_ctors!(
+      bad_request => 400,
+      unauthorized => 401,
+      forbidden => 403,
+      not_found => 404,
+      method_not_allowed => 405,
+      request_timeout => 408,
+      conflict => 409,
+      payload_too_large => 413,
+      unsupported_media_type => 415,
+      unprocessable_entity => 422,
+      too_many_requests => 429,
+      bad_gateway => 502,
+      service_unavailable => 503,
+      gateway_timeout => 504,
+    );
+    pub fn with_code(mut self, code: impl Into<String>) -> Self {
+      if let Self::Http(ref mut e) = self {
+        e.code = Some(code.into());
+      }
+      self
+    }
+    pub fn with_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+      if let Self::Http(ref mut e) = self {
+        e.headers.push((k.into(), v.into()));
+      }
+      self
     }
   }
   impl_from!(
@@ -3238,13 +3117,9 @@ pub mod middleware {
       on_request!(ctx, move |p, next| {
         let matcher = std::sync::Arc::clone(&matcher);
         Box::pin(async move {
-          let mut hosts = p.req.headers().0.get_all("host");
-          let single = match (hosts.next(), hosts.next()) {
-            (Some(v), None) => v.to_str().ok(),
-            _ => None,
-          };
-          if !single.is_some_and(|h| matcher.allows_host(h)) {
-            return Ok(Err(crate::HttpError::new(404, Some("Not Found")).into()));
+          let hosts = p.req.headers().get_all("host");
+          if !matches!(hosts.as_slice(), [h] if matcher.allows_host(h)) {
+            return Ok(Err(crate::ServerError::not_found("Not Found")));
           }
           next().await
         })
@@ -3565,61 +3440,65 @@ pub mod middleware {
       cap: usize,
       seq: u64,
       map: HashMap<String, (u64, Instant, u64)>,
-      order: VecDeque<(String, u64)>,
+      active: VecDeque<(String, u64)>,
+      throttled: VecDeque<(String, u64)>,
     }
     impl Shard {
-      fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
-        while let Some((old, g)) = self.order.front() {
-          match self.map.get(old) {
+      fn pop_expired(queue: &mut VecDeque<(String, u64)>, map: &mut HashMap<String, (u64, Instant, u64)>, now: Instant) {
+        while let Some((old, g)) = queue.front() {
+          match map.get(old) {
             Some(x) if x.2 == *g && now < x.1 => break,
             Some(x) if x.2 == *g => {
-              if let Some((old, _)) = self.order.pop_front() {
-                self.map.remove(&old);
+              if let Some((old, _)) = queue.pop_front() {
+                map.remove(&old);
               }
             }
             _ => {
-              self.order.pop_front();
+              queue.pop_front();
             }
           }
         }
-        let (cnt, exp) = if let Some((cnt, exp, _)) = self.map.get_mut(key).filter(|e| now < e.1) {
-          (cnt, *exp)
+      }
+      fn evict_one(queue: &mut VecDeque<(String, u64)>, map: &mut HashMap<String, (u64, Instant, u64)>) -> bool {
+        while let Some((old, g)) = queue.pop_front() {
+          if map.get(&old).is_some_and(|x| x.2 == g) {
+            map.remove(&old);
+            return true;
+          }
+        }
+        false
+      }
+      fn check(&mut self, key: &str, now: Instant, max: u64, win: Duration) -> RateLimitResult {
+        Self::pop_expired(&mut self.active, &mut self.map, now);
+        Self::pop_expired(&mut self.throttled, &mut self.map, now);
+        let (cnt, exp, promoted) = if let Some((cnt, exp, seq)) = self.map.get_mut(key).filter(|e| now < e.1) {
+          let allowed = *cnt < max;
+          *cnt += u64::from(allowed);
+          let promoted = allowed && *cnt == max;
+          if promoted {
+            self.seq += 1;
+            *seq = self.seq;
+            self.throttled.push_back((key.to_owned(), self.seq));
+          }
+          return RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(*cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) };
         } else {
-          let expired = self.map.contains_key(key);
-          if !expired && self.map.len() >= self.cap {
-            self.map.retain(|_, e| now < e.1);
-            let mut remaining = self.order.len();
-            while self.map.len() >= self.cap && remaining > 0 {
-              remaining -= 1;
-              let Some((old, g)) = self.order.pop_front() else { break };
-              match self.map.get(&old) {
-                Some(x) if x.2 == g => {
-                  if now >= x.1 || x.0 < max {
-                    self.map.remove(&old);
-                  } else {
-                    self.order.push_back((old, g));
-                  }
-                }
-                _ => {}
-              }
-            }
-            if self.map.len() >= self.cap {
-              let min_exp = self.map.values().map(|e| e.1).min().unwrap_or(now + win);
-              let reset_secs = min_exp.saturating_duration_since(now).as_secs().max(1);
-              return RateLimitResult { allowed: false, limit: max, remaining: 0, reset_secs };
-            }
+          if !self.map.contains_key(key) && self.map.len() >= self.cap && !Self::evict_one(&mut self.active, &mut self.map) {
+            Self::evict_one(&mut self.throttled, &mut self.map);
           }
           self.seq += 1;
           let exp = now + win;
           let owned = key.to_owned();
-          self.order.push_back((owned.clone(), self.seq));
-          let entry = self.map.entry(owned).and_modify(|v| *v = (0, exp, self.seq)).or_insert((0, exp, self.seq));
-          (&mut entry.0, exp)
+          let allowed = max > 0;
+          let init_cnt = u64::from(allowed);
+          if init_cnt >= max {
+            self.throttled.push_back((owned.clone(), self.seq));
+          } else {
+            self.active.push_back((owned.clone(), self.seq));
+          }
+          self.map.insert(owned, (init_cnt, exp, self.seq));
+          (init_cnt, exp, allowed)
         };
-        let allowed = *cnt < max;
-        *cnt += u64::from(allowed);
-        let reset_secs = exp.saturating_duration_since(now).as_secs().max(1);
-        RateLimitResult { allowed, limit: max, remaining: max.saturating_sub(*cnt), reset_secs }
+        RateLimitResult { allowed: promoted, limit: max, remaining: max.saturating_sub(cnt), reset_secs: exp.saturating_duration_since(now).as_secs().max(1) }
       }
     }
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3653,7 +3532,8 @@ pub mod middleware {
     impl RateLimitStore {
       pub fn new(cfg: &RateLimitConfig) -> Self {
         let t = cfg.max_keys.max(1);
-        let shards = std::array::from_fn(|i| Mutex::new(Shard { cap: (t / SHARDS + usize::from(i < t % SHARDS)).max(1), seq: 0, map: HashMap::new(), order: VecDeque::new() }));
+        let shards =
+          std::array::from_fn(|i| Mutex::new(Shard { cap: (t / SHARDS + usize::from(i < t % SHARDS)).max(1), seq: 0, map: HashMap::new(), active: VecDeque::new(), throttled: VecDeque::new() }));
         Self { max: cfg.max, window: Duration::from_millis(cfg.window_ms.max(1)), hasher: RandomState::new(), shards }
       }
       pub fn check_at(&self, key: &str, now: Instant) -> RateLimitResult {
@@ -3888,8 +3768,8 @@ pub mod middleware {
       }
       enum OpenedStatic {
         Empty,
-        Inline(Bytes),
-        Stream(Bytes, cordis_fs::ByteStream),
+        Inline(crate::NativeBytes),
+        Stream(crate::NativeBytes, cordis_fs::ByteStream),
       }
       fn apply_common_headers(h: &mut crate::Headers, cfg: &StaticConfig, etag: Option<&str>, last_mod: Option<&str>, pre: Option<&'static str>) {
         if let Some(e) = etag {
@@ -3940,10 +3820,10 @@ pub mod middleware {
                 return Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file grew during read"));
               }
             }
-            Ok(OpenedStatic::Inline(Bytes::from(first)))
+            Ok(OpenedStatic::Inline(crate::NativeBytes::from(first)))
           }
           Some(Ok(first)) if expected_len <= INLINE_STATIC_LIMIT => {
-            let mut buf = bytes::BytesMut::with_capacity(expected_len as usize);
+            let mut buf = ntex::util::BytesMut::with_capacity(expected_len as usize);
             buf.extend_from_slice(&first);
             while let Some(item) = strm.next().await {
               let chunk = item?;
@@ -3957,12 +3837,12 @@ pub mod middleware {
             }
             Ok(OpenedStatic::Inline(buf.freeze()))
           }
-          Some(Ok(first)) => Ok(OpenedStatic::Stream(Bytes::from(first), strm)),
+          Some(Ok(first)) => Ok(OpenedStatic::Stream(crate::NativeBytes::from(first), strm)),
           Some(Err(e)) => Err(e),
           None => Err(FsError::new(FsErrorCode::VersionMismatch, None, "static file truncated during read")),
         }
       }
-      fn exact_length_stream(first: Bytes, rest: cordis_fs::ByteStream, expected_len: u64) -> crate::BoxByteStream {
+      fn exact_length_stream(first: crate::NativeBytes, rest: cordis_fs::ByteStream, expected_len: u64) -> crate::BoxNativeByteStream {
         let remaining = expected_len.saturating_sub(first.len() as u64);
         Box::pin(futures_util::stream::unfold((Some(first), Some(rest), remaining), |(first, rest, mut rem)| async move {
           if let Some(chunk) = first {
@@ -3978,7 +3858,7 @@ pub mod middleware {
               Some(Ok(chunk)) => {
                 rem -= chunk.len() as u64;
                 let next_strm = (rem > 0).then_some(strm);
-                return Some((Ok(Bytes::from(chunk)), (None, next_strm, rem)));
+                return Some((Ok(crate::NativeBytes::from(chunk)), (None, next_strm, rem)));
               }
               Some(Err(e)) => return Some((Err(ServerError::internal(e.to_string())), (None, None, 0))),
               None if rem > 0 => return Some((Err(ServerError::internal("static file truncated during transfer")), (None, None, 0))),
@@ -4089,13 +3969,18 @@ pub mod middleware {
             d.headers.set("content-range", format!("bytes {a}-{b}/{}", s.size));
           }
           d.headers.set("content-length", expected_len.to_string());
-          d.body = match opened {
-            OpenedStatic::Empty => crate::FinalizedBody::Empty,
-            OpenedStatic::Inline(b) => crate::FinalizedBody::from_bytes(b),
-            OpenedStatic::Stream(first, rest) => crate::FinalizedBody::Stream { stream: std::sync::Mutex::new(exact_length_stream(first, rest, expected_len)), content_length: Some(expected_len) },
-          };
+          d.body = crate::FinalizedBody::Empty;
           *fin = true;
         });
+        match opened {
+          OpenedStatic::Empty => {}
+          OpenedStatic::Inline(b) => {
+            res.native_bytes(b);
+          }
+          OpenedStatic::Stream(first, rest) => {
+            res.native_stream(exact_length_stream(first, rest, expected_len));
+          }
+        }
         Ok(None)
       }
       struct FileCandidate {

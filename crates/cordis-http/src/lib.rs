@@ -39,7 +39,17 @@ const AUTO_ACCEPT_ENCODING: &str = "identity";
 #[cfg(not(target_arch = "wasm32"))]
 const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
 
-pub use cordis_ssr::{is_valid_http_field_value, is_valid_http_token};
+/// Returns `true` if `s` is a valid non-empty RFC 9110 HTTP token (`1*tchar`).
+#[inline]
+pub fn is_valid_http_token(s: &str) -> bool {
+  !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'))
+}
+
+/// Returns `true` if `value` is a valid RFC 9110 HTTP field value (`*( HTAB / SP / VCHAR / obs-text )`).
+#[inline]
+pub fn is_valid_http_field_value(value: &str) -> bool {
+  value.bytes().all(|b| b == b'\t' || (0x20..=0x7E).contains(&b) || b >= 0x80)
+}
 
 /// Returns `true` if `s` is a valid RFC 9110 HTTP header value.
 #[inline]
@@ -69,13 +79,7 @@ pub fn sanitize_header_value(v: &str) -> Cow<'_, str> {
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() {
-    return ntex::util::Bytes::new();
-  }
-  match data.try_into_mut() {
-    Ok(mut_buf) => ntex::util::Bytes::from(Vec::from(mut_buf)),
-    Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
-  }
+  if data.is_empty() { ntex::util::Bytes::new() } else { ntex::util::Bytes::copy_from_slice(&data) }
 }
 #[cfg(not(target_arch = "wasm32"))]
 pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
@@ -207,11 +211,16 @@ fn into_lower(mut s: String) -> String {
   s
 }
 
-static EMPTY_HEADERS: LazyLock<Arc<http::HeaderMap<Vec<String>>>> = LazyLock::new(|| Arc::new(http::HeaderMap::default()));
+#[cfg(not(target_arch = "wasm32"))]
+type HeaderMapInner = ntex::http::HeaderMap;
+#[cfg(target_arch = "wasm32")]
+type HeaderMapInner = HashMap<String, Vec<String>>;
+
+static EMPTY_HEADERS: LazyLock<Arc<HeaderMapInner>> = LazyLock::new(|| Arc::new(HeaderMapInner::default()));
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpHeaders {
-  map: Arc<http::HeaderMap<Vec<String>>>,
+  map: Arc<HeaderMapInner>,
 }
 impl Default for HttpHeaders {
   fn default() -> Self {
@@ -221,10 +230,16 @@ impl Default for HttpHeaders {
 impl Serialize for HttpHeaders {
   fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
     use serde::ser::{SerializeMap, SerializeStruct};
-    struct Entries<'a>(&'a http::HeaderMap<Vec<String>>);
+    struct Entries<'a>(&'a HeaderMapInner);
     impl Serialize for Entries<'_> {
       fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(Some(self.0.len()))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        for k in self.0.keys() {
+          let vals: Vec<&str> = self.0.get_all(k).filter_map(|v| v.to_str().ok()).collect();
+          m.serialize_entry(k.as_str(), &vals)?;
+        }
+        #[cfg(target_arch = "wasm32")]
         for (k, vs) in self.0.iter() {
           m.serialize_entry(k.as_str(), vs)?;
         }
@@ -243,14 +258,18 @@ impl<'de> Deserialize<'de> for HttpHeaders {
       #[serde(default)]
       entries: HashMap<String, Vec<String>>,
     }
-    let mut out = http::HeaderMap::<Vec<String>>::default();
+    let mut out = Self::new();
     for (k, vs) in W::deserialize(d)?.entries {
-      if let Ok(name) = http::header::HeaderName::from_bytes(k.as_bytes()) {
-        out.insert(name, vs);
+      for v in vs {
+        out.append(&k, v);
       }
     }
-    Ok(if out.is_empty() { Self::new() } else { Self { map: Arc::new(out) } })
+    Ok(out)
   }
+}
+#[cfg(target_arch = "wasm32")]
+fn lower_key(k: &str) -> Cow<'_, str> {
+  if k.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(k.to_ascii_lowercase()) } else { Cow::Borrowed(k) }
 }
 impl HttpHeaders {
   pub fn new() -> Self {
@@ -262,48 +281,9 @@ impl HttpHeaders {
   pub fn len(&self) -> usize {
     self.map.len()
   }
-  fn set_name(&mut self, name: http::header::HeaderName, v: String) {
-    Arc::make_mut(&mut self.map).insert(name, vec![v]);
-  }
-  fn append_name(&mut self, name: http::header::HeaderName, v: String) {
-    match Arc::make_mut(&mut self.map).entry(name) {
-      http::header::Entry::Occupied(mut e) => e.get_mut().push(v),
-      http::header::Entry::Vacant(e) => {
-        e.insert(vec![v]);
-      }
-    }
-  }
-  pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    if let Ok(name) = http::header::HeaderName::from_bytes(k.as_ref().as_bytes()) {
-      self.set_name(name, v.into());
-    }
-  }
   pub fn with(mut self, k: impl AsRef<str>, v: impl Into<String>) -> Self {
     self.set(k, v);
     self
-  }
-  pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
-    if let Ok(name) = http::header::HeaderName::from_bytes(k.as_ref().as_bytes()) {
-      self.append_name(name, v.into());
-    }
-  }
-  pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
-    if !self.map.contains_key(k) {
-      return None;
-    }
-    Arc::make_mut(&mut self.map).remove(k)
-  }
-  pub fn contains(&self, k: &str) -> bool {
-    self.map.contains_key(k)
-  }
-  pub fn get(&self, k: &str) -> Option<&str> {
-    self.map.get(k).and_then(|v| v.first()).map(String::as_str)
-  }
-  pub fn get_all(&self, k: &str) -> &[String] {
-    self.map.get(k).map_or(&[], Vec::as_slice)
-  }
-  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-    self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
   }
   pub fn set_sanitized(&mut self, k: &str, v: &str) {
     if is_valid_http_token(k) {
@@ -315,6 +295,52 @@ impl HttpHeaders {
       self.append(k, sanitize_header_value(v).into_owned());
     }
   }
+  #[cfg(not(target_arch = "wasm32"))]
+  fn parse_pair(k: &str, v: &str) -> Option<(ntex::http::header::HeaderName, ntex::http::header::HeaderValue)> {
+    let name = ntex::http::header::HeaderName::from_bytes(k.as_bytes()).ok()?;
+    let val = ntex::http::header::HeaderValue::from_bytes(v.as_bytes()).ok()?;
+    Some((name, val))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    let v = v.into();
+    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v) {
+      Arc::make_mut(&mut self.map).insert(n, hv);
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    let v = v.into();
+    if let Some((n, hv)) = Self::parse_pair(k.as_ref(), &v) {
+      Arc::make_mut(&mut self.map).append(n, hv);
+    }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
+    if !self.map.contains_key(k) {
+      return None;
+    }
+    let prev: Vec<String> = self.map.get_all(k).filter_map(|v| v.to_str().ok().map(str::to_owned)).collect();
+    Arc::make_mut(&mut self.map).remove(k);
+    Some(prev)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn contains(&self, k: &str) -> bool {
+    self.map.contains_key(k)
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn get(&self, k: &str) -> Option<&str> {
+    self.map.get(k).and_then(|v| v.to_str().ok())
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn get_all(&self, k: &str) -> Vec<&str> {
+    self.map.get_all(k).filter_map(|v| v.to_str().ok()).collect()
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    self.map.iter().filter_map(|(k, v)| v.to_str().ok().map(|s| (k.as_str(), s)))
+  }
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn extend_from(&mut self, other: &Self) {
     if other.is_empty() {
       return;
@@ -324,14 +350,11 @@ impl HttpHeaders {
       return;
     }
     let map = Arc::make_mut(&mut self.map);
-    for (k, vs) in other.map.iter() {
-      if let Some(dst) = map.get_mut(k) {
-        dst.extend(vs.iter().cloned());
-      } else {
-        map.insert(k.clone(), vs.clone());
-      }
+    for (k, v) in other.map.iter() {
+      map.append(k.clone(), v.clone());
     }
   }
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
     let drop_keys: Vec<_> = self.map.keys().filter(|k| !keep(k.as_str())).cloned().collect();
     if drop_keys.is_empty() {
@@ -342,30 +365,102 @@ impl HttpHeaders {
       map.remove(k);
     }
   }
+  #[cfg(not(target_arch = "wasm32"))]
   pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
-    match self.get_all(k) {
-      [] => None,
-      [only] => Some(Cow::Borrowed(only.as_str())),
-      many => Some(Cow::Owned(many.join(", "))),
+    let mut it = self.map.get_all(k).filter_map(|v| v.to_str().ok());
+    let first = it.next()?;
+    let Some(second) = it.next() else { return Some(Cow::Borrowed(first)) };
+    let mut joined = String::with_capacity(first.len() + 2 + second.len());
+    joined.push_str(first);
+    for v in std::iter::once(second).chain(it) {
+      joined.push_str(", ");
+      joined.push_str(v);
     }
+    Some(Cow::Owned(joined))
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn from_ntex(map: &ntex::http::HeaderMap) -> Self {
-    let mut out = Self::new();
-    for (k, v) in map.iter() {
-      if let Ok(val) = v.to_str() {
-        out.append(k.as_str(), val);
-      }
-    }
-    out
+    if map.is_empty() { Self::new() } else { Self { map: Arc::new(map.clone()) } }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn from_ntex_owned(map: ntex::http::HeaderMap) -> Self {
+    if map.is_empty() { Self::new() } else { Self { map: Arc::new(map) } }
+  }
+  #[cfg(not(target_arch = "wasm32"))]
+  pub fn into_ntex(self) -> ntex::http::HeaderMap {
+    Arc::unwrap_or_clone(self.map)
   }
   #[cfg(not(target_arch = "wasm32"))]
   pub fn write_to_ntex(&self, out: &mut ntex::http::HeaderMap) {
-    use ntex::http::header::{HeaderName, HeaderValue};
-    for (k, v) in self.iter() {
-      if let (Ok(name), Ok(val)) = (HeaderName::from_bytes(k.as_bytes()), HeaderValue::from_str(v)) {
-        out.append(name, val);
-      }
+    for (k, v) in self.map.iter() {
+      out.append(k.clone(), v.clone());
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn set(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    let k = k.as_ref();
+    if is_valid_http_token(k) {
+      Arc::make_mut(&mut self.map).insert(k.to_ascii_lowercase(), vec![v.into()]);
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn append(&mut self, k: impl AsRef<str>, v: impl Into<String>) {
+    let k = k.as_ref();
+    if is_valid_http_token(k) {
+      Arc::make_mut(&mut self.map).entry(k.to_ascii_lowercase()).or_default().push(v.into());
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn remove(&mut self, k: &str) -> Option<Vec<String>> {
+    let lk = lower_key(k);
+    if !self.map.contains_key(lk.as_ref()) {
+      return None;
+    }
+    Arc::make_mut(&mut self.map).remove(lk.as_ref())
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn contains(&self, k: &str) -> bool {
+    self.map.contains_key(lower_key(k).as_ref())
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn get(&self, k: &str) -> Option<&str> {
+    self.map.get(lower_key(k).as_ref()).and_then(|v| v.first()).map(String::as_str)
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn get_all(&self, k: &str) -> Vec<&str> {
+    self.map.get(lower_key(k).as_ref()).map_or_else(Vec::new, |v| v.iter().map(String::as_str).collect())
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
+    self.map.iter().flat_map(|(k, vs)| vs.iter().map(move |v| (k.as_str(), v.as_str())))
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn extend_from(&mut self, other: &Self) {
+    if other.is_empty() {
+      return;
+    }
+    if self.is_empty() {
+      self.map = Arc::clone(&other.map);
+      return;
+    }
+    let map = Arc::make_mut(&mut self.map);
+    for (k, vs) in other.map.iter() {
+      map.entry(k.clone()).or_default().extend(vs.iter().cloned());
+    }
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn retain_keys(&mut self, mut keep: impl FnMut(&str) -> bool) {
+    if self.map.keys().all(|k| keep(k.as_str())) {
+      return;
+    }
+    Arc::make_mut(&mut self.map).retain(|k, _| keep(k.as_str()));
+  }
+  #[cfg(target_arch = "wasm32")]
+  pub fn get_joined(&self, k: &str) -> Option<Cow<'_, str>> {
+    match self.map.get(lower_key(k).as_ref()).map(Vec::as_slice) {
+      None | Some([]) => None,
+      Some([only]) => Some(Cow::Borrowed(only.as_str())),
+      Some(many) => Some(Cow::Owned(many.join(", "))),
     }
   }
 }
@@ -454,6 +549,12 @@ pub enum ResponseType {
   Custom(String),
 }
 
+macro_rules! option_setters {
+  ($($f:ident: $t:ty),* $(,)?) => {
+    $(pub fn $f(mut self, v: $t) -> Self { self.$f = Some(v); self })*
+  };
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct RetryConfig {
   pub max_retries: Option<u32>,
@@ -465,6 +566,18 @@ pub struct RetryConfig {
   pub status_codes: Option<Vec<u16>>,
 }
 impl RetryConfig {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool);
+  pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
+    self.methods = Some(v.into_iter().map(Into::into).collect());
+    self
+  }
+  pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
+    self.status_codes = Some(v.into_iter().collect());
+    self
+  }
   pub fn merge(&self, ov: &Self) -> Self {
     Self {
       max_retries: ov.max_retries.or(self.max_retries),
@@ -886,29 +999,76 @@ impl fmt::Debug for HttpConfig {
   }
 }
 impl HttpConfig {
+  pub fn new() -> Self {
+    Self::default()
+  }
+  option_setters!(
+    timeout: u64,
+    connect_timeout: u64,
+    headers_timeout: u64,
+    body_timeout: u64,
+    redirect: RedirectMode,
+    max_redirects: usize,
+    max_body_bytes: usize,
+    auto_decompress: bool,
+    max_decompression_ratio: usize,
+    keep_alive: bool,
+    retry: RetryConfig,
+    tls: HttpTlsConfig,
+    proxy: ProxyConfig,
+    block_private_ips: bool,
+    allow_loopback: bool,
+  );
+  pub fn base_url(mut self, v: impl Into<String>) -> Self {
+    self.base_url = Some(v.into());
+    self
+  }
+  pub fn header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.headers.push_set(k, v);
+    self
+  }
+  pub fn append_header(mut self, k: impl Into<String>, v: impl Into<String>) -> Self {
+    self.headers.push_append(k, v);
+    self
+  }
+  pub fn omit_header(mut self, k: impl Into<String>) -> Self {
+    self.headers.push_omit(k);
+    self
+  }
+  pub fn headers(mut self, p: HeaderPatch) -> Self {
+    self.headers.extend_from(&p);
+    self
+  }
+  pub fn user_agent(self, v: impl Into<String>) -> Self {
+    self.header("user-agent", v)
+  }
+  pub fn bearer_auth(self, tok: impl AsRef<str>) -> Self {
+    self.header("authorization", format!("Bearer {}", tok.as_ref()))
+  }
+  pub fn with_tls(self, tls: HttpTlsConfig) -> Self {
+    self.tls(tls)
+  }
+  pub fn with_proxy(self, proxy: ProxyConfig) -> Self {
+    self.proxy(proxy)
+  }
   pub fn is_empty(&self) -> bool {
-    matches!(
-      self,
-      Self {
-        base_url: None,
-        timeout: None,
-        connect_timeout: None,
-        headers_timeout: None,
-        body_timeout: None,
-        redirect: None,
-        max_redirects: None,
-        max_body_bytes: None,
-        auto_decompress: None,
-        max_decompression_ratio: None,
-        keep_alive: None,
-        retry: None,
-        tls: None,
-        proxy: None,
-        block_private_ips: None,
-        allow_loopback: None,
-        headers,
-      } if headers.is_empty()
-    )
+    self.headers.is_empty()
+      && self.base_url.is_none()
+      && self.timeout.is_none()
+      && self.connect_timeout.is_none()
+      && self.headers_timeout.is_none()
+      && self.body_timeout.is_none()
+      && self.redirect.is_none()
+      && self.max_redirects.is_none()
+      && self.max_body_bytes.is_none()
+      && self.auto_decompress.is_none()
+      && self.max_decompression_ratio.is_none()
+      && self.keep_alive.is_none()
+      && self.retry.is_none()
+      && self.tls.is_none()
+      && self.proxy.is_none()
+      && self.block_private_ips.is_none()
+      && self.allow_loopback.is_none()
   }
   pub fn merge(&self, ov: &Self) -> Self {
     let mut headers = self.headers.clone();
@@ -938,14 +1098,6 @@ impl HttpConfig {
   }
   pub fn merge_all<'a>(configs: impl IntoIterator<Item = &'a Self>) -> Self {
     configs.into_iter().fold(Self::default(), |a, c| a.merge(c))
-  }
-  pub fn with_tls(mut self, tls: HttpTlsConfig) -> Self {
-    self.tls = Some(tls);
-    self
-  }
-  pub fn with_proxy(mut self, proxy: ProxyConfig) -> Self {
-    self.proxy = Some(proxy);
-    self
   }
   pub fn effective_keep_alive(&self) -> bool {
     self.keep_alive.unwrap_or(true)
@@ -2542,78 +2694,90 @@ pub mod codec {
     .and_then(|(ls, buf, r)| r.map(|out| (ls, buf, out)))
   }
 
+  struct CoalescedBatch {
+    batch: BatchInput,
+    eof: bool,
+    stalled: bool,
+  }
+
+  async fn coalesce_batch<S, E>(stream: &mut S, buf: &mut Vec<u8>, cap: usize, max_in: Option<usize>, total_in: &mut usize, max_err: impl Fn() -> E) -> Result<CoalescedBatch, E>
+  where
+    S: Stream<Item = Result<Bytes, E>> + Unpin,
+  {
+    buf.clear();
+    let (mut batch, mut eof, mut stalled) = (BatchInput::Empty, false, false);
+    let push = |c: Bytes, batch: &mut BatchInput, buf: &mut Vec<u8>, total_in: &mut usize| -> Result<(), E> {
+      if c.is_empty() {
+        return Ok(());
+      }
+      *total_in = total_in.saturating_add(c.len());
+      if max_in.is_some_and(|m| *total_in > m) {
+        return Err(max_err());
+      }
+      batch.push(c, buf);
+      Ok(())
+    };
+    while batch.len(buf) == 0 && !eof {
+      match stream.next().await {
+        Some(Ok(c)) => push(c, &mut batch, buf, total_in)?,
+        Some(Err(e)) => return Err(e),
+        None => eof = true,
+      }
+    }
+    while !eof && batch.len(buf) < cap {
+      match poll_fn(|cx| match Pin::new(&mut *stream).poll_next(cx) {
+        Poll::Ready(item) => Poll::Ready(Some(item)),
+        Poll::Pending => Poll::Ready(None),
+      })
+      .await
+      {
+        Some(Some(Ok(c))) => push(c, &mut batch, buf, total_in)?,
+        Some(Some(Err(e))) => return Err(e),
+        Some(None) => eof = true,
+        None => {
+          stalled = true;
+          break;
+        }
+      }
+    }
+    Ok(CoalescedBatch { batch, eof, stalled })
+  }
+
+  fn trim_buf(buf: &mut Vec<u8>, eof: bool, cap: usize) {
+    if !eof && buf.capacity() > cap.saturating_mul(4) {
+      buf.clear();
+      buf.shrink_to(cap.saturating_mul(2));
+    }
+  }
+
   pub(super) fn wrap_response(mut resp: HttpResponse, encs: &[CompressionEncoding], max_body: Option<usize>, max_ratio: Option<usize>) -> Result<HttpResponse, HttpError> {
     if encs.len() > 4 {
       return Err(HttpError::decode_error("too many stacked content-encoding layers"));
     }
     let (guard, raw) = (resp.body.take_abort_guard(), resp.body.into_stream());
     let layers: Vec<StreamDecoder> = encs.iter().rev().copied().map(StreamDecoder::new).collect();
-    let max_retained_cap = DECOMPRESS_COALESCE_CAP.saturating_mul(2);
-    let decoded = stream::unfold(Some((raw, layers, Vec::<u8>::new(), 0usize, 0usize, false)), move |state| async move {
-      let (mut raw, mut layers, mut buf, mut comp_in, mut dec_out, mut seen) = state?;
+    let decoded = stream::unfold(Some((raw, layers, Vec::<u8>::new(), 0usize, 0usize)), move |state| async move {
+      let (mut raw, mut layers, mut buf, mut comp_in, mut dec_out) = state?;
       loop {
-        buf.clear();
-        let mut batch = BatchInput::Empty;
-        let mut eof = false;
-        while batch.len(&buf) == 0 && !eof {
-          match raw.next().await {
-            Some(Ok(c)) if c.is_empty() => continue,
-            Some(Ok(c)) => {
-              seen = true;
-              comp_in = comp_in.saturating_add(c.len());
-              if max_body.is_some_and(|m| comp_in > m) {
-                return Some((Err(HttpError::decode_error("compressed body exceeded max_body_bytes")), None));
-              }
-              batch.push(c, &mut buf);
-            }
-            Some(Err(e)) => return Some((Err(e), None)),
-            None => eof = true,
-          }
-        }
-        if eof && !seen {
+        let CoalescedBatch { batch, eof, stalled } =
+          match coalesce_batch(&mut raw, &mut buf, DECOMPRESS_COALESCE_CAP, max_body, &mut comp_in, || HttpError::decode_error("compressed body exceeded max_body_bytes")).await {
+            Ok(cb) => cb,
+            Err(e) => return Some((Err(e), None)),
+          };
+        if eof && comp_in == 0 {
           return None;
-        }
-        let mut stalled = false;
-        while !eof && batch.len(&buf) < DECOMPRESS_COALESCE_CAP {
-          match poll_fn(|cx| match Pin::new(&mut raw).poll_next(cx) {
-            Poll::Ready(item) => Poll::Ready(Some(item)),
-            Poll::Pending => Poll::Ready(None),
-          })
-          .await
-          {
-            Some(Some(Ok(c))) if c.is_empty() => continue,
-            Some(Some(Ok(c))) => {
-              seen = true;
-              comp_in = comp_in.saturating_add(c.len());
-              if max_body.is_some_and(|m| comp_in > m) {
-                return Some((Err(HttpError::decode_error("compressed body exceeded max_body_bytes")), None));
-              }
-              batch.push(c, &mut buf);
-            }
-            Some(Some(Err(e))) => return Some((Err(e), None)),
-            Some(None) => eof = true,
-            None => {
-              stalled = true;
-              break;
-            }
-          }
         }
         let b = match Budget::compute(max_body, max_ratio, comp_in, dec_out) {
           Ok(b) => b,
           Err(e) => return Some((Err(e), None)),
         };
-        let batch_len = batch.len(&buf);
-        let offload = batch_len >= DECOMPRESS_OFFLOAD_THRESHOLD || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD);
+        let offload = batch.len(&buf) >= DECOMPRESS_OFFLOAD_THRESHOLD || (eof && comp_in >= DECOMPRESS_OFFLOAD_THRESHOLD);
         let (next_ls, returned_buf, cur) = match run_layers(layers, batch, buf, b, eof, stalled && !eof, offload).await {
           Ok(triple) => triple,
           Err(e) => return Some((Err(e), None)),
         };
-        layers = next_ls;
-        buf = returned_buf;
-        if !eof && buf.capacity() > DECOMPRESS_COALESCE_CAP.saturating_mul(4) {
-          buf.clear();
-          buf.shrink_to(max_retained_cap);
-        }
+        (layers, buf) = (next_ls, returned_buf);
+        trim_buf(&mut buf, eof, DECOMPRESS_COALESCE_CAP);
         if cur.is_empty() {
           if eof {
             return None;
@@ -2624,7 +2788,7 @@ pub mod codec {
         if let Err(e) = Budget::compute(max_body, max_ratio, comp_in, dec_out) {
           return Some((Err(e), None));
         }
-        return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, buf, comp_in, dec_out, seen))));
+        return Some((Ok(Bytes::from(cur)), (!eof).then_some((raw, layers, buf, comp_in, dec_out))));
       }
     });
     resp.headers.remove("content-encoding");
@@ -2713,36 +2877,14 @@ pub mod codec {
     E: Send + 'static,
     S: Stream<Item = Result<Bytes, E>> + Send + Unpin + 'static,
   {
-    let max_retained_cap = offload_threshold.saturating_mul(2);
     Box::pin(stream::unfold(Some((inp, None::<StreamEncoder>, Vec::<u8>::new(), 0usize)), move |st| async move {
       let (mut inp, mut enc_state, mut buf, mut total_in) = st?;
       loop {
-        buf.clear();
-        let mut batch = BatchInput::Empty;
-        let mut eof = false;
-        while batch.len(&buf) == 0 && !eof {
-          match inp.next().await {
-            Some(Ok(c)) => batch.push(c, &mut buf),
-            Some(Err(err)) => return Some((Err(err), None)),
-            None => eof = true,
-          }
-        }
-        while !eof && batch.len(&buf) < offload_threshold {
-          match poll_fn(|cx| match Pin::new(&mut inp).poll_next(cx) {
-            Poll::Ready(item) => Poll::Ready(Some(item)),
-            Poll::Pending => Poll::Ready(None),
-          })
-          .await
-          {
-            Some(Some(Ok(c))) => batch.push(c, &mut buf),
-            Some(Some(Err(err))) => return Some((Err(err), None)),
-            Some(None) => eof = true,
-            None => break,
-          }
-        }
-        let batch_len = batch.len(&buf);
-        total_in = total_in.saturating_add(batch_len);
-        let offload = batch_len >= offload_threshold || (eof && total_in >= offload_threshold);
+        let CoalescedBatch { batch, eof, .. } = match coalesce_batch(&mut inp, &mut buf, offload_threshold, None, &mut total_in, || unreachable!()).await {
+          Ok(cb) => cb,
+          Err(err) => return Some((Err(err), None)),
+        };
+        let offload = batch.len(&buf) >= offload_threshold || (eof && total_in >= offload_threshold);
         let res = match maybe_offload(offload, move || {
           let pair = compress_batch(enc, enc_state, batch.as_slice(&buf), eof);
           (buf, pair)
@@ -2750,16 +2892,12 @@ pub mod codec {
         .await
         {
           Ok((returned_buf, (next_state, r))) => {
-            buf = returned_buf;
-            enc_state = next_state;
+            (buf, enc_state) = (returned_buf, next_state);
             r
           }
           Err(err) => return Some((Err(map_err(err)), None)),
         };
-        if !eof && buf.capacity() > offload_threshold.saturating_mul(4) {
-          buf.clear();
-          buf.shrink_to(max_retained_cap);
-        }
+        trim_buf(&mut buf, eof, offload_threshold);
         match res {
           Ok(v) if eof => return (!v.is_empty()).then(|| (Ok(Bytes::from(v)), None)),
           Ok(v) if !v.is_empty() => return Some((Ok(Bytes::from(v)), Some((inp, enc_state, buf, total_in)))),
@@ -3013,7 +3151,7 @@ impl CompiledConfig {
     let auto_dec = config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range");
     let headers_auto_dec = if auto_dec {
       let mut h = headers.clone();
-      h.set_name(http::header::ACCEPT_ENCODING, AUTO_ACCEPT_ENCODING.to_owned());
+      h.set("accept-encoding", AUTO_ACCEPT_ENCODING);
       h
     } else {
       headers.clone()
@@ -3193,7 +3331,7 @@ impl Http {
           }
           let auto_dec = merged.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range");
           if auto_dec {
-            headers.set_name(http::header::ACCEPT_ENCODING, AUTO_ACCEPT_ENCODING.to_owned());
+            headers.set("accept-encoding", AUTO_ACCEPT_ENCODING);
           }
           (headers, auto_dec)
         };
@@ -3225,13 +3363,13 @@ impl Http {
     if let Some(ct) = body.default_content_type()
       && !base_headers.contains("content-type")
     {
-      base_headers.set_name(http::header::CONTENT_TYPE, ct.to_owned());
+      base_headers.set("content-type", ct);
     }
     if let RequestBody::Stream { content_length: Some(len), .. } = &body
       && !base_headers.contains("content-length")
       && !base_headers.contains("transfer-encoding")
     {
-      base_headers.set_name(http::header::CONTENT_LENGTH, len.to_string());
+      base_headers.set("content-length", len.to_string());
     }
     let policy = HopPolicy {
       redirect_mode: eff.redirect.unwrap_or(RedirectMode::Follow),
@@ -3242,6 +3380,53 @@ impl Http {
     };
     let max_retries = retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let caller_sig = req_cfg.signal.as_ref();
+    #[cfg(not(target_arch = "wasm32"))]
+    struct DeadlineGuard {
+      ctrl: Option<AbortController>,
+      _sub: Option<AbortSubscription>,
+      timer: Option<tokio::task::JoinHandle<()>>,
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    impl Drop for DeadlineGuard {
+      fn drop(&mut self) {
+        if let Some(t) = self.timer.take() {
+          t.abort();
+        }
+        if let Some(c) = self.ctrl.take() {
+          c.abort_with_reason("request cancelled");
+        }
+      }
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    let (deadline_sig, deadline_meta) = match eff.timeout.filter(|&ms| ms > 0) {
+      Some(ms) => {
+        let dl = tokio::time::Instant::now() + Duration::from_millis(ms);
+        let ctrl = AbortController::new();
+        let eff_sig = ctrl.signal();
+        let sub = caller_sig.map(|sig| {
+          let c = ctrl.clone();
+          sig.on_abort_with_reason_scoped(move |reason| c.abort_with_reason(reason))
+        });
+        if let Some(sig) = caller_sig
+          && let Some(reason) = sig.reason()
+        {
+          ctrl.abort_with_reason(reason);
+        }
+        let timer = tokio::runtime::Handle::try_current().ok().map(|h| {
+          let c = ctrl.clone();
+          h.spawn(async move {
+            tokio::time::sleep_until(dl).await;
+            c.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
+          })
+        });
+        (Some(eff_sig), Some((dl, ms, ctrl.clone(), DeadlineGuard { ctrl: Some(ctrl), _sub: sub, timer })))
+      }
+      None => (None, None),
+    };
+    #[cfg(not(target_arch = "wasm32"))]
+    let active_sig: Option<&AbortSignal> = deadline_sig.as_ref().or(caller_sig);
+    #[cfg(target_arch = "wasm32")]
+    let active_sig: Option<&AbortSignal> = caller_sig;
     let mut base_init = Some(FetchInit {
       method: method.clone(),
       headers: base_headers,
@@ -3253,7 +3438,7 @@ impl Http {
       headers_timeout: eff.headers_timeout.or(eff.timeout),
       body_timeout: eff.body_timeout.or(eff.timeout),
       max_body_bytes: policy.max_body,
-      signal: caller_sig.cloned(),
+      signal: active_sig.cloned(),
       pinned_addrs: req_cfg.pinned_addrs.take(),
       block_private_ips: eff.block_private_ips.unwrap_or(false),
       allow_loopback: eff.allow_loopback.unwrap_or(false),
@@ -3265,12 +3450,12 @@ impl Http {
     let run_attempts = async {
       let mut attempt = 0u32;
       loop {
-        check_abort(caller_sig, &method, target.as_str())?;
+        check_abort(active_sig, &method, target.as_str())?;
         let is_last = attempt >= max_retries;
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
         let mut init = if is_last { base_init.take() } else { base_init.clone() }.ok_or_else(|| HttpError::config_error("request state exhausted"))?;
         init.body = attempt_body;
-        let res = self.fetch_single_attempt(&target, init, eff_ref, &hop_ctx, caller_sig).await;
+        let res = self.fetch_single_attempt(&target, init, eff_ref, &hop_ctx, active_sig).await;
         let Some(p) = retry_policy.as_ref().filter(|_| !is_last) else { return res };
         let wait = match &res {
           Ok(resp) if p.allows_status(resp.status) => {
@@ -3281,22 +3466,23 @@ impl Http {
           Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
           _ => return res,
         };
-        check_abort(caller_sig, &method, target.as_str())?;
-        sleep_with_abort(wait, caller_sig, &method, target.as_str()).await?;
+        check_abort(active_sig, &method, target.as_str())?;
+        sleep_with_abort(wait, active_sig, &method, target.as_str()).await?;
         attempt += 1;
       }
     };
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(ms) = eff.timeout.filter(|&ms| ms > 0) {
-      let dl = tokio::time::Instant::now() + Duration::from_millis(ms);
+    if let Some((dl, ms, ctrl, mut guard)) = deadline_meta {
       let resp = match tokio::time::timeout_at(dl, run_attempts).await {
         Ok(res) => res?,
-        Err(_) => return Err(HttpError::timeout(&method, target.as_str(), ms)),
+        Err(_) => {
+          ctrl.abort_with_reason(format!("{DEADLINE_TIMEOUT_PREFIX}{ms}"));
+          guard.ctrl = None;
+          return Err(HttpError::timeout(&method, target.as_str(), ms));
+        }
       };
       resp.body.wrap_deadline(dl, ms, method, sanitize_parsed_url(&target));
-      if let Some(sig) = caller_sig {
-        resp.body.set_abort_guard(Arc::new(sig.on_abort_with_reason_scoped(|_| {})));
-      }
+      resp.body.set_abort_guard(Arc::new(guard));
       return Ok(resp);
     }
     run_attempts.await
@@ -4351,46 +4537,25 @@ mod transport_native {
   enum ProxyWritePhase {
     RequestLine,
     Headers { content_length: Option<u64>, chunked: bool },
-    FixedBody(u64),
+    Body { rem: u64, next_chunked: bool },
     ChunkSize,
-    ChunkData(u64),
     ChunkTrailers,
     Failed,
   }
   #[derive(Debug)]
-  struct ProxyWriteState {
-    phase: ProxyWritePhase,
-    line_buf: Vec<u8>,
-  }
-  #[derive(Debug)]
   struct ProxyOriginPrefix {
     origin: String,
-    state: RefCell<ProxyWriteState>,
+    state: RefCell<(ProxyWritePhase, Vec<u8>)>,
   }
   impl ProxyOriginPrefix {
     fn new(origin: String) -> Self {
-      Self { origin, state: RefCell::new(ProxyWriteState { phase: ProxyWritePhase::RequestLine, line_buf: Vec::new() }) }
+      Self { origin, state: RefCell::new((ProxyWritePhase::RequestLine, Vec::new())) }
     }
-    fn find_lf(pages: &ntex::util::BytePages) -> Option<usize> {
-      let mut offset = 0usize;
-      for slice in pages.iter() {
-        if let Some(rel) = memchr::memchr(b'\n', slice) {
-          return Some(offset + rel);
-        }
-        offset += slice.len();
+    fn handle_line(&self, phase: &mut ProxyWritePhase, line: &[u8], dst: &mut ntex::util::BytePages) -> io::Result<()> {
+      fn trim_crlf(l: &[u8]) -> &[u8] {
+        l.strip_suffix(b"\r\n").or_else(|| l.strip_suffix(b"\n")).unwrap_or(l)
       }
-      None
-    }
-    fn take_line_from(pages: &mut ntex::util::BytePages, lf_pos: usize, line_buf: &mut Vec<u8>) -> Vec<u8> {
-      let mut out = std::mem::take(line_buf);
-      let head = pages.split_to(lf_pos + 1);
-      for slice in head.iter() {
-        out.extend_from_slice(slice);
-      }
-      out
-    }
-    fn handle_line(&self, st: &mut ProxyWriteState, line: &[u8], dst: &mut ntex::util::BytePages) -> io::Result<()> {
-      match st.phase {
+      match phase {
         ProxyWritePhase::RequestLine => {
           if let Some(sp) = memchr::memchr(b' ', line)
             && line.get(sp + 1) == Some(&b'/')
@@ -4401,16 +4566,16 @@ mod transport_native {
           } else {
             dst.extend_from_slice(line);
           }
-          st.phase = ProxyWritePhase::Headers { content_length: None, chunked: false };
+          *phase = ProxyWritePhase::Headers { content_length: None, chunked: false };
         }
-        ProxyWritePhase::Headers { ref mut content_length, ref mut chunked } => {
+        ProxyWritePhase::Headers { content_length, chunked } => {
           dst.extend_from_slice(line);
-          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+          let trimmed = trim_crlf(line);
           if trimmed.is_empty() {
-            st.phase = if *chunked {
+            *phase = if *chunked {
               ProxyWritePhase::ChunkSize
-            } else if let Some(cl) = content_length.filter(|&n| n > 0) {
-              ProxyWritePhase::FixedBody(cl)
+            } else if let Some(rem) = content_length.filter(|&n| n > 0) {
+              ProxyWritePhase::Body { rem, next_chunked: false }
             } else {
               ProxyWritePhase::RequestLine
             };
@@ -4428,52 +4593,48 @@ mod transport_native {
           }
         }
         ProxyWritePhase::ChunkSize => {
-          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
+          let trimmed = trim_crlf(line);
           let size_part = memchr::memchr(b';', trimmed).map_or(trimmed, |i| &trimmed[..i]);
-          let parsed = std::str::from_utf8(size_part).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok());
-          let Some(chunk_size) = parsed else {
-            st.phase = ProxyWritePhase::Failed;
+          let Some(chunk_size) = std::str::from_utf8(size_part).ok().map(str::trim).filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_hexdigit())).and_then(|s| u64::from_str_radix(s, 16).ok())
+          else {
+            *phase = ProxyWritePhase::Failed;
             return Err(io::Error::new(io::ErrorKind::InvalidData, "invalid HTTP chunk size in proxy request"));
           };
-          let next_phase = match chunk_size {
+          let next = match chunk_size {
             0 => ProxyWritePhase::ChunkTrailers,
             n => match n.checked_add(2) {
-              Some(rem) => ProxyWritePhase::ChunkData(rem),
+              Some(rem) => ProxyWritePhase::Body { rem, next_chunked: true },
               None => {
-                st.phase = ProxyWritePhase::Failed;
+                *phase = ProxyWritePhase::Failed;
                 return Err(io::Error::new(io::ErrorKind::InvalidData, "HTTP chunk size overflow in proxy request"));
               }
             },
           };
           dst.extend_from_slice(line);
-          st.phase = next_phase;
+          *phase = next;
         }
         ProxyWritePhase::ChunkTrailers => {
           dst.extend_from_slice(line);
-          let trimmed = line.strip_suffix(b"\r\n").or_else(|| line.strip_suffix(b"\n")).unwrap_or(line);
-          if trimmed.is_empty() {
-            st.phase = ProxyWritePhase::RequestLine;
+          if trim_crlf(line).is_empty() {
+            *phase = ProxyWritePhase::RequestLine;
           }
         }
-        ProxyWritePhase::FixedBody(_) | ProxyWritePhase::ChunkData(_) => {
-          dst.extend_from_slice(line);
-        }
-        ProxyWritePhase::Failed => {
-          return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing"));
-        }
+        ProxyWritePhase::Body { .. } => dst.extend_from_slice(line),
+        ProxyWritePhase::Failed => return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing")),
       }
       Ok(())
     }
     fn process_write_pages(&self, src: &mut ntex::util::BytePages, dst: &mut ntex::util::BytePages) -> io::Result<()> {
-      let mut st = self.state.borrow_mut();
+      let mut guard = self.state.borrow_mut();
+      let (phase, line_buf) = &mut *guard;
       while !src.is_empty() {
-        match st.phase {
+        match phase {
           ProxyWritePhase::Failed => {
             src.clear();
-            st.line_buf.clear();
+            line_buf.clear();
             return Err(io::Error::new(io::ErrorKind::InvalidData, "proxy request stream closed after invalid framing"));
           }
-          ProxyWritePhase::FixedBody(ref mut rem) => {
+          ProxyWritePhase::Body { rem, next_chunked } => {
             let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
             if take == src.len() {
               src.move_to(dst);
@@ -4482,32 +4643,29 @@ mod transport_native {
             }
             *rem -= take as u64;
             if *rem == 0 {
-              st.phase = ProxyWritePhase::RequestLine;
+              *phase = if *next_chunked { ProxyWritePhase::ChunkSize } else { ProxyWritePhase::RequestLine };
             }
           }
-          ProxyWritePhase::ChunkData(ref mut rem) => {
-            let take = usize::try_from(*rem).unwrap_or(usize::MAX).min(src.len());
-            if take == src.len() {
-              src.move_to(dst);
-            } else {
-              src.split_into(take, dst);
-            }
-            *rem -= take as u64;
-            if *rem == 0 {
-              st.phase = ProxyWritePhase::ChunkSize;
-            }
-          }
-          ProxyWritePhase::RequestLine | ProxyWritePhase::Headers { .. } | ProxyWritePhase::ChunkSize | ProxyWritePhase::ChunkTrailers => {
-            if let Some(lf) = Self::find_lf(src) {
-              let line = Self::take_line_from(src, lf, &mut st.line_buf);
-              if let Err(e) = self.handle_line(&mut st, &line, dst) {
+          _ => {
+            let mut offset = 0usize;
+            let lf = src.iter().find_map(|s| {
+              let found = memchr::memchr(b'\n', s).map(|r| offset + r);
+              offset += s.len();
+              found
+            });
+            if let Some(lf) = lf {
+              let mut line = std::mem::take(line_buf);
+              for slice in src.split_to(lf + 1).iter() {
+                line.extend_from_slice(slice);
+              }
+              if let Err(e) = self.handle_line(phase, &line, dst) {
                 src.clear();
-                st.line_buf.clear();
+                line_buf.clear();
                 return Err(e);
               }
             } else {
               for slice in src.iter() {
-                st.line_buf.extend_from_slice(slice);
+                line_buf.extend_from_slice(slice);
               }
               src.clear();
             }
@@ -4544,9 +4702,7 @@ mod transport_native {
     }
     fn process_write_buf(&self, buf: &FilterBuf<'_>) -> io::Result<()> {
       let mut res = Ok(());
-      buf.with_write_buffers(|src, dst| {
-        res = self.process_write_pages(src, dst);
-      });
+      buf.with_write_buffers(|src, dst| res = self.process_write_pages(src, dst));
       res
     }
   }
@@ -4560,32 +4716,37 @@ mod transport_native {
     type Error = io::Error;
     fn decode(&self, src: &mut NtexBytesMut) -> Result<Option<Self::Item>, Self::Error> {
       let inv = |m: &'static str| io::Error::new(io::ErrorKind::InvalidData, m);
-      let mut headers = [httparse::EMPTY_HEADER; 64];
-      let mut resp = httparse::Response::new(&mut headers);
-      let status = resp.parse(src).map_err(|_| inv("malformed proxy CONNECT response"))?;
-      let head_len = match status {
-        httparse::Status::Partial => {
-          return if src.len() > MAX_CONNECT_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
-        }
-        httparse::Status::Complete(n) => {
-          if n > MAX_CONNECT_HEAD_BYTES {
-            return Err(inv("proxy CONNECT response header too large"));
-          }
-          n
-        }
+      let scan = &src[..src.len().min(MAX_CONNECT_HEAD_BYTES)];
+      let Some(end) = scan.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return if src.len() > MAX_CONNECT_HEAD_BYTES { Err(inv("proxy CONNECT response header too large")) } else { Ok(None) };
       };
-      if !matches!(resp.version, Some(0 | 1)) {
-        return Err(inv("invalid HTTP version in proxy CONNECT response"));
+      let head = src.split_to(end + 4);
+      let mut lines = head[..end + 2].split_inclusive(|&b| b == b'\n');
+      let status_line = lines.next().and_then(|l| l.strip_suffix(b"\r\n")).ok_or_else(|| inv("malformed proxy CONNECT response"))?;
+      let rest = status_line.strip_prefix(b"HTTP/1.1 ").or_else(|| status_line.strip_prefix(b"HTTP/1.0 ")).ok_or_else(|| inv("invalid HTTP version in proxy CONNECT response"))?;
+      if rest.len() < 3 || !rest[..3].iter().all(u8::is_ascii_digit) || matches!(rest.get(3), Some(&b) if b != b' ') {
+        return Err(inv("invalid HTTP status code in proxy CONNECT response"));
       }
-      let code = resp.code.ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
-      let status_code = StatusCode::from_u16(code).map_err(|_| inv("invalid HTTP status code in proxy CONNECT response"))?;
-      let reason = resp.reason.unwrap_or("").trim().to_owned();
-      for h in resp.headers.iter() {
-        HeaderName::from_bytes(h.name.as_bytes()).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
-        HeaderValue::from_bytes(h.value).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
+      let code =
+        std::str::from_utf8(&rest[..3]).ok().and_then(|s| s.parse::<u16>().ok()).and_then(|c| StatusCode::from_u16(c).ok()).ok_or_else(|| inv("invalid HTTP status code in proxy CONNECT response"))?;
+      let reason_bytes = rest.get(4..).unwrap_or(&[]);
+      let reason = std::str::from_utf8(reason_bytes).ok().filter(|s| super::is_valid_http_field_value(s)).ok_or_else(|| inv("malformed proxy CONNECT response"))?.trim().to_owned();
+      let mut count = 0usize;
+      for raw in lines {
+        count += 1;
+        if count > 64 {
+          return Err(inv("malformed proxy CONNECT response"));
+        }
+        let line = raw.strip_suffix(b"\r\n").ok_or_else(|| inv("malformed proxy CONNECT response"))?;
+        let Some(colon) = memchr::memchr(b':', line) else { return Err(inv("invalid header in proxy CONNECT response")) };
+        let (name, val) = (&line[..colon], line[colon + 1..].trim_ascii());
+        if name.is_empty() || name.iter().any(|&b| b == b' ' || b == b'\t') {
+          return Err(inv("invalid header in proxy CONNECT response"));
+        }
+        HeaderName::from_bytes(name).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
+        HeaderValue::from_bytes(val).map_err(|_| inv("invalid header in proxy CONNECT response"))?;
       }
-      let _ = src.split_to(head_len);
-      Ok(Some((status_code.as_u16(), reason)))
+      Ok(Some((code.as_u16(), reason)))
     }
   }
 
@@ -4864,7 +5025,7 @@ mod transport_native {
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   enum PoolKeyTarget {
     Direct,
-    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
+    Proxy { is_https: bool, host: String, port: u16, proxy_addr: Option<SocketAddr>, target_addr: Option<SocketAddr>, auth: Option<[u8; 32]> },
   }
   #[derive(Debug, Clone, PartialEq, Eq, Hash)]
   struct ClientPoolKey {
@@ -5034,7 +5195,7 @@ mod transport_native {
       };
       validate_request_headers(&init.headers)?;
       let method = Method::from_bytes(init.method.as_bytes()).map_err(|_| HttpError::config_error(format!("invalid HTTP method: {}", init.method)))?;
-      let wants_close = init.keep_alive == Some(false) || init.headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
+      let wants_close = init.keep_alive == Some(false) || init.headers.get_all("connection").into_iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("close")));
       let is_https = url.scheme().eq_ignore_ascii_case("https");
       let zero_pin_ttl = init.block_private_ips && env.pin_ttl.is_zero();
       let no_ka = wants_close || zero_pin_ttl || (init.proxy.is_some() && !is_https && !init.body.is_replayable());
@@ -5042,10 +5203,10 @@ mod transport_native {
       let dns_gen = if init.block_private_ips { env.dns.generation() } else { 0 };
       let base_key =
         PoolKeyBase { tls: if init.proxy.is_some() && !is_https { None } else { tls_digest }, no_ka, connect_to: connect_timeout, bp: init.block_private_ips, lb: init.allow_loopback, dns_gen };
-      let pool_key = ClientPoolKey {
+      let make_pool_key = |target_addr: Option<SocketAddr>| ClientPoolKey {
         base: base_key,
         target: match &init.proxy {
-          Some(proxy) => PoolKeyTarget::Proxy { is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, auth: proxy.auth_digest() },
+          Some(proxy) => PoolKeyTarget::Proxy { is_https, host: proxy.host.to_ascii_lowercase(), port: proxy.port, proxy_addr: resolved_proxy_addr, target_addr, auth: proxy.auth_digest() },
           None => PoolKeyTarget::Direct,
         },
       };
@@ -5088,9 +5249,12 @@ mod transport_native {
         None => vec![None],
       };
       let to_spec = req_timeout.map(|ms| (Duration::from_millis(ms), ms));
-      let client = get_or_build_client(&env, &init, &pool_key, &tls);
       let mut last_res = None;
+      let mut used_pool_key = None;
       for (idx, addr) in target_addrs.iter().copied().enumerate() {
+        let pool_key = make_pool_key(addr);
+        let client = get_or_build_client(&env, &init, &pool_key, &tls);
+        used_pool_key = Some(pool_key);
         let is_last = idx + 1 == target_addrs.len();
         let attempt_body = if !is_last || can_retry_stale { init.body.try_clone_replayable().unwrap_or_else(|| std::mem::take(&mut init.body)) } else { std::mem::take(&mut init.body) };
         let res = match run_with_timeout_and_abort(send_once(&client, attempt_body, addr), to_spec, init.signal.as_ref(), &init.method, &url_str).await {
@@ -5113,8 +5277,10 @@ mod transport_native {
       }
       let resp_headers = HttpHeaders::from_ntex(resp.headers());
       let (status, status_text) = (resp.status().as_u16(), resp.status().canonical_reason().unwrap_or("").to_owned());
-      if status == 101 || resp_headers.get_all("connection").iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))) {
-        env.pool.borrow_mut().remove(&pool_key);
+      if (status == 101 || resp_headers.get_all("connection").into_iter().any(|v| v.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade"))))
+        && let Some(ref pk) = used_pool_key
+      {
+        env.pool.borrow_mut().remove(pk);
       }
       if init.redirect == RedirectMode::Follow
         && matches!(status, 301 | 302 | 303 | 307 | 308)
