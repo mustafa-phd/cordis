@@ -1,4 +1,3 @@
-use std::borrow::Cow;
 use std::fmt;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -10,10 +9,10 @@ use serde::Serialize;
 use url::Url;
 
 use crate::body::{HttpRequestMeta, HttpResponse, RequestBody, maybe_decompress_response};
-use crate::error::{ConfigValidationError, HttpError, HttpErrorCode, abort_reason_to_error};
+use crate::error::{ConfigValidationError, HttpError, HttpErrorCode};
 use crate::headers::{HeaderPatch, HttpHeaders, is_valid_http_field_value};
 use crate::proxy::{CompiledProxy, ProxyConfig};
-use crate::retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy, validate_retry_config};
+use crate::retry::{ResolvedRetryPolicy, RetryConfig, compute_backoff_delay, parse_retry_after, resolve_retry_policy};
 use crate::security::{HttpTlsConfig, SSRF_BLOCKED_PREFIX};
 use crate::settings::{AUTO_ACCEPT_ENCODING, DEFAULT_MAX_REDIRECTS, HttpConfig, RedirectHook, RedirectHop, RedirectMode, RequestConfig, validate_http_config_non_tls, validate_tls};
 use crate::transport::{FetchInit, HttpTransport, default_transport};
@@ -25,11 +24,9 @@ pub struct HttpFetchPayload {
   pub config: HttpConfig,
 }
 impl HttpFetchPayload {
-  pub fn init(&self) -> FetchInit {
-    self.init.lock().map(|g| g.clone()).unwrap_or_default()
-  }
-  pub fn take_init(&self) -> FetchInit {
-    self.init.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default()
+  crate::fwd_methods! {
+    pub fn init(&self) -> FetchInit { self.init.lock().map(|g| g.clone()).unwrap_or_default() }
+    pub fn take_init(&self) -> FetchInit { self.init.lock().map(|mut g| std::mem::take(&mut *g)).unwrap_or_default() }
   }
 }
 
@@ -41,20 +38,9 @@ impl EventKey for HttpFetchEvent {
   type Output = Result<HttpResponse, HttpError>;
 }
 
-struct EffectiveRequest<'a> {
-  config: Cow<'a, HttpConfig>,
-  base_url: Option<Cow<'a, Url>>,
-  headers: HttpHeaders,
-  auto_dec: bool,
-  retry_policy: Option<Arc<ResolvedRetryPolicy>>,
-  tls: Option<Arc<HttpTlsConfig>>,
-  proxy: Option<Arc<CompiledProxy>>,
-}
-
 struct CompiledConfig {
   config: HttpConfig,
   parsed_base_url: Option<Url>,
-  headers: HttpHeaders,
   headers_auto_dec: HttpHeaders,
   auto_dec: bool,
   retry_policy: Option<Arc<ResolvedRetryPolicy>>,
@@ -67,19 +53,15 @@ impl CompiledConfig {
     if let Some(t) = config.tls.as_ref() {
       validate_tls(t)?;
     }
-    let mut headers = HttpHeaders::new();
-    config.headers.apply_to(&mut headers);
-    let auto_dec = config.effective_auto_decompress() && !headers.contains("accept-encoding") && !headers.contains("range");
-    let headers_auto_dec = if auto_dec {
-      let mut h = headers.clone();
-      h.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
-      h
-    } else {
-      headers.clone()
-    };
+    let mut headers_auto_dec = HttpHeaders::new();
+    config.headers.apply_to(&mut headers_auto_dec);
+    let auto_dec = config.effective_auto_decompress() && !headers_auto_dec.contains("accept-encoding") && !headers_auto_dec.contains("range");
+    if auto_dec {
+      headers_auto_dec.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
+    }
     let retry_policy = config.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r)));
     let tls = config.tls.clone().map(Arc::new);
-    Ok(Self { config, parsed_base_url, headers, headers_auto_dec, auto_dec, retry_policy, tls, proxy })
+    Ok(Self { config, parsed_base_url, headers_auto_dec, auto_dec, retry_policy, tls, proxy })
   }
   fn compile(config: HttpConfig) -> Result<Arc<Self>, ConfigValidationError> {
     Self::compile_raw(config).map(Arc::new)
@@ -129,22 +111,19 @@ macro_rules! http_verbs {
   ($($f:ident => $m:literal),*) => { $(pub fn $f(&self, url: impl Into<String>) -> RequestBuilder<'_> { self.request_builder($m, url) })* };
 }
 impl Http {
-  pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> {
-    Self::register_with_transport(ctx, config, default_transport())
-  }
-  pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
-    Self::register_inner(ctx, config, transport)
-  }
-  pub fn config(&self) -> &HttpConfig {
-    &self.config
+  crate::fwd_methods! {
+    pub fn register(ctx: &Context, config: HttpConfig) -> Result<Self, CoreError> { Self::register_with_transport(ctx, config, default_transport()) }
+    pub fn register_with_transport(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> { Self::register_inner(ctx, config, transport) }
+    pub fn config(&self) -> &HttpConfig { &self.config }
+    pub fn for_context(&self, ctx: &Context) -> Self { Self::compile_with(ctx.use_site(), self.config.clone(), Arc::clone(&self.shared)) }
+    pub fn extend(&self, overrides: HttpConfig) -> Self { Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared)) }
+    pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig { let m = cordis_core::Service::resolve_intercept(self, &self.ctx); ov.map_or(m.clone(), |o| m.merge(o)) }
+    pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> { RequestBuilder { http: self, method: normalize_method(method.into()), url: url.into(), req: RequestConfig::default(), build_err: None } }
   }
   fn compile_with(ctx: Context, config: HttpConfig, shared: Arc<HttpShared>) -> Self {
     let mut out = Self { ctx, config, compiled: Err(ConfigValidationError { path: String::new(), message: String::new() }), shared };
     out.compiled = CompiledConfig::compile(cordis_core::Service::resolve_intercept(&out, &out.ctx));
     out
-  }
-  pub fn for_context(&self, ctx: &Context) -> Self {
-    Self::compile_with(ctx.use_site(), self.config.clone(), Arc::clone(&self.shared))
   }
   fn register_inner(ctx: &Context, config: HttpConfig, transport: Arc<dyn HttpTransport>) -> Result<Self, CoreError> {
     let shared = Arc::new(HttpShared { transport: Arc::clone(&transport) });
@@ -168,80 +147,12 @@ impl Http {
     )?;
     Ok(svc)
   }
-  pub fn extend(&self, overrides: HttpConfig) -> Self {
-    Self::compile_with(self.ctx.clone(), self.config.merge(&overrides), Arc::clone(&self.shared))
-  }
-  pub fn resolve_config(&self, ov: Option<&HttpConfig>) -> HttpConfig {
-    let merged = cordis_core::Service::resolve_intercept(self, &self.ctx);
-    match ov {
-      Some(o) => merged.merge(o),
-      None => merged,
-    }
-  }
-  pub fn request_builder(&self, method: impl Into<String>, url: impl Into<String>) -> RequestBuilder<'_> {
-    RequestBuilder { http: self, method: normalize_method(method.into()), url: url.into(), req: RequestConfig::default(), build_err: None }
-  }
-  fn resolve_request_effective<'a>(&'a self, ov: HttpConfig) -> Result<EffectiveRequest<'a>, HttpError> {
-    let from_compiled = |c: CompiledConfig| EffectiveRequest {
-      config: Cow::Owned(c.config),
-      base_url: c.parsed_base_url.map(Cow::Owned),
-      headers: c.headers_auto_dec,
-      auto_dec: c.auto_dec,
-      retry_policy: c.retry_policy,
-      tls: c.tls,
-      proxy: c.proxy,
-    };
+  fn resolve_compiled(&self, ov: HttpConfig) -> Result<Arc<CompiledConfig>, HttpError> {
     match &self.compiled {
-      Ok(base) if ov.is_empty() => Ok(EffectiveRequest {
-        config: Cow::Borrowed(&base.config),
-        base_url: base.parsed_base_url.as_ref().map(Cow::Borrowed),
-        headers: base.headers_auto_dec.clone(),
-        auto_dec: base.auto_dec,
-        retry_policy: base.retry_policy.clone(),
-        tls: base.tls.clone(),
-        proxy: base.proxy.clone(),
-      }),
-      Ok(base) => {
-        let (ov_base, ov_proxy) = validate_http_config_non_tls(&ov).map_err(|e| HttpError::config_error(e.to_string()))?;
-        let (has_retry, has_proxy, has_hdrs, has_ad) = (ov.retry.is_some(), ov.proxy.is_some(), !ov.headers.is_empty(), ov.auto_decompress.is_some());
-        let tls = match ov.tls.clone() {
-          Some(t) => {
-            validate_tls(&t).map_err(|e| HttpError::config_error(e.to_string()))?;
-            Some(Arc::new(t))
-          }
-          None => base.tls.clone(),
-        };
-        let merged = base.config.merge(&ov);
-        if base.config.retry.is_some()
-          && has_retry
-          && let Some(r) = merged.retry.as_ref()
-        {
-          validate_retry_config(r).map_err(|e| HttpError::config_error(e.to_string()))?;
-        }
-        let retry_policy = if has_retry { merged.retry.as_ref().filter(|r| r.max_retries.unwrap_or(0) > 0).map(|r| Arc::new(resolve_retry_policy(r))) } else { base.retry_policy.clone() };
-        let (headers, auto_dec) = if !has_hdrs && !has_ad {
-          (base.headers_auto_dec.clone(), base.auto_dec)
-        } else {
-          let mut h = base.headers.clone();
-          ov.headers.apply_to(&mut h);
-          let ad = merged.effective_auto_decompress() && !h.contains("accept-encoding") && !h.contains("range");
-          if ad {
-            h.set_str("accept-encoding", AUTO_ACCEPT_ENCODING);
-          }
-          (h, ad)
-        };
-        Ok(EffectiveRequest {
-          config: Cow::Owned(merged),
-          base_url: ov_base.map(Cow::Owned).or_else(|| base.parsed_base_url.as_ref().map(Cow::Borrowed)),
-          headers,
-          auto_dec,
-          retry_policy,
-          tls,
-          proxy: if has_proxy { ov_proxy } else { base.proxy.clone() },
-        })
-      }
+      Ok(base) if ov.is_empty() => Ok(Arc::clone(base)),
+      Ok(base) => CompiledConfig::compile(base.config.merge(&ov)).map_err(|e| HttpError::config_error(e.to_string())),
       Err(err) if ov.is_empty() => Err(HttpError::config_error(err.to_string())),
-      Err(_) => CompiledConfig::compile_raw(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&ov)).map(from_compiled).map_err(|e| HttpError::config_error(e.to_string())),
+      Err(_) => CompiledConfig::compile(cordis_core::Service::resolve_intercept(self, &self.ctx).merge(&ov)).map_err(|e| HttpError::config_error(e.to_string())),
     }
   }
   pub async fn request(&self, url: &str, mut req_cfg: RequestConfig) -> Result<HttpResponse, HttpError> {
@@ -259,9 +170,11 @@ impl Http {
     if req_cfg.allow_loopback && req_cfg.config.allow_loopback.is_none() {
       req_cfg.config.allow_loopback = Some(true);
     }
-    let EffectiveRequest { config: eff, base_url, headers: mut base_headers, auto_dec, retry_policy, tls, proxy } = self.resolve_request_effective(req_cfg.config)?;
-    let target = resolve_url_with_base(url, base_url.as_deref(), &req_cfg.params)?;
-    check_abort(req_cfg.signal.as_ref(), &method, target.as_str())?;
+    let compiled = self.resolve_compiled(req_cfg.config)?;
+    let eff = &compiled.config;
+    let mut base_headers = compiled.headers_auto_dec.clone();
+    let target = resolve_url_with_base(url, compiled.parsed_base_url.as_ref(), &req_cfg.params)?;
+    check_abort(req_cfg.signal.as_ref())?;
     if let Some(ct) = body.default_content_type()
       && !base_headers.contains("content-type")
     {
@@ -278,9 +191,9 @@ impl Http {
       max_redirects: eff.max_redirects.unwrap_or(DEFAULT_MAX_REDIRECTS),
       max_body: eff.effective_max_body_bytes(),
       max_ratio: eff.effective_max_decompression_ratio(),
-      auto_dec,
+      auto_dec: compiled.auto_dec,
     };
-    let max_retries = retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
+    let max_retries = compiled.retry_policy.as_ref().filter(|p| p.allows_method(&method) && body.is_replayable()).map_or(0, |p| p.max_retries);
     let active_sig: Option<&AbortSignal> = req_cfg.signal.as_ref();
     #[cfg(not(target_arch = "wasm32"))]
     let deadline = eff.timeout.filter(|&ms| ms > 0).map(|ms| (tokio::time::Instant::now() + Duration::from_millis(ms), ms));
@@ -299,21 +212,20 @@ impl Http {
       pinned_addrs: req_cfg.pinned_addrs.take(),
       block_private_ips: eff.block_private_ips.unwrap_or(false),
       allow_loopback: eff.allow_loopback.unwrap_or(false),
-      tls,
+      tls: compiled.tls.clone(),
       proxy: None,
     });
-    let hop_ctx = Arc::new(HopCtx { proxy, on_redirect: req_cfg.on_redirect.take(), policy });
-    let eff_ref = eff.as_ref();
+    let hop_ctx = Arc::new(HopCtx { proxy: compiled.proxy.clone(), on_redirect: req_cfg.on_redirect.take(), policy });
     let run_attempts = async {
       let mut attempt = 0u32;
       loop {
-        check_abort(active_sig, &method, target.as_str())?;
+        check_abort(active_sig)?;
         let is_last = attempt >= max_retries;
         let attempt_body = if is_last { std::mem::take(&mut body) } else { body.try_clone_replayable().ok_or_else(|| HttpError::config_error("cannot replay non-buffered body on retry"))? };
         let mut init = if is_last { base_init.take() } else { base_init.clone() }.ok_or_else(|| HttpError::config_error("request state exhausted"))?;
         init.body = attempt_body;
-        let res = self.fetch_single_attempt(&target, init, eff_ref, &hop_ctx).await;
-        let Some(p) = retry_policy.as_ref().filter(|_| !is_last) else { return res };
+        let res = self.fetch_single_attempt(&target, init, eff, &hop_ctx).await;
+        let Some(p) = compiled.retry_policy.as_ref().filter(|_| !is_last) else { return res };
         let wait = match &res {
           Ok(resp) if p.allows_status(resp.status) => {
             let ra = resp.headers.get("retry-after").and_then(parse_retry_after).map(|d| d.min(p.max_delay));
@@ -323,8 +235,8 @@ impl Http {
           Err(e) if e.is_retryable() => compute_backoff_delay(p, attempt),
           _ => return res,
         };
-        check_abort(active_sig, &method, target.as_str())?;
-        sleep_with_abort(wait, active_sig, &method, target.as_str()).await?;
+        check_abort(active_sig)?;
+        sleep_with_abort(wait, active_sig).await?;
         attempt += 1;
       }
     };
@@ -358,7 +270,7 @@ impl Http {
     let max_body = init.max_body_bytes;
     let mut hops = 0usize;
     loop {
-      check_abort(hop_sig.as_ref(), &init.method, cur_url.as_str())?;
+      check_abort(hop_sig.as_ref())?;
       let follow = redirect_mode == RedirectMode::Follow;
       let can_follow = follow && hops < max_redirects;
       let body_backup = if can_follow { init.body.try_clone_replayable() } else { None };
@@ -442,16 +354,16 @@ impl Http {
   http_verbs!(get => "GET", delete => "DELETE", post => "POST", put => "PUT", patch => "PATCH", head => "HEAD");
 }
 
-fn check_abort(sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
+fn check_abort(sig: Option<&AbortSignal>) -> Result<(), HttpError> {
   if let Some(s) = sig
     && s.is_aborted()
   {
-    return Err(abort_reason_to_error(s.reason().unwrap_or_else(|| "aborted".into()), method, url));
+    return Err(HttpError::aborted(s.reason().unwrap_or_else(|| "aborted".into())));
   }
   Ok(())
 }
 
-async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str, url: &str) -> Result<(), HttpError> {
+async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>) -> Result<(), HttpError> {
   if dur.is_zero() {
     return Ok(());
   }
@@ -461,7 +373,7 @@ async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str
     futures_util::pin_mut!(fut, timer);
     match futures_util::future::select(timer, fut).await {
       futures_util::future::Either::Left(_) => Ok(()),
-      futures_util::future::Either::Right((r, _)) => Err(abort_reason_to_error(r, method, url)),
+      futures_util::future::Either::Right((r, _)) => Err(HttpError::aborted(r)),
     }
   } else {
     tokio::time::sleep(dur).await;
@@ -469,7 +381,7 @@ async fn sleep_with_abort(dur: Duration, sig: Option<&AbortSignal>, method: &str
   }
   #[cfg(target_arch = "wasm32")]
   {
-    let _ = (dur, sig, method, url);
+    let _ = (dur, sig);
     Ok(())
   }
 }
@@ -501,58 +413,17 @@ impl<'a> RequestBuilder<'a> {
     ];
     two: [header, append_header, param]
   );
-  pub fn try_clone(&self) -> Option<Self> {
-    Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() })
-  }
-  pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self {
-    if !is_valid_http_field_value(tok.as_ref()) {
-      self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token"));
-      return self;
-    }
-    self.header("authorization", format!("Bearer {}", tok.as_ref()))
-  }
-  pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self {
-    if u.as_ref().contains(':') {
-      self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'"));
-      return self;
-    }
-    self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes())))
-  }
-  pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self {
-    self.req = self.req.params(pairs);
-    self
-  }
-  pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self {
-    self.req = self.req.form_pairs(p);
-    self
-  }
-  pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self {
-    match self.req.query(v) {
-      Ok(r) => self.req = r,
-      Err(e) => {
-        self.req = RequestConfig::default();
-        self.build_err.get_or_insert(e);
-      }
-    }
-    self
-  }
-  fn set_body_res(mut self, res: Result<RequestBody, HttpError>) -> Self {
-    match res {
-      Ok(b) => self.req.body = b,
-      Err(e) => {
-        self.build_err.get_or_insert(e);
-      }
-    }
-    self
-  }
-  pub fn json<T: Serialize + ?Sized>(self, v: &T) -> Self {
-    self.set_body_res(RequestBody::json(v))
-  }
-  pub fn postcard<T: Serialize + ?Sized>(self, v: &T) -> Self {
-    self.set_body_res(RequestBody::postcard(v))
-  }
-  pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self {
-    self.set_body_res(RequestBody::form(v))
+  crate::fwd_methods! {
+    pub fn try_clone(&self) -> Option<Self> { Some(Self { http: self.http, method: self.method.clone(), url: self.url.clone(), req: self.req.try_clone()?, build_err: self.build_err.clone() }) }
+    pub fn params<I: IntoIterator<Item = (K, V)>, K: Into<String>, V: Into<String>>(mut self, pairs: I) -> Self { self.req = self.req.params(pairs); self }
+    pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(mut self, p: I) -> Self { self.req = self.req.form_pairs(p); self }
+    fn set_body_res(mut self, res: Result<RequestBody, HttpError>) -> Self { match res { Ok(b) => self.req.body = b, Err(e) => { self.build_err.get_or_insert(e); } } self }
+    pub fn json<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::json(v)) }
+    pub fn postcard<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::postcard(v)) }
+    pub fn form<T: Serialize + ?Sized>(self, v: &T) -> Self { self.set_body_res(RequestBody::form(v)) }
+    pub fn bearer_auth(mut self, tok: impl AsRef<str>) -> Self { if !is_valid_http_field_value(tok.as_ref()) { self.build_err.get_or_insert_with(|| HttpError::config_error("invalid bearer token")); return self; } self.header("authorization", format!("Bearer {}", tok.as_ref())) }
+    pub fn basic_auth<U: AsRef<str>, P: AsRef<str>>(mut self, u: U, p: Option<P>) -> Self { if u.as_ref().contains(':') { self.build_err.get_or_insert_with(|| HttpError::config_error("basic auth username must not contain ':'")); return self; } self.header("authorization", format!("Basic {}", BASE64_STANDARD.encode(format!("{}:{}", u.as_ref(), p.as_ref().map_or("", AsRef::as_ref)).as_bytes()))) }
+    pub fn query<T: Serialize + ?Sized>(mut self, v: &T) -> Self { match self.req.query(v) { Ok(r) => self.req = r, Err(e) => { self.req = RequestConfig::default(); self.build_err.get_or_insert(e); } } self }
   }
   pub async fn send(mut self) -> Result<HttpResponse, HttpError> {
     if let Some(err) = self.build_err.take() {

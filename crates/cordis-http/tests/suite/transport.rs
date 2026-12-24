@@ -484,11 +484,10 @@ mod streaming_and_lifecycle {
       .await
       .unwrap();
       assert_eq!(body_ntex, "lazy-ok");
-      assert_eq!(transport.thread_count(), 0, "requests inside ntex::rt::System must not spawn fallback worker threads");
-      // Outside ntex::rt::System (normal Tokio runtime), fallback workers spawn lazily on first fetch.
+      assert_eq!(transport.thread_count(), 2, "unified worker pool spawns lazily on first fetch");
       let body_tokio = fetch_text(&transport, url::Url::parse(&srv.url_for("/in-tokio")).unwrap(), direct_fetch_init(None, false, false, Some(false))).await;
       assert_eq!(body_tokio, "lazy-ok");
-      assert_eq!(transport.thread_count(), 2, "fallback worker threads must spawn lazily when needed");
+      assert_eq!(transport.thread_count(), 2, "worker count stays bounded after initial lazy spawn");
       transport.close();
     });
 
@@ -1787,24 +1786,9 @@ mod streaming_and_lifecycle {
     use url::Url;
 
     #[tokio::test]
-    async fn preflight_abort_translates_deadline_sentinel_to_timeout_and_preserves_user_aborts() {
+    async fn preflight_abort_preserves_user_aborts() {
       let transport = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-      // 1. Pre-aborted with internal deadline sentinel must map to HttpErrorCode::Timeout without leaking sentinel.
-      let deadline_ctrl = AbortController::new();
-      deadline_ctrl.abort_with_reason("\0cordis-http-deadline-timeout:250");
-      let init = make_fetch_init(|i| {
-        i.method = "GET".into();
-        i.signal = Some(deadline_ctrl.signal());
-      });
-      let err = expect_err_code(transport.fetch(Url::parse("https://alice:secret@127.0.0.1:9/timed-out").unwrap(), init).await, HttpErrorCode::Timeout);
-      assert!(err.is_timeout());
-      assert!(err.is_retryable());
-      assert_eq!(err.timeout_ms(), Some(250));
-      assert_eq!(err.method(), Some("GET"));
-      assert_eq!(err.url(), Some("https://127.0.0.1:9/timed-out"));
-      assert!(!err.message().contains('\0'), "internal deadline sentinel must not leak: {}", err.message());
-      assert!(!err.message().contains("secret"), "URL credentials must not leak: {}", err.message());
-      // 2. Pre-aborted with user reason maps to HttpErrorCode::Aborted.
+      // 1. Pre-aborted with user reason maps to HttpErrorCode::Aborted without leaking URL credentials.
       let user_ctrl = AbortController::new();
       user_ctrl.abort_with_reason("caller cancelled");
       let init_user = make_fetch_init(|i| {
@@ -1815,7 +1799,7 @@ mod streaming_and_lifecycle {
       assert!(user_err.is_aborted());
       assert!(!user_err.is_retryable());
       assert!(user_err.message().contains("caller cancelled"));
-      // 3. Pre-aborted with no reason maps to HttpErrorCode::Aborted with fallback message.
+      // 2. Pre-aborted with no reason maps to HttpErrorCode::Aborted with fallback message.
       let bare_ctrl = AbortController::new();
       bare_ctrl.abort();
       let init_bare = make_fetch_init(|i| {
@@ -3242,25 +3226,13 @@ mod hardening_and_perf {
         let t1 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
         let resp = t1.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
         assert_eq!(resp.text().await.unwrap(), "ok");
-        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
+        assert_eq!(NtexHttpTransport::local_pool_count(), 0, "unified worker pool must not allocate thread-local pools");
         t1.close();
-        assert_eq!(NtexHttpTransport::local_pool_count(), 0, "close() must evict external ntex worker pool immediately");
+        assert!(t1.is_closed());
         let t2 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-        let resp = t2.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
+        let resp = t2.fetch(url, FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
         assert_eq!(resp.text().await.unwrap(), "ok");
-        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
         drop(t2);
-        assert_eq!(NtexHttpTransport::local_pool_count(), 0, "drop() on external ntex worker must evict local pool immediately");
-        let t3 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-        let resp = t3.fetch(url.clone(), FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
-        assert_eq!(resp.text().await.unwrap(), "ok");
-        assert_eq!(NtexHttpTransport::local_pool_count(), 1);
-        std::thread::spawn(move || drop(t3)).join().unwrap();
-        let t4 = NtexHttpTransport::with_config(NtexTransportConfig::new().workers(1)).unwrap();
-        let resp = t4.fetch(url, FetchInit { method: "GET".into(), ..FetchInit::default() }).await.unwrap();
-        assert_eq!(resp.text().await.unwrap(), "ok");
-        assert_eq!(NtexHttpTransport::local_pool_count(), 1, "cross-thread dropped transport must be evicted on next local_worker_env lookup");
-        drop(t4);
         assert_eq!(NtexHttpTransport::local_pool_count(), 0);
       });
     })

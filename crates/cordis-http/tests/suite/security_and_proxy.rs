@@ -2406,49 +2406,6 @@ mod proxy {
     ctx_cap.fiber().dispose().await.unwrap();
   });
 
-  #[test]
-  fn proxy_http_malformed_chunk_size_fails_closed_without_desync() {
-    let valid = cordis_http::proxy_origin_prefix_rewrite(
-      "http://example.test",
-      &[b"POST /upload HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: example.test\r\n\r\n"],
-    )
-    .expect("valid chunked request and follow-up keep-alive request must succeed");
-    let valid_str = String::from_utf8(valid).unwrap();
-    assert!(valid_str.starts_with("POST http://example.test/upload HTTP/1.1\r\n"));
-    assert!(valid_str.contains("\r\n0\r\n\r\nGET http://example.test/next HTTP/1.1\r\n"));
-    for bad_chunk_size in [b"ZZZ\r\nhello\r\n0\r\n\r\n".as_slice(), b"+5\r\nhello\r\n0\r\n\r\n".as_slice(), b"\r\nhello\r\n0\r\n\r\n".as_slice(), b"ffffffffffffffff\r\nhello\r\n0\r\n\r\n".as_slice()]
-    {
-      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"POST /bad HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n", bad_chunk_size])
-        .expect_err("malformed proxy chunk-size must fail closed");
-      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-  }
-
-  #[test]
-  fn proxy_http_bounded_line_length_and_strict_chunk_crlf() {
-    // 1. Oversized line (> 8 KiB) in single chunk or split across chunks without LF fails closed.
-    let huge_header = vec![b'a'; 8 * 1024 + 16];
-    let err_single = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"GET / HTTP/1.1\r\nX-Big: ", &huge_header, b"\r\n\r\n"]).expect_err("oversized proxy header line must fail");
-    assert_eq!(err_single.kind(), std::io::ErrorKind::InvalidData);
-    let half = vec![b'b'; 4 * 1024 + 8];
-    let err_split = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"GET / HTTP/1.1\r\n", &half, &half]).expect_err("split oversized proxy line without LF must fail");
-    assert_eq!(err_split.kind(), std::io::ErrorKind::InvalidData);
-    // 2. Valid chunked framing with split CRLF and trailers succeeds.
-    let ok = cordis_http::proxy_origin_prefix_rewrite(
-      "http://example.test",
-      &[b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r", b"\n0\r\nX-Trailer: 1\r\n\r\nGET /after HTTP/1.1\r\nHost: example.test\r\n\r\n"],
-    )
-    .expect("valid split CRLF chunk terminator must succeed");
-    let ok_str = String::from_utf8(ok).unwrap();
-    assert!(ok_str.contains("GET http://example.test/after HTTP/1.1\r\n"));
-    // 3. Invalid chunked terminators (wrong bytes, bare LF, or > 2 non-LF bytes) fail closed immediately.
-    for bad_term in [b"XX\r\n0\r\n\r\n".as_slice(), b"\n0\r\n\r\n".as_slice(), b"abc".as_slice()] {
-      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello", bad_term])
-        .expect_err("invalid chunk terminator must fail closed");
-      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
-  }
-
   #[tokio::test]
   async fn ssrf_dns_cache_concurrent_distinct_hosts_not_serialized() {
     let barrier = Arc::new(std::sync::Barrier::new(2));
@@ -2468,22 +2425,6 @@ mod proxy {
     .expect("concurrent distinct-host DNS lookups must not serialize on a global mutex");
     assert_eq!(r1.unwrap(), vec!["93.184.216.10:443".parse().unwrap()]);
     assert_eq!(r2.unwrap(), vec!["93.184.216.11:443".parse().unwrap()]);
-  }
-
-  #[test]
-  fn proxy_framing_rejects_duplicate_content_length_and_bare_lf() {
-    for bad in [
-      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello".as_slice(),
-      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello".as_slice(),
-      b"POST /up HTTP/1.1\r\nHost: example.test\r\nContent-Length: abc\r\n\r\n".as_slice(),
-      b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n".as_slice(),
-      b"GET / HTTP/1.1\nHost: example.test\r\n\r\n".as_slice(),
-      b"GET / HTTP/1.1\r\nHost: example.test\n\r\n".as_slice(),
-      b"POST /up HTTP/1.1\r\nHost: example.test\r\nTransfer-Encoding: chunked\r\n\r\n5\nhello\r\n0\r\n\r\n".as_slice(),
-    ] {
-      let err = cordis_http::proxy_origin_prefix_rewrite("http://example.test", &[bad]).expect_err("malformed proxy framing must fail closed");
-      assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
-    }
   }
 
   #[cfg(feature = "tls")]

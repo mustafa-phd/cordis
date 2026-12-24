@@ -20,9 +20,6 @@ mod proxy_wire;
 
 #[cfg(not(target_arch = "wasm32"))]
 pub use native::{NtexHttpTransport, NtexTransportConfig};
-#[cfg(not(target_arch = "wasm32"))]
-#[doc(hidden)]
-pub use proxy_wire::proxy_origin_prefix_rewrite;
 
 #[derive(Clone, Default)]
 pub struct FetchInit {

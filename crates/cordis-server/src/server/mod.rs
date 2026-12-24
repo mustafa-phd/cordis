@@ -32,47 +32,14 @@ pub(super) type OnErrorHook = Arc<dyn Fn(ServerError, Request, Response) -> OnSe
 pub type RouteNext = Arc<dyn Fn() -> RouteOut + Send + Sync + 'static>;
 pub type HttpMiddleware = Arc<dyn Fn(Request, Response, RouteNext) -> RouteOut + Send + Sync + 'static>;
 
-/// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
-pub fn async_handler<F, Fut>(f: F) -> HttpMiddleware
-where
-  F: Fn(Request, Response) -> Fut + Send + Sync + 'static,
-  Fut: Future<Output = Res> + Send + 'static,
-{
-  let f = Arc::new(f);
-  Arc::new(move |req, res, _| {
-    let f = Arc::clone(&f);
-    Box::pin(async move { f(req, res).await.map(|()| None) })
-  })
-}
-
-/// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
-pub fn typed_handler<F, Fut, R>(f: F) -> HttpMiddleware
-where
-  F: Fn(Request) -> Fut + Send + Sync + 'static,
-  Fut: Future<Output = R> + Send + 'static,
-  R: IntoResponse,
-{
-  let f = Arc::new(f);
-  Arc::new(move |req, res, _| {
-    let f = Arc::clone(&f);
-    Box::pin(async move {
-      f(req).await.into_response(&res)?;
-      Ok(None)
-    })
-  })
-}
-
-/// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
-pub fn async_middleware<F, Fut>(f: F) -> HttpMiddleware
-where
-  F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static,
-  Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static,
-{
-  let f = Arc::new(f);
-  Arc::new(move |req, res, next| {
-    let f = Arc::clone(&f);
-    Box::pin(async move { f(req, res, next).await })
-  })
+impl_delegators! {
+  /// Wraps a plain async `(Request, Response) -> Result<(), ServerError>` function or closure into an `HttpMiddleware`.
+  pub fn async_handler[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req, res).await.map(|()| None) }) }) };
+  /// Wraps a typed async `(Request) -> R` handler where `R: IntoResponse` into an `HttpMiddleware`.
+  pub fn typed_handler[F, Fut, R](f: F) -> HttpMiddleware where [F: Fn(Request) -> Fut + Send + Sync + 'static, Fut: Future<Output = R> + Send + 'static, R: IntoResponse] => { let f = Arc::new(f); Arc::new(move |req, res, _| { let f = Arc::clone(&f); Box::pin(async move { f(req).await.into_response(&res)?; Ok(None) }) }) };
+  /// Wraps an async `(Request, Response, RouteNext) -> Result<Option<HttpResponseData>, ServerError>` function or closure into an `HttpMiddleware`.
+  pub fn async_middleware[F, Fut](f: F) -> HttpMiddleware where [F: Fn(Request, Response, RouteNext) -> Fut + Send + Sync + 'static, Fut: Future<Output = Res<Option<HttpResponseData>>> + Send + 'static] => { let f = Arc::new(f); Arc::new(move |req, res, next| { let f = Arc::clone(&f); Box::pin(async move { f(req, res, next).await }) }) };
+  pub(super) fn run_mw_chain[F](mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut where [F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static] => run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0);
 }
 
 struct MwChain<F> {
@@ -81,22 +48,13 @@ struct MwChain<F> {
   res: Response,
   terminal: F,
 }
-fn run_mw_step<F>(ctx: Arc<MwChain<F>>, idx: usize) -> RouteOut
-where
-  F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static,
-{
+fn run_mw_step<F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static>(ctx: Arc<MwChain<F>>, idx: usize) -> RouteOut {
   if let Some(mw) = ctx.mws.get(idx) {
     let next_ctx = Arc::clone(&ctx);
     mw(ctx.req.clone(), ctx.res.clone(), Arc::new(move || run_mw_step(Arc::clone(&next_ctx), idx + 1)))
   } else {
     (ctx.terminal)(ctx.req.clone(), ctx.res.clone())
   }
-}
-pub(super) fn run_mw_chain<F>(mws: Arc<[HttpMiddleware]>, req: Request, res: Response, terminal: F) -> RouteOut
-where
-  F: Fn(Request, Response) -> RouteOut + Send + Sync + 'static,
-{
-  run_mw_step(Arc::new(MwChain { mws, req, res, terminal }), 0)
 }
 
 #[derive(Clone, Default)]

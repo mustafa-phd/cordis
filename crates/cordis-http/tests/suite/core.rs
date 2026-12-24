@@ -766,6 +766,25 @@ mod unit {
       {
         assert!(validate_http_config(&HttpConfig { headers: bad_patch, ..HttpConfig::default() }).is_err(), "validate_http_config must reject invalid header patch");
       }
+      // Verify HttpHeaders mutators, with(), HeaderPatch::apply_to(), and Deserialize reject CRLF/NUL/C0/DEL values
+      // while preserving valid ASCII, empty, HTAB, and obs-text values.
+      let mut h = HttpHeaders::new().with("X-Good", "ok\tvalue").with("X-Empty", "");
+      let bad_vals = ["a\r\nb", "a\nb", "a\rb", "a\0b", "a\x01b", "a\x08b", "a\x0bb", "a\x1fb", "a\x7fb"];
+      for bad in bad_vals {
+        h.set("X-Bad", bad);
+        h.append("X-Bad", bad);
+        h.set_str("X-Bad", bad);
+        h.append_str("X-Bad", bad);
+        h = h.with("X-Bad", bad);
+        HeaderPatch::new().set("X-Bad", bad).append("X-Bad", bad).apply_to(&mut h);
+        assert!(!h.contains("x-bad"), "invalid header value must be dropped: {bad:?}");
+        let json = serde_json::json!({ "entries": { "x-bad": [bad], "x-ok": ["valid"] } });
+        let de: HttpHeaders = serde_json::from_value(json).unwrap();
+        assert!(!de.contains("x-bad"), "Deserialize must drop invalid header value: {bad:?}");
+        assert_eq!(de.get("x-ok"), Some("valid"));
+      }
+      assert_eq!(h.get("x-good"), Some("ok\tvalue"));
+      assert_eq!(h.get("x-empty"), Some(""));
     }
 
     #[test]

@@ -13,14 +13,7 @@ use crate::url::{from_postcard_bytes, to_postcard_bytes};
 
 #[cfg(not(target_arch = "wasm32"))]
 pub fn bytes_to_native(data: Bytes) -> ntex::util::Bytes {
-  if data.is_empty() {
-    ntex::util::Bytes::new()
-  } else {
-    match data.try_into_mut() {
-      Ok(bm) => ntex::util::Bytes::from(Vec::from(bm)),
-      Err(shared) => ntex::util::Bytes::copy_from_slice(&shared),
-    }
-  }
+  if data.is_empty() { ntex::util::Bytes::new() } else { data.try_into_mut().map_or_else(|s| ntex::util::Bytes::copy_from_slice(&s), |bm| ntex::util::Bytes::from(Vec::from(bm))) }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -31,7 +24,6 @@ pub fn native_to_bytes(b: ntex::util::Bytes) -> Bytes {
 #[cfg(not(target_arch = "wasm32"))]
 #[derive(Default)]
 pub struct NativeBytesWriter(pub ntex::util::BytesMut);
-
 #[cfg(not(target_arch = "wasm32"))]
 impl std::io::Write for NativeBytesWriter {
   fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
@@ -41,6 +33,10 @@ impl std::io::Write for NativeBytesWriter {
   fn flush(&mut self) -> std::io::Result<()> {
     Ok(())
   }
+}
+
+macro_rules! fwd_methods {
+  ($($sig:item)*) => { $($sig)* };
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -84,11 +80,6 @@ pub enum RequestBody {
     data: Bytes,
     content_type: Option<String>,
   },
-  #[cfg(not(target_arch = "wasm32"))]
-  NativeBytes {
-    data: ntex::util::Bytes,
-    content_type: Option<String>,
-  },
   Stream {
     stream: Arc<Mutex<Option<BoxByteStream>>>,
     content_type: Option<String>,
@@ -100,8 +91,6 @@ impl fmt::Debug for RequestBody {
     match self {
       Self::Empty => f.write_str("RequestBody::Empty"),
       Self::Bytes { data, content_type } => write!(f, "RequestBody::Bytes({}B, ct={content_type:?})", data.len()),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes { data, content_type } => write!(f, "RequestBody::NativeBytes({}B, ct={content_type:?})", data.len()),
       Self::Stream { content_type, content_length, .. } => write!(f, "RequestBody::Stream(ct={content_type:?}, len={content_length:?})"),
     }
   }
@@ -109,121 +98,42 @@ impl fmt::Debug for RequestBody {
 macro_rules! req_body_from {
   ($($t:ty => $f:ident),*) => { $(impl From<$t> for RequestBody { fn from(v: $t) -> Self { Self::$f(v) } })* };
 }
-req_body_from!(&str => text, String => text, Bytes => bytes);
-impl From<Vec<u8>> for RequestBody {
-  fn from(v: Vec<u8>) -> Self {
-    #[cfg(not(target_arch = "wasm32"))]
-    return Self::native_bytes(v);
-    #[cfg(target_arch = "wasm32")]
-    Self::bytes(v)
-  }
-}
+req_body_from!(&str => text, String => text, Bytes => bytes, Vec<u8> => bytes);
 #[cfg(not(target_arch = "wasm32"))]
 impl From<ntex::util::Bytes> for RequestBody {
   fn from(v: ntex::util::Bytes) -> Self {
-    Self::native_bytes(v)
+    Self::bytes(native_to_bytes(v))
   }
 }
 impl RequestBody {
-  pub fn empty() -> Self {
-    Self::Empty
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self {
-    Self::NativeBytes { data: data.into(), content_type: None }
-  }
-  #[cfg(not(target_arch = "wasm32"))]
-  pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self {
-    Self::NativeBytes { data: data.into(), content_type: Some(ct.into()) }
-  }
-  fn from_vec_with_ct(data: Vec<u8>, ct: impl Into<String>) -> Self {
+  fwd_methods! {
+    pub fn empty() -> Self { Self::Empty }
     #[cfg(not(target_arch = "wasm32"))]
-    return Self::native_bytes_with_content_type(ntex::util::Bytes::from(data), ct);
-    #[cfg(target_arch = "wasm32")]
-    Self::bytes_with_content_type(Bytes::from(data), ct)
-  }
-  pub fn text(s: impl Into<String>) -> Self {
-    Self::from_vec_with_ct(s.into().into_bytes(), "text/plain; charset=utf-8")
-  }
-  pub fn bytes(data: impl Into<Bytes>) -> Self {
-    Self::Bytes { data: data.into(), content_type: None }
-  }
-  pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self {
-    Self::Bytes { data: data.into(), content_type: Some(ct.into()) }
-  }
-  fn encoded(res: Result<Vec<u8>, HttpError>, ct: &'static str) -> Result<Self, HttpError> {
-    Ok(Self::from_vec_with_ct(res.map_err(|e| HttpError::config_error(e.message()))?, ct))
-  }
-  pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
+    pub fn native_bytes(data: impl Into<ntex::util::Bytes>) -> Self { Self::bytes(native_to_bytes(data.into())) }
     #[cfg(not(target_arch = "wasm32"))]
-    {
-      let mut w = NativeBytesWriter(ntex::util::BytesMut::new());
-      serde_json::to_writer(&mut w, v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?;
-      Ok(Self::native_bytes_with_content_type(w.0.freeze(), "application/json"))
-    }
-    #[cfg(target_arch = "wasm32")]
-    Self::encoded(serde_json::to_vec(v).map_err(|e| HttpError::decode_error(format!("JSON encode: {e}"))), "application/json")
-  }
-  pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-    Self::encoded(to_postcard_bytes(v), "application/x-postcard")
-  }
-  pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> {
-    let s = serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?;
-    Ok(Self::from_vec_with_ct(s.into_bytes(), "application/x-www-form-urlencoded"))
+    pub fn native_bytes_with_content_type(data: impl Into<ntex::util::Bytes>, ct: impl Into<String>) -> Self { Self::bytes_with_content_type(native_to_bytes(data.into()), ct) }
+    pub fn text(s: impl Into<String>) -> Self { Self::bytes_with_content_type(Bytes::from(s.into().into_bytes()), "text/plain; charset=utf-8") }
+    pub fn bytes(data: impl Into<Bytes>) -> Self { Self::Bytes { data: data.into(), content_type: None } }
+    pub fn bytes_with_content_type(data: impl Into<Bytes>, ct: impl Into<String>) -> Self { Self::Bytes { data: data.into(), content_type: Some(ct.into()) } }
+    pub fn json<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(serde_json::to_vec(v).map_err(|e| HttpError::config_error(format!("JSON encode: {e}")))?, "application/json")) }
+    pub fn postcard<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(to_postcard_bytes(v).map_err(|e| HttpError::config_error(e.message()))?, "application/x-postcard")) }
+    pub fn form<T: Serialize + ?Sized>(v: &T) -> Result<Self, HttpError> { Ok(Self::bytes_with_content_type(serde_urlencoded::to_string(v).map_err(|e| HttpError::config_error(format!("form encode: {e}")))?.into_bytes(), "application/x-www-form-urlencoded")) }
+    pub fn as_bytes(&self) -> Option<&[u8]> { match self { Self::Empty => Some(&[]), Self::Bytes { data, .. } => Some(data.as_ref()), Self::Stream { .. } => None } }
+    pub fn is_empty(&self) -> bool { matches!(self, Self::Empty) }
+    pub fn is_replayable(&self) -> bool { !matches!(self, Self::Stream { .. }) }
+    pub fn try_clone_replayable(&self) -> Option<Self> { self.is_replayable().then(|| self.clone()) }
+    pub fn default_content_type(&self) -> Option<&str> { match self { Self::Empty => None, Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref() } }
+    pub fn content_length(&self) -> Option<u64> { match self { Self::Empty => Some(0), Self::Bytes { data, .. } => Some(data.len() as u64), Self::Stream { content_length, .. } => *content_length } }
+    pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self { Self::stream_with_length(s, content_type, None) }
+    pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self { Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length } }
+    pub fn take_stream(&self) -> Option<BoxByteStream> { match self { Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()), _ => None } }
   }
   pub fn form_pairs<I: IntoIterator<Item = (K, V)>, K: AsRef<str>, V: AsRef<str>>(pairs: I) -> Self {
     let mut ser = url::form_urlencoded::Serializer::new(String::new());
     for (k, v) in pairs {
       ser.append_pair(k.as_ref(), v.as_ref());
     }
-    Self::from_vec_with_ct(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
-  }
-  pub fn as_bytes(&self) -> Option<&[u8]> {
-    match self {
-      Self::Empty => Some(&[]),
-      Self::Bytes { data, .. } => Some(data.as_ref()),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes { data, .. } => Some(data.as_ref()),
-      Self::Stream { .. } => None,
-    }
-  }
-  pub fn is_empty(&self) -> bool {
-    matches!(self, Self::Empty)
-  }
-  pub fn is_replayable(&self) -> bool {
-    !matches!(self, Self::Stream { .. })
-  }
-  pub fn try_clone_replayable(&self) -> Option<Self> {
-    self.is_replayable().then(|| self.clone())
-  }
-  pub fn default_content_type(&self) -> Option<&str> {
-    match self {
-      Self::Empty => None,
-      Self::Bytes { content_type, .. } | Self::Stream { content_type, .. } => content_type.as_deref(),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes { content_type, .. } => content_type.as_deref(),
-    }
-  }
-  pub fn content_length(&self) -> Option<u64> {
-    match self {
-      Self::Empty => Some(0),
-      Self::Bytes { data, .. } => Some(data.len() as u64),
-      #[cfg(not(target_arch = "wasm32"))]
-      Self::NativeBytes { data, .. } => Some(data.len() as u64),
-      Self::Stream { content_length, .. } => *content_length,
-    }
-  }
-  pub fn stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>) -> Self {
-    Self::stream_with_length(s, content_type, None)
-  }
-  pub fn stream_with_length<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S, content_type: Option<String>, content_length: Option<u64>) -> Self {
-    Self::Stream { stream: Arc::new(Mutex::new(Some(Box::pin(s)))), content_type, content_length }
-  }
-  pub fn take_stream(&self) -> Option<BoxByteStream> {
-    match self {
-      Self::Stream { stream, .. } => stream.lock().ok().and_then(|mut g| g.take()),
-      _ => None,
-    }
+    Self::bytes_with_content_type(ser.finish().into_bytes(), "application/x-www-form-urlencoded")
   }
 }
 
@@ -261,14 +171,16 @@ impl Default for ResponseBody {
   }
 }
 impl ResponseBody {
-  fn wrap(inner: BodyInner) -> Self {
-    Self { state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }), max_body_bytes: None, declared_len: None }
-  }
-  pub fn empty() -> Self {
-    Self::wrap(BodyInner::Empty)
-  }
-  pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self {
-    Self::wrap(BodyInner::Stream(Box::pin(s)))
+  fwd_methods! {
+    fn wrap(inner: BodyInner) -> Self { Self { state: Arc::new(ResponseBodyState { slot: Mutex::new(Some(inner)), cancelled: AtomicBool::new(false) }), max_body_bytes: None, declared_len: None } }
+    pub fn empty() -> Self { Self::wrap(BodyInner::Empty) }
+    pub fn from_stream<S: Stream<Item = Result<Bytes, HttpError>> + Send + 'static>(s: S) -> Self { Self::wrap(BodyInner::Stream(Box::pin(s))) }
+    pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self { self.max_body_bytes = max; self }
+    pub fn set_max_body_bytes(&mut self, max: Option<usize>) { self.max_body_bytes = max; }
+    pub fn set_declared_content_length(&mut self, len: Option<u64>) { self.declared_len = len; }
+    pub fn content_length(&self) -> Option<u64> { self.declared_len }
+    pub fn max_body_bytes(&self) -> Option<usize> { self.max_body_bytes }
+    pub fn cancel(&self) { self.state.cancelled.store(true, Ordering::Release); drop(self.state.slot.lock().ok().and_then(|mut s| s.take())); }
   }
   pub fn from_bytes(bytes: impl Into<Bytes>) -> Self {
     let b = bytes.into();
@@ -276,27 +188,6 @@ impl ResponseBody {
     let mut body = if b.is_empty() { Self::empty() } else { Self::wrap(BodyInner::Buffered(b)) };
     body.declared_len = Some(len);
     body
-  }
-  pub fn with_max_body_bytes(mut self, max: Option<usize>) -> Self {
-    self.max_body_bytes = max;
-    self
-  }
-  pub fn set_max_body_bytes(&mut self, max: Option<usize>) {
-    self.max_body_bytes = max;
-  }
-  pub fn set_declared_content_length(&mut self, len: Option<u64>) {
-    self.declared_len = len;
-  }
-  pub fn content_length(&self) -> Option<u64> {
-    self.declared_len
-  }
-  pub fn max_body_bytes(&self) -> Option<usize> {
-    self.max_body_bytes
-  }
-  pub fn cancel(&self) {
-    self.state.cancelled.store(true, Ordering::Release);
-    let dropped = self.state.slot.lock().ok().and_then(|mut s| s.take());
-    drop(dropped);
   }
   fn check_declared_len(&self) -> Result<(), HttpError> {
     if let (Some(max), Some(decl)) = (self.max_body_bytes, self.declared_len)

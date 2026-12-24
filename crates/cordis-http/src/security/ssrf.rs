@@ -128,40 +128,16 @@ pub const fn classify_ipv6(ip: Ipv6Addr) -> IpClass {
   }
 }
 
-pub const fn classify_ip(ip: IpAddr) -> IpClass {
-  match ip {
-    IpAddr::V4(v4) => classify_ipv4(v4),
-    IpAddr::V6(v6) => classify_ipv6(v6),
-  }
-}
-
-pub const fn is_private_ip(ip: IpAddr) -> bool {
-  !classify_ip(ip).is_public()
-}
-
-pub const fn is_loopback_ip(ip: IpAddr) -> bool {
-  normalize_ip(ip).is_loopback()
-}
-
-pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool {
-  !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip)
-}
-
-pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool {
-  !classify_ipv4(ip).is_public()
-}
-
-pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool {
-  !classify_ipv6(ip).is_public()
-}
-
-pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> {
-  let t = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.');
-  if t.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(t.to_ascii_lowercase()) } else { Cow::Borrowed(t) }
-}
-
-pub fn normalize_hostname(host: &str) -> String {
-  normalize_hostname_cow(host).into_owned()
+crate::fwd_methods! {
+  pub const fn classify_ip(ip: IpAddr) -> IpClass { match ip { IpAddr::V4(v4) => classify_ipv4(v4), IpAddr::V6(v6) => classify_ipv6(v6) } }
+  pub const fn is_private_ip(ip: IpAddr) -> bool { !classify_ip(ip).is_public() }
+  pub const fn is_loopback_ip(ip: IpAddr) -> bool { normalize_ip(ip).is_loopback() }
+  pub const fn is_blocked_ip(ip: IpAddr, allow_loopback: bool) -> bool { !(allow_loopback && is_loopback_ip(ip)) && is_private_ip(ip) }
+  pub const fn is_private_ipv4(ip: Ipv4Addr) -> bool { !classify_ipv4(ip).is_public() }
+  pub const fn is_private_ipv6(ip: Ipv6Addr) -> bool { !classify_ipv6(ip).is_public() }
+  pub(crate) fn normalize_hostname_cow(host: &str) -> Cow<'_, str> { let t = host.trim().trim_matches(|c| c == '[' || c == ']').trim_end_matches('.'); if t.bytes().any(|b| b.is_ascii_uppercase()) { Cow::Owned(t.to_ascii_lowercase()) } else { Cow::Borrowed(t) } }
+  pub fn normalize_hostname(host: &str) -> String { normalize_hostname_cow(host).into_owned() }
+  pub fn is_blocked_hostname(domain: &str) -> bool { is_blocked_hostname_norm(&normalize_hostname_cow(domain), false) }
 }
 
 pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool) -> bool {
@@ -175,8 +151,4 @@ pub(super) fn is_blocked_hostname_norm(h: &str, allow_loopback: bool) -> bool {
     return true;
   }
   !allow_loopback && (h == "localhost" || h.strip_suffix(".localhost").is_some_and(|p| !p.is_empty()))
-}
-
-pub fn is_blocked_hostname(domain: &str) -> bool {
-  is_blocked_hostname_norm(&normalize_hostname_cow(domain), false)
 }

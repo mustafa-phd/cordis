@@ -24,23 +24,13 @@ pub struct RetryConfig {
   pub status_codes: Option<Vec<u16>>,
 }
 impl RetryConfig {
-  pub fn new() -> Self {
-    Self::default()
-  }
   option_setters!(max_retries: u32, delay: u64, max_delay: u64, backoff_factor: f64, jitter: bool);
-  pub fn delay_duration(self, d: Duration) -> Self {
-    self.delay(duration_to_ms(d))
-  }
-  pub fn max_delay_duration(self, d: Duration) -> Self {
-    self.max_delay(duration_to_ms(d))
-  }
-  pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self {
-    self.methods = Some(v.into_iter().map(Into::into).collect());
-    self
-  }
-  pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self {
-    self.status_codes = Some(v.into_iter().collect());
-    self
+  crate::fwd_methods! {
+    pub fn new() -> Self { Self::default() }
+    pub fn delay_duration(self, d: Duration) -> Self { self.delay(duration_to_ms(d)) }
+    pub fn max_delay_duration(self, d: Duration) -> Self { self.max_delay(duration_to_ms(d)) }
+    pub fn methods(mut self, v: impl IntoIterator<Item = impl Into<String>>) -> Self { self.methods = Some(v.into_iter().map(Into::into).collect()); self }
+    pub fn status_codes(mut self, v: impl IntoIterator<Item = u16>) -> Self { self.status_codes = Some(v.into_iter().collect()); self }
   }
   pub fn merge(&self, ov: &Self) -> Self {
     Self {
@@ -66,11 +56,9 @@ pub struct ResolvedRetryPolicy {
   pub status_codes: HashSet<u16>,
 }
 impl ResolvedRetryPolicy {
-  pub fn allows_method(&self, m: &str) -> bool {
-    if !m.bytes().any(|b| b.is_ascii_lowercase()) { self.methods.contains(m) } else { self.methods.iter().any(|a| a.eq_ignore_ascii_case(m)) }
-  }
-  pub fn allows_status(&self, s: u16) -> bool {
-    self.status_codes.contains(&s)
+  crate::fwd_methods! {
+    pub fn allows_method(&self, m: &str) -> bool { if !m.bytes().any(|b| b.is_ascii_lowercase()) { self.methods.contains(m) } else { self.methods.iter().any(|a| a.eq_ignore_ascii_case(m)) } }
+    pub fn allows_status(&self, s: u16) -> bool { self.status_codes.contains(&s) }
   }
 }
 
@@ -86,13 +74,10 @@ pub fn resolve_retry_policy(cfg: &RetryConfig) -> ResolvedRetryPolicy {
   }
 }
 
-pub fn parse_retry_after(value: &str) -> Option<Duration> {
-  value.trim().parse::<u64>().ok().map(Duration::from_secs)
-}
-
-pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration {
-  let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64);
-  Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64)
+crate::fwd_methods! {
+  pub fn parse_retry_after(value: &str) -> Option<Duration> { value.trim().parse::<u64>().ok().map(Duration::from_secs) }
+  pub fn compute_backoff_delay_with_random(p: &ResolvedRetryPolicy, attempt: u32, rand: f64) -> Duration { let raw = (p.delay.as_millis() as f64 * p.backoff_factor.powi(attempt.min(30) as i32)).min(p.max_delay.as_millis() as f64); Duration::from_millis((if p.jitter { raw * (0.5 + 0.5 * rand.clamp(0.0, 1.0)) } else { raw }).max(0.0) as u64) }
+  pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration { let bits = u64::from_le_bytes(next_entropy_hash().as_bytes()[..8].try_into().unwrap_or([0; 8])); compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64)) }
 }
 
 fn next_entropy_hash() -> cordis_integrity::Blake3Hash {
@@ -106,11 +91,6 @@ fn next_entropy_hash() -> cordis_integrity::Blake3Hash {
   #[cfg(not(target_arch = "wasm32"))]
   h.update(&std::process::id().to_le_bytes());
   h.finalize()
-}
-
-pub fn compute_backoff_delay(p: &ResolvedRetryPolicy, attempt: u32) -> Duration {
-  let bits = u64::from_le_bytes(next_entropy_hash().as_bytes()[..8].try_into().unwrap_or([0; 8]));
-  compute_backoff_delay_with_random(p, attempt, (bits >> 11) as f64 / ((1u64 << 53) as f64))
 }
 
 pub(crate) fn validate_retry_config(r: &RetryConfig) -> Result<(), ConfigValidationError> {

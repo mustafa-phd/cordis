@@ -104,44 +104,16 @@ impl HttpError {
     let resolved_status = status.or_else(|| response.as_ref().map(|r| r.status));
     Self { message: message.into(), meta: Box::new(HttpErrorMeta { code, method, url: resolved_url, status: resolved_status, timeout_ms }), response: response.map(Box::new), cause: None }
   }
-  pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self {
-    Self::new(msg, Some(code), None, None, None, None, None)
+  crate::fwd_methods! {
+    pub(crate) fn simple(code: HttpErrorCode, msg: impl Into<String>) -> Self { Self::new(msg, Some(code), None, None, None, None, None) }
+    pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self { let (m, c) = (method.into(), sanitize_url(url)); Self::new(format!("HTTP request timed out after {ms}ms: {m} {c}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(c), None, Some(ms)) }
+    pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self { let (m, c, r) = (method.into(), sanitize_url(url), reason.into()); let mut e = Self::new(format!("HTTP network error for {m} {c}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(c), None, None); e.cause = cause; e }
+    pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self { let (m, c, r) = (method.into(), sanitize_url(url), reason.into()); Self::new(format!("HTTP redirect error for {m} {c}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(c), None, None) }
+    pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self { self.cause = Some(Arc::new(err)); self }
   }
   pub fn status_error(method: impl Into<String>, url: &str, status: u16, txt: &str, resp: Option<HttpResponse>) -> Self {
     let (m, clean) = (method.into(), sanitize_url(url));
     let msg = if txt.is_empty() { format!("HTTP {status} for {m} {clean}") } else { format!("HTTP {status} {txt} for {m} {clean}") };
     Self::new(msg, Some(HttpErrorCode::StatusError), resp, Some(m), Some(clean), Some(status), None)
   }
-  pub fn timeout(method: impl Into<String>, url: &str, ms: u64) -> Self {
-    let (m, clean) = (method.into(), sanitize_url(url));
-    Self::new(format!("HTTP request timed out after {ms}ms: {m} {clean}"), Some(HttpErrorCode::Timeout), None, Some(m), Some(clean), None, Some(ms))
-  }
-  pub fn network(method: impl Into<String>, url: &str, reason: impl Into<String>, cause: Option<Arc<dyn std::error::Error + Send + Sync + 'static>>) -> Self {
-    let (m, clean, r) = (method.into(), sanitize_url(url), reason.into());
-    let mut e = Self::new(format!("HTTP network error for {m} {clean}: {r}"), Some(HttpErrorCode::NetworkError), None, Some(m), Some(clean), None, None);
-    e.cause = cause;
-    e
-  }
-  pub fn redirect_error(method: impl Into<String>, url: &str, reason: impl Into<String>) -> Self {
-    let (m, clean, r) = (method.into(), sanitize_url(url), reason.into());
-    Self::new(format!("HTTP redirect error for {m} {clean}: {r}"), Some(HttpErrorCode::RedirectError), None, Some(m), Some(clean), None, None)
-  }
-  pub fn with_cause<E: std::error::Error + Send + Sync + 'static>(mut self, err: E) -> Self {
-    self.cause = Some(Arc::new(err));
-    self
-  }
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-const DEADLINE_TIMEOUT_PREFIX: &str = "\0cordis-http-deadline-timeout:";
-
-pub(crate) fn abort_reason_to_error(reason: String, method: &str, url: &str) -> HttpError {
-  #[cfg(not(target_arch = "wasm32"))]
-  if let Some(ms_str) = reason.strip_prefix(DEADLINE_TIMEOUT_PREFIX)
-    && let Ok(ms) = ms_str.parse::<u64>()
-  {
-    return HttpError::timeout(method, url, ms);
-  }
-  let _ = (method, url);
-  HttpError::aborted(reason)
 }

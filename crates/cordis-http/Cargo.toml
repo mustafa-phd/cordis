@@ -18,6 +18,7 @@ bytes = { workspace = true }
 cordis-core = { path = "../cordis-core" }
 cordis-integrity = { path = "../cordis-integrity" }
 futures-util = { workspace = true }
+ipnet = "2.12.3"
 memchr = { workspace = true }
 percent-encoding = { workspace = true }
 serde = { workspace = true }
@@ -28,6 +29,7 @@ url = { workspace = true, features = ["serde"] }
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 brotli = { workspace = true, optional = true }
 flate2 = { workspace = true, optional = true }
+httparse = "1.10.1"
 ntex = { workspace = true, features = ["tokio"] }
 rustls = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["rt", "sync", "time"] }
