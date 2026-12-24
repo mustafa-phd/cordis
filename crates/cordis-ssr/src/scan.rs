@@ -1,0 +1,439 @@
+use crate::sanitize::{has_ascii_prefix, is_boundary_byte, is_tag_match, lower_ascii};
+use memchr::{memchr, memchr2};
+use std::{borrow::Cow, prelude::v1::*};
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScriptEsc(u8);
+
+impl ScriptEsc {
+  pub(crate) const NONE: Self = Self(0);
+  pub(crate) const COMMENT_START: Self = Self(1);
+  pub(crate) const ESCAPED: Self = Self(3);
+  pub(crate) const DOUBLE: Self = Self(6);
+  pub(crate) const fn is_active(self) -> bool {
+    self.0 > 0
+  }
+  pub(crate) const fn is_double(self) -> bool {
+    self.0 >= 6
+  }
+  pub(crate) fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 3 {
+      self.0 = if self.0 >= 6 { 6 } else { 3 };
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(3)..).unwrap_or(bytes) {
+      self.0 = match (self.0, c) {
+        (1, b'-') => 2,
+        (2 | 4 | 5, b'-') => 5,
+        (3, b'-') => 4,
+        (1..=5, _) => 3,
+        (6, b'-') => 7,
+        (7 | 8, b'-') => 8,
+        (6..=8, _) => 6,
+        (other, _) => other,
+      };
+    }
+  }
+  pub(crate) fn on_gt(&mut self) {
+    self.0 = match self.0 {
+      1 | 2 | 5 | 8 => 0,
+      6.. => 6,
+      _ => 3,
+    };
+  }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CommentState(u8, u8);
+
+impl CommentState {
+  pub(crate) fn reset_body(&mut self) {
+    (self.0, self.1) = (2, 0);
+  }
+  pub(crate) fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 3 {
+      self.reset_body();
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(3)..).unwrap_or(bytes) {
+      if self.0 == 0 && c == b'-' {
+        (self.0, self.1) = (1, 1);
+      } else {
+        self.0 = 2;
+        self.1 = match (self.1, c) {
+          (3, b'-') => 1,
+          (_, b'-') => (self.1 + 1).min(2),
+          (2, b'!') => 3,
+          _ => 0,
+        };
+      }
+    }
+  }
+  pub(crate) fn on_gt(&mut self) -> bool {
+    self.0 < 2 || self.1 >= 2 || {
+      self.reset_body();
+      false
+    }
+  }
+  pub(crate) const fn close_suffix(self) -> &'static str {
+    ["-->", "->", ">"][if self.1 >= 2 { 2 } else { self.1 as usize }]
+  }
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct CdataState(pub(crate) u8);
+
+impl CdataState {
+  pub(crate) fn step(&mut self, bytes: &[u8]) {
+    if bytes.len() > 2 {
+      self.0 = 0;
+    }
+    for &c in bytes.get(bytes.len().saturating_sub(2)..).unwrap_or(bytes) {
+      self.0 = if c == b']' { (self.0 + 1).min(2) } else { 0 };
+    }
+  }
+  pub(crate) fn on_gt(&mut self) -> bool {
+    self.0 >= 2 || {
+      self.0 = 0;
+      false
+    }
+  }
+  pub(crate) const fn close_suffix(self) -> &'static str {
+    ["]]>", "]>", ">"][if self.0 >= 2 { 2 } else { self.0 as usize }]
+  }
+}
+
+#[inline]
+pub(crate) fn step_tag_attr_state(st: u8, c: u8) -> u8 {
+  if c.is_ascii_whitespace() {
+    match st {
+      2 => 3,
+      0 | 5 | 6 => 1,
+      _ => st,
+    }
+  } else if matches!(st, 2 | 3) && c == b'=' {
+    4
+  } else if matches!(st, 1 | 3 | 6) {
+    2
+  } else if st == 4 {
+    5
+  } else {
+    st
+  }
+}
+
+pub fn html_tag_name_len(s: &str) -> usize {
+  if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + s.as_bytes()[1..].iter().take_while(|&&b| !is_boundary_byte(b)).count() } else { 0 }
+}
+
+/// Scans `bytes` outside quoted string literals (`"..."` / `'...'` with `\` escapes),
+/// returning the first byte index where `f(idx, byte)` returns `true`.
+pub fn scan_unquoted_bytes(bytes: &[u8], mut f: impl FnMut(usize, u8) -> bool) -> Option<usize> {
+  let (mut quote, mut esc) = (None::<u8>, false);
+  for (i, &b) in bytes.iter().enumerate() {
+    match quote {
+      Some(_) if esc => esc = false,
+      Some(_) if b == b'\\' => esc = true,
+      Some(q) if b == q => quote = None,
+      Some(_) => {}
+      None if matches!(b, b'"' | b'\'') => quote = Some(b),
+      None if f(i, b) => return Some(i),
+      None => {}
+    }
+  }
+  None
+}
+
+/// Finds the matching `}` for an already-opened `{`, skipping nested `{...}` and quoted strings.
+pub fn find_closing_brace(text: &str) -> Option<usize> {
+  let mut depth = 0usize;
+  scan_unquoted_bytes(text.as_bytes(), |_, b| match b {
+    b'{' => {
+      depth += 1;
+      false
+    }
+    b'}' if depth == 0 => true,
+    b'}' => {
+      depth -= 1;
+      false
+    }
+    _ => false,
+  })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagOpenError {
+  UnclosedQuote(usize),
+  UnbalancedBrace(usize),
+  UnclosedTag,
+}
+
+/// Scans an HTML or component start-tag header starting immediately after `<` (or `<TagName`),
+/// optionally invoking `brace_hook` on `{` to skip balanced template interpolations.
+pub fn scan_tag_open_with(s: &str, brace_hook: Option<fn(&str) -> Option<usize>>) -> Result<(&str, &str, bool), TagOpenError> {
+  let b = s.as_bytes();
+  let (mut p, mut st) = (0usize, 0u8);
+  while p < b.len() {
+    match b[p] {
+      b'>' => {
+        let self_closing = st == 6;
+        let end = if self_closing { p - 1 } else { p };
+        return Ok((&s[..end], &s[p + 1..], self_closing));
+      }
+      b'/' if st <= 3 => {
+        st = 6;
+        p += 1;
+      }
+      c @ (b'"' | b'\'') if st == 4 => {
+        p = p + memchr(c, &b[p + 1..]).ok_or(TagOpenError::UnclosedQuote(p))? + 2;
+        st = 1;
+      }
+      b'{' if brace_hook.is_some() => {
+        let Some(hook) = brace_hook else { unreachable!() };
+        p += 2 + hook(&s[p + 1..]).ok_or(TagOpenError::UnbalancedBrace(p))?;
+        st = 1;
+      }
+      c => {
+        st = step_tag_attr_state(st, c);
+        p += 1;
+      }
+    }
+  }
+  Err(TagOpenError::UnclosedTag)
+}
+
+fn scan_gt_state(b: &[u8], mut step_gt: impl FnMut(&[u8]) -> bool) -> Option<usize> {
+  let mut i = 0;
+  while let Some(rel) = memchr(b'>', &b[i..]) {
+    let gt = i + rel;
+    if step_gt(&b[i..gt]) {
+      return Some(gt + 1);
+    }
+    i = gt + 1;
+  }
+  None
+}
+
+fn scan_html_comment(src: &str) -> Option<usize> {
+  let mut st = CommentState::default();
+  scan_gt_state(src.strip_prefix("<!--")?.as_bytes(), |seg| {
+    st.step(seg);
+    st.on_gt()
+  })
+  .map(|n| 4 + n)
+}
+
+/// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
+pub fn scan_markup_decl(src: &str) -> Option<usize> {
+  let r = src.strip_prefix('<')?;
+  if r.starts_with("!--") {
+    scan_html_comment(src)
+  } else if let Some(after) = r.strip_prefix("![CDATA[") {
+    let mut st = CdataState(0);
+    scan_gt_state(after.as_bytes(), |seg| {
+      st.step(seg);
+      st.on_gt()
+    })
+    .map(|n| 9 + n)
+  } else if r.starts_with(['!', '?']) {
+    memchr(b'>', r.as_bytes()).map(|i| i + 2)
+  } else {
+    None
+  }
+}
+
+/// Decodes HTML numeric character references and common named entities.
+pub fn decode_entities(s: &str) -> Cow<'_, str> {
+  if memchr(b'&', s.as_bytes()).is_none() {
+    return Cow::Borrowed(s);
+  }
+  let (mut out, mut r) = (String::with_capacity(s.len()), s);
+  while let Some(i) = memchr(b'&', r.as_bytes()) {
+    out.push_str(&r[..i]);
+    r = &r[i + 1..];
+    if let Some(n) = r.strip_prefix('#') {
+      let (rad, d) = n.strip_prefix(['x', 'X']).map_or((10, n), |h| (16, h));
+      let k = d.bytes().take_while(|b| b.is_ascii_digit() || (rad == 16 && b.is_ascii_hexdigit())).count();
+      if k > 0 {
+        out.push(u32::from_str_radix(&d[..k], rad).ok().filter(|&v| v > 0).and_then(char::from_u32).unwrap_or('\u{FFFD}'));
+        r = d[k..].strip_prefix(';').unwrap_or(&d[k..]);
+        continue;
+      }
+    } else if let Some(e) = memchr(b';', &r.as_bytes()[..r.len().min(8)])
+      && let Some(c) = lower_ascii(&r[..e], &mut [0; 16]).and_then(|l| match l {
+        b"amp" => Some('&'),
+        b"lt" => Some('<'),
+        b"gt" => Some('>'),
+        b"quot" => Some('"'),
+        b"apos" => Some('\''),
+        b"colon" => Some(':'),
+        b"tab" => Some('\t'),
+        b"newline" => Some('\n'),
+        b"sol" => Some('/'),
+        b"bsol" => Some('\\'),
+        _ => None,
+      })
+    {
+      out.push(c);
+      r = &r[e + 1..];
+      continue;
+    }
+    out.push('&');
+  }
+  out.push_str(r);
+  Cow::Owned(out)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CloseTagScan {
+  Matched(usize),
+  NoMatch,
+  NoGt,
+}
+
+impl CloseTagScan {
+  fn matched(self) -> Option<usize> {
+    if let Self::Matched(n) = self { Some(n) } else { None }
+  }
+}
+
+fn scan_close_tag_inner(src: &str, tag: &str, exact: bool) -> CloseTagScan {
+  let Some(rest) = src.strip_prefix("</") else { return CloseTagScan::NoMatch };
+  if !(if exact { rest.starts_with(tag) } else { has_ascii_prefix(rest, tag.as_bytes()) }) {
+    return CloseTagScan::NoMatch;
+  }
+  let after = &rest[tag.len()..];
+  match after.as_bytes().first() {
+    Some(b'>') => CloseTagScan::Matched(tag.len() + 3),
+    Some(b) if b.is_ascii_whitespace() || *b == b'/' => memchr(b'>', after.as_bytes()).map_or(CloseTagScan::NoGt, |pos| CloseTagScan::Matched(tag.len() + 2 + pos + 1)),
+    _ => CloseTagScan::NoMatch,
+  }
+}
+
+pub fn scan_close_tag_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, false)
+}
+
+pub fn scan_close_tag_exact_status(src: &str, tag: &str) -> CloseTagScan {
+  scan_close_tag_inner(src, tag, true)
+}
+
+pub fn scan_close_tag(src: &str, tag: &str) -> Option<usize> {
+  scan_close_tag_inner(src, tag, false).matched()
+}
+
+pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
+  scan_close_tag_inner(src, tag, true).matched()
+}
+
+/// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`.
+pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
+  let (b, is_script, mut i, mut esc) = (src.as_bytes(), tag.eq_ignore_ascii_case("script"), 0, ScriptEsc::NONE);
+  while let Some(rel) = if esc.is_active() { memchr2(b'<', b'>', &b[i..]) } else { memchr(b'<', &b[i..]) } {
+    let pos = i + rel;
+    if esc.is_active() {
+      esc.step(&b[i..pos]);
+    }
+    if esc.is_active() && b[pos] == b'>' {
+      esc.on_gt();
+      i = pos + 1;
+    } else if is_script && !esc.is_active() && src[pos..].starts_with("<!--") {
+      (esc, i) = (ScriptEsc::COMMENT_START, pos + 4);
+    } else if esc.is_double() {
+      if is_tag_match(&src[pos..], "</", b"script", false) {
+        (esc, i) = (ScriptEsc::ESCAPED, pos + 8);
+      } else {
+        esc.step(b"<");
+        i = pos + 1;
+      }
+    } else {
+      match scan_close_tag_inner(&src[pos..], tag, false) {
+        CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch if is_script && esc.is_active() && is_tag_match(&src[pos..], "<", b"script", false) => (esc, i) = (ScriptEsc::DOUBLE, pos + 7),
+        CloseTagScan::NoMatch => {
+          if esc.is_active() {
+            esc.step(b"<");
+          }
+          i = pos + 1;
+        }
+      }
+    }
+  }
+  None
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HtmlAttr<'a> {
+  pub name: &'a str,
+  pub after_name: usize,
+  pub val: Option<(usize, Option<char>, usize, usize)>,
+  pub next: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrScanError {
+  MissingValue(usize),
+  UnclosedQuote(usize),
+  UnquotedQuote(usize),
+  UnbalancedBrace(usize),
+}
+
+/// Scans one HTML attribute starting at `start` within `src[..end]`.
+///
+/// When `{` is encountered inside an attribute value, `on_brace(&src[p..end], is_quoted)` is called:
+/// - `Ok(Some(len))` advances past the brace construct by `len` bytes,
+/// - `Ok(None)` terminates an unquoted value at `p` (e.g., template block delimiter),
+/// - `Err(())` reports [`AttrScanError::UnbalancedBrace`].
+pub fn scan_html_attr_with<'a>(src: &'a str, start: usize, end: usize, mut on_brace: impl FnMut(&str, bool) -> Result<Option<usize>, ()>) -> Result<Option<HtmlAttr<'a>>, AttrScanError> {
+  let (bytes, mut p) = (src.as_bytes(), start);
+  while p < end && !bytes[p].is_ascii_whitespace() && !matches!(bytes[p], b'=' | b'>' | b'/' | b'"' | b'\'' | b'{' | b'}') {
+    p += 1;
+  }
+  if p == start {
+    return Ok(None);
+  }
+  let (name, after_name) = (&src[start..p], p);
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= end || bytes[p] != b'=' {
+    return Ok(Some(HtmlAttr { name, after_name, val: None, next: after_name }));
+  }
+  p += 1;
+  while p < end && bytes[p].is_ascii_whitespace() {
+    p += 1;
+  }
+  if p >= end {
+    return Err(AttrScanError::MissingValue(p));
+  }
+  let (val_start, qb) = (p, bytes[p]);
+  let quote = matches!(qb, b'"' | b'\'').then_some(qb);
+  let mut cur = val_start + usize::from(quote.is_some());
+  while cur < end {
+    let b = bytes[cur];
+    if let Some(q) = quote {
+      if b == q {
+        return Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, Some(q as char), val_start + 1, cur)), next: cur + 1 }));
+      }
+    } else if b.is_ascii_whitespace() || b == b'>' || (b == b'/' && cur + 1 < end && bytes[cur + 1] == b'>') {
+      break;
+    } else if matches!(b, b'"' | b'\'') {
+      return Err(AttrScanError::UnquotedQuote(cur));
+    }
+    if b == b'{' {
+      match on_brace(&src[cur..end], quote.is_some()) {
+        Ok(Some(adv)) => cur += adv,
+        Ok(None) => break,
+        Err(()) => return Err(AttrScanError::UnbalancedBrace(cur)),
+      }
+    } else {
+      cur += 1;
+    }
+  }
+  if quote.is_some() {
+    return Err(AttrScanError::UnclosedQuote(val_start));
+  }
+  if val_start == cur {
+    return Err(AttrScanError::MissingValue(val_start));
+  }
+  Ok(Some(HtmlAttr { name, after_name, val: Some((val_start, None, val_start, cur)), next: cur }))
+}
