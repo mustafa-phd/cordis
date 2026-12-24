@@ -410,7 +410,7 @@ impl TemplateScanState {
   fn top_ns(&self) -> Option<NsFrame> {
     self.ns_len.checked_sub(1).map(|i| self.ns_stack[i as usize])
   }
-  fn in_foreign(&self) -> bool {
+  pub(crate) fn in_foreign(&self) -> bool {
     self.ns_overflow > 0 || self.top_ns().is_some_and(NsFrame::is_foreign)
   }
   pub(crate) fn is_html_data(&self) -> bool {

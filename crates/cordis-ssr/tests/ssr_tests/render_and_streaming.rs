@@ -1119,12 +1119,20 @@ async fn error_boundaries_and_timeouts_across_modes() {
 
   // Timeouts: boundary & cumulative render_timeout in buffered, OOO, InOrder (driven by paused virtual clock)
   let make_stalled = || doc(Vec::<Html>::new(), [suspense("loading", async { std::future::pending::<Html>().await })]);
+  let (entered, wait_entered) = make_gate();
+  let stalled_latched = doc(
+    Vec::<Html>::new(),
+    [suspense("loading", async move {
+      entered();
+      std::future::pending::<Html>().await
+    })],
+  );
   let bto = opts(StreamingMode::OutOfOrder, ErrorMode::Fallback, Some(Duration::from_millis(25)), Some(Duration::from_secs(5)));
   let bto_handle = tokio::spawn({
     let bto = bto.clone();
-    async move { render_to_string_with_options(make_stalled(), &bto).await }
+    async move { render_to_string_with_options(stalled_latched, &bto).await }
   });
-  tokio::task::yield_now().await;
+  wait_entered.await;
   tokio::time::advance(Duration::from_millis(24)).await;
   assert!(!bto_handle.is_finished(), "boundary timeout must not fire before 25ms virtual time");
   tokio::time::advance(Duration::from_millis(1)).await;
@@ -3033,4 +3041,167 @@ async fn partially_blocked_streaming_concurrency_nesting_errors_timeouts_and_lim
   .expect("redirect prepare");
   assert_eq!(redir_prep.response().status(), Some(302));
   assert_eq!(redir_prep.response().headers(), vec![("location".into(), "/login".into())]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn nested_ooo_suspense_foreign_content_placeholders() {
+  // 1. Nested OOO suspense inside <svg> emits a self-closing placeholder with intact siblings and no &lt;/template>.
+  let (open_svg_child, wait_svg_child) = make_gate();
+  let svg_page = doc(
+    Vec::<Html>::new(),
+    [suspense("outer-svg", async move {
+      h("svg")
+        .child(h("rect"))
+        .child(suspense(h("text").text("loading-svg"), async move {
+          wait_svg_child.await;
+          h("circle")
+        }))
+        .child(h("path"))
+    })],
+  );
+  let mut stream = render_stream(svg_page);
+  let _shell = next_ok(&mut stream).await;
+  let parent_chunk = next_ok(&mut stream).await;
+  assert!(
+    parent_chunk.contains(
+      "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><rect></rect><template id=\"cordis-s-1\" data-cordis-s=\"1\"/><text>loading-svg</text><!--/cordis-s-1--><path></path></svg></template>"
+    ),
+    "svg parent chunk: {parent_chunk}"
+  );
+  assert!(!parent_chunk.contains("&lt;/template>"), "unexpected escaped closing template in svg chunk: {parent_chunk}");
+  open_svg_child();
+  let child_chunk = next_ok(&mut stream).await;
+  assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><circle></circle></template><script>$cordisRC(1)</script>"), "svg child chunk: {child_chunk}");
+  assert!(stream.next().await.is_none());
+
+  // 2. Nested OOO suspense inside <math> emits a self-closing placeholder with intact siblings and no &lt;/template>.
+  let (open_math_child, wait_math_child) = make_gate();
+  let math_page = doc(
+    Vec::<Html>::new(),
+    [suspense("outer-math", async move {
+      h("math")
+        .child(h("mi").text("x"))
+        .child(suspense(h("mtext").text("loading-math"), async move {
+          wait_math_child.await;
+          h("mn").text("42")
+        }))
+        .child(h("mo").text("+"))
+    })],
+  );
+  let mut stream = render_stream(math_page);
+  let _shell = next_ok(&mut stream).await;
+  let parent_chunk = next_ok(&mut stream).await;
+  assert!(
+    parent_chunk.contains(
+      "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><math><mi>x</mi><template id=\"cordis-s-1\" data-cordis-s=\"1\"/><mtext>loading-math</mtext><!--/cordis-s-1--><mo>+</mo></math></template>"
+    ),
+    "math parent chunk: {parent_chunk}"
+  );
+  assert!(!parent_chunk.contains("&lt;/template>"), "unexpected escaped closing template in math chunk: {parent_chunk}");
+  open_math_child();
+  let child_chunk = next_ok(&mut stream).await;
+  assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><mn>42</mn></template><script>$cordisRC(1)</script>"), "math child chunk: {child_chunk}");
+  assert!(stream.next().await.is_none());
+
+  // 3. Raw <svg> wrapper also emits self-closing placeholder while keeping untrusted raw </template> strictly escaped.
+  let (open_raw_child, wait_raw_child) = make_gate();
+  let raw_svg_page = doc(
+    Vec::<Html>::new(),
+    [suspense("outer-raw", async move {
+      fragment([
+        raw("<svg><g>"),
+        suspense("loading-raw", async move {
+          wait_raw_child.await;
+          h("line")
+        }),
+        raw("</template><script>alert(1)</script></g></svg>"),
+      ])
+    })],
+  );
+  let mut stream = render_stream(raw_svg_page);
+  let _shell = next_ok(&mut stream).await;
+  let parent_chunk = next_ok(&mut stream).await;
+  assert!(
+    parent_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><g><template id=\"cordis-s-1\" data-cordis-s=\"1\"/>loading-raw<!--/cordis-s-1-->&lt;/template><script>alert(1)</script></g></svg></template>"),
+    "raw svg parent chunk: {parent_chunk}"
+  );
+  open_raw_child();
+  let child_chunk = next_ok(&mut stream).await;
+  assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><line></line></template><script>$cordisRC(1)</script>"));
+  assert!(stream.next().await.is_none());
+
+  // 4. HTML integration points (<svg><foreignObject> and <math><mtext>) emit standard <template ...></template>.
+  for (label, outer_tag, ip_tag) in [("svg-foreignObject", "svg", "foreignObject"), ("math-mtext", "math", "mtext")] {
+    let (open_ip_child, wait_ip_child) = make_gate();
+    let ip_page = doc(
+      Vec::<Html>::new(),
+      [suspense("outer-ip", async move {
+        h(outer_tag).child(h(ip_tag).child(suspense(h("span").text("loading-ip"), async move {
+          wait_ip_child.await;
+          h("div").text("resolved-ip")
+        })))
+      })],
+    );
+    let mut stream = render_stream(ip_page);
+    let _shell = next_ok(&mut stream).await;
+    let parent_chunk = next_ok(&mut stream).await;
+    let expected = format!(
+      "<template id=\"cordis-c-0\" data-cordis-c=\"0\"><{outer_tag}><{ip_tag}><template id=\"cordis-s-1\" data-cordis-s=\"1\"></template><span>loading-ip</span><!--/cordis-s-1--></{ip_tag}></{outer_tag}></template>"
+    );
+    assert!(parent_chunk.contains(&expected), "{label} parent chunk: {parent_chunk}");
+    assert!(!parent_chunk.contains("&lt;/template>"), "{label} unexpected escaped closing template: {parent_chunk}");
+    open_ip_child();
+    let child_chunk = next_ok(&mut stream).await;
+    assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><div>resolved-ip</div></template><script>$cordisRC(1)</script>"));
+    assert!(stream.next().await.is_none());
+  }
+
+  // 5. Re-entering foreign content via <svg><foreignObject><svg> switches back to self-closing placeholder.
+  let (open_reenter_child, wait_reenter_child) = make_gate();
+  let reenter_page = doc(
+    Vec::<Html>::new(),
+    [suspense("outer-reenter", async move {
+      h("svg").child(h("foreignObject").child(h("svg").child(suspense(h("text").text("loading-inner-svg"), async move {
+        wait_reenter_child.await;
+        h("rect")
+      }))))
+    })],
+  );
+  let mut stream = render_stream(reenter_page);
+  let _shell = next_ok(&mut stream).await;
+  let parent_chunk = next_ok(&mut stream).await;
+  assert!(
+    parent_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><foreignObject><svg><template id=\"cordis-s-1\" data-cordis-s=\"1\"/><text>loading-inner-svg</text><!--/cordis-s-1--></svg></foreignObject></svg></template>"),
+    "reenter parent chunk: {parent_chunk}"
+  );
+  assert!(!parent_chunk.contains("&lt;/template>"), "unexpected escaped closing template in reenter chunk: {parent_chunk}");
+  open_reenter_child();
+  let child_chunk = next_ok(&mut stream).await;
+  assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><rect></rect></template><script>$cordisRC(1)</script>"));
+  assert!(stream.next().await.is_none());
+
+  // 6. Nested Html::Blocking inside an OOO resolved <svg> slot also emits a self-closing placeholder.
+  let (open_blocking_child, wait_blocking_child) = make_gate();
+  let blocking_svg_page = doc(
+    Vec::<Html>::new(),
+    [suspense("outer-blocking-svg", async move {
+      h("svg").child(blocking(async move {
+        wait_blocking_child.await;
+        h("ellipse")
+      }))
+    })],
+  );
+  let mut stream = render_stream(blocking_svg_page);
+  let _shell = next_ok(&mut stream).await;
+  let parent_chunk = next_ok(&mut stream).await;
+  assert!(
+    parent_chunk.contains("<template id=\"cordis-c-0\" data-cordis-c=\"0\"><svg><template id=\"cordis-s-1\" data-cordis-s=\"1\"/><!--/cordis-s-1--></svg></template>"),
+    "blocking svg parent chunk: {parent_chunk}"
+  );
+  assert!(!parent_chunk.contains("&lt;/template>"), "unexpected escaped closing template in blocking svg chunk: {parent_chunk}");
+  open_blocking_child();
+  let child_chunk = next_ok(&mut stream).await;
+  assert!(child_chunk.contains("<template id=\"cordis-c-1\" data-cordis-c=\"1\"><ellipse></ellipse></template><script>$cordisRC(1)</script>"));
+  assert!(stream.next().await.is_none());
 }
