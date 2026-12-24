@@ -1037,9 +1037,37 @@ mod native {
     join: Mutex<Option<thread::JoinHandle<()>>>,
   }
   impl<P: Send + 'static> WorkerHandle<P> {
-    fn spawn(name: &str, cap: usize, run: impl FnOnce(std_mpsc::Receiver<WorkerCmd<P>>) + Send + 'static) -> Result<Self, String> {
+    fn spawn_sink<S: Send + 'static>(
+      name: &str, cap: usize, mut state: S, mut on_write: impl FnMut(&mut S, Arc<Message>, FormatOptions, P, &mut EncodeScratch) + Send + 'static,
+      mut on_flush: impl FnMut(&mut S, bool) + Send + 'static,
+    ) -> Result<Self, String> {
       let (tx, rx) = std_mpsc::sync_channel(cap);
-      let handle = thread::Builder::new().name(name.to_owned()).spawn(move || run(rx)).map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
+      let handle = thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+          let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
+          'worker: while let Ok(first) = rx.recv() {
+            for cmd in std::iter::once(first).chain(rx.try_iter()) {
+              match cmd {
+                WorkerCmd::Write { msg, opts, extra } => {
+                  on_write(&mut state, msg, opts, extra, &mut scratch);
+                  scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
+                }
+                WorkerCmd::Flush(ack) => {
+                  on_flush(&mut state, true);
+                  let _ = ack.send(());
+                }
+                WorkerCmd::Shutdown => {
+                  on_flush(&mut state, true);
+                  break 'worker;
+                }
+              }
+            }
+            on_flush(&mut state, false);
+          }
+          on_flush(&mut state, false);
+        })
+        .map_err(|e| format!("failed to spawn {name} worker: {e}"))?;
       Ok(Self { tx, join: Mutex::new(Some(handle)) })
     }
     fn try_send(&self, cmd: WorkerCmd<P>, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
@@ -1057,19 +1085,25 @@ mod native {
         }
       }
     }
-    fn send_blocking(&self, cmd: WorkerCmd<P>) -> bool {
-      self.tx.send(cmd).is_ok()
-    }
     fn flush_blocking(&self) {
       let (ack_tx, ack_rx) = std_mpsc::sync_channel(1);
-      if self.send_blocking(WorkerCmd::Flush(ack_tx)) {
+      if self.tx.send(WorkerCmd::Flush(ack_tx)).is_ok() {
         let _ = ack_rx.recv();
       }
     }
     fn shutdown_blocking(&self) {
-      let _ = self.send_blocking(WorkerCmd::Shutdown);
+      let _ = self.tx.send(WorkerCmd::Shutdown);
       if let Some(handle) = lock(&self.join).take() {
         let _ = handle.join();
+      }
+    }
+  }
+  fn send_record<P: Send + 'static>(worker: &Result<WorkerHandle<P>, String>, msg: &Arc<Message>, opts: FormatOptions, extra: P, last_error: &ErrorSlot, label: &str) -> Result<(), String> {
+    match worker {
+      Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra }, last_error, label),
+      Err(err) => {
+        last_error.set(Some(err.clone()));
+        Err(err.clone())
       }
     }
   }
@@ -1080,14 +1114,13 @@ mod native {
     err: BufWriter<io::Stderr>,
     out_slots: Vec<Arc<ErrorSlot>>,
     err_slots: Vec<Arc<ErrorSlot>>,
-    scratch: EncodeScratch,
   }
   impl ConsoleSink {
     fn stdio() -> Self {
-      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slots: Vec::new(), err_slots: Vec::new(), scratch: EncodeScratch::new(WORKER_BUF_INIT_CAP) }
+      Self { out: BufWriter::new(io::stdout()), err: BufWriter::new(io::stderr()), out_slots: Vec::new(), err_slots: Vec::new() }
     }
-    fn write_buf(&mut self, stderr: bool, slot: Arc<ErrorSlot>) {
-      let (res, pending) = if stderr { (self.err.write_all(&self.scratch.buf), &mut self.err_slots) } else { (self.out.write_all(&self.scratch.buf), &mut self.out_slots) };
+    fn write_buf(&mut self, buf: &[u8], stderr: bool, slot: Arc<ErrorSlot>) {
+      let (res, pending) = if stderr { (self.err.write_all(buf), &mut self.err_slots) } else { (self.out.write_all(buf), &mut self.out_slots) };
       match res {
         Ok(()) => {
           slot.set(None);
@@ -1112,37 +1145,20 @@ mod native {
       Self::flush_stream(&mut self.out, &mut self.out_slots);
       Self::flush_stream(&mut self.err, &mut self.err_slots);
     }
-    fn handle(&mut self, cmd: WorkerCmd<Arc<ErrorSlot>>) {
-      match cmd {
-        WorkerCmd::Write { msg, opts, extra: slot } => {
-          match encode_validated_record_into(opts, &msg, &mut self.scratch) {
-            Ok(()) => self.write_buf(matches!(msg.kind, LoggerType::Error | LoggerType::Warn), slot),
-            Err(e) => slot.set(Some(e)),
-          }
-          self.scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-        }
-        WorkerCmd::Flush(ack) => {
-          self.flush_dirty();
-          let _ = ack.send(());
-        }
-        WorkerCmd::Shutdown => self.flush_dirty(),
-      }
-    }
   }
   static STDIO_WORKER: OnceLock<Result<WorkerHandle<Arc<ErrorSlot>>, String>> = OnceLock::new();
   fn stdio_worker() -> &'static Result<WorkerHandle<Arc<ErrorSlot>>, String> {
     STDIO_WORKER.get_or_init(|| {
-      WorkerHandle::spawn("cordis-console-0", DEFAULT_QUEUE_CAPACITY, |rx| {
-        let mut sink = ConsoleSink::stdio();
-        while let Ok(first) = rx.recv() {
-          sink.handle(first);
-          while let Ok(cmd) = rx.try_recv() {
-            sink.handle(cmd);
-          }
-          sink.flush_dirty();
-        }
-        sink.flush_dirty();
-      })
+      WorkerHandle::spawn_sink(
+        "cordis-console-0",
+        DEFAULT_QUEUE_CAPACITY,
+        ConsoleSink::stdio(),
+        |sink, msg, opts, slot, scratch| match encode_validated_record_into(opts, &msg, scratch) {
+          Ok(()) => sink.write_buf(&scratch.buf, matches!(msg.kind, LoggerType::Error | LoggerType::Warn), slot),
+          Err(e) => slot.set(Some(e)),
+        },
+        |sink, _| sink.flush_dirty(),
+      )
     })
   }
   enum ConsoleBackendInner {
@@ -1165,50 +1181,32 @@ mod native {
       match &self.0 {
         ConsoleBackendInner::Stdio { wrote } => {
           wrote.store(true, Ordering::Release);
-          match stdio_worker() {
-            Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: Arc::clone(last_error) }, last_error, "console exporter"),
-            Err(err) => {
-              last_error.set(Some(err.clone()));
-              Err(err.clone())
-            }
-          }
+          send_record(stdio_worker(), msg, opts, Arc::clone(last_error), last_error, "console exporter")
         }
         ConsoleBackendInner::Custom { state, init } => {
           let worker = state.get_or_init(|| {
-            let mut writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
-            let slot = Arc::clone(last_error);
-            WorkerHandle::spawn("cordis-writer", DEFAULT_QUEUE_CAPACITY, move |rx| {
-              let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
-              while let Ok(cmd) = rx.recv() {
-                match cmd {
-                  WorkerCmd::Write { msg, opts, extra: () } => {
-                    let res = encode_validated_record_into(opts, &msg, &mut scratch).and_then(|()| writer.write_all(&scratch.buf).map_err(|e| e.to_string()));
-                    slot.set(res.err());
-                    scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-                  }
-                  WorkerCmd::Flush(ack) => {
-                    if let Err(e) = writer.flush() {
-                      slot.set(Some(e.to_string()));
-                    }
-                    let _ = ack.send(());
-                  }
-                  WorkerCmd::Shutdown => {
-                    if let Err(e) = writer.flush() {
-                      slot.set(Some(e.to_string()));
-                    }
-                    break;
+            let writer = lock(init).take().ok_or_else(|| "console writer unavailable".to_owned())?;
+            let (w_slot, f_slot) = (Arc::clone(last_error), Arc::clone(last_error));
+            WorkerHandle::spawn_sink(
+              "cordis-writer",
+              DEFAULT_QUEUE_CAPACITY,
+              (writer, false),
+              move |(writer, dirty), msg, opts, (), scratch| {
+                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| writer.write_all(&scratch.buf).map_err(|e| e.to_string()));
+                *dirty = res.is_ok();
+                w_slot.set(res.err());
+              },
+              move |(writer, dirty), explicit| {
+                if explicit || *dirty {
+                  *dirty = false;
+                  if let Err(e) = writer.flush() {
+                    f_slot.set(Some(e.to_string()));
                   }
                 }
-              }
-            })
+              },
+            )
           });
-          match worker {
-            Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: () }, last_error, "console exporter"),
-            Err(err) => {
-              last_error.set(Some(err.clone()));
-              Err(err.clone())
-            }
-          }
+          send_record(worker, msg, opts, (), last_error, "console exporter")
         }
       }
     }
@@ -1407,94 +1405,59 @@ mod native {
     }
     fn worker(&self) -> &Result<WorkerHandle<()>, String> {
       self.worker.get_or_init(|| {
-        let mut state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
-        let (rotation, max_files, slot) = (self.rotation, self.max_files, Arc::clone(&self.last_error));
-        WorkerHandle::spawn("cordis-file", DEFAULT_QUEUE_CAPACITY, move |rx| {
-          let process_write = |state: &mut FileState, dirty: &mut bool, bytes: &[u8], msg_day: u64| -> Result<(), String> {
-            let rec_len = bytes.len() as u64;
-            let rotate = match rotation {
-              RotationPolicy::None => false,
-              RotationPolicy::Daily => state.day_crossed(msg_day),
-              RotationPolicy::Size(l) => state.size > 0 && state.size.saturating_add(rec_len) > l,
-              RotationPolicy::DailyOrSize(l) => state.day_crossed(msg_day) || (state.size > 0 && state.size.saturating_add(rec_len) > l),
-            };
-            let prune_limit = if rotate {
-              let archive_day = state.day.unwrap_or(msg_day);
-              state.rotate(archive_day, msg_day).map_err(|e| e.to_string())?;
-              *dirty = false;
-              max_files
-            } else {
-              None
-            };
-            if state.file.is_none() {
-              state.open_in_dir(None).map_err(|e| e.to_string())?;
-            }
-            if let Some(file) = state.file.as_mut() {
-              file.write_all(bytes).map_err(|e| {
-                let _ = file.flush();
-                e.to_string()
-              })?;
-              state.size = state.size.saturating_add(rec_len);
-              *dirty = true;
-            }
-            if let Some(limit) = prune_limit {
-              prune_archives(&state.dir, &state.file_name_str, limit).map_err(|e| e.to_string())?;
-            }
-            Ok(())
-          };
-          let flush_if_dirty = |state: &mut FileState, dirty: &mut bool| {
-            if *dirty {
+        let state = lock(&self.init_state).take().ok_or_else(|| "file state unavailable".to_owned())?;
+        let (rotation, max_files, w_slot, f_slot) = (self.rotation, self.max_files, Arc::clone(&self.last_error), Arc::clone(&self.last_error));
+        WorkerHandle::spawn_sink(
+          "cordis-file",
+          DEFAULT_QUEUE_CAPACITY,
+          (state, false),
+          move |(state, dirty), msg, opts, (), scratch| {
+            let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| {
+              let (bytes, msg_day) = (&scratch.buf, msg.ts / DAY_MS);
+              let rec_len = bytes.len() as u64;
+              let rotate = match rotation {
+                RotationPolicy::None => false,
+                RotationPolicy::Daily => state.day_crossed(msg_day),
+                RotationPolicy::Size(l) => state.size > 0 && state.size.saturating_add(rec_len) > l,
+                RotationPolicy::DailyOrSize(l) => state.day_crossed(msg_day) || (state.size > 0 && state.size.saturating_add(rec_len) > l),
+              };
+              let prune_limit = if rotate {
+                let archive_day = state.day.unwrap_or(msg_day);
+                state.rotate(archive_day, msg_day).map_err(|e| e.to_string())?;
+                *dirty = false;
+                max_files
+              } else {
+                None
+              };
+              if state.file.is_none() {
+                state.open_in_dir(None).map_err(|e| e.to_string())?;
+              }
+              if let Some(file) = state.file.as_mut() {
+                file.write_all(bytes).map_err(|e| {
+                  let _ = file.flush();
+                  e.to_string()
+                })?;
+                state.size = state.size.saturating_add(rec_len);
+                *dirty = true;
+              }
+              if let Some(limit) = prune_limit {
+                prune_archives(&state.dir, &state.file_name_str, limit).map_err(|e| e.to_string())?;
+              }
+              Ok(())
+            });
+            w_slot.set(res.err());
+          },
+          move |(state, dirty), explicit| {
+            if explicit || *dirty {
               *dirty = false;
               if let Some(f) = state.file.as_mut()
                 && let Err(e) = f.flush()
               {
-                slot.set(Some(e.to_string()));
+                f_slot.set(Some(e.to_string()));
               }
             }
-          };
-          let handle_cmd = |cmd: WorkerCmd<()>, state: &mut FileState, dirty: &mut bool, scratch: &mut EncodeScratch| -> bool {
-            match cmd {
-              WorkerCmd::Write { msg, opts, extra: () } => {
-                let res = encode_validated_record_into(opts, &msg, scratch).and_then(|()| process_write(state, dirty, &scratch.buf, msg.ts / DAY_MS));
-                slot.set(res.err());
-                scratch.maybe_shrink(WORKER_BUF_MAX_RETAIN);
-              }
-              WorkerCmd::Flush(ack) => {
-                *dirty = false;
-                if let Some(f) = state.file.as_mut()
-                  && let Err(e) = f.flush()
-                {
-                  slot.set(Some(e.to_string()));
-                }
-                let _ = ack.send(());
-              }
-              WorkerCmd::Shutdown => {
-                *dirty = false;
-                if let Some(f) = state.file.as_mut()
-                  && let Err(e) = f.flush()
-                {
-                  slot.set(Some(e.to_string()));
-                }
-                return true;
-              }
-            }
-            false
-          };
-          let mut dirty = false;
-          let mut scratch = EncodeScratch::new(WORKER_BUF_INIT_CAP);
-          'worker: while let Ok(first) = rx.recv() {
-            if handle_cmd(first, &mut state, &mut dirty, &mut scratch) {
-              break 'worker;
-            }
-            while let Ok(cmd) = rx.try_recv() {
-              if handle_cmd(cmd, &mut state, &mut dirty, &mut scratch) {
-                break 'worker;
-              }
-            }
-            flush_if_dirty(&mut state, &mut dirty);
-          }
-          flush_if_dirty(&mut state, &mut dirty);
-        })
+          },
+        )
       })
     }
     fn write_record(&self, msg: &Arc<Message>, opts: FormatOptions) -> Result<(), String> {
@@ -1502,13 +1465,7 @@ mod native {
         self.last_error.set(Some(err.clone()));
         return Err(err);
       }
-      match self.worker() {
-        Ok(w) => w.try_send(WorkerCmd::Write { msg: Arc::clone(msg), opts, extra: () }, &self.last_error, "file exporter"),
-        Err(err) => {
-          self.last_error.set(Some(err.clone()));
-          Err(err.clone())
-        }
-      }
+      send_record(self.worker(), msg, opts, (), &self.last_error, "file exporter")
     }
     fn flush_sink(&self) {
       if let Some(Ok(w)) = self.worker.get() {

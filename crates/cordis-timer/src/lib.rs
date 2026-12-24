@@ -500,9 +500,6 @@ mod runtime {
   }
 
   fn spawn_scoped<Fut: Future<Output = bool> + Send + 'static>(ctx: &Context, build: impl FnOnce(Context, Arc<CancelState>) -> Fut) -> TimerHandle {
-    if !is_context_live(ctx) {
-      return TimerHandle(None);
-    }
     let signal = ctx.fiber().signal();
     if signal.is_aborted() || !is_context_live(ctx) {
       return TimerHandle(None);
