@@ -1612,3 +1612,397 @@ async fn async_mode_mismatch_diagnostics_distinguish_sync_async_and_cascade() {
   let err_payload = ctx.emit_async::<ColAsyncStr>(Arc::new("bad".to_owned())).await.unwrap_err().to_string();
   assert!(err_payload.contains("payload type mismatch"), "got: {err_payload}");
 }
+
+// ---------------------------------------------------------------------------
+// Wait-free EventBus::count, drop-safe once_async cleanup, failed mount
+// runtime pruning, bail_async, and wait_for_async
+// ---------------------------------------------------------------------------
+
+define_event!(AsyncBailEvent, "async/bail", AsyncMode, String, Option<String>);
+define_event!(AsyncBailWrongOut, "async/bail", AsyncMode, String, Option<u64>);
+define_event!(AsyncBailUnitOut, "async/bail", AsyncMode, String);
+define_event!(AsyncBailWrongPayload, "async/bail", AsyncMode, u32, Option<String>);
+define_event!(AsyncBailSyncCol, "async/bail", SyncMode, String, Option<String>);
+define_event!(AsyncBailCascadeCol, "async/bail", AsyncCascadeMode, String, Option<String>);
+
+#[derive(Debug, PartialEq, Eq)]
+struct NonClonePayload {
+  id: u64,
+  label: String,
+}
+
+define_event!(AsyncNonCloneEvent, "async/non-clone", AsyncMode, NonClonePayload);
+
+#[tokio::test]
+async fn event_bus_count_stays_accurate_across_insert_and_dispose() {
+  let root = Context::new();
+  assert_eq!(root.listener_count_of::<SyncPing>(), 0);
+  assert_eq!(root.listener_count_of::<AsyncLogEvent>(), 0);
+  assert!(!root.has_hooks_of::<SyncPing>());
+  assert!(!root.has_hooks_of::<AsyncLogEvent>());
+  assert_eq!(root.events().listener_count("nonexistent/event"), 0);
+
+  let d1 = root.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  let d2 = root.once::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
+  let d3 = root.on_async::<AsyncLogEvent, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+  let d4 = root.once_async::<AsyncLogEvent, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+
+  assert_eq!(root.listener_count_of::<SyncPing>(), 2);
+  assert_eq!(root.listener_count(SyncPing::NAME), 2);
+  assert_eq!(root.listener_count_of::<AsyncLogEvent>(), 2);
+  assert_eq!(root.events().listener_count(AsyncLogEvent::NAME), 2);
+  assert!(root.has_hooks_of::<SyncPing>());
+  assert!(root.has_hooks_of::<AsyncLogEvent>());
+
+  // Firing once listeners decrements counts immediately.
+  root.emit::<SyncPing>(&"hi".to_owned()).unwrap();
+  assert_eq!(root.listener_count_of::<SyncPing>(), 1);
+  root.emit_async::<AsyncLogEvent>(Arc::new("hi".to_owned())).await.unwrap();
+  assert_eq!(root.listener_count_of::<AsyncLogEvent>(), 1);
+
+  // Disposing already-fired once disposables is a no-op; disposing active listeners brings counts to 0.
+  d2.dispose_sync().unwrap();
+  d4.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<SyncPing>(), 1);
+  assert_eq!(root.listener_count_of::<AsyncLogEvent>(), 1);
+
+  d1.dispose_sync().unwrap();
+  d3.dispose_sync().unwrap();
+  assert_eq!(root.listener_count_of::<SyncPing>(), 0);
+  assert_eq!(root.listener_count_of::<AsyncLogEvent>(), 0);
+  assert!(!root.has_hooks_of::<SyncPing>());
+  assert!(!root.has_hooks_of::<AsyncLogEvent>());
+}
+
+#[tokio::test]
+async fn dropping_in_flight_async_emit_and_bail_cleans_up_claimed_once_async_hooks() {
+  let root = Context::new();
+
+  // 1. emit_async dropped while listener is suspended
+  let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+  root
+    .once_async::<AsyncCountEvent, _, _>(
+      move |_| {
+        let tx = tx.clone();
+        async move {
+          let _ = tx.send(());
+          std::future::pending::<()>().await;
+          Ok(())
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 1);
+  {
+    let fut = root.emit_async::<AsyncCountEvent>(Arc::new(1));
+    tokio::pin!(fut);
+    tokio::select! {
+      _ = &mut fut => panic!("emit_async should stay pending while listener awaits"),
+      _ = rx.recv() => {}
+    }
+    // Dropping `fut` here must run OnceGuard::drop and remove the claimed once_async hook.
+  }
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 0, "emit_async drop must clean up claimed once_async hook");
+
+  // 2. emit_async_parallel dropped while listeners are suspended
+  let (tx_p, mut rx_p) = tokio::sync::mpsc::unbounded_channel::<()>();
+  for _ in 0..2 {
+    let tx = tx_p.clone();
+    root
+      .once_async::<AsyncCountEvent, _, _>(
+        move |_| {
+          let tx = tx.clone();
+          async move {
+            let _ = tx.send(());
+            std::future::pending::<()>().await;
+            Ok(())
+          }
+        },
+        EventOptions::default(),
+      )
+      .unwrap();
+  }
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 2);
+  {
+    let fut = root.emit_async_parallel::<AsyncCountEvent>(Arc::new(2), 2);
+    tokio::pin!(fut);
+    tokio::select! {
+      _ = &mut fut => panic!("emit_async_parallel should stay pending while listeners await"),
+      _ = async {
+        rx_p.recv().await;
+        rx_p.recv().await;
+      } => {}
+    }
+  }
+  assert_eq!(root.listener_count_of::<AsyncCountEvent>(), 0, "emit_async_parallel drop must clean up all claimed once_async hooks");
+
+  // 3. bail_async dropped while first once_async listener is suspended; second once_async stays unclaimed
+  let (tx_b, mut rx_b) = tokio::sync::mpsc::unbounded_channel::<()>();
+  root
+    .once_async::<AsyncBailEvent, _, _>(
+      move |_| {
+        let tx = tx_b.clone();
+        async move {
+          let _ = tx.send(());
+          std::future::pending::<()>().await;
+          Ok(Some("late".to_owned()))
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  root.once_async::<AsyncBailEvent, _, _>(|p| async move { Ok(Some(format!("second:{}", p.as_str()))) }, EventOptions::default()).unwrap();
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 2);
+  {
+    let fut = root.bail_async::<AsyncBailEvent, _>(Arc::new("req".to_owned()));
+    tokio::pin!(fut);
+    tokio::select! {
+      _ = &mut fut => panic!("bail_async should stay pending while first listener awaits"),
+      _ = rx_b.recv() => {}
+    }
+  }
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 1, "bail_async drop must clean up claimed hook and leave unclaimed hook");
+  let res = root.bail_async::<AsyncBailEvent, _>(Arc::new("next".to_owned())).await.unwrap();
+  assert_eq!(res.as_deref(), Some("second:next"));
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 0);
+}
+
+#[tokio::test]
+async fn failed_use_component_with_prunes_empty_component_runtime() {
+  let root = Context::new();
+  assert_eq!(root.component_count(), 0);
+
+  // Direct failure on disposed parent context leaves component registry empty.
+  let parent = mount(&root, noop_component("ParentForFail")).await;
+  let parent_ctx = parent.ctx();
+  parent.dispose().await.unwrap();
+  assert_eq!(root.component_count(), 0);
+
+  let err = parent_ctx.use_component_with(noop_component("NeverMounted"), Arc::new(()), FiberOptions::default()).unwrap_err();
+  assert!(matches!(err, CoreError::Disposed));
+  assert_eq!(root.component_count(), 0);
+
+  // Concurrent race between use_component_with and parent disposal:
+  // even when effect_in_context fails after get_or_insert_runtime, no empty runtime may leak.
+  for i in 0..40usize {
+    let parent = mount(&root, noop_component(&format!("RaceParent-{i}"))).await;
+    let p_ctx = parent.ctx();
+    let p_dispose = parent.clone();
+    let child_comp = noop_component(&format!("RaceChild-{i}"));
+
+    let bar = Arc::new(StdBarrier::new(2));
+    let b1 = Arc::clone(&bar);
+    let b2 = Arc::clone(&bar);
+
+    let mount_handle = thread::spawn(move || {
+      b1.wait();
+      p_ctx.use_component_with(child_comp, Arc::new(()), FiberOptions::default())
+    });
+    let dispose_handle = thread::spawn(move || {
+      b2.wait();
+      p_dispose.dispose()
+    });
+
+    let mount_res = mount_handle.join().unwrap();
+    let disp_fut = dispose_handle.join().unwrap();
+    disp_fut.await.unwrap();
+    if let Ok(child_fiber) = mount_res {
+      child_fiber.dispose().await.unwrap();
+    }
+    root.flush().await;
+    assert_eq!(root.component_count(), 0, "leaked ComponentRuntime on iteration {i}");
+  }
+}
+
+#[tokio::test]
+async fn bail_async_ordering_short_circuit_errors_panics_once_and_mismatches() {
+  let root = Context::new();
+  let child_a = root.with_child_scope();
+  let child_b = root.with_child_scope();
+
+  // Empty bus returns Ok(None).
+  assert_eq!(root.bail_async::<AsyncBailEvent, _>(Arc::new("empty".to_owned())).await.unwrap(), None);
+
+  // Ordering: prepend, append, scope filtering, global, and short-circuiting.
+  let seen = EventLog::<String>::new();
+  let add = |ctx: &Context, label: &'static str, opts: EventOptions, hit_on: Option<&'static str>| {
+    let seen = seen.clone();
+    ctx
+      .on_async::<AsyncBailEvent, _, _>(
+        move |p| {
+          let seen = seen.clone();
+          async move {
+            tokio::task::yield_now().await;
+            seen.push(label.to_owned());
+            if hit_on.is_some_and(|h| p.as_str() == h) { Ok(Some(format!("{label}:{}", p.as_str()))) } else { Ok(None) }
+          }
+        },
+        opts,
+      )
+      .unwrap()
+  };
+
+  let d1 = add(&root, "root_append", EventOptions::default(), Some("hit_root"));
+  let d2 = add(&root, "root_prepend", EventOptions::prepend(), None);
+  let d3 = add(&child_a, "child_a", EventOptions::default(), Some("hit_a"));
+  let d4 = add(&child_b, "child_b", EventOptions::default(), Some("hit_b"));
+  let d5 = add(&child_b, "child_b_global", EventOptions::global(), Some("hit_global"));
+
+  // All return Ok(None) -> Ok(None) with expected scope/order.
+  assert_eq!(child_a.bail_async::<AsyncBailEvent, _>(Arc::new("miss".to_owned())).await.unwrap(), None);
+  assert_eq!(seen.take(), vec!["root_prepend", "root_append", "child_a", "child_b_global"]);
+
+  // Short-circuit on first Ok(Some(_)): child_a and child_b_global must not run.
+  let hit = child_a.bail_async::<AsyncBailEvent, _>(Arc::new("hit_root".to_owned())).await.unwrap();
+  assert_eq!(hit.as_deref(), Some("root_append:hit_root"));
+  assert_eq!(seen.take(), vec!["root_prepend", "root_append"]);
+
+  // Short-circuit in child_a before child_b_global.
+  let hit_a = child_a.bail_async::<AsyncBailEvent, _>(Arc::new("hit_a".to_owned())).await.unwrap();
+  assert_eq!(hit_a.as_deref(), Some("child_a:hit_a"));
+  assert_eq!(seen.take(), vec!["root_prepend", "root_append", "child_a"]);
+
+  for d in [d1, d2, d3, d4, d5] {
+    d.dispose_sync().unwrap();
+  }
+
+  // Error propagation short-circuits subsequent listeners and cleans up claimed once_async.
+  let tail_ran = Flag::new();
+  root.once_async::<AsyncBailEvent, _, _>(|_| async { Err(CoreError::custom("bail_async boom")) }, EventOptions::default()).unwrap();
+  let tr = tail_ran.clone();
+  let d_tail = root
+    .once_async::<AsyncBailEvent, _, _>(
+      move |_| {
+        let tr = tr.clone();
+        async move {
+          tr.set();
+          Ok(Some("tail".to_owned()))
+        }
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let err = root.bail_async::<AsyncBailEvent, _>(Arc::new("e".to_owned())).await.unwrap_err();
+  assert!(err.to_string().contains("bail_async boom"), "got: {err}");
+  assert!(!tail_ran.get(), "subsequent listener must not run after error");
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 1, "claimed once_async removed; unclaimed preserved");
+  d_tail.dispose_sync().unwrap();
+
+  // Panic capture: async poll panic and sync setup panic both return CoreError::Panic.
+  root
+    .once_async::<AsyncBailEvent, _, _>(
+      |_| async {
+        tokio::task::yield_now().await;
+        panic!("bail async poll panic")
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let poll_panic = root.bail_async::<AsyncBailEvent, _>(Arc::new("p".to_owned())).await.unwrap_err();
+  assert!(matches!(poll_panic, CoreError::Panic { .. }), "expected CoreError::Panic, got: {poll_panic:?}");
+  assert!(poll_panic.to_string().contains("bail async poll panic"));
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 0);
+
+  root
+    .once_async::<AsyncBailEvent, _, _>(
+      |_| -> futures_util::future::BoxFuture<'static, Result<Option<String>, CoreError>> {
+        panic!("bail sync setup panic");
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let setup_panic = root.bail_async::<AsyncBailEvent, _>(Arc::new("p".to_owned())).await.unwrap_err();
+  assert!(matches!(setup_panic, CoreError::Panic { .. }), "expected CoreError::Panic, got: {setup_panic:?}");
+  assert!(setup_panic.to_string().contains("bail sync setup panic"));
+  assert_eq!(root.listener_count_of::<AsyncBailEvent>(), 0);
+
+  // Type mismatch diagnostics: wrong output, unit output, wrong payload, sync listener, cascade listener.
+  let d = root.on_async::<AsyncBailWrongOut, _, _>(|_| async { Ok(Some(7u64)) }, EventOptions::default()).unwrap();
+  let e = root.bail_async::<AsyncBailEvent, _>(Arc::new("x".to_owned())).await.unwrap_err().to_string();
+  assert!(e.contains("bail output type mismatch"), "got: {e}");
+  d.dispose_sync().unwrap();
+
+  let d = root.on_async::<AsyncBailUnitOut, _, _>(|_| async { Ok(()) }, EventOptions::default()).unwrap();
+  let e = root.bail_async::<AsyncBailEvent, _>(Arc::new("x".to_owned())).await.unwrap_err().to_string();
+  assert!(e.contains("bail output type mismatch"), "got: {e}");
+  d.dispose_sync().unwrap();
+
+  let d = root.on_async::<AsyncBailWrongPayload, _, _>(|_| async { Ok(None) }, EventOptions::default()).unwrap();
+  let e = root.bail_async::<AsyncBailEvent, _>(Arc::new("x".to_owned())).await.unwrap_err().to_string();
+  assert!(e.contains("payload type mismatch"), "got: {e}");
+  d.dispose_sync().unwrap();
+
+  let d = root.on::<AsyncBailSyncCol, _>(|_| Ok(None), EventOptions::default()).unwrap();
+  let e = root.bail_async::<AsyncBailEvent, _>(Arc::new("x".to_owned())).await.unwrap_err().to_string();
+  assert!(e.contains("incompatible sync listener"), "got: {e}");
+  d.dispose_sync().unwrap();
+
+  let d = root.on_cascade_async::<AsyncBailCascadeCol, _>(|_, next| next(), EventOptions::default()).unwrap();
+  let e = root.bail_async::<AsyncBailEvent, _>(Arc::new("x".to_owned())).await.unwrap_err().to_string();
+  assert!(e.contains("incompatible cascade listener"), "got: {e}");
+  d.dispose_sync().unwrap();
+}
+
+#[tokio::test]
+async fn wait_for_async_resolves_non_clone_payload_and_cleans_up_on_abort_dispose_and_drop() {
+  let root = Context::new();
+
+  // 1. Resolution with a non-Clone payload returns the exact Arc<Payload> without cloning.
+  let waiter = root.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
+  let payload = Arc::new(NonClonePayload { id: 99, label: "zero-clone".to_owned() });
+  let expected_ptr = Arc::as_ptr(&payload);
+  root.emit_async::<AsyncNonCloneEvent>(Arc::clone(&payload)).await.unwrap();
+  let received = waiter.await.unwrap();
+  assert_eq!(Arc::as_ptr(&received), expected_ptr, "wait_for_async must return the original Arc without cloning");
+  assert_eq!(*received, NonClonePayload { id: 99, label: "zero-clone".to_owned() });
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0);
+
+  // 2. Pre-aborted AbortSignal returns abort error immediately with zero registered listeners.
+  let pre_ctrl = AbortController::new();
+  pre_ctrl.abort_with_reason("already-cancelled");
+  let err = root.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), Some(pre_ctrl.signal())).await.unwrap_err();
+  assert!(err.to_string().contains("already-cancelled"), "got: {err}");
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0);
+
+  // 3. Mid-wait AbortSignal aborts waiter and disposes listener cleanly.
+  let mid_ctrl = AbortController::new();
+  let waiter = root.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), Some(mid_ctrl.signal()));
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
+  tokio::spawn(async move {
+    tokio::task::yield_now().await;
+    mid_ctrl.abort_with_reason("mid-wait-abort");
+  });
+  let err = waiter.await.unwrap_err();
+  assert!(err.to_string().contains("mid-wait-abort"), "got: {err}");
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0);
+
+  // 4. Fiber disposal while waiting returns CoreError::Disposed and removes listener.
+  let child_fiber = mount(&root, noop_component("WaitForAsyncChild")).await;
+  let child_ctx = child_fiber.ctx();
+  let waiter = child_ctx.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), None);
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
+  child_fiber.dispose().await.unwrap();
+  let err = waiter.await.unwrap_err();
+  assert!(matches!(err, CoreError::Disposed), "expected CoreError::Disposed, got: {err:?}");
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0);
+
+  // 5. Dropping the returned future (unpolled and mid-wait) immediately disposes the listener.
+  {
+    let _unpolled = root.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), None);
+    assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
+  }
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0, "dropping unpolled wait_for_async future must dispose listener");
+
+  {
+    let mid_wait = root.wait_for_async::<AsyncNonCloneEvent>(EventOptions::default(), None);
+    tokio::pin!(mid_wait);
+    tokio::select! {
+      _ = &mut mid_wait => panic!("wait_for_async should remain pending"),
+      _ = tokio::task::yield_now() => {}
+    }
+    assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 1);
+  }
+  assert_eq!(root.listener_count_of::<AsyncNonCloneEvent>(), 0, "dropping polled wait_for_async future must dispose listener");
+}
