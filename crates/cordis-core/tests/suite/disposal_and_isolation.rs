@@ -1,11 +1,12 @@
-use crate::common::noop_component;
+use crate::common::{
+  Counter, EventLog, Flag, Gate, async_disposer, failing_component, gated_dependent, mount, mount_with, noop_component, provide_named_component, push_sync_effect, record_errors, sync_component,
+};
 use crate::{define_event, define_service};
 use cordis_core::{
-  AsyncCascadeMode, Component, Context, CoreError, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, Disposable, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, SyncMode,
+  AsyncCascadeMode, Component, Context, CoreError, DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT, EffectOutput, EventKey, EventOptions, FiberOptions, FiberSnapshot, FiberState, SyncMode,
 };
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 define_service!(DummyService, "dummy");
@@ -14,16 +15,15 @@ define_event!(SyncPing, "test/sync-ping", SyncMode, u32);
 define_event!(SyncBail, "test/sync-bail", SyncMode, u32, Option<u32>);
 define_event!(AsyncCascade, "test/async-cascade", AsyncCascadeMode, u32, u32);
 
-fn push_sync_effect<T: Send + Sync + Clone + 'static>(root: &Context, order: &Arc<Mutex<Vec<T>>>, value: T, name: &str) -> Disposable {
-  let ord = Arc::clone(order);
+fn push_async_effect<T: Send + Sync + Clone + 'static>(root: &Context, log: &EventLog<T>, value: T, name: &str) -> cordis_core::Disposable {
+  let log = log.clone();
   root
     .fiber()
     .effect(
       move || {
-        let ord = Arc::clone(&ord);
-        let value = value.clone();
-        Ok(EffectOutput::sync(move || {
-          ord.lock().unwrap().push(value);
+        let (log, value) = (log.clone(), value.clone());
+        Ok(async_disposer(move || async move {
+          log.push(value);
           Ok(())
         }))
       },
@@ -42,8 +42,7 @@ async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
   let handle = root.provide(Arc::new(DummyService)).unwrap();
   assert!(root.services().get::<DummyService>().is_some());
 
-  let err = handle.dispose_sync().expect_err("service handle must reject dispose_sync");
-  assert_eq!(err, CoreError::AsyncDisposalRequired);
+  assert_eq!(handle.dispose_sync().expect_err("service handle must reject dispose_sync"), CoreError::AsyncDisposalRequired);
   assert!(root.services().get::<DummyService>().is_some());
 
   handle.dispose().await.unwrap();
@@ -53,48 +52,32 @@ async fn service_handle_rejects_dispose_sync_and_recovers_with_dispose_await() {
 #[tokio::test]
 async fn nested_async_disposer_rejects_dispose_sync_without_running_siblings_and_recovers() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
+  let order = EventLog::new();
 
   let sync_child = push_sync_effect(&root, &order, "sync-child", "sync-child");
-  let o2 = Arc::clone(&order);
-  let async_child = root
-    .fiber()
-    .effect(
-      move || {
-        let o = Arc::clone(&o2);
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            o.lock().unwrap().push("async-child");
-            Ok(())
-          })
-        }))
-      },
-      Some("async-child"),
-    )
-    .unwrap();
+  let async_child = push_async_effect(&root, &order, "async-child", "async-child");
   let tail_sync_child = push_sync_effect(&root, &order, "tail-sync-child", "tail-sync-child");
   let composite = root.fiber().effect(move || Ok(EffectOutput::children(vec![sync_child, async_child, tail_sync_child])), Some("composite")).unwrap();
 
-  let err = composite.dispose_sync().expect_err("composite containing async child must reject dispose_sync");
-  assert_eq!(err, CoreError::AsyncDisposalRequired);
-  assert!(order.lock().unwrap().is_empty());
+  assert_eq!(composite.dispose_sync().expect_err("composite containing async child must reject dispose_sync"), CoreError::AsyncDisposalRequired);
+  assert!(order.is_empty());
 
   composite.dispose().await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["tail-sync-child", "async-child", "sync-child"]);
+  assert_eq!(order.snapshot(), vec!["tail-sync-child", "async-child", "sync-child"]);
 }
 
 #[tokio::test]
 async fn sync_only_effect_tree_and_event_listeners_dispose_in_lifo_order() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
-  let hits = Arc::new(AtomicUsize::new(0));
+  let order = EventLog::new();
+  let hits = Counter::new();
 
   let child_a = push_sync_effect(&root, &order, "a", "a");
-  let hits_cb = Arc::clone(&hits);
+  let h = hits.clone();
   let listener = root
     .on::<PingEvent, _>(
       move |_| {
-        hits_cb.fetch_add(1, Ordering::SeqCst);
+        h.inc();
         Ok(())
       },
       EventOptions::default(),
@@ -104,32 +87,30 @@ async fn sync_only_effect_tree_and_event_listeners_dispose_in_lifo_order() {
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(vec![child_a, listener, child_b])), Some("parent")).unwrap();
 
   root.emit::<PingEvent>(&()).unwrap();
-  assert_eq!(hits.load(Ordering::SeqCst), 1);
+  assert_eq!(hits.get(), 1);
 
   parent.dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["b", "a"]);
+  assert_eq!(order.snapshot(), vec!["b", "a"]);
 
   root.emit::<PingEvent>(&()).unwrap();
-  assert_eq!(hits.load(Ordering::SeqCst), 1);
+  assert_eq!(hits.get(), 1);
   parent.dispose_sync().unwrap();
 }
 
 #[tokio::test]
 async fn dispose_sync_succeeds_after_async_child_was_already_disposed() {
   let root = Context::new();
-  let ran = Arc::new(AtomicBool::new(false));
-  let ran_cb = Arc::clone(&ran);
+  let ran = Flag::new();
+  let r = ran.clone();
 
   let async_child = root
     .fiber()
     .effect(
       move || {
-        let r = Arc::clone(&ran_cb);
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            r.store(true, Ordering::SeqCst);
-            Ok(())
-          })
+        let r = r.clone();
+        Ok(async_disposer(move || async move {
+          r.set();
+          Ok(())
         }))
       },
       Some("async-child"),
@@ -140,7 +121,7 @@ async fn dispose_sync_succeeds_after_async_child_was_already_disposed() {
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(vec![async_child])), Some("parent")).unwrap();
 
   async_child_ref.dispose().await.unwrap();
-  assert!(ran.load(Ordering::SeqCst));
+  assert!(ran.get());
   parent.dispose_sync().unwrap();
 }
 
@@ -158,14 +139,14 @@ fn run_stderr_subprocess(test_name: &str) -> String {
 async fn report_error_writes_to_stderr_when_no_listener_is_registered() {
   if std::env::var_os(SUBPROCESS_ENV).is_none() {
     let stderr = run_stderr_subprocess("report_error_writes_to_stderr_when_no_listener_is_registered");
-    assert!(stderr.contains("failing-plugin"), "expected fiber name in stderr, got: {stderr:?}");
-    assert!(stderr.contains("fiber #"), "expected fiber id in stderr, got: {stderr:?}");
-    assert!(stderr.contains("boom without listener"), "expected error message in stderr, got: {stderr:?}");
+    for expected in ["failing-plugin", "fiber #", "boom without listener"] {
+      assert!(stderr.contains(expected), "expected {expected:?} in stderr, got: {stderr:?}");
+    }
     return;
   }
 
   let root = Context::new();
-  let fiber = root.use_component(Component::new(|_ctx| Err(CoreError::custom("boom without listener"))).with_name("failing-plugin")).unwrap();
+  let fiber = root.use_component(failing_component("failing-plugin", "boom without listener")).unwrap();
   root.flush().await;
   assert_eq!(fiber.state(), FiberState::Failed);
 }
@@ -180,29 +161,27 @@ async fn report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_af
   }
 
   let root = Context::new();
-  let captured = Arc::new(Mutex::new(Vec::new()));
-  let captured_cb = Arc::clone(&captured);
+  let captured = EventLog::new();
+  let captured_cb = captured.clone();
 
   let err_disp = root
     .components()
     .on_error(move |report| {
-      captured_cb.lock().unwrap().push(format!("{}: {}", report.fiber.name(), report.error));
+      captured_cb.push(format!("{}: {}", report.fiber.name(), report.error));
       Ok(())
     })
     .unwrap();
 
-  let f1 = root.use_component(Component::new(|_ctx| Err(CoreError::custom("handled error"))).with_name("handled-plugin")).unwrap();
+  let f1 = root.use_component(failing_component("handled-plugin", "handled error")).unwrap();
   root.flush().await;
   assert_eq!(f1.state(), FiberState::Failed);
-  {
-    let items = captured.lock().unwrap();
-    assert_eq!(items.len(), 1);
-    assert!(items[0].starts_with("handled-plugin: handled error (at "), "unexpected captured error: {}", items[0]);
-  }
+  let items = captured.snapshot();
+  assert_eq!(items.len(), 1);
+  assert!(items[0].starts_with("handled-plugin: handled error (at "), "unexpected captured error: {}", items[0]);
 
   err_disp.dispose_sync().unwrap();
 
-  let f2 = root.use_component(Component::new(|_ctx| Err(CoreError::custom("unhandled after dispose"))).with_name("after-dispose-plugin")).unwrap();
+  let f2 = root.use_component(failing_component("after-dispose-plugin", "unhandled after dispose")).unwrap();
   root.flush().await;
   assert_eq!(f2.state(), FiberState::Failed);
 }
@@ -211,15 +190,15 @@ async fn report_error_suppresses_stderr_when_listener_succeeds_and_falls_back_af
 async fn report_error_writes_original_and_listener_failure_to_stderr_when_listener_errors() {
   if std::env::var_os(SUBPROCESS_ENV).is_none() {
     let stderr = run_stderr_subprocess("report_error_writes_original_and_listener_failure_to_stderr_when_listener_errors");
-    assert!(stderr.contains("broken-listener-plugin"), "expected fiber name in stderr, got: {stderr:?}");
-    assert!(stderr.contains("original failure"), "expected original error in stderr, got: {stderr:?}");
-    assert!(stderr.contains("listener crashed"), "expected listener error in stderr, got: {stderr:?}");
+    for expected in ["broken-listener-plugin", "original failure", "listener crashed"] {
+      assert!(stderr.contains(expected), "expected {expected:?} in stderr, got: {stderr:?}");
+    }
     return;
   }
 
   let root = Context::new();
   let _err_disp = root.components().on_error(|_report| Err(CoreError::custom("listener crashed"))).unwrap();
-  let fiber = root.use_component(Component::new(|_ctx| Err(CoreError::custom("original failure"))).with_name("broken-listener-plugin")).unwrap();
+  let fiber = root.use_component(failing_component("broken-listener-plugin", "original failure")).unwrap();
   root.flush().await;
   assert_eq!(fiber.state(), FiberState::Failed);
 }
@@ -229,15 +208,7 @@ async fn component_config_downcast_errors_include_component_name_and_expected_ty
   struct ExpectedConfig;
 
   let root = Context::new();
-  let captured = Arc::new(Mutex::new(Vec::new()));
-  let captured_cb = Arc::clone(&captured);
-  let _disp = root
-    .components()
-    .on_error(move |report| {
-      captured_cb.lock().unwrap().push(report.error.to_string());
-      Ok(())
-    })
-    .unwrap();
+  let captured = record_errors(&root);
 
   let sync_fiber = root
     .components()
@@ -253,10 +224,9 @@ async fn component_config_downcast_errors_include_component_name_and_expected_ty
     .unwrap();
 
   root.flush().await;
-  assert_eq!(sync_fiber.state(), FiberState::Failed);
-  assert_eq!(async_fiber.state(), FiberState::Failed);
+  assert_eq!((sync_fiber.state(), async_fiber.state()), (FiberState::Failed, FiberState::Failed));
 
-  let errors = captured.lock().unwrap();
+  let errors = captured.snapshot();
   assert_eq!(errors.len(), 2, "expected 2 errors, got: {errors:?}");
   let expected_type = std::any::type_name::<ExpectedConfig>();
   assert!(errors[0].contains("sync-cfg-plugin") && errors[0].contains(expected_type), "expected sync component name and type in: {}", errors[0]);
@@ -266,121 +236,107 @@ async fn component_config_downcast_errors_include_component_name_and_expected_ty
 #[tokio::test]
 async fn fiber_effects_preserve_ascending_metadata_and_lifo_unload_after_leaks_and_disposals() {
   let root = Context::new();
-  let fiber = root.use_component(noop_component("lifo-fiber")).unwrap();
-  root.flush().await;
-  assert_eq!(fiber.state(), FiberState::Active);
+  let fiber = mount(&root, noop_component("lifo-fiber")).await;
 
-  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
-  let mut disposables = Vec::new();
-  for i in 1..=6 {
-    let ord = Arc::clone(&order);
-    let label = format!("e{i}");
-    disposables.push(
+  let order = EventLog::new();
+  let disposables: Vec<_> = (1..=6usize)
+    .map(|i| {
+      let ord = order.clone();
       fiber
         .effect(
           move || {
-            let ord = Arc::clone(&ord);
+            let ord = ord.clone();
             Ok(EffectOutput::sync(move || {
-              ord.lock().unwrap().push(i);
+              ord.push(i);
               Ok(())
             }))
           },
-          Some(&label),
+          Some(&format!("e{i}")),
         )
-        .unwrap(),
-    );
-  }
+        .unwrap()
+    })
+    .collect();
 
   disposables[1].dispose_sync().unwrap();
   fiber.leak(&disposables[4]);
 
   fiber.dispose().await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec![2, 6, 4, 3, 1]);
+  assert_eq!(order.snapshot(), vec![2, 6, 4, 3, 1]);
 
   disposables[4].dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), vec![2, 6, 4, 3, 1, 5]);
+  assert_eq!(order.snapshot(), vec![2, 6, 4, 3, 1, 5]);
 }
 
 #[tokio::test]
 async fn batched_effect_output_children_leaks_all_children_and_disposes_lifo() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let order = EventLog::new();
 
   let children: Vec<_> = (0..64usize).map(|i| push_sync_effect(&root, &order, i, &format!("child-{i}"))).collect();
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(children)), Some("batch-parent")).unwrap();
 
   parent.dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), (0..64usize).rev().collect::<Vec<_>>());
+  assert_eq!(order.snapshot(), (0..64usize).rev().collect::<Vec<_>>());
 }
 
 #[tokio::test]
 async fn self_dispose_during_async_apply_disposes_returned_effect_outputs_without_spurious_failure() {
   let root = Context::new();
-  let errors = Arc::new(Mutex::new(Vec::<String>::new()));
-  let errors_cb = Arc::clone(&errors);
-  let _err_sub = root
-    .components()
-    .on_error(move |report| {
-      errors_cb.lock().unwrap().push(report.error.to_string());
-      Ok(())
-    })
-    .unwrap();
+  let errors = record_errors(&root);
 
-  let sync_ran = Arc::new(AtomicBool::new(false));
-  let sync_cb = Arc::clone(&sync_ran);
+  let sync_ran = Flag::new();
+  let sync_cb = sync_ran.clone();
   let f_sync = root
     .use_component(
-      Component::with_config_async::<(), _>(move |ctx, _| {
-        let ran = Arc::clone(&sync_cb);
-        Box::pin(async move {
+      Component::new_async(move |ctx| {
+        let ran = sync_cb.clone();
+        async move {
           ctx.fiber().dispose().await?;
           Ok(EffectOutput::sync(move || {
-            ran.store(true, Ordering::SeqCst);
+            ran.set();
             Ok(())
           }))
-        })
+        }
       })
       .with_name("self-dispose-sync-output"),
     )
     .unwrap();
   assert_eq!(f_sync.settle().await.state(), FiberState::Disposed);
-  assert!(sync_ran.load(Ordering::SeqCst), "returned EffectOutput::sync must run on mid-apply disposal");
+  assert!(sync_ran.get(), "returned EffectOutput::sync must run on mid-apply disposal");
 
-  let async_ran = Arc::new(AtomicBool::new(false));
-  let async_cb = Arc::clone(&async_ran);
+  let async_ran = Flag::new();
+  let async_cb = async_ran.clone();
   let f_async = root
     .use_component(
-      Component::with_config_async::<(), _>(move |ctx, _| {
-        let ran = Arc::clone(&async_cb);
-        Box::pin(async move {
+      Component::new_async(move |ctx| {
+        let ran = async_cb.clone();
+        async move {
           ctx.fiber().dispose().await?;
-          Ok(EffectOutput::async_disposer(move || {
-            Box::pin(async move {
-              tokio::task::yield_now().await;
-              ran.store(true, Ordering::SeqCst);
-              Ok(())
-            })
+          Ok(async_disposer(move || async move {
+            tokio::task::yield_now().await;
+            ran.set();
+            Ok(())
           }))
-        })
+        }
       })
       .with_name("self-dispose-async-output"),
     )
     .unwrap();
   assert_eq!(f_async.settle().await.state(), FiberState::Disposed);
-  assert!(async_ran.load(Ordering::SeqCst), "returned EffectOutput::async_disposer must run on mid-apply disposal");
+  assert!(async_ran.get(), "returned EffectOutput::async_disposer must run on mid-apply disposal");
 
-  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-  let order_cb = Arc::clone(&order);
+  let order = EventLog::new();
+  let order_cb = order.clone();
   let f_children = root
     .use_component(
-      Component::with_config_async::<(), _>(move |ctx, _| {
-        let order = Arc::clone(&order_cb);
-        Box::pin(async move {
-          let (o1, o2) = (Arc::clone(&order), Arc::clone(&order));
+      Component::new_async(move |ctx| {
+        let order = order_cb.clone();
+        async move {
+          let (o1, o2) = (order.clone(), order.clone());
           let c1 = ctx.fiber().effect(
             move || {
               Ok(EffectOutput::sync(move || {
-                o1.lock().unwrap().push("c1");
+                o1.push("c1");
                 Ok(())
               }))
             },
@@ -388,25 +344,23 @@ async fn self_dispose_during_async_apply_disposes_returned_effect_outputs_withou
           )?;
           let c2 = ctx.fiber().effect(
             move || {
-              Ok(EffectOutput::async_disposer(move || {
-                Box::pin(async move {
-                  o2.lock().unwrap().push("c2");
-                  Ok(())
-                })
+              Ok(async_disposer(move || async move {
+                o2.push("c2");
+                Ok(())
               }))
             },
             Some("c2"),
           )?;
           ctx.fiber().dispose().await?;
           Ok(EffectOutput::children(vec![c1, c2]))
-        })
+        }
       })
       .with_name("self-dispose-children-output"),
     )
     .unwrap();
   assert_eq!(f_children.settle().await.state(), FiberState::Disposed);
-  assert_eq!(*order.lock().unwrap(), vec!["c2", "c1"], "returned EffectOutput::children must dispose in LIFO order");
-  assert!(errors.lock().unwrap().is_empty(), "unexpected errors during self-disposal: {:?}", errors.lock().unwrap());
+  assert_eq!(order.snapshot(), vec!["c2", "c1"], "returned EffectOutput::children must dispose in LIFO order");
+  assert!(errors.is_empty(), "unexpected errors during self-disposal: {:?}", errors.snapshot());
 }
 
 // ============================================================================
@@ -417,7 +371,7 @@ async fn self_dispose_during_async_apply_disposes_returned_effect_outputs_withou
 fn dispose_sync_handles_deep_nested_chain_iteratively_in_lifo_order() {
   const DEPTH: usize = 2_000;
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::with_capacity(DEPTH)));
+  let order = EventLog::new();
 
   let mut current = push_sync_effect(&root, &order, 0usize, "depth-0");
   for depth in 1..DEPTH {
@@ -426,13 +380,13 @@ fn dispose_sync_handles_deep_nested_chain_iteratively_in_lifo_order() {
   }
 
   current.dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), (0..DEPTH).rev().collect::<Vec<_>>());
+  assert_eq!(order.snapshot(), (0..DEPTH).rev().collect::<Vec<_>>());
 }
 
 #[test]
 fn dispose_sync_nested_tree_preserves_lifo_order_and_deduplicates_handles() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
+  let order = EventLog::new();
 
   let a1 = push_sync_effect(&root, &order, "a1", "a1");
   let a2 = push_sync_effect(&root, &order, "a2", "a2");
@@ -445,66 +399,55 @@ fn dispose_sync_nested_tree_preserves_lifo_order_and_deduplicates_handles() {
 
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(vec![branch_a, branch_b])), Some("parent")).unwrap();
   parent.dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["b2", "b1", "a2", "a1"]);
+  assert_eq!(order.snapshot(), vec!["b2", "b1", "a2", "a1"]);
 }
 
 #[test]
 fn dispose_sync_retains_first_error_and_disposes_remaining_nodes() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
+  let order = EventLog::new();
 
-  let o1 = Arc::clone(&order);
-  let first_registered = root
-    .fiber()
-    .effect(
-      move || {
-        let ord = Arc::clone(&o1);
-        Ok(EffectOutput::sync(move || {
-          ord.lock().unwrap().push("first-registered");
-          Err(CoreError::custom("second-error-in-lifo"))
-        }))
-      },
-      Some("first-registered"),
-    )
-    .unwrap();
+  let make_err = |tag: &'static str, msg: &'static str| {
+    let ord = order.clone();
+    root
+      .fiber()
+      .effect(
+        move || {
+          let ord = ord.clone();
+          Ok(EffectOutput::sync(move || {
+            ord.push(tag);
+            Err(CoreError::custom(msg))
+          }))
+        },
+        Some(tag),
+      )
+      .unwrap()
+  };
 
-  let o2 = Arc::clone(&order);
-  let middle = root
-    .fiber()
-    .effect(
-      move || {
-        let ord = Arc::clone(&o2);
-        Ok(EffectOutput::sync(move || {
-          ord.lock().unwrap().push("middle");
-          Err(CoreError::custom("first-error-in-lifo"))
-        }))
-      },
-      Some("middle"),
-    )
-    .unwrap();
-
+  let first_registered = make_err("first-registered", "second-error-in-lifo");
+  let middle = make_err("middle", "first-error-in-lifo");
   let last_registered = push_sync_effect(&root, &order, "last-registered", "last-registered");
   let nested = root.fiber().effect(move || Ok(EffectOutput::children(vec![first_registered, middle])), Some("nested")).unwrap();
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(vec![nested, last_registered])), Some("parent")).unwrap();
 
   let err = parent.dispose_sync().expect_err("expected first LIFO error to be returned");
   assert!(err.to_string().contains("first-error-in-lifo"), "expected first LIFO error, got: {err}");
-  assert_eq!(*order.lock().unwrap(), vec!["last-registered", "middle", "first-registered"]);
+  assert_eq!(order.snapshot(), vec!["last-registered", "middle", "first-registered"]);
 }
 
 #[test]
 fn dispose_sync_captures_panics_via_catch_unwind_and_continues_teardown() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
+  let order = EventLog::new();
 
-  let o1 = Arc::clone(&order);
+  let o1 = order.clone();
   let surviving = root
     .fiber()
     .effect(
       move || {
-        let ord = Arc::clone(&o1);
+        let ord = o1.clone();
         Ok(EffectOutput::sync(move || {
-          ord.lock().unwrap().push("surviving");
+          ord.push("surviving");
           Err(CoreError::custom("later-error"))
         }))
       },
@@ -512,14 +455,14 @@ fn dispose_sync_captures_panics_via_catch_unwind_and_continues_teardown() {
     )
     .unwrap();
 
-  let o2 = Arc::clone(&order);
+  let o2 = order.clone();
   let panicking = root
     .fiber()
     .effect(
       move || {
-        let ord = Arc::clone(&o2);
+        let ord = o2.clone();
         Ok(EffectOutput::sync(move || {
-          ord.lock().unwrap().push("panicking");
+          ord.push("panicking");
           panic!("disposer exploded");
         }))
       },
@@ -530,33 +473,17 @@ fn dispose_sync_captures_panics_via_catch_unwind_and_continues_teardown() {
   let branch = root.fiber().effect(move || Ok(EffectOutput::children(vec![surviving, panicking])), Some("branch")).unwrap();
   let parent = root.fiber().effect(move || Ok(EffectOutput::children(vec![branch])), Some("parent")).unwrap();
 
-  let err = parent.dispose_sync().expect_err("panic in sync disposer must be captured as CoreError");
-  let msg = err.to_string();
+  let msg = parent.dispose_sync().expect_err("panic in sync disposer must be captured as CoreError").to_string();
   assert!(msg.contains("sync disposer") && msg.contains("disposer exploded"), "expected panic error message, got: {msg}");
-  assert_eq!(*order.lock().unwrap(), vec!["panicking", "surviving"]);
+  assert_eq!(order.snapshot(), vec!["panicking", "surviving"]);
 }
 
 #[tokio::test]
 async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::new()));
+  let order = EventLog::new();
 
-  let o_async = Arc::clone(&order);
-  let async_child = root
-    .fiber()
-    .effect(
-      move || {
-        let ord = Arc::clone(&o_async);
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            ord.lock().unwrap().push("async-leaf");
-            Ok(())
-          })
-        }))
-      },
-      Some("async-leaf"),
-    )
-    .unwrap();
+  let async_child = push_async_effect(&root, &order, "async-leaf", "async-leaf");
   let async_ref = async_child.clone();
   let sync_sibling = push_sync_effect(&root, &order, "sync-sibling", "sync-sibling");
 
@@ -565,15 +492,14 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
     current = root.fiber().effect(move || Ok(EffectOutput::children(vec![current])), Some("wrap")).unwrap();
   }
 
-  let err = current.dispose_sync().expect_err("deep live async child must reject dispose_sync");
-  assert_eq!(err, CoreError::AsyncDisposalRequired);
-  assert!(order.lock().unwrap().is_empty());
+  assert_eq!(current.dispose_sync().expect_err("deep live async child must reject dispose_sync"), CoreError::AsyncDisposalRequired);
+  assert!(order.is_empty());
 
   async_ref.dispose().await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["async-leaf"]);
+  assert_eq!(order.snapshot(), vec!["async-leaf"]);
 
   current.dispose_sync().unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["async-leaf", "sync-sibling"]);
+  assert_eq!(order.snapshot(), vec!["async-leaf", "sync-sibling"]);
 }
 
 // ============================================================================
@@ -583,40 +509,33 @@ async fn dispose_sync_deep_tree_with_pre_disposed_async_child_succeeds() {
 #[tokio::test]
 async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_failed() {
   let root = Context::new();
-  let rolled_back = Arc::new(Mutex::new(Vec::<usize>::new()));
-  let reported = Arc::new(Mutex::new(Vec::<CoreError>::new()));
-  let reported_cb = Arc::clone(&reported);
+  let rolled_back = EventLog::new();
+  let reported = EventLog::<CoreError>::new();
+  let reported_cb = reported.clone();
   root
     .components()
     .on_error(move |report| {
-      reported_cb.lock().unwrap().push(report.error.clone());
+      reported_cb.push(report.error.clone());
       Ok(())
     })
     .unwrap();
 
-  let rb = Arc::clone(&rolled_back);
+  let rb = rolled_back.clone();
   let fiber = root
     .use_component(
       Component::new(move |ctx| {
-        let (rb1, rb2) = (Arc::clone(&rb), Arc::clone(&rb));
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              rb1.lock().unwrap().push(1);
-              Ok(())
-            }))
-          },
-          Some("partial-1"),
-        )?;
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              rb2.lock().unwrap().push(2);
-              Ok(())
-            }))
-          },
-          Some("partial-2"),
-        )?;
+        for (i, label) in [(1usize, "partial-1"), (2, "partial-2")] {
+          let rb = rb.clone();
+          ctx.effect(
+            move || {
+              Ok(EffectOutput::sync(move || {
+                rb.push(i);
+                Ok(())
+              }))
+            },
+            Some(label),
+          )?;
+        }
         panic!("sync plugin explosion");
       })
       .with_name("sync-panicker"),
@@ -629,29 +548,28 @@ async fn panicking_sync_plugin_rolls_back_partial_effects_and_transitions_to_fai
     FiberSnapshot::Failed { reason } => assert!(reason.contains("sync plugin explosion"), "unexpected failure reason: {reason}"),
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
-  assert_eq!(*rolled_back.lock().unwrap(), vec![2, 1]);
-  assert!(reported.lock().unwrap().iter().any(|e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))));
+  assert_eq!(rolled_back.snapshot(), vec![2, 1]);
+  assert!(reported.snapshot().iter().any(|e| matches!(e, CoreError::Panic(msg) if msg.contains("sync plugin explosion"))));
 
-  let healthy = root.use_component(Component::new(|_ctx| Ok(EffectOutput::None))).unwrap();
-  healthy.await_active().await.unwrap();
+  let healthy = mount(&root, noop_component("healthy")).await;
   assert_eq!(healthy.state(), FiberState::Active);
 }
 
 #[tokio::test]
 async fn panicking_async_plugin_rolls_back_partial_effects_and_transitions_to_failed() {
   let root = Context::new();
-  let rolled_back = Arc::new(AtomicBool::new(false));
-  let rb = Arc::clone(&rolled_back);
+  let rolled_back = Flag::new();
+  let rb = rolled_back.clone();
 
   let fiber = root
     .use_component(
-      Component::with_config_async::<(), _>(move |ctx, _| {
-        let rb_inner = Arc::clone(&rb);
-        Box::pin(async move {
+      Component::new_async(move |ctx| {
+        let rb = rb.clone();
+        async move {
           ctx.effect(
             move || {
               Ok(EffectOutput::sync(move || {
-                rb_inner.store(true, Ordering::SeqCst);
+                rb.set();
                 Ok(())
               }))
             },
@@ -659,7 +577,7 @@ async fn panicking_async_plugin_rolls_back_partial_effects_and_transitions_to_fa
           )?;
           tokio::task::yield_now().await;
           panic!("async plugin explosion");
-        })
+        }
       })
       .with_name("async-panicker"),
     )
@@ -671,21 +589,21 @@ async fn panicking_async_plugin_rolls_back_partial_effects_and_transitions_to_fa
     FiberSnapshot::Failed { reason } => assert!(reason.contains("async plugin explosion"), "unexpected failure reason: {reason}"),
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
-  assert!(rolled_back.load(Ordering::SeqCst));
+  assert!(rolled_back.get());
 }
 
 #[test]
 fn panicking_sync_disposer_returns_panic_error_and_runs_siblings_in_lifo() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let order = EventLog::new();
 
   let d1 = push_sync_effect(&root, &order, 1usize, "d1");
-  let o2 = Arc::clone(&order);
+  let o2 = order.clone();
   let d2 = root
     .effect(
       move || {
         Ok(EffectOutput::sync(move || {
-          o2.lock().unwrap().push(2);
+          o2.push(2);
           panic!("sync disposer boom");
         }))
       },
@@ -697,29 +615,27 @@ fn panicking_sync_disposer_returns_panic_error_and_runs_siblings_in_lifo() {
 
   let err = group.dispose_sync().unwrap_err();
   assert!(matches!(err, CoreError::Panic(ref msg) if msg.contains("sync disposer boom")), "expected CoreError::Panic, got {err:?}");
-  assert_eq!(*order.lock().unwrap(), vec![3, 2, 1]);
+  assert_eq!(order.snapshot(), vec![3, 2, 1]);
 }
 
 #[tokio::test]
 async fn panicking_async_disposer_returns_panic_error_and_runs_siblings_in_lifo() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let order = EventLog::new();
 
   let make_async = |val: usize, should_panic: bool, name: &'static str| {
-    let ord = Arc::clone(&order);
+    let ord = order.clone();
     root
       .effect(
         move || {
-          let ord = Arc::clone(&ord);
-          Ok(EffectOutput::async_disposer(move || {
-            Box::pin(async move {
-              ord.lock().unwrap().push(val);
-              if should_panic {
-                tokio::task::yield_now().await;
-                panic!("async disposer boom");
-              }
-              Ok(())
-            })
+          let ord = ord.clone();
+          Ok(async_disposer(move || async move {
+            ord.push(val);
+            if should_panic {
+              tokio::task::yield_now().await;
+              panic!("async disposer boom");
+            }
+            Ok(())
           }))
         },
         Some(name),
@@ -732,20 +648,20 @@ async fn panicking_async_disposer_returns_panic_error_and_runs_siblings_in_lifo(
 
   let err = group.dispose().await.unwrap_err();
   assert!(matches!(err, CoreError::Panic(ref msg) if msg.contains("async disposer boom")), "expected CoreError::Panic, got {err:?}");
-  assert_eq!(*order.lock().unwrap(), vec![3, 2, 1]);
+  assert_eq!(order.snapshot(), vec![3, 2, 1]);
 }
 
 #[test]
 fn panicking_sync_event_listener_reports_aggregate_error_and_runs_siblings() {
   let root = Context::new();
-  let ran = Arc::new(Mutex::new(Vec::<usize>::new()));
+  let ran = EventLog::new();
 
   for (id, should_panic) in [(1usize, false), (2, true), (3, false)] {
-    let r = Arc::clone(&ran);
+    let r = ran.clone();
     root
       .on::<SyncPing, _>(
         move |_| {
-          r.lock().unwrap().push(id);
+          r.push(id);
           if should_panic {
             panic!("sync listener boom");
           }
@@ -757,9 +673,8 @@ fn panicking_sync_event_listener_reports_aggregate_error_and_runs_siblings() {
   }
 
   let agg = root.emit::<SyncPing>(&7).unwrap_err();
-  assert_eq!(*ran.lock().unwrap(), vec![1, 2, 3]);
-  assert_eq!(agg.event, SyncPing::NAME);
-  assert_eq!(agg.errors.len(), 1);
+  assert_eq!(ran.snapshot(), vec![1, 2, 3]);
+  assert_eq!((agg.event.as_str(), agg.errors.len()), (SyncPing::NAME, 1));
   assert!(agg.errors[0].contains("sync listener boom"));
 }
 
@@ -777,55 +692,46 @@ async fn panicking_bail_and_cascade_listeners_isolate_panics() {
 #[tokio::test]
 async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2() {
   let root = Context::new();
-  let captured_ctxs: Arc<Mutex<Vec<Context>>> = Arc::new(Mutex::new(Vec::new()));
-  let captured_cb = Arc::clone(&captured_ctxs);
+  let captured_ctxs = EventLog::new();
+  let captured_cb = captured_ctxs.clone();
 
-  let fiber = root
-    .use_component(
-      Component::new(move |ctx| {
-        captured_cb.lock().unwrap().push(ctx);
-        Ok(EffectOutput::None)
-      })
-      .with_name("reloadable"),
-    )
-    .unwrap();
-  fiber.await_active().await.unwrap();
+  let fiber = mount(
+    &root,
+    sync_component("reloadable", move |ctx| {
+      captured_cb.push(ctx);
+      Ok(())
+    }),
+  )
+  .await;
   assert_eq!(fiber.generation(), 1);
 
-  let epoch1_ctx = captured_ctxs.lock().unwrap()[0].clone();
+  let epoch1_ctx = captured_ctxs.snapshot()[0].clone();
   let epoch1_derived = epoch1_ctx.extend().isolate_named("custom", None);
-  assert_eq!(epoch1_ctx.generation(), 1);
-  assert_eq!(epoch1_derived.generation(), 1);
+  assert_eq!((epoch1_ctx.generation(), epoch1_derived.generation()), (1, 1));
 
   fiber.restart().unwrap();
   fiber.await_active().await.unwrap();
   assert_eq!(fiber.generation(), 2);
 
-  let epoch2_ctx = captured_ctxs.lock().unwrap()[1].clone();
+  let epoch2_ctx = captured_ctxs.snapshot()[1].clone();
   assert_eq!(epoch2_ctx.generation(), 2);
 
-  let setup_ran = Arc::new(AtomicBool::new(false));
-  let setup_ran_cb = Arc::clone(&setup_ran);
+  let setup_ran = Flag::new();
+  let setup_ran_cb = setup_ran.clone();
   let err = epoch1_ctx
     .effect(
       move || {
-        setup_ran_cb.store(true, Ordering::SeqCst);
+        setup_ran_cb.set();
         Ok(EffectOutput::None)
       },
       Some("stale-effect"),
     )
     .unwrap_err();
-  assert!(!setup_ran.load(Ordering::SeqCst));
+  assert!(!setup_ran.get());
   assert!(matches!(err, CoreError::StaleContext { .. }), "got: {err:?}");
-
   assert!(matches!(epoch1_derived.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap_err(), CoreError::StaleContext { .. }));
   assert!(matches!(epoch1_ctx.provide_named("stale_svc", Arc::new(1u32)).unwrap_err(), CoreError::StaleContext { .. }));
-
-  let err = match epoch1_ctx.use_component(Component::new(|_| Ok(EffectOutput::None))) {
-    Err(err) => err,
-    Ok(_) => panic!("stale context should not register child component"),
-  };
-  assert!(matches!(err, CoreError::StaleContext { .. }), "got: {err:?}");
+  assert!(matches!(epoch1_ctx.use_component(noop_component("stale-child")).expect_err("stale context should not register child component"), CoreError::StaleContext { .. }));
 
   epoch2_ctx.effect(|| Ok(EffectOutput::None), Some("fresh-effect")).unwrap();
   epoch2_ctx.on::<SyncPing, _>(|_| Ok(()), EventOptions::default()).unwrap();
@@ -834,16 +740,16 @@ async fn stale_context_from_epoch_1_is_rejected_after_fiber_reloads_into_epoch_2
 #[tokio::test(start_paused = true)]
 async fn apply_timeout_aborts_hung_executor_rolls_back_partial_effects_and_fails() {
   let root = Context::new();
-  let partial_cleaned = Arc::new(AtomicBool::new(false));
-  let pc = Arc::clone(&partial_cleaned);
+  let partial_cleaned = Flag::new();
+  let pc = partial_cleaned.clone();
 
-  let comp = Component::with_config_async::<(), _>(move |ctx, _| {
-    let pc_inner = Arc::clone(&pc);
-    Box::pin(async move {
+  let comp = Component::new_async(move |ctx| {
+    let pc = pc.clone();
+    async move {
       ctx.effect(
         move || {
           Ok(EffectOutput::sync(move || {
-            pc_inner.store(true, Ordering::SeqCst);
+            pc.set();
             Ok(())
           }))
         },
@@ -851,7 +757,7 @@ async fn apply_timeout_aborts_hung_executor_rolls_back_partial_effects_and_fails
       )?;
       futures_util::future::pending::<()>().await;
       Ok(EffectOutput::None)
-    })
+    }
   })
   .with_name("hung-apply");
 
@@ -862,21 +768,21 @@ async fn apply_timeout_aborts_hung_executor_rolls_back_partial_effects_and_fails
     FiberSnapshot::Failed { reason } => assert!(reason.contains("apply timed out"), "unexpected failure reason: {reason}"),
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
-  assert!(partial_cleaned.load(Ordering::SeqCst), "partial effects registered before timeout must be rolled back");
+  assert!(partial_cleaned.get(), "partial effects registered before timeout must be rolled back");
 }
 
 #[tokio::test(start_paused = true)]
 async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reload() {
   let root = Context::new();
-  let sibling_cleaned = Arc::new(AtomicUsize::new(0));
-  let sc = Arc::clone(&sibling_cleaned);
+  let sibling_cleaned = Counter::new();
+  let sc = sibling_cleaned.clone();
 
-  let comp = Component::new(move |ctx| {
-    let sc_inner = Arc::clone(&sc);
+  let comp = sync_component("hung-dispose", move |ctx| {
+    let sc = sc.clone();
     ctx.effect(
       move || {
         Ok(EffectOutput::sync(move || {
-          sc_inner.fetch_add(1, Ordering::SeqCst);
+          sc.inc();
           Ok(())
         }))
       },
@@ -884,21 +790,17 @@ async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reloa
     )?;
     ctx.effect(
       || {
-        Ok(EffectOutput::async_disposer(|| {
-          Box::pin(async {
-            futures_util::future::pending::<()>().await;
-            Ok(())
-          })
+        Ok(async_disposer(|| async {
+          futures_util::future::pending::<()>().await;
+          Ok(())
         }))
       },
       Some("hung-disposer"),
     )?;
-    Ok(EffectOutput::None)
-  })
-  .with_name("hung-dispose");
+    Ok(())
+  });
 
-  let fiber = root.use_component_with(comp, Arc::new(()), FiberOptions { dispose_timeout: Some(Duration::from_millis(25)), ..Default::default() }).unwrap();
-  fiber.await_active().await.unwrap();
+  let fiber = mount_with(&root, comp, (), FiberOptions { dispose_timeout: Some(Duration::from_millis(25)), ..Default::default() }).await;
 
   fiber.restart().unwrap();
   let snap = fiber.settle().await;
@@ -907,9 +809,8 @@ async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reloa
     FiberSnapshot::Failed { reason } => assert!(reason.contains("dispose timed out"), "unexpected failure reason: {reason}"),
     other => panic!("expected Failed snapshot, got {other:?}"),
   }
-  assert_eq!(sibling_cleaned.load(Ordering::SeqCst), 1);
-  assert_eq!(DEFAULT_APPLY_TIMEOUT, Duration::from_millis(10_000));
-  assert_eq!(DEFAULT_DISPOSE_TIMEOUT, Duration::from_millis(10_000));
+  assert_eq!(sibling_cleaned.get(), 1);
+  assert_eq!((DEFAULT_APPLY_TIMEOUT, DEFAULT_DISPOSE_TIMEOUT), (Duration::from_millis(10_000), Duration::from_millis(10_000)));
 }
 
 // ============================================================================
@@ -919,27 +820,28 @@ async fn dispose_timeout_aborts_hung_disposer_cleans_siblings_and_fails_on_reloa
 #[tokio::test]
 async fn inline_idle_disposal_runs_on_caller_thread_and_cleans_parent_chain() {
   let root = Context::new();
-  let cleaned = Arc::new(AtomicUsize::new(0));
-  let mut fibers = Vec::with_capacity(64);
-  for i in 0..64usize {
-    let cleaned_c = Arc::clone(&cleaned);
-    let comp = Component::new(move |ctx| {
-      ctx.on::<PingEvent, _>(|_| Ok(()), EventOptions::default())?;
-      let c = Arc::clone(&cleaned_c);
-      ctx.effect(
-        move || {
-          Ok(EffectOutput::sync(move || {
-            c.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-          }))
-        },
-        Some("cleanup"),
-      )?;
-      Ok(EffectOutput::None)
+  let cleaned = Counter::new();
+  let fibers: Vec<_> = (0..64usize)
+    .map(|i| {
+      let c = cleaned.clone();
+      root
+        .use_component(sync_component(&format!("idle-fiber-{i}"), move |ctx| {
+          ctx.on::<PingEvent, _>(|_| Ok(()), EventOptions::default())?;
+          let c = c.clone();
+          ctx.effect(
+            move || {
+              Ok(EffectOutput::sync(move || {
+                c.inc();
+                Ok(())
+              }))
+            },
+            Some("cleanup"),
+          )?;
+          Ok(())
+        }))
+        .unwrap()
     })
-    .with_name(format!("idle-fiber-{i}"));
-    fibers.push(root.use_component(comp).unwrap());
-  }
+    .collect();
   root.flush().await;
   assert_eq!(root.listener_count_of::<PingEvent>(), 64);
 
@@ -948,47 +850,40 @@ async fn inline_idle_disposal_runs_on_caller_thread_and_cleans_parent_chain() {
     f.dispose().await.unwrap();
     assert_eq!(f.state(), FiberState::Disposed);
   }
-  assert_eq!(cleaned.load(Ordering::SeqCst), 64);
-  assert_eq!(root.listener_count_of::<PingEvent>(), 0);
+  assert_eq!((cleaned.get(), root.listener_count_of::<PingEvent>()), (64, 0));
   root.flush().await;
 }
 
 #[tokio::test]
 async fn concurrent_disposal_races_on_idle_and_active_fibers_converge_to_disposed() {
   let root = Context::new();
-  let cleanups = Arc::new(AtomicUsize::new(0));
+  let cleanups = Counter::new();
   for _ in 0..16 {
-    let c = Arc::clone(&cleanups);
-    let fiber = root
-      .use_component(
-        Component::new(move |ctx| {
-          let c2 = Arc::clone(&c);
-          ctx.effect(
-            move || {
-              Ok(EffectOutput::async_disposer(move || {
-                Box::pin(async move {
-                  tokio::task::yield_now().await;
-                  c2.fetch_add(1, Ordering::SeqCst);
-                  Ok(())
-                })
-              }))
-            },
-            Some("async-cleanup"),
-          )?;
-          Ok(EffectOutput::None)
-        })
-        .with_name("race-idle"),
-      )
-      .unwrap();
-    fiber.await_active().await.unwrap();
-    let f1 = fiber.clone();
-    let f2 = fiber.clone();
-    let (r1, r2) = tokio::join!(f1.dispose(), f2.dispose());
+    let c = cleanups.clone();
+    let fiber = mount(
+      &root,
+      sync_component("race-idle", move |ctx| {
+        let c = c.clone();
+        ctx.effect(
+          move || {
+            Ok(async_disposer(move || async move {
+              tokio::task::yield_now().await;
+              c.inc();
+              Ok(())
+            }))
+          },
+          Some("async-cleanup"),
+        )?;
+        Ok(())
+      }),
+    )
+    .await;
+    let (r1, r2) = tokio::join!(fiber.clone().dispose(), fiber.clone().dispose());
     r1.unwrap();
     r2.unwrap();
     assert_eq!(fiber.state(), FiberState::Disposed);
   }
-  assert_eq!(cleanups.load(Ordering::SeqCst), 16);
+  assert_eq!(cleanups.get(), 16);
   root.flush().await;
 }
 
@@ -997,11 +892,9 @@ async fn self_dispose_inside_apply_and_parent_dispose_from_child_apply_never_dea
   let root = Context::new();
   let self_fiber = root
     .use_component(
-      Component::with_config_async::<(), _>(|ctx, _| {
-        Box::pin(async move {
-          ctx.fiber().dispose().await?;
-          Ok(EffectOutput::None)
-        })
+      Component::new_async(|ctx| async move {
+        ctx.fiber().dispose().await?;
+        Ok(EffectOutput::None)
       })
       .with_name("self-dispose-apply"),
     )
@@ -1009,43 +902,38 @@ async fn self_dispose_inside_apply_and_parent_dispose_from_child_apply_never_dea
   root.flush().await;
   assert_eq!(self_fiber.state(), FiberState::Disposed);
 
-  let parent = root.use_component(noop_component("parent-target")).unwrap();
-  parent.await_active().await.unwrap();
+  let parent = mount(&root, noop_component("parent-target")).await;
   let parent_to_dispose = parent.clone();
   let child = parent
     .ctx()
     .use_component(
-      Component::with_config_async::<(), _>(move |_ctx, _| {
+      Component::new_async(move |_ctx| {
         let p = parent_to_dispose.clone();
-        Box::pin(async move {
+        async move {
           p.dispose().await?;
           Ok(EffectOutput::None)
-        })
+        }
       })
       .with_name("child-disposes-parent"),
     )
     .unwrap();
   root.flush().await;
-  assert_eq!(parent.state(), FiberState::Disposed);
-  assert_eq!(child.state(), FiberState::Disposed);
+  assert_eq!((parent.state(), child.state()), (FiberState::Disposed, FiberState::Disposed));
 }
 
 #[tokio::test]
 async fn ephemeral_driver_respawns_on_post_rest_update_and_restart() {
   let root = Context::new();
-  let applies = Arc::new(AtomicUsize::new(0));
-  let updates = Arc::new(AtomicUsize::new(0));
-  let a = Arc::clone(&applies);
-  let u = Arc::clone(&updates);
+  let (applies, updates) = (Counter::new(), Counter::new());
+  let (a, u) = (applies.clone(), updates.clone());
 
   let comp = Component::with_config::<u32, _>(move |ctx, _cfg| {
-    a.fetch_add(1, Ordering::SeqCst);
-    let u2 = Arc::clone(&u);
+    a.inc();
+    let u2 = u.clone();
     ctx.fiber().on_update(move |cfg, _next| {
-      let u2 = Arc::clone(&u2);
+      let u2 = u2.clone();
       Box::pin(async move {
-        let val = *cfg.downcast::<u32>().expect("u32 config");
-        u2.store(val as usize, Ordering::SeqCst);
+        u2.set(*cfg.downcast::<u32>().expect("u32 config") as usize);
         Ok(())
       })
     })?;
@@ -1053,19 +941,15 @@ async fn ephemeral_driver_respawns_on_post_rest_update_and_restart() {
   })
   .with_name("ephemeral-respawn");
 
-  let fiber = root.use_component_with(comp, Arc::new(1u32), FiberOptions::default()).unwrap();
-  fiber.await_active().await.unwrap();
-  assert_eq!(applies.load(Ordering::SeqCst), 1);
+  let fiber = mount_with(&root, comp, 1u32, FiberOptions::default()).await;
+  assert_eq!(applies.get(), 1);
 
-  // Driver has exited on Step::Rest; update must spawn a fresh ephemeral driver.
   fiber.update(Arc::new(42u32)).await.unwrap();
-  assert_eq!(updates.load(Ordering::SeqCst), 42);
-  assert_eq!(fiber.state(), FiberState::Active);
+  assert_eq!((updates.get(), fiber.state()), (42, FiberState::Active));
 
-  // Driver has exited again; restart must spawn a fresh ephemeral driver.
   fiber.restart().unwrap();
   fiber.await_active().await.unwrap();
-  assert_eq!(applies.load(Ordering::SeqCst), 2);
+  assert_eq!(applies.get(), 2);
 
   fiber.dispose().await.unwrap();
   assert_eq!(fiber.state(), FiberState::Disposed);
@@ -1075,45 +959,36 @@ async fn ephemeral_driver_respawns_on_post_rest_update_and_restart() {
 #[tokio::test]
 async fn dropping_inline_dispose_future_mid_async_cleanup_hands_off_to_driver_and_flushes() {
   let root = Context::new();
-  let started = Arc::new(tokio::sync::Notify::new());
-  let release = Arc::new(tokio::sync::Notify::new());
-  let started_c = Arc::clone(&started);
-  let release_c = Arc::clone(&release);
+  let gate = Gate::new();
+  let g = gate.clone();
 
-  let fiber = root
-    .use_component(
-      Component::new(move |ctx| {
-        let s = Arc::clone(&started_c);
-        let r = Arc::clone(&release_c);
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::async_disposer(move || {
-              Box::pin(async move {
-                s.notify_one();
-                r.notified().await;
-                Ok(())
-              })
-            }))
-          },
-          Some("gated-disposer"),
-        )?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("cancel-inline-dispose"),
-    )
-    .unwrap();
-  fiber.await_active().await.unwrap();
+  let fiber = mount(
+    &root,
+    sync_component("cancel-inline-dispose", move |ctx| {
+      let g = g.clone();
+      ctx.effect(
+        move || {
+          Ok(async_disposer(move || async move {
+            g.notify_entered();
+            g.wait_release().await;
+            Ok(())
+          }))
+        },
+        Some("gated-disposer"),
+      )?;
+      Ok(())
+    }),
+  )
+  .await;
 
   let mut dispose_fut = fiber.dispose();
-  // Poll until the async disposer starts and suspends, then drop the future early.
   tokio::select! {
     _ = &mut dispose_fut => panic!("dispose should have suspended on gated disposer"),
-    _ = started.notified() => {}
+    _ = gate.wait_entered() => {}
   }
   drop(dispose_fut);
 
-  // Disposal runs on the detached runtime driver; releasing the gated disposer lets it finish cleanly and flush().
-  release.notify_one();
+  gate.release_one();
   tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must not hang after cancelled dispose");
   assert_eq!(fiber.state(), FiberState::Disposed);
 }
@@ -1121,52 +996,38 @@ async fn dropping_inline_dispose_future_mid_async_cleanup_hands_off_to_driver_an
 #[tokio::test]
 async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contender() {
   let root = Context::new();
-  let task_started = Arc::new(tokio::sync::Notify::new());
-  let release_task = Arc::new(tokio::sync::Notify::new());
-  let task_finished = Arc::new(AtomicBool::new(false));
-  let disposer_ran = Arc::new(AtomicBool::new(false));
+  let gate = Gate::new();
+  let (task_finished, disposer_ran) = (Flag::new(), Flag::new());
 
-  let (ts, rt, tf, dr) = (Arc::clone(&task_started), Arc::clone(&release_task), Arc::clone(&task_finished), Arc::clone(&disposer_ran));
-  let provider = root
-    .use_component(
-      Component::new(move |ctx| {
-        ctx.provide_named("cancel_task_svc", Arc::new("primary"))?;
-        let dr_c = Arc::clone(&dr);
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              dr_c.store(true, Ordering::SeqCst);
-              Ok(())
-            }))
-          },
-          Some("provider-sync-disposer"),
-        )?;
-        let (ts_c, rt_c, tf_c) = (Arc::clone(&ts), Arc::clone(&rt), Arc::clone(&tf));
-        let fut = ctx.fiber().task(async move {
-          ts_c.notify_one();
-          rt_c.notified().await;
-          tf_c.store(true, Ordering::SeqCst);
-        })?;
-        tokio::spawn(fut);
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelTaskProvider")
-      .with_provide(["cancel_task_svc"]),
-    )
-    .unwrap();
-  provider.await_active().await.unwrap();
-  task_started.notified().await;
+  let (g, tf, dr) = (gate.clone(), task_finished.clone(), disposer_ran.clone());
+  let provider = mount(
+    &root,
+    sync_component("CancelTaskProvider", move |ctx| {
+      ctx.provide_named("cancel_task_svc", Arc::new("primary"))?;
+      let dr = dr.clone();
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            dr.set();
+            Ok(())
+          }))
+        },
+        Some("provider-sync-disposer"),
+      )?;
+      let (g, tf) = (g.clone(), tf.clone());
+      tokio::spawn(ctx.fiber().task(async move {
+        g.notify_entered();
+        g.wait_release().await;
+        tf.set();
+      })?);
+      Ok(())
+    })
+    .with_provide(["cancel_task_svc"]),
+  )
+  .await;
+  gate.wait_entered().await;
 
-  let contender = root
-    .use_component(
-      Component::new(|ctx| {
-        ctx.provide_named("cancel_task_svc", Arc::new("backup"))?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelTaskContender")
-      .with_provide(["cancel_task_svc"]),
-    )
-    .unwrap();
+  let contender = root.use_component(provide_named_component("CancelTaskContender", "cancel_task_svc", "backup").with_provide(["cancel_task_svc"])).unwrap();
   assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
   let mut dispose_fut = provider.dispose();
@@ -1176,12 +1037,12 @@ async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contende
   }
   drop(dispose_fut);
 
-  release_task.notify_waiters();
+  gate.release_all();
   tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during pending task");
 
   assert_eq!(provider.state(), FiberState::Disposed);
-  assert!(task_finished.load(Ordering::SeqCst), "fiber task must finish cleanly");
-  assert!(disposer_ran.load(Ordering::SeqCst), "provider disposer must not be leaked when dispose() is dropped");
+  assert!(task_finished.get(), "fiber task must finish cleanly");
+  assert!(disposer_ran.get(), "provider disposer must not be leaked when dispose() is dropped");
   contender.await_active().await.unwrap();
   assert_eq!(*root.service_named::<&'static str>("cancel_task_svc").unwrap(), "backup");
 }
@@ -1189,76 +1050,46 @@ async fn cancel_dispose_during_pending_task_completes_cleanup_and_wakes_contende
 #[tokio::test]
 async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_contender() {
   let root = Context::new();
-  let disposer_ran = Arc::new(AtomicBool::new(false));
-  let dep_disposing = Arc::new(tokio::sync::Notify::new());
-  let release_dep = Arc::new(tokio::sync::Notify::new());
+  let (disposer_ran, gate) = (Flag::new(), Gate::new());
 
-  let dr = Arc::clone(&disposer_ran);
-  let provider = root
-    .use_component(
-      Component::new(move |ctx| {
-        ctx.provide_named("cancel_dep_svc", Arc::new("primary"))?;
-        let dr_c = Arc::clone(&dr);
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              dr_c.store(true, Ordering::SeqCst);
-              Ok(())
-            }))
-          },
-          Some("provider-disposer"),
-        )?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelDepProvider")
-      .with_provide(["cancel_dep_svc"]),
-    )
-    .unwrap();
-  provider.await_active().await.unwrap();
+  let dr = disposer_ran.clone();
+  let provider = mount(
+    &root,
+    sync_component("CancelDepProvider", move |ctx| {
+      ctx.provide_named("cancel_dep_svc", Arc::new("primary"))?;
+      let dr = dr.clone();
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            dr.set();
+            Ok(())
+          }))
+        },
+        Some("provider-disposer"),
+      )?;
+      Ok(())
+    })
+    .with_provide(["cancel_dep_svc"]),
+  )
+  .await;
 
-  let contender = root
-    .use_component(
-      Component::new(|ctx| {
-        ctx.provide_named("cancel_dep_svc", Arc::new("backup"))?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelDepContender")
-      .with_provide(["cancel_dep_svc"]),
-    )
-    .unwrap();
+  let contender = root.use_component(provide_named_component("CancelDepContender", "cancel_dep_svc", "backup").with_provide(["cancel_dep_svc"])).unwrap();
   assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
-  let (dd, rd) = (Arc::clone(&dep_disposing), Arc::clone(&release_dep));
-  let dependent = root
-    .use_component(
-      Component::new(move |_| {
-        let (dd_c, rd_c) = (Arc::clone(&dd), Arc::clone(&rd));
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            dd_c.notify_one();
-            rd_c.notified().await;
-            Ok(())
-          })
-        }))
-      })
-      .with_name("CancelDepConsumer")
-      .with_inject(["cancel_dep_svc"]),
-    )
-    .unwrap();
-  dependent.await_active().await.unwrap();
+  let _dependent = mount(&root, gated_dependent("cancel_dep_svc", &gate)).await;
 
   let mut dispose_fut = provider.dispose();
   tokio::select! {
     _ = &mut dispose_fut => panic!("dispose should have suspended waiting for dependent release"),
-    _ = dep_disposing.notified() => {}
+    _ = gate.wait_entered() => {}
   }
   drop(dispose_fut);
 
-  release_dep.notify_waiters();
+  gate.release_all();
   tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during dependent release");
 
   assert_eq!(provider.state(), FiberState::Disposed);
-  assert!(disposer_ran.load(Ordering::SeqCst), "provider disposer must run even after dispose() future is dropped");
+  assert!(disposer_ran.get(), "provider disposer must run even after dispose() future is dropped");
   contender.await_active().await.unwrap();
   assert_eq!(*root.service_named::<&'static str>("cancel_dep_svc").unwrap(), "backup");
 }
@@ -1266,80 +1097,64 @@ async fn cancel_dispose_during_dependent_release_completes_cleanup_and_wakes_con
 #[tokio::test]
 async fn cancel_dispose_during_async_disposer_completes_cleanup_and_wakes_contender() {
   let root = Context::new();
-  let disposer_started = Arc::new(tokio::sync::Notify::new());
-  let release_disposer = Arc::new(tokio::sync::Notify::new());
-  let async_disposer_finished = Arc::new(AtomicBool::new(false));
-  let earlier_disposer_ran = Arc::new(AtomicBool::new(false));
+  let gate = Gate::new();
+  let (async_disposer_finished, earlier_disposer_ran) = (Flag::new(), Flag::new());
 
-  let (ds, rd, adf, edr) = (Arc::clone(&disposer_started), Arc::clone(&release_disposer), Arc::clone(&async_disposer_finished), Arc::clone(&earlier_disposer_ran));
-  let provider = root
-    .use_component(
-      Component::new(move |ctx| {
-        ctx.provide_named("cancel_async_disp_svc", Arc::new("primary"))?;
-        let edr_c = Arc::clone(&edr);
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              edr_c.store(true, Ordering::SeqCst);
-              Ok(())
-            }))
-          },
-          Some("earlier-sync-disposer"),
-        )?;
-        let (ds_c, rd_c, adf_c) = (Arc::clone(&ds), Arc::clone(&rd), Arc::clone(&adf));
-        ctx.effect(
-          move || {
-            Ok(EffectOutput::async_disposer(move || {
-              Box::pin(async move {
-                ds_c.notify_one();
-                rd_c.notified().await;
-                adf_c.store(true, Ordering::SeqCst);
-                Ok(())
-              })
-            }))
-          },
-          Some("gated-async-disposer"),
-        )?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelAsyncDisposerProvider")
-      .with_provide(["cancel_async_disp_svc"]),
-    )
-    .unwrap();
-  provider.await_active().await.unwrap();
+  let (g, adf, edr) = (gate.clone(), async_disposer_finished.clone(), earlier_disposer_ran.clone());
+  let provider = mount(
+    &root,
+    sync_component("CancelAsyncDisposerProvider", move |ctx| {
+      ctx.provide_named("cancel_async_disp_svc", Arc::new("primary"))?;
+      let edr = edr.clone();
+      ctx.effect(
+        move || {
+          Ok(EffectOutput::sync(move || {
+            edr.set();
+            Ok(())
+          }))
+        },
+        Some("earlier-sync-disposer"),
+      )?;
+      let (g, adf) = (g.clone(), adf.clone());
+      ctx.effect(
+        move || {
+          Ok(async_disposer(move || async move {
+            g.notify_entered();
+            g.wait_release().await;
+            adf.set();
+            Ok(())
+          }))
+        },
+        Some("gated-async-disposer"),
+      )?;
+      Ok(())
+    })
+    .with_provide(["cancel_async_disp_svc"]),
+  )
+  .await;
 
-  let contender = root
-    .use_component(
-      Component::new(|ctx| {
-        ctx.provide_named("cancel_async_disp_svc", Arc::new("backup"))?;
-        Ok(EffectOutput::None)
-      })
-      .with_name("CancelAsyncDisposerContender")
-      .with_provide(["cancel_async_disp_svc"]),
-    )
-    .unwrap();
+  let contender = root.use_component(provide_named_component("CancelAsyncDisposerContender", "cancel_async_disp_svc", "backup").with_provide(["cancel_async_disp_svc"])).unwrap();
   assert!(matches!(contender.await_active().await.unwrap_err(), CoreError::AlreadyRegistered { .. }));
 
   let mut dispose_fut = provider.dispose();
   tokio::select! {
     _ = &mut dispose_fut => panic!("dispose should have suspended on gated async disposer"),
-    _ = disposer_started.notified() => {}
+    _ = gate.wait_entered() => {}
   }
   drop(dispose_fut);
 
-  release_disposer.notify_waiters();
+  gate.release_all();
   tokio::time::timeout(Duration::from_secs(2), root.flush()).await.expect("flush must complete after cancelled dispose during async disposer");
 
   assert_eq!(provider.state(), FiberState::Disposed);
-  assert!(async_disposer_finished.load(Ordering::SeqCst), "gated async disposer must finish running on driver");
-  assert!(earlier_disposer_ran.load(Ordering::SeqCst), "remaining disposers must not be leaked when dispose() is dropped");
+  assert!(async_disposer_finished.get(), "gated async disposer must finish running on driver");
+  assert!(earlier_disposer_ran.get(), "remaining disposers must not be leaked when dispose() is dropped");
   contender.await_active().await.unwrap();
   assert_eq!(*root.service_named::<&'static str>("cancel_async_disp_svc").unwrap(), "backup");
 }
 
 #[tokio::test]
 async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaims_config() {
-  // 1. Dropping all Context handles after dispose().await reclaims RootState, services, and child configs.
   let (svc_weak, cfg_weak) = {
     let root = Context::new();
     let svc_res = Arc::new(42u64);
@@ -1352,9 +1167,7 @@ async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaim
     child.await_active().await.unwrap();
     let child_ctx = child.ctx();
 
-    // Dropping the original root Context while a child Context survives keeps root() valid.
-    drop(root);
-    drop(child);
+    drop((root, child));
     let recovered_root = child_ctx.root();
     assert!(recovered_root.fiber().is_root());
     recovered_root.fiber().dispose().await.unwrap();
@@ -1363,7 +1176,6 @@ async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaim
   assert!(svc_weak.upgrade().is_none(), "service resource must be reclaimed after dispose and dropping Context");
   assert!(cfg_weak.upgrade().is_none(), "child config must be reclaimed after dispose and dropping Context");
 
-  // 2. Dropping Context without calling dispose() also breaks the RootState <-> root_fiber cycle.
   let (meta_weak, effect_weak) = {
     let res = Arc::new(99u64);
     let meta_weak = Arc::downgrade(&res);
@@ -1387,19 +1199,15 @@ async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaim
   assert!(meta_weak.upgrade().is_none(), "context metadata must be reclaimed without calling dispose()");
   assert!(effect_weak.upgrade().is_none(), "root fiber effect disposer must be reclaimed without calling dispose()");
 
-  // 3. Failed use_component_with (disposed parent and stale generation) reclaims Fiber and config.
   let root = Context::new();
-  let parent = root.use_component(noop_component("parent-for-fail-mount")).unwrap();
-  parent.await_active().await.unwrap();
+  let parent = mount(&root, noop_component("parent-for-fail-mount")).await;
   let stale_parent_ctx = parent.ctx();
   parent.restart().unwrap();
   parent.await_active().await.unwrap();
 
   let stale_cfg = Arc::new("stale-cfg".to_owned());
   let stale_cfg_weak = Arc::downgrade(&stale_cfg);
-  let Err(err) = stale_parent_ctx.use_component_with(noop_component("stale-child"), stale_cfg, FiberOptions::default()) else {
-    panic!("stale parent context must fail use_component_with");
-  };
+  let err = stale_parent_ctx.use_component_with(noop_component("stale-child"), stale_cfg, FiberOptions::default()).expect_err("stale parent context must fail use_component_with");
   assert!(matches!(err, CoreError::StaleContext { .. }), "expected StaleContext, got {err:?}");
   assert!(stale_cfg_weak.upgrade().is_none(), "config must be reclaimed after StaleContext mount failure");
 
@@ -1407,9 +1215,7 @@ async fn dropping_context_reclaims_root_state_and_failed_component_mount_reclaim
   parent.dispose().await.unwrap();
   let disposed_cfg = Arc::new("disposed-cfg".to_owned());
   let disposed_cfg_weak = Arc::downgrade(&disposed_cfg);
-  let Err(err) = disposed_parent_ctx.use_component_with(noop_component("disposed-child"), disposed_cfg, FiberOptions::default()) else {
-    panic!("disposed parent context must fail use_component_with");
-  };
+  let err = disposed_parent_ctx.use_component_with(noop_component("disposed-child"), disposed_cfg, FiberOptions::default()).expect_err("disposed parent context must fail use_component_with");
   assert_eq!(err, CoreError::Disposed);
   assert!(disposed_cfg_weak.upgrade().is_none(), "config must be reclaimed after Disposed mount failure");
 }
@@ -1419,54 +1225,41 @@ async fn try_replace_during_unloading_async_disposer_does_not_leak_provider_or_w
   let root = Context::new();
   let _dep = root.provide_named("orig_dep", Arc::new(1u32)).unwrap();
 
-  let disposer_started = Arc::new(tokio::sync::Notify::new());
-  let release_disposer = Arc::new(tokio::sync::Notify::new());
-  let (ds, rd) = (Arc::clone(&disposer_started), Arc::clone(&release_disposer));
+  let gate = Gate::new();
+  let g = gate.clone();
 
-  let old_comp = Component::new(move |ctx| {
+  let old_comp = sync_component("ReplaceDuringUnload", move |ctx| {
     ctx.provide_named("orig_prov", Arc::new("v1"))?;
-    let (ds_c, rd_c) = (Arc::clone(&ds), Arc::clone(&rd));
+    let g = g.clone();
     ctx.effect(
       move || {
-        Ok(EffectOutput::async_disposer(move || {
-          Box::pin(async move {
-            ds_c.notify_one();
-            rd_c.notified().await;
-            Ok(())
-          })
+        Ok(async_disposer(move || async move {
+          g.notify_entered();
+          g.wait_release().await;
+          Ok(())
         }))
       },
       Some("gated-replace-disposer"),
     )?;
-    Ok(EffectOutput::None)
+    Ok(())
   })
-  .with_name("ReplaceDuringUnload")
   .with_inject(["orig_dep"])
   .with_provide(["orig_prov"]);
 
-  let fiber = root.use_component(old_comp.clone()).unwrap();
-  fiber.await_active().await.unwrap();
-  assert_eq!(root.components().provider_bucket_count(), 1);
-  assert_eq!(root.components().subscriber_bucket_count(), 1);
+  let fiber = mount(&root, old_comp.clone()).await;
+  assert_eq!((root.components().provider_bucket_count(), root.components().subscriber_bucket_count()), (1, 1));
 
   let mut dispose_fut = fiber.dispose();
   tokio::select! {
     _ = &mut dispose_fut => panic!("dispose should suspend on gated async disposer"),
-    _ = disposer_started.notified() => {}
+    _ = gate.wait_entered() => {}
   }
   assert_eq!(fiber.state(), FiberState::Unloading);
 
-  let new_comp = Component::new(|ctx| {
-    ctx.provide_named("replacement_prov", Arc::new("v2"))?;
-    Ok(EffectOutput::None)
-  })
-  .with_name("ReplaceDuringUnloadV2")
-  .with_inject(["replacement_dep"])
-  .with_provide(["replacement_prov"]);
-
+  let new_comp = provide_named_component("ReplaceDuringUnloadV2", "replacement_prov", "v2").with_inject(["replacement_dep"]).with_provide(["replacement_prov"]);
   root.components().try_replace(&old_comp, new_comp).unwrap();
 
-  release_disposer.notify_waiters();
+  gate.release_all();
   dispose_fut.await.unwrap();
   root.flush().await;
 

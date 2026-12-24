@@ -1,4 +1,4 @@
-use crate::common::noop_component;
+use crate::common::{Counter, EventLog, Slot, mount, noop_component, push_sync_effect, sync_component};
 use crate::{define_event, define_service};
 use cordis_core::chain::{Chain, Key};
 use cordis_core::lock::*;
@@ -18,12 +18,14 @@ use std::thread;
 fn lock_recovers_from_poisoned_mutex() {
   let mutex = Arc::new(Mutex::new(41_u32));
   let poisoned_ref = Arc::clone(&mutex);
-  let result = std::panic::catch_unwind(move || {
-    let mut guard = lock(&poisoned_ref);
-    *guard = 42;
-    panic!("simulated plugin panic while holding mutex");
-  });
-  assert!(result.is_err());
+  assert!(
+    std::panic::catch_unwind(move || {
+      let mut guard = lock(&poisoned_ref);
+      *guard = 42;
+      panic!("simulated plugin panic while holding mutex");
+    })
+    .is_err()
+  );
   assert!(mutex.is_poisoned());
 
   let mut guard = lock(&mutex);
@@ -37,12 +39,14 @@ fn lock_recovers_from_poisoned_mutex() {
 fn read_and_write_recover_from_poisoned_rwlock() {
   let rw = Arc::new(RwLock::new(vec![1_u32, 2]));
   let poisoned_ref = Arc::clone(&rw);
-  let result = std::panic::catch_unwind(move || {
-    let mut guard = write(&poisoned_ref);
-    guard.push(3);
-    panic!("simulated plugin panic while holding rwlock");
-  });
-  assert!(result.is_err());
+  assert!(
+    std::panic::catch_unwind(move || {
+      let mut guard = write(&poisoned_ref);
+      guard.push(3);
+      panic!("simulated plugin panic while holding rwlock");
+    })
+    .is_err()
+  );
   assert!(rw.is_poisoned());
 
   assert_eq!(&*read(&rw), &[1, 2, 3]);
@@ -52,16 +56,17 @@ fn read_and_write_recover_from_poisoned_rwlock() {
 
 #[test]
 fn into_inner_recovers_from_unpoisoned_and_poisoned_mutex() {
-  let clean = Mutex::new(String::from("healthy"));
-  assert_eq!(into_inner(clean), "healthy");
+  assert_eq!(into_inner(Mutex::new(String::from("healthy"))), "healthy");
 
   let mutex = Mutex::new(vec![10_u32, 20]);
-  let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-    let mut guard = lock(&mutex);
-    guard.push(30);
-    panic!("simulated panic while holding mutex");
-  }));
-  assert!(res.is_err());
+  assert!(
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+      let mut guard = lock(&mutex);
+      guard.push(30);
+      panic!("simulated panic while holding mutex");
+    }))
+    .is_err()
+  );
   assert!(mutex.is_poisoned());
   assert_eq!(into_inner(mutex), vec![10, 20, 30]);
 }
@@ -70,27 +75,25 @@ fn into_inner_recovers_from_unpoisoned_and_poisoned_mutex() {
 // AbortSignal wakers
 // ---------------------------------------------------------------------------
 
-struct CountingWake {
-  wakes: AtomicUsize,
-}
+struct CountingWake(AtomicUsize);
 
 impl CountingWake {
   fn new() -> Arc<Self> {
-    Arc::new(Self { wakes: AtomicUsize::new(0) })
+    Arc::new(Self(AtomicUsize::new(0)))
   }
 
   fn count(&self) -> usize {
-    self.wakes.load(Ordering::SeqCst)
+    self.0.load(Ordering::SeqCst)
   }
 }
 
 impl Wake for CountingWake {
   fn wake(self: Arc<Self>) {
-    self.wakes.fetch_add(1, Ordering::SeqCst);
+    self.0.fetch_add(1, Ordering::SeqCst);
   }
 
   fn wake_by_ref(self: &Arc<Self>) {
-    self.wakes.fetch_add(1, Ordering::SeqCst);
+    self.0.fetch_add(1, Ordering::SeqCst);
   }
 }
 
@@ -127,7 +130,6 @@ fn poll_drop_20k_cycles_retains_zero_wakers_and_triggers_zero_spurious_wakes() {
   }
 
   assert_eq!(signal.waker_count(), 0);
-
   controller.abort_with_reason("shutdown");
   assert_eq!(wake_counter.count(), 0);
   assert_eq!(signal.waker_count(), 0);
@@ -138,37 +140,28 @@ fn repoll_replaces_waker_in_place_without_leaking_or_spurious_wakes() {
   let controller = AbortController::new();
   let signal = controller.signal();
 
-  let wake_a = CountingWake::new();
-  let wake_b = CountingWake::new();
-  let waker_a = Waker::from(Arc::clone(&wake_a));
-  let waker_b = Waker::from(Arc::clone(&wake_b));
-  let mut cx_a = TaskContext::from_waker(&waker_a);
-  let mut cx_b = TaskContext::from_waker(&waker_b);
+  let (wake_a, wake_b) = (CountingWake::new(), CountingWake::new());
+  let (waker_a, waker_b) = (Waker::from(Arc::clone(&wake_a)), Waker::from(Arc::clone(&wake_b)));
 
   let mut fut1 = signal.aborted();
   let mut fut2 = signal.aborted_with_reason();
 
-  assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_a), Poll::Pending));
-  assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_a), Poll::Pending));
-  assert_eq!(signal.waker_count(), 2);
-
-  assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_a), Poll::Pending));
-  assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_a), Poll::Pending));
-  assert_eq!(signal.waker_count(), 2);
-
-  assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_b), Poll::Pending));
-  assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_b), Poll::Pending));
-  assert_eq!(signal.waker_count(), 2);
+  for waker in [&waker_a, &waker_a, &waker_b] {
+    let mut cx = TaskContext::from_waker(waker);
+    assert!(matches!(Pin::new(&mut fut1).poll(&mut cx), Poll::Pending));
+    assert!(matches!(Pin::new(&mut fut2).poll(&mut cx), Poll::Pending));
+    assert_eq!(signal.waker_count(), 2);
+  }
 
   controller.abort_with_reason("replaced");
   assert_eq!(wake_a.count(), 0);
   assert_eq!(wake_b.count(), 2);
   assert_eq!(signal.waker_count(), 0);
 
+  let mut cx_b = TaskContext::from_waker(&waker_b);
   assert!(matches!(Pin::new(&mut fut1).poll(&mut cx_b), Poll::Ready(())));
   assert!(matches!(Pin::new(&mut fut2).poll(&mut cx_b), Poll::Ready(r) if r == "replaced"));
-  drop(fut1);
-  drop(fut2);
+  drop((fut1, fut2));
   assert_eq!(signal.waker_count(), 0);
 }
 
@@ -181,11 +174,9 @@ fn concurrent_poll_drop_and_abort_race_safety() {
     let mut handles = Vec::with_capacity(4);
 
     for tid in 0..4usize {
-      let sig = signal.clone();
-      let bar = Arc::clone(&barrier);
+      let (sig, bar) = (signal.clone(), Arc::clone(&barrier));
       handles.push(thread::spawn(move || {
-        let wake = CountingWake::new();
-        let waker = Waker::from(Arc::clone(&wake));
+        let waker = Waker::from(CountingWake::new());
         let mut cx = TaskContext::from_waker(&waker);
         bar.wait();
 
@@ -219,7 +210,6 @@ fn concurrent_poll_drop_and_abort_race_safety() {
 
     barrier.wait();
     controller.abort_with_reason(format!("race-{round}"));
-
     for h in handles {
       h.join().unwrap();
     }
@@ -234,24 +224,21 @@ async fn abort_signal_default_reason_idempotence_and_scoped_listeners() {
   assert!(!ctrl.is_aborted());
   assert_eq!(sig.reason(), None);
 
-  let fired = Arc::new(AtomicUsize::new(0));
-  let dropped_sub = {
-    let f = Arc::clone(&fired);
-    sig.on_abort_scoped(move || {
-      f.fetch_add(1, Ordering::SeqCst);
-    })
-  };
+  let fired = Counter::new();
+  let f = fired.clone();
+  let dropped_sub = sig.on_abort_scoped(move || {
+    f.inc();
+  });
   assert_eq!(sig.listener_count(), 1);
   drop(dropped_sub);
   assert_eq!(sig.listener_count(), 0);
 
-  let seen_reason = Arc::new(std::sync::Mutex::new(String::new()));
-  let r_clone = Arc::clone(&seen_reason);
-  let f_clone = Arc::clone(&fired);
+  let seen_reason = Slot::new();
+  let (r_clone, f_clone) = (seen_reason.clone(), fired.clone());
   sig
     .on_abort_with_reason_scoped(move |r| {
-      *r_clone.lock().unwrap() = r.to_owned();
-      f_clone.fetch_add(1, Ordering::SeqCst);
+      r_clone.set(r.to_owned());
+      f_clone.inc();
     })
     .detach();
   assert_eq!(sig.listener_count(), 1);
@@ -261,8 +248,8 @@ async fn abort_signal_default_reason_idempotence_and_scoped_listeners() {
   assert!(ctrl.is_aborted());
   assert_eq!(sig.reason(), None);
   assert_eq!(sig.listener_count(), 0);
-  assert_eq!(fired.load(Ordering::SeqCst), 1);
-  assert_eq!(*seen_reason.lock().unwrap(), "aborted");
+  assert_eq!(fired.get(), 1);
+  assert_eq!(seen_reason.get().as_deref(), Some("aborted"));
 
   // Pre-aborted futures resolve immediately with zero wakers.
   sig.aborted().await;
@@ -270,12 +257,10 @@ async fn abort_signal_default_reason_idempotence_and_scoped_listeners() {
   assert_eq!(sig.waker_count(), 0);
 
   // Registering a listener after abort fires immediately with the resolved reason.
-  let post = Arc::new(std::sync::Mutex::new(String::new()));
-  let post_clone = Arc::clone(&post);
-  let _ = sig.on_abort_with_reason_scoped(move |r| {
-    *post_clone.lock().unwrap() = r.to_owned();
-  });
-  assert_eq!(*post.lock().unwrap(), "aborted");
+  let post = Slot::new();
+  let post_clone = post.clone();
+  let _ = sig.on_abort_with_reason_scoped(move |r| post_clone.set(r.to_owned()));
+  assert_eq!(post.get().as_deref(), Some("aborted"));
 }
 
 // ---------------------------------------------------------------------------
@@ -378,13 +363,13 @@ fn chain_high_churn_reuses_slots_without_unbounded_growth() {
 async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe() {
   let root = Context::new();
   let emitter = root.events();
-  let log = Arc::new(Mutex::new(Vec::<String>::new()));
+  let log = EventLog::<String>::new();
 
-  let log_once = Arc::clone(&log);
+  let l1 = log.clone();
   let d_once = emitter
     .once::<OnceRecreateEvent, _>(
       move |msg| {
-        log_once.lock().unwrap().push(format!("once:{msg}"));
+        l1.push(format!("once:{msg}"));
         Ok(())
       },
       EventOptions::default(),
@@ -395,11 +380,11 @@ async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe
   assert!(!emitter.has_hooks(OnceRecreateEvent::NAME));
   assert_eq!(emitter.listener_count(OnceRecreateEvent::NAME), 0);
 
-  let log_fresh = Arc::clone(&log);
+  let l2 = log.clone();
   let d_fresh = emitter
     .on::<OnceRecreateEvent, _>(
       move |msg| {
-        log_fresh.lock().unwrap().push(format!("fresh:{msg}"));
+        l2.push(format!("fresh:{msg}"));
         Ok(())
       },
       EventOptions::default(),
@@ -410,7 +395,7 @@ async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe
   assert_eq!(emitter.listener_count(OnceRecreateEvent::NAME), 1);
 
   emitter.emit::<OnceRecreateEvent>(&"second").unwrap();
-  assert_eq!(*log.lock().unwrap(), vec!["once:first", "fresh:second"]);
+  assert_eq!(log.snapshot(), vec!["once:first", "fresh:second"]);
 
   d_fresh.dispose().await.unwrap();
   assert!(!emitter.has_hooks(OnceRecreateEvent::NAME));
@@ -420,15 +405,15 @@ async fn event_bus_disposing_fired_once_listener_after_bucket_recreation_is_safe
 async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
   let root = Context::new();
   let emitter = root.events();
-  let hits = Arc::new(AtomicUsize::new(0));
+  let hits = Counter::new();
 
   const TOTAL: usize = 4_000;
   let mut disposables = Vec::with_capacity(TOTAL);
   for i in 0..TOTAL {
-    let hits = Arc::clone(&hits);
+    let hits = hits.clone();
     let opts = EventOptions { prepend: i.is_multiple_of(3), global: false };
     let cb = move |_: &u32| {
-      hits.fetch_add(1, Ordering::Relaxed);
+      hits.inc();
       Ok(())
     };
     let d = if i.is_multiple_of(4) { emitter.once::<ChurnEvent, _>(cb, opts).unwrap() } else { emitter.on::<ChurnEvent, _>(cb, opts).unwrap() };
@@ -447,11 +432,11 @@ async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
   assert_eq!(emitter.listener_count(ChurnEvent::NAME), TOTAL / 2);
 
   emitter.emit::<ChurnEvent>(&1).unwrap();
-  assert_eq!(hits.load(Ordering::Relaxed), TOTAL / 2);
+  assert_eq!(hits.get(), TOTAL / 2);
   assert_eq!(emitter.listener_count(ChurnEvent::NAME), TOTAL / 4);
 
   emitter.emit::<ChurnEvent>(&2).unwrap();
-  assert_eq!(hits.load(Ordering::Relaxed), TOTAL / 2 + TOTAL / 4);
+  assert_eq!(hits.get(), TOTAL / 2 + TOTAL / 4);
 
   for d in remaining {
     d.dispose_sync().unwrap();
@@ -463,114 +448,98 @@ async fn event_bus_high_churn_scaling_without_quadratic_slowdown() {
 #[tokio::test]
 async fn fiber_lifo_disposal_order_with_mixed_early_disposals_and_leak() {
   let root = Context::new();
-  let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+  let order = EventLog::<&'static str>::new();
+  let order_c = order.clone();
 
-  let order_comp = Arc::clone(&order);
-  let comp = Component::new(move |ctx| {
-    let fiber = ctx.fiber();
-    let make = |tag: &'static str| {
-      let order = Arc::clone(&order_comp);
-      fiber
-        .effect(
-          move || {
-            Ok(EffectOutput::sync(move || {
-              order.lock().unwrap().push(tag);
-              Ok(())
-            }))
-          },
-          Some(tag),
-        )
-        .unwrap()
-    };
+  let fiber = mount(
+    &root,
+    sync_component("LifoParent", move |ctx| {
+      let d1 = push_sync_effect(&ctx, &order_c, "e1", "e1");
+      let _d2 = push_sync_effect(&ctx, &order_c, "e2", "e2");
+      let d3 = push_sync_effect(&ctx, &order_c, "e3", "e3");
+      let d4 = push_sync_effect(&ctx, &order_c, "e4-leaked", "e4-leaked");
+      let _d5 = push_sync_effect(&ctx, &order_c, "e5", "e5");
+      let d6 = push_sync_effect(&ctx, &order_c, "e6", "e6");
 
-    let d1 = make("e1");
-    let _d2 = make("e2");
-    let d3 = make("e3");
-    let d4 = make("e4-leaked");
-    let _d5 = make("e5");
-    let d6 = make("e6");
-
-    d3.dispose_sync().unwrap();
-    d1.dispose_sync().unwrap();
-    d6.dispose_sync().unwrap();
-    fiber.leak(&d4);
-
-    Ok(EffectOutput::None)
-  })
-  .with_name("LifoParent");
-
-  let fiber = root.use_component(comp).unwrap();
-  fiber.await_active().await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["e3", "e1", "e6"]);
+      d3.dispose_sync().unwrap();
+      d1.dispose_sync().unwrap();
+      d6.dispose_sync().unwrap();
+      ctx.fiber().leak(&d4);
+      Ok(())
+    }),
+  )
+  .await;
+  assert_eq!(order.snapshot(), vec!["e3", "e1", "e6"]);
 
   fiber.dispose().await.unwrap();
-  assert_eq!(*order.lock().unwrap(), vec!["e3", "e1", "e6", "e5", "e2"]);
+  assert_eq!(order.snapshot(), vec!["e3", "e1", "e6", "e5", "e2"]);
 }
 
 #[tokio::test]
 async fn fiber_disposables_high_churn_scaling() {
   let root = Context::new();
-  let disposed_count = Arc::new(AtomicUsize::new(0));
+  let disposed_count = Counter::new();
   let fiber = root.fiber();
 
   const N: usize = 5_000;
   let mut disposables = Vec::with_capacity(N);
   for _ in 0..N {
-    let counter = Arc::clone(&disposed_count);
-    let d = fiber
-      .effect(
-        move || {
-          Ok(EffectOutput::sync(move || {
-            counter.fetch_add(1, Ordering::Relaxed);
-            Ok(())
-          }))
-        },
-        None,
-      )
-      .unwrap();
-    disposables.push(d);
+    let counter = disposed_count.clone();
+    disposables.push(
+      fiber
+        .effect(
+          move || {
+            Ok(EffectOutput::sync(move || {
+              counter.inc();
+              Ok(())
+            }))
+          },
+          None,
+        )
+        .unwrap(),
+    );
   }
 
   for d in disposables {
     d.dispose_sync().unwrap();
   }
-  assert_eq!(disposed_count.load(Ordering::Relaxed), N);
+  assert_eq!(disposed_count.get(), N);
 }
 
 #[tokio::test]
 async fn fiber_provision_realm_counting_across_isolated_realms() {
   let root = Context::new();
-  let realm_b_holder: Arc<Mutex<Option<Context>>> = Arc::new(Mutex::new(None));
-  let realm_b_set = Arc::clone(&realm_b_holder);
+  let realm_b_holder = Slot::new();
+  let realm_b_set = realm_b_holder.clone();
 
-  let comp = Component::with_config_async::<(), _>(move |ctx, _| {
-    let realm_b_set = Arc::clone(&realm_b_set);
-    Box::pin(async move {
-      let realm_b = ctx.isolate::<AlphaService>(None);
-      *realm_b_set.lock().unwrap() = Some(realm_b.clone());
+  let fiber = mount(
+    &root,
+    Component::new_async(move |ctx| {
+      let realm_b_set = realm_b_set.clone();
+      async move {
+        let realm_b = ctx.isolate::<AlphaService>(None);
+        realm_b_set.set(realm_b.clone());
 
-      let d_alpha_root = ctx.provide(Arc::new(AlphaService(1)))?;
-      let _d_beta_root = ctx.provide(Arc::new(BetaService(10)))?;
-      let _d_alpha_b = realm_b.provide(Arc::new(AlphaService(2)))?;
+        let d_alpha_root = ctx.provide(Arc::new(AlphaService(1)))?;
+        let _d_beta_root = ctx.provide(Arc::new(BetaService(10)))?;
+        let _d_alpha_b = realm_b.provide(Arc::new(AlphaService(2)))?;
 
-      assert_eq!(ctx.service::<AlphaService>().unwrap().0, 1);
-      assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
-      assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
+        assert_eq!(ctx.service::<AlphaService>().unwrap().0, 1);
+        assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
+        assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
 
-      d_alpha_root.dispose().await?;
-      assert!(ctx.service::<AlphaService>().is_err());
-      assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
-      assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
-
-      Ok(EffectOutput::None)
+        d_alpha_root.dispose().await?;
+        assert!(ctx.service::<AlphaService>().is_err());
+        assert_eq!(ctx.service::<BetaService>().unwrap().0, 10);
+        assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
+        Ok(EffectOutput::None)
+      }
     })
-  })
-  .with_name("MultiRealmProvider");
+    .with_name("MultiRealmProvider"),
+  )
+  .await;
 
-  let fiber = root.use_component(comp).unwrap();
-  fiber.await_active().await.unwrap();
-  let realm_b = realm_b_holder.lock().unwrap().clone().unwrap();
-
+  let realm_b = realm_b_holder.take().unwrap();
   assert!(root.service::<AlphaService>().is_err());
   assert_eq!(root.service::<BetaService>().unwrap().0, 10);
   assert_eq!(realm_b.service::<AlphaService>().unwrap().0, 2);
@@ -585,13 +554,10 @@ async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
   let root = Context::new();
   let comp = noop_component("OrderedComp");
 
-  let f1 = root.use_component(comp.clone()).unwrap();
-  let f2 = root.use_component(comp.clone()).unwrap();
-  let f3 = root.use_component(comp.clone()).unwrap();
-  let f4 = root.use_component(comp.clone()).unwrap();
-  for f in [&f1, &f2, &f3, &f4] {
-    f.await_active().await.unwrap();
-  }
+  let f1 = mount(&root, comp.clone()).await;
+  let f2 = mount(&root, comp.clone()).await;
+  let f3 = mount(&root, comp.clone()).await;
+  let f4 = mount(&root, comp.clone()).await;
 
   let rt = root.components().get(&comp).expect("runtime present");
   let ids = |rt: &cordis_core::ComponentRuntime| -> Vec<u64> { rt.fibers().into_iter().map(|f| f.id()).collect() };
@@ -603,8 +569,7 @@ async fn component_runtime_fibers_preserve_insertion_order_through_removals() {
   f1.dispose().await.unwrap();
   assert_eq!(ids(&rt), vec![f3.id(), f4.id()]);
 
-  let f5 = root.use_component(comp.clone()).unwrap();
-  f5.await_active().await.unwrap();
+  let f5 = mount(&root, comp.clone()).await;
   assert_eq!(ids(&rt), vec![f3.id(), f4.id(), f5.id()]);
 
   f4.dispose().await.unwrap();
@@ -627,32 +592,27 @@ mod lru_cache {
   fn insert_get_mru_promotion_and_eviction_order() {
     let mut cache = LruCache::with_capacity(3);
     assert!(cache.is_empty());
-    assert_eq!(cache.len(), 0);
-    assert_eq!(cache.slab_len(), 0);
+    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
     assert_eq!(cache.get(&"missing"), None);
 
     assert_eq!(cache.insert("a", 1), None);
     assert_eq!(cache.insert("b", 2), None);
     assert_eq!(cache.insert("c", 3), None);
     assert!(!cache.is_empty());
-    assert_eq!(cache.len(), 3);
-    assert_eq!(cache.slab_len(), 3);
+    assert_eq!((cache.len(), cache.slab_len()), (3, 3));
 
     // Misses must not disturb LRU order (a -> b -> c).
     assert_eq!(cache.get(&"absent"), None);
-
     // Accessing "a" promotes it to MRU; order becomes b -> c -> a.
     assert_eq!(cache.get(&"a"), Some(&1));
 
     // Inserting "d" evicts LRU ("b"); order becomes c -> a -> d.
     assert_eq!(cache.insert("d", 4), Some(2));
-    assert_eq!(cache.len(), 3);
-    assert_eq!(cache.slab_len(), 3);
+    assert_eq!((cache.len(), cache.slab_len()), (3, 3));
     assert_eq!(cache.get(&"b"), None);
 
     // Accessing "c" via get_mut mutates in place and promotes to MRU; order becomes a -> d -> c.
-    let c_val = cache.get_mut(&"c").expect("c should be present");
-    *c_val = 30;
+    *cache.get_mut(&"c").expect("c should be present") = 30;
     assert_eq!(cache.get_mut(&"missing"), None);
 
     // Inserting "e" evicts "a"; order becomes d -> c -> e.
@@ -672,8 +632,7 @@ mod lru_cache {
 
     // Updating "a" replaces its value and promotes it ahead of "b" without eviction.
     assert_eq!(cache.insert("a", 11), Some(10));
-    assert_eq!(cache.len(), 2);
-    assert_eq!(cache.slab_len(), 2);
+    assert_eq!((cache.len(), cache.slab_len()), (2, 2));
 
     // Updating current MRU ("a") again stays valid and keeps "b" as LRU.
     assert_eq!(cache.insert("a", 12), Some(11));
@@ -684,8 +643,7 @@ mod lru_cache {
     assert_eq!(cache.get(&"b"), None);
     assert_eq!(cache.get(&"a"), Some(&12));
     assert_eq!(cache.get(&"c"), Some(&30));
-    assert_eq!(cache.len(), 2);
-    assert_eq!(cache.slab_len(), 2);
+    assert_eq!((cache.len(), cache.slab_len()), (2, 2));
   }
 
   #[test]
@@ -706,46 +664,40 @@ mod lru_cache {
   fn capacity_zero_and_one_edge_cases() {
     let mut zero = LruCache::with_capacity(0);
     assert!(zero.is_empty());
-    assert_eq!(zero.len(), 0);
-    assert_eq!(zero.slab_len(), 0);
+    assert_eq!((zero.len(), zero.slab_len()), (0, 0));
     assert_eq!(zero.insert("a", 1), None);
     assert_eq!(zero.insert("b", 2), None);
     assert_eq!(zero.get(&"a"), None);
     assert_eq!(zero.get_mut(&"a"), None);
     assert_eq!(zero.remove(&"a"), None);
-    assert!(zero.is_empty());
-    assert_eq!(zero.len(), 0);
-    assert_eq!(zero.slab_len(), 0);
-    assert!(zero.drain_all().is_empty());
+    assert!(zero.is_empty() && zero.drain_all().is_empty());
+    assert_eq!((zero.len(), zero.slab_len()), (0, 0));
     zero.clear();
     assert!(zero.is_empty());
 
     let mut one = LruCache::with_capacity(1);
     assert_eq!(one.insert("a", 1), None);
-    assert_eq!(one.len(), 1);
     assert!(!one.is_empty());
+    assert_eq!(one.len(), 1);
     assert_eq!(one.get(&"a"), Some(&1));
 
     // Update-in-place at capacity 1 replaces without evicting anything else.
     assert_eq!(one.insert("a", 2), Some(1));
     assert_eq!(one.get(&"a"), Some(&2));
-    assert_eq!(one.len(), 1);
-    assert_eq!(one.slab_len(), 1);
+    assert_eq!((one.len(), one.slab_len()), (1, 1));
 
     // Distinct key evicts the sole entry.
     assert_eq!(one.insert("b", 3), Some(2));
     assert_eq!(one.get(&"a"), None);
     assert_eq!(one.get(&"b"), Some(&3));
-    assert_eq!(one.len(), 1);
-    assert_eq!(one.slab_len(), 1);
+    assert_eq!((one.len(), one.slab_len()), (1, 1));
 
     // Removing leaves cache empty and reusable without growing slab.
     assert_eq!(one.remove(&"b"), Some(3));
     assert!(one.is_empty());
     assert_eq!(one.insert("c", 4), None);
     assert_eq!(one.get(&"c"), Some(&4));
-    assert_eq!(one.len(), 1);
-    assert_eq!(one.slab_len(), 1);
+    assert_eq!((one.len(), one.slab_len()), (1, 1));
   }
 
   #[test]
@@ -764,31 +716,28 @@ mod lru_cache {
     assert_eq!(cache.get(&"c"), Some(&3));
 
     // Refill to capacity; "c" must now be LRU and evicted first.
-    assert_eq!(cache.insert("e", 5), None);
-    assert_eq!(cache.insert("f", 6), None);
-    assert_eq!(cache.insert("g", 7), None);
-    assert_eq!(cache.len(), 4);
-    assert_eq!(cache.slab_len(), 4);
+    for (k, v) in [("e", 5), ("f", 6), ("g", 7)] {
+      assert_eq!(cache.insert(k, v), None);
+    }
+    assert_eq!((cache.len(), cache.slab_len()), (4, 4));
     assert_eq!(cache.insert("h", 8), Some(3));
     assert_eq!(cache.get(&"c"), None);
 
     // clear() resets all state and allows reuse.
     cache.clear();
     assert!(cache.is_empty());
-    assert_eq!(cache.len(), 0);
-    assert_eq!(cache.slab_len(), 0);
+    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
     assert_eq!(cache.get(&"e"), None);
     assert_eq!(cache.get(&"h"), None);
 
-    assert_eq!(cache.insert("x", 10), None);
-    assert_eq!(cache.insert("y", 20), None);
-    assert_eq!(cache.insert("z", 30), None);
+    for (k, v) in [("x", 10), ("y", 20), ("z", 30)] {
+      assert_eq!(cache.insert(k, v), None);
+    }
     let mut drained = cache.drain_all();
     drained.sort_unstable();
     assert_eq!(drained, vec![10, 20, 30]);
     assert!(cache.is_empty());
-    assert_eq!(cache.len(), 0);
-    assert_eq!(cache.slab_len(), 0);
+    assert_eq!((cache.len(), cache.slab_len()), (0, 0));
 
     assert_eq!(cache.insert("after", 99), None);
     assert_eq!(cache.get(&"after"), Some(&99));
@@ -804,16 +753,11 @@ mod lru_cache {
     // Phase 1: Pure sequential churn verifies exact FIFO eviction order and O(1) slot reuse.
     for i in 0..TOTAL {
       let evicted = cache.insert(i, i * 3);
-      if i < CAP {
-        assert_eq!(evicted, None);
-      } else {
-        assert_eq!(evicted, Some((i - CAP) * 3));
-      }
+      assert_eq!(evicted, (i >= CAP).then(|| (i - CAP) * 3));
       assert_eq!(cache.len(), (i + 1).min(CAP));
       assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
     }
-    assert_eq!(cache.len(), CAP);
-    assert_eq!(cache.slab_len(), CAP);
+    assert_eq!((cache.len(), cache.slab_len()), (CAP, CAP));
     for i in (TOTAL - CAP)..TOTAL {
       assert_eq!(cache.get(&i), Some(&(i * 3)));
     }
@@ -825,7 +769,6 @@ mod lru_cache {
     cache.clear();
     assert_eq!(cache.insert(usize::MAX, 777), None);
     for i in 0..TOTAL {
-      // Periodically touch the hot key so it is never evicted.
       if i % (CAP / 2) == 0 {
         assert_eq!(cache.get(&usize::MAX), Some(&777));
       }
@@ -840,8 +783,7 @@ mod lru_cache {
       assert!(cache.slab_len() <= CAP, "slab grew beyond capacity {CAP}: {}", cache.slab_len());
     }
     assert_eq!(cache.get(&usize::MAX), Some(&777));
-    assert!(cache.len() <= CAP);
-    assert!(cache.slab_len() <= CAP);
+    assert!(cache.len() <= CAP && cache.slab_len() <= CAP);
   }
 }
 
@@ -862,36 +804,20 @@ fn now_epoch_ms_returns_positive_timestamp_on_native() {
 fn abort_signal_trigger_isolates_panicking_listeners_and_runs_remaining() {
   let controller = AbortController::new();
   let signal = controller.signal();
-
-  let observed = Arc::new(Mutex::new(Vec::<(usize, String)>::new()));
+  let observed = EventLog::<(usize, String)>::new();
 
   // Mix panicking and non-panicking listeners across both on_abort and on_abort_with_reason_scoped.
   signal.on_abort(|| panic!("first abort listener panic"));
+  let obs1 = observed.clone();
+  signal.on_abort_with_reason_scoped(move |r| obs1.push((1, r.to_owned()))).detach();
+  signal.on_abort_with_reason_scoped(|_| panic!("middle reason listener panic")).detach();
+  let obs2 = observed.clone();
+  signal.on_abort_with_reason_scoped(move |r| obs2.push((2, r.to_owned()))).detach();
 
-  let obs1 = Arc::clone(&observed);
-  signal
-    .on_abort_with_reason_scoped(move |r| {
-      obs1.lock().unwrap().push((1, r.to_owned()));
-    })
-    .detach();
-
-  signal
-    .on_abort_with_reason_scoped(|_| {
-      panic!("middle reason listener panic");
-    })
-    .detach();
-
-  let obs2 = Arc::clone(&observed);
-  signal
-    .on_abort_with_reason_scoped(move |r| {
-      obs2.lock().unwrap().push((2, r.to_owned()));
-    })
-    .detach();
-
-  let plain_ran = Arc::new(AtomicUsize::new(0));
-  let plain_ran_c = Arc::clone(&plain_ran);
+  let plain_ran = Counter::new();
+  let plain_c = plain_ran.clone();
   signal.on_abort(move || {
-    plain_ran_c.fetch_add(1, Ordering::SeqCst);
+    plain_c.inc();
   });
 
   assert_eq!(signal.listener_count(), 5);
@@ -900,81 +826,66 @@ fn abort_signal_trigger_isolates_panicking_listeners_and_runs_remaining() {
   assert!(signal.is_aborted());
   assert_eq!(signal.reason().as_deref(), Some("fatal-stop"));
   assert_eq!(signal.listener_count(), 0);
-  assert_eq!(plain_ran.load(Ordering::SeqCst), 1);
+  assert_eq!(plain_ran.get(), 1);
 
-  let mut entries = observed.lock().unwrap().clone();
+  let mut entries = observed.snapshot();
   entries.sort_by_key(|(id, _)| *id);
   assert_eq!(entries, vec![(1, "fatal-stop".to_owned()), (2, "fatal-stop".to_owned())]);
 
   // Also verify default abort() isolates panicking listeners and delivers "aborted".
   let ctrl2 = AbortController::new();
   let sig2 = ctrl2.signal();
-  let seen = Arc::new(Mutex::new(None::<String>));
-  let seen_c = Arc::clone(&seen);
+  let seen = Slot::new();
+  let seen_c = seen.clone();
   sig2.on_abort(|| panic!("default abort panic"));
-  sig2
-    .on_abort_with_reason_scoped(move |r| {
-      *seen_c.lock().unwrap() = Some(r.to_owned());
-    })
-    .detach();
+  sig2.on_abort_with_reason_scoped(move |r| seen_c.set(r.to_owned())).detach();
   ctrl2.abort();
   assert!(sig2.is_aborted());
   assert_eq!(sig2.reason(), None);
   assert_eq!(sig2.listener_count(), 0);
-  assert_eq!(seen.lock().unwrap().as_deref(), Some("aborted"));
+  assert_eq!(seen.get().as_deref(), Some("aborted"));
 }
 
 #[test]
 fn abort_signal_trigger_handles_reentrant_abort_registration_and_unsubscribe() {
   let controller = AbortController::new();
   let signal = controller.signal();
-
-  let log = Arc::new(Mutex::new(Vec::<(&'static str, String)>::new()));
-  let outer_calls = Arc::new(AtomicUsize::new(0));
+  let log = EventLog::<(&'static str, String)>::new();
+  let outer_calls = Counter::new();
 
   // Listener A: re-entrantly triggers abort_with_reason and abort while draining.
-  let ctrl_a = controller.clone();
-  let log_a = Arc::clone(&log);
-  let calls_a = Arc::clone(&outer_calls);
+  let (ctrl_a, log_a, calls_a) = (controller.clone(), log.clone(), outer_calls.clone());
   signal
     .on_abort_with_reason_scoped(move |r| {
-      calls_a.fetch_add(1, Ordering::SeqCst);
-      log_a.lock().unwrap().push(("reentrant-trigger", r.to_owned()));
+      calls_a.inc();
+      log_a.push(("reentrant-trigger", r.to_owned()));
       ctrl_a.abort_with_reason("reentrant-override");
       ctrl_a.abort();
     })
     .detach();
 
   // Listener B: registers additional listeners while draining (must run immediately with outer reason and not deadlock).
-  let sig_b = signal.clone();
-  let log_b = Arc::clone(&log);
-  let calls_b = Arc::clone(&outer_calls);
+  let (sig_b, log_b, calls_b) = (signal.clone(), log.clone(), outer_calls.clone());
   signal
     .on_abort_with_reason_scoped(move |r| {
-      calls_b.fetch_add(1, Ordering::SeqCst);
-      log_b.lock().unwrap().push(("register-during-drain", r.to_owned()));
-      let log_nested_reason = Arc::clone(&log_b);
-      let sub = sig_b.on_abort_with_reason_scoped(move |nested_r| {
-        log_nested_reason.lock().unwrap().push(("nested-reason", nested_r.to_owned()));
-      });
-      drop(sub);
-      let log_nested_plain = Arc::clone(&log_b);
-      sig_b.on_abort(move || {
-        log_nested_plain.lock().unwrap().push(("nested-plain", "ok".to_owned()));
-      });
+      calls_b.inc();
+      log_b.push(("register-during-drain", r.to_owned()));
+      let log_nested_reason = log_b.clone();
+      drop(sig_b.on_abort_with_reason_scoped(move |nr| log_nested_reason.push(("nested-reason", nr.to_owned()))));
+      let log_nested_plain = log_b.clone();
+      sig_b.on_abort(move || log_nested_plain.push(("nested-plain", "ok".to_owned())));
     })
     .detach();
 
   // Listener C: drops another AbortSubscription while draining (must not deadlock).
-  let sibling_sub = Arc::new(Mutex::new(Some(signal.on_abort_scoped(|| {}))));
-  let sibling_sub_c = Arc::clone(&sibling_sub);
-  let log_c = Arc::clone(&log);
-  let calls_c = Arc::clone(&outer_calls);
+  let sibling_sub = Slot::new();
+  sibling_sub.set(signal.on_abort_scoped(|| {}));
+  let (log_c, calls_c) = (log.clone(), outer_calls.clone());
   signal
     .on_abort_with_reason_scoped(move |r| {
-      calls_c.fetch_add(1, Ordering::SeqCst);
-      drop(sibling_sub_c.lock().unwrap().take());
-      log_c.lock().unwrap().push(("drop-sibling-sub", r.to_owned()));
+      calls_c.inc();
+      drop(sibling_sub.take());
+      log_c.push(("drop-sibling-sub", r.to_owned()));
     })
     .detach();
 
@@ -984,9 +895,9 @@ fn abort_signal_trigger_handles_reentrant_abort_registration_and_unsubscribe() {
   assert!(signal.is_aborted());
   assert_eq!(signal.reason().as_deref(), Some("outer-reason"));
   assert_eq!(signal.listener_count(), 0);
-  assert_eq!(outer_calls.load(Ordering::SeqCst), 3);
+  assert_eq!(outer_calls.get(), 3);
 
-  let mut entries = log.lock().unwrap().clone();
+  let mut entries = log.snapshot();
   entries.sort();
   assert_eq!(
     entries,
