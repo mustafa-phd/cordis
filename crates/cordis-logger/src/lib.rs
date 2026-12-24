@@ -783,9 +783,12 @@ fn encode_record_into(format: OutputFormat, msg: &Message, buf: &mut Vec<u8>) ->
     }
     #[cfg(feature = "json")]
     OutputFormat::Json => {
-      if serde_json::to_writer(&mut *buf, msg).is_err() {
+      if msg.args.iter().chain(msg.bindings.values()).any(|v| matches!(v, LogValue::Float(f) if !f.is_finite())) {
+        return Err("cannot serialize non-finite float to JSON".to_owned());
+      }
+      if let Err(err) = serde_json::to_writer(&mut *buf, msg) {
         buf.clear();
-        buf.extend_from_slice(b"{}");
+        return Err(err.to_string());
       }
       buf.push(b'\n');
       Ok(())
