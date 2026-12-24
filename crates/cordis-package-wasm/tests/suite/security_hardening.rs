@@ -4,7 +4,7 @@ use cordis_integrity::{ML_DSA_65_SEED_LEN, MlDsa65Keypair, blake3_hash};
 use cordis_package_wasm::signature::sign_manifest_ml_dsa_65_signature;
 use cordis_package_wasm::{
   WasmConfigEntry, WasmConfigFieldType, WasmConfigSchema, WasmConfigValue, WasmHostError, WasmLifecycleStage, WasmPluginConfig, WasmPluginLoader, WasmPluginManifest, WasmPluginObserver,
-  WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, WasmWasiPolicy, decode_postcard, read_regular_file_bounded_io, sha256_bytes, sha256_hex,
+  WasmResourceLimits, WasmSignatureEnvelope, WasmTrustPolicy, WasmTrustStore, WasmWasiPolicy, decode_postcard, read_regular_file_bounded_io,
 };
 use cordis_spec::ConfigValue;
 use std::sync::Arc;
@@ -396,62 +396,62 @@ async fn c1_config_schema_fails_closed_on_undecodable_postcard_bytes() {
 }
 
 // ---------------------------------------------------------------------------
-// C2: into_component_with_manifest enforces expected_sha256 (fresh & cached)
+// C2: into_component_with_manifest enforces expected_blake3 (fresh & cached)
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn c2_into_component_with_manifest_enforces_expected_sha256_including_cached_plugins() {
+async fn c2_into_component_with_manifest_enforces_expected_blake3_including_cached_plugins() {
   let loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
-  let wasm = common::build_static_plugin_wasm(b"init", b"sha256-ok");
-  let expected_sha256_bytes = sha256_bytes(&wasm);
-  let expected_sha256 = sha256_hex(&wasm);
-  let wrong_sha256 = "0".repeat(64);
+  let wasm = common::build_static_plugin_wasm(b"init", b"blake3-ok");
+  let expected_digest = blake3_hash(&wasm);
+  let expected_blake3 = expected_digest.to_hex();
+  let wrong_blake3 = "0".repeat(64);
 
-  // Compile once (cache miss) and again (LRU cache hit) to verify both paths carry sha256.
-  let compiled_fresh = loader.compile_bytes_async("sha256-plugin", wasm.clone()).await.unwrap();
-  let compiled_cached = loader.compile_bytes_async("sha256-plugin", wasm).await.unwrap();
+  // Compile once (cache miss) and again (LRU cache hit) to verify both paths carry digest.
+  let compiled_fresh = loader.compile_bytes_async("blake3-plugin", wasm.clone()).await.unwrap();
+  let compiled_cached = loader.compile_bytes_async("blake3-plugin", wasm).await.unwrap();
   assert_eq!(loader.compile_count(), 1, "second compile must hit the LRU component cache");
   assert!(compiled_cached.same_pre(&compiled_fresh));
-  assert_eq!(compiled_fresh.sha256(), expected_sha256_bytes);
-  assert_eq!(compiled_cached.sha256(), expected_sha256_bytes);
+  assert_eq!(compiled_fresh.digest(), expected_digest);
+  assert_eq!(compiled_cached.digest(), expected_digest);
 
   for (label, compiled) in [("fresh", compiled_fresh), ("cached", compiled_cached)] {
-    // 1. Mismatched expected_sha256 fails with IntegrityMismatch and records wasm.rejected.
-    let mismatch_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(wrong_sha256.clone());
+    // 1. Mismatched expected_blake3 fails with DigestMismatch and records wasm.rejected.
+    let mismatch_manifest = WasmPluginManifest::new("blake3-plugin").with_expected_blake3(wrong_blake3.clone());
     let ledger_before = loader.ledger_len();
-    let err = loader.into_component_with_manifest(compiled.clone(), &mismatch_manifest, None).err().unwrap_or_else(|| panic!("{label}: mismatched expected_sha256 must fail"));
+    let err = loader.into_component_with_manifest(compiled.clone(), &mismatch_manifest, None).err().unwrap_or_else(|| panic!("{label}: mismatched expected_blake3 must fail"));
     match err {
-      WasmHostError::IntegrityMismatch { plugin_name, reason } => {
-        assert_eq!(plugin_name, "sha256-plugin");
-        assert!(reason.contains("sha256 mismatch"), "unexpected mismatch reason: {reason}");
+      WasmHostError::DigestMismatch { expected, actual } => {
+        assert_eq!(expected, cordis_integrity::Blake3Hash::ZERO);
+        assert_eq!(actual, expected_digest);
       }
-      other => panic!("{label}: expected IntegrityMismatch, got {other:?}"),
+      other => panic!("{label}: expected DigestMismatch, got {other:?}"),
     }
     assert_eq!(loader.ledger_len(), ledger_before + 1);
     assert_eq!(loader.ledger_snapshot().iter().next_back().unwrap().kind, "wasm.rejected");
     assert!(loader.verify_ledger().is_ok());
 
-    // 2. Malformed expected_sha256 fails with InvalidManifest (preserving parse_sha256_hex semantics).
-    for bad_hex in ["not-hex", "sha256:zzzz", "deadbeef"] {
-      let malformed_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(bad_hex);
-      let err = loader.into_component_with_manifest(compiled.clone(), &malformed_manifest, None).err().unwrap_or_else(|| panic!("{label}: malformed expected_sha256 {bad_hex:?} must fail"));
+    // 2. Malformed expected_blake3 fails with InvalidManifest (preserving parse_blake3_hex semantics).
+    for bad_hex in ["not-hex", "blake3:zzzz", "deadbeef"] {
+      let malformed_manifest = WasmPluginManifest::new("blake3-plugin").with_expected_blake3(bad_hex);
+      let err = loader.into_component_with_manifest(compiled.clone(), &malformed_manifest, None).err().unwrap_or_else(|| panic!("{label}: malformed expected_blake3 {bad_hex:?} must fail"));
       match err {
         WasmHostError::InvalidManifest(msg) => {
-          assert!(msg.contains("invalid expected_sha256"), "unexpected error message for {bad_hex:?}: {msg}");
+          assert!(msg.contains("invalid expected_blake3"), "unexpected error message for {bad_hex:?}: {msg}");
         }
         other => panic!("{label}: expected InvalidManifest for {bad_hex:?}, got {other:?}"),
       }
     }
 
-    // 3. Matching expected_sha256 (plain, uppercase, and sha256:-prefixed) succeeds and runs.
+    // 3. Matching expected_blake3 (plain, uppercase, and blake3:-prefixed) succeeds and runs.
     let ctx = Context::new();
-    for matching_hex in [expected_sha256.clone(), expected_sha256.to_uppercase(), format!("sha256:{expected_sha256}")] {
-      let ok_manifest = WasmPluginManifest::new("sha256-plugin").with_expected_sha256(matching_hex);
+    for matching_hex in [expected_blake3.clone(), expected_blake3.to_uppercase(), format!("blake3:{expected_blake3}")] {
+      let ok_manifest = WasmPluginManifest::new("blake3-plugin").with_expected_blake3(matching_hex);
       let obs = WasmPluginObserver::new();
       let comp = loader.into_component_with_manifest(compiled.clone(), &ok_manifest, Some(obs.clone())).unwrap();
       let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
       assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-      assert_eq!(obs.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"sha256-ok");
+      assert_eq!(obs.latest_handle().unwrap().call_service_bytes("s", "m", &[]).await.unwrap(), b"blake3-ok");
       fiber.dispose().await.unwrap();
     }
   }

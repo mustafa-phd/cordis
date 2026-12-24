@@ -62,7 +62,7 @@ pub mod host {
 pub mod loader {
   pub use crate::runtime::{
     CompiledWasmPlugin, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth, WasmPluginLoader,
-    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, sha256_bytes, sha256_hex, validate_fs_root, validate_wasm_component_header,
+    WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSignatureVerifier, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]
@@ -1251,7 +1251,6 @@ pub mod manifest {
     pub limits: Option<WasmManifestLimits>,
     pub wasi: Option<WasmWasiPolicy>,
     pub config_schema: Option<WasmConfigSchema>,
-    pub expected_sha256: Option<String>,
     pub expected_blake3: Option<String>,
     pub signature: Option<WasmManifestSignature>,
   }
@@ -1274,7 +1273,6 @@ pub mod manifest {
       with_limits(l: WasmManifestLimits) => limits = Some(l);
       with_wasi(w: WasmWasiPolicy) => wasi = Some(w);
       with_config_schema(s: WasmConfigSchema) => config_schema = Some(s);
-      with_expected_sha256(s: impl Into<String>) => expected_sha256 = Some(s.into());
       with_expected_blake3(s: impl Into<String>) => expected_blake3 = Some(s.into());
       with_signature(s: WasmManifestSignature) => signature = Some(s);
     }
@@ -1323,9 +1321,6 @@ pub mod manifest {
       if let Some(ref s) = self.config_schema {
         s.validate()?;
       }
-      if let Some(ref h) = self.expected_sha256 {
-        parse_sha256_hex(h)?;
-      }
       if let Some(ref h) = self.expected_blake3 {
         parse_blake3_hex(h)?;
       }
@@ -1339,13 +1334,6 @@ pub mod manifest {
   pub fn parse_blake3_hex(hex: &str) -> Result<cordis_integrity::Blake3Hash, WasmHostError> {
     let t = hex.trim();
     cordis_integrity::Blake3Hash::from_hex(t.strip_prefix("blake3:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_blake3: {e}")))
-  }
-  pub fn parse_sha256_hex(hex: &str) -> Result<[u8; 32], WasmHostError> {
-    let t = hex.trim();
-    cordis_integrity::codec::decode_hex_array::<32>(t.strip_prefix("sha256:").unwrap_or(t)).map_err(|e| inv(format!("invalid expected_sha256: {e}")))
-  }
-  pub fn format_sha256_hex(digest: &[u8; 32]) -> String {
-    cordis_integrity::codec::encode_hex_lower(digest)
   }
   pub fn decode_hex_bytes(hex: &str) -> Result<Vec<u8>, WasmHostError> {
     let t = hex.trim();

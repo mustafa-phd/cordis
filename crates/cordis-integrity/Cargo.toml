@@ -1,6 +1,6 @@
 [package]
 name = "cordis-integrity"
-description = "BLAKE3 & SHA-256 hashing, post-quantum ML-DSA-65 signing, revocation-aware TrustStore, bounded postcard codec, and tamper-evident audit ledger for Cordis"
+description = "BLAKE3 hashing, post-quantum ML-DSA-65 signing, revocation-aware TrustStore, bounded postcard codec, and tamper-evident audit ledger for Cordis"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,7 +10,7 @@ repository.workspace = true
 [features]
 default = ["std", "hash"]
 std = []
-hash = ["dep:blake3", "dep:sha2"]
+hash = ["dep:blake3"]
 pqc = ["std", "hash", "dep:fips204", "dep:zeroize"]
 ledger = ["std", "hash"]
 
@@ -19,7 +19,6 @@ blake3 = { workspace = true, optional = true }
 fips204 = { workspace = true, optional = true }
 postcard = { workspace = true }
 serde = { workspace = true }
-sha2 = { workspace = true, optional = true }
 zeroize = { version = "1.9", default-features = false, features = ["alloc", "serde"], optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

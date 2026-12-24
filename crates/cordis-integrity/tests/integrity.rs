@@ -135,25 +135,6 @@ fn ledger_detects_tampering() {
   assert!(matches!(IntegrityLedger::from_postcard_verified(&wire), Err(IntegrityError::SequenceMismatch { index: 2, expected: 2, actual: 99 })));
 }
 
-#[cfg(feature = "hash")]
-#[test]
-fn sha256_fips_180_4_vectors_and_padding_boundaries() {
-  assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
-  assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
-  assert_eq!(sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"), "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1");
-  // 55 bytes: single-block padding boundary (55 + 1 + 8 == 64)
-  assert_eq!(sha256_hex(&[b'a'; 55]), "9f4390f8d30c2dd92ec9f095b65e2b9ae9b0a925a5258e241c9f1e910f734318");
-  // 56 bytes: two-block padding boundary (56 + 1 + 8 > 64)
-  assert_eq!(sha256_hex(&[b'a'; 56]), "b35439a4ac6f0948b6d6f9e3c6af0f5f590ce20f1bde7090ef7970686ec6738a");
-  // 64 bytes: exact one-block multiple
-  assert_eq!(sha256_hex(&[b'a'; 64]), "ffe054fe7ae0cb6dc65c3af9b61d5209f439851db43d0ba5997337df154668eb");
-  // 128 bytes: exact two-block multiple
-  assert_eq!(sha256_hex(&[b'a'; 128]), "6836cf13bac400e9105071cd6af47084dfacad4e5e302c94bfed24e013afb73e");
-  let bytes = sha256_bytes(b"abc");
-  assert_eq!(bytes[0], 0xba);
-  assert_eq!(bytes[31], 0xad);
-}
-
 #[cfg(all(feature = "ledger", feature = "pqc"))]
 #[test]
 fn ledger_checkpoint_sign_verify_roundtrip_and_attack_rejection() {
