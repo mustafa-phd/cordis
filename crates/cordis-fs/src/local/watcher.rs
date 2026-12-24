@@ -1,0 +1,248 @@
+use super::{
+  confinement::ConfinedRoot,
+  io_util::{Op, classify_io, io_err},
+  ops::stat_sync,
+};
+use crate::{CompiledWatchFilter, EntryType, FsError, FsErrorCode, FsPermissionSet, FsPolicy, FsResult, WatchDisposer, WatchEvent, WatchEventKind, Watcher, error::fserr, is_temporary_file};
+use cordis_core::lock::lock;
+use notify::{
+  Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher,
+  event::{ModifyKind as MK, RemoveKind as RK, RenameMode as RM},
+};
+use std::{
+  borrow::Cow,
+  collections::HashMap,
+  ffi::{OsStr, OsString},
+  path::{Path, PathBuf},
+  sync::{
+    Arc, Mutex, Weak,
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, RecvTimeoutError, TryRecvError, TrySendError},
+  },
+  time::{Duration, Instant},
+};
+use url::Url;
+
+const MAX_DEBOUNCE_PENDING: usize = 16_384;
+
+fn path_url(p: &Path, is_dir: bool) -> Result<Url, ()> {
+  if is_dir { Url::from_directory_path(p) } else { Url::from_file_path(p) }
+}
+fn permits(pol: Option<&FsPolicy>, path: &Path, is_dir: bool) -> bool {
+  pol.is_none_or(|p| path_url(path, is_dir).is_ok_and(|u| p.permits(&u, FsPermissionSet::WATCH)))
+}
+pub fn map_event_kind(kind: &EventKind) -> Option<WatchEventKind> {
+  match kind {
+    EventKind::Create(_) => Some(WatchEventKind::Create),
+    EventKind::Modify(_) => Some(WatchEventKind::Modify),
+    EventKind::Remove(_) => Some(WatchEventKind::Remove),
+    EventKind::Any => Some(WatchEventKind::Any),
+    _ => None,
+  }
+}
+pub fn classify_event_kind(kind: &EventKind, exists: bool, is_dir: bool, was_dir: bool) -> Option<WatchEventKind> {
+  let base = map_event_kind(kind)?;
+  let is_rem = matches!(kind, EventKind::Remove(RK::Folder | RK::Any) | EventKind::Modify(MK::Name(RM::From))) || (matches!(kind, EventKind::Modify(MK::Name(RM::Any | RM::Both))) && !exists);
+  if is_rem && (matches!(kind, EventKind::Remove(RK::Folder)) || was_dir) {
+    return Some(WatchEventKind::RemoveDir);
+  }
+  if exists && is_dir && matches!(kind, EventKind::Modify(MK::Name(RM::To | RM::Both | RM::Any))) {
+    return Some(WatchEventKind::CreateDir);
+  }
+  match base {
+    WatchEventKind::Create if is_dir => Some(WatchEventKind::CreateDir),
+    WatchEventKind::Modify | WatchEventKind::Any if is_dir => None,
+    k => Some(k),
+  }
+}
+pub fn merge_event_kind(prev: WatchEventKind, next: WatchEventKind) -> WatchEventKind {
+  use WatchEventKind as K;
+  match (prev, next) {
+    (_, K::Remove) => K::Remove,
+    (_, K::RemoveDir) => K::RemoveDir,
+    (_, K::CreateDir) => K::CreateDir,
+    (K::Remove | K::RemoveDir | K::CreateDir, K::Modify | K::Any) => prev,
+    (K::Create, K::Create | K::Modify | K::Any) => K::Create,
+    (K::Any, o) => o,
+    (_, K::Create) => K::Create,
+    (_, K::Modify | K::Any) => K::Modify,
+  }
+}
+fn notify_err(err: notify::Error, url: &Url) -> FsError {
+  let code = match &err.kind {
+    notify::ErrorKind::PathNotFound => FsErrorCode::NotFound,
+    notify::ErrorKind::MaxFilesWatch => FsErrorCode::Busy,
+    notify::ErrorKind::Io(e) => classify_io(e, Op::Other),
+    _ => FsErrorCode::Unknown,
+  };
+  fserr(code, url, err.to_string()).with_cause(err)
+}
+fn emit_one(w: &Watcher, p: &Path, kind: WatchEventKind) {
+  if let Ok(url) = path_url(p, kind.is_dir()).or_else(|_| Url::from_file_path(p)) {
+    w.emit_event(WatchEvent { url, kind });
+  }
+}
+fn canon_ev(p: &Path) -> PathBuf {
+  std::fs::canonicalize(p).unwrap_or_else(|_| p.parent().and_then(|par| std::fs::canonicalize(par).ok()).zip(p.file_name()).map_or_else(|| p.to_path_buf(), |(par, n)| par.join(n)))
+}
+
+enum Msg {
+  Ev(notify::Result<Event>),
+  Stop,
+}
+struct Worker {
+  root: PathBuf,
+  is_file: bool,
+  target_file: Option<OsString>,
+  filter: Option<CompiledWatchFilter>,
+  conf: Option<ConfinedRoot>,
+  debounce: Duration,
+  pending: HashMap<PathBuf, (WatchEventKind, Instant)>,
+  nw: Arc<Mutex<Option<RecommendedWatcher>>>,
+  weak: Weak<Watcher>,
+  stop: Arc<AtomicBool>,
+}
+impl Worker {
+  fn alive(&self) -> Option<Arc<Watcher>> {
+    self.weak.upgrade().filter(|w| !w.is_closed())
+  }
+  fn filter_ok(&self, cand: &Path, is_dir: bool) -> bool {
+    self.is_file
+      || self.filter.as_ref().is_none_or(|f| {
+        cand.strip_prefix(&self.root).ok().and_then(|r| r.to_str()).is_some_and(|s| {
+          let rel: Cow<'_, str> = if cfg!(windows) && s.contains('\\') { Cow::Owned(s.replace('\\', "/")) } else { Cow::Borrowed(s) };
+          !rel.is_empty() && f.matches(&rel, is_dir)
+        })
+      })
+  }
+  fn push(&mut self, w: &Watcher, path: PathBuf, kind: WatchEventKind, now: Instant) {
+    if self.debounce.is_zero() || (self.pending.len() >= MAX_DEBOUNCE_PENDING && !self.pending.contains_key(&path)) {
+      emit_one(w, &path, kind);
+    } else {
+      let due = now + self.debounce;
+      self.pending.entry(path).and_modify(|(pk, pd)| (*pk, *pd) = (merge_event_kind(*pk, kind), due)).or_insert((kind, due));
+    }
+  }
+  fn handle(&mut self, res: notify::Result<Event>) -> bool {
+    let Some(w) = self.alive() else { return false };
+    let ev = match res {
+      Ok(ev) => ev,
+      Err(e) => {
+        w.emit_error(notify_err(e, w.url()));
+        return true;
+      }
+    };
+    if map_event_kind(&ev.kind).is_none() {
+      return true;
+    }
+    let _ = self.conf.as_mut().and_then(|cs| cs.refresh_dir(w.url()).ok());
+    let (pol, now) = (w.policy().map(Arc::as_ref), Instant::now());
+    for (idx, p) in ev.paths.into_iter().enumerate() {
+      if self.stop.load(Ordering::Acquire) {
+        return false;
+      }
+      if (self.is_file && self.target_file.as_deref() != p.file_name()) || (!self.is_file && p.file_name().and_then(OsStr::to_str).is_some_and(is_temporary_file)) {
+        continue;
+      }
+      let meta = self.conf.as_ref().map_or_else(|| std::fs::symlink_metadata(&p).ok().map(|m| (m.is_file(), m.is_dir(), m.file_type().is_symlink())), |cs| cs.symlink_meta(&p, w.url()));
+      if meta.is_some_and(|(f, d, s)| !f && !d && !s) {
+        continue;
+      }
+      let (is_sym, is_rdir) = meta.map_or((false, false), |(_, d, s)| (s, d));
+      let is_dir = is_rdir || (is_sym && self.conf.as_ref().map_or_else(|| std::fs::metadata(&p).is_ok_and(|m| m.is_dir()), |cs| cs.follow_is_dir(&p, w.url())));
+      let is_both_src = idx == 0 && matches!(ev.kind, EventKind::Modify(MK::Name(RM::Both)));
+      let kind = if is_both_src { EventKind::Modify(MK::Name(RM::From)) } else { ev.kind };
+      let classified = classify_event_kind(&kind, meta.is_some(), is_dir, false);
+      let cp = match &self.conf {
+        Some(cs) => cs.resolve_path_buf(&p, w.url(), true).ok(),
+        None => pol.is_some().then(|| canon_ev(&p)),
+      };
+      if (self.conf.is_some() && cp.is_none()) || !permits(pol, cp.as_deref().unwrap_or(&p), is_dir || classified == Some(WatchEventKind::RemoveDir)) {
+        continue;
+      }
+      if let Some(k) = classified
+        && (self.is_file || p.starts_with(&self.root))
+        && self.filter_ok(&p, is_dir || k.is_dir())
+      {
+        self.push(&w, p, k, now);
+      }
+    }
+    true
+  }
+  fn run(mut self, rx: mpsc::Receiver<Msg>, overflow: Arc<AtomicBool>) {
+    'outer: while !self.stop.load(Ordering::Acquire) {
+      if let Some(w) = overflow.swap(false, Ordering::AcqRel).then(|| self.alive()).flatten() {
+        w.emit_event(WatchEvent { url: w.url().clone(), kind: WatchEventKind::Any });
+      }
+      let timeout = self.pending.values().map(|&(_, d)| d).min().map_or(Duration::from_millis(50), |t| t.saturating_duration_since(Instant::now()).min(Duration::from_millis(50)));
+      let mut first = match rx.recv_timeout(timeout) {
+        Ok(Msg::Stop) | Err(RecvTimeoutError::Disconnected) => break,
+        Ok(Msg::Ev(res)) => Some(res),
+        Err(RecvTimeoutError::Timeout) => None,
+      };
+      for _ in 0..256 {
+        let Some(res) = first.take().or_else(|| match rx.try_recv() {
+          Ok(Msg::Ev(r)) => Some(r),
+          Ok(Msg::Stop) | Err(TryRecvError::Disconnected) => (self.stop.store(true, Ordering::Release), None).1,
+          Err(TryRecvError::Empty) => None,
+        }) else {
+          break;
+        };
+        if self.stop.load(Ordering::Acquire) || !self.handle(res) {
+          break 'outer;
+        }
+      }
+      let now = Instant::now();
+      if !self.stop.load(Ordering::Acquire) && !self.pending.is_empty() {
+        let Some(w) = self.alive() else { break };
+        self.pending.retain(|p, &mut (k, due)| {
+          if due <= now {
+            emit_one(&w, p, k);
+            false
+          } else {
+            true
+          }
+        });
+      }
+    }
+    *lock(&self.nw) = None;
+  }
+}
+
+pub fn watch_path(watcher: Arc<Watcher>, filename: PathBuf) -> FsResult<WatchDisposer> {
+  let (u, map_io, map_n) = (watcher.url(), |e| io_err(e, watcher.url(), Op::Other), |e| notify_err(e, watcher.url()));
+  let conf_root = watcher.policy().and_then(|p| p.confinement_root(u, FsPermissionSet::WATCH)).and_then(|u| u.to_file_path().ok());
+  let conf = conf_root.as_ref().map(|rp| ConfinedRoot::open(rp, None, u, Op::Other, false)).transpose()?;
+  let resolved = match conf {
+    Some(ref cs) => cs.resolve_path_buf(&filename, u, false)?,
+    None => filename,
+  };
+  let st = stat_sync(&resolved, conf_root.as_deref(), None, true, false, u)?;
+  let is_file = st.entry_type == EntryType::File;
+  crate::error::ensure(is_file || st.entry_type == EntryType::Directory, || FsError::not_supported(Some(u.clone()), "cannot watch non-regular path"))?;
+  let (base_dir, target_file) =
+    if is_file { (resolved.parent().ok_or_else(|| FsError::invalid_path(Some(u.clone()), "no parent"))?, resolved.file_name().map(OsStr::to_os_string)) } else { (resolved.as_path(), None) };
+  let root = if conf.is_some() { base_dir.to_path_buf() } else { std::fs::canonicalize(base_dir).map_err(map_io)? };
+  let (filter, debounce) = (watcher.options().filter.as_ref().map(CompiledWatchFilter::compile).transpose()?, Duration::from_millis(watcher.options().debounce_ms.unwrap_or(50)));
+  let ((tx, rx), overflow, stop) = (mpsc::sync_channel::<Msg>(4096), Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+  let (ctx, cov, cst) = (tx.clone(), Arc::clone(&overflow), Arc::clone(&stop));
+  let mut nw = RecommendedWatcher::new(
+    move |res| {
+      if !cst.load(Ordering::Acquire) && matches!(ctx.try_send(Msg::Ev(res)), Err(TrySendError::Full(_))) {
+        cov.store(true, Ordering::Release);
+      }
+    },
+    Config::default().with_follow_symlinks(false),
+  )
+  .map_err(map_n)?;
+  nw.watch(&root, if is_file { RecursiveMode::NonRecursive } else { RecursiveMode::Recursive }).map_err(map_n)?;
+  let nw_slot = Arc::new(Mutex::new(Some(nw)));
+  let worker = Worker { root, is_file, target_file, filter, conf, debounce, pending: HashMap::new(), nw: Arc::clone(&nw_slot), weak: Arc::downgrade(&watcher), stop: Arc::clone(&stop) };
+  std::thread::Builder::new().name("cordis-fs-watcher".into()).spawn(move || worker.run(rx, overflow)).map_err(map_io)?;
+  watcher.emit_ready();
+  Ok(Box::new(move || {
+    stop.store(true, Ordering::Release);
+    let _ = tx.try_send(Msg::Stop);
+    *lock(&nw_slot) = None;
+  }))
+}

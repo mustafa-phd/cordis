@@ -1,0 +1,101 @@
+use super::{
+  FsError, FsResult,
+  glob::{as_literal, fg_globstar_prefix, to_fast_glob, validate_pat},
+  path::path_prefix_match,
+};
+use std::sync::Arc;
+pub type FilterPredicate = Arc<dyn Fn(&str, bool) -> bool + Send + Sync>;
+#[derive(Clone)]
+pub enum WatchFilter {
+  Patterns(Vec<String>),
+  Predicate(FilterPredicate),
+}
+impl std::fmt::Debug for WatchFilter {
+  fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    match self {
+      Self::Patterns(p) => f.debug_tuple("Patterns").field(p).finish(),
+      Self::Predicate(_) => f.write_str("Predicate(<fn>)"),
+    }
+  }
+}
+pub enum CompiledWatchFilter {
+  Patterns(FilterPredicate),
+  Predicate(FilterPredicate),
+}
+impl CompiledWatchFilter {
+  pub fn compile(filter: &WatchFilter) -> FsResult<Self> {
+    let WatchFilter::Patterns(entries) = filter else {
+      return Ok(match filter {
+        WatchFilter::Predicate(p) => Self::Predicate(Arc::clone(p)),
+        _ => unreachable!(),
+      });
+    };
+    let mut rules = Vec::with_capacity(entries.len());
+    for entry in entries {
+      let (neg, raw) = entry.strip_prefix('!').map_or((false, entry.as_str()), |r| (true, r));
+      let segs = norm_rel(raw).ok_or_else(|| FsError::invalid_path(None, format!("filter entry {entry:?} leads outside the watched directory")))?;
+      let base: Vec<_> = segs.iter().map_while(|s| as_literal(s, false)).collect();
+      let pat = if base.len() < segs.len() {
+        let joined = segs.join("/");
+        let fg = (!validate_pat(&joined, &joined, false, &mut 0)?).then(|| to_fast_glob(&joined, false)).filter(|fg| fast_glob::validate(fg).is_ok());
+        Some(fg.map(|fg| {
+          let pre = fg_globstar_prefix(&fg);
+          (fg, pre)
+        }))
+      } else {
+        None
+      };
+      rules.push((neg, base.join("/"), pat));
+    }
+    let pred: FilterPredicate = Arc::new(move |path: &str, is_dir: bool| {
+      let best = rules.iter().enumerate().rev().find(|(_, (_, base, pat))| {
+        path_prefix_match(base, path)
+          && match pat {
+            None => true,
+            Some(None) => false,
+            Some(Some((fg, pre))) => matches_upward(fg, *pre, path, base.len()),
+          }
+      });
+      if best.is_some_and(|(_, (neg, _, _))| !*neg) {
+        return true;
+      }
+      if !is_dir {
+        return false;
+      }
+      let min_idx = best.map_or(0, |(i, _)| i + 1);
+      rules[min_idx..].iter().any(|(neg, base, _)| !*neg && (path.is_empty() || path_prefix_match(base, path) || path_prefix_match(path, base)))
+    });
+    Ok(Self::Patterns(pred))
+  }
+  pub fn matches(&self, rel: &str, is_dir: bool) -> bool {
+    match self {
+      Self::Patterns(p) => p(rel, is_dir),
+      Self::Predicate(p) => rel.match_indices('/').all(|(i, _)| p(&rel[..i], true)) && p(rel, is_dir),
+    }
+  }
+}
+fn norm_rel(raw: &str) -> Option<Vec<&str>> {
+  (!raw.starts_with('/')).then_some(())?;
+  raw.split('/').try_fold(Vec::new(), |mut segs, s| {
+    if s == ".." {
+      segs.pop()?;
+    } else if !s.is_empty() && s != "." {
+      segs.push(s);
+    }
+    Some(segs)
+  })
+}
+fn matches_upward(fg: &str, pre: Option<usize>, path: &str, min_len: usize) -> bool {
+  let mut end = path.len();
+  while end >= min_len {
+    let slice = path[..end].trim_start_matches('/');
+    if fast_glob::glob_match(fg, slice) || pre.is_some_and(|k| fast_glob::glob_match(&fg[..k], slice)) {
+      return true;
+    }
+    match path[..end].rfind('/') {
+      Some(pos) if pos > 0 && pos >= min_len => end = pos,
+      _ => break,
+    }
+  }
+  false
+}
