@@ -242,6 +242,9 @@ mod hash_core {
     NotYetValid { key_id: Blake3Hash, not_before: u64, now: u64 },
     Expired { key_id: Blake3Hash, expires_at: u64, now: u64 },
     ClockUnavailable(String),
+    OriginMismatch { expected: String, actual: String },
+    TrustStoreRollback { current_version: u64, update_version: u64 },
+    TrustStoreExpired { version: u64, expires_at: u64, now: u64 },
     Serialization(String),
     SequenceMismatch { index: usize, expected: u64, actual: u64 },
     BrokenLink { index: usize, expected: Blake3Hash, actual: Blake3Hash },
@@ -263,6 +266,11 @@ mod hash_core {
     Self::NotYetValid { key_id, not_before, now } => write!(f, "ML-DSA-65 key {key_id} is not yet valid: not_before {not_before}, now {now}"),
     Self::Expired { key_id, expires_at, now } => write!(f, "ML-DSA-65 key {key_id} is expired: expires_at {expires_at}, now {now}"),
     Self::ClockUnavailable(m) => f.write_str(m),
+    Self::OriginMismatch { expected, actual } => write!(f, "ledger checkpoint origin mismatch: expected {expected:?}, got {actual:?}"),
+    Self::TrustStoreRollback { current_version, update_version } => {
+      write!(f, "trust store update version {update_version} is not greater than current version {current_version}")
+    }
+    Self::TrustStoreExpired { version, expires_at, now } => write!(f, "trust store update version {version} is expired: expires_at {expires_at}, now {now}"),
     Self::Serialization(m) => write!(f, "integrity postcard serialization error: {m}"),
     Self::SequenceMismatch { index, expected, actual } => write!(f, "ledger sequence mismatch at entry {index}: expected {expected}, got {actual}"),
     Self::BrokenLink { index, expected, actual } => write!(f, "broken ledger hash link at entry {index}: expected prev_hash {expected}, got {actual}"),
@@ -1077,32 +1085,77 @@ pub mod ledger {
 
   #[cfg(feature = "pqc")]
   mod checkpoint {
+    use std::fmt;
     use std::path::{Path, PathBuf};
 
+    use serde::de::{self, Visitor};
     use serde::{Deserialize, Serialize};
 
     use super::IntegrityLedger;
     use crate::codec::encode_postcard;
-    use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore};
-    use crate::{Blake3Hash, IntegrityError, blake3_hash, check_version, ser_err};
+    use crate::pqc::{MlDsa65PublicKey, MlDsa65SecretKey, MlDsa65Signature, SignedEnvelope, TrustStore, current_unix_secs};
+    use crate::{Blake3Hash, Blake3Hasher, IntegrityError, blake3_hash, check_version, record_decode_err, ser_err};
 
     pub const LEDGER_CHECKPOINT_VERSION: u16 = 1;
+    pub const DEFAULT_LEDGER_ORIGIN: &str = "cordis:integrity:ledger";
+    pub const MAX_LEDGER_ORIGIN_BYTES: usize = 256;
     const LEDGER_CHECKPOINT_CONTEXT: &[u8] = b"cordis:integrity:ledger-checkpoint:v1";
     const LEDGER_CHECKPOINT_DOMAIN: &[u8] = b"cordis:integrity:ledger-checkpoint:v1\0";
     const LEDGER_CHECKPOINT_LABEL: &str = "ledger checkpoint";
+
+    fn validate_origin(origin: &str) -> Result<(), IntegrityError> {
+      if origin.is_empty() {
+        return Err(IntegrityError::Serialization("ledger checkpoint origin cannot be empty".into()));
+      }
+      if origin.len() > MAX_LEDGER_ORIGIN_BYTES {
+        return Err(IntegrityError::LimitExceeded { kind: "ledger checkpoint origin bytes", limit: MAX_LEDGER_ORIGIN_BYTES, actual: origin.len() });
+      }
+      Ok(())
+    }
+
+    fn de_bounded_origin<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+      struct OriginVisitor;
+      impl Visitor<'_> for OriginVisitor {
+        type Value = String;
+        fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+          write!(f, "non-empty ledger checkpoint origin (max {MAX_LEDGER_ORIGIN_BYTES} bytes)")
+        }
+        fn visit_str<E: de::Error>(self, v: &str) -> Result<String, E> {
+          validate_origin(v).map_err(record_decode_err)?;
+          Ok(v.to_owned())
+        }
+      }
+      d.deserialize_str(OriginVisitor)
+    }
+
+    #[derive(Serialize)]
+    struct CheckpointBodyWire<'a> {
+      origin: &'a str,
+      entry_count: u64,
+      head_hash: &'a Blake3Hash,
+    }
+
+    #[derive(Deserialize)]
+    struct CheckpointBody {
+      #[serde(deserialize_with = "de_bounded_origin")]
+      origin: String,
+      entry_count: u64,
+      head_hash: Blake3Hash,
+    }
 
     #[derive(Serialize)]
     #[serde(rename = "SignedEnvelope")]
     struct CheckpointWire<'a> {
       version: u16,
       key_id: &'a Blake3Hash,
-      body: (u64, &'a Blake3Hash),
+      body: CheckpointBodyWire<'a>,
       signature: &'a MlDsa65Signature,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct LedgerCheckpoint {
       pub version: u16,
+      pub origin: String,
       pub entry_count: u64,
       pub head_hash: Blake3Hash,
       pub key_id: Blake3Hash,
@@ -1116,37 +1169,63 @@ pub mod ledger {
     }
     impl<'de> Deserialize<'de> for LedgerCheckpoint {
       fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        SignedEnvelope::<(u64, Blake3Hash)>::deserialize(d).map(Self::from_envelope)
+        SignedEnvelope::<CheckpointBody>::deserialize(d).map(Self::from_envelope)
       }
     }
     impl LedgerCheckpoint {
       pub fn signing_payload(v: u16, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
+        Self::signing_payload_for_origin(v, DEFAULT_LEDGER_ORIGIN, n, head, key_id)
+      }
+      pub fn signing_payload_for_origin(v: u16, origin: &str, n: u64, head: &Blake3Hash, key_id: &Blake3Hash) -> Blake3Hash {
         const D: usize = LEDGER_CHECKPOINT_DOMAIN.len();
-        let mut buf = [0u8; D + 74];
-        buf[..D].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
-        buf[D..D + 2].copy_from_slice(&v.to_le_bytes());
-        buf[D + 2..D + 10].copy_from_slice(&n.to_le_bytes());
-        buf[D + 10..D + 42].copy_from_slice(head.as_bytes());
-        buf[D + 42..D + 74].copy_from_slice(key_id.as_bytes());
-        blake3_hash(&buf)
+        const HDR: usize = D + 82;
+        let ob = origin.as_bytes();
+        if ob.len() <= MAX_LEDGER_ORIGIN_BYTES {
+          let mut buf = [0u8; HDR + MAX_LEDGER_ORIGIN_BYTES];
+          buf[..D].copy_from_slice(LEDGER_CHECKPOINT_DOMAIN);
+          buf[D..D + 2].copy_from_slice(&v.to_le_bytes());
+          buf[D + 2..D + 10].copy_from_slice(&n.to_le_bytes());
+          buf[D + 10..D + 42].copy_from_slice(head.as_bytes());
+          buf[D + 42..D + 74].copy_from_slice(key_id.as_bytes());
+          buf[D + 74..HDR].copy_from_slice(&(ob.len() as u64).to_le_bytes());
+          buf[HDR..HDR + ob.len()].copy_from_slice(ob);
+          return blake3_hash(&buf[..HDR + ob.len()]);
+        }
+        let mut h = Blake3Hasher::new();
+        h.update(LEDGER_CHECKPOINT_DOMAIN).update(&v.to_le_bytes()).update(&n.to_le_bytes()).update(head.as_bytes()).update(key_id.as_bytes()).update_len_prefixed(ob);
+        h.finalize()
       }
       fn as_wire(&self) -> CheckpointWire<'_> {
-        CheckpointWire { version: self.version, key_id: &self.key_id, body: (self.entry_count, &self.head_hash), signature: &self.signature }
+        CheckpointWire {
+          version: self.version,
+          key_id: &self.key_id,
+          body: CheckpointBodyWire { origin: &self.origin, entry_count: self.entry_count, head_hash: &self.head_hash },
+          signature: &self.signature,
+        }
       }
-      fn from_envelope(env: SignedEnvelope<(u64, Blake3Hash)>) -> Self {
-        Self { version: env.version, entry_count: env.body.0, head_hash: env.body.1, key_id: env.key_id, signature: env.signature }
+      fn from_envelope(env: SignedEnvelope<CheckpointBody>) -> Self {
+        Self { version: env.version, origin: env.body.origin, entry_count: env.body.entry_count, head_hash: env.body.head_hash, key_id: env.key_id, signature: env.signature }
+      }
+      fn check_origin(&self, expected_origin: &str) -> Result<(), IntegrityError> {
+        validate_origin(expected_origin)?;
+        if self.origin != expected_origin {
+          return Err(IntegrityError::OriginMismatch { expected: expected_origin.to_owned(), actual: self.origin.clone() });
+        }
+        Ok(())
       }
       pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
+        validate_origin(&self.origin)?;
         encode_postcard(&self.as_wire()).map_err(ser_err)
       }
       pub fn sidecar_path_for(p: &Path) -> PathBuf {
         crate::sidecar_path_for(p, "sig")
       }
       pub fn from_postcard(bytes: &[u8]) -> Result<Self, IntegrityError> {
-        SignedEnvelope::<(u64, Blake3Hash)>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL).map(Self::from_envelope)
+        SignedEnvelope::<CheckpointBody>::from_postcard(bytes, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL).map(Self::from_envelope)
       }
       fn verify_with_resolved(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-        pk.verify_strict(Self::signing_payload(self.version, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
+        validate_origin(&self.origin)?;
+        pk.verify_strict(Self::signing_payload_for_origin(self.version, &self.origin, self.entry_count, &self.head_hash, &self.key_id).as_bytes(), &self.signature, LEDGER_CHECKPOINT_CONTEXT)
       }
       pub fn verify_signature(&self, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
         check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
@@ -1155,19 +1234,10 @@ pub mod ledger {
         }
         self.verify_with_resolved(pk)
       }
-      fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-          let _ = at_method;
-          std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .map_err(|e| IntegrityError::ClockUnavailable(format!("system clock precedes UNIX epoch; cannot enforce key validity windows: {e}")))
-        }
-        #[cfg(target_arch = "wasm32")]
-        {
-          Err(IntegrityError::ClockUnavailable(format!("system clock is unavailable on wasm32; pass an explicit timestamp via {at_method}")))
-        }
+      /// Verifies the checkpoint signature and enforces that `self.origin == expected_origin`.
+      pub fn verify_signature_for_origin(&self, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        self.check_origin(expected_origin)?;
+        self.verify_signature(pk)
       }
       /// Verifies the checkpoint signature against `store` at current UNIX time.
       ///
@@ -1175,22 +1245,38 @@ pub mod ledger {
       /// precedes `UNIX_EPOCH`; callers in those environments must use
       /// [`Self::verify_signature_with_trust_store_at`].
       pub fn verify_signature_with_trust_store(&self, store: &TrustStore) -> Result<(), IntegrityError> {
-        self.verify_signature_with_trust_store_at(store, Self::current_unix_secs("verify_signature_with_trust_store_at")?)
+        self.verify_signature_with_trust_store_at(store, current_unix_secs("verify_signature_with_trust_store_at")?)
       }
       /// Verifies the checkpoint signature against `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_signature_with_trust_store_at(&self, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
         check_version(self.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
         self.verify_with_resolved(store.resolve_key_at(&self.key_id, now_unix_secs)?)
       }
+      /// Verifies the checkpoint signature and expected origin against `store` at current UNIX time.
+      pub fn verify_signature_for_origin_with_trust_store(&self, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
+        self.verify_signature_for_origin_with_trust_store_at(expected_origin, store, current_unix_secs("verify_signature_for_origin_with_trust_store_at")?)
+      }
+      /// Verifies the checkpoint signature and expected origin against `store` at `now_unix_secs`.
+      pub fn verify_signature_for_origin_with_trust_store_at(&self, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
+        self.check_origin(expected_origin)?;
+        self.verify_signature_with_trust_store_at(store, now_unix_secs)
+      }
     }
 
     impl IntegrityLedger {
       #[cfg(not(target_arch = "wasm32"))]
       pub fn sign_checkpoint(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-        self.build_cp(sk, false)
+        self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, false)
       }
       pub fn sign_checkpoint_deterministic(&self, sk: &MlDsa65SecretKey) -> Result<LedgerCheckpoint, IntegrityError> {
-        self.build_cp(sk, true)
+        self.build_cp(sk, DEFAULT_LEDGER_ORIGIN, true)
+      }
+      #[cfg(not(target_arch = "wasm32"))]
+      pub fn sign_checkpoint_for_origin(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
+        self.build_cp(sk, origin, false)
+      }
+      pub fn sign_checkpoint_for_origin_deterministic(&self, sk: &MlDsa65SecretKey, origin: &str) -> Result<LedgerCheckpoint, IntegrityError> {
+        self.build_cp(sk, origin, true)
       }
       /// Verifies `checkpoint` against this ledger and `store` at current UNIX time.
       ///
@@ -1198,19 +1284,27 @@ pub mod ledger {
       /// precedes `UNIX_EPOCH`; callers in those environments must use
       /// [`Self::verify_checkpoint_with_trust_store_at`].
       pub fn verify_checkpoint_with_trust_store(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-        self.verify_checkpoint_with_trust_store_at(checkpoint, store, LedgerCheckpoint::current_unix_secs("verify_checkpoint_with_trust_store_at")?)
+        self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_with_trust_store_at")?)
       }
       /// Verifies `checkpoint` against this ledger and `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_checkpoint_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-        self.verify_checkpoint(checkpoint, store.resolve_key_at(&checkpoint.key_id, now_unix_secs)?)
+        self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
       }
-      fn build_cp(&self, sk: &MlDsa65SecretKey, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
+      pub fn verify_checkpoint_for_origin_with_trust_store(&self, checkpoint: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
+        self.verify_checkpoint_for_origin_with_trust_store_at(checkpoint, expected_origin, store, current_unix_secs("verify_checkpoint_for_origin_with_trust_store_at")?)
+      }
+      pub fn verify_checkpoint_for_origin_with_trust_store_at(&self, checkpoint: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
+        checkpoint.check_origin(expected_origin)?;
+        self.verify_checkpoint_for_origin(checkpoint, expected_origin, store.resolve_key_at(&checkpoint.key_id, now_unix_secs)?)
+      }
+      fn build_cp(&self, sk: &MlDsa65SecretKey, origin: &str, deterministic: bool) -> Result<LedgerCheckpoint, IntegrityError> {
+        validate_origin(origin)?;
         self.ensure_verified()?;
         SignedEnvelope::sign_with(
           sk,
           LEDGER_CHECKPOINT_VERSION,
-          (self.total_count(), self.head()),
-          |v, k, &(n, head)| LedgerCheckpoint::signing_payload(v, n, &head, k),
+          CheckpointBody { origin: origin.to_owned(), entry_count: self.total_count(), head_hash: self.head() },
+          |v, k, body| LedgerCheckpoint::signing_payload_for_origin(v, &body.origin, body.entry_count, &body.head_hash, k),
           LEDGER_CHECKPOINT_CONTEXT,
           deterministic,
         )
@@ -1218,7 +1312,12 @@ pub mod ledger {
       }
 
       pub fn verify_checkpoint(&self, cp: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        self.verify_checkpoint_for_origin(cp, DEFAULT_LEDGER_ORIGIN, pk)
+      }
+
+      pub fn verify_checkpoint_for_origin(&self, cp: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
         check_version(cp.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        cp.check_origin(expected_origin)?;
         let actual_count = self.total_count();
         if cp.entry_count != actual_count {
           return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: cp.entry_count, actual: actual_count });
@@ -1237,7 +1336,14 @@ pub mod ledger {
       /// Verifies that this ledger's current state is a valid append-only extension of an
       /// earlier pinned `checkpoint` signed by `pk`.
       pub fn verify_extends_checkpoint(&self, earlier: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        self.verify_extends_checkpoint_for_origin(earlier, DEFAULT_LEDGER_ORIGIN, pk)
+      }
+
+      /// Verifies that this ledger's current state is a valid append-only extension of an
+      /// earlier pinned `checkpoint` bound to `expected_origin` and signed by `pk`.
+      pub fn verify_extends_checkpoint_for_origin(&self, earlier: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
         check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        earlier.check_origin(expected_origin)?;
         self.verify_prefix(earlier.entry_count, &earlier.head_hash)?;
         earlier.verify_signature(pk)
       }
@@ -1245,18 +1351,31 @@ pub mod ledger {
       /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
       /// using `store` at current UNIX time, failing closed on `wasm32` or pre-epoch clocks.
       pub fn verify_extends_checkpoint_with_trust_store(&self, earlier: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-        self.verify_extends_checkpoint_with_trust_store_at(earlier, store, LedgerCheckpoint::current_unix_secs("verify_extends_checkpoint_with_trust_store_at")?)
+        self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_extends_checkpoint_with_trust_store_at")?)
       }
 
       /// Verifies that this ledger's current state is a valid append-only extension of `earlier`
       /// using `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_extends_checkpoint_with_trust_store_at(&self, earlier: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-        self.verify_extends_checkpoint(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?)
+        self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
       }
 
-      fn verify_continuity_with_keys(&self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+      pub fn verify_extends_checkpoint_for_origin_with_trust_store(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore) -> Result<(), IntegrityError> {
+        self.verify_extends_checkpoint_for_origin_with_trust_store_at(earlier, expected_origin, store, current_unix_secs("verify_extends_checkpoint_for_origin_with_trust_store_at")?)
+      }
+
+      pub fn verify_extends_checkpoint_for_origin_with_trust_store_at(&self, earlier: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
+        earlier.check_origin(expected_origin)?;
+        self.verify_extends_checkpoint_for_origin(earlier, expected_origin, store.resolve_key_at(&earlier.key_id, now_unix_secs)?)
+      }
+
+      fn verify_continuity_with_keys(
+        &self, earlier: &LedgerCheckpoint, earlier_pk: &MlDsa65PublicKey, newer: &LedgerCheckpoint, newer_pk: &MlDsa65PublicKey, expected_origin: &str,
+      ) -> Result<(), IntegrityError> {
         check_version(earlier.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
         check_version(newer.version, LEDGER_CHECKPOINT_VERSION, LEDGER_CHECKPOINT_LABEL)?;
+        earlier.check_origin(expected_origin)?;
+        newer.check_origin(expected_origin)?;
         if newer.entry_count < earlier.entry_count {
           return Err(IntegrityError::SequenceMismatch { index: self.entries.len(), expected: earlier.entry_count, actual: newer.entry_count });
         }
@@ -1272,19 +1391,38 @@ pub mod ledger {
       /// Verifies append-only continuity from `earlier` to `newer` against this ledger,
       /// detecting rollback, truncation, and forks.
       pub fn verify_checkpoint_continuity(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
-        self.verify_continuity_with_keys(earlier, pk, newer, pk)
+        self.verify_continuity_with_keys(earlier, pk, newer, pk, DEFAULT_LEDGER_ORIGIN)
+      }
+
+      /// Verifies append-only continuity from `earlier` to `newer` bound to `expected_origin`.
+      pub fn verify_checkpoint_continuity_for_origin(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, pk: &MlDsa65PublicKey) -> Result<(), IntegrityError> {
+        self.verify_continuity_with_keys(earlier, pk, newer, pk, expected_origin)
       }
 
       /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
       /// `store` at current UNIX time, failing closed on `wasm32` or pre-epoch clocks.
       pub fn verify_checkpoint_continuity_with_trust_store(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore) -> Result<(), IntegrityError> {
-        self.verify_checkpoint_continuity_with_trust_store_at(earlier, newer, store, LedgerCheckpoint::current_unix_secs("verify_checkpoint_continuity_with_trust_store_at")?)
+        self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, current_unix_secs("verify_checkpoint_continuity_with_trust_store_at")?)
       }
 
       /// Verifies append-only continuity from `earlier` to `newer` against this ledger and
       /// `store`, enforcing key validity windows at `now_unix_secs`.
       pub fn verify_checkpoint_continuity_with_trust_store_at(&self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, store: &TrustStore, now_unix_secs: u64) -> Result<(), IntegrityError> {
-        self.verify_continuity_with_keys(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?, newer, store.resolve_key_at(&newer.key_id, now_unix_secs)?)
+        self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, DEFAULT_LEDGER_ORIGIN, store, now_unix_secs)
+      }
+
+      pub fn verify_checkpoint_continuity_for_origin_with_trust_store(
+        &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore,
+      ) -> Result<(), IntegrityError> {
+        self.verify_checkpoint_continuity_for_origin_with_trust_store_at(earlier, newer, expected_origin, store, current_unix_secs("verify_checkpoint_continuity_for_origin_with_trust_store_at")?)
+      }
+
+      pub fn verify_checkpoint_continuity_for_origin_with_trust_store_at(
+        &self, earlier: &LedgerCheckpoint, newer: &LedgerCheckpoint, expected_origin: &str, store: &TrustStore, now_unix_secs: u64,
+      ) -> Result<(), IntegrityError> {
+        earlier.check_origin(expected_origin)?;
+        newer.check_origin(expected_origin)?;
+        self.verify_continuity_with_keys(earlier, store.resolve_key_at(&earlier.key_id, now_unix_secs)?, newer, store.resolve_key_at(&newer.key_id, now_unix_secs)?, expected_origin)
       }
     }
   }
@@ -1312,6 +1450,25 @@ pub mod pqc {
   pub const ML_DSA_65_SIGNATURE_LEN: usize = ml_dsa_65::SIG_LEN;
   pub const ML_DSA_65_SEED_LEN: usize = 32;
   pub const ML_DSA_65_MAX_CONTEXT_LEN: usize = MAX_ML_DSA_65_CONTEXT_LEN;
+  pub const TRUST_STORE_UPDATE_VERSION: u16 = 1;
+  const TRUST_STORE_UPDATE_CONTEXT: &[u8] = b"cordis:integrity:trust-store-update:v1";
+  const TRUST_STORE_UPDATE_DOMAIN: &[u8] = b"cordis:integrity:trust-store-update:v1\0";
+  const TRUST_STORE_UPDATE_LABEL: &str = "trust store update";
+
+  pub(super) fn current_unix_secs(at_method: &'static str) -> Result<u64, IntegrityError> {
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+      let _ = at_method;
+      std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .map_err(|e| IntegrityError::ClockUnavailable(format!("system clock precedes UNIX epoch; cannot enforce key validity windows: {e}")))
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+      Err(IntegrityError::ClockUnavailable(format!("system clock is unavailable on wasm32; pass an explicit timestamp via {at_method}")))
+    }
+  }
 
   fn check_pqc_ctx(c: &[u8]) -> Result<(), IntegrityError> {
     (c.len() <= ML_DSA_65_MAX_CONTEXT_LEN).then_some(()).ok_or(IntegrityError::ContextTooLong { actual: c.len() })
@@ -1600,6 +1757,46 @@ pub mod pqc {
   pub struct TrustStore {
     keys: HashMap<Blake3Hash, TrustStoreEntry>,
     revoked: HashSet<Blake3Hash>,
+    version: u64,
+  }
+
+  /// Postcard-native payload for a signed monotonic [`TrustStore`] update.
+  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+  pub struct TrustStoreUpdate {
+    pub version: u64,
+    pub expires_at: u64,
+    pub store: TrustStore,
+  }
+
+  /// ML-DSA-65 signed monotonic [`TrustStore`] update defending against rollback and freeze attacks.
+  pub type SignedTrustStoreUpdate = SignedEnvelope<TrustStoreUpdate>;
+
+  impl TrustStoreUpdate {
+    pub fn signing_payload(envelope_version: u16, key_id: &Blake3Hash, body: &Self) -> Blake3Hash {
+      const D: usize = TRUST_STORE_UPDATE_DOMAIN.len();
+      let store_digest = body.store.digest(TRUST_STORE_UPDATE_DOMAIN);
+      let mut buf = [0u8; D + 82];
+      buf[..D].copy_from_slice(TRUST_STORE_UPDATE_DOMAIN);
+      buf[D..D + 2].copy_from_slice(&envelope_version.to_le_bytes());
+      buf[D + 2..D + 34].copy_from_slice(key_id.as_bytes());
+      buf[D + 34..D + 42].copy_from_slice(&body.version.to_le_bytes());
+      buf[D + 42..D + 50].copy_from_slice(&body.expires_at.to_le_bytes());
+      buf[D + 50..D + 82].copy_from_slice(store_digest.as_bytes());
+      blake3_hash(&buf)
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn sign(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+      SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, false)
+    }
+    pub fn sign_deterministic(sk: &MlDsa65SecretKey, version: u64, expires_at: u64, store: TrustStore) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+      SignedEnvelope::sign_with(sk, TRUST_STORE_UPDATE_VERSION, Self { version, expires_at, store }, Self::signing_payload, TRUST_STORE_UPDATE_CONTEXT, true)
+    }
+    pub fn from_postcard(bytes: &[u8]) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+      SignedEnvelope::<Self>::from_postcard(bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)
+    }
+    pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize) -> Result<SignedTrustStoreUpdate, IntegrityError> {
+      SignedEnvelope::<Self>::from_postcard_with_max_bytes(bytes, max_bytes, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)
+    }
   }
 
   impl TrustStore {
@@ -1685,6 +1882,55 @@ pub mod pqc {
     pub fn revoked_len(&self) -> usize {
       self.revoked.len()
     }
+    #[inline]
+    pub fn version(&self) -> u64 {
+      self.version
+    }
+    /// Verifies a signed monotonic update against this store at current UNIX time without mutating it.
+    pub fn verify_signed_update(&self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
+      self.verify_signed_update_at(update, current_unix_secs("verify_signed_update_at")?)
+    }
+    /// Verifies a signed monotonic update against this store at `now_unix_secs`, rejecting
+    /// version rollbacks/replays, expired metadata (freeze attacks), and invalid/untrusted signers.
+    pub fn verify_signed_update_at(&self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
+      check_version(update.version, TRUST_STORE_UPDATE_VERSION, TRUST_STORE_UPDATE_LABEL)?;
+      if update.body.version <= self.version {
+        return Err(IntegrityError::TrustStoreRollback { current_version: self.version, update_version: update.body.version });
+      }
+      if now_unix_secs > update.body.expires_at {
+        return Err(IntegrityError::TrustStoreExpired { version: update.body.version, expires_at: update.body.expires_at, now: now_unix_secs });
+      }
+      update.verify_with_trust_store_at(TRUST_STORE_UPDATE_VERSION, self, now_unix_secs, TrustStoreUpdate::signing_payload, TRUST_STORE_UPDATE_CONTEXT, TRUST_STORE_UPDATE_LABEL)
+    }
+    /// Verifies and atomically applies a signed monotonic update at current UNIX time.
+    pub fn apply_signed_update(&mut self, update: &SignedTrustStoreUpdate) -> Result<Blake3Hash, IntegrityError> {
+      self.apply_signed_update_at(update, current_unix_secs("apply_signed_update_at")?)
+    }
+    /// Verifies and atomically applies a signed monotonic update at `now_unix_secs`, preserving
+    /// permanent revocations and advancing `self.version()`.
+    pub fn apply_signed_update_at(&mut self, update: &SignedTrustStoreUpdate, now_unix_secs: u64) -> Result<Blake3Hash, IntegrityError> {
+      let signer = self.verify_signed_update_at(update, now_unix_secs)?;
+      let new_revoked = update.body.store.revoked.iter().filter(|id| !self.revoked.contains(*id)).count();
+      let total_revoked = self.revoked.len().saturating_add(new_revoked);
+      if total_revoked > Self::DEFAULT_MAX_TRUST_STORE_REVOKED {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store revocations", limit: Self::DEFAULT_MAX_TRUST_STORE_REVOKED, actual: total_revoked });
+      }
+      let mut merged_revoked = self.revoked.clone();
+      merged_revoked.extend(update.body.store.revoked.iter().copied());
+      let mut next_keys = HashMap::with_capacity(update.body.store.keys.len());
+      for (id, entry) in &update.body.store.keys {
+        if !merged_revoked.contains(id) {
+          next_keys.insert(*id, entry.clone());
+        }
+      }
+      if next_keys.len() > Self::DEFAULT_MAX_TRUST_STORE_KEYS {
+        return Err(IntegrityError::LimitExceeded { kind: "trust store keys", limit: Self::DEFAULT_MAX_TRUST_STORE_KEYS, actual: next_keys.len() });
+      }
+      self.keys = next_keys;
+      self.revoked = merged_revoked;
+      self.version = update.body.version;
+      Ok(signer)
+    }
     /// Iterates over all active (non-revoked) `(key_id, public_key)` pairs in arbitrary order.
     pub fn keys(&self) -> impl Iterator<Item = (&Blake3Hash, &MlDsa65PublicKey)> {
       self.keys.iter().map(|(id, entry)| (id, &entry.key))
@@ -1763,6 +2009,7 @@ pub mod pqc {
           upsert_entry(&mut self.keys, id, entry)?;
         }
       }
+      self.version = self.version.max(other.version);
       Ok(())
     }
 
@@ -1775,6 +2022,7 @@ pub mod pqc {
           self.revoke(id);
         }
       }
+      self.version = self.version.max(other.version);
     }
 
     fn from_wire(wire_keys: Vec<MlDsa65PublicKey>, wire_revoked: Vec<Blake3Hash>, wire_windows: Option<Vec<(Option<u64>, Option<u64>)>>) -> Result<Self, IntegrityError> {
@@ -1795,7 +2043,7 @@ pub mod pqc {
           upsert_entry(&mut keys, id, TrustStoreEntry { key, not_before, expires_at })?;
         }
       }
-      Ok(Self { keys, revoked })
+      Ok(Self { keys, revoked, version: 0 })
     }
 
     pub fn to_postcard(&self) -> Result<Vec<u8>, IntegrityError> {
@@ -1914,7 +2162,7 @@ pub mod pqc {
             }
             names.push(name);
           }
-          names.sort();
+          names.sort_unstable();
           let mut store = Self::new();
           for name in names {
             let p = path.join(&name);
@@ -2008,7 +2256,6 @@ pub mod pqc {
   }
   impl<'de> Deserialize<'de> for TrustStore {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-      let _guard = DecodeErrGuard::enter();
       let TrustStoreWire(keys, revoked, windows) = TrustStoreWire::deserialize(d)?;
       Self::from_wire(keys, revoked, Some(windows)).map_err(de::Error::custom)
     }
@@ -2086,12 +2333,15 @@ pub mod pqc {
       }
       self.verify_resolved(pk, payload_digest, ctx)
     }
+    /// Verifies the envelope against `store` at current UNIX time, enforcing key validity windows.
+    ///
+    /// Fails closed with [`IntegrityError::ClockUnavailable`] on `wasm32` or if the system clock
+    /// precedes `UNIX_EPOCH`; callers in those environments must use
+    /// [`Self::verify_with_trust_store_at`].
     pub fn verify_with_trust_store(
       &self, expected_version: u16, store: &TrustStore, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
     ) -> Result<Blake3Hash, IntegrityError> {
-      check_version(self.version, expected_version, label)?;
-      self.verify_resolved(store.resolve_key(&self.key_id)?, payload_digest, ctx)?;
-      Ok(self.key_id)
+      self.verify_with_trust_store_at(expected_version, store, current_unix_secs("verify_with_trust_store_at")?, payload_digest, ctx, label)
     }
     pub fn verify_with_trust_store_at(
       &self, expected_version: u16, store: &TrustStore, now_unix_secs: u64, payload_digest: impl FnOnce(u16, &Blake3Hash, &B) -> Blake3Hash, ctx: &[u8], label: &str,
@@ -2112,8 +2362,10 @@ pub mod pqc {
     }
     pub fn from_postcard_with_max_bytes(bytes: &[u8], max_bytes: usize, expected_version: u16, label: &str) -> Result<Self, IntegrityError> {
       let guard = EnvelopeVerGuard::enter(expected_version);
-      let env = decode_postcard_with_limits::<VersionedEnvelope<B>>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH)
-        .map_err(|e| if let Some(actual) = guard.take_mismatch() { version_err(actual, expected_version, label) } else { map_decode_err(e, "postcard bytes", label) })?;
+      let err_guard = DecodeErrGuard::enter();
+      let env = decode_postcard_with_limits::<VersionedEnvelope<B>>(bytes, max_bytes, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| {
+        if let Some(actual) = guard.take_mismatch() { version_err(actual, expected_version, label) } else { err_guard.take_err().unwrap_or_else(|| map_decode_err(e, "postcard bytes", label)) }
+      })?;
       Ok(Self { version: env.version, key_id: env.key_id, body: env.body, signature: env.signature })
     }
   }
