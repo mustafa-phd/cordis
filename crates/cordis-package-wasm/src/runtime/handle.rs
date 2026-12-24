@@ -269,9 +269,10 @@ impl WasmPluginHandle {
     let mut deadline: Option<Option<tokio::time::Instant>> = None;
     let mut dispose_rx: Option<watch::Receiver<bool>> = None;
 
-    let mut slot = match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.host.slot.lock()).await {
+    let _permit = match race_disposed_inner(&self.host.disposing, &self.host.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), self.host.permits.acquire()).await {
       None => return Err(disposed()),
-      Some(Ok(guard)) => guard,
+      Some(Ok(Ok(permit))) => permit,
+      Some(Ok(Err(_))) => return Err(disposed()),
       Some(Err(dur)) => return Err(timed_out(dur)),
     };
     if self.host.disposing.load(Ordering::Acquire) {
@@ -280,10 +281,23 @@ impl WasmPluginHandle {
     if self.host.factory.aborted.load(Ordering::Acquire) {
       return Err(aborted());
     }
-    if slot.as_ref().is_some_and(|inst| self.host.factory.spec.limits.idle_ttl.is_some() && inst.is_idle_expired(tokio::time::Instant::now())) {
-      drop(slot.take());
-    }
-    let mut live = match slot.take() {
+    let popped = {
+      let mut idle = lock(&self.host.idle);
+      let now = self.host.factory.spec.limits.idle_ttl.map(|_| tokio::time::Instant::now());
+      let mut found = None;
+      while let Some(inst) = idle.pop() {
+        if let Some(now) = now
+          && inst.is_idle_expired(now)
+        {
+          drop(inst);
+          continue;
+        }
+        found = Some(inst);
+        break;
+      }
+      found
+    };
+    let mut live = match popped {
       Some(l) => l,
       None => {
         let inst_fut: Pin<Box<dyn Future<Output = Result<LivePluginInstance, WasmHostError>> + Send + '_>> = Box::pin(self.host.factory.instantiate_and_apply());
@@ -331,13 +345,20 @@ impl WasmPluginHandle {
       Ok(guest_res) => {
         live.store.data_mut().flush_stdio();
         live.store.data_mut().set_active_event_hops(0);
+        #[cfg(feature = "wasi-http")]
+        if matches!(live.bindings, LiveBindings::WasiHttpProxy(_)) {
+          live.store.data_mut().reset_wasi_http_state();
+        }
         live.invocations = live.invocations.saturating_add(1);
         if live.limits.idle_ttl.is_some() {
           live.last_used_at = tokio::time::Instant::now();
         }
         let keep_alive = !live.should_recycle_on_checkin() && !self.host.disposing.load(Ordering::Acquire) && !self.host.factory.aborted.load(Ordering::Acquire);
         if keep_alive {
-          *slot = Some(live);
+          let mut idle = lock(&self.host.idle);
+          if idle.len() < self.host.max_concurrent {
+            idle.push(live);
+          }
         }
         guest_res.map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }

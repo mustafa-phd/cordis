@@ -787,6 +787,8 @@ impl WasmPluginLoader {
     capability_source: CapabilitySource, manifest_schema: Option<Arc<WasmConfigSchema>>, observer: Option<WasmPluginObserver>,
   ) -> Component {
     let component_name = compiled.name;
+    #[cfg(feature = "wasi-http")]
+    let max_open_http_streams = limits.max_open_http_streams;
     let spec = Arc::new(ComponentSpec {
       engine: self.engine.clone(),
       plugin_pre: compiled.plugin_pre,
@@ -795,7 +797,7 @@ impl WasmPluginLoader {
       limits: Arc::new(limits),
       wasi_policy,
       #[cfg(feature = "wasi-http")]
-      wasi_http: self.wasi_http.clone(),
+      wasi_http: self.wasi_http.for_plugin(max_open_http_streams),
       fs_root,
       log_sink: self.log_sink.clone(),
       capabilities,
@@ -825,8 +827,26 @@ impl WasmPluginLoader {
         let resources = PluginResourceRegistry::new(&ctx, spec.limits.max_subscriptions, spec.limits.max_provided_services);
         let factory = InstanceFactory { spec: Arc::clone(&spec), ctx: ctx.clone(), event_tx, handle_slot: handle_slot.clone(), resources: Arc::clone(&resources), aborted, config_bytes };
         let initial = factory.instantiate_and_apply().await?;
+        let mut max_concurrent = spec.limits.max_concurrent_instances.max(1);
+        #[cfg(feature = "wasi-http")]
+        if matches!(spec.plugin_pre.world(), super::WasmComponentWorld::WasiHttpProxy) {
+          max_concurrent = max_concurrent.max(crate::limits::DEFAULT_WASI_HTTP_MAX_CONCURRENT_INSTANCES);
+        }
+        if spec.limits.enable_pooling_allocator {
+          let pool_cap = usize::try_from(spec.limits.pool_total_component_instances.max(1)).unwrap_or(usize::MAX);
+          max_concurrent = max_concurrent.min(pool_cap).max(1);
+        }
         let (dispose_tx, _dispose_rx) = watch::channel(false);
-        let host = Arc::new(PluginInstanceHost { slot: tokio::sync::Mutex::new(Some(initial)), disposing: AtomicBool::new(false), disposed: AtomicBool::new(false), dispose_tx, resources, factory });
+        let host = Arc::new(PluginInstanceHost {
+          permits: tokio::sync::Semaphore::new(max_concurrent),
+          max_concurrent,
+          idle: Mutex::new(vec![initial]),
+          disposing: AtomicBool::new(false),
+          disposed: AtomicBool::new(false),
+          dispose_tx,
+          resources,
+          factory,
+        });
         let handle = WasmPluginHandle { plugin_name: Arc::clone(&spec.plugin_name), host: Arc::clone(&host) };
         handle_slot.set(handle.clone());
         if let Some(obs) = &spec.observer {
@@ -871,30 +891,36 @@ impl WasmPluginLoader {
             host.resources.close();
             delivery_task.abort();
             let _ = delivery_task.await;
-            let live = run_with_timeout(spec.limits.max_call_duration, host.slot.lock()).await.ok().and_then(|mut g| g.take());
+            let drain_permits = u32::try_from(host.max_concurrent).unwrap_or(u32::MAX);
+            let _all_permits = run_with_timeout(spec.limits.max_call_duration, host.permits.acquire_many(drain_permits)).await.ok();
+            let live_instances: Vec<_> = std::mem::take(&mut *lock(&host.idle));
             let mut dispose_err = None;
-            if let Some(mut live) = live {
+            for mut live in live_instances {
               if !live.disposed {
                 live.disposed = true;
                 set_store_epoch_callback(&mut live.store, &live.tick_epoch, &live.deadline_tick, None);
                 if matches!(live.bindings, LiveBindings::CordisPlugin(_)) {
                   if let Err(e) = live.arm_invocation(live.limits.dispose_fuel, 0) {
                     dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
-                  } else if let LiveBindings::CordisPlugin(ref plugin_bindings) = live.bindings {
-                    match run_with_timeout(live.limits.max_call_duration, plugin_bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
-                      Ok(Ok(())) => {
-                        live.store.data_mut().flush_stdio();
-                      }
-                      Ok(Err(e)) => {
-                        let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
-                        dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, ex));
-                      }
-                      Err(timeout) => {
-                        dispose_err = Some(
-                          WasmHostError::CallTimedOut { timeout }
-                            .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout })),
-                        );
-                      }
+                  } else {
+                    match &live.bindings {
+                      LiveBindings::CordisPlugin(plugin_bindings) => match run_with_timeout(live.limits.max_call_duration, plugin_bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
+                        Ok(Ok(())) => {
+                          live.store.data_mut().flush_stdio();
+                        }
+                        Ok(Err(e)) => {
+                          let ex = live.store.data_mut().flush_stdio_and_take_stderr_excerpt();
+                          dispose_err = Some(contextualize_wasmtime_error(&spec.plugin_name, WasmLifecycleStage::Dispose, None, &live.limits, e, ex));
+                        }
+                        Err(timeout) => {
+                          dispose_err = Some(
+                            WasmHostError::CallTimedOut { timeout }
+                              .with_context(WasmErrorContext::new(&*spec.plugin_name, WasmLifecycleStage::Dispose).with_trap(WasmTrapKind::CallTimedOut { timeout })),
+                          );
+                        }
+                      },
+                      #[cfg(feature = "wasi-http")]
+                      LiveBindings::WasiHttpProxy(_) => {}
                     }
                   }
                 }
