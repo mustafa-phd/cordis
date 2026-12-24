@@ -5,13 +5,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use cordis_cli::EnvLoadOptions;
 #[cfg(feature = "hmr")]
 use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, WasmHmr};
 use cordis_cli::builder::run_dev_with_shutdown;
 use cordis_cli::cli::DevOptions;
 use cordis_cli::runtime::config::BuildRunOptions;
 use cordis_cli::runtime::worker::{NativeRuntime, build_logger};
-use cordis_cli::{EnvLoadOptions, WorkerConfig};
 #[cfg(feature = "hmr")]
 use cordis_integrity::MlDsa65Keypair;
 use cordis_logger::{LogValue, OutputFormat};
@@ -21,11 +21,7 @@ use cordis_package_wasm::{WasmPluginManifest, WasmTrustPolicy, encode_wasm_envel
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::Notify;
 
-use common::{TempDir, build_static_plugin_wasm, subscribe_service_notify, wait_notified};
-
-fn base_worker_config(cfg_path: PathBuf) -> WorkerConfig {
-  WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), ..WorkerConfig::default() }
-}
+use common::{TempDir, base_worker_config, build_static_plugin_wasm, subscribe_service_notify, wait_notified};
 
 #[test]
 fn build_logger_applies_format_file_rotation_and_surfaces_errors() {
@@ -776,33 +772,8 @@ async fn run_dev_rebuilds_under_continuous_source_writes() {
 async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors() {
   use cordis_cli::builder::hmr::HMR_EVENTS_ROUTE;
 
-  const MINIMAL_GUEST_WAT: &str = r#"
-(component
-  (core module $m
-    (memory (export "memory") 1)
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32) (i32.const 1024))
-    (func (export "apply") (param i32 i32) (result i32) (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
-    (func (export "on-event") (param i32 i32 i32 i32) (result i32) (i32.store (i32.const 0) (i32.const 0)) (i32.const 0))
-    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
-      (i32.store (i32.const 0) (i32.const 0))
-      (i32.store (i32.const 4) (i32.const 16))
-      (i32.store (i32.const 8) (i32.const 0))
-      (i32.const 0))
-    (func (export "dispose"))
-  )
-  (core instance $i (instantiate $m))
-  (alias core export $i "memory" (core memory $mem))
-  (alias core export $i "realloc" (core func $realloc))
-  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $i "apply") (memory $mem) (realloc $realloc)))
-  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $i "on-event") (memory $mem) (realloc $realloc)))
-  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $i "on-call") (memory $mem) (realloc $realloc)))
-  (func $dispose (canon lift (core func $i "dispose") (memory $mem) (realloc $realloc)))
-  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
-  (export "cordis:plugin/guest@1.0.0" (instance $g))
-)
-"#;
-  let wasm_v1 = wat::parse_str(MINIMAL_GUEST_WAT).expect("parse minimal guest WAT v1");
-  let wasm_v2 = wat::parse_str(MINIMAL_GUEST_WAT.replace("(i32.const 1024)", "(i32.const 2048)")).expect("parse minimal guest WAT v2");
+  let wasm_v1 = build_static_plugin_wasm(b"v1", &[]);
+  let wasm_v2 = build_static_plugin_wasm(b"v2", &[]);
 
   let dir = TempDir::new("dev-hmr-wiring");
   let src_dir = dir.path().join("plug-src");
@@ -876,10 +847,7 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
   }
 
   // 1. Fetch /hmr/client.js to obtain session cookie.
-  let mut js_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR client.js");
-  js_stream.write_all(format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").as_bytes()).await.unwrap();
-  let mut js_resp = String::new();
-  js_stream.read_to_string(&mut js_resp).await.unwrap();
+  let js_resp = common::send_raw_http_request(port, &format!("GET {HMR_CLIENT_ROUTE} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n")).await;
   assert!(js_resp.starts_with("HTTP/1.1 200"), "client.js response: {js_resp}");
   let cookie = js_resp
     .lines()
@@ -891,16 +859,11 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
 
   // 1b. Replaying the read-only session cookie token as Authorization: Bearer on POST /hmr/reload must fail with 401.
   let cookie_val = cookie.split_once('=').map(|(_, v)| v).expect("cookie key=value");
-  let mut reload_stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect HMR reload");
-  reload_stream
-    .write_all(
-      format!("POST /hmr/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {cookie_val}\r\nContent-Type: application/x-postcard\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .as_bytes(),
-    )
-    .await
-    .unwrap();
-  let mut reload_resp = String::new();
-  reload_stream.read_to_string(&mut reload_resp).await.unwrap();
+  let reload_resp = common::send_raw_http_request(
+    port,
+    &format!("POST /hmr/reload HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {cookie_val}\r\nContent-Type: application/x-postcard\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+  )
+  .await;
   assert!(reload_resp.starts_with("HTTP/1.1 401"), "replaying events cookie as Bearer on /hmr/reload must return 401, got: {reload_resp}");
 
   // 2. Open /hmr/events SSE stream.
@@ -964,34 +927,11 @@ async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_
 
 #[cfg(unix)]
 fn build_config_logging_plugin_wasm() -> Vec<u8> {
-  const WAT: &str = r#"
-(component
-  (import "cordis:plugin/host@1.0.0" (instance $host
-    (type $level (enum "trace" "debug" "info" "warn" "error"))
-    (export "level" (type $level_t (eq $level)))
-    (export "log" (func $log (param "level" $level_t) (param "message" string)))
-  ))
-  (core module $mem_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
-      (local.get $ptr)
-    )
-  )
-  (core instance $mem_inst (instantiate $mem_mod))
-  (alias core export $mem_inst "memory" (core memory $mem))
-  (alias core export $mem_inst "realloc" (core func $realloc))
-  (alias export $host "log" (func $host_log))
-  (core func $host_log_lower (canon lower (func $host_log) (memory $mem)))
-  (core module $impl_mod
-    (import "env" "memory" (memory 1))
-    (import "host" "log" (func $log (param i32 i32 i32)))
-    (func (export "apply") (param $ptr i32) (param $len i32) (result i32)
+  common::wasm_helpers::build_guest_component_wasm(
+    common::wasm_helpers::HostImports { call: false, provide: false, emit: false, log: true },
+    1,
+    4096,
+    r#"    (func (export "apply") (param $ptr i32) (param $len i32) (result i32)
       (local $i i32)
       (local $b i32)
       (block $done
@@ -1019,21 +959,8 @@ fn build_config_logging_plugin_wasm() -> Vec<u8> {
       (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
-    (func (export "dispose"))
+    (func (export "dispose"))"#,
   )
-  (core instance $impl_inst (instantiate $impl_mod
-    (with "env" (instance (export "memory" (memory $mem))))
-    (with "host" (instance (export "log" (func $host_log_lower))))
-  ))
-  (func $apply (param "config" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc)))
-  (func $on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string))) (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc)))
-  (func $on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string))) (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc)))
-  (func $dispose (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc)))
-  (instance $g (export "apply" (func $apply)) (export "on-event" (func $on_event)) (export "on-call" (func $on_call)) (export "dispose" (func $dispose)))
-  (export "cordis:plugin/guest@1.0.0" (instance $g))
-)
-"#;
-  wat::parse_str(WAT).expect("parse config-logging observer WAT")
 }
 
 #[cfg(unix)]

@@ -2,14 +2,10 @@ use std::path::PathBuf;
 #[cfg(feature = "builder")]
 use std::process::Command;
 
-use crate::common::TempDir;
+use crate::common::{TempDir, sv};
 
 use cordis_cli::cli::{CMD_SPECS, Shell, find_closest_match, find_command, show_command_help, show_command_list};
 use cordis_cli::{CliAction, CliError, WorkerConfig, extract_global_cwd, generate_completions, parse_args};
-
-fn sv(xs: &[&str]) -> Vec<String> {
-  xs.iter().map(|s| (*s).to_string()).collect()
-}
 
 #[test]
 fn command_table_help_and_completions_include_cwd() {

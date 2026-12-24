@@ -25,6 +25,29 @@ impl TempDir {
   pub(crate) fn path(&self) -> &Path {
     &self.0
   }
+
+  #[cfg(feature = "runtime")]
+  pub(crate) fn write_file(&self, rel: &str, content: impl AsRef<[u8]>) -> PathBuf {
+    let p = self.0.join(rel);
+    if let Some(parent) = p.parent() {
+      std::fs::create_dir_all(parent).expect("create parent");
+    }
+    std::fs::write(&p, content).expect("write file");
+    p
+  }
+
+  #[cfg(feature = "runtime")]
+  pub(crate) fn remove_file(&self, rel: &str) {
+    let _ = std::fs::remove_file(self.0.join(rel));
+  }
+
+  #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+  pub(crate) fn local_fs(&self) -> (cordis_fs::Fs, cordis_fs::MountGuard) {
+    let url = url::Url::from_directory_path(&self.0).expect("dir url");
+    let fs = cordis_fs::Fs::with_base_url(url).expect("fs with base");
+    let guard = fs.mount("file:///", std::sync::Arc::new(cordis_fs::LocalFs::new()) as std::sync::Arc<dyn cordis_fs::FsProvider>).expect("mount local fs");
+    (fs, guard)
+  }
 }
 
 impl Deref for TempDir {
@@ -51,6 +74,63 @@ impl Drop for TempDir {
   fn drop(&mut self) {
     let _ = std::fs::remove_dir_all(&self.0);
   }
+}
+
+/// Builds a `ConfigValue::Object` from static-str key pairs.
+#[cfg(feature = "runtime")]
+pub(crate) fn obj(entries: impl IntoIterator<Item = (&'static str, cordis_spec::ConfigValue)>) -> cordis_spec::ConfigValue {
+  cordis_spec::ConfigValue::object(entries.into_iter().map(|(k, v)| (k.to_owned(), v)).collect::<Vec<_>>())
+}
+
+/// Converts a slice of `&str` CLI arguments into `Vec<String>`.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn sv(xs: &[&str]) -> Vec<String> {
+  xs.iter().map(|s| (*s).to_string()).collect()
+}
+
+/// Builds a default `ConfigOptions` pointing at `cfg_path` with JSON output.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn base_config_opts(cfg_path: &Path) -> cordis_cli::cli::ConfigOptions {
+  cordis_cli::cli::ConfigOptions {
+    path: cfg_path.to_string_lossy().into_owned(),
+    format: cordis_cli::cli::ConfigFormat::Json,
+    key: None,
+    origins: false,
+    diff: None,
+    reveal: false,
+    env: cordis_cli::EnvLoadOptions::default(),
+    config_overrides: Vec::new(),
+  }
+}
+
+/// Builds a default `WorkerConfig` pointing at `cfg_path`.
+#[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
+pub(crate) fn base_worker_config(cfg_path: impl AsRef<Path>) -> cordis_cli::WorkerConfig {
+  cordis_cli::WorkerConfig { path: cfg_path.as_ref().to_string_lossy().into_owned(), ..cordis_cli::WorkerConfig::default() }
+}
+
+/// Builds a default `WasmPluginLoader` with `WasmTrustPolicy::AllowUnsigned`.
+#[cfg(all(any(feature = "builder", feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
+pub(crate) fn allow_unsigned_wasm_loader() -> cordis_package_wasm::WasmPluginLoader {
+  cordis_package_wasm::WasmPluginLoader::with_defaults().expect("create WasmPluginLoader").with_trust_policy(cordis_package_wasm::WasmTrustPolicy::AllowUnsigned)
+}
+
+/// Starts a `cordis_server::Server` bound to `127.0.0.1:0`.
+#[cfg(all(feature = "server", not(target_arch = "wasm32")))]
+pub(crate) async fn start_loopback_server(ctx: &cordis_core::Context) -> cordis_server::Server {
+  cordis_server::Server::start(ctx, cordis_server::ServerConfig { host: "127.0.0.1".into(), port: 0, ..cordis_server::ServerConfig::default() }).await.expect("start loopback server")
+}
+
+/// Sends a raw HTTP/1.1 request over loopback TCP and returns the full response string.
+#[cfg(all(any(feature = "server", feature = "hmr"), not(target_arch = "wasm32")))]
+pub(crate) async fn send_raw_http_request(port: u16, raw_req: &str) -> String {
+  use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+  let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect loopback HTTP");
+  stream.write_all(raw_req.as_bytes()).await.expect("write raw HTTP request");
+  let mut resp = String::new();
+  stream.read_to_string(&mut resp).await.expect("read raw HTTP response");
+  resp
 }
 
 #[cfg(all(feature = "runtime", not(target_arch = "wasm32")))]
@@ -100,6 +180,39 @@ pub(crate) async fn wait_watcher_ready(watcher: &std::sync::Arc<cordis_fs::Watch
   tokio::time::timeout(std::time::Duration::from_secs(4), rx).await.expect("watcher ready timeout").expect("watcher ready signal");
 }
 
+/// Wrapper over a streaming ntex SSE response body for deterministic chunk polling.
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+pub(crate) struct SseBodyStream(std::pin::Pin<Box<ntex::http::body::ResponseBody<ntex::http::body::Body>>>);
+
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+impl SseBodyStream {
+  pub(crate) fn from_response(resp: &mut ntex::web::HttpResponse) -> Self {
+    let body = resp.take_body();
+    assert!(
+      matches!(body, ntex::http::body::ResponseBody::Body(ntex::http::body::Body::Message(_)) | ntex::http::body::ResponseBody::Other(ntex::http::body::Body::Message(_))),
+      "expected streaming SSE body, got {body:?}"
+    );
+    Self(Box::pin(body))
+  }
+
+  pub(crate) async fn next_chunk_raw(&mut self) -> Option<Result<ntex::util::Bytes, std::rc::Rc<dyn std::error::Error>>> {
+    use ntex::http::body::MessageBody;
+
+    std::future::poll_fn(|cx| self.0.as_mut().poll_next_chunk(cx)).await
+  }
+
+  pub(crate) async fn next_chunk(&mut self) -> String {
+    let chunk = tokio::time::timeout(std::time::Duration::from_secs(2), self.next_chunk_raw()).await.expect("SSE chunk timeout").expect("SSE stream ended").expect("SSE chunk ok");
+    String::from_utf8(chunk.to_vec()).expect("UTF-8 SSE")
+  }
+}
+
+/// Reads the first SSE chunk from a streaming ntex `HttpResponse`.
+#[cfg(all(feature = "hmr", not(target_arch = "wasm32")))]
+pub(crate) async fn next_sse_chunk(resp: &mut ntex::web::HttpResponse) -> String {
+  SseBodyStream::from_response(resp).next_chunk().await
+}
+
 #[cfg(all(feature = "http", not(target_arch = "wasm32")))]
 pub(crate) async fn spawn_test_http_server<F, Fut>(handler: F) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>)
 where
@@ -145,18 +258,33 @@ pub(crate) mod wasm_helpers {
     out
   }
 
+  /// Selects which `cordis:plugin/host@1.0.0` functions a test guest component imports.
+  #[derive(Clone, Copy, Default)]
+  pub(crate) struct HostImports {
+    pub(crate) call: bool,
+    pub(crate) provide: bool,
+    pub(crate) emit: bool,
+    pub(crate) log: bool,
+  }
+
+  impl HostImports {
+    pub(crate) const NONE: Self = Self { call: false, provide: false, emit: false, log: false };
+    #[cfg(any(feature = "server", feature = "ssr", feature = "template", feature = "timer"))]
+    pub(crate) const CALL_ONLY: Self = Self { call: true, provide: false, emit: false, log: false };
+  }
+
   const GUEST_EXPORT_WAT: &str = r#"
   (func $lifted_apply (param "config" (list u8)) (result (result (error string)))
-    (canon lift (core func $impl_inst "apply") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "apply") (memory $mem) (realloc $realloc))
   )
   (func $lifted_on_event (param "topic" string) (param "payload" (list u8)) (result (result (error string)))
-    (canon lift (core func $impl_inst "on-event") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "on-event") (memory $mem) (realloc $realloc))
   )
   (func $lifted_on_call (param "service" string) (param "method" string) (param "payload" (list u8)) (result (result (list u8) (error string)))
-    (canon lift (core func $impl_inst "on-call") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "on-call") (memory $mem) (realloc $realloc))
   )
   (func $lifted_dispose
-    (canon lift (core func $impl_inst "dispose") (memory $memory) (realloc $realloc))
+    (canon lift (core func $impl_inst "dispose") (memory $mem) (realloc $realloc))
   )
 
   (instance $guest_inst
@@ -168,105 +296,181 @@ pub(crate) mod wasm_helpers {
   (export "cordis:plugin/guest@1.0.0" (instance $guest_inst))
 "#;
 
+  /// Builds a Component Model `.wasm` binary implementing `cordis:plugin/guest@1.0.0`.
+  ///
+  /// Provides a shared linear memory (`$mem`, `init_pages` pages) and bump-allocator `realloc`
+  /// starting at `heap_start`, optionally imports selected `cordis:plugin/host@1.0.0` functions
+  /// into `$impl_mod` under `"host"`, and wraps `impl_body` inside `(core module $impl_mod ...)`.
+  pub(crate) fn build_guest_component_wasm(imports: HostImports, init_pages: usize, heap_start: usize, impl_body: &str) -> Vec<u8> {
+    let any_host = imports.call || imports.provide || imports.emit || imports.log;
+
+    let mut host_import_block = String::new();
+    let mut host_lower_block = String::new();
+    let mut impl_host_imports = String::new();
+    let mut host_with_exports = String::new();
+
+    if any_host {
+      host_import_block.push_str("  (import \"cordis:plugin/host@1.0.0\" (instance $host\n");
+      if imports.log {
+        host_import_block.push_str("    (type $level (enum \"trace\" \"debug\" \"info\" \"warn\" \"error\"))\n");
+        host_import_block.push_str("    (export \"level\" (type $level_t (eq $level)))\n");
+        host_import_block.push_str("    (export \"log\" (func $log (param \"level\" $level_t) (param \"message\" string)))\n");
+        host_lower_block.push_str("  (alias export $host \"log\" (func $host_log))\n");
+        host_lower_block.push_str("  (core func $host_log_lower (canon lower (func $host_log) (memory $mem)))\n");
+        impl_host_imports.push_str("    (import \"host\" \"log\" (func $log (param i32 i32 i32)))\n");
+        host_with_exports.push_str("      (export \"log\" (func $host_log_lower))\n");
+      }
+      if imports.emit {
+        host_import_block.push_str("    (export \"emit\" (func $emit (param \"topic\" string) (param \"payload\" (list u8)) (result (result u32 (error string)))))\n");
+        host_lower_block.push_str("  (alias export $host \"emit\" (func $host_emit))\n");
+        host_lower_block.push_str("  (core func $host_emit_lower (canon lower (func $host_emit) (memory $mem) (realloc $realloc)))\n");
+        impl_host_imports.push_str("    (import \"host\" \"emit\" (func $emit (param i32 i32 i32 i32 i32)))\n");
+        host_with_exports.push_str("      (export \"emit\" (func $host_emit_lower))\n");
+      }
+      if imports.provide {
+        host_import_block.push_str("    (export \"provide\" (func $provide (param \"service\" string) (result (result (error string)))))\n");
+        host_lower_block.push_str("  (alias export $host \"provide\" (func $host_provide))\n");
+        host_lower_block.push_str("  (core func $host_provide_lower (canon lower (func $host_provide) (memory $mem) (realloc $realloc)))\n");
+        impl_host_imports.push_str("    (import \"host\" \"provide\" (func $provide (param i32 i32 i32)))\n");
+        host_with_exports.push_str("      (export \"provide\" (func $host_provide_lower))\n");
+      }
+      if imports.call {
+        host_import_block
+          .push_str("    (export \"call\" (func $call (param \"service\" string) (param \"method\" string) (param \"payload\" (list u8)) (result (result (list u8) (error string)))))\n");
+        host_lower_block.push_str("  (alias export $host \"call\" (func $host_call))\n");
+        host_lower_block.push_str("  (core func $host_call_lower (canon lower (func $host_call) (memory $mem) (realloc $realloc)))\n");
+        impl_host_imports.push_str("    (import \"host\" \"call\" (func $call (param i32 i32 i32 i32 i32 i32 i32)))\n");
+        host_with_exports.push_str("      (export \"call\" (func $host_call_lower))\n");
+      }
+      host_import_block.push_str("  ))\n");
+    }
+
+    let host_with_clause = if any_host { format!("    (with \"host\" (instance\n{host_with_exports}    ))\n") } else { String::new() };
+
+    let wat = format!(
+      r#"
+(component
+{host_import_block}  (core module $mem_mod
+    (memory (export "memory") {init_pages})
+    (global $bump (mut i32) (i32.const {heap_start}))
+    (func (export "realloc") (param i32 i32 i32 i32) (result i32)
+      (local $ptr i32)
+      (local $mask i32)
+      (local.set $mask (i32.sub (local.get 2) (i32.const 1)))
+      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
+      (global.set $bump (i32.add (local.get $ptr) (local.get 3)))
+      (local.get $ptr)
+    )
+  )
+  (core instance $mem_inst (instantiate $mem_mod))
+  (alias core export $mem_inst "memory" (core memory $mem))
+  (alias core export $mem_inst "realloc" (core func $realloc))
+{host_lower_block}  (core module $impl_mod
+    (import "env" "memory" (memory 1))
+{impl_host_imports}{impl_body}
+  )
+  (core instance $impl_inst (instantiate $impl_mod
+    (with "env" (instance (export "memory" (memory $mem))))
+{host_with_clause}  ))
+{GUEST_EXPORT_WAT}
+)
+"#
+    );
+
+    wat::parse_str(&wat).expect("valid guest component WAT")
+  }
+
   /// Builds a minimal Component Model `.wasm` binary implementing `cordis:plugin/guest@1.0.0`
   /// that returns `call_bytes` from `on-call`.
   pub(crate) fn build_static_plugin_wasm(call_bytes: &[u8], _event_bytes: &[u8]) -> Vec<u8> {
     let call_hex = escape_wat_bytes(call_bytes);
     let call_len = call_bytes.len();
-
-    let wat = format!(
-      r#"
-(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-
-    (data (i32.const 512) "{call_hex}")
-
-    (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+    let data_seg = if call_len > 0 { format!("    (data (i32.const 512) \"{call_hex}\")\n") } else { String::new() };
+    let body = format!(
+      r#"{data_seg}    (func (export "apply") (param i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.const 256)
     )
-
-    (func (export "on-event") (param $t_ptr i32) (param $t_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.const 256)
     )
-
-    (func (export "on-call") (param $s_ptr i32) (param $s_len i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 512))
       (i32.store (i32.const 264) (i32.const {call_len}))
       (i32.const 256)
     )
-
-    (func (export "dispose"))
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-{GUEST_EXPORT_WAT}
-)
-"#
+    (func (export "dispose"))"#
     );
+    build_guest_component_wasm(HostImports::NONE, 1, 4096, &body)
+  }
 
-    wat::parse_str(&wat).expect("valid static component WAT")
+  /// Builds a minimal no-op Component Model `.wasm` plugin binary.
+  pub(crate) fn build_minimal_plugin_wasm() -> Vec<u8> {
+    build_static_plugin_wasm(&[], &[])
   }
 
   /// Builds a Component Model `.wasm` binary whose `guest.apply` traps with `unreachable`.
   #[cfg(feature = "hmr")]
   pub(crate) fn build_trapping_init_plugin_wasm() -> Vec<u8> {
-    let wat = format!(
-      r#"
-(component
-  (core module $impl_mod
-    (memory (export "memory") 1)
-    (global $bump (mut i32) (i32.const 4096))
-    (func (export "realloc") (param $old_ptr i32) (param $old_size i32) (param $align i32) (param $new_size i32) (result i32)
-      (local $ptr i32)
-      (local $mask i32)
-      (local.set $mask (i32.sub (local.get $align) (i32.const 1)))
-      (local.set $ptr (i32.and (i32.add (global.get $bump) (local.get $mask)) (i32.xor (local.get $mask) (i32.const -1))))
-      (global.set $bump (i32.add (local.get $ptr) (local.get $new_size)))
-      (local.get $ptr)
-    )
-
-    (func (export "apply") (param $cfg_ptr i32) (param $cfg_len i32) (result i32)
+    build_guest_component_wasm(
+      HostImports::NONE,
+      1,
+      4096,
+      r#"    (func (export "apply") (param i32 i32) (result i32)
       unreachable
     )
-
-    (func (export "on-event") (param $t_ptr i32) (param $t_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.const 256)
     )
-
-    (func (export "on-call") (param $s_ptr i32) (param $s_len i32) (param $m_ptr i32) (param $m_len i32) (param $p_ptr i32) (param $p_len i32) (result i32)
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
       (i32.store (i32.const 256) (i32.const 0))
       (i32.store (i32.const 260) (i32.const 0))
       (i32.store (i32.const 264) (i32.const 0))
       (i32.const 256)
     )
+    (func (export "dispose"))"#,
+    )
+  }
 
-    (func (export "dispose"))
-  )
-
-  (core instance $impl_inst (instantiate $impl_mod))
-  (alias core export $impl_inst "memory" (core memory $memory))
-  (alias core export $impl_inst "realloc" (core func $realloc))
-{GUEST_EXPORT_WAT}
-)
-"#
+  /// Builds a Component Model `.wasm` plugin that calls `ssr::render_template` with `req`
+  /// during `apply` and forwards `Ok`/`Err` payloads to `probe::ok` / `probe::err`.
+  #[cfg(feature = "template")]
+  pub(crate) fn build_render_template_wasm(req: &cordis_package_sdk::services::ssr::RenderTemplateRequest) -> Vec<u8> {
+    let req_bytes = cordis_package_wasm::encode_postcard(req).expect("encode RenderTemplateRequest");
+    let req_hex = escape_wat_bytes(&req_bytes);
+    let req_len = req_bytes.len();
+    let body = format!(
+      r#"    (data (i32.const 512) "ssr")
+    (data (i32.const 520) "render_template")
+    (data (i32.const 544) "probe")
+    (data (i32.const 552) "ok")
+    (data (i32.const 560) "err")
+    (data (i32.const 1024) "{req_hex}")
+    (func (export "apply") (param i32 i32) (result i32)
+      (call $call (i32.const 512) (i32.const 3) (i32.const 520) (i32.const 15) (i32.const 1024) (i32.const {req_len}) (i32.const 128))
+      (if (i32.eq (i32.load8_u (i32.const 128)) (i32.const 0))
+        (then (call $call (i32.const 544) (i32.const 5) (i32.const 552) (i32.const 2) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+        (else (call $call (i32.const 544) (i32.const 5) (i32.const 560) (i32.const 3) (i32.load (i32.const 132)) (i32.load (i32.const 136)) (i32.const 160)))
+      )
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-event") (param i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "on-call") (param i32 i32 i32 i32 i32 i32) (result i32)
+      (i32.store (i32.const 256) (i32.const 0))
+      (i32.store (i32.const 260) (i32.const 0))
+      (i32.store (i32.const 264) (i32.const 0))
+      (i32.const 256)
+    )
+    (func (export "dispose"))"#
     );
-    wat::parse_str(&wat).expect("valid trapping component WAT")
+    build_guest_component_wasm(HostImports::CALL_ONLY, 1, 4096, &body)
   }
 
   #[cfg(feature = "hmr")]
