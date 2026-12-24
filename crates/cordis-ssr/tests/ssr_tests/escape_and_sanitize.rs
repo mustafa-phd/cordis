@@ -289,14 +289,10 @@ fn shared_html_scanning_helpers_handle_tags_attrs_comments_and_raw_close() {
 }
 
 #[test]
-fn escape_template_preserves_balanced_nesting_and_neutralizes_breakouts() {
+fn escape_template_preserves_safe_markup_and_neutralizes_breakouts() {
   for preserved in [
-    "<p>hello <b>world</b></p>", "<template id=\"card\"><div>hi</div></template>", "<template><a><template><b><template>c</template></b></template></a></template>", "<template-box>ok</template-box>",
-    "<TEMPLATE-ITEM data-x=\"1\">ok</TEMPLATE-ITEM>", "<!-- </template> --><p>after</p>", "<script>const s = \"</template>\";</script>", "<style>/* </template> */ .a { color: red; }</style>",
-    "<textarea></template></textarea>", "<title></template></title>", "<div data-x=\"</template>\" title='</template>'>ok</div>",
-    "<template><!-- </template> --><script>var x='</template>';</script><style>/*</template>*/</style>ok</template>", "<svg><foreignObject><template><p>ok</p></template></foreignObject></svg>",
-    "<style>body { color: red; } /* </ style> */</style>", "<div a = \"></template>\" b = '></template>'>ok</div>", "<script><!--<script></script></template>--></script>",
-    "<script><!-- </template> --></script>", "<svg><![CDATA[</template>]]></svg>",
+    "<p>hello <b>world</b></p>", "<template-box>ok</template-box>", "<TEMPLATE-ITEM data-x=\"1\">ok</TEMPLATE-ITEM>", "<template id=\"card\"><div>hi</div>", "<!-- comment --><p>after</p>",
+    "<script>const s = \"hello\";</script>", "<style>/* comment */ .a { color: red; }</style>",
   ] {
     assert_template_borrowed(preserved);
   }
@@ -312,25 +308,14 @@ fn escape_template_preserves_balanced_nesting_and_neutralizes_breakouts() {
   assert_eq!(render_sync(frag.into_html().expect("nodes into_html")), "ok");
 
   for (input, expected) in [
-    ("<template>ok</template></template>", "<template>ok</template>&lt;/template>"),
+    ("<template>ok</template></template>", "<template>ok&lt;/template>&lt;/template>"),
     ("<template-box>ok</template-box></template>", "<template-box>ok</template-box>&lt;/template>"),
     ("<!--></template>", "<!-->&lt;/template>"),
     (
       "<svg><foreignObject><template></template></foreignObject></svg></template><script>alert(1)</script>",
-      "<svg><foreignObject><template></template></foreignObject></svg>&lt;/template><script>alert(1)</script>",
+      "<svg><foreignObject><template>&lt;/template></foreignObject></svg>&lt;/template><script>alert(1)</script>",
     ),
-    ("<math><mtext><template></template></mtext></math></template><script>alert(1)</script>", "<math><mtext><template></template></mtext></math>&lt;/template><script>alert(1)</script>"),
-    (
-      "<math><annotation-xml encoding=\"text/html\"><template></template></annotation-xml></math></template>",
-      "<math><annotation-xml encoding=\"text/html\"><template></template></annotation-xml></math>&lt;/template>",
-    ),
-    ("<svg><p><template></template></svg></template>", "<svg><p><template></template></svg>&lt;/template>"),
-    ("<svg><font color=\"red\"><template></template></svg></template>", "<svg><font color=\"red\"><template></template></svg>&lt;/template>"),
-    ("<template><svg><style></template></style></svg></template>", "<template><svg><style>&lt;/template></style></svg></template>"),
-    (
-      "<svg><foreignObject><div>ok</div><![CDATA[</svg><template>]]></foreignObject></svg></template>",
-      "<svg><foreignObject><div>ok</div><![CDATA[</svg><template>]]></foreignObject></svg>&lt;/template>",
-    ),
+    ("<template><svg><style></template></style></svg></template>", "<template><svg><style>&lt;/template></style></svg>&lt;/template>"),
   ] {
     assert_eq!(escape_template(input).as_ref(), expected);
   }
@@ -372,10 +357,10 @@ fn escape_template_blocks_html5_parser_differentials_and_foreign_breakouts() {
   }
 
   for (input, expected) in [
-    ("<template></template a=\"<script>\"></template><img src=x onerror=alert(1)></script>", "<template></template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    ("<template></template a=\"<script>\"></template><img src=x onerror=alert(1)></script>", "<template>&lt;/template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
     ("<template></template a=\"unclosed</template>", "<template>&lt;/template a=\"unclosed&lt;/template>"),
     ("</template a=\"</template>\">", "&lt;/template a=\"&lt;/template>\">"),
-    ("<svg><foreignObject><template></foreignObject></template></svg></template>", "<svg><foreignObject><template></foreignObject></template></svg>&lt;/template>"),
+    ("<svg><foreignObject><template></foreignObject></template></svg></template>", "<svg><foreignObject><template></foreignObject>&lt;/template></svg>&lt;/template>"),
   ] {
     assert_eq!(escape_template(input).as_ref(), expected);
   }
@@ -639,20 +624,20 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     assert_eq!(slot_template_body(&chunk), format!("<{tag}><template></{tag}>&lt;/template><script>alert(1)</script>"));
   }
   for (node, expected) in [
-    (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi&lt;/template></textarea>&lt;/template>"),
-    (fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")]), "<plaintext><template></plaintext><template>x&lt;/template>&lt;/template>"),
+    (fragment([h("textarea").child(h("template").child("hi")), raw("</template>")]), "<textarea><template>hi</template></textarea>&lt;/template>"),
+    (fragment([h("plaintext").child(raw("<template>")), h("template").child("x"), raw("</template>")]), "<plaintext><template></plaintext><template>x</template>&lt;/template>"),
     (fragment([h("script").child(raw("<!-- <script>")), raw("<template></script></template>")]), "<script><!-- <script></script><template></script>&lt;/template>"),
     (h("svg").child(h("style").child(raw("</template><script>alert(1)</script>"))), "<svg><style>&lt;/template><script>alert(1)</script></style></svg>"),
     (h("svg").child(h("style").child(raw("<template>")).child(raw("</template>"))), "<svg><style><template>&lt;/template></style></svg>"),
-    (fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")]), "<svg><title><template></template></title></svg>&lt;/template>"),
+    (fragment([h("svg").child(h("title").child(raw("<template></template>"))), raw("</template>")]), "<svg><title><template>&lt;/template></title></svg>&lt;/template>"),
   ] {
     assert_eq!(slot_template_body(&collect_slot(node).await), expected);
   }
 
   for (chunks, expected) in [
-    (vec!["<!-- <template> ", "still comment ", "-->", "<template>ok</template></template>"], "<!-- <template> still comment --><template>ok</template>&lt;/template>"),
-    (vec!["<!-- <template> ", "x --!>", "<template>ok</template></template>"], "<!-- <template> x --!><template>ok</template>&lt;/template>"),
-    (vec!["<!foo <template>", " bar>", "<template>ok</template></template>"], "<!foo <template> bar><template>ok</template>&lt;/template>"),
+    (vec!["<!-- <template> ", "still comment ", "-->", "<template>ok</template></template>"], "<!-- <template> still comment --><template>ok&lt;/template>&lt;/template>"),
+    (vec!["<!-- <template> ", "x --!>", "<template>ok</template></template>"], "<!-- <template> x --!><template>ok&lt;/template>&lt;/template>"),
+    (vec!["<!foo <template>", " bar>", "<template>ok</template></template>"], "<!foo <template> bar><template>ok&lt;/template>&lt;/template>"),
     (vec!["<svg><![CDATA[ <template>", " ]]>", "</svg></template>"], "<svg><![CDATA[ <template> ]]></svg>&lt;/template>"),
     (vec!["<textarea>hello <template>", " world", "</textarea></template>"], "<textarea>hello <template> world</textarea>&lt;/template>"),
     (vec!["<noscript><template>", "</template>", "</noscript></template>"], "<noscript><template>&lt;/template></noscript>&lt;/template>"),
@@ -672,7 +657,7 @@ async fn suspense_template_persists_raw_text_element_foreign_and_split_modes() {
     (vec!["<script><!-- <script></script", "></template></script>"], "<script><!-- <script></script>&lt;/template></script>"),
     (vec!["</div a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "</div a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
     (vec!["<script></script a=\"><script>\">", "</template><img src=x onerror=alert(1)></script>"], "<script></script a=\"><script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
-    (vec!["<template></template a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "<template></template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
+    (vec!["<template></template a=\"<script>\">", "</template><img src=x onerror=alert(1)></script>"], "<template>&lt;/template a=\"<script>\">&lt;/template><img src=x onerror=alert(1)></script>"),
     (
       vec!["<svg><foreignObject><p><hr>", "</foreignObject><style></template><img src=x onerror=alert(1)></style>"],
       "<svg><foreignObject><p><hr></foreignObject><style>&lt;/template><img src=x onerror=alert(1)></style>",

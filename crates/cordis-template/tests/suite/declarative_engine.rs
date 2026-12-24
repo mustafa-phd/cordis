@@ -1754,7 +1754,7 @@ fn many_named_slots_o1_lookup_replay_fallback_and_bounded_alloc_weight() {
 
 #[test]
 fn bounds_vm_comparisons_by_fuel_and_depth_with_nested_numeric_and_nan_semantics() {
-  use cordis_template::eval::{VmBudget, eval_expression};
+  use cordis_template::{VmBudget, eval_expression};
 
   // 1. Nested Int/Float equality and IEEE 754 NaN inequality.
   let hosts = HostRegistry::new();

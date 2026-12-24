@@ -2,9 +2,9 @@
 
 #[cfg(not(target_arch = "wasm32"))]
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
-use base64::{DecodeError, Engine as _, engine::general_purpose::STANDARD};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use bytes::Bytes;
-use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits, encode_postcard};
+use cordis_integrity::codec::{DEFAULT_MAX_POSTCARD_DEPTH, decode_postcard_with_limits};
 use cordis_package_wasm::wire::services::http::is_valid_http_token;
 pub use cordis_package_wasm::wire::services::ssr::{FragmentBody, FragmentRequest, FragmentResponse, HeadElement, HtmlNode};
 use futures_util::{
@@ -28,7 +28,6 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
   m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-pub const DEFAULT_MAX_ISLAND_PROPS_BYTES: usize = 1024 * 1024;
 pub const MAX_HEAD_COLLECT_DEPTH: usize = 64;
 pub const FALLBACK: &str = "<section role=\"alert\"><p>This section is temporarily unavailable.</p></section>";
 
@@ -167,13 +166,6 @@ fn head_key(node: &Html) -> Option<HeadKey> {
     _ => None,
   }
 }
-fn head_element_key(el: &HeadElement) -> Option<HeadKey> {
-  match el {
-    HeadElement::Meta { name, .. } => Some((false, format!("mn:{}", name.to_ascii_lowercase()))),
-    HeadElement::Link { rel, href } => link_head_key(rel, Some(sanitize_url_attr(href).as_ref()), None),
-    HeadElement::Style(_) => None,
-  }
-}
 fn dedupe_push<T>(out: &mut Vec<T>, idx: &mut HeadIdx, k: Option<HeadKey>, x: T) {
   let Some(k) = k else { return out.push(x) };
   if let Some(&i) = idx.get(&k) {
@@ -240,13 +232,6 @@ impl HeadCollector {
     self.0
   }
 }
-pub fn dedupe_head_elements(items: impl IntoIterator<Item = HeadElement>) -> Vec<HeadElement> {
-  let (mut out, mut idx) = (Vec::new(), HeadIdx::new());
-  for el in items {
-    dedupe_push(&mut out, &mut idx, head_element_key(&el), el);
-  }
-  out
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PageInfo {
@@ -264,19 +249,11 @@ impl PageInfo {
     self
   }
 }
-pub trait AsyncRenderHeadHook: Send + Sync {
-  fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>>;
-}
-struct FnAsync<F>(F);
-impl<F: Fn(&PageInfo) -> Fut + Send + Sync, Fut: Future<Output = Vec<Html>> + Send + 'static> AsyncRenderHeadHook for FnAsync<F> {
-  fn render_head_async<'a>(&'a self, info: &'a PageInfo) -> BoxFuture<'a, Vec<Html>> {
-    Box::pin((self.0)(info))
-  }
-}
 type SyncHook = Box<dyn Fn(&PageInfo) -> Vec<Html> + Send + Sync>;
+type AsyncHook = Box<dyn Fn(&PageInfo) -> BoxFuture<'static, Vec<Html>> + Send + Sync>;
 enum HeadHook {
   Sync(SyncHook),
-  Async(Box<dyn AsyncRenderHeadHook>),
+  Async(AsyncHook),
 }
 #[derive(Default)]
 pub struct RenderHead(Vec<HeadHook>);
@@ -288,12 +265,9 @@ impl RenderHead {
     self.0.push(HeadHook::Sync(Box::new(f)));
     self
   }
-  pub fn register_async(&mut self, h: impl AsyncRenderHeadHook + 'static) -> &mut Self {
-    self.0.push(HeadHook::Async(Box::new(h)));
-    self
-  }
   pub fn register_async_fn<Fut: Future<Output = Vec<Html>> + Send + 'static>(&mut self, f: impl Fn(&PageInfo) -> Fut + Send + Sync + 'static) -> &mut Self {
-    self.register_async(FnAsync(f))
+    self.0.push(HeadHook::Async(Box::new(move |info| Box::pin(f(info)))));
+    self
   }
   fn wrap(lang: &'static str, info: &PageInfo, extra: Vec<Html>, body: Html) -> Html {
     let mut c = HeadCollector::default();
@@ -314,7 +288,8 @@ impl RenderHead {
     let mut futs = Vec::new();
     for (i, e) in self.0.iter().enumerate() {
       if let HeadHook::Async(h) = e {
-        futs.push(await_timeout(async move { Ok(h.render_head_async(info).await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64));
+        let fut = h(info);
+        futs.push(await_timeout(async move { Ok(fut.await) }, opts.boundary_timeout, opts.render_timeout, "head hook", i as u64));
       }
     }
     if futs.is_empty() {
@@ -350,25 +325,6 @@ impl RenderHead {
 
 pub fn decode_postcard<T: DeserializeOwned>(b: &[u8], max: usize) -> Result<T, SsrError> {
   decode_postcard_with_limits(b, max, DEFAULT_MAX_POSTCARD_DEPTH).map_err(|e| SsrError::Codec(e.to_string()))
-}
-pub fn encode_island_props<T: Serialize>(props: &T) -> Result<String, SsrError> {
-  Ok(STANDARD.encode(encode_postcard(props).map_err(|e| SsrError::Codec(e.to_string()))?))
-}
-pub fn decode_island_props<T: DeserializeOwned>(encoded: &str) -> Result<T, SsrError> {
-  let raw = decode_base64(encoded, DEFAULT_MAX_ISLAND_PROPS_BYTES)?;
-  decode_postcard(&raw, DEFAULT_MAX_ISLAND_PROPS_BYTES)
-}
-fn decode_base64(input: &str, max: usize) -> Result<Vec<u8>, SsrError> {
-  let b = input.as_bytes();
-  if b.len() > max.div_ceil(3).saturating_mul(4) || !b.len().is_multiple_of(4) {
-    return Err(SsrError::Codec("invalid base64 length".into()));
-  }
-  let out = STANDARD.decode(b).map_err(|e| match e {
-    DecodeError::InvalidPadding | DecodeError::InvalidByte(_, b'=') => SsrError::Codec("invalid base64 padding".into()),
-    DecodeError::InvalidLength(_) => SsrError::Codec("invalid base64 length".into()),
-    DecodeError::InvalidByte(_, _) | DecodeError::InvalidLastSymbol { .. } => SsrError::Codec("invalid base64".into()),
-  })?;
-  (out.len() <= max).then_some(out).ok_or_else(|| SsrError::Codec("base64 limit exceeded".into()))
 }
 
 pub trait IntoHtml {
@@ -426,7 +382,9 @@ impl IntoHtml for FragmentResponse {
 }
 
 pub fn render_head_elements(elements: &[HeadElement]) -> String {
-  render_sync_buffered(fragment(elements.iter().cloned().map(HeadElement::into_html)))
+  let (mut out, mut has_island) = (String::new(), false);
+  walk_v(elements.iter().cloned().map(HeadElement::into_html).collect(), &mut out, None, false, None, &mut has_island);
+  out
 }
 
 pub const DEFAULT_BOUNDARY_TIMEOUT: Duration = Duration::from_secs(15);
@@ -648,13 +606,10 @@ type SuspFut = BoxFuture<'static, Result<Html, SsrError>>;
 type PendItem = (u64, Option<Html>, SuspFut);
 type Pend = (Vec<PendItem>, u64);
 type InFlight = FuturesUnordered<BoxFuture<'static, (u64, Result<Html, SsrError>)>>;
-type HeadSpan = (usize, usize);
 #[derive(Default)]
 struct HeadState {
   hoisted: HeadCollector,
-  span: Option<HeadSpan>,
-  emitted: HashMap<HeadKey, HeadSpan>,
-  pending_ops: Vec<(Option<HeadSpan>, Vec<Seg>)>,
+  pos: Option<usize>,
 }
 
 async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &str, id: u64) -> Result<T, SsrError> {
@@ -718,19 +673,9 @@ enum Seg {
   HeadTag(&'static str, Vec<Html>),
   Slot(u64),
 }
-struct SyncSuspend {
-  err_fb: Option<Html>,
-  content: SuspFut,
-  head_ctx: Option<(String, Vec<Frame>)>,
-}
 enum Mode<'a> {
   Ooo(Option<&'a mut Pend>),
-  Sync(&'a mut Option<SyncSuspend>),
   InOrder(&'a mut Vec<Seg>, &'a mut Pend),
-}
-enum WalkOutcome {
-  Sync(String, bool),
-  Async(Box<InOrderState>),
 }
 enum DrainStop {
   Done,
@@ -760,31 +705,23 @@ fn prepend(q: &mut VecDeque<Seg>, segs: Vec<Seg>) {
 fn push_rev(st: &mut Vec<Frame>, v: Vec<Html>) {
   st.extend(v.into_iter().rev().map(Frame::Node));
 }
-fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, t: Option<&mut TemplateScanState>, p: Option<&mut Pend>, has_island: &mut bool) {
+fn walk_v(v: Vec<Html>, o: &mut String, h: Option<&mut HeadState>, in_template: bool, p: Option<&mut Pend>, has_island: &mut bool) {
   let mut st = Vec::with_capacity(v.len());
   push_rev(&mut st, v);
-  walk(&mut st, o, h, t, Mode::Ooo(p), has_island);
+  walk(&mut st, o, h, in_template, Mode::Ooo(p), has_island);
 }
-fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, mut tmpl: Option<&mut TemplateScanState>, mut mode: Mode<'_>, has_island: &mut bool) {
+fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>, in_template: bool, mut mode: Mode<'_>, has_island: &mut bool) {
   while let Some(f) = st.pop() {
     match f {
-      Frame::Close(t) => {
-        if let Some(state) = tmpl.as_deref_mut()
-          && !state.on_element_close(t)
-        {
-          out.extend(["&lt;/", t, ">"]);
-          continue;
-        }
-        out.extend(["</", t, ">"]);
-      }
+      Frame::Close(t) => out.extend(["</", t, ">"]),
       Frame::EndSlot(id) => {
         let _ = write!(out, "<!--/cordis-s-{id}-->");
       }
       Frame::Node(Html::Empty) => {}
       Frame::Node(Html::Text(t)) => write_escaped_text(&t, out),
       Frame::Node(Html::Raw(r)) => {
-        if let Some(state) = tmpl.as_deref_mut() {
-          write_escaped_template_with_state(&r, out, state);
+        if in_template {
+          write_escaped_template(&r, out);
         } else {
           out.push_str(&r);
         }
@@ -792,7 +729,7 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
       Frame::Node(Html::Fragment(v)) => push_rev(st, v),
       Frame::Node(Html::Head(v)) => match &mut mode {
         Mode::InOrder(segs, _) => push_seg(segs, out, Seg::Head(v)),
-        Mode::Ooo(_) | Mode::Sync(_) => {
+        Mode::Ooo(_) => {
           if let Some(hs) = head.as_deref_mut() {
             hs.hoisted.extend(v);
           } else {
@@ -813,60 +750,18 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
         }
         out.push('>');
         if !is_void_tag(tag) {
-          if tag.eq_ignore_ascii_case("head") && tmpl.is_none() {
+          if tag.eq_ignore_ascii_case("head") && !in_template {
             if let Mode::InOrder(segs, _) = &mut mode {
               push_seg(segs, out, Seg::HeadTag(tag, ch));
             } else if let Some(hs) = head.as_deref_mut() {
-              if hs.span.is_none() {
-                let mut local = std::mem::take(&mut hs.hoisted);
-                local.extend(ch);
-                let mut keys = vec![None; local.0.len()];
-                for (k, i) in local.1 {
-                  keys[i] = Some(k);
-                }
-                let head_start = out.len();
-                let mut iter = local.0.into_iter().zip(keys);
-                let mut sub_st = Vec::with_capacity(4);
-                let mut hit_suspense = false;
-                while let Some((child, key)) = iter.next() {
-                  let item_start = out.len();
-                  sub_st.push(Frame::Node(child));
-                  match &mut mode {
-                    Mode::Ooo(pend) => walk(&mut sub_st, out, None, None, Mode::Ooo(pend.as_deref_mut()), has_island),
-                    Mode::Sync(suspended) => {
-                      walk(&mut sub_st, out, None, None, Mode::Sync(suspended), has_island);
-                      if let Some(susp) = suspended.as_mut() {
-                        let partial = out.split_off(item_start);
-                        hs.span = Some((head_start, item_start));
-                        out.extend(["</", tag, ">"]);
-                        hs.hoisted.extend(iter.map(|(n, _)| n));
-                        susp.head_ctx = Some((partial, sub_st));
-                        hit_suspense = true;
-                        break;
-                      }
-                    }
-                    Mode::InOrder(..) => unreachable!(),
-                  }
-                  if let Some(k) = key {
-                    hs.emitted.insert(k, (item_start, out.len()));
-                  }
-                }
-                if hit_suspense {
-                  break;
-                }
-                hs.span = Some((head_start, out.len()));
-              } else {
-                hs.hoisted.extend(ch);
-              }
+              hs.hoisted.extend(ch);
+              hs.pos.get_or_insert(out.len());
               out.extend(["</", tag, ">"]);
             } else {
               st.push(Frame::Close(tag));
               push_rev(st, ch);
             }
           } else {
-            if let Some(state) = tmpl.as_deref_mut() {
-              state.on_element_open(tag, &attrs);
-            }
             st.push(Frame::Close(tag));
             push_rev(st, ch);
           }
@@ -886,10 +781,6 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
           v.push((id, err_fb.map(|b| *b), content));
           push_seg(segs, out, Seg::Slot(id));
         }
-        Mode::Sync(suspended) => {
-          **suspended = Some(SyncSuspend { err_fb: err_fb.map(|b| *b), content, head_ctx: None });
-          break;
-        }
         Mode::Ooo(pend) => {
           if let Some((v, nid)) = pend.as_deref_mut() {
             let id = *nid;
@@ -904,60 +795,20 @@ fn walk(st: &mut Vec<Frame>, out: &mut String, mut head: Option<&mut HeadState>,
     }
   }
 }
-fn patch_head(mut html: String, span: Option<HeadSpan>, mut replacements: Vec<(usize, usize, String)>, mut appends: String, extra_cap: usize) -> String {
-  if replacements.is_empty() && appends.is_empty() {
+fn splice_head(mut html: String, pos: Option<usize>, mut head_html: String, extra_cap: usize) -> String {
+  if head_html.is_empty() {
     html.reserve(extra_cap);
     return html;
   }
-  if let Some((head_start, head_end)) = span {
-    if replacements.is_empty() {
-      html.reserve(appends.len() + extra_cap);
-      html.insert_str(head_end, &appends);
-      return html;
-    }
-    replacements.sort_unstable_by_key(|r| r.0);
-    let mut new_head = String::with_capacity((head_end - head_start) + appends.len());
-    let mut cursor = head_start;
-    for (s, e, rep) in replacements {
-      new_head.extend([&html[cursor..s], &rep]);
-      cursor = e;
-    }
-    new_head.extend([&html[cursor..head_end], &appends]);
-    html.reserve(new_head.len().saturating_sub(head_end - head_start) + extra_cap);
-    html.replace_range(head_start..head_end, &new_head);
-    return html;
+  let insert_at = pos.or_else(|| find_raw_tag_close(&html, "head").map(|(p, _)| p)).unwrap_or(0);
+  if html.is_empty() || insert_at == 0 {
+    head_html.reserve(html.len() + extra_cap);
+    head_html.push_str(&html);
+    return head_html;
   }
-  if html.is_empty() {
-    appends.reserve(extra_cap);
-    return appends;
-  }
-  let pos = find_raw_tag_close(&html, "head").map_or(0, |(p, _)| p);
-  if pos == 0 {
-    appends.reserve(html.len() + extra_cap);
-    appends.push_str(&html);
-    return appends;
-  }
-  html.reserve(appends.len() + extra_cap);
-  html.insert_str(pos, &appends);
+  html.reserve(head_html.len() + extra_cap);
+  html.insert_str(insert_at, &head_html);
   html
-}
-enum HoistTarget {
-  Skip,
-  Replace(HeadSpan),
-  Append,
-}
-fn resolve_hoist_target(emitted: &mut HashMap<HeadKey, HeadSpan>, node: &Html) -> HoistTarget {
-  match head_key(node) {
-    Some(k) if k.0 => match emitted.entry(k) {
-      std::collections::hash_map::Entry::Vacant(e) => {
-        e.insert((0, 0));
-        HoistTarget::Append
-      }
-      std::collections::hash_map::Entry::Occupied(_) => HoistTarget::Skip,
-    },
-    Some(k) => emitted.get(&k).copied().map_or(HoistTarget::Append, HoistTarget::Replace),
-    None => HoistTarget::Append,
-  }
 }
 fn script_open(nonce: Option<&str>) -> String {
   nonce.map_or_else(|| "<script>".into(), |n| format!("<script nonce=\"{}\">", escape_attr(n)))
@@ -976,36 +827,9 @@ fn maybe_append_island_runtime(html: &mut String, has_island: bool, nonce: Optio
     html.push_str(CLOSING_TAIL);
   }
 }
-fn render_hoisted_ooo(hs: &mut HeadState, mut pend: Option<&mut Pend>, has_island: &mut bool) -> (Vec<(usize, usize, String)>, String) {
-  let nodes = std::mem::take(&mut hs.hoisted).0;
-  if nodes.is_empty() {
-    return (Vec::new(), String::new());
-  }
-  let (mut replacements, mut appends) = (Vec::new(), String::new());
-  for node in nodes {
-    match resolve_hoist_target(&mut hs.emitted, &node) {
-      HoistTarget::Skip => {}
-      HoistTarget::Replace((s, e)) => {
-        let mut buf = String::new();
-        walk_v(vec![node], &mut buf, None, None, pend.as_deref_mut(), has_island);
-        replacements.push((s, e, buf));
-      }
-      HoistTarget::Append => walk_v(vec![node], &mut appends, None, None, pend.as_deref_mut(), has_island),
-    }
-  }
-  (replacements, appends)
-}
-fn render_sync_buffered(html: Html) -> String {
-  let (mut out, mut hs, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), false);
-  walk_v(vec![html], &mut out, Some(&mut hs), None, None, &mut has_island);
-  let (replacements, appends) = render_hoisted_ooo(&mut hs, None, &mut has_island);
-  patch_head(out, hs.span, replacements, appends, 0)
-}
 fn write_template(id_attr: impl fmt::Display, nodes: Vec<Html>, head: Option<&mut HeadState>, out: &mut String, p: Option<&mut Pend>, has_island: &mut bool) {
   let _ = write!(out, "<template {id_attr}>");
-  let mut state = TemplateScanState::default();
-  walk_v(nodes, out, head, Some(&mut state), p, has_island);
-  state.close_unclosed_templates(out);
+  walk_v(nodes, out, head, true, p, has_island);
   out.push_str("</template>");
 }
 fn write_slot(id: u64, body: Html, open: &str, em: &mut HashSet<HeadKey>, out: &mut String, mut p: Option<&mut Pend>, island_emitted: &mut bool) {
@@ -1050,19 +874,20 @@ fn make_to(opts: &RenderOptions) -> To {
 
 fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
   let (mut shell, mut hs, mut pend, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), (Vec::new(), 0u64), false);
-  walk_v(vec![html], &mut shell, Some(&mut hs), None, Some(&mut pend), &mut has_island);
-  let (replacements, appends) = render_hoisted_ooo(&mut hs, Some(&mut pend), &mut has_island);
+  walk_v(vec![html], &mut shell, Some(&mut hs), false, Some(&mut pend), &mut has_island);
+  let em: HashSet<HeadKey> = hs.hoisted.1.keys().filter(|k| k.0).cloned().collect();
+  let mut head_html = String::new();
+  walk_v(hs.hoisted.0, &mut head_html, None, false, Some(&mut pend), &mut has_island);
   let (pending, nid) = pend;
   if pending.is_empty() {
-    let mut init = patch_head(shell, hs.span, replacements, appends, 0);
+    let mut init = splice_head(shell, hs.pos, head_html, 0);
     maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref());
     return Box::pin(iter((!init.is_empty()).then_some(Ok(init))));
   }
-  let em: HashSet<HeadKey> = hs.emitted.into_keys().filter(|k| k.0).collect();
   let open = script_open(opts.nonce.as_deref());
   let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
   let extra = open.len() + SWAP_RUNTIME_BODY.len() + "</script>".len() + if has_island { open.len() + ISLAND_RUNTIME_BODY.len() + "</script>".len() } else { 0 };
-  let mut init = patch_head(shell, hs.span, replacements, appends, extra);
+  let mut init = splice_head(shell, hs.pos, head_html, extra);
   let _ = write!(init, "{open}{SWAP_RUNTIME_BODY}</script>");
   if has_island {
     let _ = write!(init, "{open}{ISLAND_RUNTIME_BODY}</script>");
@@ -1109,75 +934,10 @@ fn out_of_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
 }
 fn walk_in_order(st: &mut Vec<Frame>, segs: &mut Vec<Seg>, pend: &mut Pend, has_island: &mut bool) {
   let mut tail_out = String::new();
-  walk(st, &mut tail_out, None, None, Mode::InOrder(segs, pend), has_island);
+  walk(st, &mut tail_out, None, false, Mode::InOrder(segs, pend), has_island);
   if !tail_out.is_empty() {
     segs.push(Seg::Html(tail_out));
   }
-}
-fn build_suspense_segs(prefix: String, slot_id: u64, mut st: Vec<Frame>, pend: &mut Pend, has_island: &mut bool) -> Vec<Seg> {
-  let mut segs = Vec::new();
-  if !prefix.is_empty() {
-    segs.push(Seg::Html(prefix));
-  }
-  segs.push(Seg::Slot(slot_id));
-  walk_in_order(&mut st, &mut segs, pend, has_island);
-  segs
-}
-fn init_async_state(segs: Vec<Seg>, hs: HeadState, pend: Pend, has_island: bool, opts: &RenderOptions, to: To) -> WalkOutcome {
-  let mut state =
-    InOrderState { q: VecDeque::from(segs), hs, has_island, nonce: opts.nonce.clone(), to, mode: opts.error_mode, fb: opts.error_fallback.clone(), nid: pend.1, ..InOrderState::default() };
-  spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
-  WalkOutcome::Async(Box::new(state))
-}
-fn walk_or_in_order(html: Html, opts: &RenderOptions) -> WalkOutcome {
-  let to = make_to(opts);
-  let (mut out, mut hs, mut st, mut suspended, mut has_island) = (String::with_capacity(initial_capacity(&html)), HeadState::default(), vec![Frame::Node(html)], None, false);
-  walk(&mut st, &mut out, Some(&mut hs), None, Mode::Sync(&mut suspended), &mut has_island);
-  if let Some(susp) = suspended {
-    let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
-    let mut segs = Vec::new();
-    if !out.is_empty() {
-      segs.push(Seg::Html(out));
-    }
-    if let Some((partial, sub_st)) = susp.head_ctx {
-      hs.pending_ops.push((None, build_suspense_segs(partial, 0, sub_st, &mut pend, &mut has_island)));
-    } else {
-      segs.push(Seg::Slot(0));
-    }
-    walk_in_order(&mut st, &mut segs, &mut pend, &mut has_island);
-    return init_async_state(segs, hs, pend, has_island, opts, to);
-  }
-  if hs.hoisted.0.is_empty() {
-    return WalkOutcome::Sync(out, has_island);
-  }
-  let (mut replacements, mut appends) = (Vec::new(), String::new());
-  let mut iter = std::mem::take(&mut hs.hoisted).0.into_iter();
-  while let Some(node) = iter.next() {
-    let target = match resolve_hoist_target(&mut hs.emitted, &node) {
-      HoistTarget::Skip => continue,
-      HoistTarget::Replace(span) => Some(span),
-      HoistTarget::Append => None,
-    };
-    let (mut sub_st, mut buf) = (vec![Frame::Node(node)], String::new());
-    walk(&mut sub_st, &mut buf, None, None, Mode::Sync(&mut suspended), &mut has_island);
-    if let Some(susp) = suspended {
-      hs.pending_ops.extend(replacements.into_iter().map(|(s, e, rep)| (Some((s, e)), vec![Seg::Html(rep)])));
-      if !appends.is_empty() {
-        hs.pending_ops.push((None, vec![Seg::Html(appends)]));
-      }
-      let mut pend: Pend = (vec![(0, susp.err_fb, susp.content)], 1);
-      hs.pending_ops.push((target, build_suspense_segs(buf, 0, sub_st, &mut pend, &mut has_island)));
-      hs.hoisted.extend(iter);
-      let segs = (!out.is_empty()).then_some(Seg::Html(out)).into_iter().collect();
-      return init_async_state(segs, hs, pend, has_island, opts, to);
-    }
-    if let Some((s, e)) = target {
-      replacements.push((s, e, buf));
-    } else {
-      appends.push_str(&buf);
-    }
-  }
-  WalkOutcome::Sync(patch_head(out, hs.span, replacements, appends, 0), has_island)
 }
 #[derive(Default)]
 struct InOrderState {
@@ -1197,6 +957,24 @@ struct InOrderState {
   err_fbs: HashMap<u64, Html>,
 }
 impl InOrderState {
+  fn from_html(html: Html, opts: &RenderOptions) -> Self {
+    let (to, cap) = (make_to(opts), initial_capacity(&html));
+    let (mut st, mut segs, mut pend, mut has_island) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), 0u64), false);
+    walk_in_order(&mut st, &mut segs, &mut pend, &mut has_island);
+    let mut state = Self {
+      q: VecDeque::from(segs),
+      out: String::with_capacity(cap),
+      has_island,
+      nonce: opts.nonce.clone(),
+      to,
+      mode: opts.error_mode,
+      fb: opts.error_fallback.clone(),
+      nid: pend.1,
+      ..Self::default()
+    };
+    spawn_all(pend.0, None, &mut state.err_fbs, &mut state.inf, to);
+    state
+  }
   fn walk(&mut self, html: Html) -> Vec<Seg> {
     let (mut st, mut segs, mut pend) = (vec![Frame::Node(html)], Vec::new(), (Vec::new(), self.nid));
     walk_in_order(&mut st, &mut segs, &mut pend, &mut self.has_island);
@@ -1228,7 +1006,7 @@ impl InOrderState {
         }
         Seg::HeadTag(tag, ch) if hoist_head && !self.flushed => {
           self.hs.hoisted.extend(ch);
-          self.hs.span.get_or_insert((out.len(), out.len()));
+          self.hs.pos.get_or_insert(out.len());
           out.extend(["</", tag, ">"]);
         }
         Seg::HeadTag(tag, ch) => {
@@ -1240,7 +1018,7 @@ impl InOrderState {
           Some(Err(e)) if self.mode == ErrorMode::Strict => return DrainStop::StrictErr(id, e),
           Some(Err(e)) => {
             if let Some(node) = self.err_fbs.remove(&id) {
-              walk_v(vec![node], out, None, None, None, &mut self.has_island);
+              walk_v(vec![node], out, None, false, None, &mut self.has_island);
             } else {
               out.push_str(&fallback_html(self.fb.as_ref(), &e));
             }
@@ -1266,43 +1044,21 @@ impl InOrderState {
     self.ready.insert(id, entry);
     true
   }
-  async fn drain_segs(&mut self, segs: Vec<Seg>, out: &mut String) -> Result<(), SsrError> {
-    let mut hq = VecDeque::from(segs);
-    loop {
-      match self.drain_queue(&mut hq, out, false) {
-        DrainStop::Done => return Ok(()),
-        DrainStop::StrictErr(_, e) => return Err(e),
-        DrainStop::Blocked if !self.poll_next().await => return Ok(()),
-        DrainStop::Blocked => {}
+  async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
+    let (nodes, pos) = (std::mem::take(&mut self.hs.hoisted).0, self.hs.pos.take());
+    let mut head_html = String::new();
+    if !nodes.is_empty() {
+      let mut hq = VecDeque::from(self.walk(Html::Fragment(nodes)));
+      loop {
+        match self.drain_queue(&mut hq, &mut head_html, false) {
+          DrainStop::Done => break,
+          DrainStop::StrictErr(_, e) => return Err(e),
+          DrainStop::Blocked if !self.poll_next().await => break,
+          DrainStop::Blocked => {}
+        }
       }
     }
-  }
-  async fn drain_target(&mut self, target: Option<HeadSpan>, segs: Vec<Seg>, replacements: &mut Vec<(usize, usize, String)>, appends: &mut String) -> Result<(), SsrError> {
-    if let Some((s, e)) = target {
-      let mut buf = String::new();
-      self.drain_segs(segs, &mut buf).await?;
-      replacements.push((s, e, buf));
-    } else {
-      self.drain_segs(segs, appends).await?;
-    }
-    Ok(())
-  }
-  async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-    let (pending_ops, nodes, span, mut emitted) = (std::mem::take(&mut self.hs.pending_ops), std::mem::take(&mut self.hs.hoisted).0, self.hs.span.take(), std::mem::take(&mut self.hs.emitted));
-    let (mut replacements, mut appends) = (Vec::new(), String::new());
-    for (target, segs) in pending_ops {
-      self.drain_target(target, segs, &mut replacements, &mut appends).await?;
-    }
-    for node in nodes {
-      let target = match resolve_hoist_target(&mut emitted, &node) {
-        HoistTarget::Skip => continue,
-        HoistTarget::Replace(span) => Some(span),
-        HoistTarget::Append => None,
-      };
-      let segs = self.walk(node);
-      self.drain_target(target, segs, &mut replacements, &mut appends).await?;
-    }
-    let mut chunk = (!self.out.is_empty() || !replacements.is_empty() || !appends.is_empty()).then(|| patch_head(std::mem::take(&mut self.out), span, replacements, appends, 0));
+    let mut chunk = (!self.out.is_empty() || !head_html.is_empty()).then(|| splice_head(std::mem::take(&mut self.out), pos, head_html, 0));
     if is_final && self.has_island && !self.island_emitted {
       self.island_emitted = true;
       let html = chunk.get_or_insert_with(String::new);
@@ -1329,13 +1085,7 @@ fn finish_flush(res: Result<Option<String>, SsrError>, s: InOrderState) -> Optio
   }
 }
 fn in_order_stream(html: Html, opts: RenderOptions) -> HtmlStream {
-  let st = match walk_or_in_order(html, &opts) {
-    WalkOutcome::Sync(mut out, has_island) => {
-      maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref());
-      return Box::pin(iter((!out.is_empty()).then_some(Ok(out))));
-    }
-    WalkOutcome::Async(st) => *st,
-  };
+  let st = InOrderState::from_html(html, &opts);
   Box::pin(unfold(st, |mut s| async move {
     loop {
       let stop = s.drain_self();
@@ -1369,13 +1119,7 @@ pub async fn render_to_string(html: Html) -> String {
   render_to_string_with_options(html, &RenderOptions::default()).await.expect("Fallback")
 }
 pub async fn render_to_string_with_options(html: Html, opts: &RenderOptions) -> Result<String, SsrError> {
-  match walk_or_in_order(html, opts) {
-    WalkOutcome::Sync(mut out, has_island) => {
-      maybe_append_island_runtime(&mut out, has_island, opts.nonce.as_deref());
-      Ok(out)
-    }
-    WalkOutcome::Async(state) => state.render_buffered().await,
-  }
+  InOrderState::from_html(html, opts).render_buffered().await
 }
 pub fn render_stream(html: Html) -> HtmlStream {
   render_stream_with_options(html, RenderOptions::default())
@@ -1413,24 +1157,11 @@ fn has_ascii_prefix(s: &str, prefix: &[u8]) -> bool {
 fn name_len(s: &str) -> usize {
   s.bytes().take_while(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':')).count()
 }
+pub fn html_tag_name_len(s: &str) -> usize {
+  if s.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) { 1 + name_len(&s[1..]) } else { 0 }
+}
 fn is_tag_boundary(s: &str, n: usize, allow_gt: bool) -> bool {
   s.as_bytes().get(n).is_none_or(|&c| c.is_ascii_whitespace() || c == b'/' || (allow_gt && c == b'>'))
-}
-
-fn raw_text_mode(tag: &str) -> Option<LexMode> {
-  lower_ascii(tag, &mut [0; 16]).and_then(|low| match low {
-    b"iframe" => Some(LexMode::RawText("iframe")),
-    b"noembed" => Some(LexMode::RawText("noembed")),
-    b"noframes" => Some(LexMode::RawText("noframes")),
-    b"noscript" => Some(LexMode::Noscript),
-    b"plaintext" => Some(LexMode::Plaintext),
-    b"script" => Some(LexMode::Script(ScriptState::Data)),
-    b"style" => Some(LexMode::RawText("style")),
-    b"textarea" => Some(LexMode::RawText("textarea")),
-    b"title" => Some(LexMode::RawText("title")),
-    b"xmp" => Some(LexMode::RawText("xmp")),
-    _ => None,
-  })
 }
 
 fn allowlisted_fragment_tag(tag: &str) -> Option<&'static str> {
@@ -1450,22 +1181,13 @@ preds!(
   fn is_allowed_fragment_attr(n) = is_ascii_lower!(n, b"alt" | b"class" | b"href" | b"id" | b"rel" | b"role" | b"src" | b"srcset" | b"target" | b"title");
   fn is_safe_url_scheme(s) = is_ascii_lower!(s, b"http" | b"https" | b"mailto" | b"tel");
   pub fn is_void_tag(t) = is_ascii_lower!(t, b"area" | b"base" | b"br" | b"col" | b"embed" | b"hr" | b"img" | b"input" | b"link" | b"meta" | b"source" | b"track" | b"wbr");
+  pub fn is_raw_text_tag(t) = is_ascii_lower!(t, b"style" | b"script" | b"textarea" | b"title" | b"xmp" | b"noembed" | b"noframes" | b"plaintext");
   pub fn is_url_attr(n) = is_ascii_lower!(n, b"src" | b"href" | b"cite" | b"data" | b"action" | b"poster" | b"formaction" | b"xlink:href");
   fn valid_name(n) = !n.is_empty() && name_len(n) == n.len();
   pub fn is_event_handler_attr(n) = n.len() > 2 && n.as_bytes()[..2].eq_ignore_ascii_case(b"on");
   pub fn is_srcdoc_attr(n) = n.eq_ignore_ascii_case("srcdoc");
   pub fn is_srcset_attr(n) = n.eq_ignore_ascii_case("srcset");
-  fn is_font_breakout_attr(n) = is_ascii_lower!(n, b"color" | b"face" | b"size");
-  fn is_annotation_xml_html_encoding(v) = v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml");
 );
-
-fn is_foreign_breakout_tag_name(tag: &str) -> bool {
-  const TAGS: &[&[u8]] = &[
-    b"b", b"big", b"blockquote", b"body", b"br", b"center", b"code", b"dd", b"div", b"dl", b"dt", b"em", b"embed", b"h1", b"h2", b"h3", b"h4", b"h5", b"h6", b"head", b"hr", b"i", b"img", b"li",
-    b"listing", b"menu", b"meta", b"nobr", b"ol", b"p", b"pre", b"ruby", b"s", b"small", b"span", b"strike", b"strong", b"sub", b"sup", b"table", b"tt", b"u", b"ul", b"var",
-  ];
-  lower_ascii(tag, &mut [0; 16]).is_some_and(|low| TAGS.binary_search(&low).is_ok())
-}
 
 type FindFn = fn(&str, usize) -> Option<usize>;
 type EmitFn = fn(&str, usize, &mut String) -> usize;
@@ -1490,33 +1212,16 @@ fn esc_byte(s: &str, p: usize, o: &mut String) -> usize {
   1
 }
 fn find_attr_escape(s: &str, i: usize) -> Option<usize> {
-  const LO: u64 = 0x0101_0101_0101_0101;
-  const HI: u64 = 0x8080_8080_8080_8080;
-  const AMP: u64 = LO * b'&' as u64;
-  const LT: u64 = LO * b'<' as u64;
-  const GT: u64 = LO * b'>' as u64;
-  const QUOT: u64 = LO * b'"' as u64;
-  const APOS: u64 = LO * b'\'' as u64;
-
-  #[inline(always)]
-  const fn has_zero(x: u64) -> u64 {
-    x.wrapping_sub(LO) & !x & HI
-  }
-
-  let (chunks, tail) = s.as_bytes()[i..].as_chunks::<8>();
-  let mut offset = 0;
-  for chunk in chunks {
-    let w = u64::from_le_bytes(*chunk);
-    let m = has_zero(w ^ AMP) | has_zero(w ^ LT) | has_zero(w ^ GT) | has_zero(w ^ QUOT) | has_zero(w ^ APOS);
-    if m != 0 {
-      return Some(i + offset + (m.trailing_zeros() as usize >> 3));
+  s.as_bytes()[i..].iter().position(|b| matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'')).map(|r| i + r)
+}
+fn find_template_close(s: &str, mut i: usize) -> Option<usize> {
+  let b = s.as_bytes();
+  while let Some(rel) = memchr(b'<', &b[i..]) {
+    let pos = i + rel;
+    if s[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && is_tag_boundary(a, 8, true)) {
+      return Some(pos);
     }
-    offset += 8;
-  }
-  for (j, &b) in tail.iter().enumerate() {
-    if matches!(b, b'&' | b'<' | b'>' | b'"' | b'\'') {
-      return Some(i + offset + j);
-    }
+    i = pos + 1;
   }
   None
 }
@@ -1531,390 +1236,9 @@ def_esc!(
     escape_text, write_escaped_text, |s: &str, i: usize| memchr3(b'&', b'<', b'>', &s.as_bytes()[i..]).map(|r| i + r), esc_byte;
     escape_attr, write_escaped_attr, find_attr_escape, esc_byte;
     escape_style, write_escaped_style, |s: &str, mut i: usize| { let b = s.as_bytes(); while let Some(r) = memchr(b'<', &b[i..]) { if b.get(i + r + 1) == Some(&b'/') { return Some(i + r); } i += r + 1; } None }, |_, _, o| { o.push_str("<\\/"); 2 };
+    escape_template, write_escaped_template, find_template_close, |_, _, o| { o.push_str("&lt;"); 1 };
     escape_script_json, write_escaped_script_json, |s: &str, i: usize| s[i..].find(['<', '>', '&', '\u{2028}', '\u{2029}']).map(|r| i + r), |s: &str, p: usize, o: &mut String| { let c = s[p..].chars().next().expect("valid"); o.push_str(match c { '<' => r"\u003c", '>' => r"\u003e", '&' => r"\u0026", '\u{2028}' => r"\u2028", _ => r"\u2029" }); c.len_utf8() };
 );
-
-fn hash_tag_ascii_lower(tag: &str) -> u64 {
-  tag.bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(b.to_ascii_lowercase())).wrapping_mul(0x0100_0000_01b3))
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Integration {
-  None,
-  Html,
-  MathText,
-}
-
-const MAX_HTML_IN_FOREIGN: usize = 64;
-
-#[derive(Clone, Copy)]
-enum ScanScope {
-  Template,
-  Foreign { svg: bool, integration: Integration, tag_hash: u64, allow_cdata: bool },
-  HtmlInForeign(u64),
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum LexMode {
-  #[default]
-  Data,
-  RawText(&'static str),
-  Noscript,
-  Script(ScriptState),
-  Plaintext,
-  Comment,
-  Cdata,
-  BogusComment,
-  FailClosed,
-}
-
-#[derive(Default)]
-struct TemplateScanState {
-  stack: Vec<ScanScope>,
-  template_depth: usize,
-  mode: LexMode,
-}
-
-impl TemplateScanState {
-  fn in_foreign_for_start_tag(&self, tag: &str) -> bool {
-    match self.stack.last() {
-      Some(ScanScope::Foreign { integration: Integration::None, .. }) => true,
-      Some(ScanScope::Foreign { integration: Integration::MathText, .. }) => tag.eq_ignore_ascii_case("mglyph") || tag.eq_ignore_ascii_case("malignmark"),
-      _ => false,
-    }
-  }
-  fn in_foreign_html_depth(&self) -> Option<usize> {
-    let mut count = 0;
-    for scope in self.stack.iter().rev() {
-      match scope {
-        ScanScope::HtmlInForeign(_) => count += 1,
-        ScanScope::Foreign { .. } => return Some(count),
-        ScanScope::Template => return None,
-      }
-    }
-    None
-  }
-  fn pop_foreign_until_html_or_integration(&mut self) {
-    while matches!(self.stack.last(), Some(ScanScope::Foreign { integration: Integration::None, .. })) {
-      self.stack.pop();
-    }
-  }
-  fn foreign_integration(svg: bool, tag: &str, html_encoding: bool) -> Integration {
-    lower_ascii(tag, &mut [0; 16]).map_or(Integration::None, |low| match (svg, low) {
-      (true, b"foreignobject" | b"desc" | b"title") => Integration::Html,
-      (false, b"mi" | b"mo" | b"mn" | b"ms" | b"mtext") => Integration::MathText,
-      (false, b"annotation-xml") if html_encoding => Integration::Html,
-      _ => Integration::None,
-    })
-  }
-  fn on_start_tag(&mut self, tag: &str, self_closing: bool, font_breakout: bool, html_encoding: bool, raw_text_self_contained: bool) -> bool {
-    if self.in_foreign_for_start_tag(tag) {
-      if is_foreign_breakout_tag_name(tag) || (tag.eq_ignore_ascii_case("font") && font_breakout) {
-        self.pop_foreign_until_html_or_integration();
-      } else {
-        if !self_closing && let Some(&ScanScope::Foreign { svg, allow_cdata, .. }) = self.stack.last() {
-          self.stack.push(ScanScope::Foreign { svg, integration: Self::foreign_integration(svg, tag, html_encoding), tag_hash: hash_tag_ascii_lower(tag), allow_cdata });
-        }
-        return false;
-      }
-    }
-    if tag.eq_ignore_ascii_case("svg") || tag.eq_ignore_ascii_case("math") {
-      if !self_closing {
-        self.stack.push(ScanScope::Foreign { svg: tag.len() == 3, integration: Integration::None, tag_hash: hash_tag_ascii_lower(tag), allow_cdata: true });
-      }
-      return false;
-    }
-    if tag.eq_ignore_ascii_case("template") {
-      self.stack.push(ScanScope::Template);
-      self.template_depth += 1;
-      return false;
-    }
-    if !raw_text_self_contained
-      && !is_void_tag(tag)
-      && let Some(depth) = self.in_foreign_html_depth()
-    {
-      if depth < MAX_HTML_IN_FOREIGN {
-        self.stack.push(ScanScope::HtmlInForeign(hash_tag_ascii_lower(tag)));
-      } else {
-        self.mode = LexMode::FailClosed;
-        return false;
-      }
-    }
-    true
-  }
-  fn on_start_tag_raw(&mut self, tag: &str, attrs: &str, self_closing: bool) -> bool {
-    let (mut font_breakout, mut html_encoding) = (false, false);
-    if tag.eq_ignore_ascii_case("font") || tag.eq_ignore_ascii_case("annotation-xml") {
-      let mut s = attrs;
-      while let Some((name, val, rest)) = scan_html_attr(s) {
-        s = rest;
-        font_breakout |= is_font_breakout_attr(name);
-        html_encoding |= name.eq_ignore_ascii_case("encoding") && val.is_some_and(is_annotation_xml_html_encoding);
-      }
-    }
-    self.on_start_tag(tag, self_closing, font_breakout, html_encoding, raw_text_mode(tag).is_some())
-  }
-  fn on_element_open(&mut self, tag: &str, attrs: &[(Cow<'static, str>, Cow<'static, str>)]) {
-    if self.mode != LexMode::Data {
-      return;
-    }
-    let font_breakout = tag.eq_ignore_ascii_case("font") && attrs.iter().any(|(k, _)| is_font_breakout_attr(k));
-    let html_encoding = tag.eq_ignore_ascii_case("annotation-xml") && attrs.iter().any(|(k, v)| k.eq_ignore_ascii_case("encoding") && is_annotation_xml_html_encoding(v));
-    let raw_mode = raw_text_mode(tag);
-    if self.on_start_tag(tag, false, font_breakout, html_encoding, raw_mode.is_some())
-      && let Some(mode) = raw_mode
-    {
-      self.mode = mode;
-    }
-  }
-  fn can_close_template(&self) -> bool {
-    self.template_depth > 0 && matches!(self.stack.last(), Some(ScanScope::Template))
-  }
-  fn on_template_close(&mut self) -> bool {
-    let ok = self.can_close_template();
-    if ok {
-      self.stack.pop();
-      self.template_depth -= 1;
-    }
-    ok
-  }
-  fn pop_foreign(&mut self, target: u64, end_exclusive: usize, unwound_html: bool) {
-    let start = end_exclusive.saturating_sub(64);
-    let mut hit_cap = !unwound_html && start > 0;
-    for idx in (start..end_exclusive).rev() {
-      match self.stack[idx] {
-        ScanScope::Template | ScanScope::HtmlInForeign(_) => {
-          hit_cap = false;
-          break;
-        }
-        ScanScope::Foreign { tag_hash, .. } if tag_hash == target => {
-          self.stack.truncate(idx);
-          if unwound_html {
-            for scope in self.stack.iter_mut().rev() {
-              match scope {
-                ScanScope::Foreign { allow_cdata, .. } if *allow_cdata => *allow_cdata = false,
-                _ => break,
-              }
-            }
-          }
-          return;
-        }
-        ScanScope::Foreign { .. } => {}
-      }
-    }
-    if hit_cap && matches!(self.stack.last(), Some(ScanScope::Foreign { integration, .. }) if *integration != Integration::None) {
-      self.stack.pop();
-    }
-  }
-  fn on_end_tag(&mut self, tag: &str) {
-    match self.stack.last() {
-      None | Some(ScanScope::Template) => {}
-      Some(ScanScope::HtmlInForeign(_)) => {
-        let target = hash_tag_ascii_lower(tag);
-        for idx in (0..self.stack.len()).rev() {
-          match self.stack[idx] {
-            ScanScope::HtmlInForeign(h) if h == target => return self.stack.truncate(idx),
-            ScanScope::HtmlInForeign(_) => {}
-            ScanScope::Foreign { .. } => return self.pop_foreign(target, idx + 1, true),
-            ScanScope::Template => break,
-          }
-        }
-      }
-      Some(ScanScope::Foreign { integration, .. }) => {
-        if *integration == Integration::None && (tag.eq_ignore_ascii_case("br") || tag.eq_ignore_ascii_case("p")) {
-          return self.pop_foreign_until_html_or_integration();
-        }
-        self.pop_foreign(hash_tag_ascii_lower(tag), self.stack.len(), false);
-      }
-    }
-  }
-  fn on_element_close(&mut self, tag: &str) -> bool {
-    match self.mode {
-      LexMode::Data if tag.eq_ignore_ascii_case("template") => self.on_template_close(),
-      LexMode::Data => {
-        self.on_end_tag(tag);
-        true
-      }
-      LexMode::RawText(t) if tag.eq_ignore_ascii_case(t) => {
-        self.mode = LexMode::Data;
-        true
-      }
-      LexMode::Noscript if tag.eq_ignore_ascii_case("noscript") => {
-        self.mode = LexMode::Data;
-        true
-      }
-      LexMode::Script(ScriptState::Data | ScriptState::Escaped) if tag.eq_ignore_ascii_case("script") => {
-        self.mode = LexMode::Data;
-        true
-      }
-      LexMode::Script(ScriptState::DoubleEscaped) if tag.eq_ignore_ascii_case("script") => {
-        self.mode = LexMode::Script(ScriptState::Escaped);
-        true
-      }
-      _ => !tag.eq_ignore_ascii_case("template"),
-    }
-  }
-  fn close_unclosed_templates(&self, out: &mut String) {
-    (0..self.template_depth).for_each(|_| out.push_str("</template>"));
-  }
-}
-
-fn is_template_close_at(rest: &str) -> bool {
-  rest.strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"template") && is_tag_boundary(a, 8, true))
-}
-fn escape_template_closes_in(s: &str, mut i: usize, emit: &mut impl FnMut(usize)) {
-  while let Some(rel) = memchr(b'<', &s.as_bytes()[i..]) {
-    let pos = i + rel;
-    if is_template_close_at(&s[pos..]) {
-      emit(pos);
-      i = pos + 10;
-    } else {
-      i = pos + 1;
-    }
-  }
-}
-
-fn scan_raw_mode(s: &str, start: usize, mode: LexMode, state: &mut TemplateScanState, emit_escape: &mut impl FnMut(usize)) -> Option<usize> {
-  let tail = &s[start..];
-  let (res, unclosed_mode, escape_closed) = match mode {
-    LexMode::Plaintext => (RawClose::Unclosed, LexMode::Plaintext, false),
-    LexMode::Noscript => (find_non_script_raw_close(tail, "noscript"), LexMode::Noscript, true),
-    LexMode::RawText(tag) => (find_non_script_raw_close(tail, tag), LexMode::RawText(tag), false),
-    LexMode::Script(mut script_state) => {
-      let res = find_script_tag_close_with_state(tail, &mut script_state);
-      (res, LexMode::Script(script_state), false)
-    }
-    _ => return Some(start),
-  };
-  match res {
-    RawClose::Closed(_, end) => {
-      if escape_closed {
-        escape_template_closes_in(&s[..start + end], start, emit_escape);
-      }
-      state.mode = LexMode::Data;
-      Some(start + end)
-    }
-    RawClose::Unclosed | RawClose::SplitUnclosed => {
-      state.mode = if matches!(res, RawClose::SplitUnclosed) { LexMode::FailClosed } else { unclosed_mode };
-      escape_template_closes_in(s, start, emit_escape);
-      None
-    }
-  }
-}
-
-fn scan_template_escapes(s: &str, state: &mut TemplateScanState, mut emit_escape: impl FnMut(usize)) {
-  let (b, mut i) = (s.as_bytes(), 0);
-  match state.mode {
-    LexMode::Data => {}
-    LexMode::FailClosed => return escape_template_closes_in(s, 0, &mut emit_escape),
-    LexMode::Plaintext | LexMode::Noscript | LexMode::RawText(_) | LexMode::Script(_) => {
-      let Some(next) = scan_raw_mode(s, 0, state.mode, state, &mut emit_escape) else { return };
-      i = next;
-    }
-    LexMode::Comment | LexMode::Cdata | LexMode::BogusComment => {
-      let (end, unclosed) = match state.mode {
-        LexMode::Comment => (scan_comment_end(s), comment_unclosed_mode(s)),
-        LexMode::Cdata => (scan_cdata_end(s), if s.ends_with(']') { LexMode::FailClosed } else { LexMode::Cdata }),
-        _ => (memchr(b'>', b).map(|gt| gt + 1), LexMode::BogusComment),
-      };
-      let Some(end) = end else {
-        state.mode = unclosed;
-        return escape_template_closes_in(s, 0, &mut emit_escape);
-      };
-      state.mode = LexMode::Data;
-      i = end;
-    }
-  }
-  while let Some(rel) = memchr(b'<', &b[i..]) {
-    let (pos, rest, after_lt) = (i + rel, &s[i + rel..], &s[i + rel + 1..]);
-    if after_lt.starts_with(['!', '?']) {
-      let allow_cdata = matches!(state.stack.last(), Some(ScanScope::Foreign { allow_cdata: true, .. }));
-      let (end, fail_off, unclosed_mode) = scan_markup_decl_inner(rest, allow_cdata);
-      let Some(len) = end else {
-        state.mode = unclosed_mode;
-        return escape_template_closes_in(s, pos + fail_off, &mut emit_escape);
-      };
-      i = pos + len;
-    } else if let Some(after_slash) = after_lt.strip_prefix('/') {
-      if is_template_close_at(rest) && !state.can_close_template() {
-        emit_escape(pos);
-        i = pos + 10;
-      } else if after_slash.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-        let Some((header, tail, _)) = scan_tag_open(after_slash) else {
-          state.mode = LexMode::FailClosed;
-          return escape_template_closes_in(s, pos, &mut emit_escape);
-        };
-        let (next_i, n) = (s.len() - tail.len(), name_len(header));
-        if is_tag_boundary(header, n, false) {
-          let tag = &header[..n];
-          if tag.eq_ignore_ascii_case("template") {
-            let _ = state.on_template_close();
-          } else {
-            state.on_end_tag(tag);
-          }
-        }
-        i = next_i;
-      } else if let Some(gt) = memchr(b'>', after_slash.as_bytes()) {
-        i = pos + 2 + gt + 1;
-      } else {
-        state.mode = LexMode::FailClosed;
-        return escape_template_closes_in(s, pos + 2, &mut emit_escape);
-      }
-    } else if after_lt.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
-      let Some((header, tail, self_closing)) = scan_tag_open(after_lt) else {
-        state.mode = LexMode::FailClosed;
-        return escape_template_closes_in(s, pos + 1, &mut emit_escape);
-      };
-      let (next_i, n) = (s.len() - tail.len(), name_len(header));
-      let tag = &header[..n];
-      i = next_i;
-      if is_tag_boundary(header, n, false) {
-        let enter_raw = state.on_start_tag_raw(tag, &header[n..], self_closing);
-        if state.mode == LexMode::FailClosed {
-          return escape_template_closes_in(s, next_i, &mut emit_escape);
-        }
-        if enter_raw && let Some(mode) = raw_text_mode(tag) {
-          let Some(next) = scan_raw_mode(s, next_i, mode, state, &mut emit_escape) else { return };
-          i = next;
-        }
-      }
-    } else {
-      if after_lt.is_empty() {
-        state.mode = LexMode::FailClosed;
-      }
-      i = pos + 1;
-    }
-  }
-}
-fn write_escaped_template_with_state(s: &str, out: &mut String, state: &mut TemplateScanState) {
-  if state.mode == LexMode::Data && memchr(b'<', s.as_bytes()).is_none() {
-    return out.push_str(s);
-  }
-  let mut last = 0;
-  scan_template_escapes(s, state, |pos| {
-    out.extend([&s[last..pos], "&lt;"]);
-    last = pos + 1;
-  });
-  out.push_str(&s[last..]);
-}
-pub fn write_escaped_template(s: &str, o: &mut String) {
-  write_escaped_template_with_state(s, o, &mut TemplateScanState::default());
-}
-pub fn escape_template(s: &str) -> Cow<'_, str> {
-  if memchr(b'<', s.as_bytes()).is_none() {
-    return Cow::Borrowed(s);
-  }
-  let (mut state, mut out, mut last) = (TemplateScanState::default(), None::<String>, 0);
-  scan_template_escapes(s, &mut state, |pos| {
-    let buf = out.get_or_insert_with(|| String::with_capacity(s.len() + 8));
-    buf.extend([&s[last..pos], "&lt;"]);
-    last = pos + 1;
-  });
-  out.map_or(Cow::Borrowed(s), |mut buf| {
-    buf.push_str(&s[last..]);
-    Cow::Owned(buf)
-  })
-}
 
 fn is_protocol_relative(t: &str) -> bool {
   let mut b = t.bytes().filter(|c| !matches!(c, b'\t' | b'\n' | b'\r'));
@@ -2017,19 +1341,6 @@ fn scan_gt_ending_with(src: &str, pred: impl Fn(&[u8]) -> bool) -> Option<usize>
   None
 }
 
-fn scan_comment_end(src: &str) -> Option<usize> {
-  scan_gt_ending_with(src, |p| p.ends_with(b"--") || p.ends_with(b"--!"))
-}
-
-fn comment_unclosed_mode(src: &str) -> LexMode {
-  let b = src.as_bytes();
-  if b.ends_with(b"-") || b.ends_with(b"--!") { LexMode::FailClosed } else { LexMode::Comment }
-}
-
-fn scan_cdata_end(src: &str) -> Option<usize> {
-  scan_gt_ending_with(src, |p| p.ends_with(b"]]"))
-}
-
 /// Scans an HTML comment starting at `<!--`, returning its byte length including `-->`, `--!>`,
 /// or abruptly-closed `<!-->` / `<!--->` per HTML5.
 pub fn scan_html_comment(src: &str) -> Option<usize> {
@@ -2040,38 +1351,22 @@ pub fn scan_html_comment(src: &str) -> Option<usize> {
   if c.starts_with("->") {
     return Some(6);
   }
-  scan_comment_end(c).map(|n| 4 + n)
-}
-
-fn scan_markup_decl_inner(src: &str, allow_cdata: bool) -> (Option<usize>, usize, LexMode) {
-  let Some(r) = src.strip_prefix('<') else {
-    return (None, 0, LexMode::FailClosed);
-  };
-  if r.starts_with("!--") {
-    let end = scan_html_comment(src);
-    (end, 4, if end.is_none() { comment_unclosed_mode(src) } else { LexMode::Data })
-  } else if allow_cdata && r.starts_with("![CDATA[") {
-    let end = scan_cdata_end(&r[8..]).map(|n| 9 + n);
-    (end, 9, if end.is_none() { if src.ends_with(']') { LexMode::FailClosed } else { LexMode::Cdata } } else { LexMode::Data })
-  } else if r.starts_with(['!', '?']) {
-    let end = memchr(b'>', r.as_bytes()).map(|i| i + 2);
-    let mode = if end.is_some() {
-      LexMode::Data
-    } else if "!--".starts_with(r) || (allow_cdata && "![CDATA[".starts_with(r)) {
-      LexMode::FailClosed
-    } else {
-      LexMode::BogusComment
-    };
-    (end, 2, mode)
-  } else {
-    (None, 0, LexMode::FailClosed)
-  }
+  scan_gt_ending_with(c, |p| p.ends_with(b"--") || p.ends_with(b"--!")).map(|n| 4 + n)
 }
 
 /// Scans an HTML markup declaration (`<!...>` or `<?...>`, including comments and CDATA) starting at `<`.
 /// Returns its byte length if properly terminated, or `None` if unclosed.
 pub fn scan_markup_decl(src: &str) -> Option<usize> {
-  scan_markup_decl_inner(src, true).0
+  let r = src.strip_prefix('<')?;
+  if r.starts_with("!--") {
+    scan_html_comment(src)
+  } else if let Some(after) = r.strip_prefix("![CDATA[") {
+    scan_gt_ending_with(after, |p| p.ends_with(b"]]")).map(|n| 9 + n)
+  } else if r.starts_with(['!', '?']) {
+    memchr(b'>', r.as_bytes()).map(|i| i + 2)
+  } else {
+    None
+  }
 }
 
 /// Decodes HTML numeric character references and common named entities (`&amp;`, `&lt;`, `&gt;`,
@@ -2162,127 +1457,56 @@ pub fn scan_close_tag_exact(src: &str, tag: &str) -> Option<usize> {
   scan_close_tag_exact_status(src, tag).matched()
 }
 
-enum RawClose {
-  Closed(usize, usize),
-  Unclosed,
-  SplitUnclosed,
-}
-
-fn ends_with_ascii_prefix_of(s: &str, needle: &[u8]) -> bool {
-  let b = s.as_bytes();
-  let max = b.len().min(needle.len());
-  (1..=max).any(|k| b[b.len() - k..].eq_ignore_ascii_case(&needle[..k]))
-}
-
-fn ends_with_close_tag_prefix(s: &str, tag: &str) -> bool {
-  let mut buf = [0u8; 16];
-  buf[0] = b'<';
-  buf[1] = b'/';
-  let Some(dst) = buf.get_mut(2..2 + tag.len()) else {
-    return false;
-  };
-  dst.copy_from_slice(tag.as_bytes());
-  ends_with_ascii_prefix_of(s, &buf[..2 + tag.len()])
-}
-
-fn find_non_script_raw_close(src: &str, tag: &str) -> RawClose {
-  let (b, mut i) = (src.as_bytes(), 0);
-  while let Some(rel) = memchr(b'<', &b[i..]) {
-    let pos = i + rel;
-    match scan_close_tag_inner(&src[pos..], tag, false) {
-      CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
-      CloseTagScan::NoGt => return RawClose::SplitUnclosed,
-      CloseTagScan::NoMatch => i = pos + 1,
-    }
-  }
-  if ends_with_close_tag_prefix(src, tag) { RawClose::SplitUnclosed } else { RawClose::Unclosed }
-}
-
 /// Finds the first `</tag([ \t\r\n\f/][^>]*)?>` closing tag in `src`, returning `(start_offset, end_offset)`
 /// (applying HTML5 script-data comment rules for `script`).
 pub fn find_raw_tag_close(src: &str, tag: &str) -> Option<(usize, usize)> {
-  let res = if tag.eq_ignore_ascii_case("script") { find_script_tag_close_with_state(src, &mut ScriptState::Data) } else { find_non_script_raw_close(src, tag) };
-  match res {
-    RawClose::Closed(s, e) => Some((s, e)),
-    RawClose::Unclosed | RawClose::SplitUnclosed => None,
-  }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum ScriptState {
-  Data,
-  Escaped,
-  DoubleEscaped,
-}
-
-fn is_script_boundary(b: &[u8], idx: usize) -> bool {
-  b.get(idx).is_some_and(|&c| c.is_ascii_whitespace() || c == b'/' || c == b'>')
-}
-
-fn find_script_tag_close_with_state(src: &str, state: &mut ScriptState) -> RawClose {
-  let (b, mut i, mut esc_start) = (src.as_bytes(), 0, 0);
-  while i < b.len() {
-    let Some(rel) = (if *state == ScriptState::Data { memchr(b'<', &b[i..]) } else { memchr2(b'<', b'>', &b[i..]) }) else {
-      break;
-    };
-    let pos = i + rel;
-    match *state {
-      ScriptState::Data => {
-        if src[pos..].starts_with("<!--") {
-          let after = &src[pos + 4..];
-          if after.starts_with('>') {
-            i = pos + 5;
-          } else if after.starts_with("->") {
-            i = pos + 6;
-          } else {
-            *state = ScriptState::Escaped;
-            esc_start = pos + 4;
-            i = pos + 4;
-          }
-        } else {
-          match scan_close_tag_inner(&src[pos..], "script", false) {
-            CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
-            CloseTagScan::NoGt => return RawClose::SplitUnclosed,
-            CloseTagScan::NoMatch => i = pos + 1,
-          }
-        }
+  let (b, mut i) = (src.as_bytes(), 0);
+  if !tag.eq_ignore_ascii_case("script") {
+    while let Some(rel) = memchr(b'<', &b[i..]) {
+      let pos = i + rel;
+      match scan_close_tag_inner(&src[pos..], tag, false) {
+        CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch => i = pos + 1,
       }
-      ScriptState::Escaped | ScriptState::DoubleEscaped if b[pos] == b'>' => {
-        if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
-          *state = ScriptState::Data;
-        }
+    }
+    return None;
+  }
+  let (mut esc, mut esc_start) = (0u8, 0usize);
+  while let Some(rel) = if esc == 0 { memchr(b'<', &b[i..]) } else { memchr2(b'<', b'>', &b[i..]) } {
+    let pos = i + rel;
+    if esc > 0 && b[pos] == b'>' {
+      if pos >= esc_start + 2 && b[..pos].ends_with(b"--") {
+        esc = 0;
+      }
+      i = pos + 1;
+    } else if esc == 0 && src[pos..].starts_with("<!--") {
+      let after = &src[pos + 4..];
+      if after.starts_with('>') {
+        i = pos + 5;
+      } else if after.starts_with("->") {
+        i = pos + 6;
+      } else {
+        (esc, esc_start, i) = (1, pos + 4, pos + 4);
+      }
+    } else if esc == 2 {
+      if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script") && is_tag_boundary(a, 6, true)) {
+        (esc, esc_start, i) = (1, pos + 9, pos + 9);
+      } else {
         i = pos + 1;
       }
-      ScriptState::Escaped => match scan_close_tag_inner(&src[pos..], "script", false) {
-        CloseTagScan::Matched(len) => return RawClose::Closed(pos, pos + len),
-        CloseTagScan::NoGt => return RawClose::SplitUnclosed,
-        CloseTagScan::NoMatch => {
-          if has_ascii_prefix(&src[pos + 1..], b"script") && is_script_boundary(b, pos + 7) {
-            *state = ScriptState::DoubleEscaped;
-            esc_start = pos + 8;
-            i = pos + 8;
-          } else {
-            i = pos + 1;
-          }
+    } else {
+      match scan_close_tag_inner(&src[pos..], "script", false) {
+        CloseTagScan::Matched(len) => return Some((pos, pos + len)),
+        CloseTagScan::NoGt => return None,
+        CloseTagScan::NoMatch if esc == 1 && has_ascii_prefix(&src[pos + 1..], b"script") && is_tag_boundary(&src[pos + 1..], 6, true) => {
+          (esc, esc_start, i) = (2, pos + 8, pos + 8);
         }
-      },
-      ScriptState::DoubleEscaped => {
-        if src[pos..].strip_prefix("</").is_some_and(|a| has_ascii_prefix(a, b"script")) && is_script_boundary(b, pos + 8) {
-          *state = ScriptState::Escaped;
-          esc_start = pos + 9;
-          i = pos + 9;
-        } else {
-          i = pos + 1;
-        }
+        CloseTagScan::NoMatch => i = pos + 1,
       }
     }
   }
-  let split = match *state {
-    ScriptState::Data => ends_with_ascii_prefix_of(src, b"<!--") || ends_with_ascii_prefix_of(src, b"</script"),
-    ScriptState::Escaped => b.last() == Some(&b'-') || ends_with_ascii_prefix_of(src, b"</script") || ends_with_ascii_prefix_of(src, b"<script"),
-    ScriptState::DoubleEscaped => b.last() == Some(&b'-') || ends_with_ascii_prefix_of(src, b"</script"),
-  };
-  if split { RawClose::SplitUnclosed } else { RawClose::Unclosed }
+  None
 }
 
 /// Scans the next HTML attribute from a tag header slice, returning `(name, optional_value, rest)`.
