@@ -773,3 +773,69 @@ async fn response_clear_cookie_and_no_content_helpers() {
 
   ctx.fiber().dispose().await.unwrap();
 }
+
+#[tokio::test]
+async fn response_set_status_text_custom_and_empty_handling() {
+  let ctx = Context::new();
+  let server = Server::new_in_memory(&ctx, ServerConfig { compression: cordis_server::CompressionConfig::disabled(), ..ServerConfig::default() }).unwrap();
+
+  let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+  let obs_hook = std::sync::Arc::clone(&observed);
+  let group = server.group(&ctx, "/status").on_send(move |_req, res| {
+    let obs = std::sync::Arc::clone(&obs_hook);
+    Box::pin(async move {
+      obs.lock().unwrap().push(res.status_text());
+      Ok(())
+    })
+  });
+
+  group
+    .get_async("/custom", |_, res| async move {
+      res.status(418).set_status_text("Short And Stout").text("tea");
+      assert_eq!(res.status_text(), "Short And Stout");
+      Ok(())
+    })
+    .unwrap();
+
+  group
+    .get_async("/cleared", |_, res| async move {
+      res.status(201).set_status_text("Temp").set_status_text("").text("ok");
+      assert_eq!(res.status_text(), "Created");
+      Ok(())
+    })
+    .unwrap();
+
+  group
+    .get_async("/sanitized", |_, res| async move {
+      res.status(200).set_status_text("Clean\r\nX-Evil: 1").text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  group
+    .get_async("/control-only", |_, res| async move {
+      res.status(202).set_status_text("\r\n\x00").text("ok");
+      Ok(())
+    })
+    .unwrap();
+
+  let r1 = server.inject(Request::new("GET", "/status/custom", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r1.status, 418);
+  assert_eq!(r1.status_text.as_deref(), Some("Short And Stout"));
+
+  let r2 = server.inject(Request::new("GET", "/status/cleared", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r2.status, 201);
+  assert_eq!(r2.status_text, None);
+
+  let r3 = server.inject(Request::new("GET", "/status/sanitized", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r3.status, 200);
+  assert_eq!(r3.status_text.as_deref(), Some("CleanX-Evil: 1"));
+
+  let r4 = server.inject(Request::new("GET", "/status/control-only", Headers::new(), None, BodyLimit::default())).await;
+  assert_eq!(r4.status, 202);
+  assert_eq!(r4.status_text, None);
+
+  assert_eq!(*observed.lock().unwrap(), vec!["Short And Stout", "Created", "CleanX-Evil: 1", "Accepted"]);
+
+  ctx.fiber().dispose().await.unwrap();
+}
