@@ -197,15 +197,15 @@ async fn keygen_rollback_raw_secret_key_loading_and_unsupported_version_rejectio
 
   // 2. Raw ML_DSA_65_SECRET_KEY_LEN (4032-byte) secret key loads via both sync and async loaders.
   let kp = MlDsa65Keypair::generate().expect("generate keypair");
-  let raw_bytes = kp.secret_key().to_bytes();
+  let raw_bytes = kp.secret_key().try_to_bytes().expect("secret key bytes");
   assert_eq!(raw_bytes.len(), ML_DSA_65_SECRET_KEY_LEN);
   let raw_sk_path = dir.path().join("raw.sk");
-  std::fs::write(&raw_sk_path, raw_bytes).unwrap();
+  std::fs::write(&raw_sk_path, &raw_bytes).unwrap();
 
   let loaded_sync = load_secret_key(&raw_sk_path).expect("sync load of raw 4032-byte secret key");
   let loaded_async = load_secret_key_async(&raw_sk_path).await.expect("async load of raw 4032-byte secret key");
-  assert_eq!(loaded_sync.to_bytes(), raw_bytes);
-  assert_eq!(loaded_async.to_bytes(), raw_bytes);
+  assert_eq!(loaded_sync.try_to_bytes().expect("sync bytes"), raw_bytes);
+  assert_eq!(loaded_async.try_to_bytes().expect("async bytes"), raw_bytes);
 
   // 3. Unsupported secret-key envelope version must be rejected cleanly by both loaders.
   #[derive(serde::Serialize)]

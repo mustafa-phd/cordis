@@ -1543,15 +1543,17 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
   let stub_wasm = dir.path().join("stub.wasm");
   std::fs::write(&stub_wasm, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
   let out_wasm = dir.path().join("plug.wasm");
+  let failed_marker = dir.path().join("initial-build-failed");
   let cfg_path = dir.path().join("cordis.yml");
   std::fs::write(
     &cfg_path,
     format!(
-      "- id: plug\n  name: ./plug.wasm\n  source: \"{}\"\n  watch_extensions: [\"txt\"]\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"grep -q fixed '{}' && cp '{}' '{}'\"\n",
+      "- id: plug\n  name: ./plug.wasm\n  source: \"{}\"\n  watch_extensions: [\"txt\"]\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"if grep -q fixed '{}'; then cp '{}' '{}'; else touch '{}' && exit 1; fi\"\n",
       src_dir.display(),
       trigger.display(),
       stub_wasm.display(),
       out_wasm.display(),
+      failed_marker.display(),
     ),
   )
   .unwrap();
@@ -1580,8 +1582,16 @@ async fn run_dev_defers_runtime_boot_until_failing_initial_build_recovers() {
     .await
   });
 
-  // Give dev time to fail the initial build and enter the pre-boot watch loop; HMR must not bind yet.
-  tokio::time::sleep(Duration::from_millis(120)).await;
+  // Deterministically wait until the initial build attempt runs and fails; HMR must not bind yet.
+  tokio::time::timeout(Duration::from_secs(4), async {
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    while !failed_marker.is_file() {
+      tick.tick().await;
+    }
+  })
+  .await
+  .expect("initial build attempt should run and record failure marker");
   assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "HMR port must not bind before initial build succeeds");
 
   // Fix the source file -> pre-boot watch loop rebuilds and boots NativeRuntime + HMR.

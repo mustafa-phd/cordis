@@ -2462,3 +2462,81 @@ async fn wasm_fs_scope_confines_policy_rejects_symlink_fs_root_and_does_not_cach
   rpc.call_with_context(&valid_caller, "mkdir", encode_postcard(&FsMkdirRequest { path: "ok_dir".into(), recursive: true }).unwrap()).await.expect("valid mkdir");
   assert!(inside_dir.join("ok_dir").is_dir());
 }
+
+#[cfg(all(feature = "ssr", feature = "template"))]
+#[tokio::test(flavor = "current_thread")]
+async fn ssr_render_template_offloads_to_blocking_pool_and_redacts_all_error_variants() {
+  use std::collections::HashMap;
+  use std::time::Duration;
+
+  use cordis_cli::wasm_bridges::{SsrBridge, ssr_rpc_service};
+  use cordis_core::Context;
+  use cordis_package_wasm::RenderTemplateRequest;
+  use cordis_template::{TemplateConfig, TemplateService, TemplateValue};
+
+  let ctx = Context::new();
+  let mut cfg = TemplateConfig::default();
+  cfg.limits.max_loop_iterations = 8;
+  cfg.limits.max_fuel = 200;
+  let tpl_svc = Arc::new(TemplateService::with_config(cfg));
+  tpl_svc.register_template("ok.cordis", "<p>{name}</p>").unwrap();
+  tpl_svc.register_template("unknown_fn.cordis", "<p>{secret_internal_host_fn(1)}</p>").unwrap();
+  tpl_svc.register_template("loop_limit.cordis", "{#each items as x}{x}{/each}").unwrap();
+  tpl_svc.register_template("type_err.cordis", "<p>{1 - \"bad\"}</p>").unwrap();
+  tpl_svc.register_template("arith_err.cordis", "<p>{1 / 0}</p>").unwrap();
+  let _prov = ctx.provide(Arc::clone(&tpl_svc)).expect("provide TemplateService");
+
+  let rpc = ssr_rpc_service(SsrBridge::new());
+  let caller = WasmRpcCallerContext::host().with_context(ctx.clone());
+
+  // 1. Missing template -> exact static "TEMPLATE_NOT_FOUND".
+  let missing_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "nope.cordis".into(), props: vec![] }).unwrap()).await.unwrap_err();
+  assert_eq!(missing_err, "TEMPLATE_NOT_FOUND");
+
+  // 2. Unknown host function -> static message, must not leak internal function name.
+  let fn_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "unknown_fn.cordis".into(), props: vec![] }).unwrap()).await.unwrap_err();
+  assert_eq!(fn_err, "template eval error: host function not allowlisted");
+  assert!(!fn_err.contains("secret_internal_host_fn"));
+
+  // 3. Loop limit exceeded -> static message without internal limit numbers.
+  let mut loop_props: HashMap<String, TemplateValue> = HashMap::new();
+  loop_props.insert("items".into(), TemplateValue::List((0..20).map(TemplateValue::Int).collect()));
+  let loop_err = rpc
+    .call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "loop_limit.cordis".into(), props: encode_postcard(&loop_props).unwrap() }).unwrap())
+    .await
+    .unwrap_err();
+  assert!(loop_err == "template eval error: loop limit exceeded" || loop_err == "template eval error: fuel exhausted", "unexpected loop error: {loop_err}");
+  assert!(!loop_err.contains("limit:"));
+
+  // 4. Type mismatch & arithmetic error -> static messages without internal details.
+  let type_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "type_err.cordis".into(), props: vec![] }).unwrap()).await.unwrap_err();
+  assert_eq!(type_err, "template eval error: type mismatch");
+  let arith_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "arith_err.cordis".into(), props: vec![] }).unwrap()).await.unwrap_err();
+  assert_eq!(arith_err, "template eval error: arithmetic error");
+
+  // 5. GuestError redaction: malformed postcard & trailing bytes -> static messages.
+  let bad_pc_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "ok.cordis".into(), props: vec![0xff, 0xff] }).unwrap()).await.unwrap_err();
+  assert_eq!(bad_pc_err, "template props decode error");
+
+  let mut valid_props = encode_postcard(&HashMap::<String, TemplateValue>::new()).unwrap();
+  valid_props.push(0xAA);
+  let trailing_err = rpc.call_with_context(&caller, "render_template", encode_postcard(&RenderTemplateRequest { template_id: "ok.cordis".into(), props: valid_props }).unwrap()).await.unwrap_err();
+  assert_eq!(trailing_err, "template props trailing bytes rejected");
+
+  // 6. Verify render_template runs via spawn_blocking without starving current_thread async tasks.
+  let mut props: HashMap<String, TemplateValue> = HashMap::new();
+  props.insert("name".into(), TemplateValue::String("offloaded".into()));
+  let req_bytes = encode_postcard(&RenderTemplateRequest { template_id: "ok.cordis".into(), props: encode_postcard(&props).unwrap() }).unwrap();
+  let (render_res, sibling_res) = tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::join!(rpc.call_with_context(&caller, "render_template", req_bytes), async {
+      tokio::task::yield_now().await;
+      123u32
+    })
+  })
+  .await
+  .expect("offloaded render_template and sibling task must complete promptly");
+  assert!(render_res.is_ok(), "render_template should succeed: {render_res:?}");
+  assert_eq!(sibling_res, 123);
+
+  ctx.fiber().dispose().await.unwrap();
+}

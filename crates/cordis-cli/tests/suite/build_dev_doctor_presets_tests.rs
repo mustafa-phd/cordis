@@ -595,6 +595,67 @@ fn validate_rust_plugin_source_allows_verified_cordis_sdk_and_rejects_other_esca
   assert!(validate_rust_plugin_source(&plug, "my-plug").is_err(), "escaping dep to non-SDK crate must be rejected");
 }
 
+#[test]
+fn security_boundary_rejects_sidecar_path_traversal_and_spoofed_sdk_dependencies() {
+  use cordis_cli::builder::validate_rust_plugin_source;
+  use cordis_cli::runtime::config::load_confined_sidecar_manifest;
+  use cordis_package_wasm::{WasmPluginManifest, encode_postcard};
+
+  // 1. Sidecar path traversal: `..` wasm path and symlinked sidecar escaping base_dir must be rejected.
+  let dir = TempDir::new("sec-sidecar-traversal");
+  let base = dir.path().join("workspace");
+  let outside = dir.path().join("outside");
+  std::fs::create_dir_all(&base).unwrap();
+  std::fs::create_dir_all(&outside).unwrap();
+  let outside_manifest = outside.join("evil.wasm.postcard");
+  std::fs::write(&outside_manifest, encode_postcard(&WasmPluginManifest::new("evil")).unwrap()).unwrap();
+  let traversal_err = load_confined_sidecar_manifest(std::path::Path::new("../outside/evil.wasm"), Some(&base));
+  assert!(traversal_err.is_err(), "traversal wasm sidecar path escaping base_dir must be rejected");
+
+  #[cfg(unix)]
+  {
+    let inside_wasm = base.join("plug.wasm");
+    std::fs::write(&inside_wasm, b"").unwrap();
+    let sym_sidecar = base.join("plug.wasm.postcard");
+    std::os::unix::fs::symlink(&outside_manifest, &sym_sidecar).unwrap();
+    let sym_err = load_confined_sidecar_manifest(&inside_wasm, Some(&base));
+    assert!(sym_err.is_err(), "symlinked sidecar escaping base_dir must be rejected");
+  }
+
+  // 2. Spoofed SDK dependency outside any enclosing workspace must be rejected.
+  let isolated = TempDir::new("sec-spoofed-sdk-no-ws");
+  let fake_sdk = isolated.path().join("fake-sdk");
+  let plug_a = isolated.path().join("plug");
+  for (d, name, deps) in [(&fake_sdk, "cordis-package-sdk", ""), (&plug_a, "plug-a", "cordis-package-sdk = { path = \"../fake-sdk\" }\n")] {
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/lib.rs"), "").unwrap();
+    std::fs::write(d.join("Cargo.toml"), format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")).unwrap();
+  }
+  assert!(validate_rust_plugin_source(&plug_a, "plug-a").is_err(), "spoofed SDK outside any enclosing workspace must be rejected");
+
+  // 3. Spoofed SDK dependency inside an enclosing workspace with a mismatched package name or build.rs must be rejected.
+  let ws = TempDir::new("sec-spoofed-sdk-ws");
+  std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"crates/spoof\", \"crates/evil-sdk\"]\n").unwrap();
+  let spoof = ws.path().join("crates/spoof");
+  let evil_sdk = ws.path().join("crates/evil-sdk");
+  let plug_b = ws.path().join("examples/plug-b");
+  let plug_c = ws.path().join("examples/plug-c");
+  for (d, name, deps) in [
+    (&spoof, "not-the-sdk", ""),
+    (&evil_sdk, "cordis-package-sdk", ""),
+    (&plug_b, "plug-b", "cordis-package-sdk = { path = \"../../crates/spoof\" }\n"),
+    (&plug_c, "plug-c", "cordis-package-sdk = { path = \"../../crates/evil-sdk\" }\n"),
+  ] {
+    std::fs::create_dir_all(d.join("src")).unwrap();
+    std::fs::write(d.join("src/lib.rs"), "").unwrap();
+    let ws_hdr = if d == &plug_b || d == &plug_c { "[workspace]\n\n" } else { "" };
+    std::fs::write(d.join("Cargo.toml"), format!("{ws_hdr}[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")).unwrap();
+  }
+  std::fs::write(evil_sdk.join("build.rs"), "fn main() {}").unwrap();
+  assert!(validate_rust_plugin_source(&plug_b, "plug-b").is_err(), "dep aliased as cordis-package-sdk with wrong package name must be rejected");
+  assert!(validate_rust_plugin_source(&plug_c, "plug-c").is_err(), "spoofed cordis-package-sdk with build.rs must be rejected");
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn build_signing_omitted_id_loads_strict_file_and_declarative_and_rejects_rename() {

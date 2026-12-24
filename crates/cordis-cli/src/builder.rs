@@ -159,6 +159,7 @@ pub mod hmr {
       digest: Blake3Hash,
       sig_digest: Option<Blake3Hash>,
       manifest_digest: Option<Blake3Hash>,
+      reload_context: Option<crate::runtime::include::WasmDeclReloadContext>,
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -180,7 +181,7 @@ pub mod hmr {
     #[cfg(feature = "template")]
     struct TrackedTemplateCache {
       cache: TemplateCacheArc,
-      ref_count: usize,
+      registry_refs: usize,
       watchers: HashMap<usize, cordis_template::TemplateWatcher>,
     }
 
@@ -222,7 +223,7 @@ pub mod hmr {
       #[cfg(feature = "template")]
       template_caches: Mutex<HashMap<usize, TrackedTemplateCache>>,
       #[cfg(feature = "template")]
-      template_registry_unsubs: Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+      template_registry_unsubs: Mutex<HashMap<usize, Box<dyn FnOnce() + Send>>>,
       debounce: Mutex<Option<DebounceSlot>>,
     }
 
@@ -237,7 +238,7 @@ pub mod hmr {
         #[cfg(feature = "template")]
         {
           let reg_unsubs = std::mem::take(&mut *lock(&self.template_registry_unsubs));
-          for unsub in reg_unsubs {
+          for (_, unsub) in reg_unsubs {
             unsub();
           }
           let drained = std::mem::take(&mut *lock(&self.template_caches));
@@ -279,7 +280,7 @@ pub mod hmr {
             #[cfg(feature = "template")]
             template_caches: Mutex::new(HashMap::new()),
             #[cfg(feature = "template")]
-            template_registry_unsubs: Mutex::new(Vec::new()),
+            template_registry_unsubs: Mutex::new(HashMap::new()),
             debounce: Mutex::new(None),
           }),
         }
@@ -302,6 +303,12 @@ pub mod hmr {
       }
 
       pub fn register(&self, path: impl AsRef<Path>, component: Component, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>) -> Result<PathBuf, HmrError> {
+        self.register_with_reload_context(path, component, manifest, observer, None)
+      }
+
+      pub fn register_with_reload_context(
+        &self, path: impl AsRef<Path>, component: Component, manifest: WasmPluginManifest, observer: Option<WasmPluginObserver>, reload_context: Option<crate::runtime::include::WasmDeclReloadContext>,
+      ) -> Result<PathBuf, HmrError> {
         let p = path.as_ref();
         let s = p.to_string_lossy();
         if is_forbidden_native_extension(&s) {
@@ -313,13 +320,14 @@ pub mod hmr {
         let l = &self.inner.loader;
         manifest.validate().map_err(HmrError::WasmHost)?;
         let limits = l.resolve_manifest_limits(&manifest).map_err(HmrError::WasmHost)?;
+        l.resolve_manifest_wasi_policy(&manifest).map_err(HmrError::WasmHost)?;
         l.resolve_manifest_fs_root(&manifest).map_err(HmrError::WasmHost)?;
         let mut map = lock(&self.inner.plugins);
         let key = map.get_key_value(p).map_or_else(|| canon(p), |(k, _)| k.clone());
         let digest = hash_bounded_file(&key, limits.max_wasm_module_bytes).unwrap_or(Blake3Hash::ZERO);
         let sig_digest = hash_sidecar(&key);
         let manifest_digest = hash_manifest_sidecar(&key);
-        map.insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest });
+        map.insert(key.clone(), Entry { component, manifest: Arc::new(manifest), observer, digest, sig_digest, manifest_digest, reload_context });
         Ok(key)
       }
 
@@ -502,20 +510,22 @@ pub mod hmr {
       #[cfg(feature = "template")]
       fn on_template_cache_added(&self, cache: TemplateCacheArc) {
         let cache_key = Arc::as_ptr(&cache) as usize;
-        let is_new = {
+        let needs_attach = {
           let mut map = lock(&self.inner.template_caches);
           if let Some(entry) = map.get_mut(&cache_key) {
-            entry.ref_count = entry.ref_count.saturating_add(1);
-            false
+            let was_zero = entry.registry_refs == 0;
+            entry.registry_refs = entry.registry_refs.saturating_add(1);
+            was_zero
           } else {
-            map.insert(cache_key, TrackedTemplateCache { cache: Arc::clone(&cache), ref_count: 1, watchers: HashMap::new() });
+            map.insert(cache_key, TrackedTemplateCache { cache: Arc::clone(&cache), registry_refs: 1, watchers: HashMap::new() });
             true
           }
         };
-        if !is_new {
+        if !needs_attach {
           return;
         }
-        let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().map(|(w, _)| Arc::clone(w)).collect();
+        let existing_keys: HashSet<usize> = lock(&self.inner.template_caches).get(&cache_key).map(|e| e.watchers.keys().copied().collect()).unwrap_or_default();
+        let watchers: Vec<Arc<Watcher>> = lock(&self.inner.watches).iter().filter(|(w, _)| !existing_keys.contains(&(Arc::as_ptr(w) as usize))).map(|(w, _)| Arc::clone(w)).collect();
         let mut stale = Vec::new();
         for watcher in watchers {
           let watcher_key = Arc::as_ptr(&watcher) as usize;
@@ -540,12 +550,12 @@ pub mod hmr {
         let to_dispose = {
           let mut map = lock(&self.inner.template_caches);
           match map.get_mut(&cache_key) {
-            Some(entry) if entry.ref_count > 1 => {
-              entry.ref_count -= 1;
+            Some(entry) if entry.registry_refs > 1 => {
+              entry.registry_refs -= 1;
               Vec::new()
             }
-            Some(_) => map.remove(&cache_key).map(|e| e.watchers.into_values().collect::<Vec<_>>()).unwrap_or_default(),
-            None => Vec::new(),
+            Some(entry) if entry.registry_refs == 1 => map.remove(&cache_key).map(|e| e.watchers.into_values().collect::<Vec<_>>()).unwrap_or_default(),
+            _ => Vec::new(),
           }
         };
         for tw in to_dispose {
@@ -555,6 +565,10 @@ pub mod hmr {
 
       #[cfg(feature = "template")]
       pub fn bind_template_registry(&self, registry: &crate::runtime::worker::builtin_registry::TemplateServiceRegistry) {
+        let reg_key = registry.identity_key();
+        if lock(&self.inner.template_registry_unsubs).contains_key(&reg_key) {
+          return;
+        }
         let weak = Arc::downgrade(&self.inner);
         let (initial, unsub) = registry.subscribe(move |ev| {
           let Some(inner) = weak.upgrade() else { return };
@@ -564,7 +578,19 @@ pub mod hmr {
             crate::runtime::worker::builtin_registry::TemplateServiceEvent::Removed(svc) => hmr.on_template_cache_removed(svc.cache()),
           }
         });
-        lock(&self.inner.template_registry_unsubs).push(unsub);
+        let duplicate = {
+          let mut unsubs = lock(&self.inner.template_registry_unsubs);
+          if let std::collections::hash_map::Entry::Vacant(v) = unsubs.entry(reg_key) {
+            v.insert(unsub);
+            None
+          } else {
+            Some(unsub)
+          }
+        };
+        if let Some(unsub) = duplicate {
+          unsub();
+          return;
+        }
         for svc in initial {
           self.on_template_cache_added(svc.cache());
         }
@@ -583,7 +609,7 @@ pub mod hmr {
         let tw = cordis_template::TemplateWatcher::attach(Arc::clone(&watcher), Arc::clone(&cache), Some(self.template_invalidation_listener(&watcher)));
         let prev = {
           let mut map = lock(&self.inner.template_caches);
-          let entry = map.entry(cache_key).or_insert_with(|| TrackedTemplateCache { cache, ref_count: 1, watchers: HashMap::new() });
+          let entry = map.entry(cache_key).or_insert_with(|| TrackedTemplateCache { cache, registry_refs: 0, watchers: HashMap::new() });
           entry.watchers.insert(watcher_key, tw)
         };
         if let Some(old) = prev {
@@ -655,25 +681,40 @@ pub mod hmr {
           if n.is_empty() { "wasm-plugin" } else { n }.to_owned()
         };
         let sidecar_base = non_empty_parent(&key);
-        let effective_manifest = match crate::runtime::config::load_confined_sidecar_manifest(&key, sidecar_base) {
-          Ok(Some((_, loaded))) => {
-            if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
+        let effective_manifest = if let Some(ref rc) = e.reload_context {
+          match crate::runtime::include::resolve_wasm_manifest_for_path(&key, &fallback_name, &rc.decl, rc.base_dir.as_deref().or(sidecar_base), Some(loader), rc.preloaded_manifest.as_ref()) {
+            Ok(resolved) => Arc::new(resolved),
+            Err(er) => {
               if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
                 slot.manifest_digest = Some(Blake3Hash::ZERO);
               }
               return ReloadEvent::Failed {
                 path: pstr.clone(),
-                error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er.to_string(), fiber_ids: vec![] },
+                error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: format!("{}: {}", er.code, er.message), fiber_ids: vec![] },
               };
             }
-            Arc::new(loaded)
           }
-          Ok(None) => Arc::clone(&e.manifest),
-          Err(er) => {
-            if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
-              slot.manifest_digest = Some(Blake3Hash::ZERO);
+        } else {
+          match crate::runtime::config::load_confined_sidecar_manifest(&key, sidecar_base) {
+            Ok(Some((_, loaded))) => {
+              if let Err(er) = loader.resolve_manifest_limits(&loaded).and_then(|_| loader.resolve_manifest_wasi_policy(&loaded)).and_then(|_| loader.resolve_manifest_fs_root(&loaded)) {
+                if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+                  slot.manifest_digest = Some(Blake3Hash::ZERO);
+                }
+                return ReloadEvent::Failed {
+                  path: pstr.clone(),
+                  error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er.to_string(), fiber_ids: vec![] },
+                };
+              }
+              Arc::new(loaded)
             }
-            return ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er, fiber_ids: vec![] } };
+            Ok(None) => Arc::clone(&e.manifest),
+            Err(er) => {
+              if !manifest_unchanged && let Some(slot) = lock(&self.inner.plugins).get_mut(&key) {
+                slot.manifest_digest = Some(Blake3Hash::ZERO);
+              }
+              return ReloadEvent::Failed { path: pstr.clone(), error: ReloadError { phase: ReloadErrorPhase::Compile, plugin_name: fallback_name, path: pstr, message: er, fiber_ids: vec![] } };
+            }
           }
         };
         let n = effective_manifest.name.trim();
@@ -700,7 +741,13 @@ pub mod hmr {
         let digest = comp.digest();
         let obs = e.observer.as_ref().map(|_| WasmPluginObserver::new());
         let new_comp = match loader.into_component_with_manifest(comp, &effective_manifest, obs.clone()) {
-          Ok(nc) => nc,
+          Ok(nc) => {
+            let new_inject = match &e.reload_context {
+              Some(rc) => crate::runtime::include::merge_component_inject(&loader.resolve_manifest_inject(&effective_manifest), rc.decl_inject.clone()),
+              None => crate::runtime::include::merge_component_inject(nc.inject_deps(), e.component.inject_deps().clone()),
+            };
+            nc.with_inject(new_inject)
+          }
           Err(er) => return err(ReloadErrorPhase::Compile, er.to_string(), vec![]),
         };
         if let Err(er) = comps.try_replace(&e.component, new_comp.clone()) {
@@ -2567,7 +2614,7 @@ mod build_impl {
       #[cfg(feature = "template")]
       hmr.bind_template_registry(rt.template_services());
       for p in rt.include().wasm_plugins().all() {
-        let _ = hmr.register(&p.path, p.component, (*p.manifest).clone(), Some(p.observer));
+        let _ = hmr.register_with_reload_context(&p.path, p.component, (*p.manifest).clone(), Some(p.observer), p.reload_context);
       }
       Some(hmr)
     } else {

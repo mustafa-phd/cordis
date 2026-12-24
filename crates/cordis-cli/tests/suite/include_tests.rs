@@ -294,6 +294,8 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
 
   let ctx = Context::new();
   let latest = Arc::new(Mutex::new(0i64));
+  let updated = Arc::new(tokio::sync::Notify::new());
+  let updated_c = Arc::clone(&updated);
   let latest_c = Arc::clone(&latest);
   let comps = ComponentMap::new();
   comps.register(
@@ -303,13 +305,16 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
         *latest_c.lock().unwrap() = *n;
       }
       let lc = Arc::clone(&latest_c);
+      let notify = Arc::clone(&updated_c);
       let _ = ctx.fiber().on_update(move |next, _| {
         let lc = Arc::clone(&lc);
+        let notify = Arc::clone(&notify);
         Box::pin(async move {
           if let Ok(c) = next.downcast::<ConfigValue>()
             && let Some(ConfigValue::Int(n)) = c.get("count")
           {
             *lc.lock().unwrap() = *n;
+            notify.notify_waiters();
           }
           Ok(())
         })
@@ -323,18 +328,31 @@ async fn include_watch_recovers_from_truncated_mid_write_yaml() {
   inc.settle().await.expect("settle");
   assert_eq!(*latest.lock().unwrap(), 1);
 
-  // Give OS file watcher a moment to arm, then simulate a truncated mid-write followed by valid YAML.
-  tokio::time::sleep(Duration::from_millis(80)).await;
+  // Simulate a truncated mid-write followed by valid YAML without raw sleeps.
+  let notified = updated.notified();
   ws.write("cordis.yml", "- id: app\n  name: [unterminated");
-  tokio::time::sleep(Duration::from_millis(45)).await;
+  tokio::task::yield_now().await;
   ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
 
   tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::pin!(notified);
+    let mut retry = tokio::time::interval(Duration::from_millis(80));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry.tick().await;
     loop {
       if *latest.lock().unwrap() == 2 {
         return;
       }
-      tokio::time::sleep(Duration::from_millis(20)).await;
+      tokio::select! {
+        _ = notified.as_mut() => {
+          notified.set(updated.notified());
+        }
+        _ = retry.tick() => {
+          ws.write("cordis.yml", "- id: app\n  name: [unterminated");
+          tokio::task::yield_now().await;
+          ws.write("cordis.yml", "- id: app\n  name: counter\n  config:\n    count: 2\n");
+        }
+      }
     }
   })
   .await
@@ -352,6 +370,8 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
 
   let ctx = Context::new();
   let latest = Arc::new(Mutex::new(0i64));
+  let updated = Arc::new(tokio::sync::Notify::new());
+  let updated_c = Arc::clone(&updated);
   let latest_c = Arc::clone(&latest);
   let comps = ComponentMap::new();
   comps.register(
@@ -361,13 +381,16 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
         *latest_c.lock().unwrap() = *n;
       }
       let lc = Arc::clone(&latest_c);
+      let notify = Arc::clone(&updated_c);
       let _ = ctx.fiber().on_update(move |next, _| {
         let lc = Arc::clone(&lc);
+        let notify = Arc::clone(&notify);
         Box::pin(async move {
           if let Ok(c) = next.downcast::<ConfigValue>()
             && let Some(ConfigValue::Int(n)) = c.get("count")
           {
             *lc.lock().unwrap() = *n;
+            notify.notify_waiters();
           }
           Ok(())
         })
@@ -381,18 +404,30 @@ async fn include_watch_reconciles_atomic_temp_file_rename() {
   inc.settle().await.expect("settle");
   assert_eq!(*latest.lock().unwrap(), 10);
 
-  tokio::time::sleep(Duration::from_millis(80)).await;
+  let notified = updated.notified();
   let tmp_path = ws.0.path().join("cordis.yml.tmp");
   let dst_path = ws.0.path().join("cordis.yml");
   std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();
   std::fs::rename(&tmp_path, &dst_path).unwrap();
 
   tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::pin!(notified);
+    let mut retry = tokio::time::interval(Duration::from_millis(80));
+    retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    retry.tick().await;
     loop {
       if *latest.lock().unwrap() == 20 {
         return;
       }
-      tokio::time::sleep(Duration::from_millis(20)).await;
+      tokio::select! {
+        _ = notified.as_mut() => {
+          notified.set(updated.notified());
+        }
+        _ = retry.tick() => {
+          std::fs::write(&tmp_path, "- id: app\n  name: counter\n  config:\n    count: 20\n").unwrap();
+          std::fs::rename(&tmp_path, &dst_path).unwrap();
+        }
+      }
     }
   })
   .await
@@ -416,10 +451,9 @@ async fn include_watch_dispose_during_confirmation_window_exits_promptly() {
   let inc = Include::start(ctx, fs, IncludeConfig { path: "cordis.yml".into(), watch: true, ..Default::default() }, comps).await.expect("start watch include");
   inc.settle().await.expect("settle");
 
-  tokio::time::sleep(Duration::from_millis(60)).await;
   // Trigger a watch event that enters the retry/confirmation window, then immediately dispose.
   ws.write("cordis.yml", "- id: app\n  name: [broken");
-  tokio::time::sleep(Duration::from_millis(35)).await;
+  tokio::task::yield_now().await;
 
   tokio::time::timeout(Duration::from_millis(500), inc.dispose()).await.expect("dispose must exit promptly during active retry/confirmation window").expect("dispose ok");
 }
