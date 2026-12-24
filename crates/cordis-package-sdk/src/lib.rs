@@ -9,6 +9,9 @@ extern crate alloc;
 mod wire_services;
 pub use wire_services::{codec, config, fs, services};
 
+#[cfg(all(not(target_arch = "wasm32"), feature = "runtime", feature = "std"))]
+pub mod testing;
+
 #[cfg(all(feature = "runtime", target_arch = "wasm32"))]
 #[doc(hidden)]
 #[allow(unsafe_code)]
@@ -88,20 +91,31 @@ pub mod runtime {
     }
 
     #[cfg(feature = "std")]
+    use alloc::rc::Rc;
+    #[cfg(feature = "std")]
     type Slot<T> = RefCell<Option<T>>;
     #[cfg(feature = "std")]
-    type CallHandler = Box<dyn FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
+    pub(crate) type CallHandler = Rc<dyn Fn(&str, &str, &[u8]) -> Result<Vec<u8>, String>>;
     #[cfg(feature = "std")]
-    type LogHandler = Box<dyn FnMut(HostLogLevel, &str)>;
+    pub(crate) type LogHandler = Rc<dyn Fn(HostLogLevel, &str)>;
+    #[cfg(feature = "std")]
+    pub(crate) type SubscribeHandler = Rc<dyn Fn(&str) -> Result<(), String>>;
+    #[cfg(feature = "std")]
+    pub(crate) type EmitHandler = Rc<dyn Fn(&str, &[u8]) -> Result<u32, String>>;
+    #[cfg(feature = "std")]
+    pub(crate) type ProvideHandler = Rc<dyn Fn(&str) -> Result<(), String>>;
 
     #[cfg(feature = "std")]
     std::thread_local! {
       pub(super) static CALL: Slot<CallHandler> = RefCell::new(None);
       pub(super) static LOG: Slot<LogHandler> = RefCell::new(None);
+      pub(super) static SUBSCRIBE: Slot<SubscribeHandler> = RefCell::new(None);
+      pub(super) static EMIT: Slot<EmitHandler> = RefCell::new(None);
+      pub(super) static PROVIDE: Slot<ProvideHandler> = RefCell::new(None);
     }
 
     #[cfg(feature = "std")]
-    struct SlotGuard<T: 'static>(&'static LocalKey<Slot<T>>, Option<T>);
+    pub(crate) struct SlotGuard<T: 'static>(&'static LocalKey<Slot<T>>, Option<T>);
     #[cfg(feature = "std")]
     impl<T: 'static> Drop for SlotGuard<T> {
       fn drop(&mut self) {
@@ -110,17 +124,41 @@ pub mod runtime {
     }
 
     #[cfg(feature = "std")]
+    pub(crate) fn install_slot<T: 'static>(key: &'static LocalKey<Slot<T>>, val: T) -> SlotGuard<T> {
+      SlotGuard(key, key.with(|c| c.borrow_mut().replace(val)))
+    }
+
+    #[cfg(feature = "std")]
     pub(super) fn with_slot<T: 'static, R>(key: &'static LocalKey<Slot<T>>, val: T, f: impl FnOnce() -> R) -> R {
-      let _guard = SlotGuard(key, key.with(|c| c.borrow_mut().replace(val)));
+      let _guard = install_slot(key, val);
       f()
     }
 
     #[cfg(feature = "std")]
-    fn run_slot<T: 'static, R>(key: &'static LocalKey<Slot<T>>, f: impl FnOnce(&mut T) -> R) -> Option<R> {
-      let mut h = key.with(|c| c.borrow_mut().take())?;
-      let res = f(&mut h);
-      key.with(|c| _ = c.borrow_mut().get_or_insert(h));
-      Some(res)
+    fn run_slot<T: ?Sized + 'static, R>(key: &'static LocalKey<Slot<Rc<T>>>, f: impl FnOnce(&T) -> R) -> Option<R> {
+      let h = key.with(|c| c.borrow().as_ref().map(Rc::clone))?;
+      Some(f(&h))
+    }
+
+    #[cfg(feature = "std")]
+    pub(crate) fn install_call_handler(handler: CallHandler) -> SlotGuard<CallHandler> {
+      install_slot(&CALL, handler)
+    }
+    #[cfg(feature = "std")]
+    pub(crate) fn install_log_handler(handler: LogHandler) -> SlotGuard<LogHandler> {
+      install_slot(&LOG, handler)
+    }
+    #[cfg(feature = "std")]
+    pub(crate) fn install_subscribe_handler(handler: SubscribeHandler) -> SlotGuard<SubscribeHandler> {
+      install_slot(&SUBSCRIBE, handler)
+    }
+    #[cfg(feature = "std")]
+    pub(crate) fn install_emit_handler(handler: EmitHandler) -> SlotGuard<EmitHandler> {
+      install_slot(&EMIT, handler)
+    }
+    #[cfg(feature = "std")]
+    pub(crate) fn install_provide_handler(handler: ProvideHandler) -> SlotGuard<ProvideHandler> {
+      install_slot(&PROVIDE, handler)
     }
 
     pub(super) fn log(level: HostLogLevel, message: &str) {
@@ -129,13 +167,31 @@ pub mod runtime {
       #[cfg(not(feature = "std"))]
       let _ = (level, message);
     }
-    pub(super) fn subscribe(_topic: &str) -> Result<(), String> {
+    pub(super) fn subscribe(topic: &str) -> Result<(), String> {
+      #[cfg(feature = "std")]
+      if let Some(res) = run_slot(&SUBSCRIBE, |h| h(topic)) {
+        return res;
+      }
+      #[cfg(not(feature = "std"))]
+      let _ = topic;
       unsupported()
     }
-    pub(super) fn emit(_topic: &str, _payload: &[u8]) -> Result<u32, String> {
+    pub(super) fn emit(topic: &str, payload: &[u8]) -> Result<u32, String> {
+      #[cfg(feature = "std")]
+      if let Some(res) = run_slot(&EMIT, |h| h(topic, payload)) {
+        return res;
+      }
+      #[cfg(not(feature = "std"))]
+      let _ = (topic, payload);
       unsupported()
     }
-    pub(super) fn provide(_service: &str) -> Result<(), String> {
+    pub(super) fn provide(service: &str) -> Result<(), String> {
+      #[cfg(feature = "std")]
+      if let Some(res) = run_slot(&PROVIDE, |h| h(service)) {
+        return res;
+      }
+      #[cfg(not(feature = "std"))]
+      let _ = service;
       unsupported()
     }
     pub(super) fn call(service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, String> {
@@ -149,18 +205,26 @@ pub mod runtime {
     }
   }
 
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  pub(crate) use host::{
+    CallHandler, EmitHandler, LogHandler, ProvideHandler, SlotGuard, SubscribeHandler, install_call_handler, install_emit_handler, install_log_handler, install_provide_handler,
+    install_subscribe_handler,
+  };
+
   /// Installs a thread-local host-call handler for native tests and restores the previous handler on exit.
   #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
   #[doc(hidden)]
   pub fn with_host_call_handler<R>(handler: impl FnMut(&str, &str, &[u8]) -> Result<Vec<u8>, String> + 'static, f: impl FnOnce() -> R) -> R {
-    host::with_slot(&host::CALL, Box::new(handler), f)
+    let cell = core::cell::RefCell::new(handler);
+    host::with_slot(&host::CALL, alloc::rc::Rc::new(move |s, m, p| (cell.borrow_mut())(s, m, p)), f)
   }
 
   /// Installs a thread-local host-log handler for native tests and restores the previous handler on exit.
   #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
   #[doc(hidden)]
   pub fn with_host_log_handler<R>(handler: impl FnMut(HostLogLevel, &str) + 'static, f: impl FnOnce() -> R) -> R {
-    host::with_slot(&host::LOG, Box::new(handler), f)
+    let cell = core::cell::RefCell::new(handler);
+    host::with_slot(&host::LOG, alloc::rc::Rc::new(move |lvl, msg| (cell.borrow_mut())(lvl, msg)), f)
   }
 
   /// Next-handler callback passed to [`HttpRouter::wrap`] middleware layers.
@@ -226,15 +290,45 @@ pub mod runtime {
       self
     }
     /// Attaches a finite iterator of byte chunks as the pull-based chunk producer.
+    ///
+    /// Empty iterator chunks are skipped, and chunks larger than the host's `max_bytes`
+    /// pull budget are sliced across subsequent pulls before advancing the iterator.
     pub fn from_chunks<I: IntoIterator<Item = Vec<u8>>>(self, chunks: I) -> Self
     where
       I::IntoIter: Send + 'static,
     {
-      let mut iter = chunks.into_iter().peekable();
+      let mut iter = chunks.into_iter().filter(|c| !c.is_empty()).peekable();
       if iter.peek().is_none() {
         return self.eof(true);
       }
-      self.chunks(move |_| Ok(HttpStreamChunkResponse { chunk: iter.next().unwrap_or_default(), eof: iter.peek().is_none() }))
+      let mut pending = Vec::new();
+      let mut offset = 0usize;
+      self.chunks(move |max_bytes| {
+        if offset >= pending.len() {
+          match iter.next() {
+            Some(buf) => {
+              pending = buf;
+              offset = 0;
+            }
+            None => return Ok(HttpStreamChunkResponse { chunk: Vec::new(), eof: true }),
+          }
+        }
+        let remaining = pending.len() - offset;
+        let limit = max_bytes.map(|n| usize::try_from(n).unwrap_or(usize::MAX).max(1));
+        if limit.is_none_or(|cap| remaining <= cap) {
+          let chunk = if offset == 0 { core::mem::take(&mut pending) } else { pending[offset..].to_vec() };
+          pending.clear();
+          offset = 0;
+          let eof = iter.peek().is_none();
+          Ok(HttpStreamChunkResponse { chunk, eof })
+        } else {
+          let cap = limit.unwrap_or(remaining);
+          let end = offset + cap;
+          let chunk = pending[offset..end].to_vec();
+          offset = end;
+          Ok(HttpStreamChunkResponse { chunk, eof: false })
+        }
+      })
     }
     /// Attaches a cleanup callback invoked once when the stream ends or is dropped.
     pub fn on_close<F: FnOnce() + Send + 'static>(mut self, cb: F) -> Self {
@@ -305,6 +399,26 @@ pub mod runtime {
 
   fn with_state<R>(f: impl FnOnce(&mut RuntimeState) -> R) -> R {
     state_cell::with_state(f)
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  pub(crate) struct RuntimeStateGuard(Option<RuntimeState>);
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  impl RuntimeStateGuard {
+    pub(crate) fn enter_fresh() -> Self {
+      Self(Some(with_state(core::mem::take)))
+    }
+  }
+
+  #[cfg(all(not(target_arch = "wasm32"), feature = "std"))]
+  impl Drop for RuntimeStateGuard {
+    fn drop(&mut self) {
+      run_disposers();
+      if let Some(prev) = self.0.take() {
+        with_state(|s| *s = prev);
+      }
+    }
   }
 
   fn map_upsert<V>(map: &mut Map<String, V>, key: &str, val: V) {
