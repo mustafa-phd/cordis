@@ -1,0 +1,397 @@
+use crate::fiber::Disposable;
+use crate::reflect::RealmId;
+use futures_util::FutureExt;
+use futures_util::future::{BoxFuture, Either, ready};
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::borrow::Borrow;
+use std::collections::HashMap;
+use std::fmt;
+use std::future::Future;
+use std::hash::Hash;
+use std::panic::AssertUnwindSafe;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::Duration;
+use tokio::sync::{oneshot, watch};
+
+use chain::{Chain, Key};
+use lock::lock;
+
+macro_rules! fns { ($($i:item)+) => { $($i)+ }; }
+macro_rules! impl_default_new { ($($ty:ty),+ $(,)?) => { $(impl Default for $ty { fn default() -> Self { Self::new() } })+ }; }
+macro_rules! impl_from { ($($src:ty => $dst:ty: |$v:ident| $body:expr;)+) => { $(impl From<$src> for $dst { fn from($v: $src) -> Self { $body } })+ }; }
+macro_rules! impl_debug { ($($ty:ty: |$s:ident, $f:ident| $body:expr;)+) => { $(impl fmt::Debug for $ty { fn fmt(&self, $f: &mut fmt::Formatter<'_>) -> fmt::Result { let $s = self; $body } })+ }; }
+
+#[doc(hidden)]
+pub mod chain {
+  const NIL: u32 = u32::MAX;
+  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+  pub struct Key {
+    index: u32,
+    version: u32,
+  }
+  struct Node<T> {
+    version: u32,
+    prev: u32,
+    next: u32,
+    value: Option<T>,
+  }
+  pub struct Chain<T> {
+    nodes: Vec<Node<T>>,
+    free: u32,
+    head: u32,
+    tail: u32,
+    len: usize,
+  }
+  fns! {
+    impl<T> Default for Chain<T> { fn default() -> Self { Self::new() } }
+    impl<'a, T> IntoIterator for &'a Chain<T> { type Item = (Key, &'a T); type IntoIter = Iter<'a, T>; fn into_iter(self) -> Iter<'a, T> { self.iter() } }
+  }
+  impl<T> Chain<T> {
+    fns! {
+      pub const fn new() -> Self { Self { nodes: Vec::new(), free: NIL, head: NIL, tail: NIL, len: 0 } }
+      #[inline] pub fn len(&self) -> usize { self.len }
+      #[inline] pub fn is_empty(&self) -> bool { self.len == 0 }
+      #[inline] pub fn slot_count(&self) -> usize { self.nodes.len() }
+      #[inline] pub fn get(&self, key: Key) -> Option<&T> { self.nodes.get(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_ref()) }
+      #[inline] pub fn get_mut(&mut self, key: Key) -> Option<&mut T> { self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version).and_then(|n| n.value.as_mut()) }
+      pub fn pop_front(&mut self) -> Option<T> { (self.head != NIL).then(|| Key { index: self.head, version: self.nodes[self.head as usize].version }).and_then(|k| self.remove(k)) }
+      pub fn pop_back(&mut self) -> Option<T> { (self.tail != NIL).then(|| Key { index: self.tail, version: self.nodes[self.tail as usize].version }).and_then(|k| self.remove(k)) }
+      pub fn iter(&self) -> Iter<'_, T> { Iter { chain: self, next: self.head } }
+      pub fn push_back(&mut self, value: T) -> Key { let idx = self.allocate(value); self.link_back(idx); Key { index: idx, version: self.nodes[idx as usize].version } }
+      pub fn move_to_back(&mut self, key: Key) { if self.tail != key.index && self.nodes.get(key.index as usize).is_some_and(|n| n.version == key.version && n.value.is_some()) { self.unlink(key.index); self.link_back(key.index); } }
+      pub fn drain_values(&mut self) -> Vec<T> { (self.free, self.head, self.tail, self.len) = (NIL, NIL, NIL, 0); self.nodes.drain(..).filter_map(|n| n.value).collect() }
+      fn link_back(&mut self, idx: u32) { let t = self.tail; (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.tail) = (t, NIL, idx); if t == NIL { self.head = idx; } else { self.nodes[t as usize].next = idx; } }
+      fn unlink(&mut self, idx: u32) {
+        let (p, n) = (self.nodes[idx as usize].prev, self.nodes[idx as usize].next);
+        if p == NIL { self.head = n; } else { self.nodes[p as usize].next = n; }
+        if n == NIL { self.tail = p; } else { self.nodes[n as usize].prev = p; }
+      }
+      pub fn push_front(&mut self, value: T) -> Key {
+        let (idx, h) = (self.allocate(value), self.head);
+        (self.nodes[idx as usize].prev, self.nodes[idx as usize].next, self.head) = (NIL, h, idx);
+        if h == NIL { self.tail = idx; } else { self.nodes[h as usize].prev = idx; }
+        Key { index: idx, version: self.nodes[idx as usize].version }
+      }
+      fn allocate(&mut self, value: T) -> u32 {
+        self.len += 1;
+        if self.free != NIL { let idx = self.free; let n = &mut self.nodes[idx as usize]; (self.free, n.value) = (n.next, Some(value)); return idx; }
+        let idx = u32::try_from(self.nodes.len()).unwrap_or(NIL);
+        assert!(idx != NIL, "a chain holds fewer than u32::MAX values");
+        self.nodes.push(Node { version: 0, prev: NIL, next: NIL, value: Some(value) });
+        idx
+      }
+      pub fn remove(&mut self, key: Key) -> Option<T> {
+        let value = self.nodes.get_mut(key.index as usize).filter(|n| n.version == key.version)?.value.take()?;
+        self.unlink(key.index);
+        let n = &mut self.nodes[key.index as usize];
+        (n.version, n.prev, n.next, self.free) = (n.version.wrapping_add(1), NIL, self.free, key.index);
+        self.len -= 1;
+        Some(value)
+      }
+    }
+  }
+  pub struct Iter<'a, T> {
+    chain: &'a Chain<T>,
+    next: u32,
+  }
+  impl<'a, T> Iterator for Iter<'a, T> {
+    type Item = (Key, &'a T);
+    fn next(&mut self) -> Option<Self::Item> {
+      let idx = (self.next != NIL).then_some(self.next)?;
+      let n = &self.chain.nodes[idx as usize];
+      self.next = n.next;
+      n.value.as_ref().map(|v| (Key { index: idx, version: n.version }, v))
+    }
+  }
+}
+
+pub mod lock {
+  use std::sync::{Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
+  macro_rules! unpoison { ($($f:ident($arg:ident: $in:ty) -> $out:ty => $m:ident);+ $(;)?) => { $(#[inline] pub fn $f<T>($arg: $in) -> $out { $arg.$m().unwrap_or_else(PoisonError::into_inner) })+ }; }
+  unpoison!(lock(m: &Mutex<T>) -> MutexGuard<'_, T> => lock; into_inner(m: Mutex<T>) -> T => into_inner; read(l: &RwLock<T>) -> RwLockReadGuard<'_, T> => read; write(l: &RwLock<T>) -> RwLockWriteGuard<'_, T> => write;);
+}
+
+#[inline]
+pub fn now_epoch_ms() -> u64 {
+  std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+pub const fn civil_from_days(z: i64) -> (i64, u8, u8) {
+  let z = z + 719_468;
+  let era = (if z >= 0 { z } else { z - 146_096 }) / 146_097;
+  let doe = (z - era * 146_097) as u64;
+  let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+  let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+  let mp = (5 * doy + 2) / 153;
+  let (d, m) = ((doy - (153 * mp + 2) / 5 + 1) as u8, (if mp < 10 { mp + 3 } else { mp - 9 }) as u8);
+  (yoe as i64 + era * 400 + if m <= 2 { 1 } else { 0 }, m, d)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateError {
+  pub event: String,
+  pub errors: Vec<String>,
+  pub message: String,
+}
+impl AggregateError {
+  pub fn new(event: impl Into<String>, errors: Vec<String>) -> Self {
+    let event = event.into();
+    Self { message: format!("one or more listeners of event \"{event}\" failed"), event, errors }
+  }
+}
+impl fmt::Display for AggregateError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.write_str(&self.message)?;
+    if !self.errors.is_empty() {
+      f.write_str(":")?;
+      for err in &self.errors {
+        write!(f, "\n  - {err}")?;
+      }
+    }
+    Ok(())
+  }
+}
+impl std::error::Error for AggregateError {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CoreError {
+  NotRunning,
+  Disposed,
+  Pending(Vec<String>),
+  AsyncDisposalRequired,
+  StaleContext { expected: u64, actual: u64 },
+  Timeout { component: Option<String>, phase: String, timeout_ms: Option<u64> },
+  CircularDependency { component: Option<String>, cycle: Vec<String> },
+  NotInjected(String),
+  InactiveContext(String),
+  NotProvided(String),
+  CannotSetWithoutProvide(String),
+  CannotSetInMultipleFibers(String),
+  AlreadyRegistered { service: String, owner: String },
+  TypeMismatch { service: String, expected: String },
+  Aggregate(AggregateError),
+  Aborted,
+  Panic(String),
+  Custom(String),
+}
+impl CoreError {
+  fns! {
+    pub fn aborted() -> Self { Self::Aborted }
+    pub fn custom(msg: impl Into<String>) -> Self { Self::Custom(msg.into()) }
+    pub fn from_panic(payload: Box<dyn Any + Send>, ctx: &str) -> Self {
+      let d = payload.downcast_ref::<&str>().map(|s| (*s).to_owned()).or_else(|| payload.downcast_ref::<String>().cloned()).unwrap_or_else(|| "non-string panic payload".to_owned());
+      Self::Panic(format!("{ctx} panicked: {d}"))
+    }
+  }
+}
+impl fmt::Display for CoreError {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    match self {
+      Self::NotRunning => f.write_str("fiber is not running"),
+      Self::Disposed => f.write_str("fiber has been disposed"),
+      Self::Pending(m) if m.is_empty() => f.write_str("fiber is pending"),
+      Self::Pending(m) => write!(f, "fiber is pending: missing {}", m.join(", ")),
+      Self::AsyncDisposalRequired => f.write_str("async disposal required: call dispose().await instead of dispose_sync()"),
+      Self::StaleContext { expected, actual } => write!(f, "stale context: fiber is at generation {expected}, but context has generation {actual}"),
+      Self::Timeout { component, phase, timeout_ms } => match (component.as_deref().filter(|n| !n.is_empty()), timeout_ms) {
+        (Some(n), Some(ms)) => write!(f, "fiber <{n}> {phase} timed out after {ms}ms"),
+        (None, Some(ms)) => write!(f, "fiber {phase} timed out after {ms}ms"),
+        (Some(n), None) => write!(f, "fiber <{n}> {phase} timed out"),
+        (None, None) => write!(f, "fiber {phase} timed out"),
+      },
+      Self::CircularDependency { component, cycle } => {
+        match component.as_deref().filter(|n| !n.is_empty()) {
+          Some(n) => write!(f, "circular dependency detected for fiber <{n}>")?,
+          None => f.write_str("circular dependency detected")?,
+        }
+        if !cycle.is_empty() {
+          write!(f, ": {}", cycle.join(" -> "))?;
+        }
+        Ok(())
+      }
+      Self::NotInjected(s) => write!(f, "cannot get property \"{s}\" without inject"),
+      Self::InactiveContext(s) => write!(f, "cannot get required service \"{s}\" in inactive context"),
+      Self::NotProvided(s) => write!(f, "service \"{s}\" is not provided"),
+      Self::CannotSetWithoutProvide(s) => write!(f, "cannot set property \"{s}\" without provide"),
+      Self::CannotSetInMultipleFibers(s) => write!(f, "cannot set property \"{s}\" in multiple fibers"),
+      Self::AlreadyRegistered { service, owner } => write!(f, "service \"{service}\" has been registered at <{owner}>"),
+      Self::TypeMismatch { service, expected } => write!(f, "service \"{service}\" does not match expected type `{expected}`"),
+      Self::Aggregate(e) => e.fmt(f),
+      Self::Aborted => f.write_str("operation aborted"),
+      Self::Panic(m) | Self::Custom(m) => f.write_str(m),
+    }
+  }
+}
+impl std::error::Error for CoreError {}
+impl_from! { AggregateError => CoreError: |v| Self::Aggregate(v); String => CoreError: |v| Self::Custom(v); &str => CoreError: |v| Self::Custom(v.to_owned()); }
+
+pub struct LruCache<K, V> {
+  cap: usize,
+  map: HashMap<K, Key>,
+  order: Chain<(K, V)>,
+}
+impl<K: Eq + Hash + Clone, V> LruCache<K, V> {
+  fns! {
+    pub fn with_capacity(cap: usize) -> Self { Self { cap, map: HashMap::with_capacity(cap.min(64)), order: Chain::new() } }
+    pub fn len(&self) -> usize { self.map.len() }
+    pub fn is_empty(&self) -> bool { self.map.is_empty() }
+    #[doc(hidden)] pub fn slab_len(&self) -> usize { self.order.slot_count() }
+    pub fn clear(&mut self) { let _ = self.drain_all(); }
+    pub fn drain_all(&mut self) -> Vec<V> { self.map.clear(); self.order.drain_values().into_iter().map(|(_, v)| v).collect() }
+    pub fn get<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&V> where K: Borrow<Q> { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get(key).map(|(_, v)| v) }
+    pub fn get_mut<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<&mut V> where K: Borrow<Q> { let key = *self.map.get(k)?; self.order.move_to_back(key); self.order.get_mut(key).map(|(_, v)| v) }
+    pub fn remove<Q: ?Sized + Eq + Hash>(&mut self, k: &Q) -> Option<V> where K: Borrow<Q> { self.map.remove(k).and_then(|key| self.order.remove(key)).map(|(_, v)| v) }
+    pub fn insert(&mut self, k: K, v: V) -> Option<V> {
+      if self.cap == 0 { return None; }
+      if let Some(&key) = self.map.get(&k) { self.order.move_to_back(key); return self.order.get_mut(key).map(|(_, old)| std::mem::replace(old, v)); }
+      let mut evicted = None;
+      while self.map.len() >= self.cap && let Some((ek, ev)) = self.order.pop_front() { self.map.remove(&ek); evicted = Some(ev); }
+      let key = self.order.push_back((k.clone(), v));
+      self.map.insert(k, key);
+      evicted
+    }
+  }
+}
+
+pub(super) type AnyArc = Arc<dyn Any + Send + Sync>;
+pub(super) type Deadline = Option<(Duration, tokio::time::Instant)>;
+type AbortListener = Box<dyn FnOnce(&str) + Send>;
+
+pub(super) struct DropGuard<F: FnOnce()>(pub(super) Option<F>);
+fns! {
+  impl<F: FnOnce()> Drop for DropGuard<F> { fn drop(&mut self) { if let Some(f) = self.0.take() { f(); } } }
+  pub(super) fn catch_sync<T>(ctx: &str, f: impl FnOnce() -> Result<T, CoreError>) -> Result<T, CoreError> { std::panic::catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))) }
+  pub(super) fn catch_async_call<O: Send + 'static, Fut: Future<Output = Result<O, CoreError>> + Send + 'static>(name: &'static str, f: impl FnOnce() -> Fut) -> BoxFuture<'static, Result<O, CoreError>> {
+    match catch_sync(name, || Ok(f())) { Ok(fut) => Box::pin(catch_async_res(name, move || fut)), Err(e) => Box::pin(ready(Err(e))) }
+  }
+  pub(super) fn append_u64(base: &[u64], id: u64) -> Arc<[u64]> { base.iter().copied().chain([id]).collect() }
+  pub(super) fn start_deadline(d: Option<Duration>) -> Deadline { d.filter(|d| !d.is_zero()).and_then(|d| tokio::runtime::Handle::try_current().ok().map(|_| (d, tokio::time::Instant::now() + d))) }
+  pub(super) fn finish_agg<T>(event: &str, ok: T, errors: Vec<String>) -> Result<T, AggregateError> { if errors.is_empty() { Ok(ok) } else { Err(AggregateError::new(event, errors)) } }
+  pub(super) async fn catch_async_res<T, Fut: Future<Output = Result<T, CoreError>>>(ctx: &str, f: impl FnOnce() -> Fut) -> Result<T, CoreError> {
+    match std::panic::catch_unwind(AssertUnwindSafe(f)) { Ok(fut) => AssertUnwindSafe(fut).catch_unwind().await.unwrap_or_else(|p| Err(CoreError::from_panic(p, ctx))), Err(p) => Err(CoreError::from_panic(p, ctx)) }
+  }
+  pub async fn sleep_ms(ms: u64) { tokio::time::sleep(Duration::from_millis(ms)).await; }
+  pub(super) async fn run_before<F: Future>(deadline: Deadline, fut: F) -> Result<F::Output, Duration> { match deadline { Some((total, at)) => tokio::time::timeout_at(at, fut).await.map_err(|_| total), None => Ok(fut.await) } }
+  pub(super) fn into_any_arc<C: Any + Send + Sync + 'static>(config: C) -> AnyArc {
+    let mut opt = Some(config);
+    if let Some(any_arc) = (&mut opt as &mut dyn Any).downcast_mut::<Option<AnyArc>>() && let Some(arc) = any_arc.take() { return arc; }
+    Arc::new(opt.expect("config present"))
+  }
+}
+
+#[derive(Clone)]
+pub(super) struct RealmMap<V>(HashMap<Arc<str>, HashMap<RealmId, V>>);
+fns! { impl<V> Default for RealmMap<V> { fn default() -> Self { Self(HashMap::new()) } } }
+impl<V> RealmMap<V> {
+  fns! {
+    #[inline] pub(super) fn is_empty(&self) -> bool { self.0.is_empty() }
+    #[inline] pub(super) fn get(&self, name: &str, realm: RealmId) -> Option<&V> { self.0.get(name)?.get(&realm) }
+    #[inline] pub(super) fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> { self.0.get_mut(name)?.get_mut(&realm) }
+    #[inline] pub(super) fn contains(&self, name: &str, realm: RealmId) -> bool { self.get(name, realm).is_some() }
+    #[inline] pub(super) fn contains_name(&self, name: &str) -> bool { self.0.contains_key(name) }
+    pub(super) fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> { self.0.entry(name).or_default().insert(realm, value) }
+    pub(super) fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V where V: Default { self.0.entry(name).or_default().entry(realm).or_default() }
+    pub(super) fn clear(&mut self) { self.0.clear(); }
+    pub(super) fn values(&self) -> impl Iterator<Item = &V> { self.0.values().flat_map(HashMap::values) }
+    pub(super) fn into_values(self) -> impl Iterator<Item = V> { self.0.into_values().flat_map(HashMap::into_values) }
+    pub(super) fn retain(&mut self, mut f: impl FnMut(&V) -> bool) { self.0.retain(|_, m| { m.retain(|_, v| f(v)); !m.is_empty() }); }
+    pub(super) fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) { self.0.retain(|_, m| { m.retain(|_, v| f(v)); !m.is_empty() }); }
+    pub(super) fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> { let m = self.0.get_mut(name)?; let val = m.remove(&realm)?; if m.is_empty() { self.0.remove(name); } Some(val) }
+  }
+}
+
+static NEXT_ABORT_ID: AtomicU64 = AtomicU64::new(1);
+
+fns! {
+  fn abort_err(sig: &AbortSignal) -> CoreError { sig.reason().map_or(CoreError::Aborted, CoreError::Custom) }
+  pub(super) fn wait_with<T: Send + 'static>(signal: Option<AbortSignal>, reg: impl FnOnce(Mutex<Option<oneshot::Sender<T>>>) -> Result<Disposable, CoreError>) -> BoxFuture<'static, Result<T, CoreError>> {
+    if let Some(ref sig) = signal && sig.is_aborted() { return Box::pin(ready(Err(abort_err(sig)))); }
+    let (tx, rx) = oneshot::channel();
+    let d = match reg(Mutex::new(Some(tx))) { Ok(d) => d, Err(e) => return Box::pin(ready(Err(e))) };
+    let guard = DropGuard(Some(move || drop(d.dispose_sync())));
+    Box::pin(async move {
+      let _guard = guard;
+      match signal {
+        Some(sig) => match futures_util::future::select(rx, std::pin::pin!(sig.aborted())).await { Either::Left((res, _)) => res.map_err(|_| CoreError::Disposed), Either::Right(((), _)) => Err(abort_err(&sig)) },
+        None => rx.await.map_err(|_| CoreError::Disposed),
+      }
+    })
+  }
+}
+
+pub(super) struct AbortInner {
+  aborted: AtomicBool,
+  tx: watch::Sender<Option<Option<String>>>,
+  listeners: Mutex<HashMap<u64, AbortListener>>,
+}
+impl AbortInner {
+  fns! {
+    pub(super) fn new(aborted: bool) -> Arc<Self> { Arc::new(Self { aborted: AtomicBool::new(aborted), tx: watch::channel(aborted.then_some(None)).0, listeners: Mutex::new(HashMap::new()) }) }
+    fn resolved_reason(&self) -> String { self.tx.borrow().as_ref().and_then(Clone::clone).unwrap_or_else(|| "aborted".to_owned()) }
+    async fn wait_aborted(&self) { if !self.aborted.load(Ordering::SeqCst) { let _ = self.tx.subscribe().wait_for(Option::is_some).await; } }
+  }
+}
+
+#[must_use = "dropping an AbortSubscription unregisters the abort listener; call `.detach()` to keep it registered"]
+pub struct AbortSubscription {
+  inner: Option<Weak<AbortInner>>,
+  id: u64,
+}
+fns! {
+  impl AbortSubscription { pub fn detach(mut self) { self.inner = None; } }
+  impl Drop for AbortSubscription { fn drop(&mut self) { if let Some(inner) = self.inner.take().and_then(|w| w.upgrade()) { lock(&inner.listeners).remove(&self.id); } } }
+}
+
+#[derive(Clone)]
+pub struct AbortSignal {
+  pub(super) inner: Arc<AbortInner>,
+}
+impl AbortSignal {
+  fns! {
+    pub fn is_aborted(&self) -> bool { self.inner.aborted.load(Ordering::SeqCst) }
+    pub fn reason(&self) -> Option<String> { self.inner.tx.borrow().as_ref().and_then(Clone::clone) }
+    pub fn listener_count(&self) -> usize { lock(&self.inner.listeners).len() }
+    pub fn ptr_eq(&self, other: &Self) -> bool { Arc::ptr_eq(&self.inner, &other.inner) }
+    pub fn on_abort_scoped<F: FnOnce() + Send + 'static>(&self, l: F) -> AbortSubscription { self.register(Box::new(move |_| l())) }
+    pub fn on_abort_with_reason_scoped<F: FnOnce(&str) + Send + 'static>(&self, l: F) -> AbortSubscription { self.register(Box::new(l)) }
+    pub fn on_abort<F: FnOnce() + Send + 'static>(&self, l: F) { self.on_abort_scoped(l).detach(); }
+    pub fn aborted(&self) -> impl Future<Output = ()> + Send + 'static { let inner = Arc::clone(&self.inner); async move { inner.wait_aborted().await } }
+    pub fn aborted_with_reason(&self) -> impl Future<Output = String> + Send + 'static { let inner = Arc::clone(&self.inner); async move { inner.wait_aborted().await; inner.resolved_reason() } }
+    fn register(&self, listener: AbortListener) -> AbortSubscription {
+      if !self.is_aborted() {
+        let mut map = lock(&self.inner.listeners);
+        if !self.is_aborted() { let id = NEXT_ABORT_ID.fetch_add(1, Ordering::Relaxed); map.insert(id, listener); return AbortSubscription { inner: Some(Arc::downgrade(&self.inner)), id }; }
+      }
+      listener(&self.inner.resolved_reason());
+      AbortSubscription { inner: None, id: 0 }
+    }
+    pub(super) fn trigger(&self, reason: Option<String>) {
+      let mut resolved = None;
+      self.inner.tx.send_if_modified(|slot| slot.is_none() && { resolved = Some(reason.as_deref().unwrap_or("aborted").to_owned()); *slot = Some(reason); self.inner.aborted.store(true, Ordering::SeqCst); true });
+      let Some(resolved) = resolved else { return };
+      let ls: Vec<_> = lock(&self.inner.listeners).drain().collect();
+      ls.into_iter().for_each(|(_, l)| _ = std::panic::catch_unwind(AssertUnwindSafe(|| l(&resolved))));
+    }
+  }
+}
+
+#[derive(Clone, Debug)]
+pub struct AbortController {
+  signal: AbortSignal,
+}
+impl_default_new!(AbortController);
+impl AbortController {
+  fns! {
+    pub fn new() -> Self { Self { signal: AbortSignal { inner: AbortInner::new(false) } } }
+    pub fn signal(&self) -> AbortSignal { self.signal.clone() }
+    pub fn is_aborted(&self) -> bool { self.signal.is_aborted() }
+    pub fn abort(&self) { self.signal.trigger(None); }
+    pub fn abort_with_reason(&self, r: impl Into<String>) { self.signal.trigger(Some(r.into())); }
+  }
+}
+
+impl_debug! {
+  AbortSubscription: |s, f| f.debug_struct("AbortSubscription").field("active", &s.inner.is_some()).field("id", &s.id).finish();
+  AbortSignal: |s, f| f.debug_struct("AbortSignal").field("aborted", &s.is_aborted()).finish();
+}
