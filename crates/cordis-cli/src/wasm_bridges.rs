@@ -2982,9 +2982,17 @@ pub mod ssr {
             let req: RenderTemplateRequest = decode_rpc(&payload)?;
             #[cfg(feature = "template")]
             {
+              let redact_err = |err: cordis_template::TemplateError| match err {
+                cordis_template::TemplateError::Cache(_) => "TEMPLATE_NOT_FOUND".to_owned(),
+                cordis_template::TemplateError::Parse { .. } => "template parse error".to_owned(),
+                cordis_template::TemplateError::Vm { kind, .. } => format!("template eval error: {kind}"),
+                cordis_template::TemplateError::Render(_) => "template render error".to_owned(),
+                cordis_template::TemplateError::Integrity(_) => "template integrity error".to_owned(),
+                cordis_template::TemplateError::Codec(m) => format!("template codec error: {m}"),
+              };
               let svc = caller.ctx().and_then(|c| c.get_service::<cordis_template::TemplateService>()).ok_or_else(|| "template service is not registered".to_owned())?;
               let props = if req.props.is_empty() { HashMap::new() } else { cordis_template::TemplateValue::from_postcard_map(&req.props).map_err(|e| e.to_string())? };
-              let resp = svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(|e| e.to_string())?;
+              let resp = svc.call(cordis_template::TemplateRequest { path: req.template_id, props }).map_err(redact_err)?;
               encode_rpc(&RenderTemplateResponse { html: resp.html })
             }
             #[cfg(not(feature = "template"))]

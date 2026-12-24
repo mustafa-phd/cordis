@@ -821,18 +821,20 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     &host_bin.join("componentize-py"),
     &format!(
       "#!/bin/sh\n\
-       printf '===BUILD===\\n' >> '{}'\n\
-       env >> '{}'\n\
        out=\"\"\n\
        while [ \"$#\" -gt 0 ]; do\n\
          if [ \"$1\" = \"-o\" ]; then shift; out=\"$1\"; fi\n\
          shift\n\
        done\n\
        cp '{}' \"$out\"\n\
+       tmp='{}.tmp.'\"$$\"\n\
+       {{ printf '===BUILD===\\n'; env; printf '===END===\\n'; }} > \"$tmp\"\n\
+       cat \"$tmp\" >> '{}'\n\
+       rm -f \"$tmp\"\n\
        exit 0\n",
+      stub_wasm.display(),
       env_log.display(),
       env_log.display(),
-      stub_wasm.display()
     ),
   );
 
@@ -885,7 +887,11 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     let _ = log_tx.send(());
   });
 
-  let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> String {
+  let parse_complete_builds = |content: &str| -> Vec<String> {
+    content.split("===BUILD===\n").skip(1).filter_map(|chunk| chunk.split_once("===END===").map(|(body, _)| body.to_owned())).filter(|body| !body.trim().is_empty()).collect()
+  };
+
+  let wait_for_builds = |child: &mut std::process::Child, min_builds: usize, touch_src: bool| -> Vec<String> {
     let deadline = Instant::now() + Duration::from_secs(10);
     let mut seq = 2u32;
     if touch_src {
@@ -893,10 +899,11 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
       seq += 1;
     }
     loop {
-      if let Ok(content) = std::fs::read_to_string(&env_log)
-        && content.matches("===BUILD===").count() >= min_builds
-      {
-        return content;
+      if let Ok(content) = std::fs::read_to_string(&env_log) {
+        let complete = parse_complete_builds(&content);
+        if complete.len() >= min_builds {
+          return complete;
+        }
       }
       if let Some(status) = child.try_wait().expect("try_wait") {
         let mut err = String::new();
@@ -921,8 +928,8 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
     }
   };
 
-  let after_initial = wait_for_builds(&mut child, 1, false);
-  let after_rebuild = wait_for_builds(&mut child, 2, true);
+  let initial_sections = wait_for_builds(&mut child, 1, false);
+  let sections = wait_for_builds(&mut child, initial_sections.len() + 1, true);
   log_unsub();
   log_watcher.dispose();
 
@@ -930,8 +937,7 @@ fn e2e_cordis_dev_enforces_host_allowlist_on_initial_build_and_debounced_rebuild
   let _ = child.wait();
 
   assert!(!pwned_marker.exists(), "cordis dev must never execute .env PATH compiler");
-  assert!(after_initial.matches("===BUILD===").count() >= 1);
-  let sections: Vec<&str> = after_rebuild.split("===BUILD===").filter(|s| !s.trim().is_empty()).collect();
+  assert!(!initial_sections.is_empty(), "expected at least 1 complete initial build record");
   assert!(sections.len() >= 2, "expected initial build + debounced rebuild, got {} sections", sections.len());
 
   for (idx, section) in sections.iter().enumerate() {

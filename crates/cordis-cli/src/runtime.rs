@@ -2177,9 +2177,14 @@ pub mod include {
   use cordis_fs::{FileRef, Fs, FsError, FsErrorCode, FsIntercept, FsPermissionSet, PathInput, WatchFilter, WatchOptions, Watcher, resolve_path};
   use cordis_integrity::{Blake3Hash, IntegrityError, IntegrityLedger, blake3_hash};
   use cordis_spec::value::deep_equal;
+  #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+  use cordis_template::{TEMPLATE_SERVICE_NAME, TemplateInterceptMeta};
   use futures_util::future::join_all;
   use serde::{Deserialize, Serialize};
   use url::Url;
+
+  #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+  const TEMPLATE_SERVICE_NAME: &str = "std:template";
 
   pub const GROUP_NAME: &str = "@cordisjs/group";
 
@@ -2628,6 +2633,9 @@ pub mod include {
   fn fserr(m: impl std::fmt::Display) -> CoreError {
     CoreError::custom(format!("intercept.std:fs: {m}"))
   }
+  fn tplerr(m: impl std::fmt::Display) -> CoreError {
+    CoreError::custom(format!("intercept.std:template: {m}"))
+  }
   fn is_decl_disabled(d: &ConfigValue) -> bool {
     matches!(d.get("disabled"), Some(ConfigValue::Bool(true)))
   }
@@ -2638,8 +2646,8 @@ pub mod include {
     d.get("config").and_then(ConfigValue::as_array).unwrap_or(&[])
   }
 
-  fn parse_decl_inject(decl: &ConfigValue) -> Inject {
-    let Some(raw) = decl.get("inject") else { return Inject::empty() };
+  fn parse_decl_inject(decl: &ConfigValue) -> Result<Inject, CoreError> {
+    let Some(raw) = decl.get("inject") else { return Ok(Inject::empty()) };
     let mut inject = Inject::empty();
     match raw {
       ConfigValue::String(n) if !n.is_empty() => inject = inject.with_name(n.clone()),
@@ -2659,11 +2667,19 @@ pub mod include {
             ConfigValue::Bool(false) | ConfigValue::Null => {}
             ConfigValue::Bool(true) => inject = inject.with_name(svc.clone()),
             s @ ConfigValue::Object(_) if matches!(s.get("required"), Some(ConfigValue::Bool(false))) => {}
-            s @ ConfigValue::Object(_) if svc == Fs::NAME => {
-              inject = match parse_fs_intercept(s) {
-                Ok(ic) => inject.with_named_meta(svc.clone(), ic),
-                Err(_) => inject.with_named_meta(svc.clone(), s.clone()),
-              };
+            other if svc == Fs::NAME => {
+              inject = inject.with_named_meta(svc.clone(), parse_fs_intercept(other)?);
+            }
+            other if svc == TEMPLATE_SERVICE_NAME => {
+              #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+              {
+                inject = inject.with_named_meta(svc.clone(), parse_template_intercept(other)?);
+              }
+              #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+              {
+                let _ = other;
+                return Err(tplerr("built-in service `std:template` is not enabled in this build"));
+              }
             }
             other => inject = inject.with_named_meta(svc.clone(), other.clone()),
           }
@@ -2671,7 +2687,7 @@ pub mod include {
       }
       _ => {}
     }
-    inject
+    Ok(inject)
   }
 
   fn merge_component_inject(comp: &Inject, decl: Inject) -> Inject {
@@ -2829,6 +2845,59 @@ pub mod include {
     Ok(icpt)
   }
 
+  #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+  #[derive(Deserialize)]
+  struct TemplateInterceptObjectSpec {
+    namespace: String,
+  }
+
+  #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+  #[derive(Deserialize)]
+  #[serde(untagged)]
+  enum TemplateInterceptSpec {
+    Namespace(String),
+    Obj(TemplateInterceptObjectSpec),
+  }
+
+  #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+  pub fn parse_template_intercept(spec: &ConfigValue) -> Result<TemplateInterceptMeta, CoreError> {
+    if !matches!(spec, ConfigValue::String(_) | ConfigValue::Object(_)) {
+      return Err(tplerr(format!("expected string or object, got {}", spec.kind())));
+    }
+    let parsed: TemplateInterceptSpec = crate::runtime::config::deserialize_config_value(spec, false, false).map_err(|e| tplerr(e.to_string()))?;
+    let raw = match parsed {
+      TemplateInterceptSpec::Namespace(ns) => ns,
+      TemplateInterceptSpec::Obj(obj) => obj.namespace,
+    };
+    let ns = raw.trim();
+    if ns.is_empty() {
+      return Err(tplerr("namespace must not be empty"));
+    }
+    if ns.contains('\0') {
+      return Err(tplerr("namespace must not contain null bytes"));
+    }
+    if ns.contains('\\') {
+      return Err(tplerr("namespace must not contain backslashes"));
+    }
+    let path = std::path::Path::new(ns);
+    if ns.starts_with('/') || path.is_absolute() {
+      return Err(tplerr("namespace must be a relative path"));
+    }
+    let mut has_normal = false;
+    for comp in path.components() {
+      match comp {
+        std::path::Component::CurDir => {}
+        std::path::Component::Normal(_) => has_normal = true,
+        std::path::Component::ParentDir => return Err(tplerr("namespace must not contain `..` segments")),
+        std::path::Component::RootDir | std::path::Component::Prefix(_) => return Err(tplerr("namespace must be a relative path")),
+      }
+    }
+    if !has_normal || ns.split('/').any(|seg| seg == "..") {
+      return Err(tplerr("invalid namespace path"));
+    }
+    Ok(TemplateInterceptMeta { namespace: Some(ns.to_owned()) })
+  }
+
   fn apply_decl_intercepts(ctx: &Context, decl: &ConfigValue) -> Result<Context, CoreError> {
     let entries = match decl.get("intercept") {
       None | Some(ConfigValue::Null) => return Ok(ctx.clone()),
@@ -2842,6 +2911,11 @@ pub mod include {
       }
       if svc == Fs::NAME {
         batch.push((Fs::NAME.to_owned(), Arc::new(parse_fs_intercept(meta)?)));
+      } else if svc == TEMPLATE_SERVICE_NAME {
+        #[cfg(all(feature = "template", not(target_arch = "wasm32")))]
+        batch.push((TEMPLATE_SERVICE_NAME.to_owned(), Arc::new(parse_template_intercept(meta)?)));
+        #[cfg(not(all(feature = "template", not(target_arch = "wasm32"))))]
+        return Err(tplerr("built-in service `std:template` is not enabled in this build"));
       } else {
         batch.push((svc.clone(), Arc::new(meta.clone())));
         batch.push((svc.clone(), Arc::new(Some(meta.clone()))));
@@ -2903,7 +2977,7 @@ pub mod include {
   fn spawn_inner(ctx: &Context, decl: &ConfigValue, env: &SpecRuntimeEnv) -> Result<Fiber, CoreError> {
     let name = decl_name(decl);
     let inner_ctx = apply_decl_intercepts(ctx, decl)?;
-    let decl_inject = parse_decl_inject(decl);
+    let decl_inject = parse_decl_inject(decl)?;
     let (comp, cfg): (Component, Arc<dyn Any + Send + Sync>) = if name == GROUP_NAME {
       let items = extract_group_items_slice(decl).to_vec();
       (Group::component(build_spec_spawner_from_env(env.clone())), Arc::new(items))
@@ -4167,11 +4241,11 @@ pub mod include {
         let (path, manifest) = prepare_wasm_decl(decl, name, wasm.base_dir.as_deref(), Some(&loader), &wasm.preloaded_manifests).map_err(|e| cerr(format!("{}: {}", e.code, e.message)))?;
         let manifest = Arc::new(manifest);
         let inject = merge_component_inject(&loader.resolve_manifest_inject(&manifest), decl_inject);
-        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned()));
+        let shared = Arc::new((path, manifest, loader, wasm.plugins.clone(), name.to_owned(), inject.clone()));
         let wrapper = Component::from_executor(Arc::new(move |ctx, raw_cfg| {
           let shared = Arc::clone(&shared);
           Box::pin(async move {
-            let (path, manifest, loader, table, spec) = &*shared;
+            let (path, manifest, loader, table, spec, child_inject) = &*shared;
             let cur = raw_cfg.downcast::<ConfigValue>().map_err(|_| cerr("wasm config mismatch"))?;
             if is_decl_disabled(&cur) {
               return Ok(EffectOutput::None);
@@ -4183,7 +4257,7 @@ pub mod include {
               _ => WasmPluginConfig::empty(),
             };
             let observer = WasmPluginObserver::new();
-            let component = loader.into_component_with_manifest(compiled, manifest, Some(observer.clone())).map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?;
+            let component = loader.into_component_with_manifest(compiled, manifest, Some(observer.clone())).map_err(|e| cerr(format!("WASM_POLICY_DENIED: {e}")))?.with_inject(child_inject.clone());
             let child = ctx.use_component_with(component.clone(), Arc::new(wasm_cfg), FiberOptions::default())?;
             child.await_active().await?;
             let fid = ctx.fiber().id();
@@ -6090,6 +6164,7 @@ pub mod worker {
               ExitDecision::RestartImmediate => restarts += 1,
               ExitDecision::RestartAfter { delay_ms } => {
                 restarts += 1;
+                eprintln!("cordis supervisor: restarting worker in {delay_ms}ms (attempt {restarts})");
                 tokio::select! {
                   _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
                   sig = signals.recv() => {

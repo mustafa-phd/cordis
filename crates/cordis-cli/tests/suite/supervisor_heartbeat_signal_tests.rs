@@ -596,31 +596,39 @@ async fn supervisor_handles_sigterm_sigint_sighup_during_startup_and_restart_bac
         .env("CORDIS_TEST_SIGNAL_PHASE", phase)
         .env("CORDIS_TEST_SIGNAL_DIR", dir.path())
         .env("CORDIS_TEST_OUTCOME_FILE", &outcome_file)
+        .stderr(std::process::Stdio::piped())
         .spawn()
         .expect("spawn supervisor signal driver");
 
-      // Wait deterministically for the supervisor to reach the target phase using a paced interval.
-      let ready = tokio::time::timeout(Duration::from_secs(5), async {
-        let mut tick = tokio::time::interval(Duration::from_millis(10));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-          tick.tick().await;
-          if phase == "startup" {
+      // Wait deterministically for the supervisor to reach the target phase.
+      let ready = if phase == "startup" {
+        tokio::time::timeout(Duration::from_secs(5), async {
+          let mut tick = tokio::time::interval(Duration::from_millis(10));
+          tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+          loop {
+            tick.tick().await;
             if dir.path().join("startup.ready").is_file() {
               return true;
             }
-          } else if let Ok(pid_str) = std::fs::read_to_string(dir.path().join("worker.pid")) {
-            let pid = pid_str.trim();
-            if !pid.is_empty() && !std::process::Command::new("kill").args(["-0", pid]).stderr(std::process::Stdio::null()).status().is_ok_and(|s| s.success()) {
-              // Worker has exited and been reaped; supervisor is now sleeping in restart backoff.
-              tokio::time::sleep(Duration::from_millis(30)).await;
+          }
+        })
+        .await
+        .unwrap_or(false)
+      } else {
+        let stderr = child.stderr.take().expect("piped stderr for backoff phase");
+        tokio::time::timeout(Duration::from_secs(5), async move {
+          use tokio::io::{AsyncBufReadExt, BufReader};
+          let mut lines = BufReader::new(stderr).lines();
+          while let Ok(Some(line)) = lines.next_line().await {
+            if line.contains("restarting worker in ") {
               return true;
             }
           }
-        }
-      })
-      .await
-      .unwrap_or(false);
+          false
+        })
+        .await
+        .unwrap_or(false)
+      };
       assert!(ready, "timed out waiting for supervisor {phase} phase ({sig_kind})");
 
       let spid = child.id().expect("driver pid").to_string();
