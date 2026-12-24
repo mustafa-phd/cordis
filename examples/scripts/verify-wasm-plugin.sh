@@ -184,6 +184,12 @@ run_cordis sign-wasm "${WASM_PATH}" --key "${TMP_DIR}/plugin.sk" --out "${WASM_P
 run_cordis verify-wasm "${WASM_PATH}" --sig "${WASM_PATH}.sig" --trust-key "${TMP_DIR}/plugin.pk"
 
 CORDIS_WASM_PLUGIN_PATH="${WASM_PATH}" \
-  cargo run --manifest-path "${REPO_ROOT}/examples/wasmtime-plugin/Cargo.toml" -- --profile "${PROFILE}"
+  cargo run --manifest-path "${REPO_ROOT}/examples/wasmtime-plugin/Cargo.toml" -- --profile "${PROFILE}" --config-mode raw
 
-echo "Verified ${WASM_PATH} (component-model, ML-DSA-65 signed, executed in cordis-package-wasm)"
+CORDIS_WASM_PLUGIN_PATH="${WASM_PATH}" \
+  cargo run --manifest-path "${REPO_ROOT}/examples/wasmtime-plugin/Cargo.toml" -- --profile "${PROFILE}" --config-mode wire
+
+CORDIS_WASM_PLUGIN_PATH="${WASM_PATH}" \
+  cargo run --manifest-path "${REPO_ROOT}/examples/wasmtime-plugin/Cargo.toml" -- --profile "${PROFILE}" --config-mode empty
+
+echo "Verified ${WASM_PATH} (component-model, ML-DSA-65 signed, raw + WireConfigValue + empty configs executed in cordis-package-wasm)"

@@ -12,6 +12,7 @@
 #include "plugin.h"
 
 #define MAX_TEXT_LEN 256
+#define MAX_CONFIG_DECODE_DEPTH 32u
 #define PLUGIN_NAME "cordis-example-wasm-plugin-c"
 
 static char g_greeting[MAX_TEXT_LEN] = "Hello";
@@ -221,16 +222,20 @@ static bool read_postcard_string_slice(
     return true;
 }
 
-static bool skip_wasm_config_value(
+static bool skip_wire_config_value(
     const uint8_t *buf,
     size_t len,
     size_t *offset,
+    size_t depth,
     const uint8_t **out_str_ptr,
     size_t *out_str_len,
     bool *out_is_str
 ) {
     if (out_is_str != NULL) {
         *out_is_str = false;
+    }
+    if (depth > MAX_CONFIG_DECODE_DEPTH) {
+        return false;
     }
     uint32_t tag = 0;
     if (!read_varint_u32(buf, len, offset, &tag)) {
@@ -272,8 +277,7 @@ static bool skip_wasm_config_value(
                 return false;
             }
             for (uint32_t i = 0; i < count; ++i) {
-                uint32_t idx = 0;
-                if (!read_varint_u32(buf, len, offset, &idx)) {
+                if (!skip_wire_config_value(buf, len, offset, depth + 1u, NULL, NULL, NULL)) {
                     return false;
                 }
             }
@@ -287,9 +291,8 @@ static bool skip_wasm_config_value(
             for (uint32_t i = 0; i < count; ++i) {
                 const uint8_t *k_ptr = NULL;
                 size_t k_len = 0;
-                uint32_t node = 0;
                 if (!read_postcard_string_slice(buf, len, offset, &k_ptr, &k_len) ||
-                    !read_varint_u32(buf, len, offset, &node)) {
+                    !skip_wire_config_value(buf, len, offset, depth + 1u, NULL, NULL, NULL)) {
                     return false;
                 }
             }
@@ -300,7 +303,7 @@ static bool skip_wasm_config_value(
     }
 }
 
-static bool decode_config_entries_greeting(
+static bool decode_wire_config_greeting(
     const uint8_t *buf,
     size_t len,
     const uint8_t **out_ptr,
@@ -312,8 +315,12 @@ static bool decode_config_entries_greeting(
     *out_found = false;
 
     size_t offset = 0;
+    uint32_t tag = 0;
+    if (!read_varint_u32(buf, len, &offset, &tag) || tag != 6u) {
+        return false;
+    }
     uint32_t entry_count = 0;
-    if (!read_varint_u32(buf, len, &offset, &entry_count) || (size_t)entry_count > len - offset) {
+    if (!read_varint_u32(buf, len, &offset, &entry_count) || (size_t)entry_count > (len - offset) / 2u) {
         return false;
     }
     for (uint32_t i = 0; i < entry_count; ++i) {
@@ -325,17 +332,8 @@ static bool decode_config_entries_greeting(
         const uint8_t *val_ptr = NULL;
         size_t val_len = 0;
         bool is_str = false;
-        if (!skip_wasm_config_value(buf, len, &offset, &val_ptr, &val_len, &is_str)) {
+        if (!skip_wire_config_value(buf, len, &offset, 1u, &val_ptr, &val_len, &is_str)) {
             return false;
-        }
-        uint32_t node_count = 0;
-        if (!read_varint_u32(buf, len, &offset, &node_count) || (size_t)node_count > len - offset) {
-            return false;
-        }
-        for (uint32_t j = 0; j < node_count; ++j) {
-            if (!skip_wasm_config_value(buf, len, &offset, NULL, NULL, NULL)) {
-                return false;
-            }
         }
         if (!*out_found && is_str && key_len == 8u && memcmp(key_ptr, "greeting", 8u) == 0) {
             *out_ptr = val_ptr;
@@ -354,7 +352,7 @@ bool exports_cordis_plugin_guest_apply(plugin_list_u8_t *config, plugin_string_t
         const uint8_t *greeting_ptr = NULL;
         size_t greeting_len = 0;
         bool found_greeting = false;
-        if (decode_config_entries_greeting(config->ptr, config->len, &greeting_ptr, &greeting_len, &found_greeting)) {
+        if (decode_wire_config_greeting(config->ptr, config->len, &greeting_ptr, &greeting_len, &found_greeting)) {
             if (found_greeting) {
                 g_greeting_len = trim_ascii_slice(greeting_ptr, greeting_len, g_greeting, sizeof(g_greeting), "Hello", 5);
             }

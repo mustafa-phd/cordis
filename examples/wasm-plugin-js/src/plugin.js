@@ -8,6 +8,7 @@ import { call, emit, provide } from 'cordis:plugin/host@1.0.0'
 
 const PLUGIN_NAME = 'cordis-example-wasm-plugin-js'
 const MAX_U32 = 0xffff_ffff
+const MAX_CONFIG_DECODE_DEPTH = 32
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
@@ -89,7 +90,10 @@ function skipVarintU64(bytes, offset) {
   throw new Error('malformed postcard i64 varint')
 }
 
-function skipWasmConfigValue(bytes, offset) {
+function skipWireConfigValue(bytes, offset, depth) {
+  if (depth > MAX_CONFIG_DECODE_DEPTH) {
+    throw new Error('postcard WireConfigValue exceeds max depth')
+  }
   let tag
   ;[tag, offset] = decodeVarint(bytes, offset)
   switch (tag) {
@@ -120,7 +124,7 @@ function skipWasmConfigValue(bytes, offset) {
         throw new Error('invalid postcard config array')
       }
       for (let i = 0; i < count; i++) {
-        ;[, offset] = decodeVarint(bytes, offset)
+        ;[, offset] = skipWireConfigValue(bytes, offset, depth + 1)
       }
       return [null, offset]
     }
@@ -132,40 +136,37 @@ function skipWasmConfigValue(bytes, offset) {
       }
       for (let i = 0; i < count; i++) {
         ;[, offset] = decodePostcardString(bytes, offset)
-        ;[, offset] = decodeVarint(bytes, offset)
+        ;[, offset] = skipWireConfigValue(bytes, offset, depth + 1)
       }
       return [null, offset]
     }
     default:
-      throw new Error('unknown postcard WasmConfigValue tag')
+      throw new Error('unknown postcard WireConfigValue tag')
   }
 }
 
-function decodeConfigEntriesGreeting(bytes) {
-  let [count, offset] = decodeVarint(bytes, 0)
-  if (count > bytes.length - offset) {
-    throw new Error('invalid postcard WasmConfigEntry count')
+function decodeWireConfigGreeting(bytes) {
+  let [tag, offset] = decodeVarint(bytes, 0)
+  if (tag !== 6) {
+    throw new Error('expected postcard WireConfigValue::Object')
+  }
+  let count
+  ;[count, offset] = decodeVarint(bytes, offset)
+  if (count > Math.floor((bytes.length - offset) / 2)) {
+    throw new Error('invalid postcard WireConfigValue::Object count')
   }
   let greeting = null
   for (let i = 0; i < count; i++) {
     let key
     ;[key, offset] = decodePostcardString(bytes, offset)
     let valStr
-    ;[valStr, offset] = skipWasmConfigValue(bytes, offset)
-    let nodeCount
-    ;[nodeCount, offset] = decodeVarint(bytes, offset)
-    if (nodeCount > bytes.length - offset) {
-      throw new Error('invalid postcard WasmConfigEntry nodes')
-    }
-    for (let j = 0; j < nodeCount; j++) {
-      ;[, offset] = skipWasmConfigValue(bytes, offset)
-    }
+    ;[valStr, offset] = skipWireConfigValue(bytes, offset, 1)
     if (greeting === null && valStr !== null && key === 'greeting') {
       greeting = valStr
     }
   }
   if (offset !== bytes.length) {
-    throw new Error('trailing bytes in postcard WasmConfigEntry list')
+    throw new Error('trailing bytes in postcard WireConfigValue')
   }
   return greeting
 }
@@ -176,7 +177,7 @@ export const guest = {
     if (config && config.length > 0) {
       let rawGreeting = null
       try {
-        rawGreeting = decodeConfigEntriesGreeting(config)
+        rawGreeting = decodeWireConfigGreeting(config)
       } catch {
         const [fallback, end] = decodePostcardString(config, 0)
         if (end !== config.length) {

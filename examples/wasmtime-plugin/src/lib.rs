@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
 pub use cordis_example_wasm_plugin::{PluginConfig, PluginRequest, PluginResponse};
 use cordis_integrity::{MlDsa65Keypair, MlDsa65PublicKey};
+use cordis_package_wasm::wire::config::WireConfigValue;
 use cordis_package_wasm::{
   CompileOptions, ComponentOptions, WasmPluginConfig, WasmPluginLoader, WasmPluginObserver, WasmResourceProfile, WasmRpcService, WasmSource, decode_postcard, encode_postcard, encode_wasm_envelope,
   sign_wasm_artifact, wasm_signature_sidecar_path,
@@ -20,6 +21,66 @@ static SIGN_LOCK: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 static COMPILED_COMPONENT_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EPHEMERAL_KEYPAIR: OnceLock<MlDsa65Keypair> = OnceLock::new();
 static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Configuration framing mode passed to `guest.apply` by the demo CLI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DemoConfigMode {
+  /// Raw positional postcard `PluginConfig` string.
+  Raw,
+  /// Recursive `WireConfigValue::Object` matching `cordis.yml` host config framing.
+  Wire,
+  /// Empty `list<u8>` bytes exercising the plugin's default `"Hello"` greeting.
+  Empty,
+}
+
+impl DemoConfigMode {
+  /// Parses `<raw|wire|empty>`.
+  pub fn parse(raw: &str) -> Option<Self> {
+    match raw {
+      "raw" => Some(Self::Raw),
+      "wire" => Some(Self::Wire),
+      "empty" => Some(Self::Empty),
+      _ => None,
+    }
+  }
+}
+
+/// Parsed CLI options for `cordis-example-wasmtime-plugin`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DemoCliArgs {
+  pub profile: WasmResourceProfile,
+  pub config_mode: DemoConfigMode,
+}
+
+/// Parses optional `--profile <minimal|standard|polyglot>` and `--config-mode <raw|wire|empty>` CLI arguments.
+///
+/// Defaults to [`WasmResourceProfile::Standard`] and [`DemoConfigMode::Raw`].
+pub fn parse_demo_args<I, S>(args: I) -> Result<DemoCliArgs, String>
+where
+  I: IntoIterator<Item = S>,
+  S: AsRef<str>,
+{
+  let mut profile = WasmResourceProfile::Standard;
+  let mut config_mode = DemoConfigMode::Raw;
+  let mut iter = args.into_iter();
+  while let Some(raw) = iter.next() {
+    let arg = raw.as_ref();
+    if let Some(value) = arg.strip_prefix("--profile=") {
+      profile = WasmResourceProfile::parse(value).ok_or_else(|| format!("unknown --profile value {value:?} (expected one of: minimal, standard, polyglot)"))?;
+    } else if arg == "--profile" {
+      let value = iter.next().ok_or_else(|| "missing value for --profile (expected one of: minimal, standard, polyglot)".to_owned())?;
+      profile = WasmResourceProfile::parse(value.as_ref()).ok_or_else(|| format!("unknown --profile value {:?} (expected one of: minimal, standard, polyglot)", value.as_ref()))?;
+    } else if let Some(value) = arg.strip_prefix("--config-mode=") {
+      config_mode = DemoConfigMode::parse(value).ok_or_else(|| format!("unknown --config-mode value {value:?} (expected one of: raw, wire, empty)"))?;
+    } else if arg == "--config-mode" {
+      let value = iter.next().ok_or_else(|| "missing value for --config-mode (expected one of: raw, wire, empty)".to_owned())?;
+      config_mode = DemoConfigMode::parse(value.as_ref()).ok_or_else(|| format!("unknown --config-mode value {:?} (expected one of: raw, wire, empty)", value.as_ref()))?;
+    } else {
+      return Err(format!("unknown argument {arg:?} (usage: cordis-example-wasmtime-plugin [--profile <minimal|standard|polyglot>] [--config-mode <raw|wire|empty>])"));
+    }
+  }
+  Ok(DemoCliArgs { profile, config_mode })
+}
 
 /// Parses optional `--profile <minimal|standard|polyglot>` CLI arguments.
 ///
@@ -147,8 +208,27 @@ pub fn build_demo_config(greeting: &str) -> WasmPluginConfig {
   WasmPluginConfig::from_value(&PluginConfig { greeting: greeting.to_owned() }).expect("encode demo config")
 }
 
-/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile`.
+/// Builds a recursive [`WireConfigValue::Object`] configuration payload exercising all 7
+/// discriminants (`Null`, `Bool`, `Int`, `Float`, `String`, `Array`, `Object`) alongside `"greeting"`.
+pub fn build_demo_wire_config(greeting: &str) -> WasmPluginConfig {
+  let wire = WireConfigValue::Object(vec![
+    ("flag".to_owned(), WireConfigValue::Bool(true)),
+    ("count".to_owned(), WireConfigValue::Int(-42)),
+    ("ratio".to_owned(), WireConfigValue::Float(3.5)),
+    ("empty".to_owned(), WireConfigValue::Null),
+    ("nested".to_owned(), WireConfigValue::Array(vec![WireConfigValue::Int(1), WireConfigValue::Object(vec![("inner".to_owned(), WireConfigValue::String("ignored".to_owned()))])])),
+    ("greeting".to_owned(), WireConfigValue::String(greeting.to_owned())),
+  ]);
+  WasmPluginConfig::from_value(&wire).expect("encode demo WireConfigValue")
+}
+
+/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile` with raw `PluginConfig`.
 pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
+  run_plugin_demo_with_config(profile, build_demo_config("Welcome")).await
+}
+
+/// Runs the end-to-end `cordis:plugin@1.0.0` host demo under `profile` with an explicit [`WasmPluginConfig`].
+pub async fn run_plugin_demo_with_config(profile: WasmResourceProfile, plugin_config: WasmPluginConfig) -> Result<(PluginResponse, PluginResponse), Box<dyn std::error::Error>> {
   let ctx = Context::new();
 
   // 1. Provide a capability-scoped host RPC service speaking binary postcard.
@@ -171,7 +251,6 @@ pub async fn run_plugin_demo(profile: WasmResourceProfile) -> Result<(PluginResp
   let component = loader.into_component(compiled, ComponentOptions { inject: Inject::from(["greeter"]), manifest: None, observer: Some(observer.clone()) })?;
 
   // 3. Pass binary `postcard` configuration and activate the plugin fiber.
-  let plugin_config = build_demo_config("Welcome");
   let fiber = ctx.components().use_component_with(component, Arc::new(plugin_config), FiberOptions::default())?;
 
   let snapshot = fiber.settle().await;
