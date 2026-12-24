@@ -7,21 +7,17 @@ mod unit {
 
     #[test]
     fn error_code_as_str_and_retryability() {
-      assert_eq!(HttpErrorCode::Timeout.as_str(), "TIMEOUT");
-      assert_eq!(HttpErrorCode::StatusError.as_str(), "STATUS_ERROR");
-      assert_eq!(HttpErrorCode::NetworkError.as_str(), "NETWORK_ERROR");
-      assert_eq!(HttpErrorCode::ConfigError.as_str(), "CONFIG_ERROR");
-      assert_eq!(HttpErrorCode::DecodeError.as_str(), "DECODE_ERROR");
-      assert_eq!(HttpErrorCode::RedirectError.as_str(), "REDIRECT_ERROR");
-      assert_eq!(HttpErrorCode::Aborted.as_str(), "ABORTED");
-
-      assert!(HttpErrorCode::Timeout.is_retryable());
-      assert!(HttpErrorCode::NetworkError.is_retryable());
-      assert!(!HttpErrorCode::StatusError.is_retryable());
-      assert!(!HttpErrorCode::ConfigError.is_retryable());
-      assert!(!HttpErrorCode::DecodeError.is_retryable());
-      assert!(!HttpErrorCode::RedirectError.is_retryable());
-      assert!(!HttpErrorCode::Aborted.is_retryable());
+      for (code, s, retryable) in [
+        (HttpErrorCode::Timeout, "TIMEOUT", true),
+        (HttpErrorCode::StatusError, "STATUS_ERROR", false),
+        (HttpErrorCode::NetworkError, "NETWORK_ERROR", true),
+        (HttpErrorCode::ConfigError, "CONFIG_ERROR", false),
+        (HttpErrorCode::DecodeError, "DECODE_ERROR", false),
+        (HttpErrorCode::RedirectError, "REDIRECT_ERROR", false),
+        (HttpErrorCode::Aborted, "ABORTED", false),
+      ] {
+        assert_eq!((code.as_str(), code.is_retryable()), (s, retryable));
+      }
     }
 
     #[test]
@@ -160,13 +156,12 @@ mod unit {
       }
 
       let custom = resolve_retry_policy(&RetryConfig { methods: Some(vec!["post".into(), "VERY_LONG_CUSTOM_RETRY_METHOD".into()]), ..RetryConfig::default() });
-      assert!(custom.allows_method("POST"));
-      assert!(custom.allows_method("post"));
-      assert!(custom.allows_method("Post"));
-      assert!(custom.allows_method("VERY_LONG_CUSTOM_RETRY_METHOD"));
-      assert!(custom.allows_method("very_long_custom_retry_method"));
-      assert!(custom.allows_method("Very_Long_Custom_Retry_Method"));
-      assert!(!custom.allows_method("GET"));
+      for m in ["POST", "post", "Post", "VERY_LONG_CUSTOM_RETRY_METHOD", "very_long_custom_retry_method", "Very_Long_Custom_Retry_Method"] {
+        assert!(custom.allows_method(m), "expected {m} allowed");
+      }
+      for m in ["GET", "very-long-other-custom-method", "géT"] {
+        assert!(!custom.allows_method(m), "expected {m} disallowed");
+      }
     }
   }
 
@@ -597,28 +592,18 @@ mod unit {
 
     #[test]
     fn status_class_predicates_cover_all_http_ranges() {
-      let check = |status: u16, expected: [bool; 5]| {
-        let r = HttpResponse::empty(status, "");
-        assert_eq!([r.is_informational(), r.is_success(), r.is_redirection(), r.is_client_error(), r.is_server_error()], expected, "status predicate mismatch for {status}");
-      };
-
-      for s in [100, 101, 199] {
-        check(s, [true, false, false, false, false]);
-      }
-      for s in [200, 204, 299] {
-        check(s, [false, true, false, false, false]);
-      }
-      for s in [300, 302, 399] {
-        check(s, [false, false, true, false, false]);
-      }
-      for s in [400, 404, 499] {
-        check(s, [false, false, false, true, false]);
-      }
-      for s in [500, 503, 599] {
-        check(s, [false, false, false, false, true]);
-      }
-      for s in [99, 600] {
-        check(s, [false, false, false, false, false]);
+      for (statuses, expected) in [
+        (&[100, 101, 199][..], [true, false, false, false, false]),
+        (&[200, 204, 299], [false, true, false, false, false]),
+        (&[300, 302, 399], [false, false, true, false, false]),
+        (&[400, 404, 499], [false, false, false, true, false]),
+        (&[500, 503, 599], [false, false, false, false, true]),
+        (&[99, 600], [false, false, false, false, false]),
+      ] {
+        for &status in statuses {
+          let r = HttpResponse::empty(status, "");
+          assert_eq!([r.is_informational(), r.is_success(), r.is_redirection(), r.is_client_error(), r.is_server_error()], expected, "status {status}");
+        }
       }
     }
 
@@ -783,8 +768,8 @@ mod unit {
     use std::borrow::Cow;
 
     use cordis_http::{
-      HeaderPatch, HttpConfig, HttpHeaders, RetryConfig, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, mime_type_for_path, resolve_retry_policy, sanitize_header_value,
-      validate_http_config, validate_http_headers,
+      HeaderPatch, HttpConfig, HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, mime_type_for_path, sanitize_header_value, validate_http_config,
+      validate_http_headers,
     };
 
     #[test]
@@ -821,44 +806,34 @@ mod unit {
       for bad_name in ["", "Bad Name", "Bad:Name", "Bad\r\nName", "Bad\0Name", "X-é"] {
         assert_eq!(validate_http_headers(&[(bad_name.into(), "ok".into())]), Err("invalid HTTP header name"), "expected name rejection for {bad_name:?}");
       }
-      for bad_val in ["ok\r\nX-Evil: 1", "ok\nX-Evil: 1", "ok\rX-Evil: 1", "nul\0byte", "del\x7fchar", "ctl\x01char", "vt\x0bchar", "ff\x0cchar"] {
+      for bad_val in ["ok\r\nX-Evil: 1", "ok\nX-Evil: 1", "ok\rX-Evil: 1", "nul\0byte", "bel\x07char", "bs\x08char", "del\x7fchar", "ctl\x01char", "vt\x0bchar", "ff\x0cchar", "esc\x1bchar"] {
         assert_eq!(validate_http_headers(&[("X-Test".into(), bad_val.into())]), Err("invalid HTTP header value"), "expected value rejection for {bad_val:?}");
+        let sanitized = sanitize_header_value(bad_val);
+        assert!(is_valid_http_field_value(&sanitized) && !sanitized.contains(['\r', '\n', '\0']));
       }
 
-      // sanitize_header_value borrows valid values and strips C0/CRLF/NUL/DEL from invalid values.
       assert!(matches!(sanitize_header_value("clean\tvalue"), Cow::Borrowed("clean\tvalue")));
       assert_eq!(sanitize_header_value("a\r\nb\0c\x7fd\x01e\tf").as_ref(), "abcde\tf");
 
-      // HttpHeaders::set_sanitized / append_sanitized drop invalid names and strip control bytes.
       let mut hdrs = HttpHeaders::new();
       hdrs.set_sanitized("Bad Name", "val");
       hdrs.append_sanitized("Bad\r\nName", "val");
+      assert!(hdrs.is_empty());
       hdrs.set_sanitized("X-Safe", "v1\r\nInjected: 1\0");
       hdrs.append_sanitized("X-Safe", "v2\x7f");
       assert_eq!(hdrs.len(), 1);
       assert_eq!(hdrs.get_all("x-safe"), &["v1Injected: 1".to_owned(), "v2".to_owned()]);
 
-      // validate_http_config rejects invalid header names/values in HttpConfig::headers.
+      let mut cloned = hdrs.clone();
+      cloned.set("x-safe", "mutated");
+      cloned.set("x-extra", "added");
+      assert_eq!((hdrs.get("x-safe"), hdrs.contains("x-extra"), cloned.get("x-safe"), cloned.get("x-extra")), (Some("v1Injected: 1"), false, Some("mutated"), Some("added")));
+
       for bad_patch in
         [HeaderPatch::new().set("Bad:Name", "ok"), HeaderPatch::new().set("X-Test", "val\r\nX-Injected: 1"), HeaderPatch::new().append("X-Test", "val\0null"), HeaderPatch::new().omit("Bad Name")]
       {
-        let cfg = HttpConfig { headers: bad_patch, ..HttpConfig::default() };
-        assert!(validate_http_config(&cfg).is_err(), "validate_http_config must reject invalid header patch");
+        assert!(validate_http_config(&HttpConfig { headers: bad_patch, ..HttpConfig::default() }).is_err(), "validate_http_config must reject invalid header patch");
       }
-    }
-
-    #[test]
-    fn retry_policy_allows_method_case_insensitive_and_long_methods() {
-      let policy = resolve_retry_policy(&RetryConfig { methods: Some(vec!["get".into(), "VERY-LONG-CUSTOM-HTTP-METHOD".into()]), ..RetryConfig::default() });
-      assert!(policy.allows_method("GET"));
-      assert!(policy.allows_method("get"));
-      assert!(policy.allows_method("GeT"));
-      assert!(policy.allows_method("VERY-LONG-CUSTOM-HTTP-METHOD"));
-      assert!(policy.allows_method("very-long-custom-http-method"));
-      assert!(policy.allows_method("Very-Long-Custom-Http-Method"));
-      assert!(!policy.allows_method("POST"));
-      assert!(!policy.allows_method("very-long-other-custom-method"));
-      assert!(!policy.allows_method("géT"));
     }
 
     #[test]
@@ -1496,60 +1471,43 @@ mod client_and_requests {
     }
 
     #[tokio::test]
-    async fn cross_origin_redirect_strips_caller_host_on_direct_path() {
+    async fn cross_origin_redirect_strips_caller_host_on_direct_and_cascade_paths() {
       let _tls_guard = tls_cache_read_guard().await;
-      let (target_server, mut target_rx) =
-        spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
-      let target_port = target_server.port();
-      let target_host = format!("127.0.0.1:{target_port}");
-      let (origin_server, mut origin_rx) =
-        spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
+      for with_cascade in [false, true] {
+        let (target_server, mut target_rx) =
+          spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
+        let target_port = target_server.port();
+        let target_host = format!("127.0.0.1:{target_port}");
+        let (origin_server, mut origin_rx) =
+          spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
 
-      let (ctx, http) = http_default();
-      let resp = http.request(&origin_server.url_for("/start"), RequestConfig::new().header("HoSt", "spoofed.direct.test")).await.unwrap();
-      assert_eq!(resp.status, 200);
-      let _ = resp.text().await.unwrap();
+        let (ctx, http) = http_default();
+        let cascade_hits = Arc::new(AtomicUsize::new(0));
+        let _hook = with_cascade.then(|| {
+          let hits = Arc::clone(&cascade_hits);
+          ctx
+            .events()
+            .on_cascade_async::<HttpFetchEvent, _>(
+              move |_payload, next| {
+                let hits = Arc::clone(&hits);
+                Box::pin(async move {
+                  hits.fetch_add(1, Ordering::SeqCst);
+                  next().await
+                })
+              },
+              cordis_core::EventOptions::default(),
+            )
+            .unwrap()
+        });
 
-      assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.direct.test"));
-      assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
-      ctx.fiber().dispose().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn cross_origin_redirect_strips_caller_host_on_cascade_path() {
-      let _tls_guard = tls_cache_read_guard().await;
-      let (target_server, mut target_rx) =
-        spawn_host_capture_server(|head| format!("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{head}", head.len())).await;
-      let target_port = target_server.port();
-      let target_host = format!("127.0.0.1:{target_port}");
-      let (origin_server, mut origin_rx) =
-        spawn_host_capture_server(move |_| format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{target_port}/cascade-final\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")).await;
-
-      let (ctx, http) = http_default();
-      let cascade_hits = Arc::new(AtomicUsize::new(0));
-      let cascade_hits_clone = Arc::clone(&cascade_hits);
-      let _hook = ctx
-        .events()
-        .on_cascade_async::<HttpFetchEvent, _>(
-          move |_payload, next| {
-            let hits = Arc::clone(&cascade_hits_clone);
-            Box::pin(async move {
-              hits.fetch_add(1, Ordering::SeqCst);
-              next().await
-            })
-          },
-          cordis_core::EventOptions::default(),
-        )
-        .unwrap();
-
-      let resp = http.request(&origin_server.url_for("/cascade-start"), RequestConfig::new().header("Host", "spoofed.cascade.test")).await.unwrap();
-      assert_eq!(resp.status, 200);
-      let _ = resp.text().await.unwrap();
-
-      assert_eq!(cascade_hits.load(Ordering::SeqCst), 1);
-      assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.cascade.test"));
-      assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
-      ctx.fiber().dispose().await.unwrap();
+        let resp = http.request(&origin_server.url_for("/start"), RequestConfig::new().header("HoSt", "spoofed.direct.test")).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let _ = resp.text().await.unwrap();
+        assert_eq!(cascade_hits.load(Ordering::SeqCst), usize::from(with_cascade));
+        assert_eq!(origin_rx.recv().await.unwrap().as_deref(), Some("spoofed.direct.test"));
+        assert_eq!(target_rx.recv().await.unwrap().as_deref(), Some(target_host.as_str()));
+        ctx.fiber().dispose().await.unwrap();
+      }
     }
 
     #[tokio::test]
@@ -2399,16 +2357,10 @@ mod client_and_requests {
     use tokio::io::AsyncWriteExt;
 
     #[tokio::test]
-    async fn http_config_postcard_roundtrip() {
-      let cfg = HttpConfig { base_url: Some("https://api.example.com".into()), timeout: Some(5_000), ..Default::default() };
-      let encoded = to_postcard_bytes(&cfg).unwrap();
-      let decoded: HttpConfig = from_postcard_bytes(&encoded).unwrap();
-      assert_eq!(decoded, cfg);
-    }
-
-    #[tokio::test]
     async fn http_config_tls_validation_merge_postcard_and_register() {
       let _tls_guard = tls_cache_read_guard().await;
+      let basic_cfg = HttpConfig { base_url: Some("https://api.example.com".into()), timeout: Some(5_000), ..Default::default() };
+      assert_eq!(from_postcard_bytes::<HttpConfig>(&to_postcard_bytes(&basic_cfg).unwrap()).unwrap(), basic_cfg);
       let tls_a =
         HttpTlsConfig::new().with_require_pq_kex(false).with_webpki_roots(true).with_custom_ca_pem("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----").with_session_cache_capacity(128);
       let tls_b = HttpTlsConfig::new().with_require_pq_kex(true).with_webpki_roots(false).with_custom_ca_der(vec![0x30, 0x82]).with_session_cache_capacity(256);
@@ -3028,57 +2980,7 @@ mod client_and_requests {
   }
 }
 
-mod header_validator_security_tests {
-  use cordis_http::{HttpHeaders, is_valid_http_field_value, is_valid_http_header_value, is_valid_http_token, sanitize_header_value, validate_http_headers};
-
-  #[test]
-  fn header_validators_reject_crlf_invalid_names_values_and_controls() {
-    // Valid RFC 9110 header names (tchar) and values (HTAB, SP, VCHAR, obs-text).
-    for ok_name in ["X-Custom-Header", "content-type", "X_Token.1!#$%&'*+^`|~", "a"] {
-      assert!(is_valid_http_token(ok_name), "expected valid token: {ok_name:?}");
-    }
-    for ok_val in ["", "application/json; charset=utf-8", "tab\tallowed", "obs-\u{0080}-text"] {
-      assert!(is_valid_http_field_value(ok_val), "expected valid field value: {ok_val:?}");
-      assert!(is_valid_http_header_value(ok_val), "expected valid header value: {ok_val:?}");
-    }
-    assert!(validate_http_headers(&[("X-Ok".into(), "value".into()), ("Accept".into(), "*/*".into())]).is_ok());
-
-    // Invalid header names: empty, whitespace, separators, CRLF, NUL, DEL, non-ASCII.
-    for bad_name in ["", "Bad Name", "X:Injected", "X-Bad\r\n", "X-Bad\n", "X-Bad\0", "X(paren)", "X/slash", "X=eq", "X\x7f", "X-Ü"] {
-      assert!(!is_valid_http_token(bad_name), "expected invalid token: {bad_name:?}");
-      let err = validate_http_headers(&[(bad_name.into(), "ok".into())]).unwrap_err();
-      assert_eq!(err, "invalid HTTP header name");
-    }
-
-    // Invalid header values: CRLF injection, bare CR/LF, NUL, C0 controls, DEL.
-    for bad_val in ["ok\r\nX-Injected: evil", "ok\nX-Injected: evil", "ok\rX-Injected: evil", "null\0byte", "bel\x07char", "bs\x08char", "vt\x0bchar", "ff\x0cchar", "esc\x1bchar", "del\x7fchar"] {
-      assert!(!is_valid_http_field_value(bad_val), "expected invalid field value: {bad_val:?}");
-      assert!(!is_valid_http_header_value(bad_val), "expected invalid header value: {bad_val:?}");
-      let err = validate_http_headers(&[("X-Test".into(), bad_val.into())]).unwrap_err();
-      assert_eq!(err, "invalid HTTP header value");
-      let sanitized = sanitize_header_value(bad_val);
-      assert!(is_valid_http_field_value(&sanitized), "sanitized value must be valid: {sanitized:?}");
-      assert!(!sanitized.contains('\r') && !sanitized.contains('\n') && !sanitized.contains('\0'));
-    }
-
-    // HttpHeaders::set_sanitized and append_sanitized drop invalid names and strip controls from values.
-    let mut h = HttpHeaders::new();
-    h.set_sanitized("Bad Header", "value");
-    h.append_sanitized("X:Injected", "value");
-    assert!(h.is_empty());
-    h.set_sanitized("X-Safe", "ok\r\nEvil: 1");
-    assert_eq!(h.get("x-safe"), Some("okEvil: 1"));
-
-    // Copy-on-write clone isolation: mutating a clone must not mutate the original.
-    let mut cloned = h.clone();
-    cloned.set("x-safe", "mutated");
-    cloned.set("x-extra", "added");
-    assert_eq!(h.get("x-safe"), Some("okEvil: 1"));
-    assert!(!h.contains("x-extra"));
-    assert_eq!(cloned.get("x-safe"), Some("mutated"));
-    assert_eq!(cloned.get("x-extra"), Some("added"));
-  }
-
+mod extra_runtime_and_builder_tests {
   #[cfg(feature = "compression")]
   #[test]
   fn compress_stream_keeps_small_chunks_inline_after_threshold() {
@@ -3240,31 +3142,20 @@ mod header_validator_security_tests {
     let shared_slice = shared_base.slice(6..11);
     assert_eq!(bytes_to_native(shared_slice).as_ref(), b"world");
 
-    // HttpTlsConfig::digest caches across repeated calls and clones, and invalidates on mutation.
     let base = HttpTlsConfig::new();
     let d_base = base.digest();
-    assert_eq!(base.digest(), d_base);
-    assert_eq!(base.clone().digest(), d_base);
+    assert_eq!((base.digest(), base.clone().digest()), (d_base, d_base));
 
-    let m_pq = base.clone().with_require_pq_kex(true);
-    assert_ne!(m_pq.digest(), d_base);
-    assert_eq!(m_pq.digest(), HttpTlsConfig::new().with_require_pq_kex(true).digest());
-
-    let m_roots = base.clone().with_webpki_roots(false);
-    assert_ne!(m_roots.digest(), d_base);
-    assert_eq!(m_roots.digest(), HttpTlsConfig::new().with_webpki_roots(false).digest());
-
-    let m_cap = base.clone().with_session_cache_capacity(128);
-    assert_ne!(m_cap.digest(), d_base);
-    assert_eq!(m_cap.digest(), HttpTlsConfig::new().with_session_cache_capacity(128).digest());
-
-    let m_ca = base.clone().with_custom_ca_pem(b"dummy-pem".to_vec());
-    assert_ne!(m_ca.digest(), d_base);
-    assert_eq!(m_ca.digest(), HttpTlsConfig::new().with_custom_ca_pem(b"dummy-pem".to_vec()).digest());
-
-    let m_id = base.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec());
-    assert_ne!(m_id.digest(), d_base);
-    assert_eq!(m_id.digest(), HttpTlsConfig::new().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec()).digest());
+    for (mutated, fresh) in [
+      (base.clone().with_require_pq_kex(true), HttpTlsConfig::new().with_require_pq_kex(true)),
+      (base.clone().with_webpki_roots(false), HttpTlsConfig::new().with_webpki_roots(false)),
+      (base.clone().with_session_cache_capacity(128), HttpTlsConfig::new().with_session_cache_capacity(128)),
+      (base.clone().with_custom_ca_pem(b"dummy-pem".to_vec()), HttpTlsConfig::new().with_custom_ca_pem(b"dummy-pem".to_vec())),
+      (base.clone().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec()), HttpTlsConfig::new().with_client_identity_pem(b"cert".to_vec(), b"key".to_vec())),
+    ] {
+      assert_ne!(mutated.digest(), d_base);
+      assert_eq!(mutated.digest(), fresh.digest());
+    }
   }
 
   #[tokio::test]
@@ -3380,21 +3271,28 @@ mod header_validator_security_tests {
       .auto_decompress(false)
       .max_decompression_ratio(50)
       .proxy(proxy.clone());
-    assert_eq!(cfg_fluent.base_url.as_deref(), Some("http://example.test/api"));
-    assert_eq!(cfg_fluent.timeout, Some(5_000));
-    assert_eq!(cfg_fluent.connect_timeout, Some(1_000));
-    assert_eq!(cfg_fluent.headers_timeout, Some(2_000));
-    assert_eq!(cfg_fluent.body_timeout, Some(3_000));
-    assert_eq!(cfg_fluent.keep_alive, Some(true));
-    assert_eq!(cfg_fluent.retry, Some(retry_fluent));
-    assert_eq!(cfg_fluent.redirect, Some(RedirectMode::Manual));
-    assert_eq!(cfg_fluent.max_redirects, Some(4));
-    assert_eq!(cfg_fluent.max_body_bytes, Some(1024 * 1024));
-    assert_eq!(cfg_fluent.block_private_ips, Some(true));
-    assert_eq!(cfg_fluent.allow_loopback, Some(true));
-    assert_eq!(cfg_fluent.auto_decompress, Some(false));
-    assert_eq!(cfg_fluent.max_decompression_ratio, Some(50));
-    assert_eq!(cfg_fluent.proxy, Some(proxy.clone()));
+    assert_eq!(
+      cfg_fluent,
+      HttpConfig {
+        base_url: Some("http://example.test/api".into()),
+        headers: cfg_fluent.headers.clone(),
+        timeout: Some(5_000),
+        connect_timeout: Some(1_000),
+        headers_timeout: Some(2_000),
+        body_timeout: Some(3_000),
+        keep_alive: Some(true),
+        retry: Some(retry_fluent),
+        redirect: Some(RedirectMode::Manual),
+        max_redirects: Some(4),
+        max_body_bytes: Some(1024 * 1024),
+        block_private_ips: Some(true),
+        allow_loopback: Some(true),
+        auto_decompress: Some(false),
+        max_decompression_ratio: Some(50),
+        proxy: Some(proxy.clone()),
+        tls: None,
+      }
+    );
     assert_eq!(HttpConfig::new().with_proxy(proxy.clone()), HttpConfig::new().proxy(proxy));
     validate_http_config(&cfg_fluent).unwrap();
     assert!(validate_http_config(&HttpConfig::new().base_url("not-a-url")).is_err());
@@ -3432,60 +3330,38 @@ mod header_validator_security_tests {
     use std::time::Duration;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    // 1. Total request timeout against a stalled server must cancel the upstream socket
-    //    and map DEADLINE_TIMEOUT_PREFIX to HttpErrorCode::Timeout.
-    let closed_tx = Arc::new(tokio::sync::Notify::new());
-    let closed_srv = Arc::clone(&closed_tx);
-    let stalled_srv = spawn_raw_server(move |mut sock| {
-      let notify = Arc::clone(&closed_srv);
-      async move {
-        let mut leftover = Vec::new();
-        let _ = read_http_request(&mut sock, &mut leftover).await;
-        // Wait for client to close the socket upon cancellation/timeout.
-        let mut buf = [0u8; 64];
-        loop {
-          match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {
-              notify.notify_one();
-              break;
-            }
-            Ok(Ok(_)) => continue,
-            Err(_) => break,
+    async fn spawn_wait_close_server(prefix: &'static [u8]) -> (crate::common::TestServer, Arc<tokio::sync::Notify>) {
+      let closed = Arc::new(tokio::sync::Notify::new());
+      let closed_srv = Arc::clone(&closed);
+      let srv = spawn_raw_server(move |mut sock| {
+        let notify = Arc::clone(&closed_srv);
+        async move {
+          let mut leftover = Vec::new();
+          let _ = read_http_request(&mut sock, &mut leftover).await;
+          if !prefix.is_empty() {
+            let _ = sock.write_all(prefix).await;
           }
+          let mut buf = [0u8; 64];
+          while let Ok(Ok(n)) = tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
+            if n == 0 {
+              notify.notify_one();
+              return;
+            }
+          }
+          notify.notify_one();
         }
-      }
-    })
-    .await;
+      })
+      .await;
+      (srv, closed)
+    }
 
+    let (stalled_srv, closed_tx) = spawn_wait_close_server(b"").await;
     let (ctx, http) = crate::common::single_worker_http(HttpConfig::new().timeout(120));
     let err = http.get(stalled_srv.url_for("/hang")).send().await.unwrap_err();
     assert_eq!(err.code(), Some(HttpErrorCode::Timeout), "expected Timeout error, got: {err:?}");
     tokio::time::timeout(Duration::from_secs(2), closed_tx.notified()).await.expect("upstream socket must close promptly on timeout cancellation");
 
-    // 2. Dropping a streaming response mid-body triggers the abort guard and closes upstream.
-    let body_closed = Arc::new(tokio::sync::Notify::new());
-    let body_closed_srv = Arc::clone(&body_closed);
-    let drip_srv = spawn_raw_server(move |mut sock| {
-      let notify = Arc::clone(&body_closed_srv);
-      async move {
-        let mut leftover = Vec::new();
-        let _ = read_http_request(&mut sock, &mut leftover).await;
-        let _ = sock.write_all(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await;
-        let mut buf = [0u8; 64];
-        loop {
-          match tokio::time::timeout(Duration::from_secs(3), sock.read(&mut buf)).await {
-            Ok(Ok(0)) | Ok(Err(_)) => {
-              notify.notify_one();
-              break;
-            }
-            Ok(Ok(_)) => continue,
-            Err(_) => break,
-          }
-        }
-      }
-    })
-    .await;
-
+    let (drip_srv, body_closed) = spawn_wait_close_server(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n").await;
     let resp = http.get(drip_srv.url_for("/drip")).timeout(5_000).send().await.unwrap();
     drop(resp);
     tokio::time::timeout(Duration::from_secs(2), body_closed.notified()).await.expect("dropping response body must fire abort guard and close upstream socket");
@@ -3493,6 +3369,7 @@ mod header_validator_security_tests {
     ctx.fiber().dispose().await.unwrap();
   }
 
+  #[cfg(feature = "tls")]
   #[tokio::test]
   async fn connect_codec_rejects_malformed_proxy_responses_without_httparse() {
     use crate::common::{read_http_request, spawn_raw_server};
