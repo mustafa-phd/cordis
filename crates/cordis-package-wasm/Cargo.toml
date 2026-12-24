@@ -9,9 +9,11 @@ repository.workspace = true
 
 [features]
 default = ["host"]
-safe-open = ["dep:cap-std", "dep:libc"]
+safe-open = ["dep:cordis-fs"]
 host = [
   "safe-open",
+  "dep:cap-std",
+  "dep:libc",
   "dep:cordis-core",
   "cordis-integrity/std",
   "cordis-integrity/hash",
@@ -38,6 +40,7 @@ libc = { workspace = true, optional = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-std = { workspace = true, optional = true }
+cordis-fs = { path = "../cordis-fs", default-features = false, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"], optional = true }
 url = { workspace = true, features = ["serde"], optional = true }

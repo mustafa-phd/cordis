@@ -3,6 +3,25 @@
 
 pub use services::logger::HostLogLevel;
 
+macro_rules! wire_dto {
+  ($(copy $name:ident { $field:ident: $ty:ty };)+) => {
+    $(
+      #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+      pub struct $name {
+        pub $field: $ty,
+      }
+    )+
+  };
+  ($($name:ident { $field:ident: $ty:ty };)+) => {
+    $(
+      #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+      pub struct $name {
+        pub $field: $ty,
+      }
+    )+
+  };
+}
+
 pub mod codec {
   use alloc::format;
   use alloc::string::String;
@@ -681,14 +700,10 @@ pub mod fs {
     pub to: String,
   }
 
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ReadFileRequest {
-    pub path: String,
-  }
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ReadFileResponse {
-    pub data: Vec<u8>,
+  wire_dto! {
+    ReadFileRequest { path: String };
+    ReadFileResponse { data: Vec<u8> };
+    ReadDirResponse { entries: Vec<DirEntry> };
   }
 
   #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -699,11 +714,6 @@ pub mod fs {
 
   pub type StatRequest = ReadFileRequest;
   pub type ReadDirRequest = ReadFileRequest;
-
-  #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-  pub struct ReadDirResponse {
-    pub entries: Vec<DirEntry>,
-  }
 }
 
 /// Shared `postcard` wire DTOs and `SERVICE_*` constants for built-in Cordis host services.
@@ -769,13 +779,47 @@ pub mod services {
       pub timeout_ms: Option<u64>,
     }
 
-    macro_rules! http_method_ctors {
-      ($($fn_name:ident => $method:literal),* $(,)?) => {
-        $(
-          pub fn $fn_name(url: impl Into<String>) -> Self {
-            Self::new($method, url)
-          }
-        )*
+    macro_rules! http_request_builders {
+      () => {
+        pub fn get(url: impl Into<String>) -> Self {
+          Self::new("GET", url)
+        }
+        pub fn post(url: impl Into<String>) -> Self {
+          Self::new("POST", url)
+        }
+        pub fn put(url: impl Into<String>) -> Self {
+          Self::new("PUT", url)
+        }
+        pub fn patch(url: impl Into<String>) -> Self {
+          Self::new("PATCH", url)
+        }
+        pub fn delete(url: impl Into<String>) -> Self {
+          Self::new("DELETE", url)
+        }
+        pub fn head(url: impl Into<String>) -> Self {
+          Self::new("HEAD", url)
+        }
+        pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+          self.headers.push((name.into(), value.into()));
+          self
+        }
+        pub fn headers<I, K, V>(mut self, headers: I) -> Self
+        where
+          I: IntoIterator<Item = (K, V)>,
+          K: Into<String>,
+          V: Into<String>,
+        {
+          self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
+          self
+        }
+        pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
+          self.timeout_ms = Some(timeout_ms);
+          self
+        }
+        #[inline]
+        pub fn validate_headers(&self) -> Result<(), &'static str> {
+          validate_http_headers(&self.headers)
+        }
       };
     }
 
@@ -784,22 +828,7 @@ pub mod services {
         Self { method: method.into(), url: url.into(), headers: Vec::new(), body: Vec::new(), timeout_ms: None }
       }
 
-      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
-
-      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-      }
-
-      pub fn headers<I, K, V>(mut self, headers: I) -> Self
-      where
-        I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
-      {
-        self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
-        self
-      }
+      http_request_builders!();
 
       pub fn body(mut self, body: impl Into<Vec<u8>>) -> Self {
         self.body = body.into();
@@ -817,16 +846,6 @@ pub mod services {
           self.headers.push(("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string()));
         }
         Ok(self)
-      }
-
-      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
-        self
-      }
-
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        validate_http_headers(&self.headers)
       }
     }
 
@@ -889,14 +908,10 @@ pub mod services {
       pub eof: bool,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamCloseRequest {
-      pub stream_id: u64,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamCloseResponse {
-      pub closed: bool,
+    wire_dto! {
+      copy HttpStreamCloseRequest { stream_id: u64 };
+      copy HttpStreamCloseResponse { closed: bool };
+      copy HttpStreamWriteResponse { written: usize };
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -912,32 +927,7 @@ pub mod services {
         Self { method: method.into(), url: url.into(), headers: Vec::new(), timeout_ms: None }
       }
 
-      http_method_ctors!(get => "GET", post => "POST", put => "PUT", patch => "PATCH", delete => "DELETE", head => "HEAD");
-
-      pub fn header(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
-        self.headers.push((name.into(), value.into()));
-        self
-      }
-
-      pub fn headers<I, K, V>(mut self, headers: I) -> Self
-      where
-        I: IntoIterator<Item = (K, V)>,
-        K: Into<String>,
-        V: Into<String>,
-      {
-        self.headers.extend(headers.into_iter().map(|(k, v)| (k.into(), v.into())));
-        self
-      }
-
-      pub fn timeout_ms(mut self, timeout_ms: u64) -> Self {
-        self.timeout_ms = Some(timeout_ms);
-        self
-      }
-
-      #[inline]
-      pub fn validate_headers(&self) -> Result<(), &'static str> {
-        validate_http_headers(&self.headers)
-      }
+      http_request_builders!();
     }
 
     pub type HttpStreamRequestOpenResponse = HttpStreamCloseRequest;
@@ -946,11 +936,6 @@ pub mod services {
     pub struct HttpStreamWriteRequest {
       pub stream_id: u64,
       pub chunk: Vec<u8>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct HttpStreamWriteResponse {
-      pub written: usize,
     }
 
     pub type HttpStreamFinishRequest = HttpStreamCloseRequest;
@@ -973,17 +958,12 @@ pub mod services {
       pub event_name: String,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterRouteResponse {
-      pub route_id: u64,
+    wire_dto! {
+      copy RegisterRouteResponse { route_id: u64 };
+      copy UnregisterRouteResponse { removed: bool };
     }
 
     pub type UnregisterRouteRequest = RegisterRouteResponse;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct UnregisterRouteResponse {
-      pub removed: bool,
-    }
 
     fn encode_validated_postcard<T: Serialize>(v: &T, valid: Result<(), &'static str>) -> Result<Vec<u8>, postcard::Error> {
       valid.map_err(|_| postcard::Error::SerdeSerCustom)?;
@@ -1006,6 +986,27 @@ pub mod services {
         GuestError::Postcard(e) => e,
         _ => postcard::Error::DeserializeBadEncoding,
       })
+    }
+
+    macro_rules! impl_validated_envelope_codec {
+      ($($ty:ty),+ $(,)?) => {
+        $(
+          impl $ty {
+            pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
+              encode_validated_postcard(self, self.validate_headers())
+            }
+            pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
+              encode_validated_postcard_bounded(self, self.validate_headers())
+            }
+            pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
+              decode_validated_postcard_bounded(bytes, Self::validate_headers)
+            }
+            pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
+              decode_validated_postcard(bytes, Self::validate_headers)
+            }
+          }
+        )+
+      };
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1043,22 +1044,6 @@ pub mod services {
       #[inline]
       pub fn validate_headers(&self) -> Result<(), &'static str> {
         super::http::validate_http_headers(&self.headers)
-      }
-
-      pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        encode_validated_postcard(self, self.validate_headers())
-      }
-
-      pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-        encode_validated_postcard_bounded(self, self.validate_headers())
-      }
-
-      pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-        decode_validated_postcard_bounded(bytes, Self::validate_headers)
-      }
-
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        decode_validated_postcard(bytes, Self::validate_headers)
       }
     }
 
@@ -1124,23 +1109,9 @@ pub mod services {
         }
         super::http::validate_http_headers(&self.headers)
       }
-
-      pub fn to_postcard(&self) -> Result<Vec<u8>, postcard::Error> {
-        encode_validated_postcard(self, self.validate_headers())
-      }
-
-      pub fn to_postcard_bounded(&self) -> Result<Vec<u8>, GuestError> {
-        encode_validated_postcard_bounded(self, self.validate_headers())
-      }
-
-      pub fn from_postcard_bounded(bytes: &[u8]) -> Result<Self, GuestError> {
-        decode_validated_postcard_bounded(bytes, Self::validate_headers)
-      }
-
-      pub fn from_postcard(bytes: &[u8]) -> Result<Self, postcard::Error> {
-        decode_validated_postcard(bytes, Self::validate_headers)
-      }
     }
+
+    impl_validated_envelope_codec!(HttpRequestEnvelope, HttpResponseEnvelope);
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct HttpStreamRouteResponse {
@@ -1308,9 +1279,12 @@ pub mod services {
       pub priority: i32,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterHeadHookResponse {
-      pub hook_id: u64,
+    wire_dto! {
+      copy RegisterHeadHookResponse { hook_id: u64 };
+      copy RegisterSlotProviderResponse { slot_id: u64 };
+    }
+    wire_dto! {
+      RenderTemplateResponse { html: String };
     }
 
     pub type UnregisterHeadHookRequest = RegisterHeadHookResponse;
@@ -1521,11 +1495,6 @@ pub mod services {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RenderTemplateResponse {
-      pub html: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub enum SlotProviderSource {
       Text(String),
       Event(String),
@@ -1536,11 +1505,6 @@ pub mod services {
       pub slot_name: String,
       pub source: SlotProviderSource,
       pub priority: i32,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct RegisterSlotProviderResponse {
-      pub slot_id: u64,
     }
 
     pub type UnregisterSlotProviderRequest = RegisterSlotProviderResponse;
@@ -1560,17 +1524,19 @@ pub mod services {
       pub repeat: bool,
     }
 
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ScheduleTimerResponse {
-      pub timer_id: u64,
+    wire_dto! {
+      copy ScheduleTimerResponse { timer_id: u64 };
+      copy CancelTimerResponse { cancelled: bool };
+      copy PauseNamedTimerResponse { paused: bool };
+      copy ResumeNamedTimerResponse { resumed: bool };
+    }
+    wire_dto! {
+      NamedTimerRequest { name: String };
+      GetNamedTimerResponse { info: Option<NamedTimerInfo> };
+      ListNamedTimersResponse { timers: Vec<NamedTimerInfo> };
     }
 
     pub type CancelTimerRequest = ScheduleTimerResponse;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct CancelTimerResponse {
-      pub cancelled: bool,
-    }
 
     #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
     pub enum ConflictPolicy {
@@ -1615,31 +1581,6 @@ pub mod services {
       pub event_name: String,
       pub payload: Vec<u8>,
     }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct NamedTimerRequest {
-      pub name: String,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct PauseNamedTimerResponse {
-      pub paused: bool,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ResumeNamedTimerResponse {
-      pub resumed: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct GetNamedTimerResponse {
-      pub info: Option<NamedTimerInfo>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct ListNamedTimersResponse {
-      pub timers: Vec<NamedTimerInfo>,
-    }
   }
 
   pub mod env {
@@ -1647,19 +1588,10 @@ pub mod services {
     use alloc::vec::Vec;
     use serde::{Deserialize, Serialize};
 
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct EnvGetRequest {
-      pub key: String,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct EnvGetResponse {
-      pub value: Option<String>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct EnvListResponse {
-      pub keys: Vec<String>,
+    wire_dto! {
+      EnvGetRequest { key: String };
+      EnvGetResponse { value: Option<String> };
+      EnvListResponse { keys: Vec<String> };
     }
   }
 
@@ -1675,35 +1607,24 @@ pub mod services {
     }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvGetResponse {
-      pub value: Option<Vec<u8>>,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct KvSetRequest {
       pub store: String,
       pub key: String,
       pub value: Vec<u8>,
     }
 
+    wire_dto! {
+      KvGetResponse { value: Option<Vec<u8>> };
+      KvListKeysRequest { store: String };
+    }
+    wire_dto! {
+      copy KvDeleteResponse { deleted: bool };
+      copy KvExistsResponse { exists: bool };
+      copy KvIncrementResponse { value: i64 };
+    }
+
     pub type KvDeleteRequest = KvGetRequest;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvDeleteResponse {
-      pub deleted: bool,
-    }
-
     pub type KvExistsRequest = KvGetRequest;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvExistsResponse {
-      pub exists: bool,
-    }
-
-    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvListKeysRequest {
-      pub store: String,
-    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
     pub struct KvListKeysPrefixRequest {
@@ -1727,11 +1648,6 @@ pub mod services {
       pub key: String,
       pub delta: i64,
       pub ttl_ms: Option<u64>,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-    pub struct KvIncrementResponse {
-      pub value: i64,
     }
   }
 

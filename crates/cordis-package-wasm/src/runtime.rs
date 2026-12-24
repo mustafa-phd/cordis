@@ -2,7 +2,7 @@ use crate::abi::{WasmConfigEntry, WasmEventEnvelope, WasmLogLevel, WasmLogSink, 
 use crate::error::{WasmErrorContext, WasmHostError, WasmLifecycleStage, WasmTrapKind};
 use crate::limits::{DEFAULT_FUEL_ASYNC_YIELD_INTERVAL, WasmDiskCacheConfig, WasmResourceLimits, WasmResourceProfile};
 use crate::manifest::{
-  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
+  WasmConfigSchema, WasmManifestSignature, WasmPluginManifest, WasmWasiPolicy, format_sha256_hex, is_symlink_io_error, parse_blake3_hex, parse_sha256_hex, read_regular_file_bounded_io,
   read_regular_file_relative_bounded_io,
 };
 use crate::safe_open::create_dir_all_leaf_nofollow;
@@ -27,7 +27,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, RwLock};
 use std::task::{Context as TaskContext, Poll};
 use std::thread::LocalKey;
 use std::time::{Duration, Instant};
@@ -89,7 +89,7 @@ impl<T: 'static> Drop for TlsGuard<T> {
   }
 }
 
-static WIRE_INIT_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+static WIRE_INIT_LOCK: Mutex<()> = Mutex::new(());
 const WASM_WIRE_SERVICE: &str = "__cordis_package_wasm::wire";
 
 struct ActiveListener {
@@ -147,7 +147,7 @@ impl Wire {
     if let Some(existing) = root.get_named::<Self>(WASM_WIRE_SERVICE) {
       return Ok(existing.into_inner());
     }
-    let _guard = lock(WIRE_INIT_LOCK.get_or_init(|| Mutex::new(())));
+    let _guard = lock(&WIRE_INIT_LOCK);
     if let Some(existing) = root.get_named::<Self>(WASM_WIRE_SERVICE) {
       return Ok(existing.into_inner());
     }
@@ -839,38 +839,42 @@ impl PluginResourceRegistry {
     self.next_slot_id.fetch_add(1, Ordering::Relaxed)
   }
 
+  fn check_capacity(closed: bool, len: usize, max: usize, kind: &str) -> Result<(), String> {
+    if closed {
+      Err("plugin resource registry is closed".into())
+    } else if len >= max {
+      Err(format!("{kind} limit exceeded: max {max} {kind}s allowed"))
+    } else {
+      Ok(())
+    }
+  }
+
   fn subscribe(&self, slot_id: u64, root: &Context, topic: String, event_tx: mpsc::Sender<SharedWasmEvent>, observer: Option<WasmPluginObserver>) -> Result<(), String> {
     {
       let mut g = lock(&self.inner);
-      if g.closed {
-        return Err("plugin resource registry is closed".into());
-      }
-      if let Some(entry) = g.subs_by_topic.get_mut(&topic) {
+      if !g.closed
+        && let Some(entry) = g.subs_by_topic.get_mut(&topic)
+      {
         entry.seen_slots.insert(slot_id);
         return Ok(());
       }
-      if g.subs_by_topic.len() >= self.max_subscriptions {
-        return Err(format!("subscription limit exceeded: max {} subscriptions allowed", self.max_subscriptions));
-      }
+      Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription")?;
     }
     let wire = Wire::for_context(root)?;
     wire.subscribe(root, self.fiber_id, &topic, event_tx, observer)?;
     let mut g = lock(&self.inner);
-    if g.closed {
-      drop(g);
-      wire.unsubscribe(self.fiber_id, &topic);
-      return Err("plugin resource registry is closed".into());
-    }
-    if let Some(entry) = g.subs_by_topic.get_mut(&topic) {
+    if !g.closed
+      && let Some(entry) = g.subs_by_topic.get_mut(&topic)
+    {
       entry.seen_slots.insert(slot_id);
       drop(g);
       wire.unsubscribe(self.fiber_id, &topic);
       return Ok(());
     }
-    if g.subs_by_topic.len() >= self.max_subscriptions {
+    if let Err(err) = Self::check_capacity(g.closed, g.subs_by_topic.len(), self.max_subscriptions, "subscription") {
       drop(g);
       wire.unsubscribe(self.fiber_id, &topic);
-      return Err(format!("subscription limit exceeded: max {} subscriptions allowed", self.max_subscriptions));
+      return Err(err);
     }
     g.subs_by_topic.insert(topic.clone(), FiberSubEntry { topic, wire, seen_slots: HashSet::from([slot_id]) });
     Ok(())
@@ -889,15 +893,10 @@ impl PluginResourceRegistry {
     let _provide_guard = lock(&self.provide_lock);
     {
       let g = lock(&self.inner);
-      if g.closed {
-        return Err("plugin resource registry is closed".into());
-      }
-      if g.provided_services.contains_key(&service) {
+      if !g.closed && g.provided_services.contains_key(&service) {
         return Ok(());
       }
-      if g.provided_services.len() >= self.max_provided_services {
-        return Err(format!("provided service limit exceeded: max {} provided services allowed", self.max_provided_services));
-      }
+      Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service")?;
     }
     let wire = Wire::for_context(ctx)?;
     let ctx_disposable = ctx.provide_named(&service, Arc::clone(&rpc)).map_err(|e| format!("service \"{service}\" is already registered: {e}"))?;
@@ -906,22 +905,16 @@ impl PluginResourceRegistry {
       return Err(err);
     }
     let mut g = lock(&self.inner);
-    if g.closed {
-      drop(g);
-      wire.unserve_owned(self.fiber_id, &service);
-      let _ = ctx_disposable.dispose_sync();
-      return Err("plugin resource registry is closed".into());
-    }
-    if g.provided_services.contains_key(&service) {
+    if !g.closed && g.provided_services.contains_key(&service) {
       drop(g);
       let _ = ctx_disposable.dispose_sync();
       return Ok(());
     }
-    if g.provided_services.len() >= self.max_provided_services {
+    if let Err(err) = Self::check_capacity(g.closed, g.provided_services.len(), self.max_provided_services, "provided service") {
       drop(g);
       wire.unserve_owned(self.fiber_id, &service);
       let _ = ctx_disposable.dispose_sync();
-      return Err(format!("provided service limit exceeded: max {} provided services allowed", self.max_provided_services));
+      return Err(err);
     }
     g.provided_services.insert(service.clone(), FiberServiceEntry { name: service, wire, ctx_disposable });
     Ok(())
@@ -1013,22 +1006,6 @@ impl WasmRpcCallerContext {
   fn set_secondary_apply(&self, v: bool) {
     self.secondary_apply.store(v, Ordering::Release);
   }
-  pub fn with_allowed_outbound_hosts(mut self, v: Arc<OutboundHostMatcher>) -> Self {
-    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_outbound_hosts = v;
-    self
-  }
-  pub fn with_allowed_env(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_env = v;
-    self
-  }
-  pub fn with_allowed_kv_stores(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_kv_stores = v;
-    self
-  }
-  pub fn with_allowed_variables(mut self, v: Arc<HashSet<String>>) -> Self {
-    self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).allowed_variables = v;
-    self
-  }
   pub fn with_context(mut self, v: Context) -> Self {
     self.ctx = Some(v);
     self
@@ -1046,30 +1023,6 @@ impl WasmRpcCallerContext {
   }
   pub fn fs_root(&self) -> Option<&str> {
     self.fs_root.as_deref()
-  }
-  pub fn max_payload_bytes(&self) -> usize {
-    self.limits.max_payload_bytes
-  }
-  pub fn max_event_hops(&self) -> u8 {
-    self.limits.max_event_hops
-  }
-  pub fn max_routes_per_plugin(&self) -> usize {
-    self.limits.max_routes_per_plugin
-  }
-  pub fn max_head_hooks_per_plugin(&self) -> usize {
-    self.limits.max_head_hooks_per_plugin
-  }
-  pub fn max_active_timers(&self) -> usize {
-    self.limits.max_active_timers
-  }
-  pub fn min_timer_interval_ms(&self) -> u64 {
-    self.limits.min_timer_interval_ms
-  }
-  pub fn max_outbound_http_timeout_ms(&self) -> u64 {
-    self.limits.max_outbound_http_timeout_ms
-  }
-  pub fn max_open_http_streams(&self) -> usize {
-    self.limits.max_open_http_streams
   }
   pub fn plugin_name(&self) -> Option<&str> {
     self.plugin_name.as_deref()
@@ -1151,6 +1104,47 @@ impl WasmRpcCallerContext {
   }
 }
 
+macro_rules! caller_cap_setters {
+  ($($fn:ident($ty:ty) => $field:ident);+ $(;)?) => {
+    impl WasmRpcCallerContext {
+      $(
+        pub fn $fn(mut self, v: $ty) -> Self {
+          self.capabilities.get_or_insert_with(WasmCapabilitySet::deny_all).$field = v;
+          self
+        }
+      )+
+    }
+  };
+}
+caller_cap_setters! {
+  with_allowed_outbound_hosts(Arc<OutboundHostMatcher>) => allowed_outbound_hosts;
+  with_allowed_env(Arc<HashSet<String>>) => allowed_env;
+  with_allowed_kv_stores(Arc<HashSet<String>>) => allowed_kv_stores;
+  with_allowed_variables(Arc<HashSet<String>>) => allowed_variables;
+}
+
+macro_rules! caller_limit_getters {
+  ($($field:ident: $ty:ty),+ $(,)?) => {
+    impl WasmRpcCallerContext {
+      $(
+        pub fn $field(&self) -> $ty {
+          self.limits.$field
+        }
+      )+
+    }
+  };
+}
+caller_limit_getters!(
+  max_payload_bytes: usize,
+  max_event_hops: u8,
+  max_routes_per_plugin: usize,
+  max_head_hooks_per_plugin: usize,
+  max_active_timers: usize,
+  min_timer_interval_ms: u64,
+  max_outbound_http_timeout_ms: u64,
+  max_open_http_streams: usize,
+);
+
 enum WasmRpcOutput {
   Ready(Result<Vec<u8>, String>),
   Future(BoxFuture<'static, Result<Vec<u8>, String>>),
@@ -1190,8 +1184,8 @@ impl WasmRpcService {
   }
 
   pub async fn call(&self, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
-    static HOST: OnceLock<WasmRpcCallerContext> = OnceLock::new();
-    self.call_with_context(HOST.get_or_init(WasmRpcCallerContext::host), method, payload).await
+    static HOST: LazyLock<WasmRpcCallerContext> = LazyLock::new(WasmRpcCallerContext::host);
+    self.call_with_context(&HOST, method, payload).await
   }
 
   pub async fn call_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1679,19 +1673,25 @@ fn charge_host_call(store: &mut StoreContextMut<'_, WasmStoreState>, import_name
 
 fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<()> {
   let mut inst = linker.instance("cordis:plugin/host@1.0.0")?;
+  macro_rules! wrap_result_host {
+    ($name:literal, $params:ty, |$state:ident, $args:pat_param| $body:expr) => {
+      inst.func_wrap($name, |mut store, $args: $params| match charge_host_call(&mut store, $name)? {
+        Err(err) => Ok((Err(err),)),
+        Ok(()) => {
+          let $state = store.data_mut();
+          Ok(($body,))
+        }
+      })?;
+    };
+  }
   inst.func_wrap("log", |mut store, (level, message): (bindings::cordis::plugin::host::Level, String)| {
-    if charge_host_call(&mut store, "log")?.is_err() {
-      return Ok(());
+    if charge_host_call(&mut store, "log")?.is_ok() {
+      store.data_mut().host_log(level, message);
     }
-    store.data_mut().host_log(level, message);
     Ok(())
   })?;
-  inst.func_wrap("subscribe", |mut store, (topic,): (String,)| {
-    if let Err(err) = charge_host_call(&mut store, "subscribe")? {
-      return Ok((Err(err),));
-    }
-    Ok((store.data_mut().host_subscribe(topic),))
-  })?;
+  wrap_result_host!("subscribe", (String,), |s, (topic,)| s.host_subscribe(topic));
+  wrap_result_host!("provide", (String,), |s, (service,)| s.host_provide(service));
   inst.func_wrap("emit", |mut store, (topic, payload): (String, Vec<u8>)| {
     if let Err(err) = charge_host_call(&mut store, "emit")? {
       let state = store.data();
@@ -1702,18 +1702,12 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
     }
     Ok((store.data_mut().host_emit(topic, payload),))
   })?;
-  inst.func_wrap("provide", |mut store, (service,): (String,)| {
-    if let Err(err) = charge_host_call(&mut store, "provide")? {
-      return Ok((Err(err),));
-    }
-    Ok((store.data_mut().host_provide(service),))
-  })?;
   inst.func_wrap_async("call", |mut store, (service, method, payload): (String, String, Vec<u8>)| {
     Box::new(async move {
-      if let Err(err) = charge_host_call(&mut store, "call")? {
-        return Ok((Err(err),));
+      match charge_host_call(&mut store, "call")? {
+        Err(err) => Ok((Err(err),)),
+        Ok(()) => Ok((store.data_mut().host_call(service, method, payload).await,)),
       }
-      Ok((store.data_mut().host_call(service, method, payload).await,))
     })
   })?;
   Ok(())
@@ -1997,18 +1991,17 @@ impl WasmPluginHandle {
         }
       }
     };
-    let initial_fuel = live.limits.initial_fuel.unwrap_or(u64::MAX);
-    if let Err(err) = live.store.set_fuel(initial_fuel) {
-      let lbl = label();
-      drop(live);
-      drop(slot_guard);
-      drop(permit);
-      self.pool.schedule_replenishment();
-      return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.limits, err, None));
-    }
-    live.arm_epoch_deadline();
-    live.store.data_mut().set_active_event_hops(hops);
-    live.store.data_mut().reset_host_call_budget(live.limits.initial_fuel);
+    let initial_fuel = match live.arm_invocation(live.limits.initial_fuel, hops) {
+      Ok(fuel) => fuel,
+      Err(err) => {
+        let lbl = label();
+        drop(live);
+        drop(slot_guard);
+        drop(permit);
+        self.pool.schedule_replenishment();
+        return Err(contextualize_wasmtime_error(&self.plugin_name, stage, Some(lbl.as_ref()), &self.pool.factory.limits, err, None));
+      }
+    };
     let started = self.pool.factory.observer.as_ref().map(|_| Instant::now());
     let call_outcome =
       race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
@@ -2225,6 +2218,27 @@ pub struct WasmPluginObserver {
   inner: Arc<ObserverInner>,
 }
 
+macro_rules! observer_atomic_getters {
+  ($($fn:ident => $field:ident),+ $(,)?) => {
+    impl WasmPluginObserver {
+      $(
+        pub fn $fn(&self) -> u64 {
+          self.inner.$field.load(Ordering::Acquire)
+        }
+      )+
+    }
+  };
+}
+observer_atomic_getters!(
+  dropped_event_count => dropped_events,
+  error_count => error_count,
+  invocation_count => invocation_count,
+  total_fuel_consumed => total_fuel_consumed,
+  last_fuel_consumed => last_fuel_consumed,
+  total_latency_us => total_latency_us,
+  max_latency_us => max_latency_us,
+);
+
 impl WasmPluginObserver {
   pub fn new() -> Self {
     Self::default()
@@ -2232,37 +2246,19 @@ impl WasmPluginObserver {
   pub fn latest_handle(&self) -> Option<WasmPluginHandle> {
     lock(&self.inner.latest_handle).as_ref().and_then(|h| h.downcast_ref::<WasmPluginHandle>()).cloned()
   }
-  pub fn dropped_event_count(&self) -> u64 {
-    self.inner.dropped_events.load(Ordering::Acquire)
-  }
-  pub fn error_count(&self) -> u64 {
-    self.inner.error_count.load(Ordering::Acquire)
-  }
-  pub fn invocation_count(&self) -> u64 {
-    self.inner.invocation_count.load(Ordering::Acquire)
-  }
-  pub fn total_fuel_consumed(&self) -> u64 {
-    self.inner.total_fuel_consumed.load(Ordering::Acquire)
-  }
-  pub fn last_fuel_consumed(&self) -> u64 {
-    self.inner.last_fuel_consumed.load(Ordering::Acquire)
-  }
-  pub fn total_latency_us(&self) -> u64 {
-    self.inner.total_latency_us.load(Ordering::Acquire)
-  }
-  pub fn max_latency_us(&self) -> u64 {
-    self.inner.max_latency_us.load(Ordering::Acquire)
-  }
   pub fn snapshot(&self) -> WasmPluginMetricsSnapshot {
-    let dropped_events = self.inner.dropped_events.load(Ordering::Acquire);
-    let error_count = self.inner.error_count.load(Ordering::Acquire);
-    let invocation_count = self.inner.invocation_count.load(Ordering::Acquire);
-    let total_fuel_consumed = self.inner.total_fuel_consumed.load(Ordering::Acquire);
-    let last_fuel_consumed = self.inner.last_fuel_consumed.load(Ordering::Acquire);
-    let total_latency_us = self.inner.total_latency_us.load(Ordering::Acquire);
-    let max_latency_us = self.inner.max_latency_us.load(Ordering::Acquire);
-    let avg_latency_us = total_latency_us.checked_div(invocation_count).unwrap_or(0);
-    WasmPluginMetricsSnapshot { dropped_events, error_count, invocation_count, total_fuel_consumed, last_fuel_consumed, total_latency_us, max_latency_us, avg_latency_us }
+    let invocation_count = self.invocation_count();
+    let total_latency_us = self.total_latency_us();
+    WasmPluginMetricsSnapshot {
+      dropped_events: self.dropped_event_count(),
+      error_count: self.error_count(),
+      invocation_count,
+      total_fuel_consumed: self.total_fuel_consumed(),
+      last_fuel_consumed: self.last_fuel_consumed(),
+      total_latency_us,
+      max_latency_us: self.max_latency_us(),
+      avg_latency_us: total_latency_us.checked_div(invocation_count).unwrap_or(0),
+    }
   }
   pub fn reset_metrics(&self) {
     for counter in [
@@ -2364,19 +2360,6 @@ fn resolve_manifest_plugin_name(m: &WasmPluginManifest, path: Option<&Path>) -> 
 
 fn has_wasm_sig_suffix(path: &Path) -> bool {
   path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_ascii_lowercase().ends_with(".wasm.sig"))
-}
-
-fn is_symlink_io_error(err: &std::io::Error) -> bool {
-  #[cfg(unix)]
-  if err.raw_os_error() == Some(libc::ELOOP) {
-    return true;
-  }
-  #[cfg(windows)]
-  if err.kind() == std::io::ErrorKind::InvalidInput && err.to_string().contains("symlink") {
-    return true;
-  }
-  let _ = err;
-  false
 }
 
 fn normalize_confined_rel(rel: &Path, path: &Path, root: &Path, is_sig: bool) -> Result<PathBuf, WasmHostError> {
@@ -2490,65 +2473,61 @@ struct SharedEpochTicker {
   registry: Mutex<EpochTickerRegistry>,
   notify: Condvar,
 }
-static SHARED_EPOCH_TICKER: OnceLock<Arc<SharedEpochTicker>> = OnceLock::new();
-
-fn shared_epoch_ticker() -> &'static Arc<SharedEpochTicker> {
-  SHARED_EPOCH_TICKER.get_or_init(|| {
-    let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
-    let worker_state = Arc::clone(&state);
-    let _ = std::thread::Builder::new().name("cordis-wasm-epoch-ticker".to_owned()).spawn(move || {
-      let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
-      loop {
-        let (gen_before, earliest) = {
-          let mut guard = lock(&worker_state.registry);
-          let now = Instant::now();
-          while let Some(&Reverse((deadline, _))) = guard.heap.peek() {
-            if deadline > now {
-              break;
+static SHARED_EPOCH_TICKER: LazyLock<Arc<SharedEpochTicker>> = LazyLock::new(|| {
+  let state = Arc::new(SharedEpochTicker { registry: Mutex::new(EpochTickerRegistry { entries: HashMap::new(), heap: BinaryHeap::new(), next_id: 0, generation: 0 }), notify: Condvar::new() });
+  let worker_state = Arc::clone(&state);
+  let _ = std::thread::Builder::new().name("cordis-wasm-epoch-ticker".to_owned()).spawn(move || {
+    let mut to_tick: Vec<(Engine, Arc<AtomicU64>)> = Vec::new();
+    loop {
+      let (gen_before, earliest) = {
+        let mut guard = lock(&worker_state.registry);
+        let now = Instant::now();
+        while let Some(&Reverse((deadline, _))) = guard.heap.peek() {
+          if deadline > now {
+            break;
+          }
+          let Some(Reverse((_, id))) = guard.heap.pop() else {
+            break;
+          };
+          let upgraded = guard.entries.get(&id).and_then(|entry| entry.engine.upgrade().map(|e| (e, Arc::clone(&entry.tick_epoch), entry.interval)));
+          match upgraded {
+            Some((engine, tick_epoch, interval)) => {
+              to_tick.push((engine, tick_epoch));
+              guard.heap.push(Reverse((now + interval, id)));
             }
-            let Some(Reverse((_, id))) = guard.heap.pop() else {
-              break;
-            };
-            let upgraded = guard.entries.get(&id).and_then(|entry| entry.engine.upgrade().map(|e| (e, Arc::clone(&entry.tick_epoch), entry.interval)));
-            match upgraded {
-              Some((engine, tick_epoch, interval)) => {
-                to_tick.push((engine, tick_epoch));
-                guard.heap.push(Reverse((now + interval, id)));
-              }
-              None => {
-                guard.entries.remove(&id);
-              }
+            None => {
+              guard.entries.remove(&id);
             }
           }
-          let earliest = guard.heap.peek().map(|&Reverse((deadline, _))| deadline);
-          (guard.generation, earliest)
-        };
-        for (engine, tick_epoch) in to_tick.drain(..) {
-          tick_epoch.fetch_add(1, Ordering::Release);
-          engine.increment_epoch();
         }
-        let guard = lock(&worker_state.registry);
-        if guard.generation != gen_before {
-          continue;
-        }
-        match earliest {
-          None => drop(worker_state.notify.wait(guard)),
-          Some(deadline) => {
-            let now = Instant::now();
-            if deadline > now {
-              drop(worker_state.notify.wait_timeout(guard, deadline.saturating_duration_since(now)));
-            }
+        let earliest = guard.heap.peek().map(|&Reverse((deadline, _))| deadline);
+        (guard.generation, earliest)
+      };
+      for (engine, tick_epoch) in to_tick.drain(..) {
+        tick_epoch.fetch_add(1, Ordering::Release);
+        engine.increment_epoch();
+      }
+      let guard = lock(&worker_state.registry);
+      if guard.generation != gen_before {
+        continue;
+      }
+      match earliest {
+        None => drop(worker_state.notify.wait(guard)),
+        Some(deadline) => {
+          let now = Instant::now();
+          if deadline > now {
+            drop(worker_state.notify.wait_timeout(guard, deadline.saturating_duration_since(now)));
           }
         }
       }
-    });
-    state
-  })
-}
+    }
+  });
+  state
+});
 
 fn register_epoch_ticker(engine: &Engine, tick_epoch: Arc<AtomicU64>, interval: Duration) -> Duration {
   let interval = interval.max(Duration::from_millis(1));
-  let ticker = shared_epoch_ticker();
+  let ticker = &*SHARED_EPOCH_TICKER;
   let mut guard = lock(&ticker.registry);
   let id = guard.next_id;
   guard.next_id = guard.next_id.wrapping_add(1);
@@ -2580,16 +2559,14 @@ fn add_selective_wasi_to_linker_async(linker: &mut Linker<WasmStoreState>) -> wa
   use wasmtime_wasi::cli::{WasiCli, WasiCliView};
   use wasmtime_wasi::p2::bindings::{cli, random};
   use wasmtime_wasi::random::{WasiRandom, WasiRandomView};
+  macro_rules! link_wasi {
+    ($ns:ident, $ty:ty, $view:expr; $($iface:ident),+ $(,)?) => {
+      $($ns::$iface::add_to_linker::<WasmStoreState, $ty>(linker, $view)?;)+
+    };
+  }
   wasmtime_wasi::p2::add_to_linker_proxy_interfaces_async(linker)?;
-  random::insecure::add_to_linker::<WasmStoreState, WasiRandom>(linker, WasiRandomView::random)?;
-  random::insecure_seed::add_to_linker::<WasmStoreState, WasiRandom>(linker, WasiRandomView::random)?;
-  cli::environment::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::exit::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::terminal_input::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::terminal_output::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::terminal_stdin::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::terminal_stdout::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
-  cli::terminal_stderr::add_to_linker::<WasmStoreState, WasiCli>(linker, WasiCliView::cli)?;
+  link_wasi!(random, WasiRandom, WasiRandomView::random; insecure, insecure_seed);
+  link_wasi!(cli, WasiCli, WasiCliView::cli; environment, exit, terminal_input, terminal_output, terminal_stdin, terminal_stdout, terminal_stderr);
   Ok(())
 }
 
@@ -2777,6 +2754,15 @@ struct LivePluginInstance {
 impl LivePluginInstance {
   fn arm_epoch_deadline(&mut self) {
     arm_store_epoch_deadline(&mut self.store, &self.tick_epoch, &self.deadline_tick, self.limits.epoch_deadline);
+  }
+
+  fn arm_invocation(&mut self, fuel_budget: Option<u64>, hops: u8) -> wasmtime::Result<u64> {
+    let fuel = fuel_budget.unwrap_or(u64::MAX);
+    self.store.set_fuel(fuel)?;
+    self.arm_epoch_deadline();
+    self.store.data_mut().set_active_event_hops(hops);
+    self.store.data_mut().reset_host_call_budget(fuel_budget);
+    Ok(fuel)
   }
 }
 
@@ -3660,68 +3646,59 @@ impl WasmPluginLoader {
   }
 
   fn prepare_input(&self, input: CompileInput) -> Result<Option<PreparedWasmModule>, WasmHostError> {
-    match input {
+    let (bytes, path, fallback_name, env, manifest, skip_if_digest) = match input {
       CompileInput::Bytes { name, bytes, env, manifest } => {
         let resolved_name = manifest.as_ref().map_or(name, |m| resolve_manifest_plugin_name(m, None));
         self.check_wasm_bytes_len(&resolved_name, &bytes)?;
-        let digest = blake3_hash(&bytes);
-        let (signer, verified_sha256, verified_custom_manifest) = match (manifest.as_ref(), env.as_ref()) {
-          (Some(m), _) => {
-            let (v, sha) = self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || sha256_bytes(&bytes))?;
-            if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-              self.record_ledger_event("wasm.rejected", &resolved_name, v.digest, None);
-              return Err(WasmHostError::UnsignedPluginRejected { plugin_name: resolved_name });
-            }
-            (v.signer_key_id, sha, self.verified_custom_manifest(v.digest, m))
-          }
-          (None, Some(e)) => (self.verify_envelope_sync(&resolved_name, digest, e)?.signer_key_id, None, None),
-          (None, None) => {
-            if self.trust_policy == WasmTrustPolicy::Strict {
-              self.record_ledger_event("wasm.rejected", &resolved_name, digest, None);
-              return Err(WasmHostError::UnsignedPluginRejected { plugin_name: resolved_name });
-            }
-            (None, None, None)
-          }
-        };
-        let sha256 = verified_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
-        Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name: resolved_name, digest, sha256, signer, verified_custom_manifest } }))
+        (bytes, None, resolved_name, env, manifest, None)
       }
       CompileInput::File { path, manifest, skip_if_digest } => {
-        let (path, bytes, digest) = self.read_verified_wasm_file(&path)?;
-        let (name, signer, verified_sha256, verified_custom_manifest) = match manifest.as_ref() {
-          Some(m) => {
-            let (v, sha) = self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || sha256_bytes(&bytes))?;
-            let name = resolve_manifest_plugin_name(m, Some(&path));
-            let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
-              if m.has_policy_overrides() {
-                self.record_ledger_event("wasm.rejected", &name, digest, None);
-                return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-              }
-              let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
-              self.verify_envelope_sync(&name, digest, &env)?.signer_key_id
-            } else {
-              v.signer_key_id
-            };
-            (name, signer, sha, self.verified_custom_manifest(v.digest, m))
-          }
-          None => {
-            let name = default_plugin_name_from_path(&path);
-            let signer = if self.trust_policy == WasmTrustPolicy::Strict {
-              let env = self.load_sidecar_envelope_sync(&path, &name, &bytes, Some(digest))?;
-              self.verify_envelope_sync(&name, digest, &env)?.signer_key_id
-            } else {
-              None
-            };
-            (name, signer, None, None)
-          }
-        };
-        if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
-          return Ok(None);
-        }
-        let sha256 = verified_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
-        Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256, signer, verified_custom_manifest } }))
+        let (resolved_path, bytes, _) = self.read_verified_wasm_file(&path)?;
+        let default_name = default_plugin_name_from_path(&resolved_path);
+        (bytes, Some(resolved_path), default_name, None, manifest, skip_if_digest)
       }
+    };
+    let digest = blake3_hash(&bytes);
+    let (name, signer, verified_sha256, verified_custom_manifest) = match (manifest.as_ref(), env.as_ref()) {
+      (Some(m), _) => {
+        let (v, sha) = self.verify_manifest_integrity(m, &m.name, CustomVerifierInput::Bytes(&bytes), digest, || sha256_bytes(&bytes))?;
+        let name = if path.is_some() { resolve_manifest_plugin_name(m, path.as_deref()) } else { fallback_name };
+        let signer = if self.trust_policy == WasmTrustPolicy::Strict && m.signature.is_none() {
+          if path.is_none() || m.has_policy_overrides() {
+            self.record_ledger_event("wasm.rejected", &name, digest, None);
+            return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
+          }
+          let sidecar = self.load_sidecar_envelope_sync(path.as_deref().expect("file path"), &name, &bytes, Some(digest))?;
+          self.verify_envelope_sync(&name, digest, &sidecar)?.signer_key_id
+        } else {
+          v.signer_key_id
+        };
+        (name, signer, sha, self.verified_custom_manifest(v.digest, m))
+      }
+      (None, Some(e)) => (fallback_name.clone(), self.verify_envelope_sync(&fallback_name, digest, e)?.signer_key_id, None, None),
+      (None, None) => {
+        let signer = if self.trust_policy == WasmTrustPolicy::Strict {
+          match path.as_deref() {
+            Some(p) => {
+              let sidecar = self.load_sidecar_envelope_sync(p, &fallback_name, &bytes, Some(digest))?;
+              self.verify_envelope_sync(&fallback_name, digest, &sidecar)?.signer_key_id
+            }
+            None => {
+              self.record_ledger_event("wasm.rejected", &fallback_name, digest, None);
+              return Err(WasmHostError::UnsignedPluginRejected { plugin_name: fallback_name });
+            }
+          }
+        } else {
+          None
+        };
+        (fallback_name, signer, None, None)
+      }
+    };
+    if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
+      return Ok(None);
     }
+    let sha256 = verified_sha256.unwrap_or_else(|| sha256_bytes(&bytes));
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, sha256, signer, verified_custom_manifest } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
@@ -4031,12 +4008,10 @@ impl WasmPluginLoader {
                 let mut err_out = None;
                 if !live.disposed {
                   live.disposed = true;
-                  if let Err(e) = live.store.set_fuel(live.limits.dispose_fuel.unwrap_or(u64::MAX)) {
+                  live.ignore_pool_abort.store(true, Ordering::Release);
+                  if let Err(e) = live.arm_invocation(live.limits.dispose_fuel, 0) {
                     err_out = Some(contextualize_wasmtime_error(&name, WasmLifecycleStage::Dispose, None, &live.limits, e, None));
                   } else {
-                    live.ignore_pool_abort.store(true, Ordering::Release);
-                    live.arm_epoch_deadline();
-                    live.store.data_mut().reset_host_call_budget(live.limits.dispose_fuel);
                     match run_with_timeout(live.limits.max_call_duration, live.bindings.cordis_plugin_guest().call_dispose(&mut live.store)).await {
                       Ok(Ok(())) => {
                         live.store.data_mut().flush_stdio();
