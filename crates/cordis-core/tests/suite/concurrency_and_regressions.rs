@@ -1890,3 +1890,151 @@ async fn bucket_map_dynamic_service_and_fiber_cache_scaling_stays_linear() {
     assert!(cache_large_ns <= cache_small_ns * 6.0 + 2_000.0, "fiber service cache population per-op regressed quadratically: small={cache_small_ns:.1}ns/op, large={cache_large_ns:.1}ns/op");
   }
 }
+
+#[tokio::test]
+async fn eight_thread_non_root_depth32_lookup_and_mutation_concurrency() {
+  let root = Context::new();
+  let _base = root.provide(Arc::new(AlphaService(1))).unwrap();
+  let _named = root.provide_named("mt-named-svc", Arc::new(100u64)).unwrap();
+
+  let mut leaf = root.clone();
+  for depth in 0..32 {
+    let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("MtDepth{depth}"));
+    if depth == 31 {
+      comp = comp.with_inject([AlphaService::NAME, "mt-named-svc"]);
+    }
+    let f = leaf.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+    leaf = f.ctx();
+  }
+
+  let iso_realm = RealmId::new();
+  let iso_root = root.isolate::<AlphaService>(Some(iso_realm));
+  let _iso_base = iso_root.provide(Arc::new(AlphaService(500))).unwrap();
+  let mut iso_leaf = iso_root.clone();
+  for depth in 0..16 {
+    let mut comp = Component::new(|_| Ok(EffectOutput::None)).with_name(format!("MtIsoDepth{depth}"));
+    if depth == 15 {
+      comp = comp.with_inject([AlphaService::NAME]);
+    }
+    let f = iso_leaf.use_component(comp).unwrap();
+    f.await_active().await.unwrap();
+    iso_leaf = f.ctx();
+  }
+
+  const READERS: usize = 8;
+  const ITERS: usize = 4_000;
+  let bar = Arc::new(Barrier::new(READERS + 1));
+  let stop = Arc::new(AtomicBool::new(false));
+  let mut handles = Vec::with_capacity(READERS);
+  for tid in 0..READERS {
+    let (l, il, b, st) = (leaf.clone(), iso_leaf.clone(), Arc::clone(&bar), Arc::clone(&stop));
+    handles.push(thread::spawn(move || {
+      b.wait();
+      for i in 0..ITERS {
+        let a = l.service::<AlphaService>().unwrap();
+        assert!(a.0 >= 1 && a.0 <= 200);
+        let n = l.service_named::<u64>("mt-named-svc").unwrap();
+        assert_eq!(*n, 100);
+        let ia = il.service::<AlphaService>().unwrap();
+        assert!(ia.0 >= 500 && ia.0 <= 700);
+        if tid == 0 && i % 64 == 0 {
+          assert!(l.service::<BetaService>().is_err());
+        }
+      }
+      while !st.load(Ordering::Acquire) {
+        let _ = l.service::<AlphaService>();
+      }
+    }));
+  }
+
+  bar.wait();
+  for v in 2..=80u32 {
+    root.set_service(Arc::new(AlphaService(v))).unwrap();
+    iso_root.set_service(Arc::new(AlphaService(500 + v))).unwrap();
+  }
+  stop.store(true, Ordering::Release);
+  for h in handles {
+    h.join().unwrap();
+  }
+  assert_eq!(leaf.service::<AlphaService>().unwrap().0, 80);
+  assert_eq!(iso_leaf.service::<AlphaService>().unwrap().0, 580);
+}
+
+#[test]
+fn eight_thread_event_emit_and_listener_churn_concurrency() {
+  let root = Context::new();
+  let child = root.with_child_scope();
+  let sibling = root.with_child_scope();
+
+  let root_hits = Arc::new(AtomicUsize::new(0));
+  let child_hits = Arc::new(AtomicUsize::new(0));
+  let sib_hits = Arc::new(AtomicUsize::new(0));
+  let (rh, ch, sh) = (Arc::clone(&root_hits), Arc::clone(&child_hits), Arc::clone(&sib_hits));
+
+  let _d1 = root
+    .on::<TopicAlpha, _>(
+      move |_| {
+        rh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _d2 = child
+    .on::<TopicAlpha, _>(
+      move |_| {
+        ch.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+  let _d3 = sibling
+    .on::<TopicAlpha, _>(
+      move |_| {
+        sh.fetch_add(1, Ordering::Relaxed);
+        Ok(())
+      },
+      EventOptions::default(),
+    )
+    .unwrap();
+
+  const THREADS: usize = 8;
+  const ITERS: u32 = 5_000;
+  let bar = Arc::new(Barrier::new(THREADS + 1));
+  let done = Arc::new(AtomicBool::new(false));
+  let mut handles = Vec::with_capacity(THREADS);
+  for _ in 0..THREADS {
+    let (c, b) = (child.clone(), Arc::clone(&bar));
+    handles.push(thread::spawn(move || {
+      b.wait();
+      for i in 0..ITERS {
+        c.emit::<TopicAlpha>(&i).unwrap();
+      }
+    }));
+  }
+
+  let (r_mut, b_mut, d_mut) = (root.clone(), Arc::clone(&bar), Arc::clone(&done));
+  let mutator = thread::spawn(move || {
+    b_mut.wait();
+    let mut seq = 0u32;
+    while !d_mut.load(Ordering::Acquire) && seq < 400 {
+      let d = r_mut.on::<TopicAlpha, _>(|_| Ok(()), EventOptions { prepend: seq.is_multiple_of(2), global: false }).unwrap();
+      let _o = r_mut.once::<TopicAlpha, _>(|_| Ok(()), EventOptions::default()).unwrap();
+      d.dispose_sync().unwrap();
+      seq += 1;
+    }
+  });
+
+  for h in handles {
+    h.join().unwrap();
+  }
+  done.store(true, Ordering::Release);
+  mutator.join().unwrap();
+
+  let expected = THREADS * ITERS as usize;
+  assert_eq!(root_hits.load(Ordering::Relaxed), expected);
+  assert_eq!(child_hits.load(Ordering::Relaxed), expected);
+  assert_eq!(sib_hits.load(Ordering::Relaxed), 0);
+}
