@@ -4314,6 +4314,8 @@ pub mod worker {
         max_artifacts: Option<usize>,
         max_source_bytes: Option<usize>,
         max_scoped_per_shard: Option<usize>,
+        max_concurrent_renders: Option<usize>,
+        render_permit_timeout_ms: Option<u64>,
       }
       fn pos<T: PartialEq + From<u8>>(name: &str, val: Option<T>, default: T) -> Result<T, String> {
         match val {
@@ -4332,6 +4334,10 @@ pub mod worker {
       cfg.max_artifacts = pos("max_artifacts", d.max_artifacts, cfg.max_artifacts)?;
       cfg.max_source_bytes = pos("max_source_bytes", d.max_source_bytes, cfg.max_source_bytes)?;
       cfg.max_scoped_per_shard = pos("max_scoped_per_shard", d.max_scoped_per_shard, cfg.max_scoped_per_shard)?;
+      cfg.max_concurrent_renders = pos("max_concurrent_renders", d.max_concurrent_renders, cfg.max_concurrent_renders)?;
+      if let Some(ms) = d.render_permit_timeout_ms {
+        cfg.render_permit_timeout = std::time::Duration::from_millis(ms);
+      }
       Ok(cfg)
     }
 
@@ -5791,6 +5797,8 @@ pub mod decl_support {
             ("max_artifacts", F::U1, false, "Maximum compiled templates retained in cache"),
             ("max_source_bytes", F::U1, false, "Maximum template source file size in bytes"),
             ("max_scoped_per_shard", F::U1, false, "Maximum scoped compiled templates per cache shard"),
+            ("max_concurrent_renders", F::U1, false, "Maximum concurrent template renders"),
+            ("render_permit_timeout_ms", F::U0, false, "Maximum wait time in milliseconds for a render permit (0 fails fast)"),
           ],
           &[],
         )

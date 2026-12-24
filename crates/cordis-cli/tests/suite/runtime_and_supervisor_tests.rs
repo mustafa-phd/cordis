@@ -171,8 +171,7 @@ mod runtime_and_dev {
   }
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy() {
+  crate::common::mt_test!(native_runtime_wires_trust_keys_unsigned_policy_and_hmr_policy, async {
     let dir = TempDir::new("trust-policy");
     let cfg_path = dir.path().join("cordis.yml");
     let wasm_path = dir.path().join("hello.wasm");
@@ -232,15 +231,13 @@ mod runtime_and_dev {
     // 2. --allow-unsigned-wasm permits unsigned .wasm via runtime loader.
     let mut unsigned_cfg = base_worker_config(cfg_path);
     unsigned_cfg.allow_unsigned_wasm = true;
-    let svc2 = build_logger(&unsigned_cfg).unwrap();
-    let rt2 = NativeRuntime::boot_with_env(&unsigned_cfg, &svc2.logger("cordis"), Some(&penv)).await.expect("boot unsigned runtime");
+    let rt2 = crate::common::boot_runtime_with_env(&unsigned_cfg, &penv).await;
     assert_eq!(rt2.wasm_loader().trust_policy(), WasmTrustPolicy::AllowUnsigned);
     assert!(rt2.wasm_loader().compile(cordis_package_wasm::WasmSource::File(std::path::PathBuf::from(&wasm_path)), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).is_ok());
     rt2.shutdown().await;
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_wires_cli_wasm_plugins_manifests_and_inject() {
+  crate::common::mt_test!(native_runtime_wires_cli_wasm_plugins_manifests_and_inject, async {
     let dir = TempDir::new("cli-wasm");
     let cfg_path = dir.path().join("cordis.yml");
     let wasm_path = dir.path().join("cli_plug.wasm");
@@ -272,10 +269,9 @@ mod runtime_and_dev {
     bad.allow_unsigned_wasm = true;
     bad.wasm_plugins = vec![dir.path().join("bad.so").to_string_lossy().into_owned()];
     assert!(NativeRuntime::boot_with_env(&bad, &svc.logger("cordis"), Some(&penv)).await.is_err());
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_watch_reloads_config_and_env_files() {
+  crate::common::mt_test!(native_runtime_watch_reloads_config_and_env_files, async {
     let dir = TempDir::new("watch-env");
     let cfg_path = dir.path().join("cordis.yml");
     let env_path = dir.path().join(".env");
@@ -335,11 +331,10 @@ mod runtime_and_dev {
     assert!(yml_reloaded, "expected cordis.yml change to reload config");
 
     rt.shutdown().await;
-  }
+  });
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle() {
+  crate::common::mt_test!(run_dev_reports_initial_build_failures_and_manages_hmr_server_lifecycle, async {
     let dir = TempDir::new("run-dev");
     let cfg_path = dir.path().join("cordis.yml");
     let penv = BTreeMap::new();
@@ -444,10 +439,9 @@ mod runtime_and_dev {
     assert!(tokio::net::TcpStream::connect(("127.0.0.1", port)).await.is_err(), "port must not be bound when --no-hmr is set");
     let _ = tx2.send(());
     assert_eq!(handle2.await.unwrap().expect("clean no-hmr shutdown"), 0);
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_watch_reloads_std_env_with_update_removal_and_rollback() {
+  crate::common::mt_test!(native_runtime_watch_reloads_std_env_with_update_removal_and_rollback, async {
     let dir = TempDir::new("watch-std-env");
     let cfg_path = dir.path().join("cordis.yml");
     let env_path = dir.path().join(".env");
@@ -510,10 +504,9 @@ mod runtime_and_dev {
     assert!(recovered, "expected watcher to recover and reload valid .env after rollback");
 
     rt.shutdown().await;
-  }
+  });
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_watch_confines_env_watchers_to_config_dir() {
+  crate::common::mt_test!(native_runtime_watch_confines_env_watchers_to_config_dir, async {
     let parent = TempDir::new("watch-confine");
     let config_dir = parent.path().join("app");
     let outside_dir = parent.path().join("outside");
@@ -567,7 +560,7 @@ mod runtime_and_dev {
     assert!(log_content.contains("skipping .env watcher candidate"), "expected logger.warn for skipped escaping candidates, got:\n{log_content}");
 
     rt.shutdown().await;
-  }
+  });
 
   #[test]
   fn watch_debouncer_enforces_max_wait_and_max_pending_overflow() {
@@ -613,8 +606,7 @@ mod runtime_and_dev {
     assert_eq!(deb.pending_len(), 0);
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_env_watcher_reloads_under_continuous_writes() {
+  crate::common::mt_test!(native_runtime_env_watcher_reloads_under_continuous_writes, async {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -668,11 +660,10 @@ mod runtime_and_dev {
     assert!(converged, "expected final .env value v_final after writes stop");
 
     rt.shutdown().await;
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_rebuilds_under_continuous_source_writes() {
+  crate::common::mt_test!(run_dev_rebuilds_under_continuous_source_writes, async {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -771,11 +762,10 @@ mod runtime_and_dev {
     let _ = shutdown_tx.send(());
     let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
     assert_eq!(exit_code, 0);
-  }
+  });
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors() {
+  crate::common::mt_test!(run_dev_wires_css_prebuilt_wasm_template_reload_and_broadcasts_compile_errors, async {
     use cordis_cli::builder::hmr::HMR_EVENTS_ROUTE;
 
     let wasm_v1 = build_static_plugin_wasm(b"v1", &[]);
@@ -833,7 +823,7 @@ mod runtime_and_dev {
       build: BuildRunOptions::default(),
       plugins: Vec::new(),
       skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+      env: crate::common::no_env_opts(),
       debounce_ms: 40,
       hmr_port: port,
       hmr_port_explicit: true,
@@ -909,7 +899,7 @@ mod runtime_and_dev {
     // 5. Template edit emits full-reload when template feature is enabled.
     #[cfg(feature = "template")]
     {
-      std::fs::write(dir.path().join("page.cordis"), "<h1>Updated</h1>\n").unwrap();
+      dir.write_file("page.cordis", "<h1>Updated</h1>\n");
       let _ = wait_for_sse("event: full-reload").await;
     }
 
@@ -929,7 +919,7 @@ mod runtime_and_dev {
     let _ = shutdown_tx.send(());
     let exit_code = dev_handle.await.unwrap().expect("clean dev shutdown");
     assert_eq!(exit_code, 0);
-  }
+  });
 
   #[cfg(unix)]
   fn build_config_logging_plugin_wasm() -> Vec<u8> {
@@ -1021,8 +1011,7 @@ mod runtime_and_dev {
     }
   }
 
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn native_runtime_live_env_reflects_edits_deletions_and_process_env_shadowing() {
+  crate::common::mt_test!(native_runtime_live_env_reflects_edits_deletions_and_process_env_shadowing, async {
     let dir = TempDir::new("live-env-reader");
     let cfg_path = dir.path().join("cordis.yml");
     let env_path = dir.path().join(".env");
@@ -1068,11 +1057,10 @@ mod runtime_and_dev {
     assert_eq!(std_env.env.get("SHADOWED_KEY"), Some("from-os"));
 
     rt.shutdown().await;
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cli_run_in_process_watch_reloads_dotenv_edits_deletions_and_preserves_process_env() {
+  crate::common::mt_test!(cli_run_in_process_watch_reloads_dotenv_edits_deletions_and_preserves_process_env, async {
     let dir = TempDir::new("cli-inproc-watch-env");
     let cfg_path = dir.path().join("cordis.yml");
     let env_path = dir.path().join(".env");
@@ -1104,11 +1092,10 @@ mod runtime_and_dev {
     let _ = wait_for_file_contains(&log_path, "DYNAMIC=v2|REMOVABLE=unset|SHADOWED=from-os", Duration::from_secs(8)).await;
 
     stop_child_gracefully(&mut child).await;
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn cli_dev_reloads_dotenv_for_runtime_and_debounced_plugin_rebuilds() {
+  crate::common::mt_test!(cli_dev_reloads_dotenv_for_runtime_and_debounced_plugin_rebuilds, async {
     let dir = TempDir::new("cli-dev-watch-env");
     let cfg_path = dir.path().join("cordis.yml");
     let env_path = dir.path().join(".env");
@@ -1163,11 +1150,10 @@ mod runtime_and_dev {
     let _ = wait_for_file_contains(&build_log, "DYNAMIC=v2|REMOVABLE=|SHADOWED=from-os", Duration::from_secs(8)).await;
 
     stop_child_gracefully(&mut child).await;
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_supports_plugin_filter_rejects_unknown_ids_and_skip_build() {
+  crate::common::mt_test!(run_dev_supports_plugin_filter_rejects_unknown_ids_and_skip_build, async {
     let dir = TempDir::new("dev-plugin-skip-build");
     let cfg_path = dir.path().join("cordis.yml");
     let src_a = dir.path().join("plug-a");
@@ -1201,17 +1187,7 @@ mod runtime_and_dev {
     let penv = BTreeMap::new();
 
     // 1. Unknown --plugin ID fails fast before NativeRuntime boots with cordis build diagnostics.
-    let unknown_opts = DevOptions {
-      config: base_worker_config(cfg_path.clone()),
-      build: BuildRunOptions::default(),
-      plugins: vec!["missing-plug".into()],
-      skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-      debounce_ms: 40,
-      hmr_port: 0,
-      hmr_port_explicit: false,
-      no_hmr: true,
-    };
+    let unknown_opts = crate::common::dev_opts(base_worker_config(cfg_path.clone()), vec!["missing-plug".into()]);
     let err = run_dev_with_shutdown(unknown_opts, &penv, std::future::pending::<()>()).await.expect_err("unknown --plugin must fail fast");
     let err_msg = err.to_string();
     assert!(err_msg.contains("unknown plugin `missing-plug`"), "unexpected error: {err_msg}");
@@ -1219,17 +1195,7 @@ mod runtime_and_dev {
     assert!(!out_a.exists() && !out_b.exists(), "no plugin should build when --plugin is unknown");
 
     // 2. Empty --plugin ID fails fast before NativeRuntime boots.
-    let empty_opts = DevOptions {
-      config: base_worker_config(cfg_path.clone()),
-      build: BuildRunOptions::default(),
-      plugins: vec!["  ".into()],
-      skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-      debounce_ms: 40,
-      hmr_port: 0,
-      hmr_port_explicit: false,
-      no_hmr: true,
-    };
+    let empty_opts = crate::common::dev_opts(base_worker_config(cfg_path.clone()), vec!["  ".into()]);
     let empty_err = run_dev_with_shutdown(empty_opts, &penv, std::future::pending::<()>()).await.expect_err("empty --plugin must fail fast");
     assert!(empty_err.to_string().contains("cannot be empty"), "unexpected error: {empty_err}");
 
@@ -1238,17 +1204,7 @@ mod runtime_and_dev {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
     let mut filtered_cfg = base_worker_config(cfg_path.clone());
     filtered_cfg.allow_unsigned_wasm = true;
-    let filtered_opts = DevOptions {
-      config: filtered_cfg,
-      build: BuildRunOptions::default(),
-      plugins: vec!["alpha".into()],
-      skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-      debounce_ms: 40,
-      hmr_port: 0,
-      hmr_port_explicit: false,
-      no_hmr: true,
-    };
+    let filtered_opts = crate::common::dev_opts(filtered_cfg, vec!["alpha".into()]);
     let penv_c = penv.clone();
     let handle = tokio::spawn(async move {
       run_dev_with_shutdown(filtered_opts, &penv_c, async move {
@@ -1281,7 +1237,7 @@ mod runtime_and_dev {
       build: BuildRunOptions::default(),
       plugins: Vec::new(),
       skip_build: true,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+      env: crate::common::no_env_opts(),
       debounce_ms: 40,
       hmr_port: 0,
       hmr_port_explicit: false,
@@ -1303,7 +1259,7 @@ mod runtime_and_dev {
 
     let _ = shutdown_tx2.send(());
     assert_eq!(handle2.await.unwrap().expect("clean skip-build dev shutdown"), 0);
-  }
+  });
 
   #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
   async fn env_reload_replaces_std_env_atomically_without_empty_lookup_gap() {
@@ -1364,8 +1320,7 @@ mod runtime_and_dev {
   }
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins() {
+  crate::common::mt_test!(run_dev_guards_ephemeral_keygen_and_rejects_unsigned_unselected_plugins, async {
     use cordis_integrity::MlDsa65Keypair;
     use cordis_package_wasm::{encode_wasm_envelope, sign_wasm_artifact};
 
@@ -1402,17 +1357,7 @@ mod runtime_and_dev {
     let mut unsigned_cfg = base_worker_config(cfg_path.clone());
     unsigned_cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
     unsigned_cfg.allow_unsigned_wasm = false;
-    let unsigned_opts = DevOptions {
-      config: unsigned_cfg,
-      build: BuildRunOptions::default(),
-      plugins: vec!["alpha".into()],
-      skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-      debounce_ms: 40,
-      hmr_port: 0,
-      hmr_port_explicit: false,
-      no_hmr: true,
-    };
+    let unsigned_opts = crate::common::dev_opts(unsigned_cfg, vec!["alpha".into()]);
     let err = run_dev_with_shutdown(unsigned_opts, &penv, std::future::pending::<()>()).await.expect_err("unsigned unselected plugin must fail with actionable error");
     let msg = err.to_string();
     assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
@@ -1431,17 +1376,7 @@ mod runtime_and_dev {
     trusted_cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
-    let trusted_opts = DevOptions {
-      config: trusted_cfg,
-      build: BuildRunOptions::default(),
-      plugins: vec!["alpha".into()],
-      skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
-      debounce_ms: 40,
-      hmr_port: 0,
-      hmr_port_explicit: false,
-      no_hmr: true,
-    };
+    let trusted_opts = crate::common::dev_opts(trusted_cfg, vec!["alpha".into()]);
     let penv_c = penv.clone();
     let handle = tokio::spawn(async move {
       run_dev_with_shutdown(trusted_opts, &penv_c, async move {
@@ -1466,7 +1401,7 @@ mod runtime_and_dev {
       build: BuildRunOptions::default(),
       plugins: Vec::new(),
       skip_build: true,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+      env: crate::common::no_env_opts(),
       debounce_ms: 40,
       hmr_port: 0,
       hmr_port_explicit: false,
@@ -1474,7 +1409,52 @@ mod runtime_and_dev {
     };
     let skip_err = run_dev_with_shutdown(skip_opts, &penv, std::future::pending::<()>()).await.expect_err("skip-build without signature for a.wasm must fail strict boot");
     assert!(!sig_a.exists(), "skip-build must not sign a.wasm: {skip_err}");
-  }
+  });
+
+  #[cfg(unix)]
+  crate::common::mt_test!(run_dev_rejects_oversized_unselected_wasm_signature_sidecar, async {
+    use cordis_integrity::MlDsa65Keypair;
+    use cordis_package_wasm::{decode_wasm_envelope, encode_wasm_envelope, sign_wasm_artifact, wasm_signature_sidecar_path};
+
+    const MAX_SIG_BYTES: usize = 256 * 1024;
+    const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+    let wasm_bytes = build_static_plugin_wasm(b"v1", b"ev");
+    let proj = crate::common::TestProject::new("dev-oversized-sig").with_dir("plug-a").with_dir("plug-b").with_wasm("stub.wasm", &wasm_bytes).with_wasm("b.wasm", &wasm_bytes);
+    let stub_wasm = proj.path().join("stub.wasm");
+    let out_a = proj.path().join("a.wasm");
+    let out_b = proj.path().join("b.wasm");
+    let cp_a = format!("cp '{}' '{}'", stub_wasm.display(), out_a.display());
+    let cp_b = format!("cp '{}' '{}'", stub_wasm.display(), out_b.display());
+    proj.write_config(format!(
+      "- id: alpha\n  name: \"./a.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n- id: beta\n  name: \"./b.wasm\"\n  source: \"{}\"\n  build:\n    - \"sh\"\n    - \"-c\"\n    - \"{}\"\n",
+      proj.path().join("plug-a").display(),
+      cp_a,
+      proj.path().join("plug-b").display(),
+      cp_b,
+    ));
+
+    let kp = MlDsa65Keypair::generate().unwrap();
+    let pk_path = proj.write_file("beta.ml-dsa-65.pk", kp.public_key().to_bytes());
+    let oversized_name = "x".repeat(MAX_SIG_BYTES + 1024);
+    let env_b = sign_wasm_artifact(kp.secret_key(), &wasm_bytes, Some(oversized_name), None).unwrap();
+    let sig_bytes = encode_wasm_envelope(&env_b).unwrap();
+    assert!(
+      sig_bytes.len() > MAX_SIG_BYTES && sig_bytes.len() < MAX_MANIFEST_BYTES,
+      "encoded signature must sit between MAX_SIGNATURE_FILE_BYTES and MAX_MANIFEST_FILE_BYTES, got {}",
+      sig_bytes.len()
+    );
+    assert!(decode_wasm_envelope(&sig_bytes).is_ok(), "oversized envelope must itself be a valid ML-DSA-65 envelope");
+    std::fs::write(wasm_signature_sidecar_path(&out_b), &sig_bytes).unwrap();
+
+    let mut cfg = proj.worker_config();
+    cfg.allow_unsigned_wasm = false;
+    cfg.trust_keys = vec![pk_path.to_string_lossy().into_owned()];
+    let opts = proj.dev_opts(cfg, vec!["alpha".into()]);
+    let err = run_dev_with_shutdown(opts, &BTreeMap::new(), std::future::pending::<()>()).await.expect_err("oversized unselected .wasm.sig (> MAX_SIGNATURE_FILE_BYTES) must be rejected fail-closed");
+    let msg = err.to_string();
+    assert!(msg.contains("beta"), "error must name unselected plugin: {msg}");
+  });
 
   #[cfg(unix)]
   #[tokio::test]
@@ -1512,7 +1492,7 @@ mod runtime_and_dev {
       build: BuildRunOptions::default(),
       plugins: Vec::new(),
       skip_build: false,
-      env: EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() },
+      env: crate::common::no_env_opts(),
       debounce_ms: 30,
       hmr_port: port,
       hmr_port_explicit: false,
@@ -1574,8 +1554,7 @@ mod runtime_and_dev {
     let mut cfg = base_worker_config(cfg_path);
     cfg.base_url = Some(dir.path().to_string_lossy().into_owned());
     cfg.env_allow = vec!["ALLOWED_KEY".into()];
-    let svc = build_logger(&cfg).expect("logger");
-    let rt = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&BTreeMap::new())).await.expect("boot runtime");
+    let rt = crate::common::boot_runtime(&cfg).await;
     let policy = rt.wasm_loader().capability_ceiling();
     assert!(policy.is_per_plugin(), "CLI runtime must use per-plugin capability ceilings");
     let default_caps = rt.wasm_loader().capabilities();
@@ -1746,7 +1725,7 @@ mod supervisor_heartbeat_signal {
     tag: &str, daemon: DaemonConfig, ledger_out: Option<PathBuf>,
   ) -> (TempDir, UnixStream, tokio::task::JoinHandle<Result<i32, cordis_cli::runtime::worker::supervisor::ipc::IpcError>>) {
     let dir = TempDir::new(tag);
-    std::fs::write(dir.path().join("cordis.yml"), "[]\n").expect("write cordis.yml");
+    dir.write_file("cordis.yml", "[]\n");
     let sock_path = dir.path().join("worker.sock");
     let listener = bind_unix_listener(&sock_path).expect("bind socket");
     let config = WorkerConfig {
@@ -1885,9 +1864,8 @@ mod supervisor_heartbeat_signal {
   #[cfg(feature = "builder")]
   #[tokio::test]
   async fn supervised_worker_sends_exit_ipc_on_sigterm_and_supervisor_cleans_sock_dir_on_sigterm() {
-    let dir = TempDir::new("sigterm-e2e");
-    let cfg_path = dir.path().join("cordis.yml");
-    std::fs::write(&cfg_path, "[]\n").expect("write cordis.yml");
+    let dir = crate::common::TestProject::new("sigterm-e2e").with_empty_config();
+    let cfg_path = dir.cfg_path().to_path_buf();
 
     // 1. Spawn real `cordis --worker-ipc <sock>` and send SIGTERM directly to the worker.
     let sock_path = dir.path().join("direct-worker.sock");
@@ -2246,8 +2224,7 @@ mod consolidation {
   }
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds() {
+  crate::common::mt_test!(hmr_cookie_auth_enforces_4096_byte_and_64_pair_dos_bounds, async {
     use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 
@@ -2285,11 +2262,10 @@ mod consolidation {
     let many_cookie = pairs.join("; ");
     let resp_many = client.send("GET", HMR_EVENTS_ROUTE, &[("host", "127.0.0.1:3000"), ("cookie", &many_cookie)], &[]).await;
     assert_eq!(resp_many.status, 401);
-  }
+  });
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn hmr_reload_enforces_path_count_and_path_length_caps() {
+  crate::common::mt_test!(hmr_reload_enforces_path_count_and_path_length_caps, async {
     use cordis_cli::builder::hmr::{HMR_RELOAD_ROUTE, HmrHttpControl, HmrReloadRequest, MAX_HMR_RELOAD_PATH_LEN, MAX_HMR_RELOAD_PATHS, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
 
@@ -2310,11 +2286,10 @@ mod consolidation {
     let body_long = postcard::to_allocvec(&HmrReloadRequest { paths: vec![long_path] }).expect("encode postcard");
     let resp_long = client.send("POST", HMR_RELOAD_ROUTE, &[("host", "127.0.0.1:3000"), ("authorization", &auth), ("content-type", "application/x-postcard")], &body_long).await;
     assert_eq!(resp_long.status, 400, "expected 400 for path > MAX_HMR_RELOAD_PATH_LEN, got {}", resp_long.status);
-  }
+  });
 
   #[cfg(feature = "hmr")]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn hmr_server_handle_serves_client_js_and_events_over_loopback() {
+  crate::common::mt_test!(hmr_server_handle_serves_client_js_and_events_over_loopback, async {
     use cordis_cli::builder::hmr::{HMR_CLIENT_ROUTE, HMR_EVENTS_ROUTE, HMR_SESSION_COOKIE_NAME, HmrHttpControl, HmrServerHandle, WasmHmr};
     use cordis_package_wasm::{WasmPluginLoader, WasmResourceProfile};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2349,7 +2324,7 @@ mod consolidation {
     drop(sse);
 
     handle.shutdown().await;
-  }
+  });
 
   #[cfg(feature = "runtime")]
   #[test]
@@ -2520,7 +2495,7 @@ mod consolidation {
     #[test]
     fn diagnostics_rejects_oversized_and_non_regular_files() {
       let dir = TempDir::new("diag");
-      let env_opts = EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() };
+      let env_opts = crate::common::no_env_opts();
       let penv = BTreeMap::new();
 
       // 1. Directory as config file
@@ -2681,7 +2656,7 @@ mod consolidation {
     #[tokio::test]
     async fn unix_fifos_are_rejected_without_blocking_across_all_loaders() {
       let dir = TempDir::new("fifo");
-      let env_opts = EnvLoadOptions { no_env: true, ..EnvLoadOptions::default() };
+      let env_opts = crate::common::no_env_opts();
       let penv = BTreeMap::new();
 
       let fifo_cfg = dir.path().join("cordis.yml");
@@ -2746,8 +2721,7 @@ mod consolidation {
       assert_eq!(sem, "svc.config.opt_31");
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn o1_manifest_matching_in_worker_and_cli_option_dispatch() {
+    crate::common::mt_test!(o1_manifest_matching_in_worker_and_cli_option_dispatch, async {
       // 1. CLI command & alias lookup + long/short/clustered option dispatch
       assert_eq!(find_command("run").unwrap().name, "run");
       assert_eq!(find_command("start").unwrap().name, "run");
@@ -2768,9 +2742,8 @@ mod consolidation {
       assert!(bad.to_string().contains("did you mean `--json`?"), "got: {bad}");
 
       // 2. Worker manifest matching by stem (O(1) HashMap) when plugin count exceeds manifest count
-      let dir = TempDir::new("worker-man");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "[]\n").unwrap();
+      let dir = crate::common::TestProject::new("worker-man").with_empty_config();
+      let cfg_path = dir.cfg_path().to_path_buf();
 
       let man_alpha = WasmPluginManifest::new("alpha");
       let man_alpha_path = dir.path().join("alpha.manifest.json");
@@ -2789,7 +2762,7 @@ mod consolidation {
       let penv = BTreeMap::new();
       let rt = NativeRuntime::boot_with_env(&wcfg, &svc.logger("test"), Some(&penv)).await.expect("boot runtime with manifest");
       rt.shutdown().await;
-    }
+    });
   }
 
   mod atomic_keys_ipc_template {

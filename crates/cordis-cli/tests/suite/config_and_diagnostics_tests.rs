@@ -479,11 +479,10 @@ mod config_formats_and_overlay {
 
     #[test]
     fn config_prefixed_env_binding_origins_diff_and_redaction() {
-      let dir = TempDir::new("prefixed-env");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 3000\n    api_token: base-token\n").unwrap();
-      std::fs::write(dir.path().join(".env"), "CORDIS__SRV__API_TOKEN=super-secret-from-dotenv\n").unwrap();
-      std::fs::write(dir.path().join(".env.production"), "CORDIS__SRV__PORT=9443\n").unwrap();
+      let dir = crate::common::TestProject::new("prefixed-env").with_config("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    host: 127.0.0.1\n    port: 3000\n    api_token: base-token\n");
+      let cfg_path = dir.cfg_path().to_path_buf();
+      dir.write_file(".env", "CORDIS__SRV__API_TOKEN=super-secret-from-dotenv\n");
+      dir.write_file(".env.production", "CORDIS__SRV__PORT=9443\n");
 
       let mut penv = BTreeMap::new();
       penv.insert("CORDIS__SRV__PORT".into(), "8080".into());
@@ -538,9 +537,8 @@ mod config_formats_and_overlay {
 
     #[test]
     fn config_cli_overrides_origins_redaction_check_and_doctor() {
-      let dir = TempDir::new("cli-overrides");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "server:\n  host: 127.0.0.1\n  port: 3000\napi_token: base-secret\n").unwrap();
+      let dir = crate::common::TestProject::new("cli-overrides").with_config("server:\n  host: 127.0.0.1\n  port: 3000\napi_token: base-secret\n");
+      let cfg_path = dir.cfg_path().to_path_buf();
 
       let mut opts = base_config_opts(&cfg_path);
       opts.origins = true;
@@ -582,8 +580,7 @@ mod config_formats_and_overlay {
       assert!(doc_rep.checks.iter().any(|c| c.name == "config" && c.status == CheckStatus::Pass));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn worker_applies_prefixed_env_hot_reload_and_cli_config_overrides() {
+    crate::common::mt_test!(worker_applies_prefixed_env_hot_reload_and_cli_config_overrides, async {
       let dir = TempDir::new("worker-overrides");
       let cfg_path = dir.path().join("cordis.yml");
       let env_path = dir.path().join(".env");
@@ -640,7 +637,7 @@ mod config_formats_and_overlay {
       let no_pfx_tree = tree_json(&rt2);
       assert!(no_pfx_tree.contains("base-mode"), "expected base-mode when env_prefix is None: {no_pfx_tree}");
       rt2.shutdown().await;
-    }
+    });
 
     #[cfg(feature = "builder")]
     #[test]
@@ -736,8 +733,7 @@ mod config_formats_and_overlay {
       }
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch_and_reject_native_libs() {
+    crate::common::mt_test!(runtime_cli_overrides_beat_prefixed_env_preserve_literals_survive_watch_and_reject_native_libs, async {
       let dir = TempDir::new("cli-ovr-stage");
       let cfg_path = dir.path().join("cordis.yml");
       let env_path = dir.path().join(".env");
@@ -791,10 +787,9 @@ mod config_formats_and_overlay {
       cfg.config_overrides = vec![("env_svc.name".into(), "evil.so".into())];
       let err = NativeRuntime::boot_with_env(&cfg, &svc.logger("cordis"), Some(&penv)).await.err().expect("native .so via --config must be rejected at boot");
       assert!(err.to_string().contains("NATIVE_MODULE_REJECTED") || err.to_string().contains("forbidden"), "unexpected error: {err}");
-    }
+    });
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn env_load_errors_propagate_on_boot_info_and_reject_blank_entries() {
+    crate::common::mt_test!(env_load_errors_propagate_on_boot_info_and_reject_blank_entries, async {
       use std::sync::Arc;
 
       use cordis_cli::cli::env::loader::resolve_cli_env_files;
@@ -810,9 +805,8 @@ mod config_formats_and_overlay {
         }
       }
 
-      let dir = TempDir::new("env-err-prop");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "[]\n").unwrap();
+      let dir = crate::common::TestProject::new("env-err-prop").with_empty_config();
+      let cfg_path = dir.cfg_path().to_path_buf();
 
       // 1. Blank env file entries rejected in both resolvers.
       for bad in [vec![".env".into(), String::new()], vec!["   ".into()], vec![String::new(), ".env".into()]] {
@@ -862,7 +856,7 @@ mod config_formats_and_overlay {
       .await;
       assert!(logged, "expected watcher to log .env reload error to {}", log_path.display());
       rt.shutdown().await;
-    }
+    });
   }
 }
 
@@ -1757,8 +1751,7 @@ mod include {
       group.dispose().await;
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers() {
+    crate::common::mt_test!(group_concurrent_dispose_during_unlocked_spawn_disposes_late_fibers, async {
       use cordis_core::{Fiber, FiberSnapshot};
       use std::sync::Barrier;
       use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1817,10 +1810,9 @@ mod include {
       let fiber = late_fiber.lock().unwrap().clone().expect("late fiber handle captured");
       assert_eq!(fiber.snapshot(), FiberSnapshot::Disposed, "late-arriving spawned fiber must be disposed instead of leaked");
       assert_eq!(disposed_count.load(Ordering::SeqCst), setup_count.load(Ordering::SeqCst), "every setup that ran must have executed its disposer");
-    }
+    });
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_decl_fiber_disposal_during_prev_teardown_skips_restart() {
+    crate::common::mt_test!(spawn_decl_fiber_disposal_during_prev_teardown_skips_restart, async {
       use std::sync::atomic::{AtomicUsize, Ordering};
       use tokio::sync::Notify;
 
@@ -1882,10 +1874,9 @@ mod include {
 
       assert_eq!(setup_count.load(Ordering::SeqCst), 1, "on_update must not start a replacement child after controller disposal");
       assert_eq!(disposed_count.load(Ordering::SeqCst), 1, "original child disposer must have run once");
-    }
+    });
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn spawn_decl_fiber_disposal_during_start_inner_disposes_late_child() {
+    crate::common::mt_test!(spawn_decl_fiber_disposal_during_start_inner_disposes_late_child, async {
       use cordis_core::{Fiber, FiberSnapshot};
       use std::sync::atomic::{AtomicUsize, Ordering};
       use tokio::sync::Notify;
@@ -1959,7 +1950,7 @@ mod include {
       assert_eq!(late_fiber.snapshot(), FiberSnapshot::Disposed, "late-started child fiber must be disposed instead of leaked");
       assert_eq!(setup_count.load(Ordering::SeqCst), 2, "both initial and late child ran setup");
       assert_eq!(disposed_count.load(Ordering::SeqCst), 2, "both initial and late child must be disposed (zero leaks)");
-    }
+    });
   }
 }
 
@@ -1990,13 +1981,12 @@ mod diagnostics {
     let penv = BTreeMap::new();
 
     // 1. Mode overlays + env interpolation + redaction/reveal
-    let dir = TempDir::new("overlays-env");
-    let cfg = dir.path().join("cordis.yml");
-    std::fs::write(&cfg, "host: 127.0.0.1\nport: 3000\napi_token: ${API_TOKEN}\nmode_label: ${APP_LABEL}\n").unwrap();
-    std::fs::write(dir.path().join("cordis.production.yml"), "host: 0.0.0.0\nport: 8080\n").unwrap();
-    std::fs::write(dir.path().join("cordis.production.local.yml"), "port: 9090\n").unwrap();
-    std::fs::write(dir.path().join(".env"), "API_TOKEN=super-secret-value\nAPP_LABEL=from-base-env\n").unwrap();
-    std::fs::write(dir.path().join(".env.production"), "APP_LABEL=from-prod-env\n").unwrap();
+    let dir = crate::common::TestProject::new("overlays-env").with_config("host: 127.0.0.1\nport: 3000\napi_token: ${API_TOKEN}\nmode_label: ${APP_LABEL}\n");
+    let cfg = dir.cfg_path().to_path_buf();
+    dir.write_file("cordis.production.yml", "host: 0.0.0.0\nport: 8080\n");
+    dir.write_file("cordis.production.local.yml", "port: 9090\n");
+    dir.write_file(".env", "API_TOKEN=super-secret-value\nAPP_LABEL=from-base-env\n");
+    dir.write_file(".env.production", "APP_LABEL=from-prod-env\n");
 
     let mut opts = base_config_opts(&cfg);
     opts.env.mode = Some("production".into());
@@ -2354,6 +2344,13 @@ mod diagnostics {
     }
     let (tmpl_schema, _, _) = builtin_config_schema(Some("@cordisjs/template")).unwrap();
     assert!(tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(1))])).is_ok() && tmpl_schema.validate(&obj(vec![("max_fuel", ConfigValue::Int(0))])).is_err());
+    assert!(
+      tmpl_schema.validate(&obj(vec![("max_concurrent_renders", ConfigValue::Int(1)), ("render_permit_timeout_ms", ConfigValue::Int(0))])).is_ok()
+        && tmpl_schema.validate(&obj(vec![("max_concurrent_renders", ConfigValue::Int(0))])).is_err()
+        && tmpl_schema.validate(&obj(vec![("render_permit_timeout_ms", ConfigValue::Int(-1))])).is_err()
+    );
+    let tmpl_json: serde_json::Value = serde_json::from_str(&export_schema_type_json_schema(tmpl_schema, Some("@cordisjs/template"), Some("template")).unwrap()).unwrap();
+    assert!(tmpl_json["properties"]["max_concurrent_renders"].is_object() && tmpl_json["properties"]["render_permit_timeout_ms"].is_object());
     let (root_schema, _, _) = builtin_config_schema(None).unwrap();
     assert!(
       root_schema
@@ -2389,13 +2386,10 @@ mod diagnostics {
   mod feature_diagnostics {
     use std::collections::BTreeMap;
 
-    use cordis_cli::EnvLoadOptions;
     use cordis_cli::cli::InfoOptions;
     use cordis_cli::runtime::config::{BUILTIN_SERVICE_FEATURES, builtin_service_feature, compiled_features};
     use cordis_cli::runtime::diagnostics::{CheckStatus, check_yaml_content, collect_info, run_doctor_with_env};
     use cordis_cli::{format_info, format_report_json};
-
-    use crate::common::TempDir;
 
     #[test]
     fn feature_table_info_doctor_and_check_diagnostics() {
@@ -2413,10 +2407,9 @@ mod diagnostics {
       }
       assert!(builtin_service_feature("@cordisjs/env").is_none() && builtin_service_feature("unknown-plugin").is_none());
 
-      let dir = TempDir::new("feat-info-doctor");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "[]\n").unwrap();
-      let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+      let dir = crate::common::TestProject::new("feat-info-doctor").with_empty_config();
+      let cfg_path = dir.cfg_path().to_path_buf();
+      let env_opts = crate::common::no_env_opts();
       let info = collect_info(&InfoOptions { config_path: cfg_path.to_string_lossy().into_owned(), log_level: None, env: env_opts.clone(), config_overrides: Vec::new(), json: false, graph: None });
       let expected = compiled_features();
       assert!(info.features == expected && info.features.iter().any(|f| f == "runtime"));
@@ -2454,9 +2447,8 @@ mod diagnostics {
       let rep = check_yaml_content("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n", "cordis.yml", "development");
       assert!(!rep.is_ok() && rep.diagnostics.iter().any(|d| d.kind == "feature_disabled" && d.message.contains("--features server")));
 
-      let dir = TempDir::new("slim-check");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n").unwrap();
+      let dir = crate::common::TestProject::new("slim-check").with_config("- id: srv\n  name: \"@cordisjs/server\"\n  config:\n    port: 8080\n");
+      let cfg_path = dir.cfg_path().to_path_buf();
       #[cfg(feature = "builder")]
       {
         let out = std::process::Command::new(env!("CARGO_BIN_EXE_cordis")).args(["check", "--no-env", cfg_path.to_str().unwrap()]).output().unwrap();
@@ -2473,9 +2465,8 @@ mod diagnostics {
       use cordis_cli::builder::run_dev_with_shutdown;
       use cordis_cli::{CliAction, WorkerConfig, parse_args};
 
-      let dir = TempDir::new("slim-dev-hmr");
-      let cfg_path = dir.path().join("cordis.yml");
-      std::fs::write(&cfg_path, "[]\n").unwrap();
+      let dir = crate::common::TestProject::new("slim-dev-hmr").with_empty_config();
+      let cfg_path = dir.cfg_path().to_path_buf();
       let CliAction::Dev(dev_opts) = parse_args(&["dev".into(), cfg_path.to_string_lossy().into_owned(), "--no-env".into(), "--hmr-port".into(), "9000".into()], WorkerConfig::default()).unwrap()
       else {
         panic!("expected Dev")
@@ -2559,8 +2550,7 @@ mod diagnostics {
       assert_eq!(verify_store("valid.ts", &valid).unwrap().signer_key_id, Some(key_id));
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn native_runtime_persists_unified_ledger_verify_tampering_and_keygen_boundaries() {
+    crate::common::mt_test!(native_runtime_persists_unified_ledger_verify_tampering_and_keygen_boundaries, async {
       let dir = TempDir::new("ledger-e2e");
       let (cfg_path, wasm_path, ledger_path) = (dir.path().join("cordis.yml"), dir.path().join("hello.wasm"), dir.path().join("nested/runtime.ledger.postcard"));
       std::fs::write(&wasm_path, build_static_plugin_wasm(b"ok", b"ev")).unwrap();
@@ -2667,10 +2657,9 @@ mod diagnostics {
       std::fs::write(&bad_env_path, &bad_env).unwrap();
       assert!(load_secret_key(&bad_env_path).unwrap_err().contains("unsupported secret key version 99"));
       assert!(load_secret_key_async(&bad_env_path).await.unwrap_err().contains("unsupported secret key version 99"));
-    }
+    });
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn env_watcher_ignores_nested_env_files_and_directory_events() {
+    crate::common::mt_test!(env_watcher_ignores_nested_env_files_and_directory_events, async {
       use cordis_cli::runtime::worker::matches_env_watch_path;
       use std::collections::HashSet;
       use std::sync::Arc;
@@ -2743,12 +2732,11 @@ mod diagnostics {
       assert!(reloaded, "expected direct-child .env edit to trigger reload, got: {}", tree_json(&rt));
       assert!(reload_hits.load(Ordering::SeqCst) >= 1);
       rt.shutdown().await;
-    }
+    });
 
     #[cfg(feature = "server")]
     #[test]
     fn config_de_decodes_pascal_case_enum_variants_and_deduplicates_mixed_case_overlays() {
-      use cordis_cli::runtime::config::EnvLoadOptions;
       use cordis_cli::runtime::include::resolve_config_sync;
       use cordis_cli::runtime::worker::builtin_registry::validate_builtin_service_config;
 
@@ -2768,7 +2756,7 @@ mod diagnostics {
       // Overlay overrides camelCase base keys with snake_case equivalents and a PascalCase enum variant.
       std::fs::write(&local_path, concat!("- id: srv\n", "  name: \"@cordisjs/server\"\n", "  config:\n", "    max_connections: 128\n", "    body_limit:\n", "      Bytes: 8192\n",)).unwrap();
 
-      let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+      let env_opts = crate::common::no_env_opts();
       let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
       let resolved = resolve_config_sync(&cfg_path, &env_res, None, &[]).expect("resolve base + mixed-case overlay");
       let srv_cfg = resolved.value.as_array().unwrap()[0].get("config").unwrap();

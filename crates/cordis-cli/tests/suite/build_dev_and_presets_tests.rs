@@ -37,8 +37,7 @@ mod build_dev_doctor_presets {
   }
 
   #[cfg(all(unix, feature = "hmr"))]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn run_dev_ephemeral_signing_boots_strict_without_flags() {
+  crate::common::mt_test!(run_dev_ephemeral_signing_boots_strict_without_flags, async {
     use cordis_cli::builder::run_dev_with_shutdown;
     use cordis_cli::cli::DevOptions;
 
@@ -75,7 +74,7 @@ mod build_dev_doctor_presets {
     assert!(cordis_package_wasm::wasm_signature_sidecar_path(&out_wasm).is_file());
     let _ = shutdown_tx.send(());
     assert_eq!(handle.await.unwrap().expect("clean dev shutdown"), 0);
-  }
+  });
 
   #[test]
   fn doctor_graph_verify_toolchain_cli_banners_and_security_boundaries() {
@@ -90,7 +89,7 @@ mod build_dev_doctor_presets {
     assert!(strict.has_failures() && pcheck.status == CheckStatus::Fail && pcheck.message.contains("--trust-key") && pcheck.message.contains("--allow-unsigned-wasm"));
     assert!(!run_doctor_with_env_and_overrides(&cfg_path, &EnvLoadOptions::default(), &BTreeMap::new(), &[], &[], true, dir.path(), &[]).has_failures());
 
-    std::fs::write(dir.path().join("cordis.production.yml"), "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n  - id: p-prod\n    name: ./unsigned.wasm\n").unwrap();
+    dir.write_file("cordis.production.yml", "plugins:\n  - id: p-unsigned\n    name: ./unsigned.wasm\n  - id: p-prod\n    name: ./unsigned.wasm\n");
     let graph = build_dependency_graph_with_env_and_overrides(&cfg_path, &EnvLoadOptions { mode: Some("production".into()), ..Default::default() }, &BTreeMap::new(), &[]).unwrap();
     assert!(graph.nodes.contains(&"p-prod".to_string()) && graph.nodes.iter().filter(|n| n.as_str() == "p-unsigned").count() == 1);
 
@@ -209,7 +208,7 @@ mod build_dev_doctor_presets {
       std::fs::write(d.join("Cargo.toml"), format!("{hdr}[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[dependencies]\n{deps}")).unwrap();
     };
     let ws = TempDir::new("standalone-sdk-gate");
-    std::fs::write(ws.path().join("Cargo.toml"), "[workspace]\nmembers = [\"crates/cordis-package-sdk\", \"crates/other\"]\n").unwrap();
+    ws.write_file("Cargo.toml", "[workspace]\nmembers = [\"crates/cordis-package-sdk\", \"crates/other\"]\n");
     mk_crate(&ws.path().join("crates/cordis-package-sdk"), "cordis-package-sdk", false, "");
     mk_crate(&ws.path().join("crates/other"), "other-crate", false, "");
     let plug = ws.path().join("examples/my-plug");
@@ -248,8 +247,7 @@ mod build_dev_doctor_presets {
   }
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn build_overlays_overrides_filter_json_orchestration_and_error_capture() {
+  crate::common::mt_test!(build_overlays_overrides_filter_json_orchestration_and_error_capture, async {
     use std::process::Command;
     use std::sync::Arc;
 
@@ -263,7 +261,7 @@ mod build_dev_doctor_presets {
     std::fs::create_dir_all(&src_dir).unwrap();
     std::fs::write(&stub, VALID_COMPONENT_WASM).unwrap();
     std::fs::write(&cfg_path, "plugins: []\n").unwrap();
-    std::fs::write(dir.path().join(".env.production"), "OUT_WASM=prod_out.wasm\n").unwrap();
+    dir.write_file(".env.production", "OUT_WASM=prod_out.wasm\n");
     std::fs::write(
       dir.path().join("cordis.production.yml"),
       format!(
@@ -326,7 +324,7 @@ mod build_dev_doctor_presets {
         &BuildOptions {
           path: over_cfg.to_string_lossy().into(),
           build: BuildRunOptions::default(),
-          env: EnvLoadOptions { no_env: true, ..Default::default() },
+          env: crate::common::no_env_opts(),
           config_overrides: vec![("builds.0.output".into(), "./overridden.wasm".into())],
           plugins: vec![],
           json: false,
@@ -428,20 +426,17 @@ mod build_dev_doctor_presets {
         assert!(err.contains(n), "{id}: missing {n} in {err}");
       }
     }
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn build_signing_identity_resolution_omitted_id_sidecar_precedence_and_rename_rejection() {
+  crate::common::mt_test!(build_signing_identity_resolution_omitted_id_sidecar_precedence_and_rename_rejection, async {
     use std::sync::Arc;
 
     use cordis_cli::builder::build_single_plugin_with_signing;
     use cordis_cli::runtime::include::{ComponentMap, Include, IncludeConfig};
     use cordis_core::Context;
-    use cordis_fs::{Fs, FsProvider, LocalFs};
     use cordis_integrity::{MlDsa65Keypair, TrustStore};
     use cordis_package_wasm::{WasmHostError, WasmPluginLoader, WasmPluginManifest, WasmTrustPolicy};
-    use url::Url;
 
     let dir = TempDir::new("build-sign-identity");
     let (src_dir, stub_wasm, out_wasm) = (dir.path().join("plug-src"), dir.path().join("stub.wasm"), dir.path().join("my_plug.wasm"));
@@ -462,9 +457,8 @@ mod build_dev_doctor_presets {
 
     strict_loader.compile(cordis_package_wasm::WasmSource::File(out_wasm.clone()), cordis_package_wasm::CompileOptions::default()).await.map(|o| o.unwrap()).unwrap();
 
-    std::fs::write(dir.path().join("cordis.yml"), "- name: \"./my_plug.wasm\"\n").unwrap();
-    let fs = Fs::with_base_url(Url::from_directory_path(dir.path()).unwrap()).unwrap();
-    let _mount = fs.mount("file:///", Arc::new(LocalFs::new()) as Arc<dyn FsProvider>).unwrap();
+    dir.write_file("cordis.yml", "- name: \"./my_plug.wasm\"\n");
+    let (fs, _mount) = dir.local_fs();
     let inc = Include::start_with_wasm_loader(Context::new(), fs, IncludeConfig { path: "cordis.yml".into(), ..Default::default() }, ComponentMap::new(), strict_loader.clone()).await.unwrap();
     inc.settle().await.unwrap();
     inc.dispose().await.unwrap();
@@ -491,11 +485,10 @@ mod build_dev_doctor_presets {
         .map(|o| o.unwrap())
         .unwrap();
     }
-  }
+  });
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn dev_reloads_cordis_yml_build_specs_without_restart() {
+  crate::common::mt_test!(dev_reloads_cordis_yml_build_specs_without_restart, async {
     use cordis_cli::builder::run_dev_with_ready_and_shutdown_and_cli_env_and_output;
     use cordis_cli::cli::{CliOutputOptions, DevOptions};
     use std::time::Duration;
@@ -503,12 +496,12 @@ mod build_dev_doctor_presets {
     let dir = TempDir::new("dev-reload-specs");
     let stub = dir.path().join("stub.wasm");
     std::fs::write(&stub, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
-    std::fs::create_dir_all(dir.path().join("plug-a")).unwrap();
-    std::fs::create_dir_all(dir.path().join("plug-b")).unwrap();
+    dir.create_dir("plug-a");
+    dir.create_dir("plug-b");
     let (out_a, out_b, cfg_path) = (dir.path().join("dist/a.wasm"), dir.path().join("dist/b.wasm"), dir.path().join("cordis.yml"));
     std::fs::write(&cfg_path, format!("- id: dyn-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
 
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
     let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
     let (tx, rx) = tokio::sync::oneshot::channel::<()>();
@@ -558,7 +551,7 @@ mod build_dev_doctor_presets {
     let _ = tx.send(());
     assert_eq!(dev_task.await.unwrap().expect("dev run ok"), 0);
     assert!(built, "expected reloaded build {}", out_b.display());
-  }
+  });
 
   #[test]
   fn dev_shortcuts_parsing_formatting_and_tty_gating() {
@@ -598,8 +591,7 @@ mod build_dev_doctor_presets {
   }
 
   #[cfg(unix)]
-  #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-  async fn dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_falls_back_to_shutdown() {
+  crate::common::mt_test!(dev_shortcut_dispatch_rebuilds_and_quits_and_non_tty_falls_back_to_shutdown, async {
     use cordis_cli::builder::{DevShortcut, run_dev_with_shortcuts_and_output, run_dev_with_shutdown_and_cli_env_and_output};
     use cordis_cli::cli::{CliOutputOptions, DevOptions};
     use std::time::Duration;
@@ -607,11 +599,11 @@ mod build_dev_doctor_presets {
     let dir = TempDir::new("dev-shortcuts-dispatch");
     let stub = dir.path().join("stub.wasm");
     std::fs::write(&stub, crate::common::build_static_plugin_wasm(b"ok", b"ev")).unwrap();
-    std::fs::create_dir_all(dir.path().join("plug-a")).unwrap();
+    dir.create_dir("plug-a");
     let (out_a, cfg_path) = (dir.path().join("dist/a.wasm"), dir.path().join("cordis.yml"));
     std::fs::write(&cfg_path, format!("- id: sc-a\n  name: ./dist/a.wasm\n  source: plug-a\n  build: [sh, -c, \"mkdir -p dist && cp '{}' '{}'\"]\n", stub.display(), out_a.display())).unwrap();
 
-    let env_opts = EnvLoadOptions { no_env: true, ..Default::default() };
+    let env_opts = crate::common::no_env_opts();
     let env_res = cordis_cli::cli::env::loader::load_cli_env_for_config_with_process_env(&cfg_path.to_string_lossy(), &env_opts, &BTreeMap::new()).unwrap();
     let make_opts = || DevOptions {
       config: WorkerConfig { path: cfg_path.to_string_lossy().into_owned(), base_url: Some(dir.path().to_string_lossy().into_owned()), allow_unsigned_wasm: true, watch: true, ..Default::default() },
@@ -622,7 +614,7 @@ mod build_dev_doctor_presets {
       hmr_port: 0,
       hmr_port_explicit: false,
       no_hmr: true,
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: crate::common::no_env_opts(),
     };
 
     let wait_file = |p: std::path::PathBuf| async move {
@@ -673,7 +665,7 @@ mod build_dev_doctor_presets {
     let _ = sh_tx.send(());
     let code2 = tokio::time::timeout(Duration::from_secs(5), non_tty_task).await.expect("non-TTY dev must exit on shutdown").unwrap().expect("non-TTY dev run ok");
     assert_eq!(code2, 0);
-  }
+  });
 }
 
 mod preset_and_guest_decoder {
@@ -886,7 +878,7 @@ print("OK")
   #endif
   #endif
   "#;
-    std::fs::write(tmp.path().join("plugin.h"), stub_h).unwrap();
+    tmp.write_file("plugin.h", stub_h);
 
     let make_driver = |svc: &str| {
       format!(
@@ -1165,7 +1157,7 @@ print("OK")
         let stale_dt = dt.join("wasm32-wasip2/release");
         std::fs::create_dir_all(&stale_dt).unwrap();
         std::fs::write(stale_dt.join(wasm_name), VALID_COMPONENT_WASM_A).unwrap();
-        std::fs::write(dir.path().join(".env"), format!("CARGO_TARGET_DIR={}\n", dt.display())).unwrap();
+        dir.write_file(".env", format!("CARGO_TARGET_DIR={}\n", dt.display()));
       }
 
       let stub = dir.path().join("fresh_stub.wasm");
@@ -1560,7 +1552,6 @@ print("OK")
     use cordis_cli::builder::run_build_with_shutdown_and_cli_env_and_output;
     use cordis_cli::cli::env::loader::load_cli_env_for_config;
     use cordis_cli::cli::{BuildOptions, CliOutputOptions};
-    use cordis_cli::runtime::config::EnvLoadOptions;
     use cordis_cli::runtime::decl_support::build_types::BuildRunOptions;
 
     let dir = TempDir::new("build-watch-shutdown");
@@ -1585,7 +1576,7 @@ print("OK")
     let opts = BuildOptions {
       path: cfg_path.to_string_lossy().into(),
       build: BuildRunOptions::default(),
-      env: EnvLoadOptions { no_env: true, ..Default::default() },
+      env: crate::common::no_env_opts(),
       config_overrides: vec![],
       plugins: vec![],
       json: false,
