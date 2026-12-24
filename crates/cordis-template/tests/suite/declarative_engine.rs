@@ -1829,3 +1829,73 @@ fn stop_keyword_matching_is_linear_and_enforces_exact_boundaries() {
     assert!(matches!(TemplateCompiler::new().compile(bad), Err(TemplateError::Parse { .. })), "expected Parse error for `{bad}`");
   }
 }
+
+#[tokio::test]
+async fn rejects_raw_html_directive_inside_all_html_attributes_and_preserves_text_context() {
+  // 1. Every HTML attribute category (quoted, unquoted, URL, srcset, event-handler, srcdoc) and
+  //    nested `{#if}` / `{:else if}` / `{:else}` / `{#each}` blocks inside attributes must reject `{@html ...}`.
+  let attr_cases = [
+    ("double-quoted regular attr", "line1\n<div title=\"{@html val}\"></div>", "{@html"),
+    ("single-quoted regular attr", "line1\n<div title='{@html val}'></div>", "{@html"),
+    ("quoted attr with leading whitespace", "line1\n<div title=\"{  @html val }\"></div>", "{  @html"),
+    ("quoted attr mixed static+raw", "line1\n<div title=\"pre-{@html val}-post\"></div>", "{@html"),
+    ("unquoted regular attr", "line1\n<div title={@html val}></div>", "{@html"),
+    ("unquoted regular attr mixed", "line1\n<div data-x=pre{@html val}></div>", "{@html"),
+    ("quoted href url attr", "line1\n<a href=\"{@html url}\">link</a>", "{@html"),
+    ("unquoted href url attr", "line1\n<a href={@html url}>link</a>", "{@html"),
+    ("quoted src url attr", "line1\n<img src=\"{@html url}\" />", "{@html"),
+    ("quoted action url attr", "line1\n<form action=\"{@html url}\"></form>", "{@html"),
+    ("quoted xlink:href url attr", "line1\n<a xlink:href=\"{@html url}\">x</a>", "{@html"),
+    ("quoted srcset attr", "line1\n<img srcset=\"{@html ss} 1x\" />", "{@html"),
+    ("unquoted srcset attr", "line1\n<img srcset={@html ss} />", "{@html"),
+    ("quoted onclick event attr", "line1\n<button onclick=\"{@html cb}\">go</button>", "{@html"),
+    ("unquoted onmouseover event attr", "line1\n<div onmouseover={@html cb}></div>", "{@html"),
+    ("quoted srcdoc attr", "line1\n<iframe srcdoc=\"{@html doc}\"></iframe>", "{@html"),
+    ("unquoted srcdoc attr", "line1\n<iframe srcdoc={@html doc}></iframe>", "{@html"),
+    ("nested #if inside quoted attr", "line1\n<div title=\"{#if ok}{@html val}{/if}\"></div>", "{@html"),
+    ("nested :else if inside quoted attr", "line1\n<div title=\"{#if a}x{:else if b}{@html val}{/if}\"></div>", "{@html"),
+    ("nested :else inside quoted attr", "line1\n<div title=\"{#if ok}x{:else}{@html val}{/if}\"></div>", "{@html"),
+    ("nested #each inside quoted attr", "line1\n<div title=\"{#each xs as x}{@html x}{/each}\"></div>", "{@html"),
+    ("nested #each :else inside quoted attr", "line1\n<div title=\"{#each xs as x}{x}{:else}{@html val}{/each}\"></div>", "{@html"),
+    ("nested #if inside unquoted attr", "line1\n<div title={#if ok}{@html val}{/if}></div>", "{@html"),
+    ("nested #if inside url attr", "line1\n<a href=\"{#if ok}{@html url}{/if}\">link</a>", "{@html"),
+    ("nested #each inside srcset attr", "line1\n<img srcset=\"{#each xs as x}{@html x} 1x{/each}\" />", "{@html"),
+    ("nested #if inside onclick attr", "line1\n<button onclick=\"{#if ok}{@html cb}{/if}\">go</button>", "{@html"),
+    ("nested #if inside srcdoc attr", "line1\n<iframe srcdoc=\"{#if ok}{@html doc}{/if}\"></iframe>", "{@html"),
+    ("attr inside start-tag #if block", "line1\n<div {#if ok}title=\"{@html val}\"{/if}></div>", "{@html"),
+    ("attr inside start-tag #each block", "line1\n<div {#each xs as x}data-x=\"{@html x}\"{/each}></div>", "{@html"),
+  ];
+
+  let line2_start = "line1\n".len();
+  for (label, src, marker) in attr_cases {
+    let expected_off = src.find(marker).expect("marker in test case") + 1;
+    let expected_col = expected_off - line2_start + 1;
+    let err = TemplateCompiler::new().compile(src).unwrap_err();
+    match err {
+      TemplateError::Parse { message, span } => {
+        assert_eq!(span.line, 2, "{label}: expected line 2, got {span:?} ({message})");
+        assert_eq!(span.column, expected_col, "{label}: expected column {expected_col}, got {span:?} ({message})");
+        assert_eq!(span.offset, expected_off, "{label}: unexpected offset in {span:?}");
+        assert!(message.contains("{@html ...}") && message.contains("{expr}"), "{label}: expected actionable error message, got `{message}`");
+      }
+      other => panic!("{label}: expected TemplateError::Parse, got {other:?}"),
+    }
+  }
+
+  // 2. Literal escaped braces `{{@html ...}}` in attributes remain valid static text.
+  let escaped_braces = compile("<div title=\"{{@html val}}\"></div>");
+  assert_eq!(render_all_modes(&escaped_braces, &HashMap::new(), &RenderContext::new()).await, "<div title=\"{@html val}\"></div>");
+
+  // 3. Regression: `{@html ...}` continues to compile and render raw HTML unchanged in `EscapeContext::Text`
+  //    (top-level, element body, and inside `{#if}` / `{#each}` blocks in text content).
+  let text_src = "{@html lead}<section>{#if show}{@html body}{/if}<ul>{#each items as item}<li>{@html item}</li>{/each}</ul></section>";
+  let text_tpl = compile(text_src);
+  let p = props([
+    ("lead", TemplateValue::from("<em>hi</em>")),
+    ("show", TemplateValue::Bool(true)),
+    ("body", TemplateValue::from("<p data-x=\"1\">raw &amp; ok</p>")),
+    ("items", TemplateValue::List(vec![TemplateValue::from("<b>a</b>"), TemplateValue::from("<i>b</i>")])),
+  ]);
+  let rendered = render_all_modes(&text_tpl, &p, &RenderContext::new()).await;
+  assert_eq!(rendered, "<em>hi</em><section><p data-x=\"1\">raw &amp; ok</p><ul><li><b>a</b></li><li><i>b</i></li></ul></section>");
+}
