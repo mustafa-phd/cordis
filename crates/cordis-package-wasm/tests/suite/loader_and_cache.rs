@@ -8,7 +8,7 @@ use cordis_package_wasm::manifest::WasmPluginManifest;
 use cordis_package_wasm::signature::{TrustStore, WasmTrustPolicy, encode_wasm_envelope, sign_wasm_artifact};
 use cordis_package_wasm::{WasmLogLevel, WasmLogSink, WasmPluginObserver, WasmRpcService, WasmTrapKind};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::Notify;
@@ -1219,8 +1219,11 @@ async fn pooled_call_timeout_during_permit_wait_and_shared_deadline_across_acqui
           rf.notified().await;
         }
         1 => {
+          let wait = rs.notified();
+          tokio::pin!(wait);
+          wait.as_mut().enable();
           es.notify_one();
-          rs.notified().await;
+          wait.await;
         }
         _ => {}
       }
@@ -1293,7 +1296,7 @@ async fn pooled_call_timeout_during_permit_wait_and_shared_deadline_across_acqui
   assert!(matches!(b_err.trap_kind(), Some(WasmTrapKind::CallTimedOut { timeout: t }) if *t == timeout), "unexpected error: {b_err:?}");
   assert_eq!(observer.invocation_count(), invocations_before + 1, "observer must record timed-out invocation");
 
-  release_second.notify_waiters();
+  release_second.notify_one();
   fiber.dispose().await.unwrap();
 }
 
@@ -1301,17 +1304,15 @@ async fn pooled_call_timeout_during_permit_wait_and_shared_deadline_across_acqui
 async fn pooled_call_disposal_cancels_contended_permit_wait_and_inflight_call() {
   let ctx = Context::new();
   let entered = Arc::new(Notify::new());
-  let gate_released = Arc::new(AtomicBool::new(false));
-  let never = Arc::new(Notify::new());
+  let (release_tx, release_rx) = tokio::sync::watch::channel(false);
 
-  let (en, gr, nv) = (Arc::clone(&entered), Arc::clone(&gate_released), Arc::clone(&never));
+  let en = Arc::clone(&entered);
   let gate = Arc::new(WasmRpcService::new("gate", move |_method, _payload| {
-    let (en, gr, nv) = (Arc::clone(&en), Arc::clone(&gr), Arc::clone(&nv));
+    let en = Arc::clone(&en);
+    let mut rx = release_rx.clone();
     Box::pin(async move {
       en.notify_one();
-      if !gr.load(Ordering::Acquire) {
-        nv.notified().await;
-      }
+      let _ = rx.wait_for(|&released| released).await;
       Ok(Vec::new())
     })
   }));
@@ -1358,8 +1359,7 @@ async fn pooled_call_disposal_cancels_contended_permit_wait_and_inflight_call() 
   let post_dispose_err = handle.call_service_bytes("svc", "after", b"").await.expect_err("post-dispose call must fail");
   assert!(post_dispose_err.to_string().contains("disposed"), "unexpected post-dispose error: {post_dispose_err}");
 
-  gate_released.store(true, Ordering::Release);
-  never.notify_waiters();
+  let _ = release_tx.send(true);
 }
 
 #[tokio::test]

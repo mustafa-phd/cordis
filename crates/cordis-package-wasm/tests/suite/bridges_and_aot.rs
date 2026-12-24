@@ -812,3 +812,32 @@ async fn outbound_http_stream_read_enforces_cumulative_download_byte_cap() {
 
   server_task.abort();
 }
+
+#[cfg(feature = "bridge-builder")]
+#[test]
+fn preset_compiler_allowlist_is_rust_only_and_auto_watch_matches_custom_build_sources() {
+  use cordis_package_wasm::bridges::build_types::PluginToolchain;
+  use cordis_package_wasm::bridges::builder::{is_allowed_preset_compiler, matches_source_watch_path_with_filters};
+  use std::collections::HashSet;
+
+  assert!(is_allowed_preset_compiler("cargo"));
+  for removed in ["tinygo", "wit-bindgen-go", "componentize-py", "wit-bindgen", "clang", "clang++", "jco", "tsc", "sh", "node"] {
+    assert!(!is_allowed_preset_compiler(removed), "dead/non-Rust compiler {removed:?} must not be allowed as a preset compiler");
+  }
+
+  let empty_ignore = HashSet::new();
+  // Rust preset matches Rust/Cargo/WIT files and skips unrelated language sources unless configured via extra_ext.
+  assert!(matches_source_watch_path_with_filters("src/lib.rs", PluginToolchain::Rust, &[], &empty_ignore, None));
+  assert!(matches_source_watch_path_with_filters("Cargo.toml", PluginToolchain::Rust, &[], &empty_ignore, None));
+  assert!(matches_source_watch_path_with_filters("wit/plugin.wit", PluginToolchain::Rust, &[], &empty_ignore, None));
+  assert!(!matches_source_watch_path_with_filters("main.go", PluginToolchain::Rust, &[], &empty_ignore, None));
+  assert!(!matches_source_watch_path_with_filters("plugin.py", PluginToolchain::Rust, &[], &empty_ignore, None));
+
+  // Custom build_cmd (PluginToolchain::Auto) matches common source files across languages while still ignoring build dirs and .wasm artifacts.
+  for src in ["src/lib.rs", "Cargo.toml", "main.go", "go.mod", "app.py", "pyproject.toml", "src/plugin.c", "src/plugin.h", "src/index.ts", "src/main.zig", "Makefile", "wit/plugin.wit"] {
+    assert!(matches_source_watch_path_with_filters(src, PluginToolchain::Auto, &[], &empty_ignore, None), "Auto watch filter must match custom build source {src:?}");
+  }
+  for ignored in ["target/debug/lib.rs", "node_modules/pkg/index.js", "dist/plugin.wasm", "plugin.wasm", "build/out.c"] {
+    assert!(!matches_source_watch_path_with_filters(ignored, PluginToolchain::Auto, &[], &empty_ignore, None), "Auto watch filter must skip ignored/artifact path {ignored:?}");
+  }
+}
