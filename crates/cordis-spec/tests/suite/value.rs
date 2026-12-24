@@ -446,3 +446,105 @@ fn human_readable_serializer_omits_none_field_metadata() {
     assert_eq!(decode_strict::<Wrap>(&wb).unwrap(), w);
   }
 }
+
+#[test]
+fn concurrent_and_panic_safe_serde_depth_enforcement() {
+  // Concurrent threads serializing/deserializing at depth 128 (ok) and 129 (err) must never race or leak depth.
+  let handles: Vec<_> = (0..8)
+    .map(|_| {
+      std::thread::spawn(|| {
+        let mut v_ok = ConfigValue::Null;
+        for _ in 0..128 {
+          v_ok = ConfigValue::Array(vec![v_ok]);
+        }
+        let ok_bytes = postcard::to_allocvec(&v_ok).unwrap();
+        assert!(decode_strict::<ConfigValue>(&ok_bytes).is_ok());
+        let v_deep = ConfigValue::Array(vec![v_ok]);
+        assert_eq!(postcard::to_allocvec(&v_deep), Err(postcard::Error::SerdeSerCustom));
+      })
+    })
+    .collect();
+  for h in handles {
+    h.join().unwrap();
+  }
+
+  // Panicking mid-serialization must unwind DepthGuard cleanly so subsequent depth-128 serialization succeeds.
+  struct PanicSer;
+  impl serde::Serializer for PanicSer {
+    type Ok = SerNode;
+    type Error = TestDeErr;
+    type SerializeSeq = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeTuple = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeTupleStruct = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeTupleVariant = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeMap = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeStruct = serde::ser::Impossible<SerNode, TestDeErr>;
+    type SerializeStructVariant = serde::ser::Impossible<SerNode, TestDeErr>;
+    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, TestDeErr> {
+      panic!("intentional panic inside guarded serialize");
+    }
+    fn serialize_newtype_variant<T: ?Sized + Serialize>(self, _: &'static str, _: u32, _: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
+      value.serialize(self)
+    }
+    ser_prim! {
+      serialize_bool(_v: bool) => SerNode::Null; serialize_i8(_v: i8) => SerNode::Null; serialize_i16(_v: i16) => SerNode::Null; serialize_i32(_v: i32) => SerNode::Null; serialize_i64(_v: i64) => SerNode::Null;
+      serialize_u8(_v: u8) => SerNode::Null; serialize_u16(_v: u16) => SerNode::Null; serialize_u32(_v: u32) => SerNode::Null; serialize_u64(_v: u64) => SerNode::Null;
+      serialize_f32(_v: f32) => SerNode::Null; serialize_f64(_v: f64) => SerNode::Null; serialize_char(_v: char) => SerNode::Null; serialize_str(_v: &str) => SerNode::Null;
+      serialize_none() => SerNode::Null; serialize_unit() => SerNode::Null; serialize_unit_struct(_n: &'static str) => SerNode::Null;
+    }
+    fn serialize_some<T: ?Sized + Serialize>(self, value: &T) -> Result<SerNode, TestDeErr> {
+      value.serialize(self)
+    }
+    fn serialize_newtype_struct<T: ?Sized + Serialize>(self, _: &'static str, value: &T) -> Result<SerNode, TestDeErr> {
+      value.serialize(self)
+    }
+    fn serialize_unit_variant(self, _: &'static str, _: u32, _: &'static str) -> Result<SerNode, TestDeErr> {
+      Ok(SerNode::Null)
+    }
+    ser_err! {
+      serialize_bytes(_: &[u8]) -> SerNode => "bytes";
+      serialize_tuple(_: usize) -> Self::SerializeTuple => "tuple";
+      serialize_tuple_struct(_: &'static str, _: usize) -> Self::SerializeTupleStruct => "tuple_struct";
+      serialize_tuple_variant(_: &'static str, _: u32, _: &'static str, _: usize) -> Self::SerializeTupleVariant => "tuple_variant";
+      serialize_map(_: Option<usize>) -> Self::SerializeMap => "map";
+      serialize_struct(_: &'static str, _: usize) -> Self::SerializeStruct => "struct";
+      serialize_struct_variant(_: &'static str, _: u32, _: &'static str, _: usize) -> Self::SerializeStructVariant => "struct_variant";
+    }
+  }
+
+  let nested = ConfigValue::Array(vec![ConfigValue::Array(vec![ConfigValue::Null])]);
+  assert!(std::panic::catch_unwind(|| nested.serialize(PanicSer)).is_err());
+
+  let mut v_ok = ConfigValue::Null;
+  for _ in 0..128 {
+    v_ok = ConfigValue::Array(vec![v_ok]);
+  }
+  assert!(postcard::to_allocvec(&v_ok).is_ok());
+}
+
+#[test]
+fn config_object_key_index_large_churn_and_backward_shift() {
+  let mut obj = ConfigObject::new();
+  let mut expected = Vec::new();
+  for i in 0..128_i64 {
+    let k = format!("key_{i:03}");
+    obj.insert(k.clone(), ConfigValue::Int(i));
+    expected.push((k, ConfigValue::Int(i)));
+  }
+  // Remove every third key while staying above index threshold, exercising backward-shift deletion and swap_remove.
+  for i in (0..128).step_by(3) {
+    let k = format!("key_{i:03}");
+    let idx = expected.iter().position(|(ek, _)| ek == &k).unwrap();
+    let exp = expected.swap_remove(idx).1;
+    assert_eq!(obj.remove(&k), Some(exp));
+    assert_eq!(obj.get(&k), None);
+  }
+  assert_object_matches(&obj, &expected);
+  // Re-insert removed keys and overwrite remaining keys.
+  for i in (0..128_i64).step_by(3) {
+    let k = format!("key_{i:03}");
+    obj.insert(k.clone(), ConfigValue::Int(i + 1000));
+    expected.push((k, ConfigValue::Int(i + 1000)));
+  }
+  assert_object_matches(&obj, &expected);
+}

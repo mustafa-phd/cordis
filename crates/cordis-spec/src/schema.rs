@@ -1,7 +1,7 @@
 pub use crate::eval::SchemaError;
 use crate::value::{ConfigObject, ConfigValue, de_guarded, de_guarded_seq, ser_guarded};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 #[doc(hidden)]
 pub const MAX_SCHEMA_DEPTH: usize = 128;
@@ -148,6 +148,12 @@ impl SchemaType {
     pub fn one_of(values: impl IntoIterator<Item = impl Into<String>>) -> Self { Self::String { min_len: None, max_len: None, one_of: Some(values.into_iter().map(Into::into).collect()) } }
     pub fn optional(self) -> Self { Self::Optional { inner: Box::new(self) } }
     pub fn union(variants: impl Into<Vec<SchemaType>>) -> Self { Self::Union { variants: variants.into() } }
+    pub fn extend(mut self, extra: impl IntoIterator<Item = (impl Into<String>, Field)>) -> Self { if let Self::Object { fields, .. } = &mut self { fields.extend(extra.into_iter().map(|(k, f)| (k.into(), f))); } self }
+    pub fn merge(mut self, other: Self) -> Self { if let (Self::Object { fields, strict }, Self::Object { fields: rhs, strict: rs }) = (&mut self, other) { fields.extend(rhs); *strict = rs; } self }
+    pub fn pick(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self { if let Self::Object { fields, .. } = &mut self { let keep: Vec<_> = keys.into_iter().collect(); let set: HashSet<&str> = keep.iter().map(AsRef::as_ref).collect(); fields.retain(|k, _| set.contains(k.as_str())); } self }
+    pub fn omit(mut self, keys: impl IntoIterator<Item = impl AsRef<str>>) -> Self { if let Self::Object { fields, .. } = &mut self { for k in keys { fields.remove(k.as_ref()); } } self }
+    pub fn partial(mut self) -> Self { if let Self::Object { fields, .. } = &mut self { fields.values_mut().for_each(|f| f.required = false); } self }
+    pub fn required(mut self) -> Self { if let Self::Object { fields, .. } = &mut self { fields.values_mut().for_each(|f| f.required = true); } self }
     pub fn name(&self) -> &'static str { match self { Self::Boolean => "boolean", Self::Number { .. } | Self::Integer { .. } => "number", Self::String { .. } => "string", Self::Array { .. } => "array", Self::Object { .. } => "object", Self::Union { .. } => "union", Self::Optional { .. } => "optional", Self::Map { .. } => "map" } }
     pub fn to_json_schema(&self, title: Option<&str>, description: Option<&str>) -> ConfigValue {
       let mut e = vec![("$schema".into(), ConfigValue::String("https://json-schema.org/draft/2020-12/schema".into()))];
