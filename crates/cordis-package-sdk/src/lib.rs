@@ -8,11 +8,681 @@ extern crate alloc;
 
 pub use cordis_package_wasm::wire::{codec, fs, services};
 
-/// Configuration value and schema re-exports.
+/// Configuration value and schema re-exports and bounded-depth serde deserializers.
 pub mod config {
+  use alloc::format;
+  use alloc::vec::Vec;
+  use cordis_package_wasm::wire::codec::GuestError;
   pub use cordis_package_wasm::wire::config::{
     ConfigFieldSchema, ConfigFieldType, ConfigSchema, MAX_CONFIG_DECODE_DEPTH, WasmConfigEntry, WasmConfigField, WasmConfigValue, WireConfigValue, config_entry_str,
   };
+  use serde::de::{self, DeserializeOwned, DeserializeSeed, EnumAccess, IntoDeserializer, MapAccess, SeqAccess, VariantAccess, Visitor};
+
+  /// Deserializes a slice of [`WasmConfigEntry`] items (from `cordis.yml` /
+  /// `WasmPluginConfig::from_entries`) into any `serde::Deserialize` config type `T`.
+  ///
+  /// Enforces [`MAX_CONFIG_DECODE_DEPTH`], bounds-checks every [`WasmConfigEntry::nodes`]
+  /// index, and rejects cyclic node graphs.
+  pub fn decode_config_entries<T: DeserializeOwned>(entries: &[WasmConfigEntry]) -> Result<T, GuestError> {
+    T::deserialize(EntriesDeserializer { entries })
+  }
+
+  /// Deserializes a [`WireConfigValue`] (wire-compatible with `cordis_spec::ConfigValue`)
+  /// into any `serde::Deserialize` config type `T`, enforcing [`MAX_CONFIG_DECODE_DEPTH`].
+  pub fn decode_wire_config<T: DeserializeOwned>(value: &WireConfigValue) -> Result<T, GuestError> {
+    T::deserialize(WireValueDeserializer { value, depth: 0 })
+  }
+
+  fn check_depth(depth: usize) -> Result<usize, GuestError> {
+    if depth >= MAX_CONFIG_DECODE_DEPTH {
+      return Err(GuestError::DepthExceeded { max: MAX_CONFIG_DECODE_DEPTH });
+    }
+    Ok(depth + 1)
+  }
+
+  #[derive(Clone, Copy)]
+  struct AncestorStack {
+    buf: [u32; MAX_CONFIG_DECODE_DEPTH],
+    len: usize,
+  }
+
+  impl AncestorStack {
+    const fn empty() -> Self {
+      Self { buf: [0; MAX_CONFIG_DECODE_DEPTH], len: 0 }
+    }
+    fn contains(&self, idx: u32) -> bool {
+      self.buf[..self.len].contains(&idx)
+    }
+    fn push(mut self, idx: u32) -> Self {
+      if self.len < MAX_CONFIG_DECODE_DEPTH {
+        self.buf[self.len] = idx;
+        self.len += 1;
+      }
+      self
+    }
+  }
+
+  fn resolve_node(nodes: &[WasmConfigValue], idx: u32, ancestors: AncestorStack) -> Result<&WasmConfigValue, GuestError> {
+    if ancestors.contains(idx) {
+      return Err(GuestError::ConfigDecode(format!("cyclic config node reference at index {idx}")));
+    }
+    let pos = usize::try_from(idx).map_err(|_| GuestError::ConfigDecode(format!("config node index {idx} out of bounds")))?;
+    nodes.get(pos).ok_or_else(|| GuestError::ConfigDecode(format!("config node index {idx} out of bounds (len {})", nodes.len())))
+  }
+
+  fn visit_checked_int<'de, V: Visitor<'de>, T>(value: i64, type_name: &str, visit: impl FnOnce(V, T) -> Result<V::Value, GuestError>, visitor: V) -> Result<V::Value, GuestError>
+  where
+    T: TryFrom<i64>,
+  {
+    let converted = T::try_from(value).map_err(|_| GuestError::ConfigDecode(format!("integer {value} out of range for {type_name}")))?;
+    visit(visitor, converted)
+  }
+
+  fn visit_single_char<'de, V: Visitor<'de>>(s: &str, visitor: V) -> Result<V::Value, GuestError> {
+    let mut chars = s.chars();
+    match (chars.next(), chars.next()) {
+      (Some(c), None) => visitor.visit_char(c),
+      _ => Err(GuestError::ConfigDecode(format!("expected single char string, got {s:?}"))),
+    }
+  }
+
+  struct EmptySeqAccess;
+  impl<'de> SeqAccess<'de> for EmptySeqAccess {
+    type Error = GuestError;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, _seed: T) -> Result<Option<T::Value>, GuestError> {
+      Ok(None)
+    }
+  }
+
+  struct EntriesDeserializer<'a> {
+    entries: &'a [WasmConfigEntry],
+  }
+
+  impl<'de> de::Deserializer<'de> for EntriesDeserializer<'de> {
+    type Error = GuestError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_map(EntriesMapAccess { iter: self.entries.iter(), current: None })
+    }
+
+    fn deserialize_unit<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      if self.entries.is_empty() { visitor.visit_unit() } else { Err(GuestError::ConfigDecode(format!("expected unit config, got {} entries", self.entries.len()))) }
+    }
+
+    fn deserialize_unit_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
+      self.deserialize_unit(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      if self.entries.is_empty() { visitor.visit_none() } else { visitor.visit_some(self) }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      if self.entries.is_empty() { visitor.visit_seq(EmptySeqAccess) } else { Err(GuestError::ConfigDecode(format!("expected sequence config, got {} map entries", self.entries.len()))) }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+      bytes byte_buf tuple tuple_struct map struct enum identifier
+    }
+  }
+
+  struct EntriesMapAccess<'a> {
+    iter: core::slice::Iter<'a, WasmConfigEntry>,
+    current: Option<&'a WasmConfigEntry>,
+  }
+
+  impl<'de> MapAccess<'de> for EntriesMapAccess<'de> {
+    type Error = GuestError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
+      match self.iter.next() {
+        Some(entry) => {
+          self.current = Some(entry);
+          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(entry.key.as_str())).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
+      let entry = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
+      let depth = check_depth(0)?;
+      seed.deserialize(NodeDeserializer { value: &entry.value, nodes: &entry.nodes, depth, ancestors: AncestorStack::empty() })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct NodeDeserializer<'a> {
+    value: &'a WasmConfigValue,
+    nodes: &'a [WasmConfigValue],
+    depth: usize,
+    ancestors: AncestorStack,
+  }
+
+  impl<'de> de::Deserializer<'de> for NodeDeserializer<'de> {
+    type Error = GuestError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Null => visitor.visit_unit(),
+        WasmConfigValue::Bool(b) => visitor.visit_bool(*b),
+        WasmConfigValue::Int(i) => visitor.visit_i64(*i),
+        WasmConfigValue::Float(f) => visitor.visit_f64(*f),
+        WasmConfigValue::String(s) => visitor.visit_borrowed_str(s.as_str()),
+        WasmConfigValue::Array(indices) => visitor.visit_seq(NodeSeqAccess { iter: indices.iter(), nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }),
+        WasmConfigValue::Object(fields) => visitor.visit_map(NodeMapAccess { iter: fields.iter(), current: None, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }),
+      }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "i8", Visitor::visit_i8, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "i16", Visitor::visit_i16, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "i32", Visitor::visit_i32, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visitor.visit_i128(i128::from(*i)),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "u8", Visitor::visit_u8, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "u16", Visitor::visit_u16, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "u32", Visitor::visit_u32, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "u64", Visitor::visit_u64, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Int(i) => visit_checked_int(*i, "u128", Visitor::visit_u128, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Float(f) => visitor.visit_f32(*f as f32),
+        WasmConfigValue::Int(i) => visitor.visit_f32(*i as f32),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Float(f) => visitor.visit_f64(*f),
+        WasmConfigValue::Int(i) => visitor.visit_f64(*i as f64),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::String(s) => visit_single_char(s, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+        WasmConfigValue::Array(indices) => {
+          let _ = check_depth(self.depth)?;
+          let mut buf = Vec::with_capacity(indices.len());
+          for &idx in indices {
+            match resolve_node(self.nodes, idx, self.ancestors)? {
+              WasmConfigValue::Int(i) => buf.push(u8::try_from(*i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?),
+              _ => return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array"))),
+            }
+          }
+          visitor.visit_byte_buf(buf)
+        }
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::Null => visitor.visit_none(),
+        _ => visitor.visit_some(self),
+      }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WasmConfigValue::String(s) => visitor.visit_enum(IntoDeserializer::<GuestError>::into_deserializer(s.as_str())),
+        WasmConfigValue::Object(fields) if fields.len() == 1 => {
+          let field = &fields[0];
+          visitor.visit_enum(NodeEnumAccess { variant: field.key.as_str(), node_idx: field.node, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors })
+        }
+        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object"))),
+      }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i64 str string unit unit_struct seq tuple tuple_struct map struct identifier
+    }
+  }
+
+  struct NodeSeqAccess<'a> {
+    iter: core::slice::Iter<'a, u32>,
+    nodes: &'a [WasmConfigValue],
+    depth: usize,
+    ancestors: AncestorStack,
+  }
+
+  impl<'de> SeqAccess<'de> for NodeSeqAccess<'de> {
+    type Error = GuestError;
+
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
+      let Some(&idx) = self.iter.next() else {
+        return Ok(None);
+      };
+      let next_depth = check_depth(self.depth)?;
+      let child = resolve_node(self.nodes, idx, self.ancestors)?;
+      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(idx) }).map(Some)
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct NodeMapAccess<'a> {
+    iter: core::slice::Iter<'a, WasmConfigField>,
+    current: Option<u32>,
+    nodes: &'a [WasmConfigValue],
+    depth: usize,
+    ancestors: AncestorStack,
+  }
+
+  impl<'de> MapAccess<'de> for NodeMapAccess<'de> {
+    type Error = GuestError;
+
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
+      match self.iter.next() {
+        Some(field) => {
+          self.current = Some(field.node);
+          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(field.key.as_str())).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
+      let idx = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
+      let next_depth = check_depth(self.depth)?;
+      let child = resolve_node(self.nodes, idx, self.ancestors)?;
+      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(idx) })
+    }
+
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct NodeEnumAccess<'a> {
+    variant: &'a str,
+    node_idx: u32,
+    nodes: &'a [WasmConfigValue],
+    depth: usize,
+    ancestors: AncestorStack,
+  }
+
+  impl<'de> EnumAccess<'de> for NodeEnumAccess<'de> {
+    type Error = GuestError;
+    type Variant = NodeVariantAccess<'de>;
+
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), GuestError> {
+      let val = seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?;
+      Ok((val, NodeVariantAccess { node_idx: self.node_idx, nodes: self.nodes, depth: self.depth, ancestors: self.ancestors }))
+    }
+  }
+
+  struct NodeVariantAccess<'a> {
+    node_idx: u32,
+    nodes: &'a [WasmConfigValue],
+    depth: usize,
+    ancestors: AncestorStack,
+  }
+
+  impl<'de> VariantAccess<'de> for NodeVariantAccess<'de> {
+    type Error = GuestError;
+
+    fn unit_variant(self) -> Result<(), GuestError> {
+      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
+      match child {
+        WasmConfigValue::Null => Ok(()),
+        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))),
+      }
+    }
+
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
+      seed.deserialize(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) })
+    }
+
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
+      de::Deserializer::deserialize_seq(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) }, visitor)
+    }
+
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      let child = resolve_node(self.nodes, self.node_idx, self.ancestors)?;
+      de::Deserializer::deserialize_map(NodeDeserializer { value: child, nodes: self.nodes, depth: next_depth, ancestors: self.ancestors.push(self.node_idx) }, visitor)
+    }
+  }
+
+  struct WireValueDeserializer<'a> {
+    value: &'a WireConfigValue,
+    depth: usize,
+  }
+
+  impl<'de> de::Deserializer<'de> for WireValueDeserializer<'de> {
+    type Error = GuestError;
+
+    fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Null => visitor.visit_unit(),
+        WireConfigValue::Bool(b) => visitor.visit_bool(*b),
+        WireConfigValue::Int(i) => visitor.visit_i64(*i),
+        WireConfigValue::Float(f) => visitor.visit_f64(*f),
+        WireConfigValue::String(s) => visitor.visit_borrowed_str(s.as_str()),
+        WireConfigValue::Array(items) => visitor.visit_seq(WireSeqAccess { iter: items.iter(), depth: self.depth }),
+        WireConfigValue::Object(entries) => visitor.visit_map(WireMapAccess { iter: entries.iter(), current: None, depth: self.depth }),
+      }
+    }
+
+    fn deserialize_i8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "i8", Visitor::visit_i8, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "i16", Visitor::visit_i16, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "i32", Visitor::visit_i32, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_i128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visitor.visit_i128(i128::from(*i)),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u8<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "u8", Visitor::visit_u8, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u16<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "u16", Visitor::visit_u16, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "u32", Visitor::visit_u32, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "u64", Visitor::visit_u64, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_u128<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Int(i) => visit_checked_int(*i, "u128", Visitor::visit_u128, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Float(f) => visitor.visit_f32(*f as f32),
+        WireConfigValue::Int(i) => visitor.visit_f32(*i as f32),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Float(f) => visitor.visit_f64(*f),
+        WireConfigValue::Int(i) => visitor.visit_f64(*i as f64),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::String(s) => visit_single_char(s, visitor),
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_bytes<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::String(s) => visitor.visit_borrowed_bytes(s.as_bytes()),
+        WireConfigValue::Array(items) => {
+          let _ = check_depth(self.depth)?;
+          let mut buf = Vec::with_capacity(items.len());
+          for item in items {
+            match item {
+              WireConfigValue::Int(i) => buf.push(u8::try_from(*i).map_err(|_| GuestError::ConfigDecode(format!("byte value {i} out of range for u8")))?),
+              _ => return Err(GuestError::ConfigDecode(alloc::string::String::from("expected integer byte in byte array"))),
+            }
+          }
+          visitor.visit_byte_buf(buf)
+        }
+        _ => self.deserialize_any(visitor),
+      }
+    }
+
+    fn deserialize_byte_buf<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      self.deserialize_bytes(visitor)
+    }
+
+    fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::Null => visitor.visit_none(),
+        _ => visitor.visit_some(self),
+      }
+    }
+
+    fn deserialize_newtype_struct<V: Visitor<'de>>(self, _name: &'static str, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_newtype_struct(self)
+    }
+
+    fn deserialize_enum<V: Visitor<'de>>(self, _name: &'static str, _variants: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
+      match self.value {
+        WireConfigValue::String(s) => visitor.visit_enum(IntoDeserializer::<GuestError>::into_deserializer(s.as_str())),
+        WireConfigValue::Object(entries) if entries.len() == 1 => {
+          let (variant, payload) = &entries[0];
+          visitor.visit_enum(WireEnumAccess { variant: variant.as_str(), value: payload, depth: self.depth })
+        }
+        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected enum string or single-entry object"))),
+      }
+    }
+
+    fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, GuestError> {
+      visitor.visit_unit()
+    }
+
+    serde::forward_to_deserialize_any! {
+      bool i64 str string unit unit_struct seq tuple tuple_struct map struct identifier
+    }
+  }
+
+  struct WireSeqAccess<'a> {
+    iter: core::slice::Iter<'a, WireConfigValue>,
+    depth: usize,
+  }
+
+  impl<'de> SeqAccess<'de> for WireSeqAccess<'de> {
+    type Error = GuestError;
+    fn next_element_seed<T: DeserializeSeed<'de>>(&mut self, seed: T) -> Result<Option<T::Value>, GuestError> {
+      let Some(item) = self.iter.next() else {
+        return Ok(None);
+      };
+      let next_depth = check_depth(self.depth)?;
+      seed.deserialize(WireValueDeserializer { value: item, depth: next_depth }).map(Some)
+    }
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct WireMapAccess<'a> {
+    iter: core::slice::Iter<'a, (alloc::string::String, WireConfigValue)>,
+    current: Option<&'a WireConfigValue>,
+    depth: usize,
+  }
+
+  impl<'de> MapAccess<'de> for WireMapAccess<'de> {
+    type Error = GuestError;
+    fn next_key_seed<K: DeserializeSeed<'de>>(&mut self, seed: K) -> Result<Option<K::Value>, GuestError> {
+      match self.iter.next() {
+        Some((k, v)) => {
+          self.current = Some(v);
+          seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(k.as_str())).map(Some)
+        }
+        None => Ok(None),
+      }
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, GuestError> {
+      let value = self.current.take().ok_or_else(|| GuestError::ConfigDecode(alloc::string::String::from("map value requested before key")))?;
+      let next_depth = check_depth(self.depth)?;
+      seed.deserialize(WireValueDeserializer { value, depth: next_depth })
+    }
+    fn size_hint(&self) -> Option<usize> {
+      Some(self.iter.len())
+    }
+  }
+
+  struct WireEnumAccess<'a> {
+    variant: &'a str,
+    value: &'a WireConfigValue,
+    depth: usize,
+  }
+
+  impl<'de> EnumAccess<'de> for WireEnumAccess<'de> {
+    type Error = GuestError;
+    type Variant = WireVariantAccess<'de>;
+    fn variant_seed<V: DeserializeSeed<'de>>(self, seed: V) -> Result<(V::Value, Self::Variant), GuestError> {
+      let val = seed.deserialize(IntoDeserializer::<GuestError>::into_deserializer(self.variant))?;
+      Ok((val, WireVariantAccess { value: self.value, depth: self.depth }))
+    }
+  }
+
+  struct WireVariantAccess<'a> {
+    value: &'a WireConfigValue,
+    depth: usize,
+  }
+
+  impl<'de> VariantAccess<'de> for WireVariantAccess<'de> {
+    type Error = GuestError;
+    fn unit_variant(self) -> Result<(), GuestError> {
+      match self.value {
+        WireConfigValue::Null => Ok(()),
+        _ => Err(GuestError::ConfigDecode(alloc::string::String::from("expected null for unit variant"))),
+      }
+    }
+    fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      seed.deserialize(WireValueDeserializer { value: self.value, depth: next_depth })
+    }
+    fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      de::Deserializer::deserialize_seq(WireValueDeserializer { value: self.value, depth: next_depth }, visitor)
+    }
+    fn struct_variant<V: Visitor<'de>>(self, _fields: &'static [&'static str], visitor: V) -> Result<V::Value, GuestError> {
+      let next_depth = check_depth(self.depth)?;
+      de::Deserializer::deserialize_map(WireValueDeserializer { value: self.value, depth: next_depth }, visitor)
+    }
+  }
 }
 
 #[cfg(feature = "runtime")]
@@ -1403,11 +2073,39 @@ pub trait CordisPlugin {
   }
 }
 
-/// Decodes `apply` bytes into `P::Config` using canonical `postcard` encoding and calls `P::apply`.
+/// Decodes `apply` bytes into `P::Config` and calls `P::apply`.
+///
+/// Accepts raw `postcard`-encoded `P::Config`, structured `Vec<WasmConfigEntry>`
+/// (from `cordis.yml` / `WasmPluginConfig::from_entries`), `WireConfigValue`
+/// (from `cordis_spec::ConfigValue`), or an empty `&[]` payload for `()`,
+/// `Vec<WasmConfigEntry>`, and `#[serde(default)]` structs.
 #[cfg(feature = "runtime")]
 #[doc(hidden)]
 pub fn __apply_trait_plugin<P: CordisPlugin>(config_bytes: &[u8]) -> Result<(), String> {
-  P::apply(decode(config_bytes).map_err(|e| format!("config decode failed: {e}"))?)
+  if config_bytes.is_empty() {
+    if let Ok(cfg) = decode::<P::Config>(config_bytes) {
+      return P::apply(cfg);
+    }
+    let cfg = config::decode_config_entries::<P::Config>(&[]).map_err(|e| format!("config decode failed: {e}"))?;
+    return P::apply(cfg);
+  }
+
+  let raw_err = match decode::<P::Config>(config_bytes) {
+    Ok(cfg) => return P::apply(cfg),
+    Err(err) => err,
+  };
+
+  if let Ok(entries) = decode_bounded_with_depth::<Vec<WasmConfigEntry>>(config_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_CONFIG_DECODE_DEPTH) {
+    let cfg = config::decode_config_entries::<P::Config>(&entries).map_err(|e| format!("config decode failed: {e}"))?;
+    return P::apply(cfg);
+  }
+
+  if let Ok(wire_val) = decode_bounded_with_depth::<WireConfigValue>(config_bytes, DEFAULT_MAX_WIRE_PAYLOAD_BYTES, MAX_CONFIG_DECODE_DEPTH) {
+    let cfg = config::decode_wire_config::<P::Config>(&wire_val).map_err(|e| format!("config decode failed: {e}"))?;
+    return P::apply(cfg);
+  }
+
+  Err(format!("config decode failed: {raw_err}"))
 }
 
 /// Convenient prelude re-exporting commonly used SDK items.

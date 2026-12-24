@@ -290,6 +290,10 @@ impl Wire {
   }
 
   pub fn publish(&self, root: &Context, topic: &str, payload: Vec<u8>, hops: u8) -> Result<u32, String> {
+    self.publish_slice(root, topic, &payload, hops)
+  }
+
+  fn publish_slice(&self, root: &Context, topic: &str, payload: &[u8], hops: u8) -> Result<u32, String> {
     let events = root.events();
     let (reached, dropped_info, ext_wasm, shared) = {
       let topics = read(&self.topics);
@@ -1222,32 +1226,43 @@ enum WasmRpcOutput {
 }
 
 type WasmRpcDispatchHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> WasmRpcOutput + Send + Sync + 'static>;
+type WasmRpcBorrowedSyncHandler = Arc<dyn Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>;
+
+#[derive(Clone)]
+enum WasmRpcHandler {
+  Dynamic(WasmRpcDispatchHandler),
+  SyncBorrowed(WasmRpcBorrowedSyncHandler),
+}
 
 #[derive(Clone)]
 pub struct WasmRpcService {
   name: String,
-  handler: WasmRpcDispatchHandler,
+  handler: WasmRpcHandler,
 }
 
 impl WasmRpcService {
   pub fn new<F: Fn(&str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     let h = Arc::new(h);
-    Self { name: n.into(), handler: Arc::new(move |_, m, p| WasmRpcOutput::Future(h(m, p))) }
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Future(h(m, p)))) }
   }
 
   pub fn new_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> BoxFuture<'static, Result<Vec<u8>, String>> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     let h = Arc::new(h);
-    Self { name: n.into(), handler: Arc::new(move |c, m, p| WasmRpcOutput::Future(h(c, m, p))) }
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Future(h(c, m, p)))) }
   }
 
   pub fn new_sync<F: Fn(&str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     let h = Arc::new(h);
-    Self { name: n.into(), handler: Arc::new(move |_, m, p| WasmRpcOutput::Ready(h(m, p))) }
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |_, m, p| WasmRpcOutput::Ready(h(m, p)))) }
   }
 
   pub fn new_sync_with_context<F: Fn(&WasmRpcCallerContext, &str, Vec<u8>) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
     let h = Arc::new(h);
-    Self { name: n.into(), handler: Arc::new(move |c, m, p| WasmRpcOutput::Ready(h(c, m, p))) }
+    Self { name: n.into(), handler: WasmRpcHandler::Dynamic(Arc::new(move |c, m, p| WasmRpcOutput::Ready(h(c, m, p)))) }
+  }
+
+  pub fn new_sync_borrowed_with_context<F: Fn(&WasmRpcCallerContext, &str, &[u8]) -> Result<Vec<u8>, String> + Send + Sync + 'static>(n: impl Into<String>, h: F) -> Self {
+    Self { name: n.into(), handler: WasmRpcHandler::SyncBorrowed(Arc::new(h)) }
   }
 
   pub fn name(&self) -> &str {
@@ -1259,8 +1274,18 @@ impl WasmRpcService {
     self.call_with_context(&HOST, method, payload).await
   }
 
+  fn dispatch_sync_borrowed(&self, caller: &WasmRpcCallerContext, method: &str, payload: &[u8]) -> Option<Result<Vec<u8>, String>> {
+    match &self.handler {
+      WasmRpcHandler::SyncBorrowed(h) => Some(h(caller, method, payload)),
+      WasmRpcHandler::Dynamic(_) => None,
+    }
+  }
+
   fn dispatch_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> WasmRpcOutput {
-    (self.handler)(caller, method, payload)
+    match &self.handler {
+      WasmRpcHandler::Dynamic(h) => h(caller, method, payload),
+      WasmRpcHandler::SyncBorrowed(h) => WasmRpcOutput::Ready(h(caller, method, &payload)),
+    }
   }
 
   pub async fn call_with_context(&self, caller: &WasmRpcCallerContext, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -1654,18 +1679,22 @@ impl WasmStoreState {
     check
   }
 
-  fn host_emit_validated(&mut self, topic: &str, payload: Vec<u8>, next_hops: u8) -> Result<u32, String> {
+  fn ensure_wire(&mut self) -> Option<Arc<Wire>> {
     if self.wire.is_none() {
       self.wire = Wire::for_context(&self.root_ctx).ok();
     }
-    let Some(wire) = self.wire.as_deref() else {
+    self.wire.clone()
+  }
+
+  fn host_emit_slice(&self, wire: Option<&Wire>, topic: &str, payload: &[u8], next_hops: u8) -> Result<u32, String> {
+    let Some(wire) = wire else {
       let err = "event wire is unavailable for this plugin context".to_owned();
       if let Some(sink) = &self.log_sink {
         sink(self.plugin_name(), WasmLogLevel::Warn, &err);
       }
       return Err(err);
     };
-    wire.publish(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| {
+    wire.publish_slice(&self.root_ctx, topic, payload, next_hops).inspect_err(|err| {
       if let Some(sink) = &self.log_sink {
         sink(self.plugin_name(), WasmLogLevel::Warn, err);
       }
@@ -1799,20 +1828,43 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
       }
       return Ok((Err(err),));
     }
-    let (topic_owned, next_hops, payload_vec) = {
-      let topic_str = topic.to_str(&store)?;
-      let next_hops = match store.data().validate_host_emit(&topic_str, payload.len()) {
-        Ok(h) => h,
-        Err(err) => return Ok((Err(err),)),
-      };
-      (topic_str.into_owned(), next_hops, payload.as_le_slice(&store).to_vec())
+    let wire = store.data_mut().ensure_wire();
+    let topic_str = topic.to_str(&store)?;
+    let payload_slice = payload.as_le_slice(&store);
+    let next_hops = match store.data().validate_host_emit(&topic_str, payload_slice.len()) {
+      Ok(h) => h,
+      Err(err) => return Ok((Err(err),)),
     };
-    Ok((store.data_mut().host_emit_validated(&topic_owned, payload_vec, next_hops),))
+    Ok((store.data().host_emit_slice(wire.as_deref(), &topic_str, payload_slice, next_hops),))
   })?;
   inst.func_wrap_async("call", |mut store, (service, method, payload): (WasmStr, WasmStr, WasmList<u8>)| {
     Box::new(async move {
       if let Err(err) = charge_host_call(&mut store, "call")? {
         return Ok((Err(err),));
+      }
+      // Fast path: if the service cache is warm and the service is a borrowed sync handler,
+      // borrow service, method, and payload directly from linear memory with zero input allocations.
+      let cacheable = store.data_mut().sync_service_cache_epoch();
+      if cacheable {
+        let svc_str = service.to_str(&store)?;
+        let meth_str = method.to_str(&store)?;
+        let payload_slice = payload.as_le_slice(&store);
+        if let Err(err) = store.data().validate_host_call(&svc_str, &meth_str, payload_slice.len()) {
+          return Ok((Err(err),));
+        }
+        if let Some(svc) = store.data().service_cache.get(svc_str.as_ref()).cloned() {
+          if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &meth_str, payload_slice) {
+            let out = res.and_then(|resp| {
+              store.data().check_payload_size(resp.len())?;
+              Ok(resp)
+            });
+            return Ok((out,));
+          }
+          let service_owned = svc_str.into_owned();
+          let method_owned = meth_str.into_owned();
+          let payload_vec = payload_slice.to_vec();
+          return Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,));
+        }
       }
       let (service_owned, method_owned) = {
         let svc_str = service.to_str(&store)?;
@@ -1826,6 +1878,13 @@ fn add_host_to_linker(linker: &mut Linker<WasmStoreState>) -> wasmtime::Result<(
         Ok(svc) => svc,
         Err(err) => return Ok((Err(err),)),
       };
+      if let Some(res) = svc.dispatch_sync_borrowed(&store.data().caller_context, &method_owned, payload.as_le_slice(&store)) {
+        let out = res.and_then(|resp| {
+          store.data().check_payload_size(resp.len())?;
+          Ok(resp)
+        });
+        return Ok((out,));
+      }
       let payload_vec = payload.as_le_slice(&store).to_vec();
       Ok((store.data_mut().host_call_with_service(svc, &service_owned, &method_owned, payload_vec).await,))
     })
@@ -1899,52 +1958,67 @@ impl CompiledWasmPlugin {
 
 const INLINE_FIBER_STACK_CAP: usize = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct ActivePluginFrame {
+  fiber_id: u64,
+  instance_id: Option<u64>,
+}
+
 #[derive(Clone)]
 enum ActivePluginStack {
-  Inline { items: [u64; INLINE_FIBER_STACK_CAP], len: u8 },
-  Spilled(Vec<u64>),
+  Inline { items: [ActivePluginFrame; INLINE_FIBER_STACK_CAP], len: u8 },
+  Spilled(Vec<ActivePluginFrame>),
 }
 
 impl ActivePluginStack {
   #[inline]
-  fn single(fiber_id: u64) -> Self {
-    let mut items = [0u64; INLINE_FIBER_STACK_CAP];
-    items[0] = fiber_id;
+  fn single(frame: ActivePluginFrame) -> Self {
+    let mut items = [ActivePluginFrame { fiber_id: 0, instance_id: None }; INLINE_FIBER_STACK_CAP];
+    items[0] = frame;
     Self::Inline { items, len: 1 }
   }
 
   #[inline]
-  fn push_cloned(&self, fiber_id: u64) -> Self {
+  fn push_cloned(&self, frame: ActivePluginFrame) -> Self {
     match self {
       Self::Inline { items, len } => {
         let n = usize::from(*len);
         if n < INLINE_FIBER_STACK_CAP {
           let mut next = *items;
-          next[n] = fiber_id;
+          next[n] = frame;
           Self::Inline { items: next, len: *len + 1 }
         } else {
           let mut vec = Vec::with_capacity(n + 1);
           vec.extend_from_slice(&items[..n]);
-          vec.push(fiber_id);
+          vec.push(frame);
           Self::Spilled(vec)
         }
       }
       Self::Spilled(vec) => {
         let mut next = Vec::with_capacity(vec.len() + 1);
         next.extend_from_slice(vec);
-        next.push(fiber_id);
+        next.push(frame);
         Self::Spilled(next)
       }
     }
   }
 
   #[inline]
-  fn count(&self, fiber_id: u64) -> usize {
-    let slice = match self {
+  fn as_slice(&self) -> &[ActivePluginFrame] {
+    match self {
       Self::Inline { items, len } => &items[..usize::from(*len)],
       Self::Spilled(vec) => vec.as_slice(),
-    };
-    slice.iter().filter(|&&id| id == fiber_id).count()
+    }
+  }
+
+  #[inline]
+  fn count(&self, fiber_id: u64) -> usize {
+    self.as_slice().iter().filter(|f| f.fiber_id == fiber_id).count()
+  }
+
+  #[inline]
+  fn has_instance(&self, fiber_id: u64, instance_id: u64) -> bool {
+    self.as_slice().iter().any(|f| f.fiber_id == fiber_id && f.instance_id == Some(instance_id))
   }
 }
 
@@ -1956,12 +2030,24 @@ fn active_plugin_fiber_depth(fiber_id: u64) -> usize {
   ACTIVE_PLUGIN_STACK.try_with(|s| s.count(fiber_id)).unwrap_or(0)
 }
 
+fn active_plugin_has_instance(fiber_id: u64, instance_id: u64) -> bool {
+  ACTIVE_PLUGIN_STACK.try_with(|s| s.has_instance(fiber_id, instance_id)).unwrap_or(false)
+}
+
+async fn with_active_plugin_frame<F, T>(fiber_id: u64, instance_id: Option<u64>, fut: F) -> T
+where
+  F: Future<Output = T>,
+{
+  let frame = ActivePluginFrame { fiber_id, instance_id };
+  let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(frame)).unwrap_or_else(|_| ActivePluginStack::single(frame));
+  ACTIVE_PLUGIN_STACK.scope(next, fut).await
+}
+
 async fn with_active_plugin_fiber<F, T>(fiber_id: u64, fut: F) -> T
 where
   F: Future<Output = T>,
 {
-  let next = ACTIVE_PLUGIN_STACK.try_with(|s| s.push_cloned(fiber_id)).unwrap_or_else(|_| ActivePluginStack::single(fiber_id));
-  ACTIVE_PLUGIN_STACK.scope(next, fut).await
+  with_active_plugin_frame(fiber_id, None, fut).await
 }
 
 fn current_active_plugin_stack() -> Option<ActivePluginStack> {
@@ -2088,6 +2174,14 @@ impl WasmPluginHandle {
       return Err(disposed());
     }
     let fiber_id = self.pool.resources.fiber_id();
+    if let Some(target) = affinity
+      && active_plugin_has_instance(fiber_id, target.instance_id)
+    {
+      return Err(
+        WasmHostError::GuestError(format!("re-entrant call cycle detected for plugin \"{}\" (fiber #{fiber_id}, instance #{} is already active on this task)", self.plugin_name, target.instance_id))
+          .with_context(err_ctx()),
+      );
+    }
     let active_depth = active_plugin_fiber_depth(fiber_id);
     if active_depth >= self.pool.max_instances {
       return Err(
@@ -2231,8 +2325,15 @@ impl WasmPluginHandle {
       }
     };
     let started = self.pool.factory.spec.observer.as_ref().map(|_| Instant::now());
-    let call_outcome =
-      race_disposed_inner(&self.pool.disposing, &self.pool.dispose_tx, &mut dispose_rx, timeout.map(|dur| (dur, &mut deadline)), with_active_plugin_fiber(fiber_id, f(&mut live))).await;
+    let live_instance_id = live.instance_id;
+    let call_outcome = race_disposed_inner(
+      &self.pool.disposing,
+      &self.pool.dispose_tx,
+      &mut dispose_rx,
+      timeout.map(|dur| (dur, &mut deadline)),
+      with_active_plugin_frame(fiber_id, Some(live_instance_id), f(&mut live)),
+    )
+    .await;
     let result = match call_outcome {
       None => {
         drop(live);
@@ -2575,10 +2676,6 @@ fn validate_artifact_file_path(path: &Path, expected_ext: &str, label: &str) -> 
 
 fn validate_wasm_file_path(path: &Path) -> Result<(), WasmHostError> {
   validate_artifact_file_path(path, "wasm", "component")
-}
-
-fn validate_cwasm_file_path(path: &Path) -> Result<(), WasmHostError> {
-  validate_artifact_file_path(path, "cwasm", "precompiled component")
 }
 
 pub fn validate_wasm_component_header(path: Option<&Path>, bytes: &[u8]) -> Result<(), WasmHostError> {
@@ -3392,7 +3489,6 @@ impl PreparedWasmMeta {
 struct PreparedWasmModule {
   bytes: Vec<u8>,
   meta: PreparedWasmMeta,
-  is_precompiled: bool,
 }
 
 /// Source artifact passed to [`WasmPluginLoader::compile`].
@@ -3400,8 +3496,6 @@ struct PreparedWasmModule {
 pub enum WasmSource {
   Bytes { name: String, bytes: Vec<u8> },
   File(PathBuf),
-  PrecompiledBytes { name: String, bytes: Vec<u8> },
-  PrecompiledFile(PathBuf),
 }
 
 impl WasmSource {
@@ -3410,12 +3504,6 @@ impl WasmSource {
   }
   pub fn file(path: impl Into<PathBuf>) -> Self {
     Self::File(path.into())
-  }
-  pub fn precompiled_bytes(name: impl Into<String>, bytes: Vec<u8>) -> Self {
-    Self::PrecompiledBytes { name: name.into(), bytes }
-  }
-  pub fn precompiled_file(path: impl Into<PathBuf>) -> Self {
-    Self::PrecompiledFile(path.into())
   }
 }
 
@@ -3460,15 +3548,6 @@ impl ComponentOptions {
 
 fn compile_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes: &[u8]) -> wasmtime::Result<PluginPre> {
   let comp = WasmComponent::new(engine, bytes)?;
-  instantiate_plugin_pre(linker, &comp)
-}
-
-#[allow(unsafe_code)]
-fn deserialize_component_pre(engine: &Engine, linker: &Linker<WasmStoreState>, bytes: &[u8]) -> wasmtime::Result<PluginPre> {
-  // SAFETY: Callers must have already verified a cryptographic ML-DSA-65 signature over the exact
-  // BLAKE3 digest of `bytes` against the host's trusted key store (fail-closed) before invoking
-  // this function.
-  let comp = unsafe { WasmComponent::deserialize(engine, bytes) }?;
   instantiate_plugin_pre(linker, &comp)
 }
 
@@ -3849,13 +3928,11 @@ impl WasmPluginLoader {
     Ok(Some(self.module_root_anchor.get_or_init(|| ModuleRootAnchor { canonical_root, dir })))
   }
 
-  fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool, is_precompiled: bool) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
+  fn resolve_confined_path_sync(&self, path: &Path, is_sig: bool) -> Result<ResolvedModuleTarget<'_>, WasmHostError> {
     if is_sig {
       if !has_wasm_sig_suffix(path) {
-        return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} lacks required .wasm.sig or .cwasm.sig suffix", path.display())));
+        return Err(WasmHostError::CapabilityDenied(format!("wasm signature path {} lacks required .wasm.sig suffix", path.display())));
       }
-    } else if is_precompiled {
-      validate_cwasm_file_path(path)?;
     } else {
       validate_wasm_file_path(path)?;
     }
@@ -3927,60 +4004,36 @@ impl WasmPluginLoader {
   fn load_sidecar_envelope_sync(&self, path: &Path, name: &str, bytes: &[u8], digest: Option<Blake3Hash>) -> Result<WasmSignedEnvelope, WasmHostError> {
     let sig_path = wasm_signature_sidecar_path(path);
     let reject = || self.record_ledger_event("wasm.rejected", name, digest.unwrap_or_else(|| blake3_hash(bytes)), None);
-    let confined = self.resolve_confined_path_sync(&sig_path, true, false).inspect_err(|_| reject())?;
+    let confined = self.resolve_confined_path_sync(&sig_path, true).inspect_err(|_| reject())?;
     let sig_bytes = self.read_resolved_file_bounded(&confined, self.limits.max_signature_bytes, true).inspect_err(|_| reject())?;
     decode_wasm_envelope(&sig_bytes).inspect_err(|_| reject())
   }
 
-  fn read_verified_wasm_file(&self, path: &Path, is_precompiled: bool) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> {
-    let resolved = self.resolve_confined_path_sync(path, false, is_precompiled)?;
+  fn read_verified_wasm_file(&self, path: &Path) -> Result<(PathBuf, Vec<u8>, Blake3Hash), WasmHostError> {
+    let resolved = self.resolve_confined_path_sync(path, false)?;
     let bytes = self.read_resolved_file_bounded(&resolved, self.limits.max_wasm_module_bytes, false)?;
     let display = resolved.display_path().to_path_buf();
-    if !is_precompiled {
-      validate_wasm_component_header(Some(&display), &bytes)?;
-    }
+    validate_wasm_component_header(Some(&display), &bytes)?;
     let digest = blake3_hash(&bytes);
     Ok((display, bytes, digest))
   }
 
-  /// AOT-precompiles a validated WebAssembly Component Model binary into native `.cwasm` bytes
-  /// compatible with this loader's Wasmtime [`Engine`] configuration.
-  pub fn precompile_component(&self, wasm_bytes: &[u8]) -> Result<Vec<u8>, WasmHostError> {
-    self.check_wasm_bytes_len("precompile", wasm_bytes)?;
-    validate_wasm_component_header(None, wasm_bytes)?;
-    self.engine.precompile_component(wasm_bytes).map_err(WasmHostError::from)
-  }
-
   fn prepare_input(&self, source: WasmSource, options: CompileOptions) -> Result<Option<PreparedWasmModule>, WasmHostError> {
     let CompileOptions { envelope, manifest, skip_if_digest } = options;
-    let (bytes, digest, path, fallback_name, is_precompiled) = match source {
+    let (bytes, digest, path, fallback_name) = match source {
       WasmSource::Bytes { name, bytes } => {
         let resolved_name = manifest.as_ref().map_or(name, |m| resolve_manifest_plugin_name(m, None));
         self.check_wasm_bytes_len(&resolved_name, &bytes)?;
         let digest = blake3_hash(&bytes);
-        (bytes, digest, None, resolved_name, false)
+        (bytes, digest, None, resolved_name)
       }
       WasmSource::File(path) => {
-        let (resolved_path, bytes, digest) = self.read_verified_wasm_file(&path, false)?;
+        let (resolved_path, bytes, digest) = self.read_verified_wasm_file(&path)?;
         let default_name = default_plugin_name_from_path(&resolved_path);
-        (bytes, digest, Some(resolved_path), default_name, false)
-      }
-      WasmSource::PrecompiledBytes { name, bytes } => {
-        let resolved_name = manifest.as_ref().map_or(name, |m| resolve_manifest_plugin_name(m, None));
-        self.check_wasm_bytes_len(&resolved_name, &bytes)?;
-        let digest = blake3_hash(&bytes);
-        (bytes, digest, None, resolved_name, true)
-      }
-      WasmSource::PrecompiledFile(path) => {
-        let (resolved_path, bytes, digest) = self.read_verified_wasm_file(&path, true)?;
-        let default_name = default_plugin_name_from_path(&resolved_path);
-        (bytes, digest, Some(resolved_path), default_name, true)
+        (bytes, digest, Some(resolved_path), default_name)
       }
     };
-    // Precompiled `.cwasm` artifacts load native machine code via `Component::deserialize`
-    // (`unsafe`), so cryptographic signature verification is ALWAYS mandatory (fail-closed)
-    // regardless of `self.trust_policy`.
-    let require_signature = self.trust_policy == WasmTrustPolicy::Strict || is_precompiled;
+    let require_signature = self.trust_policy == WasmTrustPolicy::Strict;
     let (name, signer, verified_manifest_digest) = match (manifest.as_ref(), envelope.as_ref()) {
       (Some(m), opt_env) => {
         let v = self.verify_manifest_integrity(m, &m.name, None, digest)?;
@@ -4036,32 +4089,22 @@ impl WasmPluginLoader {
         (fallback_name, signer, verified_md)
       }
     };
-    if is_precompiled && signer.is_none() {
-      self.record_ledger_event("wasm.rejected", &name, digest, None);
-      return Err(WasmHostError::UnsignedPluginRejected { plugin_name: name });
-    }
     if skip_if_digest.is_some_and(|d| d != Blake3Hash::ZERO && d == digest) {
       return Ok(None);
     }
-    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest }, is_precompiled }))
+    Ok(Some(PreparedWasmModule { bytes, meta: PreparedWasmMeta { name, digest, signer, verified_manifest_digest } }))
   }
 
   async fn compile_verified_bytes_async_inner(&self, prepared: PreparedWasmModule) -> Result<CompiledWasmPlugin, WasmHostError> {
-    let PreparedWasmModule { bytes, meta, is_precompiled } = prepared;
+    let PreparedWasmModule { bytes, meta } = prepared;
     let digest = meta.digest;
     self.check_wasm_bytes_len(&meta.name, &bytes)?;
-    if is_precompiled && meta.signer.is_none() {
-      self.record_ledger_event("wasm.rejected", &meta.name, digest, None);
-      return Err(WasmHostError::UnsignedPluginRejected { plugin_name: meta.name });
-    }
     if let Some(c) = self.lock_cache().get(&digest).cloned() {
       drop(bytes);
       return Ok(meta.into_compiled(c));
     }
     let ctx = || WasmErrorContext::new(&meta.name, WasmLifecycleStage::Compile);
-    if !is_precompiled {
-      validate_wasm_component_header(None, &bytes).map_err(|e| e.with_context(ctx()))?;
-    }
+    validate_wasm_component_header(None, &bytes).map_err(|e| e.with_context(ctx()))?;
     enum CompileRole {
       Waiter(watch::Receiver<InFlightCompileOutcome>),
       Leader(InFlightCompileSender),
@@ -4099,7 +4142,7 @@ impl WasmPluginLoader {
       let guard = InFlightCompileGuard { map: Arc::clone(&self.in_flight), digest, tx: tx.clone() };
       self.compile_count.fetch_add(1, Ordering::Release);
       let (engine, linker) = (self.engine.clone(), Arc::clone(&self.linker));
-      let res = tokio::task::spawn_blocking(move || if is_precompiled { deserialize_component_pre(&engine, &linker, &bytes) } else { compile_component_pre(&engine, &linker, &bytes) })
+      let res = tokio::task::spawn_blocking(move || compile_component_pre(&engine, &linker, &bytes))
         .await
         .map_err(|e| WasmHostError::from(e).with_context(ctx()))
         .and_then(|r| r.map_err(|e| WasmHostError::from(e).with_context(ctx())));
@@ -4129,12 +4172,11 @@ impl WasmPluginLoader {
     }
   }
 
-  /// Compiles a WASM plugin from bytes, a `.wasm` file, or a trust-verified AOT `.cwasm` artifact
-  /// with optional signature envelope, manifest, and skip-if-digest caching.
+  /// Compiles a WASM plugin from bytes or a `.wasm` file with optional signature envelope, manifest, and skip-if-digest caching.
   pub async fn compile(&self, source: WasmSource, options: CompileOptions) -> Result<Option<CompiledWasmPlugin>, WasmHostError> {
     let err_info = match &source {
-      WasmSource::Bytes { name, .. } | WasmSource::PrecompiledBytes { name, .. } => Err(options.manifest.as_ref().map_or_else(|| name.clone(), |m| resolve_manifest_plugin_name(m, None))),
-      WasmSource::File(path) | WasmSource::PrecompiledFile(path) => Ok(path.clone()),
+      WasmSource::Bytes { name, .. } => Err(options.manifest.as_ref().map_or_else(|| name.clone(), |m| resolve_manifest_plugin_name(m, None))),
+      WasmSource::File(path) => Ok(path.clone()),
     };
     let loader = self.clone();
     let prepared = tokio::task::spawn_blocking(move || loader.prepare_input(source, options)).await.map_err(|e| match err_info {
@@ -4161,6 +4203,11 @@ impl WasmPluginLoader {
   /// Wraps a [`CompiledWasmPlugin`] into a Cordis [`Component`] with optional manifest policy clamping and lifecycle observer.
   pub fn into_component(&self, mut compiled: CompiledWasmPlugin, options: ComponentOptions) -> Result<Component, WasmHostError> {
     let Some(ref m) = options.manifest else {
+      if self.trust_policy == WasmTrustPolicy::Strict && compiled.signer_key_id().is_none() {
+        let plugin_name = compiled.name().to_owned();
+        self.record_ledger_event("wasm.rejected", &plugin_name, compiled.digest(), None);
+        return Err(WasmHostError::UnsignedPluginRejected { plugin_name });
+      }
       self.validate_loader_wasi_policy()?;
       let caps = self.resolve_manifestless_capabilities(compiled.name());
       return Ok(self.build_component(compiled, options.inject, self.limits.clone(), self.wasi_policy.clone(), self.fs_root.clone(), caps, CapabilitySource::Loader, None, options.observer));

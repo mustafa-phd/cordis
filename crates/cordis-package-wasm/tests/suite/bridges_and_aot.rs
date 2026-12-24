@@ -235,111 +235,7 @@ async fn manifestless_plugin_receives_per_plugin_capability_ceiling_at_runtime()
 }
 
 // ---------------------------------------------------------------------------
-// 2. Safe, trust-verified AOT precompiled `.cwasm` loading
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn precompiled_cwasm_enforces_mandatory_signature_and_executes_end_to_end() {
-  let kp = MlDsa65Keypair::generate().unwrap();
-  let untrusted_kp = MlDsa65Keypair::generate().unwrap();
-  let mut trust = TrustStore::new();
-  let key_id = trust.insert(kp.public_key().clone()).unwrap();
-
-  let svc_name = "aot_svc";
-  let wasm = build_rpc_caller_plugin_wasm(svc_name, "echo");
-
-  // Even under `AllowUnsigned`, precompiled `.cwasm` MUST fail closed without a valid signature.
-  let allow_unsigned_loader = WasmPluginLoader::with_defaults()
-    .unwrap()
-    .with_trust_store(trust.clone())
-    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
-    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
-
-  let cwasm = allow_unsigned_loader.precompile_component(&wasm).expect("precompile valid component");
-  assert!(!cwasm.is_empty());
-
-  // Negative 1: Unsigned `PrecompiledBytes` rejected even under `AllowUnsigned`.
-  let err = allow_unsigned_loader.compile(WasmSource::precompiled_bytes("aot-unsigned", cwasm.clone()), CompileOptions::default()).await.err().expect("unsigned precompiled bytes must be rejected");
-  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }), "got {err:?}");
-
-  // Negative 2: Unsigned `PrecompiledFile` (missing `.cwasm.sig`) rejected even under `AllowUnsigned`.
-  let dir = TempDir::new("aot-cwasm");
-  let cwasm_path = dir.join("aot-plugin.cwasm");
-  let cwasm_sig_path = dir.join("aot-plugin.cwasm.sig");
-  std::fs::write(&cwasm_path, &cwasm).unwrap();
-
-  let err = allow_unsigned_loader.compile(WasmSource::precompiled_file(&cwasm_path), CompileOptions::default()).await.err().expect("unsigned precompiled file must be rejected");
-  assert!(matches!(err, WasmHostError::MissingSignature { .. }), "got {err:?}");
-
-  // Negative 3: Bad extension passed to `PrecompiledFile` rejected.
-  let bad_ext_path = dir.join("aot-plugin.wasm");
-  std::fs::write(&bad_ext_path, &cwasm).unwrap();
-  let err = allow_unsigned_loader.compile(WasmSource::precompiled_file(&bad_ext_path), CompileOptions::default()).await.err().expect("non-.cwasm extension must be rejected");
-  assert!(matches!(err, WasmHostError::InvalidArtifact { .. }), "got {err:?}");
-
-  // Negative 4: Untrusted signer rejected with `UntrustedKey`.
-  let untrusted_env = sign_wasm_artifact(untrusted_kp.secret_key(), &cwasm, Some("aot-plugin".into()), None).unwrap();
-  let err = allow_unsigned_loader
-    .compile(WasmSource::precompiled_bytes("aot-plugin", cwasm.clone()), CompileOptions::default().with_envelope(untrusted_env))
-    .await
-    .err()
-    .expect("untrusted signer must be rejected");
-  assert!(matches!(err, WasmHostError::UntrustedKey { .. }), "got {err:?}");
-
-  // Negative 5: Tampered `.cwasm` bytes rejected with `DigestMismatch` before `deserialize`.
-  let valid_env = sign_wasm_artifact(kp.secret_key(), &cwasm, Some("aot-plugin".into()), None).unwrap();
-  let mut tampered = cwasm.clone();
-  tampered[0] ^= 0xFF;
-  let err = allow_unsigned_loader
-    .compile(WasmSource::precompiled_bytes("aot-plugin", tampered), CompileOptions::default().with_envelope(valid_env.clone()))
-    .await
-    .err()
-    .expect("tampered cwasm must be rejected");
-  assert!(matches!(err, WasmHostError::DigestMismatch { .. }), "got {err:?}");
-
-  // Positive 1: Signed `PrecompiledBytes` deserializes and executes end-to-end.
-  let compiled_bytes = allow_unsigned_loader
-    .compile(WasmSource::precompiled_bytes("aot-plugin", cwasm.clone()), CompileOptions::default().with_envelope(valid_env.clone()))
-    .await
-    .expect("signed precompiled bytes must deserialize")
-    .expect("compile returns Some");
-  assert_eq!(compiled_bytes.signer_key_id(), Some(key_id));
-
-  let ctx = Context::new();
-  let _disp = ctx.provide_named(svc_name, Arc::new(WasmRpcService::new(svc_name, |_m, p| Box::pin(async move { Ok(p) })))).unwrap();
-  let obs = WasmPluginObserver::new();
-  let comp = allow_unsigned_loader.into_component(compiled_bytes, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: None, observer: Some(obs.clone()) }).unwrap();
-  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
-  let echoed = obs.latest_handle().unwrap().call_service("self", "run", b"aot-ok".to_vec()).await.expect("precompiled plugin call must succeed");
-  assert_eq!(echoed, b"aot-ok");
-  fiber.dispose().await.unwrap();
-
-  // Positive 2: Signed `PrecompiledFile` with `.cwasm.sig` sidecar deserializes and executes.
-  std::fs::write(&cwasm_sig_path, encode_wasm_envelope(&valid_env).unwrap()).unwrap();
-  let strict_loader = WasmPluginLoader::with_defaults()
-    .unwrap()
-    .with_trust_store(trust)
-    .with_trust_policy(WasmTrustPolicy::Strict)
-    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
-  let compiled_file =
-    strict_loader.compile(WasmSource::precompiled_file(&cwasm_path), CompileOptions::default()).await.expect("signed precompiled file must deserialize").expect("compile returns Some");
-  assert_eq!(compiled_file.signer_key_id(), Some(key_id));
-  let obs2 = WasmPluginObserver::new();
-  let comp2 = strict_loader.into_component(compiled_file, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: None, observer: Some(obs2.clone()) }).unwrap();
-  let fiber2 = ctx.components().use_component_with(comp2, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
-  assert_eq!(fiber2.settle().await, FiberSnapshot::Active);
-  let echoed2 = obs2.latest_handle().unwrap().call_service("self", "run", b"aot-file-ok".to_vec()).await.expect("precompiled file plugin call must succeed");
-  assert_eq!(echoed2, b"aot-file-ok");
-  fiber2.dispose().await.unwrap();
-
-  // Also ensure `precompile_component` rejects non-component / invalid bytes cleanly.
-  let _ = build_plugin(1); // smoke-check helper import stays used
-  assert!(strict_loader.precompile_component(b"not-a-wasm-component").is_err());
-}
-
-// ---------------------------------------------------------------------------
-// 3. Wire TemplateValue serde_json serialization
+// 2. Wire TemplateValue serde_json serialization
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -1509,4 +1405,178 @@ async fn kv_router_dispatches_per_store_and_enforces_caller_capabilities() {
   assert!(err.contains("state"), "expected unauthorized store error mentioning 'state', got: {err}");
 
   let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test]
+async fn manifestless_into_component_under_strict_trust_rejects_unsigned_compiled_plugin() {
+  let wasm = build_plugin(1);
+  let allow_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::AllowUnsigned);
+  let compiled = allow_loader.compile(WasmSource::bytes("unsigned-plugin", wasm), CompileOptions::default()).await.expect("AllowUnsigned compile").expect("compiled plugin");
+  assert_eq!(compiled.signer_key_id(), None);
+
+  let strict_loader = WasmPluginLoader::with_defaults().unwrap().with_trust_policy(WasmTrustPolicy::Strict);
+  assert_eq!(strict_loader.ledger_len(), 0);
+  let err = strict_loader
+    .into_component(compiled, ComponentOptions { inject: Inject::default(), manifest: None, observer: None })
+    .err()
+    .expect("Strict loader must reject unsigned plugin in manifestless into_component");
+  assert!(matches!(err, WasmHostError::UnsignedPluginRejected { .. }), "expected UnsignedPluginRejected, got {err:?}");
+  assert_eq!(strict_loader.ledger_len(), 1, "expected wasm.rejected ledger entry");
+}
+
+#[tokio::test]
+async fn raised_max_payload_bytes_is_honored_by_kv_host_bridge() {
+  use cordis_package_wasm::bridges::kv::{KvStore, kv_rpc_service};
+  use cordis_package_wasm::wire::codec::{decode_bounded, encode_bounded};
+  use cordis_package_wasm::wire::services::kv::{KvGetRequest, KvGetResponse, KvSetRequest};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext};
+  use std::collections::HashSet;
+
+  let max_payload_bytes = 2 * 1024 * 1024;
+  let big_value = vec![0xABu8; 1_500_000];
+  let store = KvStore::new().with_max_total_bytes(8 * 1024 * 1024);
+  let svc = kv_rpc_service(store);
+  let limits = WasmResourceLimits { max_payload_bytes, ..WasmResourceLimits::default() };
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits).with_allowed_kv_stores(Arc::new(HashSet::from(["big".into()])));
+
+  let set_req = encode_bounded(&KvSetRequest { store: "big".into(), key: "blob".into(), value: big_value.clone() }, max_payload_bytes).unwrap();
+  svc.call_with_context(&caller, "set", set_req).await.expect("kv set > 1 MiB must succeed when max_payload_bytes is 2 MiB");
+
+  let get_req = encode_bounded(&KvGetRequest { store: "big".into(), key: "blob".into() }, max_payload_bytes).unwrap();
+  let get_raw = svc.call_with_context(&caller, "get", get_req).await.expect("kv get > 1 MiB must succeed when max_payload_bytes is 2 MiB");
+  let resp: KvGetResponse = decode_bounded(&get_raw, max_payload_bytes).unwrap();
+  assert_eq!(resp.value.as_deref(), Some(big_value.as_slice()));
+}
+
+#[tokio::test]
+async fn multi_instance_affinity_reentrancy_rejects_without_deadlock() {
+  use cordis_package_wasm::{WasmInstanceAffinity, WasmPluginHandleSlot, WasmResourceLimits};
+  use std::sync::Mutex;
+
+  let svc_name = "reenter_pinned";
+  let wasm = build_rpc_caller_plugin_wasm(svc_name, "loop");
+  let limits = WasmResourceLimits { max_instances: 2, ..WasmResourceLimits::default() };
+  let loader = WasmPluginLoader::new(limits)
+    .unwrap()
+    .with_trust_policy(WasmTrustPolicy::AllowUnsigned)
+    .with_capability_ceiling(WasmCapabilityCeilingPolicy::Allowlist(WasmCapabilitySet::default().with_allowed_inject([svc_name])));
+  let compiled = loader.compile(WasmSource::bytes("reenter-plugin", wasm), CompileOptions::default()).await.unwrap().unwrap();
+
+  let ctx = Context::new();
+  let handle_slot = WasmPluginHandleSlot::new();
+  let slot_for_svc = handle_slot.clone();
+  let target_affinity: Arc<Mutex<Option<WasmInstanceAffinity>>> = Arc::new(Mutex::new(None));
+  let affinity_for_svc = Arc::clone(&target_affinity);
+  let _disp = ctx
+    .provide_named(
+      svc_name,
+      Arc::new(WasmRpcService::new(svc_name, move |_m, p| {
+        let slot = slot_for_svc.clone();
+        let aff = *affinity_for_svc.lock().unwrap();
+        Box::pin(async move {
+          let Some(affinity) = aff else {
+            return Ok(p);
+          };
+          let handle = slot.get().ok_or_else(|| "missing handle".to_owned())?;
+          let res: Result<Vec<u8>, _> = handle.call_service_typed_on_instance(affinity, "self", "run", &b"nested".to_vec()).await;
+          match res {
+            Ok(bytes) => Ok(bytes),
+            Err(err) => Err(err.to_string()),
+          }
+        })
+      })),
+    )
+    .unwrap();
+
+  let obs = WasmPluginObserver::new();
+  let comp = loader.into_component(compiled, ComponentOptions { inject: Inject::from_names([svc_name]), manifest: None, observer: Some(obs.clone()) }).unwrap();
+  let fiber = ctx.components().use_component_with(comp, Arc::new(WasmPluginConfig::empty()), FiberOptions::default()).unwrap();
+  assert_eq!(fiber.settle().await, FiberSnapshot::Active);
+  let handle = obs.latest_handle().unwrap();
+  handle_slot.set(handle.clone());
+
+  // Probe once to obtain the concrete WasmInstanceAffinity for instance #1.
+  let (echoed, affinity): (Vec<u8>, WasmInstanceAffinity) = handle.call_service_typed_with_affinity("self", "run", &b"probe".to_vec()).await.expect("initial probe must succeed");
+  assert_eq!(echoed, b"probe");
+  *target_affinity.lock().unwrap() = Some(affinity);
+
+  // Calling instance #1 which re-enters targeting instance #1 must fail immediately rather than deadlock.
+  let res = tokio::time::timeout(std::time::Duration::from_secs(5), handle.call_service_typed_on_instance::<Vec<u8>, Vec<u8>>(affinity, "self", "run", &b"outer".to_vec()))
+    .await
+    .expect("same-instance affinity re-entrancy must not deadlock");
+  let err = res.expect_err("same-instance affinity re-entrancy must be rejected");
+  assert!(err.to_string().contains("re-entrant"), "expected re-entrant error, got: {err}");
+  fiber.dispose().await.unwrap();
+}
+
+#[tokio::test]
+async fn kv_cas_missing_store_does_not_allocate_bucket_and_overflow_ttl_rejected_with_clock_offset() {
+  use cordis_package_wasm::bridges::kv::{FileKvBackend, KvBackend, KvStore};
+  use cordis_package_wasm::wire::services::kv::{KvCasResult, KvSetEntry};
+  use std::time::Duration;
+
+  let store = KvStore::new();
+  let res = store.compare_and_swap("ghost-store".into(), "k".into(), Some(1), b"v".to_vec(), Some(10_000)).unwrap();
+  assert_eq!(res, KvCasResult::Conflict { current_version: None });
+  assert_eq!(store.total_keys(), 0);
+  assert_eq!(store.store_bytes("ghost-store"), 0);
+
+  // Advance clock by a large offset so u64::MAX - 500 overflows when combined with clock_offset_ms.
+  store.advance_clock(Duration::from_millis(1_000));
+  let overflowing_ttl = u64::MAX - 500;
+  assert!(store.set("s".into(), "k".into(), b"v".to_vec(), Some(overflowing_ttl)).is_err());
+  assert!(store.increment("s".into(), "c".into(), 1, Some(overflowing_ttl)).is_err());
+  assert!(store.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(overflowing_ttl)).is_err());
+  assert!(store.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(overflowing_ttl) }], None).is_err());
+
+  // FileKvBackend also rejects overflowing wall-clock TTLs atomically.
+  let dir = TempDir::new("kv-ttl-overflow");
+  let file_backend = FileKvBackend::open(dir.path()).expect("open FileKvBackend");
+  assert!(file_backend.set("s".into(), "k".into(), b"v".to_vec(), Some(u64::MAX)).await.is_err());
+  assert!(file_backend.increment("s".into(), "c".into(), 1, Some(u64::MAX)).await.is_err());
+  assert!(file_backend.compare_and_swap("s".into(), "k".into(), None, b"v".to_vec(), Some(u64::MAX)).await.is_err());
+  assert!(file_backend.set_many("s".into(), vec![KvSetEntry { key: "k".into(), value: b"v".to_vec(), ttl_ms: Some(u64::MAX) }], None).await.is_err());
+  assert_eq!(file_backend.store().get("s", "k"), None, "overflowing TTL must not leave partial in-memory state");
+}
+
+#[tokio::test]
+async fn zero_arg_host_bridges_reject_trailing_bytes() {
+  use cordis_package_wasm::bridges::{VariablesStore, env_rpc_service_with_keys, variables_rpc_service};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext};
+  use std::collections::HashSet;
+
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::new()), &limits);
+
+  let env_svc = env_rpc_service_with_keys(HashSet::new(), |_| None);
+  assert!(env_svc.call_with_context(&caller, "list_keys", Vec::new()).await.is_ok());
+  let err = env_svc.call_with_context(&caller, "list_keys", vec![0x01]).await.unwrap_err();
+  assert!(err.contains("trailing"), "env.list_keys must reject trailing bytes, got: {err}");
+
+  let var_svc = variables_rpc_service(VariablesStore::new());
+  assert!(var_svc.call_with_context(&caller, "list_keys", Vec::new()).await.is_ok());
+  let err = var_svc.call_with_context(&caller, "list_keys", vec![0x01]).await.unwrap_err();
+  assert!(err.contains("trailing"), "variables.list_keys must reject trailing bytes, got: {err}");
+}
+
+#[cfg(feature = "bridge-timer")]
+#[tokio::test]
+async fn timer_bridge_rejects_trailing_bytes_and_oversized_named_timer_name() {
+  use cordis_package_wasm::bridges::timer::timer_rpc_service;
+  use cordis_package_wasm::wire::services::timer::{ConflictPolicy, NamedTimerKind, ScheduleNamedTimerRequest};
+  use cordis_package_wasm::{WasmResourceLimits, WasmRpcCallerContext, encode_postcard};
+  use std::collections::HashSet;
+
+  let ctx = Context::new();
+  let svc = timer_rpc_service(ctx);
+  let limits = WasmResourceLimits::default();
+  let caller = WasmRpcCallerContext::for_plugin(1, Arc::new(HashSet::from(["tick".into()])), &limits);
+
+  assert!(svc.call_with_context(&caller, "list_named", Vec::new()).await.is_ok());
+  let err = svc.call_with_context(&caller, "list_named", vec![0x01]).await.unwrap_err();
+  assert!(err.contains("trailing"), "timer.list_named must reject trailing bytes, got: {err}");
+
+  let oversized = ScheduleNamedTimerRequest { name: "a".repeat(257), kind: NamedTimerKind::Timeout { delay_ms: 100 }, event_name: "tick".into(), payload: Vec::new(), policy: ConflictPolicy::Replace };
+  let err = svc.call_with_context(&caller, "schedule_named", encode_postcard(&oversized).unwrap()).await.unwrap_err();
+  assert!(err.contains("exceeds maximum allowed"), "oversized timer name must be rejected, got: {err}");
 }

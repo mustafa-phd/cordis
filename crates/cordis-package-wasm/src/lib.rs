@@ -1,5 +1,6 @@
 //! Minimal Wasmtime Component Model byte-bus host runtime for Cordis (`cordis:plugin@1.0.0`).
 
+#![forbid(unsafe_code)]
 #![recursion_limit = "256"]
 #![cfg_attr(not(any(feature = "std", feature = "host", all(feature = "safe-open", not(target_arch = "wasm32")))), no_std)]
 
@@ -1495,14 +1496,17 @@ pub mod manifest {
       Ok(())
     }
 
-    fn now_unix_secs() -> u64 {
+    fn current_unix_secs() -> Result<u64, WasmHostError> {
       #[cfg(not(target_arch = "wasm32"))]
       {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+        std::time::SystemTime::now()
+          .duration_since(std::time::UNIX_EPOCH)
+          .map(|d| d.as_secs())
+          .map_err(|e| sig_err(format!("system clock is before UNIX epoch; cannot verify signature validity window: {e}")))
       }
       #[cfg(target_arch = "wasm32")]
       {
-        0
+        Err(sig_err("system clock is unavailable on wasm32; pass an explicit timestamp via verify_wasm_envelope_at or verify_wasm_envelope_with_digest_at"))
       }
     }
 
@@ -1551,7 +1555,7 @@ pub mod manifest {
     pub fn verify_wasm_envelope(
       store: &TrustStore, wasm: &[u8], env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-      verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, now_unix_secs())
+      verify_wasm_envelope_with_digest_at(store, blake3_hash(wasm), env, expected_name, expected_manifest, current_unix_secs()?)
     }
 
     pub fn verify_wasm_envelope_at(
@@ -1563,7 +1567,7 @@ pub mod manifest {
     pub fn verify_wasm_envelope_with_digest(
       store: &TrustStore, actual: Blake3Hash, env: &WasmSignedEnvelope, expected_name: Option<&str>, expected_manifest: Option<&WasmPluginManifest>,
     ) -> Result<VerifiedWasmArtifact, WasmHostError> {
-      verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, now_unix_secs())
+      verify_wasm_envelope_with_digest_at(store, actual, env, expected_name, expected_manifest, current_unix_secs()?)
     }
 
     pub fn verify_wasm_envelope_with_digest_at(
