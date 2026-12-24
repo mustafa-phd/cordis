@@ -21,8 +21,8 @@ use cordis_integrity::codec::{PostcardDecodeError, decode_postcard_with_limits, 
 use cordis_integrity::{Blake3Hash, Blake3Hasher, IntegrityError, IntegrityLedger};
 use cordis_ssr::{
   CloseTagScan, Html, HtmlStream, PageInfo, RenderHead, RenderOptions, SsrError, decode_entities, find_raw_tag_close, fragment, h, html_tag_name_len, is_event_handler_attr, is_raw_text_tag,
-  is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, sanitize_srcset_attr, sanitize_url_attr, scan_close_tag,
-  scan_close_tag_exact, scan_close_tag_exact_status, scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, write_escaped_attr, write_escaped_text,
+  is_srcdoc_attr, is_srcset_attr, is_url_attr, is_void_tag, raw, render_stream_with_options, render_to_string_with_options, scan_close_tag, scan_close_tag_exact, scan_close_tag_exact_status,
+  scan_close_tag_status, scan_html_attr, scan_markup_decl, scan_tag_open, try_suspense_with_fallback, visit_sanitized_srcset_attr, visit_sanitized_url_attr, write_escaped_attr, write_escaped_text,
 };
 use futures_util::{future::BoxFuture, stream::Stream};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -136,40 +136,7 @@ pub fn template_value_from_postcard_map(bytes: &[u8]) -> Result<HashMap<String, 
 }
 
 pub fn alloc_weight_capped(value: &TemplateValue, limit: usize) -> usize {
-  let (mut total, mut st) = (0usize, vec![value]);
-  while let Some(node) = st.pop() {
-    match node {
-      TemplateValue::String(s) => total = total.saturating_add(s.len().max(1)),
-      TemplateValue::List(v) => {
-        total = total.saturating_add(1);
-        let lower = total.saturating_add(st.len()).saturating_add(v.len());
-        if lower > limit {
-          return lower;
-        }
-        st.extend(v);
-      }
-      TemplateValue::Map(m) => {
-        total = total.saturating_add(1);
-        let lower = total.saturating_add(st.len()).saturating_add(m.len().saturating_mul(2));
-        if lower > limit {
-          return lower;
-        }
-        for (k, v) in m {
-          total = total.saturating_add(k.len().max(1));
-          let bound = total.saturating_add(st.len()).saturating_add(1);
-          if bound > limit {
-            return bound;
-          }
-          st.push(v);
-        }
-      }
-      _ => total = total.saturating_add(1),
-    }
-    if total > limit {
-      return total;
-    }
-  }
-  total
+  value.alloc_weight_capped(limit)
 }
 
 pub const DEFAULT_SLOT: &str = "default";
@@ -2193,6 +2160,37 @@ fn write_charged(min_len: usize, precharged: usize, quote: bool, budget: &mut Vm
   Ok(())
 }
 
+fn write_sanitized_charged(s: &str, srcset: bool, precharged: usize, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>) -> Result<(), TemplateError> {
+  if s.is_empty() {
+    return Ok(());
+  }
+  budget.charge_fuel(s.len().div_ceil(STR_CMP_CHUNK) as u64, sp)?;
+  let buf = out_buf(segs);
+  let before = buf.len();
+  let mut credit = precharged;
+  let mut emit = |seg: &str| -> Result<(), TemplateError> {
+    if seg.len() > credit && seg.len() - credit > budget.remaining_alloc() {
+      return budget.charge_alloc(seg.len() - credit, sp);
+    }
+    let seg_start = buf.len();
+    write_escaped_attr(seg, buf);
+    let written = buf.len() - seg_start;
+    if written > credit {
+      budget.charge_alloc(written - credit, sp)?;
+      credit = 0;
+    } else {
+      credit -= written;
+    }
+    Ok(())
+  };
+  let res = if srcset { visit_sanitized_srcset_attr(s, &mut emit) } else { visit_sanitized_url_attr(s, &mut emit) };
+  if let Err(e) = res {
+    buf.truncate(before);
+    return Err(e);
+  }
+  Ok(())
+}
+
 fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec<Seg>, mode: WriteMode, precharged: usize) -> Result<(), TemplateError> {
   let write_esc = |text: &str, quote: bool, esc: fn(&str, &mut String), budget: &mut VmBudget, segs: &mut Vec<Seg>| {
     write_charged(text.len().saturating_add(if quote { 2 } else { 0 }), precharged, quote, budget, sp, segs, |buf| {
@@ -2210,8 +2208,8 @@ fn write_str_mode(s: &str, budget: &mut VmBudget, sp: SourceSpan, segs: &mut Vec
     WriteMode::Escaped(EscapeContext::Text) => write_esc(s, false, write_escaped_text, budget, segs),
     WriteMode::Escaped(EscapeContext::AttrQuoted) => write_esc(s, false, write_escaped_attr, budget, segs),
     WriteMode::Escaped(EscapeContext::AttrUnquoted) => write_esc(s, true, write_escaped_attr, budget, segs),
-    WriteMode::Escaped(EscapeContext::UrlAttr) => write_esc(&sanitize_url_attr(s), false, write_escaped_attr, budget, segs),
-    WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_esc(&sanitize_srcset_attr(s), false, write_escaped_attr, budget, segs),
+    WriteMode::Escaped(EscapeContext::UrlAttr) => write_sanitized_charged(s, false, precharged, budget, sp, segs),
+    WriteMode::Escaped(EscapeContext::SrcsetAttr) => write_sanitized_charged(s, true, precharged, budget, sp, segs),
     WriteMode::Raw | WriteMode::Escaped(EscapeContext::ForbiddenAttr) => Ok(()),
   }
 }
@@ -2412,7 +2410,11 @@ impl Eval<'_> {
         }
         IrOp::SanitizedAttr { kind, parts, span } => {
           let tmp_segs = self.eval_buffered(parts, frame, out, *span, true, false)?;
-          let combined: String = tmp_segs.into_iter().filter_map(|seg| if let Seg::Ready(s) = seg { Some(s) } else { None }).collect();
+          let mut it = tmp_segs.into_iter().filter_map(|seg| if let Seg::Ready(s) = seg { Some(s) } else { None });
+          let mut combined = it.next().unwrap_or_default();
+          for s in it {
+            combined.push_str(&s);
+          }
           let ctx = if *kind == SanitizedAttrKind::Url { EscapeContext::UrlAttr } else { EscapeContext::SrcsetAttr };
           write_str_mode(&combined, self.budget, *span, out.segs, WriteMode::Escaped(ctx), 0)?;
         }
