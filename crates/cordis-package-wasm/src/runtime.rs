@@ -1213,6 +1213,7 @@ caller_limit_getters!(
   min_timer_interval_ms: u64,
   max_outbound_http_timeout_ms: u64,
   max_open_http_streams: usize,
+  max_inbound_stream_bytes: usize,
 );
 
 enum WasmRpcOutput {

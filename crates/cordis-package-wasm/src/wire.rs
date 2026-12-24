@@ -620,6 +620,7 @@ pub mod services {
     wire_dto! {
       RegisterRouteRequest { method: String, path: String, event_name: String };
       HttpRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body: Vec<u8> };
+      HttpStreamingRequestEnvelope { method: String, url: String, path: String, query: Vec<(String, String)>, headers: Vec<(String, String)>, params: BTreeMap<String, String>, body_stream_id: u64 };
       HttpResponseEnvelope { status: u16, status_text: String, headers: Vec<(String, String)>, body: Vec<u8> };
       HttpStreamRouteResponse { status: u16, status_text: String, headers: Vec<(String, String)>, stream_id: u64, initial_chunk: Vec<u8>, eof: bool };
     }
@@ -679,6 +680,22 @@ pub mod services {
       }
     }
 
+    impl HttpStreamingRequestEnvelope {
+      pub fn header(&self, name: &str) -> Option<&str> {
+        self.headers.iter().find(|(k, _)| k.eq_ignore_ascii_case(name)).map(|(_, v)| v.as_str())
+      }
+      pub fn query_param(&self, name: &str) -> Option<&str> {
+        self.query.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
+      }
+      pub fn param(&self, name: &str) -> Option<&str> {
+        self.params.get(name).map(String::as_str)
+      }
+      #[inline]
+      pub fn validate_headers(&self) -> Result<(), &'static str> {
+        super::http::validate_http_headers(&self.headers)
+      }
+    }
+
     impl HttpResponseEnvelope {
       pub fn new(status: u16, body: Vec<u8>) -> Self {
         Self { status, status_text: String::new(), headers: alloc::vec![("content-type".to_string(), POSTCARD_CONTENT_TYPE.to_string())], body }
@@ -709,7 +726,7 @@ pub mod services {
       }
     }
 
-    impl_validated_envelope_codec!(HttpRequestEnvelope, HttpResponseEnvelope);
+    impl_validated_envelope_codec!(HttpRequestEnvelope, HttpStreamingRequestEnvelope, HttpResponseEnvelope);
     impl_http_response_common!(HttpResponseEnvelope, HttpStreamRouteResponse);
 
     impl HttpStreamRouteResponse {
@@ -736,6 +753,10 @@ pub mod services {
     pub type HttpStreamChunkResponse = super::http::HttpStreamReadResponse;
     pub type HttpStreamRouteCloseRequest = super::http::HttpStreamCloseRequest;
     pub type HttpStreamRouteCloseResponse = super::http::HttpStreamCloseResponse;
+    pub type HttpRequestBodyReadRequest = super::http::HttpStreamReadRequest;
+    pub type HttpRequestBodyReadResponse = super::http::HttpStreamReadResponse;
+    pub type HttpRequestBodyCloseRequest = super::http::HttpStreamCloseRequest;
+    pub type HttpRequestBodyCloseResponse = super::http::HttpStreamCloseResponse;
   }
 
   pub mod ssr {
