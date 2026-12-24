@@ -616,3 +616,41 @@ pub async fn poll_until(timeout: std::time::Duration, poll_interval: std::time::
   .await
   .is_ok()
 }
+
+pub async fn compile_bytes(
+  loader: &cordis_package_wasm::WasmPluginLoader, name: impl Into<String>, bytes: Vec<u8>, opts: cordis_package_wasm::CompileOptions,
+) -> Result<cordis_package_wasm::CompiledWasmPlugin, cordis_package_wasm::WasmHostError> {
+  loader.compile(cordis_package_wasm::WasmSource::Bytes { name: name.into(), bytes }, opts).await.map(|o| o.expect("compile_bytes without skip_if_digest returns Some"))
+}
+
+pub async fn compile_file(
+  loader: &cordis_package_wasm::WasmPluginLoader, path: impl Into<PathBuf>, opts: cordis_package_wasm::CompileOptions,
+) -> Result<cordis_package_wasm::CompiledWasmPlugin, cordis_package_wasm::WasmHostError> {
+  loader.compile(cordis_package_wasm::WasmSource::File(path.into()), opts).await.map(|o| o.expect("compile_file without skip_if_digest returns Some"))
+}
+
+pub fn opts_manifest(manifest: cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::CompileOptions {
+  cordis_package_wasm::CompileOptions { manifest: Some(manifest), ..cordis_package_wasm::CompileOptions::default() }
+}
+
+pub fn opts_envelope(envelope: cordis_package_wasm::WasmSignedEnvelope) -> cordis_package_wasm::CompileOptions {
+  cordis_package_wasm::CompileOptions { envelope: Some(envelope), ..cordis_package_wasm::CompileOptions::default() }
+}
+
+pub fn comp_opts_manifest(manifest: cordis_package_wasm::WasmPluginManifest, observer: Option<cordis_package_wasm::WasmPluginObserver>) -> cordis_package_wasm::ComponentOptions {
+  cordis_package_wasm::ComponentOptions { inject: Default::default(), manifest: Some(manifest), observer }
+}
+
+pub fn sign_manifest_inline(kp: &cordis_integrity::MlDsa65Keypair, wasm_bytes: &[u8], manifest: &cordis_package_wasm::WasmPluginManifest) -> cordis_package_wasm::WasmSignedEnvelope {
+  cordis_package_wasm::sign_wasm_artifact(kp.secret_key(), wasm_bytes, Some(manifest.name.clone()), Some(manifest)).unwrap()
+}
+
+pub async fn mount_with_manifest(
+  ctx: &cordis_core::Context, loader: &cordis_package_wasm::WasmPluginLoader, compiled: cordis_package_wasm::CompiledWasmPlugin, manifest: cordis_package_wasm::WasmPluginManifest,
+  cfg: cordis_package_wasm::WasmPluginConfig, observer: Option<cordis_package_wasm::WasmPluginObserver>,
+) -> (cordis_core::Fiber, cordis_core::FiberSnapshot) {
+  let comp = loader.into_component(compiled, comp_opts_manifest(manifest, observer)).unwrap();
+  let fiber = ctx.components().use_component_with(comp, std::sync::Arc::new(cfg), cordis_core::FiberOptions::default()).unwrap();
+  let snap = fiber.settle().await;
+  (fiber, snap)
+}
