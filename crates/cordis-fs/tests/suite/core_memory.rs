@@ -630,3 +630,87 @@ async fn memory_fs_mkdir_through_symlink_emits_resolved_watch_url() {
 
   watcher.dispose();
 }
+
+#[tokio::test]
+async fn memory_fs_deep_mkdir_symlinks_metadata_and_quotas() {
+  let fs = mounted_mem();
+  let depth = 40usize;
+  let deep_dir: String = (0..depth).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+  let deep_dir_url = format!("memory:///{deep_dir}");
+  let deep_file_url = format!("{deep_dir_url}/leaf.txt");
+
+  // Recursive mkdir at depth >= 32 (and idempotent repeat + shared prefix branch).
+  fs.mkdir_all(deep_dir_url.as_str()).await.unwrap();
+  fs.mkdir_all(deep_dir_url.as_str()).await.unwrap();
+  let branch_dir_url = format!("memory:///{}/branch/leaf", (0..32).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/"));
+  fs.mkdir_all(branch_dir_url.as_str()).await.unwrap();
+
+  // Read, write, metadata, truncate, copy, rename, and remove at depth 40.
+  fs.write_file(deep_file_url.as_str(), "hello-deep-memory").await.unwrap();
+  assert_eq!(fs.read_text(deep_file_url.as_str()).await.unwrap(), "hello-deep-memory");
+  fs.set_permissions(deep_file_url.as_str(), 0o600).await.unwrap();
+  fs.file(deep_file_url.as_str()).unwrap().set_times(FileTimes { accessed_ms: None, modified_ms: Some(1_700_000_000_000) }).await.unwrap();
+  let st = fs.stat(deep_file_url.as_str()).await.unwrap();
+  assert_eq!(st.entry_type, EntryType::File);
+  assert_eq!(st.size, 17);
+  assert_eq!(st.mode, Some(0o600));
+  assert_eq!(st.mtime_ms, 1_700_000_000_000);
+  fs.truncate(deep_file_url.as_str(), 10).await.unwrap();
+  assert_eq!(fs.read_text(deep_file_url.as_str()).await.unwrap(), "hello-deep");
+
+  let cp_url = format!("{deep_dir_url}/copy.txt");
+  assert_eq!(fs.copy(deep_file_url.as_str(), cp_url.as_str()).await.unwrap(), 10);
+  let mv_url = format!("{deep_dir_url}/moved.txt");
+  fs.rename(cp_url.as_str(), mv_url.as_str()).await.unwrap();
+  assert_eq!(fs.read_text(mv_url.as_str()).await.unwrap(), "hello-deep");
+  fs.remove(mv_url.as_str()).await.unwrap();
+  assert!(!fs.exists(mv_url.as_str()).await.unwrap());
+
+  // Deep relative (`..`), absolute, and chained symlinks + recursive mkdir through deep symlink.
+  let sibling_file = format!("{branch_dir_url}/target.txt");
+  fs.write_file(sibling_file.as_str(), "via-symlink").await.unwrap();
+  let up = vec![".."; depth - 32].join("/");
+  let rel_link = format!("{deep_dir_url}/rel_link");
+  fs.symlink(format!("{up}/branch/leaf/target.txt"), rel_link.as_str()).await.unwrap();
+  assert_eq!(fs.read_text(rel_link.as_str()).await.unwrap(), "via-symlink");
+  assert_eq!(fs.realpath(rel_link.as_str()).await.unwrap().as_str(), sibling_file);
+
+  let abs_link = format!("{deep_dir_url}/abs_link");
+  fs.symlink(format!("/{deep_dir}/leaf.txt"), abs_link.as_str()).await.unwrap();
+  assert_eq!(fs.read_text(abs_link.as_str()).await.unwrap(), "hello-deep");
+  assert_eq!(fs.realpath(abs_link.as_str()).await.unwrap().as_str(), deep_file_url);
+
+  let dir_link = format!("{deep_dir_url}/dir_link");
+  fs.symlink(format!("{up}/branch/leaf"), dir_link.as_str()).await.unwrap();
+  fs.mkdir_all(format!("{dir_link}/sub1/sub2")).await.unwrap();
+  assert_eq!(fs.stat(format!("{branch_dir_url}/sub1/sub2")).await.unwrap().entry_type, EntryType::Directory);
+
+  // Symlink loops (self-loop and mutual 2-cycle) must fail cleanly with InvalidPath.
+  let self_loop = format!("{deep_dir_url}/self_loop");
+  fs.symlink("self_loop", self_loop.as_str()).await.unwrap();
+  assert_eq!(fs.read_text(self_loop.as_str()).await.unwrap_err().code, FsErrorCode::InvalidPath);
+  assert_eq!(fs.realpath(self_loop.as_str()).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  let loop_a = format!("{deep_dir_url}/loop_a");
+  let loop_b = format!("{deep_dir_url}/loop_b");
+  fs.symlink("loop_b", loop_a.as_str()).await.unwrap();
+  fs.symlink("loop_a", loop_b.as_str()).await.unwrap();
+  assert_eq!(fs.stat(loop_a.as_str()).await.unwrap_err().code, FsErrorCode::InvalidPath);
+
+  // Quota enforcement on deep recursive mkdir and writes.
+  let qfs = Fs::new();
+  let _qm = qfs.mount("qm:", Arc::new(MemoryFs::new().with_max_entries(35).with_max_total_bytes(16))).unwrap();
+  // 40-level mkdir exceeds max_entries (35) and must not leak partial directories.
+  let too_many: String = (0..40).map(|i| format!("q{i}")).collect::<Vec<_>>().join("/");
+  assert!(qfs.mkdir_all(format!("qm:///{too_many}")).await.is_err());
+  assert!(!qfs.exists("qm:///q0").await.unwrap());
+  // 34-level mkdir fits within 35 entries, leaving 1 entry for a file.
+  let fits: String = (0..34).map(|i| format!("k{i}")).collect::<Vec<_>>().join("/");
+  qfs.mkdir_all(format!("qm:///{fits}")).await.unwrap();
+  qfs.write_file(format!("qm:///{fits}/ok.txt"), "1234567890123456").await.unwrap();
+  assert!(qfs.write_file(format!("qm:///{fits}/extra.txt"), "x").await.is_err());
+  assert!(qfs.truncate(format!("qm:///{fits}/ok.txt"), 17).await.is_err());
+  // Exceeding default max_path_depth (64) is rejected.
+  let too_deep: String = (0..65).map(|i| format!("z{i}")).collect::<Vec<_>>().join("/");
+  assert_eq!(fs.mkdir_all(format!("memory:///{too_deep}")).await.unwrap_err().code, FsErrorCode::InvalidPath);
+}

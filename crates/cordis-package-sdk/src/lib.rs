@@ -1189,37 +1189,71 @@ pub mod runtime {
     out
   }
 
+  fn finish_middleware_output(res: HttpResponseEnvelope, stashed: Option<HttpStreamBody>, is_outbound_streaming: bool) -> HttpRouteOutput {
+    if !is_outbound_streaming {
+      return HttpRouteOutput::Buffered(res);
+    }
+    let body = match stashed {
+      Some(mut body) if res.body.is_empty() => {
+        (body.status, body.status_text, body.headers) = (res.status, res.status_text, res.headers);
+        body
+      }
+      _ => HttpStreamBody { status: res.status, status_text: res.status_text, headers: res.headers, initial_chunk: res.body, eof: true, producer: None, on_close: None },
+    };
+    HttpRouteOutput::Streaming(body)
+  }
+
   fn apply_middlewares(mut routes: Vec<HttpRouteEntry>, middlewares: Vec<HttpMiddleware>) -> Vec<HttpRouteEntry> {
     for mw in middlewares.into_iter().rev() {
       for entry in &mut routes {
-        let HttpRouteHandler::Buffered(inner_slot) = &mut entry.handler else {
-          continue;
-        };
-        let mut inner = core::mem::replace(inner_slot, Box::new(|_| unreachable!()));
-        let (layer, is_streaming) = (Arc::clone(&mw), entry.kind == HttpRouteKind::Streaming);
-        *inner_slot = Box::new(move |req| {
-          let mut stashed: Option<HttpStreamBody> = None;
-          let mut next = |req: HttpRequestEnvelope| match inner(req)? {
-            HttpRouteOutput::Buffered(res) => Ok(res),
-            HttpRouteOutput::Streaming(mut body) => {
-              let head = HttpResponseEnvelope { status: body.status, status_text: core::mem::take(&mut body.status_text), headers: core::mem::take(&mut body.headers), body: Vec::new() };
-              stashed = Some(body);
-              Ok(head)
-            }
-          };
-          let res = layer(req, &mut next)?;
-          if !is_streaming {
-            return Ok(HttpRouteOutput::Buffered(res));
+        let is_outbound_streaming = matches!(entry.kind, HttpRouteKind::Streaming | HttpRouteKind::DuplexStreaming);
+        let layer = Arc::clone(&mw);
+        match &mut entry.handler {
+          HttpRouteHandler::Buffered(inner_slot) => {
+            let mut inner = core::mem::replace(inner_slot, Box::new(|_| unreachable!()));
+            *inner_slot = Box::new(move |req| {
+              let mut stashed: Option<HttpStreamBody> = None;
+              let mut next = |req: HttpRequestEnvelope| match inner(req)? {
+                HttpRouteOutput::Buffered(res) => Ok(res),
+                HttpRouteOutput::Streaming(mut body) => {
+                  let head = HttpResponseEnvelope { status: body.status, status_text: core::mem::take(&mut body.status_text), headers: core::mem::take(&mut body.headers), body: Vec::new() };
+                  stashed = Some(body);
+                  Ok(head)
+                }
+              };
+              let res = layer(req, &mut next)?;
+              Ok(finish_middleware_output(res, stashed, is_outbound_streaming))
+            });
           }
-          let body = match stashed {
-            Some(mut body) if res.body.is_empty() => {
-              (body.status, body.status_text, body.headers) = (res.status, res.status_text, res.headers);
-              body
-            }
-            _ => HttpStreamBody { status: res.status, status_text: res.status_text, headers: res.headers, initial_chunk: res.body, eof: true, producer: None, on_close: None },
-          };
-          Ok(HttpRouteOutput::Streaming(body))
-        });
+          HttpRouteHandler::InboundStream(inner_slot) => {
+            let mut inner = core::mem::replace(inner_slot, Box::new(|_| unreachable!()));
+            *inner_slot = Box::new(move |req: IncomingRequest| {
+              let IncomingRequest { method, url, path, query, headers, params, body } = req;
+              let meta_req = HttpRequestEnvelope { method, url, path, query, headers, params, body: Vec::new() };
+              let mut body_slot = Some(body);
+              let mut stashed: Option<HttpStreamBody> = None;
+              let mut next = |mw_req: HttpRequestEnvelope| {
+                let body = body_slot.take().ok_or_else(|| String::from("middleware called next() more than once on inbound streaming route"))?;
+                let forwarded = IncomingRequest { method: mw_req.method, url: mw_req.url, path: mw_req.path, query: mw_req.query, headers: mw_req.headers, params: mw_req.params, body };
+                match inner(forwarded)? {
+                  HttpRouteOutput::Buffered(res) => Ok(res),
+                  HttpRouteOutput::Streaming(mut stream_body) => {
+                    let head = HttpResponseEnvelope {
+                      status: stream_body.status,
+                      status_text: core::mem::take(&mut stream_body.status_text),
+                      headers: core::mem::take(&mut stream_body.headers),
+                      body: Vec::new(),
+                    };
+                    stashed = Some(stream_body);
+                    Ok(head)
+                  }
+                }
+              };
+              let res = layer(meta_req, &mut next)?;
+              Ok(finish_middleware_output(res, stashed, is_outbound_streaming))
+            });
+          }
+        }
       }
     }
     routes

@@ -1429,6 +1429,12 @@ mod runtime {
   struct HeadState {
     hoisted: HeadCollector,
     pre: Option<String>,
+    close_tag: Option<&'static str>,
+  }
+  impl HeadState {
+    fn pre_len(&self) -> usize {
+      self.pre.as_ref().map_or(0, String::len).saturating_add(self.close_tag.map_or(0, |t| t.len() + 3))
+    }
   }
 
   async fn await_timeout<T, F: Future<Output = Result<T, SsrError>>>(fut: F, boundary: Option<Duration>, rem: Option<Duration>, label: &str, id: u64) -> Result<T, SsrError> {
@@ -1547,10 +1553,19 @@ mod runtime {
       _ => 0,
     }
   }
+  fn take_prefix_keeping_cap(out: &mut String) -> String {
+    if out.capacity() >= 512 && out.len().saturating_mul(4) <= out.capacity() {
+      let s = out.as_str().to_owned();
+      out.clear();
+      s
+    } else {
+      std::mem::take(out)
+    }
+  }
   fn push_seg(segs: &mut Vec<Seg>, out: &mut String, seg: Seg, budget: &mut WalkBudget) {
     if !out.is_empty() {
       budget.base_bytes = budget.base_bytes.saturating_add(out.len());
-      segs.push(Seg::Html(std::mem::take(out)));
+      segs.push(Seg::Html(take_prefix_keeping_cap(out)));
     }
     segs.push(seg);
   }
@@ -1691,7 +1706,7 @@ mod runtime {
                   hs.hoisted.extend(ch);
                   if hs.pre.is_none() {
                     budget.base_bytes = budget.base_bytes.saturating_add(out.len());
-                    hs.pre = Some(std::mem::take(out));
+                    hs.pre = Some(take_prefix_keeping_cap(out));
                   }
                   out.extend(["</", tag, ">"]);
                 } else {
@@ -1761,11 +1776,16 @@ mod runtime {
     }
   }
 
-  fn assemble_head(pre: Option<String>, mut head: String, mut post: String, extra: usize) -> String {
+  fn assemble_head(pre: Option<String>, close_tag: Option<&'static str>, mut head: String, mut post: String, extra: usize) -> String {
     match pre {
       Some(mut p) => {
-        p.reserve(head.len() + post.len() + extra);
-        p.extend([head.as_str(), post.as_str()]);
+        let close_len = close_tag.map_or(0, |t| t.len() + 3);
+        p.reserve_exact(head.len() + close_len + post.len() + extra);
+        p.push_str(&head);
+        if let Some(tag) = close_tag {
+          p.extend(["</", tag, ">"]);
+        }
+        p.push_str(&post);
         p
       }
       None if head.is_empty() => {
@@ -1774,7 +1794,7 @@ mod runtime {
       }
       None => match find_raw_tag_close(&post, "head").map_or(0, |(p, _)| p) {
         0 => {
-          head.reserve(post.len() + extra);
+          head.reserve_exact(post.len() + extra);
           head.push_str(&post);
           head
         }
@@ -1990,7 +2010,7 @@ mod runtime {
       core.nid = nid;
       core.island_emitted = has_island;
       if pending.is_empty() {
-        let mut init = assemble_head(hs.pre, head_html, shell, 0);
+        let mut init = assemble_head(hs.pre, None, head_html, shell, 0);
         if let Err(e) = maybe_append_island_runtime(&mut init, has_island, opts.nonce.as_deref(), opts.nonce_policy).and_then(|()| check_max_bytes(init.len(), opts.max_output_bytes)) {
           return fail(e);
         }
@@ -2004,7 +2024,7 @@ mod runtime {
       write_script_open(&mut open, nonce);
       let tail = shell.ends_with(CLOSING_TAIL).then(|| shell.split_off(shell.len() - CLOSING_TAIL.len()));
       let extra = open.len() + SWAP_RUNTIME_BODY.len() + 9 + usize::from(has_island) * (open.len() + ISLAND_RUNTIME_BODY.len() + 9);
-      let mut init = assemble_head(hs.pre, head_html, shell, extra);
+      let mut init = assemble_head(hs.pre, None, head_html, shell, extra);
       init.extend([open.as_str(), SWAP_RUNTIME_BODY, "</script>"]);
       if has_island {
         init.extend([open.as_str(), ISLAND_RUNTIME_BODY, "</script>"]);
@@ -2098,7 +2118,7 @@ mod runtime {
     }
 
     fn check_in_order_limit(&self, out_len: usize) -> Option<SsrError> {
-      self.core.check_total(self.core.emitted_bytes.saturating_add(out_len).saturating_add(self.io().hs.pre.as_ref().map_or(0, String::len))).err()
+      self.core.check_total(self.core.emitted_bytes.saturating_add(out_len).saturating_add(self.io().hs.pre_len())).err()
     }
 
     fn drain_queue(&mut self, q: &mut VecDeque<Seg>, out: &mut String, hoist_head: bool) -> DrainStop {
@@ -2180,8 +2200,10 @@ mod runtime {
             hs.hoisted.extend(ch);
             if hs.pre.is_none() {
               hs.pre = Some(std::mem::take(out));
+              hs.close_tag = Some(tag);
+            } else {
+              out.extend(["</", tag, ">"]);
             }
-            out.extend(["</", tag, ">"]);
           }
           Seg::HeadTag(tag, ch) => match self.walk_in_order(Html::Fragment(ch), out.len(), false, 0) {
             Ok(mut segs) => {
@@ -2196,7 +2218,7 @@ mod runtime {
             Some(Err(e)) => {
               if let Some(node) = self.core.err_fbs.remove(&id) {
                 let (node, _) = self.core.filter_head_slot(id, node);
-                let mut budget = self.core.budget(self.io().hs.pre.as_ref().map_or(0, String::len));
+                let mut budget = self.core.budget(self.io().hs.pre_len());
                 let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
                 walk_v([node], out, None, io.head_tmpl.as_deref_mut(), None, &mut io.has_island, &mut budget);
                 if let Some(le) = budget.err.take() {
@@ -2256,20 +2278,26 @@ mod runtime {
     }
 
     async fn flush_head(&mut self, is_final: bool) -> Result<Option<String>, SsrError> {
-      let (nodes, pre, out_len) = {
+      let (nodes, pre, close_tag, pre_len, out_len) = {
         let EngineMode::InOrder(io) = &mut self.mode else { unreachable!() };
-        (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.out.len())
+        let pre_len = io.hs.pre_len();
+        (std::mem::take(&mut io.hs.hoisted).drain_keys(&mut self.core.em, &mut self.core.head_keys), io.hs.pre.take(), io.hs.close_tag.take(), pre_len, io.out.len())
       };
       self.core.synthesize_links(&nodes);
       let mut head_html = String::new();
       if !nodes.is_empty() {
-        let extra = pre.as_ref().map_or(0, String::len).saturating_add(out_len);
+        let extra = pre_len.saturating_add(out_len);
         let mut hq = VecDeque::from(self.walk_in_order(Html::Fragment(nodes), extra, true, 0)?);
         self.drain_to_completion(&mut hq, &mut head_html, false).await?;
       }
-      let io = self.io_mut();
-      let mut chunk = (pre.is_some() || !io.out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, head_html, std::mem::take(&mut io.out), 0));
-      if is_final && io.has_island && !self.core.island_emitted {
+      let (has_island, out) = {
+        let io = self.io_mut();
+        (io.has_island, std::mem::take(&mut io.out))
+      };
+      let need_island = is_final && has_island && !self.core.island_emitted;
+      let island_extra = if need_island { ISLAND_RUNTIME_BODY.len() + 26 + self.core.nonce.as_deref().map_or(0, str::len) } else { 0 };
+      let mut chunk = (pre.is_some() || close_tag.is_some() || !out.is_empty() || !head_html.is_empty()).then(|| assemble_head(pre, close_tag, head_html, out, island_extra));
+      if need_island {
         self.core.island_emitted = true;
         maybe_append_island_runtime(chunk.get_or_insert_with(String::new), true, self.core.nonce.as_deref(), self.core.nonce_policy)?;
       }
@@ -2796,27 +2824,26 @@ mod runtime {
     }
     o.push_str(&s[last..]);
   }
-  pub fn write_escaped_attr(s: &str, o: &mut String) {
+  #[inline]
+  fn find_attr_esc(s: &str) -> Option<(Option<usize>, Option<usize>)> {
     let b = s.as_bytes();
     let next_a = memchr3(b'&', b'<', b'>', b);
     let next_b = memchr2(b'"', b'\'', &b[..next_a.unwrap_or(b.len())]);
-    if next_a.is_none() && next_b.is_none() {
-      o.push_str(s);
+    (next_a.is_some() || next_b.is_some()).then_some((next_a, next_b))
+  }
+  pub fn write_escaped_attr(s: &str, o: &mut String) {
+    if let Some((a, b)) = find_attr_esc(s) {
+      write_escaped_attr_from(s, a, b, o);
     } else {
-      write_escaped_attr_from(s, next_a, next_b, o);
+      o.push_str(s);
     }
   }
   pub fn escape_attr(s: &str) -> Cow<'_, str> {
-    let b = s.as_bytes();
-    let next_a = memchr3(b'&', b'<', b'>', b);
-    let next_b = memchr2(b'"', b'\'', &b[..next_a.unwrap_or(b.len())]);
-    if next_a.is_none() && next_b.is_none() {
-      Cow::Borrowed(s)
-    } else {
+    find_attr_esc(s).map_or(Cow::Borrowed(s), |(a, b)| {
       let mut o = String::with_capacity(s.len().saturating_add(8));
-      write_escaped_attr_from(s, next_a, next_b, &mut o);
+      write_escaped_attr_from(s, a, b, &mut o);
       Cow::Owned(o)
-    }
+    })
   }
   #[inline]
   fn find_line_sep(b: &[u8], mut i: usize, limit: usize) -> Option<usize> {
@@ -2850,27 +2877,26 @@ mod runtime {
     }
     o.push_str(&s[last..]);
   }
-  pub fn write_escaped_script_json(s: &str, o: &mut String) {
+  #[inline]
+  fn find_script_json_esc(s: &str) -> Option<(Option<usize>, Option<usize>)> {
     let b = s.as_bytes();
     let next_a = memchr3(b'<', b'>', b'&', b);
     let next_ls = find_line_sep(b, 0, next_a.unwrap_or(b.len()));
-    if next_a.is_none() && next_ls.is_none() {
-      o.push_str(s);
+    (next_a.is_some() || next_ls.is_some()).then_some((next_a, next_ls))
+  }
+  pub fn write_escaped_script_json(s: &str, o: &mut String) {
+    if let Some((a, ls)) = find_script_json_esc(s) {
+      write_escaped_script_json_from(s, a, ls, o);
     } else {
-      write_escaped_script_json_from(s, next_a, next_ls, o);
+      o.push_str(s);
     }
   }
   pub fn escape_script_json(s: &str) -> Cow<'_, str> {
-    let b = s.as_bytes();
-    let next_a = memchr3(b'<', b'>', b'&', b);
-    let next_ls = find_line_sep(b, 0, next_a.unwrap_or(b.len()));
-    if next_a.is_none() && next_ls.is_none() {
-      Cow::Borrowed(s)
-    } else {
+    find_script_json_esc(s).map_or(Cow::Borrowed(s), |(a, ls)| {
       let mut o = String::with_capacity(s.len().saturating_add(8));
-      write_escaped_script_json_from(s, next_a, next_ls, &mut o);
+      write_escaped_script_json_from(s, a, ls, &mut o);
       Cow::Owned(o)
-    }
+    })
   }
   fn is_tag_match(s: &str, pre: &str, tag: &[u8], allow_eof: bool) -> bool {
     s.strip_prefix(pre).is_some_and(|a| has_ascii_prefix(a, tag) && is_tag_boundary(a, tag.len(), allow_eof))
@@ -3224,14 +3250,26 @@ mod runtime {
     Lt(usize),
     Eof,
   }
-  fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, stop_on_lt: bool) -> TagStop {
+  fn scan_tag_unquoted(b: &[u8], mut i: usize, st: &mut u8, mut track: Option<(TagPending, &mut TagAttrTrack)>) -> TagStop {
     while i < b.len() {
+      let prev = *st;
       match b[i] {
-        b'>' => return TagStop::Gt(i, *st == 6),
-        b'<' if stop_on_lt => return TagStop::Lt(i),
-        b'/' if *st <= 3 => *st = 6,
-        c @ (b'"' | b'\'') if *st == 4 => return TagStop::Quote(i, c),
-        c => *st = step_tag_attr_state(*st, c),
+        b'>' => return TagStop::Gt(i, prev == 6),
+        b'<' => return TagStop::Lt(i),
+        b'/' if prev <= 3 => {
+          *st = 6;
+          if let Some((pending, t)) = track.as_mut() {
+            t.step_unquoted(prev, 6, b'/', *pending);
+          }
+        }
+        c @ (b'"' | b'\'') if prev == 4 => return TagStop::Quote(i, c),
+        c => {
+          let next = step_tag_attr_state(prev, c);
+          *st = next;
+          if let Some((pending, t)) = track.as_mut() {
+            t.step_unquoted(prev, next, c, *pending);
+          }
+        }
       }
       i += 1;
     }
@@ -3261,27 +3299,6 @@ mod runtime {
     Some((pos, b[pos] == delim))
   }
 
-  fn scan_tag_unquoted_tracked(b: &[u8], mut i: usize, st: &mut u8, pending: TagPending, track: &mut TagAttrTrack) -> TagStop {
-    while i < b.len() {
-      let prev = *st;
-      match b[i] {
-        b'>' => return TagStop::Gt(i, prev == 6),
-        b'<' => return TagStop::Lt(i),
-        b'/' if prev <= 3 => {
-          *st = 6;
-          track.step_unquoted(prev, 6, b'/', pending);
-        }
-        c @ (b'"' | b'\'') if prev == 4 => return TagStop::Quote(i, c),
-        c => {
-          let next = step_tag_attr_state(prev, c);
-          *st = next;
-          track.step_unquoted(prev, next, c, pending);
-        }
-      }
-      i += 1;
-    }
-    TagStop::Eof
-  }
   struct TemplateScanState {
     depth: usize,
     ns_stack: [NsFrame; NS_STACK_CAP],
@@ -3695,7 +3712,7 @@ mod runtime {
             i = n;
           }
           ScanMode::Tag(mut st, 0, p) => {
-            let stop = if p.tracks_attrs() { scan_tag_unquoted_tracked(b, i, &mut st, p, &mut self.attr_track) } else { scan_tag_unquoted(b, i, &mut st, true) };
+            let stop = scan_tag_unquoted(b, i, &mut st, p.tracks_attrs().then_some((p, &mut self.attr_track)));
             match stop {
               TagStop::Gt(pos, self_closing) => {
                 out.push_str(&s[i..=pos]);

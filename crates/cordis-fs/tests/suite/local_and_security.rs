@@ -10,7 +10,9 @@ use cordis_fs::local::safe_open::{
   open_file_nofollow_in, open_file_nofollow_in_dir,
 };
 use cordis_fs::local::watcher::{classify_event_kind, map_event_kind, merge_event_kind};
-use cordis_fs::{CopyOptions, EntryType, FileTimes, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions, is_temporary_file};
+use cordis_fs::{
+  CopyOptions, EntryType, FileTimes, Fs, FsErrorCode, FsIntercept, FsPermissionSet, RemoveOptions, StatOptions, WatchEventKind, WatchFilter, WatchOptions, WriteOptions, is_temporary_file,
+};
 use futures_util::StreamExt;
 use notify::event::{CreateKind, DataChange, EventKind, ModifyKind, RemoveKind, RenameMode};
 use std::path::Path;
@@ -434,5 +436,170 @@ async fn local_fs_hard_link_semantics_confinement_and_policy() {
     let ro_rw =
       local_fs().with_intercept(FsIntercept::allow(root.url("ro/").as_str(), FsPermissionSet::READ).with_rule(root.url("rw/").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)).unwrap();
     assert_eq!(ro_rw.hard_link(root.url("ro/file.txt"), root.url("rw/escalated.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+}
+
+#[tokio::test]
+async fn copy_with_write_only_destination_local_and_memory() {
+  async fn exercise_write_only_copy(admin: &Fs, scoped: &Fs, src_base: &str, dst_base: &str, denied_base: &str, test_symlinks: bool) {
+    let su = |rel: &str| format!("{src_base}{rel}");
+    let du = |rel: &str| format!("{dst_base}{rel}");
+    let nu = |rel: &str| format!("{denied_base}{rel}");
+
+    // Confirm public lstat on write-only destination is still denied (no READ permission).
+    admin.write_file(du("existing.txt"), "keep-me").await.unwrap();
+    assert_eq!(scoped.lstat(du("existing.txt")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+    // Non-force file copy: absent destination succeeds.
+    admin.write_file(su("single.txt"), "payload").await.unwrap();
+    let n = scoped.copy_with(su("single.txt"), du("fresh.txt"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap();
+    assert_eq!(n, 7);
+    assert_eq!(admin.read_text(du("fresh.txt")).await.unwrap(), "payload");
+
+    // Non-force file copy: existing file skips when error_on_exist=false and errors when error_on_exist=true.
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap(), 0);
+    assert_eq!(admin.read_text(du("existing.txt")).await.unwrap(), "keep-me");
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing.txt"), CopyOptions { recursive: false, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+
+    // Non-force file copy: existing directory returns IsADirectory.
+    admin.mkdir_all(du("existing_dir")).await.unwrap();
+    assert_eq!(scoped.copy_with(su("single.txt"), du("existing_dir"), CopyOptions { recursive: false, force: false, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+
+    // Recursive directory copy into absent and existing write-only destination.
+    admin.mkdir_all(su("tree/sub")).await.unwrap();
+    admin.write_file(su("tree/a.txt"), "aaa").await.unwrap();
+    admin.write_file(su("tree/sub/b.txt"), "bbbb").await.unwrap();
+    let total = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap();
+    assert_eq!(total, 7);
+    assert_eq!(admin.read_text(du("copied_tree/a.txt")).await.unwrap(), "aaa");
+    assert_eq!(admin.read_text(du("copied_tree/sub/b.txt")).await.unwrap(), "bbbb");
+
+    // Recursive merge into existing write-only destination directory.
+    admin.write_file(su("tree/sub/c.txt"), "cc").await.unwrap();
+    let merged = scoped.copy_with(su("tree"), du("copied_tree"), CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+    assert_eq!(merged, 2);
+    assert_eq!(admin.read_text(du("copied_tree/sub/c.txt")).await.unwrap(), "cc");
+
+    // Symlink collision copy on write-only destination.
+    if test_symlinks {
+      admin.mkdir_all(su("sym_src")).await.unwrap();
+      admin.write_file(su("sym_src/target.txt"), "t").await.unwrap();
+      admin.symlink("target.txt", su("sym_src/link")).await.unwrap();
+
+      // Initial recursive copy creates the symlink; verify link itself is write-only (lstat denied).
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap();
+      assert_eq!(admin.read_link(du("sym_dst/link")).await.unwrap(), "target.txt");
+      assert_eq!(scoped.lstat(du("sym_dst/link")).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+
+      // Collision with existing symlink: force=false + error_on_exist=false skips; error_on_exist=true returns AlreadyExists; force=true replaces.
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: false }).await.unwrap();
+      assert_eq!(scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: false, error_on_exist: true }).await.unwrap_err().code, FsErrorCode::AlreadyExists);
+      scoped.copy_with(su("sym_src"), du("sym_dst"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap();
+      assert_eq!(admin.read_link(du("sym_dst/link")).await.unwrap(), "target.txt");
+
+      // Symlink colliding with an existing directory returns IsADirectory.
+      admin.mkdir_all(du("sym_dir_hit/link")).await.unwrap();
+      assert_eq!(scoped.copy_with(su("sym_src"), du("sym_dir_hit"), CopyOptions { recursive: true, force: true, error_on_exist: false }).await.unwrap_err().code, FsErrorCode::IsADirectory);
+    }
+
+    // Write-denied destination is rejected with InterceptDenied.
+    assert_eq!(scoped.copy_with(su("single.txt"), nu("blocked.txt"), CopyOptions::default()).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+    assert_eq!(scoped.copy_with(su("tree"), nu("blocked_tree"), CopyOptions { recursive: true, ..Default::default() }).await.unwrap_err().code, FsErrorCode::InterceptDenied);
+  }
+
+  // 1. LocalFs mount.
+  let dir = TestDir::new("wo-copy-local");
+  dir.mkdir("src");
+  dir.mkdir("dst");
+  dir.mkdir("denied");
+  let local_admin = local_fs();
+  let local_scoped = local_admin
+    .with_intercept(
+      FsIntercept::allow(dir.url("src/").as_str(), FsPermissionSet::READ)
+        .with_rule(dir.url("dst/").as_str(), FsPermissionSet::WRITE)
+        .with_rule(dir.url("dst/sym_dst/target.txt").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)
+        .with_rule(dir.url("dst/sym_dir_hit/target.txt").as_str(), FsPermissionSet::READ | FsPermissionSet::WRITE)
+        .with_rule(dir.url("denied/").as_str(), FsPermissionSet::READ),
+    )
+    .unwrap();
+  exercise_write_only_copy(&local_admin, &local_scoped, dir.url("src/").as_str(), dir.url("dst/").as_str(), dir.url("denied/").as_str(), cfg!(unix)).await;
+
+  // 2. MemoryFs mount.
+  let mem_admin = cordis_fs::Fs::new();
+  let _guard = mem_admin.mount("memory:", std::sync::Arc::new(cordis_fs::MemoryFs::new())).unwrap();
+  mem_admin.mkdir_all("memory:///src").await.unwrap();
+  mem_admin.mkdir_all("memory:///dst").await.unwrap();
+  mem_admin.mkdir_all("memory:///denied").await.unwrap();
+  let mem_scoped = mem_admin
+    .with_intercept(
+      FsIntercept::allow("memory:///src/", FsPermissionSet::READ)
+        .with_rule("memory:///dst/", FsPermissionSet::WRITE)
+        .with_rule("memory:///dst/sym_dst/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
+        .with_rule("memory:///dst/sym_dir_hit/target.txt", FsPermissionSet::READ | FsPermissionSet::WRITE)
+        .with_rule("memory:///denied/", FsPermissionSet::READ),
+    )
+    .unwrap();
+  exercise_write_only_copy(&mem_admin, &mem_scoped, "memory:///src/", "memory:///dst/", "memory:///denied/", true).await;
+}
+
+#[tokio::test]
+async fn local_confined_deep_nested_ops_and_symlink_containment() {
+  let root = TestDir::new("deep-conf-root");
+  let outside = TestDir::new("deep-conf-out");
+  let secret = outside.write("secret.txt", "classified");
+  let fs = confined_local_fs(&root.url(""), FsPermissionSet::ALL);
+
+  // Build a depth-40 nested directory path (>= 32) and verify CRUD + metadata + realpath.
+  let depth = 40usize;
+  let deep_dir_rel: String = (0..depth).map(|i| format!("d{i}")).collect::<Vec<_>>().join("/");
+  let deep_file_rel = format!("{deep_dir_rel}/leaf.txt");
+  fs.mkdir_all(root.url(&format!("{deep_dir_rel}/"))).await.unwrap();
+  fs.write_file(root.url(&deep_file_rel), "deep-payload").await.unwrap();
+  assert_eq!(fs.read_text(root.url(&deep_file_rel)).await.unwrap(), "deep-payload");
+  let st = fs.stat(root.url(&deep_file_rel)).await.unwrap();
+  assert_eq!(st.entry_type, EntryType::File);
+  assert_eq!(st.size, 12);
+  assert_eq!(fs.realpath(root.url(&deep_file_rel)).await.unwrap(), root.url(&deep_file_rel));
+
+  // Verify repeated concurrent confined reads hit the cached root handle cleanly.
+  let mut handles = Vec::new();
+  for _ in 0..8 {
+    let fs_c = fs.clone();
+    let u = root.url(&deep_file_rel);
+    handles.push(tokio::spawn(async move { fs_c.read_text(u).await.unwrap() }));
+  }
+  for h in handles {
+    assert_eq!(h.await.unwrap(), "deep-payload");
+  }
+
+  #[cfg(unix)]
+  {
+    // Internal relative symlink using `..` from depth 40 to a sibling branch inside confinement.
+    root.write("d0/sibling/ok.txt", "sibling-ok");
+    let up = vec![".."; depth - 1].join("/");
+    let rel_target = format!("{up}/sibling/ok.txt");
+    root.symlink(&rel_target, &format!("{deep_dir_rel}/rel_ok"));
+    assert_eq!(fs.read_text(root.url(&format!("{deep_dir_rel}/rel_ok"))).await.unwrap(), "sibling-ok");
+    assert_eq!(fs.realpath(root.url(&format!("{deep_dir_rel}/rel_ok"))).await.unwrap(), root.url("d0/sibling/ok.txt"));
+
+    // Internal absolute symlink pointing inside confinement.
+    root.symlink(root.join(&deep_file_rel), "abs_internal");
+    assert_eq!(fs.read_text(root.url("abs_internal")).await.unwrap(), "deep-payload");
+    assert_eq!(fs.realpath(root.url("abs_internal")).await.unwrap(), root.url(&deep_file_rel));
+
+    // Escaping relative and absolute symlinks at depth 40 must be blocked without leaking outside path.
+    let out_str = outside.path().to_string_lossy().to_string();
+    let escape_up = vec![".."; depth + 2].join("/");
+    root.symlink(format!("{escape_up}/etc/passwd"), &format!("{deep_dir_rel}/esc_rel"));
+    root.symlink(&secret, &format!("{deep_dir_rel}/esc_abs"));
+    for rel in [format!("{deep_dir_rel}/esc_rel"), format!("{deep_dir_rel}/esc_abs")] {
+      let err = fs.read_text(root.url(&rel)).await.unwrap_err();
+      assert_eq!(err.code, FsErrorCode::InterceptDenied);
+      assert!(!err.message.contains(&out_str));
+      let rp_err = fs.realpath(root.url(&rel)).await.unwrap_err();
+      assert_eq!(rp_err.code, FsErrorCode::InterceptDenied);
+      assert!(!rp_err.message.contains(&out_str));
+    }
+    assert_eq!(std::fs::read_to_string(&secret).unwrap(), "classified");
   }
 }

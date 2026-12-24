@@ -48,8 +48,8 @@ pub mod host {
 #[cfg(all(feature = "host", not(target_arch = "wasm32")))]
 pub mod loader {
   pub use crate::runtime::{
-    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot, WasmPluginHealth,
-    WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSource, validate_fs_root, validate_wasm_component_header,
+    CompileOptions, CompiledWasmPlugin, ComponentOptions, WasmAllocatorMetricsSnapshot, WasmInstanceAffinity, WasmInstancePin, WasmLoaderMetricsSnapshot, WasmPluginHandle, WasmPluginHandleSlot,
+    WasmPluginHealth, WasmPluginLoader, WasmPluginMetricsSnapshot, WasmPluginObserver, WasmPoolMetrics, WasmSource, validate_fs_root, validate_wasm_component_header,
   };
 }
 #[cfg(feature = "host")]

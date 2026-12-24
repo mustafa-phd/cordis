@@ -1,8 +1,10 @@
 #![forbid(unsafe_code)]
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use cordis_core::{Context, FiberOptions, FiberSnapshot, FiberState, Inject};
@@ -14,9 +16,10 @@ use cordis_package_wasm::{
 };
 
 static BUILD_LOCK: Mutex<()> = Mutex::new(());
-static SIGN_LOCK: Mutex<()> = Mutex::new(());
+static SIGN_LOCK: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 static COMPILED_COMPONENT_PATH: OnceLock<PathBuf> = OnceLock::new();
 static EPHEMERAL_KEYPAIR: OnceLock<MlDsa65Keypair> = OnceLock::new();
+static SIDECAR_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Parses optional `--profile <minimal|standard|polyglot>` CLI arguments.
 ///
@@ -88,11 +91,28 @@ pub fn resolve_compiled_plugin_wasm() -> Result<PathBuf, Box<dyn std::error::Err
   Ok(wasm_path)
 }
 
+fn write_sidecar_atomically(sidecar_path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+  let parent = sidecar_path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+  let file_name = sidecar_path.file_name().and_then(|name| name.to_str()).unwrap_or("plugin.wasm.sig");
+  let seq = SIDECAR_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+  let temp_path = parent.join(format!(".{file_name}.tmp.{}.{seq}", std::process::id()));
+
+  if let Err(err) = std::fs::write(&temp_path, bytes) {
+    let _ = std::fs::remove_file(&temp_path);
+    return Err(err);
+  }
+  if let Err(err) = std::fs::rename(&temp_path, sidecar_path) {
+    let _ = std::fs::remove_file(&temp_path);
+    return Err(err);
+  }
+  Ok(())
+}
+
 /// Generates (once per process) an ephemeral FIPS 204 ML-DSA-65 keypair, signs
 /// `wasm_path` into a detached `<wasm>.sig` postcard sidecar, and returns the
 /// public key to register with `WasmPluginLoader::with_profile(profile)?.with_trusted_key(...)`.
 pub fn sign_plugin_with_ephemeral_key(wasm_path: &Path) -> Result<MlDsa65PublicKey, Box<dyn std::error::Error>> {
-  let _guard = SIGN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+  let mut signed_paths = SIGN_LOCK.lock().unwrap_or_else(|p| p.into_inner());
   let keypair = if let Some(existing) = EPHEMERAL_KEYPAIR.get() {
     existing
   } else {
@@ -101,11 +121,18 @@ pub fn sign_plugin_with_ephemeral_key(wasm_path: &Path) -> Result<MlDsa65PublicK
     EPHEMERAL_KEYPAIR.get().ok_or("failed to store ephemeral ML-DSA-65 keypair")?
   };
 
+  let sidecar_path = wasm_signature_sidecar_path(wasm_path);
+  let tracked_path = std::fs::canonicalize(wasm_path).unwrap_or_else(|_| wasm_path.to_path_buf());
+  if signed_paths.contains(&tracked_path) && sidecar_path.exists() {
+    return Ok(keypair.public_key().clone());
+  }
+
   let wasm_bytes = std::fs::read(wasm_path)?;
   let plugin_name = wasm_path.file_stem().map(|s| s.to_string_lossy().into_owned());
   let envelope = sign_wasm_artifact(keypair.secret_key(), &wasm_bytes, plugin_name, None)?;
-  let sidecar_path = wasm_signature_sidecar_path(wasm_path);
-  std::fs::write(&sidecar_path, encode_wasm_envelope(&envelope)?)?;
+  let encoded = encode_wasm_envelope(&envelope)?;
+  write_sidecar_atomically(&sidecar_path, &encoded)?;
+  signed_paths.insert(tracked_path);
 
   Ok(keypair.public_key().clone())
 }

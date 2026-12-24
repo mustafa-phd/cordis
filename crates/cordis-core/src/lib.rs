@@ -565,84 +565,18 @@ impl Hasher for FastHasher {
 type FastMap<K, V> = HashMap<K, V, FastRandomState>;
 type FastSet<K> = HashSet<K, FastRandomState>;
 
-trait RealmNameKey {
-  fn realm(&self) -> RealmId;
-  fn name(&self) -> &str;
-}
-impl PartialEq for dyn RealmNameKey + '_ {
-  #[inline]
-  fn eq(&self, other: &Self) -> bool {
-    self.realm() == other.realm() && self.name() == other.name()
-  }
-}
-impl Eq for dyn RealmNameKey + '_ {}
-impl Hash for dyn RealmNameKey + '_ {
-  #[inline]
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.realm().hash(state);
-    self.name().hash(state);
-  }
+#[inline]
+fn name_shard_idx<const N: usize>(s: &str) -> usize {
+  let b = s.as_bytes();
+  let n = b.len();
+  let h = n
+    ^ (b.get(n.wrapping_sub(1)).copied().unwrap_or(0) as usize)
+    ^ (b.get(n.wrapping_sub(2)).copied().unwrap_or(0) as usize).wrapping_mul(7)
+    ^ (b.first().copied().unwrap_or(0) as usize).wrapping_mul(13);
+  h & (N - 1)
 }
 
-#[derive(Clone, PartialEq, Eq)]
-struct NamedKey(RealmId, Arc<str>);
-impl RealmNameKey for NamedKey {
-  #[inline]
-  fn realm(&self) -> RealmId {
-    self.0
-  }
-  #[inline]
-  fn name(&self) -> &str {
-    &self.1
-  }
-}
-impl Hash for NamedKey {
-  #[inline]
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.0.hash(state);
-    self.1.as_ref().hash(state);
-  }
-}
-impl<'a> Borrow<dyn RealmNameKey + 'a> for NamedKey {
-  #[inline]
-  fn borrow(&self) -> &(dyn RealmNameKey + 'a) {
-    self
-  }
-}
-
-struct NamedRef<'a>(RealmId, &'a str);
-impl RealmNameKey for NamedRef<'_> {
-  #[inline]
-  fn realm(&self) -> RealmId {
-    self.0
-  }
-  #[inline]
-  fn name(&self) -> &str {
-    self.1
-  }
-}
-
-#[derive(Clone)]
-struct CowMap<K, V>(Arc<FastMap<K, V>>);
-impl<K: Eq + Hash + Clone, V: Clone> Default for CowMap<K, V> {
-  fn default() -> Self {
-    Self(Arc::new(FastMap::default()))
-  }
-}
-impl<K: Eq + Hash + Clone, V: Clone> CowMap<K, V> {
-  #[inline]
-  fn get<Q: ?Sized + Eq + Hash>(&self, key: &Q) -> Option<&V>
-  where
-    K: Borrow<Q>,
-  {
-    self.0.get(key)
-  }
-  fn insert(&mut self, key: K, val: V) {
-    Arc::make_mut(&mut self.0).insert(key, val);
-  }
-}
-
-struct RealmMap<V>(FastMap<NamedKey, V>);
+struct RealmMap<V>(FastMap<Arc<str>, Vec<(RealmId, V)>>);
 impl<V> Default for RealmMap<V> {
   fn default() -> Self {
     Self(FastMap::default())
@@ -651,7 +585,7 @@ impl<V> Default for RealmMap<V> {
 impl<V> RealmMap<V> {
   #[inline]
   fn len(&self) -> usize {
-    self.0.len()
+    self.0.values().map(Vec::len).sum()
   }
   #[inline]
   fn is_empty(&self) -> bool {
@@ -659,42 +593,70 @@ impl<V> RealmMap<V> {
   }
   #[inline]
   fn get(&self, name: &str, realm: RealmId) -> Option<&V> {
-    self.0.get(&NamedRef(realm, name) as &dyn RealmNameKey)
+    self.0.get(name)?.iter().find(|(r, _)| *r == realm).map(|(_, v)| v)
   }
   #[inline]
   fn get_mut(&mut self, name: &str, realm: RealmId) -> Option<&mut V> {
-    self.0.get_mut(&NamedRef(realm, name) as &dyn RealmNameKey)
+    self.0.get_mut(name)?.iter_mut().find(|(r, _)| *r == realm).map(|(_, v)| v)
   }
   #[inline]
   fn contains(&self, name: &str, realm: RealmId) -> bool {
     self.get(name, realm).is_some()
   }
   fn insert(&mut self, name: Arc<str>, realm: RealmId, value: V) -> Option<V> {
-    self.0.insert(NamedKey(realm, name), value)
+    let list = self.0.entry(name).or_default();
+    if let Some((_, cur)) = list.iter_mut().find(|(r, _)| *r == realm) {
+      Some(std::mem::replace(cur, value))
+    } else {
+      list.push((realm, value));
+      None
+    }
   }
   fn entry_or_default(&mut self, name: Arc<str>, realm: RealmId) -> &mut V
   where
     V: Default,
   {
-    self.0.entry(NamedKey(realm, name)).or_default()
+    let list = self.0.entry(name).or_default();
+    if let Some(pos) = list.iter().position(|(r, _)| *r == realm) {
+      &mut list[pos].1
+    } else {
+      list.push((realm, V::default()));
+      &mut list.last_mut().expect("just pushed").1
+    }
   }
   fn clear(&mut self) {
     self.0.clear();
   }
   fn values(&self) -> impl Iterator<Item = &V> {
-    self.0.values()
+    self.0.values().flat_map(|v| v.iter().map(|(_, val)| val))
   }
   fn into_values(self) -> impl Iterator<Item = V> {
-    self.0.into_values()
+    self.0.into_values().flat_map(|v| v.into_iter().map(|(_, val)| val))
   }
+  #[inline]
   fn contains_name(&self, name: &str) -> bool {
-    self.0.keys().any(|k| k.1.as_ref() == name)
+    self.0.contains_key(name)
   }
   fn remove(&mut self, name: &str, realm: RealmId) -> Option<V> {
-    self.0.remove(&NamedRef(realm, name) as &dyn RealmNameKey)
+    let list = self.0.get_mut(name)?;
+    let pos = list.iter().position(|(r, _)| *r == realm)?;
+    let (_, val) = list.swap_remove(pos);
+    if list.is_empty() {
+      self.0.remove(name);
+    }
+    Some(val)
   }
   fn retain(&mut self, mut f: impl FnMut(&V) -> bool) {
-    self.0.retain(|_, v| f(v));
+    self.0.retain(|_, list| {
+      list.retain(|(_, v)| f(v));
+      !list.is_empty()
+    });
+  }
+  fn retain_mut(&mut self, mut f: impl FnMut(&mut V) -> bool) {
+    self.0.retain(|_, list| {
+      list.retain_mut(|(_, v)| f(v));
+      !list.is_empty()
+    });
   }
 }
 
@@ -739,10 +701,10 @@ mod sealed {
   pub trait Sealed {}
 }
 pub trait EventMode: sealed::Sealed + 'static {}
-macro_rules! def_event_modes {
+macro_rules! event_modes {
   ($($m:ident),+ $(,)?) => { $(pub struct $m; impl sealed::Sealed for $m {} impl EventMode for $m {})+ };
 }
-def_event_modes!(SyncMode, AsyncMode, AsyncCascadeMode, MutSyncMode, MutAsyncMode);
+event_modes!(SyncMode, AsyncMode, AsyncCascadeMode, MutSyncMode, MutAsyncMode);
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct EventControl {
@@ -868,37 +830,36 @@ pub trait EventSubscriber {
   fn subscribe(self, reg: &mut EventSubscriptions<'_>) -> Result<(), CoreError>;
 }
 
+macro_rules! fwd_subs {
+  (sync: $($m:ident => $md:ident),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> { self.push(self.ctx.$m::<E, F>(l, o)) }
+      pub fn $md<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> { self.push(self.ctx.$md::<E, F>(l)) }
+    )+
+  };
+  (async: $($m:ident => $md:ident),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> { self.push(self.ctx.$m::<E, F, Fut>(l, o)) }
+      pub fn $md<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> { self.push(self.ctx.$md::<E, F, Fut>(l)) }
+    )+
+  };
+  (mut_sync: $($m:ident => $md:ident),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> { self.push(self.ctx.$m::<E, F>(l, o)) }
+      pub fn $md<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> { self.push(self.ctx.$md::<E, F>(l)) }
+    )+
+  };
+  (mut_async: $($m:ident => $md:ident),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> { self.push(self.ctx.$m::<E, F, Fut>(l, o)) }
+      pub fn $md<E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> { self.push(self.ctx.$md::<E, F, Fut>(l)) }
+    )+
+  };
+}
+
 pub struct EventSubscriptions<'a> {
   ctx: &'a Context,
   handles: Vec<Disposable>,
-}
-macro_rules! fwd_sub_sync {
-  ($($m:ident => $md:ident: $mode:ty, ($($arg:ty),+) -> $out:ty;)+) => {
-    $(
-      pub fn $m<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Result<$out, CoreError> + Send + Sync + 'static>(&mut self, l: F, o: EventOptions) -> Result<&mut Self, CoreError> {
-        self.push(self.ctx.$m::<E, F>(l, o))
-      }
-      pub fn $md<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Result<$out, CoreError> + Send + Sync + 'static>(&mut self, l: F) -> Result<&mut Self, CoreError> {
-        self.push(self.ctx.$md::<E, F>(l))
-      }
-    )+
-  };
-}
-macro_rules! fwd_sub_async {
-  ($($m:ident => $md:ident: $mode:ty, ($($arg:ty),+) -> $out:ty;)+) => {
-    $(
-      pub fn $m<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<$out, CoreError>> + Send + 'static>(
-        &mut self, l: F, o: EventOptions,
-      ) -> Result<&mut Self, CoreError> {
-        self.push(self.ctx.$m::<E, F, Fut>(l, o))
-      }
-      pub fn $md<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<$out, CoreError>> + Send + 'static>(
-        &mut self, l: F,
-      ) -> Result<&mut Self, CoreError> {
-        self.push(self.ctx.$md::<E, F, Fut>(l))
-      }
-    )+
-  };
 }
 
 impl<'a> EventSubscriptions<'a> {
@@ -916,12 +877,8 @@ impl<'a> EventSubscriptions<'a> {
     self.handles.push(handle);
     self
   }
-  fwd_sub_sync! {
-    on => on_default: SyncMode, (&E::Payload) -> E::Output;
-    once => once_default: SyncMode, (&E::Payload) -> E::Output;
-    on_mut => on_mut_default: MutSyncMode, (&mut E::Payload, &mut EventControl) -> ();
-    once_mut => once_mut_default: MutSyncMode, (&mut E::Payload, &mut EventControl) -> ();
-  }
+  fwd_subs!(sync: on => on_default, once => once_default);
+  fwd_subs!(async: on_async => on_async_default, once_async => once_async_default);
   pub fn on_cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
     &mut self, l: F, o: EventOptions,
   ) -> Result<&mut Self, CoreError> {
@@ -932,12 +889,8 @@ impl<'a> EventSubscriptions<'a> {
   ) -> Result<&mut Self, CoreError> {
     self.push(self.ctx.on_cascade_async_default::<E, F>(l))
   }
-  fwd_sub_async! {
-    on_async => on_async_default: AsyncMode, (Arc<E::Payload>) -> E::Output;
-    once_async => once_async_default: AsyncMode, (Arc<E::Payload>) -> E::Output;
-    on_mut_async => on_mut_async_default: MutAsyncMode, (E::Payload, EventControl) -> (E::Payload, EventControl);
-    once_mut_async => once_mut_async_default: MutAsyncMode, (E::Payload, EventControl) -> (E::Payload, EventControl);
-  }
+  fwd_subs!(mut_sync: on_mut => on_mut_default, once_mut => once_mut_default);
+  fwd_subs!(mut_async: on_mut_async => on_mut_async_default, once_mut_async => once_mut_async_default);
 }
 impl Drop for EventSubscriptions<'_> {
   fn drop(&mut self) {
@@ -1029,25 +982,25 @@ impl AliveCell {
   }
 }
 
-fn pack_fast_sync<P: 'static>(entries: &[Arc<HookEntry>]) -> Option<AnyArc> {
+fn pack_fast_sync<P: 'static>(entries: &[Arc<HookEntry>]) -> Option<Box<dyn Any + Send + Sync>> {
   let mut out = Vec::with_capacity(entries.len());
   for e in entries {
     if e.once || (!e.global && !e.scope.is_root()) || e.payload_ty != TypeId::of::<P>() {
       return None;
     }
     match &e.handler {
-      HookHandler::Sync { typed, .. } => {
-        let f = typed.downcast_ref::<Arc<dyn TypedSyncCallable<P>>>()?;
-        out.push(Arc::clone(f));
-      }
+      HookHandler::Sync { typed, .. } => out.push(Arc::clone(typed.downcast_ref::<Arc<dyn TypedSyncCallable<P>>>()?)),
       _ => return None,
     }
   }
-  Some(Arc::new(out.into_boxed_slice()) as AnyArc)
+  Some(Box::new(out.into_boxed_slice()))
 }
 
+type PackFastSyncFn = fn(&[Arc<HookEntry>]) -> Option<Box<dyn Any + Send + Sync>>;
+type IsolateMap = FastMap<Cow<'static, str>, (RealmId, u64)>;
+
 enum HookHandler {
-  Sync { emit: ErasedSyncBox, typed: AnyArc, pack: fn(&[Arc<HookEntry>]) -> Option<AnyArc>, bail: Option<Box<dyn Any + Send + Sync>> },
+  Sync { emit: ErasedSyncBox, typed: AnyArc, pack: PackFastSyncFn, bail: Option<Box<dyn Any + Send + Sync>> },
   Async { emit: ErasedAsyncBox, bail: Option<Box<dyn Any + Send + Sync>> },
   Cascade(Box<dyn Any + Send + Sync>),
   SyncMut(ErasedSyncMutBox),
@@ -1138,9 +1091,27 @@ fn build_cascade<
 struct HookSnapInner {
   entries: Vec<Arc<HookEntry>>,
   has_once: bool,
-  fast_sync: Option<AnyArc>,
+  fast_sync: Option<Box<dyn Any + Send + Sync>>,
 }
 type HookSnap = Arc<HookSnapInner>;
+
+fn build_hook_snap(by_prio: &BTreeMap<i32, Chain<Arc<HookEntry>>>) -> HookSnap {
+  let total: usize = by_prio.values().map(Chain::len).sum();
+  let mut entries = Vec::with_capacity(total);
+  for chain in by_prio.values() {
+    entries.extend(chain.iter().map(|(_, e)| Arc::clone(e)));
+  }
+  let has_once = entries.iter().any(|e| e.once);
+  let fast_sync = if !has_once
+    && let Some(first) = entries.first()
+    && let HookHandler::Sync { pack, .. } = &first.handler
+  {
+    pack(&entries)
+  } else {
+    None
+  };
+  Arc::new(HookSnapInner { entries, has_once, fast_sync })
+}
 
 struct OnceGuard<'a> {
   bus: &'a EventBus,
@@ -1154,76 +1125,39 @@ impl Drop for OnceGuard<'_> {
   }
 }
 
-type EventTopic = (BTreeMap<i32, Chain<Arc<HookEntry>>>, Option<HookSnap>);
+const EVENT_SHARDS: usize = 32;
 
+type TopicBuckets = BTreeMap<i32, Chain<Arc<HookEntry>>>;
+
+#[repr(align(64))]
 #[derive(Default)]
-struct EventDir {
-  epoch: u64,
-  map: FastMap<Arc<str>, HookSnap>,
+struct EventShard {
+  count: AtomicUsize,
+  buckets: Mutex<FastMap<Arc<str>, TopicBuckets>>,
+  snap: ArcSwap<FastMap<Arc<str>, HookSnap>>,
 }
 
-#[derive(Default)]
 struct EventBus {
-  total_hooks: AtomicUsize,
-  dir_epoch: AtomicU64,
-  buckets: Mutex<FastMap<Arc<str>, EventTopic>>,
-  dir: ArcSwap<EventDir>,
+  shards: [EventShard; EVENT_SHARDS],
+}
+impl Default for EventBus {
+  fn default() -> Self {
+    Self { shards: std::array::from_fn(|_| EventShard::default()) }
+  }
 }
 impl EventBus {
   #[inline]
-  fn load_dir(&self) -> arc_swap::Guard<Arc<EventDir>> {
-    let cur = self.dir.load();
-    let epoch = self.dir_epoch.load(Ordering::Acquire);
-    if cur.epoch == epoch {
-      cur
-    } else {
-      drop(cur);
-      self.refresh_dir()
-    }
-  }
-  #[cold]
-  fn refresh_dir(&self) -> arc_swap::Guard<Arc<EventDir>> {
-    let old = {
-      let mut buckets = lock(&self.buckets);
-      let epoch = self.dir_epoch.load(Ordering::Acquire);
-      let cur = self.dir.load();
-      if cur.epoch == epoch {
-        return cur;
-      }
-      let mut map = FastMap::with_capacity_and_hasher(buckets.len(), FastRandomState::default());
-      for (k, (by_prio, snap)) in buckets.iter_mut() {
-        let s = snap.get_or_insert_with(|| {
-          let total: usize = by_prio.values().map(Chain::len).sum();
-          let mut entries = Vec::with_capacity(total);
-          for chain in by_prio.values() {
-            entries.extend(chain.iter().map(|(_, e)| Arc::clone(e)));
-          }
-          let has_once = entries.iter().any(|e| e.once);
-          let fast_sync = if !has_once && let Some(first) = entries.first() {
-            match &first.handler {
-              HookHandler::Sync { pack, .. } => pack(&entries),
-              _ => None,
-            }
-          } else {
-            None
-          };
-          Arc::new(HookSnapInner { entries, has_once, fast_sync })
-        });
-        map.insert(Arc::clone(k), Arc::clone(s));
-      }
-      self.dir.swap(Arc::new(EventDir { epoch, map }))
-    };
-    drop(old);
-    self.dir.load()
+  fn shard(&self, name: &str) -> &EventShard {
+    &self.shards[name_shard_idx::<EVENT_SHARDS>(name)]
   }
   #[inline]
   fn with_snap<R>(&self, name: &str, default: R, f: impl FnOnce(&HookSnapInner) -> R) -> R {
-    if self.total_hooks.load(Ordering::Acquire) == 0 {
+    let shard = self.shard(name);
+    if shard.count.load(Ordering::Acquire) == 0 {
       return default;
     }
-    let dir = self.load_dir();
-    match dir.map.get(name) {
-      Some(snap) => f(snap),
+    match shard.snap.load().get(name) {
+      Some(s) => f(s),
       None => default,
     }
   }
@@ -1233,21 +1167,29 @@ impl EventBus {
   }
   #[inline]
   fn snapshot(&self, name: &str) -> Option<HookSnap> {
-    if self.total_hooks.load(Ordering::Acquire) == 0 {
+    let shard = self.shard(name);
+    if shard.count.load(Ordering::Acquire) == 0 {
       return None;
     }
-    self.load_dir().map.get(name).cloned()
+    shard.snap.load().get(name).cloned()
   }
   #[inline]
   fn count(&self, name: &str) -> usize {
-    if self.total_hooks.load(Ordering::Acquire) == 0 { 0 } else { self.load_dir().map.get(name).map_or(0, |s| s.entries.len()) }
+    self.with_snap(name, 0, |s| s.entries.len())
   }
   fn event_names(&self) -> Vec<String> {
-    if self.total_hooks.load(Ordering::Acquire) == 0 {
-      return Vec::new();
+    let mut names = Vec::new();
+    for shard in &self.shards {
+      if shard.count.load(Ordering::Acquire) == 0 {
+        continue;
+      }
+      let dir = shard.snap.load();
+      for (k, snap) in dir.iter() {
+        if snap.entries.iter().any(|h| h.alive.get().load(Ordering::Acquire)) {
+          names.push(k.as_ref().to_owned());
+        }
+      }
     }
-    let dir = self.load_dir();
-    let mut names: Vec<String> = dir.map.iter().filter(|(_, snap)| snap.entries.iter().any(|h| h.alive.get().load(Ordering::Acquire))).map(|(k, _)| k.as_ref().to_owned()).collect();
     names.sort_unstable();
     names
   }
@@ -1346,47 +1288,54 @@ impl EventBus {
     self.emit_in_scope_counted::<E>(scope, payload).map(|_| ())
   }
   fn insert(&self, name: &str, priority: i32, entry: Arc<HookEntry>, prepend: bool) -> (Arc<str>, Key) {
-    let (k, ekey, old_snap) = {
-      let mut map = lock(&self.buckets);
-      let (k, (by_prio, snap)) = if let Some(k) = map.get_key_value(name).map(|(k, _)| Arc::clone(k))
-        && let Some(bucket) = map.get_mut(name)
+    let shard = self.shard(name);
+    let (res, old_dir) = {
+      let mut map = lock(&shard.buckets);
+      let (k, by_prio) = if let Some(k) = map.get_key_value(name).map(|(k, _)| Arc::clone(k))
+        && let Some(b) = map.get_mut(name)
       {
-        (k, bucket)
+        (k, b)
       } else {
         let k: Arc<str> = Arc::from(name);
-        let bucket = map.entry(Arc::clone(&k)).or_default();
-        (k, bucket)
+        let b = map.entry(Arc::clone(&k)).or_default();
+        (k, b)
       };
       let c = by_prio.entry(priority).or_default();
       let ekey = if prepend { c.push_front(Arc::clone(&entry)) } else { c.push_back(Arc::clone(&entry)) };
       let _ = entry.slot.set((Arc::clone(&k), priority, ekey));
-      let old_snap = snap.take();
-      self.dir_epoch.fetch_add(1, Ordering::Release);
-      self.total_hooks.fetch_add(1, Ordering::Release);
-      (k, ekey, old_snap)
+      let mut next = (**shard.snap.load()).clone();
+      next.insert(Arc::clone(&k), build_hook_snap(by_prio));
+      let old_dir = shard.snap.swap(Arc::new(next));
+      shard.count.fetch_add(1, Ordering::Release);
+      ((k, ekey), old_dir)
     };
-    drop(old_snap);
-    (k, ekey)
+    drop(old_dir);
+    res
   }
   fn remove(&self, name: &str, priority: i32, key: Key, entry: &HookEntry) {
+    let shard = self.shard(name);
     let dropped = {
-      let mut map = lock(&self.buckets);
-      let Some((by_prio, snap)) = map.get_mut(name) else { return };
+      let mut map = lock(&shard.buckets);
+      let Some(by_prio) = map.get_mut(name) else { return };
       let Some(c) = by_prio.get_mut(&priority) else { return };
       if !c.get(key).is_some_and(|e| std::ptr::eq(e.as_ref(), entry)) {
         return;
       }
       let Some(removed) = c.remove(key) else { return };
-      let old_snap = snap.take();
       if c.is_empty() {
         by_prio.remove(&priority);
       }
+      let mut next = (**shard.snap.load()).clone();
       if by_prio.is_empty() {
         map.remove(name);
+        next.remove(name);
+      } else {
+        let k = map.get_key_value(name).map(|(k, _)| Arc::clone(k)).unwrap_or_else(|| Arc::from(name));
+        next.insert(k, build_hook_snap(&map[name]));
       }
-      let epoch = self.dir_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-      let old_dir = (self.total_hooks.fetch_sub(1, Ordering::AcqRel) == 1).then(|| self.dir.swap(Arc::new(EventDir { epoch, map: FastMap::default() })));
-      (old_snap, old_dir, removed)
+      let old_dir = shard.snap.swap(Arc::new(next));
+      shard.count.fetch_sub(1, Ordering::AcqRel);
+      (old_dir, removed)
     };
     drop(dropped);
   }
@@ -1845,8 +1794,6 @@ impl Disposable {
 struct RuntimeTracker {
   active: AtomicUsize,
   idle: Notify,
-  has_deferred: AtomicBool,
-  deferred: Mutex<Vec<BoxFuture<'static, ()>>>,
 }
 impl RuntimeTracker {
   fn enter_work(&self) {
@@ -1858,38 +1805,24 @@ impl RuntimeTracker {
     }
   }
   fn spawn(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
-    self.enter_work();
-    let t = Arc::clone(self);
-    self.spawn_driver(Box::pin(async move {
-      let _g = DropGuard(Some(move || t.exit_work()));
-      fut.await;
-    }));
-  }
-  fn spawn_driver(self: &Arc<Self>, fut: BoxFuture<'static, ()>) {
     if let Ok(h) = tokio::runtime::Handle::try_current() {
-      h.spawn(fut);
-    } else {
-      {
-        lock(&self.deferred).push(fut);
-        self.has_deferred.store(true, Ordering::Release);
-      }
-      self.idle.notify_waiters();
+      self.enter_work();
+      let t = Arc::clone(self);
+      h.spawn(async move {
+        let _g = DropGuard(Some(move || t.exit_work()));
+        fut.await;
+      });
     }
   }
-  fn drain_deferred(&self) {
-    if self.has_deferred.load(Ordering::Acquire)
-      && let Ok(h) = tokio::runtime::Handle::try_current()
-    {
-      let batch = {
-        let mut q = lock(&self.deferred);
-        self.has_deferred.store(false, Ordering::Release);
-        std::mem::take(&mut *q)
-      };
-      batch.into_iter().for_each(|fut| drop(h.spawn(fut)));
+  fn spawn_driver(&self, fut: BoxFuture<'static, ()>) -> bool {
+    if let Ok(h) = tokio::runtime::Handle::try_current() {
+      h.spawn(fut);
+      true
+    } else {
+      false
     }
   }
   async fn wait_until(&self, notify: &Notify, mut pred: impl FnMut() -> bool) {
-    self.drain_deferred();
     loop {
       let notified = notify.notified();
       tokio::pin!(notified);
@@ -1901,8 +1834,9 @@ impl RuntimeTracker {
     }
   }
   async fn tick(&self) {
-    self.drain_deferred();
-    tokio::task::yield_now().await;
+    if tokio::runtime::Handle::try_current().is_ok() {
+      tokio::task::yield_now().await;
+    }
   }
 }
 
@@ -1961,9 +1895,9 @@ struct ContextInner {
   fiber: Fiber,
   generation: u64,
   scope: Scope,
-  isolate_named: Option<CowMap<Cow<'static, str>, (RealmId, u64)>>,
+  isolate_named: Option<Arc<IsolateMap>>,
   intercept: Option<Arc<InterceptLink>>,
-  meta: Option<CowMap<Arc<str>, AnyArc>>,
+  meta: Option<Arc<FastMap<Arc<str>, AnyArc>>>,
 }
 
 #[derive(Clone)]
@@ -1972,31 +1906,29 @@ pub struct Context {
 }
 impl_default_new!(RealmId, Context);
 
-macro_rules! ctx_reg_sync {
-  ($($m:ident => $md:ident: $mode:ty, ($($arg:ty),+) -> $out:ty => $reg:ident($once:expr);)+) => {
+macro_rules! ctx_ev_sub {
+  (sync: $($m:ident / $md:ident => $once:expr),+ $(,)?) => {
     $(
-      pub fn $m<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Result<$out, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> {
-        self.$reg::<E, F>(l, o, $once)
-      }
-      pub fn $md<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Result<$out, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> {
-        self.$m::<E, F>(l, EventOptions::default())
-      }
+      pub fn $m<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> { self.reg_sync::<E, F>(l, o, $once) }
+      pub fn $md<E: EventKey<Mode = SyncMode>, F: Fn(&E::Payload) -> Result<E::Output, CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> { self.$m::<E, F>(l, EventOptions::default()) }
     )+
   };
-}
-macro_rules! ctx_reg_async {
-  ($($m:ident => $md:ident: $mode:ty, ($($arg:ty),+) -> $out:ty => $reg:ident($once:expr);)+) => {
+  (async: $($m:ident / $md:ident => $once:expr),+ $(,)?) => {
     $(
-      pub fn $m<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<$out, CoreError>> + Send + 'static>(
-        &self, l: F, o: EventOptions,
-      ) -> Result<Disposable, CoreError> {
-        self.$reg::<E, F, Fut>(l, o, $once)
-      }
-      pub fn $md<E: EventKey<Mode = $mode>, F: Fn($($arg),+) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<$out, CoreError>> + Send + 'static>(
-        &self, l: F,
-      ) -> Result<Disposable, CoreError> {
-        self.$m::<E, F, Fut>(l, EventOptions::default())
-      }
+      pub fn $m<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> { self.reg_async::<E, F, Fut>(l, o, $once) }
+      pub fn $md<E: EventKey<Mode = AsyncMode>, F: Fn(Arc<E::Payload>) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<E::Output, CoreError>> + Send + 'static>(&self, l: F) -> Result<Disposable, CoreError> { self.$m::<E, F, Fut>(l, EventOptions::default()) }
+    )+
+  };
+  (mut_sync: $($m:ident / $md:ident => $once:expr),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> { self.reg_sync_mut::<E, F>(l, o, $once) }
+      pub fn $md<E: EventKey<Mode = MutSyncMode>, F: Fn(&mut E::Payload, &mut EventControl) -> Result<(), CoreError> + Send + Sync + 'static>(&self, l: F) -> Result<Disposable, CoreError> { self.$m::<E, F>(l, EventOptions::default()) }
+    )+
+  };
+  (mut_async: $($m:ident / $md:ident => $once:expr),+ $(,)?) => {
+    $(
+      pub fn $m<E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static>(&self, l: F, o: EventOptions) -> Result<Disposable, CoreError> { self.reg_async_mut::<E, F, Fut>(l, o, $once) }
+      pub fn $md<E: EventKey<Mode = MutAsyncMode>, F: Fn(E::Payload, EventControl) -> Fut + Send + Sync + 'static, Fut: Future<Output = Result<(E::Payload, EventControl), CoreError>> + Send + 'static>(&self, l: F) -> Result<Disposable, CoreError> { self.$m::<E, F, Fut>(l, EventOptions::default()) }
     )+
   };
 }
@@ -2018,7 +1950,7 @@ impl Context {
   }
   fn isolate_cow(&self, name: Cow<'static, str>, realm: Option<RealmId>) -> Context {
     self.map_inner(|i| {
-      i.isolate_named.get_or_insert_with(CowMap::default).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
+      Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(name, (realm.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed)));
     })
   }
   fn intercept_cow(&self, name: Cow<'static, str>, value: AnyArc) -> Context {
@@ -2044,8 +1976,8 @@ impl Context {
       return self.clone();
     }
     self.map_inner(|i| {
-      let m = i.isolate_named.get_or_insert_with(CowMap::default);
-      it.for_each(|(n, r)| m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
+      let m = Arc::make_mut(i.isolate_named.get_or_insert_with(|| Arc::new(FastMap::default())));
+      it.for_each(|(n, r)| _ = m.insert(Cow::Owned(n.into()), (r.unwrap_or_default(), NEXT_ISOLATE_VER.fetch_add(1, Ordering::Relaxed))));
     })
   }
   pub fn intercept_named_batch<I: IntoIterator<Item = (N, AnyArc)>, N: Into<String>>(&self, entries: I) -> Context {
@@ -2125,7 +2057,7 @@ impl Context {
   }
   pub fn extend_with<T: Any + Send + Sync + 'static>(&self, key: impl Into<String>, value: T) -> Context {
     self.map_inner(|i| {
-      i.meta.get_or_insert_with(CowMap::default).insert(Arc::from(key.into()), Arc::new(value));
+      Arc::make_mut(i.meta.get_or_insert_with(|| Arc::new(FastMap::default()))).insert(Arc::from(key.into()), Arc::new(value));
     })
   }
   pub fn isolate<S: Service>(&self, realm: Option<RealmId>) -> Context {
@@ -2295,18 +2227,8 @@ impl Context {
       Err(le) => eprintln!("[cordis] error in {} (fiber #{}): {err} (on_error listener failed: {le})", fiber.name(), fiber.id()),
     }
   }
-  ctx_reg_sync! {
-    on => on_default: SyncMode, (&E::Payload) -> E::Output => reg_sync(false);
-    once => once_default: SyncMode, (&E::Payload) -> E::Output => reg_sync(true);
-    on_mut => on_mut_default: MutSyncMode, (&mut E::Payload, &mut EventControl) -> () => reg_sync_mut(false);
-    once_mut => once_mut_default: MutSyncMode, (&mut E::Payload, &mut EventControl) -> () => reg_sync_mut(true);
-  }
-  ctx_reg_async! {
-    on_async => on_async_default: AsyncMode, (Arc<E::Payload>) -> E::Output => reg_async(false);
-    once_async => once_async_default: AsyncMode, (Arc<E::Payload>) -> E::Output => reg_async(true);
-    on_mut_async => on_mut_async_default: MutAsyncMode, (E::Payload, EventControl) -> (E::Payload, EventControl) => reg_async_mut(false);
-    once_mut_async => once_mut_async_default: MutAsyncMode, (E::Payload, EventControl) -> (E::Payload, EventControl) => reg_async_mut(true);
-  }
+  ctx_ev_sub!(sync: on / on_default => false, once / once_default => true);
+  ctx_ev_sub!(async: on_async / on_async_default => false, once_async / once_async_default => true);
   pub fn on_cascade_async<E: EventKey<Mode = AsyncCascadeMode>, F: Fn(Arc<E::Payload>, AsyncNext<E::Output>) -> BoxFuture<'static, Result<E::Output, CoreError>> + Send + Sync + 'static>(
     &self, l: F, o: EventOptions,
   ) -> Result<Disposable, CoreError> {
@@ -2317,6 +2239,8 @@ impl Context {
   ) -> Result<Disposable, CoreError> {
     self.on_cascade_async::<E, F>(l, EventOptions::default())
   }
+  ctx_ev_sub!(mut_sync: on_mut / on_mut_default => false, once_mut / once_mut_default => true);
+  ctx_ev_sub!(mut_async: on_mut_async / on_mut_async_default => false, once_mut_async / once_mut_async_default => true);
   pub fn subscribe<S: EventSubscriber>(&self, subscriber: S) -> Result<Disposable, CoreError> {
     self.effect(
       move || {
@@ -2495,7 +2419,7 @@ impl Context {
     let (inner, realm) = (&self.inner.root.services, self.realm_id(name));
     let old = {
       let _w = lock(&inner.write_mu);
-      let Some(binding) = inner.table.load().get_named(name, realm).map(|e| Arc::clone(&e.binding)) else {
+      let Some(binding) = inner.get_named_binding(name, realm) else {
         return Err(CoreError::CannotSetWithoutProvide(name.to_owned()));
       };
       if binding.ctx.fiber().id() != self.fiber().id() {
@@ -2510,7 +2434,7 @@ impl Context {
         r
       };
       let entry = SlotEntry { provider: binding.ctx.fiber().clone(), binding: Arc::clone(&binding), value, check };
-      (old_val, inner.write_table(&binding.name, realm, binding.id, old_tid, typed_key, entry))
+      (old_val, inner.write_slot(&binding.name, realm, binding.id, old_tid, typed_key, entry))
     };
     drop(old);
     inner.notify_if_ready(self, name, realm);
@@ -2653,10 +2577,10 @@ impl Context {
     owner.fiber().effect_with_entry(&owner, move || {
       let conflict = {
         let _w = lock(&inner.write_mu);
-        if let Some(ex) = inner.table.load().get_named(&name, realm).map(|e| Arc::clone(&e.binding)) {
+        if let Some(ex) = inner.get_named_binding(&name, realm) {
           let registered = if register_contender && !owner_e.fiber().is_root() && ex.ctx.fiber().id() != owner_e.fiber().id() {
             let mut cs = lock(&inner.contenders);
-            cs.0.retain(|_, b| {
+            cs.retain_mut(|b| {
               b.retain(|_, w| w.strong_count() > 0);
               !b.is_empty()
             });
@@ -2668,7 +2592,7 @@ impl Context {
           Some((ex.ctx.fiber().name(), registered))
         } else {
           let entry = SlotEntry { provider: binding.ctx.fiber().clone(), binding: Arc::clone(&binding), value, check };
-          drop(inner.write_table(&name, realm, binding.id, None, typed_key, entry));
+          drop(inner.write_slot(&name, realm, binding.id, None, typed_key, entry));
           None
         }
       };
@@ -2728,43 +2652,19 @@ impl Context {
     let same_id = old_id == new_comp.id;
     let (old_rt, new_rt, dropped_comp) = {
       let mut rts = write(&comps.runtimes);
-      if same_id {
+      let (prev, fresh) = if same_id {
         let Some(slot) = rts.get_mut(&old_id) else { return Ok(Vec::new()) };
         let fresh = ComponentRuntime::from_component(&new_comp);
-        let prev = std::mem::replace(slot, Arc::clone(&fresh));
-        let mut aliases = write(&comps.aliases);
-        let dropped = aliases.targets.insert(old_id, new_comp.clone());
-        comps.alias_count.store(aliases.targets.len(), Ordering::Release);
-        (prev, fresh, (dropped, None))
+        (std::mem::replace(slot, Arc::clone(&fresh)), fresh)
       } else {
         let Some(old_rt) = rts.get(&old_id).cloned() else { return Ok(Vec::new()) };
         let new_rt = Arc::clone(rts.entry(new_comp.id).or_insert_with(|| ComponentRuntime::from_component(&new_comp)));
-        let mut aliases = write(&comps.aliases);
-        let dropped = aliases.targets.remove(&old_id);
-        if let Some(prev_target) = aliases.ids.remove(&new_comp.id)
-          && let Some(prev_list) = aliases.rev.get_mut(&prev_target)
-        {
-          prev_list.retain(|&x| x != new_comp.id);
-          if prev_list.is_empty() {
-            aliases.rev.remove(&prev_target);
-          }
-        }
-        let mut moved = aliases.rev.remove(&old_id).unwrap_or_default();
-        moved.retain(|&k| {
-          if k == new_comp.id {
-            false
-          } else {
-            aliases.ids.insert(k, new_comp.id);
-            true
-          }
-        });
-        aliases.ids.insert(old_id, new_comp.id);
-        moved.push(old_id);
-        aliases.rev.entry(new_comp.id).or_default().extend(moved);
-        let replaced_target = aliases.targets.insert(new_comp.id, new_comp.clone());
-        comps.alias_count.store(aliases.targets.len(), Ordering::Release);
-        (old_rt, new_rt, (dropped, replaced_target))
-      }
+        (old_rt, new_rt)
+      };
+      let mut aliases = write(&comps.aliases);
+      let dropped = aliases.retarget(old_id, &new_comp);
+      comps.alias_count.store(aliases.targets.len(), Ordering::Release);
+      (prev, fresh, dropped)
     };
     drop(dropped_comp);
     let updated = old_rt.fibers();
@@ -2997,7 +2897,10 @@ impl SlotEntry {
 type WeakFiberBuckets = RealmMap<FastMap<u64, Weak<FiberInner>>>;
 
 type AdmKey = (u64, RealmId, TypeId);
-type AdmVal = (AdmTarget, bool, Option<SlotEntry>);
+type AdmVal = (AdmTarget, bool, u64, Option<SlotEntry>);
+type NamedShardMap = FastMap<Arc<str>, Vec<(RealmId, SlotEntry)>>;
+type TypedShardVec = Vec<((TypeId, RealmId), SlotEntry)>;
+type WriteSlotOld = (Arc<NamedShardMap>, [Option<Arc<TypedShardVec>>; 2]);
 
 #[derive(Clone)]
 enum AdmTarget {
@@ -3005,126 +2908,95 @@ enum AdmTarget {
   Ancestor(Weak<FiberInner>),
 }
 #[derive(Clone)]
-enum FiberAdmEntries {
-  Inline(Vec<(AdmKey, AdmVal)>),
-  Map(FastMap<AdmKey, AdmVal>),
-}
-#[derive(Clone)]
 struct FiberAdmCache {
   epoch: u64,
-  entries: FiberAdmEntries,
-}
-impl FiberAdmCache {
-  fn single(epoch: u64, key: AdmKey, val: AdmVal) -> Self {
-    Self { epoch, entries: FiberAdmEntries::Inline(vec![(key, val)]) }
-  }
-  #[inline]
-  fn get(&self, key: AdmKey) -> Option<&AdmVal> {
-    match &self.entries {
-      FiberAdmEntries::Inline(v) => v.iter().find(|(k, _)| *k == key).map(|(_, val)| val),
-      FiberAdmEntries::Map(m) => m.get(&key),
-    }
-  }
-  fn insert(&mut self, key: AdmKey, val: AdmVal) {
-    match &mut self.entries {
-      FiberAdmEntries::Inline(v) => {
-        if let Some((_, cur)) = v.iter_mut().find(|(k, _)| *k == key) {
-          *cur = val;
-        } else if v.len() < 8 {
-          v.push((key, val));
-        } else {
-          let mut m: FastMap<AdmKey, AdmVal> = v.drain(..).collect();
-          m.insert(key, val);
-          self.entries = FiberAdmEntries::Map(m);
-        }
-      }
-      FiberAdmEntries::Map(m) => {
-        if m.len() >= 512 && !m.contains_key(&key) {
-          m.clear();
-        }
-        m.insert(key, val);
-      }
-    }
-  }
+  entries: Vec<(AdmKey, AdmVal)>,
 }
 
-#[derive(Clone, Default)]
-struct ServiceTable {
-  named: FastMap<NamedKey, SlotEntry>,
-  typed: FastMap<(TypeId, RealmId), SlotEntry>,
-}
-impl ServiceTable {
-  #[inline]
-  fn get_named(&self, name: &str, realm: RealmId) -> Option<&SlotEntry> {
-    self.named.get(&NamedRef(realm, name) as &dyn RealmNameKey)
-  }
-  #[inline]
-  fn find_slot(&self, name: &str, typed: Option<TypeId>, realm: RealmId) -> Option<&SlotEntry> {
-    typed.and_then(|tid| self.typed.get(&(tid, realm))).or_else(|| self.get_named(name, realm))
-  }
-  fn insert_slot(&mut self, name: Arc<str>, realm: RealmId, binding_id: u64, old_tid: Option<TypeId>, typed_key: Option<TypeId>, entry: SlotEntry) -> [Option<SlotEntry>; 2] {
-    let old_named = self.named.insert(NamedKey(realm, name), entry.clone());
-    let mut old_typed = None;
-    if let Some(t) = old_tid.filter(|&t| Some(t) != typed_key && self.typed.get(&(t, realm)).is_some_and(|e| e.binding.id == binding_id)) {
-      old_typed = self.typed.remove(&(t, realm));
-    }
-    if let Some(tid) = typed_key
-      && let Some(prev) = self.typed.insert((tid, realm), entry)
-    {
-      old_typed = Some(prev);
-    }
-    [old_named, old_typed]
-  }
-  fn remove_slot(&mut self, name: &str, realm: RealmId, binding_id: u64, tid: Option<TypeId>) -> [Option<SlotEntry>; 2] {
-    let old_named = self.named.remove(&NamedRef(realm, name) as &dyn RealmNameKey);
-    let old_typed = tid.filter(|&t| self.typed.get(&(t, realm)).is_some_and(|e| e.binding.id == binding_id)).and_then(|t| self.typed.remove(&(t, realm)));
-    [old_named, old_typed]
-  }
-}
+const SVC_SHARDS: usize = 64;
 
+#[repr(align(64))]
 #[derive(Default)]
+struct NamedShard {
+  epoch: AtomicU64,
+  map: ArcSwap<NamedShardMap>,
+}
+#[derive(Default)]
+struct TypedShard {
+  map: ArcSwap<TypedShardVec>,
+}
+
 struct ServiceRegistryInner {
   write_mu: Mutex<()>,
-  adm_mu: Mutex<()>,
-  cache_epoch: AtomicU64,
-  table: ArcSwap<ServiceTable>,
+  global_adm_epoch: AtomicU64,
+  hasher: FastRandomState,
+  named_shards: [NamedShard; SVC_SHARDS],
+  typed_shards: [TypedShard; SVC_SHARDS],
   watchers: RwLock<WeakFiberBuckets>,
   contenders: Mutex<WeakFiberBuckets>,
 }
+impl Default for ServiceRegistryInner {
+  fn default() -> Self {
+    Self {
+      write_mu: Mutex::new(()),
+      global_adm_epoch: AtomicU64::new(0),
+      hasher: FastRandomState::default(),
+      named_shards: std::array::from_fn(|_| NamedShard::default()),
+      typed_shards: std::array::from_fn(|_| TypedShard::default()),
+      watchers: RwLock::default(),
+      contenders: Mutex::default(),
+    }
+  }
+}
 impl ServiceRegistryInner {
+  #[inline]
+  fn named_shard(&self, name: &str) -> &NamedShard {
+    &self.named_shards[name_shard_idx::<SVC_SHARDS>(name)]
+  }
+  #[inline]
+  fn typed_shard(&self, tid: TypeId, realm: RealmId) -> &TypedShard {
+    &self.typed_shards[(self.hasher.hash_one((tid, realm)) as usize) & (SVC_SHARDS - 1)]
+  }
+  #[inline]
+  fn with_named_slot<R>(&self, name: &str, realm: RealmId, f: impl FnOnce(&SlotEntry) -> R) -> Option<R> {
+    let map = self.named_shard(name).map.load();
+    map.get(name)?.iter().find(|(r, _)| *r == realm).map(|(_, e)| f(e))
+  }
+  #[inline]
+  fn with_slot<R>(&self, name: &str, typed: Option<TypeId>, realm: RealmId, f: impl FnOnce(&SlotEntry) -> R) -> Option<R> {
+    if let Some(tid) = typed {
+      let tvec = self.typed_shard(tid, realm).map.load();
+      if let Some((_, e)) = tvec.iter().find(|(k, _)| *k == (tid, realm)) {
+        return Some(f(e));
+      }
+    }
+    self.with_named_slot(name, realm, f)
+  }
+  fn get_named_binding(&self, name: &str, realm: RealmId) -> Option<Arc<ServiceBinding>> {
+    self.with_named_slot(name, realm, |e| Arc::clone(&e.binding))
+  }
   fn notify_if_ready(&self, ctx: &Context, name: &str, realm: RealmId) {
     if ctx.fiber().is_ready() {
       self.notify_service_change(ctx, name, realm);
     }
   }
   fn has_binding_id(&self, name: &str, realm: RealmId, id: u64) -> bool {
-    self.table.load().get_named(name, realm).is_some_and(|e| e.binding.id == id)
+    self.with_named_slot(name, realm, |e| e.binding.id == id).unwrap_or(false)
   }
   fn lookup_slot(&self, name: &str, typed: Option<TypeId>, realm: RealmId, check_ctx: &Context, strict: bool) -> Option<Arc<ServiceBinding>> {
-    let (b, v, c) = {
-      let t = self.table.load();
-      let e = t.find_slot(name, typed, realm)?;
-      (e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()))).then(|| (Arc::clone(&e.binding), Arc::clone(&e.value), e.check))?
-    };
+    let (b, v, c) = self
+      .with_slot(name, typed, realm, |e| (e.provider.is_ready() || (!strict && e.provider.is_ancestor_of(check_ctx.fiber()))).then(|| (Arc::clone(&e.binding), Arc::clone(&e.value), e.check)))??;
     c.is_none_or(|f| f(v.as_ref(), check_ctx)).then_some(b)
   }
   #[inline]
   fn try_get<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Option<Scoped<T>> {
-    let (val, check) = {
-      let t = self.table.load();
-      let e = t.find_slot(name, typed, ctx.realm_id(name)).filter(|e| e.visible_to(ctx))?;
-      (Arc::clone(&e.value), e.check)
-    };
+    let (val, check) = self.with_slot(name, typed, ctx.realm_id(name), |e| e.visible_to(ctx).then(|| (Arc::clone(&e.value), e.check)))??;
     let service = val.downcast::<T>().ok()?;
     check.is_none_or(|c| c(service.as_ref(), ctx)).then(|| Scoped { service, use_site: ctx.clone(), caller: None })
   }
   #[inline]
   fn try_get_typed<S: Service>(&self, ctx: &Context) -> Option<Scoped<S>> {
-    let (val, check) = {
-      let t = self.table.load();
-      let e = t.find_slot(S::NAME, Some(TypeId::of::<S>()), ctx.realm_id(S::NAME)).filter(|e| e.visible_to(ctx))?;
-      (Arc::clone(&e.value), e.check)
-    };
+    let (val, check) = self.with_slot(S::NAME, Some(TypeId::of::<S>()), ctx.realm_id(S::NAME), |e| e.visible_to(ctx).then(|| (Arc::clone(&e.value), e.check)))??;
     let service = val.downcast::<S>().ok()?;
     (check.is_none() || service.check(ctx)).then(|| Scoped { service, use_site: ctx.clone(), caller: None })
   }
@@ -3135,57 +3007,37 @@ impl ServiceRegistryInner {
   #[inline]
   fn resolve<T: Any + Send + Sync + 'static>(&self, ctx: &Context, name: &str, typed: Option<TypeId>) -> Result<Scoped<T>, CoreError> {
     self.resolve_slot(ctx, name, typed, |val, check| match Arc::clone(val).downcast::<T>() {
-      Ok(service) => {
-        if check.is_some_and(|c| !c(service.as_ref(), ctx)) {
-          Err(CoreError::NotProvided(name.to_owned()))
-        } else {
-          Ok(Scoped { service, use_site: ctx.clone(), caller: None })
-        }
-      }
+      Ok(service) if check.is_none_or(|c| c(service.as_ref(), ctx)) => Ok(Scoped { service, use_site: ctx.clone(), caller: None }),
+      Ok(_) => Err(CoreError::NotProvided(name.to_owned())),
       Err(val) => Err(Self::check_err::<T>(&val, ctx, name, check)),
     })
   }
   #[inline]
   fn resolve_typed<S: Service>(&self, ctx: &Context) -> Result<Scoped<S>, CoreError> {
     self.resolve_slot(ctx, S::NAME, Some(TypeId::of::<S>()), |val, check| match Arc::clone(val).downcast::<S>() {
-      Ok(service) => {
-        if check.is_some() && !service.check(ctx) {
-          Err(CoreError::NotProvided(S::NAME.to_owned()))
-        } else {
-          Ok(Scoped { service, use_site: ctx.clone(), caller: None })
-        }
-      }
+      Ok(service) if check.is_none() || service.check(ctx) => Ok(Scoped { service, use_site: ctx.clone(), caller: None }),
+      Ok(_) => Err(CoreError::NotProvided(S::NAME.to_owned())),
       Err(val) => Err(Self::check_err::<S>(&val, ctx, S::NAME, check)),
     })
   }
   #[inline]
   fn resolve_borrowed<T: Any + Send + Sync + 'static, R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&T) -> R) -> Result<R, CoreError> {
     self.resolve_slot(ctx, name, typed, |val, check| match val.downcast_ref::<T>() {
-      Some(s) => {
-        if check.is_some_and(|c| !c(val.as_ref(), ctx)) {
-          Err(CoreError::NotProvided(name.to_owned()))
-        } else {
-          Ok(f(s))
-        }
-      }
+      Some(s) if check.is_none_or(|c| c(val.as_ref(), ctx)) => Ok(f(s)),
+      Some(_) => Err(CoreError::NotProvided(name.to_owned())),
       None => Err(Self::check_err::<T>(val, ctx, name, check)),
     })
   }
   #[inline]
   fn resolve_borrowed_typed<S: Service, R>(&self, ctx: &Context, f: impl FnOnce(&S) -> R) -> Result<R, CoreError> {
     self.resolve_slot(ctx, S::NAME, Some(TypeId::of::<S>()), |val, check| match val.downcast_ref::<S>() {
-      Some(s) => {
-        if check.is_some() && !s.check(ctx) {
-          Err(CoreError::NotProvided(S::NAME.to_owned()))
-        } else {
-          Ok(f(s))
-        }
-      }
+      Some(s) if check.is_none() || s.check(ctx) => Ok(f(s)),
+      Some(_) => Err(CoreError::NotProvided(S::NAME.to_owned())),
       None => Err(Self::check_err::<S>(val, ctx, S::NAME, check)),
     })
   }
   fn wake_contenders(&self, name: &str, realm: RealmId) {
-    if self.table.load().get_named(name, realm).is_none() {
+    if self.with_named_slot(name, realm, |_| ()).is_none() {
       let fibers: Vec<Fiber> = lock(&self.contenders).remove(name, realm).into_iter().flat_map(|m| m.into_values()).filter_map(|w| w.upgrade().map(|inner| Fiber { inner })).collect();
       fibers.into_iter().for_each(|f| f.retry_contender());
     }
@@ -3203,24 +3055,67 @@ impl ServiceRegistryInner {
       }
     }
   }
-  fn write_table(&self, name: &Arc<str>, realm: RealmId, binding_id: u64, old_tid: Option<TypeId>, typed_key: Option<TypeId>, entry: SlotEntry) -> ([Option<SlotEntry>; 2], Arc<ServiceTable>) {
-    let mut next = (**self.table.load()).clone();
-    let old = next.insert_slot(Arc::clone(name), realm, binding_id, old_tid, typed_key, entry);
-    let prev = self.table.swap(Arc::new(next));
-    self.cache_epoch.fetch_add(1, Ordering::Release);
-    (old, prev)
+  fn write_slot(&self, name: &Arc<str>, realm: RealmId, binding_id: u64, old_tid: Option<TypeId>, typed_key: Option<TypeId>, entry: SlotEntry) -> WriteSlotOld {
+    let nshard = self.named_shard(name);
+    let mut nnext = (**nshard.map.load()).clone();
+    let list = nnext.entry(Arc::clone(name)).or_default();
+    if let Some((_, cur)) = list.iter_mut().find(|(r, _)| *r == realm) {
+      *cur = entry.clone();
+    } else {
+      list.push((realm, entry.clone()));
+    }
+    let old_n = nshard.map.swap(Arc::new(nnext));
+    let mut old_t = [None, None];
+    if let Some(t) = old_tid.filter(|&t| Some(t) != typed_key) {
+      let tshard = self.typed_shard(t, realm);
+      let cur = tshard.map.load();
+      if let Some(pos) = cur.iter().position(|(k, e)| *k == (t, realm) && e.binding.id == binding_id) {
+        let mut tnext = (**cur).clone();
+        tnext.swap_remove(pos);
+        old_t[0] = Some(tshard.map.swap(Arc::new(tnext)));
+      }
+    }
+    if let Some(tid) = typed_key {
+      let tshard = self.typed_shard(tid, realm);
+      let mut tnext = (**tshard.map.load()).clone();
+      if let Some((_, cur)) = tnext.iter_mut().find(|(k, _)| *k == (tid, realm)) {
+        *cur = entry;
+      } else {
+        tnext.push(((tid, realm), entry));
+      }
+      old_t[1] = Some(tshard.map.swap(Arc::new(tnext)));
+    }
+    nshard.epoch.fetch_add(1, Ordering::Release);
+    (old_n, old_t)
   }
   fn remove_from_table(&self, binding: &ServiceBinding) -> bool {
     let (removed, old) = {
       let _w = lock(&self.write_mu);
-      let cur = self.table.load();
-      if cur.get_named(&binding.name, binding.realm).is_some_and(|e| e.binding.id == binding.id) {
+      let nshard = self.named_shard(&binding.name);
+      let cur = nshard.map.load();
+      if cur.get(binding.name.as_ref()).and_then(|l| l.iter().find(|(r, _)| *r == binding.realm)).is_some_and(|(_, e)| e.binding.id == binding.id) {
         let tid = read(&binding.val).typed_key;
-        let mut next = (**cur).clone();
-        let old_slots = next.remove_slot(&binding.name, binding.realm, binding.id, tid);
-        let prev = self.table.swap(Arc::new(next));
-        self.cache_epoch.fetch_add(1, Ordering::Release);
-        (true, Some((old_slots, prev)))
+        let mut nnext = (**cur).clone();
+        if let Some(list) = nnext.get_mut(binding.name.as_ref()) {
+          if let Some(pos) = list.iter().position(|(r, _)| *r == binding.realm) {
+            list.swap_remove(pos);
+          }
+          if list.is_empty() {
+            nnext.remove(binding.name.as_ref());
+          }
+        }
+        let old_n = nshard.map.swap(Arc::new(nnext));
+        let old_t = tid.and_then(|t| {
+          let tshard = self.typed_shard(t, binding.realm);
+          let tcur = tshard.map.load();
+          tcur.iter().position(|(k, e)| *k == (t, binding.realm) && e.binding.id == binding.id).map(|pos| {
+            let mut tnext = (**tcur).clone();
+            tnext.swap_remove(pos);
+            tshard.map.swap(Arc::new(tnext))
+          })
+        });
+        nshard.epoch.fetch_add(1, Ordering::Release);
+        (true, Some((old_n, old_t)))
       } else {
         (false, None)
       }
@@ -3229,8 +3124,12 @@ impl ServiceRegistryInner {
     removed
   }
   #[inline]
-  fn invalidate_admission(&self) {
-    self.cache_epoch.fetch_add(1, Ordering::AcqRel);
+  fn invalidate_service_admission(&self, name: &str) {
+    self.named_shard(name).epoch.fetch_add(1, Ordering::AcqRel);
+  }
+  #[inline]
+  fn invalidate_global_admission(&self) {
+    self.global_adm_epoch.fetch_add(1, Ordering::AcqRel);
   }
   fn update_watchers(&self, fiber: &Fiber, ctx: &Context, old_inject: &Inject, new_inject: &Inject) {
     if old_inject.is_empty() && new_inject.is_empty() {
@@ -3291,31 +3190,33 @@ impl ServiceRegistryInner {
     removed
   }
   #[cold]
-  fn populate_adm(&self, ctx: &Context, name: &str, key: Option<(u64, RealmId, TypeId)>, epoch: u64) -> Result<Option<Fiber>, CoreError> {
+  fn populate_adm(&self, ctx: &Context, name: &str, key: Option<AdmKey>, g_epoch: u64, s_epoch: u64) -> Result<Option<Fiber>, CoreError> {
     let (adm_f, opt) = check_admission(ctx, name).ok_or_else(|| CoreError::NotInjected(name.to_owned()))?;
     if let Some(ref f) = adm_f {
-      if let Some((iso_ver, realm, tid)) = key {
-        let slot = self.table.load().find_slot(name, Some(tid), realm).cloned();
+      if let Some(k @ (_, realm, tid)) = key {
+        let slot = self.with_slot(name, Some(tid), realm, Clone::clone);
         let target = if f.id() == ctx.fiber().id() { AdmTarget::SelfFiber } else { AdmTarget::Ancestor(Arc::downgrade(&f.inner)) };
-        let old = {
-          let _g = lock(&self.adm_mu);
-          (self.cache_epoch.load(Ordering::Acquire) == epoch).then(|| {
-            let cur = ctx.fiber().inner.adm_cache.load();
-            if cur.as_ref().is_some_and(|c| c.epoch > epoch) {
-              return None;
+        let shard = self.named_shard(name);
+        if self.global_adm_epoch.load(Ordering::Acquire) == g_epoch && shard.epoch.load(Ordering::Acquire) == s_epoch {
+          ctx.fiber().inner.adm_cache.rcu(|cur| {
+            if cur.as_ref().is_some_and(|c| c.epoch > g_epoch) {
+              return cur.clone();
             }
-            let next = match cur.as_deref() {
-              Some(c) if c.epoch == epoch => {
-                let mut next = c.clone();
-                next.insert((iso_ver, realm, tid), (target, opt, slot));
-                next
-              }
-              _ => FiberAdmCache::single(epoch, (iso_ver, realm, tid), (target, opt, slot)),
+            let mut entries = match cur.as_deref() {
+              Some(c) if c.epoch == g_epoch => c.entries.clone(),
+              _ => Vec::with_capacity(4),
             };
-            ctx.fiber().inner.adm_cache.swap(Some(Arc::new(next)))
-          })
-        };
-        drop(old);
+            if let Some((_, val)) = entries.iter_mut().find(|(ek, _)| *ek == k) {
+              *val = (target.clone(), opt, s_epoch, slot.clone());
+            } else {
+              if entries.len() >= 64 {
+                entries.clear();
+              }
+              entries.push((k, (target.clone(), opt, s_epoch, slot.clone())));
+            }
+            Some(Arc::new(FiberAdmCache { epoch: g_epoch, entries }))
+          });
+        }
       }
       if !opt && !f.is_active_or_unloading() {
         return Err(CoreError::InactiveContext(name.to_owned()));
@@ -3326,23 +3227,19 @@ impl ServiceRegistryInner {
   #[inline]
   fn resolve_slot<R>(&self, ctx: &Context, name: &str, typed: Option<TypeId>, f: impl FnOnce(&AnyArc, Option<ValueCheckFn>) -> Result<R, CoreError>) -> Result<R, CoreError> {
     if ctx.fiber().is_root() {
-      let realm = ctx.realm_id(name);
-      let t = self.table.load();
-      let e = t.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
-      return f(&e.value, e.check);
+      return self.with_slot(name, typed, ctx.realm_id(name), |e| e.visible_to(ctx).then(|| f(&e.value, e.check))).flatten().unwrap_or_else(|| Err(CoreError::NotProvided(name.to_owned())));
     }
     let (realm, iso_ver) = ctx.realm_and_version(name);
-    let epoch = self.cache_epoch.load(Ordering::Acquire);
-    enum Fallback {
-      SelfFiber,
-      Weak(Weak<FiberInner>),
-      Fiber(Option<Fiber>),
-    }
-    let fallback = if let Some(tid) = typed {
+    let g_epoch = self.global_adm_epoch.load(Ordering::Acquire);
+    let s_epoch = self.named_shard(name).epoch.load(Ordering::Acquire);
+    let mut cached_target: Option<AdmTarget> = None;
+    let mut adm_fiber: Option<Fiber> = None;
+    if let Some(tid) = typed {
       let adm = ctx.fiber().inner.adm_cache.load();
       if let Some(cache) = adm.as_ref()
-        && cache.epoch == epoch
-        && let Some((target, opt, slot)) = cache.get((iso_ver, realm, tid))
+        && cache.epoch == g_epoch
+        && let Some((_, (target, opt, se, slot))) = cache.entries.iter().find(|(k, _)| *k == (iso_ver, realm, tid))
+        && *se == s_epoch
       {
         match target {
           AdmTarget::SelfFiber => {
@@ -3352,52 +3249,49 @@ impl ServiceRegistryInner {
             if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
               return f(&e.value, e.check);
             }
-            drop(adm);
-            Fallback::SelfFiber
-          }
-          AdmTarget::Ancestor(w) if !*opt => {
-            let af = w.upgrade().map(|inner| Fiber { inner });
-            if !af.as_ref().is_some_and(Fiber::is_active_or_unloading) {
-              return Err(CoreError::InactiveContext(name.to_owned()));
-            }
-            if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
-              return f(&e.value, e.check);
-            }
-            drop(adm);
-            Fallback::Fiber(af)
+            cached_target = Some(AdmTarget::SelfFiber);
           }
           AdmTarget::Ancestor(w) => {
-            if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
-              return f(&e.value, e.check);
+            if !*opt {
+              let af = w.upgrade().map(|inner| Fiber { inner });
+              if !af.as_ref().is_some_and(Fiber::is_active_or_unloading) {
+                return Err(CoreError::InactiveContext(name.to_owned()));
+              }
+              if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
+                return f(&e.value, e.check);
+              }
+              adm_fiber = af;
+            } else {
+              if let Some(e) = slot.as_ref().filter(|e| e.visible_to(ctx)) {
+                return f(&e.value, e.check);
+              }
+              cached_target = Some(AdmTarget::Ancestor(Weak::clone(w)));
             }
-            let w = Weak::clone(w);
-            drop(adm);
-            Fallback::Weak(w)
           }
         }
       } else {
         drop(adm);
-        Fallback::Fiber(self.populate_adm(ctx, name, Some((iso_ver, realm, tid)), epoch)?)
+        adm_fiber = self.populate_adm(ctx, name, Some((iso_ver, realm, tid)), g_epoch, s_epoch)?;
       }
     } else {
-      Fallback::Fiber(self.populate_adm(ctx, name, None, epoch)?)
-    };
-    let t = self.table.load();
-    if let Some(e) = t.find_slot(name, typed, realm).filter(|e| e.visible_to(ctx)) {
-      return f(&e.value, e.check);
+      adm_fiber = self.populate_adm(ctx, name, None, g_epoch, s_epoch)?;
     }
-    drop(t);
-    let adm_fiber = match fallback {
-      Fallback::SelfFiber => Some(ctx.fiber().clone()),
-      Fallback::Weak(w) => w.upgrade().map(|inner| Fiber { inner }),
-      Fallback::Fiber(af) => af,
+    let mut f = Some(f);
+    if let Some(res) = self.with_slot(name, typed, realm, |e| e.visible_to(ctx).then(|| f.take().expect("unused")(&e.value, e.check))).flatten() {
+      return res;
+    }
+    let af = match (adm_fiber, cached_target) {
+      (Some(af), _) => Some(af),
+      (None, Some(AdmTarget::SelfFiber)) => Some(ctx.fiber().clone()),
+      (None, Some(AdmTarget::Ancestor(w))) => w.upgrade().map(|inner| Fiber { inner }),
+      (None, None) => None,
     };
-    let bound = adm_fiber.as_ref().and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
+    let bound = af.as_ref().and_then(|af| read(&af.inner.data).dependencies.get(name, realm).cloned()).ok_or_else(|| CoreError::NotProvided(name.to_owned()))?;
     let (val, check) = {
       let v = read(&bound.val);
       (Arc::clone(&v.value), v.check)
     };
-    f(&val, check)
+    f.expect("unused")(&val, check)
   }
 }
 
@@ -3641,14 +3535,10 @@ pub struct Component {
   provide: Vec<String>,
   executor: ExecutorFn,
 }
-macro_rules! comp_inject_svc {
-  ($($m:ident),+ $(,)?) => { $(pub fn $m<S: Service>(mut self) -> Self { self.inject = self.inject.$m::<S>(); self })+ };
-}
-macro_rules! comp_inject_meta {
-  ($($m:ident),+ $(,)?) => { $(pub fn $m<S: Service>(mut self, metadata: S::Metadata) -> Self { self.inject = self.inject.$m::<S>(metadata); self })+ };
-}
-macro_rules! comp_inject_name {
-  ($($m:ident => $im:ident),+ $(,)?) => { $(pub fn $m(mut self, name: impl Into<String>) -> Self { self.inject = self.inject.$im(name); self })+ };
+macro_rules! fwd_inject {
+  (svc: $($m:ident),+ $(,)?) => { $(pub fn $m<S: Service>(mut self) -> Self { self.inject = self.inject.$m::<S>(); self })+ };
+  (meta: $($m:ident),+ $(,)?) => { $(pub fn $m<S: Service>(mut self, metadata: S::Metadata) -> Self { self.inject = self.inject.$m::<S>(metadata); self })+ };
+  (name: $($m:ident => $im:ident),+ $(,)?) => { $(pub fn $m(mut self, name: impl Into<String>) -> Self { self.inject = self.inject.$im(name); self })+ };
 }
 
 impl Component {
@@ -3709,9 +3599,9 @@ impl Component {
     self.inject = inject.into();
     self
   }
-  comp_inject_svc!(require, optional);
-  comp_inject_meta!(require_meta, optional_meta);
-  comp_inject_name!(require_name => with_name, optional_name => optional_name);
+  fwd_inject!(svc: require, optional);
+  fwd_inject!(meta: require_meta, optional_meta);
+  fwd_inject!(name: require_name => with_name, optional_name => optional_name);
   pub fn with_provide<I: IntoIterator<Item = S>, S: Into<String>>(mut self, provide: I) -> Self {
     self.provide = provide.into_iter().map(Into::into).collect();
     self
@@ -3765,6 +3655,33 @@ struct AliasTable {
   ids: FastMap<u64, u64>,
   rev: FastMap<u64, Vec<u64>>,
   targets: FastMap<u64, Component>,
+}
+impl AliasTable {
+  fn retarget(&mut self, old_id: u64, new_comp: &Component) -> (Option<Component>, Option<Component>) {
+    if old_id == new_comp.id {
+      return (self.targets.insert(old_id, new_comp.clone()), None);
+    }
+    let dropped = self.targets.remove(&old_id);
+    if let Some(prev_target) = self.ids.remove(&new_comp.id)
+      && let Some(list) = self.rev.get_mut(&prev_target)
+    {
+      list.retain(|&x| x != new_comp.id);
+      if list.is_empty() {
+        self.rev.remove(&prev_target);
+      }
+    }
+    let mut moved = self.rev.remove(&old_id).unwrap_or_default();
+    moved.retain(|&k| {
+      k != new_comp.id && {
+        self.ids.insert(k, new_comp.id);
+        true
+      }
+    });
+    self.ids.insert(old_id, new_comp.id);
+    moved.push(old_id);
+    self.rev.entry(new_comp.id).or_default().extend(moved);
+    (dropped, self.targets.insert(new_comp.id, new_comp.clone()))
+  }
 }
 
 #[derive(Default)]
@@ -4190,7 +4107,7 @@ impl Fiber {
     } else {
       drop(d);
     }
-    self.inner.root.services.invalidate_admission();
+    self.inner.root.services.invalidate_service_admission(&n);
   }
   fn remove_provision(&self, b: &ServiceBinding) {
     let r = {
@@ -4201,7 +4118,7 @@ impl Fiber {
       if !self.is_root() {
         write(&self.inner.root.components.providers).remove(self.id(), &b.name);
       }
-      self.inner.root.services.invalidate_admission();
+      self.inner.root.services.invalidate_service_admission(&b.name);
     }
   }
   fn detach_provisions_from_index(&self, provisions: &RealmMap<Arc<ServiceBinding>>) {
@@ -4210,7 +4127,7 @@ impl Fiber {
         let mut idx = write(&self.inner.root.components.providers);
         provisions.values().for_each(|b| idx.remove(self.id(), &b.name));
       }
-      self.inner.root.services.invalidate_admission();
+      provisions.values().for_each(|b| self.inner.root.services.invalidate_service_admission(&b.name));
     }
   }
   fn clear_dependencies(&self) {
@@ -4258,7 +4175,9 @@ impl Fiber {
     };
     if spawn {
       let fiber = self.clone();
-      self.inner.root.runtime.spawn_driver(Box::pin(async move { fiber.drive().await }));
+      if !self.inner.root.runtime.spawn_driver(Box::pin(async move { fiber.drive().await })) && std::mem::replace(&mut write(&self.inner.data).driver_active, false) {
+        self.inner.root.runtime.exit_work();
+      }
     }
   }
   fn register_update_hook(&self, handler: UpdateHookFn) -> Result<Disposable, CoreError> {
@@ -4440,11 +4359,7 @@ impl Fiber {
       return Box::pin(ready(Err(CoreError::Disposed)));
     }
     let _ = superseded.map(|prev| prev.reply.send(Err(CoreError::custom("update superseded before it was accepted"))));
-    let root = Arc::clone(&self.inner.root);
-    Box::pin(async move {
-      root.runtime.drain_deferred();
-      rx.await.unwrap_or(Err(CoreError::Disposed))
-    })
+    Box::pin(async move { rx.await.unwrap_or(Err(CoreError::Disposed)) })
   }
   fn complete_disposed(&self, clear_driver: bool) {
     self.inner.adm_cache.swap(None);
@@ -4479,7 +4394,7 @@ impl Fiber {
       self.inner.root.services.remove_contender(self.id(), &contender_keys);
     }
     if !self.is_root() {
-      self.inner.root.services.invalidate_admission();
+      self.inner.root.services.invalidate_global_admission();
       if let (Some(base), Some(inj)) = (base.as_ref(), old_inject.as_ref()) {
         self.inner.root.services.update_watchers(self, base, inj, &Inject::empty());
       }
@@ -4548,7 +4463,7 @@ impl Fiber {
         runtime.provide.iter().for_each(|svc| idx.add(self, svc));
       }
       self.inner.root.services.update_watchers(self, &base, &old_inject, &new_inject);
-      self.inner.root.services.invalidate_admission();
+      self.inner.root.services.invalidate_global_admission();
     }
     if read(&self.inner.data).disposed {
       runtime.remove_fiber(self.id());
@@ -4562,14 +4477,13 @@ impl Fiber {
         idx.fibers.remove(&self.id());
         drop(idx);
         self.inner.root.services.update_watchers(self, &base, &new_inject, &Inject::empty());
-        self.inner.root.services.invalidate_admission();
+        self.inner.root.services.invalidate_global_admission();
       }
       return;
     }
     let _ = self.restart();
   }
   pub async fn settle(&self) -> FiberSnapshot {
-    self.inner.root.runtime.drain_deferred();
     let target = {
       let d = read(&self.inner.data);
       if !d.driver_active && !d.needs_restart && !d.needs_reeval && d.pending_update.is_none() && (!d.disposed || d.state == FiberState::Disposed) {

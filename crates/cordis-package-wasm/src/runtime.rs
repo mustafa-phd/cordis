@@ -18,7 +18,7 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::hash_map::Entry;
-use std::collections::{BinaryHeap, HashMap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -2198,6 +2198,52 @@ impl WasmInstanceAffinity {
   }
 }
 
+/// RAII lease pinning a pooled WASM instance against recycling and idle TTL eviction
+/// while an affinity-bound stream is active.
+pub struct WasmInstancePin {
+  pool: Arc<InstancePool>,
+  instance_id: u64,
+}
+
+impl WasmInstancePin {
+  #[inline]
+  pub const fn affinity(&self) -> WasmInstanceAffinity {
+    WasmInstanceAffinity { instance_id: self.instance_id }
+  }
+}
+
+impl Drop for WasmInstancePin {
+  fn drop(&mut self) {
+    let evicted = {
+      let mut s = self.pool.lock_state();
+      let unpinned = match s.pinned_instances.get_mut(&self.instance_id) {
+        Some(count) if *count > 1 => {
+          *count -= 1;
+          false
+        }
+        Some(_) => {
+          s.pinned_instances.remove(&self.instance_id);
+          true
+        }
+        None => false,
+      };
+      if unpinned && s.idle.is_entry_evictable(self.instance_id, tokio::time::Instant::now()) {
+        let inst = s.idle.remove(self.instance_id);
+        if inst.is_some() {
+          s.total_instances = s.total_instances.saturating_sub(1);
+        }
+        inst
+      } else {
+        None
+      }
+    };
+    if let Some(inst) = evicted {
+      drop(inst);
+      self.pool.schedule_replenishment();
+    }
+  }
+}
+
 #[derive(Clone)]
 pub struct WasmPluginHandle {
   plugin_name: Arc<str>,
@@ -2221,7 +2267,9 @@ impl WasmPluginHandle {
     }
   }
 
-  async fn run_pooled_call<'a, T, L, F>(&self, stage: WasmLifecycleStage, label: L, hops: u8, affinity: Option<WasmInstanceAffinity>, f: F) -> Result<(T, WasmInstanceAffinity), WasmHostError>
+  async fn run_pooled_call<'a, T, L, F>(
+    &self, stage: WasmLifecycleStage, label: L, hops: u8, affinity: Option<WasmInstanceAffinity>, pin_on_return: bool, f: F,
+  ) -> Result<(T, WasmInstanceAffinity, Option<WasmInstancePin>), WasmHostError>
   where
     L: Fn() -> Cow<'a, str>,
     F: AsyncFnOnce(&mut LivePluginInstance) -> Result<Result<T, String>, wasmtime::Error>,
@@ -2286,7 +2334,8 @@ impl WasmPluginHandle {
         let has_idle_ttl = self.pool.factory.spec.limits.idle_ttl.is_some();
         let (maybe_idle, expired) = {
           let mut s = self.pool.lock_state();
-          let (valid, expired) = if has_idle_ttl { s.idle.pop_valid(tokio::time::Instant::now()) } else { (s.idle.pop_any(), Vec::new()) };
+          let state = &mut *s;
+          let (valid, expired) = if has_idle_ttl { state.idle.pop_valid(tokio::time::Instant::now(), &state.pinned_instances) } else { (state.idle.pop_any(), Vec::new()) };
           s.total_instances = s.total_instances.saturating_sub(expired.len());
           if let Some(inst) = valid {
             s.checked_out.insert(inst.instance_id);
@@ -2343,7 +2392,8 @@ impl WasmPluginHandle {
           {
             let mut s = self.pool.lock_state();
             if s.idle.contains(target_id) {
-              if self.pool.factory.spec.limits.idle_ttl.is_some() && s.idle.is_entry_expired(target_id, tokio::time::Instant::now()) {
+              let is_pinned = s.pinned_instances.contains_key(&target_id);
+              if !is_pinned && self.pool.factory.spec.limits.idle_ttl.is_some() && s.idle.is_entry_expired(target_id, tokio::time::Instant::now()) {
                 if let Some(inst) = s.idle.remove(target_id) {
                   s.total_instances = s.total_instances.saturating_sub(1);
                   expired_target = Some(inst);
@@ -2448,9 +2498,28 @@ impl WasmPluginHandle {
           live.last_used_at = tokio::time::Instant::now();
         }
         let should_recycle = live.should_recycle_on_checkin();
-        if !should_recycle && !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire) {
-          slot_guard.release_to_idle(live);
-        } else {
+        let (pin, discarded) = {
+          let mut s = self.pool.lock_state();
+          let pin = if pin_on_return && guest_res.is_ok() {
+            *s.pinned_instances.entry(live.instance_id).or_insert(0) += 1;
+            Some(WasmInstancePin { pool: Arc::clone(&self.pool), instance_id: live.instance_id })
+          } else {
+            None
+          };
+          let is_pinned = s.pinned_instances.contains_key(&live.instance_id);
+          let keep_alive = (!should_recycle || is_pinned) && !self.pool.disposing.load(Ordering::Acquire) && !self.pool.factory.aborted.load(Ordering::Acquire);
+          if keep_alive {
+            if let Some(id) = slot_guard.instance_id.take() {
+              s.checked_out.remove(&id);
+            }
+            s.idle.push(live);
+            slot_guard.active = false;
+            (pin, None)
+          } else {
+            (pin, Some(live))
+          }
+        };
+        if let Some(live) = discarded {
           drop(live);
           drop(slot_guard);
           drop(permit);
@@ -2459,7 +2528,7 @@ impl WasmPluginHandle {
             self.pool.schedule_replenishment();
           }
         }
-        guest_res.map(|v| (v, used_affinity)).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
+        guest_res.map(|v| (v, used_affinity, pin)).map_err(|msg| WasmHostError::GuestError(truncate_guest_error(msg)).with_context(err_ctx()))
       }
       Err(err) => {
         let lbl = label();
@@ -2507,50 +2576,67 @@ impl WasmPluginHandle {
   async fn call_event_with_hops(&self, topic: &str, payload: &[u8], hops: u8) -> Result<(), WasmHostError> {
     self.check_payload_size(WasmLifecycleStage::Event, || Cow::Borrowed(topic), payload.len(), self.pool.factory.spec.limits.max_payload_bytes)?;
     self
-      .run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, None, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await)
+      .run_pooled_call(WasmLifecycleStage::Event, || Cow::Borrowed(topic), hops, None, false, async |live| live.bindings.cordis_plugin_guest().call_on_event(&mut live.store, topic, payload).await)
       .await
-      .map(|((), _)| ())
+      .map(|((), _, _)| ())
   }
 
   pub async fn call_service(&self, service: &str, method: &str, payload: Vec<u8>) -> Result<Vec<u8>, WasmHostError> {
     self.call_service_bytes(service, method, &payload).await
   }
 
-  async fn call_service_bytes_inner(&self, service: &str, method: &str, payload: &[u8], affinity: Option<WasmInstanceAffinity>) -> Result<(Vec<u8>, WasmInstanceAffinity), WasmHostError> {
+  async fn call_service_bytes_inner(
+    &self, service: &str, method: &str, payload: &[u8], affinity: Option<WasmInstanceAffinity>, pin_on_return: bool,
+  ) -> Result<(Vec<u8>, WasmInstanceAffinity, Option<WasmInstancePin>), WasmHostError> {
     let label = || Cow::Owned(format!("{service}.{method}"));
     let max = self.pool.factory.spec.limits.max_payload_bytes;
     self.check_payload_size(WasmLifecycleStage::Call, label, payload.len(), max)?;
-    let (bytes, used_affinity) =
-      self.run_pooled_call(WasmLifecycleStage::Call, label, 0, affinity, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await).await?;
+    let (bytes, used_affinity, pin) = self
+      .run_pooled_call(WasmLifecycleStage::Call, label, 0, affinity, pin_on_return, async |live| live.bindings.cordis_plugin_guest().call_on_call(&mut live.store, service, method, payload).await)
+      .await?;
     self.check_return_size(label, bytes.len(), max)?;
-    Ok((bytes, used_affinity))
+    Ok((bytes, used_affinity, pin))
   }
 
   pub async fn call_service_bytes(&self, service: &str, method: &str, payload: &[u8]) -> Result<Vec<u8>, WasmHostError> {
-    self.call_service_bytes_inner(service, method, payload, None).await.map(|(bytes, _)| bytes)
+    self.call_service_bytes_inner(service, method, payload, None, false).await.map(|(bytes, _, _)| bytes)
   }
 
   async fn call_service_typed_inner<Req: Serialize + ?Sized, Res: DeserializeOwned>(
-    &self, service: &str, method: &str, req: &Req, affinity: Option<WasmInstanceAffinity>,
-  ) -> Result<(Res, WasmInstanceAffinity), WasmHostError> {
+    &self, service: &str, method: &str, req: &Req, affinity: Option<WasmInstanceAffinity>, pin_on_return: bool,
+  ) -> Result<(Res, WasmInstanceAffinity, Option<WasmInstancePin>), WasmHostError> {
     let payload = encode_postcard(req)?;
-    let (bytes, used) = self.call_service_bytes_inner(service, method, &payload, affinity).await?;
+    let (bytes, used, pin) = self.call_service_bytes_inner(service, method, &payload, affinity, pin_on_return).await?;
     let res = decode_postcard(&bytes).map_err(|e| e.with_context(self.decode_ctx(Some(&format!("{service}.{method}")))))?;
-    Ok((res, used))
+    Ok((res, used, pin))
   }
 
   pub async fn call_service_typed<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<Res, WasmHostError> {
-    self.call_service_typed_inner(service, method, req, None).await.map(|(res, _)| res)
+    self.call_service_typed_inner(service, method, req, None, false).await.map(|(res, _, _)| res)
   }
 
   pub async fn call_service_typed_with_affinity<Req: Serialize + ?Sized, Res: DeserializeOwned>(&self, service: &str, method: &str, req: &Req) -> Result<(Res, WasmInstanceAffinity), WasmHostError> {
-    self.call_service_typed_inner(service, method, req, None).await
+    self.call_service_typed_inner(service, method, req, None, false).await.map(|(res, used, _)| (res, used))
+  }
+
+  pub async fn call_service_typed_with_pin<Req: Serialize + ?Sized, Res: DeserializeOwned>(
+    &self, service: &str, method: &str, req: &Req,
+  ) -> Result<(Res, WasmInstanceAffinity, WasmInstancePin), WasmHostError> {
+    let (res, used, pin) = self.call_service_typed_inner(service, method, req, None, true).await?;
+    let pin = pin.unwrap_or_else(|| self.pin_instance(used));
+    Ok((res, used, pin))
+  }
+
+  pub fn pin_instance(&self, affinity: WasmInstanceAffinity) -> WasmInstancePin {
+    let mut s = self.pool.lock_state();
+    *s.pinned_instances.entry(affinity.instance_id).or_insert(0) += 1;
+    WasmInstancePin { pool: Arc::clone(&self.pool), instance_id: affinity.instance_id }
   }
 
   pub async fn call_service_typed_on_instance<Req: Serialize + ?Sized, Res: DeserializeOwned>(
     &self, affinity: WasmInstanceAffinity, service: &str, method: &str, req: &Req,
   ) -> Result<Res, WasmHostError> {
-    self.call_service_typed_inner(service, method, req, Some(affinity)).await.map(|(res, _)| res)
+    self.call_service_typed_inner(service, method, req, Some(affinity), false).await.map(|(res, _, _)| res)
   }
 
   pub async fn is_alive(&self) -> bool {
@@ -3407,13 +3493,13 @@ impl InstanceFactory {
 }
 
 struct IdleRegistry {
-  entries: Vec<LivePluginInstance>,
-  index_by_id: HashMap<u64, usize>,
+  entries: VecDeque<LivePluginInstance>,
+  ids: HashSet<u64>,
 }
 
 impl IdleRegistry {
   fn with_capacity(cap: usize) -> Self {
-    Self { entries: Vec::with_capacity(cap), index_by_id: HashMap::with_capacity(cap) }
+    Self { entries: VecDeque::with_capacity(cap), ids: HashSet::with_capacity(cap) }
   }
 
   fn len(&self) -> usize {
@@ -3421,55 +3507,75 @@ impl IdleRegistry {
   }
 
   fn contains(&self, instance_id: u64) -> bool {
-    self.index_by_id.contains_key(&instance_id)
+    self.ids.contains(&instance_id)
   }
 
   fn push(&mut self, live: LivePluginInstance) {
-    let idx = self.entries.len();
-    self.index_by_id.insert(live.instance_id, idx);
-    self.entries.push(live);
+    self.ids.insert(live.instance_id);
+    self.entries.push_back(live);
   }
 
   fn pop_any(&mut self) -> Option<LivePluginInstance> {
-    let live = self.entries.pop()?;
-    self.index_by_id.remove(&live.instance_id);
+    let live = self.entries.pop_back()?;
+    self.ids.remove(&live.instance_id);
     Some(live)
   }
 
-  fn pop_valid(&mut self, now: tokio::time::Instant) -> (Option<LivePluginInstance>, Vec<LivePluginInstance>) {
+  fn pop_oldest(&mut self) -> Option<LivePluginInstance> {
+    let live = self.entries.pop_front()?;
+    self.ids.remove(&live.instance_id);
+    Some(live)
+  }
+
+  fn pop_valid(&mut self, now: tokio::time::Instant, pinned: &HashMap<u64, usize>) -> (Option<LivePluginInstance>, Vec<LivePluginInstance>) {
     let mut expired = Vec::new();
-    while let Some(live) = self.pop_any() {
+    let mut skipped_pinned = Vec::new();
+    let mut chosen = None;
+    while let Some(live) = self.pop_oldest() {
       if live.is_idle_expired(now) {
-        expired.push(live);
+        if pinned.contains_key(&live.instance_id) {
+          skipped_pinned.push(live);
+        } else {
+          expired.push(live);
+        }
       } else {
-        return (Some(live), expired);
+        chosen = Some(live);
+        break;
       }
     }
-    (None, expired)
+    for live in skipped_pinned.into_iter().rev() {
+      self.ids.insert(live.instance_id);
+      self.entries.push_front(live);
+    }
+    (chosen, expired)
   }
 
   fn is_entry_expired(&self, instance_id: u64, now: tokio::time::Instant) -> bool {
-    self.index_by_id.get(&instance_id).and_then(|&idx| self.entries.get(idx)).is_some_and(|live| live.is_idle_expired(now))
+    self.ids.contains(&instance_id) && self.entries.iter().find(|live| live.instance_id == instance_id).is_some_and(|live| live.is_idle_expired(now))
+  }
+
+  fn is_entry_evictable(&self, instance_id: u64, now: tokio::time::Instant) -> bool {
+    self.ids.contains(&instance_id) && self.entries.iter().find(|live| live.instance_id == instance_id).is_some_and(|live| live.should_recycle_on_checkin() || live.is_idle_expired(now))
   }
 
   fn remove(&mut self, instance_id: u64) -> Option<LivePluginInstance> {
-    let idx = self.index_by_id.remove(&instance_id)?;
-    let live = self.entries.swap_remove(idx);
-    if let Some(moved) = self.entries.get(idx) {
-      self.index_by_id.insert(moved.instance_id, idx);
+    if !self.ids.remove(&instance_id) {
+      return None;
     }
-    Some(live)
+    let pos = self.entries.iter().position(|live| live.instance_id == instance_id)?;
+    self.entries.remove(pos)
   }
 
   fn drain(&mut self) -> Vec<LivePluginInstance> {
-    self.index_by_id.clear();
-    std::mem::take(&mut self.entries)
+    self.ids.clear();
+    self.entries.drain(..).collect()
   }
 }
 
 struct PoolState {
   idle: IdleRegistry,
   checked_out: HashSet<u64>,
+  pinned_instances: HashMap<u64, usize>,
   in_flight_replenish: usize,
   total_instances: usize,
   next_replenish_id: u64,
@@ -3490,17 +3596,6 @@ struct ActiveSlotGuard<'a> {
   pool: &'a InstancePool,
   instance_id: Option<u64>,
   active: bool,
-}
-
-impl ActiveSlotGuard<'_> {
-  fn release_to_idle(mut self, live: LivePluginInstance) {
-    let mut s = self.pool.lock_state();
-    if let Some(id) = self.instance_id.take() {
-      s.checked_out.remove(&id);
-    }
-    s.idle.push(live);
-    self.active = false;
-  }
 }
 
 impl Drop for ActiveSlotGuard<'_> {
@@ -4488,6 +4583,7 @@ impl WasmPluginLoader {
           state: Mutex::new(PoolState {
             idle,
             checked_out: HashSet::with_capacity(max_instances),
+            pinned_instances: HashMap::new(),
             in_flight_replenish: 0,
             total_instances: initial_count,
             next_replenish_id: 0,

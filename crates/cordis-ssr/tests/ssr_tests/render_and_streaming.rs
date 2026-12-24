@@ -2806,3 +2806,71 @@ async fn late_hoisted_head_suspense_in_order_and_ooo_dedup() {
   assert!(!ooo_out.contains("duplicate-ooo-desc"), "nested OOO head slot must dedupe meta description: {ooo_out}");
   assert!(ooo_out.contains("name=\"keywords\" content=\"unique-ooo\""), "unique nested OOO head tag must be preserved: {ooo_out}");
 }
+
+#[cfg(not(target_arch = "wasm32"))]
+#[tokio::test]
+async fn in_order_and_ooo_head_assembly_large_body_suspense_and_limits() {
+  let large = "x".repeat(64 * 1024);
+
+  // 1. Identical HTML across buffered, InOrder, and OutOfOrder with <head>, hoisted head tags, islands, and large body
+  let make_static_doc = || {
+    doc(
+      [title("Perf Head"), stylesheet("/app.css")],
+      [
+        Html::Head(vec![meta("description", "desc"), stylesheet("/app.css"), stylesheet("/extra.css")]),
+        h("main").child(h("p").text(large.clone())).child(make_island("Widget", Some(ClientDirective::Load))),
+      ],
+    )
+  };
+  let base_opts = RenderOptions::new().with_nonce("n1");
+  let buffered = render_to_string_with_options(make_static_doc(), &base_opts).await.unwrap();
+  let io_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
+  let ooo_streamed = collect_stream_str(make_static_doc(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
+  assert_eq!(buffered, io_streamed);
+  assert_eq!(buffered, ooo_streamed);
+  assert!(buffered.starts_with("<!doctype html><html lang=\"en\"><head><title>Perf Head</title><link rel=\"stylesheet\" href=\"/app.css\"><meta name=\"description\" content=\"desc\"><link rel=\"stylesheet\" href=\"/extra.css\"></head><body>"));
+  assert!(buffered.contains(&large));
+  assert!(buffered.contains(ISLAND_RUNTIME_MARKER));
+
+  // 2. Suspense immediately after <head> (empty body before flush) + large resolved body
+  let make_suspense_doc = || {
+    let payload = large.clone();
+    doc([title("Susp")], [suspense("loading", async move { fragment([Html::Head(vec![meta("late", "1")]), h("section").text(payload)]) })])
+  };
+  let susp_buf = render_to_string_with_options(make_suspense_doc(), &base_opts).await.unwrap();
+  assert!(susp_buf.contains("<head><title>Susp</title><meta name=\"late\" content=\"1\"></head><body><section>"));
+  assert!(susp_buf.contains(&large));
+
+  let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+  let gated_payload = large.clone();
+  let gated_doc = doc(
+    [title("SuspStream")],
+    [suspense("loading", async move {
+      let _ = rx.await;
+      h("section").text(gated_payload)
+    })],
+  );
+  let mut io_s = render_stream_with_options(gated_doc, base_opts.clone().with_streaming_mode(StreamingMode::InOrder));
+  let head_chunk = io_s.next().await.expect("head chunk").unwrap();
+  assert_eq!(head_chunk, "<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body>");
+  tx.send(()).unwrap();
+  let mut rest = String::new();
+  while let Some(c) = io_s.next().await {
+    rest.push_str(&c.unwrap());
+  }
+  assert_eq!(format!("{head_chunk}{rest}"), format!("<!doctype html><html lang=\"en\"><head><title>SuspStream</title></head><body><section>{large}</section></body></html>"));
+
+  // 3. Multiple <head> tags before flush preserve exact closing tag order across buffered, InOrder, and OutOfOrder
+  let make_multi_head = || fragment([raw("<!doctype html><html>"), h("head").child(title("T1")), h("head").child(meta("k", "v")), h("body").child(h("p").text("ok")), raw("</html>")]);
+  let mh_buf = render_to_string_with_options(make_multi_head(), &base_opts).await.unwrap();
+  let mh_io = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::InOrder))).await;
+  let mh_ooo = collect_stream_str(make_multi_head(), Some(base_opts.clone().with_streaming_mode(StreamingMode::OutOfOrder))).await;
+  assert_eq!(mh_buf, mh_io);
+  assert_eq!(mh_buf, mh_ooo);
+
+  // 4. max_output_bytes accounts for deferred </head> closing tag in InOrder
+  let small_doc = || doc([title("A")], [h("p").text("body")]);
+  let exact = render_to_string_with_options(small_doc(), &base_opts).await.unwrap();
+  assert!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len()))).await.is_ok());
+  assert!(matches!(render_to_string_with_options(small_doc(), &base_opts.clone().with_max_output_bytes(Some(exact.len() - 1))).await, Err(SsrError::Limit(_))));
+}
